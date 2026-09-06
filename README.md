@@ -30,6 +30,8 @@ smt-protocol/     Legacy binary protocol codec. no_std, dependency-free.
 smt-migration/    Parsers for the legacy parameter files -> typed smt-contract values.
 smt-link/         Host-side serial transport: codec over a byte transport -> SerialLinkProof.
 smt-firmware/     STM32F407 control core: trajectory streaming, watchdog, axis control. no_std.
+smt-supervisor/   Supervisory loop: composes contract, faults, quarantine, state guards, evidence.
+firmware-stm32f407/ Bare-metal on-target shell (excluded from the workspace; builds for the board).
 docs/             Architecture, legacy machine, safety, migration, capture.
 ```
 
@@ -41,7 +43,7 @@ and supervisor depend outward. Cycles are architecture defects.
 
 ```sh
 cargo build
-cargo test           # 267 tests
+cargo test           # 282 tests
 cargo clippy --all-targets
 cargo doc --open     # the module docs are the real reference
 ```
@@ -51,8 +53,11 @@ the contract crate deliberately has none.
 
 ## Current status
 
-Phase 0 complete: the contract layer is finished and tested. Phase 1 in progress:
-`smt-protocol` provides the frame codec and the capture-analysis tool.
+The full software stack is written and host-tested — contract layer, protocol codec,
+calibration migration, serial link, firmware control core, and the supervisory loop that
+composes them. The bare-metal on-target shell compiles for the board. What remains before
+the machine moves is physical-world work, not code: capturing the legacy serial traffic,
+re-measuring calibration to validate it, and filling in the board's pin map.
 
 No firmware and no machine-driving host binaries exist yet, by design. The next step is
 not code — it is **capturing the legacy machine's serial traffic before it is replaced**.

@@ -1,0 +1,14 @@
+[package]
+name = "smt-supervisor"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Supervisory loop: composes the runtime contract, fault engine, quarantine, machine-state guards and evidence into one per-cycle decision."
+
+[dependencies]
+smt-contract = { path = "../smt-contract" }
+smt-link = { path = "../smt-link" }
+
+[lints]
+workspace = true

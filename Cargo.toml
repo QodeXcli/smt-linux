@@ -6,6 +6,7 @@ members = [
     "smt-migration",
     "smt-link",
     "smt-firmware",
+    "smt-supervisor",
 ]
 exclude = [
     # Bare-metal target crate: builds only for thumbv7em-none-eabihf on the board,

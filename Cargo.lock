@@ -110,6 +110,14 @@ name = "smt-protocol"
 version = "0.1.0"
 
 [[package]]
+name = "smt-supervisor"
+version = "0.1.0"
+dependencies = [
+ "smt-contract",
+ "smt-link",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

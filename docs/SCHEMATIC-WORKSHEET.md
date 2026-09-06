@@ -114,13 +114,25 @@ the thing that failed.
 
 ## 7. Open hardware questions to settle at the machine
 
-1. **Is the R axis closed-loop or open-loop?** The legacy report says "Servo/Stepper"
-   ambiguously. If open-loop, no following-error detection is possible for it and
+> **Partly answered by the 2026-09-06 machine inspection — see
+> [`HARDWARE-FINDINGS.md`](HARDWARE-FINDINGS.md).** The board carries `Z1..Z12`
+> connectors and `贴头限位检测 1..12`, so **each head has its own Z stepper and its own
+> home sensor**; the gantry is driven by three 400 W servos (reported), and the nozzle
+> stepper drivers are **external** to this board. `AXES = 4` is therefore known-wrong,
+> and the questions below are updated accordingly.
+
+1. **Is the R axis closed-loop or open-loop — and where is it driven from at all?**
+   No rotation drive was identified in the inspection; the `Z1..Z12` connectors are Z
+   only. If R is open-loop, no following-error detection is possible and
    `axis_feedback(R)` must stay `None`. (`CLAUDE.md`, still open.)
-2. **8 heads — independent Z/R per head, or mechanical head selection?** The legacy
-   controller is documented as 4 axes (X/Y/Z/R). If each head really has its own Z and R,
-   the axis count, the step-gen budget, and `AXES` all change. This materially affects
-   the timer plan, so settle it early.
+2. **Is Y2 slaved to Y1 inside the servo drive, or must the controller emit two
+   synchronised pulse trains?** This decides whether firmware has one Y axis or two.
+   ⚠ If two, commanding them to different targets **racks the gantry** and damages the
+   mechanism — a hard invariant is required, and there is no hardware E-stop to catch it.
+3. **What do the `Z1..Z12` lines actually carry — one STEP per head with a shared DIR, or
+   enable/select lines over a shared step bus?** Twelve heads needing STEP+DIR would be 24
+   signals. Each option implies a different head control loop; do not model the per-head Z
+   axis until this is settled.
 3. **Which nozzle is fitted on which head?** There is no sensor for this — a standing
    residual from the migration work (a silent 0.28 mm / 0.5 mm error if wrong).
 4. Payload byte layout of the legacy protocol (float32 vs fixed-point vs step count) —

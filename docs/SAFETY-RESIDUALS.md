@@ -96,6 +96,42 @@ count.
 This is not legal cover and it does not make the machine compliant with any standard.
 It ensures the fact is not lost.
 
+## Residual: vacuum seating may not be verifiable per head (added 2026-09-06)
+
+Machine inspection confirmed **up to twelve heads** (eight populated), each with its own
+vacuum and blow solenoid. But the vacuum *sensing* side has not been shown to be per-head:
+the firmware exposes a single vacuum ADC reading, and the legacy tuning (`gdsj.txt`) is a
+single seated/trip threshold pair (156/150), not one per nozzle.
+
+If there is one shared vacuum sensor, then `pneumatic::VacuumInterlock` can prove that
+*some* nozzle is seated but never *which*. The consequences:
+
+- A multi-head pick cannot verify each part individually. A head that picked nothing
+  could be masked by another head that picked successfully.
+- `FaultCode::VacuumDrop` would identify the machine, not the offending nozzle, so the
+  isolation the fault policy assumes is weaker than it appears.
+
+**Status: unresolved.** To close it, determine at the machine whether each head has its
+own vacuum transducer or the manifold has one shared sensor. Until then, no code may
+claim per-head seating verification, and `pneumatic::PneumaticBank` documents this
+explicitly. Single-head-at-a-time picking is the only mode with sound verification.
+
+## Residual: gantry racking is prevented by construction, but not detected
+
+The gantry's Y is driven by two servos. Commanding them differently twists the gantry and
+damages the linear guides. This is now **unrepresentable**: `stepgen::GantryAxis` has a
+single logical `Y`, and the board layer drives both Y1/Y2 step pins from it in one
+register write, so "step Y1 only" cannot be expressed.
+
+That prevents racking **by command**. It does not detect racking that occurs anyway — a
+drive faulting, losing steps, or the mechanism binding. Both Y servos carry encoders, so
+a runtime comparison of Y1 against Y2 feedback (tripping a fault past a threshold) is
+still required.
+
+**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. With
+no hardware E-stop, a racking condition would be stopped only by software that is still
+working.
+
 ## Standing rule for this repository
 
 Per the project brief: **flag the missing hardware E-stop on every safety-relevant code

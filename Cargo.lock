@@ -114,6 +114,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-planner"
+version = "0.1.0"
+dependencies = [
+ "smt-contract",
+ "smt-job",
+]
+
+[[package]]
 name = "smt-protocol"
 version = "0.1.0"
 

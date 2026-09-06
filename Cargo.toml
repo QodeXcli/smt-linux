@@ -5,6 +5,7 @@ members = [
     "smt-protocol",
     "smt-migration",
     "smt-job",
+    "smt-planner",
     "smt-link",
     "smt-firmware",
     "smt-supervisor",

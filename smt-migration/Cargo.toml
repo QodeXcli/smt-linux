@@ -1,0 +1,15 @@
+[package]
+name = "smt-migration"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Parsers that migrate the legacy machine's tuned parameter files into typed smt-contract values."
+
+[dependencies]
+# This crate performs I/O (reading the legacy files), so unlike smt-contract it is
+# free to depend on std. It maps parsed values onto smt-contract's typed parameters.
+smt-contract = { path = "../smt-contract" }
+
+[lints]
+workspace = true

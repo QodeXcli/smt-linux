@@ -1,0 +1,39 @@
+[package]
+name = "firmware-stm32f407"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "UNLICENSED"
+description = "Bare-metal STM32F407ZET6 shell: entry point + Hardware impl over the device HAL, driving the smt-firmware control core."
+
+# Detached from the host workspace: this crate builds only for the board's target.
+[workspace]
+
+[[bin]]
+name = "firmware-stm32f407"
+test = false          # host `cargo test` cannot run a thumbv7em binary
+bench = false
+
+[dependencies]
+# The control core (host-tested). Default features off keeps it no_std with no mock.
+smt-firmware = { path = "../smt-firmware", default-features = false }
+smt-protocol = { path = "../smt-protocol", default-features = false }
+
+cortex-m = "0.7"
+cortex-m-rt = "0.7"
+# The device HAL and its PAC. Pin these to whatever compiles on your toolchain;
+# the peripheral API shifts a little between minor versions.
+stm32f4xx-hal = { version = "0.22", features = ["stm32f407"] }
+
+[profile.release]
+# Firmware wants small, deterministic code. LTO + no unwtinding; a panic aborts and
+# our panic handler cuts the drives first (see main.rs).
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = true          # symbols stay in the ELF for debugging; they are not flashed
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1

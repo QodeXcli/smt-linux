@@ -1,0 +1,249 @@
+//! The hardware seam.
+//!
+//! Everything the firmware core does is expressed against [`Hardware`], so the control
+//! logic, the trajectory buffer, and the watchdog all run against a [`MockHardware`] on
+//! the host and against the real STM32F407 peripherals on the target, with no change to
+//! the logic. This is the only way this firmware can be tested at all without a board.
+//!
+//! The real implementation (on-target) wires these methods to peripherals:
+//! `now_ticks` → a free-running timer (e.g. TIM2 at a known rate); `command_axis_steps`
+//! → the TIM1/TIM8 step-pulse generators the legacy report names; `axis_feedback` → the
+//! quadrature encoder counters, or `None` for an open-loop axis; `read_limit` → GPIO;
+//! `read_vacuum_adc` → an ADC channel; `set_valve` → the relay outputs; `disable_drives`
+//! → whatever kills motion fastest on this board.
+//!
+//! # ⚠ Safety-relevant — `disable_drives` is the whole safety story on the MCU
+//!
+//! There is no hardware E-stop on this machine (see `smt_contract::safety_state`), so
+//! [`Hardware::disable_drives`] is the firmware's only means of stopping, and it is
+//! still software on the same chip that might be the thing that failed. The on-target
+//! impl must make it as close to hardware as the board allows — de-assert the drive
+//! enable line and halt the step timers directly, not merely stop feeding setpoints.
+
+/// The four motion axes, re-exported from the protocol crate so firmware and host name
+/// them the same way.
+pub use smt_protocol::opcode::Axis;
+
+/// The number of motion axes on this machine.
+pub const AXES: usize = 4;
+
+/// Index of an axis into the fixed per-axis arrays this crate uses (no allocation).
+#[must_use]
+pub const fn axis_index(axis: Axis) -> usize {
+    match axis {
+        Axis::X => 0,
+        Axis::Y => 1,
+        Axis::Z => 2,
+        Axis::R => 3,
+    }
+}
+
+/// The axis at a given index, the inverse of [`axis_index`].
+#[must_use]
+pub const fn axis_at(index: usize) -> Option<Axis> {
+    match index {
+        0 => Some(Axis::X),
+        1 => Some(Axis::Y),
+        2 => Some(Axis::Z),
+        3 => Some(Axis::R),
+        _ => None,
+    }
+}
+
+/// State of a limit switch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitState {
+    /// Switch open: axis is within travel.
+    Clear,
+    /// Switch closed: axis is at an end stop.
+    Triggered,
+}
+
+/// A valve, matching the protocol's valve sub-IDs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Valve {
+    /// Vacuum pick.
+    VacuumPick,
+    /// Purge blow.
+    PurgeBlow,
+}
+
+/// The abstract hardware the firmware core drives.
+///
+/// Deliberately expressed in **steps**, not millimetres: the step-per-mm calibration is
+/// a host-side / profile concern, and the firmware's job is to hit step targets the host
+/// computed. Keeping the firmware in steps means it needs no floating point and no
+/// calibration table it could get out of sync with the host.
+pub trait Hardware {
+    /// Free-running monotonic tick count. Units are board-defined but fixed; the
+    /// firmware only ever takes differences, never absolute meaning.
+    fn now_ticks(&self) -> u64;
+
+    /// Read bytes from the host UART into `buf`, returning how many. Non-blocking:
+    /// `0` means nothing arrived, which is normal.
+    fn read_host(&mut self, buf: &mut [u8]) -> usize;
+
+    /// Write bytes to the host UART, returning how many were accepted.
+    fn write_host(&mut self, bytes: &[u8]) -> usize;
+
+    /// Command an axis to a step target. The step generator ramps toward it; this call
+    /// only sets the target.
+    fn command_axis_steps(&mut self, axis: Axis, target_steps: i32);
+
+    /// Measured axis position in steps, or `None` for an axis with no encoder.
+    ///
+    /// **`None` means "cannot tell", never zero.** An open-loop axis — possibly R, the
+    /// unresolved hardware question — returns `None` here, and following-error detection
+    /// for it is impossible, not merely unimplemented.
+    fn axis_feedback(&self, axis: Axis) -> Option<i32>;
+
+    /// Read an axis's limit switch.
+    fn read_limit(&self, axis: Axis) -> LimitState;
+
+    /// Read the raw vacuum-pressure ADC value.
+    fn read_vacuum_adc(&self) -> u16;
+
+    /// Energise or de-energise a valve.
+    fn set_valve(&mut self, valve: Valve, energised: bool);
+
+    /// ⚠ Remove motion power as directly as the board allows. The firmware's only stop.
+    fn disable_drives(&mut self);
+}
+
+#[cfg(test)]
+pub use mock::MockHardware;
+
+#[cfg(test)]
+mod mock {
+    use super::{Axis, Hardware, LimitState, Valve, AXES};
+
+    /// A host-side stand-in for the board, for tests. Records commands, replays scripted
+    /// host bytes and feedback, and lets tests drive the clock and limit switches.
+    #[derive(Debug)]
+    pub struct MockHardware {
+        /// Current monotonic tick, advanced by the test.
+        pub ticks: u64,
+        /// Bytes the firmware will read as if from the host.
+        pub host_in: std::collections::VecDeque<u8>,
+        /// Bytes the firmware has written to the host.
+        pub host_out: Vec<u8>,
+        /// Last commanded step target per axis.
+        pub commanded: [i32; AXES],
+        /// Scripted encoder feedback per axis; `None` = open loop.
+        pub feedback: [Option<i32>; AXES],
+        /// Limit switch state per axis.
+        pub limits: [LimitState; AXES],
+        /// Vacuum ADC value.
+        pub vacuum_adc: u16,
+        /// Valve states: [vacuum, purge].
+        pub valves: [bool; 2],
+        /// Whether `disable_drives` has been called.
+        pub drives_disabled: bool,
+    }
+
+    impl Default for MockHardware {
+        fn default() -> Self {
+            MockHardware {
+                ticks: 0,
+                host_in: std::collections::VecDeque::new(),
+                host_out: Vec::new(),
+                commanded: [0; AXES],
+                feedback: [None; AXES],
+                limits: [LimitState::Clear; AXES],
+                vacuum_adc: 156,
+                valves: [false; 2],
+                drives_disabled: false,
+            }
+        }
+    }
+
+    impl MockHardware {
+        /// A fresh mock at tick 0.
+        #[must_use]
+        pub fn new() -> Self {
+            MockHardware::default()
+        }
+
+        /// Advance the clock.
+        pub fn advance(&mut self, ticks: u64) {
+            self.ticks = self.ticks.saturating_add(ticks);
+        }
+
+        /// Queue bytes for the firmware to read as host input.
+        pub fn feed_host(&mut self, bytes: &[u8]) {
+            self.host_in.extend(bytes.iter().copied());
+        }
+    }
+
+    impl Hardware for MockHardware {
+        fn now_ticks(&self) -> u64 {
+            self.ticks
+        }
+        fn read_host(&mut self, buf: &mut [u8]) -> usize {
+            let mut n = 0;
+            for slot in buf.iter_mut() {
+                match self.host_in.pop_front() {
+                    Some(b) => {
+                        *slot = b;
+                        n += 1;
+                    }
+                    None => break,
+                }
+            }
+            n
+        }
+        fn write_host(&mut self, bytes: &[u8]) -> usize {
+            self.host_out.extend_from_slice(bytes);
+            bytes.len()
+        }
+        fn command_axis_steps(&mut self, axis: Axis, target_steps: i32) {
+            self.commanded[super::axis_index(axis)] = target_steps;
+        }
+        fn axis_feedback(&self, axis: Axis) -> Option<i32> {
+            self.feedback[super::axis_index(axis)]
+        }
+        fn read_limit(&self, axis: Axis) -> LimitState {
+            self.limits[super::axis_index(axis)]
+        }
+        fn read_vacuum_adc(&self) -> u16 {
+            self.vacuum_adc
+        }
+        fn set_valve(&mut self, valve: Valve, energised: bool) {
+            let i = match valve {
+                Valve::VacuumPick => 0,
+                Valve::PurgeBlow => 1,
+            };
+            self.valves[i] = energised;
+        }
+        fn disable_drives(&mut self) {
+            self.drives_disabled = true;
+            self.valves = [false; 2];
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_index_round_trips() {
+        for i in 0..AXES {
+            let axis = axis_at(i).expect("valid index");
+            assert_eq!(axis_index(axis), i);
+        }
+        assert_eq!(axis_at(AXES), None);
+    }
+
+    #[test]
+    fn mock_records_commands_and_disable() {
+        let mut hw = MockHardware::new();
+        hw.command_axis_steps(Axis::X, 1234);
+        assert_eq!(hw.commanded[axis_index(Axis::X)], 1234);
+        hw.set_valve(Valve::VacuumPick, true);
+        assert!(hw.valves[0]);
+        hw.disable_drives();
+        assert!(hw.drives_disabled);
+        assert!(!hw.valves[0], "disable_drives must also drop the valves");
+    }
+}

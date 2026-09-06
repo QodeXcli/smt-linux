@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "smt-contract",
+    "smt-protocol",
+    "smt-migration",
+    "smt-link",
+    "smt-firmware",
+    "smt-supervisor",
+    "smt-vision",
+]
+exclude = [
+    # Bare-metal target crate: builds only for thumbv7em-none-eabihf on the board,
+    # so it is kept out of the host workspace (it has no host target and needs a
+    # linker script). Build it from its own directory on the target toolchain.
+    "firmware-stm32f407",
+]
+
+[workspace.package]
+edition = "2021"
+rust-version = "1.75"
+license = "UNLICENSED"
+
+[workspace.lints.rust]
+# Axiom A0/A6: a contract that silently loses its documentation is not a contract.
+missing_docs = "warn"
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# Panicking inside a contract crate turns a typed refusal into a process abort.
+# The panic-family lints are applied to non-test code only, via a cfg_attr in
+# smt-contract/src/lib.rs — test code legitimately unwraps and asserts.
+indexing_slicing = "warn"
+todo = "deny"
+unimplemented = "deny"

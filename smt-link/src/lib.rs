@@ -1,0 +1,47 @@
+//! # smt-link
+//!
+//! Host-side serial transport to the STM32F407. It drives the `smt-protocol` codec over
+//! a byte transport, measures the link's health, and produces the
+//! `smt_contract::runtime_contract::SerialLinkProof` the runtime contract consumes each
+//! cycle. It is the layer where real I/O and real time finally enter the system.
+//!
+//! ## ⚠ No hardware E-stop — this is the stop path
+//!
+//! Every command, a stop included, leaves through this link, and this machine has no
+//! independent hardware E-stop (`smt_contract::safety_state`). So the link never treats
+//! a failed write as success ([`link::LinkError::ShortWrite`] is a fault), and its proof
+//! reports lost communications honestly so the contract invalidates. What it cannot do
+//! is force a stop when the wire is cut — nothing in software can, which is why the
+//! E-stop residual stands.
+//!
+//! ## Testable without hardware, by construction
+//!
+//! Both the byte transport ([`transport::ByteTransport`]) and the clock
+//! ([`clock::MonotonicClock`]) are traits. The whole engine runs against
+//! [`transport::LoopbackTransport`] / [`transport::ScriptedTransport`] and
+//! [`clock::ManualClock`] in tests, and against a real RS-232 port and
+//! [`clock::StdClock`] in production, with no change to [`link::SerialLink`]. The real
+//! serial adapter is a dozen-line impl of `ByteTransport` over the `serialport` crate,
+//! added on the target host — deliberately not in this crate, so the workspace builds
+//! and tests with no hardware dependency.
+//!
+//! ## The protocol still has unknowns, and the link does not paper over them
+//!
+//! The checksum convention and the payload-length table are hypotheses until a capture
+//! confirms them (`smt_protocol::oracle`). A [`link::LinkConfig`] carries both:
+//!
+//! - With **no length table**, framing falls back to trailer-scan, and every received
+//!   frame is **non-authoritative** ([`link::ReceivedFrame::is_authoritative`] is
+//!   `false`) — usable for analysis, never for a motion decision.
+//! - The protocol has **no wire sequence number**, so the proof's sequence and gap
+//!   fields are host-side counters and request-timeout counts, not wire values. See
+//!   [`link`] for exactly what each means. This is a genuine mismatch with the
+//!   EtherCAT-era `SerialLinkProof` shape, surfaced rather than hidden.
+
+// Test code indexes decoded frames and buffers directly; an out-of-bounds index there
+// is a failing test, which is the intent. Library indexing is bounds-checked.
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+
+pub mod clock;
+pub mod link;
+pub mod transport;

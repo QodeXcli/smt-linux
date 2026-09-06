@@ -1,0 +1,19 @@
+[package]
+name = "smt-contract"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Phase 0 contracts for the SMT pick-and-place platform: types, enums, proofs, policies. No I/O."
+
+[dependencies]
+# No I/O dependencies by design (Axiom A0 / dependency law: contracts have no I/O).
+# serde is allowed here because evidence/profile serialization is a contract-level concern,
+# not an I/O concern — the actual writing to disk/network happens in smt-evidence / smt-profile.
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

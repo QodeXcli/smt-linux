@@ -1,0 +1,6 @@
+edition = "2021"
+max_width = 100
+# Keep short struct literals and calls on one line. The contract types are small data
+# records and a one-line `FaultPolicy { .. }` row is far easier to scan as a table
+# than a six-line expansion of the same thing.
+use_small_heuristics = "Max"

@@ -1,0 +1,11 @@
+# Build everything in this crate for the STM32F407's core by default, so a bare
+# `cargo build` in this directory targets the board, not the host.
+[build]
+target = "thumbv7em-none-eabihf"   # Cortex-M4F, hardware float
+
+[target.thumbv7em-none-eabihf]
+# cortex-m-rt provides link.x, which pulls in the memory.x placed by build.rs.
+rustflags = ["-C", "link-arg=-Tlink.x"]
+# Flash + run with probe-rs (cargo install probe-rs-tools). The chip id must match
+# your part. Swap for your preferred flasher (openocd, st-flash) if you like.
+runner = "probe-rs run --chip STM32F407ZETx"

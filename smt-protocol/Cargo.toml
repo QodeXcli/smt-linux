@@ -1,0 +1,23 @@
+[package]
+name = "smt-protocol"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Codec for the legacy Guangzhou Lifei binary protocol spoken by the STM32F407 controller. no_std, allocation-free core."
+
+[features]
+default = ["std"]
+# The capture-analysis tools (`oracle`) are host-only: they allocate and collect
+# statistics. The codec itself never needs them, so firmware builds with
+# `default-features = false` and gets a no_std, allocation-free encoder/decoder.
+std = []
+
+[dependencies]
+# None. This crate is deliberately dependency-free so the same codec can be linked
+# into STM32F407 firmware. In particular it does NOT depend on smt-contract, which
+# uses String and BTreeMap and is therefore not no_std. Mapping protocol values onto
+# smt-contract domain types is the host-side transport layer's job (smt-link).
+
+[lints]
+workspace = true

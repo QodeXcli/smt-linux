@@ -20,12 +20,14 @@ pick, Hikvision + Halcon vision. Rust throughout, firmware and host.
 | [`docs/SAFETY-RESIDUALS.md`](docs/SAFETY-RESIDUALS.md) | The safety gaps this machine has, and what closes them |
 | [`docs/MIGRATION-PLAN.md`](docs/MIGRATION-PLAN.md) | Moving the legacy tuned calibration into typed parameters |
 | [`docs/PHASE0-CONTRACT-REPORT.md`](docs/PHASE0-CONTRACT-REPORT.md) | What the contract layer contains and what is still open |
+| [`docs/CAPTURE-GUIDE.md`](docs/CAPTURE-GUIDE.md) | **Do this before the legacy machine is replaced** — recovering the protocol from live traffic |
 
 ## Layout
 
 ```
 smt-contract/     Phase 0 contracts: types, proofs, policies. No I/O.
-docs/             Architecture, legacy machine, safety, migration.
+smt-protocol/     Legacy binary protocol codec. no_std, dependency-free.
+docs/             Architecture, legacy machine, safety, migration, capture.
 ```
 
 `smt-contract` sits at the bottom of the dependency graph (Axiom A8). Runtime, motion,
@@ -36,7 +38,7 @@ and supervisor depend outward. Cycles are architecture defects.
 
 ```sh
 cargo build
-cargo test           # 137 tests
+cargo test           # 178 tests
 cargo clippy --all-targets
 cargo doc --open     # the module docs are the real reference
 ```
@@ -46,6 +48,14 @@ the contract crate deliberately has none.
 
 ## Current status
 
-Phase 0. The contract layer is complete and tested; no firmware or host binaries exist
-yet, by design — see `CLAUDE.md` item 3 and the "what should happen next" section of the
-Phase 0 report.
+Phase 0 complete: the contract layer is finished and tested. Phase 1 in progress:
+`smt-protocol` provides the frame codec and the capture-analysis tool.
+
+No firmware and no machine-driving host binaries exist yet, by design. The next step is
+not code — it is **capturing the legacy machine's serial traffic before it is replaced**.
+Everything the protocol codec deliberately refuses to guess is recoverable from that
+capture and from nowhere else. See [`docs/CAPTURE-GUIDE.md`](docs/CAPTURE-GUIDE.md).
+
+```sh
+cargo run --example analyse-capture -- capture-host-to-mcu.bin
+```

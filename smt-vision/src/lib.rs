@@ -1,0 +1,41 @@
+//! # smt-vision
+//!
+//! The vision pipeline: camera acquisition plus Halcon shape matching, composed into the
+//! `PerceptionProof` the runtime contract consumes and the `Correction` / `VisionRecord`
+//! the evidence archive records.
+//!
+//! Like every other subsystem here, the hardware is behind traits so the pipeline is
+//! host-testable with no camera and no Halcon licence. [`camera::Camera`] and
+//! [`matcher::ShapeMatcher`] are the seams; a mock drives them in tests, and the real
+//! bindings — the native Hikvision MVS C SDK and the Halcon C interface, per `CLAUDE.md`,
+//! *not* the legacy `.NET` wrappers — live behind the `hikvision-halcon-ffi` feature in
+//! [`ffi`], off by default because the proprietary SDKs are not in this workspace.
+//!
+//! ## ⚠ A correction moves a real gantry
+//!
+//! On a machine with no hardware E-stop, a vision correction shifts where a part is
+//! placed. The pipeline is therefore conservative by construction: [`pipeline::align`]
+//! marks a correction *authoritative* only when the frame is fresh, the calibration scale
+//! is validated, the match confidence clears the threshold, and the correction is within
+//! the constraint engine's bounds. Anything less is recorded but must not be applied —
+//! the same non-authoritative discipline the serial link uses for bootstrap-framed
+//! frames.
+//!
+//! ## The open calibration gap
+//!
+//! The migration recovered three pixel scales but not which camera each belongs to (two
+//! cameras, three scales, no stated mapping). [`calibration::CameraCalibration`] carries
+//! that as `scale_validated: false` until a known target confirms the scale per camera,
+//! and an unvalidated scale makes every derived correction non-authoritative.
+
+pub mod calibration;
+pub mod camera;
+pub mod matcher;
+pub mod pipeline;
+
+pub mod ffi;
+
+pub use calibration::CameraCalibration;
+pub use camera::{Camera, CameraError, CameraId, FrameHandle};
+pub use matcher::{Detection, MatchOutcome, ShapeMatcher, ShapeModel};
+pub use pipeline::{align, AlignmentRequest, AlignmentResult, CorrectionBounds};

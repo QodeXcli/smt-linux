@@ -118,6 +118,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-vision"
+version = "0.1.0"
+dependencies = [
+ "smt-contract",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

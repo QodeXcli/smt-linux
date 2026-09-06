@@ -1,0 +1,20 @@
+[package]
+name = "smt-vision"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Vision pipeline: camera acquisition + Halcon shape matching -> PerceptionProof + placement correction. Cameras/matcher behind traits; host-testable."
+
+[features]
+default = []
+# The real bindings link against the Hikvision MVS C SDK and the Halcon C interface.
+# They are OFF by default so the crate builds and tests with no proprietary SDK present;
+# enable on the machine that has them installed. See src/ffi.rs.
+hikvision-halcon-ffi = []
+
+[dependencies]
+smt-contract = { path = "../smt-contract" }
+
+[lints]
+workspace = true

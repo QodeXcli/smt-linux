@@ -31,6 +31,7 @@ smt-migration/    Parsers for the legacy parameter files -> typed smt-contract v
 smt-link/         Host-side serial transport: codec over a byte transport -> SerialLinkProof.
 smt-firmware/     STM32F407 control core: trajectory streaming, watchdog, axis control. no_std.
 smt-supervisor/   Supervisory loop: composes contract, faults, quarantine, state guards, evidence.
+smt-vision/       Vision pipeline: camera + Halcon shape matching -> PerceptionProof + correction.
 firmware-stm32f407/ Bare-metal on-target shell (excluded from the workspace; builds for the board).
 docs/             Architecture, legacy machine, safety, migration, capture.
 ```
@@ -43,7 +44,7 @@ and supervisor depend outward. Cycles are architecture defects.
 
 ```sh
 cargo build
-cargo test           # 282 tests
+cargo test           # 293 tests
 cargo clippy --all-targets
 cargo doc --open     # the module docs are the real reference
 ```

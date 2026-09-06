@@ -57,6 +57,7 @@ pub mod panel;
 pub mod vacuum;
 
 pub mod bridge;
+pub mod freeze_bridge;
 
 use std::path::{Path, PathBuf};
 

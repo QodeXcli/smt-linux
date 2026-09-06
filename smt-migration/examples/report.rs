@@ -51,5 +51,55 @@ fn main() -> ExitCode {
             println!("REDACTED: {:?} kept out of the parsed result", m.redactions);
         }
     }
+    // Show what still stands between the parsed files and a frozen production profile.
+    // Metadata (hashes, hardware identity, calibration) would come from the build system
+    // and calibration runs; here we pass an empty-validated-limits metadata to see the
+    // full blocker list.
+    use smt_contract::degraded::{DegradedPolicy, PolicyFactor};
+    use smt_contract::evidence::{
+        BuildHash, CalibrationHash, ContentHash, HardwareIdentityHash, ProfileHash,
+        ProvenanceIdentity,
+    };
+    use smt_contract::fault::{default_policy_table, policy_table_fingerprint};
+    use smt_contract::physical_parameter::Identifier;
+    use smt_contract::profile::HardwareIdentity;
+    use smt_contract::runtime_contract::RuntimeContractLimits;
+    use smt_contract::time::WallClock;
+    use smt_migration::freeze_bridge::{readiness, ProfileMetadata};
+
+    let policies = default_policy_table();
+    let meta = ProfileMetadata {
+        identity: ProvenanceIdentity {
+            build: BuildHash(ContentHash([1; 32])),
+            profile: ProfileHash(ContentHash([2; 32])),
+            hardware: HardwareIdentityHash(ContentHash([3; 32])),
+            calibration: CalibrationHash(ContentHash([4; 32])),
+            policy_fingerprint: policy_table_fingerprint(&policies),
+        },
+        hardware: HardwareIdentity {
+            board_serial: Identifier("STM32F407-0001".into()),
+            firmware_build: Identifier("fw-0.1.0".into()),
+            protocol_version: Identifier("smt-v1".into()),
+            drive_model: Identifier("Haijie".into()),
+            qualified_baud_rate: 115_200,
+        },
+        runtime_limits: RuntimeContractLimits::provisional(),
+        degraded_policy: DegradedPolicy {
+            velocity_factor: PolicyFactor::new(0.3).expect("valid"),
+            acceleration_factor: PolicyFactor::new(0.3).expect("valid"),
+            placement_permitted: false,
+        },
+        calibration: Vec::new(),
+        now: WallClock::from_unix_millis(1_700_000_000_000),
+        validated_axis_limits: Vec::new(),
+    };
+    let r = readiness(&files, &meta);
+    println!();
+    println!(
+        "freeze readiness: {} ({} blocker(s))",
+        if r.is_ready() { "READY" } else { "NOT READY" },
+        r.blockers.len()
+    );
+
     ExitCode::SUCCESS
 }

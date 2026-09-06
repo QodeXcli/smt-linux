@@ -48,6 +48,23 @@ operator account name**. `smt-migration::machine::parse` redacts the fingerprint
 path before storing anything, and the committed fixtures exclude those files. None of
 that material is in the repository.
 
+### The chain now reaches the freeze gate
+
+`smt_migration::freeze_bridge` connects the parsed files to
+`smt_contract::profile::freeze`. Running it on the real files reports **NOT READY** with
+a full list of blockers — every reason a production profile cannot yet be frozen, in one
+place rather than one refusal at a time:
+
+- migrated X/Y limits are present but **unvalidated** (they worked on the legacy firmware,
+  not re-measured here);
+- Z/R travel limits are undocumented, and per-axis velocities/accelerations have no
+  validated source (the speed units are an open gap);
+- the authoritative migration gaps (`legacy_snapshot().blocking_gaps()`) remain open.
+
+This is the gate doing its job: a profile cannot be frozen on unvalidated numbers or an
+unfinished migration. `try_freeze` returns the refusal; `readiness` returns the whole
+blocker set. Closing them is re-measurement work on the machine, not more parsing.
+
 ### What is still open
 
 The genuinely-unresolved questions remain in

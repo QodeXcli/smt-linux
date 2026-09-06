@@ -1,0 +1,31 @@
+# Example `smt` configuration, pointed at the repository's redacted real-file fixtures so
+# every subcommand runs with no hardware:  smt --config smt.example.toml dry-run
+#
+# Copy to `smt.toml` and point `params_dir` / `job_file` at the machine's own export.
+# Values under [cycle] MUST come from the machine; these are only the fixture's numbers.
+
+params_dir = "smt-migration/tests/fixtures"
+job_file   = "smt-job/tests/fixtures/lswj-sample.txt"
+
+[serial]
+# Leave empty until a real run is permitted. The app never opens a port on a refused run.
+port = ""
+baud = 115200
+
+[cycle]
+safe_z_mm  = 0.0
+pick_z_mm  = 12.0
+place_z_mm = 11.5
+settle_ms  = 60
+purge_ms   = 100     # must lie within the contract's qualified 80–200 ms window
+profile    = "scurve"
+
+# No [limits] section: the planner uses its NON-AUTHORITATIVE placeholder and the plan is
+# marked so. Add validated, machine-measured numbers here before any real run:
+# [limits]
+# x = [v_max_mm_s, a_max_mm_s2, j_max_mm_s3]
+# y = [ ... ]
+# z = [ ... ]
+# r = [v_max_deg_s, a_max_deg_s2, j_max_deg_s3]
+
+checkpoint_dt_s = 0.002

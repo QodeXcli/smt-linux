@@ -1,0 +1,253 @@
+//! The structured report every subcommand produces.
+//!
+//! One shape, rendered two ways: human-readable text for the terminal and JSON for
+//! tooling. The report is deliberately *complete* rather than terse — on a machine with
+//! no hardware E-stop, the list of what is blocking a real run is the most important
+//! thing the app can print, and it is never abbreviated.
+
+use serde::{Deserialize, Serialize};
+
+/// A gate's verdict: something that must be true before the machine may move for real.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GateVerdict {
+    /// Short stable name, e.g. `limits_authoritative`.
+    pub gate: String,
+    /// Whether it passed.
+    pub passed: bool,
+    /// Why, in operator language. Always populated, pass or fail.
+    pub detail: String,
+    /// `true` for gates that stand in for a missing hardware safety function.
+    pub safety_relevant: bool,
+}
+
+/// Summary of a parsed job.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct JobSummary {
+    /// Placement rows in the file.
+    pub tasks: usize,
+    /// Of which enabled.
+    pub enabled: usize,
+    /// Positioned feeder slots.
+    pub feeder_slots: usize,
+    /// Of which loaded.
+    pub feeders_loaded: usize,
+    /// Panel copies.
+    pub panel_copies: usize,
+    /// Enabled placements × panel copies.
+    pub total_placements: usize,
+    /// Every cross-check defect, rendered.
+    pub defects: Vec<String>,
+    /// How many secret fields the scrubber redacted from the trailer. Non-zero on the
+    /// real files — proof the scrubber fired.
+    pub redactions: usize,
+}
+
+/// Summary of a motion plan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanSummary {
+    /// Fetch strategy used.
+    pub strategy: String,
+    /// Placements that produced a cycle.
+    pub placed: usize,
+    /// Program duration, seconds.
+    pub duration_s: f64,
+    /// Ops in the program.
+    pub ops: usize,
+    /// Ops flagged safety-relevant (valve commands, descents into the work).
+    pub safety_relevant_ops: usize,
+    /// Checkpoints sampled.
+    pub checkpoints: usize,
+    /// Feeder changes under the chosen strategy vs naive file order.
+    pub feeder_changes: usize,
+    /// Naive file-order feeder changes, for comparison.
+    pub feeder_changes_file_order: usize,
+    /// Whether the plan is fit to drive the real machine.
+    pub production_ready: bool,
+    /// Every plan defect, rendered.
+    pub defects: Vec<String>,
+}
+
+/// Summary of the migration → freeze readiness check.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ReadinessSummary {
+    /// Whether a production profile could be frozen now. Currently always `false`.
+    pub ready: bool,
+    /// Every blocker, rendered, so the path to production is visible at once.
+    pub blockers: Vec<String>,
+}
+
+/// Summary of a simulated supervisory run over a loopback link.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct DryRunSummary {
+    /// Supervisory cycles executed.
+    pub cycles: u64,
+    /// Machine state reached at the end, rendered.
+    pub final_state: String,
+    /// Whether the supervisor issued a stop at any point.
+    pub stop_issued: bool,
+    /// Link proof at the end, rendered.
+    pub link: String,
+    /// The operator command outcomes observed, in order.
+    pub command_log: Vec<String>,
+}
+
+/// The whole report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunReport {
+    /// Which subcommand produced it.
+    pub command: String,
+    /// The safety residuals active on this machine, rendered. Never empty.
+    pub safety_residuals: Vec<String>,
+    /// Production gates and their verdicts.
+    pub gates: Vec<GateVerdict>,
+    /// Present when a job was parsed.
+    pub job: Option<JobSummary>,
+    /// Present when a plan was built.
+    pub plan: Option<PlanSummary>,
+    /// Present when readiness was evaluated.
+    pub readiness: Option<ReadinessSummary>,
+    /// Present when a dry run was executed.
+    pub dry_run: Option<DryRunSummary>,
+    /// Whether a real run would be permitted right now.
+    pub real_run_permitted: bool,
+}
+
+impl RunReport {
+    /// Every gate passed.
+    #[must_use]
+    pub fn all_gates_pass(&self) -> bool {
+        self.gates.iter().all(|g| g.passed)
+    }
+
+    /// Serialise as pretty JSON.
+    ///
+    /// # Errors
+    /// Only if serialisation itself fails, which for this plain data does not happen.
+    pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Render for a terminal.
+    #[must_use]
+    pub fn render_text(&self) -> String {
+        let mut out = String::new();
+        let mut line = |s: String| {
+            out.push_str(&s);
+            out.push('\n');
+        };
+        line(format!("== smt {} ==", self.command));
+
+        line("\n⚠ SAFETY RESIDUALS (this machine, as built)".to_owned());
+        for r in &self.safety_residuals {
+            line(format!("  ⚠ {r}"));
+        }
+
+        if let Some(j) = &self.job {
+            line("\nJOB".to_owned());
+            line(format!(
+                "  {} placements ({} enabled) × {} panel copies = {} physical placements",
+                j.tasks, j.enabled, j.panel_copies, j.total_placements
+            ));
+            line(format!("  {} feeder slots, {} loaded", j.feeder_slots, j.feeders_loaded));
+            line(format!("  trailer secrets redacted: {}", j.redactions));
+            if j.defects.is_empty() {
+                line("  cross-check: clean".to_owned());
+            } else {
+                line(format!("  cross-check: {} defect(s)", j.defects.len()));
+                for d in &j.defects {
+                    line(format!("    - {d}"));
+                }
+            }
+        }
+
+        if let Some(p) = &self.plan {
+            line("\nPLAN".to_owned());
+            line(format!("  strategy: {}", p.strategy));
+            line(format!(
+                "  {} placed, {:.2} s, {} ops ({} safety-relevant), {} checkpoints",
+                p.placed, p.duration_s, p.ops, p.safety_relevant_ops, p.checkpoints
+            ));
+            line(format!(
+                "  feeder changes: {} (file order would be {})",
+                p.feeder_changes, p.feeder_changes_file_order
+            ));
+            line(format!("  production-ready: {}", if p.production_ready { "yes" } else { "NO" }));
+            for d in &p.defects {
+                line(format!("    - {d}"));
+            }
+        }
+
+        if let Some(r) = &self.readiness {
+            line("\nPROFILE READINESS".to_owned());
+            if r.ready {
+                line("  READY".to_owned());
+            } else {
+                line(format!("  NOT READY ({} blocker(s))", r.blockers.len()));
+                for b in &r.blockers {
+                    line(format!("    - {b}"));
+                }
+            }
+        }
+
+        if let Some(d) = &self.dry_run {
+            line("\nDRY RUN (loopback link, no hardware)".to_owned());
+            line(format!("  {} cycles, final state {}", d.cycles, d.final_state));
+            line(format!("  stop issued: {}", d.stop_issued));
+            line(format!("  link: {}", d.link));
+            for c in &d.command_log {
+                line(format!("    {c}"));
+            }
+        }
+
+        if !self.gates.is_empty() {
+            line("\nPRODUCTION GATES".to_owned());
+            for g in &self.gates {
+                let mark = if g.passed { "PASS" } else { "FAIL" };
+                let flag = if g.safety_relevant { " ⚠" } else { "" };
+                line(format!("  [{mark}] {}{flag}: {}", g.gate, g.detail));
+            }
+            line(format!(
+                "\nREAL RUN PERMITTED: {}",
+                if self.real_run_permitted { "yes" } else { "NO" }
+            ));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_round_trips() {
+        let mut r = RunReport { command: "plan".into(), ..Default::default() };
+        r.safety_residuals.push("No hardware E-stop".into());
+        r.gates.push(GateVerdict {
+            gate: "limits_authoritative".into(),
+            passed: false,
+            detail: "placeholder limits".into(),
+            safety_relevant: true,
+        });
+        let json = r.to_json().expect("serialises");
+        let back: RunReport = serde_json::from_str(&json).expect("deserialises");
+        assert_eq!(back, r);
+        assert!(!back.all_gates_pass());
+    }
+
+    #[test]
+    fn text_render_always_shows_residuals_and_gate_verdicts() {
+        let mut r = RunReport { command: "run".into(), ..Default::default() };
+        r.safety_residuals.push("No hardware E-stop".into());
+        r.gates.push(GateVerdict {
+            gate: "residuals_acknowledged".into(),
+            passed: false,
+            detail: "nobody has acknowledged".into(),
+            safety_relevant: true,
+        });
+        let text = r.render_text();
+        assert!(text.contains("⚠ No hardware E-stop"));
+        assert!(text.contains("[FAIL] residuals_acknowledged ⚠"));
+        assert!(text.contains("REAL RUN PERMITTED: NO"));
+    }
+}

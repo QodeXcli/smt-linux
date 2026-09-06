@@ -1,0 +1,28 @@
+//! # smt-app
+//!
+//! The host application: the one process that composes every layer beneath it —
+//! migration, job, planner, supervisor, link — into a command line. It sits at the top
+//! of the one-way dependency graph (Axiom A8) and is depended on by nothing.
+//!
+//! ## What it will and will not do today
+//!
+//! It **will** parse the real board program, build and simulate a motion plan, evaluate
+//! profile-freeze readiness, and drive the supervisor over a loopback link end to end.
+//! It **will not** move the machine: [`gates`] enumerates the production gates, and a
+//! real run is refused until every one passes. Today every gate correctly fails, and the
+//! app's most important output is the exact list of why. No serial port is ever opened
+//! on a refused run.
+//!
+//! ## ⚠ Safety — no hardware E-stop
+//!
+//! This machine has **no dual-channel hardware E-stop that cuts motor power
+//! independently of firmware**. Every report this app prints leads with the standing
+//! safety residuals, and the gates that stand in for missing hardware safety functions
+//! are marked `safety_relevant`. Nothing here may be read as a stop guarantee.
+
+#![cfg_attr(test, allow(clippy::indexing_slicing))]
+
+pub mod config;
+pub mod gates;
+pub mod pipeline;
+pub mod report;

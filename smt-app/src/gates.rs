@@ -1,0 +1,216 @@
+//! The production gates: everything that must be true before the machine may move.
+//!
+//! A gate is a *fact about readiness*, evaluated from typed inputs and rendered with a
+//! reason either way. Gates never fix anything — they refuse, and they say why. Several
+//! of them stand in for hardware safety functions this machine does not have, and those
+//! are flagged so the report cannot make a software check look like a hardware one.
+
+use smt_contract::safety_state::{ResidualAcknowledgement, SafetyResidual, SafetySnapshot};
+use smt_contract::time::CycleStamp;
+
+use crate::report::GateVerdict;
+
+/// The typed facts the gates are evaluated from. Each is produced by the pipeline from
+/// real data; none is a default.
+#[derive(Debug, Clone, Default)]
+pub struct GateInputs {
+    /// Whether the motion limits in force are asserted validated (not the placeholder).
+    pub limits_authoritative: bool,
+    /// Whether the cycle parameters are internally consistent (`CycleParams::problems`).
+    pub cycle_params_consistent: bool,
+    /// Result of the migration → freeze readiness check: `None` if this subcommand did
+    /// not evaluate it, `Some(0)` if a profile can be frozen, `Some(n)` for n blockers.
+    /// Tri-state on purpose: "not evaluated" must never be rendered as "0 blockers".
+    pub profile_blockers: Option<usize>,
+    /// Whether the plan is fit to drive the machine (`Plan::is_production_ready`).
+    pub plan_ready: Option<bool>,
+    /// The operator's acknowledgement of the standing safety residuals, if any.
+    pub acknowledgement: Option<ResidualAcknowledgement>,
+    /// Whether a real transport is configured (a non-empty serial port).
+    pub transport_configured: bool,
+}
+
+/// The safety residuals **active** on the machine as built, taken from the contract's
+/// own snapshot rather than a constant.
+///
+/// This matters: `SafetyResidual::AS_BUILT` lists the four wiring facts, but the
+/// snapshot adds `UnverifiedRotationFeedback` while the R-axis feedback question is
+/// open — so five are active today. An acknowledgement that covers only the constant is
+/// rejected by the supervisor, and this app must judge acknowledgements by the same set
+/// the supervisor does, or its own gate would pass what the supervisor refuses. The
+/// cycle stamp does not influence which residuals are active.
+#[must_use]
+pub fn active_residuals() -> Vec<SafetyResidual> {
+    SafetySnapshot::as_built(CycleStamp(0)).residuals()
+}
+
+/// The active safety residuals, rendered for the report. Never empty on this machine.
+#[must_use]
+pub fn residual_lines() -> Vec<String> {
+    active_residuals().iter().map(|r| r.describe().to_owned()).collect()
+}
+
+/// Evaluate every gate. The order is the order an operator should fix them in.
+#[must_use]
+pub fn evaluate(inputs: &GateInputs) -> Vec<GateVerdict> {
+    let mut gates = Vec::new();
+
+    // ⚠ Stands in for a hardware safety function: with no E-stop, the operator's
+    // informed acknowledgement is the only thing between them and the gantry.
+    let active = active_residuals();
+    let (passed, detail) = match &inputs.acknowledgement {
+        Some(ack) if ack.covers(&active) => (
+            true,
+            format!("acknowledged by {} ({} residuals)", ack.operator_id, ack.acknowledged.len()),
+        ),
+        Some(ack) => (
+            false,
+            format!("acknowledgement by {} does not cover every active residual", ack.operator_id),
+        ),
+        None => (
+            false,
+            "no operator has acknowledged that the only stop available is a software one"
+                .to_owned(),
+        ),
+    };
+    gates.push(GateVerdict {
+        gate: "residuals_acknowledged".into(),
+        passed,
+        detail,
+        safety_relevant: true,
+    });
+
+    // ⚠ Placeholder limits are deliberately slow, but they are still not the machine's.
+    gates.push(GateVerdict {
+        gate: "limits_authoritative".into(),
+        passed: inputs.limits_authoritative,
+        detail: if inputs.limits_authoritative {
+            "motion limits asserted validated on the machine".into()
+        } else {
+            "motion limits are the non-authoritative placeholder; measure and validate them".into()
+        },
+        safety_relevant: true,
+    });
+
+    gates.push(GateVerdict {
+        gate: "cycle_params_consistent".into(),
+        passed: inputs.cycle_params_consistent,
+        detail: if inputs.cycle_params_consistent {
+            "safe height clears the work; purge pulse within the qualified window".into()
+        } else {
+            "cycle parameters are inconsistent (safe height or purge window)".into()
+        },
+        safety_relevant: true,
+    });
+
+    let (passed, detail) = match inputs.profile_blockers {
+        Some(0) => (true, "a production profile can be frozen from the migrated data".to_owned()),
+        Some(n) => {
+            (false, format!("profile NOT READY: {n} blocker(s) — see the readiness section"))
+        }
+        None => (
+            false,
+            "profile readiness not evaluated by this subcommand (use `readiness` or `run`)"
+                .to_owned(),
+        ),
+    };
+    gates.push(GateVerdict {
+        gate: "profile_frozen".into(),
+        passed,
+        detail,
+        safety_relevant: false,
+    });
+
+    let (passed, detail) = match inputs.plan_ready {
+        Some(true) => (true, "plan has no defects".to_owned()),
+        Some(false) => (false, "plan carries defects — see the plan section".to_owned()),
+        None => (false, "no plan was built".to_owned()),
+    };
+    gates.push(GateVerdict {
+        gate: "plan_production_ready".into(),
+        passed,
+        detail,
+        safety_relevant: false,
+    });
+
+    gates.push(GateVerdict {
+        gate: "transport_configured".into(),
+        passed: inputs.transport_configured,
+        detail: if inputs.transport_configured {
+            "serial port configured".into()
+        } else {
+            "no serial port configured; only a loopback dry run is possible".into()
+        },
+        safety_relevant: false,
+    });
+
+    gates
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smt_contract::time::WallClock;
+
+    #[test]
+    fn as_built_machine_fails_every_gate_with_a_reason() {
+        let gates = evaluate(&GateInputs::default());
+        assert!(!gates.is_empty());
+        assert!(gates.iter().all(|g| !g.passed), "nothing is ready as built");
+        assert!(gates.iter().all(|g| !g.detail.is_empty()), "every refusal says why");
+        assert!(
+            gates.iter().any(|g| g.gate == "residuals_acknowledged" && g.safety_relevant),
+            "the acknowledgement gate is safety-relevant"
+        );
+    }
+
+    #[test]
+    fn a_partial_acknowledgement_does_not_pass() {
+        let ack = ResidualAcknowledgement {
+            operator_id: "op".into(),
+            at: WallClock::from_unix_millis(0),
+            acknowledged: vec![SafetyResidual::NoHardwareEstop],
+        };
+        let gates = evaluate(&GateInputs { acknowledgement: Some(ack), ..Default::default() });
+        let g = gates.iter().find(|g| g.gate == "residuals_acknowledged").unwrap();
+        assert!(!g.passed, "one of four residuals is not an acknowledgement");
+    }
+
+    #[test]
+    fn acknowledging_only_the_as_built_constant_is_not_enough() {
+        // AS_BUILT has four entries; the snapshot adds UnverifiedRotationFeedback, so an
+        // acknowledgement of the constant alone must be refused — as the supervisor
+        // refuses it. This is the bug the dry run caught.
+        let ack = ResidualAcknowledgement {
+            operator_id: "op".into(),
+            at: WallClock::from_unix_millis(0),
+            acknowledged: SafetyResidual::AS_BUILT.to_vec(),
+        };
+        let gates = evaluate(&GateInputs { acknowledgement: Some(ack), ..Default::default() });
+        assert!(!gates.iter().find(|g| g.gate == "residuals_acknowledged").unwrap().passed);
+        assert!(active_residuals().contains(&SafetyResidual::UnverifiedRotationFeedback));
+    }
+
+    #[test]
+    fn a_full_acknowledgement_passes_that_gate_only() {
+        let ack = ResidualAcknowledgement {
+            operator_id: "op".into(),
+            at: WallClock::from_unix_millis(0),
+            acknowledged: active_residuals(),
+        };
+        let gates = evaluate(&GateInputs { acknowledgement: Some(ack), ..Default::default() });
+        assert!(gates.iter().find(|g| g.gate == "residuals_acknowledged").unwrap().passed);
+        assert!(!gates.iter().find(|g| g.gate == "limits_authoritative").unwrap().passed);
+    }
+
+    #[test]
+    fn residual_lines_lead_with_the_missing_estop() {
+        let lines = residual_lines();
+        assert_eq!(lines.len(), active_residuals().len());
+        assert!(
+            lines.len() > SafetyResidual::AS_BUILT.len(),
+            "the active set exceeds the constant"
+        );
+        assert!(lines[0].contains("No hardware E-stop"));
+    }
+}

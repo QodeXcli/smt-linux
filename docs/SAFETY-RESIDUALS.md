@@ -111,10 +111,24 @@ If there is one shared vacuum sensor, then `pneumatic::VacuumInterlock` can prov
 - `FaultCode::VacuumDrop` would identify the machine, not the offending nozzle, so the
   isolation the fault policy assumes is weaker than it appears.
 
-**Status: unresolved.** To close it, determine at the machine whether each head has its
-own vacuum transducer or the manifold has one shared sensor. Until then, no code may
-claim per-head seating verification, and `pneumatic::PneumaticBank` documents this
-explicitly. Single-head-at-a-time picking is the only mode with sound verification.
+**The masking mechanism, concretely.** Suppose all eight tubes feed one manifold with one
+transducer, and heads 2–8 pick their parts and seal fully. If head 1 picks *nothing*, its
+open nozzle is a leak — but a single small nozzle (an 0402-class tip) is a small leak, and
+the pump's capacity can compensate it, holding the *total* manifold pressure below the
+`150` trip threshold. The machine then believes all eight parts were picked, and head 1
+places nothing, leaving an empty pad on the solder. This is a first-order quality defect
+that the current single-threshold interlock is structurally unable to see.
+
+**What to look for at the machine.** On the head carriage, near each nozzle: is there a
+small board carrying a pressure sensor — a piezoresistive MPX-series part, or a 3-pin
+analog / I2C digital sensor? Or do the tubes run straight to the `H103-DM` valves and
+then to a single vacuum sensor on the chassis? The first means per-head sensing exists
+and the interlock can be made per-head; the second confirms the shared-sensor hazard
+above.
+
+**Status: unresolved.** Until it is, no code may claim per-head seating verification, and
+`pneumatic::PneumaticBank` documents this explicitly. Single-head-at-a-time picking is
+the only mode with sound verification.
 
 ## Residual: gantry racking is prevented by construction, but not detected
 
@@ -124,9 +138,21 @@ single logical `Y`, and the board layer drives both Y1/Y2 step pins from it in o
 register write, so "step Y1 only" cannot be expressed.
 
 That prevents racking **by command**. It does not detect racking that occurs anyway — a
-drive faulting, losing steps, or the mechanism binding. Both Y servos carry encoders, so
-a runtime comparison of Y1 against Y2 feedback (tripping a fault past a threshold) is
-still required.
+drive's fuse blowing, an encoder cable breaking, a belt slipping, or the mechanism
+binding. Both Y servos carry encoders, so a runtime comparison of Y1 against Y2 feedback
+is still required.
+
+**The detection spec, once both encoders reach the MCU.** A supervisory task in RTIC at
+a fixed period (on the order of 1 ms) computes
+
+    Δ_rack = | CNT_Y1 − CNT_Y2 |
+
+from the two hardware encoder counters. If Δ_rack exceeds a critical bound — on the
+order of 0.5 mm of angular slip, converted to counts through the encoder resolution —
+the firmware must stop **immediately** by de-asserting the drivers' Enable line, not by
+merely ceasing to feed setpoints (a running step ISR would otherwise keep pulsing).
+The threshold and the period are to be set from the mechanism's real stiffness and
+encoder resolution, not guessed here.
 
 **Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. With
 no hardware E-stop, a racking condition would be stopped only by software that is still

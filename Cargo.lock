@@ -84,6 +84,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-firmware"
+version = "0.1.0"
+dependencies = [
+ "smt-protocol",
+]
+
+[[package]]
 name = "smt-link"
 version = "0.1.0"
 dependencies = [

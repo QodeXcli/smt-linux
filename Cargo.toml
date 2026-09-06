@@ -5,6 +5,7 @@ members = [
     "smt-protocol",
     "smt-migration",
     "smt-link",
+    "smt-firmware",
 ]
 
 [workspace.package]

@@ -1,0 +1,18 @@
+[package]
+name = "smt-firmware"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "STM32F407 firmware core: trajectory streaming, per-axis control, comms watchdog. no_std, host-testable; hardware behind a trait."
+
+[dependencies]
+smt-protocol = { path = "../smt-protocol", default-features = false }
+# no_std, no alloc, no cortex-m in the library. The bare-metal entry point (cortex-m-rt,
+# a memory.x linker script, panic handler) is a thin on-target shell documented in
+# lib.rs; it is intentionally NOT part of this crate so the whole thing builds and tests
+# on the host with no embedded toolchain. Does NOT depend on smt-contract (which uses
+# String/BTreeMap and is not no_std).
+
+[lints]
+workspace = true

@@ -446,8 +446,203 @@ impl VacuumInterlock {
     }
 }
 
+/// Which head (nozzle) a pneumatic command applies to.
+///
+/// The machine's control board carries `Z1..Z12` head connectors and twelve-way `吸气`
+/// (suction) and `吹气` (blow) solenoid headers, with eight heads currently populated —
+/// so a head index is a first-class part of every valve command, not an afterthought.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct HeadId(pub u8);
+
+/// Why a per-head pneumatic command was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PneumaticError {
+    /// The head index is outside the configured bank.
+    UnknownHead {
+        /// The rejected head.
+        head: HeadId,
+        /// How many heads the bank has.
+        heads: usize,
+    },
+    /// The underlying single-head interlock refused the command.
+    Refused(ValveRefusal),
+}
+
+/// The machine's pneumatics: one independent [`ValveBank`] per head.
+///
+/// # Why this is a composition, not a replacement
+///
+/// [`ValveBank`] models a **vacuum/purge pair with mutual exclusion**, which is exactly
+/// one head's pneumatics. What was wrong was not the type but its *use*: a single
+/// `ValveBank` was standing in for the whole machine, making mutual exclusion look
+/// machine-wide. It is not. Two heads may legitimately be in opposite states at the same
+/// instant — one holding a part under vacuum while another blows one off. Composing N
+/// banks keeps the per-head invariant enforced by construction while allowing the
+/// per-head independence the hardware actually has.
+///
+/// # ⚠ Open: vacuum sensing is not known to be per-head
+///
+/// The firmware exposes a single vacuum ADC reading, and the legacy tuning
+/// (`gdsj.txt`, seated/trip 156/150) is likewise a single pair of thresholds. If the
+/// machine has **one** vacuum sensor rather than one per head, then
+/// [`VacuumInterlock`] can only prove *some* nozzle is seated, never *which* — and a
+/// multi-head pick could not verify each part individually. This is unresolved and is
+/// recorded in `docs/SAFETY-RESIDUALS.md`; nothing here should be read as claiming
+/// per-head seating verification exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PneumaticBank<const N: usize> {
+    heads: [ValveBank; N],
+}
+
+impl<const N: usize> Default for PneumaticBank<N> {
+    fn default() -> Self {
+        Self::all_closed()
+    }
+}
+
+impl<const N: usize> PneumaticBank<N> {
+    /// Every head with both valves de-energised: the safe resting state.
+    #[must_use]
+    pub const fn all_closed() -> Self {
+        PneumaticBank { heads: [ValveBank::all_closed(); N] }
+    }
+
+    /// How many heads this bank covers.
+    #[must_use]
+    pub const fn heads(&self) -> usize {
+        N
+    }
+
+    /// One head's valve state.
+    ///
+    /// # Errors
+    /// [`PneumaticError::UnknownHead`] if the index is outside the bank.
+    pub fn head(&self, head: HeadId) -> Result<&ValveBank, PneumaticError> {
+        self.heads.get(head.0 as usize).ok_or(PneumaticError::UnknownHead { head, heads: N })
+    }
+
+    /// Command one head's valve, returning the updated bank.
+    ///
+    /// The per-head mutual exclusion is enforced by [`ValveBank::command`], so a command
+    /// that would open vacuum and purge together on the *same* head is refused. Other
+    /// heads are untouched.
+    ///
+    /// # ⚠ Safety-relevant path
+    /// Energising a valve is a physical action with no hardware interlock behind it:
+    /// this machine has no hardware E-stop, so a stuck or mis-commanded valve is undone
+    /// only by software that is still working.
+    ///
+    /// # Errors
+    /// [`PneumaticError::UnknownHead`] for a bad index, or
+    /// [`PneumaticError::Refused`] carrying the single-head refusal.
+    pub fn command(
+        &self,
+        head: HeadId,
+        valve: ValveId,
+        cmd: ValveCommand,
+    ) -> Result<Self, PneumaticError> {
+        let idx = head.0 as usize;
+        let current = self.heads.get(idx).ok_or(PneumaticError::UnknownHead { head, heads: N })?;
+        let updated = current.command(valve, cmd).map_err(PneumaticError::Refused)?;
+        let mut next = *self;
+        *next.heads.get_mut(idx).ok_or(PneumaticError::UnknownHead { head, heads: N })? = updated;
+        Ok(next)
+    }
+
+    /// Every head whose vacuum valve is currently energised.
+    pub fn heads_holding_vacuum(&self) -> impl Iterator<Item = HeadId> + '_ {
+        self.heads.iter().enumerate().filter_map(|(i, b)| {
+            (b.commanded(ValveId::VacuumPick) == ValveCommand::Energise).then_some(HeadId(i as u8))
+        })
+    }
+
+    /// De-energise every valve on every head. The state a stop must reach.
+    #[must_use]
+    pub const fn close_all(&self) -> Self {
+        Self::all_closed()
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // --- Per-head pneumatics (PneumaticBank) ---
+
+    #[test]
+    fn per_head_mutual_exclusion_is_enforced_but_heads_are_independent() {
+        let bank = PneumaticBank::<8>::all_closed();
+        // Head 0 takes vacuum.
+        let bank = bank
+            .command(HeadId(0), ValveId::VacuumPick, ValveCommand::Energise)
+            .expect("vacuum on head 0");
+        // The SAME head may not also blow — the per-head interlock refuses it.
+        let refused = bank.command(HeadId(0), ValveId::PurgeBlow, ValveCommand::Energise);
+        assert!(matches!(refused, Err(PneumaticError::Refused(_))), "same head: refused");
+
+        // A DIFFERENT head may blow at the same instant. This is the whole point: mutual
+        // exclusion is per head, not machine-wide.
+        let bank = bank
+            .command(HeadId(3), ValveId::PurgeBlow, ValveCommand::Energise)
+            .expect("head 3 blows while head 0 holds vacuum");
+        assert_eq!(
+            bank.head(HeadId(0)).unwrap().commanded(ValveId::VacuumPick),
+            ValveCommand::Energise
+        );
+        assert_eq!(
+            bank.head(HeadId(3)).unwrap().commanded(ValveId::PurgeBlow),
+            ValveCommand::Energise
+        );
+    }
+
+    #[test]
+    fn commanding_one_head_leaves_the_others_alone() {
+        let bank = PneumaticBank::<8>::all_closed()
+            .command(HeadId(5), ValveId::VacuumPick, ValveCommand::Energise)
+            .expect("head 5");
+        for h in 0..8u8 {
+            let expected = if h == 5 { ValveCommand::Energise } else { ValveCommand::DeEnergise };
+            assert_eq!(
+                bank.head(HeadId(h)).unwrap().commanded(ValveId::VacuumPick),
+                expected,
+                "head {h}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_head_is_refused_not_wrapped_around() {
+        let bank = PneumaticBank::<8>::all_closed();
+        let e = bank.command(HeadId(8), ValveId::VacuumPick, ValveCommand::Energise);
+        assert_eq!(e, Err(PneumaticError::UnknownHead { head: HeadId(8), heads: 8 }));
+        assert!(bank.head(HeadId(99)).is_err());
+    }
+
+    #[test]
+    fn heads_holding_vacuum_lists_exactly_those_energised() {
+        let bank = PneumaticBank::<8>::all_closed()
+            .command(HeadId(1), ValveId::VacuumPick, ValveCommand::Energise)
+            .unwrap()
+            .command(HeadId(6), ValveId::VacuumPick, ValveCommand::Energise)
+            .unwrap();
+        let holding: Vec<HeadId> = bank.heads_holding_vacuum().collect();
+        assert_eq!(holding, vec![HeadId(1), HeadId(6)]);
+    }
+
+    #[test]
+    fn close_all_drops_every_valve_on_every_head() {
+        let bank = PneumaticBank::<8>::all_closed()
+            .command(HeadId(0), ValveId::VacuumPick, ValveCommand::Energise)
+            .unwrap()
+            .command(HeadId(2), ValveId::PurgeBlow, ValveCommand::Energise)
+            .unwrap();
+        let stopped = bank.close_all();
+        assert_eq!(stopped.heads_holding_vacuum().count(), 0);
+        for h in 0..8u8 {
+            let b = stopped.head(HeadId(h)).unwrap();
+            assert_eq!(b.commanded(ValveId::VacuumPick), ValveCommand::DeEnergise);
+            assert_eq!(b.commanded(ValveId::PurgeBlow), ValveCommand::DeEnergise);
+        }
+    }
+
     use super::*;
 
     fn interlock() -> VacuumInterlock {

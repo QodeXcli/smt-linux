@@ -43,7 +43,18 @@ one capture tool and one decoder serve both the legacy machine during migration 
 new firmware in service. The legacy payload-layout unknowns are a migration concern for
 the *old* firmware, orthogonal to this.
 
-## The on-target shell (build separately for `thumbv7em-none-eabihf`)
+## The on-target shell — `firmware-stm32f407/` (compiles; not yet flashed)
+
+The bare-metal entry point now exists as the `firmware-stm32f407` crate, **excluded from
+the host workspace** so it builds only for the board. It compiles clean for
+`thumbv7em-none-eabihf` (≈8 KB release), but has not been run on hardware. See
+`firmware-stm32f407/README.md`. It provides: `main.rs` (`#[entry]` + a panic handler that
+cuts drives), `board.rs` (the `Hardware` impl over RM0090 registers), `safety.rs` (the
+raw drive cut usable from the panic handler), and `board_config.rs` (the pins to fill in
+from the schematic). Two peripherals — step generation and encoder feedback — are marked
+stubs, since they depend on the board's timer/pin assignment.
+
+### Build details
 
 This crate is pure logic; the bare-metal entry point is a thin shell kept out of the
 workspace so everything builds and tests on the host with no embedded toolchain. On the

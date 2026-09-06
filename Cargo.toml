@@ -7,6 +7,12 @@ members = [
     "smt-link",
     "smt-firmware",
 ]
+exclude = [
+    # Bare-metal target crate: builds only for thumbv7em-none-eabihf on the board,
+    # so it is kept out of the host workspace (it has no host target and needs a
+    # linker script). Build it from its own directory on the target toolchain.
+    "firmware-stm32f407",
+]
 
 [workspace.package]
 edition = "2021"

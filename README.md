@@ -28,6 +28,7 @@ pick, Hikvision + Halcon vision. Rust throughout, firmware and host.
 smt-contract/     Phase 0 contracts: types, proofs, policies. No I/O.
 smt-protocol/     Legacy binary protocol codec. no_std, dependency-free.
 smt-migration/    Parsers for the legacy parameter files -> typed smt-contract values.
+smt-link/         Host-side serial transport: codec over a byte transport -> SerialLinkProof.
 docs/             Architecture, legacy machine, safety, migration, capture.
 ```
 
@@ -39,7 +40,7 @@ and supervisor depend outward. Cycles are architecture defects.
 
 ```sh
 cargo build
-cargo test           # 219 tests
+cargo test           # 237 tests
 cargo clippy --all-targets
 cargo doc --open     # the module docs are the real reference
 ```

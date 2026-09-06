@@ -24,7 +24,13 @@ pub struct CommandId(pub u8);
 impl CommandId {
     /// `0x01` — query encoder positions, limit-switch state, and the vacuum pressure ADC.
     pub const GET_STATUS: CommandId = CommandId(0x01);
-    /// `0x10` — direct step-pulse generation, driving the STM32 TIM1/TIM8 PWM registers.
+    /// `0x10` — the axis-move command.
+    ///
+    /// The legacy report claimed this "drives the STM32 TIM1/TIM8 PWM registers". The
+    /// disassembled firmware shows otherwise: step pulses are software-toggled inside the
+    /// TIM2/3/5/7/9/10 update ISRs, and TIM1/TIM8 are barely referenced. See
+    /// `docs/FIRMWARE-FINDINGS.md`. The opcode number stands; the mechanism the report
+    /// attached to it does not.
     pub const MOVE_AXIS: CommandId = CommandId(0x10);
     /// `0x20` — advance component tape on feeder slots 1–12.
     pub const FEEDER_TRIGGER: CommandId = CommandId(0x20);

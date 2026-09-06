@@ -4,7 +4,7 @@
 //! camera that reads the PCB fiducials, and an upward **bottom component** camera that
 //! sees how the picked part sits on the nozzle. The [`Camera`] trait is what the pipeline
 //! drives; the real implementation binds the Hikvision MVS C SDK (see `crate::ffi`), and
-//! a [`MockCamera`] serves the tests.
+//! a `MockCamera` (test-only) serves the tests.
 
 use smt_contract::time::TimePoint;
 

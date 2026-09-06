@@ -7,6 +7,14 @@ traffic. This is how to get it.
 > the legacy machine is still working and untouched. Once its software or firmware is
 > replaced, the traffic that defines the protocol no longer exists to be recorded.
 
+> **Transport update (2026-09-06).** The disassembled firmware and the PC application
+> both show the control link is **UDP over Ethernet on the `192.168.1.x` network**
+> (board `192.168.1.116`, PC `192.168.1.106`), **not** the RS-232 link the legacy report
+> describes — see [FIRMWARE-FINDINGS.md](FIRMWARE-FINDINGS.md). This guide's capture
+> mechanics (Part B) are rewritten accordingly. The value-recovery choreography (Part C)
+> is transport-independent and unchanged. **This makes the capture easier**: Wireshark,
+> no hardware tap, nothing installed on the production PC.
+
 ## Why this cannot be done remotely
 
 The machine sits on a private LAN at a fixed local address. Anything running outside that
@@ -15,9 +23,9 @@ connection attempt to its SMB ports simply times out, because the address is not
 from outside the shop floor. Credentials do not change that; there is no path for them to
 travel over.
 
-Separately, the important half of this job is not a file copy at all. The serial capture
-requires the machine to be **physically running production** with a logger attached and
-someone recording what the operator did. That is hands-on work regardless of who has
+Separately, the important half of this job is not a file copy at all. The traffic capture
+requires the machine to be **physically running production** with a capture point on the
+control network and someone recording what the operator did. That is hands-on work regardless of who has
 network access.
 
 ## Part A — the parameter files
@@ -28,7 +36,7 @@ become the provenance of the whole calibration migration.
 | File | Contents |
 |---|---|
 | `fdsj.txt` | Feeder slot coordinates |
-| `pbsj.txt` | PCB table height-warping grid — **the 100 Z values, which the report omits** |
+| `pbsj.txt` | Panel array — 100 board X/Y positions (**not** a height grid; the report was wrong) |
 | `xjsj.txt` | Camera centre, pixel scale, distortion coefficients |
 | `xzsj.txt` | Nozzle baselines and offsets |
 | `gdsj.txt` | Vacuum thresholds |
@@ -40,40 +48,48 @@ On the Windows machine:
 certutil -hashfile fdsj.txt SHA256
 ```
 
-Copy the `.hex` firmware image and the main executable too, if they are accessible. They
-are the fallback if the serial capture proves unreadable.
+Copy the `.hex` firmware image and the main executable too, if they are accessible. The
+firmware has already been disassembled once ([FIRMWARE-FINDINGS.md](FIRMWARE-FINDINGS.md));
+keep the originals hashed alongside the parameter files.
 
 **Do not edit anything on that machine.** Copy only.
 
-## Part B — the serial capture
+## Part B — the network capture
 
-### Recommended: a passive hardware tap
+The controller PC talks to the board over **UDP on the `192.168.1.x` control network**.
+The capture is a Wireshark session; the only questions are *where* to put the capture
+point and *how* to keep the camera out of it.
 
-Use an RS-232 "Y" monitor cable or a passive tap into a second PC running a terminal
-logger. It sees the traffic without the production machine knowing anything happened.
+### Recommended: a mirror port or a passive Ethernet tap
 
-This is the recommended route because **it installs nothing on the only working machine
-you have.** A software port monitor means installing a filter driver on a Windows 7 box
-running your production line; if that goes wrong you have lost the machine and the data
-in the same afternoon.
+Put a second PC on a **SPAN/mirror port** of a managed switch carrying the control link,
+or on a **passive Ethernet tap** inline with the board's cable, and run Wireshark there.
+The production PC is untouched.
 
-A tap also gives you the two directions on separate channels, which matters — see
-"one direction per file" below.
+This is the recommended route for the same reason the serial tap was: **it installs
+nothing on the only working machine you have.** A capture driver on the Windows 7
+production box is a filter driver on your production line; if that goes wrong you have
+lost the machine and the data in the same afternoon.
 
-### Alternative: a software port monitor
+### Alternative: Wireshark on the controller PC
 
-If no tap is available, a COM-port monitoring utility can log the port while the legacy
-application holds it. Accept that this modifies the production machine, and take a full
-disk image first.
+If no mirror port or tap is available, install Wireshark/Npcap on the controller PC and
+capture on the NIC that carries `192.168.1.x` (**not** the `192.168.0.x` file-share NIC).
+Accept that this modifies the production machine, and take a full disk image first.
 
 ### Capture settings
 
-- 115200 baud, 8-N-1 — the documented configuration.
-- **Save raw bytes, not hex text and not a timestamped CSV.** The analyser reads a raw
-  byte dump. Most loggers default to a formatted view; find the "save as binary" option.
-- **One direction per file.** Host→MCU and MCU→host interleaved in one buffer halves the
-  analyser's signal, because a reply arriving mid-command looks like corruption. Name
-  them clearly, e.g. `capture-host-to-mcu.bin`.
+- Save as **pcap/pcapng**. Do not export to text or CSV; the payload bytes are what matter.
+- Capture filter: `host 192.168.1.116` — the board. Both directions may go in **one
+  file**: unlike serial, UDP datagrams carry source and destination addresses, so
+  host→board and board→host are separable after the fact. The old "one direction per
+  file" rule no longer applies.
+- **Keep the camera out.** The Hikvision camera is also GigE/UDP and may share the NIC;
+  its streaming (GVSP) traffic is enormous and will bury the control link. The board-host
+  filter above excludes it; once the control port is visible, tighten to
+  `host 192.168.1.116 and udp port <that port>`.
+- Note the UDP port(s) in use and whether each command is one datagram — both are inputs
+  to adapting the analyser (Part D).
 
 ## Part C — what to do while it records
 
@@ -110,6 +126,15 @@ Steps 2–4 are what turn "the payload is 4 bytes" into "the payload is a little
 ```sh
 cargo run --example analyse-capture -- capture-host-to-mcu.bin
 ```
+
+> **Adaptation needed.** `analyse-capture` was written for a *raw serial byte dump* and
+> looks for the `AA 55 … 0D 0A` framing in a continuous stream. Over UDP each datagram is
+> already a message boundary. First extract the payloads from the pcap
+> (`tshark -r capture.pcapng -Y 'udp' -T fields -e udp.payload`) and inspect them:
+> if the `AA 55` framing lives **inside** each payload, the analyser works on the
+> concatenated payloads as-is; if the application uses a different layout, the framing
+> assumptions are moot and the analyser needs a datagram-aware mode. Either is a small
+> follow-up once a pcap exists — do not guess which before seeing one.
 
 It reports which of the nine checksum conventions the traffic uses, the payload length
 per command, the axis encoding, and every warning worth knowing. Example output on a good
@@ -152,5 +177,5 @@ The machine will be moving under its own legacy software throughout. That softwa
 unchanged and is the one that has been running the line, so this is no more dangerous
 than a normal production day — but note that **there is no hardware E-stop on this
 machine** (see [SAFETY-RESIDUALS.md](SAFETY-RESIDUALS.md)). Stay clear of the gantry, and
-do not attempt to inject frames into the link while the legacy software is driving it. A
-passive tap cannot transmit; that is another reason to prefer one.
+do not attempt to inject datagrams into the link while the legacy software is driving
+it. A mirror port or passive tap cannot transmit; that is another reason to prefer one.

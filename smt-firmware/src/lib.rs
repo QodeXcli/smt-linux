@@ -49,6 +49,7 @@
 pub mod axis;
 pub mod hal;
 pub mod proto;
+pub mod stepgen;
 pub mod trajectory;
 pub mod watchdog;
 
@@ -218,7 +219,13 @@ impl<H: Hardware, const TRAJ_CAP: usize> Firmware<H, TRAJ_CAP> {
 
     /// Apply a per-axis setpoint, checking limits and following error. Returns `Some`
     /// with a stop report if any axis faults, `None` if all axes were commanded cleanly.
+    ///
+    /// Every axis is evaluated **before** any is commanded. A fault on the last axis
+    /// must not leave the earlier ones already driven at a new target: motion is
+    /// commanded as one coordinated vector or not at all. This is also what lets the
+    /// step generator keep the axes on the commanded line — see [`crate::stepgen`].
     fn apply_setpoint(&mut self, steps: [i32; AXES], frames_handled: u8) -> Option<TickReport> {
+        let mut targets = [0_i32; AXES];
         for i in 0..AXES {
             let axis = axis_at(i)?;
             let config = self.axes.get(i)?;
@@ -235,10 +242,12 @@ impl<H: Hardware, const TRAJ_CAP: usize> Firmware<H, TRAJ_CAP> {
                 // FollowingUnknown (open-loop R) means "cannot verify", recorded honestly
                 // and never treated as a positive all-clear.
                 AxisStatus::Ok | AxisStatus::FollowingUnknown => {
-                    self.hw.command_axis_steps(axis, config.clamp(target));
+                    *targets.get_mut(i)? = config.clamp(target);
                 }
             }
         }
+        // All axes cleared: commit the whole vector at once.
+        self.hw.command_axis_targets(targets);
         let _ = frames_handled;
         None
     }

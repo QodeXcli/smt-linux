@@ -22,9 +22,15 @@ use stm32f4xx_hal::pac;
 
 /// Owns the peripherals the control core drives. Constructed once in `init`.
 pub struct Board {
-    /// Latest commanded step target per axis. A step-generation ISR (see
-    /// `command_axis_steps`) consumes these; stored here so the ISR and the control loop
-    /// share one source of truth.
+    /// Latest commanded step target vector, written by the control loop and consumed by
+    /// the master-ticker step-generation ISR.
+    ///
+    /// # ⚠ Not yet safe to share with an ISR
+    /// Today nothing else touches this: there is no step ISR, so there is no race. The
+    /// moment one exists, a plain `[i32; AXES]` shared between the ISR and the control
+    /// loop is a **data race and undefined behaviour**. Before wiring the ISR this must
+    /// become either RTIC-managed resources (compile-time-checked sharing, the preferred
+    /// route) or explicit atomics / a critical section. This comment is the reminder.
     targets: [i32; AXES],
 }
 
@@ -119,21 +125,35 @@ impl Hardware for Board {
         bytes.len()
     }
 
-    fn command_axis_steps(&mut self, axis: Axis, target_steps: i32) {
-        // Record the target. STEP GENERATION IS NOT IMPLEMENTED HERE: on the real board a
-        // TIM1/TIM8 (advanced-timer) ISR should ramp step pulses toward `targets[axis]`
-        // with acceleration limiting, updating a DIR pin from the sign of the remaining
-        // distance. That ISR reads `targets` and drives the step outputs; wiring it is
-        // the main on-board task and depends on your timer/pin assignment.
-        self.targets[axis_index(axis)] = target_steps;
+    fn command_axis_targets(&mut self, targets: [i32; AXES]) {
+        // Record the whole target vector. STEP PULSE OUTPUT IS NOT WIRED HERE YET.
+        //
+        // The generation *algorithm* is done and host-tested: `smt_firmware::stepgen`
+        // implements the coordinated Bresenham master-ticker loop. What remains is
+        // board-specific and needs the schematic:
+        //   1. a fixed-rate timer (e.g. TIM6/TIM7, a simple basic timer) raising an
+        //      interrupt at F_tick, which calls `StepGen::tick(self.targets)`;
+        //   2. writing the resulting per-axis step/dir onto the real pins via `BSRR`.
+        //
+        // Deliberately NOT one PWM timer per axis: independent timers drift out of
+        // phase and leave the commanded straight line. Also note only TIM1/TIM8 carry a
+        // repetition counter on this part, far too few for four axes.
+        self.targets = targets;
     }
 
     fn axis_feedback(&self, axis: Axis) -> Option<i32> {
         // ENCODER FEEDBACK IS NOT IMPLEMENTED HERE. For a closed-loop axis, configure a
-        // timer in encoder mode and return its counter as steps. For an OPEN-LOOP axis
-        // (possibly R — the unresolved hardware question) return `None`: the firmware
-        // must not receive a fabricated position, and `None` correctly disables
-        // following-error detection for that axis.
+        // timer in hardware encoder mode (never an interrupt per edge) and return its
+        // counter as steps.
+        //
+        // Timer budget on this part: only TIM2 and TIM5 are 32-bit, so at most two axes
+        // get an overflow-free counter. A 16-bit counter (TIM3/TIM4) needs its update
+        // interrupt to extend the count in software — cheap, since it fires once per
+        // 65536 counts, not per edge, but it must not be forgotten.
+        //
+        // For an OPEN-LOOP axis (possibly R — the unresolved hardware question) return
+        // `None`: the firmware must not receive a fabricated position, and `None`
+        // correctly disables following-error detection for that axis.
         let _ = axis;
         None
     }

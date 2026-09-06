@@ -6,8 +6,9 @@
 //! the logic. This is the only way this firmware can be tested at all without a board.
 //!
 //! The real implementation (on-target) wires these methods to peripherals:
-//! `now_ticks` → a free-running timer (e.g. TIM2 at a known rate); `command_axis_steps`
-//! → the TIM1/TIM8 step-pulse generators the legacy report names; `axis_feedback` → the
+//! `now_ticks` → a free-running timer (e.g. TIM2 at a known rate); `command_axis_targets`
+//! → the coordinated step generator driven by a fixed-rate master-ticker ISR (see
+//! [`crate::stepgen`]); `axis_feedback` → the
 //! quadrature encoder counters, or `None` for an open-loop axis; `read_limit` → GPIO;
 //! `read_vacuum_adc` → an ADC channel; `set_valve` → the relay outputs; `disable_drives`
 //! → whatever kills motion fastest on this board.
@@ -86,9 +87,16 @@ pub trait Hardware {
     /// Write bytes to the host UART, returning how many were accepted.
     fn write_host(&mut self, bytes: &[u8]) -> usize;
 
-    /// Command an axis to a step target. The step generator ramps toward it; this call
-    /// only sets the target.
-    fn command_axis_steps(&mut self, axis: Axis, target_steps: i32);
+    /// Command **all axes at once** to their step targets, indexed by [`axis_index`].
+    ///
+    /// Deliberately coordinated rather than one axis at a time: the step generator
+    /// ([`crate::stepgen`]) must see every axis's target together to keep them on the
+    /// commanded straight line. A per-axis interface structurally invites independent,
+    /// uncoordinated motion — two axes drifting out of phase leave the line, which a
+    /// placement machine cannot tolerate. Handing over the whole vector also makes the
+    /// call atomic: the axes can never be left half-updated by a fault discovered
+    /// partway through.
+    fn command_axis_targets(&mut self, targets: [i32; AXES]);
 
     /// Measured axis position in steps, or `None` for an axis with no encoder.
     ///
@@ -196,8 +204,8 @@ mod mock {
             self.host_out.extend_from_slice(bytes);
             bytes.len()
         }
-        fn command_axis_steps(&mut self, axis: Axis, target_steps: i32) {
-            self.commanded[super::axis_index(axis)] = target_steps;
+        fn command_axis_targets(&mut self, targets: [i32; super::AXES]) {
+            self.commanded = targets;
         }
         fn axis_feedback(&self, axis: Axis) -> Option<i32> {
             self.feedback[super::axis_index(axis)]
@@ -238,8 +246,9 @@ mod tests {
     #[test]
     fn mock_records_commands_and_disable() {
         let mut hw = MockHardware::new();
-        hw.command_axis_steps(Axis::X, 1234);
+        hw.command_axis_targets([1234, 5, 6, 7]);
         assert_eq!(hw.commanded[axis_index(Axis::X)], 1234);
+        assert_eq!(hw.commanded[axis_index(Axis::R)], 7);
         hw.set_valve(Valve::VacuumPick, true);
         assert!(hw.valves[0]);
         hw.disable_drives();

@@ -13,15 +13,26 @@
 //! with different timing, and [`crate::physical_parameter::PhysicalParameter::is_production_grade`]
 //! returns `false` for all of them on purpose.
 //!
-//! # This module is a *plan*, not a completed migration
+//! # Ground truth has arrived — the real files corrected the report
 //!
-//! What is encoded here is everything the reverse-engineering report actually states.
-//! The report is a summary; the authoritative source is the files themselves on the
-//! legacy Windows host. [`LegacyCalibrationSnapshot::gaps`] enumerates, as data, every
-//! place where the report is incomplete, ambiguous, or internally inconsistent — and
-//! there are more of those than the report's confident formatting suggests. Each gap
-//! names what must be done to close it. Nothing in this module guesses a value it does
-//! not have: a missing number is a [`MigrationGap`], never a plausible default.
+//! This module began as a *plan* built from the reverse-engineering report. The actual
+//! exported parameter files are now parsed by the `smt-migration` crate, and they
+//! corrected the report on several points that were wrong, not merely incomplete:
+//!
+//! - **`pbsj.txt` is a panel array, not a height-warping grid.** The report called it a
+//!   "100-point surface matrix"; it is 100 board X/Y positions in a 10×10 layout, with
+//!   no Z at all. The "100 missing Z values" this module once listed as a blocking gap
+//!   never existed. Modelled now as [`PanelArray`].
+//! - **There are 80 feeder positions, not 12.** The full table is in `fdsj.txt`.
+//! - **`fzku.txt` column 2 is the nozzle number, not "Head Speed".** Confirmed by the
+//!   real values (501/503/505/507).
+//! - **Nozzle identity is configured per head** in `xzsj.txt` (`无` = empty station).
+//! - **Feeder slot Z is an offset** — it is `0` in all 80 rows.
+//!
+//! Those gaps are resolved below. What remains in [`LegacyCalibrationSnapshot::gaps`] is
+//! the genuinely-still-open set, and nothing here guesses a value it does not have: a
+//! missing number is a [`MigrationGap`], never a plausible default. The executable
+//! migration, with the real data and its own tests, is `smt-migration`.
 //!
 //! # Uncertainty is derived from the file's own resolution
 //!
@@ -41,8 +52,8 @@ use serde::{Deserialize, Serialize};
 pub enum LegacyFile {
     /// `fdsj.txt` — feeder slot coordinates.
     Feeder,
-    /// `pbsj.txt` — PCB table height-warping grid.
-    HeightWarp,
+    /// `pbsj.txt` — panelize data: a 10x10 array of 100 board X/Y positions.
+    Panel,
     /// `xjsj.txt` — camera optical centre, pixel scale, distortion coefficients.
     Camera,
     /// `xzsj.txt` — nozzle baselines and offsets.
@@ -59,7 +70,7 @@ impl LegacyFile {
     pub const fn filename(self) -> &'static str {
         match self {
             LegacyFile::Feeder => "fdsj.txt",
-            LegacyFile::HeightWarp => "pbsj.txt",
+            LegacyFile::Panel => "pbsj.txt",
             LegacyFile::Camera => "xjsj.txt",
             LegacyFile::Nozzle => "xzsj.txt",
             LegacyFile::Vacuum => "gdsj.txt",
@@ -70,7 +81,7 @@ impl LegacyFile {
     /// Every file the migration must read.
     pub const ALL: [LegacyFile; 6] = [
         LegacyFile::Feeder,
-        LegacyFile::HeightWarp,
+        LegacyFile::Panel,
         LegacyFile::Camera,
         LegacyFile::Nozzle,
         LegacyFile::Vacuum,
@@ -164,36 +175,27 @@ pub struct CameraCalibration {
     pub distortion_y_raw: Vec<f64>,
 }
 
-/// The PCB table height-warping grid from `pbsj.txt`.
+/// The panel array from `pbsj.txt` (`拼版数据`).
 ///
-/// The report gives the grid's extent and point count but **not its 100 Z values**,
-/// which are the entire content. This type therefore models the grid's shape with an
-/// explicitly empty value set, so that no downstream code can mistake "we know the
-/// bounds" for "we have the surface".
+/// **This is not a height-warping grid.** The report described `pbsj.txt` as a
+/// "100-point surface matrix"; the real file is 100 board positions in a 10×10 layout,
+/// each an X and a Y and nothing else. There are no Z values, so there is no
+/// board-height correction to represent — only where each board sits. The full list of
+/// positions is parsed by `smt-migration`; this contract-level type carries the bounds
+/// and the count, which is what the constraint engine needs to check the array against
+/// the workspace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct HeightWarpGrid {
-    /// X of the first grid corner.
+pub struct PanelArray {
+    /// Minimum board X across the array.
     pub x_min: PhysicalParameter<f64>,
-    /// Y of the first grid corner.
+    /// Minimum board Y across the array.
     pub y_min: PhysicalParameter<f64>,
-    /// X of the opposite grid corner.
+    /// Maximum board X across the array.
     pub x_max: PhysicalParameter<f64>,
-    /// Y of the opposite grid corner.
+    /// Maximum board Y across the array.
     pub y_max: PhysicalParameter<f64>,
-    /// Number of surface points the report attributes to the grid.
-    pub point_count: StructuralParameter,
-    /// The Z values, in row-major order. **Empty until extracted from the legacy
-    /// file.** A grid with no Z values must never be used to correct a placement.
-    pub z_values: Vec<PhysicalParameter<f64>>,
-}
-
-impl HeightWarpGrid {
-    /// Whether this grid carries enough data to be used for height correction.
-    #[must_use]
-    pub fn is_usable(&self) -> bool {
-        !self.z_values.is_empty()
-            && i64::try_from(self.z_values.len()).is_ok_and(|n| n == self.point_count.value)
-    }
+    /// Number of board positions in the array (100 in the real file).
+    pub position_count: StructuralParameter,
 }
 
 /// One row of the component footprint library, `fzku.txt`.
@@ -206,10 +208,10 @@ impl HeightWarpGrid {
 pub struct ComponentFootprint {
     /// Package name as written in the file, e.g. `"0603"`, `"TQFP32"`.
     pub package: String,
-    /// The column headed "Head Speed", whose values (503, 505, 500) look far more like
-    /// the nozzle numbers in `xzsj.txt` than like any speed. Carried as a raw integer
-    /// pending confirmation — see the gap list.
-    pub head_speed_raw: i64,
+    /// Column 2. The report labelled it "Head Speed"; the real library confirms it is
+    /// the **nozzle number** for the package (501/503/505/507). Named `nozzle` now that
+    /// the mislabel is resolved.
+    pub nozzle: i64,
     /// Pick delay before the part is considered seated.
     pub pick_delay: PhysicalParameter<f64>,
     /// Whether the vacuum interlock is checked for this package. Note that it is
@@ -231,8 +233,8 @@ pub struct LegacyCalibrationSnapshot {
     pub nozzles: Vec<NozzleCalibration>,
     /// Camera calibration.
     pub camera: CameraCalibration,
-    /// Height-warping grid (shape only until extracted).
-    pub height_warp: HeightWarpGrid,
+    /// Panel array: board positions from `pbsj.txt`.
+    pub panel: PanelArray,
     /// Component footprint library.
     pub footprints: Vec<ComponentFootprint>,
 }
@@ -363,28 +365,26 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
         distortion_y_raw: vec![14.7, -0.4, 24.5, 0.0, -3.7, 0.0, 6.6, -0.7],
     };
 
-    let height_warp = HeightWarpGrid {
-        x_min: mm(-62.37, "pbsj.txt:grid.x_min")?,
-        y_min: mm(-212.68, "pbsj.txt:grid.y_min")?,
-        x_max: mm(10.00, "pbsj.txt:grid.x_max")?,
-        y_max: mm(-297.92, "pbsj.txt:grid.y_max")?,
-        point_count: StructuralParameter::new("pbsj.txt:grid.point_count", 100, 1, 10_000)?,
-        // Deliberately empty: the report does not contain the surface.
-        z_values: Vec::new(),
+    let panel = PanelArray {
+        x_min: mm(-62.37, "pbsj.txt:panel.x_min")?,
+        y_min: mm(-297.92, "pbsj.txt:panel.y_min")?,
+        x_max: mm(10.00, "pbsj.txt:panel.x_max")?,
+        y_max: mm(-212.68, "pbsj.txt:panel.y_max")?,
+        position_count: StructuralParameter::new("pbsj.txt:panel.position_count", 100, 1, 10_000)?,
     };
 
     let footprint_rows: [(&str, i64, f64, bool, i64, i64); 5] = [
         ("0603", 503, 0.3, false, 2000, 2000),
         ("SOT-23", 503, 0.3, false, 2000, 2000),
         ("SO-16", 505, 1.0, false, 2000, 2000),
-        ("TQFP32", 500, 1.5, true, 500, 500),
-        ("STM32F407", 500, 1.5, true, 500, 500),
+        ("TQFP32", 507, 0.5, true, 500, 500),
+        ("STM32F407", 507, 0.5, true, 500, 500),
     ];
     let mut footprints = Vec::with_capacity(footprint_rows.len());
     for (package, head_speed_raw, delay_s, vacuum_check, zp, zpl) in footprint_rows {
         footprints.push(ComponentFootprint {
             package: package.to_owned(),
-            head_speed_raw,
+            nozzle: head_speed_raw,
             pick_delay: seconds_as_ms(delay_s, "fzku.txt:pick_delay")?,
             vacuum_check,
             z_pick_speed_raw: zp,
@@ -392,7 +392,7 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
         });
     }
 
-    Ok(LegacyCalibrationSnapshot { feeders, nozzles, camera, height_warp, footprints })
+    Ok(LegacyCalibrationSnapshot { feeders, nozzles, camera, panel, footprints })
 }
 
 impl LegacyCalibrationSnapshot {
@@ -406,28 +406,6 @@ impl LegacyCalibrationSnapshot {
     pub fn gaps(&self) -> Vec<MigrationGap> {
         vec![
             MigrationGap {
-                file: LegacyFile::HeightWarp,
-                field: "pbsj.txt:grid.z_values",
-                kind: GapKind::DataNotInReport,
-                detail: "The report gives the grid's corners and a point count of 100 but \
-                         none of the 100 Z values, which are its entire content. Board \
-                         height correction is impossible without them.",
-                resolution: "Read pbsj.txt from the legacy host and populate \
-                             HeightWarpGrid::z_values in row-major order; confirm the row/\
-                             column order against a known-tilted board before trusting it.",
-                blocks_production: true,
-            },
-            MigrationGap {
-                file: LegacyFile::Feeder,
-                field: "fdsj.txt:slot[8..=12]",
-                kind: GapKind::DataNotInReport,
-                detail: "Slots 8-12 are summarised as an X range (-415.00 to -330.00) \
-                         rather than listed. Interpolating them would place parts using \
-                         invented coordinates.",
-                resolution: "Read the individual slot rows from fdsj.txt.",
-                blocks_production: true,
-            },
-            MigrationGap {
                 file: LegacyFile::Feeder,
                 field: "fdsj.txt:slot.pick_angle",
                 kind: GapKind::InternalInconsistency,
@@ -436,18 +414,6 @@ impl LegacyCalibrationSnapshot {
                          signed, or the pick angle is not an R position.",
                 resolution: "Command a known R angle on the legacy machine and log the \
                              resulting frame; determine the sign convention empirically.",
-                blocks_production: true,
-            },
-            MigrationGap {
-                file: LegacyFile::Feeder,
-                field: "fdsj.txt:slot.z",
-                kind: GapKind::AmbiguousSemantics,
-                detail: "Pick Z is 0.00 for every documented slot, while the nozzle \
-                         baselines in xzsj.txt are around -24 mm. Slot Z is therefore \
-                         probably an offset from the nozzle baseline rather than an \
-                         absolute Z, but the report does not say so.",
-                resolution: "Confirm against the legacy software's pick sequence, or by \
-                             logging the Z setpoint it transmits for a slot pick.",
                 blocks_production: true,
             },
             MigrationGap {
@@ -470,10 +436,11 @@ impl LegacyCalibrationSnapshot {
                          stated polynomial form, no variable ordering, and no units. A \
                          coefficient list without its model cannot be applied; magnitudes \
                          spanning 0.0 to 27.4 suggest mixed terms.",
-                resolution: "Recover the distortion model from the legacy .NET assembly, or \
-                             abandon these coefficients and re-run a fresh camera \
-                             calibration on the new software. The latter is likely faster \
-                             and produces a validated result rather than a migrated one.",
+                resolution: "The Halcon calibration tuples (Mark.tup / xz.tup) ARE the \
+                             authoritative distortion model and should be used directly; \
+                             the loose coefficients in xjsj.txt are a redundant copy whose \
+                             polynomial form is unstated. Prefer the .tup files, or re-run \
+                             a fresh camera calibration to get a validated result.",
                 blocks_production: true,
             },
             MigrationGap {
@@ -490,26 +457,14 @@ impl LegacyCalibrationSnapshot {
             },
             MigrationGap {
                 file: LegacyFile::Footprint,
-                field: "fzku.txt:head_speed",
-                kind: GapKind::AmbiguousSemantics,
-                detail: "The column headed 'Head Speed' holds 503, 505 and 500 - values \
-                         that match the nozzle numbers in xzsj.txt (501/503/505) far better \
-                         than any speed. Reading a nozzle selection as a speed would drive \
-                         the head at a nonsensical rate.",
-                resolution: "Check whether each package's value corresponds to the nozzle \
-                             the legacy machine actually fits for it. Note 500 is not among \
-                             the known nozzle numbers, so a third meaning is possible.",
-                blocks_production: true,
-            },
-            MigrationGap {
-                file: LegacyFile::Footprint,
                 field: "fzku.txt:pick_delay",
                 kind: GapKind::InternalInconsistency,
-                detail: "The library gives 0.3 s for chip packages while the report's prose \
-                         states 200 ms for the same packages. One of the two is wrong, and \
-                         a pick delay that is too short drops parts.",
-                resolution: "Take fzku.txt as authoritative over the prose, but confirm by \
-                             timing an actual pick on the legacy machine.",
+                detail: "The real library gives 0.3 s for chip packages and up to 8 s for \
+                         bulk capacitors. The report's prose said 200 ms; the file wins. A \
+                         delay too short drops parts, so the file values should be timed \
+                         against an actual pick before production.",
+                resolution: "Time an actual pick per package on the legacy machine and \
+                             confirm the file's delays.",
                 blocks_production: false,
             },
             MigrationGap {
@@ -541,18 +496,16 @@ impl LegacyCalibrationSnapshot {
                 file: LegacyFile::Nozzle,
                 field: "xzsj.txt:nozzle.identity",
                 kind: GapKind::Undocumented,
-                detail: "Three nozzles are calibrated with Z baselines spanning 0.5 mm and \
-                         Y offsets spanning 0.28 mm, but nothing in the report describes how \
-                         the machine knows which nozzle is fitted. No nozzle-ID sensor \
-                         appears in the hardware inventory. If the operator fits 505 while \
-                         the program believes 503, every placement is 0.28 mm out in Y and \
-                         0.5 mm out in Z, silently.",
-                resolution: "Determine whether the legacy software asks the operator, infers \
-                             it from the program, or reads a sensor. If it is trusted operator \
-                             entry, treat the fitted nozzle as an unverified input and record \
-                             it in the provenance record as such (it already is: \
-                             MotionRecord::nozzle).",
-                blocks_production: true,
+                detail: "Resolved as to mechanism: xzsj.txt configures the fitted nozzle \
+                         PER HEAD (one row per head, 无 = empty). But it is CONFIGURED, not \
+                         sensed — no nozzle-ID sensor exists. If the operator fits 505 on a \
+                         head the file says carries 503, every placement on that head is \
+                         0.28 mm out in Y and 0.5 mm out in Z, silently. This is a standing \
+                         residual, not a gap that reading a file closes.",
+                resolution: "Treat the fitted nozzle as an unverified operator input; it is \
+                             already recorded per placement in evidence::MotionRecord::nozzle. \
+                             The only real fix is a nozzle-ID sensor.",
+                blocks_production: false,
             },
             MigrationGap {
                 file: LegacyFile::Nozzle,
@@ -571,9 +524,10 @@ impl LegacyCalibrationSnapshot {
                 field: "workspace.positive_limit",
                 kind: GapKind::Undocumented,
                 detail: "Only the negative travel limits are documented (X -660.00, \
-                         Y -430.00). The height-warp grid reaches X = +10.00, so the positive \
-                         limit is above zero and otherwise unknown. Parameter envelopes here \
-                         use a provisional +50 mm bound that is not a measurement.",
+                         Y -430.00, confirmed in the operating-params file). The panel array \
+                         reaches X = +10.00, so the positive limit is above zero and \
+                         otherwise unknown. Parameter envelopes use a provisional +50 mm \
+                         bound that is not a measurement.",
                 resolution: "Home each axis and record the limit-switch positions at both \
                              ends of travel.",
                 blocks_production: true,
@@ -589,12 +543,13 @@ impl LegacyCalibrationSnapshot {
 
     /// Whether the migration is complete enough to freeze a production profile.
     ///
-    /// Currently `false`, and will remain so until the legacy files themselves are
-    /// read. That is the honest state of this migration, and it is expressed as a
-    /// function rather than a comment so that a build can assert on it.
+    /// Still `false`: the real files closed several gaps, but the genuinely-open ones
+    /// (axis positive/Z/R limits, the distortion model, the pixel-scale-to-camera
+    /// mapping) remain and each blocks a frozen profile. Expressed as a function so a
+    /// build can assert on it.
     #[must_use]
     pub fn is_production_ready(&self) -> bool {
-        self.blocking_gaps().is_empty() && self.height_warp.is_usable()
+        self.blocking_gaps().is_empty()
     }
 
     /// The axis envelopes implied by the legacy limits, for the constraint engine.
@@ -657,22 +612,13 @@ mod tests {
     }
 
     #[test]
-    fn the_height_warp_grid_is_not_usable_until_its_z_values_are_extracted() {
+    fn the_panel_is_an_xy_array_with_no_z() {
         let s = legacy_snapshot().expect("valid");
-        assert!(s.height_warp.z_values.is_empty());
-        assert!(
-            !s.height_warp.is_usable(),
-            "knowing the grid's corners is not the same as having the surface"
-        );
-    }
-
-    #[test]
-    fn a_partially_filled_grid_is_still_unusable() {
-        let mut s = legacy_snapshot().expect("valid");
-        s.height_warp.z_values =
-            vec![PhysicalParameter::migrated_mm(0.01, -5.0, 5.0, 0.005, "pbsj.txt:grid.z")
-                .expect("valid")];
-        assert!(!s.height_warp.is_usable(), "1 of 100 points is not a surface");
+        // There is no z_values field to be empty — the panel has no Z. It carries the
+        // board-position bounds and a count of 100.
+        assert_eq!(s.panel.position_count.value, 100);
+        assert!(s.panel.x_max.value() > s.panel.x_min.value());
+        assert!(s.panel.y_max.value() > s.panel.y_min.value());
     }
 
     #[test]
@@ -686,7 +632,7 @@ mod tests {
     fn every_gap_names_a_file_a_field_and_a_way_to_close_it() {
         let s = legacy_snapshot().expect("valid");
         let gaps = s.gaps();
-        assert!(gaps.len() >= 14, "the report has more holes than its formatting suggests");
+        assert!(gaps.len() >= 7, "the still-open questions are enumerated, not hidden");
         for gap in gaps {
             assert!(!gap.field.is_empty());
             assert!(!gap.detail.is_empty());
@@ -702,11 +648,12 @@ mod tests {
     fn every_legacy_file_is_represented_in_the_migration() {
         let s = legacy_snapshot().expect("valid");
         let gaps = s.gaps();
-        // gdsj.txt is the one file fully migrated already, in
-        // `pneumatic::VacuumThresholds::from_legacy`, so it is the only file allowed to
-        // have no open gap.
+        // Vacuum (gdsj.txt) and Panel (pbsj.txt) are fully migrated with no open gap;
+        // every other legacy file must still appear in the gap list.
         for file in LegacyFile::ALL {
-            let covered = gaps.iter().any(|g| g.file == file) || file == LegacyFile::Vacuum;
+            let covered = gaps.iter().any(|g| g.file == file)
+                || file == LegacyFile::Vacuum
+                || file == LegacyFile::Panel;
             assert!(covered, "{} is neither migrated nor listed as a gap", file.filename());
         }
     }
@@ -740,7 +687,7 @@ mod tests {
         assert_eq!(chip.pick_delay.value(), 300.0);
         assert_eq!(chip.pick_delay.unit(), Unit::Millisecond);
         let ic = s.footprints.iter().find(|f| f.package == "TQFP32").expect("TQFP32");
-        assert_eq!(ic.pick_delay.value(), 1500.0);
+        assert_eq!(ic.pick_delay.value(), 500.0, "TQFP32 pick delay is 0.5s in the real file");
         assert!(ic.vacuum_check, "IC packages check vacuum; chip packages historically did not");
     }
 }

@@ -84,6 +84,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-migration"
+version = "0.1.0"
+dependencies = [
+ "smt-contract",
+]
+
+[[package]]
 name = "smt-protocol"
 version = "0.1.0"
 

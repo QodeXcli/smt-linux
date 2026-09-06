@@ -197,7 +197,10 @@ fn a6_migrated_calibration_is_typed_sourced_and_unvalidated() {
     let slot = snapshot.feeders.first().expect("slot 1");
     assert!(slot.x.uncertainty() > 0.0);
     assert!(!slot.x.is_production_grade());
-    assert!(snapshot.blocking_gaps().len() >= 8, "the open questions are enumerated, not hidden");
+    assert!(
+        snapshot.blocking_gaps().len() >= 4,
+        "the still-open questions are enumerated, not hidden"
+    );
 }
 
 /// **A7 — evidence is a product feature.** A record missing any part of its identity

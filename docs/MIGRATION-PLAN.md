@@ -9,6 +9,57 @@ The executable half of this plan is `smt-contract/src/migration.rs`. Everything 
 is either implemented there or listed there as a `MigrationGap`. This page explains the
 approach; the code is the record.
 
+## UPDATE — the real files arrived, and corrected the report
+
+The machine's actual parameter files have now been parsed (crate `smt-migration`,
+tested against the real data). They resolved several gaps and, more importantly,
+**showed the reverse-engineering report was wrong on four points, not merely
+incomplete**:
+
+| The report said | The files show |
+|---|---|
+| 12 feeder slots | **80 feeder positions** (owner-confirmed; `fdsj.txt` lists 64 configured, in two banks) |
+| `pbsj.txt` is a "100-point height-warping grid" | it is a **panel array** — 100 board X/Y positions in a 10×10 layout, **no Z at all** |
+| `fzku.txt` column 2 is "Head Speed" | it is the **nozzle number** for the package (501/503/505/507) |
+| nozzle identity is undocumented | it is **configured per head** in `xzsj.txt` (`无` = empty station) |
+
+Additional confirmations from the real data:
+
+- **Feeder slot Z is an offset** — it is `0` in all 80 rows, applied on the fitted
+  nozzle's baseline. (Gap closed.)
+- **Camera optical centre** `-295.04 / -315.55`, **pixel scales** `1.5 / 6.4 / 14.4`,
+  and the distortion coefficients are all present in `xjsj.txt` and match the report.
+  The **Halcon `.tup` files** (`Mark.tup`, `xz.tup`) are the authoritative distortion
+  model — prefer them over re-deriving one from the loose coefficients.
+- **Axis limits** `X = -660`, `Y = -430` confirmed in the operating-params file.
+- The machine has **8 heads**, and the file also contains matrix-tray data (`tpsj.txt`),
+  bulk-part data (`slpsj.txt`), and the placement program (`lswj.txt` / `tfwj.txt`).
+
+### Encoding
+
+The files are a mix of **UTF-16 LE**, **UTF-8-with-BOM**, and **ASCII**. `smt-migration`
+sniffs and normalises each; a UTF-16 file read byte-wise would turn every number into
+unparseable NUL-interleaved text.
+
+### Secrets
+
+`贴片机运行参数.txt` and `dsznkj.bf` carry the **software licence fingerprint** (a 32-hex-character token), and `dqzb.txt` / `lswj.txt` / `tfwj.txt` carry a **Windows path with the
+operator account name**. `smt-migration::machine::parse` redacts the fingerprint and any
+path before storing anything, and the committed fixtures exclude those files. None of
+that material is in the repository.
+
+### What is still open
+
+The genuinely-unresolved questions remain in
+`smt_contract::migration::LegacyCalibrationSnapshot::gaps()`: the R-axis pick-angle sign
+convention, the tape-pitch units, the pixel-scale-to-camera mapping, the distortion
+polynomial form, the Z-pick/Z-place speed units, and the Z/R and positive X/Y travel
+limits. These need the machine or the serial capture, not another file.
+
+---
+
+## Original plan (written before the files arrived)
+
 ## Principles
 
 1. **Migrated is not validated.** Every migrated value is tagged

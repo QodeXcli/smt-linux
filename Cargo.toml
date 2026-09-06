@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "smt-contract",
     "smt-protocol",
+    "smt-migration",
 ]
 
 [workspace.package]

@@ -1,0 +1,104 @@
+# Safety residual register
+
+> **This machine has no hardware E-stop.** Nothing in this repository changes that,
+> and no part of this software can compensate for it. Read this page before working
+> on any code path that commands motion.
+
+This is the human-readable companion to `smt_contract::safety_state::SafetyResidual`.
+The enum is the authority — it is what the code checks and what the tests assert on —
+and this page explains each entry. If the two disagree, the code is right and this page
+is stale.
+
+## What a residual is
+
+A residual is a known, accepted gap between the safety posture ARCH-SMT-3.1 assumes and
+the posture this machine can actually deliver. Residuals are enumerated as data rather
+than described in comments so that they can be counted, displayed to the operator,
+asserted on in tests, and blocked on at arm time. A residual disappearing from the enum
+is a hardware change, not a code cleanup.
+
+## The register
+
+| # | Residual | Status | Effect |
+|---|---|---|---|
+| 1 | `NoHardwareEstop` | **Active** | Every stop is software-mediated. |
+| 2 | `NoRedundantSafetyChannel` | **Active** | A wire break or welded contact is undetected. |
+| 3 | `NoExternalDeviceMonitoring` | **Active** | Software cannot confirm drive power actually opened. |
+| 4 | `NoGuardInterlock` | **Active** | Operator separation is procedural only. |
+| 5 | `UnverifiedRotationFeedback` | **Active** | R-axis angle may be commanded, not measured. |
+
+### 1. `NoHardwareEstop` — the one that matters most
+
+There is no dual-channel STO, no safety PLC, and no E-stop that removes motor power
+independently of software. Every stop this system can produce travels:
+
+```
+sensor -> MCU ADC -> serial frame -> host -> decision -> serial frame -> MCU -> drive
+```
+
+Any single failure in that chain means **no stop happens**:
+
+- The host process crashes, hangs, or is descheduled → nothing commands a stop.
+- The RS-232 cable is pulled or a connector works loose → nothing reaches the drive.
+- The firmware hangs → the MCU watchdog is the last line of defence, and it is also
+  software, on the same chip that hung.
+- A drive output sticks → nothing detects it, because there is no EDM.
+
+The software's honest position is therefore: it can *request* a stop, and it can refuse
+to start. It cannot guarantee a stop. `SafetyState::SoftwareOnly` is the default state
+in the type system for exactly this reason, and `SafetySnapshot::as_built()` — the
+constructor tests and simulations are told to use — hard-codes it, so no test can
+accidentally assert behaviour that only holds on hardware that is not fitted.
+
+**Recommended remedy.** A normally-closed mushroom-head E-stop wired in series with the
+drive power contactor, such that asserting it removes drive power with no software
+participation whatsoever, plus a spare contact read back on an MCU GPIO so that software
+can *observe* the state — never mediate it. When that is fitted and confirmed:
+
+1. `SafetySnapshot::hardware_estop_wired` becomes `true` and the state becomes
+   `SafetyState::HardwareEstopPresent`.
+2. `SafetyResidual::NoHardwareEstop` drops out of `SafetySnapshot::residuals()`
+   automatically — the logic already handles it.
+3. Residual 1 is removed from `SafetyResidual::AS_BUILT` and from this table, in a
+   commit that says so, with a test asserting the new state.
+
+Until then, residuals 2 and 3 remain even after fitting a single-channel E-stop.
+
+### 5. `UnverifiedRotationFeedback`
+
+The legacy report describes the drives as "Closed-Loop Servo / Stepper" without saying
+which axis is which. If R is an open-loop stepper, a lost step is undetectable: the
+placement angle recorded in the evidence archive is what was *commanded*, and no
+following-error fault is possible on that axis — not "not yet implemented", but not
+detectable at all.
+
+This is modelled by `runtime_contract::AxisFeedback::OpenLoop` and by
+`AxisProof::following_error` being `Option<f64>`, where `None` means *cannot be
+determined*. Code that reads `None` as "no error" is claiming a capability the hardware
+does not have. `AxisProof::following_error_is_observable()` exists so callers can tell
+the two apart.
+
+R is treated as open-loop until proven otherwise, because that assumption removes a
+detection claim rather than inventing one.
+
+## How residuals gate the machine
+
+Residuals are not advisory. `runtime_contract::evaluate` returns
+`Invalid(SafetyRefusal)` while any active residual is unacknowledged, and the
+`SafeIdle -> Armed` guard in `machine_state::transition` refuses with
+`GuardFailure::ResidualsUnacknowledged`. In practice: **production cannot start until a
+named operator has been shown, and has accepted, that the only stop available is a
+software one.** That acknowledgement is recorded in
+`safety_state::ResidualAcknowledgement` with an operator ID and a wall-clock timestamp,
+and it must cover every residual active at arm time — a partial acknowledgement does not
+count.
+
+This is not legal cover and it does not make the machine compliant with any standard.
+It ensures the fact is not lost.
+
+## Standing rule for this repository
+
+Per the project brief: **flag the missing hardware E-stop on every safety-relevant code
+path.** Every such path in `smt-contract` carries a `⚠` note. If you are reviewing a
+change and a `⚠` note has disappeared without a corresponding hardware change, that is a
+defect.

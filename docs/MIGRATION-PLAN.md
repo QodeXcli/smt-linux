@@ -1,0 +1,116 @@
+# Legacy calibration migration plan
+
+The legacy machine works, and its parameter files hold tuning nobody is going to
+reproduce by hand. This plan covers moving that data into typed
+`PhysicalParameter<T>` values without losing what is known — or, just as importantly,
+without losing track of what is *not* known.
+
+The executable half of this plan is `smt-contract/src/migration.rs`. Everything below
+is either implemented there or listed there as a `MigrationGap`. This page explains the
+approach; the code is the record.
+
+## Principles
+
+1. **Migrated is not validated.** Every migrated value is tagged
+   `ParameterSource::MigratedLegacyCalibration { legacy_field }` and
+   `ValidationState::Unvalidated`. These numbers were tuned against different firmware
+   with different timing; carrying them forward is sensible, trusting them blindly is
+   not. `is_production_grade()` returns `false` for all of them, and
+   `profile::freeze` refuses a profile built on unvalidated axis limits.
+2. **Uncertainty comes from the file's resolution.** A position written `-534.04` is
+   quantised to 0.01 mm, so its uncertainty is at best ±0.005 mm. That is a statement
+   about the *file*, not about the machine's true accuracy, which is unknown and larger.
+   Recording zero would be fabricated precision (Axiom A6).
+3. **A missing value is a gap, never a default.** Nothing in the migration module
+   interpolates, averages, or guesses. Where the report does not give a number, the
+   field is empty and a `MigrationGap` says what must be read and from where.
+4. **Oddities are carried verbatim.** Feeder slot 7 has a −27° pick angle where every
+   other slot has −15°. That is either a real mechanical difference or a typo, and the
+   migration's job is to preserve it, not to "correct" it.
+
+## Source files
+
+| File | Contents | Status |
+|---|---|---|
+| `gdsj.txt` | Vacuum thresholds (156 seated / 150 trip) | **Migrated** — `pneumatic::VacuumThresholds::from_legacy` |
+| `fdsj.txt` | Feeder slot coordinates | Partial — slots 1–7 only |
+| `xzsj.txt` | Nozzle baselines and offsets | Values migrated, semantics open |
+| `xjsj.txt` | Camera centre, pixel scale, distortion | Values migrated, model unknown |
+| `pbsj.txt` | PCB height-warping grid | **Shape only** — the 100 Z values are absent |
+| `fzku.txt` | Component footprint library | Values migrated, three columns ambiguous |
+
+## Procedure
+
+### Phase 1 — capture (before anything is changed on the machine)
+
+Do this while the legacy machine is still working and untouched. It cannot be redone
+afterwards.
+
+1. Copy all six parameter files off the Windows host, byte for byte. Hash each file and
+   record the hashes; these become the provenance of the whole migration.
+2. Log live RS-232 traffic during a full production run: a homing cycle, several picks
+   of a chip package and of an IC, a feeder advance, a vision alignment, and a purge.
+   This is the only authoritative source for the exact payload byte layout per opcode,
+   which the report does not give. It also settles several gaps below on its own.
+3. Photograph or export the legacy UI's parameter screens as a cross-check against the
+   files.
+
+### Phase 2 — parse and type
+
+Extend `migration.rs` with a parser per file (in a separate `smt-migration` crate — the
+contract crate performs no I/O). Each parsed value goes through
+`PhysicalParameter::new`, so a value outside its own declared envelope fails at parse
+time rather than at placement time.
+
+### Phase 3 — close the gaps
+
+`LegacyCalibrationSnapshot::gaps()` returns the full list as data;
+`blocking_gaps()` filters to the ones that prevent a production profile from being
+frozen. `profile::freeze` refuses while any of those is open. **Closing a gap means
+supplying the value and removing the entry — deleting the entry alone turns a known
+unknown into an unknown unknown.**
+
+The blocking gaps, in the order worth attacking them:
+
+| Gap | Why it blocks | How to close |
+|---|---|---|
+| `pbsj.txt:grid.z_values` | 100 Z values absent; board height correction impossible | Read the file; confirm row/column order against a known-tilted board |
+| `fdsj.txt:slot[8..=12]` | Slots given as a range, not listed | Read the individual rows |
+| `fdsj.txt:slot.pick_angle` | R described as 0–360° but every angle is negative | Command a known angle and log the frame |
+| `fdsj.txt:slot.z` | Slot Z is 0.00 while nozzle baselines are ≈ −24 mm, so it is probably an offset | Confirm from the legacy pick sequence |
+| `xzsj.txt:nozzle.identity` | Nothing says how the machine knows which nozzle is fitted | Determine whether it is a sensor, the program, or operator trust |
+| `xzsj.txt:nozzle.offset_reference` | Offsets given without saying what from | Place with each nozzle at one coordinate and measure |
+| `xjsj.txt:pixel_scale` | Three scales, two cameras, no mapping | Image a target of known size on each camera |
+| `xjsj.txt:distortion_*` | 6 X and 8 Y coefficients with no stated polynomial | Recover the model, or re-calibrate from scratch |
+| `fzku.txt:head_speed` | Column holds 503/505/500 — nozzle numbers, not speeds | Check against the nozzle each package uses |
+| `fzku.txt:z_*_speed` | 2000/500 with no unit | Derive from the `CMD_MOVE_AXIS` payload plus steps/mm |
+| `workspace.positive_limit` | Only negative limits documented; the warp grid reaches X = +10 | Home each axis and record both limit switches |
+
+Non-blocking, but worth resolving:
+
+- `fdsj.txt:slot.pitch` — 50 in a column headed "mm", where slot centres are ~17 mm
+  apart and tape pitches are 2/4/8 mm. Likely 0.1 mm units or a step count.
+- `fzku.txt:pick_delay` — the library says 0.3 s for chip packages; the report's prose
+  says 200 ms. Take the file as authoritative, then time an actual pick.
+- `fzku.txt:vacuum_check` — disabled for every chip package in the legacy library, so a
+  dropped 0603 was historically undetected. Measure the ADC with and without a 0603
+  seated; if the difference does not clear the 150/156 band, small-part drop detection
+  is impossible with this sensor and that is a product limitation to state, not a bug
+  to fix in software.
+
+### Phase 4 — re-validate
+
+Migrating a value does not validate it. For each parameter the motion path depends on,
+re-measure on the new software and set
+`ValidationState::Validated { by, at_unix_millis }`. Only then can
+`profile::freeze` produce a profile, and only then can the machine be armed for
+production.
+
+## A note on the camera distortion coefficients
+
+Fourteen coefficients with no stated polynomial form, no variable ordering, and
+magnitudes spanning 0.0 to 27.4 are not usable as they stand, and reverse-engineering
+the model out of the legacy .NET assembly is likely to cost more than it saves. A fresh
+camera calibration on the new software would take an afternoon and would produce a
+`ValidationState::Validated` result rather than a migrated one. Recommendation: do that,
+and keep the legacy coefficients only as a cross-check.

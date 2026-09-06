@@ -1,0 +1,131 @@
+# SMT Pick-and-Place Platform — Project Brief
+
+Read this whole file before writing any code. It replaces a long chat history;
+treat it as authoritative context, not a suggestion to re-derive from scratch.
+
+## What this project is
+
+A software rewrite for an EXISTING, currently-working SMT pick-and-place machine.
+This is not a greenfield robot — it's a real machine with real tuned calibration
+data that must be preserved. The two source documents below are both in this repo
+under `docs/`:
+
+- `docs/ARCH-SMT-3.1.md` — the original architecture baseline. It assumes EtherCAT +
+  CiA-402 CSP + 4kHz cycle + dual-channel hardware STO. **That hardware does not
+  exist on this machine.** Read it for the AXIOMS (A0–A9) and design philosophy —
+  contracts-before-silicon, fault-code-is-authoritative, reset≠fault-clear,
+  physical-truth-is-typed, evidence-is-a-product-feature — all of which still apply.
+  Do NOT take its EtherCAT/4kHz/STO specifics as literal requirements for this
+  machine; see "Adaptations" below for what replaces them.
+- `docs/legacy-system-report.md` — reverse-engineered documentation of the CURRENT
+  working machine: STM32F407 controller, proprietary RS-232 binary protocol,
+  4 axes (X/Y/Z/R), Hikvision + Halcon vision, and — important — the actual tuned
+  calibration data (feeder coordinates, nozzle offsets, camera calibration, PCB
+  height-warping grid, component footprint library). This data must be migrated,
+  not thrown away.
+
+## Hardware — explicit decision, do not revisit without asking
+
+The owner has explicitly decided **not** to replace the motion hardware right now:
+- Controller: STM32F407ZET6, RS-232 UART @ 115200 baud (8-N-1), proprietary framed
+  binary protocol (0xAA55 header / 0x0D0A trailer, 1-byte command ID, 1-byte
+  axis/sub-ID, payload, 1-byte checksum — see legacy-system-report.md for opcodes).
+- 4 servo/stepper axes: X, Y (gantry), Z (nozzle), R (theta/rotation).
+- Pneumatic valves (HIGHEND H1O3-DM, 24VDC) for vacuum pick / purge blow, driven by
+  relay outputs on the same board.
+- No dual-channel STO, no safety PLC. A hardware E-stop that cuts motor power
+  directly (independent of firmware) is **recommended but not yet installed** —
+  flag this in any safety-relevant code path, do not silently assume it exists.
+
+Do not propose EtherCAT, CiA-402 drives, or other hardware replacement. If you
+believe the current hardware is a hard blocker for a specific requirement, say so
+explicitly and ask — don't route around it silently.
+
+## Adaptations already decided (do not re-litigate)
+
+- Language: **Rust**, both for firmware (STM32F407) and host software. Not Python,
+  despite an earlier legacy migration note suggesting Python/Qt/OpenCV — that was
+  superseded.
+- `EthercatProof` → `SerialLinkProof`: models real UART link health (checksum
+  validity, frame sequence gaps, measured round-trip latency) instead of an
+  EtherCAT working-counter/DC model that has no hardware referent here.
+- Control loop rate: do NOT assume 4kHz/250µs is achievable over this serial link
+  (it isn't — 115200 baud physically caps frame throughput well below that). The
+  axis PID/interpolation loop should run as fast as practical *on the MCU*,
+  decoupled from host communication rate via a streamed trajectory buffer
+  (Grbl/LinuxCNC-style: host sends checkpoints ahead of time, firmware interpolates
+  between them locally). Measure actual achievable host↔MCU round-trip rate; don't
+  assume a number.
+- Safety: model reality (`SafetyState::SoftwareOnly` as the honest default) rather
+  than pretending a certified safety domain exists. See `smt-contract/src/safety_state.rs`.
+- Vision: bind directly to the native Hikvision MVS C SDK and Halcon C++ API via
+  FFI — do not depend on the legacy `.NET` wrappers (`MvCameraControl.Net.dll`,
+  `halcondotnet.dll`).
+
+## What already exists (Phase 0 contract layer, in `smt-contract/`)
+
+A Cargo workspace with a `smt-contract` crate (no I/O, per Axiom A0/A8). Phase 0 is
+complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
+`cargo fmt --check`. See `docs/PHASE0-CONTRACT-REPORT.md` for the decisions taken and
+`docs/MIGRATION-PLAN.md` for the calibration migration.
+
+- `time.rs` — `TimePoint` (monotonic), `WallClock` (UTC, for the archive), `CycleStamp`,
+  `DurationNs`, `FrameSequence` with gap/reorder classification. The three clocks are
+  deliberately non-interchangeable types.
+- `physical_parameter.rs` — validating `PhysicalParameter<T>`, `ValidationState`, plus
+  the other three §9 parameter kinds (`DerivedParameter`, `StructuralParameter`,
+  `Identifier`).
+- `safety_state.rs` — honest `SafetyState`, the `SafetyResidual` register, `ArmVerdict`,
+  `ResidualAcknowledgement`. **The missing hardware E-stop is modelled here.**
+- `machine_state.rs` — typed transition function with guards over the safety snapshot and
+  the runtime contract. No public mutation, no "force" escape hatch.
+- `fault.rs` — 23 `FaultCode`s with stable wire numbers, `FaultPolicy` (severity,
+  response, latch, isolation, reset authority), the latch **state machine**,
+  set-arbitration, `FaultEngine`, `ResetRequest`, and a policy-table fingerprint that the
+  profile freezes.
+- `degraded.rs` — Axiom A9 quarantine as a contract with stated recovery conditions, and
+  the `admits()` gate every command passes through.
+- `runtime_contract.rs` — `RuntimeContract`, `SerialLinkProof`, per-axis `AxisProof` with
+  honest `Option` feedback, `TimingProof`, `SafetyProof`, frozen
+  `RuntimeContractLimits`. A proof that was not produced is invalid, never valid.
+- `pneumatic.rs` — `ValveBank` with mutual exclusion enforced by construction, migrated
+  `VacuumThresholds` (gdsj.txt 156/150 as a hysteresis band), and the pick interlock.
+- `evidence.rs` — `PlacementProvenanceRecord` with integrity validation, four distinct
+  hash newtypes, hex-serialised `ContentHash`.
+- `migration.rs` — the legacy calibration data that the report states, plus every gap in
+  it as data (`MigrationGap`), which gates the profile freeze.
+- `profile.rs` — `FrozenMachineProfile` and the `freeze` gate (§9).
+
+## What's still open / needs your judgment
+
+- Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
+  says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
+  and fault detection for that axis need to reflect the lack of position feedback
+  honestly (no following-error detection is possible without an encoder).
+- Exact legacy frame payload layout per command ID (opcode table is in
+  `docs/legacy-system-report.md`, but exact byte layout of payloads — e.g. is
+  position a float32, fixed-point, or step count? — needs to be confirmed against
+  either the legacy `.hex` firmware (if you can extract/disassemble it) or by
+  logging live serial traffic from the working machine before replacing it.
+- Baud rate increase (460800/921600) is a free win if the wiring supports it — test
+  it, don't assume it works.
+
+## Immediate task
+
+1. Read both docs in `docs/`.
+2. Review the existing `smt-contract` skeleton and extend it: finish `evidence.rs`
+   (Placement Provenance Record, section 10 of ARCH-SMT-3.1, adapted — no EtherCAT
+   cycle_id, use `CycleStamp`), and add the pneumatic valve / vacuum interlock types
+   referenced by `fault.rs::FaultCode::VacuumDrop` but not yet modeled as a domain
+   type.
+3. Do NOT start on firmware or host binaries yet — confirm the contract layer is
+   solid first (this repo owner wants no unnecessary rework from a shaky
+   foundation).
+4. Write a migration module/plan for the legacy calibration data (feeder
+   coordinates, nozzle offsets, camera calibration, height-warping grid) into
+   `PhysicalParameter<T>` values tagged `ParameterSource::MigratedLegacyCalibration`.
+
+## Non-negotiable
+
+Flag the missing hardware E-stop every time you touch a safety-relevant code path.
+Do not let it quietly disappear from comments/docs as the codebase grows.

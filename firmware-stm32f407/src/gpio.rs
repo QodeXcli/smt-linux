@@ -62,7 +62,8 @@ pub fn configure_output(port: char, pin: u8) {
             // SAFETY: read-modify-write of MODER/OTYPER for one pin.
             unsafe {
                 let g = &*pac::$gpio::ptr();
-                g.moder().modify(|r, w| w.bits((r.bits() & !(0b11 << (p * 2))) | (0b01 << (p * 2))));
+                g.moder()
+                    .modify(|r, w| w.bits((r.bits() & !(0b11 << (p * 2))) | (0b01 << (p * 2))));
                 g.otyper().modify(|r, w| w.bits(r.bits() & !(1 << p)));
             }
         }};
@@ -83,7 +84,9 @@ pub fn configure_input(port: char, pin: u8) {
     macro_rules! arm {
         ($gpio:ident) => {{
             // SAFETY: read-modify-write of MODER for one pin.
-            unsafe { (*pac::$gpio::ptr()).moder().modify(|r, w| w.bits(r.bits() & !(0b11 << (p * 2)))) }
+            unsafe {
+                (*pac::$gpio::ptr()).moder().modify(|r, w| w.bits(r.bits() & !(0b11 << (p * 2))))
+            }
         }};
     }
     match port {

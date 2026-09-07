@@ -161,6 +161,36 @@ impl UdpLink {
     }
 }
 
+/// A parsed manual-control instruction — the vocabulary of the `manual` host console,
+/// which replaces the vendor software's `手动控制` panel.
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    /// Jog an axis by a signed millimetre amount.
+    Jog(Axis, f64),
+    /// Move the rail-width axis by a signed raw unit amount (see [`encode_rail`]).
+    Rail(i64),
+    /// Read and print the live position from the telemetry stream.
+    Pos,
+    /// Leave the console.
+    Quit,
+}
+
+/// Parse one manual-control line: `x 5`, `y -10`, `z 1.5`, `rail 12800`, `pos`, `quit`.
+/// Returns `None` for an empty line or an unrecognised command.
+#[must_use]
+pub fn parse_command(line: &str) -> Option<Command> {
+    let mut word = line.split_whitespace();
+    match word.next()? {
+        "x" => Some(Command::Jog(Axis::X, word.next()?.parse().ok()?)),
+        "y" => Some(Command::Jog(Axis::Y, word.next()?.parse().ok()?)),
+        "z" => Some(Command::Jog(Axis::Z, word.next()?.parse().ok()?)),
+        "rail" => Some(Command::Rail(word.next()?.parse().ok()?)),
+        "pos" => Some(Command::Pos),
+        "quit" | "q" | "exit" => Some(Command::Quit),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +252,18 @@ mod tests {
     fn rail_move_matches_capture() {
         assert_eq!(encode_rail(12800), b"1012800B");
         assert_eq!(encode_rail(-12800), b"10-12800B");
+    }
+
+    #[test]
+    fn parse_command_reads_the_console_vocabulary() {
+        assert_eq!(parse_command("x 5"), Some(Command::Jog(Axis::X, 5.0)));
+        assert_eq!(parse_command("y -10"), Some(Command::Jog(Axis::Y, -10.0)));
+        assert_eq!(parse_command("z 1.5"), Some(Command::Jog(Axis::Z, 1.5)));
+        assert_eq!(parse_command("rail 12800"), Some(Command::Rail(12800)));
+        assert_eq!(parse_command("  pos "), Some(Command::Pos));
+        assert_eq!(parse_command("quit"), Some(Command::Quit));
+        assert_eq!(parse_command(""), None);
+        assert_eq!(parse_command("bogus 1"), None);
+        assert_eq!(parse_command("x notanumber"), None);
     }
 }

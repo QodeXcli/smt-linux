@@ -65,6 +65,16 @@ enum Command {
         #[arg(long, default_value_t = 4)]
         cycles: u64,
     },
+    /// Observe the supervisory chain over the LIVE UDP link to the controller — no
+    /// motion is commanded. Requires a host on the controller's 192.168.1.x segment.
+    UdpRun {
+        /// Controller IPv4 address, e.g. 192.168.1.116.
+        #[arg(long)]
+        ip: std::net::Ipv4Addr,
+        /// Supervisory cycles to execute.
+        #[arg(long, default_value_t = 4)]
+        cycles: u64,
+    },
     /// Evaluate every production gate; refuse unless all pass. Never opens a port on
     /// a refusal.
     Run,
@@ -139,6 +149,11 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             inputs.plan_ready = Some(planned.plan.is_production_ready());
             report.plan = Some(planned.summary);
             report.dry_run = Some(pipeline::dry_run(*cycles));
+        }
+        Command::UdpRun { ip, cycles } => {
+            report.command = "udp-run".into();
+            report.dry_run =
+                Some(pipeline::udp_run(*ip, *cycles).map_err(pipeline::PipelineError::LinkIo)?);
         }
         Command::Run => {
             report.command = "run".into();

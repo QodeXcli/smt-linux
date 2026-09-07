@@ -65,7 +65,7 @@ fn dry_run_refuses_to_arm_and_honours_stop() {
     assert!(d.stop_issued, "an operator stop is always honoured");
     assert!(d.command_log.iter().any(|l| l.contains("acknowledge-residuals")));
     assert!(d.command_log.iter().any(|l| l.contains("\"arm\"")));
-    assert!(d.link.contains("SerialLinkProof"), "link proof was measured over loopback");
+    assert!(d.link.contains("LinkProof"), "link proof was measured over loopback");
 }
 
 #[test]

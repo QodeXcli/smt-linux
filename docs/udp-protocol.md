@@ -236,3 +236,118 @@ host over UDP), **not** a completed data-flow trace from the ETH DMA descriptors
 The capture remains needed for the exact command letters, sign convention, and
 `steps_per_mm` — and, if wanted, it also settles §8.4 by showing the very bytes the
 host emits arriving and moving the axis.
+
+---
+
+## 9. Live capture confirmation — X jogs (2026-09-07)
+
+Capture `captures/01_x_jogs.pcap` (Wireshark on the PC's `192.168.1.x` NIC, filter
+`host 192.168.1.116`). Jogged X +10, +20, +100 mm and −10 mm. Decoded with
+`tools/udp_parse.py`. This turns the strong-inferences of §1/§5/§6 into **measured
+fact**, and answers the last open questions.
+
+### 9.1 Command grammar — confirmed
+
+Every X jog is one ASCII datagram to `192.168.1.116:1000`:
+
+| jog | datagram payload | numeric field |
+|---|---|---|
+| X +10 mm | `001000x` | 1000 |
+| X +20 mm | `002000x` | 2000 |
+| X +100 mm | `0010000x` | 10000 |
+| X −10 mm | `00-1000x` | −1000 |
+
+Grammar: **`[2-char command][signed ASCII integer][axis letter]`**
+- command prefix `00` = relative jog (a combined move `20-36x158y` was also seen —
+  prefix `20`, carrying both `x` and `y` fields in one datagram, so one command may
+  address multiple axes).
+- value = **ASCII decimal integer**, sign as a literal `-` (not a flag). Confirms §5:
+  not f32, not binary fixed-point.
+- axis letter is **lower-case** (`x`, `y`; expect `z`, and an R letter on port 2000).
+
+### 9.2 Scale — confirmed: **`steps_per_mm = 100`** (wire unit = 0.01 mm)
+
+`1000 : 2000 : 10000` for `10 : 20 : 100` mm is an exact `1 : 2 : 10`, no rounding
+residue. The wire value is simply the on-screen millimetre reading ×100 — i.e. the
+displayed `10.00` sent as `1000`, unit **0.01 mm**. Sign convention: negative distance
+→ leading `-`.
+
+### 9.3 PC listen port and telemetry — confirmed
+
+The controller replies **from its port 1000 to the PC on port 6666** (answers §6.6:
+the PC listens on **6666**). Two response shapes:
+- **short markers** — one ASCII char: `k`, `d`, `f`, or axis+dir tokens `x+`, `y+`.
+- **live position stream** — 58-byte datagrams, ASCII CSV null-padded, at ~45 Hz
+  while moving:
+  ```
+  x,<X position>,<Y position>,s,<NUL padding to 58 bytes>
+  e.g.  x,90,421,s   x,182,421,s   …   x,917,421,s      (X climbing, Y=421 fixed)
+        x,-36..,158..,s                                  (both axes moving, diagonal)
+  ```
+  Both positions are in the same **0.01 mm** unit as the commands. So full live X/Y
+  position feedback is available for free — useful for the rewrite's `AxisProof`.
+
+### 9.4 What this closes
+
+- §1 port map: **`x`/`y` jogs go to port 1000** — confirmed (`sendxy`→1000). Z/R
+  (port 2000, `sendza`) still need one small capture.
+- §5 encoding: ASCII decimal integer, `steps_per_mm = 100` — **confirmed, no longer
+  inference.**
+- §6.1 command letters (`x`,`y`), §6.2 scale, §6.3 sign, §6.6 PC port (6666) — all
+  **answered.** Still open: Z/R letters and their `steps_per_(mm|deg)`, and the `s`
+  status field's full meaning.
+
+Note: the operator saw an on-screen error mid-sequence and re-homed, but the command
+datagrams captured are clean — the numeric fields are exactly mm×100 regardless of
+whether each move physically completed.
+
+### 9.5 Manual Y/Z/R jog — observations (captures `151`, `180 degree`)
+
+- **Y confirmed** (via `que`/`fron` buttons): letter `y`, same scale (1 mm→`100`,
+  5 mm→`500`, −1 mm→`-100`), port 1000. So X and Y are both `[00][mm×100][x|y]`,
+  100 units/mm, port 1000.
+- **Manual R rotation** (`A+`/`A-`): the nozzle physically rotates, but the commands
+  are a **different class** — fixed sequences `10188q`/`10188k` and
+  `10186q,10187k,10190q,WW` on port 1000, **byte-identical across presses** (not an
+  angle value), and they trigger **no** `:6666` position stream. The manual R jog
+  therefore does **not** expose a degrees→units scale.
+- **Manual Z jog** (`up`/`decli`): emitted **no** datagrams — inert from this screen.
+- **Port 2000 (`sendza`) never observed** in any capture. The assembly references it,
+  but every operation captured so far (X/Y/R jog, vacuum) uses port **1000**. The
+  `sendxy`→1000 / `sendza`→2000 split from §1 is thus only half-confirmed: 1000 is
+  the working command port; 2000 has not been seen on the wire.
+
+**Consequence:** Z depth-scale and R angle-scale must be read from a **pick-place /
+test-place** command (the software emits absolute Z and absolute angle with clean
+values there, as it does for X/Y), not from the manual jog buttons. X/Y — the two
+placement axes — are fully decoded; Z/R scales remain open pending a placement capture.
+
+### 9.6 Z (inferred) and rail-width (confirmed shape)
+
+**Z — inferred, not captured.** The manual Z jog buttons emit nothing from the main
+screen (§9.5), so Z was not seen on the wire. But every `00`-prefix axis captured (X,
+Y) uses the identical grammar and the same 0.01 mm unit, so Z is recorded as:
+`00` + signed(mm × 100) + `z`, `steps_per_mm = 100`. Confidence: **inference from the
+X/Y family**, not fact. `smt_link::udp::Axis::Z` carries this, flagged; confirm it from
+a pick-place before trusting a real Z move.
+
+**Rail-width (conveyor) — command shape confirmed, mapping open.** Capture `size`
+showed the rail axis on port 1000 with a *different* command class: `10` + signed(units)
++ `B` (`1012800B` / `10-12800B` = a ±12800-unit ≈ ±128.00 mm open/close). Encoded by
+`smt_link::udp::encode_rail`. What is **not** decoded is the board-size → rail-width
+mapping — only one stroke magnitude was captured; a sweep of different board sizes is
+needed to pin it. The controller also emits a 2-char `CA`/`Ca` marker to :6666 (likely
+clamp/rail status).
+
+**R — still open.** Manual R jog uses a fixed, non-scalable command class (`10188q`
+etc., §9.5). Its angle→unit scale needs a real pick-place capture and is left unknown.
+
+Confirmed-vs-inferred summary:
+
+| axis | letter | prefix | scale | source |
+|---|---|---|---|---|
+| X | `x` | `00` | 100 units/mm | **captured** |
+| Y | `y` | `00` | 100 units/mm | **captured** |
+| Z | `z` | `00` | 100 units/mm | inferred from X/Y |
+| rail | `B` | `10` | unit 0.01 mm; size-map unknown | shape captured |
+| R | ? | ? | ? | open |

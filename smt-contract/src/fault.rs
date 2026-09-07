@@ -49,7 +49,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub enum FaultCode {
     // --- 1xx: serial link -------------------------------------------------
     /// Serial frame checksum mismatch. A single corrupt frame is a warning; a rate of
-    /// them is what [`crate::runtime_contract::SerialLinkProof`] degrades on.
+    /// them is what [`crate::runtime_contract::LinkProof`] degrades on.
     FrameCorrupt = 101,
     /// No valid frame received from the MCU within the configured timeout.
     LinkTimeout = 102,

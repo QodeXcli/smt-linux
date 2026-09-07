@@ -182,7 +182,7 @@ impl CycleStamp {
 }
 
 /// Monotonically increasing sequence number attached to every serial frame, in both
-/// directions. Lets `SerialLinkProof` detect drops (gap in sequence) and reordering
+/// directions. Lets `LinkProof` detect drops (gap in sequence) and reordering
 /// (sequence goes backward) without relying on frame content alone.
 ///
 /// The MCU emits this as a `u8` on the wire (one byte of the payload header); the

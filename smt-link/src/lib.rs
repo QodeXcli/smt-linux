@@ -2,7 +2,7 @@
 //!
 //! Host-side serial transport to the STM32F407. It drives the `smt-protocol` codec over
 //! a byte transport, measures the link's health, and produces the
-//! `smt_contract::runtime_contract::SerialLinkProof` the runtime contract consumes each
+//! `smt_contract::runtime_contract::LinkProof` the runtime contract consumes each
 //! cycle. It is the layer where real I/O and real time finally enter the system.
 //!
 //! ## ⚠ No hardware E-stop — this is the stop path
@@ -36,7 +36,7 @@
 //! - The protocol has **no wire sequence number**, so the proof's sequence and gap
 //!   fields are host-side counters and request-timeout counts, not wire values. See
 //!   [`link`] for exactly what each means. This is a genuine mismatch with the
-//!   EtherCAT-era `SerialLinkProof` shape, surfaced rather than hidden.
+//!   EtherCAT-era `LinkProof` shape, surfaced rather than hidden.
 
 // Test code indexes decoded frames and buffers directly; an out-of-bounds index there
 // is a failing test, which is the intent. Library indexing is bounds-checked.
@@ -45,3 +45,7 @@
 pub mod clock;
 pub mod link;
 pub mod transport;
+
+/// Real UDP + ASCII controller link, decoded from the wire (supersedes the serial
+/// `link`/`smt-protocol` path). See `udp` for the confirmed grammar.
+pub mod udp;

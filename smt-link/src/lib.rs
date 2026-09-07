@@ -45,3 +45,7 @@
 pub mod clock;
 pub mod link;
 pub mod transport;
+
+/// Real UDP + ASCII controller link, decoded from the wire (supersedes the serial
+/// `link`/`smt-protocol` path). See `udp` for the confirmed grammar.
+pub mod udp;

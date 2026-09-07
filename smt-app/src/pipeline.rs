@@ -40,6 +40,8 @@ use smt_job::{JobParseError, JobPlan};
 use smt_link::clock::StdClock;
 use smt_link::link::{LinkConfig, SerialLink};
 use smt_link::transport::LoopbackTransport;
+use smt_link::udp::{is_status_frame, UdpHealth, UdpLink};
+use std::net::Ipv4Addr;
 use smt_migration::freeze_bridge::{readiness as freeze_readiness, ProfileMetadata};
 use smt_migration::{load_dir, LoadError};
 use smt_planner::checkpoint;
@@ -81,6 +83,8 @@ impl Strategy {
 pub enum PipelineError {
     /// The job file could not be read.
     JobIo(std::io::Error),
+    /// The UDP link to the controller could not be opened.
+    LinkIo(std::io::Error),
     /// The job file could not be parsed.
     Job(JobParseError),
     /// The legacy parameter directory could not be loaded.
@@ -95,6 +99,7 @@ impl std::fmt::Display for PipelineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PipelineError::JobIo(e) => write!(f, "cannot read job file: {e}"),
+            PipelineError::LinkIo(e) => write!(f, "cannot open UDP link: {e}"),
             PipelineError::Job(e) => write!(f, "job file: {e}"),
             PipelineError::Load(e) => write!(f, "legacy parameters: {e:?}"),
             PipelineError::Limits(e) => write!(f, "motion limits: {e}"),
@@ -394,6 +399,107 @@ pub fn dry_run(cycles: u64) -> DryRunSummary {
         link: format!("{:?}", link.proof()),
         command_log: log,
     }
+}
+
+/// Run the supervisory chain over the **live UDP link** to the controller, commanding
+/// no motion. Mirrors [`dry_run`], but the link proof is measured from real datagrams
+/// via [`UdpHealth`] instead of a serial loopback. Arm is still expected to be refused
+/// unless every proof is healthy — the same safety demonstration, now over the real
+/// transport the machine actually speaks (`docs/udp-protocol.md`).
+///
+/// # Errors
+/// Fails if the host status port (`:6666`) cannot be bound.
+///
+/// ⚠ This sends no motion, but a real controller is on the other end. Run it only from
+/// a host on the controller's `192.168.1.x` segment.
+pub fn udp_run(controller_ip: Ipv4Addr, cycles: u64) -> std::io::Result<DryRunSummary> {
+    let link = UdpLink::connect(controller_ip)?;
+    let mut health = UdpHealth::new();
+    let mut sup = Supervisor::new(SupervisorConfig {
+        limits: RuntimeContractLimits::provisional(),
+        policies: default_policy_table(),
+    });
+
+    let mut log = Vec::new();
+    for state in MachineState::ALL.iter().copied() {
+        if state == MachineState::Armed {
+            break;
+        }
+        if sup.advance_startup(state) {
+            log.push(format!("startup -> {state:?}"));
+        }
+    }
+
+    let commands = [
+        OperatorCommand::AcknowledgeResiduals {
+            operator_id: "udp-run".into(),
+            residuals: crate::gates::active_residuals(),
+        },
+        OperatorCommand::Arm,
+        OperatorCommand::Stop,
+    ];
+
+    let mut buf = [0u8; 128];
+    let mut last_cycle = DurationNs(0);
+    let mut worst = DurationNs(0);
+    let mut stop_issued = false;
+    let mut final_state = sup.machine_state();
+    let mut executed = 0;
+
+    for i in 0..cycles {
+        let started = Instant::now();
+
+        // Listen for one telemetry datagram (if any) so the link proof stays measured.
+        // No command is sent — this observes the link, it does not drive the machine.
+        if let Ok(n) = link.recv(&mut buf) {
+            let valid = is_status_frame(buf.get(..n).unwrap_or(&[]));
+            health.note_datagram(valid, Instant::now());
+        }
+
+        let command = commands.get(i as usize).cloned().unwrap_or(OperatorCommand::None);
+        let inputs = CycleInputs {
+            link: Proof::Present(health.proof(Instant::now())),
+            motion: Proof::<MotionProof>::NotProduced,
+            perception: Proof::<PerceptionProof>::NotProduced,
+            configuration: Proof::<ConfigurationProof>::NotProduced,
+            timing: Proof::Present(TimingProof {
+                last_cycle_duration: last_cycle,
+                overruns_in_window: 0,
+                worst_cycle_in_window: worst,
+            }),
+            evidence: Proof::<EvidenceProof>::NotProduced,
+            safety: SafetyInputs::as_built(),
+            reported_faults: Vec::new(),
+            wall_clock: now(),
+            command: command.clone(),
+        };
+        let out = sup.cycle(inputs);
+        executed += 1;
+        stop_issued |= out.stop_issued;
+        final_state = out.machine_state;
+        log.push(format!(
+            "cycle {}: {:?} -> {:?}; contract {:?}; state {:?}",
+            out.cycle.0,
+            command_name(&command),
+            out.command,
+            out.contract,
+            out.machine_state
+        ));
+
+        let took = DurationNs(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        last_cycle = took;
+        if took.0 > worst.0 {
+            worst = took;
+        }
+    }
+
+    Ok(DryRunSummary {
+        cycles: executed,
+        final_state: format!("{final_state:?}"),
+        stop_issued,
+        link: format!("{:?}", health.proof(Instant::now())),
+        command_log: log,
+    })
 }
 
 fn command_name(c: &OperatorCommand) -> &'static str {

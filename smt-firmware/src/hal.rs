@@ -10,7 +10,7 @@
 //! → the coordinated step generator driven by a fixed-rate master-ticker ISR (see
 //! [`crate::stepgen`]); `axis_feedback` → the
 //! quadrature encoder counters, or `None` for an open-loop axis; `read_limit` → GPIO;
-//! `read_vacuum_adc` → an ADC channel; `set_valve` → the relay outputs; `disable_drives`
+//! `read_vacuum_switch` → one GPIO (see the trait note on NPN polarity); `set_valve` → the relay outputs; `disable_drives`
 //! → whatever kills motion fastest on this board.
 //!
 //! # ⚠ Safety-relevant — `disable_drives` is the whole safety story on the MCU
@@ -108,8 +108,19 @@ pub trait Hardware {
     /// Read an axis's limit switch.
     fn read_limit(&self, axis: Axis) -> LimitState;
 
-    /// Read the raw vacuum-pressure ADC value.
-    fn read_vacuum_adc(&self) -> u16;
+    /// Read the shared vacuum switch: `true` when vacuum is at or beyond the setpoint.
+    ///
+    /// The fitted sensor is an **SMC ZSE30A-01-N-L** — a digital vacuum switch, not an
+    /// analog transducer. There is deliberately no ADC method any more: the legacy
+    /// controller never read its ADC at all (`docs/FIRMWARE-FINDINGS.md`), and the
+    /// threshold now lives in the sensor rather than in software.
+    ///
+    /// # ⚠ The board layer owns the polarity
+    /// The part has an **NPN open-collector** output: it *sinks* when asserted, so the
+    /// line reads **LOW for "vacuum present"** and floats otherwise, and it needs a
+    /// pull-up. Implementations must normalise that here — everything above this trait
+    /// sees plain "vacuum achieved: yes/no".
+    fn read_vacuum_switch(&self) -> bool;
 
     /// Energise or de-energise a valve.
     fn set_valve(&mut self, valve: Valve, energised: bool);
@@ -142,7 +153,7 @@ mod mock {
         /// Limit switch state per axis.
         pub limits: [LimitState; AXES],
         /// Vacuum ADC value.
-        pub vacuum_adc: u16,
+        vacuum_switch: bool,
         /// Valve states: [vacuum, purge].
         pub valves: [bool; 2],
         /// Whether `disable_drives` has been called.
@@ -158,7 +169,7 @@ mod mock {
                 commanded: [0; AXES],
                 feedback: [None; AXES],
                 limits: [LimitState::Clear; AXES],
-                vacuum_adc: 156,
+                vacuum_switch: false,
                 valves: [false; 2],
                 drives_disabled: false,
             }
@@ -213,8 +224,8 @@ mod mock {
         fn read_limit(&self, axis: Axis) -> LimitState {
             self.limits[super::axis_index(axis)]
         }
-        fn read_vacuum_adc(&self) -> u16 {
-            self.vacuum_adc
+        fn read_vacuum_switch(&self) -> bool {
+            self.vacuum_switch
         }
         fn set_valve(&mut self, valve: Valve, energised: bool) {
             let i = match valve {

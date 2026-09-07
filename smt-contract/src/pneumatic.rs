@@ -563,8 +563,314 @@ impl<const N: usize> PneumaticBank<N> {
     }
 }
 
+/// One reading from the machine's **shared** vacuum switch.
+///
+/// The fitted sensor is an **SMC ZSE30A-01-N-L**: a digital vacuum switch with an NPN
+/// open-collector output. Two consequences follow, and both are why this type is a
+/// `bool` rather than a number:
+///
+/// * **The threshold lives in the sensor, not in software.** Setpoint and hysteresis are
+///   configured on the device's own display. The legacy `gdsj.txt` counts (156/150,
+///   modelled by [`VacuumThresholds`]) described an ADC the old controller never even
+///   read; they are historical and do not configure this part.
+/// * **There is no analog value to reason about.** The firmware reads one digital line.
+///   Inventing a pressure from it would be fabricating physical truth (Axiom A6).
+///
+/// Electrical polarity (NPN = active-low, needs a pull-up) is a board concern and is
+/// documented at the HAL, not here: by the time a reading reaches the contract it has
+/// already been normalised to "vacuum achieved: yes/no".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VacuumSwitchReading {
+    /// `true` when the switch reports vacuum at or beyond its configured setpoint.
+    pub asserted: bool,
+    /// Host monotonic time the reading was received. Receive time, not sample time.
+    pub received_at: TimePoint,
+    /// The supervisory cycle this reading belongs to.
+    pub cycle: CycleStamp,
+}
+
+/// How many nozzles were drawing vacuum when a reading was taken.
+///
+/// This is not bookkeeping — it decides what the shared switch is *allowed to conclude*.
+/// One sensor on one manifold cannot attribute vacuum to a particular nozzle, so the
+/// caller must state the breadth of the pick and the verdict is scoped accordingly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PickBreadth {
+    /// Exactly one nozzle was picking. The switch speaks for that nozzle.
+    SingleHead(HeadId),
+    /// Several nozzles were picking together. The switch speaks only for the manifold.
+    MultiHead {
+        /// How many nozzles.
+        heads: u8,
+    },
+}
+
+/// What the shared switch is entitled to say about a reading.
+///
+/// # ⚠ Why `SeatedConfirmed` cannot occur on a multi-head pick
+///
+/// The pump's capacity can absorb the leak of a single small nozzle (an 0402-class tip)
+/// that picked nothing, holding total manifold pressure past the setpoint. A shared
+/// switch may therefore **fail to deassert at all** while a pad goes empty. That is not
+/// "detects the fault but cannot localise it" — it is "can report everything fine while a
+/// part is missing". So the multi-head variants below deliberately carry no per-part
+/// claim, and [`VacuumSwitch::evaluate`] cannot produce one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchVerdict {
+    /// Nothing to conclude in this phase.
+    Nominal,
+    /// **Per-part authoritative.** One nozzle was picking and vacuum was achieved.
+    SeatedConfirmed {
+        /// The nozzle this vouches for.
+        head: HeadId,
+    },
+    /// **Per-part authoritative.** One nozzle was picking and vacuum was not achieved
+    /// within its window: that nozzle picked nothing.
+    NotSeated {
+        /// The nozzle that failed.
+        head: HeadId,
+    },
+    /// Multi-head: vacuum is present on the manifold. This establishes only that *at
+    /// least one* nozzle sealed. It is **not** evidence that every nozzle picked — see
+    /// the type docs. Per-part truth must come from the bottom camera.
+    ManifoldVacuumPresent {
+        /// How many nozzles were picking.
+        heads: u8,
+    },
+    /// Multi-head: no vacuum at all. A gross fault — hose off, pump dead, manifold leak.
+    /// Valid at any breadth, because total loss cannot be masked.
+    GrossVacuumFault {
+        /// How many nozzles were picking.
+        heads: u8,
+    },
+    /// Raise this fault. **Requesting a stop is not performing one.**
+    Trip {
+        /// The fault to report to the fault engine, which alone decides severity.
+        code: FaultCode,
+        /// Operator-facing explanation.
+        detail: &'static str,
+    },
+}
+
+/// The shared vacuum switch as an interlock: a pure decision function.
+///
+/// Like [`VacuumInterlock`] it owns no clock, no valves and no fault engine. Unlike it,
+/// the input is a digital line rather than an ADC, because that is what the machine now
+/// has fitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VacuumSwitch {
+    /// How long after the settle delay the part must appear seated before the attempt is
+    /// declared failed.
+    pub acquisition_grace: DurationNs,
+}
+
+impl VacuumSwitch {
+    /// Evaluate one reading in one phase, at a stated pick breadth.
+    ///
+    /// # ⚠ Safety-relevant path
+    /// A [`SwitchVerdict::Trip`] must be handed to the fault engine, which applies
+    /// [`crate::fault::FaultPolicy`]; this function does not decide severity (Axiom A2).
+    /// Because there is no hardware E-stop, any resulting stop is software-mediated and
+    /// will not occur if the host, link or firmware has failed.
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        phase: PickPhase,
+        breadth: PickBreadth,
+        reading: &VacuumSwitchReading,
+    ) -> SwitchVerdict {
+        match phase {
+            PickPhase::Idle => SwitchVerdict::Nominal,
+
+            PickPhase::Settling { vacuum_on_at, settle } => {
+                // Inside the package's settle window a not-yet-asserted switch is
+                // expected, not a fault.
+                if reading.received_at.duration_since(vacuum_on_at) < settle {
+                    SwitchVerdict::Nominal
+                } else {
+                    self.conclude(breadth, reading.asserted)
+                }
+            }
+
+            PickPhase::Verifying { vacuum_on_at } => {
+                if reading.asserted {
+                    self.conclude(breadth, true)
+                } else if reading.received_at.duration_since(vacuum_on_at) > self.acquisition_grace
+                {
+                    match breadth {
+                        PickBreadth::SingleHead(head) => SwitchVerdict::NotSeated { head },
+                        PickBreadth::MultiHead { heads } => {
+                            SwitchVerdict::GrossVacuumFault { heads }
+                        }
+                    }
+                } else {
+                    SwitchVerdict::Nominal
+                }
+            }
+
+            PickPhase::Carrying => {
+                if reading.asserted {
+                    SwitchVerdict::Nominal
+                } else {
+                    // Vacuum lost while carrying: a part has been dropped somewhere over
+                    // the board. At any breadth this is a real loss, though on a
+                    // multi-head carry it does not say which nozzle lost its part.
+                    SwitchVerdict::Trip {
+                        code: FaultCode::VacuumDrop,
+                        detail: "vacuum lost while carrying: a component has been dropped",
+                    }
+                }
+            }
+
+            PickPhase::Releasing { .. } => {
+                // Vacuum is expected to collapse. A still-asserted switch means the part
+                // did not release.
+                if reading.asserted {
+                    SwitchVerdict::Trip {
+                        code: FaultCode::VacuumDrop,
+                        detail: "vacuum still present after release: the part did not let go",
+                    }
+                } else {
+                    SwitchVerdict::Nominal
+                }
+            }
+        }
+    }
+
+    /// Turn "the switch is asserted (or not)" into a verdict that never over-claims.
+    fn conclude(&self, breadth: PickBreadth, asserted: bool) -> SwitchVerdict {
+        match (breadth, asserted) {
+            (PickBreadth::SingleHead(head), true) => SwitchVerdict::SeatedConfirmed { head },
+            (PickBreadth::SingleHead(head), false) => SwitchVerdict::NotSeated { head },
+            (PickBreadth::MultiHead { heads }, true) => {
+                SwitchVerdict::ManifoldVacuumPresent { heads }
+            }
+            (PickBreadth::MultiHead { heads }, false) => SwitchVerdict::GrossVacuumFault { heads },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    // --- Shared digital vacuum switch (SMC ZSE30A) ---
+
+    fn sw_reading(asserted: bool, at_ms: u64) -> VacuumSwitchReading {
+        VacuumSwitchReading {
+            asserted,
+            received_at: TimePoint::from_nanos(at_ms * 1_000_000),
+            cycle: CycleStamp(1),
+        }
+    }
+
+    fn switch() -> VacuumSwitch {
+        VacuumSwitch { acquisition_grace: DurationNs::from_millis(50) }
+    }
+
+    #[test]
+    fn a_multi_head_pick_can_never_be_reported_as_seated() {
+        // THE load-bearing invariant. The pump can absorb one small nozzle's leak, so a
+        // shared switch may stay asserted while a pad goes empty. No combination of
+        // phase and reading may yield a per-part claim at multi-head breadth.
+        let sw = switch();
+        let breadth = PickBreadth::MultiHead { heads: 8 };
+        let phases = [
+            PickPhase::Idle,
+            PickPhase::Settling {
+                vacuum_on_at: TimePoint::from_nanos(0),
+                settle: DurationNs::from_millis(10),
+            },
+            PickPhase::Verifying { vacuum_on_at: TimePoint::from_nanos(0) },
+            PickPhase::Carrying,
+            PickPhase::Releasing { purge_on_at: TimePoint::from_nanos(0) },
+        ];
+        for phase in phases {
+            for asserted in [true, false] {
+                for t in [0_u64, 5, 20, 100, 500] {
+                    let v = sw.evaluate(phase, breadth, &sw_reading(asserted, t));
+                    assert!(
+                        !matches!(
+                            v,
+                            SwitchVerdict::SeatedConfirmed { .. } | SwitchVerdict::NotSeated { .. }
+                        ),
+                        "multi-head produced a per-part verdict {v:?} (phase {phase:?}, \
+                         asserted {asserted}, t {t})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_head_pick_gets_a_per_part_answer() {
+        let sw = switch();
+        let head = PickBreadth::SingleHead(HeadId(3));
+        let verifying = PickPhase::Verifying { vacuum_on_at: TimePoint::from_nanos(0) };
+
+        assert_eq!(
+            sw.evaluate(verifying, head, &sw_reading(true, 10)),
+            SwitchVerdict::SeatedConfirmed { head: HeadId(3) }
+        );
+        // Not asserted, and past the acquisition grace: that nozzle picked nothing.
+        assert_eq!(
+            sw.evaluate(verifying, head, &sw_reading(false, 500)),
+            SwitchVerdict::NotSeated { head: HeadId(3) }
+        );
+        // Not asserted but still inside the grace: not yet a failure.
+        assert_eq!(sw.evaluate(verifying, head, &sw_reading(false, 10)), SwitchVerdict::Nominal);
+    }
+
+    #[test]
+    fn total_vacuum_loss_is_a_gross_fault_at_any_breadth() {
+        // A total loss cannot be masked by pump capacity, so it is reportable even when
+        // per-part attribution is impossible.
+        let sw = switch();
+        let verifying = PickPhase::Verifying { vacuum_on_at: TimePoint::from_nanos(0) };
+        assert_eq!(
+            sw.evaluate(verifying, PickBreadth::MultiHead { heads: 8 }, &sw_reading(false, 500)),
+            SwitchVerdict::GrossVacuumFault { heads: 8 }
+        );
+    }
+
+    #[test]
+    fn manifold_vacuum_is_reported_without_a_per_part_claim() {
+        let sw = switch();
+        let settling = PickPhase::Settling {
+            vacuum_on_at: TimePoint::from_nanos(0),
+            settle: DurationNs::from_millis(10),
+        };
+        // Inside the settle window: nothing concluded yet.
+        assert_eq!(
+            sw.evaluate(settling, PickBreadth::MultiHead { heads: 4 }, &sw_reading(false, 5)),
+            SwitchVerdict::Nominal
+        );
+        // Past it, with vacuum: only "present on the manifold".
+        assert_eq!(
+            sw.evaluate(settling, PickBreadth::MultiHead { heads: 4 }, &sw_reading(true, 20)),
+            SwitchVerdict::ManifoldVacuumPresent { heads: 4 }
+        );
+    }
+
+    #[test]
+    fn losing_vacuum_while_carrying_trips_and_holding_it_through_release_trips() {
+        let sw = switch();
+        let one = PickBreadth::SingleHead(HeadId(0));
+
+        let dropped = sw.evaluate(PickPhase::Carrying, one, &sw_reading(false, 100));
+        assert!(matches!(dropped, SwitchVerdict::Trip { code: FaultCode::VacuumDrop, .. }));
+        assert_eq!(
+            sw.evaluate(PickPhase::Carrying, one, &sw_reading(true, 100)),
+            SwitchVerdict::Nominal
+        );
+
+        let releasing = PickPhase::Releasing { purge_on_at: TimePoint::from_nanos(0) };
+        // Still holding vacuum after the purge: the part did not let go.
+        assert!(matches!(
+            sw.evaluate(releasing, one, &sw_reading(true, 100)),
+            SwitchVerdict::Trip { .. }
+        ));
+        assert_eq!(sw.evaluate(releasing, one, &sw_reading(false, 100)), SwitchVerdict::Nominal);
+    }
+
     // --- Per-head pneumatics (PneumaticBank) ---
 
     #[test]

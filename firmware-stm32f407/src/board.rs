@@ -14,7 +14,7 @@
 //! sketches, because they depend on which timers and pins your board uses and cannot be
 //! guessed.
 
-use crate::board_config::{axis_pins, drive_enable, VACUUM_ADC_CHANNEL, VALVE_PINS};
+use crate::board_config::{axis_pins, drive_enable, VALVE_PINS};
 use crate::gpio::{configure_input, configure_output, read_pin, write_pin};
 use crate::safety::disable_drives_hard;
 use smt_firmware::hal::{axis_index, Axis, Hardware, LimitState, Valve, AXES};
@@ -77,7 +77,9 @@ impl Board {
         // Host UART and vacuum ADC: see the marked helpers; both need pin/AF details
         // filled in for your board before they read/write real data.
         configure_host_uart();
-        configure_vacuum_adc();
+        // The vacuum sensor is a digital switch (SMC ZSE30A), so it needs a GPIO
+        // input, not the ADC. Configured alongside the limit inputs below.
+        configure_input(axis_pins::VACUUM_SWITCH.0, axis_pins::VACUUM_SWITCH.1);
 
         Board { targets: [0; AXES] }
     }
@@ -170,16 +172,31 @@ impl Hardware for Board {
         }
     }
 
-    fn read_vacuum_adc(&self) -> u16 {
-        // Single conversion on ADC1, channel VACUUM_ADC_CHANNEL. `configure_vacuum_adc`
-        // set the channel up; here we start a conversion and read the result.
-        // SAFETY: single-reader access to ADC1 from the loop.
-        unsafe {
-            let adc = &*pac::ADC1::ptr();
-            adc.cr2().modify(|_, w| w.swstart().set_bit());
-            while adc.sr().read().eoc().bit_is_clear() {}
-            adc.dr().read().data().bits()
-        }
+    fn read_vacuum_switch(&self) -> bool {
+        // The fitted sensor is an SMC ZSE30A-01-N-L: a DIGITAL vacuum switch. No ADC is
+        // involved — the legacy controller never read its ADC at all, and the setpoint
+        // and hysteresis are configured on the sensor's own display, not here.
+        //
+        // ⚠ WIRING — get this wrong and you destroy the pin or invert the logic:
+        //
+        //   * The output is **NPN open-collector**: it SINKS when asserted. So the line
+        //     is pulled LOW for "vacuum present" and floats otherwise. It therefore
+        //     needs a pull-up, and this function inverts to return plain `true` =
+        //     vacuum present.
+        //   * **Pull up to 3.3 V only.** The sensor is powered from 24 V; pulling its
+        //     output up to 24 V and feeding that to a GPIO destroys the pin — the
+        //     STM32F407 is 5 V-tolerant on some pins, never 24 V. If isolation is wanted
+        //     (and the machine already opto-isolates its limit inputs), put an
+        //     optocoupler in the path — then re-confirm the polarity at the pin, because
+        //     an opto stage can invert it again.
+        //   * The internal pull-up (~40 kΩ) works on the bench; prefer an external
+        //     4.7–10 kΩ to 3.3 V for noise immunity next to the servo drives.
+        //
+        // PIN NOT ASSIGNED YET — fill in from the schematic worksheet, then read it the
+        // same way `read_limit` reads its inputs.
+        let (port, pin) = axis_pins::VACUUM_SWITCH;
+        // Active-low at the pin: 0 = vacuum present.
+        !read_pin(port, pin)
     }
 
     fn set_valve(&mut self, valve: Valve, energised: bool) {
@@ -217,14 +234,4 @@ unsafe fn configure_host_uart() {
     let _ = crate::board_config::HOST_UART_BAUD;
 }
 
-/// Configure ADC1 for a single-channel vacuum read. **Stub — set the channel's sample
-/// time and the pin's analog mode for your board.**
-///
-/// # Safety
-/// Raw ADC configuration; the ADC clock must be enabled first.
-unsafe fn configure_vacuum_adc() {
-    let adc = &*pac::ADC1::ptr();
-    adc.cr2().modify(|_, w| w.adon().set_bit());
-    // Set the regular sequence to the one vacuum channel.
-    adc.sqr3().modify(|_, w| w.sq1().bits(VACUUM_ADC_CHANNEL & 0x1F));
-}
+

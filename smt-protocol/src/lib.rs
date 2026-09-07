@@ -1,5 +1,46 @@
 //! # smt-protocol
 //!
+//! # ⛔ SUPERSEDED for the host link — the framing premise below is REFUTED
+//!
+//! This crate models a **binary, `0xAA55`-framed protocol over RS-232**. The machine
+//! does not speak that to its host. Evidence from **both ends** of the link, neither
+//! needing a traffic capture:
+//!
+//! * **Host side** — the controller application sends with
+//!   `Encoding.ASCII.GetBytes(..)` through `UdpClient` (ports 1000 and 2000, one
+//!   datagram per command) and receives with `Encoding.ASCII.GetString(..)`. It contains
+//!   **no reference to `System.IO.Ports` at all**: it cannot open a COM port.
+//! * **Firmware side** — the framing constant is **absent from the controller image**:
+//!   `AA 55` and `55 AA` as bytes, `0x0000AA55` as a word literal, `cmp #0xAA` as an
+//!   immediate, and `MOVW`/`MOVT` immediates all return zero hits, as does the `0D 0A`
+//!   trailer. The image instead carries an ASCII digit/hex converter and a dispatch over
+//!   consecutive ASCII command letters.
+//!
+//! So header/trailer framing, the nine checksum candidates, the payload-length table,
+//! trailer-scan framing, and the capture oracle all describe a protocol this link does
+//! not speak — and **the framing hazard documented below cannot occur**, because a UDP
+//! datagram carries its own length and checksum. The numeric [`opcode::CommandId`]
+//! constants are likewise suspect: the commands appear to be ASCII letters.
+//!
+//! **Still only strong inference** (graded, not proven): that the ASCII machinery is
+//! reached *from the Ethernet RX path specifically*. That call path was not traced
+//! instruction-by-instruction, and the image holds a second ASCII consumer — a USART1
+//! read-DR/echo serial console on IRQ 37. What raises it above guesswork is that the
+//! letter-dispatch routine which drives the motion GPIOs and TIM9/TIM10 is **not** called
+//! by that console's handler; they are distinct consumers.
+//!
+//! ## Why the code below is deliberately left intact
+//!
+//! The replacement grammar — the exact command letters, the sign convention, and
+//! steps-per-mm — is not yet known; it comes from one traffic capture
+//! (`docs/CAPTURE-GUIDE.md`). Deleting a working, tested codec before its replacement
+//! exists would leave the tree with neither. Nothing here is wired into a real transport,
+//! so it drives nothing. Treat every item below as **historical** until the capture lands.
+//!
+//! See `docs/FIRMWARE-FINDINGS.md` for the graded evidence.
+//!
+//! ---
+//!
 //! Codec for the proprietary binary protocol (Guangzhou Lifei / 广州利飞) spoken by the
 //! machine's STM32F407 controller over RS-232 at 115200 8-N-1.
 //!

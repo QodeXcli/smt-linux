@@ -54,6 +54,25 @@ keep the originals hashed alongside the parameter files.
 
 **Do not edit anything on that machine.** Copy only.
 
+### ⚠ Still missing — copy these *before* the machine is decommissioned
+
+The six files above are migrated and fixture-backed. The following are **not**, and
+several cannot be reconstructed once the machine is gone:
+
+| Artifact | Status | Why it matters |
+|---|---|---|
+| `Mark.tup`, `xz.tup` | **not copied** | The Halcon calibration tuples. The migration's own gap record states these **are the authoritative distortion model**, and that `xjsj.txt`'s loose coefficients are a redundant copy whose polynomial form is unstated. Lose them and the camera calibration must be redone from scratch. |
+| `mark.shm`, `lingdianmark.shm`, `mbd.shm`, `fbd.shm` | **not copied** | Trained Halcon shape models named by `smt_vision::matcher`. Retraining needs the original reference images, which may no longer exist anywhere. |
+| `tpsj.txt`, `slpsj.txt`, `dqzb.txt` | **not copied, no parser** | Named once each in the legacy report and never migrated. Contents unknown — they may hold tray, feeder-strip or board-origin data that nothing else carries. |
+| `capture.pcapng` | **not captured** | The one genuinely irreversible item — see Part B. |
+
+Anything else the application opens at runtime counts too. If in doubt, **image the whole
+install directory** rather than picking files one by one; disk is cheaper than a
+re-calibration.
+
+> **Do not wipe or repurpose the controller PC until every row above is copied and
+> hashed.** The parameter files are safe; these are not.
+
 ## Part B — the network capture
 
 The controller PC talks to the board over **UDP on the `192.168.1.x` control network**.

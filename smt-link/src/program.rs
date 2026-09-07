@@ -86,7 +86,74 @@ impl Program {
             .collect::<Vec<_>>()
             .join("\n")
     }
+
+    /// Parse a text program: one operation per line. Blank lines and `#` comments are
+    /// ignored. Grammar:
+    /// - `movexy <x_units> <y_units>`
+    /// - `jog <x|y|z> <mm>`
+    /// - `rail <units>`
+    ///
+    /// # Errors
+    /// [`ProgramParseError`] naming the 1-based line for an unknown op, a bad axis, or a
+    /// missing/invalid number.
+    pub fn parse(text: &str) -> Result<Self, ProgramParseError> {
+        let mut ops = Vec::new();
+        for (idx, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let ln = idx + 1;
+            let mut w = line.split_whitespace();
+            let op = match w.next().unwrap_or("") {
+                "movexy" => MachineOp::MoveXy {
+                    x_units: num(&mut w, ln)?,
+                    y_units: num(&mut w, ln)?,
+                },
+                "jog" => {
+                    let axis = match w.next() {
+                        Some("x") => Axis::X,
+                        Some("y") => Axis::Y,
+                        Some("z") => Axis::Z,
+                        _ => return Err(ProgramParseError { line: ln, msg: "jog needs x|y|z" }),
+                    };
+                    MachineOp::Jog { axis, mm: num(&mut w, ln)? }
+                }
+                "rail" => MachineOp::Rail { units: num(&mut w, ln)? },
+                _ => return Err(ProgramParseError { line: ln, msg: "unknown op (movexy|jog|rail)" }),
+            };
+            ops.push(op);
+        }
+        Ok(Self { ops })
+    }
 }
+
+/// Parse the next whitespace token as a number, or fail with the line noted.
+fn num<T: std::str::FromStr>(
+    w: &mut std::str::SplitWhitespace<'_>,
+    line: usize,
+) -> Result<T, ProgramParseError> {
+    w.next()
+        .and_then(|s| s.parse().ok())
+        .ok_or(ProgramParseError { line, msg: "missing or invalid number" })
+}
+
+/// A program text that could not be parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProgramParseError {
+    /// 1-based line number of the offending line.
+    pub line: usize,
+    /// What was wrong.
+    pub msg: &'static str,
+}
+
+impl std::fmt::Display for ProgramParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "program line {}: {}", self.line, self.msg)
+    }
+}
+
+impl std::error::Error for ProgramParseError {}
 
 #[cfg(test)]
 mod tests {
@@ -122,5 +189,27 @@ mod tests {
     #[test]
     fn an_empty_program_emits_nothing() {
         assert!(Program::new().emit().is_empty());
+    }
+
+    #[test]
+    fn parse_reads_a_text_program_and_ignores_comments() {
+        let text = "\
+            # a tiny program\n\
+            movexy -36 158\n\
+            jog x 10   # 10 mm\n\
+            \n\
+            rail 12800\n";
+        let prog = Program::parse(text).expect("parses");
+        assert_eq!(
+            prog.emit(),
+            vec![b"20-36x158y".to_vec(), b"001000x".to_vec(), b"1012800B".to_vec()]
+        );
+    }
+
+    #[test]
+    fn parse_reports_the_offending_line() {
+        assert_eq!(Program::parse("jog q 1").unwrap_err().line, 1);
+        assert_eq!(Program::parse("movexy 1 2\nrail nope").unwrap_err().line, 2);
+        assert_eq!(Program::parse("spin 90").unwrap_err().msg, "unknown op (movexy|jog|rail)");
     }
 }

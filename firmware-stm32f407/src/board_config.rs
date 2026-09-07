@@ -1,13 +1,21 @@
 //! Board wiring — **fill these in from your schematic before flashing.**
 //!
-//! Nothing in this file can be inferred from the reverse-engineering report: it names
-//! TIM1/TIM8 for step generation but not which GPIO pins carry step/dir, the limit
-//! switches, the vacuum ADC channel, or the valve relays. Every constant here is a
-//! placeholder marked with what it must become. A wrong pin here is a wrong wire in
+//! Nothing in this file can be inferred from the reverse-engineering report — and the
+//! disassembled firmware (`docs/FIRMWARE-FINDINGS.md`) shows the report was wrong on the
+//! three things it did claim: step pulses are software-toggled in the TIM2/3/5/7/9/10
+//! ISRs (PA0/PA3/PA4/PC2/PF9/PF10), not TIM1/TIM8 PWM; the controller reads **no** vacuum
+//! ADC at all; and the host link is **UDP/Ethernet**, not RS-232. The limit/home inputs
+//! are PF0-3/5-7, PB8, PC13/14, PE4, PG10, Active-LOW at the pin. Every constant here is
+//! still a placeholder marked with what it must become: the firmware fixes the pin
+//! *roles*, the schematic must confirm the *wiring*. A wrong pin here is a wrong wire in
 //! software — on a machine with no hardware E-stop, verify each against the board.
 
-/// UART used to talk to the host (the RS-232 link). USART2 on PA2 (TX) / PA3 (RX) is a
-/// common default on STM32F4 boards; change to match the transceiver wiring.
+/// **Retained only until the transport rework.** The disassembled firmware shows the
+/// host link is UDP over Ethernet (board `192.168.1.116`), not a UART; `USART1` exists in
+/// the image but is not the PC link. These serial placeholders are kept so the current
+/// (serial-modelled) link layer still builds, and must be replaced by the Ethernet/UDP
+/// configuration once the protocol capture confirms the wire format —
+/// see `docs/FIRMWARE-FINDINGS.md` and `docs/CAPTURE-GUIDE.md`.
 pub const HOST_UART_BAUD: u32 = 115_200;
 
 /// The GPIO port and pin of the **drive-enable** line, and its active level.

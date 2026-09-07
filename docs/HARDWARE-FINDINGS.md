@@ -10,6 +10,16 @@ the difference between "seen" and "inferred" decides how much rework is justifie
 
 ---
 
+> **Update — several open questions below are now answered by the firmware.** The owner
+> disassembled the controller image; see [FIRMWARE-FINDINGS.md](FIRMWARE-FINDINGS.md).
+> In short: the host link is **UDP/Ethernet, not serial** (§1 "Ethernet actually used?"
+> → yes); the controller reads **no vacuum ADC** (§2's shared-vs-per-head question is
+> moot — there is no channel); `Z1..Z12` are **select** lines over six shared pulse
+> channels (§1's open question → option 2); limit inputs are **Active-LOW** at the pin;
+> and **no encoder returns to the MCU** (§3's racking detection cannot be done at the
+> controller). The findings below are kept as recorded; where they conflict, the
+> firmware document is the later and stronger source.
+
 ## 1. Control board — STM32F407ZET6
 
 | Item | Status | Detail |

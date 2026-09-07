@@ -9,7 +9,7 @@
 //! [`matcher::ShapeMatcher`] are the seams; a mock drives them in tests, and the real
 //! bindings — the native Hikvision MVS C SDK and the Halcon C interface, per `CLAUDE.md`,
 //! *not* the legacy `.NET` wrappers — live behind the `hikvision-halcon-ffi` feature in
-//! [`ffi`], off by default because the proprietary SDKs are not in this workspace.
+//! `ffi`, off by default because the proprietary SDKs are not in this workspace.
 //!
 //! ## ⚠ A correction moves a real gantry
 //!

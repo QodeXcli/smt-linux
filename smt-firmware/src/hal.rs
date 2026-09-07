@@ -1,7 +1,7 @@
 //! The hardware seam.
 //!
 //! Everything the firmware core does is expressed against [`Hardware`], so the control
-//! logic, the trajectory buffer, and the watchdog all run against a [`MockHardware`] on
+//! logic, the trajectory buffer, and the watchdog all run against a `MockHardware` (test-only) on
 //! the host and against the real STM32F407 peripherals on the target, with no change to
 //! the logic. This is the only way this firmware can be tested at all without a board.
 //!

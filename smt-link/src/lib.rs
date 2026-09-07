@@ -60,3 +60,6 @@ pub mod motion;
 pub mod config;
 /// EvidenceProof: placement-record archive health (Axiom A7).
 pub mod evidence;
+
+/// Host-side vacuum-switch holder feeding the contract's vacuum decision function.
+pub mod vacuum;

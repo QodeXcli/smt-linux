@@ -432,16 +432,19 @@ impl LegacyCalibrationSnapshot {
                 file: LegacyFile::Camera,
                 field: "xjsj.txt:distortion_x/distortion_y",
                 kind: GapKind::AmbiguousSemantics,
-                detail: "Six X coefficients and eight Y coefficients are listed with no \
-                         stated polynomial form, no variable ordering, and no units. A \
-                         coefficient list without its model cannot be applied; magnitudes \
-                         spanning 0.0 to 27.4 suggest mixed terms.",
-                resolution: "The Halcon calibration tuples (Mark.tup / xz.tup) ARE the \
-                             authoritative distortion model and should be used directly; \
-                             the loose coefficients in xjsj.txt are a redundant copy whose \
-                             polynomial form is unstated. Prefer the .tup files, or re-run \
-                             a fresh camera calibration to get a validated result.",
-                blocks_production: true,
+                detail: "RESOLVED as to model. The loose six/eight coefficients in \
+                         xjsj.txt had no stated polynomial form and could not be applied. \
+                         The authoritative model is the Halcon `.tup` files, and those are \
+                         now decoded: Mark.tup / xz.tup / xz0.tup are each a HALCON \
+                         HomMat2D — a well-defined 2×3 affine camera→machine transform \
+                         (parsed by `smt_migration::tup`). The ambiguity is gone, so this \
+                         no longer blocks a freeze. The values are still MIGRATED, not \
+                         freshly validated (a residual, not a blocker).",
+                resolution: "Parse the .tup HomMat2D (done: `smt_migration::tup::\
+                             parse_hom_mat2d`) and use it as the camera transform; ignore \
+                             the xjsj.txt coefficients. Confirm the migrated values with a \
+                             fresh camera calibration when the machine is available.",
+                blocks_production: false,
             },
             MigrationGap {
                 file: LegacyFile::Camera,

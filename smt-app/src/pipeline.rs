@@ -40,7 +40,9 @@ use smt_job::{JobParseError, JobPlan};
 use smt_link::clock::StdClock;
 use smt_link::link::{LinkConfig, SerialLink};
 use smt_link::transport::LoopbackTransport;
-use smt_link::udp::{is_status_frame, UdpHealth, UdpLink};
+use smt_link::evidence::EvidenceCounters;
+use smt_link::motion::MotionTracker;
+use smt_link::udp::{is_status_frame, parse_telemetry, UdpHealth, UdpLink};
 use smt_migration::freeze_bridge::{readiness as freeze_readiness, ProfileMetadata};
 use smt_migration::{load_dir, LoadError};
 use smt_planner::checkpoint;
@@ -445,6 +447,11 @@ pub fn udp_run(controller_ip: Ipv4Addr, cycles: u64) -> std::io::Result<DryRunSu
     let mut stop_issued = false;
     let mut final_state = sup.machine_state();
     let mut executed = 0;
+    // Real proofs from the live link: motion from telemetry (open-loop — no encoder),
+    // and a fresh evidence archive. Configuration/perception stay NotProduced honestly
+    // (no frozen profile yet, no camera), so the supervisor still refuses to arm.
+    let mut motion = MotionTracker::default();
+    let evidence = EvidenceCounters::new();
 
     for i in 0..cycles {
         let started = Instant::now();
@@ -452,14 +459,17 @@ pub fn udp_run(controller_ip: Ipv4Addr, cycles: u64) -> std::io::Result<DryRunSu
         // Listen for one telemetry datagram (if any) so the link proof stays measured.
         // No command is sent — this observes the link, it does not drive the machine.
         if let Ok(n) = link.recv(&mut buf) {
-            let valid = is_status_frame(buf.get(..n).unwrap_or(&[]));
-            health.note_datagram(valid, Instant::now());
+            let msg = buf.get(..n).unwrap_or(&[]);
+            health.note_datagram(is_status_frame(msg), Instant::now());
+            if let Some(t) = parse_telemetry(msg) {
+                motion.note_telemetry(t);
+            }
         }
 
         let command = commands.get(i as usize).cloned().unwrap_or(OperatorCommand::None);
         let inputs = CycleInputs {
             link: Proof::Present(health.proof(Instant::now())),
-            motion: Proof::<MotionProof>::NotProduced,
+            motion: Proof::Present(motion.proof()),
             perception: Proof::<PerceptionProof>::NotProduced,
             configuration: Proof::<ConfigurationProof>::NotProduced,
             timing: Proof::Present(TimingProof {
@@ -467,7 +477,7 @@ pub fn udp_run(controller_ip: Ipv4Addr, cycles: u64) -> std::io::Result<DryRunSu
                 overruns_in_window: 0,
                 worst_cycle_in_window: worst,
             }),
-            evidence: Proof::<EvidenceProof>::NotProduced,
+            evidence: Proof::Present(evidence.proof()),
             safety: SafetyInputs::as_built(),
             reported_faults: Vec::new(),
             wall_clock: now(),

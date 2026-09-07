@@ -13,8 +13,9 @@
 //!
 //! ## ⚠ A correction moves a real gantry
 //!
-//! On a machine with no hardware E-stop, a vision correction shifts where a part is
-//! placed. The pipeline is therefore conservative by construction: [`pipeline::align`]
+//! A vision correction shifts where a part is placed on a real gantry, and no safety
+//! function catches a wrong one — the E-stop stops motion, not arithmetic. The pipeline
+//! is therefore conservative by construction: [`pipeline::align`]
 //! marks a correction *authoritative* only when the frame is fresh, the calibration scale
 //! is validated, the match confidence clears the threshold, and the correction is within
 //! the constraint engine's bounds. Anything less is recorded but must not be applied —

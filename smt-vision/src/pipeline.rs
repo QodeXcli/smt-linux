@@ -8,8 +8,9 @@
 //!
 //! # ⚠ A correction is applied to a real gantry
 //!
-//! A correction shifts where a part is placed on a machine with no hardware E-stop. So
-//! the pipeline is conservative by construction: a correction is marked *authoritative*
+//! A correction shifts where a part is placed, and a bad one is caught by nothing
+//! automatic — the E-stop stops the machine, not a wrong number. So the pipeline is
+//! conservative by construction: a correction is marked *authoritative*
 //! only when the frame is fresh, the calibration scale is validated, the match
 //! confidence clears the threshold, **and** the correction is within the constraint
 //! engine's bounds. Anything short of all four yields a correction that is recorded but

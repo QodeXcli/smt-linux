@@ -7,10 +7,11 @@
 //!
 //! ## ⚠ Safety and honest scope
 //!
-//! * **No hardware E-stop.** The sequence produced here is executed by motion running
-//!   under `SafetyState::SoftwareOnly`; this machine has no dual-channel hardware E-stop
-//!   that cuts motor power independently of firmware (`CLAUDE.md`). Ordering picks does
-//!   not change that, and nothing here should be read as a stop guarantee.
+//! * **No automatic stop.** The sequence produced here is executed by motion on a real
+//!   gantry. The machine's E-stop cuts motor power but needs a person to press it, and
+//!   there is no redundant channel, no EDM and no guard interlock
+//!   (`smt_contract::safety_state`). Ordering picks does not change that, and nothing
+//!   here should be read as a stop guarantee.
 //! * **No multi-head batching.** The machine has 8 heads, so a fully optimal sequence
 //!   would batch several picks per gantry trip. But the placement column that plausibly
 //!   selects a head is **unconfirmed** ([`crate::placement::UnconfirmedPlaceColumns`]),

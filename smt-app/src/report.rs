@@ -1,9 +1,9 @@
 //! The structured report every subcommand produces.
 //!
 //! One shape, rendered two ways: human-readable text for the terminal and JSON for
-//! tooling. The report is deliberately *complete* rather than terse — on a machine with
-//! no hardware E-stop, the list of what is blocking a real run is the most important
-//! thing the app can print, and it is never abbreviated.
+//! tooling. The report is deliberately *complete* rather than terse — on a machine whose
+//! only non-software stop needs a person to press it, the list of what is blocking a real
+//! run is the most important thing the app can print, and it is never abbreviated.
 
 use serde::{Deserialize, Serialize};
 
@@ -222,7 +222,7 @@ mod tests {
     #[test]
     fn json_round_trips() {
         let mut r = RunReport { command: "plan".into(), ..Default::default() };
-        r.safety_residuals.push("No hardware E-stop".into());
+        r.safety_residuals.push("Single-channel safety wiring".into());
         r.gates.push(GateVerdict {
             gate: "limits_authoritative".into(),
             passed: false,
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn text_render_always_shows_residuals_and_gate_verdicts() {
         let mut r = RunReport { command: "run".into(), ..Default::default() };
-        r.safety_residuals.push("No hardware E-stop".into());
+        r.safety_residuals.push("Single-channel safety wiring".into());
         r.gates.push(GateVerdict {
             gate: "residuals_acknowledged".into(),
             passed: false,
@@ -246,7 +246,7 @@ mod tests {
             safety_relevant: true,
         });
         let text = r.render_text();
-        assert!(text.contains("⚠ No hardware E-stop"));
+        assert!(text.contains("⚠ Single-channel safety wiring"));
         assert!(text.contains("[FAIL] residuals_acknowledged ⚠"));
         assert!(text.contains("REAL RUN PERMITTED: NO"));
     }

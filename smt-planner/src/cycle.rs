@@ -16,8 +16,8 @@
 //! ## ⚠ Safety
 //!
 //! Every descent-into-the-work move and every valve command below is marked
-//! safety-relevant. Under `SafetyState::SoftwareOnly` there is no hardware E-stop, so
-//! none of them can be undone independently of firmware. The vacuum-off-before-purge
+//! safety-relevant: none of them can be undone by anything except software, because the
+//! E-stop cuts motor power and does not vent a valve. The vacuum-off-before-purge
 //! ordering here mirrors the contract's mutual-exclusion rule; the real
 //! [`smt_contract::pneumatic::ValveBank`] still enforces it by construction at runtime.
 

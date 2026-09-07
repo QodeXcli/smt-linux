@@ -83,8 +83,9 @@ pub struct PlannedOp {
     /// vacuum interlock with the same phase the planner assumed.
     pub phase: CyclePhase,
     /// `true` for actions that move the nozzle into the board or change a valve — the
-    /// ones that, under `SafetyState::SoftwareOnly` with no hardware E-stop, have no
-    /// independent means of being undone. Surfaced so a caller can gate or log them.
+    /// ones with no independent means of being undone: the E-stop cuts motor power, but
+    /// it does not retract a nozzle or vent a valve. Surfaced so a caller can gate or
+    /// log them.
     pub safety_relevant: bool,
     /// A short human-facing description of the step.
     pub note: &'static str,
@@ -135,8 +136,8 @@ impl MotionProgram {
     }
 
     /// Count of safety-relevant ops (valve commands and into-board moves). Never zero
-    /// for a real placement program — a reminder that the whole program runs without a
-    /// hardware E-stop.
+    /// for a real placement program — a reminder that every one of those steps is undone
+    /// by software or not at all.
     #[must_use]
     pub fn safety_relevant_count(&self) -> usize {
         self.ops.iter().filter(|o| o.safety_relevant).count()

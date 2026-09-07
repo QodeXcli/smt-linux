@@ -15,9 +15,9 @@
 //!
 //! [`MachineState::SafetyReady`] does **not** mean the machine is safe. It means the
 //! software fault engine is initialised and its watchdogs are alive. This machine has
-//! no independent safety domain and no hardware E-stop (see [`crate::safety_state`]),
-//! so no state in this enum implies a certified safe condition, and none should be
-//! renamed or documented as though it did.
+//! no independent safety domain, and the E-stop that does cut its power is invisible to
+//! software (see [`crate::safety_state`]), so no state in this enum implies a certified
+//! safe condition, and none should be renamed or documented as though it did.
 
 use crate::runtime_contract::RuntimeContractState;
 use crate::safety_state::{ArmVerdict, SafetyResidual, SafetySnapshot};
@@ -58,9 +58,9 @@ pub enum MachineState {
     /// Entered on any fault whose policy response is a stop.
     ///
     /// Distinct from [`MachineState::PowerOff`]: motors may still be enabled but
-    /// commanded to zero or hold, pending reset. Because there is no hardware E-stop,
-    /// "commanded to hold" is the strongest statement available — it is not the same
-    /// as "cannot move".
+    /// commanded to zero or hold, pending reset. Because the fault engine's stop is
+    /// software-mediated (only the E-stop is not, and it needs a person), "commanded to
+    /// hold" is the strongest statement available — it is not the same as "cannot move".
     Faulted,
 }
 
@@ -137,7 +137,8 @@ pub enum GuardFailure {
     SafetyRefusedArming,
     /// Active safety residuals have not been acknowledged by anyone.
     ///
-    /// ⚠ On this machine that always includes the absent hardware E-stop.
+    /// ⚠ On this machine that always includes every entry of
+    /// [`SafetyResidual::AS_BUILT`]: single-channel wiring, no EDM, no guard interlock.
     ResidualsUnacknowledged {
         /// The residuals nobody has accepted.
         unacknowledged: Vec<SafetyResidual>,
@@ -209,8 +210,9 @@ pub fn is_edge(from: MachineState, to: MachineState) -> bool {
 /// The guards on `SafeIdle -> Armed` and `Armed -> Production` are the last software
 /// gate before motion is enabled for production. They check the safety snapshot and
 /// the runtime contract *as of the current cycle*, never a cached earlier verdict.
-/// Even when they pass, the machine has no hardware E-stop: passing this gate means
-/// no detectable blocker was found, not that the machine is safe.
+/// Even when they pass, this gate cannot see the machine's E-stop: passing it means no
+/// detectable blocker was found, not that the machine is safe and not that the button
+/// is clear.
 pub fn transition(
     from: MachineState,
     to: MachineState,
@@ -284,8 +286,8 @@ fn guard_safety(ctx: &TransitionContext) -> Result<(), TransitionError> {
             return Err(TransitionError::GuardFailed { reason: GuardFailure::SafetyRefusedArming })
         }
         ArmVerdict::PermittedWithResiduals { residuals } => {
-            // ⚠ Standing residual: this machine has no hardware E-stop. Motion is not
-            // enabled until a named person has been shown that and accepted it.
+            // ⚠ Standing residual: software cannot read this machine's E-stop. Motion
+            // is not enabled until a named person has been shown that and accepted it.
             let unacknowledged: Vec<SafetyResidual> =
                 residuals.into_iter().filter(|r| !ctx.acknowledged_residuals.contains(r)).collect();
             if !unacknowledged.is_empty() {
@@ -385,10 +387,14 @@ mod tests {
             Err(TransitionError::GuardFailed {
                 reason: GuardFailure::ResidualsUnacknowledged { unacknowledged },
             }) => {
-                assert!(
-                    unacknowledged.contains(&SafetyResidual::NoHardwareEstop),
-                    "the missing E-stop must be among the residuals blocking arming"
-                );
+                // ⚠ A working E-stop is not a safe machine: the single safety channel,
+                // the absent EDM and the open work envelope all still block arming.
+                for r in SafetyResidual::AS_BUILT {
+                    assert!(
+                        unacknowledged.contains(&r),
+                        "{r:?} is an as-built residual and must block arming until accepted"
+                    );
+                }
             }
             other => panic!("expected residual refusal, got {other:?}"),
         }

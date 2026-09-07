@@ -35,15 +35,16 @@
 //! dwells in [`cycle::CycleParams`] are inputs the caller must supply from validated
 //! calibration — the planner invents none.
 //!
-//! ## ⚠ Safety — no hardware E-stop
+//! ## ⚠ Safety — nothing here is undone by hardware
 //!
-//! A motion program is executed under `SafetyState::SoftwareOnly`: this machine has
-//! **no dual-channel hardware E-stop that cuts motor power independently of firmware**
-//! (`CLAUDE.md`, "Non-negotiable"). Every valve command and every Z-into-the-board move
-//! this planner emits is therefore a software-mediated action that will not be undone
-//! by hardware if the host, link, or firmware fails. The cycle builder marks each such
-//! step, and nothing here may be read as a stop guarantee. The R axis may be open-loop
-//! (no encoder); the planner never assumes rotation feedback it cannot have.
+//! The machine's E-stop cuts motor power and needs a person to press it; there is no
+//! redundant channel, no EDM and no guard interlock (`docs/SAFETY-RESIDUALS.md`). Every
+//! valve command and every Z-into-the-board move this planner emits is therefore a
+//! software-mediated action that will not be undone if the host, link, or firmware
+//! fails — and the E-stop, which does survive that, cuts motors rather than venting a
+//! valve or retracting a nozzle. The cycle builder marks each such step, and nothing
+//! here may be read as a stop guarantee. The R axis may be open-loop (no encoder); the
+//! planner never assumes rotation feedback it cannot have.
 
 // Test code exercises the kinematic invariants by sampling profiles densely and
 // indexing the samples; an out-of-bounds index there is a failing test.

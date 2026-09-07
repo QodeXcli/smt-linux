@@ -55,9 +55,12 @@ The owner has explicitly decided **not** to replace the motion hardware right no
 - 4 servo/stepper axes: X, Y (gantry), Z (nozzle), R (theta/rotation).
 - Pneumatic valves (HIGHEND H1O3-DM, 24VDC) for vacuum pick / purge blow, driven by
   relay outputs on the same board.
-- No dual-channel STO, no safety PLC. A hardware E-stop that cuts motor power
-  directly (independent of firmware) is **recommended but not yet installed** —
-  flag this in any safety-relevant code path, do not silently assume it exists.
+- A hardware E-stop that cuts motor power directly (independent of firmware) **is
+  installed and working** — owner-confirmed 2026-09-07: it cuts the power path, and the
+  controller will not run until the button is released. Single channel; no dual-channel
+  STO, no safety PLC, no EDM, no guard interlock. Which MCU input carries its state is
+  not yet mapped in our own firmware. Flag the *remaining* residuals in any
+  safety-relevant code path; do not claim safety functions that are not fitted.
 
 Do not propose EtherCAT, CiA-402 drives, or other hardware replacement. If you
 believe the current hardware is a hard blocker for a specific requirement, say so
@@ -78,8 +81,10 @@ explicitly and ask — don't route around it silently.
   (Grbl/LinuxCNC-style: host sends checkpoints ahead of time, firmware interpolates
   between them locally). Measure actual achievable host↔MCU round-trip rate; don't
   assume a number.
-- Safety: model reality (`SafetyState::SoftwareOnly` as the honest default) rather
-  than pretending a certified safety domain exists. See `smt-contract/src/safety_state.rs`.
+- Safety: model reality rather than pretending a certified safety domain exists. The
+  as-built machine is `SafetyState::HardwareEstopPresent` with `hardware_estop_wired:
+  true` (2026-09-07); `SoftwareOnly` remains in the type for machines without the wire.
+  See `smt-contract/src/safety_state.rs` and `docs/SAFETY-RESIDUALS.md`.
 - Vision: bind directly to the native Hikvision MVS C SDK and Halcon C++ API via
   FFI — do not depend on the legacy `.NET` wrappers (`MvCameraControl.Net.dll`,
   `halcondotnet.dll`).
@@ -98,7 +103,8 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   the other three §9 parameter kinds (`DerivedParameter`, `StructuralParameter`,
   `Identifier`).
 - `safety_state.rs` — honest `SafetyState`, the `SafetyResidual` register, `ArmVerdict`,
-  `ResidualAcknowledgement`. **The missing hardware E-stop is modelled here.**
+  `ResidualAcknowledgement`. **The E-stop and the residuals around it are modelled
+  here** — see `docs/SAFETY-RESIDUALS.md` for the 2026-09-07 hardware change log.
 - `machine_state.rs` — typed transition function with guards over the safety snapshot and
   the runtime contract. No public mutation, no "force" escape hatch.
 - `fault.rs` — 23 `FaultCode`s with stable wire numbers, `FaultPolicy` (severity,
@@ -149,5 +155,16 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
 ## Non-negotiable
 
-Flag the missing hardware E-stop every time you touch a safety-relevant code path.
-Do not let it quietly disappear from comments/docs as the codebase grows.
+Flag the standing safety residuals every time you touch a safety-relevant code path.
+Do not let them quietly disappear from comments/docs as the codebase grows.
+
+The residuals are whatever `SafetyResidual::AS_BUILT` currently says, and today that is:
+single-channel safety wiring, no external device monitoring, no guard interlock — plus
+the fact that **the E-stop needs a person**, so nothing stops this machine automatically
+except software that may itself have failed.
+
+A `⚠` note may be **rewritten only to track a confirmed hardware change, recorded in
+`docs/SAFETY-RESIDUALS.md` first**. It may never be softened or dropped because the code
+got tidier. The E-stop notes changed on 2026-09-07 under exactly that rule: they had
+become false, and a false safety note is worse than none — it teaches the next reader to
+discount the `⚠`.

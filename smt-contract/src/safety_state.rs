@@ -1,36 +1,52 @@
 //! Safety state — adapted honestly to the hardware that actually exists.
 //!
-//! # ⚠ STANDING SAFETY RESIDUAL: NO HARDWARE E-STOP IS INSTALLED
+//! # ⚠ STANDING SAFETY RESIDUALS: NO REDUNDANCY, NO EDM, NO GUARD
 //!
-//! ARCH-SMT-3.1 assumes an independent hardware Safety Domain: dual-channel STO, a
-//! Safety PLC, EDM, with software as observer only. **That does not exist on this
-//! machine today.** Nothing in this crate, and nothing in any crate that depends on
-//! it, may behave as though it does. Pretending otherwise in the type system would
-//! be worse than not having the type at all, because it would give false confidence
-//! to the person standing next to a moving gantry.
+//! **Hardware confirmed by the owner, 2026-09-07.** A hardware E-stop *is* fitted and
+//! *is* working, in both of the ways that matter:
 //!
-//! What this module models instead is the actual, weaker guarantee we can give: a
-//! software-mediated stop, plus — once installed, per the standing recommendation —
-//! a hardware E-stop that cuts motor power directly and is *not* mediated by
-//! software at all. [`SafetySnapshot::hardware_estop_wired`] reflects a GPIO read of
-//! that line if and when it exists, independent of firmware or host state.
+//! 1. **It cuts motor power** upstream of firmware logic, so it stops the machine with
+//!    the MCU held in reset. The operator's protection does not depend on this software
+//!    being alive. → [`SafetyState::HardwareEstopPresent`].
+//! 2. **The controller can read it.** With the button latched the machine refuses to
+//!    operate, and it only resumes once the button is released — i.e. the E-stop state
+//!    reaches the controller as an input, not merely as a power cut. →
+//!    [`SafetySnapshot::hardware_estop_wired`] is `true`, and
+//!    [`SafetyState::HardwareEstopAsserted`] is a state this software must be able to
+//!    observe and refuse to arm out of.
 //!
-//! Concretely, until that line is installed and confirmed:
+//! Note the direction, which is the whole point: software **observes** the E-stop, it
+//! never **mediates** it. Nothing in this crate may route the stop *through* software.
+//! The power cut is what protects the person; the readback only lets this software
+//! refuse to re-arm into a latched button and record in the evidence archive that a
+//! stop occurred. If a future change makes the stop depend on software reading the
+//! input, it has traded the guarantee away for a convenience.
 //!
-//! - Every stop this software can command travels through the host, the UART, the
-//!   MCU firmware, and the drive. Any one of those failing means no stop happens.
-//! - A host crash, a firmware hang, a severed cable, or a stuck output leaves the
-//!   axes powered and possibly moving. The software cannot detect all of these, and
-//!   *cannot* remedy any of them.
-//! - [`SafetyState::SoftwareOnly`] is therefore the honest default and
-//!   [`SafetySnapshot::residuals`] returns [`SafetyResidual::NoHardwareEstop`] for
-//!   every snapshot taken in that state. Callers must surface it, not filter it out.
+//! ## What is still missing, and is what the residuals now describe
 //!
-//! Per the project brief this residual is flagged in every safety-relevant code
-//! path in this crate. If you are reading a future version of this file and that
-//! wording has quietly disappeared, either the hardware got installed (in which case
-//! there is a commit that says so, with a test asserting
-//! [`SafetyState::HardwareEstopPresent`]) or someone deleted a safety notice.
+//! ARCH-SMT-3.1 assumes a full Safety Domain. This machine has one single-channel
+//! button, and:
+//!
+//! - **No redundant channel.** One wire break or one welded contact defeats the E-stop
+//!   and nothing detects it. → [`SafetyResidual::NoRedundantSafetyChannel`].
+//! - **No External Device Monitoring.** Software is told the button's state; it is never
+//!   told whether the contactor actually opened. →
+//!   [`SafetyResidual::NoExternalDeviceMonitoring`].
+//! - **No guard interlock or light curtain.** Nothing stops the machine when a hand
+//!   enters the envelope; the operator must press the button.
+//!   → [`SafetyResidual::NoGuardInterlock`].
+//!
+//! And the one that outlives all of them: **every stop this software *commands* is
+//! still software-mediated.** A fault response, a vacuum trip, a link timeout — each
+//! travels host → link → firmware → drive and does not happen if any of those has
+//! failed. Only the button is independent, and only a person can press it. That is why
+//! [`SafetySnapshot::residuals`] never returns an empty list and why every
+//! safety-relevant path in this crate still carries a `⚠`.
+//!
+//! Per the project brief these residuals are flagged in every safety-relevant code path.
+//! If you are reading a future version of this file and that wording has quietly
+//! disappeared, either the hardware got fixed (in which case there is a commit that says
+//! so, with a test) or someone deleted a safety notice.
 
 use crate::time::{CycleStamp, WallClock};
 use serde::{Deserialize, Serialize};
@@ -38,13 +54,21 @@ use serde::{Deserialize, Serialize};
 /// The safety posture the machine is actually in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SafetyState {
-    /// Best-effort software-mediated safety only. **This is the honest default and
-    /// the current real state of the machine** until a hardware E-stop line is
-    /// wired in and confirmed. Carries [`SafetyResidual::NoHardwareEstop`].
+    /// Best-effort software-mediated safety only: nothing removes motor power except
+    /// software. Carries [`SafetyResidual::NoHardwareEstop`].
     SoftwareOnly,
-    /// A hardware E-stop input exists and firmware has confirmed it is wired,
-    /// debounced, and on assertion independently cuts motor power upstream of
-    /// firmware logic. **Not reachable on the current machine.**
+    /// A hardware E-stop is fitted whose assertion **removes motor power upstream of
+    /// firmware logic**, so it stops the machine even with the MCU held in reset.
+    ///
+    /// **This is the machine's state as of 2026-09-07**, owner-confirmed.
+    ///
+    /// This variant is about the *power path only*. Whether software can **observe**
+    /// the button's state is the separate [`SafetySnapshot::hardware_estop_wired`]
+    /// field, because the two protect different things: the power path protects the
+    /// operator, the readback lets software refuse to re-arm and lets the evidence
+    /// archive record that a stop happened. On this machine **both** hold — see the
+    /// module docs — but they are kept apart in the type so that a machine with only
+    /// one of them cannot be described as having both.
     HardwareEstopPresent,
     /// The hardware E-stop line is currently asserted (button pressed / circuit
     /// open). Motor power is already cut by the hardware; software's job is to
@@ -80,12 +104,21 @@ impl SafetyState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SafetyResidual {
     /// No hardware E-stop that cuts motor power independently of firmware and host.
-    /// **Currently active on this machine.** Recommended remedy: a normally-closed
-    /// mushroom-head E-stop in series with the drive power contactor, wired so that
-    /// asserting it removes drive power without any software participation, plus a
-    /// spare contact read back on an MCU GPIO so software can *observe* (never
-    /// mediate) the state.
+    ///
+    /// **Not active on this machine** as of 2026-09-07: a working E-stop is fitted and
+    /// owner-confirmed to cut power and to lock the controller out until released. The
+    /// variant stays because the type describes any machine this software may run on,
+    /// and because a snapshot in [`SafetyState::SoftwareOnly`] still raises it.
     NoHardwareEstop,
+    /// A power-path E-stop is fitted, but **software cannot read whether it is
+    /// asserted** — no contact from the button reaches a controller input.
+    ///
+    /// **Not active on this machine** as of 2026-09-07: the owner confirms the machine
+    /// stays locked out while the button is latched and only resumes once it is
+    /// released, so the state does reach the controller. The variant stays because it
+    /// is the correct description of a machine wired the other way, and because the
+    /// distinction is what keeps [`SafetySnapshot::hardware_estop_wired`] meaningful.
+    EstopStateNotObservable,
     /// No dual-channel / redundant safety wiring, so a single wire break or welded
     /// contact is undetected. Applies even once a single-channel E-stop is fitted.
     NoRedundantSafetyChannel,
@@ -108,8 +141,10 @@ impl SafetyResidual {
     /// This constant is the single place the machine's standing safety gaps are
     /// declared; `docs/SAFETY-RESIDUALS.md` narrates them for humans and must be
     /// kept in step.
-    pub const AS_BUILT: [SafetyResidual; 4] = [
-        SafetyResidual::NoHardwareEstop,
+    /// ⚠ Shrank from four to three on 2026-09-07 when the E-stop was confirmed
+    /// working *and readable*. A residual leaving this list is a hardware change and
+    /// must be justified by one; it is never a code cleanup.
+    pub const AS_BUILT: [SafetyResidual; 3] = [
         SafetyResidual::NoRedundantSafetyChannel,
         SafetyResidual::NoExternalDeviceMonitoring,
         SafetyResidual::NoGuardInterlock,
@@ -122,6 +157,10 @@ impl SafetyResidual {
             SafetyResidual::NoHardwareEstop => {
                 "No hardware E-stop: every stop is software-mediated and will not \
                  occur if the host, link, or firmware fails."
+            }
+            SafetyResidual::EstopStateNotObservable => {
+                "E-stop cuts power, but software cannot read its state: it cannot \
+                 refuse to re-arm while the button is latched, and no stop is recorded."
             }
             SafetyResidual::NoRedundantSafetyChannel => {
                 "Single-channel safety wiring: a wire break or welded contact is undetected."
@@ -150,8 +189,17 @@ pub struct SafetySnapshot {
     pub cycle: CycleStamp,
     /// The posture.
     pub state: SafetyState,
-    /// Whether firmware has confirmed a hardware E-stop input is physically wired.
-    /// **Currently `false` on this machine.**
+    /// Whether the controller can **read** the hardware E-stop input.
+    ///
+    /// `true` on this machine (owner-confirmed 2026-09-07: the machine stays locked out
+    /// while the button is latched). This is a *different* question from whether an
+    /// E-stop exists, which [`SafetyState::HardwareEstopPresent`] answers — keep the two
+    /// apart, because software reading the button must never become the thing that
+    /// stops the machine.
+    ///
+    /// ⚠ Which controller input carries it is not yet mapped in our own firmware; see
+    /// `docs/SCHEMATIC-WORKSHEET.md`. Until it is, `smt-firmware` must not claim to have
+    /// read it.
     pub hardware_estop_wired: bool,
     /// Whether the vacuum interlock is satisfied (see [`crate::pneumatic`]).
     pub vacuum_interlock_ok: bool,
@@ -202,10 +250,11 @@ impl SafetySnapshot {
     /// # ⚠ Safety-relevant path
     /// A `PermittedWithResiduals` verdict from this function does **not** mean the
     /// machine is safe in the functional-safety sense. It means no *detectable*
-    /// blocking condition is present. On the current build, the returned residual
-    /// list always contains [`SafetyResidual::NoHardwareEstop`]: there is no
-    /// independent means of removing motor power, so the operator's only protection
-    /// is physical separation from the gantry.
+    /// blocking condition is present. A latched E-stop **is** detectable here — it
+    /// arrives as [`SafetyState::HardwareEstopAsserted`] and is refused below — but a
+    /// wire break in the single safety channel, a contactor that failed to open, and a
+    /// hand in the work envelope are all undetectable, which is exactly what the
+    /// returned residual list names. It is never empty, and callers must display it.
     #[must_use]
     pub fn evaluate_arm(&self, current_cycle: CycleStamp) -> ArmVerdict {
         if self.cycle != current_cycle {
@@ -234,9 +283,15 @@ impl SafetySnapshot {
     #[must_use]
     pub fn residuals(&self) -> Vec<SafetyResidual> {
         let mut out = Vec::new();
-        if !self.hardware_estop_wired || !self.state.has_independent_power_cut() {
-            // ⚠ The standing residual. See module docs.
+        // ⚠ Two distinct properties, deliberately not collapsed into one flag. The
+        // power path protects the operator; the readback only lets software know. Both
+        // hold on this machine, so neither arm fires — but a machine with the power cut
+        // and no readback is a real configuration, and it must not be describable as
+        // either "no E-stop" or "fine".
+        if !self.state.has_independent_power_cut() {
             out.push(SafetyResidual::NoHardwareEstop);
+        } else if !self.hardware_estop_wired {
+            out.push(SafetyResidual::EstopStateNotObservable);
         }
         out.push(SafetyResidual::NoRedundantSafetyChannel);
         out.push(SafetyResidual::NoExternalDeviceMonitoring);
@@ -249,8 +304,9 @@ impl SafetySnapshot {
         out
     }
 
-    /// A snapshot describing the machine as it is actually built today: software-only
-    /// safety, no wired E-stop, R-axis feedback unconfirmed.
+    /// A snapshot describing the machine as it is actually built today: a working,
+    /// readable E-stop, but single-channel, with no EDM, no guard interlock, and R-axis
+    /// feedback unconfirmed.
     ///
     /// Test and simulation code should start from this rather than hand-rolling an
     /// optimistic snapshot, so that no test ever accidentally asserts behaviour that
@@ -259,8 +315,11 @@ impl SafetySnapshot {
     pub fn as_built(cycle: CycleStamp) -> Self {
         SafetySnapshot {
             cycle,
-            state: SafetyState::SoftwareOnly,
-            hardware_estop_wired: false,
+            // ⚠ Owner-confirmed 2026-09-07: the button cuts motor power, and the
+            // machine stays locked out until it is released — so the state is both
+            // independent of software and visible to it.
+            state: SafetyState::HardwareEstopPresent,
+            hardware_estop_wired: true,
             vacuum_interlock_ok: true,
             all_limit_switches_ok: true,
             rotation_feedback_confirmed: false,
@@ -298,9 +357,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn as_built_machine_always_reports_the_missing_estop() {
+    fn as_built_machine_has_a_working_readable_estop() {
         let snap = SafetySnapshot::as_built(CycleStamp(7));
-        assert!(snap.residuals().contains(&SafetyResidual::NoHardwareEstop));
+        // Owner-confirmed 2026-09-07: it cuts power…
+        assert_eq!(snap.state, SafetyState::HardwareEstopPresent);
+        assert!(snap.state.has_independent_power_cut());
+        // …and the controller sees it, which is why the machine stays locked out.
+        assert!(snap.hardware_estop_wired);
+
+        let active = snap.residuals();
+        assert!(
+            !active.contains(&SafetyResidual::NoHardwareEstop),
+            "an E-stop is fitted; claiming otherwise understates the operator's protection"
+        );
+        assert!(
+            !active.contains(&SafetyResidual::EstopStateNotObservable),
+            "the E-stop state does reach the controller; claiming otherwise is also false"
+        );
+        // ⚠ But the machine is still single-channel, unmonitored and unguarded.
+        assert!(!active.is_empty());
+    }
+
+    #[test]
+    fn a_latched_estop_is_visible_and_refuses_arming() {
+        // The property the owner describes: latched ⇒ the machine will not run.
+        let mut snap = SafetySnapshot::as_built(CycleStamp(3));
+        snap.state = SafetyState::HardwareEstopAsserted;
+        assert_eq!(
+            snap.evaluate_arm(CycleStamp(3)),
+            ArmVerdict::Refused { reason: ArmRefusal::EstopAsserted }
+        );
+    }
+
+    #[test]
+    fn the_two_estop_residuals_are_mutually_exclusive_and_track_different_wires() {
+        // No power path: the severe residual, regardless of readback.
+        let mut snap = SafetySnapshot::as_built(CycleStamp(1));
+        snap.state = SafetyState::SoftwareOnly;
+        let active = snap.residuals();
+        assert!(active.contains(&SafetyResidual::NoHardwareEstop));
+        assert!(!active.contains(&SafetyResidual::EstopStateNotObservable));
+
+        // Power path but no readback: the weaker residual, not the severe one.
+        let mut snap = SafetySnapshot::as_built(CycleStamp(1));
+        snap.hardware_estop_wired = false;
+        let active = snap.residuals();
+        assert!(!active.contains(&SafetyResidual::NoHardwareEstop));
+        assert!(active.contains(&SafetyResidual::EstopStateNotObservable));
+
+        // Both, as fitted: neither residual. The others still stand.
+        let active = SafetySnapshot::as_built(CycleStamp(1)).residuals();
+        assert!(!active.contains(&SafetyResidual::NoHardwareEstop));
+        assert!(!active.contains(&SafetyResidual::EstopStateNotObservable));
+        assert!(active.contains(&SafetyResidual::NoGuardInterlock));
     }
 
     #[test]
@@ -309,9 +418,20 @@ mod tests {
         match snap.evaluate_arm(CycleStamp(7)) {
             ArmVerdict::PermittedWithResiduals { residuals } => {
                 assert!(!residuals.is_empty(), "arming must never report zero residuals here");
-                assert!(residuals.contains(&SafetyResidual::NoHardwareEstop));
+                // ⚠ A working E-stop does not make a single-channel machine safe.
+                assert!(residuals.contains(&SafetyResidual::NoRedundantSafetyChannel));
+                assert!(residuals.contains(&SafetyResidual::NoGuardInterlock));
             }
             ArmVerdict::Refused { reason } => panic!("unexpected refusal: {reason:?}"),
+        }
+    }
+
+    #[test]
+    fn as_built_residuals_match_the_declared_as_built_set() {
+        let snap = SafetySnapshot::as_built(CycleStamp(1));
+        let active = snap.residuals();
+        for r in SafetyResidual::AS_BUILT {
+            assert!(active.contains(&r), "{r:?} is declared as-built but not reported");
         }
     }
 

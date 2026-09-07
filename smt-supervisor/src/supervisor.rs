@@ -9,10 +9,11 @@
 //!
 //! This is where "stop" is decided. A stopping fault response drives the machine to
 //! `Faulted` in the same cycle it is detected, before any operator command is honoured.
-//! But every stop it issues is still software over a link with no hardware E-stop
-//! (`smt_contract::safety_state`); the supervisor makes the *decision*, and cannot make
-//! the gantry obey if the link or firmware has failed. It refuses to arm until the
-//! standing residuals — the missing E-stop first among them — are acknowledged.
+//! But every stop it issues is still software over a link; the supervisor makes the
+//! *decision*, and cannot make the gantry obey if the link or firmware has failed. The
+//! machine's E-stop can (`smt_contract::safety_state`), but only when a person presses
+//! it. So the supervisor refuses to arm until the standing residuals — single-channel
+//! wiring, no EDM, no guard interlock — are acknowledged.
 
 use crate::command::{CommandOutcome, OperatorCommand, RefusalReason};
 use crate::fault_map::faults_from_contract;
@@ -41,7 +42,8 @@ use std::collections::BTreeSet;
 pub struct SafetyInputs {
     /// The safety posture.
     pub state: SafetyState,
-    /// Whether a hardware E-stop line is wired (currently `false` on this machine).
+    /// Whether the controller can read the hardware E-stop input (`true` on this
+    /// machine — the button latches it out of operation until released).
     pub hardware_estop_wired: bool,
     /// Whether the vacuum interlock is satisfied.
     pub vacuum_interlock_ok: bool,
@@ -52,13 +54,15 @@ pub struct SafetyInputs {
 }
 
 impl SafetyInputs {
-    /// The as-built machine: software-only safety, no wired E-stop, R feedback
-    /// unconfirmed. The honest default.
+    /// The as-built machine: a working, readable E-stop, but single-channel, no EDM, no
+    /// guard interlock, R feedback unconfirmed. Mirrors
+    /// [`smt_contract::safety_state::SafetySnapshot::as_built`], which is the source of
+    /// truth for what this machine is.
     #[must_use]
     pub fn as_built() -> Self {
         SafetyInputs {
-            state: SafetyState::SoftwareOnly,
-            hardware_estop_wired: false,
+            state: SafetyState::HardwareEstopPresent,
+            hardware_estop_wired: true,
             vacuum_interlock_ok: true,
             all_limit_switches_ok: true,
             rotation_feedback_confirmed: false,

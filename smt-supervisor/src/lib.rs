@@ -25,9 +25,10 @@
 //!
 //! The supervisor decides "stop", and a stopping fault drives the machine to `Faulted`
 //! in the cycle it is detected, before any operator command. But every stop is software
-//! over a link with no hardware E-stop — the supervisor makes the decision and cannot
-//! force the gantry to obey a dead link. It refuses to arm until the standing residuals
-//! (the missing E-stop first) are acknowledged by a named operator.
+//! over a link — the supervisor makes the decision and cannot force the gantry to obey a
+//! dead link. Only the E-stop can, and only when someone presses it. So the supervisor
+//! refuses to arm until the standing residuals (single-channel wiring, no EDM, no guard
+//! interlock) are acknowledged by a named operator.
 //!
 //! # Where the proofs come from
 //!

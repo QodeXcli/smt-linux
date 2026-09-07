@@ -5,7 +5,7 @@
 //! -660 mm and Y = -430 mm (confirmed in the operating-params file); converting them to
 //! step counts needs the steps-per-mm for each drive. Until that is known, these are
 //! wide bounds that will not reject a real move — tighten them from the frozen profile
-//! before production, because on a machine with no hardware E-stop the soft limit is the
+//! before production, because on a machine whose only independent stop is a hand on the E-stop button the soft limit is the
 //! only thing between the gantry and its end stop.
 
 use smt_firmware::axis::AxisConfig;

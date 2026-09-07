@@ -13,12 +13,14 @@
 //! app's most important output is the exact list of why. No serial port is ever opened
 //! on a refused run.
 //!
-//! ## ⚠ Safety — no hardware E-stop
+//! ## ⚠ Safety — a working E-stop is not a safe machine
 //!
-//! This machine has **no dual-channel hardware E-stop that cuts motor power
-//! independently of firmware**. Every report this app prints leads with the standing
-//! safety residuals, and the gates that stand in for missing hardware safety functions
-//! are marked `safety_relevant`. Nothing here may be read as a stop guarantee.
+//! The machine's E-stop cuts motor power and locks the controller out until it is
+//! released. What it is **not** is a safety domain: the wiring is single-channel, there
+//! is no EDM, there is no guard interlock, and every stop this software *commands* is
+//! still software-mediated. Every report this app prints leads with the standing safety
+//! residuals, and the gates that stand in for missing hardware safety functions are
+//! marked `safety_relevant`. Nothing here may be read as a stop guarantee.
 
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 

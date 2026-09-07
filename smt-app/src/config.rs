@@ -4,7 +4,8 @@
 //! them: motion limits, Z heights, and dwell times are all things that must be measured
 //! on the machine, so their absence or an obviously-placeholder value is reported, never
 //! silently defaulted. The one default the app does supply is `dry_run = true` — the
-//! safe direction to be wrong in on a machine with no hardware E-stop.
+//! safe direction to be wrong in on a machine whose only stop that does not run through
+//! this software needs a person to press it.
 
 use std::path::{Path, PathBuf};
 

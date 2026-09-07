@@ -13,14 +13,21 @@
 //!
 //! ## ⚠ Standing safety residual — read before touching anything here
 //!
-//! **This machine has no hardware E-stop.** There is no dual-channel STO, no safety
-//! PLC, no independent means of removing motor power. Every stop this software can
-//! produce travels through the host, the UART, the firmware and the drive, and does
-//! not happen if any of those has failed. A hardware E-stop that cuts motor power
-//! directly, independent of firmware, is *recommended and not yet installed*.
+//! **Software cannot see this machine's E-stop.** A power-path E-stop *is* fitted
+//! (owner-confirmed 2026-09-07): pressing it removes motor power upstream of the
+//! firmware, so it stops the machine even with the MCU held in reset. That is the
+//! operator's protection and it does not depend on this software being alive.
+//!
+//! What is missing is the *readback*: no spare contact from that button reaches an MCU
+//! input, so nothing here can tell whether the E-stop is asserted. Software cannot
+//! refuse to re-arm into a latched button, and the evidence archive cannot record that
+//! a stop happened. Beyond that there is still no dual-channel STO, no safety PLC and
+//! no EDM, so every stop this software *commands* still travels through the host, the
+//! link, the firmware and the drive, and does not happen if any of those has failed.
 //!
 //! That is modelled explicitly rather than papered over:
-//! [`safety_state::SafetyState::SoftwareOnly`] is the honest default,
+//! [`safety_state::SafetyState::HardwareEstopPresent`] with
+//! `hardware_estop_wired == false` is the machine as built,
 //! [`safety_state::SafetyResidual`] enumerates the gaps as data, and
 //! [`runtime_contract::evaluate`] refuses to declare the contract valid until a named
 //! operator has acknowledged them. Every safety-relevant path in this crate carries a
@@ -33,7 +40,7 @@
 //! |---|---|---|
 //! | `EthercatProof` | [`runtime_contract::LinkProof`] | No EtherCAT master or ESC exists; the transport is a UART frame with a checksum and a sequence number. |
 //! | 4 kHz / 250 µs host cycle | measured link rate, MCU-side control loop | At 115200 baud a command/response pair costs ≈1.2 ms on the wire alone. A 250 µs host↔MCU cycle is not slow, it is arithmetically impossible. See [`runtime_contract`]. |
-//! | Dual-channel STO | [`safety_state::SafetyResidual::NoHardwareEstop`] | The hardware does not exist. Modelling it would be a lie the operator pays for. |
+//! | Dual-channel STO | [`safety_state::SafetyResidual::NoRedundantSafetyChannel`] | One single-channel button exists; the redundant second channel does not. Modelling it would be a lie the operator pays for. |
 //! | CiA-402 actual position every cycle | [`runtime_contract::AxisFeedback`], `Option<f64>` measurements | An axis without feedback has no measured position. `None` means "cannot tell", never "zero". |
 //! | EtherCAT `cycle_id` in evidence | [`time::CycleStamp`] + [`time::WallClock`] | No distributed clock exists. |
 //!

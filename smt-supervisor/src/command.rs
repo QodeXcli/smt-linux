@@ -18,9 +18,9 @@ use smt_contract::safety_state::SafetyResidual;
 pub enum OperatorCommand {
     /// No command this cycle.
     None,
-    /// Acknowledge the standing safety residuals (the missing hardware E-stop and the
-    /// rest). Required before arming — production cannot start until a named operator has
-    /// accepted that the only stop available is a software one.
+    /// Acknowledge the standing safety residuals (single-channel wiring, no EDM, no
+    /// guard interlock). Required before arming — production cannot start until a named
+    /// operator has accepted that the only *automatic* stop is a software one.
     AcknowledgeResiduals {
         /// Who acknowledged.
         operator_id: String,

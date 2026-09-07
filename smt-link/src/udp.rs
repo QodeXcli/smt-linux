@@ -13,7 +13,7 @@
 //! Only X and Y are captured so far; Z and R await a pick-place capture (§9.5), so
 //! [`Axis`] deliberately admits only the two confirmed axes.
 //!
-//! ## ⚠ No hardware E-stop — a jog moves the machine
+//! ## ⚠ A jog moves the machine, and software cannot see the E-stop
 //!
 //! Sending a command here physically moves a real gantry with no independent stop in
 //! software. Callers must keep the operator clear and the mains switch in reach.

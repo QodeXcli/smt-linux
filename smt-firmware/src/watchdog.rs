@@ -2,18 +2,20 @@
 //!
 //! # ⚠ This is the last line of defence, and it is still software
 //!
-//! There is no hardware E-stop on this machine (`smt_contract::safety_state`). If the
-//! host crashes, hangs, or the RS-232 cable is pulled, nothing on the host side will
-//! stop the gantry. The one thing that can is this watchdog: the firmware independently
+//! The machine's E-stop works and cuts motor power (`smt_contract::safety_state`), but it
+//! needs a person to press it. If the host crashes, hangs, or the cable is pulled,
+//! nothing on the host side will stop the gantry *by itself*. The one thing that can is
+//! this watchdog: the firmware independently
 //! tracks how long it has been since a valid host frame, and once that exceeds the
 //! deadline it calls [`crate::hal::Hardware::disable_drives`] on its own, without
 //! waiting to be told.
 //!
 //! But it is software, on the same MCU that might itself have hung, and it cannot save a
 //! situation where the MCU is the thing that failed. It narrows the danger; it does not
-//! remove it. A hardware E-stop that cuts drive power independently of this chip is still
-//! the recommended, still-uninstalled remedy — and this file exists to make the current,
-//! weaker guarantee explicit rather than to pretend the watchdog is equivalent.
+//! remove it. The fitted E-stop *does* cut drive power independently of this chip, which
+//! is why it remains the machine's real last line — but only while someone is watching.
+//! This file exists to make the automatic guarantee's weakness explicit rather than to
+//! pretend the watchdog is equivalent to the button.
 //!
 //! The host side has a matching timeout (`smt_link`), but the two are independent: the
 //! host's tells the *host* the link is dead; this one makes the *machine* stop. Neither
@@ -143,6 +145,26 @@ mod tests {
         let mut wd = Watchdog::new(1000);
         assert_eq!(wd.poll(999), WatchdogState::Alive);
         assert!(matches!(wd.poll(1001), WatchdogState::TrippedLocalStop { .. }));
+    }
+
+    #[test]
+    fn a_backwards_tick_disarms_the_watchdog_which_is_why_now_ticks_must_not_wrap() {
+        // ⚠ This test pins a HAL requirement, not desired watchdog behaviour. The
+        // watchdog cannot defend itself against a clock that runs backwards: with
+        // `saturating_sub`, a `now` below the last feed reports zero silence forever.
+        //
+        // This is exactly what a 32-bit hardware counter returned zero-extended does at
+        // every wrap, so `Hardware::now_ticks` is specified to extend such a counter to a
+        // true 64 bits. If this test ever starts failing, someone has "fixed" the
+        // watchdog to paper over a broken clock — fix the clock instead.
+        let mut wd = Watchdog::new(1000);
+        wd.feed(4_000_000_000);
+        assert_eq!(wd.silent_for(12), 0, "a backwards tick reads as no silence at all");
+        assert_eq!(
+            wd.poll(12),
+            WatchdogState::Alive,
+            "the watchdog cannot trip on a clock that went backwards"
+        );
     }
 
     #[test]

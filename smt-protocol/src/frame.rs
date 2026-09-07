@@ -23,7 +23,7 @@
 //! The checksum is the only thing standing between that and a mis-executed command, and
 //! it is one byte: roughly a 1-in-256 chance that a wrongly-split frame validates
 //! anyway. On a `CMD_MOVE_AXIS` — see [`crate::opcode::CommandId::is_motion_capable`] —
-//! that is a wrong movement on a machine with no hardware E-stop.
+//! that is a wrong movement that no automatic stop catches.
 //!
 //! ## What follows from that
 //!

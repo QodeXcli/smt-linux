@@ -23,13 +23,14 @@ not a servo rate.
 
 ## ⚠ Safety
 
-There is no hardware E-stop on this machine. The firmware stops on: host silence
-(watchdog), any axis fault, a trajectory underrun, an unexpected limit switch, or a host
-STOP. **Every one of those runs on this same MCU** — if the MCU itself hangs, none fire.
-A hardware E-stop that cuts drive power independent of this chip is still the recommended,
-still-uninstalled remedy. `Hardware::disable_drives` must be made as close to hardware as
-the board allows (de-assert the drive-enable line and halt the step timers directly), and
-the panic handler on-target must call it.
+The firmware stops on: host silence (watchdog), any axis fault, a trajectory underrun, an
+unexpected limit switch, or a host STOP. **Every one of those runs on this same MCU** — if
+the MCU itself hangs, none fire. The machine's hardware E-stop does cut drive power
+independent of this chip (installed 2026-09-07), and it is the only stop that survives a
+hung MCU — but it needs a person to press it, so it is not a substitute for any of the
+above. `Hardware::disable_drives` must be made as close to hardware as the board allows
+(de-assert the drive-enable line and halt the step timers directly), and the panic handler
+on-target must call it.
 
 A local stop is **latched** (Axiom A3): frames resuming does not clear it; only an
 authorised `try_rearm` returns the firmware to `Idle` — never straight to motion.

@@ -18,10 +18,10 @@
 //!
 //! # ⚠ Safety-relevant module
 //!
-//! Every response this engine produces is *advisory to software*. There is no
-//! hardware E-stop on this machine (see [`crate::safety_state`]), so
-//! [`FaultResponse::ImmediateStop`] means "the host will ask the MCU to stop", not
-//! "power has been removed". If the host has crashed, the link is cut, or the
+//! Every response this engine produces is *advisory to software*. No fault this engine
+//! raises reaches the machine's E-stop, which software can neither trigger nor read
+//! (see [`crate::safety_state`]), so [`FaultResponse::ImmediateStop`] means "the host
+//! will ask the MCU to stop", not "power has been removed". If the host has crashed, the link is cut, or the
 //! firmware has hung, no response in this file happens at all. The MCU's own
 //! watchdog is the last line of defence and it is software too.
 //!
@@ -652,7 +652,8 @@ pub fn arbitrate(active_set: &BTreeSet<FaultCode>, policies: &[FaultPolicy]) -> 
     use FaultCode::*;
     use FaultResponse::*;
 
-    // Rule 1: a hardware E-stop is unconditional.
+    // Rule 1: a hardware E-stop is unconditional. ⚠ On this machine no input can raise
+    // it yet — the fitted button has no readback contact (see `crate::safety_state`).
     if active_set.contains(&HardwareEstop) {
         return ImmediateStop;
     }
@@ -941,8 +942,9 @@ impl FaultEngine {
     ///
     /// # ⚠ Safety-relevant path
     /// Accepting a reset clears latches. It does **not** re-arm the machine, and it
-    /// does not change the fact that this machine has no hardware E-stop: an operator
-    /// clearing a fault is standing next to a gantry that only software can stop.
+    /// does not change the fact that software cannot read this machine's E-stop: an
+    /// operator clearing a fault is standing next to a gantry that software can stop only
+    /// while it is working, and whose button it cannot see.
     pub fn apply_reset(
         &mut self,
         request: &ResetRequest,

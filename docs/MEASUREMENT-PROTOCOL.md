@@ -6,8 +6,9 @@
 > [`CAPTURE-GUIDE.md`](CAPTURE-GUIDE.md), which carries the same capture in more detail,
 > and the go/no-go ordering against the commissioning gates.
 >
-> ⚠ This machine has **no hardware E-stop**. §0–§3 are read-only or power-off steps; any
-> step that commands motion is gated on that wire existing first.
+> ⚠ The machine's E-stop is installed and works, but it needs a person: nothing here
+> stops automatically. §0–§3 are read-only or power-off steps; keep a hand near the button
+> for any step that commands motion.
 
 One session at the machine. Everything here answers a question that software analysis
 could not. Nothing in the codebase gets corrected until these come back.
@@ -20,9 +21,9 @@ phone (photos) · this list, printed or on the phone · notebook and pen.
 **Do them in order.** §0 prevents irreversible loss. §1–§3 need the legacy software
 *running*. §4–§6 need the machine *opened and powered down*.
 
-> **SAFETY — no hardware E-stop is installed.** During §1 and §2 the machine moves under
-> software control with no independent stop. Keep the mains switch within reach and stay
-> out of the gantry envelope while jogging.
+> **SAFETY.** During §1 and §2 the machine moves under software control. The E-stop is
+> the only stop that does not depend on that software working — keep a hand on it, and
+> stay out of the gantry envelope while jogging.
 
 ---
 

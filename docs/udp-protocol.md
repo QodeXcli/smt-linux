@@ -321,3 +321,33 @@ whether each move physically completed.
 test-place** command (the software emits absolute Z and absolute angle with clean
 values there, as it does for X/Y), not from the manual jog buttons. X/Y — the two
 placement axes — are fully decoded; Z/R scales remain open pending a placement capture.
+
+### 9.6 Z (inferred) and rail-width (confirmed shape)
+
+**Z — inferred, not captured.** The manual Z jog buttons emit nothing from the main
+screen (§9.5), so Z was not seen on the wire. But every `00`-prefix axis captured (X,
+Y) uses the identical grammar and the same 0.01 mm unit, so Z is recorded as:
+`00` + signed(mm × 100) + `z`, `steps_per_mm = 100`. Confidence: **inference from the
+X/Y family**, not fact. `smt_link::udp::Axis::Z` carries this, flagged; confirm it from
+a pick-place before trusting a real Z move.
+
+**Rail-width (conveyor) — command shape confirmed, mapping open.** Capture `size`
+showed the rail axis on port 1000 with a *different* command class: `10` + signed(units)
++ `B` (`1012800B` / `10-12800B` = a ±12800-unit ≈ ±128.00 mm open/close). Encoded by
+`smt_link::udp::encode_rail`. What is **not** decoded is the board-size → rail-width
+mapping — only one stroke magnitude was captured; a sweep of different board sizes is
+needed to pin it. The controller also emits a 2-char `CA`/`Ca` marker to :6666 (likely
+clamp/rail status).
+
+**R — still open.** Manual R jog uses a fixed, non-scalable command class (`10188q`
+etc., §9.5). Its angle→unit scale needs a real pick-place capture and is left unknown.
+
+Confirmed-vs-inferred summary:
+
+| axis | letter | prefix | scale | source |
+|---|---|---|---|---|
+| X | `x` | `00` | 100 units/mm | **captured** |
+| Y | `y` | `00` | 100 units/mm | **captured** |
+| Z | `z` | `00` | 100 units/mm | inferred from X/Y |
+| rail | `B` | `10` | unit 0.01 mm; size-map unknown | shape captured |
+| R | ? | ? | ? | open |

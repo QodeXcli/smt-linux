@@ -30,14 +30,20 @@ pub const STATUS_PORT: u16 = 6666;
 /// exact `10 → 1000`, `20 → 2000`, `100 → 10000` mapping in the X-jog capture.
 pub const UNITS_PER_MM: i32 = 100;
 
-/// A confirmed jog axis. Z and R are intentionally absent until their command grammar
-/// is captured from a pick-place (`docs/udp-protocol.md` §9.5).
+/// A jog axis of the `00`-prefix family. X and Y are confirmed from capture; Z is
+/// inferred. R is deliberately absent — its manual jog uses an unrelated fixed command
+/// class and its scale is unknown (`docs/udp-protocol.md` §9.5). The rail-width axis is
+/// a different command class ([`encode_rail`]), not a member here.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Axis {
-    /// Gantry X (command letter `x`).
+    /// Gantry X (command letter `x`). Confirmed: `captures/01_x_jogs.pcap`.
     X,
-    /// Gantry Y (command letter `y`).
+    /// Gantry Y (command letter `y`). Confirmed: capture `151`.
     Y,
+    /// Nozzle Z (command letter `z`). **Inferred, not captured** — assumed to share the
+    /// X/Y family (`00` prefix, 0.01 mm unit). Confirm from a pick-place before relying
+    /// on it for a real Z move. See `docs/udp-protocol.md` §9.6.
+    Z,
 }
 
 impl Axis {
@@ -47,8 +53,20 @@ impl Axis {
         match self {
             Axis::X => 'x',
             Axis::Y => 'y',
+            Axis::Z => 'z',
         }
     }
+}
+
+/// Encode a rail-width (conveyor) move: `10` + signed(units) + `B`, exactly as captured
+/// (`1012800B` / `10-12800B` in capture `size`). The rail axis uses prefix `10` and
+/// letter `B`; the observed moves were a ±12800-unit (±128.00 mm) open/close stroke.
+///
+/// Only the command *shape* is confirmed — the board-size → rail-width mapping is not
+/// yet decoded (a single stroke magnitude was captured). See `docs/udp-protocol.md` §9.5.
+#[must_use]
+pub fn encode_rail(units: i64) -> Vec<u8> {
+    format!("10{units}B").into_bytes()
 }
 
 /// Encode a relative jog exactly as the vendor host does: `00` + signed(mm × 100) +
@@ -189,5 +207,20 @@ mod tests {
     fn round_trips_through_units() {
         // 2.55 mm rounds to 255 units, back to 2.55 mm.
         assert_eq!(encode_jog(Axis::X, 2.55), b"00255x");
+    }
+
+    // INFERRED, not captured: Z is assumed to share the X/Y 00-prefix, 0.01 mm family.
+    // This pins the assumption in code; update it if a pick-place capture disagrees.
+    #[test]
+    fn jog_z_inferred_encoding() {
+        assert_eq!(encode_jog(Axis::Z, 1.0), b"00100z");
+        assert_eq!(encode_jog(Axis::Z, -1.0), b"00-100z");
+    }
+
+    // Ground truth: capture `size`, docs/udp-protocol.md §9.5.
+    #[test]
+    fn rail_move_matches_capture() {
+        assert_eq!(encode_rail(12800), b"1012800B");
+        assert_eq!(encode_rail(-12800), b"10-12800B");
     }
 }

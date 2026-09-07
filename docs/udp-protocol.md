@@ -300,3 +300,24 @@ the PC listens on **6666**). Two response shapes:
 Note: the operator saw an on-screen error mid-sequence and re-homed, but the command
 datagrams captured are clean — the numeric fields are exactly mm×100 regardless of
 whether each move physically completed.
+
+### 9.5 Manual Y/Z/R jog — observations (captures `151`, `180 degree`)
+
+- **Y confirmed** (via `que`/`fron` buttons): letter `y`, same scale (1 mm→`100`,
+  5 mm→`500`, −1 mm→`-100`), port 1000. So X and Y are both `[00][mm×100][x|y]`,
+  100 units/mm, port 1000.
+- **Manual R rotation** (`A+`/`A-`): the nozzle physically rotates, but the commands
+  are a **different class** — fixed sequences `10188q`/`10188k` and
+  `10186q,10187k,10190q,WW` on port 1000, **byte-identical across presses** (not an
+  angle value), and they trigger **no** `:6666` position stream. The manual R jog
+  therefore does **not** expose a degrees→units scale.
+- **Manual Z jog** (`up`/`decli`): emitted **no** datagrams — inert from this screen.
+- **Port 2000 (`sendza`) never observed** in any capture. The assembly references it,
+  but every operation captured so far (X/Y/R jog, vacuum) uses port **1000**. The
+  `sendxy`→1000 / `sendza`→2000 split from §1 is thus only half-confirmed: 1000 is
+  the working command port; 2000 has not been seen on the wire.
+
+**Consequence:** Z depth-scale and R angle-scale must be read from a **pick-place /
+test-place** command (the software emits absolute Z and absolute angle with clean
+values there, as it does for X/Y), not from the manual jog buttons. X/Y — the two
+placement axes — are fully decoded; Z/R scales remain open pending a placement capture.

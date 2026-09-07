@@ -1,0 +1,238 @@
+# UDP control protocol — decoded from `DSznkj12T.exe`
+
+Method: pure-Python IL extraction of the host application (`tools/il_extract.py`,
+no external deps), cross-checked against the PDB method names and the firmware
+findings in `firmware-findings.md`. Confidence is marked per finding, same scale as
+`firmware-findings.md`: **Established** = read directly off the IL. **Strong
+inference** = the IL constrains it but does not state it. **Open** = needs the pcap
+or the running machine.
+
+This document is the transport-layer counterpart to `firmware-findings.md §1`
+("the link is UDP, not RS-232"). It supersedes the `0xAA55 … 0x0D0A` binary framing
+described in `legacy-system-report.md §2` **for the host link** — see finding 2.
+
+---
+
+## 1. Two UDP destination ports: 1000 and 2000
+
+**Established.** The application has two near-identical send helpers on
+`Form1.DSznkj12T` (obfuscated names `GndrwGNhW`, `USOecAvZC`; PDB: `sendxy`,
+`sendza`). Each one:
+
+```
+this.buf = Encoding.ASCII.GetBytes(arg)          // arg is a string
+ip       = IPAddress.Parse(<decrypted string>)   // controller IP, obfuscated literal
+ep       = new IPEndPoint(ip, PORT)              // PORT = 1000 or 2000
+udp      = new UdpClient()                        // fresh socket, ephemeral source port
+udp.Send(this.buf, this.buf.Length, ep)           // ONE datagram, whole buffer
+```
+
+| helper | PDB name | dest port | call sites | methods using it |
+|---|---|---|---|---|
+| `GndrwGNhW` | `sendxy` (inferred) | **1000** | 436 | 104 |
+| `USOecAvZC` | `sendza` (inferred) | **2000** | 311 | 54 |
+
+33 methods call **both** — a full move emits an XY-class command on 1000 and a
+Z/angle-class command on 2000. Mapping `sendxy`→1000 / `sendza`→2000 is **strong
+inference** (call-site dominance + PDB names), not proven from the IL alone; the
+pcap confirms it directly (jog X vs jog Z → which port lights up).
+
+The controller IP is stored as an obfuscated (ConfuserEx-encrypted) string literal,
+not plaintext, so it is not readable from the binary — but `firmware-findings.md §1`
+already established it from the firmware: controller **192.168.1.116**, PC
+**192.168.1.106**.
+
+## 2. Payload is ASCII text — there is NO `0xAA55` binary frame on this link
+
+**Established.** Both senders build the datagram with
+`System.Text.Encoding.ASCII.GetBytes(string)`, and the receiver (finding 4) reads it
+back with `Encoding.ASCII.GetString`. The command is a **printable ASCII string**.
+The `0xAA55` header / `0x0D0A` trailer / 1-byte-checksum framing in
+`legacy-system-report.md` was the RS-232-era model and does **not** describe the UDP
+payload. Expect to read commands as text in Wireshark's ASCII pane.
+
+> Consequence for the rewrite: the transport type in `smt-contract` must model an
+> **ASCII line/command protocol over UDP datagrams**, not a binary framed protocol.
+> `SerialLinkProof` was already flagged wrong in `firmware-findings.md §1`; the
+> checksum/trailer assumption goes with it unless the pcap shows a text checksum
+> field (some of these controllers append e.g. a trailing digit or `\r`).
+
+## 3. One datagram per command
+
+**Established.** Each `sendxy`/`sendza` call performs exactly one `UdpClient.Send`
+of the entire buffer. Commands are not fragmented across datagrams at the
+application layer, and there is no length-prefix streaming. One command = one UDP
+datagram.
+
+## 4. Responses are ASCII too, marshalled to the UI thread
+
+**Established.** The receive method (`MKPouAovA`; PDB: `Receive`) does:
+
+```
+data = this.rxUdp.Receive(ref remoteEP)      // rxUdp bound in Form init (finding 5)
+s    = Encoding.ASCII.GetString(data)
+if (s == <decrypted sentinel>) s = ""        // ignore a keep-alive/ack sentinel
+else this.Invoke(new delegate(LO8w1fPOU), s) // hand the string to a UI handler
+...
+if (this.errFlag == 1) MessageBox.Show(<decrypted error text>)  // error path
+```
+
+So the controller→PC direction is also ASCII strings, dispatched by content. There
+is a distinguished sentinel string (encrypted, unknown text) treated as "nothing to
+report". PDB also lists `Receivesj`, `recv`, `receivep` — additional receive paths,
+likely one per response class.
+
+## 5. Coordinate encoding: `round(mm × steps_per_mm)` as an ASCII decimal integer
+
+**Strong inference.** Across the 158 send-caller methods, the value formatting is
+dominated by **`Int32.ToString` (482 sites)** and `Object.ToString` (711), with
+`Double.ToString` used far less (84). The floating constants that feed the send
+strings are saturated with rounding terms — `+0.5` (338×), `-0.5` (336×), `0.0`
+(1131×) — and with angle values `90 / 180 / 270 / 45 / 135 / 225 / 315 / 360`.
+
+That is the exact signature of:
+
+```
+wire_value = (int)(mm * steps_per_mm + (mm >= 0 ? 0.5 : -0.5))   // round half away from 0
+command    = PREFIX + wire_value.ToString()                       // ASCII decimal
+```
+
+i.e. the number on the wire is an **integer step count**, emitted as ASCII decimal —
+not an `f32`, not fixed-point, not raw mm. Angles are handled in **degrees**
+(the 90/180/270 constants), probably with their own steps-per-degree factor for R.
+
+This resolves the "is it f32 / fixed-point / step count?" question from
+`measurement-protocol.md §1` at the *format* level: **it's ASCII decimal integer.**
+The one remaining unknown is the scale factor, and the 10 / 20 / 100 mm jog capture
+is designed to read it directly (see §7).
+
+---
+
+## 6. What the capture must still pin down (all Open, all read straight from ASCII)
+
+| # | question | how the pcap answers it |
+|---|---|---|
+| 6.1 | exact command **prefix letters** per axis/action | ASCII pane: jog X, read the literal string; repeat per axis. Strings are encrypted in the binary, plaintext on the wire. |
+| 6.2 | `steps_per_mm` for X, Y, Z (and steps/deg for R) | §7 — the 10/20/100 ratio |
+| 6.3 | sign convention | the `−10 mm` jog: does the integer go negative, or a direction flag flip? |
+| 6.4 | which port is X/Y vs Z/R | jog one axis at a time; see whether the datagram lands on 1000 or 2000 |
+| 6.5 | does a command carry a **checksum / terminator** (`\r`, trailing digit) | look at the tail bytes of each datagram |
+| 6.6 | PC **listen port** + status cadence | the `00_idle` capture: controller→PC datagrams, their dst port and rate |
+| 6.7 | is each field separate, or one packed string (e.g. `"X10Y20"`) | inspect a combined move (pick-place cycle) |
+
+## 7. Reading `steps_per_mm` from the 10/20/100 jog capture
+
+For a single axis, pull the integer `N` out of the ASCII command for each jog:
+
+| jog | expected wire integer | check |
+|---|---|---|
+| +10.00 mm | `N10` | |
+| +20.00 mm | `N20` | `N20 ≈ 2 × N10` |
+| +100.00 mm | `N100` | `N100 ≈ 10 × N10` |
+| −10.00 mm | `−N10` (or dir flag) | sign convention |
+
+If the three scale 1 : 2 : 10 within rounding, the encoding is confirmed linear and
+`steps_per_mm = N10 / 10`. If they do **not** scale linearly, the value is not a
+plain step count and this finding (§5) needs revisiting — that is exactly why the
+three distances are captured.
+
+`tools/udp_parse.py` extracts the per-datagram ASCII automatically from
+`capture.pcapng`; feed it the ground-truth distances and it prints the ratio.
+
+---
+
+## SAFETY
+
+Unchanged from `firmware-findings.md`: no hardware E-stop, no vacuum sensing in the
+signal path. During the §1 packet capture the machine moves under software control
+with no independent stop — keep the mains switch in reach and stay out of the gantry
+envelope while jogging.
+
+---
+
+## 8. Firmware-side confirmation — independent of the capture
+
+Method: `tools/fw_ascii.py` over `fw.bin` (Intel-HEX `Template.hex` → flat image),
+linear Thumb-2 sweep with capstone. Linear sweep over a code+data image yields some
+spurious `cmp` immediates, so only coherent, aligned instruction sequences are taken
+as signal. This corroborates findings 2 and 5 from the controller side, with no pcap.
+
+**8.1 The firmware parses ASCII numeric strings. Established.**
+`0x08000992`–`0x080009AC` is a `strtol`-style ASCII-char→value converter:
+
+```
+08000992  cmp   r0, #0x3a        ; char > '9' ?
+08000994  bhs   #0x8000998
+08000996  subs  r0, #0x30        ; decimal digit  -> value = c - '0'
+08000998  bic   r2, r0, #0x20    ; toupper (clear bit 5)
+0800099C  cmp   r2, #0x41        ; >= 'A' ?
+080009A0  sub.w r0, r2, #0x37    ; hex letter     -> value = c - 0x37  (A=10)
+080009A4  cmp   r0, r1           ; value < base ?
+080009A8  mov.w r0, #-1          ; invalid -> -1
+080009AC  bx    lr
+```
+
+A controller that received a *binary* coordinate would not convert ASCII characters
+to numbers. This is the receive-side mirror of the host's `Int32.ToString` (finding 5).
+
+**8.2 There is no `0xAA55` frame anywhere in the firmware. Established.**
+Across the whole image: byte pairs `AA 55` = 0, `55 AA` = 0, `0D 0A` (the claimed
+CRLF trailer) = 0, `u32 0x0000AA55` = 0, and `cmp #0xAA` = **0 sites**. `0xAA`
+occurs as a stray byte only 27× and never adjacent to `0x55`. And — to the same
+standard as the ADC analysis in `firmware-findings.md §2`, which noted that
+`MOVW`/`MOVT`-built constants do not appear as contiguous bytes — a scan of every
+`MOVW`/`MOVT` immediate for `0xAA55`/`0x55AA` also returns **0**. So the constant is
+absent whether it would be spelled as bytes, a word literal, a `cmp` immediate, or a
+`MOVW`/`MOVT` pair. The `legacy-system-report.md §2` binary framing is refuted on the
+controller as well as the host — it was RS-232-era, and this firmware is UDP/Ethernet
+(`firmware-findings.md §1`).
+
+**8.3 ASCII command-letter dispatch exists. Established (structure) / Open (grammar).**
+The two `cmp #0x55` sites are not a header check — they sit in consecutive-value
+dispatch chains, e.g. at `0x080074D8`:
+
+```
+080074D8  cmp r0, #0x54  ; 'T'   beq ...
+080074DC  cmp r0, #0x55  ; 'U'   beq ...
+080074E0  cmp r0, #0x56  ; 'V'   beq ...
+```
+
+i.e. a received byte switched against ASCII command letters. A wider (partly
+misaligned) sweep shows an uppercase dispatch table including the axis letters **X**
+and **Z**; the exact set is left to the capture rather than trusted from an unaligned
+sweep.
+
+**8.4 There are two ASCII consumers in this image; only one drives the machine.**
+A naive "UDP is the only host link, so this must be the UDP path" elimination does
+**not** close, because `firmware-findings.md` line 38 already records a second live
+consumer: `USART1` (IRQ 37), role unconfirmed. And indeed the `USART1` IRQ handler
+at `0x08003A50` is a plain **echo console** — read `USART1->DR`
+(`USART_ReceiveData`), echo the byte straight back (`USART_SendData`), wait for TXE,
+repeat. A hex-capable `strtol` plus consecutive-letter dispatch is exactly what such
+a serial console looks like, so §8.1/§8.3 on their own do **not** prove the UDP path.
+
+What separates them is the **data sink**: the letter-dispatch function
+(`0x08006322`) writes **GPIOA/B/C/E/F/G and TIM9/TIM10** — the direction/enable
+lines and the step-pulse counters of `firmware-findings.md §3`. It *actuates the
+machine*. The `USART1` echo handler drives none of that and never calls it. So the
+ASCII interpreter that moves the motors is a **different** routine from the serial
+console, and motion commands are what the host sends over UDP.
+
+Confidence: that the motion-command interpreter is ASCII, letter-dispatched, and
+un-framed — **Established**. That it is fed specifically from the ETH/UDP RX buffer —
+**Strong inference** (it drives the machine, and the machine is commanded from the
+host over UDP), **not** a completed data-flow trace from the ETH DMA descriptors to
+`0x08006322`. Closing that last link is a tracing job, or falls out of the capture.
+
+**Net (graded):**
+- UDP payload is ASCII — **Established from the host side** (`Encoding.ASCII.GetBytes`
+  → `UdpClient.Send` to `:1000`/`:2000`); it needs no firmware argument.
+- No `0xAA55` framing on the controller — **Established** (bytes / word / `cmp` /
+  `MOVW`-`MOVT` all zero). This is the finding that refutes the `smt-protocol` premise.
+- The firmware's ASCII machinery is the *UDP* consumer specifically — **Strong
+  inference**, not proven by trace; a serial-console alternative exists (`USART1`) but
+  does not drive motion.
+
+The capture remains needed for the exact command letters, sign convention, and
+`steps_per_mm` — and, if wanted, it also settles §8.4 by showing the very bytes the
+host emits arriving and moving the axis.

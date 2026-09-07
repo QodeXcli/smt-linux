@@ -30,7 +30,7 @@ pub fn faults_from_contract(state: RuntimeContractState, cycle: CycleStamp) -> V
 
         RuntimeContractState::Invalid(reason) => match reason {
             // A missing serial proof is the link being down as far as we can tell.
-            InvalidReason::ProofMissing(MissingProof::SerialLink) => {
+            InvalidReason::ProofMissing(MissingProof::Link) => {
                 vec![ev(C::LinkTimeout, FaultSubject::Machine)]
             }
             // Other missing proofs are liveness gaps, not detected faults; the contract
@@ -51,7 +51,7 @@ pub fn faults_from_contract(state: RuntimeContractState, cycle: CycleStamp) -> V
         },
 
         RuntimeContractState::Degraded(reason) => match reason {
-            DegradationReason::SerialLinkDegraded => {
+            DegradationReason::LinkDegraded => {
                 vec![ev(C::FrameSequenceFault, FaultSubject::Machine)]
             }
             DegradationReason::VisionLowConfidence => {
@@ -65,7 +65,7 @@ pub fn faults_from_contract(state: RuntimeContractState, cycle: CycleStamp) -> V
             }
             // A slow link, an already-quarantined axis, and an evidence backlog are
             // degradations the contract already reflects; they raise no additional code.
-            DegradationReason::SerialLinkSlow
+            DegradationReason::LinkSlow
             | DegradationReason::AxisQuarantined
             | DegradationReason::EvidenceBacklog => Vec::new(),
         },

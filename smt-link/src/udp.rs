@@ -18,9 +18,11 @@
 //! Sending a command here physically moves a real gantry with no independent stop in
 //! software. Callers must keep the operator clear and the mains switch in reach.
 
+use smt_contract::runtime_contract::{LinkProof, LinkTransport};
+use smt_contract::time::{DurationNs, FrameSequence};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Controller command port (PC → controller). Confirmed on the wire.
 pub const CMD_PORT: u16 = 1000;
@@ -161,6 +163,108 @@ impl UdpLink {
     }
 }
 
+/// Is this received datagram a valid status frame — a parseable position line, or one
+/// of the short ASCII markers (`k`/`d`/`f`/`x+`/`y+`)? Used to classify liveness vs.
+/// corruption when feeding [`UdpHealth`].
+#[must_use]
+pub fn is_status_frame(buf: &[u8]) -> bool {
+    if parse_telemetry(buf).is_some() {
+        return true;
+    }
+    // A short, all-printable-ASCII datagram is a marker (k, d, f, x+, y+, CA, …).
+    !buf.is_empty() && buf.len() <= 3 && buf.iter().all(|&b| (0x20..0x7f).contains(&b))
+}
+
+/// Tracks the live health of a [`UdpLink`] and produces the runtime contract's
+/// [`LinkProof`] with `transport = Udp`. It holds no socket — the send/receive loop
+/// feeds it — so it is fully host-testable, and it replaces the serial [`crate::link`]
+/// engine's `proof()` as the source of the contract's link proof on this machine.
+#[derive(Debug, Clone)]
+pub struct UdpHealth {
+    tx: u32,
+    rx: u32,
+    corrupt: u64,
+    gaps: u64,
+    last_valid_rx: Option<Instant>,
+    last_round_trip: Option<Duration>,
+}
+
+impl Default for UdpHealth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UdpHealth {
+    /// A fresh tracker: no datagrams seen, so its proof reports the link not-yet-up.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            tx: 0,
+            rx: 0,
+            corrupt: 0,
+            gaps: 0,
+            last_valid_rx: None,
+            last_round_trip: None,
+        }
+    }
+
+    /// Count one command datagram sent to the controller.
+    pub fn note_command_sent(&mut self) {
+        self.tx = self.tx.wrapping_add(1);
+    }
+
+    /// Record a received datagram. `valid` (see [`is_status_frame`]) marks it as a live
+    /// status frame; otherwise it is counted as corrupt.
+    pub fn note_datagram(&mut self, valid: bool, now: Instant) {
+        if valid {
+            self.rx = self.rx.wrapping_add(1);
+            self.last_valid_rx = Some(now);
+        } else {
+            self.corrupt = self.corrupt.wrapping_add(1);
+        }
+    }
+
+    /// Record a measured command→response round trip.
+    pub fn note_round_trip(&mut self, rtt: Duration) {
+        self.last_round_trip = Some(rtt);
+    }
+
+    /// Count one detected gap (datagram loss) in the telemetry stream.
+    pub fn note_gap(&mut self) {
+        self.gaps = self.gaps.wrapping_add(1);
+    }
+
+    /// Produce the contract [`LinkProof`] as of `now`. Before any valid datagram, the
+    /// time-since-valid is `u64::MAX`, which the runtime contract reads as link-not-up
+    /// (Invalid) — an unmeasured link never masquerades as a healthy one.
+    #[must_use]
+    pub fn proof(&self, now: Instant) -> LinkProof {
+        let time_since_last_valid_frame = match self.last_valid_rx {
+            None => DurationNs(u64::MAX),
+            Some(t) => DurationNs(dur_ns(now.saturating_duration_since(t))),
+        };
+        LinkProof {
+            last_rx_sequence: FrameSequence(self.rx),
+            last_tx_sequence: FrameSequence(self.tx),
+            time_since_last_valid_frame,
+            measured_round_trip: self
+                .last_round_trip
+                .map_or(DurationNs::ZERO, |d| DurationNs(dur_ns(d))),
+            frame_corrupt_count: self.corrupt,
+            frame_sequence_gap_count: self.gaps,
+            transport: LinkTransport::Udp {
+                command_port: CMD_PORT,
+                status_port: STATUS_PORT,
+            },
+        }
+    }
+}
+
+fn dur_ns(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// A parsed manual-control instruction — the vocabulary of the `manual` host console,
 /// which replaces the vendor software's `手动控制` panel.
 #[derive(Debug, PartialEq)]
@@ -265,5 +369,45 @@ mod tests {
         assert_eq!(parse_command(""), None);
         assert_eq!(parse_command("bogus 1"), None);
         assert_eq!(parse_command("x notanumber"), None);
+    }
+
+    #[test]
+    fn is_status_frame_classifies_markers_and_positions() {
+        assert!(is_status_frame(b"x,917,421,s,\0\0"));
+        assert!(is_status_frame(b"d"));
+        assert!(is_status_frame(b"x+"));
+        assert!(is_status_frame(b"CA"));
+        assert!(!is_status_frame(b""));
+        assert!(!is_status_frame(&[0xAA, 0x55, 0x00, 0x01])); // binary junk
+    }
+
+    #[test]
+    fn fresh_health_reports_link_not_up() {
+        let p = UdpHealth::new().proof(Instant::now());
+        assert_eq!(p.time_since_last_valid_frame, DurationNs(u64::MAX));
+        assert_eq!(p.last_tx_sequence, FrameSequence(0));
+        assert_eq!(
+            p.transport,
+            LinkTransport::Udp { command_port: 1000, status_port: 6666 }
+        );
+    }
+
+    #[test]
+    fn health_tracks_tx_rx_corrupt_and_rtt() {
+        let mut h = UdpHealth::new();
+        h.note_command_sent();
+        h.note_command_sent();
+        let now = Instant::now();
+        h.note_datagram(true, now); // valid status frame
+        h.note_datagram(false, now); // corrupt
+        h.note_round_trip(Duration::from_millis(3));
+
+        let p = h.proof(now);
+        assert_eq!(p.last_tx_sequence, FrameSequence(2));
+        assert_eq!(p.last_rx_sequence, FrameSequence(1));
+        assert_eq!(p.frame_corrupt_count, 1);
+        assert_eq!(p.measured_round_trip, DurationNs::from_millis(3));
+        // A valid datagram just arrived, so the link reads as recently-alive.
+        assert!(p.time_since_last_valid_frame < DurationNs::from_millis(50));
     }
 }

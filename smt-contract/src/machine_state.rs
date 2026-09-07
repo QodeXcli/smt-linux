@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn production_requires_a_valid_contract_this_cycle() {
         for bad in [
-            RuntimeContractState::Degraded(DegradationReason::SerialLinkDegraded),
+            RuntimeContractState::Degraded(DegradationReason::LinkDegraded),
             RuntimeContractState::Invalid(InvalidReason::LinkTimeout),
         ] {
             let c = ctx(bad);

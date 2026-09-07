@@ -352,7 +352,7 @@ pub fn dry_run(cycles: u64) -> DryRunSummary {
 
         let command = commands.get(i as usize).cloned().unwrap_or(OperatorCommand::None);
         let inputs = CycleInputs {
-            serial_link: Proof::Present(link.proof()),
+            link: Proof::Present(link.proof()),
             motion: Proof::<MotionProof>::NotProduced,
             perception: Proof::<PerceptionProof>::NotProduced,
             configuration: Proof::<ConfigurationProof>::NotProduced,

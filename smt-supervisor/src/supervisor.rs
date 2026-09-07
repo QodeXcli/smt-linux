@@ -26,7 +26,7 @@ use smt_contract::machine_state::{
 };
 use smt_contract::runtime_contract::{
     evaluate, ConfigurationProof, EvidenceProof, MotionProof, PerceptionProof, Proof, ProofBundle,
-    RuntimeContractLimits, RuntimeContractState, SafetyProof, SerialLinkProof, TimingProof,
+    RuntimeContractLimits, RuntimeContractState, SafetyProof, LinkProof, TimingProof,
 };
 use smt_contract::safety_state::{
     ResidualAcknowledgement, SafetyResidual, SafetySnapshot, SafetyState,
@@ -84,7 +84,7 @@ pub struct ReportedFault {
 #[derive(Debug, Clone)]
 pub struct CycleInputs {
     /// Serial link health this cycle.
-    pub serial_link: Proof<SerialLinkProof>,
+    pub link: Proof<LinkProof>,
     /// Motion proof this cycle.
     pub motion: Proof<MotionProof>,
     /// Vision proof this cycle.
@@ -216,7 +216,7 @@ impl Supervisor {
         let safety_proof =
             SafetyProof { snapshot, acknowledged_residuals: self.acknowledged_residuals.clone() };
         let bundle = ProofBundle {
-            serial_link: inputs.serial_link,
+            link: inputs.link,
             motion: inputs.motion,
             perception: inputs.perception,
             configuration: inputs.configuration,

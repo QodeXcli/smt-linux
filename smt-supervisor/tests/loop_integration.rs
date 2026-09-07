@@ -12,7 +12,7 @@ use smt_contract::machine_state::MachineState;
 use smt_contract::physical_parameter::AxisId;
 use smt_contract::runtime_contract::{
     AxisFeedback, AxisProof, ConfigurationProof, EvidenceProof, MotionProof, PerceptionProof,
-    Proof, RuntimeContractLimits, RuntimeContractState, SerialLinkProof, TimingProof,
+    Proof, RuntimeContractLimits, RuntimeContractState, LinkProof, TimingProof,
 };
 use smt_contract::safety_state::{SafetySnapshot, SafetyState};
 use smt_contract::time::{CycleStamp, DurationNs, FrameSequence, WallClock};
@@ -29,15 +29,15 @@ fn supervisor() -> Supervisor {
     })
 }
 
-fn healthy_serial() -> Proof<SerialLinkProof> {
-    Proof::Present(SerialLinkProof {
+fn healthy_serial() -> Proof<LinkProof> {
+    Proof::Present(LinkProof {
         last_rx_sequence: FrameSequence(10),
         last_tx_sequence: FrameSequence(10),
         time_since_last_valid_frame: DurationNs::from_millis(2),
         measured_round_trip: DurationNs::from_millis(3),
         frame_corrupt_count: 0,
         frame_sequence_gap_count: 0,
-        baud_rate: 115_200,
+        transport: smt_contract::runtime_contract::LinkTransport::Serial { baud: 115_200 },
     })
 }
 
@@ -63,7 +63,7 @@ fn healthy_motion() -> Proof<MotionProof> {
 
 fn healthy_inputs(command: OperatorCommand) -> CycleInputs {
     CycleInputs {
-        serial_link: healthy_serial(),
+        link: healthy_serial(),
         motion: healthy_motion(),
         perception: Proof::Present(PerceptionProof {
             frame_age: DurationNs::from_millis(10),
@@ -160,7 +160,7 @@ fn a_link_loss_in_production_stops_the_machine_before_any_command() {
 
     // The link drops: no serial proof this cycle.
     let mut inputs = healthy_inputs(OperatorCommand::None);
-    inputs.serial_link = Proof::NotProduced;
+    inputs.link = Proof::NotProduced;
     let out = sup.cycle(inputs);
 
     assert!(out.stop_issued, "a lost link must stop the machine");

@@ -277,7 +277,7 @@ fn no_subsystem_can_be_absent_and_still_pass() {
     let limits = RuntimeContractLimits::provisional();
     assert_eq!(
         evaluate(&ProofBundle::nothing_produced(), &limits),
-        RuntimeContractState::Invalid(InvalidReason::ProofMissing(MissingProof::SerialLink))
+        RuntimeContractState::Invalid(InvalidReason::ProofMissing(MissingProof::Link))
     );
     assert!(!evaluate(&ProofBundle::nothing_produced(), &limits).permits_production());
 }

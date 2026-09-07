@@ -1,4 +1,11 @@
-//! RuntimeContract (ARCH-SMT-3.1 §3), adapted to a serial link.
+//! RuntimeContract (ARCH-SMT-3.1 §3), adapted to a framed link — serial or UDP.
+//!
+//! The link proof ([`LinkProof`]) is transport-agnostic: the contract judges the link
+//! on timeout / round-trip / corruption / gaps, none of which is serial-specific, and
+//! [`LinkTransport`] records which transport a given proof was actually measured over.
+//! The live machine's link is UDP (`docs/udp-protocol.md`); the baud-rate reasoning in
+//! the note below is retained as historical context for the serial path, not as a
+//! statement about the current transport.
 //!
 //! A structured proof object produced every cycle. Never a single bool, and never
 //! optimistic: **a proof that was not produced is `Invalid`, not valid-by-default.**
@@ -6,7 +13,7 @@
 //! value — a subsystem that failed to run this cycle cannot silently contribute
 //! "fine" to the aggregate.
 //!
-//! [`SerialLinkProof`] replaces the original document's `EthercatProof`. It answers
+//! [`LinkProof`] replaces the original document's `EthercatProof`. It answers
 //! the questions that actually matter for a UART link to an MCU: is the link alive,
 //! are frames arriving without corruption or reordering, and — critically — what is
 //! the *measured* round-trip rate on this link today, so the rest of the system plans
@@ -26,7 +33,7 @@
 //! MCU**, running as fast as the MCU can, and the host streams trajectory checkpoints
 //! ahead of time into a firmware-side buffer (the Grbl / LinuxCNC pattern). The host
 //! cycle rate is then a planning-and-supervision rate, not a servo rate.
-//! [`SerialLinkProof::measured_round_trip`] must be populated from real measurement,
+//! [`LinkProof::measured_round_trip`] must be populated from real measurement,
 //! never from the arithmetic above — that arithmetic gives a floor, not a prediction.
 
 use crate::physical_parameter::AxisId;
@@ -66,8 +73,8 @@ impl<T> Proof<T> {
 /// Which subsystem failed to report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum MissingProof {
-    /// No serial-link proof this cycle.
-    SerialLink,
+    /// No link proof this cycle.
+    Link,
     /// No motion proof this cycle.
     Motion,
     /// No perception proof this cycle.
@@ -86,10 +93,10 @@ pub enum MissingProof {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DegradationReason {
     /// Frame corruption or sequence gaps observed, but the link is still alive.
-    SerialLinkDegraded,
+    LinkDegraded,
     /// Round-trip latency exceeded the planning budget, so streamed trajectory
     /// checkpoints may not arrive before the firmware buffer drains.
-    SerialLinkSlow,
+    LinkSlow,
     /// Vision confidence below the acceptance threshold.
     VisionLowConfidence,
     /// The image frame backing the current correction is older than allowed.
@@ -191,27 +198,48 @@ impl RuntimeContractLimits {
     }
 }
 
-/// Health of the RS-232 link to the STM32F407.
+/// Which physical transport a [`LinkProof`] was measured over. Recorded, not assumed:
+/// an evidence record must say which link a board was actually run on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LinkTransport {
+    /// RS-232 serial to the STM32F407, at the negotiated baud. Legacy path.
+    Serial {
+        /// The baud rate actually negotiated (raising it is an open project item).
+        baud: u32,
+    },
+    /// UDP/Ethernet to the controller — the transport the capture confirmed
+    /// (`docs/udp-protocol.md`). ASCII datagrams out to `command_port`, telemetry in
+    /// on `status_port`; there is no wire sequence number, so the sequence/gap fields
+    /// of [`LinkProof`] are host-side counters, not wire values.
+    Udp {
+        /// Controller command port (observed: 1000).
+        command_port: u16,
+        /// Host status/telemetry port (observed: 6666).
+        status_port: u16,
+    },
+}
+
+/// Health of the link to the STM32F407 — serial or UDP (see [`LinkTransport`]). Every
+/// field except the transport tag is transport-agnostic; the runtime contract judges
+/// the link on timeout / round-trip / corruption / gaps, none of which is serial-specific.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct SerialLinkProof {
-    /// Last sequence number received from the MCU.
+pub struct LinkProof {
+    /// Last sequence number received from the MCU (host counter on UDP — no wire seq).
     pub last_rx_sequence: FrameSequence,
-    /// Last sequence number transmitted to the MCU.
+    /// Last sequence number transmitted to the MCU (host counter on UDP — no wire seq).
     pub last_tx_sequence: FrameSequence,
-    /// Time since the last checksum-good, in-sequence frame was received.
+    /// Time since the last valid (parseable, in-order) frame/datagram was received.
     pub time_since_last_valid_frame: DurationNs,
     /// Measured, not assumed. Populate from real round-trip timing, not from a
-    /// theoretical baud-rate calculation — the two will differ once protocol overhead
-    /// and host scheduling are accounted for.
+    /// theoretical link-rate calculation — the two differ once protocol overhead and
+    /// host scheduling are accounted for.
     pub measured_round_trip: DurationNs,
-    /// Corrupt frames observed in the current window.
+    /// Corrupt/malformed frames or datagrams observed in the current window.
     pub frame_corrupt_count: u64,
-    /// Sequence gaps observed in the current window.
+    /// Sequence gaps observed in the current window (datagram loss on UDP).
     pub frame_sequence_gap_count: u64,
-    /// The baud rate actually negotiated. Recorded because raising it (460800 /
-    /// 921600) is an open item in the project brief, and evidence records must say
-    /// which rate a given board was built at.
-    pub baud_rate: u32,
+    /// Which transport this proof was measured over, and its transport-specific facts.
+    pub transport: LinkTransport,
 }
 
 /// Whether an axis reports measured position back to the host.
@@ -354,7 +382,7 @@ pub struct EvidenceProof {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProofBundle {
     /// Serial link health.
-    pub serial_link: Proof<SerialLinkProof>,
+    pub link: Proof<LinkProof>,
     /// Motion health.
     pub motion: Proof<MotionProof>,
     /// Vision health.
@@ -375,7 +403,7 @@ impl ProofBundle {
     #[must_use]
     pub const fn nothing_produced() -> Self {
         ProofBundle {
-            serial_link: Proof::NotProduced,
+            link: Proof::NotProduced,
             motion: Proof::NotProduced,
             perception: Proof::NotProduced,
             configuration: Proof::NotProduced,
@@ -438,7 +466,7 @@ pub fn evaluate(proofs: &ProofBundle, limits: &RuntimeContractLimits) -> Runtime
         Some(safety),
         Some(evidence),
     ) = (
-        proofs.serial_link.get(),
+        proofs.link.get(),
         proofs.motion.get(),
         proofs.perception.get(),
         proofs.configuration.get(),
@@ -447,8 +475,8 @@ pub fn evaluate(proofs: &ProofBundle, limits: &RuntimeContractLimits) -> Runtime
         proofs.evidence.get(),
     )
     else {
-        let missing = if !proofs.serial_link.is_present() {
-            MissingProof::SerialLink
+        let missing = if !proofs.link.is_present() {
+            MissingProof::Link
         } else if !proofs.motion.is_present() {
             MissingProof::Motion
         } else if !proofs.perception.is_present() {
@@ -514,12 +542,12 @@ pub fn evaluate(proofs: &ProofBundle, limits: &RuntimeContractLimits) -> Runtime
         }
     }
     if link.measured_round_trip > limits.max_round_trip {
-        return S::Degraded(DegradationReason::SerialLinkSlow);
+        return S::Degraded(DegradationReason::LinkSlow);
     }
     if link.frame_corrupt_count > limits.max_corrupt_frames
         || link.frame_sequence_gap_count > limits.max_sequence_gaps
     {
-        return S::Degraded(DegradationReason::SerialLinkDegraded);
+        return S::Degraded(DegradationReason::LinkDegraded);
     }
     if evidence.pending_records > limits.max_evidence_backlog {
         return S::Degraded(DegradationReason::EvidenceBacklog);
@@ -537,14 +565,14 @@ mod tests {
         let snapshot = SafetySnapshot::as_built(CycleStamp(1));
         let acknowledged = snapshot.residuals();
         ProofBundle {
-            serial_link: Proof::Present(SerialLinkProof {
+            link: Proof::Present(LinkProof {
                 last_rx_sequence: FrameSequence(10),
                 last_tx_sequence: FrameSequence(10),
                 time_since_last_valid_frame: DurationNs::from_millis(2),
                 measured_round_trip: DurationNs::from_millis(3),
                 frame_corrupt_count: 0,
                 frame_sequence_gap_count: 0,
-                baud_rate: 115_200,
+                transport: LinkTransport::Serial { baud: 115_200 },
             }),
             motion: Proof::Present(MotionProof {
                 axes: AxisId::ALL
@@ -597,7 +625,7 @@ mod tests {
         let limits = RuntimeContractLimits::provisional();
         assert_eq!(
             evaluate(&ProofBundle::nothing_produced(), &limits),
-            RuntimeContractState::Invalid(InvalidReason::ProofMissing(MissingProof::SerialLink))
+            RuntimeContractState::Invalid(InvalidReason::ProofMissing(MissingProof::Link))
         );
 
         let mut b = healthy_bundle();
@@ -655,7 +683,7 @@ mod tests {
     fn link_timeout_uses_the_frozen_limit_not_a_hard_coded_constant() {
         let mut limits = RuntimeContractLimits::provisional();
         let mut b = healthy_bundle();
-        if let Proof::Present(link) = &mut b.serial_link {
+        if let Proof::Present(link) = &mut b.link {
             link.time_since_last_valid_frame = DurationNs::from_millis(150);
         }
         assert_eq!(evaluate(&b, &limits), RuntimeContractState::Valid);
@@ -670,12 +698,12 @@ mod tests {
     fn a_slow_link_degrades_rather_than_invalidates() {
         let limits = RuntimeContractLimits::provisional();
         let mut b = healthy_bundle();
-        if let Proof::Present(link) = &mut b.serial_link {
+        if let Proof::Present(link) = &mut b.link {
             link.measured_round_trip = DurationNs::from_millis(40);
         }
         assert_eq!(
             evaluate(&b, &limits),
-            RuntimeContractState::Degraded(DegradationReason::SerialLinkSlow)
+            RuntimeContractState::Degraded(DegradationReason::LinkSlow)
         );
     }
 
@@ -758,7 +786,7 @@ mod tests {
     fn only_valid_permits_production() {
         assert!(RuntimeContractState::Valid.permits_production());
         assert!(
-            !RuntimeContractState::Degraded(DegradationReason::SerialLinkSlow).permits_production()
+            !RuntimeContractState::Degraded(DegradationReason::LinkSlow).permits_production()
         );
         assert!(!RuntimeContractState::Invalid(InvalidReason::LinkTimeout).permits_production());
     }

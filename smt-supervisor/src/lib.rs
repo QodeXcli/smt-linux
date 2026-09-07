@@ -32,7 +32,7 @@
 //! # Where the proofs come from
 //!
 //! The supervisor consumes a [`supervisor::CycleInputs`] the caller assembles from the
-//! subsystems it has — the serial link ([`smt_link`]) for `SerialLinkProof`, firmware
+//! subsystems it has — the serial link ([`smt_link`]) for `LinkProof`, firmware
 //! status for motion, vision for perception, the profile for configuration. It owns
 //! safety-snapshot construction so the snapshot always matches the cycle being evaluated.
 //! A convenience for the link is re-exported as [`link_proof`].
@@ -50,13 +50,13 @@ pub use supervisor::{
     CycleInputs, CycleOutcome, ReportedFault, SafetyInputs, Supervisor, SupervisorConfig,
 };
 
-use smt_contract::runtime_contract::{Proof, SerialLinkProof};
+use smt_contract::runtime_contract::{Proof, LinkProof};
 use smt_link::clock::MonotonicClock;
 use smt_link::link::SerialLink;
 use smt_link::transport::ByteTransport;
 
-/// Pull a fresh [`SerialLinkProof`] from a live link, ready to drop into
-/// [`supervisor::CycleInputs::serial_link`]. A thin convenience so the caller does not
+/// Pull a fresh [`LinkProof`] from a live link, ready to drop into
+/// [`supervisor::CycleInputs::link`]. A thin convenience so the caller does not
 /// have to reach through `smt_link` types itself.
 ///
 /// Polls the link first (draining received bytes and updating health), then snapshots the
@@ -64,7 +64,7 @@ use smt_link::transport::ByteTransport;
 /// even read is, correctly, an absent proof that invalidates the contract.
 pub fn link_proof<T: ByteTransport, C: MonotonicClock>(
     link: &mut SerialLink<T, C>,
-) -> Proof<SerialLinkProof> {
+) -> Proof<LinkProof> {
     match link.poll() {
         Ok(_) => Proof::Present(link.proof()),
         Err(_) => Proof::NotProduced,

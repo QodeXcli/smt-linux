@@ -1,5 +1,5 @@
 //! The serial link engine: drive the codec over a transport, measure health, produce a
-//! [`SerialLinkProof`].
+//! [`LinkProof`].
 //!
 //! # ⚠ Safety-relevant module — no hardware E-stop
 //!
@@ -13,7 +13,7 @@
 //!
 //! # The protocol has no wire sequence number — a real mismatch, handled honestly
 //!
-//! `smt_contract::runtime_contract::SerialLinkProof` carries `last_rx_sequence` /
+//! `smt_contract::runtime_contract::LinkProof` carries `last_rx_sequence` /
 //! `last_tx_sequence` and a `frame_sequence_gap_count`. Those fields are an inheritance
 //! from the EtherCAT baseline, which had a hardware working counter. **The documented
 //! legacy frame has no sequence field at all** (`0xAA55 | cmd | sub | payload | cksum |
@@ -35,7 +35,7 @@
 
 use crate::clock::MonotonicClock;
 use crate::transport::{ByteTransport, TransportError};
-use smt_contract::runtime_contract::SerialLinkProof;
+use smt_contract::runtime_contract::{LinkProof, LinkTransport};
 use smt_contract::time::{DurationNs, FrameSequence, TimePoint};
 use smt_protocol::checksum::ChecksumStrategy;
 use smt_protocol::decode::{
@@ -305,7 +305,7 @@ impl<T: ByteTransport, C: MonotonicClock> SerialLink<T, C> {
     /// See the module docs for how the sequence and gap fields are defined on a protocol
     /// that has no wire sequence number.
     #[must_use]
-    pub fn proof(&self) -> SerialLinkProof {
+    pub fn proof(&self) -> LinkProof {
         let now = self.clock.now();
         let time_since_last_valid_frame = match self.last_valid_rx_at {
             // Never received a frame: report a very large gap so the runtime contract
@@ -313,7 +313,7 @@ impl<T: ByteTransport, C: MonotonicClock> SerialLink<T, C> {
             None => DurationNs(u64::MAX),
             Some(at) => now.duration_since(at),
         };
-        SerialLinkProof {
+        LinkProof {
             last_rx_sequence: self.rx_seq,
             last_tx_sequence: self.tx_seq,
             time_since_last_valid_frame,
@@ -323,7 +323,7 @@ impl<T: ByteTransport, C: MonotonicClock> SerialLink<T, C> {
             measured_round_trip: self.last_round_trip.unwrap_or(DurationNs::ZERO),
             frame_corrupt_count: self.corrupt_count,
             frame_sequence_gap_count: self.gap_count,
-            baud_rate: self.config.baud_rate,
+            transport: LinkTransport::Serial { baud: self.config.baud_rate },
         }
     }
 

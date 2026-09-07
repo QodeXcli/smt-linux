@@ -1,7 +1,7 @@
 #![allow(clippy::indexing_slicing)] // test fixtures are known-good
 //! The link and the runtime contract, composed.
 //!
-//! This is the point of the whole layering: the link produces a `SerialLinkProof` from
+//! This is the point of the whole layering: the link produces a `LinkProof` from
 //! real transport behaviour, and the runtime contract consumes it unchanged. These tests
 //! drive that boundary with a mock transport and a manual clock — no hardware, no
 //! sleeping — and assert the contract reacts to link health exactly as it should.
@@ -9,7 +9,7 @@
 use smt_contract::physical_parameter::AxisId;
 use smt_contract::runtime_contract::{
     evaluate, DegradationReason, InvalidReason, MotionProof, PerceptionProof, Proof, ProofBundle,
-    RuntimeContractLimits, RuntimeContractState, SerialLinkProof,
+    RuntimeContractLimits, RuntimeContractState, LinkProof,
 };
 use smt_contract::runtime_contract::{
     AxisFeedback, AxisProof, ConfigurationProof, EvidenceProof, TimingProof,
@@ -37,11 +37,11 @@ fn encode(command: CommandId, sub: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Wrap a link proof in an otherwise-healthy bundle and evaluate the contract.
-fn evaluate_with_link(link_proof: SerialLinkProof) -> RuntimeContractState {
+fn evaluate_with_link(link_proof: LinkProof) -> RuntimeContractState {
     let snapshot = SafetySnapshot::as_built(CycleStamp(1));
     let acknowledged = snapshot.residuals();
     let bundle = ProofBundle {
-        serial_link: Proof::Present(link_proof),
+        link: Proof::Present(link_proof),
         motion: Proof::Present(MotionProof {
             axes: AxisId::ALL
                 .iter()
@@ -130,7 +130,7 @@ fn a_slow_link_degrades_the_contract() {
 
     assert_eq!(
         evaluate_with_link(link.proof()),
-        RuntimeContractState::Degraded(DegradationReason::SerialLinkSlow)
+        RuntimeContractState::Degraded(DegradationReason::LinkSlow)
     );
 }
 

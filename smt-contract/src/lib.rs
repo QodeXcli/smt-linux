@@ -31,7 +31,7 @@
 //!
 //! | Original | Here | Because |
 //! |---|---|---|
-//! | `EthercatProof` | [`runtime_contract::SerialLinkProof`] | No EtherCAT master or ESC exists; the transport is a UART frame with a checksum and a sequence number. |
+//! | `EthercatProof` | [`runtime_contract::LinkProof`] | No EtherCAT master or ESC exists; the transport is a UART frame with a checksum and a sequence number. |
 //! | 4 kHz / 250 µs host cycle | measured link rate, MCU-side control loop | At 115200 baud a command/response pair costs ≈1.2 ms on the wire alone. A 250 µs host↔MCU cycle is not slow, it is arithmetically impossible. See [`runtime_contract`]. |
 //! | Dual-channel STO | [`safety_state::SafetyResidual::NoHardwareEstop`] | The hardware does not exist. Modelling it would be a lie the operator pays for. |
 //! | CiA-402 actual position every cycle | [`runtime_contract::AxisFeedback`], `Option<f64>` measurements | An axis without feedback has no measured position. `None` means "cannot tell", never "zero". |

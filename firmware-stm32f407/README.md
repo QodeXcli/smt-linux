@@ -24,14 +24,28 @@ board here. Treat it as a verified-to-compile starting point, and bring it up ca
 3. `Board::init` runs on the post-reset HSI clock (16 MHz). Configure the PLL for 168 MHz
    for real performance, and re-derive `WATCHDOG_DEADLINE_TICKS` and the UART `BRR`.
 
+## ⚠ Read `docs/FLASH-READINESS.md` before flashing
+
+Short version: **not yet.** This crate builds clean for the target, and six real defects
+were found and fixed on 2026-09-07 (a wrapping 32-bit tick that disarmed the watchdog,
+GPIO helpers that silently ignored ports F–I, clocks enabled for only half the ports,
+inverted limit polarity, missing input pull-ups, a UART configured onto unconfigured
+pins). But the machine still **cannot move** under this firmware (no step ISR) and
+**cannot talk to the host** (the link is UDP, not USART), and flashing erases the only
+working controller you have. `docs/commissioning-gates.md` gate 3 — a *proven* flash
+restore — blocks this.
+
 ## ⚠ Safety
 
-There is no hardware E-stop on this machine. Bring the firmware up with the **drives
-mechanically disconnected** until the drive-enable and limit wiring is verified. The
-panic handler and every local stop cut motor power through a raw register write
-(`src/safety.rs`) so a fault stops the gantry — but that is still software on this MCU
-and cannot save a hung core. A hardware E-stop that cuts drive power independent of this
-chip remains the standing recommendation.
+Bring the firmware up with the **drives mechanically disconnected** until the
+drive-enable and limit wiring is verified. The panic handler and every local stop cut
+motor power through a raw register write (`src/safety.rs`) so a fault stops the gantry —
+but that is still software on this MCU and cannot save a hung core.
+
+The machine's hardware E-stop can: it cuts drive power independent of this chip
+(installed and confirmed 2026-09-07, `docs/SAFETY-RESIDUALS.md`). It needs a person to
+press it, so it is not a substitute for anything above — it is what covers the case where
+everything above has failed.
 
 ## Build and flash
 

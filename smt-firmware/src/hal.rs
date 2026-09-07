@@ -79,6 +79,27 @@ pub enum Valve {
 pub trait Hardware {
     /// Free-running monotonic tick count. Units are board-defined but fixed; the
     /// firmware only ever takes differences, never absolute meaning.
+    ///
+    /// # ⚠ Safety-relevant contract: it must be monotonic across the **full** `u64`
+    ///
+    /// "Monotonic" here is a hard requirement, not a nicety, and the obvious
+    /// implementation violates it. A hardware counter is typically 32-bit (the STM32's
+    /// DWT cycle counter is), and returning it zero-extended makes `now` jump *backwards*
+    /// every 2^32 counts. Because every consumer in this crate computes elapsed time with
+    /// `saturating_sub`, a backwards jump does not produce an error — it produces
+    /// silently wrong answers in the two places that matter most:
+    ///
+    /// * [`crate::watchdog::Watchdog::silent_for`] returns `0` for a whole wrap period,
+    ///   so the host-silence watchdog — this firmware's only automatic stop when the link
+    ///   dies — stops tripping.
+    /// * [`crate::trajectory::Trajectory::setpoint`] takes the `now <= first.at_tick`
+    ///   branch and commands the **first** checkpoint's position, moving the gantry back
+    ///   to where it was.
+    ///
+    /// An implementation over a narrower counter must therefore extend it, by bumping a
+    /// high half whenever it observes the raw value decrease — which requires being
+    /// polled more often than once per wrap period. See `firmware-stm32f407`'s
+    /// `Board::now_ticks` for the reference implementation.
     fn now_ticks(&self) -> u64;
 
     /// Read bytes from the host UART into `buf`, returning how many. Non-blocking:

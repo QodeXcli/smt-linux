@@ -1,24 +1,37 @@
 //! `Board` — the real `Hardware` implementation for the STM32F407ZET6.
 //!
-//! # ⚠ This file has not been compiled or run on hardware
+//! # ⚠ It compiles for the target; it has never run on hardware
 //!
-//! It is written against the RM0090 register layout (via the PAC) and stm32f4xx-hal, but
-//! nobody has flashed it. Treat it as a correct-shaped starting point, not a finished
-//! driver: compile it on your toolchain, fill in [`crate::board_config`] from your
-//! schematic, and bring it up one peripheral at a time. On a machine with no hardware
-//! E-stop, verify the drive-enable and limit wiring *first*.
+//! Written against the RM0090 register layout (via the PAC) and stm32f4xx-hal, and it
+//! builds clean for `thumbv7em-none-eabihf`. Nobody has flashed it. Treat it as a
+//! correct-shaped starting point, not a finished driver: fill in [`crate::board_config`]
+//! from your schematic and bring it up one peripheral at a time, with the **drives
+//! mechanically disconnected**, verifying the drive-enable and limit wiring first.
 //!
 //! The simple, safety-relevant paths (drive disable, limits, valves, ticks, host UART,
-//! vacuum ADC) are implemented against stable registers. The two timer-heavy,
+//! vacuum switch) are implemented against stable registers. The two timer-heavy,
 //! board-specific pieces — step generation and encoder feedback — are marked stubs with
 //! sketches, because they depend on which timers and pins your board uses and cannot be
-//! guessed.
+//! guessed. **The machine cannot move under this firmware**: `command_axis_targets`
+//! records a target and emits no pulses.
 
-use crate::board_config::{axis_pins, drive_enable, VALVE_PINS};
-use crate::gpio::{configure_input, configure_output, read_pin, write_pin};
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use crate::board_config::{
+    axis_pins, drive_enable, host_uart_pins, VALVE_ACTIVE_HIGH_ENERGISES, VALVE_PINS,
+};
+use crate::gpio::{
+    configure_alternate, configure_input, configure_output, read_pin, write_pin, Pull,
+};
 use crate::safety::disable_drives_hard;
 use smt_firmware::hal::{axis_index, Axis, Hardware, LimitState, Valve, AXES};
 use stm32f4xx_hal::pac;
+
+/// High half of the extended 64-bit tick, incremented whenever the DWT cycle counter is
+/// seen to wrap. See [`Board::now_ticks`].
+static TICK_HIGH: AtomicU32 = AtomicU32::new(0);
+/// The last raw DWT value observed, used to detect the wrap.
+static TICK_LAST: AtomicU32 = AtomicU32::new(0);
 
 /// Owns the peripherals the control core drives. Constructed once in `init`.
 pub struct Board {
@@ -37,62 +50,104 @@ pub struct Board {
 impl Board {
     /// Initialise the peripherals and return the board.
     ///
-    /// Order is deliberate: the drive-enable port's clock is enabled and the line driven
-    /// to DISABLED *first*, so that from the earliest possible moment a fault (including a
-    /// panic) can cut the drives. Everything else follows.
+    /// Order is deliberate: **every** GPIO port clock is enabled first, then the
+    /// drive-enable line is configured as an output and driven to DISABLED, so that from
+    /// the earliest possible moment a fault (including a panic) can cut the drives.
+    /// Everything else follows.
+    ///
+    /// ⚠ The clocks come before the drive-enable write and not after, and all ports are
+    /// enabled rather than the ones we think we use, because a GPIO write to a port whose
+    /// clock is off **silently does nothing**. That would make `disable_drives_hard()` —
+    /// this firmware's entire stop path — a no-op, including in the panic handler.
+    /// Enabling all nine costs a handful of µA and removes the failure mode.
     ///
     /// This runs on the post-reset HSI clock (16 MHz). Configure the PLL for 168 MHz here
     /// for real performance — left out so there is no untested clock-tree code between
-    /// you and a first blink.
+    /// you and a first blink. If you do, re-derive
+    /// [`crate::axis_config::WATCHDOG_DEADLINE_TICKS`], which is in core cycles.
     ///
     /// # Safety
     /// Takes exclusive ownership of the device peripherals; call exactly once from
     /// `main`.
     pub unsafe fn init() -> Self {
         let rcc = &*pac::RCC::ptr();
-        // Enable clocks for every GPIO port this firmware touches, plus USART2 and ADC1.
-        // (Enabling all of GPIOA..GPIOE is cheap and avoids a per-pin lookup here.)
+        // ⚠ Clock every GPIO port A..I before touching any pin. See the note above.
         rcc.ahb1enr().modify(|_, w| {
             w.gpioaen().set_bit().gpioben().set_bit().gpiocen().set_bit();
-            w.gpioden().set_bit().gpioeen().set_bit()
+            w.gpioden().set_bit().gpioeen().set_bit().gpiofen().set_bit();
+            w.gpiogen().set_bit().gpiohen().set_bit().gpioien().set_bit()
         });
         rcc.apb1enr().modify(|_, w| w.usart2en().set_bit());
-        rcc.apb2enr().modify(|_, w| w.adc1en().set_bit());
 
         // Drive-enable pin: output, immediately disabled. Do this before anything else.
         configure_output(drive_enable::PORT, drive_enable::PIN);
         disable_drives_hard();
 
-        // Valve outputs, de-energised.
+        // Valve outputs, de-energised. `set_valve` owns the polarity; go through it so
+        // the rest level cannot drift from the polarity constant.
         for (port, pin) in VALVE_PINS {
             configure_output(port, pin);
-            write_pin(port, pin, false);
+            write_pin(port, pin, !VALVE_ACTIVE_HIGH_ENERGISES);
         }
 
-        // Limit inputs (floating; add pull-ups here if the switches need them).
+        // Limit inputs. ⚠ Pulled to the *inactive* level, so a disconnected input reads
+        // as not-triggered rather than as noise. That is not fail-safe against a severed
+        // limit wire — nothing here is; it is fail-*defined*, which is the most an input
+        // with no supervision can give. Do not swap it for a pull to the active level:
+        // that turns every unpopulated axis into a permanent stop.
+        let limit_pull = if axis_pins::LIMIT_ACTIVE_LOW { Pull::Up } else { Pull::Down };
         for (port, pin) in axis_pins::LIMIT {
-            configure_input(port, pin);
+            configure_input(port, pin, limit_pull);
         }
 
-        // Host UART and vacuum ADC: see the marked helpers; both need pin/AF details
-        // filled in for your board before they read/write real data.
+        // The vacuum sensor is a digital switch (SMC ZSE30A), not an ADC input. Its NPN
+        // open-collector output only pulls LOW, so it needs a pull-up to read HIGH when
+        // idle. ⚠ The internal ~40 kΩ works on the bench; prefer an external 4.7-10 kΩ
+        // to 3.3 V next to the servo drives. Never pull up to the sensor's 24 V rail.
+        let vac_pull = if axis_pins::VACUUM_ACTIVE_LOW { Pull::Up } else { Pull::Down };
+        configure_input(axis_pins::VACUUM_SWITCH.0, axis_pins::VACUUM_SWITCH.1, vac_pull);
+
         configure_host_uart();
-        // The vacuum sensor is a digital switch (SMC ZSE30A), so it needs a GPIO
-        // input, not the ADC. Configured alongside the limit inputs below.
-        configure_input(axis_pins::VACUUM_SWITCH.0, axis_pins::VACUUM_SWITCH.1);
 
         Board { targets: [0; AXES] }
     }
 }
 
 impl Hardware for Board {
+    /// Monotonic tick, in core cycles, extended to a true 64 bits.
+    ///
+    /// # ⚠ Safety-relevant: the naive version disarms the watchdog
+    ///
+    /// The DWT cycle counter is **32-bit** and wraps every 2^32 core cycles — 268 s at
+    /// the 16 MHz HSI, 25.6 s at 168 MHz. Returning it zero-extended looks harmless but
+    /// is not, because every consumer in `smt-firmware` computes elapsed time with
+    /// `saturating_sub`:
+    ///
+    /// * `Watchdog::silent_for` becomes `now.saturating_sub(last)` = **0** for a whole
+    ///   wrap period after each wrap, so the host-silence watchdog — the firmware's one
+    ///   automatic stop when the link dies — stops tripping.
+    /// * `Trajectory::setpoint` sees `now <= first.at_tick` and returns the **first**
+    ///   checkpoint's position, commanding the gantry back to where it was.
+    ///
+    /// So the counter is extended here with a high half bumped on each observed wrap.
+    /// This requires being called **more often than once per wrap period**, which the
+    /// free-running control loop is by a wide margin; it is only a concern if the loop is
+    /// ever paced slower than ~25 s, which would be broken for other reasons.
+    ///
+    /// The update is done inside `interrupt::free` so that a future ISR calling this
+    /// cannot interleave between the load and the store and lose a wrap.
     fn now_ticks(&self) -> u64 {
-        // DWT cycle counter: enabled in `main` before the loop. Free, monotonic, wraps
-        // at 2^32 core cycles (~25 s at 168 MHz) — the control core only ever takes
-        // differences over intervals far shorter than that, so the low 32 bits suffice.
-        // A 64-bit tick would need a wrap-extending overflow counter; add one if any
-        // interval can exceed the wrap period.
-        u64::from(cortex_m::peripheral::DWT::cycle_count())
+        cortex_m::interrupt::free(|_| {
+            let raw = cortex_m::peripheral::DWT::cycle_count();
+            let last = TICK_LAST.load(Ordering::Relaxed);
+            let mut high = TICK_HIGH.load(Ordering::Relaxed);
+            if raw < last {
+                high = high.wrapping_add(1);
+                TICK_HIGH.store(high, Ordering::Relaxed);
+            }
+            TICK_LAST.store(raw, Ordering::Relaxed);
+            (u64::from(high) << 32) | u64::from(raw)
+        })
     }
 
     fn read_host(&mut self, buf: &mut [u8]) -> usize {
@@ -160,11 +215,21 @@ impl Hardware for Board {
         None
     }
 
+    /// Read one axis's limit switch.
+    ///
+    /// # ⚠ Safety-relevant — polarity here decides whether the axis stops or digs in
+    ///
+    /// This used to hard-code "HIGH means triggered", which is **backwards** for this
+    /// machine: the disassembled legacy firmware reads its limit and home inputs
+    /// active-LOW at the pin (`docs/FIRMWARE-FINDINGS.md`, Finding 5). With the inverted
+    /// sense the firmware reads *clear* at exactly the moment the axis reaches its end
+    /// stop and keeps driving into it. The polarity is now
+    /// [`axis_pins::LIMIT_ACTIVE_LOW`], defaulting to the legacy behaviour, and must be
+    /// confirmed at the MCU pin — an optocoupler in the path inverts it again.
     fn read_limit(&self, axis: Axis) -> LimitState {
         let (port, pin) = axis_pins::LIMIT[axis_index(axis)];
-        // SAFETY: raw IDR read, no side effects. Adjust the active level to your switches
-        // (here: a HIGH reads as triggered).
-        let triggered = read_pin(port, pin);
+        let level = read_pin(port, pin);
+        let triggered = if axis_pins::LIMIT_ACTIVE_LOW { !level } else { level };
         if triggered {
             LimitState::Triggered
         } else {
@@ -192,11 +257,16 @@ impl Hardware for Board {
         //   * The internal pull-up (~40 kΩ) works on the bench; prefer an external
         //     4.7–10 kΩ to 3.3 V for noise immunity next to the servo drives.
         //
-        // PIN NOT ASSIGNED YET — fill in from the schematic worksheet, then read it the
-        // same way `read_limit` reads its inputs.
+        // PIN NOT ASSIGNED YET — fill in from the schematic worksheet. The pull-up is
+        // configured in `init` from the same polarity constant used here, so the two
+        // cannot drift apart.
         let (port, pin) = axis_pins::VACUUM_SWITCH;
-        // Active-low at the pin: 0 = vacuum present.
-        !read_pin(port, pin)
+        let level = read_pin(port, pin);
+        if axis_pins::VACUUM_ACTIVE_LOW {
+            !level
+        } else {
+            level
+        }
     }
 
     fn set_valve(&mut self, valve: Valve, energised: bool) {
@@ -205,31 +275,60 @@ impl Hardware for Board {
             Valve::PurgeBlow => 1,
         };
         let (port, pin) = VALVE_PINS[i];
-        write_pin(port, pin, energised);
+        // ⚠ Opto-isolated relay boards are usually *sinking*: a LOW energises the relay.
+        // Getting this backwards energises both valves the moment the pins are
+        // configured. `init` uses the same constant for the rest level.
+        write_pin(port, pin, energised == VALVE_ACTIVE_HIGH_ENERGISES);
     }
 
+    /// # ⚠ Safety-relevant — this is the firmware's entire automatic stop
+    ///
+    /// The machine's E-stop is the only stop that survives this MCU failing, and it needs
+    /// a person (`docs/SAFETY-RESIDUALS.md`). Note also what the E-stop does *not* do,
+    /// and why the valves are handled here: cutting drive power does not vent a valve, so
+    /// a stop that left vacuum or purge energised would leave a part held or air blowing.
     fn disable_drives(&mut self) {
-        // The same raw path the panic handler uses. Also de-energise the valves so a
-        // stop does not leave vacuum or purge on.
+        // The same raw path the panic handler uses.
         disable_drives_hard();
         for (port, pin) in VALVE_PINS {
-            write_pin(port, pin, false);
+            write_pin(port, pin, !VALVE_ACTIVE_HIGH_ENERGISES);
         }
         // STEP GENERATION HALT: on the real board, also stop the step timers here so no
-        // further pulses are emitted regardless of `targets`.
+        // further pulses are emitted regardless of `targets`. Nothing emits pulses today,
+        // so there is nothing to halt — this comment becomes a defect the moment the step
+        // ISR exists.
     }
 }
 
-/// Configure USART2 for the host link. **Stub — fill in AF pin setup and the exact BRR
-/// for your clock.** With HSI at 16 MHz, BRR = 16_000_000 / 115200 ≈ 139 (0x8B).
+/// Configure USART2 for the host link.
+///
+/// # ⚠ This is very likely the wrong peripheral entirely
+///
+/// The disassembled legacy firmware shows the PC link is **UDP over Ethernet** (board
+/// `192.168.1.116`), not a UART (`docs/FIRMWARE-FINDINGS.md`). This USART path is kept
+/// only so the serial-modelled link layer builds; on the real board it will receive
+/// nothing, the watchdog will trip on host silence, and the firmware will sit in
+/// `LocalStop` with the drives disabled. That is the correct failure, but it means a
+/// flash of this firmware **cannot talk to the host and cannot move the machine** — see
+/// `docs/CAPTURE-GUIDE.md` for what has to be captured before the Ethernet path exists.
+///
+/// The AF pin setup — previously a comment saying it "must be set up here first", with no
+/// code — is now actually done, so this function no longer silently configures a UART
+/// whose pins are still plain inputs.
+///
+/// BRR is computed for the post-reset 16 MHz HSI with OVER8=0: `16_000_000 / 115200 ≈
+/// 139`. ⚠ Re-derive it if you configure the PLL; USART2 is on APB1, whose clock is
+/// PCLK1, not the core clock.
 ///
 /// # Safety
 /// Raw USART/GPIO configuration; clocks must be enabled first.
 unsafe fn configure_host_uart() {
+    configure_alternate(host_uart_pins::TX.0, host_uart_pins::TX.1, host_uart_pins::AF);
+    configure_alternate(host_uart_pins::RX.0, host_uart_pins::RX.1, host_uart_pins::AF);
+
     let uart = &*pac::USART2::ptr();
-    // PA2 (TX) / PA3 (RX) as AF7 must be set up in GPIOA AFRL/MODER here first.
-    // Baud from 16 MHz HSI: mantissa/fraction packed in BRR.
-    uart.brr().write(|w| w.bits(139));
+    const PCLK1_AT_RESET_HZ: u32 = 16_000_000;
+    let brr = PCLK1_AT_RESET_HZ / crate::board_config::HOST_UART_BAUD;
+    uart.brr().write(|w| w.bits(brr));
     uart.cr1().modify(|_, w| w.ue().set_bit().te().set_bit().re().set_bit());
-    let _ = crate::board_config::HOST_UART_BAUD;
 }

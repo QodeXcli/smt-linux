@@ -148,6 +148,26 @@ mod tests {
     }
 
     #[test]
+    fn a_backwards_tick_disarms_the_watchdog_which_is_why_now_ticks_must_not_wrap() {
+        // ⚠ This test pins a HAL requirement, not desired watchdog behaviour. The
+        // watchdog cannot defend itself against a clock that runs backwards: with
+        // `saturating_sub`, a `now` below the last feed reports zero silence forever.
+        //
+        // This is exactly what a 32-bit hardware counter returned zero-extended does at
+        // every wrap, so `Hardware::now_ticks` is specified to extend such a counter to a
+        // true 64 bits. If this test ever starts failing, someone has "fixed" the
+        // watchdog to paper over a broken clock — fix the clock instead.
+        let mut wd = Watchdog::new(1000);
+        wd.feed(4_000_000_000);
+        assert_eq!(wd.silent_for(12), 0, "a backwards tick reads as no silence at all");
+        assert_eq!(
+            wd.poll(12),
+            WatchdogState::Alive,
+            "the watchdog cannot trip on a clock that went backwards"
+        );
+    }
+
+    #[test]
     fn resuming_frames_does_not_clear_a_trip_by_itself() {
         // Axiom A3 on the MCU: a healthy link is not permission to move again.
         let mut wd = Watchdog::new(1000);

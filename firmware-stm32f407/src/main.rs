@@ -1,14 +1,27 @@
 //! Bare-metal entry point for the STM32F407ZET6.
 //!
-//! # ⚠ Not yet compiled or flashed
+//! # ⚠ Builds for the target; never flashed. Read this before you flash it.
 //!
-//! This shell is written against RM0090 / stm32f4xx-hal but has never been built on the
-//! target or run on hardware — the host workspace has no embedded toolchain, so it is
-//! excluded from it. Build it from this directory (`cargo build --release`) on a machine
-//! with the `thumbv7em-none-eabihf` target and flash with `cargo run` (probe-rs). Fill in
-//! [`board_config`] from your schematic first, and bring the machine up with the drives
-//! mechanically disconnected until the drive-enable and limit wiring is verified — there
-//! is no hardware E-stop.
+//! Written against RM0090 / stm32f4xx-hal. It **compiles clean** for
+//! `thumbv7em-none-eabihf` (this crate is excluded from the host workspace, so build it
+//! from this directory: `cargo build --release`, flash with `cargo run` via probe-rs).
+//! Compiling is not working. What this firmware does on the real board today:
+//!
+//! * **It cannot move the machine.** `Board::command_axis_targets` records a target and
+//!   emits no step pulses; there is no step ISR yet.
+//! * **It cannot talk to the host.** The link here is USART2, and the legacy machine's
+//!   PC link is UDP over Ethernet (`docs/FIRMWARE-FINDINGS.md`).
+//! * So it will boot, see no host frame, trip the watchdog after
+//!   [`axis_config::WATCHDOG_DEADLINE_TICKS`], and hold the drives disabled. That is the
+//!   intended failure and it is safe — but it means flashing gains no function yet.
+//!
+//! Two things must happen before flashing, neither of them software:
+//!
+//! 1. **Read out and verify a restore of the existing firmware.** The vendor controller
+//!    is the only working one; flashing over it without a proven restore path is
+//!    irreversible (`docs/commissioning-gates.md`, gate 3).
+//! 2. **Fill in [`board_config`] from the schematic**, then verify the drive-enable and
+//!    limit wiring with a meter, drives mechanically disconnected.
 //!
 //! The loop is intentionally trivial: all behaviour lives in the host-tested
 //! `smt-firmware` control core, and this file only wires it to silicon.
@@ -69,10 +82,10 @@ fn main() -> ! {
 /// # ⚠ Safety-relevant — a panic must not leave the drives live
 ///
 /// Before halting, cut motor power through the raw register path (no owned peripherals
-/// needed, works from here). This is the firmware's last act, and on a machine with no
-/// hardware E-stop it is the difference between a stopped gantry and a runaway one after
-/// a firmware fault. It cannot help if the core itself has locked up — only a hardware
-/// E-stop can — which is exactly why that remains the standing recommendation.
+/// needed, works from here). This is the firmware's last act, and it is the difference
+/// between a stopped gantry and a runaway one after a firmware fault. It cannot help if
+/// the core itself has locked up; only the machine's hardware E-stop can, and only once
+/// someone presses it (`docs/SAFETY-RESIDUALS.md`).
 #[panic_handler]
 fn panic(_info: &PanicInfo) -> ! {
     safety::disable_drives_hard();

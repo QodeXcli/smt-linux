@@ -79,6 +79,18 @@ pub fn encode_jog(axis: Axis, mm: f64) -> Vec<u8> {
     format!("00{units}{}", axis.letter()).into_bytes()
 }
 
+/// Encode a combined X/Y move: `20` + Xunits + `x` + Yunits + `y`, one ASCII datagram
+/// (units = 0.01 mm). Ground truth: capture `20-36x158y` (`encode_move_xy(-36, 158)`).
+///
+/// The *format* is confirmed (capture + the static grammar in `docs/udp-protocol.md`
+/// §10). Whether the two values are **absolute** machine coordinates or a **relative**
+/// offset is not yet confirmed — the captured example was a small offset, and a capture
+/// at a known absolute position is needed to settle it. The bytes are correct either way.
+#[must_use]
+pub fn encode_move_xy(x_units: i64, y_units: i64) -> Vec<u8> {
+    format!("20{x_units}x{y_units}y").into_bytes()
+}
+
 /// Live X/Y position parsed from a `:6666` telemetry datagram, in millimetres.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub struct Telemetry {
@@ -343,6 +355,13 @@ mod tests {
     fn rail_move_matches_capture() {
         assert_eq!(encode_rail(12800), b"1012800B");
         assert_eq!(encode_rail(-12800), b"10-12800B");
+    }
+
+    // Ground truth: capture `20-36x158y` + static grammar §10.
+    #[test]
+    fn move_xy_matches_capture() {
+        assert_eq!(encode_move_xy(-36, 158), b"20-36x158y");
+        assert_eq!(encode_move_xy(1000, 2000), b"201000x2000y");
     }
 
     #[test]

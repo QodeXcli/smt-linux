@@ -34,14 +34,19 @@ pub mod drive_enable {
     pub const ACTIVE_HIGH_ENABLES: bool = true;
 }
 
-/// Vacuum-pressure ADC: which ADC channel the sensor is on. **Placeholder.**
-pub const VACUUM_ADC_CHANNEL: u8 = 0;
-
 /// Per-axis wiring, indexed as `smt_firmware::hal::axis_index` (X, Y, Z, R).
 /// **All placeholders — set from schematic.** Ports are 'A'..'I'.
 pub mod axis_pins {
     /// Limit-switch input pins per axis: (port, pin).
     pub const LIMIT: [(char, u8); 4] = [('C', 0), ('C', 1), ('C', 2), ('C', 3)];
+
+    /// The shared vacuum switch input: (port, pin). **Placeholder — set from schematic.**
+    ///
+    /// Sensor: **SMC ZSE30A-01-N-L**, NPN open-collector. The line reads LOW when vacuum
+    /// is present, so `board.rs` inverts it. Needs a pull-up **to 3.3 V — never to the
+    /// sensor's 24 V rail**, which would destroy the pin. See `Board::read_vacuum_switch`
+    /// for the full wiring note.
+    pub const VACUUM_SWITCH: (char, u8) = ('C', 4);
 }
 
 /// Valve relay outputs: (port, pin) for [vacuum-pick, purge-blow]. **Placeholders.**

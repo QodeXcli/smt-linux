@@ -96,7 +96,26 @@ count.
 This is not legal cover and it does not make the machine compliant with any standard.
 It ensures the fact is not lost.
 
-## Residual: vacuum seating may not be verifiable per head (added 2026-09-06)
+## Residual: vacuum seating is not verifiable per head (updated 2026-09-07 — sensor fitted)
+
+> **Update.** An **SMC ZSE30A-01-N-L** digital vacuum switch has been purchased and is
+> modelled in `pneumatic::VacuumSwitch`. The machine therefore now *has* pneumatic pick
+> verification, which the legacy controller never had at all. **That closes the "no
+> sensing" half of this residual and leaves the harder half open:** it is one switch on a
+> shared manifold, so it still cannot attribute vacuum to a particular nozzle.
+>
+> The limitation is now enforced by the type system rather than by a comment:
+> `SwitchVerdict::SeatedConfirmed` is reachable only at `PickBreadth::SingleHead`, and a
+> test exhaustively pins that no phase or reading can produce a per-part verdict at
+> multi-head breadth. Total vacuum loss remains reportable at any breadth, because a
+> gross fault cannot be masked by pump capacity.
+>
+> What remains true, and is the reason this residual is not closed: **on a multi-head
+> pick the switch may not deassert at all while a pad goes empty.** Single-head picking
+> is still the only mode with sound per-part verification; the bottom camera remains the
+> only per-part truth for multi-head.
+
+### Original entry (2026-09-06)
 
 Machine inspection confirmed **up to twelve heads** (eight populated), each with its own
 vacuum and blow solenoid. But the vacuum *sensing* side has not been shown to be per-head:

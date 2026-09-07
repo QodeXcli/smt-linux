@@ -95,7 +95,7 @@ that axis; a fake position would silently defeat it.
 | Limit R |    |      |              |       |
 | Vacuum valve |  |  |              | sub-ID 0x01 |
 | Purge valve  |  |  |              | sub-ID 0x02 |
-| Vacuum ADC   |  |  | ADC ch: ____ | legacy seated/trip = 156/150 |
+| Vacuum switch |  |  | active-LOW at pin | **SMC ZSE30A-01-N-L**, NPN open-collector. Pull up to **3.3 V only** — its 24 V rail would destroy the pin. Setpoint/hysteresis are set on the sensor, not in software; legacy 156/150 no longer apply. |
 | ⚠ Drive ENABLE / kill line | | | | see below |
 
 ## 6. ⚠ Safety — the parts that matter most

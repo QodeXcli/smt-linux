@@ -54,24 +54,37 @@ keep the originals hashed alongside the parameter files.
 
 **Do not edit anything on that machine.** Copy only.
 
-### ⚠ Still missing — copy these *before* the machine is decommissioned
+### Preservation status — corrected 2026-09-07
 
-The six files above are migrated and fixture-backed. The following are **not**, and
-several cannot be reconstructed once the machine is gone:
+An earlier revision of this guide warned that nine calibration artefacts were "not
+copied". **That was wrong**, and the correction matters because it was sending people to
+re-derive things that already exist. The whole SMT install folder was archived to branch
+`udp-protocol-decode` under `legacy/workspace_smt/`, and every one of them is present:
 
 | Artifact | Status | Why it matters |
 |---|---|---|
-| `Mark.tup`, `xz.tup` | **not copied** | The Halcon calibration tuples. The migration's own gap record states these **are the authoritative distortion model**, and that `xjsj.txt`'s loose coefficients are a redundant copy whose polynomial form is unstated. Lose them and the camera calibration must be redone from scratch. |
-| `mark.shm`, `lingdianmark.shm`, `mbd.shm`, `fbd.shm` | **not copied** | Trained Halcon shape models named by `smt_vision::matcher`. Retraining needs the original reference images, which may no longer exist anywhere. |
-| `tpsj.txt`, `slpsj.txt`, `dqzb.txt` | **not copied, no parser** | Named once each in the legacy report and never migrated. Contents unknown — they may hold tray, feeder-strip or board-origin data that nothing else carries. |
-| `capture.pcapng` | **not captured** | The one genuinely irreversible item — see Part B. |
+| `Mark.tup`, `xz.tup`, `xz0.tup` | ✅ **preserved** | The Halcon calibration tuples — the migration's gap record names these as **the authoritative distortion model**, `xjsj.txt`'s coefficients being a redundant copy of unstated polynomial form. |
+| `mark.shm`, `lingdianmark.shm`, `mbd.shm`, `fbd.shm`, and the `fdmb*.shm` feeder models | ✅ **preserved** | Trained Halcon shape models named by `smt_vision::matcher`; retraining would need reference images that may no longer exist. |
+| `tpsj.txt`, `slpsj.txt`, `dqzb.txt`, `xzbsj.txt`, `dqh.txt`, `buliaoqu.txt` | ✅ **preserved, still no parser** | Never migrated; contents unknown. Preserved is not the same as understood. |
+| `Template.hex` | ✅ **preserved** | The controller image, already disassembled. |
+| **The Desktop production job** (`…\Desktop\<job>\…`) | ❌ **NOT preserved** | The SMB share exposes only the install folder, so the operator's Desktop is out of reach from the network. This genuinely needs a disk image or a manual copy during the field session. |
+| `capture.pcapng` | ❌ **not captured** | The one genuinely irreversible item — see Part B. |
 
-Anything else the application opens at runtime counts too. If in doubt, **image the whole
-install directory** rather than picking files one by one; disk is cheaper than a
-re-calibration.
+> **Still do not wipe the controller PC** until the two ❌ rows are dealt with. The
+> install folder is safe; the Desktop job and the capture are not.
 
-> **Do not wipe or repurpose the controller PC until every row above is copied and
-> hashed.** The parameter files are safe; these are not.
+### ⚠ Do not merge the archive branch into `main` unchecked
+
+`udp-protocol-decode` archives the install folder verbatim, so it carries material that
+`main` deliberately excludes:
+
+- `legacy/workspace_smt/dsznkj.bf` — contains the software **licence fingerprint**.
+- `legacy/workspace_smt/Uninstall.ini` — contains the Windows **account name and path**.
+- its `docs/legacy-system-report.md` is the **un-redacted** original; `main`'s copy has
+  the account details removed, so a merge would *re-introduce* them.
+
+Treat that branch as a **private archive**, and bring across only the analysis work
+(`tools/`, `docs/udp-protocol.md`) rather than merging it wholesale.
 
 ## Part B — the network capture
 

@@ -7,7 +7,29 @@ treat it as authoritative context, not a suggestion to re-derive from scratch.
 
 A software rewrite for an EXISTING, currently-working SMT pick-and-place machine.
 This is not a greenfield robot — it's a real machine with real tuned calibration
-data that must be preserved. The two source documents below are both in this repo
+data that must be preserved.
+
+### Why we are rewriting at all (owner, 2026-09-07)
+
+**The vendor's original software was full of bugs and genuinely unusable.** The point of
+this project is not to reimplement it — it is to reach the **maximum speed and precision
+the mechanics can deliver**, on a high-level architecture that makes correctness provable
+rather than hoped for.
+
+This has a standing consequence for every decision: **"the legacy machine did X" is
+evidence about the hardware, never a target to match.** Where the legacy behaviour is a
+limitation rather than a constraint, replace it. Two live examples:
+
+- The legacy firmware generates step pulses by *software toggle inside timer ISRs*,
+  rewriting `ARR` on every interrupt (`docs/FIRMWARE-FINDINGS.md`). That is a plausible
+  source of the imprecision being complained about, and the coordinated Bresenham
+  master-ticker in `smt_firmware::stepgen` already improves on it.
+- The link is Ethernet/UDP, not the RS-232 the report claimed, so the "115200 baud caps
+  the loop rate" premise in *Adaptations* below is **void**. The achievable host↔MCU rate
+  must be measured, and it is likely far higher than the legacy software used.
+
+Preserving the tuned calibration data is still mandatory. Preserving the vendor's
+*design* is not. The two source documents below are both in this repo
 under `docs/`:
 
 - `docs/ARCH-SMT-3.1.md` — the original architecture baseline. It assumes EtherCAT +

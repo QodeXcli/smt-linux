@@ -15,9 +15,10 @@
 //!
 //! # ⚠ Safety-relevant — `disable_drives` is the whole safety story on the MCU
 //!
-//! There is no hardware E-stop on this machine (see `smt_contract::safety_state`), so
-//! [`Hardware::disable_drives`] is the firmware's only means of stopping, and it is
-//! still software on the same chip that might be the thing that failed. The on-target
+//! [`Hardware::disable_drives`] is the firmware's only *automatic* means of stopping (the
+//! fitted E-stop is the other one, and it needs a person — see
+//! `smt_contract::safety_state`), and it is still software on the same chip that might be
+//! the thing that failed. The on-target
 //! impl must make it as close to hardware as the board allows — de-assert the drive
 //! enable line and halt the step timers directly, not merely stop feeding setpoints.
 

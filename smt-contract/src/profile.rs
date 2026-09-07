@@ -254,8 +254,9 @@ pub enum ProfileDefect {
 /// # ⚠ Safety-relevant path
 /// A frozen profile is what the arm guard checks against. Freezing a profile built on
 /// unvalidated numbers would mean the machine runs production against parameters
-/// nobody verified — and on a machine with no hardware E-stop, a wrong soft limit is
-/// the only thing standing between the gantry and its end stop.
+/// nobody verified — and a wrong soft limit is the only thing standing between the
+/// gantry and its end stop, since nothing automatic intervenes and the E-stop only helps
+/// if someone is watching.
 pub fn freeze(inputs: ProfileInputs) -> Result<FrozenMachineProfile, ProfileDefect> {
     let ProfileInputs {
         identity,

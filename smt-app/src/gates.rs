@@ -33,9 +33,9 @@ pub struct GateInputs {
 /// The safety residuals **active** on the machine as built, taken from the contract's
 /// own snapshot rather than a constant.
 ///
-/// This matters: `SafetyResidual::AS_BUILT` lists the four wiring facts, but the
+/// This matters: `SafetyResidual::AS_BUILT` lists the three wiring facts, but the
 /// snapshot adds `UnverifiedRotationFeedback` while the R-axis feedback question is
-/// open — so five are active today. An acknowledgement that covers only the constant is
+/// open — so four are active today. An acknowledgement that covers only the constant is
 /// rejected by the supervisor, and this app must judge acknowledgements by the same set
 /// the supervisor does, or its own gate would pass what the supervisor refuses. The
 /// cycle stamp does not influence which residuals are active.
@@ -169,11 +169,11 @@ mod tests {
         let ack = ResidualAcknowledgement {
             operator_id: "op".into(),
             at: WallClock::from_unix_millis(0),
-            acknowledged: vec![SafetyResidual::NoHardwareEstop],
+            acknowledged: vec![SafetyResidual::NoGuardInterlock],
         };
         let gates = evaluate(&GateInputs { acknowledgement: Some(ack), ..Default::default() });
         let g = gates.iter().find(|g| g.gate == "residuals_acknowledged").unwrap();
-        assert!(!g.passed, "one of four residuals is not an acknowledgement");
+        assert!(!g.passed, "one of several residuals is not an acknowledgement");
     }
 
     #[test]
@@ -204,13 +204,13 @@ mod tests {
     }
 
     #[test]
-    fn residual_lines_lead_with_the_missing_estop() {
+    fn residual_lines_cover_every_active_residual() {
         let lines = residual_lines();
         assert_eq!(lines.len(), active_residuals().len());
         assert!(
             lines.len() > SafetyResidual::AS_BUILT.len(),
             "the active set exceeds the constant"
         );
-        assert!(lines[0].contains("No hardware E-stop"));
+        assert!(lines.iter().any(|l| l.contains("Single-channel safety wiring")));
     }
 }

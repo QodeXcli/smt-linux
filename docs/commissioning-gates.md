@@ -5,7 +5,7 @@ software, and none may be "worked around" in firmware. Each is a go/no-go gate,
 listed in the order it binds. They sit in front of the phase plan in
 `ARCH-SMT-3.1.md`; a phase does not start until its gate is green.
 
-> Context already established: no hardware E-stop, no vacuum sensing, active-low
+> Context already established: E-stop installed and readable (2026-09-07), active-low
 > field inputs, position tracked by counting emitted pulses (no encoder feedback) —
 > see `firmware-findings.md` and the SAFETY notes in `measurement-protocol.md`.
 
@@ -13,8 +13,8 @@ listed in the order it binds. They sit in front of the phase plan in
 
 ## Gate 1 — Hardware E-stop, before the first commanded motion (NOT before flashing)
 
-**Severity: highest.** Three 400 W servos and, today, no stop that is independent of
-the firmware. The first thing that must exist is not a code path — it is a wire.
+**Severity: highest.** Three 400 W servos. The first thing that must exist is not a
+code path — it is a wire. It now exists; what is left is proving it.
 
 **Requirement.** A normally-closed (NC) mushroom E-stop in **series with the
 contactor that feeds the servo-drive power**, so pressing it removes drive power
@@ -26,8 +26,9 @@ must not move under the new stack until this is installed. Flashing (Phase 4) do
 not require it; *moving* does.
 
 **Status: INSTALLED (per operator, 2026-09-07).** An NC mushroom E-stop is wired in
-series with the drive-power contactor. The wire — the part software cannot provide —
-now exists.
+series with the drive-power contactor, and the controller stays locked out until the
+button is released — so the state reaches the controller as an input as well. The wire
+— the part software cannot provide — now exists.
 
 **Acceptance — one remaining one-time test.** With drives enabled and an axis
 jogging, press E-stop: the axis must stop **with the MCU held in reset** (proves the

@@ -448,9 +448,9 @@ impl RuntimeContract {
 ///
 /// # ⚠ Safety-relevant path
 /// An unacknowledged safety residual makes the contract invalid. On this machine the
-/// standing residual is the absent hardware E-stop, so in practice production cannot
-/// start until someone has been shown, and accepted, that the only stop available is
-/// a software one.
+/// standing residual is the unreadable E-stop, so in practice production cannot start
+/// until someone has been shown, and accepted, that the only stop this software knows
+/// about is its own.
 #[must_use]
 pub fn evaluate(proofs: &ProofBundle, limits: &RuntimeContractLimits) -> RuntimeContractState {
     use InvalidReason as Bad;
@@ -509,8 +509,8 @@ pub fn evaluate(proofs: &ProofBundle, limits: &RuntimeContractLimits) -> Runtime
     if let Some(axis) = motion.workspace_violation() {
         return S::Invalid(Bad::WorkspaceViolation(axis));
     }
-    // ⚠ No hardware E-stop exists on this machine. The least this software can do is
-    // refuse to run until a named person has been shown that.
+    // ⚠ Software cannot read this machine's E-stop. The least it can do is refuse to
+    // run until a named person has been shown that.
     if !safety.unacknowledged().is_empty() {
         return S::Invalid(Bad::SafetyRefusal);
     }

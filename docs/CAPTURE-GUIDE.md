@@ -207,7 +207,8 @@ truth only the operator has.
 
 The machine will be moving under its own legacy software throughout. That software is
 unchanged and is the one that has been running the line, so this is no more dangerous
-than a normal production day — but note that **there is no hardware E-stop on this
-machine** (see [SAFETY-RESIDUALS.md](SAFETY-RESIDUALS.md)). Stay clear of the gantry, and
+than a normal production day. The E-stop is fitted and working (see
+[SAFETY-RESIDUALS.md](SAFETY-RESIDUALS.md)), but it needs you to press it: stay clear of
+the gantry, keep it in reach, and
 do not attempt to inject datagrams into the link while the legacy software is driving
 it. A mirror port or passive tap cannot transmit; that is another reason to prefer one.

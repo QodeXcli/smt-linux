@@ -4,11 +4,14 @@ A software rewrite for an existing, working SMT pick-and-place machine: STM32F40
 controller, proprietary binary protocol over RS-232, four axes (X/Y/Z/R), pneumatic
 pick, Hikvision + Halcon vision. Rust throughout, firmware and host.
 
-> ## ⚠ This machine has no hardware E-stop
+> ## ⚠ The E-stop works. Nothing else stops this machine by itself.
 >
-> Every stop this software can produce is software-mediated and does not happen if the
-> host, the link, or the firmware has failed. See **[docs/SAFETY-RESIDUALS.md](docs/SAFETY-RESIDUALS.md)**
-> before touching any code path that commands motion.
+> A hardware E-stop is fitted (confirmed 2026-09-07): it cuts motor power and the
+> controller stays locked out until it is released. It is single-channel, unmonitored,
+> and it needs a person. Every *automatic* stop this software produces is
+> software-mediated and does not happen if the host, the link, or the firmware has
+> failed. See **[docs/SAFETY-RESIDUALS.md](docs/SAFETY-RESIDUALS.md)** before touching
+> any code path that commands motion.
 
 ## Where to start
 

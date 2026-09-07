@@ -41,14 +41,14 @@
 //! Windows path and any 32-hex fingerprint token *before the value is stored*, exactly
 //! as [`smt_migration::machine`] does, so neither can be committed by accident.
 //!
-//! ## ⚠ Safety — no hardware E-stop
+//! ## ⚠ Safety — a working E-stop is not a safety domain
 //!
 //! A [`JobPlan`] is inert data, but every pick sequence it feeds
-//! ([`fetch::PickSequence`]) is ultimately executed by motion that runs under
-//! `SafetyState::SoftwareOnly`: this machine has **no dual-channel hardware E-stop that
-//! cuts motor power independently of firmware** (`CLAUDE.md`, "Non-negotiable"). A
-//! plan is never a substitute for that missing interlock; nothing here may be read as
-//! asserting the machine can be stopped in hardware.
+//! ([`fetch::PickSequence`]) is ultimately executed by motion on a real gantry. The
+//! machine's E-stop cuts motor power and needs a person to press it; what it is not is
+//! **redundant, monitored, or guarded** (`smt_contract::safety_state`,
+//! `docs/SAFETY-RESIDUALS.md`). A plan is never a substitute for the interlocks that are
+//! still missing; nothing here may be read as asserting the machine stops itself.
 
 // Test code indexes the real sample fixtures directly; an out-of-bounds index there is
 // a failing test, which is the intent. Library indexing is annotated at each site.

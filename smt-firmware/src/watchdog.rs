@@ -2,18 +2,20 @@
 //!
 //! # ⚠ This is the last line of defence, and it is still software
 //!
-//! There is no hardware E-stop on this machine (`smt_contract::safety_state`). If the
-//! host crashes, hangs, or the RS-232 cable is pulled, nothing on the host side will
-//! stop the gantry. The one thing that can is this watchdog: the firmware independently
+//! The machine's E-stop works and cuts motor power (`smt_contract::safety_state`), but it
+//! needs a person to press it. If the host crashes, hangs, or the cable is pulled,
+//! nothing on the host side will stop the gantry *by itself*. The one thing that can is
+//! this watchdog: the firmware independently
 //! tracks how long it has been since a valid host frame, and once that exceeds the
 //! deadline it calls [`crate::hal::Hardware::disable_drives`] on its own, without
 //! waiting to be told.
 //!
 //! But it is software, on the same MCU that might itself have hung, and it cannot save a
 //! situation where the MCU is the thing that failed. It narrows the danger; it does not
-//! remove it. A hardware E-stop that cuts drive power independently of this chip is still
-//! the recommended, still-uninstalled remedy — and this file exists to make the current,
-//! weaker guarantee explicit rather than to pretend the watchdog is equivalent.
+//! remove it. The fitted E-stop *does* cut drive power independently of this chip, which
+//! is why it remains the machine's real last line — but only while someone is watching.
+//! This file exists to make the automatic guarantee's weakness explicit rather than to
+//! pretend the watchdog is equivalent to the button.
 //!
 //! The host side has a matching timeout (`smt_link`), but the two are independent: the
 //! host's tells the *host* the link is dead; this one makes the *machine* stop. Neither

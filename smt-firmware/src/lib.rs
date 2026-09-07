@@ -15,13 +15,12 @@
 //!
 //! ## ⚠ Safety — the firmware is the last line, and it is still software
 //!
-//! There is no hardware E-stop on this machine (`smt_contract::safety_state`). The
-//! firmware's [`watchdog`] independently stops the machine when the host goes silent,
+//! The firmware's [`watchdog`] independently stops the machine when the host goes silent,
 //! and the control loop stops on any axis fault or trajectory underrun. But every one of
-//! those stops runs on this same MCU: if the MCU itself hangs, nothing here fires. A
-//! hardware E-stop that cuts drive power independent of this chip remains the
-//! recommended, still-uninstalled remedy, and every stop path in this crate is marked
-//! `⚠` to keep that visible.
+//! those stops runs on this same MCU: if the MCU itself hangs, nothing here fires. The
+//! only stop that survives that is the fitted E-stop, which cuts drive power independent
+//! of this chip (`smt_contract::safety_state`) — and which a person has to press. Every
+//! stop path in this crate is marked `⚠` to keep that asymmetry visible.
 //!
 //! ## The on-target shell (not in this crate)
 //!

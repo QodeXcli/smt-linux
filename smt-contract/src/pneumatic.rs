@@ -20,9 +20,10 @@
 //!
 //! The vacuum interlock is the only thing that detects a dropped component, and it is
 //! **entirely software-mediated**: sensor → MCU ADC → serial frame → host → decision →
-//! serial frame → MCU → valve. There is no hardware E-stop and no independent means of
-//! removing motor power (see [`crate::safety_state`]). A dropped IC therefore stops the
-//! machine only if the host, the link and the firmware are all healthy. Treat every
+//! serial frame → MCU → valve. The fitted E-stop removes motor power, but nothing here
+//! can trigger it and nothing here can read it (see [`crate::safety_state`]). A dropped
+//! IC therefore stops the machine only if the host, the link and the firmware are all
+//! healthy, or if a person presses the button. Treat every
 //! `InterlockVerdict::Trip` here as "please stop", never as "has stopped".
 //!
 //! There is also **no feedback on the valves themselves** — they are open-loop relay
@@ -366,8 +367,9 @@ impl VacuumInterlock {
     /// # ⚠ Safety-relevant path
     /// A [`InterlockVerdict::Trip`] must be handed to the fault engine, which applies
     /// [`crate::fault::FaultPolicy`]. This function does not and must not decide
-    /// severity (Axiom A2). Because there is no hardware E-stop, the resulting stop is
-    /// software-mediated and will not occur if the host, link or firmware has failed.
+    /// severity (Axiom A2). The resulting stop is software-mediated and will not occur if
+    /// the host, link or firmware has failed; the E-stop is the only stop that survives
+    /// that, and it cuts motor power rather than releasing a vacuum.
     #[must_use]
     pub fn evaluate(&self, phase: PickPhase, reading: &VacuumReading) -> InterlockVerdict {
         if !self.thresholds.is_plausible(reading) {
@@ -529,8 +531,8 @@ impl<const N: usize> PneumaticBank<N> {
     ///
     /// # ⚠ Safety-relevant path
     /// Energising a valve is a physical action with no hardware interlock behind it:
-    /// this machine has no hardware E-stop, so a stuck or mis-commanded valve is undone
-    /// only by software that is still working.
+    /// no valve is de-energised by the E-stop's power cut, so a stuck or mis-commanded
+    /// valve is undone only by software that is still working.
     ///
     /// # Errors
     /// [`PneumaticError::UnknownHead`] for a bad index, or
@@ -670,8 +672,8 @@ impl VacuumSwitch {
     /// # ⚠ Safety-relevant path
     /// A [`SwitchVerdict::Trip`] must be handed to the fault engine, which applies
     /// [`crate::fault::FaultPolicy`]; this function does not decide severity (Axiom A2).
-    /// Because there is no hardware E-stop, any resulting stop is software-mediated and
-    /// will not occur if the host, link or firmware has failed.
+    /// Any resulting stop is software-mediated and will not occur if the host, link or
+    /// firmware has failed.
     #[must_use]
     pub fn evaluate(
         &self,

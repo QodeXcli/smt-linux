@@ -10,9 +10,10 @@
 //! ## ⚠ Safety
 //!
 //! [`PlanDefect::LimitsNotAuthoritative`] is raised whenever the plan was built on
-//! [`MotionLimits::conservative_placeholder`]. Combined with the absence of a hardware
-//! E-stop (`SafetyState::SoftwareOnly`), a plan carrying that defect must not drive the
-//! real machine — it exists for simulation and review.
+//! [`MotionLimits::conservative_placeholder`]. Nothing automatic catches a plan built on
+//! guessed limits — the E-stop stops the motors, but only once a person has seen the
+//! gantry heading for its end stop. A plan carrying that defect must not drive the real
+//! machine; it exists for simulation and review.
 
 use smt_job::fetch::PickSequence;
 use smt_job::JobPlan;

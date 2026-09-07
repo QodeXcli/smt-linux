@@ -7,9 +7,10 @@
 //!
 //! # ⚠ Safety-relevant
 //!
-//! On this machine every stop command travels out through this transport — there is no
-//! hardware E-stop (see `smt_contract::safety_state`). A `write` that silently fails or
-//! blocks is therefore a stop that did not happen. Implementations must be non-blocking
+//! Every stop command this software issues travels out through this transport, and the
+//! only stop that does not is the E-stop, which needs a person (see
+//! `smt_contract::safety_state`). A `write` that silently fails or blocks is therefore a
+//! stop that did not happen. Implementations must be non-blocking
 //! and must report short writes honestly; the link treats a short write as a fault, not
 //! a retry-and-hope.
 //!

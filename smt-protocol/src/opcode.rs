@@ -79,8 +79,8 @@ impl CommandId {
     /// # ⚠ Safety-relevant
     /// Used to decide which decode ambiguities are merely noisy and which are dangerous.
     /// A misframed `CMD_GET_STATUS` yields a wrong reading; a misframed `CMD_MOVE_AXIS`
-    /// yields a wrong *movement*, and this machine has no hardware E-stop to stop it —
-    /// see `smt_contract::safety_state`. Anything that commands motion or actuates the
+    /// yields a wrong *movement*, and nothing automatic catches it — see
+    /// `smt_contract::safety_state`. Anything that commands motion or actuates the
     /// pneumatics counts, including unknown commands, which are treated as motion-
     /// capable precisely because nobody knows what they do.
     #[must_use]

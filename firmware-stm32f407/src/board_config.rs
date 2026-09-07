@@ -8,7 +8,7 @@
 //! are PF0-3/5-7, PB8, PC13/14, PE4, PG10, Active-LOW at the pin. Every constant here is
 //! still a placeholder marked with what it must become: the firmware fixes the pin
 //! *roles*, the schematic must confirm the *wiring*. A wrong pin here is a wrong wire in
-//! software — on a machine with no hardware E-stop, verify each against the board.
+//! software — on a machine whose only independent stop is a hand on the E-stop button, verify each against the board.
 
 /// **Retained only until the transport rework.** The disassembled firmware shows the
 /// host link is UDP over Ethernet (board `192.168.1.116`), not a UART; `USART1` exists in

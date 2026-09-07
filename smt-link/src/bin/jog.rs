@@ -10,7 +10,7 @@
 //! cargo run -p smt-link --bin jog -- 192.168.1.116 x 5 --send
 //! ```
 //!
-//! ⚠ `--send` MOVES a real gantry that has no independent hardware E-stop. Run it only
+//! ⚠ `--send` MOVES a real gantry that has no E-stop that software can see or trigger. Run it only
 //! from a host that can reach the controller's `192.168.1.x` segment, with the operator
 //! clear of the envelope and the mains switch in reach.
 use smt_link::udp::{encode_jog, parse_telemetry, Axis, UdpLink};

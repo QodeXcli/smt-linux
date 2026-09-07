@@ -80,8 +80,9 @@ The current type would either forbid legal states or fail to forbid illegal ones
 
 If Y1 and Y2 are two independently commanded axes, then commanding them to **different**
 targets twists the gantry. This must become a hard invariant in firmware: Y1 and Y2 step
-targets are equal, save for a calibrated squaring offset. Note this machine still has
-**no hardware E-stop**, so nothing external will interrupt a racking command.
+targets are equal, save for a calibrated squaring offset. Note that **nothing detects
+racking**: the E-stop cuts the motors when a person presses it, but no sensor and no
+software will notice the gantry twisting.
 
 **Blocking question:** is Y2 slaved to Y1 **inside the servo drive** (electronic gearing),
 or must the controller emit two synchronised pulse trains? This decides whether the

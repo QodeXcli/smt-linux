@@ -12,9 +12,9 @@
 //! If the buffer empties — the host fell behind, or the link died — the firmware must
 //! **hold position**, never extrapolate past the last checkpoint. Extrapolating guesses
 //! where the host wanted the gantry to go and is exactly how a stalled link turns into a
-//! runaway on a machine with no hardware E-stop. [`Trajectory::setpoint`] reports an
-//! [`Interp::Underrun`] the moment `now` passes the last checkpoint, and the control
-//! loop treats that as a fault.
+//! runaway that nothing stops automatically — the E-stop works, but it needs a person to
+//! reach it. [`Trajectory::setpoint`] reports an [`Interp::Underrun`] the moment `now`
+//! passes the last checkpoint, and the control loop treats that as a fault.
 
 use crate::hal::AXES;
 

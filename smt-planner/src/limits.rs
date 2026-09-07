@@ -110,7 +110,7 @@ impl MotionLimits {
     /// production run; [`MotionLimits::is_authoritative`] returns `false`. They are
     /// chosen conservative (slow) so that if they *were* ever mistakenly used, motion
     /// would be sluggish rather than violent — the safe direction to be wrong in, given
-    /// there is no hardware E-stop.
+    /// that the only stop not mediated by software needs a person to press it.
     #[must_use]
     pub fn conservative_placeholder() -> Self {
         // Unwraps are on compile-time-constant positive values.

@@ -143,9 +143,9 @@ three distances are captured.
 
 ## SAFETY
 
-Unchanged from `firmware-findings.md`: no hardware E-stop, no vacuum sensing in the
-signal path. During the §1 packet capture the machine moves under software control
-with no independent stop — keep the mains switch in reach and stay out of the gantry
+Unchanged from `firmware-findings.md`: no vacuum sensing in the signal path. During the
+§1 packet capture the machine moves under software control; the E-stop is the only stop
+that does not depend on that software — keep it in reach and stay out of the gantry
 envelope while jogging.
 
 ---

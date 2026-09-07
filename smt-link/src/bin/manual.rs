@@ -9,7 +9,7 @@
 //! At the `smt>` prompt: `x 5`, `y -10`, `z 1.5` (jog mm), `rail 12800` (rail units),
 //! `pos` (live position), `quit`. Z is inferred (unconfirmed) — see udp-protocol.md §9.6.
 //!
-//! ⚠ `--send` MOVES a real gantry with no independent hardware E-stop. Run it only from
+//! ⚠ `--send` MOVES a real gantry with no E-stop that software can see or trigger. Run it only from
 //! a host on the controller's `192.168.1.x` segment, operator clear, mains in reach.
 use smt_link::udp::{encode_jog, encode_rail, parse_command, parse_telemetry, Command, UdpLink};
 use std::io::{self, Write};

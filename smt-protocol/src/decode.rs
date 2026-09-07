@@ -23,7 +23,7 @@
 //!   reading a first capture. Every frame it emits carries
 //!   [`FrameConfidence::TrailerScanned`], and **that value must never be treated as
 //!   authoritative for a motion command**: a wrongly-split frame validates by chance
-//!   roughly once in 256, and this machine has no hardware E-stop to catch the result.
+//!   roughly once in 256, and nothing automatic catches the result.
 
 use crate::checksum::ChecksumStrategy;
 use crate::frame::{Frame, HEADER, MAX_PAYLOAD, OVERHEAD, TRAILER};

@@ -1,15 +1,15 @@
 //! The serial link engine: drive the codec over a transport, measure health, produce a
 //! [`LinkProof`].
 //!
-//! # ⚠ Safety-relevant module — no hardware E-stop
+//! # ⚠ Safety-relevant module — every stop here is software-mediated
 //!
-//! Every command the host sends — including a stop — leaves through this link. There is
-//! no hardware E-stop on this machine (`smt_contract::safety_state`), so a link that has
-//! silently died is a stop that will not happen. This engine therefore never treats a
-//! failed write as success, and its [`SerialLink::proof`] reports "no valid frame for
-//! too long" honestly so the runtime contract can invalidate and the supervisor can
-//! react. It cannot, however, *make* a stop happen if the wire is cut — nothing in
-//! software can, which is why the E-stop residual stands.
+//! Every command the host sends — including a stop — leaves through this link, so a link
+//! that has silently died is a stop that will not happen. This engine therefore never
+//! treats a failed write as success, and its [`SerialLink::proof`] reports "no valid
+//! frame for too long" honestly so the runtime contract can invalidate and the
+//! supervisor can react. It cannot, however, *make* a stop happen if the wire is cut —
+//! nothing in software can. Only the machine's E-stop can
+//! (`smt_contract::safety_state`), and only when a person presses it.
 //!
 //! # The protocol has no wire sequence number — a real mismatch, handled honestly
 //!

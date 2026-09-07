@@ -74,8 +74,8 @@
 //! frame passes by chance roughly once in 256.
 //!
 //! On this machine that matters more than usual: a misparsed `CMD_MOVE_AXIS` commands a
-//! real gantry, and **there is no hardware E-stop** to stop it (see
-//! `smt_contract::safety_state` and `docs/SAFETY-RESIDUALS.md`). The codec therefore
+//! real gantry, and **nothing automatic stops it** — the E-stop works but needs a person
+//! (see `smt_contract::safety_state` and `docs/SAFETY-RESIDUALS.md`). The codec therefore
 //! makes the distinction unavoidable in the type system:
 //! [`decode::FramingMode::LengthTable`] is unambiguous and yields
 //! [`decode::FrameConfidence::LengthKnown`]; [`decode::FramingMode::TrailerScan`] is the

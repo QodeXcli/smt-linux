@@ -1,8 +1,9 @@
 # Safety residual register
 
-> **This machine has no hardware E-stop.** Nothing in this repository changes that,
-> and no part of this software can compensate for it. Read this page before working
-> on any code path that commands motion.
+> **This machine has a working hardware E-stop.** Confirmed by the owner on
+> 2026-09-07: it cuts motor power, and the controller stays locked out until the button
+> is released. What it is *not* is a safety domain — single channel, no monitoring, no
+> guard. Read this page before working on any code path that commands motion.
 
 This is the human-readable companion to `smt_contract::safety_state::SafetyResidual`.
 The enum is the authority — it is what the code checks and what the tests assert on —
@@ -17,54 +18,75 @@ than described in comments so that they can be counted, displayed to the operato
 asserted on in tests, and blocked on at arm time. A residual disappearing from the enum
 is a hardware change, not a code cleanup.
 
+## Hardware change log
+
+**2026-09-07 — E-stop confirmed present and readable.** Owner confirmation, in two
+separate statements: the fitted button is a *power-path interlock* (it removes motor
+power upstream of firmware logic, so it stops the machine with the MCU held in reset),
+and the machine *will not operate until it is released* (so its state reaches the
+controller as an input, not only as a power cut).
+
+Consequences, applied in the same commit as this entry:
+
+- `SafetySnapshot::as_built()` is now `state: HardwareEstopPresent`,
+  `hardware_estop_wired: true`.
+- `SafetyResidual::AS_BUILT` shrank from four entries to three.
+- `NoHardwareEstop` and `EstopStateNotObservable` both became **inactive**. Both variants
+  stay in the enum: they correctly describe machines wired differently, and keeping them
+  apart is what makes `hardware_estop_wired` mean something.
+- Every `⚠` note in the codebase that said "there is no hardware E-stop" was rewritten to
+  what is actually true — see the standing rule at the bottom of this page.
+
+⚠ Still open: **which controller input carries the E-stop is not mapped in our own
+firmware.** The legacy controller reads it; we have not identified the pin. Until
+`docs/SCHEMATIC-WORKSHEET.md` records it, `smt-firmware` must not claim to have read it,
+and `firmware-stm32f407` has no E-stop input configured.
+
 ## The register
 
 | # | Residual | Status | Effect |
 |---|---|---|---|
-| 1 | `NoHardwareEstop` | **Active** | Every stop is software-mediated. |
-| 2 | `NoRedundantSafetyChannel` | **Active** | A wire break or welded contact is undetected. |
-| 3 | `NoExternalDeviceMonitoring` | **Active** | Software cannot confirm drive power actually opened. |
-| 4 | `NoGuardInterlock` | **Active** | Operator separation is procedural only. |
-| 5 | `UnverifiedRotationFeedback` | **Active** | R-axis angle may be commanded, not measured. |
+| 1 | `NoHardwareEstop` | **Inactive** (2026-09-07) | Would mean: every stop is software-mediated. |
+| 2 | `EstopStateNotObservable` | **Inactive** (2026-09-07) | Would mean: power is cut, but software cannot tell. |
+| 3 | `NoRedundantSafetyChannel` | **Active** | A wire break or welded contact is undetected. |
+| 4 | `NoExternalDeviceMonitoring` | **Active** | Software cannot confirm drive power actually opened. |
+| 5 | `NoGuardInterlock` | **Active** | Operator separation is procedural only. |
+| 6 | `UnverifiedRotationFeedback` | **Active** | R-axis angle may be commanded, not measured. |
 
-### 1. `NoHardwareEstop` — the one that matters most
+### What the E-stop does and does not buy you
 
-There is no dual-channel STO, no safety PLC, and no E-stop that removes motor power
-independently of software. Every stop this system can produce travels:
+It buys the one thing software cannot: a stop that works when the software does not. If
+the host crashes, the link is cut, or the MCU hangs, pressing the button still removes
+motor power.
 
-```
-sensor -> MCU ADC -> serial frame -> host -> decision -> serial frame -> MCU -> drive
-```
+It does **not** make any of the following go away, and each is why the residuals below
+are still active:
 
-Any single failure in that chain means **no stop happens**:
+- **It needs a person.** Nothing automatic presses it. Every *automatic* stop this
+  system produces still travels `sensor -> MCU -> link -> host -> decision -> link ->
+  MCU -> drive`, and any single failure in that chain means no stop happens. A runaway
+  at 3 a.m. with nobody watching is stopped by nothing.
+- **It cuts motor power, not pneumatics.** A vacuum or purge valve that is energised
+  when the button is pressed stays energised. A part stays held; a blow stays blowing.
+- **It is one channel.** One wire break or one welded contact defeats it, and nothing
+  detects that the defeat has happened (residual 3).
+- **Nobody checks it worked.** There is no EDM, so software is told the button's state
+  and never told whether the contactor actually opened (residual 4).
 
-- The host process crashes, hangs, or is descheduled → nothing commands a stop.
-- The RS-232 cable is pulled or a connector works loose → nothing reaches the drive.
-- The firmware hangs → the MCU watchdog is the last line of defence, and it is also
-  software, on the same chip that hung.
-- A drive output sticks → nothing detects it, because there is no EDM.
+### 1. `NoHardwareEstop` — inactive
 
-The software's honest position is therefore: it can *request* a stop, and it can refuse
-to start. It cannot guarantee a stop. `SafetyState::SoftwareOnly` is the default state
-in the type system for exactly this reason, and `SafetySnapshot::as_built()` — the
-constructor tests and simulations are told to use — hard-codes it, so no test can
-accidentally assert behaviour that only holds on hardware that is not fitted.
+Would apply to a machine with no independent power cut at all. Not this machine as of
+2026-09-07. A snapshot in `SafetyState::SoftwareOnly` still raises it, which is why the
+variant and its logic remain.
 
-**Recommended remedy.** A normally-closed mushroom-head E-stop wired in series with the
-drive power contactor, such that asserting it removes drive power with no software
-participation whatsoever, plus a spare contact read back on an MCU GPIO so that software
-can *observe* the state — never mediate it. When that is fitted and confirmed:
+### 2. `EstopStateNotObservable` — inactive
 
-1. `SafetySnapshot::hardware_estop_wired` becomes `true` and the state becomes
-   `SafetyState::HardwareEstopPresent`.
-2. `SafetyResidual::NoHardwareEstop` drops out of `SafetySnapshot::residuals()`
-   automatically — the logic already handles it.
-3. Residual 1 is removed from `SafetyResidual::AS_BUILT` and from this table, in a
-   commit that says so, with a test asserting the new state.
+Would apply to a machine where the button cuts power but no contact reaches a controller
+input: the operator protected, the software blind — unable to refuse a re-arm into a
+latched button, and unable to record in the evidence archive that a stop occurred. Not
+this machine: the owner confirms it stays locked out until released.
 
-Until then, residuals 2 and 3 remain even after fitting a single-channel E-stop.
-
-### 5. `UnverifiedRotationFeedback`
+### 6. `UnverifiedRotationFeedback`
 
 The legacy report describes the drives as "Closed-Loop Servo / Stepper" without saying
 which axis is which. If R is an open-loop stepper, a lost step is undetectable: the
@@ -87,8 +109,8 @@ Residuals are not advisory. `runtime_contract::evaluate` returns
 `Invalid(SafetyRefusal)` while any active residual is unacknowledged, and the
 `SafeIdle -> Armed` guard in `machine_state::transition` refuses with
 `GuardFailure::ResidualsUnacknowledged`. In practice: **production cannot start until a
-named operator has been shown, and has accepted, that the only stop available is a
-software one.** That acknowledgement is recorded in
+named operator has been shown, and has accepted, that the only stop that does not run
+through this software is a button someone has to press.** That acknowledgement is recorded in
 `safety_state::ResidualAcknowledgement` with an operator ID and a wall-clock timestamp,
 and it must cover every residual active at arm time — a partial acknowledgement does not
 count.
@@ -173,13 +195,22 @@ merely ceasing to feed setpoints (a running step ISR would otherwise keep pulsin
 The threshold and the period are to be set from the mechanism's real stiffness and
 encoder resolution, not guessed here.
 
-**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. With
-no hardware E-stop, a racking condition would be stopped only by software that is still
-working.
+**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. A
+racking condition is detected only by software that is still working; the E-stop stops the
+motors but cannot tell that the gantry racked.
 
 ## Standing rule for this repository
 
-Per the project brief: **flag the missing hardware E-stop on every safety-relevant code
-path.** Every such path in `smt-contract` carries a `⚠` note. If you are reviewing a
+Per the project brief: **flag the standing safety residuals on every safety-relevant
+code path.** Every such path in `smt-contract` carries a `⚠` note. If you are reviewing a
 change and a `⚠` note has disappeared without a corresponding hardware change, that is a
 defect.
+
+The wording of the notes changed on 2026-09-07 and this is the rule that governs the
+change. A note may be rewritten **only** to track a confirmed hardware fact, in a commit
+that records the confirmation here first. It may never be softened, shortened away, or
+dropped because the code got tidier. The specific rewrite that happened: notes claiming
+"there is no hardware E-stop" were false once the button was confirmed, and a false safety
+note is worse than none — it teaches reviewers to discount the `⚠`. They now say what is
+true, which is that the E-stop needs a person and that everything automatic is still
+software.

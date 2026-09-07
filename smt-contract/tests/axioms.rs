@@ -60,13 +60,16 @@ fn a0_every_named_artefact_is_a_type() {
 }
 
 /// **A1 — no authority inversion.** Software cannot assert a safety guarantee it does
-/// not have: with no hardware E-stop wired, the residual is always reported and
-/// arming is refused until it is acknowledged.
+/// not have. A working E-stop cuts the power, but this machine is still single-channel,
+/// unmonitored and unguarded, so the as-built residuals are always reported and arming
+/// is refused until they are acknowledged.
 #[test]
 fn a1_software_cannot_claim_safety_authority_it_does_not_have() {
     let snapshot = SafetySnapshot::as_built(CycleStamp(1));
-    assert!(!snapshot.state.has_independent_power_cut());
-    assert!(snapshot.residuals().contains(&SafetyResidual::NoHardwareEstop));
+    let residuals = snapshot.residuals();
+    for r in SafetyResidual::AS_BUILT {
+        assert!(residuals.contains(&r), "{r:?} must always be reported on this machine");
+    }
 
     let mut c = ctx(RuntimeContractState::Valid, CycleStamp(1));
     c.acknowledged_residuals.clear();

@@ -5,14 +5,14 @@
 //! `smt_contract::runtime_contract::LinkProof` the runtime contract consumes each
 //! cycle. It is the layer where real I/O and real time finally enter the system.
 //!
-//! ## ⚠ No hardware E-stop — this is the stop path
+//! ## ⚠ This is the software stop path, and it is the only one software has
 //!
-//! Every command, a stop included, leaves through this link, and this machine has no
-//! independent hardware E-stop (`smt_contract::safety_state`). So the link never treats
-//! a failed write as success ([`link::LinkError::ShortWrite`] is a fault), and its proof
-//! reports lost communications honestly so the contract invalidates. What it cannot do
-//! is force a stop when the wire is cut — nothing in software can, which is why the
-//! E-stop residual stands.
+//! Every command this software issues, a stop included, leaves through this link. So the
+//! link never treats a failed write as success ([`link::LinkError::ShortWrite`] is a
+//! fault), and its proof reports lost communications honestly so the contract
+//! invalidates. What it cannot do is force a stop when the wire is cut — nothing in
+//! software can. The machine's E-stop can (`smt_contract::safety_state`), and it is the
+//! only thing that can, which is why an unattended run is never safe here.
 //!
 //! ## Testable without hardware, by construction
 //!

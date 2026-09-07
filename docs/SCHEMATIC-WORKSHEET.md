@@ -100,17 +100,21 @@ that axis; a fake position would silently defeat it.
 
 ## 6. ⚠ Safety — the parts that matter most
 
-There is **no dual-channel hardware E-stop on this machine.** `disable_drives()` is the
-firmware's entire stop story, and it is software running on the same chip that might be
-the thing that failed.
+A hardware E-stop **is** fitted (2026-09-07): it cuts drive power in the power path and
+the controller stays locked out until it is released. It is **single channel**, and it
+needs a person. `disable_drives()` is the firmware's entire *automatic* stop story, and
+it is software running on the same chip that might be the thing that failed.
 
 - Which line removes motion power, and does driving it work **without** firmware
   cooperation? ______
 - `disable_drives()` must **also halt the step timer**, not merely stop feeding
   setpoints — otherwise a running step ISR keeps pulsing after the "stop". Currently
   marked as a TODO in `safety.rs` / `board.rs`.
-- Is a real hardware E-stop being fitted? Until it is, every safety claim in this
-  codebase is explicitly `SafetyState::SoftwareOnly`.
+- ⚠ **Which MCU input carries the E-stop state?** The legacy controller reads it (the
+  machine will not run while the button is latched) but the pin is not identified. Record
+  it here; until then `firmware-stm32f407` configures no E-stop input and
+  `smt-firmware` must not claim to read one. Note the direction: firmware **observes**
+  this input, it must never be in the stop path.
 
 ## 7. Open hardware questions to settle at the machine
 
@@ -128,7 +132,8 @@ the thing that failed.
 2. **Is Y2 slaved to Y1 inside the servo drive, or must the controller emit two
    synchronised pulse trains?** This decides whether firmware has one Y axis or two.
    ⚠ If two, commanding them to different targets **racks the gantry** and damages the
-   mechanism — a hard invariant is required, and there is no hardware E-stop to catch it.
+   mechanism — a hard invariant is required, and no automatic stop catches racking (the
+   E-stop cuts the motors; it cannot tell that the gantry racked).
 3. **What do the `Z1..Z12` lines actually carry — one STEP per head with a shared DIR, or
    enable/select lines over a shared step bus?** Twelve heads needing STEP+DIR would be 24
    signals. Each option implies a different head control loop; do not model the per-head Z

@@ -351,3 +351,47 @@ Confirmed-vs-inferred summary:
 | Z | `z` | `00` | 100 units/mm | inferred from X/Y |
 | rail | `B` | `10` | unit 0.01 mm; size-map unknown | shape captured |
 | R | ? | ? | ? | open |
+
+---
+
+## 10. Command grammar recovered statically from the host (`tools/il_grammar.py`)
+
+Offline work (no machine needed): the host builds every command as an ASCII string —
+a **2-char command code + a signed integer + one or more axis/field letters**,
+concatenated and handed to `sendxy` (:1000) or `sendza` (:2000). Every code/letter is a
+ConfuserEx-encrypted string literal, read only as an opaque *string id* (`A ^ B` from
+the decrypt idiom). Text is pinned only by **correlating with captured commands**.
+
+### 10.1 What the source confirms (structure) and pins (text)
+
+Anchored by captures `20-36x158y` and `00100y`:
+
+| string id | text | how |
+|---|---|---|
+| `0x291a` | `"00"` | jog/move code — dominant prefix, matches `00100y` |
+| `0x26dc` | `"20"` | combined-move code, from `20-36x158y` |
+| `0x2398` | `"x"` | X letter |
+| `0x26e4` | `"y"` | Y letter |
+
+- **All motion commands share one shape:** `<code><signed int><letter(s)>`, ASCII,
+  built by `String.Concat`. This matches every captured command (jog, rail, combined).
+- **Combined move** appears cleanly (4 callers): `"20" N "x" N "y"` — one datagram
+  carrying both X and Y, i.e. `"20"+X+"x"+Y+"y"`.
+- **Port 2000 (`sendza`) reuses the same `"00"` family**, e.g. `"00" N <letter>` and
+  `"00" N <letter1> <letter2>` (a value plus two trailing letters — a Z+angle pair).
+  Complex callers pack several `"00"`-prefixed axis fields into one datagram (a full
+  move). **This structurally confirms the Z inference** (`00<v>z`) and shows R/angle as
+  distinct letters on :2000.
+
+### 10.2 The hard wall (why the rest needs a capture, not more static work)
+
+Every code/letter **not** present in a capture — the Z letter, the R/angle letter, the
+`:2000` command codes, the vacuum/blow/home codes — is a ConfuserEx-encrypted literal.
+The decryptor is a 329-case control-flow-flattened routine over an AES/deflate resource
+(§ the earlier decryptor analysis); it cannot be run here (no .NET runtime) and is not
+crackable by static inspection. So the exact `:2000` letters are recoverable only by:
+1. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
+2. the **vendor's protocol document**.
+
+Static analysis has now given everything it can: the grammar's *shape* is fully known
+and the *text* is known exactly for the captured `:1000` commands (X/Y/rail/combined).

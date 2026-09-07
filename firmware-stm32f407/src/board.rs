@@ -233,5 +233,3 @@ unsafe fn configure_host_uart() {
     uart.cr1().modify(|_, w| w.ue().set_bit().te().set_bit().re().set_bit());
     let _ = crate::board_config::HOST_UART_BAUD;
 }
-
-

@@ -11,8 +11,8 @@ use smt_contract::fault::{
 use smt_contract::machine_state::MachineState;
 use smt_contract::physical_parameter::AxisId;
 use smt_contract::runtime_contract::{
-    AxisFeedback, AxisProof, ConfigurationProof, EvidenceProof, MotionProof, PerceptionProof,
-    Proof, RuntimeContractLimits, RuntimeContractState, LinkProof, TimingProof,
+    AxisFeedback, AxisProof, ConfigurationProof, EvidenceProof, LinkProof, MotionProof,
+    PerceptionProof, Proof, RuntimeContractLimits, RuntimeContractState, TimingProof,
 };
 use smt_contract::safety_state::{SafetySnapshot, SafetyState};
 use smt_contract::time::{CycleStamp, DurationNs, FrameSequence, WallClock};

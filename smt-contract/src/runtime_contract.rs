@@ -785,9 +785,7 @@ mod tests {
     #[test]
     fn only_valid_permits_production() {
         assert!(RuntimeContractState::Valid.permits_production());
-        assert!(
-            !RuntimeContractState::Degraded(DegradationReason::LinkSlow).permits_production()
-        );
+        assert!(!RuntimeContractState::Degraded(DegradationReason::LinkSlow).permits_production());
         assert!(!RuntimeContractState::Invalid(InvalidReason::LinkTimeout).permits_production());
     }
 }

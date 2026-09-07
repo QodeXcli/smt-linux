@@ -36,7 +36,9 @@ fn main() -> io::Result<()> {
     if send {
         eprintln!("⚠ ARMED (--send): commands WILL move the machine at {ip}. Ctrl-C to abort.");
     } else {
-        eprintln!("dry run: commands are printed, nothing is sent. Add --send to move the machine.");
+        eprintln!(
+            "dry run: commands are printed, nothing is sent. Add --send to move the machine."
+        );
     }
     eprintln!("commands: x/y/z <mm>, rail <units>, pos, quit");
 

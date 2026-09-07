@@ -41,7 +41,6 @@ use smt_link::clock::StdClock;
 use smt_link::link::{LinkConfig, SerialLink};
 use smt_link::transport::LoopbackTransport;
 use smt_link::udp::{is_status_frame, UdpHealth, UdpLink};
-use std::net::Ipv4Addr;
 use smt_migration::freeze_bridge::{readiness as freeze_readiness, ProfileMetadata};
 use smt_migration::{load_dir, LoadError};
 use smt_planner::checkpoint;
@@ -54,6 +53,7 @@ use smt_protocol::checksum::ChecksumStrategy;
 use smt_protocol::opcode::{CommandId, SubId};
 use smt_supervisor::supervisor::{CycleInputs, SafetyInputs, Supervisor, SupervisorConfig};
 use smt_supervisor::OperatorCommand;
+use std::net::Ipv4Addr;
 
 use crate::config::{AppConfig, CycleConfig, LimitsConfig};
 use crate::report::{DryRunSummary, JobSummary, PlanSummary, ReadinessSummary};

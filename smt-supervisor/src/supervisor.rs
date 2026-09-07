@@ -25,8 +25,8 @@ use smt_contract::machine_state::{
     transition, GuardFailure, MachineState, TransitionContext, TransitionError,
 };
 use smt_contract::runtime_contract::{
-    evaluate, ConfigurationProof, EvidenceProof, MotionProof, PerceptionProof, Proof, ProofBundle,
-    RuntimeContractLimits, RuntimeContractState, SafetyProof, LinkProof, TimingProof,
+    evaluate, ConfigurationProof, EvidenceProof, LinkProof, MotionProof, PerceptionProof, Proof,
+    ProofBundle, RuntimeContractLimits, RuntimeContractState, SafetyProof, TimingProof,
 };
 use smt_contract::safety_state::{
     ResidualAcknowledgement, SafetyResidual, SafetySnapshot, SafetyState,

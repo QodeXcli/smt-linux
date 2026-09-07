@@ -124,10 +124,7 @@ impl UdpLink {
     pub fn connect(controller_ip: Ipv4Addr) -> io::Result<Self> {
         let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, STATUS_PORT))?;
         sock.set_read_timeout(Some(Duration::from_millis(500)))?;
-        Ok(Self {
-            sock,
-            controller: SocketAddr::from((controller_ip, CMD_PORT)),
-        })
+        Ok(Self { sock, controller: SocketAddr::from((controller_ip, CMD_PORT)) })
     }
 
     /// Send one raw ASCII command datagram to the controller.
@@ -199,14 +196,7 @@ impl UdpHealth {
     /// A fresh tracker: no datagrams seen, so its proof reports the link not-yet-up.
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            tx: 0,
-            rx: 0,
-            corrupt: 0,
-            gaps: 0,
-            last_valid_rx: None,
-            last_round_trip: None,
-        }
+        Self { tx: 0, rx: 0, corrupt: 0, gaps: 0, last_valid_rx: None, last_round_trip: None }
     }
 
     /// Count one command datagram sent to the controller.
@@ -253,10 +243,7 @@ impl UdpHealth {
                 .map_or(DurationNs::ZERO, |d| DurationNs(dur_ns(d))),
             frame_corrupt_count: self.corrupt,
             frame_sequence_gap_count: self.gaps,
-            transport: LinkTransport::Udp {
-                command_port: CMD_PORT,
-                status_port: STATUS_PORT,
-            },
+            transport: LinkTransport::Udp { command_port: CMD_PORT, status_port: STATUS_PORT },
         }
     }
 }
@@ -386,10 +373,7 @@ mod tests {
         let p = UdpHealth::new().proof(Instant::now());
         assert_eq!(p.time_since_last_valid_frame, DurationNs(u64::MAX));
         assert_eq!(p.last_tx_sequence, FrameSequence(0));
-        assert_eq!(
-            p.transport,
-            LinkTransport::Udp { command_port: 1000, status_port: 6666 }
-        );
+        assert_eq!(p.transport, LinkTransport::Udp { command_port: 1000, status_port: 6666 });
     }
 
     #[test]

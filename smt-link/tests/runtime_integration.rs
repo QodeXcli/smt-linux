@@ -8,8 +8,8 @@
 
 use smt_contract::physical_parameter::AxisId;
 use smt_contract::runtime_contract::{
-    evaluate, DegradationReason, InvalidReason, MotionProof, PerceptionProof, Proof, ProofBundle,
-    RuntimeContractLimits, RuntimeContractState, LinkProof,
+    evaluate, DegradationReason, InvalidReason, LinkProof, MotionProof, PerceptionProof, Proof,
+    ProofBundle, RuntimeContractLimits, RuntimeContractState,
 };
 use smt_contract::runtime_contract::{
     AxisFeedback, AxisProof, ConfigurationProof, EvidenceProof, TimingProof,

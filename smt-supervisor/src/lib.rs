@@ -50,7 +50,7 @@ pub use supervisor::{
     CycleInputs, CycleOutcome, ReportedFault, SafetyInputs, Supervisor, SupervisorConfig,
 };
 
-use smt_contract::runtime_contract::{Proof, LinkProof};
+use smt_contract::runtime_contract::{LinkProof, Proof};
 use smt_link::clock::MonotonicClock;
 use smt_link::link::SerialLink;
 use smt_link::transport::ByteTransport;

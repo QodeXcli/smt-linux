@@ -236,3 +236,67 @@ host over UDP), **not** a completed data-flow trace from the ETH DMA descriptors
 The capture remains needed for the exact command letters, sign convention, and
 `steps_per_mm` — and, if wanted, it also settles §8.4 by showing the very bytes the
 host emits arriving and moving the axis.
+
+---
+
+## 9. Live capture confirmation — X jogs (2026-09-07)
+
+Capture `captures/01_x_jogs.pcap` (Wireshark on the PC's `192.168.1.x` NIC, filter
+`host 192.168.1.116`). Jogged X +10, +20, +100 mm and −10 mm. Decoded with
+`tools/udp_parse.py`. This turns the strong-inferences of §1/§5/§6 into **measured
+fact**, and answers the last open questions.
+
+### 9.1 Command grammar — confirmed
+
+Every X jog is one ASCII datagram to `192.168.1.116:1000`:
+
+| jog | datagram payload | numeric field |
+|---|---|---|
+| X +10 mm | `001000x` | 1000 |
+| X +20 mm | `002000x` | 2000 |
+| X +100 mm | `0010000x` | 10000 |
+| X −10 mm | `00-1000x` | −1000 |
+
+Grammar: **`[2-char command][signed ASCII integer][axis letter]`**
+- command prefix `00` = relative jog (a combined move `20-36x158y` was also seen —
+  prefix `20`, carrying both `x` and `y` fields in one datagram, so one command may
+  address multiple axes).
+- value = **ASCII decimal integer**, sign as a literal `-` (not a flag). Confirms §5:
+  not f32, not binary fixed-point.
+- axis letter is **lower-case** (`x`, `y`; expect `z`, and an R letter on port 2000).
+
+### 9.2 Scale — confirmed: **`steps_per_mm = 100`** (wire unit = 0.01 mm)
+
+`1000 : 2000 : 10000` for `10 : 20 : 100` mm is an exact `1 : 2 : 10`, no rounding
+residue. The wire value is simply the on-screen millimetre reading ×100 — i.e. the
+displayed `10.00` sent as `1000`, unit **0.01 mm**. Sign convention: negative distance
+→ leading `-`.
+
+### 9.3 PC listen port and telemetry — confirmed
+
+The controller replies **from its port 1000 to the PC on port 6666** (answers §6.6:
+the PC listens on **6666**). Two response shapes:
+- **short markers** — one ASCII char: `k`, `d`, `f`, or axis+dir tokens `x+`, `y+`.
+- **live position stream** — 58-byte datagrams, ASCII CSV null-padded, at ~45 Hz
+  while moving:
+  ```
+  x,<X position>,<Y position>,s,<NUL padding to 58 bytes>
+  e.g.  x,90,421,s   x,182,421,s   …   x,917,421,s      (X climbing, Y=421 fixed)
+        x,-36..,158..,s                                  (both axes moving, diagonal)
+  ```
+  Both positions are in the same **0.01 mm** unit as the commands. So full live X/Y
+  position feedback is available for free — useful for the rewrite's `AxisProof`.
+
+### 9.4 What this closes
+
+- §1 port map: **`x`/`y` jogs go to port 1000** — confirmed (`sendxy`→1000). Z/R
+  (port 2000, `sendza`) still need one small capture.
+- §5 encoding: ASCII decimal integer, `steps_per_mm = 100` — **confirmed, no longer
+  inference.**
+- §6.1 command letters (`x`,`y`), §6.2 scale, §6.3 sign, §6.6 PC port (6666) — all
+  **answered.** Still open: Z/R letters and their `steps_per_(mm|deg)`, and the `s`
+  status field's full meaning.
+
+Note: the operator saw an on-screen error mid-sequence and re-homed, but the command
+datagrams captured are clean — the numeric fields are exactly mm×100 regardless of
+whether each move physically completed.

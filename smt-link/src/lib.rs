@@ -53,3 +53,10 @@ pub mod udp;
 /// A machine program that lowers confirmed moves to UDP command datagrams — the
 /// execution backend between planning and the wire.
 pub mod program;
+
+/// MotionProof from the controller's open-loop telemetry (no encoder feedback exists).
+pub mod motion;
+/// ConfigurationProof: is the running system the frozen one?
+pub mod config;
+/// EvidenceProof: placement-record archive health (Axiom A7).
+pub mod evidence;

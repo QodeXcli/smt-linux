@@ -49,6 +49,29 @@ Two different buses:
    **9000 (jumbo frames)** and raise the socket receive buffer, or 6 MP frames tear.
    GigE Vision uses its own IP; keep it off the `192.168.1.x` control subnet.
 
+### Illumination — LED ring light (installed)
+
+A **two-colour (red + white) LED ring light** is installed (owner-confirmed 2026-09).
+Illumination is part of the vision model, not an accessory: the `.shm` shape models and the
+exposure were tuned under specific light, so a matcher run under the wrong colour/intensity
+will score differently. Typical division of labour on this class of machine — **to confirm
+during the calibration run**, not asserted:
+
+- **red** tends to raise fiducial/pad contrast on a PCB (solder-mask vs copper) → the
+  `TopMark` fiducial read;
+- **white** is the general-purpose light for imaging a component body → the
+  `BottomComponent` part read.
+
+Two things must be pinned down during bring-up and recorded here:
+
+1. **Which colour each camera uses**, and at what intensity — this belongs with each
+   `.shm`/exposure so a capture is reproducible.
+2. **How the light is switched** — if the controller drives it (a GPIO/relay, strobed in
+   step with the fly-vision trigger) it is firmware + wiring work and its output must join
+   the pin budget in [encoder-integration.md](encoder-integration.md); if it is always-on
+   or hand-set, note that instead. Strobing the light with the hardware trigger is the
+   higher-power option for fly-vision (a bright pulse at exposure beats continuous light).
+
 ### The hardware trigger for fly-vision
 
 The bottom camera's exposure should be fired by the **controller**, not the host, so the
@@ -69,10 +92,48 @@ platform and the wrong (managed) layer. The SDK is **not present on this build h
 (`/opt/MVS` does not exist here) and no camera is attached here, so the FFI cannot be
 compiled or verified from this box — it is on-target work, like the firmware board shell.
 
-Install path once on the machine's Linux host: the SDK unpacks to `/opt/MVS`, with
-`/opt/MVS/bin/libMvCameraControl.so` and headers under `/opt/MVS/include`. Add
-`/opt/MVS/bin` to the loader path, and for GigE run its `MvGigEConfig` / set the NIC as
-above.
+Install path once on the machine's Linux host: the SDK unpacks to `/opt/MVS`
+(`libMvCameraControl.so` under `/opt/MVS/lib/64`, headers under `/opt/MVS/include`,
+samples under `/opt/MVS/Samples`, the IP configurator + a GUI under `/opt/MVS/bin`).
+
+**Install steps** (download the Linux **x86_64** package from the HikRobot download centre —
+`en.hikrobotics.com` → Service → Download → MVS → Linux):
+
+```sh
+# Debian/Ubuntu:
+sudo dpkg -i MVS-*_x86_64_*.deb
+# or the generic tarball:
+tar -xzf MVS-*_x86_64_*.tar.gz && cd MVS-*/ && sudo ./setup.sh
+# the installer sets MVCAM_COMMON_RUNENV and LD_LIBRARY_PATH in /etc/profile.d;
+# re-login or:  source /etc/profile
+```
+
+**USB3 (bottom camera)** — the default usbfs buffer (16 MB) is too small for
+1.3 MP @ 201 fps and drops frames; raise it, and make it persistent:
+
+```sh
+echo 1000 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb   # now
+# persistent: add  usbcore.usbfs_memory_mb=1000  to the kernel cmdline (GRUB)
+```
+
+Non-root access needs the udev rules the installer ships (or run the host service as root).
+
+**GigE (top camera)** — dedicated NIC, static IP on the camera's subnet (off
+`192.168.1.x`), then:
+
+```sh
+sudo ip link set dev <nic> mtu 9000                 # jumbo frames
+sudo sysctl -w net.core.rmem_max=33554432           # big receive buffer
+sudo sysctl -w net.core.rmem_default=33554432
+sudo sysctl -w net.ipv4.conf.<nic>.rp_filter=0      # don't reverse-path-drop GVSP
+```
+
+Assign the camera's IP with `/opt/MVS/bin` IP Configurator (or the sample), and allow the
+GigE Vision UDP ports (GVCP 3956 + the GVSP stream) through the firewall.
+
+**Verify** both enumerate before writing any code: run a sample headless, e.g.
+`/opt/MVS/Samples/64/C/GrabImage` (or the Python sample under
+`/opt/MVS/Samples/64/Python`), or launch the GUI once. The Dev Guide is in `/opt/MVS/doc`.
 
 ### The FFI — already scaffolded, complete it on-target
 

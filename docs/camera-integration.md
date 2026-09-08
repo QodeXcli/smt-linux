@@ -20,7 +20,7 @@ architecture blocks.
 | role in `smt_vision` | model | interface | sensor | resolution | pixel | shutter | trigger | rate |
 |---|---|---|---|---|---|---|---|---|
 | **`CameraId::BottomComponent`** — upward "fly-vision", part on the nozzle | **MV-CU013-A0UM** | **USB 3.0** | 1/2" CMOS | 1280×1024 (1.3 MP) | 4.8 µm | **global** | hardware + software | **201 fps** |
-| **`CameraId::TopMark`** — downward on the gantry, PCB fiducials | **MV-CB060-10GM** | **GigE** | Sony IMX178 1/1.8" | 3072×2048 (6 MP) | 2.4 µm | rolling (board-level) | hardware + software | 19 fps (30 w/ compression) |
+| **`CameraId::TopMark`** — downward on the gantry, PCB fiducials | **MV-CB060-10GM-S-W** | **GigE** | Sony IMX178 1/1.8" | 3072×2048 (6 MP) | 2.4 µm | rolling (board-level) | hardware + software | 19 fps (30 w/ compression) |
 
 The pairing is not incidental — it is *why* each sensor was chosen, and it drives the
 software:
@@ -33,6 +33,32 @@ software:
 - **Top = rolling shutter, high resolution.** It reads PCB fiducials with the gantry
   **stopped**, so rolling shutter is fine, and the 6 MP / 2.4 µm sensor buys fiducial
   precision. Do not try to fly this camera.
+
+## Device identity — as enumerated in MVS on the machine (2026-09)
+
+The exact units, read off the MVS Device List. **Match cameras by serial number in the
+FFI, never by enumeration order** — order is not stable across reboots/reconnects, the
+serial is. These are the physical identifiers to bind `CameraId` to:
+
+| `CameraId` | model | serial | bus id | firmware |
+|---|---|---|---|---|
+| `TopMark` (fiducial) | MV-CB060-10GM-S-W | **DA6699970** | MAC `34:BD:20:67:66:C5` | — |
+| `BottomComponent` (fly) | MV-CU013-A0UM | **DA5607758** | GUID `2BDFA5607758` | V4.0.2 230926 |
+
+The host PC has **four** NICs; replicate this layout on the Ubuntu host:
+
+| subnet | purpose |
+|---|---|
+| `192.168.1.106` | STM32 controller — UDP control (ports 1000/6666, [udp-protocol.md](udp-protocol.md)) |
+| `192.168.2.106` | (unassigned in our model — to confirm what is on it) |
+| `192.168.3.106` | **GigE camera** — dedicated NIC (already wired this way by the vendor) |
+| `192.168.31.231` | office LAN / SMB |
+
+⚠ **The GigE camera currently has no static IP.** MVS shows it on `169.254.198.102`
+(link-local) with mask `255.255.0.0` — an APIPA fallback, not on the `192.168.3.x` NIC
+subnet, which is why MVS flags it. On Ubuntu, give the camera a **persistent static IP on
+`192.168.3.x`** (SDK IP configurator / `MV_GIGE_ForceIpEx`) so streaming is clean and the
+address is deterministic.
 
 ## Interface / electrical
 
@@ -118,18 +144,21 @@ echo 1000 | sudo tee /sys/module/usbcore/parameters/usbfs_memory_mb   # now
 
 Non-root access needs the udev rules the installer ships (or run the host service as root).
 
-**GigE (top camera)** — dedicated NIC, static IP on the camera's subnet (off
-`192.168.1.x`), then:
+**GigE (top camera)** — dedicated NIC on `192.168.3.x` (the vendor's layout above), off the
+`192.168.1.x` control subnet:
 
 ```sh
+sudo ip addr add 192.168.3.106/24 dev <nic>         # the camera NIC
 sudo ip link set dev <nic> mtu 9000                 # jumbo frames
 sudo sysctl -w net.core.rmem_max=33554432           # big receive buffer
 sudo sysctl -w net.core.rmem_default=33554432
 sudo sysctl -w net.ipv4.conf.<nic>.rp_filter=0      # don't reverse-path-drop GVSP
 ```
 
-Assign the camera's IP with `/opt/MVS/bin` IP Configurator (or the sample), and allow the
-GigE Vision UDP ports (GVCP 3956 + the GVSP stream) through the firewall.
+Then give the **camera** a persistent static IP on that subnet (e.g. `192.168.3.10`) — it
+is currently on link-local `169.254.198.102` — with the `/opt/MVS/bin` IP Configurator or
+`MV_GIGE_ForceIpEx` from a sample. Allow the GigE Vision UDP ports (GVCP 3956 + the GVSP
+stream) through the firewall.
 
 **Verify** both enumerate before writing any code: run a sample headless, e.g.
 `/opt/MVS/Samples/64/C/GrabImage` (or the Python sample under

@@ -30,6 +30,9 @@ software:
   freezes the part with zero motion smear, and a hardware trigger fires the exposure at
   the instant the nozzle crosses the camera. Rolling shutter here would shear a moving
   part — so this must stay hardware-triggered on the fly, never a leisurely software grab.
+  **Owner-confirmed 2026-09-09: both cameras capture accurately while in motion** — so the
+  pipeline must be built around triggered on-the-fly grabs, not stop-and-shoot; the whole
+  cycle-time gain of this machine class depends on never stopping to image.
 - **Top = rolling shutter, high resolution.** It reads PCB fiducials with the gantry
   **stopped**, so rolling shutter is fine, and the 6 MP / 2.4 µm sensor buys fiducial
   precision. Do not try to fly this camera.

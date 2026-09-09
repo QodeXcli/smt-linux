@@ -31,6 +31,13 @@ heads:
   must place from real positions, not an idealised comb.
 - Total span head 1→8 = **154.95 mm** in X.
 
+> **Cross-validated (2026-09-09):** the master config `贴片机运行参数.txt` stores this same
+> head table (`operating-params.md`, L11–L13). The panel readings match the stored values to
+> **~0.1 mm** on every populated head (head 5#, the empty one, is the only outlier). Two
+> independent sources agreeing to 0.1 mm makes the work-reference head geometry trustworthy.
+> That file also holds a **second** head table at the fly-camera station (Y ≈ +58) — the
+> head↔camera geometry the per-head calibration will re-measure.
+
 > These are the values as read from the vendor display. Before they drive placement they
 > should be re-measured deliberately (part placed by each nozzle at one target, error
 > measured) so the ±1.5 mm is resolved into real geometry vs. reading noise. Until then

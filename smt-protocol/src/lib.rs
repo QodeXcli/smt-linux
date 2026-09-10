@@ -1,48 +1,43 @@
 //! # smt-protocol
 //!
-//! # ⛔ SUPERSEDED for the host link — the framing premise below is REFUTED
+//! **What this crate is:** the `no_std`, allocation-free codec for a framed binary
+//! envelope — header magic, command byte, sub-ID byte, payload, one checksum byte,
+//! trailer — and the streaming decoder that recovers such frames from a byte stream.
 //!
-//! This crate models a **binary, `0xAA55`-framed protocol over RS-232**. The machine
-//! does not speak that to its host. Evidence from **both ends** of the link, neither
-//! needing a traffic capture:
+//! **What it is for, today:** the **new host↔firmware protocol**. Both ends of that link
+//! are being rewritten in Rust, so its grammar is ours to define, and `smt_firmware::proto`
+//! defines it *on this envelope*: command IDs above the legacy range (`0x50`
+//! `STREAM_CHECKPOINT`, `0x51` `STOP`), explicit little-endian payload layouts, a fixed
+//! payload length per command, and one checksum convention —
+//! [`checksum::ChecksumStrategy::NEW_PROTOCOL`]. On that protocol nothing here is a
+//! hypothesis: the length table is known, so the decoder runs in
+//! [`decode::FramingMode::LengthTable`] and every frame is authoritative.
 //!
-//! * **Host side** — the controller application sends with
-//!   `Encoding.ASCII.GetBytes(..)` through `UdpClient` (ports 1000 and 2000, one
-//!   datagram per command) and receives with `Encoding.ASCII.GetString(..)`. It contains
-//!   **no reference to `System.IO.Ports` at all**: it cannot open a COM port.
-//! * **Firmware side** — the framing constant is **absent from the controller image**:
-//!   `AA 55` and `55 AA` as bytes, `0x0000AA55` as a word literal, `cmp #0xAA` as an
-//!   immediate, and `MOVW`/`MOVT` immediates all return zero hits, as does the `0D 0A`
-//!   trailer. The image instead carries an ASCII digit/hex converter and a dispatch over
-//!   consecutive ASCII command letters.
+//! **What it is not:** a model of how the *legacy* machine talks to its host. It was
+//! written as one, from `docs/legacy-system-report.md`, and that premise is refuted from
+//! both ends of the link and then confirmed on the wire:
 //!
-//! So header/trailer framing, the nine checksum candidates, the payload-length table,
-//! trailer-scan framing, and the capture oracle all describe a protocol this link does
-//! not speak — and **the framing hazard documented below cannot occur**, because a UDP
-//! datagram carries its own length and checksum. The numeric [`opcode::CommandId`]
-//! constants are likewise suspect: the commands appear to be ASCII letters.
+//! * the vendor host application sends `Encoding.ASCII.GetBytes(..)` through
+//!   `UdpClient` and cannot open a COM port;
+//! * the controller image contains no `AA 55`, no `0D 0A` trailer, and no `cmp #0xAA` —
+//!   it contains an ASCII digit converter and a dispatch over command letters;
+//! * the capture (`captures/01_x_jogs.pcap`, 2026-09-07) shows the real grammar:
+//!   `001000x` = X +10.00 mm, one ASCII datagram per command to UDP `:1000`, telemetry
+//!   `x,<X>,<Y>,s` back on `:6666`.
 //!
-//! **Still only strong inference** (graded, not proven): that the ASCII machinery is
-//! reached *from the Ethernet RX path specifically*. That call path was not traced
-//! instruction-by-instruction, and the image holds a second ASCII consumer — a USART1
-//! read-DR/echo serial console on IRQ 37. What raises it above guesswork is that the
-//! letter-dispatch routine which drives the motion GPIOs and TIM9/TIM10 is **not** called
-//! by that console's handler; they are distinct consumers.
+//! That live grammar is implemented in `smt_link::udp`, not here. The legacy-facing parts
+//! of this crate are kept as the **migration record** — they document what was believed,
+//! how it was tested, and why it fell — and are marked as such:
 //!
-//! ## Why the code below is deliberately left intact
+//! | item | status |
+//! |---|---|
+//! | [`frame`], [`decode`], [`checksum`] core | **live** — the new protocol's envelope |
+//! | [`opcode::CommandId`], [`opcode::SubId`], [`opcode::CommandId::is_motion_capable`] | **live** — the new protocol reuses the byte layout and the safety classification |
+//! | the five `CMD_*` constants in [`opcode`], [`opcode::AxisSubId`], [`opcode::ValveSubId`] | **legacy record** — refuted for the host link; retained for tests and traceability |
+//! | [`checksum::ChecksumStrategy::ALL_CANDIDATES`] | **legacy record** — the nine conventions once enumerated because the report said "XOR/SUM" |
+//! | `oracle` (capture analysis for a binary link) | **legacy record**, behind the `legacy` feature — off by default, off the dependency path |
 //!
-//! The replacement grammar — the exact command letters, the sign convention, and
-//! steps-per-mm — is not yet known; it comes from one traffic capture
-//! (`docs/CAPTURE-GUIDE.md`). Deleting a working, tested codec before its replacement
-//! exists would leave the tree with neither. Nothing here is wired into a real transport,
-//! so it drives nothing. Treat every item below as **historical** until the capture lands.
-//!
-//! See `docs/FIRMWARE-FINDINGS.md` for the graded evidence.
-//!
-//! ---
-//!
-//! Codec for the proprietary binary protocol (Guangzhou Lifei / 广州利飞) spoken by the
-//! machine's STM32F407 controller over RS-232 at 115200 8-N-1.
+//! ## The envelope
 //!
 //! ```text
 //! +------+------+---------+--------+-----------+----------+------+------+
@@ -50,47 +45,32 @@
 //! +------+------+---------+--------+-----------+----------+------+------+
 //! ```
 //!
-//! ## What this crate deliberately does not know
+//! ## ⚠ The framing hazard, and why the new protocol never meets it
 //!
-//! Three things about this protocol are undocumented, and this crate's main design
-//! decision is to **model them as unknowns rather than guess them**:
-//!
-//! | Unknown | How it is modelled | Resolved by |
-//! |---|---|---|
-//! | Checksum algorithm and span — the report literally says *"XOR/SUM"* | [`checksum::ChecksumStrategy::ALL_CANDIDATES`], nine candidates, no default | [`oracle::analyse`] |
-//! | Payload length per command | [`decode::PayloadLengthTable`], which starts empty | [`oracle::analyse`] |
-//! | Axis encoding in the sub-ID byte | [`opcode::AxisSubId`], three candidates, no default | [`oracle::identify_axis_encoding`] |
-//!
-//! There is no `MoveAxisPayload` struct and no `Default` checksum, because writing
-//! either would require picking an answer nobody has. A capture of live traffic settles
-//! all three in seconds; see `docs/CAPTURE-GUIDE.md`.
-//!
-//! ## ⚠ The framing hazard
-//!
-//! The protocol carries **no length field** and **does not escape its trailer**, so
+//! The envelope carries **no length field** and **does not escape its trailer**, so
 //! payload bytes can contain `0D 0A`. A reader without a payload-length table must scan
 //! for the trailer, and when a payload contains that sequence the frame is cut in the
 //! wrong place — leaving a one-byte checksum as the only guard, which a wrongly-split
 //! frame passes by chance roughly once in 256.
 //!
-//! On this machine that matters more than usual: a misparsed `CMD_MOVE_AXIS` commands a
-//! real gantry, and **nothing automatic stops it** — the E-stop works but needs a person
-//! (see `smt_contract::safety_state` and `docs/SAFETY-RESIDUALS.md`). The codec therefore
-//! makes the distinction unavoidable in the type system:
+//! On this machine a misparsed motion command drives a real gantry, and **nothing
+//! automatic stops it** — the E-stop works but needs a person (`docs/SAFETY-RESIDUALS.md`).
+//! So the codec makes the distinction unavoidable in the type system:
 //! [`decode::FramingMode::LengthTable`] is unambiguous and yields
-//! [`decode::FrameConfidence::LengthKnown`]; [`decode::FramingMode::TrailerScan`] is the
-//! bootstrap mode and yields [`decode::FrameConfidence::TrailerScanned`], whose
+//! [`decode::FrameConfidence::LengthKnown`]; [`decode::FramingMode::TrailerScan`] yields
+//! [`decode::FrameConfidence::TrailerScanned`], whose
 //! [`decode::FrameConfidence::is_authoritative`] is `false`. Nothing that drives the
-//! machine may act on a non-authoritative frame.
+//! machine may act on a non-authoritative frame. The new protocol fixes every payload
+//! length, so it always decodes in `LengthTable` mode; `TrailerScan` exists only for
+//! reading an unknown stream.
 //!
 //! ## Why this crate has no dependencies
 //!
-//! The same codec has to run in the STM32F407 firmware, so it is `no_std` and its core
+//! The same codec runs in the STM32F407 firmware, so it is `no_std` and its core
 //! allocates nothing — [`frame::Frame`] borrows its payload and encodes into a
 //! caller-supplied buffer. It does **not** depend on `smt-contract`, which uses `String`
 //! and `BTreeMap` and is therefore not `no_std`; mapping protocol values onto contract
-//! domain types is the host-side transport layer's job. The analysis tools in
-//! [`oracle`] are host-only, behind the default `std` feature; firmware builds with
+//! domain types is the host-side transport layer's job. Firmware builds with
 //! `default-features = false`.
 
 #![cfg_attr(not(test), no_std)]
@@ -113,5 +93,9 @@ pub mod opcode;
 
 pub mod decode;
 
-#[cfg(feature = "std")]
+/// Capture analysis for a framed binary link — the tool that would have recovered the
+/// legacy protocol's unknowns from serial traffic. The legacy link turned out to be
+/// ASCII over UDP, so this is a migration record: correct, tested, and pointed at a
+/// protocol the machine does not speak. Enable with the `legacy` feature.
+#[cfg(feature = "legacy")]
 pub mod oracle;

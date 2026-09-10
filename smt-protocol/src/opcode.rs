@@ -1,21 +1,22 @@
 //! Command identifiers and sub-IDs.
 //!
-//! The opcode table comes from `docs/legacy-system-report.md`. What the report gives is
-//! the *identity* of five commands. What it does not give, and what this module is
-//! careful not to invent:
+//! **Live:** [`CommandId`] and [`SubId`] are the third and fourth bytes of the envelope,
+//! and the new host↔firmware protocol (`smt_firmware::proto`) defines its commands on
+//! them — `0x50` `STREAM_CHECKPOINT`, `0x51` `STOP`, and `0x01` `GET_STATUS`, chosen so a
+//! mixed capture cannot confuse the two generations. [`CommandId::is_motion_capable`] is
+//! the safety classification the decoder relies on for both.
 //!
-//! - **The payload layout of any command.** Whether a position is a `f32`, a fixed-point
-//!   value, or a step count is the open question in `CLAUDE.md`. There is no
-//!   `MoveAxisPayload` struct in this crate for that reason: writing one would require
-//!   choosing, and choosing wrongly turns a 12 mm move into a full-travel move.
-//! - **The axis sub-ID encoding.** `CMD_MOVE_AXIS` takes an axis in its sub-ID byte, but
-//!   nothing states whether X is `0x00`, `0x01`, `'X'` (`0x58`), or something else.
-//!   [`AxisSubId`] exists to hold the answer once a capture provides it and refuses to
-//!   pretend in the meantime.
+//! **Legacy record:** the five `CMD_*` constants, [`AxisSubId`] and [`ValveSubId`] come
+//! from `docs/legacy-system-report.md`, which described a binary protocol the machine's
+//! host link turned out not to speak (its commands are ASCII letters over UDP —
+//! `docs/udp-protocol.md`). They are refuted as a description of the wire and retained
+//! for traceability and for the tests that use them as arbitrary command IDs. What this
+//! module was careful *not* to invent for them — a payload layout, an axis encoding —
+//! stays un-invented; the questions are moot, not answered.
 //!
-//! The one sub-ID mapping the report *does* state is for `CMD_VALVE_CTRL`: `0x01` is the
-//! vacuum pick valve and `0x02` is the purge blow valve. That is encoded, because it is
-//! documented, and it agrees with `smt_contract::pneumatic::ValveId::legacy_sub_id`.
+//! The valve sub-IDs (`0x01` pick, `0x02` purge) still agree with
+//! `smt_contract::pneumatic::ValveId::legacy_sub_id`, which is where that mapping lives
+//! for the contract layer.
 
 /// A one-byte command identifier, the third byte of a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

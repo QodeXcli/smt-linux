@@ -4,14 +4,24 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Codec for the legacy Guangzhou Lifei binary protocol spoken by the STM32F407 controller. no_std, allocation-free core."
+description = "Framed binary envelope + streaming decoder for the new host<->firmware protocol (no_std, allocation-free). Legacy-link analysis retained behind the `legacy` feature as a migration record."
 
 [features]
 default = ["std"]
-# The capture-analysis tools (`oracle`) are host-only: they allocate and collect
-# statistics. The codec itself never needs them, so firmware builds with
-# `default-features = false` and gets a no_std, allocation-free encoder/decoder.
+# Host-side conveniences that allocate. The codec itself never needs them, so firmware
+# builds with `default-features = false` and gets a no_std, allocation-free
+# encoder/decoder.
 std = []
+# The capture-analysis tool (`oracle`) for a framed *serial* link. The legacy machine
+# turned out to speak ASCII over UDP (`docs/udp-protocol.md`), so this targets a protocol
+# nobody uses. Kept, tested under CI with this feature, and off by default so it is not
+# on any crate's dependency path.
+legacy = ["std"]
+
+# The capture-analysis example is part of the legacy record and builds only with it.
+[[example]]
+name = "analyse-capture"
+required-features = ["legacy"]
 
 [dependencies]
 # None. This crate is deliberately dependency-free so the same codec can be linked

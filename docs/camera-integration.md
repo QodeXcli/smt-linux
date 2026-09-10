@@ -55,7 +55,7 @@ The host PC has **four** NICs; replicate this layout on the Ubuntu host:
 | `192.168.1.106` | STM32 controller — UDP control (ports 1000/6666, [udp-protocol.md](udp-protocol.md)) |
 | `192.168.2.106` | (unassigned in our model — to confirm what is on it) |
 | `192.168.3.106` | **GigE camera** — dedicated NIC (already wired this way by the vendor) |
-| `192.168.31.231` | office LAN / SMB |
+| `192.168.31.x` | office LAN / SMB (host address withheld from the repository) |
 
 ⚠ **The GigE camera currently has no static IP.** MVS shows it on `169.254.198.102`
 (link-local) with mask `255.255.0.0` — an APIPA fallback, not on the `192.168.3.x` NIC

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Host-side serial transport to the STM32F407: drives the smt-protocol codec over a byte transport and produces an smt-contract SerialLinkProof."
+description = "Host side of the wire to the STM32F407: the live UDP/ASCII link to the vendor firmware, and the framed smt-protocol link for the new firmware. Both produce an smt-contract LinkProof."
 
 [dependencies]
 smt-contract = { path = "../smt-contract" }

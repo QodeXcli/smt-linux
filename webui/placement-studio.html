@@ -1,0 +1,840 @@
+<title>Placement Studio</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;600;700;800&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+:root{
+  --ground:#EFEDE7; --surface:#FBFAF7; --surface-2:#F4F2EC; --ink:#191C22; --muted:#6A7079;
+  --border:#E1DDD4; --hair:#EAE6DE;
+  --accent:#22557E; --accent-soft:#22557E1a;
+  --top:#BC5B22; --top-soft:#BC5B221f; --bot:#2E7D74; --bot-soft:#2E7D741f;
+  --ok:#2F7A3E; --ok-soft:#2F7A3E1c; --pend:#B8860B; --pend-soft:#B8860B1f;
+  --warn:#B23A48; --warn-soft:#B23A481c;
+  --shadow:0 1px 2px #1a1d2310,0 8px 24px -12px #1a1d231a;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace;
+  --sans:"IBM Plex Sans",system-ui,sans-serif;
+  --disp:"Archivo","IBM Plex Sans",system-ui,sans-serif;
+}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){
+  --ground:#0F1216; --surface:#171B21; --surface-2:#1E232B; --ink:#E9E7E1; --muted:#98A0AA;
+  --border:#292E37; --hair:#212630;
+  --accent:#63A6DB; --accent-soft:#63A6DB1f;
+  --top:#E0803F; --top-soft:#E0803F26; --bot:#4FB3A6; --bot-soft:#4FB3A626;
+  --ok:#5BB56B; --ok-soft:#5BB56B24; --pend:#D7A93A; --pend-soft:#D7A93A24;
+  --warn:#E36D79; --warn-soft:#E36D7922;
+  --shadow:0 1px 2px #0006,0 10px 30px -14px #000a;
+}}
+:root[data-theme="dark"]{
+  --ground:#0F1216; --surface:#171B21; --surface-2:#1E232B; --ink:#E9E7E1; --muted:#98A0AA;
+  --border:#292E37; --hair:#212630;
+  --accent:#63A6DB; --accent-soft:#63A6DB1f;
+  --top:#E0803F; --top-soft:#E0803F26; --bot:#4FB3A6; --bot-soft:#4FB3A626;
+  --ok:#5BB56B; --ok-soft:#5BB56B24; --pend:#D7A93A; --pend-soft:#D7A93A24;
+  --warn:#E36D79; --warn-soft:#E36D7922;
+  --shadow:0 1px 2px #0006,0 10px 30px -14px #000a;
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{background:var(--ground);color:var(--ink);font-family:var(--sans);font-size:13.5px;line-height:1.5;margin:0;
+  -webkit-font-smoothing:antialiased;display:flex;flex-direction:column;min-height:100vh}
+h1,h2,h3{font-family:var(--disp);margin:0;letter-spacing:-.01em}
+.mono{font-family:var(--mono);font-variant-numeric:tabular-nums}
+button{font-family:var(--sans);cursor:pointer;border:1px solid var(--border);background:var(--surface);color:var(--ink);
+  border-radius:8px;font-size:12.5px;padding:6px 11px;transition:.12s}
+button:hover{border-color:var(--accent)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+:root[data-theme="dark"] button.primary,:root:not([data-theme="light"]) button.primary{color:#0b0e12}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+input,select{font-family:var(--sans);font-size:12.5px;color:var(--ink);background:var(--surface);
+  border:1px solid var(--border);border-radius:7px;padding:6px 8px;width:100%}
+input[type=range]{padding:0}
+.eyebrow{font-family:var(--disp);text-transform:uppercase;letter-spacing:.11em;font-size:10.5px;font-weight:700;color:var(--muted)}
+
+/* header */
+header.top{background:color-mix(in srgb,var(--ground) 90%,transparent);backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--border);position:sticky;top:0;z-index:30}
+.top-in{display:flex;align-items:center;gap:18px;padding:10px 18px;flex-wrap:wrap}
+.brand{display:flex;flex-direction:column;gap:0;margin-right:auto}
+.brand .t{font-family:var(--disp);font-weight:800;font-size:16px;letter-spacing:-.02em}
+.brand .s{font-size:11.5px;color:var(--muted)}
+.si{display:flex;flex-direction:column;line-height:1.1}
+.si b{font-family:var(--mono);font-size:15px;font-weight:600;font-variant-numeric:tabular-nums}
+.si span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.stat-inline{display:flex;gap:18px}
+.gate{display:flex;align-items:center;gap:8px;border:1px solid var(--border);border-radius:999px;padding:5px 13px 5px 11px;background:var(--surface)}
+.gate .dot{width:8px;height:8px;border-radius:50%;background:var(--pend);box-shadow:0 0 0 4px var(--pend-soft)}
+.gate.ready .dot{background:var(--ok);box-shadow:0 0 0 4px var(--ok-soft)}
+.gate b{font-family:var(--disp);font-weight:700;font-size:12px}
+.theme-btn{width:32px;height:32px;padding:0;display:grid;place-items:center}
+
+/* workspace */
+.work{display:grid;grid-template-columns:auto 1fr 320px;flex:1;min-height:0}
+@media(max-width:1080px){.work{grid-template-columns:auto 1fr}.inspector{display:none}}
+.rail{display:flex;flex-direction:column;gap:2px;padding:10px 8px;border-right:1px solid var(--border);background:var(--surface)}
+.rail button{display:flex;flex-direction:column;align-items:center;gap:3px;width:62px;padding:9px 4px;border:1px solid transparent;
+  background:transparent;color:var(--muted);border-radius:9px;font-size:10.5px;font-weight:600}
+.rail button .ic{font-size:17px;line-height:1}
+.rail button:hover{background:var(--surface-2);border-color:transparent;color:var(--ink)}
+.rail button.on{background:var(--accent-soft);color:var(--accent)}
+
+/* canvas center */
+.center{display:flex;flex-direction:column;min-width:0;background:var(--surface-2)}
+.canvas-top{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--hair);flex-wrap:wrap;background:var(--surface)}
+.canvas-top .eyebrow{margin-right:2px}
+.chipbtn{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--surface)}
+.chipbtn .sw{width:9px;height:9px;border-radius:3px}
+.chipbtn.off{opacity:.38}
+.chipbtn.top .sw{background:var(--top)} .chipbtn.bot .sw{background:var(--bot)}
+.cv-host{position:relative;flex:1;min-height:340px;overflow:hidden}
+#stage{display:block;width:100%;height:100%}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--ground);font-family:var(--mono);font-size:11px;
+  padding:5px 8px;border-radius:7px;opacity:0;transform:translate(-50%,-125%);white-space:nowrap;transition:opacity .1s;z-index:6;line-height:1.45}
+.tip b{color:var(--ground)}
+.readout{position:absolute;left:12px;bottom:12px;background:color-mix(in srgb,var(--surface) 88%,transparent);
+  border:1px solid var(--border);border-radius:8px;padding:6px 10px;font-family:var(--mono);font-size:11.5px;color:var(--muted);backdrop-filter:blur(6px)}
+.readout b{color:var(--ink)}
+
+/* inspector */
+.inspector{border-left:1px solid var(--border);background:var(--surface);overflow-y:auto;display:flex;flex-direction:column}
+.insp-hd{padding:13px 16px 10px;border-bottom:1px solid var(--hair);position:sticky;top:0;background:var(--surface);z-index:2}
+.insp-hd h2{font-size:14px;font-weight:700}
+.insp-hd p{margin:2px 0 0;font-size:11.5px;color:var(--muted)}
+.insp-body{padding:14px 16px;display:flex;flex-direction:column;gap:16px}
+.field{display:flex;flex-direction:column;gap:5px}
+.field>label{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--muted);font-weight:600}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.row3{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.seg{display:inline-flex;border:1px solid var(--border);border-radius:8px;overflow:hidden;width:100%}
+.seg button{border:0;border-radius:0;border-right:1px solid var(--border);flex:1;padding:7px 6px;font-size:12px}
+.seg button:last-child{border-right:0}
+.seg button.on{background:var(--accent-soft);color:var(--accent);font-weight:600}
+.nudge{display:grid;grid-template-columns:auto 1fr auto;gap:6px;align-items:center}
+.nudge button{width:30px;padding:6px 0;font-family:var(--mono)}
+.grp{border:1px solid var(--hair);border-radius:11px;padding:13px;display:flex;flex-direction:column;gap:12px;background:var(--surface-2)}
+.grp>.eyebrow{margin-bottom:-2px}
+.mini{font-size:11px;color:var(--muted);line-height:1.5}
+.kv{display:flex;justify-content:space-between;font-family:var(--mono);font-size:12px;padding:3px 0;border-bottom:1px solid var(--hair)}
+.kv:last-child{border-bottom:0} .kv b{font-weight:600}
+
+/* jog pad */
+.jogpad{display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);gap:6px;max-width:190px;margin:0 auto}
+.jogpad button{aspect-ratio:1;font-size:16px;font-family:var(--mono);display:grid;place-items:center;padding:0}
+.jogpad .home{font-size:12px}
+.jog-inc{display:flex;gap:5px;flex-wrap:wrap}
+.jog-inc button{flex:1;min-width:44px;font-family:var(--mono);font-size:12px;padding:6px 4px}
+.jog-inc button.on{background:var(--accent);border-color:var(--accent);color:#fff}
+:root[data-theme="dark"] .jog-inc button.on,:root:not([data-theme="light"]) .jog-inc button.on{color:#0b0e12}
+.axcol{display:flex;flex-direction:column;gap:6px}
+.axcol button{font-family:var(--mono);padding:9px 0}
+.cmd-echo{font-family:var(--mono);font-size:12px;background:var(--ink);color:var(--ground);border-radius:8px;padding:8px 10px;word-break:break-all}
+.cmd-echo b{color:var(--ground)}
+
+/* small list/table inside inspector */
+.list{display:flex;flex-direction:column;gap:1px;max-height:280px;overflow-y:auto;border:1px solid var(--hair);border-radius:9px}
+.li{display:grid;gap:8px;align-items:center;padding:7px 9px;font-size:12px;border-bottom:1px solid var(--hair)}
+.li:last-child{border-bottom:0}
+.li:hover{background:var(--surface-2)}
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;font-family:var(--mono);padding:1px 7px;border-radius:999px;background:var(--surface-2);border:1px solid var(--border)}
+
+/* verify table */
+.verify{border-top:1px solid var(--border);background:var(--surface)}
+.vhd{display:flex;align-items:center;gap:14px;padding:11px 18px;border-bottom:1px solid var(--hair);flex-wrap:wrap}
+.vhd h2{font-size:13px;font-weight:700}
+.prog{flex:1;min-width:160px;display:flex;align-items:center;gap:9px}
+.prog .track{flex:1;height:7px;background:var(--surface-2);border-radius:5px;overflow:hidden;border:1px solid var(--hair)}
+.prog .track i{display:block;height:100%;width:0;background:var(--ok);transition:width .25s}
+.prog .lab{font-family:var(--mono);font-size:12px;white-space:nowrap}
+.filters{display:flex;gap:7px;align-items:center;flex-wrap:wrap}
+.filters input[type=search]{width:140px}
+.filters .seg{width:auto}.filters .seg button{flex:none;padding:5px 10px}
+.filters select{width:auto}
+.vtools{display:flex;gap:7px;padding:8px 18px;border-bottom:1px solid var(--hair);flex-wrap:wrap}
+.tbl-scroll{overflow:auto;max-height:340px}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+thead th{position:sticky;top:0;background:var(--surface);text-align:left;font-family:var(--disp);font-weight:700;font-size:10.5px;
+  text-transform:uppercase;letter-spacing:.05em;color:var(--muted);padding:9px 12px;border-bottom:1px solid var(--border);white-space:nowrap;z-index:1}
+tbody td{padding:8px 12px;border-bottom:1px solid var(--hair);white-space:nowrap}
+tbody tr:hover{background:var(--surface-2)}
+tbody tr.sel{background:var(--accent-soft)}
+tbody tr.set td:first-child{box-shadow:inset 3px 0 0 var(--ok)}
+tbody tr.tested td:first-child{box-shadow:inset 3px 0 0 var(--pend)}
+.ref{font-family:var(--mono);font-weight:600}
+.coord{font-family:var(--mono);color:var(--muted);font-variant-numeric:tabular-nums;text-align:right}
+.chip{display:inline-flex;align-items:center;gap:5px;font-size:11px;font-family:var(--mono);padding:2px 8px;border-radius:999px;border:1px solid var(--border);background:var(--surface-2)}
+.chip.side-top{color:var(--top);background:var(--top-soft);border-color:transparent}
+.chip.side-bottom{color:var(--bot);background:var(--bot-soft);border-color:transparent}
+.acts{display:flex;gap:6px;justify-content:flex-end}
+.acts button{padding:4px 9px;font-size:11.5px}
+.btn-test:hover{border-color:var(--pend);color:var(--pend)}
+.btn-set:hover{border-color:var(--ok);color:var(--ok)}
+.st{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-family:var(--disp);font-weight:600}
+.st .d{width:7px;height:7px;border-radius:50%}
+.st.unset{color:var(--muted)}.st.unset .d{background:var(--muted);opacity:.5}
+.st.tested{color:var(--pend)}.st.tested .d{background:var(--pend)}
+.st.set{color:var(--ok)}.st.set .d{background:var(--ok)}
+.empty{padding:32px;text-align:center;color:var(--muted)}
+.passbar{display:flex;align-items:center;gap:12px;padding:9px 18px;border-bottom:1px solid var(--border);background:var(--surface-2);flex-wrap:wrap}
+.sidecards{display:flex;gap:8px}
+.sidecard{display:inline-flex;align-items:center;gap:7px;border:1px solid var(--border);background:var(--surface);border-radius:10px;padding:7px 13px;font-size:13px;cursor:pointer}
+.sidecard b{font-family:var(--mono)}
+.sidecard .pi{font-family:var(--mono);font-size:11px;width:18px;height:18px;border-radius:50%;background:var(--surface-2);display:grid;place-items:center;color:var(--muted)}
+.sidecard.bottom{border-left:3px solid var(--bot)} .sidecard.top{border-left:3px solid var(--top)}
+.sidecard.active{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.sidecard.active .pi{background:var(--accent);color:#fff}
+:root[data-theme="dark"] .sidecard.active .pi,:root:not([data-theme="light"]) .sidecard.active .pi{color:#0b0e12}
+.phint{font-size:11.5px;color:var(--muted);margin-left:auto}
+.drop{position:absolute;inset:0;background:color-mix(in srgb,var(--accent) 12%,var(--ground));border:2px dashed var(--accent);
+  display:none;place-items:center;z-index:20;font-family:var(--disp);font-weight:700;color:var(--accent)}
+.drop.on{display:grid}
+</style>
+
+<header class="top">
+  <div class="top-in">
+    <div class="brand"><div class="t">Placement Studio</div><div class="s" id="jobname">pick-and-place.csv · double-sided</div></div>
+    <div class="stat-inline">
+      <div class="si"><b id="s-board">61</b><span>Per board</span></div>
+      <div class="si"><b id="s-panel">1</b><span>Boards</span></div>
+      <div class="si"><b id="s-total">61</b><span>Placements</span></div>
+    </div>
+    <button id="import" class="primary">↑ Import CSV</button>
+    <input type="file" id="file" accept=".csv,.txt,.pos" hidden>
+    <div class="gate" id="gate"><span class="dot"></span><b id="gate-t">0 / 61 verified</b></div>
+    <button class="theme-btn" id="theme" aria-label="Theme">◐</button>
+  </div>
+</header>
+
+<div class="passbar" id="passbar"></div>
+
+<div class="work">
+  <nav class="rail" id="rail">
+    <button data-tab="board" class="on"><span class="ic">▤</span>Board</button>
+    <button data-tab="panel"><span class="ic">▦</span>Panel</button>
+    <button data-tab="fid"><span class="ic">⌖</span>Fiducial</button>
+    <button data-tab="feeders"><span class="ic">▥</span>Feeders</button>
+    <button data-tab="heads"><span class="ic">⬇</span>Heads</button>
+    <button data-tab="vision"><span class="ic">◉</span>Camera</button>
+    <button data-tab="opt"><span class="ic">⟿</span>Optimize</button>
+    <button data-tab="jog"><span class="ic">✜</span>Jog</button>
+  </nav>
+
+  <div class="center">
+    <div class="canvas-top">
+      <span class="eyebrow">Machine table</span>
+      <span class="chipbtn top" id="tg-top" data-side="top"><span class="sw"></span>Top <b class="mono" id="ct-top"></b></span>
+      <span class="chipbtn bot" id="tg-bot" data-side="bottom"><span class="sw"></span>Bottom <b class="mono" id="ct-bot"></b></span>
+      <span class="chipbtn" id="tg-feed"><span class="sw" style="background:var(--muted)"></span>Feeders</span>
+      <span style="margin-left:auto;display:flex;gap:6px;align-items:center">
+        <button id="v-home" style="padding:5px 11px">⌂ Home 0,0</button>
+        <button id="v-out" style="padding:5px 10px;font-family:var(--mono)" title="Zoom out">−</button>
+        <button id="v-fitb" style="padding:5px 10px" title="Zoom to board">Fit board</button>
+        <button id="v-fitt" style="padding:5px 10px" title="Whole table">Table</button>
+        <button id="v-in" style="padding:5px 10px;font-family:var(--mono)" title="Zoom in">+</button>
+      </span>
+      <span style="font-size:11.5px;color:var(--muted)" id="hovered">hover a part</span>
+    </div>
+    <div class="cv-host" id="cvhost">
+      <canvas id="stage"></canvas>
+      <div class="tip" id="tip"></div>
+      <div class="readout" id="readout">table <b>660 × 430 mm</b> · origin <b id="ro-origin">−230, −150</b></div>
+      <div class="drop" id="drop">Drop a pick-and-place CSV to load</div>
+    </div>
+  </div>
+
+  <aside class="inspector"><div id="insp"></div></aside>
+</div>
+
+<section class="verify">
+  <div class="vhd">
+    <h2>Placement verification</h2>
+    <div class="prog"><div class="track"><i id="prog-fill"></i></div><span class="lab" id="prog-lab">0 / 61 set</span></div>
+    <div class="filters">
+      <div class="seg" id="side-seg"><button data-s="all" class="on">All</button><button data-s="top">Top</button><button data-s="bottom">Bottom</button></div>
+      <select id="pkg-filter"><option value="all">All packages</option></select>
+      <input type="search" id="search" placeholder="Ref or value…">
+    </div>
+  </div>
+  <div class="vtools">
+    <button id="bulk-test">Test all shown</button>
+    <button id="bulk-set">Set all shown</button>
+    <button id="goto-first">Jog to first shown</button>
+    <button id="reset-all" style="margin-left:auto">Reset verification</button>
+  </div>
+  <div class="tbl-scroll">
+    <table><thead><tr>
+      <th>Status</th><th>Ref</th><th>Value</th><th>Package</th><th>Head</th>
+      <th style="text-align:right">X</th><th style="text-align:right">Y</th><th style="text-align:right">Rot</th><th>Side</th><th style="text-align:right">Verify</th>
+    </tr></thead><tbody id="tbody"></tbody></table>
+    <div class="empty" id="empty" hidden>No parts match these filters.</div>
+  </div>
+</section>
+
+<script>const COMPONENTS = [{"ref":"C1","val":"100nF","pkg":"C_0402","x":11.5,"y":-37.6,"rot":0.0,"side":"bottom"},{"ref":"C2","val":"100nF","pkg":"C_0402","x":14.5,"y":-37.6,"rot":0.0,"side":"bottom"},{"ref":"C3","val":"100nF","pkg":"C_0402","x":17.5,"y":-37.6,"rot":0.0,"side":"bottom"},{"ref":"C4","val":"33pF","pkg":"C_0402","x":32.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"C5","val":"10pF","pkg":"C_0402","x":36.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"C6","val":"3.9pF","pkg":"C_0402","x":40.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"C7","val":"1.8pF","pkg":"C_0402","x":20.5,"y":-37.6,"rot":0.0,"side":"bottom"},{"ref":"C8","val":"1uF-VBCKP","pkg":"C_0603","x":44.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"C33_clk","val":"33pF-USIM-CLK","pkg":"C_0402","x":52.0,"y":-31.0,"rot":0.0,"side":"bottom"},{"ref":"C33_data","val":"33pF-USIM-DATA","pkg":"C_0402","x":52.0,"y":-34.0,"rot":0.0,"side":"bottom"},{"ref":"C33_rst","val":"33pF-USIM-RST","pkg":"C_0402","x":52.0,"y":-28.0,"rot":0.0,"side":"bottom"},{"ref":"Cbst","val":"2.2nF-BST","pkg":"C_0402","x":34.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Cin","val":"2.2uF-VIN","pkg":"C_0805","x":30.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Csim","val":"100nF-USIM","pkg":"C_0402","x":20.0,"y":-34.0,"rot":0.0,"side":"bottom"},{"ref":"Cvcc","val":"1uF-VCC","pkg":"C_0603","x":38.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Dvbckp","val":"SS34-VBCKP","pkg":"SOD-123","x":52.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"J4","val":"NSIM-2-C","pkg":"SIM-NANO-PP","x":10.0,"y":-18.0,"rot":0.0,"side":"bottom"},{"ref":"R0","val":"0R-VBAT","pkg":"C_0603","x":24.4,"y":-39.2,"rot":0.0,"side":"bottom"},{"ref":"R0_clk","val":"0R-USIM-CLK","pkg":"C_0402","x":48.0,"y":-31.0,"rot":0.0,"side":"bottom"},{"ref":"R0_data","val":"0R-USIM-DATA","pkg":"C_0402","x":48.0,"y":-34.0,"rot":0.0,"side":"bottom"},{"ref":"R0_rst","val":"0R-USIM-RST","pkg":"C_0402","x":48.0,"y":-28.0,"rot":0.0,"side":"bottom"},{"ref":"R2","val":"4k7-PWR","pkg":"C_0402","x":12.0,"y":-2.8,"rot":0.0,"side":"bottom"},{"ref":"R4","val":"4k7-RST","pkg":"C_0402","x":20.0,"y":-2.8,"rot":0.0,"side":"bottom"},{"ref":"Rfb1","val":"21k5-FB","pkg":"C_0402","x":46.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Rfb2","val":"10k-FB","pkg":"C_0402","x":50.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Rrt","val":"100k-RT","pkg":"C_0402","x":42.0,"y":-42.0,"rot":0.0,"side":"bottom"},{"ref":"Rsim_pu","val":"15k-USIM-DATA","pkg":"C_0402","x":20.0,"y":-31.0,"rot":0.0,"side":"bottom"},{"ref":"Rvbckp","val":"0R-VBCKP","pkg":"C_0402","x":48.0,"y":-20.0,"rot":0.0,"side":"bottom"},{"ref":"TP1","val":"0R-USBBOOT","pkg":"C_0402","x":50.0,"y":-24.0,"rot":0.0,"side":"bottom"},{"ref":"CB1","val":"100uF","pkg":"C_1210","x":58.0,"y":-46.5,"rot":0.0,"side":"top"},{"ref":"CB2","val":"22uF","pkg":"C_0805","x":50.0,"y":-39.5,"rot":0.0,"side":"top"},{"ref":"D1","val":"SS34","pkg":"SOD-123","x":27.0,"y":-46.5,"rot":0.0,"side":"top"},{"ref":"D2","val":"NET","pkg":"C_0603","x":28.0,"y":-2.8,"rot":0.0,"side":"top"},{"ref":"D3","val":"SMBJ58CA","pkg":"SOD-123","x":21.0,"y":-46.5,"rot":0.0,"side":"top"},{"ref":"D4","val":"SS34-OR","pkg":"SOD-123","x":26.0,"y":-41.0,"rot":0.0,"side":"top"},{"ref":"D5","val":"FLYBACK","pkg":"SOD-123","x":56.0,"y":-36.0,"rot":0.0,"side":"top"},{"ref":"D6","val":"STAT","pkg":"C_0603","x":50.0,"y":-28.0,"rot":0.0,"side":"top"},{"ref":"Dchg","val":"CHG","pkg":"C_0603","x":10.0,"y":-43.0,"rot":0.0,"side":"top"},{"ref":"J2","val":"U.FL-LTE","pkg":"ANT-UFL","x":5.0,"y":-45.0,"rot":0.0,"side":"top"},{"ref":"J3","val":"U.FL-GNSS","pkg":"ANT-UFL","x":5.0,"y":-8.0,"rot":0.0,"side":"top"},{"ref":"J6","val":"LIPO-1S","pkg":"SMD-HDR-1x2_P2","x":5.0,"y":-38.0,"rot":0.0,"side":"top"},{"ref":"L1","val":"22uH","pkg":"IND-5x5","x":50.0,"y":-44.0,"rot":0.0,"side":"top"},{"ref":"Q1","val":"2N7002","pkg":"SOT-23","x":50.0,"y":-36.0,"rot":0.0,"side":"top"},{"ref":"R1","val":"1k-NET","pkg":"C_0402","x":32.0,"y":-2.8,"rot":0.0,"side":"top"},{"ref":"R3","val":"1k-STAT","pkg":"C_0402","x":50.0,"y":-32.0,"rot":0.0,"side":"top"},{"ref":"Racc1","val":"100k-ACC","pkg":"C_0805","x":12.0,"y":-7.0,"rot":0.0,"side":"top"},{"ref":"Racc2","val":"10k-ACC","pkg":"C_0805","x":17.0,"y":-7.0,"rot":0.0,"side":"top"},{"ref":"Rdin1","val":"100k-DIN1","pkg":"C_0805","x":28.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"Rdin2","val":"10k-DIN1","pkg":"C_0805","x":32.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"Rdin3","val":"100k-DIN2","pkg":"C_0805","x":36.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"Rdin4","val":"10k-DIN2","pkg":"C_0805","x":40.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"Rgate","val":"100R-GATE","pkg":"C_0402","x":46.0,"y":-36.0,"rot":0.0,"side":"top"},{"ref":"Rprog","val":"2k","pkg":"C_0402","x":20.0,"y":-41.0,"rot":0.0,"side":"top"},{"ref":"Rstat","val":"1k-CHG","pkg":"C_0402","x":32.0,"y":-40.5,"rot":0.0,"side":"top"},{"ref":"Rvin1","val":"100k-VIN","pkg":"C_0805","x":20.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"Rvin2","val":"5.1k-VIN","pkg":"C_0805","x":24.0,"y":-36.5,"rot":0.0,"side":"top"},{"ref":"SW1","val":"PWRKEY","pkg":"BTN-4MM","x":12.0,"y":-2.8,"rot":0.0,"side":"top"},{"ref":"SW2","val":"RESET","pkg":"BTN-4MM","x":20.0,"y":-2.8,"rot":0.0,"side":"top"},{"ref":"U1","val":"EC800M-CN","pkg":"LTE-EC800M-V13","x":38.0,"y":-24.0,"rot":0.0,"side":"top"},{"ref":"U2","val":"LM5164DDAR","pkg":"BUCK-LM5164-DDA-TI","x":40.0,"y":-44.0,"rot":0.0,"side":"top"},{"ref":"U3","val":"MCP73831","pkg":"CHARGER-MCP73831-SOT23-5","x":14.0,"y":-41.0,"rot":0.0,"side":"top"}];
+const FEEDERS=[{"id":1,"part":"","pkg":"","x":-534.04,"y":-405.19,"ang":0.0,"z":-15.0},{"id":2,"part":"","pkg":"","x":-517.03,"y":-405.16,"ang":0.0,"z":-15.0},{"id":3,"part":"","pkg":"","x":-499.7,"y":-405.38,"ang":0.0,"z":-15.0},{"id":4,"part":"","pkg":"","x":-482.34,"y":-405.37,"ang":0.0,"z":-15.0},{"id":5,"part":"","pkg":"","x":-465.75,"y":-405.53,"ang":0.0,"z":-15.0},{"id":6,"part":"","pkg":"","x":-449.17,"y":-405.27,"ang":0.0,"z":-15.0},{"id":7,"part":"","pkg":"","x":-432.18,"y":-405.89,"ang":0.0,"z":-27.0},{"id":8,"part":"","pkg":"","x":-415.8,"y":-405.74,"ang":0.0,"z":-27.0},{"id":9,"part":"","pkg":"","x":-398.76,"y":-405.35,"ang":0.0,"z":-27.0},{"id":10,"part":"C0201/0.1uf","pkg":"C0201","x":-436.15,"y":-402.73,"ang":0.0,"z":-25.0},{"id":11,"part":"","pkg":"","x":-364.33,"y":-405.51,"ang":0.0,"z":-27.0},{"id":12,"part":"CviLuxCF/FFCZIF_C","pkg":"CviLuxCF","x":-346.59,"y":-406.08,"ang":0.0,"z":-15.0},{"id":13,"part":"","pkg":"","x":-330.01,"y":-405.7,"ang":0.0,"z":-15.0},{"id":14,"part":"","pkg":"","x":-311.68,"y":-405.82,"ang":0.0,"z":-15.0},{"id":15,"part":"","pkg":"","x":-295.96,"y":-405.93,"ang":0.0,"z":-15.0},{"id":16,"part":"","pkg":"CviLuxCF","x":-331.72,"y":-405.99,"ang":0.0,"z":-27.0},{"id":17,"part":"","pkg":"","x":-195.2,"y":-406.03,"ang":0.0,"z":-15.0},{"id":18,"part":"","pkg":"","x":-178.55,"y":-405.55,"ang":0.0,"z":-15.0},{"id":19,"part":"","pkg":"","x":-161.08,"y":-405.64,"ang":0.0,"z":-15.0},{"id":20,"part":"","pkg":"","x":-144.63,"y":-405.89,"ang":0.0,"z":-15.0},{"id":21,"part":"","pkg":"","x":-127.61,"y":-405.43,"ang":0.0,"z":-15.0},{"id":22,"part":"","pkg":"","x":-110.55,"y":-405.24,"ang":0.0,"z":-15.0},{"id":23,"part":"","pkg":"","x":-93.8,"y":-405.51,"ang":0.0,"z":-15.0},{"id":24,"part":"","pkg":"","x":-76.45,"y":-405.38,"ang":0.0,"z":-15.0},{"id":25,"part":"","pkg":"","x":-59.9,"y":-405.73,"ang":0.0,"z":-15.0},{"id":26,"part":"","pkg":"","x":-42.86,"y":-405.39,"ang":0.0,"z":-15.0},{"id":27,"part":"","pkg":"","x":-25.63,"y":-405.09,"ang":0.0,"z":-15.0},{"id":28,"part":"","pkg":"","x":-8.86,"y":-404.69,"ang":0.0,"z":-15.0},{"id":29,"part":"","pkg":"","x":8.14,"y":-404.69,"ang":0.0,"z":-15.0},{"id":30,"part":"","pkg":"","x":25.14,"y":-404.69,"ang":0.0,"z":-15.0},{"id":31,"part":"","pkg":"","x":-541.04,"y":41.09,"ang":0.0,"z":-15.0},{"id":32,"part":"","pkg":"","x":-524.04,"y":41.09,"ang":0.0,"z":-15.0},{"id":33,"part":"","pkg":"","x":-507.04,"y":41.09,"ang":0.0,"z":-15.0},{"id":34,"part":"","pkg":"","x":-490.04,"y":41.09,"ang":0.0,"z":-15.0},{"id":35,"part":"","pkg":"","x":-512.8,"y":63.34,"ang":0.0,"z":-15.0},{"id":36,"part":"","pkg":"","x":-495.99,"y":63.53,"ang":0.0,"z":-15.0},{"id":37,"part":"","pkg":"","x":-478.21,"y":63.56,"ang":0.0,"z":-15.0},{"id":38,"part":"","pkg":"","x":-461.88,"y":63.42,"ang":0.0,"z":-15.0},{"id":39,"part":"","pkg":"","x":-443.34,"y":63.91,"ang":0.0,"z":-15.0},{"id":40,"part":"","pkg":"","x":-430.18,"y":64.01,"ang":0.0,"z":-15.0},{"id":41,"part":"","pkg":"","x":-410.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":42,"part":"","pkg":"","x":-393.59,"y":64.07,"ang":0.0,"z":-15.0},{"id":43,"part":"","pkg":"","x":-377.32,"y":63.82,"ang":0.0,"z":-15.0},{"id":44,"part":"","pkg":"","x":-360.03,"y":64.27,"ang":0.0,"z":-15.0},{"id":45,"part":"","pkg":"","x":-342.6,"y":63.81,"ang":0.0,"z":-15.0},{"id":46,"part":"","pkg":"","x":-325.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":47,"part":"","pkg":"","x":-308.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":48,"part":"","pkg":"","x":-291.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":49,"part":"","pkg":"","x":-274.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":50,"part":"","pkg":"","x":-257.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":51,"part":"","pkg":"","x":-244.47,"y":65.41,"ang":0.0,"z":-15.0},{"id":52,"part":"","pkg":"","x":-223.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":53,"part":"","pkg":"","x":-206.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":54,"part":"","pkg":"","x":-189.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":55,"part":"","pkg":"","x":-172.67,"y":63.37,"ang":0.0,"z":-15.0},{"id":56,"part":"","pkg":"","x":-159.41,"y":66.24,"ang":0.0,"z":-15.0},{"id":57,"part":"","pkg":"","x":-143.02,"y":66.25,"ang":0.0,"z":-15.0},{"id":58,"part":"","pkg":"","x":-125.95,"y":64.74,"ang":0.0,"z":-16.0},{"id":59,"part":"","pkg":"","x":-108.95,"y":64.74,"ang":0.0,"z":-15.0},{"id":60,"part":"","pkg":"","x":-92.98,"y":65.28,"ang":0.0,"z":-15.0},{"id":61,"part":"","pkg":"","x":-75.98,"y":65.28,"ang":0.0,"z":-15.0},{"id":62,"part":"","pkg":"","x":-58.98,"y":65.28,"ang":0.0,"z":-15.0},{"id":63,"part":"","pkg":"","x":-41.98,"y":65.28,"ang":0.0,"z":-15.0},{"id":64,"part":"","pkg":"","x":-24.98,"y":65.28,"ang":0.0,"z":-15.0},{"id":65,"part":"","pkg":"","x":554.6,"y":-405.19,"ang":0,"z":-15},{"id":66,"part":"","pkg":"","x":571.61,"y":-405.19,"ang":0,"z":-15},{"id":67,"part":"","pkg":"","x":588.62,"y":-405.19,"ang":0,"z":-15},{"id":68,"part":"","pkg":"","x":605.63,"y":-405.19,"ang":0,"z":-15},{"id":69,"part":"","pkg":"","x":622.64,"y":-405.19,"ang":0,"z":-15},{"id":70,"part":"","pkg":"","x":639.65,"y":-405.19,"ang":0,"z":-15},{"id":71,"part":"","pkg":"","x":656.66,"y":-405.19,"ang":0,"z":-15},{"id":72,"part":"","pkg":"","x":673.67,"y":-405.19,"ang":0,"z":-15},{"id":73,"part":"","pkg":"","x":690.68,"y":-405.19,"ang":0,"z":-15},{"id":74,"part":"","pkg":"","x":707.69,"y":-405.19,"ang":0,"z":-15},{"id":75,"part":"","pkg":"","x":724.7,"y":-405.19,"ang":0,"z":-15},{"id":76,"part":"","pkg":"","x":741.71,"y":-405.19,"ang":0,"z":-15},{"id":77,"part":"","pkg":"","x":758.72,"y":-405.19,"ang":0,"z":-15},{"id":78,"part":"","pkg":"","x":775.73,"y":-405.19,"ang":0,"z":-15},{"id":79,"part":"","pkg":"","x":792.74,"y":-405.19,"ang":0,"z":-15},{"id":80,"part":"","pkg":"","x":809.75,"y":-405.19,"ang":0,"z":-15}];
+const HEADS=[{"head":1,"nozzle":"501","ox":-24.4,"oy":0.1,"oz":0.05},{"head":2,"nozzle":"501","ox":-24.4,"oy":0.0,"oz":0.0},{"head":3,"nozzle":"503","ox":-24.0,"oy":0.1,"oz":0.0},{"head":4,"nozzle":"503","ox":-24.0,"oy":0.0,"oz":0.0},{"head":5,"nozzle":"none","ox":-25.0,"oy":0.1,"oz":-1.1},{"head":6,"nozzle":"505","ox":-24.5,"oy":0.1,"oz":0.0},{"head":7,"nozzle":"505","ox":-24.0,"oy":0.2,"oz":0.28},{"head":8,"nozzle":"503","ox":-25.0,"oy":-0.05,"oz":0.13}];</script>
+<script>
+(function(){
+"use strict";
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];
+const KEY="pnp-studio-v2";
+const PKG_SIZE={"C_0402":[1,.5],"C_0603":[1.6,.8],"C_0805":[2,1.25],"C_1210":[3.2,2.5],"SOD-123":[3.7,1.6],
+ "SOT-23":[2.9,1.3],"IND-5x5":[5,5],"ANT-UFL":[3,3],"BTN-4MM":[4,4],"SIM-NANO-PP":[9,6],"SMD-HDR-1x2_P2":[4,2],
+ "LTE-EC800M-V13":[17,16],"BUCK-LM5164-DDA-TI":[6,5],"CHARGER-MCP73831-SOT23-5":[3,3]};
+const sizeOf=p=>PKG_SIZE[p]||[2,1.5];
+// nozzle recommendation by package (grounded: small parts→small nozzle)
+function recNozzle(pkg){if(/0201|0402/.test(pkg))return"501";if(/0603|SOD|SOT|0805/.test(pkg))return"503";
+  if(/1210|IND|BTN|ANT|HDR/.test(pkg))return"505";return"507";}
+
+let parts=COMPONENTS.slice();
+let order=parts.map((_,i)=>i);           // placement order (optimize reorders)
+const TABLE={xmin:-660,xmax:0,ymin:-430,ymax:0}; // machine travel envelope
+
+let S={
+  tab:"board",
+  // board transform
+  orient:0, rot:0, scale:1, mirrorX:false, mirrorY:false, originX:-230, originY:-150,
+  // panel
+  rows:1, cols:1, stepx:55, stepy:46, skip:{},
+  // fiducials (machine coords)
+  fids:[],
+  // vision + camera
+  redLight:true, whiteLight:true, similarity:80, bottomVision:true, scaleMode:"6.4",
+  camera:"fid", zoom:1, camOffset:{dx:1.24,dy:-0.86,th:2.4}, headCal:{}, fidTeach:[], calHead:1,
+  // table view + machine
+  tableZoom:1, pan:{x:0,y:0}, gantry:{x:0,y:0},
+  // jog
+  inc:1, jogAxis:"XY",
+  // heads (per-head nozzle + rot offset), seeded from machine
+  heads:HEADS.map(h=>({head:h.head,nozzle:h.nozzle,rot:0,z:h.oz,on:h.nozzle!=="none"})),
+  // optimize
+  strategy:"feeder",
+  // assembly pass (front/back separation)
+  firstSide:"bottom", activeSide:"all",
+  // verify + ui
+  verify:{}, showTop:true, showBottom:true, showFeeders:true, sel:null, sideF:"all", pkgF:"all", q:""
+};
+try{const s=JSON.parse(localStorage.getItem(KEY));if(s)S=Object.assign(S,s);}catch(e){}
+parts.forEach(c=>{if(!S.verify[c.ref])S.verify[c.ref]="unset";});
+const save=()=>{try{localStorage.setItem(KEY,JSON.stringify(S));}catch(e){}};
+
+// board bounds + center (local)
+let B,Cx,Cy,BW,BH;
+function recomputeBounds(){const xs=parts.map(c=>c.x),ys=parts.map(c=>c.y);
+  B={x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
+  Cx=(B.x0+B.x1)/2;Cy=(B.y0+B.y1)/2;BW=B.x1-B.x0;BH=B.y1-B.y0;}
+recomputeBounds();
+
+// transform a local part coord -> machine coord for board instance (r,c)
+function machinePos(c,r,cc){
+  let x=c.x-Cx, y=c.y-Cy;
+  if(S.mirrorX)x=-x; if(S.mirrorY)y=-y;
+  const a=(S.orient+S.rot)*Math.PI/180, cos=Math.cos(a), sin=Math.sin(a);
+  let rx=x*cos-y*sin, ry=x*sin+y*cos;
+  rx*=S.scale; ry*=S.scale;
+  return {x:S.originX+cc*S.stepx+rx, y:S.originY-r*S.stepy+ry};
+}
+function headFor(c){ // assign a head whose nozzle matches recommended
+  const want=recNozzle(c.pkg);
+  const h=S.heads.find(h=>h.on&&h.nozzle===want)||S.heads.find(h=>h.on);
+  return h?h.head:"—";
+}
+
+/* ---------- canvas ---------- */
+const cv=$("#stage"),ctx=cv.getContext("2d");let dpr=Math.min(devicePixelRatio||1,2);
+const host=$("#cvhost");
+function css(v){return getComputedStyle(document.documentElement).getPropertyValue(v).trim();}
+let view={s:1,ox:0,oy:0},baseS=1;
+const clamp=(v,a,b)=>Math.max(a,Math.min(b,v));
+function fit(){cv.width=host.clientWidth*dpr;cv.height=host.clientHeight*dpr;draw();}
+function computeView(){const pad=34,W=cv.width/dpr,H=cv.height/dpr;
+  const tw=TABLE.xmax-TABLE.xmin, th=TABLE.ymax-TABLE.ymin;
+  baseS=Math.min((W-2*pad)/tw,(H-2*pad)/th);
+  view.s=baseS*S.tableZoom;
+  const tcx=(TABLE.xmin+TABLE.xmax)/2, tcy=(TABLE.ymin+TABLE.ymax)/2;
+  view.ox=W/2+S.pan.x-(tcx-TABLE.xmin)*view.s;
+  view.oy=H/2+S.pan.y-(TABLE.ymax-tcy)*view.s;}
+function panelBBox(){let xs=[],ys=[];
+  for(let r=0;r<S.rows;r++)for(let cc=0;cc<S.cols;cc++){
+    [machinePos({x:B.x0,y:B.y0},r,cc),machinePos({x:B.x1,y:B.y1},r,cc)].forEach(m=>{xs.push(m.x);ys.push(m.y);});}
+  return {xmin:Math.min(...xs),xmax:Math.max(...xs),ymin:Math.min(...ys),ymax:Math.max(...ys)};}
+function frameBox(b,fill){const W=cv.width/dpr,H=cv.height/dpr;const pad=34;
+  const tw=TABLE.xmax-TABLE.xmin, th=TABLE.ymax-TABLE.ymin;
+  const s0=Math.min((W-2*pad)/tw,(H-2*pad)/th);
+  const bw=(b.xmax-b.xmin)||10, bh=(b.ymax-b.ymin)||10;
+  const need=Math.min((W*fill)/bw,(H*fill)/bh);
+  S.tableZoom=clamp(need/s0,1,40);
+  const s=s0*S.tableZoom, tcx=(TABLE.xmin+TABLE.xmax)/2, tcy=(TABLE.ymin+TABLE.ymax)/2;
+  const bcx=(b.xmin+b.xmax)/2, bcy=(b.ymin+b.ymax)/2;
+  S.pan={x:(tcx-bcx)*s, y:(bcy-tcy)*s};save();draw();}
+function fitBoard(){frameBox(panelBBox(),0.8);}
+function fitTable(){S.tableZoom=1;S.pan={x:0,y:0};save();draw();}
+const SX=mx=>view.ox+(mx-TABLE.xmin)*view.s;   // machine x -> screen (x=0 right)
+const SY=my=>view.oy+(TABLE.ymax-my)*view.s;   // machine y -> screen (y=0 top)
+let hitmap=[];
+function draw(){
+  ctx.setTransform(dpr,0,0,dpr,0,0);const W=cv.width/dpr,H=cv.height/dpr;ctx.clearRect(0,0,W,H);
+  if(S.tab==="vision"){drawCameraView(W,H);return;}
+  computeView();
+  const inkC=css("--ink"),topC=css("--top"),botC=css("--bot"),okC=css("--ok"),pendC=css("--pend"),
+    accC=css("--accent"),borderC=css("--border"),mutedC=css("--muted"),surf=css("--surface");
+  // table area
+  ctx.fillStyle=css("--surface-2");ctx.strokeStyle=borderC;ctx.lineWidth=1;
+  ctx.fillRect(SX(TABLE.xmin),SY(TABLE.ymax),(TABLE.xmax-TABLE.xmin)*view.s,(TABLE.ymax-TABLE.ymin)*view.s);
+  ctx.strokeRect(SX(TABLE.xmin),SY(TABLE.ymax),(TABLE.xmax-TABLE.xmin)*view.s,(TABLE.ymax-TABLE.ymin)*view.s);
+  // grid every 50mm
+  ctx.strokeStyle=css("--hair");ctx.lineWidth=1;ctx.beginPath();
+  for(let gx=0;gx>=TABLE.xmin;gx-=50){ctx.moveTo(SX(gx),SY(TABLE.ymax));ctx.lineTo(SX(gx),SY(TABLE.ymin));}
+  for(let gy=0;gy>=TABLE.ymin;gy-=50){ctx.moveTo(SX(TABLE.xmin),SY(gy));ctx.lineTo(SX(TABLE.xmax),SY(gy));}
+  ctx.stroke();
+  // feeders
+  if(S.showFeeders){ctx.fillStyle=mutedC;
+    FEEDERS.forEach(f=>{const x=SX(f.x),y=SY(f.y);if(x<0||x>W)return;
+      ctx.globalAlpha=.5;ctx.fillRect(x-2,y-6,4,12);ctx.globalAlpha=1;});
+    ctx.fillStyle=mutedC;ctx.font="10px "+css("--mono");ctx.globalAlpha=.7;
+    ctx.fillText("feeders",SX(FEEDERS[0].x),SY(FEEDERS[0].y)+22);ctx.globalAlpha=1;}
+  // boards + parts
+  hitmap=[];
+  for(let r=0;r<S.rows;r++)for(let cc=0;cc<S.cols;cc++){
+    const skipped=S.skip[r+"_"+cc];
+    // board outline from corner parts
+    const c00=machinePos({x:B.x0,y:B.y0},r,cc), c11=machinePos({x:B.x1,y:B.y1},r,cc);
+    const bx=Math.min(SX(c00.x),SX(c11.x)),by=Math.min(SY(c00.y),SY(c11.y));
+    const bw=Math.abs(SX(c11.x)-SX(c00.x)),bh=Math.abs(SY(c11.y)-SY(c00.y));
+    ctx.strokeStyle=skipped?css("--warn"):accC;ctx.lineWidth=1.2;ctx.globalAlpha=skipped?.5:.35;
+    ctx.strokeRect(bx-3,by-3,bw+6,bh+6);ctx.globalAlpha=1;
+    if(skipped){ctx.strokeStyle=css("--warn");ctx.lineWidth=1.4;ctx.beginPath();
+      ctx.moveTo(bx-3,by-3);ctx.lineTo(bx+bw+3,by+bh+3);ctx.moveTo(bx+bw+3,by-3);ctx.lineTo(bx-3,by+bh+3);ctx.stroke();}
+    parts.forEach(c=>{if(c.side==="top"&&!S.showTop)return;if(c.side==="bottom"&&!S.showBottom)return;
+      const m=machinePos(c,r,cc);const x=SX(m.x),y=SY(m.y);
+      const[w,h]=sizeOf(c.pkg);const pw=Math.max(2.5,w*view.s*S.scale),ph=Math.max(2.5,h*view.s*S.scale);
+      const col=c.side==="top"?topC:botC;const st=S.verify[c.ref];
+      ctx.fillStyle=col;ctx.globalAlpha=skipped?.18:(st==="unset"?.6:.95);
+      ctx.fillRect(x-pw/2,y-ph/2,pw,ph);ctx.globalAlpha=1;
+      if(!skipped&&(st==="set"||st==="tested")){ctx.strokeStyle=st==="set"?okC:pendC;ctx.lineWidth=1.5;
+        ctx.strokeRect(x-pw/2-1.5,y-ph/2-1.5,pw+3,ph+3);}
+      if(S.sel===c.ref&&cc===0&&r===0){ctx.strokeStyle=inkC;ctx.lineWidth=2;
+        ctx.beginPath();ctx.arc(x,y,Math.max(pw,ph)/2+6,0,7);ctx.stroke();}
+      hitmap.push({x,y,c,m});
+    });
+  }
+  // fiducials
+  S.fids.forEach((f,i)=>{const x=SX(f.x),y=SY(f.y);ctx.strokeStyle=accC;ctx.lineWidth=1.6;
+    ctx.beginPath();ctx.arc(x,y,7,0,7);ctx.moveTo(x-11,y);ctx.lineTo(x+11,y);ctx.moveTo(x,y-11);ctx.lineTo(x,y+11);ctx.stroke();
+    ctx.fillStyle=accC;ctx.font="bold 10px "+css("--mono");ctx.fillText("F"+(i+1),x+10,y-8);});
+  // origin marker
+  ctx.fillStyle=accC;ctx.beginPath();ctx.arc(SX(S.originX),SY(S.originY),3,0,7);ctx.fill();
+  $("#ro-origin").textContent=S.originX.toFixed(0)+", "+S.originY.toFixed(0);
+  // gantry head position (simulated; Home/jog move it)
+  const gx=SX(S.gantry.x),gy=SY(S.gantry.y);ctx.strokeStyle=css("--warn");ctx.lineWidth=1.5;ctx.globalAlpha=.92;
+  ctx.beginPath();ctx.moveTo(gx-14,gy);ctx.lineTo(gx+14,gy);ctx.moveTo(gx,gy-14);ctx.lineTo(gx,gy+14);ctx.stroke();
+  ctx.beginPath();ctx.arc(gx,gy,6,0,7);ctx.stroke();ctx.globalAlpha=1;
+}
+function drawCameraView(W,H){
+  const fly=S.camera==="fly",cx=W/2,cy=H/2,z=S.zoom||1,pxPerMm=(fly?30:60)*z;
+  ctx.fillStyle=fly?"#090b0f":"#0b1512";ctx.fillRect(0,0,W,H);
+  const ox=cx+S.camOffset.dx*pxPerMm, oy=cy-S.camOffset.dy*pxPerMm;
+  if(fly){
+    ctx.strokeStyle="#2b303a";ctx.lineWidth=2;ctx.beginPath();ctx.arc(ox,oy,30*z,0,7);ctx.stroke();
+    ctx.save();ctx.translate(ox,oy);ctx.rotate(S.camOffset.th*Math.PI/180);
+    const pw=52*z,ph=26*z;ctx.fillStyle="#363c45";ctx.strokeStyle="#5c6470";ctx.lineWidth=1.5;
+    ctx.fillRect(-pw/2,-ph/2,pw,ph);ctx.strokeRect(-pw/2,-ph/2,pw,ph);
+    ctx.fillStyle="#9aa2ac";ctx.fillRect(-pw/2,-ph/2,7*z,ph);ctx.fillRect(pw/2-7*z,-ph/2,7*z,ph);ctx.restore();
+  }else{
+    ctx.fillStyle="#0f2e26";ctx.globalAlpha=.55;ctx.fillRect(cx-190,cy-140,380,280);ctx.globalAlpha=1;
+    ctx.strokeStyle="#1f5a49";ctx.lineWidth=7;ctx.beginPath();ctx.moveTo(cx-150,cy+70);ctx.lineTo(cx+110,cy+70);
+    ctx.moveTo(cx-80,cy-90);ctx.lineTo(cx-80,cy+30);ctx.stroke();
+    ctx.fillStyle="#0a1a15";ctx.beginPath();ctx.arc(ox,oy,22*z,0,7);ctx.fill();
+    ctx.fillStyle="#d9a441";ctx.beginPath();ctx.arc(ox,oy,11*z,0,7);ctx.fill();
+  }
+  // reticle
+  ctx.strokeStyle="#63A6DB";ctx.globalAlpha=.9;ctx.lineWidth=1;ctx.beginPath();
+  ctx.moveTo(0,cy);ctx.lineTo(cx-16,cy);ctx.moveTo(cx+16,cy);ctx.lineTo(W,cy);
+  ctx.moveTo(cx,0);ctx.lineTo(cx,cy-16);ctx.moveTo(cx,cy+16);ctx.lineTo(cx,H);ctx.stroke();
+  [12,26,46].forEach(r=>{ctx.beginPath();ctx.arc(cx,cy,r,0,7);ctx.stroke();});ctx.globalAlpha=1;
+  // offset line
+  if(Math.hypot(ox-cx,oy-cy)>3){ctx.strokeStyle=css("--pend");ctx.setLineDash([5,4]);
+    ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(ox,oy);ctx.stroke();ctx.setLineDash([]);}
+  // scale bar 1mm
+  ctx.strokeStyle="#8a929c";ctx.fillStyle="#8a929c";ctx.font="10px "+css("--mono");
+  ctx.beginPath();ctx.moveTo(18,H-20);ctx.lineTo(18+pxPerMm,H-20);ctx.moveTo(18,H-24);ctx.lineTo(18,H-16);ctx.moveTo(18+pxPerMm,H-24);ctx.lineTo(18+pxPerMm,H-16);ctx.stroke();
+  ctx.fillText("1 mm",18,H-28);
+  ctx.fillStyle="#c9d2dc";ctx.font="11px "+css("--mono");
+  ctx.fillText((fly?"FLY ▲ MV-CU013":"FIDUCIAL ▼ MV-CB060")+"   "+(S.redLight?"RED ":"")+(S.whiteLight?"WHITE ":"")+"  "+z.toFixed(1)+"×",14,20);
+}
+host.addEventListener("mousemove",e=>{if(S.tab==="vision"||dragging){$("#tip").style.opacity="0";return;}
+  const r=cv.getBoundingClientRect();const mx=e.clientX-r.left,my=e.clientY-r.top;
+  let best=null,bd=1e9;hitmap.forEach(h=>{const d=(h.x-mx)**2+(h.y-my)**2;if(d<bd){bd=d;best=h;}});
+  const tip=$("#tip");
+  if(best&&bd<380){const c=best.c;tip.innerHTML=`<b>${c.ref}</b> · ${c.val}<br>${c.pkg} · head ${headFor(c)}<br>machine X ${best.m.x.toFixed(2)}  Y ${best.m.y.toFixed(2)}`;
+    tip.style.left=best.x+"px";tip.style.top=best.y+"px";tip.style.opacity="1";$("#hovered").textContent=c.ref+" — "+c.val;}
+  else{tip.style.opacity="0";$("#hovered").textContent="hover a part";}});
+host.addEventListener("mouseleave",()=>$("#tip").style.opacity="0");
+host.addEventListener("click",e=>{if(S.tab==="vision"||moved){moved=false;return;}
+  const r=cv.getBoundingClientRect();const mx=e.clientX-r.left,my=e.clientY-r.top;
+  let best=null,bd=1e9;hitmap.forEach(h=>{const d=(h.x-mx)**2+(h.y-my)**2;if(d<bd){bd=d;best=h;}});
+  if(best&&bd<380){S.sel=best.c.ref;renderTable();draw();const tr=document.getElementById("row-"+best.c.ref);if(tr)tr.scrollIntoView({block:"center",behavior:"smooth"});}});
+// pan + wheel-zoom + home
+let dragging=false,moved=false,dragStart=null;
+host.addEventListener("mousedown",e=>{if(S.tab==="vision")return;dragging=true;moved=false;dragStart={x:e.clientX,y:e.clientY,px:S.pan.x,py:S.pan.y};});
+window.addEventListener("mousemove",e=>{if(!dragging)return;const dx=e.clientX-dragStart.x,dy=e.clientY-dragStart.y;
+  if(Math.abs(dx)+Math.abs(dy)>3)moved=true;S.pan.x=dragStart.px+dx;S.pan.y=dragStart.py+dy;draw();});
+window.addEventListener("mouseup",()=>{if(dragging){dragging=false;save();}});
+host.addEventListener("wheel",e=>{if(S.tab==="vision")return;e.preventDefault();
+  const r=cv.getBoundingClientRect();const mx=e.clientX-r.left,my=e.clientY-r.top;
+  const mX=(mx-view.ox)/view.s+TABLE.xmin, mY=TABLE.ymax-(my-view.oy)/view.s;
+  S.tableZoom=clamp(S.tableZoom*(e.deltaY<0?1.15:1/1.15),1,40);computeView();
+  S.pan.x+=mx-SX(mX);S.pan.y+=my-SY(mY);save();draw();},{passive:false});
+function homeMachine(){S.gantry={x:0,y:0};echoCmd("home","⌂ Homed → X 0.00  Y 0.00");save();draw();}
+
+/* ---------- inspector tabs ---------- */
+const num=(label,val,step,oninput,attrs="")=>`<div class="field"><label>${label}</label><input type="number" value="${val}" step="${step}" ${attrs} data-oi="${oninput}"></div>`;
+function inspBoard(){return `
+ <div class="grp"><span class="eyebrow">Source</span>
+   <div class="mini">File <b>${S._fname||"pick-and-place.csv"}</b> · ${parts.length} placements, ${new Set(parts.map(p=>p.pkg)).size} packages, double-sided.</div>
+   <button id="i-import" class="primary">↑ Import a different CSV</button></div>
+ <div class="grp"><span class="eyebrow">Orientation</span>
+   <div class="seg" id="i-orient">
+     <button data-o="0" class="${S.orient%180===0?'on':''}">Horizontal</button>
+     <button data-o="90" class="${S.orient%180===90?'on':''}">Vertical</button></div>
+   <div class="row2">
+     <button id="i-rotL">⟲ Rotate −90°</button><button id="i-rotR">⟳ Rotate +90°</button></div>
+   <div class="row2">
+     <button id="i-mx" class="${S.mirrorX?'primary':''}">⇋ Mirror X</button>
+     <button id="i-my" class="${S.mirrorY?'primary':''}">⇅ Mirror Y</button></div>
+ </div>
+ <div class="grp"><span class="eyebrow">Placement on table</span>
+   <div class="row2">${num("Origin X (mm)",S.originX,1,"originX")}${num("Origin Y (mm)",S.originY,1,"originY")}</div>
+   <div class="field"><label>Fine rotation ${S.rot.toFixed(1)}°</label><input type="range" min="-5" max="5" step="0.1" value="${S.rot}" data-oi="rot"></div>
+   <div class="field"><label>Scale ${(S.scale*100).toFixed(1)}%</label><input type="range" min="0.9" max="1.1" step="0.001" value="${S.scale}" data-oi="scale"></div>
+   <button id="i-reset">Reset transform</button>
+ </div>`;}
+function inspPanel(){const boards=S.rows*S.cols;
+ const presets=[[1,1],[1,2],[2,1],[2,2],[2,3],[3,2],[2,5],[4,5],[5,4]];
+ return `<div class="grp"><span class="eyebrow">Auto-detect</span>
+   <div class="mini">${boards===1?"One board, no repeated array in the file (1-up). Set the physical panel below.":"Panel "+S.rows+" × "+S.cols+" = "+boards+" boards; each board's "+parts.length+" parts are replicated."}</div></div>
+  <div class="grp"><span class="eyebrow">Array</span>
+   <div class="field"><label>Common</label><div class="jog-inc">${presets.map(([r,c])=>`<button data-preset="${r},${c}" class="${r===S.rows&&c===S.cols?'on':''}">${r*c}up</button>`).join("")}</div></div>
+   <div class="row2">${num("Rows",S.rows,1,"rows","min=1 max=20")}${num("Columns",S.cols,1,"cols","min=1 max=20")}</div>
+   <div class="row2">${num("Step X (mm)",S.stepx,.1,"stepx")}${num("Step Y (mm)",S.stepy,.1,"stepy")}</div>
+   <div class="mini">Click a board on the table to mark it <b>skip</b> (bad mark). Total placements: <b>${(boards)*parts.length}</b>.</div>
+   ${Object.keys(S.skip).length?`<button id="i-clearskip">Clear ${Object.keys(S.skip).length} skipped</button>`:""}
+  </div>`;}
+function inspFid(){return `<div class="grp"><span class="eyebrow">Fiducials</span>
+   <div class="mini">Alignment needs ≥2 fiducials. On the machine, the down camera teaches each point; here you place them by machine coordinate.</div>
+   ${S.fids.length?`<div class="list">${S.fids.map((f,i)=>`<div class="li" style="grid-template-columns:auto 1fr auto"><span class="badge">F${i+1}</span><span class="mono">${f.x.toFixed(2)}, ${f.y.toFixed(2)}</span><button data-delfid="${i}">✕</button></div>`).join("")}</div>`:`<div class="mini">No fiducials yet.</div>`}
+   <div class="row2">${num("X (mm)","-210",1,"_fx")}${num("Y (mm)","-140",1,"_fy")}</div>
+   <button id="i-addfid" class="primary">+ Add fiducial</button>
+   <div class="seg"><button class="on">2-point</button><button>3-point</button></div>
+  </div>`;}
+function inspFeeders(){const rows=FEEDERS;
+ return `<div class="grp"><span class="eyebrow">Feeder table · ${FEEDERS.length} lanes</span>
+   <div class="mini">Real feeder coordinates from the machine (fdsj.txt), 80-lane capacity. Assign each part's package to a lane.</div>
+   <div class="list">${rows.map(f=>`<div class="li" style="grid-template-columns:auto 1fr auto"><span class="badge">${f.id}</span><span class="mono" style="overflow:hidden;text-overflow:ellipsis">${f.part||f.pkg||"—"}</span><span class="mono" style="color:var(--muted)">${f.x.toFixed(0)},${f.y.toFixed(0)}</span></div>`).join("")}</div>
+  </div>`;}
+function inspHeads(){return `<div class="grp"><span class="eyebrow">8-head gantry · nozzle library</span>
+   <div class="mini">Per head: fitted nozzle, rotation (θ) offset, pick Z offset. Real fitment from the machine (xzsj.txt).</div>
+   <div class="list">${S.heads.map((h,i)=>`<div class="li" style="grid-template-columns:auto 1fr auto auto">
+     <span class="badge">H${h.head}</span>
+     <select data-headnz="${i}" style="width:90px">${["none","501","503","505","507"].map(n=>`<option ${h.nozzle===n?"selected":""}>${n}</option>`).join("")}</select>
+     <input type="number" value="${h.rot}" step="1" data-headrot="${i}" style="width:60px" title="θ offset °">
+     <button data-headon="${i}" class="${h.on?'primary':''}" style="padding:5px 9px">${h.on?"on":"off"}</button>
+   </div>`).join("")}</div>
+   <div class="mini">θ offset rotates the nozzle to match part orientation; pick Z from the fitted nozzle length.</div>
+  </div>`;}
+function inspCamera(){
+ const fly=S.camera==="fly",o=S.camOffset;
+ const centred=Math.abs(o.dx)<0.05&&Math.abs(o.dy)<0.05&&Math.abs(o.th)<0.3;
+ const col=v=>Math.abs(v)<(v===o.th?0.3:0.05)?'var(--ok)':'var(--ink)';
+ const pad=`<div class="jogpad">
+   <span></span><button data-jog="Y+">▲</button><span></span>
+   <button data-jog="X-">◀</button><button class="home" data-jog="C">◎</button><button data-jog="X+">▶</button>
+   <span></span><button data-jog="Y-">▼</button><span></span></div>
+   <div class="row2" style="margin-top:6px"><button data-jog="R-">⟲ θ−</button><button data-jog="R+">⟳ θ+</button></div>`;
+ return `
+ <div class="grp"><span class="eyebrow">Camera</span>
+   <div class="seg" id="i-cam"><button class="${!fly?'on':''}" data-cam="fid">Fiducial ▼ down</button><button class="${fly?'on':''}" data-cam="fly">Fly ▲ up</button></div>
+   <div class="kv"><span>Sensor</span><b>${fly?"MV-CU013 · USB3":"MV-CB060 · GigE"}</b></div>
+   <div class="mini">Live view is centre-stage. On the connected machine this is the real camera stream; here it is a to-scale stand-in so the alignment workflow is exact.</div>
+ </div>
+ <div class="grp"><span class="eyebrow">Offset to crosshair</span>
+   <div class="row3" style="text-align:center">
+     <div><div class="mini">ΔX mm</div><div class="mono" style="font-size:18px;color:${col(o.dx)}">${o.dx.toFixed(3)}</div></div>
+     <div><div class="mini">ΔY mm</div><div class="mono" style="font-size:18px;color:${col(o.dy)}">${o.dy.toFixed(3)}</div></div>
+     <div><div class="mini">Δθ °</div><div class="mono" style="font-size:18px;color:${col(o.th)}">${o.th.toFixed(2)}</div></div>
+   </div>
+   <div style="text-align:center"><span class="badge" style="${centred?'background:var(--ok-soft);color:var(--ok)':'background:var(--pend-soft);color:var(--pend)'};border-color:transparent">${centred?'● centred — within tolerance':'○ jog to centre the crosshair'}</span></div>
+   <div class="field"><label>Jog step (mm / °)</label><div class="jog-inc" id="i-inc">${[0.01,0.05,0.1,1].map(v=>`<button class="${S.inc===v?'on':''}" data-inc="${v}">${v}</button>`).join("")}</div></div>
+   ${pad}
+ </div>
+ ${fly?`<div class="grp"><span class="eyebrow">Nozzle → camera calibration</span>
+   <div class="mini">Jog head <b>H${S.calHead}</b> until its nozzle sits on the crosshair, then store the offset. This is the head-to-camera calibration; do all 8.</div>
+   <div class="field"><label>Head</label><div class="jog-inc">${S.heads.map(h=>`<button data-calhead="${h.head}" class="${S.calHead===h.head?'on':''}">H${h.head}</button>`).join("")}</div></div>
+   <button id="i-sethead" class="primary" ${centred?'':'disabled'}>Set H${S.calHead} offset</button>
+   <div class="field"><label>Calibrated ${Object.keys(S.headCal).length} / 8</label><div style="display:flex;gap:4px;flex-wrap:wrap">${S.heads.map(h=>`<span class="badge" style="${S.headCal[h.head]?'background:var(--ok-soft);color:var(--ok);border-color:transparent':''}">H${h.head}</span>`).join("")}</div></div>
+ </div>`
+ :`<div class="grp"><span class="eyebrow">Teach fiducials</span>
+   <div class="mini">Centre the crosshair on each fiducial mark, then teach it. Alignment needs ≥2.</div>
+   <button id="i-teachfid" class="primary" ${centred?'':'disabled'}>Teach fiducial F${S.fidTeach.length+1}</button>
+   ${S.fidTeach.length?`<div class="list">${S.fidTeach.map((f,i)=>`<div class="li" style="grid-template-columns:auto 1fr"><span class="badge">F${i+1}</span><span class="mono">taught</span></div>`).join("")}</div>`:`<div class="mini">none taught yet</div>`}
+ </div>`}
+ <div class="grp"><span class="eyebrow">Ring light &amp; optics</span>
+   <div class="row2"><button id="i-red" class="${S.redLight?'primary':''}">● Red</button><button id="i-white" class="${S.whiteLight?'primary':''}">○ White</button></div>
+   <div class="field"><label>Zoom ${(S.zoom||1).toFixed(1)}×</label><input type="range" min="1" max="4" step="0.1" value="${S.zoom||1}" data-oi="zoom"></div>
+   <div class="field"><label>Match similarity ${S.similarity}%</label><input type="range" min="40" max="99" value="${S.similarity}" data-oi="similarity"></div>
+   <div class="field"><label>Pixel scale (mm/px)</label><div class="seg" id="i-scalemode">${["1.5","6.4","14.4"].map(s=>`<button class="${S.scaleMode===s?'on':''}" data-sm="${s}">${s}</button>`).join("")}</div></div>
+  </div>`;}
+function inspOpt(){const strat={feeder:"Group by feeder — fewest feeder changes",nozzle:"Group by nozzle — fewest tip changes",nearest:"Nearest-neighbour — shortest travel",asis:"As-is — file order"};
+ return `<div class="grp"><span class="eyebrow">Path optimization</span>
+   <div class="field"><label>Strategy</label><select id="i-strat">${Object.entries(strat).map(([k,v])=>`<option value="${k}" ${S.strategy===k?"selected":""}>${v.split(" — ")[0]}</option>`).join("")}</select></div>
+   <div class="mini">${strat[S.strategy]}</div>
+   <button id="i-runopt" class="primary">Optimize placement order</button>
+   <div class="kv"><span>Est. travel (1 board)</span><b id="opt-travel">—</b></div>
+   <div class="mini">Order feeds the verification list and the run sequence. Placements are also split by side (bottom first, then flip).</div>
+  </div>`;}
+function inspJog(){return `<div class="grp"><span class="eyebrow">Manual jog</span>
+   <div class="field"><label>Axis</label><div class="seg" id="i-jaxis">${["XY","Z","R"].map(a=>`<button class="${S.jogAxis===a?'on':''}" data-ax="${a}">${a}</button>`).join("")}</div></div>
+   <div class="field"><label>Step ${S.jogAxis==="R"?"(deg)":"(mm)"}</label><div class="jog-inc" id="i-inc">${[0.01,0.1,1,10,50].map(v=>`<button class="${S.inc===v?'on':''}" data-inc="${v}">${v}</button>`).join("")}</div></div>
+   <div id="jog-controls"></div>
+   <div class="row2"><button id="j-home">⌂ Home all</button><button id="j-goto">◎ Go to selected</button></div>
+   <div class="field"><label>Command sent</label><div class="cmd-echo" id="cmd-echo">idle — hand on E-Stop before moving</div></div>
+   <div class="mini">Buttons emit the real UDP command (e.g. <b>00-1000x</b>) to the controller when connected — the link validated 2026-09-10. X− = left, X+ = right.</div>
+  </div>`;}
+function jogControls(){
+  if(S.jogAxis==="XY")return `<div class="jogpad">
+    <span></span><button data-jog="Y+">▲</button><span></span>
+    <button data-jog="X-">◀</button><button class="home" data-jog="0">·</button><button data-jog="X+">▶</button>
+    <span></span><button data-jog="Y-">▼</button><span></span></div>`;
+  if(S.jogAxis==="Z")return `<div class="axcol"><button data-jog="Z+">▲ Z up</button><button data-jog="Z-">▼ Z down</button></div>`;
+  return `<div class="axcol"><button data-jog="R+">⟳ θ +</button><button data-jog="R-">⟲ θ −</button></div>`;}
+
+const INSP={board:["Board setup","Import, orientation, and where the board sits on the table",inspBoard],
+ panel:["Panelization","How many boards on the fibre, and the array step",inspPanel],
+ fid:["Fiducials","Alignment marks the camera teaches",inspFid],
+ feeders:["Feeders","Tape/tray lanes and their coordinates",inspFeeders],
+ heads:["Heads & nozzles","8-head gantry, nozzle fitment and θ",inspHeads],
+ vision:["Camera","Live viewfinder — centre nozzles on the camera, teach fiducials",inspCamera],
+ opt:["Optimize","Order placements for speed",inspOpt],
+ jog:["Manual jog","Move the machine by hand, in mm",inspJog]};
+function renderInsp(){const[t,p,fn]=INSP[S.tab];
+  $("#insp").innerHTML=`<div class="insp-hd"><h2>${t}</h2><p>${p}</p></div><div class="insp-body">${fn()}</div>`;
+  if(S.tab==="jog"){$("#jog-controls").innerHTML=jogControls();wireJog();}
+  if(S.tab==="vision")wireCamera();
+  $("#readout").style.display=S.tab==="vision"?"none":"";
+  wireInsp();}
+
+/* generic number/range inputs with data-oi */
+function wireInsp(){
+  $$("#insp [data-oi]").forEach(el=>el.addEventListener("input",e=>{
+    const k=el.dataset.oi;const v=parseFloat(e.target.value);
+    if(k==="_fx"||k==="_fy"){S[k]=v;return;}
+    if(["rows","cols"].includes(k))S[k]=Math.max(1,Math.min(20,v|0));else S[k]=v;
+    if(["rot","scale","similarity"].includes(k)){const lab=el.previousElementSibling;
+      if(lab)lab.textContent=lab.textContent.replace(/[-\d.]+(?=[%°]?$)/,(k==="scale"?(v*100).toFixed(1):v.toFixed(k==="similarity"?0:1)));}
+    save();draw();updateStats();}));
+  // board
+  const on=(id,fn)=>{const el=$(id);if(el)el.onclick=fn;};
+  on("#i-import",()=>$("#file").click());
+  $$("#i-orient button").forEach(b=>b.onclick=()=>{S.orient=+b.dataset.o;renderInsp();save();draw();});
+  on("#i-rotL",()=>{S.orient=(S.orient+270)%360;save();draw();renderInsp();});
+  on("#i-rotR",()=>{S.orient=(S.orient+90)%360;save();draw();renderInsp();});
+  on("#i-mx",()=>{S.mirrorX=!S.mirrorX;save();draw();renderInsp();});
+  on("#i-my",()=>{S.mirrorY=!S.mirrorY;save();draw();renderInsp();});
+  on("#i-reset",()=>{Object.assign(S,{orient:0,rot:0,scale:1,mirrorX:false,mirrorY:false});save();draw();renderInsp();});
+  // panel
+  $$("#insp [data-preset]").forEach(b=>b.onclick=()=>{const[r,c]=b.dataset.preset.split(",").map(Number);S.rows=r;S.cols=c;save();draw();updateStats();renderInsp();});
+  on("#i-clearskip",()=>{S.skip={};save();draw();renderInsp();});
+  // fiducials
+  on("#i-addfid",()=>{const fx=S._fx??-210,fy=S._fy??-140;S.fids.push({x:fx,y:fy});save();draw();renderInsp();});
+  $$("#insp [data-delfid]").forEach(b=>b.onclick=()=>{S.fids.splice(+b.dataset.delfid,1);save();draw();renderInsp();});
+  // heads
+  $$("#insp [data-headnz]").forEach(s=>s.onchange=()=>{S.heads[+s.dataset.headnz].nozzle=s.value;S.heads[+s.dataset.headnz].on=s.value!=="none";save();renderTable();draw();renderInsp();});
+  $$("#insp [data-headrot]").forEach(i=>i.oninput=()=>{S.heads[+i.dataset.headrot].rot=parseFloat(i.value)||0;save();});
+  $$("#insp [data-headon]").forEach(b=>b.onclick=()=>{const h=S.heads[+b.dataset.headon];h.on=!h.on;save();renderTable();renderInsp();});
+  // vision
+  $$("#i-botvis button").forEach((b,i)=>b.onclick=()=>{S.bottomVision=i===0;save();renderInsp();});
+  on("#i-red",()=>{S.redLight=!S.redLight;save();renderInsp();});
+  on("#i-white",()=>{S.whiteLight=!S.whiteLight;save();renderInsp();});
+  $$("#i-scalemode button").forEach(b=>b.onclick=()=>{S.scaleMode=b.dataset.sm;save();renderInsp();});
+  // optimize
+  const strat=$("#i-strat");if(strat)strat.onchange=()=>{S.strategy=strat.value;save();renderInsp();};
+  on("#i-runopt",runOptimize);
+  if(S.tab==="opt")computeTravel();
+}
+function wireJog(){
+  $$("#i-jaxis button").forEach(b=>b.onclick=()=>{S.jogAxis=b.dataset.ax;save();renderInsp();});
+  $$("#i-inc button").forEach(b=>b.onclick=()=>{S.inc=+b.dataset.inc;save();renderInsp();});
+  $$("#jog-controls [data-jog]").forEach(b=>b.onclick=()=>doJog(b.dataset.jog));
+  $("#j-home").onclick=()=>echoCmd("home","⌂ Home all axes");
+  $("#j-goto").onclick=()=>{if(!S.sel){echoCmd("—","select a part first");return;}
+    const c=parts.find(p=>p.ref===S.sel);const m=machinePos(c,0,0);
+    echoCmd("goto","◎ "+c.ref+" → X "+m.x.toFixed(2)+"  Y "+m.y.toFixed(2));};
+}
+function doJog(dir){
+  if(S.tab==="vision"){const st=S.inc,o=S.camOffset;
+    if(dir==="C"){o.dx=0;o.dy=0;o.th=0;}
+    else if(dir[0]==="X")o.dx=+(o.dx+(dir[1]==="+"?st:-st)).toFixed(3);
+    else if(dir[0]==="Y")o.dy=+(o.dy+(dir[1]==="+"?st:-st)).toFixed(3);
+    else if(dir[0]==="R")o.th=+(o.th+(dir[1]==="+"?st:-st)).toFixed(2);
+    save();renderInsp();draw();return;}
+  if(dir==="0"||dir==="C"){echoCmd("—","centred");return;}
+  const ax=dir[0], sign=dir[1]==="+"?1:-1, v=S.inc*sign;let cmd="";
+  if(ax==="X"){cmd="00"+Math.round(v*100)+"x";S.gantry.x=clamp(S.gantry.x+v,TABLE.xmin,TABLE.xmax);}
+  else if(ax==="Y"){cmd="00"+Math.round(v*100)+"y";S.gantry.y=clamp(S.gantry.y+v,TABLE.ymin,TABLE.ymax);}
+  else if(ax==="Z")cmd="Z "+v.toFixed(2)+"mm (port 2000 — not yet captured)";
+  else cmd="R "+v.toFixed(1)+"° (port 2000 — not yet captured)";
+  const human=ax==="X"?(sign>0?"right":"left"):ax==="Y"?(sign>0?"back":"front"):ax==="Z"?(sign>0?"up":"down"):(sign>0?"CW":"CCW");
+  echoCmd(cmd,(ax==="X"||ax==="Y"?`send <b>${cmd}</b>`:cmd)+`  ·  ${Math.abs(v)}${ax==="R"?"°":"mm"} ${human}`);save();draw();
+}
+function echoCmd(_c,html){const el=$("#cmd-echo");if(el)el.innerHTML=html;}
+function randOffset(){return {dx:+(Math.random()*3.4-1.7).toFixed(3),dy:+(Math.random()*3.4-1.7).toFixed(3),th:+(Math.random()*5-2.5).toFixed(2)};}
+function wireCamera(){
+  $$("#i-cam button").forEach(b=>b.onclick=()=>{S.camera=b.dataset.cam;S.camOffset=randOffset();save();renderInsp();draw();});
+  $$("#insp [data-calhead]").forEach(b=>b.onclick=()=>{S.calHead=+b.dataset.calhead;S.camOffset=S.headCal[S.calHead]?Object.assign({},S.headCal[S.calHead]):randOffset();save();renderInsp();draw();});
+  $$("#i-inc button").forEach(b=>b.onclick=()=>{S.inc=+b.dataset.inc;save();renderInsp();});
+  $$("#insp [data-jog]").forEach(b=>b.onclick=()=>doJog(b.dataset.jog));
+  const sh=$("#i-sethead");if(sh)sh.onclick=()=>{S.headCal[S.calHead]=Object.assign({},S.camOffset);
+    const next=S.heads.map(h=>h.head).find(h=>!S.headCal[h]);if(next){S.calHead=next;S.camOffset=randOffset();}save();renderInsp();draw();};
+  const tf=$("#i-teachfid");if(tf)tf.onclick=()=>{S.fidTeach.push(Object.assign({},S.camOffset));
+    S.fids.push({x:+(S.originX+(Math.random()*40-20)).toFixed(1),y:+(S.originY+(Math.random()*30-15)).toFixed(1)});
+    S.camOffset=randOffset();save();renderInsp();draw();};
+}
+
+/* ---------- optimize ---------- */
+function seq(){ // returns part indices in placement order for one board
+  let idx=parts.map((_,i)=>i);
+  const sideRank=i=>parts[i].side===S.firstSide?0:1;
+  if(S.strategy==="asis"){}
+  else if(S.strategy==="nearest"){
+    const used=new Set();let cur={x:S.originX,y:S.originY};const out=[];
+    const pool=idx.slice();
+    while(pool.length){let bi=0,bd=1e18;pool.forEach((pi,k)=>{const m=machinePos(parts[pi],0,0);
+      const d=(m.x-cur.x)**2+(m.y-cur.y)**2;if(d<bd){bd=d;bi=k;}});
+      const pi=pool.splice(bi,1)[0];out.push(pi);cur=machinePos(parts[pi],0,0);}
+    idx=out;
+  } else if(S.strategy==="feeder"){idx.sort((a,b)=>recNozzle(parts[a].pkg).localeCompare(recNozzle(parts[b].pkg))||parts[a].pkg.localeCompare(parts[b].pkg));}
+  else if(S.strategy==="nozzle"){idx.sort((a,b)=>headFor(parts[a])-headFor(parts[b]));}
+  idx.sort((a,b)=>sideRank(a)-sideRank(b)); // side split preserved as primary
+  return idx;
+}
+function computeTravel(){const s=seq();let d=0,cur={x:S.originX,y:S.originY};
+  s.forEach(pi=>{const m=machinePos(parts[pi],0,0);d+=Math.hypot(m.x-cur.x,m.y-cur.y);cur=m;});
+  const el=$("#opt-travel");if(el)el.textContent=(d/1000).toFixed(2)+" m";}
+function runOptimize(){order=seq();save();renderTable();computeTravel();
+  $("#hovered").textContent="order optimised · "+S.strategy;}
+
+/* ---------- stats + verify ---------- */
+const sideCount={top:0,bottom:0};function recount(){sideCount.top=sideCount.bottom=0;parts.forEach(c=>sideCount[c.side]++);}
+recount();
+function updateStats(){const boards=S.rows*S.cols;
+  $("#s-board").textContent=parts.length;$("#s-panel").textContent=boards;$("#s-total").textContent=boards*parts.length;
+  $("#ct-top").textContent=sideCount.top;$("#ct-bot").textContent=sideCount.bottom;}
+function shown(){return order.map(i=>parts[i]).filter(c=>{
+  if(S.sideF!=="all"&&c.side!==S.sideF)return false;
+  if(S.pkgF!=="all"&&c.pkg!==S.pkgF)return false;
+  if(S.q){const q=S.q.toLowerCase();if(!(c.ref.toLowerCase().includes(q)||c.val.toLowerCase().includes(q)))return false;}
+  return true;});}
+function stEl(st){return `<span class="st ${st}"><span class="d"></span>${st==="set"?"Set":st==="tested"?"Tested":"Not set"}</span>`;}
+function renderTable(){const rows=shown();const tb=$("#tbody");tb.innerHTML="";$("#empty").hidden=rows.length>0;
+  rows.forEach(c=>{const st=S.verify[c.ref];const tr=document.createElement("tr");tr.id="row-"+c.ref;
+    tr.className=(st!=="unset"?st:"")+(S.sel===c.ref?" sel":"");
+    tr.innerHTML=`<td>${stEl(st)}</td><td class="ref">${c.ref}</td><td>${c.val}</td>
+      <td><span class="chip">${c.pkg}</span></td><td class="mono" style="color:var(--muted)">H${headFor(c)}</td>
+      <td class="coord">${c.x.toFixed(2)}</td><td class="coord">${c.y.toFixed(2)}</td><td class="coord">${c.rot.toFixed(0)}°</td>
+      <td><span class="chip side-${c.side}">${c.side}</span></td>
+      <td><div class="acts"><button class="btn-test" data-t="${c.ref}">Test</button><button class="btn-set" data-set="${c.ref}">${st==="set"?"Unset":"Set"}</button></div></td>`;
+    tr.addEventListener("mouseenter",()=>{S.sel=c.ref;draw();});
+    tb.appendChild(tr);});
+  tb.querySelectorAll("[data-t]").forEach(b=>b.onclick=()=>{const r=b.dataset.t;if(S.verify[r]!=="set")S.verify[r]="tested";S.sel=r;
+    if(S.tab==="jog"){const c=parts.find(p=>p.ref===r);const m=machinePos(c,0,0);echoCmd("goto","◎ "+r+" → X "+m.x.toFixed(2)+" Y "+m.y.toFixed(2));}
+    persist();});
+  tb.querySelectorAll("[data-set]").forEach(b=>b.onclick=()=>{const r=b.dataset.set;S.verify[r]=S.verify[r]==="set"?"tested":"set";S.sel=r;persist();});
+}
+function renderProgress(){const setN=parts.filter(c=>S.verify[c.ref]==="set").length,N=parts.length;
+  $("#prog-fill").style.width=(setN/N*100)+"%";$("#prog-lab").textContent=setN+" / "+N+" set";
+  $("#gate-t").textContent=setN+" / "+N+" verified";$("#gate").classList.toggle("ready",setN===N&&N>0);}
+function persist(){save();renderTable();renderProgress();draw();}
+function setActiveSide(side){S.activeSide=side;S.showTop=side!=="bottom";S.showBottom=side!=="top";S.sideF=side;
+  const t=$("#tg-top"),b=$("#tg-bot");if(t)t.classList.toggle("off",!S.showTop);if(b)b.classList.toggle("off",!S.showBottom);
+  $$("#side-seg button").forEach(x=>x.classList.toggle("on",x.dataset.s===side));
+  save();renderPass();renderTable();draw();}
+function renderPass(){const bN=sideCount.bottom,tN=sideCount.top,first=S.firstSide;
+  const bIdx=first==="bottom"?"1":"2",tIdx=first==="top"?"1":"2";
+  const card=(side,idx,n)=>`<button class="sidecard ${side} ${S.activeSide===side?'active':''}" data-side="${side}"><span class="pi">${idx}</span>${side==="bottom"?"Bottom":"Top"} <b>${n}</b></button>`;
+  const el=$("#passbar");if(!el)return;
+  el.innerHTML=`<span class="eyebrow">Assembly pass</span>
+    <div class="seg" id="pass-order" style="width:auto"><button data-first="bottom" class="${first==="bottom"?'on':''}" style="flex:none;padding:6px 11px">Bottom first</button><button data-first="top" class="${first==="top"?'on':''}" style="flex:none;padding:6px 11px">Top first</button></div>
+    <div class="sidecards">${first==="bottom"?card("bottom",bIdx,bN)+card("top",tIdx,tN):card("top",tIdx,tN)+card("bottom",bIdx,bN)}
+      <button class="sidecard all ${S.activeSide==='all'?'active':''}" data-side="all"><span class="pi">◈</span>Both <b>${bN+tN}</b></button></div>
+    <span class="phint">Place side 1, flip the board, then side 2 — pick which side to set up now.</span>`;
+  $$("#pass-order button").forEach(b=>b.onclick=()=>{S.firstSide=b.dataset.first;save();renderPass();});
+  el.querySelectorAll(".sidecard").forEach(b=>b.onclick=()=>setActiveSide(b.dataset.side));}
+
+/* ---------- import ---------- */
+function parseCSV(text){const lines=text.split(/\r?\n/).filter(l=>l.trim());
+  const head=lines[0].split(",").map(h=>h.replace(/"/g,"").trim().toLowerCase());
+  const gi=(...names)=>head.findIndex(h=>names.some(n=>h===n||h.includes(n)));
+  const iRef=gi("ref","designator","refdes"),iVal=gi("val","value","comment"),iPkg=gi("package","footprint","pattern"),
+    iX=gi("posx","x","mid x","ref x"),iY=gi("posy","y","mid y","ref y"),iR=gi("rot","rotation"),iS=gi("side","layer");
+  const out=[];
+  for(let k=1;k<lines.length;k++){const p=lines[k].match(/("[^"]*"|[^,]+)/g);if(!p)continue;
+    const g=i=>i>=0&&p[i]?p[i].replace(/"/g,"").trim():"";
+    const x=parseFloat(g(iX)),y=parseFloat(g(iY));if(isNaN(x)||isNaN(y))continue;
+    let side=g(iS).toLowerCase();side=side.includes("bot")||side.includes("b")&&side.length<3?"bottom":side.includes("top")?"top":(side||"top");
+    out.push({ref:g(iRef)||("P"+k),val:g(iVal),pkg:g(iPkg)||"?",x,y,rot:parseFloat(g(iR))||0,side:side==="bottom"?"bottom":"top"});}
+  return out;}
+function loadParts(list,fname){if(!list.length){alert("No placements found in that file. Expected columns like Ref, Val, Package, PosX, PosY, Rot, Side.");return;}
+  parts=list;order=parts.map((_,i)=>i);S._fname=fname;S.verify={};parts.forEach(c=>S.verify[c.ref]="unset");
+  recomputeBounds();recount();
+  // rebuild pkg filter
+  const sel=$("#pkg-filter");sel.innerHTML='<option value="all">All packages</option>';
+  [...new Set(parts.map(p=>p.pkg))].sort().forEach(p=>{const o=document.createElement("option");o.value=p;o.textContent=p;sel.appendChild(o);});
+  $("#jobname").textContent=fname+" · "+parts.length+" parts";
+  S.activeSide="all";save();updateStats();renderInsp();renderTable();renderProgress();renderPass();fitBoard();}
+$("#import").onclick=()=>$("#file").click();
+$("#file").onchange=e=>{const f=e.target.files[0];if(!f)return;const rd=new FileReader();
+  rd.onload=()=>loadParts(parseCSV(rd.result),f.name);rd.readAsText(f);};
+// drag/drop
+["dragenter","dragover"].forEach(ev=>host.addEventListener(ev,e=>{e.preventDefault();$("#drop").classList.add("on");}));
+["dragleave","drop"].forEach(ev=>host.addEventListener(ev,e=>{e.preventDefault();if(ev!=="drop"&&e.relatedTarget&&host.contains(e.relatedTarget))return;$("#drop").classList.remove("on");}));
+host.addEventListener("drop",e=>{const f=e.dataTransfer.files[0];if(f){const rd=new FileReader();rd.onload=()=>loadParts(parseCSV(rd.result),f.name);rd.readAsText(f);}});
+
+/* skip-board click (panel tab) */
+host.addEventListener("click",e=>{if(S.tab!=="panel"||S.rows*S.cols<2)return;
+  const r=cv.getBoundingClientRect();const mx=e.clientX-r.left,my=e.clientY-r.top;
+  for(let rr=0;rr<S.rows;rr++)for(let cc=0;cc<S.cols;cc++){
+    const c00=machinePos({x:B.x0,y:B.y0},rr,cc),c11=machinePos({x:B.x1,y:B.y1},rr,cc);
+    const bx=Math.min(SX(c00.x),SX(c11.x))-3,by=Math.min(SY(c00.y),SY(c11.y))-3;
+    const bw=Math.abs(SX(c11.x)-SX(c00.x))+6,bh=Math.abs(SY(c11.y)-SY(c00.y))+6;
+    if(mx>=bx&&mx<=bx+bw&&my>=by&&my<=by+bh){const key=rr+"_"+cc;
+      if(S.skip[key])delete S.skip[key];else S.skip[key]=1;save();draw();renderInsp();return;}}
+});
+
+/* ---------- wiring ---------- */
+$("#rail").querySelectorAll("button").forEach(b=>b.onclick=()=>{
+  $("#rail").querySelectorAll("button").forEach(x=>x.classList.remove("on"));b.classList.add("on");S.tab=b.dataset.tab;save();renderInsp();});
+$("#theme").onclick=()=>{const r=document.documentElement;const cur=r.getAttribute("data-theme")||(matchMedia("(prefers-color-scheme:dark)").matches?"dark":"light");
+  r.setAttribute("data-theme",cur==="dark"?"light":"dark");draw();};
+$("#tg-top").onclick=()=>{S.showTop=!S.showTop;$("#tg-top").classList.toggle("off",!S.showTop);save();draw();};
+$("#tg-bot").onclick=()=>{S.showBottom=!S.showBottom;$("#tg-bot").classList.toggle("off",!S.showBottom);save();draw();};
+$("#tg-feed").onclick=()=>{S.showFeeders=!S.showFeeders;$("#tg-feed").classList.toggle("off",!S.showFeeders);save();draw();};
+function zoomBy(f){const W=cv.width/dpr,H=cv.height/dpr,cx=W/2,cy=H/2;
+  const mX=(cx-view.ox)/view.s+TABLE.xmin, mY=TABLE.ymax-(cy-view.oy)/view.s;
+  S.tableZoom=clamp(S.tableZoom*f,1,40);computeView();S.pan.x+=cx-SX(mX);S.pan.y+=cy-SY(mY);save();draw();}
+$("#v-home").onclick=homeMachine;
+$("#v-in").onclick=()=>zoomBy(1.3);$("#v-out").onclick=()=>zoomBy(1/1.3);
+$("#v-fitb").onclick=fitBoard;$("#v-fitt").onclick=fitTable;
+$("#side-seg").querySelectorAll("button").forEach(b=>b.onclick=()=>setActiveSide(b.dataset.s));
+$("#pkg-filter").onchange=e=>{S.pkgF=e.target.value;renderTable();};
+$("#search").oninput=e=>{S.q=e.target.value;renderTable();};
+$("#bulk-test").onclick=()=>{shown().forEach(c=>{if(S.verify[c.ref]!=="set")S.verify[c.ref]="tested";});persist();};
+$("#bulk-set").onclick=()=>{shown().forEach(c=>S.verify[c.ref]="set");persist();};
+$("#reset-all").onclick=()=>{if(confirm("Reset all verification?")){parts.forEach(c=>S.verify[c.ref]="unset");persist();}};
+$("#goto-first").onclick=()=>{const r=shown()[0];if(!r)return;S.sel=r.ref;S.tab="jog";$("#rail").querySelectorAll("button").forEach(x=>x.classList.toggle("on",x.dataset.tab==="jog"));renderInsp();
+  const m=machinePos(r,0,0);echoCmd("goto","◎ "+r.ref+" → X "+m.x.toFixed(2)+" Y "+m.y.toFixed(2));renderTable();draw();};
+
+// init pkg filter
+[...new Set(parts.map(p=>p.pkg))].sort().forEach(p=>{const o=document.createElement("option");o.value=p;o.textContent=p;$("#pkg-filter").appendChild(o);});
+$("#tg-top").classList.toggle("off",!S.showTop);$("#tg-bot").classList.toggle("off",!S.showBottom);$("#tg-feed").classList.toggle("off",!S.showFeeders);
+renderInsp();updateStats();renderTable();renderProgress();renderPass();
+new ResizeObserver(fit).observe(host);fit();fitBoard();
+})();
+</script>

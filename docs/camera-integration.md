@@ -186,6 +186,34 @@ generate them with `bindgen` rather than hand-typing, so the field layout is the
 a guess. The matcher side loads the migrated `.shm` shape models via Halcon
 `read_shape_model` / `find_shape_model`.
 
+## Standards compliance & throughput (owner, 2026-09-10: use the full HikRobot standard)
+
+The binding must follow the **HikRobot / GenICam stack to the letter** — not a minimal
+"grab a frame" shim — so acquisition runs at full rate and in lock-step with motion for the
+fastest possible pick-and-place:
+
+- **GenICam SFNC** for every camera setting through the node map (`MV_CC_SetEnumValue` /
+  `SetFloatValue` / `SetIntValue`): `PixelFormat`, `ExposureTime`/`ExposureAuto=Off` (fixed
+  for deterministic timing), `Gain`, `AcquisitionMode=Continuous`, `TriggerMode`,
+  `TriggerSource`, `AcquisitionFrameRate`. No magic registers.
+- **Transport per bus:** the fiducial camera is **GigE Vision** (packet size to the NIC MTU
+  via `GevSCPSPacketSize=8192` with jumbo frames, `GevSCPD` inter-packet delay tuned,
+  resend enabled); the fly camera is **USB3 Vision** (raised `usbfs_memory_mb`, dedicated
+  controller). Both through the one `libMvCameraControl`.
+- **Hardware trigger for fly-vision** (`TriggerMode=On`, `TriggerSource=Line0`, debounced),
+  fired by the controller as the nozzle crosses the camera — image on the move, never stop.
+- **Zero-copy, callback acquisition:** register `MV_CC_RegisterImageCallBackEx` (or
+  `GetImageBuffer`/`FreeImageBuffer`) and match on the frame; avoid `GetOneFrameTimeout`
+  polling. Read frame timestamp/ID from **chunk data** so each frame ties to the exact
+  motion state.
+- **Throughput budget:** the fly camera is 201 fps global-shutter and the fiducial camera
+  ~19 fps at 6 MP — size the pipeline so vision is never the cycle-time bottleneck; the
+  alignment result must be ready before the head arrives at place.
+
+These are recorded so the FFI is written to the standard the first time; the studio's
+Camera tab (`webui/placement-studio.html`) already models the operator side of this
+(per-head nozzle→camera calibration, fiducial teach, light, similarity, pixel scale).
+
 ## Calibration — the open gap, and which model is authoritative
 
 Each camera needs a pixel→machine transform. There are **two sources in the legacy data,

@@ -34,10 +34,7 @@ impl HomMat2D {
     /// Map a pixel coordinate through the transform to machine millimetres.
     #[must_use]
     pub fn apply(&self, x: f64, y: f64) -> (f64, f64) {
-        (
-            self.m00 * x + self.m01 * y + self.m02,
-            self.m10 * x + self.m11 * y + self.m12,
-        )
+        (self.m00 * x + self.m01 * y + self.m02, self.m10 * x + self.m11 * y + self.m12)
     }
 
     /// The diagonal scale factors `(m00, m11)` — roughly mm per pixel — a useful sanity
@@ -86,12 +83,8 @@ impl std::error::Error for TupError {}
 /// [`TupError`] on a missing/malformed count line or element.
 pub fn parse_values(text: &str) -> Result<Vec<f64>, TupError> {
     let mut lines = text.lines();
-    let count: usize = lines
-        .next()
-        .ok_or(TupError::Empty)?
-        .trim()
-        .parse()
-        .map_err(|_| TupError::BadCount)?;
+    let count: usize =
+        lines.next().ok_or(TupError::Empty)?.trim().parse().map_err(|_| TupError::BadCount)?;
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
         let line = lines.next().ok_or(TupError::BadElement(i))?;
@@ -114,14 +107,9 @@ pub fn parse_values(text: &str) -> Result<Vec<f64>, TupError> {
 pub fn parse_hom_mat2d(text: &str) -> Result<HomMat2D, TupError> {
     let v = parse_values(text)?;
     match v.as_slice() {
-        [m00, m01, m02, m10, m11, m12] => Ok(HomMat2D {
-            m00: *m00,
-            m01: *m01,
-            m02: *m02,
-            m10: *m10,
-            m11: *m11,
-            m12: *m12,
-        }),
+        [m00, m01, m02, m10, m11, m12] => {
+            Ok(HomMat2D { m00: *m00, m01: *m01, m02: *m02, m10: *m10, m11: *m11, m12: *m12 })
+        }
         other => Err(TupError::NotHomMat2D(other.len())),
     }
 }

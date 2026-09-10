@@ -55,10 +55,7 @@ impl MotionTracker {
     /// closed-loop with [`MotionTracker::set_feedback`] as their scales come online.
     #[must_use]
     pub fn new(workspaces: impl IntoIterator<Item = AxisWorkspace>) -> Self {
-        Self {
-            workspace: workspaces.into_iter().map(|w| (w.axis, w)).collect(),
-            ..Self::default()
-        }
+        Self { workspace: workspaces.into_iter().map(|w| (w.axis, w)).collect(), ..Self::default() }
     }
 
     /// Configure an axis's feedback capability. Set [`AxisFeedback::Closed`] only for an
@@ -136,7 +133,10 @@ impl MotionTracker {
             .map(|&axis| AxisProof {
                 axis,
                 feedback: self.feedback_of(axis),
-                commanded_within_workspace: match (self.commanded.get(&axis), self.workspace.get(&axis)) {
+                commanded_within_workspace: match (
+                    self.commanded.get(&axis),
+                    self.workspace.get(&axis),
+                ) {
                     (Some(&sp), Some(ws)) => ws.contains(sp),
                     // Nothing commanded yet, or no workspace configured: cannot refuse.
                     _ => true,
@@ -145,10 +145,7 @@ impl MotionTracker {
                 firmware_accepted_setpoint: !self.rejected.contains(&axis),
             })
             .collect();
-        MotionProof {
-            axes,
-            quarantined_axes: self.quarantined.clone(),
-        }
+        MotionProof { axes, quarantined_axes: self.quarantined.clone() }
     }
 }
 

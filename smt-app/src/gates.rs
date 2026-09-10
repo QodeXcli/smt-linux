@@ -69,7 +69,13 @@ pub fn evaluate(inputs: &GateInputs) -> Vec<GateVerdict> {
         ),
         None => (
             false,
-            "no operator has acknowledged that the only stop available is a software one"
+            // ⚠ Names what is actually residual on this machine. The E-stop was
+            // confirmed working on 2026-09-07 (`docs/SAFETY-RESIDUALS.md`), so the old
+            // wording — "the only stop available is a software one" — became false, and
+            // a false safety message trains the operator to dismiss the real ones.
+            "no operator has acknowledged the standing residuals: the only stop that \
+             does not run through this software needs a person to press it, and the \
+             wiring is single-channel, unmonitored and unguarded"
                 .to_owned(),
         ),
     };

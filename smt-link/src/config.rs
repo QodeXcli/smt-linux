@@ -50,7 +50,9 @@ mod tests {
     #[test]
     fn a_fully_matching_configuration_is_valid() {
         let p = configuration_proof_from(true, true, true);
-        assert!(p.profile_hash_matches && p.policy_fingerprint_matches && p.calibration_within_validity);
+        assert!(
+            p.profile_hash_matches && p.policy_fingerprint_matches && p.calibration_within_validity
+        );
     }
 
     #[test]

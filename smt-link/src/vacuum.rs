@@ -33,12 +33,7 @@ impl VacuumTracker {
     /// with no pick in flight, so its verdict is silent until a pick begins.
     #[must_use]
     pub fn new(switch: VacuumSwitch) -> Self {
-        Self {
-            switch,
-            phase: PickPhase::Idle,
-            breadth: None,
-            last: None,
-        }
+        Self { switch, phase: PickPhase::Idle, breadth: None, last: None }
     }
 
     /// Begin a pick at a stated [`PickBreadth`]. The breadth scopes what the shared switch

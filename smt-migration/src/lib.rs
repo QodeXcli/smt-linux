@@ -52,10 +52,10 @@ pub mod feeder;
 pub mod machine;
 pub mod nozzle;
 pub mod optics;
-/// HALCON `.tup` parser: the authoritative camera HomMat2D model (closes the distortion gap).
-pub mod tup;
 pub mod package;
 pub mod panel;
+/// HALCON `.tup` parser: the authoritative camera HomMat2D model (closes the distortion gap).
+pub mod tup;
 pub mod vacuum;
 
 pub mod bridge;

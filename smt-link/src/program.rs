@@ -106,10 +106,9 @@ impl Program {
             let ln = idx + 1;
             let mut w = line.split_whitespace();
             let op = match w.next().unwrap_or("") {
-                "movexy" => MachineOp::MoveXy {
-                    x_units: num(&mut w, ln)?,
-                    y_units: num(&mut w, ln)?,
-                },
+                "movexy" => {
+                    MachineOp::MoveXy { x_units: num(&mut w, ln)?, y_units: num(&mut w, ln)? }
+                }
                 "jog" => {
                     let axis = match w.next() {
                         Some("x") => Axis::X,
@@ -120,7 +119,9 @@ impl Program {
                     MachineOp::Jog { axis, mm: num(&mut w, ln)? }
                 }
                 "rail" => MachineOp::Rail { units: num(&mut w, ln)? },
-                _ => return Err(ProgramParseError { line: ln, msg: "unknown op (movexy|jog|rail)" }),
+                _ => {
+                    return Err(ProgramParseError { line: ln, msg: "unknown op (movexy|jog|rail)" })
+                }
             };
             ops.push(op);
         }

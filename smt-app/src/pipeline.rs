@@ -38,10 +38,10 @@ use smt_job::fetch::{
 };
 use smt_job::{JobParseError, JobPlan};
 use smt_link::clock::StdClock;
-use smt_link::link::{LinkConfig, SerialLink};
-use smt_link::transport::LoopbackTransport;
 use smt_link::evidence::EvidenceCounters;
+use smt_link::link::{LinkConfig, SerialLink};
 use smt_link::motion::MotionTracker;
+use smt_link::transport::LoopbackTransport;
 use smt_link::udp::{is_status_frame, parse_telemetry, UdpHealth, UdpLink};
 use smt_migration::freeze_bridge::{readiness as freeze_readiness, ProfileMetadata};
 use smt_migration::{load_dir, LoadError};

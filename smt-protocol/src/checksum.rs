@@ -1,26 +1,23 @@
-//! Frame checksum: the algorithm is **not known** and this module says so in types.
+//! Frame checksum: an algorithm and the span of bytes it covers.
 //!
-//! `docs/legacy-system-report.md` describes the checksum field as
-//! *"Checksum (1 Byte XOR/SUM)"*. That slash is not shorthand — it is the
-//! reverse-engineer telling us they could not determine which one it is. Two further
-//! things the report never states:
+//! For the **new host↔firmware protocol** there is exactly one convention, chosen rather
+//! than discovered: [`ChecksumStrategy::NEW_PROTOCOL`] — XOR over command, sub-ID and
+//! payload. Both `smt_firmware` and the host must construct that one value, and a link
+//! configured with anything else fails every frame's checksum, loudly.
 //!
-//! - **Which bytes the checksum covers.** Header included? Command and sub-ID? Payload
-//!   only? Each is plausible and they give different values.
-//! - **Whether a two's-complement sum is used**, which is extremely common in this
-//!   class of controller protocol and would look like neither a plain XOR nor a plain
-//!   sum.
+//! The rest of this module is the **legacy record**. `docs/legacy-system-report.md`
+//! described the legacy checksum as *"1 Byte XOR/SUM"* — a slash meaning the
+//! reverse-engineer could not tell which — and never said which bytes it covered. Rather
+//! than guess, this module enumerated every plausible convention as
+//! [`ChecksumStrategy::ALL_CANDIDATES`] for a capture oracle to settle. The capture then
+//! showed the legacy link is ASCII over UDP with no binary checksum at all
+//! (`docs/udp-protocol.md`), so the candidates settle nothing about the machine. They
+//! stay because they are exercised by tests and because the decision not to guess was
+//! the right one and is worth keeping visible.
 //!
-//! Guessing here is not acceptable. A wrong checksum in the *encode* direction means
-//! every frame is rejected, which is merely annoying. A wrong checksum in the *decode*
-//! direction means corrupt frames are accepted as valid, and on this machine a
-//! misparsed `CMD_MOVE_AXIS` payload commands a real gantry that has no hardware
-//! E-stop to stop it.
-//!
-//! So instead of picking one, this module enumerates every candidate as
-//! [`ChecksumStrategy::ALL_CANDIDATES`], and [`crate::oracle`] determines the real one
-//! from a capture of live traffic. Until that capture exists, no strategy here is
-//! marked as correct and none is the default.
+//! ⚠ A wrong checksum in the *decode* direction accepts corrupt frames as valid, and on
+//! this machine a misparsed motion command drives a real gantry that nothing automatic
+//! stops — the E-stop works but needs a person (`docs/SAFETY-RESIDUALS.md`).
 
 /// How the checksum byte is computed from the bytes it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -109,12 +106,23 @@ pub struct ChecksumStrategy {
 }
 
 impl ChecksumStrategy {
-    /// Every combination worth testing against a capture: three algorithms across three
-    /// spans.
+    /// The one convention of the new host↔firmware protocol: XOR over the command byte,
+    /// the sub-ID byte and the payload. The header magic is constant and adds nothing;
+    /// the trailer follows the checksum and cannot be covered by it.
     ///
-    /// There is deliberately no `Default` and no `RECOMMENDED`. Until a capture settles
-    /// it, every one of these nine is equally unproven, and a default would be a guess
-    /// wearing the costume of a decision.
+    /// This is a *decision*, not a discovery — the protocol is ours. `smt_firmware`'s
+    /// decoder and every host link that speaks to it must use exactly this value.
+    pub const NEW_PROTOCOL: ChecksumStrategy = ChecksumStrategy {
+        algorithm: ChecksumAlgorithm::Xor,
+        span: ChecksumSpan::CommandThroughPayload,
+    };
+
+    /// **Legacy record.** Every convention once worth testing against a capture of the
+    /// legacy link: three algorithms across three spans. There was deliberately no
+    /// default among them, because a default would have been a guess wearing the costume
+    /// of a decision. The capture then showed the legacy link carries no binary checksum
+    /// at all, so nothing here describes the machine. Kept for the tests that exercise
+    /// the arithmetic and for the `legacy` oracle.
     pub const ALL_CANDIDATES: [ChecksumStrategy; 9] = [
         ChecksumStrategy { algorithm: ChecksumAlgorithm::Xor, span: ChecksumSpan::PayloadOnly },
         ChecksumStrategy {

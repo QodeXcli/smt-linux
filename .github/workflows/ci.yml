@@ -35,6 +35,10 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # The legacy capture oracle is off the default dependency path but stays tested.
+      - name: Test (smt-protocol legacy record)
+        run: cargo test -p smt-protocol --features legacy
+
       - name: no_std builds (embedded target)
         run: |
           rustup target add thumbv7em-none-eabihf

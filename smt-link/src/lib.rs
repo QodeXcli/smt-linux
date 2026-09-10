@@ -1,9 +1,21 @@
 //! # smt-link
 //!
-//! Host-side serial transport to the STM32F407. It drives the `smt-protocol` codec over
-//! a byte transport, measures the link's health, and produces the
-//! `smt_contract::runtime_contract::LinkProof` the runtime contract consumes each
-//! cycle. It is the layer where real I/O and real time finally enter the system.
+//! The host's side of the wire to the STM32F407: it measures the link's health and
+//! produces the `smt_contract::runtime_contract::LinkProof` the runtime contract consumes
+//! each cycle. It is the layer where real I/O and real time finally enter the system.
+//!
+//! There are **two links** in this crate, because there are two controllers in this
+//! project's life:
+//!
+//! | module | speaks to | grammar | status |
+//! |---|---|---|---|
+//! | [`udp`] | the **vendor firmware** on the machine today | ASCII datagrams, UDP `:1000` out, `:6666` telemetry in — decoded from the wire (`docs/udp-protocol.md`) | **live**: `manual`, `jog`, `udp-run` drive it |
+//! | [`link`] | the **new firmware** (`smt-firmware`), once flashed | the `smt-protocol` binary envelope over a byte stream | engine complete; exercised over a loopback transport (`smt-app dry-run`) until the firmware has a transport |
+//!
+//! The vendor firmware is what runs the line now, so [`udp`] is the path that moves the
+//! machine. [`link`] is the path the rewrite will use; it is kept honest by the same
+//! proof type and the same supervisor, so switching controllers changes the transport,
+//! not the safety chain.
 //!
 //! ## ⚠ This is the software stop path, and it is the only one software has
 //!
@@ -25,15 +37,17 @@
 //! added on the target host — deliberately not in this crate, so the workspace builds
 //! and tests with no hardware dependency.
 //!
-//! ## The protocol still has unknowns, and the link does not paper over them
+//! ## What the framed link refuses to paper over
 //!
-//! The checksum convention and the payload-length table are hypotheses until a capture
-//! confirms them (`smt_protocol::oracle`). A [`link::LinkConfig`] carries both:
+//! A [`link::LinkConfig`] carries the checksum convention and the payload-length table.
+//! For the new protocol both are decisions, not discoveries:
+//! `smt_protocol::checksum::ChecksumStrategy::NEW_PROTOCOL` and the fixed lengths
+//! `smt_firmware::proto` declares. The engine still models the alternative honestly:
 //!
 //! - With **no length table**, framing falls back to trailer-scan, and every received
 //!   frame is **non-authoritative** ([`link::ReceivedFrame::is_authoritative`] is
-//!   `false`) — usable for analysis, never for a motion decision.
-//! - The protocol has **no wire sequence number**, so the proof's sequence and gap
+//!   `false`) — usable for reading an unknown stream, never for a motion decision.
+//! - The envelope has **no wire sequence number**, so the proof's sequence and gap
 //!   fields are host-side counters and request-timeout counts, not wire values. See
 //!   [`link`] for exactly what each means. This is a genuine mismatch with the
 //!   EtherCAT-era `LinkProof` shape, surfaced rather than hidden.

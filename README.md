@@ -29,9 +29,9 @@ pick, Hikvision + Halcon vision. Rust throughout, firmware and host.
 
 ```
 smt-contract/     Phase 0 contracts: types, proofs, policies. No I/O.
-smt-protocol/     Legacy binary protocol codec. no_std, dependency-free.
+smt-protocol/     Framed binary envelope for the NEW host<->firmware protocol. no_std. (Legacy-link analysis behind `legacy`.)
 smt-migration/    Parsers for the legacy parameter files -> typed smt-contract values.
-smt-link/         Host-side serial transport: codec over a byte transport -> SerialLinkProof.
+smt-link/         Host side of the wire: live UDP/ASCII link to the vendor firmware + framed link for the new firmware -> LinkProof.
 smt-firmware/     STM32F407 control core: trajectory streaming, watchdog, axis control. no_std.
 smt-supervisor/   Supervisory loop: composes contract, faults, quarantine, state guards, evidence.
 smt-vision/       Vision pipeline: camera + Halcon shape matching -> PerceptionProof + correction.

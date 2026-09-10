@@ -38,16 +38,16 @@ mod safety;
 use core::panic::PanicInfo;
 use cortex_m_rt::entry;
 use smt_firmware::Firmware;
-use smt_protocol::checksum::{ChecksumAlgorithm, ChecksumSpan, ChecksumStrategy};
+use smt_protocol::checksum::ChecksumStrategy;
 
 /// Trajectory buffer depth. 32 checkpoints is a few hundred milliseconds of lookahead at
 /// typical refill rates; size it from your RAM budget and host refill latency.
 const TRAJECTORY_DEPTH: usize = 32;
 
-/// The frame checksum for the new host↔firmware protocol. Ours to choose (unlike the
-/// legacy protocol's unknown one); the host must use the identical strategy.
+/// The frame checksum for the new host↔firmware protocol: the one constant both ends
+/// are built with. Defined once, in `smt-protocol`, so host and firmware cannot drift.
 fn checksum() -> ChecksumStrategy {
-    ChecksumStrategy::new(ChecksumAlgorithm::Xor, ChecksumSpan::CommandThroughPayload)
+    ChecksumStrategy::NEW_PROTOCOL
 }
 
 #[entry]

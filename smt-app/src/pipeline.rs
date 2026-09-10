@@ -308,9 +308,9 @@ type Loopback = SerialLink<LoopbackTransport, StdClock>;
 /// **refused** — see the module docs — and the log shows exactly why.
 #[must_use]
 pub fn dry_run(cycles: u64) -> DryRunSummary {
-    // ChecksumStrategy is a hypothesis until a capture confirms it; for a loopback only
-    // self-consistency matters, so any candidate serves.
-    let checksum = ChecksumStrategy::ALL_CANDIDATES[0];
+    // The framed link speaks the new firmware's protocol, whose checksum is a decision:
+    // the same constant the firmware is built with.
+    let checksum = ChecksumStrategy::NEW_PROTOCOL;
     let mut link: Loopback = SerialLink::new(
         LoopbackTransport::new(),
         StdClock::new(),

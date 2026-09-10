@@ -103,8 +103,10 @@ pub struct PollResult {
 /// Configuration for a link.
 #[derive(Debug, Clone)]
 pub struct LinkConfig {
-    /// The checksum convention. **A hypothesis** until a capture confirms it
-    /// (`smt_protocol::oracle`). A wrong one makes every frame fail its checksum.
+    /// The checksum convention. For the new firmware this is
+    /// `ChecksumStrategy::NEW_PROTOCOL`, and it must match what the firmware was built
+    /// with — a wrong one makes every frame fail its checksum, loudly, which is the
+    /// intended failure.
     pub checksum: ChecksumStrategy,
     /// Payload lengths per command. Empty means the length table is unknown, so the
     /// decoder falls back to trailer-scan (non-authoritative) framing.

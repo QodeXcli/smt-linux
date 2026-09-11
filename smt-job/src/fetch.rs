@@ -13,10 +13,11 @@
 //!   (`smt_contract::safety_state`). Ordering picks does not change that, and nothing
 //!   here should be read as a stop guarantee.
 //! * **No multi-head batching.** The machine has 8 heads, so a fully optimal sequence
-//!   would batch several picks per gantry trip. But the placement column that plausibly
-//!   selects a head is **unconfirmed** ([`crate::placement::UnconfirmedPlaceColumns`]),
-//!   so these strategies deliberately plan **one pick-place per step** and do not claim
-//!   multi-pickup. Confirming that column is the prerequisite for a head-aware planner.
+//!   would batch several picks per gantry trip. The program says which: every row carries
+//!   a nozzle and a **分组 group** ([`crate::placement::PlaceColumns`]), and rows sharing
+//!   a group are what the vendor machine picks together. These strategies still plan
+//!   **one pick-place per step** and do not claim multi-pickup — the columns are parsed,
+//!   the batching planner is not written. That planner is the next real gain here.
 //! * The metric [`PickSequence::feeder_changes`] is a *proxy* for fetch efficiency
 //!   (fewer feeder revisits ≈ less travel), not a cycle-time model. It exists so two
 //!   strategies can be compared without asserting a wall-clock number.
@@ -176,10 +177,10 @@ mod tests {
 
     // Two feeders, placements interleaved in file order so a naive pass revisits feeders.
     const INTERLEAVED: &str = "===***贴放文件***===\r\n\
-        1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
-        2,0201/C1uF,2.0,2.0,0,18,4,2,0,运行,试贴,读取,删除,上移,下移,True,C1,\r\n\
-        3,0201/R4K7,3.0,3.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,True,R2,\r\n\
-        4,0201/C1uF,4.0,4.0,0,18,4,2,0,运行,试贴,读取,删除,上移,下移,True,C2,\r\n\
+        1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
+        2,0201/C1uF,2.0,2.0,0,18,4,2,0,运行,试贴,读取,删除,上移,下移,False,C1,\r\n\
+        3,0201/R4K7,3.0,3.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,False,R2,\r\n\
+        4,0201/C1uF,4.0,4.0,0,18,4,2,0,运行,试贴,读取,删除,上移,下移,False,C2,\r\n\
         ===***飞达坐标数据***===\r\n\
         16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n\
         18,0201/C1uF,0201,-200.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
@@ -214,7 +215,7 @@ mod tests {
     #[test]
     fn placements_expand_across_panel_copies() {
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n\
             ===***拼板数据***===\r\n\
@@ -232,7 +233,7 @@ mod tests {
     #[test]
     fn an_unresolved_feeder_still_appears_without_a_pick_point() {
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,1.0,1.0,0,99,4,2,0,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,1.0,1.0,0,99,4,2,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");

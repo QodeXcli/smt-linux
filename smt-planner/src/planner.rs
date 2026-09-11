@@ -125,8 +125,8 @@ mod tests {
     use smt_job::fetch::{FetchStrategy, FileOrder};
 
     const JOB: &str = "===***贴放文件***===\r\n\
-        1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
-        2,0201/C1uF,2.0,2.0,90,18,4,2,0,运行,试贴,读取,删除,上移,下移,True,C1,\r\n\
+        1,0201/R4K7,1.0,1.0,0,16,4,2,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
+        2,0201/C1uF,2.0,2.0,90,18,4,2,0,运行,试贴,读取,删除,上移,下移,False,C1,\r\n\
         ===***飞达坐标数据***===\r\n\
         16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n\
         18,0201/C1uF,0201,-200.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
@@ -174,7 +174,7 @@ mod tests {
     fn an_unresolved_feeder_is_reported_not_dropped() {
         // Placement on feeder 99, which the table does not carry.
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,1.0,1.0,0,99,4,2,0,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,1.0,1.0,0,99,4,2,0,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-100.0,-400.0,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("job parses");

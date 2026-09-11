@@ -31,7 +31,9 @@ fn the_real_board_program_flows_to_a_plan() {
     let cfg = config();
     let job = pipeline::load_job(&cfg.job_file).expect("real job parses");
     let js = pipeline::summarize_job(&job);
-    assert_eq!((js.tasks, js.enabled, js.panel_copies, js.total_placements), (13, 4, 40, 160));
+    // 9 placed, not 4: column 15 is 不贴片 "do not place", so `True` marks the EXCLUDED
+    // rows (`docs/VENDOR-APP-FEATURES.md` §2.1).
+    assert_eq!((js.tasks, js.enabled, js.panel_copies, js.total_placements), (13, 9, 40, 360));
     assert!(js.defects.is_empty(), "real program cross-checks clean: {:?}", js.defects);
     assert!(js.redactions >= 1, "the trailer's account path must have been scrubbed");
 
@@ -42,7 +44,7 @@ fn the_real_board_program_flows_to_a_plan() {
         "a plan on placeholder limits must never read as production-ready"
     );
     assert!(planned.summary.defects.iter().any(|d| d.contains("LimitsNotAuthoritative")));
-    assert_eq!(planned.summary.placed, 160, "every physical placement produced a cycle");
+    assert_eq!(planned.summary.placed, 360, "every physical placement produced a cycle");
     assert!(planned.summary.duration_s > 0.0);
     assert!(planned.summary.checkpoints > 0);
     assert!(planned.summary.feeder_changes <= planned.summary.feeder_changes_file_order);

@@ -276,9 +276,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | **entirely missing subsystem** |
 |---|---|---|
-| Up to 8 trays, each: component, package, pick height, **chip angle**, thickness, pick/place delay, **total count**, **remaining IC**, abnormal flag | missing | |
-| Teach 4 corners + dir-x × dir-y → generate the pick grid | missing | |
-| Per-tray coordinate list, GO TO row *n* | missing | |
+| Up to 8 trays, each: component, package, pick height, **chip angle**, thickness, pick/place delay, **total count**, **remaining IC**, abnormal flag | **modelled** | `smt_job::tray::MatrixTray`; pick/place delay is a cycle parameter, not tray data |
+| Teach 4 corners + dir-x × dir-y → generate the pick grid | **modelled** | `TrayCorners` + `MatrixTray::cell` — bilinear, so a skewed tray is interpolated rather than squared off |
+| Per-tray coordinate list, GO TO row *n* | **partial** | the coordinates are derived on demand; `GO TO` is a UI affordance |
 | derive / to lead / new template / save | missing | |
 
 ### 3.6 `packaging` — the package library
@@ -304,9 +304,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | **entirely missing subsystem** |
 |---|---|---|
-| Bulk tray table: component, package, pick height, thickness, centre X/Y, run, correct, do-not-place | missing | |
+| Bulk tray table: component, package, pick height, thickness, centre X/Y, run, correct, do-not-place | **modelled** | `smt_job::tray::BulkTray` |
 | **Vision template authoring**: 抓拍散料元件照片 → 设置模板中心点 → 擦除不需要的特征 → 创建散料元件模板 → 匹配散料元件测试 | missing | |
-| Per-tray coordinate list (row, X, Y, angle) | missing | |
+| Per-tray coordinate list (row, X, Y, angle) | **partial** | a bulk hit is `(x, y, angle)` from vision, bounded by the taught search region |
 | Save / import bulk-tray data; 散料库 bulk library with its own similarity (30 %) | missing | |
 
 ### 3.9 Machine-level
@@ -357,8 +357,15 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
    is mapped in our firmware on any section, and neither is the board stop/clamp, so
    "board in place" is the host's assertion (`TransportGap::ClampNotMapped`). Both are
    jobs for `docs/SCHEMATIC-WORKSHEET.md`.
-2. **Matrix trays and bulk vision feeding** (§3.5, §3.8). Tape feeders alone cannot run
-   a job with ICs in trays.
+2. ~~**Matrix trays and bulk vision feeding** (§3.5, §3.8)~~ — **built**, as
+   `smt_job::tray`: four-corner taught matrix trays with bilinear cell interpolation (so
+   a tray sitting at an angle in its nest still yields correct cell centres), row-major
+   consumption that never picks a cell twice, the abnormal flag, and bulk trays whose
+   pick point is `None` until vision locates a part — never the plate centre standing in
+   for one. Authoring the vision template itself stays a vision-crate job.
+
+   Two rows in §3.5 remain open because they are UI, not model: `GO TO row n` and
+   derive / to-lead / new-template / save.
 3. **Vision calibration as a first-class routine** (§3.10, §3.2). Nine-point flight
    calibration and automatic feeder calibration are what keep the numbers true; without
    them every coordinate is a number somebody typed once.

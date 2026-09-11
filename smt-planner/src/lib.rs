@@ -58,6 +58,7 @@ pub mod moves;
 pub mod batch;
 pub mod checkpoint;
 pub mod cycle;
+pub mod execution;
 pub mod planner;
 pub mod program;
 

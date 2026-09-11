@@ -228,16 +228,16 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Placement list with per-row edit (修改), delete, 上移/下移 reorder | partial | `smt-job` parses; no editing |
-| Per-row **run** (运行) and **试贴** trial-place | missing | single-row execution is how an operator debugs a job |
+| Per-row **run** (运行) and **试贴** trial-place | **modelled** | `smt_planner::execution` — `Selection::Row` and `TrialMode::NoPart`. ⚠ A trial place fires no valve but still travels the full path; `moves_the_gantry()` is `true` for every mode so a UI cannot present it as a simulation |
 | Per-row 不贴片 skip | **have** (after §2.1 fix) | |
 | Per-row nozzle / group / angle-compensation | partial | parsed, not planned on (§2.2) |
 | `AD10` CAD import + `csv-line` + **CSV extract** | missing | vendor imports Altium/CSV directly |
 | 点胶 (glue dispensing) mode | **decline** | no dispenser fitted; record only |
 | 同吸 (same-suction grouping) · **optimize** | partial | `smt-planner` has strategies, no group model |
 | **layout mode / layout count** | missing | |
-| **subsidy** (补贴) — re-place / touch-up pass, with `subsidy time 6` | missing | rework flow for parts that failed |
-| **repair / right now** — immediate re-run of a slice | missing | |
-| `run sum 40 slices` — slice-wise execution | missing | matches the 40-position panel |
+| **subsidy** (补贴) — re-place / touch-up pass, with `subsidy time 6` | **modelled** | `execution::ReworkPass::from_outcomes` — built from what the machine recorded, not a retyped list. Operator-marked rows are flagged as possibly still holding a part |
+| **repair / right now** — immediate re-run of a slice | **partial** | `Selection::Slice` covers the selection; the *immediacy* is a supervisor concern |
+| `run sum 40 slices` — slice-wise execution | **modelled** | `Selection::Slice`, 1-based and inclusive as the vendor numbers them |
 | **PCB track adjustment**: current width 77, pcb breadth 156, enter/ward/adjust/exit/clamp, reset/stop/pump | partial | `smt_link::udp::encode_rail` has the command shape only |
 | Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | partial | Studio teaches points; no incline/offset solve |
 | MARK size MK1X/Y, MK2X/Y (search window) | missing | |
@@ -277,7 +277,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-position list with X/Y | **have** | |
-| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | missing | Studio takes rows/cols/step by hand; teaching corners is how it is actually done |
+| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); the panel array still takes rows/cols/step by hand |
 | Per-position 不贴 (skip a bad board) | partial | parsed; Studio skips by click, and had the flag inverted |
 | 修改原点 per position | missing | |
 | sum (40 = 8 × 5) | **have** | |
@@ -297,9 +297,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Package → nozzle, thickness | **have** | |
-| 精校 per-package fine-calibration flag | missing | §2.7 |
+| 精校 per-package fine-calibration flag | **modelled** | `PackageDef::fine_calibration`; what the pass *does* differently is still an open gap |
 | Placement speed, pick-place speed, pick delay, place delay | partial | parsed as raw ints |
-| X/Y size, range, similarity (vision search window + score) | missing | |
+| X/Y size, range, similarity (vision search window + score) | **modelled** | `PackageDef::size_x_raw` / `size_y_raw` / `search_range_raw` / `similarity_pct` |
 | save library | missing | |
 
 ### 3.7 `suction` — nozzles

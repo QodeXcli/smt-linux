@@ -199,7 +199,18 @@ pick/place **delays in ms** (100–800 observed), while 贴片速度 / 取放速
 narrowed to two columns, and no longer confusing a delay for a speed.
 
 **精校** ("fine calibration") is a per-package checkbox: whether this package gets the
-fly-camera fine-alignment pass. That is a per-package policy we do not model at all yet.
+fly-camera fine-alignment pass. **Now modelled** as
+`smt_migration::package::PackageDef::fine_calibration` and
+`smt_contract::migration::ComponentFootprint::fine_calibration`.
+
+Reading the UI header order also corrected **two mis-decoded columns**. Both crates read
+column 3 as a pick delay in seconds and column 4 as a vacuum-check flag. Column 3 is
+厚度, a **thickness in millimetres**, and column 4 is 精校 — the delays are columns 7 and
+8, in milliseconds, which is why a second delay in column 3 never made sense. The flag's
+values corroborate it: `False` for 0603/SOT-23/SO-16 and `True` for the two fine-pitch
+ICs is the accuracy-versus-cycle-time trade every shop makes. Read as a *vacuum* check,
+the same pattern said the machine had deliberately stopped detecting dropped chip parts —
+a conclusion about the wrong column, and one the migration had filed as a gap.
 
 Sample rows: `0603 / 503 / 0.3 / 2000 / 2000 / 200 / 100 / 500 / 500 / 5 / 50` ·
 `LQFP100 / 507 / 0.5 / 2000 / 1000 / 100 / 100 / 1000 / 1000 / 1 / 50` ·
@@ -344,9 +355,10 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 ## 4. What this changes for the rewrite
 
-**Fixed now** (this commit): the inverted skip flag (§2.1), the three placement columns
-(§2.2), the panel skip flag, and the corrected semantics in `smt-migration` /
-`smt-contract` for the feeder angle column, the nozzle table, and the positive limits.
+**Decode corrections** made from these screenshots: the inverted skip flag (§2.1), the
+three placement columns (§2.2), the panel skip flag, the feeder angle column, the nozzle
+table and the positive limits — and, later, the package library's 厚度 and 精校 columns,
+which both crates had been reading as a pick delay and a vacuum-check flag (§2.7).
 
 **The three missing subsystems**, in the order they cost the most:
 
@@ -381,9 +393,10 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 `smt_contract::head::HeadConfig::masked`, with `smt_planner::batch` refusing by name any
 placement programmed onto a masked head rather than quietly re-routing it. ~~the reject position (§3.9)~~ and
 ~~out-of-material tracking (§3.2)~~ — both **built**, as `smt_contract::stations` and
-`smt_job::material`. Still open: `精校` per package (§2.7). Each is a small amount of
-data and each is the difference between a machine an operator can actually run a shift on
-and a demo.
+`smt_job::material`. Still open: `精校` per package ~~`精校` per package (§2.7)~~ — also **built**, and
+reading the UI header order to do it turned up two mis-decoded columns in the package
+library (see §2.7). Each of these was a small amount of data, and each is the difference
+between a machine an operator can actually run a shift on and a demo.
 
 **Deliberately not copying**: 点胶 glue dispensing (no dispenser fitted). And the vendor's
 one-window-holds-everything layout — the rewrite's step order (job → setup → calibrate →

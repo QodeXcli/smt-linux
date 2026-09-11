@@ -212,16 +212,25 @@ pub struct ComponentFootprint {
     /// the **nozzle number** for the package (501/503/505/507). Named `nozzle` now that
     /// the mislabel is resolved.
     pub nozzle: i64,
-    /// Pick delay before the part is considered seated.
-    pub pick_delay: PhysicalParameter<f64>,
-    /// Whether the vacuum interlock is checked for this package. Note that it is
-    /// `False` for chip packages in the legacy library, meaning a dropped 0603 was
-    /// historically not detected at all.
-    pub vacuum_check: bool,
-    /// The column headed "Z-Pick Speed". Units unstated — see the gap list.
-    pub z_pick_speed_raw: i64,
-    /// The column headed "Z-Place Speed". Units unstated.
-    pub z_place_speed_raw: i64,
+    /// 厚度 — the part's thickness, column 3.
+    ///
+    /// Previously read as a pick delay in seconds. The vendor's own `packaging` table
+    /// (`docs/VENDOR-APP-FEATURES.md` §2.7) heads this column 厚度 and puts the two
+    /// delays in columns 7 and 8 in milliseconds, which is also why a second delay here
+    /// never made sense.
+    pub thickness: PhysicalParameter<f64>,
+    /// 精校 — whether this package gets the flying-camera fine-alignment pass, column 4.
+    ///
+    /// Previously read as a vacuum-check flag. It is `False` for 0603, SOT-23 and SO-16
+    /// and `True` for the two fine-pitch ICs: fine alignment on where accuracy is worth
+    /// the cycle time, off where it is not. As a *vacuum* check the same pattern read as
+    /// "this machine deliberately stopped detecting dropped chip parts", which was a
+    /// conclusion about the wrong column.
+    pub fine_calibration: bool,
+    /// 贴片速度 — placement speed. Units unstated — see the gap list.
+    pub place_speed_raw: i64,
+    /// 取放速度 — pick/place speed. Units unstated.
+    pub pick_place_speed_raw: i64,
 }
 
 /// Everything the migration knows, plus everything it knows it is missing.
@@ -284,18 +293,6 @@ fn degrees(value: f64, field: &str) -> Result<PhysicalParameter<f64>, ParameterE
         -360.0,
         360.0,
         ANGLE_RESOLUTION_DEG,
-        ParameterSource::MigratedLegacyCalibration { legacy_field: field.to_owned() },
-        ValidationState::Unvalidated,
-    )
-}
-
-fn seconds_as_ms(value_s: f64, field: &str) -> Result<PhysicalParameter<f64>, ParameterError> {
-    PhysicalParameter::new(
-        value_s * 1000.0,
-        Unit::Millisecond,
-        0.0,
-        5_000.0,
-        50.0, // one half of the file's 0.1 s quantisation
         ParameterSource::MigratedLegacyCalibration { legacy_field: field.to_owned() },
         ValidationState::Unvalidated,
     )
@@ -373,6 +370,7 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
         position_count: StructuralParameter::new("pbsj.txt:panel.position_count", 100, 1, 10_000)?,
     };
 
+    // package, nozzle, thickness mm, 精校, 贴片速度, 取放速度
     let footprint_rows: [(&str, i64, f64, bool, i64, i64); 5] = [
         ("0603", 503, 0.3, false, 2000, 2000),
         ("SOT-23", 503, 0.3, false, 2000, 2000),
@@ -381,14 +379,24 @@ pub fn legacy_snapshot() -> Result<LegacyCalibrationSnapshot, ParameterError> {
         ("STM32F407", 507, 0.5, true, 500, 500),
     ];
     let mut footprints = Vec::with_capacity(footprint_rows.len());
-    for (package, head_speed_raw, delay_s, vacuum_check, zp, zpl) in footprint_rows {
+    for (package, nozzle, thickness_mm, fine_calibration, place_speed, pick_place_speed) in
+        footprint_rows
+    {
         footprints.push(ComponentFootprint {
             package: package.to_owned(),
-            nozzle: head_speed_raw,
-            pick_delay: seconds_as_ms(delay_s, "fzku.txt:pick_delay")?,
-            vacuum_check,
-            z_pick_speed_raw: zp,
-            z_place_speed_raw: zpl,
+            nozzle,
+            // Thicknesses run 0.3–1.0 mm here; the envelope is generous enough for a tall
+            // electrolytic and the uncertainty is half the file's one-decimal quantisation.
+            thickness: PhysicalParameter::migrated_mm(
+                thickness_mm,
+                0.0,
+                30.0,
+                0.05,
+                "fzku.txt:thickness",
+            )?,
+            fine_calibration,
+            place_speed_raw: place_speed,
+            pick_place_speed_raw: pick_place_speed,
         });
     }
 
@@ -465,19 +473,22 @@ impl LegacyCalibrationSnapshot {
             },
             MigrationGap {
                 file: LegacyFile::Footprint,
-                field: "fzku.txt:pick_delay",
-                kind: GapKind::InternalInconsistency,
-                detail: "The real library gives 0.3 s for chip packages and up to 8 s for \
-                         bulk capacitors. The report's prose said 200 ms; the file wins. A \
-                         delay too short drops parts, so the file values should be timed \
-                         against an actual pick before production.",
-                resolution: "Time an actual pick per package on the legacy machine and \
-                             confirm the file's delays.",
+                field: "fzku.txt:thickness",
+                kind: GapKind::AmbiguousSemantics,
+                detail: "Column 3 is 厚度, the part thickness, per the vendor's own \
+                         packaging table. The values (0.3 for 0603, 0.5 for an LQFP, 1.0 \
+                         for an SO-16) are in the right region for thicknesses but do not \
+                         match datasheet figures exactly, so what the machine does with \
+                         the number - a place height, a vision expectation, or both - is \
+                         not established.",
+                resolution: "Change one package's thickness on the legacy machine and \
+                             observe which behaviour moves: the Z the nozzle releases at, \
+                             or the vision match.",
                 blocks_production: false,
             },
             MigrationGap {
                 file: LegacyFile::Footprint,
-                field: "fzku.txt:z_pick_speed/z_place_speed",
+                field: "fzku.txt:place_speed/pick_place_speed",
                 kind: GapKind::AmbiguousUnits,
                 detail: "Narrowed, not closed. The vendor UI heads these four columns \
                          贴片速度 / 取放速度 / 取料延时 / 放料延时 - two SPEEDS and two \
@@ -491,17 +502,34 @@ impl LegacyCalibrationSnapshot {
                 blocks_production: true,
             },
             MigrationGap {
+                file: LegacyFile::Vacuum,
+                field: "gdsj.txt:small_part_sensitivity",
+                kind: GapKind::Undocumented,
+                detail: "Whether the 150/156 threshold band can resolve a 0603's seal at \
+                         all is not established. If it cannot, a dropped chip part is \
+                         undetectable on this machine and that is a product limitation to \
+                         state, not a check to leave nominally enabled. (This question was \
+                         previously filed against fzku.txt column 4, which turned out to be \
+                         the fine-calibration flag, not a vacuum check - the question is \
+                         real, its evidence was not.)",
+                resolution: "Measure the vacuum ADC with and without a 0603 seated and \
+                             compare the difference against the 150/156 band.",
+                blocks_production: false,
+            },
+            MigrationGap {
                 file: LegacyFile::Footprint,
-                field: "fzku.txt:vacuum_check",
+                field: "fzku.txt:fine_calibration",
                 kind: GapKind::AmbiguousSemantics,
-                detail: "Vacuum checking is disabled for every chip package in the legacy \
-                         library, so a dropped 0603 was historically undetected. This may be \
-                         deliberate (the sensor cannot resolve a small part's seal) or may be \
-                         accumulated neglect.",
-                resolution: "Measure the vacuum ADC with and without a 0603 seated. If the \
-                             difference clears the 150/156 band, enable the check; if not, \
-                             record that small-part drop detection is impossible with this \
-                             sensor and treat it as a product limitation.",
+                detail: "Column 4 is 精校, the per-package flying-camera fine-alignment \
+                         pass: off for 0603, SOT-23 and SO-16, on for the two fine-pitch \
+                         ICs. What the pass actually *does* differently - a second image, \
+                         a tighter similarity threshold, a slower approach, or all three - \
+                         is not documented, so the flag can be carried but not yet acted \
+                         on. (This column was previously migrated as a vacuum-check flag; \
+                         see the module docs.)",
+                resolution: "Toggle 精校 for one package on the legacy machine and watch \
+                             the cycle: whether a second image is taken, and how the cycle \
+                             time changes.",
                 blocks_production: false,
             },
             MigrationGap {
@@ -701,13 +729,33 @@ mod tests {
     }
 
     #[test]
-    fn footprint_pick_delays_are_carried_in_milliseconds() {
+    fn footprint_column_three_is_a_thickness_and_column_four_is_fine_calibration() {
         let s = legacy_snapshot().expect("valid");
         let chip = s.footprints.iter().find(|f| f.package == "0603").expect("0603");
-        assert_eq!(chip.pick_delay.value(), 300.0);
-        assert_eq!(chip.pick_delay.unit(), Unit::Millisecond);
+        assert_eq!(chip.thickness.value(), 0.3);
+        assert_eq!(chip.thickness.unit(), Unit::Millimeter, "a thickness, not a delay");
+        assert!(!chip.fine_calibration, "chips skip the flying-camera pass");
+
         let ic = s.footprints.iter().find(|f| f.package == "TQFP32").expect("TQFP32");
-        assert_eq!(ic.pick_delay.value(), 500.0, "TQFP32 pick delay is 0.5s in the real file");
-        assert!(ic.vacuum_check, "IC packages check vacuum; chip packages historically did not");
+        assert_eq!(ic.thickness.value(), 0.5);
+        assert!(ic.fine_calibration, "fine-pitch ICs get it — the accuracy/cycle-time trade");
+    }
+
+    #[test]
+    fn the_fine_calibration_flag_is_still_an_open_question_not_a_settled_one() {
+        let s = legacy_snapshot().expect("valid");
+        let gaps = s.gaps();
+        assert!(
+            gaps.iter().any(|g| g.field == "fzku.txt:fine_calibration"),
+            "carrying the flag is not the same as knowing what it does"
+        );
+        assert!(
+            gaps.iter().any(|g| g.field == "gdsj.txt:small_part_sensitivity"),
+            "the vacuum question survives being re-filed away from the wrong column"
+        );
+        assert!(
+            !gaps.iter().any(|g| g.field == "fzku.txt:vacuum_check"),
+            "the gap that was reasoning from a mis-read column must be gone"
+        );
     }
 }

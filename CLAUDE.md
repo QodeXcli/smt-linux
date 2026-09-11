@@ -127,6 +127,11 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   measured-offset gate. `HeadBank::as_built()` has `usable_count() == 0` because no head
   has been measured against the flight camera yet, and an invented offset is a fabricated
   calibration.
+- `conveyor.rs` is driven automatically by `smt_supervisor::board_cycle`: take a board
+  from upstream, hold it, place, hand it downstream, repeat, with a bound on every wait so
+  a blocked line is reported rather than looking like patience. ⚠ Arrival is dead
+  reckoning until the placement-section board sensor is mapped
+  (`docs/SCHEMATIC-WORKSHEET.md` §5b).
 - `stations.rs` — the reject (抛料位置), park (关机坐标) and nozzle-change positions, and
   `PartDisposition`: what happens to a part vision refuses. Every station is `NotTaught`
   on this machine, and an untaught reject position **blocks production** — a job that

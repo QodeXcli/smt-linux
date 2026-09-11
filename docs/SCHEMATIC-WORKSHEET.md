@@ -98,6 +98,46 @@ that axis; a fake position would silently defeat it.
 | Vacuum switch |  |  | active-LOW at pin | **SMC ZSE30A-01-N-L**, NPN open-collector. Pull up to **3.3 V only** — its 24 V rail would destroy the pin. Setpoint/hysteresis are set on the sensor, not in software; legacy 156/150 no longer apply. |
 | ⚠ Drive ENABLE / kill line | | | | see below |
 
+## 5b. Conveyor — the inline board transport
+
+The machine is an inline three-rail placer and `smt_supervisor::board_cycle` now runs the
+board cycle automatically: take a board from upstream, hold it, place, hand it downstream,
+repeat. **None of the signals below are mapped in our firmware yet**, which is why that
+cycle currently works on a stopwatch rather than on evidence.
+
+| Signal | Pin | Port | Active level | Notes |
+|--------|-----|------|--------------|-------|
+| Infeed rail motor (前段进板) | | | | on/off, one direction is enough for production |
+| Placement rail motor (贴片段传板) | | | | |
+| Outfeed rail motor (后段送板) | | | | |
+| **Board sensor — placement section** | | | | ⚠ **The highest-value input on this page.** With it, "the board has arrived" is a measurement; without it, it is `LineTiming::infeed_travel` elapsing. See below. |
+| Board sensor — infeed | | | | needed before the machine can hold a second board ready while placing the first |
+| Board sensor — outfeed | | | | lets "the board has cleared" be measured instead of timed |
+| **Board stop / clamp** | | | | ⚠ nothing confirms the board is arrested and held; `BoardPosition::InPlace` is the host asserting it (`TransportGap::ClampNotMapped`) |
+| SMEMA board-in (联机传板输入) | | | | input: upstream has a board |
+| SMEMA ready-out | | | | output: we can receive |
+| SMEMA board-out (联机送板输出) | | | | output: we have one to give |
+| SMEMA downstream-ready | | | | input: they can take it |
+| Signal tower red / yellow / green | | | | three outputs |
+
+Three questions to answer at the machine:
+
+- **How long does a board take from the upstream hand-over to under the gantry?** Time it
+  with a stopwatch; that number is `LineTiming::infeed_travel` and, until the
+  placement-section sensor is mapped, it *is* how arrival is decided. Too short and the
+  gantry starts placing onto a board still moving.
+- **How long to clear the outfeed?** Same, for `LineTiming::outfeed_travel`.
+- **What polarity is each SMEMA line?** The contract deliberately asserts nothing about
+  this; record it here.
+
+⚠ **Throughput note, deliberately not built yet.** A real inline placer accepts the *next*
+board into the infeed section while it is still placing the current one — that overlap is
+where line throughput comes from. `smt_contract::conveyor` tracks one board position for
+the whole machine, so it cannot do that: one board in, placed, out, then the next. Adding
+it needs per-section board tracking **and** the infeed sensor mapped, because holding a
+second board on a rail you cannot see is how two boards end up touching. Map the infeed
+sensor and this becomes worth building; guess at it and it is not.
+
 ## 6. ⚠ Safety — the parts that matter most
 
 A hardware E-stop **is** fitted (2026-09-07): it cuts drive power in the power path and

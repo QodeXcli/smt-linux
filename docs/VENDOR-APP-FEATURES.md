@@ -332,7 +332,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | note |
 |---|---|---|
-| **Nine-point flight-camera calibration**: create template (with 飞行相似度 similarity 5) → set the 9-point matrix spacing (10 mm × 10 mm) → generate machine coordinates → auto-calibrate against a plate at a known position, filling a pixel(Col,Row) ↔ machine(X,Y) table | **missing** | this is the *real* procedure behind our hand-wavy "head↔camera offset"; it is how mm/px is actually established |
+| **Nine-point flight-camera calibration**: create template (with 飞行相似度 similarity 5) → set the 9-point matrix spacing (10 mm × 10 mm) → generate machine coordinates → auto-calibrate against a plate at a known position, filling a pixel(Col,Row) ↔ machine(X,Y) table | **modelled** | `smt_vision::nine_point` — the matrix layout, the affine fit, the residual check, and the refusal to collapse a rotated fit into a scalar scale. Template *authoring* still needs Halcon |
 | Calibration plate position X −295.04 Y −315.55, plate thickness 1, nozzle descent height −17 | partial | the XY matches the optical centre we already record |
 | 手动寻找各个吸嘴中心 (manually find each nozzle centre), per-head `run to the camera` + `Modify`, 吸嘴偏差数据 X/Y | partial | the Studio's per-head calibration is this, simplified |
 | **Flight test** tab | missing | |
@@ -366,9 +366,16 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
    Two rows in §3.5 remain open because they are UI, not model: `GO TO row n` and
    derive / to-lead / new-template / save.
-3. **Vision calibration as a first-class routine** (§3.10, §3.2). Nine-point flight
-   calibration and automatic feeder calibration are what keep the numbers true; without
-   them every coordinate is a number somebody typed once.
+3. **Vision calibration as a first-class routine** (§3.10, §3.2) — **half built**. The
+   nine-point flight calibration is done, as `smt_vision::nine_point`: a least-squares
+   affine fit over the 3×3 matrix that recovers all six parameters (rotation included,
+   which the old scalar mm/px model could not express), reports the residual, and refuses
+   a fit that does not explain its own data. It is what lets
+   `CameraCalibration::scale_validated` ever become `true`.
+
+   Still open: **automatic feeder calibration** (§3.2) and the vision *template authoring*
+   flow both routines share — those need the Halcon binding, which is behind the
+   `hikvision-halcon-ffi` feature and has no SDK in this workspace.
 
 **The cheap, high-value gaps**: ~~nozzle masking (§3.7)~~ — **built**, as
 `smt_contract::head::HeadConfig::masked`, with `smt_planner::batch` refusing by name any

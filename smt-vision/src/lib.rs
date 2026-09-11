@@ -22,16 +22,23 @@
 //! the same non-authoritative discipline the serial link uses for bootstrap-framed
 //! frames.
 //!
-//! ## The open calibration gap
+//! ## The open calibration gap, and how it closes
 //!
 //! The migration recovered three pixel scales but not which camera each belongs to (two
 //! cameras, three scales, no stated mapping). [`calibration::CameraCalibration`] carries
 //! that as `scale_validated: false` until a known target confirms the scale per camera,
 //! and an unvalidated scale makes every derived correction non-authoritative.
+//!
+//! [`nine_point`] is how it stops being unvalidated: the vendor's own nine-point
+//! flight-camera routine, as a least-squares affine fit over a 3×3 matrix at known
+//! machine positions. It recovers all six parameters — rotation included, which the
+//! scalar model cannot represent — reports what the fit could not explain, and refuses a
+//! calibration that does not fit its own data.
 
 pub mod calibration;
 pub mod camera;
 pub mod matcher;
+pub mod nine_point;
 pub mod pipeline;
 
 pub mod ffi;

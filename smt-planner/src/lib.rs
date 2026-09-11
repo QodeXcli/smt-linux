@@ -55,6 +55,7 @@ pub mod profile;
 
 pub mod moves;
 
+pub mod batch;
 pub mod checkpoint;
 pub mod cycle;
 pub mod planner;

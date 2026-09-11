@@ -13,21 +13,23 @@
 //!
 //! ## ⚠ Standing safety residual — read before touching anything here
 //!
-//! **Software cannot see this machine's E-stop.** A power-path E-stop *is* fitted
-//! (owner-confirmed 2026-09-07): pressing it removes motor power upstream of the
-//! firmware, so it stops the machine even with the MCU held in reset. That is the
+//! **This machine's only automatic stop is a person.** A power-path E-stop *is* fitted
+//! and its state *is* readable (owner-confirmed 2026-09-07): pressing it removes motor
+//! power upstream of the firmware, so it stops the machine even with the MCU held in
+//! reset, and the controller stays locked out until the button is released. That is the
 //! operator's protection and it does not depend on this software being alive.
 //!
-//! What is missing is the *readback*: no spare contact from that button reaches an MCU
-//! input, so nothing here can tell whether the E-stop is asserted. Software cannot
-//! refuse to re-arm into a latched button, and the evidence archive cannot record that
-//! a stop happened. Beyond that there is still no dual-channel STO, no safety PLC and
-//! no EDM, so every stop this software *commands* still travels through the host, the
-//! link, the firmware and the drive, and does not happen if any of those has failed.
+//! What that button is not is a safety domain. It is single-channel, so a wire break or
+//! a welded contact goes undetected; there is no external device monitoring to confirm
+//! the drive power actually opened, and no guard interlock, so operator separation is
+//! procedural. And it needs a hand on it: nothing in this machine stops it *by itself*
+//! except software that may already have failed. Every stop this software *commands*
+//! travels through the host, the link, the firmware and the drive, and does not happen
+//! if any of those is dead.
 //!
 //! That is modelled explicitly rather than papered over:
 //! [`safety_state::SafetyState::HardwareEstopPresent`] with
-//! `hardware_estop_wired == false` is the machine as built,
+//! `hardware_estop_wired == true` is the machine as built,
 //! [`safety_state::SafetyResidual`] enumerates the gaps as data, and
 //! [`runtime_contract::evaluate`] refuses to declare the contract valid until a named
 //! operator has acknowledged them. Every safety-relevant path in this crate carries a
@@ -60,6 +62,7 @@
 //! | [`degraded`] | A9 | Quarantine as a contract with stated recovery conditions. |
 //! | [`runtime_contract`] | A4 | The per-cycle proof object; a missing proof is invalid. |
 //! | [`pneumatic`] | — | Valves, vacuum thresholds, and the pick interlock. |
+//! | [`head`] | A6 | Which head may pick: fitment, mask, and the measured-offset gate. |
 //! | [`evidence`] | A7 | The Placement Provenance Record and its integrity rules. |
 //! | [`migration`] | A6 | Legacy calibration, and every gap in it, as data. |
 //! | [`profile`] | A0 | The freeze gate: what a profile must satisfy to exist. |
@@ -98,6 +101,8 @@ pub mod machine_state;
 pub mod runtime_contract;
 
 pub mod pneumatic;
+
+pub mod head;
 
 pub mod evidence;
 

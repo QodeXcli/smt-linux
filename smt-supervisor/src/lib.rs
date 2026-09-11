@@ -42,6 +42,7 @@
 // failing test, which is the intent.
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
+pub mod board_cycle;
 pub mod command;
 pub mod fault_map;
 pub mod statistics;

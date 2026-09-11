@@ -326,7 +326,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 |---|---|---|
 | **Three-rail conveyor** manual test: 前段进板 in / 贴片段传板 placement / 后段送板 out, each open+close | **modelled** | `smt_contract::conveyor` — per-section run/stop and jog, board-position state machine. ⚠ no board sensor mapped on any section, so position is inferred |
 | **Signal tower**: yellow / green / red lamp outputs | **modelled** | `conveyor::SignalTower`; faulted flashes red rather than sitting steady, so a lit lamp is never read as "powered down" |
-| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | **modelled** | `conveyor::InlineSignals` / `InlineOutputs`; readiness is conservative, and signal polarity is a wiring fact for the schematic worksheet |
+| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | **modelled + automated** | `conveyor::InlineSignals` / `InlineOutputs`, driven by `smt_supervisor::board_cycle`: the machine takes a board, places it, and hands it on by itself. Signal polarity is a wiring fact for the schematic worksheet |
 | Top-camera trigger / bottom-camera trigger outputs | partial | documented in `camera-integration.md`, not modelled |
 | **User login** (用户 / 密码) with authority levels | missing | our contract has operator identity in `ResidualAcknowledgement` only |
 | Language selector | missing | |

@@ -62,6 +62,7 @@
 //! | [`degraded`] | A9 | Quarantine as a contract with stated recovery conditions. |
 //! | [`runtime_contract`] | A4 | The per-cycle proof object; a missing proof is invalid. |
 //! | [`pneumatic`] | — | Valves, vacuum thresholds, and the pick interlock. |
+//! | [`conveyor`] | A1, A6 | The three rails, the inline handshake, and the signal tower. |
 //! | [`head`] | A6 | Which head may pick: fitment, mask, and the measured-offset gate. |
 //! | [`evidence`] | A7 | The Placement Provenance Record and its integrity rules. |
 //! | [`migration`] | A6 | Legacy calibration, and every gap in it, as data. |
@@ -72,8 +73,8 @@
 //! Contracts sit at the bottom. Within this crate the modules form a DAG:
 //! `time` and `physical_parameter` depend on nothing; `safety_state` and `fault`
 //! depend on those; `machine_state`, `degraded` and `runtime_contract` depend
-//! inward; `evidence`, `pneumatic` and `migration` sit above those, and `profile`
-//! sits at the top because freezing is the last thing that happens. No module here
+//! inward; `evidence`, `pneumatic`, `conveyor`, `head` and `migration` sit above those,
+//! and `profile` sits at the top because freezing is the last thing that happens. No module here
 //! depends on a module above it, and a cycle would be an architecture defect rather
 //! than a compile inconvenience.
 
@@ -101,6 +102,8 @@ pub mod machine_state;
 pub mod runtime_contract;
 
 pub mod pneumatic;
+
+pub mod conveyor;
 
 pub mod head;
 

@@ -296,7 +296,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-head spec, place height, X/Y offsets | **have** (semantics corrected, §2.4) | |
-| **吸嘴屏蔽 mask a head out of service** | missing | operationally essential — a bent nozzle must be excludable without editing the job |
+| **吸嘴屏蔽 mask a head out of service** | **modelled** | `head::HeadBank::set_masked`; `smt_planner::batch` refuses a placement programmed onto a masked head by name instead of re-routing it silently |
 | 可使用吸嘴数 usable-nozzle count | missing | |
 | 吸嘴回零 return-to-zero, 顶板延时 top-plate delay | missing | |
 
@@ -313,9 +313,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | note |
 |---|---|---|
-| **Three-rail conveyor** manual test: 前段进板 in / 贴片段传板 placement / 后段送板 out, each open+close | **missing** | the machine is an inline three-section conveyor; we model no conveyor at all |
-| **Signal tower**: yellow / green / red lamp outputs | missing | |
-| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | missing | how it sits in a production line |
+| **Three-rail conveyor** manual test: 前段进板 in / 贴片段传板 placement / 后段送板 out, each open+close | **modelled** | `smt_contract::conveyor` — per-section run/stop and jog, board-position state machine. ⚠ no board sensor mapped on any section, so position is inferred |
+| **Signal tower**: yellow / green / red lamp outputs | **modelled** | `conveyor::SignalTower`; faulted flashes red rather than sitting steady, so a lit lamp is never read as "powered down" |
+| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | **modelled** | `conveyor::InlineSignals` / `InlineOutputs`; readiness is conservative, and signal polarity is a wiring fact for the schematic worksheet |
 | Top-camera trigger / bottom-camera trigger outputs | partial | documented in `camera-integration.md`, not modelled |
 | **User login** (用户 / 密码) with authority levels | missing | our contract has operator identity in `ResidualAcknowledgement` only |
 | Language selector | missing | |
@@ -350,17 +350,24 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 **The three missing subsystems**, in the order they cost the most:
 
-1. **Conveyor + inline handshake + signal tower** (§3.9). The machine is an inline
-   three-rail placer. The rewrite currently has no conveyor model at all, which means it
-   can place onto a board somebody loaded by hand and nothing else.
+1. ~~**Conveyor + inline handshake + signal tower** (§3.9)~~ — **built**, as
+   `smt_contract::conveyor`: the three rails with per-section run/stop and jog, the
+   board-position state machine, the SMEMA-style board-in / board-out handshake, and the
+   three-lamp tower. Two gaps are carried as data rather than guessed at: no board sensor
+   is mapped in our firmware on any section, and neither is the board stop/clamp, so
+   "board in place" is the host's assertion (`TransportGap::ClampNotMapped`). Both are
+   jobs for `docs/SCHEMATIC-WORKSHEET.md`.
 2. **Matrix trays and bulk vision feeding** (§3.5, §3.8). Tape feeders alone cannot run
    a job with ICs in trays.
 3. **Vision calibration as a first-class routine** (§3.10, §3.2). Nine-point flight
    calibration and automatic feeder calibration are what keep the numbers true; without
    them every coordinate is a number somebody typed once.
 
-**The cheap, high-value gaps**: nozzle masking (§3.7), the reject position (§3.9),
-out-of-material tracking (§3.2), and `精校` per package (§2.7). Each is a small amount of
+**The cheap, high-value gaps**: ~~nozzle masking (§3.7)~~ — **built**, as
+`smt_contract::head::HeadConfig::masked`, with `smt_planner::batch` refusing by name any
+placement programmed onto a masked head rather than quietly re-routing it. Still open:
+the reject position (§3.9), out-of-material tracking (§3.2), and `精校` per package
+(§2.7). Each is a small amount of
 data and each is the difference between a machine an operator can actually run a shift on
 and a demo.
 

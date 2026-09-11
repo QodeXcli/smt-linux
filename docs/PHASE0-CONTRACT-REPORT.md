@@ -14,7 +14,7 @@ firmware or host binaries until the foundation is solid.
 | `time` | Extended | Three non-interchangeable clocks (`TimePoint`, `WallClock`, `CycleStamp`), `DurationNs`, frame-sequence classification |
 | `physical_parameter` | Extended | Validating constructor; `ValidationState`; all four §9 parameter kinds |
 | `safety_state` | Extended | `SafetyResidual` register, `ArmVerdict`, `ResidualAcknowledgement` |
-| `fault` | Extended | 23 codes with stable wire numbers, latch **state machine**, isolation, reset authority, `FaultEngine`, policy fingerprint |
+| `fault` | Extended | 25 codes with stable wire numbers, latch **state machine**, isolation, reset authority, `FaultEngine`, policy fingerprint |
 | `degraded` | **New** | Axiom A9 quarantine contract with stated recovery conditions |
 | `machine_state` | Extended | Guards see the safety snapshot and reset evidence; no `force` |
 | `runtime_contract` | Extended | `Proof<T>` slots, per-axis feedback honesty, timing proof, frozen limits |

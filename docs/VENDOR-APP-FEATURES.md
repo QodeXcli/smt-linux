@@ -231,7 +231,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | Per-row **run** (运行) and **试贴** trial-place | **modelled** | `smt_planner::execution` — `Selection::Row` and `TrialMode::NoPart`. ⚠ A trial place fires no valve but still travels the full path; `moves_the_gantry()` is `true` for every mode so a UI cannot present it as a simulation |
 | Per-row 不贴片 skip | **have** (after §2.1 fix) | |
 | Per-row nozzle / group / angle-compensation | partial | parsed, not planned on (§2.2) |
-| `AD10` CAD import + `csv-line` + **CSV extract** | missing | vendor imports Altium/CSV directly |
+| `AD10` CAD import + `csv-line` + **CSV extract** | **modelled** | `smt_job::csv_import` reads KiCad and Altium exports by header detection, refuses a file whose unit it cannot establish, and excludes bottom-side rows rather than mirroring them about a guessed axis |
 | 点胶 (glue dispensing) mode | **decline** | no dispenser fitted; record only |
 | 同吸 (same-suction grouping) · **optimize** | partial | `smt-planner` has strategies, no group model |
 | **layout mode / layout count** | missing | |

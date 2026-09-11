@@ -63,5 +63,6 @@ pub mod placement;
 
 pub mod fetch;
 pub mod job;
+pub mod material;
 
 pub use job::{JobDefect, JobParseError, JobPlan};

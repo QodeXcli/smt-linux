@@ -64,6 +64,7 @@
 //! | [`pneumatic`] | — | Valves, vacuum thresholds, and the pick interlock. |
 //! | [`conveyor`] | A1, A6 | The three rails, the inline handshake, and the signal tower. |
 //! | [`head`] | A6 | Which head may pick: fitment, mask, and the measured-offset gate. |
+//! | [`stations`] | A6 | Reject, park and nozzle-change positions — and where a refused part goes. |
 //! | [`evidence`] | A7 | The Placement Provenance Record and its integrity rules. |
 //! | [`migration`] | A6 | Legacy calibration, and every gap in it, as data. |
 //! | [`profile`] | A0 | The freeze gate: what a profile must satisfy to exist. |
@@ -106,6 +107,8 @@ pub mod pneumatic;
 pub mod conveyor;
 
 pub mod head;
+
+pub mod stations;
 
 pub mod evidence;
 

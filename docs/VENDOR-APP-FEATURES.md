@@ -239,7 +239,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 |---|---|---|
 | 80-lane table with X/Y, angle compensation, pick height, interval time | **have** | `smt-migration` parses all of it |
 | 连打 (continuous fire) per lane | missing | |
-| 缺料 (out-of-material) flag per lane | missing | **consumption tracking** |
+| 缺料 (out-of-material) flag per lane | **modelled** | `smt_job::material` — the flag and the count are kept apart, and a pre-job check names the placement each lane runs dry at |
 | 飞达规格 (feeder pitch, mm) per lane | partial | parsed as an opaque trailing field |
 | Per-lane 打开 (open/advance), 校正 (correct), 模板 (template) | missing | |
 | **Vision feeder calibration**: 抓拍飞达图片 → 设置模板中心点 → 擦除不需要的特征 → 创建飞达模板 → 匹配飞达测试, with 范围X 110 / 范围Y 100 | **missing** | this is how lane coordinates stay accurate |
@@ -323,8 +323,8 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | 数据分析 (data analysis / production statistics) | missing | |
 | inspection | missing | |
 | Save / save-as job, current file path | partial | |
-| **Shutdown coordinates** (park position) | missing | |
-| **Throwing material** (reject/discard position) | **missing** | a part that fails vision must go somewhere — we have nowhere to put it |
+| **Shutdown coordinates** (park position) | **modelled** | `stations::MachineStation::Park`; untaught means absent, never a default coordinate |
+| **Throwing material** (reject/discard position) | **modelled** | `smt_contract::stations` — untaught on this machine, and an untaught reject position *blocks production* rather than defaulting to a coordinate |
 | Pump on/off, blow, vacuum open | partial | `smt-contract::pneumatic` models the valves |
 | Per-head Z repositioning height Z1–Z12 | missing | |
 
@@ -365,9 +365,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 **The cheap, high-value gaps**: ~~nozzle masking (§3.7)~~ — **built**, as
 `smt_contract::head::HeadConfig::masked`, with `smt_planner::batch` refusing by name any
-placement programmed onto a masked head rather than quietly re-routing it. Still open:
-the reject position (§3.9), out-of-material tracking (§3.2), and `精校` per package
-(§2.7). Each is a small amount of
+placement programmed onto a masked head rather than quietly re-routing it. ~~the reject position (§3.9)~~ and
+~~out-of-material tracking (§3.2)~~ — both **built**, as `smt_contract::stations` and
+`smt_job::material`. Still open: `精校` per package (§2.7). Each is a small amount of
 data and each is the difference between a machine an operator can actually run a shift on
 and a demo.
 

@@ -69,14 +69,21 @@ fn main() {
             std::process::exit(1);
         }
     };
-    let state = Arc::new(Mutex::new(State { link, armed, ip, x: 0.0, y: 0.0, last: String::new() }));
+    let state =
+        Arc::new(Mutex::new(State { link, armed, ip, x: 0.0, y: 0.0, last: String::new() }));
 
     let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
         eprintln!("cannot bind {bind}: {e}");
         std::process::exit(1);
     });
-    println!("SMT console → http://{bind}   controller {ip}   {}",
-        if armed { "ARMED — buttons MOVE the machine (E-stop ready!)" } else { "DISARMED — dry run (re-run with --arm to move)" });
+    println!(
+        "SMT console → http://{bind}   controller {ip}   {}",
+        if armed {
+            "ARMED — buttons MOVE the machine (E-stop ready!)"
+        } else {
+            "DISARMED — dry run (re-run with --arm to move)"
+        }
+    );
 
     for stream in listener.incoming().flatten() {
         let st = Arc::clone(&state);
@@ -128,7 +135,12 @@ fn qget(query: &str, key: &str) -> Option<String> {
     })
 }
 
-fn route(method: &str, path: &str, query: &str, state: &Arc<Mutex<State>>) -> (&'static str, &'static str, String) {
+fn route(
+    method: &str,
+    path: &str,
+    query: &str,
+    state: &Arc<Mutex<State>>,
+) -> (&'static str, &'static str, String) {
     match (method, path) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("GET", "/api/status") => ("200 OK", "application/json", status_json(state)),
@@ -136,11 +148,21 @@ fn route(method: &str, path: &str, query: &str, state: &Arc<Mutex<State>>) -> (&
             let axis = match qget(query, "axis").as_deref() {
                 Some("x") => Axis::X,
                 Some("y") => Axis::Y,
-                _ => return ("400 Bad Request", "application/json", r#"{"error":"axis must be x or y"}"#.into()),
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"axis must be x or y"}"#.into(),
+                    )
+                }
             };
             let mm: f64 = qget(query, "mm").and_then(|v| v.parse().ok()).unwrap_or(0.0);
             if mm.abs() > MAX_JOG_MM {
-                return ("400 Bad Request", "application/json", format!(r#"{{"error":"jog {mm} exceeds {MAX_JOG_MM} mm limit"}}"#));
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    format!(r#"{{"error":"jog {mm} exceeds {MAX_JOG_MM} mm limit"}}"#),
+                );
             }
             do_jog(state, axis, mm)
         }
@@ -188,7 +210,11 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
         while Instant::now() < deadline {
             match s.link.recv(&mut buf) {
                 Ok(n) => {
-                    let msg = &buf[..n];
+                    // `get` rather than `&buf[..n]`: the workspace forbids slicing that
+                    // can panic, and this `n` comes from a socket — a driver that ever
+                    // reported more bytes than the buffer holds would abort the process
+                    // that is mid-jog. A short read is simply ignored.
+                    let Some(msg) = buf.get(..n) else { break };
                     if msg == b"d" {
                         break;
                     }
@@ -204,7 +230,10 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
             None => format!("sent {cmd} · no telemetry (host must be 192.168.1.106)"),
         };
     } else {
-        s.last = format!("DRY RUN — would send {cmd} ({}) · re-run server with --arm to move", dir(axis, mm));
+        s.last = format!(
+            "DRY RUN — would send {cmd} ({}) · re-run server with --arm to move",
+            dir(axis, mm)
+        );
     }
     ("200 OK", "application/json", status_json_locked(&s))
 }

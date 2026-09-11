@@ -6,15 +6,21 @@
 //!
 //! ```text
 //! 1,-118.56,-192.62,修改,False,
-//! │ └x────┘ └y────┘ │    └ marked (bool, see below)
-//! index             UI label
+//! │ └x────┘ └y────┘ │    └ 不贴 — do NOT place this copy
+//! index             └ 修改原点 (UI button label)
 //! ```
 //!
-//! Columns 0–2 (index, X, Y) match [`smt_migration::panel::PanelPosition`] exactly. The
-//! trailing boolean (column 4) is `False` for every position in the real data; its
-//! meaning is **not confirmed** — a plausible reading is a per-copy "bad board / skip"
-//! mark. It is preserved as [`PanelInstance::marked`] and **not** used to gate anything
-//! here, because inventing that semantic could silently drop or keep the wrong copies.
+//! Columns 0–2 (index, X, Y) match [`smt_migration::panel::PanelPosition`] exactly.
+//!
+//! The trailing boolean (column 4) is **不贴 — "do not place"**, per the vendor
+//! application's `makeup` tab, which renders this column as a per-copy checkbox next to
+//! the same X/Y values (`docs/VENDOR-APP-FEATURES.md` §3.4). It is the **bad-board skip
+//! mark**: a panel copy whose board failed inspection is ticked so the machine flies over
+//! it. `False` throughout the real data, i.e. every copy is placed.
+//!
+//! It is parsed as [`PanelInstance::do_not_place`] and still **not** used to gate anything
+//! in this crate: dropping copies is a planner decision, and the planner does not yet
+//! model per-copy skipping. Carrying it correctly named is the prerequisite.
 
 use smt_migration::record::{FieldError, Fields};
 use smt_migration::section::Section;
@@ -28,9 +34,9 @@ pub struct PanelInstance {
     pub x_mm: f64,
     /// Copy origin Y, millimetres.
     pub y_mm: f64,
-    /// The trailing boolean (column 4). `False` throughout the real data; meaning
-    /// unconfirmed (candidate: a bad-board/skip mark). Carried verbatim, not acted on.
-    pub marked: bool,
+    /// 不贴 (column 4): `true` means **do not place this copy** — the bad-board skip
+    /// mark. `False` throughout the real data. Carried verbatim, not acted on here.
+    pub do_not_place: bool,
 }
 
 /// The panel array: every copy position, in file order.
@@ -55,7 +61,10 @@ impl PanelArray {
                 index: f.i64(0)?,
                 x_mm,
                 y_mm: f.f64(2)?,
-                marked: f.bool_opt(4).unwrap_or(false),
+                // Absent ⇒ placed. Unlike a placement row, a panel copy with no flag is
+                // an ordinary copy: the section lists the copies that exist, and the flag
+                // is the exception marked on one of them.
+                do_not_place: f.bool_opt(4).unwrap_or(false),
             });
         }
         Ok(PanelArray { positions })
@@ -125,7 +134,7 @@ mod tests {
         assert!(!a.is_single_board());
         assert_eq!(a.positions()[0].index, 1);
         assert_eq!(a.positions()[0].x_mm, -118.56);
-        assert!(!a.positions()[0].marked);
+        assert!(!a.positions()[0].do_not_place, "False means the copy IS placed");
     }
 
     #[test]

@@ -34,9 +34,14 @@ heads:
 > **Cross-validated (2026-09-09):** the master config `贴片机运行参数.txt` stores this same
 > head table (`operating-params.md`, L11–L13). The panel readings match the stored values to
 > **~0.1 mm** on every populated head (head 5#, the empty one, is the only outlier). Two
-> independent sources agreeing to 0.1 mm makes the work-reference head geometry trustworthy.
-> That file also holds a **second** head table at the fly-camera station (Y ≈ +58) — the
-> head↔camera geometry the per-head calibration will re-measure.
+> independent sources agreeing to 0.1 mm makes this head geometry trustworthy.
+>
+> ⚠ **Corrected 2026-09-11.** This table was called the "work reference" here and the
+> Y ≈ +58 one the "fly-camera station". The vendor UI captions them the other way round:
+> L11–L13 (Y ≈ −351, the table below) is the **flight camera** frame and L8–L10 (Y ≈ +58)
+> is the **mark camera** frame (`VENDOR-APP-FEATURES.md` §2.5). The measurements are
+> unaffected — only what the frame is called. The per-head calibration re-measures against
+> the flight camera, i.e. against *this* table.
 
 > These are the values as read from the vendor display. Before they drive placement they
 > should be re-measured deliberately (part placed by each nozzle at one target, error

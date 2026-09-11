@@ -408,12 +408,17 @@ impl LegacyCalibrationSnapshot {
             MigrationGap {
                 file: LegacyFile::Feeder,
                 field: "fdsj.txt:slot.pick_angle",
-                kind: GapKind::InternalInconsistency,
-                detail: "The report describes the R axis as spanning 0 to 360 degrees, but \
-                         every documented pick angle is negative (-15, -27). Either R is \
-                         signed, or the pick angle is not an R position.",
-                resolution: "Command a known R angle on the legacy machine and log the \
-                             resulting frame; determine the sign convention empirically.",
+                kind: GapKind::AmbiguousSemantics,
+                detail: "The contradiction this gap recorded - R spans 0..360 yet every \
+                         'pick angle' is negative - was a misreading, and the vendor UI \
+                         settles it: this column is headed 角度补偿, an angle COMPENSATION, \
+                         which is signed and normally zero. The negative numbers beside it \
+                         are the 取料高度 pick-height column. What remains open is only the \
+                         R sign convention itself: whether a positive compensation turns \
+                         the nozzle clockwise on this machine is still unmeasured.",
+                resolution: "Command a known non-zero R angle and observe which way the \
+                             nozzle turns. Until then a compensation is carried verbatim \
+                             and never applied to a commanded angle.",
                 blocks_production: true,
             },
             MigrationGap {
@@ -474,11 +479,15 @@ impl LegacyCalibrationSnapshot {
                 file: LegacyFile::Footprint,
                 field: "fzku.txt:z_pick_speed/z_place_speed",
                 kind: GapKind::AmbiguousUnits,
-                detail: "Speeds of 2000 and 500 are given with no unit. Steps/s, mm/min and \
-                         a raw timer reload value are all plausible and differ by orders of \
-                         magnitude.",
-                resolution: "Derive from the CMD_MOVE_AXIS payload the legacy software \
-                             transmits, together with the drive's steps-per-mm setting.",
+                detail: "Narrowed, not closed. The vendor UI heads these four columns \
+                         贴片速度 / 取放速度 / 取料延时 / 放料延时 - two SPEEDS and two \
+                         DELAYS - so the pairing this gap once described (2000 and 500 as \
+                         two speeds) confused a delay for a speed. The delays are \
+                         milliseconds. The unit of the two speeds is still unstated: \
+                         steps/s, mm/min and a raw timer reload all remain plausible and \
+                         differ by orders of magnitude.",
+                resolution: "Capture a Z move on the UDP link at a known commanded speed \
+                             and compare against the measured travel time.",
                 blocks_production: true,
             },
             MigrationGap {
@@ -514,25 +523,33 @@ impl LegacyCalibrationSnapshot {
                 file: LegacyFile::Nozzle,
                 field: "xzsj.txt:nozzle.offset_reference",
                 kind: GapKind::AmbiguousSemantics,
-                detail: "The X/Y offsets are given without stating what they are offsets \
-                         from - the gantry origin, the head centreline, or the camera optical \
-                         axis. All three are plausible and they differ by millimetres.",
-                resolution: "Place a part with each nozzle at the same commanded coordinate \
-                             and measure the difference; the offset reference falls out of \
-                             the result.",
+                detail: "Re-framed by the vendor UI, which heads these columns 放料高度 / \
+                         X轴偏移 / Y轴偏移 / 吸嘴屏蔽. The ~-24 value this gap called an \
+                         ambiguous offset is a PLACE HEIGHT in Z; the real per-head X/Y \
+                         offsets are the small millimetre-scale columns beside it (0.1, \
+                         0.05, -1.1, 0.28). So the question is no longer 'offset from \
+                         what' but 'are these corrections still true', and their reference \
+                         is whatever the per-head camera calibration measures against.",
+                resolution: "Run the per-head fly-camera calibration (image each nozzle tip \
+                             at the camera station, measure its offset from the optical \
+                             axis) and compare against these values. They are the seed and \
+                             the cross-check; the measurement is the authority.",
                 blocks_production: true,
             },
             MigrationGap {
                 file: LegacyFile::Feeder,
                 field: "workspace.positive_limit",
-                kind: GapKind::Undocumented,
-                detail: "Only the negative travel limits are documented (X -660.00, \
-                         Y -430.00, confirmed in the operating-params file). The panel array \
-                         reaches X = +10.00, so the positive limit is above zero and \
-                         otherwise unknown. Parameter envelopes use a provisional +50 mm \
-                         bound that is not a measurement.",
-                resolution: "Home each axis and record the limit-switch positions at both \
-                             ends of travel.",
+                kind: GapKind::AmbiguousSemantics,
+                detail: "No longer undocumented: the vendor's Axis-parameter form carries \
+                         X+axis = 25 mm and Y+axis = 125 mm beside the negative limits, and \
+                         they are NOT in the operating-params file, which is why reading \
+                         that file alone left them unknown. They are migrated values like \
+                         every other - read off a form, never measured by us - so the \
+                         provisional envelope must not silently adopt them. Note the \
+                         consequence if they are right: X travel is -660..+25, and the \
+                         panel array reaching X = +10.00 sits only 15 mm inside it.",
+                resolution: "Home each axis to BOTH ends and record the limit-switch \
+                             positions; confirm 25 / 125 or replace them.",
                 blocks_production: true,
             },
         ]

@@ -19,12 +19,12 @@ L6  113.33,135,2,50
 L7  -660,-430,100,30            # CONFIRMED: X/Y negative travel limits -660 / -430 (migration-cited).
                                 #   trailing 100,30 are NOT the positive limits (the migration
                                 #   author read this file and still flagged +limit unknown) — semantics TBD.
-L8  78.16,58.11, 55.80,58.08, 33.73,58.11, 11.83,58.19     # heads 1-4  @ FLY-CAMERA station (Y~58)
-L9  -8.78,58.81, -31.64,58.30, -55.27,58.00, -76.73,57.92  # heads 5-8  @ fly-camera station
-L10 -120.1,57.9, -142.1,57.9, -164.1,57.9, -186.1,57.9     # heads 9-12 @ fly-camera station
-L11 -149.74,-351.46, -171.99,-351.41, -193.94,-351.66, -215.84,-351.61   # heads 1-4  @ WORK reference (Y~-351)
-L12 -236.44,-351.21, -259.34,-351.41, -282.94,-351.71, -304.54,-351.41   # heads 5-8  @ work reference
-L13 -375.42,-348.15, -397.42,-348.15, -419.42,-348.15, -441.42,-348.15   # heads 9-12 @ work reference
+L8  78.16,58.11, 55.80,58.08, 33.73,58.11, 11.83,58.19     # heads 1-4  @ MARK-camera frame (Y~58)
+L9  -8.78,58.81, -31.64,58.30, -55.27,58.00, -76.73,57.92  # heads 5-8  @ mark-camera frame
+L10 -120.1,57.9, -142.1,57.9, -164.1,57.9, -186.1,57.9     # heads 9-12 @ mark-camera frame
+L11 -149.74,-351.46, -171.99,-351.41, -193.94,-351.66, -215.84,-351.61   # heads 1-4  @ FLIGHT-camera frame (Y~-351)
+L12 -236.44,-351.21, -259.34,-351.41, -282.94,-351.71, -304.54,-351.41   # heads 5-8  @ flight-camera frame
+L13 -375.42,-348.15, -397.42,-348.15, -419.42,-348.15, -441.42,-348.15   # heads 9-12 @ flight-camera frame
 L14 True,1.5,6.4,-0.1,14.4,0.0,1,1     # CONFIRMED: the three camera pixel scales 1.5 / 6.4 / 14.4 mm/px
 L15 0.0,-0.2, 27.4,-0.5, 14.7,-0.4, 24.5,0.0     # per-head correction pairs (X,Y), heads 1-4
 L16 -3.7,0.0, 6.6,-0.7, -0.5,-0.1, -1.8,0.0      # per-head correction pairs, heads 5-8
@@ -34,17 +34,22 @@ L19 10,10,10,10,
 L20 10,10,10,10,
 ```
 
-## The two head tables — the key structure
+## The two head tables — named by the vendor UI
 
-There are **two** 12-head position tables, at two gantry stations:
+There are **two** 12-head position tables. ⚠ **Corrected 2026-09-11**: this page and
+[head-geometry.md](head-geometry.md) previously had these two labels the wrong way round.
+The vendor application's `parameter setting → Nozzle coordinate` screen captions them
+itself (`VENDOR-APP-FEATURES.md` §2.5):
 
-- **L8–L10, Y ≈ +58**: each nozzle's XY when parked **over the fly (bottom) camera** — the
-  imaging station. This is the head↔camera geometry.
-- **L11–L13, Y ≈ −351**: each nozzle's XY at the **work reference** — matches the manual
-  panel to ~0.1 mm (heads 1–4, 6–8; head 5 is the empty/no-nozzle outlier).
+- **L8–L10, Y ≈ +58**: *"12 suction nozzles relative to the coordinate system of the
+  **mark camera**"*.
+- **L11–L13, Y ≈ −351**: *"12 suction nozzles relative to the coordinate system of the
+  **flight camera**"* — and this is the table that matches the owner's manual-panel jog
+  readout to ~0.1 mm (heads 1–4, 6–8; head 5 is the empty/no-nozzle outlier). The live
+  readout in every screenshot, `X −304.54 Y −351.41`, is head 8 of this table.
 
 X pitch ≈ 22 mm in both, non-uniform per head. The ~409 mm Y difference is the travel
-between the fly-camera station and the work area.
+between the two camera frames.
 
 ## New-software requirement: per-head-to-camera calibration (owner, 2026-09-09)
 

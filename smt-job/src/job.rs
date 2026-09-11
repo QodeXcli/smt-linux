@@ -180,7 +180,7 @@ impl JobPlan {
 
     /// The enabled placements only, in file order.
     pub fn enabled_tasks(&self) -> impl Iterator<Item = &ComponentTask> {
-        self.tasks.iter().filter(|t| t.enabled)
+        self.tasks.iter().filter(|t| t.enabled())
     }
 
     /// The number of enabled placements.
@@ -208,7 +208,7 @@ impl JobPlan {
 /// Cross-check enabled placements against the feeder table. Disabled placements are not
 /// checked: they will not pick, and their feeder may legitimately be cleared.
 fn cross_check(tasks: &[ComponentTask], feeders: &FeederTable, defects: &mut Vec<JobDefect>) {
-    for task in tasks.iter().filter(|t| t.enabled) {
+    for task in tasks.iter().filter(|t| t.enabled()) {
         let Some(slot) = feeders.get(task.feeder) else {
             defects.push(JobDefect::FeederNotFound {
                 seq: task.seq,
@@ -250,7 +250,7 @@ mod tests {
     // A minimal but structurally complete job: one enabled placement on feeder 16,
     // which the feeder table loads with the matching part; a panel of two copies.
     const CLEAN: &str = "===***贴放文件***===\r\n\
-        1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+        1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
         ===***飞达坐标数据***===\r\n\
         16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n\
         ===***拼板数据***===\r\n\
@@ -272,7 +272,7 @@ mod tests {
     #[test]
     fn a_placement_on_a_missing_feeder_is_a_defect() {
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,-1.24,-1.46,90,99,4,2,3,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,-1.24,-1.46,90,99,4,2,3,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");
@@ -285,7 +285,7 @@ mod tests {
     #[test]
     fn a_wrong_part_in_the_feeder_is_a_defect() {
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/C1uF,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");
@@ -306,7 +306,7 @@ mod tests {
         // Feeder 27 in the real file is labelled just "SOT-363" (package, no /part). A
         // placement on it must not be flagged empty, and cannot be part-checked.
         let text = "===***贴放文件***===\r\n\
-            1,SOT-363-6_L2.0/L2N7002DW1T1G,-1.24,-1.46,90,27,4,2,3,运行,试贴,读取,删除,上移,下移,True,U4,\r\n\
+            1,SOT-363-6_L2.0/L2N7002DW1T1G,-1.24,-1.46,90,27,4,2,3,运行,试贴,读取,删除,上移,下移,False,U4,\r\n\
             ===***飞达坐标数据***===\r\n\
             27,SOT-363,SOT-363,-82.65,-404.20,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");
@@ -314,10 +314,11 @@ mod tests {
     }
 
     #[test]
-    fn a_disabled_placement_is_not_cross_checked() {
-        // Disabled placement points at empty feeder 99 — must NOT raise a defect.
+    fn a_skipped_placement_is_not_cross_checked() {
+        // 不贴片 = True: the row is skipped, and it points at empty feeder 99. A row the
+        // operator excluded must NOT raise a feeder defect.
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,-1.24,-1.46,90,99,4,2,3,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
+            1,0201/R4K7,-1.24,-1.46,90,99,4,2,3,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");
@@ -337,7 +338,7 @@ mod tests {
     #[test]
     fn single_board_job_counts_one_copy() {
         let text = "===***贴放文件***===\r\n\
-            1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,True,R1,\r\n\
+            1,0201/R4K7,-1.24,-1.46,90,16,4,2,3,运行,试贴,读取,删除,上移,下移,False,R1,\r\n\
             ===***飞达坐标数据***===\r\n\
             16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,\r\n";
         let job = JobPlan::parse(text.as_bytes()).expect("parses");

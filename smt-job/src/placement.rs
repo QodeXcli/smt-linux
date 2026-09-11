@@ -5,40 +5,59 @@
 //! ```text
 //! 1,SOT-363-6_.../L2N7002DW1T1G,-1.24,-1.46,90,27,4,2,3,运行,试贴,读取,删除,上移,下移,True,U4,
 //! │ └ package/part ───────────┘ └x─┘ └y──┘ │  │  │ │ │ └────── UI button labels ─────┘ │    └ refdes
-//! seq                                       θ  fdr └──┬──┘  (constant, not data)      enabled
+//! seq                                       θ  fdr └──┬──┘  (constant, not data)   不贴片
 //! ```
 //!
-//! | Col | Meaning | Confidence |
-//! |-----|---------|------------|
-//! | 0 | sequence index (1-based) | confirmed |
-//! | 1 | `package/part` (split on first `/`) | confirmed |
-//! | 2,3 | component X,Y on the board, mm | confirmed |
-//! | 4 | rotation, degrees (0/90/180/270/360) | confirmed |
-//! | 5 | feeder number → resolves in the feeder table | confirmed (cross-checked) |
-//! | 6,7,8 | three integers, 8 preserved as negative | **unconfirmed** |
-//! | 9..14 | `运行 试贴 读取 删除 上移 下移` UI labels | constant, not data |
-//! | 15 | enabled (`True`/`False`) | confirmed |
-//! | 16 | reference designator (`U4`, `R6`, `C1`) | confirmed |
+//! | Col | Header in the vendor UI | Meaning | Confidence |
+//! |-----|---|---------|------------|
+//! | 0 | 行数 | sequence index (1-based) | confirmed |
+//! | 1 | 元件名 | `package/part` (split on first `/`) | confirmed |
+//! | 2,3 | X轴 / Y轴 | component X,Y on the board, mm | confirmed |
+//! | 4 | 角度 | rotation, degrees (0/90/180/270/360) | confirmed |
+//! | 5 | 飞达号 | feeder number → resolves in the feeder table | confirmed (cross-checked) |
+//! | 6 | 吸嘴号 | nozzle / head number (1..=8) | **decoded from the vendor UI** |
+//! | 7 | 分组 | pick-batch group | **decoded from the vendor UI** |
+//! | 8 | 角度补偿 | angle compensation, degrees (signed) | **decoded from the vendor UI** |
+//! | 9..14 | 运行 试贴 读取 删除 上移 下移 | UI button labels | constant, not data |
+//! | 15 | **不贴片** | **do NOT place** (`True` = skip) | **decoded from the vendor UI** |
+//! | 16 | 位号 | reference designator (`U4`, `R6`, `C1`) | confirmed |
+//!
+//! # ⚠ Column 15 is a *skip* flag, and was read backwards
+//!
+//! The vendor application heads this column **不贴片** — "do not place" — and renders it
+//! as a checkbox that is **ticked** exactly on the rows whose file value is `True`
+//! (`docs/VENDOR-APP-FEATURES.md` §2.1, checked row by row against this crate's own
+//! fixture). This crate previously called the column `enabled` and read `True` as "place
+//! me", which is the precise inverse: it would have placed the parts the operator
+//! excluded and skipped the ones they wanted. The field is now named after the column.
 
 use smt_migration::record::{FieldError, Fields};
 
-/// The three placement integers whose meaning the legacy report does not pin down.
+/// Placement columns 6, 7 and 8, as the vendor application labels them.
 ///
-/// Candidate readings, none confirmed: with 8 heads and up to 8 nozzle types on this
-/// machine, `a`/`b` plausibly select a head and/or a nozzle, and `c` — the only one
-/// that goes negative in the data (`-2..=3`) — plausibly a fine skew or a placement
-/// speed/force tier. **They are not named, and no default is invented**; confirming
-/// them requires the live traffic or firmware capture called for in `CLAUDE.md`. They
-/// are carried verbatim so a later pass can interpret them without re-reading files.
+/// These were carried as three unnamed integers until the vendor UI was photographed:
+/// its placement grid heads them 吸嘴号 / 分组 / 角度补偿
+/// (`docs/VENDOR-APP-FEATURES.md` §2.2). They are still parsed verbatim — nothing here
+/// validates a head number against the fitted nozzles or normalises the angle — but they
+/// are no longer anonymous.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnconfirmedPlaceColumns {
-    /// Column 6. Candidate: head index (1..=8) or nozzle selection.
-    pub a: i64,
-    /// Column 7. Candidate: nozzle index or a secondary selector.
-    pub b: i64,
-    /// Column 8. Negative-capable (`-2..=3` observed). Candidate: skew correction or a
-    /// speed/force tier.
-    pub c: i64,
+pub struct PlaceColumns {
+    /// 吸嘴号 — the nozzle / head this row is placed with, 1..=8 on this machine.
+    ///
+    /// Not range-checked here: a job written for a 12-head machine is still a faithful
+    /// file, and the planner is where a head that is not fitted becomes a defect.
+    pub nozzle: i64,
+    /// 分组 — the pick batch this placement belongs to. Rows sharing a group are picked
+    /// together on different nozzles before the gantry travels to the board.
+    ///
+    /// ⚠ `smt_job::fetch` does not plan on this yet: it deliberately emits one
+    /// pick-place per step and says so. This column is the data a multi-pickup planner
+    /// needs.
+    pub group: i64,
+    /// 角度补偿 — angle compensation in degrees, signed (`-2..=3` observed). Added to
+    /// [`ComponentTask::rotation_deg`] by whoever commands the R axis; not folded in
+    /// here, so the file stays readable as written.
+    pub angle_compensation_deg: i64,
 }
 
 /// One component to place, parsed from a `贴放文件` row.
@@ -62,17 +81,23 @@ pub struct ComponentTask {
     /// Feeder number this component is picked from. Resolved against the feeder table
     /// by [`crate::job::JobPlan::parse`].
     pub feeder: i64,
-    /// The three columns whose meaning is not yet confirmed. See
-    /// [`UnconfirmedPlaceColumns`].
-    pub unconfirmed: UnconfirmedPlaceColumns,
-    /// Whether this placement is enabled (column 15). A disabled row is retained, not
-    /// dropped, so the plan can report it.
-    pub enabled: bool,
+    /// Columns 6, 7 and 8: nozzle, group, angle compensation. See [`PlaceColumns`].
+    pub columns: PlaceColumns,
+    /// 不贴片 (column 15): `true` means **do not place this row**. A skipped row is
+    /// retained, not dropped, so the plan can report it. Use [`ComponentTask::enabled`]
+    /// to ask the positive question.
+    pub do_not_place: bool,
     /// Reference designator (column 16), e.g. `U4`. May be empty in a malformed row.
     pub refdes: String,
 }
 
 impl ComponentTask {
+    /// Whether this row is placed — the inverse of [`ComponentTask::do_not_place`].
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        !self.do_not_place
+    }
+
     /// Parse one placement row. `line` is the file line number for error reporting.
     ///
     /// # Errors
@@ -90,14 +115,15 @@ impl ComponentTask {
             y_mm: f.f64(3)?,
             rotation_deg: f.f64(4)?,
             feeder: f.i64(5)?,
-            unconfirmed: UnconfirmedPlaceColumns {
-                a: f.i64_opt(6)?.unwrap_or(0),
-                b: f.i64_opt(7)?.unwrap_or(0),
-                c: f.i64_opt(8)?.unwrap_or(0),
+            columns: PlaceColumns {
+                nozzle: f.i64_opt(6)?.unwrap_or(0),
+                group: f.i64_opt(7)?.unwrap_or(0),
+                angle_compensation_deg: f.i64_opt(8)?.unwrap_or(0),
             },
-            // An absent enabled flag is treated as disabled: a program row that does not
-            // clearly say "place me" is not placed. This is the safe reading.
-            enabled: f.bool_opt(15).unwrap_or(false),
+            // ⚠ An absent flag is treated as **do not place**: a row that does not
+            // clearly say it should be placed is not placed. Same safe reading as
+            // before, now on the correctly-oriented column.
+            do_not_place: f.bool_opt(15).unwrap_or(true),
             refdes: f.text_opt(16).unwrap_or("").to_owned(),
         })
     }
@@ -131,35 +157,52 @@ mod tests {
         assert_eq!(t.y_mm, -1.46);
         assert_eq!(t.rotation_deg, 90.0);
         assert_eq!(t.feeder, 27);
-        assert_eq!(t.unconfirmed, UnconfirmedPlaceColumns { a: 4, b: 2, c: 3 });
-        assert!(t.enabled);
+        assert_eq!(t.columns, PlaceColumns { nozzle: 4, group: 2, angle_compensation_deg: 3 });
+        // ⚠ `True` in column 15 is 不贴片 — this row is SKIPPED. The vendor UI shows
+        // U4's checkbox ticked (`docs/VENDOR-APP-FEATURES.md` §2.1).
+        assert!(t.do_not_place);
+        assert!(!t.enabled());
         assert_eq!(t.refdes, "U4");
     }
 
     #[test]
-    fn negative_unconfirmed_column_is_preserved() {
-        // Row 2 in the real file has c = -2; it must not be clamped or dropped.
+    fn negative_angle_compensation_is_preserved() {
+        // Row 2 in the real file compensates by -2 degrees; it must not be clamped,
+        // dropped, or folded into the rotation.
         let t = ComponentTask::parse_row(
             3,
             "2,SOT-23-3_L2.9/LR6232A18M(LRC),7.26,-1.94,90,28,3,2,-2,\
              运行,试贴,读取,删除,上移,下移,True,U3,",
         )
         .expect("parses");
-        assert_eq!(t.unconfirmed.c, -2);
-        assert_eq!(t.rotation_deg, 90.0);
+        assert_eq!(t.columns.angle_compensation_deg, -2);
+        assert_eq!(t.columns.nozzle, 3);
+        assert_eq!(t.rotation_deg, 90.0, "compensation is not folded into the rotation");
     }
 
     #[test]
-    fn a_disabled_row_is_kept() {
+    fn a_placed_row_is_the_one_marked_false() {
         let t = ComponentTask::parse_row(
             5,
             "4,0201/R4K7,2.65,-2.78,180,16,1,7,3,运行,试贴,读取,删除,上移,下移,False,R6,",
         )
         .expect("parses");
-        assert!(!t.enabled);
+        // `False` = 不贴片 clear = this row IS placed.
+        assert!(!t.do_not_place);
+        assert!(t.enabled());
         assert_eq!(t.refdes, "R6");
         assert_eq!(t.footprint, "0201");
         assert_eq!(t.part, "R4K7");
+    }
+
+    #[test]
+    fn a_row_with_no_skip_flag_is_not_placed() {
+        // The safe reading of a malformed row: if it does not clearly say it should be
+        // placed, it is not placed.
+        let t = ComponentTask::parse_row(6, "5,0201/R4K7,-1.67,0.90,180,16,1,3,0,")
+            .expect("parses the columns it has");
+        assert!(t.do_not_place);
+        assert!(!t.enabled());
     }
 
     #[test]

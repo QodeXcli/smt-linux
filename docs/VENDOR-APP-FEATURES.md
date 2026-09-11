@@ -331,13 +331,13 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | **User login** (用户 / 密码) with authority levels | missing | our contract has operator identity in `ResidualAcknowledgement` only |
 | Language selector | missing | |
 | **start / stop / gate / reset** | partial | supervisor has the states, no UI |
-| 数据分析 (data analysis / production statistics) | missing | |
+| 数据分析 (data analysis / production statistics) | **modelled** | `smt_supervisor::statistics` — folded from the evidence archive rather than accumulated in counters, with per-board, per-designator, per-feeder and per-nozzle breakdowns |
 | inspection | missing | |
 | Save / save-as job, current file path | partial | |
 | **Shutdown coordinates** (park position) | **modelled** | `stations::MachineStation::Park`; untaught means absent, never a default coordinate |
 | **Throwing material** (reject/discard position) | **modelled** | `smt_contract::stations` — untaught on this machine, and an untaught reject position *blocks production* rather than defaulting to a coordinate |
 | Pump on/off, blow, vacuum open | partial | `smt-contract::pneumatic` models the valves |
-| Per-head Z repositioning height Z1–Z12 | missing | |
+| Per-head Z repositioning height Z1–Z12 | **modelled** | `head::HeadConfig::place_height`, one per head position, migrated from `xzsj.txt` and unvalidated until measured |
 
 ### 3.10 `camera params` — calibration
 

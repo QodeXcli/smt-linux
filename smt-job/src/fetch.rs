@@ -40,6 +40,9 @@ pub struct PickPlace {
     pub seq: i64,
     /// The placement's reference designator (`U4`, `R6`, …).
     pub refdes: String,
+    /// The footprint half of the component name — the key into the footprint library
+    /// (`fzku.txt`), which is what saysable which nozzle the part needs.
+    pub footprint: String,
     /// The 1-based panel copy this instance belongs to (1 for a single-board job).
     pub panel_index: i64,
     /// The feeder number to pick from.
@@ -56,6 +59,19 @@ pub struct PickPlace {
     pub place_y_mm: f64,
     /// Placement rotation, degrees, as written in the program.
     pub rotation_deg: f64,
+    /// 吸嘴号 — the head the program nominates for this placement.
+    ///
+    /// Carried through so a batching planner can honour the program's own head
+    /// assignment, and so it can be *validated* against what is actually fitted rather
+    /// than trusted. `0` when the column was absent.
+    pub nozzle: i64,
+    /// 分组 — the pick batch the program puts this placement in. Placements sharing a
+    /// group are what the vendor machine picks together on different heads before one
+    /// trip to the board. `0` when the column was absent.
+    pub group: i64,
+    /// 角度补偿 — signed angle compensation in degrees, as written. Not folded into
+    /// [`PickPlace::rotation_deg`]; whoever commands the R axis adds it.
+    pub angle_compensation_deg: i64,
 }
 
 /// An ordered fetch sequence with a comparison metric.
@@ -109,6 +125,7 @@ fn expand(job: &JobPlan) -> Vec<PickPlace> {
             steps.push(PickPlace {
                 seq: task.seq,
                 refdes: task.refdes.clone(),
+                footprint: task.footprint.clone(),
                 panel_index,
                 feeder: task.feeder,
                 pick_x_mm: pick_x,
@@ -116,6 +133,9 @@ fn expand(job: &JobPlan) -> Vec<PickPlace> {
                 place_x_mm: ox + task.x_mm,
                 place_y_mm: oy + task.y_mm,
                 rotation_deg: task.rotation_deg,
+                nozzle: task.columns.nozzle,
+                group: task.columns.group,
+                angle_compensation_deg: task.columns.angle_compensation_deg,
             });
         }
     }

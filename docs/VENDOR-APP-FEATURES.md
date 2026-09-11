@@ -199,7 +199,18 @@ pick/place **delays in ms** (100–800 observed), while 贴片速度 / 取放速
 narrowed to two columns, and no longer confusing a delay for a speed.
 
 **精校** ("fine calibration") is a per-package checkbox: whether this package gets the
-fly-camera fine-alignment pass. That is a per-package policy we do not model at all yet.
+fly-camera fine-alignment pass. **Now modelled** as
+`smt_migration::package::PackageDef::fine_calibration` and
+`smt_contract::migration::ComponentFootprint::fine_calibration`.
+
+Reading the UI header order also corrected **two mis-decoded columns**. Both crates read
+column 3 as a pick delay in seconds and column 4 as a vacuum-check flag. Column 3 is
+厚度, a **thickness in millimetres**, and column 4 is 精校 — the delays are columns 7 and
+8, in milliseconds, which is why a second delay in column 3 never made sense. The flag's
+values corroborate it: `False` for 0603/SOT-23/SO-16 and `True` for the two fine-pitch
+ICs is the accuracy-versus-cycle-time trade every shop makes. Read as a *vacuum* check,
+the same pattern said the machine had deliberately stopped detecting dropped chip parts —
+a conclusion about the wrong column, and one the migration had filed as a gap.
 
 Sample rows: `0603 / 503 / 0.3 / 2000 / 2000 / 200 / 100 / 500 / 500 / 5 / 50` ·
 `LQFP100 / 507 / 0.5 / 2000 / 1000 / 100 / 100 / 1000 / 1000 / 1 / 50` ·
@@ -217,16 +228,16 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Placement list with per-row edit (修改), delete, 上移/下移 reorder | partial | `smt-job` parses; no editing |
-| Per-row **run** (运行) and **试贴** trial-place | missing | single-row execution is how an operator debugs a job |
+| Per-row **run** (运行) and **试贴** trial-place | **modelled** | `smt_planner::execution` — `Selection::Row` and `TrialMode::NoPart`. ⚠ A trial place fires no valve but still travels the full path; `moves_the_gantry()` is `true` for every mode so a UI cannot present it as a simulation |
 | Per-row 不贴片 skip | **have** (after §2.1 fix) | |
 | Per-row nozzle / group / angle-compensation | partial | parsed, not planned on (§2.2) |
-| `AD10` CAD import + `csv-line` + **CSV extract** | missing | vendor imports Altium/CSV directly |
+| `AD10` CAD import + `csv-line` + **CSV extract** | **modelled** | `smt_job::csv_import` reads KiCad and Altium exports by header detection, refuses a file whose unit it cannot establish, and excludes bottom-side rows rather than mirroring them about a guessed axis |
 | 点胶 (glue dispensing) mode | **decline** | no dispenser fitted; record only |
 | 同吸 (same-suction grouping) · **optimize** | partial | `smt-planner` has strategies, no group model |
 | **layout mode / layout count** | missing | |
-| **subsidy** (补贴) — re-place / touch-up pass, with `subsidy time 6` | missing | rework flow for parts that failed |
-| **repair / right now** — immediate re-run of a slice | missing | |
-| `run sum 40 slices` — slice-wise execution | missing | matches the 40-position panel |
+| **subsidy** (补贴) — re-place / touch-up pass, with `subsidy time 6` | **modelled** | `execution::ReworkPass::from_outcomes` — built from what the machine recorded, not a retyped list. Operator-marked rows are flagged as possibly still holding a part |
+| **repair / right now** — immediate re-run of a slice | **partial** | `Selection::Slice` covers the selection; the *immediacy* is a supervisor concern |
+| `run sum 40 slices` — slice-wise execution | **modelled** | `Selection::Slice`, 1-based and inclusive as the vendor numbers them |
 | **PCB track adjustment**: current width 77, pcb breadth 156, enter/ward/adjust/exit/clamp, reset/stop/pump | partial | `smt_link::udp::encode_rail` has the command shape only |
 | Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | partial | Studio teaches points; no incline/offset solve |
 | MARK size MK1X/Y, MK2X/Y (search window) | missing | |
@@ -239,7 +250,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 |---|---|---|
 | 80-lane table with X/Y, angle compensation, pick height, interval time | **have** | `smt-migration` parses all of it |
 | 连打 (continuous fire) per lane | missing | |
-| 缺料 (out-of-material) flag per lane | missing | **consumption tracking** |
+| 缺料 (out-of-material) flag per lane | **modelled** | `smt_job::material` — the flag and the count are kept apart, and a pre-job check names the placement each lane runs dry at |
 | 飞达规格 (feeder pitch, mm) per lane | partial | parsed as an opaque trailing field |
 | Per-lane 打开 (open/advance), 校正 (correct), 模板 (template) | missing | |
 | **Vision feeder calibration**: 抓拍飞达图片 → 设置模板中心点 → 擦除不需要的特征 → 创建飞达模板 → 匹配飞达测试, with 范围X 110 / 范围Y 100 | **missing** | this is how lane coordinates stay accurate |
@@ -250,7 +261,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | note |
 |---|---|---|
-| establish/test **mark1**, **mark2**, and **origin** | partial | Studio teaches marks, no origin |
+| establish/test **mark1**, **mark2**, and **origin** | **modelled** | `smt_planner::fiducial` computes the board transform from the marks: two give rotation + translation, one gives translation only and *says so*, none is a named identity a job can refuse to run on |
 | 自动寻找中心 (auto centre finding) | missing | needs the live camera |
 | GO MARK1 / GO MARK2 | partial | |
 | **paster exposure** / **examine exposure** (20000 µs each), mark-camera exposure | missing | two exposure profiles for two jobs |
@@ -258,7 +269,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | photograph / amplifier / erasure / eraser size | missing | template authoring |
 | **Mark 高精度识别** (high-precision mark) toggle, with the vendor's own warning that a mark with process defects reads *worse* with it on | missing | worth keeping — it encodes real operator knowledge |
 | time photograph 500 ms, photo size x/y 500 | missing | |
-| 使用图像为零点 (use image as zero) | missing | |
+| 使用图像为零点 (use image as zero) | **partial** | `fiducial::Alignment` anchors the transform on the first mark, which is this in effect; the *UI gesture* is not modelled |
 | 校正原点 (correct origin) | missing | |
 
 ### 3.4 `makeup` — the panel array
@@ -266,7 +277,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-position list with X/Y | **have** | |
-| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | missing | Studio takes rows/cols/step by hand; teaching corners is how it is actually done |
+| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); the panel array still takes rows/cols/step by hand |
 | Per-position 不贴 (skip a bad board) | partial | parsed; Studio skips by click, and had the flag inverted |
 | 修改原点 per position | missing | |
 | sum (40 = 8 × 5) | **have** | |
@@ -276,9 +287,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | **entirely missing subsystem** |
 |---|---|---|
-| Up to 8 trays, each: component, package, pick height, **chip angle**, thickness, pick/place delay, **total count**, **remaining IC**, abnormal flag | missing | |
-| Teach 4 corners + dir-x × dir-y → generate the pick grid | missing | |
-| Per-tray coordinate list, GO TO row *n* | missing | |
+| Up to 8 trays, each: component, package, pick height, **chip angle**, thickness, pick/place delay, **total count**, **remaining IC**, abnormal flag | **modelled** | `smt_job::tray::MatrixTray`; pick/place delay is a cycle parameter, not tray data |
+| Teach 4 corners + dir-x × dir-y → generate the pick grid | **modelled** | `TrayCorners` + `MatrixTray::cell` — bilinear, so a skewed tray is interpolated rather than squared off |
+| Per-tray coordinate list, GO TO row *n* | **partial** | the coordinates are derived on demand; `GO TO` is a UI affordance |
 | derive / to lead / new template / save | missing | |
 
 ### 3.6 `packaging` — the package library
@@ -286,9 +297,9 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Package → nozzle, thickness | **have** | |
-| 精校 per-package fine-calibration flag | missing | §2.7 |
+| 精校 per-package fine-calibration flag | **modelled** | `PackageDef::fine_calibration`; what the pass *does* differently is still an open gap |
 | Placement speed, pick-place speed, pick delay, place delay | partial | parsed as raw ints |
-| X/Y size, range, similarity (vision search window + score) | missing | |
+| X/Y size, range, similarity (vision search window + score) | **modelled** | `PackageDef::size_x_raw` / `size_y_raw` / `search_range_raw` / `similarity_pct` |
 | save library | missing | |
 
 ### 3.7 `suction` — nozzles
@@ -296,43 +307,43 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-head spec, place height, X/Y offsets | **have** (semantics corrected, §2.4) | |
-| **吸嘴屏蔽 mask a head out of service** | missing | operationally essential — a bent nozzle must be excludable without editing the job |
-| 可使用吸嘴数 usable-nozzle count | missing | |
+| **吸嘴屏蔽 mask a head out of service** | **modelled** | `head::HeadBank::set_masked`; `smt_planner::batch` refuses a placement programmed onto a masked head by name instead of re-routing it silently |
+| 可使用吸嘴数 usable-nozzle count | **modelled** | `head::HeadBank::usable_count()` — and it is live: it counts heads fitted, unmasked *and* measured, so it is 0 on the machine as built |
 | 吸嘴回零 return-to-zero, 顶板延时 top-plate delay | missing | |
 
 ### 3.8 `bulk` — loose components on a tray
 
 | capability | status | **entirely missing subsystem** |
 |---|---|---|
-| Bulk tray table: component, package, pick height, thickness, centre X/Y, run, correct, do-not-place | missing | |
+| Bulk tray table: component, package, pick height, thickness, centre X/Y, run, correct, do-not-place | **modelled** | `smt_job::tray::BulkTray` |
 | **Vision template authoring**: 抓拍散料元件照片 → 设置模板中心点 → 擦除不需要的特征 → 创建散料元件模板 → 匹配散料元件测试 | missing | |
-| Per-tray coordinate list (row, X, Y, angle) | missing | |
+| Per-tray coordinate list (row, X, Y, angle) | **partial** | a bulk hit is `(x, y, angle)` from vision, bounded by the taught search region |
 | Save / import bulk-tray data; 散料库 bulk library with its own similarity (30 %) | missing | |
 
 ### 3.9 Machine-level
 
 | capability | status | note |
 |---|---|---|
-| **Three-rail conveyor** manual test: 前段进板 in / 贴片段传板 placement / 后段送板 out, each open+close | **missing** | the machine is an inline three-section conveyor; we model no conveyor at all |
-| **Signal tower**: yellow / green / red lamp outputs | missing | |
-| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | missing | how it sits in a production line |
+| **Three-rail conveyor** manual test: 前段进板 in / 贴片段传板 placement / 后段送板 out, each open+close | **modelled** | `smt_contract::conveyor` — per-section run/stop and jog, board-position state machine. ⚠ no board sensor mapped on any section, so position is inferred |
+| **Signal tower**: yellow / green / red lamp outputs | **modelled** | `conveyor::SignalTower`; faulted flashes red rather than sitting steady, so a lit lamp is never read as "powered down" |
+| **SMEMA-style inline handshake**: 联机传板输入 (board-in) / 联机送板输出 (board-out) | **modelled** | `conveyor::InlineSignals` / `InlineOutputs`; readiness is conservative, and signal polarity is a wiring fact for the schematic worksheet |
 | Top-camera trigger / bottom-camera trigger outputs | partial | documented in `camera-integration.md`, not modelled |
 | **User login** (用户 / 密码) with authority levels | missing | our contract has operator identity in `ResidualAcknowledgement` only |
 | Language selector | missing | |
 | **start / stop / gate / reset** | partial | supervisor has the states, no UI |
-| 数据分析 (data analysis / production statistics) | missing | |
+| 数据分析 (data analysis / production statistics) | **modelled** | `smt_supervisor::statistics` — folded from the evidence archive rather than accumulated in counters, with per-board, per-designator, per-feeder and per-nozzle breakdowns |
 | inspection | missing | |
 | Save / save-as job, current file path | partial | |
-| **Shutdown coordinates** (park position) | missing | |
-| **Throwing material** (reject/discard position) | **missing** | a part that fails vision must go somewhere — we have nowhere to put it |
+| **Shutdown coordinates** (park position) | **modelled** | `stations::MachineStation::Park`; untaught means absent, never a default coordinate |
+| **Throwing material** (reject/discard position) | **modelled** | `smt_contract::stations` — untaught on this machine, and an untaught reject position *blocks production* rather than defaulting to a coordinate |
 | Pump on/off, blow, vacuum open | partial | `smt-contract::pneumatic` models the valves |
-| Per-head Z repositioning height Z1–Z12 | missing | |
+| Per-head Z repositioning height Z1–Z12 | **modelled** | `head::HeadConfig::place_height`, one per head position, migrated from `xzsj.txt` and unvalidated until measured |
 
 ### 3.10 `camera params` — calibration
 
 | capability | status | note |
 |---|---|---|
-| **Nine-point flight-camera calibration**: create template (with 飞行相似度 similarity 5) → set the 9-point matrix spacing (10 mm × 10 mm) → generate machine coordinates → auto-calibrate against a plate at a known position, filling a pixel(Col,Row) ↔ machine(X,Y) table | **missing** | this is the *real* procedure behind our hand-wavy "head↔camera offset"; it is how mm/px is actually established |
+| **Nine-point flight-camera calibration**: create template (with 飞行相似度 similarity 5) → set the 9-point matrix spacing (10 mm × 10 mm) → generate machine coordinates → auto-calibrate against a plate at a known position, filling a pixel(Col,Row) ↔ machine(X,Y) table | **modelled** | `smt_vision::nine_point` — the matrix layout, the affine fit, the residual check, and the refusal to collapse a rotated fit into a scalar scale. Template *authoring* still needs Halcon |
 | Calibration plate position X −295.04 Y −315.55, plate thickness 1, nozzle descent height −17 | partial | the XY matches the optical centre we already record |
 | 手动寻找各个吸嘴中心 (manually find each nozzle centre), per-head `run to the camera` + `Modify`, 吸嘴偏差数据 X/Y | partial | the Studio's per-head calibration is this, simplified |
 | **Flight test** tab | missing | |
@@ -344,25 +355,78 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 ## 4. What this changes for the rewrite
 
-**Fixed now** (this commit): the inverted skip flag (§2.1), the three placement columns
-(§2.2), the panel skip flag, and the corrected semantics in `smt-migration` /
-`smt-contract` for the feeder angle column, the nozzle table, and the positive limits.
+**Decode corrections** made from these screenshots: the inverted skip flag (§2.1), the
+three placement columns (§2.2), the panel skip flag, the feeder angle column, the nozzle
+table and the positive limits — and, later, the package library's 厚度 and 精校 columns,
+which both crates had been reading as a pick delay and a vacuum-check flag (§2.7).
 
 **The three missing subsystems**, in the order they cost the most:
 
-1. **Conveyor + inline handshake + signal tower** (§3.9). The machine is an inline
-   three-rail placer. The rewrite currently has no conveyor model at all, which means it
-   can place onto a board somebody loaded by hand and nothing else.
-2. **Matrix trays and bulk vision feeding** (§3.5, §3.8). Tape feeders alone cannot run
-   a job with ICs in trays.
-3. **Vision calibration as a first-class routine** (§3.10, §3.2). Nine-point flight
-   calibration and automatic feeder calibration are what keep the numbers true; without
-   them every coordinate is a number somebody typed once.
+1. ~~**Conveyor + inline handshake + signal tower** (§3.9)~~ — **built**, as
+   `smt_contract::conveyor`: the three rails with per-section run/stop and jog, the
+   board-position state machine, the SMEMA-style board-in / board-out handshake, and the
+   three-lamp tower. Two gaps are carried as data rather than guessed at: no board sensor
+   is mapped in our firmware on any section, and neither is the board stop/clamp, so
+   "board in place" is the host's assertion (`TransportGap::ClampNotMapped`). Both are
+   jobs for `docs/SCHEMATIC-WORKSHEET.md`.
+2. ~~**Matrix trays and bulk vision feeding** (§3.5, §3.8)~~ — **built**, as
+   `smt_job::tray`: four-corner taught matrix trays with bilinear cell interpolation (so
+   a tray sitting at an angle in its nest still yields correct cell centres), row-major
+   consumption that never picks a cell twice, the abnormal flag, and bulk trays whose
+   pick point is `None` until vision locates a part — never the plate centre standing in
+   for one. Authoring the vision template itself stays a vision-crate job.
 
-**The cheap, high-value gaps**: nozzle masking (§3.7), the reject position (§3.9),
-out-of-material tracking (§3.2), and `精校` per package (§2.7). Each is a small amount of
-data and each is the difference between a machine an operator can actually run a shift on
-and a demo.
+   Two rows in §3.5 remain open because they are UI, not model: `GO TO row n` and
+   derive / to-lead / new-template / save.
+3. **Vision calibration as a first-class routine** (§3.10, §3.2) — **half built**. The
+   nine-point flight calibration is done, as `smt_vision::nine_point`: a least-squares
+   affine fit over the 3×3 matrix that recovers all six parameters (rotation included,
+   which the old scalar mm/px model could not express), reports the residual, and refuses
+   a fit that does not explain its own data. It is what lets
+   `CameraCalibration::scale_validated` ever become `true`.
+
+   Still open: **automatic feeder calibration** (§3.2) and the vision *template authoring*
+   flow both routines share — those need the Halcon binding, which is behind the
+   `hikvision-halcon-ffi` feature and has no SDK in this workspace.
+
+**The cheap, high-value gaps — all four built.** Each was a small amount of data, and
+each is the difference between a machine an operator can run a shift on and a demo.
+
+| gap | now |
+|---|---|
+| nozzle masking (§3.7) | `head::HeadConfig::masked`; `smt_planner::batch` refuses a placement programmed onto a masked head by name rather than re-routing it silently |
+| reject position (§3.9) | `smt_contract::stations` — untaught on this machine, and an untaught reject position **blocks production** |
+| out-of-material tracking (§3.2) | `smt_job::material` — the 缺料 flag and the reel count kept apart, with a shortfall naming the placement that runs the lane dry |
+| `精校` per package (§2.7) | `PackageDef::fine_calibration` — and reading the UI header order to model it turned up two mis-decoded columns (§2.7) |
+
+**Built beyond the audit's own list**, because the same screenshots showed how much of an
+operator's day the rewrite could not support:
+
+| capability | module |
+|---|---|
+| multi-head batching from the program's 分组 column | `smt_planner::batch` |
+| per-row run, slice run, 试贴 trial place, 补贴 rework pass | `smt_planner::execution` |
+| fiducial board alignment (the transform, not just the marks) | `smt_planner::fiducial` |
+| KiCad / Altium CSV import | `smt_job::csv_import` |
+| 数据分析 production statistics, folded from the evidence archive | `smt_supervisor::statistics` |
+
+**What is genuinely left**, and why:
+
+* **Everything that needs the camera live** — vision template authoring (feeder, bulk,
+  component and mark), exposure profiles, auto-centre finding, the flight-test and
+  mark-camera tabs, automatic feeder calibration. All of it needs the Halcon binding,
+  which is behind the `hikvision-halcon-ffi` feature and has no SDK in this workspace.
+  The *data* those routines produce and consume is modelled; the routines are not.
+* **Persistence of the libraries and templates** — save / import for the package library,
+  the bulk library, tray data. Straightforward, and nothing is blocked on it.
+* **Small per-lane and per-nozzle settings** — 连打 (continuous fire), 吸嘴回零
+  (return-to-zero), 顶板延时 (top-plate delay), MARK search-window sizes, layout
+  mode/count. Each needs one confirmed semantic before it is worth modelling; guessing
+  them is how the 厚度 column got read as a delay for months.
+* **The UI shell** — user login with authority levels, language selection, inspection.
+  Note that the *authority* half already exists in the contract
+  (`fault::AuthorizationLevel`, `ResetAuthority`); what is missing is authentication,
+  i.e. establishing that a given operator actually holds the level their request claims.
 
 **Deliberately not copying**: 点胶 glue dispensing (no dispenser fitted). And the vendor's
 one-window-holds-everything layout — the rewrite's step order (job → setup → calibrate →

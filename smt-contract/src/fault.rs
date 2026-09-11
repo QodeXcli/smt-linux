@@ -111,19 +111,44 @@ pub enum FaultCode {
     /// a product feature, so losing it is a fault, not a logging inconvenience.
     EvidenceWriteFailure = 503,
 
+    // --- 6xx: board transport ---------------------------------------------
+    /// A board-transport command was issued that [`crate::conveyor::Conveyor`] refused:
+    /// a rail commanded to run with a nozzle down, a second board loaded onto the first,
+    /// a hand-off to a machine that has not said it is ready.
+    ///
+    /// Filed as a fault rather than swallowed as a return value because a supervisor that
+    /// keeps issuing refused transport commands is a supervisor that has lost track of
+    /// where the board is, and the next command it gets right is the dangerous one.
+    BoardTransportRefused = 601,
+    /// Placement was commanded with no board declared in place.
+    ///
+    /// ⚠ On this machine the clamp output is not mapped
+    /// ([`crate::conveyor::TransportGap::ClampNotMapped`]), so "in place" is the host's
+    /// assertion. This code catches the case where even that assertion was never made.
+    BoardNotInPlace = 602,
+
     // --- 9xx: safety ------------------------------------------------------
-    /// Hardware E-stop line asserted. **Not reachable on the current machine** — no
-    /// such line is wired. Present so that the policy exists before the hardware does.
+    /// Hardware E-stop asserted.
+    ///
+    /// Reachable on this machine: the button cuts motor power *and* the controller stays
+    /// locked out until it is released, so its state reaches the controller
+    /// (owner-confirmed 2026-09-07, `docs/SAFETY-RESIDUALS.md`).
+    ///
+    /// ⚠ Which controller input carries it is not yet mapped in our own firmware, so
+    /// nothing in this workspace raises this code from a real input yet. The stop itself
+    /// does not depend on that mapping — it is a power path — but the *record* of it does.
     HardwareEstop = 901,
     /// The operator pressed the software stop in the UI. This is a *request* travelling
-    /// through the same fallible software path as everything else; it is not a
-    /// substitute for the E-stop this machine does not have.
+    /// through the same fallible software path as everything else: the host, the link,
+    /// the firmware and the drive all have to be alive for it to arrive. The E-stop
+    /// button is the one that does not need any of them, which is why this is not a
+    /// substitute for it.
     OperatorStopRequest = 902,
 }
 
 impl FaultCode {
     /// Every fault code, for exhaustive policy-table checks.
-    pub const ALL: [FaultCode; 23] = [
+    pub const ALL: [FaultCode; 25] = [
         FaultCode::FrameCorrupt,
         FaultCode::LinkTimeout,
         FaultCode::FrameSequenceFault,
@@ -145,6 +170,8 @@ impl FaultCode {
         FaultCode::ProfileHashMismatch,
         FaultCode::CalibrationExpired,
         FaultCode::EvidenceWriteFailure,
+        FaultCode::BoardTransportRefused,
+        FaultCode::BoardNotInPlace,
         FaultCode::HardwareEstop,
         FaultCode::OperatorStopRequest,
     ];
@@ -512,6 +539,21 @@ pub fn default_policy_table() -> Vec<FaultPolicy> {
         // Axiom A7: a placement whose provenance was not recorded did not happen in a
         // qualifiable sense. Stopping is cheaper than an unqualifiable board.
         p(C::EvidenceWriteFailure, Stop, ControlledStop, ManualReset, I::WholeMachine, R::Operator),
+        // --- board transport -------------------------------------------------
+        // A refused transport command latches for the cycle rather than needing a person:
+        // the refusal already prevented the move, and the supervisor is expected to
+        // re-plan. Repeating it every cycle is what the latch makes visible.
+        p(
+            C::BoardTransportRefused,
+            Stop,
+            ControlledStop,
+            CycleLatched,
+            I::WholeMachine,
+            R::Operator,
+        ),
+        // Manual reset: placing onto a board nobody clamped puts every part on it out by
+        // however far the board slipped, so clearing this means a person looked at it.
+        p(C::BoardNotInPlace, Stop, ControlledStop, ManualReset, I::WholeMachine, R::Operator),
         // --- safety --------------------------------------------------------
         p(
             C::HardwareEstop,

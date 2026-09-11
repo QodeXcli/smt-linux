@@ -55,8 +55,11 @@ pub mod profile;
 
 pub mod moves;
 
+pub mod batch;
 pub mod checkpoint;
 pub mod cycle;
+pub mod execution;
+pub mod fiducial;
 pub mod planner;
 pub mod program;
 

@@ -101,6 +101,7 @@ mod tests {
         let step = PickPlace {
             seq: 1,
             refdes: "U4".into(),
+            footprint: "0805C".into(),
             panel_index: 1,
             feeder: 27,
             pick_x_mm: Some(-80.0),
@@ -108,6 +109,9 @@ mod tests {
             place_x_mm: 1.0,
             place_y_mm: -1.0,
             rotation_deg: 90.0,
+            nozzle: 1,
+            group: 0,
+            angle_compensation_deg: 0,
         };
         let params = CycleParams {
             safe_z_mm: 0.0,

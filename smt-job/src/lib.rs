@@ -61,7 +61,10 @@ pub mod feeder_map;
 pub mod panel;
 pub mod placement;
 
+pub mod csv_import;
 pub mod fetch;
 pub mod job;
+pub mod material;
+pub mod tray;
 
 pub use job::{JobDefect, JobParseError, JobPlan};

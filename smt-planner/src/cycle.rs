@@ -275,6 +275,7 @@ mod tests {
         PickPlace {
             seq: 1,
             refdes: "U4".into(),
+            footprint: "0805C".into(),
             panel_index: 1,
             feeder: 27,
             pick_x_mm: Some(-82.65),
@@ -282,6 +283,9 @@ mod tests {
             place_x_mm: 1.24,
             place_y_mm: -1.46,
             rotation_deg: 90.0,
+            nozzle: 1,
+            group: 0,
+            angle_compensation_deg: 0,
         }
     }
 

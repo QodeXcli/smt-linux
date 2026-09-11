@@ -107,7 +107,7 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   here** — see `docs/SAFETY-RESIDUALS.md` for the 2026-09-07 hardware change log.
 - `machine_state.rs` — typed transition function with guards over the safety snapshot and
   the runtime contract. No public mutation, no "force" escape hatch.
-- `fault.rs` — 23 `FaultCode`s with stable wire numbers, `FaultPolicy` (severity,
+- `fault.rs` — 25 `FaultCode`s with stable wire numbers, `FaultPolicy` (severity,
   response, latch, isolation, reset authority), the latch **state machine**,
   set-arbitration, `FaultEngine`, `ResetRequest`, and a policy-table fingerprint that the
   profile freezes.
@@ -118,6 +118,19 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   `RuntimeContractLimits`. A proof that was not produced is invalid, never valid.
 - `pneumatic.rs` — `ValveBank` with mutual exclusion enforced by construction, migrated
   `VacuumThresholds` (gdsj.txt 156/150 as a hysteresis band), and the pick interlock.
+- `conveyor.rs` — the three rails (前段进板 / 贴片段传板 / 后段送板), the SMEMA-style
+  inline handshake, and the signal tower. `SensorReading::NotFitted` keeps "cannot see"
+  apart from "sees nothing", and `TransportGap` carries the unmapped clamp as data. Every
+  transport command goes through the same arm gate as the rest of the machine, and a stop
+  is never refused.
+- `head.rs` — which head may pick: nozzle fitment, the operator's 吸嘴屏蔽 mask, and the
+  measured-offset gate. `HeadBank::as_built()` has `usable_count() == 0` because no head
+  has been measured against the flight camera yet, and an invented offset is a fabricated
+  calibration.
+- `stations.rs` — the reject (抛料位置), park (关机坐标) and nozzle-change positions, and
+  `PartDisposition`: what happens to a part vision refuses. Every station is `NotTaught`
+  on this machine, and an untaught reject position **blocks production** — a job that
+  cannot discard a part has no legal move left when vision refuses one.
 - `evidence.rs` — `PlacementProvenanceRecord` with integrity validation, four distinct
   hash newtypes, hex-serialised `ContentHash`.
 - `migration.rs` — the legacy calibration data that the report states, plus every gap in

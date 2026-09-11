@@ -44,6 +44,7 @@
 
 pub mod command;
 pub mod fault_map;
+pub mod statistics;
 pub mod supervisor;
 
 pub use command::{CommandOutcome, OperatorCommand, RefusalReason};

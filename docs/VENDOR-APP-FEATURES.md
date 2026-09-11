@@ -389,14 +389,44 @@ which both crates had been reading as a pick delay and a vacuum-check flag (§2.
    flow both routines share — those need the Halcon binding, which is behind the
    `hikvision-halcon-ffi` feature and has no SDK in this workspace.
 
-**The cheap, high-value gaps**: ~~nozzle masking (§3.7)~~ — **built**, as
-`smt_contract::head::HeadConfig::masked`, with `smt_planner::batch` refusing by name any
-placement programmed onto a masked head rather than quietly re-routing it. ~~the reject position (§3.9)~~ and
-~~out-of-material tracking (§3.2)~~ — both **built**, as `smt_contract::stations` and
-`smt_job::material`. Still open: `精校` per package ~~`精校` per package (§2.7)~~ — also **built**, and
-reading the UI header order to do it turned up two mis-decoded columns in the package
-library (see §2.7). Each of these was a small amount of data, and each is the difference
-between a machine an operator can actually run a shift on and a demo.
+**The cheap, high-value gaps — all four built.** Each was a small amount of data, and
+each is the difference between a machine an operator can run a shift on and a demo.
+
+| gap | now |
+|---|---|
+| nozzle masking (§3.7) | `head::HeadConfig::masked`; `smt_planner::batch` refuses a placement programmed onto a masked head by name rather than re-routing it silently |
+| reject position (§3.9) | `smt_contract::stations` — untaught on this machine, and an untaught reject position **blocks production** |
+| out-of-material tracking (§3.2) | `smt_job::material` — the 缺料 flag and the reel count kept apart, with a shortfall naming the placement that runs the lane dry |
+| `精校` per package (§2.7) | `PackageDef::fine_calibration` — and reading the UI header order to model it turned up two mis-decoded columns (§2.7) |
+
+**Built beyond the audit's own list**, because the same screenshots showed how much of an
+operator's day the rewrite could not support:
+
+| capability | module |
+|---|---|
+| multi-head batching from the program's 分组 column | `smt_planner::batch` |
+| per-row run, slice run, 试贴 trial place, 补贴 rework pass | `smt_planner::execution` |
+| fiducial board alignment (the transform, not just the marks) | `smt_planner::fiducial` |
+| KiCad / Altium CSV import | `smt_job::csv_import` |
+| 数据分析 production statistics, folded from the evidence archive | `smt_supervisor::statistics` |
+
+**What is genuinely left**, and why:
+
+* **Everything that needs the camera live** — vision template authoring (feeder, bulk,
+  component and mark), exposure profiles, auto-centre finding, the flight-test and
+  mark-camera tabs, automatic feeder calibration. All of it needs the Halcon binding,
+  which is behind the `hikvision-halcon-ffi` feature and has no SDK in this workspace.
+  The *data* those routines produce and consume is modelled; the routines are not.
+* **Persistence of the libraries and templates** — save / import for the package library,
+  the bulk library, tray data. Straightforward, and nothing is blocked on it.
+* **Small per-lane and per-nozzle settings** — 连打 (continuous fire), 吸嘴回零
+  (return-to-zero), 顶板延时 (top-plate delay), MARK search-window sizes, layout
+  mode/count. Each needs one confirmed semantic before it is worth modelling; guessing
+  them is how the 厚度 column got read as a delay for months.
+* **The UI shell** — user login with authority levels, language selection, inspection.
+  Note that the *authority* half already exists in the contract
+  (`fault::AuthorizationLevel`, `ResetAuthority`); what is missing is authentication,
+  i.e. establishing that a given operator actually holds the level their request claims.
 
 **Deliberately not copying**: 点胶 glue dispensing (no dispenser fitted). And the vendor's
 one-window-holds-everything layout — the rewrite's step order (job → setup → calibrate →

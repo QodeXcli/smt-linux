@@ -261,7 +261,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 
 | capability | status | note |
 |---|---|---|
-| establish/test **mark1**, **mark2**, and **origin** | partial | Studio teaches marks, no origin |
+| establish/test **mark1**, **mark2**, and **origin** | **modelled** | `smt_planner::fiducial` computes the board transform from the marks: two give rotation + translation, one gives translation only and *says so*, none is a named identity a job can refuse to run on |
 | 自动寻找中心 (auto centre finding) | missing | needs the live camera |
 | GO MARK1 / GO MARK2 | partial | |
 | **paster exposure** / **examine exposure** (20000 µs each), mark-camera exposure | missing | two exposure profiles for two jobs |
@@ -269,7 +269,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | photograph / amplifier / erasure / eraser size | missing | template authoring |
 | **Mark 高精度识别** (high-precision mark) toggle, with the vendor's own warning that a mark with process defects reads *worse* with it on | missing | worth keeping — it encodes real operator knowledge |
 | time photograph 500 ms, photo size x/y 500 | missing | |
-| 使用图像为零点 (use image as zero) | missing | |
+| 使用图像为零点 (use image as zero) | **partial** | `fiducial::Alignment` anchors the transform on the first mark, which is this in effect; the *UI gesture* is not modelled |
 | 校正原点 (correct origin) | missing | |
 
 ### 3.4 `makeup` — the panel array
@@ -308,7 +308,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 |---|---|---|
 | Per-head spec, place height, X/Y offsets | **have** (semantics corrected, §2.4) | |
 | **吸嘴屏蔽 mask a head out of service** | **modelled** | `head::HeadBank::set_masked`; `smt_planner::batch` refuses a placement programmed onto a masked head by name instead of re-routing it silently |
-| 可使用吸嘴数 usable-nozzle count | missing | |
+| 可使用吸嘴数 usable-nozzle count | **modelled** | `head::HeadBank::usable_count()` — and it is live: it counts heads fitted, unmasked *and* measured, so it is 0 on the machine as built |
 | 吸嘴回零 return-to-zero, 顶板延时 top-plate delay | missing | |
 
 ### 3.8 `bulk` — loose components on a tray

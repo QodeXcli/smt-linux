@@ -34,9 +34,9 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, parse_inbound, parse_telemetry, vendor_reset_sequence, Axis,
-    ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep, GANTRY_XY_HOME,
-    HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
+    encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound, parse_telemetry,
+    vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep,
+    GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -412,6 +412,33 @@ fn route(
                  machine, not this line."
             );
             ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/speed") => {
+            let pct: i32 = qget(query, "percent").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(payload) = encode_gantry_speed_percent(pct) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"speed must be 1..100 percent"}"#.into(),
+                );
+            };
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last =
+                    format!("DRY RUN — would send {text:?} (speed {pct}%) · nothing was sent.");
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(ControllerId::Gantry, &payload) {
+                Ok(()) => {
+                    s.last = format!("speed set to {pct}% ({text})");
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("speed send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
         }
         ("POST", "/api/raw") => {
             let board = match qget(query, "board").as_deref() {
@@ -833,6 +860,20 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
   </div>
 
   <div class="card">
+    <h2>Gantry speed</h2>
+    <div class="row">
+      <div class="f"><label for="spd">Percent (1–100)</label>
+        <input type="number" id="spd" value="20" min="1" max="100"></div>
+      <button onclick="setSpeed()">Set</button>
+    </div>
+    <div class="note">`10&lt;percent&gt;f` to the gantry — the vendor's own
+      <code>速度调节</code> box. We have never sent it, so the board has been moving at
+      whatever it was last told, which is the likeliest reason jogs crawl.
+      ⚠ After 2026-09-12 nothing here is assumed inert: this is a speed for motion that
+      has no controller-side travel limit behind it. Start low.</div>
+  </div>
+
+  <div class="card">
     <h2>Position — reported by the board</h2>
     <div class="read" id="pos">—</div>
     <div class="note" id="posnote">The gantry streams its own position continuously, at
@@ -985,6 +1026,10 @@ function arm(){
 function seq(name, warning){
   if (!confirm(warning)) return;
   api(`/api/sequence?name=${name}&confirm=1`);
+}
+
+function setSpeed(){
+  api(`/api/speed?percent=${document.getElementById('spd').value}`);
 }
 
 function raw(){

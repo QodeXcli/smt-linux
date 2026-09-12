@@ -35,8 +35,8 @@ use smt_contract::migration::{
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
     encode_gantry_jog_stop, parse_inbound, parse_telemetry, vendor_reset_sequence, Axis,
-    ControllerId, Inbound, MachineLink, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
-    NOZZLE_COUNT, UNITS_PER_MM,
+    ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep, GANTRY_XY_HOME,
+    HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -334,16 +334,20 @@ fn route(
                     "Z轴回零 — return the twelve Z axes to zero",
                     vec![SequenceStep {
                         controller: ControllerId::Head,
-                        payload: HEAD_Z_RETURN_TO_ZERO,
+                        payload: HEAD_Z_RETURN_TO_ZERO.to_owned(),
                         what: "Z axes return to zero",
                         pause: std::time::Duration::ZERO,
                     }],
+                ),
+                Some("parameters") => (
+                    "保存设置 — upload all 23 run parameters to both boards",
+                    ParameterUpload::as_read().steps(),
                 ),
                 Some("xy_home") => (
                     "XY轴回零 — home the gantry (the vendor requires reset first)",
                     vec![SequenceStep {
                         controller: ControllerId::Gantry,
-                        payload: GANTRY_XY_HOME,
+                        payload: GANTRY_XY_HOME.to_owned(),
                         what: "home X and Y",
                         pause: std::time::Duration::ZERO,
                     }],
@@ -366,7 +370,7 @@ fn route(
             }
             let mut s = state.lock().unwrap();
             if !s.armed {
-                let preview: Vec<&str> = steps.iter().map(|x| x.payload).collect();
+                let preview: Vec<&str> = steps.iter().map(|x| x.payload.as_str()).collect();
                 s.last = format!(
                     "DRY RUN — {label} · would send {} datagrams: {} · nothing was sent.",
                     steps.len(),
@@ -868,11 +872,15 @@ the ruler is what proves the scale.</div>
   <div class="card span">
     <h2>Startup sequences — the vendor's own buttons</h2>
     <div class="row">
+      <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS\n\nSends all 23 run parameters to both boards: stop positions, scales, speeds, accelerations and homing speeds.\n\nThis does not move the machine by itself, but it changes what every later move does — including how fast homing runs.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters</button>
       <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
       <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
       <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
     </div>
-    <div class="note">Read out of the vendor application's own IL, step for step
+    <div class="note"><strong>Upload parameters first if the machine homes and does not
+      stop where it should.</strong> The boards keep their parameters across power cycles —
+      the vendor's startup sends nothing at all — so whatever is in them stays until a
+      person re-sends it. Read out of the vendor application's own IL, step for step
       (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
       <em>response</em> to them is inferred from where the vendor put the button, not
       proven. Reset is very likely what a freshly powered machine needs before X/Y will

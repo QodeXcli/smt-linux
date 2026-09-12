@@ -1748,3 +1748,78 @@ it keeps only the most recent, and at 48 Hz most are gone before they can be rea
 passive listener on 6666 gets all of them and sends nothing — which is also how the
 heartbeat can confirm the addresses and ports are right without a single byte leaving the
 host.
+
+
+### 10.20 The parameter upload, and a hypothesis this disproves (2026-09-12)
+
+The machine homes and does not stop where it should. The working hypothesis was that the
+boards forget their parameters across a power cycle and nobody had re-sent them.
+
+**That hypothesis is wrong, and the evidence is decisive.** `D67xwAHpP` is the Click
+handler of `Y0ivGbxxBM` — internally `button保持设置参数`, captioned `保存设置` ("save
+settings"), on the `12头贴片机运行参数` panel. And:
+
+| method | datagrams to `:1000` | to `:2000` |
+|---|---|---|
+| `Form1::.ctor` | 0 | 0 |
+| `Form1_Load` (`SXcuPpiXV`) | 0 | 0 |
+
+**The vendor's startup sends not one byte**, and `TanlDPq44` never calls the upload either.
+If the boards did not persist their parameters, the vendor's own software would be broken
+after every boot and the operator would have to press that button each morning. Its
+internal name says the same: `保持` is "hold/retain".
+
+⚠ But the inverse is worse, and it still fits the symptom. If a board **keeps** what it was
+last told, then whatever is in it stays there indefinitely and *nothing in normal operation
+corrects it* — only a person pressing that button. A board holding a wrong or absent stop
+position will home and not know where to stop, every time, until somebody re-sends. That is
+one press away from being tested.
+
+#### The twenty-three datagrams, with this machine's values
+
+| # | board | payload | what |
+|---|---|---|---|
+| 1 | `:1000` | `5111333S` | X initial stop position |
+| 2 | `:1000` | `5213500S` | Y initial stop position |
+| 3 | `:2000` | `50100.00p` | Z pulse equivalent |
+| 4–6 | `:2000` | `5110101010p` `5210101010p` `5310101010p` | Z reset, nozzles 1–4 / 5–8 / 9–12 |
+| 7–10 | mixed | `6110S` `6210S` `61100p` `6210p` | `初速度` initial speed |
+| 11–16 | mixed | `7150S` `7250S` `73400S` `74800S` `71300p` `72100p` | `高速度` high speed |
+| 17–20 | mixed | `815S` `825S` `81100p` `8210p` | `加速度` acceleration |
+| 21–23 | mixed | `91900S` `92900S` `91300p` | `复位速度` homing speed |
+
+A `catch` around the lot shows `数据发送失败!` ("data send failed").
+
+#### Four things the table hides
+
+**`92<Afsd>p` does not exist.** Every other group uploads four values; the homing group
+uploads three. The rotation's homing speed is in the configuration file, is read into the
+UI, and then **never reaches a board**. Either the board does not home the rotation at all,
+or this is a defect that has been shipping for years. It is recorded, not filled in:
+inventing the missing datagram would be guessing at a homing command.
+
+**Only two of the twenty-three are scaled.** `51S` and `52S` are multiplied by their axis's
+pulse equivalent and formatted `f0`; the other twenty-one are the **raw text** of their text
+box. So `71300p` carries `300` exactly as the file writes it.
+
+**Same prefix, two meanings — the fourth instance.** `51S` on `:1000` is the X stop
+position; `51p` on `:2000` is the first Z-reset group. So are `52`, `61`, `71`, `81`, `91`.
+The key is the triple (port, code, letter), never the digits.
+
+**The pauses are not uniform.** Seven of the twenty-two gaps carry no pause at all, and no
+rule fits which — it does not track board changes or group boundaries. Reproducing this
+with one delay everywhere would not be the same sequence, so `ParameterUpload::steps()`
+pins the pattern literally and a test asserts the exact indices.
+
+#### One number worth looking at twice
+
+`91900S` / `92900S` — the X and Y **homing** speeds are `900`, against `50` for their high
+speed. An order of magnitude and a bit more. That may be normal for this machine's units,
+and it may be why a homing that does not stop where expected travels as far as it does.
+⚠ It cannot be settled from the IL; it is flagged because it is the largest speed in the
+table and it governs the one motion currently misbehaving, on a machine where line 8 proved
+no controller enforces a travel limit.
+
+`ParameterUpload::as_read()` carries this machine's values and the console offers the
+upload as a fourth named sequence. It changes no motion by itself — and it changes what
+every later motion does, including how fast homing runs.

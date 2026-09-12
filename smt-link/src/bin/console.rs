@@ -209,8 +209,32 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<(
 fn qget(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| v.to_string())
+        (k == key).then(|| percent_decode(v))
     })
+}
+
+/// Decode `%XX` escapes. Without this, what the operator typed is not what reaches the
+/// board: a space arrives from the browser as `%20` and would be sent as those three
+/// literal characters, which is the one property a raw-datagram field has to have.
+/// Invalid escapes are left alone rather than dropped, so a malformed payload stays
+/// visibly malformed and fails the printable-ASCII check instead of quietly changing.
+fn percent_decode(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+            if let Some(d) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(d);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn route(
@@ -266,6 +290,52 @@ fn route(
                 sent.join(" ")
             );
             ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/raw") => {
+            let board = match qget(query, "board").as_deref() {
+                Some("head") => ControllerId::Head,
+                Some("gantry") => ControllerId::Gantry,
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"board must be gantry or head"}"#.into(),
+                    )
+                }
+            };
+            let payload = qget(query, "payload").unwrap_or_default();
+            // Printable ASCII only, and short. Everything this protocol says is an ASCII
+            // word of a few characters; anything else is a typo or an encoding accident,
+            // and a board that is handed one does something nobody chose.
+            if payload.is_empty()
+                || payload.len() > 32
+                || !payload.bytes().all(|b| (0x21..0x7f).contains(&b))
+            {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"payload must be 1..32 printable ASCII characters, no spaces"}"#
+                        .into(),
+                );
+            }
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last = format!(
+                    "DRY RUN — would send {payload:?} to the {} · nothing was sent.",
+                    board.describe()
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(board, payload.as_bytes()) {
+                Ok(()) => {
+                    s.last = format!("sent RAW {payload:?} to the {}", board.describe());
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("RAW send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
         }
         ("POST", "/api/measure") => {
             let commanded: f64 =
@@ -671,6 +741,26 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
+    <h2>Send a known command</h2>
+    <div class="row">
+      <div class="f"><label for="rb">Board</label>
+        <select id="rb" style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;min-height:48px">
+          <option value="gantry">gantry · 下主板 · xy · :1000</option>
+          <option value="head">head · 上主板 · za · :2000</option>
+        </select></div>
+      <div class="f"><label for="rp">Datagram (ASCII)</label>
+        <input type="text" id="rp" placeholder="e.g. 00-500x" spellcheck="false"
+          style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;width:220px;font-family:ui-monospace,monospace"></div>
+      <button onclick="raw()">Send</button>
+    </div>
+    <div class="note">For a command whose meaning is <strong>known</strong> — read off a
+      capture or the vendor's own code. It is sent exactly as typed and nothing here checks
+      what it does: no travel check, no board check, no undo. ⚠ The head board drives the
+      nozzle into the work and the feeders. If you are not sure what a datagram means, that
+      is the reason not to send it.</div>
+  </div>
+
+  <div class="card span">
     <h2>Last action</h2>
     <div class="log" id="last">—</div>
   </div>
@@ -726,6 +816,12 @@ function arm(){
     return;
   }
   api(`/api/arm?on=${armed ? 0 : 1}&ack=${ack ? 1 : 0}`);
+}
+
+function raw(){
+  const p = document.getElementById('rp').value.trim();
+  if (!p) return;
+  api(`/api/raw?board=${document.getElementById('rb').value}&payload=${encodeURIComponent(p)}`);
 }
 
 async function measure(){

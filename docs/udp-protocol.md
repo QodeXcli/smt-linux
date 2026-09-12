@@ -410,9 +410,31 @@ Every code/letter **not** present in a capture — the Z letter, the R/angle let
 `:2000` command codes, the vacuum/blow/home codes — is a ConfuserEx-encrypted literal.
 The decryptor is a 329-case control-flow-flattened routine over an AES/deflate resource
 (§ the earlier decryptor analysis); it cannot be run here (no .NET runtime) and is not
-crackable by static inspection. So the exact `:2000` letters are recoverable only by:
-1. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
-2. the **vendor's protocol document**.
+crackable by static inspection. So the exact `:2000` letters are recoverable by:
+1. **Running the decryptor** — see §10.3. "Cannot be run here" was true of *this analysis
+   environment*, not of the problem.
+2. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
+3. the **vendor's protocol document**.
+
+### 10.3 Running the decryptor is now possible (2026-09-12)
+
+The wall above was stated as "cannot be run here (no .NET runtime)". That was a fact about
+the machine this analysis ran on, and it stopped being the binding constraint the moment
+the machine's own host became a Linux box: `mono-complete` installs from Ubuntu's
+repositories, and a ConfuserEx string decryptor is an ordinary managed method. Given the
+assembly, the routine can be **executed** against each string id — `de4dot`, or a short
+harness that reflects the method out and calls it — and every `:2000` letter and code
+falls out at once, offline, with the machine untouched.
+
+⚠ The catch is custody, not capability: the vendor host was wiped on 2026-09-12, so this
+route needs a surviving copy of the assembly — a backup, the original installer, another
+machine in the shop with it installed, or the vendor. If none exists, fall back to (2),
+which needs something that still drives the head board, or to careful probing on the real
+board with the nozzle parked and a hand on the E-stop.
+
+The lesson worth keeping: "cannot be run **here**" is a statement about a room, and it
+should never have been filed next to "not crackable by static inspection", which is a
+statement about the problem. They are different kinds of wall and only one of them moved.
 
 Static analysis has now given everything it can: the grammar's *shape* is fully known
 and the *text* is known exactly for the captured `:1000` commands (X/Y/rail/combined).

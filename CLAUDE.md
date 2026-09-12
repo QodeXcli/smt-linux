@@ -59,8 +59,19 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   The earlier reading — one board answering on two ports — was wrong, and
   `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
   means a stop commanded over one link **does not reach the other board**; only the
-  E-stop stops both. Whether the head board is also an F407, and which board (or both)
-  the rewrite's firmware is meant to replace, is an **open decision** — see below.
+  E-stop stops both.
+- **Neither board will be reflashed. Both keep their factory firmware** (owner decision,
+  2026-09-12). The head board's firmware could not be read out over SWD, and Gate 3 of
+  `docs/commissioning-gates.md` forbids erasing a chip whose image is not backed up — so
+  the decision is to leave both boards alone and drive them over UDP in their own
+  protocol. That is not a fallback: it is the path `docs/live-udp-validation.md` already
+  proved on 2026-09-10, when this software moved the real gantry through vendor firmware
+  with no reflash.
+
+  Consequences: `firmware-stm32f407` and `smt-firmware` are **not the near-term path**.
+  They stay in the workspace as the later option, and nothing in the near-term plan
+  depends on them. The near-term host speaks the vendor protocol, which makes the
+  head board's command grammar the single blocker for half the machine.
 - Legacy report's claim of RS-232 @ 115200 with a framed binary protocol (0xAA55 header /
   0x0D0A trailer): **superseded** — the live link is UDP/ASCII on both boards.
 - 4 servo/stepper axes: X, Y (gantry), Z (nozzle), R (theta/rotation).
@@ -155,14 +166,26 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
 ## What's still open / needs your judgment
 
-- **Which board does the new firmware replace?** `firmware-stm32f407` was written against
-  a one-controller machine. With two, flashing one leaves the other running vendor
-  firmware, and the two must then interoperate over a protocol we have only half
-  captured. Decide before flashing: gantry first, head first, or both together.
-- **The head board's datagram grammar is not captured at all.** Z, R, the valves and the
-  feeders — half the machine — cannot be commanded. `smt_link::udp::MachineLink::jog`
-  refuses them by name rather than guessing. Closing it needs one pick-place capture
-  filtered on `host 192.168.2.116`, not `192.168.1.116`.
+- ~~Which board does the new firmware replace?~~ **Decided 2026-09-12: neither.** See the
+  hardware section — both boards keep their factory firmware.
+- **The head board's datagram grammar is the one blocker for half the machine.** Z, R,
+  the valves and the feeders cannot be commanded; `smt_link::udp::MachineLink::jog`
+  refuses them by name rather than guessing. What is already known statically
+  (`docs/udp-protocol.md` §10) is more than it sounds: the **shape** is confirmed —
+  `<code><signed int><letter(s)>`, the same `"00"` family as X/Y — and `00<v>z` for Z is
+  *structurally* confirmed, not inferred. What is missing is only the **letters and
+  codes** (Z, R, vacuum, blow, home), which are ConfuserEx-encrypted literals.
+
+  Three ways to close it, in order of preference:
+  1. **Run the decryptor.** §10.2 says it "cannot be run here (no .NET runtime)" — that
+     was about this analysis environment, not about feasibility. The machine's host now
+     runs Ubuntu with `mono-complete`, so the routine can simply be executed against each
+     string id. ⚠ Needs a surviving copy of the vendor assembly; the Windows host was
+     wiped on 2026-09-12, so this depends on a backup, an installer, or the vendor.
+  2. **A port-2000 capture**, filtered on `host 192.168.2.116` — needs something that
+     still drives the head board, which the wipe removed.
+  3. **Careful probing on the real board**, one letter at a time, nozzle parked, nothing
+     underneath, hand on the E-stop — the same way the X grammar was confirmed.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
   says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
   and fault detection for that axis need to reflect the lack of position feedback

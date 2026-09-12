@@ -1028,10 +1028,13 @@ single-channel, has no external device monitoring and no guard interlock, and **
 person** — a valve command that reaches the board is not a valve command anything can undo
 automatically.
 
-Also a **fourth** case of raw `get_Text()` going onto the wire with no `Parse` and no clamp
-(`45<v>Q`, `10<t>Q`, and the two blow sites), against `10<pct>f`'s 120 clamp sites. The
-validation discipline in this program is not uniform, which is worth knowing before trusting
-any of its inputs.
+Raw `get_Text()` goes onto the wire here too, with no `Parse` and no clamp. ⚠ This
+paragraph first called it a "fourth case" by counting `45<v>Q`, `10<t>Q` **and** "the two
+blow sites" — but the two blow sites *are* the `10<t>Q` sites. The correct count is
+**three sites across two commands**: `45<v>Q` once, and `10<t>Q` twice (`TanlDPq44`,
+`JGi2w5ciaQ`). Against `10<pct>f`'s 120 clamp sites, the point stands either way: the
+validation discipline in this program is not uniform, which is worth knowing before
+trusting any of its inputs. The point standing is not a reason to leave the number wrong.
 
 Two different vendor pauses now exist — 38 ms between the two `Q` of the camera sequence,
 58 ms between blow-enable and blow-time — in different sequences. Two lengths in two places

@@ -13,7 +13,26 @@ described in `legacy-system-report.md §2` **for the host link** — see finding
 
 ---
 
-## 1. Two UDP destination ports: 1000 and 2000
+## 1. Two controllers, one command port each — 1000 and 2000
+
+> **Corrected 2026-09-12 (owner).** This section used to read "two UDP destination
+> ports", which quietly implied *one* controller answering on both. There are **two
+> separate boards on two separate subnets**:
+>
+> | board | address:port | owns |
+> |---|---|---|
+> | gantry | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
+> | head | `192.168.2.116:2000` | Z, R, the vacuum / purge valves, the feeders |
+>
+> The evidence was in this very section and we read past it: each helper below calls
+> `IPAddress.Parse` on **its own** decrypted literal, not on a shared field. Two helpers,
+> two IP parses, two boards. Reading it as one controller with two ports is what made
+> `UdpLink` hold a single address and send every `z` datagram at the gantry board — see
+> `smt_link::udp`, where [`Axis::controller`] now routes by board.
+>
+> Consequence for the remaining capture work: the port-2000 capture named throughout this
+> document must be taken against **`192.168.2.116`**, not `192.168.1.116`. A filter of
+> `host 192.168.1.116` will never show it.
 
 **Established.** The application has two near-identical send helpers on
 `Form1.DSznkj12T` (obfuscated names `GndrwGNhW`, `USOecAvZC`; PDB: `sendxy`,
@@ -21,7 +40,9 @@ described in `legacy-system-report.md §2` **for the host link** — see finding
 
 ```
 this.buf = Encoding.ASCII.GetBytes(arg)          // arg is a string
-ip       = IPAddress.Parse(<decrypted string>)   // controller IP, obfuscated literal
+ip       = IPAddress.Parse(<decrypted string>)   // THIS helper's own controller IP,
+                                                 // obfuscated literal — the two helpers
+                                                 // decrypt DIFFERENT addresses
 ep       = new IPEndPoint(ip, PORT)              // PORT = 1000 or 2000
 udp      = new UdpClient()                        // fresh socket, ephemeral source port
 udp.Send(this.buf, this.buf.Length, ep)           // ONE datagram, whole buffer
@@ -115,7 +136,7 @@ is designed to read it directly (see §7).
 | 6.1 | exact command **prefix letters** per axis/action | ASCII pane: jog X, read the literal string; repeat per axis. Strings are encrypted in the binary, plaintext on the wire. |
 | 6.2 | `steps_per_mm` for X, Y, Z (and steps/deg for R) | §7 — the 10/20/100 ratio |
 | 6.3 | sign convention | the `−10 mm` jog: does the integer go negative, or a direction flag flip? |
-| 6.4 | which port is X/Y vs Z/R | jog one axis at a time; see whether the datagram lands on 1000 or 2000 |
+| 6.4 | ~~which port is X/Y vs Z/R~~ | **Closed 2026-09-12**: X/Y on `192.168.1.116:1000`, Z/R on `192.168.2.116:2000` — two boards, owner-confirmed |
 | 6.5 | does a command carry a **checksum / terminator** (`\r`, trailing digit) | look at the tail bytes of each datagram |
 | 6.6 | PC **listen port** + status cadence | the `00_idle` capture: controller→PC datagrams, their dst port and rate |
 | 6.7 | is each field separate, or one packed string (e.g. `"X10Y20"`) | inspect a combined move (pick-place cycle) |

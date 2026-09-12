@@ -49,9 +49,20 @@ under `docs/`:
 ## Hardware — explicit decision, do not revisit without asking
 
 The owner has explicitly decided **not** to replace the motion hardware right now:
-- Controller: STM32F407ZET6, RS-232 UART @ 115200 baud (8-N-1), proprietary framed
-  binary protocol (0xAA55 header / 0x0D0A trailer, 1-byte command ID, 1-byte
-  axis/sub-ID, payload, 1-byte checksum — see legacy-system-report.md for opcodes).
+- **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
+  two separate subnets, each with its own UDP command port:
+  | board | address:port | owns |
+  |---|---|---|
+  | gantry | `192.168.1.116:1000` | X, Y (and probably the conveyor rails — owner's reading, unconfirmed) |
+  | head | `192.168.2.116:2000` | Z, R, the vacuum / purge valves, the feeders |
+
+  The earlier reading — one board answering on two ports — was wrong, and
+  `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
+  means a stop commanded over one link **does not reach the other board**; only the
+  E-stop stops both. Whether the head board is also an F407, and which board (or both)
+  the rewrite's firmware is meant to replace, is an **open decision** — see below.
+- Legacy report's claim of RS-232 @ 115200 with a framed binary protocol (0xAA55 header /
+  0x0D0A trailer): **superseded** — the live link is UDP/ASCII on both boards.
 - 4 servo/stepper axes: X, Y (gantry), Z (nozzle), R (theta/rotation).
 - Pneumatic valves (HIGHEND H1O3-DM, 24VDC) for vacuum pick / purge blow, driven by
   relay outputs on the same board.
@@ -144,6 +155,14 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
 ## What's still open / needs your judgment
 
+- **Which board does the new firmware replace?** `firmware-stm32f407` was written against
+  a one-controller machine. With two, flashing one leaves the other running vendor
+  firmware, and the two must then interoperate over a protocol we have only half
+  captured. Decide before flashing: gantry first, head first, or both together.
+- **The head board's datagram grammar is not captured at all.** Z, R, the valves and the
+  feeders — half the machine — cannot be commanded. `smt_link::udp::MachineLink::jog`
+  refuses them by name rather than guessing. Closing it needs one pick-place capture
+  filtered on `host 192.168.2.116`, not `192.168.1.116`.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
   says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
   and fault detection for that axis need to reflect the lack of position feedback

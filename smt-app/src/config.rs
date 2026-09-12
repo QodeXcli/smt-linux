@@ -93,8 +93,9 @@ fn default_profile() -> String {
 /// Why a config could not be loaded.
 #[derive(Debug)]
 pub enum ConfigError {
-    /// The file could not be read.
-    Io(std::io::Error),
+    /// The file could not be read. Carries the path, because "no such file" without
+    /// saying *which* file sends an operator hunting.
+    Io(PathBuf, std::io::Error),
     /// The file was not valid TOML for [`AppConfig`].
     Parse(toml::de::Error),
 }
@@ -102,7 +103,14 @@ pub enum ConfigError {
 impl std::fmt::Display for ConfigError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ConfigError::Io(e) => write!(f, "cannot read config: {e}"),
+            ConfigError::Io(path, e) => write!(
+                f,
+                "cannot read config {}: {e}\n\
+                 hint: the default is ./smt.toml — copy the example to create it:\n\
+                 \tcp smt.example.toml smt.toml\n\
+                 or point at one explicitly with --config <file>",
+                path.display()
+            ),
             ConfigError::Parse(e) => write!(f, "config is not valid: {e}"),
         }
     }
@@ -116,7 +124,9 @@ impl AppConfig {
     /// # Errors
     /// [`ConfigError`] if the file is unreadable or not a valid config.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
-        let text = std::fs::read_to_string(path).map_err(ConfigError::Io)?;
+        let path = path.as_ref();
+        let text =
+            std::fs::read_to_string(path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
         toml::from_str(&text).map_err(ConfigError::Parse)
     }
 

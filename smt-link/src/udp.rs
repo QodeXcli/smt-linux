@@ -10,13 +10,36 @@
 //!   at ~45 Hz while moving, plus one-char markers (`k`/`d`/`f`/`x+`/`y+`).
 //! - wire unit is **0.01 mm** (100 units/mm); no header, no trailer, no checksum.
 //!
-//! Only X and Y are captured so far; Z and R await a pick-place capture (§9.5), so
-//! [`Axis`] deliberately admits only the two confirmed axes.
+//! # This machine has TWO controllers, not one (owner-confirmed 2026-09-12)
 //!
-//! ## ⚠ A jog moves the machine, and software cannot see the E-stop
+//! The earlier reading — one board with a second port `2000` for Z/R — was wrong. There
+//! are two separate boards on two separate subnets, and port 2000 lives on the *second*
+//! one:
 //!
-//! Sending a command here physically moves a real gantry with no independent stop in
-//! software. Callers must keep the operator clear and the mains switch in reach.
+//! | board | address | owns |
+//! |---|---|---|
+//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
+//! | [`ControllerId::Head`] | `192.168.2.116:2000` | Z, R, vacuum / purge valves, the feeders |
+//!
+//! This is why a Z jog never worked: [`UdpLink`] held one address, so a `z` datagram went
+//! to the gantry board, which does not own that axis. [`Axis::controller`] now says which
+//! board owns each axis and [`MachineLink`] routes by it, so a command can no longer
+//! reach the wrong board.
+//!
+//! **The Head board's grammar is still uncaptured.** We know where to send a Z or R
+//! command; we do not know what it should say. [`MachineLink::jog`] therefore *refuses*
+//! Z and R by name rather than sending the X/Y encoding speculatively at a board that
+//! drives the nozzle into the work. Closing that needs a port-2000 capture against
+//! `192.168.2.116` (`docs/CAPTURE-GUIDE.md`).
+//!
+//! ## ⚠ A jog moves the machine
+//!
+//! Sending a command here physically moves a real gantry. The E-stop *does* stop it —
+//! it cuts motor power and the controller stays locked out until released — but it is
+//! single-channel, unmonitored, unguarded, and **it needs a person's hand**
+//! (`docs/SAFETY-RESIDUALS.md`). Nothing in this module stops anything by itself, and
+//! with two boards a stop commanded over one link does not reach the other: the E-stop
+//! is the only thing that stops both.
 
 use smt_contract::runtime_contract::{LinkProof, LinkTransport};
 use smt_contract::time::{DurationNs, FrameSequence};
@@ -26,7 +49,13 @@ use std::time::{Duration, Instant};
 
 /// Controller command port (PC → controller). Confirmed on the wire.
 pub const CMD_PORT: u16 = 1000;
-/// Host status/telemetry port (controller → PC). Confirmed on the wire.
+/// Head-board command port (PC → head controller). The port the earlier single-board
+/// reading placed on `192.168.1.116`; it is on `192.168.2.116`.
+pub const HEAD_CMD_PORT: u16 = 2000;
+/// Host status/telemetry port (controller → PC). Confirmed on the wire for the gantry
+/// board. **Whether the head board also streams here is not captured** — if it does,
+/// both boards share this socket and only the source address tells them apart, which is
+/// why [`MachineLink::recv_from`] reports the sender.
 pub const STATUS_PORT: u16 = 6666;
 /// Wire scale: 1 wire unit = 0.01 mm, i.e. 100 units per millimetre. Confirmed by the
 /// exact `10 → 1000`, `20 → 2000`, `100 → 10000` mapping in the X-jog capture.
@@ -42,10 +71,14 @@ pub enum Axis {
     X,
     /// Gantry Y (command letter `y`). Confirmed: capture `151`.
     Y,
-    /// Nozzle Z (command letter `z`). **Inferred, not captured** — assumed to share the
-    /// X/Y family (`00` prefix, 0.01 mm unit). Confirm from a pick-place before relying
-    /// on it for a real Z move. See `docs/udp-protocol.md` §9.6.
+    /// Nozzle Z (command letter `z`). **On the Head board, and its grammar is not
+    /// captured.** The `00`-prefix/0.01 mm encoding below is the X/Y family assumed to
+    /// carry over; that assumption has never been tested, and it would now be tested
+    /// against a *different board*. See `docs/udp-protocol.md` §9.6.
     Z,
+    /// Nozzle rotation R (command letter `r`). Same board and the same open question as
+    /// [`Axis::Z`], plus the sign convention is itself an open migration gap.
+    R,
 }
 
 impl Axis {
@@ -56,6 +89,65 @@ impl Axis {
             Axis::X => 'x',
             Axis::Y => 'y',
             Axis::Z => 'z',
+            Axis::R => 'r',
+        }
+    }
+
+    /// Which board owns this axis.
+    ///
+    /// The routing fact that makes a two-controller machine safe to command: X and Y
+    /// live on the gantry board, Z and R on the head board. Sending an axis to the board
+    /// that does not own it is what this function exists to prevent.
+    #[must_use]
+    pub const fn controller(self) -> ControllerId {
+        match self {
+            Axis::X | Axis::Y => ControllerId::Gantry,
+            Axis::Z | Axis::R => ControllerId::Head,
+        }
+    }
+
+    /// Whether this axis's datagram grammar has been confirmed on the wire.
+    ///
+    /// ⚠ False for Z and R. A command for an unconfirmed axis is refused rather than
+    /// guessed: the head board drives a nozzle into the board and the feeders, and a
+    /// wrong datagram there is not a wrong number, it is a crash.
+    #[must_use]
+    pub const fn grammar_is_captured(self) -> bool {
+        matches!(self, Axis::X | Axis::Y)
+    }
+}
+
+/// Which of the machine's two controllers a command is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ControllerId {
+    /// `192.168.1.116:1000` — X, Y, and (owner's reading, unconfirmed) the conveyor rails.
+    Gantry,
+    /// `192.168.2.116:2000` — Z, R, the vacuum and purge valves, and the feeders.
+    Head,
+}
+
+impl ControllerId {
+    /// Both boards, in the order they were discovered.
+    pub const ALL: [ControllerId; 2] = [ControllerId::Gantry, ControllerId::Head];
+
+    /// The command port this board listens on.
+    ///
+    /// Different per board: the gantry answers on 1000, the head on 2000. That the two
+    /// differ is the fact the single-controller reading got wrong.
+    #[must_use]
+    pub const fn command_port(self) -> u16 {
+        match self {
+            ControllerId::Gantry => CMD_PORT,
+            ControllerId::Head => HEAD_CMD_PORT,
+        }
+    }
+
+    /// A human-readable name, for operator messages and the evidence archive.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "gantry board (X/Y)",
+            ControllerId::Head => "head board (Z/R, valves, feeders)",
         }
     }
 }
@@ -169,6 +261,128 @@ impl UdpLink {
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         let (n, _from) = self.sock.recv_from(buf)?;
         Ok(n)
+    }
+}
+
+/// Why a command could not be sent.
+#[derive(Debug)]
+pub enum LinkRefusal {
+    /// The axis's datagram grammar has never been captured, so there is nothing honest
+    /// to send.
+    ///
+    /// ⚠ This is Z and R today. The refusal is the point: the head board drives the
+    /// nozzle, and a guessed datagram there crashes it into the board or a feeder.
+    GrammarNotCaptured(Axis),
+    /// The socket failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for LinkRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkRefusal::GrammarNotCaptured(axis) => write!(
+                f,
+                "{} is on the {} and its datagram grammar is not captured; \
+                 capture port {} on the head board before commanding it",
+                axis.letter(),
+                axis.controller().describe(),
+                HEAD_CMD_PORT
+            ),
+            LinkRefusal::Io(e) => write!(f, "link I/O: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkRefusal {}
+
+impl From<io::Error> for LinkRefusal {
+    fn from(e: io::Error) -> Self {
+        LinkRefusal::Io(e)
+    }
+}
+
+/// A link to **both** of the machine's controllers.
+///
+/// One socket, two peers. Commands are routed by [`Axis::controller`], so an axis
+/// physically cannot be sent to the board that does not own it — the defect that made
+/// every Z jog land on the gantry board.
+pub struct MachineLink {
+    sock: UdpSocket,
+    gantry: SocketAddr,
+    head: SocketAddr,
+}
+
+impl MachineLink {
+    /// Bind the local status port and target both boards.
+    ///
+    /// The addresses are the caller's: they are wiring, not physics, and the machine's
+    /// own are recorded in `docs/camera-integration.md`.
+    ///
+    /// # Errors
+    /// Fails if the status port cannot be bound (already in use, or another `smt`
+    /// process is running).
+    pub fn connect(gantry_ip: Ipv4Addr, head_ip: Ipv4Addr) -> io::Result<Self> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, STATUS_PORT))?;
+        sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Ok(Self {
+            sock,
+            gantry: SocketAddr::from((gantry_ip, ControllerId::Gantry.command_port())),
+            head: SocketAddr::from((head_ip, ControllerId::Head.command_port())),
+        })
+    }
+
+    /// The address a given board is at.
+    #[must_use]
+    pub const fn peer(&self, controller: ControllerId) -> SocketAddr {
+        match controller {
+            ControllerId::Gantry => self.gantry,
+            ControllerId::Head => self.head,
+        }
+    }
+
+    /// Send one raw datagram to a named board.
+    ///
+    /// Raw, so it is the escape hatch a capture session needs; naming the board is
+    /// mandatory precisely because there are two.
+    ///
+    /// # Errors
+    /// The socket error, or [`io::ErrorKind::WriteZero`] on a short datagram — a partial
+    /// command is never reported as success.
+    pub fn send_raw(&self, controller: ControllerId, payload: &[u8]) -> io::Result<()> {
+        let n = self.sock.send_to(payload, self.peer(controller))?;
+        if n == payload.len() {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::WriteZero, "short command datagram"))
+        }
+    }
+
+    /// Jog an axis, routed to whichever board owns it. **Moves the machine.**
+    ///
+    /// # Errors
+    /// [`LinkRefusal::GrammarNotCaptured`] for Z and R — see the module docs. Otherwise
+    /// the socket error.
+    pub fn jog(&self, axis: Axis, mm: f64) -> Result<(), LinkRefusal> {
+        if !axis.grammar_is_captured() {
+            return Err(LinkRefusal::GrammarNotCaptured(axis));
+        }
+        self.send_raw(axis.controller(), &encode_jog(axis, mm))?;
+        Ok(())
+    }
+
+    /// Receive one datagram, reporting **which board sent it**.
+    ///
+    /// Attribution matters here: if both boards stream to this one port, a telemetry
+    /// line without a sender is a position with no axis. `None` means the datagram came
+    /// from neither known board, which is worth surfacing rather than silently treating
+    /// as the gantry's.
+    ///
+    /// # Errors
+    /// The socket error, including a timeout when nothing arrives.
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Option<ControllerId>)> {
+        let (n, from) = self.sock.recv_from(buf)?;
+        let who = ControllerId::ALL.into_iter().find(|c| self.peer(*c).ip() == from.ip());
+        Ok((n, who))
     }
 }
 
@@ -287,6 +501,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "x" => Some(Command::Jog(Axis::X, word.next()?.parse().ok()?)),
         "y" => Some(Command::Jog(Axis::Y, word.next()?.parse().ok()?)),
         "z" => Some(Command::Jog(Axis::Z, word.next()?.parse().ok()?)),
+        "r" => Some(Command::Jog(Axis::R, word.next()?.parse().ok()?)),
         "rail" => Some(Command::Rail(word.next()?.parse().ok()?)),
         "pos" => Some(Command::Pos),
         "quit" | "q" | "exit" => Some(Command::Quit),
@@ -345,6 +560,73 @@ mod tests {
     // INFERRED, not captured: Z is assumed to share the X/Y 00-prefix, 0.01 mm family.
     // This pins the assumption in code; update it if a pick-place capture disagrees.
     #[test]
+    fn each_axis_names_the_board_that_owns_it() {
+        assert_eq!(Axis::X.controller(), ControllerId::Gantry);
+        assert_eq!(Axis::Y.controller(), ControllerId::Gantry);
+        // ⚠ The correction: Z and R are NOT on the gantry board. Sending them there is
+        // what made every Z jog silently go nowhere useful.
+        assert_eq!(Axis::Z.controller(), ControllerId::Head);
+        assert_eq!(Axis::R.controller(), ControllerId::Head);
+    }
+
+    #[test]
+    fn the_two_boards_listen_on_different_ports() {
+        assert_eq!(ControllerId::Gantry.command_port(), 1000);
+        assert_eq!(ControllerId::Head.command_port(), 2000);
+        assert_ne!(
+            ControllerId::Gantry.command_port(),
+            ControllerId::Head.command_port(),
+            "port 2000 is the head board's, not a second port on the gantry board"
+        );
+    }
+
+    #[test]
+    fn only_the_captured_axes_may_be_commanded() {
+        assert!(Axis::X.grammar_is_captured());
+        assert!(Axis::Y.grammar_is_captured());
+        // ⚠ The head board drives the nozzle into the board and the feeders. A guessed
+        // datagram there is a crash, not a wrong number.
+        assert!(!Axis::Z.grammar_is_captured());
+        assert!(!Axis::R.grammar_is_captured());
+    }
+
+    #[test]
+    fn a_link_routes_each_axis_to_its_own_board() {
+        let link = match MachineLink::connect(
+            Ipv4Addr::new(192, 168, 1, 116),
+            Ipv4Addr::new(192, 168, 2, 116),
+        ) {
+            Ok(l) => l,
+            // Binding :6666 needs the port free; skip rather than fail a shared runner.
+            Err(_) => return,
+        };
+        assert_eq!(link.peer(Axis::X.controller()).port(), 1000);
+        assert_eq!(link.peer(Axis::Z.controller()).port(), 2000);
+        assert_ne!(link.peer(ControllerId::Gantry), link.peer(ControllerId::Head));
+    }
+
+    #[test]
+    fn an_uncaptured_axis_is_refused_by_name_not_sent_to_a_board() {
+        let link = match MachineLink::connect(
+            Ipv4Addr::new(192, 168, 1, 116),
+            Ipv4Addr::new(192, 168, 2, 116),
+        ) {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        match link.jog(Axis::Z, 1.0) {
+            Err(LinkRefusal::GrammarNotCaptured(axis)) => {
+                assert_eq!(axis, Axis::Z);
+                // The message must tell the operator what closes it.
+                let text = LinkRefusal::GrammarNotCaptured(Axis::Z).to_string();
+                assert!(text.contains("2000"), "say which port to capture: {text}");
+                assert!(text.contains("head board"), "say which board: {text}");
+            }
+            other => panic!("Z must be refused, not guessed: {other:?}"),
+        }
+    }
+
+    #[test]
     fn jog_z_inferred_encoding() {
         assert_eq!(encode_jog(Axis::Z, 1.0), b"00100z");
         assert_eq!(encode_jog(Axis::Z, -1.0), b"00-100z");
@@ -369,6 +651,7 @@ mod tests {
         assert_eq!(parse_command("x 5"), Some(Command::Jog(Axis::X, 5.0)));
         assert_eq!(parse_command("y -10"), Some(Command::Jog(Axis::Y, -10.0)));
         assert_eq!(parse_command("z 1.5"), Some(Command::Jog(Axis::Z, 1.5)));
+        assert_eq!(parse_command("r 90"), Some(Command::Jog(Axis::R, 90.0)));
         assert_eq!(parse_command("rail 12800"), Some(Command::Rail(12800)));
         assert_eq!(parse_command("  pos "), Some(Command::Pos));
         assert_eq!(parse_command("quit"), Some(Command::Quit));

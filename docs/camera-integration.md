@@ -53,7 +53,7 @@ The host PC has **four** NICs; replicate this layout on the Ubuntu host:
 | subnet | purpose |
 |---|---|
 | `192.168.1.106` | STM32 controller — UDP control (ports 1000/6666, [udp-protocol.md](udp-protocol.md)) |
-| `192.168.2.106` | (unassigned in our model — to confirm what is on it) |
+| `192.168.2.106` | **Head controller** — the machine's SECOND board: Z, R, vacuum/purge valves, feeders, UDP port **2000** (owner-confirmed 2026-09-12, pings at ttl 255). Not a camera |
 | `192.168.3.106` | **GigE camera** — dedicated NIC (already wired this way by the vendor) |
 | `192.168.31.x` | office LAN / SMB (host address withheld from the repository) |
 
@@ -62,6 +62,18 @@ The host PC has **four** NICs; replicate this layout on the Ubuntu host:
 subnet, which is why MVS flags it. On Ubuntu, give the camera a **persistent static IP on
 `192.168.3.x`** (SDK IP configurator / `MV_GIGE_ForceIpEx`) so streaming is clean and the
 address is deterministic.
+
+### ⚠ Jumbo frames are not available on this host (measured 2026-09-12)
+
+The camera NIC's `r8169` driver reports `maxmtu 6122`, so MTU 9000 cannot be set at all,
+and a DF-ping sweep at 3000-6122 failed end to end while the NIC itself was at 6122 —
+so the far side (switch or camera) is at 1500. MTU was reverted to 1500 and the camera
+answers cleanly (0.33 ms, no loss).
+
+⚠ One honest caveat on that test: it used ICMP with DF. Some industrial cameras refuse
+large ICMP while still accepting large UDP, and GigE Vision runs on UDP — so a false
+negative is possible. Read the camera's `GevSCPSPacketSize` in the Hikrobot tool (or the
+switch's jumbo setting, if it is managed) to settle it.
 
 ## Interface / electrical
 

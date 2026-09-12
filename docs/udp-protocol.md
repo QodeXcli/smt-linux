@@ -1659,3 +1659,92 @@ itself only read, on a machine where no controller enforces a travel limit.
 and the console offers the three buttons behind arming plus their own confirmation. Neither
 guesses: they send what the vendor sends, in the vendor's order, and say plainly which part
 of that is decoded and which is inferred.
+
+
+### 10.19 The receiver, and the reset sequence confirmed complete (2026-09-12)
+
+#### Nothing is missing from §10.18's sixteen datagrams
+
+The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, are one
+assignment: `tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a
+datagram — the gate that the vendor's whole telemetry parse and echo sit behind. So the
+sequence is sixteen datagrams and no more, and the order is as recorded.
+
+That it is set immediately before `101w` is itself evidence for the homing reading: the
+vendor turns the position display **on** in the instruction before the command, which is
+what you do when you are about to watch something move.
+
+#### The receiver
+
+```text
+Form1_Load:  L4Mij4ga5N = new UdpClient(0x1a0a)       port 6666, IPAddress.Any
+KkL3BY8uU:   Receive(ref any) -> ASCII.GetString()
+             if (msg == "t") msg = ""                  heartbeat, discarded
+             else Control.Invoke(TanlDPq44, msg)
+```
+
+⚠ It binds `IPAddress.Any, 0` and **never checks the sender**. Both boards are accepted on
+one socket and nothing distinguishes them. `MachineLink::recv_from` reports which board a
+datagram came from and returns `None` for neither — a distinction the original does not
+draw, and one that matters because the two boards share this port.
+
+#### The position line converts by dividing
+
+```text
+x,<Xpulses>,<Ypulses>,s
+
+textBoxX.Text = (Xpulses / QsDsumaT9L + Ug08k4gecb).ToString("f2")
+textBoxY.Text = (Ypulses / C98sruTIGY + kJ08B4CGaQ).ToString("f2")
+```
+
+Division, and a per-axis offset that the jog-stop handlers (`HnHVZ7uw9`, `LVxy02ldg`) zero.
+So immediately after a jog stops the relation is exactly `mm = pulses / scale`, which is
+what `parse_telemetry` computes. The two agree there and only there; anywhere else the
+offset is live and ours is not.
+
+#### The finding that reopens the biggest gap
+
+Conversion sites inside `TanlDPq44`:
+
+| scale | divides (inbound) | multiplies (outbound) |
+|---|---|---|
+| `QsDsumaT9L` (X) | 57 | 277 |
+| `C98sruTIGY` (Y) | 54 | 265 |
+| `V3LshEnSL2` (Z lift) | **172** | 180 |
+| `GuHs3EeUj1` (rotation) | **0** | 4187 |
+
+**The Z lift reports back.** That is the axis this project has called its worst gap — read
+from a config file, never checked by anything, and the one that moves toward the board. It
+turns out to be **passively measurable**: command a known Z distance, read the pulses the
+board reports, and the scale falls out without trusting the config at all.
+
+⚠ The rotation does not. Zero inbound conversion sites means nothing on the wire carries an
+angle back, so `GuHs3EeUj1` can only ever be measured by watching the nozzle physically
+turn.
+
+#### The 36 inbound words
+
+```text
+x+  x-  y+  y-
+z1 … z12
+A  B  D  P  Z  KK  OK  Ca  Cb  Cc
+d  f  k  p  by  bc  bk  jt  ok  cf1
+```
+
+`z1`…`z12` are per-nozzle "Z reached zero" completions — `z1`'s handler clears the
+in-flight command flag, zeroes nozzle 1's Z position and turns its button green. So the
+loop `102w` → motion → `z1`…`z12` closes. The other 24 have no decoded meaning; `parse_inbound`
+carries them verbatim rather than dropping them.
+
+#### The vendor's own status box, and why a listener still beats it
+
+`W33rcUwOt5` is named `textBoxxxx` but is dressed as a label — `ButtonFace` background, no
+border, bold italic 微软雅黑 — on the main tab, initial text `主控未链接!` ("main controller
+not linked!"). It shows the **raw text of the last inbound message**, and its `TextChanged`
+handler is an empty stub, so nothing is logged anywhere.
+
+That makes it a quick way to see what a message looks like and a poor way to collect them:
+it keeps only the most recent, and at 48 Hz most are gone before they can be read. A
+passive listener on 6666 gets all of them and sends nothing — which is also how the
+heartbeat can confirm the addresses and ports are right without a single byte leaving the
+host.

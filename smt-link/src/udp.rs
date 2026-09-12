@@ -433,23 +433,81 @@ pub fn encode_head_scale_upload(scale: StepScale) -> Vec<u8> {
     format!("50{:.2}p", scale.get()).into_bytes()
 }
 
-/// Upload the X travel limit to the gantry board, in pulses: `51` + value + `S`.
+/// Upload the X **initial stop position** to the gantry board, in pulses: `51` + value +
+/// `S`. The vendor computes it as `scale × position_in_mm`, rounded to whole pulses.
 ///
-/// The vendor computes it as `scale × limit_in_mm`, rounded to whole pulses.
+/// ⚠ Named `travel_limit` when first written — wrongly. Its source is the group box
+/// labelled `初始停止位` ("initial stop position"), not `负限位` ("negative limit"). The
+/// travel limits are a different line of the config and are not uploaded by this command
+/// (`docs/udp-protocol.md` §10.15).
 #[must_use]
-pub fn encode_gantry_travel_limit_x(pulses: i64) -> Vec<u8> {
+pub fn encode_gantry_initial_stop_x(pulses: i64) -> Vec<u8> {
     format!("51{pulses}S").into_bytes()
 }
 
-/// Upload the Y travel limit to the gantry board, in pulses: `52` + value + `S`.
+/// Upload the Y initial stop position to the gantry board, in pulses: `52` + value + `S`.
 ///
-/// ⚠ The vendor multiplies this one by a **different** scale field than the X limit uses.
-/// Whether X and Y genuinely have separate pulse-per-millimetre factors on this machine,
-/// or whether that is an inconsistency in their own code, is an open question
-/// (`docs/udp-protocol.md` §10.13) — and [`UNITS_PER_MM`] assumes they are the same.
+/// The vendor multiplies this one by the **Y** pulse equivalent and the X one by the X
+/// equivalent — the same per-axis split its jog handlers use. On this machine both read
+/// 100, so [`UNITS_PER_MM`] is numerically right by configuration rather than by identity.
 #[must_use]
-pub fn encode_gantry_travel_limit_y(pulses: i64) -> Vec<u8> {
+pub fn encode_gantry_initial_stop_y(pulses: i64) -> Vec<u8> {
     format!("52{pulses}S").into_bytes()
+}
+
+/// The three groups of four nozzles the head board's Z-reset parameters are uploaded in —
+/// codes `51p`, `52p`, `53p`, matching the config file's own grouping of the nozzles four
+/// to a line.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ZResetGroup {
+    /// Nozzles 1–4, code `51`.
+    First,
+    /// Nozzles 5–8, code `52`.
+    Second,
+    /// Nozzles 9–12, code `53`.
+    Third,
+}
+
+impl ZResetGroup {
+    /// The command code for this group.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            ZResetGroup::First => "51",
+            ZResetGroup::Second => "52",
+            ZResetGroup::Third => "53",
+        }
+    }
+}
+
+/// Values in a Z-reset group must render to exactly this many digits, because the frame
+/// has no separator between them.
+pub const Z_RESET_FIELD_DIGITS: usize = 2;
+
+/// Upload one group of four Z-reset values to the head board: code + four values
+/// **concatenated with no separator** + `p`.
+///
+/// ⚠ **This frame is ambiguous by construction and the vendor does not guard it.** It
+/// builds the payload with `String.Concat(string[])` and no delimiter, so `10,10,10,10`
+/// becomes `5110101010p` — readable only because every value happens to be two digits. A
+/// configuration holding `5` and `100` would produce a frame no receiver could split. The
+/// shipped config only ever holds two-digit values, so it never shows in practice.
+///
+/// This function returns `None` unless every value is exactly
+/// [`Z_RESET_FIELD_DIGITS`] digits. Refusing to emit an unparseable frame is cheap; the
+/// bug it prevents is a head board acting on a number nobody sent.
+#[must_use]
+pub fn encode_z_reset_group(group: ZResetGroup, values: [i64; 4]) -> Option<Vec<u8>> {
+    let mut payload = String::from(group.code());
+    for v in values {
+        let text = v.to_string();
+        if text.len() != Z_RESET_FIELD_DIGITS {
+            return None;
+        }
+        payload.push_str(&text);
+    }
+    payload.push('p');
+    Some(payload.into_bytes())
 }
 
 /// Degrees in a full revolution — the vendor divides its pulses-per-revolution figure by
@@ -1247,13 +1305,32 @@ mod tests {
         // "50" + f2 + "p" -- two decimals, from the vendor's ToString("f2").
         let scale = StepScale::new(6.25).unwrap();
         assert_eq!(encode_head_scale_upload(scale), b"506.25p");
-        // Travel limits are whole pulses on the other board.
-        assert_eq!(encode_gantry_travel_limit_x(66000), b"5166000S");
-        assert_eq!(encode_gantry_travel_limit_y(43000), b"5243000S");
+        // Initial stop positions are whole pulses on the other board. This machine's
+        // config gives 113.33 mm and 135 mm at 100 pulses/mm.
+        assert_eq!(encode_gantry_initial_stop_x(11333), b"5111333S");
+        assert_eq!(encode_gantry_initial_stop_y(13500), b"5213500S");
         // Third vendor pause, third length. None of them generalises to the others.
         assert_eq!(VENDOR_PARAMETER_UPLOAD_GAP.as_millis(), 8);
         assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_Q_DATAGRAM_GAP);
         assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_BLOW_ENABLE_GAP);
+    }
+
+    #[test]
+    fn an_unsplittable_z_reset_frame_is_refused() {
+        // The vendor concatenates four values with no separator. All-two-digit values are
+        // unambiguous...
+        assert_eq!(
+            encode_z_reset_group(ZResetGroup::First, [10, 10, 10, 10]).unwrap(),
+            b"5110101010p"
+        );
+        assert_eq!(
+            encode_z_reset_group(ZResetGroup::Third, [10, 10, 10, 10]).unwrap(),
+            b"5310101010p"
+        );
+        // ...and mixed widths are not. 51 + 5 + 100 + 10 + 10 cannot be split by any
+        // receiver, and the vendor emits it anyway.
+        assert!(encode_z_reset_group(ZResetGroup::First, [5, 100, 10, 10]).is_none());
+        assert!(encode_z_reset_group(ZResetGroup::First, [5, 10, 10, 10]).is_none());
     }
 
     #[test]

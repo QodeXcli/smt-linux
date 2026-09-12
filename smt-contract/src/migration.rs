@@ -62,6 +62,14 @@ pub enum LegacyFile {
     Vacuum,
     /// `fzku.txt` — component footprint / package library.
     Footprint,
+    /// `贴片机运行参数.txt` — the machine's run parameters: pulse equivalents per axis,
+    /// travel limits, the twelve nozzle offsets, purge timing.
+    ///
+    /// ⚠ **UTF-16, not UTF-8.** The vendor reads it with an explicit
+    /// `StreamReader(stream, Encoding.Unicode)`, line 1 is a discarded header, and the
+    /// remaining lines are comma-separated and positional — line order *is* the schema.
+    /// A re-encoded UTF-8 copy will not load in the original software.
+    RunParameters,
 }
 
 impl LegacyFile {
@@ -75,17 +83,19 @@ impl LegacyFile {
             LegacyFile::Nozzle => "xzsj.txt",
             LegacyFile::Vacuum => "gdsj.txt",
             LegacyFile::Footprint => "fzku.txt",
+            LegacyFile::RunParameters => "贴片机运行参数.txt",
         }
     }
 
     /// Every file the migration must read.
-    pub const ALL: [LegacyFile; 6] = [
+    pub const ALL: [LegacyFile; 7] = [
         LegacyFile::Feeder,
         LegacyFile::Panel,
         LegacyFile::Camera,
         LegacyFile::Nozzle,
         LegacyFile::Vacuum,
         LegacyFile::Footprint,
+        LegacyFile::RunParameters,
     ];
 }
 
@@ -246,6 +256,87 @@ pub struct LegacyCalibrationSnapshot {
     pub panel: PanelArray,
     /// Component footprint library.
     pub footprints: Vec<ComponentFootprint>,
+}
+
+/// The machine's pulse equivalents, read from line 2 of `贴片机运行参数.txt`.
+///
+/// This is the factor each controller converts a commanded distance into steps with —
+/// and the host sends the Z one back to the head board (`docs/udp-protocol.md` §10.13),
+/// so it is not merely a host-side constant.
+///
+/// ⚠ Read is not measured. Every field here is
+/// [`ValidationState::Unvalidated`]: it is what the vendor's configuration says, and
+/// `docs/MEASUREMENT-PROTOCOL.md` still decides what the machine does. A scale that is
+/// wrong for this machine, trusted for a lift, is the nozzle driven into the board, and
+/// the E-stop that would end that is single-channel, unmonitored, unguarded, and needs a
+/// person's hand.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PulseEquivalents {
+    /// X axis, pulses per millimetre — column 0, `Xmc`.
+    pub x: PhysicalParameter<f64>,
+    /// Y axis, pulses per millimetre — column 1, `Ymc`.
+    ///
+    /// ⚠ A **separate** field from [`PulseEquivalents::x`] in the vendor's software, and
+    /// the jog handlers use one each. On this machine both read 100, so a single scale
+    /// happens to be right — by configuration, not by identity.
+    pub y: PhysicalParameter<f64>,
+    /// Z lifts, pulses per millimetre — column 2, `Zmc`.
+    pub z: PhysicalParameter<f64>,
+    /// Rotation, pulses per **degree** — column 3, `Amc`, divided by 360.
+    pub rotation: PhysicalParameter<f64>,
+}
+
+/// Degrees in a full revolution, for the `Amc` column's conversion.
+pub const DEGREES_PER_REVOLUTION: f64 = 360.0;
+
+/// The `Amc` column is a whole number of pulses per revolution, so the derived
+/// pulses-per-degree inherits `1/360` of a pulse of quantisation.
+pub const PULSE_PER_DEGREE_RESOLUTION: f64 = 1.0 / DEGREES_PER_REVOLUTION;
+
+fn pulses_per_mm(value: f64, field: &str) -> Result<PhysicalParameter<f64>, ParameterError> {
+    PhysicalParameter::new(
+        value,
+        Unit::PulsePerMillimeter,
+        1.0,
+        100_000.0,
+        // The file states whole pulses per millimetre.
+        0.5,
+        ParameterSource::MigratedLegacyCalibration { legacy_field: field.to_owned() },
+        ValidationState::Unvalidated,
+    )
+}
+
+impl PulseEquivalents {
+    /// Build from the four numbers on line 2 of the file, applying the vendor's own
+    /// `Amc / 360`.
+    ///
+    /// # Errors
+    /// [`ParameterError`] if any value is outside a plausible drive-train envelope —
+    /// notably **zero**, which is what the vendor's own `Double.TryParse(..); pop`
+    /// produces from an empty field and then commands every move with.
+    pub fn from_line2(
+        x_mc: f64,
+        y_mc: f64,
+        z_mc: f64,
+        a_mc_per_revolution: f64,
+    ) -> Result<Self, ParameterError> {
+        Ok(Self {
+            x: pulses_per_mm(x_mc, "贴片机运行参数.txt:line2.Xmc")?,
+            y: pulses_per_mm(y_mc, "贴片机运行参数.txt:line2.Ymc")?,
+            z: pulses_per_mm(z_mc, "贴片机运行参数.txt:line2.Zmc")?,
+            rotation: PhysicalParameter::new(
+                a_mc_per_revolution / DEGREES_PER_REVOLUTION,
+                Unit::PulsePerDegree,
+                1.0 / DEGREES_PER_REVOLUTION,
+                100_000.0,
+                PULSE_PER_DEGREE_RESOLUTION,
+                ParameterSource::MigratedLegacyCalibration {
+                    legacy_field: "贴片机运行参数.txt:line2.Amc/360".to_owned(),
+                },
+                ValidationState::Unvalidated,
+            )?,
+        })
+    }
 }
 
 /// Legacy X-axis travel limit from the report, millimetres.
@@ -413,6 +504,40 @@ impl LegacyCalibrationSnapshot {
     #[must_use]
     pub fn gaps(&self) -> Vec<MigrationGap> {
         vec![
+            MigrationGap {
+                file: LegacyFile::RunParameters,
+                field: "贴片机运行参数.txt:line2",
+                kind: GapKind::DataNotInReport,
+                detail: "The pulse equivalents are READ but not MEASURED. Line 2 of the \
+                         machine's own run-parameter file gives 100/100/100 pulses per mm \
+                         for X/Y/Z and 6400 pulses per revolution for the rotation, and \
+                         column 0 is independently confirmed - the X-jog capture pins it \
+                         at exactly 100, and 6400/360 x 90 lands on exactly 1600 pulses \
+                         for the vendor's fixed quarter turn. Two cross-checks, and \
+                         neither touches the Z lift or says the file matches THIS \
+                         machine's drive train today.",
+                resolution: "Command a known distance on each axis and measure the travel. \
+                             Until then PulseEquivalents stays Unvalidated and no lift is \
+                             commanded in millimetres.",
+                blocks_production: true,
+            },
+            MigrationGap {
+                file: LegacyFile::RunParameters,
+                field: "贴片机运行参数.txt:line12-14.nozzle_offsets",
+                kind: GapKind::AmbiguousSemantics,
+                detail: "The twelve nozzle X offsets are not one population. Nozzles 1-8 \
+                         have irregular spacing (20.60 to 23.60 mm) and a Y that varies \
+                         per nozzle, which is what taught values look like. Nozzles 9-12 \
+                         are spaced at exactly 22.00 mm with an IDENTICAL Y to two \
+                         decimals, which is what untaught nominal values look like - and \
+                         there is a 70.88 mm step between nozzle 8 and nozzle 9 that no \
+                         22 mm pitch explains.",
+                resolution: "Teach nozzles 9-12 against the flight camera, or confirm with \
+                             the vendor that the head really has two groups. Carrying all \
+                             twelve at one confidence would let four nominal numbers pass \
+                             as calibration.",
+                blocks_production: true,
+            },
             MigrationGap {
                 file: LegacyFile::Feeder,
                 field: "fdsj.txt:slot.pick_angle",
@@ -617,6 +742,49 @@ impl LegacyCalibrationSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Line 2 of the machine's own 贴片机运行参数.txt, read from the shop's backup:
+    //     100,100,100,6400,400
+    // Column 0 is the oracle: the X-jog capture independently pins it at 100.
+    const LINE2: (f64, f64, f64, f64) = (100.0, 100.0, 100.0, 6400.0);
+
+    #[test]
+    fn the_machines_pulse_equivalents_load_and_the_oracle_agrees() {
+        let (x, y, z, a) = LINE2;
+        let pe = PulseEquivalents::from_line2(x, y, z, a).unwrap();
+
+        // The independently captured value. Two unrelated kinds of evidence, one number.
+        assert!((pe.x.value() - 100.0).abs() < f64::EPSILON);
+        // Separate field, same value on this machine -- by configuration, not identity.
+        assert!((pe.y.value() - 100.0).abs() < f64::EPSILON);
+        assert!((pe.z.value() - 100.0).abs() < f64::EPSILON);
+
+        // 6400 pulses/rev / 360 = 17.77..., and the vendor's fixed 90 degree rotation
+        // sends 90 x that = exactly 1600. A round number out of an un-round intermediate
+        // is what makes this a confirmation rather than a reading.
+        let per_degree = pe.rotation.value();
+        assert_eq!((per_degree * 90.0).round() as i64, 1600);
+
+        // Read is not measured. Nothing here may be treated as validated.
+        assert_eq!(*pe.x.validation(), ValidationState::Unvalidated);
+        assert_eq!(*pe.rotation.validation(), ValidationState::Unvalidated);
+    }
+
+    #[test]
+    fn a_zero_pulse_equivalent_is_refused() {
+        // Double.TryParse(box.Text, out field) zeroes its out on failure and the vendor
+        // discards the result, so an empty field silently yields a scale of 0 and every
+        // move encodes as zero steps. That value cannot be constructed here.
+        let (_, y, z, a) = LINE2;
+        assert!(PulseEquivalents::from_line2(0.0, y, z, a).is_err());
+        assert!(PulseEquivalents::from_line2(100.0, y, z, 0.0).is_err());
+    }
+
+    #[test]
+    fn the_run_parameter_file_is_part_of_the_migration() {
+        assert!(LegacyFile::ALL.contains(&LegacyFile::RunParameters));
+        assert_eq!(LegacyFile::RunParameters.filename(), "贴片机运行参数.txt");
+    }
 
     #[test]
     fn the_snapshot_builds_from_the_report() {

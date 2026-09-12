@@ -736,8 +736,10 @@ architectural decision this project owes itself.
 
 The same one-opcode symmetry as the lifts. Two differences from the head side: the jog
 distance comes from a `DomainUpDown` (`AaCv5svLvi`), not `textBox45`; and the scale is a
-third field, `QsDsumaT9L`, alongside `V3LshEnSL2` (steps/mm, lifts) and `GuHs3EeUj1`
-(steps/degree, rotations).
+separate field per axis — ⚠ this paragraph originally named `QsDsumaT9L` for all four
+handlers, which was an over-generalisation from the two X ones. **X± use `QsDsumaT9L`, Y±
+use `C98sruTIGY`** (§10.14), alongside `V3LshEnSL2` (pulses/mm, lifts) and `GuHs3EeUj1`
+(pulses/degree, rotations) on the head board. Four scale fields, not three.
 
 **`QsDsumaT9L`'s runtime value is one we already have**: the X-jog capture pins it at 100
 units per mm, which is `UNITS_PER_MM`. That is a clean cross-check between two kinds of
@@ -1266,10 +1268,13 @@ machine's value either.
 61–62, 71–74, 81–82, 91–92, with `Thread.Sleep(8)` between sends. Three are fully read:
 
 ```text
-"51" + (QsDsumaT9L × textBoxXtzw).ToString("f0") + "S"   -> :1000    X travel limit, pulses
-"52" + (C98sruTIGY × textBoxYtzw).ToString("f0") + "S"   -> :1000    Y travel limit, pulses
+"51" + (QsDsumaT9L × textBoxXtzw).ToString("f0") + "S"   -> :1000    X initial stop, pulses
+"52" + (C98sruTIGY × textBoxYtzw).ToString("f0") + "S"   -> :1000    Y initial stop, pulses
 "50" + V3LshEnSL2.ToString("f2")                 + "p"   -> :2000    the lift scale itself
 ```
+
+⚠ The first two were written here as "travel limit". They are the **initial stop
+position** — §10.15 reads the designer labels and corrects it.
 
 (`f0` and `f2` are `ToString` format strings, not payload — the same `"f2"` literal that
 appears in the lift jog handlers.)
@@ -1280,14 +1285,13 @@ whatever it was last told, and every move is silently mis-scaled — on a lift, 
 stopping somewhere other than where it was commanded. `encode_head_scale_upload` exists for
 this reason and its documentation says so in those words.
 
-#### An open question this exposes
+#### ~~An open question this exposes~~ — closed, and it was our error (§10.14)
 
-The X limit is scaled by `QsDsumaT9L` and the Y limit by a **different** field,
-`C98sruTIGY` — and the config has separate `Xmc` and `Ymc` columns for exactly that. But the
-four X/Y *jog* handlers all use `QsDsumaT9L` (§10.7). Either this machine has two different
-pulse-per-millimetre factors and its own jog path ignores one of them, or the parameter
-upload is inconsistent with the jog path. ⚠ `UNITS_PER_MM` assumes a single shared scale,
-which the capture supports for X and has never been tested for Y. Recorded, not resolved.
+This section asked whether the vendor's jog path and parameter upload disagreed about the
+Y scale. They do not. The four jog handlers do **not** all use `QsDsumaT9L`: X± use it and
+Y± use `C98sruTIGY`, symmetrically, in both the manual and automatic paths. §10.7's claim
+that all four share one scale was an over-generalisation from two handlers that both
+happened to be X. There is no vendor inconsistency here — there was a reading error here.
 
 Bands 61–92 are unopened. They are not needed to command a nozzle.
 
@@ -1302,3 +1306,160 @@ rotation scales.
 `ValidationState::Unvalidated` and still faces `docs/MEASUREMENT-PROTOCOL.md`. Two of these
 numbers have never been checked against anything, and the E-stop that would end a mis-scaled
 lift is single-channel, unmonitored, unguarded, and needs a person's hand.
+
+
+### 10.14 The file, found — and the numbers (2026-09-12)
+
+`贴片机运行参数.txt`, 1 448 bytes, UTF-16LE, 21 lines, recovered from the backup of the
+shop's Windows host. Its structure matches the map derived from the IL line for line.
+
+⚠ Four identical UTF-16 copies exist in the backup plus one **re-encoded UTF-8** copy. The
+UTF-8 one will not load in the vendor software: its `StreamReader` takes `Encoding.Unicode`
+explicitly. Anything that round-trips this file must keep the encoding.
+
+#### The oracle passed
+
+```text
+line 1:  ===***贴片机运行数据***===     header, discarded
+line 2:  100,100,100,6400,400
+         Xmc Ymc Zmc  Amc  Bmc
+```
+
+| field | value | unit |
+|---|---|---|
+| `QsDsumaT9L` = `Xmc` | **100** | pulses/mm — *independently pinned at 100 by the X-jog capture* |
+| `C98sruTIGY` = `Ymc` | 100 | pulses/mm |
+| `V3LshEnSL2` = `Zmc` | 100 | pulses/mm |
+| `GuHs3EeUj1` = `Amc`/360 | 6400/360 = 17.7̄ | pulses/degree |
+
+Column 0 is the one number two entirely unrelated kinds of evidence agree on. And the
+rotation has its own second check: the vendor's fixed quarter turn sends `90 × 17.7̄` =
+**exactly 1600**. A round integer out of an un-round intermediate, twice over.
+
+⚠ An earlier section guessed 1600 pulses per *revolution* from a designer default. The real
+figure is **6400**; the designer default was not this machine's value, exactly as that
+section warned about defaults in general and then half-relied on anyway.
+
+`Xmc == Ymc` on this machine, so a single `UNITS_PER_MM` is numerically right — **by
+configuration, not by identity**. The protocol has two fields and the vendor uses one each.
+
+#### The twelve nozzle X offsets, and why they are not one population
+
+Lines 12–14, four `(x, y)` pairs each. Offsets from nozzle 1, and the pulse values the
+`31F`…`41F` trigger table carries at 100 pulses/mm:
+
+| nozzle | X (mm) | X − X₁ | pulses | step from previous |
+|---|---|---|---|---|
+| 1 | −149.74 | 0 | reference | — |
+| 2 | −171.99 | −22.25 | 2225 | 22.25 |
+| 3 | −193.94 | −44.20 | 4420 | 21.95 |
+| 4 | −215.84 | −66.10 | 6610 | 21.90 |
+| 5 | −236.44 | −86.70 | 8670 | 20.60 |
+| 6 | −259.34 | −109.60 | 10960 | 22.90 |
+| 7 | −282.94 | −133.20 | 13320 | 23.60 |
+| 8 | −304.54 | −154.80 | 15480 | 21.60 |
+| 9 | −375.42 | −225.68 | 22568 | **70.88** |
+| 10 | −397.42 | −247.68 | 24768 | 22.00 |
+| 11 | −419.42 | −269.68 | 26968 | 22.00 |
+| 12 | −441.42 | −291.68 | 29168 | 22.00 |
+
+⚠ **Two regimes, and they should not be carried at one confidence.** Nozzles 1–8 have
+irregular steps (20.60 … 23.60) and a Y that differs per nozzle (−351.21 … −351.71): the
+signature of *taught* values. Nozzles 9–12 step by exactly 22.00 and share an **identical**
+Y of −348.15 to two decimals: the signature of *nominal, untaught* values. Between 8 and 9
+sits a 70.88 mm jump that no 22 mm pitch explains.
+
+That cannot be settled from the file or the IL — it is a numeric pattern, not a proof. But
+it is recorded as a blocking `MigrationGap`, because carrying all twelve as one population
+would let four nominal numbers pass as calibration, and a nominal nozzle offset is a part
+placed where the machine believes the nozzle is rather than where it is.
+
+#### What entered the contract
+
+`LegacyFile::RunParameters` (with its UTF-16 warning), `Unit::PulsePerMillimeter`,
+`Unit::PulsePerDegree`, and `PulseEquivalents::from_line2`, which applies the vendor's
+`Amc / 360` and **refuses zero** — the value the vendor's own `TryParse(…); pop` produces
+from an empty field and then commands every move with. Two blocking gaps: the scales are
+read and not measured, and the nozzle offsets are not one population.
+
+⚠ Read is still not measured. Two cross-checks confirm the X scale and the rotation
+arithmetic; **neither touches the Z lift**, and none of them says the file matches this
+machine's drive train today. A lift scale that is wrong, trusted, is the nozzle driven into
+the board — and the E-stop that would end it is single-channel, has no external device
+monitoring and no guard interlock, and needs a person's hand.
+
+
+### 10.15 Travel envelope, the parameter bands, and a frame that cannot be split (2026-09-12)
+
+#### A correction: line 7 is not a limit
+
+The designer's group-box labels settle two lines that had been read from their values:
+
+| line | field | label | meaning |
+|---|---|---|---|
+| 7 | `tzw` | `初始停止位` | **initial stop position** |
+| 8 | `xc` | `负限位` | **negative travel limit** |
+
+```text
+line 7  初始停止位 :  113.33, 135, 2, 50
+line 8  负限位     :  -660, -430, 100, 30
+```
+
+So `51S` / `52S` upload the *stop position*, not the limit — `113.33 × 100 = 11333` and
+`135 × 100 = 13500` pulses, giving `5111333S` and `5213500S`. The code that named them
+`encode_gantry_travel_limit_*` was wrong and is now `encode_gantry_initial_stop_*`.
+
+#### A third confirmation of a number already in the contract
+
+`smt_contract::migration` has carried `LEGACY_X_LIMIT_MM = -660.0` and
+`LEGACY_Y_LIMIT_MM = -430.0` since Phase 0, from the legacy report. Line 8 of the machine's
+own configuration reads **−660, −430**. A document and a config file, written by different
+people for different purposes, agreeing exactly.
+
+The envelope also makes sense of the rest: X runs −660…0, Y −430…0, and the twelve nozzles
+span −441.42…−149.74 — 291.68 mm of head inside 660 mm of travel. The X initial stop of
+**+113.33** sits outside the placement envelope entirely, which is what a home reference
+should do.
+
+#### The parameter bands, and the board each goes to
+
+| code | payload | board |
+|---|---|---|
+| `50p` | the lift scale (`V3LshEnSL2`, `f2`) | `:2000` |
+| `51p` / `52p` / `53p` | Z reset, nozzles 1–4 / 5–8 / 9–12 | `:2000` |
+| `51S` / `52S` | X / Y initial stop, pulses | `:1000` |
+| `61S` / `62S` / `61p` | `初速度` — initial speed, X / Y / Z | both |
+| 71–74, 81–82, 91–92 | `高速度` / `加速度` / `复位速度`, same shape | both |
+
+**`S` goes to the lower board, `p` to the upper.** A fifth letter family, and the same rule
+as everywhere: the letter is meaningless without the port. Note that `51p` and `51S` are the
+same code on different boards meaning unrelated things.
+
+The Z reset splitting into three groups of four mirrors the config file's own grouping of
+the nozzles four to a line — the same twelve, partitioned the same way, for the third time.
+
+#### ⚠ A frame that cannot be split, and the vendor emits it anyway
+
+`D67xwAHpP` packs each Z-reset group with `String.Concat(string[])` and **no separator**:
+
+```text
+line 19:  10,10,10,10   ->   "5110101010p"
+```
+
+Readable only because every value happens to be two digits. A configuration holding `5` and
+`100` would produce `51` + `5` + `100` + `10` + `10` — a frame no receiver can split, sent
+without complaint. The shipped configuration holds only two-digit values, so it never shows
+in practice, which is exactly how this kind of defect survives for years.
+
+`encode_z_reset_group` returns `None` unless every value is exactly two digits. Refusing to
+emit an unparseable frame is cheap; the bug it prevents is a head board acting on a number
+nobody sent.
+
+#### What is still only *read*
+
+`QsDsumaT9L = 100` is confirmed against a live capture. `V3LshEnSL2 = 100` and
+`GuHs3EeUj1 = 17.7̄` are not. The rotation has one internal consistency check — 90° → exactly
+1600 pulses, a clean quarter of 6400 — and **self-consistency is not measurement**. For the
+Z lift there is not even that. ⚠ It is the one axis that moves toward the board, and the
+E-stop that would end a mis-scaled descent is single-channel, has no external device
+monitoring and no guard interlock, and needs a person's hand.

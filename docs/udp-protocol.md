@@ -1123,12 +1123,10 @@ decision, not a rename, and has not been made.
 
 #### Where the missing numbers live
 
-`il/SXcuPpiXV.il` — `Form1_Load`, 6 688 lines with the literals resolved — contains every
-config-file read path in the program. If `V3LshEnSL2`, `QsDsumaT9L` or `GuHs3EeUj1` are
-loaded from a file rather than typed into a box, that is where the filename and the parse
-are. Together with the `InitializeComponent` defaults lead in §10.10, it is the shortest
-remaining route to the step scaling — the last thing between this software and commanding a
-nozzle.
+⚠ This section originally pointed at `il/SXcuPpiXV.il` (`Form1_Load`) as the place holding
+every config-file read path. **It is not there.** The configuration is read in
+`Form1::.ctor`, and `Form1_Load` contains no reference to the scale boxes at all — see
+§10.13, which found the file. The lead was right in kind and wrong in place.
 
 
 ### 10.12 The three scale factors — the §10.10 lead paid off (2026-09-12)
@@ -1190,11 +1188,9 @@ out why.
 #### What this changes
 
 `docs/VENDOR-REQUEST.md` Priority 2's scaling question is **no longer blocked on the
-factory**. The values live in the machine's own configuration — `textBoxAmc` has its default
-in the binary, and the other two are filled by `Form1_Load` from a config file. The shop's
-files were backed up before the Windows host was wiped, so the *actual* per-machine numbers
-are most likely already in hand: finding which file `Form1_Load` reads for those boxes
-(`il/SXcuPpiXV.il`) reads this machine's real calibration straight out of the backup.
+factory**. The values live in the machine's own configuration, and §10.13 names the file.
+The shop's files were backed up before the Windows host was wiped, so this machine's actual
+calibration is most likely already in hand.
 
 ⚠ Recovered is still not measured. Any value obtained this way enters as
 `ParameterSource::Nameplate` with `ValidationState::Unvalidated`, exactly like a vendor
@@ -1208,3 +1204,101 @@ single-channel, unmonitored, unguarded, and **needs a person's hand**.
 `D67xwAHpP` and `TanlDPq44` also send the Z scale *to the lower board*, as `"50" + …`. Why
 the gantry controller needs the lift's pulse equivalent is not obvious — coordinated motion
 or the flight camera are the guesses. The `50…` family is unopened.
+
+
+### 10.13 The configuration file, and a trap in it (2026-09-12)
+
+The file is named, the three scales are located to the column, and one finding here is a
+correctness trap rather than a fact.
+
+#### The file
+
+```text
+new FileStream("贴片机运行参数.txt", Open, Read)     "placement machine running parameters"
+new StreamReader(stream, Encoding.Unicode)          UTF-16
+ReadLine(); pop                                     line 1 is discarded
+ReadLine().Split(',')                               line 2
+```
+
+Relative path — it sits beside the executable. UTF-16, comma-separated, read **sequentially**,
+so line order is the schema. The whole configuration is this one file.
+
+⚠ And it is read in **`Form1::.ctor`**, not `Form1_Load`. §10.11 said the opposite and sent
+the next reader to a 6 688-line file that does not contain it. The lead was right in kind
+and wrong in place, which is the more annoying way to be wrong.
+
+#### The three scales, by column
+
+Line 2 is labelled `脉冲当量` ("pulse equivalent") and has five columns —
+`Xmc, Ymc, Zmc, Amc, Bmc`:
+
+| field | column | unit |
+|---|---|---|
+| `QsDsumaT9L` | `line2[0]` — `Xmc` | pulses/mm, X/Y jog and the camera triggers |
+| `V3LshEnSL2` | `line2[2]` — `Zmc` | pulses/mm, the twelve lifts |
+| `GuHs3EeUj1` | `line2[3] / 360` — `Amc` | pulses/degree, the twelve rotations |
+
+**The oracle is in the same line as the answers.** Column 0 is what our X-jog capture pins
+at 100. If the file's column 0 reads 100, then columns 2 and 3 are trustworthy to the same
+degree — same file, same line, same parse, one confirmed value. That is a far better
+position than measuring a lift scale blind.
+
+#### The eleven nozzle offsets
+
+Lines 12–14, eight columns each, four `(x, y)` pairs per line:
+
+```text
+line 12:  x1x,x1y   x2x,x2y   x3x,x3y   x4x,x4y
+line 13:  x5x,x5y   x6x,x6y   x7x,x7y   x8x,x8y
+line 14:  x9x,x9y  x10x,x10y x11x,x11y x12x,x12y
+```
+
+Nozzle *N*'s X coordinate is line `12 + (N−1)/4`, column `2 × ((N−1) mod 4)`. Nozzle 1 is
+the reference the `30F`…`41F` trigger table is computed against. The `y` columns exist in
+the same lines and the `F` command does not use them.
+
+Line 18 column 5 is the purge time — so `kMluui6Jrs`'s designer default of 20 is not this
+machine's value either.
+
+#### ⚠ The trap: the board holds its own copy of the scale
+
+`D67xwAHpP` is a parameter-upload block — `S` and `p` pairs across prefix bands 50–53,
+61–62, 71–74, 81–82, 91–92, with `Thread.Sleep(8)` between sends. Three are fully read:
+
+```text
+"51" + (QsDsumaT9L × textBoxXtzw).ToString("f0") + "S"   -> :1000    X travel limit, pulses
+"52" + (C98sruTIGY × textBoxYtzw).ToString("f0") + "S"   -> :1000    Y travel limit, pulses
+"50" + V3LshEnSL2.ToString("f2")                 + "p"   -> :2000    the lift scale itself
+```
+
+(`f0` and `f2` are `ToString` format strings, not payload — the same `"f2"` literal that
+appears in the lift jog handlers.)
+
+**So the host does not merely convert with the scale; it sends the scale to the board.** A
+host that computes its own factor and never sends `50…p` leaves the board converting with
+whatever it was last told, and every move is silently mis-scaled — on a lift, the nozzle
+stopping somewhere other than where it was commanded. `encode_head_scale_upload` exists for
+this reason and its documentation says so in those words.
+
+#### An open question this exposes
+
+The X limit is scaled by `QsDsumaT9L` and the Y limit by a **different** field,
+`C98sruTIGY` — and the config has separate `Xmc` and `Ymc` columns for exactly that. But the
+four X/Y *jog* handlers all use `QsDsumaT9L` (§10.7). Either this machine has two different
+pulse-per-millimetre factors and its own jog path ignores one of them, or the parameter
+upload is inconsistent with the jog path. ⚠ `UNITS_PER_MM` assumes a single shared scale,
+which the capture supports for X and has never been tested for Y. Recorded, not resolved.
+
+Bands 61–92 are unopened. They are not needed to command a nozzle.
+
+#### The concrete next step
+
+Find `贴片机运行参数.txt` in the backup of the shop's Windows host and read line 2. It is
+UTF-16 and comma-separated, so `iconv -f UTF-16 | sed -n 2p` is the whole job. Check column
+0 against 100 first — if it agrees, columns 2 and 3 are this machine's real lift and
+rotation scales.
+
+⚠ Read is still not measured. Whatever comes out enters as `ParameterSource::Nameplate` with
+`ValidationState::Unvalidated` and still faces `docs/MEASUREMENT-PROTOCOL.md`. Two of these
+numbers have never been checked against anything, and the E-stop that would end a mis-scaled
+lift is single-channel, unmonitored, unguarded, and needs a person's hand.

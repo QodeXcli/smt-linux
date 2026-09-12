@@ -413,6 +413,45 @@ pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
     format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
 }
 
+/// The gap the vendor leaves between consecutive parameter-upload datagrams — a literal
+/// `Thread.Sleep(8)`.
+///
+/// ⚠ A **third** vendor pause, and a third length (8 ms, against 38 and 58 elsewhere).
+/// Three different waits in three different sequences is not a rate limit; each waits for
+/// something specific, and what, is still not known.
+pub const VENDOR_PARAMETER_UPLOAD_GAP: Duration = Duration::from_millis(8);
+
+/// Upload the lift scale **to the head board**: `50` + the factor to two decimals + `p`.
+///
+/// ⚠ **The board keeps its own copy of this number.** Changing a scale on the host and
+/// not sending this leaves the board converting with the old one, and every subsequent
+/// move is silently mis-scaled — which on a lift is the nozzle stopping somewhere other
+/// than where it was told to. This is the single most dangerous thing to omit when
+/// reproducing the vendor's parameter upload.
+#[must_use]
+pub fn encode_head_scale_upload(scale: StepScale) -> Vec<u8> {
+    format!("50{:.2}p", scale.get()).into_bytes()
+}
+
+/// Upload the X travel limit to the gantry board, in pulses: `51` + value + `S`.
+///
+/// The vendor computes it as `scale × limit_in_mm`, rounded to whole pulses.
+#[must_use]
+pub fn encode_gantry_travel_limit_x(pulses: i64) -> Vec<u8> {
+    format!("51{pulses}S").into_bytes()
+}
+
+/// Upload the Y travel limit to the gantry board, in pulses: `52` + value + `S`.
+///
+/// ⚠ The vendor multiplies this one by a **different** scale field than the X limit uses.
+/// Whether X and Y genuinely have separate pulse-per-millimetre factors on this machine,
+/// or whether that is an inconsistency in their own code, is an open question
+/// (`docs/udp-protocol.md` §10.13) — and [`UNITS_PER_MM`] assumes they are the same.
+#[must_use]
+pub fn encode_gantry_travel_limit_y(pulses: i64) -> Vec<u8> {
+    format!("52{pulses}S").into_bytes()
+}
+
 /// Degrees in a full revolution — the vendor divides its pulses-per-revolution figure by
 /// this to get pulses per degree.
 pub const DEGREES_PER_REVOLUTION: f64 = 360.0;
@@ -1201,6 +1240,20 @@ mod tests {
             b"446Q"
         );
         assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 1000), b"451000Q");
+    }
+
+    #[test]
+    fn the_board_holds_its_own_copy_of_the_lift_scale() {
+        // "50" + f2 + "p" -- two decimals, from the vendor's ToString("f2").
+        let scale = StepScale::new(6.25).unwrap();
+        assert_eq!(encode_head_scale_upload(scale), b"506.25p");
+        // Travel limits are whole pulses on the other board.
+        assert_eq!(encode_gantry_travel_limit_x(66000), b"5166000S");
+        assert_eq!(encode_gantry_travel_limit_y(43000), b"5243000S");
+        // Third vendor pause, third length. None of them generalises to the others.
+        assert_eq!(VENDOR_PARAMETER_UPLOAD_GAP.as_millis(), 8);
+        assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_Q_DATAGRAM_GAP);
+        assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_BLOW_ENABLE_GAP);
     }
 
     #[test]

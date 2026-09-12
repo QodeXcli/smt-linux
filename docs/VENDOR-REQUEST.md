@@ -82,14 +82,24 @@ What remains is narrower, and one half of it is now the last thing in the way:
 
 > 1. The twelve nozzle letters skip `K` and `L` (…`I`, `J`, `M`, `N`). Is that a layout
 >    convention — two rows of six, say — or simply how the codes were allocated?
-> 2. Confirm the **step scaling per axis**: steps per millimetre for the Z lifts, steps per
->    degree for the rotations, steps per millimetre for X and Y.
->    每轴脉冲当量 / 每毫米脉冲数 / 每度脉冲数
+> 2. ~~Confirm the step scaling per axis.~~ **No longer blocked on you** — see below. Still
+>    worth a one-line confirmation if it is easy: 每轴脉冲当量.
 
-Why it matters: item 2 is the last thing between this software and commanding a nozzle. We
-have X/Y at 100 units per millimetre from a live capture, and nothing says the three axes
-share a scale. The wire value is motor steps, and a guessed lift scale is not a wrong number
-— it is the nozzle driven into the board.
+Item 1 is all that is genuinely left to ask.
+
+**On item 2 (2026-09-12):** the three scale factors turned out to be in the machine's own
+configuration, not the vendor's head. They are text boxes labelled `脉冲当量` ("pulse
+equivalent") — `textBoxXmc` (pulses/mm, X and Y), `textBoxZmc` (pulses/mm, the lifts) and
+`textBoxAmc` (pulses per revolution, divided by 360 for the rotations). `textBoxAmc`'s
+designer default of 1600 is in the binary, and the vendor's own 90° rotation arithmetic
+checks out against it exactly (`docs/udp-protocol.md` §10.12). The other two are loaded by
+`Form1_Load` from a config file that was backed up before the Windows host was wiped — so
+this machine's real numbers are most likely already in hand.
+
+⚠ Recovered is not measured. Anything obtained this way still enters as
+`ParameterSource::Nameplate` / `ValidationState::Unvalidated` and still faces
+`docs/MEASUREMENT-PROTOCOL.md`. A scale that is right for the vendor's machine and wrong for
+this one, trusted for a lift, is still the nozzle driven into the board.
 
 ## Priority 4 — the cameras
 

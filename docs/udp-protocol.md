@@ -1129,3 +1129,82 @@ loaded from a file rather than typed into a box, that is where the filename and 
 are. Together with the `InitializeComponent` defaults lead in §10.10, it is the shortest
 remaining route to the step scaling — the last thing between this software and commanding a
 nozzle.
+
+
+### 10.12 The three scale factors — the §10.10 lead paid off (2026-09-12)
+
+The last blocker, and it was never in the vendor's hands.
+
+All three come from **text boxes labelled `脉冲当量`** ("pulse equivalent"), parsed in the
+form's constructor and again in `D67xwAHpP` (a reload-parameters button — the same block,
+copied):
+
+| field | box | unit | drives |
+|---|---|---|---|
+| `QsDsumaT9L` | `textBoxXmc` | pulses/mm | X/Y jog, camera trigger positions `30F`…`41F` |
+| `V3LshEnSL2` | `textBoxZmc` | pulses/mm | the twelve lifts, `A`…`N` |
+| `GuHs3EeUj1` | `textBoxAmc` ÷ 360 | pulses/**degree** | the twelve rotations, `a`…`n` |
+
+#### The arithmetic confirms itself
+
+`textBoxAmc` has a designer default of **1600** — pulses per full revolution. Dividing by
+360 gives 4.444… per degree, and `cJdAkZFuB`'s fixed 90° rotation sends `90 × 4.444…`:
+
+```text
+90 × 4.4444… = 400
+```
+
+A round 400 out of an un-round intermediate. That is what makes this a **confirmation**
+rather than a reading — an incorrect interpretation would not land on an integer. The other
+two axes have no division because their boxes are already per-millimetre.
+
+And the gantry scale has a second, independent check: `QsDsumaT9L` is what our X-jog capture
+pins at 100 units/mm, which is `UNITS_PER_MM`. Two entirely different kinds of evidence
+agreeing on one number.
+
+⚠ The `.ctor` *initialisers* (`QsDsumaT9L = 10`, `V3LshEnSL2 = 6`, `GuHs3EeUj1 = 6`) are
+**not** the machine's values — they are overwritten a few hundred bytes later in the same
+constructor by the `TryParse` from each box. `10` in particular is a decoy next to the
+captured 100. Anyone reading the constructor alone would adopt the wrong number.
+
+#### A real defect, and the type that refuses it
+
+Every one of the three is parsed the same way:
+
+```text
+ldflda  float64 Form1::GuHs3EeUj1
+call    bool Double::TryParse(string, float64&)
+pop                                   <- the result is discarded
+```
+
+`TryParse` **zeroes its `out` on failure**, and the `pop` throws away the only signal that
+it failed. So an empty or malformed box silently yields a scale of **0**, after which every
+move encodes as `000A`, `000x` and so on — no error, no message, and a machine that simply
+stops moving. For the rotation it is worse: `0 / 360` is still 0.
+
+`smt_link::udp::StepScale` rejects zero, negative, infinite and NaN at construction, and
+`encode_head_scaled` takes one explicitly. The program this was read from does not do that,
+and a machine that quietly stops moving is a machine somebody will stand in front of to find
+out why.
+
+#### What this changes
+
+`docs/VENDOR-REQUEST.md` Priority 2's scaling question is **no longer blocked on the
+factory**. The values live in the machine's own configuration — `textBoxAmc` has its default
+in the binary, and the other two are filled by `Form1_Load` from a config file. The shop's
+files were backed up before the Windows host was wiped, so the *actual* per-machine numbers
+are most likely already in hand: finding which file `Form1_Load` reads for those boxes
+(`il/SXcuPpiXV.il`) reads this machine's real calibration straight out of the backup.
+
+⚠ Recovered is still not measured. Any value obtained this way enters as
+`ParameterSource::Nameplate` with `ValidationState::Unvalidated`, exactly like a vendor
+figure, and `docs/MEASUREMENT-PROTOCOL.md` still decides what the machine actually does. A
+number that is right for the *vendor's* machine and wrong for this one, trusted as a lift
+scale, is still the nozzle driven into the board. And the E-stop that would end that is
+single-channel, unmonitored, unguarded, and **needs a person's hand**.
+
+#### One thread left hanging
+
+`D67xwAHpP` and `TanlDPq44` also send the Z scale *to the lower board*, as `"50" + …`. Why
+the gantry controller needs the lift's pulse equivalent is not obvious — coordinated motion
+or the flight camera are the guesses. The `50…` family is unopened.

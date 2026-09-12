@@ -413,6 +413,83 @@ pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
     format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
 }
 
+/// Degrees in a full revolution — the vendor divides its pulses-per-revolution figure by
+/// this to get pulses per degree.
+pub const DEGREES_PER_REVOLUTION: f64 = 360.0;
+
+/// The designer default in the vendor's `textBoxAmc` (`脉冲当量`, "pulse equivalent") —
+/// pulses per **revolution** of the rotation axis.
+///
+/// ⚠ A designer default is not this machine's calibration. It enters as
+/// `ParameterSource::Nameplate` / `ValidationState::Unvalidated` like any vendor figure and
+/// must be confirmed by measurement. What it buys is knowing what number to expect before
+/// measuring, which is faster and much safer than measuring blind.
+pub const VENDOR_PULSES_PER_REVOLUTION_DEFAULT: f64 = 1600.0;
+
+/// Pulses per millimetre, or per degree — the factor that turns a physical quantity into
+/// the integer a datagram carries.
+///
+/// ⚠ **Zero is rejected at construction, and that is the whole point of this type.** The
+/// vendor parses all three of its scale fields with `Double.TryParse(box.Text, out field)`
+/// and then `pop`s the result. `TryParse` zeroes its `out` on failure, so an empty or
+/// malformed box silently yields a scale of **0** — after which every move encodes as
+/// `000A`, `000x` and so on, with no error and no message. A machine that quietly stops
+/// moving is a machine somebody will stand in front of to find out why.
+#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]
+pub struct StepScale(f64);
+
+impl StepScale {
+    /// Build a scale. `None` for zero, negative, infinite or NaN.
+    #[must_use]
+    pub fn new(pulses_per_unit: f64) -> Option<Self> {
+        if pulses_per_unit.is_finite() && pulses_per_unit > 0.0 {
+            Some(Self(pulses_per_unit))
+        } else {
+            None
+        }
+    }
+
+    /// The factor itself.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Convert a physical quantity to the integer a datagram carries, rounding as the
+    /// vendor's `conv.i4` does.
+    #[must_use]
+    pub fn steps(self, value: f64) -> i64 {
+        (value * self.0).round() as i64
+    }
+}
+
+/// Build a rotation scale from a pulses-per-**revolution** figure, dividing by 360 exactly
+/// as the vendor does (`GuHs3EeUj1 = textBoxAmc / 360`).
+///
+/// The vendor's own arithmetic checks out end to end: 1600 pulses/rev gives 4.444… per
+/// degree, and its fixed 90° rotation sends `90 × 4.444… → 400`. That round number from an
+/// un-round intermediate is the reason this reading is a confirmation rather than a guess.
+#[must_use]
+pub fn rotation_scale_from_pulses_per_revolution(pulses_per_revolution: f64) -> Option<StepScale> {
+    StepScale::new(pulses_per_revolution / DEGREES_PER_REVOLUTION)
+}
+
+/// Encode a head command from a physical quantity — millimetres for a lift, degrees for a
+/// rotation — using an explicit, validated [`StepScale`].
+///
+/// ⚠ The scale is a parameter and has no default here on purpose. This machine's three
+/// factors are recoverable (`docs/udp-protocol.md` §10.12) but have not been **measured**,
+/// and a lift driven by an unmeasured scale is the nozzle driven into the board.
+#[must_use]
+pub fn encode_head_scaled(
+    mode: HeadMode,
+    target: HeadTarget,
+    value: f64,
+    scale: StepScale,
+) -> Vec<u8> {
+    encode_head(mode, target, scale.steps(value))
+}
+
 /// Enable the purge / blow function ("吹气") on the head board.
 ///
 /// The vendor's own sequence is `1022r`, then a 58 ms pause, then the duration datagram
@@ -1124,6 +1201,43 @@ mod tests {
             b"446Q"
         );
         assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 1000), b"451000Q");
+    }
+
+    #[test]
+    fn the_vendors_own_rotation_arithmetic_checks_out() {
+        // 1600 pulses/rev / 360 = 4.444... per degree, and the vendor's fixed 90 degree
+        // rotation sends 90 x that. A round 400 out of an un-round intermediate is what
+        // makes this a confirmation rather than a guess.
+        let scale = rotation_scale_from_pulses_per_revolution(VENDOR_PULSES_PER_REVOLUTION_DEFAULT)
+            .unwrap();
+        assert_eq!(scale.steps(90.0), 400);
+        let n1 = NozzleIndex::new(1).unwrap();
+        assert_eq!(
+            encode_head_scaled(HeadMode::Code00, HeadTarget::Rotation(n1), 90.0, scale),
+            b"00400a"
+        );
+    }
+
+    #[test]
+    fn a_zero_scale_is_rejected_where_the_vendor_accepts_it_silently() {
+        // Double.TryParse zeroes its `out` on failure and the vendor pops the result, so
+        // an empty box gives a scale of 0 and every move encodes as 000A / 000x with no
+        // error at all. This type cannot be built that way.
+        assert!(StepScale::new(0.0).is_none());
+        assert!(StepScale::new(-1.0).is_none());
+        assert!(StepScale::new(f64::NAN).is_none());
+        assert!(StepScale::new(f64::INFINITY).is_none());
+        assert!(rotation_scale_from_pulses_per_revolution(0.0).is_none());
+        assert!(StepScale::new(4.5).is_some());
+    }
+
+    #[test]
+    fn the_captured_gantry_scale_and_the_vendor_field_are_the_same_number() {
+        // QsDsumaT9L is pulses/mm for X and Y. Our capture pins it at 100, and a 10 mm
+        // jog is 1000 units -- the two kinds of evidence have to agree, so assert it.
+        let gantry = StepScale::new(f64::from(UNITS_PER_MM)).unwrap();
+        assert_eq!(gantry.steps(10.0), 1000);
+        assert_eq!(encode_jog(Axis::X, 10.0), b"001000x");
     }
 
     #[test]

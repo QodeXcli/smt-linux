@@ -683,8 +683,13 @@ The correction that matters most, because it changes what *identifies* a command
 Two consequences. **The same letter means different things** under a different code or on
 the other board: lower-case `n` under `00` on the head board is nozzle 12's rotation, while
 `10` + `1` + `n` on the *gantry* board stops the X jog. Anything that routes or refuses on
-the letter alone gets this wrong. And **`F` on `:1000` under codes 30…41 is a separate
-namespace that is also twelve wide** — the twelve nozzles again, from a third angle.
+the letter alone gets this wrong.
+
+⚠ This paragraph first continued: "`F` on `:1000` under codes 30…41 is a separate namespace
+that is **also twelve wide** — the twelve nozzles again, from a third angle." That second
+clause is **withdrawn** (§10.8). It is a separate namespace; the twelve had nothing to do
+with nozzle addressing. Having just written that the letter alone is a trap, this document
+walked into it one sentence later by letting a count of twelve stand in for a meaning.
 
 `smt_link::udp` now carries `HeadMode` so the code cannot be assumed, and
 `encode_head(mode, target, steps)` takes it explicitly. Which of `00` and `10` is relative
@@ -763,6 +768,68 @@ Kept because they bound what may be relied on:
 1. The code table comes from a **ten-line window before each `Concat`**, not full dataflow
    analysis. It is definitive for the eight jog handlers, which were read line by line; for
    the remaining sites it is a sample.
-2. The row `f` → `:1000` under code `10` (76 sites) is **unresolved**. It may not be a
-   rotation letter at all, but a different command that happens to end in `f` — precisely
-   the letter-alone trap this section opens with.
+2. ~~The row `f` → `:1000` under code `10` (76 sites) is unresolved.~~ **Resolved — §10.8.**
+   The suspicion was right: it is not a rotation letter at all.
+
+
+### 10.8 `f` on the gantry board is a speed percentage (2026-09-12)
+
+The one row §10.7 left open, run to ground — and it takes a claim of §10.7's with it.
+
+```text
+"10" + XQUsWwweD1[i] + "f"      ->  192.168.1.116:1000
+```
+
+`XQUsWwweD1` is a `new int[12]` (`ldc.i4.s 12; newarr Int32`). What settles the meaning is
+not the array but the **clamp**, which appears at 120 sites, one shape at every one of them:
+
+```text
+if (v > 100 || v <= 0) v = 100;
+```
+
+A range of 1…100 defaulting to 100. No coordinate axis is clamped like that; a percentage
+is. And the control it reads from is named, unambiguously, in `InitializeComponent`:
+
+| control | label |
+|---|---|
+| `label58` | `速度` — "speed" |
+| `v4ZhrhpiBo` | `textBox速度调节` — "speed adjustment" |
+
+All 23 UI handlers parse that box and write **slot 0**. Only the automatic-cycle dispatcher
+`TanlDPq44` touches slots 1–11.
+
+**So the same letter carries two unrelated meanings, keyed by port:**
+
+| letter | `:1000` | `:2000` |
+|---|---|---|
+| `f` | speed percentage — `10<1…100>f` | nozzle 6's rotation — `00<steps>f` |
+
+The assumption that there is one letter namespace is dead. `MachineLink` must key on the
+port, or it will read a speed setting as a nozzle rotation.
+
+#### The withdrawn inference, and why it is worth keeping visible
+
+§10.7 saw twelve slots and reached for the twelve nozzles. **The index never enters the
+datagram.** Slots 1 and 2 emit byte-identical payload shapes:
+
+```text
+IL_1fca:  ldc.i4.1     ; XQUsWwweD1[1]  ->  "10" + v + "f"
+IL_216f:  ldc.i4.2     ; XQUsWwweD1[2]  ->  "10" + v + "f"
+```
+
+The array is per-nozzle *host-side memory*, not protocol addressing. The count of twelve was
+read correctly and its meaning was bolted onto the wrong thing — one sentence after this
+document warned that a letter alone proves nothing. A number alone proves nothing either;
+twelve of something is not evidence that it is the twelve nozzles.
+
+⚠ That does **not** weaken §10.7's twelve-Z finding, which rests on twelve named homing
+guards (`Z1不在原点！`…`Z12不在原点！`) and a twelve-way lift dispatch — meanings, not
+counts. The same correction applies to `F` under codes 30…41: a third namespace, not nozzle
+6's lift.
+
+One thing the array does establish, weakly: the vendor's host keeps a **per-nozzle speed**,
+twelve of them. That is a fact about their model, not about the wire.
+
+`smt_link::udp` gains `encode_gantry_speed_percent`, which returns `None` outside 1…100
+rather than copying the vendor's silent default to 100 — asking for speed 0 and being given
+full speed is exactly the kind of surprise this project exists to remove.

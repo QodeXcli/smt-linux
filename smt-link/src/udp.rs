@@ -380,6 +380,33 @@ pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
     format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
 }
 
+/// Lowest speed percentage the gantry board accepts on the `10<percent>f` command.
+pub const SPEED_PERCENT_MIN: i32 = 1;
+/// Highest speed percentage, and the vendor's own default when its input is out of range.
+pub const SPEED_PERCENT_MAX: i32 = 100;
+
+/// Encode the gantry board's speed setting: `10` + percent + `f`, to `:1000`.
+///
+/// The range is the vendor's, from a clamp that appears at 120 sites in one shape —
+/// `if (v > 100 || v <= 0) v = 100` — and the control it reads is labelled `速度调节`
+/// ("speed adjustment"). A percentage, not a coordinate.
+///
+/// ⚠ `None` outside `1..=100`, deliberately **unlike** the vendor, which silently
+/// substitutes 100. Asking for speed 0 and being given full speed is the kind of surprise
+/// this crate exists to remove.
+///
+/// ⚠ This is the sharpest example of why a command is keyed by `(port, code, letter)` and
+/// never by the letter alone: `f` here is a speed percentage, while `f` under code `00` on
+/// the *head* board is nozzle 6's rotation (`docs/udp-protocol.md` §10.8).
+#[must_use]
+pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
+    if (SPEED_PERCENT_MIN..=SPEED_PERCENT_MAX).contains(&percent) {
+        Some(format!("10{percent}f").into_bytes())
+    } else {
+        None
+    }
+}
+
 /// Encode "stop the jog in progress" for a gantry axis: `10` + `1`/`2` + `n`, to
 /// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
 /// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
@@ -891,6 +918,22 @@ mod tests {
         // The same letter under code 10 on the GANTRY board stops a jog.
         assert_eq!(encode_gantry_jog_stop(Axis::X).unwrap(), b"101n");
         assert_eq!(encode_gantry_jog_stop(Axis::Y).unwrap(), b"102n");
+
+        // And `f` is the sharpest case: nozzle 6's rotation on the head board, a speed
+        // percentage on the gantry board. Same letter, unrelated meanings, keyed by port.
+        let n6 = NozzleIndex::new(6).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n6), 30), b"0030f");
+        assert_eq!(encode_gantry_speed_percent(30).unwrap(), b"1030f");
+    }
+
+    #[test]
+    fn speed_out_of_range_is_refused_rather_than_silently_made_full_speed() {
+        assert_eq!(encode_gantry_speed_percent(SPEED_PERCENT_MIN).unwrap(), b"101f");
+        assert_eq!(encode_gantry_speed_percent(SPEED_PERCENT_MAX).unwrap(), b"10100f");
+        // The vendor turns each of these into 100. We refuse instead.
+        assert!(encode_gantry_speed_percent(0).is_none());
+        assert!(encode_gantry_speed_percent(-5).is_none());
+        assert!(encode_gantry_speed_percent(101).is_none());
     }
 
     #[test]

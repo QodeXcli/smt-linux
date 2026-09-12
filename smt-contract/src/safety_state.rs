@@ -132,6 +132,15 @@ pub enum SafetyResidual {
     /// No light curtain, interlocked guard, or two-hand control around the gantry
     /// work envelope. Operator separation is procedural only.
     NoGuardInterlock,
+    /// Neither controller enforces a travel limit. The soft limits exist only in host
+    /// software, so the only thing between a wrong target and a mechanical end stop is a
+    /// comparison this project writes.
+    ///
+    /// Confirmed 2026-09-12 by reading the vendor application: its limits are a
+    /// host-side `bge.un` that blocks the move and shows `X-超行程` ("X overtravel"), and
+    /// **no command in any band ever sends a limit to either board**
+    /// (`docs/SAFETY-RESIDUALS.md`).
+    NoControllerSideTravelLimit,
 }
 
 impl SafetyResidual {
@@ -144,10 +153,11 @@ impl SafetyResidual {
     /// ⚠ Shrank from four to three on 2026-09-07 when the E-stop was confirmed
     /// working *and readable*. A residual leaving this list is a hardware change and
     /// must be justified by one; it is never a code cleanup.
-    pub const AS_BUILT: [SafetyResidual; 3] = [
+    pub const AS_BUILT: [SafetyResidual; 4] = [
         SafetyResidual::NoRedundantSafetyChannel,
         SafetyResidual::NoExternalDeviceMonitoring,
         SafetyResidual::NoGuardInterlock,
+        SafetyResidual::NoControllerSideTravelLimit,
     ];
 
     /// One-line operator-facing description.
@@ -170,6 +180,11 @@ impl SafetyResidual {
             }
             SafetyResidual::UnverifiedRotationFeedback => {
                 "R-axis feedback unconfirmed: rotation angle may be commanded, not measured."
+            }
+            SafetyResidual::NoControllerSideTravelLimit => {
+                "No controller-side travel limit: the boards accept any target. Overtravel \
+                 is prevented only by a host-side check, with no independent layer behind \
+                 it."
             }
             SafetyResidual::NoGuardInterlock => {
                 "No guard interlock or light curtain: operator separation is procedural only."
@@ -296,6 +311,7 @@ impl SafetySnapshot {
         out.push(SafetyResidual::NoRedundantSafetyChannel);
         out.push(SafetyResidual::NoExternalDeviceMonitoring);
         out.push(SafetyResidual::NoGuardInterlock);
+        out.push(SafetyResidual::NoControllerSideTravelLimit);
         if !self.rotation_feedback_confirmed {
             out.push(SafetyResidual::UnverifiedRotationFeedback);
         }

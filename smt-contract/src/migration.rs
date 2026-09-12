@@ -340,9 +340,32 @@ impl PulseEquivalents {
 }
 
 /// Legacy X-axis travel limit from the report, millimetres.
+///
+/// Independently confirmed 2026-09-12: line 8 column 0 of the machine's own
+/// `贴片机运行参数.txt`, under a group box labelled `X负限位` ("X negative limit"), reads
+/// exactly this. A document and a configuration file, written by different people for
+/// different purposes, agreeing.
 pub const LEGACY_X_LIMIT_MM: f64 = -660.0;
-/// Legacy Y-axis travel limit from the report, millimetres.
+/// Legacy Y-axis travel limit from the report, millimetres. Confirmed the same way as
+/// [`LEGACY_X_LIMIT_MM`], from column 1 of the same line.
 pub const LEGACY_Y_LIMIT_MM: f64 = -430.0;
+
+/// Maximum Z lift stroke, millimetres — line 8 column 2, group box `最大行程`.
+///
+/// ⚠ **This is a stroke, not a limit, and the difference is not cosmetic.** Columns 0 and
+/// 1 of the same line are negative travel limits; columns 2 and 3 are positive maximum
+/// strokes. Reading this 100 as "the Z limit" by extending the pattern gets both the sign
+/// and the meaning wrong. Line 7 (`初始停止位`) *is* uniform across all four axes; line 8
+/// is not, and a row being regular is no evidence about the next row.
+pub const LEGACY_Z_MAX_STROKE_MM: f64 = 100.0;
+
+/// ⚠ Neither controller enforces any of these. The vendor's limits are a host-side
+/// comparison that blocks the move before the datagram is built, and **no command in any
+/// band sends a limit to either board** (`docs/SAFETY-RESIDUALS.md`, confirmed
+/// 2026-09-12). Whatever software drives this machine is the only thing standing between a
+/// wrong target and a mechanical end stop — there is no layer behind it. Modelled as
+/// [`crate::safety_state::SafetyResidual::NoControllerSideTravelLimit`].
+pub const TRAVEL_LIMITS_ARE_HOST_SIDE_ONLY: bool = true;
 
 /// Provisional positive travel bound used as the upper end of the X/Y envelopes.
 ///

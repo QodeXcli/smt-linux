@@ -23,7 +23,8 @@ pick, Hikvision + Halcon vision. Rust throughout, firmware and host.
 | [`docs/SAFETY-RESIDUALS.md`](docs/SAFETY-RESIDUALS.md) | The safety gaps this machine has, and what closes them |
 | [`docs/MIGRATION-PLAN.md`](docs/MIGRATION-PLAN.md) | Moving the legacy tuned calibration into typed parameters |
 | [`docs/PHASE0-CONTRACT-REPORT.md`](docs/PHASE0-CONTRACT-REPORT.md) | What the contract layer contains and what is still open |
-| [`docs/CAPTURE-GUIDE.md`](docs/CAPTURE-GUIDE.md) | **Do this before the legacy machine is replaced** — recovering the protocol from live traffic |
+| [`docs/CAPTURE-GUIDE.md`](docs/CAPTURE-GUIDE.md) | Recovering the protocol from live traffic |
+| [`docs/VENDOR-REQUEST.md`](docs/VENDOR-REQUEST.md) | **What to ask the manufacturer for** — most of what blocks a production run is a number somebody already wrote down |
 
 ## Layout
 

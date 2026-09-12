@@ -306,7 +306,25 @@ fn pulses_per_mm(value: f64, field: &str) -> Result<PhysicalParameter<f64>, Para
     )
 }
 
+/// The four numbers on line 2 of this machine's `贴片机运行参数.txt`, read from the shop
+/// backup on 2026-09-12: `100,100,100,6400,400`.
+///
+/// ⚠ Read, not measured. Column 0 is independently confirmed by a live X-jog capture and
+/// column 3 is self-consistent (90° → exactly 1600 pulses); **column 2, the lift, has no
+/// check of any kind**. Every value built from these is `Unvalidated` and stays that way
+/// until `docs/MEASUREMENT-PROTOCOL.md` says otherwise.
+pub const AS_READ_LINE2: (f64, f64, f64, f64) = (100.0, 100.0, 100.0, 6400.0);
+
 impl PulseEquivalents {
+    /// This machine's values as read from its configuration file.
+    ///
+    /// # Errors
+    /// Only if [`AS_READ_LINE2`] is edited to something outside a plausible drive train.
+    pub fn as_read() -> Result<Self, ParameterError> {
+        let (x, y, z, a) = AS_READ_LINE2;
+        Self::from_line2(x, y, z, a)
+    }
+
     /// Build from the four numbers on line 2 of the file, applying the vendor's own
     /// `Amc / 360`.
     ///

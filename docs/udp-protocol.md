@@ -895,16 +895,91 @@ with `FLIGHT_TRIGGER_BASE_CODE = 30`, rather than bending `HeadTarget` to fit.
 `44<int>Q` and `45<speed>Q` are both flight-camera parameters on `:1000`. Between them the
 vendor puts a literal `Thread.Sleep(38)`.
 
-⚠ Recorded as `VENDOR_Q_DATAGRAM_GAP`, and recorded as an observation **about the vendor**,
-not a measured property of the board. It is the only evidence in hand that back-to-back
-datagrams may need spacing, and it is worth heeding until something better exists: a
-command silently dropped on this machine is not a small thing, and the vendor's own sender
-swallows every socket error (§10.6), so their software would never have told them either.
+⚠ Recorded as `VENDOR_Q_DATAGRAM_GAP`, as an observation **about the vendor**, not a
+measured property of the board. It is **not** a general rate limit — §10.10 shows the same
+handler firing the twelve `F` positions back to back with no sleep at all, so the board
+takes a burst. Whatever the 38 ms is for, it is specific to these two. Worth reproducing
+where the sequence is reproduced: the vendor's own sender swallows every socket error
+(§10.6), so their software would never have told them if it mattered.
 
 #### The same limit as everywhere else
 
-`GBIPltbpcs`, `vR1enGqLVa` and the eleven nozzle-offset fields are all filled from vendor
-runtime configuration. **Only the formula survives the binary; the numbers do not** — the
-same wall as `V3LshEnSL2` and `GuHs3EeUj1`. Three of the four things this project still
-needs from the machine are now the same kind of thing: numbers that live in a config file
-somebody has, not knowledge that has to be reverse-engineered.
+`vR1enGqLVa` and the eleven nozzle-offset fields are filled from vendor runtime
+configuration, so **the formula survives the binary and those numbers do not** — the same
+wall as `V3LshEnSL2` and `GuHs3EeUj1`.
+
+⚠ This paragraph originally put `GBIPltbpcs` in that list. It does not belong there: it is
+a constant `30`, assigned in the form's constructor and never written again (§10.10). The
+distinction is worth getting right, because it changes what is actually out of reach.
+
+
+### 10.10 `Q` under codes 44 and 45 — and the lead that may close the last blocker
+
+`Q` appears at only four sites in the whole binary. Two are the flight-camera button of
+§10.9; the other two are on the *other* board.
+
+#### `446Q` is a fixed datagram, not a parameter
+
+```text
+"44" + g1yPQACoJ8.ToString() + "Q"   ->  T1hrhOJVB  ->  :1000
+```
+
+`g1yPQACoJ8` appears three times in the binary: the field declaration, one write, one read.
+The write is `ldc.i4.6; stfld` in the form's constructor. No setter, no control, no config
+read. The command is therefore always the same nine bytes:
+
+```text
+446Q
+```
+
+What the `6` *means* is still unidentified, so `FlightCameraParam::Code44` stays named for
+its code. A constant whose value is known and whose meaning is not is still a constant.
+
+#### `45<text>Q` is sent without any validation
+
+```text
+"45" + textBox飞行速度.Text + "Q"    ->  :1000        default 1000  ->  451000Q
+```
+
+No `Parse`, no `TryParse`, no clamp — the box's **raw text** goes onto the wire. That is in
+flat contradiction with `10<pct>f`, which the same program clamps to 1…100 at 120 separate
+sites. Ours takes an `i64`, deliberately stricter than the original.
+
+The same pattern holds for the fourth `Q` site, which is a different command on the other
+board: `TanlDPq44` and `JGi2w5ciaQ` send `"10" + kMluui6Jrs.Text + "Q"` to **`:2000`**,
+again raw, default `20`, meaning unidentified. **Third independent instance of the rule**
+that the letter is not the key: `f`, `F` and now `Q` each mean unrelated things depending
+on port and code.
+
+#### Correction: `GBIPltbpcs` is not runtime configuration
+
+§10.9 listed it among the fields "filled from vendor runtime configuration". It is not —
+it is `ldc.i4.30; stfld` in the constructor, right beside `g1yPQACoJ8 = 6`. The `30F` base
+is `GBIPltbpcs (= 30) + textBox提前触发拍照距离`, and that box's default (`9`) is in
+`InitializeComponent` too.
+
+#### The lead worth following next
+
+That correction generalises, and it may matter more than anything else in §10.
+
+`InitializeComponent` carries the **default text of every control**. "Filled from runtime
+configuration" describes where a value may *change*; it is not proof that its default is
+unknown. Several numbers this document has filed as unrecoverable were only ever
+unrecovered:
+
+| wanted | filed as | worth re-checking |
+|---|---|---|
+| `V3LshEnSL2` — steps/mm, lifts | runtime config | is it backed by a control with a default? |
+| `GuHs3EeUj1` — steps/degree | runtime config | same |
+| `vR1enGqLVa`, eleven nozzle offsets | runtime config | same |
+
+If any of those is a text box, its default is already in the binary. That would close the
+step-scaling blocker — the last thing between this software and commanding a nozzle —
+without the vendor and without touching the machine.
+
+⚠ A default is a **starting point, not this machine's calibration**. It would enter as
+`ParameterSource::Nameplate` with `ValidationState::Unvalidated`, exactly like every other
+vendor figure, and it must be confirmed by measurement before any lift moves. A default
+that happens to be wrong for this machine, trusted as a scale, is still the nozzle driven
+into the board. What it buys is knowing what number to expect before you measure — which is
+faster and much safer than measuring blind.

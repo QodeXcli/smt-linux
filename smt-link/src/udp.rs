@@ -395,9 +395,11 @@ pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
 /// `|(pre_trigger_distance + …) × QsDsumaT9L|`, from a box labelled
 /// `提前触发拍照距离` ("distance to trigger the photo in advance").
 ///
-/// Only the formula is recoverable: every field it reads is vendor runtime configuration,
-/// so the actual numbers are not in the binary — the same limit as the lift and rotation
-/// scales.
+/// Only the formula is fully recoverable. The eleven nozzle-offset fields and the
+/// reference come from vendor runtime configuration — but *not* everything does:
+/// `GBIPltbpcs` is a constant `30` assigned in the form's constructor and never written
+/// again, and the pre-trigger box's default (`9`) is in `InitializeComponent`. "Runtime
+/// configuration" is where a value *can* change, not proof that its default is unknown.
 #[must_use]
 pub fn encode_flight_trigger_position(nozzle: NozzleIndex, units: i64) -> Vec<u8> {
     let code = FLIGHT_TRIGGER_BASE_CODE + u32::from(nozzle.get()) - 1;
@@ -411,11 +413,18 @@ pub const FLIGHT_TRIGGER_BASE_CODE: u32 = 30;
 /// A flight-camera parameter sent under the `Q` letter on the gantry board.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FlightCameraParam {
-    /// Code `44`. The vendor field behind it is not identified, so it is named for the
-    /// code rather than given a meaning it has not been shown to have.
+    /// Code `44`. The vendor sends **one datagram, always `446Q`**: the field behind it
+    /// is assigned `6` in the form's constructor and never written again — no setter, no
+    /// control, no config read. Named for its code because what the 6 *means* is still
+    /// unidentified, and naming it would be inventing a meaning
+    /// ([`FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE`]).
     Code44,
-    /// Code `45` — the `飞行速度` ("flight speed") box, sent alongside the exposure and
-    /// trigger-source setup.
+    /// Code `45` — the `飞行速度` ("flight speed") box, default `1000`, sent alongside the
+    /// exposure and trigger-source setup.
+    ///
+    /// ⚠ The vendor concatenates that box's **raw text**, with no `Parse`, no `TryParse`
+    /// and no clamp — in flat contradiction of `10<pct>f`, which it clamps at 120 separate
+    /// sites. Taking an `i64` here is deliberately stricter than the original.
     FlightSpeed,
 }
 
@@ -430,7 +439,15 @@ impl FlightCameraParam {
     }
 }
 
+/// The only value the vendor ever sends under code `44` — a constant in its constructor,
+/// never written again, so `446Q` is a fixed datagram rather than a parameter.
+pub const FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE: i64 = 6;
+
 /// Encode a flight-camera parameter: code + value + `Q`, to `:1000`.
+///
+/// ⚠ `Q` on the *head* board is a different command entirely (`10<text>Q`, meaning
+/// unidentified). Third instance of the same rule: the letter is not the key, the triple
+/// (port, code, letter) is.
 #[must_use]
 pub fn encode_flight_camera_param(param: FlightCameraParam, value: i64) -> Vec<u8> {
     format!("{}{value}Q", param.code()).into_bytes()
@@ -439,10 +456,13 @@ pub fn encode_flight_camera_param(param: FlightCameraParam, value: i64) -> Vec<u
 /// The gap the vendor host leaves between its two `Q` datagrams — a literal
 /// `Thread.Sleep(38)` between the `44` and `45` sends.
 ///
-/// ⚠ Recorded as an observation about the vendor, **not** as a measured property of the
-/// board. It is the only evidence we have that back-to-back datagrams may need spacing,
-/// and it is worth heeding until something better exists: a command that is silently
-/// dropped on a machine whose only real stop is a person's hand is not a small thing.
+/// ⚠ **Not a general rate limit, and the evidence says so.** In the same handler the
+/// twelve `F` trigger positions go out back to back with no sleep at all, so the board
+/// accepts a burst. Whatever the 38 ms is for, it is specific to these two datagrams.
+/// Recorded as an observation about the vendor rather than a measured property of the
+/// board — and worth reproducing where the sequence is reproduced, because their sender
+/// swallows every socket error, so their software would never have told them if it
+/// mattered.
 pub const VENDOR_Q_DATAGRAM_GAP: Duration = Duration::from_millis(38);
 
 /// Lowest speed percentage the gantry board accepts on the `10<percent>f` command.
@@ -1024,6 +1044,17 @@ mod tests {
         assert_eq!(encode_flight_camera_param(FlightCameraParam::Code44, 3), b"443Q");
         assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 80), b"4580Q");
         assert_eq!(VENDOR_Q_DATAGRAM_GAP.as_millis(), 38);
+
+        // What the vendor itself actually emits: code 44 is a fixed datagram, and the
+        // flight-speed box defaults to 1000.
+        assert_eq!(
+            encode_flight_camera_param(
+                FlightCameraParam::Code44,
+                FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE
+            ),
+            b"446Q"
+        );
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 1000), b"451000Q");
     }
 
     #[test]

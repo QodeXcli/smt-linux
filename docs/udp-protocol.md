@@ -833,3 +833,78 @@ twelve of them. That is a fact about their model, not about the wire.
 `smt_link::udp` gains `encode_gantry_speed_percent`, which returns `None` outside 1…100
 rather than copying the vendor's silent default to 100 — asking for speed 0 and being given
 full speed is exactly the kind of surprise this project exists to remove.
+
+
+### 10.9 `F` under codes 30–41 is the flight camera's trigger table (2026-09-12)
+
+The last open row, and the one that changes how this protocol has to be modelled.
+
+It is neither a lift nor a rotation. It is the set of positions at which the **flight
+camera** fires as the head passes, one per nozzle — and **the nozzle number is in the
+command code**, not in the letter.
+
+The whole button sequence, from `SUv2CGN9bN` (the handler behind `PlR4i4mDOo`, which loads
+the label `发送飞行速度`, "send flight speed"):
+
+```text
+MyCamera.SetFloatValue("ExposureTime", …)
+MyCamera.SetEnumValue("TriggerSource", …)
+"44" + <field> + "Q"                          -> :1000
+Thread.Sleep(38)
+"45" + <textBox飞行速度> + "Q"                 -> :1000
+"30" + V_2 + "F"  …  "41" + V_13 + "F"        -> :1000
+```
+
+The twelve values are computed from one reference, as offsets from a base:
+
+```text
+V_2  = |(GBIPltbpcs + 提前触发拍照距离) × QsDsumaT9L|        base, nozzle 1
+V_3  = V_2 + |(XbPeRTheKo − vR1enGqLVa) × QsDsumaT9L|       nozzle 2
+…
+V_13 = V_2 + |(khCeH73PyY − vR1enGqLVa) × QsDsumaT9L|       nozzle 12
+```
+
+Three things make the reading certain rather than plausible:
+
+1. The scale is **`QsDsumaT9L`** — the *X/Y* scale, the one the gantry jog handlers use and
+   the one our capture pins at 100 units/mm. So the unit is gantry steps: not a lift, not
+   an angle.
+2. The base comes from a box labelled `提前触发拍照距离` — "distance to trigger the photo
+   in advance". That belongs to a camera, and to nothing else.
+3. Eleven of the twelve are `|(field_i − vR1enGqLVa) × scale| + base` — offsets of each
+   nozzle from one common reference, which is what a per-nozzle trigger table is.
+
+#### A nozzle is addressed three different ways
+
+This is the finding that matters for the code, more than the camera itself:
+
+| command | port | where the nozzle number lives |
+|---|---|---|
+| `00<steps><A…N>` | 2000 | in the **letter** |
+| `00<steps><a…n>` | 2000 | in the **letter** |
+| `<30…41><pos>F` | 1000 | in the **code** |
+| `10<pct>f` | 1000 | **nowhere** — it is global |
+
+The first three are all twelve wide and put the index in a different field each time. Any
+model that treats "the letter" as the nozzle cannot express `31F` at all. `smt_link::udp`
+therefore carries `encode_flight_trigger_position(nozzle, units)` as its own constructor,
+with `FLIGHT_TRIGGER_BASE_CODE = 30`, rather than bending `HeadTarget` to fit.
+
+#### `Q` is another code family, and it needs a gap
+
+`44<int>Q` and `45<speed>Q` are both flight-camera parameters on `:1000`. Between them the
+vendor puts a literal `Thread.Sleep(38)`.
+
+⚠ Recorded as `VENDOR_Q_DATAGRAM_GAP`, and recorded as an observation **about the vendor**,
+not a measured property of the board. It is the only evidence in hand that back-to-back
+datagrams may need spacing, and it is worth heeding until something better exists: a
+command silently dropped on this machine is not a small thing, and the vendor's own sender
+swallows every socket error (§10.6), so their software would never have told them either.
+
+#### The same limit as everywhere else
+
+`GBIPltbpcs`, `vR1enGqLVa` and the eleven nozzle-offset fields are all filled from vendor
+runtime configuration. **Only the formula survives the binary; the numbers do not** — the
+same wall as `V3LshEnSL2` and `GuHs3EeUj1`. Three of the four things this project still
+needs from the machine are now the same kind of thing: numbers that live in a config file
+somebody has, not knowledge that has to be reverse-engineered.

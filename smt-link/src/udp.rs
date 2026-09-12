@@ -380,6 +380,71 @@ pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
     format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
 }
 
+/// A flight-camera trigger position, one per nozzle: `<30 + nozzle − 1>` + position +
+/// `F`, to `:1000`.
+///
+/// ⚠ **The nozzle number is in the command CODE here, not in the letter.** This protocol
+/// addresses a nozzle three different ways depending on the command
+/// (`docs/udp-protocol.md` §10.9), which is why a nozzle cannot be modelled as "the
+/// letter" anywhere in this module.
+///
+/// The twelve values are the points at which the flight camera is to fire as the head
+/// passes. The vendor computes each as
+/// `|(nozzle_offset − reference) × QsDsumaT9L| + base`, where `QsDsumaT9L` is the **X/Y**
+/// scale — so the unit is gantry steps, not a lift or an angle. The base itself is
+/// `|(pre_trigger_distance + …) × QsDsumaT9L|`, from a box labelled
+/// `提前触发拍照距离` ("distance to trigger the photo in advance").
+///
+/// Only the formula is recoverable: every field it reads is vendor runtime configuration,
+/// so the actual numbers are not in the binary — the same limit as the lift and rotation
+/// scales.
+#[must_use]
+pub fn encode_flight_trigger_position(nozzle: NozzleIndex, units: i64) -> Vec<u8> {
+    let code = FLIGHT_TRIGGER_BASE_CODE + u32::from(nozzle.get()) - 1;
+    format!("{code}{units}F").into_bytes()
+}
+
+/// The command code of nozzle 1's flight-camera trigger position; nozzle *n* uses
+/// `FLIGHT_TRIGGER_BASE_CODE + n − 1`, so the twelve occupy codes 30…41.
+pub const FLIGHT_TRIGGER_BASE_CODE: u32 = 30;
+
+/// A flight-camera parameter sent under the `Q` letter on the gantry board.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FlightCameraParam {
+    /// Code `44`. The vendor field behind it is not identified, so it is named for the
+    /// code rather than given a meaning it has not been shown to have.
+    Code44,
+    /// Code `45` — the `飞行速度` ("flight speed") box, sent alongside the exposure and
+    /// trigger-source setup.
+    FlightSpeed,
+}
+
+impl FlightCameraParam {
+    /// The two-character command code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            FlightCameraParam::Code44 => "44",
+            FlightCameraParam::FlightSpeed => "45",
+        }
+    }
+}
+
+/// Encode a flight-camera parameter: code + value + `Q`, to `:1000`.
+#[must_use]
+pub fn encode_flight_camera_param(param: FlightCameraParam, value: i64) -> Vec<u8> {
+    format!("{}{value}Q", param.code()).into_bytes()
+}
+
+/// The gap the vendor host leaves between its two `Q` datagrams — a literal
+/// `Thread.Sleep(38)` between the `44` and `45` sends.
+///
+/// ⚠ Recorded as an observation about the vendor, **not** as a measured property of the
+/// board. It is the only evidence we have that back-to-back datagrams may need spacing,
+/// and it is worth heeding until something better exists: a command that is silently
+/// dropped on a machine whose only real stop is a person's hand is not a small thing.
+pub const VENDOR_Q_DATAGRAM_GAP: Duration = Duration::from_millis(38);
+
 /// Lowest speed percentage the gantry board accepts on the `10<percent>f` command.
 pub const SPEED_PERCENT_MIN: i32 = 1;
 /// Highest speed percentage, and the vendor's own default when its input is out of range.
@@ -924,6 +989,41 @@ mod tests {
         let n6 = NozzleIndex::new(6).unwrap();
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n6), 30), b"0030f");
         assert_eq!(encode_gantry_speed_percent(30).unwrap(), b"1030f");
+    }
+
+    #[test]
+    fn a_nozzle_is_addressed_three_different_ways_by_three_commands() {
+        // In the letter, on the head board...
+        let n1 = NozzleIndex::new(1).unwrap();
+        let n12 = NozzleIndex::new(NOZZLE_COUNT).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 7), b"007A");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n12), 7), b"007N");
+
+        // ...in the CODE, for the flight-camera trigger on the gantry board...
+        assert_eq!(encode_flight_trigger_position(n1, 7), b"307F");
+        assert_eq!(encode_flight_trigger_position(n12, 7), b"417F");
+
+        // ...and nowhere at all, for the global speed percentage.
+        assert_eq!(encode_gantry_speed_percent(7).unwrap(), b"107f");
+    }
+
+    #[test]
+    fn the_flight_trigger_codes_are_exactly_thirty_to_forty_one() {
+        let codes: Vec<String> = (1..=NOZZLE_COUNT)
+            .map(|i| {
+                let d = encode_flight_trigger_position(NozzleIndex::new(i).unwrap(), 0);
+                String::from_utf8(d).unwrap()
+            })
+            .collect();
+        let expected: Vec<String> = (30..=41).map(|c| format!("{c}0F")).collect();
+        assert_eq!(codes, expected);
+    }
+
+    #[test]
+    fn flight_camera_parameters_use_their_own_letter() {
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::Code44, 3), b"443Q");
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 80), b"4580Q");
+        assert_eq!(VENDOR_Q_DATAGRAM_GAP.as_millis(), 38);
     }
 
     #[test]

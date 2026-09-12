@@ -34,8 +34,9 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, parse_telemetry, vendor_reset_sequence, Axis, ControllerId,
-    MachineLink, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
+    encode_gantry_jog_stop, parse_inbound, parse_telemetry, vendor_reset_sequence, Axis,
+    ControllerId, Inbound, MachineLink, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
+    NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -53,6 +54,16 @@ struct Live {
     y_mm: f64,
     frames: u64,
     last_rx: Option<Instant>,
+    /// Nozzles whose Z axis has reported reaching zero.
+    ///
+    /// The only homing-progress signal this machine gives. Without it an operator
+    /// watching a reset has nothing but the machine itself to look at, and cannot tell a
+    /// homing that is still running from one that stopped partway.
+    z_zeroed: Vec<u8>,
+    /// The last few undecoded words, newest last. 24 of the vendor's 36 inbound messages
+    /// have no decoded meaning; shown raw rather than dropped, because a message nobody
+    /// understands is still evidence about what the board is doing.
+    words: Vec<String>,
 }
 
 struct State {
@@ -137,12 +148,31 @@ fn main() {
                 loop {
                     let Ok((n, _from)) = sock.recv_from(&mut buf) else { continue };
                     let Some(msg) = buf.get(..n) else { continue };
-                    let Some(t) = parse_telemetry(msg) else { continue };
-                    if let Ok(mut l) = live.lock() {
-                        l.x_mm = t.x_mm;
-                        l.y_mm = t.y_mm;
-                        l.frames = l.frames.saturating_add(1);
-                        l.last_rx = Some(Instant::now());
+                    let Some(m) = parse_inbound(msg) else { continue };
+                    let Ok(mut l) = live.lock() else { continue };
+                    l.frames = l.frames.saturating_add(1);
+                    l.last_rx = Some(Instant::now());
+                    match m {
+                        Inbound::Heartbeat => {}
+                        Inbound::Position { .. } => {
+                            if let Some(t) = parse_telemetry(msg) {
+                                l.x_mm = t.x_mm;
+                                l.y_mm = t.y_mm;
+                            }
+                        }
+                        Inbound::ZeroReached(n) => {
+                            if !l.z_zeroed.contains(&n.get()) {
+                                l.z_zeroed.push(n.get());
+                            }
+                        }
+                        Inbound::Word(w) => {
+                            if l.words.last() != Some(&w) {
+                                l.words.push(w);
+                                if l.words.len() > 8 {
+                                    l.words.remove(0);
+                                }
+                            }
+                        }
                     }
                 }
             });
@@ -626,11 +656,18 @@ fn status_json_locked(s: &State) -> String {
         },
         Err(_) => (None, None, 0, None),
     };
+    let (zeroed, words) = match s.live.lock() {
+        Ok(l) => (
+            l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
+            l.words.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","),
+        ),
+        Err(_) => (String::new(), String::new()),
+    };
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -644,6 +681,8 @@ fn status_json_locked(s: &State) -> String {
         board.1.map_or_else(|| "null".to_owned(), |v| format!("{v:.2}")),
         board.2,
         board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        zeroed,
+        words,
         json_str(&s.last)
     )
 }
@@ -817,6 +856,16 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
+    <h2>What the board is saying</h2>
+    <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
+    <div class="log" id="words">—</div>
+    <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
+      "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
+      machine gives. Below them are the other words the boards send; 24 of the 36 have no
+      decoded meaning yet and are shown raw rather than dropped.</div>
+  </div>
+
+  <div class="card span">
     <h2>Startup sequences — the vendor's own buttons</h2>
     <div class="row">
       <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
@@ -953,6 +1002,14 @@ function paint(s){
     : 'The board has not been heard from. This is the count of what this console commanded, '
       + 'which is not the same thing as where the gantry is.';
   if (s.last) document.getElementById('last').textContent = s.last;
+  const zs = s.z_zeroed || [];
+  document.getElementById('zgrid').innerHTML = Array.from({length:12}, (_, i) => {
+    const n = i + 1, hit = zs.includes(n);
+    return `<span class="b ${hit ? 'ok' : 'warn'}" style="min-width:52px;text-align:center">`
+         + `Z${n} ${hit ? '\u2713' : '\u2014'}</span>`;
+  }).join('');
+  const w = s.words || [];
+  document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
 }
 
 async function boot(){

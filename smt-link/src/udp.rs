@@ -1098,6 +1098,66 @@ impl MachineLink {
     }
 }
 
+/// Something a board said on `:6666`.
+///
+/// The vendor's receiver is one `switch` over the raw ASCII: a heartbeat it discards, one
+/// position line with fields, and 36 bare words. Reading them is what turns "the machine
+/// is doing something" into "the machine has finished Z3".
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inbound {
+    /// `t` — the heartbeat. The vendor drops it on the floor; it is still the cheapest
+    /// proof that the addresses and ports are right, because it arrives without anything
+    /// being sent.
+    Heartbeat,
+    /// `x,<Xpulses>,<Ypulses>,s` — the position line.
+    ///
+    /// ⚠ The values on the wire are **pulses**, and the vendor converts them by
+    /// *dividing* by the axis scale and adding an offset that its jog-stop handlers zero.
+    /// [`parse_telemetry`] divides by [`UNITS_PER_MM`] and applies no offset, so the two
+    /// agree exactly when the offset is zero — which it is right after a jog stops.
+    Position {
+        /// X position in motor pulses, exactly as the board sent it.
+        x_pulses: i64,
+        /// Y position in motor pulses, exactly as the board sent it.
+        y_pulses: i64,
+    },
+    /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
+    /// homing, one per nozzle.
+    ZeroReached(NozzleIndex),
+    /// One of the other bare words the vendor's receiver matches exactly. Carried
+    /// verbatim because 24 of the 36 have no decoded meaning yet, and a message whose
+    /// meaning is unknown is still evidence that it arrived.
+    Word(String),
+}
+
+/// Parse one datagram from `:6666`.
+///
+/// Returns `None` only for something that is not a well-formed message at all — an empty
+/// datagram, or bytes that are not printable ASCII.
+#[must_use]
+pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
+    let head = buf.split(|&b| b == 0).next().unwrap_or(buf);
+    let text = std::str::from_utf8(head).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return None;
+    }
+    if text == "t" {
+        return Some(Inbound::Heartbeat);
+    }
+    if let Some(t) = parse_telemetry(buf) {
+        return Some(Inbound::Position {
+            x_pulses: (t.x_mm * f64::from(UNITS_PER_MM)).round() as i64,
+            y_pulses: (t.y_mm * f64::from(UNITS_PER_MM)).round() as i64,
+        });
+    }
+    if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
+        if let Some(idx) = NozzleIndex::new(n) {
+            return Some(Inbound::ZeroReached(idx));
+        }
+    }
+    Some(Inbound::Word(text.to_owned()))
+}
+
 /// Is this received datagram a valid status frame — a parseable position line, or one
 /// of the short ASCII markers (`k`/`d`/`f`/`x+`/`y+`)? Used to classify liveness vs.
 /// corruption when feeding [`UdpHealth`].
@@ -1487,6 +1547,30 @@ mod tests {
         let gantry = StepScale::new(f64::from(UNITS_PER_MM)).unwrap();
         assert_eq!(gantry.steps(10.0), 1000);
         assert_eq!(encode_jog(Axis::X, 10.0), b"001000x");
+    }
+
+    #[test]
+    fn inbound_messages_are_classified_the_way_the_vendor_switches_on_them() {
+        assert_eq!(parse_inbound(b"t"), Some(Inbound::Heartbeat));
+        assert_eq!(
+            parse_inbound(b"x,-12345,678,s"),
+            Some(Inbound::Position { x_pulses: -12345, y_pulses: 678 })
+        );
+        // z1..z12 are the per-nozzle "Z reached zero" completions -- the only homing
+        // progress signal this machine gives.
+        assert_eq!(parse_inbound(b"z1"), Some(Inbound::ZeroReached(NozzleIndex::new(1).unwrap())));
+        assert_eq!(
+            parse_inbound(b"z12"),
+            Some(Inbound::ZeroReached(NozzleIndex::new(NOZZLE_COUNT).unwrap()))
+        );
+        // z13 is not a nozzle on this machine, so it stays an undecoded word rather than
+        // being rounded into one.
+        assert_eq!(parse_inbound(b"z13"), Some(Inbound::Word("z13".to_owned())));
+        // 24 of the 36 words have no decoded meaning. Carrying them verbatim is the
+        // point: a message nobody understands is still evidence that it arrived.
+        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::Word("x+".to_owned())));
+        assert_eq!(parse_inbound(b""), None);
     }
 
     #[test]

@@ -110,11 +110,15 @@ impl Program {
                     MachineOp::MoveXy { x_units: num(&mut w, ln)?, y_units: num(&mut w, ln)? }
                 }
                 "jog" => {
+                    // x|y only. `z` was accepted here while the head grammar was thought
+                    // to be the X/Y family with a `z` letter; the vendor's IL shows the
+                    // head board has no `z` letter at all, so accepting it would lower a
+                    // program to a datagram the board cannot read. Head motion goes
+                    // through `udp::encode_head`, which needs a nozzle and steps.
                     let axis = match w.next() {
                         Some("x") => Axis::X,
                         Some("y") => Axis::Y,
-                        Some("z") => Axis::Z,
-                        _ => return Err(ProgramParseError { line: ln, msg: "jog needs x|y|z" }),
+                        _ => return Err(ProgramParseError { line: ln, msg: "jog needs x|y" }),
                     };
                     MachineOp::Jog { axis, mm: num(&mut w, ln)? }
                 }
@@ -165,15 +169,18 @@ mod tests {
         let prog = Program::new()
             .then(MachineOp::MoveXy { x_units: -36, y_units: 158 }) // ground truth 20-36x158y
             .then(MachineOp::Jog { axis: Axis::X, mm: 10.0 }) // 001000x
-            .then(MachineOp::Jog { axis: Axis::Z, mm: 1.0 }) // 00100z (inferred)
+            .then(MachineOp::Jog { axis: Axis::Y, mm: -5.0 }) // 00-500y
             .then(MachineOp::Rail { units: 12800 }); // 1012800B
 
+        // Every payload here is confirmed on the wire. A Z jog used to sit in this list
+        // emitting `00100z`; the vendor's IL disproved that letter, so it is gone rather
+        // than left as a plausible-looking expectation.
         assert_eq!(
             prog.emit(),
             vec![
                 b"20-36x158y".to_vec(),
                 b"001000x".to_vec(),
-                b"00100z".to_vec(),
+                b"00-500y".to_vec(),
                 b"1012800B".to_vec(),
             ]
         );

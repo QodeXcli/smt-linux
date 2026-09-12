@@ -400,6 +400,7 @@ pub fn dry_run(cycles: u64) -> DryRunSummary {
         stop_issued,
         link: format!("{:?}", link.proof()),
         command_log: log,
+        link_kind: "loopback link, no hardware".to_owned(),
     }
 }
 
@@ -508,6 +509,9 @@ pub fn udp_run(controller_ip: Ipv4Addr, cycles: u64) -> std::io::Result<DryRunSu
         final_state: format!("{final_state:?}"),
         stop_issued,
         link: format!("{:?}", health.proof(Instant::now())),
+        link_kind: format!(
+            "LIVE UDP link to {controller_ip} — real controller, no motion commanded"
+        ),
         command_log: log,
     })
 }

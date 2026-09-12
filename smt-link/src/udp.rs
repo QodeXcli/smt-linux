@@ -10,13 +10,84 @@
 //!   at ~45 Hz while moving, plus one-char markers (`k`/`d`/`f`/`x+`/`y+`).
 //! - wire unit is **0.01 mm** (100 units/mm); no header, no trailer, no checksum.
 //!
-//! Only X and Y are captured so far; Z and R await a pick-place capture (§9.5), so
-//! [`Axis`] deliberately admits only the two confirmed axes.
+//! # This machine has TWO controllers, not one (owner-confirmed 2026-09-12)
 //!
-//! ## ⚠ A jog moves the machine, and software cannot see the E-stop
+//! The earlier reading — one board with a second port `2000` for Z/R — was wrong. There
+//! are two separate boards on two separate subnets, and port 2000 lives on the *second*
+//! one:
 //!
-//! Sending a command here physically moves a real gantry with no independent stop in
-//! software. Callers must keep the operator clear and the mains switch in reach.
+//! | board | address | owns |
+//! |---|---|---|
+//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
+//! | [`ControllerId::Head`] | `192.168.2.116:2000` | Z, R, vacuum / purge valves, the feeders |
+//!
+//! This is why a Z jog never worked: [`UdpLink`] held one address, so a `z` datagram went
+//! to the gantry board, which does not own that axis. [`Axis::controller`] now says which
+//! board owns each axis and [`MachineLink`] routes by it, so a command can no longer
+//! reach the wrong board.
+//!
+//! # The head board's grammar, recovered from the vendor's IL (2026-09-12)
+//!
+//! It is no longer uncaptured, and it was never going to come from a capture: it came
+//! out of the vendor application's own IL, which is better than a sample because it is
+//! exhaustive (`docs/udp-protocol.md` §10.6). Every head datagram is
+//!
+//! ```text
+//! String.Concat("<code>", <int32>.ToString(), "<letter>")  ->  ASCII  ->  <board>:<port>
+//! ```
+//!
+//! ⚠ **A command is identified by the triple (port, code, letter), never by the letter
+//! alone.** The first reading of this took `00` for a fixed header; it is a *field*. The
+//! same letter means different things under a different code or on the other board —
+//! lower-case `n` under code `00` on the head board is nozzle 12's rotation, while `10`
+//! + `1` + `n` on the *gantry* board is "stop the X jog" ([`encode_gantry_jog_stop`]).
+//! Refusing or routing on the letter alone would miss that.
+//!
+//! Within the head board, the letter is a **suffix and it names a nozzle**, not an axis:
+//! twelve upper-case letters address the twelve lifts and twelve lower-case letters the
+//! twelve rotations ([`HeadTarget`]). Direction is not in the letter — it is the **sign
+//! of the integer**; the vendor's jog-up and jog-down handlers differ by a single `neg`
+//! opcode across 3 400 bytes of otherwise identical IL. Two codes, `00` and `10`, are
+//! both in use for those letters ([`HeadMode`]); which is relative and which absolute is
+//! not established.
+//!
+//! **So Z and R are still refused by [`MachineLink::jog`], for a different and now
+//! correct reason.** Two of them, in fact:
+//!
+//! 1. There is no single Z axis and no single R axis to jog. There are twelve of each,
+//!    addressed per nozzle — so [`Axis::Z`] and [`Axis::R`] are the wrong shape for this
+//!    machine, not merely unencodable. [`encode_head`] is the shape that fits.
+//! 2. The integer is in **motor steps**, and the two scale factors that convert
+//!    millimetres and degrees into steps live in the vendor's *runtime configuration*,
+//!    not in its binary. A guessed scale on a lift is not a wrong number, it is the
+//!    nozzle driven into the board.
+//!
+//! [`MachineLink::head_steps`] therefore takes steps the caller supplies and states so in
+//! its name. There is no millimetre-level head API until those two numbers are measured
+//! or supplied (`docs/VENDOR-REQUEST.md` Priority 2).
+//!
+//! ⚠ One thing the vendor host does that this module does **not**, and that is a real
+//! difference rather than an improvement: before sending to a board it checks a live
+//! "board reachable" flag and refuses outright when it is false. [`MachineLink`] sends and
+//! reports the socket error instead. Ours is the better failure — theirs swallows it, see
+//! below — but it is not the same behaviour, and [`UdpHealth`] already tracks what such a
+//! pre-check would need. Wiring it in is a design decision that has not been made
+//! (`docs/udp-protocol.md` §10.11).
+//!
+//! ⚠ One thing the vendor host does that this module deliberately does not: its sender
+//! ends in `catch (Object) { }`, so a datagram that never leaves the host looks exactly
+//! like one that arrived. [`MachineLink::send_raw`] reports short writes and socket
+//! errors instead. A silent send is indistinguishable from a dead link, and on a machine
+//! whose only real stop is a person's hand that distinction is worth keeping.
+//!
+//! ## ⚠ A jog moves the machine
+//!
+//! Sending a command here physically moves a real gantry. The E-stop *does* stop it —
+//! it cuts motor power and the controller stays locked out until released — but it is
+//! single-channel, unmonitored, unguarded, and **it needs a person's hand**
+//! (`docs/SAFETY-RESIDUALS.md`). Nothing in this module stops anything by itself, and
+//! with two boards a stop commanded over one link does not reach the other: the E-stop
+//! is the only thing that stops both.
 
 use smt_contract::runtime_contract::{LinkProof, LinkTransport};
 use smt_contract::time::{DurationNs, FrameSequence};
@@ -26,7 +97,13 @@ use std::time::{Duration, Instant};
 
 /// Controller command port (PC → controller). Confirmed on the wire.
 pub const CMD_PORT: u16 = 1000;
-/// Host status/telemetry port (controller → PC). Confirmed on the wire.
+/// Head-board command port (PC → head controller). The port the earlier single-board
+/// reading placed on `192.168.1.116`; it is on `192.168.2.116`.
+pub const HEAD_CMD_PORT: u16 = 2000;
+/// Host status/telemetry port (controller → PC). Confirmed on the wire for the gantry
+/// board. **Whether the head board also streams here is not captured** — if it does,
+/// both boards share this socket and only the source address tells them apart, which is
+/// why [`MachineLink::recv_from`] reports the sender.
 pub const STATUS_PORT: u16 = 6666;
 /// Wire scale: 1 wire unit = 0.01 mm, i.e. 100 units per millimetre. Confirmed by the
 /// exact `10 → 1000`, `20 → 2000`, `100 → 10000` mapping in the X-jog capture.
@@ -42,10 +119,16 @@ pub enum Axis {
     X,
     /// Gantry Y (command letter `y`). Confirmed: capture `151`.
     Y,
-    /// Nozzle Z (command letter `z`). **Inferred, not captured** — assumed to share the
-    /// X/Y family (`00` prefix, 0.01 mm unit). Confirm from a pick-place before relying
-    /// on it for a real Z move. See `docs/udp-protocol.md` §9.6.
+    /// Nozzle Z — kept for the migration's sake and **not commandable through this
+    /// enum**. The vendor's IL shows no `z` letter on the head board at all: there are
+    /// twelve lifts addressed by twelve upper-case letters ([`HeadTarget::Lift`]). A
+    /// single `Axis::Z` is the wrong shape for this machine. See `docs/udp-protocol.md`
+    /// §10.6.
     Z,
+    /// Nozzle rotation R — same story as [`Axis::Z`]: twelve rotations, twelve
+    /// lower-case letters ([`HeadTarget::Rotation`]), and the sign convention is still
+    /// an open migration gap.
+    R,
 }
 
 impl Axis {
@@ -56,6 +139,93 @@ impl Axis {
             Axis::X => 'x',
             Axis::Y => 'y',
             Axis::Z => 'z',
+            Axis::R => 'r',
+        }
+    }
+
+    /// Which board owns this axis.
+    ///
+    /// The routing fact that makes a two-controller machine safe to command: X and Y
+    /// live on the gantry board, Z and R on the head board. Sending an axis to the board
+    /// that does not own it is what this function exists to prevent.
+    #[must_use]
+    pub const fn controller(self) -> ControllerId {
+        match self {
+            Axis::X | Axis::Y => ControllerId::Gantry,
+            Axis::Z | Axis::R => ControllerId::Head,
+        }
+    }
+
+    /// Whether this axis can be commanded as one axis, by millimetres, through
+    /// [`MachineLink::jog`].
+    ///
+    /// ⚠ False for Z and R, and no longer because their grammar is unknown — it is known
+    /// (§10.6). It is false because they are not single axes on this machine (twelve of
+    /// each, per nozzle) and because the millimetre-to-step scale is vendor runtime
+    /// configuration that is not in the binary. Use [`encode_head`] and
+    /// [`MachineLink::head_steps`], which say "steps" out loud.
+    #[must_use]
+    pub const fn is_directly_commandable(self) -> bool {
+        matches!(self, Axis::X | Axis::Y)
+    }
+}
+
+/// Which of the machine's two controllers a command is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ControllerId {
+    /// `192.168.1.116:1000` — X, Y, and (owner's reading, unconfirmed) the conveyor rails.
+    Gantry,
+    /// `192.168.2.116:2000` — Z, R, the vacuum and purge valves, and the feeders.
+    Head,
+}
+
+impl ControllerId {
+    /// Both boards, in the order they were discovered.
+    pub const ALL: [ControllerId; 2] = [ControllerId::Gantry, ControllerId::Head];
+
+    /// The command port this board listens on.
+    ///
+    /// Different per board: the gantry answers on 1000, the head on 2000. That the two
+    /// differ is the fact the single-controller reading got wrong.
+    #[must_use]
+    pub const fn command_port(self) -> u16 {
+        match self {
+            ControllerId::Gantry => CMD_PORT,
+            ControllerId::Head => HEAD_CMD_PORT,
+        }
+    }
+
+    /// A human-readable name, for operator messages and the evidence archive.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "gantry board (X/Y)",
+            ControllerId::Head => "head board (lifts, rotations, valves, feeders)",
+        }
+    }
+
+    /// The vendor's own name for this board, from its fault messages.
+    ///
+    /// Worth carrying: an operator reading a machine manual or talking to the factory
+    /// meets these names, not ours, and a translation table that lives only in someone's
+    /// head is a translation table that gets lost.
+    #[must_use]
+    pub const fn vendor_name(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "下主板 (lower main board)",
+            ControllerId::Head => "上主板 (upper main board)",
+        }
+    }
+
+    /// The vendor's name for the *bus* to this board, from `xy网络故障` / `za网络故障`.
+    ///
+    /// This is why the letter families split the way they do: `x`/`y` are the `xy` bus and
+    /// `A`…`N` / `a`…`n` the `za` bus (Z and angle). The naming was never arbitrary.
+    #[must_use]
+    pub const fn bus_name(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "xy",
+            ControllerId::Head => "za",
         }
     }
 }
@@ -73,6 +243,11 @@ pub fn encode_rail(units: i64) -> Vec<u8> {
 
 /// Encode a relative jog exactly as the vendor host does: `00` + signed(mm × 100) +
 /// axis-letter, ASCII, one datagram. `encode_jog(Axis::X, 10.0)` is `b"001000x"`.
+///
+/// ⚠ Meaningful for [`Axis::X`] and [`Axis::Y`] only. Passing [`Axis::Z`] or [`Axis::R`]
+/// produces bytes with a `z` or `r` letter that the head board has no case for — the
+/// vendor's IL shows twelve upper- and twelve lower-case letters there and no `z` at all.
+/// [`MachineLink::jog`] refuses those axes; [`encode_head`] is what the head board reads.
 #[must_use]
 pub fn encode_jog(axis: Axis, mm: f64) -> Vec<u8> {
     let units = (mm * f64::from(UNITS_PER_MM)).round() as i64;
@@ -89,6 +264,495 @@ pub fn encode_jog(axis: Axis, mm: f64) -> Vec<u8> {
 #[must_use]
 pub fn encode_move_xy(x_units: i64, y_units: i64) -> Vec<u8> {
     format!("20{x_units}x{y_units}y").into_bytes()
+}
+
+/// How many nozzles the head carries — and therefore how many lifts and how many
+/// rotations the head board addresses separately.
+///
+/// Twelve, from three sources that agree and were gathered independently: the vendor
+/// host's nozzle selector is a twelve-way `switch` on a combo box, its decrypted string
+/// table carries `Z1不在原点！` through `Z12不在原点！` ("Z*n* is not at origin"), and
+/// `smt_contract::head::HeadBank` already models twelve head positions.
+pub const NOZZLE_COUNT: u8 = 12;
+
+/// Which nozzle a head-board datagram addresses. 1-based, to match the `Z1`…`Z12` the
+/// operator sees in the vendor software and in `smt_contract::head`.
+///
+/// ⚠ The vendor's own combo box is **0-based** — its `SelectedIndex` 0 selects nozzle 1
+/// and letter `A`/`a`. [`NozzleIndex::from_vendor_selected_index`] is the one place that
+/// conversion happens, so an off-by-one can only be wrong in a single, tested spot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NozzleIndex(u8);
+
+impl NozzleIndex {
+    /// Build from a 1-based nozzle number. `None` outside `1..=NOZZLE_COUNT`.
+    #[must_use]
+    pub const fn new(one_based: u8) -> Option<Self> {
+        if one_based >= 1 && one_based <= NOZZLE_COUNT {
+            Some(Self(one_based))
+        } else {
+            None
+        }
+    }
+
+    /// Build from the vendor combo box's 0-based `SelectedIndex`.
+    #[must_use]
+    pub const fn from_vendor_selected_index(zero_based: u8) -> Option<Self> {
+        if zero_based < NOZZLE_COUNT {
+            Some(Self(zero_based + 1))
+        } else {
+            None
+        }
+    }
+
+    /// The 1-based nozzle number, as the operator reads it.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// What one head-board datagram addresses: a nozzle's lift, or a nozzle's rotation.
+///
+/// The letter is a **suffix that names the nozzle and the kind of motion**, never the
+/// direction. Direction is the sign of the integer that precedes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeadTarget {
+    /// This nozzle's Z lift — upper-case letter.
+    Lift(NozzleIndex),
+    /// This nozzle's rotation — lower-case letter.
+    Rotation(NozzleIndex),
+}
+
+impl HeadTarget {
+    /// The ASCII letter the head board expects as the datagram's suffix.
+    ///
+    /// ⚠ The alphabet **skips `K` and `L`** (…`I`, `J`, `M`, `N`). That is what the
+    /// vendor's twelve-way switch does, verbatim; whether the gap means anything about
+    /// the head's physical layout is not answerable from the IL and is asked in
+    /// `docs/VENDOR-REQUEST.md` Priority 3b.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            HeadTarget::Lift(n) => match n.get() {
+                1 => 'A',
+                2 => 'B',
+                3 => 'C',
+                4 => 'D',
+                5 => 'E',
+                6 => 'F',
+                7 => 'G',
+                8 => 'H',
+                9 => 'I',
+                10 => 'J',
+                11 => 'M',
+                // NozzleIndex is only ever built inside 1..=NOZZLE_COUNT, so nozzle 12.
+                _ => 'N',
+            },
+            HeadTarget::Rotation(n) => match n.get() {
+                1 => 'a',
+                2 => 'b',
+                3 => 'c',
+                4 => 'd',
+                5 => 'e',
+                6 => 'f',
+                7 => 'g',
+                8 => 'h',
+                9 => 'i',
+                10 => 'j',
+                11 => 'm',
+                _ => 'n',
+            },
+        }
+    }
+
+    /// The nozzle this datagram addresses.
+    #[must_use]
+    pub const fn nozzle(self) -> NozzleIndex {
+        match self {
+            HeadTarget::Lift(n) | HeadTarget::Rotation(n) => n,
+        }
+    }
+}
+
+/// The two-character command code that opens a head datagram.
+///
+/// ⚠ This is a **field, not a fixed header** — the correction that matters most about
+/// this grammar. Both codes appear with the same lift and rotation letters across the
+/// vendor's 1 943 send sites. What distinguishes them is **not established**; relative
+/// versus absolute is the obvious guess and it is only a guess, so neither variant is
+/// named for a meaning it has not been shown to have.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeadMode {
+    /// Code `00`. The dominant form, and the one the jog handlers use.
+    Code00,
+    /// Code `10`. Also present on the lift and rotation letters; meaning unconfirmed.
+    Code10,
+}
+
+impl HeadMode {
+    /// The two ASCII characters this code puts at the head of the datagram.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            HeadMode::Code00 => "00",
+            HeadMode::Code10 => "10",
+        }
+    }
+}
+
+/// Encode one head-board datagram: command code + signed **motor steps** + the target's
+/// letter, ASCII, exactly as the vendor host's `String.Concat(code, i.ToString(), letter)`.
+///
+/// ⚠ `steps` is in motor steps, not millimetres and not degrees. The two scale factors
+/// that would convert them are vendor *runtime configuration* and are not present in the
+/// binary, so this function cannot apply them and deliberately does not pretend to. A
+/// guessed lift scale drives the nozzle into the board.
+#[must_use]
+pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
+    format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
+}
+
+/// The gap the vendor leaves between consecutive parameter-upload datagrams — a literal
+/// `Thread.Sleep(8)`.
+///
+/// ⚠ A **third** vendor pause, and a third length (8 ms, against 38 and 58 elsewhere).
+/// Three different waits in three different sequences is not a rate limit; each waits for
+/// something specific, and what, is still not known.
+pub const VENDOR_PARAMETER_UPLOAD_GAP: Duration = Duration::from_millis(8);
+
+/// Upload the lift scale **to the head board**: `50` + the factor to two decimals + `p`.
+///
+/// ⚠ **The board keeps its own copy of this number.** Changing a scale on the host and
+/// not sending this leaves the board converting with the old one, and every subsequent
+/// move is silently mis-scaled — which on a lift is the nozzle stopping somewhere other
+/// than where it was told to. This is the single most dangerous thing to omit when
+/// reproducing the vendor's parameter upload.
+#[must_use]
+pub fn encode_head_scale_upload(scale: StepScale) -> Vec<u8> {
+    format!("50{:.2}p", scale.get()).into_bytes()
+}
+
+/// Upload the X **initial stop position** to the gantry board, in pulses: `51` + value +
+/// `S`. The vendor computes it as `scale × position_in_mm`, rounded to whole pulses.
+///
+/// ⚠ Named `travel_limit` when first written — wrongly. Its source is the group box
+/// labelled `初始停止位` ("initial stop position"), not `负限位` ("negative limit"). The
+/// travel limits are a different line of the config and are not uploaded by this command
+/// (`docs/udp-protocol.md` §10.15).
+#[must_use]
+pub fn encode_gantry_initial_stop_x(pulses: i64) -> Vec<u8> {
+    format!("51{pulses}S").into_bytes()
+}
+
+/// Upload the Y initial stop position to the gantry board, in pulses: `52` + value + `S`.
+///
+/// The vendor multiplies this one by the **Y** pulse equivalent and the X one by the X
+/// equivalent — the same per-axis split its jog handlers use. On this machine both read
+/// 100, so [`UNITS_PER_MM`] is numerically right by configuration rather than by identity.
+#[must_use]
+pub fn encode_gantry_initial_stop_y(pulses: i64) -> Vec<u8> {
+    format!("52{pulses}S").into_bytes()
+}
+
+/// The three groups of four nozzles the head board's Z-reset parameters are uploaded in —
+/// codes `51p`, `52p`, `53p`, matching the config file's own grouping of the nozzles four
+/// to a line.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ZResetGroup {
+    /// Nozzles 1–4, code `51`.
+    First,
+    /// Nozzles 5–8, code `52`.
+    Second,
+    /// Nozzles 9–12, code `53`.
+    Third,
+}
+
+impl ZResetGroup {
+    /// The command code for this group.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            ZResetGroup::First => "51",
+            ZResetGroup::Second => "52",
+            ZResetGroup::Third => "53",
+        }
+    }
+}
+
+/// Values in a Z-reset group must render to exactly this many digits, because the frame
+/// has no separator between them.
+pub const Z_RESET_FIELD_DIGITS: usize = 2;
+
+/// Upload one group of four Z-reset values to the head board: code + four values
+/// **concatenated with no separator** + `p`.
+///
+/// ⚠ **This frame is ambiguous by construction and the vendor does not guard it.** It
+/// builds the payload with `String.Concat(string[])` and no delimiter, so `10,10,10,10`
+/// becomes `5110101010p` — readable only because every value happens to be two digits. A
+/// configuration holding `5` and `100` would produce a frame no receiver could split. The
+/// shipped config only ever holds two-digit values, so it never shows in practice.
+///
+/// This function returns `None` unless every value is exactly
+/// [`Z_RESET_FIELD_DIGITS`] digits. Refusing to emit an unparseable frame is cheap; the
+/// bug it prevents is a head board acting on a number nobody sent.
+#[must_use]
+pub fn encode_z_reset_group(group: ZResetGroup, values: [i64; 4]) -> Option<Vec<u8>> {
+    let mut payload = String::from(group.code());
+    for v in values {
+        let text = v.to_string();
+        if text.len() != Z_RESET_FIELD_DIGITS {
+            return None;
+        }
+        payload.push_str(&text);
+    }
+    payload.push('p');
+    Some(payload.into_bytes())
+}
+
+/// Degrees in a full revolution — the vendor divides its pulses-per-revolution figure by
+/// this to get pulses per degree.
+pub const DEGREES_PER_REVOLUTION: f64 = 360.0;
+
+/// The designer default in the vendor's `textBoxAmc` (`脉冲当量`, "pulse equivalent") —
+/// pulses per **revolution** of the rotation axis.
+///
+/// ⚠ A designer default is not this machine's calibration. It enters as
+/// `ParameterSource::Nameplate` / `ValidationState::Unvalidated` like any vendor figure and
+/// must be confirmed by measurement. What it buys is knowing what number to expect before
+/// measuring, which is faster and much safer than measuring blind.
+pub const VENDOR_PULSES_PER_REVOLUTION_DEFAULT: f64 = 1600.0;
+
+/// Pulses per millimetre, or per degree — the factor that turns a physical quantity into
+/// the integer a datagram carries.
+///
+/// ⚠ **Zero is rejected at construction, and that is the whole point of this type.** The
+/// vendor parses all three of its scale fields with `Double.TryParse(box.Text, out field)`
+/// and then `pop`s the result. `TryParse` zeroes its `out` on failure, so an empty or
+/// malformed box silently yields a scale of **0** — after which every move encodes as
+/// `000A`, `000x` and so on, with no error and no message. A machine that quietly stops
+/// moving is a machine somebody will stand in front of to find out why.
+#[derive(Copy, Clone, Debug, PartialEq, PartialOrd)]
+pub struct StepScale(f64);
+
+impl StepScale {
+    /// Build a scale. `None` for zero, negative, infinite or NaN.
+    #[must_use]
+    pub fn new(pulses_per_unit: f64) -> Option<Self> {
+        if pulses_per_unit.is_finite() && pulses_per_unit > 0.0 {
+            Some(Self(pulses_per_unit))
+        } else {
+            None
+        }
+    }
+
+    /// The factor itself.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+
+    /// Convert a physical quantity to the integer a datagram carries, rounding as the
+    /// vendor's `conv.i4` does.
+    #[must_use]
+    pub fn steps(self, value: f64) -> i64 {
+        (value * self.0).round() as i64
+    }
+}
+
+/// Build a rotation scale from a pulses-per-**revolution** figure, dividing by 360 exactly
+/// as the vendor does (`GuHs3EeUj1 = textBoxAmc / 360`).
+///
+/// The vendor's own arithmetic checks out end to end: 1600 pulses/rev gives 4.444… per
+/// degree, and its fixed 90° rotation sends `90 × 4.444… → 400`. That round number from an
+/// un-round intermediate is the reason this reading is a confirmation rather than a guess.
+#[must_use]
+pub fn rotation_scale_from_pulses_per_revolution(pulses_per_revolution: f64) -> Option<StepScale> {
+    StepScale::new(pulses_per_revolution / DEGREES_PER_REVOLUTION)
+}
+
+/// Encode a head command from a physical quantity — millimetres for a lift, degrees for a
+/// rotation — using an explicit, validated [`StepScale`].
+///
+/// ⚠ The scale is a parameter and has no default here on purpose. This machine's three
+/// factors are recoverable (`docs/udp-protocol.md` §10.12) but have not been **measured**,
+/// and a lift driven by an unmeasured scale is the nozzle driven into the board.
+#[must_use]
+pub fn encode_head_scaled(
+    mode: HeadMode,
+    target: HeadTarget,
+    value: f64,
+    scale: StepScale,
+) -> Vec<u8> {
+    encode_head(mode, target, scale.steps(value))
+}
+
+/// Enable the purge / blow function ("吹气") on the head board.
+///
+/// The vendor's own sequence is `1022r`, then a 58 ms pause, then the duration datagram
+/// ([`encode_blow_duration`]). Disable is [`BLOW_DISABLE`] and sends nothing else.
+pub const BLOW_ENABLE: &[u8] = b"1022r";
+
+/// Disable the purge / blow function ("吹气") on the head board.
+pub const BLOW_DISABLE: &[u8] = b"1032r";
+
+/// The pause the vendor leaves between [`BLOW_ENABLE`] and the duration datagram — a
+/// literal `Thread.Sleep(58)`.
+///
+/// ⚠ Like [`VENDOR_Q_DATAGRAM_GAP`], an observation about the vendor rather than a
+/// measured property of the board, and a *different* number from that one. Two pauses of
+/// two different lengths in two different sequences is not a rate limit; it looks like
+/// each is waiting for something specific. What, is not known.
+pub const VENDOR_BLOW_ENABLE_GAP: Duration = Duration::from_millis(58);
+
+/// The default in the vendor's `textBox吹气` — the blow-time box.
+pub const VENDOR_BLOW_DURATION_DEFAULT: i64 = 20;
+
+/// Encode the purge / blow duration: `10` + value + `Q`, to the **head** board.
+///
+/// ⚠ The unit is not established. The control is labelled `设置吹气时间` ("set blow
+/// time") and defaults to 20; milliseconds is the obvious reading and it is only a
+/// reading. This is the wire side of `smt_contract::pneumatic`'s purge valve, and that
+/// module's interlocks — not this function — decide when a purge is allowed.
+///
+/// ⚠ `Q` on the *gantry* board is a flight-camera parameter
+/// ([`encode_flight_camera_param`]). Fourth instance of the rule: the letter is not the
+/// key, the triple (port, code, letter) is.
+#[must_use]
+pub fn encode_blow_duration(value: i64) -> Vec<u8> {
+    format!("10{value}Q").into_bytes()
+}
+
+/// A flight-camera trigger position, one per nozzle: `<30 + nozzle − 1>` + position +
+/// `F`, to `:1000`.
+///
+/// ⚠ **The nozzle number is in the command CODE here, not in the letter.** This protocol
+/// addresses a nozzle three different ways depending on the command
+/// (`docs/udp-protocol.md` §10.9), which is why a nozzle cannot be modelled as "the
+/// letter" anywhere in this module.
+///
+/// The twelve values are the points at which the flight camera is to fire as the head
+/// passes. The vendor computes each as
+/// `|(nozzle_offset − reference) × QsDsumaT9L| + base`, where `QsDsumaT9L` is the **X/Y**
+/// scale — so the unit is gantry steps, not a lift or an angle. The base itself is
+/// `|(pre_trigger_distance + …) × QsDsumaT9L|`, from a box labelled
+/// `提前触发拍照距离` ("distance to trigger the photo in advance").
+///
+/// Only the formula is fully recoverable. The eleven nozzle-offset fields and the
+/// reference come from vendor runtime configuration — but *not* everything does:
+/// `GBIPltbpcs` is a constant `30` assigned in the form's constructor and never written
+/// again, and the pre-trigger box's default (`9`) is in `InitializeComponent`. "Runtime
+/// configuration" is where a value *can* change, not proof that its default is unknown.
+#[must_use]
+pub fn encode_flight_trigger_position(nozzle: NozzleIndex, units: i64) -> Vec<u8> {
+    let code = FLIGHT_TRIGGER_BASE_CODE + u32::from(nozzle.get()) - 1;
+    format!("{code}{units}F").into_bytes()
+}
+
+/// The command code of nozzle 1's flight-camera trigger position; nozzle *n* uses
+/// `FLIGHT_TRIGGER_BASE_CODE + n − 1`, so the twelve occupy codes 30…41.
+pub const FLIGHT_TRIGGER_BASE_CODE: u32 = 30;
+
+/// A flight-camera parameter sent under the `Q` letter on the gantry board.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FlightCameraParam {
+    /// Code `44`. The vendor sends **one datagram, always `446Q`**: the field behind it
+    /// is assigned `6` in the form's constructor and never written again — no setter, no
+    /// control, no config read. Named for its code because what the 6 *means* is still
+    /// unidentified, and naming it would be inventing a meaning
+    /// ([`FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE`]).
+    Code44,
+    /// Code `45` — the `飞行速度` ("flight speed") box, default `1000`, sent alongside the
+    /// exposure and trigger-source setup.
+    ///
+    /// ⚠ The vendor concatenates that box's **raw text**, with no `Parse`, no `TryParse`
+    /// and no clamp — in flat contradiction of `10<pct>f`, which it clamps at 120 separate
+    /// sites. Taking an `i64` here is deliberately stricter than the original.
+    FlightSpeed,
+}
+
+impl FlightCameraParam {
+    /// The two-character command code.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            FlightCameraParam::Code44 => "44",
+            FlightCameraParam::FlightSpeed => "45",
+        }
+    }
+}
+
+/// The only value the vendor ever sends under code `44` — a constant in its constructor,
+/// never written again, so `446Q` is a fixed datagram rather than a parameter.
+pub const FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE: i64 = 6;
+
+/// Encode a flight-camera parameter: code + value + `Q`, to `:1000`.
+///
+/// ⚠ `Q` on the *head* board is a different command entirely (`10<text>Q`, meaning
+/// unidentified). Third instance of the same rule: the letter is not the key, the triple
+/// (port, code, letter) is.
+#[must_use]
+pub fn encode_flight_camera_param(param: FlightCameraParam, value: i64) -> Vec<u8> {
+    format!("{}{value}Q", param.code()).into_bytes()
+}
+
+/// The gap the vendor host leaves between its two `Q` datagrams — a literal
+/// `Thread.Sleep(38)` between the `44` and `45` sends.
+///
+/// ⚠ **Not a general rate limit, and the evidence says so.** In the same handler the
+/// twelve `F` trigger positions go out back to back with no sleep at all, so the board
+/// accepts a burst. Whatever the 38 ms is for, it is specific to these two datagrams.
+/// Recorded as an observation about the vendor rather than a measured property of the
+/// board — and worth reproducing where the sequence is reproduced, because their sender
+/// swallows every socket error, so their software would never have told them if it
+/// mattered.
+pub const VENDOR_Q_DATAGRAM_GAP: Duration = Duration::from_millis(38);
+
+/// Lowest speed percentage the gantry board accepts on the `10<percent>f` command.
+pub const SPEED_PERCENT_MIN: i32 = 1;
+/// Highest speed percentage, and the vendor's own default when its input is out of range.
+pub const SPEED_PERCENT_MAX: i32 = 100;
+
+/// Encode the gantry board's speed setting: `10` + percent + `f`, to `:1000`.
+///
+/// The range is the vendor's, from a clamp that appears at 120 sites in one shape —
+/// `if (v > 100 || v <= 0) v = 100` — and the control it reads is labelled `速度调节`
+/// ("speed adjustment"). A percentage, not a coordinate.
+///
+/// ⚠ `None` outside `1..=100`, deliberately **unlike** the vendor, which silently
+/// substitutes 100. Asking for speed 0 and being given full speed is the kind of surprise
+/// this crate exists to remove.
+///
+/// ⚠ This is the sharpest example of why a command is keyed by `(port, code, letter)` and
+/// never by the letter alone: `f` here is a speed percentage, while `f` under code `00` on
+/// the *head* board is nozzle 6's rotation (`docs/udp-protocol.md` §10.8).
+#[must_use]
+pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
+    if (SPEED_PERCENT_MIN..=SPEED_PERCENT_MAX).contains(&percent) {
+        Some(format!("10{percent}f").into_bytes())
+    } else {
+        None
+    }
+}
+
+/// Encode "stop the jog in progress" for a gantry axis: `10` + `1`/`2` + `n`, to
+/// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
+/// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
+///
+/// `None` for Z and R: the head board's stop is not among the datagrams recovered so
+/// far. ⚠ That gap is worth stating plainly rather than filling — a stop that is not
+/// known is not a stop that can be issued, and on this machine the thing that actually
+/// stops both boards is the E-stop, which needs a person's hand.
+///
+/// The reading "release the button" → "stop" follows from the handler being a
+/// `MouseEventArgs` release on a jog button; it has not been confirmed on the wire.
+#[must_use]
+pub fn encode_gantry_jog_stop(axis: Axis) -> Option<Vec<u8>> {
+    match axis {
+        Axis::X => Some(b"101n".to_vec()),
+        Axis::Y => Some(b"102n".to_vec()),
+        Axis::Z | Axis::R => None,
+    }
 }
 
 /// Live X/Y position parsed from a `:6666` telemetry datagram, in millimetres.
@@ -169,6 +833,149 @@ impl UdpLink {
     pub fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
         let (n, _from) = self.sock.recv_from(buf)?;
         Ok(n)
+    }
+}
+
+/// Why a command could not be sent.
+#[derive(Debug)]
+pub enum LinkRefusal {
+    /// The axis is on the head board and cannot be commanded as one axis by millimetres.
+    ///
+    /// ⚠ This is Z and R, and the reason changed on 2026-09-12 without the refusal
+    /// changing: the grammar is now known (§10.6), but there is no single Z or R to jog
+    /// — twelve of each, addressed per nozzle — and the millimetre-to-step scale is
+    /// vendor runtime configuration absent from the binary. Use [`encode_head`] with a
+    /// [`HeadTarget`] and steps you actually know.
+    HeadAxisNeedsNozzleAndScale(Axis),
+    /// The socket failed.
+    Io(io::Error),
+}
+
+impl std::fmt::Display for LinkRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkRefusal::HeadAxisNeedsNozzleAndScale(axis) => write!(
+                f,
+                "{} is on the {}: there is no single {} axis to jog — {} of each, \
+                 addressed per nozzle — and the millimetre-to-step scale is not known. \
+                 Use encode_head(HeadTarget, steps) on port {}",
+                axis.letter(),
+                axis.controller().describe(),
+                axis.letter(),
+                NOZZLE_COUNT,
+                HEAD_CMD_PORT
+            ),
+            LinkRefusal::Io(e) => write!(f, "link I/O: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for LinkRefusal {}
+
+impl From<io::Error> for LinkRefusal {
+    fn from(e: io::Error) -> Self {
+        LinkRefusal::Io(e)
+    }
+}
+
+/// A link to **both** of the machine's controllers.
+///
+/// One socket, two peers. Commands are routed by [`Axis::controller`], so an axis
+/// physically cannot be sent to the board that does not own it — the defect that made
+/// every Z jog land on the gantry board.
+pub struct MachineLink {
+    sock: UdpSocket,
+    gantry: SocketAddr,
+    head: SocketAddr,
+}
+
+impl MachineLink {
+    /// Bind the local status port and target both boards.
+    ///
+    /// The addresses are the caller's: they are wiring, not physics, and the machine's
+    /// own are recorded in `docs/camera-integration.md`.
+    ///
+    /// # Errors
+    /// Fails if the status port cannot be bound (already in use, or another `smt`
+    /// process is running).
+    pub fn connect(gantry_ip: Ipv4Addr, head_ip: Ipv4Addr) -> io::Result<Self> {
+        let sock = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, STATUS_PORT))?;
+        sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+        Ok(Self {
+            sock,
+            gantry: SocketAddr::from((gantry_ip, ControllerId::Gantry.command_port())),
+            head: SocketAddr::from((head_ip, ControllerId::Head.command_port())),
+        })
+    }
+
+    /// The address a given board is at.
+    #[must_use]
+    pub const fn peer(&self, controller: ControllerId) -> SocketAddr {
+        match controller {
+            ControllerId::Gantry => self.gantry,
+            ControllerId::Head => self.head,
+        }
+    }
+
+    /// Send one raw datagram to a named board.
+    ///
+    /// Raw, so it is the escape hatch a capture session needs; naming the board is
+    /// mandatory precisely because there are two.
+    ///
+    /// # Errors
+    /// The socket error, or [`io::ErrorKind::WriteZero`] on a short datagram — a partial
+    /// command is never reported as success.
+    pub fn send_raw(&self, controller: ControllerId, payload: &[u8]) -> io::Result<()> {
+        let n = self.sock.send_to(payload, self.peer(controller))?;
+        if n == payload.len() {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::WriteZero, "short command datagram"))
+        }
+    }
+
+    /// Jog an axis, routed to whichever board owns it. **Moves the machine.**
+    ///
+    /// # Errors
+    /// [`LinkRefusal::HeadAxisNeedsNozzleAndScale`] for Z and R — see the module docs.
+    /// Otherwise the socket error.
+    pub fn jog(&self, axis: Axis, mm: f64) -> Result<(), LinkRefusal> {
+        if !axis.is_directly_commandable() {
+            return Err(LinkRefusal::HeadAxisNeedsNozzleAndScale(axis));
+        }
+        self.send_raw(axis.controller(), &encode_jog(axis, mm))?;
+        Ok(())
+    }
+
+    /// Send one head-board command: a nozzle's lift or rotation, by **motor steps**,
+    /// under one of the two command codes. **Moves the machine.**
+    ///
+    /// Steps, not millimetres, and the name says so: the scale factors that would make a
+    /// millimetre API possible are vendor runtime configuration and are not known here
+    /// (`docs/VENDOR-REQUEST.md` Priority 2). Direction is the sign of `steps`.
+    ///
+    /// ⚠ A lift command moves a nozzle toward the board. The E-stop stops it and needs a
+    /// person's hand; nothing here stops anything by itself.
+    ///
+    /// # Errors
+    /// The socket error, or [`io::ErrorKind::WriteZero`] on a short datagram.
+    pub fn head_steps(&self, mode: HeadMode, target: HeadTarget, steps: i64) -> io::Result<()> {
+        self.send_raw(ControllerId::Head, &encode_head(mode, target, steps))
+    }
+
+    /// Receive one datagram, reporting **which board sent it**.
+    ///
+    /// Attribution matters here: if both boards stream to this one port, a telemetry
+    /// line without a sender is a position with no axis. `None` means the datagram came
+    /// from neither known board, which is worth surfacing rather than silently treating
+    /// as the gantry's.
+    ///
+    /// # Errors
+    /// The socket error, including a timeout when nothing arrives.
+    pub fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, Option<ControllerId>)> {
+        let (n, from) = self.sock.recv_from(buf)?;
+        let who = ControllerId::ALL.into_iter().find(|c| self.peer(*c).ip() == from.ip());
+        Ok((n, who))
     }
 }
 
@@ -287,6 +1094,7 @@ pub fn parse_command(line: &str) -> Option<Command> {
         "x" => Some(Command::Jog(Axis::X, word.next()?.parse().ok()?)),
         "y" => Some(Command::Jog(Axis::Y, word.next()?.parse().ok()?)),
         "z" => Some(Command::Jog(Axis::Z, word.next()?.parse().ok()?)),
+        "r" => Some(Command::Jog(Axis::R, word.next()?.parse().ok()?)),
         "rail" => Some(Command::Rail(word.next()?.parse().ok()?)),
         "pos" => Some(Command::Pos),
         "quit" | "q" | "exit" => Some(Command::Quit),
@@ -345,9 +1153,320 @@ mod tests {
     // INFERRED, not captured: Z is assumed to share the X/Y 00-prefix, 0.01 mm family.
     // This pins the assumption in code; update it if a pick-place capture disagrees.
     #[test]
-    fn jog_z_inferred_encoding() {
-        assert_eq!(encode_jog(Axis::Z, 1.0), b"00100z");
-        assert_eq!(encode_jog(Axis::Z, -1.0), b"00-100z");
+    fn each_axis_names_the_board_that_owns_it() {
+        assert_eq!(Axis::X.controller(), ControllerId::Gantry);
+        assert_eq!(Axis::Y.controller(), ControllerId::Gantry);
+        // ⚠ The correction: Z and R are NOT on the gantry board. Sending them there is
+        // what made every Z jog silently go nowhere useful.
+        assert_eq!(Axis::Z.controller(), ControllerId::Head);
+        assert_eq!(Axis::R.controller(), ControllerId::Head);
+    }
+
+    #[test]
+    fn the_two_boards_listen_on_different_ports() {
+        assert_eq!(ControllerId::Gantry.command_port(), 1000);
+        assert_eq!(ControllerId::Head.command_port(), 2000);
+        assert_ne!(
+            ControllerId::Gantry.command_port(),
+            ControllerId::Head.command_port(),
+            "port 2000 is the head board's, not a second port on the gantry board"
+        );
+    }
+
+    #[test]
+    fn only_the_captured_axes_may_be_commanded() {
+        assert!(Axis::X.is_directly_commandable());
+        assert!(Axis::Y.is_directly_commandable());
+        // ⚠ The head board drives the nozzle into the board and the feeders. A guessed
+        // datagram there is a crash, not a wrong number.
+        assert!(!Axis::Z.is_directly_commandable());
+        assert!(!Axis::R.is_directly_commandable());
+    }
+
+    #[test]
+    fn a_link_routes_each_axis_to_its_own_board() {
+        let link = match MachineLink::connect(
+            Ipv4Addr::new(192, 168, 1, 116),
+            Ipv4Addr::new(192, 168, 2, 116),
+        ) {
+            Ok(l) => l,
+            // Binding :6666 needs the port free; skip rather than fail a shared runner.
+            Err(_) => return,
+        };
+        assert_eq!(link.peer(Axis::X.controller()).port(), 1000);
+        assert_eq!(link.peer(Axis::Z.controller()).port(), 2000);
+        assert_ne!(link.peer(ControllerId::Gantry), link.peer(ControllerId::Head));
+    }
+
+    #[test]
+    fn an_uncaptured_axis_is_refused_by_name_not_sent_to_a_board() {
+        let link = match MachineLink::connect(
+            Ipv4Addr::new(192, 168, 1, 116),
+            Ipv4Addr::new(192, 168, 2, 116),
+        ) {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+        match link.jog(Axis::Z, 1.0) {
+            Err(LinkRefusal::HeadAxisNeedsNozzleAndScale(axis)) => {
+                assert_eq!(axis, Axis::Z);
+                // The message must tell the operator what closes it.
+                let text = LinkRefusal::HeadAxisNeedsNozzleAndScale(Axis::Z).to_string();
+                assert!(text.contains("2000"), "say which port to capture: {text}");
+                assert!(text.contains("head board"), "say which board: {text}");
+            }
+            other => panic!("Z must be refused, not guessed: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn head_datagrams_match_the_vendor_concatenation() {
+        // String.Concat("00", i.ToString(), letter) -- read out of the vendor's IL, not
+        // inferred from the X/Y family.
+        let n1 = NozzleIndex::new(1).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 100), b"00100A");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn the_command_code_is_a_field_not_a_fixed_header() {
+        // The correction that matters most: `00` was first read as a constant header.
+        // Both codes appear with the same letters, so the identity of a command is the
+        // triple (port, code, letter).
+        let n = NozzleIndex::new(1).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), 5), b"005A");
+        assert_eq!(encode_head(HeadMode::Code10, HeadTarget::Lift(n), 5), b"105A");
+    }
+
+    #[test]
+    fn the_same_letter_means_different_things_on_the_two_boards() {
+        // Lower-case `n` under code 00 on the head board is nozzle 12's rotation.
+        let n12 = NozzleIndex::new(NOZZLE_COUNT).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n12), 40), b"0040n");
+        // The same letter under code 10 on the GANTRY board stops a jog.
+        assert_eq!(encode_gantry_jog_stop(Axis::X).unwrap(), b"101n");
+        assert_eq!(encode_gantry_jog_stop(Axis::Y).unwrap(), b"102n");
+
+        // And `f` is the sharpest case: nozzle 6's rotation on the head board, a speed
+        // percentage on the gantry board. Same letter, unrelated meanings, keyed by port.
+        let n6 = NozzleIndex::new(6).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n6), 30), b"0030f");
+        assert_eq!(encode_gantry_speed_percent(30).unwrap(), b"1030f");
+    }
+
+    #[test]
+    fn a_nozzle_is_addressed_three_different_ways_by_three_commands() {
+        // In the letter, on the head board...
+        let n1 = NozzleIndex::new(1).unwrap();
+        let n12 = NozzleIndex::new(NOZZLE_COUNT).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 7), b"007A");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n12), 7), b"007N");
+
+        // ...in the CODE, for the flight-camera trigger on the gantry board...
+        assert_eq!(encode_flight_trigger_position(n1, 7), b"307F");
+        assert_eq!(encode_flight_trigger_position(n12, 7), b"417F");
+
+        // ...and nowhere at all, for the global speed percentage.
+        assert_eq!(encode_gantry_speed_percent(7).unwrap(), b"107f");
+    }
+
+    #[test]
+    fn the_flight_trigger_codes_are_exactly_thirty_to_forty_one() {
+        let codes: Vec<String> = (1..=NOZZLE_COUNT)
+            .map(|i| {
+                let d = encode_flight_trigger_position(NozzleIndex::new(i).unwrap(), 0);
+                String::from_utf8(d).unwrap()
+            })
+            .collect();
+        let expected: Vec<String> = (30..=41).map(|c| format!("{c}0F")).collect();
+        assert_eq!(codes, expected);
+    }
+
+    #[test]
+    fn flight_camera_parameters_use_their_own_letter() {
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::Code44, 3), b"443Q");
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 80), b"4580Q");
+        assert_eq!(VENDOR_Q_DATAGRAM_GAP.as_millis(), 38);
+
+        // What the vendor itself actually emits: code 44 is a fixed datagram, and the
+        // flight-speed box defaults to 1000.
+        assert_eq!(
+            encode_flight_camera_param(
+                FlightCameraParam::Code44,
+                FLIGHT_CAMERA_PARAM_44_VENDOR_VALUE
+            ),
+            b"446Q"
+        );
+        assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 1000), b"451000Q");
+    }
+
+    #[test]
+    fn the_board_holds_its_own_copy_of_the_lift_scale() {
+        // "50" + f2 + "p" -- two decimals, from the vendor's ToString("f2").
+        let scale = StepScale::new(6.25).unwrap();
+        assert_eq!(encode_head_scale_upload(scale), b"506.25p");
+        // Initial stop positions are whole pulses on the other board. This machine's
+        // config gives 113.33 mm and 135 mm at 100 pulses/mm.
+        assert_eq!(encode_gantry_initial_stop_x(11333), b"5111333S");
+        assert_eq!(encode_gantry_initial_stop_y(13500), b"5213500S");
+        // Third vendor pause, third length. None of them generalises to the others.
+        assert_eq!(VENDOR_PARAMETER_UPLOAD_GAP.as_millis(), 8);
+        assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_Q_DATAGRAM_GAP);
+        assert_ne!(VENDOR_PARAMETER_UPLOAD_GAP, VENDOR_BLOW_ENABLE_GAP);
+    }
+
+    #[test]
+    fn an_unsplittable_z_reset_frame_is_refused() {
+        // The vendor concatenates four values with no separator. All-two-digit values are
+        // unambiguous...
+        assert_eq!(
+            encode_z_reset_group(ZResetGroup::First, [10, 10, 10, 10]).unwrap(),
+            b"5110101010p"
+        );
+        assert_eq!(
+            encode_z_reset_group(ZResetGroup::Third, [10, 10, 10, 10]).unwrap(),
+            b"5310101010p"
+        );
+        // ...and mixed widths are not. 51 + 5 + 100 + 10 + 10 cannot be split by any
+        // receiver, and the vendor emits it anyway.
+        assert!(encode_z_reset_group(ZResetGroup::First, [5, 100, 10, 10]).is_none());
+        assert!(encode_z_reset_group(ZResetGroup::First, [5, 10, 10, 10]).is_none());
+    }
+
+    #[test]
+    fn the_vendors_own_rotation_arithmetic_checks_out() {
+        // 1600 pulses/rev / 360 = 4.444... per degree, and the vendor's fixed 90 degree
+        // rotation sends 90 x that. A round 400 out of an un-round intermediate is what
+        // makes this a confirmation rather than a guess.
+        let scale = rotation_scale_from_pulses_per_revolution(VENDOR_PULSES_PER_REVOLUTION_DEFAULT)
+            .unwrap();
+        assert_eq!(scale.steps(90.0), 400);
+        let n1 = NozzleIndex::new(1).unwrap();
+        assert_eq!(
+            encode_head_scaled(HeadMode::Code00, HeadTarget::Rotation(n1), 90.0, scale),
+            b"00400a"
+        );
+    }
+
+    #[test]
+    fn a_zero_scale_is_rejected_where_the_vendor_accepts_it_silently() {
+        // Double.TryParse zeroes its `out` on failure and the vendor pops the result, so
+        // an empty box gives a scale of 0 and every move encodes as 000A / 000x with no
+        // error at all. This type cannot be built that way.
+        assert!(StepScale::new(0.0).is_none());
+        assert!(StepScale::new(-1.0).is_none());
+        assert!(StepScale::new(f64::NAN).is_none());
+        assert!(StepScale::new(f64::INFINITY).is_none());
+        assert!(rotation_scale_from_pulses_per_revolution(0.0).is_none());
+        assert!(StepScale::new(4.5).is_some());
+    }
+
+    #[test]
+    fn the_captured_gantry_scale_and_the_vendor_field_are_the_same_number() {
+        // QsDsumaT9L is pulses/mm for X and Y. Our capture pins it at 100, and a 10 mm
+        // jog is 1000 units -- the two kinds of evidence have to agree, so assert it.
+        let gantry = StepScale::new(f64::from(UNITS_PER_MM)).unwrap();
+        assert_eq!(gantry.steps(10.0), 1000);
+        assert_eq!(encode_jog(Axis::X, 10.0), b"001000x");
+    }
+
+    #[test]
+    fn the_blow_sequence_is_the_vendors_three_steps() {
+        // checkBox吹气 ticked: enable, pause, duration. Unticked: disable, nothing else.
+        assert_eq!(BLOW_ENABLE, b"1022r");
+        assert_eq!(BLOW_DISABLE, b"1032r");
+        assert_eq!(VENDOR_BLOW_ENABLE_GAP.as_millis(), 58);
+        assert_eq!(encode_blow_duration(VENDOR_BLOW_DURATION_DEFAULT), b"1020Q");
+
+        // Two vendor pauses, two different lengths, two different sequences -- so
+        // neither is a general rate limit.
+        assert_ne!(VENDOR_BLOW_ENABLE_GAP, VENDOR_Q_DATAGRAM_GAP);
+    }
+
+    #[test]
+    fn the_boards_carry_the_vendors_own_names_and_bus_names() {
+        assert_eq!(ControllerId::Head.bus_name(), "za");
+        assert_eq!(ControllerId::Gantry.bus_name(), "xy");
+        assert!(ControllerId::Head.vendor_name().contains("上主板"));
+        assert!(ControllerId::Gantry.vendor_name().contains("下主板"));
+        // The bus names explain the letter split: za carries Z and the angle.
+        assert_eq!(Axis::X.controller().bus_name(), "xy");
+        assert_eq!(HeadTarget::Lift(NozzleIndex::new(1).unwrap()).letter(), 'A');
+    }
+
+    #[test]
+    fn speed_out_of_range_is_refused_rather_than_silently_made_full_speed() {
+        assert_eq!(encode_gantry_speed_percent(SPEED_PERCENT_MIN).unwrap(), b"101f");
+        assert_eq!(encode_gantry_speed_percent(SPEED_PERCENT_MAX).unwrap(), b"10100f");
+        // The vendor turns each of these into 100. We refuse instead.
+        assert!(encode_gantry_speed_percent(0).is_none());
+        assert!(encode_gantry_speed_percent(-5).is_none());
+        assert!(encode_gantry_speed_percent(101).is_none());
+    }
+
+    #[test]
+    fn the_head_boards_stop_is_not_known_and_is_not_invented() {
+        assert!(encode_gantry_jog_stop(Axis::Z).is_none());
+        assert!(encode_gantry_jog_stop(Axis::R).is_none());
+    }
+
+    #[test]
+    fn direction_is_the_sign_of_the_integer_not_a_different_letter() {
+        // The vendor's jog-up and jog-down handlers differ by one `neg` opcode across
+        // 3 400 bytes of otherwise identical IL. Same letter, opposite sign.
+        let n = NozzleIndex::new(5).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), 250), b"00250E");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), -250), b"00-250E");
+    }
+
+    #[test]
+    fn the_letter_alphabet_skips_k_and_l() {
+        let letters: Vec<char> = (1..=NOZZLE_COUNT)
+            .map(|i| HeadTarget::Lift(NozzleIndex::new(i).unwrap()).letter())
+            .collect();
+        assert_eq!(letters, vec!['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'M', 'N']);
+        assert!(!letters.contains(&'K'));
+        assert!(!letters.contains(&'L'));
+
+        let lower: Vec<char> = (1..=NOZZLE_COUNT)
+            .map(|i| HeadTarget::Rotation(NozzleIndex::new(i).unwrap()).letter())
+            .collect();
+        assert_eq!(lower, vec!['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'm', 'n']);
+    }
+
+    #[test]
+    fn the_vendor_selector_is_zero_based_and_ours_is_not() {
+        // SelectedIndex 0 picks nozzle 1 and letter A. This is the only place that
+        // conversion happens, so an off-by-one can only be wrong here.
+        let first = NozzleIndex::from_vendor_selected_index(0).unwrap();
+        assert_eq!(first.get(), 1);
+        assert_eq!(HeadTarget::Lift(first).letter(), 'A');
+
+        let last = NozzleIndex::from_vendor_selected_index(NOZZLE_COUNT - 1).unwrap();
+        assert_eq!(last.get(), NOZZLE_COUNT);
+        assert_eq!(HeadTarget::Lift(last).letter(), 'N');
+
+        assert!(NozzleIndex::from_vendor_selected_index(NOZZLE_COUNT).is_none());
+        assert!(NozzleIndex::new(0).is_none());
+        assert!(NozzleIndex::new(NOZZLE_COUNT + 1).is_none());
+    }
+
+    #[test]
+    fn the_inferred_z_letter_is_not_what_the_head_board_reads() {
+        // Kept as a standing reminder: `00100z` was a plausible inference from the X/Y
+        // family and it was wrong. No head letter is `z`.
+        let inferred = encode_jog(Axis::Z, 1.0);
+        assert_eq!(inferred, b"00100z");
+        let real: Vec<Vec<u8>> = (1..=NOZZLE_COUNT)
+            .flat_map(|i| {
+                let n = NozzleIndex::new(i).unwrap();
+                [
+                    encode_head(HeadMode::Code00, HeadTarget::Lift(n), 100),
+                    encode_head(HeadMode::Code00, HeadTarget::Rotation(n), 100),
+                ]
+            })
+            .collect();
+        assert!(!real.contains(&inferred));
     }
 
     // Ground truth: capture `size`, docs/udp-protocol.md §9.5.
@@ -369,6 +1488,7 @@ mod tests {
         assert_eq!(parse_command("x 5"), Some(Command::Jog(Axis::X, 5.0)));
         assert_eq!(parse_command("y -10"), Some(Command::Jog(Axis::Y, -10.0)));
         assert_eq!(parse_command("z 1.5"), Some(Command::Jog(Axis::Z, 1.5)));
+        assert_eq!(parse_command("r 90"), Some(Command::Jog(Axis::R, 90.0)));
         assert_eq!(parse_command("rail 12800"), Some(Command::Rail(12800)));
         assert_eq!(parse_command("  pos "), Some(Command::Pos));
         assert_eq!(parse_command("quit"), Some(Command::Quit));

@@ -13,7 +13,26 @@ described in `legacy-system-report.md §2` **for the host link** — see finding
 
 ---
 
-## 1. Two UDP destination ports: 1000 and 2000
+## 1. Two controllers, one command port each — 1000 and 2000
+
+> **Corrected 2026-09-12 (owner).** This section used to read "two UDP destination
+> ports", which quietly implied *one* controller answering on both. There are **two
+> separate boards on two separate subnets**:
+>
+> | board | address:port | owns |
+> |---|---|---|
+> | gantry | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
+> | head | `192.168.2.116:2000` | Z, R, the vacuum / purge valves, the feeders |
+>
+> The evidence was in this very section and we read past it: each helper below calls
+> `IPAddress.Parse` on **its own** decrypted literal, not on a shared field. Two helpers,
+> two IP parses, two boards. Reading it as one controller with two ports is what made
+> `UdpLink` hold a single address and send every `z` datagram at the gantry board — see
+> `smt_link::udp`, where [`Axis::controller`] now routes by board.
+>
+> Consequence for the remaining capture work: the port-2000 capture named throughout this
+> document must be taken against **`192.168.2.116`**, not `192.168.1.116`. A filter of
+> `host 192.168.1.116` will never show it.
 
 **Established.** The application has two near-identical send helpers on
 `Form1.DSznkj12T` (obfuscated names `GndrwGNhW`, `USOecAvZC`; PDB: `sendxy`,
@@ -21,7 +40,9 @@ described in `legacy-system-report.md §2` **for the host link** — see finding
 
 ```
 this.buf = Encoding.ASCII.GetBytes(arg)          // arg is a string
-ip       = IPAddress.Parse(<decrypted string>)   // controller IP, obfuscated literal
+ip       = IPAddress.Parse(<decrypted string>)   // THIS helper's own controller IP,
+                                                 // obfuscated literal — the two helpers
+                                                 // decrypt DIFFERENT addresses
 ep       = new IPEndPoint(ip, PORT)              // PORT = 1000 or 2000
 udp      = new UdpClient()                        // fresh socket, ephemeral source port
 udp.Send(this.buf, this.buf.Length, ep)           // ONE datagram, whole buffer
@@ -115,7 +136,7 @@ is designed to read it directly (see §7).
 | 6.1 | exact command **prefix letters** per axis/action | ASCII pane: jog X, read the literal string; repeat per axis. Strings are encrypted in the binary, plaintext on the wire. |
 | 6.2 | `steps_per_mm` for X, Y, Z (and steps/deg for R) | §7 — the 10/20/100 ratio |
 | 6.3 | sign convention | the `−10 mm` jog: does the integer go negative, or a direction flag flip? |
-| 6.4 | which port is X/Y vs Z/R | jog one axis at a time; see whether the datagram lands on 1000 or 2000 |
+| 6.4 | ~~which port is X/Y vs Z/R~~ | **Closed 2026-09-12**: X/Y on `192.168.1.116:1000`, Z/R on `192.168.2.116:2000` — two boards, owner-confirmed |
 | 6.5 | does a command carry a **checksum / terminator** (`\r`, trailing digit) | look at the tail bytes of each datagram |
 | 6.6 | PC **listen port** + status cadence | the `00_idle` capture: controller→PC datagrams, their dst port and rate |
 | 6.7 | is each field separate, or one packed string (e.g. `"X10Y20"`) | inspect a combined move (pick-place cycle) |
@@ -373,6 +394,12 @@ Anchored by captures `20-36x158y` and `00100y`:
 | `0x2398` | `"x"` | X letter |
 | `0x26e4` | `"y"` | Y letter |
 
+⚠ **These four ids are specific to the build they were read from, and do not transfer.**
+The copy recovered on 2026-09-12 holds all four *values*, at different offsets, with
+inconsistent deltas — see §10.4. An id is evidence about one binary; the *text* it pins is
+evidence about the wire, because it was correlated with a capture. Only the second kind
+survives a rebuild.
+
 - **All motion commands share one shape:** `<code><signed int><letter(s)>`, ASCII,
   built by `String.Concat`. This matches every captured command (jog, rail, combined).
 - **Combined move** appears cleanly (4 callers): `"20" N "x" N "y"` — one datagram
@@ -389,9 +416,1050 @@ Every code/letter **not** present in a capture — the Z letter, the R/angle let
 `:2000` command codes, the vacuum/blow/home codes — is a ConfuserEx-encrypted literal.
 The decryptor is a 329-case control-flow-flattened routine over an AES/deflate resource
 (§ the earlier decryptor analysis); it cannot be run here (no .NET runtime) and is not
-crackable by static inspection. So the exact `:2000` letters are recoverable only by:
-1. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
-2. the **vendor's protocol document**.
+crackable by static inspection. **Both halves of that sentence were wrong, in different
+ways — see §10.4.** So the exact `:2000` letters are recoverable by:
+1. **Running the decryptor** — see §10.3. "Cannot be run here" was true of *this analysis
+   environment*, not of the problem.
+2. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
+3. the **vendor's protocol document**.
+
+### 10.3 Running the decryptor is now possible (2026-09-12)
+
+The wall above was stated as "cannot be run here (no .NET runtime)". That was a fact about
+the machine this analysis ran on, and it stopped being the binding constraint the moment
+the machine's own host became a Linux box: `mono-complete` installs from Ubuntu's
+repositories, and a ConfuserEx string decryptor is an ordinary managed method. Given the
+assembly, the routine can be **executed** against each string id — `de4dot`, or a short
+harness that reflects the method out and calls it — and every `:2000` letter and code
+falls out at once, offline, with the machine untouched.
+
+⚠ The catch was custody, not capability: the vendor host was wiped on 2026-09-12, so this
+route needed a surviving copy of the assembly. **One was found the same day** — a
+`DSznkj12T.exe` on the owner's laptop (2 600 960 bytes, md5 `06f8bc8f5616bac5e73fb4cee38bc768`).
+It is a *different build* of the same application (§10.4), which changes what it can and
+cannot settle. The assembly itself never enters this repository: vendor code, same rule as
+`Template.hex`. Neither does the raw 3 766-string dump — §10.5 carries the protocol-relevant
+subset, which is what this project needs and no more.
+
+The lesson worth keeping: "cannot be run **here**" is a statement about a room, and it
+should never have been filed next to "not crackable by static inspection", which is a
+statement about the problem. They are different kinds of wall and only one of them moved.
 
 Static analysis has now given everything it can: the grammar's *shape* is fully known
 and the *text* is known exactly for the captured `:1000` commands (X/Y/rail/combined).
+
+### 10.4 The decryptor, run at last (2026-09-12)
+
+It ran. 87 272 bytes of plaintext, **3 766 strings**, each attributed to the methods that
+load it. Three separate obstacles had to come off, and the first is why every earlier
+attempt returned the same empty exception:
+
+1. **A caller check, not a broken setup.** `lZnTEfWRBI` guards itself with
+   `if (thisAssembly != new StackFrame(1).GetMethod().DeclaringType.Assembly) throw new Exception();`.
+   Called through `MethodInfo.Invoke`, frame 1 belongs to mscorlib's reflection layer and
+   never to the protected assembly, so it throws for *every* input. The message-less
+   `System.Exception` was that bare `throw`. It was never evidence about initialisation:
+   running `<Module>..cctor` and the declaring type's `.cctor` were reasonable steps that
+   could not have helped, because nothing was uninitialised. The guard sits behind
+   `if (PEhTCDAMsn < 75)`, an ordinary static `int32`; setting **that one field** to 1000
+   by reflection retires the check. Setting every static int does not — it corrupts the
+   decryptor's own state.
+2. **The call-site idiom is three instructions, not two.** Real sites are
+   `ldc.i4 A; ldc.i4 B; xor; call`, so the `call` lands at **+11**, not +5. A scanner built
+   on `ldc.i4 <id>; call` finds exactly zero of the 6 235 sites. With the right pattern:
+   **3 068 sites over 2 037 distinct ids.**
+3. **The id is a byte offset, so no id list is needed.**
+   `len = BitConverter.ToInt32(blob, id); s = Encoding.Unicode.GetString(blob, id + 4, len)`.
+   The table is contiguous, so walking it from offset 0 yields all 3 766 entries without
+   knowing a single id in advance.
+
+**The finding that matters: this copy is a different build.** All four ids pinned in §10.1
+resolve to their correct values, but at different offsets, and the deltas are not constant
+(`0xF4`, `0x1C2`, `0x1C2`, `0x118`), so it is not a rebase:
+
+| pinned id | value | offset in this build |
+|---|---|---|
+| `0x2398` | `"x"` | `0x00248c` |
+| `0x26dc` | `"20"` | `0x00289e` |
+| `0x26e4` | `"y"` | `0x0028a6` |
+| `0x291a` | `"00"` | `0x002a32` |
+
+The obfuscated method names this document recorded — `GndrwGNhW`, `USOecAvZC` — are absent
+from it. That is the same fact, not a second one: those names are *ConfuserEx output*, not
+the vendor's identifiers, and re-obfuscating the same source renames everything and relays
+out the constant blob. Same application, rebuilt.
+
+- The **shape** claims of §10.1 survive: they describe the vendor's source, which both
+  builds share.
+- The **id table** does not transfer, and neither does any method name. Anything in this
+  build must be located **structurally**, by what it does.
+- The four-id oracle is gone as a check on this file. What replaces it is the content: the
+  table contains `192.168.1.116`, `192.168.2.116` and `192.168.1.106` — the two controllers
+  and the required host address, matching §1 from an artefact that knew nothing of our
+  analysis. That is a stronger confirmation of the two-board architecture than the ids were.
+
+Two notes for anyone repeating this. de4dot reports this protector as **"Unknown
+Obfuscator"**, so its `-cleaned.exe` and `-crx.exe` outputs leave the strings untouched —
+work on the original file. And none of it requires the machine, the network, or any vendor
+DLL; the one thing that does break is reflection over `Form1`, whose signatures reference
+`halcondotnet`, so method *bodies* there are unreadable while their *names* are not.
+
+### 10.5 Vocabulary recovered from the blob (2026-09-12) — UNVERIFIED
+
+⚠ Everything in this section is what the vendor **wrote**, not what the board **does**. It
+is attribution by co-occurrence — these literals are loaded by the same method — not a
+reading of concatenation order, which still needs the IL. Nothing here may be sent to a
+board until a capture confirms it. `smt_link::udp::MachineLink::jog` keeps refusing Z and R.
+
+**The head link is called `za` by the vendor itself.** The literal
+`za网络故障，请检查！` ("za network fault, please check") is loaded by `KT7SmF4WP`, the same
+method that carries `设备正在复位，请稍后！` ("device is resetting"). So `sendza` in §10 was
+not our descriptive invention — `za` is the vendor's own name for the second board, and it
+most plausibly reads **Z + a(ngle)**, which would make the rotation letter `a`, not `r`.
+
+**Complete datagrams present verbatim.** These are the strongest evidence in the dump,
+because they are whole strings rather than fragments to be concatenated:
+
+| family | instances | reading |
+|---|---|---|
+| `00<n>k` / `00<n>q` | n = 1…24, both letters, complete | one bank of 24 outputs, `k` and `q` opposed |
+| `10<n>k` / `10<n>q` | 13…24, 181…190, 200 | a second bank, same opposition |
+| `10<n>r` | 1, 2, 4, 6, 22, 23, 24, 31, 32, 33, 41, 42, 43, 123, 321, 666 | `r` distinct from `k`/`q` — a query, not a set |
+| `10<n>D`, `10<n>w`, `10<n>n`, `101g` | 1…4 | three more letter families, few instances |
+
+⚠ **This paragraph originally said "`k` = assert and `q` = release … not a guess". It had
+the two backwards, and it *was* a guess.** Co-occurrence in one method shows a label and a
+payload sit near each other, never which pairs with which. §10.7 pairs them properly: the
+"open" labels go with **`q`**, the "close" labels with **`k`**. Recorded rather than quietly
+fixed, because the error is instructive — an inversion on a vacuum valve drops the part, or
+takes the nozzle down with suction already on. The `00<1…24>` bank being exactly twice
+twelve is suggestive but still not established.
+
+**Twelve Z axes, not one.** `z1`…`z12` appear as literals, and twelve distinct operator
+messages `Z1不在原点！` … `Z12不在原点！` ("Z*n* is not at origin") are spread across four
+different handlers, each checking its own subset. ⚠ This contradicts the four-axis X/Y/Z/R
+model that `docs/legacy-system-report.md` states and that `smt-contract` encodes. Twelve
+independently homed Z axes matches `HeadBank`'s twelve head positions far better than a
+single shared Z does. **Do not change the contract on this evidence alone** — it is a
+decompiled string table, and the report is a separate source that disagrees. It is a
+question for the owner and the vendor, added to `docs/VENDOR-REQUEST.md`.
+
+**Letter case splits the two boards, tentatively.** Upper-case `A B D E F G H I J M N` are
+loaded only by `KT7SmF4WP` and `IWq4jVJHa` — the two methods that also carry the `za` fault
+and the reset messages. Lower-case `a b c e f h i j m n` are loaded, alongside `00`, by four
+manual-jog handlers that carry `设备正在自动贴装，请先停止再执行此操作` ("machine is
+placing, stop first"). If that split holds, upper-case is the head board and lower-case the
+gantry. It is a hypothesis with a clean test: one capture on `:2000` decides it.
+
+**Peripheral vocabulary**, useful for naming things correctly elsewhere in this project:
+`真空泵关闭` (vacuum pump off), `吸嘴有料，请先抛料` (nozzle still holds a part — discard
+first), `封装库没有对应的吸嘴!` / `未找到对应吸嘴` (no matching nozzle in the package
+library), `气动飞达` / `电动飞达` (pneumatic / electric feeder), `fd打开` `fd修改` `fd校正`
+`fd连打` (feeder open / edit / calibrate / repeat-fire), `Z数据超限，请检查！` (Z value out
+of range), `限位报警，请先复位解除报警` (limit alarm — reset to clear).
+
+**What was still not known at the time of writing**: which letter is Z, which is the
+rotation, and which datagram goes to which port. Co-occurrence could not answer that. The
+concatenation order in the IL could, and did, the same day — **§10.6 supersedes this
+paragraph**. The hypotheses above were tested there rather than left standing: the
+upper/lower-case split held, and `k`/`q` and the `00<1…24>` bank are still untested.
+
+⚠ When a capture is taken it is taken with the nozzle parked, nothing underneath, and a
+hand on the E-stop — which is single-channel, has no external device monitoring and no
+guard interlock, and **needs a person**: nothing stops this machine automatically except
+software that may itself have failed.
+
+### 10.6 The head grammar, read out of the IL (2026-09-12)
+
+§10.5 said the remaining questions needed "the concatenation order in the IL, or a
+capture". It was the IL, and it is **better evidence than a capture**: a capture is a
+sample of what somebody happened to press, the IL is every branch the vendor ever wrote.
+
+Method: disassemble, then fold the constant-loading idiom at each decryptor call site back
+into its literal. The idiom is not only `ldc.i4 A; ldc.i4 B; xor` — it also uses `shl`,
+`not`, `add` and `sub`, so folding it needs a small stack evaluator rather than a pattern
+match. With that, 32 of 32 sites in the first handler folded, none failed.
+
+**Every head datagram has one shape:**
+
+```text
+String.Concat("00", <int32>.ToString(), "<letter>")  ->  HrShw6BXJ(payload)
+```
+
+The letter is a **suffix**. ⚠ `"00"` is described here as a fixed header; it is a **field**
+— §10.7 corrects this line. The §10.1 *shape* is confirmed from a second direction; the
+constancy of its first field is not.
+
+**The sender resolves the port question outright**, with no capture needed:
+
+| method | address | port | used by |
+|---|---|---|---|
+| `HrShw6BXJ` | `IPAddress.Parse("192.168.2.116")` | `0x7d0` = **2000** | every lift and rotation handler |
+| `T1hrhOJVB` | `IPAddress.Parse("192.168.1.116")` | `0x3e8` = **1000** | X/Y |
+
+Both are `Encoding.ASCII.GetBytes` → `new UdpClient().Send(...)`. All nozzle traffic is on
+`192.168.2.116:2000`.
+
+**Which letter is which**, from four handlers with identical twelve-way structure:
+
+| handler | letters | value it scales | axis |
+|---|---|---|---|
+| `KT7SmF4WP` | `A B C D E F G H I J M N` | `textBox45 × V3LshEnSL2`, also sets `textBoxZ.Text` | lift, **+** |
+| `IWq4jVJHa` | same | `−textBox45 × V3LshEnSL2` | lift, **−** |
+| `cJdAkZFuB` | `a b c d e f g h i j m n` | `90 × GuHs3EeUj1` | rotation, fixed 90° |
+| `aEOK76KFhp` | same | `textBox41 × GuHs3EeUj1` | rotation, arbitrary |
+
+So **upper-case is the lift and lower-case is the rotation**, twelve of each, and the
+alphabet **skips `K`/`L`** (…`I`, `J`, `M`, `N`). The letter names the *nozzle*, not the
+axis — the axis is the case.
+
+**Direction is not in the letter — it is the sign of the integer.** The only difference
+between the jog-up and jog-down handlers, across 3 400 bytes of otherwise identical IL, is
+one opcode:
+
+```text
+KT7SmF4WP  IL_0142: ldloc.0            IWq4jVJHa  IL_018b: ldloc.0
+                                                  IL_018c: neg          <--
+           IL_0144: ldfld V3LshEnSL2              IL_018e: ldfld V3LshEnSL2
+           IL_0149: mul                           IL_0193: mul
+```
+
+**Nozzle selection** is a twelve-target `switch` on the combo box's `SelectedIndex`, whose
+case order matches the letter order exactly: case 0 → `A`/`a`, case 11 → `N`/`n`. It is
+**0-based**, which is the one off-by-one worth naming out loud, since the operator-facing
+labels are `Z1`…`Z12`.
+
+**Twelve Z axes, now from a second and independent source.** §10.5 inferred this from
+string co-occurrence and refused to act on it. The IL shows twelve separately addressed
+lifts and twelve separately addressed rotations, in the vendor's own dispatch. That is no
+longer a decompiled-strings inference. ⚠ It still does not go into `smt-contract`, because
+`docs/legacy-system-report.md` says four axes and a disagreement between two sources is
+settled by the vendor, not by whichever source is newer. Priority 3b in
+`docs/VENDOR-REQUEST.md` stands.
+
+**What the IL cannot give, and why Z and R are still refused:**
+
+- `V3LshEnSL2` (steps per millimetre) and `GuHs3EeUj1` (steps per degree) are filled from
+  the vendor's **runtime configuration**. The values are not in the binary. The integer on
+  the wire is motor steps, so without those two numbers a lift command is a distance
+  nobody knows — and a guessed lift scale is the nozzle driven into the board, not a wrong
+  number. `docs/VENDOR-REQUEST.md` Priority 2 asks for exactly these.
+- Whether the `K`/`L` gap means the twelve nozzles sit in two rows of six is not in the IL
+  either. Same vendor question.
+
+`smt_link::udp` is updated to match: `encode_head(mode, target, steps)` produces the real
+datagram and `MachineLink::head_steps` sends it, both saying **steps** in their names;
+`MachineLink::jog` still refuses `Axis::Z` and `Axis::R`, now with the correct reason —
+there is no single Z or R axis to jog, and the scale is unknown. The old inferred `00100z`
+is kept in one test as a standing reminder that it was plausible and wrong.
+
+**One behaviour of the vendor's sender worth keeping in mind**, and worth *not* copying:
+it ends in `catch (Object) { }`. A datagram that never leaves the host looks exactly like
+one that arrived — the UI shows nothing either way. That is its own argument for why
+chasing this particular answer on the machine would have been poor value, and it is why
+`MachineLink::send_raw` reports short writes and socket errors instead.
+
+
+### 10.7 Corrections and completions from the full IL sweep (2026-09-12)
+
+A second pass over all twelve handlers and both senders — 1 943 send sites — corrected two
+things written above and closed a question this document had sent to the vendor.
+
+#### The command code is a FIELD, not a fixed header
+
+The correction that matters most, because it changes what *identifies* a command:
+
+```text
+<code><signed int><letter>          identity = (port, code, letter)
+```
+
+| letter | board | codes seen |
+|---|---|---|
+| `x`, `y` | `:1000` | `00` |
+| `A`–`J`, `M`, `N` (lifts) | `:2000` | `00`, and `10` for `A` |
+| `a`–`j`, `m`, `n` (rotations) | `:2000` | `00` and `10` |
+| `F` | `:1000` | `30`, `31`, … `41` — twelve of them |
+
+Two consequences. **The same letter means different things** under a different code or on
+the other board: lower-case `n` under `00` on the head board is nozzle 12's rotation, while
+`10` + `1` + `n` on the *gantry* board stops the X jog. Anything that routes or refuses on
+the letter alone gets this wrong.
+
+⚠ This paragraph first continued: "`F` on `:1000` under codes 30…41 is a separate namespace
+that is **also twelve wide** — the twelve nozzles again, from a third angle." That second
+clause is **withdrawn** (§10.8). It is a separate namespace; the twelve had nothing to do
+with nozzle addressing. Having just written that the letter alone is a trap, this document
+walked into it one sentence later by letting a count of twelve stand in for a meaning.
+
+`smt_link::udp` now carries `HeadMode` so the code cannot be assumed, and
+`encode_head(mode, target, steps)` takes it explicitly. Which of `00` and `10` is relative
+and which absolute is **not** established, so neither is named for a meaning it has not been
+shown to have.
+
+#### `q` is ON and `k` is OFF — §10.5 had it backwards
+
+Paired directly against the operator labels, three independent times:
+
+| on | off | what |
+|---|---|---|
+| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump |
+| `打开下相机LED` + `10190q` | `关闭下相机LED` + `10190k` | lower camera LED (`:1000`) |
+| `打开上相机LED` + `1025q` | `关闭上相机LED` + `1025k` | upper camera LED (`:2000`) |
+
+`打开` is "open/on", `关闭` is "close/off". Full payload vocabulary: 137 distinct forms on
+`:1000`, 222 on `:2000`.
+
+#### Twelve Z axes: answered in the binary, not by the vendor
+
+Every one of the four X/Y jog handlers checks twelve named guards before moving —
+`Z1不在原点！` … `Z12不在原点！` ("Z*n* is not at origin"), at `0x003cb2` through `0x003d7c`.
+That is the vendor's own software refusing to move the gantry unless **twelve separate Z
+axes** are each at their origin.
+
+Three independent readings of their binary now agree: string co-occurrence (§10.5), the
+twelve-way lift dispatch (§10.6), and these twelve homing guards. `docs/legacy-system-report.md`'s
+"4 axes (X/Y/Z/R)" is a reverse-engineering simplification, not a fact about this machine.
+
+⚠ `smt-contract`, `smt-planner`, `smt-protocol` and both firmware crates all encode the
+four-axis model. That is now known to be the wrong shape, and changing it is a cross-crate
+design change, not a rename — so it is **recorded here and not acted on**. It is the next
+architectural decision this project owes itself.
+
+#### The gantry side, for completeness
+
+| handler | letter | `neg` | axis |
+|---|---|---|---|
+| `lHl2hllOJe` | `x` | — | X+ |
+| `Sgx23Ulbbb` | `x` | `IL_03f3` | X− |
+| `Dgu2lrb1tE` | `y` | — | Y+ |
+| `c0S2Qmo2GK` | `y` | `IL_03f7` | Y− |
+
+The same one-opcode symmetry as the lifts. Two differences from the head side: the jog
+distance comes from a `DomainUpDown` (`AaCv5svLvi`), not `textBox45`; and the scale is a
+separate field per axis — ⚠ this paragraph originally named `QsDsumaT9L` for all four
+handlers, which was an over-generalisation from the two X ones. **X± use `QsDsumaT9L`, Y±
+use `C98sruTIGY`** (§10.14), alongside `V3LshEnSL2` (pulses/mm, lifts) and `GuHs3EeUj1`
+(pulses/degree, rotations) on the head board. Four scale fields, not three.
+
+**`QsDsumaT9L`'s runtime value is one we already have**: the X-jog capture pins it at 100
+units per mm, which is `UNITS_PER_MM`. That is a clean cross-check between two kinds of
+evidence — and it is also why the other two scale factors must not simply be assumed to be
+100. Nothing says the three axes share a scale.
+
+Two jog-**stop** commands, from the jog buttons' mouse-release handlers:
+
+| handler | payload | reading |
+|---|---|---|
+| `HnHVZ7uw9` | `101n` | stop the X jog |
+| `LVxy02ldg` | `102n` | stop the Y jog |
+
+⚠ No equivalent is known for the head board. A stop that is not known is not a stop that can
+be issued, so `encode_gantry_jog_stop` returns `None` for Z and R rather than inventing one.
+What actually stops both boards remains the E-stop — single-channel, no external device
+monitoring, no guard interlock, and it **needs a person's hand**.
+
+`T1hrhOJVB` is byte-for-byte `HrShw6BXJ` with `192.168.1.116` and `0x3e8` = 1000: the two
+senders differ only in address and port, which is exactly what §1 deduced from two
+`IPAddress.Parse` calls. The dispatcher also uses a composite format string `20{0}x{1}y` six
+times, confirming `encode_move_xy` from a second direction.
+
+#### Two stated limits on the above
+
+Kept because they bound what may be relied on:
+
+1. The code table comes from a **ten-line window before each `Concat`**, not full dataflow
+   analysis. It is definitive for the eight jog handlers, which were read line by line; for
+   the remaining sites it is a sample.
+2. ~~The row `f` → `:1000` under code `10` (76 sites) is unresolved.~~ **Resolved — §10.8.**
+   The suspicion was right: it is not a rotation letter at all.
+
+
+### 10.8 `f` on the gantry board is a speed percentage (2026-09-12)
+
+The one row §10.7 left open, run to ground — and it takes a claim of §10.7's with it.
+
+```text
+"10" + XQUsWwweD1[i] + "f"      ->  192.168.1.116:1000
+```
+
+`XQUsWwweD1` is a `new int[12]` (`ldc.i4.s 12; newarr Int32`). What settles the meaning is
+not the array but the **clamp**, which appears at 120 sites, one shape at every one of them:
+
+```text
+if (v > 100 || v <= 0) v = 100;
+```
+
+A range of 1…100 defaulting to 100. No coordinate axis is clamped like that; a percentage
+is. And the control it reads from is named, unambiguously, in `InitializeComponent`:
+
+| control | label |
+|---|---|
+| `label58` | `速度` — "speed" |
+| `v4ZhrhpiBo` | `textBox速度调节` — "speed adjustment" |
+
+All 23 UI handlers parse that box and write **slot 0**. Only the automatic-cycle dispatcher
+`TanlDPq44` touches slots 1–11.
+
+**So the same letter carries two unrelated meanings, keyed by port:**
+
+| letter | `:1000` | `:2000` |
+|---|---|---|
+| `f` | speed percentage — `10<1…100>f` | nozzle 6's rotation — `00<steps>f` |
+
+The assumption that there is one letter namespace is dead. `MachineLink` must key on the
+port, or it will read a speed setting as a nozzle rotation.
+
+#### The withdrawn inference, and why it is worth keeping visible
+
+§10.7 saw twelve slots and reached for the twelve nozzles. **The index never enters the
+datagram.** Slots 1 and 2 emit byte-identical payload shapes:
+
+```text
+IL_1fca:  ldc.i4.1     ; XQUsWwweD1[1]  ->  "10" + v + "f"
+IL_216f:  ldc.i4.2     ; XQUsWwweD1[2]  ->  "10" + v + "f"
+```
+
+The array is per-nozzle *host-side memory*, not protocol addressing. The count of twelve was
+read correctly and its meaning was bolted onto the wrong thing — one sentence after this
+document warned that a letter alone proves nothing. A number alone proves nothing either;
+twelve of something is not evidence that it is the twelve nozzles.
+
+⚠ That does **not** weaken §10.7's twelve-Z finding, which rests on twelve named homing
+guards (`Z1不在原点！`…`Z12不在原点！`) and a twelve-way lift dispatch — meanings, not
+counts. The same correction applies to `F` under codes 30…41: a third namespace, not nozzle
+6's lift.
+
+One thing the array does establish, weakly: the vendor's host keeps a **per-nozzle speed**,
+twelve of them. That is a fact about their model, not about the wire.
+
+`smt_link::udp` gains `encode_gantry_speed_percent`, which returns `None` outside 1…100
+rather than copying the vendor's silent default to 100 — asking for speed 0 and being given
+full speed is exactly the kind of surprise this project exists to remove.
+
+
+### 10.9 `F` under codes 30–41 is the flight camera's trigger table (2026-09-12)
+
+The last open row, and the one that changes how this protocol has to be modelled.
+
+It is neither a lift nor a rotation. It is the set of positions at which the **flight
+camera** fires as the head passes, one per nozzle — and **the nozzle number is in the
+command code**, not in the letter.
+
+The whole button sequence, from `SUv2CGN9bN` (the handler behind `PlR4i4mDOo`, which loads
+the label `发送飞行速度`, "send flight speed"):
+
+```text
+MyCamera.SetFloatValue("ExposureTime", …)
+MyCamera.SetEnumValue("TriggerSource", …)
+"44" + <field> + "Q"                          -> :1000
+Thread.Sleep(38)
+"45" + <textBox飞行速度> + "Q"                 -> :1000
+"30" + V_2 + "F"  …  "41" + V_13 + "F"        -> :1000
+```
+
+The twelve values are computed from one reference, as offsets from a base:
+
+```text
+V_2  = |(GBIPltbpcs + 提前触发拍照距离) × QsDsumaT9L|        base, nozzle 1
+V_3  = V_2 + |(XbPeRTheKo − vR1enGqLVa) × QsDsumaT9L|       nozzle 2
+…
+V_13 = V_2 + |(khCeH73PyY − vR1enGqLVa) × QsDsumaT9L|       nozzle 12
+```
+
+Three things make the reading certain rather than plausible:
+
+1. The scale is **`QsDsumaT9L`** — the *X/Y* scale, the one the gantry jog handlers use and
+   the one our capture pins at 100 units/mm. So the unit is gantry steps: not a lift, not
+   an angle.
+2. The base comes from a box labelled `提前触发拍照距离` — "distance to trigger the photo
+   in advance". That belongs to a camera, and to nothing else.
+3. Eleven of the twelve are `|(field_i − vR1enGqLVa) × scale| + base` — offsets of each
+   nozzle from one common reference, which is what a per-nozzle trigger table is.
+
+#### A nozzle is addressed three different ways
+
+This is the finding that matters for the code, more than the camera itself:
+
+| command | port | where the nozzle number lives |
+|---|---|---|
+| `00<steps><A…N>` | 2000 | in the **letter** |
+| `00<steps><a…n>` | 2000 | in the **letter** |
+| `<30…41><pos>F` | 1000 | in the **code** |
+| `10<pct>f` | 1000 | **nowhere** — it is global |
+
+The first three are all twelve wide and put the index in a different field each time. Any
+model that treats "the letter" as the nozzle cannot express `31F` at all. `smt_link::udp`
+therefore carries `encode_flight_trigger_position(nozzle, units)` as its own constructor,
+with `FLIGHT_TRIGGER_BASE_CODE = 30`, rather than bending `HeadTarget` to fit.
+
+#### `Q` is another code family, and it needs a gap
+
+`44<int>Q` and `45<speed>Q` are both flight-camera parameters on `:1000`. Between them the
+vendor puts a literal `Thread.Sleep(38)`.
+
+⚠ Recorded as `VENDOR_Q_DATAGRAM_GAP`, as an observation **about the vendor**, not a
+measured property of the board. It is **not** a general rate limit — §10.10 shows the same
+handler firing the twelve `F` positions back to back with no sleep at all, so the board
+takes a burst. Whatever the 38 ms is for, it is specific to these two. Worth reproducing
+where the sequence is reproduced: the vendor's own sender swallows every socket error
+(§10.6), so their software would never have told them if it mattered.
+
+#### The same limit as everywhere else
+
+`vR1enGqLVa` and the eleven nozzle-offset fields are filled from vendor runtime
+configuration, so **the formula survives the binary and those numbers do not** — the same
+wall as `V3LshEnSL2` and `GuHs3EeUj1`.
+
+⚠ This paragraph originally put `GBIPltbpcs` in that list. It does not belong there: it is
+a constant `30`, assigned in the form's constructor and never written again (§10.10). The
+distinction is worth getting right, because it changes what is actually out of reach.
+
+
+### 10.10 `Q` under codes 44 and 45 — and the lead that may close the last blocker
+
+`Q` appears at only four sites in the whole binary. Two are the flight-camera button of
+§10.9; the other two are on the *other* board.
+
+#### `446Q` is a fixed datagram, not a parameter
+
+```text
+"44" + g1yPQACoJ8.ToString() + "Q"   ->  T1hrhOJVB  ->  :1000
+```
+
+`g1yPQACoJ8` appears three times in the binary: the field declaration, one write, one read.
+The write is `ldc.i4.6; stfld` in the form's constructor. No setter, no control, no config
+read. The command is therefore always the same nine bytes:
+
+```text
+446Q
+```
+
+What the `6` *means* is still unidentified, so `FlightCameraParam::Code44` stays named for
+its code. A constant whose value is known and whose meaning is not is still a constant.
+
+#### `45<text>Q` is sent without any validation
+
+```text
+"45" + textBox飞行速度.Text + "Q"    ->  :1000        default 1000  ->  451000Q
+```
+
+No `Parse`, no `TryParse`, no clamp — the box's **raw text** goes onto the wire. That is in
+flat contradiction with `10<pct>f`, which the same program clamps to 1…100 at 120 separate
+sites. Ours takes an `i64`, deliberately stricter than the original.
+
+The same pattern holds for the fourth `Q` site, which is a different command on the other
+board: `TanlDPq44` and `JGi2w5ciaQ` send `"10" + kMluui6Jrs.Text + "Q"` to **`:2000`**,
+again raw, default `20`. Its meaning is settled in §10.11 — it is the **purge / blow
+time**. **Third independent instance of the rule** that the letter is not the key: `f`, `F`
+and now `Q` each mean unrelated things depending on port and code.
+
+#### Correction: `GBIPltbpcs` is not runtime configuration
+
+§10.9 listed it among the fields "filled from vendor runtime configuration". It is not —
+it is `ldc.i4.30; stfld` in the constructor, right beside `g1yPQACoJ8 = 6`. The `30F` base
+is `GBIPltbpcs (= 30) + textBox提前触发拍照距离`, and that box's default (`9`) is in
+`InitializeComponent` too.
+
+#### The lead worth following next
+
+That correction generalises, and it may matter more than anything else in §10.
+
+`InitializeComponent` carries the **default text of every control**. "Filled from runtime
+configuration" describes where a value may *change*; it is not proof that its default is
+unknown. Several numbers this document has filed as unrecoverable were only ever
+unrecovered:
+
+| wanted | filed as | worth re-checking |
+|---|---|---|
+| `V3LshEnSL2` — steps/mm, lifts | runtime config | is it backed by a control with a default? |
+| `GuHs3EeUj1` — steps/degree | runtime config | same |
+| `vR1enGqLVa`, eleven nozzle offsets | runtime config | same |
+
+If any of those is a text box, its default is already in the binary. That would close the
+step-scaling blocker — the last thing between this software and commanding a nozzle —
+without the vendor and without touching the machine.
+
+⚠ A default is a **starting point, not this machine's calibration**. It would enter as
+`ParameterSource::Nameplate` with `ValidationState::Unvalidated`, exactly like every other
+vendor figure, and it must be confirmed by measurement before any lift moves. A default
+that happens to be wrong for this machine, trusted as a scale, is still the nozzle driven
+into the board. What it buys is knowing what number to expect before you measure — which is
+faster and much safer than measuring blind.
+
+
+### 10.11 The purge valve, and the vendor's own names for the two boards (2026-09-12)
+
+Two results, and the second explains a pattern this document has been describing without
+being able to say *why*.
+
+#### `10<t>Q` on the head board is the purge / blow time
+
+The control names survived the obfuscator intact:
+
+| control | label | default |
+|---|---|---|
+| `kMluui6Jrs` | `textBox吹气` — blow box | `20` |
+| `FqBuF0dWFt` | `checkBox吹气` — blow checkbox | — |
+| group box | `使用吹气功能` — "use the blow function" | — |
+| label | `设置吹气时间` — "set the blow time" | — |
+
+`JGi2w5ciaQ` is 51 lines and unambiguous:
+
+```text
+if (!q5LEe4aPud) return;
+if (!x2k7KxgQeQ) { MessageBox("上主板网络故障，请检查！"); return; }
+
+if (checkBox吹气.Checked) {
+    send("1022r");                        enable
+    Thread.Sleep(58);
+    send("10" + textBox吹气.Text + "Q");   time
+}
+if (!checkBox吹气.Checked) {
+    send("1032r");                        disable
+}
+```
+
+With the defaults: `1022r` → pause → `1020Q`. ⚠ The **unit** of the time is not
+established — "set the blow time" and a default of 20 make milliseconds the obvious
+reading, and it is only a reading.
+
+This is the wire side of the purge valve that `smt-contract/src/pneumatic.rs` already
+models. The contract's interlocks decide when a purge is legal; these bytes are only how it
+is said. ⚠ And the machine's standing residuals are unchanged by knowing them: the E-stop is
+single-channel, has no external device monitoring and no guard interlock, and **needs a
+person** — a valve command that reaches the board is not a valve command anything can undo
+automatically.
+
+Raw `get_Text()` goes onto the wire here too, with no `Parse` and no clamp. ⚠ This
+paragraph first called it a "fourth case" by counting `45<v>Q`, `10<t>Q` **and** "the two
+blow sites" — but the two blow sites *are* the `10<t>Q` sites. The correct count is
+**three sites across two commands**: `45<v>Q` once, and `10<t>Q` twice (`TanlDPq44`,
+`JGi2w5ciaQ`). Against `10<pct>f`'s 120 clamp sites, the point stands either way: the
+validation discipline in this program is not uniform, which is worth knowing before
+trusting any of its inputs. The point standing is not a reason to leave the number wrong.
+
+Two different vendor pauses now exist — 38 ms between the two `Q` of the camera sequence,
+58 ms between blow-enable and blow-time — in different sequences. Two lengths in two places
+is not a rate limit. Each looks like it waits for something specific, and what, is not known.
+
+#### The two boards have names, and the names explain everything
+
+The vendor's fault strings separate the controllers, and the flags are unambiguous:
+
+| flag | messages | board | endpoint |
+|---|---|---|---|
+| `x2k7KxgQeQ` | `上主板网络故障`, `za网络故障` | **上主板** — upper main board | `192.168.2.116:2000` |
+| `XLq7g44Fyy` | `下主板网络故障`, `设备已断开` (78 sites) | **下主板** — lower main board | `192.168.1.116:1000` |
+
+And `za网络故障!!!` / `xy网络故障!!!` name the two buses:
+
+- **`za`** — Z and angle → upper board, `:2000`
+- **`xy`** — X and Y → lower board, `:1000`
+
+That is the answer to a question this document kept restating as an observation: why
+`A`…`N` and `a`…`n` always go to 2000 and `x`/`y` always to 1000. **The naming was never
+arbitrary** — the letters *are* the bus names, and `sendza` in §10 was the vendor's word for
+their own bus, not a description we invented. `ControllerId::vendor_name` and
+`ControllerId::bus_name` now carry both, because an operator reading the machine's manual or
+talking to the factory meets `上主板`, not "head board", and a translation table that lives
+only in someone's head is one that gets lost.
+
+#### Vocabulary, by board
+
+| `:2000` — 上主板 / `za` | `:1000` — 下主板 / `xy` |
+|---|---|
+| `00<steps><A…N>` — lift, nozzle in letter | `00<steps>x\|y` — X/Y jog |
+| `00<steps><a…n>` — rotation, nozzle in letter | `20<x>x<y>y` — coordinated move |
+| `10<t>Q` — purge time | `10<1…100>f` — speed percentage |
+| `1022r` / `1032r` — purge on / off | `<30…41><pos>F` — camera trigger, nozzle in code |
+| `1025q` / `1025k` — upper camera LED | `446Q`, `45<v>Q` — flight-camera parameters |
+| | `10190q` / `10190k` — lower camera LED |
+| | `10188q` / `10188k` — vacuum pump |
+| | `101n` / `102n` — stop the X / Y jog |
+
+#### The gate, followed: `q5LEe4aPud` is a startup latch, and it exists to suppress a bug
+
+Three references in the whole binary — the declaration (default `false`), one write, one
+read — and it never returns to `false`. A one-way latch.
+
+```text
+.field private bool q5LEe4aPud              declaration, default false
+SXcuPpiXV   IL_62b8:  stfld <- ldc.i4.1     the only write
+JGi2w5ciaQ  IL_0001:  ldfld                 the only read
+```
+
+The writer is `Form1_Load` (registered at `IL_56fcb` via `add_Load`), and the write is its
+**last unconditional act**. All three branches into `IL_62b6` are `leave` instructions —
+the success path, and one from inside a `catch [Object]` — and none is a `brtrue`/`brfalse`.
+So even when config loading fails and the operator sees `当前坐标数据加载失败!` ("failed to
+load the current coordinate data"), the flag is still set.
+
+**So it means only "`Form1_Load` has finished".** Its entire purpose is to stop
+`JGi2w5ciaQ` firing while the form is being built: `InitializeComponent` assigns
+`checkBox吹气.Checked`, that assignment raises `CheckedChanged`, and without the latch the
+program would **send a real `1022r` + `1020Q` to the machine at startup** — a purge nobody
+asked for, from a window that has not finished opening.
+
+That is worth more than the flag is. It is a UI-initialisation event reaching a valve, and
+the vendor's fix was a boolean rather than not wiring the event that way. `smt-app` has no
+equivalent path by construction — commands originate in the planner and pass
+`smt_contract::degraded::admits`, not in a control's change notification — and this is a
+concrete reason that separation is worth keeping.
+
+⚠ **Correction to the paragraph this replaces**, which said the flag was "worth following"
+for anything reproducing the sequence. It is not: after the form loads it is always `true`,
+so a reimplementation can ignore it entirely. The guard that *does* matter in the same
+handler is the second one:
+
+```text
+if (!x2k7KxgQeQ) { MessageBox("上主板网络故障，请检查！"); return; }
+```
+
+That is the **live** network state of the upper board, and it really can go false while the
+machine is running. ⚠ `MachineLink` has no equivalent pre-check today: it sends and reports
+the socket error, where the vendor refuses to send at all when it knows the board is down.
+Ours is the better failure (theirs swallows the error, §10.6) but it is not the same
+behaviour, and the difference is named here rather than left to be discovered. `UdpHealth`
+already tracks what such a check would need; wiring it into `MachineLink` is a design
+decision, not a rename, and has not been made.
+
+#### Where the missing numbers live
+
+⚠ This section originally pointed at `il/SXcuPpiXV.il` (`Form1_Load`) as the place holding
+every config-file read path. **It is not there.** The configuration is read in
+`Form1::.ctor`, and `Form1_Load` contains no reference to the scale boxes at all — see
+§10.13, which found the file. The lead was right in kind and wrong in place.
+
+
+### 10.12 The three scale factors — the §10.10 lead paid off (2026-09-12)
+
+The last blocker, and it was never in the vendor's hands.
+
+All three come from **text boxes labelled `脉冲当量`** ("pulse equivalent"), parsed in the
+form's constructor and again in `D67xwAHpP` (a reload-parameters button — the same block,
+copied):
+
+| field | box | unit | drives |
+|---|---|---|---|
+| `QsDsumaT9L` | `textBoxXmc` | pulses/mm | X/Y jog, camera trigger positions `30F`…`41F` |
+| `V3LshEnSL2` | `textBoxZmc` | pulses/mm | the twelve lifts, `A`…`N` |
+| `GuHs3EeUj1` | `textBoxAmc` ÷ 360 | pulses/**degree** | the twelve rotations, `a`…`n` |
+
+#### The arithmetic confirms itself
+
+`textBoxAmc` has a designer default of **1600** — pulses per full revolution. Dividing by
+360 gives 4.444… per degree, and `cJdAkZFuB`'s fixed 90° rotation sends `90 × 4.444…`:
+
+```text
+90 × 4.4444… = 400
+```
+
+A round 400 out of an un-round intermediate. That is what makes this a **confirmation**
+rather than a reading — an incorrect interpretation would not land on an integer. The other
+two axes have no division because their boxes are already per-millimetre.
+
+And the gantry scale has a second, independent check: `QsDsumaT9L` is what our X-jog capture
+pins at 100 units/mm, which is `UNITS_PER_MM`. Two entirely different kinds of evidence
+agreeing on one number.
+
+⚠ The `.ctor` *initialisers* (`QsDsumaT9L = 10`, `V3LshEnSL2 = 6`, `GuHs3EeUj1 = 6`) are
+**not** the machine's values — they are overwritten a few hundred bytes later in the same
+constructor by the `TryParse` from each box. `10` in particular is a decoy next to the
+captured 100. Anyone reading the constructor alone would adopt the wrong number.
+
+#### A real defect, and the type that refuses it
+
+Every one of the three is parsed the same way:
+
+```text
+ldflda  float64 Form1::GuHs3EeUj1
+call    bool Double::TryParse(string, float64&)
+pop                                   <- the result is discarded
+```
+
+`TryParse` **zeroes its `out` on failure**, and the `pop` throws away the only signal that
+it failed. So an empty or malformed box silently yields a scale of **0**, after which every
+move encodes as `000A`, `000x` and so on — no error, no message, and a machine that simply
+stops moving. For the rotation it is worse: `0 / 360` is still 0.
+
+`smt_link::udp::StepScale` rejects zero, negative, infinite and NaN at construction, and
+`encode_head_scaled` takes one explicitly. The program this was read from does not do that,
+and a machine that quietly stops moving is a machine somebody will stand in front of to find
+out why.
+
+#### What this changes
+
+`docs/VENDOR-REQUEST.md` Priority 2's scaling question is **no longer blocked on the
+factory**. The values live in the machine's own configuration, and §10.13 names the file.
+The shop's files were backed up before the Windows host was wiped, so this machine's actual
+calibration is most likely already in hand.
+
+⚠ Recovered is still not measured. Any value obtained this way enters as
+`ParameterSource::Nameplate` with `ValidationState::Unvalidated`, exactly like a vendor
+figure, and `docs/MEASUREMENT-PROTOCOL.md` still decides what the machine actually does. A
+number that is right for the *vendor's* machine and wrong for this one, trusted as a lift
+scale, is still the nozzle driven into the board. And the E-stop that would end that is
+single-channel, unmonitored, unguarded, and **needs a person's hand**.
+
+#### One thread left hanging
+
+`D67xwAHpP` and `TanlDPq44` also send the Z scale *to the lower board*, as `"50" + …`. Why
+the gantry controller needs the lift's pulse equivalent is not obvious — coordinated motion
+or the flight camera are the guesses. The `50…` family is unopened.
+
+
+### 10.13 The configuration file, and a trap in it (2026-09-12)
+
+The file is named, the three scales are located to the column, and one finding here is a
+correctness trap rather than a fact.
+
+#### The file
+
+```text
+new FileStream("贴片机运行参数.txt", Open, Read)     "placement machine running parameters"
+new StreamReader(stream, Encoding.Unicode)          UTF-16
+ReadLine(); pop                                     line 1 is discarded
+ReadLine().Split(',')                               line 2
+```
+
+Relative path — it sits beside the executable. UTF-16, comma-separated, read **sequentially**,
+so line order is the schema. The whole configuration is this one file.
+
+⚠ And it is read in **`Form1::.ctor`**, not `Form1_Load`. §10.11 said the opposite and sent
+the next reader to a 6 688-line file that does not contain it. The lead was right in kind
+and wrong in place, which is the more annoying way to be wrong.
+
+#### The three scales, by column
+
+Line 2 is labelled `脉冲当量` ("pulse equivalent") and has five columns —
+`Xmc, Ymc, Zmc, Amc, Bmc`:
+
+| field | column | unit |
+|---|---|---|
+| `QsDsumaT9L` | `line2[0]` — `Xmc` | pulses/mm, X/Y jog and the camera triggers |
+| `V3LshEnSL2` | `line2[2]` — `Zmc` | pulses/mm, the twelve lifts |
+| `GuHs3EeUj1` | `line2[3] / 360` — `Amc` | pulses/degree, the twelve rotations |
+
+**The oracle is in the same line as the answers.** Column 0 is what our X-jog capture pins
+at 100. If the file's column 0 reads 100, then columns 2 and 3 are trustworthy to the same
+degree — same file, same line, same parse, one confirmed value. That is a far better
+position than measuring a lift scale blind.
+
+#### The eleven nozzle offsets
+
+Lines 12–14, eight columns each, four `(x, y)` pairs per line:
+
+```text
+line 12:  x1x,x1y   x2x,x2y   x3x,x3y   x4x,x4y
+line 13:  x5x,x5y   x6x,x6y   x7x,x7y   x8x,x8y
+line 14:  x9x,x9y  x10x,x10y x11x,x11y x12x,x12y
+```
+
+Nozzle *N*'s X coordinate is line `12 + (N−1)/4`, column `2 × ((N−1) mod 4)`. Nozzle 1 is
+the reference the `30F`…`41F` trigger table is computed against. The `y` columns exist in
+the same lines and the `F` command does not use them.
+
+Line 18 column 5 is the purge time — so `kMluui6Jrs`'s designer default of 20 is not this
+machine's value either.
+
+#### ⚠ The trap: the board holds its own copy of the scale
+
+`D67xwAHpP` is a parameter-upload block — `S` and `p` pairs across prefix bands 50–53,
+61–62, 71–74, 81–82, 91–92, with `Thread.Sleep(8)` between sends. Three are fully read:
+
+```text
+"51" + (QsDsumaT9L × textBoxXtzw).ToString("f0") + "S"   -> :1000    X initial stop, pulses
+"52" + (C98sruTIGY × textBoxYtzw).ToString("f0") + "S"   -> :1000    Y initial stop, pulses
+"50" + V3LshEnSL2.ToString("f2")                 + "p"   -> :2000    the lift scale itself
+```
+
+⚠ The first two were written here as "travel limit". They are the **initial stop
+position** — §10.15 reads the designer labels and corrects it.
+
+(`f0` and `f2` are `ToString` format strings, not payload — the same `"f2"` literal that
+appears in the lift jog handlers.)
+
+**So the host does not merely convert with the scale; it sends the scale to the board.** A
+host that computes its own factor and never sends `50…p` leaves the board converting with
+whatever it was last told, and every move is silently mis-scaled — on a lift, the nozzle
+stopping somewhere other than where it was commanded. `encode_head_scale_upload` exists for
+this reason and its documentation says so in those words.
+
+#### ~~An open question this exposes~~ — closed, and it was our error (§10.14)
+
+This section asked whether the vendor's jog path and parameter upload disagreed about the
+Y scale. They do not. The four jog handlers do **not** all use `QsDsumaT9L`: X± use it and
+Y± use `C98sruTIGY`, symmetrically, in both the manual and automatic paths. §10.7's claim
+that all four share one scale was an over-generalisation from two handlers that both
+happened to be X. There is no vendor inconsistency here — there was a reading error here.
+
+Bands 61–92 are unopened. They are not needed to command a nozzle.
+
+#### The concrete next step
+
+Find `贴片机运行参数.txt` in the backup of the shop's Windows host and read line 2. It is
+UTF-16 and comma-separated, so `iconv -f UTF-16 | sed -n 2p` is the whole job. Check column
+0 against 100 first — if it agrees, columns 2 and 3 are this machine's real lift and
+rotation scales.
+
+⚠ Read is still not measured. Whatever comes out enters as `ParameterSource::Nameplate` with
+`ValidationState::Unvalidated` and still faces `docs/MEASUREMENT-PROTOCOL.md`. Two of these
+numbers have never been checked against anything, and the E-stop that would end a mis-scaled
+lift is single-channel, unmonitored, unguarded, and needs a person's hand.
+
+
+### 10.14 The file, found — and the numbers (2026-09-12)
+
+`贴片机运行参数.txt`, 1 448 bytes, UTF-16LE, 21 lines, recovered from the backup of the
+shop's Windows host. Its structure matches the map derived from the IL line for line.
+
+⚠ Four identical UTF-16 copies exist in the backup plus one **re-encoded UTF-8** copy. The
+UTF-8 one will not load in the vendor software: its `StreamReader` takes `Encoding.Unicode`
+explicitly. Anything that round-trips this file must keep the encoding.
+
+#### The oracle passed
+
+```text
+line 1:  ===***贴片机运行数据***===     header, discarded
+line 2:  100,100,100,6400,400
+         Xmc Ymc Zmc  Amc  Bmc
+```
+
+| field | value | unit |
+|---|---|---|
+| `QsDsumaT9L` = `Xmc` | **100** | pulses/mm — *independently pinned at 100 by the X-jog capture* |
+| `C98sruTIGY` = `Ymc` | 100 | pulses/mm |
+| `V3LshEnSL2` = `Zmc` | 100 | pulses/mm |
+| `GuHs3EeUj1` = `Amc`/360 | 6400/360 = 17.7̄ | pulses/degree |
+
+Column 0 is the one number two entirely unrelated kinds of evidence agree on. And the
+rotation has its own second check: the vendor's fixed quarter turn sends `90 × 17.7̄` =
+**exactly 1600**. A round integer out of an un-round intermediate, twice over.
+
+⚠ An earlier section guessed 1600 pulses per *revolution* from a designer default. The real
+figure is **6400**; the designer default was not this machine's value, exactly as that
+section warned about defaults in general and then half-relied on anyway.
+
+`Xmc == Ymc` on this machine, so a single `UNITS_PER_MM` is numerically right — **by
+configuration, not by identity**. The protocol has two fields and the vendor uses one each.
+
+#### The twelve nozzle X offsets, and why they are not one population
+
+Lines 12–14, four `(x, y)` pairs each. Offsets from nozzle 1, and the pulse values the
+`31F`…`41F` trigger table carries at 100 pulses/mm:
+
+| nozzle | X (mm) | X − X₁ | pulses | step from previous |
+|---|---|---|---|---|
+| 1 | −149.74 | 0 | reference | — |
+| 2 | −171.99 | −22.25 | 2225 | 22.25 |
+| 3 | −193.94 | −44.20 | 4420 | 21.95 |
+| 4 | −215.84 | −66.10 | 6610 | 21.90 |
+| 5 | −236.44 | −86.70 | 8670 | 20.60 |
+| 6 | −259.34 | −109.60 | 10960 | 22.90 |
+| 7 | −282.94 | −133.20 | 13320 | 23.60 |
+| 8 | −304.54 | −154.80 | 15480 | 21.60 |
+| 9 | −375.42 | −225.68 | 22568 | **70.88** |
+| 10 | −397.42 | −247.68 | 24768 | 22.00 |
+| 11 | −419.42 | −269.68 | 26968 | 22.00 |
+| 12 | −441.42 | −291.68 | 29168 | 22.00 |
+
+⚠ **Two regimes, and they should not be carried at one confidence.** Nozzles 1–8 have
+irregular steps (20.60 … 23.60) and a Y that differs per nozzle (−351.21 … −351.71): the
+signature of *taught* values. Nozzles 9–12 step by exactly 22.00 and share an **identical**
+Y of −348.15 to two decimals: the signature of *nominal, untaught* values. Between 8 and 9
+sits a 70.88 mm jump that no 22 mm pitch explains.
+
+That cannot be settled from the file or the IL — it is a numeric pattern, not a proof. But
+it is recorded as a blocking `MigrationGap`, because carrying all twelve as one population
+would let four nominal numbers pass as calibration, and a nominal nozzle offset is a part
+placed where the machine believes the nozzle is rather than where it is.
+
+#### What entered the contract
+
+`LegacyFile::RunParameters` (with its UTF-16 warning), `Unit::PulsePerMillimeter`,
+`Unit::PulsePerDegree`, and `PulseEquivalents::from_line2`, which applies the vendor's
+`Amc / 360` and **refuses zero** — the value the vendor's own `TryParse(…); pop` produces
+from an empty field and then commands every move with. Two blocking gaps: the scales are
+read and not measured, and the nozzle offsets are not one population.
+
+⚠ Read is still not measured. Two cross-checks confirm the X scale and the rotation
+arithmetic; **neither touches the Z lift**, and none of them says the file matches this
+machine's drive train today. A lift scale that is wrong, trusted, is the nozzle driven into
+the board — and the E-stop that would end it is single-channel, has no external device
+monitoring and no guard interlock, and needs a person's hand.
+
+
+### 10.15 Travel envelope, the parameter bands, and a frame that cannot be split (2026-09-12)
+
+#### A correction: line 7 is not a limit
+
+The designer's group-box labels settle two lines that had been read from their values:
+
+| line | field | label | meaning |
+|---|---|---|---|
+| 7 | `tzw` | `初始停止位` | **initial stop position** |
+| 8 | `xc` | `负限位` | **negative travel limit** |
+
+```text
+line 7  初始停止位 :  113.33, 135, 2, 50
+line 8  负限位     :  -660, -430, 100, 30
+```
+
+So `51S` / `52S` upload the *stop position*, not the limit — `113.33 × 100 = 11333` and
+`135 × 100 = 13500` pulses, giving `5111333S` and `5213500S`. The code that named them
+`encode_gantry_travel_limit_*` was wrong and is now `encode_gantry_initial_stop_*`.
+
+#### A third confirmation of a number already in the contract
+
+`smt_contract::migration` has carried `LEGACY_X_LIMIT_MM = -660.0` and
+`LEGACY_Y_LIMIT_MM = -430.0` since Phase 0, from the legacy report. Line 8 of the machine's
+own configuration reads **−660, −430**. A document and a config file, written by different
+people for different purposes, agreeing exactly.
+
+The envelope also makes sense of the rest: X runs −660…0, Y −430…0, and the twelve nozzles
+span −441.42…−149.74 — 291.68 mm of head inside 660 mm of travel. The X initial stop of
+**+113.33** sits outside the placement envelope entirely, which is what a home reference
+should do.
+
+#### The parameter bands, and the board each goes to
+
+| code | payload | board |
+|---|---|---|
+| `50p` | the lift scale (`V3LshEnSL2`, `f2`) | `:2000` |
+| `51p` / `52p` / `53p` | Z reset, nozzles 1–4 / 5–8 / 9–12 | `:2000` |
+| `51S` / `52S` | X / Y initial stop, pulses | `:1000` |
+| `61S` / `62S` / `61p` | `初速度` — initial speed, X / Y / Z | both |
+| 71–74, 81–82, 91–92 | `高速度` / `加速度` / `复位速度`, same shape | both |
+
+**`S` goes to the lower board, `p` to the upper.** A fifth letter family, and the same rule
+as everywhere: the letter is meaningless without the port. Note that `51p` and `51S` are the
+same code on different boards meaning unrelated things.
+
+The Z reset splitting into three groups of four mirrors the config file's own grouping of
+the nozzles four to a line — the same twelve, partitioned the same way, for the third time.
+
+#### ⚠ A frame that cannot be split, and the vendor emits it anyway
+
+`D67xwAHpP` packs each Z-reset group with `String.Concat(string[])` and **no separator**:
+
+```text
+line 19:  10,10,10,10   ->   "5110101010p"
+```
+
+Readable only because every value happens to be two digits. A configuration holding `5` and
+`100` would produce `51` + `5` + `100` + `10` + `10` — a frame no receiver can split, sent
+without complaint. The shipped configuration holds only two-digit values, so it never shows
+in practice, which is exactly how this kind of defect survives for years.
+
+`encode_z_reset_group` returns `None` unless every value is exactly two digits. Refusing to
+emit an unparseable frame is cheap; the bug it prevents is a head board acting on a number
+nobody sent.
+
+#### What is still only *read*
+
+`QsDsumaT9L = 100` is confirmed against a live capture. `V3LshEnSL2 = 100` and
+`GuHs3EeUj1 = 17.7̄` are not. The rotation has one internal consistency check — 90° → exactly
+1600 pulses, a clean quarter of 6400 — and **self-consistency is not measurement**. For the
+Z lift there is not even that. ⚠ It is the one axis that moves toward the board, and the
+E-stop that would end a mis-scaled descent is single-channel, has no external device
+monitoring and no guard interlock, and needs a person's hand.

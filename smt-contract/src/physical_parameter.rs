@@ -49,6 +49,13 @@ pub enum Unit {
     MillimeterPerPixel,
     /// Image-plane distance.
     Pixel,
+    /// Motor pulses per millimetre — the `脉冲当量` ("pulse equivalent") of a linear
+    /// axis. This is the factor the machine's own controllers convert with, so it is
+    /// physical truth about the drive train, not a host-side convenience.
+    PulsePerMillimeter,
+    /// Motor pulses per degree of rotation. The legacy file states pulses per full
+    /// revolution; the division by 360 belongs to the reader, not to this unit.
+    PulsePerDegree,
 }
 
 impl Unit {
@@ -65,6 +72,8 @@ impl Unit {
             Unit::Newton => "N",
             Unit::MillimeterPerPixel => "mm/px",
             Unit::Pixel => "px",
+            Unit::PulsePerMillimeter => "pulse/mm",
+            Unit::PulsePerDegree => "pulse/deg",
         }
     }
 }

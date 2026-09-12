@@ -20,16 +20,17 @@
 //! this console, re-home to resync. `Z`/`R` are not wired — their port-2000 grammar is not
 //! captured. The hardware E-stop is the only real stop; nothing here substitutes for it.
 
-use smt_link::udp::{parse_telemetry, Axis, UdpLink};
+use smt_link::udp::{parse_telemetry, Axis, MachineLink};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 struct State {
-    link: UdpLink,
+    link: MachineLink,
     armed: bool,
     ip: Ipv4Addr,
+    head_ip: Ipv4Addr,
     x: f64,
     y: f64,
     last: String,
@@ -39,6 +40,9 @@ const MAX_JOG_MM: f64 = 300.0;
 
 fn main() {
     let mut ip = Ipv4Addr::new(192, 168, 1, 116);
+    // The head board is a second controller on a second subnet (owner-confirmed
+    // 2026-09-12). Z/R/valves/feeders live there, not on the gantry board.
+    let mut head_ip = Ipv4Addr::new(192, 168, 2, 116);
     let mut bind = String::from("127.0.0.1:8080");
     let mut armed = false;
     let mut args = std::env::args().skip(1);
@@ -52,25 +56,40 @@ fn main() {
                     });
                 }
             }
+            "--head-ip" => {
+                if let Some(v) = args.next() {
+                    head_ip = v.parse().unwrap_or_else(|_| {
+                        eprintln!("bad --head-ip {v}");
+                        std::process::exit(2)
+                    });
+                }
+            }
             "--bind" => bind = args.next().unwrap_or(bind),
             "--arm" => armed = true,
             "-h" | "--help" => {
-                println!("console --ip <controller> --bind <addr:port> [--arm]");
+                println!("console --ip <gantry> --head-ip <head> --bind <addr:port> [--arm]");
                 return;
             }
             other => eprintln!("ignoring arg {other}"),
         }
     }
 
-    let link = match UdpLink::connect(ip) {
+    let link = match MachineLink::connect(ip, head_ip) {
         Ok(l) => l,
         Err(e) => {
             eprintln!("cannot bind status port :6666 ({e}). Is another smt process running?");
             std::process::exit(1);
         }
     };
-    let state =
-        Arc::new(Mutex::new(State { link, armed, ip, x: 0.0, y: 0.0, last: String::new() }));
+    let state = Arc::new(Mutex::new(State {
+        link,
+        armed,
+        ip,
+        head_ip,
+        x: 0.0,
+        y: 0.0,
+        last: String::new(),
+    }));
 
     let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
         eprintln!("cannot bind {bind}: {e}");
@@ -201,14 +220,18 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
         match axis {
             Axis::X => s.x += mm,
             Axis::Y => s.y += mm,
-            Axis::Z => {}
+            // Z and R are on the head board and `jog` refuses them above, so this arm is
+            // unreachable. It stays explicit rather than a catch-all: the head grammar is
+            // known now, but a head position is per-nozzle and in steps, so whoever wires
+            // `MachineLink::head_steps` in here is made to decide what it means to track.
+            Axis::Z | Axis::R => {}
         }
         // drain telemetry until the move-complete 'd' marker or a short deadline
         let mut buf = [0u8; 128];
         let deadline = Instant::now() + Duration::from_secs(4);
         let mut reached: Option<f64> = None;
         while Instant::now() < deadline {
-            match s.link.recv(&mut buf) {
+            match s.link.recv_from(&mut buf).map(|(n, _who)| n) {
                 Ok(n) => {
                     // `get` rather than `&buf[..n]`: the workspace forbids slicing that
                     // can panic, and this `n` comes from a socket — a driver that ever
@@ -254,9 +277,13 @@ fn status_json(state: &Arc<Mutex<State>>) -> String {
 }
 fn status_json_locked(s: &State) -> String {
     format!(
-        r#"{{"armed":{},"ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
+        // Both boards are reported: an operator looking at this console needs to know
+        // which gantry AND which head it is pointed at, because they are two machines
+        // as far as the wire is concerned.
+        r#"{{"armed":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
         s.armed,
         s.ip,
+        s.head_ip,
         s.x,
         s.y,
         json_str(&s.last)

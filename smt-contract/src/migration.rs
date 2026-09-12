@@ -306,7 +306,25 @@ fn pulses_per_mm(value: f64, field: &str) -> Result<PhysicalParameter<f64>, Para
     )
 }
 
+/// The four numbers on line 2 of this machine's `贴片机运行参数.txt`, read from the shop
+/// backup on 2026-09-12: `100,100,100,6400,400`.
+///
+/// ⚠ Read, not measured. Column 0 is independently confirmed by a live X-jog capture and
+/// column 3 is self-consistent (90° → exactly 1600 pulses); **column 2, the lift, has no
+/// check of any kind**. Every value built from these is `Unvalidated` and stays that way
+/// until `docs/MEASUREMENT-PROTOCOL.md` says otherwise.
+pub const AS_READ_LINE2: (f64, f64, f64, f64) = (100.0, 100.0, 100.0, 6400.0);
+
 impl PulseEquivalents {
+    /// This machine's values as read from its configuration file.
+    ///
+    /// # Errors
+    /// Only if [`AS_READ_LINE2`] is edited to something outside a plausible drive train.
+    pub fn as_read() -> Result<Self, ParameterError> {
+        let (x, y, z, a) = AS_READ_LINE2;
+        Self::from_line2(x, y, z, a)
+    }
+
     /// Build from the four numbers on line 2 of the file, applying the vendor's own
     /// `Amc / 360`.
     ///
@@ -340,9 +358,32 @@ impl PulseEquivalents {
 }
 
 /// Legacy X-axis travel limit from the report, millimetres.
+///
+/// Independently confirmed 2026-09-12: line 8 column 0 of the machine's own
+/// `贴片机运行参数.txt`, under a group box labelled `X负限位` ("X negative limit"), reads
+/// exactly this. A document and a configuration file, written by different people for
+/// different purposes, agreeing.
 pub const LEGACY_X_LIMIT_MM: f64 = -660.0;
-/// Legacy Y-axis travel limit from the report, millimetres.
+/// Legacy Y-axis travel limit from the report, millimetres. Confirmed the same way as
+/// [`LEGACY_X_LIMIT_MM`], from column 1 of the same line.
 pub const LEGACY_Y_LIMIT_MM: f64 = -430.0;
+
+/// Maximum Z lift stroke, millimetres — line 8 column 2, group box `最大行程`.
+///
+/// ⚠ **This is a stroke, not a limit, and the difference is not cosmetic.** Columns 0 and
+/// 1 of the same line are negative travel limits; columns 2 and 3 are positive maximum
+/// strokes. Reading this 100 as "the Z limit" by extending the pattern gets both the sign
+/// and the meaning wrong. Line 7 (`初始停止位`) *is* uniform across all four axes; line 8
+/// is not, and a row being regular is no evidence about the next row.
+pub const LEGACY_Z_MAX_STROKE_MM: f64 = 100.0;
+
+/// ⚠ Neither controller enforces any of these. The vendor's limits are a host-side
+/// comparison that blocks the move before the datagram is built, and **no command in any
+/// band sends a limit to either board** (`docs/SAFETY-RESIDUALS.md`, confirmed
+/// 2026-09-12). Whatever software drives this machine is the only thing standing between a
+/// wrong target and a mechanical end stop — there is no layer behind it. Modelled as
+/// [`crate::safety_state::SafetyResidual::NoControllerSideTravelLimit`].
+pub const TRAVEL_LIMITS_ARE_HOST_SIDE_ONLY: bool = true;
 
 /// Provisional positive travel bound used as the upper end of the X/Y envelopes.
 ///

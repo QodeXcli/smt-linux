@@ -1463,3 +1463,60 @@ nobody sent.
 Z lift there is not even that. ⚠ It is the one axis that moves toward the board, and the
 E-stop that would end a mis-scaled descent is single-channel, has no external device
 monitoring and no guard interlock, and needs a person's hand.
+
+
+### 10.16 Line 8 is two quantities, and the limits never leave the host (2026-09-12)
+
+Two findings that land on the safety register rather than the protocol.
+
+#### Line 8 is not uniform
+
+Traced through `Controls.Add` rather than by label proximity:
+
+| column | field | group box | value | meaning |
+|---|---|---|---|---|
+| 0 | `Xxc` | `X负限位` | −660 mm | negative travel limit |
+| 1 | `Yxc` | (same group, untitled) | −430 mm | negative travel limit |
+| 2 | `Zxc` | `最大行程` | 100 mm | **maximum stroke**, positive |
+| 3 | `Axc` | `最大行程` | 30 | **maximum stroke**, positive |
+
+§10.15's third confirmation stands — columns 0 and 1 really are the negative limits and
+really do match `LEGACY_X_LIMIT_MM` / `LEGACY_Y_LIMIT_MM`. ⚠ But extending the pattern to
+columns 2 and 3 would get both the **sign and the meaning** wrong: they are strokes, not
+limits. That is the same error as reading line 7 as a limit, one column further along, and
+line 7 *is* uniform across all four axes where line 8 is not. A table that is regular in one
+row is not evidence that the next row is.
+
+The Z figure is worth having on its own terms: **100 mm of lift stroke**, a number this
+project did not previously hold.
+
+#### The limits are never sent to either board
+
+The full read set of the limit fields was traced. They reach exactly one kind of use:
+
+```text
+ldfld   float64 Form1::c0D7jG9cDo
+bge.un  ...                            target past the limit?
+stfld   int32 Form1::clb7o45D8W <- 0    stop the motion
+LDSTR   "X-超行程"                      "X overtravel"
+```
+
+A host-side comparison that blocks the move **before the datagram is built**. No command in
+any band carries a limit: `D67xwAHpP` sends 23 parameter datagrams — scales, initial stop
+positions, speeds, accelerations — and not one of them is a limit.
+
+⚠ So the boards accept any target. The soft limit exists only in whatever software drives
+them, and if this project's software replaces the vendor's, the only thing between a wrong
+number and a mechanical end stop is a comparison we write, with nothing behind it. Recorded
+as `SafetyResidual::NoControllerSideTravelLimit` and in `docs/SAFETY-RESIDUALS.md` — it is a
+reason to write that check carefully, not a reason to skip it.
+
+On this machine the shipped values do not violate anything: the twelve nozzles span
+−441.42…−149.74 mm inside a −660 mm envelope.
+
+#### The three unopened bands, probably
+
+Now that `61S`/`62S` is confirmed as `初速度` (initial speed, line 3's neighbours), the
+remaining bands 71–74, 81–82 and 91–92 are almost certainly `高速度` (line 4), `加速度`
+(line 5) and `复位速度` (line 6) — the config's own next three rows. Not needed to command a
+nozzle; the answer is there when a full parameter upload is.

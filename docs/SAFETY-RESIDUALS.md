@@ -52,6 +52,7 @@ and `firmware-stm32f407` has no E-stop input configured.
 | 4 | `NoExternalDeviceMonitoring` | **Active** | Software cannot confirm drive power actually opened. |
 | 5 | `NoGuardInterlock` | **Active** | Operator separation is procedural only. |
 | 6 | `UnverifiedRotationFeedback` | **Active** | R-axis angle may be commanded, not measured. |
+| 7 | `NoControllerSideTravelLimit` | **Active** (added 2026-09-12) | The boards accept any target; overtravel is prevented by host software alone. |
 
 ### What the E-stop does and does not buy you
 
@@ -214,3 +215,52 @@ dropped because the code got tidier. The specific rewrite that happened: notes c
 note is worse than none — it teaches reviewers to discount the `⚠`. They now say what is
 true, which is that the E-stop needs a person and that everything automatic is still
 software.
+
+
+## Residual: neither controller enforces a travel limit (added 2026-09-12)
+
+**How it was found.** Reading the vendor application, not the machine. Its soft limits are
+a host-side comparison:
+
+```text
+ldfld   float64 Form1::c0D7jG9cDo        the X limit, from the config file
+bge.un  ...                              if the target is past it
+stfld   int32 Form1::clb7o45D8W <- 0      stop the motion
+LDSTR   "X-超行程"                        "X overtravel"
+MessageBox::Show
+```
+
+The move is blocked *before the datagram is built*. Then the part that matters: the
+complete read set of those fields was traced, and **no command in any band ever sends a
+limit to either board.** `D67xwAHpP`, which uploads 23 parameter datagrams, sends scales,
+initial stop positions, speeds and accelerations — and not one limit.
+
+**What that means.** The boards will accept any target they are given. The soft limit lives
+entirely in whatever software is driving them. For twenty years that was the vendor's
+program; if `smt_link::MachineLink` replaces it, the only thing between a wrong number and
+a mechanical end stop is the comparison *this project* writes — with nothing behind it.
+
+⚠ This is a distinct residual from the E-stop ones, and worse in one specific way: the
+E-stop is at least an independent layer that works when software fails. Here there is no
+second layer at all. A limit check that is skipped, mis-signed, or fed the wrong parameter
+is not caught by anything.
+
+**Status: Active, and not closable in software.** A host-side check is still mandatory —
+this entry is a reason to write it carefully, not a reason to skip it. Closing it properly
+needs either limit switches wired to the controllers or a controller that enforces its own
+envelope, and this machine has neither fitted as far as we can see.
+
+**One number that is not a limit, and reads like one.** Line 8 of the machine's config
+holds four values and they are not one quantity:
+
+| column | field | vendor label | value | meaning |
+|---|---|---|---|---|
+| 0 | `Xxc` | `X负限位` | −660 mm | negative travel limit |
+| 1 | `Yxc` | (untitled, same group) | −430 mm | negative travel limit |
+| 2 | `Zxc` | `最大行程` | 100 mm | **maximum stroke** — positive |
+| 3 | `Axc` | `最大行程` | 30 | **maximum stroke** — positive |
+
+Columns 0 and 1 confirm `LEGACY_X_LIMIT_MM` and `LEGACY_Y_LIMIT_MM`, which this repository
+has carried since Phase 0 from an unrelated source. Columns 2 and 3 do **not** extend that
+pattern — reading 100 as "the Z limit" gets both the sign and the meaning wrong. Line 7
+(`初始停止位`) *is* uniform across all four axes; line 8 is not.

@@ -7,11 +7,20 @@
 //! 2026-09-10 — `docs/live-udp-validation.md`).
 //!
 //! # ⚠ It moves a real gantry
-//! Sending is gated behind `--arm`. Without it every request is a **dry run** (returns the
-//! datagram it would send, sends nothing). Run with `--arm` only with a hand on the E-stop:
+//!
+//! Sending is gated behind an **arm** state. Disarmed — the default — every request is a
+//! dry run: it returns the datagram it would send and sends nothing.
+//!
+//! Arming is done **in the browser**, not on the command line, and it requires the
+//! operator to confirm they are physically at the machine with a hand on the E-stop. That
+//! is deliberate: a `--arm` flag typed once at startup keeps granting permission hours
+//! later to whoever opens the page, and the thing it is granting permission for is a
+//! moving gantry in a room the flag knows nothing about. `--arm` still exists for
+//! scripted use and is recorded in the status as a startup arm.
 //!
 //! ```text
-//! cargo run -p smt-link --bin console -- --ip 192.168.1.116 --arm
+//! cargo run -p smt-link --bin console -- --ip 192.168.1.116
+//! # then open http://127.0.0.1:8080 and arm there
 //! ```
 //!
 //! Position is **tracked by accumulating jogs** (the telemetry stream is per-jog relative,
@@ -20,7 +29,12 @@
 //! this console, re-home to resync. `Z`/`R` are not wired — their port-2000 grammar is not
 //! captured. The hardware E-stop is the only real stop; nothing here substitutes for it.
 
-use smt_link::udp::{parse_telemetry, Axis, MachineLink};
+use smt_contract::migration::PulseEquivalents;
+use smt_contract::safety_state::SafetyResidual;
+use smt_link::udp::{
+    encode_gantry_jog_stop, parse_telemetry, Axis, ControllerId, MachineLink, NOZZLE_COUNT,
+    UNITS_PER_MM,
+};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -29,6 +43,8 @@ use std::time::{Duration, Instant};
 struct State {
     link: MachineLink,
     armed: bool,
+    /// How the console came to be armed, for the status line and the evidence archive.
+    armed_by: &'static str,
     ip: Ipv4Addr,
     head_ip: Ipv4Addr,
     x: f64,
@@ -84,6 +100,7 @@ fn main() {
     let state = Arc::new(Mutex::new(State {
         link,
         armed,
+        armed_by: if armed { "--arm at startup" } else { "—" },
         ip,
         head_ip,
         x: 0.0,
@@ -163,6 +180,85 @@ fn route(
     match (method, path) {
         ("GET", "/") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
         ("GET", "/api/status") => ("200 OK", "application/json", status_json(state)),
+        ("GET", "/api/machine") => ("200 OK", "application/json", machine_json(state)),
+        ("POST", "/api/arm") => {
+            let on = qget(query, "on").as_deref() == Some("1");
+            let ack = qget(query, "ack").as_deref() == Some("1");
+            let mut s = state.lock().unwrap();
+            if on && !ack {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"arming requires the at-the-machine acknowledgement"}"#.into(),
+                );
+            }
+            s.armed = on;
+            s.armed_by = if on { "operator, at the machine" } else { "—" };
+            s.last = if on {
+                "ARMED — commands now move the machine".into()
+            } else {
+                "disarmed — commands are dry runs again".into()
+            };
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/stop") => {
+            // A stop is never refused, armed or not. Disarmed there is nothing in flight
+            // to stop, and sending it anyway costs one datagram and keeps one rule
+            // simple: this button always does the same thing.
+            let mut s = state.lock().unwrap();
+            let mut sent = Vec::new();
+            for axis in [Axis::X, Axis::Y] {
+                if let Some(payload) = encode_gantry_jog_stop(axis) {
+                    match s.link.send_raw(ControllerId::Gantry, &payload) {
+                        Ok(()) => sent.push(String::from_utf8_lossy(&payload).into_owned()),
+                        Err(e) => {
+                            s.last = format!("STOP failed: {e} — use the E-stop");
+                            return ("502 Bad Gateway", "application/json", status_json_locked(&s));
+                        }
+                    }
+                }
+            }
+            s.last = format!(
+                "STOP sent ({}) — gantry only. The head board has no known stop; \
+                 the E-stop is the only thing that stops both.",
+                sent.join(" ")
+            );
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/measure") => {
+            let commanded: f64 =
+                qget(query, "commanded").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            let measured: f64 = qget(query, "measured").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+            if commanded.abs() < 0.01 {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"commanded distance must be non-zero"}"#.into(),
+                );
+            }
+            let configured = f64::from(UNITS_PER_MM);
+            // The board was told commanded x configured pulses. If the head actually
+            // travelled `measured`, the true pulses per millimetre is that many pulses
+            // divided by the distance they produced.
+            let implied = (commanded * configured) / measured;
+            let error_pct = (measured - commanded) / commanded * 100.0;
+            let verdict = if measured.abs() < 0.01 {
+                "no movement measured — nothing is confirmed"
+            } else if error_pct.abs() <= 0.5 {
+                "agrees with the configured scale"
+            } else if error_pct.abs() <= 2.0 {
+                "close, but outside 0.5% — repeat before trusting it"
+            } else {
+                "DISAGREES with the configured scale — do not command a lift"
+            };
+            (
+                "200 OK",
+                "application/json",
+                format!(
+                    r#"{{"commanded_mm":{commanded},"measured_mm":{measured},"configured_pulses_per_mm":{configured},"implied_pulses_per_mm":{implied:.4},"error_pct":{error_pct:.3},"verdict":"{verdict}"}}"#
+                ),
+            )
+        }
         ("POST", "/api/jog") => {
             let axis = match qget(query, "axis").as_deref() {
                 Some("x") => Axis::X,
@@ -271,6 +367,36 @@ fn dir(axis: Axis, mm: f64) -> &'static str {
     }
 }
 
+/// The facts the operator needs and cannot see from the room: which board owns what, what
+/// is calibrated and what is merely read, and which residuals are standing.
+fn machine_json(state: &Arc<Mutex<State>>) -> String {
+    let s = state.lock().unwrap();
+    let pe = PulseEquivalents::as_read();
+    let (sx, sy, sz, sr) = match &pe {
+        Ok(p) => (p.x.value(), p.y.value(), p.z.value(), p.rotation.value()),
+        Err(_) => (0.0, 0.0, 0.0, 0.0),
+    };
+    let residuals: Vec<String> = SafetyResidual::AS_BUILT
+        .iter()
+        .map(|r| format!(r#"{{"name":"{r:?}","detail":{}}}"#, json_str(r.describe())))
+        .collect();
+    format!(
+        r#"{{"boards":[{{"id":"gantry","vendor":{},"bus":{},"addr":"{}:{}","owns":{}}},{{"id":"head","vendor":{},"bus":{},"addr":"{}:{}","owns":{}}}],"nozzles":{},"scales":[{{"axis":"X","pulses_per_mm":{sx},"confidence":"confirmed against a live capture"}},{{"axis":"Y","pulses_per_mm":{sy},"confidence":"read only"}},{{"axis":"Z lift","pulses_per_mm":{sz},"confidence":"read only — no check of any kind"}},{{"axis":"rotation","pulses_per_deg":{sr:.4},"confidence":"self-consistent (90deg to 1600 pulses), not measured"}}],"residuals":[{}]}}"#,
+        json_str(ControllerId::Gantry.vendor_name()),
+        json_str(ControllerId::Gantry.bus_name()),
+        s.ip,
+        ControllerId::Gantry.command_port(),
+        json_str(ControllerId::Gantry.describe()),
+        json_str(ControllerId::Head.vendor_name()),
+        json_str(ControllerId::Head.bus_name()),
+        s.head_ip,
+        ControllerId::Head.command_port(),
+        json_str(ControllerId::Head.describe()),
+        NOZZLE_COUNT,
+        residuals.join(",")
+    )
+}
+
 fn status_json(state: &Arc<Mutex<State>>) -> String {
     let s = state.lock().unwrap();
     status_json_locked(&s)
@@ -280,8 +406,9 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
         s.armed,
+        json_str(s.armed_by),
         s.ip,
         s.head_ip,
         s.x,
@@ -304,61 +431,252 @@ fn json_str(s: &str) -> String {
     out
 }
 
-const PAGE: &str = r##"<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>SMT Console</title>
+const PAGE: &str = r##"<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SMT operator console</title>
 <style>
-:root{--bg:#0f1216;--card:#171b21;--ink:#e9e7e1;--muted:#98a0aa;--line:#292e37;--acc:#63a6db;--warn:#e36d79;--ok:#5bb56b}
-*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:14px system-ui,sans-serif;
- display:flex;flex-direction:column;align-items:center;gap:16px;padding:22px}
-.mono{font-family:ui-monospace,Menlo,monospace}
-.banner{width:100%;max-width:440px;text-align:center;border-radius:10px;padding:10px;font-weight:600}
-.armed{background:#e36d7922;color:var(--warn);border:1px solid var(--warn)}
-.dry{background:#98a0aa22;color:var(--muted);border:1px solid var(--line)}
-.card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px}
-h1{font-size:16px;margin:0 0 2px}.sub{color:var(--muted);font-size:12px;margin-bottom:14px}
-.pos{display:flex;gap:18px;justify-content:center;margin-bottom:14px}
-.pos div{text-align:center}.pos b{font-family:ui-monospace,monospace;font-size:26px;display:block}
-.pos span{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
-.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:220px;margin:0 auto 14px}
-.pad button{aspect-ratio:1;font-size:20px;background:#20242c;color:var(--ink);border:1px solid var(--line);border-radius:12px;cursor:pointer}
-.pad button:active{background:var(--acc);color:#0b0e12}
-.pad .home{font-size:12px}
-.inc{display:flex;gap:6px;justify-content:center;margin-bottom:12px;flex-wrap:wrap}
-.inc button{font-family:ui-monospace,monospace;background:#20242c;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:7px 12px;cursor:pointer}
-.inc button.on{background:var(--acc);color:#0b0e12;border-color:var(--acc)}
-.homebtn{width:100%;padding:11px;border-radius:10px;background:#20242c;color:var(--ink);border:1px solid var(--line);cursor:pointer;font-size:14px}
-.last{margin-top:12px;font-family:ui-monospace,monospace;font-size:12px;color:var(--muted);min-height:18px;text-align:center;word-break:break-all}
-.hint{color:var(--muted);font-size:11.5px;text-align:center;margin-top:8px;line-height:1.5}
+:root{
+  --bg:#0e1116; --panel:#161b22; --panel-2:#1c2230; --line:#2a3140;
+  --ink:#e6edf3; --dim:#8b98a9; --accent:#4da3ff;
+  --ok:#3fb950; --warn:#d29922; --bad:#f85149; --live:#f85149;
+  --r:10px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1040px;margin:0 auto;padding-block:20px;padding-left:16px;padding-right:16px}
+h1{font-size:19px;margin:0;letter-spacing:.2px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.09em;color:var(--dim);
+  margin:0 0 12px;font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;
+  margin-bottom:18px}
+.pills{display:flex;flex-wrap:wrap;gap:8px}
+.pill{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:5px 12px;font-size:12.5px;color:var(--dim)}
+.pill b{color:var(--ink);font-weight:600}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px}
+.card.span{grid-column:1/-1}
+button{font:inherit;color:var(--ink);background:var(--panel-2);border:1px solid var(--line);
+  border-radius:8px;padding:12px 14px;cursor:pointer;min-height:48px}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.42;cursor:not-allowed}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.stop{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:700;
+  font-size:16px;padding:14px 26px;letter-spacing:.04em}
+.arm{width:100%;font-weight:700;font-size:16px}
+.arm.on{background:var(--bad);border-color:var(--bad);color:#fff}
+.arm.off{background:var(--ok);border-color:var(--ok);color:#06210c}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:300px;margin:0 auto}
+.pad button{font-variant-numeric:tabular-nums}
+.pad .sp{visibility:hidden}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.chip{padding:7px 12px;font-size:13px;min-height:0}
+.chip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#04121f;
+  font-weight:600}
+.read{font-variant-numeric:tabular-nums;font-size:26px;letter-spacing:.5px}
+.read span{color:var(--dim);font-size:13px;letter-spacing:0}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+td.num{font-variant-numeric:tabular-nums}
+.b{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600}
+.b.ok{background:rgba(63,185,80,.16);color:var(--ok)}
+.b.warn{background:rgba(210,153,34,.16);color:var(--warn)}
+.b.bad{background:rgba(248,81,73,.16);color:var(--bad)}
+.note{font-size:13px;color:var(--dim);margin-top:10px}
+.note strong{color:var(--ink)}
+.live{outline:3px solid var(--live);outline-offset:-3px}
+label.ack{display:flex;gap:10px;align-items:flex-start;font-size:13.5px;color:var(--dim);
+  margin-bottom:12px;cursor:pointer}
+label.ack input{margin-top:3px;width:18px;height:18px;accent-color:var(--bad)}
+.fa{direction:rtl;text-align:right;font-size:13px;color:var(--dim);margin-top:4px}
+.log{background:#0b0e13;border:1px solid var(--line);border-radius:8px;padding:11px 12px;
+  font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dim);
+  min-height:44px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}
+.f{display:flex;flex-direction:column;gap:5px}
+.f label{font-size:12px;color:var(--dim)}
+input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(--line);
+  color:var(--ink);border-radius:8px;padding:11px 12px;width:130px;
+  font-variant-numeric:tabular-nums}
 </style></head><body>
-<div class="banner" id="banner">…</div>
-<div class="card">
- <h1>Manual jog</h1><div class="sub" id="ipline">controller …</div>
- <div class="pos"><div><b class="mono" id="px">0.00</b><span>X mm</span></div><div><b class="mono" id="py">0.00</b><span>Y mm</span></div></div>
- <div class="pad">
-   <span></span><button data-ax="y" data-s="1">▲</button><span></span>
-   <button data-ax="x" data-s="-1">◀</button><button class="home" id="ctr">·</button><button data-ax="x" data-s="1">▶</button>
-   <span></span><button data-ax="y" data-s="-1">▼</button><span></span></div>
- <div class="inc" id="inc"></div>
- <button class="homebtn" id="home">⌂ Home → 0, 0</button>
- <div class="last" id="last"></div>
- <div class="hint">X− = left, X+ = right. Hardware E-stop is the only real stop — keep a hand on it. Z/R not wired yet.</div>
+<div class="wrap" id="root">
+
+<div class="bar">
+  <div>
+    <h1>SMT operator console</h1>
+    <div class="pills" id="boards"></div>
+  </div>
+  <button class="stop" onclick="stop()">STOP</button>
+</div>
+
+<div class="grid">
+
+  <div class="card" id="armcard">
+    <h2>Arm</h2>
+    <label class="ack">
+      <input type="checkbox" id="ack">
+      <span>I am at the machine right now, the envelope is clear, and my hand is on the
+      E-stop.
+      <div class="fa">من همین الان کنار دستگاهم، مسیر حرکت خالی است و دستم روی E-stop است.</div>
+      </span>
+    </label>
+    <button class="arm off" id="armbtn" onclick="arm()">ARM — commands will move the machine</button>
+    <div class="note" id="armnote"></div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry jog · X / Y</h2>
+    <div class="chips" id="steps"></div>
+    <div class="pad">
+      <button class="sp"></button>
+      <button onclick="jog('y',+1)">Y +</button>
+      <button class="sp"></button>
+      <button onclick="jog('x',-1)">X −</button>
+      <button onclick="home()">Home</button>
+      <button onclick="jog('x',+1)">X +</button>
+      <button class="sp"></button>
+      <button onclick="jog('y',-1)">Y −</button>
+      <button class="sp"></button>
+    </div>
+    <div class="note">Travel is −660 … 0 mm in X and −430 … 0 mm in Y.
+      <strong>Neither board enforces a limit</strong> — the only check is this console's.</div>
+  </div>
+
+  <div class="card">
+    <h2>Position</h2>
+    <div class="read" id="pos">—</div>
+    <div class="note">Tracked by accumulating jogs from the home corner. Telemetry only
+      streams <strong>while the machine is moving</strong>, so there is no absolute
+      position to read at rest. If anything else moves the gantry, re-home to resync.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Scale check — turns a read number into a measured one</h2>
+    <div class="row">
+      <div class="f"><label for="cmd">Commanded (mm)</label>
+        <input type="number" id="cmd" value="50" step="0.01"></div>
+      <div class="f"><label for="meas">Measured with a ruler (mm)</label>
+        <input type="number" id="meas" step="0.01" placeholder="—"></div>
+      <button onclick="measure()">Compare</button>
+    </div>
+    <div class="log" id="mout" style="margin-top:12px">Command a known distance, measure the
+real travel, enter both. The telemetry agreeing only proves the board is self-consistent;
+the ruler is what proves the scale.</div>
+  </div>
+
+  <div class="card">
+    <h2>Head board · lifts, rotations, valves</h2>
+    <div class="pad" style="max-width:none;grid-template-columns:1fr">
+      <button disabled>Z lift — unavailable</button>
+      <button disabled>Rotation — unavailable</button>
+      <button disabled>Vacuum / purge — unavailable</button>
+    </div>
+    <div class="note">Not because the grammar is unknown — it is. Because there is no single
+      Z or R axis (<b id="nz">12</b> of each, one per nozzle) and the wire value is motor
+      <strong>steps</strong>, whose scale is read from the machine's config and never
+      measured. A guessed lift scale is the nozzle driven into the board.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Calibration confidence</h2>
+    <table id="scales"><thead><tr><th>Axis</th><th>Scale</th><th>Evidence</th></tr></thead>
+    <tbody></tbody></table>
+  </div>
+
+  <div class="card span">
+    <h2>Last action</h2>
+    <div class="log" id="last">—</div>
+  </div>
+
+  <div class="card span">
+    <h2>Standing safety residuals</h2>
+    <table id="res"><tbody></tbody></table>
+    <div class="note">The E-stop is fitted and works — it cuts the motor power path. This
+      console can neither see it nor trigger it. <strong>It needs a person.</strong> With two
+      boards, it is also the only thing that stops both: STOP above reaches the gantry only.</div>
+  </div>
+
+</div>
 </div>
 <script>
-let inc=1;const incs=[0.1,1,5,10,50];
-const incEl=document.getElementById('inc');
-incs.forEach(v=>{const b=document.createElement('button');b.textContent=v;b.onclick=()=>{inc=v;draw();};b.dataset.v=v;incEl.appendChild(b);});
-function draw(){[...incEl.children].forEach(b=>b.classList.toggle('on',+b.dataset.v===inc));}
-async function refresh(s){const r=s||await (await fetch('/api/status')).json();
-  document.getElementById('px').textContent=r.x.toFixed(2);
-  document.getElementById('py').textContent=r.y.toFixed(2);
-  document.getElementById('ipline').textContent='controller '+r.ip;
-  document.getElementById('last').textContent=r.last||'';
-  const b=document.getElementById('banner');
-  b.className='banner '+(r.armed?'armed':'dry');
-  b.textContent=r.armed?'⚠ ARMED — buttons move the machine':'DRY RUN — server not armed (restart with --arm)';}
-async function jog(ax,s){const mm=(s*inc);
-  const r=await (await fetch('/api/jog?axis='+ax+'&mm='+mm,{method:'POST'})).json();refresh(r);}
-document.querySelectorAll('.pad [data-ax]').forEach(b=>b.onclick=()=>jog(b.dataset.ax,+b.dataset.s));
-document.getElementById('home').onclick=async()=>{const r=await (await fetch('/api/home',{method:'POST'})).json();refresh(r);};
-draw();refresh();setInterval(()=>refresh(),2000);
+let step = 1, armed = false;
+const STEPS = [0.1, 1, 5, 10, 50];
+
+function chips(){
+  document.getElementById('steps').innerHTML = STEPS.map(v =>
+    `<button class="chip" aria-pressed="${v===step}" onclick="setStep(${v})">${v} mm</button>`
+  ).join('');
+}
+function setStep(v){ step = v; chips(); }
+
+async function api(path){
+  const r = await fetch(path, {method:'POST'});
+  const j = await r.json().catch(() => ({}));
+  if (j.error) { document.getElementById('last').textContent = 'refused: ' + j.error; return null; }
+  paint(j); return j;
+}
+function jog(axis, sign){ api(`/api/jog?axis=${axis}&mm=${sign*step}`); }
+function home(){ api('/api/home'); }
+function stop(){ api('/api/stop'); }
+function arm(){
+  const ack = document.getElementById('ack').checked;
+  if (!armed && !ack) {
+    document.getElementById('armnote').textContent =
+      'Tick the acknowledgement first. Nothing arms without a person at the machine.';
+    return;
+  }
+  api(`/api/arm?on=${armed ? 0 : 1}&ack=${ack ? 1 : 0}`);
+}
+
+async function measure(){
+  const c = document.getElementById('cmd').value;
+  const m = document.getElementById('meas').value;
+  const r = await fetch(`/api/measure?commanded=${c}&measured=${m}`, {method:'POST'});
+  const j = await r.json();
+  const out = document.getElementById('mout');
+  if (j.error) { out.textContent = 'refused: ' + j.error; return; }
+  out.textContent =
+    `commanded ${j.commanded_mm} mm, measured ${j.measured_mm} mm\n` +
+    `error ${j.error_pct > 0 ? '+' : ''}${j.error_pct}%\n` +
+    `configured ${j.configured_pulses_per_mm} pulses/mm · implied ${j.implied_pulses_per_mm}\n\n` +
+    `${j.verdict}`;
+}
+
+function paint(s){
+  if (!s) return;
+  armed = !!s.armed;
+  const b = document.getElementById('armbtn');
+  b.className = 'arm ' + (armed ? 'on' : 'off');
+  b.textContent = armed ? 'ARMED — click to disarm' : 'ARM — commands will move the machine';
+  document.getElementById('root').classList.toggle('live', armed);
+  document.getElementById('armnote').textContent = armed
+    ? 'Armed by ' + s.armed_by + '. Every command below now moves a real gantry.'
+    : 'Disarmed. Every command is a dry run — it reports the datagram and sends nothing.';
+  document.getElementById('pos').innerHTML =
+    `X ${(+s.x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+s.y).toFixed(2)} <span>mm</span>`;
+  if (s.last) document.getElementById('last').textContent = s.last;
+}
+
+async function boot(){
+  chips();
+  const m = await (await fetch('/api/machine')).json();
+  document.getElementById('boards').innerHTML = m.boards.map(b =>
+    `<span class="pill"><b>${b.vendor}</b> · bus ${b.bus} · ${b.addr}</span>`).join('');
+  document.getElementById('nz').textContent = m.nozzles;
+  document.querySelector('#scales tbody').innerHTML = m.scales.map(s => {
+    const v = s.pulses_per_mm !== undefined
+      ? `${s.pulses_per_mm} pulses/mm` : `${s.pulses_per_deg} pulses/deg`;
+    const cls = s.confidence.startsWith('confirmed') ? 'ok'
+              : s.confidence.startsWith('self') ? 'warn' : 'bad';
+    return `<tr><td>${s.axis}</td><td class="num">${v}</td>
+            <td><span class="b ${cls}">${s.confidence}</span></td></tr>`;
+  }).join('');
+  document.querySelector('#res tbody').innerHTML = m.residuals.map(r =>
+    `<tr><td><span class="b bad">${r.name}</span></td><td>${r.detail}</td></tr>`).join('');
+  paint(await (await fetch('/api/status')).json());
+  setInterval(async () => { if (!document.hidden) paint(await (await fetch('/api/status')).json()); }, 2000);
+}
+boot();
 </script></body></html>"##;

@@ -349,8 +349,14 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
             None => format!("sent {cmd} · no telemetry (host must be 192.168.1.106)"),
         };
     } else {
+        // ⚠ This message is the one an operator reads at the exact moment they are
+        // wondering why nothing moved, so it has to name the control that fixes it.
+        // It used to say "re-run server with --arm", which stopped being true when
+        // arming moved into the browser — and a wrong instruction here reads as a
+        // broken console.
         s.last = format!(
-            "DRY RUN — would send {cmd} ({}) · re-run server with --arm to move",
+            "DRY RUN — would send {cmd} ({}) · nothing was sent. \
+             Tick the acknowledgement and press ARM to move the machine.",
             dir(axis, mm)
         );
     }
@@ -617,7 +623,20 @@ async function api(path){
   if (j.error) { document.getElementById('last').textContent = 'refused: ' + j.error; return null; }
   paint(j); return j;
 }
-function jog(axis, sign){ api(`/api/jog?axis=${axis}&mm=${sign*step}`); }
+async function jog(axis, sign){
+  const r = await api(`/api/jog?axis=${axis}&mm=${sign*step}`);
+  // A dry run is correct behaviour, not a fault -- but it looks like a dead console
+  // unless the thing that would change it is pointed at.
+  if (r && !r.armed) nudgeArm();
+}
+function nudgeArm(){
+  const c = document.getElementById('armcard');
+  c.scrollIntoView({behavior:'smooth', block:'center'});
+  c.animate(
+    [{outline:'3px solid var(--warn)'},{outline:'3px solid transparent'}],
+    {duration:1400, iterations:2}
+  );
+}
 function home(){ api('/api/home'); }
 function stop(){ api('/api/stop'); }
 function arm(){

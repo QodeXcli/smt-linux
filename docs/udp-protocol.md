@@ -1806,10 +1806,24 @@ box. So `71300p` carries `300` exactly as the file writes it.
 position; `51p` on `:2000` is the first Z-reset group. So are `52`, `61`, `71`, `81`, `91`.
 The key is the triple (port, code, letter), never the digits.
 
-**The pauses are not uniform.** Seven of the twenty-two gaps carry no pause at all, and no
-rule fits which — it does not track board changes or group boundaries. Reproducing this
-with one delay everywhere would not be the same sequence, so `ParameterUpload::steps()`
-pins the pattern literally and a test asserts the exact indices.
+**The pauses are not uniform, and a rule nearly explains them.** Seven of the twenty-two
+gaps carry no pause. The rule: *pause between two consecutive sends to the **same** board,
+none when the next crosses to the other* — which makes physical sense (two sockets, two
+destinations, independent queues) and also explains the other sequences, whose 58 ms and
+38 ms both sit between same-board pairs.
+
+⚠ It holds for **twenty of the twenty-two** gaps here and fails at exactly two: steps 2→3
+(`:1000` → `:2000`) and 6→7 (`:2000` → `:1000`) carry a pause where the rule predicts none.
+Either those two rows of the trace are mis-transcribed or the rule has exceptions, and that
+is not decidable from here.
+
+So `ParameterUpload::steps()` encodes the **observed pattern**, not the rule, and a test
+asserts both — the literal pauses *and* the two places the rule disagrees — so that nobody
+tidies the table into the rule and silently drops them. Being wrong toward a longer pause
+costs 8 ms; being wrong toward a shorter one risks a datagram the board never sees, and
+this is the sequence that tells it where to stop.
+
+The delay *value* still has no rule: 8, 38 and 58 ms in three different sequences.
 
 #### One number worth looking at twice
 

@@ -1742,12 +1742,31 @@ mod tests {
 
     #[test]
     fn the_parameter_pauses_are_the_vendors_uneven_pattern() {
-        // Seven of the twenty-two gaps carry no pause. One uniform delay would not be
-        // the same sequence, and no rule fits the pattern -- so it is pinned literally.
+        // Seven of the twenty-two gaps carry no pause, and the pattern is pinned
+        // literally rather than derived, for the reason the next assertion shows.
         let steps = ParameterUpload::as_read().steps();
         let zero: Vec<usize> =
             steps.iter().enumerate().filter(|(_, s)| s.pause.is_zero()).map(|(i, _)| i).collect();
         assert_eq!(zero, vec![7, 9, 13, 15, 17, 19, 21, 22]);
+
+        // A rule very nearly fits: pause between two consecutive sends to the SAME board,
+        // none when the next crosses to the other. It also explains the purge sequence's
+        // 58 ms and the camera sequence's 38 ms, both between same-board pairs. It holds
+        // for twenty of these twenty-two gaps -- and fails at exactly two, asserted here
+        // so nobody simplifies the table into the rule and quietly drops them.
+        let crosses_boards: Vec<usize> = steps
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w.first().map(|a| a.controller) != w.get(1).map(|b| b.controller))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(crosses_boards, vec![1, 5, 7, 9, 13, 15, 17, 19, 21]);
+        for exception in [1usize, 5] {
+            assert!(
+                steps.get(exception).is_some_and(|s| !s.pause.is_zero()),
+                "step {exception} crosses boards and still pauses -- the rule's exception"
+            );
+        }
         // Four distinct vendor pauses now exist across four sequences. None of them is a
         // general rate limit, and asserting they differ keeps one from becoming the others.
         assert_eq!(VENDOR_PARAM_STEP_GAP.as_millis(), 8);

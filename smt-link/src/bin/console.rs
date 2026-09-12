@@ -29,7 +29,9 @@
 //! this console, re-home to resync. `Z`/`R` are not wired — their port-2000 grammar is not
 //! captured. The hardware E-stop is the only real stop; nothing here substitutes for it.
 
-use smt_contract::migration::PulseEquivalents;
+use smt_contract::migration::{
+    PulseEquivalents, LEGACY_X_LIMIT_MM, LEGACY_Y_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM,
+};
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
     encode_gantry_jog_stop, parse_telemetry, Axis, ControllerId, MachineLink, NOZZLE_COUNT,
@@ -344,9 +346,51 @@ fn route(
     }
 }
 
+/// The travel envelope this console will not command outside of.
+///
+/// ⚠ **This is the only travel check that exists.** Neither controller enforces one
+/// (`SafetyResidual::NoControllerSideTravelLimit`), so nothing catches a mistake here.
+///
+/// The negative bounds are the machine's own, agreed by two independent sources: the
+/// legacy report and line 8 of `贴片机运行参数.txt`. The positive bound is **provisional**
+/// — the machine's documented positive travel is unknown, and its initial stop position is
+/// +113.33 mm, which is already past this bound. So this refusal can be wrong in the
+/// restrictive direction, and says so when it fires.
+const fn envelope(axis: Axis) -> (f64, f64) {
+    match axis {
+        Axis::X => (LEGACY_X_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM),
+        Axis::Y => (LEGACY_Y_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM),
+        // Not commandable here at all; the bound is irrelevant but must be finite.
+        Axis::Z | Axis::R => (0.0, 0.0),
+    }
+}
+
 fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'static str, String) {
     let cmd = String::from_utf8_lossy(&smt_link::udp::encode_jog(axis, mm)).into_owned();
     let mut s = state.lock().unwrap();
+
+    // Where the gantry actually is, preferring what the board says over what this console
+    // has commanded. A move is refused on the position, not on the step: +50 mm is fine
+    // at -400 and off the end at 0.
+    let here = {
+        let from_board =
+            s.live.lock().ok().and_then(|l| {
+                l.last_rx.map(|_| if matches!(axis, Axis::Y) { l.y_mm } else { l.x_mm })
+            });
+        from_board.unwrap_or(if matches!(axis, Axis::Y) { s.y } else { s.x })
+    };
+    let (lo, hi) = envelope(axis);
+    let target = here + mm;
+    if target < lo || target > hi {
+        s.last = format!(
+            "REFUSED {cmd} · {} {here:+.2} mm {mm:+.2} = {target:+.2} mm, outside {lo:+.0} … \
+             {hi:+.0}. Nothing was sent. (The upper bound is provisional — the machine's \
+             positive travel is undocumented. Neither board enforces any limit, so this \
+             check is the only one there is.)",
+            axis.letter()
+        );
+        return ("200 OK", "application/json", status_json_locked(&s));
+    }
     if s.armed {
         if let Err(e) = s.link.jog(axis, mm) {
             s.last = format!("send error: {e}");

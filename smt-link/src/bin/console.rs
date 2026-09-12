@@ -221,8 +221,9 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
             Axis::X => s.x += mm,
             Axis::Y => s.y += mm,
             // Z and R are on the head board and `jog` refuses them above, so this arm is
-            // unreachable today. It stays explicit rather than a catch-all so that
-            // whoever captures the head grammar is made to decide how to track them.
+            // unreachable. It stays explicit rather than a catch-all: the head grammar is
+            // known now, but a head position is per-nozzle and in steps, so whoever wires
+            // `MachineLink::head_steps` in here is made to decide what it means to track.
             Axis::Z | Axis::R => {}
         }
         // drain telemetry until the move-complete 'd' marker or a short deadline

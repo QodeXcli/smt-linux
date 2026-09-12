@@ -26,11 +26,42 @@
 //! board owns each axis and [`MachineLink`] routes by it, so a command can no longer
 //! reach the wrong board.
 //!
-//! **The Head board's grammar is still uncaptured.** We know where to send a Z or R
-//! command; we do not know what it should say. [`MachineLink::jog`] therefore *refuses*
-//! Z and R by name rather than sending the X/Y encoding speculatively at a board that
-//! drives the nozzle into the work. Closing that needs a port-2000 capture against
-//! `192.168.2.116` (`docs/CAPTURE-GUIDE.md`).
+//! # The head board's grammar, recovered from the vendor's IL (2026-09-12)
+//!
+//! It is no longer uncaptured, and it was never going to come from a capture: it came
+//! out of the vendor application's own IL, which is better than a sample because it is
+//! exhaustive (`docs/udp-protocol.md` §10.6). Every head datagram is
+//!
+//! ```text
+//! String.Concat("00", <int32>.ToString(), "<letter>")  ->  ASCII  ->  192.168.2.116:2000
+//! ```
+//!
+//! The letter is a **suffix and it names a nozzle**, not an axis: twelve upper-case
+//! letters address the twelve lifts and twelve lower-case letters address the twelve
+//! rotations ([`HeadTarget`]). Direction is not in the letter — it is the **sign of the
+//! integer**; the vendor's jog-up and jog-down handlers differ by a single `neg` opcode
+//! across 3 400 bytes of otherwise identical IL.
+//!
+//! **So Z and R are still refused by [`MachineLink::jog`], for a different and now
+//! correct reason.** Two of them, in fact:
+//!
+//! 1. There is no single Z axis and no single R axis to jog. There are twelve of each,
+//!    addressed per nozzle — so [`Axis::Z`] and [`Axis::R`] are the wrong shape for this
+//!    machine, not merely unencodable. [`encode_head`] is the shape that fits.
+//! 2. The integer is in **motor steps**, and the two scale factors that convert
+//!    millimetres and degrees into steps live in the vendor's *runtime configuration*,
+//!    not in its binary. A guessed scale on a lift is not a wrong number, it is the
+//!    nozzle driven into the board.
+//!
+//! [`MachineLink::head_steps`] therefore takes steps the caller supplies and states so in
+//! its name. There is no millimetre-level head API until those two numbers are measured
+//! or supplied (`docs/VENDOR-REQUEST.md` Priority 2).
+//!
+//! ⚠ One thing the vendor host does that this module deliberately does not: its sender
+//! ends in `catch (Object) { }`, so a datagram that never leaves the host looks exactly
+//! like one that arrived. [`MachineLink::send_raw`] reports short writes and socket
+//! errors instead. A silent send is indistinguishable from a dead link, and on a machine
+//! whose only real stop is a person's hand that distinction is worth keeping.
 //!
 //! ## ⚠ A jog moves the machine
 //!
@@ -71,13 +102,15 @@ pub enum Axis {
     X,
     /// Gantry Y (command letter `y`). Confirmed: capture `151`.
     Y,
-    /// Nozzle Z (command letter `z`). **On the Head board, and its grammar is not
-    /// captured.** The `00`-prefix/0.01 mm encoding below is the X/Y family assumed to
-    /// carry over; that assumption has never been tested, and it would now be tested
-    /// against a *different board*. See `docs/udp-protocol.md` §9.6.
+    /// Nozzle Z — kept for the migration's sake and **not commandable through this
+    /// enum**. The vendor's IL shows no `z` letter on the head board at all: there are
+    /// twelve lifts addressed by twelve upper-case letters ([`HeadTarget::Lift`]). A
+    /// single `Axis::Z` is the wrong shape for this machine. See `docs/udp-protocol.md`
+    /// §10.6.
     Z,
-    /// Nozzle rotation R (command letter `r`). Same board and the same open question as
-    /// [`Axis::Z`], plus the sign convention is itself an open migration gap.
+    /// Nozzle rotation R — same story as [`Axis::Z`]: twelve rotations, twelve
+    /// lower-case letters ([`HeadTarget::Rotation`]), and the sign convention is still
+    /// an open migration gap.
     R,
 }
 
@@ -106,13 +139,16 @@ impl Axis {
         }
     }
 
-    /// Whether this axis's datagram grammar has been confirmed on the wire.
+    /// Whether this axis can be commanded as one axis, by millimetres, through
+    /// [`MachineLink::jog`].
     ///
-    /// ⚠ False for Z and R. A command for an unconfirmed axis is refused rather than
-    /// guessed: the head board drives a nozzle into the board and the feeders, and a
-    /// wrong datagram there is not a wrong number, it is a crash.
+    /// ⚠ False for Z and R, and no longer because their grammar is unknown — it is known
+    /// (§10.6). It is false because they are not single axes on this machine (twelve of
+    /// each, per nozzle) and because the millimetre-to-step scale is vendor runtime
+    /// configuration that is not in the binary. Use [`encode_head`] and
+    /// [`MachineLink::head_steps`], which say "steps" out loud.
     #[must_use]
-    pub const fn grammar_is_captured(self) -> bool {
+    pub const fn is_directly_commandable(self) -> bool {
         matches!(self, Axis::X | Axis::Y)
     }
 }
@@ -165,6 +201,11 @@ pub fn encode_rail(units: i64) -> Vec<u8> {
 
 /// Encode a relative jog exactly as the vendor host does: `00` + signed(mm × 100) +
 /// axis-letter, ASCII, one datagram. `encode_jog(Axis::X, 10.0)` is `b"001000x"`.
+///
+/// ⚠ Meaningful for [`Axis::X`] and [`Axis::Y`] only. Passing [`Axis::Z`] or [`Axis::R`]
+/// produces bytes with a `z` or `r` letter that the head board has no case for — the
+/// vendor's IL shows twelve upper- and twelve lower-case letters there and no `z` at all.
+/// [`MachineLink::jog`] refuses those axes; [`encode_head`] is what the head board reads.
 #[must_use]
 pub fn encode_jog(axis: Axis, mm: f64) -> Vec<u8> {
     let units = (mm * f64::from(UNITS_PER_MM)).round() as i64;
@@ -181,6 +222,127 @@ pub fn encode_jog(axis: Axis, mm: f64) -> Vec<u8> {
 #[must_use]
 pub fn encode_move_xy(x_units: i64, y_units: i64) -> Vec<u8> {
     format!("20{x_units}x{y_units}y").into_bytes()
+}
+
+/// How many nozzles the head carries — and therefore how many lifts and how many
+/// rotations the head board addresses separately.
+///
+/// Twelve, from three sources that agree and were gathered independently: the vendor
+/// host's nozzle selector is a twelve-way `switch` on a combo box, its decrypted string
+/// table carries `Z1不在原点！` through `Z12不在原点！` ("Z*n* is not at origin"), and
+/// `smt_contract::head::HeadBank` already models twelve head positions.
+pub const NOZZLE_COUNT: u8 = 12;
+
+/// Which nozzle a head-board datagram addresses. 1-based, to match the `Z1`…`Z12` the
+/// operator sees in the vendor software and in `smt_contract::head`.
+///
+/// ⚠ The vendor's own combo box is **0-based** — its `SelectedIndex` 0 selects nozzle 1
+/// and letter `A`/`a`. [`NozzleIndex::from_vendor_selected_index`] is the one place that
+/// conversion happens, so an off-by-one can only be wrong in a single, tested spot.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NozzleIndex(u8);
+
+impl NozzleIndex {
+    /// Build from a 1-based nozzle number. `None` outside `1..=NOZZLE_COUNT`.
+    #[must_use]
+    pub const fn new(one_based: u8) -> Option<Self> {
+        if one_based >= 1 && one_based <= NOZZLE_COUNT {
+            Some(Self(one_based))
+        } else {
+            None
+        }
+    }
+
+    /// Build from the vendor combo box's 0-based `SelectedIndex`.
+    #[must_use]
+    pub const fn from_vendor_selected_index(zero_based: u8) -> Option<Self> {
+        if zero_based < NOZZLE_COUNT {
+            Some(Self(zero_based + 1))
+        } else {
+            None
+        }
+    }
+
+    /// The 1-based nozzle number, as the operator reads it.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// What one head-board datagram addresses: a nozzle's lift, or a nozzle's rotation.
+///
+/// The letter is a **suffix that names the nozzle and the kind of motion**, never the
+/// direction. Direction is the sign of the integer that precedes it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeadTarget {
+    /// This nozzle's Z lift — upper-case letter.
+    Lift(NozzleIndex),
+    /// This nozzle's rotation — lower-case letter.
+    Rotation(NozzleIndex),
+}
+
+impl HeadTarget {
+    /// The ASCII letter the head board expects as the datagram's suffix.
+    ///
+    /// ⚠ The alphabet **skips `K` and `L`** (…`I`, `J`, `M`, `N`). That is what the
+    /// vendor's twelve-way switch does, verbatim; whether the gap means anything about
+    /// the head's physical layout is not answerable from the IL and is asked in
+    /// `docs/VENDOR-REQUEST.md` Priority 3b.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            HeadTarget::Lift(n) => match n.get() {
+                1 => 'A',
+                2 => 'B',
+                3 => 'C',
+                4 => 'D',
+                5 => 'E',
+                6 => 'F',
+                7 => 'G',
+                8 => 'H',
+                9 => 'I',
+                10 => 'J',
+                11 => 'M',
+                // NozzleIndex is only ever built inside 1..=NOZZLE_COUNT, so nozzle 12.
+                _ => 'N',
+            },
+            HeadTarget::Rotation(n) => match n.get() {
+                1 => 'a',
+                2 => 'b',
+                3 => 'c',
+                4 => 'd',
+                5 => 'e',
+                6 => 'f',
+                7 => 'g',
+                8 => 'h',
+                9 => 'i',
+                10 => 'j',
+                11 => 'm',
+                _ => 'n',
+            },
+        }
+    }
+
+    /// The nozzle this datagram addresses.
+    #[must_use]
+    pub const fn nozzle(self) -> NozzleIndex {
+        match self {
+            HeadTarget::Lift(n) | HeadTarget::Rotation(n) => n,
+        }
+    }
+}
+
+/// Encode one head-board datagram: `00` + signed **motor steps** + the target's letter,
+/// ASCII, exactly as the vendor host's `String.Concat("00", i.ToString(), letter)`.
+///
+/// ⚠ `steps` is in motor steps, not millimetres and not degrees. The two scale factors
+/// that would convert them are vendor *runtime configuration* and are not present in the
+/// binary, so this function cannot apply them and deliberately does not pretend to. A
+/// guessed lift scale drives the nozzle into the board.
+#[must_use]
+pub fn encode_head(target: HeadTarget, steps: i64) -> Vec<u8> {
+    format!("00{steps}{}", target.letter()).into_bytes()
 }
 
 /// Live X/Y position parsed from a `:6666` telemetry datagram, in millimetres.
@@ -267,12 +429,14 @@ impl UdpLink {
 /// Why a command could not be sent.
 #[derive(Debug)]
 pub enum LinkRefusal {
-    /// The axis's datagram grammar has never been captured, so there is nothing honest
-    /// to send.
+    /// The axis is on the head board and cannot be commanded as one axis by millimetres.
     ///
-    /// ⚠ This is Z and R today. The refusal is the point: the head board drives the
-    /// nozzle, and a guessed datagram there crashes it into the board or a feeder.
-    GrammarNotCaptured(Axis),
+    /// ⚠ This is Z and R, and the reason changed on 2026-09-12 without the refusal
+    /// changing: the grammar is now known (§10.6), but there is no single Z or R to jog
+    /// — twelve of each, addressed per nozzle — and the millimetre-to-step scale is
+    /// vendor runtime configuration absent from the binary. Use [`encode_head`] with a
+    /// [`HeadTarget`] and steps you actually know.
+    HeadAxisNeedsNozzleAndScale(Axis),
     /// The socket failed.
     Io(io::Error),
 }
@@ -280,12 +444,15 @@ pub enum LinkRefusal {
 impl std::fmt::Display for LinkRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            LinkRefusal::GrammarNotCaptured(axis) => write!(
+            LinkRefusal::HeadAxisNeedsNozzleAndScale(axis) => write!(
                 f,
-                "{} is on the {} and its datagram grammar is not captured; \
-                 capture port {} on the head board before commanding it",
+                "{} is on the {}: there is no single {} axis to jog — {} of each, \
+                 addressed per nozzle — and the millimetre-to-step scale is not known. \
+                 Use encode_head(HeadTarget, steps) on port {}",
                 axis.letter(),
                 axis.controller().describe(),
+                axis.letter(),
+                NOZZLE_COUNT,
                 HEAD_CMD_PORT
             ),
             LinkRefusal::Io(e) => write!(f, "link I/O: {e}"),
@@ -360,14 +527,30 @@ impl MachineLink {
     /// Jog an axis, routed to whichever board owns it. **Moves the machine.**
     ///
     /// # Errors
-    /// [`LinkRefusal::GrammarNotCaptured`] for Z and R — see the module docs. Otherwise
-    /// the socket error.
+    /// [`LinkRefusal::HeadAxisNeedsNozzleAndScale`] for Z and R — see the module docs.
+    /// Otherwise the socket error.
     pub fn jog(&self, axis: Axis, mm: f64) -> Result<(), LinkRefusal> {
-        if !axis.grammar_is_captured() {
-            return Err(LinkRefusal::GrammarNotCaptured(axis));
+        if !axis.is_directly_commandable() {
+            return Err(LinkRefusal::HeadAxisNeedsNozzleAndScale(axis));
         }
         self.send_raw(axis.controller(), &encode_jog(axis, mm))?;
         Ok(())
+    }
+
+    /// Send one head-board command: a nozzle's lift or rotation, by **motor steps**.
+    /// **Moves the machine.**
+    ///
+    /// Steps, not millimetres, and the name says so: the scale factors that would make a
+    /// millimetre API possible are vendor runtime configuration and are not known here
+    /// (`docs/VENDOR-REQUEST.md` Priority 2). Direction is the sign of `steps`.
+    ///
+    /// ⚠ A lift command moves a nozzle toward the board. The E-stop stops it and needs a
+    /// person's hand; nothing here stops anything by itself.
+    ///
+    /// # Errors
+    /// The socket error, or [`io::ErrorKind::WriteZero`] on a short datagram.
+    pub fn head_steps(&self, target: HeadTarget, steps: i64) -> io::Result<()> {
+        self.send_raw(ControllerId::Head, &encode_head(target, steps))
     }
 
     /// Receive one datagram, reporting **which board sent it**.
@@ -582,12 +765,12 @@ mod tests {
 
     #[test]
     fn only_the_captured_axes_may_be_commanded() {
-        assert!(Axis::X.grammar_is_captured());
-        assert!(Axis::Y.grammar_is_captured());
+        assert!(Axis::X.is_directly_commandable());
+        assert!(Axis::Y.is_directly_commandable());
         // ⚠ The head board drives the nozzle into the board and the feeders. A guessed
         // datagram there is a crash, not a wrong number.
-        assert!(!Axis::Z.grammar_is_captured());
-        assert!(!Axis::R.grammar_is_captured());
+        assert!(!Axis::Z.is_directly_commandable());
+        assert!(!Axis::R.is_directly_commandable());
     }
 
     #[test]
@@ -615,10 +798,10 @@ mod tests {
             Err(_) => return,
         };
         match link.jog(Axis::Z, 1.0) {
-            Err(LinkRefusal::GrammarNotCaptured(axis)) => {
+            Err(LinkRefusal::HeadAxisNeedsNozzleAndScale(axis)) => {
                 assert_eq!(axis, Axis::Z);
                 // The message must tell the operator what closes it.
-                let text = LinkRefusal::GrammarNotCaptured(Axis::Z).to_string();
+                let text = LinkRefusal::HeadAxisNeedsNozzleAndScale(Axis::Z).to_string();
                 assert!(text.contains("2000"), "say which port to capture: {text}");
                 assert!(text.contains("head board"), "say which board: {text}");
             }
@@ -627,9 +810,68 @@ mod tests {
     }
 
     #[test]
-    fn jog_z_inferred_encoding() {
-        assert_eq!(encode_jog(Axis::Z, 1.0), b"00100z");
-        assert_eq!(encode_jog(Axis::Z, -1.0), b"00-100z");
+    fn head_datagrams_match_the_vendor_concatenation() {
+        // String.Concat("00", i.ToString(), letter) -- read out of the vendor's IL, not
+        // inferred from the X/Y family.
+        let n1 = NozzleIndex::new(1).unwrap();
+        assert_eq!(encode_head(HeadTarget::Lift(n1), 100), b"00100A");
+        assert_eq!(encode_head(HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn direction_is_the_sign_of_the_integer_not_a_different_letter() {
+        // The vendor's jog-up and jog-down handlers differ by one `neg` opcode across
+        // 3 400 bytes of otherwise identical IL. Same letter, opposite sign.
+        let n = NozzleIndex::new(5).unwrap();
+        assert_eq!(encode_head(HeadTarget::Lift(n), 250), b"00250E");
+        assert_eq!(encode_head(HeadTarget::Lift(n), -250), b"00-250E");
+    }
+
+    #[test]
+    fn the_letter_alphabet_skips_k_and_l() {
+        let letters: Vec<char> = (1..=NOZZLE_COUNT)
+            .map(|i| HeadTarget::Lift(NozzleIndex::new(i).unwrap()).letter())
+            .collect();
+        assert_eq!(letters, vec!['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'M', 'N']);
+        assert!(!letters.contains(&'K'));
+        assert!(!letters.contains(&'L'));
+
+        let lower: Vec<char> = (1..=NOZZLE_COUNT)
+            .map(|i| HeadTarget::Rotation(NozzleIndex::new(i).unwrap()).letter())
+            .collect();
+        assert_eq!(lower, vec!['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'm', 'n']);
+    }
+
+    #[test]
+    fn the_vendor_selector_is_zero_based_and_ours_is_not() {
+        // SelectedIndex 0 picks nozzle 1 and letter A. This is the only place that
+        // conversion happens, so an off-by-one can only be wrong here.
+        let first = NozzleIndex::from_vendor_selected_index(0).unwrap();
+        assert_eq!(first.get(), 1);
+        assert_eq!(HeadTarget::Lift(first).letter(), 'A');
+
+        let last = NozzleIndex::from_vendor_selected_index(NOZZLE_COUNT - 1).unwrap();
+        assert_eq!(last.get(), NOZZLE_COUNT);
+        assert_eq!(HeadTarget::Lift(last).letter(), 'N');
+
+        assert!(NozzleIndex::from_vendor_selected_index(NOZZLE_COUNT).is_none());
+        assert!(NozzleIndex::new(0).is_none());
+        assert!(NozzleIndex::new(NOZZLE_COUNT + 1).is_none());
+    }
+
+    #[test]
+    fn the_inferred_z_letter_is_not_what_the_head_board_reads() {
+        // Kept as a standing reminder: `00100z` was a plausible inference from the X/Y
+        // family and it was wrong. No head letter is `z`.
+        let inferred = encode_jog(Axis::Z, 1.0);
+        assert_eq!(inferred, b"00100z");
+        let real: Vec<Vec<u8>> = (1..=NOZZLE_COUNT)
+            .flat_map(|i| {
+                let n = NozzleIndex::new(i).unwrap();
+                [encode_head(HeadTarget::Lift(n), 100), encode_head(HeadTarget::Rotation(n), 100)]
+            })
+            .collect();
+        assert!(!real.contains(&inferred));
     }
 
     // Ground truth: capture `size`, docs/udp-protocol.md §9.5.

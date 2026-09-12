@@ -554,13 +554,102 @@ library), `气动飞达` / `电动飞达` (pneumatic / electric feeder), `fd打�
 `fd连打` (feeder open / edit / calibrate / repeat-fire), `Z数据超限，请检查！` (Z value out
 of range), `限位报警，请先复位解除报警` (limit alarm — reset to clear).
 
-**What is still not known**, and cannot be settled by more of this kind of work: which
-letter is Z, which is the rotation, and which datagram goes to which port. Co-occurrence
-cannot answer that; only the concatenation order in the IL, or a capture, can. The capture
-is the authority either way — a literal says what the vendor intended, the wire says what
-it built.
+**What was still not known at the time of writing**: which letter is Z, which is the
+rotation, and which datagram goes to which port. Co-occurrence could not answer that. The
+concatenation order in the IL could, and did, the same day — **§10.6 supersedes this
+paragraph**. The hypotheses above were tested there rather than left standing: the
+upper/lower-case split held, and `k`/`q` and the `00<1…24>` bank are still untested.
 
-⚠ When that capture is taken it is taken with the nozzle parked, nothing underneath, and a
+⚠ When a capture is taken it is taken with the nozzle parked, nothing underneath, and a
 hand on the E-stop — which is single-channel, has no external device monitoring and no
 guard interlock, and **needs a person**: nothing stops this machine automatically except
 software that may itself have failed.
+
+### 10.6 The head grammar, read out of the IL (2026-09-12)
+
+§10.5 said the remaining questions needed "the concatenation order in the IL, or a
+capture". It was the IL, and it is **better evidence than a capture**: a capture is a
+sample of what somebody happened to press, the IL is every branch the vendor ever wrote.
+
+Method: disassemble, then fold the constant-loading idiom at each decryptor call site back
+into its literal. The idiom is not only `ldc.i4 A; ldc.i4 B; xor` — it also uses `shl`,
+`not`, `add` and `sub`, so folding it needs a small stack evaluator rather than a pattern
+match. With that, 32 of 32 sites in the first handler folded, none failed.
+
+**Every head datagram has one shape:**
+
+```text
+String.Concat("00", <int32>.ToString(), "<letter>")  ->  HrShw6BXJ(payload)
+```
+
+The letter is a **suffix**, and `"00"` is a fixed header — the §10.1 shape, confirmed from
+a second direction.
+
+**The sender resolves the port question outright**, with no capture needed:
+
+| method | address | port | used by |
+|---|---|---|---|
+| `HrShw6BXJ` | `IPAddress.Parse("192.168.2.116")` | `0x7d0` = **2000** | every lift and rotation handler |
+| `T1hrhOJVB` | `IPAddress.Parse("192.168.1.116")` | `0x3e8` = **1000** | X/Y |
+
+Both are `Encoding.ASCII.GetBytes` → `new UdpClient().Send(...)`. All nozzle traffic is on
+`192.168.2.116:2000`.
+
+**Which letter is which**, from four handlers with identical twelve-way structure:
+
+| handler | letters | value it scales | axis |
+|---|---|---|---|
+| `KT7SmF4WP` | `A B C D E F G H I J M N` | `textBox45 × V3LshEnSL2`, also sets `textBoxZ.Text` | lift, **+** |
+| `IWq4jVJHa` | same | `−textBox45 × V3LshEnSL2` | lift, **−** |
+| `cJdAkZFuB` | `a b c d e f g h i j m n` | `90 × GuHs3EeUj1` | rotation, fixed 90° |
+| `aEOK76KFhp` | same | `textBox41 × GuHs3EeUj1` | rotation, arbitrary |
+
+So **upper-case is the lift and lower-case is the rotation**, twelve of each, and the
+alphabet **skips `K`/`L`** (…`I`, `J`, `M`, `N`). The letter names the *nozzle*, not the
+axis — the axis is the case.
+
+**Direction is not in the letter — it is the sign of the integer.** The only difference
+between the jog-up and jog-down handlers, across 3 400 bytes of otherwise identical IL, is
+one opcode:
+
+```text
+KT7SmF4WP  IL_0142: ldloc.0            IWq4jVJHa  IL_018b: ldloc.0
+                                                  IL_018c: neg          <--
+           IL_0144: ldfld V3LshEnSL2              IL_018e: ldfld V3LshEnSL2
+           IL_0149: mul                           IL_0193: mul
+```
+
+**Nozzle selection** is a twelve-target `switch` on the combo box's `SelectedIndex`, whose
+case order matches the letter order exactly: case 0 → `A`/`a`, case 11 → `N`/`n`. It is
+**0-based**, which is the one off-by-one worth naming out loud, since the operator-facing
+labels are `Z1`…`Z12`.
+
+**Twelve Z axes, now from a second and independent source.** §10.5 inferred this from
+string co-occurrence and refused to act on it. The IL shows twelve separately addressed
+lifts and twelve separately addressed rotations, in the vendor's own dispatch. That is no
+longer a decompiled-strings inference. ⚠ It still does not go into `smt-contract`, because
+`docs/legacy-system-report.md` says four axes and a disagreement between two sources is
+settled by the vendor, not by whichever source is newer. Priority 3b in
+`docs/VENDOR-REQUEST.md` stands.
+
+**What the IL cannot give, and why Z and R are still refused:**
+
+- `V3LshEnSL2` (steps per millimetre) and `GuHs3EeUj1` (steps per degree) are filled from
+  the vendor's **runtime configuration**. The values are not in the binary. The integer on
+  the wire is motor steps, so without those two numbers a lift command is a distance
+  nobody knows — and a guessed lift scale is the nozzle driven into the board, not a wrong
+  number. `docs/VENDOR-REQUEST.md` Priority 2 asks for exactly these.
+- Whether the `K`/`L` gap means the twelve nozzles sit in two rows of six is not in the IL
+  either. Same vendor question.
+
+`smt_link::udp` is updated to match: `encode_head(HeadTarget, steps)` produces the real
+datagram and `MachineLink::head_steps` sends it, both saying **steps** in their names;
+`MachineLink::jog` still refuses `Axis::Z` and `Axis::R`, now with the correct reason —
+there is no single Z or R axis to jog, and the scale is unknown. The old inferred `00100z`
+is kept in one test as a standing reminder that it was plausible and wrong.
+
+**One behaviour of the vendor's sender worth keeping in mind**, and worth *not* copying:
+it ends in `catch (Object) { }`. A datagram that never leaves the host looks exactly like
+one that arrived — the UI shows nothing either way. That is its own argument for why
+chasing this particular answer on the machine would have been poor value, and it is why
+`MachineLink::send_raw` reports short writes and socket errors instead.

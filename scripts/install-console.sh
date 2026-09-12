@@ -61,13 +61,24 @@ Categories=Utility;
 ICONEOF
 
 systemctl --user daemon-reload
-systemctl --user enable --now smt-console.service
+systemctl --user enable smt-console.service
+
+# RESTART, not `enable --now`. `--now` starts a stopped service and does NOTHING to a
+# running one, so re-running this script after a `git pull` would rebuild the binary,
+# print "running", and leave the OLD process serving -- an update that silently does
+# nothing while reporting success. Restart is unconditional for exactly that reason.
+systemctl --user restart smt-console.service
 sleep 1
 
 echo
 if systemctl --user is-active --quiet smt-console.service; then
   echo "running.  open:  http://$BIND"
   echo "it also starts by itself every time you log in."
+  echo
+  echo "serving commit:  $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "started:         $(systemctl --user show -p ActiveEnterTimestamp --value smt-console.service)"
+  echo
+  echo "The console starts DISARMED. Arm it in the browser, with a hand on the E-stop."
 else
   echo "the service did not start. see:  systemctl --user status smt-console.service"
   exit 1

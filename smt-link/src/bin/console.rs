@@ -29,18 +29,51 @@
 //! this console, re-home to resync. `Z`/`R` are not wired — their port-2000 grammar is not
 //! captured. The hardware E-stop is the only real stop; nothing here substitutes for it.
 
-use smt_contract::migration::PulseEquivalents;
+use smt_contract::migration::{
+    PulseEquivalents, LEGACY_X_LIMIT_MM, LEGACY_Y_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM,
+};
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, parse_telemetry, Axis, ControllerId, MachineLink, NOZZLE_COUNT,
-    UNITS_PER_MM,
+    encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound, parse_telemetry,
+    vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep,
+    GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// What the board itself says, kept current by a dedicated receive thread.
+///
+/// ⚠ Separate from [`State`] on purpose. The gantry streams continuously, so anything
+/// that reads the socket under the command lock starves every other request — which is
+/// exactly how this console first appeared to be dead.
+#[derive(Default)]
+struct Live {
+    x_mm: f64,
+    y_mm: f64,
+    frames: u64,
+    last_rx: Option<Instant>,
+    /// The Z position the board last reported, in pulses.
+    ///
+    /// ⚠ Until 2026-09-12 this line was being shown as an undecoded word, which is how a
+    /// descent of more than 15 mm was watched without the number that measured it being
+    /// read. It is on the face of the console now.
+    z_pulses: Option<i64>,
+    /// Nozzles whose Z axis has reported reaching zero.
+    ///
+    /// The only homing-progress signal this machine gives. Without it an operator
+    /// watching a reset has nothing but the machine itself to look at, and cannot tell a
+    /// homing that is still running from one that stopped partway.
+    z_zeroed: Vec<u8>,
+    /// The last few undecoded words, newest last. 24 of the vendor's 36 inbound messages
+    /// have no decoded meaning; shown raw rather than dropped, because a message nobody
+    /// understands is still evidence about what the board is doing.
+    words: Vec<String>,
+}
 
 struct State {
+    live: Arc<Mutex<Live>>,
     link: MachineLink,
     armed: bool,
     /// How the console came to be armed, for the status line and the evidence archive.
@@ -97,7 +130,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let rx_sock = link.try_clone_socket();
+    let live: Arc<Mutex<Live>> = Arc::new(Mutex::new(Live::default()));
     let state = Arc::new(Mutex::new(State {
+        live: Arc::clone(&live),
         link,
         armed,
         armed_by: if armed { "--arm at startup" } else { "—" },
@@ -108,6 +144,49 @@ fn main() {
         last: String::new(),
     }));
 
+    // One thread owns receiving. The command path never touches the socket for reads,
+    // so a jog holds the state lock for microseconds instead of seconds.
+    match rx_sock {
+        Ok(sock) => {
+            let live = Arc::clone(&live);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                loop {
+                    let Ok((n, _from)) = sock.recv_from(&mut buf) else { continue };
+                    let Some(msg) = buf.get(..n) else { continue };
+                    let Some(m) = parse_inbound(msg) else { continue };
+                    let Ok(mut l) = live.lock() else { continue };
+                    l.frames = l.frames.saturating_add(1);
+                    l.last_rx = Some(Instant::now());
+                    match m {
+                        Inbound::Heartbeat => {}
+                        Inbound::Position { .. } => {
+                            if let Some(t) = parse_telemetry(msg) {
+                                l.x_mm = t.x_mm;
+                                l.y_mm = t.y_mm;
+                            }
+                        }
+                        Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
+                        Inbound::ZeroReached(n) => {
+                            if !l.z_zeroed.contains(&n.get()) {
+                                l.z_zeroed.push(n.get());
+                            }
+                        }
+                        Inbound::Word(w) => {
+                            if l.words.last() != Some(&w) {
+                                l.words.push(w);
+                                if l.words.len() > 8 {
+                                    l.words.remove(0);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Err(e) => eprintln!("no telemetry thread ({e}) — position will show as not reported"),
+    }
+
     let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
         eprintln!("cannot bind {bind}: {e}");
         std::process::exit(1);
@@ -115,9 +194,9 @@ fn main() {
     println!(
         "SMT console → http://{bind}   controller {ip}   {}",
         if armed {
-            "ARMED — buttons MOVE the machine (E-stop ready!)"
+            "ARMED at startup — buttons MOVE the machine (E-stop ready!)"
         } else {
-            "DISARMED — dry run (re-run with --arm to move)"
+            "DISARMED — dry run. Arm in the browser, with a hand on the E-stop."
         }
     );
 
@@ -167,8 +246,32 @@ fn handle(mut stream: TcpStream, state: &Arc<Mutex<State>>) -> std::io::Result<(
 fn qget(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        (k == key).then(|| v.to_string())
+        (k == key).then(|| percent_decode(v))
     })
+}
+
+/// Decode `%XX` escapes. Without this, what the operator typed is not what reaches the
+/// board: a space arrives from the browser as `%20` and would be sent as those three
+/// literal characters, which is the one property a raw-datagram field has to have.
+/// Invalid escapes are left alone rather than dropped, so a malformed payload stays
+/// visibly malformed and fails the printable-ASCII check instead of quietly changing.
+fn percent_decode(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = bytes.get(i + 1..i + 3).and_then(|h| std::str::from_utf8(h).ok());
+            if let Some(d) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(d);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn route(
@@ -224,6 +327,164 @@ fn route(
                 sent.join(" ")
             );
             ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/sequence") => {
+            // Each of these is the vendor's own button, step for step. They are named
+            // rather than parameterised: an operator picks one of three things the
+            // machine is known to do, not an arbitrary ordering of datagrams.
+            let (label, steps): (&str, Vec<SequenceStep>) = match qget(query, "name").as_deref() {
+                Some("reset") => (
+                    "复位 reset — vacuum pump on, twelve outputs on, home the head",
+                    vendor_reset_sequence(),
+                ),
+                Some("z_zero") => (
+                    "Z轴回零 — return the twelve Z axes to zero",
+                    vec![SequenceStep {
+                        controller: ControllerId::Head,
+                        payload: HEAD_Z_RETURN_TO_ZERO.to_owned(),
+                        what: "Z axes return to zero",
+                        pause: std::time::Duration::ZERO,
+                    }],
+                ),
+                // ⚠ The full 23-frame upload is NOT offered. Sent on the machine on
+                // 2026-09-12 it drove the nozzles down more than 15 mm and they were
+                // still descending when the operator intervened. The three Z-reset
+                // frames are the suspects and are excluded; the remaining twenty are not
+                // thereby proven inert, only not implicated.
+                Some("parameters") => (
+                    "保存设置 — upload 20 run parameters (the three Z-reset frames are withheld)",
+                    ParameterUpload::as_read().steps_without_z_reset(),
+                ),
+                Some("xy_home") => (
+                    "XY轴回零 — home the gantry (the vendor requires reset first)",
+                    vec![SequenceStep {
+                        controller: ControllerId::Gantry,
+                        payload: GANTRY_XY_HOME.to_owned(),
+                        what: "home X and Y",
+                        pause: std::time::Duration::ZERO,
+                    }],
+                ),
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"name must be reset, z_zero or xy_home"}"#.into(),
+                    )
+                }
+            };
+            if qget(query, "confirm").as_deref() != Some("1") {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"this sequence moves the machine and needs its own confirmation"}"#
+                        .into(),
+                );
+            }
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                let preview: Vec<&str> = steps.iter().map(|x| x.payload.as_str()).collect();
+                s.last = format!(
+                    "DRY RUN — {label} · would send {} datagrams: {} · nothing was sent.",
+                    steps.len(),
+                    preview.join(" ")
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            let mut sent = 0usize;
+            for step in &steps {
+                if let Err(e) = s.link.send_raw(step.controller, step.payload.as_bytes()) {
+                    s.last = format!(
+                        "{label} · FAILED at step {} ({}): {e}. {sent} datagrams had already \
+                         gone out — the machine is in a partial state, not its previous one.",
+                        sent + 1,
+                        step.payload
+                    );
+                    return ("502 Bad Gateway", "application/json", status_json_locked(&s));
+                }
+                sent += 1;
+                if !step.pause.is_zero() {
+                    std::thread::sleep(step.pause);
+                }
+            }
+            s.last = format!(
+                "{label} · sent {sent} datagrams. ⚠ The vendor's own handler waits for \
+                 nothing after this and the board sends no completion signal, so watch the \
+                 machine, not this line."
+            );
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/speed") => {
+            let pct: i32 = qget(query, "percent").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(payload) = encode_gantry_speed_percent(pct) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"speed must be 1..100 percent"}"#.into(),
+                );
+            };
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last =
+                    format!("DRY RUN — would send {text:?} (speed {pct}%) · nothing was sent.");
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(ControllerId::Gantry, &payload) {
+                Ok(()) => {
+                    s.last = format!("speed set to {pct}% ({text})");
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("speed send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
+        }
+        ("POST", "/api/raw") => {
+            let board = match qget(query, "board").as_deref() {
+                Some("head") => ControllerId::Head,
+                Some("gantry") => ControllerId::Gantry,
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"board must be gantry or head"}"#.into(),
+                    )
+                }
+            };
+            let payload = qget(query, "payload").unwrap_or_default();
+            // Printable ASCII only, and short. Everything this protocol says is an ASCII
+            // word of a few characters; anything else is a typo or an encoding accident,
+            // and a board that is handed one does something nobody chose.
+            if payload.is_empty()
+                || payload.len() > 32
+                || !payload.bytes().all(|b| (0x21..0x7f).contains(&b))
+            {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"payload must be 1..32 printable ASCII characters, no spaces"}"#
+                        .into(),
+                );
+            }
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last = format!(
+                    "DRY RUN — would send {payload:?} to the {} · nothing was sent.",
+                    board.describe()
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(board, payload.as_bytes()) {
+                Ok(()) => {
+                    s.last = format!("sent RAW {payload:?} to the {}", board.describe());
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("RAW send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
         }
         ("POST", "/api/measure") => {
             let commanded: f64 =
@@ -304,9 +565,51 @@ fn route(
     }
 }
 
+/// The travel envelope this console will not command outside of.
+///
+/// ⚠ **This is the only travel check that exists.** Neither controller enforces one
+/// (`SafetyResidual::NoControllerSideTravelLimit`), so nothing catches a mistake here.
+///
+/// The negative bounds are the machine's own, agreed by two independent sources: the
+/// legacy report and line 8 of `贴片机运行参数.txt`. The positive bound is **provisional**
+/// — the machine's documented positive travel is unknown, and its initial stop position is
+/// +113.33 mm, which is already past this bound. So this refusal can be wrong in the
+/// restrictive direction, and says so when it fires.
+const fn envelope(axis: Axis) -> (f64, f64) {
+    match axis {
+        Axis::X => (LEGACY_X_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM),
+        Axis::Y => (LEGACY_Y_LIMIT_MM, PROVISIONAL_POSITIVE_LIMIT_MM),
+        // Not commandable here at all; the bound is irrelevant but must be finite.
+        Axis::Z | Axis::R => (0.0, 0.0),
+    }
+}
+
 fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'static str, String) {
     let cmd = String::from_utf8_lossy(&smt_link::udp::encode_jog(axis, mm)).into_owned();
     let mut s = state.lock().unwrap();
+
+    // Where the gantry actually is, preferring what the board says over what this console
+    // has commanded. A move is refused on the position, not on the step: +50 mm is fine
+    // at -400 and off the end at 0.
+    let here = {
+        let from_board =
+            s.live.lock().ok().and_then(|l| {
+                l.last_rx.map(|_| if matches!(axis, Axis::Y) { l.y_mm } else { l.x_mm })
+            });
+        from_board.unwrap_or(if matches!(axis, Axis::Y) { s.y } else { s.x })
+    };
+    let (lo, hi) = envelope(axis);
+    let target = here + mm;
+    if target < lo || target > hi {
+        s.last = format!(
+            "REFUSED {cmd} · {} {here:+.2} mm {mm:+.2} = {target:+.2} mm, outside {lo:+.0} … \
+             {hi:+.0}. Nothing was sent. (The upper bound is provisional — the machine's \
+             positive travel is undocumented. Neither board enforces any limit, so this \
+             check is the only one there is.)",
+            axis.letter()
+        );
+        return ("200 OK", "application/json", status_json_locked(&s));
+    }
     if s.armed {
         if let Err(e) = s.link.jog(axis, mm) {
             s.last = format!("send error: {e}");
@@ -322,35 +625,20 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
             // `MachineLink::head_steps` in here is made to decide what it means to track.
             Axis::Z | Axis::R => {}
         }
-        // drain telemetry until the move-complete 'd' marker or a short deadline
-        let mut buf = [0u8; 128];
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut reached: Option<f64> = None;
-        while Instant::now() < deadline {
-            match s.link.recv_from(&mut buf).map(|(n, _who)| n) {
-                Ok(n) => {
-                    // `get` rather than `&buf[..n]`: the workspace forbids slicing that
-                    // can panic, and this `n` comes from a socket — a driver that ever
-                    // reported more bytes than the buffer holds would abort the process
-                    // that is mid-jog. A short read is simply ignored.
-                    let Some(msg) = buf.get(..n) else { break };
-                    if msg == b"d" {
-                        break;
-                    }
-                    if let Some(t) = parse_telemetry(msg) {
-                        reached = Some(if matches!(axis, Axis::Y) { t.y_mm } else { t.x_mm });
-                    }
-                }
-                Err(_) => break, // timeout / no more
-            }
-        }
-        s.last = match reached {
-            Some(v) => format!("sent {cmd} · moved {v:+.2} mm ({})", dir(axis, mm)),
-            None => format!("sent {cmd} · no telemetry (host must be 192.168.1.106)"),
-        };
+        // No draining here. The board streams continuously, so a read loop under this
+        // lock never runs out of datagrams and holds it for its whole timeout -- which
+        // made every status poll queue behind every jog and the console look dead. A
+        // dedicated thread owns receiving; this path sends and returns.
+        s.last = format!("sent {cmd} ({})", dir(axis, mm));
     } else {
+        // ⚠ This message is the one an operator reads at the exact moment they are
+        // wondering why nothing moved, so it has to name the control that fixes it.
+        // It used to say "re-run server with --arm", which stopped being true when
+        // arming moved into the browser — and a wrong instruction here reads as a
+        // broken console.
         s.last = format!(
-            "DRY RUN — would send {cmd} ({}) · re-run server with --arm to move",
+            "DRY RUN — would send {cmd} ({}) · nothing was sent. \
+             Tick the acknowledgement and press ARM to move the machine.",
             dir(axis, mm)
         );
     }
@@ -402,17 +690,44 @@ fn status_json(state: &Arc<Mutex<State>>) -> String {
     status_json_locked(&s)
 }
 fn status_json_locked(s: &State) -> String {
+    // (x, y, frames, age_ms) -- `None` means the board has never been heard from, which
+    // is a different thing from "it is at zero" and must not be shown as a position.
+    let board: (Option<f64>, Option<f64>, u64, Option<u128>) = match s.live.lock() {
+        Ok(l) => match l.last_rx {
+            Some(t) => (Some(l.x_mm), Some(l.y_mm), l.frames, Some(t.elapsed().as_millis())),
+            None => (None, None, l.frames, None),
+        },
+        Err(_) => (None, None, 0, None),
+    };
+    let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
+    let (zeroed, words) = match s.live.lock() {
+        Ok(l) => (
+            l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
+            l.words.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","),
+        ),
+        Err(_) => (String::new(), String::new()),
+    };
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
         s.head_ip,
         s.x,
         s.y,
+        // The board's own position, which it streams continuously. This is the honest
+        // number: the accumulator above only knows what THIS console commanded, and
+        // drifts the moment anything else moves the gantry.
+        board.0.map_or_else(|| "null".to_owned(), |v| format!("{v:.2}")),
+        board.1.map_or_else(|| "null".to_owned(), |v| format!("{v:.2}")),
+        board.2,
+        board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        zeroed,
+        words,
+        z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
 }
@@ -545,11 +860,25 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
   </div>
 
   <div class="card">
-    <h2>Position</h2>
+    <h2>Gantry speed</h2>
+    <div class="row">
+      <div class="f"><label for="spd">Percent (1–100)</label>
+        <input type="number" id="spd" value="20" min="1" max="100"></div>
+      <button onclick="setSpeed()">Set</button>
+    </div>
+    <div class="note">`10&lt;percent&gt;f` to the gantry — the vendor's own
+      <code>速度调节</code> box. We have never sent it, so the board has been moving at
+      whatever it was last told, which is the likeliest reason jogs crawl.
+      ⚠ After 2026-09-12 nothing here is assumed inert: this is a speed for motion that
+      has no controller-side travel limit behind it. Start low.</div>
+  </div>
+
+  <div class="card">
+    <h2>Position — reported by the board</h2>
     <div class="read" id="pos">—</div>
-    <div class="note">Tracked by accumulating jogs from the home corner. Telemetry only
-      streams <strong>while the machine is moving</strong>, so there is no absolute
-      position to read at rest. If anything else moves the gantry, re-home to resync.</div>
+    <div class="note" id="posnote">The gantry streams its own position continuously, at
+      rest as well as in motion, so this is what the <strong>board</strong> says rather than
+      a count of what this console commanded.</div>
   </div>
 
   <div class="card span">
@@ -586,6 +915,57 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
+    <h2>What the board is saying</h2>
+    <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
+    <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
+    <div class="log" id="words">—</div>
+    <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
+      "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
+      machine gives. Below them are the other words the boards send; 24 of the 36 have no
+      decoded meaning yet and are shown raw rather than dropped.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Startup sequences — the vendor's own buttons</h2>
+    <div class="row">
+      <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS (20 of 23)\n\nWARNING: on 2026-09-12 the FULL upload drove the nozzles down more than 15 mm and they were still descending. The three Z-reset frames are now withheld.\n\nThe remaining twenty are NOT proven harmless — only not implicated. Anything here can turn out to be a command rather than a parameter.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters (20/23)</button>
+      <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
+      <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
+      <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
+    </div>
+    <div class="note">⚠ <strong>On 2026-09-12 the full parameter upload moved the machine
+      — the nozzles descended more than 15 mm and kept going.</strong> It had been described
+      here as not moving anything. The three Z-reset frames are withheld now and the other
+      twenty are offered only as not-implicated, not as safe. The boards keep their parameters across power cycles —
+      the vendor's startup sends nothing at all — so whatever is in them stays until a
+      person re-sends it. Read out of the vendor application's own IL, step for step
+      (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
+      <em>response</em> to them is inferred from where the vendor put the button, not
+      proven. Reset is very likely what a freshly powered machine needs before X/Y will
+      move — the vendor's own XY-home refuses until the head has been reset.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Send a known command</h2>
+    <div class="row">
+      <div class="f"><label for="rb">Board</label>
+        <select id="rb" style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;min-height:48px">
+          <option value="gantry">gantry · 下主板 · xy · :1000</option>
+          <option value="head">head · 上主板 · za · :2000</option>
+        </select></div>
+      <div class="f"><label for="rp">Datagram (ASCII)</label>
+        <input type="text" id="rp" placeholder="e.g. 00-500x" spellcheck="false"
+          style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;width:220px;font-family:ui-monospace,monospace"></div>
+      <button onclick="raw()">Send</button>
+    </div>
+    <div class="note">For a command whose meaning is <strong>known</strong> — read off a
+      capture or the vendor's own code. It is sent exactly as typed and nothing here checks
+      what it does: no travel check, no board check, no undo. ⚠ The head board drives the
+      nozzle into the work and the feeders. If you are not sure what a datagram means, that
+      is the reason not to send it.</div>
+  </div>
+
+  <div class="card span">
     <h2>Last action</h2>
     <div class="log" id="last">—</div>
   </div>
@@ -617,7 +997,20 @@ async function api(path){
   if (j.error) { document.getElementById('last').textContent = 'refused: ' + j.error; return null; }
   paint(j); return j;
 }
-function jog(axis, sign){ api(`/api/jog?axis=${axis}&mm=${sign*step}`); }
+async function jog(axis, sign){
+  const r = await api(`/api/jog?axis=${axis}&mm=${sign*step}`);
+  // A dry run is correct behaviour, not a fault -- but it looks like a dead console
+  // unless the thing that would change it is pointed at.
+  if (r && !r.armed) nudgeArm();
+}
+function nudgeArm(){
+  const c = document.getElementById('armcard');
+  c.scrollIntoView({behavior:'smooth', block:'center'});
+  c.animate(
+    [{outline:'3px solid var(--warn)'},{outline:'3px solid transparent'}],
+    {duration:1400, iterations:2}
+  );
+}
 function home(){ api('/api/home'); }
 function stop(){ api('/api/stop'); }
 function arm(){
@@ -628,6 +1021,21 @@ function arm(){
     return;
   }
   api(`/api/arm?on=${armed ? 0 : 1}&ack=${ack ? 1 : 0}`);
+}
+
+function seq(name, warning){
+  if (!confirm(warning)) return;
+  api(`/api/sequence?name=${name}&confirm=1`);
+}
+
+function setSpeed(){
+  api(`/api/speed?percent=${document.getElementById('spd').value}`);
+}
+
+function raw(){
+  const p = document.getElementById('rp').value.trim();
+  if (!p) return;
+  api(`/api/raw?board=${document.getElementById('rb').value}&payload=${encodeURIComponent(p)}`);
 }
 
 async function measure(){
@@ -654,9 +1062,27 @@ function paint(s){
   document.getElementById('armnote').textContent = armed
     ? 'Armed by ' + s.armed_by + '. Every command below now moves a real gantry.'
     : 'Disarmed. Every command is a dry run — it reports the datagram and sends nothing.';
+  const live = s.board_x !== null && s.board_y !== null;
+  const x = live ? s.board_x : s.x, y = live ? s.board_y : s.y;
   document.getElementById('pos').innerHTML =
-    `X ${(+s.x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+s.y).toFixed(2)} <span>mm</span>`;
+    `X ${(+x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+y).toFixed(2)} <span>mm</span>` +
+    (live ? '' : ' <span style="color:var(--bad)">· board not heard from</span>');
+  document.getElementById('posnote').innerHTML = live
+    ? `Reported by the board — ${s.telemetry_frames} frames, last ${s.telemetry_age_ms} ms ago.`
+    : 'The board has not been heard from. This is the count of what this console commanded, '
+      + 'which is not the same thing as where the gantry is.';
   if (s.last) document.getElementById('last').textContent = s.last;
+  document.getElementById('zpos').innerHTML = (s.z_pulses === null || s.z_pulses === undefined)
+    ? 'Z <span>not reported</span>'
+    : `Z ${s.z_pulses} <span>pulses</span>`;
+  const zs = s.z_zeroed || [];
+  document.getElementById('zgrid').innerHTML = Array.from({length:12}, (_, i) => {
+    const n = i + 1, hit = zs.includes(n);
+    return `<span class="b ${hit ? 'ok' : 'warn'}" style="min-width:52px;text-align:center">`
+         + `Z${n} ${hit ? '\u2713' : '\u2014'}</span>`;
+  }).join('');
+  const w = s.words || [];
+  document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
 }
 
 async function boot(){

@@ -1520,3 +1520,328 @@ Now that `61S`/`62S` is confirmed as `初速度` (initial speed, line 3's neighb
 remaining bands 71–74, 81–82 and 91–92 are almost certainly `高速度` (line 4), `加速度`
 (line 5) and `复位速度` (line 6) — the config's own next three rows. Not needed to command a
 nozzle; the answer is there when a full parameter upload is.
+
+
+### 10.17 The board streams at rest, and the cost of believing otherwise (2026-09-12)
+
+Captured on the machine, with nothing moving:
+
+```text
+16:12:13.612904 enp2s0 In  IP 192.168.1.116.1000 > 192.168.1.106.6666: UDP, length 58
+16:12:13.633786 …  (every 20.9 ms, 144 frames in 3 s)
+payload:  x,0,0,s,\0\0\0…
+```
+
+**~48 Hz, continuously, at rest.** §9 of this document says telemetry streams "only while
+moving". That is wrong, and it had two consequences worth recording because neither was
+obvious until the wire showed it.
+
+#### It cost the operator a working console
+
+`console`'s jog handler drained the socket for up to 4 seconds after each command, breaking
+early on the `d` move-complete marker or on a read timeout. With a board that never goes
+quiet, neither exit is ever reached: the loop runs the full 4 seconds, **holding the state
+lock**, while the page polls status every 2 seconds. Every poll queued behind every jog and
+the console stopped answering at all. From the room it looked like nothing was reaching the
+machine; in fact nothing was leaving the console.
+
+A jog now takes 25 ms instead of 4 000. Receiving belongs on its own thread
+(`MachineLink::try_clone_socket`), and the command path sends and returns.
+
+#### It cost us a safety precaution we did not need
+
+The capture plan said: command a small blind move first, because position cannot be read at
+rest. On a machine whose boards enforce no travel limit, "move first to find out where you
+are" is the worst available order of operations — and it was never necessary. The position
+is on the wire the whole time.
+
+The console now shows the **board's own** position rather than a count of what it commanded,
+and says which of the two it is showing. An accumulator only knows about its own commands
+and drifts the moment anything else moves the gantry; it is now the fallback for when the
+board has not been heard from, and that state is displayed rather than shown as zero.
+
+⚠ `x,0,0,s` is what this machine reports today. Whether that means the gantry is physically
+at its origin, or that the board reports zero until it has been homed, is **not** settled by
+this capture. Do not read the first number off this stream as a homed position.
+
+
+### 10.18 The `复位` reset button, step for step (2026-09-12)
+
+The machine was sending correct jog datagrams and not moving. This is the most likely
+reason, and it came out of the IL rather than off the wire.
+
+#### Finding the button took ruling out two decoys
+
+The fifty-odd methods that *display* `设备正在复位` are the ones **blocked by** a reset, not
+the button. Working from both sides gave two writers, and the first one found was not it:
+`uL8oGpxYBt` is `校正原点` (origin calibration by camera), which itself refuses unless the
+machine is already at its origin (`机头不在原点，请先复位!`) and clears the flag rather than
+setting it. The button is `e4XhU3vdfu`, named `button复位`, captioned `复位` → `c95pJlefH`.
+
+#### Preconditions, each returning with a dialog
+
+| guard | message |
+|---|---|
+| `XLq7g44Fyy` falsy | `设备已断开，请检查` — lower board disconnected |
+| `CpfEw46JMR` falsy | `请先登录！` — **must be logged in** |
+| `DQZ8LY73Gh == 1` | `设备正在自动贴装…` — placing |
+| `aVGwKD98Oa` true | `设备处于暂停状态…` — paused |
+| `clb7o45D8W == 1` | `设备正在执行命令…` — busy |
+
+⚠ The login gate matters for anything read off a capture: **without a login the vendor
+software sends nothing**, so a capture taken from an un-logged-in session contains no reset.
+
+#### The sequence — sixteen datagrams
+
+```text
+1025k     :2000    upper camera LED off
+10190q    :1000    lower camera LED on
+10188q    :1000    vacuum pump ON
+          Thread.Sleep(5)
+001q      :2000    ; sleep 5
+002q      :2000    ; sleep 5
+   …  through 0012q, twelve in all, each followed by the same pause
+          … UI state changes …
+101w      :2000    <- the last instruction before `ret`
+```
+
+Two things to hold on to. The twelve are the **`q`** half of the on/off pair, so this
+switches twelve outputs **on** before the home — it is not a shutdown, and reading it as
+one would invert it. And `101w` goes out with all twelve already energised, so any reading
+of `101w` has to account for that rather than treat it as a standalone command.
+
+#### The related buttons, and the ordering they imply
+
+| button | sends | board |
+|---|---|---|
+| `Z轴回零` (`rM4IMQyT54`) | `102w`, and nothing else | `:2000` |
+| `XY轴回零` (`WP9KWJGpel`) | `10188q`, `001q`…`0012q` (sleep 58), `1025k`, `10190q`, `101g` | `101g` to **`:1000`** |
+
+`101w` and `102w` are head-board commands; `101g` is the gantry's. Same digits, different
+letter, different board — the (port, code, letter) rule once more.
+
+**And the ordering is the vendor's own:** `XY轴回零` refuses unless the machine has been
+reset and all twelve Z axes are at their origin (`请先复位机器！`, `Z<n>不在原点！`), and if
+a Z is below zero it calls the Z-zero handler itself, shows the dialog and returns. Head
+first, gantry second. That is the most likely reason a bare X/Y jog does nothing on a
+machine that has just been powered on.
+
+#### There is no completion signal, and the flag that should provide one is dead code
+
+`Form1_Load` opens `new UdpClient(0x1a0a)` — port 6666 — and `KkL3BY8uU` receives:
+
+```text
+Receive() -> ASCII.GetString()
+if (text == "t") text = ""            <- heartbeat, discarded
+else Control.Invoke(TanlDPq44, text)
+```
+
+So `TanlDPq44` is not only the automatic-cycle dispatcher; it is the **inbound message
+handler**, and it is where `pZmnn3wIw8` gets cleared.
+
+⚠ But `u7f77mEoFH`, the "device is resetting" flag that more than fifty methods check, is
+**assigned zero at all seven of its write sites and never one**. The guard can never fire.
+Only the Z button's own flag is ever set. So the vendor's software has no "resetting" state
+at all: after `101w` its handler returns immediately, waits for nothing, and the operator
+can press another button while twelve axes are still moving. Anything reproducing this
+sequence gets no completion signal from the original design and must decide for itself what
+"finished" means.
+
+#### What is decoded and what is inferred
+
+The payloads and their order are **read**. That `101w` is a homing command is **inferred**
+— from its position as the button's last act, and from the XY-home button afterwards
+requiring the head to be at its origin. The IL cannot prove it. Homing would drive twelve
+axes toward their limits at a speed taken from line 6 of the config (`900`), which is
+itself only read, on a machine where no controller enforces a travel limit.
+
+`smt_link::udp::vendor_reset_sequence()` carries the steps with their boards and pauses,
+and the console offers the three buttons behind arming plus their own confirmation. Neither
+guesses: they send what the vendor sends, in the vendor's order, and say plainly which part
+of that is decoded and which is inferred.
+
+
+### 10.19 The receiver, and the reset sequence confirmed complete (2026-09-12)
+
+#### Nothing is missing from §10.18's sixteen datagrams
+
+The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, are one
+assignment: `tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a
+datagram — the gate that the vendor's whole telemetry parse and echo sit behind. So the
+sequence is sixteen datagrams and no more, and the order is as recorded.
+
+That it is set immediately before `101w` is itself evidence for the homing reading: the
+vendor turns the position display **on** in the instruction before the command, which is
+what you do when you are about to watch something move.
+
+#### The receiver
+
+```text
+Form1_Load:  L4Mij4ga5N = new UdpClient(0x1a0a)       port 6666, IPAddress.Any
+KkL3BY8uU:   Receive(ref any) -> ASCII.GetString()
+             if (msg == "t") msg = ""                  heartbeat, discarded
+             else Control.Invoke(TanlDPq44, msg)
+```
+
+⚠ It binds `IPAddress.Any, 0` and **never checks the sender**. Both boards are accepted on
+one socket and nothing distinguishes them. `MachineLink::recv_from` reports which board a
+datagram came from and returns `None` for neither — a distinction the original does not
+draw, and one that matters because the two boards share this port.
+
+#### The position line converts by dividing
+
+```text
+x,<Xpulses>,<Ypulses>,s
+
+textBoxX.Text = (Xpulses / QsDsumaT9L + Ug08k4gecb).ToString("f2")
+textBoxY.Text = (Ypulses / C98sruTIGY + kJ08B4CGaQ).ToString("f2")
+```
+
+Division, and a per-axis offset that the jog-stop handlers (`HnHVZ7uw9`, `LVxy02ldg`) zero.
+So immediately after a jog stops the relation is exactly `mm = pulses / scale`, which is
+what `parse_telemetry` computes. The two agree there and only there; anywhere else the
+offset is live and ours is not.
+
+#### The finding that reopens the biggest gap
+
+Conversion sites inside `TanlDPq44`:
+
+| scale | divides (inbound) | multiplies (outbound) |
+|---|---|---|
+| `QsDsumaT9L` (X) | 57 | 277 |
+| `C98sruTIGY` (Y) | 54 | 265 |
+| `V3LshEnSL2` (Z lift) | **172** | 180 |
+| `GuHs3EeUj1` (rotation) | **0** | 4187 |
+
+**The Z lift reports back.** That is the axis this project has called its worst gap — read
+from a config file, never checked by anything, and the one that moves toward the board. It
+turns out to be **passively measurable**: command a known Z distance, read the pulses the
+board reports, and the scale falls out without trusting the config at all.
+
+⚠ The rotation does not. Zero inbound conversion sites means nothing on the wire carries an
+angle back, so `GuHs3EeUj1` can only ever be measured by watching the nozzle physically
+turn.
+
+#### The 36 inbound words
+
+```text
+x+  x-  y+  y-
+z1 … z12
+A  B  D  P  Z  KK  OK  Ca  Cb  Cc
+d  f  k  p  by  bc  bk  jt  ok  cf1
+```
+
+`z1`…`z12` are per-nozzle "Z reached zero" completions — `z1`'s handler clears the
+in-flight command flag, zeroes nozzle 1's Z position and turns its button green. So the
+loop `102w` → motion → `z1`…`z12` closes. The other 24 have no decoded meaning; `parse_inbound`
+carries them verbatim rather than dropping them.
+
+#### The vendor's own status box, and why a listener still beats it
+
+`W33rcUwOt5` is named `textBoxxxx` but is dressed as a label — `ButtonFace` background, no
+border, bold italic 微软雅黑 — on the main tab, initial text `主控未链接!` ("main controller
+not linked!"). It shows the **raw text of the last inbound message**, and its `TextChanged`
+handler is an empty stub, so nothing is logged anywhere.
+
+That makes it a quick way to see what a message looks like and a poor way to collect them:
+it keeps only the most recent, and at 48 Hz most are gone before they can be read. A
+passive listener on 6666 gets all of them and sends nothing — which is also how the
+heartbeat can confirm the addresses and ports are right without a single byte leaving the
+host.
+
+
+### 10.20 The parameter upload, and a hypothesis this disproves (2026-09-12)
+
+The machine homes and does not stop where it should. The working hypothesis was that the
+boards forget their parameters across a power cycle and nobody had re-sent them.
+
+**That hypothesis is wrong, and the evidence is decisive.** `D67xwAHpP` is the Click
+handler of `Y0ivGbxxBM` — internally `button保持设置参数`, captioned `保存设置` ("save
+settings"), on the `12头贴片机运行参数` panel. And:
+
+| method | datagrams to `:1000` | to `:2000` |
+|---|---|---|
+| `Form1::.ctor` | 0 | 0 |
+| `Form1_Load` (`SXcuPpiXV`) | 0 | 0 |
+
+**The vendor's startup sends not one byte**, and `TanlDPq44` never calls the upload either.
+If the boards did not persist their parameters, the vendor's own software would be broken
+after every boot and the operator would have to press that button each morning. Its
+internal name says the same: `保持` is "hold/retain".
+
+⚠ But the inverse is worse, and it still fits the symptom. If a board **keeps** what it was
+last told, then whatever is in it stays there indefinitely and *nothing in normal operation
+corrects it* — only a person pressing that button. A board holding a wrong or absent stop
+position will home and not know where to stop, every time, until somebody re-sends. That is
+one press away from being tested.
+
+#### The twenty-three datagrams, with this machine's values
+
+| # | board | payload | what |
+|---|---|---|---|
+| 1 | `:1000` | `5111333S` | X initial stop position |
+| 2 | `:1000` | `5213500S` | Y initial stop position |
+| 3 | `:2000` | `50100.00p` | Z pulse equivalent |
+| 4–6 | `:2000` | `5110101010p` `5210101010p` `5310101010p` | Z reset, nozzles 1–4 / 5–8 / 9–12 |
+| 7–10 | mixed | `6110S` `6210S` `61100p` `6210p` | `初速度` initial speed |
+| 11–16 | mixed | `7150S` `7250S` `73400S` `74800S` `71300p` `72100p` | `高速度` high speed |
+| 17–20 | mixed | `815S` `825S` `81100p` `8210p` | `加速度` acceleration |
+| 21–23 | mixed | `91900S` `92900S` `91300p` | `复位速度` homing speed |
+
+A `catch` around the lot shows `数据发送失败!` ("data send failed").
+
+#### Four things the table hides
+
+**`92<Afsd>p` does not exist.** Every other group uploads four values; the homing group
+uploads three. The rotation's homing speed is in the configuration file, is read into the
+UI, and then **never reaches a board**. Either the board does not home the rotation at all,
+or this is a defect that has been shipping for years. It is recorded, not filled in:
+inventing the missing datagram would be guessing at a homing command.
+
+**Only two of the twenty-three are scaled.** `51S` and `52S` are multiplied by their axis's
+pulse equivalent and formatted `f0`; the other twenty-one are the **raw text** of their text
+box. So `71300p` carries `300` exactly as the file writes it.
+
+**Same prefix, two meanings — the fourth instance.** `51S` on `:1000` is the X stop
+position; `51p` on `:2000` is the first Z-reset group. So are `52`, `61`, `71`, `81`, `91`.
+The key is the triple (port, code, letter), never the digits.
+
+**The pauses are not uniform, and a rule nearly explains them.** Seven of the twenty-two
+gaps carry no pause. The rule: *pause between two consecutive sends to the **same** board,
+none when the next crosses to the other* — which makes physical sense (two sockets, two
+destinations, independent queues) and also explains the other sequences, whose 58 ms and
+38 ms both sit between same-board pairs.
+
+⚠ It holds for **twenty of the twenty-two** gaps here and fails at exactly two: steps 2→3
+(`:1000` → `:2000`) and 6→7 (`:2000` → `:1000`) carry a pause where the rule predicts none.
+Either those two rows of the trace are mis-transcribed or the rule has exceptions, and that
+is not decidable from here.
+
+So `ParameterUpload::steps()` encodes the **observed pattern**, not the rule, and a test
+asserts both — the literal pauses *and* the two places the rule disagrees — so that nobody
+tidies the table into the rule and silently drops them. Being wrong toward a longer pause
+costs 8 ms; being wrong toward a shorter one risks a datagram the board never sees, and
+this is the sequence that tells it where to stop.
+
+The delay *value* still has no rule: 8, 38 and 58 ms in three different sequences.
+
+#### One number worth looking at twice
+
+`91900S` / `92900S` — the X and Y **homing** speeds are `900`, against `50` for their high
+speed. An order of magnitude and a bit more. That may be normal for this machine's units,
+and it may be why a homing that does not stop where expected travels as far as it does.
+⚠ It cannot be settled from the IL; it is flagged because it is the largest speed in the
+table and it governs the one motion currently misbehaving, on a machine where line 8 proved
+no controller enforces a travel limit.
+
+⚠⚠ **"It changes no motion by itself" was the original last line of this section, and it
+was false.** Sent on the machine the same day, the full upload drove the nozzles down more
+than 15 mm and they were still descending when the operator stopped it. The three
+`51p`/`52p`/`53p` frames are the suspects: read as *Z reset parameters* from a field named
+`zfw`, they behave like a *Z reset command*. See the incident entry in
+`docs/SAFETY-RESIDUALS.md`.
+
+`ParameterUpload::steps_without_z_reset()` returns the other twenty and the console offers
+only those — as **not implicated**, not as safe. Nothing in that sequence has been shown to
+be inert, and the machine has now demonstrated once that a frame read as a parameter can be
+a command.

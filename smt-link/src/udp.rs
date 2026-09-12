@@ -587,6 +587,263 @@ pub fn encode_head_scaled(
     encode_head(mode, target, scale.steps(value))
 }
 
+/// One step of a vendor command sequence: a datagram, the board it goes to, what it is
+/// believed to do, and the pause the vendor leaves after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequenceStep {
+    /// Which board the datagram is addressed to.
+    pub controller: ControllerId,
+    /// The exact ASCII payload.
+    pub payload: String,
+    /// What the vendor's own UI says this does. ⚠ Their words, not measured behaviour.
+    pub what: &'static str,
+    /// The pause the vendor host leaves after sending this one.
+    pub pause: Duration,
+}
+
+/// The pause the vendor leaves between the steps of its reset sequence — a literal
+/// `Thread.Sleep(5)`.
+pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
+
+/// The vendor's `复位` ("reset") button, step for step — read out of `c95pJlefH`'s IL.
+///
+/// ⚠ **This sequence moves the machine and switches things on.** It turns the vacuum pump
+/// on, energises twelve outputs, and ends with `101w`, which is *inferred* to be "home the
+/// head" from its position as the button's last act and from the fact that the XY-home
+/// button afterwards requires the head to be at its origin. That inference is not provable
+/// from the IL: the payload is decoded, the board's response to it is not. Homing drives
+/// twelve axes toward their limits at a speed we have only read from a config file, and
+/// no controller enforces a travel limit.
+///
+/// ⚠ The vendor's own handler has **no wait, no timeout and no acknowledgement** after
+/// `101w` — it returns immediately. Its "device is resetting" flag is dead code: the field
+/// is assigned zero at all seven of its write sites and never one, so the guard that more
+/// than fifty of its methods check can never fire. Anything reproducing this sequence
+/// gets no completion signal from the original design and must decide for itself what
+/// "finished" means.
+#[must_use]
+pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
+    let mut steps = vec![
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: "1025k".to_owned(),
+            what: "upper camera LED off",
+            pause: Duration::ZERO,
+        },
+        SequenceStep {
+            controller: ControllerId::Gantry,
+            payload: "10190q".to_owned(),
+            what: "lower camera LED on",
+            pause: Duration::ZERO,
+        },
+        SequenceStep {
+            controller: ControllerId::Gantry,
+            payload: "10188q".to_owned(),
+            what: "vacuum pump ON",
+            pause: VENDOR_RESET_STEP_GAP,
+        },
+    ];
+    // 001q … 0012q, one per nozzle, each followed by the same pause. Twelve again, and
+    // the `q` half of the on/off pair -- so these switch something ON before the home.
+    for n in 1..=NOZZLE_COUNT {
+        steps.push(SequenceStep {
+            controller: ControllerId::Head,
+            payload: nozzle_enable_payload(n).to_owned(),
+            what: "nozzle output on",
+            pause: VENDOR_RESET_STEP_GAP,
+        });
+    }
+    steps.push(SequenceStep {
+        controller: ControllerId::Head,
+        payload: "101w".to_owned(),
+        what: "believed to be: home the head",
+        pause: Duration::ZERO,
+    });
+    steps
+}
+
+/// `00<n>q` for nozzle *n*, as `&'static str` so a sequence step can hold it.
+const fn nozzle_enable_payload(n: u8) -> &'static str {
+    match n {
+        1 => "001q",
+        2 => "002q",
+        3 => "003q",
+        4 => "004q",
+        5 => "005q",
+        6 => "006q",
+        7 => "007q",
+        8 => "008q",
+        9 => "009q",
+        10 => "0010q",
+        11 => "0011q",
+        _ => "0012q",
+    }
+}
+
+/// The pause the vendor leaves between most parameter-upload datagrams — a literal
+/// `Thread.Sleep(8)`. A **fourth** distinct vendor pause (8, 5, 38, 58 ms) in a fourth
+/// sequence, which is four reasons not to treat any of them as a general rate limit.
+pub const VENDOR_PARAM_STEP_GAP: Duration = Duration::from_millis(8);
+
+/// ⚠⚠ **THIS SEQUENCE MOVES THE MACHINE. Observed 2026-09-12, unexpectedly.**
+///
+/// It was described — by this project, wrongly — as "does not move the machine by itself".
+/// Sent on the real machine, the nozzles descended more than 15 mm and were still
+/// descending when the operator intervened. The three `51p`/`52p`/`53p` frames are the
+/// prime suspects: they were read as *Z reset parameters* from a field named `zfw`, and
+/// they behave like a *Z reset command*.
+///
+/// [`ParameterUpload::steps`] therefore refuses to build the full sequence.
+/// [`ParameterUpload::steps_without_z_reset`] gives the twenty that are not suspected,
+/// and is still not proven safe — only less implicated.
+///
+/// The machine's run parameters as the vendor's `保存设置` ("save settings") button
+/// uploads them — every value this machine's `贴片机运行参数.txt` holds for the boards.
+///
+/// ⚠ The board **keeps these across power cycles**. The vendor's startup sends not one
+/// byte — neither its constructor nor its form-load emits a datagram — so if the boards
+/// did not persist, the vendor's own software would be broken after every boot. Its
+/// internal name for the button says the same thing: `保持` is "hold/retain".
+///
+/// The consequence runs the other way and is worse: whatever is in a board **stays**
+/// there, and nothing in normal operation corrects it. Only a person pressing that button
+/// does. A board holding a wrong or missing stop position will home and not know where to
+/// stop, for as long as nobody re-sends this.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParameterUpload {
+    /// X initial stop position, in pulses (`初始停止位` × the X pulse equivalent).
+    pub x_stop_pulses: i64,
+    /// Y initial stop position, in pulses.
+    pub y_stop_pulses: i64,
+    /// The Z lift's pulses per millimetre, sent to two decimals.
+    pub z_scale: f64,
+    /// Z reset values, four per group, three groups — nozzles 1–4, 5–8, 9–12.
+    ///
+    /// ⚠⚠ **SENDING THESE MOVES THE NOZZLES.** Observed on the machine 2026-09-12: the
+    /// upload was sent, and the nozzles descended more than 15 mm and kept going, with the
+    /// board streaming `z,<pulses>,s` decreasing by 40 每 frame. Whatever `51p`/`52p`/`53p`
+    /// are, they are not passive parameters. Do not send them until that is understood.
+    pub z_reset: [[i64; 4]; 3],
+    /// `初速度` initial speed: X, Y (gantry) then Z, A (head).
+    pub initial_speed: (i64, i64, i64, i64),
+    /// `高速度` high speed: X, Y, B, C (gantry) then Z, A (head).
+    pub high_speed: (i64, i64, i64, i64, i64, i64),
+    /// `加速度` acceleration: X, Y (gantry) then Z, A (head).
+    pub acceleration: (i64, i64, i64, i64),
+    /// `复位速度` homing speed: X, Y (gantry) then Z (head).
+    ///
+    /// ⚠ Three values, not four. See [`ParameterUpload::ROTATION_HOMING_SPEED_IS_NEVER_SENT`].
+    pub homing_speed: (i64, i64, i64),
+}
+
+impl ParameterUpload {
+    /// ⚠ The vendor never sends the rotation axis's homing speed.
+    ///
+    /// Every other group uploads four values; the homing group uploads three — `91S`,
+    /// `92S`, `91p` — and `92<Afsd>p` does not exist anywhere in the method. `Afsd` is in
+    /// the configuration file and is read into the UI, and then never reaches a board.
+    /// Either the board does not home the rotation at all, or this is a defect in the
+    /// vendor's software that has been shipping for years. It is recorded rather than
+    /// quietly filled in: inventing the missing datagram would be guessing at a homing
+    /// command.
+    pub const ROTATION_HOMING_SPEED_IS_NEVER_SENT: bool = true;
+
+    /// This machine's values, from `贴片机运行参数.txt` and the vendor's own trace.
+    ///
+    /// ⚠ Read, not measured, like everything else from that file.
+    #[must_use]
+    pub fn as_read() -> Self {
+        Self {
+            // 113.33 mm x 100 pulses/mm, and 135.00 x 100 -- the only two values the
+            // vendor scales. The other twenty-one go out as the raw text of their box.
+            x_stop_pulses: 11333,
+            y_stop_pulses: 13500,
+            z_scale: 100.0,
+            z_reset: [[10, 10, 10, 10], [10, 10, 10, 10], [10, 10, 10, 10]],
+            initial_speed: (10, 10, 100, 10),
+            high_speed: (50, 50, 400, 800, 300, 100),
+            acceleration: (5, 5, 100, 10),
+            homing_speed: (900, 900, 300),
+        }
+    }
+
+    /// The twenty datagrams that are **not** the Z-reset group, in the vendor's order.
+    ///
+    /// ⚠ Not "safe" — only not implicated in the descent of 2026-09-12. Nothing in this
+    /// sequence has been shown to be inert, and the machine has now demonstrated once that
+    /// a frame read as a parameter can be a command.
+    #[must_use]
+    pub fn steps_without_z_reset(&self) -> Vec<SequenceStep> {
+        self.all_steps().into_iter().filter(|s| !s.what.starts_with("Z reset")).collect()
+    }
+
+    /// The twenty-three datagrams in the vendor's order, with its exact pause pattern.
+    ///
+    /// ⚠ The pauses are **not uniform**: seven of the twenty-two gaps carry no pause at
+    /// all. Reproducing this with one delay everywhere would not be the same sequence, so
+    /// the pattern is encoded literally rather than as a rule — no rule fits it.
+    #[must_use]
+    fn all_steps(&self) -> Vec<SequenceStep> {
+        let g = VENDOR_PARAM_STEP_GAP;
+        let z = Duration::ZERO;
+        let (isx, isy, isz, isa) = self.initial_speed;
+        let (hsx, hsy, hsb, hsc, hsz, hsa) = self.high_speed;
+        let (ax, ay, az, aa) = self.acceleration;
+        let (fx, fy, fz) = self.homing_speed;
+        let gantry = ControllerId::Gantry;
+        let head = ControllerId::Head;
+        let step = |c: ControllerId, p: String, w: &'static str, pause: Duration| SequenceStep {
+            controller: c,
+            payload: p,
+            what: w,
+            pause,
+        };
+        vec![
+            step(gantry, format!("51{}S", self.x_stop_pulses), "X initial stop position", g),
+            step(gantry, format!("52{}S", self.y_stop_pulses), "Y initial stop position", g),
+            step(head, format!("50{:.2}p", self.z_scale), "Z pulse equivalent", g),
+            step(head, format!("51{}p", join4(self.z_reset[0])), "Z reset, nozzles 1-4", g),
+            step(head, format!("52{}p", join4(self.z_reset[1])), "Z reset, nozzles 5-8", g),
+            step(head, format!("53{}p", join4(self.z_reset[2])), "Z reset, nozzles 9-12", g),
+            step(gantry, format!("61{isx}S"), "X initial speed", g),
+            step(gantry, format!("62{isy}S"), "Y initial speed", z),
+            step(head, format!("61{isz}p"), "Z initial speed", g),
+            step(head, format!("62{isa}p"), "rotation initial speed", z),
+            step(gantry, format!("71{hsx}S"), "X high speed", g),
+            step(gantry, format!("72{hsy}S"), "Y high speed", g),
+            step(gantry, format!("73{hsb}S"), "B high speed", g),
+            step(gantry, format!("74{hsc}S"), "C high speed", z),
+            step(head, format!("71{hsz}p"), "Z high speed", g),
+            step(head, format!("72{hsa}p"), "rotation high speed", z),
+            step(gantry, format!("81{ax}S"), "X acceleration", g),
+            step(gantry, format!("82{ay}S"), "Y acceleration", z),
+            step(head, format!("81{az}p"), "Z acceleration", g),
+            step(head, format!("82{aa}p"), "rotation acceleration", z),
+            step(gantry, format!("91{fx}S"), "X homing speed", g),
+            step(gantry, format!("92{fy}S"), "Y homing speed", z),
+            step(head, format!("91{fz}p"), "Z homing speed", z),
+            // ⚠ No 92<Afsd>p. The vendor does not send it; neither do we.
+        ]
+    }
+}
+
+/// Four Z-reset values concatenated with no separator, as the vendor builds them.
+fn join4(v: [i64; 4]) -> String {
+    v.iter().map(i64::to_string).collect::<Vec<_>>().join("")
+}
+
+/// `102w` to the head board — the vendor's `Z轴回零` ("Z axes return to zero") button,
+/// which sends exactly this one datagram and nothing else.
+pub const HEAD_Z_RETURN_TO_ZERO: &str = "102w";
+
+/// `101g` to the **gantry** board — the vendor's XY-home button.
+///
+/// ⚠ Its handler refuses unless the machine has already been reset and all twelve Z axes
+/// are at their origin (`请先复位机器！`, `Z<n>不在原点！`). That ordering — head first,
+/// gantry second — is the vendor's, and it is the most likely reason a bare X/Y jog does
+/// nothing on a machine that has just been powered on.
+pub const GANTRY_XY_HOME: &str = "101g";
+
 /// Enable the purge / blow function ("吹气") on the head board.
 ///
 /// The vendor's own sequence is `1022r`, then a 58 ms pause, then the duration datagram
@@ -963,6 +1220,20 @@ impl MachineLink {
         self.send_raw(ControllerId::Head, &encode_head(mode, target, steps))
     }
 
+    /// A second handle on the same socket, for a dedicated receive thread.
+    ///
+    /// ⚠ The reason this exists: the gantry board streams telemetry **continuously**, not
+    /// only while it is moving (confirmed on the wire 2026-09-12, ~48 Hz at rest). A
+    /// command path that drains the socket inline therefore never runs out of datagrams
+    /// to read, and holds whatever lock it is under for its entire timeout. Reading
+    /// belongs on its own thread; the command path should send and return.
+    ///
+    /// # Errors
+    /// The socket error from `try_clone`.
+    pub fn try_clone_socket(&self) -> io::Result<UdpSocket> {
+        self.sock.try_clone()
+    }
+
     /// Receive one datagram, reporting **which board sent it**.
     ///
     /// Attribution matters here: if both boards stream to this one port, a telemetry
@@ -977,6 +1248,85 @@ impl MachineLink {
         let who = ControllerId::ALL.into_iter().find(|c| self.peer(*c).ip() == from.ip());
         Ok((n, who))
     }
+}
+
+/// Something a board said on `:6666`.
+///
+/// The vendor's receiver is one `switch` over the raw ASCII: a heartbeat it discards, one
+/// position line with fields, and 36 bare words. Reading them is what turns "the machine
+/// is doing something" into "the machine has finished Z3".
+#[derive(Clone, Debug, PartialEq)]
+pub enum Inbound {
+    /// `t` — the heartbeat. The vendor drops it on the floor; it is still the cheapest
+    /// proof that the addresses and ports are right, because it arrives without anything
+    /// being sent.
+    Heartbeat,
+    /// `x,<Xpulses>,<Ypulses>,s` — the position line.
+    ///
+    /// ⚠ The values on the wire are **pulses**, and the vendor converts them by
+    /// *dividing* by the axis scale and adding an offset that its jog-stop handlers zero.
+    /// [`parse_telemetry`] divides by [`UNITS_PER_MM`] and applies no offset, so the two
+    /// agree exactly when the offset is zero — which it is right after a jog stops.
+    Position {
+        /// X position in motor pulses, exactly as the board sent it.
+        x_pulses: i64,
+        /// Y position in motor pulses, exactly as the board sent it.
+        y_pulses: i64,
+    },
+    /// `z,<pulses>,s` — a **Z position** line, in pulses.
+    ///
+    /// ⚠ Discovered on the machine 2026-09-12 while the nozzles were descending
+    /// unexpectedly, and it had been landing in [`Inbound::Word`] until then. That is the
+    /// cost of an undecoded message: the one stream that said how far down the nozzles had
+    /// gone was being shown as an unparsed word.
+    ZPosition {
+        /// Z position in motor pulses, exactly as the board sent it.
+        pulses: i64,
+    },
+    /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
+    /// homing, one per nozzle.
+    ZeroReached(NozzleIndex),
+    /// One of the other bare words the vendor's receiver matches exactly. Carried
+    /// verbatim because 24 of the 36 have no decoded meaning yet, and a message whose
+    /// meaning is unknown is still evidence that it arrived.
+    Word(String),
+}
+
+/// Parse one datagram from `:6666`.
+///
+/// Returns `None` only for something that is not a well-formed message at all — an empty
+/// datagram, or bytes that are not printable ASCII.
+#[must_use]
+pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
+    let head = buf.split(|&b| b == 0).next().unwrap_or(buf);
+    let text = std::str::from_utf8(head).ok()?.trim();
+    if text.is_empty() || !text.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        return None;
+    }
+    if text == "t" {
+        return Some(Inbound::Heartbeat);
+    }
+    if let Some(t) = parse_telemetry(buf) {
+        return Some(Inbound::Position {
+            x_pulses: (t.x_mm * f64::from(UNITS_PER_MM)).round() as i64,
+            y_pulses: (t.y_mm * f64::from(UNITS_PER_MM)).round() as i64,
+        });
+    }
+    // `z,<pulses>,s` before `z<n>`: the position line also starts with `z`.
+    if let Some(rest) = text.strip_prefix("z,") {
+        let mut f = rest.split(',');
+        if let (Some(v), Some("s")) = (f.next(), f.next()) {
+            if let Ok(pulses) = v.parse::<i64>() {
+                return Some(Inbound::ZPosition { pulses });
+            }
+        }
+    }
+    if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
+        if let Some(idx) = NozzleIndex::new(n) {
+            return Some(Inbound::ZeroReached(idx));
+        }
+    }
+    Some(Inbound::Word(text.to_owned()))
 }
 
 /// Is this received datagram a valid status frame — a parseable position line, or one
@@ -1368,6 +1718,182 @@ mod tests {
         let gantry = StepScale::new(f64::from(UNITS_PER_MM)).unwrap();
         assert_eq!(gantry.steps(10.0), 1000);
         assert_eq!(encode_jog(Axis::X, 10.0), b"001000x");
+    }
+
+    #[test]
+    fn inbound_messages_are_classified_the_way_the_vendor_switches_on_them() {
+        assert_eq!(parse_inbound(b"t"), Some(Inbound::Heartbeat));
+        assert_eq!(
+            parse_inbound(b"x,-12345,678,s"),
+            Some(Inbound::Position { x_pulses: -12345, y_pulses: 678 })
+        );
+        // z1..z12 are the per-nozzle "Z reached zero" completions -- the only homing
+        // progress signal this machine gives.
+        assert_eq!(parse_inbound(b"z1"), Some(Inbound::ZeroReached(NozzleIndex::new(1).unwrap())));
+        assert_eq!(
+            parse_inbound(b"z12"),
+            Some(Inbound::ZeroReached(NozzleIndex::new(NOZZLE_COUNT).unwrap()))
+        );
+        // z13 is not a nozzle on this machine, so it stays an undecoded word rather than
+        // being rounded into one.
+        assert_eq!(parse_inbound(b"z13"), Some(Inbound::Word("z13".to_owned())));
+        // The Z position line. It also starts with `z`, and until 2026-09-12 it was being
+        // classified as an undecoded word -- while the nozzles were descending.
+        assert_eq!(parse_inbound(b"z,-8217,s"), Some(Inbound::ZPosition { pulses: -8217 }));
+        assert_eq!(parse_inbound(b"z,0,s"), Some(Inbound::ZPosition { pulses: 0 }));
+        // 24 of the 36 words have no decoded meaning. Carrying them verbatim is the
+        // point: a message nobody understands is still evidence that it arrived.
+        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::Word("x+".to_owned())));
+        assert_eq!(parse_inbound(b""), None);
+    }
+
+    #[test]
+    fn the_parameter_upload_matches_the_vendors_save_button() {
+        let steps = ParameterUpload::as_read().all_steps();
+        let got: Vec<&str> = steps.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "5111333S",
+                "5213500S",
+                "50100.00p",
+                "5110101010p",
+                "5210101010p",
+                "5310101010p",
+                "6110S",
+                "6210S",
+                "61100p",
+                "6210p",
+                "7150S",
+                "7250S",
+                "73400S",
+                "74800S",
+                "71300p",
+                "72100p",
+                "815S",
+                "825S",
+                "81100p",
+                "8210p",
+                "91900S",
+                "92900S",
+                "91300p",
+            ]
+        );
+        // Twenty-three, not twenty-four: the rotation's homing speed is never sent.
+        assert_eq!(steps.len(), 23);
+        // The gap that proves it: no 92<value>p exists anywhere in the sequence.
+        assert!(!got.iter().any(|p| p.starts_with("92") && p.ends_with('p')));
+        // ...while every other head group does have its 82/72/62 partner.
+        assert!(got.iter().any(|p| p.starts_with("82") && p.ends_with('p')));
+        assert!(got.iter().any(|p| p.starts_with("72") && p.ends_with('p')));
+        assert!(got.iter().any(|p| p.starts_with("62") && p.ends_with('p')));
+    }
+
+    #[test]
+    fn the_z_reset_frames_are_excluded_after_they_moved_the_machine() {
+        // 2026-09-12: the full upload was sent and the nozzles descended more than 15 mm,
+        // still going. The 51p/52p/53p frames were read as parameters from a field named
+        // zfw and behave like a command, so they are not offered any more.
+        let without = ParameterUpload::as_read().steps_without_z_reset();
+        assert_eq!(without.len(), 20);
+        assert!(!without.iter().any(|s| s.payload.ends_with('p') && s.payload.contains("101010")));
+        // The rest of the order is untouched -- this removes three frames, it does not
+        // reorder the others.
+        assert_eq!(without.first().map(|s| s.payload.as_str()), Some("5111333S"));
+        assert_eq!(without.last().map(|s| s.payload.as_str()), Some("91300p"));
+    }
+
+    #[test]
+    fn the_parameter_pauses_are_the_vendors_uneven_pattern() {
+        // Seven of the twenty-two gaps carry no pause, and the pattern is pinned
+        // literally rather than derived, for the reason the next assertion shows.
+        let steps = ParameterUpload::as_read().all_steps();
+        let zero: Vec<usize> =
+            steps.iter().enumerate().filter(|(_, s)| s.pause.is_zero()).map(|(i, _)| i).collect();
+        assert_eq!(zero, vec![7, 9, 13, 15, 17, 19, 21, 22]);
+
+        // A rule very nearly fits: pause between two consecutive sends to the SAME board,
+        // none when the next crosses to the other. It also explains the purge sequence's
+        // 58 ms and the camera sequence's 38 ms, both between same-board pairs. It holds
+        // for twenty of these twenty-two gaps -- and fails at exactly two, asserted here
+        // so nobody simplifies the table into the rule and quietly drops them.
+        let crosses_boards: Vec<usize> = steps
+            .windows(2)
+            .enumerate()
+            .filter(|(_, w)| w.first().map(|a| a.controller) != w.get(1).map(|b| b.controller))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(crosses_boards, vec![1, 5, 7, 9, 13, 15, 17, 19, 21]);
+        for exception in [1usize, 5] {
+            assert!(
+                steps.get(exception).is_some_and(|s| !s.pause.is_zero()),
+                "step {exception} crosses boards and still pauses -- the rule's exception"
+            );
+        }
+        // Four distinct vendor pauses now exist across four sequences. None of them is a
+        // general rate limit, and asserting they differ keeps one from becoming the others.
+        assert_eq!(VENDOR_PARAM_STEP_GAP.as_millis(), 8);
+        assert_ne!(VENDOR_PARAM_STEP_GAP, VENDOR_RESET_STEP_GAP);
+        assert_ne!(VENDOR_PARAM_STEP_GAP, VENDOR_Q_DATAGRAM_GAP);
+        assert_ne!(VENDOR_PARAM_STEP_GAP, VENDOR_BLOW_ENABLE_GAP);
+    }
+
+    #[test]
+    fn only_the_two_stop_positions_are_scaled() {
+        // The vendor multiplies exactly two values by a pulse equivalent and formats them
+        // f0; the other twenty-one go out as the raw text of their box. 113.33 mm at 100
+        // pulses/mm is 11333 -- and 300 stays 300.
+        let p = ParameterUpload::as_read();
+        assert_eq!(p.x_stop_pulses, 11333);
+        assert_eq!(p.y_stop_pulses, 13500);
+        let steps = p.all_steps();
+        assert!(steps.iter().any(|s| s.payload == "71300p"));
+    }
+
+    #[test]
+    fn the_reset_sequence_matches_the_vendors_button_step_for_step() {
+        let steps = vendor_reset_sequence();
+        // Three setup datagrams, twelve per-nozzle enables, one home.
+        assert_eq!(steps.len(), 3 + usize::from(NOZZLE_COUNT) + 1);
+
+        let payloads: Vec<&str> = steps.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(payloads.first().copied(), Some("1025k"));
+        assert_eq!(payloads.get(1).copied(), Some("10190q"));
+        assert_eq!(payloads.get(2).copied(), Some("10188q"));
+        assert_eq!(payloads.get(3).copied(), Some("001q"));
+        assert_eq!(payloads.get(14).copied(), Some("0012q"));
+        // The home is LAST. Twelve outputs are already on by the time it goes out, and
+        // any reading of 101w has to account for that.
+        assert_eq!(payloads.last().copied(), Some("101w"));
+
+        // Boards are not interchangeable: the two LEDs and the pump are split across them.
+        assert_eq!(steps.first().map(|s| s.controller), Some(ControllerId::Head));
+        assert_eq!(steps.get(1).map(|s| s.controller), Some(ControllerId::Gantry));
+        assert_eq!(steps.get(2).map(|s| s.controller), Some(ControllerId::Gantry));
+        assert_eq!(steps.last().map(|s| s.controller), Some(ControllerId::Head));
+    }
+
+    #[test]
+    fn every_nozzle_enable_is_the_q_half_of_its_pair() {
+        // q is ON and k is OFF (section 10.7). The reset switches twelve outputs ON
+        // before homing -- it is not a shutdown sequence, and reading it as one would
+        // invert the whole thing.
+        for step in vendor_reset_sequence() {
+            if step.what == "nozzle output on" {
+                assert!(step.payload.ends_with('q'), "{} is not a q command", step.payload);
+                assert!(step.payload.starts_with("00"), "{} is not the 00 family", step.payload);
+            }
+        }
+    }
+
+    #[test]
+    fn the_home_commands_are_on_the_boards_their_axes_live_on() {
+        // 101w and 102w are head-board commands; 101g is the gantry's. Same digits,
+        // different letters, different boards -- the triple rule again.
+        assert_eq!(HEAD_Z_RETURN_TO_ZERO, "102w");
+        assert_eq!(GANTRY_XY_HOME, "101g");
+        assert_ne!(HEAD_Z_RETURN_TO_ZERO, GANTRY_XY_HOME);
     }
 
     #[test]

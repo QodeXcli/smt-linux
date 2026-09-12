@@ -264,3 +264,43 @@ Columns 0 and 1 confirm `LEGACY_X_LIMIT_MM` and `LEGACY_Y_LIMIT_MM`, which this 
 has carried since Phase 0 from an unrelated source. Columns 2 and 3 do **not** extend that
 pattern — reading 100 as "the Z limit" gets both the sign and the meaning wrong. Line 7
 (`初始停止位`) *is* uniform across all four axes; line 8 is not.
+
+
+## Incident: the parameter upload moved the machine (2026-09-12)
+
+**What happened.** The operator pressed the console's `保存设置` parameter-upload button.
+The twenty-three datagrams went out. The nozzles then descended **more than 15 mm and were
+still descending** when the operator intervened. The board was streaming `z,<pulses>,s`
+decreasing by 40 per frame throughout.
+
+**What was wrong in this repository.** `docs/udp-protocol.md` §10.20 and the console both
+described the upload as *"does not move the machine by itself"*. That sentence was written
+from the button's name — `保存设置`, "save settings" — and from the field name `zfw` behind
+the three `51p`/`52p`/`53p` frames, which was read as *Z reset parameters*. Neither is
+evidence about what a board does with a datagram. **A frame read as a parameter turned out
+to behave like a command.**
+
+**What changed.**
+
+- The full sequence is no longer offered. `ParameterUpload::steps_without_z_reset()` returns
+  the other twenty, and both the code and the console say those are **not proven inert** —
+  only not implicated.
+- `z,<pulses>,s` is parsed. ⚠ It had been landing in the undecoded-word bucket, so the one
+  stream that measured how far down the nozzles had gone was being displayed as an
+  unparsed word while they were going down. The console now shows Z in pulses on its face.
+- The confirmation dialog states what happened, in the place where somebody is deciding
+  whether to press it again.
+
+**The residual this sharpens, and it is not a new one.** `NoControllerSideTravelLimit`
+already said the boards accept any target and that only host software stands between a
+wrong number and a mechanical end stop. This is that residual meeting a second one: we do
+not know what most datagrams *do*. The combination is what made a 15 mm descent possible
+from a button labelled "save settings", and no amount of care in the host's arithmetic
+would have caught it — the host sent exactly what it meant to send.
+
+⚠ **The general lesson, recorded because it will recur.** Decoding tells you what the vendor
+*wrote*. The board's response to a datagram is a separate fact, and the only instrument that
+measures it is the machine. Everything recovered from that binary is a hypothesis about
+behaviour until the machine has been watched doing it — with the nozzles clear, the work
+removed, and a hand on the E-stop, which is single-channel, unmonitored, unguarded, and
+needs a person.

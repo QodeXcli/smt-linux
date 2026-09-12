@@ -38,7 +38,8 @@ away from an armed console, disarm it first.
 | **STOP** | Sends `101n` / `102n` to the gantry. ⚠ Gantry **only** — no head-board stop is known. The E-stop is the only thing that stops both. |
 | **Arm** | The gate above. The whole page gets a red outline while armed. |
 | **Gantry jog** | X/Y by the selected step. Home returns to the tracked origin. |
-| **Position** | Accumulated from the jogs. Telemetry streams *only while moving*, so there is no absolute position to read at rest — if anything else moves the gantry, re-home. |
+| **Gantry speed** | Sends `10<percent>f` — the vendor's own `速度调节` box. ⚠ This console never sent it before 2026-09-12, so the board had been moving at whatever the vendor software last set, which is the likeliest reason jogs crawl. It is a speed for motion with no controller-side travel limit behind it: start low. |
+| **Position** | What the **board** reports. It streams its own position continuously, at rest as well as in motion (~48 Hz), so this is not a count of what the console commanded. If the board has not been heard from, the panel says so rather than showing a zero. |
 | **Scale check** | Enter what you commanded and what you measured with a ruler; it reports the implied pulses/mm against the configured one. |
 | **Head board** | Disabled, with the reason. Not "grammar unknown" — see below. |
 | **Calibration confidence** | Each axis's scale and what kind of evidence stands behind it. |
@@ -60,8 +61,10 @@ scale check panel is how that gets closed, one axis at a time.
 
 ## The first useful thing to do
 
-1. Arm.
-2. Jog X by −5 mm. Watch the position and the last-action line: this is the whole
+1. **Before arming**, read the position panel. The board streams it continuously, so you
+   can see where the gantry is and which direction has room *without moving anything*. On a
+   machine whose controllers enforce no travel limit, that matters more than it sounds.
+2. Arm, and jog X by a small amount. Watch the position change: that is the whole
    host → board → motion path, proven in one move.
 3. Mark a reference on the gantry, jog a known distance, measure it with a ruler, and put
    both numbers into the scale check.

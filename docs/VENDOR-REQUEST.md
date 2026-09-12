@@ -35,6 +35,13 @@ If they will not release the document, the second-best ask is the same thing in 
 they may find easier to send: **any sample or test program** that drives Z/R/vacuum, or a
 **packet log** from their own factory test rig.
 
+Update 2026-09-12: a copy of the control application was recovered and its encrypted string
+table extracted, so we now hold a **candidate** vocabulary — whole datagrams such as
+`001k`…`0024k`, `10190k` / `10190q`, `101r` — and the vendor's own name for the second link
+(`za`). See `docs/udp-protocol.md` §10.5. That narrows the ask rather than removing it: what
+the literals cannot say is which letter is which axis and which datagram goes to which port.
+So the request stands, and a single annotated example per command is enough to close it.
+
 ## Priority 2 — the axis parameters
 
 > Per axis (X, Y, Z, R), the machine's own commissioning values:
@@ -61,6 +68,19 @@ group.
 
 Why it matters: two more blockers, and the R question also decides whether this machine
 can detect a rotation error at all or must be honest that it cannot.
+
+## Priority 3b — how many Z axes does this machine actually have? (added 2026-09-12)
+
+> Your control software contains twelve separate "not at origin" messages, `Z1不在原点！`
+> through `Z12不在原点！`, and twelve designators `z1`…`z12`. Does each of the twelve head
+> positions have **its own Z axis and its own homing**, or is there one shared Z?
+> Z轴数量 / 每个吸嘴是否独立Z轴 / 各自回零
+
+Why it matters: this is not a detail, it is the shape of the machine. `docs/legacy-system-report.md`
+says four axes (X/Y/Z/R) and `smt-contract` encodes that. The decrypted string table of the
+vendor application (`docs/udp-protocol.md` §10.5) says twelve. One of the two is wrong, and
+the answer changes the axis model, the homing sequence, and what a following-error means.
+A one-line answer from the factory settles it; guessing does not.
 
 ## Priority 4 — the cameras
 

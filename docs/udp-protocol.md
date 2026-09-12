@@ -394,6 +394,12 @@ Anchored by captures `20-36x158y` and `00100y`:
 | `0x2398` | `"x"` | X letter |
 | `0x26e4` | `"y"` | Y letter |
 
+⚠ **These four ids are specific to the build they were read from, and do not transfer.**
+The copy recovered on 2026-09-12 holds all four *values*, at different offsets, with
+inconsistent deltas — see §10.4. An id is evidence about one binary; the *text* it pins is
+evidence about the wire, because it was correlated with a capture. Only the second kind
+survives a rebuild.
+
 - **All motion commands share one shape:** `<code><signed int><letter(s)>`, ASCII,
   built by `String.Concat`. This matches every captured command (jog, rail, combined).
 - **Combined move** appears cleanly (4 callers): `"20" N "x" N "y"` — one datagram
@@ -410,7 +416,8 @@ Every code/letter **not** present in a capture — the Z letter, the R/angle let
 `:2000` command codes, the vacuum/blow/home codes — is a ConfuserEx-encrypted literal.
 The decryptor is a 329-case control-flow-flattened routine over an AES/deflate resource
 (§ the earlier decryptor analysis); it cannot be run here (no .NET runtime) and is not
-crackable by static inspection. So the exact `:2000` letters are recoverable by:
+crackable by static inspection. **Both halves of that sentence were wrong, in different
+ways — see §10.4.** So the exact `:2000` letters are recoverable by:
 1. **Running the decryptor** — see §10.3. "Cannot be run here" was true of *this analysis
    environment*, not of the problem.
 2. a **port-2000 capture** (a real pick-place — the machine emits them in plaintext), or
@@ -426,11 +433,13 @@ assembly, the routine can be **executed** against each string id — `de4dot`, o
 harness that reflects the method out and calls it — and every `:2000` letter and code
 falls out at once, offline, with the machine untouched.
 
-⚠ The catch is custody, not capability: the vendor host was wiped on 2026-09-12, so this
-route needs a surviving copy of the assembly — a backup, the original installer, another
-machine in the shop with it installed, or the vendor. If none exists, fall back to (2),
-which needs something that still drives the head board, or to careful probing on the real
-board with the nozzle parked and a hand on the E-stop.
+⚠ The catch was custody, not capability: the vendor host was wiped on 2026-09-12, so this
+route needed a surviving copy of the assembly. **One was found the same day** — a
+`DSznkj12T.exe` on the owner's laptop (2 600 960 bytes, md5 `06f8bc8f5616bac5e73fb4cee38bc768`).
+It is a *different build* of the same application (§10.4), which changes what it can and
+cannot settle. The assembly itself never enters this repository: vendor code, same rule as
+`Template.hex`. Neither does the raw 3 766-string dump — §10.5 carries the protocol-relevant
+subset, which is what this project needs and no more.
 
 The lesson worth keeping: "cannot be run **here**" is a statement about a room, and it
 should never have been filed next to "not crackable by static inspection", which is a
@@ -438,3 +447,120 @@ statement about the problem. They are different kinds of wall and only one of th
 
 Static analysis has now given everything it can: the grammar's *shape* is fully known
 and the *text* is known exactly for the captured `:1000` commands (X/Y/rail/combined).
+
+### 10.4 The decryptor, run at last (2026-09-12)
+
+It ran. 87 272 bytes of plaintext, **3 766 strings**, each attributed to the methods that
+load it. Three separate obstacles had to come off, and the first is why every earlier
+attempt returned the same empty exception:
+
+1. **A caller check, not a broken setup.** `lZnTEfWRBI` guards itself with
+   `if (thisAssembly != new StackFrame(1).GetMethod().DeclaringType.Assembly) throw new Exception();`.
+   Called through `MethodInfo.Invoke`, frame 1 belongs to mscorlib's reflection layer and
+   never to the protected assembly, so it throws for *every* input. The message-less
+   `System.Exception` was that bare `throw`. It was never evidence about initialisation:
+   running `<Module>..cctor` and the declaring type's `.cctor` were reasonable steps that
+   could not have helped, because nothing was uninitialised. The guard sits behind
+   `if (PEhTCDAMsn < 75)`, an ordinary static `int32`; setting **that one field** to 1000
+   by reflection retires the check. Setting every static int does not — it corrupts the
+   decryptor's own state.
+2. **The call-site idiom is three instructions, not two.** Real sites are
+   `ldc.i4 A; ldc.i4 B; xor; call`, so the `call` lands at **+11**, not +5. A scanner built
+   on `ldc.i4 <id>; call` finds exactly zero of the 6 235 sites. With the right pattern:
+   **3 068 sites over 2 037 distinct ids.**
+3. **The id is a byte offset, so no id list is needed.**
+   `len = BitConverter.ToInt32(blob, id); s = Encoding.Unicode.GetString(blob, id + 4, len)`.
+   The table is contiguous, so walking it from offset 0 yields all 3 766 entries without
+   knowing a single id in advance.
+
+**The finding that matters: this copy is a different build.** All four ids pinned in §10.1
+resolve to their correct values, but at different offsets, and the deltas are not constant
+(`0xF4`, `0x1C2`, `0x1C2`, `0x118`), so it is not a rebase:
+
+| pinned id | value | offset in this build |
+|---|---|---|
+| `0x2398` | `"x"` | `0x00248c` |
+| `0x26dc` | `"20"` | `0x00289e` |
+| `0x26e4` | `"y"` | `0x0028a6` |
+| `0x291a` | `"00"` | `0x002a32` |
+
+The obfuscated method names this document recorded — `GndrwGNhW`, `USOecAvZC` — are absent
+from it. That is the same fact, not a second one: those names are *ConfuserEx output*, not
+the vendor's identifiers, and re-obfuscating the same source renames everything and relays
+out the constant blob. Same application, rebuilt.
+
+- The **shape** claims of §10.1 survive: they describe the vendor's source, which both
+  builds share.
+- The **id table** does not transfer, and neither does any method name. Anything in this
+  build must be located **structurally**, by what it does.
+- The four-id oracle is gone as a check on this file. What replaces it is the content: the
+  table contains `192.168.1.116`, `192.168.2.116` and `192.168.1.106` — the two controllers
+  and the required host address, matching §1 from an artefact that knew nothing of our
+  analysis. That is a stronger confirmation of the two-board architecture than the ids were.
+
+Two notes for anyone repeating this. de4dot reports this protector as **"Unknown
+Obfuscator"**, so its `-cleaned.exe` and `-crx.exe` outputs leave the strings untouched —
+work on the original file. And none of it requires the machine, the network, or any vendor
+DLL; the one thing that does break is reflection over `Form1`, whose signatures reference
+`halcondotnet`, so method *bodies* there are unreadable while their *names* are not.
+
+### 10.5 Vocabulary recovered from the blob (2026-09-12) — UNVERIFIED
+
+⚠ Everything in this section is what the vendor **wrote**, not what the board **does**. It
+is attribution by co-occurrence — these literals are loaded by the same method — not a
+reading of concatenation order, which still needs the IL. Nothing here may be sent to a
+board until a capture confirms it. `smt_link::udp::MachineLink::jog` keeps refusing Z and R.
+
+**The head link is called `za` by the vendor itself.** The literal
+`za网络故障，请检查！` ("za network fault, please check") is loaded by `KT7SmF4WP`, the same
+method that carries `设备正在复位，请稍后！` ("device is resetting"). So `sendza` in §10 was
+not our descriptive invention — `za` is the vendor's own name for the second board, and it
+most plausibly reads **Z + a(ngle)**, which would make the rotation letter `a`, not `r`.
+
+**Complete datagrams present verbatim.** These are the strongest evidence in the dump,
+because they are whole strings rather than fragments to be concatenated:
+
+| family | instances | reading |
+|---|---|---|
+| `00<n>k` / `00<n>q` | n = 1…24, both letters, complete | one bank of 24 outputs, `k` and `q` opposed |
+| `10<n>k` / `10<n>q` | 13…24, 181…190, 200 | a second bank, same opposition |
+| `10<n>r` | 1, 2, 4, 6, 22, 23, 24, 31, 32, 33, 41, 42, 43, 123, 321, 666 | `r` distinct from `k`/`q` — a query, not a set |
+| `10<n>D`, `10<n>w`, `10<n>n`, `101g` | 1…4 | three more letter families, few instances |
+
+`k` = assert and `q` = release is not a guess: `10190k` and `10190q` are loaded by the same
+methods as `打开下相机LED` / `关闭下相机LED` ("open" / "close" the lower camera LED). The
+`00<1…24>` bank being exactly twice twelve is suggestive but not established.
+
+**Twelve Z axes, not one.** `z1`…`z12` appear as literals, and twelve distinct operator
+messages `Z1不在原点！` … `Z12不在原点！` ("Z*n* is not at origin") are spread across four
+different handlers, each checking its own subset. ⚠ This contradicts the four-axis X/Y/Z/R
+model that `docs/legacy-system-report.md` states and that `smt-contract` encodes. Twelve
+independently homed Z axes matches `HeadBank`'s twelve head positions far better than a
+single shared Z does. **Do not change the contract on this evidence alone** — it is a
+decompiled string table, and the report is a separate source that disagrees. It is a
+question for the owner and the vendor, added to `docs/VENDOR-REQUEST.md`.
+
+**Letter case splits the two boards, tentatively.** Upper-case `A B D E F G H I J M N` are
+loaded only by `KT7SmF4WP` and `IWq4jVJHa` — the two methods that also carry the `za` fault
+and the reset messages. Lower-case `a b c e f h i j m n` are loaded, alongside `00`, by four
+manual-jog handlers that carry `设备正在自动贴装，请先停止再执行此操作` ("machine is
+placing, stop first"). If that split holds, upper-case is the head board and lower-case the
+gantry. It is a hypothesis with a clean test: one capture on `:2000` decides it.
+
+**Peripheral vocabulary**, useful for naming things correctly elsewhere in this project:
+`真空泵关闭` (vacuum pump off), `吸嘴有料，请先抛料` (nozzle still holds a part — discard
+first), `封装库没有对应的吸嘴!` / `未找到对应吸嘴` (no matching nozzle in the package
+library), `气动飞达` / `电动飞达` (pneumatic / electric feeder), `fd打开` `fd修改` `fd校正`
+`fd连打` (feeder open / edit / calibrate / repeat-fire), `Z数据超限，请检查！` (Z value out
+of range), `限位报警，请先复位解除报警` (limit alarm — reset to clear).
+
+**What is still not known**, and cannot be settled by more of this kind of work: which
+letter is Z, which is the rotation, and which datagram goes to which port. Co-occurrence
+cannot answer that; only the concatenation order in the IL, or a capture, can. The capture
+is the authority either way — a literal says what the vendor intended, the wire says what
+it built.
+
+⚠ When that capture is taken it is taken with the nozzle parked, nothing underneath, and a
+hand on the E-stop — which is single-channel, has no external device monitoring and no
+guard interlock, and **needs a person**: nothing stops this machine automatically except
+software that may itself have failed.

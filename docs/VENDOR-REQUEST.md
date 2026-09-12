@@ -69,18 +69,27 @@ group.
 Why it matters: two more blockers, and the R question also decides whether this machine
 can detect a rotation error at all or must be honest that it cannot.
 
-## Priority 3b — how many Z axes does this machine actually have? (added 2026-09-12)
+## Priority 3b — the head layout and the step scaling (added 2026-09-12, narrowed the same day)
 
-> Your control software contains twelve separate "not at origin" messages, `Z1不在原点！`
-> through `Z12不在原点！`, and twelve designators `z1`…`z12`. Does each of the twelve head
-> positions have **its own Z axis and its own homing**, or is there one shared Z?
-> Z轴数量 / 每个吸嘴是否独立Z轴 / 各自回零
+~~How many Z axes does this machine have?~~ **Answered without the vendor.** Their own X/Y
+jog handlers refuse to move unless twelve guards pass — `Z1不在原点！` through
+`Z12不在原点！` — and their head dispatch addresses twelve lifts and twelve rotations
+individually (`docs/udp-protocol.md` §10.6–10.7). Twelve, from three independent readings of
+their binary. `docs/legacy-system-report.md`'s "4 axes" is a reverse-engineering
+simplification. Nothing left to ask.
 
-Why it matters: this is not a detail, it is the shape of the machine. `docs/legacy-system-report.md`
-says four axes (X/Y/Z/R) and `smt-contract` encodes that. The decrypted string table of the
-vendor application (`docs/udp-protocol.md` §10.5) says twelve. One of the two is wrong, and
-the answer changes the axis model, the homing sequence, and what a following-error means.
-A one-line answer from the factory settles it; guessing does not.
+What remains is narrower, and one half of it is now the last thing in the way:
+
+> 1. The twelve nozzle letters skip `K` and `L` (…`I`, `J`, `M`, `N`). Is that a layout
+>    convention — two rows of six, say — or simply how the codes were allocated?
+> 2. Confirm the **step scaling per axis**: steps per millimetre for the Z lifts, steps per
+>    degree for the rotations, steps per millimetre for X and Y.
+>    每轴脉冲当量 / 每毫米脉冲数 / 每度脉冲数
+
+Why it matters: item 2 is the last thing between this software and commanding a nozzle. We
+have X/Y at 100 units per millimetre from a live capture, and nothing says the three axes
+share a scale. The wire value is motor steps, and a guessed lift scale is not a wrong number
+— it is the nozzle driven into the board.
 
 ## Priority 4 — the cameras
 

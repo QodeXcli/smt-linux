@@ -33,14 +33,23 @@
 //! exhaustive (`docs/udp-protocol.md` §10.6). Every head datagram is
 //!
 //! ```text
-//! String.Concat("00", <int32>.ToString(), "<letter>")  ->  ASCII  ->  192.168.2.116:2000
+//! String.Concat("<code>", <int32>.ToString(), "<letter>")  ->  ASCII  ->  <board>:<port>
 //! ```
 //!
-//! The letter is a **suffix and it names a nozzle**, not an axis: twelve upper-case
-//! letters address the twelve lifts and twelve lower-case letters address the twelve
-//! rotations ([`HeadTarget`]). Direction is not in the letter — it is the **sign of the
-//! integer**; the vendor's jog-up and jog-down handlers differ by a single `neg` opcode
-//! across 3 400 bytes of otherwise identical IL.
+//! ⚠ **A command is identified by the triple (port, code, letter), never by the letter
+//! alone.** The first reading of this took `00` for a fixed header; it is a *field*. The
+//! same letter means different things under a different code or on the other board —
+//! lower-case `n` under code `00` on the head board is nozzle 12's rotation, while `10`
+//! + `1` + `n` on the *gantry* board is "stop the X jog" ([`encode_gantry_jog_stop`]).
+//! Refusing or routing on the letter alone would miss that.
+//!
+//! Within the head board, the letter is a **suffix and it names a nozzle**, not an axis:
+//! twelve upper-case letters address the twelve lifts and twelve lower-case letters the
+//! twelve rotations ([`HeadTarget`]). Direction is not in the letter — it is the **sign
+//! of the integer**; the vendor's jog-up and jog-down handlers differ by a single `neg`
+//! opcode across 3 400 bytes of otherwise identical IL. Two codes, `00` and `10`, are
+//! both in use for those letters ([`HeadMode`]); which is relative and which absolute is
+//! not established.
 //!
 //! **So Z and R are still refused by [`MachineLink::jog`], for a different and now
 //! correct reason.** Two of them, in fact:
@@ -333,16 +342,62 @@ impl HeadTarget {
     }
 }
 
-/// Encode one head-board datagram: `00` + signed **motor steps** + the target's letter,
-/// ASCII, exactly as the vendor host's `String.Concat("00", i.ToString(), letter)`.
+/// The two-character command code that opens a head datagram.
+///
+/// ⚠ This is a **field, not a fixed header** — the correction that matters most about
+/// this grammar. Both codes appear with the same lift and rotation letters across the
+/// vendor's 1 943 send sites. What distinguishes them is **not established**; relative
+/// versus absolute is the obvious guess and it is only a guess, so neither variant is
+/// named for a meaning it has not been shown to have.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HeadMode {
+    /// Code `00`. The dominant form, and the one the jog handlers use.
+    Code00,
+    /// Code `10`. Also present on the lift and rotation letters; meaning unconfirmed.
+    Code10,
+}
+
+impl HeadMode {
+    /// The two ASCII characters this code puts at the head of the datagram.
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            HeadMode::Code00 => "00",
+            HeadMode::Code10 => "10",
+        }
+    }
+}
+
+/// Encode one head-board datagram: command code + signed **motor steps** + the target's
+/// letter, ASCII, exactly as the vendor host's `String.Concat(code, i.ToString(), letter)`.
 ///
 /// ⚠ `steps` is in motor steps, not millimetres and not degrees. The two scale factors
 /// that would convert them are vendor *runtime configuration* and are not present in the
 /// binary, so this function cannot apply them and deliberately does not pretend to. A
 /// guessed lift scale drives the nozzle into the board.
 #[must_use]
-pub fn encode_head(target: HeadTarget, steps: i64) -> Vec<u8> {
-    format!("00{steps}{}", target.letter()).into_bytes()
+pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
+    format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
+}
+
+/// Encode "stop the jog in progress" for a gantry axis: `10` + `1`/`2` + `n`, to
+/// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
+/// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
+///
+/// `None` for Z and R: the head board's stop is not among the datagrams recovered so
+/// far. ⚠ That gap is worth stating plainly rather than filling — a stop that is not
+/// known is not a stop that can be issued, and on this machine the thing that actually
+/// stops both boards is the E-stop, which needs a person's hand.
+///
+/// The reading "release the button" → "stop" follows from the handler being a
+/// `MouseEventArgs` release on a jog button; it has not been confirmed on the wire.
+#[must_use]
+pub fn encode_gantry_jog_stop(axis: Axis) -> Option<Vec<u8>> {
+    match axis {
+        Axis::X => Some(b"101n".to_vec()),
+        Axis::Y => Some(b"102n".to_vec()),
+        Axis::Z | Axis::R => None,
+    }
 }
 
 /// Live X/Y position parsed from a `:6666` telemetry datagram, in millimetres.
@@ -537,8 +592,8 @@ impl MachineLink {
         Ok(())
     }
 
-    /// Send one head-board command: a nozzle's lift or rotation, by **motor steps**.
-    /// **Moves the machine.**
+    /// Send one head-board command: a nozzle's lift or rotation, by **motor steps**,
+    /// under one of the two command codes. **Moves the machine.**
     ///
     /// Steps, not millimetres, and the name says so: the scale factors that would make a
     /// millimetre API possible are vendor runtime configuration and are not known here
@@ -549,8 +604,8 @@ impl MachineLink {
     ///
     /// # Errors
     /// The socket error, or [`io::ErrorKind::WriteZero`] on a short datagram.
-    pub fn head_steps(&self, target: HeadTarget, steps: i64) -> io::Result<()> {
-        self.send_raw(ControllerId::Head, &encode_head(target, steps))
+    pub fn head_steps(&self, mode: HeadMode, target: HeadTarget, steps: i64) -> io::Result<()> {
+        self.send_raw(ControllerId::Head, &encode_head(mode, target, steps))
     }
 
     /// Receive one datagram, reporting **which board sent it**.
@@ -814,8 +869,34 @@ mod tests {
         // String.Concat("00", i.ToString(), letter) -- read out of the vendor's IL, not
         // inferred from the X/Y family.
         let n1 = NozzleIndex::new(1).unwrap();
-        assert_eq!(encode_head(HeadTarget::Lift(n1), 100), b"00100A");
-        assert_eq!(encode_head(HeadTarget::Rotation(n1), 100), b"00100a");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 100), b"00100A");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn the_command_code_is_a_field_not_a_fixed_header() {
+        // The correction that matters most: `00` was first read as a constant header.
+        // Both codes appear with the same letters, so the identity of a command is the
+        // triple (port, code, letter).
+        let n = NozzleIndex::new(1).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), 5), b"005A");
+        assert_eq!(encode_head(HeadMode::Code10, HeadTarget::Lift(n), 5), b"105A");
+    }
+
+    #[test]
+    fn the_same_letter_means_different_things_on_the_two_boards() {
+        // Lower-case `n` under code 00 on the head board is nozzle 12's rotation.
+        let n12 = NozzleIndex::new(NOZZLE_COUNT).unwrap();
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n12), 40), b"0040n");
+        // The same letter under code 10 on the GANTRY board stops a jog.
+        assert_eq!(encode_gantry_jog_stop(Axis::X).unwrap(), b"101n");
+        assert_eq!(encode_gantry_jog_stop(Axis::Y).unwrap(), b"102n");
+    }
+
+    #[test]
+    fn the_head_boards_stop_is_not_known_and_is_not_invented() {
+        assert!(encode_gantry_jog_stop(Axis::Z).is_none());
+        assert!(encode_gantry_jog_stop(Axis::R).is_none());
     }
 
     #[test]
@@ -823,8 +904,8 @@ mod tests {
         // The vendor's jog-up and jog-down handlers differ by one `neg` opcode across
         // 3 400 bytes of otherwise identical IL. Same letter, opposite sign.
         let n = NozzleIndex::new(5).unwrap();
-        assert_eq!(encode_head(HeadTarget::Lift(n), 250), b"00250E");
-        assert_eq!(encode_head(HeadTarget::Lift(n), -250), b"00-250E");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), 250), b"00250E");
+        assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n), -250), b"00-250E");
     }
 
     #[test]
@@ -868,7 +949,10 @@ mod tests {
         let real: Vec<Vec<u8>> = (1..=NOZZLE_COUNT)
             .flat_map(|i| {
                 let n = NozzleIndex::new(i).unwrap();
-                [encode_head(HeadTarget::Lift(n), 100), encode_head(HeadTarget::Rotation(n), 100)]
+                [
+                    encode_head(HeadMode::Code00, HeadTarget::Lift(n), 100),
+                    encode_head(HeadMode::Code00, HeadTarget::Rotation(n), 100),
+                ]
             })
             .collect();
         assert!(!real.contains(&inferred));

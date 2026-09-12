@@ -527,9 +527,13 @@ because they are whole strings rather than fragments to be concatenated:
 | `10<n>r` | 1, 2, 4, 6, 22, 23, 24, 31, 32, 33, 41, 42, 43, 123, 321, 666 | `r` distinct from `k`/`q` — a query, not a set |
 | `10<n>D`, `10<n>w`, `10<n>n`, `101g` | 1…4 | three more letter families, few instances |
 
-`k` = assert and `q` = release is not a guess: `10190k` and `10190q` are loaded by the same
-methods as `打开下相机LED` / `关闭下相机LED` ("open" / "close" the lower camera LED). The
-`00<1…24>` bank being exactly twice twelve is suggestive but not established.
+⚠ **This paragraph originally said "`k` = assert and `q` = release … not a guess". It had
+the two backwards, and it *was* a guess.** Co-occurrence in one method shows a label and a
+payload sit near each other, never which pairs with which. §10.7 pairs them properly: the
+"open" labels go with **`q`**, the "close" labels with **`k`**. Recorded rather than quietly
+fixed, because the error is instructive — an inversion on a vacuum valve drops the part, or
+takes the nozzle down with suction already on. The `00<1…24>` bank being exactly twice
+twelve is suggestive but still not established.
 
 **Twelve Z axes, not one.** `z1`…`z12` appear as literals, and twelve distinct operator
 messages `Z1不在原点！` … `Z12不在原点！` ("Z*n* is not at origin") are spread across four
@@ -582,8 +586,9 @@ match. With that, 32 of 32 sites in the first handler folded, none failed.
 String.Concat("00", <int32>.ToString(), "<letter>")  ->  HrShw6BXJ(payload)
 ```
 
-The letter is a **suffix**, and `"00"` is a fixed header — the §10.1 shape, confirmed from
-a second direction.
+The letter is a **suffix**. ⚠ `"00"` is described here as a fixed header; it is a **field**
+— §10.7 corrects this line. The §10.1 *shape* is confirmed from a second direction; the
+constancy of its first field is not.
 
 **The sender resolves the port question outright**, with no capture needed:
 
@@ -642,7 +647,7 @@ settled by the vendor, not by whichever source is newer. Priority 3b in
 - Whether the `K`/`L` gap means the twelve nozzles sit in two rows of six is not in the IL
   either. Same vendor question.
 
-`smt_link::udp` is updated to match: `encode_head(HeadTarget, steps)` produces the real
+`smt_link::udp` is updated to match: `encode_head(mode, target, steps)` produces the real
 datagram and `MachineLink::head_steps` sends it, both saying **steps** in their names;
 `MachineLink::jog` still refuses `Axis::Z` and `Axis::R`, now with the correct reason —
 there is no single Z or R axis to jog, and the scale is unknown. The old inferred `00100z`
@@ -653,3 +658,111 @@ it ends in `catch (Object) { }`. A datagram that never leaves the host looks exa
 one that arrived — the UI shows nothing either way. That is its own argument for why
 chasing this particular answer on the machine would have been poor value, and it is why
 `MachineLink::send_raw` reports short writes and socket errors instead.
+
+
+### 10.7 Corrections and completions from the full IL sweep (2026-09-12)
+
+A second pass over all twelve handlers and both senders — 1 943 send sites — corrected two
+things written above and closed a question this document had sent to the vendor.
+
+#### The command code is a FIELD, not a fixed header
+
+The correction that matters most, because it changes what *identifies* a command:
+
+```text
+<code><signed int><letter>          identity = (port, code, letter)
+```
+
+| letter | board | codes seen |
+|---|---|---|
+| `x`, `y` | `:1000` | `00` |
+| `A`–`J`, `M`, `N` (lifts) | `:2000` | `00`, and `10` for `A` |
+| `a`–`j`, `m`, `n` (rotations) | `:2000` | `00` and `10` |
+| `F` | `:1000` | `30`, `31`, … `41` — twelve of them |
+
+Two consequences. **The same letter means different things** under a different code or on
+the other board: lower-case `n` under `00` on the head board is nozzle 12's rotation, while
+`10` + `1` + `n` on the *gantry* board stops the X jog. Anything that routes or refuses on
+the letter alone gets this wrong. And **`F` on `:1000` under codes 30…41 is a separate
+namespace that is also twelve wide** — the twelve nozzles again, from a third angle.
+
+`smt_link::udp` now carries `HeadMode` so the code cannot be assumed, and
+`encode_head(mode, target, steps)` takes it explicitly. Which of `00` and `10` is relative
+and which absolute is **not** established, so neither is named for a meaning it has not been
+shown to have.
+
+#### `q` is ON and `k` is OFF — §10.5 had it backwards
+
+Paired directly against the operator labels, three independent times:
+
+| on | off | what |
+|---|---|---|
+| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump |
+| `打开下相机LED` + `10190q` | `关闭下相机LED` + `10190k` | lower camera LED (`:1000`) |
+| `打开上相机LED` + `1025q` | `关闭上相机LED` + `1025k` | upper camera LED (`:2000`) |
+
+`打开` is "open/on", `关闭` is "close/off". Full payload vocabulary: 137 distinct forms on
+`:1000`, 222 on `:2000`.
+
+#### Twelve Z axes: answered in the binary, not by the vendor
+
+Every one of the four X/Y jog handlers checks twelve named guards before moving —
+`Z1不在原点！` … `Z12不在原点！` ("Z*n* is not at origin"), at `0x003cb2` through `0x003d7c`.
+That is the vendor's own software refusing to move the gantry unless **twelve separate Z
+axes** are each at their origin.
+
+Three independent readings of their binary now agree: string co-occurrence (§10.5), the
+twelve-way lift dispatch (§10.6), and these twelve homing guards. `docs/legacy-system-report.md`'s
+"4 axes (X/Y/Z/R)" is a reverse-engineering simplification, not a fact about this machine.
+
+⚠ `smt-contract`, `smt-planner`, `smt-protocol` and both firmware crates all encode the
+four-axis model. That is now known to be the wrong shape, and changing it is a cross-crate
+design change, not a rename — so it is **recorded here and not acted on**. It is the next
+architectural decision this project owes itself.
+
+#### The gantry side, for completeness
+
+| handler | letter | `neg` | axis |
+|---|---|---|---|
+| `lHl2hllOJe` | `x` | — | X+ |
+| `Sgx23Ulbbb` | `x` | `IL_03f3` | X− |
+| `Dgu2lrb1tE` | `y` | — | Y+ |
+| `c0S2Qmo2GK` | `y` | `IL_03f7` | Y− |
+
+The same one-opcode symmetry as the lifts. Two differences from the head side: the jog
+distance comes from a `DomainUpDown` (`AaCv5svLvi`), not `textBox45`; and the scale is a
+third field, `QsDsumaT9L`, alongside `V3LshEnSL2` (steps/mm, lifts) and `GuHs3EeUj1`
+(steps/degree, rotations).
+
+**`QsDsumaT9L`'s runtime value is one we already have**: the X-jog capture pins it at 100
+units per mm, which is `UNITS_PER_MM`. That is a clean cross-check between two kinds of
+evidence — and it is also why the other two scale factors must not simply be assumed to be
+100. Nothing says the three axes share a scale.
+
+Two jog-**stop** commands, from the jog buttons' mouse-release handlers:
+
+| handler | payload | reading |
+|---|---|---|
+| `HnHVZ7uw9` | `101n` | stop the X jog |
+| `LVxy02ldg` | `102n` | stop the Y jog |
+
+⚠ No equivalent is known for the head board. A stop that is not known is not a stop that can
+be issued, so `encode_gantry_jog_stop` returns `None` for Z and R rather than inventing one.
+What actually stops both boards remains the E-stop — single-channel, no external device
+monitoring, no guard interlock, and it **needs a person's hand**.
+
+`T1hrhOJVB` is byte-for-byte `HrShw6BXJ` with `192.168.1.116` and `0x3e8` = 1000: the two
+senders differ only in address and port, which is exactly what §1 deduced from two
+`IPAddress.Parse` calls. The dispatcher also uses a composite format string `20{0}x{1}y` six
+times, confirming `encode_move_xy` from a second direction.
+
+#### Two stated limits on the above
+
+Kept because they bound what may be relied on:
+
+1. The code table comes from a **ten-line window before each `Concat`**, not full dataflow
+   analysis. It is definitive for the eight jog handlers, which were read line by line; for
+   the remaining sites it is a sample.
+2. The row `f` → `:1000` under code `10` (76 sites) is **unresolved**. It may not be a
+   rotation letter at all, but a different command that happens to end in `f` — precisely
+   the letter-alone trap this section opens with.

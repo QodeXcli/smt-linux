@@ -66,6 +66,14 @@
 //! its name. There is no millimetre-level head API until those two numbers are measured
 //! or supplied (`docs/VENDOR-REQUEST.md` Priority 2).
 //!
+//! ⚠ One thing the vendor host does that this module does **not**, and that is a real
+//! difference rather than an improvement: before sending to a board it checks a live
+//! "board reachable" flag and refuses outright when it is false. [`MachineLink`] sends and
+//! reports the socket error instead. Ours is the better failure — theirs swallows it, see
+//! below — but it is not the same behaviour, and [`UdpHealth`] already tracks what such a
+//! pre-check would need. Wiring it in is a design decision that has not been made
+//! (`docs/udp-protocol.md` §10.11).
+//!
 //! ⚠ One thing the vendor host does that this module deliberately does not: its sender
 //! ends in `catch (Object) { }`, so a datagram that never leaves the host looks exactly
 //! like one that arrived. [`MachineLink::send_raw`] reports short writes and socket

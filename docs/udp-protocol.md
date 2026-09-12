@@ -1075,10 +1075,57 @@ only in someone's head is one that gets lost.
 | | `10188q` / `10188k` — vacuum pump |
 | | `101n` / `102n` — stop the X / Y jog |
 
-#### One gate not yet followed
+#### The gate, followed: `q5LEe4aPud` is a startup latch, and it exists to suppress a bug
 
-`q5LEe4aPud` guards the whole blow handler: if it is false the method returns silently and
-**no datagram is sent at all**. Anything reproducing this sequence should know when that
-flag is set. Unfollowed, and recorded as unfollowed rather than assumed benign — a silent
-early return is exactly the kind of thing that makes a reimplementation "work on the bench
-and not on the machine".
+Three references in the whole binary — the declaration (default `false`), one write, one
+read — and it never returns to `false`. A one-way latch.
+
+```text
+.field private bool q5LEe4aPud              declaration, default false
+SXcuPpiXV   IL_62b8:  stfld <- ldc.i4.1     the only write
+JGi2w5ciaQ  IL_0001:  ldfld                 the only read
+```
+
+The writer is `Form1_Load` (registered at `IL_56fcb` via `add_Load`), and the write is its
+**last unconditional act**. All three branches into `IL_62b6` are `leave` instructions —
+the success path, and one from inside a `catch [Object]` — and none is a `brtrue`/`brfalse`.
+So even when config loading fails and the operator sees `当前坐标数据加载失败!` ("failed to
+load the current coordinate data"), the flag is still set.
+
+**So it means only "`Form1_Load` has finished".** Its entire purpose is to stop
+`JGi2w5ciaQ` firing while the form is being built: `InitializeComponent` assigns
+`checkBox吹气.Checked`, that assignment raises `CheckedChanged`, and without the latch the
+program would **send a real `1022r` + `1020Q` to the machine at startup** — a purge nobody
+asked for, from a window that has not finished opening.
+
+That is worth more than the flag is. It is a UI-initialisation event reaching a valve, and
+the vendor's fix was a boolean rather than not wiring the event that way. `smt-app` has no
+equivalent path by construction — commands originate in the planner and pass
+`smt_contract::degraded::admits`, not in a control's change notification — and this is a
+concrete reason that separation is worth keeping.
+
+⚠ **Correction to the paragraph this replaces**, which said the flag was "worth following"
+for anything reproducing the sequence. It is not: after the form loads it is always `true`,
+so a reimplementation can ignore it entirely. The guard that *does* matter in the same
+handler is the second one:
+
+```text
+if (!x2k7KxgQeQ) { MessageBox("上主板网络故障，请检查！"); return; }
+```
+
+That is the **live** network state of the upper board, and it really can go false while the
+machine is running. ⚠ `MachineLink` has no equivalent pre-check today: it sends and reports
+the socket error, where the vendor refuses to send at all when it knows the board is down.
+Ours is the better failure (theirs swallows the error, §10.6) but it is not the same
+behaviour, and the difference is named here rather than left to be discovered. `UdpHealth`
+already tracks what such a check would need; wiring it into `MachineLink` is a design
+decision, not a rename, and has not been made.
+
+#### Where the missing numbers live
+
+`il/SXcuPpiXV.il` — `Form1_Load`, 6 688 lines with the literals resolved — contains every
+config-file read path in the program. If `V3LshEnSL2`, `QsDsumaT9L` or `GuHs3EeUj1` are
+loaded from a file rather than typed into a box, that is where the filename and the parse
+are. Together with the `InitializeComponent` defaults lead in §10.10, it is the shortest
+remaining route to the step scaling — the last thing between this software and commanding a
+nozzle.

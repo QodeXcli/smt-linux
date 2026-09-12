@@ -947,9 +947,9 @@ sites. Ours takes an `i64`, deliberately stricter than the original.
 
 The same pattern holds for the fourth `Q` site, which is a different command on the other
 board: `TanlDPq44` and `JGi2w5ciaQ` send `"10" + kMluui6Jrs.Text + "Q"` to **`:2000`**,
-again raw, default `20`, meaning unidentified. **Third independent instance of the rule**
-that the letter is not the key: `f`, `F` and now `Q` each mean unrelated things depending
-on port and code.
+again raw, default `20`. Its meaning is settled in §10.11 — it is the **purge / blow
+time**. **Third independent instance of the rule** that the letter is not the key: `f`, `F`
+and now `Q` each mean unrelated things depending on port and code.
 
 #### Correction: `GBIPltbpcs` is not runtime configuration
 
@@ -983,3 +983,99 @@ vendor figure, and it must be confirmed by measurement before any lift moves. A 
 that happens to be wrong for this machine, trusted as a scale, is still the nozzle driven
 into the board. What it buys is knowing what number to expect before you measure — which is
 faster and much safer than measuring blind.
+
+
+### 10.11 The purge valve, and the vendor's own names for the two boards (2026-09-12)
+
+Two results, and the second explains a pattern this document has been describing without
+being able to say *why*.
+
+#### `10<t>Q` on the head board is the purge / blow time
+
+The control names survived the obfuscator intact:
+
+| control | label | default |
+|---|---|---|
+| `kMluui6Jrs` | `textBox吹气` — blow box | `20` |
+| `FqBuF0dWFt` | `checkBox吹气` — blow checkbox | — |
+| group box | `使用吹气功能` — "use the blow function" | — |
+| label | `设置吹气时间` — "set the blow time" | — |
+
+`JGi2w5ciaQ` is 51 lines and unambiguous:
+
+```text
+if (!q5LEe4aPud) return;
+if (!x2k7KxgQeQ) { MessageBox("上主板网络故障，请检查！"); return; }
+
+if (checkBox吹气.Checked) {
+    send("1022r");                        enable
+    Thread.Sleep(58);
+    send("10" + textBox吹气.Text + "Q");   time
+}
+if (!checkBox吹气.Checked) {
+    send("1032r");                        disable
+}
+```
+
+With the defaults: `1022r` → pause → `1020Q`. ⚠ The **unit** of the time is not
+established — "set the blow time" and a default of 20 make milliseconds the obvious
+reading, and it is only a reading.
+
+This is the wire side of the purge valve that `smt-contract/src/pneumatic.rs` already
+models. The contract's interlocks decide when a purge is legal; these bytes are only how it
+is said. ⚠ And the machine's standing residuals are unchanged by knowing them: the E-stop is
+single-channel, has no external device monitoring and no guard interlock, and **needs a
+person** — a valve command that reaches the board is not a valve command anything can undo
+automatically.
+
+Also a **fourth** case of raw `get_Text()` going onto the wire with no `Parse` and no clamp
+(`45<v>Q`, `10<t>Q`, and the two blow sites), against `10<pct>f`'s 120 clamp sites. The
+validation discipline in this program is not uniform, which is worth knowing before trusting
+any of its inputs.
+
+Two different vendor pauses now exist — 38 ms between the two `Q` of the camera sequence,
+58 ms between blow-enable and blow-time — in different sequences. Two lengths in two places
+is not a rate limit. Each looks like it waits for something specific, and what, is not known.
+
+#### The two boards have names, and the names explain everything
+
+The vendor's fault strings separate the controllers, and the flags are unambiguous:
+
+| flag | messages | board | endpoint |
+|---|---|---|---|
+| `x2k7KxgQeQ` | `上主板网络故障`, `za网络故障` | **上主板** — upper main board | `192.168.2.116:2000` |
+| `XLq7g44Fyy` | `下主板网络故障`, `设备已断开` (78 sites) | **下主板** — lower main board | `192.168.1.116:1000` |
+
+And `za网络故障!!!` / `xy网络故障!!!` name the two buses:
+
+- **`za`** — Z and angle → upper board, `:2000`
+- **`xy`** — X and Y → lower board, `:1000`
+
+That is the answer to a question this document kept restating as an observation: why
+`A`…`N` and `a`…`n` always go to 2000 and `x`/`y` always to 1000. **The naming was never
+arbitrary** — the letters *are* the bus names, and `sendza` in §10 was the vendor's word for
+their own bus, not a description we invented. `ControllerId::vendor_name` and
+`ControllerId::bus_name` now carry both, because an operator reading the machine's manual or
+talking to the factory meets `上主板`, not "head board", and a translation table that lives
+only in someone's head is one that gets lost.
+
+#### Vocabulary, by board
+
+| `:2000` — 上主板 / `za` | `:1000` — 下主板 / `xy` |
+|---|---|
+| `00<steps><A…N>` — lift, nozzle in letter | `00<steps>x\|y` — X/Y jog |
+| `00<steps><a…n>` — rotation, nozzle in letter | `20<x>x<y>y` — coordinated move |
+| `10<t>Q` — purge time | `10<1…100>f` — speed percentage |
+| `1022r` / `1032r` — purge on / off | `<30…41><pos>F` — camera trigger, nozzle in code |
+| `1025q` / `1025k` — upper camera LED | `446Q`, `45<v>Q` — flight-camera parameters |
+| | `10190q` / `10190k` — lower camera LED |
+| | `10188q` / `10188k` — vacuum pump |
+| | `101n` / `102n` — stop the X / Y jog |
+
+#### One gate not yet followed
+
+`q5LEe4aPud` guards the whole blow handler: if it is false the method returns silently and
+**no datagram is sent at all**. Anything reproducing this sequence should know when that
+flag is set. Unfollowed, and recorded as unfollowed rather than assumed benign — a silent
+early return is exactly the kind of thing that makes a reimplementation "work on the bench
+and not on the machine".

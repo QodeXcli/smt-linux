@@ -192,7 +192,32 @@ impl ControllerId {
     pub const fn describe(self) -> &'static str {
         match self {
             ControllerId::Gantry => "gantry board (X/Y)",
-            ControllerId::Head => "head board (Z/R, valves, feeders)",
+            ControllerId::Head => "head board (lifts, rotations, valves, feeders)",
+        }
+    }
+
+    /// The vendor's own name for this board, from its fault messages.
+    ///
+    /// Worth carrying: an operator reading a machine manual or talking to the factory
+    /// meets these names, not ours, and a translation table that lives only in someone's
+    /// head is a translation table that gets lost.
+    #[must_use]
+    pub const fn vendor_name(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "下主板 (lower main board)",
+            ControllerId::Head => "上主板 (upper main board)",
+        }
+    }
+
+    /// The vendor's name for the *bus* to this board, from `xy网络故障` / `za网络故障`.
+    ///
+    /// This is why the letter families split the way they do: `x`/`y` are the `xy` bus and
+    /// `A`…`N` / `a`…`n` the `za` bus (Z and angle). The naming was never arbitrary.
+    #[must_use]
+    pub const fn bus_name(self) -> &'static str {
+        match self {
+            ControllerId::Gantry => "xy",
+            ControllerId::Head => "za",
         }
     }
 }
@@ -378,6 +403,42 @@ impl HeadMode {
 #[must_use]
 pub fn encode_head(mode: HeadMode, target: HeadTarget, steps: i64) -> Vec<u8> {
     format!("{}{steps}{}", mode.code(), target.letter()).into_bytes()
+}
+
+/// Enable the purge / blow function ("吹气") on the head board.
+///
+/// The vendor's own sequence is `1022r`, then a 58 ms pause, then the duration datagram
+/// ([`encode_blow_duration`]). Disable is [`BLOW_DISABLE`] and sends nothing else.
+pub const BLOW_ENABLE: &[u8] = b"1022r";
+
+/// Disable the purge / blow function ("吹气") on the head board.
+pub const BLOW_DISABLE: &[u8] = b"1032r";
+
+/// The pause the vendor leaves between [`BLOW_ENABLE`] and the duration datagram — a
+/// literal `Thread.Sleep(58)`.
+///
+/// ⚠ Like [`VENDOR_Q_DATAGRAM_GAP`], an observation about the vendor rather than a
+/// measured property of the board, and a *different* number from that one. Two pauses of
+/// two different lengths in two different sequences is not a rate limit; it looks like
+/// each is waiting for something specific. What, is not known.
+pub const VENDOR_BLOW_ENABLE_GAP: Duration = Duration::from_millis(58);
+
+/// The default in the vendor's `textBox吹气` — the blow-time box.
+pub const VENDOR_BLOW_DURATION_DEFAULT: i64 = 20;
+
+/// Encode the purge / blow duration: `10` + value + `Q`, to the **head** board.
+///
+/// ⚠ The unit is not established. The control is labelled `设置吹气时间` ("set blow
+/// time") and defaults to 20; milliseconds is the obvious reading and it is only a
+/// reading. This is the wire side of `smt_contract::pneumatic`'s purge valve, and that
+/// module's interlocks — not this function — decide when a purge is allowed.
+///
+/// ⚠ `Q` on the *gantry* board is a flight-camera parameter
+/// ([`encode_flight_camera_param`]). Fourth instance of the rule: the letter is not the
+/// key, the triple (port, code, letter) is.
+#[must_use]
+pub fn encode_blow_duration(value: i64) -> Vec<u8> {
+    format!("10{value}Q").into_bytes()
 }
 
 /// A flight-camera trigger position, one per nozzle: `<30 + nozzle − 1>` + position +
@@ -1055,6 +1116,30 @@ mod tests {
             b"446Q"
         );
         assert_eq!(encode_flight_camera_param(FlightCameraParam::FlightSpeed, 1000), b"451000Q");
+    }
+
+    #[test]
+    fn the_blow_sequence_is_the_vendors_three_steps() {
+        // checkBox吹气 ticked: enable, pause, duration. Unticked: disable, nothing else.
+        assert_eq!(BLOW_ENABLE, b"1022r");
+        assert_eq!(BLOW_DISABLE, b"1032r");
+        assert_eq!(VENDOR_BLOW_ENABLE_GAP.as_millis(), 58);
+        assert_eq!(encode_blow_duration(VENDOR_BLOW_DURATION_DEFAULT), b"1020Q");
+
+        // Two vendor pauses, two different lengths, two different sequences -- so
+        // neither is a general rate limit.
+        assert_ne!(VENDOR_BLOW_ENABLE_GAP, VENDOR_Q_DATAGRAM_GAP);
+    }
+
+    #[test]
+    fn the_boards_carry_the_vendors_own_names_and_bus_names() {
+        assert_eq!(ControllerId::Head.bus_name(), "za");
+        assert_eq!(ControllerId::Gantry.bus_name(), "xy");
+        assert!(ControllerId::Head.vendor_name().contains("上主板"));
+        assert!(ControllerId::Gantry.vendor_name().contains("下主板"));
+        // The bus names explain the letter split: za carries Z and the angle.
+        assert_eq!(Axis::X.controller().bus_name(), "xy");
+        assert_eq!(HeadTarget::Lift(NozzleIndex::new(1).unwrap()).letter(), 'A');
     }
 
     #[test]

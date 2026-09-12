@@ -1563,3 +1563,99 @@ board has not been heard from, and that state is displayed rather than shown as 
 ⚠ `x,0,0,s` is what this machine reports today. Whether that means the gantry is physically
 at its origin, or that the board reports zero until it has been homed, is **not** settled by
 this capture. Do not read the first number off this stream as a homed position.
+
+
+### 10.18 The `复位` reset button, step for step (2026-09-12)
+
+The machine was sending correct jog datagrams and not moving. This is the most likely
+reason, and it came out of the IL rather than off the wire.
+
+#### Finding the button took ruling out two decoys
+
+The fifty-odd methods that *display* `设备正在复位` are the ones **blocked by** a reset, not
+the button. Working from both sides gave two writers, and the first one found was not it:
+`uL8oGpxYBt` is `校正原点` (origin calibration by camera), which itself refuses unless the
+machine is already at its origin (`机头不在原点，请先复位!`) and clears the flag rather than
+setting it. The button is `e4XhU3vdfu`, named `button复位`, captioned `复位` → `c95pJlefH`.
+
+#### Preconditions, each returning with a dialog
+
+| guard | message |
+|---|---|
+| `XLq7g44Fyy` falsy | `设备已断开，请检查` — lower board disconnected |
+| `CpfEw46JMR` falsy | `请先登录！` — **must be logged in** |
+| `DQZ8LY73Gh == 1` | `设备正在自动贴装…` — placing |
+| `aVGwKD98Oa` true | `设备处于暂停状态…` — paused |
+| `clb7o45D8W == 1` | `设备正在执行命令…` — busy |
+
+⚠ The login gate matters for anything read off a capture: **without a login the vendor
+software sends nothing**, so a capture taken from an un-logged-in session contains no reset.
+
+#### The sequence — sixteen datagrams
+
+```text
+1025k     :2000    upper camera LED off
+10190q    :1000    lower camera LED on
+10188q    :1000    vacuum pump ON
+          Thread.Sleep(5)
+001q      :2000    ; sleep 5
+002q      :2000    ; sleep 5
+   …  through 0012q, twelve in all, each followed by the same pause
+          … UI state changes …
+101w      :2000    <- the last instruction before `ret`
+```
+
+Two things to hold on to. The twelve are the **`q`** half of the on/off pair, so this
+switches twelve outputs **on** before the home — it is not a shutdown, and reading it as
+one would invert it. And `101w` goes out with all twelve already energised, so any reading
+of `101w` has to account for that rather than treat it as a standalone command.
+
+#### The related buttons, and the ordering they imply
+
+| button | sends | board |
+|---|---|---|
+| `Z轴回零` (`rM4IMQyT54`) | `102w`, and nothing else | `:2000` |
+| `XY轴回零` (`WP9KWJGpel`) | `10188q`, `001q`…`0012q` (sleep 58), `1025k`, `10190q`, `101g` | `101g` to **`:1000`** |
+
+`101w` and `102w` are head-board commands; `101g` is the gantry's. Same digits, different
+letter, different board — the (port, code, letter) rule once more.
+
+**And the ordering is the vendor's own:** `XY轴回零` refuses unless the machine has been
+reset and all twelve Z axes are at their origin (`请先复位机器！`, `Z<n>不在原点！`), and if
+a Z is below zero it calls the Z-zero handler itself, shows the dialog and returns. Head
+first, gantry second. That is the most likely reason a bare X/Y jog does nothing on a
+machine that has just been powered on.
+
+#### There is no completion signal, and the flag that should provide one is dead code
+
+`Form1_Load` opens `new UdpClient(0x1a0a)` — port 6666 — and `KkL3BY8uU` receives:
+
+```text
+Receive() -> ASCII.GetString()
+if (text == "t") text = ""            <- heartbeat, discarded
+else Control.Invoke(TanlDPq44, text)
+```
+
+So `TanlDPq44` is not only the automatic-cycle dispatcher; it is the **inbound message
+handler**, and it is where `pZmnn3wIw8` gets cleared.
+
+⚠ But `u7f77mEoFH`, the "device is resetting" flag that more than fifty methods check, is
+**assigned zero at all seven of its write sites and never one**. The guard can never fire.
+Only the Z button's own flag is ever set. So the vendor's software has no "resetting" state
+at all: after `101w` its handler returns immediately, waits for nothing, and the operator
+can press another button while twelve axes are still moving. Anything reproducing this
+sequence gets no completion signal from the original design and must decide for itself what
+"finished" means.
+
+#### What is decoded and what is inferred
+
+The payloads and their order are **read**. That `101w` is a homing command is **inferred**
+— from its position as the button's last act, and from the XY-home button afterwards
+requiring the head to be at its origin. The IL cannot prove it. Homing would drive twelve
+axes toward their limits at a speed taken from line 6 of the config (`900`), which is
+itself only read, on a machine where no controller enforces a travel limit.
+
+`smt_link::udp::vendor_reset_sequence()` carries the steps with their boards and pauses,
+and the console offers the three buttons behind arming plus their own confirmation. Neither
+guesses: they send what the vendor sends, in the vendor's order, and say plainly which part
+of that is decoded and which is inferred.

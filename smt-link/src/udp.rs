@@ -587,6 +587,111 @@ pub fn encode_head_scaled(
     encode_head(mode, target, scale.steps(value))
 }
 
+/// One step of a vendor command sequence: a datagram, the board it goes to, what it is
+/// believed to do, and the pause the vendor leaves after it.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SequenceStep {
+    /// Which board the datagram is addressed to.
+    pub controller: ControllerId,
+    /// The exact ASCII payload.
+    pub payload: &'static str,
+    /// What the vendor's own UI says this does. ⚠ Their words, not measured behaviour.
+    pub what: &'static str,
+    /// The pause the vendor host leaves after sending this one.
+    pub pause: Duration,
+}
+
+/// The pause the vendor leaves between the steps of its reset sequence — a literal
+/// `Thread.Sleep(5)`.
+pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
+
+/// The vendor's `复位` ("reset") button, step for step — read out of `c95pJlefH`'s IL.
+///
+/// ⚠ **This sequence moves the machine and switches things on.** It turns the vacuum pump
+/// on, energises twelve outputs, and ends with `101w`, which is *inferred* to be "home the
+/// head" from its position as the button's last act and from the fact that the XY-home
+/// button afterwards requires the head to be at its origin. That inference is not provable
+/// from the IL: the payload is decoded, the board's response to it is not. Homing drives
+/// twelve axes toward their limits at a speed we have only read from a config file, and
+/// no controller enforces a travel limit.
+///
+/// ⚠ The vendor's own handler has **no wait, no timeout and no acknowledgement** after
+/// `101w` — it returns immediately. Its "device is resetting" flag is dead code: the field
+/// is assigned zero at all seven of its write sites and never one, so the guard that more
+/// than fifty of its methods check can never fire. Anything reproducing this sequence
+/// gets no completion signal from the original design and must decide for itself what
+/// "finished" means.
+#[must_use]
+pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
+    let mut steps = vec![
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: "1025k",
+            what: "upper camera LED off",
+            pause: Duration::ZERO,
+        },
+        SequenceStep {
+            controller: ControllerId::Gantry,
+            payload: "10190q",
+            what: "lower camera LED on",
+            pause: Duration::ZERO,
+        },
+        SequenceStep {
+            controller: ControllerId::Gantry,
+            payload: "10188q",
+            what: "vacuum pump ON",
+            pause: VENDOR_RESET_STEP_GAP,
+        },
+    ];
+    // 001q … 0012q, one per nozzle, each followed by the same pause. Twelve again, and
+    // the `q` half of the on/off pair -- so these switch something ON before the home.
+    for n in 1..=NOZZLE_COUNT {
+        steps.push(SequenceStep {
+            controller: ControllerId::Head,
+            payload: nozzle_enable_payload(n),
+            what: "nozzle output on",
+            pause: VENDOR_RESET_STEP_GAP,
+        });
+    }
+    steps.push(SequenceStep {
+        controller: ControllerId::Head,
+        payload: "101w",
+        what: "believed to be: home the head",
+        pause: Duration::ZERO,
+    });
+    steps
+}
+
+/// `00<n>q` for nozzle *n*, as `&'static str` so a sequence step can hold it.
+const fn nozzle_enable_payload(n: u8) -> &'static str {
+    match n {
+        1 => "001q",
+        2 => "002q",
+        3 => "003q",
+        4 => "004q",
+        5 => "005q",
+        6 => "006q",
+        7 => "007q",
+        8 => "008q",
+        9 => "009q",
+        10 => "0010q",
+        11 => "0011q",
+        _ => "0012q",
+    }
+}
+
+/// `102w` to the head board — the vendor's `Z轴回零` ("Z axes return to zero") button,
+/// which sends exactly this one datagram and nothing else.
+pub const HEAD_Z_RETURN_TO_ZERO: &str = "102w";
+
+/// `101g` to the **gantry** board — the vendor's XY-home button.
+///
+/// ⚠ Its handler refuses unless the machine has already been reset and all twelve Z axes
+/// are at their origin (`请先复位机器！`, `Z<n>不在原点！`). That ordering — head first,
+/// gantry second — is the vendor's, and it is the most likely reason a bare X/Y jog does
+/// nothing on a machine that has just been powered on.
+pub const GANTRY_XY_HOME: &str = "101g";
+
 /// Enable the purge / blow function ("吹气") on the head board.
 ///
 /// The vendor's own sequence is `1022r`, then a 58 ms pause, then the duration datagram
@@ -1382,6 +1487,51 @@ mod tests {
         let gantry = StepScale::new(f64::from(UNITS_PER_MM)).unwrap();
         assert_eq!(gantry.steps(10.0), 1000);
         assert_eq!(encode_jog(Axis::X, 10.0), b"001000x");
+    }
+
+    #[test]
+    fn the_reset_sequence_matches_the_vendors_button_step_for_step() {
+        let steps = vendor_reset_sequence();
+        // Three setup datagrams, twelve per-nozzle enables, one home.
+        assert_eq!(steps.len(), 3 + usize::from(NOZZLE_COUNT) + 1);
+
+        let payloads: Vec<&str> = steps.iter().map(|s| s.payload).collect();
+        assert_eq!(payloads.first().copied(), Some("1025k"));
+        assert_eq!(payloads.get(1).copied(), Some("10190q"));
+        assert_eq!(payloads.get(2).copied(), Some("10188q"));
+        assert_eq!(payloads.get(3).copied(), Some("001q"));
+        assert_eq!(payloads.get(14).copied(), Some("0012q"));
+        // The home is LAST. Twelve outputs are already on by the time it goes out, and
+        // any reading of 101w has to account for that.
+        assert_eq!(payloads.last().copied(), Some("101w"));
+
+        // Boards are not interchangeable: the two LEDs and the pump are split across them.
+        assert_eq!(steps.first().map(|s| s.controller), Some(ControllerId::Head));
+        assert_eq!(steps.get(1).map(|s| s.controller), Some(ControllerId::Gantry));
+        assert_eq!(steps.get(2).map(|s| s.controller), Some(ControllerId::Gantry));
+        assert_eq!(steps.last().map(|s| s.controller), Some(ControllerId::Head));
+    }
+
+    #[test]
+    fn every_nozzle_enable_is_the_q_half_of_its_pair() {
+        // q is ON and k is OFF (section 10.7). The reset switches twelve outputs ON
+        // before homing -- it is not a shutdown sequence, and reading it as one would
+        // invert the whole thing.
+        for step in vendor_reset_sequence() {
+            if step.what == "nozzle output on" {
+                assert!(step.payload.ends_with('q'), "{} is not a q command", step.payload);
+                assert!(step.payload.starts_with("00"), "{} is not the 00 family", step.payload);
+            }
+        }
+    }
+
+    #[test]
+    fn the_home_commands_are_on_the_boards_their_axes_live_on() {
+        // 101w and 102w are head-board commands; 101g is the gantry's. Same digits,
+        // different letters, different boards -- the triple rule again.
+        assert_eq!(HEAD_Z_RETURN_TO_ZERO, "102w");
+        assert_eq!(GANTRY_XY_HOME, "101g");
+        assert_ne!(HEAD_Z_RETURN_TO_ZERO, GANTRY_XY_HOME);
     }
 
     #[test]

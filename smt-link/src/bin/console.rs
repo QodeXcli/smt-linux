@@ -34,8 +34,8 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, parse_telemetry, Axis, ControllerId, MachineLink, NOZZLE_COUNT,
-    UNITS_PER_MM,
+    encode_gantry_jog_stop, parse_telemetry, vendor_reset_sequence, Axis, ControllerId,
+    MachineLink, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
@@ -288,6 +288,82 @@ fn route(
                 "STOP sent ({}) — gantry only. The head board has no known stop; \
                  the E-stop is the only thing that stops both.",
                 sent.join(" ")
+            );
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/sequence") => {
+            // Each of these is the vendor's own button, step for step. They are named
+            // rather than parameterised: an operator picks one of three things the
+            // machine is known to do, not an arbitrary ordering of datagrams.
+            let (label, steps): (&str, Vec<SequenceStep>) = match qget(query, "name").as_deref() {
+                Some("reset") => (
+                    "复位 reset — vacuum pump on, twelve outputs on, home the head",
+                    vendor_reset_sequence(),
+                ),
+                Some("z_zero") => (
+                    "Z轴回零 — return the twelve Z axes to zero",
+                    vec![SequenceStep {
+                        controller: ControllerId::Head,
+                        payload: HEAD_Z_RETURN_TO_ZERO,
+                        what: "Z axes return to zero",
+                        pause: std::time::Duration::ZERO,
+                    }],
+                ),
+                Some("xy_home") => (
+                    "XY轴回零 — home the gantry (the vendor requires reset first)",
+                    vec![SequenceStep {
+                        controller: ControllerId::Gantry,
+                        payload: GANTRY_XY_HOME,
+                        what: "home X and Y",
+                        pause: std::time::Duration::ZERO,
+                    }],
+                ),
+                _ => {
+                    return (
+                        "400 Bad Request",
+                        "application/json",
+                        r#"{"error":"name must be reset, z_zero or xy_home"}"#.into(),
+                    )
+                }
+            };
+            if qget(query, "confirm").as_deref() != Some("1") {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"this sequence moves the machine and needs its own confirmation"}"#
+                        .into(),
+                );
+            }
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                let preview: Vec<&str> = steps.iter().map(|x| x.payload).collect();
+                s.last = format!(
+                    "DRY RUN — {label} · would send {} datagrams: {} · nothing was sent.",
+                    steps.len(),
+                    preview.join(" ")
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            let mut sent = 0usize;
+            for step in &steps {
+                if let Err(e) = s.link.send_raw(step.controller, step.payload.as_bytes()) {
+                    s.last = format!(
+                        "{label} · FAILED at step {} ({}): {e}. {sent} datagrams had already \
+                         gone out — the machine is in a partial state, not its previous one.",
+                        sent + 1,
+                        step.payload
+                    );
+                    return ("502 Bad Gateway", "application/json", status_json_locked(&s));
+                }
+                sent += 1;
+                if !step.pause.is_zero() {
+                    std::thread::sleep(step.pause);
+                }
+            }
+            s.last = format!(
+                "{label} · sent {sent} datagrams. ⚠ The vendor's own handler waits for \
+                 nothing after this and the board sends no completion signal, so watch the \
+                 machine, not this line."
             );
             ("200 OK", "application/json", status_json_locked(&s))
         }
@@ -741,6 +817,20 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
+    <h2>Startup sequences — the vendor's own buttons</h2>
+    <div class="row">
+      <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
+      <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
+      <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
+    </div>
+    <div class="note">Read out of the vendor application's own IL, step for step
+      (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
+      <em>response</em> to them is inferred from where the vendor put the button, not
+      proven. Reset is very likely what a freshly powered machine needs before X/Y will
+      move — the vendor's own XY-home refuses until the head has been reset.</div>
+  </div>
+
+  <div class="card span">
     <h2>Send a known command</h2>
     <div class="row">
       <div class="f"><label for="rb">Board</label>
@@ -816,6 +906,11 @@ function arm(){
     return;
   }
   api(`/api/arm?on=${armed ? 0 : 1}&ack=${ack ? 1 : 0}`);
+}
+
+function seq(name, warning){
+  if (!confirm(warning)) return;
+  api(`/api/sequence?name=${name}&confirm=1`);
 }
 
 function raw(){

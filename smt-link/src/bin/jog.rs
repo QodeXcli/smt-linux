@@ -10,9 +10,17 @@
 //! cargo run -p smt-link --bin jog -- 192.168.1.116 x 5 --send
 //! ```
 //!
-//! ⚠ `--send` MOVES a real gantry that has no E-stop that software can see or trigger. Run it only
-//! from a host that can reach the controller's `192.168.1.x` segment, with the operator
-//! clear of the envelope and the mains switch in reach.
+//! ⚠ `--send` MOVES a real gantry. The machine **does** have a hardware E-stop and it
+//! works — it cuts the motor power path and the controller stays locked out until the
+//! button is released (`docs/SAFETY-RESIDUALS.md`, owner-confirmed 2026-09-07). What this
+//! program cannot do is *see* it or *trigger* it: the input carrying its state is not
+//! mapped, and nothing here stops the machine by itself. It is single-channel, with no
+//! external device monitoring and no guard interlock, so it **needs a person's hand**.
+//! Run `--send` only from a host on the controller's segment, with the operator clear of
+//! the envelope and a hand on the button.
+//!
+//! ⚠ Two boards: this tool talks to the **gantry** board only. A stop commanded here does
+//! not reach the head board. The E-stop is the only thing that stops both.
 use smt_link::udp::{encode_jog, parse_telemetry, Axis, UdpLink};
 use std::net::Ipv4Addr;
 use std::time::{Duration, Instant};
@@ -41,7 +49,12 @@ fn main() -> std::io::Result<()> {
         "x" => Axis::X,
         "y" => Axis::Y,
         _ => {
-            eprintln!("axis must be x or y (Z/R grammar not captured yet)");
+            eprintln!(
+                "axis must be x or y. Z and R are on the head board and are not \
+                 commandable here: there is no single Z or R axis (twelve of each, one \
+                 per nozzle) and their pulse-per-unit scales are read but not measured. \
+                 See docs/udp-protocol.md section 10.6."
+            );
             std::process::exit(2);
         }
     };

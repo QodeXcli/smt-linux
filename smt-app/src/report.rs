@@ -89,6 +89,13 @@ pub struct DryRunSummary {
     pub link: String,
     /// The operator command outcomes observed, in order.
     pub command_log: Vec<String>,
+    /// What was on the other end: a loopback with no hardware, or a real controller.
+    ///
+    /// ⚠ This exists because the header used to say "loopback link, no hardware" for
+    /// `udp-run` too, which talks to a live board. A report that mislabels a live run as
+    /// hardware-free is the kind of thing somebody trusts at the machine.
+    #[serde(default)]
+    pub link_kind: String,
 }
 
 /// The whole report.
@@ -190,7 +197,12 @@ impl RunReport {
         }
 
         if let Some(d) = &self.dry_run {
-            line("\nDRY RUN (loopback link, no hardware)".to_owned());
+            let kind = if d.link_kind.is_empty() {
+                "loopback link, no hardware".to_owned()
+            } else {
+                d.link_kind.clone()
+            };
+            line(format!("\nSUPERVISOR RUN ({kind})"));
             line(format!("  {} cycles, final state {}", d.cycles, d.final_state));
             line(format!("  stop issued: {}", d.stop_issued));
             line(format!("  link: {}", d.link));

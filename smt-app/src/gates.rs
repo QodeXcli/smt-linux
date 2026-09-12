@@ -142,10 +142,17 @@ pub fn evaluate(inputs: &GateInputs) -> Vec<GateVerdict> {
     gates.push(GateVerdict {
         gate: "transport_configured".into(),
         passed: inputs.transport_configured,
+        // ⚠ The wording used to say "no serial port configured", which is misleading on
+        // this machine: there is no serial link at all. The live link is UDP to TWO
+        // controllers (`smt_link::udp`), and the config's `[serial]` section is a
+        // leftover of the superseded RS-232 reading — closing that is its own change.
         detail: if inputs.transport_configured {
-            "serial port configured".into()
+            "a transport is configured in [serial]".into()
         } else {
-            "no serial port configured; only a loopback dry run is possible".into()
+            "no transport configured; only a loopback dry run is possible. \
+             ⚠ Note this machine's real link is UDP to two controllers, not serial — \
+             see docs/udp-protocol.md §1"
+                .into()
         },
         safety_relevant: false,
     });

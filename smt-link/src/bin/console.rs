@@ -54,6 +54,12 @@ struct Live {
     y_mm: f64,
     frames: u64,
     last_rx: Option<Instant>,
+    /// The Z position the board last reported, in pulses.
+    ///
+    /// ⚠ Until 2026-09-12 this line was being shown as an undecoded word, which is how a
+    /// descent of more than 15 mm was watched without the number that measured it being
+    /// read. It is on the face of the console now.
+    z_pulses: Option<i64>,
     /// Nozzles whose Z axis has reported reaching zero.
     ///
     /// The only homing-progress signal this machine gives. Without it an operator
@@ -160,6 +166,7 @@ fn main() {
                                 l.y_mm = t.y_mm;
                             }
                         }
+                        Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
                         Inbound::ZeroReached(n) => {
                             if !l.z_zeroed.contains(&n.get()) {
                                 l.z_zeroed.push(n.get());
@@ -339,9 +346,14 @@ fn route(
                         pause: std::time::Duration::ZERO,
                     }],
                 ),
+                // ⚠ The full 23-frame upload is NOT offered. Sent on the machine on
+                // 2026-09-12 it drove the nozzles down more than 15 mm and they were
+                // still descending when the operator intervened. The three Z-reset
+                // frames are the suspects and are excluded; the remaining twenty are not
+                // thereby proven inert, only not implicated.
                 Some("parameters") => (
-                    "保存设置 — upload all 23 run parameters to both boards",
-                    ParameterUpload::as_read().steps(),
+                    "保存设置 — upload 20 run parameters (the three Z-reset frames are withheld)",
+                    ParameterUpload::as_read().steps_without_z_reset(),
                 ),
                 Some("xy_home") => (
                     "XY轴回零 — home the gantry (the vendor requires reset first)",
@@ -660,6 +672,7 @@ fn status_json_locked(s: &State) -> String {
         },
         Err(_) => (None, None, 0, None),
     };
+    let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
     let (zeroed, words) = match s.live.lock() {
         Ok(l) => (
             l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
@@ -671,7 +684,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -687,6 +700,7 @@ fn status_json_locked(s: &State) -> String {
         board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         zeroed,
         words,
+        z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
 }
@@ -861,6 +875,7 @@ the ruler is what proves the scale.</div>
 
   <div class="card span">
     <h2>What the board is saying</h2>
+    <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
     <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
@@ -872,13 +887,15 @@ the ruler is what proves the scale.</div>
   <div class="card span">
     <h2>Startup sequences — the vendor's own buttons</h2>
     <div class="row">
-      <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS\n\nSends all 23 run parameters to both boards: stop positions, scales, speeds, accelerations and homing speeds.\n\nThis does not move the machine by itself, but it changes what every later move does — including how fast homing runs.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters</button>
+      <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS (20 of 23)\n\nWARNING: on 2026-09-12 the FULL upload drove the nozzles down more than 15 mm and they were still descending. The three Z-reset frames are now withheld.\n\nThe remaining twenty are NOT proven harmless — only not implicated. Anything here can turn out to be a command rather than a parameter.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters (20/23)</button>
       <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
       <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
       <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
     </div>
-    <div class="note"><strong>Upload parameters first if the machine homes and does not
-      stop where it should.</strong> The boards keep their parameters across power cycles —
+    <div class="note">⚠ <strong>On 2026-09-12 the full parameter upload moved the machine
+      — the nozzles descended more than 15 mm and kept going.</strong> It had been described
+      here as not moving anything. The three Z-reset frames are withheld now and the other
+      twenty are offered only as not-implicated, not as safe. The boards keep their parameters across power cycles —
       the vendor's startup sends nothing at all — so whatever is in them stays until a
       person re-sends it. Read out of the vendor application's own IL, step for step
       (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
@@ -1010,6 +1027,9 @@ function paint(s){
     : 'The board has not been heard from. This is the count of what this console commanded, '
       + 'which is not the same thing as where the gantry is.';
   if (s.last) document.getElementById('last').textContent = s.last;
+  document.getElementById('zpos').innerHTML = (s.z_pulses === null || s.z_pulses === undefined)
+    ? 'Z <span>not reported</span>'
+    : `Z ${s.z_pulses} <span>pulses</span>`;
   const zs = s.z_zeroed || [];
   document.getElementById('zgrid').innerHTML = Array.from({length:12}, (_, i) => {
     const n = i + 1, hit = zs.includes(n);

@@ -1834,6 +1834,14 @@ and it may be why a homing that does not stop where expected travels as far as i
 table and it governs the one motion currently misbehaving, on a machine where line 8 proved
 no controller enforces a travel limit.
 
-`ParameterUpload::as_read()` carries this machine's values and the console offers the
-upload as a fourth named sequence. It changes no motion by itself — and it changes what
-every later motion does, including how fast homing runs.
+⚠⚠ **"It changes no motion by itself" was the original last line of this section, and it
+was false.** Sent on the machine the same day, the full upload drove the nozzles down more
+than 15 mm and they were still descending when the operator stopped it. The three
+`51p`/`52p`/`53p` frames are the suspects: read as *Z reset parameters* from a field named
+`zfw`, they behave like a *Z reset command*. See the incident entry in
+`docs/SAFETY-RESIDUALS.md`.
+
+`ParameterUpload::steps_without_z_reset()` returns the other twenty and the console offers
+only those — as **not implicated**, not as safe. Nothing in that sequence has been shown to
+be inert, and the machine has now demonstrated once that a frame read as a parameter can be
+a command.

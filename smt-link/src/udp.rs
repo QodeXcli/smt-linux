@@ -685,6 +685,18 @@ const fn nozzle_enable_payload(n: u8) -> &'static str {
 /// sequence, which is four reasons not to treat any of them as a general rate limit.
 pub const VENDOR_PARAM_STEP_GAP: Duration = Duration::from_millis(8);
 
+/// ⚠⚠ **THIS SEQUENCE MOVES THE MACHINE. Observed 2026-09-12, unexpectedly.**
+///
+/// It was described — by this project, wrongly — as "does not move the machine by itself".
+/// Sent on the real machine, the nozzles descended more than 15 mm and were still
+/// descending when the operator intervened. The three `51p`/`52p`/`53p` frames are the
+/// prime suspects: they were read as *Z reset parameters* from a field named `zfw`, and
+/// they behave like a *Z reset command*.
+///
+/// [`ParameterUpload::steps`] therefore refuses to build the full sequence.
+/// [`ParameterUpload::steps_without_z_reset`] gives the twenty that are not suspected,
+/// and is still not proven safe — only less implicated.
+///
 /// The machine's run parameters as the vendor's `保存设置` ("save settings") button
 /// uploads them — every value this machine's `贴片机运行参数.txt` holds for the boards.
 ///
@@ -706,6 +718,11 @@ pub struct ParameterUpload {
     /// The Z lift's pulses per millimetre, sent to two decimals.
     pub z_scale: f64,
     /// Z reset values, four per group, three groups — nozzles 1–4, 5–8, 9–12.
+    ///
+    /// ⚠⚠ **SENDING THESE MOVES THE NOZZLES.** Observed on the machine 2026-09-12: the
+    /// upload was sent, and the nozzles descended more than 15 mm and kept going, with the
+    /// board streaming `z,<pulses>,s` decreasing by 40 每 frame. Whatever `51p`/`52p`/`53p`
+    /// are, they are not passive parameters. Do not send them until that is understood.
     pub z_reset: [[i64; 4]; 3],
     /// `初速度` initial speed: X, Y (gantry) then Z, A (head).
     pub initial_speed: (i64, i64, i64, i64),
@@ -750,13 +767,23 @@ impl ParameterUpload {
         }
     }
 
+    /// The twenty datagrams that are **not** the Z-reset group, in the vendor's order.
+    ///
+    /// ⚠ Not "safe" — only not implicated in the descent of 2026-09-12. Nothing in this
+    /// sequence has been shown to be inert, and the machine has now demonstrated once that
+    /// a frame read as a parameter can be a command.
+    #[must_use]
+    pub fn steps_without_z_reset(&self) -> Vec<SequenceStep> {
+        self.all_steps().into_iter().filter(|s| !s.what.starts_with("Z reset")).collect()
+    }
+
     /// The twenty-three datagrams in the vendor's order, with its exact pause pattern.
     ///
     /// ⚠ The pauses are **not uniform**: seven of the twenty-two gaps carry no pause at
     /// all. Reproducing this with one delay everywhere would not be the same sequence, so
     /// the pattern is encoded literally rather than as a rule — no rule fits it.
     #[must_use]
-    pub fn steps(&self) -> Vec<SequenceStep> {
+    fn all_steps(&self) -> Vec<SequenceStep> {
         let g = VENDOR_PARAM_STEP_GAP;
         let z = Duration::ZERO;
         let (isx, isy, isz, isa) = self.initial_speed;
@@ -1246,6 +1273,16 @@ pub enum Inbound {
         /// Y position in motor pulses, exactly as the board sent it.
         y_pulses: i64,
     },
+    /// `z,<pulses>,s` — a **Z position** line, in pulses.
+    ///
+    /// ⚠ Discovered on the machine 2026-09-12 while the nozzles were descending
+    /// unexpectedly, and it had been landing in [`Inbound::Word`] until then. That is the
+    /// cost of an undecoded message: the one stream that said how far down the nozzles had
+    /// gone was being shown as an unparsed word.
+    ZPosition {
+        /// Z position in motor pulses, exactly as the board sent it.
+        pulses: i64,
+    },
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
@@ -1274,6 +1311,15 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
             x_pulses: (t.x_mm * f64::from(UNITS_PER_MM)).round() as i64,
             y_pulses: (t.y_mm * f64::from(UNITS_PER_MM)).round() as i64,
         });
+    }
+    // `z,<pulses>,s` before `z<n>`: the position line also starts with `z`.
+    if let Some(rest) = text.strip_prefix("z,") {
+        let mut f = rest.split(',');
+        if let (Some(v), Some("s")) = (f.next(), f.next()) {
+            if let Ok(pulses) = v.parse::<i64>() {
+                return Some(Inbound::ZPosition { pulses });
+            }
+        }
     }
     if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
         if let Some(idx) = NozzleIndex::new(n) {
@@ -1691,6 +1737,10 @@ mod tests {
         // z13 is not a nozzle on this machine, so it stays an undecoded word rather than
         // being rounded into one.
         assert_eq!(parse_inbound(b"z13"), Some(Inbound::Word("z13".to_owned())));
+        // The Z position line. It also starts with `z`, and until 2026-09-12 it was being
+        // classified as an undecoded word -- while the nozzles were descending.
+        assert_eq!(parse_inbound(b"z,-8217,s"), Some(Inbound::ZPosition { pulses: -8217 }));
+        assert_eq!(parse_inbound(b"z,0,s"), Some(Inbound::ZPosition { pulses: 0 }));
         // 24 of the 36 words have no decoded meaning. Carrying them verbatim is the
         // point: a message nobody understands is still evidence that it arrived.
         assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
@@ -1700,7 +1750,7 @@ mod tests {
 
     #[test]
     fn the_parameter_upload_matches_the_vendors_save_button() {
-        let steps = ParameterUpload::as_read().steps();
+        let steps = ParameterUpload::as_read().all_steps();
         let got: Vec<&str> = steps.iter().map(|s| s.payload.as_str()).collect();
         assert_eq!(
             got,
@@ -1741,10 +1791,24 @@ mod tests {
     }
 
     #[test]
+    fn the_z_reset_frames_are_excluded_after_they_moved_the_machine() {
+        // 2026-09-12: the full upload was sent and the nozzles descended more than 15 mm,
+        // still going. The 51p/52p/53p frames were read as parameters from a field named
+        // zfw and behave like a command, so they are not offered any more.
+        let without = ParameterUpload::as_read().steps_without_z_reset();
+        assert_eq!(without.len(), 20);
+        assert!(!without.iter().any(|s| s.payload.ends_with('p') && s.payload.contains("101010")));
+        // The rest of the order is untouched -- this removes three frames, it does not
+        // reorder the others.
+        assert_eq!(without.first().map(|s| s.payload.as_str()), Some("5111333S"));
+        assert_eq!(without.last().map(|s| s.payload.as_str()), Some("91300p"));
+    }
+
+    #[test]
     fn the_parameter_pauses_are_the_vendors_uneven_pattern() {
         // Seven of the twenty-two gaps carry no pause, and the pattern is pinned
         // literally rather than derived, for the reason the next assertion shows.
-        let steps = ParameterUpload::as_read().steps();
+        let steps = ParameterUpload::as_read().all_steps();
         let zero: Vec<usize> =
             steps.iter().enumerate().filter(|(_, s)| s.pause.is_zero()).map(|(i, _)| i).collect();
         assert_eq!(zero, vec![7, 9, 13, 15, 17, 19, 21, 22]);
@@ -1783,7 +1847,7 @@ mod tests {
         let p = ParameterUpload::as_read();
         assert_eq!(p.x_stop_pulses, 11333);
         assert_eq!(p.y_stop_pulses, 13500);
-        let steps = p.steps();
+        let steps = p.all_steps();
         assert!(steps.iter().any(|s| s.payload == "71300p"));
     }
 

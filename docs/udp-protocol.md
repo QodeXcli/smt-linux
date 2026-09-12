@@ -1520,3 +1520,46 @@ Now that `61S`/`62S` is confirmed as `初速度` (initial speed, line 3's neighb
 remaining bands 71–74, 81–82 and 91–92 are almost certainly `高速度` (line 4), `加速度`
 (line 5) and `复位速度` (line 6) — the config's own next three rows. Not needed to command a
 nozzle; the answer is there when a full parameter upload is.
+
+
+### 10.17 The board streams at rest, and the cost of believing otherwise (2026-09-12)
+
+Captured on the machine, with nothing moving:
+
+```text
+16:12:13.612904 enp2s0 In  IP 192.168.1.116.1000 > 192.168.1.106.6666: UDP, length 58
+16:12:13.633786 …  (every 20.9 ms, 144 frames in 3 s)
+payload:  x,0,0,s,\0\0\0…
+```
+
+**~48 Hz, continuously, at rest.** §9 of this document says telemetry streams "only while
+moving". That is wrong, and it had two consequences worth recording because neither was
+obvious until the wire showed it.
+
+#### It cost the operator a working console
+
+`console`'s jog handler drained the socket for up to 4 seconds after each command, breaking
+early on the `d` move-complete marker or on a read timeout. With a board that never goes
+quiet, neither exit is ever reached: the loop runs the full 4 seconds, **holding the state
+lock**, while the page polls status every 2 seconds. Every poll queued behind every jog and
+the console stopped answering at all. From the room it looked like nothing was reaching the
+machine; in fact nothing was leaving the console.
+
+A jog now takes 25 ms instead of 4 000. Receiving belongs on its own thread
+(`MachineLink::try_clone_socket`), and the command path sends and returns.
+
+#### It cost us a safety precaution we did not need
+
+The capture plan said: command a small blind move first, because position cannot be read at
+rest. On a machine whose boards enforce no travel limit, "move first to find out where you
+are" is the worst available order of operations — and it was never necessary. The position
+is on the wire the whole time.
+
+The console now shows the **board's own** position rather than a count of what it commanded,
+and says which of the two it is showing. An accumulator only knows about its own commands
+and drifts the moment anything else moves the gantry; it is now the fallback for when the
+board has not been heard from, and that state is displayed rather than shown as zero.
+
+⚠ `x,0,0,s` is what this machine reports today. Whether that means the gantry is physically
+at its origin, or that the board reports zero until it has been homed, is **not** settled by
+this capture. Do not read the first number off this stream as a homed position.

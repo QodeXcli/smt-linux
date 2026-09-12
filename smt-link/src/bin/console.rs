@@ -38,9 +38,23 @@ use smt_link::udp::{
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+/// What the board itself says, kept current by a dedicated receive thread.
+///
+/// ⚠ Separate from [`State`] on purpose. The gantry streams continuously, so anything
+/// that reads the socket under the command lock starves every other request — which is
+/// exactly how this console first appeared to be dead.
+#[derive(Default)]
+struct Live {
+    x_mm: f64,
+    y_mm: f64,
+    frames: u64,
+    last_rx: Option<Instant>,
+}
 
 struct State {
+    live: Arc<Mutex<Live>>,
     link: MachineLink,
     armed: bool,
     /// How the console came to be armed, for the status line and the evidence archive.
@@ -97,7 +111,10 @@ fn main() {
             std::process::exit(1);
         }
     };
+    let rx_sock = link.try_clone_socket();
+    let live: Arc<Mutex<Live>> = Arc::new(Mutex::new(Live::default()));
     let state = Arc::new(Mutex::new(State {
+        live: Arc::clone(&live),
         link,
         armed,
         armed_by: if armed { "--arm at startup" } else { "—" },
@@ -108,6 +125,29 @@ fn main() {
         last: String::new(),
     }));
 
+    // One thread owns receiving. The command path never touches the socket for reads,
+    // so a jog holds the state lock for microseconds instead of seconds.
+    match rx_sock {
+        Ok(sock) => {
+            let live = Arc::clone(&live);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 256];
+                loop {
+                    let Ok((n, _from)) = sock.recv_from(&mut buf) else { continue };
+                    let Some(msg) = buf.get(..n) else { continue };
+                    let Some(t) = parse_telemetry(msg) else { continue };
+                    if let Ok(mut l) = live.lock() {
+                        l.x_mm = t.x_mm;
+                        l.y_mm = t.y_mm;
+                        l.frames = l.frames.saturating_add(1);
+                        l.last_rx = Some(Instant::now());
+                    }
+                }
+            });
+        }
+        Err(e) => eprintln!("no telemetry thread ({e}) — position will show as not reported"),
+    }
+
     let listener = TcpListener::bind(&bind).unwrap_or_else(|e| {
         eprintln!("cannot bind {bind}: {e}");
         std::process::exit(1);
@@ -115,9 +155,9 @@ fn main() {
     println!(
         "SMT console → http://{bind}   controller {ip}   {}",
         if armed {
-            "ARMED — buttons MOVE the machine (E-stop ready!)"
+            "ARMED at startup — buttons MOVE the machine (E-stop ready!)"
         } else {
-            "DISARMED — dry run (re-run with --arm to move)"
+            "DISARMED — dry run. Arm in the browser, with a hand on the E-stop."
         }
     );
 
@@ -322,32 +362,11 @@ fn do_jog(state: &Arc<Mutex<State>>, axis: Axis, mm: f64) -> (&'static str, &'st
             // `MachineLink::head_steps` in here is made to decide what it means to track.
             Axis::Z | Axis::R => {}
         }
-        // drain telemetry until the move-complete 'd' marker or a short deadline
-        let mut buf = [0u8; 128];
-        let deadline = Instant::now() + Duration::from_secs(4);
-        let mut reached: Option<f64> = None;
-        while Instant::now() < deadline {
-            match s.link.recv_from(&mut buf).map(|(n, _who)| n) {
-                Ok(n) => {
-                    // `get` rather than `&buf[..n]`: the workspace forbids slicing that
-                    // can panic, and this `n` comes from a socket — a driver that ever
-                    // reported more bytes than the buffer holds would abort the process
-                    // that is mid-jog. A short read is simply ignored.
-                    let Some(msg) = buf.get(..n) else { break };
-                    if msg == b"d" {
-                        break;
-                    }
-                    if let Some(t) = parse_telemetry(msg) {
-                        reached = Some(if matches!(axis, Axis::Y) { t.y_mm } else { t.x_mm });
-                    }
-                }
-                Err(_) => break, // timeout / no more
-            }
-        }
-        s.last = match reached {
-            Some(v) => format!("sent {cmd} · moved {v:+.2} mm ({})", dir(axis, mm)),
-            None => format!("sent {cmd} · no telemetry (host must be 192.168.1.106)"),
-        };
+        // No draining here. The board streams continuously, so a read loop under this
+        // lock never runs out of datagrams and holds it for its whole timeout -- which
+        // made every status poll queue behind every jog and the console look dead. A
+        // dedicated thread owns receiving; this path sends and returns.
+        s.last = format!("sent {cmd} ({})", dir(axis, mm));
     } else {
         // ⚠ This message is the one an operator reads at the exact moment they are
         // wondering why nothing moved, so it has to name the control that fixes it.
@@ -408,17 +427,33 @@ fn status_json(state: &Arc<Mutex<State>>) -> String {
     status_json_locked(&s)
 }
 fn status_json_locked(s: &State) -> String {
+    // (x, y, frames, age_ms) -- `None` means the board has never been heard from, which
+    // is a different thing from "it is at zero" and must not be shown as a position.
+    let board: (Option<f64>, Option<f64>, u64, Option<u128>) = match s.live.lock() {
+        Ok(l) => match l.last_rx {
+            Some(t) => (Some(l.x_mm), Some(l.y_mm), l.frames, Some(t.elapsed().as_millis())),
+            None => (None, None, l.frames, None),
+        },
+        Err(_) => (None, None, 0, None),
+    };
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
         s.head_ip,
         s.x,
         s.y,
+        // The board's own position, which it streams continuously. This is the honest
+        // number: the accumulator above only knows what THIS console commanded, and
+        // drifts the moment anything else moves the gantry.
+        board.0.map_or_else(|| "null".to_owned(), |v| format!("{v:.2}")),
+        board.1.map_or_else(|| "null".to_owned(), |v| format!("{v:.2}")),
+        board.2,
+        board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         json_str(&s.last)
     )
 }
@@ -551,11 +586,11 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
   </div>
 
   <div class="card">
-    <h2>Position</h2>
+    <h2>Position — reported by the board</h2>
     <div class="read" id="pos">—</div>
-    <div class="note">Tracked by accumulating jogs from the home corner. Telemetry only
-      streams <strong>while the machine is moving</strong>, so there is no absolute
-      position to read at rest. If anything else moves the gantry, re-home to resync.</div>
+    <div class="note" id="posnote">The gantry streams its own position continuously, at
+      rest as well as in motion, so this is what the <strong>board</strong> says rather than
+      a count of what this console commanded.</div>
   </div>
 
   <div class="card span">
@@ -673,8 +708,15 @@ function paint(s){
   document.getElementById('armnote').textContent = armed
     ? 'Armed by ' + s.armed_by + '. Every command below now moves a real gantry.'
     : 'Disarmed. Every command is a dry run — it reports the datagram and sends nothing.';
+  const live = s.board_x !== null && s.board_y !== null;
+  const x = live ? s.board_x : s.x, y = live ? s.board_y : s.y;
   document.getElementById('pos').innerHTML =
-    `X ${(+s.x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+s.y).toFixed(2)} <span>mm</span>`;
+    `X ${(+x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+y).toFixed(2)} <span>mm</span>` +
+    (live ? '' : ' <span style="color:var(--bad)">· board not heard from</span>');
+  document.getElementById('posnote').innerHTML = live
+    ? `Reported by the board — ${s.telemetry_frames} frames, last ${s.telemetry_age_ms} ms ago.`
+    : 'The board has not been heard from. This is the count of what this console commanded, '
+      + 'which is not the same thing as where the gantry is.';
   if (s.last) document.getElementById('last').textContent = s.last;
 }
 

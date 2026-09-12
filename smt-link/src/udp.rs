@@ -963,6 +963,20 @@ impl MachineLink {
         self.send_raw(ControllerId::Head, &encode_head(mode, target, steps))
     }
 
+    /// A second handle on the same socket, for a dedicated receive thread.
+    ///
+    /// ⚠ The reason this exists: the gantry board streams telemetry **continuously**, not
+    /// only while it is moving (confirmed on the wire 2026-09-12, ~48 Hz at rest). A
+    /// command path that drains the socket inline therefore never runs out of datagrams
+    /// to read, and holds whatever lock it is under for its entire timeout. Reading
+    /// belongs on its own thread; the command path should send and return.
+    ///
+    /// # Errors
+    /// The socket error from `try_clone`.
+    pub fn try_clone_socket(&self) -> io::Result<UdpSocket> {
+        self.sock.try_clone()
+    }
+
     /// Receive one datagram, reporting **which board sent it**.
     ///
     /// Attribution matters here: if both boards stream to this one port, a telemetry

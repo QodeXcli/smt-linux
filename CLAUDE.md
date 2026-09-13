@@ -206,8 +206,17 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     (§10.27): the message that reaches it is **`ok`**, lower case, now
     `Inbound::ResetComplete` and shown on the console's own line. ⚠ `OK` in capitals is a
     different message and is deliberately not folded into it. What remains unopened is what
-    makes the board emit `z1`…`z12`, and `OLtNK6Gbbf` — an unidentified checkbox that can
-    skip the flag-clearing block entirely.
+    makes the board emit `z1`…`z12`.
+  - ⚠ **Does this machine home by camera?** `OLtNK6Gbbf` turned out to be
+    `checkBox使用图像为零点` — vision-assisted homing (§10.28) — and with it ticked the reset
+    sends a **seventeenth datagram**, `101r` to the gantry, after the board's `ok`.
+    `vendor_reset_sequence` does not send it. This is the leading explanation for the
+    owner's 2026-09-12 report that the gantry "used to stop at the beginning" and now does
+    not: the vision search that puts it on its taught origin would be the step we omit.
+    Settled by one line of `Form1_Load` — which file and offset it reads that checkbox from.
+    `xjsj.txt` line 11 (a bare `True` in the camera calibration file, two lines below an
+    exposure value of 200 that matches the vendor's default) is the **candidate to check**,
+    not the answer.
   - **Three unnamed gantry outputs**: `10185q`, `10186k`, `10187q`, sent at the start of
     every placement cycle, in no band and in no valve family.
   - ⚠ **The pump's state contradicts itself between two vendor buttons.** `复位` sends

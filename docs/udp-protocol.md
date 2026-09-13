@@ -2532,3 +2532,112 @@ do so is a behaviour change, not a rename: it would mean a reset can block the o
 of the machine if the word never comes — which is precisely the failure being investigated.
 The signal is surfaced first; what to gate on it is decided after the test above says
 whether it arrives at all.
+
+
+### 10.28 `OLtNK6Gbbf` is vision homing — and its failure path leaves the machine stuck (2026-09-13)
+
+§10.27 left it as "an unidentified checkbox that, if ticked, sends the handler elsewhere".
+It is `checkBox使用图像为零点` — **"use the image as the zero point"** — a vision-based
+homing option. Fifteen references: the designer, `Form1_Load`, and two reads in
+`TanlDPq44`.
+
+#### Two paths out of `"ok"`
+
+```text
+IL_eba48:  if (OLtNK6Gbbf.Checked)  ->  IL_ebb5d      the vision path
+           else                     ->  IL_eba64      unconditional clear
+```
+
+The vision path:
+
+```text
+IL_ebc35   "101r"  ->  :1000
+IL_ebc3f   leave IL_ec382                    end of a try
+IL_ebc4b   brtrue IL_ebd49                   succeeded?
+IL_ebc52   clb7o45D8W = 0                    the success branch
+IL_ebc59   LnT8tRhMfC = true
+IL_ebc60   u7f77mEoFH = 0
+IL_ebc67   pZmnn3wIw8 = 0
+   ...
+IL_ebd5a   "视觉寻零复位失败，请检查曝光值或者重新建立原点模型"
+IL_ebd5f   MessageBox::Show
+IL_ebd65   leave IL_ec382                    exits, clearing nothing
+```
+
+`IL_ebc4b` sits **before** the clear, so the clear is on the success branch only. Between
+the MessageBox and the `leave` there is no instruction at all. So with the box ticked and
+the vision search failing: `101r` has gone out, the machine has moved, and `clb7o45D8W`
+stays 1 forever — every later button answering
+`设备正在执行命令，请停止后再执行此操作`.
+
+#### ⚠ Whose software — for the third time, and the answer is "not ours"
+
+That failure mode is real and it is **in the vendor's `Form1`**. The Windows host was wiped
+on 2026-09-12 and the owner has been driving the machine from this project's console since.
+So the stuck-flag path **cannot** be producing the symptom being investigated today. Three
+findings in a row have offered a satisfying match to "afterwards the commands do not work",
+and all three are host-side state in a program that is not running.
+
+#### But this one carries something that *does* transfer, and it is the best lead so far
+
+**The vision path sends `101r` to `:1000` in response to `ok`.** That is a datagram, on the
+wire, that is part of a reset on this machine whenever the box is ticked — and
+`vendor_reset_sequence` does not send it. Ours stops at `101w`.
+
+Now re-read what the owner reported on 2026-09-12, after the move to Ubuntu:
+
+> "when it was Windows it used to go and **stop at the beginning**; now when I press reset it
+> does not go and stop at the point designated for it"
+
+⚠ If this machine's homing was vision-assisted, then the **final positioning step is a step
+we never send**. `101w` starts the mechanical homing; the vision search that puts the gantry
+on its taught origin runs afterwards, triggered by `101r` once the board reports `ok`. A
+reset that ends at `101w` would do exactly what was described: move, and not stop where it
+used to.
+
+That is a hypothesis about **the wire**, it explains the *original* complaint rather than
+the current one, and it does not depend on any vendor software running.
+
+#### The check that settles it, and it needs neither the machine nor Windows
+
+`Form1_Load` reads this checkbox from somewhere — so its state **persists between runs**,
+and that somewhere is a file this repository already holds.
+
+⚠ **A candidate, offered as a lead and not as a finding.** `xjsj.txt` — the camera
+calibration file — has two standalone booleans:
+
+```text
+line  1   20000
+line  2   200        <- and o7uxRdff8m, the exposure box, defaults to 200
+...
+line 11   True       <- a bare boolean in the camera file
+line 12   True,1.5,6.4,...   (the 24-value camera block, also in 贴片机运行参数 lines 15-17)
+line 14   False
+```
+
+A bare boolean in the camera calibration file is where a "use the image as the zero point"
+flag would sit, and line 2 matching the exposure default sharpens it. ⚠ **That is a fit, and
+this document has withdrawn two inferences built on a fit** (§10.8, §10.9). It is written
+down as the thing to check, not as the answer.
+
+**One line of IL settles it**: which file and offset `Form1_Load` loads into
+`OLtNK6Gbbf.Checked`. If it is `xjsj.txt` line 11 and that line says `True`, then vision
+homing is **on for this machine**, the missing `101r` is the missing stop, and the original
+complaint is explained without a packet ever being sent.
+
+#### Two more things worth having
+
+`视觉寻零复位失败，请检查曝光值或者重新建立原点模型` — "vision zero-search reset failed;
+check the exposure value or rebuild the origin model". If anyone ever saw that dialog on
+this machine, the root cause was found long ago and is not a protocol question at all.
+
+And `o7uxRdff8m`, the exposure textbox with default `200`, feeds `SUv2CGN9bN` to the camera.
+Worth holding: a vision homing that fails on exposure is a *calibration* problem wearing a
+protocol problem's clothes.
+
+#### What this changes in the code
+
+⚠ `vendor_reset_sequence`'s documentation now says what it is **not**: the sixteen datagrams
+are the whole reset only when vision homing is off. With it on, a seventeenth — `101r` to
+the gantry — follows the board's `ok`, and this crate does not send it because it does not
+yet know whether this machine needs it.

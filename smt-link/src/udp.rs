@@ -637,6 +637,25 @@ pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
 /// ⚠ This is stated here rather than left to be noticed because a missing host-side action
 /// leaves **no trace on the wire**. A packet capture of a correct reset and an incorrect one
 /// are byte for byte identical.
+///
+/// # ⚠ Sixteen may not be the whole reset on this machine
+///
+/// The vendor has a `checkBox使用图像为零点` — "use the image as the zero point", a
+/// **vision-assisted homing** option whose state persists between runs. With it ticked, the
+/// reset does not end here: when the board answers `ok` ([`Inbound::ResetComplete`]) the
+/// host sends a **seventeenth datagram, `101r` to the gantry**, which runs a vision search
+/// for the taught origin (`docs/udp-protocol.md` §10.28).
+///
+/// This function does **not** send it, because whether this machine needs it is unresolved —
+/// and the question is live rather than academic. The owner's report of 2026-09-12 was that
+/// under the old software the gantry "used to stop at the beginning" and now does not stop
+/// where it should. ⚠ If homing here was vision-assisted, the step that puts the gantry on
+/// its origin is exactly the step this sequence omits.
+///
+/// Resolved by one line of the vendor's `Form1_Load`: which file and offset it loads that
+/// checkbox from. Until then, adding `101r` would be guessing that this machine homes by
+/// camera, and omitting it is guessing that it does not — so the omission is the one that
+/// is **documented** rather than silent.
 #[must_use]
 pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
     let mut steps = vec![

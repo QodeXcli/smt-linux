@@ -187,9 +187,19 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   reads "the grammar is known" as "the machine is understood". Every remaining item is a
   question of **meaning**, not of syntax:
 
-  - **Which valve is which.** Twenty-four outputs, twelve nozzles. "Vacuum and blow, one
-    pair per nozzle" fits and is not established. `ValveIndex` numbers them and refuses to
-    name them.
+  - ~~Which valve is which.~~ **Closed 2026-09-13** (§10.29): two banks of twelve, both in
+    nozzle order with no offset. `001`…`0012` is the vacuum (bank A, what `开真空` drives);
+    `0013`…`0024` is a second per-nozzle output used **only** by the automatic cycle, with
+    exactly balanced on/off counts. ⚠ A release puff fits bank B and is **not** established —
+    its address and usage are read, what it actuates is not. `HeadValve { bank, nozzle }`
+    replaced the bare index, so every valve command names its nozzle and can be checked
+    against a per-nozzle interlock.
+  - ⚠ **`gdsj.txt` holds one number and two quantities claim it.** The rail-width handlers
+    write the PCB width into that file; this project reads `156` out of it as a vacuum ADC
+    threshold, on the report's word alone, and the paired `150` is not in the file at all.
+    156 is also an ordinary board width in mm. Recorded as a **blocking** `MigrationGap`
+    (`gdsj.txt:line1`) rather than resolved by preferring one guess — one line of IL settles
+    it.
   - **The Z lift scale.** 100 pulses/mm, *read* from the configuration file and checked by
     nothing. It is the axis that moves toward the board. §10.19 found that the lift reports
     its position back, so this is passively measurable — that measurement has not been done.
@@ -199,8 +209,12 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     advance steps or as parts to prepare, whether the `01` channel is still needed beside
     it, and what the vendor counter's **initial value** is — a batch of one part sends
     `121` or `120` depending on it. Only the board can answer the first two.
-  - **The rail-width mapping**: `10<units>B` is the command; board size → width is not.
-  - **The board-size / rail-adjust handler** `It1dyKDBuC`, unopened.
+  - ~~The rail-width mapping / `It1dyKDBuC`~~ **Closed 2026-09-13** (§10.29): the command is
+    `10<±mm×400>B` to the gantry, a **signed movement** rather than an absolute width, and
+    the scale is `Bmc` — column 4 of line 2, which the documentation had listed as unused.
+    ⚠ That **corrects §9.6 by a factor of four**: the captured `1012800B` is 32.00 mm, not
+    128.00. What remains open is the rail *stroke*, which the vendor's
+    `PCB宽度超过轨道行程` check compares against and this project does not hold.
   - ~~`rGmQGKm0Z`, the placement cycle itself~~ **opened 2026-09-13** (§10.26): seven
     datagrams ending `101r` to **both** boards. And the reset-complete block is opened too
     (§10.27): the message that reaches it is **`ok`**, lower case, now

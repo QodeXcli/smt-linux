@@ -2641,3 +2641,124 @@ protocol problem's clothes.
 are the whole reset only when vision homing is off. With it on, a seventeenth — `101r` to
 the gantry — follows the board's `ok`, and this crate does not send it because it does not
 yet know whether this machine needs it.
+
+
+### 10.29 The valve→nozzle map, and the rail-width motor's own scale (2026-09-13)
+
+Two blocking items closed. One of them corrects a number this document has carried since
+§9.6, and one of them casts doubt on a value in `smt-contract`.
+
+#### The valve map — uniform, no offset, two banks
+
+Correlating each valve frame with the nearest nozzle-Z position field — whose nozzle
+mapping is itself fixed by `rM4IMQyT54`'s twelve fields in order — gives the same answer for
+all twenty-four, with no offset:
+
+```text
+001  -> nozzle 1        0013 -> nozzle 1
+002  -> nozzle 2        0014 -> nozzle 2
+ ...                     ...
+0012 -> nozzle 12       0024 -> nozzle 12
+```
+
+**Two banks of twelve, both in nozzle order.** And they are used differently:
+
+| bank | `k` / `q` counts | who sends it |
+|---|---|---|
+| A — `001`…`0012` | 90 / 161 | buttons *and* reset *and* the cycle |
+| B — `0013`…`0024` | 54 / 54 | **only** `TanlDPq44`, the automatic cycle |
+
+Bank A is lopsided and is what `开真空` drives — so **bank A is the vacuum**. Bank B is
+exactly balanced and no button touches it: the signature of something switched on and off in
+pairs around an operation.
+
+⚠ A release puff at placement fits bank B. **It is not established.** What is read is its
+*address* and its *usage*; what it actuates is not, and this document has withdrawn two
+inferences built on a fit already.
+
+⚠ **A correction.** §10.21 said the `开真空` buttons "each send all twenty-four frames".
+Twenty-four **distinct strings** is twelve valves × the two letters `q` and `k` — all of them
+bank A. They never touch bank B. The count was right and the conclusion drawn from it was
+not, which is the same error §10.8 made with the twelve-slot speed array.
+
+#### What entered the code
+
+`ValveIndex`, a bare 1…24, is replaced by `HeadValve { bank, nozzle }`. The index was correct
+and useless: it could address a valve without saying whose. `smt-contract`'s pneumatic
+interlocks are written **per nozzle**, and a valve command that cannot name its nozzle cannot
+be checked against them.
+
+#### The rail width — and a four-fold error
+
+`It1dyKDBuC` is the Click handler of `调节轨道` ("adjust the rail"). It sends nothing itself;
+it calls `p032oDU5VJ` (open) or `MFt2KAKgkA` (close), and both build:
+
+```text
+"10" + round(mm × SW5slXKh08) + "B"   ->  :1000
+```
+
+`SW5slXKh08` is parsed from `textBoxBmc` — **column 4 of line 2** of `贴片机运行参数.txt`,
+which this machine holds at **400**. The designer panel that holds that box is captioned
+`PCB宽度调节步进电机参数`: "PCB width adjustment stepper motor parameters".
+
+⚠ **§9.6 read the captured `1012800B` as "≈128.00 mm"**, by applying the X/Y scale of 100
+pulses/mm to a motor that has its own. At 400 it is **32.00 mm**. A four-fold error, made in
+a file whose entire structure is one column per axis precisely because the axes differ.
+
+That also closes `Bmc`, which `docs/run-parameter-file.md` listed as "unused by any command
+we have decoded".
+
+#### ⚠ And it carries a delta, not a width — which a test caught
+
+The first version of `encode_rail_width_delta_mm` took an absolute width and enforced the
+vendor's `当前宽度不能小于60mm` floor on it. Its own test then refused the captured
+`1012800B`, because 12800 pulses is 32 mm and 32 is less than 60.
+
+The test was right. The capture holds **`1012800B` and `10-12800B`** — a matched pair, and no
+width is negative. The value on the wire is a **relative movement**. The vendor's two bounds
+are checks on the *resulting width*, which the host tracks and the encoder does not know, so
+they cannot live in the encoder. `RAIL_WIDTH_MIN_MM` is exported for whoever holds the
+current width.
+
+⚠ And as everywhere else: **neither bound reaches a board.** If the caller does not check,
+nothing does.
+
+The upper bound is not even expressible yet — `PCB宽度超过轨道行程` compares against a rail
+stroke figure this project does not hold. The encoder checks the bound it can and says it
+cannot check the other, rather than inventing a stroke.
+
+#### ⚠ The finding that lands on the contract layer: `gdsj.txt`
+
+After commanding, both rail handlers **write the width into `gdsj.txt`**.
+
+This project reads `gdsj.txt` as the vacuum sensor threshold. The whole file is two lines:
+
+```text
+156
+False
+```
+
+One number. Two quantities now claim it:
+
+| reading | evidence |
+|---|---|
+| seated-vacuum ADC threshold | the reverse-engineering report |
+| PCB rail width, mm | the vendor's own decompiled write path |
+
+And **156 is an ordinary board width in millimetres**, comfortably above the vendor's own
+60 mm floor. Meanwhile the trip value of 150 that this project pairs with 156 is **not in the
+file at all** — `smt_migration::vacuum` has said so since it was written.
+
+⚠ So one reading rests on a report and the other on the vendor's binary, and they claim the
+same line. `smt_migration::vacuum` is **not** changed on the strength of that: a plausible
+second reading is not a refutation of the first, and swapping one unproven meaning for
+another is the same mistake facing the other way. What changed is that `gdsj.txt:line1` is
+now a **blocking** `MigrationGap`, so no profile freezes and no vacuum interlock arms on a
+number whose *source* is disputed.
+
+⚠ The type is still `VacuumConfig` and the field still `seated_threshold_adc`. Renaming them
+to something neutral would hide the dispute behind tidy vocabulary — the name states a claim,
+and the claim is what is in question.
+
+**One line of IL settles it**: which line of `gdsj.txt` `p032oDU5VJ` / `MFt2KAKgkA` write to,
+and where the vendor reads its vacuum threshold from.

@@ -49,7 +49,7 @@ than assumed empty: line order is the schema, so an unmapped line is not a harml
 | 1 `Ymc` | `C98sruTIGY` | pulses/mm | 100 | read only |
 | 2 `Zmc` | `V3LshEnSL2` | pulses/mm | 100 | read only — **no check of any kind** |
 | 3 `Amc` | `GuHs3EeUj1` = `Amc`/360 | pulses/degree | 6400 → 17.7̄ | self-consistent: 90° → exactly 1600 |
-| 4 `Bmc` | — | — | 400 | unused by any command we have decoded |
+| 4 `Bmc` | `SW5slXKh08` (`textBoxBmc`) | pulses/mm | 400 | **the rail-width motor** — see below |
 
 X and Y are **separate fields** in the vendor's software and its jog handlers use one each.
 They happen to be equal here, so a single `UNITS_PER_MM` is numerically right — by
@@ -57,6 +57,14 @@ configuration, not by identity.
 
 ⚠ Column 0 is confirmed, column 3 is only self-consistent, and **column 2 has nothing at
 all**. Self-consistency is not measurement. Z is the axis that moves toward the board.
+
+⚠ **Column 4 stopped being "unused" on 2026-09-13.** `Bmc` is the rail-width motor's scale:
+the vendor's `调节轨道` handlers build `10 + round(mm × Bmc) + B`, and the designer panel
+holding `textBoxBmc` is captioned `PCB宽度调节步进电机参数` — "PCB width adjustment stepper
+motor parameters". **This corrects a number.** `docs/udp-protocol.md` §9.6 read the captured
+`1012800B` as ≈128.00 mm by applying the X/Y scale of 100 pulses/mm to a motor that has its
+own. At 400 it is **32.00 mm** — a four-fold error from assuming one axis's scale carries to
+another, in a file whose whole point is that each axis has its own column.
 
 ## Lines 3–6 — the speeds, and the one that explains a slow machine
 

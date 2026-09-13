@@ -1,0 +1,121 @@
+# The command vocabulary — one page
+
+Every datagram this project knows how to build or recognise, on both boards. The long-form
+evidence is in `docs/udp-protocol.md`; this page is the reference, and each row says how
+strongly it is known.
+
+⚠ **A command is the triple (port, code, letter).** Never the letter alone. `f` is a speed
+percentage on `:1000` and nozzle 6's rotation on `:2000`. `Q` is a camera parameter on
+`:1000` and the purge time on `:2000`. `51S` on `:1000` is the X stop position; `51p` on
+`:2000` is a Z-reset group. And on `:2000` under code `00`, `001A` is nozzle 1's lift by one
+step while `001q` is nozzle 1's vacuum — same port, same code, only the letter differs.
+
+| confidence | meaning |
+|---|---|
+| **captured** | seen on the wire on this machine |
+| **IL** | read out of the vendor's decompiled code |
+| **inferred** | reasoned from position or family; not confirmed |
+
+---
+
+## `:1000` — 下主板 (lower main board), bus `xy`
+
+Gantry X/Y, the feeders, the conveyor, the rail-width motor, the vacuum pump, the lower
+camera.
+
+| datagram | meaning | confidence |
+|---|---|---|
+| `00<±mm×100>x` / `…y` | relative X / Y jog | **captured** |
+| `20<x>x<y>y` | coordinated XY move | **captured** |
+| `101n` / `102n` | stop the X / Y jog | IL |
+| `101g` | XY home | IL |
+| `10<1…100>f` | **speed percentage** — of line 4's top speed, not a speed | IL |
+| `71<v>S` / `72<v>S` | X / Y `高速度` top speed | IL |
+| `61<v>S` / `62<v>S` | X / Y `初速度` initial speed | IL |
+| `81<v>S` / `82<v>S` | X / Y `加速度` acceleration | IL |
+| `91<v>S` / `92<v>S` | X / Y `复位速度` homing speed | IL |
+| `51<pulses>S` / `52<pulses>S` | X / Y `初始停止位` initial stop position | IL |
+| `10<±mm×400>B` | **rail-width movement**, signed. ⚠ 400 pulses/mm, not 100 | IL |
+| `102D` / `101D` | `手动进板` / `手动出板` — board in / out | IL |
+| `10182k` then `10182q` | `打开夹板气缸` — clamp cylinder. ⚠ recorded literally | IL |
+| `01<feeder>k` / `01<feeder>q` | feeder solenoid off / on — **pulsed** | IL |
+| `12<count>k` / `12<count>q` | electric feeder's 2nd channel; `count` = pick-batch size | IL |
+| `10188q` / `10188k` | vacuum **pump** on / off | IL |
+| `10190q` / `10190k` | lower camera LED | IL |
+| `44<v>Q` / `45<v>Q` | flight-camera parameters | IL |
+| `<30…41><pos>F` | flight-camera trigger position, nozzle **in the code** | IL |
+| `101r` | start / run. Also sent on the vision-homing path after `ok` | inferred |
+| `10185q` / `10186k` / `10187q` | ⚠ **unknown**, sent at every cycle start | IL |
+
+## `:2000` — 上主板 (upper main board), bus `za`
+
+Twelve Z lifts, twelve rotations, twenty-four valves, the purge, the upper camera.
+
+| datagram | meaning | confidence |
+|---|---|---|
+| `00<steps><A…N>` | nozzle *n*'s **lift**. Letters skip K and L | IL |
+| `00<steps><a…n>` | nozzle *n*'s **rotation**. Direction is the sign | IL |
+| `00<1…12>q` / `…k` | **vacuum**, nozzle 1…12 — bank A | IL |
+| `00<13…24>q` / `…k` | second per-nozzle output, nozzle 1…12 — bank B ⚠ purpose unknown | IL |
+| `1022r` / `1032r` | purge enable / disable | IL |
+| `10<t>Q` | purge time. ⚠ unit not established | IL |
+| `1025q` / `1025k` | upper camera LED | IL |
+| `102w` | `Z轴回零` — twelve Z axes to zero | IL |
+| `101w` | home the head | inferred |
+| `50<scale>p` | Z pulse equivalent | IL |
+| `51<4 values>p` / `52…` / `53…` | ⚠ **Z reset groups — these MOVE the nozzles** | IL |
+| `61<v>p` / `71<v>p` / `81<v>p` / `91<v>p` | Z initial / top / accel / homing speed | IL |
+| `62<v>p` / `72<v>p` / `82<v>p` | rotation initial / top / accel. ⚠ no `92p` exists | IL |
+| `101r` | start / run | inferred |
+
+---
+
+## Inbound, on UDP **6666** — both boards, one socket
+
+⚠ The vendor binds `IPAddress.Any` and never checks the sender, so the two boards are
+indistinguishable to it. `MachineLink::recv_from` reports which board a datagram came from.
+
+| message | meaning | confidence |
+|---|---|---|
+| `t` | heartbeat — the vendor discards it | IL |
+| `x,<Xpulses>,<Ypulses>,s` | position. ⚠ streamed at ~48 Hz **at rest too** | **captured** |
+| `z,<pulses>,s` | Z position, pulses | **captured** |
+| `z1` … `z12` | nozzle *n*'s Z reached zero — the only homing-progress signal | IL |
+| `ok` | **reset complete**. ⚠ lower case; `OK` is a different message | IL |
+| 24 others | `A B D P Z KK OK Ca Cb Cc d f k p by bc bk jt ok cf1` … ⚠ **undecoded** | — |
+
+---
+
+## The three vendor buttons, as sequences
+
+| button | handler | frames | ends with |
+|---|---|---|---|
+| `复位` reset | `c95pJlefH` | 16 | `101w` → homing |
+| `从当前行运行` | `e37IOrDLZA` | 1 | sets the row pointer, calls the next |
+| `手动启动` start | `rGmQGKm0Z` | 7 | `101r` to **both** boards |
+| `保存设置` parameters | `D67xwAHpP` | 23 | ⚠ three of them move the nozzles |
+
+⚠ **Reset is not only datagrams.** It also clears the placement program's row pointer. A
+reimplementation that sends the sixteen frames and keeps its cursor resumes placing into a
+board it has just un-homed, and that difference leaves **no trace on a packet capture**.
+
+⚠ **Sixteen may not be the whole reset.** With `使用图像为零点` ("use the image as the zero
+point") ticked, a seventeenth frame — `101r` to the gantry — follows the board's `ok` and
+runs a vision search for the taught origin. Whether this machine needs it is unresolved.
+
+---
+
+## Standing safety notes on everything above
+
+⚠ **Neither board enforces a travel limit.** Every limit in the vendor's software is a
+host-side comparison made before the datagram is built; no command in any band sends a limit
+to a controller. The only check on a wrong number is the one in whatever software is driving.
+
+⚠ **A stop over one link does not reach the other board.** Only the E-stop stops both.
+
+⚠ The E-stop is fitted and cuts the motor power path, but it is single channel, has no
+external device monitoring and no guard interlock, and it **needs a person's hand**. Nothing
+stops this machine automatically except software that may itself have failed.
+
+⚠ **Nothing here is assumed inert.** On 2026-09-12 the parameter upload was described as not
+moving the machine, and it drove the nozzles down more than 15 mm.

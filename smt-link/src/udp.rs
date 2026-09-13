@@ -230,12 +230,21 @@ impl ControllerId {
     }
 }
 
-/// Encode a rail-width (conveyor) move: `10` + signed(units) + `B`, exactly as captured
-/// (`1012800B` / `10-12800B` in capture `size`). The rail axis uses prefix `10` and
-/// letter `B`; the observed moves were a ±12800-unit (±128.00 mm) open/close stroke.
+/// Encode a rail-width (conveyor) move in **raw motor units**: `10` + signed(units) + `B`,
+/// exactly as captured (`1012800B` / `10-12800B` in capture `size`).
 ///
-/// Only the command *shape* is confirmed — the board-size → rail-width mapping is not
-/// yet decoded (a single stroke magnitude was captured). See `docs/udp-protocol.md` §9.5.
+/// ⚠ **This documentation said "±128.00 mm" and that was wrong by a factor of four.** It
+/// applied the X/Y scale of 100 pulses/mm to a motor that has its own. The rail's scale is
+/// `Bmc` — column 4 of line 2 of `贴片机运行参数.txt`, **400** pulses/mm — and the vendor's
+/// own designer panel names it: `PCB宽度调节步进电机参数`, "PCB width adjustment stepper
+/// motor parameters", the group box holding `textBoxBmc`. So the captured pair is
+/// **±32.00 mm**. See [`RAIL_WIDTH_PULSES_PER_MM`] and `docs/udp-protocol.md` §10.29.
+///
+/// That also closes a column the migration documentation listed as "unused by any command
+/// we have decoded".
+///
+/// Prefer [`encode_rail_width_delta_mm`], which applies the scale. This one stays for
+/// replaying a captured value verbatim.
 #[must_use]
 pub fn encode_rail(units: i64) -> Vec<u8> {
     format!("10{units}B").into_bytes()
@@ -1099,60 +1108,151 @@ pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
     }
 }
 
-/// How many valve outputs the head board's `00<n>q` / `00<n>k` family addresses.
+/// Which of the head board's two twelve-output valve banks a frame addresses.
 ///
-/// Twenty-four, for twelve nozzles. The vendor's two `开真空` ("open vacuum") buttons each
-/// send all twenty-four. ⚠ Twenty-four outputs and twelve nozzles invites "vacuum and blow,
-/// one pair per nozzle" — which would fit, and fitting is not knowing. **The valve→nozzle
-/// map is not established** (`docs/udp-protocol.md` §10.21), so this crate numbers the
-/// outputs and refuses to name them.
-pub const HEAD_VALVE_COUNT: u8 = 24;
-
-/// One of the head board's twenty-four valve outputs, 1-based as the vendor numbers them.
+/// Twenty-four outputs, and they are **two banks of twelve, both in nozzle order**
+/// (`docs/udp-protocol.md` §10.29). Established by correlating each valve frame with the
+/// nearest nozzle-Z position field, whose nozzle mapping is itself fixed by
+/// `rM4IMQyT54`'s twelve fields in order. Uniform across all twenty-four, with no offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct ValveIndex(u8);
+pub enum ValveBankId {
+    /// `001`…`0012` — **the vacuum**, nozzle 1…12.
+    ///
+    /// The vendor's `开真空` ("open vacuum") buttons drive this bank, and the reset
+    /// sequence touches it too. Its `k`/`q` counts are lopsided (90 / 161), which is what a
+    /// bank driven from buttons as well as from the cycle looks like.
+    Vacuum,
+    /// `0013`…`0024` — a second per-nozzle output, nozzle 1…12.
+    ///
+    /// ⚠ **Used only by the automatic placement cycle** — no button sends it — and its
+    /// `k`/`q` counts are exactly balanced (54 / 54), the signature of something switched on
+    /// and off in pairs around an operation.
+    ///
+    /// A release puff at placement fits that. ⚠ **It is not established.** The bank's
+    /// identity here is its *address and its usage*, which are read facts; what it actuates
+    /// is not.
+    SecondOutput,
+}
 
-impl ValveIndex {
-    /// Build from a 1-based output number. `None` outside `1..=HEAD_VALVE_COUNT`.
+/// One of the head board's twenty-four valve outputs, addressed the way the machine is
+/// actually built: a bank and a nozzle.
+///
+/// ⚠ This type replaced a bare 1…24 index on 2026-09-13. The index was correct and useless —
+/// it could address a valve without saying whose. `smt-contract`'s pneumatic interlocks are
+/// written per nozzle, and a valve command that cannot name its nozzle cannot be checked
+/// against them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeadValve {
+    bank: ValveBankId,
+    nozzle: NozzleIndex,
+}
+
+impl HeadValve {
+    /// The valve for one nozzle in one bank.
     #[must_use]
-    pub const fn new(one_based: u8) -> Option<Self> {
-        if one_based >= 1 && one_based <= HEAD_VALVE_COUNT {
-            Some(Self(one_based))
-        } else {
-            None
+    pub const fn new(bank: ValveBankId, nozzle: NozzleIndex) -> Self {
+        Self { bank, nozzle }
+    }
+
+    /// The nozzle this valve belongs to.
+    #[must_use]
+    pub const fn nozzle(self) -> NozzleIndex {
+        self.nozzle
+    }
+
+    /// Which bank.
+    #[must_use]
+    pub const fn bank(self) -> ValveBankId {
+        self.bank
+    }
+
+    /// The wire number, `1..=24` — bank `Vacuum` is `n`, bank `SecondOutput` is `12 + n`.
+    #[must_use]
+    pub const fn wire_index(self) -> u8 {
+        match self.bank {
+            ValveBankId::Vacuum => self.nozzle.get(),
+            ValveBankId::SecondOutput => NOZZLE_COUNT + self.nozzle.get(),
         }
     }
-
-    /// The 1-based output number.
-    #[must_use]
-    pub const fn get(self) -> u8 {
-        self.0
-    }
 }
 
-/// Encode one head-board valve output: `00` + index + `q` (on) or `k` (off), to `:2000`.
-///
-/// Confirmed from the vendor's UI, not inferred: two buttons captioned `开真空` ("open
-/// vacuum") — `button开真空` and `button6` — each send all twenty-four frames of this
-/// family.
+/// Encode one head-board valve output: `00` + wire index + `q` (on) or `k` (off), to
+/// `:2000`.
 ///
 /// ⚠ **The same code and port carry a completely different command under a different
-/// letter.** `00<steps>A` on `:2000` is nozzle 1's *lift*; `001q` is valve 1 on. The middle
-/// field is a step count in one and an output number in the other, and only the trailing
-/// letter says which. This is the (port, code, letter) rule at its sharpest — an encoder
-/// that keyed on `00` alone would send a valve number to a motor.
+/// letter.** `00<steps>A` on `:2000` is nozzle 1's *lift*; `001q` is nozzle 1's vacuum on.
+/// The middle field is a step count in one and an output number in the other, and only the
+/// trailing letter says which. An encoder that keyed on `00` alone would send a valve
+/// number to a motor.
 ///
-/// ⚠ Which physical valve each number is has **not** been established. Turning on an
-/// unmapped pneumatic output is not the same risk as a motor move, but it is not nothing:
-/// the E-stop that would end it cuts the motor power path, is single-channel, has no
-/// external device monitoring, no guard interlock, and needs a person's hand.
+/// ⚠ A correction carried rather than dropped: this documentation previously said the
+/// vendor's two `开真空` buttons "each send all twenty-four frames". They send twenty-four
+/// **distinct strings**, which is twelve valves × the two letters `q` and `k` — all of them
+/// bank [`ValveBankId::Vacuum`]. They never touch the second bank.
 #[must_use]
-pub fn encode_head_valve(valve: ValveIndex, on: bool) -> Vec<u8> {
+pub fn encode_head_valve(valve: HeadValve, on: bool) -> Vec<u8> {
     let letter = if on { 'q' } else { 'k' };
-    format!("00{}{letter}", valve.get()).into_bytes()
+    format!("00{}{letter}", valve.wire_index()).into_bytes()
 }
 
-/// How many feeder slots `fdsj.txt` holds on this machine.
+/// The rail-width motor's pulses per millimetre — `Bmc`, column 4 of line 2 of
+/// `贴片机运行参数.txt`.
+///
+/// ⚠ **This closes a column the documentation called unused**, and it corrects a number.
+/// §9.6 read the captured `1012800B` as "±12800 units ≈ ±128.00 mm" by assuming the X/Y
+/// scale of 100 pulses/mm. The rail motor has **its own** scale, and the vendor's own panel
+/// names it: `PCB宽度调节步进电机参数` — "PCB width adjustment stepper motor parameters",
+/// the group box holding `textBoxBmc`. At 400 pulses/mm that capture is **32.00 mm**, not
+/// 128. A four-fold error from assuming one axis's scale applies to another.
+pub const RAIL_WIDTH_PULSES_PER_MM: f64 = 400.0;
+
+/// The vendor's own lower bound on rail width: `当前宽度不能小于60mm`.
+///
+/// ⚠ Host-side only, like every other limit in this software (§10.16). Neither board
+/// enforces it.
+pub const RAIL_WIDTH_MIN_MM: f64 = 60.0;
+
+/// Encode a rail-width **movement**: `10` + `round(mm × 400)` + `B`, to the **gantry**
+/// board. Signed — positive opens, negative closes.
+///
+/// This is the vendor's `调节轨道` ("adjust the rail") button — `It1dyKDBuC`, which sends
+/// nothing itself and calls `p032oDU5VJ` (open) or `MFt2KAKgkA` (close) depending on
+/// direction. Both build the same command.
+///
+/// # ⚠ It carries a delta, not a width — and a first draft of this function got that wrong
+///
+/// The live capture holds **`1012800B` and `10-12800B`** (§9.6), a matched pair. A width is
+/// never negative, so the value on the wire is a relative movement. The first version of
+/// this function took an absolute width and enforced the vendor's 60 mm floor on it; its own
+/// test then refused `1012800B`, because 12800 pulses is 32 mm and 32 is less than 60. The
+/// test was right and the function was wrong.
+///
+/// ⚠ So the vendor's two bounds — `当前宽度不能小于60mm` and `PCB宽度超过轨道行程` — are
+/// checks on the **resulting width**, which the host tracks and this function does not know.
+/// They cannot be enforced here, and [`RAIL_WIDTH_MIN_MM`] is exported for whoever does hold
+/// the current width. Neither board enforces either one
+/// ([`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`]), so if the
+/// caller does not check, nothing does.
+///
+/// `None` for a non-finite or zero delta — zero is the vendor's own `TryParse` failure value
+/// and a rail move of nothing is not a request anybody makes on purpose.
+///
+/// ⚠ After commanding, the vendor writes the width into `gdsj.txt` — the same file this
+/// project reads a vacuum threshold out of. See `smt_migration::vacuum` and the blocking
+/// migration gap `gdsj.txt:line1`.
+#[must_use]
+pub fn encode_rail_width_delta_mm(delta_mm: f64) -> Option<Vec<u8>> {
+    if !delta_mm.is_finite() {
+        return None;
+    }
+    let pulses = (delta_mm * RAIL_WIDTH_PULSES_PER_MM).round() as i64;
+    if pulses == 0 {
+        return None;
+    }
+    Some(format!("10{pulses}B").into_bytes())
+}
+
+/// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine.
 ///
 /// ⚠ A count from the machine's own feeder file, **not** a range the board was observed to
 /// accept. [`FeederIndex`] uses it as the bound because sending a feeder number the table
@@ -2029,24 +2129,64 @@ mod tests {
 
     #[test]
     fn a_head_valve_is_the_letter_not_the_code() {
-        let v1 = ValveIndex::new(1).unwrap();
+        let n1 = NozzleIndex::new(1).unwrap();
+        let v1 = HeadValve::new(ValveBankId::Vacuum, n1);
         assert_eq!(encode_head_valve(v1, true), b"001q");
         assert_eq!(encode_head_valve(v1, false), b"001k");
-        assert_eq!(encode_head_valve(ValveIndex::new(24).unwrap(), true), b"0024q");
-        // Twenty-four outputs, and nothing above.
-        assert!(ValveIndex::new(0).is_none());
-        assert!(ValveIndex::new(25).is_none());
+    }
+
+    #[test]
+    fn the_two_valve_banks_are_both_in_nozzle_order_with_no_offset() {
+        for n in 1..=NOZZLE_COUNT {
+            let nozzle = NozzleIndex::new(n).unwrap();
+            assert_eq!(HeadValve::new(ValveBankId::Vacuum, nozzle).wire_index(), n);
+            assert_eq!(
+                HeadValve::new(ValveBankId::SecondOutput, nozzle).wire_index(),
+                NOZZLE_COUNT + n
+            );
+        }
+        // The two ends, spelled out as datagrams.
+        let n12 = NozzleIndex::new(12).unwrap();
+        assert_eq!(encode_head_valve(HeadValve::new(ValveBankId::Vacuum, n12), true), b"0012q");
+        assert_eq!(
+            encode_head_valve(HeadValve::new(ValveBankId::SecondOutput, n12), true),
+            b"0024q"
+        );
+    }
+
+    #[test]
+    fn a_valve_always_names_its_nozzle() {
+        // The point of replacing the bare 1..=24 index: every valve command can be
+        // checked against a per-nozzle interlock, because it knows whose it is.
+        let v = HeadValve::new(ValveBankId::SecondOutput, NozzleIndex::new(7).unwrap());
+        assert_eq!(v.nozzle().get(), 7);
+        assert_eq!(v.bank(), ValveBankId::SecondOutput);
+        assert_eq!(v.wire_index(), 19);
+    }
+
+    #[test]
+    fn the_rail_width_uses_its_own_scale_and_is_signed() {
+        // ⚠ 400 pulses/mm, not the X/Y 100. The captured pair S9.6 read as +/-128.00 mm
+        // is +/-32.00 mm on the rail motor's own scale -- a four-fold error from assuming
+        // one axis's scale applies to another.
+        assert_eq!(encode_rail_width_delta_mm(32.0), Some(b"1012800B".to_vec()));
+        assert_eq!(encode_rail_width_delta_mm(-32.0), Some(b"10-12800B".to_vec()));
+        // Negative is exactly why this is a delta and not a width: the capture holds both
+        // signs, and no width is negative.
+        assert_eq!(encode_rail_width_delta_mm(0.0), None);
+        assert_eq!(encode_rail_width_delta_mm(f64::NAN), None);
     }
 
     #[test]
     fn a_valve_frame_and_a_lift_frame_share_a_code_and_a_port() {
+        let n1v = HeadValve::new(ValveBankId::Vacuum, NozzleIndex::new(1).unwrap());
         // The point of the (port, code, letter) rule, in one assertion. Both go to :2000
         // under code `00`; only the trailing letter says that one switches an output and
         // the other drives a nozzle 10 000 steps.
         let lift = encode_head(HeadMode::Code00, HeadTarget::Lift(NozzleIndex::new(1).unwrap()), 1);
         assert_eq!(lift, b"001A");
-        assert_eq!(encode_head_valve(ValveIndex::new(1).unwrap(), true), b"001q");
-        assert_ne!(lift, encode_head_valve(ValveIndex::new(1).unwrap(), true));
+        assert_eq!(encode_head_valve(n1v, true), b"001q");
+        assert_ne!(lift, encode_head_valve(n1v, true));
     }
 
     #[test]

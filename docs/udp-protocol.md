@@ -2601,10 +2601,14 @@ Now re-read what the owner reported on 2026-09-12, after the move to Ubuntu:
 > does not go and stop at the point designated for it"
 
 ⚠ If this machine's homing was vision-assisted, then the **final positioning step is a step
-we never send**. `101w` starts the mechanical homing; the vision search that puts the gantry
-on its taught origin runs afterwards, triggered by `101r` once the board reports `ok`. A
-reset that ends at `101w` would do exactly what was described: move, and not stop where it
-used to.
+we never send**. `101w` starts the mechanical homing, and `101r` follows once the board
+reports `ok`. A reset that ends at `101w` would do exactly what was described: move, and not
+stop where it used to.
+
+⚠ This paragraph originally said "the vision search that puts the gantry on its taught origin
+runs afterwards, triggered by `101r`". **That was never supported** — see §10.30b. The `.try`
+that sends `101r` holds no Halcon call. The lead survives in a narrower form: a datagram the
+vendor sends and we do not.
 
 That is a hypothesis about **the wire**, it explains the *original* complaint rather than
 the current one, and it does not depend on any vendor software running.
@@ -3100,7 +3104,7 @@ what.
 #### The new question the correction opens
 
 On the **success** path, `leave` goes straight to `ret` and nothing is cleared. So what
-clears the flags when the vision search works? Three candidates:
+clears the flags when the path completes normally? Three candidates:
 
 1. `ok` arrives again and the checkbox routes differently the second time.
 2. Another message (`p`, `z1`…`z12`) does it.
@@ -3128,3 +3132,53 @@ latency that §10.27 established cannot be recovered from the binary at any effo
 vendor's `Form1`, the Windows host was wiped on 2026-09-12, and that software is not running
 on this machine. What transfers is the missing `101r` and the question of whether the board
 speaks at all — both facts about the wire.
+
+
+### 10.30b There is no vision call in the block that sends `101r` (2026-09-13)
+
+Re-reading the `.try` corrected in §10.30a turned up something neither section noticed: it
+contains **no Halcon call at all**. Two instructions of substance —
+
+```text
+IL_ebc18   l7QsS8Rxry = …
+IL_ebc35   "101r"  ->  :1000
+```
+
+— and a `leave`. So whatever the vision origin search *is*, it does not happen here. Either
+the board does it on receiving `101r`, or it happens earlier in the case body before
+`IL_ebb5d`, which has not been read.
+
+#### ⚠ What this costs the leading hypothesis, and what it leaves
+
+§10.28 and §10.30a both described `101r` as the datagram that "runs a vision search for the
+taught origin", and `smt_link::udp::vendor_reset_sequence` said so in its own documentation.
+**None of that was ever supported.** `101r`'s meaning has been marked *inferred* since
+§10.26 — read from its position as the last act of the start sequence — and the vision
+reading was layered on top of an inference without anything new underneath it.
+
+Trimmed everywhere it appeared. What remains is smaller and is still the live lead:
+
+> With `使用图像为零点` ticked, the vendor sends a datagram after the board's `ok` that
+> `vendor_reset_sequence` does not send.
+
+That is enough to explain "it used to stop at the beginning and now does not" without
+claiming to know what the datagram does — and the claim it *drops* is the one that would have
+sent somebody looking at camera exposure for a fault that may be nothing to do with a camera.
+
+⚠ Worth stating as a pattern, because this is the second time in two sections: each layer
+here was individually plausible, and the stack of them produced a specific mechanism nobody
+had evidence for. `101r` = start (inferred) → runs vision (assumed) → therefore the missing
+stop is a vision stop (concluded). Only the first link had a source.
+
+#### What that leaves as the one surviving hypothesis
+
+| | |
+|---|---|
+| the parameters are not resent | **dead** — the board persists them, the vendor sends none at startup |
+| the vision path strands the flags | **dead** — §10.30a, the `catch` restores state correctly |
+| **the completion message never arrives** | **standing** |
+
+And the open question that feeds straight into it: on the non-exception path the `.try`
+leaves without clearing `clb7o45D8W`, so **which inbound message clears it?** If none does,
+the normal path reaches the same deadlock as the failure path was wrongly accused of. That is
+answerable from the IL, and it is the next thing worth reading.

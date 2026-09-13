@@ -656,8 +656,13 @@ pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
 /// The vendor has a `checkBox使用图像为零点` — "use the image as the zero point", a
 /// **vision-assisted homing** option whose state persists between runs. With it ticked, the
 /// reset does not end here: when the board answers `ok` ([`Inbound::ResetComplete`]) the
-/// host sends a **seventeenth datagram, `101r` to the gantry**, which runs a vision search
-/// for the taught origin (`docs/udp-protocol.md` §10.28).
+/// host sends a **seventeenth datagram, `101r` to the gantry** (`docs/udp-protocol.md`
+/// §10.28, §10.30b).
+///
+/// ⚠ This sentence used to end "…which runs a vision search for the taught origin". It does
+/// not say that any more: the `.try` that sends `101r` contains **no Halcon call at all**,
+/// so whatever the vision does, it does not happen there. What is supported is narrower and
+/// still enough — *with the checkbox ticked the vendor sends a datagram here and we do not*.
 ///
 /// This function does **not** send it, because whether this machine needs it is unresolved —
 /// and the question is live rather than academic. The owner's report of 2026-09-12 was that

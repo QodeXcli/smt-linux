@@ -72,6 +72,14 @@ struct Live {
     /// have no decoded meaning; shown raw rather than dropped, because a message nobody
     /// understands is still evidence about what the board is doing.
     words: Vec<String>,
+    /// When the board last said `ok` — reset complete.
+    ///
+    /// ⚠ The one signal that says a homing **finished**. The vendor's software will not
+    /// accept another command until this arrives; ours never waited for it, because until
+    /// 2026-09-13 it was one of the 24 undecoded words. If a reset is commanded and this
+    /// stays empty, the board is not reporting completion — which is a fact about the
+    /// board, not about either piece of software.
+    reset_complete: Option<Instant>,
     /// Every distinct inbound word, counted, with when it was first and last heard.
     ///
     /// This is the sensor-mapping instrument. 24 of the 36 words the boards send have no
@@ -188,6 +196,7 @@ fn main() {
                             }
                         }
                         Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
+                        Inbound::ResetComplete => l.reset_complete = Some(Instant::now()),
                         Inbound::ZeroReached(n) => {
                             if !l.z_zeroed.contains(&n.get()) {
                                 l.z_zeroed.push(n.get());
@@ -772,6 +781,8 @@ fn status_json_locked(s: &State) -> String {
         Err(_) => (None, None, 0, None),
     };
     let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
+    let reset_ok_ms =
+        s.live.lock().ok().and_then(|l| l.reset_complete).map(|t| t.elapsed().as_millis());
     let (zeroed, words, signals, watching_ms) = match s.live.lock() {
         Ok(l) => (
             l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
@@ -796,7 +807,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -814,6 +825,7 @@ fn status_json_locked(s: &State) -> String {
         words,
         signals,
         watching_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        reset_ok_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
@@ -1026,9 +1038,17 @@ the ruler is what proves the scale.</div>
 
   <div class="card span">
     <h2>What the board is saying</h2>
+    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete (<code>ok</code>) — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
+    <div class="note"><strong><code>ok</code> is the board saying a reset finished.</strong>
+      The vendor's software will not accept another command until it arrives — it clears the
+      "a command is in flight" and "the head is resetting" flags that gate every button.
+      ⚠ Ours never waited for it: until 2026-09-13 it was one of the 24 undecoded words.
+      If you command a reset and this line stays "never heard", the board is not reporting
+      completion, and that is a fact about the board rather than about either program.
+      ⚠ <code>OK</code> in capitals is a <em>different</em> message and is not this one.</div>
     <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
       "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
       machine gives. Below them are the other words the boards send; 24 of the 36 have no
@@ -1221,6 +1241,10 @@ function paint(s){
   }).join('');
   const w = s.words || [];
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
+
+  document.getElementById('resetok').textContent = s.reset_ok_ms === null
+    ? 'Reset complete (ok) \u2014 never heard'
+    : 'Reset complete (ok) \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
 
   const sigs = s.signals || [];
   const body = document.querySelector('#sigs tbody');

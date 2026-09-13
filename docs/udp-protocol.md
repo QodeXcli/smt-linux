@@ -2428,3 +2428,107 @@ further.
 
 What makes the board emit `z1`…`z12`, and the reset-complete block in `TanlDPq44` reached by
 fall-through. Both need a fresh session on the IL.
+
+
+### 10.27 `ok` is reset-complete — the loop closes (2026-09-13)
+
+The reset-complete block in `TanlDPq44` has been open since §10.18 wrote down the sixteen
+datagrams: no jump targets it, so it is reached by fall-through from the end of a `catch`,
+and which inbound message gets there was unknown.
+
+**It is `ok`, in lower case.**
+
+```text
+KkL3BY8uU        Receive() on UDP 6666
+                 msg == "t"  ->  discarded
+                 else Control.Invoke(TanlDPq44, msg)
+
+TanlDPq44        IL_1084:  msg == "ok"
+                 IL_1089:  brtrue IL_eb48d
+                     |
+                 IL_eb48d ...  (the case body, with its own try/catch)
+                     |  fall-through
+                 IL_eba48:  if (OLtNK6Gbbf.Checked)  goto IL_ebb5d
+                 IL_eba5e:  if (tdEsqv6PlT != 0)     goto IL_ec382
+                     |
+                 IL_eba64:  clb7o45D8W = 0      "a command is in flight" cleared
+                            LnT8tRhMfC = true
+                            u7f77mEoFH = 0      设备正在复位 cleared
+                            pZmnn3wIw8 = 0      贴头正在复位 cleared
+                            nCO7uwIuWM = 0
+                            Fqv7z4HD5V = false
+```
+
+⚠ **`OK` in capitals is a separate case** dispatching to `IL_eacb0`, and it is not decoded.
+`parse_inbound` matches case-sensitively and there is a test asserting that `OK` stays an
+undecoded word. Folding case would merge two signals the original keeps apart.
+
+#### What closes
+
+```text
+c95pJlefH  ->  16 datagrams, ends 101w
+   ...the board moves...
+board      ->  "ok" on UDP 6666
+TanlDPq44  ->  the reset flags clear
+```
+
+Until `ok` arrives, `clb7o45D8W` stays 1 — `c95pJlefH` sets it — and the vendor refuses
+every subsequent command with `设备正在执行命令，请停止后再执行此操作` and
+`贴头正在复位，请稍后！`.
+
+⚠ Even in their software, receiving the word does **not** guarantee the flags clear: two
+guards can skip the whole block. `tdEsqv6PlT != 0` is safe on the reset path (`c95pJlefH`
+zeroes it), but `OLtNK6Gbbf` is an unidentified checkbox that, if ticked, sends the handler
+elsewhere and leaves the flags set. Not followed.
+
+#### ⚠ Again: whose software is this about
+
+The source report read this as the explanation of the owner's symptom — "it homes, does not
+stop where it should, and afterwards the commands do not work". The same care §10.26 needed
+applies here, and the answer is **different this time**, so it is worth separating the two
+halves:
+
+- **The flag stall is host-side and is not ours.** `clb7o45D8W` and `pZmnn3wIw8` live in the
+  vendor's `Form1`. This project's console has no such flags and refuses nothing on their
+  account. A command ignored by *our* console is not explained by them. That half of the
+  reading does not transfer, exactly as in §10.26.
+
+- **But this half does, because `ok` is on the wire.** Whether the board emits it after a
+  reset is a fact about the **board**, observable by anything listening on 6666, and it does
+  not care which host is running. If it never arrives, the board does not report completion —
+  and that is a real finding about the machine rather than about a program.
+
+So the test is worth running, and — unlike the one the report proposed — it needs no vendor
+software, which matters because the Windows host was wiped on 2026-09-12:
+
+> In **this** console: press Clear on the signal log, command the reset, and watch the
+> **Reset complete (`ok`)** line. It reads "never heard" until the board says the word.
+
+The same run gives the **latency** from `101w` to `ok`, which is the number any timeout in
+`MachineLink` needs and which nothing so far has supplied.
+
+#### ⚠ There is no timeout anywhere in the vendor's reset path
+
+Confirmed across the whole path in the IL: nothing bounds the wait for `ok`. If the board
+never says it, the vendor's software waits **forever**, with `clb7o45D8W` stuck at 1 and
+every button refusing. That is not a tuning value that happens to be large — it is the
+absence of the concept.
+
+So the latency number cannot be recovered from the binary at any effort. It exists only in a
+capture, and it is the one number a correct implementation of this loop cannot do without:
+without it, `MachineLink` does not know when to give up, and copying the vendor's answer
+means never giving up. ⚠ A machine that cannot be commanded because a reset silently never
+finished is the failure being investigated right now.
+
+#### What entered the code
+
+`Inbound::ResetComplete`, decoded from `ok` and case-sensitive. The console shows it as its
+own line with a time since — ⚠ not in the undecoded-word list, which is where `z,<pulses>,s`
+was hiding on 2026-09-12 while the nozzles descended. A signal that closes a homing loop
+should not have to be spotted in a list.
+
+⚠ This console still does **not** wait for it before accepting the next command. Making it
+do so is a behaviour change, not a rename: it would mean a reset can block the operator out
+of the machine if the word never comes — which is precisely the failure being investigated.
+The signal is surfaced first; what to gate on it is decided after the test above says
+whether it arrives at all.

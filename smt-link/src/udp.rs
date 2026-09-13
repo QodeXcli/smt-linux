@@ -1683,6 +1683,33 @@ pub enum Inbound {
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
+    /// `ok` — **lower case** — the board reporting that a reset has completed.
+    ///
+    /// This closes the loop that `复位` opens. The vendor's dispatcher matches `"ok"` at
+    /// `IL_1084`, jumps to the reset-complete block, and falls through it to clear the
+    /// flags that gate every subsequent command:
+    ///
+    /// ```text
+    /// clb7o45D8W = 0      "a command is in flight" cleared
+    /// LnT8tRhMfC = true
+    /// u7f77mEoFH = 0      设备正在复位  ("the machine is resetting") cleared
+    /// pZmnn3wIw8 = 0      贴头正在复位  ("the head is resetting") cleared
+    /// nCO7uwIuWM = 0
+    /// Fqv7z4HD5V = false
+    /// ```
+    ///
+    /// Until this word arrives the vendor's software refuses further commands with
+    /// `设备正在执行命令，请停止后再执行此操作` and `贴头正在复位，请稍后！`.
+    ///
+    /// ⚠ **`OK` in upper case is a different message** with its own dispatch target
+    /// (`IL_eacb0`), and it is *not* decoded. Matching case-insensitively here would merge
+    /// two distinct signals into one. It stays an [`Inbound::Word`].
+    ///
+    /// ⚠ And two host-side guards in the vendor can skip the clearing block entirely —
+    /// `OLtNK6Gbbf.Checked` and `tdEsqv6PlT != 0`. So even in their software, receiving
+    /// this word does not guarantee the flags were cleared. `OLtNK6Gbbf` is an
+    /// unidentified checkbox. See `docs/udp-protocol.md` §10.27.
+    ResetComplete,
     /// One of the other bare words the vendor's receiver matches exactly. Carried
     /// verbatim because 24 of the 36 have no decoded meaning yet, and a message whose
     /// meaning is unknown is still evidence that it arrived.
@@ -1717,6 +1744,12 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
                 return Some(Inbound::ZPosition { pulses });
             }
         }
+    }
+    // ⚠ Case-sensitive on purpose: `OK` is a different message with a different dispatch
+    // target in the vendor's receiver, and merging them would erase a distinction the
+    // original draws.
+    if text == "ok" {
+        return Some(Inbound::ResetComplete);
     }
     if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
         if let Some(idx) = NozzleIndex::new(n) {
@@ -1995,6 +2028,14 @@ mod tests {
         assert_eq!(lift, b"001A");
         assert_eq!(encode_head_valve(ValveIndex::new(1).unwrap(), true), b"001q");
         assert_ne!(lift, encode_head_valve(ValveIndex::new(1).unwrap(), true));
+    }
+
+    #[test]
+    fn lowercase_ok_is_reset_complete_and_uppercase_ok_is_not() {
+        assert_eq!(parse_inbound(b"ok"), Some(Inbound::ResetComplete));
+        // ⚠ `OK` dispatches somewhere else entirely in the vendor's receiver. Folding
+        // case here would merge two distinct signals into one.
+        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
     }
 
     #[test]

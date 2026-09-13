@@ -37,7 +37,8 @@ line silently reassigns everything below it. Read in `Form1::.ctor`, *not* `Form
 | 18 | col 5 = purge time | — | — | so the designer default of 20 is not this machine's value |
 | 19 | Z reset, 4 per group | — | `10,10,10,10` | uploaded as `51p`/`52p`/`53p` |
 
-Lines 15–17 and 20–21 are **not yet mapped**; lines 9–11 are mapped in shape only, below. They are recorded as unmapped rather
+Lines 20–21 are **not yet mapped**; lines 9–11 are mapped in shape only and lines 15–17 are
+identified below. They are recorded as unmapped rather
 than assumed empty: line order is the schema, so an unmapped line is not a harmless one.
 
 ## Line 2 — the pulse equivalents
@@ -118,6 +119,31 @@ each belongs to is not decided by the file, and is not guessed here.
 
 ⚠ Lines 9–11 also inherit the two-population warning of lines 12–14: entries 9–12 step by
 exactly 22.00 and share a `y` of 57.9 to one decimal. Nominal, not taught.
+
+## Lines 15–17 — the camera block, held twice
+
+These three lines are **the same 24 values as the first 24 of `xjsj.txt`'s camera block**,
+re-wrapped eight to a line. Checked value by value, not by eye:
+
+```text
+贴片机运行参数.txt  lines 15,16,17  ->  24 values
+xjsj.txt            lines 12,13     ->  31 values
+the first 24 are identical
+```
+
+`xjsj.txt` carries seven more that `贴片机运行参数.txt` does not:
+`20000, 20000, 20000, 500, 500, 500, 20`.
+
+⚠ **The same calibration lives in two files, and one of them is a truncation of the other.**
+Edit either and the other goes stale with nothing to notice it. Whichever file the vendor's
+software reads *last* wins, and which that is has not been traced. Anything this project
+writes must write both or neither — and `docs/MIGRATION-PLAN.md` should treat the pair as
+one value with two homes, not as two sources that happen to agree.
+
+That is also the reason to say what this block *is* only as far as it is known: it sits in
+the camera calibration file, it begins with a `True`, and the twenty-two numbers after the
+leading `1.5, 6.4` are small signed offsets in the ±30 range. Naming them per-nozzle camera
+offsets would fit and is not established, so it is not written down as though it were.
 
 ## Line 8 — two different quantities in one row
 

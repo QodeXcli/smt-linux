@@ -201,6 +201,18 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `121` or `120` depending on it. Only the board can answer the first two.
   - **The rail-width mapping**: `10<units>B` is the command; board size → width is not.
   - **The board-size / rail-adjust handler** `It1dyKDBuC`, unopened.
+  - **`rGmQGKm0Z`, the placement cycle itself**, unopened — the method that turns a job into
+    motion. `docs/udp-protocol.md` §10.25 opened the handler that *calls* it and stopped
+    there. This is the natural next one.
+  - **Machine-state gates.** `smt_app::gates` checks the plan and the data; the vendor also
+    refuses to start a run on eleven facts about the machine *now* (homed, not already
+    running, not paused, both links up, no limit alarm, not mid-reset). ⚠ Named in
+    `smt-app/src/gates.rs` and deliberately **not** filled: gate inputs nothing populates
+    would make the report claim checks it does not perform. The live machine-state source
+    comes first.
+  - **Reset is host state too.** `复位` clears the placement program's row pointer
+    (§10.24), so anything resetting this machine must discard its place in the running job.
+    A missing host-side action leaves no trace on the wire.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
   says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
   and fault detection for that axis need to reflect the lack of position feedback

@@ -2226,3 +2226,97 @@ identity rests on 255 uses as a row index and on the caption of the button that 
 not on which control the operator types into.
 
 ⚠ `dataGridViewbu` — 99 uses, the second most indexed grid — has not been identified at all.
+
+
+### 10.25 What the vendor requires before a placement run (2026-09-13)
+
+`e37IOrDLZA`, the handler of `button从当前行运行` ("run from the current row"), 469 lines of
+IL. §10.24 identified it as the method that writes the program pointer; this is what it does
+before writing it.
+
+#### Where the number comes from
+
+```text
+IL_05fa:  ldfld    TextBox Form1::'textBox当前行'
+IL_05ff:  get_Text()
+IL_0604:  call     int32 Int32::Parse(string)      <- Parse, not TryParse
+IL_0609:  stfld    int32 Form1::gsM7YEfnQb
+```
+
+The designer's Chinese name survived the obfuscator: `textBox当前行`, "current row".
+
+⚠ And there is **no `try` anywhere in the method before that line**, so an empty box or a
+non-numeric one raises an unhandled `FormatException`. That is the *opposite* of the pattern
+everywhere else in this binary, where `TryParse(…); pop` silently yields zero (§10.14). Here
+it fails loudly. Loud is better for this particular field — but it is the third distinct
+validation discipline found in one program, which is worth knowing before trusting any of
+its inputs.
+
+#### The precondition chain — the longest guard in the binary
+
+In order, before the pointer is set:
+
+| guard | message / meaning |
+|---|---|
+| `DQZ8LY73Gh == 1` | already running the automatic placement cycle |
+| `aVGwKD98Oa` | in the paused state |
+| | `请先复位机器！` — **reset the machine first** |
+| | `限位报警…` — limit alarm |
+| `XLq7g44Fyy` | lower board (`下主板`) network |
+| `x2k7KxgQeQ` | `请打开网络！` — upper board network |
+| `CpfEw46JMR` | `请先登录！` — log in first |
+| Z1…Z12 at origin? | if not: calls `rM4IMQyT54(null, null)`, shows a dialog, returns |
+| | `请先复位机器！` — **again** |
+| `u7f77mEoFH` | `设备正在复位` — the machine is resetting |
+| `pZmnn3wIw8` | `贴头正在复位` — the head is resetting |
+
+Then one datagram — `10190q`, the lower camera's LED — and three confirmation dialogs:
+
+```text
+有贴片待补，是否先补贴      there are parts left to place; do those first?
+是否清空补料区数据          clear the rework-area data?
+是否从当前行开始贴片        start placing from the current row?
+```
+
+Only after the third is the pointer written and `rGmQGKm0Z` — the actual placement cycle —
+called.
+
+#### ⚠ A UI handler that moves the machine as a side effect, again
+
+If any nozzle is not at its origin, this handler **calls `rM4IMQyT54(null, null)` itself** —
+which sends `102w` and homes the twelve Z axes — then shows a dialog and returns. An
+operator who pressed "run from the current row" and is reading an error message has, by that
+point, already started a homing move.
+
+This is the **second** instance of the pattern §10.11 documented in the purge handler, where
+a `CheckedChanged` event would have fired a real valve at startup had a boolean latch not
+suppressed it. Two different handlers, the same shape: the machine moves out of a control's
+event path rather than out of a commanded operation.
+
+`smt-app` has no equivalent path by construction — commands originate in the planner and pass
+`smt_contract::degraded::admits`, never in a control's change notification. That separation
+was a design decision before either of these was found; it now has two concrete vendor
+examples behind it rather than a principle.
+
+#### `请先复位机器！` is checked twice
+
+Once at the top, once after the Z-origin loop. The vendor's own software treats **reset as a
+hard precondition for any placement**, not as a convenience. That matches what the owner
+described from the floor: until homing completes, other commands are refused.
+
+#### What this says about our gates
+
+⚠ `smt_app::gates` checks readiness of the **plan and the data** — limits authoritative,
+cycle parameters consistent, profile blockers, plan ready, residuals acknowledged, transport
+configured. The vendor's chain checks the **machine's state right now** — homed, not already
+running, not paused, both links up, no limit alarm, not mid-reset.
+
+Those are complementary, and ours is missing the whole second half. The gap is named in
+`smt-app/src/gates.rs` rather than filled here: adding gate inputs that nothing populates
+would make the report claim checks it does not perform, which is the exact failure the gates
+exist to prevent.
+
+#### Not opened
+
+`rGmQGKm0Z`, the placement cycle itself. That is the method that turns a job into motion, and
+it is the natural next one.

@@ -226,6 +226,14 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `Inbound::ResetComplete` and shown on the console's own line. ⚠ `OK` in capitals is a
     different message and is deliberately not folded into it. What remains unopened is what
     makes the board emit `z1`…`z12`.
+  - ⚠ **Does the board report a completed reset at all?** As of §10.30c this is the **only
+    surviving hypothesis** for the machine's behaviour, and it has no rival: all three of the
+    vendor's reset paths converge on the same release, and the single state that hangs is the
+    board staying silent. It is a claim about the wire, testable by listening with nothing
+    sent — clear the console's signal log, command a reset, watch the **Reset complete** line
+    (it decodes `ok` and `p` alike). The same run yields the `101w` → completion latency,
+    which cannot be recovered from the binary at any effort because the vendor has no timeout
+    anywhere in that path.
   - ⚠ **Does this machine home by camera?** `OLtNK6Gbbf` turned out to be
     `checkBox使用图像为零点` — vision-assisted homing (§10.28) — and with it ticked the reset
     sends a **seventeenth datagram**, `101r` to the gantry, after the board's `ok`.

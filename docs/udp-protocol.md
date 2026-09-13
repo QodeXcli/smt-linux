@@ -3182,3 +3182,92 @@ And the open question that feeds straight into it: on the non-exception path the
 leaves without clearing `clb7o45D8W`, so **which inbound message clears it?** If none does,
 the normal path reaches the same deadlock as the failure path was wrongly accused of. That is
 answerable from the IL, and it is the next thing worth reading.
+
+
+### 10.30c The loop closes, and one hypothesis is left without a rival (2026-09-13)
+
+§10.30b ended on a question: on the non-exception path the `.try` leaves without clearing
+`clb7o45D8W`, so what clears it? Answered by attributing all 31 of its zeroings inside
+`TanlDPq44` to the case they sit in.
+
+```text
+<main body>      22    the placement cycle itself, not an inbound case
+p                 3
+x+ x- y+ y-       1 each    the limit alarms
+d                 1
+jt                1         feeder bounce protection
+```
+
+⚠ **`ok` is not in that list, and its absence is the finding rather than a gap.** `ok`
+dispatches to `IL_eb48d`, which sits immediately *before* `IL_eba48` — the `p` case — and
+falls through into it. So the clearing code is counted under `p` because that is where it
+lives, and both messages reach it.
+
+```text
+IL_eb48d   'ok'
+IL_eba48   'p'      <- ok falls through to here
+IL_ebd6a   'P'
+IL_ebf2d   'B'
+```
+
+`p` is the direct entry to a block `ok` arrives at the long way. The board may send either
+and the result is identical.
+
+#### So the vision-success path is not a dead end either
+
+```text
+try { "101r" -> :1000 ; leave }      flags stay set, deliberately
+   ... the board moves ...
+board -> "ok" or "p" on 6666
+   -> IL_eba48 -> clb7o45D8W = 0
+```
+
+§10.30b guessed that the flags were "meant to stay set until the board reports the motion
+finished". That guess is now confirmed, and by the ordinary mechanism rather than a special
+one: the vision path waits for exactly the message the direct path waits for.
+
+#### All three reset paths converge
+
+| path | how it clears |
+|---|---|
+| direct | `ok` / `p` → the shared block |
+| vision, succeeded | `ok` / `p` → the same block |
+| vision, failed | the `catch` → clears, then the dialog |
+
+**None of them has an independent way to hang.** The only state in which this machine stays
+"a command is in flight" is: no `ok`, no `p`, and no exception — the board silent.
+
+#### One hypothesis, no rival
+
+| | |
+|---|---|
+| the parameters are not resent | dead — the board persists them, the vendor sends none at startup |
+| the vision path strands the flags | dead — §10.30a, the `catch` restores state correctly |
+| **the board does not report completion** | **standing, and now uncontested** |
+
+⚠ "Uncontested" is not "proved". It is the last hypothesis *this analysis* generated, and the
+analysis has produced two confident wrong mechanisms in two days. What makes it different is
+that it is a claim about **the wire** — testable by listening, with nothing sent.
+
+#### The test, restated for the machine that exists
+
+The natural test is "press `复位` in the vendor software and watch 6666". ⚠ **That software is
+not installed**: the Windows host was wiped on 2026-09-12. The test does not need it.
+
+> In this project's console: press **Clear** on the signal log, command the reset, and watch
+> the **Reset complete** line. It decodes `ok` and `p` alike (`Inbound::ResetComplete`) and
+> shows which word arrived.
+
+- A word appears → the board reports completion, the protocol is sound, and the fault is in
+  `MachineLink` or above.
+- Nothing appears → the board does not report completion. Root cause found, and it is not in
+  any host software.
+
+Either way the same run yields the `101w` → completion **latency**, which §10.27 established
+cannot be recovered from the binary at any effort — there is no timeout anywhere in the
+vendor's reset path, so it waits forever and never had to know the number.
+
+⚠ And a detail the test should not trip on: 22 of the 31 clearings are in the placement
+cycle's main body, not in any inbound case. The flag is mostly managed by the cycle itself;
+the inbound messages are how it gets released when **no** cycle is running, which is exactly
+the situation after a reset.

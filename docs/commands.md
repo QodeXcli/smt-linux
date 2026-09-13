@@ -90,7 +90,11 @@ indistinguishable to it. `MachineLink::recv_from` reports which board a datagram
 | `A` `Z` `f` | **no-ops**, probably vestigial | IL |
 | `by` | asks the host to widen the rails — ⚠ inbound message, outbound motion | IL |
 | `bc` | sends `1033r`, `10186q`, `10187q`, `10185k` | IL |
-| `cf1` `k` `d` `D` `Ca` `Cb` `Cc` `bk` | dispatch targets known, purpose thin | IL |
+| `cf1` | `1号触发` — trigger 1 | IL |
+| `k` | raises `正在测试元件模板，请先抛料` | IL |
+| `d` / `D` | set in-flight / `"f2"` display fields | IL |
+| `Cb` `Cc` | write the PCB-present and board-stage pair | IL |
+| `Ca` `bk` `A` `Z` `f` | ⚠ **no effect** — `Ca`/`bk` set a field nothing reads, `A`/`Z`/`f` return immediately | IL |
 | `KK` | ⚠ **not in the dispatch table** — where it came from is unestablished | — |
 
 ---
@@ -133,6 +137,27 @@ and you drift out of step with the board by the difference.
 off, wait, on, and left on — backwards for a puff. Either this family is inverted relative to
 the pump, or `k` fires and `q` returns to rest. The IL cannot tell. So this project emits the
 vendor's pair verbatim and does not offer an on/off for a blow valve.
+
+## ⚠ The board's protocol is bigger than the vendor's software
+
+Five of the thirty-five inbound tokens do **nothing**: `Ca` and `bk` set a field with no
+readers, and `A`, `Z`, `f` return immediately. The boards send them — they would not have
+`case` labels otherwise — and the vendor discards them.
+
+So this whole page is a lower bound on what these controllers can say, not a specification.
+Every "undecoded" or "not in the table" conclusion here inherits that.
+
+## Two limit layers, and neither is inherited for free
+
+| layer | where | how it reaches you |
+|---|---|---|
+| **soft** | line 8 of the config, a host-side comparison | never sent to a board — reimplement it or you have none |
+| **hard** | the machine's own switches | the board sends `x+` / `x-` / `y+` / `y-`; handle them or you never hear |
+
+⚠ A replacement controller inherits neither. It must make the soft check itself, and it must
+handle those four tokens to learn about the hard one. And the hard limit reports *after* it
+trips — the response is `106r`, a soft stop over the same link that may be why nobody was
+listening. There is still a gap between the hard limit and the E-stop.
 
 ## Standing safety notes on everything above
 

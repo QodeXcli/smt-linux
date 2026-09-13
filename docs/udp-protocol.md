@@ -2948,3 +2948,75 @@ by two different triggers.
 `KK` was in the original 36-token list and is **not** in the dispatch table — it is never
 compared against `ldarg.1`. So it came into that list from somewhere else, and where is not
 established. It is carried as an undecoded word.
+
+
+### 10.32 The six ambiguous fields, and five tokens the software throws away (2026-09-13)
+
+§10.31 left six fields whose *effect* was visible and whose *meaning* was not. All six are
+closed, and none of them needs the vendor.
+
+#### Four named by the message they guard
+
+| field | the message it gates |
+|---|---|
+| `Piq8VH7uXG` | `限位报警，请先复位解除报警` — limit alarm; reset first to clear it |
+| `sqdvZILPGN` | the upper camera LED's cached state (`关闭上相机LED` ×22, `打开上相机LED` ×11) |
+| `Q2o7STT3sD` | `未检测到PCB板，请先进板` — no PCB detected; load a board first |
+| `BDm7rqJb4p` | `正在执行命令，请停止后再执行此操作` — a second in-flight flag, set by token `d` |
+
+⚠ `Piq8VH7uXG` is **the most-read guard in the whole program**: 54 read sites across 50
+methods, written only by `TanlDPq44`. It is what `x+` / `x-` / `y+` / `y-` set. So a limit hit
+on this machine does not merely stop the current move — it **latches**, and the vendor's own
+words say the machine must be reset to clear it.
+
+#### Two that had no message because they are not that kind of field
+
+**`xEr78OrSCG`** is read 29 times, only inside `TanlDPq44`, always as
+`ldfld ; ldc.i4.1 ; bne.un` — a plain `if (x == 1)`. And it is written immediately beside
+`Q2o7STT3sD` in every site examined:
+
+```text
+stfld Q2o7STT3sD
+ldc.i4.0
+stfld xEr78OrSCG
+```
+
+A pair: `Q2o7STT3sD` is *a board is present*, `xEr78OrSCG` is *how far through that board we
+are*. `HaRbhix5G` (the clamp cylinder) and `Sq9mP5JFf` (board out) both zero it — the stage
+resets when the board leaves or the clamp opens.
+
+**`E3v7xx6Uso`** is dead code. Three references in the entire binary: the declaration, one
+write of `1`, and **no reads**. Tokens `Ca` and `bk` both dispatch there, set it, and nobody
+ever looks.
+
+#### ⚠ Five of thirty-five inbound tokens have no effect at all
+
+`Ca` and `bk` set a field nothing reads. `A`, `Z` and `f` jump to `IL_117d` → `ret`.
+
+The boards send them — they would not have `case` labels otherwise — and the vendor's
+software discards them. **So the board's protocol is larger than the software that drives
+it.** For `MachineLink` that means these need no handler; it also means the vendor's binary
+is a *lower bound* on what these controllers can say, not a specification of it. Every
+"undecoded" conclusion in this document inherits that caveat.
+
+#### What this closes on the vendor list
+
+Of the six fields: four were named by their own message, one is a state pair with a field
+already understood, and one is dead. **None needs asking.** What is left for the vendor is
+the `k`/`q` polarity in the valve family — and even that yields to a passive capture, or to
+watching a nozzle while somebody presses `开真空`.
+
+#### ⚠ And a note on the limit layer, stated once more because it keeps drifting
+
+A latching alarm that demands a reset is characteristic of something serious, and it is
+tempting to read it as evidence that the board protects itself. It is not. `Piq8VH7uXG` is a
+**host-side field**; the latch, the refusal and the `106r` all live in the vendor's `Form1`.
+What the board does is emit four characters.
+
+`smt_contract::fault::FaultCode::UnexpectedLimitSwitch` was given `ManualReset` latching,
+`WholeMachine` isolation and an `ImmediateStop` response long before any of this was read,
+and the machine agrees on all three. ⚠ It diverges on the fourth deliberately: the vendor
+lets any operator clear the alarm with `复位`, and this project requires
+`ResetAuthority::Maintenance`. An axis that reached a hardware limit did so because a number,
+a fixture or a mechanism was wrong, and a button that makes the message go away is not a
+diagnosis.

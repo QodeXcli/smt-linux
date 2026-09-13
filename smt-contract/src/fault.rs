@@ -64,6 +64,30 @@ pub enum FaultCode {
 
     // --- 2xx: motion ------------------------------------------------------
     /// A limit switch was hit outside of an expected homing/jog operation.
+    ///
+    /// # Confirmed against the machine's own software (2026-09-13)
+    ///
+    /// This machine's boards **report** limit hits: `x+`, `x-`, `y+`, `y-` name which end of
+    /// which axis (`docs/udp-protocol.md` §10.31). The vendor's host answers by latching a
+    /// flag — `Piq8VH7uXG`, the most-read guard in its whole program, 54 read sites across
+    /// 50 methods — and refusing everything afterwards with
+    /// `限位报警，请先复位解除报警`: "limit alarm, reset the machine first to clear it".
+    ///
+    /// So the policy chosen here before any of that was known turns out to match the
+    /// machine on three of four counts: it latches, it needs a manual reset, and it isolates
+    /// the whole machine.
+    ///
+    /// ⚠ **The fourth diverges deliberately.** The vendor lets any operator clear this by
+    /// pressing `复位`; this table requires [`ResetAuthority::Maintenance`]. Ours is
+    /// stricter, and it stays stricter: an axis that reached a hardware limit did so because
+    /// something was wrong with a number, a fixture or a mechanism, and a button that makes
+    /// the message go away is not a diagnosis. The divergence is recorded rather than
+    /// reconciled.
+    ///
+    /// ⚠ **And this fault does not stand in for a hardware safety function.** The board
+    /// reports; the *host* stops, by sending `106r` over the same network that may be the
+    /// reason it is not listening. `SafetyResidual::NoControllerSideTravelLimit` is
+    /// unchanged — see `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
     UnexpectedLimitSwitch = 201,
     /// A commanded setpoint would leave the axis's soft workspace. Refused before
     /// transmission, so this is a rejected command, not a crash that happened.

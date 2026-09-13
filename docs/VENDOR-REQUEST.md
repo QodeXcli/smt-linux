@@ -53,10 +53,11 @@ meaning, and they are short enough to forward as they stand:
 >    physical valve?** Twenty-four outputs for twelve nozzles — which are vacuum, which are
 >    blow, and in what order?
 >    真空阀编号对应哪个吸嘴
-> 2. On port 1000, what are **`12<n>k` / `12<n>q`**, and what does `n` index? Only electric
->    feeders (`电动飞达`) send it, interleaved with `01<n>`, and its number is not the feeder
->    number.
->    电动飞达 12 指令
+> 2. For an **electric feeder** (`电动飞达`), the host sends `12<n>k` / `12<n>q` on port
+>    1000, where `n` is the number of parts in the current pick batch. Is that a number of
+>    **advance steps**, or a number of **parts to prepare**? And is the `01<feeder>` channel
+>    still required alongside it, or is `12` enough on its own?
+>    电动飞达 12 指令 是步数还是数量
 > 3. The **feeder advance** for **both** kinds — pneumatic and electric. Specifically: how
 >    many output channels does an electric feeder need, and in what order are they pulsed?
 >    气动飞达 / 电动飞达 送料指令

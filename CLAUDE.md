@@ -193,10 +193,12 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   - **The Z lift scale.** 100 pulses/mm, *read* from the configuration file and checked by
     nothing. It is the axis that moves toward the board. §10.19 found that the lift reports
     its position back, so this is passively measurable — that measurement has not been done.
-  - **What `12<n>k` / `12<n>q` on port 1000 is**, and what its index means. Only electric
-    feeders emit it, interleaved with `01<n>`, and its argument comes from the *component*
-    table rather than the feeder number (`docs/udp-protocol.md` §10.22). Following
-    `caissGFvWq` to its `dataGridView1` column would probably settle it without the vendor.
+  - **What the board does with `12<n>` on port 1000.** The *number* is settled — it is the
+    pick batch's part count, from column 7 (`分组`) of the placement grid, clamped to twelve
+    (`docs/udp-protocol.md` §10.23). What is not settled is whether the board reads it as
+    advance steps or as parts to prepare, whether the `01` channel is still needed beside
+    it, and what the vendor counter's **initial value** is — a batch of one part sends
+    `121` or `120` depending on it. Only the board can answer the first two.
   - **The rail-width mapping**: `10<units>B` is the command; board size → width is not.
   - **The board-size / rail-adjust handler** `It1dyKDBuC`, unopened.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report

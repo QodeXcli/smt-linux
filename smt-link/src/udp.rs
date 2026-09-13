@@ -621,6 +621,22 @@ pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
 /// than fifty of its methods check can never fire. Anything reproducing this sequence
 /// gets no completion signal from the original design and must decide for itself what
 /// "finished" means.
+///
+/// # ⚠ Reset is not only these datagrams — the caller owes one more thing
+///
+/// The vendor's handler also sets `gsM7YEfnQb = 0`: the **current-row pointer into the
+/// placement program** (`docs/udp-protocol.md` §10.24). Reset throws away the host's record
+/// of where in the job the machine was, and that is part of what the button *means* here.
+///
+/// This function returns datagrams and cannot clear a program position it does not own, so
+/// the obligation is the caller's: **anything that resets this machine must also discard
+/// its place in the running job.** A reimplementation that sends these sixteen frames and
+/// keeps its cursor has not reproduced the button — it resumes placing into a board it has
+/// just un-homed.
+///
+/// ⚠ This is stated here rather than left to be noticed because a missing host-side action
+/// leaves **no trace on the wire**. A packet capture of a correct reset and an incorrect one
+/// are byte for byte identical.
 #[must_use]
 pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
     let mut steps = vec![
@@ -1074,6 +1090,79 @@ impl FeederIndex {
     }
 }
 
+/// The largest value the vendor ever puts in a `12<n>` frame — and it is the head count.
+///
+/// The vendor caps its own counter with a literal `if (c > 12) c = 12`. Twelve nozzles, so
+/// no pick batch can exceed twelve parts in one trip to the board.
+pub const MAX_PICK_GROUP: u8 = 12;
+
+/// How many parts the current pick batch holds — the argument of the `12<n>` family.
+///
+/// ⚠ **This is a count, not an index**, and reading it as an index was the obvious mistake
+/// to make: everything else in this protocol numbered by a small integer addresses a thing.
+/// The vendor computes it by walking forward through the placement grid while column 7
+/// (`分组`, the pick-batch group) stays equal, then clamping to twelve:
+///
+/// ```text
+/// while (i + 1 < rows.Count) {
+///     if (rows[i].Cells[7] != rows[i + 1].Cells[7]) break;   // 分组 changed
+///     c++;
+///     i++;
+///     if (i >= 12 + gsM7YEfnQb) break;                       // a start offset
+/// }
+/// if (c > 12) c = 12;
+/// ```
+///
+/// That independently confirms what `smt_job::placement::PlaceColumns::group` already says
+/// from a photograph of the vendor's UI — rows sharing a group are picked together before
+/// the gantry travels. A UI screenshot and a decompiled loop are about as unrelated as two
+/// sources get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PickGroupCount(u8);
+
+impl PickGroupCount {
+    /// Build from a part count. `None` outside `1..=MAX_PICK_GROUP`.
+    ///
+    /// ⚠ **Zero is refused, and that is not merely defensive.** The counter's *initial
+    /// value* has not been read out of the IL. The loop body runs `N - 1` times for a batch
+    /// of `N` equal rows, so a counter starting at 1 sends `N` and one starting at 0 sends
+    /// `N - 1` — and a batch of one part is exactly the case that tells them apart, by
+    /// sending either `121` or `120`. Until that is read, a caller must decide which
+    /// convention it means and this type will not accept the degenerate value that would
+    /// hide the question.
+    #[must_use]
+    pub const fn new(parts: u8) -> Option<Self> {
+        if parts >= 1 && parts <= MAX_PICK_GROUP {
+            Some(Self(parts))
+        } else {
+            None
+        }
+    }
+
+    /// The part count.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Encode one frame of the electric feeder's second channel: `12` + count + `q`/`k`, to
+/// the **gantry** board.
+///
+/// ⚠ The number is [`PickGroupCount`] — how many parts the batch holds — **not** a feeder
+/// or nozzle number. See that type for the vendor's own loop.
+///
+/// ⚠ What the *board* does with it is not known. The vendor sends both channels
+/// interleaved, so the IL cannot say whether `12` is a step count, a parts-to-prepare
+/// count, or whether the `01` channel is still required alongside it. That is now the
+/// sharpest question on the vendor list, and it is a question about the board rather than
+/// about the software.
+#[must_use]
+pub fn encode_feeder_group_count(count: PickGroupCount, on: bool) -> Vec<u8> {
+    let letter = if on { 'q' } else { 'k' };
+    format!("12{}{letter}", count.get()).into_bytes()
+}
+
 /// Which kind of feeder a slot holds. The vendor's placement cycle branches on this, and
 /// — corrected 2026-09-13 — **the two kinds do not send the same datagrams**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1122,16 +1211,21 @@ pub enum FeederKind {
 /// 12<m>k       12<m>q
 /// ```
 ///
-/// Two outputs pulsed alternately — the shape a two-phase drive needs. But `m` is **not**
-/// the feeder number: it comes from `caissGFvWq`, computed from `dataGridView1` (the
-/// *component* table) rather than the feeder table, and **recomputed between the groups**.
-/// So it may or may not hold the same value throughout one advance, and this crate cannot
-/// tell which.
+/// `m` is **not** the feeder number. It is now known
+/// ([`PickGroupCount`]): the number of parts in the current pick batch, counted by walking
+/// column 7 (`分组`) of the placement grid and clamped to twelve. So the *value* is no
+/// longer a mystery, and `encode_feeder_group_count` emits single frames of it.
 ///
-/// Emitting the sequence with a single `m` would be guessing at a stepper's phase order.
-/// Refusing it by name costs an electric feeder that does not advance; guessing costs an
-/// electric feeder driven with the wrong phase pattern. Following `caissGFvWq` to its
-/// source column closes this without asking the vendor anything.
+/// ⚠ **Two things still are.** First, the counter's initial value, which decides whether a
+/// batch of one part sends `121` or `120`. Second, the shape of a single advance: the
+/// listing above spans three call sites in the vendor's cycle, and which of them constitute
+/// one advance has not been established — the `12` value is recomputed between them and can
+/// legitimately differ.
+///
+/// So this function still refuses `Electric`, for a narrower and nameable reason than
+/// before: not "the value is unknown" but "the sequence boundaries are". Refusing costs an
+/// electric feeder that does not advance; guessing costs one driven with an invented
+/// pattern.
 ///
 /// ⚠ The repeat behaviour behind the grid's `fd连打` column (checked against `True`, which
 /// diverts into `qO5xgmqilr`) is **not** opened. This is one stroke.
@@ -1829,6 +1923,20 @@ mod tests {
         assert_eq!(lift, b"001A");
         assert_eq!(encode_head_valve(ValveIndex::new(1).unwrap(), true), b"001q");
         assert_ne!(lift, encode_head_valve(ValveIndex::new(1).unwrap(), true));
+    }
+
+    #[test]
+    fn the_twelve_family_carries_a_count_and_refuses_zero() {
+        let c = PickGroupCount::new(3).unwrap();
+        assert_eq!(encode_feeder_group_count(c, false), b"123k");
+        assert_eq!(encode_feeder_group_count(c, true), b"123q");
+        // Twelve nozzles is the cap the vendor applies to its own counter.
+        assert_eq!(encode_feeder_group_count(PickGroupCount::new(12).unwrap(), true), b"1212q");
+        assert!(PickGroupCount::new(13).is_none());
+        // ⚠ Zero is refused because the vendor counter's INITIAL value has not been read.
+        // A batch of one part sends 121 or 120 depending on it, and accepting zero here
+        // would let that unanswered question pass silently onto the wire.
+        assert!(PickGroupCount::new(0).is_none());
     }
 
     #[test]

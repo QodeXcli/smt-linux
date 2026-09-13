@@ -1665,10 +1665,18 @@ of that is decoded and which is inferred.
 
 #### Nothing is missing from §10.18's sixteen datagrams
 
-The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, are one
-assignment: `tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a
-datagram — the gate that the vendor's whole telemetry parse and echo sit behind. So the
-sequence is sixteen datagrams and no more, and the order is as recorded.
+The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, include
+`tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a datagram — the gate
+that the vendor's whole telemetry parse and echo sit behind. So the sequence is sixteen
+datagrams and no more, and the order is as recorded.
+
+⚠ **This paragraph said "are one assignment". That was wrong** — see §10.24, which found a
+second one in the same handler: `c95pJlefH` also zeroes `gsM7YEfnQb`, the placement
+program's current-row pointer. The datagram count is unaffected and the sixteen stand; what
+was wrong is the claim of completeness about the host-side state, and the assignment that
+was missed turns out to matter more than the one that was found. The heading above is left
+as written, because "nothing is missing from the sixteen datagrams" is still true and the
+error was in the sentence, not the finding.
 
 That it is set immediately before `101w` is itself evidence for the homing reading: the
 vendor turns the position display **on** in the instruction before the command, which is
@@ -2032,3 +2040,189 @@ explicitly how many channels an electric feeder needs.
 ⚠ `caissGFvWq` has not been followed to its `dataGridView1` column. Doing so would probably
 settle what `12` means without asking the vendor at all — the same way §10.10's lead closed
 the three scale factors.
+
+
+### 10.23 `caissGFvWq` is a counter, not an index (2026-09-13)
+
+§10.22 left one lead: follow `caissGFvWq` to its `dataGridView1` column. Followed, and it
+turns out not to be a column at all.
+
+#### The placement grid's columns, in full
+
+```text
+0  行数     row number
+1  元件名   part name
+2  X轴
+3  Y轴
+4  角度     angle
+5  飞达号   feeder number
+6  吸嘴号   nozzle number
+7  分组     group          <- the column that gets counted
+8  补偿     compensation
+9  运行     run
+```
+
+⚠ This **independently confirms** `smt_job::placement::PlaceColumns`, whose 吸嘴号 / 分组 /
+角度补偿 reading came from a photograph of the vendor's UI (`docs/VENDOR-APP-FEATURES.md`
+§2.2). A screenshot and a decompiled grid definition are about as unrelated as two sources
+get, and they agree column for column.
+
+#### What is actually computed
+
+```text
+while (i + 1 < rows.Count) {
+    if (rows[i].Cells[7] != rows[i + 1].Cells[7]) break;   // 分组 changed
+    caissGFvWq++;
+    i++;
+    if (i >= 12 + gsM7YEfnQb) break;                       // a start offset
+}
+if (caissGFvWq > 12) caissGFvWq = 12;
+
+send "12" + caissGFvWq + "k"
+```
+
+**The run length of consecutive rows sharing a group, clamped to twelve.** Twelve is the
+head count, so no pick batch exceeds one trip's worth of nozzles.
+
+So the two feeder kinds differ like this:
+
+```text
+pneumatic:  01<feeder>k/q                one solenoid, pulsed per part
+electric:   01<feeder>k/q                the same
+          + 12<group size>k/q            a second channel: "how many in this batch"
+```
+
+An electric feeder is told *how many parts are wanted* instead of being pulsed once per
+part. The `01` channel still goes out — plausibly the trigger, with `12` the quantity.
+
+#### ⚠ The off-by-one this exposes, and why the code refuses to hide it
+
+The counter's **initial value is not in the listing above.** The loop body runs `N − 1`
+times for a batch of `N` equal rows, so:
+
+| initial value | a batch of one part sends |
+|---|---|
+| 1 | `121` |
+| 0 | `120` |
+
+A batch of one is the commonest batch there is, and it is exactly the case that tells the
+two apart. `PickGroupCount::new` refuses `0` — not as generic input hygiene, but so that
+the unresolved convention cannot pass silently onto the wire while looking like a valid
+frame.
+
+#### ⚠ What is interpretation, again
+
+"The `01` channel is the trigger and `12` is the quantity" **fits** and is not established.
+Nor is the shape of a single advance: §10.22's listing spans three of the four electric call
+sites, and which of them constitute one advance has not been read. The `12` value is
+recomputed between them and can legitimately differ.
+
+`feeder_advance_sequence` therefore still refuses `FeederKind::Electric` — but for a
+narrower and nameable reason than in §10.22. Not "the value is unknown": the value is known
+and `encode_feeder_group_count` emits it. **The sequence boundaries are unknown.**
+
+#### `gsM7YEfnQb`
+
+The loop's second exit is `i >= 12 + gsM7YEfnQb` — a start offset into the grid. Not
+followed. Its role is where the scan begins, not what the command means, so it does not
+gate anything here.
+
+#### For the vendor list
+
+The §10.22 question is answered and a sharper one replaces it:
+
+> For an electric feeder, is `12<n>` a number of **advance steps** or a number of **parts to
+> prepare**? And is the `01` channel still required alongside it, or is `12` sufficient on
+> its own?
+
+The IL can show that both are sent and interleaved. It cannot show which the **board**
+actually needs — that is a question about the controller, and no amount of reading the host
+will answer it.
+
+#### One consequence for this project's own planner
+
+`分组` means the placement program **arrives already batched** into groups of at most
+twelve. If `smt-app` reproduces the pick-place cycle, that batching is an **input read from
+column 7**, not something to compute. `smt_job::fetch` currently emits one pick-place per
+step and says so in its own documentation; this is the column that closes that gap, and the
+vendor's clamp is the reason the batch size limit is twelve rather than a tuning choice.
+
+
+### 10.24 `gsM7YEfnQb` is the program's current-row pointer — and `复位` clears it (2026-09-13)
+
+§10.23 left `gsM7YEfnQb` as "a start offset, not followed". Followed.
+
+#### What it is
+
+```text
+.field private int32 gsM7YEfnQb        539 references
+```
+
+After each load:
+
+| use | count |
+|---|---|
+| `Rows.get_Item(int32)` — as a row index | 255 |
+| `get_Cells` | 247 |
+| `sub` / `add` — stepping back and forth | 68 / 38 |
+
+and on which grid:
+
+| grid | count |
+|---|---|
+| `dataGridView1` — the placement program | 175 |
+| `dataGridViewbu` | 99 |
+| `dataGridViewfd` — the feeder table | 15 |
+
+The naming is settled by its writers rather than by its uses. Two methods give it an
+arbitrary value through `Int32.Parse`, and one of them is `e37IOrDLZA`, the handler of
+**`button从当前行运行`** — "run from the current row". The other is `kN7fRC9YYd`, behind
+`启动接驳台` — "start the transfer table".
+
+So: **the current-row pointer into the placement program.**
+
+That closes §10.23's loop bound. `if (i >= 12 + gsM7YEfnQb) break` starts the scan at the
+current row and counts at most twelve rows forward — "how many consecutive parts from here
+share this `分组`, up to twelve". The two bounds say the same thing two ways: `caissGFvWq >
+12` absolutely, `i >= 12 + gsM7YEfnQb` relative to the start. Redundant, and both present.
+
+#### ⚠ The finding that changes a contract: reset discards program position
+
+Eleven methods zero it, and they are exactly the restart points:
+
+```text
+c95pJlefH    复位        reset
+rM4IMQyT54   Z轴回零     Z axes to zero
+uL8oGpxYBt   校正原点    origin calibration
+jSMgVMDqrk, mWVokBs9QR, Tj4d1BIEHR, EwVYZiR5ZC,
+TrMYKINGeP, NX0Yh2USrc, cVKDU2GxPN
+TanlDPq44    27 sites
+```
+
+**`复位` is not only sixteen datagrams.** It also throws away the host's record of where in
+the program the machine was. That is part of what reset *means* on this machine, and a
+reimplementation that sends the sixteen datagrams and keeps its program position has not
+reproduced the button — it has built a machine that resumes placing into a board it has just
+un-homed.
+
+⚠ `smt_link::udp::vendor_reset_sequence` returns datagrams and **cannot** clear a program
+pointer it does not own. The obligation is named in its documentation and belongs to the
+caller. It is recorded here because a missing host-side action leaves no trace on the wire:
+nothing in a packet capture of a correct reset and an incorrect one would differ.
+
+#### And a second one: the machine can start mid-program
+
+`启动接驳台` ("start the transfer table") *sets* the pointer rather than zeroing it. So the
+vendor's design assumes a board can arrive from an upstream machine with part of it already
+placed, and the run begins at a given row. That is the inline case
+`smt_contract::conveyor.rs` models as the SMEMA-style handshake, and it says the pointer is
+an **input** to a run, not only an internal cursor.
+
+#### What is not established
+
+⚠ Which `TextBox` feeds the number to `e37IOrDLZA` was not extracted — the `Int32.Parse`
+there arrives through an indirection. It does not gate anything above: the pointer's
+identity rests on 255 uses as a row index and on the caption of the button that writes it,
+not on which control the operator types into.
+
+⚠ `dataGridViewbu` — 99 uses, the second most indexed grid — has not been identified at all.

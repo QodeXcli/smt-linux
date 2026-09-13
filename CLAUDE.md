@@ -236,6 +236,10 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `xjsj.txt` line 11 (a bare `True` in the camera calibration file, two lines below an
     exposure value of 200 that matches the vendor's default) is the **candidate to check**,
     not the answer.
+
+    ⚠ §10.28's *other* claim — that a failed vision search strands the vendor's flags — was
+    read backwards and is corrected in §10.30a: that block is a `catch`, and it is the path
+    that **clears** them. The missing `101r` is unaffected and is still the lead.
   - **Three unnamed gantry outputs**: `10185q`, `10186k`, `10187q`, sent at the start of
     every placement cycle, in no band and in no valve family.
   - ⚠ **The pump's state contradicts itself between two vendor buttons.** `复位` sends

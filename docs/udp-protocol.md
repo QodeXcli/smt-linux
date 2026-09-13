@@ -2534,7 +2534,14 @@ The signal is surfaced first; what to gate on it is decided after the test above
 whether it arrives at all.
 
 
-### 10.28 `OLtNK6Gbbf` is vision homing — and its failure path leaves the machine stuck (2026-09-13)
+### 10.28 `OLtNK6Gbbf` is vision homing (2026-09-13)
+
+> ⚠ **This section's reading of the control flow was backwards and is corrected in §10.30a.**
+> The identification of `OLtNK6Gbbf` as `checkBox使用图像为零点`, and the finding that the
+> vision path sends `101r` after `ok` — the lead that actually matters — both stand. What was
+> wrong is the claim that the *failure* path strands the flags: the failure path is a `catch`,
+> and it is the one that **clears** them. The IL block below is left as it was written so the
+> error is legible; read §10.30a before acting on it.
 
 §10.27 left it as "an unidentified checkbox that, if ticked, sends the handler elsewhere".
 It is `checkBox使用图像为零点` — **"use the image as the zero point"** — a vision-based
@@ -2564,15 +2571,19 @@ IL_ebd5f   MessageBox::Show
 IL_ebd65   leave IL_ec382                    exits, clearing nothing
 ```
 
-`IL_ebc4b` sits **before** the clear, so the clear is on the success branch only. Between
-the MessageBox and the `leave` there is no instruction at all. So with the box ticked and
-the vision search failing: `101r` has gone out, the machine has moved, and `clb7o45D8W`
-stays 1 forever — every later button answering
-`设备正在执行命令，请停止后再执行此操作`.
+⚠ **Everything in this paragraph was wrong — see §10.30a.** It read `IL_ebc4b` as a
+"succeeded?" branch sitting before the clear, and concluded that a failed vision search
+strands the flags forever. `IL_ebc4b` is the head of a `catch`, its condition is
+`tdEsqv6PlT`, and the clearing is *inside* that catch. The failure path is the one that
+cleans up.
 
 #### ⚠ Whose software — for the third time, and the answer is "not ours"
 
-That failure mode is real and it is **in the vendor's `Form1`**. The Windows host was wiped
+⚠ The "failure mode" this subsection argues about **does not exist**; see §10.30a. The
+argument about *whose software* is still worth keeping, because it applies to the corrected
+reading exactly as it applied to the wrong one.
+
+That failure mode was believed to be **in the vendor's `Form1`**. The Windows host was wiped
 on 2026-09-12 and the owner has been driving the machine from this project's console since.
 So the stuck-flag path **cannot** be producing the symptom being investigated today. Three
 findings in a row have offered a satisfying match to "afterwards the commands do not work",
@@ -3020,3 +3031,100 @@ lets any operator clear the alarm with `复位`, and this project requires
 `ResetAuthority::Maintenance`. An axis that reached a hardware limit did so because a number,
 a fixture or a mechanism was wrong, and a button that makes the message go away is not a
 diagnosis.
+
+
+### 10.30a Correction — the vision path's control flow was read backwards (2026-09-13)
+
+§10.28 described the vision-homing path and got its structure inverted. The correction is
+filed here rather than by editing that section into shape, because the *shape of the mistake*
+is worth more than a clean page.
+
+#### What it actually is
+
+```text
+IL_ebbe4…  zero the Y offsets (jFE759914t, c6rsEibiiP, p0WsH8s5D3, kJ08B4CGaQ)
+
+.try {
+    IL_ebc18   l7QsS8Rxry = …
+    IL_ebc35   "101r"
+    IL_ebc3a   ->  T1hrhOJVB  (:1000)
+    IL_ebc3f   leave IL_ec382          success: leaves, clearing nothing
+}
+catch (Object) {
+    IL_ebc46   if (tdEsqv6PlT != 0) goto IL_ebd49
+    IL_ebc52   clb7o45D8W = 0
+               LnT8tRhMfC = true
+               u7f77mEoFH  = 0
+               pZmnn3wIw8  = 0
+               … and dozens more fields zeroed
+    IL_ebd49   "视觉寻零复位失败，请检查曝光值或者重新建立原点模型"
+    IL_ebd5f   MessageBox
+    IL_ebd65   leave IL_ec382
+}
+```
+
+`IL_ec382` is a bare `ret` — the last instruction of `TanlDPq44`, jumped to from 220 places.
+
+#### The mistake, named
+
+§10.28 read `IL_ebc4b` as a `brtrue` on "did the vision search succeed?", concluded the clear
+sat on the success branch, and therefore that a **failed** search strands the flags forever.
+
+Every step of that is wrong:
+
+- `IL_ebc4b` is the head of a **`catch`**, not a branch in straight-line code.
+- Its condition is `tdEsqv6PlT`, not the vision result.
+- `IL_ebd5a` is not a branch target — it is the handler body, reached by falling *through*
+  the clearing code.
+
+So the catch is **sane error handling**: on an exception it returns the machine to idle and
+tells the operator. The opposite of the defect that was written down.
+
+⚠ The lesson is about method, not about this handler. Exception flow does not read like
+branch flow, and `brtrue` near a `leave` is exactly where that difference hides. §10.28 was
+written from a jump table without establishing the `.try` boundaries first, and produced a
+confident, specific, plausible account of a bug that is not there. **It was also the most
+satisfying answer on offer at the time** — which is the part worth remembering.
+
+#### What survives, and it is the half that mattered
+
+- `OLtNK6Gbbf` is `checkBox使用图像为零点`, vision-assisted homing, and its state persists.
+- ⚠ **The vision path sends `101r` to `:1000` after the board's `ok`.** That is a datagram
+  our `vendor_reset_sequence` does not send, and it remains the leading explanation for the
+  owner's 2026-09-12 report that the gantry "used to stop at the beginning" and no longer
+  does.
+
+Nothing about the correction touches that, because it never depended on which branch cleared
+what.
+
+#### The new question the correction opens
+
+On the **success** path, `leave` goes straight to `ret` and nothing is cleared. So what
+clears the flags when the vision search works? Three candidates:
+
+1. `ok` arrives again and the checkbox routes differently the second time.
+2. Another message (`p`, `z1`…`z12`) does it.
+3. The flags are **deliberately** left set until the `101r` motion finishes.
+
+⚠ The third fits the rest of the design and is not established. `101r` starts a movement, so
+"a command is in flight" staying set until the board reports completion is exactly what that
+flag is for.
+
+#### What it does to the live hypotheses
+
+Three become two, and both have one root:
+
+| was | now |
+|---|---|
+| the parameters are not resent | **dead** — the board persists them |
+| `ok` never arrives | stands |
+| the vision path strands the flags | reshaped: *if* vision succeeds, the flags stay set until a completion message that may never come |
+
+Both survivors say the same thing: **the board does not report completion.** One passive
+listener on 6666 tests both at once, sends nothing, and also yields the `101w` → `ok`
+latency that §10.27 established cannot be recovered from the binary at any effort.
+
+⚠ And the standing caveat from §10.28 applies to all of it unchanged: these flags live in the
+vendor's `Form1`, the Windows host was wiped on 2026-09-12, and that software is not running
+on this machine. What transfers is the missing `101r` and the question of whether the board
+speaks at all — both facts about the wire.

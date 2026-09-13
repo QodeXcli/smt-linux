@@ -669,6 +669,12 @@ pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
 /// checkbox from. Until then, adding `101r` would be guessing that this machine homes by
 /// camera, and omitting it is guessing that it does not — so the omission is the one that
 /// is **documented** rather than silent.
+///
+/// ⚠ On the vendor's *success* path nothing clears its in-flight flags: the `101r` send sits
+/// in a `.try` whose `leave` goes straight to `ret`, and only the `catch` clears
+/// (`docs/udp-protocol.md` §10.30a). The likeliest reading is that the flags are meant to
+/// stay set until the board reports the `101r` motion finished — which makes the completion
+/// message, not the vision search, the thing a reimplementation has to get right.
 #[must_use]
 pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
     let mut steps = vec![

@@ -53,8 +53,15 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   two separate subnets, each with its own UDP command port:
   | board | address:port | owns |
   |---|---|---|
-  | gantry | `192.168.1.116:1000` | X, Y (and probably the conveyor rails — owner's reading, unconfirmed) |
-  | head | `192.168.2.116:2000` | Z, R, the vacuum / purge valves, the feeders |
+  | gantry | `192.168.1.116:1000` | X, Y, **the feeders**, the conveyor and its clamp, the vacuum pump |
+  | head | `192.168.2.116:2000` | the twelve Z lifts, the twelve rotations, the 24 valve outputs, the purge |
+
+  ⚠ **Corrected 2026-09-13.** This table used to put the feeders on the head board and the
+  conveyor rails on the gantry as "the owner's reading, unconfirmed". The feeder half was
+  wrong: every feeder-advance datagram goes to `:1000` (`docs/udp-protocol.md` §10.21), as
+  do `102D` / `101D` board-in / board-out and the clamp cylinder. The conveyor half of that
+  reading is now confirmed rather than assumed. The rail-*width* command `10<units>B` is on
+  `:1000` too, though its board-size→width mapping is still open.
 
   The earlier reading — one board answering on two ports — was wrong, and
   `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
@@ -168,24 +175,30 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
 - ~~Which board does the new firmware replace?~~ **Decided 2026-09-12: neither.** See the
   hardware section — both boards keep their factory firmware.
-- **The head board's datagram grammar is the one blocker for half the machine.** Z, R,
-  the valves and the feeders cannot be commanded; `smt_link::udp::MachineLink::jog`
-  refuses them by name rather than guessing. What is already known statically
-  (`docs/udp-protocol.md` §10) is more than it sounds: the **shape** is confirmed —
-  `<code><signed int><letter(s)>`, the same `"00"` family as X/Y — and `00<v>z` for Z is
-  *structurally* confirmed, not inferred. What is missing is only the **letters and
-  codes** (Z, R, vacuum, blow, home), which are ConfuserEx-encrypted literals.
+- ~~The head board's datagram grammar is the one blocker for half the machine.~~
+  **Closed 2026-09-12/13.** The vendor assembly survived, its ConfuserEx string table was
+  decrypted, and the grammar was read out of the IL — the twelve lifts (`00<steps><A…N>`),
+  the twelve rotations (`00<steps><a…n>`), the 24 valve outputs (`00<n>q` / `00<n>k`), the
+  purge (`1022r` / `1032r` + `10<t>Q`), the feeders (`01<n>k` / `01<n>q`, on the **gantry**
+  link) and the conveyor (`102D` / `101D`, clamp `10182k` / `10182q`). See
+  `docs/udp-protocol.md` §10.4–§10.21.
 
-  Three ways to close it, in order of preference:
-  1. **Run the decryptor.** §10.2 says it "cannot be run here (no .NET runtime)" — that
-     was about this analysis environment, not about feasibility. The machine's host now
-     runs Ubuntu with `mono-complete`, so the routine can simply be executed against each
-     string id. ⚠ Needs a surviving copy of the vendor assembly; the Windows host was
-     wiped on 2026-09-12, so this depends on a backup, an installer, or the vendor.
-  2. **A port-2000 capture**, filtered on `host 192.168.2.116` — needs something that
-     still drives the head board, which the wipe removed.
-  3. **Careful probing on the real board**, one letter at a time, nozzle parked, nothing
-     underneath, hand on the E-stop — the same way the X grammar was confirmed.
+  ⚠ What replaced it is a different kind of gap, and it is worth naming precisely so nobody
+  reads "the grammar is known" as "the machine is understood". Every remaining item is a
+  question of **meaning**, not of syntax:
+
+  - **Which valve is which.** Twenty-four outputs, twelve nozzles. "Vacuum and blow, one
+    pair per nozzle" fits and is not established. `ValveIndex` numbers them and refuses to
+    name them.
+  - **The Z lift scale.** 100 pulses/mm, *read* from the configuration file and checked by
+    nothing. It is the axis that moves toward the board. §10.19 found that the lift reports
+    its position back, so this is passively measurable — that measurement has not been done.
+  - **What `12<n>k` / `12<n>q` on port 1000 is**, and what its index means. Only electric
+    feeders emit it, interleaved with `01<n>`, and its argument comes from the *component*
+    table rather than the feeder number (`docs/udp-protocol.md` §10.22). Following
+    `caissGFvWq` to its `dataGridView1` column would probably settle it without the vendor.
+  - **The rail-width mapping**: `10<units>B` is the command; board size → width is not.
+  - **The board-size / rail-adjust handler** `It1dyKDBuC`, unopened.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
   says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
   and fault detection for that axis need to reflect the lack of position feedback

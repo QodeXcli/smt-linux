@@ -42,6 +42,32 @@ table extracted, so we now hold a **candidate** vocabulary — whole datagrams s
 the literals cannot say is which letter is which axis and which datagram goes to which port.
 So the request stands, and a single annotated example per command is enough to close it.
 
+## Priority 1b — what is left of the protocol after 2026-09-13
+
+Priority 1 above is largely **closed**: the vendor assembly survived, its encrypted string
+table was decrypted, and the command grammar for both boards was read out of the IL
+(`docs/udp-protocol.md` §10.4–§10.22). What remains is not syntax. Four questions of
+meaning, and they are short enough to forward as they stand:
+
+> 1. The head board's valve outputs `001`…`0024` (port 2000): **which number is which
+>    physical valve?** Twenty-four outputs for twelve nozzles — which are vacuum, which are
+>    blow, and in what order?
+>    真空阀编号对应哪个吸嘴
+> 2. On port 1000, what are **`12<n>k` / `12<n>q`**, and what does `n` index? Only electric
+>    feeders (`电动飞达`) send it, interleaved with `01<n>`, and its number is not the feeder
+>    number.
+>    电动飞达 12 指令
+> 3. The **feeder advance** for **both** kinds — pneumatic and electric. Specifically: how
+>    many output channels does an electric feeder need, and in what order are they pulsed?
+>    气动飞达 / 电动飞达 送料指令
+> 4. Do either of the boards keep their parameters in **NVRAM** across a power cycle?
+>    参数掉电保存
+
+Why it matters: item 1 decides whether a nozzle can pick at all without probing valves one
+by one on a live machine. Items 2 and 3 decide whether the electric feeders can be driven —
+this software refuses to advance one today rather than guess its phase pattern. Item 4
+decides whether the parameter upload is needed at every start or only after a change.
+
 ## Priority 2 — the axis parameters
 
 > Per axis (X, Y, Z, R), the machine's own commissioning values:

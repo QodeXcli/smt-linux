@@ -992,6 +992,200 @@ pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// How many valve outputs the head board's `00<n>q` / `00<n>k` family addresses.
+///
+/// Twenty-four, for twelve nozzles. The vendor's two `开真空` ("open vacuum") buttons each
+/// send all twenty-four. ⚠ Twenty-four outputs and twelve nozzles invites "vacuum and blow,
+/// one pair per nozzle" — which would fit, and fitting is not knowing. **The valve→nozzle
+/// map is not established** (`docs/udp-protocol.md` §10.21), so this crate numbers the
+/// outputs and refuses to name them.
+pub const HEAD_VALVE_COUNT: u8 = 24;
+
+/// One of the head board's twenty-four valve outputs, 1-based as the vendor numbers them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ValveIndex(u8);
+
+impl ValveIndex {
+    /// Build from a 1-based output number. `None` outside `1..=HEAD_VALVE_COUNT`.
+    #[must_use]
+    pub const fn new(one_based: u8) -> Option<Self> {
+        if one_based >= 1 && one_based <= HEAD_VALVE_COUNT {
+            Some(Self(one_based))
+        } else {
+            None
+        }
+    }
+
+    /// The 1-based output number.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Encode one head-board valve output: `00` + index + `q` (on) or `k` (off), to `:2000`.
+///
+/// Confirmed from the vendor's UI, not inferred: two buttons captioned `开真空` ("open
+/// vacuum") — `button开真空` and `button6` — each send all twenty-four frames of this
+/// family.
+///
+/// ⚠ **The same code and port carry a completely different command under a different
+/// letter.** `00<steps>A` on `:2000` is nozzle 1's *lift*; `001q` is valve 1 on. The middle
+/// field is a step count in one and an output number in the other, and only the trailing
+/// letter says which. This is the (port, code, letter) rule at its sharpest — an encoder
+/// that keyed on `00` alone would send a valve number to a motor.
+///
+/// ⚠ Which physical valve each number is has **not** been established. Turning on an
+/// unmapped pneumatic output is not the same risk as a motor move, but it is not nothing:
+/// the E-stop that would end it cuts the motor power path, is single-channel, has no
+/// external device monitoring, no guard interlock, and needs a person's hand.
+#[must_use]
+pub fn encode_head_valve(valve: ValveIndex, on: bool) -> Vec<u8> {
+    let letter = if on { 'q' } else { 'k' };
+    format!("00{}{letter}", valve.get()).into_bytes()
+}
+
+/// How many feeder slots `fdsj.txt` holds on this machine.
+///
+/// ⚠ A count from the machine's own feeder file, **not** a range the board was observed to
+/// accept. [`FeederIndex`] uses it as the bound because sending a feeder number the table
+/// does not have is a command about a feeder nobody has taught.
+pub const FEEDER_COUNT: u8 = 66;
+
+/// One feeder slot, 1-based as `fdsj.txt` and the vendor's grid number them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FeederIndex(u8);
+
+impl FeederIndex {
+    /// Build from a 1-based feeder number. `None` outside `1..=FEEDER_COUNT`.
+    #[must_use]
+    pub const fn new(one_based: u8) -> Option<Self> {
+        if one_based >= 1 && one_based <= FEEDER_COUNT {
+            Some(Self(one_based))
+        } else {
+            None
+        }
+    }
+
+    /// The 1-based feeder number.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Which kind of feeder a slot holds. The vendor's placement cycle branches on this, and
+/// — corrected 2026-09-13 — **the two kinds do not send the same datagrams**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeederKind {
+    /// `气动飞达` — pneumatic. One solenoid, pulsed. Three sites in the vendor's cycle,
+    /// all of them `01<n>k` / `01<n>q` and nothing else.
+    Pneumatic,
+    /// `电动飞达` — electric. Four sites, three of which **also** emit a second, separate
+    /// `12<m>k` / `12<m>q` family interleaved with the first.
+    ///
+    /// ⚠ [`feeder_advance_sequence`] refuses this kind. See its documentation for why.
+    Electric,
+}
+
+/// One pneumatic feeder advance, as the vendor's placement cycle performs it — to the
+/// **gantry** board.
+///
+/// ```text
+/// "01" + <feeder> + "k"      off
+/// Sleep(间隔时间)             the feeder row's own interval column
+/// "01" + <feeder> + "q"      on
+/// Sleep(间隔时间)
+/// "01" + <feeder> + "k"      off
+/// ```
+///
+/// A solenoid pulsed off → on → off.
+///
+/// ⚠ **Feeders are on `:1000`, the lower board.** `CLAUDE.md` said until 2026-09-13 that
+/// the head board owns them. It does not; the IL puts every one of these datagrams on the
+/// gantry link (`docs/udp-protocol.md` §10.21).
+///
+/// `interval` is the feeder row's own `间隔时间` column — the vendor reads it per feeder
+/// from `dataGridViewfd`, not from the configuration file, so there is no default here to
+/// supply and none is invented.
+///
+/// # Why [`FeederKind::Electric`] returns `None`
+///
+/// ⚠ This function's first version took no kind at all, on the reading that both kinds
+/// sent identical datagrams. **That was wrong** (`docs/udp-protocol.md` §10.22). The
+/// electric branch interleaves a second family:
+///
+/// ```text
+/// 01<feeder>k  01<feeder>q  01<feeder>k  01<feeder>q
+/// 12<m>k       12<m>q       12<m>k       12<m>q
+/// 01<feeder>k  01<feeder>q
+/// 12<m>k       12<m>q
+/// ```
+///
+/// Two outputs pulsed alternately — the shape a two-phase drive needs. But `m` is **not**
+/// the feeder number: it comes from `caissGFvWq`, computed from `dataGridView1` (the
+/// *component* table) rather than the feeder table, and **recomputed between the groups**.
+/// So it may or may not hold the same value throughout one advance, and this crate cannot
+/// tell which.
+///
+/// Emitting the sequence with a single `m` would be guessing at a stepper's phase order.
+/// Refusing it by name costs an electric feeder that does not advance; guessing costs an
+/// electric feeder driven with the wrong phase pattern. Following `caissGFvWq` to its
+/// source column closes this without asking the vendor anything.
+///
+/// ⚠ The repeat behaviour behind the grid's `fd连打` column (checked against `True`, which
+/// diverts into `qO5xgmqilr`) is **not** opened. This is one stroke.
+#[must_use]
+pub fn feeder_advance_sequence(
+    kind: FeederKind,
+    feeder: FeederIndex,
+    interval: Duration,
+) -> Option<Vec<SequenceStep>> {
+    if kind == FeederKind::Electric {
+        return None;
+    }
+    let n = feeder.get();
+    let g = ControllerId::Gantry;
+    Some(vec![
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}k"),
+            what: "feeder solenoid off",
+            pause: interval,
+        },
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}q"),
+            what: "feeder solenoid on",
+            pause: interval,
+        },
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}k"),
+            what: "feeder solenoid off",
+            pause: Duration::ZERO,
+        },
+    ])
+}
+
+/// `102D` to the gantry board — the vendor's `手动进板` ("manual board in") button.
+pub const CONVEYOR_BOARD_IN: &str = "102D";
+
+/// `101D` to the gantry board — the vendor's `手动出板` ("manual board out") button.
+pub const CONVEYOR_BOARD_OUT: &str = "101D";
+
+/// The vendor's `打开夹板气缸` ("open the clamp cylinder") button — two datagrams to the
+/// gantry board, in this order.
+///
+/// ⚠ Recorded as the literal pair the vendor sends, `10182k` then `10182q`, and **not**
+/// interpreted. Under the `q` = on / `k` = off reading this is off-then-on, so the button
+/// captioned "open" leaves the output **energised**. Either the caption or the polarity
+/// reading is loose, and guessing which would put a wrong note on a **clamp** — an
+/// actuator that closes on whatever is between its jaws. The E-stop cuts the motor power
+/// path; it is single-channel, has no external device monitoring and no guard interlock,
+/// and it needs a person's hand.
+pub const CONVEYOR_CLAMP_CYLINDER: [&str; 2] = ["10182k", "10182q"];
+
 /// Encode the gantry board's `高速度` (top speed) for one axis: `71`/`72` + value + `S`.
 ///
 /// This is the band `ParameterUpload` uploads from line 4 of `贴片机运行参数.txt`, pulled
@@ -1613,6 +1807,68 @@ mod tests {
         let n1 = NozzleIndex::new(1).unwrap();
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 100), b"00100A");
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn a_head_valve_is_the_letter_not_the_code() {
+        let v1 = ValveIndex::new(1).unwrap();
+        assert_eq!(encode_head_valve(v1, true), b"001q");
+        assert_eq!(encode_head_valve(v1, false), b"001k");
+        assert_eq!(encode_head_valve(ValveIndex::new(24).unwrap(), true), b"0024q");
+        // Twenty-four outputs, and nothing above.
+        assert!(ValveIndex::new(0).is_none());
+        assert!(ValveIndex::new(25).is_none());
+    }
+
+    #[test]
+    fn a_valve_frame_and_a_lift_frame_share_a_code_and_a_port() {
+        // The point of the (port, code, letter) rule, in one assertion. Both go to :2000
+        // under code `00`; only the trailing letter says that one switches an output and
+        // the other drives a nozzle 10 000 steps.
+        let lift = encode_head(HeadMode::Code00, HeadTarget::Lift(NozzleIndex::new(1).unwrap()), 1);
+        assert_eq!(lift, b"001A");
+        assert_eq!(encode_head_valve(ValveIndex::new(1).unwrap(), true), b"001q");
+        assert_ne!(lift, encode_head_valve(ValveIndex::new(1).unwrap(), true));
+    }
+
+    #[test]
+    fn an_electric_feeder_is_refused_by_name_not_approximated() {
+        // The electric branch interleaves a second `12<m>` family whose index comes from
+        // the component table and is recomputed mid-advance. A single-index guess would
+        // be a stepper driven with an invented phase order.
+        assert_eq!(
+            feeder_advance_sequence(
+                FeederKind::Electric,
+                FeederIndex::new(1).unwrap(),
+                Duration::from_millis(30)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pneumatic_feeder_advance_is_three_datagrams_to_the_gantry() {
+        let seq = feeder_advance_sequence(
+            FeederKind::Pneumatic,
+            FeederIndex::new(7).unwrap(),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let payloads: Vec<&str> = seq.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(payloads, vec!["017k", "017q", "017k"]);
+        // ⚠ The gantry board, not the head. CLAUDE.md said the head owns the feeders.
+        assert!(seq.iter().all(|s| s.controller == ControllerId::Gantry));
+        // The interval is the feeder row's own, so it is carried, not defaulted.
+        assert_eq!(seq[0].pause, Duration::from_millis(30));
+        assert_eq!(seq[1].pause, Duration::from_millis(30));
+        assert_eq!(seq[2].pause, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_feeder_range_is_the_machines_own_table() {
+        assert!(FeederIndex::new(0).is_none());
+        assert!(FeederIndex::new(66).is_some());
+        assert!(FeederIndex::new(67).is_none());
     }
 
     #[test]

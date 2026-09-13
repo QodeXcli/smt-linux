@@ -1845,3 +1845,190 @@ than 15 mm and they were still descending when the operator stopped it. The thre
 only those — as **not implicated**, not as safe. Nothing in that sequence has been shown to
 be inert, and the machine has now demonstrated once that a frame read as a parameter can be
 a command.
+
+
+### 10.21 Feeders, per-nozzle valves and the conveyor (2026-09-13)
+
+Read out of the IL on the shop's own laptop. Three of the four gaps this document has
+called blockers for half the machine close here, and one of them **corrects `CLAUDE.md`**.
+
+Nothing in this section was sent to the machine to learn it.
+
+#### The feeder advance — and it is on the *lower* board
+
+```text
+"01" + <feeder> + "k"      →  :1000
+Sleep(间隔时间)                        the feeder row's own interval column
+"01" + <feeder> + "q"      →  :1000
+Sleep(间隔时间)
+"01" + <feeder> + "k"      →  :1000
+```
+
+A solenoid pulsed off → on → off. The feeder number comes from `X6swdymgbo`; the interval
+comes from `dataGridViewfd`'s `间隔时间` column — **per feeder, from the grid, not from the
+configuration file**. So there is no default interval to supply and none is invented.
+
+⚠ **`CLAUDE.md` says the head board owns the feeders. It does not.** Every one of these
+datagrams goes to `192.168.1.116:1000`, the gantry link. That line has been in the project
+brief since 2026-09-12, where it arrived as the owner's reading of the split and was never
+checked. The IL checks it: feeders are on `xy`. Corrected in `CLAUDE.md`, and left visible
+here, because the same brief's *unconfirmed* readings — the conveyor rails, for one — are
+still unconfirmed.
+
+⚠ **This paragraph first said both feeder kinds send the same three datagrams.** They do
+not — see §10.22, written the same day from the same laptop. The pneumatic sequence above is
+correct as it stands; the electric one is a superset, and `feeder_advance_sequence` now takes
+a [`FeederKind`] and refuses the electric one by name.
+
+⚠ The repeat behaviour behind the grid's `fd连打` column — checked against `True`, diverting
+into `qO5xgmqilr` — is **not** opened. The encoder emits one stroke and says so.
+
+#### The per-nozzle valves — `00<n>q` / `00<n>k` on the head board
+
+Twenty-four outputs, `001`…`0024`, all to `:2000`. Confirmed from the UI rather than
+inferred: two buttons captioned `开真空` ("open vacuum") — `button开真空` and `button6` —
+each send all twenty-four frames.
+
+⚠ **Twenty-four outputs and twelve nozzles invites "vacuum and blow, one pair per nozzle".**
+That would fit. Fitting is not knowing, and this document has already had to withdraw one
+inference built on a count matching (§10.8, the twelve-slot speed array read as the twelve
+nozzles). The valve→nozzle map is **not** established. `ValveIndex` numbers the outputs and
+refuses to name them.
+
+⚠ **This is the (port, code, letter) rule at its sharpest yet.** On `:2000` under code `00`:
+
+| frame | meaning |
+|---|---|
+| `001A` | nozzle 1's lift, **1 step** |
+| `001q` | valve 1 **on** |
+
+Same port, same code, middle field a step count in one and an output number in the other,
+and only the trailing letter tells them apart. An encoder that keyed on `00` would send a
+valve number to a motor. There is a test asserting exactly this pair.
+
+The pump stays where it was: `10188q` / `10188k` on `:1000`, and the vendor's own strings
+`真空泵打开` / `真空泵关闭` now confirm what §10.11 listed from the vocabulary alone.
+
+#### The conveyor
+
+| vendor button | handler | datagram | board |
+|---|---|---|---|
+| `手动进板` — manual board in | `QqjGDMCpf` | `102D` | `:1000` |
+| `手动出板` — manual board out | `Sq9mP5JFf` | `101D` | `:1000` |
+| `打开夹板气缸` — open the clamp cylinder | `HaRbhix5G` | `10182k` then `10182q` | `:1000` |
+
+⚠ The clamp pair is recorded **literally and not interpreted**. Under the `q` = on / `k` =
+off reading established in §10.7, this is off-then-on — so a button captioned "open" leaves
+the output energised. Either the caption or the polarity reading is loose. Guessing which
+would put a wrong note on a **clamp**, an actuator that closes on whatever is between its
+jaws, so neither is guessed.
+
+`调节轨道` (rail-width adjustment, `It1dyKDBuC`) is **not** opened, and `自动出板` is a
+CheckBox rather than a button, so it commands nothing by itself. The rail-width command
+shape from §9.6 — `10<signed units>B` on `:1000` — still has no board-size→width mapping.
+
+#### What is left for the vendor
+
+Three items, and note that every one of them is now a question about **meaning**, not about
+a command:
+
+1. The valve number → nozzle map: which of `001`…`0024` is nozzle 3's vacuum, which is blow.
+2. What actually differs between `气动飞达` and `电动飞达`, given an identical wire command.
+3. Whether either board keeps its parameters in NVRAM — open since §10.20 disproved the
+   "they forget across a power cycle" hypothesis without settling the positive claim.
+
+#### A note on where to look
+
+`docs/VENDOR-REQUEST.md` lives in **this** repository (`QodeXcli/smt-linux`), not in the
+decode working tree. And the "Signal log" in the console is **this project's** instrument,
+not a vendor feature — there is no `信号` string in the vendor's 3 766-entry table because
+the vendor never built one. Their nearest thing is `W33rcUwOt5`, the box that shows the raw
+text of the last inbound message and logs nothing, which §10.19 describes.
+
+
+### 10.22 The two feeder kinds differ, and §10.21 said they did not (2026-09-13)
+
+Written hours after §10.21, from the same laptop, correcting it.
+
+§10.21 recorded that `气动飞达` and `电动飞达` "send the same three datagrams" and that
+"whatever distinguishes them lives elsewhere in that branch". **The difference is in the
+wire command**, and it is a whole second family.
+
+#### The counts
+
+```text
+气动飞达  (pneumatic)   3 sites   →   prefix 01 only
+电动飞达  (electric)    4 sites   →   prefixes 01 and 12 (three of the four)
+```
+
+One electric site (`IL_3048e`) carries only `01`.
+
+#### The electric advance, interleaved
+
+```text
+01<feeder>k   sleep(间隔时间)
+01<feeder>q   sleep(间隔时间)
+01<feeder>k   sleep(间隔时间)
+01<feeder>q
+              <- caissGFvWq computed here, from dataGridView1
+12<caiss>k    sleep(间隔时间)
+12<caiss>q    sleep(间隔时间)
+12<caiss>k    sleep(间隔时间)
+12<caiss>q    sleep(间隔时间)
+01<feeder>k   sleep(间隔时间)
+01<feeder>q
+              <- recomputed
+12<caiss>k    sleep(间隔时间)
+12<caiss>q
+```
+
+The two families are **interleaved, not concatenated**, and both take their gap from the
+same `间隔时间` column of the feeder row.
+
+#### The argument is the point
+
+```text
+01 + X6swdymgbo  + k/q      the feeder number
+12 + caissGFvWq  + k/q      something else entirely
+```
+
+`caissGFvWq` is computed immediately before use from `dataGridView1` and `gsM7YEfnQb` — the
+**component** table, not the feeder table — and it is **recomputed between the groups**. So
+within a single advance it may or may not hold the same value twice, and nothing read so far
+says which.
+
+#### What is established, and what is not
+
+Established from the IL: the `12` prefix exists, only in the electric branch, and its
+argument comes from a different source than the feeder number.
+
+⚠ **Not** established: that this is a two-phase stepper. "A pulse, B pulse, A pulse, B
+pulse" is the shape a two-phase drive or a two-coil mechanism needs, and that reading is
+offered as a reading. It is exactly the kind of fit this document has had to withdraw twice
+(§10.8's twelve slots, §10.9's `F` table), so it is written down as an interpretation and
+not carried into the code.
+
+#### The consequence in the code
+
+`feeder_advance_sequence` takes a `FeederKind` and returns `None` for
+`FeederKind::Electric`. Emitting the sequence with one fixed `m` would be guessing at a
+stepper's phase order on an output nobody has identified. Refusing costs an electric feeder
+that does not advance; guessing costs an electric feeder driven with the wrong pattern.
+
+⚠ And this is a correction of *this project's* code within hours of writing it, which is the
+argument for the discipline rather than against it: the version that took no feeder kind
+would have advanced an electric feeder with a third of its datagrams and reported success.
+
+#### For the vendor list
+
+A new item nobody knew to ask for:
+
+> What are `12<n>k` / `12<n>q` on port 1000, and what does `n` index? Only electric feeders
+> use it, and its number is not the feeder number.
+
+And a sharpened one: when asking about the feeder advance, ask for **both kinds** and ask
+explicitly how many channels an electric feeder needs.
+
+⚠ `caissGFvWq` has not been followed to its `dataGridView1` column. Doing so would probably
+settle what `12` means without asking the vendor at all — the same way §10.10's lead closed
+the three scale factors.

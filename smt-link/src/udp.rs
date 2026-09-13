@@ -992,6 +992,43 @@ pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// Encode the gantry board's `高速度` (top speed) for one axis: `71`/`72` + value + `S`.
+///
+/// This is the band `ParameterUpload` uploads from line 4 of `贴片机运行参数.txt`, pulled
+/// out as a single datagram so it can be raised without re-running the twenty-frame
+/// upload — which, since 2026-09-12, is not something to reach for casually.
+///
+/// **Why this exists.** `10<percent>f` is a *percentage*, and the machine's stored top
+/// speed is what it is a percentage of. This machine's file holds **50** for X and Y,
+/// against a homing speed of **900** on the same axes. At 100 % the gantry was still slow,
+/// which is what 100 % of 50 means. Raising this is the only lever that makes it faster.
+///
+/// ⚠ **The unit is unknown, and so is the ceiling.** Nothing in the vendor's software
+/// clamps this value — unlike `10<percent>f`, which is clamped at 120 sites — and no
+/// command in any band tells either board a travel limit
+/// ([`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`]). Raising
+/// it raises the speed at which a wrong target is pursued into a mechanical end stop.
+///
+/// ⚠ **The code→meaning mapping is `probably`, not confirmed.** `61S`/`62S` are pinned to
+/// `初速度` by the configuration file's line order; bands 71–74 are read as `高速度` from
+/// the same ordering and nothing else (`docs/udp-protocol.md` §10.15). The 50-against-900
+/// ratio is consistent with it — a machine that homes visibly faster than it jogs is that
+/// mapping showing on the floor — but consistency is not confirmation.
+///
+/// `None` for anything but X and Y: the head board's high-speed bands are `71p`/`72p`, a
+/// different letter on a different port, and Z is the axis that moves toward the board.
+#[must_use]
+pub fn encode_gantry_high_speed(axis: Axis, value: i64) -> Option<Vec<u8>> {
+    if value <= 0 {
+        return None;
+    }
+    match axis {
+        Axis::X => Some(format!("71{value}S").into_bytes()),
+        Axis::Y => Some(format!("72{value}S").into_bytes()),
+        Axis::Z | Axis::R => None,
+    }
+}
+
 /// Encode "stop the jog in progress" for a gantry axis: `10` + `1`/`2` + `n`, to
 /// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
 /// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
@@ -1576,6 +1613,19 @@ mod tests {
         let n1 = NozzleIndex::new(1).unwrap();
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 100), b"00100A");
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn the_high_speed_band_is_x_and_y_only_and_positive() {
+        assert_eq!(encode_gantry_high_speed(Axis::X, 50), Some(b"7150S".to_vec()));
+        assert_eq!(encode_gantry_high_speed(Axis::Y, 200), Some(b"72200S".to_vec()));
+        // Zero is the vendor's own `TryParse(...); pop` failure value, and a top speed of
+        // zero commanded as a parameter is not a slow machine, it is an unknown one.
+        assert_eq!(encode_gantry_high_speed(Axis::X, 0), None);
+        assert_eq!(encode_gantry_high_speed(Axis::X, -5), None);
+        // Z and R live on the other board behind `71p`/`72p`. Refused by name.
+        assert_eq!(encode_gantry_high_speed(Axis::Z, 50), None);
+        assert_eq!(encode_gantry_high_speed(Axis::R, 50), None);
     }
 
     #[test]

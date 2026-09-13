@@ -34,10 +34,12 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound, parse_telemetry,
-    vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep,
-    GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
+    encode_gantry_high_speed, encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound,
+    parse_telemetry, vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink,
+    ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT,
+    UNITS_PER_MM,
 };
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -70,6 +72,25 @@ struct Live {
     /// have no decoded meaning; shown raw rather than dropped, because a message nobody
     /// understands is still evidence about what the board is doing.
     words: Vec<String>,
+    /// Every distinct inbound word, counted, with when it was first and last heard.
+    ///
+    /// This is the sensor-mapping instrument. 24 of the 36 words the boards send have no
+    /// decoded meaning, and the machine has four board sensors (one before the entry, two
+    /// after it, one on the exit conveyor — owner, 2026-09-13) whose wire signals are not
+    /// among the decoded twelve. Clearing this table, blocking one sensor by hand and
+    /// reading which counter moved maps them **without commanding anything**, which is the
+    /// only kind of experiment this machine owes nobody an argument for.
+    signals: BTreeMap<String, Signal>,
+    /// When the signal table was last cleared, so "nothing arrived" can be distinguished
+    /// from "nothing has been watched for yet".
+    signals_since: Option<Instant>,
+}
+
+/// One inbound word and what has been seen of it.
+#[derive(Clone)]
+struct Signal {
+    count: u64,
+    last: Instant,
 }
 
 struct State {
@@ -173,6 +194,13 @@ fn main() {
                             }
                         }
                         Inbound::Word(w) => {
+                            let now = Instant::now();
+                            let e = l
+                                .signals
+                                .entry(w.clone())
+                                .or_insert(Signal { count: 0, last: now });
+                            e.count = e.count.saturating_add(1);
+                            e.last = now;
                             if l.words.last() != Some(&w) {
                                 l.words.push(w);
                                 if l.words.len() > 8 {
@@ -440,6 +468,50 @@ fn route(
                 }
             }
         }
+        ("POST", "/api/signals/clear") => {
+            // Reading nothing. Clearing the table is how a sensor is mapped: zero it,
+            // block one sensor by hand, and read which counter moved. No datagram leaves
+            // the host, so this works disarmed -- which is the point.
+            let mut s = state.lock().unwrap();
+            if let Ok(mut l) = s.live.lock() {
+                l.signals.clear();
+                l.signals_since = Some(Instant::now());
+            }
+            s.last = "signal table cleared \u{2014} nothing was sent".to_owned();
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/high-speed") => {
+            let axis = match qget(query, "axis").as_deref() {
+                Some("y") | Some("Y") => Axis::Y,
+                _ => Axis::X,
+            };
+            let v: i64 = qget(query, "value").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(payload) = encode_gantry_high_speed(axis, v) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"high speed must be a positive integer, X or Y only"}"#.into(),
+                );
+            };
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last = format!(
+                    "DRY RUN \u{2014} would send {text:?} ({axis:?} high speed {v}) \u{b7} nothing was sent."
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(ControllerId::Gantry, &payload) {
+                Ok(()) => {
+                    s.last = format!("{axis:?} high speed set to {v} ({text})");
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("high speed send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
+        }
         ("POST", "/api/raw") => {
             let board = match qget(query, "board").as_deref() {
                 Some("head") => ControllerId::Head,
@@ -700,18 +772,31 @@ fn status_json_locked(s: &State) -> String {
         Err(_) => (None, None, 0, None),
     };
     let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
-    let (zeroed, words) = match s.live.lock() {
+    let (zeroed, words, signals, watching_ms) = match s.live.lock() {
         Ok(l) => (
             l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
             l.words.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","),
+            l.signals
+                .iter()
+                .map(|(w, sig)| {
+                    format!(
+                        r#"{{"word":{},"count":{},"age_ms":{}}}"#,
+                        json_str(w),
+                        sig.count,
+                        sig.last.elapsed().as_millis()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            l.signals_since.map(|t| t.elapsed().as_millis()),
         ),
-        Err(_) => (String::new(), String::new()),
+        Err(_) => (String::new(), String::new(), String::new(), None),
     };
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -727,6 +812,8 @@ fn status_json_locked(s: &State) -> String {
         board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         zeroed,
         words,
+        signals,
+        watching_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
@@ -866,11 +953,34 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
         <input type="number" id="spd" value="20" min="1" max="100"></div>
       <button onclick="setSpeed()">Set</button>
     </div>
-    <div class="note">`10&lt;percent&gt;f` to the gantry — the vendor's own
-      <code>速度调节</code> box. We have never sent it, so the board has been moving at
-      whatever it was last told, which is the likeliest reason jogs crawl.
-      ⚠ After 2026-09-12 nothing here is assumed inert: this is a speed for motion that
-      has no controller-side travel limit behind it. Start low.</div>
+    <div class="note"><code>10&lt;percent&gt;f</code> to the gantry — the vendor's own
+      <code>速度调节</code> box. ⚠ <strong>This is a percentage, not a speed.</strong> Tried
+      on the machine 2026-09-13: at 100 % the gantry was faster and still slow, because
+      100 % of a top speed of 50 is 50. The card below is the number that actually sets the
+      ceiling.
+      ⚠ Nothing here is assumed inert: this is a speed for motion that has no
+      controller-side travel limit behind it.</div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry top speed — the number the percentage is a percentage of</h2>
+    <div class="row">
+      <div class="f"><label for="hsx">X · <code>71&lt;v&gt;S</code></label>
+        <input type="number" id="hsx" value="50" min="1"></div>
+      <button onclick="setHigh('x')">Set X</button>
+      <div class="f"><label for="hsy">Y · <code>72&lt;v&gt;S</code></label>
+        <input type="number" id="hsy" value="50" min="1"></div>
+      <button onclick="setHigh('y')">Set Y</button>
+    </div>
+    <div class="note">This machine's configuration file holds <strong>50</strong> for X and Y
+      <code>高速度</code>, against a homing speed of <strong>900</strong> on the same axes.
+      <code>10&lt;pct&gt;f</code> is a percentage <em>of this</em> — which is why 100 % was
+      still slow. Raise it in steps and watch the machine, not the number.
+      <br>⚠ The unit is unknown and nothing clamps it: the vendor clamps the percentage at
+      120 sites and this value at none. ⚠ The band→meaning mapping is read from the config
+      file's line order and is <em>probable</em>, not confirmed. ⚠ Neither board enforces a
+      travel limit, so this raises the speed at which a wrong target is pursued into a
+      mechanical end stop.</div>
   </div>
 
   <div class="card">
@@ -923,6 +1033,25 @@ the ruler is what proves the scale.</div>
       "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
       machine gives. Below them are the other words the boards send; 24 of the 36 have no
       decoded meaning yet and are shown raw rather than dropped.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Signal log — how a sensor gets mapped without moving anything</h2>
+    <div class="row">
+      <button onclick="clearSignals()">Clear and start watching</button>
+      <span class="note" id="watching" style="align-self:center">not watching yet</span>
+    </div>
+    <table id="sigs"><thead><tr><th>Word</th><th>Count</th><th>Last heard</th></tr></thead>
+    <tbody></tbody></table>
+    <div class="note"><strong>This sends nothing</strong>, so it works disarmed, and it is
+      the whole method: press Clear, block <em>one</em> sensor with your hand, and read
+      which counter moved. That word is that sensor.
+      <br>The machine has four board sensors — one before the entry, two after it, one on
+      the exit conveyor (owner, 2026-09-13) — and not one of them is among the twelve
+      decoded words. The same trick maps the vacuum switch: clear, cover the nozzle, read.
+      <br>⚠ The gantry streams position at ~48 Hz whether or not anything moves, so a
+      counter that climbs on its own is the board talking, not your hand. Compare against a
+      run where you touch nothing before believing a mapping.</div>
   </div>
 
   <div class="card span">
@@ -1032,6 +1161,15 @@ function setSpeed(){
   api(`/api/speed?percent=${document.getElementById('spd').value}`);
 }
 
+function setHigh(axis){
+  const v = document.getElementById(axis === 'y' ? 'hsy' : 'hsx').value;
+  api(`/api/high-speed?axis=${axis}&value=${v}`);
+}
+
+function clearSignals(){
+  api('/api/signals/clear');
+}
+
 function raw(){
   const p = document.getElementById('rp').value.trim();
   if (!p) return;
@@ -1083,6 +1221,32 @@ function paint(s){
   }).join('');
   const w = s.words || [];
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
+
+  const sigs = s.signals || [];
+  const body = document.querySelector('#sigs tbody');
+  body.innerHTML = '';
+  sigs.slice().sort((a, b) => a.age_ms - b.age_ms).forEach(sig => {
+    const tr = document.createElement('tr');
+    [sig.word, sig.count, (sig.age_ms / 1000).toFixed(1) + ' s ago'].forEach(v => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+  if (!sigs.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.textContent = s.watching_ms === null
+      ? 'Press Clear to start watching.'
+      : 'Nothing heard since you cleared.';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+  document.getElementById('watching').textContent = s.watching_ms === null
+    ? 'not watching yet'
+    : 'watching for ' + (s.watching_ms / 1000).toFixed(0) + ' s';
 }
 
 async function boot(){

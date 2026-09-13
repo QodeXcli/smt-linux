@@ -39,6 +39,8 @@ away from an armed console, disarm it first.
 | **Arm** | The gate above. The whole page gets a red outline while armed. |
 | **Gantry jog** | X/Y by the selected step. Home returns to the tracked origin. |
 | **Gantry speed** | Sends `10<percent>f` — the vendor's own `速度调节` box. ⚠ This console never sent it before 2026-09-12, so the board had been moving at whatever the vendor software last set, which is the likeliest reason jogs crawl. It is a speed for motion with no controller-side travel limit behind it: start low. |
+| **Gantry top speed** | Sends `71<v>S` / `72<v>S` — line 4 of the configuration, `高速度`. This is the number `10<percent>f` is a percentage **of**, and this machine's file holds 50 against a homing speed of 900. ⚠ Unit unknown, no clamp anywhere, band→meaning read from line order and only *probable*. Raise it in steps and watch the machine. |
+| **Signal log** | Counts every inbound word since you pressed Clear. Sends nothing, so it works disarmed. This is how the four board sensors and the vacuum switch get mapped: clear, block one sensor by hand, read which counter moved. |
 | **Position** | What the **board** reports. It streams its own position continuously, at rest as well as in motion (~48 Hz), so this is not a count of what the console commanded. If the board has not been heard from, the panel says so rather than showing a zero. |
 | **Scale check** | Enter what you commanded and what you measured with a ruler; it reports the implied pulses/mm against the configured one. |
 | **Head board** | Disabled, with the reason. Not "grammar unknown" — see below. |

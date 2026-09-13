@@ -35,9 +35,9 @@ use smt_contract::migration::{
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
     encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
-    parse_telemetry, vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink,
-    ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT,
-    UNITS_PER_MM,
+    parse_telemetry, vendor_handshake_parameter_push, vendor_reset_sequence, Axis, ControllerId,
+    Inbound, MachineLink, ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
+    NOZZLE_COUNT, UNITS_PER_MM,
 };
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -430,6 +430,15 @@ fn route(
                 Some("parameters") => (
                     "保存设置 — upload 20 run parameters (the three Z-reset frames are withheld)",
                     ParameterUpload::as_read().steps_without_z_reset(),
+                ),
+                // ⚠ What the vendor does when the board says `ok` -- and what this
+                // software has never done. See docs/udp-protocol.md S10.37: the gantry is
+                // refreshed at EVERY handshake, including 51S/52S, the initial stop
+                // position. A machine that homes and does not know where to stop is what
+                // this omission produces, and it is the owner's original report.
+                Some("handshake_push") => (
+                    "the vendor's ok-handshake push \u{2014} the gantry parameter set",
+                    vendor_handshake_parameter_push(&ParameterUpload::as_read()),
                 ),
                 Some("xy_home") => (
                     "XY轴回零 — home the gantry (the vendor requires reset first)",
@@ -1147,6 +1156,7 @@ the ruler is what proves the scale.</div>
   <div class="card span">
     <h2>Startup sequences — the vendor's own buttons</h2>
     <div class="row">
+      <button onclick="seq('handshake_push','THE ok-HANDSHAKE PUSH\n\nThe gantry parameter set the vendor sends whenever the board says ok — and this software has never sent it.\n\nIt includes 51S/52S, the INITIAL STOP POSITION, and the homing speeds. A gantry that homes and does not know where to stop is what its absence produces.\n\nThese are the same frames as the parameter upload. Nothing here is assumed inert, and 10666r and 10187k have no decoded meaning at all.\n\nAre you at the machine with a hand on the E-stop?')">ok-handshake push (gantry)</button>
       <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS (20 of 23)\n\nWARNING: on 2026-09-12 the FULL upload drove the nozzles down more than 15 mm and they were still descending. The three Z-reset frames are now withheld.\n\nThe remaining twenty are NOT proven harmless — only not implicated. Anything here can turn out to be a command rather than a parameter.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters (20/23)</button>
       <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nIt also DISCARDS THE PLACE IN THE JOB: the vendor clears its program row pointer here, so a reset is a restart from the top, not a pause.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
       <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
@@ -1155,9 +1165,14 @@ the ruler is what proves the scale.</div>
     <div class="note">⚠ <strong>On 2026-09-12 the full parameter upload moved the machine
       — the nozzles descended more than 15 mm and kept going.</strong> It had been described
       here as not moving anything. The three Z-reset frames are withheld now and the other
-      twenty are offered only as not-implicated, not as safe. The boards keep their parameters across power cycles —
-      the vendor's startup sends nothing at all — so whatever is in them stays until a
-      person re-sends it. Read out of the vendor application's own IL, step for step
+      twenty are offered only as not-implicated, not as safe. ⚠ <strong>This note used to say the boards keep their
+      parameters across power cycles, because the vendor's startup sends nothing.</strong>
+      The startup really does send nothing — but the vendor pushes the whole gantry set
+      <em>when the board says</em> <code>ok</code>, which nobody had looked for
+      (<code>docs/udp-protocol.md</code> §10.37). The <strong>ok-handshake push</strong>
+      button beside this one is that sequence, and its absence is the leading explanation
+      for a gantry that homes and does not stop where it should. The <em>head</em> board
+      still must persist: no <code>p</code> frame is sent on that path. Read out of the vendor application's own IL, step for step
       (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
       <em>response</em> to them is inferred from where the vendor put the button, not
       proven. Reset is very likely what a freshly powered machine needs before X/Y will

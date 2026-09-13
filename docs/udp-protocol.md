@@ -1758,12 +1758,20 @@ heartbeat can confirm the addresses and ports are right without a single byte le
 host.
 
 
-### 10.20 The parameter upload, and a hypothesis this disproves (2026-09-12)
+### 10.20 The parameter upload, and a hypothesis this *appeared* to disprove (2026-09-12)
+
+> ⚠⚠ **The disproof below is wrong, and §10.37 overturns it.** The startup figures are
+> correct — `.ctor` and `Form1_Load` really do send zero bytes — but the conclusion drawn
+> from them is not. The vendor pushes the whole `:1000` parameter set **in response to the
+> board's `ok`**, which is neither of the two methods checked. The hypothesis this section
+> declares dead is alive, and it is now the leading explanation for the machine's behaviour.
+> The section is left standing because the *shape* of the error is the point: two methods
+> were checked, the third was not looked for, and "decisive" was written anyway.
 
 The machine homes and does not stop where it should. The working hypothesis was that the
 boards forget their parameters across a power cycle and nobody had re-sent them.
 
-**That hypothesis is wrong, and the evidence is decisive.** `D67xwAHpP` is the Click
+**That hypothesis is wrong, and the evidence is decisive.** ⚠ (It is not — see above.) `D67xwAHpP` is the Click
 handler of `Y0ivGbxxBM` — internally `button保持设置参数`, captioned `保存设置` ("save
 settings"), on the `12头贴片机运行参数` panel. And:
 
@@ -3153,7 +3161,7 @@ Three become two, and both have one root:
 
 | was | now |
 |---|---|
-| the parameters are not resent | **dead** — the board persists them |
+| the parameters are not resent | ⚠ **not dead — see §10.37**; this row was written on an incomplete check |
 | `ok` never arrives | stands |
 | the vision path strands the flags | reshaped: *if* vision succeeds, the flags stay set until a completion message that may never come |
 
@@ -3207,7 +3215,7 @@ stop is a vision stop (concluded). Only the first link had a source.
 
 | | |
 |---|---|
-| the parameters are not resent | **dead** — the board persists them, the vendor sends none at startup |
+| the parameters are not resent | ⚠ **not dead — see §10.37**; the vendor sends none at *startup* but pushes them all on `ok` |
 | the vision path strands the flags | **dead** — §10.30a, the `catch` restores state correctly |
 | **the completion message never arrives** | **standing** |
 
@@ -3274,7 +3282,7 @@ one: the vision path waits for exactly the message the direct path waits for.
 
 | | |
 |---|---|
-| the parameters are not resent | dead — the board persists them, the vendor sends none at startup |
+| the parameters are not resent | ⚠ **not dead — see §10.37**; startup sends none, but `ok` pushes the whole `:1000` set |
 | the vision path strands the flags | dead — §10.30a, the `catch` restores state correctly |
 | **the board does not report completion** | **standing, and now uncontested** |
 
@@ -3642,3 +3650,86 @@ wire is right regardless — and semantic aliases are added now that the IL is u
 one observation stands and now has a prediction attached: send `001k`, and nozzle 1 should
 pull. If it does not, six behaviours and a caption convention are all wrong together, which
 would be worth knowing immediately.
+
+
+### 10.37 `ok` pushes the whole gantry parameter set — and revives the hypothesis I killed (2026-09-13)
+
+§10.20 declared "the boards forget their parameters and nobody re-sent them" **wrong**, on
+this evidence:
+
+| method | datagrams to `:1000` | to `:2000` |
+|---|---|---|
+| `Form1::.ctor` | 0 | 0 |
+| `Form1_Load` | 0 | 0 |
+
+Both figures are right. The conclusion is not. **The parameters are not sent at startup; they
+are sent in response to `ok`.** The `ok` case body is 511 instructions and it does this:
+
+```text
+"主控通信成功"      ->  set_Text  (a caption — not sent; cf. §10.36)
+"10666r"                       ->  :1000   sleep      ⚠ new, unidentified
+"51" + Xtzw × QsDsumaT9L + "S" ->  :1000
+"52" + Ytzw × C98sruTIGY + "S" ->  :1000   sleep
+"61…S"  "62…S"                 ->  :1000   sleep
+"71…S"  "72…S"  "73…S"  "74…S" ->  :1000   sleep
+"81…S"  "82…S"                 ->  :1000   sleep
+"91…S"  "92…S"                 ->  :1000   sleep
+"10187k"                       ->  :1000
+SUv2CGN9bN()                              the flight-camera parameter upload
+"xy网络故障!!!"                            MessageBox on failure
+```
+
+Real values — the same `Xtzw × QsDsumaT9L` expressions `D67xwAHpP` uses.
+
+#### The actual flow
+
+```text
+1. the program starts and sends nothing
+2. the board connects / sends "ok"
+3. the program pushes the entire :1000 parameter set
+```
+
+So the **lower board does not need to persist anything** — it is refreshed at every
+handshake.
+
+#### ⚠ This is most likely the answer to the machine's behaviour
+
+If this project's software stands where the vendor's did and **does not make that push on
+`ok`**, the gantry runs on whatever it last held, or on nothing. The set includes
+`51…S` / `52…S` — the **initial stop position** — and `91…S` / `92…S`, the homing speeds.
+
+> A machine that homes and does not know where to stop.
+
+That is the owner's original report, described on 2026-09-12, and §10.20 dismissed it with an
+incomplete check.
+
+#### ⚠ Coverage: this is `:1000` only
+
+There is **no `p` frame anywhere in the `ok` body** — no `50…p`, no `51`/`52`/`53…p`, no
+`61`/`62…p`. The head board's parameters travel only via the `保存设置` button.
+
+So the two boards differ, and it matters:
+
+| board | parameters |
+|---|---|
+| `:1000` gantry (`xy`) | refreshed on every `ok` handshake |
+| `:2000` head (`za`) | ⚠ must genuinely persist — nothing else ever sends them |
+
+#### ⚠ And the vision search is absent here too
+
+511 instructions, no Halcon call. Together with §10.30b that is two separate blocks in the
+`ok` path with no vision code in either. Either `视觉寻零` runs entirely on the board, or the
+name is misleading and that `catch` simply guards the parameter push. The second reading now
+has something going for it: a `catch` around a burst of network sends, reporting
+`xy网络故障!!!`, is an ordinary thing to write.
+
+#### ⚠ The error in §10.20, named
+
+Not an over-reading this time and not a category error. **An incomplete search reported as a
+complete one.** Two methods were checked, a third was never looked for, and the word
+"decisive" was written anyway. The fix is not to check harder; it is to say *which* methods
+were examined when claiming a negative — §10.20's own table does say, which is the only
+reason the gap was findable at all.
+
+§10.20 is left standing with a warning at its head rather than rewritten, because a disproof
+that was itself disproved is worth more intact than tidy.

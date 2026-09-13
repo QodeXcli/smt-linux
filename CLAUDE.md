@@ -241,8 +241,17 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     real pauses in a pick-place are the blow time and the feeder interval. A reimplementation
     that adds a settle delay is diverging from proven behaviour — possibly rightly, but as a
     decision, not an inheritance.
-  - ⚠ **Does the board report a completed reset at all?** As of §10.30c this is the **only
-    surviving hypothesis** for the machine's behaviour, and it has no rival: all three of the
+  - ⚠⚠ **The gantry parameter set is pushed on every `ok` handshake, and this software has
+    never sent it** (§10.37). `docs/udp-protocol.md` §10.20 declared "the boards persist their
+    parameters" on the strength of `.ctor` and `Form1_Load` both sending zero bytes. Both
+    figures are right and the conclusion was not — the push happens in the `ok` handler,
+    which was never looked for. The set includes `51…S` / `52…S`, the **initial stop
+    position**, and the homing speeds. ⚠ **A gantry that homes and does not know where to
+    stop is exactly what its absence produces, and that is the owner's original report.**
+    The console has it as the **ok-handshake push** sequence. ⚠ `:1000` only — the head board
+    receives no `p` frame on that path and so must genuinely persist.
+  - ⚠ **Does the board report a completed reset at all?** As of §10.30c this was the only
+    surviving hypothesis for the machine's behaviour, and it has no rival: all three of the
     vendor's reset paths converge on the same release, and the single state that hangs is the
     board staying silent. It is a claim about the wire, testable by listening with nothing
     sent — clear the console's signal log, command a reset, watch the **Reset complete** line

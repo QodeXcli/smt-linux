@@ -963,6 +963,58 @@ pub fn vendor_start_sequence() -> Vec<SequenceStep> {
     ]
 }
 
+/// The gantry parameter push the vendor performs **in response to the board's `ok`** — the
+/// twelve `:1000` frames of [`ParameterUpload`], plus the two that bracket them.
+///
+/// # ⚠ Why this exists, and why it may be the answer
+///
+/// `docs/udp-protocol.md` §10.20 concluded that the boards persist their parameters, because
+/// `Form1::.ctor` and `Form1_Load` send zero bytes. Both figures are right; the conclusion
+/// was not. §10.37 found the push: it happens when the board says `ok`, which is neither of
+/// the two methods that were checked.
+///
+/// So the **lower board is refreshed at every handshake** and does not need to remember
+/// anything. And software standing where the vendor's stood, that does not make this push,
+/// leaves the gantry on whatever it last held — including `51…S` / `52…S`, the **initial stop
+/// position**, and `91…S` / `92…S`, the homing speeds.
+///
+/// A machine that homes and does not know where to stop. That is the owner's report of
+/// 2026-09-12, and §10.20 dismissed it on an incomplete search.
+///
+/// # ⚠ This is `:1000` only
+///
+/// There is no `p` frame anywhere in the vendor's `ok` body. The head board's parameters
+/// travel only via `保存设置` ([`ParameterUpload::steps_without_z_reset`]), so `:2000`
+/// **must** genuinely persist — nothing else ever sends to it.
+///
+/// # ⚠ Nothing here is assumed inert
+///
+/// These are the same frames as the parameter upload, which on 2026-09-12 was described as
+/// not moving the machine and drove the nozzles down more than 15 mm. The Z-reset frames are
+/// not in this set — they are `p` frames and the vendor does not send them here either — but
+/// "not implicated" is not "safe". `10666r` and `10187k` have **no decoded meaning at all**.
+#[must_use]
+pub fn vendor_handshake_parameter_push(params: &ParameterUpload) -> Vec<SequenceStep> {
+    let g = VENDOR_PARAM_STEP_GAP;
+    let gantry = ControllerId::Gantry;
+    let step = |p: String, w: &'static str, pause: Duration| SequenceStep {
+        controller: gantry,
+        payload: p,
+        what: w,
+        pause,
+    };
+    let mut steps =
+        vec![step("10666r".to_owned(), "⚠ unidentified — opens the vendor's handshake push", g)];
+    steps.extend(
+        params
+            .steps_without_z_reset()
+            .into_iter()
+            .filter(|s| s.controller == gantry && !s.payload.starts_with("50")),
+    );
+    steps.push(step("10187k".to_owned(), "⚠ unidentified — closes the push", Duration::ZERO));
+    steps
+}
+
 /// `106r` — the only stop known to reach **both** boards.
 ///
 /// The vendor sends it to `:1000` and then `:2000` from the handler shared by all five of
@@ -2539,6 +2591,22 @@ mod tests {
             Some(Inbound::LimitTripped { axis: 'y', positive: false })
         );
         assert_eq!(parse_inbound(b"jt"), Some(Inbound::FeederBounceProtection));
+    }
+
+    #[test]
+    fn the_handshake_push_is_the_gantry_bands_bracketed_by_two_unknowns() {
+        let steps = vendor_handshake_parameter_push(&ParameterUpload::as_read());
+        let got: Vec<&str> = steps.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
+                "74800S", "815S", "825S", "91900S", "92900S", "10187k",
+            ]
+        );
+        // ⚠ :1000 only. The vendor sends no `p` frame in its ok handler, so the head
+        // board's parameters travel by the 保存设置 button alone and it MUST persist them.
+        assert!(steps.iter().all(|s| s.controller == ControllerId::Gantry));
     }
 
     #[test]

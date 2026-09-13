@@ -62,19 +62,21 @@ pub struct PackageDef {
     pub pick_place_speed_raw: Option<f64>,
     /// 取料延时 — pick delay, milliseconds.
     ///
-    /// ⚠ **A lead, not a link.** The vendor's placement cycle pauses for
-    /// `yKK7qJYNjd[nozzle]` between opening a nozzle's vacuum and moving Z — a per-nozzle
-    /// `int32[]` whose source has **not** been traced (`docs/udp-protocol.md` §10.35). The
-    /// names match, the unit domain matches, and twelve nozzles each holding a different
-    /// part is exactly why a per-package figure would live in a per-nozzle array while in
-    /// flight. That is coherence, which is the same evidence that produced two withdrawn
-    /// mechanisms in that document. Do not wire these together until the array's writer is
-    /// found.
+    /// ⚠ **This column does not reach the placement cycle.** A lead recorded here for one
+    /// day suggested it fed `yKK7qJYNjd[nozzle]`, the vendor's per-nozzle pause between
+    /// opening a vacuum and moving Z. The array's writer was then found: it stores **zero**,
+    /// at all 132 sites (`docs/udp-protocol.md` §10.35). `Thread.Sleep(0)` is a yield, not a
+    /// wait, so the vendor puts **no delay at all** there and this value is not what it
+    /// would have used.
+    ///
+    /// The column is still migrated, because it is in the machine's file and says something
+    /// about the part. What it is *for* is not established, and it is no longer assumed to
+    /// be cycle timing.
     pub pick_delay_ms: Option<f64>,
     /// 放料延时 — place delay, milliseconds.
     ///
-    /// ⚠ Same lead, same caution: the cycle's place pause is `PFE7MJ6ErV[nozzle]`, also
-    /// untraced. See [`PackageEntry::pick_delay_ms`].
+    /// ⚠ Same story: the cycle's place pause is `PFE7MJ6ErV[nozzle]`, and it is also always
+    /// zero. See [`PackageEntry::pick_delay_ms`].
     pub place_delay_ms: Option<f64>,
     /// X尺寸 — the part's X size as the vision search uses it. Unit unstated (the values
     /// are in the hundreds, so these are very likely hundredths of a millimetre, but

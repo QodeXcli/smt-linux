@@ -231,12 +231,16 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     **burst** where the place frames are spread. It opens with `k`, which is a fifth
     independent behaviour putting `k` = open — from the one site that could most cleanly have
     killed that reading.
-  - ⚠ **Two per-nozzle delay arrays whose source is untraced.** `yKK7qJYNjd[n]` (pick settle)
-    and `PFE7MJ6ErV[n]` (place release) are tuned **per nozzle** and written in `TanlDPq44`.
-    That is calibration data this project did not know existed, and preserving tuned
-    calibration is mandatory. `fzku.txt` columns 7 and 8 (`取料延时` / `放料延时`, already
-    migrated as `pick_delay_ms` / `place_delay_ms`) are a **lead and not a link** — finding
-    the arrays' writer settles it.
+  - ~~Two per-nozzle delay arrays whose source is untraced.~~ **Closed the same day, against
+    the claim**: both arrays are **all zeros** at all 132 sites, so both `Sleep`s are
+    `Thread.Sleep(0)` — a yield, not a wait (§10.35). ⚠ I had called them "tuned calibration
+    nobody knew existed" and invoked this file's rule about preserving it. The per-nozzle
+    *structure* was real and the content was not. The `fzku.txt` lead built on it is dead,
+    not pending.
+  - ⚠ **The vendor puts no delay between opening a nozzle's vacuum and moving Z.** The only
+    real pauses in a pick-place are the blow time and the feeder interval. A reimplementation
+    that adds a settle delay is diverging from proven behaviour — possibly rightly, but as a
+    decision, not an inheritance.
   - ⚠ **Does the board report a completed reset at all?** As of §10.30c this is the **only
     surviving hypothesis** for the machine's behaviour, and it has no rival: all three of the
     vendor's reset paths converge on the same release, and the single state that hangs is the

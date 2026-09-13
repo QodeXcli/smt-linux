@@ -3489,38 +3489,61 @@ naming a wire field after the wire is the right design whatever the answer turns
 What is left is not a coin-flip to insure against; it is the identity of `10188`, and one
 observation at the machine settles it: send `001k`, watch nozzle 1, then `001q`.
 
-#### ⚠ Two per-nozzle delay arrays — tuned calibration nobody knew existed
+#### ⚠ The two "delay arrays" are always zero — and I said they were tuned calibration
 
 ```text
-int32[] yKK7qJYNjd      pick  delay, per nozzle   — after 27 of 54 A-open frames
-int32[] PFE7MJ6ErV      place delay, per nozzle   — after 24 of 101 A-close frames
+int32[] yKK7qJYNjd      new int[12], indexed by nozzle, after the pick's 00<n>k
+int32[] PFE7MJ6ErV      new int[12], indexed by nozzle, after the place's 00<n>q
 ```
 
-Two separate arrays. **How long the vacuum is given to seat, and how long the part is given
-to let go, are tuned independently and per nozzle.** That is real calibration data, and
-`CLAUDE.md` makes preserving tuned calibration mandatory.
+Eleven locals feed those 132 stores — `V_26`, `V_35`, `V_61`, `V_100`, `V_108`, `V_126`,
+`V_135`, `V_142`, `V_203`, `V_211`, `V_217` — twelve slots each. **Every one of the eleven
+has exactly one store, and that store is `ldc.i4.0`.** No other value ever reaches them.
 
-The frames that carry no such delay are on other paths — reset, the buttons, the burst
-orderings — which have no per-nozzle timing. And no bank-B frame follows either array: the
-blow takes its gap from `kMluui6Jrs`, as §10.30 found.
+So both are all zeros, at all 132 sites, and:
 
-#### Three delay sources in one cycle, and only two have provenance
+```text
+Sleep(yKK7qJYNjd[n])   ==   Thread.Sleep(0)
+Sleep(PFE7MJ6ErV[n])   ==   Thread.Sleep(0)
+```
 
-| delay | source |
+`Thread.Sleep(0)` in .NET yields the rest of the thread's quantum. It is a **yield, not a
+wait**.
+
+⚠ **The first version of this section called them "tuned calibration nobody knew existed" and
+invoked `CLAUDE.md`'s rule about preserving tuned calibration.** They are an array of zeros.
+The per-nozzle *structure* is real; the content is not, and the structure was read as
+evidence of the content. That is the same over-reading as §10.28 and §10.30b, made one
+section after warning about it — and the tell was the same each time: a specific, dramatic
+claim resting on shape alone.
+
+#### The corrected cycle timing: **two** tunable delays, not four
+
+| delay | reality |
 |---|---|
-| `kMluui6Jrs` | 吹气 blow time — line 18 column 5 of the configuration ✅ |
-| `间隔时间` | the feeder row's own interval column ✅ |
-| `yKK7qJYNjd[n]` | ⚠ **written in `TanlDPq44`; source not traced** |
-| `PFE7MJ6ErV[n]` | ⚠ **written in `TanlDPq44`; source not traced** |
+| `kMluui6Jrs` | 吹气 blow time — line 18 column 5 ✅ **real** |
+| `间隔时间` | the feeder row's own interval column ✅ **real** |
+| `yKK7qJYNjd[n]` | **always 0** — a yield |
+| `PFE7MJ6ErV[n]` | **always 0** — a yield |
 
-⚠ **A lead, offered as a lead.** `fzku.txt` — the package library this project already parses
-— has columns 7 and 8 headed `取料延时` and `放料延时`, "pick delay" and "place delay", in
-milliseconds, and `smt_migration::package` already migrates them as `pick_delay_ms` and
-`place_delay_ms` (200 and 100 in the shipped data). The names match exactly, the unit domain
-matches, and twelve nozzles each carrying a different part is precisely why a *per-package*
-figure would be held in a *per-nozzle* array while in flight.
+⚠ **The `fzku.txt` lead is dead, not pending.** The previous version of this section proposed
+that the arrays were fed from `取料延时` / `放料延时` (columns 7 and 8, which
+`smt_migration::package` already migrates as 200 ms and 100 ms). Finding the writer was
+supposed to settle it. It did: the writer stores zero. Those columns are read into the
+vendor's UI and **do not reach this cycle**, so whatever they are for, it is not this.
 
-That fits well enough to be worth ten minutes of IL. ⚠ It is also exactly the shape of
-reasoning that produced §10.28 and §10.30b — plausible, specific, and built on nothing but
-coherence. **Finding where the two arrays are written settles it**; until then they are
-recorded as untraced, and `smt_migration::package` is not told it has found their home.
+#### What is actually true about the cycle's timing, and it is worth having
+
+**The vendor puts no delay at all between opening a nozzle's vacuum and moving Z**, and none
+between closing it and moving away. The only real pauses in a pick-place are the blow time
+and the feeder interval.
+
+⚠ That is a fact worth knowing before reproducing the cycle: a reimplementation that adds a
+settle delay there is *diverging from the machine's proven behaviour*, which may well be
+right — a vacuum needs time to seat — but is a decision to take deliberately rather than
+inherit. Either the board manages the settle itself, or the vendor never needed one.
+
+Two readings of why the arrays exist at all, and the IL cannot separate them: a design that
+was meant to be per-nozzle tunable and never was, or a deliberate `Sleep(0)` yield letting
+the UI thread breathe between a UDP send and the next move. The naming and the paired
+per-nozzle arrays fit the first.

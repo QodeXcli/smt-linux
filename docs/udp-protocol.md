@@ -3271,3 +3271,70 @@ vendor's reset path, so it waits forever and never had to know the number.
 cycle's main body, not in any inbound case. The flag is mostly managed by the cycle itself;
 the inbound messages are how it gets released when **no** cycle is running, which is exactly
 the situation after a reset.
+
+
+### 10.33 The valve polarity: strong evidence, and the one thing that fights it (2026-09-13)
+
+The `开真空` button is a toggle with two branches, and its caption is the lever:
+
+```text
+branch 1:  b2s8yt6mE0 = 1
+           Tf1h7afSud.Text = "关闭真空"      the button now offers to CLOSE
+           10188k  ->  :1000
+           001k … 0012k  ->  :2000
+
+branch 2:  b2s8yt6mE0 = 0
+           Tf1h7afSud.Text = "打开真空"      the button now offers to OPEN
+           10188q  ->  :1000
+           001q … 0012q  ->  :2000
+```
+
+#### Three behaviours say `k` is the **open** letter
+
+1. **The blow pulse.** `00<n+12>k` → wait the blow time → `00<n+12>q`. Read as open, puff,
+   close, and ends closed. Read the other way it is close, wait, open, and *stays* open,
+   which is not a puff at all.
+2. **`复位` and `XY轴回零` both send `001q`…`0012q`** before homing. All twelve shut before
+   the machine moves is the state you want; all twelve holding vacuum while it homes is not.
+3. **The toggle caption.** The branch that sends `k` then offers to *close* the vacuum, which
+   on the usual WinForms idiom means it has just opened it.
+
+Each is independent of the others, and all three land the same way.
+
+#### ⚠ And one thing fights it, from inside the same handler
+
+`真空泵打开` ("vacuum pump on") pairs with `10188q` (§10.11, twenty sites, no exception). But
+the branch above that appears to *open* the valves sends `10188k` — the pump's **off** letter
+— right beside them.
+
+That can be reconciled: `10188` might be an exhaust or vent rather than the suction pump, so
+that opening the nozzles and closing the vent happen together. ⚠ **But that is a new unproven
+claim introduced to save a reading**, which is exactly the move that produced two wrong
+mechanisms in this document already (§10.28, §10.30b). It is recorded and not leaned on.
+
+#### Where that leaves it
+
+Strong, circumstantial, and not settled. Three behaviours against one string pairing is a
+good bet, and a good bet is not what this project puts behind an air valve on a nozzle above
+a board.
+
+So the ambiguity was taken **out of the API** instead of resolved in it:
+
+- `encode_head_valve` took `on: bool`, mapping `on` → `q`. That parameter asserted the
+  *losing* reading, and a caller could not have known.
+- It now takes [`ValveSignal::K`] / [`ValveSignal::Q`] — **named after the letter on the
+  wire**. An enum spelled like the protocol cannot be wrong about the protocol's meaning.
+- `blow_pulse_sequence` is unchanged and remains the way to blow: it reproduces the vendor's
+  own pair and never needed the answer.
+
+⚠ The `⚠` on the old `bool` said the blow bank's polarity was unknown. It did not say the
+*vacuum* bank's was, because at the time `10188q` looked like it settled that. Half a warning
+is how a reader ends up confident about the wrong half.
+
+#### The test, and it is cheap
+
+Arm the console, send `001k`, and watch nozzle 1 — a finger near it is enough. Then send
+`001q`. One of the two pulls. ⚠ Pump state matters: if nothing happens on either, send
+`10188q` first and repeat. Nothing here moves an axis.
+
+That single observation settles the polarity, and with it the identity of `10188`.

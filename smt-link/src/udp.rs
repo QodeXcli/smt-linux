@@ -1276,31 +1276,73 @@ impl HeadValve {
 /// **distinct strings**, which is twelve valves × the two letters `q` and `k` — all of them
 /// bank [`ValveBankId::Vacuum`]. They never touch the blow bank.
 ///
-/// # ⚠ `on` means the letter `q`, and for the blow bank that is not known to mean "air"
+/// # ⚠ This takes a letter, not an on/off
 ///
-/// For [`ValveBankId::Vacuum`] the mapping is grounded: `10188q` is the pump and the
-/// vendor's own string beside it is `真空泵打开` ("vacuum pump on").
+/// It took `on: bool` until 2026-09-13, mapping `on` to `q` — and the evidence now points
+/// the other way, without settling it (`docs/udp-protocol.md` §10.33). [`ValveSignal`] is
+/// named after the wire spelling so that no caller can assert what nobody has measured.
 ///
-/// For [`ValveBankId::Blow`] it is **not**. The vendor emits `k` first, waits the blow time,
-/// then `q` — under `q` = on that is off, wait, on, and left on, which is the opposite shape
-/// to a puff. Either this family's polarity is inverted, or `k` fires the pulse and `q`
-/// returns the valve to its rest state. The IL cannot separate those two.
-///
-/// So a caller that wants a blow should use [`blow_pulse_sequence`] rather than deciding
-/// what `on` means here.
+/// A caller that wants a blow should use [`blow_pulse_sequence`], which reproduces the
+/// vendor's own pair and does not need the question answered.
 #[must_use]
-pub fn encode_head_valve(valve: HeadValve, on: bool) -> Vec<u8> {
-    let letter = if on { 'q' } else { 'k' };
-    format!("00{}{letter}", valve.wire_index()).into_bytes()
+pub fn encode_head_valve(valve: HeadValve, signal: ValveSignal) -> Vec<u8> {
+    format!("00{}{}", valve.wire_index(), signal.letter()).into_bytes()
+}
+
+/// Which letter to put on a valve frame.
+///
+/// ⚠ **Named after the letter, not after "on" and "off", on purpose.** This function took an
+/// `on: bool` until 2026-09-13, and that parameter asserted something this project cannot
+/// establish. See `docs/udp-protocol.md` §10.33: the evidence for which letter opens a valve
+/// is strong, circumstantial, and contradicts the pump's documented polarity inside the very
+/// handler it comes from. An enum named for the wire spelling cannot be wrong; a `bool` named
+/// `on` was wrong half the time in one of the two readings, and nothing in a review would
+/// have caught which half.
+///
+/// For a blow, use [`blow_pulse_sequence`], which reproduces the vendor's own pair and needs
+/// no answer to this question at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValveSignal {
+    /// The letter `k`.
+    ///
+    /// ⚠ **Probably "open"**, on three behaviours that only make sense that way: the blow
+    /// pulse is `k` → wait → `q`, which is a clean puff; `复位` and `XY轴回零` both send `q`
+    /// to all twelve before homing, which is the state you want before a machine moves; and
+    /// the `开真空` toggle sends `k` on the branch whose caption then offers to *close* the
+    /// vacuum.
+    K,
+    /// The letter `q`.
+    ///
+    /// ⚠ **Probably "closed"** — see [`ValveSignal::K`]. The one thing pulling the other way
+    /// is that `真空泵打开` ("vacuum pump on") pairs with `10188q`, and the toggle branch that
+    /// appears to *open* the valves sends `10188k` beside them. Saving the reading needs
+    /// `10188` to be something other than the suction pump, which is a new unproven claim,
+    /// so it is not used to prop up the old one.
+    Q,
+}
+
+impl ValveSignal {
+    /// The ASCII letter this signal puts on the wire.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            ValveSignal::K => 'k',
+            ValveSignal::Q => 'q',
+        }
+    }
 }
 
 /// The vendor's per-nozzle blow pulse, exactly as the placement cycle emits it — `k`, the
 /// blow time, then `q`, all to `:2000`.
 ///
-/// ⚠ **This exists so that nobody has to answer a question the IL cannot.** The order is
-/// `k` then `q`, which under `q` = on is off, wait, on — backwards for a puff. Reproducing
-/// the vendor's pair verbatim is correct whichever way the polarity actually runs; choosing
-/// an `on`/`off` for a blow valve is not.
+/// ⚠ **This exists so that nobody has to answer a question the IL cannot.** Reproducing the
+/// vendor's pair verbatim is correct whichever way the polarity runs; choosing an `on`/`off`
+/// for a blow valve is not.
+///
+/// The order `k` → wait → `q` is itself one of the three pieces of evidence that `k` is the
+/// *open* letter (§10.33): read that way it is open, puff, close, and ends closed. It is
+/// evidence for the reading rather than a puzzle about it — but this function does not
+/// depend on the answer either way, which is the point of it.
 ///
 /// # ⚠ One number in two places, and both must be honoured
 ///
@@ -2327,8 +2369,8 @@ mod tests {
     fn a_head_valve_is_the_letter_not_the_code() {
         let n1 = NozzleIndex::new(1).unwrap();
         let v1 = HeadValve::new(ValveBankId::Vacuum, n1);
-        assert_eq!(encode_head_valve(v1, true), b"001q");
-        assert_eq!(encode_head_valve(v1, false), b"001k");
+        assert_eq!(encode_head_valve(v1, ValveSignal::Q), b"001q");
+        assert_eq!(encode_head_valve(v1, ValveSignal::K), b"001k");
     }
 
     #[test]
@@ -2340,8 +2382,14 @@ mod tests {
         }
         // The two ends, spelled out as datagrams.
         let n12 = NozzleIndex::new(12).unwrap();
-        assert_eq!(encode_head_valve(HeadValve::new(ValveBankId::Vacuum, n12), true), b"0012q");
-        assert_eq!(encode_head_valve(HeadValve::new(ValveBankId::Blow, n12), true), b"0024q");
+        assert_eq!(
+            encode_head_valve(HeadValve::new(ValveBankId::Vacuum, n12), ValveSignal::Q),
+            b"0012q"
+        );
+        assert_eq!(
+            encode_head_valve(HeadValve::new(ValveBankId::Blow, n12), ValveSignal::Q),
+            b"0024q"
+        );
     }
 
     #[test]
@@ -2387,8 +2435,8 @@ mod tests {
         // the other drives a nozzle 10 000 steps.
         let lift = encode_head(HeadMode::Code00, HeadTarget::Lift(NozzleIndex::new(1).unwrap()), 1);
         assert_eq!(lift, b"001A");
-        assert_eq!(encode_head_valve(n1v, true), b"001q");
-        assert_ne!(lift, encode_head_valve(n1v, true));
+        assert_eq!(encode_head_valve(n1v, ValveSignal::Q), b"001q");
+        assert_ne!(lift, encode_head_valve(n1v, ValveSignal::Q));
     }
 
     #[test]

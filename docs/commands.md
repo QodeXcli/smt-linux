@@ -57,7 +57,7 @@ Twelve Z lifts, twelve rotations, twenty-four valves, the purge, the upper camer
 | `00<steps><A…N>` | nozzle *n*'s **lift**. Letters skip K and L | IL |
 | `00<steps><a…n>` | nozzle *n*'s **rotation**. Direction is the sign | IL |
 | `00<1…12>q` / `…k` | **vacuum**, nozzle 1…12 — bank A | IL |
-| `00<13…24>q` / `…k` | **blow-off**, nozzle 1…12. ⚠ polarity unresolved — see below | IL |
+| `00<13…24>q` / `…k` | **blow-off**, nozzle 1…12. ⚠ `k` is probably *open* — see below | IL |
 | `1022r` / `1032r` | purge enable / disable | IL |
 | `10<t>Q` | blow time → the board. ⚠ unit not established; **and the same figure is used host-side** as the gap inside each blow pulse | IL |
 | `1025q` / `1025k` | upper camera LED | IL |
@@ -133,10 +133,18 @@ sleep(blow time)        <- the SAME value that 10<t>Q sent to the board
 ⚠ One number, two roles — pulse length on the controller, wait on the host. Honour only one
 and you drift out of step with the board by the difference.
 
-⚠ **The polarity is unresolved.** `k` comes first and `q` last, which under `q` = on reads as
-off, wait, on, and left on — backwards for a puff. Either this family is inverted relative to
-the pump, or `k` fires and `q` returns to rest. The IL cannot tell. So this project emits the
-vendor's pair verbatim and does not offer an on/off for a blow valve.
+⚠ **The polarity is strongly indicated and not settled** (§10.33). Three independent
+behaviours say `k` is the **open** letter for the whole `00<n>` valve family — the puff shape,
+the all-`q` state both homing buttons set before moving, and the `开真空` toggle's caption.
+One thing fights it: `真空泵打开` pairs with `10188q`, and the branch that appears to open the
+valves sends `10188k` beside them.
+
+So the ambiguity was taken out of the API rather than resolved in it. `encode_head_valve`
+takes `ValveSignal::K` / `ValveSignal::Q`, **named after the letter**, and
+`blow_pulse_sequence` reproduces the vendor's pair without needing an answer.
+
+⚠ One observation settles it: arm the console, send `001k`, watch nozzle 1, then send `001q`.
+One of the two pulls. Nothing there moves an axis.
 
 ## ⚠ The board's protocol is bigger than the vendor's software
 

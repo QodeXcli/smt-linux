@@ -28,6 +28,7 @@ camera.
 | `00<±mm×100>x` / `…y` | relative X / Y jog | **captured** |
 | `20<x>x<y>y` | coordinated XY move | **captured** |
 | `101n` / `102n` | stop the X / Y jog | IL |
+| `106r` | **soft stop — sent to BOTH boards.** ⚠ inferred from the limit handler | IL |
 | `101g` | XY home | IL |
 | `10<1…100>f` | **speed percentage** — of line 4's top speed, not a speed | IL |
 | `71<v>S` / `72<v>S` | X / Y `高速度` top speed | IL |
@@ -81,8 +82,16 @@ indistinguishable to it. `MachineLink::recv_from` reports which board a datagram
 | `x,<Xpulses>,<Ypulses>,s` | position. ⚠ streamed at ~48 Hz **at rest too** | **captured** |
 | `z,<pulses>,s` | Z position, pulses | **captured** |
 | `z1` … `z12` | nozzle *n*'s Z reached zero — the only homing-progress signal | IL |
-| `ok` | **reset complete**. ⚠ lower case; `OK` is a different message | IL |
-| 24 others | `A B D P Z KK OK Ca Cb Cc d f k p by bc bk jt ok cf1` … ⚠ **undecoded** | — |
+| `ok` / `p` | **reset complete** — ⚠ *two* messages reach the same block | IL |
+| `OK` | the **link handshake** (`机头通信成功`). ⚠ differs from `ok` only by case | IL |
+| `x+` `x-` `y+` `y-` | a **hardware limit** tripped, naming axis and end | IL |
+| `jt` | `飞达弹起保护` — feeder bounce protection; handled like a limit | IL |
+| `B` / `P` | motion end — zeroes the Z display | IL |
+| `A` `Z` `f` | **no-ops**, probably vestigial | IL |
+| `by` | asks the host to widen the rails — ⚠ inbound message, outbound motion | IL |
+| `bc` | sends `1033r`, `10186q`, `10187q`, `10185k` | IL |
+| `cf1` `k` `d` `D` `Ca` `Cb` `Cc` `bk` | dispatch targets known, purpose thin | IL |
+| `KK` | ⚠ **not in the dispatch table** — where it came from is unestablished | — |
 
 ---
 
@@ -131,7 +140,9 @@ vendor's pair verbatim and does not offer an on/off for a blow valve.
 host-side comparison made before the datagram is built; no command in any band sends a limit
 to a controller. The only check on a wrong number is the one in whatever software is driving.
 
-⚠ **A stop over one link does not reach the other board.** Only the E-stop stops both.
+⚠ **`106r` reaches both boards** — it is the only datagram known to. ⚠ But it is *inferred*
+from the vendor's limit handler, never captured, and a datagram only asks a controller to
+stop. The E-stop cuts the motor power path whether or not a controller is listening.
 
 ⚠ The E-stop is fitted and cuts the motor power path, but it is single channel, has no
 external device monitoring and no guard interlock, and it **needs a person's hand**. Nothing

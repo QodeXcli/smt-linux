@@ -2834,3 +2834,117 @@ the vacuum bank and not for this one.
 ⚠ The residuals behind that caution are unchanged: the E-stop cuts the **motor** power path.
 It is single channel, has no external device monitoring, no guard interlock, and it needs a
 person's hand — and it is not obvious that it drops air at all.
+
+
+### 10.31 All 24 inbound tokens, and two of them change safety claims (2026-09-13)
+
+The inbound vocabulary is fully decoded. Two entries land on safety-relevant statements this
+project had been making, and one of those statements was false.
+
+#### The alarms — and the first stop that reaches both boards
+
+```text
+x+  x-  y+  y-      触发限位                    a limit tripped
+jt                  飞达弹起保护，单击解除保护   feeder bounce protection
+```
+
+All five run the same handler:
+
+```text
+Piq8VH7uXG = ...
+clb7o45D8W = ...          the in-flight flag
+"106r"  ->  :1000
+"106r"  ->  :2000
+```
+
+⚠ **`106r` is the first stop known to reach the head board.** Until today the console, its
+documentation and `encode_gantry_jog_stop` all said no head-board stop was known and the
+E-stop was the only thing that stopped both. That had become false. It is corrected under
+the rule in `docs/SAFETY-RESIDUALS.md`, with the entry written there first.
+
+⚠ **What is not claimed.** `106r` is read as a stop from *context* — the handler that sends
+it is the one that fires when a limit trips. Nothing was captured and no vendor string names
+it. So it is issued **alongside** `101n` / `102n`, never instead, and `encode_soft_stop_all`
+attempts every step even after one fails: a stop that gives up halfway because one link is
+down is the worst possible behaviour for that button.
+
+#### ⚠ The boards report limits — and the residual does not move
+
+`x+` / `x-` / `y+` / `y-` name which end of which axis, and they come **from a board**. So a
+hardware limit layer exists that the host binary alone could not reveal.
+
+That is genuinely reassuring and it changes **nothing** about
+`SafetyResidual::NoControllerSideTravelLimit`:
+
+> Reporting is not enforcing. A board that says "I hit the limit" into a socket nobody is
+> reading has enforced nothing.
+
+The stop is sent **by the host**, in response. Whether either board also stops itself cannot
+be read from the host's binary at any effort. Until that is measured on the machine, the
+chain from limit to stop is: board emits → network delivers → host alive → host parses →
+host sends `106r` over **two separate links**, either of which can be down independently.
+Five links, all software or network, standing where a wired limit input would be one.
+
+⚠ The residual text is unchanged and `SafetyResidual::AS_BUILT` is unchanged.
+
+#### Reset-complete has **two** messages
+
+```text
+ok  ->  IL_eb48d  ->  falls through to IL_eba48
+p   ->  IL_eba48  directly
+```
+
+Both reach the flag-clearing block. ⚠ A reader waiting only for `ok` can wait through a `p`
+that already said the machine was done. `Inbound::ResetComplete` now carries which word
+arrived — they mean the same thing, and they are kept apart because one was decoded a day
+after the other and the next surprise of that kind should be visible in a log.
+
+#### `OK` in capitals is the link handshake
+
+```text
+OK  ->  IL_eacb0
+        机头通信成功    head communication established
+        x2k7KxgQeQ = …  the upper board's liveness flag
+        机头失联        head lost
+        系统失联        system lost
+        连接成功        connected
+```
+
+⚠ So the two boards announce themselves with a word that differs from the reset-complete
+word **only by case**, on the same socket, on a receiver that never checks the sender.
+`parse_inbound` is case-sensitive and there is a test pinning both.
+
+#### The rest
+
+| token | what it does |
+|---|---|
+| `B` | zeroes the Z positions, renders `"0.00"` — motion end |
+| `P` | the same pattern at `IL_ebd6a` |
+| `A` `Z` `f` | jump to `IL_117d` → `ret`. **No-ops**, probably vestigial |
+| `Ca` `bk` | both to `E3v7xx6Uso` |
+| `Cb` | `Q2o7STT3sD` |
+| `Cc` | `Q2o7STT3sD`, `xEr78OrSCG` |
+| `D` | `oZv7dnRPIq`, `"f2"` |
+| `d` | `clb7o45D8W`, `"f2"` ×2, `BDm7rqJb4p` |
+| `cf1` | `1号触发` — trigger 1 |
+| `k` | the dialog `正在测试元件模板，请先抛料` |
+| `by` | `QjLYIfKdvV`, **`p032oDU5VJ`**, `"60"` |
+| `bc` | `1033r`, `10186q`, `10187q`, `10185k` — all to `:1000` |
+
+Two of those are worth pulling out.
+
+**`by` calls `p032oDU5VJ`** — the rail-width *open* subroutine, with the 60 mm bound. So a
+board can ask the host to widen the rails. ⚠ That is an inbound message that causes outbound
+**motion**, which is a shape worth knowing about before writing a receiver that acts on
+everything it decodes.
+
+**`bc` sends `10186q`, `10187q`, `10185k`** — the three unnamed gantry outputs from §10.26's
+start sequence, here in the *opposite* polarity to how the cycle start sends them
+(`10186k`, `10187q`, `10185q`). Still unidentified, but now known to be switched both ways
+by two different triggers.
+
+#### ⚠ One token unaccounted for
+
+`KK` was in the original 36-token list and is **not** in the dispatch table — it is never
+compared against `ldarg.1`. So it came into that list from somewhere else, and where is not
+established. It is carried as an undecoded word.

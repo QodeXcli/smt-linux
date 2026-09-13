@@ -952,6 +952,53 @@ pub fn vendor_start_sequence() -> Vec<SequenceStep> {
     ]
 }
 
+/// `106r` — the only stop known to reach **both** boards.
+///
+/// The vendor sends it to `:1000` and then `:2000` from the handler shared by all five of
+/// its alarm messages: `x+`, `x-`, `y+`, `y-` (`触发限位`, "limit triggered") and `jt`
+/// (`飞达弹起保护`, feeder bounce protection). See [`encode_soft_stop_all`].
+pub const SOFT_STOP_BOTH_BOARDS: &str = "106r";
+
+/// Stop everything this software knows how to stop: the gantry's two jog stops, then
+/// `106r` to **both** boards.
+///
+/// ⚠ **Until 2026-09-13 this project said the head board had no known stop** — in the
+/// console, in [`encode_gantry_jog_stop`], and in `docs/OPERATOR-CONSOLE.md`. That sentence
+/// had become false. It is changed here under the rule in `docs/SAFETY-RESIDUALS.md`, with
+/// an entry in that file written first.
+///
+/// ⚠ **`106r` is read as a stop from context, not from a capture or a vendor string.** The
+/// handler that sends it is the one that fires when a limit trips. So it is issued
+/// *alongside* `101n` / `102n`, never instead of them, and nothing here weakens what the
+/// E-stop is for: a datagram asks a controller to stop, and the E-stop cuts the motor power
+/// path whether or not any controller is listening.
+///
+/// ⚠ The E-stop remains single channel, with no external device monitoring and no guard
+/// interlock, and it **needs a person's hand**.
+#[must_use]
+pub fn encode_soft_stop_all() -> Vec<SequenceStep> {
+    let mut steps: Vec<SequenceStep> = [Axis::X, Axis::Y]
+        .into_iter()
+        .filter_map(|a| {
+            encode_gantry_jog_stop(a).map(|p| SequenceStep {
+                controller: ControllerId::Gantry,
+                payload: String::from_utf8_lossy(&p).into_owned(),
+                what: "stop the gantry jog",
+                pause: Duration::ZERO,
+            })
+        })
+        .collect();
+    for controller in [ControllerId::Gantry, ControllerId::Head] {
+        steps.push(SequenceStep {
+            controller,
+            payload: SOFT_STOP_BOTH_BOARDS.to_owned(),
+            what: "soft stop (inferred from the vendor's limit-alarm handler)",
+            pause: Duration::ZERO,
+        });
+    }
+    steps
+}
+
 /// `102w` to the head board — the vendor's `Z轴回零` ("Z axes return to zero") button,
 /// which sends exactly this one datagram and nothing else.
 pub const HEAD_Z_RETURN_TO_ZERO: &str = "102w";
@@ -1591,10 +1638,16 @@ pub fn encode_gantry_high_speed(axis: Axis, value: i64) -> Option<Vec<u8>> {
 /// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
 /// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
 ///
-/// `None` for Z and R: the head board's stop is not among the datagrams recovered so
-/// far. ⚠ That gap is worth stating plainly rather than filling — a stop that is not
-/// known is not a stop that can be issued, and on this machine the thing that actually
-/// stops both boards is the E-stop, which needs a person's hand.
+/// `None` for Z and R: this is the *gantry jog's* stop and there is no per-axis head
+/// equivalent.
+///
+/// ⚠ **This note used to say "the head board's stop is not among the datagrams recovered"
+/// and that the E-stop was the only thing stopping both boards.** The first half is no
+/// longer true — `106r` reaches both ([`encode_soft_stop_all`]) — and it is changed under
+/// the rule in `docs/SAFETY-RESIDUALS.md`, recorded there first. The second half is left
+/// standing in a narrower form: a datagram asks a controller to stop, and only the E-stop
+/// cuts the motor power path whether or not a controller is listening. It is single
+/// channel, unmonitored, unguarded, and needs a person's hand.
 ///
 /// The reading "release the button" → "stop" follows from the handler being a
 /// `MouseEventArgs` release on a jog button; it has not been confirmed on the wire.
@@ -1899,15 +1952,60 @@ pub enum Inbound {
     /// Until this word arrives the vendor's software refuses further commands with
     /// `设备正在执行命令，请停止后再执行此操作` and `贴头正在复位，请稍后！`.
     ///
-    /// ⚠ **`OK` in upper case is a different message** with its own dispatch target
-    /// (`IL_eacb0`), and it is *not* decoded. Matching case-insensitively here would merge
-    /// two distinct signals into one. It stays an [`Inbound::Word`].
+    /// ⚠ **`OK` in upper case is a different message entirely** — see
+    /// [`Inbound::LinkEstablished`]. Matching case-insensitively would merge two unrelated
+    /// signals.
+    ///
+    /// ⚠ **And `ok` is not the only message that reaches this block.** `p` jumps straight to
+    /// `IL_eba48`, the same flag-clearing code that `ok` falls through into. Two messages,
+    /// one meaning — a reader that waits only for `ok` can wait through a `p` that already
+    /// said the machine was done. Both decode to this variant; [`Inbound::reset_word`]
+    /// says which arrived.
     ///
     /// ⚠ And two host-side guards in the vendor can skip the clearing block entirely —
     /// `OLtNK6Gbbf.Checked` and `tdEsqv6PlT != 0`. So even in their software, receiving
     /// this word does not guarantee the flags were cleared. `OLtNK6Gbbf` is an
     /// unidentified checkbox. See `docs/udp-protocol.md` §10.27.
-    ResetComplete,
+    ResetComplete {
+        /// Which word arrived — `"ok"` or `"p"`. They mean the same thing and are kept
+        /// apart because one of them was decoded a day later than the other, and the next
+        /// surprise of that kind should be visible in a log rather than folded away.
+        word: &'static str,
+    },
+    /// `OK` — **upper case** — the link handshake, not a reset completion.
+    ///
+    /// Its dispatch target `IL_eacb0` is where the vendor sets `x2k7KxgQeQ`, the upper
+    /// board's liveness flag, and where its connection strings live: `机头通信成功` ("head
+    /// communication established"), `机头失联` ("head lost"), `系统失联` ("system lost"),
+    /// `连接成功` ("connected").
+    ///
+    /// ⚠ So the two boards announce themselves on the same socket with a word that differs
+    /// from the reset-complete word **only by case**. `parse_inbound` is case-sensitive and
+    /// there is a test pinning both.
+    LinkEstablished,
+    /// `x+` / `x-` / `y+` / `y-` — a **hardware limit** tripped, and which end of which axis.
+    ///
+    /// ⚠ The vendor's handler for these (and for `jt`) sets its in-flight flag and sends
+    /// `106r` to **both** boards. So a limit hit is a message the board sends and a stop the
+    /// *host* issues in response.
+    ///
+    /// ⚠ **This does not relax
+    /// [`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`].**
+    /// Reporting is not enforcing. Whether either board also stops itself on a limit cannot
+    /// be read from the host's binary at any effort, and until it is measured the chain from
+    /// limit to stop runs: board emits → network delivers → host is alive → host parses →
+    /// host sends `106r` over two separate links. Five links where a wired limit input would
+    /// be one. See `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+    LimitTripped {
+        /// `'x'` or `'y'`.
+        axis: char,
+        /// `true` for the `+` end, `false` for `-`.
+        positive: bool,
+    },
+    /// `jt` — `飞达弹起保护`, "feeder bounce protection; click to clear".
+    ///
+    /// Handled identically to a limit trip, including the `106r` to both boards.
+    FeederBounceProtection,
     /// One of the other bare words the vendor's receiver matches exactly. Carried
     /// verbatim because 24 of the 36 have no decoded meaning yet, and a message whose
     /// meaning is unknown is still evidence that it arrived.
@@ -1943,11 +2041,19 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
             }
         }
     }
-    // ⚠ Case-sensitive on purpose: `OK` is a different message with a different dispatch
-    // target in the vendor's receiver, and merging them would erase a distinction the
-    // original draws.
-    if text == "ok" {
-        return Some(Inbound::ResetComplete);
+    // ⚠ Case-sensitive on purpose: `OK` is the link handshake and `ok` is reset-complete,
+    // two unrelated signals differing only by case in the vendor's own receiver.
+    match text {
+        "ok" => return Some(Inbound::ResetComplete { word: "ok" }),
+        // `p` jumps straight to the same flag-clearing block that `ok` falls through into.
+        "p" => return Some(Inbound::ResetComplete { word: "p" }),
+        "OK" => return Some(Inbound::LinkEstablished),
+        "jt" => return Some(Inbound::FeederBounceProtection),
+        "x+" => return Some(Inbound::LimitTripped { axis: 'x', positive: true }),
+        "x-" => return Some(Inbound::LimitTripped { axis: 'x', positive: false }),
+        "y+" => return Some(Inbound::LimitTripped { axis: 'y', positive: true }),
+        "y-" => return Some(Inbound::LimitTripped { axis: 'y', positive: false }),
+        _ => {}
     }
     if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
         if let Some(idx) = NozzleIndex::new(n) {
@@ -2276,10 +2382,35 @@ mod tests {
 
     #[test]
     fn lowercase_ok_is_reset_complete_and_uppercase_ok_is_not() {
-        assert_eq!(parse_inbound(b"ok"), Some(Inbound::ResetComplete));
-        // ⚠ `OK` dispatches somewhere else entirely in the vendor's receiver. Folding
-        // case here would merge two distinct signals into one.
-        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
+        assert_eq!(parse_inbound(b"ok"), Some(Inbound::ResetComplete { word: "ok" }));
+        // ⚠ `p` reaches the SAME flag-clearing block, by a direct jump rather than a
+        // fall-through. A reader waiting only for `ok` can wait through a `p` that
+        // already said the machine was done.
+        assert_eq!(parse_inbound(b"p"), Some(Inbound::ResetComplete { word: "p" }));
+        // ⚠ `OK` is the link handshake -- a different signal differing only by case.
+        assert_eq!(parse_inbound(b"OK"), Some(Inbound::LinkEstablished));
+    }
+
+    #[test]
+    fn a_limit_trip_names_its_axis_and_its_end() {
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::LimitTripped { axis: 'x', positive: true }));
+        assert_eq!(
+            parse_inbound(b"y-"),
+            Some(Inbound::LimitTripped { axis: 'y', positive: false })
+        );
+        assert_eq!(parse_inbound(b"jt"), Some(Inbound::FeederBounceProtection));
+    }
+
+    #[test]
+    fn the_soft_stop_reaches_both_boards() {
+        let steps = encode_soft_stop_all();
+        // The gantry jog stops first, then 106r to each board.
+        let tail: Vec<(ControllerId, &str)> =
+            steps[2..].iter().map(|s| (s.controller, s.payload.as_str())).collect();
+        assert_eq!(tail, vec![(ControllerId::Gantry, "106r"), (ControllerId::Head, "106r")]);
+        // ⚠ 106r is issued ALONGSIDE the jog stops, never instead of them.
+        assert_eq!(steps[0].payload, "101n");
+        assert_eq!(steps[1].payload, "102n");
     }
 
     #[test]
@@ -2533,10 +2664,14 @@ mod tests {
         // classified as an undecoded word -- while the nozzles were descending.
         assert_eq!(parse_inbound(b"z,-8217,s"), Some(Inbound::ZPosition { pulses: -8217 }));
         assert_eq!(parse_inbound(b"z,0,s"), Some(Inbound::ZPosition { pulses: 0 }));
-        // 24 of the 36 words have no decoded meaning. Carrying them verbatim is the
-        // point: a message nobody understands is still evidence that it arrived.
-        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
-        assert_eq!(parse_inbound(b"x+"), Some(Inbound::Word("x+".to_owned())));
+        // ⚠ `OK` and `x+` were undecoded words until 2026-09-13 and this test asserted
+        // that. They are decoded now -- the link handshake and a hardware limit trip -- so
+        // the assertions move rather than the meaning being folded away.
+        assert_eq!(parse_inbound(b"OK"), Some(Inbound::LinkEstablished));
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::LimitTripped { axis: 'x', positive: true }));
+        // What remains genuinely undecoded is still carried verbatim: a message nobody
+        // understands is still evidence that it arrived.
+        assert_eq!(parse_inbound(b"cf1"), Some(Inbound::Word("cf1".to_owned())));
         assert_eq!(parse_inbound(b""), None);
     }
 

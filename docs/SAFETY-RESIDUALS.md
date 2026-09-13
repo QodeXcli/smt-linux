@@ -304,3 +304,66 @@ measures it is the machine. Everything recovered from that binary is a hypothesi
 behaviour until the machine has been watched doing it — with the nozzles clear, the work
 removed, and a hand on the E-stop, which is single-channel, unmonitored, unguarded, and
 needs a person.
+
+---
+
+## 2026-09-13 — the boards report limit hits, and a stop that reaches both
+
+Two findings from the vendor's inbound dispatch table, both safety-relevant, and they pull
+in opposite directions. Recorded here **before** any `⚠` note elsewhere was touched, as this
+file's own rule requires.
+
+### A stop that reaches both boards: `106r`
+
+Five inbound messages — `x+`, `x-`, `y+`, `y-` (`触发限位`, "limit triggered") and `jt`
+(`飞达弹起保护`, feeder bounce protection) — all run the same handler, and it ends:
+
+```text
+"106r"  ->  :1000
+"106r"  ->  :2000
+```
+
+**This is the first stop known to reach the head board.** Until today this project stated,
+in the console, in `encode_gantry_jog_stop` and in `docs/OPERATOR-CONSOLE.md`, that the head
+board had no known stop and the E-stop was the only thing that stopped both. That sentence
+had become false, and this file's rule says a false safety note is worse than none — so the
+notes are being changed to track it, with this entry as the record.
+
+⚠ **What is not being claimed.** `106r` is read as a stop from *context*: the handler that
+sends it is the one that fires when a limit trips. Nothing has been captured, and no vendor
+string names it. It is added **alongside** `101n` / `102n`, never in place of them, and the
+E-stop paragraph stays exactly as it is — the E-stop cuts the motor power path, and a
+datagram cannot.
+
+### The boards report limit hits — and this does **not** relax `NoControllerSideTravelLimit`
+
+`x+` / `x-` / `y+` / `y-` name which end of which axis tripped, and they come **from** a
+board. So a hardware limit layer exists that the IL alone could not show: micro-switches or
+sensors, wired to a controller.
+
+⚠ **The residual stands unchanged, and the distinction is the whole point.** What was
+established (§10.16) is that no command in any parameter band carries a travel limit to
+either board, and that the vendor's soft limits are a host-side `bge.un` evaluated before a
+datagram is built. What is established today is that a board **reports** a limit hit. The
+stop that follows is sent **by the host**, in response.
+
+> Reporting is not enforcing. A board that says "I hit the limit" into a socket nobody is
+> reading has enforced nothing.
+
+Whether either board *also* stops itself on a limit is **not known** and cannot be read from
+the host's binary at any effort. Until it is measured on the machine, the residual is exactly
+as true as it was: if the host is wedged, crashed, or simply not listening, nothing in this
+chain stops the axis.
+
+⚠ And the chain is longer than it looks. A limit hit now depends on: the board emitting,
+the network delivering, the host being alive, the host parsing, and the host sending `106r`
+to both boards over two separate links — either of which can be down independently. Five
+links, all of them software or network, standing where a wired limit input would be one.
+
+### What this changes in the code
+
+- `encode_soft_stop_all` and the console's STOP now send `106r` to **both** boards after the
+  gantry's `101n` / `102n`.
+- `Inbound::LimitTripped` is a typed message rather than an undecoded word, so a limit hit
+  is visible on the console's face instead of as a letter in a list.
+- No residual text is softened. `SafetyResidual::AS_BUILT` is unchanged.

@@ -34,7 +34,7 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_high_speed, encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound,
+    encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
     parse_telemetry, vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink,
     ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT,
     UNITS_PER_MM,
@@ -79,7 +79,15 @@ struct Live {
     /// 2026-09-13 it was one of the 24 undecoded words. If a reset is commanded and this
     /// stays empty, the board is not reporting completion — which is a fact about the
     /// board, not about either piece of software.
-    reset_complete: Option<Instant>,
+    reset_complete: Option<(Instant, &'static str)>,
+    /// When the board last said `OK` — the link handshake. ⚠ A different message from `ok`,
+    /// differing only by case.
+    link_established: Option<Instant>,
+    /// The last hardware limit the board reported, and when.
+    ///
+    /// ⚠ The board **reports**; the host is what stops. Whether either board also stops
+    /// itself is not known, so `SafetyResidual::NoControllerSideTravelLimit` stands.
+    limit_tripped: Option<(Instant, String)>,
     /// Every distinct inbound word, counted, with when it was first and last heard.
     ///
     /// This is the sensor-mapping instrument. 24 of the 36 words the boards send have no
@@ -196,7 +204,17 @@ fn main() {
                             }
                         }
                         Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
-                        Inbound::ResetComplete => l.reset_complete = Some(Instant::now()),
+                        Inbound::ResetComplete { word } => {
+                            l.reset_complete = Some((Instant::now(), word));
+                        }
+                        Inbound::LinkEstablished => l.link_established = Some(Instant::now()),
+                        Inbound::LimitTripped { axis, positive } => {
+                            let w = format!("{axis}{}", if positive { '+' } else { '-' });
+                            l.limit_tripped = Some((Instant::now(), w));
+                        }
+                        Inbound::FeederBounceProtection => {
+                            l.limit_tripped = Some((Instant::now(), "jt (feeder)".to_owned()));
+                        }
                         Inbound::ZeroReached(n) => {
                             if !l.z_zeroed.contains(&n.get()) {
                                 l.z_zeroed.push(n.get());
@@ -347,23 +365,34 @@ fn route(
             // simple: this button always does the same thing.
             let mut s = state.lock().unwrap();
             let mut sent = Vec::new();
-            for axis in [Axis::X, Axis::Y] {
-                if let Some(payload) = encode_gantry_jog_stop(axis) {
-                    match s.link.send_raw(ControllerId::Gantry, &payload) {
-                        Ok(()) => sent.push(String::from_utf8_lossy(&payload).into_owned()),
-                        Err(e) => {
-                            s.last = format!("STOP failed: {e} — use the E-stop");
-                            return ("502 Bad Gateway", "application/json", status_json_locked(&s));
-                        }
+            let mut failed = Vec::new();
+            // ⚠ Every step is attempted even if an earlier one fails. A stop that gives up
+            // halfway because one link is down is the worst possible behaviour for this
+            // button: the other board is still moving and nothing was said about it.
+            for step in encode_soft_stop_all() {
+                match s.link.send_raw(step.controller, step.payload.as_bytes()) {
+                    Ok(()) => sent.push(step.payload),
+                    Err(e) => {
+                        failed.push(format!("{} to {:?}: {e}", step.payload, step.controller))
                     }
                 }
             }
-            s.last = format!(
-                "STOP sent ({}) — gantry only. The head board has no known stop; \
-                 the E-stop is the only thing that stops both.",
-                sent.join(" ")
-            );
-            ("200 OK", "application/json", status_json_locked(&s))
+            s.last = if failed.is_empty() {
+                format!(
+                    "STOP sent ({}). 106r goes to BOTH boards \u{2014} but it is inferred \
+                     from the vendor's limit handler, not captured. The E-stop is still the \
+                     only thing that cuts motor power whether or not a controller listens.",
+                    sent.join(" ")
+                )
+            } else {
+                format!(
+                    "STOP PARTIAL \u{2014} sent ({}); FAILED ({}). USE THE E-STOP.",
+                    sent.join(" "),
+                    failed.join("; ")
+                )
+            };
+            let code = if failed.is_empty() { "200 OK" } else { "502 Bad Gateway" };
+            (code, "application/json", status_json_locked(&s))
         }
         ("POST", "/api/sequence") => {
             // Each of these is the vendor's own button, step for step. They are named
@@ -781,8 +810,12 @@ fn status_json_locked(s: &State) -> String {
         Err(_) => (None, None, 0, None),
     };
     let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
-    let reset_ok_ms =
-        s.live.lock().ok().and_then(|l| l.reset_complete).map(|t| t.elapsed().as_millis());
+    let reset_ok = s.live.lock().ok().and_then(|l| l.reset_complete);
+    let reset_ok_ms = reset_ok.map(|(t, _)| t.elapsed().as_millis());
+    let reset_ok_word = reset_ok.map(|(_, w)| w);
+    let limit = s.live.lock().ok().and_then(|l| l.limit_tripped.clone());
+    let limit_ms = limit.as_ref().map(|(t, _)| t.elapsed().as_millis());
+    let limit_word = limit.map(|(_, w)| w);
     let (zeroed, words, signals, watching_ms) = match s.live.lock() {
         Ok(l) => (
             l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
@@ -807,7 +840,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"reset_ok_word":{},"limit_ms":{},"limit_word":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -826,6 +859,9 @@ fn status_json_locked(s: &State) -> String {
         signals,
         watching_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         reset_ok_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        reset_ok_word.map_or_else(|| "null".to_owned(), json_str),
+        limit_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
@@ -1038,10 +1074,24 @@ the ruler is what proves the scale.</div>
 
   <div class="card span">
     <h2>What the board is saying</h2>
-    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete (<code>ok</code>) — never heard</div>
+    <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
+    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
+    <div class="note"><strong>The board reports hardware limits.</strong>
+      <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
+      which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
+      answers all five by sending <code>106r</code> to both boards, and so does the STOP
+      button here.
+      <br>⚠ <strong>This does not mean a board enforces a limit.</strong> The board
+      <em>reports</em>; the host is what stops. Whether either board also stops itself is
+      unknown, so the chain runs board → network → host alive → host parses → host sends
+      <code>106r</code> over two separate links. Five links where a wired limit input would
+      be one.
+      <br>⚠ <strong>Reset complete has two words</strong>, <code>ok</code> and <code>p</code>;
+      both reach the same block in the vendor's receiver. <code>OK</code> in capitals is
+      something else entirely — the link handshake.</div>
     <div class="note"><strong><code>ok</code> is the board saying a reset finished.</strong>
       The vendor's software will not accept another command until it arrives — it clears the
       "a command is in flight" and "the head is resetting" flags that gate every button.
@@ -1243,8 +1293,15 @@ function paint(s){
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
 
   document.getElementById('resetok').textContent = s.reset_ok_ms === null
-    ? 'Reset complete (ok) \u2014 never heard'
-    : 'Reset complete (ok) \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+    ? 'Reset complete \u2014 never heard'
+    : 'Reset complete \u2014 "' + s.reset_ok_word + '" '
+      + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+
+  const lim = document.getElementById('limit');
+  lim.textContent = s.limit_ms === null
+    ? 'Limit \u2014 none reported'
+    : 'LIMIT ' + s.limit_word + ' \u2014 ' + (s.limit_ms / 1000).toFixed(1) + ' s ago';
+  lim.style.color = s.limit_ms === null ? '' : 'var(--bad, #f66)';
 
   const sigs = s.signals || [];
   const body = document.querySelector('#sigs tbody');

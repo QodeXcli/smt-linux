@@ -35,7 +35,8 @@ away from an armed console, disarm it first.
 
 | panel | what it does |
 |---|---|
-| **STOP** | Sends `101n` / `102n` to the gantry. ⚠ Gantry **only** — no head-board stop is known. The E-stop is the only thing that stops both. |
+| **STOP** | Sends `101n` / `102n` to the gantry, then **`106r` to both boards**. ⚠ This row said "gantry only, no head-board stop is known" until 2026-09-13; that became false and is corrected under the rule in `docs/SAFETY-RESIDUALS.md`, recorded there first. ⚠ `106r` is *inferred* from the vendor's limit handler, not captured, and every step is attempted even if one fails. The E-stop is still the only thing that cuts motor power whether or not a controller is listening. |
+| **Limit** | The board reports `x+`/`x-`/`y+`/`y-` when a hardware limit trips. ⚠ Reporting is not enforcing — the *host* is what stops, so `NoControllerSideTravelLimit` stands. |
 | **Arm** | The gate above. The whole page gets a red outline while armed. |
 | **Gantry jog** | X/Y by the selected step. Home returns to the tracked origin. |
 | **Gantry speed** | Sends `10<percent>f` — the vendor's own `速度调节` box. ⚠ This console never sent it before 2026-09-12, so the board had been moving at whatever the vendor software last set, which is the likeliest reason jogs crawl. It is a speed for motion with no controller-side travel limit behind it: start low. |

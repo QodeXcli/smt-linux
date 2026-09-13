@@ -201,9 +201,15 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `121` or `120` depending on it. Only the board can answer the first two.
   - **The rail-width mapping**: `10<units>B` is the command; board size → width is not.
   - **The board-size / rail-adjust handler** `It1dyKDBuC`, unopened.
-  - **`rGmQGKm0Z`, the placement cycle itself**, unopened — the method that turns a job into
-    motion. `docs/udp-protocol.md` §10.25 opened the handler that *calls* it and stopped
-    there. This is the natural next one.
+  - ~~`rGmQGKm0Z`, the placement cycle itself~~ **opened 2026-09-13** (§10.26): seven
+    datagrams ending `101r` to **both** boards. What is still unopened is what makes the
+    board emit `z1`…`z12`, and the reset-complete block in `TanlDPq44` reached by
+    fall-through — the two things that would let a homing be *watched* rather than timed.
+  - **Three unnamed gantry outputs**: `10185q`, `10186k`, `10187q`, sent at the start of
+    every placement cycle, in no band and in no valve family.
+  - ⚠ **The pump's state contradicts itself between two vendor buttons.** `复位` sends
+    `10188q` (on); `手动启动` sends `10188k` (off). Both are asserted in tests so neither
+    can be quietly tidied to match the other.
   - **Machine-state gates.** `smt_app::gates` checks the plan and the data; the vendor also
     refuses to start a run on eleven facts about the machine *now* (homed, not already
     running, not paused, both links up, no limit alarm, not mid-reset). ⚠ Named in

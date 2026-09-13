@@ -2320,3 +2320,111 @@ exist to prevent.
 
 `rGmQGKm0Z`, the placement cycle itself. That is the method that turns a job into motion, and
 it is the natural next one.
+
+
+### 10.26 `手动启动` — the start of a placement cycle (2026-09-13)
+
+`rGmQGKm0Z` is the Click handler of `手动启动` ("manual start"), internally `button开始`.
+Three other methods call it: `e37IOrDLZA` (§10.25), `m2MKT1upNN` and `Tj4d1BIEHR`.
+
+#### The preconditions, and a third instance of the same shape
+
+```text
+XLq7g44Fyy && x2k7KxgQeQ  ->  请打开网络！              both boards
+CpfEw46JMR                ->  请先登录！
+                          ->  正在测试元件模板，请先抛料  testing a part template
+                          ->  限位报警，请先复位解除报警  limit alarm
+Z1..Z12 at origin?        ->  if not: calls rM4IMQyT54, dialog, return
+                          ->  请先复位机器！
+u7f77mEoFH / pZmnn3wIw8   ->  mid-reset
+```
+
+⚠ **This is the third handler that calls `rM4IMQyT54` itself** — sending `102w` and homing
+twelve Z axes — before showing a dialog and returning. `WP9KWJGpel`, `e37IOrDLZA` and now
+`rGmQGKm0Z`. Together with §10.11's purge-at-startup, four places where the vendor's UI
+moves or actuates the machine out of an event path.
+
+#### The sequence
+
+```text
+DQZ8LY73Gh = 1                    "automatic placement running" set
+
+10188k    :1000    sleep 8        vacuum pump OFF
+1025q     :2000    sleep 8        upper camera LED on
+                   sleep 8
+  ... Mark template + flight calibration data loaded here ...
+  当前行数据不全，请检查!            current row's data incomplete
+  打开Mark点模板失败...
+  打开飞行标定数据失败...
+
+10186k    :1000    sleep 8
+10187q    :1000    sleep 8
+10185q    :1000    sleep 8
+101r      :2000
+101r      :1000
+
+aVGwKD98Oa = 0                    pause flag cleared
+```
+
+⚠ **Seven sends are listed; the source report's summary said eight.** The bare
+`Thread.Sleep(8)` sits exactly where the template loading happens, so either a send was
+elided there or the summary counted the sleep. `vendor_start_sequence` emits the seven that
+can be read and says so. A single capture of this button settles it.
+
+#### Three things worth pulling out
+
+**`101r` goes to both boards, back to back, with no pause.** That fits the gap rule — the
+vendor pauses only between frames to the *same* board — and it is the first datagram found
+that both controllers must hear. ⚠ "Start / run" is read from its position as the sequence's
+last act. That is an inference from position, the same kind `101w` rests on, and it is not
+confirmed.
+
+**The vacuum pump goes OFF at the start of a cycle.** `10188k` is the first datagram here,
+and `复位` sends `10188q` on the same pump. The two buttons leave it in opposite states.
+Recorded, not reconciled — there is a test asserting both, so nobody can tidy one to match
+the other.
+
+⚠ **`10185q`, `10186k`, `10187q` have no decoded meaning at all.** Not in any parameter
+band, not in the valve family, unnamed anywhere. The encoder emits them because the vendor
+does.
+
+#### The three buttons, complete
+
+```text
+复位          c95pJlefH    16 datagrams, ends 101w        -> homing
+从当前行运行   e37IOrDLZA   sets the row pointer           -> calls rGmQGKm0Z
+手动启动      rGmQGKm0Z    7 datagrams, ends 101r x2      -> placement begins
+```
+
+All three, plus `WP9KWJGpel`, carry the same twelve-Z guard.
+
+#### ⚠ What this does and does **not** explain about the machine's behaviour
+
+The source report drew a line from the twelve-Z guard to the owner's symptom — "afterwards
+the commands do not work". **That line holds for the vendor's software and not for ours**,
+and the difference is worth stating precisely rather than accepting a satisfying answer:
+
+- **The guard is host-side.** It lives in the vendor's handlers. This project's console has
+  no such guard, so it cannot be what silently swallows a jog sent from our console. A
+  symptom seen on our console is not explained by a check in software that is not running.
+
+- **What it does establish is sharper, and it is a fact about the wire.** The vendor's own
+  X/Y jog handlers refuse to move unless all twelve Z axes report origin. So **the vendor
+  never sends an X/Y jog while the head is off origin** — and that is a combination this
+  console can produce and their software cannot. If either board has any state around it, we
+  are the first to drive it there.
+
+That is a hypothesis with a test, and the test costs nothing: home the head with `102w`,
+wait for `z1`…`z12`, and only then jog. If jogs stop stalling, the board has a state the
+vendor's guard was hiding. If they still stall, this is not it, and the hypothesis is spent
+rather than left to linger.
+
+⚠ It is written down as a hypothesis because that is what it is. The satisfying version —
+"the twelve-Z guard explains the stall" — is wrong about which software is running, and a
+wrong explanation that fits the symptom is worse than an open question, because nobody looks
+further.
+
+#### Still open, and unchanged since it was first asked
+
+What makes the board emit `z1`…`z12`, and the reset-complete block in `TanlDPq44` reached by
+fall-through. Both need a fresh session on the IL.

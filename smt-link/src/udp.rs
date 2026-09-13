@@ -848,6 +848,78 @@ fn join4(v: [i64; 4]) -> String {
     v.iter().map(i64::to_string).collect::<Vec<_>>().join("")
 }
 
+/// The vendor's `手动启动` ("manual start") button — `rGmQGKm0Z`, `button开始` — as the
+/// datagrams it sends, in order.
+///
+/// ⚠ **Seven are listed here and the source report's summary line said eight.** The report's
+/// own step listing shows seven sends plus one `Thread.Sleep(8)` that carries no datagram,
+/// sitting exactly where the handler loads the Mark template and the flight-calibration
+/// data. So either a send was elided in the listing at that point, or the summary counted
+/// the bare sleep. Seven is what can be read; the discrepancy is recorded rather than
+/// resolved by picking the more convenient number, and it is precisely the gap a capture of
+/// this button would settle in one run.
+///
+/// This is the third and last of the vendor's three top-level buttons:
+///
+/// | button | handler | datagrams | ends with |
+/// |---|---|---|---|
+/// | `复位` reset | `c95pJlefH` | 16 | `101w` → homing |
+/// | `从当前行运行` run from current row | `e37IOrDLZA` | 1 | sets the row pointer, calls the next |
+/// | `手动启动` manual start | `rGmQGKm0Z` | 8 | `101r` to **both** boards |
+///
+/// # ⚠ Two things in this sequence contradict what came before it
+///
+/// **The vacuum pump goes OFF here.** `10188k` is the first datagram. The reset button
+/// sends `10188q` and turns the same pump **on**. So the pump's state at the start of a
+/// placement cycle is the opposite of its state after a reset, and neither this crate nor
+/// the IL says why. Recorded, not reconciled.
+///
+/// **`101r` goes to both boards back to back with no pause.** That fits the gap rule
+/// (§10.20: the vendor pauses only between frames to the *same* board) and it is the first
+/// datagram found that both controllers must hear. Its meaning is read as "start / run"
+/// from its position as the sequence's last act — ⚠ an inference from position, the same
+/// kind that `101w` rests on, and not confirmed.
+///
+/// ⚠ `10185q`, `10186k` and `10187q` are three gantry outputs with **no decoded meaning at
+/// all**. They are not in any band, not in the valve family, and nothing names them. This
+/// function emits them because the vendor does; it cannot say what they switch.
+///
+/// # ⚠ Why there is no console button for this
+///
+/// The eight datagrams are only the *opening* of a placement cycle — the motion comes from
+/// the host loop afterwards. Sending them on this machine today would start a cycle with no
+/// job loaded, no valve→nozzle map, and a Z lift scale that has never been measured. The
+/// sequence is recorded here so it is known; offering it as a button is a separate decision
+/// that nothing so far justifies.
+///
+/// ⚠ Residuals unchanged: single-channel safety wiring, no external device monitoring, no
+/// guard interlock, no controller-side travel limit, and an E-stop that **needs a person's
+/// hand**.
+#[must_use]
+pub fn vendor_start_sequence() -> Vec<SequenceStep> {
+    let g = VENDOR_PARAM_STEP_GAP;
+    let step = |c: ControllerId, p: &str, w: &'static str, pause: Duration| SequenceStep {
+        controller: c,
+        payload: p.to_owned(),
+        what: w,
+        pause,
+    };
+    let gantry = ControllerId::Gantry;
+    let head = ControllerId::Head;
+    vec![
+        // ⚠ OFF. The reset button turns this same pump ON.
+        step(gantry, "10188k", "vacuum pump off", g),
+        step(head, "1025q", "upper camera LED on", g),
+        // ⚠ Three outputs nobody has identified.
+        step(gantry, "10186k", "unidentified gantry output 186 off", g),
+        step(gantry, "10187q", "unidentified gantry output 187 on", g),
+        step(gantry, "10185q", "unidentified gantry output 185 on", g),
+        // Both boards, back to back, no pause between them.
+        step(head, "101r", "start/run (inferred) — head", Duration::ZERO),
+        step(gantry, "101r", "start/run (inferred) — gantry", Duration::ZERO),
+    ]
+}
+
 /// `102w` to the head board — the vendor's `Z轴回零` ("Z axes return to zero") button,
 /// which sends exactly this one datagram and nothing else.
 pub const HEAD_Z_RETURN_TO_ZERO: &str = "102w";
@@ -1923,6 +1995,27 @@ mod tests {
         assert_eq!(lift, b"001A");
         assert_eq!(encode_head_valve(ValveIndex::new(1).unwrap(), true), b"001q");
         assert_ne!(lift, encode_head_valve(ValveIndex::new(1).unwrap(), true));
+    }
+
+    #[test]
+    fn the_start_sequence_ends_with_101r_to_both_boards_and_no_gap() {
+        let seq = vendor_start_sequence();
+        assert_eq!(seq.len(), 7);
+        let tail: Vec<(ControllerId, &str)> =
+            seq[5..].iter().map(|s| (s.controller, s.payload.as_str())).collect();
+        assert_eq!(tail, vec![(ControllerId::Head, "101r"), (ControllerId::Gantry, "101r")]);
+        // No pause between them: they are on different boards, and the vendor's gap rule
+        // only ever separates frames addressed to the SAME board.
+        assert!(seq[5..].iter().all(|s| s.pause == Duration::ZERO));
+    }
+
+    #[test]
+    fn the_start_sequence_turns_the_pump_off_and_reset_turns_it_on() {
+        // ⚠ The contradiction is asserted rather than described, so it cannot be tidied
+        // away by someone "fixing" one of the two sequences to match the other.
+        let start = vendor_start_sequence();
+        assert_eq!(start[0].payload, "10188k");
+        assert!(vendor_reset_sequence().iter().any(|s| s.payload == "10188q"));
     }
 
     #[test]

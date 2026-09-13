@@ -2787,7 +2787,7 @@ refused to write it down as known. It is known now, and the evidence is the whol
 #### The pattern, identical in all 108 frames
 
 ```text
-00<n>q                          vacuum, nozzle n              (bank A)
+00<n>q                          nozzle n's vacuum valve          (bank A)
 sleep(PFE7MJ6ErV[...])
 if (FqBuF0dWFt.Checked)         checkBox吹气 — the blow checkbox
     00<n+12>k
@@ -2807,9 +2807,30 @@ Every pair sits behind the blow checkbox and takes its gap from the blow-time bo
 not a numeric coincidence to be read carefully — it is the mechanism.
 
 ```text
-00<n>q / 00<n>k    n = 1…12     vacuum, nozzle n
-00<n>q / 00<n>k    n = 13…24     blow,   nozzle n − 12
+00<n>k / 00<n>q    n = 1…12      nozzle n's vacuum valve
+00<n>k / 00<n>q    n = 13…24     nozzle n − 12's blow valve
 ```
+
+⚠ **The annotation on the first line of that listing said "vacuum, nozzle n" against a `q`**,
+written before §10.33 established which letter opens. Read with §10.33 the whole block is a
+**place**, not a pick, and it reads cleanly:
+
+```text
+00<n>q        close nozzle n's vacuum        — release the part
+wait
+00<n+12>k     open the blow      \
+wait the blow time                > a puff to push it off the nozzle
+00<n+12>q     close the blow     /
+then lift Z away
+```
+
+⚠ That is a **fourth** independent behaviour supporting `k` = open (§10.33 lists three), and
+it is the strongest of them, because the alternative reading makes this sequence incoherent:
+*open* the vacuum, then *close* the blow, wait, *open* the blow and leave it open — while
+lifting the nozzle away from a part it has just gripped.
+
+The listing's datagrams were right; only the word beside one of them was. Corrected rather
+than rewritten, because the site itself is evidence.
 
 And it explains the thing §10.29 could only note: **no button sends bank B** because
 `开真空` controls the vacuum only. The blow is an *option* that acts during placement and
@@ -3300,6 +3321,12 @@ branch 2:  b2s8yt6mE0 = 0
    on the usual WinForms idiom means it has just opened it.
 
 Each is independent of the others, and all three land the same way.
+
+**And a fourth, added the same day** (§10.30): the placement cycle's per-nozzle block reads as
+a clean **place** under this polarity — close the vacuum, puff, lift away — and is incoherent
+under the other, which has the nozzle *opening* its vacuum and leaving the blow on while it
+lifts away from the part. That one is the strongest, because it is a whole operation making
+sense rather than a single frame.
 
 #### ⚠ And one thing fights it, from inside the same handler
 

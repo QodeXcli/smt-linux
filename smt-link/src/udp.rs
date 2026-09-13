@@ -1197,7 +1197,7 @@ pub enum ValveBankId {
     /// 108 frames of the family in the placement cycle:
     ///
     /// ```text
-    /// 00<n>q                          vacuum, nozzle n          (bank A)
+    /// 00<n>q                          nozzle n's vacuum valve   (bank A)
     /// sleep(PFE7MJ6ErV[...])
     /// if (FqBuF0dWFt.Checked)         checkBox吹气 -- the blow checkbox
     ///     00<n+12>k
@@ -1209,6 +1209,12 @@ pub enum ValveBankId {
     /// 54 of 54 pairs sit behind the blow checkbox; 54 of 54 use the blow-time box as their
     /// gap; 98 of 108 immediately follow the same nozzle's bank-A frame. That is not a fit,
     /// it is the mechanism.
+    ///
+    /// ⚠ Read with [`ValveSignal`]'s polarity the whole block is a **place**, not a pick:
+    /// close the vacuum, puff, lift away. That coherence is itself the fourth piece of
+    /// evidence that `k` is the open letter (`docs/udp-protocol.md` §10.30, §10.33) — the
+    /// opposite reading has the nozzle opening its vacuum and leaving the blow on while it
+    /// lifts away from a part it just gripped.
     ///
     /// It also explains why no button sends this bank: `开真空` controls the vacuum only,
     /// and the blow is an *option* that acts during placement and only when ticked.

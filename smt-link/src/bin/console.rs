@@ -1110,7 +1110,7 @@ the ruler is what proves the scale.</div>
     <div class="read" id="startreq" style="margin-bottom:10px">Start requested (<code>KK</code>) — never</div>
     <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
     <div class="read" id="linkup" style="margin-bottom:10px">Link — no board has announced itself</div>
-    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete (<code>p</code>) — never heard</div>
+    <div class="read" id="resetok" style="margin-bottom:10px"><code>p</code> — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
@@ -1139,6 +1139,13 @@ the ruler is what proves the scale.</div>
       <code>ok</code> as reset-complete, which would have reported a successful reset at the
       moment of connection. <strong><code>p</code></strong> is the word that means the reset
       finished.
+      <br>⚠ <strong>And which token actually answers <code>101w</code> is not established.</strong>
+      <code>p</code> is the only one that clears the vendor's in-flight flag on a normal path,
+      which is why it is watched — but nothing in the IL shows <code>101w</code> being
+      answered by it. <code>102w</code> is answered by <code>z1</code>…<code>z12</code>, and
+      <code>101w</code> is only <em>inferred</em> to home the same twelve axes, so it may
+      answer the same way. Watch all three lines here — the <code>z</code> chips above, this
+      one, and Link — rather than trusting one label.
       <br><code>ok</code> also carries the gantry parameter push in the vendor's software —
       the parameters go out when the board that owns them announces itself, which is why they
       arrive before any homing. This console does not send them automatically; that is the
@@ -1350,8 +1357,8 @@ function paint(s){
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
 
   document.getElementById('resetok').textContent = s.reset_ok_ms === null
-    ? 'Reset complete (p) \u2014 never heard'
-    : 'Reset complete (p) \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+    ? 'p \u2014 never heard'
+    : 'p \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
 
   const lu = s.link_up || [];
   document.getElementById('linkup').textContent = lu.length

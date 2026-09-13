@@ -2833,8 +2833,9 @@ wait the blow time                > a puff to push it off the nozzle
 then lift Z away
 ```
 
-⚠ That is a **fourth** independent behaviour supporting `k` = open (§10.33 lists three), and
-it is the strongest of them, because the alternative reading makes this sequence incoherent:
+⚠ That is one of the five independent behaviours supporting `k` = open — §10.33 holds the
+authoritative list — and it is the strongest of them, because the alternative reading makes
+this sequence incoherent:
 *open* the vacuum, then *close* the blow, wait, *open* the blow and leave it open — while
 lifting the nozzle away from a part it has just gripped.
 
@@ -3281,8 +3282,10 @@ that it is a claim about **the wire** — testable by listening, with nothing se
 
 #### The test, restated for the machine that exists
 
-The natural test is "press `复位` in the vendor software and watch 6666". ⚠ **That software is
-not installed**: the Windows host was wiped on 2026-09-12. The test does not need it.
+The obvious-sounding test is "press `复位` in the vendor software and watch 6666". ⚠ **That
+software is not installed** — the Windows host was wiped on 2026-09-12 — and the instruction
+keeps reappearing because it is the natural way to say it. It is written here once, plainly,
+so that nobody sets off to follow it: the test does not need that software.
 
 > In this project's console: press **Clear** on the signal log, command the reset, and watch
 > the **Reset complete** line. It decodes `ok` and `p` alike (`Inbound::ResetComplete`) and
@@ -3319,29 +3322,30 @@ branch 2:  b2s8yt6mE0 = 0
            001q … 0012q  ->  :2000
 ```
 
-#### Three behaviours say `k` is the **open** letter
+#### Five behaviours say `k` is the **open** letter
 
-1. **The blow pulse.** `00<n+12>k` → wait the blow time → `00<n+12>q`. Read as open, puff,
-   close, and ends closed. Read the other way it is close, wait, open, and *stays* open,
-   which is not a puff at all.
-2. **`复位` and `XY轴回零` both send `001q`…`0012q`** before homing. All twelve shut before
-   the machine moves is the state you want; all twelve holding vacuum while it homes is not.
-3. **The toggle caption.** The branch that sends `k` then offers to *close* the vacuum, which
-   on the usual WinForms idiom means it has just opened it.
+⚠ **This list is the authoritative one.** The evidence arrived over a day across §10.30,
+§10.33 and §10.35, and those sections each said "three", "a fourth" and "a fifth" as they
+were written. Anywhere a count appears elsewhere, it is that section's snapshot; this is the
+tally.
 
-Each is independent of the others, and all three land the same way.
+| # | behaviour | why the other reading fails |
+|---|---|---|
+| 1 | the blow pulse is `00<n+12>k` → wait → `00<n+12>q` | reversed it is close, wait, open, and *stays* open — not a puff |
+| 2 | `复位` and `XY轴回零` both send `001q`…`0012q` before homing | reversed, twelve nozzles hold vacuum while the machine homes |
+| 3 | the `开真空` toggle's `k` branch then offers to **close** the vacuum | on the usual WinForms idiom it has just opened it |
+| 4 | the place block is close-vacuum → puff → lift (§10.30) | reversed, the nozzle opens its vacuum and leaves the blow on while lifting off the part |
+| 5 | the **pick** opens with `00<n>k` (§10.35) | a pick beginning with `q` would have ended the reading outright |
 
-**And a fourth, added the same day** (§10.30): the placement cycle's per-nozzle block reads as
-a clean **place** under this polarity — close the vacuum, puff, lift away — and is incoherent
-under the other, which has the nozzle *opening* its vacuum and leaving the blow on while it
-lifts away from the part. That one is the strongest, because it is a whole operation making
-sense rather than a single frame.
+Each is independent of the others. Number 5 is the one that could most cleanly have killed
+the reading, and number 4 is the strongest positively — a whole operation making sense rather
+than a single frame.
 
-It was then counted: **49 of 49 blow pulses follow a `00<n>q` on the same nozzle**, with no
-exception. ⚠ Under the losing reading the machine would be blowing air while still drawing
-suction on the same nozzle. (That count comes from a separate scan than the 54-pair and
-108-frame figures above; they were taken with different filters and are not arithmetic on one
-another.)
+A supporting count, from a separate scan: **49 of 49 blow pulses follow a `00<n>q` on the
+same nozzle**, without exception. ⚠ Under the losing reading the machine would be blowing air
+while still drawing suction on the same nozzle. (Different filter from the 54-pair and
+108-frame figures above — those are not arithmetic on one another, and writing them as if
+they were would invent a precision nobody measured.)
 
 #### ⚠ And one thing fights it, from inside the same handler
 
@@ -3472,9 +3476,9 @@ Z move                                   Z move
 
 #### The fifth piece of evidence, from a site none of the others touched
 
-The pick opens with **`00<n>k`**. §10.33 listed three behaviours pointing at `k` = open and
-§10.30 added a fourth; this is a fifth, and it is the one that could most cleanly have killed
-the reading. A pick that began with `00<n>q` would have ended it.
+The pick opens with **`00<n>k`** — the fifth of the five behaviours §10.33 now tallies, and
+the one that could most cleanly have killed the reading. A pick that began with `00<n>q`
+would have ended it.
 
 Five independent behaviours against one string pairing (`真空泵打开` ↔ `10188q`, twenty
 sites). That is as far as the IL can take it.

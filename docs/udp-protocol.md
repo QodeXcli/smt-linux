@@ -3447,3 +3447,76 @@ built.
 Seeing `KK` during the passive listening test is **safe with this console**, which sends
 nothing in response. It would not be safe with the vendor's software running and primed — and
 that software is not installed here, which for once is the reassuring half of that fact.
+
+
+### 10.35 The pick half — and the polarity is as settled as the IL can make it (2026-09-13)
+
+§10.30 recorded the *place* half and §10.34's follow-up admitted the pick half had never been
+read. It has now, and the two are symmetric.
+
+```text
+pick                                     place
+────────────────────────────────────     ────────────────────────────────────
+00<n>k        vacuum OPEN                00<n>q        vacuum CLOSED
+Sleep(yKK7qJYNjd[n])                     Sleep(PFE7MJ6ErV[n])
+                                         if (checkBox吹气) {
+                                             00<n+12>k     blow open
+                                             Sleep(kMluui6Jrs)
+                                             00<n+12>q     blow closed
+                                         }
+Z move                                   Z move
+```
+
+⚠ Unlike the place sites, which are per-nozzle and spread out, the twelve pick frames go out
+**together as a burst**.
+
+#### The fifth piece of evidence, from a site none of the others touched
+
+The pick opens with **`00<n>k`**. §10.33 listed three behaviours pointing at `k` = open and
+§10.30 added a fourth; this is a fifth, and it is the one that could most cleanly have killed
+the reading. A pick that began with `00<n>q` would have ended it.
+
+Five independent behaviours against one string pairing (`真空泵打开` ↔ `10188q`, twenty
+sites). That is as far as the IL can take it.
+
+⚠ **The API is not changing on the strength of it.** `encode_head_valve` keeps
+[`ValveSignal::K`] / [`ValveSignal::Q`], named after the letter — not as a hedge, but because
+naming a wire field after the wire is the right design whatever the answer turns out to be.
+What is left is not a coin-flip to insure against; it is the identity of `10188`, and one
+observation at the machine settles it: send `001k`, watch nozzle 1, then `001q`.
+
+#### ⚠ Two per-nozzle delay arrays — tuned calibration nobody knew existed
+
+```text
+int32[] yKK7qJYNjd      pick  delay, per nozzle   — after 27 of 54 A-open frames
+int32[] PFE7MJ6ErV      place delay, per nozzle   — after 24 of 101 A-close frames
+```
+
+Two separate arrays. **How long the vacuum is given to seat, and how long the part is given
+to let go, are tuned independently and per nozzle.** That is real calibration data, and
+`CLAUDE.md` makes preserving tuned calibration mandatory.
+
+The frames that carry no such delay are on other paths — reset, the buttons, the burst
+orderings — which have no per-nozzle timing. And no bank-B frame follows either array: the
+blow takes its gap from `kMluui6Jrs`, as §10.30 found.
+
+#### Three delay sources in one cycle, and only two have provenance
+
+| delay | source |
+|---|---|
+| `kMluui6Jrs` | 吹气 blow time — line 18 column 5 of the configuration ✅ |
+| `间隔时间` | the feeder row's own interval column ✅ |
+| `yKK7qJYNjd[n]` | ⚠ **written in `TanlDPq44`; source not traced** |
+| `PFE7MJ6ErV[n]` | ⚠ **written in `TanlDPq44`; source not traced** |
+
+⚠ **A lead, offered as a lead.** `fzku.txt` — the package library this project already parses
+— has columns 7 and 8 headed `取料延时` and `放料延时`, "pick delay" and "place delay", in
+milliseconds, and `smt_migration::package` already migrates them as `pick_delay_ms` and
+`place_delay_ms` (200 and 100 in the shipped data). The names match exactly, the unit domain
+matches, and twelve nozzles each carrying a different part is precisely why a *per-package*
+figure would be held in a *per-nozzle* array while in flight.
+
+That fits well enough to be worth ten minutes of IL. ⚠ It is also exactly the shape of
+reasoning that produced §10.28 and §10.30b — plausible, specific, and built on nothing but
+coherence. **Finding where the two arrays are written settles it**; until then they are
+recorded as untraced, and `smt_migration::package` is not told it has found their home.

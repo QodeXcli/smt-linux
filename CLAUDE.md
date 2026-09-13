@@ -226,10 +226,17 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `Inbound::ResetComplete` and shown on the console's own line. ⚠ `OK` in capitals is a
     different message and is deliberately not folded into it. What remains unopened is what
     makes the board emit `z1`…`z12`.
-  - ⚠ **The pick half of the placement cycle has not been read.** What is decoded in
-    `docs/udp-protocol.md` §10.30 is the *place* half — close the vacuum, puff, lift. The
-    pick, which must open a vacuum (`00<n>k` under §10.33), is elsewhere in `TanlDPq44`. The
-    valve map and the polarity do not depend on it; a full cycle does.
+  - ~~The pick half of the placement cycle has not been read.~~ **Read 2026-09-13** (§10.35):
+    `00<n>k` → `Sleep(yKK7qJYNjd[n])` → Z, with the twelve pick frames going out as a
+    **burst** where the place frames are spread. It opens with `k`, which is a fifth
+    independent behaviour putting `k` = open — from the one site that could most cleanly have
+    killed that reading.
+  - ⚠ **Two per-nozzle delay arrays whose source is untraced.** `yKK7qJYNjd[n]` (pick settle)
+    and `PFE7MJ6ErV[n]` (place release) are tuned **per nozzle** and written in `TanlDPq44`.
+    That is calibration data this project did not know existed, and preserving tuned
+    calibration is mandatory. `fzku.txt` columns 7 and 8 (`取料延时` / `放料延时`, already
+    migrated as `pick_delay_ms` / `place_delay_ms`) are a **lead and not a link** — finding
+    the arrays' writer settles it.
   - ⚠ **Does the board report a completed reset at all?** As of §10.30c this is the **only
     surviving hypothesis** for the machine's behaviour, and it has no rival: all three of the
     vendor's reset paths converge on the same release, and the single state that hangs is the

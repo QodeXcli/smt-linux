@@ -61,8 +61,20 @@ pub struct PackageDef {
     /// 取放速度 — pick/place speed, same unit question.
     pub pick_place_speed_raw: Option<f64>,
     /// 取料延时 — pick delay, milliseconds.
+    ///
+    /// ⚠ **A lead, not a link.** The vendor's placement cycle pauses for
+    /// `yKK7qJYNjd[nozzle]` between opening a nozzle's vacuum and moving Z — a per-nozzle
+    /// `int32[]` whose source has **not** been traced (`docs/udp-protocol.md` §10.35). The
+    /// names match, the unit domain matches, and twelve nozzles each holding a different
+    /// part is exactly why a per-package figure would live in a per-nozzle array while in
+    /// flight. That is coherence, which is the same evidence that produced two withdrawn
+    /// mechanisms in that document. Do not wire these together until the array's writer is
+    /// found.
     pub pick_delay_ms: Option<f64>,
     /// 放料延时 — place delay, milliseconds.
+    ///
+    /// ⚠ Same lead, same caution: the cycle's place pause is `PFE7MJ6ErV[nozzle]`, also
+    /// untraced. See [`PackageEntry::pick_delay_ms`].
     pub place_delay_ms: Option<f64>,
     /// X尺寸 — the part's X size as the vision search uses it. Unit unstated (the values
     /// are in the hundreds, so these are very likely hundredths of a millimetre, but

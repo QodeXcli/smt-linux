@@ -2784,7 +2784,16 @@ and where the vendor reads its vacuum threshold from.
 §10.29 called `0013`…`0024` a "second per-nozzle output", said a release puff *fit*, and
 refused to write it down as known. It is known now, and the evidence is the whole family.
 
-#### The pattern, identical in all 108 frames
+#### The pattern — identical in all 108 frames, and it is only **half** the cycle
+
+⚠ **Read on 2026-09-13: this is the *place* half.** Every site scanned closes the vacuum and
+then puffs. The **pick** half — which must open a vacuum somewhere, and under §10.33 that
+means `00<n>k` — is elsewhere in `TanlDPq44` and has **not** been read. So "identical in all
+108 frames" is true of the frames found, and the frames found are one side of the operation.
+
+That does not weaken the valve map or the polarity, both of which rest on other evidence. It
+does mean anything reproducing the full pick-and-place cycle is missing a half, and this
+document should not be read as if it held one.
 
 ```text
 00<n>q                          nozzle n's vacuum valve          (bank A)
@@ -3327,6 +3336,12 @@ a clean **place** under this polarity — close the vacuum, puff, lift away — 
 under the other, which has the nozzle *opening* its vacuum and leaving the blow on while it
 lifts away from the part. That one is the strongest, because it is a whole operation making
 sense rather than a single frame.
+
+It was then counted: **49 of 49 blow pulses follow a `00<n>q` on the same nozzle**, with no
+exception. ⚠ Under the losing reading the machine would be blowing air while still drawing
+suction on the same nozzle. (That count comes from a separate scan than the 54-pair and
+108-frame figures above; they were taken with different filters and are not arithmetic on one
+another.)
 
 #### ⚠ And one thing fights it, from inside the same handler
 

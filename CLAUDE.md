@@ -226,6 +226,10 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `Inbound::ResetComplete` and shown on the console's own line. ⚠ `OK` in capitals is a
     different message and is deliberately not folded into it. What remains unopened is what
     makes the board emit `z1`…`z12`.
+  - ⚠ **The pick half of the placement cycle has not been read.** What is decoded in
+    `docs/udp-protocol.md` §10.30 is the *place* half — close the vacuum, puff, lift. The
+    pick, which must open a vacuum (`00<n>k` under §10.33), is elsewhere in `TanlDPq44`. The
+    valve map and the polarity do not depend on it; a full cycle does.
   - ⚠ **Does the board report a completed reset at all?** As of §10.30c this is the **only
     surviving hypothesis** for the machine's behaviour, and it has no rival: all three of the
     vendor's reset paths converge on the same release, and the single state that hangs is the

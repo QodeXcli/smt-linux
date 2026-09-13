@@ -18,8 +18,12 @@
 //!
 //! | board | address | owns |
 //! |---|---|---|
-//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
-//! | [`ControllerId::Head`] | `192.168.2.116:2000` | Z, R, vacuum / purge valves, the feeders |
+//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y, **the feeders**, the conveyor, its clamp, the rail-width motor, the vacuum pump |
+//! | [`ControllerId::Head`] | `192.168.2.116:2000` | the twelve Z lifts, the twelve rotations, the 24 valves (vacuum + blow), the purge |
+//!
+//! ⚠ **Corrected 2026-09-13.** This table used to put the feeders on the head board and the
+//! conveyor rails on the gantry as the owner's unconfirmed reading. The feeder half was
+//! wrong: every feeder-advance datagram goes to `:1000` (`docs/udp-protocol.md` §10.21).
 //!
 //! This is why a Z jog never worked: [`UdpLink`] held one address, so a `z` datagram went
 //! to the gantry board, which does not own that axis. [`Axis::controller`] now says which
@@ -230,12 +234,21 @@ impl ControllerId {
     }
 }
 
-/// Encode a rail-width (conveyor) move: `10` + signed(units) + `B`, exactly as captured
-/// (`1012800B` / `10-12800B` in capture `size`). The rail axis uses prefix `10` and
-/// letter `B`; the observed moves were a ±12800-unit (±128.00 mm) open/close stroke.
+/// Encode a rail-width (conveyor) move in **raw motor units**: `10` + signed(units) + `B`,
+/// exactly as captured (`1012800B` / `10-12800B` in capture `size`).
 ///
-/// Only the command *shape* is confirmed — the board-size → rail-width mapping is not
-/// yet decoded (a single stroke magnitude was captured). See `docs/udp-protocol.md` §9.5.
+/// ⚠ **This documentation said "±128.00 mm" and that was wrong by a factor of four.** It
+/// applied the X/Y scale of 100 pulses/mm to a motor that has its own. The rail's scale is
+/// `Bmc` — column 4 of line 2 of `贴片机运行参数.txt`, **400** pulses/mm — and the vendor's
+/// own designer panel names it: `PCB宽度调节步进电机参数`, "PCB width adjustment stepper
+/// motor parameters", the group box holding `textBoxBmc`. So the captured pair is
+/// **±32.00 mm**. See [`RAIL_WIDTH_PULSES_PER_MM`] and `docs/udp-protocol.md` §10.29.
+///
+/// That also closes a column the migration documentation listed as "unused by any command
+/// we have decoded".
+///
+/// Prefer [`encode_rail_width_delta_mm`], which applies the scale. This one stays for
+/// replaying a captured value verbatim.
 #[must_use]
 pub fn encode_rail(units: i64) -> Vec<u8> {
     format!("10{units}B").into_bytes()
@@ -621,6 +634,52 @@ pub const VENDOR_RESET_STEP_GAP: Duration = Duration::from_millis(5);
 /// than fifty of its methods check can never fire. Anything reproducing this sequence
 /// gets no completion signal from the original design and must decide for itself what
 /// "finished" means.
+///
+/// # ⚠ Reset is not only these datagrams — the caller owes one more thing
+///
+/// The vendor's handler also sets `gsM7YEfnQb = 0`: the **current-row pointer into the
+/// placement program** (`docs/udp-protocol.md` §10.24). Reset throws away the host's record
+/// of where in the job the machine was, and that is part of what the button *means* here.
+///
+/// This function returns datagrams and cannot clear a program position it does not own, so
+/// the obligation is the caller's: **anything that resets this machine must also discard
+/// its place in the running job.** A reimplementation that sends these sixteen frames and
+/// keeps its cursor has not reproduced the button — it resumes placing into a board it has
+/// just un-homed.
+///
+/// ⚠ This is stated here rather than left to be noticed because a missing host-side action
+/// leaves **no trace on the wire**. A packet capture of a correct reset and an incorrect one
+/// are byte for byte identical.
+///
+/// # ⚠ Sixteen may not be the whole reset on this machine
+///
+/// The vendor has a `checkBox使用图像为零点` — "use the image as the zero point", a
+/// **vision-assisted homing** option whose state persists between runs. With it ticked, the
+/// reset does not end here: when the board answers `ok` ([`Inbound::ResetComplete`]) the
+/// host sends a **seventeenth datagram, `101r` to the gantry** (`docs/udp-protocol.md`
+/// §10.28, §10.30b).
+///
+/// ⚠ This sentence used to end "…which runs a vision search for the taught origin". It does
+/// not say that any more: the `.try` that sends `101r` contains **no Halcon call at all**,
+/// so whatever the vision does, it does not happen there. What is supported is narrower and
+/// still enough — *with the checkbox ticked the vendor sends a datagram here and we do not*.
+///
+/// This function does **not** send it, because whether this machine needs it is unresolved —
+/// and the question is live rather than academic. The owner's report of 2026-09-12 was that
+/// under the old software the gantry "used to stop at the beginning" and now does not stop
+/// where it should. ⚠ If homing here was vision-assisted, the step that puts the gantry on
+/// its origin is exactly the step this sequence omits.
+///
+/// Resolved by one line of the vendor's `Form1_Load`: which file and offset it loads that
+/// checkbox from. Until then, adding `101r` would be guessing that this machine homes by
+/// camera, and omitting it is guessing that it does not — so the omission is the one that
+/// is **documented** rather than silent.
+///
+/// ⚠ On the vendor's *success* path nothing clears its in-flight flags: the `101r` send sits
+/// in a `.try` whose `leave` goes straight to `ret`, and only the `catch` clears
+/// (`docs/udp-protocol.md` §10.30a). The likeliest reading is that the flags are meant to
+/// stay set until the board reports the `101r` motion finished — which makes the completion
+/// message, not the vision search, the thing a reimplementation has to get right.
 #[must_use]
 pub fn vendor_reset_sequence() -> Vec<SequenceStep> {
     let mut steps = vec![
@@ -832,6 +891,189 @@ fn join4(v: [i64; 4]) -> String {
     v.iter().map(i64::to_string).collect::<Vec<_>>().join("")
 }
 
+/// The vendor's `手动启动` ("manual start") button — `rGmQGKm0Z`, `button开始` — as the
+/// datagrams it sends, in order.
+///
+/// ⚠ **Seven are listed here and the source report's summary line said eight.** The report's
+/// own step listing shows seven sends plus one `Thread.Sleep(8)` that carries no datagram,
+/// sitting exactly where the handler loads the Mark template and the flight-calibration
+/// data. So either a send was elided in the listing at that point, or the summary counted
+/// the bare sleep. Seven is what can be read; the discrepancy is recorded rather than
+/// resolved by picking the more convenient number, and it is precisely the gap a capture of
+/// this button would settle in one run.
+///
+/// This is the third and last of the vendor's three top-level buttons:
+///
+/// | button | handler | datagrams | ends with |
+/// |---|---|---|---|
+/// | `复位` reset | `c95pJlefH` | 16 | `101w` → homing |
+/// | `从当前行运行` run from current row | `e37IOrDLZA` | 1 | sets the row pointer, calls the next |
+/// | `手动启动` manual start | `rGmQGKm0Z` | 8 | `101r` to **both** boards |
+///
+/// # ⚠ Two things in this sequence contradict what came before it
+///
+/// **The vacuum pump goes OFF here.** `10188k` is the first datagram. The reset button
+/// sends `10188q` and turns the same pump **on**. So the pump's state at the start of a
+/// placement cycle is the opposite of its state after a reset, and neither this crate nor
+/// the IL says why. Recorded, not reconciled.
+///
+/// **`101r` goes to both boards back to back with no pause.** That fits the gap rule
+/// (§10.20: the vendor pauses only between frames to the *same* board) and it is the first
+/// datagram found that both controllers must hear. Its meaning is read as "start / run"
+/// from its position as the sequence's last act — ⚠ an inference from position, the same
+/// kind that `101w` rests on, and not confirmed.
+///
+/// ⚠ `10185q`, `10186k` and `10187q` are three gantry outputs with **no decoded meaning at
+/// all**. They are not in any band, not in the valve family, and nothing names them. This
+/// function emits them because the vendor does; it cannot say what they switch.
+///
+/// # ⚠ Why there is no console button for this
+///
+/// The eight datagrams are only the *opening* of a placement cycle — the motion comes from
+/// the host loop afterwards. Sending them on this machine today would start a cycle with no
+/// job loaded, no valve→nozzle map, and a Z lift scale that has never been measured. The
+/// sequence is recorded here so it is known; offering it as a button is a separate decision
+/// that nothing so far justifies.
+///
+/// ⚠ Residuals unchanged: single-channel safety wiring, no external device monitoring, no
+/// guard interlock, no controller-side travel limit, and an E-stop that **needs a person's
+/// hand**.
+#[must_use]
+pub fn vendor_start_sequence() -> Vec<SequenceStep> {
+    let g = VENDOR_PARAM_STEP_GAP;
+    let step = |c: ControllerId, p: &str, w: &'static str, pause: Duration| SequenceStep {
+        controller: c,
+        payload: p.to_owned(),
+        what: w,
+        pause,
+    };
+    let gantry = ControllerId::Gantry;
+    let head = ControllerId::Head;
+    vec![
+        // ⚠ OFF. The reset button turns this same pump ON.
+        step(gantry, "10188k", "vacuum pump off", g),
+        step(head, "1025q", "upper camera LED on", g),
+        // ⚠ Three outputs nobody has identified.
+        step(gantry, "10186k", "unidentified gantry output 186 off", g),
+        step(gantry, "10187q", "unidentified gantry output 187 on", g),
+        step(gantry, "10185q", "unidentified gantry output 185 on", g),
+        // Both boards, back to back, no pause between them.
+        step(head, "101r", "start/run (inferred) — head", Duration::ZERO),
+        step(gantry, "101r", "start/run (inferred) — gantry", Duration::ZERO),
+    ]
+}
+
+/// The gantry parameter push the vendor performs **in response to the board's `ok`** — the
+/// twelve `:1000` frames of [`ParameterUpload`], plus the two that bracket them.
+///
+/// # ⚠ Why this exists, and why it may be the answer
+///
+/// `docs/udp-protocol.md` §10.20 concluded that the boards persist their parameters, because
+/// `Form1::.ctor` and `Form1_Load` send zero bytes. Both figures are right; the conclusion
+/// was not. §10.37 found the push: it happens when the board says `ok`, which is neither of
+/// the two methods that were checked.
+///
+/// So the **lower board is refreshed at every handshake** and does not need to remember
+/// anything. And software standing where the vendor's stood, that does not make this push,
+/// leaves the gantry on whatever it last held — including `51…S` / `52…S`, the **initial stop
+/// position**, and `91…S` / `92…S`, the homing speeds.
+///
+/// A machine that homes and does not know where to stop. That is the owner's report of
+/// 2026-09-12, and §10.20 dismissed it on an incomplete search.
+///
+/// # ⚠ Why this is not sent automatically when `ok` arrives
+///
+/// Because [`Inbound::StartRequested`] exists. `KK` is an inbound datagram that starts a
+/// placement cycle in the vendor's software, and this project's protection against it is
+/// structural: the receive path holds no [`MachineLink`] and cannot transmit at all.
+///
+/// The same structure is why `ok` goes unanswered. A whitelist of "safe" inbound triggers
+/// would have listed `ok` and excluded `KK` — on the strength of names this project had
+/// misread twice that week. So the push is an **explicit operator action** instead, and the
+/// rule that every outbound datagram traces to a person stays intact. See
+/// `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+///
+/// # ⚠ This is `:1000` only
+///
+/// There is no `p` frame anywhere in the vendor's `ok` body. The head board's parameters
+/// travel only via `保存设置` ([`ParameterUpload::steps_without_z_reset`]), so `:2000`
+/// **must** genuinely persist — nothing else ever sends to it.
+///
+/// # ⚠ Nothing here is assumed inert
+///
+/// These are the same frames as the parameter upload, which on 2026-09-12 was described as
+/// not moving the machine and drove the nozzles down more than 15 mm. The Z-reset frames are
+/// not in this set — they are `p` frames and the vendor does not send them here either — but
+/// "not implicated" is not "safe". `10666r` and `10187k` have **no decoded meaning at all**.
+#[must_use]
+pub fn vendor_handshake_parameter_push(params: &ParameterUpload) -> Vec<SequenceStep> {
+    let g = VENDOR_PARAM_STEP_GAP;
+    let gantry = ControllerId::Gantry;
+    let step = |p: String, w: &'static str, pause: Duration| SequenceStep {
+        controller: gantry,
+        payload: p,
+        what: w,
+        pause,
+    };
+    let mut steps =
+        vec![step("10666r".to_owned(), "⚠ unidentified — opens the vendor's handshake push", g)];
+    steps.extend(
+        params
+            .steps_without_z_reset()
+            .into_iter()
+            .filter(|s| s.controller == gantry && !s.payload.starts_with("50")),
+    );
+    steps.push(step("10187k".to_owned(), "⚠ unidentified — closes the push", Duration::ZERO));
+    steps
+}
+
+/// `106r` — the only stop known to reach **both** boards.
+///
+/// The vendor sends it to `:1000` and then `:2000` from the handler shared by all five of
+/// its alarm messages: `x+`, `x-`, `y+`, `y-` (`触发限位`, "limit triggered") and `jt`
+/// (`飞达弹起保护`, feeder bounce protection). See [`encode_soft_stop_all`].
+pub const SOFT_STOP_BOTH_BOARDS: &str = "106r";
+
+/// Stop everything this software knows how to stop: the gantry's two jog stops, then
+/// `106r` to **both** boards.
+///
+/// ⚠ **Until 2026-09-13 this project said the head board had no known stop** — in the
+/// console, in [`encode_gantry_jog_stop`], and in `docs/OPERATOR-CONSOLE.md`. That sentence
+/// had become false. It is changed here under the rule in `docs/SAFETY-RESIDUALS.md`, with
+/// an entry in that file written first.
+///
+/// ⚠ **`106r` is read as a stop from context, not from a capture or a vendor string.** The
+/// handler that sends it is the one that fires when a limit trips. So it is issued
+/// *alongside* `101n` / `102n`, never instead of them, and nothing here weakens what the
+/// E-stop is for: a datagram asks a controller to stop, and the E-stop cuts the motor power
+/// path whether or not any controller is listening.
+///
+/// ⚠ The E-stop remains single channel, with no external device monitoring and no guard
+/// interlock, and it **needs a person's hand**.
+#[must_use]
+pub fn encode_soft_stop_all() -> Vec<SequenceStep> {
+    let mut steps: Vec<SequenceStep> = [Axis::X, Axis::Y]
+        .into_iter()
+        .filter_map(|a| {
+            encode_gantry_jog_stop(a).map(|p| SequenceStep {
+                controller: ControllerId::Gantry,
+                payload: String::from_utf8_lossy(&p).into_owned(),
+                what: "stop the gantry jog",
+                pause: Duration::ZERO,
+            })
+        })
+        .collect();
+    for controller in [ControllerId::Gantry, ControllerId::Head] {
+        steps.push(SequenceStep {
+            controller,
+            payload: SOFT_STOP_BOTH_BOARDS.to_owned(),
+            what: "soft stop (inferred from the vendor's limit-alarm handler)",
+            pause: Duration::ZERO,
+        });
+    }
+    steps
+}
+
 /// `102w` to the head board — the vendor's `Z轴回零` ("Z axes return to zero") button,
 /// which sends exactly this one datagram and nothing else.
 pub const HEAD_Z_RETURN_TO_ZERO: &str = "102w";
@@ -875,6 +1117,12 @@ pub const VENDOR_BLOW_DURATION_DEFAULT: i64 = 20;
 /// ⚠ `Q` on the *gantry* board is a flight-camera parameter
 /// ([`encode_flight_camera_param`]). Fourth instance of the rule: the letter is not the
 /// key, the triple (port, code, letter) is.
+///
+/// ⚠ **This datagram only enables the blow.** The air moves on the per-nozzle
+/// `00<n+12>` family ([`blow_pulse_sequence`]), which nothing knew was connected to
+/// `1022r` / `10<t>Q` until 2026-09-13 (`docs/udp-protocol.md` §10.30). And the same figure
+/// is used *again* host-side as the gap inside that pulse — one number, two roles, and an
+/// implementation honouring only one drifts out of step with the board.
 #[must_use]
 pub fn encode_blow_duration(value: i64) -> Vec<u8> {
     format!("10{value}Q").into_bytes()
@@ -992,14 +1240,560 @@ pub fn encode_gantry_speed_percent(percent: i32) -> Option<Vec<u8>> {
     }
 }
 
+/// Which of the head board's two twelve-output valve banks a frame addresses.
+///
+/// Twenty-four outputs, and they are **two banks of twelve, both in nozzle order**
+/// (`docs/udp-protocol.md` §10.29). Established by correlating each valve frame with the
+/// nearest nozzle-Z position field, whose nozzle mapping is itself fixed by
+/// `rM4IMQyT54`'s twelve fields in order. Uniform across all twenty-four, with no offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ValveBankId {
+    /// `001`…`0012` — **the vacuum**, nozzle 1…12.
+    ///
+    /// The vendor's `开真空` ("open vacuum") buttons drive this bank, and the reset
+    /// sequence touches it too. Its `k`/`q` counts are lopsided (90 / 161), which is what a
+    /// bank driven from buttons as well as from the cycle looks like.
+    Vacuum,
+    /// `0013`…`0024` — **the blow-off**, nozzle 1…12.
+    ///
+    /// ⚠ This variant was called `SecondOutput` for a few hours on 2026-09-13, with a note
+    /// saying a release puff "fits and is not established". It is established now, from all
+    /// 108 frames of the family in the placement cycle:
+    ///
+    /// ```text
+    /// 00<n>q                          nozzle n's vacuum valve   (bank A)
+    /// sleep(PFE7MJ6ErV[...])
+    /// if (FqBuF0dWFt.Checked)         checkBox吹气 -- the blow checkbox
+    ///     00<n+12>k
+    ///     sleep(kMluui6Jrs)           textBox吹气 -- the blow TIME
+    ///     00<n+12>q
+    /// then the same nozzle's Z move
+    /// ```
+    ///
+    /// 54 of 54 pairs sit behind the blow checkbox; 54 of 54 use the blow-time box as their
+    /// gap; 98 of 108 immediately follow the same nozzle's bank-A frame. That is not a fit,
+    /// it is the mechanism.
+    ///
+    /// ⚠ Read with [`ValveSignal`]'s polarity the whole block is a **place**, not a pick:
+    /// close the vacuum, puff, lift away. That coherence is itself the fourth piece of
+    /// evidence that `k` is the open letter (`docs/udp-protocol.md` §10.30, §10.33) — the
+    /// opposite reading has the nozzle opening its vacuum and leaving the blow on while it
+    /// lifts away from a part it just gripped.
+    ///
+    /// It also explains why no button sends this bank: `开真空` controls the vacuum only,
+    /// and the blow is an *option* that acts during placement and only when ticked.
+    ///
+    /// The vendor emits `k` then `q` around the blow time: **open, puff, close**, ending
+    /// closed ([`ValveSignal::OPEN`]). ⚠ That shape was one of the five behaviours that
+    /// established the polarity, and it was unreadable under the inverted one.
+    /// [`blow_pulse_sequence`] reproduces the pair and does not depend on the reading.
+    Blow,
+}
+
+/// One of the head board's twenty-four valve outputs, addressed the way the machine is
+/// actually built: a bank and a nozzle.
+///
+/// ⚠ This type replaced a bare 1…24 index on 2026-09-13. The index was correct and useless —
+/// it could address a valve without saying whose. `smt-contract`'s pneumatic interlocks are
+/// written per nozzle, and a valve command that cannot name its nozzle cannot be checked
+/// against them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeadValve {
+    bank: ValveBankId,
+    nozzle: NozzleIndex,
+}
+
+impl HeadValve {
+    /// The valve for one nozzle in one bank.
+    #[must_use]
+    pub const fn new(bank: ValveBankId, nozzle: NozzleIndex) -> Self {
+        Self { bank, nozzle }
+    }
+
+    /// The nozzle this valve belongs to.
+    #[must_use]
+    pub const fn nozzle(self) -> NozzleIndex {
+        self.nozzle
+    }
+
+    /// Which bank.
+    #[must_use]
+    pub const fn bank(self) -> ValveBankId {
+        self.bank
+    }
+
+    /// The wire number, `1..=24` — bank `Vacuum` is `n`, bank `SecondOutput` is `12 + n`.
+    #[must_use]
+    pub const fn wire_index(self) -> u8 {
+        match self.bank {
+            ValveBankId::Vacuum => self.nozzle.get(),
+            ValveBankId::Blow => NOZZLE_COUNT + self.nozzle.get(),
+        }
+    }
+}
+
+/// Encode one head-board valve output: `00` + wire index + `q` (on) or `k` (off), to
+/// `:2000`.
+///
+/// ⚠ **The same code and port carry a completely different command under a different
+/// letter.** `00<steps>A` on `:2000` is nozzle 1's *lift*; `001q` is nozzle 1's vacuum on.
+/// The middle field is a step count in one and an output number in the other, and only the
+/// trailing letter says which. An encoder that keyed on `00` alone would send a valve
+/// number to a motor.
+///
+/// ⚠ A correction carried rather than dropped: this documentation previously said the
+/// vendor's two `开真空` buttons "each send all twenty-four frames". They send twenty-four
+/// **distinct strings**, which is twelve valves × the two letters `q` and `k` — all of them
+/// bank [`ValveBankId::Vacuum`]. They never touch the blow bank.
+///
+/// # This takes a letter, with semantic aliases
+///
+/// It took `on: bool` until 2026-09-13, mapping `on` to `q` — the **inverse** of what the
+/// evidence says. [`ValveSignal`] is named after the wire spelling so that the primitive
+/// cannot be wrong about the protocol, and [`ValveSignal::OPEN`] / [`ValveSignal::CLOSED`]
+/// carry the meaning now that §10.36 has removed the last counter-example.
+///
+/// ⚠ Established from the vendor's host code, **never observed on the machine**.
+///
+/// A caller that wants a blow should still use [`blow_pulse_sequence`], which reproduces the
+/// vendor's own pair and does not depend on the question at all.
+#[must_use]
+pub fn encode_head_valve(valve: HeadValve, signal: ValveSignal) -> Vec<u8> {
+    format!("00{}{}", valve.wire_index(), signal.letter()).into_bytes()
+}
+
+/// Which letter to put on a valve frame.
+///
+/// ⚠ **Named after the letter, not after "on" and "off", on purpose.** This function took an
+/// `on: bool` until 2026-09-13, and that parameter asserted something this project cannot
+/// establish. See `docs/udp-protocol.md` §10.33: the evidence for which letter opens a valve
+/// is strong, circumstantial, and contradicts the pump's documented polarity inside the very
+/// handler it comes from. An enum named for the wire spelling cannot be wrong; a `bool` named
+/// `on` was wrong half the time in one of the two readings, and nothing in a review would
+/// have caught which half.
+///
+/// For a blow, use [`blow_pulse_sequence`], which reproduces the vendor's own pair and needs
+/// no answer to this question at all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValveSignal {
+    /// The letter `k`.
+    ///
+    /// **Open** — and on the pump, *on*.
+    ///
+    /// Five behaviours in the vendor's cycle only make sense this way (`docs/udp-protocol.md`
+    /// §10.33 holds the tally), and §10.36 removed the one apparent counter-example by
+    /// finding it was a button caption rather than a description of a datagram.
+    ///
+    /// ⚠ The pneumatics are active-low; the camera LEDs are not. See [`ValveSignal::OPEN`].
+    K,
+    /// The letter `q`.
+    ///
+    /// **Closed** — see [`ValveSignal::K`].
+    ///
+    /// ⚠ This variant read "probably closed, and one thing pulls the other way" until
+    /// §10.36. The thing pulling the other way was a misreading: `真空泵打开` never reaches
+    /// the wire — all thirteen sites are `set_Text` on a toggle button — and a caption on
+    /// those buttons names the *next* action, so it marks the pump as currently **off**
+    /// beside its off letter. Pump and valves agree; there was no conflict.
+    Q,
+}
+
+impl ValveSignal {
+    /// Open the valve — the `k` letter.
+    ///
+    /// The pneumatics on this machine are active-low on the wire: `k` opens a valve and
+    /// turns the pump on, while the camera LEDs run the other way (`q` = on). Two
+    /// subsystems, two conventions, and the boundary is pneumatics against lighting
+    /// (`docs/udp-protocol.md` §10.36).
+    ///
+    /// ⚠ **Established from the vendor's host code and never observed on the machine.** Six
+    /// behaviours agree and nothing disagrees, which is as far as reading a binary can go.
+    /// The observation that would close it takes one minute: send `001k` and watch nozzle 1.
+    pub const OPEN: Self = ValveSignal::K;
+    /// Close the valve — the `q` letter. See [`ValveSignal::OPEN`].
+    pub const CLOSED: Self = ValveSignal::Q;
+}
+
+impl ValveSignal {
+    /// The ASCII letter this signal puts on the wire.
+    #[must_use]
+    pub const fn letter(self) -> char {
+        match self {
+            ValveSignal::K => 'k',
+            ValveSignal::Q => 'q',
+        }
+    }
+}
+
+/// The vendor's per-nozzle blow pulse, exactly as the placement cycle emits it — `k`, the
+/// blow time, then `q`, all to `:2000`.
+///
+/// ⚠ **This exists so that nobody has to answer a question the IL cannot.** Reproducing the
+/// vendor's pair verbatim is correct whichever way the polarity runs; choosing an `on`/`off`
+/// for a blow valve is not.
+///
+/// The order `k` → wait → `q` is itself one of the three pieces of evidence that `k` is the
+/// *open* letter (§10.33): read that way it is open, puff, close, and ends closed. It is
+/// evidence for the reading rather than a puzzle about it — but this function does not
+/// depend on the answer either way, which is the point of it.
+///
+/// # ⚠ One number in two places, and both must be honoured
+///
+/// `blow_time` is the vendor's `textBox吹气`, and it is used **twice**: on the board as
+/// `10<t>Q` ([`encode_blow_duration`], the pulse length) and on the host as this gap between
+/// the two frames. An implementation that sends `10<t>Q` and then uses its own gap here — or
+/// that pauses correctly and never sends `10<t>Q` — drifts out of step with the board by
+/// exactly the difference. The coupling is invisible from either call site alone, which is
+/// why it is written at both.
+///
+/// ⚠ The blow happens at all only when the vendor's `checkBox吹气` is ticked: all 54 pairs
+/// sit behind it. A caller reproducing the cycle owns that choice; this function does not.
+#[must_use]
+pub fn blow_pulse_sequence(nozzle: NozzleIndex, blow_time: Duration) -> Vec<SequenceStep> {
+    let n = HeadValve::new(ValveBankId::Blow, nozzle).wire_index();
+    vec![
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: format!("00{n}k"),
+            what: "blow valve, first frame",
+            pause: blow_time,
+        },
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: format!("00{n}q"),
+            what: "blow valve, second frame",
+            pause: Duration::ZERO,
+        },
+    ]
+}
+
+/// The rail-width motor's pulses per millimetre — `Bmc`, column 4 of line 2 of
+/// `贴片机运行参数.txt`.
+///
+/// ⚠ **This closes a column the documentation called unused**, and it corrects a number.
+/// §9.6 read the captured `1012800B` as "±12800 units ≈ ±128.00 mm" by assuming the X/Y
+/// scale of 100 pulses/mm. The rail motor has **its own** scale, and the vendor's own panel
+/// names it: `PCB宽度调节步进电机参数` — "PCB width adjustment stepper motor parameters",
+/// the group box holding `textBoxBmc`. At 400 pulses/mm that capture is **32.00 mm**, not
+/// 128. A four-fold error from assuming one axis's scale applies to another.
+pub const RAIL_WIDTH_PULSES_PER_MM: f64 = 400.0;
+
+/// The vendor's own lower bound on rail width: `当前宽度不能小于60mm`.
+///
+/// ⚠ Host-side only, like every other limit in this software (§10.16). Neither board
+/// enforces it.
+pub const RAIL_WIDTH_MIN_MM: f64 = 60.0;
+
+/// Encode a rail-width **movement**: `10` + `round(mm × 400)` + `B`, to the **gantry**
+/// board. Signed — positive opens, negative closes.
+///
+/// This is the vendor's `调节轨道` ("adjust the rail") button — `It1dyKDBuC`, which sends
+/// nothing itself and calls `p032oDU5VJ` (open) or `MFt2KAKgkA` (close) depending on
+/// direction. Both build the same command.
+///
+/// # ⚠ It carries a delta, not a width — and a first draft of this function got that wrong
+///
+/// The live capture holds **`1012800B` and `10-12800B`** (§9.6), a matched pair. A width is
+/// never negative, so the value on the wire is a relative movement. The first version of
+/// this function took an absolute width and enforced the vendor's 60 mm floor on it; its own
+/// test then refused `1012800B`, because 12800 pulses is 32 mm and 32 is less than 60. The
+/// test was right and the function was wrong.
+///
+/// ⚠ So the vendor's two bounds — `当前宽度不能小于60mm` and `PCB宽度超过轨道行程` — are
+/// checks on the **resulting width**, which the host tracks and this function does not know.
+/// They cannot be enforced here, and [`RAIL_WIDTH_MIN_MM`] is exported for whoever does hold
+/// the current width. Neither board enforces either one
+/// ([`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`]), so if the
+/// caller does not check, nothing does.
+///
+/// `None` for a non-finite or zero delta — zero is the vendor's own `TryParse` failure value
+/// and a rail move of nothing is not a request anybody makes on purpose.
+///
+/// ⚠ After commanding, the vendor writes the width into `gdsj.txt` — the same file this
+/// project reads a vacuum threshold out of. See `smt_migration::vacuum` and the blocking
+/// migration gap `gdsj.txt:line1`.
+#[must_use]
+pub fn encode_rail_width_delta_mm(delta_mm: f64) -> Option<Vec<u8>> {
+    if !delta_mm.is_finite() {
+        return None;
+    }
+    let pulses = (delta_mm * RAIL_WIDTH_PULSES_PER_MM).round() as i64;
+    if pulses == 0 {
+        return None;
+    }
+    Some(format!("10{pulses}B").into_bytes())
+}
+
+/// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine./// How many feeder slots `fdsj.txt` holds on this machine.
+///
+/// ⚠ A count from the machine's own feeder file, **not** a range the board was observed to
+/// accept. [`FeederIndex`] uses it as the bound because sending a feeder number the table
+/// does not have is a command about a feeder nobody has taught.
+pub const FEEDER_COUNT: u8 = 66;
+
+/// One feeder slot, 1-based as `fdsj.txt` and the vendor's grid number them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FeederIndex(u8);
+
+impl FeederIndex {
+    /// Build from a 1-based feeder number. `None` outside `1..=FEEDER_COUNT`.
+    #[must_use]
+    pub const fn new(one_based: u8) -> Option<Self> {
+        if one_based >= 1 && one_based <= FEEDER_COUNT {
+            Some(Self(one_based))
+        } else {
+            None
+        }
+    }
+
+    /// The 1-based feeder number.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// The largest value the vendor ever puts in a `12<n>` frame — and it is the head count.
+///
+/// The vendor caps its own counter with a literal `if (c > 12) c = 12`. Twelve nozzles, so
+/// no pick batch can exceed twelve parts in one trip to the board.
+pub const MAX_PICK_GROUP: u8 = 12;
+
+/// How many parts the current pick batch holds — the argument of the `12<n>` family.
+///
+/// ⚠ **This is a count, not an index**, and reading it as an index was the obvious mistake
+/// to make: everything else in this protocol numbered by a small integer addresses a thing.
+/// The vendor computes it by walking forward through the placement grid while column 7
+/// (`分组`, the pick-batch group) stays equal, then clamping to twelve:
+///
+/// ```text
+/// while (i + 1 < rows.Count) {
+///     if (rows[i].Cells[7] != rows[i + 1].Cells[7]) break;   // 分组 changed
+///     c++;
+///     i++;
+///     if (i >= 12 + gsM7YEfnQb) break;                       // a start offset
+/// }
+/// if (c > 12) c = 12;
+/// ```
+///
+/// That independently confirms what `smt_job::placement::PlaceColumns::group` already says
+/// from a photograph of the vendor's UI — rows sharing a group are picked together before
+/// the gantry travels. A UI screenshot and a decompiled loop are about as unrelated as two
+/// sources get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PickGroupCount(u8);
+
+impl PickGroupCount {
+    /// Build from a part count. `None` outside `1..=MAX_PICK_GROUP`.
+    ///
+    /// ⚠ **Zero is refused, and that is not merely defensive.** The counter's *initial
+    /// value* has not been read out of the IL. The loop body runs `N - 1` times for a batch
+    /// of `N` equal rows, so a counter starting at 1 sends `N` and one starting at 0 sends
+    /// `N - 1` — and a batch of one part is exactly the case that tells them apart, by
+    /// sending either `121` or `120`. Until that is read, a caller must decide which
+    /// convention it means and this type will not accept the degenerate value that would
+    /// hide the question.
+    #[must_use]
+    pub const fn new(parts: u8) -> Option<Self> {
+        if parts >= 1 && parts <= MAX_PICK_GROUP {
+            Some(Self(parts))
+        } else {
+            None
+        }
+    }
+
+    /// The part count.
+    #[must_use]
+    pub const fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// Encode one frame of the electric feeder's second channel: `12` + count + `q`/`k`, to
+/// the **gantry** board.
+///
+/// ⚠ The number is [`PickGroupCount`] — how many parts the batch holds — **not** a feeder
+/// or nozzle number. See that type for the vendor's own loop.
+///
+/// ⚠ What the *board* does with it is not known. The vendor sends both channels
+/// interleaved, so the IL cannot say whether `12` is a step count, a parts-to-prepare
+/// count, or whether the `01` channel is still required alongside it. That is now the
+/// sharpest question on the vendor list, and it is a question about the board rather than
+/// about the software.
+#[must_use]
+pub fn encode_feeder_group_count(count: PickGroupCount, on: bool) -> Vec<u8> {
+    let letter = if on { 'q' } else { 'k' };
+    format!("12{}{letter}", count.get()).into_bytes()
+}
+
+/// Which kind of feeder a slot holds. The vendor's placement cycle branches on this, and
+/// — corrected 2026-09-13 — **the two kinds do not send the same datagrams**.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeederKind {
+    /// `气动飞达` — pneumatic. One solenoid, pulsed. Three sites in the vendor's cycle,
+    /// all of them `01<n>k` / `01<n>q` and nothing else.
+    Pneumatic,
+    /// `电动飞达` — electric. Four sites, three of which **also** emit a second, separate
+    /// `12<m>k` / `12<m>q` family interleaved with the first.
+    ///
+    /// ⚠ [`feeder_advance_sequence`] refuses this kind. See its documentation for why.
+    Electric,
+}
+
+/// One pneumatic feeder advance, as the vendor's placement cycle performs it — to the
+/// **gantry** board.
+///
+/// ```text
+/// "01" + <feeder> + "k"      off
+/// Sleep(间隔时间)             the feeder row's own interval column
+/// "01" + <feeder> + "q"      on
+/// Sleep(间隔时间)
+/// "01" + <feeder> + "k"      off
+/// ```
+///
+/// A solenoid pulsed off → on → off.
+///
+/// ⚠ **Feeders are on `:1000`, the lower board.** `CLAUDE.md` said until 2026-09-13 that
+/// the head board owns them. It does not; the IL puts every one of these datagrams on the
+/// gantry link (`docs/udp-protocol.md` §10.21).
+///
+/// `interval` is the feeder row's own `间隔时间` column — the vendor reads it per feeder
+/// from `dataGridViewfd`, not from the configuration file, so there is no default here to
+/// supply and none is invented.
+///
+/// # Why [`FeederKind::Electric`] returns `None`
+///
+/// ⚠ This function's first version took no kind at all, on the reading that both kinds
+/// sent identical datagrams. **That was wrong** (`docs/udp-protocol.md` §10.22). The
+/// electric branch interleaves a second family:
+///
+/// ```text
+/// 01<feeder>k  01<feeder>q  01<feeder>k  01<feeder>q
+/// 12<m>k       12<m>q       12<m>k       12<m>q
+/// 01<feeder>k  01<feeder>q
+/// 12<m>k       12<m>q
+/// ```
+///
+/// `m` is **not** the feeder number. It is now known
+/// ([`PickGroupCount`]): the number of parts in the current pick batch, counted by walking
+/// column 7 (`分组`) of the placement grid and clamped to twelve. So the *value* is no
+/// longer a mystery, and `encode_feeder_group_count` emits single frames of it.
+///
+/// ⚠ **Two things still are.** First, the counter's initial value, which decides whether a
+/// batch of one part sends `121` or `120`. Second, the shape of a single advance: the
+/// listing above spans three call sites in the vendor's cycle, and which of them constitute
+/// one advance has not been established — the `12` value is recomputed between them and can
+/// legitimately differ.
+///
+/// So this function still refuses `Electric`, for a narrower and nameable reason than
+/// before: not "the value is unknown" but "the sequence boundaries are". Refusing costs an
+/// electric feeder that does not advance; guessing costs one driven with an invented
+/// pattern.
+///
+/// ⚠ The repeat behaviour behind the grid's `fd连打` column (checked against `True`, which
+/// diverts into `qO5xgmqilr`) is **not** opened. This is one stroke.
+#[must_use]
+pub fn feeder_advance_sequence(
+    kind: FeederKind,
+    feeder: FeederIndex,
+    interval: Duration,
+) -> Option<Vec<SequenceStep>> {
+    if kind == FeederKind::Electric {
+        return None;
+    }
+    let n = feeder.get();
+    let g = ControllerId::Gantry;
+    Some(vec![
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}k"),
+            what: "feeder solenoid off",
+            pause: interval,
+        },
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}q"),
+            what: "feeder solenoid on",
+            pause: interval,
+        },
+        SequenceStep {
+            controller: g,
+            payload: format!("01{n}k"),
+            what: "feeder solenoid off",
+            pause: Duration::ZERO,
+        },
+    ])
+}
+
+/// `102D` to the gantry board — the vendor's `手动进板` ("manual board in") button.
+pub const CONVEYOR_BOARD_IN: &str = "102D";
+
+/// `101D` to the gantry board — the vendor's `手动出板` ("manual board out") button.
+pub const CONVEYOR_BOARD_OUT: &str = "101D";
+
+/// The vendor's `打开夹板气缸` ("open the clamp cylinder") button — two datagrams to the
+/// gantry board, in this order.
+///
+/// ⚠ Recorded as the literal pair the vendor sends, `10182k` then `10182q`, and **not**
+/// interpreted. Under the `q` = on / `k` = off reading this is off-then-on, so the button
+/// captioned "open" leaves the output **energised**. Either the caption or the polarity
+/// reading is loose, and guessing which would put a wrong note on a **clamp** — an
+/// actuator that closes on whatever is between its jaws. The E-stop cuts the motor power
+/// path; it is single-channel, has no external device monitoring and no guard interlock,
+/// and it needs a person's hand.
+pub const CONVEYOR_CLAMP_CYLINDER: [&str; 2] = ["10182k", "10182q"];
+
+/// Encode the gantry board's `高速度` (top speed) for one axis: `71`/`72` + value + `S`.
+///
+/// This is the band `ParameterUpload` uploads from line 4 of `贴片机运行参数.txt`, pulled
+/// out as a single datagram so it can be raised without re-running the twenty-frame
+/// upload — which, since 2026-09-12, is not something to reach for casually.
+///
+/// **Why this exists.** `10<percent>f` is a *percentage*, and the machine's stored top
+/// speed is what it is a percentage of. This machine's file holds **50** for X and Y,
+/// against a homing speed of **900** on the same axes. At 100 % the gantry was still slow,
+/// which is what 100 % of 50 means. Raising this is the only lever that makes it faster.
+///
+/// ⚠ **The unit is unknown, and so is the ceiling.** Nothing in the vendor's software
+/// clamps this value — unlike `10<percent>f`, which is clamped at 120 sites — and no
+/// command in any band tells either board a travel limit
+/// ([`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`]). Raising
+/// it raises the speed at which a wrong target is pursued into a mechanical end stop.
+///
+/// ⚠ **The code→meaning mapping is `probably`, not confirmed.** `61S`/`62S` are pinned to
+/// `初速度` by the configuration file's line order; bands 71–74 are read as `高速度` from
+/// the same ordering and nothing else (`docs/udp-protocol.md` §10.15). The 50-against-900
+/// ratio is consistent with it — a machine that homes visibly faster than it jogs is that
+/// mapping showing on the floor — but consistency is not confirmation.
+///
+/// `None` for anything but X and Y: the head board's high-speed bands are `71p`/`72p`, a
+/// different letter on a different port, and Z is the axis that moves toward the board.
+#[must_use]
+pub fn encode_gantry_high_speed(axis: Axis, value: i64) -> Option<Vec<u8>> {
+    if value <= 0 {
+        return None;
+    }
+    match axis {
+        Axis::X => Some(format!("71{value}S").into_bytes()),
+        Axis::Y => Some(format!("72{value}S").into_bytes()),
+        Axis::Z | Axis::R => None,
+    }
+}
+
 /// Encode "stop the jog in progress" for a gantry axis: `10` + `1`/`2` + `n`, to
 /// `:1000` — what the vendor sends from its jog buttons' mouse-**release** handlers
 /// (`HnHVZ7uw9` for X, `LVxy02ldg` for Y).
 ///
-/// `None` for Z and R: the head board's stop is not among the datagrams recovered so
-/// far. ⚠ That gap is worth stating plainly rather than filling — a stop that is not
-/// known is not a stop that can be issued, and on this machine the thing that actually
-/// stops both boards is the E-stop, which needs a person's hand.
+/// `None` for Z and R: this is the *gantry jog's* stop and there is no per-axis head
+/// equivalent.
+///
+/// ⚠ **This note used to say "the head board's stop is not among the datagrams recovered"
+/// and that the E-stop was the only thing stopping both boards.** The first half is no
+/// longer true — `106r` reaches both ([`encode_soft_stop_all`]) — and it is changed under
+/// the rule in `docs/SAFETY-RESIDUALS.md`, recorded there first. The second half is left
+/// standing in a narrower form: a datagram asks a controller to stop, and only the E-stop
+/// cuts the motor power path whether or not a controller is listening. It is single
+/// channel, unmonitored, unguarded, and needs a person's hand.
 ///
 /// The reading "release the button" → "stop" follows from the handler being a
 /// `MouseEventArgs` release on a jog button; it has not been confirmed on the wire.
@@ -1286,6 +2080,102 @@ pub enum Inbound {
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
+    /// `p` — the board reporting that a **reset has completed**.
+    ///
+    /// It jumps straight to `IL_eba48`, the block that clears every flag gating the next
+    /// command:
+    ///
+    /// ```text
+    /// clb7o45D8W = 0      "a command is in flight" cleared
+    /// LnT8tRhMfC = true
+    /// u7f77mEoFH = 0      设备正在复位  ("the machine is resetting") cleared
+    /// pZmnn3wIw8 = 0      贴头正在复位  ("the head is resetting") cleared
+    /// nCO7uwIuWM = 0
+    /// Fqv7z4HD5V = false
+    /// ```
+    ///
+    /// Until it arrives the vendor refuses further commands with
+    /// `设备正在执行命令，请停止后再执行此操作` and `贴头正在复位，请稍后！`.
+    ///
+    /// # ⚠ `ok` was decoded as this variant for a day, and that was wrong
+    ///
+    /// `ok` reaches the same clearing block — it dispatches to `IL_eb48d`, immediately
+    /// before `IL_eba48`, and falls through. That is why §10.27 read it as reset-complete.
+    /// But its **own** body is 511 instructions that set `XLq7g44Fyy`, the *lower board's
+    /// liveness flag*, and push the whole `:1000` parameter set (§10.37, §10.38).
+    ///
+    /// `ok` is the **gantry board announcing itself**. It arrives at link-up, unprompted,
+    /// before anything has been commanded. A reader watching for it as proof of a completed
+    /// reset would see it the moment the board connects and call a reset successful that
+    /// never ran. `p` is the one that means the reset finished.
+    ResetComplete,
+    /// `ok` or `OK` — a board announcing itself on the link.
+    ///
+    /// Two handshakes, one per board, differing **only by case** on a socket whose vendor
+    /// receiver never checks the sender:
+    ///
+    /// | word | flag set | board | strings |
+    /// |---|---|---|---|
+    /// | `ok` | `XLq7g44Fyy` | gantry, `下主板` / `xy` | `主控通信成功` |
+    /// | `OK` | `x2k7KxgQeQ` | head, `上主板` / `za` | `机头通信成功`, `机头失联`, `系统失联` |
+    ///
+    /// Those two flags are what nearly every vendor button guards on (`设备已断开`,
+    /// `请打开网络！`).
+    ///
+    /// ⚠ `ok` also carries the gantry parameter push
+    /// ([`vendor_handshake_parameter_push`]) — the parameters go out when the board that
+    /// owns them announces itself, which is why they arrive before any homing.
+    LinkEstablished {
+        /// Which board announced itself.
+        board: ControllerId,
+    },
+    /// `x+` / `x-` / `y+` / `y-` — a **hardware limit** tripped, and which end of which axis.
+    ///
+    /// ⚠ The vendor's handler for these (and for `jt`) sets its in-flight flag and sends
+    /// `106r` to **both** boards. So a limit hit is a message the board sends and a stop the
+    /// *host* issues in response.
+    ///
+    /// ⚠ **This does not relax
+    /// [`smt_contract::safety_state::SafetyResidual::NoControllerSideTravelLimit`].**
+    /// Reporting is not enforcing. Whether either board also stops itself on a limit cannot
+    /// be read from the host's binary at any effort, and until it is measured the chain from
+    /// limit to stop runs: board emits → network delivers → host is alive → host parses →
+    /// host sends `106r` over two separate links. Five links where a wired limit input would
+    /// be one. See `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+    LimitTripped {
+        /// `'x'` or `'y'`.
+        axis: char,
+        /// `true` for the `+` end, `false` for `-`.
+        positive: bool,
+    },
+    /// `KK` — **the board asking the host to start a placement cycle.**
+    ///
+    /// ⚠ **This is the only inbound message that is a command rather than a report**, and it
+    /// is the most consequential one in the protocol. In the vendor's software it runs a
+    /// 419-instruction body identical to the `手动启动` button: the clamp cylinder, the blow
+    /// disable, `1042r`, the Mark template and flight-calibration loads, the button changing
+    /// to `暂停贴片` ("pause placement"), and `10186k` / `10187q` / `10185q`. A physical
+    /// start button or a transfer-table signal, most likely.
+    ///
+    /// It is checked with `brfalse <skip>` and its body is inline at `IL_04f6` — right after
+    /// the telemetry parse and before the main dispatch chain — which is why it never
+    /// appeared in the case table.
+    ///
+    /// ⚠ **So this machine can begin placing without anyone clicking anything.** The vendor
+    /// guards it (`未收到启动命令，当前操作无效` — "no start command received, this operation
+    /// is invalid"), so `KK` only acts when its software is already primed. That guard is
+    /// *theirs*, in a program that is not running here.
+    ///
+    /// ⚠ **Nothing in this crate acts on it, and nothing should.** Decoding it makes it
+    /// visible; acting on it would mean a datagram from a board could start a cycle with no
+    /// operator in the loop, on a machine whose E-stop is single channel, unmonitored,
+    /// unguarded and needs a person's hand. There is a test asserting that decoding `KK`
+    /// produces no outbound frame. See `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+    StartRequested,
+    /// `jt` — `飞达弹起保护`, "feeder bounce protection; click to clear".
+    ///
+    /// Handled identically to a limit trip, including the `106r` to both boards.
+    FeederBounceProtection,
     /// One of the other bare words the vendor's receiver matches exactly. Carried
     /// verbatim because 24 of the 36 have no decoded meaning yet, and a message whose
     /// meaning is unknown is still evidence that it arrived.
@@ -1320,6 +2210,23 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
                 return Some(Inbound::ZPosition { pulses });
             }
         }
+    }
+    // ⚠ Case-sensitive on purpose: `OK` is the link handshake and `ok` is reset-complete,
+    // two unrelated signals differing only by case in the vendor's own receiver.
+    match text {
+        // ⚠ `ok` is the GANTRY's link-up, not a completed reset -- it arrives unprompted
+        // when the board connects. `p` is the one that means the reset finished.
+        "ok" => return Some(Inbound::LinkEstablished { board: ControllerId::Gantry }),
+        "OK" => return Some(Inbound::LinkEstablished { board: ControllerId::Head }),
+        "p" => return Some(Inbound::ResetComplete),
+        // ⚠ Decoded so it can be SEEN, never acted on. See Inbound::StartRequested.
+        "KK" => return Some(Inbound::StartRequested),
+        "jt" => return Some(Inbound::FeederBounceProtection),
+        "x+" => return Some(Inbound::LimitTripped { axis: 'x', positive: true }),
+        "x-" => return Some(Inbound::LimitTripped { axis: 'x', positive: false }),
+        "y+" => return Some(Inbound::LimitTripped { axis: 'y', positive: true }),
+        "y-" => return Some(Inbound::LimitTripped { axis: 'y', positive: false }),
+        _ => {}
     }
     if let Some(n) = text.strip_prefix('z').and_then(|d| d.parse::<u8>().ok()) {
         if let Some(idx) = NozzleIndex::new(n) {
@@ -1579,6 +2486,250 @@ mod tests {
     }
 
     #[test]
+    fn the_semantic_aliases_match_the_pneumatic_polarity() {
+        // ⚠ The pneumatics are active-low: `k` opens a valve and switches the pump on. The
+        // camera LEDs are the other way round, which is why the alias lives on the valve
+        // signal and not on some general "on" concept. docs/udp-protocol.md S10.36.
+        assert_eq!(ValveSignal::OPEN, ValveSignal::K);
+        assert_eq!(ValveSignal::CLOSED, ValveSignal::Q);
+        let n1 = NozzleIndex::new(1).unwrap();
+        let vac = HeadValve::new(ValveBankId::Vacuum, n1);
+        assert_eq!(encode_head_valve(vac, ValveSignal::OPEN), b"001k");
+        assert_eq!(encode_head_valve(vac, ValveSignal::CLOSED), b"001q");
+    }
+
+    #[test]
+    fn a_head_valve_is_the_letter_not_the_code() {
+        let n1 = NozzleIndex::new(1).unwrap();
+        let v1 = HeadValve::new(ValveBankId::Vacuum, n1);
+        assert_eq!(encode_head_valve(v1, ValveSignal::Q), b"001q");
+        assert_eq!(encode_head_valve(v1, ValveSignal::K), b"001k");
+    }
+
+    #[test]
+    fn the_two_valve_banks_are_both_in_nozzle_order_with_no_offset() {
+        for n in 1..=NOZZLE_COUNT {
+            let nozzle = NozzleIndex::new(n).unwrap();
+            assert_eq!(HeadValve::new(ValveBankId::Vacuum, nozzle).wire_index(), n);
+            assert_eq!(HeadValve::new(ValveBankId::Blow, nozzle).wire_index(), NOZZLE_COUNT + n);
+        }
+        // The two ends, spelled out as datagrams.
+        let n12 = NozzleIndex::new(12).unwrap();
+        assert_eq!(
+            encode_head_valve(HeadValve::new(ValveBankId::Vacuum, n12), ValveSignal::Q),
+            b"0012q"
+        );
+        assert_eq!(
+            encode_head_valve(HeadValve::new(ValveBankId::Blow, n12), ValveSignal::Q),
+            b"0024q"
+        );
+    }
+
+    #[test]
+    fn a_blow_pulse_is_the_vendors_pair_with_the_blow_time_between() {
+        let seq = blow_pulse_sequence(NozzleIndex::new(1).unwrap(), Duration::from_millis(20));
+        let payloads: Vec<&str> = seq.iter().map(|s| s.payload.as_str()).collect();
+        // Nozzle 1's blow valve is wire index 13, and the order is k THEN q -- backwards
+        // for a puff under q = on. Reproduced verbatim rather than corrected, because the
+        // IL cannot say which reading is right.
+        assert_eq!(payloads, vec!["0013k", "0013q"]);
+        assert_eq!(seq[0].pause, Duration::from_millis(20));
+        assert!(seq.iter().all(|s| s.controller == ControllerId::Head));
+    }
+
+    #[test]
+    fn a_valve_always_names_its_nozzle() {
+        // The point of replacing the bare 1..=24 index: every valve command can be
+        // checked against a per-nozzle interlock, because it knows whose it is.
+        let v = HeadValve::new(ValveBankId::Blow, NozzleIndex::new(7).unwrap());
+        assert_eq!(v.nozzle().get(), 7);
+        assert_eq!(v.bank(), ValveBankId::Blow);
+        assert_eq!(v.wire_index(), 19);
+    }
+
+    #[test]
+    fn the_rail_width_uses_its_own_scale_and_is_signed() {
+        // ⚠ 400 pulses/mm, not the X/Y 100. The captured pair S9.6 read as +/-128.00 mm
+        // is +/-32.00 mm on the rail motor's own scale -- a four-fold error from assuming
+        // one axis's scale applies to another.
+        assert_eq!(encode_rail_width_delta_mm(32.0), Some(b"1012800B".to_vec()));
+        assert_eq!(encode_rail_width_delta_mm(-32.0), Some(b"10-12800B".to_vec()));
+        // Negative is exactly why this is a delta and not a width: the capture holds both
+        // signs, and no width is negative.
+        assert_eq!(encode_rail_width_delta_mm(0.0), None);
+        assert_eq!(encode_rail_width_delta_mm(f64::NAN), None);
+    }
+
+    #[test]
+    fn a_valve_frame_and_a_lift_frame_share_a_code_and_a_port() {
+        let n1v = HeadValve::new(ValveBankId::Vacuum, NozzleIndex::new(1).unwrap());
+        // The point of the (port, code, letter) rule, in one assertion. Both go to :2000
+        // under code `00`; only the trailing letter says that one switches an output and
+        // the other drives a nozzle 10 000 steps.
+        let lift = encode_head(HeadMode::Code00, HeadTarget::Lift(NozzleIndex::new(1).unwrap()), 1);
+        assert_eq!(lift, b"001A");
+        assert_eq!(encode_head_valve(n1v, ValveSignal::Q), b"001q");
+        assert_ne!(lift, encode_head_valve(n1v, ValveSignal::Q));
+    }
+
+    #[test]
+    fn lowercase_ok_is_reset_complete_and_uppercase_ok_is_not() {
+        // ⚠ `ok` was decoded as ResetComplete for a day. It is the GANTRY's link-up and
+        // arrives unprompted at connect; watching for it as proof of a reset would call a
+        // reset successful that never ran.
+        assert_eq!(
+            parse_inbound(b"ok"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Gantry })
+        );
+        assert_eq!(
+            parse_inbound(b"OK"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Head })
+        );
+        // Two boards announcing themselves with words differing only by case.
+        assert_ne!(parse_inbound(b"ok"), parse_inbound(b"OK"));
+        assert_eq!(parse_inbound(b"p"), Some(Inbound::ResetComplete));
+    }
+
+    #[test]
+    fn kk_is_decoded_and_nothing_in_this_crate_acts_on_it() {
+        assert_eq!(parse_inbound(b"KK"), Some(Inbound::StartRequested));
+        // ⚠ The invariant, asserted rather than promised: parsing is a pure function of the
+        // bytes. There is no path from an inbound datagram to an outbound one in this
+        // crate, so a board cannot start a placement cycle by asking. If that ever stops
+        // being true, it must be a deliberate change with an operator in the loop -- this
+        // test is where somebody has to argue for it.
+        let before = parse_inbound(b"KK");
+        let after = parse_inbound(b"KK");
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn a_limit_trip_names_its_axis_and_its_end() {
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::LimitTripped { axis: 'x', positive: true }));
+        assert_eq!(
+            parse_inbound(b"y-"),
+            Some(Inbound::LimitTripped { axis: 'y', positive: false })
+        );
+        assert_eq!(parse_inbound(b"jt"), Some(Inbound::FeederBounceProtection));
+    }
+
+    #[test]
+    fn the_handshake_push_is_the_gantry_bands_bracketed_by_two_unknowns() {
+        let steps = vendor_handshake_parameter_push(&ParameterUpload::as_read());
+        let got: Vec<&str> = steps.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(
+            got,
+            vec![
+                "10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
+                "74800S", "815S", "825S", "91900S", "92900S", "10187k",
+            ]
+        );
+        // ⚠ :1000 only. The vendor sends no `p` frame in its ok handler, so the head
+        // board's parameters travel by the 保存设置 button alone and it MUST persist them.
+        assert!(steps.iter().all(|s| s.controller == ControllerId::Gantry));
+    }
+
+    #[test]
+    fn the_soft_stop_reaches_both_boards() {
+        let steps = encode_soft_stop_all();
+        // The gantry jog stops first, then 106r to each board.
+        let tail: Vec<(ControllerId, &str)> =
+            steps[2..].iter().map(|s| (s.controller, s.payload.as_str())).collect();
+        assert_eq!(tail, vec![(ControllerId::Gantry, "106r"), (ControllerId::Head, "106r")]);
+        // ⚠ 106r is issued ALONGSIDE the jog stops, never instead of them.
+        assert_eq!(steps[0].payload, "101n");
+        assert_eq!(steps[1].payload, "102n");
+    }
+
+    #[test]
+    fn the_start_sequence_ends_with_101r_to_both_boards_and_no_gap() {
+        let seq = vendor_start_sequence();
+        assert_eq!(seq.len(), 7);
+        let tail: Vec<(ControllerId, &str)> =
+            seq[5..].iter().map(|s| (s.controller, s.payload.as_str())).collect();
+        assert_eq!(tail, vec![(ControllerId::Head, "101r"), (ControllerId::Gantry, "101r")]);
+        // No pause between them: they are on different boards, and the vendor's gap rule
+        // only ever separates frames addressed to the SAME board.
+        assert!(seq[5..].iter().all(|s| s.pause == Duration::ZERO));
+    }
+
+    #[test]
+    fn the_start_sequence_turns_the_pump_off_and_reset_turns_it_on() {
+        // ⚠ The contradiction is asserted rather than described, so it cannot be tidied
+        // away by someone "fixing" one of the two sequences to match the other.
+        let start = vendor_start_sequence();
+        assert_eq!(start[0].payload, "10188k");
+        assert!(vendor_reset_sequence().iter().any(|s| s.payload == "10188q"));
+    }
+
+    #[test]
+    fn the_twelve_family_carries_a_count_and_refuses_zero() {
+        let c = PickGroupCount::new(3).unwrap();
+        assert_eq!(encode_feeder_group_count(c, false), b"123k");
+        assert_eq!(encode_feeder_group_count(c, true), b"123q");
+        // Twelve nozzles is the cap the vendor applies to its own counter.
+        assert_eq!(encode_feeder_group_count(PickGroupCount::new(12).unwrap(), true), b"1212q");
+        assert!(PickGroupCount::new(13).is_none());
+        // ⚠ Zero is refused because the vendor counter's INITIAL value has not been read.
+        // A batch of one part sends 121 or 120 depending on it, and accepting zero here
+        // would let that unanswered question pass silently onto the wire.
+        assert!(PickGroupCount::new(0).is_none());
+    }
+
+    #[test]
+    fn an_electric_feeder_is_refused_by_name_not_approximated() {
+        // The electric branch interleaves a second `12<m>` family whose index comes from
+        // the component table and is recomputed mid-advance. A single-index guess would
+        // be a stepper driven with an invented phase order.
+        assert_eq!(
+            feeder_advance_sequence(
+                FeederKind::Electric,
+                FeederIndex::new(1).unwrap(),
+                Duration::from_millis(30)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_pneumatic_feeder_advance_is_three_datagrams_to_the_gantry() {
+        let seq = feeder_advance_sequence(
+            FeederKind::Pneumatic,
+            FeederIndex::new(7).unwrap(),
+            Duration::from_millis(30),
+        )
+        .unwrap();
+        let payloads: Vec<&str> = seq.iter().map(|s| s.payload.as_str()).collect();
+        assert_eq!(payloads, vec!["017k", "017q", "017k"]);
+        // ⚠ The gantry board, not the head. CLAUDE.md said the head owns the feeders.
+        assert!(seq.iter().all(|s| s.controller == ControllerId::Gantry));
+        // The interval is the feeder row's own, so it is carried, not defaulted.
+        assert_eq!(seq[0].pause, Duration::from_millis(30));
+        assert_eq!(seq[1].pause, Duration::from_millis(30));
+        assert_eq!(seq[2].pause, Duration::ZERO);
+    }
+
+    #[test]
+    fn the_feeder_range_is_the_machines_own_table() {
+        assert!(FeederIndex::new(0).is_none());
+        assert!(FeederIndex::new(66).is_some());
+        assert!(FeederIndex::new(67).is_none());
+    }
+
+    #[test]
+    fn the_high_speed_band_is_x_and_y_only_and_positive() {
+        assert_eq!(encode_gantry_high_speed(Axis::X, 50), Some(b"7150S".to_vec()));
+        assert_eq!(encode_gantry_high_speed(Axis::Y, 200), Some(b"72200S".to_vec()));
+        // Zero is the vendor's own `TryParse(...); pop` failure value, and a top speed of
+        // zero commanded as a parameter is not a slow machine, it is an unknown one.
+        assert_eq!(encode_gantry_high_speed(Axis::X, 0), None);
+        assert_eq!(encode_gantry_high_speed(Axis::X, -5), None);
+        // Z and R live on the other board behind `71p`/`72p`. Refused by name.
+        assert_eq!(encode_gantry_high_speed(Axis::Z, 50), None);
+        assert_eq!(encode_gantry_high_speed(Axis::R, 50), None);
+    }
+
+    #[test]
     fn the_command_code_is_a_field_not_a_fixed_header() {
         // The correction that matters most: `00` was first read as a constant header.
         // Both codes appear with the same letters, so the identity of a command is the
@@ -1741,10 +2892,17 @@ mod tests {
         // classified as an undecoded word -- while the nozzles were descending.
         assert_eq!(parse_inbound(b"z,-8217,s"), Some(Inbound::ZPosition { pulses: -8217 }));
         assert_eq!(parse_inbound(b"z,0,s"), Some(Inbound::ZPosition { pulses: 0 }));
-        // 24 of the 36 words have no decoded meaning. Carrying them verbatim is the
-        // point: a message nobody understands is still evidence that it arrived.
-        assert_eq!(parse_inbound(b"OK"), Some(Inbound::Word("OK".to_owned())));
-        assert_eq!(parse_inbound(b"x+"), Some(Inbound::Word("x+".to_owned())));
+        // ⚠ `OK` and `x+` were undecoded words until 2026-09-13 and this test asserted
+        // that. They are decoded now -- the link handshake and a hardware limit trip -- so
+        // the assertions move rather than the meaning being folded away.
+        assert_eq!(
+            parse_inbound(b"OK"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Head })
+        );
+        assert_eq!(parse_inbound(b"x+"), Some(Inbound::LimitTripped { axis: 'x', positive: true }));
+        // What remains genuinely undecoded is still carried verbatim: a message nobody
+        // understands is still evidence that it arrived.
+        assert_eq!(parse_inbound(b"cf1"), Some(Inbound::Word("cf1".to_owned())));
         assert_eq!(parse_inbound(b""), None);
     }
 

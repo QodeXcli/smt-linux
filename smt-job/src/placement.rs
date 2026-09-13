@@ -53,6 +53,14 @@ pub struct PlaceColumns {
     /// ⚠ `smt_job::fetch` does not plan on this yet: it deliberately emits one
     /// pick-place per step and says so. This column is the data a multi-pickup planner
     /// needs.
+    ///
+    /// Confirmed a second time on 2026-09-13, from the vendor's IL rather than from the
+    /// photograph this reading came from: its placement cycle counts the run of
+    /// consecutive rows sharing this value, clamps the count to **twelve** — the head
+    /// count — and sends it to the gantry board as `12<n>` when the feeder is electric
+    /// (`docs/udp-protocol.md` §10.23). So the batching is an input carried in this
+    /// column, not something a planner computes, and twelve is the machine's limit rather
+    /// than a tuning choice.
     pub group: i64,
     /// 角度补偿 — angle compensation in degrees, signed (`-2..=3` observed). Added to
     /// [`ComponentTask::rotation_deg`] by whoever commands the R axis; not folded in

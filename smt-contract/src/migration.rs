@@ -669,6 +669,27 @@ impl LegacyCalibrationSnapshot {
             },
             MigrationGap {
                 file: LegacyFile::Vacuum,
+                field: "gdsj.txt:line1",
+                kind: GapKind::AmbiguousSemantics,
+                detail: "The 156 in gdsj.txt may not be a vacuum threshold at all. The \
+                         vendor's rail-width handler writes the PCB rail width INTO \
+                         gdsj.txt after commanding the width motor (docs/udp-protocol.md \
+                         S10.29), and 156 is a plausible board width in millimetres that \
+                         satisfies the vendor's own 'not less than 60 mm' bound. The whole \
+                         file is two lines - 156 and False - so there is no second number \
+                         to hold the other quantity. Meanwhile the 150 trip value that \
+                         this project pairs with 156 is NOT IN THE FILE: it comes from the \
+                         legacy report alone. So one reading rests on a report, the other \
+                         on the vendor's own binary, and they claim the same line.",
+                resolution: "Read which line of gdsj.txt p032oDU5VJ / MFt2KAKgkA write the \
+                             width to, and where the vendor reads its vacuum threshold \
+                             from. Until then VacuumThresholds::migrated is a number whose \
+                             SOURCE is disputed, not merely unvalidated, and no vacuum \
+                             interlock may be armed on it.",
+                blocks_production: true,
+            },
+            MigrationGap {
+                file: LegacyFile::Vacuum,
                 field: "gdsj.txt:small_part_sensitivity",
                 kind: GapKind::Undocumented,
                 detail: "Whether the 150/156 threshold band can resolve a 0603's seal at \

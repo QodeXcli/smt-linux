@@ -4,6 +4,32 @@
 //! reason either way. Gates never fix anything — they refuse, and they say why. Several
 //! of them stand in for hardware safety functions this machine does not have, and those
 //! are flagged so the report cannot make a software check look like a hardware one.
+//!
+//! # ⚠ What these gates do NOT check, and the vendor does
+//!
+//! Every gate here is a fact about the **plan and the data**: limits authoritative, cycle
+//! parameters consistent, profile blockers, plan ready, residuals acknowledged, transport
+//! configured. None is a fact about the **machine's state right now**.
+//!
+//! The vendor's own run handler checks eleven of those before it will start a placement
+//! run (`docs/udp-protocol.md` §10.25):
+//!
+//! | it refuses when | |
+//! |---|---|
+//! | the automatic cycle is already running | the machine is paused |
+//! | the machine has not been reset | a limit alarm is active |
+//! | the lower board's link is down | the upper board's link is down |
+//! | nobody is logged in | any of the twelve Z axes is off origin |
+//! | the machine is mid-reset | the head is mid-reset |
+//!
+//! and it checks `请先复位机器！` — "reset the machine first" — **twice**, once at the top
+//! and once after the Z-origin loop. Their software treats reset as a hard precondition for
+//! placement, not a convenience.
+//!
+//! ⚠ This gap is **named and not filled**. Adding `GateInputs` fields that no pipeline
+//! populates would make the report state checks it does not perform — precisely the failure
+//! these gates exist to prevent. Closing it means giving the pipeline a live machine-state
+//! source first; the gates come after that, not before.
 
 use smt_contract::safety_state::{ResidualAcknowledgement, SafetyResidual, SafetySnapshot};
 use smt_contract::time::CycleStamp;

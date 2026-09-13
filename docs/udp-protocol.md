@@ -702,7 +702,7 @@ Paired directly against the operator labels, three independent times:
 
 | on | off | what |
 |---|---|---|
-| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump |
+| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump — ⚠ the strings are **button captions**, not descriptions; see §10.36 |
 | `打开下相机LED` + `10190q` | `关闭下相机LED` + `10190k` | lower camera LED (`:1000`) |
 | `打开上相机LED` + `1025q` | `关闭上相机LED` + `1025k` | upper camera LED (`:2000`) |
 
@@ -1665,10 +1665,18 @@ of that is decoded and which is inferred.
 
 #### Nothing is missing from §10.18's sixteen datagrams
 
-The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, are one
-assignment: `tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a
-datagram — the gate that the vendor's whole telemetry parse and echo sit behind. So the
-sequence is sixteen datagrams and no more, and the order is as recorded.
+The "UI state changes" §10.18 glossed over, between the twelve `00<n>q` and `101w`, include
+`tdEsqv6PlT = 0` at `IL_0473`. It is a **host-side display flag**, not a datagram — the gate
+that the vendor's whole telemetry parse and echo sit behind. So the sequence is sixteen
+datagrams and no more, and the order is as recorded.
+
+⚠ **This paragraph said "are one assignment". That was wrong** — see §10.24, which found a
+second one in the same handler: `c95pJlefH` also zeroes `gsM7YEfnQb`, the placement
+program's current-row pointer. The datagram count is unaffected and the sixteen stand; what
+was wrong is the claim of completeness about the host-side state, and the assignment that
+was missed turns out to matter more than the one that was found. The heading above is left
+as written, because "nothing is missing from the sixteen datagrams" is still true and the
+error was in the sentence, not the finding.
 
 That it is set immediately before `101w` is itself evidence for the homing reading: the
 vendor turns the position display **on** in the instruction before the command, which is
@@ -1750,12 +1758,20 @@ heartbeat can confirm the addresses and ports are right without a single byte le
 host.
 
 
-### 10.20 The parameter upload, and a hypothesis this disproves (2026-09-12)
+### 10.20 The parameter upload, and a hypothesis this *appeared* to disprove (2026-09-12)
+
+> ⚠⚠ **The disproof below is wrong, and §10.37 overturns it.** The startup figures are
+> correct — `.ctor` and `Form1_Load` really do send zero bytes — but the conclusion drawn
+> from them is not. The vendor pushes the whole `:1000` parameter set **in response to the
+> board's `ok`**, which is neither of the two methods checked. The hypothesis this section
+> declares dead is alive, and it is now the leading explanation for the machine's behaviour.
+> The section is left standing because the *shape* of the error is the point: two methods
+> were checked, the third was not looked for, and "decisive" was written anyway.
 
 The machine homes and does not stop where it should. The working hypothesis was that the
 boards forget their parameters across a power cycle and nobody had re-sent them.
 
-**That hypothesis is wrong, and the evidence is decisive.** `D67xwAHpP` is the Click
+**That hypothesis is wrong, and the evidence is decisive.** ⚠ (It is not — see above.) `D67xwAHpP` is the Click
 handler of `Y0ivGbxxBM` — internally `button保持设置参数`, captioned `保存设置` ("save
 settings"), on the `12头贴片机运行参数` panel. And:
 
@@ -1845,3 +1861,1953 @@ than 15 mm and they were still descending when the operator stopped it. The thre
 only those — as **not implicated**, not as safe. Nothing in that sequence has been shown to
 be inert, and the machine has now demonstrated once that a frame read as a parameter can be
 a command.
+
+
+### 10.21 Feeders, per-nozzle valves and the conveyor (2026-09-13)
+
+Read out of the IL on the shop's own laptop. Three of the four gaps this document has
+called blockers for half the machine close here, and one of them **corrects `CLAUDE.md`**.
+
+Nothing in this section was sent to the machine to learn it.
+
+#### The feeder advance — and it is on the *lower* board
+
+```text
+"01" + <feeder> + "k"      →  :1000
+Sleep(间隔时间)                        the feeder row's own interval column
+"01" + <feeder> + "q"      →  :1000
+Sleep(间隔时间)
+"01" + <feeder> + "k"      →  :1000
+```
+
+A solenoid pulsed off → on → off. The feeder number comes from `X6swdymgbo`; the interval
+comes from `dataGridViewfd`'s `间隔时间` column — **per feeder, from the grid, not from the
+configuration file**. So there is no default interval to supply and none is invented.
+
+⚠ **`CLAUDE.md` says the head board owns the feeders. It does not.** Every one of these
+datagrams goes to `192.168.1.116:1000`, the gantry link. That line has been in the project
+brief since 2026-09-12, where it arrived as the owner's reading of the split and was never
+checked. The IL checks it: feeders are on `xy`. Corrected in `CLAUDE.md`, and left visible
+here, because the same brief's *unconfirmed* readings — the conveyor rails, for one — are
+still unconfirmed.
+
+⚠ **This paragraph first said both feeder kinds send the same three datagrams.** They do
+not — see §10.22, written the same day from the same laptop. The pneumatic sequence above is
+correct as it stands; the electric one is a superset, and `feeder_advance_sequence` now takes
+a [`FeederKind`] and refuses the electric one by name.
+
+⚠ The repeat behaviour behind the grid's `fd连打` column — checked against `True`, diverting
+into `qO5xgmqilr` — is **not** opened. The encoder emits one stroke and says so.
+
+#### The per-nozzle valves — `00<n>q` / `00<n>k` on the head board
+
+Twenty-four outputs, `001`…`0024`, all to `:2000`. Confirmed from the UI rather than
+inferred: two buttons captioned `开真空` ("open vacuum") — `button开真空` and `button6` —
+each send all twenty-four frames.
+
+⚠ **Twenty-four outputs and twelve nozzles invites "vacuum and blow, one pair per nozzle".**
+That would fit. Fitting is not knowing, and this document has already had to withdraw one
+inference built on a count matching (§10.8, the twelve-slot speed array read as the twelve
+nozzles). The valve→nozzle map is **not** established. `ValveIndex` numbers the outputs and
+refuses to name them.
+
+⚠ **This is the (port, code, letter) rule at its sharpest yet.** On `:2000` under code `00`:
+
+| frame | meaning |
+|---|---|
+| `001A` | nozzle 1's lift, **1 step** |
+| `001q` | valve 1 **on** |
+
+Same port, same code, middle field a step count in one and an output number in the other,
+and only the trailing letter tells them apart. An encoder that keyed on `00` would send a
+valve number to a motor. There is a test asserting exactly this pair.
+
+The pump stays where it was: `10188q` / `10188k` on `:1000`, and the vendor's own strings
+`真空泵打开` / `真空泵关闭` sit beside it. ⚠ Those two are **button captions** bound for
+`set_Text`, not descriptions of the datagram, and reading them as descriptions inverted the
+pump's polarity in this document for a day — see §10.36.
+
+#### The conveyor
+
+| vendor button | handler | datagram | board |
+|---|---|---|---|
+| `手动进板` — manual board in | `QqjGDMCpf` | `102D` | `:1000` |
+| `手动出板` — manual board out | `Sq9mP5JFf` | `101D` | `:1000` |
+| `打开夹板气缸` — open the clamp cylinder | `HaRbhix5G` | `10182k` then `10182q` | `:1000` |
+
+⚠ The clamp pair is recorded **literally and not interpreted**. Under the `q` = on / `k` =
+off reading established in §10.7, this is off-then-on — so a button captioned "open" leaves
+the output energised. Either the caption or the polarity reading is loose. Guessing which
+would put a wrong note on a **clamp**, an actuator that closes on whatever is between its
+jaws, so neither is guessed.
+
+`调节轨道` (rail-width adjustment, `It1dyKDBuC`) is **not** opened, and `自动出板` is a
+CheckBox rather than a button, so it commands nothing by itself. The rail-width command
+shape from §9.6 — `10<signed units>B` on `:1000` — still has no board-size→width mapping.
+
+#### What is left for the vendor
+
+Three items, and note that every one of them is now a question about **meaning**, not about
+a command:
+
+1. The valve number → nozzle map: which of `001`…`0024` is nozzle 3's vacuum, which is blow.
+2. What actually differs between `气动飞达` and `电动飞达`, given an identical wire command.
+3. Whether either board keeps its parameters in NVRAM — open since §10.20 disproved the
+   "they forget across a power cycle" hypothesis without settling the positive claim.
+
+#### A note on where to look
+
+`docs/VENDOR-REQUEST.md` lives in **this** repository (`QodeXcli/smt-linux`), not in the
+decode working tree. And the "Signal log" in the console is **this project's** instrument,
+not a vendor feature — there is no `信号` string in the vendor's 3 766-entry table because
+the vendor never built one. Their nearest thing is `W33rcUwOt5`, the box that shows the raw
+text of the last inbound message and logs nothing, which §10.19 describes.
+
+
+### 10.22 The two feeder kinds differ, and §10.21 said they did not (2026-09-13)
+
+Written hours after §10.21, from the same laptop, correcting it.
+
+§10.21 recorded that `气动飞达` and `电动飞达` "send the same three datagrams" and that
+"whatever distinguishes them lives elsewhere in that branch". **The difference is in the
+wire command**, and it is a whole second family.
+
+#### The counts
+
+```text
+气动飞达  (pneumatic)   3 sites   →   prefix 01 only
+电动飞达  (electric)    4 sites   →   prefixes 01 and 12 (three of the four)
+```
+
+One electric site (`IL_3048e`) carries only `01`.
+
+#### The electric advance, interleaved
+
+```text
+01<feeder>k   sleep(间隔时间)
+01<feeder>q   sleep(间隔时间)
+01<feeder>k   sleep(间隔时间)
+01<feeder>q
+              <- caissGFvWq computed here, from dataGridView1
+12<caiss>k    sleep(间隔时间)
+12<caiss>q    sleep(间隔时间)
+12<caiss>k    sleep(间隔时间)
+12<caiss>q    sleep(间隔时间)
+01<feeder>k   sleep(间隔时间)
+01<feeder>q
+              <- recomputed
+12<caiss>k    sleep(间隔时间)
+12<caiss>q
+```
+
+The two families are **interleaved, not concatenated**, and both take their gap from the
+same `间隔时间` column of the feeder row.
+
+#### The argument is the point
+
+```text
+01 + X6swdymgbo  + k/q      the feeder number
+12 + caissGFvWq  + k/q      something else entirely
+```
+
+`caissGFvWq` is computed immediately before use from `dataGridView1` and `gsM7YEfnQb` — the
+**component** table, not the feeder table — and it is **recomputed between the groups**. So
+within a single advance it may or may not hold the same value twice, and nothing read so far
+says which.
+
+#### What is established, and what is not
+
+Established from the IL: the `12` prefix exists, only in the electric branch, and its
+argument comes from a different source than the feeder number.
+
+⚠ **Not** established: that this is a two-phase stepper. "A pulse, B pulse, A pulse, B
+pulse" is the shape a two-phase drive or a two-coil mechanism needs, and that reading is
+offered as a reading. It is exactly the kind of fit this document has had to withdraw twice
+(§10.8's twelve slots, §10.9's `F` table), so it is written down as an interpretation and
+not carried into the code.
+
+#### The consequence in the code
+
+`feeder_advance_sequence` takes a `FeederKind` and returns `None` for
+`FeederKind::Electric`. Emitting the sequence with one fixed `m` would be guessing at a
+stepper's phase order on an output nobody has identified. Refusing costs an electric feeder
+that does not advance; guessing costs an electric feeder driven with the wrong pattern.
+
+⚠ And this is a correction of *this project's* code within hours of writing it, which is the
+argument for the discipline rather than against it: the version that took no feeder kind
+would have advanced an electric feeder with a third of its datagrams and reported success.
+
+#### For the vendor list
+
+A new item nobody knew to ask for:
+
+> What are `12<n>k` / `12<n>q` on port 1000, and what does `n` index? Only electric feeders
+> use it, and its number is not the feeder number.
+
+And a sharpened one: when asking about the feeder advance, ask for **both kinds** and ask
+explicitly how many channels an electric feeder needs.
+
+⚠ `caissGFvWq` has not been followed to its `dataGridView1` column. Doing so would probably
+settle what `12` means without asking the vendor at all — the same way §10.10's lead closed
+the three scale factors.
+
+
+### 10.23 `caissGFvWq` is a counter, not an index (2026-09-13)
+
+§10.22 left one lead: follow `caissGFvWq` to its `dataGridView1` column. Followed, and it
+turns out not to be a column at all.
+
+#### The placement grid's columns, in full
+
+```text
+0  行数     row number
+1  元件名   part name
+2  X轴
+3  Y轴
+4  角度     angle
+5  飞达号   feeder number
+6  吸嘴号   nozzle number
+7  分组     group          <- the column that gets counted
+8  补偿     compensation
+9  运行     run
+```
+
+⚠ This **independently confirms** `smt_job::placement::PlaceColumns`, whose 吸嘴号 / 分组 /
+角度补偿 reading came from a photograph of the vendor's UI (`docs/VENDOR-APP-FEATURES.md`
+§2.2). A screenshot and a decompiled grid definition are about as unrelated as two sources
+get, and they agree column for column.
+
+#### What is actually computed
+
+```text
+while (i + 1 < rows.Count) {
+    if (rows[i].Cells[7] != rows[i + 1].Cells[7]) break;   // 分组 changed
+    caissGFvWq++;
+    i++;
+    if (i >= 12 + gsM7YEfnQb) break;                       // a start offset
+}
+if (caissGFvWq > 12) caissGFvWq = 12;
+
+send "12" + caissGFvWq + "k"
+```
+
+**The run length of consecutive rows sharing a group, clamped to twelve.** Twelve is the
+head count, so no pick batch exceeds one trip's worth of nozzles.
+
+So the two feeder kinds differ like this:
+
+```text
+pneumatic:  01<feeder>k/q                one solenoid, pulsed per part
+electric:   01<feeder>k/q                the same
+          + 12<group size>k/q            a second channel: "how many in this batch"
+```
+
+An electric feeder is told *how many parts are wanted* instead of being pulsed once per
+part. The `01` channel still goes out — plausibly the trigger, with `12` the quantity.
+
+#### ⚠ The off-by-one this exposes, and why the code refuses to hide it
+
+The counter's **initial value is not in the listing above.** The loop body runs `N − 1`
+times for a batch of `N` equal rows, so:
+
+| initial value | a batch of one part sends |
+|---|---|
+| 1 | `121` |
+| 0 | `120` |
+
+A batch of one is the commonest batch there is, and it is exactly the case that tells the
+two apart. `PickGroupCount::new` refuses `0` — not as generic input hygiene, but so that
+the unresolved convention cannot pass silently onto the wire while looking like a valid
+frame.
+
+#### ⚠ What is interpretation, again
+
+"The `01` channel is the trigger and `12` is the quantity" **fits** and is not established.
+Nor is the shape of a single advance: §10.22's listing spans three of the four electric call
+sites, and which of them constitute one advance has not been read. The `12` value is
+recomputed between them and can legitimately differ.
+
+`feeder_advance_sequence` therefore still refuses `FeederKind::Electric` — but for a
+narrower and nameable reason than in §10.22. Not "the value is unknown": the value is known
+and `encode_feeder_group_count` emits it. **The sequence boundaries are unknown.**
+
+#### `gsM7YEfnQb`
+
+The loop's second exit is `i >= 12 + gsM7YEfnQb` — a start offset into the grid. Not
+followed. Its role is where the scan begins, not what the command means, so it does not
+gate anything here.
+
+#### For the vendor list
+
+The §10.22 question is answered and a sharper one replaces it:
+
+> For an electric feeder, is `12<n>` a number of **advance steps** or a number of **parts to
+> prepare**? And is the `01` channel still required alongside it, or is `12` sufficient on
+> its own?
+
+The IL can show that both are sent and interleaved. It cannot show which the **board**
+actually needs — that is a question about the controller, and no amount of reading the host
+will answer it.
+
+#### One consequence for this project's own planner
+
+`分组` means the placement program **arrives already batched** into groups of at most
+twelve. If `smt-app` reproduces the pick-place cycle, that batching is an **input read from
+column 7**, not something to compute. `smt_job::fetch` currently emits one pick-place per
+step and says so in its own documentation; this is the column that closes that gap, and the
+vendor's clamp is the reason the batch size limit is twelve rather than a tuning choice.
+
+
+### 10.24 `gsM7YEfnQb` is the program's current-row pointer — and `复位` clears it (2026-09-13)
+
+§10.23 left `gsM7YEfnQb` as "a start offset, not followed". Followed.
+
+#### What it is
+
+```text
+.field private int32 gsM7YEfnQb        539 references
+```
+
+After each load:
+
+| use | count |
+|---|---|
+| `Rows.get_Item(int32)` — as a row index | 255 |
+| `get_Cells` | 247 |
+| `sub` / `add` — stepping back and forth | 68 / 38 |
+
+and on which grid:
+
+| grid | count |
+|---|---|
+| `dataGridView1` — the placement program | 175 |
+| `dataGridViewbu` | 99 |
+| `dataGridViewfd` — the feeder table | 15 |
+
+The naming is settled by its writers rather than by its uses. Two methods give it an
+arbitrary value through `Int32.Parse`, and one of them is `e37IOrDLZA`, the handler of
+**`button从当前行运行`** — "run from the current row". The other is `kN7fRC9YYd`, behind
+`启动接驳台` — "start the transfer table".
+
+So: **the current-row pointer into the placement program.**
+
+That closes §10.23's loop bound. `if (i >= 12 + gsM7YEfnQb) break` starts the scan at the
+current row and counts at most twelve rows forward — "how many consecutive parts from here
+share this `分组`, up to twelve". The two bounds say the same thing two ways: `caissGFvWq >
+12` absolutely, `i >= 12 + gsM7YEfnQb` relative to the start. Redundant, and both present.
+
+#### ⚠ The finding that changes a contract: reset discards program position
+
+Eleven methods zero it, and they are exactly the restart points:
+
+```text
+c95pJlefH    复位        reset
+rM4IMQyT54   Z轴回零     Z axes to zero
+uL8oGpxYBt   校正原点    origin calibration
+jSMgVMDqrk, mWVokBs9QR, Tj4d1BIEHR, EwVYZiR5ZC,
+TrMYKINGeP, NX0Yh2USrc, cVKDU2GxPN
+TanlDPq44    27 sites
+```
+
+**`复位` is not only sixteen datagrams.** It also throws away the host's record of where in
+the program the machine was. That is part of what reset *means* on this machine, and a
+reimplementation that sends the sixteen datagrams and keeps its program position has not
+reproduced the button — it has built a machine that resumes placing into a board it has just
+un-homed.
+
+⚠ `smt_link::udp::vendor_reset_sequence` returns datagrams and **cannot** clear a program
+pointer it does not own. The obligation is named in its documentation and belongs to the
+caller. It is recorded here because a missing host-side action leaves no trace on the wire:
+nothing in a packet capture of a correct reset and an incorrect one would differ.
+
+#### And a second one: the machine can start mid-program
+
+`启动接驳台` ("start the transfer table") *sets* the pointer rather than zeroing it. So the
+vendor's design assumes a board can arrive from an upstream machine with part of it already
+placed, and the run begins at a given row. That is the inline case
+`smt_contract::conveyor.rs` models as the SMEMA-style handshake, and it says the pointer is
+an **input** to a run, not only an internal cursor.
+
+#### What is not established
+
+⚠ Which `TextBox` feeds the number to `e37IOrDLZA` was not extracted — the `Int32.Parse`
+there arrives through an indirection. It does not gate anything above: the pointer's
+identity rests on 255 uses as a row index and on the caption of the button that writes it,
+not on which control the operator types into.
+
+⚠ `dataGridViewbu` — 99 uses, the second most indexed grid — has not been identified at all.
+
+
+### 10.25 What the vendor requires before a placement run (2026-09-13)
+
+`e37IOrDLZA`, the handler of `button从当前行运行` ("run from the current row"), 469 lines of
+IL. §10.24 identified it as the method that writes the program pointer; this is what it does
+before writing it.
+
+#### Where the number comes from
+
+```text
+IL_05fa:  ldfld    TextBox Form1::'textBox当前行'
+IL_05ff:  get_Text()
+IL_0604:  call     int32 Int32::Parse(string)      <- Parse, not TryParse
+IL_0609:  stfld    int32 Form1::gsM7YEfnQb
+```
+
+The designer's Chinese name survived the obfuscator: `textBox当前行`, "current row".
+
+⚠ And there is **no `try` anywhere in the method before that line**, so an empty box or a
+non-numeric one raises an unhandled `FormatException`. That is the *opposite* of the pattern
+everywhere else in this binary, where `TryParse(…); pop` silently yields zero (§10.14). Here
+it fails loudly. Loud is better for this particular field — but it is the third distinct
+validation discipline found in one program, which is worth knowing before trusting any of
+its inputs.
+
+#### The precondition chain — the longest guard in the binary
+
+In order, before the pointer is set:
+
+| guard | message / meaning |
+|---|---|
+| `DQZ8LY73Gh == 1` | already running the automatic placement cycle |
+| `aVGwKD98Oa` | in the paused state |
+| | `请先复位机器！` — **reset the machine first** |
+| | `限位报警…` — limit alarm |
+| `XLq7g44Fyy` | lower board (`下主板`) network |
+| `x2k7KxgQeQ` | `请打开网络！` — upper board network |
+| `CpfEw46JMR` | `请先登录！` — log in first |
+| Z1…Z12 at origin? | if not: calls `rM4IMQyT54(null, null)`, shows a dialog, returns |
+| | `请先复位机器！` — **again** |
+| `u7f77mEoFH` | `设备正在复位` — the machine is resetting |
+| `pZmnn3wIw8` | `贴头正在复位` — the head is resetting |
+
+Then one datagram — `10190q`, the lower camera's LED — and three confirmation dialogs:
+
+```text
+有贴片待补，是否先补贴      there are parts left to place; do those first?
+是否清空补料区数据          clear the rework-area data?
+是否从当前行开始贴片        start placing from the current row?
+```
+
+Only after the third is the pointer written and `rGmQGKm0Z` — the actual placement cycle —
+called.
+
+#### ⚠ A UI handler that moves the machine as a side effect, again
+
+If any nozzle is not at its origin, this handler **calls `rM4IMQyT54(null, null)` itself** —
+which sends `102w` and homes the twelve Z axes — then shows a dialog and returns. An
+operator who pressed "run from the current row" and is reading an error message has, by that
+point, already started a homing move.
+
+This is the **second** instance of the pattern §10.11 documented in the purge handler, where
+a `CheckedChanged` event would have fired a real valve at startup had a boolean latch not
+suppressed it. Two different handlers, the same shape: the machine moves out of a control's
+event path rather than out of a commanded operation.
+
+`smt-app` has no equivalent path by construction — commands originate in the planner and pass
+`smt_contract::degraded::admits`, never in a control's change notification. That separation
+was a design decision before either of these was found; it now has two concrete vendor
+examples behind it rather than a principle.
+
+#### `请先复位机器！` is checked twice
+
+Once at the top, once after the Z-origin loop. The vendor's own software treats **reset as a
+hard precondition for any placement**, not as a convenience. That matches what the owner
+described from the floor: until homing completes, other commands are refused.
+
+#### What this says about our gates
+
+⚠ `smt_app::gates` checks readiness of the **plan and the data** — limits authoritative,
+cycle parameters consistent, profile blockers, plan ready, residuals acknowledged, transport
+configured. The vendor's chain checks the **machine's state right now** — homed, not already
+running, not paused, both links up, no limit alarm, not mid-reset.
+
+Those are complementary, and ours is missing the whole second half. The gap is named in
+`smt-app/src/gates.rs` rather than filled here: adding gate inputs that nothing populates
+would make the report claim checks it does not perform, which is the exact failure the gates
+exist to prevent.
+
+#### Not opened
+
+`rGmQGKm0Z`, the placement cycle itself. That is the method that turns a job into motion, and
+it is the natural next one.
+
+
+### 10.26 `手动启动` — the start of a placement cycle (2026-09-13)
+
+`rGmQGKm0Z` is the Click handler of `手动启动` ("manual start"), internally `button开始`.
+Three other methods call it: `e37IOrDLZA` (§10.25), `m2MKT1upNN` and `Tj4d1BIEHR`.
+
+#### The preconditions, and a third instance of the same shape
+
+```text
+XLq7g44Fyy && x2k7KxgQeQ  ->  请打开网络！              both boards
+CpfEw46JMR                ->  请先登录！
+                          ->  正在测试元件模板，请先抛料  testing a part template
+                          ->  限位报警，请先复位解除报警  limit alarm
+Z1..Z12 at origin?        ->  if not: calls rM4IMQyT54, dialog, return
+                          ->  请先复位机器！
+u7f77mEoFH / pZmnn3wIw8   ->  mid-reset
+```
+
+⚠ **This is the third handler that calls `rM4IMQyT54` itself** — sending `102w` and homing
+twelve Z axes — before showing a dialog and returning. `WP9KWJGpel`, `e37IOrDLZA` and now
+`rGmQGKm0Z`. Together with §10.11's purge-at-startup, four places where the vendor's UI
+moves or actuates the machine out of an event path.
+
+#### The sequence
+
+```text
+DQZ8LY73Gh = 1                    "automatic placement running" set
+
+10188k    :1000    sleep 8        vacuum pump OFF
+1025q     :2000    sleep 8        upper camera LED on
+                   sleep 8
+  ... Mark template + flight calibration data loaded here ...
+  当前行数据不全，请检查!            current row's data incomplete
+  打开Mark点模板失败...
+  打开飞行标定数据失败...
+
+10186k    :1000    sleep 8
+10187q    :1000    sleep 8
+10185q    :1000    sleep 8
+101r      :2000
+101r      :1000
+
+aVGwKD98Oa = 0                    pause flag cleared
+```
+
+⚠ **Seven sends are listed; the source report's summary said eight.** The bare
+`Thread.Sleep(8)` sits exactly where the template loading happens, so either a send was
+elided there or the summary counted the sleep. `vendor_start_sequence` emits the seven that
+can be read and says so. A single capture of this button settles it.
+
+#### Three things worth pulling out
+
+**`101r` goes to both boards, back to back, with no pause.** That fits the gap rule — the
+vendor pauses only between frames to the *same* board — and it is the first datagram found
+that both controllers must hear. ⚠ "Start / run" is read from its position as the sequence's
+last act. That is an inference from position, the same kind `101w` rests on, and it is not
+confirmed.
+
+**The vacuum pump goes OFF at the start of a cycle.** `10188k` is the first datagram here,
+and `复位` sends `10188q` on the same pump. The two buttons leave it in opposite states.
+Recorded, not reconciled — there is a test asserting both, so nobody can tidy one to match
+the other.
+
+⚠ **`10185q`, `10186k`, `10187q` have no decoded meaning at all.** Not in any parameter
+band, not in the valve family, unnamed anywhere. The encoder emits them because the vendor
+does.
+
+#### The three buttons, complete
+
+```text
+复位          c95pJlefH    16 datagrams, ends 101w        -> homing
+从当前行运行   e37IOrDLZA   sets the row pointer           -> calls rGmQGKm0Z
+手动启动      rGmQGKm0Z    7 datagrams, ends 101r x2      -> placement begins
+```
+
+All three, plus `WP9KWJGpel`, carry the same twelve-Z guard.
+
+#### ⚠ What this does and does **not** explain about the machine's behaviour
+
+The source report drew a line from the twelve-Z guard to the owner's symptom — "afterwards
+the commands do not work". **That line holds for the vendor's software and not for ours**,
+and the difference is worth stating precisely rather than accepting a satisfying answer:
+
+- **The guard is host-side.** It lives in the vendor's handlers. This project's console has
+  no such guard, so it cannot be what silently swallows a jog sent from our console. A
+  symptom seen on our console is not explained by a check in software that is not running.
+
+- **What it does establish is sharper, and it is a fact about the wire.** The vendor's own
+  X/Y jog handlers refuse to move unless all twelve Z axes report origin. So **the vendor
+  never sends an X/Y jog while the head is off origin** — and that is a combination this
+  console can produce and their software cannot. If either board has any state around it, we
+  are the first to drive it there.
+
+That is a hypothesis with a test, and the test costs nothing: home the head with `102w`,
+wait for `z1`…`z12`, and only then jog. If jogs stop stalling, the board has a state the
+vendor's guard was hiding. If they still stall, this is not it, and the hypothesis is spent
+rather than left to linger.
+
+⚠ It is written down as a hypothesis because that is what it is. The satisfying version —
+"the twelve-Z guard explains the stall" — is wrong about which software is running, and a
+wrong explanation that fits the symptom is worse than an open question, because nobody looks
+further.
+
+#### Still open, and unchanged since it was first asked
+
+What makes the board emit `z1`…`z12`, and the reset-complete block in `TanlDPq44` reached by
+fall-through. Both need a fresh session on the IL.
+
+
+### 10.27 `ok` reaches the reset-complete block (2026-09-13)
+
+> ⚠ **The title of this section said "`ok` is reset-complete", and that is wrong** — §10.38
+> corrects it. `ok` is the **gantry board's link-up handshake**; it reaches the clearing block
+> by falling through, which is what this section found and got right. `p` is the message that
+> *means* a reset finished. Everything below about the block itself stands; the name on the
+> message does not.
+
+The reset-complete block in `TanlDPq44` has been open since §10.18 wrote down the sixteen
+datagrams: no jump targets it, so it is reached by fall-through from the end of a `catch`,
+and which inbound message gets there was unknown.
+
+**It is `ok`, in lower case.**
+
+```text
+KkL3BY8uU        Receive() on UDP 6666
+                 msg == "t"  ->  discarded
+                 else Control.Invoke(TanlDPq44, msg)
+
+TanlDPq44        IL_1084:  msg == "ok"
+                 IL_1089:  brtrue IL_eb48d
+                     |
+                 IL_eb48d ...  (the case body, with its own try/catch)
+                     |  fall-through
+                 IL_eba48:  if (OLtNK6Gbbf.Checked)  goto IL_ebb5d
+                 IL_eba5e:  if (tdEsqv6PlT != 0)     goto IL_ec382
+                     |
+                 IL_eba64:  clb7o45D8W = 0      "a command is in flight" cleared
+                            LnT8tRhMfC = true
+                            u7f77mEoFH = 0      设备正在复位 cleared
+                            pZmnn3wIw8 = 0      贴头正在复位 cleared
+                            nCO7uwIuWM = 0
+                            Fqv7z4HD5V = false
+```
+
+⚠ **`OK` in capitals is a separate case** dispatching to `IL_eacb0`, and it is not decoded.
+`parse_inbound` matches case-sensitively and there is a test asserting that `OK` stays an
+undecoded word. Folding case would merge two signals the original keeps apart.
+
+#### What closes
+
+```text
+c95pJlefH  ->  16 datagrams, ends 101w
+   ...the board moves...
+board      ->  "ok" on UDP 6666
+TanlDPq44  ->  the reset flags clear
+```
+
+Until `ok` arrives, `clb7o45D8W` stays 1 — `c95pJlefH` sets it — and the vendor refuses
+every subsequent command with `设备正在执行命令，请停止后再执行此操作` and
+`贴头正在复位，请稍后！`.
+
+⚠ Even in their software, receiving the word does **not** guarantee the flags clear: two
+guards can skip the whole block. `tdEsqv6PlT != 0` is safe on the reset path (`c95pJlefH`
+zeroes it), but `OLtNK6Gbbf` is an unidentified checkbox that, if ticked, sends the handler
+elsewhere and leaves the flags set. Not followed.
+
+#### ⚠ Again: whose software is this about
+
+The source report read this as the explanation of the owner's symptom — "it homes, does not
+stop where it should, and afterwards the commands do not work". The same care §10.26 needed
+applies here, and the answer is **different this time**, so it is worth separating the two
+halves:
+
+- **The flag stall is host-side and is not ours.** `clb7o45D8W` and `pZmnn3wIw8` live in the
+  vendor's `Form1`. This project's console has no such flags and refuses nothing on their
+  account. A command ignored by *our* console is not explained by them. That half of the
+  reading does not transfer, exactly as in §10.26.
+
+- **But this half does, because `ok` is on the wire.** Whether the board emits it after a
+  reset is a fact about the **board**, observable by anything listening on 6666, and it does
+  not care which host is running. If it never arrives, the board does not report completion —
+  and that is a real finding about the machine rather than about a program.
+
+So the test is worth running, and — unlike the one the report proposed — it needs no vendor
+software, which matters because the Windows host was wiped on 2026-09-12:
+
+> In **this** console: press Clear on the signal log, command the reset, and watch the
+> **Reset complete (`ok`)** line. It reads "never heard" until the board says the word.
+
+The same run gives the **latency** from `101w` to `ok`, which is the number any timeout in
+`MachineLink` needs and which nothing so far has supplied.
+
+#### ⚠ There is no timeout anywhere in the vendor's reset path
+
+Confirmed across the whole path in the IL: nothing bounds the wait for `ok`. If the board
+never says it, the vendor's software waits **forever**, with `clb7o45D8W` stuck at 1 and
+every button refusing. That is not a tuning value that happens to be large — it is the
+absence of the concept.
+
+So the latency number cannot be recovered from the binary at any effort. It exists only in a
+capture, and it is the one number a correct implementation of this loop cannot do without:
+without it, `MachineLink` does not know when to give up, and copying the vendor's answer
+means never giving up. ⚠ A machine that cannot be commanded because a reset silently never
+finished is the failure being investigated right now.
+
+#### What entered the code
+
+`Inbound::ResetComplete`, decoded from `ok` and case-sensitive. The console shows it as its
+own line with a time since — ⚠ not in the undecoded-word list, which is where `z,<pulses>,s`
+was hiding on 2026-09-12 while the nozzles descended. A signal that closes a homing loop
+should not have to be spotted in a list.
+
+⚠ This console still does **not** wait for it before accepting the next command. Making it
+do so is a behaviour change, not a rename: it would mean a reset can block the operator out
+of the machine if the word never comes — which is precisely the failure being investigated.
+The signal is surfaced first; what to gate on it is decided after the test above says
+whether it arrives at all.
+
+
+### 10.28 `OLtNK6Gbbf` is vision homing (2026-09-13)
+
+> ⚠ **This section's reading of the control flow was backwards and is corrected in §10.30a.**
+> The identification of `OLtNK6Gbbf` as `checkBox使用图像为零点`, and the finding that the
+> vision path sends `101r` after `ok` — the lead that actually matters — both stand. What was
+> wrong is the claim that the *failure* path strands the flags: the failure path is a `catch`,
+> and it is the one that **clears** them. The IL block below is left as it was written so the
+> error is legible; read §10.30a before acting on it.
+
+§10.27 left it as "an unidentified checkbox that, if ticked, sends the handler elsewhere".
+It is `checkBox使用图像为零点` — **"use the image as the zero point"** — a vision-based
+homing option. Fifteen references: the designer, `Form1_Load`, and two reads in
+`TanlDPq44`.
+
+#### Two paths out of `"ok"`
+
+```text
+IL_eba48:  if (OLtNK6Gbbf.Checked)  ->  IL_ebb5d      the vision path
+           else                     ->  IL_eba64      unconditional clear
+```
+
+The vision path:
+
+```text
+IL_ebc35   "101r"  ->  :1000
+IL_ebc3f   leave IL_ec382                    end of a try
+IL_ebc4b   brtrue IL_ebd49                   succeeded?
+IL_ebc52   clb7o45D8W = 0                    the success branch
+IL_ebc59   LnT8tRhMfC = true
+IL_ebc60   u7f77mEoFH = 0
+IL_ebc67   pZmnn3wIw8 = 0
+   ...
+IL_ebd5a   "视觉寻零复位失败，请检查曝光值或者重新建立原点模型"
+IL_ebd5f   MessageBox::Show
+IL_ebd65   leave IL_ec382                    exits, clearing nothing
+```
+
+⚠ **Everything in this paragraph was wrong — see §10.30a.** It read `IL_ebc4b` as a
+"succeeded?" branch sitting before the clear, and concluded that a failed vision search
+strands the flags forever. `IL_ebc4b` is the head of a `catch`, its condition is
+`tdEsqv6PlT`, and the clearing is *inside* that catch. The failure path is the one that
+cleans up.
+
+#### ⚠ Whose software — for the third time, and the answer is "not ours"
+
+⚠ The "failure mode" this subsection argues about **does not exist**; see §10.30a. The
+argument about *whose software* is still worth keeping, because it applies to the corrected
+reading exactly as it applied to the wrong one.
+
+That failure mode was believed to be **in the vendor's `Form1`**. The Windows host was wiped
+on 2026-09-12 and the owner has been driving the machine from this project's console since.
+So the stuck-flag path **cannot** be producing the symptom being investigated today. Three
+findings in a row have offered a satisfying match to "afterwards the commands do not work",
+and all three are host-side state in a program that is not running.
+
+#### But this one carries something that *does* transfer, and it is the best lead so far
+
+**The vision path sends `101r` to `:1000` in response to `ok`.** That is a datagram, on the
+wire, that is part of a reset on this machine whenever the box is ticked — and
+`vendor_reset_sequence` does not send it. Ours stops at `101w`.
+
+Now re-read what the owner reported on 2026-09-12, after the move to Ubuntu:
+
+> "when it was Windows it used to go and **stop at the beginning**; now when I press reset it
+> does not go and stop at the point designated for it"
+
+⚠ If this machine's homing was vision-assisted, then the **final positioning step is a step
+we never send**. `101w` starts the mechanical homing, and `101r` follows once the board
+reports `ok`. A reset that ends at `101w` would do exactly what was described: move, and not
+stop where it used to.
+
+⚠ This paragraph originally said "the vision search that puts the gantry on its taught origin
+runs afterwards, triggered by `101r`". **That was never supported** — see §10.30b. The `.try`
+that sends `101r` holds no Halcon call. The lead survives in a narrower form: a datagram the
+vendor sends and we do not.
+
+That is a hypothesis about **the wire**, it explains the *original* complaint rather than
+the current one, and it does not depend on any vendor software running.
+
+#### The check that settles it, and it needs neither the machine nor Windows
+
+`Form1_Load` reads this checkbox from somewhere — so its state **persists between runs**,
+and that somewhere is a file this repository already holds.
+
+⚠ **A candidate, offered as a lead and not as a finding.** `xjsj.txt` — the camera
+calibration file — has two standalone booleans:
+
+```text
+line  1   20000
+line  2   200        <- and o7uxRdff8m, the exposure box, defaults to 200
+...
+line 11   True       <- a bare boolean in the camera file
+line 12   True,1.5,6.4,...   (the 24-value camera block, also in 贴片机运行参数 lines 15-17)
+line 14   False
+```
+
+A bare boolean in the camera calibration file is where a "use the image as the zero point"
+flag would sit, and line 2 matching the exposure default sharpens it. ⚠ **That is a fit, and
+this document has withdrawn two inferences built on a fit** (§10.8, §10.9). It is written
+down as the thing to check, not as the answer.
+
+**One line of IL settles it**: which file and offset `Form1_Load` loads into
+`OLtNK6Gbbf.Checked`. If it is `xjsj.txt` line 11 and that line says `True`, then vision
+homing is **on for this machine**, the missing `101r` is the missing stop, and the original
+complaint is explained without a packet ever being sent.
+
+#### Two more things worth having
+
+`视觉寻零复位失败，请检查曝光值或者重新建立原点模型` — "vision zero-search reset failed;
+check the exposure value or rebuild the origin model". If anyone ever saw that dialog on
+this machine, the root cause was found long ago and is not a protocol question at all.
+
+And `o7uxRdff8m`, the exposure textbox with default `200`, feeds `SUv2CGN9bN` to the camera.
+Worth holding: a vision homing that fails on exposure is a *calibration* problem wearing a
+protocol problem's clothes.
+
+#### What this changes in the code
+
+⚠ `vendor_reset_sequence`'s documentation now says what it is **not**: the sixteen datagrams
+are the whole reset only when vision homing is off. With it on, a seventeenth — `101r` to
+the gantry — follows the board's `ok`, and this crate does not send it because it does not
+yet know whether this machine needs it.
+
+
+### 10.29 The valve→nozzle map, and the rail-width motor's own scale (2026-09-13)
+
+Two blocking items closed. One of them corrects a number this document has carried since
+§9.6, and one of them casts doubt on a value in `smt-contract`.
+
+#### The valve map — uniform, no offset, two banks
+
+Correlating each valve frame with the nearest nozzle-Z position field — whose nozzle
+mapping is itself fixed by `rM4IMQyT54`'s twelve fields in order — gives the same answer for
+all twenty-four, with no offset:
+
+```text
+001  -> nozzle 1        0013 -> nozzle 1
+002  -> nozzle 2        0014 -> nozzle 2
+ ...                     ...
+0012 -> nozzle 12       0024 -> nozzle 12
+```
+
+**Two banks of twelve, both in nozzle order.** And they are used differently:
+
+| bank | `k` / `q` counts | who sends it |
+|---|---|---|
+| A — `001`…`0012` | 90 / 161 | buttons *and* reset *and* the cycle |
+| B — `0013`…`0024` | 54 / 54 | **only** `TanlDPq44`, the automatic cycle |
+
+Bank A is lopsided and is what `开真空` drives — so **bank A is the vacuum**. Bank B is
+exactly balanced and no button touches it: the signature of something switched on and off in
+pairs around an operation.
+
+⚠ A release puff at placement fits bank B. **It is not established.** What is read is its
+*address* and its *usage*; what it actuates is not, and this document has withdrawn two
+inferences built on a fit already.
+
+⚠ **A correction.** §10.21 said the `开真空` buttons "each send all twenty-four frames".
+Twenty-four **distinct strings** is twelve valves × the two letters `q` and `k` — all of them
+bank A. They never touch bank B. The count was right and the conclusion drawn from it was
+not, which is the same error §10.8 made with the twelve-slot speed array.
+
+#### What entered the code
+
+`ValveIndex`, a bare 1…24, is replaced by `HeadValve { bank, nozzle }`. The index was correct
+and useless: it could address a valve without saying whose. `smt-contract`'s pneumatic
+interlocks are written **per nozzle**, and a valve command that cannot name its nozzle cannot
+be checked against them.
+
+#### The rail width — and a four-fold error
+
+`It1dyKDBuC` is the Click handler of `调节轨道` ("adjust the rail"). It sends nothing itself;
+it calls `p032oDU5VJ` (open) or `MFt2KAKgkA` (close), and both build:
+
+```text
+"10" + round(mm × SW5slXKh08) + "B"   ->  :1000
+```
+
+`SW5slXKh08` is parsed from `textBoxBmc` — **column 4 of line 2** of `贴片机运行参数.txt`,
+which this machine holds at **400**. The designer panel that holds that box is captioned
+`PCB宽度调节步进电机参数`: "PCB width adjustment stepper motor parameters".
+
+⚠ **§9.6 read the captured `1012800B` as "≈128.00 mm"**, by applying the X/Y scale of 100
+pulses/mm to a motor that has its own. At 400 it is **32.00 mm**. A four-fold error, made in
+a file whose entire structure is one column per axis precisely because the axes differ.
+
+That also closes `Bmc`, which `docs/run-parameter-file.md` listed as "unused by any command
+we have decoded".
+
+#### ⚠ And it carries a delta, not a width — which a test caught
+
+The first version of `encode_rail_width_delta_mm` took an absolute width and enforced the
+vendor's `当前宽度不能小于60mm` floor on it. Its own test then refused the captured
+`1012800B`, because 12800 pulses is 32 mm and 32 is less than 60.
+
+The test was right. The capture holds **`1012800B` and `10-12800B`** — a matched pair, and no
+width is negative. The value on the wire is a **relative movement**. The vendor's two bounds
+are checks on the *resulting width*, which the host tracks and the encoder does not know, so
+they cannot live in the encoder. `RAIL_WIDTH_MIN_MM` is exported for whoever holds the
+current width.
+
+⚠ And as everywhere else: **neither bound reaches a board.** If the caller does not check,
+nothing does.
+
+The upper bound is not even expressible yet — `PCB宽度超过轨道行程` compares against a rail
+stroke figure this project does not hold. The encoder checks the bound it can and says it
+cannot check the other, rather than inventing a stroke.
+
+#### ⚠ The finding that lands on the contract layer: `gdsj.txt`
+
+After commanding, both rail handlers **write the width into `gdsj.txt`**.
+
+This project reads `gdsj.txt` as the vacuum sensor threshold. The whole file is two lines:
+
+```text
+156
+False
+```
+
+One number. Two quantities now claim it:
+
+| reading | evidence |
+|---|---|
+| seated-vacuum ADC threshold | the reverse-engineering report |
+| PCB rail width, mm | the vendor's own decompiled write path |
+
+And **156 is an ordinary board width in millimetres**, comfortably above the vendor's own
+60 mm floor. Meanwhile the trip value of 150 that this project pairs with 156 is **not in the
+file at all** — `smt_migration::vacuum` has said so since it was written.
+
+⚠ So one reading rests on a report and the other on the vendor's binary, and they claim the
+same line. `smt_migration::vacuum` is **not** changed on the strength of that: a plausible
+second reading is not a refutation of the first, and swapping one unproven meaning for
+another is the same mistake facing the other way. What changed is that `gdsj.txt:line1` is
+now a **blocking** `MigrationGap`, so no profile freezes and no vacuum interlock arms on a
+number whose *source* is disputed.
+
+⚠ The type is still `VacuumConfig` and the field still `seated_threshold_adc`. Renaming them
+to something neutral would hide the dispute behind tidy vocabulary — the name states a claim,
+and the claim is what is in question.
+
+**One line of IL settles it**: which line of `gdsj.txt` `p032oDU5VJ` / `MFt2KAKgkA` write to,
+and where the vendor reads its vacuum threshold from.
+
+
+### 10.30 Bank B is the blow-off — proved, not fitted (2026-09-13)
+
+§10.29 called `0013`…`0024` a "second per-nozzle output", said a release puff *fit*, and
+refused to write it down as known. It is known now, and the evidence is the whole family.
+
+#### The pattern — identical in all 108 frames, and it is only **half** the cycle
+
+⚠ **Read on 2026-09-13: this is the *place* half.** Every site scanned closes the vacuum and
+then puffs. The **pick** half — which must open a vacuum somewhere, and under §10.33 that
+means `00<n>k` — is elsewhere in `TanlDPq44` and has **not** been read. So "identical in all
+108 frames" is true of the frames found, and the frames found are one side of the operation.
+
+That does not weaken the valve map or the polarity, both of which rest on other evidence. It
+does mean anything reproducing the full pick-and-place cycle is missing a half, and this
+document should not be read as if it held one.
+
+```text
+00<n>q                          nozzle n's vacuum valve          (bank A)
+sleep(PFE7MJ6ErV[...])
+if (FqBuF0dWFt.Checked)         checkBox吹气 — the blow checkbox
+    00<n+12>k
+    sleep(kMluui6Jrs)           textBox吹气 — the blow TIME
+    00<n+12>q
+then the same nozzle's Z move   (textBoxZ, c2mR6Pn7xM, V3LshEnSL2)
+```
+
+| count | |
+|---|---|
+| 108 bank-B frames | 54 `k`/`q` pairs, exactly balanced |
+| 54 of 54 | behind `FqBuF0dWFt`, the blow checkbox |
+| 54 of 54 | using `kMluui6Jrs`, the blow-time box, as the gap |
+| 98 of 108 | immediately after the same nozzle's bank-A frame |
+
+Every pair sits behind the blow checkbox and takes its gap from the blow-time box. That is
+not a numeric coincidence to be read carefully — it is the mechanism.
+
+```text
+00<n>k / 00<n>q    n = 1…12      nozzle n's vacuum valve
+00<n>k / 00<n>q    n = 13…24     nozzle n − 12's blow valve
+```
+
+⚠ **The annotation on the first line of that listing said "vacuum, nozzle n" against a `q`**,
+written before §10.33 established which letter opens. Read with §10.33 the whole block is a
+**place**, not a pick, and it reads cleanly:
+
+```text
+00<n>q        close nozzle n's vacuum        — release the part
+wait
+00<n+12>k     open the blow      \
+wait the blow time                > a puff to push it off the nozzle
+00<n+12>q     close the blow     /
+then lift Z away
+```
+
+⚠ That is one of the five independent behaviours supporting `k` = open — §10.33 holds the
+authoritative list — and it is the strongest of them, because the alternative reading makes
+this sequence incoherent:
+*open* the vacuum, then *close* the blow, wait, *open* the blow and leave it open — while
+lifting the nozzle away from a part it has just gripped.
+
+The listing's datagrams were right; only the word beside one of them was. Corrected rather
+than rewritten, because the site itself is evidence.
+
+And it explains the thing §10.29 could only note: **no button sends bank B** because
+`开真空` controls the vacuum only. The blow is an *option* that acts during placement and
+only when ticked.
+
+#### ⚠ A correction to this project's model of the purge
+
+This document has treated the purge as a separate subsystem — `1022r` / `10<t>Q` / `1032r`
+on the head board (§10.11). Those are the **enable and the timing**. The air itself moves on
+the per-nozzle `00<n+12>` family, and nothing here knew the two were connected.
+
+That has a consequence worth more than the naming:
+
+> `10<t>Q` sends the blow time **to the board**, and `kMluui6Jrs` — the same textbox — is
+> used **again** host-side as the `Thread.Sleep` between the two frames of every pulse.
+
+One number, two roles: pulse length on the controller, wait on the host. ⚠ An implementation
+that sends `10<t>Q` and then uses its own gap, or that paces correctly and never sends
+`10<t>Q`, drifts out of step with the board by exactly the difference. The coupling is
+invisible from either call site, so it is documented at both.
+
+#### ⚠ What is still open: the polarity, on a live actuator
+
+The order is `k` **then** `q`. Under the `q` = on convention — grounded for the pump by
+`10188q` sitting beside the vendor's `真空泵打开` — that reads as off, wait, on, and *left*
+on. Backwards for a puff.
+
+Either this family's polarity is inverted relative to the pump, or `k` fires the pulse and
+`q` returns the valve to its rest state. **The IL cannot separate those.**
+
+So `blow_pulse_sequence` emits the vendor's pair verbatim and takes no `on`/`off` argument.
+Reproducing the observed frames is correct whichever way the polarity runs; choosing a
+direction for an air valve on a nozzle above a board is not. `encode_head_valve` still takes
+`on`, and its documentation now says plainly that `on` means *the letter `q`*, grounded for
+the vacuum bank and not for this one.
+
+⚠ The residuals behind that caution are unchanged: the E-stop cuts the **motor** power path.
+It is single channel, has no external device monitoring, no guard interlock, and it needs a
+person's hand — and it is not obvious that it drops air at all.
+
+
+### 10.31 All 24 inbound tokens, and two of them change safety claims (2026-09-13)
+
+The inbound vocabulary is fully decoded. Two entries land on safety-relevant statements this
+project had been making, and one of those statements was false.
+
+#### The alarms — and the first stop that reaches both boards
+
+```text
+x+  x-  y+  y-      触发限位                    a limit tripped
+jt                  飞达弹起保护，单击解除保护   feeder bounce protection
+```
+
+All five run the same handler:
+
+```text
+Piq8VH7uXG = ...
+clb7o45D8W = ...          the in-flight flag
+"106r"  ->  :1000
+"106r"  ->  :2000
+```
+
+⚠ **`106r` is the first stop known to reach the head board.** Until today the console, its
+documentation and `encode_gantry_jog_stop` all said no head-board stop was known and the
+E-stop was the only thing that stopped both. That had become false. It is corrected under
+the rule in `docs/SAFETY-RESIDUALS.md`, with the entry written there first.
+
+⚠ **What is not claimed.** `106r` is read as a stop from *context* — the handler that sends
+it is the one that fires when a limit trips. Nothing was captured and no vendor string names
+it. So it is issued **alongside** `101n` / `102n`, never instead, and `encode_soft_stop_all`
+attempts every step even after one fails: a stop that gives up halfway because one link is
+down is the worst possible behaviour for that button.
+
+#### ⚠ The boards report limits — and the residual does not move
+
+`x+` / `x-` / `y+` / `y-` name which end of which axis, and they come **from a board**. So a
+hardware limit layer exists that the host binary alone could not reveal.
+
+That is genuinely reassuring and it changes **nothing** about
+`SafetyResidual::NoControllerSideTravelLimit`:
+
+> Reporting is not enforcing. A board that says "I hit the limit" into a socket nobody is
+> reading has enforced nothing.
+
+The stop is sent **by the host**, in response. Whether either board also stops itself cannot
+be read from the host's binary at any effort. Until that is measured on the machine, the
+chain from limit to stop is: board emits → network delivers → host alive → host parses →
+host sends `106r` over **two separate links**, either of which can be down independently.
+Five links, all software or network, standing where a wired limit input would be one.
+
+⚠ The residual text is unchanged and `SafetyResidual::AS_BUILT` is unchanged.
+
+#### Reset-complete has **two** messages
+
+```text
+ok  ->  IL_eb48d  ->  falls through to IL_eba48
+p   ->  IL_eba48  directly
+```
+
+Both reach the flag-clearing block. ⚠ A reader waiting only for `ok` can wait through a `p`
+that already said the machine was done. `Inbound::ResetComplete` now carries which word
+arrived — they mean the same thing, and they are kept apart because one was decoded a day
+after the other and the next surprise of that kind should be visible in a log.
+
+#### `OK` in capitals is the link handshake
+
+```text
+OK  ->  IL_eacb0
+        机头通信成功    head communication established
+        x2k7KxgQeQ = …  the upper board's liveness flag
+        机头失联        head lost
+        系统失联        system lost
+        连接成功        connected
+```
+
+⚠ So the two boards announce themselves with a word that differs from the reset-complete
+word **only by case**, on the same socket, on a receiver that never checks the sender.
+`parse_inbound` is case-sensitive and there is a test pinning both.
+
+#### The rest
+
+| token | what it does |
+|---|---|
+| `B` | zeroes the Z positions, renders `"0.00"` — motion end |
+| `P` | the same pattern at `IL_ebd6a` |
+| `A` `Z` `f` | jump to `IL_117d` → `ret`. **No-ops**, probably vestigial |
+| `Ca` `bk` | both to `E3v7xx6Uso` |
+| `Cb` | `Q2o7STT3sD` |
+| `Cc` | `Q2o7STT3sD`, `xEr78OrSCG` |
+| `D` | `oZv7dnRPIq`, `"f2"` |
+| `d` | `clb7o45D8W`, `"f2"` ×2, `BDm7rqJb4p` |
+| `cf1` | `1号触发` — trigger 1 |
+| `k` | the dialog `正在测试元件模板，请先抛料` |
+| `by` | `QjLYIfKdvV`, **`p032oDU5VJ`**, `"60"` |
+| `bc` | `1033r`, `10186q`, `10187q`, `10185k` — all to `:1000` |
+
+Two of those are worth pulling out.
+
+**`by` calls `p032oDU5VJ`** — the rail-width *open* subroutine, with the 60 mm bound. So a
+board can ask the host to widen the rails. ⚠ That is an inbound message that causes outbound
+**motion**, which is a shape worth knowing about before writing a receiver that acts on
+everything it decodes.
+
+**`bc` sends `10186q`, `10187q`, `10185k`** — the three unnamed gantry outputs from §10.26's
+start sequence, here in the *opposite* polarity to how the cycle start sends them
+(`10186k`, `10187q`, `10185q`). Still unidentified, but now known to be switched both ways
+by two different triggers.
+
+#### ⚠ One token unaccounted for
+
+`KK` was in the original 36-token list and is **not** in the dispatch table — it is never
+compared against `ldarg.1`. So it came into that list from somewhere else, and where is not
+established. It is carried as an undecoded word.
+
+
+### 10.32 The six ambiguous fields, and five tokens the software throws away (2026-09-13)
+
+§10.31 left six fields whose *effect* was visible and whose *meaning* was not. All six are
+closed, and none of them needs the vendor.
+
+#### Four named by the message they guard
+
+| field | the message it gates |
+|---|---|
+| `Piq8VH7uXG` | `限位报警，请先复位解除报警` — limit alarm; reset first to clear it |
+| `sqdvZILPGN` | the upper camera LED's cached state (`关闭上相机LED` ×22, `打开上相机LED` ×11) |
+| `Q2o7STT3sD` | `未检测到PCB板，请先进板` — no PCB detected; load a board first |
+| `BDm7rqJb4p` | `正在执行命令，请停止后再执行此操作` — a second in-flight flag, set by token `d` |
+
+⚠ `Piq8VH7uXG` is **the most-read guard in the whole program**: 54 read sites across 50
+methods, written only by `TanlDPq44`. It is what `x+` / `x-` / `y+` / `y-` set. So a limit hit
+on this machine does not merely stop the current move — it **latches**, and the vendor's own
+words say the machine must be reset to clear it.
+
+#### Two that had no message because they are not that kind of field
+
+**`xEr78OrSCG`** is read 29 times, only inside `TanlDPq44`, always as
+`ldfld ; ldc.i4.1 ; bne.un` — a plain `if (x == 1)`. And it is written immediately beside
+`Q2o7STT3sD` in every site examined:
+
+```text
+stfld Q2o7STT3sD
+ldc.i4.0
+stfld xEr78OrSCG
+```
+
+A pair: `Q2o7STT3sD` is *a board is present*, `xEr78OrSCG` is *how far through that board we
+are*. `HaRbhix5G` (the clamp cylinder) and `Sq9mP5JFf` (board out) both zero it — the stage
+resets when the board leaves or the clamp opens.
+
+**`E3v7xx6Uso`** is dead code. Three references in the entire binary: the declaration, one
+write of `1`, and **no reads**. Tokens `Ca` and `bk` both dispatch there, set it, and nobody
+ever looks.
+
+#### ⚠ Five of thirty-five inbound tokens have no effect at all
+
+`Ca` and `bk` set a field nothing reads. `A`, `Z` and `f` jump to `IL_117d` → `ret`.
+
+The boards send them — they would not have `case` labels otherwise — and the vendor's
+software discards them. **So the board's protocol is larger than the software that drives
+it.** For `MachineLink` that means these need no handler; it also means the vendor's binary
+is a *lower bound* on what these controllers can say, not a specification of it. Every
+"undecoded" conclusion in this document inherits that caveat.
+
+#### What this closes on the vendor list
+
+Of the six fields: four were named by their own message, one is a state pair with a field
+already understood, and one is dead. **None needs asking.** What is left for the vendor is
+the `k`/`q` polarity in the valve family — and even that yields to a passive capture, or to
+watching a nozzle while somebody presses `开真空`.
+
+#### ⚠ And a note on the limit layer, stated once more because it keeps drifting
+
+A latching alarm that demands a reset is characteristic of something serious, and it is
+tempting to read it as evidence that the board protects itself. It is not. `Piq8VH7uXG` is a
+**host-side field**; the latch, the refusal and the `106r` all live in the vendor's `Form1`.
+What the board does is emit four characters.
+
+`smt_contract::fault::FaultCode::UnexpectedLimitSwitch` was given `ManualReset` latching,
+`WholeMachine` isolation and an `ImmediateStop` response long before any of this was read,
+and the machine agrees on all three. ⚠ It diverges on the fourth deliberately: the vendor
+lets any operator clear the alarm with `复位`, and this project requires
+`ResetAuthority::Maintenance`. An axis that reached a hardware limit did so because a number,
+a fixture or a mechanism was wrong, and a button that makes the message go away is not a
+diagnosis.
+
+
+### 10.30a Correction — the vision path's control flow was read backwards (2026-09-13)
+
+§10.28 described the vision-homing path and got its structure inverted. The correction is
+filed here rather than by editing that section into shape, because the *shape of the mistake*
+is worth more than a clean page.
+
+#### What it actually is
+
+```text
+IL_ebbe4…  zero the Y offsets (jFE759914t, c6rsEibiiP, p0WsH8s5D3, kJ08B4CGaQ)
+
+.try {
+    IL_ebc18   l7QsS8Rxry = …
+    IL_ebc35   "101r"
+    IL_ebc3a   ->  T1hrhOJVB  (:1000)
+    IL_ebc3f   leave IL_ec382          success: leaves, clearing nothing
+}
+catch (Object) {
+    IL_ebc46   if (tdEsqv6PlT != 0) goto IL_ebd49
+    IL_ebc52   clb7o45D8W = 0
+               LnT8tRhMfC = true
+               u7f77mEoFH  = 0
+               pZmnn3wIw8  = 0
+               … and dozens more fields zeroed
+    IL_ebd49   "视觉寻零复位失败，请检查曝光值或者重新建立原点模型"
+    IL_ebd5f   MessageBox
+    IL_ebd65   leave IL_ec382
+}
+```
+
+`IL_ec382` is a bare `ret` — the last instruction of `TanlDPq44`, jumped to from 220 places.
+
+#### The mistake, named
+
+§10.28 read `IL_ebc4b` as a `brtrue` on "did the vision search succeed?", concluded the clear
+sat on the success branch, and therefore that a **failed** search strands the flags forever.
+
+Every step of that is wrong:
+
+- `IL_ebc4b` is the head of a **`catch`**, not a branch in straight-line code.
+- Its condition is `tdEsqv6PlT`, not the vision result.
+- `IL_ebd5a` is not a branch target — it is the handler body, reached by falling *through*
+  the clearing code.
+
+So the catch is **sane error handling**: on an exception it returns the machine to idle and
+tells the operator. The opposite of the defect that was written down.
+
+⚠ The lesson is about method, not about this handler. Exception flow does not read like
+branch flow, and `brtrue` near a `leave` is exactly where that difference hides. §10.28 was
+written from a jump table without establishing the `.try` boundaries first, and produced a
+confident, specific, plausible account of a bug that is not there. **It was also the most
+satisfying answer on offer at the time** — which is the part worth remembering.
+
+#### What survives, and it is the half that mattered
+
+- `OLtNK6Gbbf` is `checkBox使用图像为零点`, vision-assisted homing, and its state persists.
+- ⚠ **The vision path sends `101r` to `:1000` after the board's `ok`.** That is a datagram
+  our `vendor_reset_sequence` does not send, and it remains the leading explanation for the
+  owner's 2026-09-12 report that the gantry "used to stop at the beginning" and no longer
+  does.
+
+Nothing about the correction touches that, because it never depended on which branch cleared
+what.
+
+#### The new question the correction opens
+
+On the **success** path, `leave` goes straight to `ret` and nothing is cleared. So what
+clears the flags when the path completes normally? Three candidates:
+
+1. `ok` arrives again and the checkbox routes differently the second time.
+2. Another message (`p`, `z1`…`z12`) does it.
+3. The flags are **deliberately** left set until the `101r` motion finishes.
+
+⚠ The third fits the rest of the design and is not established. `101r` starts a movement, so
+"a command is in flight" staying set until the board reports completion is exactly what that
+flag is for.
+
+#### What it does to the live hypotheses
+
+Three become two, and both have one root:
+
+| was | now |
+|---|---|
+| the parameters are not resent | ⚠ **not dead — see §10.37**; this row was written on an incomplete check |
+| `ok` never arrives | stands |
+| the vision path strands the flags | reshaped: *if* vision succeeds, the flags stay set until a completion message that may never come |
+
+Both survivors say the same thing: **the board does not report completion.** One passive
+listener on 6666 tests both at once, sends nothing, and also yields the `101w` → `ok`
+latency that §10.27 established cannot be recovered from the binary at any effort.
+
+⚠ And the standing caveat from §10.28 applies to all of it unchanged: these flags live in the
+vendor's `Form1`, the Windows host was wiped on 2026-09-12, and that software is not running
+on this machine. What transfers is the missing `101r` and the question of whether the board
+speaks at all — both facts about the wire.
+
+
+### 10.30b There is no vision call in the block that sends `101r` (2026-09-13)
+
+Re-reading the `.try` corrected in §10.30a turned up something neither section noticed: it
+contains **no Halcon call at all**. Two instructions of substance —
+
+```text
+IL_ebc18   l7QsS8Rxry = …
+IL_ebc35   "101r"  ->  :1000
+```
+
+— and a `leave`. So whatever the vision origin search *is*, it does not happen here. Either
+the board does it on receiving `101r`, or it happens earlier in the case body before
+`IL_ebb5d`, which has not been read.
+
+#### ⚠ What this costs the leading hypothesis, and what it leaves
+
+§10.28 and §10.30a both described `101r` as the datagram that "runs a vision search for the
+taught origin", and `smt_link::udp::vendor_reset_sequence` said so in its own documentation.
+**None of that was ever supported.** `101r`'s meaning has been marked *inferred* since
+§10.26 — read from its position as the last act of the start sequence — and the vision
+reading was layered on top of an inference without anything new underneath it.
+
+Trimmed everywhere it appeared. What remains is smaller and is still the live lead:
+
+> With `使用图像为零点` ticked, the vendor sends a datagram after the board's `ok` that
+> `vendor_reset_sequence` does not send.
+
+That is enough to explain "it used to stop at the beginning and now does not" without
+claiming to know what the datagram does — and the claim it *drops* is the one that would have
+sent somebody looking at camera exposure for a fault that may be nothing to do with a camera.
+
+⚠ Worth stating as a pattern, because this is the second time in two sections: each layer
+here was individually plausible, and the stack of them produced a specific mechanism nobody
+had evidence for. `101r` = start (inferred) → runs vision (assumed) → therefore the missing
+stop is a vision stop (concluded). Only the first link had a source.
+
+#### What that leaves as the one surviving hypothesis
+
+| | |
+|---|---|
+| the parameters are not resent | ⚠ **not dead — see §10.37**; the vendor sends none at *startup* but pushes them all on `ok` |
+| the vision path strands the flags | **dead** — §10.30a, the `catch` restores state correctly |
+| **the completion message never arrives** | **standing** |
+
+And the open question that feeds straight into it: on the non-exception path the `.try`
+leaves without clearing `clb7o45D8W`, so **which inbound message clears it?** If none does,
+the normal path reaches the same deadlock as the failure path was wrongly accused of. That is
+answerable from the IL, and it is the next thing worth reading.
+
+
+### 10.30c The loop closes, and one hypothesis is left without a rival (2026-09-13)
+
+§10.30b ended on a question: on the non-exception path the `.try` leaves without clearing
+`clb7o45D8W`, so what clears it? Answered by attributing all 31 of its zeroings inside
+`TanlDPq44` to the case they sit in.
+
+```text
+<main body>      22    the placement cycle itself, not an inbound case
+p                 3
+x+ x- y+ y-       1 each    the limit alarms
+d                 1
+jt                1         feeder bounce protection
+```
+
+⚠ **`ok` is not in that list, and its absence is the finding rather than a gap.** `ok`
+dispatches to `IL_eb48d`, which sits immediately *before* `IL_eba48` — the `p` case — and
+falls through into it. So the clearing code is counted under `p` because that is where it
+lives, and both messages reach it.
+
+```text
+IL_eb48d   'ok'
+IL_eba48   'p'      <- ok falls through to here
+IL_ebd6a   'P'
+IL_ebf2d   'B'
+```
+
+`p` is the direct entry to a block `ok` arrives at the long way. The board may send either
+and the result is identical.
+
+#### So the vision-success path is not a dead end either
+
+```text
+try { "101r" -> :1000 ; leave }      flags stay set, deliberately
+   ... the board moves ...
+board -> "ok" or "p" on 6666
+   -> IL_eba48 -> clb7o45D8W = 0
+```
+
+§10.30b guessed that the flags were "meant to stay set until the board reports the motion
+finished". That guess is now confirmed, and by the ordinary mechanism rather than a special
+one: the vision path waits for exactly the message the direct path waits for.
+
+#### All three reset paths converge
+
+| path | how it clears |
+|---|---|
+| direct | `ok` / `p` → the shared block |
+| vision, succeeded | `ok` / `p` → the same block |
+| vision, failed | the `catch` → clears, then the dialog |
+
+**None of them has an independent way to hang.** The only state in which this machine stays
+"a command is in flight" is: no `ok`, no `p`, and no exception — the board silent.
+
+#### One hypothesis, no rival
+
+| | |
+|---|---|
+| the parameters are not resent | ⚠ **not dead — see §10.37**; startup sends none, but `ok` pushes the whole `:1000` set |
+| the vision path strands the flags | dead — §10.30a, the `catch` restores state correctly |
+| **the board does not report completion** | **standing, and now uncontested** |
+
+⚠ "Uncontested" is not "proved". It is the last hypothesis *this analysis* generated, and the
+analysis has produced two confident wrong mechanisms in two days. What makes it different is
+that it is a claim about **the wire** — testable by listening, with nothing sent.
+
+#### The test, restated for the machine that exists
+
+The obvious-sounding test is "press `复位` in the vendor software and watch 6666". ⚠ **That
+software is not installed** — the Windows host was wiped on 2026-09-12 — and the instruction
+keeps reappearing because it is the natural way to say it. It is written here once, plainly,
+so that nobody sets off to follow it: the test does not need that software.
+
+> In this project's console: press **Clear** on the signal log, command the reset, and watch
+> the **Reset complete** line. It decodes `ok` and `p` alike (`Inbound::ResetComplete`) and
+> shows which word arrived.
+
+- A word appears → the board reports completion, the protocol is sound, and the fault is in
+  `MachineLink` or above.
+- Nothing appears → the board does not report completion. Root cause found, and it is not in
+  any host software.
+
+Either way the same run yields the `101w` → completion **latency**, which §10.27 established
+cannot be recovered from the binary at any effort — there is no timeout anywhere in the
+vendor's reset path, so it waits forever and never had to know the number.
+
+⚠ And a detail the test should not trip on: 22 of the 31 clearings are in the placement
+cycle's main body, not in any inbound case. The flag is mostly managed by the cycle itself;
+the inbound messages are how it gets released when **no** cycle is running, which is exactly
+the situation after a reset.
+
+
+### 10.33 The valve polarity: strong evidence, and the one thing that fights it (2026-09-13)
+
+The `开真空` button is a toggle with two branches, and its caption is the lever:
+
+```text
+branch 1:  b2s8yt6mE0 = 1
+           Tf1h7afSud.Text = "关闭真空"      the button now offers to CLOSE
+           10188k  ->  :1000
+           001k … 0012k  ->  :2000
+
+branch 2:  b2s8yt6mE0 = 0
+           Tf1h7afSud.Text = "打开真空"      the button now offers to OPEN
+           10188q  ->  :1000
+           001q … 0012q  ->  :2000
+```
+
+#### Five behaviours say `k` is the **open** letter
+
+⚠ **This list is the authoritative one.** The evidence arrived over a day across §10.30,
+§10.33 and §10.35, and those sections each said "three", "a fourth" and "a fifth" as they
+were written. Anywhere a count appears elsewhere, it is that section's snapshot; this is the
+tally.
+
+| # | behaviour | why the other reading fails |
+|---|---|---|
+| 1 | the blow pulse is `00<n+12>k` → wait → `00<n+12>q` | reversed it is close, wait, open, and *stays* open — not a puff |
+| 2 | `复位` and `XY轴回零` both send `001q`…`0012q` before homing | reversed, twelve nozzles hold vacuum while the machine homes |
+| 3 | the `开真空` toggle's `k` branch then offers to **close** the vacuum | on the usual WinForms idiom it has just opened it |
+| 4 | the place block is close-vacuum → puff → lift (§10.30) | reversed, the nozzle opens its vacuum and leaves the blow on while lifting off the part |
+| 5 | the **pick** opens with `00<n>k` (§10.35) | a pick beginning with `q` would have ended the reading outright |
+
+Each is independent of the others. Number 5 is the one that could most cleanly have killed
+the reading, and number 4 is the strongest positively — a whole operation making sense rather
+than a single frame.
+
+A supporting count, from a separate scan: **49 of 49 blow pulses follow a `00<n>q` on the
+same nozzle**, without exception. ⚠ Under the losing reading the machine would be blowing air
+while still drawing suction on the same nozzle. (Different filter from the 54-pair and
+108-frame figures above — those are not arithmetic on one another, and writing them as if
+they were would invent a precision nobody measured.)
+
+#### ⚠ The one thing that fought it was my own misreading — see §10.36
+
+This section originally ended here with a conflict: `真空泵打开` ("vacuum pump on") pairs with
+`10188q` at twenty sites, while the branch that appears to *open* the valves sends `10188k`
+beside them. It floated an exhaust-valve theory to reconcile them and correctly refused to
+lean on it.
+
+**There was never a conflict.** `真空泵打开` is not a datagram description — it goes to
+`set_Text` on a toggle button and never reaches the wire (§10.36). Read as a caption it says
+the *next* action, so it marks the pump as currently **off**, and `10188q` is the pump's off
+letter. Pump and valves agree.
+
+The exhaust-valve theory was unnecessary, and the instinct not to lean on it was right for
+the wrong reason: it was not a risky rescue of a good reading, it was a rescue of a conflict
+that did not exist.
+
+#### Where that leaves it
+
+Strong, circumstantial, and not settled. Three behaviours against one string pairing is a
+good bet, and a good bet is not what this project puts behind an air valve on a nozzle above
+a board.
+
+So the ambiguity was taken **out of the API** instead of resolved in it:
+
+- `encode_head_valve` took `on: bool`, mapping `on` → `q`. That parameter asserted the
+  *losing* reading, and a caller could not have known.
+- It now takes [`ValveSignal::K`] / [`ValveSignal::Q`] — **named after the letter on the
+  wire**. An enum spelled like the protocol cannot be wrong about the protocol's meaning.
+- `blow_pulse_sequence` is unchanged and remains the way to blow: it reproduces the vendor's
+  own pair and never needed the answer.
+
+⚠ The `⚠` on the old `bool` said the blow bank's polarity was unknown. It did not say the
+*vacuum* bank's was, because at the time `10188q` looked like it settled that. Half a warning
+is how a reader ends up confident about the wrong half.
+
+#### The test, and it is cheap
+
+Arm the console, send `001k`, and watch nozzle 1 — a finger near it is enough. Then send
+`001q`. One of the two pulls. ⚠ Pump state matters: if nothing happens on either, send
+`10188q` first and repeat. Nothing here moves an axis.
+
+That single observation settles the polarity, and with it the identity of `10188`.
+
+
+### 10.34 `KK` is a start command, not a status word (2026-09-13)
+
+§10.31 left `KK` as the one token from the original 36-word list that was not in the dispatch
+table, and recorded that where it came from was unestablished. It was never in the table
+because it is not checked the same way: `brfalse <skip>` rather than `brtrue <target>`, with
+its body **inline at `IL_04f6`** — immediately after the telemetry parse and before the main
+dispatch chain.
+
+Its body is 419 instructions, the largest inbound case in the program.
+
+```text
+Q2o7STT3sD = …                      PCB present
+if (checkbox) …
+"10182q"  ->  :1000   sleep         clamp cylinder
+"1032r"   ->  :1000   sleep         blow disable
+"1042r"   ->  :1000   sleep         ⚠ NEW — seen on no other outbound path
+"10182k"  ->  :1000   sleep         clamp
+clb7o45D8W = …
+
+未收到启动命令，当前操作无效          refused unless already primed
+tdEsqv6PlT = …                      the telemetry display gate
+
+load "mark.shm"                     打开Mark点模板失败，请先导出Mark点模板!
+load "xz.tup"                       打开飞行标定数据失败，请检查!
+
+button -> "暂停贴片"  ("pause placement"), made visible
+"10186k"  ->  :1000   sleep
+"10187q"  ->  :1000   sleep
+"10185q"  ->  :1000
+```
+
+That is `rGmQGKm0Z` — the `手动启动` button of §10.26 — frame for frame: the same three
+unnamed outputs, the same two file loads, the same caption change.
+
+#### ⚠ What it means, and it is the most consequential thing in this protocol
+
+**`KK` is the inbound equivalent of the start button.** A board can ask the host to begin a
+placement cycle — from a physical start button on the machine, or a transfer-table signal.
+
+Three consequences:
+
+1. **Inbound is not only reporting.** Everything else decoded so far tells the host what
+   happened. This one tells it what to *do*. A receiver written on the assumption that
+   inbound is passive is wrong about one message in thirty-six, and it is this one.
+2. **`1042r` is new** — it appears on no other outbound path found so far, and is
+   unidentified.
+3. **The count is 36, not 35.** `KK` is the thirty-sixth, hiding behind a different check
+   pattern.
+
+⚠ **Nothing in this project acts on it, and the invariant is now a test rather than a
+property of the current layout** (`docs/SAFETY-RESIDUALS.md`, 2026-09-13). `Inbound::
+StartRequested` exists so the message is *visible*: the console shows **START REQUESTED by
+the board (KK) — NOT acted on** in the alarm colour. A board that can ask the host to start is
+harmless only as long as nothing answers.
+
+⚠ And this is the fifth vendor path where something other than an operator's decision reaches
+an actuator, after §10.11's purge-at-startup and the three handlers of §10.25 and §10.26 that
+call `rM4IMQyT54` themselves. Four accidents would be bad luck; five is how that software is
+built.
+
+#### Safe to watch for
+
+Seeing `KK` during the passive listening test is **safe with this console**, which sends
+nothing in response. It would not be safe with the vendor's software running and primed — and
+that software is not installed here, which for once is the reassuring half of that fact.
+
+
+### 10.35 The pick half — and the polarity is as settled as the IL can make it (2026-09-13)
+
+§10.30 recorded the *place* half and §10.34's follow-up admitted the pick half had never been
+read. It has now, and the two are symmetric.
+
+```text
+pick                                     place
+────────────────────────────────────     ────────────────────────────────────
+00<n>k        vacuum OPEN                00<n>q        vacuum CLOSED
+Sleep(yKK7qJYNjd[n])                     Sleep(PFE7MJ6ErV[n])
+                                         if (checkBox吹气) {
+                                             00<n+12>k     blow open
+                                             Sleep(kMluui6Jrs)
+                                             00<n+12>q     blow closed
+                                         }
+Z move                                   Z move
+```
+
+⚠ Unlike the place sites, which are per-nozzle and spread out, the twelve pick frames go out
+**together as a burst**.
+
+#### The fifth piece of evidence, from a site none of the others touched
+
+The pick opens with **`00<n>k`** — the fifth of the five behaviours §10.33 now tallies, and
+the one that could most cleanly have killed the reading. A pick that began with `00<n>q`
+would have ended it.
+
+Five independent behaviours, and — after §10.36 — **nothing at all on the other side**. That
+is as far as the IL can take it, and it is further than expected: the lone counter-example
+turned out to be a misread caption.
+
+⚠ **The API is not changing on the strength of it.** `encode_head_valve` keeps
+[`ValveSignal::K`] / [`ValveSignal::Q`], named after the letter — not as a hedge, but because
+naming a wire field after the wire is the right design whatever the answer turns out to be.
+What is left is not a coin-flip to insure against; it is the identity of `10188`, and one
+observation at the machine settles it: send `001k`, watch nozzle 1, then `001q`.
+
+#### ⚠ The two "delay arrays" are always zero — and I said they were tuned calibration
+
+```text
+int32[] yKK7qJYNjd      new int[12], indexed by nozzle, after the pick's 00<n>k
+int32[] PFE7MJ6ErV      new int[12], indexed by nozzle, after the place's 00<n>q
+```
+
+Eleven locals feed those 132 stores — `V_26`, `V_35`, `V_61`, `V_100`, `V_108`, `V_126`,
+`V_135`, `V_142`, `V_203`, `V_211`, `V_217` — twelve slots each. **Every one of the eleven
+has exactly one store, and that store is `ldc.i4.0`.** No other value ever reaches them.
+
+So both are all zeros, at all 132 sites, and:
+
+```text
+Sleep(yKK7qJYNjd[n])   ==   Thread.Sleep(0)
+Sleep(PFE7MJ6ErV[n])   ==   Thread.Sleep(0)
+```
+
+`Thread.Sleep(0)` in .NET yields the rest of the thread's quantum. It is a **yield, not a
+wait**.
+
+⚠ **The first version of this section called them "tuned calibration nobody knew existed" and
+invoked `CLAUDE.md`'s rule about preserving tuned calibration.** They are an array of zeros.
+The per-nozzle *structure* is real; the content is not, and the structure was read as
+evidence of the content. That is the same over-reading as §10.28 and §10.30b, made one
+section after warning about it — and the tell was the same each time: a specific, dramatic
+claim resting on shape alone.
+
+#### The corrected cycle timing: **two** tunable delays, not four
+
+| delay | reality |
+|---|---|
+| `kMluui6Jrs` | 吹气 blow time — line 18 column 5 ✅ **real** |
+| `间隔时间` | the feeder row's own interval column ✅ **real** |
+| `yKK7qJYNjd[n]` | **always 0** — a yield |
+| `PFE7MJ6ErV[n]` | **always 0** — a yield |
+
+⚠ **The `fzku.txt` lead is dead, not pending.** The previous version of this section proposed
+that the arrays were fed from `取料延时` / `放料延时` (columns 7 and 8, which
+`smt_migration::package` already migrates as 200 ms and 100 ms). Finding the writer was
+supposed to settle it. It did: the writer stores zero. Those columns are read into the
+vendor's UI and **do not reach this cycle**, so whatever they are for, it is not this.
+
+#### What is actually true about the cycle's timing, and it is worth having
+
+**The vendor puts no delay at all between opening a nozzle's vacuum and moving Z**, and none
+between closing it and moving away. The only real pauses in a pick-place are the blow time
+and the feeder interval.
+
+⚠ That is a fact worth knowing before reproducing the cycle: a reimplementation that adds a
+settle delay there is *diverging from the machine's proven behaviour*, which may well be
+right — a vacuum needs time to seat — but is a decision to take deliberately rather than
+inherit. Either the board manages the settle itself, or the vendor never needed one.
+
+Two readings of why the arrays exist at all, and the IL cannot separate them: a design that
+was meant to be per-nozzle tunable and never was, or a deliberate `Sleep(0)` yield letting
+the UI thread breathe between a UDP send and the next move. The naming and the paired
+per-nozzle arrays fit the first.
+
+
+### 10.36 `真空泵打开` is a button caption, and that was the whole conflict (2026-09-13)
+
+§10.33 weighed five behaviours saying `k` opens a valve against one string pairing saying the
+opposite, and floated an exhaust-valve theory to reconcile them. The theory was unnecessary
+and the conflict was mine.
+
+#### The strings never reach the wire
+
+All thirteen sites go to `set_Text` on one control:
+
+```text
+Lhuhxvf43k.Text = "真空泵打开"   /   "真空泵关闭"
+```
+
+They are the caption of a **toggle button**. This document read them as descriptions of the
+datagram beside them, which is where the inversion came from.
+
+#### And a caption on these buttons names the *next* action, not the current state
+
+Proved, not assumed — the `开真空` button carries a state flag alongside its caption:
+
+```text
+b2s8yt6mE0: 0 -> 1     caption <- "关闭真空"  ("close the vacuum")     sends k
+b2s8yt6mE0: 1 -> 0     caption <- "打开真空"  ("open the vacuum")      sends q
+```
+
+The flag says what the state became; the caption says the opposite. So the caption offers the
+next action. Applying that to the pump:
+
+| caption set | meaning | sent |
+|---|---|---|
+| `真空泵打开` — "open the pump" | the pump is now **off** | `10188q` |
+| `真空泵关闭` — "close the pump" | the pump is now **on** | `10188k` |
+
+#### So the polarity is uniform where it matters
+
+```text
+10188   vacuum pump        k = on,    q = off
+00<n>   the 24 valves      k = open,  q = closed
+```
+
+The `开真空` button sending `10188k` **and** `001k`…`0012k` together is not an anomaly needing
+an exhaust valve to explain — it is the pump and the valves being switched on together, which
+is what that button is for.
+
+#### The LEDs really are the other way, and that pairing is sound
+
+```text
+10190 / 1025   camera LEDs   q = on, k = off
+```
+
+⚠ Here `打开下相机LED` / `关闭下相机LED` sit **directly beside the datagram** as descriptions
+of the action, not as `set_Text` on a control. That pairing is evidence and stands.
+
+#### Two conventions, with the boundary in a different place than recorded
+
+Not "the valve family versus everything else" — that was this document's reading. It is:
+
+| | |
+|---|---|
+| **pneumatics** — pump and valves | `k` = active |
+| **lighting** — the camera LEDs | `q` = on |
+
+Two physical subsystems, most likely two pieces of hardware on the board. That boundary makes
+more sense than the one it replaces, which cut through the middle of the pneumatics.
+
+#### ⚠ The lesson, which is not the same as the last three
+
+§10.28, §10.30b and §10.35 were over-readings: a claim built on shape alone. This one is
+different and worth separating. It was a **category error** — a string in a binary is not
+self-describing, and `ldstr "真空泵打开"` tells you nothing about what happens next until you
+follow where it goes. Thirteen sites, all to `set_Text`, and the check was one grep.
+
+It is also the reason five behaviours were held at arm's length for a day: the conflict they
+were being weighed against was never real.
+
+#### What this does and does not settle
+
+`ValveSignal::K` / `ValveSignal::Q` keep their letter names — naming a wire field after the
+wire is right regardless — and semantic aliases are added now that the IL is unambiguous.
+
+⚠ **Still never observed on the machine.** Everything above is the vendor's host code. The
+one observation stands and now has a prediction attached: send `001k`, and nozzle 1 should
+pull. If it does not, six behaviours and a caption convention are all wrong together, which
+would be worth knowing immediately.
+
+
+### 10.37 `ok` pushes the whole gantry parameter set — and revives the hypothesis I killed (2026-09-13)
+
+§10.20 declared "the boards forget their parameters and nobody re-sent them" **wrong**, on
+this evidence:
+
+| method | datagrams to `:1000` | to `:2000` |
+|---|---|---|
+| `Form1::.ctor` | 0 | 0 |
+| `Form1_Load` | 0 | 0 |
+
+Both figures are right. The conclusion is not. **The parameters are not sent at startup; they
+are sent in response to `ok`.** The `ok` case body is 511 instructions and it does this:
+
+```text
+"主控通信成功"      ->  set_Text  (a caption — not sent; cf. §10.36)
+"10666r"                       ->  :1000   sleep      ⚠ new, unidentified
+"51" + Xtzw × QsDsumaT9L + "S" ->  :1000
+"52" + Ytzw × C98sruTIGY + "S" ->  :1000   sleep
+"61…S"  "62…S"                 ->  :1000   sleep
+"71…S"  "72…S"  "73…S"  "74…S" ->  :1000   sleep
+"81…S"  "82…S"                 ->  :1000   sleep
+"91…S"  "92…S"                 ->  :1000   sleep
+"10187k"                       ->  :1000
+SUv2CGN9bN()                              the flight-camera parameter upload
+"xy网络故障!!!"                            MessageBox on failure
+```
+
+Real values — the same `Xtzw × QsDsumaT9L` expressions `D67xwAHpP` uses.
+
+#### The actual flow
+
+```text
+1. the program starts and sends nothing
+2. the board connects / sends "ok"
+3. the program pushes the entire :1000 parameter set
+```
+
+So the **lower board does not need to persist anything** — it is refreshed at every
+handshake.
+
+#### ⚠ This is most likely the answer to the machine's behaviour
+
+If this project's software stands where the vendor's did and **does not make that push on
+`ok`**, the gantry runs on whatever it last held, or on nothing. The set includes
+`51…S` / `52…S` — the **initial stop position** — and `91…S` / `92…S`, the homing speeds.
+
+> A machine that homes and does not know where to stop.
+
+That is the owner's original report, described on 2026-09-12, and §10.20 dismissed it with an
+incomplete check.
+
+#### ⚠ Coverage: this is `:1000` only
+
+There is **no `p` frame anywhere in the `ok` body** — no `50…p`, no `51`/`52`/`53…p`, no
+`61`/`62…p`. The head board's parameters travel only via the `保存设置` button.
+
+So the two boards differ, and it matters:
+
+| board | parameters |
+|---|---|
+| `:1000` gantry (`xy`) | refreshed on every `ok` handshake |
+| `:2000` head (`za`) | ⚠ must genuinely persist — nothing else ever sends them |
+
+#### ⚠ And the vision search is absent here too
+
+511 instructions, no Halcon call. Together with §10.30b that is two separate blocks in the
+`ok` path with no vision code in either. Either `视觉寻零` runs entirely on the board, or the
+name is misleading and that `catch` simply guards the parameter push. The second reading now
+has something going for it: a `catch` around a burst of network sends, reporting
+`xy网络故障!!!`, is an ordinary thing to write.
+
+#### ⚠ The error in §10.20, named
+
+Not an over-reading this time and not a category error. **An incomplete search reported as a
+complete one.** Two methods were checked, a third was never looked for, and the word
+"decisive" was written anyway. The fix is not to check harder; it is to say *which* methods
+were examined when claiming a negative — §10.20's own table does say, which is the only
+reason the gap was findable at all.
+
+§10.20 is left standing with a warning at its head rather than rewritten, because a disproof
+that was itself disproved is worth more intact than tidy.
+
+
+### 10.38 `ok` is the gantry's link-up, not a completed reset (2026-09-13)
+
+§10.37 found that the `ok` case body pushes the whole `:1000` parameter set. Its **first**
+string explains why, and corrects §10.27's name for the message:
+
+```text
+ok  ->  XLq7g44Fyy = 1     主控通信成功   the LOWER board (下主板 / xy) is alive
+OK  ->  x2k7KxgQeQ = 1     机头通信成功   the UPPER board (上主板 / za) is alive
+```
+
+Two link-up handshakes, one per board, and those two flags are what nearly every vendor
+button guards on (`设备已断开`, `请打开网络！`).
+
+That completes the logic of the parameter push: **the `:1000` parameters go out when the
+board that owns them announces itself** — before any homing, unprompted, at connect.
+
+#### ⚠ What this changes in the code, and it was a live bug
+
+`Inbound::ResetComplete` accepted `ok` and `p` alike, and the console's **Reset complete**
+line lit on either. Since `ok` arrives the moment the gantry connects, that line would have
+reported a **successful reset at link-up — a reset that never ran**, and the owner's one
+decisive test would have returned a false pass.
+
+```text
+ok  ->  Inbound::LinkEstablished { board: Gantry }
+OK  ->  Inbound::LinkEstablished { board: Head }
+p   ->  Inbound::ResetComplete
+```
+
+The console now shows a **Link** line (which boards have announced themselves, and when) and
+a **Reset complete (`p`)** line, separately.
+
+#### Why §10.27 read it that way, and what it got right
+
+`ok` dispatches to `IL_eb48d`, immediately before `IL_eba48`, and falls through into the
+clearing block. §10.27 traced that correctly — the finding was real. The error was inferring
+the message's *meaning* from the block it reaches. A link-up clearing the in-flight flags is
+perfectly sensible: a board that has just announced itself has nothing in flight.
+
+⚠ Third correction in this line of work, and they are three different failure modes:
+
+| section | what went wrong |
+|---|---|
+| §10.20 | an **incomplete search** reported as complete ("the board persists them") |
+| §10.28 | a **misread control flow** (`catch` read as an `if`) |
+| §10.27 | a **meaning inferred from a destination** (`ok` named for the block it lands in) |
+
+None is a variant of the others, which is the uncomfortable part: there is no single habit to
+fix.
+
+#### What to expect in the log, at the machine
+
+```text
+ok   expected immediately at link-up, before anything is commanded
+OK   the same, for the head board
+p    expected after 101w — if it does not come, the board never reports completion
+```
+
+- `ok` arrives, `p` does not → the root is in the board.
+- `ok` does not arrive at all → the gantry has not linked up, and everything else is
+  downstream of that.
+
+#### A note on the design decision, which this supports
+
+The head board's parameters (`p` frames) are sent **only** by `保存设置` in the vendor's
+software too — a human clicking a button. So "one operator click after a reset" is not a
+divergence from the vendor's design; it is already half of it. What the vendor automates is
+the `:1000` half, and that is the half this project declines to automate, for the reason in
+`docs/SAFETY-RESIDUALS.md`: the same reflex that would answer `ok` could answer `KK`, and
+their names do not tell them apart.

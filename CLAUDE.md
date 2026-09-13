@@ -53,8 +53,15 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   two separate subnets, each with its own UDP command port:
   | board | address:port | owns |
   |---|---|---|
-  | gantry | `192.168.1.116:1000` | X, Y (and probably the conveyor rails — owner's reading, unconfirmed) |
-  | head | `192.168.2.116:2000` | Z, R, the vacuum / purge valves, the feeders |
+  | gantry | `192.168.1.116:1000` | X, Y, **the feeders**, the conveyor and its clamp, the vacuum pump |
+  | head | `192.168.2.116:2000` | the twelve Z lifts, the twelve rotations, the 24 valve outputs, the purge |
+
+  ⚠ **Corrected 2026-09-13.** This table used to put the feeders on the head board and the
+  conveyor rails on the gantry as "the owner's reading, unconfirmed". The feeder half was
+  wrong: every feeder-advance datagram goes to `:1000` (`docs/udp-protocol.md` §10.21), as
+  do `102D` / `101D` board-in / board-out and the clamp cylinder. The conveyor half of that
+  reading is now confirmed rather than assumed. The rail-*width* command `10<units>B` is on
+  `:1000` too, though its board-size→width mapping is still open.
 
   The earlier reading — one board answering on two ports — was wrong, and
   `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
@@ -168,24 +175,122 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
 - ~~Which board does the new firmware replace?~~ **Decided 2026-09-12: neither.** See the
   hardware section — both boards keep their factory firmware.
-- **The head board's datagram grammar is the one blocker for half the machine.** Z, R,
-  the valves and the feeders cannot be commanded; `smt_link::udp::MachineLink::jog`
-  refuses them by name rather than guessing. What is already known statically
-  (`docs/udp-protocol.md` §10) is more than it sounds: the **shape** is confirmed —
-  `<code><signed int><letter(s)>`, the same `"00"` family as X/Y — and `00<v>z` for Z is
-  *structurally* confirmed, not inferred. What is missing is only the **letters and
-  codes** (Z, R, vacuum, blow, home), which are ConfuserEx-encrypted literals.
+- ~~The head board's datagram grammar is the one blocker for half the machine.~~
+  **Closed 2026-09-12/13.** The vendor assembly survived, its ConfuserEx string table was
+  decrypted, and the grammar was read out of the IL — the twelve lifts (`00<steps><A…N>`),
+  the twelve rotations (`00<steps><a…n>`), the 24 valve outputs (`00<n>q` / `00<n>k`), the
+  purge (`1022r` / `1032r` + `10<t>Q`), the feeders (`01<n>k` / `01<n>q`, on the **gantry**
+  link) and the conveyor (`102D` / `101D`, clamp `10182k` / `10182q`). See
+  `docs/udp-protocol.md` §10.4–§10.21.
 
-  Three ways to close it, in order of preference:
-  1. **Run the decryptor.** §10.2 says it "cannot be run here (no .NET runtime)" — that
-     was about this analysis environment, not about feasibility. The machine's host now
-     runs Ubuntu with `mono-complete`, so the routine can simply be executed against each
-     string id. ⚠ Needs a surviving copy of the vendor assembly; the Windows host was
-     wiped on 2026-09-12, so this depends on a backup, an installer, or the vendor.
-  2. **A port-2000 capture**, filtered on `host 192.168.2.116` — needs something that
-     still drives the head board, which the wipe removed.
-  3. **Careful probing on the real board**, one letter at a time, nozzle parked, nothing
-     underneath, hand on the E-stop — the same way the X grammar was confirmed.
+  ⚠ What replaced it is a different kind of gap, and it is worth naming precisely so nobody
+  reads "the grammar is known" as "the machine is understood". Every remaining item is a
+  question of **meaning**, not of syntax:
+
+  - ~~Which valve is which.~~ **Closed 2026-09-13** (§10.29): two banks of twelve, both in
+    nozzle order with no offset. `001`…`0012` is the vacuum (bank A, what `开真空` drives);
+    `0013`…`0024` is the **blow-off**, nozzle 1…12 — proved the same day (§10.30) from all 108
+    frames: every pair sits behind the vendor's `吹气` checkbox and takes its gap from the
+    blow-time box. ⚠ Its **polarity** is still open: the order is `k` then `q`, backwards for
+    a puff under `q` = on, so this project emits the vendor's pair verbatim and offers no
+    on/off for a blow valve.
+  - ⚠ **The blow time is one number in two places.** `10<t>Q` sends it to the board *and* the
+    same figure is the host-side gap inside each pulse. Honour only one and the host drifts
+    out of step with the controller by the difference. `HeadValve { bank, nozzle }`
+    replaced the bare index, so every valve command names its nozzle and can be checked
+    against a per-nozzle interlock.
+  - ⚠ **`gdsj.txt` holds one number and two quantities claim it.** The rail-width handlers
+    write the PCB width into that file; this project reads `156` out of it as a vacuum ADC
+    threshold, on the report's word alone, and the paired `150` is not in the file at all.
+    156 is also an ordinary board width in mm. Recorded as a **blocking** `MigrationGap`
+    (`gdsj.txt:line1`) rather than resolved by preferring one guess — one line of IL settles
+    it.
+  - **The Z lift scale.** 100 pulses/mm, *read* from the configuration file and checked by
+    nothing. It is the axis that moves toward the board. §10.19 found that the lift reports
+    its position back, so this is passively measurable — that measurement has not been done.
+  - **What the board does with `12<n>` on port 1000.** The *number* is settled — it is the
+    pick batch's part count, from column 7 (`分组`) of the placement grid, clamped to twelve
+    (`docs/udp-protocol.md` §10.23). What is not settled is whether the board reads it as
+    advance steps or as parts to prepare, whether the `01` channel is still needed beside
+    it, and what the vendor counter's **initial value** is — a batch of one part sends
+    `121` or `120` depending on it. Only the board can answer the first two.
+  - ~~The rail-width mapping / `It1dyKDBuC`~~ **Closed 2026-09-13** (§10.29): the command is
+    `10<±mm×400>B` to the gantry, a **signed movement** rather than an absolute width, and
+    the scale is `Bmc` — column 4 of line 2, which the documentation had listed as unused.
+    ⚠ That **corrects §9.6 by a factor of four**: the captured `1012800B` is 32.00 mm, not
+    128.00. What remains open is the rail *stroke*, which the vendor's
+    `PCB宽度超过轨道行程` check compares against and this project does not hold.
+  - ~~`rGmQGKm0Z`, the placement cycle itself~~ **opened 2026-09-13** (§10.26): seven
+    datagrams ending `101r` to **both** boards. And the reset-complete block is opened too
+    (§10.27). ⚠ **But `ok` is not that message** — §10.38: `ok` is the *gantry's link-up*
+    (`主控通信成功`, sets `XLq7g44Fyy`) and `OK` is the head's; they arrive unprompted at
+    connect. `ok` merely falls *through* into the clearing block. **`p`** is what means a
+    reset finished. That was a live bug: the console's Reset-complete line accepted `ok` and
+    would have reported a successful reset at link-up. What remains unopened is what
+    makes the board emit `z1`…`z12`.
+  - ~~The pick half of the placement cycle has not been read.~~ **Read 2026-09-13** (§10.35):
+    `00<n>k` → `Sleep(yKK7qJYNjd[n])` → Z, with the twelve pick frames going out as a
+    **burst** where the place frames are spread. It opens with `k`, which is a fifth
+    independent behaviour putting `k` = open — from the one site that could most cleanly have
+    killed that reading.
+  - ~~Two per-nozzle delay arrays whose source is untraced.~~ **Closed the same day, against
+    the claim**: both arrays are **all zeros** at all 132 sites, so both `Sleep`s are
+    `Thread.Sleep(0)` — a yield, not a wait (§10.35). ⚠ I had called them "tuned calibration
+    nobody knew existed" and invoked this file's rule about preserving it. The per-nozzle
+    *structure* was real and the content was not. The `fzku.txt` lead built on it is dead,
+    not pending.
+  - ⚠ **The vendor puts no delay between opening a nozzle's vacuum and moving Z.** The only
+    real pauses in a pick-place are the blow time and the feeder interval. A reimplementation
+    that adds a settle delay is diverging from proven behaviour — possibly rightly, but as a
+    decision, not an inheritance.
+  - ⚠⚠ **The gantry parameter set is pushed on every `ok` handshake, and this software has
+    never sent it** (§10.37). `docs/udp-protocol.md` §10.20 declared "the boards persist their
+    parameters" on the strength of `.ctor` and `Form1_Load` both sending zero bytes. Both
+    figures are right and the conclusion was not — the push happens in the `ok` handler,
+    which was never looked for. The set includes `51…S` / `52…S`, the **initial stop
+    position**, and the homing speeds. ⚠ **A gantry that homes and does not know where to
+    stop is exactly what its absence produces, and that is the owner's original report.**
+    The console has it as the **ok-handshake push** sequence. ⚠ `:1000` only — the head board
+    receives no `p` frame on that path and so must genuinely persist.
+  - ⚠ **Does the board report a completed reset at all?** ⚠ Watch for **`p`**, not `ok` —
+    see §10.38. As of §10.30c this was the only surviving hypothesis for the machine's behaviour, and it has no rival: all three of the
+    vendor's reset paths converge on the same release, and the single state that hangs is the
+    board staying silent. It is a claim about the wire, testable by listening with nothing
+    sent — clear the console's signal log, command a reset, watch the **Reset complete** line
+    (it decodes `ok` and `p` alike). The same run yields the `101w` → completion latency,
+    which cannot be recovered from the binary at any effort because the vendor has no timeout
+    anywhere in that path.
+  - ⚠ **Does this machine home by camera?** `OLtNK6Gbbf` turned out to be
+    `checkBox使用图像为零点` — vision-assisted homing (§10.28) — and with it ticked the reset
+    sends a **seventeenth datagram**, `101r` to the gantry, after the board's `ok`.
+    `vendor_reset_sequence` does not send it. This is the leading explanation for the
+    owner's 2026-09-12 report that the gantry "used to stop at the beginning" and now does
+    not: a step of the vendor's reset is one we omit. ⚠ Narrowed 2026-09-13 — this used to
+    say "the vision search that puts it on its taught origin", and that was never supported
+    (§10.30b): the block sending `101r` holds no Halcon call. What is known is that the
+    vendor sends a datagram there and we do not.
+    Settled by one line of `Form1_Load` — which file and offset it reads that checkbox from.
+    `xjsj.txt` line 11 (a bare `True` in the camera calibration file, two lines below an
+    exposure value of 200 that matches the vendor's default) is the **candidate to check**,
+    not the answer.
+
+    ⚠ §10.28's *other* claim — that a failed vision search strands the vendor's flags — was
+    read backwards and is corrected in §10.30a: that block is a `catch`, and it is the path
+    that **clears** them. The missing `101r` is unaffected and is still the lead.
+  - **Three unnamed gantry outputs**: `10185q`, `10186k`, `10187q`, sent at the start of
+    every placement cycle, in no band and in no valve family.
+  - ⚠ **The pump's state contradicts itself between two vendor buttons.** `复位` sends
+    `10188q` (on); `手动启动` sends `10188k` (off). Both are asserted in tests so neither
+    can be quietly tidied to match the other.
+  - **Machine-state gates.** `smt_app::gates` checks the plan and the data; the vendor also
+    refuses to start a run on eleven facts about the machine *now* (homed, not already
+    running, not paused, both links up, no limit alarm, not mid-reset). ⚠ Named in
+    `smt-app/src/gates.rs` and deliberately **not** filled: gate inputs nothing populates
+    would make the report claim checks it does not perform. The live machine-state source
+    comes first.
+  - **Reset is host state too.** `复位` clears the placement program's row pointer
+    (§10.24), so anything resetting this machine must discard its place in the running job.
+    A missing host-side action leaves no trace on the wire.
 - Is the R-axis a true closed-loop servo or an open-loop stepper? The legacy report
   says "Servo/Stepper" ambiguously. If it turns out to be open-loop, `MotionProof`
   and fault detection for that axis need to reflect the lack of position feedback

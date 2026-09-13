@@ -7,10 +7,36 @@
 //! False
 //! ```
 //!
-//! `156` is the seated-vacuum ADC threshold, matching the report and
+//! `156` is read here as the seated-vacuum ADC threshold, matching the report and
 //! `smt_contract::pneumatic::LEGACY_SEATED_ADC`. The report additionally quoted a trip
 //! value of 150, but that number is **not in this file** — it is either firmware-side or
 //! was inferred. The `False` is an undocumented flag, preserved but not interpreted.
+//!
+//! # ⚠ 2026-09-13: that reading is disputed, and by the vendor's own binary
+//!
+//! The vendor's rail-width handler **writes the PCB rail width into `gdsj.txt`** after
+//! commanding the width motor (`docs/udp-protocol.md` §10.29). And `156` is a perfectly
+//! ordinary board width in millimetres — one that satisfies the vendor's own
+//! `当前宽度不能小于60mm` ("the width cannot be less than 60 mm") bound.
+//!
+//! The file holds **one** number. Two quantities claim it:
+//!
+//! | reading | evidence |
+//! |---|---|
+//! | seated-vacuum ADC threshold | the reverse-engineering report |
+//! | PCB rail width, mm | the vendor's own decompiled write path |
+//!
+//! ⚠ This parser is **not** changed on the strength of that, because a plausible second
+//! reading is not a refutation of the first — and swapping one unproven meaning for
+//! another would be the same mistake in the other direction. What changes is that the
+//! ambiguity is now a **blocking** `MigrationGap`
+//! (`smt_contract::migration`, `gdsj.txt:line1`), so no profile freezes and no vacuum
+//! interlock arms on a number whose *source* is in dispute.
+//!
+//! ⚠ The type is still named `VacuumConfig` and the field `seated_threshold_adc`. Renaming
+//! them to something neutral would hide the dispute behind tidy vocabulary; the name states
+//! a claim, and the claim is exactly what is being questioned. One line of the vendor's IL —
+//! which line of this file `p032oDU5VJ` / `MFt2KAKgkA` write to — settles it.
 
 use crate::encoding::records;
 

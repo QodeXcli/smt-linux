@@ -34,10 +34,12 @@ use smt_contract::migration::{
 };
 use smt_contract::safety_state::SafetyResidual;
 use smt_link::udp::{
-    encode_gantry_jog_stop, encode_gantry_speed_percent, parse_inbound, parse_telemetry,
-    vendor_reset_sequence, Axis, ControllerId, Inbound, MachineLink, ParameterUpload, SequenceStep,
-    GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO, NOZZLE_COUNT, UNITS_PER_MM,
+    encode_gantry_high_speed, encode_gantry_speed_percent, encode_soft_stop_all, parse_inbound,
+    parse_telemetry, vendor_handshake_parameter_push, vendor_reset_sequence, Axis, ControllerId,
+    Inbound, MachineLink, ParameterUpload, SequenceStep, GANTRY_XY_HOME, HEAD_Z_RETURN_TO_ZERO,
+    NOZZLE_COUNT, UNITS_PER_MM,
 };
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -70,6 +72,52 @@ struct Live {
     /// have no decoded meaning; shown raw rather than dropped, because a message nobody
     /// understands is still evidence about what the board is doing.
     words: Vec<String>,
+    /// When the board last said `ok` — reset complete.
+    ///
+    /// ⚠ The one signal that says a homing **finished**. The vendor's software will not
+    /// accept another command until this arrives; ours never waited for it, because until
+    /// 2026-09-13 it was one of the 24 undecoded words. If a reset is commanded and this
+    /// stays empty, the board is not reporting completion — which is a fact about the
+    /// board, not about either piece of software.
+    /// When a board last said **`p`** — reset complete.
+    ///
+    /// ⚠ Until 2026-09-13 this also accepted `ok`, which was decoded as reset-complete. `ok`
+    /// is the *gantry's link-up* and arrives unprompted when the board connects, so that
+    /// version would have reported a successful reset at the moment of connection — a reset
+    /// that never ran. See `docs/udp-protocol.md` §10.38.
+    reset_complete: Option<Instant>,
+    /// When each board last announced itself: `ok` for the gantry, `OK` for the head.
+    link_up: BTreeMap<ControllerId, Instant>,
+    /// When a board last sent `KK` — **a request to start a placement cycle**.
+    ///
+    /// ⚠ Shown, never obeyed. In the vendor's software `KK` runs the whole `手动启动`
+    /// sequence. Here it lands on the page and stops, because a datagram from a board must
+    /// not be able to start this machine with nobody in the loop.
+    start_requested: Option<Instant>,
+    /// The last hardware limit the board reported, and when.
+    ///
+    /// ⚠ The board **reports**; the host is what stops. Whether either board also stops
+    /// itself is not known, so `SafetyResidual::NoControllerSideTravelLimit` stands.
+    limit_tripped: Option<(Instant, String)>,
+    /// Every distinct inbound word, counted, with when it was first and last heard.
+    ///
+    /// This is the sensor-mapping instrument. 24 of the 36 words the boards send have no
+    /// decoded meaning, and the machine has four board sensors (one before the entry, two
+    /// after it, one on the exit conveyor — owner, 2026-09-13) whose wire signals are not
+    /// among the decoded twelve. Clearing this table, blocking one sensor by hand and
+    /// reading which counter moved maps them **without commanding anything**, which is the
+    /// only kind of experiment this machine owes nobody an argument for.
+    signals: BTreeMap<String, Signal>,
+    /// When the signal table was last cleared, so "nothing arrived" can be distinguished
+    /// from "nothing has been watched for yet".
+    signals_since: Option<Instant>,
+}
+
+/// One inbound word and what has been seen of it.
+#[derive(Clone)]
+struct Signal {
+    count: u64,
+    last: Instant,
 }
 
 struct State {
@@ -167,12 +215,34 @@ fn main() {
                             }
                         }
                         Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
+                        Inbound::ResetComplete => l.reset_complete = Some(Instant::now()),
+                        Inbound::LinkEstablished { board } => {
+                            l.link_up.insert(board, Instant::now());
+                        }
+                        Inbound::LimitTripped { axis, positive } => {
+                            let w = format!("{axis}{}", if positive { '+' } else { '-' });
+                            l.limit_tripped = Some((Instant::now(), w));
+                        }
+                        Inbound::FeederBounceProtection => {
+                            l.limit_tripped = Some((Instant::now(), "jt (feeder)".to_owned()));
+                        }
+                        // ⚠ Recorded and displayed. NEVER acted on: in the vendor's software
+                        // this is what starts a placement cycle, and a board must not be
+                        // able to start this machine by asking.
+                        Inbound::StartRequested => l.start_requested = Some(Instant::now()),
                         Inbound::ZeroReached(n) => {
                             if !l.z_zeroed.contains(&n.get()) {
                                 l.z_zeroed.push(n.get());
                             }
                         }
                         Inbound::Word(w) => {
+                            let now = Instant::now();
+                            let e = l
+                                .signals
+                                .entry(w.clone())
+                                .or_insert(Signal { count: 0, last: now });
+                            e.count = e.count.saturating_add(1);
+                            e.last = now;
                             if l.words.last() != Some(&w) {
                                 l.words.push(w);
                                 if l.words.len() > 8 {
@@ -310,23 +380,34 @@ fn route(
             // simple: this button always does the same thing.
             let mut s = state.lock().unwrap();
             let mut sent = Vec::new();
-            for axis in [Axis::X, Axis::Y] {
-                if let Some(payload) = encode_gantry_jog_stop(axis) {
-                    match s.link.send_raw(ControllerId::Gantry, &payload) {
-                        Ok(()) => sent.push(String::from_utf8_lossy(&payload).into_owned()),
-                        Err(e) => {
-                            s.last = format!("STOP failed: {e} — use the E-stop");
-                            return ("502 Bad Gateway", "application/json", status_json_locked(&s));
-                        }
+            let mut failed = Vec::new();
+            // ⚠ Every step is attempted even if an earlier one fails. A stop that gives up
+            // halfway because one link is down is the worst possible behaviour for this
+            // button: the other board is still moving and nothing was said about it.
+            for step in encode_soft_stop_all() {
+                match s.link.send_raw(step.controller, step.payload.as_bytes()) {
+                    Ok(()) => sent.push(step.payload),
+                    Err(e) => {
+                        failed.push(format!("{} to {:?}: {e}", step.payload, step.controller))
                     }
                 }
             }
-            s.last = format!(
-                "STOP sent ({}) — gantry only. The head board has no known stop; \
-                 the E-stop is the only thing that stops both.",
-                sent.join(" ")
-            );
-            ("200 OK", "application/json", status_json_locked(&s))
+            s.last = if failed.is_empty() {
+                format!(
+                    "STOP sent ({}). 106r goes to BOTH boards \u{2014} but it is inferred \
+                     from the vendor's limit handler, not captured. The E-stop is still the \
+                     only thing that cuts motor power whether or not a controller listens.",
+                    sent.join(" ")
+                )
+            } else {
+                format!(
+                    "STOP PARTIAL \u{2014} sent ({}); FAILED ({}). USE THE E-STOP.",
+                    sent.join(" "),
+                    failed.join("; ")
+                )
+            };
+            let code = if failed.is_empty() { "200 OK" } else { "502 Bad Gateway" };
+            (code, "application/json", status_json_locked(&s))
         }
         ("POST", "/api/sequence") => {
             // Each of these is the vendor's own button, step for step. They are named
@@ -354,6 +435,15 @@ fn route(
                 Some("parameters") => (
                     "保存设置 — upload 20 run parameters (the three Z-reset frames are withheld)",
                     ParameterUpload::as_read().steps_without_z_reset(),
+                ),
+                // ⚠ What the vendor does when the board says `ok` -- and what this
+                // software has never done. See docs/udp-protocol.md S10.37: the gantry is
+                // refreshed at EVERY handshake, including 51S/52S, the initial stop
+                // position. A machine that homes and does not know where to stop is what
+                // this omission produces, and it is the owner's original report.
+                Some("handshake_push") => (
+                    "the vendor's ok-handshake push \u{2014} the gantry parameter set",
+                    vendor_handshake_parameter_push(&ParameterUpload::as_read()),
                 ),
                 Some("xy_home") => (
                     "XY轴回零 — home the gantry (the vendor requires reset first)",
@@ -436,6 +526,50 @@ fn route(
                 }
                 Err(e) => {
                     s.last = format!("speed send failed: {e}");
+                    ("502 Bad Gateway", "application/json", status_json_locked(&s))
+                }
+            }
+        }
+        ("POST", "/api/signals/clear") => {
+            // Reading nothing. Clearing the table is how a sensor is mapped: zero it,
+            // block one sensor by hand, and read which counter moved. No datagram leaves
+            // the host, so this works disarmed -- which is the point.
+            let mut s = state.lock().unwrap();
+            if let Ok(mut l) = s.live.lock() {
+                l.signals.clear();
+                l.signals_since = Some(Instant::now());
+            }
+            s.last = "signal table cleared \u{2014} nothing was sent".to_owned();
+            ("200 OK", "application/json", status_json_locked(&s))
+        }
+        ("POST", "/api/high-speed") => {
+            let axis = match qget(query, "axis").as_deref() {
+                Some("y") | Some("Y") => Axis::Y,
+                _ => Axis::X,
+            };
+            let v: i64 = qget(query, "value").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let Some(payload) = encode_gantry_high_speed(axis, v) else {
+                return (
+                    "400 Bad Request",
+                    "application/json",
+                    r#"{"error":"high speed must be a positive integer, X or Y only"}"#.into(),
+                );
+            };
+            let text = String::from_utf8_lossy(&payload).into_owned();
+            let mut s = state.lock().unwrap();
+            if !s.armed {
+                s.last = format!(
+                    "DRY RUN \u{2014} would send {text:?} ({axis:?} high speed {v}) \u{b7} nothing was sent."
+                );
+                return ("200 OK", "application/json", status_json_locked(&s));
+            }
+            match s.link.send_raw(ControllerId::Gantry, &payload) {
+                Ok(()) => {
+                    s.last = format!("{axis:?} high speed set to {v} ({text})");
+                    ("200 OK", "application/json", status_json_locked(&s))
+                }
+                Err(e) => {
+                    s.last = format!("high speed send failed: {e}");
                     ("502 Bad Gateway", "application/json", status_json_locked(&s))
                 }
             }
@@ -700,18 +834,45 @@ fn status_json_locked(s: &State) -> String {
         Err(_) => (None, None, 0, None),
     };
     let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
-    let (zeroed, words) = match s.live.lock() {
+    let reset_ok_ms =
+        s.live.lock().ok().and_then(|l| l.reset_complete).map(|t| t.elapsed().as_millis());
+    let link_up = s.live.lock().ok().map_or_else(String::new, |l| {
+        l.link_up
+            .iter()
+            .map(|(b, t)| format!(r#"{{"board":"{b:?}","age_ms":{}}}"#, t.elapsed().as_millis()))
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let start_req_ms =
+        s.live.lock().ok().and_then(|l| l.start_requested).map(|t| t.elapsed().as_millis());
+    let limit = s.live.lock().ok().and_then(|l| l.limit_tripped.clone());
+    let limit_ms = limit.as_ref().map(|(t, _)| t.elapsed().as_millis());
+    let limit_word = limit.map(|(_, w)| w);
+    let (zeroed, words, signals, watching_ms) = match s.live.lock() {
         Ok(l) => (
             l.z_zeroed.iter().map(u8::to_string).collect::<Vec<_>>().join(","),
             l.words.iter().map(|w| json_str(w)).collect::<Vec<_>>().join(","),
+            l.signals
+                .iter()
+                .map(|(w, sig)| {
+                    format!(
+                        r#"{{"word":{},"count":{},"age_ms":{}}}"#,
+                        json_str(w),
+                        sig.count,
+                        sig.last.elapsed().as_millis()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(","),
+            l.signals_since.map(|t| t.elapsed().as_millis()),
         ),
-        Err(_) => (String::new(), String::new()),
+        Err(_) => (String::new(), String::new(), String::new(), None),
     };
     format!(
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -727,6 +888,13 @@ fn status_json_locked(s: &State) -> String {
         board.3.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         zeroed,
         words,
+        signals,
+        watching_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        reset_ok_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        link_up,
+        limit_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
+        limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
+        start_req_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
@@ -866,11 +1034,34 @@ input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(-
         <input type="number" id="spd" value="20" min="1" max="100"></div>
       <button onclick="setSpeed()">Set</button>
     </div>
-    <div class="note">`10&lt;percent&gt;f` to the gantry — the vendor's own
-      <code>速度调节</code> box. We have never sent it, so the board has been moving at
-      whatever it was last told, which is the likeliest reason jogs crawl.
-      ⚠ After 2026-09-12 nothing here is assumed inert: this is a speed for motion that
-      has no controller-side travel limit behind it. Start low.</div>
+    <div class="note"><code>10&lt;percent&gt;f</code> to the gantry — the vendor's own
+      <code>速度调节</code> box. ⚠ <strong>This is a percentage, not a speed.</strong> Tried
+      on the machine 2026-09-13: at 100 % the gantry was faster and still slow, because
+      100 % of a top speed of 50 is 50. The card below is the number that actually sets the
+      ceiling.
+      ⚠ Nothing here is assumed inert: this is a speed for motion that has no
+      controller-side travel limit behind it.</div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry top speed — the number the percentage is a percentage of</h2>
+    <div class="row">
+      <div class="f"><label for="hsx">X · <code>71&lt;v&gt;S</code></label>
+        <input type="number" id="hsx" value="50" min="1"></div>
+      <button onclick="setHigh('x')">Set X</button>
+      <div class="f"><label for="hsy">Y · <code>72&lt;v&gt;S</code></label>
+        <input type="number" id="hsy" value="50" min="1"></div>
+      <button onclick="setHigh('y')">Set Y</button>
+    </div>
+    <div class="note">This machine's configuration file holds <strong>50</strong> for X and Y
+      <code>高速度</code>, against a homing speed of <strong>900</strong> on the same axes.
+      <code>10&lt;pct&gt;f</code> is a percentage <em>of this</em> — which is why 100 % was
+      still slow. Raise it in steps and watch the machine, not the number.
+      <br>⚠ The unit is unknown and nothing clamps it: the vendor clamps the percentage at
+      120 sites and this value at none. ⚠ The band→meaning mapping is read from the config
+      file's line order and is <em>probable</em>, not confirmed. ⚠ Neither board enforces a
+      travel limit, so this raises the speed at which a wrong target is pursued into a
+      mechanical end stop.</div>
   </div>
 
   <div class="card">
@@ -916,9 +1107,49 @@ the ruler is what proves the scale.</div>
 
   <div class="card span">
     <h2>What the board is saying</h2>
+    <div class="read" id="startreq" style="margin-bottom:10px">Start requested (<code>KK</code>) — never</div>
+    <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
+    <div class="read" id="linkup" style="margin-bottom:10px">Link — no board has announced itself</div>
+    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete (<code>p</code>) — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
+    <div class="note">⚠ <strong><code>KK</code> is the board asking to <em>start placing</em></strong>
+      — the only inbound message that is a command rather than a report. In the vendor's
+      software it runs the whole <code>手动启动</code> sequence. This console shows it and
+      does nothing else: a datagram from a board must not be able to start this machine with
+      nobody in the loop. If that line ever lights up, something on the machine asked for a
+      production run.</div>
+    <div class="note"><strong>The board reports hardware limits.</strong>
+      <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
+      which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
+      answers all five by sending <code>106r</code> to both boards, and so does the STOP
+      button here.
+      <br>⚠ <strong>This does not mean a board enforces a limit.</strong> The board
+      <em>reports</em>; the host is what stops. Whether either board also stops itself is
+      unknown, so the chain runs board → network → host alive → host parses → host sends
+      <code>106r</code> over two separate links. Five links where a wired limit input would
+      be one.
+      <br>⚠ <strong>Reset complete has two words</strong>, <code>ok</code> and <code>p</code>;
+      both reach the same block in the vendor's receiver. <code>OK</code> in capitals is
+      something else entirely — the link handshake.</div>
+    <div class="note">⚠ <strong><code>ok</code> is not a completed reset — it is the gantry
+      announcing itself on the link</strong>, and <code>OK</code> is the head doing the same.
+      They arrive unprompted when a board connects. Until 2026-09-13 this console decoded
+      <code>ok</code> as reset-complete, which would have reported a successful reset at the
+      moment of connection. <strong><code>p</code></strong> is the word that means the reset
+      finished.
+      <br><code>ok</code> also carries the gantry parameter push in the vendor's software —
+      the parameters go out when the board that owns them announces itself, which is why they
+      arrive before any homing. This console does not send them automatically; that is the
+      <strong>ok-handshake push</strong> button.</div>
+    <div class="note"><strong>What to expect in the log.</strong>
+      The vendor's software will not accept another command until it arrives — it clears the
+      "a command is in flight" and "the head is resetting" flags that gate every button.
+      ⚠ Ours never waited for it: until 2026-09-13 it was one of the 24 undecoded words.
+      If you command a reset and this line stays "never heard", the board is not reporting
+      completion, and that is a fact about the board rather than about either program.
+      ⚠ <code>OK</code> in capitals is a <em>different</em> message and is not this one.</div>
     <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
       "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
       machine gives. Below them are the other words the boards send; 24 of the 36 have no
@@ -926,19 +1157,44 @@ the ruler is what proves the scale.</div>
   </div>
 
   <div class="card span">
+    <h2>Signal log — how a sensor gets mapped without moving anything</h2>
+    <div class="row">
+      <button onclick="clearSignals()">Clear and start watching</button>
+      <span class="note" id="watching" style="align-self:center">not watching yet</span>
+    </div>
+    <table id="sigs"><thead><tr><th>Word</th><th>Count</th><th>Last heard</th></tr></thead>
+    <tbody></tbody></table>
+    <div class="note"><strong>This sends nothing</strong>, so it works disarmed, and it is
+      the whole method: press Clear, block <em>one</em> sensor with your hand, and read
+      which counter moved. That word is that sensor.
+      <br>The machine has four board sensors — one before the entry, two after it, one on
+      the exit conveyor (owner, 2026-09-13) — and not one of them is among the twelve
+      decoded words. The same trick maps the vacuum switch: clear, cover the nozzle, read.
+      <br>⚠ The gantry streams position at ~48 Hz whether or not anything moves, so a
+      counter that climbs on its own is the board talking, not your hand. Compare against a
+      run where you touch nothing before believing a mapping.</div>
+  </div>
+
+  <div class="card span">
     <h2>Startup sequences — the vendor's own buttons</h2>
     <div class="row">
+      <button onclick="seq('handshake_push','THE ok-HANDSHAKE PUSH\n\nThe gantry parameter set the vendor sends whenever the board says ok — and this software has never sent it.\n\nIt includes 51S/52S, the INITIAL STOP POSITION, and the homing speeds. A gantry that homes and does not know where to stop is what its absence produces.\n\nThese are the same frames as the parameter upload. Nothing here is assumed inert, and 10666r and 10187k have no decoded meaning at all.\n\nAre you at the machine with a hand on the E-stop?')">ok-handshake push (gantry)</button>
       <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS (20 of 23)\n\nWARNING: on 2026-09-12 the FULL upload drove the nozzles down more than 15 mm and they were still descending. The three Z-reset frames are now withheld.\n\nThe remaining twenty are NOT proven harmless — only not implicated. Anything here can turn out to be a command rather than a parameter.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters (20/23)</button>
-      <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
+      <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nIt also DISCARDS THE PLACE IN THE JOB: the vendor clears its program row pointer here, so a reset is a restart from the top, not a pause.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
       <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
       <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
     </div>
     <div class="note">⚠ <strong>On 2026-09-12 the full parameter upload moved the machine
       — the nozzles descended more than 15 mm and kept going.</strong> It had been described
       here as not moving anything. The three Z-reset frames are withheld now and the other
-      twenty are offered only as not-implicated, not as safe. The boards keep their parameters across power cycles —
-      the vendor's startup sends nothing at all — so whatever is in them stays until a
-      person re-sends it. Read out of the vendor application's own IL, step for step
+      twenty are offered only as not-implicated, not as safe. ⚠ <strong>This note used to say the boards keep their
+      parameters across power cycles, because the vendor's startup sends nothing.</strong>
+      The startup really does send nothing — but the vendor pushes the whole gantry set
+      <em>when the board says</em> <code>ok</code>, which nobody had looked for
+      (<code>docs/udp-protocol.md</code> §10.37). The <strong>ok-handshake push</strong>
+      button beside this one is that sequence, and its absence is the leading explanation
+      for a gantry that homes and does not stop where it should. The <em>head</em> board
+      still must persist: no <code>p</code> frame is sent on that path. Read out of the vendor application's own IL, step for step
       (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
       <em>response</em> to them is inferred from where the vendor put the button, not
       proven. Reset is very likely what a freshly powered machine needs before X/Y will
@@ -1032,6 +1288,15 @@ function setSpeed(){
   api(`/api/speed?percent=${document.getElementById('spd').value}`);
 }
 
+function setHigh(axis){
+  const v = document.getElementById(axis === 'y' ? 'hsy' : 'hsx').value;
+  api(`/api/high-speed?axis=${axis}&value=${v}`);
+}
+
+function clearSignals(){
+  api('/api/signals/clear');
+}
+
 function raw(){
   const p = document.getElementById('rp').value.trim();
   if (!p) return;
@@ -1083,6 +1348,54 @@ function paint(s){
   }).join('');
   const w = s.words || [];
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
+
+  document.getElementById('resetok').textContent = s.reset_ok_ms === null
+    ? 'Reset complete (p) \u2014 never heard'
+    : 'Reset complete (p) \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+
+  const lu = s.link_up || [];
+  document.getElementById('linkup').textContent = lu.length
+    ? 'Link \u2014 ' + lu.map(b => b.board + ' ' + (b.age_ms / 1000).toFixed(1) + ' s ago').join(' \u00b7 ')
+    : 'Link \u2014 no board has announced itself';
+
+  const sr = document.getElementById('startreq');
+  sr.textContent = s.start_req_ms === null
+    ? 'Start requested (KK) \u2014 never'
+    : 'START REQUESTED by the board (KK) \u2014 '
+      + (s.start_req_ms / 1000).toFixed(1) + ' s ago \u2014 NOT acted on';
+  sr.style.color = s.start_req_ms === null ? '' : 'var(--bad, #f66)';
+
+  const lim = document.getElementById('limit');
+  lim.textContent = s.limit_ms === null
+    ? 'Limit \u2014 none reported'
+    : 'LIMIT ' + s.limit_word + ' \u2014 ' + (s.limit_ms / 1000).toFixed(1) + ' s ago';
+  lim.style.color = s.limit_ms === null ? '' : 'var(--bad, #f66)';
+
+  const sigs = s.signals || [];
+  const body = document.querySelector('#sigs tbody');
+  body.innerHTML = '';
+  sigs.slice().sort((a, b) => a.age_ms - b.age_ms).forEach(sig => {
+    const tr = document.createElement('tr');
+    [sig.word, sig.count, (sig.age_ms / 1000).toFixed(1) + ' s ago'].forEach(v => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+  if (!sigs.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.textContent = s.watching_ms === null
+      ? 'Press Clear to start watching.'
+      : 'Nothing heard since you cleared.';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+  document.getElementById('watching').textContent = s.watching_ms === null
+    ? 'not watching yet'
+    : 'watching for ' + (s.watching_ms / 1000).toFixed(0) + ' s';
 }
 
 async function boot(){

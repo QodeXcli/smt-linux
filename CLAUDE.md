@@ -222,9 +222,11 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     `PCB宽度超过轨道行程` check compares against and this project does not hold.
   - ~~`rGmQGKm0Z`, the placement cycle itself~~ **opened 2026-09-13** (§10.26): seven
     datagrams ending `101r` to **both** boards. And the reset-complete block is opened too
-    (§10.27): the message that reaches it is **`ok`**, lower case, now
-    `Inbound::ResetComplete` and shown on the console's own line. ⚠ `OK` in capitals is a
-    different message and is deliberately not folded into it. What remains unopened is what
+    (§10.27). ⚠ **But `ok` is not that message** — §10.38: `ok` is the *gantry's link-up*
+    (`主控通信成功`, sets `XLq7g44Fyy`) and `OK` is the head's; they arrive unprompted at
+    connect. `ok` merely falls *through* into the clearing block. **`p`** is what means a
+    reset finished. That was a live bug: the console's Reset-complete line accepted `ok` and
+    would have reported a successful reset at link-up. What remains unopened is what
     makes the board emit `z1`…`z12`.
   - ~~The pick half of the placement cycle has not been read.~~ **Read 2026-09-13** (§10.35):
     `00<n>k` → `Sleep(yKK7qJYNjd[n])` → Z, with the twelve pick frames going out as a
@@ -250,8 +252,8 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
     stop is exactly what its absence produces, and that is the owner's original report.**
     The console has it as the **ok-handshake push** sequence. ⚠ `:1000` only — the head board
     receives no `p` frame on that path and so must genuinely persist.
-  - ⚠ **Does the board report a completed reset at all?** As of §10.30c this was the only
-    surviving hypothesis for the machine's behaviour, and it has no rival: all three of the
+  - ⚠ **Does the board report a completed reset at all?** ⚠ Watch for **`p`**, not `ok` —
+    see §10.38. As of §10.30c this was the only surviving hypothesis for the machine's behaviour, and it has no rival: all three of the
     vendor's reset paths converge on the same release, and the single state that hangs is the
     board staying silent. It is a claim about the wire, testable by listening with nothing
     sent — clear the console's signal log, command a reset, watch the **Reset complete** line

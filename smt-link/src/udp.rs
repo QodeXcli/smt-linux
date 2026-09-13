@@ -2080,11 +2080,10 @@ pub enum Inbound {
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
-    /// `ok` — **lower case** — the board reporting that a reset has completed.
+    /// `p` — the board reporting that a **reset has completed**.
     ///
-    /// This closes the loop that `复位` opens. The vendor's dispatcher matches `"ok"` at
-    /// `IL_1084`, jumps to the reset-complete block, and falls through it to clear the
-    /// flags that gate every subsequent command:
+    /// It jumps straight to `IL_eba48`, the block that clears every flag gating the next
+    /// command:
     ///
     /// ```text
     /// clb7o45D8W = 0      "a command is in flight" cleared
@@ -2095,40 +2094,41 @@ pub enum Inbound {
     /// Fqv7z4HD5V = false
     /// ```
     ///
-    /// Until this word arrives the vendor's software refuses further commands with
+    /// Until it arrives the vendor refuses further commands with
     /// `设备正在执行命令，请停止后再执行此操作` and `贴头正在复位，请稍后！`.
     ///
-    /// ⚠ **`OK` in upper case is a different message entirely** — see
-    /// [`Inbound::LinkEstablished`]. Matching case-insensitively would merge two unrelated
-    /// signals.
+    /// # ⚠ `ok` was decoded as this variant for a day, and that was wrong
     ///
-    /// ⚠ **And `ok` is not the only message that reaches this block.** `p` jumps straight to
-    /// `IL_eba48`, the same flag-clearing code that `ok` falls through into. Two messages,
-    /// one meaning — a reader that waits only for `ok` can wait through a `p` that already
-    /// said the machine was done. Both decode to this variant; [`Inbound::reset_word`]
-    /// says which arrived.
+    /// `ok` reaches the same clearing block — it dispatches to `IL_eb48d`, immediately
+    /// before `IL_eba48`, and falls through. That is why §10.27 read it as reset-complete.
+    /// But its **own** body is 511 instructions that set `XLq7g44Fyy`, the *lower board's
+    /// liveness flag*, and push the whole `:1000` parameter set (§10.37, §10.38).
     ///
-    /// ⚠ And two host-side guards in the vendor can skip the clearing block entirely —
-    /// `OLtNK6Gbbf.Checked` and `tdEsqv6PlT != 0`. So even in their software, receiving
-    /// this word does not guarantee the flags were cleared. `OLtNK6Gbbf` is an
-    /// unidentified checkbox. See `docs/udp-protocol.md` §10.27.
-    ResetComplete {
-        /// Which word arrived — `"ok"` or `"p"`. They mean the same thing and are kept
-        /// apart because one of them was decoded a day later than the other, and the next
-        /// surprise of that kind should be visible in a log rather than folded away.
-        word: &'static str,
+    /// `ok` is the **gantry board announcing itself**. It arrives at link-up, unprompted,
+    /// before anything has been commanded. A reader watching for it as proof of a completed
+    /// reset would see it the moment the board connects and call a reset successful that
+    /// never ran. `p` is the one that means the reset finished.
+    ResetComplete,
+    /// `ok` or `OK` — a board announcing itself on the link.
+    ///
+    /// Two handshakes, one per board, differing **only by case** on a socket whose vendor
+    /// receiver never checks the sender:
+    ///
+    /// | word | flag set | board | strings |
+    /// |---|---|---|---|
+    /// | `ok` | `XLq7g44Fyy` | gantry, `下主板` / `xy` | `主控通信成功` |
+    /// | `OK` | `x2k7KxgQeQ` | head, `上主板` / `za` | `机头通信成功`, `机头失联`, `系统失联` |
+    ///
+    /// Those two flags are what nearly every vendor button guards on (`设备已断开`,
+    /// `请打开网络！`).
+    ///
+    /// ⚠ `ok` also carries the gantry parameter push
+    /// ([`vendor_handshake_parameter_push`]) — the parameters go out when the board that
+    /// owns them announces itself, which is why they arrive before any homing.
+    LinkEstablished {
+        /// Which board announced itself.
+        board: ControllerId,
     },
-    /// `OK` — **upper case** — the link handshake, not a reset completion.
-    ///
-    /// Its dispatch target `IL_eacb0` is where the vendor sets `x2k7KxgQeQ`, the upper
-    /// board's liveness flag, and where its connection strings live: `机头通信成功` ("head
-    /// communication established"), `机头失联` ("head lost"), `系统失联` ("system lost"),
-    /// `连接成功` ("connected").
-    ///
-    /// ⚠ So the two boards announce themselves on the same socket with a word that differs
-    /// from the reset-complete word **only by case**. `parse_inbound` is case-sensitive and
-    /// there is a test pinning both.
-    LinkEstablished,
     /// `x+` / `x-` / `y+` / `y-` — a **hardware limit** tripped, and which end of which axis.
     ///
     /// ⚠ The vendor's handler for these (and for `jt`) sets its in-flight flag and sends
@@ -2214,10 +2214,11 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
     // ⚠ Case-sensitive on purpose: `OK` is the link handshake and `ok` is reset-complete,
     // two unrelated signals differing only by case in the vendor's own receiver.
     match text {
-        "ok" => return Some(Inbound::ResetComplete { word: "ok" }),
-        // `p` jumps straight to the same flag-clearing block that `ok` falls through into.
-        "p" => return Some(Inbound::ResetComplete { word: "p" }),
-        "OK" => return Some(Inbound::LinkEstablished),
+        // ⚠ `ok` is the GANTRY's link-up, not a completed reset -- it arrives unprompted
+        // when the board connects. `p` is the one that means the reset finished.
+        "ok" => return Some(Inbound::LinkEstablished { board: ControllerId::Gantry }),
+        "OK" => return Some(Inbound::LinkEstablished { board: ControllerId::Head }),
+        "p" => return Some(Inbound::ResetComplete),
         // ⚠ Decoded so it can be SEEN, never acted on. See Inbound::StartRequested.
         "KK" => return Some(Inbound::StartRequested),
         "jt" => return Some(Inbound::FeederBounceProtection),
@@ -2573,13 +2574,20 @@ mod tests {
 
     #[test]
     fn lowercase_ok_is_reset_complete_and_uppercase_ok_is_not() {
-        assert_eq!(parse_inbound(b"ok"), Some(Inbound::ResetComplete { word: "ok" }));
-        // ⚠ `p` reaches the SAME flag-clearing block, by a direct jump rather than a
-        // fall-through. A reader waiting only for `ok` can wait through a `p` that
-        // already said the machine was done.
-        assert_eq!(parse_inbound(b"p"), Some(Inbound::ResetComplete { word: "p" }));
-        // ⚠ `OK` is the link handshake -- a different signal differing only by case.
-        assert_eq!(parse_inbound(b"OK"), Some(Inbound::LinkEstablished));
+        // ⚠ `ok` was decoded as ResetComplete for a day. It is the GANTRY's link-up and
+        // arrives unprompted at connect; watching for it as proof of a reset would call a
+        // reset successful that never ran.
+        assert_eq!(
+            parse_inbound(b"ok"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Gantry })
+        );
+        assert_eq!(
+            parse_inbound(b"OK"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Head })
+        );
+        // Two boards announcing themselves with words differing only by case.
+        assert_ne!(parse_inbound(b"ok"), parse_inbound(b"OK"));
+        assert_eq!(parse_inbound(b"p"), Some(Inbound::ResetComplete));
     }
 
     #[test]
@@ -2887,7 +2895,10 @@ mod tests {
         // ⚠ `OK` and `x+` were undecoded words until 2026-09-13 and this test asserted
         // that. They are decoded now -- the link handshake and a hardware limit trip -- so
         // the assertions move rather than the meaning being folded away.
-        assert_eq!(parse_inbound(b"OK"), Some(Inbound::LinkEstablished));
+        assert_eq!(
+            parse_inbound(b"OK"),
+            Some(Inbound::LinkEstablished { board: ControllerId::Head })
+        );
         assert_eq!(parse_inbound(b"x+"), Some(Inbound::LimitTripped { axis: 'x', positive: true }));
         // What remains genuinely undecoded is still carried verbatim: a message nobody
         // understands is still evidence that it arrived.

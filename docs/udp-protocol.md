@@ -2440,7 +2440,13 @@ What makes the board emit `z1`…`z12`, and the reset-complete block in `TanlDPq
 fall-through. Both need a fresh session on the IL.
 
 
-### 10.27 `ok` is reset-complete — the loop closes (2026-09-13)
+### 10.27 `ok` reaches the reset-complete block (2026-09-13)
+
+> ⚠ **The title of this section said "`ok` is reset-complete", and that is wrong** — §10.38
+> corrects it. `ok` is the **gantry board's link-up handshake**; it reaches the clearing block
+> by falling through, which is what this section found and got right. `p` is the message that
+> *means* a reset finished. Everything below about the block itself stands; the name on the
+> message does not.
 
 The reset-complete block in `TanlDPq44` has been open since §10.18 wrote down the sixteen
 datagrams: no jump targets it, so it is reached by fall-through from the end of a `catch`,
@@ -3733,3 +3739,75 @@ reason the gap was findable at all.
 
 §10.20 is left standing with a warning at its head rather than rewritten, because a disproof
 that was itself disproved is worth more intact than tidy.
+
+
+### 10.38 `ok` is the gantry's link-up, not a completed reset (2026-09-13)
+
+§10.37 found that the `ok` case body pushes the whole `:1000` parameter set. Its **first**
+string explains why, and corrects §10.27's name for the message:
+
+```text
+ok  ->  XLq7g44Fyy = 1     主控通信成功   the LOWER board (下主板 / xy) is alive
+OK  ->  x2k7KxgQeQ = 1     机头通信成功   the UPPER board (上主板 / za) is alive
+```
+
+Two link-up handshakes, one per board, and those two flags are what nearly every vendor
+button guards on (`设备已断开`, `请打开网络！`).
+
+That completes the logic of the parameter push: **the `:1000` parameters go out when the
+board that owns them announces itself** — before any homing, unprompted, at connect.
+
+#### ⚠ What this changes in the code, and it was a live bug
+
+`Inbound::ResetComplete` accepted `ok` and `p` alike, and the console's **Reset complete**
+line lit on either. Since `ok` arrives the moment the gantry connects, that line would have
+reported a **successful reset at link-up — a reset that never ran**, and the owner's one
+decisive test would have returned a false pass.
+
+```text
+ok  ->  Inbound::LinkEstablished { board: Gantry }
+OK  ->  Inbound::LinkEstablished { board: Head }
+p   ->  Inbound::ResetComplete
+```
+
+The console now shows a **Link** line (which boards have announced themselves, and when) and
+a **Reset complete (`p`)** line, separately.
+
+#### Why §10.27 read it that way, and what it got right
+
+`ok` dispatches to `IL_eb48d`, immediately before `IL_eba48`, and falls through into the
+clearing block. §10.27 traced that correctly — the finding was real. The error was inferring
+the message's *meaning* from the block it reaches. A link-up clearing the in-flight flags is
+perfectly sensible: a board that has just announced itself has nothing in flight.
+
+⚠ Third correction in this line of work, and they are three different failure modes:
+
+| section | what went wrong |
+|---|---|
+| §10.20 | an **incomplete search** reported as complete ("the board persists them") |
+| §10.28 | a **misread control flow** (`catch` read as an `if`) |
+| §10.27 | a **meaning inferred from a destination** (`ok` named for the block it lands in) |
+
+None is a variant of the others, which is the uncomfortable part: there is no single habit to
+fix.
+
+#### What to expect in the log, at the machine
+
+```text
+ok   expected immediately at link-up, before anything is commanded
+OK   the same, for the head board
+p    expected after 101w — if it does not come, the board never reports completion
+```
+
+- `ok` arrives, `p` does not → the root is in the board.
+- `ok` does not arrive at all → the gantry has not linked up, and everything else is
+  downstream of that.
+
+#### A note on the design decision, which this supports
+
+The head board's parameters (`p` frames) are sent **only** by `保存设置` in the vendor's
+software too — a human clicking a button. So "one operator click after a reset" is not a
+divergence from the vendor's design; it is already half of it. What the vendor automates is
+the `:1000` half, and that is the half this project declines to automate, for the reason in
+`docs/SAFETY-RESIDUALS.md`: the same reflex that would answer `ok` could answer `KK`, and
+their names do not tell them apart.

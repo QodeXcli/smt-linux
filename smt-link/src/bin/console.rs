@@ -79,10 +79,15 @@ struct Live {
     /// 2026-09-13 it was one of the 24 undecoded words. If a reset is commanded and this
     /// stays empty, the board is not reporting completion — which is a fact about the
     /// board, not about either piece of software.
-    reset_complete: Option<(Instant, &'static str)>,
-    /// When the board last said `OK` — the link handshake. ⚠ A different message from `ok`,
-    /// differing only by case.
-    link_established: Option<Instant>,
+    /// When a board last said **`p`** — reset complete.
+    ///
+    /// ⚠ Until 2026-09-13 this also accepted `ok`, which was decoded as reset-complete. `ok`
+    /// is the *gantry's link-up* and arrives unprompted when the board connects, so that
+    /// version would have reported a successful reset at the moment of connection — a reset
+    /// that never ran. See `docs/udp-protocol.md` §10.38.
+    reset_complete: Option<Instant>,
+    /// When each board last announced itself: `ok` for the gantry, `OK` for the head.
+    link_up: BTreeMap<ControllerId, Instant>,
     /// When a board last sent `KK` — **a request to start a placement cycle**.
     ///
     /// ⚠ Shown, never obeyed. In the vendor's software `KK` runs the whole `手动启动`
@@ -210,10 +215,10 @@ fn main() {
                             }
                         }
                         Inbound::ZPosition { pulses } => l.z_pulses = Some(pulses),
-                        Inbound::ResetComplete { word } => {
-                            l.reset_complete = Some((Instant::now(), word));
+                        Inbound::ResetComplete => l.reset_complete = Some(Instant::now()),
+                        Inbound::LinkEstablished { board } => {
+                            l.link_up.insert(board, Instant::now());
                         }
-                        Inbound::LinkEstablished => l.link_established = Some(Instant::now()),
                         Inbound::LimitTripped { axis, positive } => {
                             let w = format!("{axis}{}", if positive { '+' } else { '-' });
                             l.limit_tripped = Some((Instant::now(), w));
@@ -829,9 +834,15 @@ fn status_json_locked(s: &State) -> String {
         Err(_) => (None, None, 0, None),
     };
     let z_pulses = s.live.lock().ok().and_then(|l| l.z_pulses);
-    let reset_ok = s.live.lock().ok().and_then(|l| l.reset_complete);
-    let reset_ok_ms = reset_ok.map(|(t, _)| t.elapsed().as_millis());
-    let reset_ok_word = reset_ok.map(|(_, w)| w);
+    let reset_ok_ms =
+        s.live.lock().ok().and_then(|l| l.reset_complete).map(|t| t.elapsed().as_millis());
+    let link_up = s.live.lock().ok().map_or_else(String::new, |l| {
+        l.link_up
+            .iter()
+            .map(|(b, t)| format!(r#"{{"board":"{b:?}","age_ms":{}}}"#, t.elapsed().as_millis()))
+            .collect::<Vec<_>>()
+            .join(",")
+    });
     let start_req_ms =
         s.live.lock().ok().and_then(|l| l.start_requested).map(|t| t.elapsed().as_millis());
     let limit = s.live.lock().ok().and_then(|l| l.limit_tripped.clone());
@@ -861,7 +872,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"reset_ok_word":{},"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"link_up":[{}],"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -880,7 +891,7 @@ fn status_json_locked(s: &State) -> String {
         signals,
         watching_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         reset_ok_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
-        reset_ok_word.map_or_else(|| "null".to_owned(), json_str),
+        link_up,
         limit_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
         start_req_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
@@ -1098,7 +1109,8 @@ the ruler is what proves the scale.</div>
     <h2>What the board is saying</h2>
     <div class="read" id="startreq" style="margin-bottom:10px">Start requested (<code>KK</code>) — never</div>
     <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
-    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete — never heard</div>
+    <div class="read" id="linkup" style="margin-bottom:10px">Link — no board has announced itself</div>
+    <div class="read" id="resetok" style="margin-bottom:10px">Reset complete (<code>p</code>) — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
@@ -1121,7 +1133,17 @@ the ruler is what proves the scale.</div>
       <br>⚠ <strong>Reset complete has two words</strong>, <code>ok</code> and <code>p</code>;
       both reach the same block in the vendor's receiver. <code>OK</code> in capitals is
       something else entirely — the link handshake.</div>
-    <div class="note"><strong><code>ok</code> is the board saying a reset finished.</strong>
+    <div class="note">⚠ <strong><code>ok</code> is not a completed reset — it is the gantry
+      announcing itself on the link</strong>, and <code>OK</code> is the head doing the same.
+      They arrive unprompted when a board connects. Until 2026-09-13 this console decoded
+      <code>ok</code> as reset-complete, which would have reported a successful reset at the
+      moment of connection. <strong><code>p</code></strong> is the word that means the reset
+      finished.
+      <br><code>ok</code> also carries the gantry parameter push in the vendor's software —
+      the parameters go out when the board that owns them announces itself, which is why they
+      arrive before any homing. This console does not send them automatically; that is the
+      <strong>ok-handshake push</strong> button.</div>
+    <div class="note"><strong>What to expect in the log.</strong>
       The vendor's software will not accept another command until it arrives — it clears the
       "a command is in flight" and "the head is resetting" flags that gate every button.
       ⚠ Ours never waited for it: until 2026-09-13 it was one of the 24 undecoded words.
@@ -1328,9 +1350,13 @@ function paint(s){
   document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
 
   document.getElementById('resetok').textContent = s.reset_ok_ms === null
-    ? 'Reset complete \u2014 never heard'
-    : 'Reset complete \u2014 "' + s.reset_ok_word + '" '
-      + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+    ? 'Reset complete (p) \u2014 never heard'
+    : 'Reset complete (p) \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+
+  const lu = s.link_up || [];
+  document.getElementById('linkup').textContent = lu.length
+    ? 'Link \u2014 ' + lu.map(b => b.board + ' ' + (b.age_ms / 1000).toFixed(1) + ' s ago').join(' \u00b7 ')
+    : 'Link \u2014 no board has announced itself';
 
   const sr = document.getElementById('startreq');
   sr.textContent = s.start_req_ms === null

@@ -1219,10 +1219,10 @@ pub enum ValveBankId {
     /// It also explains why no button sends this bank: `开真空` controls the vacuum only,
     /// and the blow is an *option* that acts during placement and only when ticked.
     ///
-    /// ⚠ **The polarity of this bank is not established** — see [`encode_head_valve`]. The
-    /// vendor emits `k` *then* `q`, which under the `q` = on reading is off, wait, on, and
-    /// stays on. That is backwards for a puff. Use [`blow_pulse_sequence`], which reproduces
-    /// the vendor's pair without anybody having to decide.
+    /// The vendor emits `k` then `q` around the blow time: **open, puff, close**, ending
+    /// closed ([`ValveSignal::OPEN`]). ⚠ That shape was one of the five behaviours that
+    /// established the polarity, and it was unreadable under the inverted one.
+    /// [`blow_pulse_sequence`] reproduces the pair and does not depend on the reading.
     Blow,
 }
 
@@ -1282,14 +1282,17 @@ impl HeadValve {
 /// **distinct strings**, which is twelve valves × the two letters `q` and `k` — all of them
 /// bank [`ValveBankId::Vacuum`]. They never touch the blow bank.
 ///
-/// # ⚠ This takes a letter, not an on/off
+/// # This takes a letter, with semantic aliases
 ///
-/// It took `on: bool` until 2026-09-13, mapping `on` to `q` — and the evidence now points
-/// the other way, without settling it (`docs/udp-protocol.md` §10.33). [`ValveSignal`] is
-/// named after the wire spelling so that no caller can assert what nobody has measured.
+/// It took `on: bool` until 2026-09-13, mapping `on` to `q` — the **inverse** of what the
+/// evidence says. [`ValveSignal`] is named after the wire spelling so that the primitive
+/// cannot be wrong about the protocol, and [`ValveSignal::OPEN`] / [`ValveSignal::CLOSED`]
+/// carry the meaning now that §10.36 has removed the last counter-example.
 ///
-/// A caller that wants a blow should use [`blow_pulse_sequence`], which reproduces the
-/// vendor's own pair and does not need the question answered.
+/// ⚠ Established from the vendor's host code, **never observed on the machine**.
+///
+/// A caller that wants a blow should still use [`blow_pulse_sequence`], which reproduces the
+/// vendor's own pair and does not depend on the question at all.
 #[must_use]
 pub fn encode_head_valve(valve: HeadValve, signal: ValveSignal) -> Vec<u8> {
     format!("00{}{}", valve.wire_index(), signal.letter()).into_bytes()
@@ -1311,20 +1314,40 @@ pub fn encode_head_valve(valve: HeadValve, signal: ValveSignal) -> Vec<u8> {
 pub enum ValveSignal {
     /// The letter `k`.
     ///
-    /// ⚠ **Probably "open"**, on three behaviours that only make sense that way: the blow
-    /// pulse is `k` → wait → `q`, which is a clean puff; `复位` and `XY轴回零` both send `q`
-    /// to all twelve before homing, which is the state you want before a machine moves; and
-    /// the `开真空` toggle sends `k` on the branch whose caption then offers to *close* the
-    /// vacuum.
+    /// **Open** — and on the pump, *on*.
+    ///
+    /// Five behaviours in the vendor's cycle only make sense this way (`docs/udp-protocol.md`
+    /// §10.33 holds the tally), and §10.36 removed the one apparent counter-example by
+    /// finding it was a button caption rather than a description of a datagram.
+    ///
+    /// ⚠ The pneumatics are active-low; the camera LEDs are not. See [`ValveSignal::OPEN`].
     K,
     /// The letter `q`.
     ///
-    /// ⚠ **Probably "closed"** — see [`ValveSignal::K`]. The one thing pulling the other way
-    /// is that `真空泵打开` ("vacuum pump on") pairs with `10188q`, and the toggle branch that
-    /// appears to *open* the valves sends `10188k` beside them. Saving the reading needs
-    /// `10188` to be something other than the suction pump, which is a new unproven claim,
-    /// so it is not used to prop up the old one.
+    /// **Closed** — see [`ValveSignal::K`].
+    ///
+    /// ⚠ This variant read "probably closed, and one thing pulls the other way" until
+    /// §10.36. The thing pulling the other way was a misreading: `真空泵打开` never reaches
+    /// the wire — all thirteen sites are `set_Text` on a toggle button — and a caption on
+    /// those buttons names the *next* action, so it marks the pump as currently **off**
+    /// beside its off letter. Pump and valves agree; there was no conflict.
     Q,
+}
+
+impl ValveSignal {
+    /// Open the valve — the `k` letter.
+    ///
+    /// The pneumatics on this machine are active-low on the wire: `k` opens a valve and
+    /// turns the pump on, while the camera LEDs run the other way (`q` = on). Two
+    /// subsystems, two conventions, and the boundary is pneumatics against lighting
+    /// (`docs/udp-protocol.md` §10.36).
+    ///
+    /// ⚠ **Established from the vendor's host code and never observed on the machine.** Six
+    /// behaviours agree and nothing disagrees, which is as far as reading a binary can go.
+    /// The observation that would close it takes one minute: send `001k` and watch nozzle 1.
+    pub const OPEN: Self = ValveSignal::K;
+    /// Close the valve — the `q` letter. See [`ValveSignal::OPEN`].
+    pub const CLOSED: Self = ValveSignal::Q;
 }
 
 impl ValveSignal {
@@ -2395,6 +2418,19 @@ mod tests {
         let n1 = NozzleIndex::new(1).unwrap();
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Lift(n1), 100), b"00100A");
         assert_eq!(encode_head(HeadMode::Code00, HeadTarget::Rotation(n1), 100), b"00100a");
+    }
+
+    #[test]
+    fn the_semantic_aliases_match_the_pneumatic_polarity() {
+        // ⚠ The pneumatics are active-low: `k` opens a valve and switches the pump on. The
+        // camera LEDs are the other way round, which is why the alias lives on the valve
+        // signal and not on some general "on" concept. docs/udp-protocol.md S10.36.
+        assert_eq!(ValveSignal::OPEN, ValveSignal::K);
+        assert_eq!(ValveSignal::CLOSED, ValveSignal::Q);
+        let n1 = NozzleIndex::new(1).unwrap();
+        let vac = HeadValve::new(ValveBankId::Vacuum, n1);
+        assert_eq!(encode_head_valve(vac, ValveSignal::OPEN), b"001k");
+        assert_eq!(encode_head_valve(vac, ValveSignal::CLOSED), b"001q");
     }
 
     #[test]

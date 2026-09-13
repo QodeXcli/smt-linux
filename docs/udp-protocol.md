@@ -702,7 +702,7 @@ Paired directly against the operator labels, three independent times:
 
 | on | off | what |
 |---|---|---|
-| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump |
+| `真空泵打开` + `10188q` | `真空泵关闭` + `10188k` | vacuum pump — ⚠ the strings are **button captions**, not descriptions; see §10.36 |
 | `打开下相机LED` + `10190q` | `关闭下相机LED` + `10190k` | lower camera LED (`:1000`) |
 | `打开上相机LED` + `1025q` | `关闭上相机LED` + `1025k` | upper camera LED (`:2000`) |
 
@@ -1915,7 +1915,9 @@ and only the trailing letter tells them apart. An encoder that keyed on `00` wou
 valve number to a motor. There is a test asserting exactly this pair.
 
 The pump stays where it was: `10188q` / `10188k` on `:1000`, and the vendor's own strings
-`真空泵打开` / `真空泵关闭` now confirm what §10.11 listed from the vocabulary alone.
+`真空泵打开` / `真空泵关闭` sit beside it. ⚠ Those two are **button captions** bound for
+`set_Text`, not descriptions of the datagram, and reading them as descriptions inverted the
+pump's polarity in this document for a day — see §10.36.
 
 #### The conveyor
 
@@ -3347,16 +3349,21 @@ while still drawing suction on the same nozzle. (Different filter from the 54-pa
 108-frame figures above — those are not arithmetic on one another, and writing them as if
 they were would invent a precision nobody measured.)
 
-#### ⚠ And one thing fights it, from inside the same handler
+#### ⚠ The one thing that fought it was my own misreading — see §10.36
 
-`真空泵打开` ("vacuum pump on") pairs with `10188q` (§10.11, twenty sites, no exception). But
-the branch above that appears to *open* the valves sends `10188k` — the pump's **off** letter
-— right beside them.
+This section originally ended here with a conflict: `真空泵打开` ("vacuum pump on") pairs with
+`10188q` at twenty sites, while the branch that appears to *open* the valves sends `10188k`
+beside them. It floated an exhaust-valve theory to reconcile them and correctly refused to
+lean on it.
 
-That can be reconciled: `10188` might be an exhaust or vent rather than the suction pump, so
-that opening the nozzles and closing the vent happen together. ⚠ **But that is a new unproven
-claim introduced to save a reading**, which is exactly the move that produced two wrong
-mechanisms in this document already (§10.28, §10.30b). It is recorded and not leaned on.
+**There was never a conflict.** `真空泵打开` is not a datagram description — it goes to
+`set_Text` on a toggle button and never reaches the wire (§10.36). Read as a caption it says
+the *next* action, so it marks the pump as currently **off**, and `10188q` is the pump's off
+letter. Pump and valves agree.
+
+The exhaust-valve theory was unnecessary, and the instinct not to lean on it was right for
+the wrong reason: it was not a risky rescue of a good reading, it was a rescue of a conflict
+that did not exist.
 
 #### Where that leaves it
 
@@ -3480,8 +3487,9 @@ The pick opens with **`00<n>k`** — the fifth of the five behaviours §10.33 no
 the one that could most cleanly have killed the reading. A pick that began with `00<n>q`
 would have ended it.
 
-Five independent behaviours against one string pairing (`真空泵打开` ↔ `10188q`, twenty
-sites). That is as far as the IL can take it.
+Five independent behaviours, and — after §10.36 — **nothing at all on the other side**. That
+is as far as the IL can take it, and it is further than expected: the lone counter-example
+turned out to be a misread caption.
 
 ⚠ **The API is not changing on the strength of it.** `encode_head_valve` keeps
 [`ValveSignal::K`] / [`ValveSignal::Q`], named after the letter — not as a hedge, but because
@@ -3547,3 +3555,90 @@ Two readings of why the arrays exist at all, and the IL cannot separate them: a 
 was meant to be per-nozzle tunable and never was, or a deliberate `Sleep(0)` yield letting
 the UI thread breathe between a UDP send and the next move. The naming and the paired
 per-nozzle arrays fit the first.
+
+
+### 10.36 `真空泵打开` is a button caption, and that was the whole conflict (2026-09-13)
+
+§10.33 weighed five behaviours saying `k` opens a valve against one string pairing saying the
+opposite, and floated an exhaust-valve theory to reconcile them. The theory was unnecessary
+and the conflict was mine.
+
+#### The strings never reach the wire
+
+All thirteen sites go to `set_Text` on one control:
+
+```text
+Lhuhxvf43k.Text = "真空泵打开"   /   "真空泵关闭"
+```
+
+They are the caption of a **toggle button**. This document read them as descriptions of the
+datagram beside them, which is where the inversion came from.
+
+#### And a caption on these buttons names the *next* action, not the current state
+
+Proved, not assumed — the `开真空` button carries a state flag alongside its caption:
+
+```text
+b2s8yt6mE0: 0 -> 1     caption <- "关闭真空"  ("close the vacuum")     sends k
+b2s8yt6mE0: 1 -> 0     caption <- "打开真空"  ("open the vacuum")      sends q
+```
+
+The flag says what the state became; the caption says the opposite. So the caption offers the
+next action. Applying that to the pump:
+
+| caption set | meaning | sent |
+|---|---|---|
+| `真空泵打开` — "open the pump" | the pump is now **off** | `10188q` |
+| `真空泵关闭` — "close the pump" | the pump is now **on** | `10188k` |
+
+#### So the polarity is uniform where it matters
+
+```text
+10188   vacuum pump        k = on,    q = off
+00<n>   the 24 valves      k = open,  q = closed
+```
+
+The `开真空` button sending `10188k` **and** `001k`…`0012k` together is not an anomaly needing
+an exhaust valve to explain — it is the pump and the valves being switched on together, which
+is what that button is for.
+
+#### The LEDs really are the other way, and that pairing is sound
+
+```text
+10190 / 1025   camera LEDs   q = on, k = off
+```
+
+⚠ Here `打开下相机LED` / `关闭下相机LED` sit **directly beside the datagram** as descriptions
+of the action, not as `set_Text` on a control. That pairing is evidence and stands.
+
+#### Two conventions, with the boundary in a different place than recorded
+
+Not "the valve family versus everything else" — that was this document's reading. It is:
+
+| | |
+|---|---|
+| **pneumatics** — pump and valves | `k` = active |
+| **lighting** — the camera LEDs | `q` = on |
+
+Two physical subsystems, most likely two pieces of hardware on the board. That boundary makes
+more sense than the one it replaces, which cut through the middle of the pneumatics.
+
+#### ⚠ The lesson, which is not the same as the last three
+
+§10.28, §10.30b and §10.35 were over-readings: a claim built on shape alone. This one is
+different and worth separating. It was a **category error** — a string in a binary is not
+self-describing, and `ldstr "真空泵打开"` tells you nothing about what happens next until you
+follow where it goes. Thirteen sites, all to `set_Text`, and the check was one grep.
+
+It is also the reason five behaviours were held at arm's length for a day: the conflict they
+were being weighed against was never real.
+
+#### What this does and does not settle
+
+`ValveSignal::K` / `ValveSignal::Q` keep their letter names — naming a wire field after the
+wire is right regardless — and semantic aliases are added now that the IL is unambiguous.
+
+⚠ **Still never observed on the machine.** Everything above is the vendor's host code. The
+one observation stands and now has a prediction attached: send `001k`, and nozzle 1 should
+pull. If it does not, six behaviours and a caption convention are all wrong together, which
+would be worth knowing immediately.

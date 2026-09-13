@@ -2080,7 +2080,22 @@ pub enum Inbound {
     /// `z1` … `z12` — nozzle *n*'s Z axis has reached zero. The completion signal for
     /// homing, one per nozzle.
     ZeroReached(NozzleIndex),
-    /// `p` — the board reporting that a **reset has completed**.
+    /// `p` — the message that clears the reset flags.
+    ///
+    /// ⚠ **The name is an inference and the variant is named more confidently than the
+    /// evidence supports.** What is *read* is that `p` jumps straight to `IL_eba48` and is
+    /// the only token that clears `clb7o45D8W` on a normal path (§10.30c). What is **not**
+    /// read is anywhere in the IL showing that `101w` — the reset's last datagram — is
+    /// answered by `p` specifically.
+    ///
+    /// A live alternative: `102w` (the Z-zero button) is answered by `z1`…`z12`
+    /// ([`Inbound::ZeroReached`]), and `101w` is *inferred* to home the head's twelve Z
+    /// axes. If it does, it may well answer with the same twelve, and `p` may be something
+    /// else entirely.
+    ///
+    /// So at the machine, watch **all three** — `p`, `z1`…`z12`, and `ok` — rather than
+    /// treating one as the answer. One run then both separates the hypotheses and says which
+    /// token actually replies to `101w`. See `docs/udp-protocol.md` §10.39.
     ///
     /// It jumps straight to `IL_eba48`, the block that clears every flag gating the next
     /// command:

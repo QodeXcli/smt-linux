@@ -3811,3 +3811,44 @@ divergence from the vendor's design; it is already half of it. What the vendor a
 the `:1000` half, and that is the half this project declines to automate, for the reason in
 `docs/SAFETY-RESIDUALS.md`: the same reflex that would answer `ok` could answer `KK`, and
 their names do not tell them apart.
+
+
+### 10.39 ⚠ Which token answers `101w` is not established (2026-09-13)
+
+§10.30c and §10.38 both name `p` as the reset-complete message, and the console watches for
+it. That naming is **an inference, and it is stated more confidently in those sections than
+the evidence supports**.
+
+What is read from the IL:
+
+- `p` jumps straight to `IL_eba48` and is the only token that clears `clb7o45D8W` on a normal
+  path (§10.30c).
+- `102w` — the `Z轴回零` button — is answered by `z1`…`z12`, one per nozzle (§10.19).
+
+What is **not** read anywhere: `101w`, the reset sequence's last datagram, being answered by
+`p` specifically.
+
+#### The live alternative
+
+`101w` is itself *inferred* to home the head's twelve Z axes — from its position as the reset
+button's last act, and from the XY-home button afterwards requiring the head at origin
+(§10.18). If that inference is right, then `101w` may be answered by the same twelve `z`
+tokens that `102w` produces, and `p` may be something else entirely.
+
+Two inferences stacked: `101w` homes the head (inferred) → therefore its completion is
+reported by the token that clears the reset flags (inferred). ⚠ That is the shape this
+document has had to withdraw four times.
+
+#### What to do about it, which costs nothing
+
+The console already shows all three separately — the twelve `z` chips, the `p` line, and
+Link (`ok` / `OK`) — and the signal log counts every word since a Clear. **One run settles it
+without a second experiment**: whatever arrives after `101w` is the answer.
+
+The label was changed from "Reset complete (`p`)" to just `p`. The variant is still
+`Inbound::ResetComplete`, because renaming a public type on a maybe is worse than a doc
+comment saying plainly that the name outruns the evidence — which is what its documentation
+now says.
+
+⚠ And the hypothesis test is **unaffected**: "the board reports nothing after a reset" fails
+if *any* of the three arrives, and none of them arriving is the finding either way.

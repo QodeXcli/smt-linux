@@ -29,6 +29,7 @@ camera.
 | `20<x>x<y>y` | coordinated XY move | **captured** |
 | `101n` / `102n` | stop the X / Y jog | IL |
 | `106r` | **soft stop — sent to BOTH boards.** ⚠ inferred from the limit handler | IL |
+| `1042r` | ⚠ **unidentified** — sent only from the `KK` start path | IL |
 | `101g` | XY home | IL |
 | `10<1…100>f` | **speed percentage** — of line 4's top speed, not a speed | IL |
 | `71<v>S` / `72<v>S` | X / Y `高速度` top speed | IL |
@@ -95,7 +96,7 @@ indistinguishable to it. `MachineLink::recv_from` reports which board a datagram
 | `d` / `D` | set in-flight / `"f2"` display fields | IL |
 | `Cb` `Cc` | write the PCB-present and board-stage pair | IL |
 | `Ca` `bk` `A` `Z` `f` | ⚠ **no effect** — `Ca`/`bk` set a field nothing reads, `A`/`Z`/`f` return immediately | IL |
-| `KK` | ⚠ **not in the dispatch table** — where it came from is unestablished | — |
+| `KK` | ⚠ **a START COMMAND** — the board asking the host to begin a placement cycle. Shown, never obeyed | IL |
 
 ---
 

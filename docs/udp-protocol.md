@@ -3338,3 +3338,70 @@ Arm the console, send `001k`, and watch nozzle 1 — a finger near it is enough.
 `10188q` first and repeat. Nothing here moves an axis.
 
 That single observation settles the polarity, and with it the identity of `10188`.
+
+
+### 10.34 `KK` is a start command, not a status word (2026-09-13)
+
+§10.31 left `KK` as the one token from the original 36-word list that was not in the dispatch
+table, and recorded that where it came from was unestablished. It was never in the table
+because it is not checked the same way: `brfalse <skip>` rather than `brtrue <target>`, with
+its body **inline at `IL_04f6`** — immediately after the telemetry parse and before the main
+dispatch chain.
+
+Its body is 419 instructions, the largest inbound case in the program.
+
+```text
+Q2o7STT3sD = …                      PCB present
+if (checkbox) …
+"10182q"  ->  :1000   sleep         clamp cylinder
+"1032r"   ->  :1000   sleep         blow disable
+"1042r"   ->  :1000   sleep         ⚠ NEW — seen on no other outbound path
+"10182k"  ->  :1000   sleep         clamp
+clb7o45D8W = …
+
+未收到启动命令，当前操作无效          refused unless already primed
+tdEsqv6PlT = …                      the telemetry display gate
+
+load "mark.shm"                     打开Mark点模板失败，请先导出Mark点模板!
+load "xz.tup"                       打开飞行标定数据失败，请检查!
+
+button -> "暂停贴片"  ("pause placement"), made visible
+"10186k"  ->  :1000   sleep
+"10187q"  ->  :1000   sleep
+"10185q"  ->  :1000
+```
+
+That is `rGmQGKm0Z` — the `手动启动` button of §10.26 — frame for frame: the same three
+unnamed outputs, the same two file loads, the same caption change.
+
+#### ⚠ What it means, and it is the most consequential thing in this protocol
+
+**`KK` is the inbound equivalent of the start button.** A board can ask the host to begin a
+placement cycle — from a physical start button on the machine, or a transfer-table signal.
+
+Three consequences:
+
+1. **Inbound is not only reporting.** Everything else decoded so far tells the host what
+   happened. This one tells it what to *do*. A receiver written on the assumption that
+   inbound is passive is wrong about one message in thirty-six, and it is this one.
+2. **`1042r` is new** — it appears on no other outbound path found so far, and is
+   unidentified.
+3. **The count is 36, not 35.** `KK` is the thirty-sixth, hiding behind a different check
+   pattern.
+
+⚠ **Nothing in this project acts on it, and the invariant is now a test rather than a
+property of the current layout** (`docs/SAFETY-RESIDUALS.md`, 2026-09-13). `Inbound::
+StartRequested` exists so the message is *visible*: the console shows **START REQUESTED by
+the board (KK) — NOT acted on** in the alarm colour. A board that can ask the host to start is
+harmless only as long as nothing answers.
+
+⚠ And this is the fifth vendor path where something other than an operator's decision reaches
+an actuator, after §10.11's purge-at-startup and the three handlers of §10.25 and §10.26 that
+call `rM4IMQyT54` themselves. Four accidents would be bad luck; five is how that software is
+built.
+
+#### Safe to watch for
+
+Seeing `KK` during the passive listening test is **safe with this console**, which sends
+nothing in response. It would not be safe with the vendor's software running and primed — and
+that software is not installed here, which for once is the reassuring half of that fact.

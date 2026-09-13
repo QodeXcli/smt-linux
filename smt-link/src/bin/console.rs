@@ -83,6 +83,12 @@ struct Live {
     /// When the board last said `OK` — the link handshake. ⚠ A different message from `ok`,
     /// differing only by case.
     link_established: Option<Instant>,
+    /// When a board last sent `KK` — **a request to start a placement cycle**.
+    ///
+    /// ⚠ Shown, never obeyed. In the vendor's software `KK` runs the whole `手动启动`
+    /// sequence. Here it lands on the page and stops, because a datagram from a board must
+    /// not be able to start this machine with nobody in the loop.
+    start_requested: Option<Instant>,
     /// The last hardware limit the board reported, and when.
     ///
     /// ⚠ The board **reports**; the host is what stops. Whether either board also stops
@@ -215,6 +221,10 @@ fn main() {
                         Inbound::FeederBounceProtection => {
                             l.limit_tripped = Some((Instant::now(), "jt (feeder)".to_owned()));
                         }
+                        // ⚠ Recorded and displayed. NEVER acted on: in the vendor's software
+                        // this is what starts a placement cycle, and a board must not be
+                        // able to start this machine by asking.
+                        Inbound::StartRequested => l.start_requested = Some(Instant::now()),
                         Inbound::ZeroReached(n) => {
                             if !l.z_zeroed.contains(&n.get()) {
                                 l.z_zeroed.push(n.get());
@@ -813,6 +823,8 @@ fn status_json_locked(s: &State) -> String {
     let reset_ok = s.live.lock().ok().and_then(|l| l.reset_complete);
     let reset_ok_ms = reset_ok.map(|(t, _)| t.elapsed().as_millis());
     let reset_ok_word = reset_ok.map(|(_, w)| w);
+    let start_req_ms =
+        s.live.lock().ok().and_then(|l| l.start_requested).map(|t| t.elapsed().as_millis());
     let limit = s.live.lock().ok().and_then(|l| l.limit_tripped.clone());
     let limit_ms = limit.as_ref().map(|(t, _)| t.elapsed().as_millis());
     let limit_word = limit.map(|(_, w)| w);
@@ -840,7 +852,7 @@ fn status_json_locked(s: &State) -> String {
         // Both boards are reported: an operator looking at this console needs to know
         // which gantry AND which head it is pointed at, because they are two machines
         // as far as the wire is concerned.
-        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"reset_ok_word":{},"limit_ms":{},"limit_word":{},"z_pulses":{},"last":{}}}"#,
+        r#"{{"armed":{},"armed_by":{},"ip":"{}","head_ip":"{}","x":{:.2},"y":{:.2},"board_x":{},"board_y":{},"telemetry_frames":{},"telemetry_age_ms":{},"z_zeroed":[{}],"words":[{}],"signals":[{}],"watching_ms":{},"reset_ok_ms":{},"reset_ok_word":{},"limit_ms":{},"limit_word":{},"start_req_ms":{},"z_pulses":{},"last":{}}}"#,
         s.armed,
         json_str(s.armed_by),
         s.ip,
@@ -862,6 +874,7 @@ fn status_json_locked(s: &State) -> String {
         reset_ok_word.map_or_else(|| "null".to_owned(), json_str),
         limit_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         limit_word.as_deref().map_or_else(|| "null".to_owned(), json_str),
+        start_req_ms.map_or_else(|| "null".to_owned(), |ms| ms.to_string()),
         z_pulses.map_or_else(|| "null".to_owned(), |v| v.to_string()),
         json_str(&s.last)
     )
@@ -1074,11 +1087,18 @@ the ruler is what proves the scale.</div>
 
   <div class="card span">
     <h2>What the board is saying</h2>
+    <div class="read" id="startreq" style="margin-bottom:10px">Start requested (<code>KK</code>) — never</div>
     <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
     <div class="read" id="resetok" style="margin-bottom:10px">Reset complete — never heard</div>
     <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
     <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
     <div class="log" id="words">—</div>
+    <div class="note">⚠ <strong><code>KK</code> is the board asking to <em>start placing</em></strong>
+      — the only inbound message that is a command rather than a report. In the vendor's
+      software it runs the whole <code>手动启动</code> sequence. This console shows it and
+      does nothing else: a datagram from a board must not be able to start this machine with
+      nobody in the loop. If that line ever lights up, something on the machine asked for a
+      production run.</div>
     <div class="note"><strong>The board reports hardware limits.</strong>
       <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
       which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
@@ -1296,6 +1316,13 @@ function paint(s){
     ? 'Reset complete \u2014 never heard'
     : 'Reset complete \u2014 "' + s.reset_ok_word + '" '
       + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+
+  const sr = document.getElementById('startreq');
+  sr.textContent = s.start_req_ms === null
+    ? 'Start requested (KK) \u2014 never'
+    : 'START REQUESTED by the board (KK) \u2014 '
+      + (s.start_req_ms / 1000).toFixed(1) + ' s ago \u2014 NOT acted on';
+  sr.style.color = s.start_req_ms === null ? '' : 'var(--bad, #f66)';
 
   const lim = document.getElementById('limit');
   lim.textContent = s.limit_ms === null

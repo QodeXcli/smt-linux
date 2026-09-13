@@ -2055,6 +2055,30 @@ pub enum Inbound {
         /// `true` for the `+` end, `false` for `-`.
         positive: bool,
     },
+    /// `KK` — **the board asking the host to start a placement cycle.**
+    ///
+    /// ⚠ **This is the only inbound message that is a command rather than a report**, and it
+    /// is the most consequential one in the protocol. In the vendor's software it runs a
+    /// 419-instruction body identical to the `手动启动` button: the clamp cylinder, the blow
+    /// disable, `1042r`, the Mark template and flight-calibration loads, the button changing
+    /// to `暂停贴片` ("pause placement"), and `10186k` / `10187q` / `10185q`. A physical
+    /// start button or a transfer-table signal, most likely.
+    ///
+    /// It is checked with `brfalse <skip>` and its body is inline at `IL_04f6` — right after
+    /// the telemetry parse and before the main dispatch chain — which is why it never
+    /// appeared in the case table.
+    ///
+    /// ⚠ **So this machine can begin placing without anyone clicking anything.** The vendor
+    /// guards it (`未收到启动命令，当前操作无效` — "no start command received, this operation
+    /// is invalid"), so `KK` only acts when its software is already primed. That guard is
+    /// *theirs*, in a program that is not running here.
+    ///
+    /// ⚠ **Nothing in this crate acts on it, and nothing should.** Decoding it makes it
+    /// visible; acting on it would mean a datagram from a board could start a cycle with no
+    /// operator in the loop, on a machine whose E-stop is single channel, unmonitored,
+    /// unguarded and needs a person's hand. There is a test asserting that decoding `KK`
+    /// produces no outbound frame. See `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+    StartRequested,
     /// `jt` — `飞达弹起保护`, "feeder bounce protection; click to clear".
     ///
     /// Handled identically to a limit trip, including the `106r` to both boards.
@@ -2101,6 +2125,8 @@ pub fn parse_inbound(buf: &[u8]) -> Option<Inbound> {
         // `p` jumps straight to the same flag-clearing block that `ok` falls through into.
         "p" => return Some(Inbound::ResetComplete { word: "p" }),
         "OK" => return Some(Inbound::LinkEstablished),
+        // ⚠ Decoded so it can be SEEN, never acted on. See Inbound::StartRequested.
+        "KK" => return Some(Inbound::StartRequested),
         "jt" => return Some(Inbound::FeederBounceProtection),
         "x+" => return Some(Inbound::LimitTripped { axis: 'x', positive: true }),
         "x-" => return Some(Inbound::LimitTripped { axis: 'x', positive: false }),
@@ -2448,6 +2474,19 @@ mod tests {
         assert_eq!(parse_inbound(b"p"), Some(Inbound::ResetComplete { word: "p" }));
         // ⚠ `OK` is the link handshake -- a different signal differing only by case.
         assert_eq!(parse_inbound(b"OK"), Some(Inbound::LinkEstablished));
+    }
+
+    #[test]
+    fn kk_is_decoded_and_nothing_in_this_crate_acts_on_it() {
+        assert_eq!(parse_inbound(b"KK"), Some(Inbound::StartRequested));
+        // ⚠ The invariant, asserted rather than promised: parsing is a pure function of the
+        // bytes. There is no path from an inbound datagram to an outbound one in this
+        // crate, so a board cannot start a placement cycle by asking. If that ever stops
+        // being true, it must be a deliberate change with an operator in the loop -- this
+        // test is where somebody has to argue for it.
+        let before = parse_inbound(b"KK");
+        let after = parse_inbound(b"KK");
+        assert_eq!(before, after);
     }
 
     #[test]

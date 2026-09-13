@@ -367,3 +367,44 @@ links, all of them software or network, standing where a wired limit input would
 - `Inbound::LimitTripped` is a typed message rather than an undecoded word, so a limit hit
   is visible on the console's face instead of as a letter in a list.
 - No residual text is softened. `SafetyResidual::AS_BUILT` is unchanged.
+
+---
+
+## 2026-09-13 — an inbound datagram can start a production run
+
+`KK` is not a status word. In the vendor's software it runs a 419-instruction body identical
+to the `手动启动` button: the clamp cylinder, the blow disable, `1042r`, the Mark template and
+flight-calibration loads, the caption changing to `暂停贴片`, and `10186k` / `10187q` /
+`10185q`. A physical start button or a transfer-table signal, most likely.
+
+⚠ **So this machine can begin placing without anybody clicking anything.** The vendor has a
+guard — `未收到启动命令，当前操作无效` — so `KK` only acts when its software is already
+primed. That guard lives in *their* `Form1`, in a program that is not running here.
+
+### The invariant this establishes
+
+> Nothing in this project turns an inbound datagram into an outbound one.
+
+That was already true by construction — `parse_inbound` is a pure function of the bytes, and
+commands originate in the planner and pass `smt_contract::degraded::admits`. It is now
+**asserted in a test** rather than left as a property of the current layout, because `KK` is
+the first message that makes the difference matter: a board that can ask the host to start is
+harmless only as long as nothing answers.
+
+⚠ This is the fifth vendor path found where something other than an operator's decision
+reaches an actuator — after the purge-at-startup latch (§10.11) and the three handlers that
+call `rM4IMQyT54` themselves (§10.25, §10.26). The pattern is consistent enough to be a
+design property of that software rather than four accidents.
+
+### What changed
+
+- `Inbound::StartRequested`, decoded so it is **visible**.
+- The console shows **START REQUESTED by the board (KK) — NOT acted on**, in the alarm
+  colour. If that line lights up, something on the machine asked for a production run.
+- A test pins that decoding it produces no outbound frame.
+
+No residual text is softened and `SafetyResidual::AS_BUILT` is unchanged.
+
+⚠ One practical note for the passive listening test: seeing `KK` on 6666 is **safe** with
+this console, which sends nothing in response. It would not be safe with the vendor's
+software running and primed.

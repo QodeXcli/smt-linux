@@ -56,9 +56,9 @@ Twelve Z lifts, twelve rotations, twenty-four valves, the purge, the upper camer
 | `00<steps><A…N>` | nozzle *n*'s **lift**. Letters skip K and L | IL |
 | `00<steps><a…n>` | nozzle *n*'s **rotation**. Direction is the sign | IL |
 | `00<1…12>q` / `…k` | **vacuum**, nozzle 1…12 — bank A | IL |
-| `00<13…24>q` / `…k` | second per-nozzle output, nozzle 1…12 — bank B ⚠ purpose unknown | IL |
+| `00<13…24>q` / `…k` | **blow-off**, nozzle 1…12. ⚠ polarity unresolved — see below | IL |
 | `1022r` / `1032r` | purge enable / disable | IL |
-| `10<t>Q` | purge time. ⚠ unit not established | IL |
+| `10<t>Q` | blow time → the board. ⚠ unit not established; **and the same figure is used host-side** as the gap inside each blow pulse | IL |
 | `1025q` / `1025k` | upper camera LED | IL |
 | `102w` | `Z轴回零` — twelve Z axes to zero | IL |
 | `101w` | home the head | inferred |
@@ -104,6 +104,26 @@ point") ticked, a seventeenth frame — `101r` to the gantry — follows the boa
 runs a vision search for the taught origin. Whether this machine needs it is unresolved.
 
 ---
+
+## ⚠ The blow, and the one thing about it that is not known
+
+`1022r` / `10<t>Q` / `1032r` **enable** the blow and set its time. The air moves on the
+per-nozzle `00<n+12>` family, once per placement, and only when the vendor's `吹气` checkbox
+is ticked. Nothing in this project knew those were connected until 2026-09-13.
+
+```text
+00<n+12>k
+sleep(blow time)        <- the SAME value that 10<t>Q sent to the board
+00<n+12>q
+```
+
+⚠ One number, two roles — pulse length on the controller, wait on the host. Honour only one
+and you drift out of step with the board by the difference.
+
+⚠ **The polarity is unresolved.** `k` comes first and `q` last, which under `q` = on reads as
+off, wait, on, and left on — backwards for a puff. Either this family is inverted relative to
+the pump, or `k` fires and `q` returns to rest. The IL cannot tell. So this project emits the
+vendor's pair verbatim and does not offer an on/off for a blow valve.
 
 ## Standing safety notes on everything above
 

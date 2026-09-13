@@ -189,9 +189,14 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 
   - ~~Which valve is which.~~ **Closed 2026-09-13** (§10.29): two banks of twelve, both in
     nozzle order with no offset. `001`…`0012` is the vacuum (bank A, what `开真空` drives);
-    `0013`…`0024` is a second per-nozzle output used **only** by the automatic cycle, with
-    exactly balanced on/off counts. ⚠ A release puff fits bank B and is **not** established —
-    its address and usage are read, what it actuates is not. `HeadValve { bank, nozzle }`
+    `0013`…`0024` is the **blow-off**, nozzle 1…12 — proved the same day (§10.30) from all 108
+    frames: every pair sits behind the vendor's `吹气` checkbox and takes its gap from the
+    blow-time box. ⚠ Its **polarity** is still open: the order is `k` then `q`, backwards for
+    a puff under `q` = on, so this project emits the vendor's pair verbatim and offers no
+    on/off for a blow valve.
+  - ⚠ **The blow time is one number in two places.** `10<t>Q` sends it to the board *and* the
+    same figure is the host-side gap inside each pulse. Honour only one and the host drifts
+    out of step with the controller by the difference. `HeadValve { bank, nozzle }`
     replaced the bare index, so every valve command names its nozzle and can be checked
     against a per-nozzle interlock.
   - ⚠ **`gdsj.txt` holds one number and two quantities claim it.** The rail-width handlers

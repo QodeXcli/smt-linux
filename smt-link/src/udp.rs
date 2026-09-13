@@ -18,8 +18,12 @@
 //!
 //! | board | address | owns |
 //! |---|---|---|
-//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y (and, per the owner, probably the conveyor rails) |
-//! | [`ControllerId::Head`] | `192.168.2.116:2000` | Z, R, vacuum / purge valves, the feeders |
+//! | [`ControllerId::Gantry`] | `192.168.1.116:1000` | X, Y, **the feeders**, the conveyor, its clamp, the rail-width motor, the vacuum pump |
+//! | [`ControllerId::Head`] | `192.168.2.116:2000` | the twelve Z lifts, the twelve rotations, the 24 valves (vacuum + blow), the purge |
+//!
+//! ⚠ **Corrected 2026-09-13.** This table used to put the feeders on the head board and the
+//! conveyor rails on the gantry as the owner's unconfirmed reading. The feeder half was
+//! wrong: every feeder-advance datagram goes to `:1000` (`docs/udp-protocol.md` §10.21).
 //!
 //! This is why a Z jog never worked: [`UdpLink`] held one address, so a `z` datagram went
 //! to the gantry board, which does not own that axis. [`Axis::controller`] now says which
@@ -991,6 +995,12 @@ pub const VENDOR_BLOW_DURATION_DEFAULT: i64 = 20;
 /// ⚠ `Q` on the *gantry* board is a flight-camera parameter
 /// ([`encode_flight_camera_param`]). Fourth instance of the rule: the letter is not the
 /// key, the triple (port, code, letter) is.
+///
+/// ⚠ **This datagram only enables the blow.** The air moves on the per-nozzle
+/// `00<n+12>` family ([`blow_pulse_sequence`]), which nothing knew was connected to
+/// `1022r` / `10<t>Q` until 2026-09-13 (`docs/udp-protocol.md` §10.30). And the same figure
+/// is used *again* host-side as the gap inside that pulse — one number, two roles, and an
+/// implementation honouring only one drifts out of step with the board.
 #[must_use]
 pub fn encode_blow_duration(value: i64) -> Vec<u8> {
     format!("10{value}Q").into_bytes()
@@ -1122,16 +1132,34 @@ pub enum ValveBankId {
     /// sequence touches it too. Its `k`/`q` counts are lopsided (90 / 161), which is what a
     /// bank driven from buttons as well as from the cycle looks like.
     Vacuum,
-    /// `0013`…`0024` — a second per-nozzle output, nozzle 1…12.
+    /// `0013`…`0024` — **the blow-off**, nozzle 1…12.
     ///
-    /// ⚠ **Used only by the automatic placement cycle** — no button sends it — and its
-    /// `k`/`q` counts are exactly balanced (54 / 54), the signature of something switched on
-    /// and off in pairs around an operation.
+    /// ⚠ This variant was called `SecondOutput` for a few hours on 2026-09-13, with a note
+    /// saying a release puff "fits and is not established". It is established now, from all
+    /// 108 frames of the family in the placement cycle:
     ///
-    /// A release puff at placement fits that. ⚠ **It is not established.** The bank's
-    /// identity here is its *address and its usage*, which are read facts; what it actuates
-    /// is not.
-    SecondOutput,
+    /// ```text
+    /// 00<n>q                          vacuum, nozzle n          (bank A)
+    /// sleep(PFE7MJ6ErV[...])
+    /// if (FqBuF0dWFt.Checked)         checkBox吹气 -- the blow checkbox
+    ///     00<n+12>k
+    ///     sleep(kMluui6Jrs)           textBox吹气 -- the blow TIME
+    ///     00<n+12>q
+    /// then the same nozzle's Z move
+    /// ```
+    ///
+    /// 54 of 54 pairs sit behind the blow checkbox; 54 of 54 use the blow-time box as their
+    /// gap; 98 of 108 immediately follow the same nozzle's bank-A frame. That is not a fit,
+    /// it is the mechanism.
+    ///
+    /// It also explains why no button sends this bank: `开真空` controls the vacuum only,
+    /// and the blow is an *option* that acts during placement and only when ticked.
+    ///
+    /// ⚠ **The polarity of this bank is not established** — see [`encode_head_valve`]. The
+    /// vendor emits `k` *then* `q`, which under the `q` = on reading is off, wait, on, and
+    /// stays on. That is backwards for a puff. Use [`blow_pulse_sequence`], which reproduces
+    /// the vendor's pair without anybody having to decide.
+    Blow,
 }
 
 /// One of the head board's twenty-four valve outputs, addressed the way the machine is
@@ -1171,7 +1199,7 @@ impl HeadValve {
     pub const fn wire_index(self) -> u8 {
         match self.bank {
             ValveBankId::Vacuum => self.nozzle.get(),
-            ValveBankId::SecondOutput => NOZZLE_COUNT + self.nozzle.get(),
+            ValveBankId::Blow => NOZZLE_COUNT + self.nozzle.get(),
         }
     }
 }
@@ -1188,11 +1216,62 @@ impl HeadValve {
 /// ⚠ A correction carried rather than dropped: this documentation previously said the
 /// vendor's two `开真空` buttons "each send all twenty-four frames". They send twenty-four
 /// **distinct strings**, which is twelve valves × the two letters `q` and `k` — all of them
-/// bank [`ValveBankId::Vacuum`]. They never touch the second bank.
+/// bank [`ValveBankId::Vacuum`]. They never touch the blow bank.
+///
+/// # ⚠ `on` means the letter `q`, and for the blow bank that is not known to mean "air"
+///
+/// For [`ValveBankId::Vacuum`] the mapping is grounded: `10188q` is the pump and the
+/// vendor's own string beside it is `真空泵打开` ("vacuum pump on").
+///
+/// For [`ValveBankId::Blow`] it is **not**. The vendor emits `k` first, waits the blow time,
+/// then `q` — under `q` = on that is off, wait, on, and left on, which is the opposite shape
+/// to a puff. Either this family's polarity is inverted, or `k` fires the pulse and `q`
+/// returns the valve to its rest state. The IL cannot separate those two.
+///
+/// So a caller that wants a blow should use [`blow_pulse_sequence`] rather than deciding
+/// what `on` means here.
 #[must_use]
 pub fn encode_head_valve(valve: HeadValve, on: bool) -> Vec<u8> {
     let letter = if on { 'q' } else { 'k' };
     format!("00{}{letter}", valve.wire_index()).into_bytes()
+}
+
+/// The vendor's per-nozzle blow pulse, exactly as the placement cycle emits it — `k`, the
+/// blow time, then `q`, all to `:2000`.
+///
+/// ⚠ **This exists so that nobody has to answer a question the IL cannot.** The order is
+/// `k` then `q`, which under `q` = on is off, wait, on — backwards for a puff. Reproducing
+/// the vendor's pair verbatim is correct whichever way the polarity actually runs; choosing
+/// an `on`/`off` for a blow valve is not.
+///
+/// # ⚠ One number in two places, and both must be honoured
+///
+/// `blow_time` is the vendor's `textBox吹气`, and it is used **twice**: on the board as
+/// `10<t>Q` ([`encode_blow_duration`], the pulse length) and on the host as this gap between
+/// the two frames. An implementation that sends `10<t>Q` and then uses its own gap here — or
+/// that pauses correctly and never sends `10<t>Q` — drifts out of step with the board by
+/// exactly the difference. The coupling is invisible from either call site alone, which is
+/// why it is written at both.
+///
+/// ⚠ The blow happens at all only when the vendor's `checkBox吹气` is ticked: all 54 pairs
+/// sit behind it. A caller reproducing the cycle owns that choice; this function does not.
+#[must_use]
+pub fn blow_pulse_sequence(nozzle: NozzleIndex, blow_time: Duration) -> Vec<SequenceStep> {
+    let n = HeadValve::new(ValveBankId::Blow, nozzle).wire_index();
+    vec![
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: format!("00{n}k"),
+            what: "blow valve, first frame",
+            pause: blow_time,
+        },
+        SequenceStep {
+            controller: ControllerId::Head,
+            payload: format!("00{n}q"),
+            what: "blow valve, second frame",
+            pause: Duration::ZERO,
+        },
+    ]
 }
 
 /// The rail-width motor's pulses per millimetre — `Bmc`, column 4 of line 2 of
@@ -2140,27 +2219,33 @@ mod tests {
         for n in 1..=NOZZLE_COUNT {
             let nozzle = NozzleIndex::new(n).unwrap();
             assert_eq!(HeadValve::new(ValveBankId::Vacuum, nozzle).wire_index(), n);
-            assert_eq!(
-                HeadValve::new(ValveBankId::SecondOutput, nozzle).wire_index(),
-                NOZZLE_COUNT + n
-            );
+            assert_eq!(HeadValve::new(ValveBankId::Blow, nozzle).wire_index(), NOZZLE_COUNT + n);
         }
         // The two ends, spelled out as datagrams.
         let n12 = NozzleIndex::new(12).unwrap();
         assert_eq!(encode_head_valve(HeadValve::new(ValveBankId::Vacuum, n12), true), b"0012q");
-        assert_eq!(
-            encode_head_valve(HeadValve::new(ValveBankId::SecondOutput, n12), true),
-            b"0024q"
-        );
+        assert_eq!(encode_head_valve(HeadValve::new(ValveBankId::Blow, n12), true), b"0024q");
+    }
+
+    #[test]
+    fn a_blow_pulse_is_the_vendors_pair_with_the_blow_time_between() {
+        let seq = blow_pulse_sequence(NozzleIndex::new(1).unwrap(), Duration::from_millis(20));
+        let payloads: Vec<&str> = seq.iter().map(|s| s.payload.as_str()).collect();
+        // Nozzle 1's blow valve is wire index 13, and the order is k THEN q -- backwards
+        // for a puff under q = on. Reproduced verbatim rather than corrected, because the
+        // IL cannot say which reading is right.
+        assert_eq!(payloads, vec!["0013k", "0013q"]);
+        assert_eq!(seq[0].pause, Duration::from_millis(20));
+        assert!(seq.iter().all(|s| s.controller == ControllerId::Head));
     }
 
     #[test]
     fn a_valve_always_names_its_nozzle() {
         // The point of replacing the bare 1..=24 index: every valve command can be
         // checked against a per-nozzle interlock, because it knows whose it is.
-        let v = HeadValve::new(ValveBankId::SecondOutput, NozzleIndex::new(7).unwrap());
+        let v = HeadValve::new(ValveBankId::Blow, NozzleIndex::new(7).unwrap());
         assert_eq!(v.nozzle().get(), 7);
-        assert_eq!(v.bank(), ValveBankId::SecondOutput);
+        assert_eq!(v.bank(), ValveBankId::Blow);
         assert_eq!(v.wire_index(), 19);
     }
 

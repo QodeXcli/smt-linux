@@ -2762,3 +2762,75 @@ and the claim is what is in question.
 
 **One line of IL settles it**: which line of `gdsj.txt` `p032oDU5VJ` / `MFt2KAKgkA` write to,
 and where the vendor reads its vacuum threshold from.
+
+
+### 10.30 Bank B is the blow-off — proved, not fitted (2026-09-13)
+
+§10.29 called `0013`…`0024` a "second per-nozzle output", said a release puff *fit*, and
+refused to write it down as known. It is known now, and the evidence is the whole family.
+
+#### The pattern, identical in all 108 frames
+
+```text
+00<n>q                          vacuum, nozzle n              (bank A)
+sleep(PFE7MJ6ErV[...])
+if (FqBuF0dWFt.Checked)         checkBox吹气 — the blow checkbox
+    00<n+12>k
+    sleep(kMluui6Jrs)           textBox吹气 — the blow TIME
+    00<n+12>q
+then the same nozzle's Z move   (textBoxZ, c2mR6Pn7xM, V3LshEnSL2)
+```
+
+| count | |
+|---|---|
+| 108 bank-B frames | 54 `k`/`q` pairs, exactly balanced |
+| 54 of 54 | behind `FqBuF0dWFt`, the blow checkbox |
+| 54 of 54 | using `kMluui6Jrs`, the blow-time box, as the gap |
+| 98 of 108 | immediately after the same nozzle's bank-A frame |
+
+Every pair sits behind the blow checkbox and takes its gap from the blow-time box. That is
+not a numeric coincidence to be read carefully — it is the mechanism.
+
+```text
+00<n>q / 00<n>k    n = 1…12     vacuum, nozzle n
+00<n>q / 00<n>k    n = 13…24     blow,   nozzle n − 12
+```
+
+And it explains the thing §10.29 could only note: **no button sends bank B** because
+`开真空` controls the vacuum only. The blow is an *option* that acts during placement and
+only when ticked.
+
+#### ⚠ A correction to this project's model of the purge
+
+This document has treated the purge as a separate subsystem — `1022r` / `10<t>Q` / `1032r`
+on the head board (§10.11). Those are the **enable and the timing**. The air itself moves on
+the per-nozzle `00<n+12>` family, and nothing here knew the two were connected.
+
+That has a consequence worth more than the naming:
+
+> `10<t>Q` sends the blow time **to the board**, and `kMluui6Jrs` — the same textbox — is
+> used **again** host-side as the `Thread.Sleep` between the two frames of every pulse.
+
+One number, two roles: pulse length on the controller, wait on the host. ⚠ An implementation
+that sends `10<t>Q` and then uses its own gap, or that paces correctly and never sends
+`10<t>Q`, drifts out of step with the board by exactly the difference. The coupling is
+invisible from either call site, so it is documented at both.
+
+#### ⚠ What is still open: the polarity, on a live actuator
+
+The order is `k` **then** `q`. Under the `q` = on convention — grounded for the pump by
+`10188q` sitting beside the vendor's `真空泵打开` — that reads as off, wait, on, and *left*
+on. Backwards for a puff.
+
+Either this family's polarity is inverted relative to the pump, or `k` fires the pulse and
+`q` returns the valve to its rest state. **The IL cannot separate those.**
+
+So `blow_pulse_sequence` emits the vendor's pair verbatim and takes no `on`/`off` argument.
+Reproducing the observed frames is correct whichever way the polarity runs; choosing a
+direction for an air valve on a nozzle above a board is not. `encode_head_valve` still takes
+`on`, and its documentation now says plainly that `on` means *the letter `q`*, grounded for
+the vacuum bank and not for this one.
+
+⚠ The residuals behind that caution are unchanged: the E-stop cuts the **motor** power path.
+It is single channel, has no external device monitoring, no guard interlock, and it needs a
+person's hand — and it is not obvious that it drops air at all.

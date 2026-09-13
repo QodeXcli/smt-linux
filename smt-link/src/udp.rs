@@ -981,6 +981,18 @@ pub fn vendor_start_sequence() -> Vec<SequenceStep> {
 /// A machine that homes and does not know where to stop. That is the owner's report of
 /// 2026-09-12, and §10.20 dismissed it on an incomplete search.
 ///
+/// # ⚠ Why this is not sent automatically when `ok` arrives
+///
+/// Because [`Inbound::StartRequested`] exists. `KK` is an inbound datagram that starts a
+/// placement cycle in the vendor's software, and this project's protection against it is
+/// structural: the receive path holds no [`MachineLink`] and cannot transmit at all.
+///
+/// The same structure is why `ok` goes unanswered. A whitelist of "safe" inbound triggers
+/// would have listed `ok` and excluded `KK` — on the strength of names this project had
+/// misread twice that week. So the push is an **explicit operator action** instead, and the
+/// rule that every outbound datagram traces to a person stays intact. See
+/// `docs/SAFETY-RESIDUALS.md`, 2026-09-13.
+///
 /// # ⚠ This is `:1000` only
 ///
 /// There is no `p` frame anywhere in the vendor's `ok` body. The head board's parameters

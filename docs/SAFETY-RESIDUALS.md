@@ -408,3 +408,44 @@ No residual text is softened and `SafetyResidual::AS_BUILT` is unchanged.
 ⚠ One practical note for the passive listening test: seeing `KK` on 6666 is **safe** with
 this console, which sends nothing in response. It would not be safe with the vendor's
 software running and primed.
+
+---
+
+## 2026-09-13 — the invariant that protects us is also why the machine misbehaves
+
+Two findings on the same day pull the same design rule in opposite directions, and the
+resolution is worth writing down before somebody "fixes" it.
+
+**`KK`** is an inbound datagram that, in the vendor's software, starts a placement cycle. The
+protection against it is structural: this project's receive thread holds a read-only socket
+clone and a `Mutex<Live>`, no `MachineLink`, so it **cannot** send. Every arm of its match is
+a field assignment. A test pins that decoding `KK` produces no outbound frame.
+
+**`ok`** is an inbound datagram that, in the vendor's software, triggers the gantry parameter
+push — `51…S` / `52…S`, the initial stop position, and the homing speeds (§10.37). The same
+structure means we never send it, and a gantry that homes without knowing where to stop is
+the likely result.
+
+> The same rule that makes `KK` harmless is why `ok` goes unanswered.
+
+### The resolution, and what it is not
+
+⚠ **The rule stays.** The fix is not an inbound→outbound reflex with a whitelist of "safe"
+messages, because the list would have had `ok` on it and `KK` off it on the strength of names
+this project had misread twice that week — and because a board that can make this host
+transmit is a board that can make it transmit *while nobody is watching*.
+
+The push is an **explicit, operator-visible action** instead: the console's `ok-handshake
+push` sequence, armed, confirmed, and logged like every other command. It costs a button
+press after a reset. What it buys is that every datagram this software emits is still
+traceable to a person.
+
+⚠ If that ever becomes automatic — and there is a real argument for it, since the vendor did
+it automatically for years — it must be a deliberate change with this entry cited, not a
+convenience added because pressing the button got tiresome. The asymmetry is the point: a
+missed push makes the machine behave badly, and a wrong reflex makes it move on its own.
+
+### What changed
+
+Nothing in the residual register. `SafetyResidual::AS_BUILT` is unchanged. This is a design
+note about a tension between two correct things, recorded where the next person will look.

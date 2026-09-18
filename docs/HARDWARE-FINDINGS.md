@@ -72,8 +72,10 @@ The current type would either forbid legal states or fail to forbid illegal ones
 | Model | CONFIRMED | `60E7L-M01330`, Haijie Jiachuang. `Tn 1.27 N·m`, `Pn 0.4 kW`, `Un 220V`, `In 2.6A`, 60 mm flange. |
 | Closed loop | CONFIRMED | An encoder connector is present on the motor body. |
 | Drive coupling | CONFIRMED | Timing-belt pulley on the shaft. |
-| Three motors present | REPORTED | Owner's observation at the machine. |
-| Assignment X / Y1 / Y2 | INFERRED | Standard for a wide gantry (dual-drive Y prevents racking). Not provable from the photos. |
+| Three motors present | CONFIRMED | Owner's observation, and the board silkscreen below names three axes. |
+| Assignment X / Y1 / Y2 | **CONFIRMED 2026-09-18** | Photographed board silkscreen: `X 軴`, `Y 軴 1`, `Y 軴 2`, three separate headers. Was INFERRED "standard for a wide gantry"; the guess was right, and it is now read rather than assumed. |
+| Y1 and Y2 are separately wired | CONFIRMED | Each of the three has **its own 4-pad header and its own 4-conductor bundle**. They are not one signal fanned out at the board. |
+| 4 conductors per axis | CONFIRMED | Blue / white / red into a 3-pad box, plus a fourth pad boxed on its own. Same footprint repeated for all three, and a fourth instance of it left unwired. |
 | ~~Step/dir differential line driver~~ | ⚠ **WRONG — corrected 2026-09-18** | It is **single-ended open-collector with a common positive**, not a differential pair. See below. |
 
 #### ⚠ The step/dir interface is open-collector, not a line driver (2026-09-18)
@@ -105,15 +107,24 @@ input, whether a current-limiting arrangement is required.
 
 ### ⚠ Gantry racking is a mechanical-damage hazard
 
-If Y1 and Y2 are two independently commanded axes, then commanding them to **different**
-targets twists the gantry. This must become a hard invariant in firmware: Y1 and Y2 step
+⚠ **The condition this note was hedged on is now met** (2026-09-18). `Y 軴 1` and `Y 軴 2`
+are separate silkscreened headers with separate bundles, so the controller drives two Y
+channels. This paragraph used to open "*if* Y1 and Y2 are two independently commanded axes";
+they are. The hazard is not hypothetical.
+
+Commanding them to **different** targets twists the gantry. This must become a hard invariant in firmware: Y1 and Y2 step
 targets are equal, save for a calibrated squaring offset. Note that **nothing detects
 racking**: the E-stop cuts the motors when a person presses it, but no sensor and no
 software will notice the gantry twisting.
 
-**Blocking question:** is Y2 slaved to Y1 **inside the servo drive** (electronic gearing),
-or must the controller emit two synchronised pulse trains? This decides whether the
-firmware has one Y axis or two.
+**Blocking question — mostly answered 2026-09-18.** "Is Y2 slaved to Y1 **inside the servo
+drive**, or must the controller emit two synchronised pulse trains?" The board has two
+separate Y headers, so it **emits two**. The firmware has two Y axes, not one.
+
+⚠ What a photograph cannot rule out is the two headers being the same net on the board, fanned
+out for wiring convenience. **Two minutes with an ohmmeter settles it**: continuity between the
+corresponding pads of `Y 軴 1` and `Y 軴 2`, board unpowered. Continuous = one channel;
+open = two. Do this before writing any code that assumes two.
 
 ## 4. Consequences for the codebase
 
@@ -185,15 +196,24 @@ type can do. Reading the **`F`** column:
 The `CN1` connector still carries the `PULSE` / `SIGN` pins physically, because the pinout is
 shared across the series, but this drive will not act on them.
 
-So exactly one of two things is true, and a ten-second look at the label on the drive settles
-which:
+⚠⚠ **Settled 2026-09-18 by a photograph of the drive's own label: it really is `-F`.**
 
-1. **The model was read or typed wrong** and the actual part is `ASD-A2-0421-`**`L`** or
-   **`U`**. Both take pulse input, and everything else in this section applies unchanged.
-   This is the likely case — `-L` is the ordinary pulse-command model.
-2. **It really is `-F`**, and the drives cannot be commanded by the gantry board at all.
+```
+MODEL: ASD-A2-0421-F        POWER: 400W
+INPUT:  200~230V 3PH 50/60Hz 1.86A
+        200~230V 1PH 50/60Hz 3.22A
+OUTPUT: 110V 0-250Hz 2.6A
+Version: 01.747             A20421FW17210675
+```
 
-⚠ There is no wiring or parameter that works around case 2. The three paths and why each
+The serial decodes (p. 1-2) as Wujiang plant, **year 2017, week 21** — these are not new
+stock, which bears on whether they can be exchanged rather than resold.
+
+A second, independent statement in the manual says the same thing as the model-type table,
+so this does not rest on one page: the `A2-F` system wiring diagram carries the footnote
+**"A2-F only supports DMCNET mode"** (MANUAL p. 3-79, note 5).
+
+⚠ There is no wiring or parameter that works around this. The three paths and why each
 is closed:
 
 - **DMCNET** is Delta's proprietary motion bus and needs a Delta motion controller. The
@@ -205,8 +225,24 @@ is closed:
   readable and writable by DMCNET only, and in any case nothing in this machine speaks
   Modbus to a drive.
 
-In case 2 the drives have to be exchanged for `-L` or `-U`. That is a purchasing problem, not
-an engineering one, and it is much cheaper to discover before they are wired than after.
+**The drives have to be exchanged for `ASD-A2-0421-L` or `-U`.** That is a purchasing
+problem, not an engineering one.
+
+✅ **The motors are correct and stay.** MANUAL p. 1-7 pairs `ECMA-C△0604□S` with
+`ASD-A2-0421-□` — same 2.60 A rated / 7.80 A peak on both sides — and the `□` on the drive
+is exactly the model-type letter being exchanged. The photographed motor plate also matches
+the outgoing Haijie motor on every figure that matters:
+
+| | old `60E7L-M01330` | new `ECMA-C20604RS` |
+|---|---|---|
+| rated torque | 1.27 N·m | 1.27 N·m |
+| rated power | 0.4 kW | 0.4 kW |
+| rated current | 2.6 A | 2.6 A |
+| speed | — | 3000 r/min |
+| frame | 60 mm | 60 mm |
+
+So the mechanical side of this swap is a like-for-like replacement. Only the drive model is
+wrong.
 
 ⚠ One thing the same table settles regardless: **`STO` is available only on `A2-E`.** None
 of the pulse-capable variants has a Safe Torque Off input. So no drive this machine could
@@ -418,23 +454,35 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
 
 ### Open
 
-1. ⚠⚠ **Is the drive really `-F`?** Read the model label on the drive itself. `-F` has no
-   pulse input and cannot be driven by this machine at all; `-L` or `-U` can. Everything else
-   in this section is downstream of that answer. **This blocks all three axes, not one.**
+1. ~~Is the drive really `-F`?~~ **Answered 2026-09-18 from the label: yes.** The three drives
+   are unusable on this machine and must be exchanged for `-L` or `-U`. **This is the blocking
+   item for the whole gantry.**
 2. ~~Which axis was replaced.~~ **Answered 2026-09-18: all three — X, Y1 and Y2.**
-3. **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
-   The manual narrows why this matters: the A2's open-collector options are **24 V only**
-   (`C3-1`…`C3-4`; the 5 V option `C4-1` is line-driver and needs a differential source the
-   gantry board does not have). So under `C3-1` the board's output transistors will stand off
-   **24 V** and sink ~24 mA. If the old wiring was the 5 V option, those transistors may be
-   5 V parts — **check before connecting**, or the first pulse is the last one.
+3. ⚠ **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
+
+   The board photograph narrows this and does not close it. Each axis header carries
+   **4 conductors**, and on the old drive's `CN1` the **5 V** option needs exactly four
+   (`5# 5V+`, `6# 5V+`, `21# 脉冲-`, `22# 方向-`) where the **24 V** option needs three
+   (`7# 24V+`, `21#`, `22#`). That is a fit, not a proof — the fourth conductor could be an
+   enable or an alarm return.
+
+   ⚠⚠ **It matters, and it is the next problem after the drive exchange.** Every
+   open-collector option on the A2 (`C3-1`…`C3-4`) is **24 V**; the only 5 V option, `C4-1`,
+   is line-driver and needs a differential source the gantry board does not have. So if the
+   board's outputs really are 5 V parts, a `-L` drive still cannot simply be wired to them:
+   pulling a 5 V transistor up to the drive's 24 V `VDD` is how you destroy it.
+
+   **Measure before connecting anything.** Machine powered, axis idle, meter from each of the
+   four conductors to the board's ground: a conductor sitting near 5 V is the 5 V common, near
+   24 V is the 24 V common. ⚠ Do not improvise a resistor network to bridge 5 V to 24 V on
+   machinery this size — if it comes back 5 V, say so and it gets solved as its own problem.
 4. ~~Whether the new motor's `RS` suffix includes a holding brake.~~ **Answered 2026-09-18
    from the manual: `R` = no brake, with oil seal.** Whether the *old* motors had one is still
    unrecorded.
-5. ⚠ **`Y2` slaved to `Y1`, or two synchronised pulse trains?** §3's blocking question, now
-   definitively reopened — all three drives are new, so whatever was set inside the old ones
-   is gone. Y1 and Y2 must also end up with identical gear ratios or the gantry racks, and
-   nothing detects racking.
+5. **`Y2` slaved to `Y1`, or two synchronised pulse trains?** — **two**, per the two separate
+   headers (§3). ⚠ Remaining: confirm with an ohmmeter that the two headers are not the same
+   net, and note that Y1 and Y2 must still end up with **identical** gear ratios or the gantry
+   racks, with nothing detecting it.
 6. **`L`, the belt travel per motor revolution** — see the gear-ratio arithmetic above. Needed
    **per axis**: X and Y may well run different pulleys, so this is two or three measurements,
    not one.

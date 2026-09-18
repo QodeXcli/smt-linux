@@ -49,18 +49,29 @@ ECMA-C20604RS.** Owner's statement, in two parts the same day: first the model n
 `CLAUDE.md`'s hardware paragraph is corrected, per the standing rule below; the correction
 goes in the same commit.
 
-⚠⚠ **Open and blocking: the `-F` model has no pulse input** (MANUAL p. 1-6). `A2-F` is the
-DMCNET fieldbus variant; pulse input and analog input are both `X`. If the label really reads
-`-F`, the gantry board cannot command these drives by any means, and they must be exchanged
-for `-L` or `-U`. Recorded here rather than only in the findings document because the
-resolution decides whether the machine moves at all.
+⚠⚠ **Blocking: the `-F` model has no pulse input, and the label confirms it is `-F`**
+(MANUAL p. 1-6, and p. 3-79 note 5, "A2-F only supports DMCNET mode"). The gantry board
+cannot command these drives by any means; they must be exchanged for `-L` or `-U`. The motors
+are correct and stay. Recorded here rather than only in the findings document because the
+machine cannot move on its gantry until it is resolved, and because an unusable drive left
+wired into a panel is a thing someone will eventually energise.
 
 ⚠⚠ **Racking is now a live path with no detector on it.** §"Residual: gantry racking is
 prevented by construction, but not detected" below assumed a fixed relationship between the
-two Y drives. That relationship was a setting inside drives that are no longer fitted. Until
-Y1 and Y2 are re-established with **identical** electronic gear ratios, a mismatch twists the
-gantry, and nothing — no sensor, no software — will notice. This does not add a register
-entry; it makes an existing one materially more likely to be exercised.
+two Y drives. Two things changed on 2026-09-18, in opposite directions:
+
+- The relationship was a setting inside drives that are no longer fitted, so it is **gone**.
+- A photograph of the board settles what that section could only assume: the silkscreen reads
+  `X 軴`, `Y 軴 1`, `Y 軴 2` as **three separate headers with three separate bundles**. So
+  the controller really does drive two independent Y channels. The racking hazard was written
+  conditionally — "*if* Y1 and Y2 are two independently commanded axes" — and the condition
+  holds.
+
+Until Y1 and Y2 are re-established with **identical** electronic gear ratios, a mismatch
+twists the gantry, and nothing — no sensor, no software — will notice. This adds no register
+entry; it removes a hedge from an existing one and makes it materially more likely to be
+exercised. ⚠ Per the standing rule, that is a hazard note becoming **more** definite on
+confirmed evidence, never less.
 
 Two safety-relevant properties of the new drive, read from the owner's copy of the manual:
 

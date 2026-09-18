@@ -56,12 +56,12 @@ still true of the **controllers**, which is what the rest of this section is abo
 change is logged in `docs/SAFETY-RESIDUALS.md` and detailed in `docs/HARDWARE-FINDINGS.md`
 §6, in that order, as the standing rule at the bottom of this file requires.
 
-⚠⚠ **Open and blocking: an `ASD-A2-0421-F` has no pulse input.** The `-F` suffix is the
-DMCNET fieldbus model; the manual's model-type table marks pulse input and analog input both
-unavailable on it. If the drives really are `-F`, the gantry board cannot command them by any
-means and they must be exchanged for `-L` or `-U`. Nothing downstream of this — wiring, gear
-ratios, the migrated `100 pulses/mm` — means anything until it is settled by reading the
-label. ⚠ Also: `STO` exists only on `A2-E`, which has no pulse input, so **no drive this
+⚠⚠ **Blocking: an `ASD-A2-0421-F` has no pulse input, and the label confirms these are
+`-F`.** The `-F` suffix is the DMCNET fieldbus model; the manual says so twice (model-type
+table p. 1-6, and p. 3-79 note 5 "A2-F only supports DMCNET mode"). The gantry board cannot
+command them by any means. **They must be exchanged for `-L` or `-U`; the motors are correct
+and stay.** Nothing downstream — wiring, gear ratios, the migrated `100 pulses/mm` — is
+reachable until that happens. ⚠ Also: `STO` exists only on `A2-E`, which has no pulse input, so **no drive this
 machine can use adds a safety function**.
 
 ⚠ The old drives' electronic gear ratio is what made `QsDsumaT9L = 100 pulses/mm` true, and

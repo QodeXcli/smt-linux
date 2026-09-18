@@ -237,6 +237,92 @@ tips and record all eight in `xzsj.txt`. Then the calibration work list becomes 
 rather than the five `awaiting_calibration()` returns today — and **five of eight heads is a
 37% throughput loss this machine has apparently been carrying since it was built.**
 
+## ⚠⚠ 3c. Why the servos were replaced — and why that probably was not the cause (2026-09-18)
+
+The owner's reason, asked and answered: *"they were healthy, but their precision was low — I
+wanted to upgrade."* That is the single most useful sentence in this section, because it names
+the symptom the whole project exists to fix, and because **the upgrade probably does not
+address it.** Recorded here before more money is spent on the same theory.
+
+### The encoder was never the limit
+
+| | old `60E7L-M01330` | new `ECMA-C20604RS` |
+|---|---|---|
+| encoder | present, resolution unrecorded (2500 ppr is typical for the class) | **17-bit**, 1,280,000 pulse/rev at the drive |
+
+⚠ **The host commands `100 pulses/mm`. That is a 10 µm step — the finest position this machine
+can even ask for.** Through a 10 mm-lead screw that is 1000 pulses per screw revolution. A
+2500 ppr encoder already resolves ~1 µm at the screw, **ten times finer than the command step**.
+The Delta makes it ~0.008 µm.
+
+**Neither number matters, because the floor is upstream of both.** Buying encoder resolution to
+fix a 10 µm command quantisation is buying the wrong end of the chain.
+
+### The suspects, and which one the new servo actually reaches
+
+| suspect | does the Delta fix it? | cost to investigate |
+|---|---|---|
+| ⚠ **Vendor step generation** — `FIRMWARE-FINDINGS` Finding 3: pulses made by **software toggling a pin inside a timer ISR, rewriting `ARR` every interrupt**, on TIM2/3/5 sharing one `ARR` word | ❌ **No.** Same board, same pulse train, arriving at a new drive | free — a scope on the STEP pin |
+| Command quantisation at 10 µm | ❌ No — though a `-L` would let the gear ratio raise it | free (a parameter) |
+| ⚠ Rust on the structure beside the rail (§3) | ❌ No | free — clean and inspect |
+| ⚠ **No per-head camera calibration**: `HeadBank::usable_count() == 0`, no head has ever been measured against the flight camera | ❌ No | free — it is calibration work |
+| Drive tuning, resonance suppression, low-speed smoothness | ✅ **Yes** — an A2 is a genuinely better drive than a generic one | the purchase |
+| Encoder resolution | — already ten times finer than the command step | — |
+
+⚠⚠ **Five of six suspects are untouched by the servo swap, and four of those cost nothing to
+investigate.** The purchase is not wasted — the A2's tuning, notch filters and vibration
+suppression are real — but it is not at the top of this list.
+
+### ⚠ And a tighter drive can make a jittery command look *worse*
+
+A loose drive low-pass-filters a ragged pulse train. A tight one **tracks it faithfully.** So
+if the imprecision really is ISR jitter, fitting a better servo can make the vibration more
+visible rather than less. That is counterintuitive enough to be worth writing down before
+somebody concludes the new drives are faulty.
+
+### ⚠ Correcting this document: the pulse link *does* bind, once precision is the goal
+
+§6 said the 200 kpps open-collector ceiling "does not bind". That was true **at 100
+pulses/mm** and it stops being true the moment finer steps are wanted, which is exactly what
+the owner wants. With a 10 mm lead screw and the motor's rated 3,000 r/min (500 mm/s):
+
+| pulses/mm | step | bus-limited speed | screw-limited speed | what limits |
+|---|---|---|---|---|
+| **100** (today) | 10 µm | 2000 mm/s | 500 mm/s | the screw |
+| **400** | **2.5 µm** | **500 mm/s** | 500 mm/s | **balanced — 4× finer, free** |
+| 1000 | 1 µm | 200 mm/s | 500 mm/s | the bus |
+
+✓ So **~400 pulses/mm is the sweet spot**: four times the resolution at no cost in speed.
+⚠ It is not a tweak — it rescales the wire unit under every migrated coordinate, so it is a
+deliberate migration with the ruler check afterwards, not a parameter nudge.
+
+### ⚠⚠ Except the board almost certainly cannot emit 200 kpps — INFERRED, and testable
+
+Finding 3 says each pulse edge is a **software toggle inside an ISR**, so one complete pulse
+costs **two interrupt entries**, and X/Y are **three coordinated channels**. On a 168 MHz
+Cortex-M4:
+
+| pulse rate | interrupts/sec (3 ch × 2) | cycles available per interrupt |
+|---|---|---|
+| 200 kpps | 1,200,000 | **140** — not feasible; entry/exit alone is ~30–40 |
+| 50 kpps | 300,000 | 560 — tight |
+| 20 kpps | 120,000 | 1400 — comfortable |
+
+⚠ At 100 pulses/mm, **50 kpps is 500 mm/s — exactly the screw's limit.** If that estimate is
+near right, the vendor firmware is *already* the binding constraint on speed, and there is
+**no headroom at all** to trade rate for resolution.
+
+⚠⚠ **Which would make the vendor firmware the single cause of both complaints — the speed
+and the precision — and neither a new servo nor a new bus is what removes it.** Own firmware
+removes it; EtherCAT removes it by removing the board. Both are large. Neither is justified by
+this arithmetic alone.
+
+> **⚠ This is an estimate from the instruction count, not a measurement.** It is the cheapest
+> high-value test available: **put an oscilloscope on the STEP pin** (`PA0`, `PA3`, `PA4` —
+> Finding 3) during a fast jog and read the maximum rate and the edge jitter. One afternoon
+> settles whether the vendor firmware is the bottleneck, how much room there is to raise
+> `pulses/mm`, and whether own-firmware or EtherCAT would buy anything real.
+
 ## 4. Consequences for the codebase
 
 1. **`AXES = 4` (X/Y/Z/R) is wrong.** Per-head Z steppers and per-head home sensors are

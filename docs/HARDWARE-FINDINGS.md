@@ -237,6 +237,56 @@ tips and record all eight in `xzsj.txt`. Then the calibration work list becomes 
 rather than the five `awaiting_calibration()` returns today — and **five of eight heads is a
 37% throughput loss this machine has apparently been carrying since it was built.**
 
+## ⚠ 3e. A bigger same-brand motor — torque helps, rpm does not (2026-09-18)
+
+The owner raised a third option: **a 700 W motor from the old motor's brand**, described as
+*"twice the speed"*. The attraction is real — the interface is the one the gantry board
+already drove, so the 5 V / 24 V question and the level-shifter question both disappear.
+
+⚠ **But "700 W" can mean two opposite things, and they give opposite answers.**
+
+| | torque @ 3000 r/min | what the wire must carry | verdict |
+|---|---|---|---|
+| old `60E7L-M01330`, 400 W | 1.27 N·m | 50 kpps for 500 mm/s | — |
+| **700 W at the same 3000 r/min** | **~2.23 N·m** (+75%) | **unchanged — 50 kpps** | ✅ **real gain** |
+| 700 W at 6000 r/min | ~1.11 N·m (−13%) | **100 kpps** for 1000 mm/s | ❌ throttled, and *worse* acceleration |
+
+**Why torque is the one that helps here.** A placement gantry's moves are **short** — feeder to
+board is of the order of 100–400 mm. On a move that short the axis may never reach top speed
+at all: the whole move is accelerate, then decelerate. So **cycle time is set by acceleration,
+which is torque, not by top speed, which is rpm.**
+
+⚠ And more torque at the *same* rpm needs **no more pulses per second at peak** — it simply
+reaches the same peak sooner. So it is not throttled by the pulse ceiling, and it is not
+throttled by §3c's ISR estimate either.
+
+⚠⚠ **A higher-rpm motor is throttled by both.** At 100 pulses/mm, 1000 mm/s needs 100 kpps,
+which §3c estimates the vendor firmware cannot produce. That variant would be paid for and
+then capped in software.
+
+> **So the question to put to the supplier is "how much torque at 3000 r/min", not "how fast".**
+
+### ⚠ Two risks that come with it either way
+
+1. **Frame size.** 400 W in this class is a **60 mm** frame; 700–750 W is usually **80 mm** —
+   Delta's own table pairs 750 W with `ECMA-C△0807□S`, an 80 mm frame, and the pattern holds
+   across the industry. That means **three new mounting plates and three new couplings**, a
+   different shaft diameter, and a real chance it does not physically fit the existing
+   brackets. ⚠ **Confirm the frame size and shaft diameter before ordering** — this is the
+   larger headache of the two options, not the smaller one.
+2. ⚠ **The noise comes back.** The complaint that started the replacement was an ugly noise,
+   which is normally resonance and drive tuning. Same brand, same drive generation, same
+   likely result. §3c lists exactly one of six precision suspects that the Delta genuinely
+   fixes — tuning, notch filters, low-speed smoothness — and this option is the one that gives
+   that up.
+
+### What decides it
+
+§3c's scope measurement on `PA0` / `PA3` / `PA4`. **It decides whether any faster motor is
+worth buying at all**, because it says how many pulses per second the board can actually
+produce. Buying a higher-rpm motor before that reading is buying a number the controller may
+be unable to use.
+
 ## ⚠ 3d. The control cables were cut (2026-09-18) — what that costs and what it does not
 
 Owner, same day: *"I have cut all the wires."* Recorded because it changes what evidence is

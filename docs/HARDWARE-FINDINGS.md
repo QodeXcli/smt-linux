@@ -203,12 +203,39 @@ report's word alone.
 eight**. Both are true, and code that confuses "what the wire can address" with "what is
 bolted on" will index a nozzle that is not there.
 
-⚠ **One thing to check while the cover is off.** `xzsj.txt` says head **5 carries no nozzle**
-(`NozzleFitment::None`) and heads **7 and 8 are masked** by the operator's 吸嘴屏蔽 mask. In the
-photograph all eight positions appear to carry a tip. Either the file is stale or a nozzle was
-fitted since it was written. It is worth a look, because it changes the calibration work list
-— `awaiting_calibration()` currently returns heads **1, 2, 3, 4 and 6**, and a wrong list
-means measuring the wrong heads.
+### ⚠ `xzsj.txt`'s head 5 / 7 / 8 state is the vendor's failure, not the hardware
+
+This document asked whether head 5's `NozzleFitment::None` and the mask on heads 7 and 8 meant
+missing hardware. **Answered by the owner, 2026-09-18:** the machine has had all eight heads
+from the start; *"the factory could not activate them because they did not know how, and could
+not use them properly."* The photograph agrees — all eight positions carry a tip.
+
+So three states have to be kept apart, and the file conflates two of them:
+
+| | what it means | where it comes from |
+|---|---|---|
+| **fitted** | a nozzle is physically on the head | the machine — all **8** |
+| `NozzleFitment::None` on head 5 | no nozzle *type* is recorded | `xzsj.txt`, i.e. what the vendor wrote down |
+| `masked` on heads 7, 8 | the operator's 吸嘴屏蔽 switch is off | `xzsj.txt`, i.e. a vendor **decision** |
+
+⚠ **Neither of the last two is a hardware limit.** They are the previous software's state,
+inherited. This is squarely the case `CLAUDE.md` describes: *"the legacy machine did X is
+evidence about the hardware, never a target to match"* — and here the legacy behaviour is a
+limitation, so it gets replaced.
+
+**What is deliberately NOT changed in code, and why.** It would be one line to give head 5 a
+nozzle id and clear the two mask bits. That line is not written, because:
+
+- ⚠ **Head 5's nozzle *type* is still unknown.** A tip is visible; whether it is a 501, 503 or
+  505 is not. Inventing one is exactly the fabricated calibration `head.rs` exists to refuse.
+- ⚠ **Clearing a mask puts a head into production picks.** That is an operator action with a
+  physical consequence, and it belongs to a commissioning step that can be logged, not to a
+  default buried in `as_built()`.
+
+**What to do instead, when the cover is next off:** read the nozzle type off each of the eight
+tips and record all eight in `xzsj.txt`. Then the calibration work list becomes all eight
+rather than the five `awaiting_calibration()` returns today — and **five of eight heads is a
+37% throughput loss this machine has apparently been carrying since it was built.**
 
 ## 4. Consequences for the codebase
 

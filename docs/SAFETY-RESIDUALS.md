@@ -42,6 +42,36 @@ firmware.** The legacy controller reads it; we have not identified the pin. Unti
 `docs/SCHEMATIC-WORKSHEET.md` records it, `smt-firmware` must not claim to have read it,
 and `firmware-stm32f407` has no E-stop input configured.
 
+**2026-09-18 — one gantry servo and drive replaced with a Delta ASD-A2-0421-F /
+ECMA-C20604RS.** Owner's statement; full record in
+[HARDWARE-FINDINGS.md §6](HARDWARE-FINDINGS.md). ⚠ **Which axis is not yet stated**, so
+nothing in the codebase is edited on the strength of it — this entry exists so that the
+change is logged before any `⚠` note is touched, per the standing rule below.
+
+Two safety-relevant properties of the new drive, read from the owner's copy of the manual:
+
+- It **has** an `EMGS` emergency-stop digital input (`DI8`, pin 30), and `NL` / `PL` travel
+  limit inputs (`DI7` pin 31, `DI6` pin 32). All three are contact-B — **an open input is an
+  alarm** — and on this machine nothing drives them, because the limit switches are read by
+  the gantry controller board. Commissioning will therefore either wire them closed or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+  ⚠ **Setting `P2-17 = 0` switches off a real E-stop input on a machine whose only stop is a
+  single-channel power-path button that needs a person.** It does not make the machine less
+  safe than it was yesterday — the old drive had no such input either — but it is the first
+  time this project has had the option and declined it. If it is declined, it is declined
+  here, in writing, and not silently in a parameter table.
+- The motor's `R` shaft code means **no holding brake** (MANUAL p. 1-7). The gantry axes are
+  horizontal, so this is a fact rather than a hazard; it is recorded because "does it have a
+  brake" was an open question and is now answered, and because nothing holds the axis when
+  power drops.
+
+⚠ `SafetyResidual::AS_BUILT` is **unchanged** by this entry. Nothing here fits an existing
+residual and nothing here retires one. In particular
+`SafetyResidual::NoControllerSideTravelLimit` still holds and is now more pointed: the new
+drive's electronic gear ratio is a parameter that, set wrong, produces — in the manual's own
+words — *"sudden unintended acceleration"*, on an axis with no software travel limit at
+either board.
+
 ## The register
 
 | # | Residual | Status | Effect |

@@ -237,6 +237,32 @@ tips and record all eight in `xzsj.txt`. Then the calibration work list becomes 
 rather than the five `awaiting_calibration()` returns today — and **five of eight heads is a
 37% throughput loss this machine has apparently been carrying since it was built.**
 
+## ⚠ 3d. The control cables were cut (2026-09-18) — what that costs and what it does not
+
+Owner, same day: *"I have cut all the wires."* Recorded because it changes what evidence is
+still recoverable, and because this document had asked for the opposite.
+
+**What is NOT lost — the question that actually blocks the rewiring.** "5 V or 24 V?" was to
+be settled by reading the old cable's common conductor (pins `5#`/`6#` vs `7#`). That route is
+gone, and it does not matter: the question is really *what voltage do the gantry board's
+outputs run at*, and that is measured **at the board**, whose `X 軴` / `Y 軴 1` / `Y 軴 2`
+headers are untouched. Meter from each of the four conductors to board ground, powered and
+idle. ✓ The photograph of those headers also preserves the colour order per pad.
+
+**What IS lost, and how much.** Which old-drive pin each conductor landed on. That is needed
+only to refit the **old** drives — and §3 above documents the old drive's own wiring guide
+(`5#`/`6#` `5V+`, `21#` pulse−, `22#` direction−, or `7#` `24V+`), so it is **re-derivable**
+once the voltage measurement above is done.
+
+⚠ **So the fallback survives; it now costs re-terminating three cables rather than
+re-engineering anything.** That is worth stating plainly, because a cut cable feels more final
+than it is.
+
+⚠ **The one thing still worth protecting, now:** label each cut bundle with the axis it came
+from. If the three bundles are mixed, `X`, `Y1` and `Y2` become indistinguishable at the
+board end, and that *would* be a real loss — the racking invariant depends on knowing which
+side is which.
+
 ## ⚠⚠ 3c. Why the servos were replaced — and why that probably was not the cause (2026-09-18)
 
 The owner's reason, asked and answered: *"they were healthy, but their precision was low — I

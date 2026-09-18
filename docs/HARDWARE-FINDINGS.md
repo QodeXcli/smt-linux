@@ -244,6 +244,38 @@ The "500 kpps line driver / 200 kpps open collector" figures are real, but they 
 them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
 a reading of this model type.
 
+#### ⚠ The full model matrix — nothing gives both the linear scale and `STO` on a pulse link
+
+Found while answering the owner's EtherCAT question, and it bears directly on the order that
+is about to be placed. There are **two** model-type tables in this manual: p. 1-6 for the
+`A2` series, and p. 1-16 for the **`A2-XN`** series (`LN` / `EN` / `FN` / `MN`). Read together:
+
+| `ASD-A2-0421-` | pulse in | linear scale (`CN5`) | EtherCAT | `STO` |
+|---|---|---|---|---|
+| **`L`** | ✅ | ✅ | — | — |
+| **`U`** | ✅ | ✅ | — | — |
+| **`LN`** | ✅ | ❌ | — | ⚠ ✅ |
+| **`E`** | ❌ | ✅ | ✅ | ⚠ ✅ |
+| **`EN`** | ❌ | ❌ | ✅ | ⚠ ✅ |
+| `F` (fitted) | ❌ | ✅ | — | — |
+
+Every `A2-XN` model has `STO`; **no `A2-XN` model has `CN5`** (p. 1-16, full-closed loop = `X`
+across `LN`, `EN`, `FN`, `MN`).
+
+⚠⚠ **So on a pulse-commanded link you can have the linear scale (`-L`/`-U`) or `STO`
+(`-LN`), not both.** The only model with both is **`-E`**, and `-E` is EtherCAT-only.
+
+⚠ **The `STO` ticks carry a caveat that must travel with them.** The manual's own note 3 on
+p. 1-16, repeated at §3.14.7 and §3.14.8, reads: *"STO certification application is in
+progress."* The `CN-STO` connector is genuinely dual-channel — `STO_A±`, `STO_B±`, plus two
+N.C. relay alarm outputs — and §3.14.8 says the function *"is controlled by the motor current
+from two individual circuits"*. That is the right **architecture** for
+`SafetyResidual::NoRedundantSafetyChannel` and `NoExternalDeviceMonitoring`. It is **not a
+certification**, and a single-channel E-stop button wired into it is not a safety controller.
+Fitting `STO` would be the first real move toward retiring those residuals; it would not
+retire them on its own, and nothing in `SafetyResidual::AS_BUILT` changes on the strength of
+a purchase order.
+
 #### `-L` or `-U`? Either. Buy on availability, not on features (2026-09-18)
 
 The owner asked whether `ASD-A2-0421-U` is the better choice. `-U` is a strict superset of

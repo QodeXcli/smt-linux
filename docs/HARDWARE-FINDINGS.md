@@ -209,9 +209,58 @@ Version: 01.747             A20421FW17210675
 The serial decodes (p. 1-2) as Wujiang plant, **year 2017, week 21** — these are not new
 stock, which bears on whether they can be exchanged rather than resold.
 
-A second, independent statement in the manual says the same thing as the model-type table,
-so this does not rest on one page: the `A2-F` system wiring diagram carries the footnote
-**"A2-F only supports DMCNET mode"** (MANUAL p. 3-79, note 5).
+#### ⚠ Challenged by the seller on 2026-09-18, and re-verified
+
+The owner relayed the seller's position: *"the `ASD-A2-0421-F` fully supports pulse input;
+it is one of the main control methods of this drive."* That is worth taking seriously rather
+than defending the earlier answer, so the claim was re-checked from scratch. It does not
+survive. **Four places in the owner's own manual say the same thing, and they are independent
+of one another:**
+
+1. **p. 1-6**, model-type table: for the `F` column, **Pulse Input = `X`** and Analog Voltage
+   Control = `X`. `O` for `L`, `U` and `M`.
+2. **p. 3-74 note ∗6** (220 V series) and **p. 3-79 note ∗5** (400 V series), both on the
+   Communication Mode connection example: **"A2-F only supports DMCNET mode."**
+3. **§3.12.5, p. 3-74**, the 220 V Communication Mode wiring diagram — the one that footnote
+   sits on. Its `CN1` block runs `VDD 17`, `COM+ 11`, `COM- 45,47,49`, `DI1`–`DI8`, `DO1`–`DO5`,
+   `OA`/`OB`/`OZ`, `OCZ`. **There is no `PULSE`, no `SIGN`, no `HPULSE`, no `HSIGN`, no
+   `PULL HI` anywhere on it**, and `DI1`–`DI4` read **"Reserved"**. Four pages earlier,
+   §3.12.1 *Position (PT) Control Mode* shows all eight pulse pins and `DI1 = SON`.
+4. **p. 8-40**, `P1-01` (Mode and Control Command): *"Default: `0x000C` (for EtherCAT models),
+   **`0x000B` (for DMCNET models)**, `0x0000` (for other models)"*. `0B` is the DMCNET/CANopen
+   mode row; `00` is `PT`. A DMCNET drive ships in DMCNET mode, not in PT.
+
+⚠ **Where the seller's message is checkable, it is wrong**, which is the reason to weigh it
+lightly rather than a reason to be pleased:
+
+| seller's message | MANUAL p. 3-34 |
+|---|---|
+| "pin 43 (`HPULSE`)" | **43 is `PULSE`**; `HPULSE` is **38** |
+| "pin 36 (`HSIGN`)" | **36 is `SIGN`**; `HSIGN` is **46** |
+| "pin 41 (`Pulse`)" | 41 is **`/PULSE`**, the inverted half |
+
+The "500 kpps line driver / 200 kpps open collector" figures are real, but they are from the
+**series-wide** specification table on p. 11-1, which covers `L`, `U` and `M` as well. Quoting
+them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
+a reading of this model type.
+
+#### ✓ The free test that settles it at the machine
+
+This is a claim about a drive sitting on a bench, so it is testable without buying anything
+and without the gantry:
+
+1. Apply **control power only** — 220 V to `L1C` / `L2C`. Leave `R`/`S`/`T` unpowered, no
+   motor, no `CN1` wiring. ⚠ It is still 220 V; treat it as live.
+2. On the keypad, read **`P1-01`**. An `-F` should read **`0x000B`** (DMCNET).
+3. Try to set it to **`0x0000`** (`PT`). `P1-01` is marked `●` — *"not effective until
+   re-power"* — so power-cycle and read it back.
+
+If it reads back `0000` and the drive comes up in `PT`, the seller has a case and the next
+step is feeding it real pulses. **If it refuses, reverts, or alarms, the question is closed.**
+
+⚠ The reason to run it rather than argue: this project has been wrong before by reading one
+page confidently (§10.28 and §10.37 of `docs/udp-protocol.md` are both corrections of exactly
+that). Four pages agreeing is strong, and the drive itself is stronger.
 
 ⚠ There is no wiring or parameter that works around this. The three paths and why each
 is closed:

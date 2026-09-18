@@ -48,7 +48,30 @@ under `docs/`:
 
 ## Hardware — explicit decision, do not revisit without asking
 
-The owner has explicitly decided **not** to replace the motion hardware right now:
+⚠ **Corrected 2026-09-18.** This section used to open "the owner has explicitly decided
+**not** to replace the motion hardware right now". That is no longer true of the **gantry
+drive train**: all three gantry servos and their drives — X, Y1 and Y2 — have been replaced
+with **Delta ASD-A2-0421-F** drives and **ECMA-C20604RS** motors (owner, 2026-09-18). It is
+still true of the **controllers**, which is what the rest of this section is about. The
+change is logged in `docs/SAFETY-RESIDUALS.md` and detailed in `docs/HARDWARE-FINDINGS.md`
+§6, in that order, as the standing rule at the bottom of this file requires.
+
+⚠⚠ **Open and blocking: an `ASD-A2-0421-F` has no pulse input.** The `-F` suffix is the
+DMCNET fieldbus model; the manual's model-type table marks pulse input and analog input both
+unavailable on it. If the drives really are `-F`, the gantry board cannot command them by any
+means and they must be exchanged for `-L` or `-U`. Nothing downstream of this — wiring, gear
+ratios, the migrated `100 pulses/mm` — means anything until it is settled by reading the
+label. ⚠ Also: `STO` exists only on `A2-E`, which has no pulse input, so **no drive this
+machine can use adds a safety function**.
+
+⚠ The old drives' electronic gear ratio is what made `QsDsumaT9L = 100 pulses/mm` true, and
+it is gone. Until each new drive's `P1-44`/`P1-45` is set and **verified with a ruler**, every
+migrated coordinate — feeder positions, nozzle offsets, the initial stop position — is
+expressed in a unit this project cannot vouch for. And Y1 and Y2 must carry *identical*
+ratios: a mismatch twists the gantry, and `docs/HARDWARE-FINDINGS.md` §3 records that
+**nothing detects racking**.
+
+The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
   two separate subnets, each with its own UDP command port:
   | board | address:port | owns |
@@ -91,9 +114,11 @@ The owner has explicitly decided **not** to replace the motion hardware right no
   not yet mapped in our own firmware. Flag the *remaining* residuals in any
   safety-relevant code path; do not claim safety functions that are not fitted.
 
-Do not propose EtherCAT, CiA-402 drives, or other hardware replacement. If you
+Do not propose EtherCAT, CiA-402 drives, or replacing the **controllers**. If you
 believe the current hardware is a hard blocker for a specific requirement, say so
-explicitly and ask — don't route around it silently.
+explicitly and ask — don't route around it silently. ⚠ The servo drives are the one
+exception, and not by anyone's design: if they are `-F` they cannot be driven at all, and
+saying so is exactly the "say so explicitly and ask" this paragraph asks for.
 
 ## Adaptations already decided (do not re-litigate)
 

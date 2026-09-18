@@ -42,11 +42,25 @@ firmware.** The legacy controller reads it; we have not identified the pin. Unti
 `docs/SCHEMATIC-WORKSHEET.md` records it, `smt-firmware` must not claim to have read it,
 and `firmware-stm32f407` has no E-stop input configured.
 
-**2026-09-18 — one gantry servo and drive replaced with a Delta ASD-A2-0421-F /
-ECMA-C20604RS.** Owner's statement; full record in
-[HARDWARE-FINDINGS.md §6](HARDWARE-FINDINGS.md). ⚠ **Which axis is not yet stated**, so
-nothing in the codebase is edited on the strength of it — this entry exists so that the
-change is logged before any `⚠` note is touched, per the standing rule below.
+**2026-09-18 — all three gantry servos and drives replaced with Delta ASD-A2-0421-F /
+ECMA-C20604RS.** Owner's statement, in two parts the same day: first the model numbers, then
+"all three of them" when asked which axis. So X, Y1 and Y2 are all new. Full record in
+[HARDWARE-FINDINGS.md §6](HARDWARE-FINDINGS.md). This entry is logged **before**
+`CLAUDE.md`'s hardware paragraph is corrected, per the standing rule below; the correction
+goes in the same commit.
+
+⚠⚠ **Open and blocking: the `-F` model has no pulse input** (MANUAL p. 1-6). `A2-F` is the
+DMCNET fieldbus variant; pulse input and analog input are both `X`. If the label really reads
+`-F`, the gantry board cannot command these drives by any means, and they must be exchanged
+for `-L` or `-U`. Recorded here rather than only in the findings document because the
+resolution decides whether the machine moves at all.
+
+⚠⚠ **Racking is now a live path with no detector on it.** §"Residual: gantry racking is
+prevented by construction, but not detected" below assumed a fixed relationship between the
+two Y drives. That relationship was a setting inside drives that are no longer fitted. Until
+Y1 and Y2 are re-established with **identical** electronic gear ratios, a mismatch twists the
+gantry, and nothing — no sensor, no software — will notice. This does not add a register
+entry; it makes an existing one materially more likely to be exercised.
 
 Two safety-relevant properties of the new drive, read from the owner's copy of the manual:
 
@@ -64,6 +78,12 @@ Two safety-relevant properties of the new drive, read from the owner's copy of t
   horizontal, so this is a fact rather than a hazard; it is recorded because "does it have a
   brake" was an open question and is now answered, and because nothing holds the axis when
   power drops.
+- **No pulse-capable A2 variant has `STO`** (MANUAL p. 1-6: `STO` is `O` on `A2-E` only, and
+  `A2-E` has no pulse input). So the fitted hardware cannot be made to add a drive-level
+  safety function, whichever way the `-F` question resolves. ⚠ This is worth stating plainly
+  because "we fitted modern servo drives" invites the assumption that safety improved. It did
+  not. The E-stop is still the only thing that stops this machine, still single-channel, still
+  without external device monitoring or a guard interlock, and it still **needs a person**.
 
 ⚠ `SafetyResidual::AS_BUILT` is **unchanged** by this entry. Nothing here fits an existing
 residual and nothing here retires one. In particular

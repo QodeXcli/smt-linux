@@ -147,19 +147,90 @@ firmware has one Y axis or two.
 
 ## 6. Servo replacement — 2026-09-18 (owner)
 
-The owner has fitted a **Delta ASD-A2-0421-F** drive and **ECMA-C20604RS** motor (400 W,
-220 V, 60 mm frame) in place of one of the gantry servos.
+The owner has fitted **Delta ASD-A2-0421-F** drives and **ECMA-C20604RS** motors (400 W,
+220 V, 60 mm frame) in place of **all three** gantry servos — X, Y1 and Y2 (owner,
+2026-09-18, answering "which axis" with "all three of them").
 
 Everything in this section marked **MANUAL** is read out of the owner's own copy of
 `DELTA_IA-ASD_ASDA-A2_UM_EN_20230510`, with the page number given. That is a stronger
 source than anything else in this file, and it supersedes the guesses the section was
 first written from.
 
-⚠ **`CLAUDE.md` says the owner "has explicitly decided not to replace the motion hardware
-right now". That is no longer true**, and this entry is the record the project's own rule
-requires before that text is changed. ⚠ **Which axis — X, Y1 or Y2 — is not yet stated**, so
-the brief has not been edited: a correction that names the wrong axis is worse than a stale
-one that names none.
+⚠ **`CLAUDE.md` said the owner "has explicitly decided not to replace the motion hardware
+right now". That is no longer true of the gantry drive train** — the whole of it is new. The
+brief is corrected in the same commit as this entry, which is the order the project's own
+standing rule requires. What has *not* changed is the part that bullet was really about: both
+STM32 controller boards keep their factory firmware and are not being replaced.
+
+### ⚠⚠ STOP — an `ASD-A2-0421-F` has no pulse input at all (MANUAL p. 1-6)
+
+This is the first thing to check, before any 220 V goes anywhere, and it may mean the wrong
+part was bought three times over.
+
+The final letter of the drive model is the **Model Type**, and p. 1-6 tabulates what each
+type can do. Reading the **`F`** column:
+
+| capability | `L` | `U` | `E` | **`F`** | `M` |
+|---|---|---|---|---|---|
+| **Pulse Input** | O | O | X | **X** | O |
+| Analog Voltage Control | O | O | X | **X** | O |
+| DMCNET | X | X | X | **O** | X |
+| EtherCAT | X | X | O | X | X |
+| CANopen | X | X | X | X | O |
+| PR mode | O | O | O | O | O |
+| RS-485 (CN3) | O | O | X | O | O |
+| STO | X | X | **O** | X | X |
+
+**`A2-F` is the DMCNET fieldbus model. Pulse input is `X` — it does not accept step/dir.**
+The `CN1` connector still carries the `PULSE` / `SIGN` pins physically, because the pinout is
+shared across the series, but this drive will not act on them.
+
+So exactly one of two things is true, and a ten-second look at the label on the drive settles
+which:
+
+1. **The model was read or typed wrong** and the actual part is `ASD-A2-0421-`**`L`** or
+   **`U`**. Both take pulse input, and everything else in this section applies unchanged.
+   This is the likely case — `-L` is the ordinary pulse-command model.
+2. **It really is `-F`**, and the drives cannot be commanded by the gantry board at all.
+
+⚠ There is no wiring or parameter that works around case 2. The three paths and why each
+is closed:
+
+- **DMCNET** is Delta's proprietary motion bus and needs a Delta motion controller. The
+  gantry board emits step/dir over open-collector outputs; it has no fieldbus of any kind.
+- **PR mode** *is* supported on `-F`, but it selects among stored position registers using
+  digital-input bits. A pick-and-place needs arbitrary coordinates, and the board has no way
+  to express one.
+- **RS-485 on `CN3`** is supported on `-F`, but note 2 on the same page says PR parameters are
+  readable and writable by DMCNET only, and in any case nothing in this machine speaks
+  Modbus to a drive.
+
+In case 2 the drives have to be exchanged for `-L` or `-U`. That is a purchasing problem, not
+an engineering one, and it is much cheaper to discover before they are wired than after.
+
+⚠ One thing the same table settles regardless: **`STO` is available only on `A2-E`.** None
+of the pulse-capable variants has a Safe Torque Off input. So no drive this machine could
+plausibly use adds a safety function, and every residual below stands untouched: the E-stop
+remains single-channel, cuts the motor power path, has no external device monitoring and no
+guard interlock, and **needs a person** — nothing stops this machine automatically.
+
+### ⚠ Three axes, not one — what that changes
+
+`docs/HARDWARE-FINDINGS.md` §3 records three gantry motors, assigned X / Y1 / Y2 by
+inference. All three drives and motors are now new, which has consequences the single-axis
+version of this entry did not have:
+
+- **The §3 blocking question is definitively reopened.** "Is Y2 slaved to Y1 inside the servo
+  drive, or must the controller emit two synchronised pulse trains?" — whatever the answer
+  was, it was a setting inside a drive that is no longer fitted. It has to be decided and set
+  again, from scratch, on the new hardware.
+- ⚠⚠ **Y1 and Y2 must end up with byte-identical gear ratios.** If `P1-44`/`P1-45` differ
+  between the two Y drives, the two sides of the gantry travel different distances for the
+  same pulse count and **the gantry twists**. §3 already records that *nothing detects
+  racking* — no sensor, no software. A mismatched pair of parameters is therefore a
+  mechanical-damage path with no alarm on it.
+- **Nothing of the old calibration is anchored in hardware any more.** `QsDsumaT9L` was
+  confirmed against a capture taken with the old drives on all axes, not one.
 
 ### What carries over and what does not
 
@@ -243,8 +314,11 @@ pairs of the old motor, so **the old encoder cable cannot be reused even conduct
 conductor**.
 
 **Step/dir, `CN1` — open-collector NPN using the drive's own 24 V (MANUAL p. 3-45,
-option `C3-1`).** This is the option that matches the gantry board's outputs as §3
-establishes them (common positive, controller sinks):
+option `C3-1`).** ⚠ **This applies only if the drives turn out to be `-L` or `-U`.** On an
+`-F` there is nothing to wire here, because it does not accept pulse input at all — see the
+model-type finding above, which is the thing to settle first. Given a pulse-capable variant,
+`C3-1` is the option that matches the gantry board's outputs as §3 establishes them (common
+positive, controller sinks):
 
 | do | pins |
 |---|---|
@@ -278,7 +352,12 @@ then switching it off should be a recorded decision, not a commissioning shortcu
 
 **Command type (MANUAL p. 8-37).** `P1-00` defaults to `0x0002` = *pulse + symbol*, i.e.
 pulse/direction. That is already what the gantry board emits; no change needed. Confirm
-`P1-01` is the `PT` position mode before trusting it.
+`P1-01` is the `PT` position mode before trusting it. (Same caveat: `P1-00` is meaningless on
+an `-F`.)
+
+**The rest of the model code (MANUAL p. 1-5).** `ASD-A2-`**`04`**`21-F`: `04` = 400 W,
+**`21` = 220 V single phase** — so the single-phase mains wiring above is the documented one
+for this part, not a simplification of a three-phase drawing.
 
 ### ⚠ The calibration consequence, which is the part that touches this project
 
@@ -339,21 +418,27 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
 
 ### Open
 
-1. **Which axis** was replaced. Still unanswered, and `CLAUDE.md` still cannot be corrected
-   without it.
-2. **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
+1. ⚠⚠ **Is the drive really `-F`?** Read the model label on the drive itself. `-F` has no
+   pulse input and cannot be driven by this machine at all; `-L` or `-U` can. Everything else
+   in this section is downstream of that answer. **This blocks all three axes, not one.**
+2. ~~Which axis was replaced.~~ **Answered 2026-09-18: all three — X, Y1 and Y2.**
+3. **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
    The manual narrows why this matters: the A2's open-collector options are **24 V only**
    (`C3-1`…`C3-4`; the 5 V option `C4-1` is line-driver and needs a differential source the
    gantry board does not have). So under `C3-1` the board's output transistors will stand off
    **24 V** and sink ~24 mA. If the old wiring was the 5 V option, those transistors may be
    5 V parts — **check before connecting**, or the first pulse is the last one.
-3. ~~Whether the new motor's `RS` suffix includes a holding brake.~~ **Answered 2026-09-18
-   from the manual: `R` = no brake, with oil seal.** Whether the *old* motor had one is still
+4. ~~Whether the new motor's `RS` suffix includes a holding brake.~~ **Answered 2026-09-18
+   from the manual: `R` = no brake, with oil seal.** Whether the *old* motors had one is still
    unrecorded.
-4. The `Y2 slaved to Y1?` question of §3 is **reopened** if the replaced axis is Y1 or Y2:
-   electronic gearing set inside the old drive does not survive into the new one.
-5. **`L`, the belt travel per motor revolution** — see the gear-ratio arithmetic above. This
-   is now the single blocking measurement for the axis to move on a trustworthy scale.
-6. **Is the workshop supply 220 V or 110 V?** Raised by the owner's 2026-09-18 message. The
-   drive's floor is 170 V; on a 110 V supply a step-up transformer is mandatory. Settled by
-   a meter across the incoming pair, not by the nameplates.
+5. ⚠ **`Y2` slaved to `Y1`, or two synchronised pulse trains?** §3's blocking question, now
+   definitively reopened — all three drives are new, so whatever was set inside the old ones
+   is gone. Y1 and Y2 must also end up with identical gear ratios or the gantry racks, and
+   nothing detects racking.
+6. **`L`, the belt travel per motor revolution** — see the gear-ratio arithmetic above. Needed
+   **per axis**: X and Y may well run different pulleys, so this is two or three measurements,
+   not one.
+7. **Is the workshop supply 220 V or 110 V?** Raised by the owner's 2026-09-18 message. The
+   drive's floor is 170 V; on a 110 V supply a step-up transformer is mandatory — and sized
+   for three drives, not one. Settled by a meter across the incoming pair, not by the
+   nameplates.

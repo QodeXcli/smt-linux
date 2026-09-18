@@ -225,6 +225,66 @@ is closed:
   readable and writable by DMCNET only, and in any case nothing in this machine speaks
   Modbus to a drive.
 
+#### Why `-F` was chosen, and why `-L` gives the same thing
+
+⚠ **This was not a careless purchase.** The owner picked `-F` deliberately (2026-09-18):
+*"I bought this `F` because it supports a digital scale"* — a linear glass scale closing the
+position loop on the axis itself instead of on the motor shaft. On a belt-driven gantry that is
+a genuinely good idea, and it is the right instinct for a machine whose whole point is
+precision.
+
+The reasoning is sound and the conclusion does not follow, because **full-closed loop is not
+an `-F` feature**:
+
+| | `L` | `U` | `E` | `F` | `M` |
+|---|---|---|---|---|---|
+| Full-closed loop control (`CN5`) | **O** | **O** | O | O | O |
+| Pulse Input | **O** | **O** | X | **X** | O |
+
+MANUAL p. 1-6 marks full-closed loop available on **all five** model types, and the connector
+overview on p. 3-4 lists `CN5` explicitly as a connector of "`ASDA-A2-L`, `-M`, `-U`". What
+`-F` *uniquely* adds is note 1 on the same page: *"In PR mode, only A2-F supports full-closed
+loop control function."* — full-closed loop **in PR mode**.
+
+⚠ And PR mode is the one thing this machine cannot use, because it selects among stored
+position registers by DI bits and cannot express an arbitrary coordinate.
+
+⚠⚠ Worse, the parameter that switches the feature on, **`P1-74` (Full-closed Loop Control
+of Linear Scale), is listed `Control Mode: PT`** (MANUAL p. 8-85) — the external-pulse
+position mode. The feature the `-F` was bought for is configured in exactly the mode the `-F`
+does not have.
+
+**So exchanging for `-L` loses nothing that was wanted.** It keeps the linear scale and adds
+the pulse input the gantry board needs.
+
+#### What the scale itself has to be (MANUAL p. 3-63, §3.8)
+
+`CN5` is a 9-pin connector taking **differential A / B / Z**:
+
+| pin | signal | | pin | signal |
+|---|---|---|---|---|
+| 4 | `Opt_A` | | 5 | `Opt_/A` |
+| 3 | `Opt_B` | | 2 | `Opt_/B` |
+| 9 | `Opt_Z` | | 1 | `Opt_/Z` |
+| 8 | `+5V` (300 mA) | | 6, 7 | `GND` |
+
+⚠ The manual's own notes constrain the purchase: *"It only supports AB phase signal and the
+encoder of 5V, 300 mA."* So the scale must be a **5 V differential incremental A/B/Z** type.
+A 1 Vpp analogue scale will not work, and neither will a serial one (BiSS, EnDat, Fanuc).
+Maximum useful resolution is the same 1,280,000 pulse/rev the drive uses internally.
+
+#### ⚠ What a linear scale does and does not do for racking
+
+Closing the loop on the axis removes one *cause* of gantry racking — belt slip or lost motion
+on one side, which the motor encoder cannot see. That is a real gain.
+
+⚠ It adds **no detector of the twist itself.** Each Y drive would close its own loop on its
+own scale, against its own commanded position; nothing compares Y1's position with Y2's.
+A commanded mismatch still racks the gantry and still nothing notices. The residual in
+`docs/SAFETY-RESIDUALS.md` is unchanged, and a scale must not be read as retiring it.
+
+#### The exchange
+
 **The drives have to be exchanged for `ASD-A2-0421-L` or `-U`.** That is a purchasing
 problem, not an engineering one.
 
@@ -454,9 +514,11 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
 
 ### Open
 
-1. ~~Is the drive really `-F`?~~ **Answered 2026-09-18 from the label: yes.** The three drives
-   are unusable on this machine and must be exchanged for `-L` or `-U`. **This is the blocking
-   item for the whole gantry.**
+1. ~~Is the drive really `-F`?~~ **Answered 2026-09-18 from the labels: yes**, on two
+   separately photographed units (`A20421FW17210675` v01.747, and `A20421FW15205138` v01.746).
+   The drives are unusable on this machine and must be exchanged for `-L` or `-U`, which keeps
+   the linear-scale capability they were bought for. **This is the blocking item for the whole
+   gantry.**
 2. ~~Which axis was replaced.~~ **Answered 2026-09-18: all three — X, Y1 and Y2.**
 3. ⚠ **Which voltage option** the old control wiring used — 5 V (pins 5 & 6) or 24 V (pin 7).
 

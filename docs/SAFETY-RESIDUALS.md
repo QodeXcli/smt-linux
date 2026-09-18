@@ -68,7 +68,15 @@ two Y drives. Two things changed on 2026-09-18, in opposite directions:
   holds.
 
 Until Y1 and Y2 are re-established with **identical** electronic gear ratios, a mismatch
-twists the gantry, and nothing — no sensor, no software — will notice. This adds no register
+twists the gantry, and nothing — no sensor, no software — will notice.
+
+⚠ **A linear scale does not retire this.** The owner's plan is full-closed loop with a glass
+scale per axis (which is why the `-F` was bought). That removes one *cause* of racking — belt
+slip and lost motion, which a motor encoder cannot see — and it is worth having. It adds **no
+detector of the twist**: each Y drive closes its own loop on its own scale against its own
+commanded position, and nothing compares Y1 with Y2. Written down here because "we added
+encoders on the axes" is exactly the kind of improvement that gets mistaken for a safety
+function. This adds no register
 entry; it removes a hedge from an existing one and makes it materially more likely to be
 exercised. ⚠ Per the standing rule, that is a hazard note becoming **more** definite on
 confirmed evidence, never less.

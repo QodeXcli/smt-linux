@@ -280,12 +280,86 @@ then capped in software.
    fixes — tuning, notch filters, low-speed smoothness — and this option is the one that gives
    that up.
 
-### What decides it
+### The actual candidate (listing, 2026-09-18) — and the one number that could invert it
 
-§3c's scope measurement on `PA0` / `PA3` / `PA4`. **It decides whether any faster motor is
-worth buying at all**, because it says how many pulses per second the board can actually
-produce. Buying a higher-rpm motor before that reading is buying a number the controller may
-be unable to use.
+The owner sent the listing: **`60伺服600W套装3000转1.91NM`** — a 600 W kit, not 700 W.
+
+| | old `60E7L-M01330` | candidate |
+|---|---|---|
+| power | 0.4 kW | 0.6 kW |
+| **rated torque** | 1.27 N·m | **1.91 N·m** (+50%) |
+| **rated speed** | 3000 r/min | **3000 r/min** — unchanged |
+| flange | 60 mm | **60 mm** |
+| current | 2.6 A | 4 A |
+| encoder | unrecorded | 17-bit **magnetic** |
+| **rotor inertia** | **unrecorded** | **0.65×10⁻³ kg·m²** |
+| shaft | unrecorded | Ø14 mm, key 5×20, length 28 mm |
+
+✅ **Three worries from the section above are answered by the listing itself.** It is
+**3000 r/min**, so it is the torque case and not the rpm case — no extra pulses per second are
+needed. It is a **60 mm flange**, so the 80 mm re-plating risk is gone. And it lists
+**position mode with a pulse signal cable included**, so unlike the `-F` it takes pulses.
+
+⚠⚠ **But `0.65×10⁻³ kg·m²` of rotor inertia is the number to stop at.** On a ball-screw
+axis the reflected load is *small*, so the **rotor can dominate the total**, and then more
+torque does not mean more acceleration. Estimating the load for this machine — 10 mm lead,
+~15 kg moving mass, a ~Ø16×600 mm steel screw:
+
+```
+J_mass  = m(lead/2π)^2        ≈ 0.038e-3
+J_screw = ½mr^2               ≈ 0.030e-3
+J_coupling                    ≈ 0.020e-3
+J_load                        ≈ 0.088e-3 kg·m²   — far below either rotor
+```
+
+Angular acceleration is `τ / (J_rotor + J_load)`:
+
+| | `J_total` | α (rad/s²) |
+|---|---|---|
+| old, **if** its rotor is 0.25×10⁻³ | 0.34×10⁻³ | **3750** |
+| old, **if** its rotor is 0.45×10⁻³ | 0.54×10⁻³ | 2360 |
+| new 600 W, rotor 0.65×10⁻³ | 0.74×10⁻³ | **2590** |
+
+⚠⚠ **So if the old motor's rotor is around 0.25×10⁻³, the 600 W accelerates roughly 30%
+*slower* despite 50% more torque** — it spends the extra torque turning its own rotor. If the
+old rotor is nearer 0.45×10⁻³ it is a small gain instead. **The whole comparison turns on one
+figure nobody has: the old motor's rotor inertia.**
+
+⚠ These are estimates from assumed mass and screw dimensions, not measurements. They are the
+right *shape* of the calculation; redo them with the real numbers before ordering.
+
+> **Ask the supplier two things: the old motor's rotor inertia, and whether a
+> low-inertia 600 W variant exists.** On a short-move gantry a low-inertia motor of modest
+> torque beats a high-inertia one of greater torque.
+
+### ⚠ And the complaint was never about torque
+
+§3c records why the servos were replaced: *"healthy, but their precision was low"* — and the
+noise. **Neither is a torque problem or a speed problem.** This candidate buys torque, which
+was not the complaint; it keeps the same drive generation, which is where the noise most
+likely came from; and its 17-bit **magnetic** encoder is resolution, not accuracy — and §3c
+already showed the encoder was never the limit, because the command step is 10 µm.
+
+⚠ The listing's **"精确 0.01mm"** is marketing: 0.01 mm is exactly the existing command step,
+and the figure is given with no definition of what is being measured.
+
+### Four things to check before ordering
+
+1. ⚠ **The old motor's rotor inertia** — the calculation above turns on it.
+2. ⚠ **Shaft and mounting**: Ø14 mm, key 5×20 mm, 28 mm long, 60 mm flange, ~49 mm bolt
+   square, 50 mm pilot. **Measure the old motor and compare all five** — the flange matching
+   does not guarantee the shaft does.
+3. **Is it the same brand as the old drive?** If it is, §3's documented `CN1` guide
+   (`5#`/`6#` `5V+`, `21#` pulse−, `22#` direction−, or `7#` `24V+`) applies and the wiring
+   risk is **zero** — which is this option's real advantage over the Delta.
+4. **4 A against 2.6 A** — check the panel wiring and breaker for three of them.
+
+### What decides the rest
+
+§3c's scope measurement on `PA0` / `PA3` / `PA4`. It says how many pulses per second the board
+can actually produce, which bounds what **any** motor can deliver here. ✓ This candidate does
+not depend on it — at 3000 r/min it asks no more of the wire than today's motor does — but
+anything faster would.
 
 ## ⚠ 3d. The control cables were cut (2026-09-18) — what that costs and what it does not
 

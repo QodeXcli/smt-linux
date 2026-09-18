@@ -71,7 +71,10 @@ The current type would either forbid legal states or fail to forbid illegal ones
 |---|---|---|
 | Model | CONFIRMED | `60E7L-M01330`, Haijie Jiachuang. `Tn 1.27 N·m`, `Pn 0.4 kW`, `Un 220V`, `In 2.6A`, 60 mm flange. |
 | Closed loop | CONFIRMED | An encoder connector is present on the motor body. |
-| Drive coupling | CONFIRMED | Timing-belt pulley on the shaft. |
+| Drive coupling | ⚠ **CORRECTED 2026-09-18** | **Ball screw, not a belt drive.** The row used to read "timing-belt pulley on the shaft" and stopped there, which was half the chain and led to the wrong half. See below. |
+| Full drive train | CONFIRMED 2026-09-18 | **motor → timing belt (reduction) → ball screw → linear guide rail.** Photographed: the belt is the motor-to-screw reduction; the *linear* drive is the screw. |
+| Home / limit sensor | CONFIRMED 2026-09-18 | A slotted optical interrupter of the OMRON `EE-SX67ₓ` pattern (label reads `EE-SX67?-WR`), mounted on the rail bracket. |
+| ⚠ Corrosion | CONFIRMED 2026-09-18 | Heavy rust on the structural member **immediately beside the rail and screw**. See the note below — this is an accuracy problem, not a cosmetic one. |
 | Three motors present | CONFIRMED | Owner's observation, and the board silkscreen below names three axes. |
 | Assignment X / Y1 / Y2 | **CONFIRMED 2026-09-18** | Photographed board silkscreen: `X 軴`, `Y 軴 1`, `Y 軴 2`, three separate headers. Was INFERRED "standard for a wide gantry"; the guess was right, and it is now read rather than assumed. |
 | Y1 and Y2 are separately wired | CONFIRMED | Each of the three has **its own 4-pad header and its own 4-conductor bundle**. They are not one signal fanned out at the board. |
@@ -105,6 +108,63 @@ existing control cable settles it: a common wire landing on pins 5 & 6 means the
 one landing on pin 7 means 24 V. That answer decides the new drive's wiring and, on a 24 V
 input, whether a current-limiting arrangement is required.
 
+### ⚠ The gantry is ball-screw driven — corrected 2026-09-18 (owner)
+
+The owner's words: *"the gantry is not belt-driven, it has a screw attached to it."* The
+photographs settle the whole chain:
+
+> **motor → timing belt (reduction) → ball screw → linear guide rail**
+
+⚠ The belt is real, which is why the old row was half-right and therefore misleading: it is
+the **reduction between motor and screw**, not the linear drive. Everything this document
+reasoned "on a belt gantry" has to be re-checked against a screw, and two conclusions move.
+
+**Speed — the ceiling is lower, and it is mechanical.** A ball screw trades speed for
+stiffness. At the motor's rated 3,000 r/min, a 10 mm lead at 1:1 gives **500 mm/s**; a 5 mm
+lead gives 250 mm/s; any belt reduction lowers it further.
+
+⚠ That makes the open-collector pulse ceiling even less of a constraint than §6 already
+said: at 100 pulses/mm and 500 mm/s the link carries **50 kpps against a 200 kpps limit** —
+four times the headroom. **The screw lead and the motor's rated speed are the ceiling on this
+machine's placement rate, and no control bus changes either.**
+
+**Precision — better than assumed, which cuts both ways.** A preloaded ball screw has no belt
+stretch and no tooth slip, so the mechanics are stiffer and more repeatable than this document
+assumed. ⚠ The same fact shrinks what a linear scale can add (see §6).
+
+**The `L` measurement is unchanged.** `L` is now *screw lead × belt reduction*, two unknowns
+instead of one — but marking the **motor** shaft, turning it exactly one revolution by hand
+and measuring the carriage travel measures the whole chain at once and needs neither factor.
+
+✓ **And it gives a sanity check the belt assumption could not.** Screw leads come in round
+numbers, so the resulting gear ratio should be clean:
+
+| screw lead | belt | `P` (pulses/rev) | `P1-44 / P1-45` |
+|---|---|---|---|
+| 10 mm | 1:1 | 1000 | **1280 / 1** |
+| 5 mm | 1:1 | 500 | **2560 / 1** |
+| 20 mm | 1:1 | 2000 | **640 / 1** |
+| 10 mm | 2:1 | 500 | **2560 / 1** |
+
+If the measured `L` produces an ugly ratio, the measurement is wrong — re-measure before
+trusting it.
+
+### ⚠⚠ Rust on the structure beside the rail and screw (2026-09-18)
+
+The same photograph shows heavy corrosion on the structural member **immediately alongside the
+linear rail and the ball screw**. The screw's own raceway still looks bright, but the metal
+next to it does not.
+
+This is not cosmetic on this machine. Rust migrating onto a rail raceway or into a ball nut
+costs exactly the thing this whole project exists to chase: **rail pitting destroys both
+positional repeatability and bearing life**, and it does so gradually, so it will look like a
+calibration that keeps drifting rather than like a mechanical fault.
+
+**Before commissioning:** clean and re-lubricate the screw and both rails, and inspect the
+raceways for pitting under a light. ⚠ A gantry whose rail is pitted will not hold a
+calibration no matter how good the drives, the bus or the software are — and it would be
+absurd to argue about EtherCAT over a machine that is rusting.
+
 ### ⚠ Gantry racking is a mechanical-damage hazard
 
 ⚠ **The condition this note was hedged on is now met** (2026-09-18). `Y 軴 1` and `Y 軴 2`
@@ -125,6 +185,30 @@ separate Y headers, so it **emits two**. The firmware has two Y axes, not one.
 out for wiring convenience. **Two minutes with an ohmmeter settles it**: continuity between the
 corresponding pads of `Y 軴 1` and `Y 軴 2`, board unpowered. Continuous = one channel;
 open = two. Do this before writing any code that assumes two.
+
+## ✓ 3b. Eight heads — the first migrated number checked against the machine (2026-09-18)
+
+A photograph of the head assembly confirms what `smt_contract::head` already models. Counted
+directly: **8 valves on the manifold, 8 clear tubes, 8 stepper motors, 8 nozzle tips**. The
+head's own PCB is silkscreened **`八头贴`** — `八` is *eight*.
+
+`HeadBank::as_built()` builds `HEAD_POSITIONS` = **8** heads from `xzsj.txt`, and it has been
+right all along. ⚠ This matters beyond the number itself: it is **the first migrated value in
+this project to be checked against the physical machine and found correct.** Every other
+migrated figure — the nozzle offsets, the place heights, `gdsj.txt`'s `156` — is still on the
+report's word alone.
+
+⚠ Note the asymmetry it does *not* resolve: the **protocol and the board support twelve**
+(`00<steps><A…N>`, twelve rotations, two valve banks of twelve). The **machine is fitted with
+eight**. Both are true, and code that confuses "what the wire can address" with "what is
+bolted on" will index a nozzle that is not there.
+
+⚠ **One thing to check while the cover is off.** `xzsj.txt` says head **5 carries no nozzle**
+(`NozzleFitment::None`) and heads **7 and 8 are masked** by the operator's 吸嘴屏蔽 mask. In the
+photograph all eight positions appear to carry a tip. Either the file is stale or a nozzle was
+fitted since it was written. It is worth a look, because it changes the calibration work list
+— `awaiting_calibration()` currently returns heads **1, 2, 3, 4 and 6**, and a wrong list
+means measuring the wrong heads.
 
 ## 4. Consequences for the codebase
 
@@ -438,6 +522,13 @@ position loop on the axis itself instead of on the motor shaft. On a belt-driven
 a genuinely good idea, and it is the right instinct for a machine whose whole point is
 precision.
 
+⚠ **Revised 2026-09-18: this gantry is ball-screw driven, which shrinks the payoff.** The
+dominant error a linear scale corrects on a belt machine — stretch under acceleration and
+tooth slip — **does not exist on a preloaded ball screw**. What is left for a scale to catch
+is screw lead error (micron-class on a ground screw) and thermal growth. The reasoning behind
+the purchase was sound in general; on *this* mechanics the gain is smaller than it would have
+been. It remains worth having and it is not worth an unusable drive.
+
 The reasoning is sound and the conclusion does not follow, because **full-closed loop is not
 an `-F` feature**:
 
@@ -750,9 +841,11 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
    headers (§3). ⚠ Remaining: confirm with an ohmmeter that the two headers are not the same
    net, and note that Y1 and Y2 must still end up with **identical** gear ratios or the gantry
    racks, with nothing detecting it.
-6. **`L`, the belt travel per motor revolution** — see the gear-ratio arithmetic above. Needed
-   **per axis**: X and Y may well run different pulleys, so this is two or three measurements,
-   not one.
+6. **`L`, the travel per motor revolution** — see the gear-ratio arithmetic above. Needed
+   **per axis**, so two or three measurements, not one. ⚠ On a ball screw `L` is
+   *screw lead × belt reduction*, two unknowns rather than one — but the measurement is
+   unchanged and measures the whole chain at once, so it does not need either factor
+   separately.
 7. **Is the workshop supply 220 V or 110 V?** Raised by the owner's 2026-09-18 message. The
    drive's floor is 170 V; on a 110 V supply a step-up transformer is mandatory — and sized
    for three drives, not one. Settled by a meter across the incoming pair, not by the

@@ -244,6 +244,32 @@ The "500 kpps line driver / 200 kpps open collector" figures are real, but they 
 them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
 a reading of this model type.
 
+#### `-L` or `-U`? Either. Buy on availability, not on features (2026-09-18)
+
+The owner asked whether `ASD-A2-0421-U` is the better choice. `-U` is a strict superset of
+`-L`, so it is never *worse*; the two things this machine needs are identical on both:
+
+| | `L` | `U` | does this machine use it? |
+|---|---|---|---|
+| **Pulse Input** | O | O | **yes** — the whole point |
+| **Full-closed loop (`CN5`)** | O | O | **yes** — the linear scale |
+| RS-485 (`CN3`) | O | O | not today |
+| Analog voltage control | O | O | no |
+| DI expansion port (`CN7`) | **X** | **O** | **no** — `CN1` already has 8 DI, and three of them are being *disabled* |
+| E-Cam | **X** | **O** | **no** — `PR`-mode cam profiles (flying shear, rotary cutter); this gantry is commanded in `PT` |
+| `STO` | X | X | neither has it; only `A2-E` does |
+
+`CN7` is *"for ASDA-A2-U only"* (MANUAL p. 3-4, §3.10) and E-Cam is §7.11, headed *"A2-L does
+not support this function"*. Both are real capabilities and both are idle on this machine.
+
+**So: take whichever is in stock or cheaper, and do not pay a premium for `-U`.** If `-U` is
+the one available, that is a fine outcome and nothing downstream changes.
+
+⚠ **Whichever letter is chosen, buy all three the same.** Mixing `-L` and `-U` across X, Y1
+and Y2 is a maintenance trap, and on Y1/Y2 specifically the two drives must behave
+identically — §3 records that a mismatch between them twists the gantry and that **nothing
+detects racking**.
+
 #### The manual names the letters in plain words (MANUAL p. 1-16)
 
 Found while answering a later question, and it is the shortest statement of the whole matter

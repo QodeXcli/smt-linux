@@ -244,6 +244,52 @@ The "500 kpps line driver / 200 kpps open collector" figures are real, but they 
 them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
 a reading of this model type.
 
+#### The manual names the letters in plain words (MANUAL p. 1-16)
+
+Found while answering a later question, and it is the shortest statement of the whole matter
+— one line, directly under the model-type table:
+
+> **`L: pulse type`   `E: EtherCAT`   `F: DMCNET`   `M: CANopen`**
+
+`L` is *called* "pulse type". `F` is *called* "DMCNET". This is a fifth independent place,
+and it needs no interpretation at all.
+
+#### ⚠ Can the drives be reached over the gantry board's Ethernet port instead? (2026-09-18)
+
+The owner asked whether the pulses could come through the network port on the STM32 board,
+which is a reasonable thing to ask when both the board and the drive have an RJ45 on them.
+**No, for three separate reasons, each sufficient on its own.**
+
+1. **The board's Ethernet port is the host uplink, and no motion leaves through it.**
+   `192.168.1.116:1000` is where this software *sends intent* in the vendor's ASCII datagrams.
+   The step/dir pulses are generated inside the STM32 and leave on the `X 軴` / `Y 軴 1` /
+   `Y 軴 2` headers (§3). There are no pulses on the network port to redirect.
+
+2. ⚠ **DMCNET's RJ45 is not Ethernet.** This is the trap in the question. MANUAL §3.9.2
+   (p. 3-66): `CN6` is *"a standard RJ45 connector"*, but its pins are `DMCNET_1A` / `DMCNET_1B`
+   and `DMCNET_2A` / `DMCNET_2B` — **two differential bus lines at up to 20 Mbps**, Delta's
+   proprietary motion bus, connecting to *"the host controller or motion control card"*. It is
+   not TCP/IP, not Ethernet, not EtherCAT. A PC NIC or a switch cannot speak it. The RJ45
+   shell is the only thing the two connectors share.
+
+3. **Neither board will be reflashed** — this project's own standing decision (`CLAUDE.md`),
+   taken because the head board's image could not be read out for backup and Gate 3 of
+   `docs/commissioning-gates.md` forbids erasing an unbacked-up chip. So even if an STM32
+   could be made to bit-bang a 20 Mbps differential motion bus, we have decided not to touch
+   its firmware.
+
+**What would actually work, cheapest first:**
+
+| | what it costs | verdict |
+|---|---|---|
+| **A. Exchange the drives for `-L` or `-U`** | three drives | ✅ Everything already planned works unchanged. Motors stay, linear-scale plan stays, `C3-1` wiring stays. |
+| **B. Add a Delta motion controller that speaks DMCNET** | a Delta PLC / motion card, plus a new integration | ⚠ Genuinely works — it is what the `-F` is built for — but the gantry board stops doing motion and a second vendor's controller takes over X/Y1/Y2. More expensive than exchanging three drives, and a different project. Named here rather than proposed, per `CLAUDE.md`: a hardware blocker gets said out loud and asked about, not routed around. |
+| **C. RS-485 / Modbus on `CN3`** | nothing | ❌ Closed by the manual. `-F` does have RS-485, but note 1 on p. 1-16 reads *"You can only read PR parameters through communication in DMCNET mode."* And even where Modbus position writes work on an A2, they are register writes at tens of Hz — not the coordinated interpolated motion a placement gantry needs. |
+
+⚠ If exchange turns out to be impossible because the units are 2015/2017 stock, the `-F`
+drives still have real resale value to anyone running a Delta DMCNET or CNC system. That is a
+commercial route to the same place, not an engineering one.
+
 #### ⚠ Round two, 2026-09-18: the seller's own pin numbers changed
 
 Pressed, the seller replied that the claim *"is directly confirmed in Delta's official

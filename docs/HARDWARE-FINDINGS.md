@@ -244,6 +244,43 @@ The "500 kpps line driver / 200 kpps open collector" figures are real, but they 
 them establishes nothing about `-F`. The message reads as generic ASDA-A2 text rather than as
 a reading of this model type.
 
+#### ⚠ Round two, 2026-09-18: the seller's own pin numbers changed
+
+Pressed, the seller replied that the claim *"is directly confirmed in Delta's official
+documentation"* and cited Chapter 6 (Control Modes of Operation), Chapter 11
+(Specifications), parameter `P1-00`, and a Delta Brazil support page. Two things are worth
+recording, because both are checkable without trusting either side.
+
+**First, the pin numbers moved between the two messages, and the seller called them the
+same.** Message 2 says *"PULSE (41), /PULSE (43), SIGN (37), /SIGN (36) — exactly the pins I
+gave you before"*:
+
+| pin | seller, msg 1 | seller, msg 2 | MANUAL p. 3-34 |
+|---|---|---|---|
+| 41 | `Pulse` | `/PULSE` | **`/PULSE`** |
+| 43 | `HPULSE` | `PULSE` | **`PULSE`** |
+| 36 | `HSIGN` | `/SIGN` | **`SIGN`** |
+| 37 | `Sign/Direction` | `SIGN` | **`/SIGN`** |
+
+The two messages **contradict each other** on pins 43 and 36, and message 2 inverts all four
+`PULSE`/`SIGN` assignments relative to the manual. A source reading p. 3-34 cannot give two
+different answers for the same pin; a source generating plausible text can. That is not proof
+the conclusion is wrong — it is a reason to want the drive tested rather than the argument
+continued.
+
+**Second, every citation offered is series-level, and the question is model-type-level.**
+
+| cited | what it actually covers |
+|---|---|
+| Ch. 6, Control Modes of Operation | what `PT`, `PR`, `S`, `T` *are*, for the series. It does not map modes to model types — that is Chapter 1's job, and Chapter 1 is p. 1-6. |
+| Ch. 11, Specifications | the table is headed **"11.1.1 ASDA-A2 220V Series"** and spans 100 W to 15 kW. One row per power rating, none per model type. |
+| `P1-00` values 0 / 1 / 2 | correct, and present in the parameter table for every model. Holding a parameter is not holding the hardware path behind it. ⚠ The parameter that *does* distinguish by model type — `P1-01`, default `0x000B` for DMCNET models — goes unmentioned. |
+| Delta Brazil support page, "ASDA-A2 series" | series-level again, by its own wording. |
+
+⚠ **None of the four mentions model type at all**, and none addresses the `F` column of
+p. 1-6, note ∗6 on p. 3-74, the `CN1` block of §3.12.5, or the `P1-01` default. Those are
+still unanswered rather than rebutted.
+
 #### ✓ The free test that settles it at the machine
 
 This is a claim about a drive sitting on a bench, so it is testable without buying anything
@@ -255,8 +292,23 @@ and without the gantry:
 3. Try to set it to **`0x0000`** (`PT`). `P1-01` is marked `●` — *"not effective until
    re-power"* — so power-cycle and read it back.
 
-If it reads back `0000` and the drive comes up in `PT`, the seller has a case and the next
-step is feeding it real pulses. **If it refuses, reverts, or alarms, the question is closed.**
+If it refuses, reverts, or alarms, **the question is closed.** If it reads back `0000`, go on
+to the physical half, which needs no motor and no main power either:
+
+4. Set **`P0-02 = 4`** — *"Input pulse number of pulse command (before the scaling of
+   electronic gear ratio)"* (MANUAL p. 4-6). `P0-02 = 6` shows the same thing as a frequency
+   in Kpps and is a useful cross-check.
+5. Jumper **`VDD (17)` → `PULL HI_S (35)`** and tap a wire repeatedly between
+   **`/PULSE (41)`** and **`COM− (45)`**. Each contact closure is a burst of (bouncy) pulses,
+   which is all this test needs.
+6. Watch the counter.
+
+**A moving counter means the drive is receiving pulses, and this project was wrong.** A
+counter that stays at zero however long the tapping continues means there is no pulse path,
+and no amount of documentation on either side outranks that.
+
+⚠ This is the whole argument reduced to a number on a keypad, with no motor turning and no
+way for either party to be talked out of the result.
 
 ⚠ The reason to run it rather than argue: this project has been wrong before by reading one
 page confidently (§10.28 and §10.37 of `docs/udp-protocol.md` are both corrections of exactly

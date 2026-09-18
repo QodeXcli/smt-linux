@@ -969,10 +969,30 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
    board's outputs really are 5 V parts, a `-L` drive still cannot simply be wired to them:
    pulling a 5 V transistor up to the drive's 24 V `VDD` is how you destroy it.
 
-   **Measure before connecting anything.** Machine powered, axis idle, meter from each of the
-   four conductors to the board's ground: a conductor sitting near 5 V is the 5 V common, near
-   24 V is the 24 V common. ⚠ Do not improvise a resistor network to bridge 5 V to 24 V on
-   machinery this size — if it comes back 5 V, say so and it gets solved as its own problem.
+   **Measure before buying anything.** Machine powered, axis idle, meter from each of the four
+   conductors at the `X 軴` header to board ground: a conductor sitting near 5 V is the 5 V
+   common, near 24 V is the 24 V common. ✓ With the cables cut at the drive end the board pads
+   are more accessible than before, not less.
+
+   ⚠ **Softening an earlier over-caution in this document.** It said "do not improvise a
+   resistor network … it gets solved as its own problem", which reads as though a 5 V answer
+   were a dead end. It is not, and the distinction matters:
+
+   - ❌ A **resistor divider** on a 100 kpps pulse line is genuinely bad — it degrades edge
+     speed, adds no isolation, and turns a timing problem into a noise problem.
+   - ✅ An **off-the-shelf opto-isolated 5 V → 24 V signal converter** (DIN-rail, sold for
+     exactly this job) is **ordinary industrial practice**, cheap, and is what an integrator
+     fits without a second thought.
+
+   ⚠ Also worth noting rather than acting on: the spec table (p. 11-1) lists the
+   open-collector input as **"24V (Max.)"** and **"< 25 mA"** — both *maxima*, not
+   requirements. Feeding `PULL HI` from 5 V would put roughly 3.6 mA through the internal
+   1 kΩ + 51 Ω into the opto, which is low but not obviously out of range. **That is a
+   question for Delta or for a bench test, not something to assume** — the manual only ever
+   draws 24 V there.
+
+   So a 5 V result costs **one small module per axis**, not a redesign. Neither answer is a
+   dead end, and the measurement is what turns a purchase into a decision.
 4. ~~Whether the new motor's `RS` suffix includes a holding brake.~~ **Answered 2026-09-18
    from the manual: `R` = no brake, with oil seal.** Whether the *old* motors had one is still
    unrecorded.

@@ -548,6 +548,12 @@ silently assumes **both drives translate an identical pulse train into identical
 direction or gear-ratio parameter set differently on the two `Y` drives breaks that
 assumption from inside, where no code this project writes can see it.
 
+⚠ **Extended the same day**, after the owner asked whether the **encoder** data pair could be
+swapped on one motor instead: it is the same positive-feedback hazard from the other side, it
+risks scrambling `U`/`V`/`W` commutation into a symptom indistinguishable from the `X` fault
+being chased, and the encoder board lives inside the motor housing. ⚠ The encoder **type** on
+`60E7L-M01330` is not recorded here — conductor count settles it — and was not guessed.
+
 ### What the drive displays actually read
 
 Read off the owner's photograph, rotated 90° and contrast-boosted (the drives are mounted on

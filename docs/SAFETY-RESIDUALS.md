@@ -537,6 +537,36 @@ Direction is changed by the drive's own rotation-direction parameter, or by the 
 signal. Nowhere else. Recorded here rather than only in the hardware notes because the
 failure it prevents is a moving-machine one.
 
+### ⚠⚠ Nor by swapping the encoder's data pair — it is the same hazard from the other side
+
+Asked, the same day, whether the **encoder** wires could be swapped on one motor instead. No,
+and for the same reason inverted: swapping `A+` with `A−` reverses the count the drive sees
+**without** reversing the power stage, so the position loop becomes positive feedback exactly
+as a phase swap does. One inverts power without feedback; the other inverts feedback without
+power; both arrive at a runaway or an instant alarm.
+
+Two further costs specific to the encoder side, neither of which the phase case has:
+
+- **Commutation.** If these motors carry an incremental encoder with `U`/`V`/`W` commutation
+  lines, those lines tell the drive **where the rotor is** so it can energise the right
+  winding. Scrambled, the drive energises the wrong ones: the motor buzzes, heats and does
+  not turn — which is indistinguishable from the `X` symptom now under investigation, and
+  would mask it. If instead the encoder is serial/absolute, there is no direction to swap at
+  all and inverting the data pair merely kills the link.
+- **The encoder is inside the motor.** The connector carries `+5 V`. A wrong pairing can put
+  it on a data line or short the supply, and the encoder board is in the motor housing — so
+  the failure mode is a **replacement motor**, from a stock of three.
+
+⚠ The encoder type on `60E7L-M01330` is **not recorded in this repository** and was not
+guessed: a 4–6 conductor cable is serial, a 10–15 conductor one is incremental with
+commutation. Counting them is the prerequisite to discussing this at all.
+
+**Recorded because it was proposed and declined, not because it was done.** Every legitimate
+way to change direction — the drive's rotation parameter, or the `DIR`/`SIGN` signal — is
+reversible, readable by the next person, and leaves the motor's own wiring standard. A motor
+with re-ordered encoder conductors is a motor nobody can diagnose later, which is the physical
+form of the fabricated calibration this project refuses elsewhere.
+
 ### ⚠ Counter-rotation may be correct — and the commissioning check assumes it might be
 
 §3 records the gantry as **ball-screw driven, one screw per side** (confirmed 2026-09-18).

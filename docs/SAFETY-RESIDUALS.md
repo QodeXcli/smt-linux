@@ -606,3 +606,56 @@ check, and the E-stop stops the motors without knowing the gantry racked.
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-09-19 (later) — the drives report the counter-rotation, and a clip that may show racking
+
+A 5.29 s video of the three drive faces during an **XY home** (`HARDWARE-FINDINGS.md` §3f).
+Two things in it belong here rather than only in the hardware notes.
+
+### ⚠⚠ Both Y motors ran without stopping for the whole clip
+
+Neither stops. If the couplings were **open** — which this project has been asking for — that
+is expected and harmless: the gantry does not move, the home sensor never sees it, and a free
+motor spins until told otherwise. If they were **closed**, the gantry was **racked for five
+seconds** by two motors pulling against each other at full torque.
+
+⚠ And nothing would have said so. The racking entry above records that detection waits on both
+Y encoders reaching the MCU; until then a racking event produces **no alarm, no stop and no
+log** — only wear. This is the first occasion on which that residual has had a plausible live
+instance rather than a hypothetical one, which is why it is recorded as an entry and not as a
+note. The owner was asked the coupling question **first**, ahead of the diagnosis, because one
+of the two answers calls for stopping rather than for more measurement.
+
+**Unresolved at the time of writing.** If the answer is "closed", the rails and screws want
+inspecting before the machine is trusted, and §3's existing rust finding makes that inspection
+overdue on its own.
+
+### ✓ The gear halves of the parameter concern match; the direction halves do not
+
+The entry above warned that "prevented by construction" assumes **both drives translate an
+identical pulse train into identical motion**, and named the direction parameter and the
+electronic gear ratio as the two ways that assumption can fail unseen. The video speaks to
+both:
+
+- Both Y drives display the **same live magnitude** (`190`, jittering `189`/`191` frame to
+  frame, so a measurement and not a stored value). Equal readings under one shared pulse
+  train mean the **electronic gear ratios agree** — unequal ratios would show as unequal
+  numbers. ✓ That half of the concern is evidenced.
+- The lower drive shows a **minus sign** the upper does not. ✓ That half is confirmed present,
+  by the drives' own monitors rather than by eye.
+
+⚠ **This narrows the concern; it does not close it.** Equal displayed magnitude is *evidence*
+that the ratios agree, not a **readback of `P1-44`/`P1-45`** — a different pair of values that
+happened to produce the same output at this one speed would look identical here. The
+requirement stated above stands unchanged: the two Y drives' direction and gear parameters are
+to be **read back and compared by a person, and recorded**. Nothing about this video performs
+that check.
+
+⚠ Nor does it say the counter-rotation is a fault. Mirrored mounts on a two-screw gantry make
+opposite shaft rotation **correct**, and the zero-risk hand-turn test remains the only thing
+that settles it. Both couplings stay open until it is done.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.

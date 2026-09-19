@@ -589,6 +589,73 @@ Both roots of that family are cheap to separate:
 | **mechanical** — the `X` ball screw or rail binds | a bound screw draws current on the first commanded move ⇒ overload | **heavy rust on the structure beside the rail and ball screw** |
 | **electrical** — `U`/`V`/`W` order, a loose phase, or a motor↔encoder↔drive mismatch | a swapped phase pair drives the motor against its own feedback ⇒ position error diverges immediately | the machine was rewired between "working" and now |
 
+### ✓ The drives themselves report the counter-rotation (video, 2026-09-19)
+
+The owner filmed the three drive faces while sending an **XY home**. 5.29 s, 1920×1080 at
+60 fps; frames extracted and the displays rotated 90° (the drives are mounted on their side)
+and contrast-boosted. Three things come out of it, and the second is the useful one.
+
+**1. `Er-4` on the `X` drive is now unambiguous.** The blurred-still reading was right: four
+glyphs, `E` `r` `-` `4`. ⚠ It is still only a *string*; its meaning remains unlooked-up,
+because the drive model plate has still not been photographed.
+
+**2. ⚠⚠ Both `Y` drives show the same live quantity, and only one of them shows a minus.**
+
+| drive | display |
+|---|---|
+| `Y` upper | `r` ␣ `190` |
+| `Y` lower | `r` **`-`** `190` |
+
+The value is not static — across consecutive frames the upper drive reads `190`, `189`, `190`,
+`191`. A figure that jitters by ±1 is a **measurement**, not a stored parameter. The lower
+drive carries a lit segment in the character position immediately before the digits, where the
+upper drive's is dark: on a seven-segment cell, a single lit middle bar in that position is a
+minus sign.
+
+⚠ **Stated as a reading, not a certainty.** This is a bloomed, slightly out-of-focus LED seen
+through video compression. What is solid is the *difference*: in every frame checked, the
+lower drive has that segment lit and the upper does not. The owner can confirm it by looking
+at the drive directly, and has been asked to.
+
+**What it establishes.** The two magnitudes are equal and only the sign differs, so:
+
+- ✓ **The electrical side of the `Y` pair is symmetric.** Equal readings mean both drives
+  receive the same pulse rate *and* carry the same electronic gear ratio — unequal ratios
+  would show as unequal numbers. That retires one half of the concern raised in
+  `SAFETY-RESIDUALS.md` (2026-09-19) about differing drive parameters: the **gear** halves
+  match. The **direction** halves do not.
+- ✓ **Only direction differs, and direction is a parameter.** No deep fault is implied.
+- ✓ **The direction check no longer needs an eye on a shaft.** Each drive reports its own
+  sign, which is a better instrument than watching a rotating coupling.
+
+⚠ This conclusion survives not knowing what the quantity *is* (speed in r/min is the natural
+reading of an `r` prefix, but it is not confirmed and is not needed): whatever it measures,
+one drive is positive and the other negative at equal magnitude.
+
+**It does not establish that the counter-rotation is wrong.** The mirrored-mount case above is
+untouched by this evidence, and the hand-turn test is still the thing that settles it.
+
+### ⚠⚠ Both `Y` motors ran continuously for the whole clip — which is either fine or damage
+
+Neither `Y` motor stops during the 5.29 s. Two readings, and they are not equally acceptable:
+
+- **Couplings open** (as this document has been asking): expected and harmless. The gantry
+  never moves, the home sensor never sees it, and a free motor spins until commanded to stop.
+- **Couplings closed**: then the gantry was being **racked for five seconds**, by two motors
+  pulling against each other at full torque, with §3's finding that **nothing detects it** — so
+  no alarm, no stop, just wear on the rails and screws.
+
+⚠ Asked of the owner as the first question on this clip, ahead of the diagnosis, because the
+second reading calls for stopping rather than for more measurement.
+
+### What the video cannot settle
+
+Whether the `X` drive was **already latched in `Er-4` before the home command**. The camera is
+unstable for the first ~2 s and the `X` face is not legible until the frame settles. This
+matters: a latched drive ignores pulses, so "it errors the instant I send the request" and "it
+never received the request" are the same observation from outside, and only a **reset, then
+command** sequence separates them.
+
 ### The decisive test, not yet performed
 
 **Uncouple the `X` motor from the ball screw and re-send the same command.**
@@ -639,12 +706,18 @@ except software that may itself have failed.
 
 ## 5. What to verify next, in priority order
 
-0. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
-   (§3f). This blocks everything else. Photograph the plate — `Er-4` cannot be looked up
-   without the drive model. Clear the `X` alarm and record which of the three outcomes
-   follows. Uncouple `X`, re-send the command, and turn its ball screw by hand with power
-   off. With both `Y` couplings open, hand-turn each `Y` screw and record which way that side
-   of the gantry travels, then compare against each free motor's commanded direction.
+0. ⚠⚠ **Were the couplings open in the 2026-09-19 video?** (§3f, and
+   `SAFETY-RESIDUALS.md` same date). Both `Y` motors ran for 5 s without stopping; closed
+   couplings would mean the gantry was racked for that whole time, undetected. Ahead of every
+   other question, because one answer calls for stopping.
+0b. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
+   (§3f). Photograph the plate — `Er-4` cannot be looked up without the drive model. Clear
+   the `X` alarm, **then** command home, and record whether the alarm returns at once, only on
+   the command, or not at all — that sequence is the only thing separating "it errors
+   instantly" from "it never received the command". Uncouple `X`, re-send, and turn its ball
+   screw by hand with power off. With both `Y` couplings open, hand-turn each `Y` screw and
+   record which rotation moves that side of the gantry forward: **opposite answers mean the
+   counter-rotation is correct and there is nothing to fix.**
 1. **Y2 slaved in the drive, or a second controller axis?** (decides the axis count)
 2. **What do `Z1..Z12` carry — step, or select?** (decides the head control loop)
 3. **Where is R driven from?** (may not exist as we modelled it)

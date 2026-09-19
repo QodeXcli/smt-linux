@@ -649,9 +649,19 @@ instance rather than a hypothetical one, which is why it is recorded as an entry
 note. The owner was asked the coupling question **first**, ahead of the diagnosis, because one
 of the two answers calls for stopping rather than for more measurement.
 
-**Unresolved at the time of writing.** If the answer is "closed", the rails and screws want
-inspecting before the machine is trusted, and §3's existing rust finding makes that inspection
-overdue on its own.
+~~**Unresolved at the time of writing.**~~ ✓ **Answered 2026-09-19, benignly:** *"I opened the
+coupling screw and the servo is not connected to the ball screw."* The couplings were
+**open**. No racking occurred, nothing was loaded, and the constant 190 for the full clip is
+explained exactly as the harmless reading predicted — a free motor, a stationary gantry, and a
+home sensor that never sees anything to stop for.
+
+⚠ The residual itself is untouched by this. What was tested here was one occasion, not the
+mechanism: racking is still undetectable on this machine, and the next time the couplings are
+closed the same absence of alarm, stop and log applies. The entry stays because the *hazard*
+stays; only this instance of it was ruled out.
+
+✓ The owner also independently confirmed the minus sign on the lower drive by eye, so the
+counter-rotation now rests on two independent readings rather than on frame extraction alone.
 
 ### ✓ The gear halves of the parameter concern match; the direction halves do not
 
@@ -677,6 +687,43 @@ that check.
 ⚠ Nor does it say the counter-rotation is a fault. Mirrored mounts on a two-screw gantry make
 opposite shaft rotation **correct**, and the zero-risk hand-turn test remains the only thing
 that settles it. Both couplings stay open until it is done.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-19 (later still) — the direction check, and the one hazard in re-coupling
+
+With the couplings open (confirmed above), the per-side direction check is free of risk and
+is written here as three steps, because the step that follows it is not free of risk.
+
+**The check.** Standing in one fixed place and not moving between steps, so that both
+observations share a world frame:
+
+1. Command `XY home` with the couplings still open. For each `Y` motor, note whether the top
+   of its shaft rolls **toward** the observer or **away**.
+2. Power off. Turn each `Y` ball screw by hand until that side of the gantry travels **toward
+   home**. Note, from the same standpoint, whether the top of the screw rolled toward or away.
+3. Compare **per side**. Agreement means that axis is correct; disagreement means that one
+   drive's direction parameter is inverted. Either, neither or both may be wrong, which is why
+   the sides are judged separately.
+
+✓ Framing it per side sidesteps the mirrored-mount question entirely: each axis is judged in
+its own frame against its own screw, and no assumption about the gantry's geometry is needed.
+
+### ⚠⚠ The hazard is the first home **after** re-coupling
+
+If both directions turn out inverted, a home command drives the gantry **away** from the home
+sensor and runs it to the end of its travel. `NoControllerSideTravelLimit` — the residual
+recorded above, that **neither controller enforces a travel limit** — means nothing in
+software stops that. Nor does anything else: the E-stop is the only thing that stops this
+machine, it is single-channel, and it needs a person with a hand on it.
+
+**So the first home commanded with the couplings closed is done with a hand on the E-stop.**
+Not as a precaution about this particular fault, but because it is the only stopping mechanism
+this machine has, and a wrong direction is exactly the case it exists for.
 
 ### What changed
 

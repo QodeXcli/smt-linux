@@ -664,6 +664,15 @@ Neither `Y` motor stops during the 5.29 s. Two readings, and they are not equall
 ⚠ Asked of the owner as the first question on this clip, ahead of the diagnosis, because the
 second reading calls for stopping rather than for more measurement.
 
+✓ **Answered the same day: the couplings were open.** *"I opened the coupling screw and the
+servo is not connected to the ball screw."* Nothing was racked, nothing was loaded, and the
+harmless reading is the one that holds. ⚠ The racking residual is untouched — one occasion was
+ruled out, not the mechanism.
+
+✓ The owner also confirmed the minus sign **by eye on the drive**, so the counter-rotation now
+rests on two independent readings rather than on frame extraction alone. The bloomed-LED
+caveat above is discharged.
+
 ### What the video cannot settle
 
 Whether the `X` drive was **already latched in `Er-4` before the home command**. The camera is
@@ -722,10 +731,11 @@ except software that may itself have failed.
 
 ## 5. What to verify next, in priority order
 
-0. ⚠⚠ **Were the couplings open in the 2026-09-19 video?** (§3f, and
-   `SAFETY-RESIDUALS.md` same date). Both `Y` motors ran for 5 s without stopping; closed
-   couplings would mean the gantry was racked for that whole time, undetected. Ahead of every
-   other question, because one answer calls for stopping.
+0. ~~**Were the couplings open in the 2026-09-19 video?**~~ ✓ **Answered: open.** No racking
+   occurred. The per-side direction check (`SAFETY-RESIDUALS.md`, same date) can proceed at
+   no risk — but the **first home commanded after re-coupling** is done with a hand on the
+   E-stop, because `NoControllerSideTravelLimit` means nothing stops a gantry homing the
+   wrong way.
 0b. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
    (§3f). Photograph the plate — `Er-4` cannot be looked up without the drive model.
    **Re-seat the `X` encoder connector at both ends first** (✓ four conductors, so a serial

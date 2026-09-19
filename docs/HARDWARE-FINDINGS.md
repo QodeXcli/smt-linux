@@ -490,6 +490,64 @@ uncommandable, so the fallback of §3c was taken). On reset the three axes behav
 nothing — and whether the symptom *followed the motor* or *stayed with the board channel* is
 still unanswered, which is the single question that splits the problem space.
 
+⚠ **Restated 2026-09-19, and it is two facts rather than three.** Asked again, the owner
+described it precisely: *"the X axis does not move at all"* and *"the two Y axes each turn in
+the opposite direction to the other."* That reconciles with the first report — "one runs, one
+does not move, one turns the wrong way" was the two `Y` motors plus a dead `X` — and it
+collapses the list:
+
+| axis | what is actually observed | is it a fault? |
+|---|---|---|
+| `X` | motionless, drive latched in `Er-4` | **yes, one fault** |
+| `Y1` / `Y2` | turn opposite each other | ⚠ **possibly not** — see below |
+
+**`X` is not a second fault.** A servo drive that has latched an alarm switches its power
+stage off and ignores incoming pulses until the alarm is cleared. "It does not move" is the
+*consequence* of `Er-4`, not an independent symptom, and the first diagnostic step is
+therefore to clear the alarm (`RESET`/`ARST`, or a full power cycle) and record which of three
+things happens: it returns immediately with no command (a standing fault — encoder, phase or
+drive), it returns only on a command (the §3f motion-path split below), or it does not return
+(a transient from the rewiring, and nothing more).
+
+### ⚠⚠ Counter-rotating `Y` motors are not by themselves evidence of a miswire
+
+The owner's question was whether the drives are direction-specific and were wired the wrong
+way round. They are not: no servo drive is handed, and shaft direction comes from the `DIR` /
+`SIGN` signal, from a drive parameter, or from the `U`/`V`/`W` order. Two things follow, and
+the second is a safety-adjacent one:
+
+⚠⚠ **Direction must never be reversed by swapping two motor phases on a closed-loop servo.**
+That works on an induction motor. Here it inverts the power stage without inverting the
+encoder, which turns the position loop into positive feedback — runaway or an instant alarm.
+Direction is changed by parameter or by the `DIR` signal, nowhere else.
+
+⚠ **And the observation may be correct behaviour.** On a gantry driven by **two ball screws,
+one per side** (§3, ball screw confirmed 2026-09-18), the two motors are commonly mounted
+**mirrored**. Mirrored mounts mean the gantry travels straight only when the two shafts turn
+**opposite** ways as seen from outside. Two independent things point that way:
+
+- Swapping the two `Y` cables changed nothing. If the board issues the same direction bit to
+  both `Y` channels and the mounts are mirrored, swapping them is a no-op — which is exactly
+  what was observed, and it also retires the "did the symptom follow the motor or the channel"
+  question for the `Y` pair.
+- **The machine ran before with these same drives and motors.** If it counter-rotated then
+  too, this is original geometry and not a fault. That is asked of the owner, not assumed.
+
+**The zero-risk test, with both couplings open.** (1) Power off, turn each `Y` ball screw *by
+hand* and record which way that side of the gantry travels. (2) Command "forward" and watch
+which way each free motor shaft turns. (3) Compare: any motor turning against what step 1
+showed that side needs is the one to reverse — **by parameter or `DIR`, not by phase.** The
+couplings stay open until all three steps are done, because §3 records that **nothing on this
+machine detects racking**: two `Y` axes driven against each other twist the gantry and no
+sensor or software check sees it.
+
+⚠⚠ **Recorded first in `docs/SAFETY-RESIDUALS.md`, 2026-09-19**, per the standing rule — both
+the phase-reversal hazard and a narrowing it forces on that file's racking entry. The
+"racking is prevented by construction" argument covers the host and the step generator and
+silently assumes **both drives translate an identical pulse train into identical motion**. A
+direction or gear-ratio parameter set differently on the two `Y` drives breaks that
+assumption from inside, where no code this project writes can see it.
+
 ### What the drive displays actually read
 
 Read off the owner's photograph, rotated 90° and contrast-boosted (the drives are mounted on
@@ -539,9 +597,13 @@ be diagnosed as two separate faults.
 
 ### The two axes that do *not* alarm
 
-A drive that shows no alarm and still does not turn is not failing — it is **not being
-commanded**, or **not enabled**. That points at the drive-end `CN1` terminations and the
-enable input, not at the power stage. Deliberately left as the *second* thread: `X` first.
+⚠ **Superseded 2026-09-19 by the restatement above.** This paragraph read *"a drive that
+shows no alarm and still does not turn is not failing — it is not being commanded, or not
+enabled"*, and was written when the report was thought to include a `Y` motor that did not
+turn. It does not: **both** `Y` motors turn. Nothing on this machine is currently in the
+silent-and-still state this paragraph describes, so the `CN1`-and-enable thread it opened has
+no symptom to chase and is withdrawn. Kept rather than deleted because the reasoning is sound
+and will apply if that state ever appears.
 
 ⚠ **Racking, restated because this section is about jogging `Y`.** `Y1` and `Y2` turning
 opposite ways twists the gantry, and §3 records that **nothing on this machine detects
@@ -571,10 +633,12 @@ except software that may itself have failed.
 
 ## 5. What to verify next, in priority order
 
-0. ⚠⚠ **The old drives' model plate, and the `X` uncoupled re-test** (§3f). This blocks
-   everything else: no axis moves until `X` stops alarming, and `Er-4` cannot be looked up
-   without the drive model. Photograph the plate; uncouple `X` from the ball screw and
-   re-send the command; turn the `X` ball screw by hand with power off.
+0. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
+   (§3f). This blocks everything else. Photograph the plate — `Er-4` cannot be looked up
+   without the drive model. Clear the `X` alarm and record which of the three outcomes
+   follows. Uncouple `X`, re-send the command, and turn its ball screw by hand with power
+   off. With both `Y` couplings open, hand-turn each `Y` screw and record which way that side
+   of the gantry travels, then compare against each free motor's commanded direction.
 1. **Y2 slaved in the drive, or a second controller axis?** (decides the axis count)
 2. **What do `Z1..Z12` carry — step, or select?** (decides the head control loop)
 3. **Where is R driven from?** (may not exist as we modelled it)

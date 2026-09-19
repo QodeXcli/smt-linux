@@ -518,3 +518,61 @@ missed push makes the machine behave badly, and a wrong reflex makes it move on 
 
 Nothing in the residual register. `SafetyResidual::AS_BUILT` is unchanged. This is a design
 note about a tension between two correct things, recorded where the next person will look.
+
+## 2026-09-19 — the two Y motors counter-rotate, and what that costs the racking argument
+
+The owner refitted the old servos (`HARDWARE-FINDINGS.md` §3f) and reports that **the two `Y`
+motors each turn opposite to the other**, and asks whether the drives are direction-specific
+and were wired the wrong way round. Two safety-relevant things come out of that question.
+
+### ⚠⚠ Never reverse a closed-loop servo by swapping two motor phases
+
+It is the obvious fix and it is the wrong one. Swapping two of `U`/`V`/`W` inverts the power
+stage without inverting the encoder, so the position loop becomes **positive feedback**: the
+drive sees the error grow, pushes harder in the direction that grows it, and the axis either
+runs away or alarms instantly. On this gantry a runaway `Y` is the racking case below, at
+full torque.
+
+Direction is changed by the drive's own rotation-direction parameter, or by the `DIR`/`SIGN`
+signal. Nowhere else. Recorded here rather than only in the hardware notes because the
+failure it prevents is a moving-machine one.
+
+### ⚠ Counter-rotation may be correct — and the commissioning check assumes it might be
+
+§3 records the gantry as **ball-screw driven, one screw per side** (confirmed 2026-09-18).
+Mirrored motor mounts are ordinary on such a gantry, and they make straight travel require
+the two shafts to turn **opposite** ways. So the observation is not by itself a miswire, and
+"make both turn the same way" would be the change that causes racking rather than the one
+that cures it.
+
+The direction check therefore runs with **both `Y` couplings open**: hand-turn each screw with
+power off and record which way that side of the gantry travels; then command forward and
+watch each free shaft; reverse only a motor that disagrees with its own side, by parameter.
+Couplings stay open until all three steps agree.
+
+### ⚠⚠ What this costs the "prevented by construction" claim above
+
+The racking residual states that racking is unrepresentable **by command**, because
+`stepgen::GantryAxis` has a single logical `Y` and one register write drives both step pins.
+That argument is sound about *pulses* and it silently assumes something it does not check:
+**that both drives translate an identical pulse train into identical motion.** They need not.
+A rotation-direction parameter, or an electronic gear ratio, set differently on the two `Y`
+drives turns one commanded step into equal and opposite motion — racking, from a command the
+construction argument proves cannot rack.
+
+⚠ This does **not** soften the existing entry; it narrows what that entry was ever proving.
+The construction guarantee covers the host and the step generator. It does not reach into the
+drives, and on this machine the drives are configured by hand, by a person, with no readback
+this software performs. `CLAUDE.md` already requires `Y1` and `Y2` to carry **identical**
+`P1-44`/`P1-45`; this entry records *why* that is a safety requirement and not a tidiness one,
+and extends it to the direction parameter.
+
+**Status: unresolved, and now two-part.** Detection still waits on both `Y` encoders reaching
+the MCU. Prevention now additionally requires that the two `Y` drives' direction and gear
+parameters be **read back and compared**, by a person, and recorded — there is no automatic
+check, and the E-stop stops the motors without knowing the gantry racked.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.

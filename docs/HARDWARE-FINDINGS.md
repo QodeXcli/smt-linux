@@ -407,12 +407,28 @@ address it.** Recorded here before more money is spent on the same theory.
 
 | | old `60E7L-M01330` | new `ECMA-C20604RS` |
 |---|---|---|
-| encoder | present, resolution unrecorded (2500 ppr is typical for the class) | **17-bit**, 1,280,000 pulse/rev at the drive |
+| encoder | ✓ **serial, 4 conductors** (2026-09-19) — so a communication-type encoder, not a 2500 ppr quadrature one | **17-bit**, 1,280,000 pulse/rev at the drive |
 
 ⚠ **The host commands `100 pulses/mm`. That is a 10 µm step — the finest position this machine
-can even ask for.** Through a 10 mm-lead screw that is 1000 pulses per screw revolution. A
-2500 ppr encoder already resolves ~1 µm at the screw, **ten times finer than the command step**.
-The Delta makes it ~0.008 µm.
+can even ask for.** Through a 10 mm-lead screw that is 1000 pulses per screw revolution. Even
+the 2500 ppr figure this row used to guess already resolves ~1 µm at the screw, **ten times
+finer than the command step**. The Delta makes it ~0.008 µm.
+
+✓ **Narrowed 2026-09-19, and the conclusion gets stronger.** Asked how many conductors the
+encoder cable carries, the owner counted **four: red, black, blue, yellow.** Four conductors is
+a **serial** encoder — `+5 V`, `0 V`, and a differential data pair — not an incremental
+quadrature one, which needs at least `A±`, `B±`, `Z±` and a supply. Serial encoders in this
+class are typically **17-bit** (131,072 counts/rev) or finer, roughly **50× the guess this row
+carried**. So "the encoder was never the limit" moves from likely to near-certain, and the
+resolution gap between the old motors and the Delta is probably small.
+
+✓ Four conductors also means **no battery pair**, so the encoder is single-turn or serial-
+incremental and loses position at power-off — which is why this machine homes at every
+startup and has home sensors to do it with. The count is consistent with the machine's own
+behaviour, which is the kind of cross-check this document prefers to a datasheet.
+
+⚠ The exact bit depth is **not** established — only that it is serial and therefore not the
+2500 ppr this row guessed. The drive model plate would settle it.
 
 **Neither number matters, because the floor is upstream of both.** Buying encoder resolution to
 fix a 10 µm command quantisation is buying the wrong end of the chain.
@@ -426,7 +442,7 @@ fix a 10 µm command quantisation is buying the wrong end of the chain.
 | ⚠ Rust on the structure beside the rail (§3) | ❌ No | free — clean and inspect |
 | ⚠ **No per-head camera calibration**: `HeadBank::usable_count() == 0`, no head has ever been measured against the flight camera | ❌ No | free — it is calibration work |
 | Drive tuning, resonance suppression, low-speed smoothness | ✅ **Yes** — an A2 is a genuinely better drive than a generic one | the purchase |
-| Encoder resolution | — already ten times finer than the command step | — |
+| Encoder resolution | — already ten times finer than the command step, and ✓ **far more than ten** now the encoder is known to be serial | — |
 
 ⚠⚠ **Five of six suspects are untouched by the servo swap, and four of those cost nothing to
 investigate.** The purchase is not wasted — the A2's tuning, notch filters and vibration
@@ -711,8 +727,10 @@ except software that may itself have failed.
    couplings would mean the gantry was racked for that whole time, undetected. Ahead of every
    other question, because one answer calls for stopping.
 0b. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
-   (§3f). Photograph the plate — `Er-4` cannot be looked up without the drive model. Clear
-   the `X` alarm, **then** command home, and record whether the alarm returns at once, only on
+   (§3f). Photograph the plate — `Er-4` cannot be looked up without the drive model.
+   **Re-seat the `X` encoder connector at both ends first** (✓ four conductors, so a serial
+   link, where a half-seated contact is the commonest cause of an encoder alarm — five
+   seconds, and it costs nothing if wrong). Then clear the `X` alarm, **then** command home, and record whether the alarm returns at once, only on
    the command, or not at all — that sequence is the only thing separating "it errors
    instantly" from "it never received the command". Uncouple `X`, re-send, and turn its ball
    screw by hand with power off. With both `Y` couplings open, hand-turn each `Y` screw and

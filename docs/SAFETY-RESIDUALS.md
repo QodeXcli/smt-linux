@@ -557,9 +557,32 @@ Two further costs specific to the encoder side, neither of which the phase case 
   it on a data line or short the supply, and the encoder board is in the motor housing — so
   the failure mode is a **replacement motor**, from a stock of three.
 
-⚠ The encoder type on `60E7L-M01330` is **not recorded in this repository** and was not
+⚠ The encoder type on `60E7L-M01330` was **not recorded in this repository** and was not
 guessed: a 4–6 conductor cable is serial, a 10–15 conductor one is incremental with
-commutation. Counting them is the prerequisite to discussing this at all.
+commutation. Counting them was named as the prerequisite to discussing this at all.
+
+✓ **Counted, 2026-09-19: four conductors — red, black, blue, yellow.** So `+5 V`, `0 V` and a
+differential data pair: a **serial** encoder. Two consequences, in opposite directions:
+
+- ⚠⚠ **The refusal gets stronger.** On a serial encoder there is no `A`/`B` channel in the
+  cable to invert — direction lives inside the protocol. Swapping blue and yellow reverses
+  the differential pair's polarity, which reverses nothing and instead **drops the encoder
+  link**, giving an encoder-communication alarm. The proposal is not merely inadvisable here;
+  it cannot do what it was meant to do.
+- ✓ **One of the stated hazards does not apply, and that is recorded rather than left
+  standing.** The commutation warning above was conditional on an incremental encoder with
+  `U`/`V`/`W` lines. A serial encoder has none, so that specific risk is **absent on these
+  motors**. The positive-feedback hazard and the `+5 V` damage risk are unaffected. A hazard
+  note that has become false is worse than none — the same rule that governs the ⚠ notes
+  elsewhere in this file governs this one.
+
+⚠ **A new lead, deliberately not promoted to first place.** An encoder-communication fault is
+a common alarm on a serial link and its commonest cause is a **half-seated connector** — one
+weak contact on a four-wire differential pair is enough. That makes re-seating the `X`
+encoder connector at both ends a five-second check worth doing *before* the alarm reset that
+§3f already asks for. It is not the leading hypothesis: the owner reports the alarm appearing
+**on command**, and an encoder-link fault normally announces itself **at power-up**. Which of
+those two it is remains the open question the video could not settle.
 
 **Recorded because it was proposed and declined, not because it was done.** Every legitimate
 way to change direction — the drive's rotation parameter, or the `DIR`/`SIGN` signal — is

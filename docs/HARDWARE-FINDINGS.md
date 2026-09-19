@@ -366,6 +366,15 @@ anything faster would.
 Owner, same day: *"I have cut all the wires."* Recorded because it changes what evidence is
 still recoverable, and because this document had asked for the opposite.
 
+⚠ **Narrowed 2026-09-19.** "All the wires" meant the **drive end only**. Asked directly
+whether the board-end terminations had been cut, the owner answered *"I didn't cut these at
+all."* That agrees with the evidence: a 5× comparison of the board photographs taken before
+the swap against one taken after shows all three headers — `X 軴`, `Y 軴 1`, `Y 軴 2` — reading
+**blue, red, red, black** identically, with a white conductor passing *behind* the red without
+landing on a pad. (That last detail is why the low-zoom reading of "white on pad 2" was wrong
+and was never asserted.) So the board end is intact by two independent routes, and the fault
+of §3f below is **not** at the board.
+
 **What is NOT lost — the question that actually blocks the rewiring.** "5 V or 24 V?" was to
 be settled by reading the old cable's common conductor (pins `5#`/`6#` vs `7#`). That route is
 gone, and it does not matter: the question is really *what voltage do the gantry board's
@@ -473,6 +482,75 @@ this arithmetic alone.
 > settles whether the vendor firmware is the bottleneck, how much room there is to raise
 > `pulses/mm`, and whether own-firmware or EtherCAT would buy anything real.
 
+## ⚠⚠ 3f. The old servos, refitted — `X` alarms the moment it is commanded (2026-09-19)
+
+The owner refitted the three **old** servos (the `-F` blocker of §6 makes the Delta drives
+uncommandable, so the fallback of §3c was taken). On reset the three axes behave differently:
+**one runs, one does not move, one turns the wrong way.** Swapping the two `Y` cables changed
+nothing — and whether the symptom *followed the motor* or *stayed with the board channel* is
+still unanswered, which is the single question that splits the problem space.
+
+### What the drive displays actually read
+
+Read off the owner's photograph, rotated 90° and contrast-boosted (the drives are mounted on
+their side, so the digits run vertically in the raw frame):
+
+| drive | display | state |
+|---|---|---|
+| top — the one wired to `X` | **`Er-4`** | alarm |
+| middle | `-   0` | no alarm |
+| bottom | `-   0` | no alarm (partly obscured by a cable) |
+
+⚠ **What `Er-4` means on this drive is NOT known, and is not guessed here.** These drives
+carry only a generic `SERVO MOTOR DRIVE` label; this document records the **motor**
+(`60E7L-M01330`, Haijie Jiachuang, §3) but has never recorded the **drive** model. The
+alarm table cannot be looked up until that model plate is photographed. The reading `Er-4`
+itself is from a blurred frame and is **awaiting the owner's confirmation**.
+
+### What the timing establishes without the alarm table
+
+The owner's words: *"as soon as I send a request, the first one, connected to the X axis,
+gives an error."* So the drive is **silent at power-up** and alarms **only on a motion
+command**. That ordering is evidence in its own right:
+
+- An absent or miswired **encoder**, a bad **mains** feed, or a failed **motor-ID** check
+  alarm at power-up. None of those is what is happening.
+- A fault that appears only under command belongs to the motion path:
+  **overcurrent / overload / excessive position deviation / runaway**.
+
+Both roots of that family are cheap to separate:
+
+| root | why it fits | §3 already records |
+|---|---|---|
+| **mechanical** — the `X` ball screw or rail binds | a bound screw draws current on the first commanded move ⇒ overload | **heavy rust on the structure beside the rail and ball screw** |
+| **electrical** — `U`/`V`/`W` order, a loose phase, or a motor↔encoder↔drive mismatch | a swapped phase pair drives the motor against its own feedback ⇒ position error diverges immediately | the machine was rewired between "working" and now |
+
+### The decisive test, not yet performed
+
+**Uncouple the `X` motor from the ball screw and re-send the same command.**
+Alarm clears → mechanical. Alarm persists → electrical, and then, in order: `U V W` order
+across all three drives compared against each other; every `X` phase terminal re-torqued; the
+motor↔encoder↔drive triples traced by eye; the `X` encoder connector re-seated. A second,
+five-second check runs alongside it: with power off, turn the `X` ball screw **by hand**.
+
+⚠ The "electrical" row and the third axis's **wrong direction of rotation** are the same
+failure mode seen from two sides — a swapped phase pair or a crossed encoder. They should not
+be diagnosed as two separate faults.
+
+### The two axes that do *not* alarm
+
+A drive that shows no alarm and still does not turn is not failing — it is **not being
+commanded**, or **not enabled**. That points at the drive-end `CN1` terminations and the
+enable input, not at the power stage. Deliberately left as the *second* thread: `X` first.
+
+⚠ **Racking, restated because this section is about jogging `Y`.** `Y1` and `Y2` turning
+opposite ways twists the gantry, and §3 records that **nothing on this machine detects
+racking** — no sensor, no software check. Both `Y` couplings stay loose until the directions
+are confirmed by eye on the motor shafts. And the standing residuals are unchanged: the
+safety wiring is **single channel**, there is **no external device monitoring** and **no guard
+interlock**, and **the E-stop needs a person** — nothing stops this machine automatically
+except software that may itself have failed.
+
 ## 4. Consequences for the codebase
 
 1. **`AXES = 4` (X/Y/Z/R) is wrong.** Per-head Z steppers and per-head home sensors are
@@ -493,6 +571,10 @@ this arithmetic alone.
 
 ## 5. What to verify next, in priority order
 
+0. ⚠⚠ **The old drives' model plate, and the `X` uncoupled re-test** (§3f). This blocks
+   everything else: no axis moves until `X` stops alarming, and `Er-4` cannot be looked up
+   without the drive model. Photograph the plate; uncouple `X` from the ball screw and
+   re-send the command; turn the `X` ball screw by hand with power off.
 1. **Y2 slaved in the drive, or a second controller axis?** (decides the axis count)
 2. **What do `Z1..Z12` carry — step, or select?** (decides the head control loop)
 3. **Where is R driven from?** (may not exist as we modelled it)

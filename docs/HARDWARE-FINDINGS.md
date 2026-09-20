@@ -802,11 +802,55 @@ correction rather than silently edited, per this document's own rule.
 variant analogous to a sibling company's `-CAN` suffix, as the previous entry inferred from a
 different company's part number. That inference is withdrawn.
 
-**Not yet read from the manual**: the `P3` group (which physical `CN1` pin carries
-报警清除/*alarm clear*, one of the drive's eight documented control inputs — alarm clear did
-**not** turn up as a front-panel menu item in Chapter 6, so it is very likely a wired
-input, not a button sequence, and that should be confirmed before assuming the panel alone can
-clear `Er-4`).
+✓✓ **Found: alarm clear is a wired input, `DI2` / `CN1` pin `4`, labelled `AIRS`
+(§5.1.2–§5.3.2 wiring diagrams, pages 35/40/43; §7.1 confirms `P3-1` = DI2's function code,
+factory default `2` = 报警清除).** It is **not** a front-panel menu item in Chapter 6, and
+this now says why: on this drive, alarm clear is a hardware signal, not a soft command.
+
+⚠⚠ **And that raises a real question this project has not yet answered: does the gantry
+board's link to each drive carry it at all?** Each `X`/`Y1`/`Y2` header on the gantry board
+was photographed with **four conductors** (§3d). A `PS100` drive's `CN1` needs, at minimum,
+`PULS+`/`PULS−`/`SIGN+`/`SIGN−` for motion alone — already four — before `SON` (enable),
+`AIRS` (alarm clear), `COM` and `E24V` are even considered. ⚠ **If the board's four wires are
+pulse/direction only, there is no path from the board to clear `Er-4` or to assert enable**,
+and both must happen at the drive itself: a physical button wired to `AIRS`/`SON` if one
+exists, or — since several of the alarm table's own rows fire *"at control power-on"* — a
+power cycle, which the alarm-9 table entries suggest re-evaluates several fault classes fresh.
+⚠ Not yet confirmed which; it depends on what those four board wires actually carry, which
+this document has established for the *board* header colours (§3d) but not yet traced through
+to what signal each one is.
+
+⚠⚠ **A related mode exists but is not a self-service fix here.** `PA4` (control-mode
+select, §7.1) lists a sixth value, `6`: `编码器调零模式` — *encoder zero-adjust mode* —
+which is the kind of procedure that re-establishes the phase-to-encoder relationship after a
+motor or cable has been reworked. This manual (a *"简易版"*, simplified edition, per its own
+running header) does not walk through how to run it. More to the point: the alarm-handling
+table's own remedy for *"encoder zero point has drifted"* (alarm 1, page 87) reads **請廠家
+重調編碼器零點** — *"ask the factory to re-adjust the encoder zero point"* — not a user
+procedure. `PA4=6` is recorded as existing, not as a recommended next step.
+
+### ⚠⚠ There is no documented colour code for the `U`/`V`/`W`/`PE` power leads
+
+Unlike `CN2` (§3f above, `SD+`/`SD−`/`VCC`/`GND` from the drive's own pinout), **the drive
+manual names only the terminals** — `U`, `V`, `W`, `PE` — and says nothing about wire colour,
+because it assumes whatever cable a matched motor shipped with. Colour-to-phase mapping, if it
+exists at all, lives in the **motor's** own documentation or tag, not the drive's.
+
+⚠⚠ **The order printed on this drive's main-circuit terminal strip is confirmed**, read
+directly off a photograph of it (2026-09-20), matching §4.3 (page 14) exactly, just read from
+the opposite end: `PE`, `W`, `V`, `U`, `N`, `C`, `D`, `P`, `NC`. ⚠ **Which physical hole sits
+above which printed letter is not asserted from the photograph** — the label strip is set back
+from the hole row at an angle, which parallax can shift in a still photo. That is read by eye,
+in hand, not inferred from a picture.
+
+⚠⚠ Getting the wrong three-phase *permutation* on `U`/`V`/`W` is not only a direction
+question. The alarm-1 table (page 87) lists **`电机 UVW 引线接错`** (*motor UVW leads wired
+wrong*) as its own cause, distinct from an encoder zero-point error — a wrong phase-to-encoder
+relationship can produce weak or absent torque or instability, not just a reversed direction.
+The safe way to find the right permutation without documentation is the zero-risk test already
+in `SERVO-CHECK-WORKSHEET.md` §B2: enable with **no** motion command and watch the shaft —
+rigid hold is correct, a buzz means try a different permutation with power off, a runaway or
+drift means disable immediately. Never trialled under an actual motion command or a load.
 
 ### The decisive test, not yet performed
 

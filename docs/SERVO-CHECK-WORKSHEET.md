@@ -218,10 +218,35 @@ A mismatch, or a code the drive does not recognise, points straight at the encod
 matches alarm `40`/`41` (unsupported / mismatched motor model) rather than a gain or
 mechanical cause.
 
-⚠ **How to actually clear it.** “报警清除” (alarm clear) is one of the drive's eight
-documented control **inputs** (§2.1) — it did not turn up as a front-panel menu item in
-Chapter 6. Confirm which physical `CN1` pin it is wired to (the `P3` group of parameters
-assigns it) before assuming the panel buttons alone will clear `Er-4`.
+✓✓ **How to actually clear it, found (2026-09-20).** “报警清除” (alarm clear) is a
+wired input — **`DI2`, `CN1` pin `4`, labelled `AIRS`** — not a front-panel menu item, and
+that is why Chapter 6 has none. ⚠⚠ But each `X`/`Y1`/`Y2` header on the gantry board carries
+only **four conductors**, and a `PULS+`/`PULS−`/`SIGN+`/`SIGN−` motion link already needs all
+four — so this software's board almost certainly has **no path to `AIRS` at all**. Clearing
+`Er-4` is therefore most likely done **at the drive**: a physical button wired to `AIRS`/`SON`
+if the cabinet has one, or a power cycle (several alarm-table rows are evaluated fresh at
+power-on). Confirm which, in person, before assuming either works.
+
+## ⚠⚠ No documented colour code exists for the `U`/`V`/`W`/`PE` power leads
+
+This matters the moment a motor cable is re-terminated (§3d/§3f: the drive-end wires were
+cut). `CN2`'s pins are named in the drive manual (`SD+`/`SD−`/`VCC`/`GND`) — the main-circuit
+terminals are **not**: the manual names only `U`/`V`/`W`/`PE`, and colour-to-phase is whatever
+the **motor's own** cable/tag says, which this project has never had for `60E7L-M01330`'s
+power leads.
+
+**The one thing a meter settles unambiguously, power off:** measure resistance between every
+pair of the loose wires. The three that read low and roughly equal to each other are the motor
+phases; the one that reads open to those three and shows continuity to the motor's metal
+housing is `PE`. Connect `PE` first — it is safe regardless of the other three.
+
+⚠⚠ **Which of the remaining three is specifically `U`, `V` or `W` is not something a meter can
+tell you, and guessing under a moving command is not safe.** The manual's own alarm-1 table
+lists *"motor `UVW` leads wired wrong"* as its own cause, separate from an encoder zero-point
+error — the wrong permutation is not only a direction question, it can leave the motor weak,
+buzzing, or unstable. Find the right one with **B2 above and only B2**: enable with no motion
+command, watch the shaft. Rigid hold → correct. Buzz → wrong permutation, power off and try
+another pairing. Drift or runaway → disable immediately. Never trialled under an actual jog.
 
 ## Still outstanding, and blocking
 

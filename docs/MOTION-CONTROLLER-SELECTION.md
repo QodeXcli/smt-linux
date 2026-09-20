@@ -342,6 +342,49 @@ and from its tests:
 So the host and planner layers need **no change** to adopt the seller's topology. `CoordinatedMove`
 plans over X and Y; Y has always been one axis here.
 
+#### ✓✓✓ And the electronic-cam path exists as a fallback — but the seller advises against it
+
+Pressed once more on whether 1:1 following is actually available:
+
+> 是的，带电子凸轮的，可以一比一。但是不建议这样用
+
+*"Yes, it has electronic cam, 1:1 is possible. But I don't recommend using it that way."*
+
+So **both** gantry topologies are available on this unit, and the seller — for the third time
+in this negotiation, against their own interest in a quick sale — volunteered the weaker point
+of the one we had been asking for.
+
+✓✓ **This retires the last blocking risk in the purchase.** The `-ZD` question was never
+"which topology", it was "is there *any* way to drive a two-motor gantry with this card". There
+are now two, and they fail for unrelated reasons: the shared pulse train depends on an
+**electrical** unknown (can one line driver feed two `PS100` inputs), the electronic cam does
+not. If the fan-out measurement comes back marginal, the fallback is configuration, not a
+second purchase.
+
+**Why a shared train beats a 1:1 cam on a gantry**, which is the reasoning behind the seller's
+advice and is worth writing down because it is the reason to follow it:
+
+- A cam or gear slave is computed. Y2's position is derived from Y1's **after** Y1 has been
+  commanded, so the slave trails the master by at least one cycle of whatever engine computes
+  it. On a rotary application that lag is harmless. On a gantry it is **racking torque applied
+  on every acceleration and every deceleration** — exactly the moments a pick-and-place spends
+  its whole life in.
+- A shared train has no lag to speak of and nothing to configure: the two drives see the same
+  edges on the same wire. There is no ratio to mis-enter and no sign to get backwards.
+- ⚠ And a mis-set cam fails **silently** on this machine — `SAFETY-RESIDUALS.md` — where a
+  mis-wired shared train fails immediately and visibly, with one motor not turning at all.
+
+⚠ **Evidence grade.** The three points above are general servo reasoning, not a citation from
+the `ZMC` manual, which remains unreachable from this environment. What is sourced is the
+seller's recommendation itself; the reasoning is offered as why it is credible, not as an
+independent proof. ⚠ In particular, the actual cam-engine cycle time of the `-ZD` firmware is
+**unknown to us**, so "at least one cycle of lag" is not quantified — it could be negligible.
+The recommendation is followed because the shared train is simpler and has no such unknown,
+not because the lag has been shown to matter here.
+
+**Decision: buy, wire as one axis into two drives**, with the electronic cam held as the
+documented fallback if the parallel-drive question below resolves badly.
+
 #### ⚠ What it does **not** fix, and must not be described as fixing
 
 ⚠⚠ **Racking is still undetected, and this changes nothing about that.** Identical pulse trains

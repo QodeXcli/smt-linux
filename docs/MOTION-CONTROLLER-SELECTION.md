@@ -178,6 +178,80 @@ its health and makes the password-lock question more pressing, not less.
 ⚠ **Salvage units can be password-locked** with the previous owner's ZBasic program. Unasked
 as of writing, and it is the question that decides whether a cheap unit is usable at all.
 
+### ✓✓✓ Decision: `ZMC304X-ZD` (2026-09-20) — and the 5 V question answered
+
+The owner chose the `ZMC304X`. Label photographed: `四轴运动控制器`, model **`ZMC304X-ZD`**,
+24 V DC, 10 W, 205×134 mm, `S/N 304XZD200100360` — a second unit from the same salvage batch
+as the first photograph (`…507`).
+
+**The blocking question — is the pulse output 5 V, or 24 V that would destroy the drives? — is
+now answered.** Zmotion's `AXIS` interface, from several independent Chinese technical sources
+reporting the same architecture:
+
+> 轴接口包含脉冲输出、编码器反馈、驱动器的使能和报警信号、**5V 电源输出**和公共端。
+> 脉冲输出有四个端子：**`PUL+`、`PUL−`、`DIR+`、`DIR−`**。
+> 编码器反馈：`EA±`、`EB±`、`EZ±`。
+> 单端连接方式采用共阳极的接法，将驱动器的公共端接入 DB26 提供的 **`+5V`** 端子上。
+
+✓ `PUL+`/`PUL−` and `DIR+`/`DIR−` are complementary pairs — a **differential line driver**.
+✓ The connector supplies **+5 V** and single-ended wiring uses it as the drive's common anode,
+which is only coherent for a 5 V system. A separate source puts it plainly:
+*“控制器 **5V** 脉冲轴和编码器接口采用内部电源”*.
+✓ Under the `PS100`'s 5 V damage threshold (§4.4.3), with margin.
+
+⚠ **Evidence grade, stated honestly:** this comes from search summaries of Chinese technical
+pages, **not from the manual PDF** — every host carrying it (`zmotion.com.cn`,
+`file.zmotion.com.cn`, `zmotionglobal.com`, `manualslib.com`, `scribd.com`,
+`thefrequencyinverters.com`) is blocked by this environment's egress policy, tried and
+confirmed. What raises confidence above a single citation is that several independent sources
+describe the same architecture, and that it is a **platform-level** design across the `ZMC`
+family rather than a per-model option.
+
+⚠ The `-ZD` suffix is still undocumented, and the unit is salvage. Neither is settled by
+reading — both are settled on arrival, by the checks below.
+
+### The wiring, which the signal names now make derivable
+
+Five conductors per axis. `ZMC304X` `AXIS` (`DB26`) → `PS100` `CN1`:
+
+| controller | → | drive | pin |
+|---|---|---|---|
+| `PUL+` | → | `PULS+` | 5 |
+| `PUL−` | → | `PULS−` | 21 |
+| `DIR+` | → | `SIGN+` | 6 |
+| `DIR−` | → | `SIGN−` | 22 |
+| `GND` | → | `GND` | 11 |
+
+✓ **`PULLHI` (pin 7) is not used** — it exists for open-collector wiring only. A differential
+connection needs **no series resistor** either, which removes the `R1` calculation of §4.4.3
+entirely.
+
+Worth adding, and cheap:
+
+| | | | |
+|---|---|---|---|
+| axis enable output | → | `SON` (`DI1`) | 20 |
+| axis alarm input | ← | `DO2` alarm output | 33 / 34 |
+
+⚠ The second one closes a gap this week exposed painfully: **the host would learn that a
+drive has alarmed without anyone photographing a seven-segment display.** Combined with the
+`RS485` on `CN1` (which can carry the alarm *code*), the blindness that made `Er-4` take days
+to identify is removable.
+
+⚠ Exact `DB26` pin *numbers* are still needed before wiring — the signal names are
+established, their pin positions are not. From the seller or the hardware manual.
+
+### On arrival, in order
+
+1. ⚠⚠ **Measure before connecting anything.** Controller on 24 V, **no drive attached**,
+   meter on DC: `PUL+` to `GND`. Under 5 V → safe. Near 24 V → stop, a level converter is
+   needed. This is not distrust of the specification; it is a salvage unit of an undocumented
+   variant, and the measurement is definitive where a document is not.
+2. **Lock check.** Ethernet, `ZDevelop`, see whether it asks for a password. The sticker on
+   the sibling unit (`192.168.0.11`, and `….12` on another) proves these were configured in
+   service.
+3. **Four `DB26` male connectors** — order them if the seller ships the unit alone.
+
 ### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
 
 5-axis, Ethernet/CAN/485/USB per the listing. Rejected on criterion 4 and the rule above:

@@ -301,6 +301,94 @@ here because it is a decision: **we told them we do not need interpolation**, an
 therefore buying a controller with a documented capability gap, knowingly, on the reasoning
 above. If a future requirement needs contouring, this controller will not provide it.
 
+### ✓✓ The seller's gantry answer: **one axis, two servos** (2026-09-20)
+
+Asked whether the card can synchronise Y1 and Y2, the seller did not answer the question as
+posed — they rejected its premise:
+
+> `ZMC304，4`
+> 龙门建议不要用两个轴，用伺服的龙门来实现，就是一个轴，两个伺服
+
+*"ZMC304, 4 [axes]. For the gantry I suggest not using two axes — do the gantry on the servo
+side, i.e. one axis, two servos."*
+
+That is a **standard machine-tool practice**, not a dodge: a single pulse/direction train is
+wired to both Y drives in parallel. Both drives receive bit-identical commands at the same
+instant, so there is no master/slave feature to configure, no electronic cam to tune, and
+**no software path by which the two Y commands can differ** — the thing that would have to be
+synchronised no longer exists as two things.
+
+✓ **It answers the question that was blocking the purchase.** The previous entry set the
+decision rule: no gantry synchronisation → do not buy. The seller's architecture removes the
+need for the feature rather than providing it, and the rule is satisfied on those terms.
+⚠ The `-ZD`'s missing interpolation is what makes this the *right* advice rather than merely
+an acceptable one: two independent axes on a card that cannot interpolate would drift apart
+by construction.
+
+#### ✓ This is already the architecture in `smt-firmware`
+
+`smt_firmware::stepgen` was written this way before the seller said it, and for the same
+reason. From its own module documentation:
+
+> `/// # ⚠ There is deliberately no `Y1`/`Y2``
+> …makes "step Y1 only" a representable — and therefore eventually reachable — state. Instead
+> there is one [`GantryAxis::Y`], and the board layer asserts both Y1 and Y2 step pins…
+
+and from its tests:
+
+> `// There is no Y1/Y2 to desynchronise: the gantry vector has exactly two slots,`
+> `// so "step Y1 but not Y2" cannot be expressed at all.`
+
+So the host and planner layers need **no change** to adopt the seller's topology. `CoordinatedMove`
+plans over X and Y; Y has always been one axis here.
+
+#### ⚠ What it does **not** fix, and must not be described as fixing
+
+⚠⚠ **Racking is still undetected, and this changes nothing about that.** Identical pulse trains
+are not identical positions. Each `PS100` closes **its own** position loop against **its own**
+encoder; a load imbalance, a stiff bearing, or a different tuning gives the two drives
+different following errors at the same instant, and each drive corrects only itself. Nothing
+compares Y1's position against Y2's — `CN1` returns only `OZ±`, one pulse per revolution
+(`SAFETY-RESIDUALS.md`, hardened 2026-09-20). The residual stands exactly as written.
+
+What this topology removes is one **cause** of racking — divergent commands. It removes no
+**consequence**, and it adds no detection.
+
+#### Three practical items it opens
+
+1. ⚠ **Squaring the beam becomes impossible through the controller.** With one shared train
+   there is no way to jog Y1 without Y2, which is precisely how a gantry is squared after
+   assembly or after a crash. Three ways out, in order of preference: use the **spare fourth
+   axis** as a temporary independent Y2 channel for commissioning only; or drop `SON` (`DI1`,
+   `CN1` pin 20) on one drive and jog the other, which is electrically trivial and needs a
+   switch; or square mechanically against hard stops and never re-square electrically.
+   ⚠ **Whichever is chosen must be decided before wiring**, because the first one changes the
+   cable plan.
+2. ⚠ **Can one axis output drive two drive inputs in parallel?** A differential line driver
+   feeding two receivers doubles the load current. The `PS100` manual §4.4 does not state a
+   differential input current for `PULS±`/`SIGN±`, and the `ZMC304X`'s per-axis output drive
+   capability is not documented to us either — ⚠ **two unknowns multiplied, on the one signal
+   the whole gantry depends on.** Ask the seller; if the answer is not definite, a pulse
+   distributor/repeater is the cheap insurance. Do not simply try it and see: a marginal drive
+   fails as intermittent missed pulses, which is indistinguishable from a mechanical problem
+   and would cost weeks.
+3. **The spare axis.** Four axes; X and Y take two. The remaining two are free for the
+   commissioning Y2 channel above, or for `R`, or held.
+
+#### ⚠ The legacy board drove two Y channels — and that was never actually proved
+
+`§3` of this file records `Y 軴 1` and `Y 軴 2` as separate silkscreened headers with separate
+4-conductor bundles, and concludes the vendor controller emits two Y trains. ⚠ It also records
+the check that would prove it and **has still not been done**: continuity between the
+corresponding pads of the two headers, board unpowered. Continuous = one net fanned out for
+wiring convenience; open = two channels.
+
+If that meter reads **continuous**, then the legacy machine already did exactly what this
+seller recommends, and the "two independently commanded Y axes" hazard in §3 was never real on
+this machine. That is a two-minute measurement which either confirms or retires a standing
+hazard note, and it is now also the cheapest evidence available for whether two `PS100` inputs
+in parallel are electrically acceptable — the vendor board would have been doing it for years.
+
 ### The wiring, which the signal names now make derivable
 
 Five conductors per axis. `ZMC304X` `AXIS` (`DB26`) → `PS100` `CN1`:
@@ -342,12 +430,14 @@ established, their pin positions are not. From the seller or the hardware manual
    the sibling unit (`192.168.0.11`, and `….12` on another) proves these were configured in
    service.
 3. **Four `DB26` male connectors** — order them if the seller ships the unit alone.
-4. ⚠⚠ **Prove the Y1/Y2 1:1 follow, with both motors uncoupled from the beam.** Configure Y2
-   as an electronic-gear/cam slave of Y1 at 1:1, jog Y1, and confirm Y2 turns with it by the
-   same amount and in the matching direction. This is the one capability the `-ZD` firmware was
-   bought for that has not been verified, and it must be tested **before** the motors are
-   bolted to the gantry: a follow that does not work, or works at the wrong ratio or sign,
-   racks the beam, and ⚠ **nothing on this machine detects racking** (`SAFETY-RESIDUALS.md`).
+4. ⚠⚠ **Prove the two Y drives track one pulse train, with both motors uncoupled from the
+   beam.** Per the seller's topology above, one axis output feeds both Y drives in parallel;
+   jog Y and confirm **both** motors turn, by the same amount and in the matching direction.
+   ⚠ A drive that receives a marginal signal does not fail cleanly — it misses pulses
+   intermittently — so verify by turn count over a long jog, not by "it moved". This must be
+   tested **before** either motor is bolted to the gantry, because ⚠ **nothing on this machine
+   detects racking** (`SAFETY-RESIDUALS.md`), and the first evidence of a problem would
+   otherwise be a twisted beam.
 
 ### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
 

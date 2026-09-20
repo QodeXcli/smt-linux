@@ -232,6 +232,75 @@ checks below.
 They must be traced pin by pin, exactly as the motor power cable had to be (§3f). The seller
 was asked to leave the pigtails long rather than trimmed short.
 
+### ⚠⚠ The `-ZD` firmware does not support interpolation (seller, 2026-09-20)
+
+Unprompted, before any money changed hands, the seller asked: 「你这个卡不要插补运动的吧」
+— *"you don't need interpolated motion on this card, do you?"* — and, when pressed, stated it
+plainly:
+
+> 这款不支持的插补的，有电子凸轮。但是满足你的需求
+
+*"This model does not support interpolation; it has electronic cam. But it meets your needs."*
+
+**This is the fourth suffix surprise this project has paid for**, and the first one caught
+*before* purchase rather than after:
+
+| # | part | the suffix | what it cost |
+|---|---|---|---|
+| 1 | Delta `ASD-A2-0421-F` | `-F` = DMCNET fieldbus | three drives that **cannot accept a pulse** — see `CLAUDE.md` |
+| 2 | `PS100-40N` | `N` = 客户定制, per §2.2 of its own manual | a command-interface reading inferred by analogy, then withdrawn |
+| 3 | the two vendor STM32 boards | no model marking at all | the grammar had to be recovered from decompiled IL |
+| 4 | `ZMC304X-**ZD**` | undocumented OEM variant | **no interpolation** — caught by an honest seller, not by us |
+
+⚠ The standing consequence for the rest of this document: **`-ZD` is not a `ZMC304X`.** Every
+specification recorded above — 10 MHz per axis, `libzmotion.so`, the `DB26` `AXIS` pinout,
+even the 5 V that the seller separately confirmed — was gathered for the *standard* `ZMC304X`
+and is now known to be **not transferable in general** to this variant. The 5 V answer
+survives because the seller confirmed it directly for the unit in hand; nothing else has that
+second source.
+
+#### Is missing interpolation fatal? No — but for a reason worth stating precisely
+
+Pick-and-place is **point-to-point**. A head goes from a feeder to a board coordinate; the
+*path* between those two points is not a product requirement, only the endpoint is. Nothing in
+this machine cuts an arc or follows a contour. `smt-planner`'s `CoordinatedMove` exists to keep
+X and Y on a straight line so the move is *predictable and time-optimal*, not because a curved
+path would place the part wrongly.
+
+So a controller without interpolation can still run this machine — the host issues independent
+axis moves and the parts land in the right places.
+
+⚠ What is **not** optional, and is a different feature entirely:
+
+**Y1/Y2 gantry synchronisation.** Two motors drive one beam. If they diverge the gantry racks,
+and `docs/HARDWARE-FINDINGS.md` §3 records that **nothing on this machine detects racking** —
+`docs/SAFETY-RESIDUALS.md` hardened that residual on 2026-09-20 to *unachievable with the
+drives now fitted*, because `PS100` `CN1` returns only `OZ±` (Z phase, one pulse per rev). A
+gantry that twists therefore twists **silently**. This is the one motion feature that cannot be
+traded away.
+
+✓ **Electronic cam and electronic gear are the right mechanism for it.** A 1:1 master/slave
+relationship — Y2 following Y1 — is precisely what a gantry pair needs, and it is the feature
+the seller volunteered as present. So 「有电子凸轮」 is, most likely, already the answer to the
+synchronisation question rather than a consolation prize: the seller's 「满足你的需求」 was a
+claim about *this* requirement.
+
+⚠ Unverified on the unit itself. Confirmed on arrival by configuring Y2 as a 1:1 follower of Y1
+and checking that a Y1 jog carries Y2 with it — before either motor is coupled to the beam.
+
+#### What the seller's honesty is worth as evidence
+
+The seller raised the interpolation limitation **themselves**, about a unit they were selling,
+to a buyer who had not asked. A seller optimising for the sale does not do that. Their
+subsequent 「哎，我都问你几遍了」 — *"I've asked you this several times already"* — reads as
+frustration at an unanswered question, not evasion: they had asked twice whether interpolation
+was needed and had not received a straight yes or no.
+
+The correct response to that is to answer the question they actually asked, which is recorded
+here because it is a decision: **we told them we do not need interpolation**, and we are
+therefore buying a controller with a documented capability gap, knowingly, on the reasoning
+above. If a future requirement needs contouring, this controller will not provide it.
+
 ### The wiring, which the signal names now make derivable
 
 Five conductors per axis. `ZMC304X` `AXIS` (`DB26`) → `PS100` `CN1`:
@@ -273,6 +342,12 @@ established, their pin positions are not. From the seller or the hardware manual
    the sibling unit (`192.168.0.11`, and `….12` on another) proves these were configured in
    service.
 3. **Four `DB26` male connectors** — order them if the seller ships the unit alone.
+4. ⚠⚠ **Prove the Y1/Y2 1:1 follow, with both motors uncoupled from the beam.** Configure Y2
+   as an electronic-gear/cam slave of Y1 at 1:1, jog Y1, and confirm Y2 turns with it by the
+   same amount and in the matching direction. This is the one capability the `-ZD` firmware was
+   bought for that has not been verified, and it must be tested **before** the motors are
+   bolted to the gantry: a follow that does not work, or works at the wrong ratio or sign,
+   racks the beam, and ⚠ **nothing on this machine detects racking** (`SAFETY-RESIDUALS.md`).
 
 ### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
 

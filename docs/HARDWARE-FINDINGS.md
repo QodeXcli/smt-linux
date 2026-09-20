@@ -681,6 +681,53 @@ matters: a latched drive ignores pulses, so "it errors the instant I send the re
 never received the request" are the same observation from outside, and only a **reset, then
 command** sequence separates them.
 
+### ✓✓ The drive model plate, finally (2026-09-20)
+
+Photographed after three requests. The drive wired to `X` (the one in `Er-4`) carries:
+
+| field | value |
+|---|---|
+| model | **`P100S-40N`** |
+| manufacturer | **北京海杰嘉创科技有限公司** — Beijing Haijie Jiachuang Technology Co., Ltd |
+| input | 1PH AC200–240V, 50/60Hz |
+| output | 3PH 9A MAX |
+| ingress | IP20 |
+| lot | `TRUD250513` |
+
+✓ **This is the same manufacturer as the motor** (§3: `60E7L-M01330`, “HAIJIE JIACHUANG
+TECHNOLOGY CO.,LTD”, `Un: 220V`). Motor and drive were bought as a **matched OEM set** from one
+maker, not paired after the fact — the drive's `1PH AC200–240V` input band brackets the
+motor's `220V` rating exactly. That rules out a motor/drive mismatch **at the nameplate level**;
+it does not rule out a wiring-time mismatch between which drive got which motor's power and
+encoder leads, which §3f's leading hypothesis is still about.
+
+⚠⚠ **What this does *not* yet give us: the alarm table.** `P100S` turns out to be a generic
+servo-drive platform sold under several small Chinese brands — the same base design turns up
+rebadged by at least three other companies in a web search (Diweixun's `P100S-40-CAN`,
+Sinrobot's `P100S-40`, K-easy/K-Drive's `P100S` line). That is consistent with this being cheap,
+small-batch, OEM-sourced hardware rather than a branded industrial drive — which explains why
+no manual for it has surfaced in this project so far, unlike the Delta ASDA-A2's 1000-page
+public manual in §6.
+
+A manual PDF for the `P100S` family was located (`thefrequencyinverters.com`, mirrored on
+`scribd.com`), but **this environment's network egress policy blocks every host that carried
+it** — confirmed via the proxy status, not assumed after one failure. So the alarm/fault table
+for `Er-4` is **still not read**, and nothing here should be taken as knowing what it means.
+⚠ The `-N` suffix's meaning is also not established from any source found; a sibling SKU
+(`-CAN`) suggests `P100S-40` is the base current/voltage class and the trailing letter names a
+command interface, which is consistent with this drive taking pulse/direction input from the
+gantry board — but that is pattern-matching against a different company's part number, not this
+drive's own documentation, and is recorded as inference only.
+
+**What would close this**, in order of how little it costs:
+1. The owner downloads the manual PDF from an ordinary connection (the two links above) and
+   searches its alarm table for `Er.4` / `Er-4` / `E-4`, or shares the PDF back so it can be
+   read here.
+2. A QR code, second label, or CD sometimes ships with this class of drive — worth checking the
+   original packaging or the machine's other paperwork.
+3. The seller/reseller, given the exact model `P100S-40N` and lot `TRUD250513`, which is a
+   sharper question than “what does Er-4 mean” asked cold.
+
 ### The decisive test, not yet performed
 
 **Uncouple the `X` motor from the ball screw and re-send the same command.**
@@ -736,11 +783,14 @@ except software that may itself have failed.
    no risk — but the **first home commanded after re-coupling** is done with a hand on the
    E-stop, because `NoControllerSideTravelLimit` means nothing stops a gantry homing the
    wrong way.
-0b. ⚠⚠ **The old drives' model plate, the `X` alarm reset, and the `Y` hand-turn test**
-   (§3f). Photograph the plate — `Er-4` cannot be looked up without the drive model.
-   **Re-seat the `X` encoder connector at both ends first** (✓ four conductors, so a serial
-   link, where a half-seated contact is the commonest cause of an encoder alarm — five
-   seconds, and it costs nothing if wrong). Then clear the `X` alarm, **then** command home, and record whether the alarm returns at once, only on
+0b. ~~**The old drives' model plate**~~ ✓ **Photographed: `P100S-40N`, Beijing Haijie
+   Jiachuang** — same maker as the motor. ⚠⚠ **Still open: the alarm table.** This
+   environment cannot fetch the manual (network egress policy blocks every host that has
+   it); the owner reading it directly, or sending it back, is now the fastest path to
+   what `Er-4` means. **Re-seat the `X` encoder connector at both ends first** (✓ four
+   conductors, so a serial link, where a half-seated contact is the commonest cause of an
+   encoder alarm — five seconds, and it costs nothing if wrong). Then clear the `X` alarm,
+   **then** command home, and record whether the alarm returns at once, only on
    the command, or not at all — that sequence is the only thing separating "it errors
    instantly" from "it never received the command". Uncouple `X`, re-send, and turn its ball
    screw by hand with power off. With both `Y` couplings open, hand-turn each `Y` screw and

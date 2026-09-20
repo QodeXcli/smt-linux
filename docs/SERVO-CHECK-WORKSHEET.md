@@ -294,3 +294,53 @@ this machine automatically except software that may itself have failed.
   `NoControllerSideTravelLimit` means nothing stops a gantry homing away from its sensor.
 - `--send` and the armed console move a real gantry. The arm gate requires the
   at-the-machine acknowledgement for exactly this reason.
+
+---
+
+## ⭐ Tomorrow (2026-09-21): the test that decides the drive purchase
+
+The Delta `-F` exchange was refused (owner, 2026-09-20), so the machine stays on `PS100`
+**if the `PS100` drives are sound**. `HARDWARE-FINDINGS.md` §7 records the fork; this is the
+bench procedure that closes it.
+
+⚠⚠ **`X` is not part of this test.** §3f already proved that drive faulty — it alarms with
+`CN1` disconnected. Including it guarantees a failure that means nothing, and a failure that
+means nothing is how three drives get bought to replace one.
+
+**Run `B0` → `B1` → `B2` on `Y1` and `Y2` only.** Couplings open throughout.
+
+| both `Y` drives at `B2` | action |
+|---|---|
+| hold **rigid** | ✓ family sound, one dead unit → buy **one** `PS100-40` |
+| **buzz / drift / alarm** | ⛔ → three `ASD-A2-0421-L` |
+
+⚠ **Before converting a bad `B2` into a purchase:** read the alarm code off the panel, and try
+`PA15` (指令脉冲方向取反). §3f recorded the two `Y` drives reporting opposite rotation
+(`r 190` / `r -190`) — a **direction** problem has a parameter, not a price.
+
+### ⚠ Two things to settle from the manual *before* the bench, not during
+
+1. **The `DI` common pin.** `B2` means asserting `SON` (`DI1`, `CN1` pin 20) with `CN1`
+   otherwise unwired. That needs the input common, and **this project has not recorded which
+   pin it is** — §4.4 has it. ⚠ Do not guess a common pin on a live drive.
+2. ⚠ **`CCWL` (pin 19) and `CWL` (pin 3) are drive-inhibit inputs.** Unwired, they may read as
+   *travel limit tripped* and the drive will refuse to enable — which looks exactly like a
+   fault and is not one. Check in §4.4 whether they are active-low, and whether a parameter
+   disables them, before deciding `B2` failed.
+
+### ✓ Worth doing the same afternoon, while the drives are on the bench
+
+- **Read `PA1`** on `Y1` and `Y2` and compare against `60-01330` (§7.1 table 7-1). A
+  disagreement between the two, or an unrecognised code, is direct evidence about the encoder
+  link.
+- **The ohmmeter check** across the old gantry board's `Y 軴 1` and `Y 軴 2` pads, board
+  unpowered. Continuous = the vendor fed two `PS100` inputs from one net for years, which
+  answers the `ZMC` fan-out question empirically.
+- **Measure the board's pulse output voltage** — 5 V or 24 V. ⚠ `PULS±`/`SIGN±` are damaged
+  above 5 V (§4.4.3), so this is needed before anything is wired to anything.
+
+## ⚠ Safety, unchanged by any of the above
+
+Single-channel wiring, no external device monitoring, no guard interlock, and an E-stop that
+**needs a person** — nothing stops this machine automatically. Couplings stay open for every
+test on this sheet, so a runaway turns a shaft and not a gantry.

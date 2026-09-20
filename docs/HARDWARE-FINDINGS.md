@@ -1737,3 +1737,52 @@ it is the spare that lets the machine keep running while a drive is out.
 single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
 that **needs a person** — nothing stops this machine automatically. No drive on either path
 adds a safety function: §6 records that `STO` exists only on `A2-E`, which cannot take pulses.
+
+### ✓ Decided 2026-09-20: the exchange is refused, so Path B — conditionally
+
+Owner: *"they won't exchange it. Tomorrow let's test these same old Chinese drives we have; if
+they don't work, then I'll buy `-L`."*
+
+That closes the question §7 said would decide the fork, and it decides it for **Path B**:
+keep the `PS100`. The sequencing the owner adds — test before buying — is right, and cheap:
+Part B of `SERVO-CHECK-WORKSHEET.md` needs **a meter and the drives' own front panels**, no
+controller, no purchase.
+
+⚠⚠ **One trap, and it would cost three drives.** The `X` drive is **already known faulty**
+(§3f: it alarms `Er-4` with `CN1` physically disconnected, which alarm 4's own first row
+attributes to a circuit-board fault). If tomorrow's test is "wire up the old board and jog all
+three", `X` fails **whatever the state of the other two**, and reading that as *"the `PS100`
+system doesn't work, buy Delta"* would be buying three drives to replace one dead unit.
+
+**So `X` is excluded from tomorrow's test by prior knowledge, not by hope.** The test runs on
+`Y1` and `Y2`, and the question it answers is narrow and exactly the right one:
+
+> Is the `PS100` family sound, with one dead unit — or is the whole set at the end of its life?
+
+| tomorrow's result on `Y1` **and** `Y2` (test B2) | reading | action |
+|---|---|---|
+| **both hold rigid** | one dead unit, family sound | ✓ **Path B.** Buy one `PS100-40`. |
+| **either buzzes, drifts or alarms** | not one unit — the set | ⛔ **Path A.** Three `ASD-A2-0421-L`. |
+
+⚠ `Er-4`'s motion row ("motor does not turn or reverses") points at the **encoder**, and §3f
+recorded the counter-rotation the drives themselves reported (`r 190` / `r -190`). A buzz or a
+drift on a `Y` drive is therefore not automatically a dead drive — it can be `PA15`
+(pulse-direction invert) or commutation. ⚠ **Do not convert a direction problem into a
+purchase.** Read the alarm code, and use `PA15` before concluding anything.
+
+⚠ **Consequences of choosing Path B, stated so they are not discovered later:**
+
+- **Gantry racking is now permanently undetectable on this machine**, not merely unaddressed.
+  `CN1` gives `OZ±` only. `SAFETY-RESIDUALS.md` already says so; Path B is the decision that
+  makes it permanent, and it is recorded here as a decision rather than an omission.
+- **No linear-scale option.** `CN5` is a Delta connector.
+- **Drive-level gantry is out**, per §7 above. The gantry is the shared pulse train, with the
+  `ZMC`'s electronic cam as the fallback.
+- ⚠ **The `PS100` manual is thin where it matters.** It does not state a differential input
+  current for `PULS±`/`SIGN±`, which is exactly the figure the fan-out question needs.
+
+✓ **And one thing Path B gains that Path A would not have:** `CN1` carries **RS485 / Modbus
+RTU** (`RSA` 26, `RSB` 10). The host can read each drive's alarm code and position **directly**
+instead of photographing a seven-segment display — which is precisely the blindness this
+week's debugging ran into. Not a substitute for racking detection (the poll rate is nowhere
+near a safety loop), but a real diagnostic gain, and it costs a USB-RS485 adapter.

@@ -385,6 +385,79 @@ not because the lag has been shown to matter here.
 **Decision: buy, wire as one axis into two drives**, with the electronic cam held as the
 documented fallback if the parallel-drive question below resolves badly.
 
+#### ⚠⚠ The seller's actual proposal assumes a **drive** feature the `PS100` does not have
+
+Corrected by the seller, who had been describing something else entirely:
+
+> 不是这个意思，现在的驱动器有龙门功能的，驱动器间有主从，给一个驱动器发脉冲就好了
+
+*"That's not what I meant. Modern drives have a gantry function — there is a master/slave
+relationship between the drives, so you only send pulses to one drive."*
+
+So the topology they were recommending is **drive-level gantry**: the controller commands one
+axis into the Y1 drive, and **Y1's drive** commands Y2 over a drive-to-drive link. That is a
+real feature on several current servo families, and where it exists it is the best of the three
+options — the sync loop runs inside the drives at their own servo rate, not at the controller's.
+
+⚠⚠ **The `PS100` cannot do it, and this is structural rather than a matter of finding the
+right parameter.** A master drive has to hand its position to the slave, which needs either a
+pulse/encoder **output** or a real-time drive-to-drive bus. `CN1`, as read out of §4.4 (pages
+15–21) and recorded in §3f of `HARDWARE-FINDINGS.md`, has:
+
+- **no pulse output** — `PULS±` and `SIGN±` are inputs only;
+- **no A/B output** — only `OZ+` (30) / `OZ−` (15), the Z phase, one pulse per revolution;
+- `RSA` (26) / `RSB` (10), an RS485 pair used for **parameter access**, not a motion bus.
+
+⚠ The same `OZ±`-only limitation that made racking *detection* unachievable
+(`SAFETY-RESIDUALS.md`, hardened 2026-09-20) also makes drive-level gantry unachievable, and
+for the same reason: **this drive has no way to tell anything else where its shaft is.** One
+missing signal, two consequences.
+
+⚠ **Stated at its real evidence grade:** §7.1's parameter table (pages 53–57) and §4.4's
+pinout were both read, and neither contains a gantry or master/slave function. The whole 98
+pages were not searched exhaustively for one. But the pinout argument above does not depend on
+the parameter list — a feature that needs a wire the connector does not have cannot be enabled
+by a parameter.
+
+**So the controller is not at fault and the purchase decision does not move.** What moves is
+which of the two *remaining* topologies is used, and both live on the `ZMC` side:
+
+| | mechanism | depends on | status |
+|---|---|---|---|
+| ~~drive-level gantry~~ | master drive commands slave | a pulse/encoder output on `CN1` | ⛔ **impossible with `PS100`** |
+| shared pulse train | one axis output wired to both drives | can one line driver feed two `PS100` inputs | ⚠ open — the fan-out question |
+| two axes + e-cam 1:1 | controller computes Y2 from Y1 | nothing unknown | ✓ available, seller advises against |
+
+⚠ **The fan-out question is now load-bearing**, where before it had a comfortable fallback on
+either side. It is still answerable two ways: ask the seller for the `ZMC`'s per-axis output
+drive capability, or put a meter across the legacy gantry board's `Y 軴 1` and `Y 軴 2` pads —
+if they read continuous, the vendor board has been feeding two `PS100` inputs from one net for
+years, which settles it empirically.
+
+⚠ **And it is worth saying plainly to the seller that our drives are old**, because their
+advice has twice been calibrated to modern hardware. They are being helpful about a machine
+they cannot see.
+
+#### ⚠⚠ Fifth suffix warning: `ZMC304X-1` is not the unit that was verified
+
+The owner reports asking the seller to ship a **`ZMC304X-1`**. Every answer obtained in this
+negotiation — 5 V pulse output, no interpolation, electronic cam present, 4 axes — was given
+about the unit whose label was photographed: **`ZMC304X-ZD`**, `S/N 304XZD200100360`.
+
+Two readings, and they are not equally harmless:
+
+1. **`-1` is a quantity** — "`ZMC304X` ×1" — in which case nothing has changed. This is the
+   likelier reading and the way such listings are usually written.
+2. **`-1` is another variant suffix**, in which case ⚠⚠ **none of the four verified answers
+   transfers**, exactly as none of the standard `ZMC304X`'s specifications transferred to the
+   `-ZD` once its firmware limitation surfaced.
+
+⚠ This document's own standing rule — *no manual, no purchase* — has now been paid for four
+times (`-F`, `N`, the unmarked vendor boards, `-ZD`). **Resolve it before money moves**, by the
+cheapest possible means: ask the seller to photograph the label of the unit actually being
+shipped and compare it character by character against `304XZD200100360`. A photograph costs
+nothing and a wrong controller costs the schedule.
+
 #### ⚠ What it does **not** fix, and must not be described as fixing
 
 ⚠⚠ **Racking is still undetected, and this changes nothing about that.** Identical pulse trains

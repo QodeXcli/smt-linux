@@ -1,0 +1,229 @@
+# Servo check worksheet — 2026-09-20
+
+A fill-in sheet for localising the fault recorded in `HARDWARE-FINDINGS.md` §3f: the `X`
+drive latched in `Er-4` and motionless, the two `Y` drives counter-rotating at equal
+magnitude (`r 190` / `r -190`), couplings open, encoder cable four-conductor serial.
+
+Work top to bottom. Each step has a **pass/fail that rules something in or out**, and a
+blank to write the answer in. Send the filled sheet back rather than a summary — the raw
+readings are what this project can act on.
+
+---
+
+## ⚠⚠ Read this before running anything: **no command here can test a servo**
+
+This matters more than any step below, and it is the reason the sheet is split in two.
+
+The chain is `host → UDP → gantry board → step/direction pulses → servo drive → motor`.
+It is **one-way past the board**. `FIRMWARE-FINDINGS.md` Finding 6: **no encoder returns to
+the MCU** — the controller runs the axes open-loop from its own vantage. So the
+`x,<n>,<n>` telemetry this software decodes is **the board's own commanded count, not a
+measurement of where the machine is**. `console`'s position display says so in its own
+header: position is *tracked by accumulating jogs*.
+
+Consequences, stated plainly:
+
+- ✅ Software **can** prove: the board is reachable, it is streaming, it accepts a
+  datagram, and it acted on one.
+- ❌ Software **cannot** prove: that a motor turned, that it turned the right way, that it
+  turned the right amount, or that a drive is healthy. A perfectly clean run of every
+  command in Part A is exactly what a machine with three dead motors would also produce.
+- ❌ And **no tool in this repository can jog `Y1` and `Y2` separately.** That is
+  deliberate, not missing: `encode_jog` takes `Axis::X | Axis::Y`, and
+  `stepgen::GantryAxis` has a single logical `Y` driving both step pins from one register
+  write, so "step `Y1` only" is unrepresentable. It is the racking prevention described in
+  `SAFETY-RESIDUALS.md`. A `Y1`-vs-`Y2` question therefore **cannot** be answered from the
+  host at all; it is answered at the drive faces.
+
+**So Part A localises the fault to board-side or drive-side. Part B is what actually
+checks a servo, and it needs a multimeter and the drive's own display.**
+
+---
+
+## Part A — the command list (board side)
+
+Run from the host on the controller's segment (`192.168.1.106` → gantry `192.168.1.116`).
+Every command is a dry run until it is armed; the dry runs are listed first on purpose.
+
+### A1. The tools build, and the encoding is what we think
+
+```
+cargo run -p smt-link --bin jog -- 192.168.1.116 x 5
+cargo run -p smt-link --bin jog -- 192.168.1.116 y 5
+```
+
+Sends nothing. Prints the datagram it *would* send.
+
+- Expected: `DRY RUN — would send "00500x"` and `"00500y"` to `192.168.1.116:1000`.
+- Write what you got: `X ______________________  Y ______________________`
+
+### A2. ⭐ Is the gantry board alive? (the cheapest real answer on this sheet)
+
+```
+cargo run -p smt-link --bin console -- --ip 192.168.1.116
+# in another terminal, twice, ~5 s apart:
+curl -s http://127.0.0.1:8080/api/status
+```
+
+Send **nothing**. Just watch `frames` and `last_rx` in the JSON.
+
+- `frames` climbing with nothing sent → **the gantry board is powered, on the network, and
+  streaming.** Board side is alive.
+- `frames` stuck at 0 → the fault is upstream of every servo question: cabling, IP, or a
+  board that is not running. Stop here and fix that first.
+- Write it: `frames at t=0 ______   at t=5s ______   last_rx ______`
+
+### A3. The board accepts the home command (still disarmed, still sends nothing)
+
+```
+curl -s -X POST 'http://127.0.0.1:8080/api/sequence?name=xy_home&confirm=1'
+```
+
+- Expected: `DRY RUN — … would send 1 datagram: <payload> · nothing was sent.`
+- Write the payload: `______________________`
+
+### A4. ⚠ Armed, one axis at a time, couplings **open**
+
+Arm in the browser at `http://127.0.0.1:8080` — it requires the at-the-machine
+acknowledgement, which is the point. Then, separately:
+
+```
+cargo run -p smt-link --bin jog -- 192.168.1.116 x 5 --send
+cargo run -p smt-link --bin jog -- 192.168.1.116 y 5 --send
+```
+
+⚠ **The observable is the drive's display, not this program's output.** Watch each drive
+face while the command goes out, and write what the face showed:
+
+| | drive display before | during | after |
+|---|---|---|---|
+| `X` | | | |
+| `Y` upper | | | |
+| `Y` lower | | | |
+
+What it rules in or out:
+
+- `X` face stays on `Er-4` and never shows a speed → **the drive is latched and ignoring
+  pulses.** That is drive-side, and it is what §3f already predicts. It does **not** mean
+  the board failed to send.
+- `Y` faces show a speed → the board is emitting `Y` pulses and both drives are acting on
+  them. Board side is exonerated for `Y`.
+- Neither face reacts at all, while A2 showed frames climbing → the board streams but is
+  not pulsing. That would be the first board-side finding on this machine.
+
+---
+
+## Part B — what actually checks a servo (meter and drive face)
+
+Four levels. **Stop at the first failure** — a later level cannot be trusted once an
+earlier one fails. Run all three motors at every level and **compare them against each
+other**: with three nominally identical units, the healthy ones are the reference, and a
+comparison is worth more than any absolute number this sheet could print.
+
+### B0 — power **off**, couplings open
+
+**By hand.** Turn each motor shaft.
+
+- Expected: smooth, with light even cogging. No grinding, no rough spot, no dead zone, no
+  scraping.
+- `X ____________  Y1 ____________  Y2 ____________`
+
+**Windings, with a multimeter on ohms.** Between the motor's own `U`–`V`, `V`–`W`,
+`W`–`U`, at the **motor** connector with the drive disconnected:
+
+| | U–V | V–W | W–U | any phase → motor case |
+|---|---|---|---|---|
+| `X` | | | | |
+| `Y1` | | | | |
+| `Y2` | | | | |
+
+- The three phase readings on one motor must be **equal within a few percent**. Unequal, or
+  one open, means a damaged winding.
+- Every phase → case must read **open** (megohms). Any continuity to the case is an
+  insulation failure, and that motor does not go back on the machine.
+- ✅ This is the one test that tells you a motor is dead or alive, and it costs five
+  minutes and a meter.
+
+### B1 — power **on**, drive **not** enabled
+
+- Does the face show an alarm? `X ________  Y1 ________  Y2 ________`
+- Turn the shaft by hand and watch the face. If a position or speed value **tracks your
+  hand**, the four-wire serial encoder link is alive end to end.
+  `X ________  Y1 ________  Y2 ________`
+- ⚠ Some drives blank the monitor until enabled. If nothing shows, that is inconclusive,
+  not a failure — write "no reading" rather than "fail".
+
+### B2 — ⭐ enable the drive, send **no** command
+
+This is the single most decisive test on the sheet.
+
+A healthy servo, enabled and uncommanded, **holds position rigidly.** The shaft becomes
+stiff and you cannot turn it by hand.
+
+| result | meaning |
+|---|---|
+| shaft goes **rigid** | ✅ power stage, phase order and commutation all agree. That servo is electrically sound. |
+| **buzzes / vibrates / hums** | ⚠ commutation or tuning. See the note below. |
+| **drifts or runs away** | ⛔ phase order or encoder polarity wrong — the positive-feedback case. |
+| **alarms immediately** | ⛔ read the code; this is where `X` is expected to land. |
+
+`X ________  Y1 ________  Y2 ________`
+
+### B3 — a small command, couplings still open
+
+Jog 5 mm (A4 above) and watch: smooth? the right direction? does it stop cleanly, or hunt
+around the endpoint?
+
+`X ________  Y1 ________  Y2 ________`
+
+---
+
+## ⚠ If everything passes and it still runs badly, it is **tuning**, not a fault
+
+Worth separating, because the two need opposite responses and this machine has a history of
+the second being mistaken for the first.
+
+| symptom | this is |
+|---|---|
+| alarm, no motion, wrong direction, position lost | a **fault** — Part B finds it |
+| noise, whine, buzz, vibration, roughness at low speed, hunting at the endpoint | **tuning** — gain too high for the mechanism, or a mechanical resonance |
+
+The owner's own history of these motors (`HARDWARE-FINDINGS.md` §3c) is *"they were
+healthy, but their precision was low"* and they *"made an unpleasant noise"*. That is the
+second row, not the first. A drive whose gain or rigidity setting is too high for a
+belt-and-ball-screw axis buzzes and hunts; the cure is the drive's gain / rigidity
+parameter or its auto-tune, not rewiring.
+
+⚠ And §3f's wider finding stands regardless: the servo was never where the precision
+problem lived. The host commands `100 pulses/mm` — a **10 µm step** — while the encoder is
+serial and therefore far finer, and `FIRMWARE-FINDINGS` Finding 3 has every pulse edge made
+by a software toggle inside a timer ISR. Tuning a drive will not move either of those.
+
+---
+
+## Still outstanding, and blocking
+
+1. ⚠⚠ **The drive model plate.** `Er-4` cannot be looked up without it. Asked three times;
+   still not photographed. Nothing in Part A or B substitutes for it.
+2. **The `X` alarm reset outcome.** Re-seat the `X` encoder connector at both ends first
+   (four-conductor serial — a half-seated contact is the commonest cause of an encoder
+   alarm), then clear the alarm, **then** command home, and record which happened:
+   returns immediately with no command / returns only on the command / does not return.
+3. **The `Y` hand-turn test** (`SAFETY-RESIDUALS.md`, 2026-09-19). Per side, from one fixed
+   standpoint: which way must each screw turn to move that side toward home, and which way
+   does its free motor turn under command. Agreement per side = correct.
+
+---
+
+## ⚠ Safety, unchanged
+
+`SafetyResidual::AS_BUILT`: **single-channel** safety wiring, **no external device
+monitoring**, **no guard interlock**, and an **E-stop that needs a person**. Nothing stops
+this machine automatically except software that may itself have failed.
+
+- Both `Y` couplings stay **open** until the direction check agrees per side. Nothing on
+  this machine detects racking — no sensor, no software check.
+- The **first home commanded after re-coupling** is done with a hand on the E-stop.
+  `NoControllerSideTravelLimit` means nothing stops a gantry homing away from its sensor.
+- `--send` and the armed console move a real gantry. The arm gate requires the
+  at-the-machine acknowledgement for exactly this reason.

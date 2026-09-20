@@ -1645,3 +1645,95 @@ and **neither board enforces a travel limit** (`SafetyResidual::NoControllerSide
    drive's floor is 170 V; on a 110 V supply a step-up transformer is mandatory — and sized
    for three drives, not one. Settled by a meter across the incoming pair, not by the
    nameplates.
+
+## ⚖ 7. The fork: new Delta drives, or keep the `PS100` — 2026-09-20 (owner)
+
+The owner put the choice plainly: *"either I buy new Delta drives and use the Delta motors, or
+we get this system running somehow with the `PS100`."* Both are viable. This section records
+what actually separates them, because most of the obvious arguments turn out not to.
+
+### ✗ Three things that look decisive and are not
+
+- **Precision.** ⚠ The servo replacement was undertaken for precision (§3c), and §3c's own
+  conclusion is that the servos were almost certainly not the cause: the host commands
+  `100 pulses/mm`, a **10 µm step**, while a 2500 ppr encoder already resolved ~1 µm at the
+  screw — ten times finer than anything the machine can ask for. The leading suspect is the
+  vendor firmware's software-toggled step generation (`FIRMWARE-FINDINGS.md` Finding 3), and
+  **the new motion controller removes that suspect on either path.** Precision is therefore
+  not an argument for Delta. It was the original reason for all of this, and it does not
+  survive contact with the arithmetic.
+- **Motor quality.** §6's table puts `60E7L-M01330` and `ECMA-C20604RS` at the same 1.27 N·m,
+  0.4 kW, 2.6 A, 60 mm frame. Like for like.
+- **Sunk cost on the Delta hardware.** The motors and the `-F` drives are already bought. That
+  money is spent whichever path is taken; it argues for neither. What *does* count is the
+  **marginal** cost from here, below.
+
+### ✓ Three things that genuinely separate them
+
+**1. ⚠⚠ Racking detection — the project's standing safety residual.**
+
+`SAFETY-RESIDUALS.md` records, hardened 2026-09-20, that gantry racking is **undetectable with
+the `PS100` drives fitted**: `CN1` returns only `OZ±`, one pulse per revolution, ≈10 mm of
+travel at a 10 mm lead against a bound near 0.5 mm. Nothing compares Y1's position against
+Y2's, and nothing can be made to.
+
+⚠ **If the Delta `A2` `CN1` carries a line-driver encoder output (`OA`/`/OA`, `OB`/`/OB`,
+`OZ`/`/OZ`), Path A can close that residual** — the two Y encoder outputs go to two of the
+`ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host compares them every cycle. That is not a
+convenience; it is the one standing safety item on this machine that a purchase could retire.
+
+⚠ **Unverified, and it decides the fork.** This project has not read that pin block. The
+owner's manual settles it in one page — the `CN1` pin table around **p. 3-34**, the same page
+already cited here for `PULSE 43` / `SIGN 36`. **Look for `OA`, `OB`, `OZ` and their
+complements.** Present → Path A retires a safety residual. Absent → both paths are equally
+blind and this argument disappears.
+
+**2. Documentation, which is this project's currency.**
+
+`MOTION-CONTROLLER-SELECTION.md` carries the rule *no manual, no purchase*, paid for four
+times. The Delta `A2` manual is **in hand** and has already settled the `-F` question, the
+model matrix, `CN5`, the supply voltage and the motor pairing — each cited to a page. The
+`PS100` manual was hard to obtain, comes from a small maker, and on the one question asked of
+it today (**does a differential input state its current draw?**) it is silent. Over the life of
+this machine that asymmetry compounds.
+
+**3. The linear-scale option (`CN5`), available on `-L`/`-U` and absent on the `PS100`.**
+
+⚠ Worth less here than it first appeared: §6 records that the gantry is **ball-screw driven**,
+and belt stretch and tooth slip — the errors a scale corrects — are largely absent on a screw.
+⚠ And §6 is explicit that a scale **adds no detector of the twist itself**. Counted as a real
+but modest gain, not as a racking answer.
+
+### ⛔ What is ruled out either way
+
+**Do not mix.** Running `X` on one drive family and `Y1`/`Y2` on another, or `Y1` on a `PS100`
+and `Y2` on a Delta, is a mechanical-damage path: §6 already requires that the two Y drives
+behave **identically**, and ⚠ **nothing detects racking**. Whichever path is taken, all three
+gantry drives are the same model.
+
+### The question that actually decides it
+
+**Can the three `ASD-A2-0421-F` be exchanged for `-L` or `-U`?** This has been open since
+2026-09-18 and has not been reported closed.
+
+| | marginal cost from here | racking | manual |
+|---|---|---|---|
+| **A, exchange possible** | the exchange fee | ⚠ possibly closable — check p. 3-34 | ✓ in hand |
+| **A, exchange refused** | **three** new drives | ⚠ possibly closable | ✓ in hand |
+| **B, keep `PS100`** | **one** drive — the dead `X` (§3f) | ⛔ permanently open | ⚠ thin |
+
+⚠ Note the asymmetry that the sunk-cost framing hides: if the exchange is possible, Path A's
+marginal cost may be **lower** than Path B's, because Path B still has to buy a `PS100-40` to
+replace the drive that §3f proved faulty. The fork is not "spend more for better" in that case
+— it is strictly better for less.
+
+**Recommendation: settle the exchange question first; it decides the fork on its own.**
+Exchange possible → Path A. Exchange refused → Path B, buy one `PS100-40`, and accept that
+the racking residual is closed off permanently rather than merely unaddressed. ⚠ Either way
+the motion controller is bought and the `PS100-40` replacement is **not** wasted on Path A —
+it is the spare that lets the machine keep running while a drive is out.
+
+⚠ **The residuals are untouched by this decision.** `SafetyResidual::AS_BUILT` still records
+single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
+that **needs a person** — nothing stops this machine automatically. No drive on either path
+adds a safety function: §6 records that `STO` exists only on `A2-E`, which cannot take pulses.

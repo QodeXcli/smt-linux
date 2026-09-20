@@ -207,8 +207,30 @@ confirmed. What raises confidence above a single citation is that several indepe
 describe the same architecture, and that it is a **platform-level** design across the `ZMC`
 family rather than a per-model option.
 
-⚠ The `-ZD` suffix is still undocumented, and the unit is salvage. Neither is settled by
-reading — both are settled on arrival, by the checks below.
+✓✓ **Corroborated by the seller, 2026-09-20.** Asked directly — *"is the axis pulse output
+5 V differential (line driver) or 24 V open collector?"* — the answer was **`5V的`** ("it's
+5 V"). That is a second, independent source, from someone with the unit in hand, agreeing with
+the web evidence above. The evidence grade for this claim moves from *inferred from several
+consistent sources* to *inferred and confirmed by the vendor*.
+
+The same exchange settled the other three open items:
+
+| asked | answered |
+|---|---|
+| pulse output 5 V or 24 V | **`5V的`** — 5 V ✓ |
+| can you supply the axis pinout | `可以提供` — yes ✓ |
+| are the 4 mating connectors included | `只有二手的可以提供` — used ones only ⚠ acceptable |
+| is it password-locked | `没有密码，可以恢复出厂设置` — no password, factory reset available ✓ |
+
+⚠ **A verbal answer is still not a measurement**, and the arrival check below stands — not out
+of distrust, but because it costs five minutes and is definitive where a claim about a salvage
+unit is not. ⚠ The `-ZD` suffix also remains undocumented. Both are settled on arrival, by the
+checks below.
+
+⚠ **If the used connectors arrive with wire pigtails** cut from the donor machine, the wire
+**colours carry no meaning** — they are the previous machine's convention, not a standard.
+They must be traced pin by pin, exactly as the motor power cable had to be (§3f). The seller
+was asked to leave the pigtails long rather than trimmed short.
 
 ### The wiring, which the signal names now make derivable
 

@@ -201,17 +201,40 @@ by a software toggle inside a timer ISR. Tuning a drive will not move either of 
 
 ---
 
+## ✓✓✓ `Er-4` is read, from the manual the owner supplied (2026-09-20)
+
+`Er-4` = alarm `4` = `位置超差` (**position excess deviation** — a following-error fault: the
+position-deviation counter exceeded its threshold). Page 85/87 of the `PS100` manual, and
+`HARDWARE-FINDINGS.md` §3f has the full citation. The manual's own troubleshooting row for
+*"power and pulses applied, motor does not turn or reverses"* — this machine's own symptom,
+word for word — names two causes: the encoder zero point has drifted (re-adjust it), or an
+encoder fault (replace the motor).
+
+**New step, sharper than a generic reset.** Before clearing the alarm, go to the panel menu
+and read **`PA1`** (型号代码, model code — the drive auto-identifies the motor from its
+encoder link). Compare it against `60-01330` (the manual's table 7-1 entry whose numeric tail
+matches this motor's `60E7L-M01330`) and against the same reading on both healthy `Y` drives.
+A mismatch, or a code the drive does not recognise, points straight at the encoder link and
+matches alarm `40`/`41` (unsupported / mismatched motor model) rather than a gain or
+mechanical cause.
+
+⚠ **How to actually clear it.** “报警清除” (alarm clear) is one of the drive's eight
+documented control **inputs** (§2.1) — it did not turn up as a front-panel menu item in
+Chapter 6. Confirm which physical `CN1` pin it is wired to (the `P3` group of parameters
+assigns it) before assuming the panel buttons alone will clear `Er-4`.
+
 ## Still outstanding, and blocking
 
-1. ⚠⚠ **The drive model plate.** `Er-4` cannot be looked up without it. Asked three times;
-   still not photographed. Nothing in Part A or B substitutes for it.
-2. **The `X` alarm reset outcome.** Re-seat the `X` encoder connector at both ends first
-   (four-conductor serial — a half-seated contact is the commonest cause of an encoder
-   alarm), then clear the alarm, **then** command home, and record which happened:
-   returns immediately with no command / returns only on the command / does not return.
-3. **The `Y` hand-turn test** (`SAFETY-RESIDUALS.md`, 2026-09-19). Per side, from one fixed
+1. **The `X` alarm reset outcome.** Read `PA1` first (above). Re-seat the `X` encoder
+   connector at both ends (confirmed 4-pin: `SD+` `SD−` `VCC` `GND` — a half-seated contact
+   on that differential pair is the commonest cause of an encoder alarm). Clear the alarm via
+   its wired input, **then** command home, and record which happened: returns immediately
+   with no command / returns only on the command / does not return.
+2. **The `Y` hand-turn test** (`SAFETY-RESIDUALS.md`, 2026-09-19). Per side, from one fixed
    standpoint: which way must each screw turn to move that side toward home, and which way
-   does its free motor turn under command. Agreement per side = correct.
+   does its free motor turn under command. Agreement per side = correct. ✓ If a direction
+   needs correcting, the documented fix is parameter **`PA15`** (指令脉冲方向取反, *command
+   pulse direction invert*) — never a wire.
 
 ---
 

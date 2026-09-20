@@ -537,6 +537,29 @@ Direction is changed by the drive's own rotation-direction parameter, or by the 
 signal. Nowhere else. Recorded here rather than only in the hardware notes because the
 failure it prevents is a moving-machine one.
 
+✓✓✓ **Confirmed 2026-09-20, in the manufacturer's own words.** The owner supplied the actual
+`PS100` drive manual. §4.1.2 (page 12):
+
+> 电机输出 U、V、W 相序，必须和驱动器相应端子一一对应，接错电机可能不转或者飞车。不能用调换三相端子的方法
+> 来使电机反转，这一点与异步电机不同。
+>
+> *“The motor's `U`, `V`, `W` phase sequence must correspond one-to-one with the drive's
+> terminals. Wiring it wrong may cause the motor not to turn, or to run away. You cannot use
+> the method of swapping two of the three phase terminals to reverse the motor — this is
+> different from an induction motor.”*
+
+This was reasoned from first principles before the manual existed for this project to check
+it against; it now has a citation. “Not turn, or run away” is also the drive's own alarm-4
+language (`位置超差`, *position excess deviation*) — see `HARDWARE-FINDINGS.md` §3f — for the
+exact scenario *"main power and pulses applied, motor does not turn or reverses,"* which is
+this machine's own symptom in the manual's own words.
+
+✓✓ **The documented, correct way to reverse a direction now has a name.** `PA15`
+(指令脉冲方向取反, *command pulse direction invert*), range 0–1, default 0. This is the
+parameter this entry meant by “the drive's own rotation-direction parameter” before the
+manual gave it a number. If the `Y` hand-turn test below still finds a direction wrong after
+the couplings are re-closed, `PA15` is the fix — never a wire.
+
 ### ⚠⚠ Nor by swapping the encoder's data pair — it is the same hazard from the other side
 
 Asked, the same day, whether the **encoder** wires could be swapped on one motor instead. No,

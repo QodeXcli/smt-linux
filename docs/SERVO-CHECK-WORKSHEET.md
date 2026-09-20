@@ -248,6 +248,25 @@ buzzing, or unstable. Find the right one with **B2 above and only B2**: enable w
 command, watch the shaft. Rigid hold → correct. Buzz → wrong permutation, power off and try
 another pairing. Drift or runaway → disable immediately. Never trialled under an actual jog.
 
+## ✓✓✓ Superseded in part (2026-09-20): the `X` drive alarms with `CN1` disconnected
+
+The owner tested it: with the command cable **unplugged**, the `X` drive still raises `Er-4`.
+That is the alarm-4 table's *first* row — *接通控制电源时出现* (occurs when control power is
+applied), cause **电路板故障** (circuit-board fault), remedy **换伺服驱动器** (replace the
+drive). `HARDWARE-FINDINGS.md` §3f has the full record.
+
+⚠ **So most of Part B below is no longer the leading hypothesis for `X`.** The encoder reseat,
+the `PA1` comparison and the `U`/`V`/`W` permutation hunt were all downstream of "something
+external is upsetting this drive". Nothing external is attached.
+
+**What is still worth running on `X`:** the one free confirming test — put a **known-good `Y`
+motor and encoder** on the `X` drive, leave `CN1` off, power up. Still `Er-4` → the drive is
+certainly the fault and a replacement `PS100-40` is the fix.
+
+**Part B keeps its value for the other two axes** and for any drive that is replaced: B0's
+winding check and B2's enable-with-no-command test are how a newly wired motor is proved
+before it is trusted.
+
 ## Still outstanding, and blocking
 
 1. **The `X` alarm reset outcome.** Read `PA1` first (above). Re-seat the `X` encoder

@@ -852,6 +852,90 @@ in `SERVO-CHECK-WORKSHEET.md` §B2: enable with **no** motion command and watch 
 rigid hold is correct, a buzz means try a different permutation with power off, a runaway or
 drift means disable immediately. Never trialled under an actual motion command or a load.
 
+### ✓✓✓ The `X` drive alarms with `CN1` disconnected (2026-09-20) — the fault is the drive
+
+Asked whether the alarm persists with the command cable removed, the owner answered plainly:
+*"No — I don't connect the controller's command wire, which is `CN1`, and it still errors."*
+
+That single observation collapses most of this section's open questions, because it is the
+alarm-4 table's **first** row, the one this document had read past while chasing the
+motion-related rows below it (page 87):
+
+| 运行状态 | 原因 | 处理方法 |
+|---|---|---|
+| **接通控制电源时出现** — *occurs when control power is applied* | **电路板故障** — *circuit-board fault* | **换伺服驱动器** — *replace the servo drive* |
+
+A drive that raises `Er-4` with **nothing commanding it** is not reporting a following error
+against a command; there is no command. Per the manufacturer's own table, that is an internal
+fault and the remedy is replacement.
+
+⚠ **Two independent facts exonerate the gantry board**, which is worth stating because the
+owner's working theory that morning was that the board was at fault:
+
+1. The alarm appears with the board **physically disconnected**. A cable that is not attached
+   cannot be the cause.
+2. **Both `Y` axes respond to that same board.** The 2026-09-19 video has both `Y` drives
+   reading a live, jittering ±1 value (`r 190` / `r -190`) while the board commanded a home.
+   A board that emitted nothing valid could not have produced that.
+
+⚠ The board's **`X` channel specifically** is still unverified in isolation — no scope, no
+frequency-counter reading has been taken on it. What is established is that it is not the cause
+of *this* alarm. §5's scope measurement stays open on its own merits.
+
+**What this closes.** The encoder-reseat, `PA1` comparison, `U`/`V`/`W` permutation and
+motor-cable colour investigations were all downstream of "something external is making this
+drive unhappy". They are not wrong, but they are **no longer the leading hypothesis** and
+should not be pursued ahead of simply replacing the drive.
+
+**What it does not close.** Whether the *motor* on `X` is also damaged is untested — a drive
+can fail on its own, but the swap that proves the motor good has not been run. The free
+confirming test remains: connect a known-good `Y` motor and encoder to the `X` drive, leave
+`CN1` off, power up. Still `Er-4` → certain.
+
+### ✓✓ What `CN1` actually carries (§4.4, pages 15–21) — and the one thing it does not
+
+Read in full while answering a controller-selection question. Four findings, and the last one
+has a safety consequence recorded in `SAFETY-RESIDUALS.md`.
+
+**1. Pulse input tops out at 500 kpps — but only differentially** (§4.4.3, page 17):
+
+| mode | max frequency | min pulse width |
+|---|---|---|
+| **差分** differential (line driver) | **500 kpps** | 1 µs |
+| 集电极开路 open collector | 200 kpps | 2.5 µs |
+
+✓ This settles a figure this document had been carrying from the Delta comparison. At the
+migrated `100 pulses/mm` a 500 mm/s move needs 50 kpps; even at **`400 pulses/mm`** — the
+2.5 µm step §3c argued for — it needs 200 kpps, comfortably inside the differential ceiling.
+**The pulse link does not bind, provided the differential input is used.**
+
+⚠⚠ **And a damage warning, same page:** *"`PULS+`/`PULS−` and `SIGN+`/`SIGN−` only support
+signal levels **below 5 V**; above 5 V an external series resistor is required or the drive
+will be damaged."* Any controller chosen for this machine must drive these at 5 V. A 24 V
+open-collector output wired directly destroys the drive.
+
+**2. `CN1` carries `RS485`** — `RSA` pin 26, `RSB` pin 10, and §2.1 lists Modbus RTU as the
+drive's communication method. ✓ This is a path for the host to read alarm codes and position
+**directly from each drive**, instead of photographing a seven-segment display. Not yet used;
+recorded because it removes the blindness this week's debugging ran into.
+
+**3. Alarm clear is `DI2`, `CN1` pin 4 (`AIRS`)** — already recorded above; the full pin list
+confirms it, alongside `DI1` pin 20 (`SON`, servo enable), `DI3` pin 19 / `DI4` pin 3 (`CCWL` /
+`CWL` drive inhibit).
+
+**4. ⚠⚠ The only encoder-related output is the `Z` phase.**
+
+| pin | signal |
+|---|---|
+| `OZ+` 30 / `OZ−` 15 | 编码器 Z 相信号差分输出 — encoder **Z-phase** differential output, 3.5–4 V |
+
+There is **no `A`/`B` frequency-division output**. So no controller fed from these drives can
+read shaft position — only one index pulse per revolution. ⚠ **That makes the racking
+detection in `SAFETY-RESIDUALS.md` unachievable with the drives now fitted**, not merely
+blocked pending investigation, and that entry is hardened accordingly. Closing it needs new
+hardware: drives with `A`/`B` output, external scales on the `Y` axes, or — partially — a
+Modbus poll over the `RS485` above.
+
 ### The decisive test, not yet performed
 
 **Uncouple the `X` motor from the ball screw and re-send the same command.**

@@ -1,0 +1,181 @@
+# Motion controller selection — 2026-09-20
+
+Why this project is **not** replacing the vendor control boards wholesale, what shape a
+replacement should take if it ever happens, and how a candidate is judged.
+
+Written because the owner, after three days of chasing a servo fault, proposed replacing the
+controller and rebuilding the system properly. That is a legitimate instinct with real
+evidence behind it, and it is also — today — the wrong move for reasons that were worth
+writing down rather than re-deriving the next time the machine is frustrating.
+
+---
+
+## ⛔ The premise that prompted it was wrong, and the machine said so
+
+The owner's read was *"the controller board isn't sending the right request."* Two facts
+from the same week contradict it:
+
+1. **The `X` drive raises `Er-4` with `CN1` physically disconnected** (`HARDWARE-FINDINGS.md`
+   §3f). A cable that is not attached cannot be the cause of the fault behind it.
+2. **Both `Y` axes respond to that same board.** The 2026-09-19 video shows both `Y` drives
+   reading a live, jittering `r 190` / `r -190` under a home command.
+
+A board that could not emit a valid command would not drive two axes correctly and fail only
+on the third. The fault is one drive, and the manufacturer's own alarm table calls for
+replacing it.
+
+⚠ This entry exists partly as a guard: exhaustion makes a big rewrite feel like relief. The
+cheap fix was a single part.
+
+---
+
+## ⚠⚠ "Replace the controller" is not a motion-controller swap
+
+The gantry board is not a motion card. It is the machine's I/O concentrator:
+
+| gantry board (`192.168.1.116:1000`) | head board (`192.168.2.116:2000`) |
+|---|---|
+| `X` and `Y` motion | 12 `Z` lifts |
+| **12 feeder slots** (7 with migrated coordinates) | 12 nozzle rotations |
+| feeder pneumatics | **24 valve outputs** (12 vacuum + 12 blow) |
+| conveyor, clamp, rail width | purge |
+| vacuum pump | |
+| both camera LEDs | |
+
+Replacing it means re-engineering the feeders, conveyor, clamp, rail width, vacuum pump, and
+— on the other board — 24 valves and 24 head axes. Months, not a purchase.
+
+**And the part being replaced is the part that works.** Feeders, conveyor, vacuum and nozzles
+all function. What is weak is *motion*: `FIRMWARE-FINDINGS.md` Finding 3 (pulse edges toggled
+in software inside a timer ISR) and Finding 6 (no encoder returns to the MCU).
+
+---
+
+## ✓ The shape that does make sense: split by what works
+
+> A separate motion controller for **`X` / `Y1` / `Y2` only**, with the existing boards left
+> in place doing feeders, conveyor, valves, pump and nozzles.
+
+This is a fraction of the work, touches none of the 12 feeders or 24 valves, and it fulfils
+the architecture `CLAUDE.md` already specified (line 134): *"a streamed trajectory buffer
+(Grbl/LinuxCNC-style: host sends checkpoints ahead of time, firmware interpolates between
+them locally)."* A real motion controller does exactly that.
+
+⚠ **It adds a third endpoint, and therefore a third place a stop must reach.** `106r`
+currently goes to both boards (`encode_soft_stop_all`). A new controller is a third device
+that must be stopped, and the hardware E-stop remains the only thing that stops all of them
+at once. This is a design obligation, not a detail.
+
+---
+
+## Selection criteria
+
+Derived from the drives actually fitted (`PS100-40`, `CN1` read at pages 15–21) rather than
+from generic advice:
+
+| # | requirement | why, specifically |
+|---|---|---|
+| 1 | **≥ 4 pulse axes** | 3 needed (`X`,`Y1`,`Y2`); a 4th leaves room for the rail-width motor |
+| 2 | ⚠⚠ **differential 5 V outputs** | the drive's `PULS`/`SIGN` inputs are **damaged above 5 V** (§4.4.3), and differential raises the ceiling from 200 to **500 kpps** |
+| 3 | **≥ 500 kpps** | 200 kpps is needed at the `400 pulses/mm` that §3c argues for |
+| 4 | ⚠⚠ **Linux SDK (a real `.so`)** | this is `smt-linux`; the host is Rust on Linux. A Windows-only DLL is a dead end regardless of hardware quality |
+| 5 | **documented Ethernet protocol** | see the rule below |
+| 6 | **gantry / master-slave axis pairing** | the only practical protection for `Y1`+`Y2`; `SAFETY-RESIDUALS.md` records that nothing detects racking |
+| 7 | limit, home and **index** inputs | `OZ+`/`OZ−` from each drive can feed a precise home index |
+| 8 | *(nice)* `RS485` master | the drives speak Modbus on `CN1` — a path to reading alarm codes without photographing a display |
+
+### ⚠⚠ The rule that outranks the spec sheet: **no manual, no purchase**
+
+This project's three most expensive mistakes were all undocumented model suffixes:
+
+| what | cost |
+|---|---|
+| `ASD-A2-0421-`**`F`** — `-F` is DMCNET, no pulse input at all | a whole set of drives, unusable |
+| `PS100-40`**`N`** — the manual's own rule says `N` is "customer-customised", not an interface code | a withdrawn inference, recorded in §3f |
+| the vendor STM32 boards | the protocol had to be **decompiled out of the vendor application** |
+| the `PS100` manual being unfindable | days stuck on `Er-4` until the owner supplied the PDF |
+
+Buying an undocumented controller repeats precisely the failure this project exists to
+escape — and worse, because the vendor at least got its own boards running. A controller
+bought with no manual is one that must be brought up from zero, alone.
+
+---
+
+## Candidates evaluated
+
+### ✓ Zmotion (正运动) `ZMC304X` / `ZMC304L` — **recommended**
+
+Assessed against a photograph of the actual board (owner, 2026-09-20). Every countable
+feature matches the documented `ZMC304X` specification:
+
+| observed on the board | documented spec |
+|---|---|
+| `IN0`–`IN23` = 24 inputs | 24 ✓ |
+| `OUT0`–`OUT11` = 12 outputs | 12 ✓ |
+| `ETHERNET` RJ45, `RS232` DB9, `485A/B`, `422TX±/RX±`, `CANL/H`, `UDISK` | ✓ |
+| `DA0/DA1/AD0/AD1` analog | ✓ |
+| `E+24V` / `EGND` / `FG` | 24 V DC, 10 W ✓ |
+| `Axis0`–`Axis3`, each on its own **HD26** connector | 4 axes ✓ |
+
+- ✓ **Pulse: 10 MHz per axis**, pulse+direction or dual-pulse — 20× the requirement
+- ✓ **Differential 5 V**, powered from the controller's own supply (the `E5V` terminal)
+- ✓ **Linux**: `libzmotion.so` with `zmcaux.cpp` / `zmotion.h` / `zmcaux.h`; the vendor
+  publishes an "Open Linux Platform" guide. FFI-able from Rust exactly as this project
+  already binds Hikvision MVS and Halcon
+- ✓ Electronic gear, synchronous following, cam, virtual axis — the `Y1`+`Y2` pairing
+- ✓ Linear / circular / helical / spline interpolation on the controller itself
+- ✓ Encoder inputs on all axes (unusable with these drives — see below — but future-proof)
+
+⚠ **A per-axis `HD26` connector means four mating plugs are needed**, and salvage sellers
+often ship the unit alone. Ask.
+
+⚠ **`ZMC304L` is not in any Zmotion documentation found**; only `ZMC304`, `ZMC304X`,
+`ZMC306X`, `ZMC303`, `ZMC308BE` are. The board photograph matching the `ZMC304X` spec exactly
+is the evidence relied on here, not the seller's model string — and salvage sellers
+(`拆机回收`) transcribe model numbers loosely. The `-ZD` suffix on the other unit is likewise
+undocumented.
+
+⚠ **Salvage units can be password-locked** with the previous owner's ZBasic program. Unasked
+as of writing, and it is the question that decides whether a cheap unit is usable at all.
+
+### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
+
+5-axis, Ethernet/CAN/485/USB per the listing. Rejected on criterion 4 and the rule above:
+
+- ❌ **No Linux SDK found.** The nearest indication for this class of DORNA product is
+  "SDK support for Windows platforms"
+- ❌ **Documentation not findable.** Three search routes reached only a Turkish reseller's
+  PDF, which this environment's egress policy blocked. DORNA is a real automation
+  manufacturer; this specific card's manual is not reachable
+- Neutral: 5 axes is not an advantage when 3 are needed
+
+⚠ Rejected on *absence of evidence*, honestly labelled as such. If its Linux library and
+manual surface, the hardware may well be fine. But an undocumented controller fails the rule
+above before its specification is even reached.
+
+---
+
+## What the chosen controller still cannot fix
+
+⚠⚠ **Racking detection.** `CN1` gives out only the encoder's `Z` phase (`OZ+` 30 / `OZ−` 15)
+— no `A`/`B`. A controller with encoder inputs therefore still cannot compute
+`Δ_rack = |CNT_Y1 − CNT_Y2|` from these drives. One pulse per revolution is ~10 mm at a 10 mm
+lead, against a spec bound near 0.5 mm.
+
+The controller is *ready* for it; the drives are not. Closing that residual needs drives with
+`A`/`B` output, external scales on the `Y` axes, or a partial `RS485` poll. See
+`SAFETY-RESIDUALS.md`.
+
+---
+
+## Sequencing
+
+1. **One `PS100-40` replacement drive.** This is what gets the machine moving again, and it
+   is the only purchase that is actually blocking.
+2. The free confirming test first, if wanted: a known-good `Y` motor and encoder on the `X`
+   drive with `CN1` off. Still `Er-4` → certain.
+3. **Only then** the controller, chosen from a working machine rather than a stopped one, so
+   that anything that misbehaves afterwards has a known-good reference to be compared against.
+
+⚠ Commissioning a new control system against hardware that is itself broken is the worst
+available position to debug from, and is how three days became a week.

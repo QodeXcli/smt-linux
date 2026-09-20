@@ -265,9 +265,38 @@ merely ceasing to feed setpoints (a running step ISR would otherwise keep pulsin
 The threshold and the period are to be set from the mechanism's real stiffness and
 encoder resolution, not guessed here.
 
-**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU. A
-racking condition is detected only by software that is still working; the E-stop stops the
-motors but cannot tell that the gantry racked.
+~~**Status: unresolved.** Blocked on whether both Y encoders are wired back to the MCU.~~
+
+⚠⚠ **Status hardened 2026-09-20: not merely blocked — *unachievable with the drives now
+fitted*.** The `PS100` manual's `CN1` pin list (§4.4.4, page 21) gives the drive's only
+encoder-related output as:
+
+| pin | signal |
+|---|---|
+| `OZ+` 30 / `OZ−` 15 | 编码器 Z 相信号差分输出 — *encoder **Z-phase** differential output*, 3.5–4 V |
+
+**There is no `A`/`B` phase output on this drive at all.** So the detection spec above —
+`Δ_rack = |CNT_Y1 − CNT_Y2|` — cannot be computed by *any* controller fed from these drives,
+new firmware or not. One pulse per motor revolution is ~10 mm of travel at a 10 mm lead; the
+spec calls for a bound on the order of 0.5 mm. Z-phase alone is two orders of magnitude too
+coarse.
+
+⚠ This is a **downgrade in what was thought recoverable**, and it is recorded rather than
+softened. The previous wording invited the reading that wiring the existing encoders through
+would fix it. It would not. Closing this residual now requires **new hardware**, on one of
+three paths:
+
+1. Drives with an `A`/`B` encoder frequency-division output (most servo drives have one; this
+   budget model does not).
+2. **External encoders or linear scales** on the two `Y` axes, read by the controller
+   directly — independent of the drives entirely.
+3. A drive-level `RS485` poll of each `Y` axis's reported position (`CN1` carries `RSA` 26 /
+   `RSB` 10, and §2.1 lists Modbus RTU). ⚠ **Partial at best**: a Modbus poll runs at tens of
+   hertz, not the ~1 kHz the spec asks for, and would detect a slow divergence but not a fast
+   one. Recorded as a possibility, not as a solution.
+
+A racking condition is still detected only by software that is still working; the E-stop stops
+the motors but cannot tell that the gantry racked.
 
 ## Standing rule for this repository
 

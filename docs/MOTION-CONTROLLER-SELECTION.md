@@ -105,8 +105,15 @@ bought with no manual is one that must be brought up from zero, alone.
 
 ### ✓ Zmotion (正运动) `ZMC304X` / `ZMC304L` — **recommended**
 
-Assessed against a photograph of the actual board (owner, 2026-09-20). Every countable
-feature matches the documented `ZMC304X` specification:
+⚠⚠ **Corrected 2026-09-20, later the same day.** The paragraph below was written believing
+the board photograph showed the `304L`. The owner corrected it: **that photograph was the
+`304X`**, and the `304L` is a *different, reduced* board. A second photograph settles the
+differences, which are recorded in their own subsection after this one. The `304X` assessment
+here stands as written — it was always an assessment of the `304X` — but the sentence that
+treated it as evidence about the `304L` was wrong and is struck there.
+
+Assessed against a photograph of the actual `ZMC304X` board (owner, 2026-09-20). Every
+countable feature matches the documented `ZMC304X` specification:
 
 | observed on the board | documented spec |
 |---|---|
@@ -130,10 +137,43 @@ feature matches the documented `ZMC304X` specification:
 often ship the unit alone. Ask.
 
 ⚠ **`ZMC304L` is not in any Zmotion documentation found**; only `ZMC304`, `ZMC304X`,
-`ZMC306X`, `ZMC303`, `ZMC308BE` are. The board photograph matching the `ZMC304X` spec exactly
-is the evidence relied on here, not the seller's model string — and salvage sellers
-(`拆机回收`) transcribe model numbers loosely. The `-ZD` suffix on the other unit is likewise
-undocumented.
+`ZMC306X`, `ZMC303`, `ZMC308BE` are. ~~The board photograph matching the `ZMC304X` spec
+exactly is the evidence relied on here.~~ ⚠ **That sentence was wrong** — the photograph was
+of the `304X`. What is known about the `304L` is in the subsection below, from its own
+photograph. Salvage sellers (`拆机回收`) transcribe model numbers loosely, and the `-ZD` suffix
+on the `304X` unit is likewise undocumented.
+
+### The `304L` is a reduced variant, not a relabelled `304X` (photographed 2026-09-20)
+
+Counted off a photograph of the `304L` itself:
+
+| | `ZMC304X` | `304L` |
+|---|---|---|
+| inputs | `IN0`–`IN23` = 24 | `IN0`–`IN23` = **24** — same |
+| outputs | `OUT0`–`OUT11` = **12** | `OUT0`–`OUT7` = **8** |
+| **axis connectors** | 4× **`HD26`** (26 pin) | 4× **`HD15`** (15 pin, VGA shell) |
+| analog | `DA0`/`DA1`/`AD0`/`AD1` | same |
+| Ethernet, `RS232`, `485`, `422`, `CAN`, `UDISK` | all | **all** — same |
+
+**Neither reduction bites for this machine.**
+
+- **8 outputs instead of 12** — this controller is wanted for *motion only*; feeders, valves
+  and the pump stay on the existing boards. Outputs would carry at most enable and
+  alarm-reset per drive.
+- **`HD15` instead of `HD26`** — 15 pins is exactly enough for a full differential axis:
+  `PUL±` (2) + `DIR±` (2) + `EA±`/`EB±`/`EZ±` (6) + `5V`/`GND` (2) + `ALM`/`CLR` (2) = 14.
+  ⚠ Inferred from pin count, **not read from a pinout** — see the open question below.
+  ✓ And it is a practical *advantage* here: `HD15` is the VGA shell, available anywhere,
+  where `HD26` is a specialty part. The "four mating plugs needed" problem is much smaller.
+
+⚠⚠ **The open question is unchanged and is the one that matters: is the pulse output
+differential at 5 V?** The `PS100`'s `PULS`/`SIGN` inputs are damaged above 5 V (§4.4.3). The
+axis pinout must be obtained before wiring, from the seller or the hardware manual. Nothing
+in a photograph settles it.
+
+⚠ The `304L` photograph also carries a sticker reading **`192.168.0.11`** — the previous
+installation's IP. Evidence the unit was in service and configured, which is reassuring about
+its health and makes the password-lock question more pressing, not less.
 
 ⚠ **Salvage units can be password-locked** with the previous owner's ZBasic program. Unasked
 as of writing, and it is the question that decides whether a cheap unit is usable at all.

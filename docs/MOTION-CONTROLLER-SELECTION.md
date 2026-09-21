@@ -1123,6 +1123,72 @@ servo drives can, in principle, command motion. Do every write with **drive powe
 and keep **both `Y` couplings open** throughout — nothing on this machine detects racking
 (`SAFETY-RESIDUALS.md`). Reads are unrestricted; writes are not.
 
+#### ✓✓✓ Track 3 closed: the Linux SDK is downloaded (2026-09-21)
+
+The local session found the SDK on Zmotion's own site and fetched it —
+**`libzmotion.so` and `libzmcaux.so`, Linux 64-bit, no external dependencies, 298 exported
+functions**, with `ZMC_OpenEth` among them. ✓ **The blocker named in this document is gone**,
+and it went the way the previous entry said it would: a download from the vendor, not a favour
+from the seller.
+
+⚠ **One wrong turn to correct, cheaply.** The package taken was *Linux C Sharp (64-Bit)*, whose
+`Zmcaux.cs` is **132 lines with zero `DllImport` declarations** — it is not the P/Invoke
+binding and carries no signatures. Nothing can be derived from it. **The package with the
+authoritative declarations is the Linux C/C++ one: `zmotion.h`, `zmcaux.h`, `zmcaux.cpp`.**
+⚠ The Windows SDK's headers are an equally good source — the API is identical across
+platforms, only the binary differs.
+
+⚠⚠ **Do not reconstruct signatures from `nm`.** C symbols carry **no type information**: seeing
+`ZMC_OpenEth` in the export table says the name exists and nothing about its arguments. Guessing
+an FFI signature — an `int` where a pointer belongs, a missing out-parameter — on a library whose
+purpose is to command three servo drives is precisely the class of mistake this project refuses
+elsewhere. **The headers, or nothing.**
+
+#### ⭐ One grep that could collapse the whole FFI surface
+
+```
+nm -D --defined-only libzmcaux.so | grep -i -E 'execute|command|direct_command'
+```
+
+If **`ZAux_Execute`** (or an equivalent) is exported, it takes a **ZBasic command string** and
+returns the controller's reply — which is the console this document hypothesised from the
+manual's `?*SETCOM` line, reachable through **one** FFI function. Every verb this machine needs
+(`ATYPE`, `BASE`, `UNITS`, `SPEED`, `MOVE`, `DPOS`, `MPOS`, `AXISSTATUS`) then becomes a string,
+and the Rust binding shrinks to `open`, `execute`, `close`.
+
+⚠ Also worth one command: whether the exports are `extern "C"` or C++-mangled, because it
+changes how the binding declares them —
+
+```
+nm -D --defined-only libzmotion.so | grep -i openeth
+```
+
+A plain `ZMC_OpenEth` is C linkage; a `_Z…` symbol is not.
+
+#### The first connection is read-only, and it repeats the hand-turn experiment better
+
+✓ The local session's instinct — *first a read-only connection, no motion commands* — is right.
+The order:
+
+1. `ZMC_OpenEth("192.168.0.11", &handle)`.
+2. Read **`ATYPE`** on axes 0–3. ⚠ An axis that does nothing later is unconfigured, not broken
+   (§2.2.8), so this is also the answer to a question that has not been asked yet.
+3. Read **`AXISSTATUS`** per axis — alarms and limit states, which is the first time this
+   project could see a drive fault without photographing a seven-segment display.
+4. ⭐⭐ Read **`MPOS`**, then **turn each motor shaft by hand** — couplings open, drives
+   unpowered — and read again. Same experiment as the Modbus register diff, but through a
+   documented API instead of guessed addresses: **whichever axis's `MPOS` moves is that shaft**,
+   which names `axis0`/`axis1`/`axis2` against `X`/`Y1`/`Y2` for the first time.
+
+⚠⚠ **Nothing in that list commands motion, and nothing should until** the `PA1` check confirms
+the drive manual, the `B2` bench test has passed on both `Y` drives, and the 1:1 cam is proven
+by turn count with **both `Y` couplings still open** — nothing on this machine detects racking
+(`SAFETY-RESIDUALS.md`).
+
+**Next deliverable here:** the headers' declarations for `ZMC_OpenEth`, `ZMC_Close` and the
+handful of `ZAux_Direct_*` reads above — paste them and the Rust binding gets written against
+real signatures.
+
 #### What each track would close
 
 | track | cost | if it works |

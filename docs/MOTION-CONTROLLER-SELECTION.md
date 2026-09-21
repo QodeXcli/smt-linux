@@ -811,6 +811,58 @@ racking** (`SAFETY-RESIDUALS.md`). Which of the two was actually wired is not ye
 records contain only `Er-4`, on `X` (§3f). The code is not in any document here. It needs the
 `PS100` fault table and the axis it appeared on before it means anything.
 
+#### ⛔ "Only port 502 is open, therefore there is no command path" — a non sequitur (2026-09-21)
+
+A TCP scan of `192.168.0.11` found port **502** and nothing else, and the local agent session
+concluded that *"the ports the Zmotion library uses for `MOVE` are closed"*. ⚠ **That does not
+follow, and acting on it sends the owner looking for a label photograph instead of the one
+thing actually missing.**
+
+- `ZDevelop` commissions every `ZMC` **over Ethernet**. A command path over the network
+  therefore exists by construction. If 502 is the only open TCP port, the likeliest reading is
+  that **the native protocol is on 502** — vendors commonly reuse that number, which is exactly
+  why a scanner labels it "Modbus".
+- ⚠ The scan was almost certainly **TCP only**. Zmotion may discover or command over **UDP**,
+  which a TCP scan cannot see: `sudo nmap -sU -p- --max-retries 1 192.168.0.11`.
+- ⚠⚠ **A port scan cannot answer this question at all.** "Closed" and "no client was ever run
+  against it" produce the same scan. The only thing that settles it is running a real client.
+
+✓ **The same report is right about one thing**: with no program loaded, writing a Modbus
+register moves no motor — it changes a number in an empty scratch array. That is true, and it
+is a reason to prefer the path below, not evidence that the network is shut.
+
+#### The blocker is the SDK, not the model number
+
+Two paths exist, and one is clearly right:
+
+| | how | needs |
+|---|---|---|
+| **A — `libzmotion.so` on Linux** | direct axis commands, **no program on the controller** | the Linux SDK: `libzmotion.so`, `zmotion.h`, `zmcaux.h`, `zmcaux.cpp` |
+| B — `ZDevelop` on Windows | load a ZBasic program that reads Modbus, then command through it | a Windows PC, plus a second layer to maintain |
+
+**A is the path this document chose from the start** and the one `smt-linux` is built for.
+⚠ The SDK is not in this repository and **cannot be fetched from this environment** — every
+Zmotion domain is blocked by the egress policy, six tried and confirmed. It has to come from
+the seller or Zmotion's site, and it is a single request:
+
+> 您好，麻烦发一下 Linux 版的 SDK：`libzmotion.so`（64位），还有 `zmotion.h`、`zmcaux.h`、
+> `zmcaux.cpp`。我用 Linux 开发，不用 Windows。谢谢！
+
+⚠ **The model number and the hardware manual are not blockers** — `ZMC304X-1` is known and the
+factory manual v1.3 is read and recorded in this document. Any session asking for the label
+photograph should read this file first.
+
+#### How the `Y` topology answers itself
+
+This document has asked twice which way `Y` was wired — one axis output into both drives, or
+two independent axes. ⚠ **It does not need to be asked again**: the first `Y` jog answers it.
+Both motors turn → shared pulse train, nothing to configure. One motor turns → two axes, and a
+1:1 electronic-cam follow must be set before the couplings go on.
+
+⚠⚠ **Until the direction and the synchrony of `Y` are confirmed by eye on the motor shafts, both
+`Y` couplings stay open.** Nothing on this machine detects racking (`SAFETY-RESIDUALS.md`), so
+the open coupling is the only thing standing between a wrong answer and a twisted beam.
+
 **4. ⚠ Plan the network before wiring it — this machine will have three subnets.**
 
 | node | address |

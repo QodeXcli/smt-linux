@@ -673,6 +673,65 @@ paid four times for an unread suffix.
 **1. Power, and nothing else.** The 3-pin screw terminal (§2.2.1): `1 = +24V`, `2 = EGND`,
 `3 = FG/EARTH` to the cabinet earth. `POWER` and `RUN` should light; `ALM` should not.
 
+#### ⚠⚠ Where the controller's 24 V comes from is a design decision, not a shopping question
+
+§2.2.1 and §2.1 settle the easy half: **24 V DC, 10 W** — about **0.42 A**, no fan — into a
+3-pin screw terminal, `1 = +24V`, `2 = EGND`, `3 = FG/EARTH`. The current is trivial. Which
+**rail** it comes from is not.
+
+**The question that matters: does the E-stop cut this supply?** Both answers have a failure
+mode, and picking by accident means getting one of them by accident.
+
+| | what happens on E-stop | cost |
+|---|---|---|
+| controller on an **E-stop-cut** rail | the controller dies mid-move | its counted position is lost; the machine cannot know where it is on restart |
+| controller on an **uninterrupted** rail | drives lose power, controller keeps running | ⚠ it keeps emitting pulses into dead drives and **its position silently becomes a lie** |
+
+✓ **The standard answer is the second one, plus a wire**: the controller stays powered, and an
+**auxiliary contact of the E-stop goes into one of the board's 24 general inputs** so the
+software knows. It can then stop generating pulses, mark its position invalid, and refuse to
+run until a re-home. Without that wire the second row is strictly worse than the first.
+
+⚠⚠ **This is the first time this project could actually have that wire.** `CLAUDE.md` records
+that *which MCU input carries the E-stop state is not mapped in our own firmware*, and
+`firmware-stm32f407` has no E-stop input configured. The `ZMC` arrives with 24 general inputs
+and nothing using them. **One conductor from a spare E-stop contact closes a gap this codebase
+has carried since the beginning.**
+
+⚠ **And it must not be read as a safety function.** Knowing the button was pressed is
+**diagnostics**: it lets software record the stop and refuse a re-arm into a latched button. It
+changes **no residual**. `SafetyResidual::AS_BUILT` is unchanged — single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that **needs a
+person**, so nothing stops this machine automatically. `SAFETY-RESIDUALS.md` §"What the E-stop
+does and does not buy you" still applies line for line: one channel, one welded contact defeats
+it, no EDM tells software whether the contactor actually opened, and it does not cut pneumatics
+— a held part stays held.
+
+#### The supply itself
+
+⚠ **Do not share a rail with the valve manifold or the relays.** §2.2.1's own note says the
+`ZMC3` series is **单电源供电** — a *single* supply feeds the logic, the IO, and the `+24V` that
+appears on axis-connector pin 14. So switching spikes from a solenoid valve do not stay in the
+valve wiring; they arrive at the axis connector. The manual's FAQ (§4) names interference twice,
+once for motor misbehaviour and once for unstable homing.
+
+- **A dedicated 24 V DIN-rail PSU**, or at minimum a separately fused branch of a larger one.
+  2–3 A is ample against a 0.42 A load and leaves room for the E-stop contact, sensors and a
+  fan later.
+- **Fuse the `+24V` feed** (1 A is generous).
+- ⚠ **Check polarity with a meter before the connector goes on.** Reverse polarity on a 24 V
+  input is not a recoverable mistake.
+- **`FG` (pin 3) to protective earth**, short and thick. ⚠ Bond `EGND` to earth at **one** point
+  in the cabinet, not at several — multiple bonds make a ground loop, and a ground loop in a
+  servo cabinet is exactly the interference the FAQ is describing.
+
+⚠ **Two things about the existing cabinet are unrecorded and should be before anything is
+tapped:** what the machine's present 24 V supply is rated at and how loaded it already is, and
+whether there is an existing 24 V rail that survives the E-stop. The vendor STM32 boards
+presumably stay alive through a stop — the E-stop cuts *motor* power — but that is an inference
+from `SAFETY-RESIDUALS.md`, not something anyone has traced. A photograph of the supply's
+nameplate settles the first; a meter across it with the button pressed settles the second.
+
 **2. ⭐⭐ The measurement that verifies your own pin counting.** On `Axis0`'s `DB26`, black
 probe on **pin 24 (`GND`)**, meter on DC volts, **no drive attached to anything**:
 

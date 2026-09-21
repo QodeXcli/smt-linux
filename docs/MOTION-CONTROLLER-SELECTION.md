@@ -811,6 +811,76 @@ racking** (`SAFETY-RESIDUALS.md`). Which of the two was actually wired is not ye
 records contain only `Er-4`, on `X` (§3f). The code is not in any document here. It needs the
 `PS100` fault table and the axis it appeared on before it means anything.
 
+#### ✓✓ Answered 2026-09-21: `Y` is **two independent axes**, `axis1` and `axis2`
+
+The local session on the owner's machine confirms the wiring: `axis1` and `axis2` each drive
+one `Y` drive. ⚠ So this machine is **not** on the shared pulse train the seller recommended
+and `smt_firmware::stepgen` models. The question this document asked twice is closed, by the
+wiring rather than by a decision.
+
+**Keep it.** Two axes is the better of the two topologies here, and the wiring is done:
+
+| | two axes (as wired) | shared pulse train |
+|---|---|---|
+| squaring the beam | ✓ **possible** — jog one `Y` alone | ⛔ impossible through the controller |
+| per-drive alarm via `ALM` | ✓ distinguishable | ⚠ one input for two drives |
+| 1:1 follow | ⚠ must be **configured and verified** — electronic cam | ✓ nothing to configure |
+| fan-out question | ✓ moot | ⚠ still unanswered |
+
+⚠ This document earlier listed "squaring becomes impossible through the controller" as the
+first practical cost of the shared train, with three awkward workarounds. **The wiring as built
+removes that cost**, and pays for it with a configuration step instead — a step that is
+checkable, where the shared train's fan-out question was not.
+
+⚠⚠ **What that configuration step must satisfy, before any `Y` move.** `ZMC304X-1` has no
+linear interpolation (§2.1.1), so the follow has to come from the **electronic cam** the same
+table confirms it has, and which the seller confirmed does 1:1. Until it is set and proven:
+
+1. **Both `Y` couplings stay open.** Nothing on this machine detects racking
+   (`SAFETY-RESIDUALS.md`), so the open coupling is the only thing between a wrong ratio and a
+   twisted beam.
+2. **Prove the follow by eye on the two motor shafts** — same amount, same direction — over a
+   *long* jog, counting turns rather than judging "it moved". A wrong ratio looks correct over
+   a short move.
+3. ⚠ **A wrong sign is the dangerous case**, and it is not hypothetical here: §3f recorded the
+   two `Y` drives reporting *opposite* rotation (`r 190` / `r -190`). Direction is fixed by
+   `PA15` (指令脉冲方向取反) at the drive, or by the cam's sign at the controller — decide which
+   and use only that one, or the two corrections cancel and the next person cannot tell which
+   is in force.
+
+#### ✓ `ER-13` = overload — and where it appeared decides what it means
+
+The local session reads `ER-13` as **overload** from the drive manual. Recorded, and its
+instruction is right: a drive showing it gets no command until `B0` (winding resistance, by
+hand) has passed.
+
+⚠⚠ **One inference worth drawing.** §3f records that the couplings were **open** during the
+2026-09-19 session. An overload alarm on a motor that is turning **nothing** is not a
+mechanical-load fault — there is no load. With the coupling open, `ER-13` points at the
+electrical side: a shorted or open winding, a wrong `U`/`V`/`W` order driving the motor against
+its own feedback, or a drive fault. ⚠ Which axes showed it is still unrecorded here.
+
+#### ⚠ The `P100S` / `PS100` spelling — a legitimate flag, already resolved, and one check settles it
+
+The local session notes the nameplate photograph reads `P100S-40N` while every document here
+says `PS100`, and warns that if the manual read here is the wrong product, the `CN1` pin
+numbers in the wiring table (5, 21, 6, 22, 11) cannot be trusted. ✓ **That is exactly the right
+worry to raise**, and it costs a drive if it is real.
+
+It was noticed and resolved when the plate was first read — `HARDWARE-FINDINGS.md` §3f says so
+in place: *"the plate reads close to `P100S-40N`; the manual's own naming rule (below) confirms
+the family is spelled `PS100`, so the plate reading is corrected here."* The rule is §2.2 (p. 6)
+of that manual: **`P-S-100-40-□□□`**, with the fifth field 特殊规格：客户定制.
+
+⚠ **Stated at its real strength:** that resolution rests on one line of the manual matching a
+plate that is genuinely ambiguous between `PS100` and `P100S`. It is good evidence, not proof.
+
+✓ **And there is a decisive empirical check already on the bench list, which now has a second
+purpose.** `PA1` (型号代码) is read-only and the drive derives it from the encoder. Table 7-1
+lists what a `PS100-40` recognises: `40-00130`, `40-00330`, `60-00630`, `60-01330`, `60-01930`,
+`80-01330`. **If `PA1` reads one of those, the manual is the right manual and the pin numbers
+stand. If it reads something absent from that table, stop and do not wire by them.**
+
 #### ⛔ "Only port 502 is open, therefore there is no command path" — a non sequitur (2026-09-21)
 
 A TCP scan of `192.168.0.11` found port **502** and nothing else, and the local agent session
@@ -970,14 +1040,15 @@ than by the Panasonic A5 wiring diagram.
    ships the unit alone. ⚠ When crimping, keep **pin 14 (+24 V)** and **pin 7 (+5 V)**
    unpopulated: neither is used, and pin 14 next to the pulse pins is the one mistake that
    destroys a `PS100`.
-4. ⚠⚠ **Prove the two Y drives track one pulse train, with both motors uncoupled from the
-   beam.** Per the seller's topology above, one axis output feeds both Y drives in parallel;
-   jog Y and confirm **both** motors turn, by the same amount and in the matching direction.
-   ⚠ A drive that receives a marginal signal does not fail cleanly — it misses pulses
-   intermittently — so verify by turn count over a long jog, not by "it moved". This must be
-   tested **before** either motor is bolted to the gantry, because ⚠ **nothing on this machine
-   detects racking** (`SAFETY-RESIDUALS.md`), and the first evidence of a problem would
-   otherwise be a twisted beam.
+4. ⚠⚠ **Prove the `Y` 1:1 follow, with both motors uncoupled from the beam.** ⚠ Updated
+   2026-09-21: the machine is wired as **two independent axes**, `axis1` and `axis2`, not the
+   shared pulse train — so this check is of the **electronic cam**, not of a fan-out. Configure
+   `axis2` as a 1:1 follower of `axis1`, jog `Y`, and confirm **both** motors turn by the same
+   amount and in the matching direction. ⚠ Verify by **turn count over a long jog**, not by "it
+   moved": a wrong ratio looks correct over a short move. This must be tested **before** either
+   motor is bolted to the gantry, because ⚠ **nothing on this machine detects racking**
+   (`SAFETY-RESIDUALS.md`), and the first evidence of a problem would otherwise be a twisted
+   beam.
 
 ### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
 

@@ -708,6 +708,63 @@ that subnet, scan from `ZDevelop`, and see whether it asks for a password — th
 `192.168.1.106`** or the gantry board's telemetry never arrives. So the PC needs an IP alias on
 each of the three subnets, one unmanaged switch, and STP cable in a servo cabinet.
 
+#### ⚠ The switch, and the one thing it does not do (2026-09-21)
+
+The owner has bought an unmanaged switch so the existing board network and the new controller
+can share one PC. That is the right part to buy, and it is worth being exact about what it
+does: **a switch is layer 2. It does not bridge subnets and it does not route.** Three
+different `/24` networks on one switched segment is perfectly normal — what makes them reachable
+is not the switch but the host holding an **address on each**, as aliases on the *same* network
+card. One NIC is enough; three NICs would be the wrong answer to the same problem.
+
+| node | address | notes |
+|---|---|---|
+| gantry board | `192.168.1.116:1000` | telemetry → `192.168.1.106:6666` |
+| head board | `192.168.2.116:2000` | ⚠ its telemetry peer is **not established** — see below |
+| `ZMC304X-1` | `192.168.0.x` | lead only, from a sibling unit's sticker |
+| **host** | `192.168.1.106` + `192.168.2.106` + `192.168.0.x` | aliases on one interface |
+
+On the Linux host (the capture in `live-udp-validation.md` was taken on `enp2s0`):
+
+```
+sudo ip addr add 192.168.1.106/24 dev <iface>
+sudo ip addr add 192.168.2.106/24 dev <iface>
+sudo ip addr add 192.168.0.106/24 dev <iface>
+```
+
+⚠⚠ **`192.168.1.106` is exclusive.** `docs/live-udp-validation.md` records that the gantry
+controller *"streams telemetry only to that address"* — it is the peer configured inside the
+board, not a preference. If a second machine on the switch also takes `.106` — a Windows laptop
+running `ZDevelop`, most plausibly — the telemetry goes to the wrong host intermittently, and
+the symptom is a link that works until it doesn't. **Give the `ZDevelop` machine any other
+address.**
+
+⚠ **Set a default gateway on at most one of the three, and preferably none.** Three default
+routes on one interface is a classic source of traffic leaving by the wrong path.
+
+⚠⚠ **An open question this arrangement exposes, worth watching when the head link is brought
+up.** `docs/udp-protocol.md` §… records that the vendor binary's IP table holds exactly three
+addresses: `192.168.1.116`, `192.168.2.116` and `192.168.1.106` — **one host address, on the
+gantry subnet only**. If the head board is likewise configured to send telemetry to
+`192.168.1.106`, that is a *different subnet from its own*, which a board with no gateway
+cannot reach: it would ARP for an address outside its `/24` and get nothing. Two readings, both
+untested:
+
+1. the head board replies to whatever source address sent to it, in which case `192.168.2.106`
+   on the host is what receives it; or
+2. the vendor host also held a `192.168.2.x` address and the table simply does not show it.
+
+Either way **taking `192.168.2.106` as well costs nothing and covers both**, which is why it is
+in the table above. ⚠ Recorded as unverified rather than assumed — the head link has never been
+listened to.
+
+⚠ **Cable and cabinet, because this is a servo enclosure.** The manual's own FAQ names
+interference twice (§4: *检查控制器和驱动器是否正确接地，抗干扰措施是否做好*; and origin-signal
+instability). Use **shielded (STP) patch cable**, earth the switch, and keep the Ethernet runs
+out of the motor-power trunking — cross them at 90° rather than running them parallel. A noisy
+Ethernet segment in a servo cabinet does not fail cleanly; it drops occasional frames, and the
+symptom looks exactly like a software bug.
+
 **5. `ATYPE` first, or nothing will move.** §2.2.8: *"轴使用前，要通过 ATYPE 参数来配置轴的使用
 方式"*, and the FAQ's very first row for *电机不转动* is *确认控制器的 ATYPE 有配置正确*.
 ⚠ **An axis that does nothing on first power-up is unconfigured, not broken.** Knowing that in

@@ -1050,6 +1050,90 @@ than by the Panasonic A5 wiring diagram.
    (`SAFETY-RESIDUALS.md`), and the first evidence of a problem would otherwise be a twisted
    beam.
 
+### ⭐ Opening the controller ourselves — 2026-09-21 (owner's decision)
+
+Owner: *"forget the seller — they have never worked open source, they only ever used the
+vendor's software. We have to work it out ourselves."*
+
+✓ **Right call, and this project has already done the harder version of it.** `docs/udp-protocol.md`
+was produced by decompiling the vendor's .NET assembly, decrypting a ConfuserEx string table
+and reading the datagram grammar out of the IL. Compared with that, a live controller that
+answers on a documented port is a friendly target.
+
+⚠ One distinction the previous entry blurred and should not have: **"get the SDK" and "ask the
+seller" are not the same task.** Zmotion publish `ZDevelop` and the Linux SDK from their own
+download pages. This environment cannot reach them — every Zmotion domain is egress-blocked,
+six tried — but the owner's machine can, and that is a download, not a favour. It stays on the
+list as the cheapest path; it is simply no longer the *only* path.
+
+#### ⭐⭐ Track 1 — the RS232 console, and the line in the manual that gives it away
+
+The FAQ (§4, p. 15) answers *控制器串口连接不上* with:
+
+> 串口参数是否被运行程序修改，可以通过 **`?*SETCOM`** 查看当前所有串口配置。
+
+⚠⚠ **`?*SETCOM` is a typed textual command.** That single line establishes that the controller
+accepts **ASCII commands and answers them** — there is a console in this firmware. If it takes
+`?*SETCOM`, the ZBasic verbs this machine needs (`ATYPE`, `BASE`, `UNITS`, `SPEED`, `MOVE`,
+`DPOS`, `MPOS`) are candidates for the same channel, with **no SDK and no program load**.
+
+The port is on the front (§2.2.3), a 9-pin D-sub:
+
+| pin | signal |
+|---|---|
+| 2 | `RXD` |
+| 3 | `TXD` |
+| 5 | `EGND` |
+| 9 | `E5V` — 5 V out, for powering a text panel |
+
+⚠ The manual's own note: *与电脑连接需要使用双母头的交叉线* — connecting to a PC needs a
+**null-modem (crossover) cable**, female-to-female. A straight-through cable will look dead.
+
+**The experiment, which costs a USB-RS232 adapter and an hour:**
+
+1. Null-modem to the `DB9`, `screen`/`minicom` on the Linux host.
+2. ⚠ Baud is unknown and `?*SETCOM` is the command that would tell us — a bootstrap problem.
+   Sweep the usual rates (`9600`, `19200`, `38400`, `57600`, `115200`), 8N1, and at each one
+   send `?*SETCOM` followed by CR and then CRLF.
+3. Any intelligible reply → **we have a command channel**, and the whole SDK question becomes
+   optional rather than blocking.
+4. Then, in order and with couplings open: read `ATYPE` on each axis, set it, read `DPOS`/`MPOS`,
+   and only then attempt a short `MOVE`.
+
+⚠ If the console exists on serial it is very likely the same protocol on TCP 502, which would
+explain a scan that sees one port and a Modbus client that gets sensible answers from it.
+
+#### ⭐ Track 2 — map the Modbus space properly, in parallel and for free
+
+The local session read **two** registers and concluded the table was empty. ⚠ A two-register
+window is not a map. The address space itself is information:
+
+1. **Sweep** holding registers, input registers, coils and discrete inputs across a wide range,
+   recording for each address whether it returns a value or a Modbus **exception**. The
+   boundary between "answers" and "illegal data address" *is* the map.
+2. ⚠⚠ **Then make the machine move something and look again.** Turn each motor shaft **by hand**
+   — couplings open, drives unpowered — and re-read. **Any register that tracks the shaft is the
+   encoder feedback**, and it identifies which axis is which at the same time. This is the single
+   highest-value read on the list and it needs no software on the controller.
+3. Compare against the input registers already seen drifting (`0 = 20`, `1 = 20 → 18`), which
+   look like the two AD inputs of §2.2.6 floating.
+
+⚠⚠ **Safety for the write experiments.** Blind-writing registers on a controller wired to three
+servo drives can, in principle, command motion. Do every write with **drive power off** first,
+and keep **both `Y` couplings open** throughout — nothing on this machine detects racking
+(`SAFETY-RESIDUALS.md`). Reads are unrestricted; writes are not.
+
+#### What each track would close
+
+| track | cost | if it works |
+|---|---|---|
+| **1. RS232 console** | a USB-RS232 adapter + null-modem | a command channel with no SDK — the blocker disappears |
+| **2. Modbus sweep** | nothing, an afternoon | the register map, and the encoder addresses identified by hand-turning |
+| 3. SDK from Zmotion's own site | a download | the documented path, `libzmotion.so` + headers, and a Rust binding to write |
+
+⚠ Tracks 1 and 2 are **independent and parallel**, and neither depends on anyone answering a
+message. That is why they come first.
+
 ### ✗ Dorna (东菱) `HMC-G05-V14` — **rejected**
 
 5-axis, Ethernet/CAN/485/USB per the listing. Rejected on criterion 4 and the rule above:

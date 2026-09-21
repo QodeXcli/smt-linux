@@ -653,6 +653,86 @@ minutes, and this is a salvage unit of a variant whose firmware already surprise
   of it; anything else uses the board's 24 general inputs and 12 general outputs.
 - The axis connectors are silkscreened `Axis0`…`Axis3` on a `304X` (`…Axis5` on a `306X`).
 
+### ✓ Bought and delivered: `ZMC304X-1` (2026-09-21)
+
+The owner bought the `-1` and the unit is in hand. ⚠ It is the variant §2.1.1 defines as
+**点位 + 电子凸轮 only** — no 直线, no 圆弧 — which this document accepted on the reasoning above:
+the gantry pair is a shared pulse train that needs neither, and matched per-axis durations are
+the host planner's job. That obligation is now real, not hypothetical.
+
+#### ⭐ The bring-up order, and why step 2 is not a formality
+
+⚠⚠ **Nothing connects to a `PS100` in any of this.** The `X` drive is dead (§3f) and the two
+`Y` drives are unproven until the bench test. Every step below is the controller alone.
+
+**0. Photograph the label.** The negotiation produced two model strings — `ZMC304X-ZD` on the
+photographed unit (`S/N 304XZD200100360`) and `ZMC304X-1` on the order. Record what the
+delivered unit actually says, and against which serial. Costs nothing, and this project has
+paid four times for an unread suffix.
+
+**1. Power, and nothing else.** The 3-pin screw terminal (§2.2.1): `1 = +24V`, `2 = EGND`,
+`3 = FG/EARTH` to the cabinet earth. `POWER` and `RUN` should light; `ALM` should not.
+
+**2. ⭐⭐ The measurement that verifies your own pin counting.** On `Axis0`'s `DB26`, black
+probe on **pin 24 (`GND`)**, meter on DC volts, **no drive attached to anything**:
+
+| probe on | expected | if it disagrees |
+|---|---|---|
+| **pin 14** | **≈ +24 V** | ⛔ **stop** — you are counting pins from the wrong end |
+| **pin 7** | **≈ +5 V** | ⛔ **stop** — same |
+| pin 23 (`PUL+`) | **under 5 V** | ⛔ ≈24 V → a level converter is needed before anything is wired |
+| pin 9 (`DIR+`) | under 5 V | ⛔ same |
+
+⚠⚠ **The first two rows are the point of this step.** A 26-pin high-density D-sub is easy to
+read mirrored, and pins 7 and 14 are the only two on the connector whose correct value is known
+in advance — so they are a free, self-checking proof of orientation. Getting this wrong and
+wiring anyway puts **+24 V into `PULS±`**, and the `PS100` is destroyed above 5 V (§4.4.3 of its
+own manual). ⚠ This machine already has one dead drive; it does not need a second.
+
+**3. Ethernet and the lock check.** ⚠ The manual does **not** print a default IP; its FAQ only
+asks *"控制器 IP 地址是否被修改?"* and *"PC 的网卡 IP 地址是否与控制器一个网段?"*. The evidence
+we have is the sticker on a sibling salvage unit reading `192.168.0.11` (and `….12` on
+another), so **`192.168.0.x` is where to look first, as a lead and not a fact**. Put the PC on
+that subnet, scan from `ZDevelop`, and see whether it asks for a password — the seller said
+`没有密码，可以恢复出厂设置`.
+
+**4. ⚠ Plan the network before wiring it — this machine will have three subnets.**
+
+| node | address |
+|---|---|
+| gantry board | `192.168.1.116:1000` |
+| head board | `192.168.2.116:2000` |
+| `ZMC304X-1` | `192.168.0.x` (to be confirmed) |
+
+⚠⚠ And `docs/live-udp-validation.md` records a hard constraint: **the host must be at
+`192.168.1.106`** or the gantry board's telemetry never arrives. So the PC needs an IP alias on
+each of the three subnets, one unmanaged switch, and STP cable in a servo cabinet.
+
+**5. `ATYPE` first, or nothing will move.** §2.2.8: *"轴使用前，要通过 ATYPE 参数来配置轴的使用
+方式"*, and the FAQ's very first row for *电机不转动* is *确认控制器的 ATYPE 有配置正确*.
+⚠ **An axis that does nothing on first power-up is unconfigured, not broken.** Knowing that in
+advance is worth an afternoon.
+
+**6. Prove the pulse output with no drive attached.** The FAQ's own suggestion:
+*"可以用测试软件进行测试，观察脉冲计数等是否正常"* — command a move in `ZDevelop` and watch the
+axis position counters track it. Better still, a scope or frequency counter across pins 23/11
+shows the real waveform and its amplitude, which settles the 5 V question by measurement rather
+than by the Panasonic A5 wiring diagram.
+
+#### Other rows of the FAQ worth having in advance (§4)
+
+| symptom | the manual's first suspects |
+|---|---|
+| 电机不转动 | `ATYPE` wrong; pulse mode mismatch between controller and drive; a hardware or software limit or the `ALM` signal is active |
+| controller pulses but motor does not turn | drive↔motor wiring; drive in alarm |
+| motor turns but runs badly | speed/decel beyond the machine's limits; output frequency beyond the drive's input limit; ⚠ **grounding and anti-interference**; the series resistor in the drive's opto input too large, so the working current is too low |
+| motor vibrates or overshoots | drive parameters mis-set; accel/decel and speed unreasonable in the application |
+| homing position is inconsistent | the origin switch itself; ⚠ **interference on the origin signal** |
+| Ethernet will not connect | link LED; a straight cable to a PC that does not auto-MDIX; the controller's IP changed; **the PC not on the same subnet** |
+
+⚠ Two of those rows name **interference**, and this is a servo cabinet. Shielded cable, the
+`FG` pin actually earthed, and the mandatory `GND` tie of §2.2.8.1 are not optional polish.
+
 ### On arrival, in order
 
 1. ⚠⚠ **Measure before connecting anything.** Controller on 24 V, **no drive attached**,

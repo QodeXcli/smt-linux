@@ -444,13 +444,42 @@ The owner reports asking the seller to ship a **`ZMC304X-1`**. Every answer obta
 negotiation — 5 V pulse output, no interpolation, electronic cam present, 4 axes — was given
 about the unit whose label was photographed: **`ZMC304X-ZD`**, `S/N 304XZD200100360`.
 
-Two readings, and they are not equally harmless:
+~~Two readings, and they are not equally harmless:~~
 
-1. **`-1` is a quantity** — "`ZMC304X` ×1" — in which case nothing has changed. This is the
-   likelier reading and the way such listings are usually written.
-2. **`-1` is another variant suffix**, in which case ⚠⚠ **none of the four verified answers
-   transfers**, exactly as none of the standard `ZMC304X`'s specifications transferred to the
-   `-ZD` once its firmware limitation surfaced.
+1. ~~**`-1` is a quantity** — "`ZMC304X` ×1" — in which case nothing has changed. This is the
+   likelier reading and the way such listings are usually written.~~
+2. **`-1` is another variant suffix** — ✓✓ **and this is the one that is true.**
+
+⚠⚠ **Corrected 2026-09-21, by the factory hardware manual the owner supplied**
+(`ZMC304X306X 运动控制器硬件手册` v1.3). §2.1.1 订货信息 lists `-1` as a **documented ordering
+variant**, and I had called it "likelier a quantity". That reading was wrong, and it is left
+struck through rather than deleted, per this project's own rule.
+
+| model | 规格描述 |
+|---|---|
+| `ZMC304X` | 4 轴，点位，**直线**，**圆弧**，电子凸轮，**连续轨迹运动**，机械手指令 |
+| **`ZMC304X-1`** | **4 轴，点位，电子凸轮。** ← the most reduced variant in the table |
+| `ZMC304X-2` | 4 轴，点位，**直线**，电子凸轮 |
+| `ZMC304X-6` | 4 轴，点位，**直线**，**圆弧**，电子凸轮 |
+| `ZMC304X-R` | `ZMC304X` + 蜘蛛手机械手指令 |
+
+✓ **This corroborates the seller rather than contradicting them.** 「这款不支持的插补的，有电子
+凸轮」 is precisely the `-1` row: point-to-point plus electronic cam, and nothing else. The
+seller described the product accurately, from the factory's own catalogue, without being asked.
+
+⚠ **It is also more reduced than this document assumed.** The earlier entry treated the gap as
+"no interpolation" meaning no arcs/contouring. The table shows `-1` has no **直线** either —
+no linear interpolation at all. The argument for why that is survivable is unchanged and, if
+anything, better stated for it: this machine's moves are point-to-point, and `CoordinatedMove`
+exists to make a move *predictable and time-optimal*, not because a curved or unsynchronised
+path would place a part wrongly. What the host loses is a controller-side guarantee that X and
+Y arrive together; the planner already computes matched per-axis durations, so it can issue
+independent axis moves that finish together. ⚠ Recorded as **a host-side obligation that is now
+load-bearing**, not as a non-issue.
+
+⚠ **`ZMC304X-2` adds 直线 for what may be a small price difference.** Worth one question to the
+seller before paying, since it would put that guarantee back in the controller where it is
+cheaper to trust.
 
 ⚠ This document's own standing rule — *no manual, no purchase* — has now been paid for four
 times (`-F`, `N`, the unmarked vendor boards, `-ZD`). **Resolve it before money moves**, by the
@@ -533,8 +562,96 @@ drive has alarmed without anyone photographing a seven-segment display.** Combin
 `RS485` on `CN1` (which can carry the alarm *code*), the blindness that made `Er-4` take days
 to identify is removable.
 
-⚠ Exact `DB26` pin *numbers* are still needed before wiring — the signal names are
-established, their pin positions are not. From the seller or the hardware manual.
+~~⚠ Exact `DB26` pin *numbers* are still needed before wiring — the signal names are
+established, their pin positions are not. From the seller or the hardware manual.~~
+✓✓✓ **Closed 2026-09-21 from the factory manual** — see the pinout below.
+
+### ✓✓✓ The `DB26` axis pinout, from the factory manual (2026-09-21)
+
+The owner supplied `ZMC304X306X 运动控制器硬件手册` v1.3. §2.2.8 轴接口信号 gives the pinout
+this document had been carrying as its one blocking gap. **It is no longer inferred.**
+
+The connector is a **26-pin high-density D-sub, female on the controller** (so the cable end is
+male). The manual prints the numbering: row 1 runs `1…9`, row 2 `10…18`, row 3 `19…26`.
+
+| pin | signal | 说明 | | pin | signal | 说明 |
+|---|---|---|---|---|---|---|
+| 1 | `EGND` | 外部电源地 | | 14 | ⚠⚠ `0VCC` | **+24V 输出**（建议仅供伺服 IO） |
+| 2 | `IN24-29` / `ALM` | 通用输入，建议做驱动报警 | | 15 | 备用 | |
+| 3 | `OUT12-17` / `ENABLE` | 通用输出，建议做驱动使能 | | 16 | 备用 | |
+| 4 | `EA−` | 编码器输入 | | 17 | `EA+` | 编码器输入 |
+| 5 | `EB−` | 编码器输入 | | 18 | `EB+` | 编码器输入 |
+| 6 | `EZ−` | 编码器输入 | | 19 | `EZ+` | 编码器输入 |
+| 7 | ⚠ `+5V` | 电源输出 | | 20 | `GND` | 数字地 |
+| 8 | 备用 | | | 21 | `GND` | 数字地 |
+| **9** | **`DIR+`** | 伺服或步进方向输出 | | **22** | **`DIR−`** | 伺服或步进方向输出 |
+| 10 | `GND` | 数字地 | | **23** | **`PUL+`** | 伺服或步进脉冲输出 |
+| **11** | **`PUL−`** | 伺服或步进脉冲输出 | | 24 | `GND` | 数字地 |
+| 12 | 备用 | | | 25 | 备用 | |
+| 13 | `GND` | 数字地 | | 26 | 备用 | |
+
+⚠⚠ **Pin 14 is a +24 V output, and it sits in the same connector as the pulse pins.** The
+`PS100`'s `PULS±`/`SIGN±` are destroyed above 5 V (§4.4.3 of its own manual). One slipped
+conductor between 14 and a pulse input kills a drive — on a machine that already has one dead
+drive. ⚠ Pin 7 (`+5V`) is likewise an output, not a signal. **Neither is used in this wiring.**
+
+⚠ **`EGND` (pin 1) is not `GND`.** Pin 1 is the *external* supply ground for the opto-isolated
+IO; pins 10, 13, 20, 21 and 24 are the controller's *digital* ground, which is what the
+differential pulse pair is referenced to. Using the wrong one is the classic missed-pulse fault.
+
+#### The complete `ZMC` → `PS100` wiring, both ends now read rather than inferred
+
+| `ZMC` `DB26` | signal | → | `PS100` `CN1` | signal |
+|---|---|---|---|---|
+| **23** | `PUL+` | → | **5** | `PULS+` |
+| **11** | `PUL−` | → | **21** | `PULS−` |
+| **9** | `DIR+` | → | **6** | `SIGN+` |
+| **22** | `DIR−` | → | **22** | `SIGN−` |
+| **24** | `GND` | → | **11** | `GND` |
+
+✓ `PULLHI` (`CN1` pin 7) stays unused — it is for open-collector wiring only, and a differential
+connection needs no series resistor.
+
+⚠ The manual's own red note, twice: *"如果接了高速差分脉冲口或者编码器必须把控制器 24 脚 GND 和
+驱动器 13、25 脚 GND 连接起来"* — the ground tie is **mandatory**, not optional, whenever the
+high-speed port or the encoder inputs are used. The `GND` row above is that tie.
+
+⚠ §2.2.8.2 also states: *"速度满足要求时优先使用低速差分脉冲口"* — prefer the **low-speed**
+differential port when it is fast enough. Both ports use the same `DB26` pins on the controller
+side; what differs is which pins they land on at the drive. At `400 pulses/mm` and 500 mm/s
+this machine needs 200 kpps, and the `PS100`'s differential ceiling is 500 kpps, so the
+low-speed port is the right one.
+
+**Worth adding, and now pin-exact on the controller side:**
+
+| `ZMC` `DB26` | | → | `PS100` `CN1` |
+|---|---|---|---|
+| 3 | `ENABLE` (axis output) | → | `SON` (`DI1`) pin 20 |
+| 2 | `ALM` (axis input) | ← | `DO2` alarm output, pins 33 / 34 |
+
+⚠ Still open on the **drive** side of those two: the `PS100`'s `DI` common pin, which §4.4 has
+and this project has not recorded. The same lookup the bench test needs.
+
+#### ✓✓ The 5 V question, answered better than by the seller's word
+
+§2.2.8.1 and §2.2.8.2 print full wiring diagrams from this `DB26` **directly to a Panasonic A5
+servo drive's differential pulse input**, with no level conversion anywhere in the drawing.
+That is the manufacturer documenting the port as a 5 V line-driver output against a named 5 V
+drive — stronger evidence than either the web summaries or the seller's `5V的`.
+
+⚠ The pre-connection measurement in the arrival checklist **still stands**. It costs five
+minutes, and this is a salvage unit of a variant whose firmware already surprised us once.
+
+#### Three more facts from the same manual, worth having before wiring
+
+- **Power** (§2.2.1) is a 3-pin screw terminal: `1 = +24V`, `2 = EGND`, `3 = FG/EARTH`
+  (安规地/屏蔽层). 24 V DC, 10 W, no fan.
+- ⚠ **`ATYPE` must be set before an axis will do anything**: *"轴使用前，要通过 ATYPE 参数来配置
+  轴的使用方式"*. An axis that does nothing on first power-up is unconfigured, not broken.
+- **Per-axis IO is one in and one out**, and §2.1's table is explicit that *"轴内输出只能做使能"*
+  — the axis output can only serve as an enable. So the `ENABLE`/`ALM` pair above is the whole
+  of it; anything else uses the board's 24 general inputs and 12 general outputs.
+- The axis connectors are silkscreened `Axis0`…`Axis3` on a `304X` (`…Axis5` on a `306X`).
 
 ### On arrival, in order
 
@@ -545,7 +662,10 @@ established, their pin positions are not. From the seller or the hardware manual
 2. **Lock check.** Ethernet, `ZDevelop`, see whether it asks for a password. The sticker on
    the sibling unit (`192.168.0.11`, and `….12` on another) proves these were configured in
    service.
-3. **Four `DB26` male connectors** — order them if the seller ships the unit alone.
+3. **Four `DB26` male connectors** (26-pin high-density D-sub) — order them if the seller
+   ships the unit alone. ⚠ When crimping, keep **pin 14 (+24 V)** and **pin 7 (+5 V)**
+   unpopulated: neither is used, and pin 14 next to the pulse pins is the one mistake that
+   destroys a `PS100`.
 4. ⚠⚠ **Prove the two Y drives track one pulse train, with both motors uncoupled from the
    beam.** Per the seller's topology above, one axis output feeds both Y drives in parallel;
    jog Y and confirm **both** motors turn, by the same amount and in the matching direction.

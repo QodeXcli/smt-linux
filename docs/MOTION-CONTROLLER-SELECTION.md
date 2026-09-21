@@ -1189,6 +1189,77 @@ by turn count with **both `Y` couplings still open** — nothing on this machine
 handful of `ZAux_Direct_*` reads above — paste them and the Rust binding gets written against
 real signatures.
 
+#### ✓✓✓ The console exists, and the controller answered (2026-09-21)
+
+`ZMC_DirectCommand` takes a **ZBasic command string over the network** and returns the reply —
+the remote console this document predicted from the manual's `?*SETCOM` FAQ line. The local
+session connected with the official library and read the machine. ⚠ It also recorded its own
+correction: *"my earlier conclusion — only 502, therefore no way in — was wrong."*
+
+| query | reply | what it means |
+|---|---|---|
+| firmware / model / serial | `4.4000` / `304` / `191202275` | ⚠ the firmware serial is **not** the label's `304XZD200100360`; two different identifiers, not yet a contradiction |
+| `ATYPE` axes 0–3 | `7 7 7 7` | ⚠ **verify, do not assume** — see below |
+| `UNITS` | `1` | ✓ one unit = one pulse, so `MOVE(500)` is 500 pulses |
+| `DPOS` / `MPOS` | all `0` | expected; nothing has moved |
+| `AXISSTATUS` | all `0` | ✓ no axis-level error |
+| `AXIS_ENABLE` | all `1` | ⚠⚠ **the axes are enabled** — consequences below |
+| `ALM_IN` | `-1` | ✓ no alarm input assigned; the controller **cannot see a drive alarm**, exactly as recorded earlier |
+| `FS_LIMIT` / `RS_LIMIT` | `±200,000,000` | ⚠⚠ soft limits are **effectively off** |
+| `AIN(0)`, `AIN(1)` | `19`, `19` | ✓✓ **confirms the prediction**: Modbus input registers 0 and 1 are the two floating AD inputs of §2.2.6 |
+
+⚠ **`ATYPE = 7` is reported here as read, not as understood.** The local session glossed it as
+"all four axes set to pulse output", which is plausible and unverified — the `ATYPE` code table
+lives in the ZBasic software manual, which this project still does not have. ⚠ It matters: an
+`ATYPE` that selects the wrong pulse format (quadrature rather than pulse+direction, say) moves
+a motor in a way nobody predicted. **Get the table and check the number against it before any
+axis is commanded into a live drive.**
+
+⚠⚠ **`AXIS_ENABLE = 1` has a consequence nobody has drawn yet.** If the controller's per-axis
+enable output (`DB26` pin 3) is wired to the drives' `SON`, the drives are **energised now** —
+which means the motor shafts are **held** and cannot be turned by hand. The hand-turn experiment
+that identifies which axis is which requires the opposite. **Drop the enable, or drop drive
+power, before trying to turn a shaft.**
+
+⚠⚠ **Soft limits at ±2×10⁸ are off in practice.** Harmless for a 5 mm test with the couplings
+open; not harmless later, when a wrong sign or a mis-set ratio runs an axis into a hard stop
+with nothing to catch it. Set real values before the couplings go on.
+
+#### ⭐⭐ Which axis moves first: **`axis3`** — the one with nothing attached
+
+The local session offered `axis0` (`X`) or `Y`. ⚠ **Both are the wrong first choice, and there
+is a third that is strictly better.**
+
+- **`axis0` = `X` is the worst of the three.** §3f established that the `X` drive is faulty — it
+  raises `Er-4` with `CN1` **physically disconnected**, which alarm 4's own first row attributes
+  to a circuit-board fault. A motor that does not turn there proves nothing, because it is
+  already predicted.
+- **`Y` is unproven.** `B2` has not been run on either `Y` drive, and the 1:1 follow is not yet
+  configured.
+- ✓✓ **`axis3` has no drive on it.** Three drives occupy `axis0`/`1`/`2`; the fourth axis is
+  free. Commanding it can move nothing and damage nothing, and it still proves the whole command
+  path — library, link, parser, motion engine — end to end.
+
+⚠ **And one distinction the plan needs before it is run: `DPOS` moving does not prove pulses
+left the connector.** `DPOS` is the *demanded* position, computed inside the controller; it
+advances whether or not a single edge reaches a drive. It proves the command was accepted, which
+is exactly what the `axis3` test is for, and nothing more. What proves pulses are physically
+emitted is the drive's own display reacting (`SERVO-CHECK-WORKSHEET.md` A4: *the observable is
+the drive's display, not this program's output*), or an instrument on pins 23/11.
+
+⚠ `MPOS` cannot close that gap on this machine either: the `PS100` returns only `OZ±`, one pulse
+per revolution, so there is no A/B feedback to read back.
+
+**The order, then:**
+
+1. `axis3` — `MOVE`, read `DPOS`. Proves the command path. Zero risk.
+2. A real axis with **drive power off** — `DPOS` advances, and an instrument on pins 23/11 shows
+   whether edges are actually emitted.
+3. Only after `PA1` confirms the drive manual and `B2` has passed on both `Y` drives: a real axis
+   with the drive powered, **coupling open**, watching the drive face.
+4. `Y` only after the 1:1 follow is set **and** proven by turn count over a long jog, couplings
+   still open. ⚠ Nothing on this machine detects racking (`SAFETY-RESIDUALS.md`).
+
 #### What each track would close
 
 | track | cost | if it works |

@@ -748,12 +748,15 @@ in advance — so they are a free, self-checking proof of orientation. Getting t
 wiring anyway puts **+24 V into `PULS±`**, and the `PS100` is destroyed above 5 V (§4.4.3 of its
 own manual). ⚠ This machine already has one dead drive; it does not need a second.
 
-**3. Ethernet and the lock check.** ⚠ The manual does **not** print a default IP; its FAQ only
-asks *"控制器 IP 地址是否被修改?"* and *"PC 的网卡 IP 地址是否与控制器一个网段?"*. The evidence
-we have is the sticker on a sibling salvage unit reading `192.168.0.11` (and `….12` on
-another), so **`192.168.0.x` is where to look first, as a lead and not a fact**. Put the PC on
-that subnet, scan from `ZDevelop`, and see whether it asks for a password — the seller said
-`没有密码，可以恢复出厂设置`.
+**3. Ethernet and the lock check.** ✓✓ **Closed 2026-09-21: the controller answers at
+`192.168.0.11`**, found by the owner on the delivered unit. The manual prints no default IP —
+its FAQ only asks *"控制器 IP 地址是否被修改?"* and *"PC 的网卡 IP 地址是否与控制器一个网段?"* —
+so this was a lead from a sibling unit's sticker, and the lead was right.
+
+✓ It also **does not clash** with anything: `192.168.0.0/24` is disjoint from the gantry board's
+`192.168.1.0/24` and the head board's `192.168.2.0/24`, so the three can share one switch with
+no renumbering. ⚠ Still to check on the same connection: whether it asks for a password — the
+seller said `没有密码，可以恢复出厂设置`.
 
 **4. ⚠ Plan the network before wiring it — this machine will have three subnets.**
 
@@ -780,7 +783,7 @@ card. One NIC is enough; three NICs would be the wrong answer to the same proble
 |---|---|---|
 | gantry board | `192.168.1.116:1000` | telemetry → `192.168.1.106:6666` |
 | head board | `192.168.2.116:2000` | ⚠ its telemetry peer is **not established** — see below |
-| `ZMC304X-1` | `192.168.0.x` | lead only, from a sibling unit's sticker |
+| `ZMC304X-1` | **`192.168.0.11`** | ✓✓ **confirmed 2026-09-21** — read off the delivered unit |
 | **host** | `192.168.1.106` + `192.168.2.106` + `192.168.0.x` | aliases on one interface |
 
 On the Linux host (the capture in `live-udp-validation.md` was taken on `enp2s0`):

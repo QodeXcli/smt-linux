@@ -758,6 +758,59 @@ so this was a lead from a sibling unit's sticker, and the lead was right.
 no renumbering. ⚠ Still to check on the same connection: whether it asks for a password — the
 seller said `没有密码，可以恢复出厂设置`.
 
+#### ⚠ First contact over Modbus, and three readings of it that do not hold (2026-09-21)
+
+A local agent session on the owner's machine reached the controller at `192.168.0.11` over
+**Modbus** and reported: coils all off, discrete inputs all off, holding registers all zero,
+input registers `0 = 20`, `1 = 20` → `1 = 18` after the new wiring. ✓ **The link itself is the
+finding**: the controller answers, and one value moved, so this is live data and not a stalled
+client.
+
+⚠ Three conclusions drawn from that table do not follow, and are recorded because each would
+cost real time if acted on:
+
+1. ⛔ *"The native Zmotion port (`libzmotion`) is closed on this device."* **Not established.**
+   This repository contains **no Zmotion integration at all** — `libzmotion` appears twice in
+   this document and nowhere in any crate — so no tool here has ever opened that port. And a
+   controller that `ZDevelop` commissions over Ethernet must have its native port listening.
+   "Not tried" and "closed" are different claims; only a port scan from the host settles it.
+2. ⛔ *"No input is on, therefore the drives' `ALM` is unwired or inactive."* The second half is
+   true and the inference is empty: **nothing was ever wired to those inputs.** The `ALM`
+   conductor is a suggestion in this document, not an installed wire. An unwired opto-isolated
+   input reading off is its correct state, not evidence about a drive.
+3. ⛔ *"All holding registers zero"* as evidence about the machine. ⚠ On a Zmotion controller
+   the Modbus register space is a **scratch array that a ZBasic program reads and writes**
+   (`MODBUS_REG` / `MODBUS_BIT`); it does not mirror axis position or drive alarms by itself.
+   **With no program loaded it is zeros because it is empty**, and the table therefore says
+   nothing about the drives either way. ⚠ Evidence grade: this is the Zmotion architecture as
+   generally documented, **not** from the hardware manual in hand — that manual explicitly
+   defers software to 《ZBASIC 软件手册》, which this project does not have. **That is the next
+   document to obtain.**
+
+✓ **And the one live number was the one dismissed.** Input registers `0` and `1` are plausibly
+the two AD inputs of §2.2.6 (`AIN0` / `AIN1`, 0–10 V). A small value drifting `20 → 18` with
+nothing connected is what a **floating ADC** does. Worth a minute to confirm, because it would
+identify two register addresses for free.
+
+✓✓ **One point in the same report is right and worth acting on**: if the old STM32 gantry board
+is still wired to any drive's `CN1` while the `ZMC` is also wired to it, **two controllers can
+command the same drive** — and two line drivers on one differential pair is an electrical fault
+as well as a logical one. The old board's pulse conductors must be off the drive before
+anything is commanded.
+
+⚠⚠ **An open question the same report exposes, and it is the racking one.** It speaks of
+`axis0`, `axis1`, `axis2` with `axis1` and `axis2` both being `Y`. **That is not the topology
+this document settled on.** The seller's advice, and what `smt_firmware::stepgen` already
+models, is **one axis output feeding both `Y` drives in parallel** — under which there is no
+second `Y` axis to desynchronise, and no cam to configure. If the machine has instead been
+wired as two independent `Y` axes on a `-1` that cannot interpolate, then a 1:1 electronic-cam
+follow **must** be configured before any `Y` move, and ⚠ **nothing on this machine detects
+racking** (`SAFETY-RESIDUALS.md`). Which of the two was actually wired is not yet known here.
+
+⚠ **`ER-13` is also new.** The same report mentions drives showing `ER-13`; this project's
+records contain only `Er-4`, on `X` (§3f). The code is not in any document here. It needs the
+`PS100` fault table and the axis it appeared on before it means anything.
+
 **4. ⚠ Plan the network before wiring it — this machine will have three subnets.**
 
 | node | address |

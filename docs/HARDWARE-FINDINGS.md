@@ -2135,3 +2135,187 @@ needs a differential source the gantry board does not have.
 no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
 stops this machine automatically except software that may itself have failed. Racking is
 undetected on every topology described above.
+
+
+## ✓✓ 10. The Delta catalogue, read — `CN1` complete, and a `CN2` correction — 2026-09-26
+
+Source: `DELTA_IA-ASDA_ASDA-A2_C_EN_20230214.pdf`, Delta's own ASDA-A2 catalogue, 72 pp.,
+dated 2023-02-14, supplied by the owner. Page numbers below are the **printed** page numbers.
+
+This closes §9.5's "not held" list. Every pin here is read off Delta's wiring diagrams, not
+recalled: the `CN1` block is rendered four times — **p. 31 Position (PT) Control Mode**,
+p. 32 (PR), p. 34 (S) and p. 35 (T) — identically each time.
+
+⚠ **p. 31 is the page that matters for this machine**: PT is pulse-command input, which is
+what the vendor gantry board emits.
+
+### 10.1 `CN1` — the complete block (catalogue pp. 31–35)
+
+**Pulse command input**
+
+| pin | signal | | pin | signal |
+|---|---|---|---|---|
+| 43 | `PULSE` | | 41 | `/PULSE` |
+| 36 | `SIGN` | | 37 | `/SIGN` |
+| 38 | `HPULSE` | | 29 | `/HPULSE` |
+| 46 | `HSIGN` | | 40 | `/HSIGN` |
+| 35 | **`PULL HI_S`** | | | |
+
+✓ The open-collector NPN option box on p. 31 shows exactly the recipe §3 already carried:
+`VDD 17` → `Pull-hi_S 35`, controller into `/PULSE 41` and `/SIGN 37`, ground to `COM− 45`,
+**"Max. input pulse frequency is 200 kpps"** printed on the diagram itself.
+
+⚠ The two **line-driver** option boxes on the same page carry Delta's own warning:
+*"It requires 5V power supply only. Never apply a 24V power supply."* That is the line-driver
+path, not the open-collector one this machine uses — but it is the sentence to remember if
+anyone proposes switching to line driver later.
+
+**Supply and common**
+
+| pin | signal |
+|---|---|
+| 17 | `VDD` (drive's internal 24 V) |
+| 11 | `COM+` |
+| 45, 47, 49 | `COM−` |
+| 12, 13, 19 | `GND` |
+
+**Digital inputs — ⚠ the defaults differ between control modes**
+
+| pin | PT mode (p. 31) | PR mode (p. 32) |
+|---|---|---|
+| 9 | `DI1` = **`SON`** | `DI1` = `SON` |
+| 10 | `DI2` = `CCLR` | `DI2` = `CTRG` |
+| 34 | `DI3` = `TCM0` | `DI3` = `POS0` |
+| 8 | `DI4` = `TCM1` | `DI4` = `POS1` |
+| 33 | `DI5` = `ARST` | `DI5` = `ARST` |
+| 32 | `DI6` = **`NL`** | `DI6` = `NL` |
+| 31 | `DI7` = **`PL`** | `DI7` = `PL` |
+| 30 | `DI8` = **`EMGS`** | `DI8` = `EMGS` |
+
+⚠⚠ `DI6` / `DI7` / `DI8` are contact-B — an **open** input is an alarm (§3, MANUAL p. 3-39,
+p. 5-2). This machine's limit switches are read by the gantry board, so all three float and the
+drive alarms at power-up. Tie them to `COM− (45)` or set `P2-15 = P2-16 = P2-17 = 0`.
+⚠ Zeroing `P2-17` disables the drive's own `EMGS` input — a **recorded decision**, not a
+commissioning shortcut. See `SAFETY-RESIDUALS.md` 2026-09-26.
+
+**Digital outputs**
+
+| function | `+` pin | `−` pin |
+|---|---|---|
+| `DO1` `SRDY` | 7 | 6 |
+| `DO2` `ZSPD` | 5 | 4 |
+| `DO3` `HOME` | 3 | 2 |
+| `DO4` `TPOS` | 1 | 26 |
+| `DO5` `ALRM` | 28 | 27 |
+
+Max output current 3 A, voltage 50 V (printed on the diagram).
+
+**✓✓ Encoder pulse output — the pins §7 and §9.5 could not cite**
+
+| signal | pin | | signal | pin |
+|---|---|---|---|---|
+| `OA` (A phase) | **21** | | `/OA` | **22** |
+| `OB` (B phase) | **25** | | `/OB` | **23** |
+| `OZ` (Z phase) | **50** | | `/OZ` | **24** |
+| `OCZ` (Z open collector) | **48** | | `GND` | **13** |
+
+⚠⚠ **This closes the citation, not the residual.** §9.1 records why: the mechanism §7 proposed
+routes these into the **`ZMC`'s** `EA±`/`EB±`/`EZ±` inputs, and the `ZMC` was removed from this
+machine on 2026-09-26. The vendor gantry board has **no encoder inputs**. **Racking remains
+undetected.**
+
+**Analogue**
+
+`V-REF` 42, `T-REF` 18, `GND` 13 / 44, `MON1` 16, `MON2` 15.
+
+### ⚠⚠ 10.2 `CN2` — correcting this repo's own table
+
+§3 has carried a `CN2` encoder pin table since 2026-09-18, cited to "MANUAL p. 3-10". The
+catalogue contradicts it on **three of five pins**, in four independent diagrams.
+
+| signal | ✗ this repo, 2026-09-18 | ✓ Delta catalogue pp. 31–35 | wire colour |
+|---|---|---|---|
+| `T+` | pin 1 | **pin 5** | Blue |
+| `T−` | pin 4 | pin 4 ✓ | Blue/Black |
+| `+5V` | pin 7 | **pins 14, 16** | Red / Red & White |
+| `GND` | pin 8 | **pins 13, 15** | Black / Black & White |
+| — | shield at 9 | pins 7 and 9 shown **unused** | — |
+
+**The catalogue's table is taken as correct** and supersedes the earlier one: it is Delta's own
+published document, carries wire colours, and is rendered four times identically, against a
+single reading of a manual page that is **no longer available on this session's container**.
+
+⚠ Both readings are kept above rather than one silently replaced. A pin table that changed
+without explanation is precisely what this project's standing rule about `⚠` notes exists to
+prevent — and the earlier entry was not wrong about the thing that matters most, which is that
+the link is **two-wire serial, not `A`/`B`/`Z` quadrature**, so *"the old encoder cable cannot
+be reused even conductor by conductor"* still holds.
+
+⚠⚠ **Nothing on this machine is to hand-solder a `CN2`.** `+5V` landing on the wrong pin
+destroys the motor's encoder, which costs more than the drive. §10.4 has the part number for
+the ready-made cable.
+
+### ✓ 10.3 The motor decoded — `ECMA-C20604RS`
+
+The catalogue's naming note (repeated on pp. 20–29, item 4) reads: *"The boxes in the model
+names are for encoder resolution types (`1`: Incremental encoder, 20-bit; `2`: Incremental
+encoder, 17-bit; `A`: Absolute type)."*
+
+`ECMA-C` **`2`** `0604` **`R`** `S` therefore decodes as:
+
+| field | value | meaning |
+|---|---|---|
+| encoder | `2` | **incremental, 17-bit** — 131 072 counts/rev |
+| brake | `R` | no brake, with oil seal (already recorded, §6) |
+
+✓ **Incremental confirms no battery box is needed**, which §3 already stated, and it selects
+the *incremental* encoder cable in §10.4 rather than the absolute one.
+
+⚠ It also sharpens §3c rather than changing it. §3c's argument was that the old motor's
+2500 ppr encoder already resolved ~1 µm at the screw, ten times finer than the host's 10 µm
+command step, so the servos were not the source of the imprecision. A 17-bit encoder on a
+10 mm lead resolves **~0.08 µm**. The new motor is ~13× finer again, against the same 10 µm
+command step. **That strengthens §3c's conclusion: the bottleneck is upstream of the servo.**
+
+### ✓ 10.4 Parts for `ASD-A2-0421-L` + `ECMA-C20604RS` (catalogue p. 61)
+
+The catalogue's combination table lists, under *400 W Servo Drive and 400 W Low Inertia Servo
+Motor* (`ASD-A2-0421-` with `ECMA-C□0604□S`):
+
+| item | part number |
+|---|---|
+| Power cable, **without** brake | `ASD-ABPW0003` (3 m) / `ASD-ABPW0005` (5 m) |
+| Power connector, without brake | `ASDBCAPW0000` |
+| **Incremental encoder cable** | **`ASD-ABEN0003`** (3 m) / `ASD-ABEN0005` (5 m) |
+| Encoder connector | `ASD-ABEN0000` |
+| Absolute encoder cable (not ours) | `ASD-A2EB000X` |
+
+✓ `R` = no brake, so the **without-brake** power cable is the right one.
+
+**`CN1` accessories** (catalogue pp. 42 and 59):
+
+| item | part number | note |
+|---|---|---|
+| I/O signal connector, `CN1` | `ASD-CNSC0050` | the bare 50-pin connector kit — still hand-wiring |
+| **`CN1` I/O connector unit** | **`ASD-IF-SC5020`** | ✓ breakout to a **screw terminal block**, 0.5 m cable included |
+
+✓✓ **`ASD-IF-SC5020` is the answer to "should the technician hand-solder `CN1`?"** — it brings
+the pins out to screw terminals, so the seven wires this machine needs are screwed down instead
+of soldered onto a 50-pin high-density connector. ⚠ Its own terminals are numbered
+independently of `CN1` (its drawing on p. 60 shows `PIN1:VDD`, `PIN11:PULL_HI_PS`,
+`PIN12:/PULSE`, `PIN14:/SIGN`, `PIN3:COM−`, `PIN4:DI1−` …), so **the two numbering schemes must
+not be mixed**. If this unit is bought, wire to *its* numbers, not to `CN1`'s.
+
+### 10.5 ⚠ What is still not settled by this document
+
+- **The 5 V / 24 V question at the vendor board.** §9.3 — still the blocking measurement, and
+  the catalogue cannot answer it because it is a fact about the other end of the wire.
+- **`P1-44` / `P1-45`**, the electronic gear ratio. The catalogue is a selection guide; the
+  parameter chapter is in the user manual, which is not on this container.
+- **The rated-speed / lead arithmetic.** Unchanged and still needs a ruler (§8.3, `CLAUDE.md`).
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected on every topology currently described here, and `Y1`/`Y2` must carry identical gear
+ratios.

@@ -123,6 +123,22 @@ input is an alarm**, and this machine's limit switches are read by the gantry bo
 three float. Tie them to `COM− (45)` or set `P2-15 = P2-16 = P2-17 = 0`. ⚠⚠ Zeroing `P2-17`
 disables the drive's own `EMGS` input: a **recorded decision**, not a commissioning shortcut.
 
+✓✓ **The Delta catalogue is now in the repo's evidence** (`ASDA-A2` catalogue, 2023, owner-supplied
+2026-09-26). `docs/HARDWARE-FINDINGS.md` §10 carries the **complete `CN1` block** off Delta's
+own PT-mode wiring diagram (p. 31), including the encoder outputs this project could not cite:
+`OA 21`/`/OA 22`, `OB 25`/`/OB 23`, `OZ 50`/`/OZ 24`, `OCZ 48`. ⚠⚠ That closes the **citation**,
+not the residual — those outputs still have nowhere to land without the `ZMC`.
+
+⚠⚠ **The same read corrected this repo's `CN2` table on three of five pins.** §3 has carried
+`T+` at pin 1, `+5V` at 7, `GND` at 8 since 2026-09-18; Delta's catalogue gives **`T+` 5,
+`T−` 4, `+5V` 14/16, `GND` 13/15** in four independent diagrams. The catalogue supersedes it
+(§10.2), with both readings kept side by side. **`+5V` on the wrong pin destroys the motor's
+encoder** — so no `CN2` on this machine is hand-soldered; buy `ASD-ABEN0003` (§10.4).
+
+✓ **`ECMA-C20604RS` decodes as incremental, 17-bit** (catalogue naming note) — no battery box,
+and ~0.08 µm at a 10 mm lead against the host's 10 µm command step, which **strengthens** §3c's
+conclusion that the imprecision is upstream of the servo.
+
 The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
   two separate subnets, each with its own UDP command port:

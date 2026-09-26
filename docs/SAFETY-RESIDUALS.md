@@ -929,3 +929,55 @@ measuring, for the `PS100`. For a Delta `-L` the same unmeasured number decides 
 `PULL HI` is drawn from 24 V throughout the manual, and the spec table's "24V (Max.)" is a
 maximum, not a requirement. **What the vendor board emits at its pulse headers must be
 measured before the Delta drives are wired**, not after.
+
+
+## 2026-09-26 (third) — the encoder-output pins are known; the topology gap is not closed
+
+The owner supplied Delta's own ASDA-A2 catalogue (`DELTA_IA-ASDA_ASDA-A2_C_EN_20230214.pdf`,
+72 pp., 2023). Its **Position (PT) Control Mode** wiring diagram, p. 31, carries the complete
+`CN1` pin block — including the encoder pulse outputs this project has been unable to cite:
+
+`OA 21` / `/OA 22`, `OB 25` / `/OB 23`, `OZ 50` / `/OZ 24`, `OCZ 48`, `GND 13`.
+
+The same block appears identically on pp. 32, 34 and 35 (PR, S and T control modes), so it is
+four independent renderings, not one.
+
+✓ **That closes the *citation* half of the question `HARDWARE-FINDINGS.md` §7 left open.** The
+line-driver encoder output exists on `CN1` and its pins are now known.
+
+⚠⚠ **It does not close the residual, and nothing here should be read as closing it.** §9.1
+records why: the mechanism §7 proposed routes those outputs into the **`ZMC`'s**
+`EA±`/`EB±`/`EZ±` inputs, and the `ZMC` was removed from this machine on 2026-09-26. The vendor
+gantry board has no encoder inputs. Knowing the pin numbers changes what could be wired if the
+topology changed; it changes nothing about the machine as it stands.
+
+**Racking remains undetected.** `Y1` and `Y2` must carry identical gear ratios — `P1-44` /
+`P1-45` on a Delta, `PA11` (or `PA12`/`PA13`) on a `PS100` — and nothing on this machine
+reports a mismatch.
+
+### ⚠⚠ A wiring contradiction found in the same read, and it can destroy an encoder
+
+`HARDWARE-FINDINGS.md` §3 has carried a `CN2` encoder pin table since 2026-09-18, cited to
+"MANUAL p. 3-10". The catalogue contradicts it on three of five pins:
+
+| signal | this repo's table (since 2026-09-18) | Delta catalogue pp. 31–35 |
+|---|---|---|
+| `T+` | pin 1 | **pin 5** |
+| `T−` | pin 4 | pin 4 ✓ |
+| `+5V` | pin 7 | **pins 14, 16** |
+| `GND` | pin 8 | **pins 13, 15** |
+| shield | pin 9 | (pins 7 and 9 shown unused) |
+
+⚠⚠ **Wiring `+5V` to the wrong pin destroys the motor's encoder**, and an encoder costs more
+than the drive. The repo table is corrected to the catalogue in `HARDWARE-FINDINGS.md` §10.2,
+with both readings kept side by side rather than one quietly overwritten — a pin table that
+changed without explanation is exactly the kind of note the standing rule exists to prevent.
+
+⚠ **No `CN2` connector is to be hand-soldered on this machine.** Delta lists a ready-made
+incremental encoder cable for this motor (`ASD-ABEN0003` / `0005`, catalogue p. 61), and buying
+it removes the contradiction from the critical path entirely.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.

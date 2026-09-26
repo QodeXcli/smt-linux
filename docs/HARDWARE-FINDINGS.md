@@ -2618,3 +2618,88 @@ route is taken, **ring the joins out with a meter before the drive is powered.**
 no external device monitoring, no guard interlock, and **the E-stop needs a person** — the only
 thing that reaches all three controllers. Racking is undetected and travel limits are
 unenforced at both ends of the chain.
+
+
+## ✓✓ 13. Is `-M` equivalent to `-L`? — the model-type table, read column by column — 2026-09-26
+
+Owner: *"`ASD-A2-0421-M` این با `L` برابره؟"* Asked before a third drive purchase, so it is
+answered from the table rather than from recollection — the `-F` episode (§6.2) is what that
+caution is for.
+
+Source: Delta's ASDA-A2 catalogue **p. 13, *Model Explanation*** — the same table the owner's
+manual carries at p. 1-6, and which §6.2 already quoted for the `F` row.
+
+| Type | RS-485 (CN3) | Full-closed (CN5) | Ext. DI (CN7) | EtherCAT | CANopen | DMCNET | Analog | **Pulse input port** | PR params | E-CAM |
+|---|---|---|---|---|---|---|---|---|---|---|
+| **L** | ○ | ○ | X | X | X | X | ○ | **○** | ○ | X |
+| U | ○ | ○ | ○ | X | X | X | ○ | ○ | ○ | ○ |
+| E | X | X | ○ | ○ | X | X | X | **X** | ○ | X |
+| F | ○ | ○ | X | X | X | ○ | X | **X** | ○ *2 | X |
+| **M** | ○ | ○ | X | X | **○** | X | ○ | **○** | ○ | **○** |
+
+### ✓✓ `-M` is a strict superset of `-L`
+
+Compared column by column, `M` matches `L` on **every** column this project uses and adds two:
+
+| column | `L` | `M` | matters here? |
+|---|---|---|---|
+| **Pulse input port** | ○ | **○** | ✓✓ **the decisive one** — this is the column that reads `X` on `-F` and killed it |
+| RS-485 (CN3) | ○ | ○ | ✓ the diagnostic channel; **`L` already has it**, so `M` adds nothing here |
+| Full-closed (CN5) | ○ | ○ | linear-scale option, same on both |
+| Analog voltage | ○ | ○ | unused |
+| PR parameters | ○ | ○ | unused — this machine runs PT |
+| Ext. DI (CN7) | X | X | same |
+| EtherCAT / DMCNET | X | X | same |
+| **CANopen** | X | **○** | ⚠ a genuine addition, and **not needed** — the `ZMC` commands by pulse |
+| **E-CAM** | X | **○** | ⚠ *"E-CAM can only be used in PR mode"* (note 3). This machine runs **PT**, so it is **unusable here** |
+
+**So: yes. `-M` has every capability this project needs, and nothing `-L` has is missing from
+it.** Both additions are real but neither is reachable from the topology this project has
+chosen — a fair summary is *"`-M` costs nothing in capability and buys nothing we can use."*
+
+✓ This agrees with what §6.2 already recorded from the owner's manual p. 1-6 while examining
+the `F` row: *"Pulse Input = `X` … `○` for `L`, `U` and `M`."* **Two independent documents, the
+manual and the catalogue, both put `M` in the pulse-capable group.**
+
+### ⚠ The one real caveat: `-M` may ship in CANopen mode
+
+`-M` sits in the catalogue's **Network Model** block alongside `-E` and `-F`, and §6.2 recorded
+from the manual p. 8-40 that `P1-01` (*Mode and Control Command*) has *"Default: `0x000C` (for
+EtherCAT models), `0x000B` (for DMCNET models), `0x0000` (for other models)"*, with `0x000B`
+being the DMCNET/CANopen row and `0x0000` being `PT`.
+
+⚠ **So an `-M` may arrive set to CANopen and refuse pulses until `P1-01` is set to `0x0000`
+and the drive is power-cycled** (`P1-01` is marked `●`, not effective until re-power).
+
+⚠⚠ **This is a parameter, not a hardware limit — which is exactly what makes it different from
+`-F`.** On an `-F` the pins do not exist: §6.2 found no `PULSE`, `SIGN`, `HPULSE`, `HSIGN` or
+`PULL HI` anywhere on its Communication Mode `CN1` block, with `DI1`–`DI4` reading *"Reserved"*.
+On an `-M` the table says the port is fitted; only the mode has to be selected.
+
+⚠ Note 2 (*"when applying communication mode (A2-E, -F, -M models), PR parameters can be read
+and written through DMCNET only"*) is about **PR** mode over the fieldbus. This machine runs
+**PT**, so it does not bite.
+
+### ✓ Prove it on the bench before trusting the table — the test already exists
+
+§6.2 designed a free test for the `-F` dispute. It applies unchanged, and this time a **pass**
+is the expected result:
+
+1. **Control power only** — 220 V on `L1C` / `L2C`. No motor, no main power, no `CN1` wiring.
+   ⚠ Still 220 V; treat it as live.
+2. Read **`P1-01`**. If it reads `0x000B`, set it to **`0x0000`** (`PT`), power-cycle, read
+   back. It should hold.
+3. Set **`P0-02 = 4`** — *input pulse number of pulse command* (manual p. 4-6).
+4. Jumper **`VDD (17)` → `PULL HI_S (35)`** and tap a wire between **`/PULSE (41)`** and
+   **`COM− (45)`**.
+5. **Watch the counter.** It moves ⇒ the drive takes pulses, and `-M` is settled for this
+   machine.
+
+⚠ This is the third drive purchase for this gantry. The table is good evidence and the test
+costs an afternoon; **do the test before the drives are mounted**, not after.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person**. ⚠ Neither
+`-L` nor `-M` adds a safety function — `STO` is on `-E` and `-LN` only (§6.2's model matrix),
+and `-E` has no pulse input. **No drive this machine can use adds a safety function**, which
+has now been true of three separate drive families.

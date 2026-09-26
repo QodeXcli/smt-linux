@@ -863,3 +863,69 @@ wiring, no external device monitoring, no guard interlock, and an E-stop that ne
 
 ⚠ The `PA53` note above is a **new hazard note**, not a new residual — it describes a way to
 bypass the interlocks that already do not exist, rather than a new gap in the register.
+
+
+## 2026-09-26 (later) — the `-F` → `-L` exchange, and the racking gain that needs a second decision
+
+Owner, same day as the `PS100` purchase above: *"بله دارم `-F` رو با `-L` تعویض می‌کنم"* — the
+three `ASD-A2-0421-F` drives are being exchanged for `-L`. ⚠ Recorded as a **decision in
+progress**, not as fitted hardware: nothing has arrived, and `HARDWARE-FINDINGS.md` §8.1 still
+describes `PS100` drives on the machine.
+
+The exchange itself is not in question — an `-F` has no pulse input and cannot be commanded by
+anything this machine has. It is recorded here for what it does, and does not, do to the
+safety register.
+
+### ⚠⚠ The racking argument for Delta is currently void, and it is void because of a change made this week
+
+`HARDWARE-FINDINGS.md` §7 argued Path A (Delta) on one genuinely safety-relevant ground:
+
+> If the Delta `A2` `CN1` carries a line-driver encoder output (`OA`/`/OA`, `OB`/`/OB`,
+> `OZ`/`/OZ`), Path A can close that residual — the two Y encoder outputs go to two of the
+> `ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host compares them every cycle.
+
+**That sentence has a dependency in it that is no longer satisfied.** The encoder inputs it
+names belong to the `ZMC304X-1` — `MOTION-CONTROLLER-SELECTION.md` §11 records them at DB26
+pins 4/5/6 (`EA−`/`EB−`/`EZ−`) and 17/18/19 (`EA+`/`EB+`/`EZ+`). The `ZMC` was **removed on
+2026-09-26** and the drives wired back to the vendor gantry board, which has **no encoder
+inputs of any kind**.
+
+So on the machine as it now stands, a `-L` drive's `OA`/`OB`/`OZ` outputs have **nowhere to
+go**. Buying `-L` does not close the racking residual; it makes closing it *possible again*,
+and only if the `ZMC` comes back into the loop.
+
+⚠ **This is stated so it is not discovered after the money is spent.** The exchange is correct
+on its own merits. The safety gain that §7 put first among three is contingent on a second
+decision that has not been taken, and as of today has been taken the other way.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠⚠ **Racking remains undetected**, and remains undetectable on the present topology whichever
+drive is fitted. `Y1` and `Y2` must carry identical gear ratios — `P1-44`/`P1-45` on a Delta
+`-L`, `PA11` (or `PA12`/`PA13`) on a `PS100`. Nothing on this machine reports a mismatch.
+
+### ⚠ Two hazards that arrive with the `-L` and not with the `PS100`
+
+Both are recorded in `HARDWARE-FINDINGS.md` §3 already; they are repeated here because they
+are live again the moment a Delta drive is powered:
+
+- **`DI6 (32)` `NL`, `DI7 (31)` `PL`, `DI8 (30)` `EMGS` are contact-B** — an *open* input is an
+  alarm (MANUAL p. 3-39, p. 5-2). On this machine the limit switches are read by the gantry
+  board, not the drive, so all three float. Either tie them to `COM− (45)` or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+- ⚠⚠ **Zeroing `P2-17` switches off the drive's own `EMGS` input.** That is not a safety
+  downgrade *here* only because this machine never used it — the E-stop cuts the motor power
+  path ahead of the drive. It is still a **recorded decision**, not a commissioning shortcut,
+  and it means a drive that has an emergency-stop input is being fitted with that input
+  disabled.
+
+### ⚠ And one measurement is now blocking that was merely open
+
+`HARDWARE-FINDINGS.md` §8.1 notes the 5 V question was answered by connecting rather than by
+measuring, for the `PS100`. For a Delta `-L` the same unmeasured number decides the wiring:
+`PULL HI` is drawn from 24 V throughout the manual, and the spec table's "24V (Max.)" is a
+maximum, not a requirement. **What the vendor board emits at its pulse headers must be
+measured before the Delta drives are wired**, not after.

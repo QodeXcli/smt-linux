@@ -100,6 +100,29 @@ the E-stop, set back to `0` afterwards. ⚠ `PA20` (`驱动禁止输入无效`) 
 a limit either, an as-shipped `PS100` has hardware travel limits off at both ends of the chain.
 See `docs/SAFETY-RESIDUALS.md` 2026-09-26.
 
+⚖ **Also 2026-09-26, later the same day: the owner is exchanging the `-F` Delta drives for
+`-L`.** Decided, **not fitted** — the machine as it stands still has `PS100` drives on the
+vendor board. Both drive sets are therefore live in the documentation and neither has been
+retired; `docs/HARDWARE-FINDINGS.md` §9.2 tabulates what differs. Logged in
+`docs/SAFETY-RESIDUALS.md` (2026-09-26, later entry) first, per the standing rule.
+
+⚠⚠ **The racking argument for Delta is void on the present topology.**
+`docs/HARDWARE-FINDINGS.md` §7 ranked racking detection first among the things separating
+Delta from the `PS100` — but its mechanism was the **`ZMC`'s** `EA±`/`EB±`/`EZ±` encoder
+inputs, and the `ZMC` was removed this week. The vendor gantry board has **no encoder inputs
+of any kind**, so a `-L`'s `OA`/`OB`/`OZ` outputs have nowhere to land. The exchange restores
+the *possibility* of closing that residual, conditional on a second decision that has not been
+taken. ⚠ Racking stays undetected on every topology currently described here.
+
+⚠ **Measure the vendor board's pulse-header voltage before wiring the Delta drives.** For the
+`PS100` that number was answered by connecting; for the Delta it decides the wiring (`PULL HI`
+is drawn from 24 V throughout the manual). See `docs/HARDWARE-FINDINGS.md` §9.3.
+
+⚠ **`DI6 (32)` `NL`, `DI7 (31)` `PL` and `DI8 (30)` `EMGS` are contact-B on a Delta — an open
+input is an alarm**, and this machine's limit switches are read by the gantry board, so all
+three float. Tie them to `COM− (45)` or set `P2-15 = P2-16 = P2-17 = 0`. ⚠⚠ Zeroing `P2-17`
+disables the drive's own `EMGS` input: a **recorded decision**, not a commissioning shortcut.
+
 The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
   two separate subnets, each with its own UDP command port:

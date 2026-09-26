@@ -1976,3 +1976,162 @@ no external device monitoring, no guard interlock, and **the E-stop needs a pers
 stops this machine automatically except software that may itself have failed. The `PS100` has
 no `STO`; §7's finding that no drive this machine can use adds a safety function holds
 unchanged, now by a different route.
+
+
+## ⚖ 9. The `-F` → `-L` exchange — 2026-09-26 (owner decision, in progress)
+
+Owner: *"بله دارم `-F` رو با `-L` تعویض می‌کنم."* The three `ASD-A2-0421-F` drives are going
+back and `-L` units are coming. Logged in `docs/SAFETY-RESIDUALS.md` (2026-09-26, later entry)
+ahead of this section, per the standing rule.
+
+⚠ **Status: decided, not fitted.** §8.1 still describes the machine as it stands — `PS100`
+drives, vendor gantry board. This section records what the exchange changes and what it does
+not, so the two are not conflated while both drive sets are in play.
+
+✓ **The exchange is correct on its own merits and needs no further argument.** §6.2's finding
+stands: an `-F` is the DMCNET model, has no pulse input on `CN1`, and cannot be commanded by
+anything this machine has. Four independent citations, none rebutted.
+
+### ⚠⚠ 9.1 The racking argument for Delta is void on the present topology
+
+§7 put three things forward as genuinely separating Delta from the `PS100`, and ranked
+**racking detection** first — the one standing safety item on this machine that a purchase
+could retire. Its mechanism was explicit:
+
+> the two Y encoder outputs go to two of the `ZMC`'s `EA±`/`EB±`/`EZ±` inputs, and the host
+> compares them every cycle
+
+Those inputs are the **`ZMC304X-1`'s** — `MOTION-CONTROLLER-SELECTION.md` §11 records them on
+the DB26 at pins 4/5/6 (`EA−`/`EB−`/`EZ−`) and 17/18/19 (`EA+`/`EB+`/`EZ+`). The `ZMC` was
+**removed on 2026-09-26** (§8.1) and the drives wired back to the vendor gantry board.
+
+**The vendor gantry board has no encoder inputs of any kind.** It emits three pulse trains
+(X / Y1 / Y2, confirmed from silkscreen in §3) and reads limit switches. Nothing on it accepts
+a quadrature pair.
+
+⚠ So a `-L` drive's `OA`/`OB`/`OZ` outputs currently have **nowhere to land**. The exchange
+does not close the racking residual. It restores the *possibility* of closing it, conditional
+on the `ZMC` returning to the loop — a decision that has not been taken, and that was taken
+the other way this week.
+
+⚠⚠ **`Y1` and `Y2` must still carry byte-identical gear ratios** — `P1-44`/`P1-45` on the
+Delta, `PA11` (or `PA12`/`PA13`) on the `PS100`. A mismatch twists the gantry and nothing
+reports it. That requirement is topology-independent and survives every option here.
+
+### 9.2 The two drive sets, and the question that is now open
+
+The machine now has, or will shortly have, **two complete sets of gantry drives**: three
+`PS100` bought from the machine's own factory (§8.1), and three Delta `-L` on exchange. The
+motors are `ECMA-C20604RS` for the Delta and the `PS100`'s own for the other, and §6's table
+puts the two motor families at the same 1.27 N·m / 0.4 kW / 60 mm frame.
+
+⚠ **Which set is fitted is not recorded here, because it has not been stated.** Both paths are
+live in the documentation and neither has been retired. The consequences differ enough that
+guessing would be worse than leaving it open:
+
+| | `PS100` + vendor board (as built today) | Delta `-L` + vendor board | Delta `-L` + `ZMC` |
+|---|---|---|---|
+| takes pulses from the vendor board | ✓ | ✓ | n/a |
+| scale parameter | `PA11` / `PA12`+`PA13` | `P1-44` / `P1-45` | `P1-44` / `P1-45` |
+| encoder feedback to host | ✗ | ✗ — board has no input | ✓ `EA±`/`EB±`/`EZ±` |
+| **racking detectable** | ✗ | ✗ | ⚠ possible, unproven |
+| linear scale (`CN5`) | ✗ | ✓ available | ✓ available |
+| Modbus diagnostics | ✓ `PA71`–`PA74` | ✓ series RS485 | ✓ |
+| manual quality | thin | ✓ in hand, four questions already settled | ✓ |
+
+### ⚠ 9.3 One measurement moves from open to blocking
+
+§8.1 records that the 5 V question was **answered by connecting rather than by measuring** when
+the `PS100`s went onto the vendor board. For the Delta that same unmeasured number decides the
+wiring rather than merely risking it:
+
+- `PS100`'s `PULS±`/`SIGN±` are destroyed above 5 V (`MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+- Delta's `PULL HI` is drawn from **24 V** throughout the manual. The spec table's "24V (Max.)"
+  and "< 25 mA" are *maxima*, not requirements — 5 V into the internal 1 kΩ + 51 Ω gives
+  roughly 3.6 mA, low but not obviously out of range. ⚠ **That is a question for a bench test,
+  not an assumption**; the manual only ever draws 24 V there.
+
+**Measure at the board's pulse headers before wiring the Delta drives.** One reading serves
+both paths, and it is the same reading §6 has been asking for since 2026-09-18.
+
+### ⚠ 9.4 Two hazards that arrive with the Delta and not with the `PS100`
+
+Both already in §3; repeated because they are live the moment a Delta drive is powered:
+
+- **`DI6 (32)` `NL`, `DI7 (31)` `PL`, `DI8 (30)` `EMGS` are contact-B** — an *open* input is an
+  alarm (MANUAL p. 3-39, p. 5-2). This machine's limit switches are read by the gantry board,
+  so all three float and the drive alarms at power-up. Either tie them to `COM− (45)` or set
+  `P2-15 = P2-16 = P2-17 = 0`.
+- ⚠⚠ **Zeroing `P2-17` disables the drive's own `EMGS` input.** Not a safety downgrade here
+  only because this machine never used it — the E-stop cuts the motor power path ahead of the
+  drive. It is a **recorded decision**, not a commissioning shortcut.
+
+### 9.5 `CN1` / `CN2` pin numbers — what is held and what is not
+
+Asked for by the owner 2026-09-26. Collected here so it is in one place rather than spread
+across §3 and §6.
+
+**`CN1`, pulse and direction (MANUAL p. 3-34)**
+
+| pin | signal |
+|---|---|
+| 43 | `PULSE` |
+| 41 | `/PULSE` |
+| 36 | `SIGN` |
+| 37 | `/SIGN` |
+| 38 | `HPULSE` |
+| 46 | `HSIGN` |
+| 35 | `PULL HI_S` |
+
+**`CN1`, supply and common (MANUAL p. 3-74)** — `VDD` 17, `COM+` 11, `COM−` 45 / 47 / 49.
+
+**`CN1`, digital inputs (MANUAL p. 3-39, p. 3-45, p. 5-2)** — `DI1` 9 (`SON` by default),
+`DI6` 32 (`NL`), `DI7` 31 (`PL`), `DI8` 30 (`EMGS`).
+
+**`CN2`, encoder (MANUAL p. 3-10)** — five conductors, straight 1:1, core 1 to core 1:
+
+| pin | signal | colour |
+|---|---|---|
+| 1 | `T+` | white |
+| 4 | `T−` | white/red |
+| 7 | `DC +5V` | brown |
+| 8 | `GND` | blue |
+| 9 | shield | — |
+
+Pins 2, 3, 5, 6 Reserved. ⚠ A two-wire serial link, not the `A`/`B`/`Z` quadrature pairs of
+the old motor — **the old encoder cable cannot be reused even conductor by conductor.**
+
+⚠⚠ **Not held: the `OA` / `/OA` / `OB` / `/OB` / `OZ` / `/OZ` / `OCZ` pin numbers.** §3.12.5's
+`CN1` block (p. 3-74) confirms those signals **exist** on `CN1`; their pin numbers have never
+been read out of p. 3-34 into this repo, and the owner's Delta manual is **no longer on the
+session container** (only the `PS100` and `ZMC304X` PDFs survive).
+
+⚠ **They are deliberately not filled in from general knowledge of the series.** §6.2 records
+the seller giving pin numbers twice, calling them "exactly the pins I gave you before", with
+the two messages contradicting each other on pins 43 and 36 and all four `PULSE`/`SIGN`
+assignments inverted relative to the manual. A guessed pin number on a pulse input destroys
+hardware. **Re-read p. 3-34 before anything is wired to those pins.**
+
+### 9.6 The wiring recipe, for when the drives arrive
+
+From §3, MANUAL option `C3-1` (p. 3-45) — open-collector NPN using the drive's own 24 V, which
+matches the gantry board's outputs as §3 establishes them (common positive, controller sinks):
+
+| do | pins |
+|---|---|
+| jumper inside the drive | `VDD (17)` → `PULL HI_S (35)` |
+| board's *pulse−* output | → `/PULSE (41)` |
+| board's *direction−* output | → `/SIGN (37)` |
+| board's signal ground | → `COM− (45)` |
+| servo-on | `DI1 SON (9)` → `COM− (45)`, with `VDD (17)` → `COM+ (11)` |
+
+`PULSE (43)` and `SIGN (36)` stay **unconnected** in this option. Screened cable, screen landed
+at the drive. `P1-00` defaults to `0x0002` = pulse + symbol, which is what the board emits.
+
+⚠ Open-collector caps the rate at **200 kpps** (MANUAL p. 11-1); line driver gives 500 kpps but
+needs a differential source the gantry board does not have.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected on every topology described above.

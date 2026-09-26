@@ -158,6 +158,21 @@ seller's `5V的`), which matches Delta's line-driver input — the one whose opt
 map is §11.2. ⚠ The measurement survives as a confirmation: meter `PUL+` (DB26 23) to `GND` (24)
 before wiring.
 
+✓✓ **Measured 2026-09-26: it reads 5 V.** The owner metered it and connected it. The pulse-path
+voltage moves from two documents to **a measurement on this unit**, and the documents were
+right. **No level converter is needed on the pulse path** — the last electrical unknown between
+this project and a wired gantry, closed by measurement. `docs/SAFETY-RESIDUALS.md` 2026-09-26
+(sixth), which also records the assumption that the reading was taken on the `ZMC`'s `PUL+`
+rather than on the vendor board's headers.
+
+⚠⚠ **A correct pulse voltage says nothing about what is connected to what.** §12.1's rewiring
+hazard is unaffected and may now be *in place* rather than pending: if the vendor board's pulse
+wiring was not removed first, **two line drivers now sit on one differential pair**, which is an
+electrical fault, and a stale datagram to `:1000` commands an axis the `ZMC` also commands.
+⚠ The enable line is still unspecifiable — **whether the `ZMC`'s outputs are NPN or PNP is
+recorded nowhere in this repo** (§12.4) — and hardwiring `DI1 (9)` to `COM− (45)` to get moving
+permanently energises a gantry servo with no controller in the path.
+
 ⚠⚠ **But the gantry board has five jobs and this moves one.** It owns X, Y, **the feeders**, the
 conveyor and its clamp, and the vacuum pump. `migration.rs` records **80 feeder positions**;
 the `ZMC304X-1` has **12 general outputs**. 80 feeders, 3 rails, a clamp and a pump do not fit

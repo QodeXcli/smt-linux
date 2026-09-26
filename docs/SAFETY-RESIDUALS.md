@@ -1120,3 +1120,71 @@ wiring, no external device monitoring, no guard interlock, and an E-stop that ne
 
 ⚠ The three-link stop note above is a **hardening of an existing hazard note**, not a new
 residual — the hazard was already recorded for two links and the change made it worse.
+
+
+## 2026-09-26 (sixth) — the 5 V measurement was taken, and it read 5 V
+
+Owner: *"اینو وصل کردم دیگه ۵ ولت بود"* — measured, it was 5 V, and it is connected.
+
+⚠ **Recorded against the measurement this repo named as blocking twice in the preceding
+exchange** (§11.3 and §12.3 item 1): *meter on DC, `ZMC` DB26 pin 23 (`PUL+`) to pin 24
+(`GND`)*. Stated explicitly so it is falsifiable — if the reading was taken on the **vendor
+gantry board's** pulse headers instead, this entry is about the wrong port and the note below
+does not apply. The owner has been asked which.
+
+### ✓✓ What this closes, if it is the `ZMC`
+
+The pulse-path voltage moves from **two documents** to **a measurement on this unit**:
+
+| source | says |
+|---|---|
+| `ZMC` manual §2.2.8.2 | 5 V, internal supply, differential `PUL±`/`DIR±` |
+| the seller, asked directly | `5V的` |
+| **the owner's meter, 2026-09-26** | **5 V** ✓ |
+
+✓ That is the level Delta's line-driver input requires — its option box prints *"It requires 5V
+power supply only. **Never apply a 24V power supply**"* — and it is also the level a `PS100`
+survives, whose `PULS±`/`SIGN±` are destroyed above 5 V
+(`MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+
+**No level converter is needed on the pulse path.** That was the last electrical unknown
+standing between this project and a wired gantry, and it is now closed by measurement rather
+than by inference.
+
+### ⚠⚠ What is NOT closed by it, and is the more urgent question
+
+**A voltage measurement says nothing about what is connected to what.** Three things this
+repo flagged in the last two entries remain open and at least one is time-critical:
+
+1. ⚠⚠ **Was the vendor board's pulse wiring removed first?** §12.1 records the hazard: the
+   drives were wired back to the vendor gantry board on 2026-09-26, that board's X / Y1 / Y2
+   pulse headers are still live, and its firmware still believes it owns three axes. **Two line
+   drivers on one differential pair is an electrical fault**
+   (`MOTION-CONTROLLER-SELECTION.md` §10), and a stale datagram to `:1000` would command an
+   axis the `ZMC` is also commanding. If both are connected now, that is a fault already in
+   place, not a future risk.
+2. ⚠ **Which drives are on the other end?** The Delta `-L` units are on exchange and have not
+   arrived (§9). The `PS100`s are what is fitted (§8.1). The scale parameter differs —
+   `PA11` on a `PS100`, `P1-44`/`P1-45` on a Delta — and so does everything in §12.4's wire
+   list, which is written for the Delta `CN1`.
+3. ⚠⚠ **`DI1 SON` / the enable line.** §12.4 records that **whether the `ZMC`'s outputs are
+   NPN or PNP is not recorded anywhere in this repo**, and warns against hardwiring pin 9 to
+   `COM− 45` to get moving — that permanently energises a gantry servo with no controller in
+   the path, on a machine with no controller-side travel limits and an E-stop that needs a
+   person.
+
+### ⚠⚠ And before the first motion command
+
+Nothing about a correct pulse voltage makes a first move safe. Still true, all of it:
+
+- **Both `Y` couplings stay open** until the per-side direction check of the 2026-09-19 entry
+  is done. A wrong direction drives the gantry away from home and into the end of its travel,
+  and `NoControllerSideTravelLimit` means nothing in software stops it.
+- **`P1-44`/`P1-45` (or `PA11`) byte-identical on `Y1` and `Y2`.** Nothing detects racking.
+- **A hand on the E-stop** for the first home with couplings closed. It is the only stopping
+  mechanism this machine has, it is single-channel, and it needs a person.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.

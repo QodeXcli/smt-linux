@@ -2523,3 +2523,98 @@ records live datagrams that command them.
 no external device monitoring, no guard interlock, and **the E-stop needs a person** — now the
 only thing that reaches all three controllers. Racking is undetected and travel limits are
 unenforced at both ends of the chain.
+
+
+## ✓ 12.4 The cables are bought pre-terminated — the build sheet — 2026-09-26 (owner)
+
+The owner bought two ready-made assemblies rather than hand-soldering, which retires §10.4's
+concern entirely:
+
+| assembly | code | goes to |
+|---|---|---|
+| 伺服 I/O 控制线, **50 芯满焊点**, SCSI 50-pin | `SCSI50-I/O-*-L` | Delta `CN1` |
+| 伺服 I/O 控制线, **20 芯满焊点**, SCSI 20-pin 公头 | `SCSI20-I/O-*-L` | Delta `CN2` |
+
+Both are double-shielded, 0.5–5 m, connector on one end and **numbered ferrules (号码管) on the
+flying-lead end**, one per pin. The product note on both: 《按照图纸接对应的号码管，需短接的脚位
+直接连在一起》 — *wire the numbered sleeve to what the drawing says, and join pins that need
+shorting directly.* So every wire carries its own `CN1`/`CN2` pin number and no pin has to be
+identified by position.
+
+✓✓ **The 20-pin `CN2` cable independently corroborates §10.2's correction.** The table this repo
+carried until today put `CN2` on five conductors at pins 1/4/7/8/9 — a **9-pin** connector.
+Delta's catalogue puts `+5V` at 14/16 and `GND` at 13/15, which requires at least sixteen. The
+part the owner was sold for a Delta `CN2` is a **20-pin SCSI**. The catalogue's reading is the
+one the physical connector agrees with.
+
+### The wire list — Delta `ASD-A2-0421-L` on the `ZMC`, line driver (§11.2)
+
+⚠ This is the **`ZMC` topology** (§11/§12), not the vendor-board topology of §9.6. Only the
+wires below are used; **every other ferrule is cut back and insulated individually** — fifty
+loose conductors behind a drive is its own hazard.
+
+**`CN1` — motion**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **43** | `PULSE` | `ZMC` DB26 **23** `PUL+` |
+| **41** | `/PULSE` | `ZMC` DB26 **11** `PUL−` |
+| **36** | `SIGN` | `ZMC` DB26 **9** `DIR+` |
+| **37** | `/SIGN` | `ZMC` DB26 **22** `DIR−` |
+| **45** | `COM−` | `ZMC` DB26 **24** `GND` |
+
+⚠ The `ZMC` manual's twice-printed red note: when the differential pulse port **or the encoder**
+is used, controller pin-24 `GND` must be tied to the drive side. Both are used here, so the
+`45`↔`24` tie is mandatory, not optional.
+
+**`CN1` — encoder feedback (this is what makes racking detectable)**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **21** / **22** | `OA` / `/OA` | `ZMC` DB26 **17** / **4** |
+| **25** / **23** | `OB` / `/OB` | `ZMC` DB26 **18** / **5** |
+| **50** / **24** | `OZ` / `/OZ` | `ZMC` DB26 **19** / **6** |
+
+**`CN1` — enable and the contact-B inputs**
+
+| `CN1` ferrule | signal | to |
+|---|---|---|
+| **17** | `VDD` (internal 24 V) | joined to **11** |
+| **11** | `COM+` | joined to **17** |
+| **9** | `DI1` `SON` | ⚠ see below |
+| **32** / **31** / **30** | `DI6 NL` / `DI7 PL` / `DI8 EMGS` | joined to **45** `COM−`, **or** `P2-15 = P2-16 = P2-17 = 0` |
+
+⚠⚠ **`DI1 SON` is the one line this repo cannot specify yet.** Enabling it means pulling pin 9
+to `COM− 45`, so it needs a **sinking (NPN) output** from the `ZMC` (DB26 pin 3,
+`OUT12-17 / ENABLE`). **Whether the `ZMC`'s outputs are NPN or PNP is not recorded anywhere in
+this repo** — §7's DB26 table names the pin's function, not its type. Meter it, or read it out
+of the `ZMC` manual, before wiring.
+
+⚠⚠ **Do not hardwire `9` to `45` "just to get it running."** That permanently energises a
+gantry servo with no controller in the path — the same hazard as `PA53 = 1` on a `PS100`, and
+on a machine with **no controller-side travel limits, no guard interlock, and an E-stop that
+needs a person** (`SAFETY-RESIDUALS.md`). Enable belongs to the controller.
+
+### ⚠ `CN2` covers the drive end only
+
+The `SCSI20` assembly terminates `CN2` at the **drive**. The **motor** end is the `ECMA`
+encoder connector, which this cable does not carry.
+
+| `CN2` ferrule | signal | colour (catalogue) |
+|---|---|---|
+| **5** | `T+` | Blue |
+| **4** | `T−` | Blue/Black |
+| **14**, **16** | `+5V` | Red / Red & White |
+| **13**, **15** | `GND` | Black / Black & White |
+
+Pins 7 and 9 are shown unused; the rest are unused.
+
+⚠ Either buy `ASD-ABEN0003` complete (§10.4) and skip this cable for `CN2`, or join this cable
+to the motor's own encoder lead **colour to colour** using the catalogue's colours above. ⚠⚠
+`+5V` onto a data pin destroys the encoder, which costs more than the drive — so whichever
+route is taken, **ring the joins out with a meter before the drive is powered.**
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — the only
+thing that reaches all three controllers. Racking is undetected and travel limits are
+unenforced at both ends of the chain.

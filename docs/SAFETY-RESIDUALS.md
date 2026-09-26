@@ -1048,3 +1048,75 @@ does not reach the other board; only the E-stop stops both.**
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
 Racking is undetected. Travel limits are unenforced at both ends.
+
+
+## 2026-09-26 (fifth) — the split is settled, and a stop now has three places to reach
+
+Owner: *"فیدرها و مکش‌ها قرار شد روی برد کارخونه بمونه، فقط گانتری و محورها بیاد روی `MC`"* —
+the feeders and the vacuum stay on the vendor gantry board; only the gantry and its axes move
+to the motion controller.
+
+✓ **This closes the open question in `HARDWARE-FINDINGS.md` §11.4.** The 80-feeder / 12-output
+arithmetic does not arise: the feeders were never going to the `ZMC`. The machine becomes a
+**three-controller** machine, deliberately, with each controller keeping what it is suited to.
+
+### ⚠⚠ The stop residual hardens: two links become three
+
+`CLAUDE.md` has carried this since 2026-09-13:
+
+> ⚠ It also means a stop commanded over one link **does not reach the other board**; only the
+> E-stop stops both.
+
+That note is now **more true, and it is rewritten to say so** — the direction the standing rule
+permits, on a confirmed change, and never softened:
+
+| controller | link | owns |
+|---|---|---|
+| `ZMC304X-1` | its own link | **X, Y1, Y2** |
+| vendor gantry board | `192.168.1.116:1000` | feeders, conveyor + clamp, vacuum pump, rail width |
+| vendor head board | `192.168.2.116:2000` | 12 Z lifts, 12 rotations, 24 valves, purge |
+
+**A stop must now reach three independent controllers over three independent links, and only
+the E-stop reaches all three.** Any software stop that fails to fan out to all three leaves
+part of the machine running — and the part that keeps the *gantry* moving is now a different
+device from the part that keeps a *nozzle* down on a board.
+
+⚠ `smt-contract`'s arm gate and `degraded.rs` admission check are per-command, not per-link.
+Nothing in the contract layer currently models "a stop was accepted by two of three
+controllers". That is a gap to close in code, and it is recorded here rather than assumed.
+
+### ⚠⚠ New hazard: two pulse sources on one drive input
+
+This is a rewiring hazard specific to this week, and it destroys hardware silently.
+
+On 2026-09-26 the drives were wired **back to the vendor gantry board** (§8.1). That board's
+X / Y1 / Y2 pulse headers are still there, still driven by firmware that still believes it owns
+three axes, and `udp-protocol.md` records live datagrams that command them.
+
+When the `ZMC` is wired to the same drives, **the vendor board's pulse wiring must be removed
+first, not left connected.** `MOTION-CONTROLLER-SELECTION.md` §10 already states the electrical
+case: *two line drivers on one differential pair is an electrical fault.*
+
+⚠ And the failure is not only electrical. A stale code path, the vendor Windows application, or
+a hand-typed datagram to `:1000` would command an axis the `ZMC` is also commanding. **Both the
+old pulse bundles and the new must be labelled with their axis** — §3d already records that the
+control cables were cut and that unlabelled bundles make X / Y1 / Y2 indistinguishable.
+
+**Disconnect, label, then wire.** Not wire, then disconnect.
+
+### ✓ What this decision makes reachable, restated honestly
+
+Unchanged from the fourth entry today: with the `ZMC` carrying motion and Delta `-L` drives
+fitted, **racking detection becomes reachable** (`OA`/`OB`/`OZ` → `EA±`/`EB±`/`EZ±`) and
+**controller-side travel limits become reachable** (`IN0`–`IN23`).
+
+⚠⚠ Both remain **plans**. Nothing is wired, no threshold is chosen, no limit is read. Racking
+is undetected today and travel limits are unenforced at both ends of the chain.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠ The three-link stop note above is a **hardening of an existing hazard note**, not a new
+residual — the hazard was already recorded for two links and the change made it worse.

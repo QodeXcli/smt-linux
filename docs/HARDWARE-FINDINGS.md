@@ -2453,3 +2453,73 @@ If the `ZMC` commands X/Y, three things the vendor firmware did silently become 
 no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
 stops this machine automatically except software that may itself have failed. Racking is
 undetected today and travel limits are unenforced at both ends of the chain.
+
+
+## ✓ 12. The split, settled — three controllers, by design — 2026-09-26 (owner)
+
+Owner: *"فیدرها و مکش‌ها قرار شد روی برد کارخونه بمونه، فقط گانتری و محورها بیاد روی `MC`."*
+Logged in `SAFETY-RESIDUALS.md` (2026-09-26, fifth entry) ahead of this section.
+
+✓✓ **§11.4's open question is closed, and closed favourably.** The 80-feeder / 12-output
+arithmetic never arises, because the feeders were never going to the `ZMC`. Each controller
+keeps what it is actually suited to:
+
+| controller | link | owns | why it fits |
+|---|---|---|---|
+| `ZMC304X-1` | its own | **X, Y1, Y2** | 4 pulse axes, encoder inputs, 24 DI |
+| vendor gantry | `192.168.1.116:1000` | feeders (80), conveyor + clamp, vacuum pump, rail width | already has the output count and the tuned firmware |
+| vendor head | `192.168.2.116:2000` | 12 Z lifts, 12 rotations, 24 valves, purge | unchanged |
+
+⚠ **Stated direction, not fitted.** The `ZMC` is out of the machine as of §8.1 and has not been
+refitted; the drives are `PS100` on the vendor board today.
+
+### ⚠⚠ 12.1 The rewiring hazard, because this is the week it can happen
+
+On 2026-09-26 the drives were wired **back to the vendor gantry board**. That board's X / Y1 /
+Y2 pulse headers remain, its firmware still believes it owns three axes, and `udp-protocol.md`
+records live datagrams that command them.
+
+**Remove the vendor board's pulse wiring before connecting the `ZMC`, not after.**
+
+- Electrically: `MOTION-CONTROLLER-SELECTION.md` §10 — *two line drivers on one differential
+  pair is an electrical fault.*
+- Logically: a stale code path, the vendor Windows app, or a hand-typed datagram to `:1000`
+  would command an axis the `ZMC` is also commanding.
+- ⚠ §3d records that the control cables were **cut** and that unlabelled bundles make X / Y1 /
+  Y2 indistinguishable. **Label both the old and the new bundles with their axis.**
+
+**Disconnect, label, then wire.**
+
+### ✓ 12.2 Consequences that resolve
+
+- **The `ZMC`'s fourth axis is genuinely spare.** §5 earmarked it for the rail-width motor;
+  the rail width stays on the gantry board (`10<±mm×400>B` to `:1000`, §10.29), so the axis is
+  free. ⚠ Don't spend it without a reason — it is also the only headroom this controller has.
+- **§10.37's ok-handshake parameter push splits in two.** Its *motion* half — the initial stop
+  position `51…S` / `52…S` and the homing speeds — becomes **moot**, because that board no
+  longer moves the gantry. Its *link-up* half does not: `ok` is still how `:1000` announces
+  itself (§10.38), and the feeders, conveyor and pump are still reached over that link.
+  ⚠ Whether the board needs the push at all when only its non-motion functions are used is
+  **untested** and should not be assumed either way.
+- **Homing and the initial stop position are now unambiguously this project's problem**, on the
+  `ZMC`. §11.5 stated this conditionally; it is now unconditional. ⚠ The owner's original
+  report — *"the gantry used to stop at the beginning and now does not"* — stops being a
+  question about a missing datagram and becomes a feature to implement.
+
+### ⚠ 12.3 What still has to be answered
+
+1. ⚠⚠ **Meter `ZMC` DB26 pin 23 (`PUL+`) to pin 24 (`GND`).** Under 5 V → wire per §11.2.
+   Near 24 V → stop. Two documents say 5 V; neither is this unit.
+2. ⚠⚠ **`P1-44` / `P1-45` against a ruler**, per axis, and **byte-identical on `Y1` and `Y2`**.
+   Nothing detects racking today.
+3. **Where do the X / Y limit and home switches terminate?** They currently reach the vendor
+   gantry board. With motion on the `ZMC`, they have to reach the `ZMC`'s `IN0`–`IN23` instead —
+   a rewire nobody has scoped, and the precondition for closing
+   `NoControllerSideTravelLimit`.
+4. **How does a stop reach three controllers?** See `SAFETY-RESIDUALS.md` — `smt-contract`'s
+   arm gate is per-command, not per-link, and nothing models "two of three accepted the stop".
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — now the
+only thing that reaches all three controllers. Racking is undetected and travel limits are
+unenforced at both ends of the chain.

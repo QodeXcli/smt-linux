@@ -185,9 +185,34 @@ The controller decisions below stand unchanged:
   `:1000` too, though its board-size→width mapping is still open.
 
   The earlier reading — one board answering on two ports — was wrong, and
-  `docs/udp-protocol.md` §1 records how the decompilation said so all along. ⚠ It also
-  means a stop commanded over one link **does not reach the other board**; only the
-  E-stop stops both.
+  `docs/udp-protocol.md` §1 records how the decompilation said so all along.
+
+  ⚠⚠ **Hardened 2026-09-26: two links became three.** The owner settled the split —
+  *"the feeders and the vacuum stay on the vendor board; only the gantry and its axes move to
+  the motion controller."* So the gantry board keeps the **feeders (80), the conveyor and its
+  clamp, the vacuum pump and the rail width**, and **X / Y1 / Y2 move to the `ZMC304X-1`** on a
+  third link. `docs/HARDWARE-FINDINGS.md` §12, logged after `docs/SAFETY-RESIDUALS.md`
+  (2026-09-26, fifth).
+
+  ⚠⚠ **A stop must now reach three independent controllers over three independent links, and
+  only the E-stop reaches all three.** Any software stop that fails to fan out to all three
+  leaves part of the machine running — and the part that keeps the *gantry* moving is now a
+  different device from the part that keeps a *nozzle* down on a board. ⚠ `smt-contract`'s arm
+  gate and `degraded.rs` admission check are **per-command, not per-link**; nothing models
+  "a stop was accepted by two of three controllers". That is a gap to close in code.
+
+  ⚠⚠ **Rewiring hazard, live this week.** The drives were wired back to the vendor gantry
+  board on 2026-09-26, and that board's X / Y1 / Y2 pulse headers are still there with firmware
+  that still believes it owns three axes. **The vendor board's pulse wiring comes off before
+  the `ZMC` goes on** — two line drivers on one differential pair is an electrical fault, and a
+  stale datagram to `:1000` would command an axis the `ZMC` is also commanding.
+  **Disconnect, label, then wire** (§12.1; §3d records the cables were cut and that unlabelled
+  bundles make X / Y1 / Y2 indistinguishable).
+
+  ✓ This also closes §11.4's arithmetic worry: 80 feeders were never going to the `ZMC`'s
+  12 outputs. And it makes **homing and the initial stop position unconditionally this
+  project's problem** — §10.37's ok-handshake push keeps its link-up half and loses its motion
+  half, since that board no longer moves the gantry.
 - **Neither board will be reflashed. Both keep their factory firmware** (owner decision,
   2026-09-12). The head board's firmware could not be read out over SWD, and Gate 3 of
   `docs/commissioning-gates.md` forbids erasing a chip whose image is not backed up — so

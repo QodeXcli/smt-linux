@@ -781,3 +781,85 @@ this machine has, and a wrong direction is exactly the case it exists for.
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-26 — two confirmed hardware changes, and the drive that can be enabled from a keypad
+
+Two owner statements at the bench, both confirmed hardware changes, recorded here first as the
+standing rule requires. They are then carried into `docs/HARDWARE-FINDINGS.md` and `CLAUDE.md`,
+in that order.
+
+### Change 1 — the gantry drives are `PS100`, not Delta
+
+The owner replaced the drives again, this time buying **from the machine's own factory**:
+*"شبیه همون قبلی‌ها از خود کارخونه خریدم"* — the same family as the originals. The fitted
+drives are therefore `PS100`, not `ASD-A2-0421-F`.
+
+**This retires the `-F` blocker.** The Delta units could not accept a pulse train by any means
+(PR #17's headline finding, four independent manual citations). A `PS100` accepts pulses on
+`PULS±`/`SIGN±`, which is what the vendor gantry board emits. The finding was correct about the
+Delta hardware and is now moot because that hardware is not fitted.
+
+⚠ **It also retires nothing about safety.** The `PS100` has **no `STO`** — no safety function
+at all. The earlier record noted that no drive this machine can use adds one; that remains
+exactly true, by a different route. The Delta `A2-E`'s "STO certification application is in
+progress" is no longer even a hypothetical here.
+
+### Change 2 — the `ZMC304X-1` is out; the vendor board drives the gantry again
+
+Owner: *"ZMC رو خارج کردم وصلش کردم به برد کارخونه"* — the ZMC motion controller has been
+removed and the drives wired back to the original vendor gantry board at `192.168.1.116:1000`.
+
+⚠ **The 5 V damage threshold recorded in `docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3 does not
+go away with the ZMC.** `PS100`'s `PULS±`/`SIGN±` inputs are destroyed above 5 V. The question
+"what does the vendor board emit at its pulse headers, 5 V or 24 V?" was open before the ZMC
+was fitted and is open now, and it is now being answered by connecting rather than by
+measuring. That is a one-way test.
+
+### ⚠⚠ New residual: the drive can be enabled without the machine's consent
+
+`PA53` (`伺服强制使能`, PS100 manual p. 63) takes the value `1` = **software force enable**.
+Set it, and the drive energises its motor from its own keypad, ignoring the `SON` input on
+`DI1` entirely.
+
+This is genuinely useful for the diagnosis in front of us — it separates "the drive is not
+enabled" from "the pulses do not arrive" in one step. It is also a way to put torque on a
+gantry axis **with no host, no board, and no interlock in the path**, from a panel on the
+electrical cabinet.
+
+The standing residuals are what make that consequential, and none of them has moved:
+
+- safety wiring is **single channel**
+- there is **no external device monitoring**
+- there is **no guard interlock**
+- **the E-stop needs a person** — nothing stops this machine automatically except software
+  that may itself have failed, and with `PA53 = 1` there is no software in the path at all
+
+⚠ And `NoControllerSideTravelLimit` still holds: **neither controller enforces a travel
+limit**. `PA20` (`驱动禁止输入无效`) ships at `1`, which means the drive's own `CWL`/`CCWL`
+limit inputs are **ignored by default**. So on an as-shipped `PS100`, hardware travel limits are
+disabled at both ends of the chain — at the controller because it has none, and at the drive
+because the factory default switches them off.
+
+**So: `PA53 = 1` is a bench test done with a hand on the E-stop, and set back to `0` before the
+machine is used.** It is written here rather than only in the diagnostic notes because a
+parameter that energises a servo outside every interlock belongs in the safety record.
+
+### ⚠ Racking, restated against the parameter that now carries it
+
+`docs/HARDWARE-FINDINGS.md` §3 records that **nothing on this machine detects racking**. On
+the `PS100` the scale factor lives in `PA11` (`电机每旋转1圈的指令脉冲数`, default `10000`), or
+in `PA12`/`PA13` when `PA11 = 0`.
+
+⚠⚠ **`Y1` and `Y2` must carry byte-identical values for whichever of those is in use.** A
+mismatch twists the gantry, and no sensor, no controller and no drive on this machine will
+report it. This is the same requirement previously written against Delta's `P1-44`/`P1-45`;
+only the parameter numbers changed.
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+⚠ The `PA53` note above is a **new hazard note**, not a new residual — it describes a way to
+bypass the interlocks that already do not exist, rather than a new gap in the register.

@@ -56,20 +56,49 @@ still true of the **controllers**, which is what the rest of this section is abo
 change is logged in `docs/SAFETY-RESIDUALS.md` and detailed in `docs/HARDWARE-FINDINGS.md`
 §6, in that order, as the standing rule at the bottom of this file requires.
 
-⚠⚠ **Blocking: an `ASD-A2-0421-F` has no pulse input, and the label confirms these are
-`-F`.** The `-F` suffix is the DMCNET fieldbus model; the manual says so twice (model-type
-table p. 1-6, and p. 3-79 note 5 "A2-F only supports DMCNET mode"). The gantry board cannot
-command them by any means. **They must be exchanged for `-L` or `-U`; the motors are correct
-and stay.** Nothing downstream — wiring, gear ratios, the migrated `100 pulses/mm` — is
-reachable until that happens. ⚠ Also: `STO` exists only on `A2-E`, which has no pulse input, so **no drive this
-machine can use adds a safety function**.
+⚠ **Corrected again 2026-09-26 — the Delta drives are no longer fitted.** The owner bought
+replacement drives **from the machine's own factory**, the same family as the originals, so
+the gantry now runs **`PS100` drives** with the Delta motors set aside. He has also **removed
+the `ZMC304X-1`** and wired the drives back to the **vendor gantry board** (`192.168.1.116:1000`).
+Both changes are logged in `docs/SAFETY-RESIDUALS.md` (2026-09-26) and detailed in
+`docs/HARDWARE-FINDINGS.md` §8, in that order, as the standing rule at the bottom of this file
+requires.
+
+✓ **That retires the `-F` blocker**, which used to stand here as the project's top blocking
+note: an `ASD-A2-0421-F` is the DMCNET model and has no pulse input (manual p. 1-6 model-type
+table, p. 3-79 note 5 "A2-F only supports DMCNET mode"). The finding was correct about the
+Delta hardware and is **moot**, because that hardware is not fitted. It stays on the record in
+`docs/HARDWARE-FINDINGS.md` §8.1 — it is why the exchange happened.
+
+⚠ **The safety conclusion is unchanged, by a different route.** The `PS100` has **no `STO`**
+— no safety function at all. "No drive this machine can use adds a safety function" was true
+of the Delta lineup and is true of what is now fitted.
+
+⚠⚠ **And the 5 V question was answered by connecting rather than by measuring.** A `PS100`'s
+`PULS±`/`SIGN±` inputs are destroyed above 5 V (`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3).
+What the vendor board emits at its pulse headers was never measured, and the drives are now
+wired to it. That is a one-way test and it has already been taken.
 
 ⚠ The old drives' electronic gear ratio is what made `QsDsumaT9L = 100 pulses/mm` true, and
-it is gone. Until each new drive's `P1-44`/`P1-45` is set and **verified with a ruler**, every
+it is gone. On a `PS100` that scale is **`PA11`** (`电机每旋转1圈的指令脉冲数`, factory default
+`10000`), or `PA12`/`PA13` when `PA11 = 0`. Until it is set and **verified with a ruler**, every
 migrated coordinate — feeder positions, nozzle offsets, the initial stop position — is
-expressed in a unit this project cannot vouch for. And Y1 and Y2 must carry *identical*
-ratios: a mismatch twists the gantry, and `docs/HARDWARE-FINDINGS.md` §3 records that
+expressed in a unit this project cannot vouch for. ⚠⚠ And Y1 and Y2 must carry *byte-identical*
+values: a mismatch twists the gantry, and `docs/HARDWARE-FINDINGS.md` §3 records that
 **nothing detects racking**.
+
+⚠⚠ **The default does not reconcile with the migrated number.** At `PA11 = 10000`, one motor
+revolution is 10000 command pulses, so `100 pulses/mm` requires **100 mm of travel per motor
+revolution**. §3 has the chain as motor → timing-belt reduction → ball screw, and a 10 mm lead
+at 1:1 gives 10 mm/rev. One of the three — the belt ratio, `PA11`, or the migrated figure —
+is not what this project thinks it is, and only a ruler settles which.
+
+⚠⚠ **`PA53` (`伺服强制使能`) `= 1` energises a gantry servo from the drive keypad**, bypassing
+the `SON` input and every interlock in the path. Useful as a bench test, done with a hand on
+the E-stop, set back to `0` afterwards. ⚠ `PA20` (`驱动禁止输入无效`) also ships at `1`, which
+**disables the drive's own `CWL`/`CCWL` travel limits** — so with neither controller enforcing
+a limit either, an as-shipped `PS100` has hardware travel limits off at both ends of the chain.
+See `docs/SAFETY-RESIDUALS.md` 2026-09-26.
 
 The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
@@ -116,9 +145,12 @@ The controller decisions below stand unchanged:
 
 Do not propose EtherCAT, CiA-402 drives, or replacing the **controllers**. If you
 believe the current hardware is a hard blocker for a specific requirement, say so
-explicitly and ask — don't route around it silently. ⚠ The servo drives are the one
-exception, and not by anyone's design: if they are `-F` they cannot be driven at all, and
-saying so is exactly the "say so explicitly and ask" this paragraph asks for.
+explicitly and ask — don't route around it silently. ⚠ The servo drives were the one
+exception, and not by anyone's design: a `-F` Delta could not be driven at all, and saying so
+was exactly the "say so explicitly and ask" this paragraph asks for. **That exception closed
+on 2026-09-26** — the fitted drives are `PS100`, which take a pulse train from the vendor
+board. The drives are back inside the "do not revisit without asking" rule along with
+everything else.
 
 ## Adaptations already decided (do not re-litigate)
 

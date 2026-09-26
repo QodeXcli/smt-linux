@@ -1786,3 +1786,193 @@ RTU** (`RSA` 26, `RSB` 10). The host can read each drive's alarm code and positi
 instead of photographing a seven-segment display — which is precisely the blindness this
 week's debugging ran into. Not a substitute for racking detection (the poll rate is nowhere
 near a safety loop), but a real diagnostic gain, and it costs a USB-RS485 adapter.
+
+
+## ✓ 8. The fork resolved, and the `PS100` parameter set read out — 2026-09-26 (owner)
+
+### 8.1 The owner took Path B, and bought from the machine's own factory
+
+Owner, at the bench: *"شبیه همون قبلی‌ها از خود کارخونه خریدم"* — *"I bought ones like the
+previous drives, from the factory itself."* And separately: *"ZMC رو خارج کردم وصلش کردم به برد
+کارخونه"* — the `ZMC304X-1` has been removed and the drives wired back to the **vendor gantry
+board** at `192.168.1.116:1000`.
+
+So §7's fork is closed, and closed further than Path B described: not only `PS100` drives, but
+the **original vendor board** as the pulse source. Both changes are logged in
+`docs/SAFETY-RESIDUALS.md` (2026-09-26) ahead of this section, per the standing rule.
+
+✓ **The Delta `-F` blocker is retired.** PR #17's headline finding — that `ASD-A2-0421-F` has
+no pulse input, supported by four independent manual citations — was correct about the Delta
+hardware and is **moot**, because that hardware is not fitted. The finding is kept on the
+record rather than deleted: it is why the exchange happened.
+
+⚠ **Path B's consequences, listed in §7, are now live rather than hypothetical:** gantry
+racking is permanently undetectable, there is no linear-scale option, and drive-level gantry
+coordination is out. None of that was softened by the purchase; it was chosen.
+
+⚠⚠ **And the 5 V question was answered by connecting, not by measuring.**
+`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3 records that `PS100`'s `PULS±`/`SIGN±` inputs are
+**destroyed above 5 V**. "What does the vendor board emit at its pulse headers?" was open
+before the `ZMC` was fitted and was still open when the drives were wired back to that board.
+That is a one-way test, and it has already been taken.
+
+### 8.2 The manual, read properly — §6.4 monitor pages (p. 50)
+
+⚠ **Correcting a diagnosis made in this session.** The owner photographed three drive displays
+reading `F-5Fd`, which is `P-SPd` once the seven-segment glyphs are resolved (`P` and `F`
+differ by one segment; `5` and `S` are the same glyph). It was read here as *"the drive is in
+speed mode"*. **That was wrong.**
+
+§6.4 (p. 50) lists `P-SPd` as **entry #1 of the 监视方式 monitor list** — motor speed — and
+`PA3` (`初始显示状态`, range 0–25) has factory default `0` = `显示电机转速`. A drive showing
+`P-SPd` is sitting on its **default monitor page** and says nothing whatsoever about control
+mode.
+
+The pages that do say something, all reached from the `dP-` top-level menu:
+
+| page | reads | decisive value |
+|---|---|---|
+| `P-Cnt` | `当前控制方式` | `Cnt 0` = **位置控制方式**, position mode |
+| `P-CPo` | `位置指令` — accumulated **command pulses** | moves ⇒ the board's pulses arrive |
+| `P-EPo` | `位置偏差` — following error | the quantity whose overflow is `Er-4` |
+| `P-Err` | alarm number | e.g. `Err 4` |
+| `P- rn` | main-circuit state | `rn-on` running · **`rn-CH` charged but servo not enabled** · `rn-oF` not charged · `rn-Er` alarm |
+| `P- In` / `P-oUt` | `输入端子` / `输出端子` state | which `DI`/`DO` are actually asserted |
+| `P-UdC` | bus voltage | settles the 110 V / 220 V supply question at the drive |
+
+✓ **`P-CPo` is the free decisive test.** Sit on it and command a jog from the vendor board: the
+counter moves and the fault is drive configuration; it does not and the fault is wiring or the
+board. One observation halves the search space, with no motion and no risk.
+
+✓ **`P- In` answers the `SON` question directly** — it shows the input terminals' live state,
+so "is the enable input actually asserted?" is readable rather than inferred.
+
+### 8.3 The parameters that matter, with manual page numbers
+
+From §7.1 (`PA` group, pp. 53–69) and §7.2 (`P3` group, pp. 70–72).
+
+**Control mode and pulse interpretation**
+
+| # | name | range | default | note |
+|---|---|---|---|---|
+| `PA4` | `控制方式选择` | 0–6 | **`0`** | 0 位置 · 1 速度 · 2 转矩 · 3 位置/速度 · 4 位置/转矩 · 5 速度/转矩 · 6 编码器调零 |
+| `PA14` | `位置指令脉冲输入方式` | 0–3 | **`0`** | 0 脉冲+方向 · 1 CCW/CW · 2 A/B 正交 · 3 内部位置 |
+| `PA15` | `指令脉冲方向取反` | 0–1 | `0` | the documented way to reverse an axis **without rewiring** |
+| `PA59` | `指令脉冲有效沿` | 0–1 | `0` | 0 rising · 1 falling |
+| `PA80` | `指令方向信号有效电平` | 0–1 | `0` | 0 high = forward |
+| `PA81`/`PA82` | `PULS`/`SIGN` 信号滤波 | 0–15 | `4` | default caps input at **500 kHz**; higher values lower the ceiling |
+
+⚠ `PA14` must match what the vendor board emits. The board drives three pulse headers
+(X / Y1 / Y2, confirmed from silkscreen in §3), and nothing in our record states which of the
+three forms it uses. `P-CPo` under a known commanded distance settles it.
+
+**Scale — and where `100 pulses/mm` now lives**
+
+| # | name | range | default |
+|---|---|---|---|
+| `PA11` | `电机每旋转1圈的指令脉冲数` | 0–30000 | **`10000`** |
+| `PA12` | `位置指令脉冲电子齿轮第一分子` | 0–32767 | `0` |
+| `PA13` | `位置指令脉冲电子齿轮分母` | 1–32767 | `10000` |
+| `PA77`/`PA78`/`PA79` | 第二/三/四分子 | 0–32767 | `0` |
+
+The manual states the relation directly (p. 56): `P×G = N×C×4`, where `P` is input pulses, `G`
+the gear ratio, `N` motor revolutions, and **`C = 2500` lines** for this system — so 10000
+encoder counts per revolution. `PA11` is a shortcut for the common case: set it, and one motor
+revolution takes exactly that many command pulses. **`PA12`/`PA13` are active only when
+`PA11 = 0`.** The four numerators are switched at runtime by the `Gear1`/`Gear2` `DI` inputs.
+
+⚠ **So the project's `100 pulses/mm` is now a claim about `PA11`.** At the default `PA11 =
+10000`, one motor revolution is 10000 command pulses; for that to be 100 pulses/mm the chain
+must advance **100 mm per motor revolution**. §3 (owner-corrected 2026-09-18) has the chain as
+*motor → timing belt reduction → ball screw*, and a 10 mm lead at 1:1 gives 10 mm/rev, not 100.
+**The two do not reconcile at the default.** Either the belt reduction is a step-up of about
+10:1, or `PA11` is not at its default on these drives, or the migrated `100 pulses/mm` does not
+hold on this drive set.
+
+⚠⚠ **This is not resolvable from documents and must be measured with a ruler**: command a known
+pulse count, measure the travel. Until then every migrated coordinate — feeder positions,
+nozzle offsets, the initial stop position — is expressed in a unit this project cannot vouch
+for. That statement has been in `CLAUDE.md` since the drive swap; the parameter it now attaches
+to is `PA11`.
+
+⚠⚠ **`Y1` and `Y2` must carry byte-identical values** for whichever of `PA11` / `PA12`+`PA13`
+is in use. Nothing on this machine detects racking (§3).
+
+**Enable, limits, and following error**
+
+| # | name | range | default | note |
+|---|---|---|---|---|
+| `PA53` | `伺服强制使能` | 0–1 | `0` | 0 = `SON` from `DI` · **1 = software force enable** |
+| `PA20` | `驱动禁止输入无效` | 0–1 | **`1`** | `1` = `CWL`/`CCWL` inputs **ignored**. At `0` with the limit inputs unwired, the drive refuses to move and raises a drive-inhibit alarm |
+| `PA83` | `CWL,CCWL 方向禁止的方式` | 0–1 | `0` | 0 = clamp that direction's torque to zero · 1 = block that direction's pulses |
+| `PA17` | `位置超差范围检测` | 0–30000 (×100 pulses) | `6000` | overflow ⇒ **`Er-4` 位置超差** |
+| `PA18` | `位置超差错误无效` | 0–1 | `0` | `1` disables the `Er-4` check — ⚠ disables a **detector**, not a cause |
+| `PA16` | `定位完成范围` | 0–30000 | `130` | drives the `COIN` output |
+| `PA55` | `输入端子有效电平控制字` | 0000–1111 | `0000` | per-input inversion, bit order `DI4 DI3 DI2 DI1` |
+
+⚠ **`PA20`'s default of `1` means the drive's own travel limits are off as shipped.** Combined
+with `NoControllerSideTravelLimit` — neither controller enforces a travel limit — an as-shipped
+`PS100` on this machine has **hardware travel limits disabled at both ends of the chain**.
+Recorded in `SAFETY-RESIDUALS.md` 2026-09-26.
+
+**`DI` assignment — `P3` group (pp. 70–72)**
+
+| # | terminal | default | function |
+|---|---|---|---|
+| `P3-0` | `DI1` | `1` | **`SON` 伺服使能** — OFF ⇒ drive not enabled, motor not energised |
+| `P3-1` | `DI2` | `2` | `ARST` 报警清除 — clears on the **OFF→ON rising edge**, and only some alarms |
+| `P3-2` | `DI3` | `3` | `CCWL` 正转驱动禁止 |
+| `P3-3` | `DI4` | `4` | `CWL` 反转驱动禁止 |
+
+⚠ The manual states on p. 70: **`输入端子默认低电平有效`** — the input terminals are
+**active-low by default**. `PA55` inverts them per terminal. This is the most likely thing to
+differ between a factory-fresh drive and the tuned units it replaced, and it is directly
+observable on the `P- In` monitor page rather than needing to be reasoned about.
+
+**Factory reset (p. 52, §6.7)** — for a drive that was mis-set during commissioning: with the
+motor connected and powered, set `PA0 = 385` (the model-code password; `315` is the user
+password), then `PA1 = DEF-`, long-press `SET` for 5 s, and power-cycle. ⚠ This also discards
+any tuned value the factory shipped, so it is the step taken **after** reading the parameters
+out, not before.
+
+### 8.4 ✓ Modbus RTU is in the parameter table, which upgrades §7's closing note
+
+§7 noted `CN1` carries RS485 (`RSA` 26, `RSB` 10) as a diagnostic gain. The parameter group
+confirms the protocol side is implemented, not merely wired:
+
+| # | name | range | default |
+|---|---|---|---|
+| `PA71` | `MODBUS 从机地址` | 1–254 | `1` |
+| `PA72` | `MODBUS 通信波特率` | 48–1152 (×100) | `96` = 9600 |
+| `PA73` | `MODBUS 通讯协议选择` | 0–3 | `0` = 8,N,2 RTU |
+| `PA74` | `通讯信号错误处理` | 0–1 | `0` = continue running |
+| `PA104` | `RS 输出功能选择` | 0–1 | `0` = RS485 available |
+
+✓ **Each drive can report its own alarm code, position, following error and enable state over
+Modbus**, instead of being photographed. That is precisely the blindness this session's
+debugging ran into.
+
+⚠ **`PA71` defaults to `1` on every drive.** Three drives on one bus need three distinct slave
+addresses set before anything can be polled, and all three ship identical.
+
+⚠ This is a **diagnostic** channel, not a safety one. At 9600 baud it is nowhere near a control
+loop, and it does not give racking detection. `SafetyResidual::AS_BUILT` is unchanged.
+
+### 8.5 The diagnostic order, as given to the owner
+
+1. `P- rn` — alarmed, or charged-but-not-enabled (`rn-CH`)?
+2. `P-Err` — which alarm, if any.
+3. `P-Cnt` — must read `Cnt 0`.
+4. `P- In` — is `SON` on `DI1` actually asserted?
+5. **`P-CPo` while the vendor board jogs** — do the pulses arrive at all?
+6. `PA4` = 0, `PA14` = 0, `PA20` = 1 — the three settings that silently prevent motion.
+7. ⚠ `PA53 = 1` as a **bench test only**, with a hand on the E-stop, set back to `0` afterwards.
+   It energises a gantry servo outside every interlock this machine has — see
+   `SAFETY-RESIDUALS.md` 2026-09-26.
+8. Ruler on the `PA11` question (§8.3). Nothing migrated is trustworthy until this is done.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. The `PS100` has
+no `STO`; §7's finding that no drive this machine can use adds a safety function holds
+unchanged, now by a different route.

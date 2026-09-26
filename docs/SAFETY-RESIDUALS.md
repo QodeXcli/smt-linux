@@ -981,3 +981,70 @@ it removes the contradiction from the critical path entirely.
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-09-26 (fourth) — motion moves to the `ZMC`, and that makes one residual closable
+
+Owner: *"برد کارخونه رو دیگه مهم نیست چون می‌خوایم فرمان رو به `ZMC` بسپریم"* — the vendor gantry
+board no longer matters, because the command is going to the `ZMC`. ⚠ Recorded as a **stated
+direction**, not as fitted hardware: the `ZMC304X-1` was removed from this machine earlier the
+same day (`HARDWARE-FINDINGS.md` §8.1) and has not been refitted.
+
+### ✓✓ This is the second decision §9.1 said racking detection was waiting on
+
+§9.1 recorded that a Delta `-L`'s `OA`/`OB`/`OZ` outputs had **nowhere to land**, because the
+vendor gantry board has no encoder inputs and the `ZMC` had been removed. It said the exchange
+*"restores the possibility of closing that residual, conditional on a second decision that has
+not been taken."*
+
+**This is that decision.** With the `ZMC` carrying motion:
+
+- Delta `CN1` `OA 21` / `/OA 22`, `OB 25` / `/OB 23`, `OZ 50` / `/OZ 24` (§10.1)
+- into `ZMC` DB26 `EA±` / `EB±` / `EZ±` — pins 4/5/6 and 17/18/19
+  (`MOTION-CONTROLLER-SELECTION.md` §11)
+- host compares `Y1` against `Y2` every cycle
+
+⚠ **Still a plan, not a protection.** Nothing is wired, nothing is written, and no comparison
+threshold has been chosen. `SafetyResidual::AS_BUILT` is **unchanged** and racking is **still
+undetected today**. What has changed is that the path from here to closing it is now made of
+purchases and code rather than of a topology that forbids it.
+
+⚠ And it holds **only with the Delta**. A `PS100` returns `OZ±` only — one pulse per
+revolution, ≈10 mm of travel at a 10 mm lead against a bound near 0.5 mm. On the `PS100` the
+residual stays structurally unclosable whatever the controller.
+
+### ✓ A second residual becomes closable at the same time
+
+`NoControllerSideTravelLimit` records that **neither controller enforces a travel limit**, and
+§8.1 added that `PA20`/`P2-15..17` defaults switch off the drive's own limit inputs too, so
+limits are absent at both ends of the chain.
+
+The `ZMC304X-1` has **`IN0`–`IN23`, 24 general inputs** (`MOTION-CONTROLLER-SELECTION.md` §5).
+X, Y1 and Y2 need at most nine between them (home + two limits each). **The inputs exist.**
+
+⚠ Again: exist, not wired, not read, not acted on. The residual stands until a limit actually
+stops an axis.
+
+### ⚠⚠ What the vendor board is still doing while it "no longer matters"
+
+`CLAUDE.md`'s controller table gives the gantry board at `192.168.1.116:1000` five jobs:
+**X, Y, the feeders, the conveyor and its clamp, and the vacuum pump.** Motion is one of five.
+
+`smt-contract/src/migration.rs` records **80 feeder positions** (`fdsj.txt`), not twelve. The
+`ZMC304X-1` has **12 general outputs** (`OUT0`–`OUT11`), plus per-axis outputs the manual says
+are for drive enable only (*"轴内输出只能做使能"*).
+
+**80 feeders, 3 conveyor rails, 1 clamp cylinder and 1 vacuum pump do not fit into 12 outputs.**
+
+⚠ This is raised as a question, not treated as an objection to the decision: for **motion**,
+moving to the `ZMC` is well-supported and unlocks both items above. But "the vendor board no
+longer matters" cannot be true of the whole machine unless something else drives the feeders,
+and nothing in this repo identifies what that would be. Until it is answered, the gantry board
+stays in the safety picture — including the standing note that **a stop commanded over one link
+does not reach the other board; only the E-stop stops both.**
+
+### What changed
+
+Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
+wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+Racking is undetected. Travel limits are unenforced at both ends.

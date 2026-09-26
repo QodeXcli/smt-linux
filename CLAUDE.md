@@ -139,6 +139,36 @@ encoder** — so no `CN2` on this machine is hand-soldered; buy `ASD-ABEN0003` (
 and ~0.08 µm at a 10 mm lead against the host's 10 µm command step, which **strengthens** §3c's
 conclusion that the imprecision is upstream of the servo.
 
+⚙ **2026-09-26, fourth decision: motion moves to the `ZMC`.** Owner — *"the vendor board no
+longer matters, because the command is going to the `ZMC`."* ⚠ Stated direction, **not fitted**:
+the `ZMC304X-1` was removed from this machine earlier the same day and has not been refitted.
+`docs/HARDWARE-FINDINGS.md` §11, logged after `docs/SAFETY-RESIDUALS.md` (2026-09-26, fourth).
+
+✓✓ **This is the second decision racking detection was waiting on.** §9.1 said a Delta `-L`'s
+encoder outputs had nowhere to land without the `ZMC`. With the `ZMC` back, `OA`/`OB`/`OZ` go
+into its `EA±`/`EB±`/`EZ±` inputs and `Y1` can be compared against `Y2`. ⚠ **A plan, not a
+protection** — nothing wired, no threshold chosen, and racking is **undetected today**. ⚠ It also
+holds only with the Delta: a `PS100` returns `OZ±` only.
+
+⚠⚠ **§9.6's open-collector wiring recipe is now the wrong one.** It assumed the vendor board as
+pulse source. The `ZMC` emits **5 V differential line driver** (its manual §2.2.8.2, and the
+seller's `5V的`), which matches Delta's line-driver input — the one whose option box prints
+*"It requires 5V power supply only. Never apply a 24V power supply."* That path needs **no
+`PULL HI` jumper and no level converter, and runs at 500 kpps instead of 200**. The corrected
+map is §11.2. ⚠ The measurement survives as a confirmation: meter `PUL+` (DB26 23) to `GND` (24)
+before wiring.
+
+⚠⚠ **But the gantry board has five jobs and this moves one.** It owns X, Y, **the feeders**, the
+conveyor and its clamp, and the vacuum pump. `migration.rs` records **80 feeder positions**;
+the `ZMC304X-1` has **12 general outputs**. 80 feeders, 3 rails, a clamp and a pump do not fit
+in 12. Until something else is identified to drive them, **the vendor board stays in the
+architecture** — including the note that a stop over one link does not reach the other board.
+
+⚠ **And three things the vendor firmware did silently become this project's problem**: homing
+and the **initial stop position** (§10.37's ok-handshake push becomes moot for motion — the
+behaviour it produced is now ours to implement), travel limits (the `ZMC`'s 24 inputs exist;
+nothing reads them yet), and `Y1`/`Y2` coordination on a `-1` that cannot interpolate.
+
 The controller decisions below stand unchanged:
 - **TWO controllers, not one** (owner-confirmed 2026-09-12). Both STM32-class boards on
   two separate subnets, each with its own UDP command port:

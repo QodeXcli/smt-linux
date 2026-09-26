@@ -2319,3 +2319,137 @@ no external device monitoring, no guard interlock, and **the E-stop needs a pers
 stops this machine automatically except software that may itself have failed. Racking is
 undetected on every topology currently described here, and `Y1`/`Y2` must carry identical gear
 ratios.
+
+
+## ⚠⚠ 11. Motion moves to the `ZMC` — and §9.6's wiring recipe is now the wrong one — 2026-09-26
+
+Owner: *"برد کارخونه رو دیگه مهم نیست چون می‌خوایم فرمان رو به `ZMC` بسپریم."* Logged in
+`SAFETY-RESIDUALS.md` (2026-09-26, fourth entry) ahead of this section.
+
+⚠ **Stated direction, not fitted hardware.** The `ZMC304X-1` was removed from this machine
+earlier the same day (§8.1) and has not been refitted. §9.2's topology table gains its third
+column back.
+
+### ⚠⚠ 11.1 Stop: the open-collector recipe in §9.6 no longer applies
+
+§9.6 gave MANUAL option `C3-1` — open-collector NPN off the drive's own 24 V — because the
+**vendor gantry board** was the pulse source and §3 establishes its outputs as common-positive
+with the controller sinking. That premise is gone.
+
+The `ZMC304X-1` emits **5 V differential line driver**, on two independent sources:
+
+- the `ZMC` manual §2.2.8.2: *"脉冲输出有四个端子：`PUL+`、`PUL−`、`DIR+`、`DIR−`"* and
+  *"控制器 5V 脉冲轴和编码器接口采用内部电源"* (`MOTION-CONTROLLER-SELECTION.md` §7)
+- the seller, asked directly whether the output was 5 V differential or 24 V open collector:
+  **`5V的`** (§8)
+
+And Delta's catalogue p. 31 prints, on both line-driver option boxes:
+***"It requires 5V power supply only. Never apply a 24V power supply."***
+
+✓✓ **These match exactly.** A `ZMC` 5 V line driver into Delta's line-driver input is the
+pairing both documents describe, and it is strictly better than the recipe it replaces:
+
+| | §9.6 open-collector (vendor board) | §11.2 line driver (`ZMC`) |
+|---|---|---|
+| max pulse rate | **200 kpps** (catalogue p. 31) | **500 kpps** (MANUAL p. 11-1) |
+| `PULL HI_S 35` jumper | required | **not used** |
+| level converter | ⚠ needed if the board is 5 V | **not needed** |
+| pins used | `/PULSE 41`, `/SIGN 37` only | all four |
+
+⚠ **The open-collector instructions handed to the technician on 2026-09-26 are superseded by
+§11.2 and must not be wired.** They are kept in §9.6 as the recipe for the vendor-board
+topology, which is still the topology the machine is in today.
+
+### ✓ 11.2 `ZMC304X-1` DB26 → Delta `ASD-A2-0421-L` `CN1`, line driver
+
+`ZMC` pins from `MOTION-CONTROLLER-SELECTION.md` §11 (DB26 table); Delta pins from §10.1
+(catalogue p. 31).
+
+| `ZMC` DB26 | signal | → | Delta `CN1` | signal |
+|---|---|---|---|---|
+| **23** | `PUL+` | → | **43** | `PULSE` |
+| **11** | `PUL−` | → | **41** | `/PULSE` |
+| **9** | `DIR+` | → | **36** | `SIGN` |
+| **22** | `DIR−` | → | **37** | `/SIGN` |
+| 10 / 20 / 24 | `GND` | → | `COM− 45` | signal ground |
+
+⚠ The `ZMC` manual's red note, printed twice: *"如果接了高速差分脉冲口或者编码器必须把控制器
+24 脚 `GND` 和 …"* — when the high-speed differential port **or the encoder** is used, the
+controller's pin-24 `GND` must be tied to the drive side. Both are used here.
+
+⚠ §2.2.8.2 also advises *"速度满足要求时优先使用低速差分脉冲口"* — prefer the **low-speed**
+differential port where the speed allows. At the migrated 100 pulses/mm it does.
+
+⚠ `ZMC` DB26 pin 7 (`+5V`) and pin 14 (`0VCC`, a +24 V **output**) are supplies, not signals.
+**Neither is used in this wiring**, and pin 14 in particular must not reach a 5 V input.
+
+**Servo enable:** `ZMC` DB26 pin 3 is `OUT12-17 / ENABLE`, which the manual recommends for
+drive enable, into Delta `DI1 SON (9)` with `VDD 17` → `COM+ 11`. ⚠ `DI6 (32)` / `DI7 (31)` /
+`DI8 (30)` remain contact-B and still float — §9.4 and §10.1 unchanged.
+
+**Encoder feedback — the reason this topology matters:**
+
+| Delta `CN1` | signal | → | `ZMC` DB26 |
+|---|---|---|---|
+| 21 / 22 | `OA` / `/OA` | → | 17 / 4 (`EA+` / `EA−`) |
+| 25 / 23 | `OB` / `/OB` | → | 18 / 5 (`EB+` / `EB−`) |
+| 50 / 24 | `OZ` / `/OZ` | → | 19 / 6 (`EZ+` / `EZ−`) |
+
+✓✓ This is what makes **racking detectable** — see `SAFETY-RESIDUALS.md` 2026-09-26 (fourth).
+⚠ It is a plan, not a protection: nothing is wired and no comparison threshold is chosen.
+
+### ⚠ 11.3 The measurement that survives the change
+
+§9.3 made the pulse-header voltage blocking. The *question* changes — the source is now the
+`ZMC`, not the vendor board — but it does not disappear:
+
+**Meter on DC, `ZMC` DB26 pin 23 (`PUL+`) to pin 24 (`GND`).** Under 5 V → wire as §11.2.
+Near 24 V → stop; the documents are wrong and a level converter is needed.
+(`MOTION-CONTROLLER-SELECTION.md` §14 already carries this step.)
+
+✓ It is now a *confirmation* rather than an unknown: two independent sources say 5 V, where the
+vendor board had none.
+
+### ⚠⚠ 11.4 Four jobs the vendor board is still doing
+
+`CLAUDE.md`'s controller table gives `192.168.1.116:1000` five jobs — **X, Y, the feeders, the
+conveyor and its clamp, and the vacuum pump.** This decision moves one of the five.
+
+| load | count | source |
+|---|---|---|
+| feeder positions | **80** | `smt-contract/src/migration.rs`, `fdsj.txt` |
+| conveyor rails | 3 | `conveyor.rs` (前段进板 / 贴片段传板 / 后段送板) |
+| clamp cylinder | 1 | `udp-protocol.md` §10.21 (`10182k` / `10182q`) |
+| vacuum pump | 1 | `10188q` / `10188k` |
+| rail-width motor | 1 | `10<±mm×400>B` |
+
+Against the `ZMC304X-1`: **4 pulse axes, `IN0`–`IN23` (24 inputs), `OUT0`–`OUT11` (12
+outputs)**, with per-axis outputs the manual restricts to enable (*"轴内输出只能做使能"*).
+
+**80 feeders do not fit in 12 outputs**, and the conveyor, clamp and pump come after them.
+
+⚠ Raised as an open question, not as an objection. For **motion** this decision is
+well-supported and unlocks two residuals. But *"the vendor board no longer matters"* cannot
+hold for the whole machine unless something else drives the feeders, and nothing in this repo
+identifies what. **Until answered, the gantry board stays in the architecture** — with its
+standing note that a stop over one link does not reach the other board.
+
+### ⚠ 11.5 What becomes this project's problem
+
+If the `ZMC` commands X/Y, three things the vendor firmware did silently become ours:
+
+- **Homing.** Including the **initial stop position** and the homing speeds, which
+  `udp-protocol.md` §10.37 identified in the vendor's ok-handshake parameter push — the leading
+  explanation for the owner's original *"the gantry used to stop at the beginning and now does
+  not."* ⚠ That explanation becomes **moot for motion**: the push targeted the vendor board.
+  The behaviour it produced is now ours to implement.
+- **Travel limits.** The switches must reach the `ZMC`'s inputs, and something must act on
+  them. See `SAFETY-RESIDUALS.md` — the inputs exist; nothing reads them yet.
+- **`Y1`/`Y2` coordination.** §12 records `Y` as two independent axes on a `-1` that cannot
+  interpolate, with a 1:1 electronic cam as the fallback. ⚠⚠ Identical gear ratios remain
+  mandatory regardless — `P1-44`/`P1-45` byte-identical on both Delta drives.
+
+⚠ **Standing residuals, because this is a safety-relevant path:** single-channel safety wiring,
+no external device monitoring, no guard interlock, and **the E-stop needs a person** — nothing
+stops this machine automatically except software that may itself have failed. Racking is
+undetected today and travel limits are unenforced at both ends of the chain.

@@ -2792,3 +2792,157 @@ this machine has, it is single-channel, and **it needs a person**.
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals;
 it changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+---
+
+## ⚖ 15. The `NPN` and `ATYPE` answers, checked against the manuals — 2026-09-27
+
+The owner relayed two answers to §12.4's and §14.3's open questions. Both are checked here
+against the documents this repo holds rather than accepted. **One is confirmed, one is half
+right in the dangerous half, and one debugging instruction is built on a symptom that does not
+exist.**
+
+### ✓ 15.1 CONFIRMED — the `ZMC`'s general outputs are `NPN` (sinking)
+
+Claim: *the `ZMC304X`'s outputs are `NPN` (leakage type); when ON the pin is pulled to 0 V.*
+
+**Confirmed**, from the `ZMC304X/306X` hardware manual §2.2.5, the **输出电路** diagram: a MOS
+transistor whose source sits on **`EGND`** and whose drain is the `OUT` line, driven through an
+opto-coupler, with a freewheel diode up to **`E24V`**. The output **sinks the pin to `EGND`**.
+That is `NPN` / sinking / 漏型 — a low-side switch, load wired from +24 V down to the `OUT` pin.
+
+✓ **This closes §12.4's open question** and the third item of §12.3.
+
+⚠ One qualification on provenance: the word `NPN` **appears nowhere in the manual's text** — the
+finding is read off the circuit diagram, not off a sentence. Cited that way deliberately.
+
+⚠ The per-axis output (`DB26` pin 3, `OUT12-17/ENABLE`) carries the manual's own warning that it
+is **不带电流放大** — no current amplification — so its drive current is lower than `OUT0-11`'s.
+Check it against the `PS100` `DI` input current before relying on it for `SON`.
+
+### ⚠⚠ 15.2 WRONG in the dangerous half — the **pulse** outputs are not `NPN`
+
+The same claim extended `NPN` to *"the digital **and pulse** outputs"*. **The pulse outputs are
+not in that domain at all.** Manual §2.2.1, red note:
+
+> **`5V 轴和编码器接口采用内部电源，IO 采用外部电源`**
+
+`PUL±`/`DIR±` are a **5 V differential line driver** on the controller's *internal* supply —
+which is what the owner's meter read on 2026-09-26 — while `OUT0-11` sit in the *external* 24 V
+`IO` domain whose circuit §15.1 describes. They are two separate electrical domains and only
+one of them has a sink/source question.
+
+⚠⚠ **Why this matters more than a terminology quibble.** Read as `NPN`, `PUL±` invites an
+open-collector treatment with a pull-up to 24 V. A `PS100`'s `PULS±`/`SIGN±` inputs are
+**destroyed above 5 V** (`MOTION-CONTROLLER-SELECTION.md` §4.4.3). The correction to pass on:
+**脉冲口是 5V 差分，不是 NPN，绝对不能接 24V。**
+
+### ⚠⚠ 15.3 The `COM`/`E0V` recipe — pin numbers right, and it walks into a damage warning
+
+Claim: for an `NPN` controller, tie `COM` (pin 16) to +24 V and `E0V` (pin 43) to system 0 V.
+
+✓ **The pin numbers are correct** (`PS100` manual p. 27): `COM` 16, `E0V` 43, `E24V` 44. ✓ And
+so is the premise — p. 27 states `COM 端为共阳或共阴接口，输入电平为 12V-24V`, so the drive
+genuinely accepts either polarity.
+
+⚠⚠ **But p. 36 carries an explicit damage warning the recipe omits:**
+
+> **`切勿将上位装置的 GND 端子与伺服驱动器 E0V 端子相连接，否则将损坏机器。`**
+> *Never connect the host device's `GND` terminal to the servo drive's `E0V` terminal, or the
+> machine will be damaged.*
+
+p. 42 shows what that `COM`/`E0V` pairing is actually for: an **external** 24 V supply —
+external `+24V` → pin 16, external `0V` → pin 43. `E0V` is that supply's return, not a signal
+ground to be bonded to the controller. Read "system 0 V" as the `ZMC`'s `EGND` and the
+instruction lands on the warning.
+
+✓ **The route that avoids it:** take 24 V from the `ZMC`'s own **`DB26` pin 14 `OVCC`**, which
+the manual labels `+24V 输出（建议仅供伺服 IO）` — recommended for exactly this. Isolation is
+kept and no grounds are bonded. The drive's own isolated `E24V 44` / `E0V 43` pair (20–28 V,
+**100 mA max**) is the alternative.
+
+⚠ **Pin correction to §12.4, which was written for the Delta.** On a `PS100`, `DI1 SON` is
+**pin 20** with `COM` **pin 16** (p. 27, `DI1 20 伺服使能`). Pin 9 is the **Delta** `CN1`'s `DI1`.
+With `PS100` fitted, §12.4's wire list is the wrong list — it is the Delta's.
+
+⚠ The parameters are `PA14` and `PA80`, not `FA-14`/`FA-80`. Trivial in itself; it indicates the
+source was not reading this manual.
+
+### ⚠⚠ 15.4 A debugging instruction aimed at a symptom nobody reported
+
+The relayed answer ends *"look elsewhere for the one-directional-rotation problem"*. **No such
+symptom exists on the `ZMC`.**
+
+That sentence originates in **§14.1 of this document, as a warning**: *"with only `PUL±`
+connected the axis runs one direction only — which presents as a fault and is not one."* It is
+advice about what to avoid when wiring, and it has come back as an observed fault.
+
+The real historical symptom — §3f, 2026-09-19, *one runs, one does not move, one turns the wrong
+way* — was on the **old servos through the vendor board**, and it was **closed on 2026-09-20**:
+one `PS100` was dead, with `Er-4` persisting while `CN1` was physically disconnected. Different
+drives, different controller, already answered.
+
+⚠ Recorded because a fabricated premise costs bench time and, on a machine with no
+controller-side travel limits, aims that time at the wrong subsystem.
+
+### ✓ 15.5 Answered from the manual: `DIR` is per-axis, not shared
+
+The relayed answer suggests asking the seller whether `DIR` is independent per axis. No need —
+each axis has its **own `DB26` connector** carrying its own `PUL±`/`DIR±` (§2.2.8), and §2.2.4 /
+§2.2.5 both note `每轴信号里面另有 1 个通用输入口 / 输出口`. Nothing is shared between axes.
+
+### ⚖ 15.6 `ATYPE = 7` — not verifiable here, but corroborated by two independent facts
+
+Claim: `7` = `脉冲方向方式步进或伺服+EZ信号输入` — pulse+direction, with `EZ` (Z-phase) input.
+
+⚠ **This is not confirmed.** The `ATYPE` code table is in the **ZBasic software manual**, which
+this repo still does not hold, and no value is asserted here on recollection — §14.3's caution
+stands unchanged.
+
+⚖ But the claimed meaning is **consistent with two things this repo does hold**, which is worth
+recording as corroboration rather than proof:
+
+| the claim says | this repo independently has |
+|---|---|
+| 脉冲方向方式 (pulse + direction) | the axis connector carries **only** `PUL±`/`DIR±` (§14.1) |
+| `+EZ` 信号输入 | the same connector carries `EZ+ 19` / `EZ− 6` (§2.2.8 pin table) |
+
+**One photograph of that row settles it.**
+
+### ✓✓ 15.7 If `7` is right, there is a real gain in it: an index pulse for homing
+
+A `PS100` has the matching signal — `OZ+ 30` / `OZ− 15`, Z-phase differential output, 3.5–4 V
+(p. 27) — which lands in the `ZMC`'s `EZ+ 19` / `EZ− 6`. That gives an **index pulse for precise
+homing**, and homing is one of the three jobs §11.5 records as having become this project's
+problem when motion left the vendor board.
+
+⚠ This does **not** revive racking detection. §9.1 and the 2026-09-20 finding stand: one pulse
+per revolution is ≈10 mm of travel at a 10 mm lead, against a bound near 0.5 mm. An index pulse
+homes an axis; it cannot compare `Y1` against `Y2`.
+
+⚠⚠ **And the ground here is a different ground.** The `ZMC` manual requires that when the
+high-speed differential port **or the encoder** is used, `DB26` pin 24 `GND` be tied to the
+drive side. On a `PS100` that is **pin 23 (`内部 0V`)** — the internal 5 V supply's return —
+**not `E0V` pin 43**, which §15.3's warning forbids bonding to the host. Two different grounds,
+and the difference is the difference between working and damaged.
+
+### Still open after this section
+
+1. ⚠⚠ Was the vendor board's pulse wiring removed before the `ZMC` went on (§12.1)? Unchanged
+   and still the most urgent — two line drivers on one differential pair is a fault that would
+   already be in place.
+2. ⚠ Which drives are on the other end. §15.3 makes this sharper, not softer: the `SON` pin,
+   the `COM` scheme and the scale parameter all differ between `PS100` and Delta.
+3. ⚠⚠ `PA11` (or `P1-44`/`P1-45`) against a ruler.
+4. The `ATYPE` table row, to convert §15.6 from corroborated to confirmed.
+
+⚠ **Standing residuals, because this section is entirely about a motion path:** `ATYPE` and the
+scale parameter must be **byte-identical on `Y1` and `Y2`** — nothing detects racking. Both `Y`
+couplings stay open until the per-side direction check is done; `NoControllerSideTravelLimit`
+means nothing in software stops a wrong-direction move, and `PA20`'s factory `1` disables the
+drive's own limits as well. A hand on the E-stop for the first home with couplings closed: it is
+the only stopping mechanism this machine has, it is single-channel, and **it needs a person**.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals
+and changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.

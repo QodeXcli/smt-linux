@@ -2703,3 +2703,92 @@ no external device monitoring, no guard interlock, and **the E-stop needs a pers
 `-L` nor `-M` adds a safety function — `STO` is on `-E` and `-LN` only (§6.2's model matrix),
 and `-E` has no pulse input. **No drive this machine can use adds a safety function**, which
 has now been true of three separate drive families.
+
+---
+
+## ✓✓ 14. Single pulse or double pulse from the `ZMC`? — 2026-09-27 (owner)
+
+Owner, asked plainly: *"از طریق کنترلر `ZMC` تو درخواست تک پالس میفرستی یا دو پالس؟"* — does the
+command go out as **single pulse** (pulse + direction, 脉冲+方向) or **double pulse**
+(`CW`+`CCW`, 双脉冲)?
+
+**Answer: single pulse.** Checked from three independent places in this repo's own evidence, all
+agreeing, and one of the three makes the other option physically impossible.
+
+### 14.1 The `ZMC` hardware has no second pulse pair
+
+`ZMC304X/306X` hardware manual §2.2.8, the `DB26` axis-port pin table (transcribed in
+`MOTION-CONTROLLER-SELECTION.md` under *"The `DB26` axis pinout, from the factory manual"*, and
+quoted in §11.2 above) gives **exactly two signal pairs per axis**:
+
+| pin | signal | manual's own wording |
+|---|---|---|
+| **23** | `PUL+` | 伺服或步进**脉冲**输出 |
+| **11** | `PUL−` | 伺服或步进**脉冲**输出 |
+| **9** | `DIR+` | 伺服或步进**方向**输出 |
+| **22** | `DIR−` | 伺服或步进**方向**输出 |
+
+One pulse pair, one direction pair. **There is no second pulse output**, and a double-pulse
+scheme requires one — `CW`+`CCW` means two pulse trains, not a pulse train plus a level. The
+manual names these 脉冲输出 and 方向输出, not `CW`/`CCW`. So on this controller the question is
+settled by the connector, not by a setting.
+
+✓ This also confirms §11.2's wire map was already drawn for single pulse: `PUL+ → PULSE 43`,
+`DIR+ → SIGN 36` on a Delta `CN1`, and `PUL+ → PULS+ 5`, `DIR+ → SIGN+ 6` on a `PS100`.
+
+⚠ **`DIR±` must actually be wired.** With only `PUL±` connected the axis runs in one direction
+only — which presents as a fault and is not one. §12.4's build sheet carries both pairs; this is
+the reason they are both there.
+
+### 14.2 Both drive families already default to single pulse
+
+Neither drive needs a parameter change for this, which is worth stating because so little else
+on this machine has been free:
+
+| drive | parameter | factory default | means |
+|---|---|---|---|
+| `PS100` (fitted, §8.3) | `PA14` `位置指令脉冲输入方式`, range 0–3 | **`0`** | **脉冲+方向** ✓ |
+| Delta `-L` / `-M` (on exchange, §9) | `P1-00` (MANUAL p. 8-37) | **`0x0002`** | **pulse + direction** ✓ |
+
+On a `PS100`, `PA14 = 1` would be `CCW/CW` (double pulse) and `2` would be `A/B` quadrature;
+on a Delta, `P1-00 = 1` is `CW` + `CCW` and `0` is `AB` phase. **Neither is wanted, and neither
+is the default.** The `ZMC`'s output format and both drives' input defaults coincide.
+
+⚠ On the Delta this still depends on `P1-01` being the `PT` position mode — §13 records that an
+`-M` may ship in CANopen mode at `0x000B`. `P1-00` is meaningless until `P1-01` is `0x0000`.
+
+### ⚠⚠ 14.3 What is *not* confirmed: `ATYPE` on the `ZMC` side
+
+The terminals force single pulse; the **firmware still selects the format**, and this project
+has read `ATYPE = 7` off this unit without the table that decodes it.
+`MOTION-CONTROLLER-SELECTION.md`'s *"The console exists, and the controller answered"*
+(2026-09-21) already stands on this and is not softened here:
+
+> ⚠ `ATYPE = 7` is reported here as read, **not as understood** … an `ATYPE` that selects the
+> wrong pulse format (quadrature rather than pulse+direction, say) moves a motor in a way
+> nobody predicted.
+
+The `ATYPE` code table lives in the **ZBasic software manual**, which this repo does not hold.
+⚠ **No value is guessed here.** The `-F` episode is what that caution is for: four documents
+were needed to establish one letter's meaning, and inventing it would have cost three drives.
+
+**Ask the seller for the `ATYPE` table** — or, more narrowly, what `7` selects. It is one line
+of an answer and it gates the first commanded move.
+
+### ⚠⚠ 14.4 The safety consequence, restated because this is a motion path
+
+⚠⚠ **`ATYPE` must be identical on `Y1` and `Y2`.** Two sides of one gantry given two pulse
+formats is the same failure as two different gear ratios: the sides disagree, the gantry racks,
+and **nothing on this machine detects racking** (§3, and §9.1/§11 for why the encoder route is a
+plan rather than a protection). This joins `PA11` / `P1-44`-`P1-45` on the list of values that
+must be byte-identical across the two `Y` drives.
+
+⚠ And unchanged before any first motion command: **both `Y` couplings stay open** until the
+per-side direction check is done — `NoControllerSideTravelLimit` means nothing in software stops
+a wrong-direction move, and `PA20`'s factory `1` disables the drive's own limits too — and **a
+hand on the E-stop** for the first home with couplings closed. It is the only stopping mechanism
+this machine has, it is single-channel, and **it needs a person**.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals;
+it changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.

@@ -29,12 +29,39 @@ table.
 The headers are not vendored into this repository. They are kept at
 `/mnt/project-files/hikvision-sdk/`.
 
-### Fourteen declarations, not 308
+### ⚠⚠ The two cameras are not the same kind — one GigE, one USB
+
+Owner, 2026-10-05. That is the real case on this machine, not an edge case, and it has two
+consequences the binding handles:
+
+- `enumerate()` asks for `MV_GIGE_DEVICE | MV_USB_DEVICE` together, so both appear in one
+  list, and `smt mvs-probe` labels each row with its transport. ✓ A person reading the probe
+  can tell them apart at a glance, which makes step 2 below easier than it would be with two
+  identical cameras.
+- ⚠ **Only the GigE camera has a stream packet size, and leaving it at the default is how a
+  pane goes black.** `MV_CC_GetOptimalPacketSize` is unsupported on USB3 and CameraLink
+  (`MvCameraControl.h` 2173–2186), so the binding calls it for GigE only, between
+  `MV_CC_OpenDevice` and `MV_CC_StartGrabbing`, and applies the answer to
+  `GevSCPSPacketSize`. The chain it breaks: a default packet size on a busy or
+  jumbo-capable link drops packets → a dropped packet makes a torn frame → this crate
+  **discards** a torn frame rather than showing it → the operator sees a pane that is simply
+  black with no stated cause. Tuning it is non-fatal: a camera streaming at its own default
+  is worth having, so a failure is recorded as a caveat (`MvsSource::caveat`) and reported,
+  not raised.
+- ⚠ Transport is a typed `Transport`, not a string, because two code paths now branch on it
+  and a mistyped string comparison would fail *silently* — by not tuning the GigE camera.
+
+⚠⚠ **And the mixture does not make the panes auto-bindable.** Being able to tell the cameras
+apart is not knowing which way either one points. The serial rule below is unchanged, and a
+test asserts that a GigE/USB pair with no configuration still refuses to bind either pane.
+
+### Fifteen declarations, not 308
 
 `MV_CC_GetSDKVersion`, `MV_CC_EnumDevices`, `MV_CC_CreateHandle`, `MV_CC_OpenDevice`,
 `MV_CC_CloseDevice`, `MV_CC_DestroyHandle`, `MV_CC_StartGrabbing`, `MV_CC_StopGrabbing`,
-`MV_CC_GetImageBuffer`, `MV_CC_FreeImageBuffer`, `MV_CC_SaveImageEx3`,
-`MV_CC_SetEnumValueByString`, `MV_CC_SetCommandValue`, `MV_CC_SetIntValueEx`.
+`MV_CC_GetImageBuffer`, `MV_CC_FreeImageBuffer`, `MV_CC_SaveImageEx2`,
+`MV_CC_SetEnumValueByString`, `MV_CC_SetCommandValue`, `MV_CC_SetIntValueEx`,
+`MV_CC_GetOptimalPacketSize`.
 
 Each one not declared is another width to get wrong for no gain, and cannot be reached from
 this workspace at all.
@@ -73,6 +100,11 @@ current library. ⚠ Its one cost: `unsigned short` dimensions, and the header c
 frame rather than narrowing it — a wrapped width encodes cleanly and shows the wrong thing.
 `MvSaveImageParamEx3` is kept in `types.rs`, unused and size-checked, so moving to `Ex3` on
 a newer runtime is one declaration and one struct.
+
+⚠ For the **GigE** camera, the host NIC must be on a subnet that reaches it, or it will not
+enumerate at all. This PC already carries several addresses for the controllers
+(`192.168.0.100` for the ZMC, `192.168.1.106` and `192.168.2.106` for the vendor boards); the
+camera's subnet is one more, and Claude does not change Windows network settings.
 
 ### 2. Read the serial numbers
 

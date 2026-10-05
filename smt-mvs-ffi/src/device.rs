@@ -6,6 +6,46 @@
 
 use crate::error::MvsError;
 
+/// How a camera is attached.
+///
+/// ⚠⚠ Typed rather than a string, because two code paths now branch on it and a typo in a
+/// string comparison would fail *silently*: `MV_CC_GetOptimalPacketSize` is documented as
+/// unsupported on USB3 and CameraLink (`MvCameraControl.h` 2173–2186), so calling it on the
+/// wrong transport is an error swallowed at best, and **not** calling it on the GigE camera
+/// leaves that camera on a default packet size — which shows up as lost packets, which this
+/// crate correctly discards, which shows up as a camera pane that is simply black.
+///
+/// ⚠ The owner pointed out on 2026-10-05 that this machine's two cameras are **not the same
+/// kind**: one GigE, one USB. So the mixed case is the real case here, not an edge case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// GigE Vision, over Ethernet. ⚠ Needs the host NIC on a reachable subnet, and benefits
+    /// from a tuned stream packet size.
+    Gige,
+    /// USB3 Vision.
+    Usb3,
+    /// A transport-layer type this project did not transcribe, carried as its number.
+    Other(u32),
+}
+
+impl Transport {
+    /// What to print.
+    #[must_use]
+    pub fn label(self) -> String {
+        match self {
+            Transport::Gige => "GigE".to_owned(),
+            Transport::Usb3 => "USB3".to_owned(),
+            Transport::Other(n) => format!("transport layer 0x{n:08X}"),
+        }
+    }
+
+    /// Whether `MV_CC_GetOptimalPacketSize` applies. GigE only, per the header.
+    #[must_use]
+    pub fn tunes_stream_packet_size(self) -> bool {
+        matches!(self, Transport::Gige)
+    }
+}
+
 /// One enumerated camera, copied out of the SDK's own storage.
 ///
 /// ⚠ Copied rather than borrowed on purpose: `CameraParams.h` says the device list's
@@ -18,8 +58,8 @@ pub struct MvsDevice {
     /// ⚠ Not stable across reboots. It is kept because `MV_CC_CreateHandle` needs the
     /// list slot, and it must never be what binds a pane to a camera.
     pub index: usize,
-    /// `GigE`, `USB3`, or the transport-layer number when neither.
-    pub transport: String,
+    /// How it is attached.
+    pub transport: Transport,
     /// Model name as the camera reports it.
     pub model: String,
     /// Serial number. The only stable identity a pane may use.
@@ -35,7 +75,7 @@ impl MvsDevice {
     /// camera body.
     #[must_use]
     pub fn describe(&self) -> String {
-        let mut s = format!("[{}] {} {}", self.index, self.transport, self.model);
+        let mut s = format!("[{}] {} {}", self.index, self.transport.label(), self.model);
         if !self.serial.is_empty() {
             s.push_str(&format!(" serial {}", self.serial));
         }
@@ -198,7 +238,7 @@ mod tests {
     fn device(index: usize, serial: &str) -> MvsDevice {
         MvsDevice {
             index,
-            transport: "GigE".into(),
+            transport: Transport::Gige,
             model: "MV-CS016-10GC".into(),
             serial: serial.into(),
             user_defined_name: String::new(),
@@ -294,6 +334,39 @@ mod tests {
             assert!(pane.config_key().starts_with("cameras."));
         }
         assert_ne!(Pane::TopMark.id(), Pane::BottomComponent.id());
+    }
+
+    #[test]
+    fn only_a_gige_camera_has_a_stream_packet_size_to_tune() {
+        // The header: MV_CC_GetOptimalPacketSize is unsupported on USB3 and CameraLink.
+        assert!(Transport::Gige.tunes_stream_packet_size());
+        assert!(!Transport::Usb3.tunes_stream_packet_size());
+        assert!(!Transport::Other(0x40).tunes_stream_packet_size());
+    }
+
+    #[test]
+    fn an_unrecognised_transport_prints_its_number_rather_than_a_guess() {
+        assert_eq!(Transport::Other(0x40).label(), "transport layer 0x00000040");
+        assert_eq!(Transport::Gige.label(), "GigE");
+    }
+
+    #[test]
+    fn two_cameras_of_different_kinds_are_both_enumerable_and_still_not_auto_bound() {
+        // ⚠ The owner's machine: one GigE, one USB. Different kinds make them easy for a
+        // person to tell apart in the probe, and still say nothing about which way either
+        // points — so the refusal to guess is unchanged by the mixture.
+        let devices = Ok(vec![
+            MvsDevice { transport: Transport::Gige, ..device(0, "DA1") },
+            MvsDevice { transport: Transport::Usb3, ..device(1, "DA2") },
+        ]);
+        for pane in [Pane::TopMark, Pane::BottomComponent] {
+            match plan_pane(pane, &CameraBinding::default(), &devices) {
+                PanePlan::Explain { reason } => {
+                    assert!(reason.contains("GigE") && reason.contains("USB3"), "{reason}");
+                }
+                PanePlan::Open { .. } => panic!("{pane:?} auto-bound on transport"),
+            }
+        }
     }
 
     #[test]

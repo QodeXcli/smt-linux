@@ -643,7 +643,21 @@ discount the `⚠`.
     *identity*.
   - ⚠ A frame with `nLostPacket != 0` is **discarded**, never shown — a torn frame read as
     whole puts a fiducial in the wrong place — and `MV_OK` with a null buffer or zero length is
-    a failed grab, not an empty picture.
+    a failed grab, not an empty picture. ⚠ A frame larger than the encoder can express is
+    refused rather than narrowed into a `u16`.
+  - ⚠⚠ **The two cameras are not the same kind: one GigE, one USB** (owner, 2026-10-05).
+    `enumerate` asks for both transports together and the probe labels each row, so a person
+    can tell them apart — but that is not knowing which way either points, so the serial rule
+    above is unchanged and a test asserts a GigE/USB pair with no configuration still binds
+    nothing. ⚠ Only the GigE camera has a stream packet size, and leaving it at the default is
+    how a pane goes black: a default size on a busy link drops packets, a dropped packet makes
+    a torn frame, and a torn frame is discarded. So `MV_CC_GetOptimalPacketSize` (GigE only —
+    the header says it is unsupported on USB3) runs between open and start-grabbing and its
+    answer goes to `GevSCPSPacketSize`. Non-fatal: a camera at its own default is worth
+    having, so a failure is a reported caveat, not a refused open. ⚠ `Transport` is typed
+    rather than a string because a mistyped comparison would fail *silently*, by not tuning
+    the GigE camera. ⚠ The GigE camera also needs the host NIC on a subnet that reaches it,
+    or it does not enumerate at all.
   - ⚠⚠ **A colour camera reports the MONO pixel class.** Every 8-bit Bayer format is built from
     `MV_GVSP_PIX_MONO` (`PixelType.h` 55–58), because one Bayer pixel is one sample. Code that
     branched on the class to decide "is this colour" would get it backwards; nothing here

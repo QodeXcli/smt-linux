@@ -31,7 +31,7 @@ use core::ffi::c_char;
 use core::ptr;
 use std::ffi::CString;
 
-use crate::device::MvsDevice;
+use crate::device::{MvsDevice, Transport};
 use crate::error::{MvsError, MV_OK};
 use crate::pixel::PixelFormat;
 use crate::raw;
@@ -94,7 +94,7 @@ pub fn enumerate() -> Result<Vec<MvsDevice>, MvsError> {
                 let ip = g.n_current_ip;
                 MvsDevice {
                     index,
-                    transport: "GigE".into(),
+                    transport: Transport::Gige,
                     model: fixed_string(&g.ch_model_name),
                     serial: fixed_string(&g.ch_serial_number),
                     user_defined_name: fixed_string(&g.ch_user_defined_name),
@@ -112,7 +112,7 @@ pub fn enumerate() -> Result<Vec<MvsDevice>, MvsError> {
                 let u = unsafe { info.special_info.st_usb3v_info };
                 MvsDevice {
                     index,
-                    transport: "USB3".into(),
+                    transport: Transport::Usb3,
                     model: fixed_string(&u.ch_model_name),
                     serial: fixed_string(&u.ch_serial_number),
                     user_defined_name: fixed_string(&u.ch_user_defined_name),
@@ -124,7 +124,7 @@ pub fn enumerate() -> Result<Vec<MvsDevice>, MvsError> {
                 // reported as unknown rather than read out of an arm that may not be the
                 // live one — a wrong model string would be worse than none.
                 index,
-                transport: format!("transport layer 0x{other:08X}"),
+                transport: Transport::Other(other),
                 model: String::new(),
                 serial: String::new(),
                 user_defined_name: String::new(),
@@ -148,6 +148,10 @@ pub struct MvsCamera {
     grabbing: bool,
     /// Reused across frames so a live view does not allocate megabytes per frame.
     encode_buffer: Vec<u8>,
+    /// The stream packet size this crate applied, when it applied one. GigE only.
+    packet_size: Option<i64>,
+    /// Why it did not, when it did not — reported rather than dropped.
+    packet_size_note: Option<String>,
 }
 
 // SAFETY: the handle is an SDK-owned opaque pointer, not shared Rust state, and
@@ -227,7 +231,14 @@ impl MvsCamera {
             return Err(MvsError::from_code("MV_CC_CreateHandle", rc));
         }
 
-        let mut cam = MvsCamera { handle, device, grabbing: false, encode_buffer: Vec::new() };
+        let mut cam = MvsCamera {
+            handle,
+            device,
+            grabbing: false,
+            encode_buffer: Vec::new(),
+            packet_size: None,
+            packet_size_note: None,
+        };
 
         // From here on every failure must still destroy the handle, which `Drop` does —
         // so each `?` below is safe to take.
@@ -242,6 +253,15 @@ impl MvsCamera {
         // it, and the console's own gate still governs anything that does.
         cam.set_enum("TriggerMode", "Off")?;
 
+        // ⚠ This machine's two cameras are not the same kind — one GigE, one USB (owner,
+        // 2026-10-05). A GigE camera left on a default stream packet size drops packets on
+        // a busy or jumbo-capable link, `grab_jpeg` correctly discards a torn frame, and
+        // the operator sees a pane that is simply black with no stated cause. So the
+        // packet size is tuned here, between OpenDevice and StartGrabbing, which is the
+        // window the header requires. Non-fatal by design: a camera that streams at the
+        // default is worth having, so the failure is recorded and reported, not raised.
+        cam.tune_stream_packet_size();
+
         cam.check("MV_CC_StartGrabbing", {
             // SAFETY: the device is open and no stream is running.
             unsafe { raw::MV_CC_StartGrabbing(cam.handle) }
@@ -254,6 +274,60 @@ impl MvsCamera {
     #[must_use]
     pub fn device(&self) -> &MvsDevice {
         &self.device
+    }
+
+    /// The stream packet size this crate applied, if any. GigE only.
+    #[must_use]
+    pub fn packet_size(&self) -> Option<i64> {
+        self.packet_size
+    }
+
+    /// Why no packet size was applied, when there is a reason worth reporting.
+    ///
+    /// `None` on a camera where the question does not arise (USB3), and `None` on a GigE
+    /// camera that was tuned successfully.
+    #[must_use]
+    pub fn packet_size_note(&self) -> Option<&str> {
+        self.packet_size_note.as_deref()
+    }
+
+    /// Ask the SDK for this link's best stream packet size and apply it.
+    ///
+    /// ⚠ GigE only — the header states `MV_CC_GetOptimalPacketSize` is unsupported on USB3
+    /// Vision and CameraLink. ⚠ Must run after `MV_CC_OpenDevice` and before
+    /// `MV_CC_StartGrabbing`.
+    ///
+    /// Deliberately returns nothing and cannot fail the open: a camera streaming at its
+    /// default packet size is worth having, and the alternative — refusing to open a
+    /// working camera because an optimisation did not apply — would cost the operator a
+    /// picture to gain nothing.
+    fn tune_stream_packet_size(&mut self) {
+        if !self.device.transport.tunes_stream_packet_size() {
+            return;
+        }
+        // SAFETY: the device is open and not yet streaming, which is the window the header
+        // requires. No pointer is passed.
+        let rc = unsafe { raw::MV_CC_GetOptimalPacketSize(self.handle) };
+        // ⚠ A positive return is the packet size, not a status — see `raw`. An error has
+        // the top bit set and so is negative here.
+        if rc <= 0 {
+            self.packet_size_note = Some(format!(
+                "could not read the optimal GigE packet size ({}); the camera keeps its own \
+                 default, which can lose packets on a busy link",
+                crate::error::describe_code(rc)
+            ));
+            return;
+        }
+        let size = i64::from(rc);
+        match self.set_int("GevSCPSPacketSize", size) {
+            Ok(()) => self.packet_size = Some(size),
+            Err(e) => {
+                self.packet_size_note = Some(format!(
+                    "the optimal GigE packet size is {size} but it could not be applied \
+                     ({e}); the camera keeps its own default"
+                ));
+            }
+        }
     }
 
     /// Turn a non-`MV_OK` return into a named error.

@@ -1628,6 +1628,36 @@ hand-copy DLLs.** Corrected rather than left standing for the reason this docume
 the E-stop notes on 2026-09-07 — an operator who follows a false instruction and gets an
 unexplained failure learns to discount the instructions.
 
+### ⚠⚠ Also 2026-10-05: the two cameras are not the same kind, and one of them can go black
+
+The owner: *"one of the cameras is network and one is USB, they are not the same at all."*
+
+`enumerate` already asked for `MV_GIGE_DEVICE | MV_USB_DEVICE` together, so both were found.
+What the mixture changes is a failure chain that only applies to the GigE one:
+
+> a default stream packet size on a busy or jumbo-capable link **drops packets** → a dropped
+> packet makes a **torn frame** → this crate **discards** a torn frame rather than showing it
+> (correctly: a torn frame read as whole puts a fiducial in the wrong place) → the operator
+> sees a pane that is **simply black, with no stated cause**.
+
+So `MV_CC_GetOptimalPacketSize` is now bound and runs between `MV_CC_OpenDevice` and
+`MV_CC_StartGrabbing`, with its answer applied to `GevSCPSPacketSize`. ⚠ GigE only — the
+header states it is unsupported on USB3 Vision and CameraLink — and **non-fatal**: a camera
+streaming at its own default is worth having, so a failure is recorded as a reported caveat
+rather than refusing to open a working camera.
+
+⚠ `Transport` is a typed enum rather than a string, because two paths now branch on it and a
+mistyped string comparison would fail *silently*, by simply not tuning the GigE camera.
+
+⚠⚠ **The mixture does not make the panes auto-bindable.** Being able to tell two cameras
+apart is not knowing which way either one points, so the serial rule from the previous entry
+is unchanged, and a test asserts that a GigE/USB pair with nothing configured still binds
+neither pane. The direction of a camera on this machine remains something only a person
+standing at it can state.
+
+⚠ The GigE camera also needs the host NIC on a subnet that reaches it, or it does not
+enumerate at all. Claude does not change this machine's Windows network settings.
+
 ### What changed in the register
 
 Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no external

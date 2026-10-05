@@ -277,6 +277,9 @@ impl RunReport {
                     if !c.user_defined_name.is_empty() {
                         l.push_str(&format!(" (\"{}\")", c.user_defined_name));
                     }
+                    if c.tunes_packet_size {
+                        l.push_str(" [GigE: packet size tuned at open]");
+                    }
                     match &c.bound_to {
                         Some(pane) => l.push_str(&format!(" -> {pane}")),
                         // ⚠ Named, not inferred. Enumeration order is not an identity.

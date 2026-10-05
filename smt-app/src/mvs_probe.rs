@@ -36,6 +36,12 @@ pub struct ProbedCamera {
     pub index: usize,
     /// `GigE`, `USB3`, or the transport-layer number.
     pub transport: String,
+    /// Whether this camera's link has a stream packet size worth tuning (GigE only).
+    ///
+    /// ⚠ Reported because an untuned GigE link is the most likely reason a pane that
+    /// opened fine later goes intermittently black: a dropped packet makes a torn frame,
+    /// and `smt-mvs-ffi` discards a torn frame rather than showing it.
+    pub tunes_packet_size: bool,
     /// Model name as the camera reports it.
     pub model: String,
     /// Serial number: what goes in `smt.toml`.
@@ -96,11 +102,12 @@ pub fn probe(binding: &CameraBinding) -> MvsProbeSummary {
         .iter()
         .map(|d: &MvsDevice| ProbedCamera {
             index: d.index,
-            transport: d.transport.clone(),
+            transport: d.transport.label(),
             model: d.model.clone(),
             serial: d.serial.clone(),
             user_defined_name: d.user_defined_name.clone(),
             ip: d.ip.clone(),
+            tunes_packet_size: d.transport.tunes_stream_packet_size(),
             bound_to: [Pane::TopMark, Pane::BottomComponent]
                 .into_iter()
                 .find(|p| p.serial_in(binding).is_some_and(|s| *s == d.serial))

@@ -48,6 +48,8 @@ pub struct MvsSource {
     pane: Pane,
     camera: Mutex<MvsCamera>,
     state: Mutex<PaneState>,
+    /// Set when this is a GigE camera whose stream packet size could not be tuned.
+    packet_note: Option<String>,
 }
 
 impl MvsSource {
@@ -63,10 +65,15 @@ impl MvsSource {
     pub fn open(pane: Pane, serial: &str) -> Result<Self, MvsError> {
         let mut camera = MvsCamera::open_by_serial(serial)?;
         let (_first, width, height) = camera.grab_jpeg(GRAB_TIMEOUT_MS)?;
+        // ⚠ A GigE camera that could not be tuned still streams, so this is not a failure
+        // — but it is the most likely cause of a pane that later goes intermittently
+        // black, so it is kept where `status_note` can report it rather than discarded.
+        let packet_note = camera.packet_size_note().map(str::to_owned);
         Ok(MvsSource {
             pane,
             camera: Mutex::new(camera),
             state: Mutex::new(PaneState { width, height, fault: None }),
+            packet_note,
         })
     }
 
@@ -74,6 +81,22 @@ impl MvsSource {
     #[must_use]
     pub fn device(&self) -> Option<MvsDevice> {
         self.camera.lock().ok().map(|c| c.device().clone())
+    }
+
+    /// The stream packet size applied to this camera's link, if any. GigE only.
+    #[must_use]
+    pub fn packet_size(&self) -> Option<i64> {
+        self.camera.lock().ok().and_then(|c| c.packet_size())
+    }
+
+    /// A caveat about this pane that is not a failure: today, only an untuned GigE link.
+    ///
+    /// ⚠ Kept separate from [`CameraStatus::Unavailable`] on purpose. The pane *is* live;
+    /// the note says what would explain it going intermittently black later. Folding the
+    /// two together would either hide a working camera or cry wolf about one.
+    #[must_use]
+    pub fn caveat(&self) -> Option<&str> {
+        self.packet_note.as_deref()
     }
 }
 

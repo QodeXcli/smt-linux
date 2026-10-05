@@ -1,4 +1,4 @@
-//! The fourteen `extern` declarations, and nothing else.
+//! The fifteen `extern` declarations, and nothing else.
 //!
 //! ## ✓ Where these signatures come from — `MvCameraControl.h`, 2026-10-05
 //!
@@ -30,8 +30,8 @@
 //!
 //! The owner supplied the machine's own `MvCameraControl.dll` on 2026-10-05. It is
 //! `PE32+ x86-64` — the right architecture — and an **older build**: 135 `MV_CC_*` exports
-//! where the 4.8.2.1 library has 308, linked against GenICam `VC120`. Thirteen of the
-//! fourteen functions below are in it; `MV_CC_SaveImageEx3` is **not**, so this file binds
+//! where the 4.8.2.1 library has 308, linked against GenICam `VC120`. All but one of the
+//! functions below are in it; `MV_CC_SaveImageEx3` is **not**, so this file binds
 //! `MV_CC_SaveImageEx2`, which both that DLL and the current library export.
 //!
 //! That matters more than it looks, because `raw-dylib` resolves imports **when the process
@@ -39,12 +39,12 @@
 //! stops the executable starting. So every name here was checked against the DLL that is
 //! actually on the machine, not only against the header that declares it.
 //!
-//! ## Why only fourteen
+//! ## Why only fifteen
 //!
-//! The SDK offers 308 entry points in its current build. A live view and a triggered grab need: enumerate,
-//! create, open, configure, start, grab, encode, free, stop, close, destroy. Each extra
-//! declaration is another width to get right for no gain, and the ones not declared here
-//! cannot be reached from this workspace at all.
+//! The SDK offers 308 entry points in its current build. A live view and a triggered grab
+//! need: enumerate, create, open, configure, tune the GigE link, start, grab, encode, free,
+//! stop, close, destroy. Each extra declaration is another width to get right for no gain,
+//! and the ones not declared here cannot be reached from this workspace at all.
 //!
 //! See `docs/hikvision-sdk-findings.md`.
 
@@ -185,6 +185,22 @@ extern "C" {
     /// `MV_CAMCTRL_API int __stdcall MV_CC_SetCommandValue(IN void* handle,
     /// IN const char* strKey);`
     pub fn MV_CC_SetCommandValue(handle: MvHandle, str_key: *const c_char) -> c_int;
+
+    /// Ask the SDK for the best stream packet size for this camera's link, and return it.
+    ///
+    /// ⚠ Unlike every other call here, a **positive return is the answer, not a status**:
+    /// the header's `@return` is *"最佳packetsize" / "Returns optimal packet size"*. An
+    /// error comes back with the top bit set, which is negative as a `c_int`. So the caller
+    /// tests `> 0`, and `crate::error::describe_code` is only meaningful for the rest.
+    ///
+    /// ⚠ Must be called **after `MV_CC_OpenDevice` and before `MV_CC_StartGrabbing`**, and
+    /// the header states it is **not supported on USB3 Vision or CameraLink** devices —
+    /// which is why `crate::device::Transport::tunes_stream_packet_size` exists rather than
+    /// a string comparison.
+    ///
+    /// `MvCameraControl.h` line 2189:
+    /// `MV_CAMCTRL_API int __stdcall MV_CC_GetOptimalPacketSize(IN void* handle);`
+    pub fn MV_CC_GetOptimalPacketSize(handle: MvHandle) -> c_int;
 
     /// Set a 64-bit GenICam integer node, e.g. `("GevSCPSPacketSize", 8164)`.
     ///

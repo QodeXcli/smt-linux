@@ -32,6 +32,7 @@ folder.**
 | `MvCameraControl.Net.xml` (×2, different builds) | its XML documentation, 4197 members | ⚠ useful prose, no layouts |
 | `MvCameraControl.Net.deps.json` | the wrapper's `.NET` dependency manifest | ⛔ nothing for a Rust host |
 | `MvCameraControlNetSamples_2019.sln` | the C# sample solution for Visual Studio 2019 | ⛔ nothing for a Rust host |
+| `libMvSDKVersion.so` (later the same day) | a 6 KB Linux stub, stripped, exporting exactly `GetSDKVersion` and `GetSDKVersionString` | ⛔ reports the MVS installation's version string and nothing else. Not needed: the binding reads the version from `MV_CC_GetSDKVersion` in the main library |
 
 ## ✓ Every symbol this project needs exists
 

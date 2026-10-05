@@ -84,6 +84,13 @@ impl NoCamera {
 
     /// What is missing before either camera can show a picture, in one sentence the
     /// operator can act on.
+    ///
+    /// ⚠ Narrowed 2026-10-05, after the owner supplied `libMvCameraControl.so.4.8.2.1`:
+    /// the native library's 308 exports confirm every entry point this project needs and
+    /// carry **no type information** — none mangled, and the file is stripped. What is
+    /// missing is specifically `CameraParams.h`, which holds the `MV_FRAME_OUT` and
+    /// `MV_CC_DEVICE_INFO_LIST` layouts, plus the Windows x64 library. See
+    /// `docs/hikvision-sdk-findings.md`.
     pub const MISSING_SDK: &'static str = "SDK هایک‌ویژن در این نسخه وصل نشده است: \
         برای تصویر زنده به MvCameraControl.h و کتابخانه ۶۴ بیتی آن نیاز است.";
 

@@ -28,5 +28,7 @@ pub mod config;
 pub mod gates;
 pub mod pipeline;
 pub mod report;
+/// `zmc-probe`: read the `ZMC` over the real library and command nothing.
+pub mod zmc_probe;
 /// `zmc-dry-run`: the gantry path on the `ZMC`, executed against a simulated controller.
 pub mod zmc_run;

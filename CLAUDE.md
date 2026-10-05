@@ -541,3 +541,30 @@ A `⚠` note may be **rewritten only to track a confirmed hardware change, recor
 got tidier. The E-stop notes changed on 2026-09-07 under exactly that rule: they had
 become false, and a false safety note is worse than none — it teaches the next reader to
 discount the `⚠`.
+- `smt-zmc-ffi` (2026-10-05) — the real [`ZmcConsole`] backend, and the **only crate in this
+  workspace that may contain `unsafe`**. The workspace sets `unsafe_code = "forbid"`; this
+  crate's manifest reproduces every other workspace lint, overrides that one and adds
+  `unsafe_op_in_unsafe_fn = "deny"`, so the project's whole `unsafe` surface is four `extern`
+  declarations and five call sites in one directory. ✓ The two blockers
+  `docs/zmotion-dll-findings.md` raised against the first (32-bit, type-free) `zmotion.dll`
+  both closed the same day: the owner supplied **`zmotion.h` itself** and a **64-bit
+  `zmotion.dll` (`4.8.6.64`)**, so `docs/MOTION-CONTROLLER-SELECTION.md` §14's *"the headers,
+  or nothing"* is satisfied as written — every declaration carries its header line number
+  (`ZMC_OpenEth` 230, `ZMC_Close` 295, `ZMC_SetTimeOut` 303, `ZMC_DirectCommand` 469).
+  `#[link(kind = "raw-dylib")]` means no vendor `.lib` is needed to build; a 64-bit
+  `zmotion.dll` beside the executable is needed to run. ⚠ `ZMC_ExecuteNoAck` (header line 424)
+  is deliberately **not** declared — a stop that is not acknowledged is not a stop, so the
+  rule is unreachable rather than remembered. ⚠ Neither the header nor the DLL is vendored
+  here; the header is kept at `/mnt/project-files/zmotion-sdk/zmotion.h`. ⚠ The crate refuses
+  at compile time to build for 32-bit Windows. See `docs/zmc-ffi.md`.
+- `smt zmc-probe` (2026-10-05) — the real library, over the real link, commanding **nothing**:
+  `?*VERSION` and fifteen parameters on each of four axes, each string printed beside its
+  reply. It is the `ZDevelop` grammar diff `docs/zmc-motion.md` asks for, and it answers what
+  `LivePermit` is waiting on (`ATYPE`, `UNITS`, the soft limits as held, whether
+  `FWD_IN`/`REV_IN`/`DATUM_IN` are defined). A test asserts over the whole transcript that
+  nothing it sends is motive. ⚠⚠ **No live-motion subcommand was added, and that is
+  deliberate**: `LivePermit` gates motion on a measured pulses/mm, a confirmed axis map, Y
+  gears proven identical and a named operator's acknowledgement, and this file records the
+  scale as unmeasured and racking as undetected — such a command would refuse on every run
+  today. ⚠ A still host is not a still machine: a controller already running a stored `BAS`
+  program moves regardless of what this host sends.

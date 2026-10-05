@@ -1382,3 +1382,85 @@ as *unknown* precisely so that distinction survives.
 ### What changed in the register
 
 Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+## 2026-10-05 (fourth) — the FFI binding exists, in one crate, with `unsafe` nowhere else
+
+The owner supplied <https://github.com/lejoyke/ZMotionSDK> (head `dcc2929`, 2025-12-15) with
+*"take whatever you need from here"*. It closes both blockers the entry above raised, and the
+binding this project had refused to write is now written.
+
+### ✓ What closed
+
+| blocker (2026-10-05, third entry) | closed by |
+|---|---|
+| the DLL is 32-bit, and cannot share a process with 64-bit vision libraries | `src/ZMotionSDK/dll/` carries **64-bit** `zauxdll.dll` (`2.1.1.0`) and `zmotion.dll` (`4.8.6.62`) — both `PE32+ x86-64` |
+| no type information: 232 exports, none mangled, none `@N`-decorated, no `.pdb` | `src/ZMotionSDK/Zmcaux.cs` is a **transcription of `zmcaux.h`** — its own header block names the file and carries the header's revision history from 2013 — with 327 declared signatures |
+
+✓ The preferred route named in the entry above is the one that was taken: **64-bit throughout,
+one process, no IPC hop on the stop path.** The rejected 32-bit host and the 32-bit helper
+process are both off the table, and `smt-zmc-ffi` refuses at compile time to build for a
+32-bit Windows target so nobody arrives there by accident.
+
+### ⚠ The provenance, stated precisely — a transcription is not the header
+
+`docs/MOTION-CONTROLLER-SELECTION.md` §14's rule stands as written: **"Do not reconstruct
+signatures from `nm`. The headers, or nothing."** What arrived is neither of those two things.
+It is a third thing, and it is much closer to the first: a C# `[DllImport]` file authored by
+someone who had `zmcaux.h`, carrying that header's own comment block. The residual risk is a
+marshalling attribute that is wrong in C# and silently wrong here.
+
+Three choices shrink it to as close to nothing as this project can get without the header, and
+all three are enforced in code rather than promised in prose:
+
+1. **Four functions are declared, not 327.** `ZAux_OpenEth`, `ZAux_Close`,
+   `ZAux_DirectCommand`, `ZAux_SetTimeOut`. Everything `smt_link::zmc` asks a controller to do
+   is one ZBasic string and one reply, so the typed surface is a handle, two `char*` and a
+   length. ⚠ In particular there is **no numeric out-parameter anywhere in the binding**:
+   `ZAux_Direct_GetParam`'s `ref float` is the one declaration whose width this project would
+   be guessing at, and it is not used — parameters are read with `?PARAM(axis)` and parsed
+   from text.
+2. **All four names were checked against the shipped 64-bit binary's export table**, and all
+   four are present, undecorated. On x86-64 Windows there is one calling convention, so the
+   C# `CallingConvention.StdCall` and the binding's `extern "C"` are the same ABI.
+3. **`ZMC_ExecuteNoAck` is not declared.** The standing note from the entry above — that it is
+   never to be used for a stop — is now enforced by absence: it cannot be reached from this
+   workspace.
+
+### ⚠⚠ `unsafe` exists in this workspace for the first time, and in exactly one place
+
+The workspace sets `unsafe_code = "forbid"`. `smt-zmc-ffi/Cargo.toml` reproduces every other
+workspace lint and overrides that one, adding `unsafe_op_in_unsafe_fn = "deny"`. The whole
+`unsafe` surface of this project is four `extern` declarations and five call sites, each with
+a `// SAFETY:` comment stating what is live and for how long. `cargo clippy --workspace` still
+forbids `unsafe` in every other crate, and a reviewer auditing the FFI reads one directory.
+
+### ⚠ What the new live command does, and what it refuses to do
+
+`smt zmc-probe` opens the real library and sends **only queries** — `?*VERSION` and fifteen
+parameters on each of four axes. A test asserts over the whole transcript that nothing it
+sends is motive.
+
+⚠ That is a still *host*, not a still machine. A controller already running a stored `BAS`
+program is moving regardless of what this host sends, and the probe cannot see that.
+
+⚠ **A console is a socket, not an authorisation.** No live-motion subcommand was added, and
+that is deliberate rather than unfinished: `LivePermit` gates motion on a measured pulses/mm,
+a confirmed axis map, Y gears proven identical and a named operator's acknowledgement, and
+`CLAUDE.md` records that the scale is unmeasured and racking undetected. A live-motion
+command added today would refuse on every run. The probe answers the questions those
+preconditions are waiting on; it does not bypass them.
+
+⚠ A non-zero return from `ZAux_DirectCommand` becomes `ZmcConsoleError::LinkFailed`, whose
+documented meaning is **"the command may or may not have run"**. For a move that means the
+position is unknown, not unchanged. Nothing in the binding converts a failed send into "it did
+not move", and the gantry's stop travels over this same socket — a stop that cannot be sent is
+recorded as unknown by `smt_link::stop`, which tells the operator to use the E-stop.
+
+⚠ Neither DLL is vendored into this repository: the ZMotionSDK repository carries no licence
+file. The operator places `zauxdll.dll` and `zmotion.dll` beside the executable — see
+`docs/zmc-ffi.md`.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring, no external
+device monitoring, no guard interlock, and the E-stop needs a person.

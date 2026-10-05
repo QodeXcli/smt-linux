@@ -234,6 +234,7 @@ dependencies = [
  "smt-planner",
  "smt-protocol",
  "smt-supervisor",
+ "smt-zmc-ffi",
  "toml",
 ]
 
@@ -300,6 +301,13 @@ name = "smt-vision"
 version = "0.1.0"
 dependencies = [
  "smt-contract",
+]
+
+[[package]]
+name = "smt-zmc-ffi"
+version = "0.1.0"
+dependencies = [
+ "smt-link",
 ]
 
 [[package]]

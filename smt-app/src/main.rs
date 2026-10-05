@@ -9,6 +9,7 @@ use smt_app::config::AppConfig;
 use smt_app::gates::{self, GateInputs};
 use smt_app::pipeline::{self, Strategy};
 use smt_app::report::{ReadinessSummary, RunReport};
+use smt_app::zmc_probe;
 use smt_app::zmc_run;
 use smt_link::zmc::zbasic::DatumMode;
 
@@ -80,6 +81,17 @@ enum Command {
     /// Execute the plan's X/Y path against a SIMULATED `ZMC304X-1`: nothing moves, and
     /// the product is the ZBasic command transcript, the commanded cycle time, the
     /// throughput it implies, and every precondition a live run is still missing.
+    /// Read the ZMC over the real vendor library and command nothing. This is the
+    /// command that diffs this project's ZBasic strings against ZDevelop's terminal.
+    /// ⚠ Needs a 64-bit Windows host with zmotion.dll beside the binary.
+    ZmcProbe {
+        /// The controller's address.
+        #[arg(long, default_value = smt_zmc_ffi::DEFAULT_ZMC_ADDRESS)]
+        address: String,
+        /// Reply timeout per command, ms.
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
     ZmcDryRun {
         /// Feeder-fetch strategy.
         #[arg(long, value_enum, default_value_t = StrategyArg::GroupByFeeder)]
@@ -178,6 +190,19 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             report.command = "udp-run".into();
             report.dry_run =
                 Some(pipeline::udp_run(*ip, *cycles).map_err(pipeline::PipelineError::LinkIo)?);
+        }
+        Command::ZmcProbe { address, timeout_ms } => {
+            report.command = "zmc-probe".into();
+            // The probe sends only queries, so there is no arm gate to pass and no
+            // LivePermit to hold — and equally no claim that the machine is still. See
+            // smt_app::zmc_probe.
+            let timeout = std::time::Duration::from_millis(*timeout_ms);
+            let settle = smt_zmc_ffi::ZmcLiveConsole::DEFAULT_SETTLE;
+            report.zmc_probe =
+                Some(match smt_zmc_ffi::ZmcLiveConsole::open(address, timeout, settle) {
+                    Ok(mut console) => zmc_probe::probe(address, &mut console),
+                    Err(e) => zmc_probe::not_linked(address, e.to_string()),
+                });
         }
         Command::ZmcDryRun { strategy, speed_mm_s, accel_mm_s2, datum_mode, creep_mm_s } => {
             report.command = "zmc-dry-run".into();

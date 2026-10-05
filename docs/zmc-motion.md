@@ -21,14 +21,22 @@ Code: `smt-link/src/zmc/` (`zbasic`, `scale`, `sim`, `gantry`), `smt-link/src/st
 Everything above runs in CI with no hardware. That is deliberate and it is the same pattern
 `transport::ByteTransport` already uses for the serial port.
 
-## Why there is no FFI binding in this repository
+## Why the FFI binding lives in a crate of its own
 
-> ⚠⚠ **2026-10-05: the DLL arrived and this section is unchanged.** The owner supplied
-> `zmotion.dll` (version `3.7.9.89`). Its export table confirms `ZMC_OpenEth`, `ZMC_Close`,
-> `ZMC_DirectCommand` and `ZMC_SetTimeOut` all exist — and carries **no type information at
-> all**: 232 `ZMC_*` exports, zero C++-mangled, zero `__stdcall` `@N` decorated, no `.pdb`.
-> It is also **32-bit**, which collides with the 64-bit vision SDKs this project commits to.
-> Both findings are in `docs/zmotion-dll-findings.md`. The headers are still what is needed.
+> ✓✓ **2026-10-05, later: the header arrived and the binding is written.** This section
+> used to be headed *"Why there is no FFI binding in this repository"*, and it was right
+> for as long as it stood: the first `zmotion.dll` the owner sent was 32-bit and carried
+> no type information at all (232 exports, zero mangled, zero `@N`, no `.pdb`), so under
+> §14 — *"the headers, or nothing"* — nothing could be written. The owner then supplied
+> **`zmotion.h` itself** and a **64-bit `zmotion.dll` (`4.8.6.64`)**, which is the "or the
+> headers" half of that rule. The binding is `smt-zmc-ffi`, it is the only crate here that
+> may contain `unsafe`, and `docs/zmc-ffi.md` carries each declaration with its header line
+> number. `docs/zmotion-dll-findings.md` keeps both readings side by side.
+>
+> ⚠ The crate adds a way to *send* motion and no way to make it safer. `smt zmc-probe`
+> sends **only queries**; no live-motion subcommand exists, because `LivePermit`'s
+> preconditions — a measured pulses/mm, a confirmed axis map, Y gears proven identical, a
+> named operator's acknowledgement — are unmet, so one would refuse on every run today.
 
 The documented path to a `ZMC` is `libzmotion.so` / `zmotion.dll` and `ZMC_DirectCommand`,
 which takes a ZBasic command string over the network and returns the reply. A local session has

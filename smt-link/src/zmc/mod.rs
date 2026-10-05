@@ -13,7 +13,15 @@
 //! | [`sim`] | a four-axis `ZMC` in memory, with trapezoidal timing | the **dry-run** backend, and the default |
 //! | [`gantry`] | X with Y1/Y2 as a pair: configure, home, move, stop | complete against [`ZmcConsole`]; live motion is gated |
 //!
-//! ## Why there is no FFI binding in this crate
+//! ## Why the FFI binding is not in *this* crate
+//!
+//! ✓ **2026-10-05: it exists now, in `smt-zmc-ffi`.** The owner supplied `zmotion.h` and a
+//! 64-bit `zmotion.dll` (`4.8.6.64`), which is the "or the headers" half of the rule
+//! quoted below, so the binding was written — four `extern` declarations, each carrying
+//! its header line number. It is a crate of its own because the workspace sets
+//! `unsafe_code = "forbid"` and that stays true of every crate but one. This crate still
+//! depends on no hardware library and still builds and tests on any host.
+//!
 //!
 //! The documented path to a `ZMC` is `libzmotion.so` / `zmotion.dll` and
 //! `ZMC_DirectCommand`, which takes a ZBasic command string over the network and returns

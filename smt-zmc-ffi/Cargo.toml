@@ -1,0 +1,28 @@
+[package]
+name = "smt-zmc-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The one crate in this workspace that may contain `unsafe`: the FFI binding to Zmotion's zmotion.dll, behind smt_link::zmc::ZmcConsole. Builds on every platform; speaks to a controller only on 64-bit Windows."
+
+[dependencies]
+smt-link = { path = "../smt-link" }
+
+# ⚠ This crate deliberately does NOT write `[lints] workspace = true`.
+#
+# The workspace sets `unsafe_code = "forbid"`, which is right for every other crate here
+# and is why this one exists at all: the whole `unsafe` surface of this project is the
+# four `extern` declarations in `raw.rs` and the calls to them in `console.rs`. Isolating
+# them in a crate of their own means `cargo clippy --workspace` still forbids `unsafe`
+# everywhere else, and a reviewer auditing the FFI has exactly one directory to read.
+#
+# Every other workspace lint is reproduced below unchanged.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+indexing_slicing = "warn"
+todo = "deny"
+unimplemented = "deny"

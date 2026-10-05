@@ -118,6 +118,9 @@ pub struct RunReport {
     /// Present when `zmc-dry-run` executed the gantry path against a simulated `ZMC`.
     #[serde(default)]
     pub zmc_dry_run: Option<crate::zmc_run::ZmcDryRunSummary>,
+    /// Present when `zmc-probe` read a controller — or could not reach one.
+    #[serde(default)]
+    pub zmc_probe: Option<crate::zmc_probe::ZmcProbeSummary>,
     /// Whether a real run would be permitted right now.
     pub real_run_permitted: bool,
 }
@@ -211,6 +214,41 @@ impl RunReport {
             line(format!("  link: {}", d.link));
             for c in &d.command_log {
                 line(format!("    {c}"));
+            }
+        }
+
+        if let Some(p) = &self.zmc_probe {
+            line("\nZMC PROBE (read-only — every command below is a query)".to_owned());
+            line(format!("  controller: {}", p.address));
+            if !p.linked {
+                line(format!(
+                    "  ⛔ not linked: {}",
+                    p.link_error.as_deref().unwrap_or("no reason given")
+                ));
+            } else {
+                line(format!(
+                    "  version: {}",
+                    p.version.as_deref().unwrap_or("⚠ no reply to ?*VERSION")
+                ));
+                line(format!(
+                    "  {} queries, {} failed",
+                    p.transcript.len(),
+                    p.transcript.iter().filter(|l| !l.ok).count()
+                ));
+                for l in &p.transcript {
+                    line(format!(
+                        "    {:<18} {} {}",
+                        l.sent,
+                        if l.ok { "->" } else { "!!" },
+                        l.got
+                    ));
+                }
+            }
+            for e in &p.errors {
+                line(format!("  ⚠ {e}"));
+            }
+            for n in &p.notes {
+                line(format!("  {n}"));
             }
         }
 

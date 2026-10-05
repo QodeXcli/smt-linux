@@ -189,3 +189,55 @@ The remaining five of the 237 are `DllCanUnloadNow`, `DllGetClassObject` and
 ⚠ which is not a route this project uses: COM would put an apartment and a marshalling
 boundary on the motion path — plus `strlwr` and `strupr`, two C runtime string helpers that
 leak out of the export table and mean nothing here.
+
+---
+
+## ✓ Closed the same day — 2026-10-05, the header and a 64-bit DLL
+
+Everything above was read from the **32-bit** `zmotion.dll` `3.7.9.89`. Both blockers it
+raised closed within the hour, and the binding this document said could not be written is
+written: `smt-zmc-ffi`. See `docs/zmc-ffi.md` and `docs/SAFETY-RESIDUALS.md` (2026-10-05,
+fourth).
+
+| what arrived | md5 / version | what it closed |
+|---|---|---|
+| `github.com/lejoyke/ZMotionSDK`, head `dcc2929` | 64-bit `zauxdll.dll` `2.1.1.0`, `zmotion.dll` `4.8.6.62` | the 32-bit blocker; and `Zmcaux.cs`, a transcription of `zmcaux.h` |
+| `zmotion.h` | 1681 lines, GB2312, 2024-10-22 | ⭐ **the signature blocker — the primary source itself** |
+| `zmotion.dll` (64-bit) | `73a60f37fe0ff9befd8441ed611f2313`, `4.8.6.64`, `PE32+ x86-64` | the DLL the binding links against |
+| `Zmcaux.cs` (vendor's own, namespace `cszmcaux`) | `ce474a7dcb4816876e967ddad2bd1908`, 327 `[DllImport]` | a cross-check |
+
+### ✓ The four declarations, from the header
+
+```c
+int32 __stdcall ZMC_OpenEth(char *ipaddr, ZMC_HANDLE *phandle);                   // 230
+int32 __stdcall ZMC_Close(ZMC_HANDLE handle);                                     // 295
+int32 __stdcall ZMC_SetTimeOut(ZMC_HANDLE handle, uint32 timems);                 // 303
+int32 __stdcall ZMC_DirectCommand(ZMC_HANDLE handle, const char *pszCommand,
+                                  char *psResponse, uint32 uiResponseLength);     // 469
+```
+
+`typedef void* ZMC_HANDLE;` at line 86; `int32` / `uint32` are the header's own typedefs
+for `signed int` / `unsigned int`; the whole file is wrapped in `extern "C"`.
+
+✓ That last point **explains** the finding above rather than contradicting it: the 32-bit
+DLL carried no mangled names because the library is plain C by design, which is exactly why
+a symbol table could never have yielded a signature and why §14's rule was the right call.
+
+### ⚠ What the earlier reading got wrong, and what it got right
+
+- ✓ **Right**: every name this project needs exists; no type information is recoverable from
+  the binary; a wrong signature on `ZMC_DirectCommand` corrupts the stack of the call that
+  commands a gantry; 32-bit is incompatible with the 64-bit vision libraries `CLAUDE.md`
+  commits to.
+- ⚠ **Incomplete**: the export count. The 32-bit `3.7.9.89` has 237 exports (232 `ZMC_*`);
+  the 64-bit `4.8.6.64` has 232 (229 `ZMC_*`). Different builds, different counts — the
+  table above is not a correction of the one below, it is a different file.
+
+### ⚠ The route this project did **not** take
+
+The vendor's own `Zmcaux.cs` routes 324 of its 327 calls through `zauxdll.dll`, so the
+auxiliary library is Zmotion's preferred C# path. `smt-zmc-ffi` binds `zmotion.dll`
+directly: all four functions it needs are declared in `zmotion.h` and exported undecorated
+by that one DLL, so the executable needs one file beside it rather than two, and every
+signature comes from the primary source. `ZMC_ExecuteNoAck` (header line 424) is
+deliberately **not** declared — a stop that is not acknowledged is not a stop.

@@ -12,10 +12,10 @@
 //! Four rules this file keeps:
 //!
 //! - ⚠ **Nothing here moves the machine today.** Every control that would energise, pulse
-//!   or actuate is reported [`Availability::Blocked`] with the precise thing that is
+//!   or actuate is reported `Availability::Blocked` with the precise thing that is
 //!   missing. That is the machine's real state, not caution for its own sake: no UDP link
 //!   is configured, the pulses/mm scale is unmeasured, and `LivePermit` refuses.
-//! - ⚠ **A disabled button is a courtesy, never a guard.** [`MachineConsole::act`] is the
+//! - ⚠ **A disabled button is a courtesy, never a guard.** `MachineConsole::act` is the
 //!   guard, and it refuses by action name whatever the page rendered.
 //! - ⚠ **The stop is never gated**, is attempted against all three controllers whatever
 //!   any one of them does, and reports a failed send as *unknown* rather than as "did not

@@ -3,7 +3,7 @@
 //! ## ⚠ Why the live view is not wired yet, stated where the code is
 //!
 //! `smt_vision::camera::Camera` is a trigger-and-grab trait returning a
-//! [`smt_vision::FrameHandle`] — metadata, deliberately without pixels, because the
+//! `smt_vision::FrameHandle` — metadata, deliberately without pixels, because the
 //! matcher works on the SDK's own buffer. A live view needs the pixels, and the real
 //! camera backend does not exist: `smt-vision/src/ffi.rs` is behind a feature that
 //! `compile_error!`s, because the Hikvision MVS headers (`MvCameraControl.h` and the

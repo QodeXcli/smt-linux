@@ -4,7 +4,7 @@
 //! JavaScript, and no label that the Rust side cannot account for. Every control carries
 //! its own [`Control::why`] — the user's requirement that an operator can see, beside each
 //! thing they may change, what it is for — and every control that is unavailable carries
-//! [`Control::blocked`], the reason, in the same words the report uses.
+//! [`Control::state`], the reason, in the same words the report uses.
 
 use serde::{Deserialize, Serialize};
 

@@ -49,16 +49,82 @@ impl ZmcConsole for ZmotionConsole {
 
 Nothing else in this crate changes when it arrives.
 
-## ⚠ The command grammar is inferred, and the dry run is the check
+## ✓ The grammar, checked — 2026-10-05
 
-The verbs — `ATYPE`, `BASE`, `UNITS`, `SPEED`, `MOVE`, `MOVEABS`, `DPOS`, `MPOS`,
-`AXISSTATUS`, `DATUM`, `CANCEL`, `RAPIDSTOP` — are the ones the `ZMC` **hardware** manual names.
-`?` as the query prefix is its own `?*SETCOM` / `?*VERSION` convention. The ZBasic **software**
-manual is not held by this project, so the argument forms are read from examples.
+This module was written against the `ZMC` **hardware** manual's examples, with the ZBasic
+**software** manual not in hand. On 2026-10-05 the owner sent a *ZBasic* manual, which turned
+out to be the wrong one — **Zedcor ZBasic, a 1987 BASIC compiler for MS-DOS, Apple II,
+Macintosh, CP/M and the TRS-80.** A name collision, nothing to do with motion control: searched
+for every verb this project uses, it contains none of them. It is not in the repository.
 
-`ZmcCommand::render` is therefore public and total, and `smt zmc-dry-run` prints the whole
+The four readings that mattered were then checked against **Zmotion's own published
+documentation**, and all four held:
+
+| reading | status |
+|---|---|
+| `ATYPE = 7` is a pulse+direction axis | ✓ **and more** — see below |
+| `CANCEL(2)` / `RAPIDSTOP(2)` stop current **and** buffered motion | ✓ both verbs share four modes; `CANCEL` is per-axis, `RAPIDSTOP` applies to every axis |
+| `IDLE` is non-zero when motion has ended | ✓ `0` while moving, `-1` when done |
+| `DATUM(mode)` homes **one** axis, so a gantry needs one call per axis | ✓ and it zeroes that axis's `DPOS` |
+
+### ✓✓ `ATYPE = 7` now has a meaning, and it is a better one than the gloss
+
+| value | meaning |
+|---|---|
+| `0` | virtual axis — emits nothing |
+| `1` | pulse + direction, **no** feedback |
+| `2` | analogue-voltage servo |
+| `3` | quadrature encoder input |
+| `4` | pulse + direction out, **with quadrature encoder** feedback |
+| `5` | pulse + direction out, with pulse/direction encoder feedback |
+| `6` | pulse/direction-method encoder input |
+| **`7`** | **pulse + direction out, with the `EZ` (Z-phase index) input** |
+
+`docs/HARDWARE-FINDINGS.md` §15.6 recorded `7` as *"reported as read, not as understood"*, and
+warned that an `ATYPE` selecting quadrature instead of pulse+direction would move a motor in a
+way nobody predicted. **It does not.** `7` is pulse+direction, correct for a Delta in `PT` mode
+(`P1-01 = 0`, `P1-00 = 2`), and it carries something the gloss missed: the `EZ` index input.
+
+✓✓ That also closes **§15.7's conditional**. Z-signal homing needs `ATYPE` `4` or `7`, and
+Zmotion names the switch-then-index modes (`5` forward, `6` reverse) as the precise ones and
+recommends them. **This machine's as-found axis type is the one that permits them** — the
+index-pulse homing §15.7 hoped for is available, not hypothetical.
+
+`AxisType`, `DatumMode` and `StopMode` are typed in `zmc::zbasic`, so `7` is a named variant
+rather than a number, and `Gantry::configure` **reads** `ATYPE` and refuses an axis that is not
+a pulse type. It never writes it: `ATYPE` is how the machine is wired, not a preference, and
+overwriting a correct value with an assumed one is the fabricated calibration `CLAUDE.md`
+forbids.
+
+### ⚠ Provenance, stated precisely
+
+The table above came from Zmotion's published documentation reached **through search**, not from
+a manual PDF anyone here can open — this environment's network policy denies
+`zmotion.com.cn`, `cnblogs.com` and `gongkong.com`, so nothing was quoted from a file in the
+repository. That is better than a gloss and weaker than a citation.
+
+`ZmcCommand::render` therefore stays public and total, and `smt zmc-dry-run` prints the whole
 transcript. **Diff it against `ZDevelop`'s own terminal before a controller sees it.** That is
-not a formality — it is the only thing standing between an inferred grammar and a servo.
+not a formality — it is the only thing standing between a second-hand grammar and a servo.
+
+### ✓ And two parameters this project did not have
+
+`CREEP` is the crawl speed the axis lands on its zero point at — `SPEED` finds the datum switch
+quickly, `CREEP` finishes the job. `Gantry::configure` writes it whenever homing is configured;
+left at `0`, a home never crawls.
+
+`FWD_IN` / `REV_IN` / `DATUM_IN` map the travel-limit and datum switches to controller inputs.
+⚠⚠ **This is the "something must act on them" of §11.5** — it is the only thing that makes the
+`ZMC` enforce a limit from a switch at all. `LimitInputs::NotWired` is the machine today, and
+`configure` then writes **no** input rather than pointing one at an input that carries nothing:
+a limit that looks configured and enforces nothing is worse than an unset one.
+
+Two homing refusals follow from the pair, both checked **before** the first `DATUM`:
+
+- `HomingNeedsIndexInput` — the mode reads the `Z` signal and the axis's `ATYPE` cannot see one.
+- `HomingNeedsDatumSwitch` — ⚠⚠ the dangerous one. A switch-then-index home with no switch
+  wired runs the axis at full `SPEED` toward the end of its travel, and
+  `NoControllerSideTravelLimit` holds at both ends of this machine's chain.
 
 ## `smt zmc-dry-run`
 
@@ -110,9 +176,11 @@ port is checkable from here, and `MoveProfile::fits_pulse_rate` checks it.
 Each of the first three is a `LiveRefusal`, so the software will not run live until it is
 answered. The order is not arbitrary — each step is safe only because the one above it is done.
 
-1. **`ATYPE = 7` against the code table.** Read as `7` on all four axes, and *glossed* as
-   pulse+direction. ⚠ Reported as read, not as understood: an `ATYPE` selecting quadrature
-   instead moves a motor in a way nobody predicted. Get the table from the ZBasic manual.
+1. ~~**`ATYPE = 7` against the code table.**~~ ✓ **Closed 2026-10-05**, above: `7` is
+   pulse+direction with the `EZ` index input, which is correct for a `PT`-mode Delta and is
+   what the precise homing modes need. ⚠ The provenance is Zmotion's published documentation
+   via search, not a manual in the repository, so the transcript diff against `ZDevelop`
+   remains the check before the first live command.
 2. **Which axis is which** — couplings open, drives unpowered, turn each shaft by hand and read
    `MPOS`. ⚠ `AXIS_ENABLE` read `1` on all four axes, so **drop the enable or drop drive power
    first**, or the shafts are held and cannot be turned.
@@ -125,12 +193,20 @@ answered. The order is not arbitrary — each step is safe only because the one 
    ⚠⚠ Then set `P1-44`/`P1-45` **byte-identical on `Y1` and `Y2`**. Nothing detects racking.
 4. **Real soft limits**, from the measured scale: `Gantry::configure` writes them over the
    `±200,000,000` the controller was found holding.
-5. **A `DATUM` mode**, which is what `Gantry::home` needs. ⚠ Homing, the homing speeds and the
-   **initial stop position** are this project's problem now: the vendor's `ok`-handshake
-   parameter push (`docs/udp-protocol.md` §10.37) went to the board that no longer moves the
-   gantry, and its absence is the owner's original report — *the gantry used to stop at the
-   beginning and now does not*.
-6. **Only then**, in the order `MOTION-CONTROLLER-SELECTION.md` §14 gives: `axis3` first
+5. **The limit and datum switches into the `ZMC`'s inputs**, then `FWD_IN` / `REV_IN` /
+   `DATUM_IN` set to those inputs. ⚠⚠ Until this is done the controller enforces no switch
+   limit, the drive enforces none either (`P2-15`/`P2-16`/`P2-17` are `0`), and the soft limits
+   written in step 4 are the only thing in the path — a number compared against the
+   controller's own `DPOS`, which does not survive a lost step or a wrong scale.
+6. **A `DATUM` mode and a `CREEP` speed**, which is what `Gantry::home` needs. ✓ Mode `6`
+   (switch-then-index, reverse) is the one this machine's `-660` / `-430` envelope and its
+   `ATYPE = 7` both point at — but it needs a datum switch from step 5, and `home` refuses
+   without one. ⚠ Homing, the homing speeds and the **initial stop position** are this
+   project's problem now: the vendor's `ok`-handshake parameter push
+   (`docs/udp-protocol.md` §10.37) went to the board that no longer moves the gantry, and its
+   absence is the owner's original report — *the gantry used to stop at the beginning and now
+   does not*.
+7. **Only then**, in the order `MOTION-CONTROLLER-SELECTION.md` §14 gives: `axis3` first
    (nothing attached), then a real axis with drive power **off** and an instrument on pins
    23/11, then one axis powered with the coupling **open**, then `Y` with both couplings still
    open and the 1:1 follow proven by turn count.
@@ -144,7 +220,9 @@ Restated because this is a motion path, per `CLAUDE.md`'s non-negotiable:
   itself have failed.
 - **Racking is undetected today**, on every topology described in this repository.
 - **No hardware travel limit is wired at either end of the chain** — not on the drive
-  (`P2-15`/`P2-16`/`P2-17` are `0`) and not on the `ZMC` (its 24 inputs read nothing yet).
+  (`P2-15`/`P2-16`/`P2-17` are `0`) and not on the `ZMC` (its 24 inputs read nothing yet, and
+  `FWD_IN`/`REV_IN` read `-1`, "no input assigned"). `configure` writes them the moment they
+  are wired and declared; it cannot wire them.
 - A stop must reach **three** controllers over three links, and only the E-stop reaches all
   three. `smt_link::stop` models a partial stop as a first-class outcome; it cannot deliver one
   to a controller it cannot reach.

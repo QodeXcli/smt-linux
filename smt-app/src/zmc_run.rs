@@ -19,7 +19,8 @@
 use serde::{Deserialize, Serialize};
 
 use smt_link::zmc::gantry::{
-    AxisMap, Envelope, GantryConfig, LivePermit, MoveProfile, RackingWatch, ZMC_LOW_SPEED_PORT_PPS,
+    AxisMap, Envelope, GantryConfig, LimitInputs, LivePermit, MoveProfile, RackingWatch,
+    ZMC_LOW_SPEED_PORT_PPS,
 };
 use smt_link::zmc::{Gantry, PulseScale, SimulatedZmc};
 use smt_planner::program::{Action, MotionProgram};
@@ -51,6 +52,10 @@ pub struct ZmcDryRunSummary {
     pub live_refusals: Vec<String>,
     /// Whether racking can be watched at all.
     pub racking: String,
+    /// What each gantry axis's `ATYPE` decodes to.
+    pub axis_types: Vec<String>,
+    /// Whether the controller enforces a switch travel limit.
+    pub limit_inputs: String,
     /// The first commands of the transcript, for the text report. The whole transcript is
     /// in `transcript` when JSON is asked for.
     pub transcript_head: Vec<String>,
@@ -79,7 +84,8 @@ pub fn as_built_config(profile: MoveProfile) -> GantryConfig {
         y1_gear: None,
         y2_gear: None,
         racking: RackingWatch::NotFitted,
-        datum_mode: None,
+        limit_inputs: LimitInputs::NotWired,
+        homing: None,
         initial_stop_mm: None,
     }
 }
@@ -124,7 +130,27 @@ pub fn zmc_dry_run(
         }
     };
 
+    let limit_inputs = match config.limit_inputs {
+        LimitInputs::NotWired => "NOT WIRED — the controller enforces no switch limit, and \
+                                  the drive's own P2-15/16/17 are 0, so no hardware travel \
+                                  limit exists at either end of the chain"
+            .to_owned(),
+        LimitInputs::Wired { fwd_in, rev_in, datum_in } => format!(
+            "FWD_IN {fwd_in}, REV_IN {rev_in}, datum {}",
+            datum_in.map_or_else(|| "not fitted".to_owned(), |d| d.to_string())
+        ),
+    };
+
     let mut gantry = Gantry::dry_run(SimulatedZmc::new(), config);
+    let axis_types = match gantry.axis_types() {
+        Ok(ts) => {
+            ts.iter().map(|(axis, t)| format!("axis {axis}: {}", t.describe())).collect::<Vec<_>>()
+        }
+        Err(e) => {
+            errors.push(format!("read ATYPE: {e}"));
+            Vec::new()
+        }
+    };
     if let Err(e) = gantry.configure() {
         errors.push(format!("configure: {e}"));
     }
@@ -207,6 +233,8 @@ pub fn zmc_dry_run(
         live_permitted: live_refusals.is_empty(),
         live_refusals,
         racking,
+        axis_types,
+        limit_inputs,
         transcript_head: transcript.iter().take(TRANSCRIPT_HEAD).cloned().collect(),
         transcript,
         errors,
@@ -216,6 +244,8 @@ pub fn zmc_dry_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smt_link::zmc::gantry::HomingConfig;
+    use smt_link::zmc::zbasic::DatumMode;
     use smt_planner::limits::MotionLimits;
     use smt_planner::moves::CoordinatedMove;
     use smt_planner::profile::ProfileKind;
@@ -257,6 +287,24 @@ mod tests {
     }
 
     #[test]
+    fn the_report_names_what_each_axis_type_decodes_to() {
+        let s = zmc_dry_run(&MotionProgram::new(), 0, as_built_config(profile()));
+        assert_eq!(s.axis_types.len(), 3);
+        assert!(
+            s.axis_types.iter().all(|l| l.contains("EZ index")),
+            "axis types were {:?}",
+            s.axis_types
+        );
+    }
+
+    #[test]
+    fn the_report_says_loudly_that_no_switch_limit_is_enforced() {
+        let s = zmc_dry_run(&MotionProgram::new(), 0, as_built_config(profile()));
+        assert!(s.limit_inputs.contains("NOT WIRED"));
+        assert!(s.limit_inputs.contains("either end of the chain"));
+    }
+
+    #[test]
     fn the_report_always_says_where_pulses_per_mm_came_from() {
         let s = zmc_dry_run(&MotionProgram::new(), 0, as_built_config(profile()));
         assert!(s.scale.contains("100 pulses/mm"), "scale line was {}", s.scale);
@@ -276,7 +324,7 @@ mod tests {
     #[test]
     fn a_configured_gantry_costs_the_plans_moves_and_predicts_a_rate() {
         let mut cfg = as_built_config(profile());
-        cfg.datum_mode = Some(3);
+        cfg.homing = Some(HomingConfig { mode: DatumMode::IndexOnlyReverse, creep_mm_s: 5.0 });
         cfg.scale = PulseScale::measured(100.0, 1.0, "2026-10-05").expect("positive");
         // Two 100 mm hops, which at 400 mm/s and 4000 mm/s² cost real time.
         let program =
@@ -292,7 +340,7 @@ mod tests {
     #[test]
     fn a_target_outside_the_envelope_is_reported_once_and_never_sent() {
         let mut cfg = as_built_config(profile());
-        cfg.datum_mode = Some(3);
+        cfg.homing = Some(HomingConfig { mode: DatumMode::IndexOnlyReverse, creep_mm_s: 5.0 });
         let program =
             program_of(&[Pose::new(-900.0, 0.0, 0.0, 0.0), Pose::new(-900.0, 0.0, 0.0, 0.0)]);
         let s = zmc_dry_run(&program, 0, cfg);

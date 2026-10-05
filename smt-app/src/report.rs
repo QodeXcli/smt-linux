@@ -223,6 +223,10 @@ impl RunReport {
             line(format!("  scale: {}", z.scale));
             line(format!("  commanded motion: {:.3} s", z.commanded_motion_s));
             line(format!("  throughput: {}", z.predicted_throughput));
+            for t in &z.axis_types {
+                line(format!("  {t}"));
+            }
+            line(format!("  ⚠ travel limits: {}", z.limit_inputs));
             line(format!("  ⚠ racking: {}", z.racking));
             if z.limit_refusals > 0 {
                 line(format!(

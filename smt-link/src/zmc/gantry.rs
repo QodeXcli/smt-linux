@@ -36,7 +36,9 @@
 use smt_contract::safety_state::SafetyResidual;
 
 use super::scale::{DeltaGear, PulseScale};
-use super::zbasic::{AxisParam, ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError};
+use super::zbasic::{
+    AxisParam, AxisType, DatumMode, StopMode, ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError,
+};
 
 /// Which controller axis carries which part of the gantry.
 ///
@@ -177,6 +179,53 @@ pub enum RackingWatch {
     },
 }
 
+/// Which controller inputs carry the travel-limit and datum switches.
+///
+/// ⚠⚠ `docs/HARDWARE-FINDINGS.md` §11.5: *the switches must reach the `ZMC`'s inputs and
+/// something must act on them.* Writing `FWD_IN` / `REV_IN` is the "something" — it is how
+/// the controller is made to enforce a travel limit at all. The wiring is not ours, and
+/// until it exists this is [`LimitInputs::NotWired`], which is "cannot see", not "clear".
+///
+/// ⚠ Separate from the **soft** limits (`FS_LIMIT` / `RS_LIMIT`), which
+/// [`Gantry::configure`] also writes. A soft limit is a number the controller compares
+/// against its own `DPOS`; it does not survive a lost step or a wrong scale. A switch does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitInputs {
+    /// ⚠⚠ Nothing is wired, so the controller enforces no switch limit. This is the
+    /// machine today, at both ends of the chain: `P2-15`/`P2-16`/`P2-17` are `0` on the
+    /// drive and the `ZMC`'s 24 inputs read nothing.
+    NotWired,
+    /// Switches are wired to these input numbers.
+    Wired {
+        /// The input carrying the forward travel limit.
+        fwd_in: u8,
+        /// The input carrying the reverse travel limit.
+        rev_in: u8,
+        /// The input carrying the datum (home) switch, if one is fitted. `None` means
+        /// homing cannot use a switch-then-index mode.
+        datum_in: Option<u8>,
+    },
+}
+
+impl LimitInputs {
+    /// Whether a datum switch is available for a switch-then-index homing mode.
+    #[must_use]
+    pub const fn has_datum_switch(self) -> bool {
+        matches!(self, LimitInputs::Wired { datum_in: Some(_), .. })
+    }
+}
+
+/// How this gantry homes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HomingConfig {
+    /// The `DATUM` mode. ⚠ Zmotion recommends the switch-then-index modes (`5`/`6`) as
+    /// the precise ones, and this machine's `ATYPE = 7` is what permits them.
+    pub mode: DatumMode,
+    /// The crawl speed for the second phase, mm/s. Small by design: it is the speed the
+    /// axis lands on its zero point at.
+    pub creep_mm_s: f64,
+}
+
 /// Everything the gantry needs before it can be configured.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GantryConfig {
@@ -198,9 +247,10 @@ pub struct GantryConfig {
     pub y2_gear: Option<DeltaGear>,
     /// Whether racking can be watched. [`RackingWatch::NotFitted`] on this machine.
     pub racking: RackingWatch,
-    /// The `DATUM` mode the commissioning engineer chose for homing, if homing is
-    /// configured at all.
-    pub datum_mode: Option<u8>,
+    /// Which inputs carry the limit and datum switches.
+    pub limit_inputs: LimitInputs,
+    /// How this gantry homes, if homing is configured at all.
+    pub homing: Option<HomingConfig>,
     /// Where the gantry parks after homing — the **initial stop position** the vendor
     /// firmware used to supply (`docs/udp-protocol.md` §10.37).
     pub initial_stop_mm: Option<(f64, f64)>,
@@ -360,6 +410,31 @@ pub enum GantryError {
     },
     /// Homing was asked for and no `DATUM` mode is configured.
     HomingNotConfigured,
+    /// An axis's `ATYPE` is not a pulse+direction type, so it cannot drive a Delta in
+    /// `PT` mode — the question `docs/HARDWARE-FINDINGS.md` §15.6 raised.
+    ///
+    /// ⚠ Checked **before** any move, because an `ATYPE` selecting the wrong pulse format
+    /// moves a motor in a way nobody predicted.
+    WrongAxisType {
+        /// Which axis.
+        axis: ZmcAxis,
+        /// What its `ATYPE` decodes to.
+        found: AxisType,
+    },
+    /// The configured `DATUM` mode reads the `Z` signal, and the axis's `ATYPE` has no
+    /// index input (`4` or `7`). The axis would search for a signal it cannot see.
+    HomingNeedsIndexInput {
+        /// Which axis.
+        axis: ZmcAxis,
+        /// What its `ATYPE` decodes to.
+        found: AxisType,
+    },
+    /// The configured `DATUM` mode runs to a datum switch first, and no input carries one.
+    ///
+    /// ⚠⚠ This is the dangerous one: a switch-then-index home with no switch wired runs
+    /// the axis at full `SPEED` toward the end of its travel with nothing to stop it, on
+    /// a machine where `NoControllerSideTravelLimit` holds at both ends of the chain.
+    HomingNeedsDatumSwitch,
     /// The gantry has not been homed, and the operation needs a known origin.
     NotHomed,
     /// A live gantry was asked to assume its origin instead of homing to it.
@@ -390,6 +465,13 @@ impl GantryError {
             GantryError::MotionTimeout { .. } => "an axis never reported idle",
             GantryError::Racked { .. } => "the gantry is racked",
             GantryError::HomingNotConfigured => "no DATUM mode is configured",
+            GantryError::WrongAxisType { .. } => "an axis ATYPE is not a pulse axis",
+            GantryError::HomingNeedsIndexInput { .. } => {
+                "the homing mode needs a Z signal the axis ATYPE cannot see"
+            }
+            GantryError::HomingNeedsDatumSwitch => {
+                "the homing mode needs a datum switch and none is wired"
+            }
             GantryError::NotHomed => "the gantry has not been homed",
             GantryError::LiveRequiresRealHoming => "a live gantry cannot assume its origin",
         }
@@ -413,6 +495,26 @@ impl core::fmt::Display for GantryError {
             GantryError::HomingNotConfigured => {
                 write!(f, "no DATUM mode is configured, so homing cannot be commanded")
             }
+            GantryError::WrongAxisType { axis, found } => write!(
+                f,
+                "axis {axis} reports ATYPE {} ({}), which emits no pulse+direction train",
+                match found {
+                    AxisType::Other(c) => *c,
+                    _ => -1,
+                },
+                found.describe()
+            ),
+            GantryError::HomingNeedsIndexInput { axis, found } => write!(
+                f,
+                "the DATUM mode reads the Z signal, but axis {axis} is {} — ATYPE 4 or 7 \
+                 is required",
+                found.describe()
+            ),
+            GantryError::HomingNeedsDatumSwitch => write!(
+                f,
+                "the DATUM mode runs to a datum switch first and no input carries one; \
+                 homing would run the axis into the end of its travel"
+            ),
             GantryError::NotHomed => write!(f, "the gantry has not been homed"),
             GantryError::LiveRequiresRealHoming => {
                 write!(f, "a live gantry cannot assume its origin; configure a DATUM mode and home")
@@ -509,15 +611,66 @@ impl<C: ZmcConsole> Gantry<C> {
         let x_env = self.config.x;
         let y_env = self.config.y;
 
+        let homing = self.config.homing;
+        let limit_inputs = self.config.limit_inputs;
+
         for (axis, env) in [(x_axis, x_env), (y_axes[0], y_env), (y_axes[1], y_env)] {
+            // ATYPE first, and as a *refusal*: §2.2.8 — "an axis that does nothing is
+            // unconfigured, not broken" — and §15.6's worry is the other half, that an
+            // axis configured as the wrong pulse format moves unpredictably. This project
+            // reads the value rather than writing one: ATYPE is how the machine is wired,
+            // not a preference, and overwriting a correct value with an assumed one is
+            // exactly the fabricated calibration CLAUDE.md forbids.
+            let found = AxisType::from_code(self.read_atype(axis)?);
+            if !found.emits_pulse_direction() {
+                return Err(GantryError::WrongAxisType { axis, found });
+            }
+
             self.console.write(AxisParam::Units, axis, 1.0)?;
             self.console.write(AxisParam::Speed, axis, p.speed_mm_s * scale.pulses_per_mm())?;
             self.console.write(AxisParam::Accel, axis, p.accel_mm_s2 * scale.pulses_per_mm())?;
             self.console.write(AxisParam::Decel, axis, p.decel_mm_s2 * scale.pulses_per_mm())?;
             self.console.write(AxisParam::FsLimit, axis, scale.mm_to_units(env.max_mm))?;
             self.console.write(AxisParam::RsLimit, axis, scale.mm_to_units(env.min_mm))?;
+
+            if let Some(h) = homing {
+                self.console.write(AxisParam::Creep, axis, h.creep_mm_s * scale.pulses_per_mm())?;
+            }
+
+            // ⚠ The only thing that makes the controller enforce a travel limit from a
+            // switch. Where nothing is wired, nothing is written: a `FWD_IN` pointing at
+            // an input that carries no switch is worse than none, because it reads as
+            // configured.
+            if let LimitInputs::Wired { fwd_in, rev_in, datum_in } = limit_inputs {
+                self.console.write(AxisParam::FwdIn, axis, f64::from(fwd_in))?;
+                self.console.write(AxisParam::RevIn, axis, f64::from(rev_in))?;
+                if let Some(d) = datum_in {
+                    self.console.write(AxisParam::DatumIn, axis, f64::from(d))?;
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Read an axis's `ATYPE` as an integer code.
+    fn read_atype(&mut self, axis: ZmcAxis) -> Result<i32, GantryError> {
+        let v = self.console.read(AxisParam::Atype, axis)?;
+        // A non-integral or out-of-range ATYPE is not a code this table can decode; it is
+        // reported as an unnamed type rather than rounded into a neighbouring meaning.
+        Ok(if v.is_finite() && v.abs() < f64::from(i32::MAX) { v as i32 } else { -1 })
+    }
+
+    /// What each gantry axis's `ATYPE` decodes to, for the report.
+    ///
+    /// # Errors
+    /// Whatever the console returns.
+    pub fn axis_types(&mut self) -> Result<[(ZmcAxis, AxisType); 3], GantryError> {
+        let axes = self.config.axes.all();
+        let mut out = [(axes[0], AxisType::Virtual); 3];
+        for (slot, axis) in out.iter_mut().zip(axes) {
+            *slot = (axis, AxisType::from_code(self.read_atype(axis)?));
+        }
+        Ok(out)
     }
 
     /// Home the gantry, then move to the initial stop position if one is configured.
@@ -531,7 +684,24 @@ impl<C: ZmcConsole> Gantry<C> {
     /// [`GantryError::HomingNotConfigured`] when no `DATUM` mode has been chosen, and
     /// whatever the console or the wait returns.
     pub fn home(&mut self) -> Result<(), GantryError> {
-        let mode = self.config.datum_mode.ok_or(GantryError::HomingNotConfigured)?;
+        let homing = self.config.homing.ok_or(GantryError::HomingNotConfigured)?;
+        let mode = homing.mode;
+
+        // ⚠⚠ Both checks happen before the first DATUM, not after it fails. A
+        // switch-then-index home with no switch wired runs the axis at full SPEED toward
+        // the end of its travel, and nothing on this machine stops it.
+        if mode.needs_datum_switch() && !self.config.limit_inputs.has_datum_switch() {
+            return Err(GantryError::HomingNeedsDatumSwitch);
+        }
+        if mode.needs_index_input() {
+            for axis in self.config.axes.all() {
+                let found = AxisType::from_code(self.read_atype(axis)?);
+                if !found.has_index_input() {
+                    return Err(GantryError::HomingNeedsIndexInput { axis, found });
+                }
+            }
+        }
+
         for axis in self.config.axes.all() {
             self.console.execute(&ZmcCommand::Base { axis })?;
             self.console.execute(&ZmcCommand::Datum { mode })?;
@@ -618,10 +788,10 @@ impl<C: ZmcConsole> Gantry<C> {
     /// Whatever the console returns. A failure here is the worst error in this crate: the
     /// host asked the machine to stop and cannot show that it did.
     pub fn stop(&mut self) -> Result<(), GantryError> {
-        self.console.execute(&ZmcCommand::RapidStop { mode: 2 })?;
+        self.console.execute(&ZmcCommand::RapidStop { mode: StopMode::CurrentAndBuffer })?;
         for axis in self.config.axes.all() {
             self.console.execute(&ZmcCommand::Base { axis })?;
-            self.console.execute(&ZmcCommand::Cancel { mode: 2 })?;
+            self.console.execute(&ZmcCommand::Cancel { mode: StopMode::CurrentAndBuffer })?;
         }
         // Position after a stop mid-move is not what was commanded.
         self.commanded = None;
@@ -681,7 +851,8 @@ mod tests {
             y1_gear: Some(DeltaGear::FACTORY_DEFAULT),
             y2_gear: Some(DeltaGear::FACTORY_DEFAULT),
             racking: RackingWatch::NotFitted,
-            datum_mode: Some(3),
+            limit_inputs: LimitInputs::Wired { fwd_in: 0, rev_in: 1, datum_in: Some(2) },
+            homing: Some(HomingConfig { mode: DatumMode::SwitchThenIndexReverse, creep_mm_s: 5.0 }),
             initial_stop_mm: Some((-10.0, -10.0)),
         }
     }
@@ -692,7 +863,8 @@ mod tests {
             scale: PulseScale::migrated_legacy(),
             y1_gear: None,
             y2_gear: None,
-            datum_mode: None,
+            limit_inputs: LimitInputs::NotWired,
+            homing: None,
             initial_stop_mm: None,
             ..measured_config()
         }
@@ -820,6 +992,106 @@ mod tests {
         let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
         g.configure().expect("configure");
         assert!(matches!(g.move_to(-10.0, -10.0), Err(GantryError::NotHomed)));
+    }
+
+    #[test]
+    fn an_axis_that_is_not_a_pulse_axis_is_refused_before_any_move() {
+        // §15.6's worry, as a check: a bus or virtual ATYPE cannot drive a Delta in PT
+        // mode, and configure finds out by reading rather than by moving.
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        let x = g.config().axes.x;
+        g.console.force_atype(x, 65.0);
+        let err = g.configure().expect_err("a bus axis is not a pulse axis");
+        assert!(matches!(err, GantryError::WrongAxisType { found: AxisType::Other(65), .. }));
+    }
+
+    #[test]
+    fn configure_reads_atype_and_never_writes_it() {
+        // ATYPE is how the machine is wired, not a preference. Overwriting a correct
+        // value with an assumed one is a fabricated calibration.
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        g.configure().expect("configure");
+        assert!(
+            !g.console()
+                .transcript()
+                .iter()
+                .any(|t| t.sent.starts_with("ATYPE(") && t.sent.contains('=')),
+            "configure wrote ATYPE"
+        );
+        assert!(g.console().transcript().iter().any(|t| t.sent == "?ATYPE(0)"));
+    }
+
+    #[test]
+    fn the_as_found_atype_decodes_to_the_type_that_permits_precise_homing() {
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        for (_, t) in g.axis_types().expect("read") {
+            assert_eq!(t, AxisType::PulseDirWithIndex);
+            assert!(t.has_index_input());
+        }
+    }
+
+    #[test]
+    fn configure_writes_the_limit_inputs_that_make_the_controller_enforce_a_limit() {
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        g.configure().expect("configure");
+        for axis in g.config().axes.all() {
+            assert_eq!(g.console.read(AxisParam::FwdIn, axis).expect("read"), 0.0);
+            assert_eq!(g.console.read(AxisParam::RevIn, axis).expect("read"), 1.0);
+            assert_eq!(g.console.read(AxisParam::DatumIn, axis).expect("read"), 2.0);
+        }
+    }
+
+    #[test]
+    fn with_nothing_wired_no_limit_input_is_written_at_all() {
+        // A FWD_IN pointing at an input that carries no switch reads as configured and
+        // enforces nothing, which is worse than leaving it unset.
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), as_found_config());
+        g.configure().expect("configure");
+        assert!(
+            !g.console().transcript().iter().any(|t| t.sent.starts_with("FWD_IN")
+                || t.sent.starts_with("REV_IN")
+                || t.sent.starts_with("DATUM_IN")),
+            "a limit input was written with nothing wired"
+        );
+        // And the controller still reads "no input assigned".
+        assert_eq!(g.console.read(AxisParam::FwdIn, g.config().axes.x).expect("read"), -1.0);
+    }
+
+    #[test]
+    fn a_switch_then_index_home_with_no_switch_wired_is_refused() {
+        // ⚠⚠ The dangerous case: it would run the axis at full SPEED toward the end of
+        // its travel with nothing on this machine to stop it.
+        let mut cfg = measured_config();
+        cfg.limit_inputs = LimitInputs::NotWired;
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), cfg);
+        g.configure().expect("configure");
+        assert!(matches!(g.home(), Err(GantryError::HomingNeedsDatumSwitch)));
+        assert!(!g.is_homed());
+    }
+
+    #[test]
+    fn a_z_signal_home_on_an_axis_with_no_index_input_is_refused() {
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        g.configure().expect("configure");
+        // ATYPE 1 is a pulse axis, so configure passes — but it cannot see a Z signal.
+        g.console.force_atype(g.config().axes.y2, 1.0);
+        let err = g.home().expect_err("no index to home on");
+        assert!(matches!(
+            err,
+            GantryError::HomingNeedsIndexInput { found: AxisType::PulseDir, .. }
+        ));
+        assert!(!g.is_homed());
+    }
+
+    #[test]
+    fn configure_writes_the_creep_speed_homing_lands_on_its_zero_at() {
+        let mut g = Gantry::dry_run(SimulatedZmc::new(), measured_config());
+        g.configure().expect("configure");
+        let creep = g.console.read(AxisParam::Creep, g.config().axes.x).expect("read");
+        // 5 mm/s at the measured 1000 pulses/mm.
+        assert!(creep > 0.0, "CREEP was left at 0, so homing would never crawl");
+        let scale = g.config().scale.clone();
+        assert!((scale.units_to_mm(creep) - 5.0).abs() < 1e-6);
     }
 
     #[test]

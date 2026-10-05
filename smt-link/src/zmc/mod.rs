@@ -29,15 +29,31 @@
 //! the target host**, and nothing in this workspace needs a hardware library to build or
 //! test. It is the same shape `transport::ByteTransport` already uses for the serial port.
 //!
-//! ## ⚠ The command grammar is inferred, and that is the point of the dry run
+//! ## ✓ The grammar, checked against Zmotion's own documentation — 2026-10-05
 //!
-//! The verbs here — `ATYPE`, `BASE`, `UNITS`, `SPEED`, `MOVE`, `MOVEABS`, `DPOS`, `MPOS`,
-//! `AXISSTATUS`, `DATUM`, `CANCEL`, `RAPIDSTOP` — are the ones the `ZMC` hardware manual
-//! names, and `?` as the query prefix is its own `?*SETCOM` / `?*VERSION` convention. The
-//! **ZBasic software manual is not held by this project**, so the exact argument forms are
-//! read from examples, not from a specification. [`zbasic::ZmcCommand::render`] is
-//! therefore public and total: every byte this module would send can be printed, reviewed
-//! and diffed against `ZDevelop`'s own terminal **before** a controller sees it.
+//! This module was written against the `ZMC` **hardware** manual's examples, with the
+//! ZBasic **software** manual not in hand. On 2026-10-05 the four readings that mattered
+//! were checked against Zmotion's published documentation, and all four held:
+//!
+//! | reading | status |
+//! |---|---|
+//! | `ATYPE = 7` is a pulse+direction axis | ✓ **and more**: `7` is pulse+direction **with the `EZ` index input**. See [`zbasic::AxisType`] |
+//! | `CANCEL(2)` / `RAPIDSTOP(2)` stop current **and** buffered motion | ✓ and both verbs share four modes; `RAPIDSTOP` applies to every axis. See [`zbasic::StopMode`] |
+//! | `IDLE` is non-zero when motion has ended | ✓ `0` while moving, `-1` when done |
+//! | `DATUM(mode)` homes **one** axis, so a gantry needs one call per axis | ✓ and it zeroes that axis's `DPOS` |
+//!
+//! ✓✓ The `ATYPE` answer closes `docs/HARDWARE-FINDINGS.md` §15.6, which recorded the
+//! value as *"reported as read, not as understood"*, and §15.7's conditional with it: the
+//! `EZ` input is exactly what the precise switch-then-index homing modes need, so **this
+//! machine's as-found axis type is the one that permits them** ([`zbasic::DatumMode`]).
+//!
+//! ⚠ **Provenance, stated precisely.** The table came from Zmotion's own published
+//! documentation reached through search, **not** from the manual PDF in this repository —
+//! the vendor's site is unreachable from this environment, so nothing was quoted from a
+//! file anyone here can open. That is better than a gloss and weaker than a citation.
+//! [`zbasic::ZmcCommand::render`] stays public and total for exactly that reason: every
+//! byte this module would send can be printed and diffed against `ZDevelop`'s own
+//! terminal **before** a controller sees it. See `docs/zmc-motion.md`.
 //!
 //! ## ⚠⚠ Safety — this is a motion path, so the residuals are restated
 //!
@@ -53,8 +69,12 @@
 //!   never "sees nothing".
 //! * **Travel limits are unenforced at both ends.** `P2-15`/`P2-16`/`P2-17` are `0` on
 //!   the drive under test, and the `ZMC`'s soft limits read `±200,000,000`, which is off
-//!   in practice. [`gantry::Gantry::configure`] writes real soft limits; it cannot create
-//!   a hardware limit that is not wired.
+//!   in practice. [`gantry::Gantry::configure`] writes real soft limits **and** the
+//!   `FWD_IN` / `REV_IN` switch inputs that are the only thing making the controller
+//!   enforce a limit from a switch at all. ⚠⚠ It cannot wire a switch that is not wired:
+//!   with [`gantry::LimitInputs::NotWired`] it writes no input rather than pointing one at
+//!   an input that carries nothing, because a configured-looking limit that enforces
+//!   nothing is worse than an unset one.
 //! * **`AXIS_ENABLE` read `1` on all four axes.** If pin 3 is wired to the drives' `SON`,
 //!   the drives are energised now. That is a hazard this module can describe and not one
 //!   it can remove.
@@ -74,7 +94,7 @@ pub mod sim;
 /// The gantry: X, and Y1/Y2 as a commanded pair.
 pub mod gantry;
 
-pub use gantry::{Gantry, GantryError, MotionMode};
+pub use gantry::{Gantry, GantryError, HomingConfig, LimitInputs, MotionMode};
 pub use scale::{DeltaGear, PulseScale, ScaleSource};
 pub use sim::SimulatedZmc;
-pub use zbasic::{ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError};
+pub use zbasic::{AxisType, DatumMode, StopMode, ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError};

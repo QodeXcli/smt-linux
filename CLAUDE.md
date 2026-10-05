@@ -342,10 +342,22 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   `MOTION-CONTROLLER-SELECTION.md` §14's "the headers, or nothing" stands); `scale` carries
   pulses/mm with its provenance and refuses to call an unmeasured figure authoritative; `sim` is
   a four-axis controller in memory with trapezoidal move timing; `gantry` is X with **Y1/Y2 as a
-  commanded pair**, plus homing, the initial stop position, real soft limits, and a stop that is
-  never gated. Live motion needs a `LivePermit`, which reports **every** unmet precondition and
-  has no `force`. ⚠ The grammar is inferred — diff `smt zmc-dry-run`'s transcript against
-  `ZDevelop`'s terminal before a controller sees it. See `docs/zmc-motion.md`.
+  commanded pair**, plus homing, the initial stop position, real soft limits, the `FWD_IN` /
+  `REV_IN` switch-limit inputs, and a stop that is never gated. Live motion needs a
+  `LivePermit`, which reports **every** unmet precondition and has no `force`.
+  See `docs/zmc-motion.md`.
+  - ✓✓ **`ATYPE = 7` is understood as of 2026-10-05**, which closes
+    `docs/HARDWARE-FINDINGS.md` §15.6 and §15.7's conditional: `7` is pulse + direction **with
+    the `EZ` index input** — correct for a `PT`-mode Delta, and the axis type the precise
+    switch-then-index homing modes require. `AxisType`, `DatumMode` and `StopMode` are typed;
+    `configure` **reads** `ATYPE` and refuses a non-pulse axis, and never writes it.
+    ⚠ Provenance is Zmotion's published documentation via search, not a manual in this repo —
+    the ZBasic PDF supplied on 2026-10-05 was a **different ZBasic** (a 1987 Zedcor BASIC
+    compiler, a name collision with no motion content). So the transcript diff against
+    `ZDevelop`'s own terminal stays the check before the first live command.
+  - ⚠⚠ `home` refuses **before the first `DATUM`** when the mode needs a `Z` signal the axis
+    cannot see, or a datum switch no input carries — the latter would run an axis at full
+    `SPEED` into the end of its travel on a machine with no hardware limit at either end.
 - `smt_link::stop` (2026-10-05) — closes the gap this file names: one stop fanned out to all
   three controllers, every target attempted whatever any one of them does, and "accepted by two
   of three" representable. A failed send is recorded as **unknown**, never as "did not stop".

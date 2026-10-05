@@ -25,7 +25,15 @@
 
 use std::collections::BTreeMap;
 
-use super::zbasic::{AxisParam, ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError};
+use super::zbasic::{AxisParam, StopMode, ZmcAxis, ZmcCommand, ZmcConsole, ZmcConsoleError};
+
+/// Whether a `CANCEL` / `RAPIDSTOP` mode ends the move that is running now.
+const fn ends_current_move(mode: StopMode) -> bool {
+    matches!(
+        mode,
+        StopMode::CurrentOnly | StopMode::CurrentAndBuffer | StopMode::AbortPulsesImmediately
+    )
+}
 
 /// One entry in the dry run's transcript.
 #[derive(Debug, Clone, PartialEq)]
@@ -53,6 +61,10 @@ struct SimAxis {
     rs_limit: f64,
     enabled: f64,
     status: f64,
+    creep: f64,
+    datum_in: f64,
+    fwd_in: f64,
+    rev_in: f64,
     /// Virtual time at which the axis finishes its current move.
     busy_until_ns: u64,
 }
@@ -73,6 +85,12 @@ impl Default for SimAxis {
             rs_limit: -200_000_000.0,
             enabled: 1.0,
             status: 0.0,
+            creep: 0.0,
+            // -1 is the controller's "no input assigned", which is what ALM_IN read on
+            // 2026-09-21 and what every limit input on this machine still reads.
+            datum_in: -1.0,
+            fwd_in: -1.0,
+            rev_in: -1.0,
             busy_until_ns: 0,
         }
     }
@@ -118,6 +136,17 @@ impl SimulatedZmc {
     /// "the command ran and the reply was lost".
     pub fn drop_link(&mut self) {
         self.link_down = true;
+    }
+
+    /// Force an axis's `ATYPE`, to rehearse a controller configured differently.
+    ///
+    /// Not a `write`: this project never writes `ATYPE` (it is how the machine is wired,
+    /// not a preference), so the only way to put a different one in front of the gantry is
+    /// to set it on the simulated controller directly.
+    pub fn force_atype(&mut self, axis: ZmcAxis, atype: f64) {
+        if let Some(a) = self.axes.get_mut(&axis.index()) {
+            a.atype = atype;
+        }
     }
 
     /// The transcript, in order.
@@ -239,6 +268,10 @@ impl ZmcConsole for SimulatedZmc {
                         AxisParam::Decel => a.decel,
                         AxisParam::FsLimit => a.fs_limit,
                         AxisParam::RsLimit => a.rs_limit,
+                        AxisParam::Creep => a.creep,
+                        AxisParam::DatumIn => a.datum_in,
+                        AxisParam::FwdIn => a.fwd_in,
+                        AxisParam::RevIn => a.rev_in,
                         AxisParam::Idle => 0.0,
                     };
                     Ok(format!("{v}"))
@@ -254,6 +287,10 @@ impl ZmcConsole for SimulatedZmc {
                     AxisParam::Decel => a.decel = *value,
                     AxisParam::FsLimit => a.fs_limit = *value,
                     AxisParam::RsLimit => a.rs_limit = *value,
+                    AxisParam::Creep => a.creep = *value,
+                    AxisParam::DatumIn => a.datum_in = *value,
+                    AxisParam::FwdIn => a.fwd_in = *value,
+                    AxisParam::RevIn => a.rev_in = *value,
                     AxisParam::Dpos
                     | AxisParam::Mpos
                     | AxisParam::AxisStatus
@@ -284,15 +321,22 @@ impl ZmcConsole for SimulatedZmc {
                 a.busy_until_ns = 0;
                 Ok(String::new())
             }
-            ZmcCommand::Cancel { .. } => {
-                let now = self.now_ns;
-                self.axis_mut(self.base)?.busy_until_ns = now;
+            ZmcCommand::Cancel { mode } => {
+                // Only the modes that clear the *current* move end it. CANCEL(1) clears
+                // the buffer and lets the current move finish, so the axis stays busy —
+                // modelling that is the difference between a stop and a near-stop.
+                if ends_current_move(*mode) {
+                    let now = self.now_ns;
+                    self.axis_mut(self.base)?.busy_until_ns = now;
+                }
                 Ok(String::new())
             }
-            ZmcCommand::RapidStop { .. } => {
-                let now = self.now_ns;
-                for a in self.axes.values_mut() {
-                    a.busy_until_ns = now;
+            ZmcCommand::RapidStop { mode } => {
+                if ends_current_move(*mode) {
+                    let now = self.now_ns;
+                    for a in self.axes.values_mut() {
+                        a.busy_until_ns = now;
+                    }
                 }
                 Ok(String::new())
             }
@@ -415,7 +459,7 @@ mod tests {
             z.execute(&ZmcCommand::Base { axis: axis(n) }).expect("base");
             z.execute(&ZmcCommand::MoveAbs { units: 1_000_000.0 }).expect("move");
         }
-        z.execute(&ZmcCommand::RapidStop { mode: 2 }).expect("stop");
+        z.execute(&ZmcCommand::RapidStop { mode: StopMode::CurrentAndBuffer }).expect("stop");
         for n in 0..3 {
             let before = z.elapsed_ns();
             z.read(AxisParam::Idle, axis(n)).expect("idle");

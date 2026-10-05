@@ -1262,3 +1262,78 @@ project's problem now, per §11.5: the vendor's `ok`-handshake parameter push
 ### What changed in the register
 
 Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+
+## 2026-10-05 (later) — `ATYPE = 7` is understood, and the switch-limit path exists in software
+
+**No hardware change.** `SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring,
+no external device monitoring, no guard interlock, and an E-stop that needs a person. Nothing
+below softens or drops a `⚠`; two of them get *less* soft, and one open question closes.
+
+### ✓✓ The axis-type question is answered, and the answer is the good one
+
+`docs/HARDWARE-FINDINGS.md` §15.6 recorded `ATYPE = 7` as **"reported as read, not as
+understood"**, with the hazard stated plainly: an `ATYPE` selecting the wrong pulse format moves
+a motor in a way nobody predicted. Checked against Zmotion's own published documentation:
+
+**`7` = pulse + direction output, with the `EZ` (Z-phase index) input.**
+
+So the pulse format is correct for a Delta in `PT` mode (`P1-01 = 0`, `P1-00 = 2`), and the
+hazard §15.6 named does not apply to this value. ✓ That also closes **§15.7's conditional**:
+Z-signal homing requires `ATYPE` `4` or `7`, so the index-pulse homing §15.7 hoped for is
+available on this machine's as-found configuration rather than hypothetical.
+
+⚠ **Provenance, because it decides how much weight this carries.** The value table came from
+Zmotion's published documentation reached through search; the vendor's site is unreachable from
+this environment, and the manual the owner sent on 2026-10-05 was a **different ZBasic** — a
+1987 Zedcor BASIC compiler, a name collision with no motion content. So this is better than a
+gloss and weaker than a citation, and the mitigation stands unchanged: `ZmcCommand::render` is
+public and total, and the transcript is diffed against `ZDevelop`'s own terminal before the
+first live command.
+
+`AxisType` is now a typed enum and `Gantry::configure` **reads** `ATYPE` and refuses an axis
+that is not a pulse type (`GantryError::WrongAxisType`), before any move. It never writes it:
+`ATYPE` is how the machine is wired, not a preference.
+
+### ✓ The switch-limit path now exists in software — and says so when it is empty
+
+`FWD_IN` / `REV_IN` / `DATUM_IN` are what make the `ZMC` enforce a travel limit from a switch.
+`docs/HARDWARE-FINDINGS.md` §11.5 said *the switches must reach the `ZMC`'s inputs and something
+must act on them*; setting these is the "something", and `Gantry::configure` sets them.
+
+⚠⚠ **`NoControllerSideTravelLimit` is unchanged.** Nothing is wired. `LimitInputs::NotWired` is
+the machine today, and `configure` then writes **no** input at all rather than pointing one at
+an input that carries nothing — a limit that reads as configured and enforces nothing is worse
+than an unset one, and the dry-run report prints the state in full:
+
+> ⚠ travel limits: NOT WIRED — the controller enforces no switch limit, and the drive's own
+> P2-15/16/17 are 0, so no hardware travel limit exists at either end of the chain
+
+### ⚠⚠ Two homing refusals, one of which is a real hazard
+
+Both are checked **before the first `DATUM`**, not after one fails:
+
+1. `HomingNeedsIndexInput` — the configured mode reads the `Z` signal and the axis's `ATYPE`
+   cannot see one. The axis would search for a signal that does not exist.
+2. `HomingNeedsDatumSwitch` — the configured mode runs to a datum switch first and **no input
+   carries one**. This is the dangerous one: a switch-then-index home with no switch wired runs
+   the axis at full `SPEED` toward the end of its travel, and nothing on this machine stops it.
+   Refused, with both `Y` couplings irrelevant to the point — it is true of `X` alone.
+
+A `DatumMode` this project does not name answers `false` to both questions. "Unknown" must not
+become "needs nothing", so an unnamed mode is reported rather than validated.
+
+### ✓ The stop verb, confirmed and narrowed
+
+`CANCEL` and `RAPIDSTOP` share four modes. `RAPIDSTOP(2)` — cancel current **and** buffered
+motion, decelerating — is what this software sends, and it applies to every axis without a
+`BASE`, which is the property that matters: a stop must not depend on which axis was most
+recently selected.
+
+⚠ Mode `3` interrupts the pulse train with **no deceleration**. It is named in `StopMode` so the
+distinction is on the record and is deliberately not what `Gantry::stop` sends: cutting pulses
+mid-move on a servo-driven gantry abandons the ramp, and the mechanics absorb it.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.

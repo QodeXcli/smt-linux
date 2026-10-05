@@ -10,6 +10,7 @@ use smt_app::gates::{self, GateInputs};
 use smt_app::pipeline::{self, Strategy};
 use smt_app::report::{ReadinessSummary, RunReport};
 use smt_app::zmc_run;
+use smt_link::zmc::zbasic::DatumMode;
 
 #[derive(Parser)]
 #[command(
@@ -89,10 +90,14 @@ enum Command {
         /// Gantry acceleration and deceleration, mm/s².
         #[arg(long, default_value_t = 4_000.0)]
         accel_mm_s2: f64,
-        /// The `DATUM` mode to home with. Omitted means homing is not configured, which
-        /// is the machine's state today and is reported rather than guessed.
+        /// The `DATUM` mode to home with (Zmotion recommends 5 or 6, the switch-then-index
+        /// pair; 1 and 2 are index-only). Omitted means homing is not configured, which is
+        /// the machine's state today and is reported rather than guessed.
         #[arg(long)]
         datum_mode: Option<u8>,
+        /// Homing crawl speed, mm/s — the speed the axis lands on its zero point at.
+        #[arg(long, default_value_t = 5.0)]
+        creep_mm_s: f64,
     },
     /// Evaluate every production gate; refuse unless all pass. Never opens a port on
     /// a refusal.
@@ -174,7 +179,7 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             report.dry_run =
                 Some(pipeline::udp_run(*ip, *cycles).map_err(pipeline::PipelineError::LinkIo)?);
         }
-        Command::ZmcDryRun { strategy, speed_mm_s, accel_mm_s2, datum_mode } => {
+        Command::ZmcDryRun { strategy, speed_mm_s, accel_mm_s2, datum_mode, creep_mm_s } => {
             report.command = "zmc-dry-run".into();
             let job = pipeline::load_job(&cfg.job_file)?;
             report.job = Some(pipeline::summarize_job(&job));
@@ -189,7 +194,18 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
                 decel_mm_s2: *accel_mm_s2,
             };
             let mut gantry_cfg = zmc_run::as_built_config(profile);
-            gantry_cfg.datum_mode = *datum_mode;
+            gantry_cfg.homing = datum_mode.map(|m| smt_link::zmc::gantry::HomingConfig {
+                // The named modes are matched; anything else is carried as the number the
+                // commissioning engineer chose rather than mapped onto a nearby meaning.
+                mode: match m {
+                    1 => DatumMode::IndexOnlyForward,
+                    2 => DatumMode::IndexOnlyReverse,
+                    5 => DatumMode::SwitchThenIndexForward,
+                    6 => DatumMode::SwitchThenIndexReverse,
+                    other => DatumMode::Other(other),
+                },
+                creep_mm_s: *creep_mm_s,
+            });
             report.zmc_dry_run =
                 Some(zmc_run::zmc_dry_run(&planned.plan.program, placed, gantry_cfg));
         }

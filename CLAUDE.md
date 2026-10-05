@@ -568,3 +568,27 @@ discount the `⚠`.
   scale as unmeasured and racking as undetected — such a command would refuse on every run
   today. ⚠ A still host is not a still machine: a controller already running a stored `BAS`
   program moves regardless of what this host sends.
+- `smt-ui` + `smt_app::console` + `smt console` (2026-10-05) — the operator console, served at
+  `http://127.0.0.1:8740`: Persian and right-to-left, two camera panes, the controls grouped by
+  subsystem with **an explanation beside every one of them**, the pick-and-place program with
+  its commanded cycle time and throughput, an ordered "what to do next" list, and a stop button
+  that is never disabled. The server is `std::net` only — no web framework and no GUI toolkit,
+  for the same reason `smt-link` has no serial-port crate: the workspace stays buildable and
+  testable on any host. The front end renders `ConsoleState` and nothing else, so no label on
+  the page is one the Rust side cannot account for. See `docs/operator-console.md`.
+  - ⚠ **Binds to loopback, and `smt-ui` authenticates nothing.** A routable bind would put this
+    machine's controls on the factory network; that change belongs in
+    `docs/SAFETY-RESIDUALS.md` before it is made.
+  - ⚠ **Nothing in it moves the machine today**, and the three reasons are already on this
+    record: no UDP link to either vendor board is configured, the pulses/mm scale is
+    unmeasured, and `LivePermit` refuses. Each blocked control carries that reason beside it.
+    ⚠ **A disabled button is a courtesy, never a guard** — `MachineConsole::act` refuses a
+    blocked action by name if it is posted directly, and a test posts one.
+  - ⚠⚠ **The stop says فرستاده شد ("sent"), never "arrived."** The vendor boards speak UDP and
+    acknowledge nothing, so a datagram that left the socket is sent, not landed; every stop
+    outcome ends by naming the E-stop, and a test asserts the summary never says "arrived".
+  - ⚠ **Neither camera is live**, and each pane says so in words rather than showing a blank
+    image or a frozen frame. Live pictures need `MvCameraControl.h` and the 64-bit MVS library
+    — the same shape as the motion blocker, which closed when `zmotion.h` arrived. The
+    `/api/stream/{id}` route and the MJPEG writer are already in place behind
+    `smt_ui::FrameSource`.

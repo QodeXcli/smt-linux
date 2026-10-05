@@ -25,6 +25,8 @@
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
 pub mod config;
+/// `console`: the operator console's backend — what each control is and what it may do.
+pub mod console;
 pub mod gates;
 pub mod pipeline;
 pub mod report;

@@ -234,6 +234,7 @@ dependencies = [
  "smt-planner",
  "smt-protocol",
  "smt-supervisor",
+ "smt-ui",
  "smt-zmc-ffi",
  "toml",
 ]
@@ -292,6 +293,16 @@ version = "0.1.0"
 name = "smt-supervisor"
 version = "0.1.0"
 dependencies = [
+ "smt-contract",
+ "smt-link",
+]
+
+[[package]]
+name = "smt-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
  "smt-contract",
  "smt-link",
 ]

@@ -81,6 +81,14 @@ enum Command {
     /// Execute the plan's X/Y path against a SIMULATED `ZMC304X-1`: nothing moves, and
     /// the product is the ZBasic command transcript, the commanded cycle time, the
     /// throughput it implies, and every precondition a live run is still missing.
+    /// Open the operator console in a browser on this machine: the two camera panes, the
+    /// controls grouped by subsystem with an explanation beside each, and the
+    /// pick-and-place program. ⚠ Binds to loopback — it is not put on the factory network.
+    Console {
+        /// The port to listen on.
+        #[arg(long, default_value_t = 8740)]
+        port: u16,
+    },
     /// Read the ZMC over the real vendor library and command nothing. This is the
     /// command that diffs this project's ZBasic strings against ZDevelop's terminal.
     /// ⚠ Needs a 64-bit Windows host with zmotion.dll beside the binary.
@@ -190,6 +198,18 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             report.command = "udp-run".into();
             report.dry_run =
                 Some(pipeline::udp_run(*ip, *cycles).map_err(pipeline::PipelineError::LinkIo)?);
+        }
+        Command::Console { port } => {
+            report.command = "console".into();
+            let config = smt_ui::ServerConfig::loopback(*port);
+            // Printed, not logged: the operator needs the address to open, and this is
+            // the one subcommand that does not return until it is stopped.
+            println!("کنسول روی http://127.0.0.1:{port} باز است. برای بستن: Ctrl+C");
+            println!("⚠ فقط از همین کامپیوتر در دسترس است؛ روی شبکه کارخانه قرار نمی‌گیرد.");
+            smt_ui::serve(config, smt_app::console::MachineConsole::new(cfg.clone()))
+                .map_err(pipeline::PipelineError::LinkIo)?;
+            // Reached only when the listener ends, which it does not in normal use.
+            return Ok((report, true));
         }
         Command::ZmcProbe { address, timeout_ms } => {
             report.command = "zmc-probe".into();

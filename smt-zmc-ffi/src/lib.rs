@@ -9,7 +9,7 @@
 //!
 //! | module | holds |
 //! |---|---|
-//! | [`raw`] | the four `extern` declarations, each with its line in `zmotion.h` |
+//! | `raw` | the four `extern` declarations, each with its line in `zmotion.h` |
 //! | [`error`] | what a vendor error code means, and what a failure means for the machine |
 //! | [`ZmcLiveConsole`] | the safe wrapper and the [`smt_link::zmc::ZmcConsole`] impl |
 //!
@@ -26,7 +26,7 @@
 //! | 32-bit only | a **64-bit** `zmotion.dll` (`4.8.6.64`, `PE32+ x86-64`, 229 `ZMC_*` exports, all undecorated) |
 //! | no signatures | **`zmotion.h` itself** — 1681 lines, `extern "C"`, `typedef void* ZMC_HANDLE`, every width fixed by the header's own typedefs |
 //!
-//! ✓ §14's rule is therefore satisfied as written rather than approximated. [`raw`]
+//! ✓ §14's rule is therefore satisfied as written rather than approximated. `raw`
 //! carries each declaration with its header line number. The header is kept at
 //! `/mnt/project-files/zmotion-sdk/zmotion.h`, with a UTF-8 transcoding of its GB2312
 //! comments beside it; it is not vendored into this repository.
@@ -43,6 +43,10 @@
 //! which reports every unmet precondition and has no `force`.
 
 pub mod error;
+
+/// The four `extern` declarations. Present only where there is a library to link
+/// against: 64-bit Windows.
+#[cfg(all(windows, target_pointer_width = "64"))]
 pub mod raw;
 
 #[cfg(all(windows, target_pointer_width = "64"))]
@@ -66,7 +70,7 @@ pub use error::{describe_code, ZmcLinkError};
 pub const DEFAULT_ZMC_ADDRESS: &str = "192.168.0.11";
 
 /// A 32-bit Windows build cannot work: `zmotion.h` declares every function `__stdcall`,
-/// which [`raw`]'s `extern "C"` is only equivalent to on x86-64, and
+/// which `raw`'s `extern "C"` is only equivalent to on x86-64, and
 /// `docs/SAFETY-RESIDUALS.md` (2026-10-05, third) records why a 32-bit host is rejected
 /// outright — `CLAUDE.md` commits this project to 64-bit Hikvision and Halcon libraries
 /// in the same process as the stop path. Refuse at compile time rather than link against

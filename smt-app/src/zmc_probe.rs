@@ -22,8 +22,8 @@
 //! Single-channel safety wiring, no external device monitoring, no guard interlock, and
 //! **the E-stop needs a person**. `SafetyResidual::AS_BUILT` is unchanged by this file.
 //!
-//! ⚠ Every command this module constructs is a [`ZmcCommand::Query`] or a
-//! [`ZmcCommand::SystemQuery`], both of which `ZmcCommand::is_motive` reports as false,
+//! ⚠ Every command this module constructs is a [`ZmcCommand::Query`](smt_link::zmc::ZmcCommand::Query) or a
+//! [`ZmcCommand::SystemQuery`](smt_link::zmc::ZmcCommand::SystemQuery), both of which `ZmcCommand::is_motive` reports as false,
 //! and a test asserts that over the whole transcript. But a controller that is already
 //! running a stored `BAS` program is moving regardless of what this host sends, so a
 //! probe is not a guarantee of a still machine — only of a still *host*.

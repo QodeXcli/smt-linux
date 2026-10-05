@@ -42,8 +42,6 @@
 //!
 //! See `docs/zmc-ffi.md` and `docs/zmotion-dll-findings.md`.
 
-#![cfg(all(windows, target_pointer_width = "64"))]
-
 use core::ffi::{c_char, c_int, c_void};
 
 /// `typedef void* ZMC_HANDLE;` — `zmotion.h` line 86.

@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use smt_app::config::AppConfig;
 use smt_app::gates::{self, GateInputs};
+use smt_app::mvs_probe;
 use smt_app::pipeline::{self, Strategy};
 use smt_app::report::{ReadinessSummary, RunReport};
 use smt_app::zmc_probe;
@@ -100,6 +101,10 @@ enum Command {
         #[arg(long, default_value_t = 2000)]
         timeout_ms: u64,
     },
+    /// List the Hikvision cameras this host can see and open none of them. This is the
+    /// command that produces the two serial numbers for `smt.toml`.
+    /// ⚠ Needs a 64-bit Windows host with the MVS runtime installed.
+    MvsProbe,
     ZmcDryRun {
         /// Feeder-fetch strategy.
         #[arg(long, value_enum, default_value_t = StrategyArg::GroupByFeeder)]
@@ -223,6 +228,13 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
                     Ok(mut console) => zmc_probe::probe(address, &mut console),
                     Err(e) => zmc_probe::not_linked(address, e.to_string()),
                 });
+        }
+        Command::MvsProbe => {
+            report.command = "mvs-probe".into();
+            // Read-only: `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`, nothing else. No
+            // handle is created, no device opened, no frame taken — so it cannot take a
+            // camera away from MVS or the vendor software, and it changes nothing.
+            report.mvs_probe = Some(mvs_probe::probe(&cfg.cameras.binding()));
         }
         Command::ZmcDryRun { strategy, speed_mm_s, accel_mm_s2, datum_mode, creep_mm_s } => {
             report.command = "zmc-dry-run".into();

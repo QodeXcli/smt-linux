@@ -29,3 +29,16 @@ profile    = "scurve"
 # r = [v_max_deg_s, a_max_deg_s2, j_max_deg_s3]
 
 checkpoint_dt_s = 0.002
+
+# Which physical camera each console pane shows, by SERIAL NUMBER.
+#
+# ⚠⚠ There is no default and no fallback to enumeration order. The two cameras point in
+# opposite directions — one down at the board, one up at the nozzle — so bound the wrong
+# way round every placement correction is inverted, and nothing downstream refuses it:
+# both pictures are well-formed and both scales are plausible, so the machine would
+# simply place parts in mirrored error. Enumeration order is also not stable across a
+# reboot. Leave these unset and each pane says it is unset and lists the serials it can
+# see; `smt mvs-probe` prints them, and they are printed on the camera body too.
+# [cameras]
+# top_mark_serial         = ""   # the DOWNWARD camera, reads the PCB fiducials
+# bottom_component_serial = ""   # the UPWARD camera, sees the part on the nozzle

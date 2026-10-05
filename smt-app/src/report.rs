@@ -121,6 +121,9 @@ pub struct RunReport {
     /// Present when `zmc-probe` read a controller — or could not reach one.
     #[serde(default)]
     pub zmc_probe: Option<crate::zmc_probe::ZmcProbeSummary>,
+    /// `mvs-probe`'s result: the cameras this host can see. Read-only.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mvs_probe: Option<crate::mvs_probe::MvsProbeSummary>,
     /// Whether a real run would be permitted right now.
     pub real_run_permitted: bool,
 }
@@ -249,6 +252,41 @@ impl RunReport {
             }
             for n in &p.notes {
                 line(format!("  {n}"));
+            }
+        }
+
+        if let Some(m) = &self.mvs_probe {
+            line("\nCAMERA PROBE (read-only — nothing is opened and no frame is taken)".to_owned());
+            line(format!("  MVS SDK: {}", m.sdk_version));
+            if !m.enumerated {
+                line(format!(
+                    "  ⛔ not enumerated: {}",
+                    m.failure.as_deref().unwrap_or("no reason given")
+                ));
+            } else if m.cameras.is_empty() {
+                line("  no camera found".to_owned());
+            } else {
+                for c in &m.cameras {
+                    let mut l = format!("  [{}] {} {}", c.index, c.transport, c.model);
+                    if !c.serial.is_empty() {
+                        l.push_str(&format!(" serial {}", c.serial));
+                    }
+                    if let Some(ip) = &c.ip {
+                        l.push_str(&format!(" at {ip}"));
+                    }
+                    if !c.user_defined_name.is_empty() {
+                        l.push_str(&format!(" (\"{}\")", c.user_defined_name));
+                    }
+                    match &c.bound_to {
+                        Some(pane) => l.push_str(&format!(" -> {pane}")),
+                        // ⚠ Named, not inferred. Enumeration order is not an identity.
+                        None => l.push_str(" -> ⚠ not bound to a pane"),
+                    }
+                    line(l);
+                }
+            }
+            for n in &m.next_steps {
+                line(format!("  ⚠ {n}"));
             }
         }
 

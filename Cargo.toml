@@ -12,6 +12,7 @@ members = [
     "smt-supervisor",
     "smt-vision",
     "smt-ui",
+    "smt-mvs-ffi",
     "smt-app",
 ]
 exclude = [

@@ -14,7 +14,8 @@ that is never disabled, and a footer carrying the standing safety residuals on e
 |---|---|
 | `smt-ui/src/http.rs` | a small HTTP/1.1 server on `std::net` — no web framework, no system libraries |
 | `smt-ui/src/state.rs` | what the page shows, as data |
-| `smt-ui/src/camera_feed.rs` | the frame-source seam, and the stand-in while the MVS SDK is not bound |
+| `smt-ui/src/camera_feed.rs` | the frame-source seam, and `NoCamera`, the stand-in for a pane that cannot show a picture |
+| `smt-mvs-ffi/src/source.rs` | ✓ the real frame source: Hikvision MVS behind that seam |
 | `smt-ui/src/server.rs` | the routes, and `ConsoleBackend` — the seam the app fills |
 | `smt-ui/assets/` | the page, embedded with `include_str!` |
 | `smt-app/src/console.rs` | what each control **is**, and what it is allowed to do |
@@ -67,21 +68,50 @@ Each blocked control still carries its own explanation of **what it is for**, be
 operator who cannot see what a control does cannot tell whether the reason it is blocked
 matters to them.
 
-## ⚠ The cameras are not live, and what would make them live
+## ✓ The cameras are live — 2026-10-05
 
-Both panes render the same sentence: the Hikvision MVS SDK is not bound, and live pictures
-need `MvCameraControl.h` and its 64-bit library. `smt-vision/src/ffi.rs` is behind a feature
-that `compile_error!`s for exactly this reason, and `CLAUDE.md` requires the **native** MVS
-C SDK rather than the `.NET` wrapper.
+This section used to say the panes could not show a picture because the Hikvision MVS SDK
+was not bound. The owner supplied the headers the same day and the binding exists:
+`smt_mvs_ffi::MvsSource` implements `smt_ui::FrameSource`, and nothing above it changed —
+the `/api/stream/{id}` route and the MJPEG writer were already there, exactly as this
+document predicted.
 
-This is the same shape as the motion blocker, which closed when `zmotion.h` arrived. When
-the MVS headers arrive, an `MvsSource` implements `smt_ui::FrameSource`, the panes go live,
-and nothing above them changes — the `/api/stream/{id}` route and the MJPEG writer are
-already there.
+On the machine PC the operator needs the MVS runtime installed (for `MvCameraControl.dll`;
+no import library and no JPEG encoder are needed — see `docs/mvs-camera.md`), then:
+
+```
+smt --config smt.toml mvs-probe     # read-only: lists the cameras, opens none
+```
+
+and writes the two serials into `smt.toml`:
+
+```toml
+[cameras]
+top_mark_serial         = "..."   # the DOWNWARD camera, reads the PCB fiducials
+bottom_component_serial = "..."   # the UPWARD camera, sees the part on the nozzle
+```
+
+### ⚠⚠ Why a serial and not "camera 1" and "camera 2"
+
+The two cameras point in opposite directions. Bound the wrong way round, every placement
+correction is inverted — and **nothing downstream refuses it**, because both pictures are
+well-formed, both pixel scales are plausible and every proof is produced. So there is no
+default, no fallback to enumeration order (which is not stable across a reboot), and no
+"with one camera it must be the top one". An unconfigured pane says so and lists the
+serials it can see.
+
+### ⚠ A pane that is not live still says why — and so does one that stops
+
+A missing MVS runtime, a camera that did not enumerate, a serial nobody configured and a
+serial that is configured but absent are **four different sentences**, not one. And a pane
+whose stream fails mid-run reports the failure instead of holding its last frame: an
+operator looking at a stale picture and believing it is current is the failure this crate's
+camera rule was written against.
 
 ⚠ `smt_vision::camera::Camera` returns a `FrameHandle` **without pixels** on purpose: the
 matcher works on the SDK's own buffer. A live view needs the pixels, so the frame source is
-a seam of its own rather than a reuse of that trait.
+a seam of its own rather than a reuse of that trait — and wiring the *matcher* to this
+binding is separate work that has not been done.
 
 ## "قدم‌های بعدی" — the ordered list on the program tab
 
@@ -93,7 +123,8 @@ at the machine can do:
 3. measure pulses/mm with a ruler
 4. make the two Y drives' electronic gear identical, and record it
 5. wire the travel-limit and datum switches to the controller's inputs
-6. supply the Hikvision SDK so the camera panes go live
+6. run **`smt mvs-probe`** and put the two camera serials in `smt.toml` so each pane is
+   bound to the right camera *(✓ the SDK itself is no longer the blocker)*
 
 Steps 2–6 are the same list `LivePermit` refuses on, in the order a person would work
 through them. Nothing in the console shortens it.

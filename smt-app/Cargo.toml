@@ -25,6 +25,7 @@ smt-supervisor = { path = "../smt-supervisor" }
 # It builds on every platform and refuses to open a controller anywhere but 64-bit
 # Windows, so this app still builds and tests on Linux unchanged.
 smt-zmc-ffi    = { path = "../smt-zmc-ffi" }
+smt-mvs-ffi    = { path = "../smt-mvs-ffi" }
 # The operator console: renders and routes, and knows nothing about jobs or links. The
 # app fills its ConsoleBackend, so every decision about what an action may do stays here.
 smt-ui         = { path = "../smt-ui" }

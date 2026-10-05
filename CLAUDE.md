@@ -587,8 +587,56 @@ discount the `⚠`.
   - ⚠⚠ **The stop says فرستاده شد ("sent"), never "arrived."** The vendor boards speak UDP and
     acknowledge nothing, so a datagram that left the socket is sent, not landed; every stop
     outcome ends by naming the E-stop, and a test asserts the summary never says "arrived".
-  - ⚠ **Neither camera is live**, and each pane says so in words rather than showing a blank
-    image or a frozen frame. Live pictures need `MvCameraControl.h` and the 64-bit MVS library
-    — the same shape as the motion blocker, which closed when `zmotion.h` arrived. The
-    `/api/stream/{id}` route and the MJPEG writer are already in place behind
-    `smt_ui::FrameSource`.
+  - ✓✓ **The cameras are live**, through `smt-mvs-ffi` (below). The `/api/stream/{id}` route
+    and the MJPEG writer were already in place behind `smt_ui::FrameSource` and nothing above
+    them changed. ⚠ A pane that *cannot* show a picture still says which of four things is
+    missing — no MVS runtime, no camera enumerated, no serial configured, or a configured
+    serial that is absent — rather than showing a blank image or a frozen frame, and a pane
+    whose stream fails **mid-run** reports the failure instead of holding its last picture.
+
+- `smt-mvs-ffi` + `smt mvs-probe` (2026-10-05) — the FFI binding to Hikvision's
+  `MvCameraControl`, and the **second and last** crate in this workspace permitted to contain
+  `unsafe`: its `Cargo.toml` reproduces every workspace lint and overrides
+  `unsafe_code = "forbid"`, so the whole `unsafe` surface of this project is two directories.
+  `types` carries each struct with its line in `CameraParams.h`, `raw` each of fourteen
+  declarations with its line in `MvCameraControl.h`, `pixel` the `MvGvspPixelType` arithmetic,
+  `camera` the safe wrapper, and `source` the `FrameSource` the console consumes.
+  `smt mvs-probe` is read-only — `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`, no handle, no
+  open, no stream, no frame — and its product is the two serial numbers for `smt.toml`.
+  See `docs/mvs-camera.md`, `docs/hikvision-sdk-findings.md`,
+  `docs/SAFETY-RESIDUALS.md` 2026-10-05 (fifth).
+  - ✓✓ **The headers closed it**, the same way `zmotion.h` closed the motion binding.
+    `libMvCameraControl.so.4.8.2.1` had all 308 entry points and **no type information** —
+    stripped, nothing mangled — and the `.NET` wrappers that came with it are excluded by this
+    file's *Adaptations* rule, so `MOTION-CONTROLLER-SELECTION.md` §14's "the headers, or
+    nothing" blocked it. `MvCameraControl.h`, `CameraParams.h`, `PixelType.h` and
+    `MvErrorDefine.h` then arrived.
+  - ✓ **Two things asked for turned out unnecessary.** No Windows x64 `.lib`:
+    `kind = "raw-dylib"` builds the import table from the declarations, so the
+    `MvCameraControl.dll` the MVS installer already placed on the machine is enough. And no
+    Rust JPEG encoder: `MV_CC_SaveImageEx3` encodes into a caller-owned buffer using the SDK's
+    own encoder, which already knows every Bayer and packed-colour format its cameras produce.
+  - ✓ The nine struct-layout checks are **not** behind the Windows `cfg` — a layout needs no
+    library to link against — so each expected size is arithmetic over the header, written out
+    in a test that runs on this workspace's Linux CI.
+  - ⚠⚠ **Which camera is which is never guessed.** The SDK reports a model, a serial and an IP,
+    and not which way a camera points; this machine's two point in **opposite directions**, and
+    bound the wrong way round every placement correction is inverted with **nothing downstream
+    to refuse it** — both pictures are well-formed, both scales plausible, every proof
+    produced. So a pane is bound to a **serial** and nothing else: no default, no fallback to
+    enumeration order (not stable across a reboot), and no "with one camera it must be the top
+    one". An unconfigured pane says so and lists the serials it sees; one serial on both panes
+    is reported as a mistake. This file's rule against invented calibration, applied to
+    *identity*.
+  - ⚠ A frame with `nLostPacket != 0` is **discarded**, never shown — a torn frame read as
+    whole puts a fiducial in the wrong place — and `MV_OK` with a null buffer or zero length is
+    a failed grab, not an empty picture.
+  - ⚠⚠ **A colour camera reports the MONO pixel class.** Every 8-bit Bayer format is built from
+    `MV_GVSP_PIX_MONO` (`PixelType.h` 55–58), because one Bayer pixel is one sample. Code that
+    branched on the class to decide "is this colour" would get it backwards; nothing here
+    branches on it.
+  - ⚠ **A picture grants no authority.** The per-camera pixel scale is still unvalidated — the
+    migration recovered three scales for two cameras with no stated mapping — so every derived
+    correction is non-authoritative, and `smt_vision::nine_point` against a known target is
+    what closes that, not this binding. Halcon remains unbound: `smt-vision/src/ffi.rs` is now
+    the Halcon half alone, and still `compile_error!`s.

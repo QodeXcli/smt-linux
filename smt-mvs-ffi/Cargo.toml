@@ -1,0 +1,28 @@
+[package]
+name = "smt-mvs-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The second crate in this workspace that may contain `unsafe`: the FFI binding to Hikvision's MvCameraControl, behind smt_ui::FrameSource and smt_vision::Camera. Builds on every platform; grabs a frame only on 64-bit Windows."
+
+[dependencies]
+# Only smt-ui: this crate's product is a `FrameSource` for the console. It does not
+# depend on smt-vision, because a live view needs pixels and `smt_vision::Camera` is a
+# deliberately pixel-free metadata trait — wiring the matcher to this binding is separate
+# work and is not pretended at here.
+smt-ui = { path = "../smt-ui" }
+
+# ⚠ This crate deliberately does NOT write `[lints] workspace = true`, for exactly the
+# reason `smt-zmc-ffi/Cargo.toml` gives: the workspace sets `unsafe_code = "forbid"`, and
+# the whole `unsafe` surface of this project is meant to be two directories a reviewer can
+# read end to end. This is the second of them. Every other workspace lint is reproduced
+# below unchanged.
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+indexing_slicing = "warn"
+todo = "deny"
+unimplemented = "deny"

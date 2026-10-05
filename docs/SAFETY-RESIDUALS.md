@@ -1450,17 +1450,124 @@ a confirmed axis map, Y gears proven identical and a named operator's acknowledg
 command added today would refuse on every run. The probe answers the questions those
 preconditions are waiting on; it does not bypass them.
 
-⚠ A non-zero return from `ZAux_DirectCommand` becomes `ZmcConsoleError::LinkFailed`, whose
+⚠ A non-zero return from `ZMC_DirectCommand` becomes `ZmcConsoleError::LinkFailed`, whose
 documented meaning is **"the command may or may not have run"**. For a move that means the
 position is unknown, not unchanged. Nothing in the binding converts a failed send into "it did
 not move", and the gantry's stop travels over this same socket — a stop that cannot be sent is
 recorded as unknown by `smt_link::stop`, which tells the operator to use the E-stop.
 
-⚠ Neither DLL is vendored into this repository: the ZMotionSDK repository carries no licence
-file. The operator places `zauxdll.dll` and `zmotion.dll` beside the executable — see
+⚠ The DLL is not vendored into this repository: the ZMotionSDK repository carries no licence
+file. The operator places a 64-bit `zmotion.dll` beside the executable — see
 `docs/zmc-ffi.md`.
+
+> ⚠ **Corrected 2026-10-05 (fifth).** The two paragraphs above were written while the binding
+> went through `zauxdll`, and said `ZAux_DirectCommand` and *"places `zauxdll.dll` and
+> `zmotion.dll`"*. The binding was then rewritten against `zmotion.h` itself and calls
+> `ZMC_DirectCommand`; only `zmotion.dll` is needed. The names are corrected in place rather
+> than left standing, for the same reason this document gives for the E-stop notes on
+> 2026-09-07: an operator who installs the wrong file and gets a working-looking refusal has
+> been taught to discount the warning. Nothing is softened — the claim is still that a failed
+> send means *may or may not have run*.
 
 ### What changed in the register
 
 Nothing. `SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring, no external
 device monitoring, no guard interlock, and the E-stop needs a person.
+
+---
+
+## 2026-10-05 (fifth) — the camera binding exists, and the one thing it refuses to guess
+
+`docs/hikvision-sdk-findings.md` carried the blocker: `libMvCameraControl.so.4.8.2.1` exports
+all 308 entry points this project needs and is **stripped** — names, no types — and the `.NET`
+wrappers that came with it are excluded by `CLAUDE.md`'s *Adaptations* rule. Under
+`docs/MOTION-CONTROLLER-SELECTION.md` §14, *"the headers, or nothing"*, no binding could be
+written. The owner then supplied `MvCameraControl.h`, `CameraParams.h`, `PixelType.h`,
+`MvErrorDefine.h`, `MvISPErrorDefine.h`, `ObsoleteCamParams.h` and `MvObsoleteInterfaces.h`.
+
+`smt-mvs-ffi` is the binding, and `smt mvs-probe` is its read-only command.
+
+### ✓ What closed
+
+| blocker | closed by |
+|---|---|
+| no signatures | `MvCameraControl.h`, 3554 lines, `extern "C"` at line 62 — every declaration carries its line number |
+| no struct layouts | `CameraParams.h` — `MV_FRAME_OUT`, `MV_CC_DEVICE_INFO_LIST`, `MV_SAVE_IMAGE_PARAM_EX3` |
+| no error meanings | `MvErrorDefine.h` — the codes `error::describe_code` reports from |
+| the Windows x64 `.lib` this project asked for | **not needed**: `kind = "raw-dylib"` builds the import table from the declarations, so the `MvCameraControl.dll` the MVS installer already placed on the machine is enough |
+| a JPEG encoder dependency | **not needed**: `MV_CC_SaveImageEx3` encodes into a caller-owned buffer, and the SDK's encoder already knows every Bayer and packed-colour format its own cameras produce |
+
+✓ The nine struct-layout checks are **not** behind the Windows `cfg`. A layout needs no
+library to link against, so they run on this workspace's Linux CI, and each expected size is
+arithmetic over the header written out in the test so a reviewer checks it against the header
+rather than against whatever the compiler produced.
+
+### ⚠⚠ The refusal that matters: which camera is which is never guessed
+
+This machine's two cameras point in **opposite directions** — one down at the board reading
+fiducials, one up at the nozzle reading the part. A placement correction derived from the
+wrong one is inverted, and **nothing downstream would refuse it**: both pictures are
+well-formed, both pixel scales are plausible, every proof is produced, and the gantry simply
+places parts in mirrored error.
+
+So a pane is bound to a **serial number** and to nothing else. There is no default, no
+fallback to enumeration order (which is not stable across a reboot), and no "if there is only
+one camera it must be the top one" — even a single camera's direction is not derivable. An
+unset pane reports that it is unset and lists the serials it can see; `smt mvs-probe` prints
+them, and one serial on both panes is reported as a mistake, because it would show the same
+camera twice and silently mean the nozzle is never looked at. `CLAUDE.md`'s rule against
+invented calibration is applied to *identity*, not only to numbers.
+
+⚠ That decision is made in `smt_mvs_ffi::device::plan_pane`, deliberately outside the Windows
+`cfg` and with no `unsafe`, so the case that matters is tested on every host.
+
+### ⚠ Two more refusals on the frame path
+
+- A frame whose `nLostPacket` is non-zero is **discarded**, never shown. `smt-ui` already
+  separates "cannot see" from "sees nothing"; this is the third case — *saw something, part of
+  it is missing* — and a torn frame read as whole puts a fiducial in the wrong place.
+- `MV_OK` with a null buffer or a zero length is a **failed grab**, not an empty picture.
+
+⚠ And a pane whose stream fails reports **why** rather than holding its last frame. An
+operator looking at a stale picture and believing it is current is the failure mode `smt-ui`'s
+camera rule was written against, and it survives a mid-run failure now, not only a cold start.
+
+### ⚠⚠ `unsafe` now exists in two places, and still nowhere else
+
+`smt-mvs-ffi/Cargo.toml` is the second manifest to override the workspace's
+`unsafe_code = "forbid"`, reproducing every other workspace lint and adding
+`unsafe_op_in_unsafe_fn = "deny"`. The whole `unsafe` surface of this project is now two
+directories: `smt-zmc-ffi/` (four declarations) and `smt-mvs-ffi/` (fourteen declarations and
+the call sites in `camera.rs`, each with a `// SAFETY:` comment).
+
+⚠ One `unsafe impl Send` is added, for `MvsCamera`, because the console serves each MJPEG
+stream from its own thread. It is sound because the handle is owned exclusively — the only way
+to obtain one is `open_by_serial`, which hands ownership to its return value, and `Drop`
+destroys it — and because every method that touches the handle takes `&mut self`, which is
+what keeps the SDK's one-handle-one-thread rule. `Sync` is **not** implemented; the console
+reaches the camera through a `Mutex`.
+
+### ⚠ What the new live command does, and what it refuses to do
+
+`smt mvs-probe` calls `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`. It creates no handle,
+opens no device, starts no stream, writes no GenICam node and takes no frame — so it cannot
+take a camera away from MVS or from the vendor software, and it changes nothing on the
+machine.
+
+⚠ Opening a camera *does* write one GenICam node: `TriggerMode = Off`, so a live view is
+continuous. That is a camera setting; nothing on the machine moves because of it, and the
+console's own arm gate still governs everything that does.
+
+⚠ A camera is also not a statement about motion. Enumerating one says nothing about whether an
+axis is moving, and a picture grants no authority: `smt_vision::pipeline::align` still refuses
+to call a correction authoritative while the per-camera pixel scale is unvalidated — which it
+is on this machine, because the migration recovered three scales for two cameras with no
+stated mapping. This binding cannot bypass that, and `smt-vision`'s nine-point routine, not
+this crate, is what closes it.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person** — nothing stops this
+machine automatically except software that may itself have failed. A camera adds no safety
+function and takes none away.

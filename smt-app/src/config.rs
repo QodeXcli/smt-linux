@@ -30,6 +30,44 @@ pub struct AppConfig {
     /// Checkpoint sampling interval, seconds.
     #[serde(default = "default_checkpoint_dt")]
     pub checkpoint_dt_s: f64,
+    /// Which physical camera is which, by serial number.
+    ///
+    /// ⚠ Absent by default, and absence is reported rather than guessed around. See
+    /// [`CamerasConfig`].
+    #[serde(default)]
+    pub cameras: CamerasConfig,
+}
+
+/// Which physical camera each console pane shows, by serial number.
+///
+/// ⚠⚠ There is deliberately no default and no fallback to enumeration order. The two
+/// cameras on this machine point in **opposite directions** — one down at the board, one
+/// up at the nozzle — so binding them the wrong way round inverts every placement
+/// correction, and nothing downstream would refuse it: both pictures are well-formed and
+/// both scales are plausible, so the gantry would simply place parts in mirrored error.
+/// `CLAUDE.md`'s rule against invented calibration applies to identity as much as to
+/// numbers, so an unset serial makes the pane say it is unset and list the serials it can
+/// actually see. The operator reads the serial off the camera body, or out of
+/// `smt mvs-probe`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct CamerasConfig {
+    /// Serial of the downward camera that reads PCB fiducials.
+    #[serde(default)]
+    pub top_mark_serial: Option<String>,
+    /// Serial of the upward camera that sees the part held on the nozzle.
+    #[serde(default)]
+    pub bottom_component_serial: Option<String>,
+}
+
+impl CamerasConfig {
+    /// The binding the MVS layer consumes.
+    #[must_use]
+    pub fn binding(&self) -> smt_mvs_ffi::CameraBinding {
+        smt_mvs_ffi::CameraBinding {
+            top_mark_serial: self.top_mark_serial.clone(),
+            bottom_component_serial: self.bottom_component_serial.clone(),
+        }
+    }
 }
 
 /// Serial port settings for a real run.

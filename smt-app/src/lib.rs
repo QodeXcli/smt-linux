@@ -27,6 +27,9 @@
 pub mod config;
 /// `console`: the operator console's backend — what each control is and what it may do.
 pub mod console;
+/// `mvs-probe`: list the Hikvision cameras and open none of them.
+pub mod mvs_probe;
+
 pub mod gates;
 pub mod pipeline;
 pub mod report;

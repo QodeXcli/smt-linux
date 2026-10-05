@@ -1,9 +1,27 @@
-# What arrived for the cameras, and why it does not yet unblock them
+# What arrived for the cameras, and what it unblocked
 
 Date: 2026-10-05. Owner-supplied, with *"see whether these are any use"*.
 
-**Short answer: the `.so` is the right *kind* of file and carries no types; the `.NET`
-files are the ones `CLAUDE.md` rules out. What is still needed is the `Includes` folder.**
+> ## ✓✓ Closed the same day — the headers arrived
+>
+> Everything below the first two sections is the record of the blocker, kept because it is
+> why the headers were asked for. **The headers then arrived** — `MvCameraControl.h`,
+> `CameraParams.h`, `PixelType.h`, `MvErrorDefine.h`, `MvISPErrorDefine.h`,
+> `ObsoleteCamParams.h`, `MvObsoleteInterfaces.h` — and the binding is written:
+> **`smt-mvs-ffi`**, with `smt mvs-probe` as its read-only command and
+> `smt_mvs_ffi::MvsSource` implementing `smt_ui::FrameSource`, so the console's two panes
+> go live. See the closing section, *What the headers actually settled*, and
+> `docs/SAFETY-RESIDUALS.md` 2026-10-05 (fifth).
+>
+> ✓ Two things on the "what would close this" list below turned out **not to be needed**:
+> the Windows x64 `MvCameraControl.lib`, and a Rust JPEG encoder. Why, in that section.
+>
+> ⚠ One thing is still needed to *run* it: `MvCameraControl.dll` findable at run time on
+> the Windows PC, which the MVS installer already provides.
+
+**Short answer at the time: the `.so` is the right *kind* of file and carries no types; the
+`.NET` files are the ones `CLAUDE.md` rules out. What was still needed was the `Includes`
+folder.**
 
 ## What was supplied
 
@@ -65,21 +83,73 @@ The machine PC was reinstalled with Windows on 2026-10-05, and the motion bindin
 (`smt-zmc-ffi`) targets `x86_64-pc-windows-msvc`. A Linux `.so` cannot be linked into that
 host. The vision binding needs the **Windows x64** library beside its headers.
 
-## What would close this
+## What closed this — the headers, supplied 2026-10-05
 
-From an MVS installation on the Windows PC — usually
-`C:\Program Files (x86)\MVS\Development\`:
+| file | what it settled |
+|---|---|
+| `MvCameraControl.h` (3554 lines) | the entry points, with `extern "C"` at line 62 — which is also *why* all 308 exports are undecorated and could carry no type |
+| `CameraParams.h` (⭐) | the structs nothing else here supplied: `MV_FRAME_OUT`, `MV_FRAME_OUT_INFO_EX`, `MV_CC_DEVICE_INFO_LIST`, `MV_SAVE_IMAGE_PARAM_EX3`, and the nine-armed `SpecialInfo` union |
+| `PixelType.h` | `MvGvspPixelType` and the `MV_GVSP_PIX_*` / `MV_PIXEL_BIT_COUNT` encoding |
+| `MvErrorDefine.h` | ~90 error codes across five ranges |
+| `MvISPErrorDefine.h`, `ObsoleteCamParams.h`, `MvObsoleteInterfaces.h` | read; nothing in the binding depends on them. `ObsoleteCamParams.h`'s `MV_SAVE_IMAGE_PARAM_EX` is the *superseded* form of the save struct — `EX3` in `CameraParams.h` is the live one, and that is the one bound |
 
-- `Includes\MvCameraControl.h` — the entry points
-- `Includes\CameraParams.h` — ⭐ the structs, which is the part nothing else here supplies
-- `Includes\PixelType.h` — the pixel-format enumeration
-- `Includes\MvErrorDefine.h` — the error codes
-- `Libraries\win64\MvCameraControl.lib` and `MvCameraControl.dll`
+### ✓✓ What the headers actually settled, and two things that turned out unnecessary
 
-With those, an `MvsSource` implements `smt_ui::FrameSource`, the console's two panes go
-live, and nothing above them changes: `/api/stream/{id}` and the MJPEG writer are already
-in place (`docs/operator-console.md`).
+**The import library is not needed.** `smt-mvs-ffi/src/raw.rs` links with
+`#[link(name = "MvCameraControl", kind = "raw-dylib")]`, which builds the import table from
+the declarations themselves. So the `Libraries\win64\MvCameraControl.lib` asked for above is
+not required at build time; the `MvCameraControl.dll` the MVS installer already put on the
+machine is enough at run time.
 
-⚠⚠ Safety is unaffected either way. `SafetyResidual::AS_BUILT` is unchanged, and a camera
-that cannot be reached is rendered as a panel of text saying so — never as a blank image
-and never as a frozen last frame.
+**No image-encoder dependency is needed either.** `MV_CC_SaveImageEx3` encodes a frame into a
+**caller-owned buffer** rather than to a file, so the JPEG the console's MJPEG stream needs
+comes out of the SDK's own encoder — which already knows every Bayer and packed-colour format
+its own cameras produce. A pure-Rust encoder would have had to be taught them.
+
+**The nine struct layouts are verified on Linux CI, not only on the machine.** A layout needs
+no library to link against, so `smt_mvs_ffi::types` is deliberately *not* behind the Windows
+`cfg`, and its size and alignment tests run everywhere. Each expected number is arithmetic
+over the header written out in the test — `MV_FRAME_OUT_INFO_EX` is 256 bytes, the union is
+604 — so a reviewer checks the binding against the header, not against whatever the compiler
+produced.
+
+### ⚠⚠ The trap the headers contain, written down because it reads backwards
+
+Every 8-bit Bayer format — `BayerGR8`, `BayerRG8`, `BayerGB8`, `BayerBG8` — is built from
+`MV_GVSP_PIX_MONO` (`PixelType.h` lines 55–58), because one Bayer pixel *is* one sample. So a
+**colour camera on this machine reports the MONO class**, and code that branched on the class
+to decide "is this picture colour" would get it exactly wrong. Nothing in the binding branches
+on it: the format is passed through to the SDK's encoder, which knows. `smt_mvs_ffi::pixel`
+carries the note and the test.
+
+### ⚠⚠ And the question the headers could not answer: which camera is which
+
+The SDK reports a model, a serial and an IP. It does not report **which way a camera is
+pointing**, and this machine's two point in opposite directions — one down at the board
+reading fiducials, one up at the nozzle reading the part. Bound the wrong way round, every
+placement correction is inverted and **nothing downstream refuses it**: both pictures are
+well-formed, both pixel scales are plausible, every proof is produced.
+
+So a console pane is bound to a **serial number** and to nothing else — no default, no
+fallback to enumeration order (not stable across a reboot), and no "with one camera it must be
+the top one", because a single camera's direction is not derivable either. `smt mvs-probe`
+prints the serials; the operator writes them into `smt.toml` under `[cameras]`. One serial on
+both panes is reported as a mistake. `CLAUDE.md`'s rule against invented calibration applies
+to identity as much as to numbers.
+
+### ⚠ Still open after this
+
+- The per-camera **pixel scale** remains unvalidated: the migration recovered three scales for
+  two cameras with no stated mapping, so every derived correction is non-authoritative.
+  `smt_vision::nine_point` is what closes it, against a known target on the machine — not this
+  binding.
+- **Halcon** is untouched. `smt-vision`'s matcher is still behind its trait; the shape-model
+  side needs the Halcon C/C++ headers the same way this needed the MVS ones.
+- The **Linux `.so`** is still of no use to the Windows host, and the `.NET` wrappers are still
+  excluded by the brief.
+
+⚠⚠ Safety is unaffected by any of it. `SafetyResidual::AS_BUILT` is unchanged — single-channel
+safety wiring, no external device monitoring, no guard interlock, and **the E-stop needs a
+person**. A camera that cannot be reached is rendered as a panel of text saying so, never as a
+blank image and never as a frozen last frame — and a camera whose stream *stops* now reports
+why, rather than holding its last picture as though it were current.

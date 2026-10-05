@@ -11,8 +11,11 @@
 //! MVS C SDK, not the `.NET` wrapper.
 //!
 //! That is the same shape as the motion blocker was, and it closed the same way: a header
-//! arrived. So this module defines the seam and ships the honest stand-in. When the MVS
-//! headers arrive, a `MvsSource` implements [`FrameSource`] and nothing above it changes.
+//! arrived. ✓ **It has now closed here too** — `smt_mvs_ffi::MvsSource` implements
+//! [`FrameSource`] over the real `MvCameraControl`, and nothing in this crate changed to
+//! accommodate it: `/api/stream/{id}` and the MJPEG writer were already in place. What
+//! remains in this module is [`NoCamera`], the stand-in a pane falls back to when there
+//! is no MVS runtime, no camera enumerates, or nobody has said which camera is which.
 //!
 //! ⚠ A pane that is not live renders as a **panel of text saying why**, not as a blank
 //! image or a frozen last frame. An operator who cannot tell "no camera" from "a camera

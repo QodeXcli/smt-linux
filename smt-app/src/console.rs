@@ -20,8 +20,12 @@
 //! - ⚠ **The stop is never gated**, is attempted against all three controllers whatever
 //!   any one of them does, and reports a failed send as *unknown* rather than as "did not
 //!   stop" — `smt_link::stop`.
-//! - ⚠ **A camera pane that is not live says why.** The Hikvision MVS SDK is not bound;
-//!   `smt_ui::NoCamera` carries that sentence.
+//! - ✓ **The camera panes are live** as of 2026-10-05, through `smt-mvs-ffi`. ⚠ A pane
+//!   that is *not* live still says why — a missing MVS runtime, a camera that did not
+//!   enumerate, or a serial nobody has configured. ⚠⚠ And a pane is bound to a camera by
+//!   **serial number only**: the two cameras point in opposite directions and swapping
+//!   them would invert every placement correction, so an unconfigured pane reports that
+//!   rather than taking the first camera it finds. See `crate::config::CamerasConfig`.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -34,7 +38,7 @@ use smt_link::zmc::gantry::MoveProfile;
 use smt_ui::state::{
     ActionOutcome, Availability, ConsoleState, Control, ControlGroup, NextStep, ProgramView,
 };
-use smt_ui::{ConsoleBackend, FrameSource, NoCamera};
+use smt_ui::{ConsoleBackend, FrameSource};
 
 use crate::config::AppConfig;
 use crate::gates;
@@ -72,7 +76,20 @@ impl MachineConsole {
     /// even when the job file is missing and says so rather than failing to start.
     #[must_use]
     pub fn new(cfg: AppConfig) -> Self {
-        MachineConsole { cfg, cache: Mutex::new(Cache::default()), cameras: NoCamera::as_built() }
+        // ✓ The panes come from the real MVS binding as of 2026-10-05. Each one is live
+        // where the camera is reachable and its serial is configured, and otherwise is a
+        // panel of text naming exactly what is missing — a missing SDK, a camera that did
+        // not enumerate, or a serial nobody has set. ⚠ `smt_mvs_ffi::panes` never guesses
+        // which camera is which; see `crate::config::CamerasConfig`.
+        let cameras = smt_mvs_ffi::panes(&cfg.cameras.binding());
+        MachineConsole { cfg, cache: Mutex::new(Cache::default()), cameras }
+    }
+
+    /// A console whose panes are given rather than discovered — for tests, and for a
+    /// host that should not touch the cameras at all.
+    #[must_use]
+    pub fn with_cameras(cfg: AppConfig, cameras: Vec<Box<dyn FrameSource>>) -> Self {
+        MachineConsole { cfg, cache: Mutex::new(Cache::default()), cameras }
     }
 
     /// Load the job and build the plan.
@@ -566,9 +583,15 @@ fn next_steps(program_loaded: bool) -> Vec<NextStep> {
             needs_a_person: true,
         },
         NextStep {
-            step: String::from("SDK هایک‌ویژن را بدهید تا تصویر زنده دوربین‌ها بیاید"),
+            // ✓ The SDK is no longer the blocker: the binding exists as of 2026-10-05.
+            // ⚠ What remains is a question only a person standing at the machine can
+            // answer — which of the two cameras looks down at the board — and this
+            // project will not guess it. See crate::config::CamerasConfig.
+            step: String::from("سریال دو دوربین را در smt.toml بنویسید"),
             why: String::from(
-                "لایه دوربین نوشته شده ولی اتصال واقعی به MvCameraControl.h و کتابخانه ۶۴ بیتی آن نیاز دارد.",
+                "دستور mvs-probe سریال دوربین‌ها را نشان می‌دهد؛ آن‌ها را در بخش [cameras] بنویسید. \
+                 ⚠ کدام دوربین به پایین نگاه می‌کند حدس زدنی نیست: جابه‌جا بودن دو دوربین \
+                 همهٔ اصلاح‌های جای قطعه را برعکس می‌کند و هیچ بخش دیگری جلویش را نمی‌گیرد.",
             ),
             done: false,
             needs_a_person: true,
@@ -579,9 +602,18 @@ fn next_steps(program_loaded: bool) -> Vec<NextStep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smt_ui::NoCamera;
 
+    // ⚠ `with_cameras`, not `new`: `new` enumerates the host's real cameras, and a unit
+    // test must not depend on what is plugged into the machine it runs on. Which pane is
+    // bound to which camera is decided by `smt_mvs_ffi::device::plan_pane`, and that
+    // decision is tested there, on every platform.
     fn console() -> MachineConsole {
-        MachineConsole::new(crate::config::AppConfig {
+        MachineConsole::with_cameras(config(), NoCamera::as_built())
+    }
+
+    fn config() -> crate::config::AppConfig {
+        crate::config::AppConfig {
             params_dir: "params".into(),
             job_file: "job.txt".into(),
             serial: crate::config::SerialConfig::default(),
@@ -595,7 +627,8 @@ mod tests {
             },
             limits: None,
             checkpoint_dt_s: 0.05,
-        })
+            cameras: crate::config::CamerasConfig::default(),
+        }
     }
 
     #[test]

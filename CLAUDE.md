@@ -336,6 +336,28 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 - `migration.rs` — the legacy calibration data that the report states, plus every gap in
   it as data (`MigrationGap`), which gates the profile freeze.
 - `profile.rs` — `FrozenMachineProfile` and the `freeze` gate (§9).
+- `smt_link::zmc` (2026-10-05) — the host side of the **third** link, the `ZMC304X-1` that owns
+  X / Y1 / Y2 since the 2026-09-26 split. `zbasic` renders the ZBasic command strings behind a
+  one-method `ZmcConsole` trait (no FFI in the repo: the headers are not held, and
+  `MOTION-CONTROLLER-SELECTION.md` §14's "the headers, or nothing" stands); `scale` carries
+  pulses/mm with its provenance and refuses to call an unmeasured figure authoritative; `sim` is
+  a four-axis controller in memory with trapezoidal move timing; `gantry` is X with **Y1/Y2 as a
+  commanded pair**, plus homing, the initial stop position, real soft limits, and a stop that is
+  never gated. Live motion needs a `LivePermit`, which reports **every** unmet precondition and
+  has no `force`. ⚠ The grammar is inferred — diff `smt zmc-dry-run`'s transcript against
+  `ZDevelop`'s terminal before a controller sees it. See `docs/zmc-motion.md`.
+- `smt_link::stop` (2026-10-05) — closes the gap this file names: one stop fanned out to all
+  three controllers, every target attempted whatever any one of them does, and "accepted by two
+  of three" representable. A failed send is recorded as **unknown**, never as "did not stop".
+- `smt_supervisor::throughput` (2026-10-05) — components per hour the **IPC-9850** way, over all
+  elapsed time. The basis lives inside the type, so a figure predicted from commanded motion
+  cannot be quoted as a measured rate. ⚠ The measured figure is correctly unavailable: nothing
+  has been placed under this software.
+- `smt zmc-dry-run` (2026-10-05) — the real plan's X/Y path against the simulated controller:
+  the command transcript, the commanded cycle time, the throughput it implies, and every
+  precondition a live run is still missing. ⚠ It moves nothing and proves nothing about the
+  wire; `DPOS` advancing in a simulator is two steps removed from a pulse edge leaving a
+  connector.
 
 ## What's still open / needs your judgment
 

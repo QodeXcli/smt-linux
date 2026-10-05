@@ -1188,3 +1188,77 @@ Nothing about a correct pulse voltage makes a first move safe. Still true, all o
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-10-05 — the `ZMC` motion path exists in software, and three residuals are now *enforced* rather than only described
+
+**No hardware change.** This entry records a **software** change on a motion path, which the
+standing rule at the bottom of this page covers: a `⚠` note may be rewritten only to track a
+confirmed hardware change recorded here first, and **nothing below softens or drops one**.
+`SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+### What was added
+
+`smt_link::zmc` — the host side of the third link, the `ZMC304X-1` that owns X / Y1 / Y2 since
+the 2026-09-26 split (fifth entry above). It carries the ZBasic command grammar, the pulse
+scale, a simulated controller, and the gantry as *X with Y1/Y2 as a commanded pair*.
+`smt_link::stop` fans one stop out to all three controllers.
+
+### What is now enforced in code, not only written down
+
+Four facts about this machine used to live only in prose. Each is now a **refusal** with a
+name, evaluated before anything can be commanded:
+
+| the fact | where it was | what refuses now |
+|---|---|---|
+| `100 pulses/mm` belongs to drives that are not fitted, and has never been checked with a rule | `CLAUDE.md`, `HARDWARE-FINDINGS.md` §8.3 | `LiveRefusal::ScaleNotMeasured`; `PulseScale::is_authoritative` is `false` for anything but `MeasuredWithRule` |
+| which `ZMC` axis is X / Y1 / Y2 is **assumed**, and §3d records the cables were cut and the bundles unlabelled | `MOTION-CONTROLLER-SELECTION.md` §14 | `LiveRefusal::AxisMapNotConfirmed`; `AxisMapProvenance` has no default that counts as confirmed |
+| `P1-44`/`P1-45` must be **byte-identical** on `Y1` and `Y2`, because nothing detects racking | `CLAUDE.md`, §3 | `LiveRefusal::YGearsNotProvenIdentical` — and an **unread** gear is not "equal", it is unknown |
+| the residuals need a named operator's acknowledgement before production | `smt_contract::safety_state` | `LiveRefusal::ResidualsNotAcknowledged`, over `SafetyResidual::AS_BUILT` |
+
+A fifth is new and arithmetic: `LiveRefusal::PulseRateExceeded`, which compares the requested
+feed against the wired pulse port (500 kpps on the low-speed differential port, 10 Mpps on the
+high-speed one, §11.2). It is the one speed ceiling this software can actually check.
+
+**There is no `force`.** `LivePermit::issue` returns *every* unmet precondition, not the first,
+and a `LivePermit` cannot be constructed outside its own module. `Gantry::dry_run` needs no
+permit because it commands nothing.
+
+### ⚠⚠ Three residuals this code describes and cannot remove
+
+1. **Racking is undetected.** `RackingWatch::NotFitted` is what the gantry reports, and the
+   `check_racking` path returns `Ok(())` **without claiming the gantry is straight** — the
+   comment there says so explicitly, because "no racking detected" on a machine with no
+   encoder is the precise false reassurance this page exists to prevent. The Delta's
+   `OA`/`OB`/`OZ` into the `ZMC`'s `EA±`/`EB±`/`EZ±` would change it (§11.2); nothing is
+   wired and no threshold is chosen.
+2. **Travel limits.** `Gantry::configure` replaces the `±200,000,000` the controller was found
+   holding with the real envelope. ⚠ A soft limit is enforced by the controller, while the
+   controller is running. `NoControllerSideTravelLimit` stands: `P2-15`/`P2-16`/`P2-17` are `0`
+   on the drive under test and the `ZMC`'s 24 inputs read nothing yet, so **no hardware limit
+   is wired at either end of the chain**.
+3. **A stop is three messages over three networks.** `smt_link::stop::fan_out` attempts every
+   target whatever any one of them does — a `?` on the first link would leave the other two
+   running — and `StopFanout::accepted_count` makes "accepted by two of three" representable,
+   which is the gap `CLAUDE.md` named. ⚠⚠ What it cannot do is stop a controller it cannot
+   reach. A failed send is recorded as **unknown**, never as "did not stop", and the operator
+   line it produces names what may still be moving and ends in *use the E-stop*. The E-stop
+   reaches all three because it is not a message.
+
+### ⚠ And one thing the dry run must not be mistaken for
+
+`Gantry::assume_homed_for_dry_run` lets a dry run declare where it starts, because no `DATUM`
+mode is configured on this machine yet and nothing moves in a simulator. It is **refused in
+`MotionMode::Live`** (`GantryError::LiveRequiresRealHoming`): on the real machine the origin is
+the fact every soft limit and every taught coordinate is measured from. It is not a way to skip
+homing, and there is no other.
+
+Homing itself — including the **initial stop position** and the homing speeds — is this
+project's problem now, per §11.5: the vendor's `ok`-handshake parameter push
+(`docs/udp-protocol.md` §10.37) targeted the board that no longer moves the gantry.
+`Gantry::home` implements it and refuses, rather than guesses, when no `DATUM` mode is chosen.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.

@@ -77,3 +77,10 @@ pub mod motion;
 
 /// Host-side vacuum-switch holder feeding the contract's vacuum decision function.
 pub mod vacuum;
+/// The **third** link: motion on the `ZMC304X-1`, which owns X / Y1 / Y2 since the
+/// owner's 2026-09-26 decision. ZBasic command grammar, a dry-run controller, the pulse
+/// scale this machine has not measured, and the gantry as X with Y1/Y2 as a pair.
+pub mod zmc;
+
+/// Fanning one stop out to three independent controllers over three independent links.
+pub mod stop;

@@ -28,3 +28,5 @@ pub mod config;
 pub mod gates;
 pub mod pipeline;
 pub mod report;
+/// `zmc-dry-run`: the gantry path on the `ZMC`, executed against a simulated controller.
+pub mod zmc_run;

@@ -115,6 +115,9 @@ pub struct RunReport {
     pub readiness: Option<ReadinessSummary>,
     /// Present when a dry run was executed.
     pub dry_run: Option<DryRunSummary>,
+    /// Present when `zmc-dry-run` executed the gantry path against a simulated `ZMC`.
+    #[serde(default)]
+    pub zmc_dry_run: Option<crate::zmc_run::ZmcDryRunSummary>,
     /// Whether a real run would be permitted right now.
     pub real_run_permitted: bool,
 }
@@ -208,6 +211,46 @@ impl RunReport {
             line(format!("  link: {}", d.link));
             for c in &d.command_log {
                 line(format!("    {c}"));
+            }
+        }
+
+        if let Some(z) = &self.zmc_dry_run {
+            line("\nZMC GANTRY DRY RUN (simulated controller — nothing moved)".to_owned());
+            line(format!(
+                "  {} of {} X/Y moves accepted, {} commands ({} motive)",
+                z.moves_accepted, z.moves_requested, z.commands, z.motive_commands
+            ));
+            line(format!("  scale: {}", z.scale));
+            line(format!("  commanded motion: {:.3} s", z.commanded_motion_s));
+            line(format!("  throughput: {}", z.predicted_throughput));
+            line(format!("  ⚠ racking: {}", z.racking));
+            if z.limit_refusals > 0 {
+                line(format!(
+                    "  ⚠ {} move(s) refused by a soft limit — the envelope and the written \
+                     limits disagree",
+                    z.limit_refusals
+                ));
+            }
+            if z.live_permitted {
+                line("  LIVE MOTION: every precondition met".to_owned());
+            } else {
+                line(format!("  LIVE MOTION REFUSED ({} precondition(s))", z.live_refusals.len()));
+                for r in &z.live_refusals {
+                    line(format!("    - {r}"));
+                }
+            }
+            for e in &z.errors {
+                line(format!("    ! {e}"));
+            }
+            if !z.transcript_head.is_empty() {
+                line(format!(
+                    "  transcript (first {} of {} commands; --json for all):",
+                    z.transcript_head.len(),
+                    z.transcript.len()
+                ));
+                for t in &z.transcript_head {
+                    line(format!("    {t}"));
+                }
             }
         }
 

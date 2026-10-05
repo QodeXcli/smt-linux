@@ -9,6 +9,7 @@ use smt_app::config::AppConfig;
 use smt_app::gates::{self, GateInputs};
 use smt_app::pipeline::{self, Strategy};
 use smt_app::report::{ReadinessSummary, RunReport};
+use smt_app::zmc_run;
 
 #[derive(Parser)]
 #[command(
@@ -74,6 +75,24 @@ enum Command {
         /// Supervisory cycles to execute.
         #[arg(long, default_value_t = 4)]
         cycles: u64,
+    },
+    /// Execute the plan's X/Y path against a SIMULATED `ZMC304X-1`: nothing moves, and
+    /// the product is the ZBasic command transcript, the commanded cycle time, the
+    /// throughput it implies, and every precondition a live run is still missing.
+    ZmcDryRun {
+        /// Feeder-fetch strategy.
+        #[arg(long, value_enum, default_value_t = StrategyArg::GroupByFeeder)]
+        strategy: StrategyArg,
+        /// Gantry feed, mm/s.
+        #[arg(long, default_value_t = 400.0)]
+        speed_mm_s: f64,
+        /// Gantry acceleration and deceleration, mm/s².
+        #[arg(long, default_value_t = 4_000.0)]
+        accel_mm_s2: f64,
+        /// The `DATUM` mode to home with. Omitted means homing is not configured, which
+        /// is the machine's state today and is reported rather than guessed.
+        #[arg(long)]
+        datum_mode: Option<u8>,
     },
     /// Evaluate every production gate; refuse unless all pass. Never opens a port on
     /// a refusal.
@@ -154,6 +173,25 @@ fn execute(cli: &Cli) -> Result<(RunReport, bool), Box<dyn std::error::Error>> {
             report.command = "udp-run".into();
             report.dry_run =
                 Some(pipeline::udp_run(*ip, *cycles).map_err(pipeline::PipelineError::LinkIo)?);
+        }
+        Command::ZmcDryRun { strategy, speed_mm_s, accel_mm_s2, datum_mode } => {
+            report.command = "zmc-dry-run".into();
+            let job = pipeline::load_job(&cfg.job_file)?;
+            report.job = Some(pipeline::summarize_job(&job));
+            let planned = pipeline::build_plan(&cfg, &job, (*strategy).into())?;
+            inputs.limits_authoritative = planned.limits.is_authoritative();
+            inputs.plan_ready = Some(planned.plan.is_production_ready());
+            let placed = planned.plan.placed as u64;
+            report.plan = Some(planned.summary.clone());
+            let profile = smt_link::zmc::gantry::MoveProfile {
+                speed_mm_s: *speed_mm_s,
+                accel_mm_s2: *accel_mm_s2,
+                decel_mm_s2: *accel_mm_s2,
+            };
+            let mut gantry_cfg = zmc_run::as_built_config(profile);
+            gantry_cfg.datum_mode = *datum_mode;
+            report.zmc_dry_run =
+                Some(zmc_run::zmc_dry_run(&planned.plan.program, placed, gantry_cfg));
         }
         Command::Run => {
             report.command = "run".into();

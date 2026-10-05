@@ -47,11 +47,14 @@ pub mod command;
 pub mod fault_map;
 pub mod statistics;
 pub mod supervisor;
+/// Throughput as IPC-9850 counts it: components per hour over all elapsed time.
+pub mod throughput;
 
 pub use command::{CommandOutcome, OperatorCommand, RefusalReason};
 pub use supervisor::{
     CycleInputs, CycleOutcome, ReportedFault, SafetyInputs, Supervisor, SupervisorConfig,
 };
+pub use throughput::{Throughput, ThroughputBasis};
 
 use smt_contract::runtime_contract::{LinkProof, Proof};
 use smt_link::clock::MonotonicClock;

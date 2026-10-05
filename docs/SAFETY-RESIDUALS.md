@@ -1337,3 +1337,48 @@ mid-move on a servo-driven gantry abandons the ramp, and the mechanics absorb it
 ### What changed in the register
 
 Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+
+## 2026-10-05 (third) — the motion DLL is 32-bit, which puts a process boundary on the stop path if mishandled
+
+**No hardware change.** `SafetyResidual::AS_BUILT` is unchanged. This entry exists because a
+build-architecture decision has reached into the one path that must not grow failure modes.
+
+The owner supplied `zmotion.dll` (`3.7.9.89`). It is **`PE32` / `i386` — 32-bit**
+(`docs/zmotion-dll-findings.md`). `CLAUDE.md` also commits this project to binding the
+Hikvision MVS C SDK and the Halcon C++ API, both of which ship 64-bit on Windows. **One
+process cannot load a 32-bit motion DLL and a 64-bit vision library.**
+
+⚠⚠ **The route to avoid, named now rather than after someone takes it.** The obvious
+workaround is a 32-bit helper process holding the motion DLL, talking to the 64-bit host over a
+local socket. That puts a **process boundary and an IPC hop on the path a stop travels** — and
+`CLAUDE.md` already records that a stop must reach three independent controllers over three
+independent links, with only the E-stop reaching all three. A fourth hop, inside the host, is a
+fourth thing that can fail to be reached, and `smt_link::stop` would have to model it.
+
+✓ **The route to prefer:** obtain the **64-bit** `zmotion.dll`. Zmotion ships one — the Linux
+SDK this project already downloaded is 64-bit. It keeps motion, vision and the stop path in one
+process, and it is a download rather than an architecture.
+
+⛔ **Rejected:** a 32-bit host throughout. It would decide the vision architecture from a DLL
+choice, which is the wrong way round, and Halcon's 32-bit line is long retired.
+
+### ⛔ And the binding is still not written, which is the correct outcome
+
+The DLL's export table confirms `ZMC_OpenEth`, `ZMC_Close`, `ZMC_DirectCommand` and
+`ZMC_SetTimeOut` exist. It carries **no type information whatsoever**: of 232 `ZMC_*` exports,
+none is C++-mangled (so no parameter types are encoded) and none carries a `__stdcall` `@N`
+suffix (so not even the argument byte count is recoverable), and there is no `.pdb` reference.
+
+`docs/MOTION-CONTROLLER-SELECTION.md` §14's rule was written before the file arrived and the
+file is exactly the case it described: **the headers, or nothing.** A wrong signature on
+`ZMC_DirectCommand` does not fail cleanly — it corrupts the stack of the call that commands a
+gantry, on a machine whose only automatic stop is a person's hand on the E-stop.
+
+⚠ One export deserves a standing note: `ZMC_ExecuteNoAck`. It is **never** to be used for a
+stop. A stop that is not acknowledged is not a stop, and `smt_link::stop` records a failed send
+as *unknown* precisely so that distinction survives.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.

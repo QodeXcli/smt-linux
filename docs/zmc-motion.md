@@ -23,6 +23,13 @@ Everything above runs in CI with no hardware. That is deliberate and it is the s
 
 ## Why there is no FFI binding in this repository
 
+> ⚠⚠ **2026-10-05: the DLL arrived and this section is unchanged.** The owner supplied
+> `zmotion.dll` (version `3.7.9.89`). Its export table confirms `ZMC_OpenEth`, `ZMC_Close`,
+> `ZMC_DirectCommand` and `ZMC_SetTimeOut` all exist — and carries **no type information at
+> all**: 232 `ZMC_*` exports, zero C++-mangled, zero `__stdcall` `@N` decorated, no `.pdb`.
+> It is also **32-bit**, which collides with the 64-bit vision SDKs this project commits to.
+> Both findings are in `docs/zmotion-dll-findings.md`. The headers are still what is needed.
+
 The documented path to a `ZMC` is `libzmotion.so` / `zmotion.dll` and `ZMC_DirectCommand`,
 which takes a ZBasic command string over the network and returns the reply. A local session has
 already read this controller that way: firmware `4.4000`, `ATYPE` `7 7 7 7`, `UNITS 1`,

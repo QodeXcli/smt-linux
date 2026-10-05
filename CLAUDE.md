@@ -358,6 +358,14 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
   - ⚠⚠ `home` refuses **before the first `DATUM`** when the mode needs a `Z` signal the axis
     cannot see, or a datum switch no input carries — the latter would run an axis at full
     `SPEED` into the end of its travel on a machine with no hardware limit at either end.
+  - ⚠⚠ **The supplied `zmotion.dll` (`3.7.9.89`) does not unblock the binding, and it is
+    32-bit.** Its 232 `ZMC_*` exports confirm `ZMC_OpenEth` / `ZMC_Close` /
+    `ZMC_DirectCommand` / `ZMC_SetTimeOut` exist and carry **no type information** — none
+    C++-mangled, none `__stdcall`-decorated, no `.pdb` — so §14's "the headers, or nothing"
+    still stands. ⚠ And `PE32`/`i386` cannot share a process with the **64-bit** Hikvision
+    MVS and Halcon libraries this file commits to binding: ask Zmotion for the **64-bit**
+    DLL plus `zmotion.h` / `zmcaux.h` at a matching version, rather than deciding the
+    vision architecture from a DLL. See `docs/zmotion-dll-findings.md`.
 - `smt_link::stop` (2026-10-05) — closes the gap this file names: one stop fanned out to all
   three controllers, every target attempted whatever any one of them does, and "accepted by two
   of three" representable. A failed send is recorded as **unknown**, never as "did not stop".

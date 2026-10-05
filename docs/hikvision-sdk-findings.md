@@ -16,8 +16,10 @@ Date: 2026-10-05. Owner-supplied, with *"see whether these are any use"*.
 > ✓ Two things on the "what would close this" list below turned out **not to be needed**:
 > the Windows x64 `MvCameraControl.lib`, and a Rust JPEG encoder. Why, in that section.
 >
-> ⚠ One thing is still needed to *run* it: `MvCameraControl.dll` findable at run time on
-> the Windows PC, which the MVS installer already provides.
+> ⚠ To *run* it the Windows PC needs the MVS runtime installed and intact — not a
+> hand-copied `MvCameraControl.dll`, which loads three further MVS libraries of its own. The
+> machine's actual DLL also turned out to be an older build missing one function the binding
+> first declared; see *What the machine's own DLL changed*.
 
 **Short answer at the time: the `.so` is the right *kind* of file and carries no types; the
 `.NET` files are the ones `CLAUDE.md` rules out. What was still needed was the `Includes`
@@ -33,6 +35,7 @@ folder.**
 | `MvCameraControl.Net.deps.json` | the wrapper's `.NET` dependency manifest | ⛔ nothing for a Rust host |
 | `MvCameraControlNetSamples_2019.sln` | the C# sample solution for Visual Studio 2019 | ⛔ nothing for a Rust host |
 | `libMvSDKVersion.so` (later the same day) | a 6 KB Linux stub, stripped, exporting exactly `GetSDKVersion` and `GetSDKVersionString` | ⛔ reports the MVS installation's version string and nothing else. Not needed: the binding reads the version from `MV_CC_GetSDKVersion` in the main library |
+| `MvCameraControl.dll` (later still) | the machine's **own** library: `PE32+ x86-64`, 446 736 bytes, md5 `e5d366f93b72c861ebc6b03048353472`, 135 `MV_CC_*` exports, GenICam `VC120` | ✓ right architecture and 13 of the 14 bound functions, ⚠⚠ an **older build** missing `MV_CC_SaveImageEx3`, which changed the binding — see below |
 
 ## ✓ Every symbol this project needs exists
 
@@ -137,6 +140,33 @@ the top one", because a single camera's direction is not derivable either. `smt 
 prints the serials; the operator writes them into `smt.toml` under `[cameras]`. One serial on
 both panes is reported as a mistake. `CLAUDE.md`'s rule against invented calibration applies
 to identity as much as to numbers.
+
+### ⚠⚠ What the machine's own DLL changed — checked against the export table, not only the header
+
+The DLL the owner supplied is **not the version the headers describe**: 135 `MV_CC_*` exports
+against the 4.8.2.1 library's 308, built on GenICam `VC120`. Thirteen of the fourteen declared
+functions are in it; **`MV_CC_SaveImageEx3` is not**.
+
+That is worth more than a version note, because `raw-dylib` resolves imports **when the process
+loads**. An unsatisfied declaration does not surface as a camera pane with a readable reason —
+it stops `smt.exe` starting at all, with a loader error naming a DLL rather than a function.
+The binding now calls **`MV_CC_SaveImageEx2`**, exported by that DLL and by the current library
+both.
+
+⚠ Its cost is `unsigned short` dimensions and a 65 500 px/side JPEG cap
+(`MvCameraControl.h` 2689). Both cameras here are 2448×2048, and an oversized frame is
+**refused rather than narrowed**: 70 000 cast to `u16` wraps to 4464, and the SDK would hand
+back a correctly encoded picture of the wrong thing. `MvSaveImageParamEx3` is kept, unused and
+size-checked, so a newer runtime is one declaration away.
+
+⚠⚠ The DLL also loads `GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll` and
+`MvRender.dll`. So *"copy `MvCameraControl.dll` beside the exe"* — which this document and
+`CLAUDE.md` both implied — is wrong, and both are corrected: **install MVS and leave its
+runtime folder intact.**
+
+**The rule this leaves behind:** a header says a function exists; an export table says *this*
+library has it. For a `raw-dylib` binding both have to agree, and the one on the machine is the
+one that decides.
 
 ### ⚠ Still open after this
 

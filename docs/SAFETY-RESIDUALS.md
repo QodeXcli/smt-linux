@@ -1571,3 +1571,68 @@ Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring
 device monitoring, no guard interlock**, and **the E-stop needs a person** — nothing stops this
 machine automatically except software that may itself have failed. A camera adds no safety
 function and takes none away.
+
+---
+
+## 2026-10-05 (sixth) — the machine's own DLL is an older build, and a missing export is a load-time failure
+
+The owner supplied `MvCameraControl.dll` from the machine PC. It is the right architecture
+(`PE32+ x86-64`, 446 736 bytes, md5 `e5d366f93b72c861ebc6b03048353472`) and it is **not the
+version the headers describe**: 135 `MV_CC_*` exports where the 4.8.2.1 library the owner sent
+earlier has 308, linked against GenICam `VC120`.
+
+Thirteen of the fourteen functions `smt-mvs-ffi` declares are in it. **`MV_CC_SaveImageEx3` is
+not.**
+
+### ⚠⚠ Why that was worth catching rather than discovering on the machine
+
+`#[link(kind = "raw-dylib")]` resolves imports **when the process loads**, not on first call.
+A declaration the runtime does not satisfy therefore does not produce a failed camera pane
+with a readable reason — it stops `smt.exe` starting at all, with a Windows loader error that
+names a DLL and not a function. On a machine where the stop path, the ZMC binding and the
+camera share one process, an executable that will not start is an executable whose stop button
+does not exist.
+
+So the binding now calls **`MV_CC_SaveImageEx2`**, which that DLL and the current library both
+export. ✓ Checked against the DLL that is actually on the machine, not only against the header
+that declares it — which is now the rule for this binding: a header says a function exists, an
+export table says *this* library has it, and both have to agree.
+
+### ⚠ The cost, and why it is refused rather than absorbed
+
+`MV_CC_SaveImageEx2` takes `unsigned short` dimensions, and `MvCameraControl.h` line 2689 caps
+JPEG at 65 500 px per side. Both cameras here are 2448×2048, so nothing is lost today.
+
+But the obvious way to use a narrower field is to cast, and a cast is exactly wrong here: 70 000
+narrowed to `u16` wraps to 4464, and the SDK would return a **correctly encoded picture of the
+wrong thing** — a well-formed JPEG whose fiducial is nowhere near where the geometry will look
+for it, with every proof produced and no check downstream able to tell it from a good frame.
+`grab_jpeg` therefore refuses an oversized frame (`MvsError::FrameTooLargeToEncode`), and the
+message says it was refused rather than resized. That is the fourth refusal on the frame path,
+beside a torn frame, an empty `MV_OK`, and a pane bound to no serial.
+
+⚠ `MvSaveImageParamEx3` stays in `types.rs`, unused and size-checked, so moving to `Ex3` on a
+newer runtime is one declaration and one struct rather than a fresh read of the header.
+
+### ⚠⚠ And the install instruction was wrong, which is an operator-facing correction
+
+`docs/mvs-camera.md` and `CLAUDE.md` said the `MvCameraControl.dll` the MVS installer places
+"is enough", and described it as needing to be "findable at run time — on `PATH`, or beside
+`smt.exe`". That reads as *copy that one file*, and the DLL's own import table says it is not:
+it loads `GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll` and `MvRender.dll` besides the
+Windows system libraries. Hand-copying one file out of an MVS installation produces a load
+failure at startup.
+
+Both documents are corrected to say: **install MVS, leave its runtime folder intact, do not
+hand-copy DLLs.** Corrected rather than left standing for the reason this document gives for
+the E-stop notes on 2026-09-07 — an operator who follows a false instruction and gets an
+unexplained failure learns to discount the instructions.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person**. ⚠ The one safety
+observation this entry adds is not a residual but a consequence of the architecture already
+recorded: this project puts the stop path and the camera in one process, so anything that
+prevents that process from **starting** also prevents its software stop from existing. Only the
+physical E-stop is independent of it, and it needs a person.

@@ -23,6 +23,9 @@
 //! 3. [`MvsCamera::open_by_serial`] binds a pane to a **serial number**, never to an
 //!    enumeration index. Index order is not stable across a reboot, and the top-mark and
 //!    bottom-component cameras swapped would invert every correction.
+//! 4. A frame larger than the encoder can express is **refused**
+//!    ([`MvsError::FrameTooLargeToEncode`]), never narrowed into a `u16`. A wrapped width
+//!    yields a well-formed picture of the wrong thing.
 
 use core::ffi::c_char;
 use core::ptr;
@@ -33,7 +36,7 @@ use crate::error::{MvsError, MV_OK};
 use crate::pixel::PixelFormat;
 use crate::raw;
 use crate::types::{
-    MvCcDeviceInfo, MvCcDeviceInfoList, MvFrameOut, MvHandle, MvSaveImageParamEx3,
+    MvCcDeviceInfo, MvCcDeviceInfoList, MvFrameOut, MvHandle, MvSaveImageParamEx,
     MV_ACCESS_EXCLUSIVE, MV_GIGE_DEVICE, MV_IMAGE_JPEG, MV_USB_DEVICE,
 };
 
@@ -164,6 +167,13 @@ impl MvsCamera {
     /// Bayer interpolation: 1 is the SDK's balanced method. 0 is faster and visibly
     /// worse at a fiducial edge; 2 is slower than a live view's frame interval.
     pub const BAYER_METHOD: u32 = 1;
+
+    /// The largest side `MV_CC_SaveImageEx2` will encode as JPEG, from
+    /// `MvCameraControl.h` line 2689: *"JPEG格式最大支持宽高为65500"*.
+    ///
+    /// ⚠ A limit of the encoder, not of this crate, and it is **enforced rather than
+    /// worked around** — see `grab_jpeg`.
+    pub const MAX_JPEG_SIDE_PX: u32 = 65_500;
 
     /// Open the camera with the given serial number and start streaming.
     ///
@@ -373,12 +383,38 @@ impl MvsCamera {
             self.encode_buffer.resize(needed, 0);
         }
 
-        let mut param = MvSaveImageParamEx3 {
+        // ⚠⚠ Refusal 3: an image this encoder cannot express is refused, never trimmed.
+        // `MV_CC_SaveImageEx2` takes `unsigned short` dimensions and the header caps JPEG
+        // at 65 500 px per side (`MvCameraControl.h` line 2689). Narrowing 70 000 to a
+        // u16 would wrap to 4464 and the SDK would return a *correctly encoded picture of
+        // the wrong thing* — a well-formed frame whose fiducial is nowhere near where the
+        // geometry will look for it. Both cameras on this machine are 2448x2048, so this
+        // cannot fire today; it is here because the quiet version of it is unsurvivable.
+        if width > Self::MAX_JPEG_SIDE_PX || height > Self::MAX_JPEG_SIDE_PX {
+            return Err(MvsError::FrameTooLargeToEncode {
+                width,
+                height,
+                limit: Self::MAX_JPEG_SIDE_PX,
+            });
+        }
+        // Lossless after the check above, which is what makes the casts honest.
+        let (narrow_width, narrow_height) = match (u16::try_from(width), u16::try_from(height)) {
+            (Ok(w), Ok(h)) => (w, h),
+            _ => {
+                return Err(MvsError::FrameTooLargeToEncode {
+                    width,
+                    height,
+                    limit: Self::MAX_JPEG_SIDE_PX,
+                })
+            }
+        };
+
+        let mut param = MvSaveImageParamEx {
             p_data: frame.p_buf_addr,
             n_data_len: info.n_frame_len,
             en_pixel_type: info.en_pixel_type,
-            n_width: width,
-            n_height: height,
+            n_width: narrow_width,
+            n_height: narrow_height,
             p_image_buffer: self.encode_buffer.as_mut_ptr(),
             n_image_len: 0,
             n_buffer_size: u32::try_from(self.encode_buffer.len()).unwrap_or(u32::MAX),
@@ -393,9 +429,9 @@ impl MvsCamera {
         // yet. `p_image_buffer` points at `n_buffer_size` bytes of a Vec this method
         // exclusively borrows and does not reallocate while the call is in flight. The
         // param struct's layout is the header's, checked in types::tests.
-        let rc = unsafe { raw::MV_CC_SaveImageEx3(self.handle, &mut param) };
+        let rc = unsafe { raw::MV_CC_SaveImageEx2(self.handle, &mut param) };
         if rc != MV_OK {
-            return Err(MvsError::from_code("MV_CC_SaveImageEx3", rc));
+            return Err(MvsError::from_code("MV_CC_SaveImageEx2", rc));
         }
         let len = param.n_image_len as usize;
         if len == 0 || len > self.encode_buffer.len() {

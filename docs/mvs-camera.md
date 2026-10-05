@@ -43,13 +43,36 @@ this workspace at all.
 
 ### 1. Install the MVS runtime on the Windows PC
 
-The MVS installer places `MvCameraControl.dll` and the libraries it loads. Nothing else is
-needed:
+- ✓ **No `.lib` is needed.** `raw.rs` links with `kind = "raw-dylib"`, which builds the
+  import table from the declarations, so there is nothing to link against at build time.
+- ✓ **No JPEG encoder is needed.** `MV_CC_SaveImageEx2` encodes into a buffer this crate
+  owns.
 
-- ✓ **No `.lib`.** `raw.rs` links with `kind = "raw-dylib"`, which builds the import table
-  from the declarations, so there is nothing to link against at build time.
-- ✓ **No JPEG encoder.** `MV_CC_SaveImageEx3` encodes into a buffer this crate owns.
-- ⚠ The DLL must be findable at run time — on `PATH`, or beside `smt.exe`.
+⚠⚠ **Corrected 2026-10-05: `MvCameraControl.dll` on its own is not enough.** This document
+used to say the DLL had to be "findable at run time — on `PATH`, or beside `smt.exe`", which
+reads as *copy that one file*. The owner then supplied the machine's actual DLL and its own
+import table settles it: it loads **`GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll`
+and `MvRender.dll`** (besides the Windows `KERNEL32` / `ADVAPI32` / `WS2_32` / `WINMM`).
+Copying one file out of an MVS installation produces a load failure at startup with no
+useful message.
+
+So: **install MVS and leave its runtime folder intact**, and let `smt.exe` find it — the
+installer puts it on `PATH` (typically
+`C:\Program Files (x86)\MVS\Runtime\Win64_x64`). Do not hand-copy DLLs.
+
+⚠⚠ **And the export table is version-dependent, which is a load-time failure, not a
+run-time one.** The DLL the owner supplied is an **older build**: 135 `MV_CC_*` exports
+where the 4.8.2.1 library has 308, linked against GenICam `VC120`. It does **not export
+`MV_CC_SaveImageEx3`**, which the first draft of this binding declared. With `raw-dylib`,
+imports are resolved **when the process loads**, so a declaration the runtime does not
+satisfy does not fail on first use — it stops `smt.exe` starting at all.
+
+The binding therefore calls **`MV_CC_SaveImageEx2`**, exported by that DLL *and* by the
+current library. ⚠ Its one cost: `unsigned short` dimensions, and the header caps JPEG at
+65 500 px per side. Both cameras here are 2448×2048, and `grab_jpeg` **refuses** a larger
+frame rather than narrowing it — a wrapped width encodes cleanly and shows the wrong thing.
+`MvSaveImageParamEx3` is kept in `types.rs`, unused and size-checked, so moving to `Ex3` on
+a newer runtime is one declaration and one struct.
 
 ### 2. Read the serial numbers
 

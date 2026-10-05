@@ -321,11 +321,65 @@ impl Default for MvFrameOut {
     }
 }
 
-/// `MV_SAVE_IMAGE_PARAM_EX3` — `CameraParams.h` lines 612–631. 64 bytes, align 8.
+/// `MV_SAVE_IMAGE_PARAM_EX` — `ObsoleteCamParams.h` lines 543–566. 64 bytes, align 8.
 ///
 /// This is how a JPEG is produced without adding an image encoder to this workspace: the
-/// SDK already contains one, and `MV_CC_SaveImageEx3` writes into a caller-owned buffer
+/// SDK already contains one, and `MV_CC_SaveImageEx2` writes into a caller-owned buffer
 /// rather than to a file.
+///
+/// ## ⚠ Why the older struct, and not [`MvSaveImageParamEx3`]
+///
+/// The owner supplied the machine's actual `MvCameraControl.dll` on 2026-10-05, and it is
+/// an **older MVS build**: 135 `MV_CC_*` exports where the 4.8.2.1 library has 308, linked
+/// against GenICam `VC120`. It does **not export `MV_CC_SaveImageEx3`**. With
+/// `kind = "raw-dylib"` a missing import is resolved when the process loads, so declaring
+/// `Ex3` would mean `smt.exe` refusing to start on the machine it is for.
+///
+/// `MV_CC_SaveImageEx2` is exported by **both** that DLL and the current library, so it is
+/// what `raw` declares. The two structs are identical except that `n_width` and `n_height`
+/// are `unsigned short` here and `unsigned int` in `EX3`.
+///
+/// ⚠ So this path caps an image at 65 535 px per side, and JPEG at 65 500
+/// (`MvCameraControl.h` line 2689). Both are far above this machine's 2448×2048 cameras,
+/// and `camera::MvsCamera::grab_jpeg` **refuses** a larger frame rather than truncating a
+/// dimension — a silently halved width would be a correctly-encoded picture of the wrong
+/// thing, which is the failure mode this crate exists to avoid.
+#[repr(C)]
+pub struct MvSaveImageParamEx {
+    /// Input: the raw frame.
+    pub p_data: *mut u8,
+    /// Input: its length.
+    pub n_data_len: u32,
+    /// Input: its pixel format.
+    pub en_pixel_type: u32,
+    /// Input: width. ⚠ `unsigned short` — see the type note.
+    pub n_width: u16,
+    /// Input: height. ⚠ `unsigned short` — see the type note.
+    pub n_height: u16,
+    /// Output: caller-owned buffer the encoded image is written into.
+    pub p_image_buffer: *mut u8,
+    /// Output: how many bytes of it were written.
+    pub n_image_len: u32,
+    /// Input: how large that buffer is.
+    pub n_buffer_size: u32,
+    /// Input: output format — [`MV_IMAGE_JPEG`].
+    pub en_image_type: u32,
+    /// Input: JPEG quality, valid range `(50, 99]` per the header.
+    pub n_jpg_quality: u32,
+    /// Input: Bayer interpolation method (0 fast, 1 balanced, 2 best).
+    pub i_method_value: u32,
+    /// `unsigned int nReserved[3]`.
+    pub n_reserved: [u32; 3],
+}
+
+/// `MV_SAVE_IMAGE_PARAM_EX3` — `CameraParams.h` lines 612–631. 64 bytes, align 8.
+///
+/// ⚠ **Declared but not used.** `MV_CC_SaveImageEx3` is absent from the `MvCameraControl.dll`
+/// this machine has, so `raw` binds `MV_CC_SaveImageEx2` and [`MvSaveImageParamEx`] instead;
+/// see that type for why. This layout is kept, and its size checked, so that moving to `Ex3`
+/// on a newer MVS runtime is one declaration and one struct swap rather than a fresh read of
+/// the header. It is the form to prefer once the runtime is known to export it: `nWidth` and
+/// `nHeight` are `unsigned int`, so there is no dimension cap.
 #[repr(C)]
 pub struct MvSaveImageParamEx3 {
     /// Input: the raw frame.
@@ -408,6 +462,16 @@ mod tests {
     fn the_save_param_is_the_64_bytes_the_header_lays_out() {
         assert_eq!(size_of::<MvSaveImageParamEx3>(), 64);
         assert_eq!(align_of::<MvSaveImageParamEx3>(), 8);
+    }
+
+    #[test]
+    fn the_older_save_param_is_the_same_size_despite_its_narrower_dimensions() {
+        // u16 width + u16 height, then 4 bytes of padding before the 8-aligned pointer:
+        // the same 64 bytes as EX3's two u32s. Checked because the two are swapped by
+        // changing one declaration, and a size change would be the thing to catch.
+        assert_eq!(size_of::<MvSaveImageParamEx>(), 64);
+        assert_eq!(align_of::<MvSaveImageParamEx>(), 8);
+        assert_eq!(size_of::<MvSaveImageParamEx>(), size_of::<MvSaveImageParamEx3>());
     }
 
     #[test]

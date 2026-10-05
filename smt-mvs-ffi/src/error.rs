@@ -101,6 +101,20 @@ pub enum MvsError {
         /// Which argument.
         what: &'static str,
     },
+    /// The frame arrived and is larger than the SDK's encoder can express.
+    ///
+    /// ⚠ A refusal, not a resize. `MV_CC_SaveImageEx2` takes `unsigned short` dimensions
+    /// and caps JPEG at 65 500 px per side; narrowing a larger width would wrap, and the
+    /// SDK would return a **correctly encoded picture of the wrong thing** — which no
+    /// check downstream could tell from a good frame.
+    FrameTooLargeToEncode {
+        /// The frame's width in pixels.
+        width: u32,
+        /// Its height in pixels.
+        height: u32,
+        /// The encoder's largest side.
+        limit: u32,
+    },
     /// The frame arrived, and it is not whole.
     ///
     /// ⚠ Kept distinct from an absent frame on purpose. `smt_ui::CameraStatus` already
@@ -143,6 +157,12 @@ impl fmt::Display for MvsError {
             MvsError::NotCString { what } => {
                 write!(f, "{what} contains an interior NUL and cannot be passed to the SDK")
             }
+            MvsError::FrameTooLargeToEncode { width, height, limit } => write!(
+                f,
+                "the frame is {width}x{height} px and this SDK's JPEG encoder handles at most \
+                 {limit} px per side. It is refused rather than resized: a narrowed width \
+                 would encode cleanly and show the wrong thing"
+            ),
             MvsError::FrameIncomplete { lost_packets } => write!(
                 f,
                 "the frame is incomplete: {lost_packets} packet(s) lost. \
@@ -208,6 +228,16 @@ mod tests {
         };
         let shown = e.to_string();
         assert!(shown.contains("DA1234567") && shown.contains("DA7654321"), "{shown}");
+    }
+
+    #[test]
+    fn an_oversized_frame_is_refused_and_says_it_was_not_resized() {
+        let e = MvsError::FrameTooLargeToEncode { width: 70_000, height: 2048, limit: 65_500 };
+        let shown = e.to_string();
+        assert!(shown.contains("70000") && shown.contains("65500"), "{shown}");
+        assert!(shown.contains("refused rather than resized"), "{shown}");
+        // Distinct from a torn frame: different cause, different thing to do about it.
+        assert_ne!(e, MvsError::FrameIncomplete { lost_packets: 1 });
     }
 
     #[test]

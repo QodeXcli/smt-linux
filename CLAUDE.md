@@ -612,10 +612,23 @@ discount the `⚠`.
     nothing" blocked it. `MvCameraControl.h`, `CameraParams.h`, `PixelType.h` and
     `MvErrorDefine.h` then arrived.
   - ✓ **Two things asked for turned out unnecessary.** No Windows x64 `.lib`:
-    `kind = "raw-dylib"` builds the import table from the declarations, so the
-    `MvCameraControl.dll` the MVS installer already placed on the machine is enough. And no
-    Rust JPEG encoder: `MV_CC_SaveImageEx3` encodes into a caller-owned buffer using the SDK's
-    own encoder, which already knows every Bayer and packed-colour format its cameras produce.
+    `kind = "raw-dylib"` builds the import table from the declarations, so nothing has to be
+    linked against at build time. And no Rust JPEG encoder: the SDK's own encoder writes into
+    a caller-owned buffer, and it already knows every Bayer and packed-colour format its
+    cameras produce.
+  - ⚠⚠ **Corrected 2026-10-05, after the owner supplied the machine's own
+    `MvCameraControl.dll`: that file alone is not enough, and the export table is part of the
+    contract.** The DLL is `PE32+ x86-64` (right architecture) and an **older build** — 135
+    `MV_CC_*` exports against the current library's 308, GenICam `VC120` — and it does **not
+    export `MV_CC_SaveImageEx3`**, which this binding first declared. `raw-dylib` resolves
+    imports **when the process loads**, so an unsatisfied declaration does not fail on first
+    call: it stops `smt.exe` starting. The binding now calls `MV_CC_SaveImageEx2`, which that
+    DLL and the current library both export; its cost is `unsigned short` dimensions (JPEG
+    capped at 65 500 px/side), and an oversized frame is **refused rather than narrowed** — a
+    wrapped width encodes cleanly and shows the wrong thing. ⚠ The DLL also loads
+    `GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll` and `MvRender.dll`, so **install
+    MVS and leave its runtime folder intact** rather than hand-copying one file.
+    `docs/SAFETY-RESIDUALS.md` 2026-10-05 (sixth).
   - ✓ The nine struct-layout checks are **not** behind the Windows `cfg` — a layout needs no
     library to link against — so each expected size is arithmetic over the header, written out
     in a test that runs on this workspace's Linux CI.

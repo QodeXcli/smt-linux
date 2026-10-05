@@ -26,9 +26,22 @@
 //! parameters, and that is what is declared here — the defaults are a compile-time
 //! convenience in C++ and do not exist on the wire.
 //!
+//! ## ⚠⚠ An export table is part of the contract, and it is version-dependent
+//!
+//! The owner supplied the machine's own `MvCameraControl.dll` on 2026-10-05. It is
+//! `PE32+ x86-64` — the right architecture — and an **older build**: 135 `MV_CC_*` exports
+//! where the 4.8.2.1 library has 308, linked against GenICam `VC120`. Thirteen of the
+//! fourteen functions below are in it; `MV_CC_SaveImageEx3` is **not**, so this file binds
+//! `MV_CC_SaveImageEx2`, which both that DLL and the current library export.
+//!
+//! That matters more than it looks, because `raw-dylib` resolves imports **when the process
+//! loads**. A declaration the runtime does not satisfy is not a failure on first call; it
+//! stops the executable starting. So every name here was checked against the DLL that is
+//! actually on the machine, not only against the header that declares it.
+//!
 //! ## Why only fourteen
 //!
-//! The SDK offers 308 entry points. A live view and a triggered grab need: enumerate,
+//! The SDK offers 308 entry points in its current build. A live view and a triggered grab need: enumerate,
 //! create, open, configure, start, grab, encode, free, stop, close, destroy. Each extra
 //! declaration is another width to get right for no gain, and the ones not declared here
 //! cannot be reached from this workspace at all.
@@ -37,7 +50,7 @@
 
 use core::ffi::{c_char, c_int};
 
-use crate::types::{MvCcDeviceInfo, MvCcDeviceInfoList, MvFrameOut, MvHandle, MvSaveImageParamEx3};
+use crate::types::{MvCcDeviceInfo, MvCcDeviceInfoList, MvFrameOut, MvHandle, MvSaveImageParamEx};
 
 // `kind = "raw-dylib"` builds the import table straight from these declarations, so no
 // vendor `.lib` has to be present at link time — only `MvCameraControl.dll` (and the
@@ -124,16 +137,31 @@ extern "C" {
     /// IN MV_FRAME_OUT* pstFrame);`
     pub fn MV_CC_FreeImageBuffer(handle: MvHandle, pst_frame: *mut MvFrameOut) -> c_int;
 
-    /// Encode a raw frame into a caller-owned buffer — BMP, JPEG, PNG or TIFF.
+    /// Encode a raw frame into a caller-owned buffer — BMP or JPEG.
     ///
     /// This is the whole reason no image-encoder dependency is added to this workspace:
     /// the SDK carries one, and it already knows every Bayer and packed-colour format its
     /// own cameras produce.
     ///
-    /// `MvCameraControl.h` line 2700:
-    /// `MV_CAMCTRL_API int __stdcall MV_CC_SaveImageEx3(IN void* handle,
-    /// IN OUT MV_SAVE_IMAGE_PARAM_EX3* pstSaveParam);`
-    pub fn MV_CC_SaveImageEx3(handle: MvHandle, pst_save_param: *mut MvSaveImageParamEx3) -> c_int;
+    /// ## ⚠ Why `Ex2` and not `Ex3`, which the newer header prefers
+    ///
+    /// The owner supplied this machine's actual `MvCameraControl.dll` on 2026-10-05 and it
+    /// is an **older MVS build** — 135 `MV_CC_*` exports against the 4.8.2.1 library's 308,
+    /// linked to GenICam `VC120` — which does **not export `MV_CC_SaveImageEx3`**. With
+    /// `kind = "raw-dylib"` an import is resolved when the process loads, so declaring a
+    /// function the DLL lacks does not fail on first use: it stops `smt.exe` starting at
+    /// all, on the one computer it is for.
+    ///
+    /// `MV_CC_SaveImageEx2` is exported by that DLL **and** by the current library, so it
+    /// is the one declaration that works on both. The newer header marks it obsolete in
+    /// favour of `Ex3`, whose only functional gain is `unsigned int` dimensions instead of
+    /// `unsigned short`; [`crate::types::MvSaveImageParamEx`] records the resulting cap and
+    /// `camera::MvsCamera::grab_jpeg` refuses a frame that exceeds it.
+    ///
+    /// `MvObsoleteInterfaces.h` line 1872:
+    /// `MV_CAMCTRL_API int __stdcall MV_CC_SaveImageEx2(IN void* handle,
+    /// MV_SAVE_IMAGE_PARAM_EX* pstSaveParam);`
+    pub fn MV_CC_SaveImageEx2(handle: MvHandle, pst_save_param: *mut MvSaveImageParamEx) -> c_int;
 
     /// Set a GenICam enumeration node by its symbolic name, e.g.
     /// `("TriggerMode", "Off")`.

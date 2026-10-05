@@ -598,7 +598,7 @@ discount the `⚠`.
   `MvCameraControl`, and the **second and last** crate in this workspace permitted to contain
   `unsafe`: its `Cargo.toml` reproduces every workspace lint and overrides
   `unsafe_code = "forbid"`, so the whole `unsafe` surface of this project is two directories.
-  `types` carries each struct with its line in `CameraParams.h`, `raw` each of fourteen
+  `types` carries each struct with its line in `CameraParams.h`, `raw` each of fifteen
   declarations with its line in `MvCameraControl.h`, `pixel` the `MvGvspPixelType` arithmetic,
   `camera` the safe wrapper, and `source` the `FrameSource` the console consumes.
   `smt mvs-probe` is read-only — `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`, no handle, no

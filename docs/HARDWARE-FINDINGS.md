@@ -2946,3 +2946,173 @@ the only stopping mechanism this machine has, it is single-channel, and **it nee
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals
 and changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+## ✓✓ 16. The first scale measured on this machine, and the direction line that was not there — 2026-10-06
+
+Logged after `docs/SAFETY-RESIDUALS.md` 2026-10-06, per the standing rule. Everything below
+was commanded through the real `zmotion` binding against the `ZMC` at `192.168.0.11`, on
+**axis 3** — the axis the Delta `ASD-A2-0421-L` is wired to — with the owner reading a ruler
+at the machine and approving each move.
+
+### ✓✓ 16.1 `5,000 pulses/mm`, by three independent routes
+
+| pulses commanded (cumulative) | owner's ruler | implied scale |
+|---|---|---|
+| 302,000 (2,000 + 300,000) | 62 mm | 4,871 /mm |
+| 1,276,200 (+974,200) | **256 mm** | **4,985 /mm** |
+| the second move alone: 974,200 | 194 mm | 5,022 /mm |
+
+The long baseline is the one to quote: ±1 mm of ruler on 256 mm is ±0.4%, against ±1.6% on
+the first 62 mm. ⚠ The first figure was reported to the owner as `4,871` before the longer
+move existed; it was an underestimate, and the correction is recorded rather than quietly
+replaced.
+
+**Route two, the drive's own counter.** Status Monitor item `[1]` read **2,550,400** — the
+exact sum of every pulse sent that evening. At `128/10` that is 25.504 motor revolutions,
+which against the owner's 51.1 cm gives a mechanical lead of **20 mm/rev**, and 100,000
+pulses/rev ÷ 20 mm = **exactly 5,000 /mm**. ✓ So §3's "motor → belt → ball screw" chain
+delivers 20 mm per motor revolution, and `CLAUDE.md`'s long-standing arithmetic complaint —
+that `100 pulses/mm` needs 100 mm/rev, which 10 mm of lead cannot give — is answered: the
+migrated figure was simply wrong for this drive train.
+
+**Route three closed the parameter doubt, live.** Item `[4]` read **−25,600** for a 2,000-pulse
+command. The ratio is **12.8**, so `P1-44/P1-45 = 128/10` is what is **active on the drive
+now**, not merely what an old `.par` file said. ⚠ That retires the open "`P1-45` is 1 or 10"
+question that `delta-drive-as-found-state` carried: it is 10, read from the running drive.
+
+✓ **And no pulse was lost.** 2,550,400 commanded, 2,550,400 counted at the drive, across a
+2.5-million-pulse round trip that returned to the same zero. The pulse path from `ZMC` to
+drive is electrically sound at `SPEED` 20,000–50,000 pulses/s.
+
+⚠⚠ **What this is NOT.** At 01:32 the same day the owner stated the Delta servo *"isn't
+connected to the machine at all, it sits separate."* Until he confirms axis 3 drives the
+machine's own `X`, this is the scale of the carriage under test and nothing more. It is
+**not** in `smt.toml`, it does **not** satisfy `LivePermit`, and `X`/`Y1`/`Y2` each still
+need their own ruler. ⚠ `Y1` and `Y2` must end byte-identical — nothing detects racking.
+
+⚠ One more figure, for later: the rail measured about **71.6 cm** of total course, against the
+**660 mm** the migration carries. The migrated number was expressed in the wrong unit, so it
+is evidence about neither.
+
+### ⚠⚠ 16.2 The direction line — §14.1's warning, happening
+
+For three hours every move went the same way whatever its sign. The elimination, in order:
+
+| checked | result |
+|---|---|
+| keypad `JOG`, both directions | ✓ works — motor and mechanics are sound |
+| `P1-00` | `0x0002`, pulse+direction, positive logic — correct |
+| `P1-01` | `0x0000`, `PT` — correct |
+| drive's command counter on a **negative** move | **+2,000**, i.e. counted as positive |
+
+So the drive's `SIGN` input sat at one level permanently: the direction signal never arrived.
+Not the drive, not the motor, not a parameter — a conductor. ⚠ Note the shape of this: the
+controller reported `DPOS = MPOS`, `IDLE`, `AXISSTATUS = 0` and no error on every one of those
+moves, and was telling the truth. **A controller cannot report a signal the drive never saw**,
+so no amount of host-side proof would have caught this. The drive's own counter did.
+
+⚠ **Two pin traps were hit while diagnosing, and both are worth keeping.** First, a `ZMC432N`
+pin table disagrees with the `ZMC304X/306X` manual this repo transcribes (§14.1) on `DIR+`
+(9 vs 10), `PUL−` (11 vs 12) and ground; the `304X` table is the one for this controller, and
+a near-miss manual is exactly the source this project's §9.x history warns about. Second, the
+Delta `CN1` has **two input groups** — `PULSE 43`/`/PULSE 41` with `SIGN 36`/`/SIGN 37`, and
+`HPULSE 46`/`/HPULSE 40` with `HSIGN 38`/`/HSIGN 29` — and pulse in one group with direction in
+the other reproduces this fault exactly.
+
+⚖ **It was fixed partway through, and this entry has carried three readings of that in one
+night — which is worth leaving visible, because the mistake is instructive.** After the owner
+worked on the wiring, the drive's counter behaved like this:
+
+| host command | drive counter `[1]` delta |
+|---|---|
+| `+2,000` | **−2,000** |
+| `−2,000` | +2,000 |
+| `−2,000` | +2,000 |
+| `−50,000` | +50,000 |
+
+✓✓ **The counter went down once and up three times, and a stuck `SIGN` cannot do that.** A
+direction input held at one level makes the drive apply one direction to every pulse, so its
+counter can only ever travel one way. The level therefore *changed with the command's sign*:
+**the direction line works, with inverted polarity.**
+
+⚠ The retraction written here first — "still stuck, the stuck level merely flipped" — was
+wrong, and the reasoning error is the one worth recording: it treated *"the carriage went
+right"* as evidence against inversion. Right **is** the positive count direction on this rail,
+and an inverted line turns a negative command into a positive count, so rightward travel on a
+negative command is exactly what inversion **predicts**. Physical direction and drive sign are
+not the same quantity, and conflating them inverted the conclusion.
+
+⚠ Leftward travel was never observed because the only positive command after the counter reset
+was 2,000 pulses — 0.4 mm, below what anyone notices. The outstanding confirmation is a
+`MOVE(+50000)`, which under inversion travels **10 mm left**, i.e. away from the end stop: the
+decisive test and the recovery move are the same command.
+
+⚠ One alternative survives and only the owner can close it: if the wiring or power was touched
+between the `+2,000` test and the negative moves, a stuck level could have flipped in between
+and produced the same table by coincidence. He has been asked.
+
+⚠ When confirmed, the sign still needs inverting relative to the host's convention. That is
+corrected at the `DIR` pair or with `INVERT_STEP`, **not** by redefining positive in software —
+the sign has to mean the physical direction, or every later reader of the code is misled.
+
+⚠⚠ **A proposal withdrawn before it was sent.** This session suggested nudging axes 0–2 to
+find which axis's `DIR` the wire was tapped from, on the stated ground that nothing is
+connected to them. **That was this session's inference, not the owner's statement**, and
+`zmc-live-motion-gate` records the ZMC-axis-to-`X`/`Y1`/`Y2` mapping as *unknown* — so the
+gantry drives may be on those axes, and `Y1` or `Y2` moved alone **racks the beam**, which
+nothing on this machine detects. The test stays unsent until the owner says what is on them.
+
+### ✓✓ 16.3 Resolved — the direction line follows the sign, in the correct polarity
+
+`MOVE(-50000)` moved the carriage **left**, and the `MOVE(+100000)` after it moved it **right**.
+That is the first leftward travel on this rail since the fault appeared, and it closes §16.2 on
+this unit: the drive's `SIGN` input now changes with the command's sign.
+
+✓ **And it is not inverted.** §16.2 concluded "works, with inverted polarity" from a counter
+table whose decisive row was a single `+2,000 → −2,000` reading. The observed travel contradicts
+that row and agrees with correct polarity: right is the positive count direction on this rail
+(§16.1 measured it that way from the left end stop), so a negative command travelling left is
+the host's sign and the physical direction **agreeing**. ⚠ So the sign correction §16.2 asked
+for — at the `DIR` pair or via `INVERT_STEP` — **must not be applied.** Applying it now would
+manufacture the inversion that was never there.
+
+⚠ **This is the third reading of that counter table in one night, and the lesson is the same
+one each time**: a monitor value read once, right after a counter reset, carried three different
+conclusions. The instrument that was actually decisive — the drive's own command counter — was
+**not read** on either of these two moves, so §16.3 rests on the owner's eye on the carriage and
+nothing else. The counter reading stays worth taking: a positive and a negative command from one
+fresh baseline, read as a pair.
+
+#### What the cause appears to have been
+
+⚠ Stated as an inference, because the person who moved the wires has not stated it. The
+direction pair measured 2.5 V, then 6.5 V, then **15 V**, then 4 V across successive readings
+while live, and read a steady **±5 V** after the joints were remade. A wrong pin reads wrong
+*consistently*; a wandering reading that settles when the joint is remade is a **bad or
+intermittent joint** on the direction pair. That is also what §16.2's contradictory readings
+had already converged on.
+
+⚠⚠ **The 15 V reading was a live over-voltage on a 5 V input, and work continued over an
+objection.** A `ZMC` line driver emits 5 V and a Delta `PULS±`/`SIGN±` input is destroyed above
+5 V (`MOTION-CONTROLLER-SELECTION.md` §4.4.3), so this session called a halt, asked for the
+drive, controller and 24 V supply to be powered down, and named a resoldered conductor touching
+a controller supply pin as the mechanism that produces those numbers. The owner chose to keep
+commanding moves; the moves were sent at his word and the objection is on this record rather
+than the work being withheld. No damage is evident — the drive answers normally and the pair now
+reads in range. ✓ The two pin traps in §16.2 stand unchanged and are the reason that mechanism
+was plausible in the first place.
+
+### Still open after this section
+
+1. ⚠⚠ Is axis 3 the machine's own `X`, or a separate rail? Everything in §16.1 waits on this.
+2. ⚠ The drive's command counter `[1]` on a matched positive/negative pair from one fresh
+   baseline — the confirmation §16.3 is missing.
+3. ⚠ What exactly changed in the wiring. §16.3 infers a bad joint on the `DIR` pair from the
+   voltage behaviour; the person who changed it has not said.
+4. `X`, `Y1` and `Y2` measured on the machine, `Y1`/`Y2` byte-identical.
+
+⚠ **Standing residuals, because this section is entirely a motion path:** racking is undetected,
+there is no travel limit at either end of the chain, and the one recovery that worked all
+evening — keypad `JOG` — bypasses the controller and every interlock. `SafetyResidual::AS_BUILT`
+is unchanged: single-channel safety wiring, no external device monitoring, no guard interlock,
+and an E-stop that **needs a person**.

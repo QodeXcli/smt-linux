@@ -336,6 +336,48 @@ complete: 137 tests, clean under `cargo clippy --all-targets`, `cargo doc` and
 - `migration.rs` — the legacy calibration data that the report states, plus every gap in
   it as data (`MigrationGap`), which gates the profile freeze.
 - `profile.rs` — `FrozenMachineProfile` and the `freeze` gate (§9).
+- `smt_link::zmc` (2026-10-05) — the host side of the **third** link, the `ZMC304X-1` that owns
+  X / Y1 / Y2 since the 2026-09-26 split. `zbasic` renders the ZBasic command strings behind a
+  one-method `ZmcConsole` trait (no FFI in the repo: the headers are not held, and
+  `MOTION-CONTROLLER-SELECTION.md` §14's "the headers, or nothing" stands); `scale` carries
+  pulses/mm with its provenance and refuses to call an unmeasured figure authoritative; `sim` is
+  a four-axis controller in memory with trapezoidal move timing; `gantry` is X with **Y1/Y2 as a
+  commanded pair**, plus homing, the initial stop position, real soft limits, the `FWD_IN` /
+  `REV_IN` switch-limit inputs, and a stop that is never gated. Live motion needs a
+  `LivePermit`, which reports **every** unmet precondition and has no `force`.
+  See `docs/zmc-motion.md`.
+  - ✓✓ **`ATYPE = 7` is understood as of 2026-10-05**, which closes
+    `docs/HARDWARE-FINDINGS.md` §15.6 and §15.7's conditional: `7` is pulse + direction **with
+    the `EZ` index input** — correct for a `PT`-mode Delta, and the axis type the precise
+    switch-then-index homing modes require. `AxisType`, `DatumMode` and `StopMode` are typed;
+    `configure` **reads** `ATYPE` and refuses a non-pulse axis, and never writes it.
+    ⚠ Provenance is Zmotion's published documentation via search, not a manual in this repo —
+    the ZBasic PDF supplied on 2026-10-05 was a **different ZBasic** (a 1987 Zedcor BASIC
+    compiler, a name collision with no motion content). So the transcript diff against
+    `ZDevelop`'s own terminal stays the check before the first live command.
+  - ⚠⚠ `home` refuses **before the first `DATUM`** when the mode needs a `Z` signal the axis
+    cannot see, or a datum switch no input carries — the latter would run an axis at full
+    `SPEED` into the end of its travel on a machine with no hardware limit at either end.
+  - ⚠⚠ **The supplied `zmotion.dll` (`3.7.9.89`) does not unblock the binding, and it is
+    32-bit.** Its 232 `ZMC_*` exports confirm `ZMC_OpenEth` / `ZMC_Close` /
+    `ZMC_DirectCommand` / `ZMC_SetTimeOut` exist and carry **no type information** — none
+    C++-mangled, none `__stdcall`-decorated, no `.pdb` — so §14's "the headers, or nothing"
+    still stands. ⚠ And `PE32`/`i386` cannot share a process with the **64-bit** Hikvision
+    MVS and Halcon libraries this file commits to binding: ask Zmotion for the **64-bit**
+    DLL plus `zmotion.h` / `zmcaux.h` at a matching version, rather than deciding the
+    vision architecture from a DLL. See `docs/zmotion-dll-findings.md`.
+- `smt_link::stop` (2026-10-05) — closes the gap this file names: one stop fanned out to all
+  three controllers, every target attempted whatever any one of them does, and "accepted by two
+  of three" representable. A failed send is recorded as **unknown**, never as "did not stop".
+- `smt_supervisor::throughput` (2026-10-05) — components per hour the **IPC-9850** way, over all
+  elapsed time. The basis lives inside the type, so a figure predicted from commanded motion
+  cannot be quoted as a measured rate. ⚠ The measured figure is correctly unavailable: nothing
+  has been placed under this software.
+- `smt zmc-dry-run` (2026-10-05) — the real plan's X/Y path against the simulated controller:
+  the command transcript, the commanded cycle time, the throughput it implies, and every
+  precondition a live run is still missing. ⚠ It moves nothing and proves nothing about the
+  wire; `DPOS` advancing in a simulator is two steps removed from a pulse edge leaving a
+  connector.
 
 ## What's still open / needs your judgment
 
@@ -499,3 +541,129 @@ A `⚠` note may be **rewritten only to track a confirmed hardware change, recor
 got tidier. The E-stop notes changed on 2026-09-07 under exactly that rule: they had
 become false, and a false safety note is worse than none — it teaches the next reader to
 discount the `⚠`.
+- `smt-zmc-ffi` (2026-10-05) — the real [`ZmcConsole`] backend, and the **only crate in this
+  workspace that may contain `unsafe`**. The workspace sets `unsafe_code = "forbid"`; this
+  crate's manifest reproduces every other workspace lint, overrides that one and adds
+  `unsafe_op_in_unsafe_fn = "deny"`, so the project's whole `unsafe` surface is four `extern`
+  declarations and five call sites in one directory. ✓ The two blockers
+  `docs/zmotion-dll-findings.md` raised against the first (32-bit, type-free) `zmotion.dll`
+  both closed the same day: the owner supplied **`zmotion.h` itself** and a **64-bit
+  `zmotion.dll` (`4.8.6.64`)**, so `docs/MOTION-CONTROLLER-SELECTION.md` §14's *"the headers,
+  or nothing"* is satisfied as written — every declaration carries its header line number
+  (`ZMC_OpenEth` 230, `ZMC_Close` 295, `ZMC_SetTimeOut` 303, `ZMC_DirectCommand` 469).
+  `#[link(kind = "raw-dylib")]` means no vendor `.lib` is needed to build; a 64-bit
+  `zmotion.dll` beside the executable is needed to run. ⚠ `ZMC_ExecuteNoAck` (header line 424)
+  is deliberately **not** declared — a stop that is not acknowledged is not a stop, so the
+  rule is unreachable rather than remembered. ⚠ Neither the header nor the DLL is vendored
+  here; the header is kept at `/mnt/project-files/zmotion-sdk/zmotion.h`. ⚠ The crate refuses
+  at compile time to build for 32-bit Windows. See `docs/zmc-ffi.md`.
+- `smt zmc-probe` (2026-10-05) — the real library, over the real link, commanding **nothing**:
+  `?*VERSION` and fifteen parameters on each of four axes, each string printed beside its
+  reply. It is the `ZDevelop` grammar diff `docs/zmc-motion.md` asks for, and it answers what
+  `LivePermit` is waiting on (`ATYPE`, `UNITS`, the soft limits as held, whether
+  `FWD_IN`/`REV_IN`/`DATUM_IN` are defined). A test asserts over the whole transcript that
+  nothing it sends is motive. ⚠⚠ **No live-motion subcommand was added, and that is
+  deliberate**: `LivePermit` gates motion on a measured pulses/mm, a confirmed axis map, Y
+  gears proven identical and a named operator's acknowledgement, and this file records the
+  scale as unmeasured and racking as undetected — such a command would refuse on every run
+  today. ⚠ A still host is not a still machine: a controller already running a stored `BAS`
+  program moves regardless of what this host sends.
+- `smt-ui` + `smt_app::console` + `smt console` (2026-10-05) — the operator console, served at
+  `http://127.0.0.1:8740`: Persian and right-to-left, two camera panes, the controls grouped by
+  subsystem with **an explanation beside every one of them**, the pick-and-place program with
+  its commanded cycle time and throughput, an ordered "what to do next" list, and a stop button
+  that is never disabled. The server is `std::net` only — no web framework and no GUI toolkit,
+  for the same reason `smt-link` has no serial-port crate: the workspace stays buildable and
+  testable on any host. The front end renders `ConsoleState` and nothing else, so no label on
+  the page is one the Rust side cannot account for. See `docs/operator-console.md`.
+  - ⚠ **Binds to loopback, and `smt-ui` authenticates nothing.** A routable bind would put this
+    machine's controls on the factory network; that change belongs in
+    `docs/SAFETY-RESIDUALS.md` before it is made.
+  - ⚠ **Nothing in it moves the machine today**, and the three reasons are already on this
+    record: no UDP link to either vendor board is configured, the pulses/mm scale is
+    unmeasured, and `LivePermit` refuses. Each blocked control carries that reason beside it.
+    ⚠ **A disabled button is a courtesy, never a guard** — `MachineConsole::act` refuses a
+    blocked action by name if it is posted directly, and a test posts one.
+  - ⚠⚠ **The stop says فرستاده شد ("sent"), never "arrived."** The vendor boards speak UDP and
+    acknowledge nothing, so a datagram that left the socket is sent, not landed; every stop
+    outcome ends by naming the E-stop, and a test asserts the summary never says "arrived".
+  - ✓✓ **The cameras are live**, through `smt-mvs-ffi` (below). The `/api/stream/{id}` route
+    and the MJPEG writer were already in place behind `smt_ui::FrameSource` and nothing above
+    them changed. ⚠ A pane that *cannot* show a picture still says which of four things is
+    missing — no MVS runtime, no camera enumerated, no serial configured, or a configured
+    serial that is absent — rather than showing a blank image or a frozen frame, and a pane
+    whose stream fails **mid-run** reports the failure instead of holding its last picture.
+
+- `smt-mvs-ffi` + `smt mvs-probe` (2026-10-05) — the FFI binding to Hikvision's
+  `MvCameraControl`, and the **second and last** crate in this workspace permitted to contain
+  `unsafe`: its `Cargo.toml` reproduces every workspace lint and overrides
+  `unsafe_code = "forbid"`, so the whole `unsafe` surface of this project is two directories.
+  `types` carries each struct with its line in `CameraParams.h`, `raw` each of fifteen
+  declarations with its line in `MvCameraControl.h`, `pixel` the `MvGvspPixelType` arithmetic,
+  `camera` the safe wrapper, and `source` the `FrameSource` the console consumes.
+  `smt mvs-probe` is read-only — `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`, no handle, no
+  open, no stream, no frame — and its product is the two serial numbers for `smt.toml`.
+  See `docs/mvs-camera.md`, `docs/hikvision-sdk-findings.md`,
+  `docs/SAFETY-RESIDUALS.md` 2026-10-05 (fifth).
+  - ✓✓ **The headers closed it**, the same way `zmotion.h` closed the motion binding.
+    `libMvCameraControl.so.4.8.2.1` had all 308 entry points and **no type information** —
+    stripped, nothing mangled — and the `.NET` wrappers that came with it are excluded by this
+    file's *Adaptations* rule, so `MOTION-CONTROLLER-SELECTION.md` §14's "the headers, or
+    nothing" blocked it. `MvCameraControl.h`, `CameraParams.h`, `PixelType.h` and
+    `MvErrorDefine.h` then arrived.
+  - ✓ **Two things asked for turned out unnecessary.** No Windows x64 `.lib`:
+    `kind = "raw-dylib"` builds the import table from the declarations, so nothing has to be
+    linked against at build time. And no Rust JPEG encoder: the SDK's own encoder writes into
+    a caller-owned buffer, and it already knows every Bayer and packed-colour format its
+    cameras produce.
+  - ⚠⚠ **Corrected 2026-10-05, after the owner supplied the machine's own
+    `MvCameraControl.dll`: that file alone is not enough, and the export table is part of the
+    contract.** The DLL is `PE32+ x86-64` (right architecture) and an **older build** — 135
+    `MV_CC_*` exports against the current library's 308, GenICam `VC120` — and it does **not
+    export `MV_CC_SaveImageEx3`**, which this binding first declared. `raw-dylib` resolves
+    imports **when the process loads**, so an unsatisfied declaration does not fail on first
+    call: it stops `smt.exe` starting. The binding now calls `MV_CC_SaveImageEx2`, which that
+    DLL and the current library both export; its cost is `unsigned short` dimensions (JPEG
+    capped at 65 500 px/side), and an oversized frame is **refused rather than narrowed** — a
+    wrapped width encodes cleanly and shows the wrong thing. ⚠ The DLL also loads
+    `GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll` and `MvRender.dll`, so **install
+    MVS and leave its runtime folder intact** rather than hand-copying one file.
+    `docs/SAFETY-RESIDUALS.md` 2026-10-05 (sixth).
+  - ✓ The nine struct-layout checks are **not** behind the Windows `cfg` — a layout needs no
+    library to link against — so each expected size is arithmetic over the header, written out
+    in a test that runs on this workspace's Linux CI.
+  - ⚠⚠ **Which camera is which is never guessed.** The SDK reports a model, a serial and an IP,
+    and not which way a camera points; this machine's two point in **opposite directions**, and
+    bound the wrong way round every placement correction is inverted with **nothing downstream
+    to refuse it** — both pictures are well-formed, both scales plausible, every proof
+    produced. So a pane is bound to a **serial** and nothing else: no default, no fallback to
+    enumeration order (not stable across a reboot), and no "with one camera it must be the top
+    one". An unconfigured pane says so and lists the serials it sees; one serial on both panes
+    is reported as a mistake. This file's rule against invented calibration, applied to
+    *identity*.
+  - ⚠ A frame with `nLostPacket != 0` is **discarded**, never shown — a torn frame read as
+    whole puts a fiducial in the wrong place — and `MV_OK` with a null buffer or zero length is
+    a failed grab, not an empty picture. ⚠ A frame larger than the encoder can express is
+    refused rather than narrowed into a `u16`.
+  - ⚠⚠ **The two cameras are not the same kind: one GigE, one USB** (owner, 2026-10-05).
+    `enumerate` asks for both transports together and the probe labels each row, so a person
+    can tell them apart — but that is not knowing which way either points, so the serial rule
+    above is unchanged and a test asserts a GigE/USB pair with no configuration still binds
+    nothing. ⚠ Only the GigE camera has a stream packet size, and leaving it at the default is
+    how a pane goes black: a default size on a busy link drops packets, a dropped packet makes
+    a torn frame, and a torn frame is discarded. So `MV_CC_GetOptimalPacketSize` (GigE only —
+    the header says it is unsupported on USB3) runs between open and start-grabbing and its
+    answer goes to `GevSCPSPacketSize`. Non-fatal: a camera at its own default is worth
+    having, so a failure is a reported caveat, not a refused open. ⚠ `Transport` is typed
+    rather than a string because a mistyped comparison would fail *silently*, by not tuning
+    the GigE camera. ⚠ The GigE camera also needs the host NIC on a subnet that reaches it,
+    or it does not enumerate at all.
+  - ⚠⚠ **A colour camera reports the MONO pixel class.** Every 8-bit Bayer format is built from
+    `MV_GVSP_PIX_MONO` (`PixelType.h` 55–58), because one Bayer pixel is one sample. Code that
+    branched on the class to decide "is this colour" would get it backwards; nothing here
+    branches on it.
+  - ⚠ **A picture grants no authority.** The per-camera pixel scale is still unvalidated — the
+    migration recovered three scales for two cameras with no stated mapping — so every derived
+    correction is non-authoritative, and `smt_vision::nine_point` against a known target is
+    what closes that, not this binding. Halcon remains unbound: `smt-vision/src/ffi.rs` is now
+    the Halcon half alone, and still `compile_error!`s.

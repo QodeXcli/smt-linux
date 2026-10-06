@@ -115,6 +115,15 @@ pub struct RunReport {
     pub readiness: Option<ReadinessSummary>,
     /// Present when a dry run was executed.
     pub dry_run: Option<DryRunSummary>,
+    /// Present when `zmc-dry-run` executed the gantry path against a simulated `ZMC`.
+    #[serde(default)]
+    pub zmc_dry_run: Option<crate::zmc_run::ZmcDryRunSummary>,
+    /// Present when `zmc-probe` read a controller — or could not reach one.
+    #[serde(default)]
+    pub zmc_probe: Option<crate::zmc_probe::ZmcProbeSummary>,
+    /// `mvs-probe`'s result: the cameras this host can see. Read-only.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub mvs_probe: Option<crate::mvs_probe::MvsProbeSummary>,
     /// Whether a real run would be permitted right now.
     pub real_run_permitted: bool,
 }
@@ -208,6 +217,123 @@ impl RunReport {
             line(format!("  link: {}", d.link));
             for c in &d.command_log {
                 line(format!("    {c}"));
+            }
+        }
+
+        if let Some(p) = &self.zmc_probe {
+            line("\nZMC PROBE (read-only — every command below is a query)".to_owned());
+            line(format!("  controller: {}", p.address));
+            if !p.linked {
+                line(format!(
+                    "  ⛔ not linked: {}",
+                    p.link_error.as_deref().unwrap_or("no reason given")
+                ));
+            } else {
+                line(format!(
+                    "  version: {}",
+                    p.version.as_deref().unwrap_or("⚠ no reply to ?*VERSION")
+                ));
+                line(format!(
+                    "  {} queries, {} failed",
+                    p.transcript.len(),
+                    p.transcript.iter().filter(|l| !l.ok).count()
+                ));
+                for l in &p.transcript {
+                    line(format!(
+                        "    {:<18} {} {}",
+                        l.sent,
+                        if l.ok { "->" } else { "!!" },
+                        l.got
+                    ));
+                }
+            }
+            for e in &p.errors {
+                line(format!("  ⚠ {e}"));
+            }
+            for n in &p.notes {
+                line(format!("  {n}"));
+            }
+        }
+
+        if let Some(m) = &self.mvs_probe {
+            line("\nCAMERA PROBE (read-only — nothing is opened and no frame is taken)".to_owned());
+            line(format!("  MVS SDK: {}", m.sdk_version));
+            if !m.enumerated {
+                line(format!(
+                    "  ⛔ not enumerated: {}",
+                    m.failure.as_deref().unwrap_or("no reason given")
+                ));
+            } else if m.cameras.is_empty() {
+                line("  no camera found".to_owned());
+            } else {
+                for c in &m.cameras {
+                    let mut l = format!("  [{}] {} {}", c.index, c.transport, c.model);
+                    if !c.serial.is_empty() {
+                        l.push_str(&format!(" serial {}", c.serial));
+                    }
+                    if let Some(ip) = &c.ip {
+                        l.push_str(&format!(" at {ip}"));
+                    }
+                    if !c.user_defined_name.is_empty() {
+                        l.push_str(&format!(" (\"{}\")", c.user_defined_name));
+                    }
+                    if c.tunes_packet_size {
+                        l.push_str(" [GigE: packet size tuned at open]");
+                    }
+                    match &c.bound_to {
+                        Some(pane) => l.push_str(&format!(" -> {pane}")),
+                        // ⚠ Named, not inferred. Enumeration order is not an identity.
+                        None => l.push_str(" -> ⚠ not bound to a pane"),
+                    }
+                    line(l);
+                }
+            }
+            for n in &m.next_steps {
+                line(format!("  ⚠ {n}"));
+            }
+        }
+
+        if let Some(z) = &self.zmc_dry_run {
+            line("\nZMC GANTRY DRY RUN (simulated controller — nothing moved)".to_owned());
+            line(format!(
+                "  {} of {} X/Y moves accepted, {} commands ({} motive)",
+                z.moves_accepted, z.moves_requested, z.commands, z.motive_commands
+            ));
+            line(format!("  scale: {}", z.scale));
+            line(format!("  commanded motion: {:.3} s", z.commanded_motion_s));
+            line(format!("  throughput: {}", z.predicted_throughput));
+            for t in &z.axis_types {
+                line(format!("  {t}"));
+            }
+            line(format!("  ⚠ travel limits: {}", z.limit_inputs));
+            line(format!("  ⚠ racking: {}", z.racking));
+            if z.limit_refusals > 0 {
+                line(format!(
+                    "  ⚠ {} move(s) refused by a soft limit — the envelope and the written \
+                     limits disagree",
+                    z.limit_refusals
+                ));
+            }
+            if z.live_permitted {
+                line("  LIVE MOTION: every precondition met".to_owned());
+            } else {
+                line(format!("  LIVE MOTION REFUSED ({} precondition(s))", z.live_refusals.len()));
+                for r in &z.live_refusals {
+                    line(format!("    - {r}"));
+                }
+            }
+            for e in &z.errors {
+                line(format!("    ! {e}"));
+            }
+            if !z.transcript_head.is_empty() {
+                line(format!(
+                    "  transcript (first {} of {} commands; --json for all):",
+                    z.transcript_head.len(),
+                    z.transcript.len()
+                ));
+                for t in &z.transcript_head {
+                    line(format!("    {t}"));
+                }
             }
         }
 

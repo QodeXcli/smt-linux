@@ -25,6 +25,15 @@
 #![cfg_attr(test, allow(clippy::indexing_slicing))]
 
 pub mod config;
+/// `console`: the operator console's backend — what each control is and what it may do.
+pub mod console;
+/// `mvs-probe`: list the Hikvision cameras and open none of them.
+pub mod mvs_probe;
+
 pub mod gates;
 pub mod pipeline;
 pub mod report;
+/// `zmc-probe`: read the `ZMC` over the real library and command nothing.
+pub mod zmc_probe;
+/// `zmc-dry-run`: the gantry path on the `ZMC`, executed against a simulated controller.
+pub mod zmc_run;

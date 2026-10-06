@@ -7,9 +7,12 @@ members = [
     "smt-job",
     "smt-planner",
     "smt-link",
+    "smt-zmc-ffi",
     "smt-firmware",
     "smt-supervisor",
     "smt-vision",
+    "smt-ui",
+    "smt-mvs-ffi",
     "smt-app",
 ]
 exclude = [

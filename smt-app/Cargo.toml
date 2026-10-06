@@ -21,6 +21,14 @@ smt-job        = { path = "../smt-job" }
 smt-planner    = { path = "../smt-planner" }
 smt-link       = { path = "../smt-link" }
 smt-supervisor = { path = "../smt-supervisor" }
+# The only crate here that contains `unsafe`: the FFI binding to Zmotion's zmotion.dll.
+# It builds on every platform and refuses to open a controller anywhere but 64-bit
+# Windows, so this app still builds and tests on Linux unchanged.
+smt-zmc-ffi    = { path = "../smt-zmc-ffi" }
+smt-mvs-ffi    = { path = "../smt-mvs-ffi" }
+# The operator console: renders and routes, and knows nothing about jobs or links. The
+# app fills its ConsoleBackend, so every decision about what an action may do stays here.
+smt-ui         = { path = "../smt-ui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 clap = { version = "4.5.61", features = ["derive"] }

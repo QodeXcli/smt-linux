@@ -1,0 +1,19 @@
+[package]
+name = "smt-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The operator console: a dependency-light HTTP server and a Persian, right-to-left single-page front end — two camera panes, grouped controls each with its own explanation, and the pick-and-place program."
+
+[dependencies]
+# Deliberately no web framework and no GUI toolkit. The server is std::net only, which
+# keeps this crate buildable and testable on any host with no system libraries — the same
+# reason smt-link has no serial-port dependency. See src/http.rs.
+smt-contract = { path = "../smt-contract" }
+smt-link     = { path = "../smt-link" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

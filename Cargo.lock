@@ -231,9 +231,12 @@ dependencies = [
  "smt-job",
  "smt-link",
  "smt-migration",
+ "smt-mvs-ffi",
  "smt-planner",
  "smt-protocol",
  "smt-supervisor",
+ "smt-ui",
+ "smt-zmc-ffi",
  "toml",
 ]
 
@@ -276,6 +279,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-mvs-ffi"
+version = "0.1.0"
+dependencies = [
+ "smt-ui",
+]
+
+[[package]]
 name = "smt-planner"
 version = "0.1.0"
 dependencies = [
@@ -296,10 +306,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "smt-ui"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "smt-contract",
+ "smt-link",
+]
+
+[[package]]
 name = "smt-vision"
 version = "0.1.0"
 dependencies = [
  "smt-contract",
+]
+
+[[package]]
+name = "smt-zmc-ffi"
+version = "0.1.0"
+dependencies = [
+ "smt-link",
 ]
 
 [[package]]

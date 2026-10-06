@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>کنسول دستگاه پیک‌اندپلیس</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <h1>کنسول دستگاه پیک‌اندپلیس</h1>
+    <p id="headline">در حال خواندن وضعیت…</p>
+  </div>
+  <button id="stop" class="stop" type="button">ایست فوری (نرم‌افزاری)</button>
+</header>
+
+<div id="banner" class="banner hidden"></div>
+
+<nav class="tabs">
+  <button class="tab active" data-view="cameras">دوربین‌ها</button>
+  <button class="tab" data-view="controls">کنترل‌ها</button>
+  <button class="tab" data-view="program">برنامه پیک‌اندپلیس</button>
+</nav>
+
+<main>
+  <section id="view-cameras" class="view">
+    <p class="lead">دو دوربین دستگاه. هر کدام کار خودش را دارد؛ توضیحش زیر عنوانش آمده.</p>
+    <div id="cameras" class="cameras"></div>
+  </section>
+
+  <section id="view-controls" class="view hidden">
+    <p class="lead">
+      کنترل‌ها به تفکیک زیرسیستم. کنار هر دکمه نوشته شده برای چیست، و اگر در دسترس نیست،
+      دقیقاً چه چیزی کم است.
+    </p>
+    <div id="groups"></div>
+  </section>
+
+  <section id="view-program" class="view hidden">
+    <p class="lead">برنامه‌ای که دستگاه قرار است اجرا کند، و آنچه تا اجرای واقعی مانده.</p>
+    <div id="program"></div>
+    <h2>قدم‌های بعدی</h2>
+    <ol id="next-steps" class="steps"></ol>
+  </section>
+</main>
+
+<footer>
+  <h2>⚠ نکات ایمنی که همیشه برقرارند</h2>
+  <ul id="residuals"></ul>
+</footer>
+
+<dialog id="detail">
+  <h3 id="detail-title"></h3>
+  <pre id="detail-body"></pre>
+  <form method="dialog"><button type="submit">بستن</button></form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

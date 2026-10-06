@@ -1188,3 +1188,590 @@ Nothing about a correct pulse voltage makes a first move safe. Still true, all o
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+
+## 2026-10-05 — the `ZMC` motion path exists in software, and three residuals are now *enforced* rather than only described
+
+**No hardware change.** This entry records a **software** change on a motion path, which the
+standing rule at the bottom of this page covers: a `⚠` note may be rewritten only to track a
+confirmed hardware change recorded here first, and **nothing below softens or drops one**.
+`SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+### What was added
+
+`smt_link::zmc` — the host side of the third link, the `ZMC304X-1` that owns X / Y1 / Y2 since
+the 2026-09-26 split (fifth entry above). It carries the ZBasic command grammar, the pulse
+scale, a simulated controller, and the gantry as *X with Y1/Y2 as a commanded pair*.
+`smt_link::stop` fans one stop out to all three controllers.
+
+### What is now enforced in code, not only written down
+
+Four facts about this machine used to live only in prose. Each is now a **refusal** with a
+name, evaluated before anything can be commanded:
+
+| the fact | where it was | what refuses now |
+|---|---|---|
+| `100 pulses/mm` belongs to drives that are not fitted, and has never been checked with a rule | `CLAUDE.md`, `HARDWARE-FINDINGS.md` §8.3 | `LiveRefusal::ScaleNotMeasured`; `PulseScale::is_authoritative` is `false` for anything but `MeasuredWithRule` |
+| which `ZMC` axis is X / Y1 / Y2 is **assumed**, and §3d records the cables were cut and the bundles unlabelled | `MOTION-CONTROLLER-SELECTION.md` §14 | `LiveRefusal::AxisMapNotConfirmed`; `AxisMapProvenance` has no default that counts as confirmed |
+| `P1-44`/`P1-45` must be **byte-identical** on `Y1` and `Y2`, because nothing detects racking | `CLAUDE.md`, §3 | `LiveRefusal::YGearsNotProvenIdentical` — and an **unread** gear is not "equal", it is unknown |
+| the residuals need a named operator's acknowledgement before production | `smt_contract::safety_state` | `LiveRefusal::ResidualsNotAcknowledged`, over `SafetyResidual::AS_BUILT` |
+
+A fifth is new and arithmetic: `LiveRefusal::PulseRateExceeded`, which compares the requested
+feed against the wired pulse port (500 kpps on the low-speed differential port, 10 Mpps on the
+high-speed one, §11.2). It is the one speed ceiling this software can actually check.
+
+**There is no `force`.** `LivePermit::issue` returns *every* unmet precondition, not the first,
+and a `LivePermit` cannot be constructed outside its own module. `Gantry::dry_run` needs no
+permit because it commands nothing.
+
+### ⚠⚠ Three residuals this code describes and cannot remove
+
+1. **Racking is undetected.** `RackingWatch::NotFitted` is what the gantry reports, and the
+   `check_racking` path returns `Ok(())` **without claiming the gantry is straight** — the
+   comment there says so explicitly, because "no racking detected" on a machine with no
+   encoder is the precise false reassurance this page exists to prevent. The Delta's
+   `OA`/`OB`/`OZ` into the `ZMC`'s `EA±`/`EB±`/`EZ±` would change it (§11.2); nothing is
+   wired and no threshold is chosen.
+2. **Travel limits.** `Gantry::configure` replaces the `±200,000,000` the controller was found
+   holding with the real envelope. ⚠ A soft limit is enforced by the controller, while the
+   controller is running. `NoControllerSideTravelLimit` stands: `P2-15`/`P2-16`/`P2-17` are `0`
+   on the drive under test and the `ZMC`'s 24 inputs read nothing yet, so **no hardware limit
+   is wired at either end of the chain**.
+3. **A stop is three messages over three networks.** `smt_link::stop::fan_out` attempts every
+   target whatever any one of them does — a `?` on the first link would leave the other two
+   running — and `StopFanout::accepted_count` makes "accepted by two of three" representable,
+   which is the gap `CLAUDE.md` named. ⚠⚠ What it cannot do is stop a controller it cannot
+   reach. A failed send is recorded as **unknown**, never as "did not stop", and the operator
+   line it produces names what may still be moving and ends in *use the E-stop*. The E-stop
+   reaches all three because it is not a message.
+
+### ⚠ And one thing the dry run must not be mistaken for
+
+`Gantry::assume_homed_for_dry_run` lets a dry run declare where it starts, because no `DATUM`
+mode is configured on this machine yet and nothing moves in a simulator. It is **refused in
+`MotionMode::Live`** (`GantryError::LiveRequiresRealHoming`): on the real machine the origin is
+the fact every soft limit and every taught coordinate is measured from. It is not a way to skip
+homing, and there is no other.
+
+Homing itself — including the **initial stop position** and the homing speeds — is this
+project's problem now, per §11.5: the vendor's `ok`-handshake parameter push
+(`docs/udp-protocol.md` §10.37) targeted the board that no longer moves the gantry.
+`Gantry::home` implements it and refuses, rather than guesses, when no `DATUM` mode is chosen.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+
+## 2026-10-05 (later) — `ATYPE = 7` is understood, and the switch-limit path exists in software
+
+**No hardware change.** `SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring,
+no external device monitoring, no guard interlock, and an E-stop that needs a person. Nothing
+below softens or drops a `⚠`; two of them get *less* soft, and one open question closes.
+
+### ✓✓ The axis-type question is answered, and the answer is the good one
+
+`docs/HARDWARE-FINDINGS.md` §15.6 recorded `ATYPE = 7` as **"reported as read, not as
+understood"**, with the hazard stated plainly: an `ATYPE` selecting the wrong pulse format moves
+a motor in a way nobody predicted. Checked against Zmotion's own published documentation:
+
+**`7` = pulse + direction output, with the `EZ` (Z-phase index) input.**
+
+So the pulse format is correct for a Delta in `PT` mode (`P1-01 = 0`, `P1-00 = 2`), and the
+hazard §15.6 named does not apply to this value. ✓ That also closes **§15.7's conditional**:
+Z-signal homing requires `ATYPE` `4` or `7`, so the index-pulse homing §15.7 hoped for is
+available on this machine's as-found configuration rather than hypothetical.
+
+⚠ **Provenance, because it decides how much weight this carries.** The value table came from
+Zmotion's published documentation reached through search; the vendor's site is unreachable from
+this environment, and the manual the owner sent on 2026-10-05 was a **different ZBasic** — a
+1987 Zedcor BASIC compiler, a name collision with no motion content. So this is better than a
+gloss and weaker than a citation, and the mitigation stands unchanged: `ZmcCommand::render` is
+public and total, and the transcript is diffed against `ZDevelop`'s own terminal before the
+first live command.
+
+`AxisType` is now a typed enum and `Gantry::configure` **reads** `ATYPE` and refuses an axis
+that is not a pulse type (`GantryError::WrongAxisType`), before any move. It never writes it:
+`ATYPE` is how the machine is wired, not a preference.
+
+### ✓ The switch-limit path now exists in software — and says so when it is empty
+
+`FWD_IN` / `REV_IN` / `DATUM_IN` are what make the `ZMC` enforce a travel limit from a switch.
+`docs/HARDWARE-FINDINGS.md` §11.5 said *the switches must reach the `ZMC`'s inputs and something
+must act on them*; setting these is the "something", and `Gantry::configure` sets them.
+
+⚠⚠ **`NoControllerSideTravelLimit` is unchanged.** Nothing is wired. `LimitInputs::NotWired` is
+the machine today, and `configure` then writes **no** input at all rather than pointing one at
+an input that carries nothing — a limit that reads as configured and enforces nothing is worse
+than an unset one, and the dry-run report prints the state in full:
+
+> ⚠ travel limits: NOT WIRED — the controller enforces no switch limit, and the drive's own
+> P2-15/16/17 are 0, so no hardware travel limit exists at either end of the chain
+
+### ⚠⚠ Two homing refusals, one of which is a real hazard
+
+Both are checked **before the first `DATUM`**, not after one fails:
+
+1. `HomingNeedsIndexInput` — the configured mode reads the `Z` signal and the axis's `ATYPE`
+   cannot see one. The axis would search for a signal that does not exist.
+2. `HomingNeedsDatumSwitch` — the configured mode runs to a datum switch first and **no input
+   carries one**. This is the dangerous one: a switch-then-index home with no switch wired runs
+   the axis at full `SPEED` toward the end of its travel, and nothing on this machine stops it.
+   Refused, with both `Y` couplings irrelevant to the point — it is true of `X` alone.
+
+A `DatumMode` this project does not name answers `false` to both questions. "Unknown" must not
+become "needs nothing", so an unnamed mode is reported rather than validated.
+
+### ✓ The stop verb, confirmed and narrowed
+
+`CANCEL` and `RAPIDSTOP` share four modes. `RAPIDSTOP(2)` — cancel current **and** buffered
+motion, decelerating — is what this software sends, and it applies to every axis without a
+`BASE`, which is the property that matters: a stop must not depend on which axis was most
+recently selected.
+
+⚠ Mode `3` interrupts the pulse train with **no deceleration**. It is named in `StopMode` so the
+distinction is on the record and is deliberately not what `Gantry::stop` sends: cutting pulses
+mid-move on a servo-driven gantry abandons the ramp, and the mechanics absorb it.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+
+## 2026-10-05 (third) — the motion DLL is 32-bit, which puts a process boundary on the stop path if mishandled
+
+**No hardware change.** `SafetyResidual::AS_BUILT` is unchanged. This entry exists because a
+build-architecture decision has reached into the one path that must not grow failure modes.
+
+The owner supplied `zmotion.dll` (`3.7.9.89`). It is **`PE32` / `i386` — 32-bit**
+(`docs/zmotion-dll-findings.md`). `CLAUDE.md` also commits this project to binding the
+Hikvision MVS C SDK and the Halcon C++ API, both of which ship 64-bit on Windows. **One
+process cannot load a 32-bit motion DLL and a 64-bit vision library.**
+
+⚠⚠ **The route to avoid, named now rather than after someone takes it.** The obvious
+workaround is a 32-bit helper process holding the motion DLL, talking to the 64-bit host over a
+local socket. That puts a **process boundary and an IPC hop on the path a stop travels** — and
+`CLAUDE.md` already records that a stop must reach three independent controllers over three
+independent links, with only the E-stop reaching all three. A fourth hop, inside the host, is a
+fourth thing that can fail to be reached, and `smt_link::stop` would have to model it.
+
+✓ **The route to prefer:** obtain the **64-bit** `zmotion.dll`. Zmotion ships one — the Linux
+SDK this project already downloaded is 64-bit. It keeps motion, vision and the stop path in one
+process, and it is a download rather than an architecture.
+
+⛔ **Rejected:** a 32-bit host throughout. It would decide the vision architecture from a DLL
+choice, which is the wrong way round, and Halcon's 32-bit line is long retired.
+
+### ⛔ And the binding is still not written, which is the correct outcome
+
+The DLL's export table confirms `ZMC_OpenEth`, `ZMC_Close`, `ZMC_DirectCommand` and
+`ZMC_SetTimeOut` exist. It carries **no type information whatsoever**: of 232 `ZMC_*` exports,
+none is C++-mangled (so no parameter types are encoded) and none carries a `__stdcall` `@N`
+suffix (so not even the argument byte count is recoverable), and there is no `.pdb` reference.
+
+`docs/MOTION-CONTROLLER-SELECTION.md` §14's rule was written before the file arrived and the
+file is exactly the case it described: **the headers, or nothing.** A wrong signature on
+`ZMC_DirectCommand` does not fail cleanly — it corrupts the stack of the call that commands a
+gantry, on a machine whose only automatic stop is a person's hand on the E-stop.
+
+⚠ One export deserves a standing note: `ZMC_ExecuteNoAck`. It is **never** to be used for a
+stop. A stop that is not acknowledged is not a stop, and `smt_link::stop` records a failed send
+as *unknown* precisely so that distinction survives.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged.
+
+## 2026-10-05 (fourth) — the FFI binding exists, in one crate, with `unsafe` nowhere else
+
+The owner supplied <https://github.com/lejoyke/ZMotionSDK> (head `dcc2929`, 2025-12-15) with
+*"take whatever you need from here"*. It closes both blockers the entry above raised, and the
+binding this project had refused to write is now written.
+
+### ✓ What closed
+
+| blocker (2026-10-05, third entry) | closed by |
+|---|---|
+| the DLL is 32-bit, and cannot share a process with 64-bit vision libraries | `src/ZMotionSDK/dll/` carries **64-bit** `zauxdll.dll` (`2.1.1.0`) and `zmotion.dll` (`4.8.6.62`) — both `PE32+ x86-64` |
+| no type information: 232 exports, none mangled, none `@N`-decorated, no `.pdb` | `src/ZMotionSDK/Zmcaux.cs` is a **transcription of `zmcaux.h`** — its own header block names the file and carries the header's revision history from 2013 — with 327 declared signatures |
+
+✓ The preferred route named in the entry above is the one that was taken: **64-bit throughout,
+one process, no IPC hop on the stop path.** The rejected 32-bit host and the 32-bit helper
+process are both off the table, and `smt-zmc-ffi` refuses at compile time to build for a
+32-bit Windows target so nobody arrives there by accident.
+
+### ⚠ The provenance, stated precisely — a transcription is not the header
+
+`docs/MOTION-CONTROLLER-SELECTION.md` §14's rule stands as written: **"Do not reconstruct
+signatures from `nm`. The headers, or nothing."** What arrived is neither of those two things.
+It is a third thing, and it is much closer to the first: a C# `[DllImport]` file authored by
+someone who had `zmcaux.h`, carrying that header's own comment block. The residual risk is a
+marshalling attribute that is wrong in C# and silently wrong here.
+
+Three choices shrink it to as close to nothing as this project can get without the header, and
+all three are enforced in code rather than promised in prose:
+
+1. **Four functions are declared, not 327.** `ZAux_OpenEth`, `ZAux_Close`,
+   `ZAux_DirectCommand`, `ZAux_SetTimeOut`. Everything `smt_link::zmc` asks a controller to do
+   is one ZBasic string and one reply, so the typed surface is a handle, two `char*` and a
+   length. ⚠ In particular there is **no numeric out-parameter anywhere in the binding**:
+   `ZAux_Direct_GetParam`'s `ref float` is the one declaration whose width this project would
+   be guessing at, and it is not used — parameters are read with `?PARAM(axis)` and parsed
+   from text.
+2. **All four names were checked against the shipped 64-bit binary's export table**, and all
+   four are present, undecorated. On x86-64 Windows there is one calling convention, so the
+   C# `CallingConvention.StdCall` and the binding's `extern "C"` are the same ABI.
+3. **`ZMC_ExecuteNoAck` is not declared.** The standing note from the entry above — that it is
+   never to be used for a stop — is now enforced by absence: it cannot be reached from this
+   workspace.
+
+### ⚠⚠ `unsafe` exists in this workspace for the first time, and in exactly one place
+
+The workspace sets `unsafe_code = "forbid"`. `smt-zmc-ffi/Cargo.toml` reproduces every other
+workspace lint and overrides that one, adding `unsafe_op_in_unsafe_fn = "deny"`. The whole
+`unsafe` surface of this project is four `extern` declarations and five call sites, each with
+a `// SAFETY:` comment stating what is live and for how long. `cargo clippy --workspace` still
+forbids `unsafe` in every other crate, and a reviewer auditing the FFI reads one directory.
+
+### ⚠ What the new live command does, and what it refuses to do
+
+`smt zmc-probe` opens the real library and sends **only queries** — `?*VERSION` and fifteen
+parameters on each of four axes. A test asserts over the whole transcript that nothing it
+sends is motive.
+
+⚠ That is a still *host*, not a still machine. A controller already running a stored `BAS`
+program is moving regardless of what this host sends, and the probe cannot see that.
+
+⚠ **A console is a socket, not an authorisation.** No live-motion subcommand was added, and
+that is deliberate rather than unfinished: `LivePermit` gates motion on a measured pulses/mm,
+a confirmed axis map, Y gears proven identical and a named operator's acknowledgement, and
+`CLAUDE.md` records that the scale is unmeasured and racking undetected. A live-motion
+command added today would refuse on every run. The probe answers the questions those
+preconditions are waiting on; it does not bypass them.
+
+⚠ A non-zero return from `ZMC_DirectCommand` becomes `ZmcConsoleError::LinkFailed`, whose
+documented meaning is **"the command may or may not have run"**. For a move that means the
+position is unknown, not unchanged. Nothing in the binding converts a failed send into "it did
+not move", and the gantry's stop travels over this same socket — a stop that cannot be sent is
+recorded as unknown by `smt_link::stop`, which tells the operator to use the E-stop.
+
+⚠ The DLL is not vendored into this repository: the ZMotionSDK repository carries no licence
+file. The operator places a 64-bit `zmotion.dll` beside the executable — see
+`docs/zmc-ffi.md`.
+
+> ⚠ **Corrected 2026-10-05 (fifth).** The two paragraphs above were written while the binding
+> went through `zauxdll`, and said `ZAux_DirectCommand` and *"places `zauxdll.dll` and
+> `zmotion.dll`"*. The binding was then rewritten against `zmotion.h` itself and calls
+> `ZMC_DirectCommand`; only `zmotion.dll` is needed. The names are corrected in place rather
+> than left standing, for the same reason this document gives for the E-stop notes on
+> 2026-09-07: an operator who installs the wrong file and gets a working-looking refusal has
+> been taught to discount the warning. Nothing is softened — the claim is still that a failed
+> send means *may or may not have run*.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: single-channel safety wiring, no external
+device monitoring, no guard interlock, and the E-stop needs a person.
+
+---
+
+## 2026-10-05 (fifth) — the camera binding exists, and the one thing it refuses to guess
+
+`docs/hikvision-sdk-findings.md` carried the blocker: `libMvCameraControl.so.4.8.2.1` exports
+all 308 entry points this project needs and is **stripped** — names, no types — and the `.NET`
+wrappers that came with it are excluded by `CLAUDE.md`'s *Adaptations* rule. Under
+`docs/MOTION-CONTROLLER-SELECTION.md` §14, *"the headers, or nothing"*, no binding could be
+written. The owner then supplied `MvCameraControl.h`, `CameraParams.h`, `PixelType.h`,
+`MvErrorDefine.h`, `MvISPErrorDefine.h`, `ObsoleteCamParams.h` and `MvObsoleteInterfaces.h`.
+
+`smt-mvs-ffi` is the binding, and `smt mvs-probe` is its read-only command.
+
+### ✓ What closed
+
+| blocker | closed by |
+|---|---|
+| no signatures | `MvCameraControl.h`, 3554 lines, `extern "C"` at line 62 — every declaration carries its line number |
+| no struct layouts | `CameraParams.h` — `MV_FRAME_OUT`, `MV_CC_DEVICE_INFO_LIST`, `MV_SAVE_IMAGE_PARAM_EX3` |
+| no error meanings | `MvErrorDefine.h` — the codes `error::describe_code` reports from |
+| the Windows x64 `.lib` this project asked for | **not needed**: `kind = "raw-dylib"` builds the import table from the declarations, so the `MvCameraControl.dll` the MVS installer already placed on the machine is enough |
+| a JPEG encoder dependency | **not needed**: `MV_CC_SaveImageEx3` encodes into a caller-owned buffer, and the SDK's encoder already knows every Bayer and packed-colour format its own cameras produce |
+
+✓ The nine struct-layout checks are **not** behind the Windows `cfg`. A layout needs no
+library to link against, so they run on this workspace's Linux CI, and each expected size is
+arithmetic over the header written out in the test so a reviewer checks it against the header
+rather than against whatever the compiler produced.
+
+### ⚠⚠ The refusal that matters: which camera is which is never guessed
+
+This machine's two cameras point in **opposite directions** — one down at the board reading
+fiducials, one up at the nozzle reading the part. A placement correction derived from the
+wrong one is inverted, and **nothing downstream would refuse it**: both pictures are
+well-formed, both pixel scales are plausible, every proof is produced, and the gantry simply
+places parts in mirrored error.
+
+So a pane is bound to a **serial number** and to nothing else. There is no default, no
+fallback to enumeration order (which is not stable across a reboot), and no "if there is only
+one camera it must be the top one" — even a single camera's direction is not derivable. An
+unset pane reports that it is unset and lists the serials it can see; `smt mvs-probe` prints
+them, and one serial on both panes is reported as a mistake, because it would show the same
+camera twice and silently mean the nozzle is never looked at. `CLAUDE.md`'s rule against
+invented calibration is applied to *identity*, not only to numbers.
+
+⚠ That decision is made in `smt_mvs_ffi::device::plan_pane`, deliberately outside the Windows
+`cfg` and with no `unsafe`, so the case that matters is tested on every host.
+
+### ⚠ Two more refusals on the frame path
+
+- A frame whose `nLostPacket` is non-zero is **discarded**, never shown. `smt-ui` already
+  separates "cannot see" from "sees nothing"; this is the third case — *saw something, part of
+  it is missing* — and a torn frame read as whole puts a fiducial in the wrong place.
+- `MV_OK` with a null buffer or a zero length is a **failed grab**, not an empty picture.
+
+⚠ And a pane whose stream fails reports **why** rather than holding its last frame. An
+operator looking at a stale picture and believing it is current is the failure mode `smt-ui`'s
+camera rule was written against, and it survives a mid-run failure now, not only a cold start.
+
+### ⚠⚠ `unsafe` now exists in two places, and still nowhere else
+
+`smt-mvs-ffi/Cargo.toml` is the second manifest to override the workspace's
+`unsafe_code = "forbid"`, reproducing every other workspace lint and adding
+`unsafe_op_in_unsafe_fn = "deny"`. The whole `unsafe` surface of this project is now two
+directories: `smt-zmc-ffi/` (four declarations) and `smt-mvs-ffi/` (fourteen declarations and
+the call sites in `camera.rs`, each with a `// SAFETY:` comment).
+
+⚠ One `unsafe impl Send` is added, for `MvsCamera`, because the console serves each MJPEG
+stream from its own thread. It is sound because the handle is owned exclusively — the only way
+to obtain one is `open_by_serial`, which hands ownership to its return value, and `Drop`
+destroys it — and because every method that touches the handle takes `&mut self`, which is
+what keeps the SDK's one-handle-one-thread rule. `Sync` is **not** implemented; the console
+reaches the camera through a `Mutex`.
+
+### ⚠ What the new live command does, and what it refuses to do
+
+`smt mvs-probe` calls `MV_CC_GetSDKVersion` and `MV_CC_EnumDevices`. It creates no handle,
+opens no device, starts no stream, writes no GenICam node and takes no frame — so it cannot
+take a camera away from MVS or from the vendor software, and it changes nothing on the
+machine.
+
+⚠ Opening a camera *does* write one GenICam node: `TriggerMode = Off`, so a live view is
+continuous. That is a camera setting; nothing on the machine moves because of it, and the
+console's own arm gate still governs everything that does.
+
+⚠ A camera is also not a statement about motion. Enumerating one says nothing about whether an
+axis is moving, and a picture grants no authority: `smt_vision::pipeline::align` still refuses
+to call a correction authoritative while the per-camera pixel scale is unvalidated — which it
+is on this machine, because the migration recovered three scales for two cameras with no
+stated mapping. This binding cannot bypass that, and `smt-vision`'s nine-point routine, not
+this crate, is what closes it.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person** — nothing stops this
+machine automatically except software that may itself have failed. A camera adds no safety
+function and takes none away.
+
+---
+
+## 2026-10-05 (sixth) — the machine's own DLL is an older build, and a missing export is a load-time failure
+
+The owner supplied `MvCameraControl.dll` from the machine PC. It is the right architecture
+(`PE32+ x86-64`, 446 736 bytes, md5 `e5d366f93b72c861ebc6b03048353472`) and it is **not the
+version the headers describe**: 135 `MV_CC_*` exports where the 4.8.2.1 library the owner sent
+earlier has 308, linked against GenICam `VC120`.
+
+Thirteen of the fourteen functions `smt-mvs-ffi` declares are in it. **`MV_CC_SaveImageEx3` is
+not.**
+
+### ⚠⚠ Why that was worth catching rather than discovering on the machine
+
+`#[link(kind = "raw-dylib")]` resolves imports **when the process loads**, not on first call.
+A declaration the runtime does not satisfy therefore does not produce a failed camera pane
+with a readable reason — it stops `smt.exe` starting at all, with a Windows loader error that
+names a DLL and not a function. On a machine where the stop path, the ZMC binding and the
+camera share one process, an executable that will not start is an executable whose stop button
+does not exist.
+
+So the binding now calls **`MV_CC_SaveImageEx2`**, which that DLL and the current library both
+export. ✓ Checked against the DLL that is actually on the machine, not only against the header
+that declares it — which is now the rule for this binding: a header says a function exists, an
+export table says *this* library has it, and both have to agree.
+
+### ⚠ The cost, and why it is refused rather than absorbed
+
+`MV_CC_SaveImageEx2` takes `unsigned short` dimensions, and `MvCameraControl.h` line 2689 caps
+JPEG at 65 500 px per side. Both cameras here are 2448×2048, so nothing is lost today.
+
+But the obvious way to use a narrower field is to cast, and a cast is exactly wrong here: 70 000
+narrowed to `u16` wraps to 4464, and the SDK would return a **correctly encoded picture of the
+wrong thing** — a well-formed JPEG whose fiducial is nowhere near where the geometry will look
+for it, with every proof produced and no check downstream able to tell it from a good frame.
+`grab_jpeg` therefore refuses an oversized frame (`MvsError::FrameTooLargeToEncode`), and the
+message says it was refused rather than resized. That is the fourth refusal on the frame path,
+beside a torn frame, an empty `MV_OK`, and a pane bound to no serial.
+
+⚠ `MvSaveImageParamEx3` stays in `types.rs`, unused and size-checked, so moving to `Ex3` on a
+newer runtime is one declaration and one struct rather than a fresh read of the header.
+
+### ⚠⚠ And the install instruction was wrong, which is an operator-facing correction
+
+`docs/mvs-camera.md` and `CLAUDE.md` said the `MvCameraControl.dll` the MVS installer places
+"is enough", and described it as needing to be "findable at run time — on `PATH`, or beside
+`smt.exe`". That reads as *copy that one file*, and the DLL's own import table says it is not:
+it loads `GenApi_MD_VC120_v3_0.dll`, `GCBase_MD_VC120_v3_0.dll` and `MvRender.dll` besides the
+Windows system libraries. Hand-copying one file out of an MVS installation produces a load
+failure at startup.
+
+Both documents are corrected to say: **install MVS, leave its runtime folder intact, do not
+hand-copy DLLs.** Corrected rather than left standing for the reason this document gives for
+the E-stop notes on 2026-09-07 — an operator who follows a false instruction and gets an
+unexplained failure learns to discount the instructions.
+
+### ⚠⚠ Also 2026-10-05: the two cameras are not the same kind, and one of them can go black
+
+The owner: *"one of the cameras is network and one is USB, they are not the same at all."*
+
+`enumerate` already asked for `MV_GIGE_DEVICE | MV_USB_DEVICE` together, so both were found.
+What the mixture changes is a failure chain that only applies to the GigE one:
+
+> a default stream packet size on a busy or jumbo-capable link **drops packets** → a dropped
+> packet makes a **torn frame** → this crate **discards** a torn frame rather than showing it
+> (correctly: a torn frame read as whole puts a fiducial in the wrong place) → the operator
+> sees a pane that is **simply black, with no stated cause**.
+
+So `MV_CC_GetOptimalPacketSize` is now bound and runs between `MV_CC_OpenDevice` and
+`MV_CC_StartGrabbing`, with its answer applied to `GevSCPSPacketSize`. ⚠ GigE only — the
+header states it is unsupported on USB3 Vision and CameraLink — and **non-fatal**: a camera
+streaming at its own default is worth having, so a failure is recorded as a reported caveat
+rather than refusing to open a working camera.
+
+⚠ `Transport` is a typed enum rather than a string, because two paths now branch on it and a
+mistyped string comparison would fail *silently*, by simply not tuning the GigE camera.
+
+⚠⚠ **The mixture does not make the panes auto-bindable.** Being able to tell two cameras
+apart is not knowing which way either one points, so the serial rule from the previous entry
+is unchanged, and a test asserts that a GigE/USB pair with nothing configured still binds
+neither pane. The direction of a camera on this machine remains something only a person
+standing at it can state.
+
+⚠ The GigE camera also needs the host NIC on a subnet that reaches it, or it does not
+enumerate at all. Claude does not change this machine's Windows network settings.
+
+### What changed in the register
+
+Nothing. `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person**. ⚠ The one safety
+observation this entry adds is not a residual but a consequence of the architecture already
+recorded: this project puts the stop path and the camera in one process, so anything that
+prevents that process from **starting** also prevents its software stop from existing. Only the
+physical E-stop is independent of it, and it needs a person.
+
+## 2026-10-06 — the first measured scale on this machine, and an axis that could only travel one way
+
+Three hours on the machine with the owner, over a Remote Control session on his own PC. The
+host read and commanded through the real `zmotion` binding; every move was sized, approved by
+him, and read back. ⚠ This entry is written **before** the one in
+`docs/HARDWARE-FINDINGS.md` §16, per the standing rule at the bottom of `CLAUDE.md`.
+
+### ⚠⚠ The residual that stopped being theoretical: `NoControllerSideTravelLimit`
+
+For about three hours the axis under test **could only move in one direction**, whatever sign
+the host commanded. `MOVE(-1274200)` travelled the same way as positive moves — the owner's
+ruler put the carriage at 51.1 cm, exactly 25.6 + 25.5, and the drive's own command counter
+had summed **every** move of the evening as positive: 2,000 + 300,000 + 974,200 + 1,274,200 =
+2,550,400, matching its reading to the pulse.
+
+This repo had already written that failure down, in `HARDWARE-FINDINGS.md` §14.1:
+
+> ⚠ **`DIR±` must actually be wired.** With only `PUL±` connected the axis runs in one
+> direction only — which presents as a fault and is not one.
+
+What the evening added is what it *feels* like with no travel limit at either end: with
+20.5 cm left to the right stop, **there was no retreat**. Any command, of any sign, drove the
+carriage further toward the end. The only ways back were the drive's own keypad `JOG` — which
+works, and which is how the owner recovered — and a person's hand on the E-stop.
+
+⚠ So `NoControllerSideTravelLimit` and `NoDriveSideTravelLimit` are not paperwork. On this
+machine a single unwired conductor turns "command it back" into "there is no back", and
+nothing in software or in either controller would have stopped the carriage at the end of its
+rail. The host refused no move here because every move it sent was legal; the envelope it was
+checking against was real and the axis simply did not go where the envelope thought.
+
+### What changed in the register
+
+**Nothing.** `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no
+external device monitoring, no guard interlock**, and **the E-stop needs a person**. No
+hardware safety function was added or removed. Two residuals were *exercised* rather than
+changed, and the recovery path that actually worked — keypad `JOG` — is a drive function that
+bypasses the controller, the host and every interlock in the path, which is the same property
+`PA53`/`P2-30` carries a warning for elsewhere in this file.
+
+### ⚠ Still true at the end of the session
+
+- Racking is **undetected**. Only one axis moved all evening; `Y1` against `Y2` was never in
+  question and is no closer to being measured.
+- ⚖ The one-direction fault was **live for about three hours and then appears to have been
+  fixed**, inverted, when the owner worked on the wiring; §16.2 carries the counter table that
+  shows it, and the two wrong readings this session published before settling on it. ⚠ The
+  confirmation is still outstanding: it needs one positive command large enough to see, which
+  under inversion travels **away** from the end stop. Until then the recovery that is known to
+  work remains keypad `JOG`.
+- ⚠⚠ This session proposed nudging ZMC axes 0–2 to trace the direction wire, asserting that
+  nothing is connected to them. **That assertion was this session's own inference.** The
+  axis-to-`X`/`Y1`/`Y2` mapping is unknown, so a gantry drive may answer on those axes, and
+  `Y1` or `Y2` commanded alone **racks the beam** with nothing fitted to detect it. The test is
+  withheld pending the owner's own statement of what is wired there. ⚠ An inference about what
+  is connected is not a basis for commanding an axis on a machine with no travel limits.
+- ⚠⚠ Whether the axis measured is **the machine's own `X`** is not established; see §16.
+  Nothing from this session has been written into `smt.toml`, and `LivePermit`'s pulses/mm
+  precondition is **still unmet**.
+
+## 2026-10-06 (later) — the direction line is a conductor again, and it is not inverted
+
+The one-direction fault of the entry above is **resolved on this unit**. After the owner worked
+on the direction wires a second time, `MOVE(-50000)` moved the carriage **left** and the
+following `MOVE(+100000)` moved it **right** — the first leftward travel seen on this rail since
+the fault appeared. So the `SIGN` input now follows the command's sign, and it follows it in the
+**correct** polarity, not the inverted one the entry above predicted.
+
+⚠ **Provenance, because it decides how much this is worth.** The direction of travel is the
+owner's own eye on the carriage, relayed to this session. The drive's command counter `[1]` —
+the instrument that actually caught the fault — was **not read** on these two moves. So the
+resolution rests on observed travel, not on the drive's own tally, and `docs/HARDWARE-FINDINGS.md`
+§16.3 records it on that footing.
+
+⚠⚠ **A voltage above the input's rating was measured on the direction pair and this session
+called a halt.** With the drive and controller live, the pair read 2.5 V, then 6.5 V, then
+**15 V**, then 4 V on successive readings. A `ZMC` line-driver output is 5 V and a Delta
+`PULS±`/`SIGN±` input is **destroyed above 5 V** (`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3),
+so this session told the owner to power the drive, the controller and the 24 V supply down
+before touching a wire, and warned that a resoldered conductor touching a controller supply pin
+would produce exactly those numbers. ⚠ The owner elected to continue commanding moves instead,
+and said so; this session sent them at his word and recorded the objection rather than
+withholding the work. The pair later read a steady **±5 V**, in range, and the burn risk is off
+the table on the present wiring. ⚠ The drive answers normally and no damage is evident.
+
+⚠ **The wandering voltage is itself the best evidence for the cause.** 2.5 / 6.5 / 15 / 4 V on
+one pair, settling to ±5 V after the joints were remade, is the signature of a bad joint rather
+than a wrong pin: a wrong pin reads wrong *consistently*. That is consistent with — and no
+stronger than — the intermittent-contact reading §16.2 arrived at.
+
+### What changed in the register
+
+**Nothing.** `SafetyResidual::AS_BUILT` stands: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person**. A repaired signal
+wire is not a safety function.
+
+### ⚠ Still true
+
+- There is **no travel limit at either end**, on either the controller or the drive side. A
+  working direction line restores the *retreat* the entry above said did not exist; it adds no
+  limit. The carriage is roughly 17 cm from the right end by estimate, and that estimate is not
+  trustworthy after the evening's keypad `JOG`s.
+- Racking is **undetected**, and `Y1`/`Y2` were never in question — one axis moved all evening.
+- Whether this axis is the machine's own `X` is **still not established**. Nothing has been
+  written into `smt.toml` and `LivePermit`'s pulses/mm precondition is **still unmet**.
+- ⚠ The sign-inversion correction §16.2 called for is **not needed** and must not be applied:
+  the polarity observed is already the right one. Inverting it now in `INVERT_STEP` would
+  recreate the problem in software.

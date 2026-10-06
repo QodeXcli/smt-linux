@@ -1666,3 +1666,57 @@ observation this entry adds is not a residual but a consequence of the architect
 recorded: this project puts the stop path and the camera in one process, so anything that
 prevents that process from **starting** also prevents its software stop from existing. Only the
 physical E-stop is independent of it, and it needs a person.
+
+## 2026-10-06 — the first measured scale on this machine, and an axis that could only travel one way
+
+Three hours on the machine with the owner, over a Remote Control session on his own PC. The
+host read and commanded through the real `zmotion` binding; every move was sized, approved by
+him, and read back. ⚠ This entry is written **before** the one in
+`docs/HARDWARE-FINDINGS.md` §16, per the standing rule at the bottom of `CLAUDE.md`.
+
+### ⚠⚠ The residual that stopped being theoretical: `NoControllerSideTravelLimit`
+
+For about three hours the axis under test **could only move in one direction**, whatever sign
+the host commanded. `MOVE(-1274200)` travelled the same way as positive moves — the owner's
+ruler put the carriage at 51.1 cm, exactly 25.6 + 25.5, and the drive's own command counter
+had summed **every** move of the evening as positive: 2,000 + 300,000 + 974,200 + 1,274,200 =
+2,550,400, matching its reading to the pulse.
+
+This repo had already written that failure down, in `HARDWARE-FINDINGS.md` §14.1:
+
+> ⚠ **`DIR±` must actually be wired.** With only `PUL±` connected the axis runs in one
+> direction only — which presents as a fault and is not one.
+
+What the evening added is what it *feels* like with no travel limit at either end: with
+20.5 cm left to the right stop, **there was no retreat**. Any command, of any sign, drove the
+carriage further toward the end. The only ways back were the drive's own keypad `JOG` — which
+works, and which is how the owner recovered — and a person's hand on the E-stop.
+
+⚠ So `NoControllerSideTravelLimit` and `NoDriveSideTravelLimit` are not paperwork. On this
+machine a single unwired conductor turns "command it back" into "there is no back", and
+nothing in software or in either controller would have stopped the carriage at the end of its
+rail. The host refused no move here because every move it sent was legal; the envelope it was
+checking against was real and the axis simply did not go where the envelope thought.
+
+### What changed in the register
+
+**Nothing.** `SafetyResidual::AS_BUILT` is unchanged: **single-channel safety wiring, no
+external device monitoring, no guard interlock**, and **the E-stop needs a person**. No
+hardware safety function was added or removed. Two residuals were *exercised* rather than
+changed, and the recovery path that actually worked — keypad `JOG` — is a drive function that
+bypasses the controller, the host and every interlock in the path, which is the same property
+`PA53`/`P2-30` carries a warning for elsewhere in this file.
+
+### ⚠ Still true at the end of the session
+
+- Racking is **undetected**. Only one axis moved all evening; `Y1` against `Y2` was never in
+  question and is no closer to being measured.
+- ⚠⚠ The one-direction fault is **still live at the end of the session**. It briefly looked
+  fixed — the drive counted a positive command as negative — and that was reported as fixed
+  before a later move showed the carriage still travelling the same physical way. A single
+  command of one sign cannot separate "the drive reads `SIGN`" from "`SIGN` is stuck at the
+  other level"; only a positive and a negative move, compared, can. So the axis still has no
+  retreat, and the recovery is still keypad `JOG`.
+- ⚠⚠ Whether the axis measured is **the machine's own `X`** is not established; see §16.
+  Nothing from this session has been written into `smt.toml`, and `LivePermit`'s pulses/mm
+  precondition is **still unmet**.

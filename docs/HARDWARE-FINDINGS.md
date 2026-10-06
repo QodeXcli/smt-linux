@@ -3019,31 +3019,48 @@ Delta `CN1` has **two input groups** — `PULSE 43`/`/PULSE 41` with `SIGN 36`/`
 `HPULSE 46`/`/HPULSE 40` with `HSIGN 38`/`/HSIGN 29` — and pulse in one group with direction in
 the other reproduces this fault exactly.
 
-⚠⚠ **It is still not fixed, and the way it looked fixed is itself the evidence.** After the
-owner worked on the wiring, a *positive* command was counted as **−2,000** by the drive with
-motor feedback agreeing — which reads as "direction works, inverted", and was reported to him
-that way for about twenty minutes. It is not. A later `MOVE(-50000)` still drove the carriage
-**the same physical way**. One command of one sign cannot tell "the drive reads `SIGN`" from
-"`SIGN` is stuck at the *other* level": both produce a counter that disagrees with the host.
+⚖ **It was fixed partway through, and this entry has carried three readings of that in one
+night — which is worth leaving visible, because the mistake is instructive.** After the owner
+worked on the wiring, the drive's counter behaved like this:
 
-✓ **The test that distinguishes them is a pair**: `[1]` before and after a positive move, then
-before and after a negative one. Two deltas of the **same** sign means stuck; **opposite**
-signs means working. Everything measured is same-sign, and the drive's counter settled it
-arithmetically: `[1]` went from −2,000 to **+52,000** across three *negative* commands
-(−2,000, −2,000, −50,000), i.e. −2,000 + 2,000 + 2,000 + 50,000. All three were counted
-**positive**, motor feedback `[0]` agreed at 52,000, and following error `[2]` was 0 — so the
-drive faithfully executed a command it was handed with the wrong sign. The fault is upstream
-of the drive, in the direction signal alone.
+| host command | drive counter `[1]` delta |
+|---|---|
+| `+2,000` | **−2,000** |
+| `−2,000` | +2,000 |
+| `−2,000` | +2,000 |
+| `−50,000` | +50,000 |
 
-⚠ And the mechanism this points at is specific: a differential pair with **one conductor
-connected and the other floating** sits at a fixed level, and swapping the two flips *which*
-level — which is exactly the before/after the wiring work produced. So the suspicion is not
-"a wire is missing" but "`SIGN` and `/SIGN` are not both driven".
+✓✓ **The counter went down once and up three times, and a stuck `SIGN` cannot do that.** A
+direction input held at one level makes the drive apply one direction to every pulse, so its
+counter can only ever travel one way. The level therefore *changed with the command's sign*:
+**the direction line works, with inverted polarity.**
 
-⚠ When it does work, the sign may still need inverting relative to the host's convention.
-That is corrected at the `DIR` pair or with `INVERT_STEP`, **not** by redefining positive in
-software — the sign has to mean the physical direction, or every later reader of the code is
-misled.
+⚠ The retraction written here first — "still stuck, the stuck level merely flipped" — was
+wrong, and the reasoning error is the one worth recording: it treated *"the carriage went
+right"* as evidence against inversion. Right **is** the positive count direction on this rail,
+and an inverted line turns a negative command into a positive count, so rightward travel on a
+negative command is exactly what inversion **predicts**. Physical direction and drive sign are
+not the same quantity, and conflating them inverted the conclusion.
+
+⚠ Leftward travel was never observed because the only positive command after the counter reset
+was 2,000 pulses — 0.4 mm, below what anyone notices. The outstanding confirmation is a
+`MOVE(+50000)`, which under inversion travels **10 mm left**, i.e. away from the end stop: the
+decisive test and the recovery move are the same command.
+
+⚠ One alternative survives and only the owner can close it: if the wiring or power was touched
+between the `+2,000` test and the negative moves, a stuck level could have flipped in between
+and produced the same table by coincidence. He has been asked.
+
+⚠ When confirmed, the sign still needs inverting relative to the host's convention. That is
+corrected at the `DIR` pair or with `INVERT_STEP`, **not** by redefining positive in software —
+the sign has to mean the physical direction, or every later reader of the code is misled.
+
+⚠⚠ **A proposal withdrawn before it was sent.** This session suggested nudging axes 0–2 to
+find which axis's `DIR` the wire was tapped from, on the stated ground that nothing is
+connected to them. **That was this session's inference, not the owner's statement**, and
+`zmc-live-motion-gate` records the ZMC-axis-to-`X`/`Y1`/`Y2` mapping as *unknown* — so the
+gantry drives may be on those axes, and `Y1` or `Y2` moved alone **racks the beam**, which
+nothing on this machine detects. The test stays unsent until the owner says what is on them.
 
 ### Still open after this section
 

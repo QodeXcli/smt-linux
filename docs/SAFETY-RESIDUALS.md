@@ -1711,12 +1711,18 @@ bypasses the controller, the host and every interlock in the path, which is the 
 
 - Racking is **undetected**. Only one axis moved all evening; `Y1` against `Y2` was never in
   question and is no closer to being measured.
-- ⚠⚠ The one-direction fault is **still live at the end of the session**. It briefly looked
-  fixed — the drive counted a positive command as negative — and that was reported as fixed
-  before a later move showed the carriage still travelling the same physical way. A single
-  command of one sign cannot separate "the drive reads `SIGN`" from "`SIGN` is stuck at the
-  other level"; only a positive and a negative move, compared, can. So the axis still has no
-  retreat, and the recovery is still keypad `JOG`.
+- ⚖ The one-direction fault was **live for about three hours and then appears to have been
+  fixed**, inverted, when the owner worked on the wiring; §16.2 carries the counter table that
+  shows it, and the two wrong readings this session published before settling on it. ⚠ The
+  confirmation is still outstanding: it needs one positive command large enough to see, which
+  under inversion travels **away** from the end stop. Until then the recovery that is known to
+  work remains keypad `JOG`.
+- ⚠⚠ This session proposed nudging ZMC axes 0–2 to trace the direction wire, asserting that
+  nothing is connected to them. **That assertion was this session's own inference.** The
+  axis-to-`X`/`Y1`/`Y2` mapping is unknown, so a gantry drive may answer on those axes, and
+  `Y1` or `Y2` commanded alone **racks the beam** with nothing fitted to detect it. The test is
+  withheld pending the owner's own statement of what is wired there. ⚠ An inference about what
+  is connected is not a basis for commanding an axis on a machine with no travel limits.
 - ⚠⚠ Whether the axis measured is **the machine's own `X`** is not established; see §16.
   Nothing from this session has been written into `smt.toml`, and `LivePermit`'s pulses/mm
   precondition is **still unmet**.

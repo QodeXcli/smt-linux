@@ -3062,12 +3062,53 @@ connected to them. **That was this session's inference, not the owner's statemen
 gantry drives may be on those axes, and `Y1` or `Y2` moved alone **racks the beam**, which
 nothing on this machine detects. The test stays unsent until the owner says what is on them.
 
+### ✓✓ 16.3 Resolved — the direction line follows the sign, in the correct polarity
+
+`MOVE(-50000)` moved the carriage **left**, and the `MOVE(+100000)` after it moved it **right**.
+That is the first leftward travel on this rail since the fault appeared, and it closes §16.2 on
+this unit: the drive's `SIGN` input now changes with the command's sign.
+
+✓ **And it is not inverted.** §16.2 concluded "works, with inverted polarity" from a counter
+table whose decisive row was a single `+2,000 → −2,000` reading. The observed travel contradicts
+that row and agrees with correct polarity: right is the positive count direction on this rail
+(§16.1 measured it that way from the left end stop), so a negative command travelling left is
+the host's sign and the physical direction **agreeing**. ⚠ So the sign correction §16.2 asked
+for — at the `DIR` pair or via `INVERT_STEP` — **must not be applied.** Applying it now would
+manufacture the inversion that was never there.
+
+⚠ **This is the third reading of that counter table in one night, and the lesson is the same
+one each time**: a monitor value read once, right after a counter reset, carried three different
+conclusions. The instrument that was actually decisive — the drive's own command counter — was
+**not read** on either of these two moves, so §16.3 rests on the owner's eye on the carriage and
+nothing else. The counter reading stays worth taking: a positive and a negative command from one
+fresh baseline, read as a pair.
+
+#### What the cause appears to have been
+
+⚠ Stated as an inference, because the person who moved the wires has not stated it. The
+direction pair measured 2.5 V, then 6.5 V, then **15 V**, then 4 V across successive readings
+while live, and read a steady **±5 V** after the joints were remade. A wrong pin reads wrong
+*consistently*; a wandering reading that settles when the joint is remade is a **bad or
+intermittent joint** on the direction pair. That is also what §16.2's contradictory readings
+had already converged on.
+
+⚠⚠ **The 15 V reading was a live over-voltage on a 5 V input, and work continued over an
+objection.** A `ZMC` line driver emits 5 V and a Delta `PULS±`/`SIGN±` input is destroyed above
+5 V (`MOTION-CONTROLLER-SELECTION.md` §4.4.3), so this session called a halt, asked for the
+drive, controller and 24 V supply to be powered down, and named a resoldered conductor touching
+a controller supply pin as the mechanism that produces those numbers. The owner chose to keep
+commanding moves; the moves were sent at his word and the objection is on this record rather
+than the work being withheld. No damage is evident — the drive answers normally and the pair now
+reads in range. ✓ The two pin traps in §16.2 stand unchanged and are the reason that mechanism
+was plausible in the first place.
+
 ### Still open after this section
 
 1. ⚠⚠ Is axis 3 the machine's own `X`, or a separate rail? Everything in §16.1 waits on this.
-2. ⚠ What exactly changed in the wiring between the two tests. The fix is believed to be the
-   `DIR` pair; the cause is not yet stated on the record by the person who changed it.
-3. ⚠ The inverted sign, fixed in hardware or in `INVERT_STEP`.
+2. ⚠ The drive's command counter `[1]` on a matched positive/negative pair from one fresh
+   baseline — the confirmation §16.3 is missing.
+3. ⚠ What exactly changed in the wiring. §16.3 infers a bad joint on the `DIR` pair from the
+   voltage behaviour; the person who changed it has not said.
 4. `X`, `Y1` and `Y2` measured on the machine, `Y1`/`Y2` byte-identical.
 
 ⚠ **Standing residuals, because this section is entirely a motion path:** racking is undetected,

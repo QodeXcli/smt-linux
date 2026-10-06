@@ -1726,3 +1726,52 @@ bypasses the controller, the host and every interlock in the path, which is the 
 - ⚠⚠ Whether the axis measured is **the machine's own `X`** is not established; see §16.
   Nothing from this session has been written into `smt.toml`, and `LivePermit`'s pulses/mm
   precondition is **still unmet**.
+
+## 2026-10-06 (later) — the direction line is a conductor again, and it is not inverted
+
+The one-direction fault of the entry above is **resolved on this unit**. After the owner worked
+on the direction wires a second time, `MOVE(-50000)` moved the carriage **left** and the
+following `MOVE(+100000)` moved it **right** — the first leftward travel seen on this rail since
+the fault appeared. So the `SIGN` input now follows the command's sign, and it follows it in the
+**correct** polarity, not the inverted one the entry above predicted.
+
+⚠ **Provenance, because it decides how much this is worth.** The direction of travel is the
+owner's own eye on the carriage, relayed to this session. The drive's command counter `[1]` —
+the instrument that actually caught the fault — was **not read** on these two moves. So the
+resolution rests on observed travel, not on the drive's own tally, and `docs/HARDWARE-FINDINGS.md`
+§16.3 records it on that footing.
+
+⚠⚠ **A voltage above the input's rating was measured on the direction pair and this session
+called a halt.** With the drive and controller live, the pair read 2.5 V, then 6.5 V, then
+**15 V**, then 4 V on successive readings. A `ZMC` line-driver output is 5 V and a Delta
+`PULS±`/`SIGN±` input is **destroyed above 5 V** (`docs/MOTION-CONTROLLER-SELECTION.md` §4.4.3),
+so this session told the owner to power the drive, the controller and the 24 V supply down
+before touching a wire, and warned that a resoldered conductor touching a controller supply pin
+would produce exactly those numbers. ⚠ The owner elected to continue commanding moves instead,
+and said so; this session sent them at his word and recorded the objection rather than
+withholding the work. The pair later read a steady **±5 V**, in range, and the burn risk is off
+the table on the present wiring. ⚠ The drive answers normally and no damage is evident.
+
+⚠ **The wandering voltage is itself the best evidence for the cause.** 2.5 / 6.5 / 15 / 4 V on
+one pair, settling to ±5 V after the joints were remade, is the signature of a bad joint rather
+than a wrong pin: a wrong pin reads wrong *consistently*. That is consistent with — and no
+stronger than — the intermittent-contact reading §16.2 arrived at.
+
+### What changed in the register
+
+**Nothing.** `SafetyResidual::AS_BUILT` stands: **single-channel safety wiring, no external
+device monitoring, no guard interlock**, and **the E-stop needs a person**. A repaired signal
+wire is not a safety function.
+
+### ⚠ Still true
+
+- There is **no travel limit at either end**, on either the controller or the drive side. A
+  working direction line restores the *retreat* the entry above said did not exist; it adds no
+  limit. The carriage is roughly 17 cm from the right end by estimate, and that estimate is not
+  trustworthy after the evening's keypad `JOG`s.
+- Racking is **undetected**, and `Y1`/`Y2` were never in question — one axis moved all evening.
+- Whether this axis is the machine's own `X` is **still not established**. Nothing has been
+  written into `smt.toml` and `LivePermit`'s pulses/mm precondition is **still unmet**.
+- ⚠ The sign-inversion correction §16.2 called for is **not needed** and must not be applied:
+  the polarity observed is already the right one. Inverting it now in `INVERT_STEP` would
+  recreate the problem in software.

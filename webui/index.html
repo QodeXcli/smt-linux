@@ -1,0 +1,1563 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SMT Studio Pro — سیستم جامع کنترل چیدمان قطعات</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@600;700;800&family=IBM+Plex+Mono:wght@500;600&family=Vazirmatn:wght@400;500;600;700;800&display=swap">
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #141a24;
+      --surface-2: #1b2330;
+      --border: #2a3444;
+      --hair: #1e2634;
+      --accent: #388bfd;
+      --accent-soft: rgba(56, 139, 253, 0.15);
+      --text: #f0f6fc;
+      --dim: #8b949e;
+      --ok: #3fb950;
+      --ok-soft: rgba(63, 185, 80, 0.15);
+      --warn: #d29922;
+      --warn-soft: rgba(210, 153, 34, 0.15);
+      --bad: #f85149;
+      --bad-soft: rgba(248, 81, 73, 0.15);
+      --purple: #a371f7;
+      --radius: 10px;
+      --mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
+      --sans: 'Vazirmatn', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --disp: 'Archivo', 'Vazirmatn', sans-serif;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow-x: hidden;
+    }
+    
+    /* Top Header */
+    header.top {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      position: sticky;
+      top: 0;
+      z-index: 100;
+    }
+    .header-in {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 18px;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand h1 {
+      font-family: var(--disp);
+      font-size: 18px;
+      font-weight: 800;
+      color: #fff;
+    }
+    .brand .chip {
+      background: var(--accent-soft);
+      color: var(--accent);
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+    }
+    
+    /* Status Badges */
+    .badges {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      color: var(--dim);
+    }
+    .badge b { color: var(--text); }
+    .badge .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 6px var(--ok);
+    }
+    .badge .dot.warn { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+    .badge .dot.bad { background: var(--bad); box-shadow: 0 0 6px var(--bad); }
+    
+    /* Controls Header Right */
+    .hdr-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-left: auto;
+    }
+    .pos-readout {
+      display: flex;
+      gap: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 5px 12px;
+      border-radius: 8px;
+      font-family: var(--mono);
+      font-size: 13px;
+    }
+    .pos-readout span b { color: var(--accent); }
+    
+    button {
+      font-family: var(--sans);
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 7px 12px;
+      font-size: 12.5px;
+      font-weight: 600;
+      transition: all 0.12s ease;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    
+    .btn-stop {
+      background: var(--bad) !important;
+      border-color: var(--bad) !important;
+      color: #fff !important;
+      font-weight: 800 !important;
+      font-size: 14px !important;
+      padding: 8px 20px !important;
+      letter-spacing: 0.05em;
+    }
+    .btn-stop:hover { filter: brightness(1.15); }
+    .btn-arm.on { background: var(--bad); border-color: var(--bad); color: #fff; }
+    .btn-arm.off { background: var(--ok); border-color: var(--ok); color: #07230d; }
+
+    /* Main Tab Navigation */
+    .tabs-bar {
+      display: flex;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 18px;
+      gap: 4px;
+      overflow-x: auto;
+    }
+    .tab-btn {
+      padding: 10px 16px;
+      border-radius: 0;
+      border: none;
+      background: transparent;
+      color: var(--dim);
+      font-weight: 600;
+      border-bottom: 2px solid transparent;
+      white-space: nowrap;
+    }
+    .tab-btn:hover { color: var(--text); background: transparent; }
+    .tab-btn.active {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: var(--surface-2);
+    }
+    
+    /* Workspace Content */
+    .main-wrap {
+      flex: 1;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+      max-width: 1600px;
+      margin: 0 auto;
+      width: 100%;
+    }
+    .view-panel { display: none; }
+    .view-panel.active { display: flex; flex-direction: column; gap: 16px; flex: 1; }
+
+    /* Layout Cards & Grids */
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    @media(max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } }
+    
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-hd {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--hair);
+      padding-bottom: 8px;
+    }
+    .card-hd h2 {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    
+    /* Jog Pad */
+    .pad {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      max-width: 280px;
+      margin: 0 auto;
+    }
+    .pad button {
+      min-height: 48px;
+      font-family: var(--mono);
+      font-weight: 700;
+      font-size: 14px;
+    }
+    .pad .sp { visibility: hidden; }
+    
+    /* Radar Map */
+    .radar-box {
+      width: 100%;
+      height: 240px;
+      background: #070a0f;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      position: relative;
+      overflow: hidden;
+    }
+    #radarCanvas { width: 100%; height: 100%; display: block; }
+    
+    /* Camera Video Player */
+    .camera-box {
+      position: relative;
+      background: #000;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      aspect-ratio: 4/3;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .camera-stream {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .camera-overlay {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      justify-content: space-between;
+      pointer-events: none;
+    }
+    .camera-overlay > * { pointer-events: auto; }
+    
+    /* 12 Nozzles Cards Grid */
+    .nozzles-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 12px;
+    }
+    .noz-card {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .noz-card.active-vac { border-color: var(--ok); box-shadow: 0 0 10px rgba(63, 185, 80, 0.25); }
+    .noz-card.active-blow { border-color: var(--warn); box-shadow: 0 0 10px rgba(210, 153, 34, 0.25); }
+    
+    .noz-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .noz-card-top b { font-family: var(--mono); font-size: 13.5px; }
+    .tag {
+      font-size: 10.5px;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-weight: 700;
+    }
+    .tag.ok { background: var(--ok-soft); color: var(--ok); }
+    .tag.warn { background: var(--warn-soft); color: var(--warn); }
+    .tag.dim { background: rgba(255, 255, 255, 0.08); color: var(--dim); }
+    
+    /* Feeder Grid */
+    .feeder-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+      gap: 6px;
+      max-height: 320px;
+      overflow-y: auto;
+      padding: 6px;
+      background: #090d13;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+    .feeder-btn {
+      padding: 8px 4px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      background: var(--surface-2);
+      border: 1px solid var(--hair);
+    }
+    
+    /* Table Styling */
+    .tbl-host {
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th, td { padding: 9px 12px; border-bottom: 1px solid var(--hair); text-align: right; }
+    th { background: var(--surface-2); color: var(--dim); font-size: 11.5px; text-transform: uppercase; }
+    td.mono { font-family: var(--mono); }
+    tr.selected { background: rgba(56, 139, 253, 0.15); }
+    
+    /* CAD Canvas Host */
+    .cv-host {
+      position: relative;
+      background: #080c12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      min-height: 440px;
+      flex: 1;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    #stageCanvas { width: 100%; height: 100%; display: block; }
+    
+    .empty-zone {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 40px;
+      text-align: center;
+      background: rgba(20, 26, 36, 0.6);
+      cursor: pointer;
+      transition: all 0.2s ease;
+    }
+    .empty-zone:hover {
+      border-color: var(--accent);
+      background: rgba(56, 139, 253, 0.05);
+    }
+    
+    .note { font-size: 12px; color: var(--dim); line-height: 1.5; }
+    .note b { color: var(--text); }
+  </style>
+</head>
+<body>
+
+<!-- Header -->
+<header class="top">
+  <div class="header-in">
+    <div class="brand">
+      <h1>SMT Studio Pro</h1>
+      <span class="chip">کنترل صنعتی چیدمان قطعات</span>
+    </div>
+
+    <!-- Status Badges -->
+    <div class="badges">
+      <div class="badge"><span class="dot" id="dotZmc"></span><b>ZMC303X:</b> 192.168.0.11</div>
+      <div class="badge" style="border-color:var(--ok)"><span class="dot" id="dotLock"></span><b>قفل گانتری:</b> <span style="color:var(--ok)">دائمی (FPGA Lock)</span></div>
+      <div class="badge"><span class="dot" id="dotMargin"></span><b>محدوده ایمن:</b> ۲ سانتی‌متر فعال</div>
+      <div class="badge"><span class="dot" id="dotCam"></span><b>دوربین‌ها:</b> <span id="camStatusText">آنلاین (Top/Bottom)</span></div>
+      <div class="badge"><span class="dot" id="dotHead"></span><b>هد:</b> :2000</div>
+      <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
+    </div>
+
+    <!-- Right Controls -->
+    <div class="hdr-actions">
+      <div class="pos-readout">
+        <span>X: <b id="hdrX">0.00</b> mm</span>
+        <span>Y: <b id="hdrY">0.00</b> mm</span>
+      </div>
+      <button class="btn-arm on" id="btnArm" onclick="toggleArm()">ARMED (حرکت واقعی)</button>
+      <button class="btn-stop" onclick="emergencyStop()">🛑 توقف اضطراری (STOP)</button>
+    </div>
+  </div>
+
+  <!-- Tab Bar -->
+  <div class="tabs-bar">
+    <button class="tab-btn active" onclick="setTab('placement')">📐 نقشه برد و چیدمان (CAD / CSV)</button>
+    <button class="tab-btn" onclick="setTab('cameras')">📷 دوربین‌ها و بینایی ماشین (Dual Cameras)</button>
+    <button class="tab-btn" onclick="setTab('motion')">🎮 کنترل حرکتی و گانتری (Motion / Jog)</button>
+    <button class="tab-btn" onclick="setTab('heads')">🎯 ۱۲ هد، وکیوم و چرخش (Nozzles & Pressure)</button>
+    <button class="tab-btn" onclick="setTab('alignment')">🔄 تطابق قطعه و جهت نازل (Component Alignment)</button>
+    <button class="tab-btn" onclick="setTab('feeders')">📦 ۸۰ فیدر و کانوایر (Feeders & Conveyor)</button>
+    <button class="tab-btn" onclick="setTab('runner')">⚡ اجرای خودکار چیدمان (Job Runner)</button>
+  </div>
+</header>
+
+<!-- Main Wrap -->
+<div class="main-wrap">
+
+  <!-- 1. PLACEMENT & CSV TAB -->
+  <div class="view-panel active" id="tab-placement">
+    <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;padding:10px 16px;flex-wrap:wrap;gap:12px">
+      <div style="display:flex;align-items:center;gap:12px">
+        <label for="csvFileInput" class="btn" style="background:var(--accent);color:#fff;border-color:var(--accent);padding:8px 16px;cursor:pointer;border-radius:7px;font-weight:700">
+          📂 بارگذاری فایل Pick & Place (CSV)
+        </label>
+        <input type="file" id="csvFileInput" accept=".csv" style="display:none" onchange="handleFileUpload(event)">
+        <span id="csvFileName" style="color:var(--dim);font-size:12.5px">هیچ فایلی انتخاب نشده است</span>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button onclick="toggleSideFilter('all')" id="btnSideAll" style="background:var(--accent);color:#fff">همه لایه‌ها</button>
+        <button onclick="toggleSideFilter('top')" id="btnSideTop" style="border-color:#f0883e;color:#f0883e">لایه رو (Top)</button>
+        <button onclick="toggleSideFilter('bottom')" id="btnSideBot" style="border-color:#3fb950;color:#3fb950">لایه پشت (Bottom)</button>
+      </div>
+    </div>
+
+    <div class="grid-2" style="flex:1">
+      <!-- PCB Interactive Canvas -->
+      <div class="card" style="min-height:460px;padding:0">
+        <div class="card-hd" style="padding:10px 14px;border-bottom:1px solid var(--border)">
+          <h2>نمای تعاملی بورد مدار چاپی روی میز کار</h2>
+          <span style="font-size:12px;color:var(--dim)">بزرگنمایی با اسکرول · جابجایی با درگ</span>
+        </div>
+        <div class="cv-host" id="stageHost" ondragover="event.preventDefault()" ondrop="handleDropFile(event)">
+          <canvas id="stageCanvas"></canvas>
+          <div class="empty-zone" id="emptyPlaceholder" onclick="document.getElementById('csvFileInput').click()">
+            <div style="font-size:36px">📥</div>
+            <b style="font-size:15px;color:#fff">فایل Pick & Place (CSV) را بکشید و اینجا رها کنید</b>
+            <span style="font-size:12px;color:var(--dim)">یا روی دکمه بالا برای انتخاب فایل خروجی آلتیوم دیزاینر کلیک نمایید</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Placement List Table -->
+      <div class="card" style="max-height:520px;overflow-y:auto">
+        <div class="card-hd">
+          <h2>لیست قطعات چیدمان</h2>
+          <span class="note">تیک «عدم نصب»: نادیده گرفتن قطعه</span>
+        </div>
+        <div class="tbl-host">
+          <table>
+            <thead>
+              <tr>
+                <th>نام قطعه</th>
+                <th>پکیج</th>
+                <th>مقدار</th>
+                <th>X (mm)</th>
+                <th>Y (mm)</th>
+                <th>زاویه (°)</th>
+                <th>فیدر</th>
+                <th>نازل</th>
+                <th style="text-align:center">عدم نصب</th>
+                <th>عملیات</th>
+              </tr>
+            </thead>
+            <tbody id="pnpTableBody">
+              <tr>
+                <td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">
+                  فایل CSV هنوز آپلود نشده است.
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 2. DUAL-CAMERA LIVE VISION TAB -->
+  <div class="view-panel" id="tab-cameras">
+    <div class="grid-2">
+      <!-- Top Mark Camera -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>
+            <span>📷 دوربین بالا (Top Mark Camera)</span>
+            <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> GigE MV-CB060-10GM-S-W</span>
+          </h2>
+          <div style="display:flex;gap:8px">
+            <button onclick="toggleCameraLight('upper')" id="btnUpperLight" style="background:#238636;color:#fff">
+              💡 چراغ قرمز بالا: خاموش
+            </button>
+            <button onclick="takeSnapshot('top')">📸 ثبت عکس</button>
+          </div>
+        </div>
+        <div class="camera-box">
+          <img src="http://localhost:8082/stream/top" class="camera-stream" alt="Top Camera Live" onerror="this.src=''; this.alt='در حال اتصال به دوربین بالا...';" />
+          <div class="camera-overlay">
+            <span class="badge" style="background:rgba(0,0,0,0.6);border-color:#388bfd;color:#fff">FOV: Mark & Stage</span>
+            <span class="badge" style="background:rgba(0,0,0,0.6)">رزولوشن: 3072x2048</span>
+          </div>
+        </div>
+        <div class="note">
+          دوربین بالا روی هد گانتری نصب است و برای تشخیص فیدوشیال مارک‌ها (Fiducial) و موقعیت‌یابی پدهای PCB استفاده می‌شود.
+        </div>
+      </div>
+
+      <!-- Bottom Fly Camera -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>
+            <span>🔍 دوربین پایین (Bottom Fly Camera)</span>
+            <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> USB3 MV-CU013-A0UM</span>
+          </h2>
+          <div style="display:flex;gap:8px">
+            <button onclick="toggleCameraLight('lower')" id="btnLowerLight" style="background:#238636;color:#fff">
+              💡 چراغ قرمز پایین: خاموش
+            </button>
+            <button onclick="takeSnapshot('bottom')">📸 ثبت عکس</button>
+          </div>
+        </div>
+        <div class="camera-box">
+          <img src="http://localhost:8082/stream/bottom" class="camera-stream" alt="Bottom Camera Live" onerror="this.src=''; this.alt='در حال اتصال به دوربین پایین...';" />
+          <div class="camera-overlay">
+            <span class="badge" style="background:rgba(0,0,0,0.6);border-color:#3fb950;color:#fff">FOV: Nozzle & Part</span>
+            <span class="badge" style="background:rgba(0,0,0,0.6)">رزولوشن: 1280x1024</span>
+          </div>
+        </div>
+        <div class="note">
+          دوربین پایین ثابت در بدنه شاسی نصب شده و حین پرواز (Fly) موقعیت، چرخش و انحراف قطعه روی نازل را قبل از چیدمان تصحیح می‌کند.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. MOTION & GANTRY JOG TAB -->
+  <div class="view-panel" id="tab-motion">
+    <div class="grid-2">
+      <!-- Gantry Jog Pad -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>کنترل جوگ گانتری (X و Y)</h2>
+          <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> قفل سخت‌افزاری محور ۱ و ۲ فعال</span>
+        </div>
+        
+        <div style="display:flex;gap:6px;justify-content:center;margin-bottom:12px" id="stepChips">
+          <button onclick="setStep(0.1)" class="chip-step">0.1 mm</button>
+          <button onclick="setStep(1)" class="chip-step" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
+          <button onclick="setStep(10)" class="chip-step">10 mm</button>
+          <button onclick="setStep(50)" class="chip-step">50 mm</button>
+          <button onclick="setStep(100)" class="chip-step">100 mm</button>
+        </div>
+
+        <div class="pad">
+          <div class="sp"></div>
+          <button onclick="jog('y', -1)">▲ Y- (عقب)</button>
+          <div class="sp"></div>
+          
+          <button onclick="jog('x', -1)">◄ X- (چپ)</button>
+          <button onclick="setDatumZero()" style="background:#1b2330;font-size:12px">⌂ صفر مبنا</button>
+          <button onclick="jog('x', 1)">X+ (راست) ►</button>
+          
+          <div class="sp"></div>
+          <button onclick="jog('y', 1)">▼ Y+ (جلو)</button>
+          <div class="sp"></div>
+        </div>
+
+        <div class="note" style="margin-top:10px">
+          <b>محدوده ایمن مکانیکی:</b> ۲ سانتی‌متر از لبه‌های فیزیکی دستگاه حائل ایمن اعمال شده است (X: 20 الی 660 میلی‌متر، Y: 20 الی 500 میلی‌متر).
+        </div>
+      </div>
+
+      <!-- Radar Real-time Location -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>موقعیت لحظه‌ای هد روی استیج (رادار)</h2>
+          <span class="badge">DPOS زنده</span>
+        </div>
+        <div class="radar-box">
+          <canvas id="radarCanvas"></canvas>
+        </div>
+
+        <div style="display:flex;gap:12px;align-items:flex-end;margin-top:8px">
+          <div style="flex:1">
+            <label style="font-size:12px;color:var(--dim)">مختصات مطلق X (mm):</label>
+            <input type="number" id="absX" value="100" style="width:100%;padding:7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+          </div>
+          <div style="flex:1">
+            <label style="font-size:12px;color:var(--dim)">مختصات مطلق Y (mm):</label>
+            <input type="number" id="absY" value="100" style="width:100%;padding:7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+          </div>
+          <button onclick="moveToAbsolute()" style="background:var(--accent);color:#fff;min-height:36px">حرکت به موقعیت ➔</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. HEADS, VALVES & PRESSURE TAB -->
+  <div class="view-panel" id="tab-heads">
+    <!-- Master Head Actions -->
+    <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+        <button onclick="allValves('vacuum_on')" style="background:#238636;border-color:#2ea043;color:#fff">روشن کردن همه ساکشن‌ها (۱..۱۲)</button>
+        <button onclick="allValves('vacuum_off')" style="background:#30363d">خاموش کردن همه ساکشن‌ها</button>
+        <button onclick="allValves('blow_off')" style="background:#30363d">قطع کردن تمام پاف‌های هوا</button>
+        <button onclick="toggleMasterPump()" id="btnMasterPump" style="background:#8957e5;border-color:#a371f7;color:#fff">پمپ خلاء مرکزی: خاموش</button>
+      </div>
+      <div style="display:flex;gap:8px">
+        <button onclick="zeroAllRotations()" style="background:var(--surface-2);font-weight:700">↺ صفر کردن تمام زوایا (0°)</button>
+        <button onclick="allZUpMaster()" style="background:#b62324;border-color:#d73a49;color:#fff;font-weight:700">▲ بالا بردن تمام ۱۲ نازل (Z Safe)</button>
+      </div>
+    </div>
+
+    <!-- 12 Nozzles Cards Grid -->
+    <div class="nozzles-grid" id="nozzlesGridContainer">
+    </div>
+  </div>
+
+  <!-- 5. COMPONENT & NOZZLE ORIENTATION ALIGNMENT TAB -->
+  <div class="view-panel" id="tab-alignment">
+    <div class="grid-2">
+      <!-- Alignment Matching Tool -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>محاسبه و تطابق زاویه قطعه با جهت نازل</h2>
+          <span class="badge" style="border-color:var(--accent)">انطباق هوشمند چرخش</span>
+        </div>
+        
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;gap:12px">
+            <div style="flex:1">
+              <label style="font-size:12px;color:var(--dim)">انتخاب قطعه از فایل:</label>
+              <select id="alignCompSelect" onchange="onAlignmentSelectChange()" style="padding:8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+                <option value="">-- فایلی بارگذاری نشده است --</option>
+              </select>
+            </div>
+            <div style="flex:1">
+              <label style="font-size:12px;color:var(--dim)">نازل تخصیص یافته:</label>
+              <select id="alignNozSelect" style="padding:8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+                <option value="1">نازل ۱ (A)</option>
+                <option value="2">نازل ۲ (B)</option>
+                <option value="3">نازل ۳ (C)</option>
+                <option value="4">نازل ۴ (D)</option>
+                <option value="5">نازل ۵ (E)</option>
+                <option value="6">نازل ۶ (F)</option>
+                <option value="7">نازل ۷ (G)</option>
+                <option value="8">نازل ۸ (H)</option>
+                <option value="9">نازل ۹ (I)</option>
+                <option value="10">نازل ۱۰ (J)</option>
+                <option value="11">نازل ۱۱ (M)</option>
+                <option value="12">نازل ۱۲ (N)</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="display:flex;gap:12px">
+            <div style="flex:1">
+              <label style="font-size:12px;color:var(--dim)">زاویه قطعه در بورد (θ CAD):</label>
+              <input type="number" id="alignCadRot" value="0.0" step="0.5" oninput="calculateAlignment()" style="padding:8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+            </div>
+            <div style="flex:1">
+              <label style="font-size:12px;color:var(--dim)">زاویه فیدر نوار (Tape Angle):</label>
+              <select id="alignFeederAngle" onchange="calculateAlignment()" style="padding:8px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+                <option value="0">0 درجه (فیدرهای جلو/عقب)</option>
+                <option value="90">90 درجه (فیدرهای چپ)</option>
+                <option value="270">270 درجه (فیدرهای راست)</option>
+              </select>
+            </div>
+          </div>
+
+          <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:14px;display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;justify-content:space-between">
+              <span style="color:var(--dim)">فرمول انطباق چرخش:</span>
+              <span class="mono" style="color:var(--accent)">θ_nozzle = (θ_CAD - θ_feeder) mod 360</span>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--hair);padding-top:8px">
+              <b>زاویه نهایی چرخش نازل:</b>
+              <b style="font-size:18px;color:var(--ok)" id="calculatedNetAngle">0.0°</b>
+            </div>
+          </div>
+
+          <button onclick="applyAlignmentToNozzle()" style="background:var(--accent);color:#fff;padding:10px;font-size:13px;font-weight:700">
+            🎯 تست عملی: چرخاندن نازل انتخابی به زاویه این قطعه
+          </button>
+        </div>
+      </div>
+
+      <!-- Protractor Graphical Alignment Canvas -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>نمایش گرافیکی زاویه قرارگیری قطعه</h2>
+          <span class="badge">پروتراکتور قطعه</span>
+        </div>
+        <div style="height:280px;background:#070a0f;border:1px solid var(--border);border-radius:8px;position:relative">
+          <canvas id="protractorCanvas" style="width:100%;height:100%;display:block"></canvas>
+        </div>
+        <div class="note">
+          کادر نارنجی جهت قطعه در فیدر نوار را نشان می‌دهد و کادر سبز رنگ زاویه چرخش نازل را نمایش می‌دهد تا قطعه دقیقا روی پدهای PCB بنشیند.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 6. FEEDERS & CONVEYOR TAB -->
+  <div class="view-panel" id="tab-feeders">
+    <div class="grid-2">
+      <!-- 80 Feeders Grid -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>کنترل ۸۰ فیدر نواری (Feeders 1 .. 80)</h2>
+          <div style="display:flex;align-items:center;gap:6px">
+            <label style="font-size:12px;color:var(--dim)">تاخیر (ms):</label>
+            <input type="number" id="fdIntervalInput" value="80" style="width:60px;padding:4px;border-radius:4px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+          </div>
+        </div>
+        <div class="note">برای جلو بردن نوار قطعه، روی هر فیدر کلیک کنید (دستور: <code>01&lt;id&gt;k ➔ wait ➔ 01&lt;id&gt;q ➔ 01&lt;id&gt;k</code>):</div>
+        <div class="feeder-grid" id="feedersContainer">
+        </div>
+      </div>
+
+      <!-- Conveyor & Clamps -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>ایستگاه کانوایر، کلمپ و تنظیم عرض ریل</h2>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;gap:10px">
+            <button onclick="conveyorCmd('in')" style="flex:1;background:#238636;color:#fff;min-height:44px">⏩ ورود بورد به دستگاه (102D)</button>
+            <button onclick="conveyorCmd('out')" style="flex:1;background:#1f6feb;color:#fff;min-height:44px">⏪ خروج بورد (101D)</button>
+          </div>
+          
+          <div style="display:flex;gap:10px">
+            <button onclick="toggleCylinderClamp()" id="btnClampStatus" style="flex:1;min-height:44px">جک کلمپ نگهدارنده PCB (10182k/q)</button>
+          </div>
+
+          <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px">
+            <b>تنظیم عرض ریل (استپر موتور ۴۰۰ پالس در میلی‌متر):</b>
+            <div style="display:flex;gap:10px;align-items:center">
+              <input type="number" id="railMmInput" value="5" step="0.5" style="width:80px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+              <button onclick="adjustRailWidth(+1)">بازتر (+ میلی‌متر)</button>
+              <button onclick="adjustRailWidth(-1)">تنگ‌تر (- میلی‌متر)</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 7. JOB RUNNER TAB -->
+  <div class="view-panel" id="tab-runner">
+    <div class="card">
+      <div class="card-hd">
+        <h2>سیستم اجرای خودکار فرآیند چیدمان قطعات</h2>
+        <span class="badge" id="runnerStateBadge">آماده شروع</span>
+      </div>
+
+      <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;background:#0c1117;padding:12px;border-radius:8px;border:1px solid var(--border)">
+        <button onclick="startAutoJob()" style="background:#238636;color:#fff;padding:10px 24px;font-size:14px;font-weight:700">▶ شروع اجرای چیدمان</button>
+        <button onclick="pauseAutoJob()" style="background:#d29922;color:#000;padding:10px 18px">⏸ مکث (Pause)</button>
+        <button onclick="stepAutoJob()" style="background:#1f6feb;color:#fff;padding:10px 18px">⏭ تست یک مرحله (Single Step)</button>
+        <button onclick="stopAutoJob()" style="background:var(--bad);color:#fff;padding:10px 18px">⏹ لغو عملیات</button>
+        <label style="display:flex;gap:6px;align-items:center;margin-right:auto;font-size:13px;cursor:pointer">
+          <input type="checkbox" id="dryRunCheckbox">
+          <span>حالت تست حرکتی خشک (Dry Run - بدون تخلیه وکیوم)</span>
+        </label>
+      </div>
+
+      <div style="margin-top:12px">
+        <div style="display:flex;justify-content:space-between;margin-bottom:6px">
+          <span style="font-size:13px;color:var(--dim)">پیشرفت فرآیند چیدمان:</span>
+          <span class="mono" id="progressText">0 / 0 قطعه نصب شد</span>
+        </div>
+        <div style="width:100%;height:10px;background:var(--surface-2);border-radius:999px;overflow:hidden">
+          <div id="progressBarFill" style="width:0%;height:100%;background:var(--ok);transition:width 0.2s"></div>
+        </div>
+      </div>
+
+      <div style="margin-top:14px">
+        <div style="font-size:12px;color:var(--dim);margin-bottom:4px">لاگ عملیات در حال انجام:</div>
+        <div id="jobLogBox" style="background:#080c12;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:var(--mono);font-size:12px;color:#cbd5e1;height:140px;overflow-y:auto;white-space:pre-wrap">سیستم آماده است. برای شروع فرآیند، فایل قطعات را در زبانه اول بارگذاری کنید.</div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<script>
+// --- State & Constants ---
+const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
+let machineState = { x: 0, y: 0, armed: true, valves: {}, z_heights: {}, rotations: {}, pump: false, clamp: false, lights: {upper: false, lower: false} };
+let currentStep = 1;
+let currentSideFilter = 'all';
+let components = []; // Empty initially! No demo board clutter!
+let upperLightState = false;
+let lowerLightState = false;
+
+function setTab(name) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  document.querySelectorAll('.view-panel').forEach(p => p.classList.remove('active'));
+  event.target.classList.add('active');
+  document.getElementById(`tab-${name}`).classList.add('active');
+  if (name === 'motion') drawRadar();
+  if (name === 'placement') drawPCB();
+  if (name === 'alignment') drawProtractor();
+}
+
+function setStep(val) {
+  currentStep = val;
+  document.querySelectorAll('.chip-step').forEach(c => {
+    c.style.borderColor = '';
+    c.style.color = '';
+  });
+  event.target.style.borderColor = 'var(--accent)';
+  event.target.style.color = 'var(--accent)';
+}
+
+// --- API Calls ---
+async function api(path) {
+  try {
+    const res = await fetch(path, { method: 'POST' });
+    const data = await res.json().catch(() => ({}));
+    if (data.error) {
+      logAction("⚠️ خطا: " + data.error);
+    }
+    updateUI(data);
+    return data;
+  } catch (err) {
+    console.warn("API Error:", err);
+  }
+}
+
+async function jog(axis, sign) {
+  await api(`/api/jog?axis=${axis}&mm=${sign * currentStep}`);
+}
+
+async function moveToAbsolute() {
+  const x = parseFloat(document.getElementById('absX').value) || 0;
+  const y = parseFloat(document.getElementById('absY').value) || 0;
+  await api(`/api/moveto?x=${x}&y=${y}`);
+}
+
+async function setDatumZero() {
+  if (!confirm("آیا موقعیت فعلی به عنوان صفر مبنا (Left-Rear Datum = 0,0) ثبت شود؟")) return;
+  await api(`/api/set-datum`);
+}
+
+async function emergencyStop() {
+  await api(`/api/stop`);
+}
+
+async function toggleArm() {
+  const next = machineState.armed ? 0 : 1;
+  await api(`/api/arm?on=${next}`);
+}
+
+// --- Head & Valve Commands ---
+async function jogNozZ(noz, steps) {
+  await api(`/api/head/z?nozzle=${noz}&steps=${steps}`);
+}
+
+async function rotateNozDeg(noz, deg) {
+  await api(`/api/nozzle/rotate-deg?nozzle=${noz}&deg=${deg}`);
+}
+
+async function zeroNozRot(noz) {
+  await rotateNozDeg(noz, 0.0);
+}
+
+async function zeroAllRotations() {
+  for (let i = 1; i <= 12; i++) {
+    await rotateNozDeg(i, 0.0);
+  }
+}
+
+async function toggleNozValve(noz, type) {
+  const curr = machineState.valves && machineState.valves[`${type==='vacuum'?'v':'b'}_${noz}`];
+  const state = curr ? 0 : 1;
+  await api(`/api/head/valve?nozzle=${noz}&type=${type}&state=${state}`);
+}
+
+async function purgeNozzle(noz) {
+  await api(`/api/head/purge?nozzle=${noz}&ms=120`);
+}
+
+async function allValves(act) {
+  await api(`/api/head/all-valves?action=${act}`);
+}
+
+async function allZUpMaster() {
+  if (!confirm("تایید بالا بردن تمام ۱۲ نازل به حد ایمن (Z Safe)?")) return;
+  for (let i = 1; i <= 12; i++) {
+    await fetch(`/api/head/z?nozzle=${i}&steps=-2000`, {method:'POST'});
+  }
+  const r = await (await fetch('/api/status')).json();
+  updateUI(r);
+}
+
+async function toggleMasterPump() {
+  const next = machineState.pump ? 0 : 1;
+  await api(`/api/pump?state=${next}`);
+}
+
+// --- Camera & LED Controls ---
+async function toggleCameraLight(cam) {
+  if (cam === 'upper') {
+    upperLightState = !upperLightState;
+    await api(`/api/camera/light?cam=upper&state=${upperLightState ? 1 : 0}`);
+    updateLightButtons();
+  } else if (cam === 'lower') {
+    lowerLightState = !lowerLightState;
+    await api(`/api/camera/light?cam=lower&state=${lowerLightState ? 1 : 0}`);
+    updateLightButtons();
+  }
+}
+
+function updateLightButtons() {
+  const btnU = document.getElementById('btnUpperLight');
+  if (btnU) {
+    btnU.textContent = upperLightState ? '💡 چراغ قرمز بالا: روشن' : '💡 چراغ قرمز بالا: خاموش';
+    btnU.style.background = upperLightState ? '#b62324' : '#238636';
+  }
+  const btnL = document.getElementById('btnLowerLight');
+  if (btnL) {
+    btnL.textContent = lowerLightState ? '💡 چراغ قرمز پایین: روشن' : '💡 چراغ قرمز پایین: خاموش';
+    btnL.style.background = lowerLightState ? '#b62324' : '#238636';
+  }
+}
+
+function takeSnapshot(cam) {
+  window.open(`http://localhost:8082/snapshot/${cam}`, '_blank');
+}
+
+// --- Component Alignment Calculations ---
+function calculateAlignment() {
+  const cadRot = parseFloat(document.getElementById('alignCadRot').value) || 0;
+  const feederAngle = parseFloat(document.getElementById('alignFeederAngle').value) || 0;
+  
+  let net = (cadRot - feederAngle) % 360.0;
+  if (net < 0) net += 360.0;
+  
+  document.getElementById('calculatedNetAngle').textContent = `${net.toFixed(1)}°`;
+  drawProtractor();
+}
+
+function onAlignmentSelectChange() {
+  const sel = document.getElementById('alignCompSelect');
+  const idx = parseInt(sel.value, 10);
+  if (!isNaN(idx) && components[idx]) {
+    const c = components[idx];
+    document.getElementById('alignCadRot').value = c.rot || 0;
+    document.getElementById('alignNozSelect').value = c.nozzle || 1;
+    calculateAlignment();
+  }
+}
+
+async function applyAlignmentToNozzle() {
+  const noz = parseInt(document.getElementById('alignNozSelect').value, 10) || 1;
+  const net = parseFloat(document.getElementById('calculatedNetAngle').textContent) || 0;
+  logAction(`چرخاندن نازل ${noz} به زاویه نهایی ${net}° برای انطباق قطعه...`);
+  await rotateNozDeg(noz, net);
+}
+
+function drawProtractor() {
+  const cv = document.getElementById('protractorCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width = cv.parentElement.clientWidth;
+  const h = cv.height = cv.parentElement.clientHeight;
+
+  ctx.fillStyle = '#070a0f';
+  ctx.fillRect(0, 0, w, h);
+
+  const cx = w / 2;
+  const cy = h / 2;
+  const r = Math.min(w, h) * 0.38;
+
+  // Draw circular dial
+  ctx.strokeStyle = '#2a3444';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Angle markers
+  ctx.fillStyle = '#6e7681';
+  ctx.font = '10px monospace';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  for (let a = 0; a < 360; a += 45) {
+    const rad = (a - 90) * Math.PI / 180;
+    const mx = cx + (r + 14) * Math.cos(rad);
+    const my = cy + (r + 14) * Math.sin(rad);
+    ctx.fillText(`${a}°`, mx, my);
+  }
+
+  // Draw Feeder Tape Reference (Amber)
+  const feederAngle = (parseFloat(document.getElementById('alignFeederAngle').value) || 0) - 90;
+  const frad = feederAngle * Math.PI / 180;
+  ctx.strokeStyle = '#d29922';
+  ctx.lineWidth = 2;
+  ctx.setLineDash([4, 4]);
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + r * Math.cos(frad), cy + r * Math.sin(frad));
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Draw Component Target Placement Angle (Green)
+  const cadRot = (parseFloat(document.getElementById('alignCadRot').value) || 0) - 90;
+  const crad = cadRot * Math.PI / 180;
+  ctx.strokeStyle = '#3fb950';
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + r * Math.cos(crad), cy + r * Math.sin(crad));
+  ctx.stroke();
+
+  // Draw Component Footprint Box at CAD angle
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((cadRot + 90) * Math.PI / 180);
+  ctx.strokeStyle = '#3fb950';
+  ctx.fillStyle = 'rgba(63, 185, 80, 0.2)';
+  ctx.strokeRect(-22, -14, 44, 28);
+  ctx.fillRect(-22, -14, 44, 28);
+  // Pin 1 dot
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(-14, -8, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+// --- Feeder & Conveyor ---
+async function testFeeder(id) {
+  const iv = parseInt(document.getElementById('fdIntervalInput').value, 10) || 80;
+  const btn = document.getElementById(`fbtn_${id}`);
+  if (btn) btn.style.background = '#e3b341';
+  await api(`/api/feeder/advance?id=${id}&interval=${iv}`);
+  if (btn) setTimeout(() => { btn.style.background = ''; }, 300);
+}
+async function conveyorCmd(dir) {
+  await api(`/api/conveyor?dir=${dir}`);
+}
+async function toggleCylinderClamp() {
+  await api(`/api/clamp`);
+}
+async function adjustRailWidth(sign) {
+  const d = (parseFloat(document.getElementById('railMmInput').value) || 5) * sign;
+  await api(`/api/rail?delta_mm=${d}`);
+}
+
+// --- UI Updates ---
+function updateUI(s) {
+  if (!s) return;
+  machineState = s;
+  
+  const x = (+s.x || 0).toFixed(2);
+  const y = (+s.y || 0).toFixed(2);
+  document.getElementById('hdrX').textContent = x;
+  document.getElementById('hdrY').textContent = y;
+
+  const bArm = document.getElementById('btnArm');
+  bArm.className = 'btn-arm ' + (s.armed ? 'on' : 'off');
+  bArm.textContent = s.armed ? 'ARMED (حرکت واقعی فعال)' : 'DISARMED (تست خشک)';
+
+  const pBtn = document.getElementById('btnMasterPump');
+  if (pBtn && s.pump !== undefined) {
+    pBtn.textContent = s.pump ? 'پمپ خلاء مرکزی: روشن' : 'پمپ خلاء مرکزی: خاموش';
+    pBtn.style.background = s.pump ? 'var(--ok)' : '#8957e5';
+  }
+
+  const cBtn = document.getElementById('btnClampStatus');
+  if (cBtn && s.clamp !== undefined) {
+    cBtn.textContent = s.clamp ? 'جک کلمپ PCB: بسته (Locked)' : 'جک کلمپ PCB: باز (Open)';
+    cBtn.style.background = s.clamp ? 'var(--warn)' : '';
+  }
+
+  if (s.lights) {
+    upperLightState = !!s.lights.upper;
+    lowerLightState = !!s.lights.lower;
+    updateLightButtons();
+  }
+
+  renderNozzleCards(s);
+  drawRadar();
+}
+
+function renderNozzleCards(s) {
+  const c = document.getElementById('nozzlesGridContainer');
+  if (!c) return;
+  const v = (s && s.valves) || {};
+  const zh = (s && s.z_heights) || {};
+  const ro = (s && s.rotations) || {};
+
+  let html = '';
+  for (let i = 1; i <= 12; i++) {
+    const letter = NOZZLE_LETTERS[i];
+    const isVac = !!v[`v_${i}`];
+    const isBlow = !!v[`b_${i}`];
+    const curRot = (+ro[`r_${i}`] || 0).toFixed(1);
+    const curZ = zh[`z_${i}`] || 0;
+
+    html += `
+      <div class="noz-card ${isVac ? 'active-vac' : (isBlow ? 'active-blow' : '')}">
+        <div class="noz-card-top">
+          <b>نازل ${i} (${letter})</b>
+          <span class="tag ${isVac ? 'ok' : (isBlow ? 'warn' : 'dim')}">
+            ${isVac ? 'وکیوم فعال' : (isBlow ? 'پاف هوا' : 'آماده')}
+          </span>
+        </div>
+        
+        <!-- Height & Rotation Readout -->
+        <div style="font-size:12px;color:var(--dim);display:flex;justify-content:space-between;background:#090d13;padding:5px 8px;border-radius:6px">
+          <span>ارتفاع: <b style="color:#fff">${curZ}</b> st</span>
+          <span>زاویه: <b style="color:var(--accent)">${curRot}°</b></span>
+        </div>
+
+        <!-- Z-Lift Controls -->
+        <div style="display:flex;gap:4px">
+          <button onclick="jogNozZ(${i}, 500)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
+          <button onclick="jogNozZ(${i}, -500)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
+        </div>
+
+        <!-- R-Rotation Angle Controls -->
+        <div style="display:flex;gap:4px;align-items:center">
+          <button onclick="rotateNozDeg(${i}, 0)" style="flex:1;padding:3px;font-size:11px">0°</button>
+          <button onclick="rotateNozDeg(${i}, 90)" style="flex:1;padding:3px;font-size:11px">90°</button>
+          <button onclick="rotateNozDeg(${i}, 180)" style="flex:1;padding:3px;font-size:11px">180°</button>
+          <button onclick="rotateNozDeg(${i}, 270)" style="flex:1;padding:3px;font-size:11px">270°</button>
+        </div>
+
+        <!-- Vacuum & Blow Solenoids -->
+        <div style="display:flex;gap:4px">
+          <button onclick="toggleNozValve(${i},'vacuum')" style="flex:1;padding:6px;font-size:11.5px;background:${isVac ? 'var(--bad)' : 'var(--surface)'}">
+            ${isVac ? 'قطع وکیوم' : 'برداشتن (Pick)'}
+          </button>
+          <button onclick="purgeNozzle(${i})" style="padding:6px 10px;font-size:11.5px;background:#8957e5;color:#fff" title="تخلیه لحظه‌ای با پاف هوا">
+            پاف هوا
+          </button>
+        </div>
+      </div>`;
+  }
+  c.innerHTML = html;
+}
+
+function initFeeders() {
+  const c = document.getElementById('feedersContainer');
+  if (!c || c.children.length > 0) return;
+  let html = '';
+  for (let i = 1; i <= 80; i++) {
+    html += `<button class="feeder-btn" id="fbtn_${i}" onclick="testFeeder(${i})">F${i}</button>`;
+  }
+  c.innerHTML = html;
+}
+
+// --- Radar Canvas ---
+function drawRadar() {
+  const cv = document.getElementById('radarCanvas');
+  if (!cv) return;
+  const ctx = cv.getContext('2d');
+  const w = cv.width = cv.parentElement.clientWidth;
+  const h = cv.height = cv.parentElement.clientHeight;
+
+  ctx.fillStyle = '#070a0f';
+  ctx.fillRect(0, 0, w, h);
+
+  // Machine Boundaries: Total X=680, Total Y=520
+  const pad = 20;
+  const scaleX = (w - pad * 2) / 680;
+  const scaleY = (h - pad * 2) / 520;
+
+  // Outer Envelope (Physical chassis)
+  ctx.strokeStyle = '#2a3444';
+  ctx.strokeRect(pad, pad, 680 * scaleX, 520 * scaleY);
+
+  // Safe Margin (2 cm = 20 mm inner rectangle)
+  ctx.strokeStyle = 'rgba(63, 185, 80, 0.4)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(pad + 20 * scaleX, pad + 20 * scaleY, 640 * scaleX, 480 * scaleY);
+
+  // Red Hazard Zones (< 20 mm)
+  ctx.fillStyle = 'rgba(248, 81, 73, 0.08)';
+  ctx.fillRect(pad, pad, 680 * scaleX, 20 * scaleY); // Rear stop
+  ctx.fillRect(pad, pad, 20 * scaleX, 520 * scaleY); // Left stop
+  ctx.fillRect(pad + 660 * scaleX, pad, 20 * scaleX, 520 * scaleY); // Right margin
+  ctx.fillRect(pad, pad + 500 * scaleY, 680 * scaleX, 20 * scaleY); // Front margin
+
+  // Head Position Marker
+  const curX = (+machineState.x || 0);
+  const curY = (+machineState.y || 0);
+  const px = pad + curX * scaleX;
+  const py = pad + curY * scaleY;
+
+  ctx.fillStyle = '#388bfd';
+  ctx.beginPath();
+  ctx.arc(px, py, 6, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = '#fff';
+  ctx.beginPath();
+  ctx.moveTo(px - 10, py); ctx.lineTo(px + 10, py);
+  ctx.moveTo(px, py - 10); ctx.lineTo(px, py + 10);
+  ctx.stroke();
+
+  ctx.fillStyle = '#f0f6fc';
+  ctx.font = '10.5px monospace';
+  ctx.fillText(`X: ${curX.toFixed(1)} mm, Y: ${curY.toFixed(1)} mm`, px + 12, py - 4);
+}
+
+// --- CAD PCB Canvas ---
+function drawPCB() {
+  const cv = document.getElementById('stageCanvas');
+  const empty = document.getElementById('emptyPlaceholder');
+  if (!cv) return;
+
+  if (components.length === 0) {
+    if (empty) empty.style.display = 'flex';
+    cv.style.display = 'none';
+    return;
+  }
+
+  if (empty) empty.style.display = 'none';
+  cv.style.display = 'block';
+
+  const ctx = cv.getContext('2d');
+  const w = cv.width = cv.parentElement.clientWidth;
+  const h = cv.height = cv.parentElement.clientHeight;
+
+  ctx.fillStyle = '#080c12';
+  ctx.fillRect(0, 0, w, h);
+
+  // Compute PCB Bounding Box
+  let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+  components.forEach(c => {
+    minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x);
+    minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y);
+  });
+  const spanX = Math.max(40, maxX - minX);
+  const spanY = Math.max(40, maxY - minY);
+  const scale = Math.min((w - 80) / spanX, (h - 80) / spanY);
+  const cx = w / 2 - ((minX + maxX) / 2) * scale;
+  const cy = h / 2 - ((minY + maxY) / 2) * scale;
+
+  // PCB Board Outline
+  ctx.fillStyle = '#101720';
+  ctx.strokeStyle = '#388bfd';
+  ctx.lineWidth = 1.5;
+  ctx.fillRect(minX * scale + cx - 15, minY * scale + cy - 15, spanX * scale + 30, spanY * scale + 30);
+  ctx.strokeRect(minX * scale + cx - 15, minY * scale + cy - 15, spanX * scale + 30, spanY * scale + 30);
+
+  // Render Components
+  components.forEach(c => {
+    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+
+    const px = c.x * scale + cx;
+    const py = c.y * scale + cy;
+
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate((c.rot || 0) * Math.PI / 180);
+
+    ctx.fillStyle = c.skip ? '#484f58' : (c.side === 'top' ? '#f0883e' : '#3fb950');
+    ctx.fillRect(-6, -4, 12, 8);
+    ctx.restore();
+
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '9px monospace';
+    ctx.fillText(c.ref, px + 8, py + 3);
+  });
+}
+
+function renderPlacementTable() {
+  const tb = document.getElementById('pnpTableBody');
+  if (!tb) return;
+  if (components.length === 0) {
+    tb.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">فایل CSV هنوز آپلود نشده است.</td></tr>`;
+    return;
+  }
+
+  let html = '';
+  components.forEach((c, idx) => {
+    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+    html += `
+      <tr>
+        <td><b>${c.ref}</b></td>
+        <td style="color:var(--dim)">${c.pkg}</td>
+        <td>${c.val}</td>
+        <td class="mono">${c.x.toFixed(2)}</td>
+        <td class="mono">${c.y.toFixed(2)}</td>
+        <td class="mono">${c.rot}°</td>
+        <td>F${c.feeder || 1}</td>
+        <td>N${c.nozzle || 1}</td>
+        <td style="text-align:center">
+          <input type="checkbox" ${c.skip ? 'checked' : ''} onchange="toggleComponentSkip(${idx}, this.checked)">
+        </td>
+        <td>
+          <button onclick="jogToComponent(${c.x}, ${c.y})" style="padding:3px 8px;font-size:11px">حرکت به قطعه</button>
+        </td>
+      </tr>`;
+  });
+  tb.innerHTML = html;
+}
+
+function toggleComponentSkip(idx, skip) {
+  components[idx].skip = skip;
+  drawPCB();
+}
+
+async function jogToComponent(x, y) {
+  const targetX = Math.max(20, Math.min(660, 200 + x));
+  const targetY = Math.max(20, Math.min(500, 200 + y));
+  await api(`/api/moveto?x=${targetX}&y=${targetY}`);
+}
+
+function toggleSideFilter(side) {
+  currentSideFilter = side;
+  document.getElementById('btnSideAll').style.background = side === 'all' ? 'var(--accent)' : 'var(--surface-2)';
+  document.getElementById('btnSideTop').style.background = side === 'top' ? 'var(--accent)' : 'var(--surface-2)';
+  document.getElementById('btnSideBot').style.background = side === 'bottom' ? 'var(--accent)' : 'var(--surface-2)';
+  drawPCB();
+  renderPlacementTable();
+}
+
+function handleDropFile(ev) {
+  ev.preventDefault();
+  if (ev.dataTransfer.files && ev.dataTransfer.files[0]) {
+    processCSVFile(ev.dataTransfer.files[0]);
+  }
+}
+
+function handleFileUpload(ev) {
+  const file = ev.target.files[0];
+  if (!file) return;
+  processCSVFile(file);
+}
+
+function processCSVFile(file) {
+  document.getElementById('csvFileName').textContent = file.name;
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    parseCSV(e.target.result);
+  };
+  reader.readAsText(file);
+}
+
+function parseCSV(text) {
+  const lines = text.trim().split(/\r?\n/);
+  if (lines.length < 2) return;
+  const parsed = [];
+  
+  // Find header indices
+  const headerParts = lines[0].toLowerCase().split(',').map(s => s.replace(/["']/g, '').trim());
+  let refIdx = headerParts.findIndex(h => h.includes('designator') || h === 'ref');
+  let valIdx = headerParts.findIndex(h => h.includes('comment') || h.includes('val'));
+  let pkgIdx = headerParts.findIndex(h => h.includes('footprint') || h.includes('pkg') || h.includes('package'));
+  let xIdx = headerParts.findIndex(h => h === 'mid x' || h === 'x' || h.includes('center-x'));
+  let yIdx = headerParts.findIndex(h => h === 'mid y' || h === 'y' || h.includes('center-y'));
+  let rotIdx = headerParts.findIndex(h => h.includes('rot') || h.includes('angle'));
+  let layerIdx = headerParts.findIndex(h => h.includes('layer') || h.includes('side'));
+
+  if (refIdx === -1) refIdx = 0;
+  if (valIdx === -1) valIdx = 1;
+  if (pkgIdx === -1) pkgIdx = 2;
+  if (xIdx === -1) xIdx = 3;
+  if (yIdx === -1) yIdx = 4;
+  if (rotIdx === -1) rotIdx = 5;
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split(',').map(s => s.replace(/["']/g, '').trim());
+    if (parts.length > Math.max(xIdx, yIdx)) {
+      parsed.push({
+        ref: parts[refIdx] || `C${i}`,
+        val: parts[valIdx] || '',
+        pkg: parts[pkgIdx] || 'SMD',
+        x: parseFloat(parts[xIdx]) || 0,
+        y: parseFloat(parts[yIdx]) || 0,
+        rot: parseFloat(parts[rotIdx]) || 0,
+        side: (layerIdx !== -1 && parts[layerIdx]) ? (parts[layerIdx].toLowerCase().includes('bot') ? 'bottom' : 'top') : 'top',
+        skip: false,
+        feeder: (i % 80) + 1,
+        nozzle: (i % 12) + 1
+      });
+    }
+  }
+
+  if (parsed.length > 0) {
+    components = parsed;
+    drawPCB();
+    renderPlacementTable();
+    updateAlignmentSelector();
+    logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.`);
+  }
+}
+
+function updateAlignmentSelector() {
+  const sel = document.getElementById('alignCompSelect');
+  if (!sel) return;
+  let html = '';
+  components.forEach((c, idx) => {
+    html += `<option value="${idx}">${c.ref} (${c.val} - ${c.pkg}) [${c.rot}°]</option>`;
+  });
+  sel.innerHTML = html;
+  onAlignmentSelectChange();
+}
+
+function logAction(msg) {
+  const box = document.getElementById('jobLogBox');
+  if (box) {
+    const t = new Date().toLocaleTimeString();
+    box.textContent = `[${t}] ${msg}\n` + box.textContent;
+  }
+}
+
+// --- Automated Job Runner ---
+let autoRunning = false;
+let autoIndex = 0;
+
+function startAutoJob() {
+  if (components.length === 0) {
+    alert("لطفا ابتدا فایل Pick & Place را بارگذاری نمایید.");
+    return;
+  }
+  autoRunning = true;
+  document.getElementById('runnerStateBadge').textContent = 'در حال اجرا...';
+  document.getElementById('runnerStateBadge').style.color = 'var(--ok)';
+  logAction("فرآیند چیدمان خودکار آغاز شد.");
+  runNextStep();
+}
+
+function pauseAutoJob() {
+  autoRunning = false;
+  document.getElementById('runnerStateBadge').textContent = 'مکث شده';
+  document.getElementById('runnerStateBadge').style.color = 'var(--warn)';
+  logAction("عملیات به حالت مکث رفت.");
+}
+
+function stopAutoJob() {
+  autoRunning = false;
+  autoIndex = 0;
+  document.getElementById('runnerStateBadge').textContent = 'متوقف شد';
+  document.getElementById('runnerStateBadge').style.color = 'var(--bad)';
+  document.getElementById('progressBarFill').style.width = '0%';
+  document.getElementById('progressText').textContent = `0 / ${components.length} قطعه`;
+  logAction("عملیات لغو گردید.");
+}
+
+async function stepAutoJob() {
+  await executePlacementStep();
+}
+
+async function runNextStep() {
+  if (!autoRunning) return;
+  if (autoIndex >= components.length) {
+    logAction("✅ تمامی قطعات با موفقیت چیده شدند!");
+    stopAutoJob();
+    return;
+  }
+  await executePlacementStep();
+  if (autoRunning) {
+    setTimeout(runNextStep, 500);
+  }
+}
+
+async function executePlacementStep() {
+  const c = components[autoIndex];
+  if (!c) return;
+
+  if (c.skip) {
+    logAction(`قطعه ${c.ref} با پرچم عدم نصب نادیده گرفته شد.`);
+    autoIndex++;
+    updateProgress();
+    return;
+  }
+
+  logAction(`در حال چیدمان قطعه ${c.ref} (${c.val}) توسط نازل ${c.nozzle}...`);
+  // 1. Move gantry to component coordinates
+  await jogToComponent(c.x, c.y);
+  
+  // 2. Align nozzle rotation to component angle
+  await rotateNozDeg(c.nozzle, c.rot || 0);
+
+  // 3. Lower Z, engage vacuum, retract, place, and puff release
+  const isDry = document.getElementById('dryRunCheckbox').checked;
+  await jogNozZ(c.nozzle, 500);
+  if (!isDry) {
+    await toggleNozValve(c.nozzle, 'vacuum');
+  }
+  await jogNozZ(c.nozzle, -500);
+  if (!isDry) {
+    await purgeNozzle(c.nozzle);
+  }
+
+  autoIndex++;
+  updateProgress();
+}
+
+function updateProgress() {
+  const pct = Math.round((autoIndex / components.length) * 100);
+  document.getElementById('progressBarFill').style.width = `${pct}%`;
+  document.getElementById('progressText').textContent = `${autoIndex} / ${components.length} قطعه نصب شد (${pct}%)`;
+}
+
+// --- Boot ---
+async function boot() {
+  initFeeders();
+  drawPCB();
+  renderPlacementTable();
+  drawRadar();
+  drawProtractor();
+
+  try {
+    const s = await (await fetch('/api/status')).json();
+    updateUI(s);
+  } catch (e) {}
+
+  // Periodic status poll
+  setInterval(async () => {
+    if (!document.hidden) {
+      try {
+        const s = await (await fetch('/api/status')).json();
+        updateUI(s);
+      } catch (e) {}
+    }
+  }, 1000);
+}
+
+window.addEventListener('resize', () => { drawRadar(); drawPCB(); drawProtractor(); });
+boot();
+</script>
+</body>
+</html>

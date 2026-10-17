@@ -1650,7 +1650,10 @@ async function saveCurrentCalibration() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   if (calibData.nozzles && calibData.nozzles[noz]) {
     calibData.nozzles[noz].last_cal = new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR');
-    calibData.nozzles[noz].calibrated = true;
+    // Only a measured offset counts as calibrated (the wizard sets it). Saving here used to
+    // mark the nominal 20 mm pitch as calibrated, which made nozzles land in the wrong place.
+    const src = calibData.nozzles[noz].offset_source || '';
+    calibData.nozzles[noz].calibrated = src.startsWith('imprint') || src.startsWith('bottom camera');
   }
   await fetch('/api/calibration/save', {
     method: 'POST',

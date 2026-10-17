@@ -103,3 +103,92 @@ thing a review screen must not blur.
 Nothing in this pass changes what any button sends. The standing residuals are unchanged:
 single-channel safety wiring, no external device monitoring, no guard interlock, and an
 E-stop that needs a person — the only stop that reaches all three controllers.
+
+---
+
+## Second pass, same day: the design upgrade
+
+Asked for after the review above: *"دیزاین UI رو ارتقا بده و سعی کن هماهنگی در همه نقاط
+وجود داشته باشه"* — upgrade the design and make it consistent everywhere — plus contrast
+for the top camera.
+
+### What inconsistency actually was, measured
+
+The page had a good token set (`--accent`, `--ok`, `--bad`, `--surface-2`, …) and a global
+`button` rule. On top of them sat **288 inline `style` attributes**, and the buttons carried
+**raw hex that bypassed the tokens**: `#238636`, `#1f6feb`, `#8957e5`, `#30363d`,
+`#2ea043`, `#a371f7`, `#b62324`, `#d29922`. So "the green button" was a different green
+depending on which tab you were on, and a token change would have reached none of them.
+
+**Fixed by naming the patterns once** and rewriting the call sites onto them:
+
+| was inline | now |
+|---|---|
+| `background:#238636;color:#fff` | `.btn-go` (built on `--ok`) |
+| `background:#1f6feb…` / `var(--accent)` | `.btn-primary` |
+| `background:#8957e5` / `#a371f7` | `.btn-alt` (built on `--purple`) |
+| `background:#30363d` | `.btn-quiet` |
+| `background:#b62324` / `var(--bad)` | `.btn-danger` |
+| `background:#d29922` | `.btn-warn` |
+| `flex:1` / `padding:3px;font-size:11px` / `min-height:38px` | `.btn-grow` / `.btn-xs` / `.btn-tall` |
+
+104 button tags were rewritten and **every one of the 87 class-less buttons now carries
+`.btn`**, so "a button" is one thing in this page rather than a `<button>` plus whatever
+inline style happened to be nearby. Inline styles: 288 → 243, and the ones left are
+genuinely per-instance geometry.
+
+Kept deliberately, because the colour carries meaning rather than a variant: the board-side
+filters (`#f0883e` top / `#3fb950` bottom) and the active-chip accent, which JavaScript also
+sets.
+
+### Two things that were missing outright
+
+- ⚠⚠ **No `:focus-visible` anywhere.** An operator tabbing through this page — gloves on,
+  no mouse — could not see where they were, and Enter would fire whichever button had focus.
+  On a page whose buttons move a gantry that is not a cosmetic gap. Every interactive
+  element now shows a 2 px ring.
+- **Range inputs were entirely unstyled**, so the camera sliders rendered as native
+  controls and looked like a different application from everything around them. Now styled
+  for WebKit and Gecko both.
+
+Also added: a `--sp-*` spacing scale, `.toolbar` / `.row` / `.stack` / `.field` for the
+layout patterns that were hand-written on every card, a `.thumb-grid` / `.thumb` component
+for the traceability gallery, consistent scrollbars, a narrow-screen rule (the tab bar was
+the first thing to break), and `prefers-reduced-motion` — an operator who turned motion off
+meant it.
+
+### ⚠ Marking the buttons after which the machine travels on its own
+
+`.btn[data-motion]` prefixes a warning sign **from the markup**, so a colour-blind operator
+and a stylesheet that failed to load both still see it. Nine buttons carry it: park, home on
+switches, move to absolute, move to the bottom camera, the per-nozzle centring step, Z home,
+the four-point runout test, and the job start.
+
+⚠ **Jog buttons deliberately do not.** The mark means *the machine picks its own destination
+and goes*. A jog is the increment the operator asked for, with their hand on it; marking all
+twelve arrows would make the mark mean nothing, which is how a warning stops being read.
+
+### The top camera's contrast and brightness
+
+`camera_service.py` has always applied exposure, gain, contrast and brightness to whichever
+camera is named — `cam_settings[key]` plus `cv2.convertScaleAbs` in the grab loop, before
+the top/bottom branch. **The controls were simply never drawn for the top camera**, and the
+bottom camera's were hand-written in the calibration tab with ids like `vCon` that could
+only ever belong to one camera.
+
+Now `renderCameraControls()` builds the block from one template per camera, so the two are
+identical by construction: a change to the control set reaches both cameras or neither. Both
+camera cards get it, and the calibration tab mounts the bottom camera's. Where one camera's
+readout appears in two tabs, `camShowValue()` updates every copy — a stale number beside a
+live stream is worse than no number.
+
+The block states, beside the sliders, that exposure and gain are applied by the camera while
+contrast and brightness are applied by the service — so the latter two also change what the
+mark detector sees and what gets written into the image archive. That is why they belong
+next to the stream and not in a preferences page.
+
+### ⚠ Safety
+
+This pass changed no command, no endpoint and no datagram. The standing residuals are
+unchanged: single-channel safety wiring, no external device monitoring, no guard interlock,
+and an E-stop that needs a person — the only stop that reaches all three controllers.

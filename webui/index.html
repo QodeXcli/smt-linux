@@ -406,6 +406,154 @@
       border-color: var(--accent);
       color: #fff;
     }
+
+    /* =================================================================================
+       Component layer (2026-10-17)
+       ---------------------------------------------------------------------------------
+       The page had a good token set and a global `button` rule, and then 288 inline
+       styles on top of it - including raw hex (#238636, #1f6feb, #8957e5, #30363d) that
+       bypassed the tokens, so "green button" meant a different green depending on which
+       tab you were on. These are the repeated patterns, named once.
+
+       Two things were missing outright and matter on a machine:
+         * NO :focus-visible anywhere. An operator tabbing through with gloves on could
+           not see where they were, and Enter would fire a motion button they could not
+           identify. Every interactive element now shows a ring.
+         * range inputs were entirely unstyled, so the camera sliders looked like a
+           different application from the rest of the page.
+       ================================================================================= */
+
+    :root {
+      --sp-1: 4px;
+      --sp-2: 6px;
+      --sp-3: 8px;
+      --sp-4: 12px;
+      --sp-5: 16px;
+      --radius-sm: 6px;
+      --radius-md: 8px;
+      --focus: #58a6ff;
+    }
+
+    /* --- Focus. One ring, everywhere, and it never relies on colour alone. --- */
+    button:focus-visible,
+    a:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    textarea:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid var(--focus);
+      outline-offset: 2px;
+      border-radius: var(--radius-sm);
+    }
+    .fi:focus { border-color: var(--accent); outline: none; }
+    .fi:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+
+    /* --- Buttons: semantic variants over the global `button` rule. --- */
+    .btn { /* the base look is the global button rule; this is the opt-in name for it */ }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn-go      { background: var(--ok);     border-color: var(--ok);     color: #07230d; }
+    .btn-alt     { background: var(--purple); border-color: var(--purple); color: #fff; }
+    .btn-warn    { background: var(--warn);   border-color: var(--warn);   color: #241a00; }
+    .btn-danger  { background: var(--bad);    border-color: var(--bad);    color: #fff; }
+    .btn-quiet   { background: transparent;  color: var(--dim); }
+    .btn-primary:hover:not(:disabled),
+    .btn-go:hover:not(:disabled),
+    .btn-alt:hover:not(:disabled),
+    .btn-warn:hover:not(:disabled),
+    .btn-danger:hover:not(:disabled) { filter: brightness(1.12); border-color: currentColor; }
+    .btn-sm   { padding: 4px 9px; font-size: 11.5px; }
+    .btn-xs   { padding: 2px 7px; font-size: 11px; }
+    .btn-tall { min-height: 38px; }
+    .btn-grow { flex: 1; }
+
+    /* ⚠ A button that commands motion is marked in the markup, not by its colour, so a
+       colour-blind operator and a stylesheet that failed to load both still see it. */
+    .btn[data-motion]::before { content: "⚠ "; }
+
+    /* --- Layout helpers for the patterns that were inline on every card. --- */
+    .toolbar { display: flex; flex-wrap: wrap; gap: var(--sp-2); align-items: center; }
+    .toolbar-end { margin-inline-start: auto; }
+    .stack { display: flex; flex-direction: column; gap: var(--sp-3); }
+    .row   { display: flex; flex-wrap: wrap; gap: var(--sp-3); align-items: center; }
+    .field { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .field > .fl { margin-bottom: 0; }
+
+    /* --- Range inputs: the camera sliders. --- */
+    input[type="range"] {
+      -webkit-appearance: none;
+      appearance: none;
+      width: 100%;
+      height: 18px;
+      background: transparent;
+      cursor: pointer;
+    }
+    input[type="range"]::-webkit-slider-runnable-track {
+      height: 4px; border-radius: 999px; background: var(--border);
+    }
+    input[type="range"]::-moz-range-track {
+      height: 4px; border-radius: 999px; background: var(--border);
+    }
+    input[type="range"]::-webkit-slider-thumb {
+      -webkit-appearance: none; appearance: none;
+      width: 14px; height: 14px; margin-top: -5px;
+      border-radius: 50%; background: var(--accent);
+      border: 2px solid var(--surface);
+    }
+    input[type="range"]::-moz-range-thumb {
+      width: 14px; height: 14px; border: 2px solid var(--surface);
+      border-radius: 50%; background: var(--accent);
+    }
+    input[type="range"]:disabled::-webkit-slider-thumb { background: var(--dim); }
+
+    /* --- Camera controls: one shape for both cameras, rendered from one template. --- */
+    .cam-ctl { display: flex; flex-direction: column; gap: var(--sp-3); margin-top: var(--sp-3); }
+    .cam-ctl-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: var(--sp-3) var(--sp-4);
+    }
+    .cam-ctl .fl b { color: var(--accent); font-family: var(--mono); }
+
+    /* --- The traceability thumbnail grid. --- */
+    .thumb-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+      gap: var(--sp-4);
+    }
+    .thumb {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      overflow: hidden;
+      transition: border-color 0.12s ease;
+    }
+    .thumb:hover { border-color: var(--accent); }
+    .thumb img { width: 100%; aspect-ratio: 5 / 4; object-fit: contain; background: #000; display: block; }
+    .thumb-body { padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    .thumb-gone {
+      aspect-ratio: 5 / 4; display: flex; align-items: center; justify-content: center;
+      text-align: center; font-size: 11px; color: var(--dim); padding: var(--sp-3); background: #000;
+    }
+
+    /* --- Scrollbars, so panes do not each look like a different toolkit. --- */
+    * { scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
+    ::-webkit-scrollbar { width: 10px; height: 10px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3a465a; }
+
+    /* --- Narrow screens: the tab bar was the first thing to break. --- */
+    @media (max-width: 760px) {
+      .tabs-bar { overflow-x: auto; flex-wrap: nowrap; }
+      .tab-btn { white-space: nowrap; }
+      .header-in { padding: var(--sp-3) var(--sp-4); }
+      .cam-ctl-grid { grid-template-columns: 1fr; }
+    }
+
+    /* --- Respect the setting. An operator who turned motion off meant it. --- */
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
+    }
   </style>
 </head>
 <body>
@@ -464,15 +612,15 @@
           📂 بارگذاری فایل Pick & Place (CSV)
         </label>
         <input type="file" id="csvFileInput" accept=".csv" style="display:none" onchange="handleFileUpload(event)">
-        <button onclick="toggleManualForm()" style="padding:8px 14px;font-weight:700">➕ افزودن دستی قطعه</button>
-        <button onclick="saveJob()" style="padding:8px 14px">💾 ذخیره‌ی کار</button>
-        <button onclick="loadJob()" style="padding:8px 14px">📥 بارگذاری کار ذخیره‌شده</button>
+        <button class="btn" onclick="toggleManualForm()" style="padding:8px 14px;font-weight:700">➕ افزودن دستی قطعه</button>
+        <button class="btn" onclick="saveJob()" style="padding:8px 14px">💾 ذخیره‌ی کار</button>
+        <button class="btn" onclick="loadJob()" style="padding:8px 14px">📥 بارگذاری کار ذخیره‌شده</button>
         <span id="csvFileName" style="color:var(--dim);font-size:12.5px">هیچ فایلی انتخاب نشده است</span>
       </div>
       <div style="display:flex;gap:8px">
-        <button onclick="toggleSideFilter('all')" id="btnSideAll" style="background:var(--accent);color:#fff">همه لایه‌ها</button>
-        <button onclick="toggleSideFilter('top')" id="btnSideTop" style="border-color:#f0883e;color:#f0883e">لایه رو (Top)</button>
-        <button onclick="toggleSideFilter('bottom')" id="btnSideBot" style="border-color:#3fb950;color:#3fb950">لایه پشت (Bottom)</button>
+        <button class="btn btn-primary" onclick="toggleSideFilter('all')" id="btnSideAll">همه لایه‌ها</button>
+        <button class="btn" onclick="toggleSideFilter('top')" id="btnSideTop" style="border-color:#f0883e;color:#f0883e">لایه رو (Top)</button>
+        <button class="btn" onclick="toggleSideFilter('bottom')" id="btnSideBot" style="border-color:#3fb950;color:#3fb950">لایه پشت (Bottom)</button>
       </div>
     </div>
 
@@ -489,8 +637,8 @@
         <div><label class="fl">لایه</label><select id="mSide" class="fi"><option value="top">رو</option><option value="bottom">پشت</option></select></div>
         <div><label class="fl">فیدر</label><select id="mFeeder" class="fi"></select></div>
         <div><label class="fl">نازل</label><select id="mNozzle" class="fi"></select></div>
-        <button onclick="addManualComponent(false)" style="background:var(--accent);color:#fff;min-height:34px">افزودن</button>
-        <button onclick="addManualComponent(true)" style="min-height:34px" title="X و Y از موقعیت فعلی دوربین بالا نسبت به مبدأ برد گرفته می‌شود">افزودن با موقعیت فعلی دوربین</button>
+        <button class="btn btn-primary" onclick="addManualComponent(false)" style="min-height:34px">افزودن</button>
+        <button class="btn btn-tall" onclick="addManualComponent(true)" title="X و Y از موقعیت فعلی دوربین بالا نسبت به مبدأ برد گرفته می‌شود">افزودن با موقعیت فعلی دوربین</button>
       </div>
     </div>
 
@@ -498,8 +646,8 @@
     <div class="card" style="flex-direction:row;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px">
       <b style="font-size:13px">مبدأ برد روی دستگاه:</b>
       <span class="mono" id="originText">ثبت نشده</span>
-      <button onclick="teachBoardOrigin()" style="padding:6px 12px">📍 ثبت مبدأ = موقعیت فعلی دوربین بالا</button>
-      <button onclick="gotoBoardOrigin()" style="padding:6px 12px">رفتن به مبدأ</button>
+      <button class="btn" onclick="teachBoardOrigin()" style="padding:6px 12px">📍 ثبت مبدأ = موقعیت فعلی دوربین بالا</button>
+      <button class="btn" onclick="gotoBoardOrigin()" style="padding:6px 12px">رفتن به مبدأ</button>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipX" onchange="onFlipChange()"> X برد برعکس X دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipY" onchange="onFlipChange()" checked> Y برد برعکس Y دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px;margin-right:auto"><input type="checkbox" id="groupAssign" checked> تغییر فیدر/نازل روی همه‌ی قطعات هم‌مقدار و هم‌پکیج اعمال شود</label>
@@ -534,19 +682,19 @@
             </div>
             <div style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:8px">
               <div class="note" id="verifyInfo">یک قطعه را از جدول یا نقشه انتخاب کنید.</div>
-              <button onclick="gotoSelected()" style="background:var(--accent);color:#fff">۱) بردن دوربین بالا روی قطعه</button>
+              <button class="btn btn-primary" onclick="gotoSelected()">۱) بردن دوربین بالا روی قطعه</button>
               <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
                 <span class="note">اصلاح با جوگ:</span>
                 <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option></select>
-                <button onclick="jog('x',-1,vStepVal())">X-</button>
-                <button onclick="jog('x',1,vStepVal())">X+</button>
-                <button onclick="jog('y',-1,vStepVal())">Y-</button>
-                <button onclick="jog('y',1,vStepVal())">Y+</button>
+                <button class="btn" onclick="jog('x',-1,vStepVal())">X-</button>
+                <button class="btn" onclick="jog('x',1,vStepVal())">X+</button>
+                <button class="btn" onclick="jog('y',-1,vStepVal())">Y-</button>
+                <button class="btn" onclick="jog('y',1,vStepVal())">Y+</button>
               </div>
-              <button onclick="confirmSelectedPosition()" style="background:#238636;color:#fff">۲) ✓ موقعیت درست است (ذخیره‌ی موقعیت فعلی)</button>
+              <button class="btn btn-go" onclick="confirmSelectedPosition()">۲) ✓ موقعیت درست است (ذخیره‌ی موقعیت فعلی)</button>
               <div style="display:flex;gap:6px">
-                <button onclick="selectRelative(-1)" style="flex:1">◄ قطعه‌ی قبلی</button>
-                <button onclick="selectRelative(1)" style="flex:1">قطعه‌ی بعدی ►</button>
+                <button class="btn btn-grow" onclick="selectRelative(-1)">◄ قطعه‌ی قبلی</button>
+                <button class="btn btn-grow" onclick="selectRelative(1)">قطعه‌ی بعدی ►</button>
               </div>
             </div>
           </div>
@@ -601,34 +749,22 @@
         <div style="display:flex;flex-direction:column;gap:4px">
           <b class="note">دوربین پایین</b>
           <div style="position:relative;width:300px;aspect-ratio:5/4;background:#000;border-radius:6px;overflow:hidden"><img data-stream="bottom" style="width:100%;height:100%;object-fit:contain"></div>
-          <div style="display:flex;gap:4px;flex-wrap:wrap">
-            <button onclick="camPreset('nozzle')" style="background:#8957e5;color:#fff">حالت نازل (تیره، کنتراست بالا)</button>
-            <button onclick="camPreset('normal')">حالت عادی</button>
-            <button onclick="toggleCameraLight('lower')">💡 چراغ پایین</button>
-          </div>
-          <label class="note">نور (Exposure µs): <span id="vExp">خودکار</span>
-            <input type="range" min="50" max="20000" step="50" value="2000" style="width:100%" oninput="camSet('exposure', this.value)"></label>
-          <label class="note">بهره (Gain dB): <span id="vGain">خودکار</span>
-            <input type="range" min="0" max="20" step="0.5" value="0" style="width:100%" oninput="camSet('gain', this.value)"></label>
-          <label class="note">کنتراست: <span id="vCon">1.0</span>
-            <input type="range" min="0.5" max="5" step="0.1" value="1" style="width:100%" oninput="camSet('contrast', this.value)"></label>
-          <label class="note">روشنایی: <span id="vBri">0</span>
-            <input type="range" min="-150" max="150" step="5" value="0" style="width:100%" oninput="camSet('brightness', this.value)"></label>
+          <div class="cam-ctl" id="camCtl-bottom" data-cam="bottom"></div>
         </div>
-        <div style="flex:1;min-width:280px;display:flex;flex-direction:column;gap:8px">
+        <div class="stack" style="flex:1;min-width:280px">
           <div><b>۱) جای نازل ۱ با رد فشار</b>
             <div class="note">یک تکه خمیر/چسب نرم روی میز بگذارید. گانتری را طوری جوگ کنید که <b>نازل ۱</b> بالای آن باشد.</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-              <button onclick="wizPressPoint()">الف) ثبت: نازل ۱ بالای خمیر است</button>
+              <button class="btn" onclick="wizPressPoint()">الف) ثبت: نازل ۱ بالای خمیر است</button>
               <span class="note">ب) با دکمه‌های Z در زبانه‌ی هد، نازل ۱ را پایین ببرید تا رد بماند، بعد بالا ببرید.</span>
-              <button onclick="wizImprint()">ج) دوربین بالا را روی رد ببر و پیدا کن</button>
+              <button class="btn" onclick="wizImprint()">ج) دوربین بالا را روی رد ببر و پیدا کن</button>
             </div>
           </div>
           <div><b>۲) دوربین پایین</b>
             <div class="note">نازل ۱ را با جوگ تقریباً روی دوربین پایین ببرید (نوک نازل در تصویر دیده شود).</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-              <button onclick="wizBottomCal()">الف) کالیبره‌ی دوربین پایین</button>
-              <button onclick="wizNozzleOverBottom(1)">ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین</button>
+              <button class="btn" onclick="wizBottomCal()">الف) کالیبره‌ی دوربین پایین</button>
+              <button data-motion class="btn" onclick="wizNozzleOverBottom(1)">ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین</button>
             </div>
           </div>
           <div><b>۳) بقیه‌ی نازل‌ها</b>
@@ -647,10 +783,10 @@
             <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> دوربین پایین USB3</span>
           </h2>
           <div style="display:flex;gap:8px">
-            <button onclick="toggleCameraLight('lower')" id="btnCalibLight" style="background:#238636;color:#fff">
+            <button class="btn btn-go" onclick="toggleCameraLight('lower')" id="btnCalibLight">
               💡 رینگ‌لایت قرمز: خاموش
             </button>
-            <button onclick="takeSnapshot('bottom')">📸 عکس</button>
+            <button class="btn" onclick="takeSnapshot('bottom')">📸 عکس</button>
           </div>
         </div>
 
@@ -714,7 +850,7 @@
             <option value="11">نازل ۱۱ (M) — SOIC/QFP Multi-Cup</option>
             <option value="12">نازل ۱۲ (N) — SOIC/QFP Multi-Cup</option>
           </select>
-          <button onclick="moveToBottomCam()" style="background:var(--accent);color:#fff;padding:8px 14px;white-space:nowrap">
+          <button data-motion class="btn btn-primary" onclick="moveToBottomCam()" style="padding:8px 14px;white-space:nowrap">
             🎯 حرکت نازل به مرکز دوربین و فوکوس
           </button>
         </div>
@@ -734,13 +870,13 @@
 
           <div class="pad" style="max-width:220px;margin:4px auto">
             <div class="sp"></div>
-            <button onclick="microJog('y', -1)" style="min-height:38px;font-size:12px">▲ Y-</button>
+            <button class="btn btn-tall" onclick="microJog('y', -1)">▲ Y-</button>
             <div class="sp"></div>
-            <button onclick="microJog('x', -1)" style="min-height:38px;font-size:12px">◄ X-</button>
-            <button onclick="autoCenterAi()" style="background:var(--accent-soft);border-color:var(--accent);color:#fff;font-size:11px" title="تراز خودکار با بینایی ماشین">AI Center</button>
-            <button onclick="microJog('x', 1)" style="min-height:38px;font-size:12px">X+ ►</button>
+            <button class="btn btn-tall" onclick="microJog('x', -1)">◄ X-</button>
+            <button class="btn" onclick="autoCenterAi()" style="background:var(--accent-soft);border-color:var(--accent);color:#fff;font-size:11px" title="تراز خودکار با بینایی ماشین">AI Center</button>
+            <button class="btn btn-tall" onclick="microJog('x', 1)">X+ ►</button>
             <div class="sp"></div>
-            <button onclick="microJog('y', 1)" style="min-height:38px;font-size:12px">▼ Y+</button>
+            <button class="btn btn-tall" onclick="microJog('y', 1)">▼ Y+</button>
             <div class="sp"></div>
           </div>
         </div>
@@ -752,16 +888,16 @@
             <span class="mono" id="wobbleResult" style="color:var(--warn)">لنگی شفت: ۶.۵ µm</span>
           </div>
           <div style="display:flex;gap:8px">
-            <button onclick="run4PointRunoutTest()" id="btnRunoutTest" style="flex:1;background:#8957e5;border-color:#a371f7;color:#fff;padding:8px">
+            <button data-motion class="btn btn-alt" onclick="run4PointRunoutTest()" id="btnRunoutTest" style="flex:1;padding:8px">
               🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی
             </button>
-            <button onclick="saveCurrentCalibration()" style="background:var(--ok);border-color:#2ea043;color:#07230d;font-weight:800;padding:8px 16px">
+            <button class="btn btn-go" onclick="saveCurrentCalibration()" style="padding:8px 16px">
               💾 تایید و ذخیره کالیبراسیون
             </button>
           </div>
           <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--hair);padding-top:8px">
             <span style="font-size:12px;color:var(--dim)">تعریف این نقطه به عنوان صفر مرجع دوربین پایین:</span>
-            <button onclick="setBottomCamCenter()" style="font-size:11.5px;padding:4px 10px">⌂ ثبت مرکز دوربین</button>
+            <button class="btn btn-sm" onclick="setBottomCamCenter()">⌂ ثبت مرکز دوربین</button>
           </div>
           <div style="border-top:1px solid var(--hair);padding-top:8px">
             <div style="font-size:12px;color:var(--dim);line-height:1.8">
@@ -775,7 +911,7 @@
               که جهت مثبت Y در این نرم‌افزار هنوز قطعی نیست: اگر نازلی در Y دو برابرِ عدد جدول
               خطا داد، یعنی علامت برعکس است و با دوربین پایین اصلاحش می‌کنیم.
             </div>
-            <button onclick="seedOffsetsFromFactory()" style="margin-top:8px;font-size:11.5px;padding:4px 10px">
+            <button class="btn" onclick="seedOffsetsFromFactory()" style="margin-top:8px;font-size:11.5px;padding:4px 10px">
               ↺ بارگذاری دوبارهٔ مقادیر کارخانه (نازل‌های کالیبره‌شده دست‌نخورده می‌مانند)
             </button>
           </div>
@@ -826,10 +962,10 @@
             <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> GigE MV-CB060-10GM-S-W</span>
           </h2>
           <div style="display:flex;gap:8px">
-            <button onclick="toggleCameraLight('upper')" id="btnUpperLight" style="background:#238636;color:#fff">
+            <button class="btn btn-go" onclick="toggleCameraLight('upper')" id="btnUpperLight">
               💡 چراغ قرمز بالا: خاموش
             </button>
-            <button onclick="takeSnapshot('top')">📸 ثبت عکس</button>
+            <button class="btn" onclick="takeSnapshot('top')">📸 ثبت عکس</button>
           </div>
         </div>
         <div class="camera-box">
@@ -842,6 +978,7 @@
         <div class="note">
           دوربین بالا روی هد گانتری نصب است و برای تشخیص فیدوشیال مارک‌ها (Fiducial) و موقعیت‌یابی پدهای PCB استفاده می‌شود.
         </div>
+        <div class="cam-ctl" id="camCtl-top" data-cam="top"></div>
       </div>
 
       <!-- Bottom Fly Camera -->
@@ -852,10 +989,10 @@
             <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> USB3 MV-CU013-A0UM</span>
           </h2>
           <div style="display:flex;gap:8px">
-            <button onclick="toggleCameraLight('lower')" id="btnLowerLight" style="background:#238636;color:#fff">
+            <button class="btn btn-go" onclick="toggleCameraLight('lower')" id="btnLowerLight">
               💡 چراغ قرمز پایین: خاموش
             </button>
-            <button onclick="takeSnapshot('bottom')">📸 ثبت عکس</button>
+            <button class="btn" onclick="takeSnapshot('bottom')">📸 ثبت عکس</button>
           </div>
         </div>
         <div class="camera-box">
@@ -868,6 +1005,7 @@
         <div class="note">
           دوربین پایین ثابت در بدنه شاسی نصب شده و حین پرواز (Fly) موقعیت، چرخش و انحراف قطعه روی نازل را قبل از چیدمان تصحیح می‌کند.
         </div>
+        <div class="cam-ctl" id="camCtl-bottom-2" data-cam="bottom"></div>
       </div>
     </div>
   </div>
@@ -892,22 +1030,22 @@
 
         <div class="pad">
           <div class="sp"></div>
-          <button onclick="jog('y', -1)">▲ Y- (عقب)</button>
+          <button class="btn" onclick="jog('y', -1)">▲ Y- (عقب)</button>
           <div class="sp"></div>
           
-          <button onclick="jog('x', -1)">◄ X- (چپ)</button>
-          <button onclick="setDatumCorner()" style="background:#8957e5;color:#fff;font-size:11px" title="گانتری در گوشه‌ی عقب-راست = X680 Y0">📍 مرجع گوشه</button>
-          <button onclick="jog('x', 1)">X+ (راست) ►</button>
+          <button class="btn" onclick="jog('x', -1)">◄ X- (چپ)</button>
+          <button class="btn btn-alt" onclick="setDatumCorner()" style="font-size:11px" title="گانتری در گوشه‌ی عقب-راست = X680 Y0">📍 مرجع گوشه</button>
+          <button class="btn" onclick="jog('x', 1)">X+ (راست) ►</button>
           
           <div class="sp"></div>
-          <button onclick="jog('y', 1)">▼ Y+ (جلو)</button>
+          <button class="btn" onclick="jog('y', 1)">▼ Y+ (جلو)</button>
           <div class="sp"></div>
         </div>
 
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-          <button onclick="setDatumCorner()" style="background:#8957e5;color:#fff;font-weight:700;flex:1">📍 گانتری در گوشه‌ی عقب-راست است (مرجع)</button>
-          <button onclick="goPark()" style="background:#238636;color:#fff;font-weight:700;flex:1">⟲ ریست: رفتن به موقعیت پارک</button>
-          <button onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
+          <button class="btn btn-alt" onclick="setDatumCorner()" style="flex:1">📍 گانتری در گوشه‌ی عقب-راست است (مرجع)</button>
+          <button data-motion class="btn btn-go" onclick="goPark()" style="flex:1">⟲ ریست: رفتن به موقعیت پارک</button>
+          <button class="btn" onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
         </div>
         <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
           <b style="font-size:13px">🎯 مرجع دقیق با دوربین بالا</b>
@@ -916,13 +1054,13 @@
               <img data-stream="top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا">
             </div>
             <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
-              <button onclick="visionHome()" style="background:#238636;color:#fff;font-weight:700">🎯 دقیق کردن مرجع با دوربین</button>
+              <button class="btn btn-go" onclick="visionHome()">🎯 دقیق کردن مرجع با دوربین</button>
               <span class="note" id="vhomeInfo">بعد از «مرجع گوشه» و ARM بزنید.</span>
               <details><summary class="note" style="cursor:pointer">تنظیم اولیه (یک بار)</summary>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
                   <span class="note">۱) دوربین را با جوگ روی یک علامت گرد ثابت روی بدنه ببرید.</span>
-                  <button onclick="calibrateTopCam()">۲) کالیبره‌ی دوربین (۱ mm در X و Y حرکت می‌کند)</button>
-                  <button onclick="teachRefMark()">۳) ثبت علامت مرجع</button>
+                  <button class="btn" onclick="calibrateTopCam()">۲) کالیبره‌ی دوربین (۱ mm در X و Y حرکت می‌کند)</button>
+                  <button class="btn" onclick="teachRefMark()">۳) ثبت علامت مرجع</button>
                 </div>
               </details>
             </div>
@@ -935,14 +1073,14 @@
             سنسورهای Home محور X و Y روی برد قدیمی گانتری سیم‌کشی شده‌اند، نه روی ZMC، برای همین ZMC هیچ سیگنال Home ندارد.
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
-            <button onclick="recoverDatumFromMark()" style="background:#1f6feb;color:#fff;font-weight:700">📷 بازیابی مرجع از علامت (بدون هیچ حرکتی)</button>
+            <button class="btn btn-primary" onclick="recoverDatumFromMark()">📷 بازیابی مرجع از علامت (بدون هیچ حرکتی)</button>
             <span class="note">اگر دستگاه روی علامت مرجع پارک شده باشد و با دست جابه‌جا نشده باشد، دوربین بالا همان‌جا که ایستاده مرجع را برمی‌گرداند. اگر علامت در تصویر نباشد، رد می‌شود.</span>
-            <button onclick="homeOnSwitches()" style="background:#8957e5;color:#fff;font-weight:700">🏠 Home واقعی روی سنسورها</button>
+            <button data-motion class="btn btn-alt" onclick="homeOnSwitches()">🏠 Home واقعی روی سنسورها</button>
             <span class="note" id="homeBlockers">—</span>
             <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
             <b style="font-size:12px">🔌 پیدا کردن شمارهٔ ورودی سنسور</b>
             <span class="note">سنسور را سیم کنید، این دکمه را بزنید، یک تکه فلز داخل شکاف سنسور ببرید و دوباره بزنید: هر ورودی که عوض شد، همان است. هیچ موتوری روشن نمی‌شود و هیچ حرکتی انجام نمی‌شود.</span>
-            <button onclick="scanInputs()">خواندن ورودی‌های کنترلر (فقط خواندن)</button>
+            <button class="btn" onclick="scanInputs()">خواندن ورودی‌های کنترلر (فقط خواندن)</button>
             <div id="inputGrid" class="note" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px"></div>
           </div>
         </div>
@@ -971,7 +1109,7 @@
             <label style="font-size:12px;color:var(--dim)">مختصات مطلق Y (mm):</label>
             <input type="number" id="absY" value="100" style="width:100%;padding:7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
           </div>
-          <button onclick="moveToAbsolute()" style="background:var(--accent);color:#fff;min-height:36px">حرکت به موقعیت ➔</button>
+          <button data-motion class="btn btn-primary" onclick="moveToAbsolute()" style="min-height:36px">حرکت به موقعیت ➔</button>
         </div>
       </div>
     </div>
@@ -982,21 +1120,21 @@
     <!-- Master Head Actions -->
     <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-        <button onclick="allValves('vacuum_on')" style="background:#238636;border-color:#2ea043;color:#fff">روشن کردن همه ساکشن‌ها (۱..۱۲)</button>
-        <button onclick="allValves('vacuum_off')" style="background:#30363d">خاموش کردن همه ساکشن‌ها</button>
-        <button onclick="allValves('blow_off')" style="background:#30363d">قطع کردن تمام پاف‌های هوا</button>
-        <button onclick="toggleMasterPump()" id="btnMasterPump" style="background:#8957e5;border-color:#a371f7;color:#fff">پمپ خلاء مرکزی: خاموش</button>
+        <button class="btn btn-go" onclick="allValves('vacuum_on')">روشن کردن همه ساکشن‌ها (۱..۱۲)</button>
+        <button class="btn btn-quiet" onclick="allValves('vacuum_off')">خاموش کردن همه ساکشن‌ها</button>
+        <button class="btn btn-quiet" onclick="allValves('blow_off')">قطع کردن تمام پاف‌های هوا</button>
+        <button class="btn btn-alt" onclick="toggleMasterPump()" id="btnMasterPump">پمپ خلاء مرکزی: خاموش</button>
       </div>
       <div style="display:flex;gap:8px">
-        <button onclick="zeroAllRotations()" style="background:var(--surface-2);font-weight:700">↺ صفر کردن تمام زوایا (0°)</button>
+        <button class="btn" onclick="zeroAllRotations()">↺ صفر کردن تمام زوایا (0°)</button>
         <span class="note">گام Z:</span>
         <button class="chip-zstep chip-step" data-mm="0.1" onclick="setZStep(0.1)">0.1</button>
         <button class="chip-zstep chip-step" data-mm="0.5" onclick="setZStep(0.5)">0.5</button>
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
-        <button onclick="allZUpMaster()" style="background:#1f6feb;color:#fff;font-weight:700">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
-        <button onclick="zHomeBoard()" style="background:#b62324;color:#fff;font-weight:700">⌂ Home Z با سنسور (102w)</button>
-        <button onclick="zZeroHere()" style="background:#238636;color:#fff;font-weight:700">✓ نازل‌ها بالا هستند (صفر Z)</button>
+        <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
+        <button data-motion class="btn btn-danger" onclick="zHomeBoard()">⌂ Home Z با سنسور (102w)</button>
+        <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
 
@@ -1068,7 +1206,7 @@
             </div>
           </div>
 
-          <button onclick="applyAlignmentToNozzle()" style="background:var(--accent);color:#fff;padding:10px;font-size:13px;font-weight:700">
+          <button class="btn btn-primary" onclick="applyAlignmentToNozzle()" style="padding:10px;font-size:13px">
             🎯 تست عملی: چرخاندن نازل انتخابی به زاویه این قطعه
           </button>
         </div>
@@ -1121,24 +1259,24 @@
         </div>
         <div style="display:flex;flex-direction:column;gap:14px">
           <div style="display:flex;gap:10px;align-items:center;background:#0c1117;padding:10px;border-radius:8px;border:1px solid var(--border)">
-            <button onclick="initGantryBoard()" id="btnGantryInit" style="background:#8957e5;color:#fff;font-weight:700;min-height:40px">🔌 راه‌اندازی برد گانتری (ارسال پارامترها)</button>
+            <button class="btn btn-alt" onclick="initGantryBoard()" id="btnGantryInit" style="min-height:40px">🔌 راه‌اندازی برد گانتری (ارسال پارامترها)</button>
             <span class="note">بعد از هر بار روشن شدن دستگاه یک بار بزنید. بدون آن، موتورهای ریل، کانوایر و فیدر ممکن است حرکت نکنند.</span>
           </div>
           <div style="display:flex;gap:10px">
-            <button onclick="conveyorCmd('in')" style="flex:1;background:#238636;color:#fff;min-height:44px">⏩ ورود بورد به دستگاه (102D)</button>
-            <button onclick="conveyorCmd('out')" style="flex:1;background:#1f6feb;color:#fff;min-height:44px">⏪ خروج بورد (101D)</button>
+            <button class="btn btn-go" onclick="conveyorCmd('in')" style="flex:1;min-height:44px">⏩ ورود بورد به دستگاه (102D)</button>
+            <button class="btn btn-primary" onclick="conveyorCmd('out')" style="flex:1;min-height:44px">⏪ خروج بورد (101D)</button>
           </div>
           
           <div style="display:flex;gap:10px">
-            <button onclick="toggleCylinderClamp()" id="btnClampStatus" style="flex:1;min-height:44px">جک کلمپ نگهدارنده PCB (10182k/q)</button>
+            <button class="btn" onclick="toggleCylinderClamp()" id="btnClampStatus" style="flex:1;min-height:44px">جک کلمپ نگهدارنده PCB (10182k/q)</button>
           </div>
 
           <div style="border-top:1px solid var(--border);padding-top:12px;display:flex;flex-direction:column;gap:8px">
             <b>تنظیم عرض ریل (استپر موتور ۴۰۰ پالس در میلی‌متر):</b>
             <div style="display:flex;gap:10px;align-items:center">
               <input type="number" id="railMmInput" value="5" step="0.5" style="width:80px;padding:6px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
-              <button onclick="adjustRailWidth(+1)">بازتر (+ میلی‌متر)</button>
-              <button onclick="adjustRailWidth(-1)">تنگ‌تر (- میلی‌متر)</button>
+              <button class="btn" onclick="adjustRailWidth(+1)">بازتر (+ میلی‌متر)</button>
+              <button class="btn" onclick="adjustRailWidth(-1)">تنگ‌تر (- میلی‌متر)</button>
             </div>
           </div>
         </div>
@@ -1155,10 +1293,10 @@
       </div>
 
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;background:#0c1117;padding:12px;border-radius:8px;border:1px solid var(--border)">
-        <button onclick="startAutoJob()" style="background:#238636;color:#fff;padding:10px 24px;font-size:14px;font-weight:700">▶ شروع تست مسیر (دوربین روی هر قطعه)</button>
-        <button onclick="pauseAutoJob()" style="background:#d29922;color:#000;padding:10px 18px">⏸ مکث</button>
-        <button onclick="stepAutoJob()" style="background:#1f6feb;color:#fff;padding:10px 18px">⏭ قطعه‌ی بعدی</button>
-        <button onclick="stopAutoJob()" style="background:var(--bad);color:#fff;padding:10px 18px">⏹ لغو</button>
+        <button data-motion class="btn btn-go" onclick="startAutoJob()" style="padding:10px 24px;font-size:14px">▶ شروع تست مسیر (دوربین روی هر قطعه)</button>
+        <button class="btn btn-warn" onclick="pauseAutoJob()" style="padding:10px 18px">⏸ مکث</button>
+        <button class="btn btn-primary" onclick="stepAutoJob()" style="padding:10px 18px">⏭ قطعه‌ی بعدی</button>
+        <button class="btn btn-danger" onclick="stopAutoJob()" style="padding:10px 18px">⏹ لغو</button>
         <label style="display:flex;gap:6px;align-items:center;font-size:13px">توقف روی هر قطعه (ثانیه):
           <input type="number" id="dwellSec" value="1.5" min="0.2" step="0.1" class="fi" style="width:60px">
         </label>
@@ -1187,7 +1325,7 @@
     <div class="card">
       <div class="card-hd">
         <h2>سوابق و تصویر هر قطعه</h2>
-        <div style="display:flex;gap:6px;align-items:center">
+        <div class="toolbar">
           <button class="btn" onclick="evidenceCapture('bottom')">📸 عکس از دوربین پایین</button>
           <button class="btn" onclick="evidenceCapture('top')">📸 عکس از دوربین بالا</button>
           <button class="btn" onclick="loadEvidence()">↻ بازخوانی</button>
@@ -1204,8 +1342,8 @@
       <div class="note">⚠ این آرشیو نشان می‌دهد دوربین <b>چه دید</b>. دربارهٔ اینکه قطعه آخرش کجا نشست چیزی نمی‌گوید:
         این دستگاه بازرسی بعد از نصب ندارد.</div>
 
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:10px 0">
-        <div><label class="fl">نوع</label>
+      <div class="toolbar" style="align-items:end;margin:10px 0">
+        <div class="field"><label class="fl">نوع</label>
           <select id="evKind" class="fi" onchange="loadEvidence()">
             <option value="">همه</option>
             <option value="pick_verify">تأیید برداشت (قطعه روی نازل)</option>
@@ -1216,19 +1354,19 @@
             <option value="nozzle_check">بازبینی نازل</option>
             <option value="manual">دستی</option>
           </select></div>
-        <div><label class="fl">نتیجه</label>
+        <div class="field"><label class="fl">نتیجه</label>
           <select id="evOutcome" class="fi" onchange="loadEvidence()">
             <option value="">همه</option><option value="ok">موفق</option>
             <option value="reject">ردشده</option><option value="abort">متوقف‌شده</option>
           </select></div>
-        <div><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
-        <div><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
-        <div><label class="fl">تعداد</label><input id="evLimit" class="fi" type="number" value="60" style="width:80px" onchange="loadEvidence()"></div>
-        <div style="margin-right:auto"><span class="note" id="evStats">—</span></div>
+        <div class="field"><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
+        <div class="field"><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
+        <div class="field"><label class="fl">تعداد</label><input id="evLimit" class="fi" type="number" value="60" style="width:80px" onchange="loadEvidence()"></div>
+        <div class="toolbar-end"><span class="note" id="evStats">—</span></div>
         <button class="btn" onclick="evidencePrune()" title="عکس‌های قدیمیِ قطعاتِ موفق را تا رسیدن به سقف فضا پاک می‌کند. عکس هیچ قطعهٔ ردشده‌ای پاک نمی‌شود و هیچ رکوردی حذف نمی‌شود.">🧹 آزادسازی فضا</button>
       </div>
 
-      <div id="evGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px"></div>
+      <div id="evGrid" class="thumb-grid"></div>
       <div class="note" id="evEmpty" style="display:none">هنوز عکسی ثبت نشده. دکمه‌های بالا یک عکس دستی ثبت می‌کنند؛
         وقتی چرخهٔ خودکار برداشت‌ونصب راه بیفتد، هر برداشت خودش یک رکورد می‌سازد.</div>
     </div>
@@ -1337,19 +1475,18 @@ async function loadEvidence() {
       : '';
     const who = [r.refdes && 'قطعه ' + evEsc(r.refdes), r.nozzle && 'نازل ' + evEsc(r.nozzle),
                  r.feeder && 'فیدر ' + evEsc(r.feeder)].filter(Boolean).join(' · ');
-    return `<div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;overflow:hidden">
+    return `<div class="thumb">
       <a href="${CAM}/api/evidence/image/${r.image}" target="_blank" rel="noopener">
-        <img src="${CAM}/api/evidence/image/${r.image}" loading="lazy"
-             style="width:100%;aspect-ratio:5/4;object-fit:contain;background:#000;display:block"
-             onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'عکس در پاک‌سازی فضا حذف شده (رکوردش هست)',style:'aspect-ratio:5/4;display:flex;align-items:center;justify-content:center;text-align:center;font-size:11px;color:#94a3b8;padding:8px;background:#000'}))">
+        <img src="${CAM}/api/evidence/image/${r.image}" loading="lazy" alt="${EV_KIND_FA[r.kind] || evEsc(r.kind)}"
+             onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'عکس در پاک‌سازی فضا حذف شده (رکوردش هست)',className:'thumb-gone'}))">
       </a>
-      <div style="padding:6px 8px;display:flex;flex-direction:column;gap:2px">
-        <div style="display:flex;gap:5px;align-items:center;justify-content:space-between">
+      <div class="thumb-body">
+        <div class="row" style="gap:5px;justify-content:space-between">
           <b style="font-size:12px">${EV_KIND_FA[r.kind] || evEsc(r.kind)}</b>${badge}
         </div>
         ${who ? `<div style="font-size:11.5px;color:#cbd5e1">${who}</div>` : ''}
         ${off}
-        <div style="font-size:10px;color:var(--dim);font-family:var(--mono)" title="اثر انگشت محتوای عکس (SHA-256)">${evEsc(r.iso)} · ${evEsc(String(r.image).slice(0, 12))}…</div>
+        <div class="note" style="font-size:10px;font-family:var(--mono)" title="اثر انگشت محتوای عکس (SHA-256)">${evEsc(r.iso)} · ${evEsc(String(r.image).slice(0, 12))}…</div>
       </div>
     </div>`;
   }).join('');
@@ -1481,24 +1618,86 @@ async function setDatumZero() {
 }
 
 // --- Bottom camera image settings ---
-let camSetTimer = null;
-function camSet(name, v) {
-  const lbl = { exposure: 'vExp', gain: 'vGain', contrast: 'vCon', brightness: 'vBri' }[name];
-  document.getElementById(lbl).textContent = v;
-  clearTimeout(camSetTimer);
-  camSetTimer = setTimeout(() => fetch(`http://localhost:8082/api/camera/settings?cam=bottom&${name}=${v}`).catch(() => {}), 150);
+// --- Camera image controls, one component for both cameras --------------------------
+//
+// These used to exist for the bottom camera only, hand-written in the calibration tab,
+// with ids like "vCon" that could only ever belong to one camera. The top camera had no
+// contrast or brightness at all even though camera_service.py has always applied both to
+// whichever camera is named (`cam_settings[key]` plus cv2.convertScaleAbs in the grab
+// loop) - the controls were simply never drawn.
+//
+// So the block is rendered from one template per camera instead. Identical by
+// construction: a change to the control set reaches both cameras or neither, and the two
+// cards cannot drift apart.
+//
+// Exposure and gain go to the camera through the MVS SDK; contrast and brightness are
+// applied to the image by the service, so they also affect what the mark detector and the
+// archived evidence frame see. That is why they belong beside the stream and not in a
+// hidden preferences page.
+const CAM_CONTROLS = [
+  { key: 'exposure',   fa: 'نور (Exposure µs)', min: 50,   max: 20000, step: 50,  def: 2000, auto: true },
+  { key: 'gain',       fa: 'بهره (Gain dB)',    min: 0,    max: 20,    step: 0.5, def: 0,    auto: true },
+  { key: 'contrast',   fa: 'کنتراست',           min: 0.5,  max: 5,     step: 0.1, def: 1 },
+  { key: 'brightness', fa: 'روشنایی',           min: -150, max: 150,   step: 5,   def: 0 },
+];
+
+const CAM_FA = { top: 'بالا', bottom: 'پایین' };
+
+function renderCameraControls() {
+  document.querySelectorAll('.cam-ctl').forEach(host => {
+    const cam = host.dataset.cam;
+    if (!cam || host.dataset.rendered === '1') return;
+    const sliders = CAM_CONTROLS.map(c => `
+      <label class="field">
+        <span class="fl">${c.fa}: <b data-camval="${cam}:${c.key}">${c.auto ? 'خودکار' : c.def}</b></span>
+        <input type="range" min="${c.min}" max="${c.max}" step="${c.step}" value="${c.def}"
+               oninput="camSet('${cam}', '${c.key}', this.value)">
+      </label>`).join('');
+    host.innerHTML = `
+      <div class="toolbar">
+        <button class="btn btn-alt" onclick="camPreset('${cam}', 'nozzle')">حالت تیره و کنتراست بالا</button>
+        <button class="btn" onclick="camPreset('${cam}', 'normal')">حالت عادی</button>
+        <button class="btn" onclick="toggleCameraLight('${cam === 'top' ? 'upper' : 'lower'}')">💡 چراغ ${CAM_FA[cam]}</button>
+      </div>
+      <div class="cam-ctl-grid">${sliders}</div>
+      <div class="note">نور و بهره را خودِ دوربین اعمال می‌کند؛ کنتراست و روشنایی را سرویس روی تصویر اعمال می‌کند،
+        پس روی تشخیص مارک و روی عکسی که در آرشیو ذخیره می‌شود هم اثر دارند.</div>`;
+    host.dataset.rendered = '1';
+  });
 }
-async function camPreset(kind) {
-  // "nozzle": the vendor's calibration look - short exposure (200 us, its camera file),
-  // no gain, contrast up, so the background goes dark and the lit tip stands out.
-  const q = kind === 'nozzle' ? 'exposure=200&gain=0&contrast=2.5&brightness=-30' : 'exposure=auto&gain=auto&contrast=1&brightness=0';
+
+// One value readout can appear in more than one card (the bottom camera is shown in two
+// tabs), so every copy is updated - a stale number next to a live stream is worse than no
+// number.
+function camShowValue(cam, key, value) {
+  document.querySelectorAll(`[data-camval="${cam}:${key}"]`).forEach(el => {
+    el.textContent = value;
+  });
+}
+
+const camSetTimers = {};
+function camSet(cam, name, v) {
+  camShowValue(cam, name, v);
+  clearTimeout(camSetTimers[`${cam}:${name}`]);
+  camSetTimers[`${cam}:${name}`] = setTimeout(
+    () => fetch(`${CAM}/api/camera/settings?cam=${cam}&${name}=${v}`).catch(() => {}), 150);
+}
+
+async function camPreset(cam, kind) {
+  // "nozzle": the vendor's calibration look - short exposure (200 us, from its own camera
+  // file), no gain, contrast up, so the background goes dark and the lit tip stands out.
+  // Useful on the top camera too, for a fiducial on a dark board.
+  const q = kind === 'nozzle'
+    ? 'exposure=200&gain=0&contrast=2.5&brightness=-30'
+    : 'exposure=auto&gain=auto&contrast=1&brightness=0';
   try {
-    const r = await (await fetch(`http://localhost:8082/api/camera/settings?cam=bottom&${q}`)).json();
-    document.getElementById('vExp').textContent = r.exposure ?? 'خودکار';
-    document.getElementById('vGain').textContent = r.gain ?? 'خودکار';
-    document.getElementById('vCon').textContent = r.contrast;
-    document.getElementById('vBri').textContent = r.brightness;
-    if (kind === 'nozzle' && !(machineState.lights || {}).lower) await toggleCameraLight('lower');
+    const r = await (await fetch(`${CAM}/api/camera/settings?cam=${cam}&${q}`)).json();
+    camShowValue(cam, 'exposure', r.exposure ?? 'خودکار');
+    camShowValue(cam, 'gain', r.gain ?? 'خودکار');
+    camShowValue(cam, 'contrast', r.contrast);
+    camShowValue(cam, 'brightness', r.brightness);
+    const light = cam === 'top' ? 'upper' : 'lower';
+    if (kind === 'nozzle' && !(machineState.lights || {})[light]) await toggleCameraLight(light);
   } catch (e) { showToast('سرویس دوربین جواب نداد.'); }
 }
 
@@ -1619,7 +1818,7 @@ function renderWizButtons() {
   const c = calibData || {}; let h = '';
   for (let i = 2; i <= NOZZLE_COUNT; i++) {
     const ok = c.nozzles && c.nozzles[i] && c.nozzles[i].calibrated;
-    h += `<button onclick="wizNozzleOverBottom(${i})" style="${ok ? 'border-color:var(--ok);color:var(--ok)' : ''}">${ok ? '✅' : ''} نازل ${i}</button>`;
+    h += `<button data-motion class="btn" onclick="wizNozzleOverBottom(${i})" style="${ok ? 'border-color:var(--ok);color:var(--ok)' : ''}">${ok ? '✅' : ''} نازل ${i}</button>`;
   }
   box.innerHTML = h;
   const st = document.getElementById('wizState');
@@ -1904,7 +2103,7 @@ function renderCalibTable(data) {
         </td>
         <td style="font-size:11px;color:var(--dim)">${n.last_cal || '-'}</td>
         <td>
-          <button onclick="selectNozzleForCalib(${i})" style="padding:2px 8px;font-size:11px">کالیبره</button>
+          <button class="btn btn-xs" onclick="selectNozzleForCalib(${i})">کالیبره</button>
         </td>
       </tr>`;
   }
@@ -2295,8 +2494,8 @@ function renderNozzleCards(s) {
 
         <!-- Z-Lift Controls -->
         <div style="display:flex;gap:4px">
-          <button onclick="jogNozZ(${i}, 1)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
-          <button onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
+          <button class="btn btn-go" onclick="jogNozZ(${i}, 1)" style="flex:1;padding:4px;font-size:11px">▼ Z پایین</button>
+          <button class="btn btn-primary" onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px">▲ Z بالا</button>
         </div>
         <div style="height:6px;background:#090d13;border-radius:3px;overflow:hidden" title="۰ = بالا (Home)، پر = حداکثر پایین">
           <div style="height:100%;width:${homed ? zPct : 0}%;background:${zPct > 90 ? 'var(--bad)' : 'var(--accent)'}"></div>
@@ -2304,18 +2503,18 @@ function renderNozzleCards(s) {
 
         <!-- R-Rotation Angle Controls -->
         <div style="display:flex;gap:4px;align-items:center">
-          <button onclick="rotateNozDeg(${i}, 0)" style="flex:1;padding:3px;font-size:11px">0°</button>
-          <button onclick="rotateNozDeg(${i}, 90)" style="flex:1;padding:3px;font-size:11px">90°</button>
-          <button onclick="rotateNozDeg(${i}, 180)" style="flex:1;padding:3px;font-size:11px">180°</button>
-          <button onclick="rotateNozDeg(${i}, 270)" style="flex:1;padding:3px;font-size:11px">270°</button>
+          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 0)">0°</button>
+          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 90)">90°</button>
+          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 180)">180°</button>
+          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 270)">270°</button>
         </div>
 
         <!-- Vacuum & Blow Solenoids -->
         <div style="display:flex;gap:4px">
-          <button onclick="toggleNozValve(${i},'vacuum')" style="flex:1;padding:6px;font-size:11.5px;background:${isVac ? 'var(--bad)' : 'var(--surface)'}">
+          <button class="btn" onclick="toggleNozValve(${i},'vacuum')" style="flex:1;padding:6px;font-size:11.5px;background:${isVac ? 'var(--bad)' : 'var(--surface)'}">
             ${isVac ? 'قطع وکیوم' : 'برداشتن (Pick)'}
           </button>
-          <button onclick="purgeNozzle(${i})" style="padding:6px 10px;font-size:11.5px;background:#8957e5;color:#fff" title="تخلیه لحظه‌ای با پاف هوا">
+          <button class="btn btn-sm btn-alt" onclick="purgeNozzle(${i})" title="تخلیه لحظه‌ای با پاف هوا">
             پاف هوا
           </button>
         </div>
@@ -2532,8 +2731,8 @@ function renderPlacementTable() {
           <input type="checkbox" ${c.skip ? 'checked' : ''} onchange="toggleComponentSkip(${idx}, this.checked)">
         </td>
         <td style="white-space:nowrap">
-          <button onclick="selectComponent(${idx})" style="padding:3px 8px;font-size:11px">انتخاب</button>
-          <button onclick="deleteComponent(${idx})" style="padding:3px 8px;font-size:11px;color:var(--bad)">حذف</button>
+          <button class="btn btn-xs" onclick="selectComponent(${idx})">انتخاب</button>
+          <button class="btn btn-xs btn-quiet" onclick="deleteComponent(${idx})">حذف</button>
         </td>
       </tr>`;
   });
@@ -3031,6 +3230,7 @@ async function boot() {
   }, 400);
 
   loadCalibrationData();
+  renderCameraControls();
   // Attach the first tab's streams; the rest stay disconnected until their tab opens.
   syncCameraStreams();
 }

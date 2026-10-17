@@ -3429,3 +3429,26 @@ in §17.8 saying "pass metal" applies to those two, not to this one.
 for a **travel limit**, where a few milliseconds of bounce costs nothing — homing stays on the
 two optical sensors. ⚠ Its rest state (N/O vs N/C) is still to be confirmed with the magnet,
 and that decides whether the input reads inverted.
+
+✓✓ **Confirmed from the seller's spec sheet** (owner-supplied photo, 2026-10-17), which
+settles the rest state without a meter:
+
+| | |
+|---|---|
+| switch type | `常开式` — **normally open**; the note states the contact is open when no magnet is near |
+| switching | < 200 V DC/AC, < 0.5 A; load < 1 A, < 10 W; contact resistance 100 mΩ |
+| sensing distance | **1–40 mm**, depending on the magnet |
+| life | 1 000 000 operations |
+| leads | 2 × `UL1007` AWG24, 300 mm, no polarity |
+| body | 23 × 14 × 14 mm, supplied as a **pair**: sensor block + magnet block |
+
+✓ So the input reads straight, with no inversion: closed = the head is at that end.
+
+⚠ **The 1–40 mm sensing distance is why this is a limit and not a home.** It asserts over a
+wide span, which is exactly what a travel limit wants and exactly what a datum does not. The
+two optical slot sensors keep the homing job.
+
+⚠ A pair means a **magnet block** is fitted opposite it on the machine. Both halves need to be
+present and closing on each other as the head arrives — worth confirming while the wire is
+traced. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
+actuated every cycle.

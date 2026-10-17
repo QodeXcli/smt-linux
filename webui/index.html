@@ -600,6 +600,19 @@
         <div style="display:flex;flex-direction:column;gap:4px">
           <b class="note">دوربین پایین</b>
           <div style="position:relative;width:300px;aspect-ratio:5/4;background:#000;border-radius:6px;overflow:hidden"><img src="http://localhost:8082/stream/bottom" style="width:100%;height:100%;object-fit:contain"></div>
+          <div style="display:flex;gap:4px;flex-wrap:wrap">
+            <button onclick="camPreset('nozzle')" style="background:#8957e5;color:#fff">حالت نازل (تیره، کنتراست بالا)</button>
+            <button onclick="camPreset('normal')">حالت عادی</button>
+            <button onclick="toggleCameraLight('lower')">💡 چراغ پایین</button>
+          </div>
+          <label class="note">نور (Exposure µs): <span id="vExp">خودکار</span>
+            <input type="range" min="50" max="20000" step="50" value="2000" style="width:100%" oninput="camSet('exposure', this.value)"></label>
+          <label class="note">بهره (Gain dB): <span id="vGain">خودکار</span>
+            <input type="range" min="0" max="20" step="0.5" value="0" style="width:100%" oninput="camSet('gain', this.value)"></label>
+          <label class="note">کنتراست: <span id="vCon">1.0</span>
+            <input type="range" min="0.5" max="5" step="0.1" value="1" style="width:100%" oninput="camSet('contrast', this.value)"></label>
+          <label class="note">روشنایی: <span id="vBri">0</span>
+            <input type="range" min="-150" max="150" step="5" value="0" style="width:100%" oninput="camSet('brightness', this.value)"></label>
         </div>
         <div style="flex:1;min-width:280px;display:flex;flex-direction:column;gap:8px">
           <div><b>۱) جای نازل ۱ با رد فشار</b>
@@ -1243,6 +1256,28 @@ async function moveToAbsolute() {
 async function setDatumZero() {
   if (!confirm("این Home واقعی نیست: شمارنده‌ها در همین نقطه صفر می‌شوند و همه‌ی محدوده‌های ایمنی از اینجا حساب می‌شوند.\nگانتری دقیقاً در گوشه‌ی چپ-عقب است؟")) return;
   await api(`/api/set-datum`);
+}
+
+// --- Bottom camera image settings ---
+let camSetTimer = null;
+function camSet(name, v) {
+  const lbl = { exposure: 'vExp', gain: 'vGain', contrast: 'vCon', brightness: 'vBri' }[name];
+  document.getElementById(lbl).textContent = v;
+  clearTimeout(camSetTimer);
+  camSetTimer = setTimeout(() => fetch(`http://localhost:8082/api/camera/settings?cam=bottom&${name}=${v}`).catch(() => {}), 150);
+}
+async function camPreset(kind) {
+  // "nozzle": the vendor's calibration look - short exposure (200 us, its camera file),
+  // no gain, contrast up, so the background goes dark and the lit tip stands out.
+  const q = kind === 'nozzle' ? 'exposure=200&gain=0&contrast=2.5&brightness=-30' : 'exposure=auto&gain=auto&contrast=1&brightness=0';
+  try {
+    const r = await (await fetch(`http://localhost:8082/api/camera/settings?cam=bottom&${q}`)).json();
+    document.getElementById('vExp').textContent = r.exposure ?? 'خودکار';
+    document.getElementById('vGain').textContent = r.gain ?? 'خودکار';
+    document.getElementById('vCon').textContent = r.contrast;
+    document.getElementById('vBri').textContent = r.brightness;
+    if (kind === 'nozzle' && !(machineState.lights || {}).lower) await toggleCameraLight('lower');
+  } catch (e) { showToast('سرویس دوربین جواب نداد.'); }
 }
 
 // --- Nozzle calibration wizard ------------------------------------------------------

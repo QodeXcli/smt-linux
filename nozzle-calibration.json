@@ -9,7 +9,7 @@
                               "tip_type":  "unknown",
                               "wobble_um":  null,
                               "offset_y_mm":  0,
-                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۱:۳۴",
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۳:۲۰:۴۴",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
                               "offset_x_mm":  0
@@ -23,7 +23,7 @@
                               "tip_type":  "unknown",
                               "wobble_um":  null,
                               "offset_y_mm":  0,
-                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۳:۳۴",
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۳:۱۸:۰۰",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
                               "offset_x_mm":  20
@@ -37,7 +37,7 @@
                               "tip_type":  "unknown",
                               "wobble_um":  null,
                               "offset_y_mm":  0,
-                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۴:۳۶",
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۳:۲۱:۵۳",
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
                               "offset_x_mm":  40
@@ -172,7 +172,7 @@
     "last_updated":  "2026-10-16T20:25:37.2706022-07:00",
     "bottom_camera_center":  {
                                  "set_by_operator":  true,
-                                 "x_mm":  362.9,
-                                 "y_mm":  478.91
+                                 "x_mm":  364.3,
+                                 "y_mm":  469.61
                              }
 }

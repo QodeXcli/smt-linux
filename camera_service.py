@@ -60,6 +60,34 @@ camera_state = {
 
 lock = threading.Lock()
 
+# Per-camera image settings. exposure (us) and gain (dB) go to the camera through the MVS
+# SDK; contrast / brightness are applied to the image here (preview, stream and detection).
+# The vendor software darkened the bottom camera for nozzle calibration (exposure 200 in its
+# camera file) so only the bright nozzle tip stood out.
+cam_settings = {
+    "top": {"exposure": None, "gain": None, "contrast": 1.0, "brightness": 0, "dirty": False, "sdk": {}},
+    "bottom": {"exposure": None, "gain": None, "contrast": 1.0, "brightness": 0, "dirty": False, "sdk": {}},
+}
+
+def apply_sdk_settings(cam, key):
+    st = cam_settings[key]
+    res = {}
+    # None = hand the value back to the camera (continuous auto = 2), once it was ever set here.
+    if st["exposure"] is not None:
+        res["ExposureAuto"] = cam.MV_CC_SetEnumValue("ExposureAuto", 0)
+        res["ExposureTime"] = cam.MV_CC_SetFloatValue("ExposureTime", float(st["exposure"]))
+        st["touched_exp"] = True
+    elif st.get("touched_exp"):
+        res["ExposureAuto"] = cam.MV_CC_SetEnumValue("ExposureAuto", 2)
+    if st["gain"] is not None:
+        res["GainAuto"] = cam.MV_CC_SetEnumValue("GainAuto", 0)
+        res["Gain"] = cam.MV_CC_SetFloatValue("Gain", float(st["gain"]))
+        st["touched_gain"] = True
+    elif st.get("touched_gain"):
+        res["GainAuto"] = cam.MV_CC_SetEnumValue("GainAuto", 2)
+    st["sdk"] = {k: hex(v) for k, v in res.items()}
+    st["dirty"] = False
+
 # Top camera reference-mark detection (used to refine the gantry datum).
 # Works on the 960x640 preview; offsets are in those pixels, positive = right / down.
 # The mark is any fixed round feature on the frame (screw head, hole, round sticker): the
@@ -167,6 +195,7 @@ class CameraWorker(threading.Thread):
 
         camera_state[self.cam_key]["online"] = True
         print(f"[{self.cam_key.upper()} CAMERA] Online & Grabbing frames...")
+        cam_settings[self.cam_key]["dirty"] = True   # re-apply after every (re)connect
 
         data_buf = (c_ubyte * (3072 * 2048 * 2))()
         frame_info = MV_FRAME_OUT_INFO_EX()
@@ -175,6 +204,8 @@ class CameraWorker(threading.Thread):
         last_time = time.time()
 
         while self.running:
+            if cam_settings[self.cam_key]["dirty"]:
+                apply_sdk_settings(cam, self.cam_key)
             ret = cam.MV_CC_GetOneFrameTimeout(data_buf, len(data_buf), frame_info, 1000)
             if ret == 0:
                 w = frame_info.nWidth
@@ -182,6 +213,9 @@ class CameraWorker(threading.Thread):
                 
                 img_data = np.frombuffer(data_buf, dtype=np.uint8, count=w * h)
                 img = img_data.reshape((h, w))
+                stc = cam_settings[self.cam_key]
+                if stc["contrast"] != 1.0 or stc["brightness"] != 0:
+                    img = cv2.convertScaleAbs(img, alpha=float(stc["contrast"]), beta=float(stc["brightness"]))
 
                 if self.cam_key == "top":
                     preview = cv2.resize(img, (960, 640), interpolation=cv2.INTER_LINEAR)
@@ -385,6 +419,26 @@ class StreamHandler(BaseHTTPRequestHandler):
             with lock:
                 off = camera_state["bottom"]["offset"]
             self.wfile.write(json.dumps(off).encode('utf-8'))
+            return
+
+        # Camera image settings: /api/camera/settings?cam=bottom&exposure=200&gain=0&contrast=2.5&brightness=-40
+        # Any parameter left out is unchanged; "auto" for exposure/gain hands control back.
+        if path == "/api/camera/settings":
+            key = "top" if qs.get("cam", ["bottom"])[0] == "top" else "bottom"
+            st = cam_settings[key]
+            for name in ("exposure", "gain"):
+                if name in qs:
+                    v = qs[name][0]
+                    st[name] = None if v == "auto" else float(v)
+                    st["dirty"] = True
+            if "contrast" in qs:
+                st["contrast"] = max(0.2, min(6.0, float(qs["contrast"][0])))
+            if "brightness" in qs:
+                st["brightness"] = max(-200, min(200, int(float(qs["brightness"][0]))))
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({k: v for k, v in st.items()}).encode('utf-8'))
             return
 
         # Bottom camera: the nozzle tip seen from below, nearest the image centre (640x512 px).

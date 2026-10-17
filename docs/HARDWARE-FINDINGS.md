@@ -3012,3 +3012,92 @@ implies 20 mm of travel per motor revolution — still unmeasured; a ruler settl
 `webui-server.ps1` carries the encoder checks behind `gantry.y_encoders_wired` /
 `gantry.x_encoder_wired` (default off): `ATYPE 4`, a per-axis following-error limit (3 mm) and a
 Y1/Y2 racking limit (0.5 mm), each of which stops the ZMC axes and removes drive enable.
+
+---
+
+## ⚠⚠ 17. Why the controller does not know where the gantry is at power-on — 2026-10-17
+
+Owner's report, in one line: *"when the machine is turned on, the controller cannot find the
+gantry position."* The answer is already in this file in three separate places; it has never
+been stated as one chain. `SAFETY-RESIDUALS.md` (2026-10-17) carries the safety half and was
+written first, per `CLAUDE.md`'s standing rule.
+
+### 17.1 The chain, end to end
+
+| step | what holds a position | what happens at power-off |
+|---|---|---|
+| motor | `ECMA-C20604RS`, **17-bit incremental** (§10.3) | ✗ encoder count is relative; nothing is retained |
+| drive | `ASD-A2-0421-L` in PT mode, a pulse counter | ✗ cleared |
+| controller | `ZMC303X` `DPOS`, the pulses it has sent | ✗ `DPOS = 0` at boot, wherever the gantry stands |
+| host | `machine-state.json` remembers the last `DPOS` | ⚠ a record of the past, not a measurement of now |
+
+✓ Nothing in the chain is absolute. **This is not a fault to find; it is a sensor that is not
+there.** Only an absolute (`A`-code) motor with a battery box, or a home switch the controller
+can read, closes it.
+
+### 17.2 ⚠⚠ The switches exist — on the wrong board
+
+This is the part that makes the machine *worse* than it was, and it is §12.3 item 3 stated
+plainly:
+
+- The X / Y home and limit switches **are fitted on this machine** and terminate at the
+  **vendor gantry board** (`192.168.1.116:1000`).
+- The vendor's own `XY轴回零` button sent **`101g` to that board** (`udp-protocol.md` §10.29),
+  and the board ran the homing cycle against those switches.
+- Motion moved to the `ZMC` on 2026-09-26 (§11, §12). The switches did not move with it.
+- ⚠⚠ So the `ZMC` — the only thing commanding the gantry today — **has no home signal of any
+  kind**, and `autorun.bas` contains no `DATUM`, no `DATUM_IN`.
+
+✓ That also closes the long-standing question behind the 2026-09-12 report that "the gantry
+used to stop at the beginning and now does not". §12.2 recorded homing becoming this
+project's problem. This is what that looks like from the operator's chair.
+
+### 17.3 The three ways out, in the order they should be taken
+
+| | needs | gives | repeatability |
+|---|---|---|---|
+| **a. switches on the `ZMC`** | re-land the existing X / Y home switches on `IN0`–`IN23`; one wire run, no new sensor | `DATUM()` per axis, a real homing cycle at every power-on | switch + creep speed, typically ±0.05 mm |
+| **b. + the drive's index** | `OZ±` into the `ZMC`'s `EZ±` (DB15 6/14, §16.2), `ATYPE` 4 or 7 | the switch coarse, the `Z` pulse fine | one encoder count, but only within one revolution (≈20 mm) — needs (a) |
+| **c. the top camera on the fixed mark** | nothing new; the mark and the camera scale are already taught | the datum recovered **with no motion**, whenever the mark is in the camera's field | the camera's own scale; and it is only as good as the manual corner reference it was taught from |
+
+⚠ (c) is the one that works today, and it works only if the machine is **parked over the mark**
+and nobody moves the gantry by hand while it is off. It is a way of carrying the existing
+reference across a power cycle, not a way of measuring an absolute position.
+
+⚠⚠ None of the three compares `Y1` with `Y2`. (a) with **two** switches, one per `Y` side, and
+the `CONNECT` dropped for the last few millimetres, would square the gantry as well as home it —
+that is a second decision, nothing here does it, and **racking stays undetected**.
+
+### 17.4 What the software now carries
+
+`webui-server.ps1`:
+
+- `$homingCfg` — `method`, the `ZMC` input numbers, the `DATUM` modes, search and creep speeds,
+  a travel bound, and the machine coordinates of the switches. ⚠ Every value is a placeholder;
+  `method` starts at `"none"` and nothing is asserted as measured.
+- `Get-HomingBlockers` — the reasons homing cannot run, as sentences the operator UI shows in
+  place of a button that would only refuse.
+- `Invoke-AxisDatum` — `DATUM_IN` / `SPEED` / `CREEP` / `DATUM(mode)` per axis, with the search
+  bounded **both** by elapsed time and by watching `DPOS` against `search_max_mm`, and a
+  `RAPIDSTOP` + safe state if either bound is reached. ⚠ Completion is judged by the axis
+  finishing idle with `AXISSTATUS = 0`; the specific "datum completed" bit is not established
+  on this unit. ⚠⚠ A datum input **stuck ON** is indistinguishable from a gantry already at
+  home, and nothing here detects it — only the opposite failure, a switch that never makes,
+  is caught.
+- `/api/datum/home` and `/api/datum/recover-from-mark`, and the Persian explanation of both in
+  the operator UI.
+
+### Still open after this section
+
+1. ⚠⚠ **Where do the X / Y home switches physically terminate on the vendor board, and what
+   type are they** (NPN / PNP, NO / NC)? The rewire in 17.3(a) cannot be scoped without it.
+2. ⚠ The `DATUM()` mode table and the completed-datum status bit, from the RTSys help, checked
+   against this unit.
+3. ⚠ `500 pulses/mm` against a ruler — unchanged from §16.4, and it scales every homed
+   coordinate.
+
+⚠ **Standing residuals, because this is a motion path:** a homing search is an unbounded move
+on a machine where no controller and no drive enforces a travel limit; the bounds added here
+are software, in the host that could itself be at fault. Single-channel safety wiring, no
+external device monitoring, no guard interlock, and **the E-stop needs a person** — a hand on
+it for the first home.

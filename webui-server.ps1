@@ -272,6 +272,61 @@ $gantryCfg = @{
     bcam_xx = $null; bcam_xy = $null; bcam_yx = $null; bcam_yy = $null
 }
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Homing: how the machine finds out where the gantry is after a power-on.
+#
+# ⚠⚠ WHY THIS EXISTS. The drives take a pulse train (PT mode) and the motors are
+# 17-bit *incremental* encoders (HARDWARE-FINDINGS.md §10.3, §16.3). The only
+# position anyone holds is the ZMC's own pulse count, and that count is zero at
+# every power-on, wherever the gantry happens to be standing. Nothing in the chain
+# remembers an absolute position across a power cycle.
+#
+# ⚠⚠ The machine's X / Y home and limit switches exist, but they are wired to the
+# VENDOR GANTRY BOARD, not to the ZMC (HARDWARE-FINDINGS.md §12.3 item 3). The
+# vendor's own XY-home button (`XY轴回零`) sent `101g` to that board and the board
+# did the homing. Motion moved to the ZMC; the switches did not. So the ZMC has no
+# home signal at all today, and `method = "none"` is the honest default.
+#
+# Three ways out, in the order they should be taken:
+#   "switch" — land the existing X / Y home switches on the ZMC's inputs and set
+#              x_datum_in / y1_datum_in here. Then /api/datum/home is a real homing
+#              cycle: DATUM() per axis, repeatable to the switch plus creep speed.
+#   "mark"   — no new wiring: the top camera recovers the datum from the fixed
+#              reference mark, with no motion at all, whenever the mark is in view
+#              (park over the mark at shutdown). /api/datum/recover-from-mark.
+#   manual   — what the machine does today: push the gantry into the rear-right
+#              corner by hand and press the corner reference.
+#
+# Nothing here is measured. Every value is a placeholder until it is set on the
+# machine, which is why `method` starts at "none" and /api/datum/home refuses and
+# names what is missing rather than guessing a direction.
+$homingCfg = @{
+    method = "none"                  # "none" | "switch"
+    # ZMC input numbers carrying the home switches (IN0..IN23). $null = not wired.
+    x_datum_in = $null
+    y1_datum_in = $null
+    # DATUM mode passed to the controller. The ZBasic DATUM() modes are in the RTSys
+    # help; 3 / 4 are the datum-switch searches (negative / positive direction) and
+    # 5 / 6 add the drive's Z pulse after the switch. ⚠ Not verified on this unit:
+    # whichever is set here is sent as written.
+    x_datum_mode = 3
+    y_datum_mode = 3
+    # Search and creep speeds, in pulses/s on the wire (500 pulses/mm today).
+    search_speed = 20000             # 40 mm/s
+    creep_speed = 1000               # 2 mm/s
+    # Hard bound on the search. If the switch is not seen within this travel the
+    # server stops the axis and goes to the safe state, rather than letting an axis
+    # with no travel limit of its own run into the end stop.
+    search_max_mm = 750.0
+    # Where the switches are in this machine's coordinates, once homed.
+    x_at_home_mm = 0.0
+    y_at_home_mm = 0.0
+    # Camera datum recovery: the largest offset from the reference mark that will be
+    # accepted. A mark inside the top camera's field cannot be further away than this,
+    # so a larger figure means the detection or the calibration is wrong.
+    mark_recover_max_mm = 30.0
+}
+
 # Head configuration (machine-state.json "head"). This machine has 8 nozzles fitted
 # (docs/head-geometry.md: heads 1-8 populated, 9-12 empty), so nothing is sent to 9-12.
 # Z: the wire command is a RELATIVE step count, so the position below is only what this
@@ -305,6 +360,15 @@ if (Test-Path $stateFile) {
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
             foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy', 'bcam_xx', 'bcam_xy', 'bcam_yx', 'bcam_yy') {
                 if ($null -ne $loaded.gantry.$k) { $gantryCfg[$k] = [double]$loaded.gantry.$k }
+            }
+        }
+        if ($loaded.homing) {
+            if ($loaded.homing.method) { $homingCfg.method = [string]$loaded.homing.method }
+            foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
+                if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
+            }
+            foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm') {
+                if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [double]$loaded.homing.$k }
             }
         }
         if ($loaded.head) {
@@ -345,6 +409,8 @@ $machineState = [hashtable]::Synchronized(@{
     gantry_enabled = $false
     y2_locked = $false
     gantry_cfg = $gantryCfg
+    homing_cfg = $homingCfg
+    homing_blockers = @()
     gantry_board_init = $false
     following_error_mm = @{}
     racking_mm = $null
@@ -430,6 +496,71 @@ function Set-Datum([double]$xMm, [double]$yMm) {
     $machineState.datum_set = $true
 }
 
+# Everything that stops /api/datum/home from being a real homing cycle, as a list of
+# sentences. Empty list = it can run. This is what the UI shows instead of a button that
+# would refuse, so it has to name the missing thing, not just say "not configured".
+function Get-HomingBlockers {
+    $why = @()
+    if ($homingCfg.method -ne "switch") {
+        $why += "No homing method is configured. The X/Y home switches are wired to the vendor gantry board, not to the ZMC, so the ZMC has no home signal (HARDWARE-FINDINGS.md 12.3). Land them on the ZMC inputs and set homing.method = 'switch' with the input numbers in machine-state.json."
+        return $why
+    }
+    if ($null -eq $homingCfg.x_datum_in) { $why += "homing.x_datum_in is not set: no ZMC input is named for the X home switch." }
+    if ($null -eq $homingCfg.y1_datum_in) { $why += "homing.y1_datum_in is not set: no ZMC input is named for the Y home switch." }
+    if ($homingCfg.search_max_mm -le 0) { $why += "homing.search_max_mm must be positive: it is the only bound on a search that never finds its switch." }
+    return $why
+}
+
+# Home one axis against its datum switch, bounded in time and in travel.
+# Returns "" on success, or the reason it failed. The caller has already checked that the
+# drives are enabled and the axes are idle.
+#
+# ⚠⚠ SAFETY. This axis has no travel limit the controller enforces and no limit the drive
+# enforces (PA20 / P2-15..17), and the E-stop is single-channel and needs a person. If the
+# datum input is wrong, or inverted, or the search direction is wrong, the only thing that
+# stops this move before the end stop is the timeout below. Run the first home with a hand
+# on the E-stop. Racking between Y1 and Y2 is not detected by anything while this runs.
+function Invoke-AxisDatum([int]$axis, [int]$mode, [int]$datumIn, [double]$maxMm, [double]$pulsesPerMm) {
+    Zmc-Exec "BASE($axis)" | Out-Null
+    Zmc-Exec ("DATUM_IN=" + $datumIn) | Out-Null
+    Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
+    Zmc-Exec ("CREEP=" + $homingCfg.creep_speed) | Out-Null
+    # The position is meaningless from here until the cycle completes (the caller has already
+    # cleared the datum), so zero the counter and measure the search as travel from zero.
+    # DATUM() zeroes DPOS itself when it finds the switch, which is why travel cannot be
+    # measured against whatever the counter happened to read before.
+    Zmc-Exec "DPOS=0" | Out-Null
+    Zmc-Exec "MPOS=0" | Out-Null
+    Zmc-Exec ("DATUM(" + $mode + ")") | Out-Null
+
+    # Two bounds on a search that has nothing else to stop it: travel, and elapsed time.
+    $searchPulses = [Math]::Abs($maxMm) * $pulsesPerMm
+    $timeoutMs = [int](($searchPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 30000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        if ((Zmc-Exec "?IDLE($axis)") -eq "-1") { break }
+        $now = Zmc-Exec "?DPOS($axis)"
+        if ($now -match '^-?[\d.]+$' -and [Math]::Abs([double]$now) -gt $searchPulses) {
+            Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+            return ("Axis $axis travelled more than $maxMm mm without reaching its home switch - stopped.")
+        }
+        Start-Sleep -Milliseconds 50
+    }
+    if ((Zmc-Exec "?IDLE($axis)") -ne "-1") {
+        Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+        return ("Axis $axis did not finish homing within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
+    }
+    $st = Zmc-Exec "?AXISSTATUS($axis)"
+    if ($st -match '^-?[\d.]+$' -and [double]$st -ne 0) {
+        return ("Axis $axis ended the homing search with AXISSTATUS=$st (not 0): an axis error, not a completed home.")
+    }
+    # ⚠ What is NOT checked: that the switch was actually crossed rather than already made
+    # when the search started. A datum input stuck ON looks exactly like a gantry that was
+    # already at home, and nothing here can tell them apart. The travel bound above catches
+    # the opposite failure - a switch that never makes.
+    return ""
+}
+
 # With encoders wired: per-axis following error and Y1/Y2 racking. Returns $false (after
 # entering the safe state) when a limit is exceeded. A wrong encoder sign shows up as a
 # following error that grows with the first move, so it stops the machine rather than hiding.
@@ -477,6 +608,7 @@ function Enter-SafeState([string]$reason) {
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
 # disarms the machine and the operator has to arm again.
 function Sync-Hardware-State {
+    $machineState.homing_blockers = @(Get-HomingBlockers)
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
         if ($machineState.gantry_enabled) {
@@ -554,6 +686,7 @@ function Sync-Hardware-State {
                 last_saved = (Get-Date).ToString("o")
             }
             gantry = $gantryCfg
+            homing = $homingCfg
             head = $headCfg
             status = @{
                 # Never a homing cycle: only "the counters were zeroed in this session".
@@ -943,6 +1076,83 @@ while ($listener.IsListening) {
             Set-Datum 0 0
             $machineState.last = "Datum set at the current position (manual datum, not a homing cycle)"
             Sync-Hardware-State
+            Send-Json $machineState
+            continue
+        }
+
+        # A real homing cycle: each axis driven to its own home switch by the controller.
+        # This is the only datum on this machine that does not depend on a person putting the
+        # gantry somewhere first - and it needs switches the ZMC can read, which it does not
+        # have yet. Get-HomingBlockers says exactly what is missing.
+        #
+        # Y2 stays linked to Y1 throughout, so the Y search moves both sides together. That
+        # homes the gantry; it does NOT square it. Squaring needs a second switch on Y2 and
+        # the link dropped, and nothing here does that - racking stays undetected.
+        if ($urlPath -eq "/api/datum/home") {
+            $why = @(Get-HomingBlockers)
+            if ($why.Count -gt 0) { Send-Refusal ("Homing is not available: " + ($why -join " ")); continue }
+            if (-not (Test-Armed)) { continue }
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; continue }
+            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; continue }
+            if (-not $machineState.y2_locked) { Send-Refusal "Y2 is not linked to Y1: homing Y would move one side of the gantry alone"; continue }
+
+            # The datum is false from the first pulse of the search until the cycle completes.
+            $machineState.datum_set = $false
+            $machineState.last = "Homing: X to its home switch..."
+            $err = Invoke-AxisDatum 0 $homingCfg.x_datum_mode $homingCfg.x_datum_in $homingCfg.search_max_mm $cal.pulses_per_mm_x
+            if ($err) { Enter-SafeState $err; Send-Refusal $err; continue }
+            $machineState.last = "Homing: Y to its home switch..."
+            $err = Invoke-AxisDatum 1 $homingCfg.y_datum_mode $homingCfg.y1_datum_in $homingCfg.search_max_mm $cal.pulses_per_mm_y
+            if ($err) { Enter-SafeState $err; Send-Refusal $err; continue }
+
+            # Both switches found. DPOS is 0 on each axis; say what that point is called.
+            Set-Datum $homingCfg.x_at_home_mm $homingCfg.y_at_home_mm
+            Sync-Hardware-State
+            $machineState.last = ("Homed on the switches: X = " + $homingCfg.x_at_home_mm + " mm, Y = " + $homingCfg.y_at_home_mm + " mm. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
+            Send-Json $machineState
+            continue
+        }
+
+        # Recover the datum from the fixed reference mark, WITHOUT moving and WITHOUT knowing
+        # where the gantry is. This is the one answer to "the controller does not know where
+        # the gantry is after a power-on" that needs no new wiring.
+        #
+        # The top camera is on the gantry and the mark is fixed to the frame, so where the mark
+        # falls in the picture says where the gantry is. The UI sends the mark's offset from the
+        # image centre in pixels; cam_* turns that into millimetres (taught by /api/topcam/cal),
+        # and mark_* is the point that offset is measured from (taught by /api/refmark/set-here).
+        # If the mark is not in the picture this refuses - it never guesses and never searches.
+        #
+        # ⚠ It is only as good as the mark teaching, which was itself taken from the hand-pushed
+        # corner reference. It carries that reference forward across a power cycle; it does not
+        # replace a homing cycle, and it says nothing about Y1 against Y2.
+        if ($urlPath -eq "/api/datum/recover-from-mark") {
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet: set the datum at the corner once, centre the camera on the mark and teach it"; continue }
+            if ($null -eq $gantryCfg.cam_xx) { Send-Refusal "Top camera not calibrated: run the camera calibration once"; continue }
+            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "No mark detection sent"; continue }
+            if ($null -eq $b.dx_px -or $null -eq $b.dy_px) { Send-Refusal "The mark was not found in the top camera"; continue }
+
+            # Inverse of the calibration: the mark sits (dx, dy) px off centre, and a +1 mm move
+            # in X shifts it by (cam_xx, cam_xy) px, in Y by (cam_yx, cam_yy) px. Solve for the
+            # gantry's offset from the taught mark position.
+            $det = $gantryCfg.cam_xx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $gantryCfg.cam_xy
+            if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Top camera calibration is degenerate - calibrate again"; continue }
+            $dx = [double]$b.dx_px; $dy = [double]$b.dy_px
+            $offX = ($dx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $dy) / $det
+            $offY = ($gantryCfg.cam_xx * $dy - $gantryCfg.cam_xy * $dx) / $det
+            if ([Math]::Abs($offX) -gt $homingCfg.mark_recover_max_mm -or [Math]::Abs($offY) -gt $homingCfg.mark_recover_max_mm) {
+                Send-Refusal ("The mark implies an offset of X " + [Math]::Round($offX, 1) + " mm, Y " + [Math]::Round($offY, 1) + " mm, more than the " + $homingCfg.mark_recover_max_mm + " mm a mark inside the camera's field can be. Either the detection found something else or the camera calibration is wrong.")
+                continue
+            }
+            $newX = $gantryCfg.mark_x_mm + $offX
+            $newY = $gantryCfg.mark_y_mm + $offY
+            Set-Datum $newX $newY
+            Sync-Hardware-State
+            $machineState.last = ("Datum recovered from the reference mark with no motion: the gantry is at X " + [Math]::Round($newX, 3) + " mm, Y " + [Math]::Round($newY, 3) + " mm (" + [Math]::Round($offX, 3) + ", " + [Math]::Round($offY, 3) + " mm from the mark).")
             Send-Json $machineState
             continue
         }

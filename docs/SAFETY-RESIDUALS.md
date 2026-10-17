@@ -1264,3 +1264,58 @@ no longer on the machine.
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. The Delta `-L` has `STO`
 hardware, but nothing wires it, so it adds no safety function here.
+
+## 2026-10-17 — a homing cycle and a camera datum recovery, both for a position the machine does not hold
+
+Owner's report: **"when the machine is turned on, the controller cannot find the gantry
+position."** That is not a fault — it is the as-built machine, and the reason is recorded
+across `HARDWARE-FINDINGS.md` §10.3, §12.3 and §16.3 without ever having been written down
+in one place. This entry precedes the code and `HARDWARE-FINDINGS.md` §17, per the standing
+rule in `CLAUDE.md`.
+
+### Why the position is unknown at power-on
+
+1. The drives take a pulse train (PT mode) and the motors are **17-bit incremental**
+   (`ECMA-C20604RS`). Nothing in the chain holds an absolute position through a power cycle.
+2. The only position anyone has is the `ZMC`'s own `DPOS` pulse count, and it is **0 at every
+   power-on**, wherever the gantry is standing.
+3. ⚠⚠ The machine's X / Y home and limit switches **exist**, and they are wired to the **vendor
+   gantry board**, not to the `ZMC` (§12.3 item 3). The vendor's `XY轴回零` button sent `101g`
+   to that board and *the board* homed the gantry. Motion moved to the `ZMC`; the switches did
+   not follow. **The `ZMC` has no home signal at all.**
+4. `autorun.bas` contains no homing of any kind — no `DATUM`, no `DATUM_IN`.
+
+So the owner's report and the 2026-09-12 report that "the gantry used to stop at the
+beginning and now does not" are the same fact seen twice.
+
+### What this change adds, and what it does not
+
+- `/api/datum/home` — a real homing cycle: `DATUM()` per axis against a home switch, bounded
+  in travel and in time. ⚠⚠ It **refuses today**, naming the missing switches, because
+  `homing.method` is `"none"` and no `ZMC` input is mapped. It is the shape of the fix, ready
+  for the rewire; it is not a fix that has run.
+- `/api/datum/recover-from-mark` — the datum recovered from the fixed reference mark by the
+  top camera **with no motion at all**, for the case where the machine was parked over the
+  mark and nothing moved it by hand. ⚠ It carries the hand-pushed corner reference forward
+  across a power cycle. It is **not** a homing cycle and not independent of that first
+  manual reference.
+- Neither path says anything about **Y1 against Y2**. The homing cycle moves both Y sides
+  together on one switch: it homes the gantry, it does **not** square it, and nothing
+  compares the two sides.
+
+### Residuals this does not retire, and one it sharpens
+
+- ⚠⚠ **A homing search on this machine is an unbounded move with a hand on the E-stop.**
+  Nothing in the controller enforces a travel limit, the drives' own limits are off, and
+  the E-stop is single channel and **needs a person**. The travel bound and the timeout in
+  `Invoke-AxisDatum` are **software**, in the same host that would be at fault. The first
+  home with couplings closed is done with a hand on the button.
+- ⚠ The `DATUM()` mode numbers and the completion check (`DPOS = 0` after a found switch)
+  are **not verified on this unit**; the RTSys help is the source for the mode table and no
+  value is asserted here as measured.
+- ⚠ `500 pulses/mm` is still not verified with a ruler, so every millimetre figure a homed
+  position produces is in an unverified unit.
+- ⚠ Racking stays **undetected** on every path described here.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

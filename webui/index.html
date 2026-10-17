@@ -911,6 +911,19 @@
             </div>
           </div>
         </div>
+        <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
+          <b style="font-size:13px">⏻ بعد از روشن شدن دستگاه: کنترلر مکان گانتری را نمی‌داند</b>
+          <div class="note" style="margin-top:6px">
+            درایوها با پالس کار می‌کنند و انکودر موتورها افزایشی است، پس تنها شمارندهٔ پالس ZMC جای گانتری را می‌داند و آن شمارنده با هر بار خاموش‌شدن صفر می‌شود.
+            سنسورهای Home محور X و Y روی برد قدیمی گانتری سیم‌کشی شده‌اند، نه روی ZMC، برای همین ZMC هیچ سیگنال Home ندارد.
+          </div>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
+            <button onclick="recoverDatumFromMark()" style="background:#1f6feb;color:#fff;font-weight:700">📷 بازیابی مرجع از علامت (بدون هیچ حرکتی)</button>
+            <span class="note">اگر دستگاه روی علامت مرجع پارک شده باشد و با دست جابه‌جا نشده باشد، دوربین بالا همان‌جا که ایستاده مرجع را برمی‌گرداند. اگر علامت در تصویر نباشد، رد می‌شود.</span>
+            <button onclick="homeOnSwitches()" style="background:#8957e5;color:#fff;font-weight:700">🏠 Home واقعی روی سنسورها</button>
+            <span class="note" id="homeBlockers">—</span>
+          </div>
+        </div>
         <div class="note" style="margin-top:6px">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
         <div class="note" style="margin-top:10px">
           <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به صفر مبنایی که دستی ثبت شده</b> — Home واقعی و سنسور حد وجود ندارد.
@@ -1191,6 +1204,13 @@ function setMicroStep(val) {
 
 // --- Refusals: shown on every tab, translated where the reason is known ---
 const REFUSAL_FA = [
+  [/Homing is not available/, 'Home روی سنسور در دسترس نیست: سنسورهای Home محور X و Y روی برد قدیمی گانتری سیم‌کشی شده‌اند و ZMC آن‌ها را نمی‌بیند. تا وقتی به ورودی‌های ZMC وصل نشوند، مرجع باید با دست (گوشه) یا با دوربین گرفته شود.'],
+  [/Reference mark not taught/, 'علامت مرجع هنوز ثبت نشده: یک بار مرجع گوشه را بگیرید، دوربین را روی علامت ببرید و «ثبت علامت مرجع» را بزنید.'],
+  [/Top camera not calibrated/, 'دوربین بالا کالیبره نشده: یک بار «کالیبره‌ی دوربین» را اجرا کنید.'],
+  [/mark was not found|degenerate/, 'علامت مرجع در تصویر پیدا نشد یا کالیبراسیون دوربین معتبر نیست.'],
+  [/implies an offset of/, 'فاصله‌ای که از روی علامت حساب شد بیش از حد بزرگ است: یا چیز دیگری به‌جای علامت پیدا شده یا کالیبراسیون دوربین اشتباه است.'],
+  [/Y2 is not linked/, 'محور Y2 به Y1 قفل نیست: Home گرفتن Y یک طرف گانتری را تنها حرکت می‌دهد.'],
+  [/searched more than|did not finish homing|datum switch was not found/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
   [/Plain datum removed/, 'دکمه‌ی صفر ساده حذف شده: گانتری را به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
   [/DISARMED/, 'دستگاه Disarm است - اول دکمه‌ی ARM را بزنید.'],
   [/No datum set/, 'مرجع ثبت نشده (بعد از هر روشن شدن یا قطع ZMC پاک می‌شود). Disarm کنید، گانتری را با دست به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
@@ -1484,6 +1504,30 @@ async function visionHome() {
   if (!r || r.error) return;
   if (!await centerOnMark()) return;
   const d = await api('/api/datum/from-mark');
+  if (d && !d.error) vInfo('✅ ' + d.last);
+}
+
+// Recover the datum after a power-on without moving: the top camera looks at the fixed
+// reference mark where the gantry already stands and the server works back to a position.
+async function recoverDatumFromMark() {
+  const g = machineState.gantry_cfg || {};
+  if (g.mark_x_mm == null || g.cam_xx == null) { vInfo('تنظیم اولیه انجام نشده: اول دوربین را کالیبره کنید و علامت مرجع را ثبت کنید.'); return; }
+  vInfo('دنبال علامت مرجع در تصویر دوربین بالا...');
+  const m = await settleMark();
+  if (!m) { vInfo('علامت در تصویر دیده نشد. گانتری روی علامت نیست؛ مرجع گوشه را با دست بگیرید.'); return; }
+  const r = await fetch('/api/datum/recover-from-mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dx_px: m.dx_px, dy_px: m.dy_px }) });
+  const d = await r.json(); updateUI(d);
+  if (d.error) { vInfo(translateRefusal(d.error)); return; }
+  vInfo('✅ ' + d.last);
+}
+
+// A real homing cycle on the controller. Refuses, with the reason, until the home switches
+// reach the ZMC's inputs - they are on the old gantry board today.
+async function homeOnSwitches() {
+  const why = (machineState.homing_blockers || []);
+  if (why.length) { alert('Home روی سنسور ممکن نیست:\n\n' + why.join('\n')); return; }
+  if (!confirm('گانتری تا رسیدن به سنسور Home حرکت می‌کند. دست روی دکمهٔ قارچی (E-stop) باشد. ادامه؟')) return;
+  const d = await api('/api/datum/home');
   if (d && !d.error) vInfo('✅ ' + d.last);
 }
 
@@ -1905,6 +1949,16 @@ async function adjustRailWidth(sign) {
 
 // --- UI Updates ---
 function updateUI(s) {
+  try {
+    const hb = document.getElementById('homeBlockers');
+    if (hb) {
+      const why = (s && s.homing_blockers) || [];
+      hb.textContent = why.length
+        ? 'در دسترس نیست: ' + why.join(' ')
+        : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
+    }
+  } catch (e) {}
+
   if (!s) return;
   machineState = s;
   // A restarted server may have different code and state: never keep driving it from a stale page.

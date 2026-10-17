@@ -3131,9 +3131,19 @@ Omron's PNP variant):
 
 1. Power the sensor from 24 V, put a flag in the slot, and see whether **black** goes to
    **blue** (NPN, sinking) or to **brown** (PNP, sourcing).
-2. The `ZMC303X`'s own input type — sinking or sourcing — and its input common, from the
-   `ZMC303X` manual. §15.1 established the `ZMC`'s general *outputs* are NPN; its *inputs*
-   are not established in this record.
+2. The `ZMC303X`'s own input type — sinking or sourcing — and its input common. §15.1
+   established the `ZMC`'s general *outputs* are NPN; its **inputs are not established in
+   this record at all**, and the `IN0`–`IN23` range quoted throughout this file is the
+   **`ZMC304X`/`306X`** figure (`MOTION-CONTROLLER-SELECTION.md`), not the `ZMC303`'s — a
+   three-axis unit does not necessarily carry twenty-four inputs. The answer is in
+   `ZMC303 Motion Controller User Manual V1.7.1.pdf`, which is on the machine PC and **not
+   in this repo**; §16 already cites its §3.9 for the axis connectors.
+
+✓✓ **Model confirmed by the owner, 2026-10-17: `ZMC303X`.** That settles the three-way
+disagreement this file carried — §16's `ZMC303X` (owner, 2026-10-16), the `ZMC304X-1` assumed
+from §11 onward, and the `ZMC-403X-1` recorded on 2026-10-05. ⚠ Every `DB26` pin table in §11.2
+and §12 was written for the `ZMC304X-1` and **does not apply**; §16.2's `DB15` table is the one
+written for this unit.
 
 Once both are answered, `homing.x_datum_in` and `homing.y1_datum_in` in `machine-state.json`
 take the two input numbers and `homing.method` becomes `"switch"`.

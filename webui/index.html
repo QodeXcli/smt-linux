@@ -960,6 +960,7 @@
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
         <button onclick="allZUpMaster()" style="background:#1f6feb;color:#fff;font-weight:700">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
+        <button onclick="zHomeBoard()" style="background:#b62324;color:#fff;font-weight:700">⌂ Home Z با سنسور (102w)</button>
         <button onclick="zZeroHere()" style="background:#238636;color:#fff;font-weight:700">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
@@ -1197,7 +1198,7 @@ const REFUSAL_FA = [
   [/ZMC not connected/, 'کنترلر ZMC وصل نیست (192.168.0.11). روشن بودن و کابل آن را چک کنید.'],
   [/Axes still moving/, 'گانتری هنوز در حال حرکت است - صبر کنید تا حرکت قبلی تمام شود.'],
   [/soft limit|outside the soft limits/, 'خارج از محدوده‌ی ایمن - حرکت انجام نشد.'],
-  [/Z position unknown/, 'ارتفاع Z معلوم نیست: اول نازل‌ها را بالا ببرید و «نازل‌ها بالا هستند (صفر Z)» را بزنید.'],
+  [/Z position unknown/, 'پایین رفتن قفل است چون ارتفاع Z معلوم نیست. اول «⌂ Home Z با سنسور» را بزنید (یا نازل‌ها را با ▲ بالا ببرید و «نازل‌ها بالا هستند» را بزنید).'],
   [/Z limit/, 'از حداکثر پایین رفتن Z بیشتر می‌شود - حرکت انجام نشد.'],
   [/above Z home/, 'نازل بالاتر از صفر Z نمی‌رود.'],
   [/not fitted/, 'این نازل روی دستگاه نصب نیست.'],
@@ -1729,6 +1730,11 @@ async function allZUpMaster() {
   updateUI(r);
 }
 
+async function zHomeBoard() {
+  if (!confirm("فرمان Home Z نرم‌افزار اصلی (102w): برد هد همه‌ی نازل‌ها را تا سنسور بالا می‌برد.\nاولین بار است که از این برنامه فرستاده می‌شود: دست روی E-Stop، و نگاه کنید نازل‌ها بالا بروند. ادامه؟")) return;
+  await api('/api/head/z-home');
+}
+
 async function zZeroHere() {
   if (!confirm("همه‌ی نازل‌ها با چشم بالاترین نقطه هستند؟\nاز این لحظه Z=0 همین‌جاست و حداکثر پایین رفتن از اینجا حساب می‌شود.")) return;
   await api('/api/head/z-zero-here');
@@ -1977,7 +1983,7 @@ function renderNozzleCards(s) {
 
         <!-- Z-Lift Controls -->
         <div style="display:flex;gap:4px">
-          <button onclick="jogNozZ(${i}, 1)" ${homed ? '' : 'disabled title="اول نازل‌ها را بالا ببرید و «نازل‌ها بالا هستند» را بزنید"'} style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
+          <button onclick="jogNozZ(${i}, 1)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
           <button onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
         </div>
         <div style="height:6px;background:#090d13;border-radius:3px;overflow:hidden" title="۰ = بالا (Home)، پر = حداکثر پایین">

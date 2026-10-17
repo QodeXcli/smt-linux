@@ -1,10 +1,10 @@
 ﻿{
     "current_position":  {
-                             "last_saved":  "2026-10-16T23:25:44.7414935-07:00",
-                             "dpos_y1":  234807,
-                             "dpos_x":  -182149,
-                             "x_mm":  364.3,
-                             "y_mm":  469.61
+                             "last_saved":  "2026-10-16T23:46:12.1450886-07:00",
+                             "dpos_y1":  0,
+                             "dpos_x":  0,
+                             "x_mm":  0,
+                             "y_mm":  0
                          },
     "calibration":  {
                         "pulses_per_mm_y":  500,
@@ -19,8 +19,8 @@
                         "x_total_stroke_mm":  680
                     },
     "status":  {
-                   "y2_linked":  true,
-                   "datum_set_this_session":  true,
+                   "y2_linked":  false,
+                   "datum_set_this_session":  false,
                    "controller_ip":  "192.168.0.11"
                },
     "head":  {
@@ -46,7 +46,7 @@
                    "bcam_xx":  null,
                    "bcam_xy":  null,
                    "following_error_limit_mm":  3,
-                   "park_x_mm":  559,
-                   "park_y_mm":  119.2
+                   "park_x_mm":  561,
+                   "park_y_mm":  101.2
                }
 }

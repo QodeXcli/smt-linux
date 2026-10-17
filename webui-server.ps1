@@ -991,12 +991,12 @@ while ($listener.IsListening) {
             continue
         }
 
+        # Z home: the vendor's Z-axis-zero button (102w). The head board drives every Z up to
+        # its own home sensor (head board, 12 sensor inputs). Re-enabled 2026-10-16: the
+        # "all nozzles went down" event that disabled it was -2000 steps from a stale page;
+        # 102w itself had not been sent. The board reports z1..z12; this server does not
+        # receive them yet, so it waits a fixed time and then treats every Z as at 0.
         if ($urlPath -eq "/api/head/z-home") {
-            # Not sent: what 102w does on this machine is unverified (2026-10-16 the nozzles went
-            # down on an "all up" press - that turned out to be -2000 steps from a stale page,
-            # but 102w itself has never been observed here).
-            Send-Refusal "Z Home (102w) is not used: what it does on this machine is unverified. Raise the nozzles and use 'nozzles are at the top (Z zero)'."
-            continue
             if (-not (Test-Armed)) { continue }
             Send-Head-Udp "102w" | Out-Null
             Start-Sleep -Milliseconds 3000

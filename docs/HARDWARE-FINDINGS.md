@@ -3448,7 +3448,9 @@ settles the rest state without a meter:
 wide span, which is exactly what a travel limit wants and exactly what a datum does not. The
 two optical slot sensors keep the homing job.
 
-⚠ A pair means a **magnet block** is fitted opposite it on the machine. Both halves need to be
-present and closing on each other as the head arrives — worth confirming while the wire is
-traced. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
+✓ **Both halves are fitted** (owner, 2026-10-17): the reed block at the left end and its
+counterpart on the head, the latter with **no wire on it** — which is correct, the magnet
+half is passive and has no leads. So the only cable to run is the reed's own pair. ⚠ What is
+not yet checked is that the two pass close enough (the sheet allows 1–40 mm, magnet
+dependent) as the head arrives. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
 actuated every cycle.

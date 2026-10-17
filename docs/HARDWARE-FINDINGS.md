@@ -3106,6 +3106,34 @@ rail; the owner's description corrects it, and the corrected reading is the bett
 and **no sensor on the left-hand Y side** — so a homing cycle homes the gantry and cannot
 square it. **Racking stays undetected.**
 
+#### ✓ How they are mounted, and what each one actually tells the machine — owner, 2026-10-17
+
+*"A piece of metal is fixed at the extreme right of the machine; when the gantry reaches it the
+sensor fires, and that says where the gantry is and how much room it has each way. And when the
+head travels right the other sensor fires, which says how far it can go left."*
+
+✓ So **both references are at the right-hand extreme** — the `Y` flag at the right end of the
+gantry's travel, the `X` flag at the right end of the beam. ✓ That agrees with the corner
+reference the operator UI already uses (rear-right = `X` = stroke, `Y` = 0), so the two do not
+contradict each other, and **the homing search runs rightward on both axes**.
+
+⚠⚠ Which is the thing to get right first: with the search direction reversed, an axis runs
+*left* instead, and no controller- and no drive-enforced travel limit exists to stop it. The
+only thing that would is `Invoke-AxisDatum`'s own travel and time bound — software, in the
+host. **The first home is taken with a hand on the E-stop.**
+
+⚠ And the owner's *"how much room it has each way"* rests on two figures this project has not
+measured: the strokes (`680` / `520` mm) and `500 pulses/mm`. The sensor gives an exact
+**reference point**; the **distance remaining** from it is only as good as those two. One ruler
+measurement after the first successful home settles both — and it is the same measurement §16.4
+and `CAPABILITY-GAP.md` have been asking for since 2026-10-05.
+
+⚠ Owner's chosen inputs, 2026-10-17: **`IN10`** and **`IN16`**. ✓ Clear of `IN0`/`IN1` (§18.2's
+position latch). ⚠ They sit on **two different 10-pin blocks** (`IN8`–`IN15` and `IN16`–`IN23`),
+each with its own pair of `EGND` pins. ⚠⚠ Which input is X and which is Y is **not written into
+`machine-state.json` from this paragraph** — it is written after `/api/io/inputs` has been read
+on the machine with a flag in each slot (§18.5).
+
 #### Part: `AOMINGGS` `EE-SX672-WR`, four wires
 
 A clone of the Omron `EE-SX67` slot photomicrosensor. The owner confirms a four-core lead in

@@ -589,6 +589,41 @@
 
   <!-- 2. MICRON CALIBRATION 0201 STUDIO TAB -->
   <div class="view-panel" id="tab-calib">
+    <div class="card" id="nozWizard">
+      <div class="card-hd"><h2>🧭 راهنمای کالیبراسیون نازل‌ها و دوربین پایین (یک بار)</h2><span class="badge" id="wizState">—</span></div>
+      <div class="note">پیش‌نیاز: مرجع گوشه + 🎯 دوربین (زبانه‌ی حرکت)، ARM، و «نازل‌ها بالا هستند (صفر Z)». همه‌ی نتیجه‌ها در فایل ذخیره می‌شوند و با خاموش شدن پاک نمی‌شوند.</div>
+      <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px">
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <b class="note">دوربین بالا</b>
+          <div style="position:relative;width:300px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden"><img src="http://localhost:8082/stream/top" style="width:100%;height:100%;object-fit:contain"></div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:4px">
+          <b class="note">دوربین پایین</b>
+          <div style="position:relative;width:300px;aspect-ratio:5/4;background:#000;border-radius:6px;overflow:hidden"><img src="http://localhost:8082/stream/bottom" style="width:100%;height:100%;object-fit:contain"></div>
+        </div>
+        <div style="flex:1;min-width:280px;display:flex;flex-direction:column;gap:8px">
+          <div><b>۱) جای نازل ۱ با رد فشار</b>
+            <div class="note">یک تکه خمیر/چسب نرم روی میز بگذارید. گانتری را طوری جوگ کنید که <b>نازل ۱</b> بالای آن باشد.</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+              <button onclick="wizPressPoint()">الف) ثبت: نازل ۱ بالای خمیر است</button>
+              <span class="note">ب) با دکمه‌های Z در زبانه‌ی هد، نازل ۱ را پایین ببرید تا رد بماند، بعد بالا ببرید.</span>
+              <button onclick="wizImprint()">ج) دوربین بالا را روی رد ببر و پیدا کن</button>
+            </div>
+          </div>
+          <div><b>۲) دوربین پایین</b>
+            <div class="note">نازل ۱ را با جوگ تقریباً روی دوربین پایین ببرید (نوک نازل در تصویر دیده شود).</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
+              <button onclick="wizBottomCal()">الف) کالیبره‌ی دوربین پایین</button>
+              <button onclick="wizNozzleOverBottom(1)">ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین</button>
+            </div>
+          </div>
+          <div><b>۳) بقیه‌ی نازل‌ها</b>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px" id="wizNozBtns"></div>
+          </div>
+          <div class="note" id="wizInfo" style="white-space:pre-line"></div>
+        </div>
+      </div>
+    </div>
     <div class="grid-2">
       <!-- Left: Calibration Live Stream with Reticle -->
       <div class="card">
@@ -1210,6 +1245,133 @@ async function setDatumZero() {
   await api(`/api/set-datum`);
 }
 
+// --- Nozzle calibration wizard ------------------------------------------------------
+// Machine X/Y is where the TOP camera looks. A nozzle offset is (nozzle - top camera).
+// Step 1 measures nozzle 1's offset with an imprint seen by the top camera; step 2 finds
+// the bottom camera from nozzle 1; step 3 gives every other nozzle's offset from where it
+// sits when centred over the bottom camera: offset_n = bottomCam - gantry_n.
+let wiz = { press: null, off1: null };
+function wInfo(t) { const e = document.getElementById('wizInfo'); if (e) e.textContent = t; logAction(t); }
+
+async function bottomMark() {
+  try { const r = await (await fetch('http://localhost:8082/api/vision/bottom-mark')).json(); return r && r.detected ? r : null; }
+  catch (e) { return null; }
+}
+async function settleWith(detect) {
+  await waitUntilStopped(20000);
+  await new Promise(r => setTimeout(r, 350));
+  const a = await detect(); await new Promise(r => setTimeout(r, 150)); const b = await detect();
+  if (!a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
+  return { dx_px: (a.dx_px + b.dx_px) / 2, dy_px: (a.dy_px + b.dy_px) / 2 };
+}
+async function centerWith(detect, m) {
+  if (!m || m.xx == null) return false;
+  const det = m.xx * m.yy - m.yx * m.xy;
+  for (let i = 0; i < 8; i++) {
+    const p = await settleWith(detect);
+    if (!p) { wInfo('هدف در تصویر پیدا نشد.'); return false; }
+    if (Math.hypot(p.dx_px, p.dy_px) < 1.5) return true;
+    const tx = -p.dx_px, ty = -p.dy_px;
+    let mx = (tx * m.yy - m.yx * ty) / det, my = (m.xx * ty - m.xy * tx) / det;
+    mx = Math.max(-5, Math.min(5, mx)); my = Math.max(-5, Math.min(5, my));
+    if (!await jogMm('x', mx) || !await jogMm('y', my)) return false;
+  }
+  wInfo('بعد از ۸ تلاش روی هدف ننشست.'); return false;
+}
+function topM() { const g = machineState.gantry_cfg || {}; return { xx: g.cam_xx, xy: g.cam_xy, yx: g.cam_yx, yy: g.cam_yy }; }
+function botM() { const g = machineState.gantry_cfg || {}; return { xx: g.bcam_xx, xy: g.bcam_xy, yx: g.bcam_yx, yy: g.bcam_yy }; }
+function wizReady() {
+  if (!machineState.datum_set) { alert('اول مرجع (گوشه + 🎯) را در زبانه‌ی حرکت ثبت کنید.'); return false; }
+  if (!machineState.gantry_enabled) { alert('گانتری فعال نیست: ARM کنید.'); return false; }
+  return true;
+}
+async function loadCalib() { try { return await (await fetch('/api/calibration/get', { method: 'POST' })).json(); } catch (e) { return null; } }
+async function saveCalib(c) {
+  c.last_updated = new Date().toISOString();
+  await fetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) });
+  calibData = c; if (typeof renderCalibTable === 'function') renderCalibTable(c);
+}
+
+function wizPressPoint() {
+  if (!wizReady()) return;
+  wiz.press = { x: +machineState.x, y: +machineState.y };
+  wInfo(`ثبت شد: گانتری X=${wiz.press.x} Y=${wiz.press.y} وقتی نازل ۱ بالای خمیر است.\nحالا نازل ۱ را پایین ببرید تا رد بماند، بالا بیاورید، بعد «ج» را بزنید.`);
+}
+async function wizImprint() {
+  if (!wizReady()) return;
+  if (!wiz.press) { alert('اول «الف» را بزنید.'); return; }
+  if (topM().xx == null) { alert('اول دوربین بالا را کالیبره کنید (زبانه‌ی حرکت، تنظیم اولیه).'); return; }
+  wInfo('دوربین بالا را با جوگ تقریباً روی رد ببرید؛ در حال جستجو...');
+  if (!await centerWith(topMark, topM())) return;
+  const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
+  wiz.off1 = { x: +(s.x - wiz.press.x).toFixed(3), y: +(s.y - wiz.press.y).toFixed(3) };
+  const c = await loadCalib(); if (!c || !c.nozzles) return;
+  c.nozzles['1'].offset_x_mm = wiz.off1.x; c.nozzles['1'].offset_y_mm = wiz.off1.y;
+  c.nozzles['1'].offset_source = 'imprint, top camera ' + new Date().toISOString().slice(0, 16);
+  await saveCalib(c);
+  wInfo(`✅ جای نازل ۱ نسبت به دوربین بالا: X=${wiz.off1.x} Y=${wiz.off1.y} mm.\nحالا مرحله‌ی ۲.`);
+}
+async function wizBottomCal() {
+  if (!wizReady()) return;
+  if (!confirm('نوک نازل ۱ در تصویر دوربین پایین دیده می‌شود؟ گانتری ۱ mm در X و Y حرکت می‌کند و برمی‌گردد.')) return;
+  const p0 = await settleWith(bottomMark); if (!p0) { wInfo('نوک نازل در دوربین پایین پیدا نشد (چراغ دوربین پایین را روشن کنید).'); return; }
+  if (!await jogMm('x', 1)) return; const p1 = await settleWith(bottomMark); await jogMm('x', -1);
+  if (!await jogMm('y', 1)) return; const p2 = await settleWith(bottomMark); await jogMm('y', -1);
+  if (!p1 || !p2) { wInfo('کالیبره ناموفق: نازل در یکی از حالت‌ها دیده نشد.'); return; }
+  const cal = { xx: p1.dx_px - p0.dx_px, xy: p1.dy_px - p0.dy_px, yx: p2.dx_px - p0.dx_px, yy: p2.dy_px - p0.dy_px };
+  const d = await (await fetch('/api/topcam/cal?cam=bottom', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) })).json();
+  updateUI(d);
+  if (d.error) { showToast(translateRefusal(d.error)); return; }
+  wInfo(`✅ دوربین پایین کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px`);
+}
+async function wizNozzleOverBottom(n) {
+  if (!wizReady()) return;
+  if (botM().xx == null) { alert('اول «۲-الف» کالیبره‌ی دوربین پایین.'); return; }
+  const c = await loadCalib(); if (!c || !c.nozzles) return;
+  const cam = c.bottom_camera_center || {};
+  if (n !== 1) {
+    if (!cam.set_by_operator) { alert('اول مرحله‌ی ۲-ب برای نازل ۱.'); return; }
+    // Rough start: bottom camera minus the nozzle's current (nominal or measured) offset.
+    const nz = c.nozzles[String(n)] || {};
+    const tx = cam.x_mm - (nz.offset_x_mm || 0), ty = cam.y_mm - (nz.offset_y_mm || 0);
+    const r = await api(`/api/moveto?x=${tx.toFixed(3)}&y=${ty.toFixed(3)}`);
+    if (!r || r.error) return;
+  }
+  wInfo(`مرکز کردن نازل ${n} روی دوربین پایین...`);
+  if (!await centerWith(bottomMark, botM())) return;
+  const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
+  if (n === 1) {
+    const o = c.nozzles['1'];
+    if (!o || !(o.offset_source || '').startsWith('imprint')) { alert('اول مرحله‌ی ۱ (رد فشار نازل ۱).'); return; }
+    c.bottom_camera_center = { x_mm: +(s.x + o.offset_x_mm).toFixed(3), y_mm: +(s.y + o.offset_y_mm).toFixed(3), set_by_operator: true };
+    o.calibrated = true; o.last_cal = new Date().toISOString().slice(0, 16);
+    await saveCalib(c);
+    wInfo(`✅ جای دوربین پایین: X=${c.bottom_camera_center.x_mm} Y=${c.bottom_camera_center.y_mm} mm. حالا نازل‌های بعدی (مرحله‌ی ۳).`);
+  } else {
+    const nz = c.nozzles[String(n)];
+    nz.offset_x_mm = +(cam.x_mm - s.x).toFixed(3); nz.offset_y_mm = +(cam.y_mm - s.y).toFixed(3);
+    nz.offset_source = 'bottom camera ' + new Date().toISOString().slice(0, 16);
+    nz.calibrated = true; nz.last_cal = new Date().toISOString().slice(0, 16);
+    await saveCalib(c);
+    wInfo(`✅ نازل ${n}: X=${nz.offset_x_mm} Y=${nz.offset_y_mm} mm نسبت به دوربین بالا.`);
+  }
+  renderWizButtons();
+}
+function renderWizButtons() {
+  const box = document.getElementById('wizNozBtns'); if (!box) return;
+  const c = calibData || {}; let h = '';
+  for (let i = 2; i <= NOZZLE_COUNT; i++) {
+    const ok = c.nozzles && c.nozzles[i] && c.nozzles[i].calibrated;
+    h += `<button onclick="wizNozzleOverBottom(${i})" style="${ok ? 'border-color:var(--ok);color:var(--ok)' : ''}">${ok ? '✅' : ''} نازل ${i}</button>`;
+  }
+  box.innerHTML = h;
+  const st = document.getElementById('wizState');
+  if (st && c.nozzles) {
+    let n = 0; for (let i = 1; i <= NOZZLE_COUNT; i++) if (c.nozzles[i] && c.nozzles[i].calibrated) n++;
+    st.textContent = `${n} / ${NOZZLE_COUNT} نازل کالیبره`;
+  }
+}
+
 // --- Vision datum (top camera on a fixed round mark) ---
 async function topMark() {
   try {
@@ -1402,6 +1564,7 @@ async function loadCalibrationData() {
 }
 
 function renderCalibTable(data) {
+  setTimeout(renderWizButtons, 0);
   const tb = document.getElementById('calibTableBody');
   if (!tb || !data || !data.nozzles) return;
   let html = '';

@@ -1,5 +1,89 @@
 ﻿{
     "nozzles":  {
+                    "1":  {
+                              "focus_z_steps":  600,
+                              "id":  1,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "A",
+                              "calibrated":  true,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۱:۳۴",
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  0
+                          },
+                    "2":  {
+                              "focus_z_steps":  600,
+                              "id":  2,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "B",
+                              "calibrated":  true,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۳:۳۴",
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  20
+                          },
+                    "3":  {
+                              "focus_z_steps":  600,
+                              "id":  3,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "C",
+                              "calibrated":  true,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  "۱۴۰۵/۷/۲۴ ۲۲:۴۴:۳۶",
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  40
+                          },
+                    "4":  {
+                              "focus_z_steps":  600,
+                              "id":  4,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "D",
+                              "calibrated":  false,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  null,
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  60
+                          },
+                    "5":  {
+                              "focus_z_steps":  600,
+                              "id":  5,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "E",
+                              "calibrated":  false,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  null,
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  80
+                          },
+                    "6":  {
+                              "focus_z_steps":  600,
+                              "id":  6,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "F",
+                              "calibrated":  false,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  null,
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  100
+                          },
                     "7":  {
                               "focus_z_steps":  600,
                               "id":  7,
@@ -13,6 +97,20 @@
                               "certified_0201":  false,
                               "wobble_phase_deg":  null,
                               "offset_x_mm":  120
+                          },
+                    "8":  {
+                              "focus_z_steps":  600,
+                              "id":  8,
+                              "offset_source":  "nominal 20 mm pitch - NOT measured",
+                              "letter":  "H",
+                              "calibrated":  false,
+                              "tip_type":  "unknown",
+                              "wobble_um":  null,
+                              "offset_y_mm":  0,
+                              "last_cal":  null,
+                              "certified_0201":  false,
+                              "wobble_phase_deg":  null,
+                              "offset_x_mm":  140
                           },
                     "9":  {
                               "focus_z_steps":  600,
@@ -42,20 +140,6 @@
                                "wobble_phase_deg":  null,
                                "offset_x_mm":  180
                            },
-                    "3":  {
-                              "focus_z_steps":  600,
-                              "id":  3,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "C",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  40
-                          },
                     "11":  {
                                "focus_z_steps":  600,
                                "id":  11,
@@ -70,34 +154,6 @@
                                "wobble_phase_deg":  null,
                                "offset_x_mm":  200
                            },
-                    "2":  {
-                              "focus_z_steps":  600,
-                              "id":  2,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "B",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  20
-                          },
-                    "1":  {
-                              "focus_z_steps":  600,
-                              "id":  1,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "A",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  0
-                          },
                     "12":  {
                                "focus_z_steps":  600,
                                "id":  12,
@@ -111,68 +167,12 @@
                                "certified_0201":  false,
                                "wobble_phase_deg":  null,
                                "offset_x_mm":  220
-                           },
-                    "4":  {
-                              "focus_z_steps":  600,
-                              "id":  4,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "D",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  60
-                          },
-                    "6":  {
-                              "focus_z_steps":  600,
-                              "id":  6,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "F",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  100
-                          },
-                    "5":  {
-                              "focus_z_steps":  600,
-                              "id":  5,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "E",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  80
-                          },
-                    "8":  {
-                              "focus_z_steps":  600,
-                              "id":  8,
-                              "offset_source":  "nominal 20 mm pitch - NOT measured",
-                              "letter":  "H",
-                              "calibrated":  false,
-                              "tip_type":  "unknown",
-                              "wobble_um":  null,
-                              "offset_y_mm":  0,
-                              "last_cal":  null,
-                              "certified_0201":  false,
-                              "wobble_phase_deg":  null,
-                              "offset_x_mm":  140
-                          }
+                           }
                 },
     "last_updated":  "2026-10-16T20:25:37.2706022-07:00",
     "bottom_camera_center":  {
-                                 "set_by_operator":  false,
-                                 "x_mm":  210,
-                                 "y_mm":  55
+                                 "set_by_operator":  true,
+                                 "x_mm":  362.9,
+                                 "y_mm":  478.91
                              }
 }

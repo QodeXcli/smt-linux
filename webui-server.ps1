@@ -268,6 +268,8 @@ $gantryCfg = @{
     mark_x_mm = $null
     mark_y_mm = $null
     cam_xx = $null; cam_xy = $null; cam_yx = $null; cam_yy = $null
+    # Same for the bottom (fixed) camera, measured with a nozzle tip over it.
+    bcam_xx = $null; bcam_xy = $null; bcam_yx = $null; bcam_yy = $null
 }
 
 # Head configuration (machine-state.json "head"). This machine has 8 nozzles fitted
@@ -301,7 +303,7 @@ if (Test-Path $stateFile) {
             if ($loaded.gantry.racking_limit_mm) { $gantryCfg.racking_limit_mm = [double]$loaded.gantry.racking_limit_mm }
             if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
-            foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy') {
+            foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy', 'bcam_xx', 'bcam_xy', 'bcam_yx', 'bcam_yy') {
                 if ($null -ne $loaded.gantry.$k) { $gantryCfg[$k] = [double]$loaded.gantry.$k }
             }
         }
@@ -858,9 +860,10 @@ while ($listener.IsListening) {
             try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "Bad calibration data"; continue }
             $det = [double]$b.xx * [double]$b.yy - [double]$b.yx * [double]$b.xy
             if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Camera calibration rejected: X and Y shifts are parallel or too small"; continue }
-            $gantryCfg.cam_xx = [double]$b.xx; $gantryCfg.cam_xy = [double]$b.xy
-            $gantryCfg.cam_yx = [double]$b.yx; $gantryCfg.cam_yy = [double]$b.yy
-            $machineState.last = ("Top camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
+            $pre = $(if ($request.QueryString["cam"] -eq "bottom") { "bcam_" } else { "cam_" })
+            $gantryCfg[$pre + "xx"] = [double]$b.xx; $gantryCfg[$pre + "xy"] = [double]$b.xy
+            $gantryCfg[$pre + "yx"] = [double]$b.yx; $gantryCfg[$pre + "yy"] = [double]$b.yy
+            $machineState.last = ($(if ($pre -eq "bcam_") { "Bottom" } else { "Top" }) + " camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
             Sync-Hardware-State
             Send-Json $machineState
             continue

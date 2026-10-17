@@ -210,6 +210,8 @@ class CameraWorker(threading.Thread):
                 
                 else: # Bottom Fly Camera
                     preview = cv2.resize(img, (640, 512), interpolation=cv2.INTER_LINEAR)
+                    with lock:
+                        camera_state["bottom"]["gray"] = preview
                     color_img = cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR)
                     ch, cw = color_img.shape[:2]
                     cx, cy = cw // 2, ch // 2
@@ -383,6 +385,20 @@ class StreamHandler(BaseHTTPRequestHandler):
             with lock:
                 off = camera_state["bottom"]["offset"]
             self.wfile.write(json.dumps(off).encode('utf-8'))
+            return
+
+        # Bottom camera: the nozzle tip seen from below, nearest the image centre (640x512 px).
+        if path == "/api/vision/bottom-mark":
+            with lock:
+                gray = camera_state["bottom"].get("gray")
+                online = camera_state["bottom"]["online"]
+            res = {"detected": False, "dx_px": 0.0, "dy_px": 0.0, "r_px": 0.0, "online": online}
+            if gray is not None:
+                res.update(detect_round_mark(gray))
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
             return
 
         # Top camera: find the reference mark nearest the image centre.

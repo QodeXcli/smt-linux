@@ -3412,3 +3412,20 @@ single-channel E-stop still needs a person's hand.
 Planned input if it proves a dry contact: `IN12` (pin 7 of the `IN8`…`IN15` block), return on
 the `IN16`…`IN23` block's `EGND` pin 1, since that block's own two `EGND` pins carry the blue
 wires of the two `EE-SX672-WR` sensors. ⚠ Nothing is written to config for it yet.
+
+#### 17.8a Identified: `PIC MS-324/988`, a reed sensor (owner, 2026-10-17)
+
+✓ The third sensor is a **`PIC MS-324`** — a flatpack **magnetic reed** sensor, a dry contact
+in a package, not an optical or proximity device (distributor listings: Conrad 503528 /
+Bürklin 30g4703; the `-3` variant is 1 N/O contact, 1 A, 10 W). That settles the two-wire
+question: **no supply, no polarity**, one wire to the input and one to `EGND`.
+
+⚠ **It is actuated by a MAGNET, not by a metal flag.** The meter check is done with a magnet,
+and a magnet must therefore be fitted on the head or the gantry — this is a different
+detection principle from the two `EE-SX672-WR` slot sensors, which see metal. The earlier note
+in §17.8 saying "pass metal" applies to those two, not to this one.
+
+⚠ A reed contact bounces and is less repeatable than the optical slot sensors, so this one is
+for a **travel limit**, where a few milliseconds of bounce costs nothing — homing stays on the
+two optical sensors. ⚠ Its rest state (N/O vs N/C) is still to be confirmed with the magnet,
+and that decides whether the input reads inverted.

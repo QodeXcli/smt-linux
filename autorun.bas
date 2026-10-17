@@ -48,16 +48,13 @@ FASTDEC = 2000000
 SRAMP = 50
 
 ' ------------------------------------------------------------------------------
-' 4. PERMANENT HARDWARE GANTRY LOCK (FPGA Hard-Lock)
+' 4. NO gantry link and NO drive enable at power-up
 ' ------------------------------------------------------------------------------
-AXIS_MODE(Y2_AXIS) = 2        ' BIT1=1: Permanent lock maintain (never drops connect on limits/alarms)
-CLUTCH_RATE(Y2_AXIS) = 1000000' Instant zero-delay electronic gear ratio
-BASE(Y2_AXIS)
-CONNECT(-1, Y1_AXIS)          ' FPGA Hardware Lock: Axis 2 tracks Axis 1 with -1:1 ratio
+' An earlier version linked Y2 to Y1 here (CONNECT(-1) with AXIS_MODE=2, "never drops on
+' limits/alarms") and set WDOG=1, so the drives were energised the moment the controller
+' booted, with nobody at the machine. That is removed. The Y2 link and WDOG=1 are applied by
+' webui-server.ps1 only when the operator arms, and only after the Y2 direction has been
+' verified (docs/HARDWARE-FINDINGS.md 3f). Racking is not detected by anything.
+WDOG = 0
 
-' ------------------------------------------------------------------------------
-' 5. Enable Hardware Safety Watchdog
-' ------------------------------------------------------------------------------
-WDOG = 1                      ' Release safety cutoff, enable hardware pulse generators
-
-PRINT "SMT Dual-Gantry (Axis 1 & 2) and Head (Axis 0) Initialized & Hard-Locked Successfully!"
+PRINT "SMT axes 0/1/2 configured. Drives NOT enabled, Y2 NOT linked - arm from the operator UI."

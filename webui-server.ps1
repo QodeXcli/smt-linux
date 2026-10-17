@@ -15,6 +15,7 @@ if (-not (Test-Path $webuiDir)) {
 }
 
 $stateFile = Join-Path $scriptDir "machine-state.json"
+$jobFile = Join-Path $scriptDir "job.json"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 
 # C# P/Invoke for 32-bit zmotion.dll
@@ -37,10 +38,36 @@ public class ZmcHardware {
 
 Add-Type -TypeDefinition $csharp
 
+# ZMC_OpenEth blocks for many seconds when the controller is absent, and this server is
+# single-threaded: called on every UI poll it froze the whole UI. So a connect is only
+# attempted after a fast ping answers, and at most once every 10 s.
+$script:lastConnectTry = [DateTime]::MinValue
+function Try-ConnectZmc {
+    if (([DateTime]::Now - $script:lastConnectTry).TotalSeconds -lt 10) { return $false }
+    $script:lastConnectTry = [DateTime]::Now
+    try {
+        $reply = (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300)
+        if ($reply.Status -ne 'Success') { return $false }
+    } catch { return $false }
+    $h = [IntPtr]::Zero
+    $r = [ZmcHardware]::ZMC_OpenEth($ZmcIp, [ref]$h)
+    if ($r -eq 0 -and $h -ne [IntPtr]::Zero) {
+        $script:zmcHandle = $h
+        $script:controllerConnected = $true
+        # A (re)connection may follow a controller reboot, which zeroes every DPOS: the datum
+        # taken before it no longer means anything.
+        if ($machineState) { $machineState.datum_set = $false }
+        # At startup Lock-Gantry is not defined yet; the first status sync takes the lock.
+        if (Get-Command Lock-Gantry -ErrorAction SilentlyContinue) { [void](Lock-Gantry) }
+        return $true
+    }
+    return $false
+}
+
 # Connect to ZMC
 $zmcHandle = [IntPtr]::Zero
-$ret = [ZmcHardware]::ZMC_OpenEth($ZmcIp, [ref]$zmcHandle)
-$controllerConnected = ($ret -eq 0 -and $zmcHandle -ne [IntPtr]::Zero)
+$controllerConnected = $false
+[void](Try-ConnectZmc)
 
 function Zmc-Exec([string]$cmd) {
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
@@ -80,16 +107,29 @@ function Send-Gantry-Udp([string]$cmd) {
     }
 }
 
-# Auto-Enforce Gantry Lock and Axis Modes immediately on start
-function Enforce-Gantry-Lock {
+# ⚠⚠ SAFETY RESIDUALS (CLAUDE.md "Non-negotiable", docs/SAFETY-RESIDUALS.md):
+#   single-channel safety wiring, no external device monitoring, no guard interlock,
+#   and the E-stop needs a person - nothing stops this machine automatically except
+#   software that may itself have failed. Racking (Y1 vs Y2) is NOT detected by anything.
+#   Homing is NOT implemented: "set datum" only zeroes the counters where the gantry stands.
+#   This server talks to three controllers over three links; there is no known stop
+#   command for the head board, so a software stop cannot reach the Z lifts / rotations.
+
+# Gantry drive configuration. Applied ONLY when the operator arms (never at startup).
+# The Y2 follow ratio must be confirmed on the machine (docs/HARDWARE-FINDINGS.md §3f:
+# hand-turn test with couplings open) and recorded in machine-state.json as
+#   "gantry": { "y2_connect_ratio": -1, "y2_direction_verified": true }
+# Until then arming is refused.
+function Enable-Drives {
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
-        Write-Output "Enforcing Hardware Gantry Lock (Axis 1 & 2)..."
-        # Stop factory unlocked loop if running in Task 0
+        Write-Output "Operator arm: configuring axes 0/1/2 and enabling drives..."
+        # Stop whatever program the controller is running in task 0 so it cannot move axes
+        # behind this server's back.
         Zmc-Exec "STOPTASK 0"
-        
+
         Zmc-Exec "BASE(1)"
         Zmc-Exec "CANCEL(2)"
-        Zmc-Exec "ATYPE=1"
+        Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.y_encoders_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
         Zmc-Exec "SPEED=100000"
         Zmc-Exec "ACCEL=500000"
@@ -98,8 +138,7 @@ function Enforce-Gantry-Lock {
         Zmc-Exec "SRAMP=50"
         
         Zmc-Exec "BASE(2)"
-        Zmc-Exec "CANCEL(2)"
-        Zmc-Exec "ATYPE=1"
+        Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.y_encoders_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
         Zmc-Exec "SPEED=100000"
         Zmc-Exec "ACCEL=500000"
@@ -107,14 +146,14 @@ function Enforce-Gantry-Lock {
         Zmc-Exec "FASTDEC=2000000"
         Zmc-Exec "SRAMP=50"
         
-        # Hard Lock Axis 2 to Axis 1 with AXIS_MODE=2 (never drops lock on errors/limits)
-        Zmc-Exec "AXIS_MODE=2"
-        Zmc-Exec "CLUTCH_RATE=1000000"
-        Zmc-Exec "CONNECT(-1, 1)"
-        
+        # Software gear link on the ZMC: axis 2 follows axis 1 at the verified ratio.
+        # This is a controller-side follow, not a hardware lock, and it does not detect racking.
+        # AXIS_MODE back to 0 (an earlier version set 2 = "keep the link through alarms/limits").
+        [void](Lock-Gantry)
+
         Zmc-Exec "BASE(0)"
         Zmc-Exec "CANCEL(2)"
-        Zmc-Exec "ATYPE=1"
+        Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.x_encoder_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
         Zmc-Exec "SPEED=250000"
         Zmc-Exec "ACCEL=1500000"
@@ -123,15 +162,76 @@ function Enforce-Gantry-Lock {
         Zmc-Exec "SRAMP=50"
         
         Zmc-Exec "WDOG=1"
-        Write-Output "Hardware Gantry Lock active: Axis 2 slave to Axis 1 (-1:1 ratio, AXIS_MODE=2)"
+        Write-Output ("Drives enabled. Axis 2 follows axis 1 at ratio " + $gantryCfg.y2_connect_ratio)
     }
 }
 
-Enforce-Gantry-Lock
+# Keep Y2 linked to Y1 whenever the ZMC is connected, armed or not, so that nothing - this
+# server, RTSys, a controller program - can move Y1 alone. Never enables the drives.
+# Only with a verified ratio. Returns $true when the link is in place.
+function Lock-Gantry {
+    if (-not $controllerConnected -or -not $gantryCfg.y2_direction_verified) { return $false }
+    if ((Zmc-Exec "?LINK_AXIS(2)") -eq "1") { $machineState.lock_note = ""; return $true }
+    # Never behind a program that is running on the controller (found 2026-10-16: MAIN.BAS in
+    # task 0, with UNITS(1)=302.8181 and UNITS(2)=2000). Arming stops it and equalises UNITS.
+    if ((Zmc-Exec "?*task") -match 'Task:0 Running') {
+        $machineState.lock_note = "Y2 not locked: a program is running on the ZMC (task 0). Arming stops it and locks."
+        return $false
+    }
+    # A ratio of -1 is only right if both axes count the same unit.
+    $u1 = Zmc-Exec "?UNITS(1)"; $u2 = Zmc-Exec "?UNITS(2)"
+    if ($u1 -ne $u2) {
+        $machineState.lock_note = "Y2 not locked: UNITS(1)=$u1 and UNITS(2)=$u2 differ. Arming sets both to 1 and locks."
+        return $false
+    }
+    # Not while Y1 is moving: a link taken mid-move would start Y2 from a different point.
+    if ((Zmc-Exec "?IDLE(1)") -ne "-1") { return $false }
+    Zmc-Exec "BASE(2)" | Out-Null
+    Zmc-Exec "AXIS_MODE=0" | Out-Null
+    Zmc-Exec "CLUTCH_RATE=1000000" | Out-Null
+    Zmc-Exec ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)") | Out-Null
+    Start-Sleep -Milliseconds 100
+    return ((Zmc-Exec "?LINK_AXIS(2)") -eq "1")
+}
+
+# Stop every axis on the ZMC and remove drive enable. RAPIDSTOP also ends the Y2 CONNECT,
+# so the link is put back straight away (drives off, nothing moves).
+function Disable-Drives {
+    if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
+        Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+        Start-Sleep -Milliseconds 300
+        Zmc-Exec "WDOG=0" | Out-Null
+        [void](Lock-Gantry)
+    }
+}
+
+function Test-AxesIdle {
+    if (-not $controllerConnected) { return $false }
+    # Axis 2 is not checked: while it follows axis 1 its CONNECT is itself a running move.
+    foreach ($ax in 0, 1) {
+        if ((Zmc-Exec "?IDLE($ax)") -ne "-1") { return $false }
+    }
+    return $true
+}
+
+function Wait-AxesIdle([int]$timeoutMs) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        if (Test-AxesIdle) { return $true }
+        Start-Sleep -Milliseconds 50
+    }
+    return $false
+}
+
+# Drives are NOT enabled here. The controller's own program is left running until the operator arms.
 
 # Machine Calibration & Safety Bounds (2 cm margins)
 $cal = @{
     pulses_per_mm_x = 500.0
+    # Wire sign of X: -1 = negative DPOS(0) is X+ (to the operator's right, standing in front
+    # of the machine). Confirmed by the owner 2026-10-16 after a +1 trial moved the gantry the
+    # wrong way.
+    x_sign = -1
     pulses_per_mm_y = 500.0
     x_total_stroke_mm = 680.0
     y_total_stroke_mm = 520.0
@@ -142,11 +242,69 @@ $cal = @{
     y_max_safe_mm = 500.0
 }
 
+# Y2 follow ratio: unverified until the operator records it (see Enable-Drives).
+$gantryCfg = @{
+    y2_connect_ratio = -1
+    y2_direction_verified = $false
+    # Delta ASD-A2-L encoder outputs (OA/OB/OZ) wired to the ZMC303X DB15 EA/EB/EZ of Y1 and Y2
+    # (HARDWARE-FINDINGS.md 16.2). Off until the wiring is done. When on, axes 1 and 2 run
+    # ATYPE 4 (pulse/dir out + quadrature in) and MPOS is the drive's real position.
+    # P1-44=128, P1-45=1 -> 10000 command pulses/rev; P1-46=2500 -> 10000 encoder counts/rev,
+    # so DPOS and MPOS are in the same unit.
+    y_encoders_wired = $false
+    x_encoder_wired = $false
+    # Limits, in mm. Following error = DPOS - MPOS on one axis. Racking = the two Y following
+    # errors disagreeing (both sides lagging together is not racking; one side lagging is).
+    following_error_limit_mm = 3.0
+    racking_limit_mm = 0.5
+    # Park position: where the vendor's reset left the gantry. Read off this UI by the owner
+    # 2026-10-16 with the gantry standing there (matches the vendor's initial stop
+    # X 113.33 from the right end, Y 135, within ~10 mm).
+    park_x_mm = 557.0
+    park_y_mm = 118.1
+}
+
+# Head configuration (machine-state.json "head"). This machine has 8 nozzles fitted
+# (docs/head-geometry.md: heads 1-8 populated, 9-12 empty), so nothing is sent to 9-12.
+# Z: the wire command is a RELATIVE step count, so the position below is only what this
+# server has commanded since the last Z home (102w). 100 pulses/mm is the vendor run-parameter
+# value (run-parameter-file.md line 2, never checked with a ruler); 15 mm is the stroke the
+# owner confirmed by feel (head-geometry.md).
+# Inside this server "down" is positive. On the wire the sign is z_down_sign: observed on
+# this machine 2026-10-16 that NEGATIVE step counts move a nozzle DOWN, so z_down_sign = -1.
+$headCfg = @{
+    nozzle_count = 8
+    z_pulses_per_mm = 100.0
+    z_max_down_mm = 15.0
+    z_down_sign = -1
+}
+
+# ZMC AXISSTATUS bits that stop and disarm: remote drive error (4), forward/reverse limit
+# (8/16), following error limit (128), forward/reverse soft limit (256/512).
+$axisAlarmMask = 4 + 8 + 16 + 128 + 256 + 512
+
 if (Test-Path $stateFile) {
     try {
         $loaded = Get-Content $stateFile -Raw | ConvertFrom-Json
+        if ($loaded.gantry) {
+            if ($null -ne $loaded.gantry.y2_connect_ratio) { $gantryCfg.y2_connect_ratio = [int]$loaded.gantry.y2_connect_ratio }
+            $gantryCfg.y2_direction_verified = ($loaded.gantry.y2_direction_verified -eq $true)
+            $gantryCfg.y_encoders_wired = ($loaded.gantry.y_encoders_wired -eq $true)
+            $gantryCfg.x_encoder_wired = ($loaded.gantry.x_encoder_wired -eq $true)
+            if ($loaded.gantry.following_error_limit_mm) { $gantryCfg.following_error_limit_mm = [double]$loaded.gantry.following_error_limit_mm }
+            if ($loaded.gantry.racking_limit_mm) { $gantryCfg.racking_limit_mm = [double]$loaded.gantry.racking_limit_mm }
+            if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
+            if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
+        }
+        if ($loaded.head) {
+            if ($loaded.head.nozzle_count) { $headCfg.nozzle_count = [Math]::Max(1, [Math]::Min(12, [int]$loaded.head.nozzle_count)) }
+            if ($loaded.head.z_pulses_per_mm) { $headCfg.z_pulses_per_mm = [double]$loaded.head.z_pulses_per_mm }
+            if ($loaded.head.z_max_down_mm) { $headCfg.z_max_down_mm = [double]$loaded.head.z_max_down_mm }
+            if ($loaded.head.z_down_sign -eq 1 -or $loaded.head.z_down_sign -eq -1) { $headCfg.z_down_sign = [int]$loaded.head.z_down_sign }
+        }
         if ($loaded.calibration) {
             $cal.pulses_per_mm_x = [double]$loaded.calibration.pulses_per_mm_x
+            if ($loaded.calibration.x_sign -eq 1 -or $loaded.calibration.x_sign -eq -1) { $cal.x_sign = [int]$loaded.calibration.x_sign }
             $cal.pulses_per_mm_y = [double]$loaded.calibration.pulses_per_mm_y
             $cal.x_total_stroke_mm = [double]$loaded.calibration.x_total_stroke_mm
             $cal.y_total_stroke_mm = [double]$loaded.calibration.y_total_stroke_mm
@@ -167,23 +325,40 @@ $nozzleLetters = @{
 
 # Shared Live Machine State
 $machineState = [hashtable]::Synchronized(@{
-    armed = $true
-    armed_by = "ZMotion Hardware Interface"
+    armed = $false
+    armed_by = ""
+    datum_set = $false
+    moving = $false
+    # "armed" = the operator authorised motion (head, feeders, conveyor). The gantry drives are
+    # a separate, stricter state: ZMC connected and Y2 direction verified.
+    gantry_enabled = $false
+    y2_locked = $false
+    gantry_board_init = $false
+    following_error_mm = @{}
+    racking_mm = $null
+    lock_note = ""
+    nozzle_count = $headCfg.nozzle_count
+    z_cfg = $headCfg
+    # False until 102w (Z home) is sent in this session: before that, Z positions are unknown.
+    z_homed = $false
+    # Lets an open UI page notice that the server restarted and reload itself.
+    server_started = (Get-Date).ToString("o")
     x = 0.0
     y = 0.0
     board_x = 0.0
     board_y = 0.0
-    telemetry_frames = 100
-    telemetry_age_ms = 10
-    last = "Ready - ZMC303X + Head + Gantry Online"
+    telemetry_frames = 0
+    telemetry_age_ms = -1
+    last = "Ready - DISARMED (drives not enabled, no datum set)"
     z_pulses = 0
-    z_zeroed = @(1,2,3,4,5,6,7,8,9,10,11,12)
-    words = @("ok", "zmc_connected", "gantry_locked", "head_link_up", "gantry_link_up")
-    reset_ok_ms = 100
+    z_zeroed = @()
+    words = @()
+    reset_ok_ms = 0
+    # UDP boards send no acknowledgement this server reads, so their link state is unknown.
     link_up = @(
-        @{ board = "Gantry (Axis 1/2 + Feeders + Conveyor)"; ip = $GantryIp; port = 1000; status = "Online" },
-        @{ board = "Head (12-Z + 12-R + 24-Valves)"; ip = $HeadIp; port = 2000; status = "Online" },
-        @{ board = "ZMC303X (Axis 0 X-Head + Axis 1/2 Dual-Y)"; ip = $ZmcIp; port = 502; status = "Online" }
+        @{ board = "Gantry board (Feeders + Conveyor + Pump)"; ip = $GantryIp; port = 1000; status = "Unknown (UDP, unacknowledged)" },
+        @{ board = "Head board (12-Z + 12-R + 24-Valves)"; ip = $HeadIp; port = 2000; status = "Unknown (UDP, unacknowledged)" },
+        @{ board = "ZMC (Axis 0 X + Axis 1/2 Y1/Y2)"; ip = $ZmcIp; port = 0; status = $(if ($controllerConnected) { "Connected" } else { "Not connected" }) }
     )
     limits = $cal
     pump = $false
@@ -195,35 +370,159 @@ $machineState = [hashtable]::Synchronized(@{
 })
 
 # Initialize nozzle states
-for ($i = 1; $i -le 12; $i++) {
+for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
     $machineState.valves["v_$i"] = $false       # Vacuum (Bank A)
     $machineState.valves["b_$i"] = $false       # Blow-off (Bank B)
     $machineState.rotations["r_$i"] = 0.0       # Angle deg
     $machineState.z_heights["z_$i"] = 0         # Steps
 }
 
-# Sync with Hardware & Auto-Reconnect Watchdog
-function Sync-Hardware-State {
-    if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
-        $ret = [ZmcHardware]::ZMC_OpenEth($ZmcIp, [ref]$zmcHandle)
-        if ($ret -eq 0 -and $zmcHandle -ne [IntPtr]::Zero) {
-            $script:controllerConnected = $true
-            Enforce-Gantry-Lock
+# Move one nozzle's Z by a relative step count (positive = DOWN), inside 0 (top) .. z_max_down_mm.
+# Returns "" when sent, otherwise the reason it was refused.
+function Move-NozzleZ([int]$noz, [int]$steps) {
+    if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
+    if ($steps -eq 0) { return "" }
+    $cur = [int]$machineState.z_heights["z_$noz"]
+    $target = $cur + $steps
+    $maxSteps = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
+    if (-not $machineState.z_homed) {
+        # Position unknown: allow moving up only (towards the home stop), never down.
+        if ($steps -gt 0) { return "Z position unknown - raise the nozzles to the top, then press 'nozzles are at the top (Z zero)'" }
+    } else {
+        if ($target -gt $maxSteps) {
+            return ("Nozzle $noz Z limit: " + [Math]::Round($target / $headCfg.z_pulses_per_mm, 2) + " mm requested, max " + $headCfg.z_max_down_mm + " mm down")
+        }
+        if ($target -lt 0) { return ("Nozzle $noz would go above Z home (top): it is " + [Math]::Round($cur / $headCfg.z_pulses_per_mm, 2) + " mm down, move up at most that much") }
+    }
+    $letter = $nozzleLetters[$noz].ToUpper()
+    Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter) | Out-Null
+    $machineState.z_heights["z_$noz"] = $(if ($machineState.z_homed) { $target } else { 0 })
+    return ""
+}
+
+# Set the position counters so the gantry reads (xMm, yMm) where it stands now.
+# X on the wire: xMm = x_sign * DPOS(0) / pulses_per_mm_x. Y: yMm = DPOS(1) / pulses_per_mm_y.
+function Set-Datum([double]$xMm, [double]$yMm) {
+    Zmc-Exec "STOPTASK 0" | Out-Null
+    foreach ($ax in 0, 1, 2) { Zmc-Exec "BASE($ax)" | Out-Null; Zmc-Exec "UNITS=1" | Out-Null }
+    Zmc-Exec "BASE(2)" | Out-Null
+    Zmc-Exec "CANCEL(2)" | Out-Null
+    $px = [int][Math]::Round($cal.x_sign * $xMm * $cal.pulses_per_mm_x)
+    $py = [int][Math]::Round($yMm * $cal.pulses_per_mm_y)
+    foreach ($pair in @(@(0, $px), @(1, $py), @(2, -$py))) {
+        Zmc-Exec ("BASE(" + $pair[0] + ")") | Out-Null
+        Zmc-Exec ("DPOS=" + $pair[1]) | Out-Null
+        Zmc-Exec ("MPOS=" + $pair[1]) | Out-Null
+    }
+    [void](Lock-Gantry)
+    $machineState.datum_set = $true
+}
+
+# With encoders wired: per-axis following error and Y1/Y2 racking. Returns $false (after
+# entering the safe state) when a limit is exceeded. A wrong encoder sign shows up as a
+# following error that grows with the first move, so it stops the machine rather than hiding.
+function Test-EncoderLimits {
+    $machineState.following_error_mm = @{}
+    $axes = @()
+    if ($gantryCfg.x_encoder_wired) { $axes += 0 }
+    if ($gantryCfg.y_encoders_wired) { $axes += 1, 2 }
+    if ($axes.Count -eq 0) { return $true }
+    $fe = @{}
+    foreach ($ax in $axes) {
+        $d = Zmc-Exec "?DPOS($ax)"; $m = Zmc-Exec "?MPOS($ax)"
+        if (-not ($d -match '^-?[\d.]+$' -and $m -match '^-?[\d.]+$')) { continue }
+        $ppm = $(if ($ax -eq 0) { $cal.pulses_per_mm_x } else { $cal.pulses_per_mm_y })
+        $fe[$ax] = ([double]$d - [double]$m) / $ppm
+        $machineState.following_error_mm["axis_$ax"] = [Math]::Round($fe[$ax], 3)
+        if ([Math]::Abs($fe[$ax]) -gt $gantryCfg.following_error_limit_mm) {
+            Enter-SafeState ("Axis $ax following error " + [Math]::Round($fe[$ax], 2) + " mm (limit " + $gantryCfg.following_error_limit_mm + " mm)")
+            return $false
         }
     }
-    if ($controllerConnected) {
-        $link2 = Zmc-Exec "?LINK_AXIS(2)"
-        $mode2 = Zmc-Exec "?AXIS_MODE(2)"
-        # Watchdog: If lock is ever dropped (e.g. machine rebooted or reset), immediately re-apply lock!
-        if ($link2 -ne "1" -or $mode2 -ne "2") {
-            Enforce-Gantry-Lock
+    if ($fe.ContainsKey(1) -and $fe.ContainsKey(2)) {
+        # Axis 2 is commanded at ratio * axis 1, so its error is expected to be ratio * axis 1's.
+        $rack = $fe[1] - ($fe[2] / $gantryCfg.y2_connect_ratio)
+        $machineState.racking_mm = [Math]::Round($rack, 3)
+        if ([Math]::Abs($rack) -gt $gantryCfg.racking_limit_mm) {
+            Enter-SafeState ("RACKING: Y1 and Y2 disagree by " + [Math]::Round($rack, 2) + " mm (limit " + $gantryCfg.racking_limit_mm + " mm)")
+            return $false
         }
+    }
+    return $true
+}
+
+# Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
+function Enter-SafeState([string]$reason) {
+    Disable-Drives
+    $machineState.armed = $false
+    $machineState.armed_by = ""
+    $machineState.gantry_enabled = $false
+    $machineState.datum_set = $false
+    $machineState.last = "SAFE STATE: $reason"
+    Write-Output "SAFE STATE: $reason"
+}
+
+# Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
+# disarms the machine and the operator has to arm again.
+function Sync-Hardware-State {
+    $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
+    if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
+        if ($machineState.gantry_enabled) {
+            $machineState.gantry_enabled = $false
+            $machineState.datum_set = $false
+            $machineState.last = "SAFE STATE: ZMC connection lost - gantry disabled, datum cleared"
+        }
+        [void](Try-ConnectZmc)
+    }
+    if ($controllerConnected) {
         $dpos0 = Zmc-Exec "?DPOS(0)"
+        if ($dpos0 -eq "") {
+            # Execute failed: treat the link as lost.
+            Write-Output ("{0:HH:mm:ss} ZMC stopped answering (ping: {1})" -f (Get-Date), (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300).Status)
+            $script:controllerConnected = $false
+            if ($machineState.gantry_enabled) {
+                $machineState.gantry_enabled = $false
+                $machineState.datum_set = $false
+                $machineState.last = "SAFE STATE: ZMC stopped answering - gantry disabled, datum cleared"
+            }
+            return
+        }
         $dpos1 = Zmc-Exec "?DPOS(1)"
         $link2 = Zmc-Exec "?LINK_AXIS(2)"
-        
+        $machineState.moving = -not (Test-AxesIdle)
+        if ($machineState.datum_set -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
+            # The controller's own program is running again: it was rebooted or restarted.
+            Write-Output ("{0:HH:mm:ss} ZMC program running again - controller reboot?" -f (Get-Date))
+            $machineState.datum_set = $false
+            $machineState.gantry_enabled = $false
+            $machineState.last = "ZMC program restarted (controller reboot?) - datum cleared, gantry disabled. Arm again."
+        }
+        if (-not $machineState.gantry_enabled -and $link2 -ne "1") {
+            if (Lock-Gantry) { $link2 = "1" }
+        }
+        $machineState.y2_locked = ($link2 -eq "1")
+
+        if ($machineState.gantry_enabled) {
+            # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
+            if ($link2 -ne "1") {
+                Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)"
+            } elseif (-not (Test-EncoderLimits)) {
+                # Test-EncoderLimits has already put the machine in the safe state.
+            } else {
+                foreach ($ax in 0, 1, 2) {
+                    $st = Zmc-Exec "?AXISSTATUS($ax)"
+                    if ($st -match '^\d+') {
+                        if (([int]$st -band $axisAlarmMask) -ne 0) {
+                            Enter-SafeState "Axis $ax alarm (AXISSTATUS=$st)"
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
         if ($dpos0 -match '^-?\d+') {
-            $xMm = - [double]$dpos0 / $cal.pulses_per_mm_x
+            $xMm = $cal.x_sign * [double]$dpos0 / $cal.pulses_per_mm_x
             $machineState.x = [Math]::Round($xMm, 2)
             $machineState.board_x = [Math]::Round($xMm, 2)
         }
@@ -242,9 +541,12 @@ function Sync-Hardware-State {
                 dpos_y1 = [double]$dpos1
                 last_saved = (Get-Date).ToString("o")
             }
+            gantry = $gantryCfg
+            head = $headCfg
             status = @{
-                homed = $true
-                gantry_locked = ($link2 -eq "1")
+                # Never a homing cycle: only "the counters were zeroed in this session".
+                datum_set_this_session = [bool]$machineState.datum_set
+                y2_linked = ($link2 -eq "1")
                 controller_ip = $ZmcIp
             }
         }
@@ -272,12 +574,12 @@ try {
 }
 
 Write-Output "SERVER_STARTED: $prefix"
-Write-Output "  ZMC303X Controller: $ZmcIp"
+Write-Output "  ZMC Controller: $ZmcIp (connected: $controllerConnected, drives NOT enabled until operator arms)"
 Write-Output "  Gantry/Feeder Controller: ${GantryIp}:1000"
 Write-Output "  Head Controller: ${HeadIp}:2000"
 Write-Output "Safe Boundaries Enforced:"
-Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (2cm safety margin)")
-Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (2cm safety margin)")
+Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
+Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 
 while ($listener.IsListening) {
     try {
@@ -288,16 +590,6 @@ while ($listener.IsListening) {
         $urlPath = $request.Url.AbsolutePath
         $method = $request.HttpMethod
 
-        $response.Headers.Add("Access-Control-Allow-Origin", "*")
-        $response.Headers.Add("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        $response.Headers.Add("Access-Control-Allow-Headers", "Content-Type")
-
-        if ($method -eq "OPTIONS") {
-            $response.StatusCode = 200
-            $response.Close()
-            continue
-        }
-
         # Helper to return JSON
         function Send-Json($obj) {
             $response.ContentType = "application/json; charset=utf-8"
@@ -306,6 +598,49 @@ while ($listener.IsListening) {
             $response.ContentLength64 = $bytes.Length
             $response.OutputStream.Write($bytes, 0, $bytes.Length)
             $response.Close()
+        }
+
+        # Refuse an action with a message the UI shows, and the current state.
+        function Send-Refusal([string]$msg) {
+            $machineState.last = "REFUSED: $msg"
+            $obj = @{}
+            foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+            $obj.error = $msg
+            Send-Json $obj
+        }
+
+        # Same-origin only. No CORS headers are sent, and any /api/ request that a browser
+        # marks as coming from another site is rejected, so a web page open in another tab
+        # cannot arm or move the machine.
+        if ($urlPath.StartsWith("/api/")) {
+            $origin = $request.Headers["Origin"]
+            $fetchSite = $request.Headers["Sec-Fetch-Site"]
+            $allowedOrigins = @("http://localhost:$Port", "http://127.0.0.1:$Port")
+            $badOrigin = ($origin -and ($allowedOrigins -notcontains $origin))
+            $badSite = ($fetchSite -and ($fetchSite -ne "same-origin") -and ($fetchSite -ne "none"))
+            if ($method -eq "OPTIONS" -or $badOrigin -or $badSite) {
+                $response.StatusCode = 403
+                $msg = [System.Text.Encoding]::UTF8.GetBytes("Forbidden: cross-origin request")
+                $response.OutputStream.Write($msg, 0, $msg.Length)
+                $response.Close()
+                continue
+            }
+        }
+
+        # Every command that can move something or energise an output passes this gate.
+        function Test-Armed {
+            if (-not $machineState.armed) { Send-Refusal "Machine is DISARMED - arm first"; return $false }
+            return $true
+        }
+
+        # Gantry motion additionally needs the ZMC, a datum, and no motion already in progress.
+        function Test-GantryReady {
+            if (-not (Test-Armed)) { return $false }
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; return $false }
+            if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; return $false }
+            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless"; return $false }
+            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; return $false }
+            return $true
         }
 
         # 1. API: Status
@@ -318,10 +653,10 @@ while ($listener.IsListening) {
         # 2. API: Machine Info
         if ($urlPath -eq "/api/machine") {
             $info = @{
-                controller = "ZMotion ZMC303X (IP $ZmcIp)"
-                gantry_controller = "$GantryIp:1000"
-                head_controller = "$HeadIp:2000"
-                gantry_mode = "Hardware FPGA Lock (Axis 1 Master, Axis 2 Inverse Slave)"
+                controller = "ZMotion ZMC (IP $ZmcIp)"
+                gantry_controller = "${GantryIp}:1000"
+                head_controller = "${HeadIp}:2000"
+                gantry_mode = "ZMC software follow: axis 2 CONNECT to axis 1 (ratio from machine-state.json; racking not detected)"
                 limits = $cal
                 nozzles = 12
                 feeders = 80
@@ -333,18 +668,45 @@ while ($listener.IsListening) {
         # 3. API: Arm / Disarm
         if ($urlPath -eq "/api/arm") {
             $on = $request.QueryString["on"] -eq "1"
-            $machineState.armed = $on
-            $machineState.armed_by = if ($on) { "Operator at machine" } else { "" }
-            $machineState.last = if ($on) { "ARMED - Hardware motion enabled" } else { "Disarmed - Dry runs" }
+            if (-not $on) {
+                Enter-SafeState "Operator disarmed"
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+            # Head, feeders and conveyor do not depend on the ZMC: arming always authorises them.
+            $machineState.armed = $true
+            $machineState.armed_by = "Operator at machine"
+            $gantryMsg = ""
+            if (-not $controllerConnected) {
+                $gantryMsg = "Gantry NOT enabled: ZMC not connected."
+            } elseif (-not $gantryCfg.y2_direction_verified) {
+                $gantryMsg = "Gantry NOT enabled: Y2 follow ratio not verified (HARDWARE-FINDINGS.md 3f, then gantry.y2_direction_verified=true in machine-state.json)."
+            } else {
+                Enable-Drives
+                Start-Sleep -Milliseconds 200
+                if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                    Disable-Drives
+                    $gantryMsg = "Gantry NOT enabled: Y2 link did not take after CONNECT - drives disabled again."
+                } else {
+                    $machineState.gantry_enabled = $true
+                    $gantryMsg = "Gantry drives enabled."
+                }
+            }
+            $machineState.last = "ARMED - head, feeders and conveyor live. $gantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+            Sync-Hardware-State
             Send-Json $machineState
             continue
         }
 
         # 4. API: Jog (WITH 2 CM BOUNDARY SAFETY ENFORCEMENT)
         if ($urlPath -eq "/api/jog") {
-            $axis = $request.QueryString["axis"].ToLower()
+            $axis = "$($request.QueryString["axis"])".ToLower()
             $mm = [double]($request.QueryString["mm"])
-            
+            if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "Unknown axis '$axis'"; continue }
+            if (-not (Test-GantryReady)) { continue }
+            Sync-Hardware-State
+
             $currentX = [double]$machineState.x
             $currentY = [double]$machineState.y
             
@@ -355,34 +717,42 @@ while ($listener.IsListening) {
             $violates = $false
             $errorMsg = ""
             
+            # Soft limits, relative to the datum set this session (not to a homed position).
+            # The same bounds as /api/moveto, so a jog cannot reach what an absolute move refuses.
             if ($axis -eq "x") {
-                if ($targetX -lt 0) {
+                if ($targetX -lt $cal.x_min_safe_mm) {
                     $violates = $true
-                    $errorMsg = "X- Limit Blocked! Left mechanical stop reached (0 mm)."
+                    $errorMsg = "X- soft limit (" + $cal.x_min_safe_mm + " mm from datum)"
                 } elseif ($targetX -gt $cal.x_max_safe_mm) {
                     $violates = $true
-                    $errorMsg = "X+ Limit Blocked! 2 cm safety margin before right chassis (660 mm)."
+                    $errorMsg = "X+ soft limit (" + $cal.x_max_safe_mm + " mm from datum)"
                 }
             } elseif ($axis -eq "y") {
-                if ($targetY -lt 0) {
+                if ($targetY -lt $cal.y_min_safe_mm) {
                     $violates = $true
-                    $errorMsg = "Y- Limit Blocked! Rear mechanical stop reached (0 mm)."
+                    $errorMsg = "Y- soft limit (" + $cal.y_min_safe_mm + " mm from datum)"
                 } elseif ($targetY -gt $cal.y_max_safe_mm) {
                     $violates = $true
-                    $errorMsg = "Y+ Limit Blocked! 2 cm safety margin before front chassis (500 mm)."
+                    $errorMsg = "Y+ soft limit (" + $cal.y_max_safe_mm + " mm from datum)"
                 }
             }
-            
+
+            # Outside the safe area (just after the corner reference) a jog that brings the axis
+            # back towards the safe area is allowed; one that goes further out never is.
             if ($violates) {
-                $errObj = @{ error = $errorMsg; armed = $true; x = $currentX; y = $currentY; last = $errorMsg }
-                Send-Json $errObj
-                continue
-            }
-            
-            # Execute Real Motion on ZMC
-            if ($machineState.armed -and $controllerConnected) {
+                $inward = $false
                 if ($axis -eq "x") {
-                    $pulses = - [int][Math]::Round($mm * $cal.pulses_per_mm_x)
+                    $inward = ($currentX -gt $cal.x_max_safe_mm -and $targetX -lt $currentX) -or ($currentX -lt $cal.x_min_safe_mm -and $targetX -gt $currentX)
+                } else {
+                    $inward = ($currentY -gt $cal.y_max_safe_mm -and $targetY -lt $currentY) -or ($currentY -lt $cal.y_min_safe_mm -and $targetY -gt $currentY)
+                }
+                if (-not $inward) { Send-Refusal $errorMsg; continue }
+            }
+
+            # Execute Real Motion on ZMC
+            if ($true) {
+                if ($axis -eq "x") {
+                    $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
                     Zmc-Exec "BASE(0)"
                     Zmc-Exec "SPEED=250000"
                     Zmc-Exec "ACCEL=1500000"
@@ -396,9 +766,7 @@ while ($listener.IsListening) {
                     Zmc-Exec "DECEL=1000000"
                     Zmc-Exec "MOVE($pulses)"
                 }
-                $machineState.last = "Moved $axis by $mm mm (Position: X=$targetX mm, Y=$targetY mm)"
-            } else {
-                $machineState.last = "DRY RUN - would move $axis by $mm mm"
+                $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
             }
             
             Sync-Hardware-State
@@ -410,19 +778,26 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/moveto") {
             $reqX = [double]($request.QueryString["x"])
             $reqY = [double]($request.QueryString["y"])
-            
-            $safeX = [Math]::Max($cal.x_min_safe_mm, [Math]::Min($cal.x_max_safe_mm, $reqX))
-            $safeY = [Math]::Max($cal.y_min_safe_mm, [Math]::Min($cal.y_max_safe_mm, $reqY))
-            
+            if (-not (Test-GantryReady)) { continue }
+            Sync-Hardware-State
+
+            # Refuse, never clamp: a clamped target is a different position than the one asked for.
+            if ($reqX -lt $cal.x_min_safe_mm -or $reqX -gt $cal.x_max_safe_mm -or $reqY -lt $cal.y_min_safe_mm -or $reqY -gt $cal.y_max_safe_mm) {
+                Send-Refusal ("Target X=$reqX Y=$reqY is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm)
+                continue
+            }
+            $safeX = $reqX
+            $safeY = $reqY
+
             $currentX = [double]$machineState.x
             $currentY = [double]$machineState.y
             
             $deltaX = $safeX - $currentX
             $deltaY = $safeY - $currentY
             
-            if ($machineState.armed -and $controllerConnected) {
+            if ($true) {
                 if ([Math]::Abs($deltaX) -gt 0.01) {
-                    $pulsesX = - [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
                     Zmc-Exec "BASE(0)"
                     Zmc-Exec "SPEED=250000"
                     Zmc-Exec "ACCEL=1500000"
@@ -445,20 +820,55 @@ while ($listener.IsListening) {
             continue
         }
 
+        # Park (the vendor's reset end position). X first, then Y, each waited for.
+        if ($urlPath -eq "/api/park") {
+            if (-not (Test-GantryReady)) { continue }
+            Sync-Hardware-State
+            $dx = $gantryCfg.park_x_mm - [double]$machineState.x
+            $dy = $gantryCfg.park_y_mm - [double]$machineState.y
+            if ([Math]::Abs($dx) -gt 0.01) {
+                Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+                Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: X did not arrive within 30 s"; Send-Json $machineState; continue }
+            }
+            if ([Math]::Abs($dy) -gt 0.01) {
+                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=60000" | Out-Null
+                Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
+                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: Y did not arrive within 30 s"; Send-Json $machineState; continue }
+            }
+            Sync-Hardware-State
+            $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+            Send-Json $machineState
+            continue
+        }
+
+        # The current position becomes the park position (kept in machine-state.json).
+        if ($urlPath -eq "/api/park/set-here") {
+            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+            Sync-Hardware-State
+            $gantryCfg.park_x_mm = [double]$machineState.x
+            $gantryCfg.park_y_mm = [double]$machineState.y
+            $machineState.last = "Park position set to X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+            Send-Json $machineState
+            continue
+        }
+
         # 6. API: Stop
         if ($urlPath -eq "/api/stop") {
-            if ($controllerConnected) {
-                Zmc-Exec "BASE(0)"
-                Zmc-Exec "CANCEL(2)"
-                Zmc-Exec "BASE(1)"
-                Zmc-Exec "CANCEL(2)"
-            }
-            # Also close all vacuum valves as emergency precaution
-            for ($n = 1; $n -le 12; $n++) {
-                Send-Head-Udp ("00" + $n + "q")
-                $machineState.valves["v_$n"] = $false
-            }
-            $machineState.last = "EMERGENCY STOP (ABS Cancel) executed on all axes & valves!"
+            # A stop is never refused, whatever the arm state.
+            # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
+            Enter-SafeState "Software STOP"
+            # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
+            Send-Gantry-Udp "101n" | Out-Null
+            Send-Gantry-Udp "102n" | Out-Null
+            # 3) 106r to BOTH boards: the vendor's limit-alarm stop (smt_link::udp
+            #    SOFT_STOP_BOTH_BOARDS). Read from context, not from a capture, so it is sent
+            #    alongside the jog stops, never instead of them. Vacuum is left as it is, so held
+            #    parts are not dropped onto the board.
+            Send-Gantry-Udp "106r" | Out-Null
+            Send-Head-Udp "106r" | Out-Null
+            $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
+                "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -466,24 +876,33 @@ while ($listener.IsListening) {
 
         # 7. API: Home / Set Datum
         if ($urlPath -eq "/api/home" -or $urlPath -eq "/api/set-datum") {
-            if ($controllerConnected) {
-                Zmc-Exec "BASE(0)"
-                Zmc-Exec "DPOS=0"
-                Zmc-Exec "MPOS=0"
-                Zmc-Exec "BASE(1)"
-                Zmc-Exec "DPOS=0"
-                Zmc-Exec "MPOS=0"
-                Zmc-Exec "BASE(2)"
-                Zmc-Exec "DPOS=0"
-                Zmc-Exec "MPOS=0"
-                Zmc-Exec "CONNECT(-1, 1)"
-                Zmc-Exec "AXIS_MODE=2"
-            }
-            $machineState.x = 0.0
-            $machineState.y = 0.0
-            $machineState.board_x = 0.0
-            $machineState.board_y = 0.0
-            $machineState.last = "Zero datum re-established (Left-Back stops = 0, 0 mm)"
+            # Removed 2026-10-16: "here = X0 Y0" taken at the rear-right corner (the only physical
+            # reference this machine has) made the next park move drive the gantry INTO the
+            # right end stop. The corner reference (/api/set-datum-corner) is the only datum.
+            Send-Refusal "Plain datum removed: push the gantry to the rear-right corner and use the corner reference"
+            continue
+            # ⚠ NOT a homing cycle: no limit or home switch is read. This zeroes the counters
+            # wherever the gantry stands, and every soft limit is measured from here. Only valid
+            # if the operator has put the gantry at the left-rear reference by hand/jog.
+            # Done disarmed, so the Y2 link is not in place while the counters change.
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+            Set-Datum 0 0
+            $machineState.last = "Datum set at the current position (manual datum, not a homing cycle)"
+            Sync-Hardware-State
+            Send-Json $machineState
+            continue
+        }
+
+        # Mechanical reference: the gantry pushed by hand to the rear-right end stops.
+        # That point is X = full X stroke, Y = 0. Not a homing cycle - repeatable only as far
+        # as the end stops are, and the stroke itself is unmeasured.
+        if ($urlPath -eq "/api/set-datum-corner") {
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            if ($machineState.gantry_enabled) { Send-Refusal "Disarm first: the gantry is pushed into the corner by hand with the drives off"; continue }
+            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+            Set-Datum $cal.x_total_stroke_mm 0
+            $machineState.last = ("Reference set: rear-right corner = X " + $cal.x_total_stroke_mm + " mm, Y 0 mm. First move: X- and Y+ by at least " + $cal.safety_margin_mm + " mm into the safe area.")
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -491,24 +910,56 @@ while ($listener.IsListening) {
 
         # 8. API: Head Z-Lift (Nozzle 1..12)
         if ($urlPath -eq "/api/head/z") {
+            if (-not (Test-Armed)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
-            $steps = [int]($request.QueryString["steps"]) # positive = down, negative = up
-            if ($noz -ge 1 -and $noz -le 12 -and $nozzleLetters.ContainsKey($noz)) {
-                $letter = $nozzleLetters[$noz].ToUpper()
-                $cmd = "00" + $steps + $letter
-                $ok = Send-Head-Udp $cmd
-                $machineState.z_heights["z_$noz"] = [int]($machineState.z_heights["z_$noz"]) + $steps
-                $machineState.last = "Head Z: Nozzle $noz ($letter) moved $steps steps (Cmd: $cmd)"
+            # Either mm (preferred) or raw steps. Positive = down.
+            if ($request.QueryString["mm"]) {
+                $steps = [int][Math]::Round([double]($request.QueryString["mm"]) * $headCfg.z_pulses_per_mm)
+            } else {
+                $steps = [int]($request.QueryString["steps"])
             }
+            $why = Move-NozzleZ $noz $steps
+            if ($why) { Send-Refusal $why; continue }
+            $zmm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
+            $machineState.last = "Head Z: nozzle $noz moved $steps steps -> " + $(if ($machineState.z_homed) { "$zmm mm below home" } else { "position unknown (not homed)" })
+            Send-Json $machineState
+            continue
+        }
+
+        # Z home: the vendor's Z-axis-zero button (102w) homes every Z to the top stop.
+        # The board reports z1..z12 when done; this server does not listen for them, so it
+        # waits a fixed time and then treats every Z as at 0.
+        # The operator has raised every nozzle to its top stop and says so: Z = 0 from here.
+        if ($urlPath -eq "/api/head/z-zero-here") {
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+            $machineState.z_homed = $true
+            $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
+            Send-Json $machineState
+            continue
+        }
+
+        if ($urlPath -eq "/api/head/z-home") {
+            # Not sent: what 102w does on this machine is unverified (2026-10-16 the nozzles went
+            # down on an "all up" press - that turned out to be -2000 steps from a stale page,
+            # but 102w itself has never been observed here).
+            Send-Refusal "Z Home (102w) is not used: what it does on this machine is unverified. Raise the nozzles and use 'nozzles are at the top (Z zero)'."
+            continue
+            if (-not (Test-Armed)) { continue }
+            Send-Head-Udp "102w" | Out-Null
+            Start-Sleep -Milliseconds 3000
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+            $machineState.z_homed = $true
+            $machineState.last = "Z home sent (102w). All Z assumed at the top stop - check visually."
             Send-Json $machineState
             continue
         }
 
         # 9. API: Head R-Rotation (Nozzle 1..12)
         if ($urlPath -eq "/api/head/r") {
+            if (-not (Test-Armed)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $steps = [int]($request.QueryString["steps"]) # degrees or steps
-            if ($noz -ge 1 -and $noz -le 12 -and $nozzleLetters.ContainsKey($noz)) {
+            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
                 $letter = $nozzleLetters[$noz].ToLower()
                 $cmd = "00" + $steps + $letter
                 $ok = Send-Head-Udp $cmd
@@ -522,17 +973,22 @@ while ($listener.IsListening) {
         # 10. API: Solenoid Valves (Bank A = Vacuum 1..12, Bank B = Blow 13..24)
         if ($urlPath -eq "/api/head/valve") {
             $noz = [int]($request.QueryString["nozzle"])
-            $type = $request.QueryString["type"].ToLower() # "vacuum" or "blow"
+            $type = "$($request.QueryString["type"])".ToLower() # "vacuum" or "blow"
             $state = [int]($request.QueryString["state"])   # 1 = ON, 0 = OFF
             
-            if ($noz -ge 1 -and $noz -le 12) {
+            # Closing a vacuum valve is always allowed; opening one needs the machine armed.
+            if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-Armed)) { continue }
+            # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no
+            # on/off is offered for a blow valve - use the purge pulse, which sends the vendor's pair.
+            if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
+            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
                 if ($type -eq "vacuum") {
                     # Bank A: 00<n>k (on) / 00<n>q (off)
                     $letter = if ($state -eq 1) { "k" } else { "q" }
                     $cmd = "00" + $noz + $letter
                     Send-Head-Udp $cmd
                     $machineState.valves["v_$noz"] = ($state -eq 1)
-                    $machineState.last = "Vacuum Nozzle ${noz}: " + (if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
+                    $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
                 } elseif ($type -eq "blow") {
                     # Bank B: 00<n+12>k (on) / 00<n+12>q (off)
                     $valveNum = $noz + 12
@@ -540,7 +996,7 @@ while ($listener.IsListening) {
                     $cmd = "00" + $valveNum + $letter
                     Send-Head-Udp $cmd
                     $machineState.valves["b_$noz"] = ($state -eq 1)
-                    $machineState.last = "Blow-off Nozzle ${noz}: " + (if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
+                    $machineState.last = "Blow-off Nozzle ${noz}: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
                 }
             }
             Send-Json $machineState
@@ -549,21 +1005,23 @@ while ($listener.IsListening) {
 
         # 11. API: All Valves Master Control
         if ($urlPath -eq "/api/head/all-valves") {
-            $act = $request.QueryString["action"].ToLower()
+            $act = "$($request.QueryString["action"])".ToLower()
+            if ($act -eq "vacuum_on" -and -not (Test-Armed)) { continue }
+            if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
             if ($act -eq "vacuum_off") {
-                for ($n = 1; $n -le 12; $n++) {
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     Send-Head-Udp ("00" + $n + "q")
                     $machineState.valves["v_$n"] = $false
                 }
                 $machineState.last = "All 12 Vacuum Valves CLOSED"
             } elseif ($act -eq "vacuum_on") {
-                for ($n = 1; $n -le 12; $n++) {
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     Send-Head-Udp ("00" + $n + "k")
                     $machineState.valves["v_$n"] = $true
                 }
                 $machineState.last = "All 12 Vacuum Valves OPEN"
             } elseif ($act -eq "blow_off") {
-                for ($n = 1; $n -le 12; $n++) {
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     $v = $n + 12
                     Send-Head-Udp ("00" + $v + "q")
                     $machineState.valves["b_$n"] = $false
@@ -576,9 +1034,10 @@ while ($listener.IsListening) {
 
         # 12. API: Purge Pulse (Puff air for N ms)
         if ($urlPath -eq "/api/head/purge") {
+            if (-not (Test-Armed)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $ms = if ($request.QueryString["ms"]) { [int]$request.QueryString["ms"] } else { 120 }
-            if ($noz -ge 1 -and $noz -le 12) {
+            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
                 # Turn off vacuum first
                 Send-Head-Udp ("00" + $noz + "q")
                 $machineState.valves["v_$noz"] = $false
@@ -597,8 +1056,25 @@ while ($listener.IsListening) {
             continue
         }
 
+        # Gantry-board parameter push: what the vendor software sends every time the gantry
+        # board says "ok" (udp-protocol.md 10.37; frames from smt_link::udp
+        # vendor_handshake_parameter_push, values from the run-parameter file). The board does
+        # not keep them through power-off, so without this its rail / conveyor / feeder motors
+        # may have no speed. 10666r and 10187k have no decoded meaning.
+        if ($urlPath -eq "/api/gantry-board/init") {
+            if (-not (Test-Armed)) { continue }
+            $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
+                        "74800S", "815S", "825S", "91900S", "92900S", "10187k")
+            foreach ($f in $frames) { Send-Gantry-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
+            $machineState.gantry_board_init = $true
+            $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
+            Send-Json $machineState
+            continue
+        }
+
         # 13. API: Feeders Advance (1..80)
         if ($urlPath -eq "/api/feeder/advance") {
+            if (-not (Test-Armed)) { continue }
             $fd = [int]($request.QueryString["id"])
             $interval = if ($request.QueryString["interval"]) { [int]$request.QueryString["interval"] } else { 80 }
             if ($fd -ge 1 -and $fd -le 80) {
@@ -619,18 +1095,22 @@ while ($listener.IsListening) {
         # 14. API: Main Vacuum Pump
         if ($urlPath -eq "/api/pump") {
             $state = [int]($request.QueryString["state"])
+            if ($state -eq 1 -and -not (Test-Armed)) { continue }
             # 10188k = on, 10188q = off
+            # WARNING: CLAUDE.md records that the vendor's own buttons contradict each other on
+            # this polarity (reset sends 10188q as "on"). Unresolved - verify on the machine.
             $letter = if ($state -eq 1) { "k" } else { "q" }
             $cmd = "10188" + $letter
             Send-Gantry-Udp $cmd
             $machineState.pump = ($state -eq 1)
-            $machineState.last = "Main Vacuum Pump: " + (if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
+            $machineState.last = "Main Vacuum Pump: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
             Send-Json $machineState
             continue
         }
 
         # 15. API: Conveyor In / Out
         if ($urlPath -eq "/api/conveyor") {
+            if (-not (Test-Armed)) { continue }
             $dir = $request.QueryString["dir"].ToLower()
             $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
             Send-Gantry-Udp $cmd
@@ -641,6 +1121,7 @@ while ($listener.IsListening) {
 
         # 16. API: PCB Clamp Cylinder
         if ($urlPath -eq "/api/clamp") {
+            if (-not (Test-Armed)) { continue }
             # HaRbhix5G: 10182k then 10182q
             Send-Gantry-Udp "10182k"
             Start-Sleep -Milliseconds 60
@@ -653,6 +1134,7 @@ while ($listener.IsListening) {
 
         # 17. API: Rail Width Adjustment Stepper
         if ($urlPath -eq "/api/rail") {
+            if (-not (Test-Armed)) { continue }
             $deltaMm = [double]($request.QueryString["delta_mm"])
             $steps = [int][Math]::Round($deltaMm * 400.0) # 400 steps/mm from run-parameter
             $cmd = "10" + $steps + "B"
@@ -687,16 +1169,18 @@ while ($listener.IsListening) {
                 Send-Gantry-Udp $cmd
                 $machineState.lights.lower = ($state -eq 1)
             }
-            $machineState.last = "Camera LED light ($cam): " + (if ($state -eq 1) { "ON" } else { "OFF" })
+            $machineState.last = "Camera LED light ($cam): " + $(if ($state -eq 1) { "ON" } else { "OFF" })
             Send-Json $machineState
             continue
         }
 
         # 20. API: Rotate Nozzle to Absolute Degree (0..360)
         if ($urlPath -eq "/api/nozzle/rotate-deg") {
+            if (-not (Test-Armed)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $targetDeg = [double]($request.QueryString["deg"])
-            if ($noz -ge 1 -and $noz -le 12 -and $nozzleLetters.ContainsKey($noz)) {
+            if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { Send-Refusal "Nozzle $noz is not fitted"; continue }
+            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
                 $currentDeg = [double]($machineState.rotations["r_$noz"])
                 $deltaDeg = $targetDeg - $currentDeg
                 # Stepper: 17.778 steps per degree (6400 steps / 360 deg)
@@ -715,6 +1199,7 @@ while ($listener.IsListening) {
 
         # 21. API: Match Component Orientation to Nozzle
         if ($urlPath -eq "/api/nozzle/align-component") {
+            if (-not (Test-Armed)) { continue }
             $ref = $request.QueryString["ref"]
             $compRot = [double]($request.QueryString["comp_rot"])
             $feederAngle = if ($request.QueryString["feeder_angle"]) { [double]($request.QueryString["feeder_angle"]) } else { 0.0 }
@@ -725,7 +1210,7 @@ while ($listener.IsListening) {
             if ($netAngle -lt 0) { $netAngle += 360.0 }
             
             # Rotate nozzle
-            if ($noz -ge 1 -and $noz -le 12 -and $nozzleLetters.ContainsKey($noz)) {
+            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
                 $currentDeg = [double]($machineState.rotations["r_$noz"])
                 $deltaDeg = $netAngle - $currentDeg
                 $steps = [int][Math]::Round($deltaDeg * 17.778)
@@ -741,6 +1226,25 @@ while ($listener.IsListening) {
             continue
         }
 
+        # API: Save / load the placement job (components, feeder / nozzle assignment, board origin)
+        if ($urlPath -eq "/api/job/save" -and $method -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            $jsonBody = $reader.ReadToEnd()
+            try { $null = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
+            if (Test-Path $jobFile) { Copy-Item $jobFile ($jobFile + ".bak") -Force }
+            [System.IO.File]::WriteAllText($jobFile, $jsonBody, (New-Object System.Text.UTF8Encoding($false)))
+            Send-Json @{ success = $true }
+            continue
+        }
+        if ($urlPath -eq "/api/job/load") {
+            $response.ContentType = "application/json; charset=utf-8"
+            $bytes = if (Test-Path $jobFile) { [System.IO.File]::ReadAllBytes($jobFile) } else { [System.Text.Encoding]::UTF8.GetBytes("{}") }
+            $response.ContentLength64 = $bytes.Length
+            $response.OutputStream.Write($bytes, 0, $bytes.Length)
+            $response.Close()
+            continue
+        }
+
         # 22. API: Get Calibration Data (12 Nozzles + Camera Center)
         if ($urlPath -eq "/api/calibration/get") {
             $data = $null
@@ -748,9 +1252,10 @@ while ($listener.IsListening) {
                 try { $data = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
             }
             if (-not $data) {
-                # Standard pitch: ~20mm spacing between nozzles
+                # No file yet: nominal placeholders only. Nothing here is measured, so nothing is
+                # marked calibrated (CLAUDE.md head.rs: "an invented offset is a fabricated calibration").
                 $nozzlesObj = @{}
-                for ($i = 1; $i -le 12; $i++) {
+                for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
                     $letter = $nozzleLetters[$i]
                     $pitchOffset = ($i - 1) * 20.0
                     $nozzlesObj["$i"] = @{
@@ -758,17 +1263,18 @@ while ($listener.IsListening) {
                         letter = $letter
                         offset_x_mm = [Math]::Round($pitchOffset, 3)
                         offset_y_mm = 0.0
-                        wobble_um = 6.5
-                        wobble_phase_deg = 0.0
+                        wobble_um = $null
+                        wobble_phase_deg = $null
                         focus_z_steps = 600
-                        tip_type = if ($i -le 4) { "0201/0402 Micro Tip" } elseif ($i -le 8) { "0603/0805 Precision Tip" } else { "SOIC/QFP Multi-Cup" }
-                        calibrated = $true
-                        certified_0201 = $true
-                        last_cal = (Get-Date).ToString("yyyy-MM-dd HH:mm")
+                        tip_type = "unknown"
+                        offset_source = "nominal 20 mm pitch - NOT measured"
+                        calibrated = $false
+                        certified_0201 = $false
+                        last_cal = $null
                     }
                 }
                 $data = @{
-                    bottom_camera_center = @{ x_mm = 210.0; y_mm = 55.0 }
+                    bottom_camera_center = @{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false }
                     nozzles = $nozzlesObj
                     last_updated = (Get-Date).ToString("o")
                 }
@@ -783,7 +1289,7 @@ while ($listener.IsListening) {
             $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
             $jsonBody = $reader.ReadToEnd()
             [System.IO.File]::WriteAllText($calibFile, $jsonBody, [System.Text.Encoding]::UTF8)
-            $machineState.last = "Nozzle Micron Calibration Matrix Saved to Disk (0201 Certified)"
+            $machineState.last = "Nozzle calibration saved to disk"
             $res = @{ success = $true; message = "Calibration saved successfully" }
             Send-Json $res
             continue
@@ -792,7 +1298,11 @@ while ($listener.IsListening) {
         # 24. API: Move Nozzle over Bottom Fly Camera
         if ($urlPath -eq "/api/calibration/move-to-bottom-cam") {
             $noz = [int]($request.QueryString["nozzle"])
-            if ($noz -lt 1 -or $noz -gt 12) { $noz = 1 }
+            if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }
+            if (-not (Test-GantryReady)) { continue }
+            Sync-Hardware-State
+            $camCenterSet = $false
+            $nozCalibrated = $false
 
             # Load calib
             $camX = 210.0
@@ -807,15 +1317,19 @@ while ($listener.IsListening) {
                     if ($cdata.bottom_camera_center) {
                         $camX = [double]$cdata.bottom_camera_center.x_mm
                         $camY = [double]$cdata.bottom_camera_center.y_mm
+                        $camCenterSet = ($cdata.bottom_camera_center.set_by_operator -eq $true)
                     }
                     $nKey = "$noz"
                     if ($cdata.nozzles.$nKey) {
                         $offX = [double]$cdata.nozzles.$nKey.offset_x_mm
                         $offY = [double]$cdata.nozzles.$nKey.offset_y_mm
                         $zSteps = [int]$cdata.nozzles.$nKey.focus_z_steps
+                        $nozCalibrated = ($cdata.nozzles.$nKey.calibrated -eq $true)
                     }
                 } catch {}
             }
+
+            if (-not $camCenterSet) { Send-Refusal "Bottom camera centre not set by the operator yet - jog nozzle 1 over the camera and press 'set camera centre'"; continue }
 
             # Target gantry position so Nozzle i is over bottom camera
             $targetGantryX = $camX - $offX
@@ -825,14 +1339,15 @@ while ($listener.IsListening) {
             $safeX = [Math]::Max($cal.x_min_safe_mm, [Math]::Min($cal.x_max_safe_mm, $targetGantryX))
             $safeY = [Math]::Max($cal.y_min_safe_mm, [Math]::Min($cal.y_max_safe_mm, $targetGantryY))
 
-            if ($machineState.armed -and $controllerConnected) {
+            $moved = $true
+            if ($true) {
                 $curX = [double]$machineState.x
                 $curY = [double]$machineState.y
                 $deltaX = $safeX - $curX
                 $deltaY = $safeY - $curY
 
                 if ([Math]::Abs($deltaX) -gt 0.005) {
-                    $pulsesX = - [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
                     Zmc-Exec "BASE(0)"
                     Zmc-Exec "SPEED=150000"
                     Zmc-Exec "MOVE($pulsesX)"
@@ -843,19 +1358,34 @@ while ($listener.IsListening) {
                     Zmc-Exec "SPEED=80000"
                     Zmc-Exec "MOVE($pulsesY)"
                 }
+                # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
+                $moved = Wait-AxesIdle 20000
+            }
+
+            if (-not $moved) {
+                Enter-SafeState "Gantry did not reach the bottom camera within 20 s"
+                Send-Json $machineState
+                continue
             }
 
             # Turn on Bottom Camera Red Ring LED (10190q to Gantry board)
             Send-Gantry-Udp "10190q"
             $machineState.lights.lower = $true
 
-            # Lower Nozzle to focal plane
+            # Lower the nozzle to the focal plane only for a nozzle whose focus height was
+            # actually set by the operator; an uncalibrated nozzle stays where it is.
             $letter = $nozzleLetters[$noz].ToUpper()
-            $cmd = "00" + $zSteps + $letter
-            Send-Head-Udp $cmd
-            $machineState.z_heights["z_$noz"] = $zSteps
-
-            $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Fly Camera (Z=$zSteps, LED=ON)"
+            if ($nozCalibrated) {
+                # The wire command is relative: move by the difference to the focus height.
+                $why = Move-NozzleZ $noz ($zSteps - [int]$machineState.z_heights["z_$noz"])
+                if ($why) {
+                    $machineState.last = "Positioned Nozzle $noz above Bottom Camera - Z NOT lowered: $why"
+                } else {
+                    $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera (Z=$zSteps steps, LED=ON)"
+                }
+            } else {
+                $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera - Z NOT lowered (nozzle not calibrated)"
+            }
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -871,7 +1401,8 @@ while ($listener.IsListening) {
                 try { $cdata = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
             }
             if (-not $cdata) { $cdata = @{} }
-            $cdata.bottom_camera_center = @{ x_mm = $curX; y_mm = $curY }
+            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+            $cdata.bottom_camera_center = @{ x_mm = $curX; y_mm = $curY; set_by_operator = $true }
             try { $cdata | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
             
             $machineState.last = "Bottom Camera Center set to current Gantry position: X=$curX, Y=$curY mm"

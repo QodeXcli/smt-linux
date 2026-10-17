@@ -2946,3 +2946,69 @@ the only stopping mechanism this machine has, it is single-channel, and **it nee
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals
 and changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+---
+
+## 16. The controller is a `ZMC303X`, and the `ATYPE` table is read — 2026-10-16
+
+Owner: the motion controller is a **`ZMC303X`** (not the `ZMC304X-1` this file assumed since
+§11; its DB26 pin numbers in §11.2/§12 do not apply). Two sources on this PC settle what §14.3
+and §15.6 left open:
+
+- `ZMC303 Motion Controller User Manual V1.7.1.pdf` §3.9 (pp. 32–33): **three DB15 female axis
+  connectors, each with a full differential encoder input.**
+- RTSys 1.3.02 help, `RTBasic/270.html` (`ATYPE -- 轴类型`): the code table.
+
+### 16.1 `ATYPE` codes (RTSys help)
+
+| `ATYPE` | meaning |
+|---|---|
+| 0 | virtual axis |
+| 1 | pulse + direction stepper or servo — **what the operator UI sets today** |
+| 3 | quadrature encoder |
+| **4** | **pulse + direction output + quadrature encoder input** — the mode for the Delta `-L` encoder outputs |
+| 5 | pulse + direction output + pulse/direction encoder input |
+| 7 | pulse + direction + `EZ` input only — ✓ §15.6's reading was right |
+
+### 16.2 ZMC303X axis DB15 ↔ Delta ASDA-A2 `CN1`
+
+| DB15 | signal | ↔ | `CN1` | signal |
+|---|---|---|---|---|
+| 1 / 9 | `PUL+` / `PUL−` | → | 43 / 41 | `PULSE` / `/PULSE` (line-driver input) |
+| 2 / 10 | `DIR+` / `DIR−` | → | 36 / 37 | `SIGN` / `/SIGN` |
+| 4 / 12 | `EA+` / `EA−` | ← | 21 / 22 | `OA` / `/OA` |
+| 5 / 13 | `EB+` / `EB−` | ← | 25 / 23 | `OB` / `/OB` |
+| 6 / 14 | `EZ+` / `EZ−` | ← | 50 / 24 | `OZ` / `/OZ` |
+| 3 | `GND` (5 V return of pulse/encoder) | ↔ | 13 | `GND` |
+| 7 | `IN24–26 / ALM` | ← | drive `ALRM` DO | ⚠ wiring of the DO side not established here |
+| 15 | `OUT8–10 / ENABLE` | → | `SON` DI | ⚠ NPN/PNP still to check (§12.4) |
+
+⚠ The `CN1` `PULSE`/`SIGN` pin numbers are the standard ASDA-A2 line-driver pins and must be
+checked against the drive's own wiring diagram (§10) before any rewiring — this row was not
+read off this machine. The encoder rows are §10's, read from Delta's catalogue.
+
+### 16.3 What it gives, and what it still needs
+
+- ✓ With `ATYPE = 4`, `MPOS` is the **drive's encoder**, not an echo of `DPOS`: real position,
+  following error, and a Y1-vs-Y2 comparison that **detects racking**.
+- ⚠ `P1-46` (encoder output pulses per revolution) must be set **identically on Y1 and Y2**,
+  and `MPOS` scaled from it, or the comparison measures the setting instead of the gantry.
+- ⚠ 17-bit incremental motors (§10): position is still lost at power-off — homing remains.
+- ⚠ Racking stays **undetected** until the encoders are wired, `ATYPE = 4` is set on axes 1
+  and 2, and a threshold is chosen and enforced in software.
+
+### 16.4 Drive parameters read off the machine (owner, 2026-10-16)
+
+| parameter | X | Y1 | Y2 | meaning |
+|---|---|---|---|---|
+| `P1-44` | 128 | 128 | 128 | electronic gear numerator |
+| `P1-45` | 1 | 1 | 1 | electronic gear denominator → 1 280 000 × 1/128 = **10 000 command pulses/rev** |
+| `P1-46` | — | 2500 | 2500 | encoder output pulses/rev → ×4 quadrature = **10 000 counts/rev** at the ZMC |
+
+✓ Y1 and Y2 are byte-identical on all three, and command and encoder resolution coincide, so
+with `ATYPE = 4` `DPOS` and `MPOS` are directly comparable. ⚠ The 500 pulses/mm the UI uses
+implies 20 mm of travel per motor revolution — still unmeasured; a ruler settles it.
+
+`webui-server.ps1` carries the encoder checks behind `gantry.y_encoders_wired` /
+`gantry.x_encoder_wired` (default off): `ATYPE 4`, a per-axis following-error limit (3 mm) and a
+Y1/Y2 racking limit (0.5 mm), each of which stops the ZMC axes and removes drive enable.

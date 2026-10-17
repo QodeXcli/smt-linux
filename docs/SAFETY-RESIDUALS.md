@@ -1188,3 +1188,79 @@ Nothing about a correct pulse voltage makes a first move safe. Still true, all o
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-16 — the PowerShell operator UI (`webui-server.ps1`) made safe to start
+
+**Hardware observed.** A ZMotion ZMC answers at `192.168.0.11` on the PC's first LAN card
+(found 2026-10-05), behind the same switch as the gantry board `192.168.1.116`; the head board
+`192.168.2.116` is on a second card. So the `ZMC` is refitted, as §11/§12 planned. Its exact
+model is not confirmed here (`autorun.bas` says `ZMC303X`, this repo says `ZMC304X-1`).
+
+**What the UI did before this entry** (commit `a8d6d06` and its uncommitted follow-up, written
+by another tool): on start it ran `STOPTASK 0`, linked Y2 to Y1 with `CONNECT(-1,1)` and
+`AXIS_MODE=2` ("never drops on limits/alarms"), and set `WDOG=1` — drives energised with
+nobody arming. It started `armed = true`, sent CORS `*`, re-applied the link on its own if it
+dropped, let Z / R / valves / feeders / conveyor run unarmed, called "set datum" a home and
+persisted `homed: true`, stopped only axes 0/1, lowered a nozzle while the gantry was still
+travelling, and wrote invented nozzle calibration marked `calibrated` / `certified_0201`.
+`autorun.bas` (for the controller's ROM) also linked Y2 and set `WDOG=1` at power-up.
+
+### What changed
+- Drives are enabled only by the operator's **Arm**, and arming is **refused** until
+  `machine-state.json` carries `gantry.y2_direction_verified = true` (the §3f hand-turn test).
+  `AXIS_MODE(2)` is reset to 0; `autorun.bas` no longer links Y2 or sets `WDOG=1`.
+- A lost ZMC link, a dropped Y2 link or an axis alarm bit (`AXISSTATUS` 4/8/16/128/256/512)
+  puts the machine in a safe state (`RAPIDSTOP(2)`, unlink, `WDOG=0`, datum forgotten).
+  Nothing re-enables itself.
+- Every command that moves or energises something needs **Arm**; closing vacuum and the
+  stop never do. Blow-valve on/off is refused (polarity unproven) — purge only.
+- "Set datum" is labelled as what it is, works only disarmed, and is never restored from disk.
+- Stop: `RAPIDSTOP(2)` on the ZMC, `101n` / `102n` to the gantry board, vacuum left as is.
+- `/api/` refuses cross-origin requests.
+- Invented calibration moved to `nozzle-calibration.FABRICATED-backup.json`; the nozzle is
+  lowered at the camera only after the gantry has arrived and only for an operator-set nozzle.
+
+### ⚠⚠ What is still open — not closed by any of the above
+- ⚠⚠ **No stop reaches the head board.** No head stop command is known; a moving Z or R is
+  stopped only by the E-stop.
+- ⚠⚠ **Racking is still undetected.** The ZMC `CONNECT` is a controller-side follow, not a
+  hardware lock, and nothing compares Y1 with Y2.
+- ⚠⚠ **No homing and no travel limits.** Soft limits are relative to a manual datum; the
+  ZMC's limit inputs are not read; `PA20` on a `PS100` ships with drive limits off.
+- ⚠ `500 pulses/mm` in `machine-state.json` is not verified with a ruler.
+- ⚠ This UI bypasses `smt-contract` (arm gate, `degraded.rs`, fault engine) entirely.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-16 (later) — Y2 follow ratio accepted as -1 on the owner's word
+
+The owner chose **ratio -1** (Y2 turns opposite to Y1) on the evidence that the gantry ran
+straight with it under the earlier UI. `gantry.y2_direction_verified = true` was set on that
+basis. ⚠ This is **not** the §3f hand-turn test with couplings open, and racking is still
+detected by nothing. The same day showed this machine's Z sign is the opposite of what the
+software assumed, so a sign taken on trust is not a measured one.
+
+## 2026-10-16 (later) — the Delta `ASD-A2-0421-L` drives are fitted
+
+Owner, 2026-10-16: the gantry runs **Delta `ASD-A2-0421-L`** drives — the `-L` exchange that
+2026-09-26 recorded as "decided, not fitted" has happened. They are commanded by the `ZMC`
+(`192.168.0.11`) in pulse + direction. The `PS100` notes in `CLAUDE.md` describe a drive that is
+no longer on the machine.
+
+### What this changes
+- ✓ The `-L` has line-driver encoder outputs (`OA 21`/`/OA 22`, `OB 25`/`/OB 23`, `OZ 50`/`/OZ 24`,
+  `HARDWARE-FINDINGS.md` §10). Wired to the controller, they give **real position feedback**
+  and make racking **detectable** (Y1 vs Y2) — §9.1's plan becomes buildable. ⚠ Not wired, not
+  read, no threshold: racking is still **undetected today**.
+- ⚠ The motors recorded here are `ECMA-C20604RS`: encoder code `2`, **17-bit incremental**
+  (§10, catalogue naming). An incremental encoder **does not keep position through power-off**,
+  so the machine still has to home at every power-up; only an absolute (`A`-code) motor with a
+  battery box would not.
+- ⚠ Observed the same day on this machine: X and Z directions were the opposite of what the
+  software assumed, the `ZMC` rebooted several times (once right after a 50 mm move — supply
+  dip suspected), and `MAIN.BAS` (not this machine's program) autoruns at every boot.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. The Delta `-L` has `STO`
+hardware, but nothing wires it, so it adds no safety function here.

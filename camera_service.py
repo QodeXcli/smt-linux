@@ -18,7 +18,7 @@ import time
 import socket
 import threading
 import json
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import cv2
 import numpy as np
@@ -100,13 +100,15 @@ class CameraWorker(threading.Thread):
     def capture_loop(self):
         cam = MvCamera()
         dev_list = MV_CC_DEVICE_INFO_LIST()
-        ret = MvCamera.MV_CC_EnumDevices(MV_GIGE_DEVICE | MV_USB_DEVICE, dev_list)
-        if ret != 0 or dev_list.nDeviceNum <= self.index:
+        # Pick the camera by transport (top = GigE, bottom = USB3), not by list index: the
+        # list holds only the cameras that are present, so an index shifts when one is missing.
+        ret = MvCamera.MV_CC_EnumDevices(self.dev_type, dev_list)
+        if ret != 0 or dev_list.nDeviceNum == 0:
             camera_state[self.cam_key]["online"] = False
-            time.sleep(1)
+            time.sleep(2)
             return
 
-        stDevInfo = cast(dev_list.pDeviceInfo[self.index], POINTER(MV_CC_DEVICE_INFO)).contents
+        stDevInfo = cast(dev_list.pDeviceInfo[0], POINTER(MV_CC_DEVICE_INFO)).contents
         ret = cam.MV_CC_CreateHandle(stDevInfo)
         if ret != 0:
             time.sleep(1)
@@ -396,10 +398,13 @@ def main():
     worker_top = CameraWorker(MV_GIGE_DEVICE, "top", 0)
     worker_top.start()
 
-    worker_bottom = CameraWorker(MV_USB_DEVICE, "bottom", 1)
+    worker_bottom = CameraWorker(MV_USB_DEVICE, "bottom", 0)
     worker_bottom.start()
 
-    server = HTTPServer(('0.0.0.0', PORT), StreamHandler)
+    # Threaded: every MJPEG stream is an endless response, and a single-threaded server
+    # served the first one and then nothing else (no second stream, no API call).
+    ThreadingHTTPServer.daemon_threads = True
+    server = ThreadingHTTPServer(('127.0.0.1', PORT), StreamHandler)
     print(f"Streams Live:\n  Top Camera:    http://localhost:{PORT}/stream/top\n  Bottom Camera: http://localhost:{PORT}/stream/bottom\n  Micron Zoom:   http://localhost:{PORT}/stream/calib")
     try:
         server.serve_forever()

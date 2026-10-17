@@ -1,3 +1,13 @@
+param([switch]$ConfirmWriteToControllerRom)
+
+# Writes autorun.zpj into the ZMC's non-volatile memory: whatever it contains then runs
+# every time the controller powers up, with or without this PC. Read autorun.bas first.
+if (-not $ConfirmWriteToControllerRom) {
+    Write-Output "Refusing: this permanently replaces the program stored in the ZMC."
+    Write-Output "Back up the current one first (extract-zmc-project.ps1), then re-run with -ConfirmWriteToControllerRom."
+    exit 1
+}
+
 $csharp = @"
 using System;
 using System.Runtime.InteropServices;
@@ -49,8 +59,8 @@ Write-Output "Active tasks on ZMC:"
 Write-Output $sb.ToString()
 
 # Query gantry lock status
-[ZmcRomBurner]::ZMC_Execute($handle, "?AXIS_MODE(2), LINK_AXIS(2), ATYPE(2)", 1000, $sb, 1024)
-Write-Output "Axis 2 status (AXIS_MODE, LINK_AXIS, ATYPE):"
+[ZmcRomBurner]::ZMC_Execute($handle, "?AXIS_MODE(2), LINK_AXIS(2), ATYPE(2), WDOG", 1000, $sb, 1024)
+Write-Output "Axis 2 status (AXIS_MODE, LINK_AXIS, ATYPE) and WDOG:"
 Write-Output $sb.ToString()
 
 [ZmcRomBurner]::ZMC_Close($handle) | Out-Null

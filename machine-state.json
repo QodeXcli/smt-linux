@@ -1,10 +1,10 @@
 ﻿{
     "current_position":  {
-                             "last_saved":  "2026-10-12T21:58:12.8598580-07:00",
-                             "dpos_y1":  -11183,
-                             "dpos_x":  -1000,
-                             "x_mm":  2,
-                             "y_mm":  -22.37
+                             "last_saved":  "2026-10-16T22:17:57.0447225-07:00",
+                             "dpos_y1":  59050,
+                             "dpos_x":  -78500,
+                             "x_mm":  157,
+                             "y_mm":  118.1
                          },
     "calibration":  {
                         "pulses_per_mm_y":  500,
@@ -15,11 +15,28 @@
                         "x_min_safe_mm":  20,
                         "safety_margin_mm":  20,
                         "y_total_stroke_mm":  520,
+                        "x_sign":  -1,
                         "x_total_stroke_mm":  680
                     },
     "status":  {
-                   "homed":  true,
-                   "controller_ip":  "192.168.0.11",
-                   "gantry_locked":  true
+                   "y2_linked":  true,
+                   "datum_set_this_session":  true,
+                   "controller_ip":  "192.168.0.11"
+               },
+    "head":  {
+                 "nozzle_count":  8,
+                 "z_max_down_mm":  15,
+                 "z_pulses_per_mm":  100,
+                 "z_down_sign":  -1
+             },
+    "gantry":  {
+                   "x_encoder_wired":  false,
+                   "following_error_limit_mm":  3,
+                   "park_x_mm":  557,
+                   "y_encoders_wired":  false,
+                   "park_y_mm":  118.1,
+                   "y2_connect_ratio":  -1,
+                   "y2_direction_verified":  true,
+                   "racking_limit_mm":  0.5
                }
 }

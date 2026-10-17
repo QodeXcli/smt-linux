@@ -390,6 +390,8 @@
     
     .note { font-size: 12px; color: var(--dim); line-height: 1.5; }
     .note b { color: var(--text); }
+    .fi { padding: 5px 7px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: #fff; font-size: 12px; }
+    .fl { display: block; font-size: 11px; color: var(--dim); margin-bottom: 2px; }
     .chip-step, .chip-mstep {
       padding: 5px 10px;
       font-size: 11px;
@@ -432,7 +434,7 @@
         <span>X: <b id="hdrX">0.00</b> mm</span>
         <span>Y: <b id="hdrY">0.00</b> mm</span>
       </div>
-      <button class="btn-arm on" id="btnArm" onclick="toggleArm()">ARMED (حرکت واقعی)</button>
+      <button class="btn-arm off" id="btnArm" onclick="toggleArm()">DISARMED (درایوها خاموش)</button>
       <button class="btn-stop" onclick="emergencyStop()">🛑 توقف اضطراری (STOP)</button>
     </div>
   </div>
@@ -453,14 +455,17 @@
 <!-- Main Wrap -->
 <div class="main-wrap">
 
-  <!-- 1. PLACEMENT & CSV TAB -->
+  <!-- 1. PLACEMENT TAB: CSV or manual entry, per-component feeder / nozzle, position verification -->
   <div class="view-panel active" id="tab-placement">
     <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;padding:10px 16px;flex-wrap:wrap;gap:12px">
-      <div style="display:flex;align-items:center;gap:12px">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <label for="csvFileInput" class="btn" style="background:var(--accent);color:#fff;border-color:var(--accent);padding:8px 16px;cursor:pointer;border-radius:7px;font-weight:700">
           📂 بارگذاری فایل Pick & Place (CSV)
         </label>
         <input type="file" id="csvFileInput" accept=".csv" style="display:none" onchange="handleFileUpload(event)">
+        <button onclick="toggleManualForm()" style="padding:8px 14px;font-weight:700">➕ افزودن دستی قطعه</button>
+        <button onclick="saveJob()" style="padding:8px 14px">💾 ذخیره‌ی کار</button>
+        <button onclick="loadJob()" style="padding:8px 14px">📥 بارگذاری کار ذخیره‌شده</button>
         <span id="csvFileName" style="color:var(--dim);font-size:12.5px">هیچ فایلی انتخاب نشده است</span>
       </div>
       <div style="display:flex;gap:8px">
@@ -470,49 +475,109 @@
       </div>
     </div>
 
+    <!-- Manual add form -->
+    <div class="card" id="manualForm" style="display:none;padding:12px 16px">
+      <div class="card-hd"><h2>افزودن دستی قطعه</h2><span class="note">مختصات نسبت به مبدأ برد (mm)، همان مختصات فایل CAD</span></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+        <div><label class="fl">نام (Ref)</label><input id="mRef" class="fi" style="width:80px" placeholder="R1"></div>
+        <div><label class="fl">مقدار</label><input id="mVal" class="fi" style="width:90px" placeholder="10k"></div>
+        <div><label class="fl">پکیج</label><input id="mPkg" class="fi" style="width:90px" placeholder="0603"></div>
+        <div><label class="fl">X (mm)</label><input id="mX" type="number" step="0.01" class="fi" style="width:80px"></div>
+        <div><label class="fl">Y (mm)</label><input id="mY" type="number" step="0.01" class="fi" style="width:80px"></div>
+        <div><label class="fl">زاویه (°)</label><input id="mRot" type="number" step="0.1" value="0" class="fi" style="width:70px"></div>
+        <div><label class="fl">لایه</label><select id="mSide" class="fi"><option value="top">رو</option><option value="bottom">پشت</option></select></div>
+        <div><label class="fl">فیدر</label><select id="mFeeder" class="fi"></select></div>
+        <div><label class="fl">نازل</label><select id="mNozzle" class="fi"></select></div>
+        <button onclick="addManualComponent(false)" style="background:var(--accent);color:#fff;min-height:34px">افزودن</button>
+        <button onclick="addManualComponent(true)" style="min-height:34px" title="X و Y از موقعیت فعلی دوربین بالا نسبت به مبدأ برد گرفته می‌شود">افزودن با موقعیت فعلی دوربین</button>
+      </div>
+    </div>
+
+    <!-- Board origin -->
+    <div class="card" style="flex-direction:row;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 16px">
+      <b style="font-size:13px">مبدأ برد روی دستگاه:</b>
+      <span class="mono" id="originText">ثبت نشده</span>
+      <button onclick="teachBoardOrigin()" style="padding:6px 12px">📍 ثبت مبدأ = موقعیت فعلی دوربین بالا</button>
+      <button onclick="gotoBoardOrigin()" style="padding:6px 12px">رفتن به مبدأ</button>
+      <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipX" onchange="onFlipChange()"> X برد برعکس X دستگاه</label>
+      <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipY" onchange="onFlipChange()" checked> Y برد برعکس Y دستگاه</label>
+      <label style="display:flex;gap:4px;align-items:center;font-size:12.5px;margin-right:auto"><input type="checkbox" id="groupAssign" checked> تغییر فیدر/نازل روی همه‌ی قطعات هم‌مقدار و هم‌پکیج اعمال شود</label>
+      <span class="note" style="width:100%">⚠ فرض شده دوربین بالا نقطه‌ی مرجع گانتری است و برد روی میز چرخش ندارد. اگه موقعیت‌ها کمی جابجا هستند، با «تأیید موقعیت» تک‌تک اصلاحشان کنید.</span>
+    </div>
+
     <div class="grid-2" style="flex:1">
-      <!-- PCB Interactive Canvas -->
-      <div class="card" style="min-height:460px;padding:0">
-        <div class="card-hd" style="padding:10px 14px;border-bottom:1px solid var(--border)">
-          <h2>نمای تعاملی بورد مدار چاپی روی میز کار</h2>
-          <span style="font-size:12px;color:var(--dim)">بزرگنمایی با اسکرول · جابجایی با درگ</span>
+      <!-- PCB canvas + verification panel -->
+      <div style="display:flex;flex-direction:column;gap:12px">
+        <div class="card" style="min-height:300px;padding:0">
+          <div class="card-hd" style="padding:10px 14px;border-bottom:1px solid var(--border)">
+            <h2>نمای برد</h2>
+            <span style="font-size:12px;color:var(--dim)">روی قطعه کلیک کنید تا انتخاب شود · سبز = موقعیت تأییدشده</span>
+          </div>
+          <div class="cv-host" id="stageHost" ondragover="event.preventDefault()" ondrop="handleDropFile(event)">
+            <canvas id="stageCanvas" onclick="onCanvasClick(event)"></canvas>
+            <div class="empty-zone" id="emptyPlaceholder" onclick="document.getElementById('csvFileInput').click()">
+              <div style="font-size:36px">📥</div>
+              <b style="font-size:15px;color:#fff">فایل Pick & Place (CSV) را بکشید و اینجا رها کنید</b>
+              <span style="font-size:12px;color:var(--dim)">یا با «افزودن دستی قطعه» قطعه‌ها را یکی‌یکی وارد کنید</span>
+            </div>
+          </div>
         </div>
-        <div class="cv-host" id="stageHost" ondragover="event.preventDefault()" ondrop="handleDropFile(event)">
-          <canvas id="stageCanvas"></canvas>
-          <div class="empty-zone" id="emptyPlaceholder" onclick="document.getElementById('csvFileInput').click()">
-            <div style="font-size:36px">📥</div>
-            <b style="font-size:15px;color:#fff">فایل Pick & Place (CSV) را بکشید و اینجا رها کنید</b>
-            <span style="font-size:12px;color:var(--dim)">یا روی دکمه بالا برای انتخاب فایل خروجی آلتیوم دیزاینر کلیک نمایید</span>
+
+        <div class="card" id="verifyPanel">
+          <div class="card-hd"><h2>تأیید موقعیت قطعه</h2><span class="badge" id="verifyRef">هیچ قطعه‌ای انتخاب نشده</span></div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap">
+            <div style="position:relative;width:320px;max-width:100%;aspect-ratio:3/2;background:#000;border-radius:8px;overflow:hidden">
+              <img src="http://localhost:8082/stream/top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا" onerror="this.alt='دوربین بالا در دسترس نیست';" />
+              <div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:#ff3b3b;opacity:.8"></div>
+              <div style="position:absolute;top:50%;left:0;right:0;height:1px;background:#ff3b3b;opacity:.8"></div>
+            </div>
+            <div style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:8px">
+              <div class="note" id="verifyInfo">یک قطعه را از جدول یا نقشه انتخاب کنید.</div>
+              <button onclick="gotoSelected()" style="background:var(--accent);color:#fff">۱) بردن دوربین بالا روی قطعه</button>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
+                <span class="note">اصلاح با جوگ:</span>
+                <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option></select>
+                <button onclick="jog('x',-1,vStepVal())">X-</button>
+                <button onclick="jog('x',1,vStepVal())">X+</button>
+                <button onclick="jog('y',-1,vStepVal())">Y-</button>
+                <button onclick="jog('y',1,vStepVal())">Y+</button>
+              </div>
+              <button onclick="confirmSelectedPosition()" style="background:#238636;color:#fff">۲) ✓ موقعیت درست است (ذخیره‌ی موقعیت فعلی)</button>
+              <div style="display:flex;gap:6px">
+                <button onclick="selectRelative(-1)" style="flex:1">◄ قطعه‌ی قبلی</button>
+                <button onclick="selectRelative(1)" style="flex:1">قطعه‌ی بعدی ►</button>
+              </div>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Placement List Table -->
-      <div class="card" style="max-height:520px;overflow-y:auto">
+      <div class="card" style="max-height:760px;overflow-y:auto">
         <div class="card-hd">
           <h2>لیست قطعات چیدمان</h2>
-          <span class="note">تیک «عدم نصب»: نادیده گرفتن قطعه</span>
+          <span class="note" id="jobSummary"></span>
         </div>
         <div class="tbl-host">
           <table>
             <thead>
               <tr>
-                <th>نام قطعه</th>
-                <th>پکیج</th>
-                <th>مقدار</th>
+                <th>✓</th>
+                <th>نام</th>
+                <th>مقدار / پکیج</th>
                 <th>X (mm)</th>
                 <th>Y (mm)</th>
-                <th>زاویه (°)</th>
+                <th>زاویه</th>
                 <th>فیدر</th>
                 <th>نازل</th>
                 <th style="text-align:center">عدم نصب</th>
-                <th>عملیات</th>
+                <th></th>
               </tr>
             </thead>
             <tbody id="pnpTableBody">
               <tr>
                 <td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">
-                  فایل CSV هنوز آپلود نشده است.
+                  هنوز قطعه‌ای وارد نشده است.
                 </td>
               </tr>
             </tbody>
@@ -749,7 +814,7 @@
       <div class="card">
         <div class="card-hd">
           <h2>کنترل جوگ گانتری (X و Y)</h2>
-          <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> قفل سخت‌افزاری محور ۱ و ۲ فعال</span>
+          <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> Y2 پیرو Y1 (نرم‌افزاری روی ZMC)</span>
         </div>
         
         <div style="display:flex;gap:6px;justify-content:center;margin-bottom:12px" id="stepChips">
@@ -766,7 +831,7 @@
           <div class="sp"></div>
           
           <button onclick="jog('x', -1)">◄ X- (چپ)</button>
-          <button onclick="setDatumZero()" style="background:#1b2330;font-size:12px">⌂ صفر مبنا</button>
+          <button onclick="setDatumCorner()" style="background:#8957e5;color:#fff;font-size:11px" title="گانتری در گوشه‌ی عقب-راست = X680 Y0">📍 مرجع گوشه</button>
           <button onclick="jog('x', 1)">X+ (راست) ►</button>
           
           <div class="sp"></div>
@@ -774,8 +839,14 @@
           <div class="sp"></div>
         </div>
 
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+          <button onclick="setDatumCorner()" style="background:#8957e5;color:#fff;font-weight:700;flex:1">📍 گانتری در گوشه‌ی عقب-راست است (مرجع)</button>
+          <button onclick="goPark()" style="background:#238636;color:#fff;font-weight:700;flex:1">⟲ ریست: رفتن به موقعیت پارک</button>
+          <button onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
+        </div>
+        <div class="note" style="margin-top:6px">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
         <div class="note" style="margin-top:10px">
-          <b>محدوده ایمن مکانیکی:</b> ۲ سانتی‌متر از لبه‌های فیزیکی دستگاه حائل ایمن اعمال شده است (X: 20 الی 660 میلی‌متر، Y: 20 الی 500 میلی‌متر).
+          <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به صفر مبنایی که دستی ثبت شده</b> — Home واقعی و سنسور حد وجود ندارد.
         </div>
       </div>
 
@@ -816,7 +887,13 @@
       </div>
       <div style="display:flex;gap:8px">
         <button onclick="zeroAllRotations()" style="background:var(--surface-2);font-weight:700">↺ صفر کردن تمام زوایا (0°)</button>
-        <button onclick="allZUpMaster()" style="background:#b62324;border-color:#d73a49;color:#fff;font-weight:700">▲ بالا بردن تمام ۱۲ نازل (Z Safe)</button>
+        <span class="note">گام Z:</span>
+        <button class="chip-zstep chip-step" data-mm="0.1" onclick="setZStep(0.1)">0.1</button>
+        <button class="chip-zstep chip-step" data-mm="0.5" onclick="setZStep(0.5)">0.5</button>
+        <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
+        <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
+        <button onclick="allZUpMaster()" style="background:#1f6feb;color:#fff;font-weight:700">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
+        <button onclick="zZeroHere()" style="background:#238636;color:#fff;font-weight:700">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
 
@@ -933,6 +1010,10 @@
           <h2>ایستگاه کانوایر، کلمپ و تنظیم عرض ریل</h2>
         </div>
         <div style="display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;gap:10px;align-items:center;background:#0c1117;padding:10px;border-radius:8px;border:1px solid var(--border)">
+            <button onclick="initGantryBoard()" id="btnGantryInit" style="background:#8957e5;color:#fff;font-weight:700;min-height:40px">🔌 راه‌اندازی برد گانتری (ارسال پارامترها)</button>
+            <span class="note">بعد از هر بار روشن شدن دستگاه یک بار بزنید. بدون آن، موتورهای ریل، کانوایر و فیدر ممکن است حرکت نکنند.</span>
+          </div>
           <div style="display:flex;gap:10px">
             <button onclick="conveyorCmd('in')" style="flex:1;background:#238636;color:#fff;min-height:44px">⏩ ورود بورد به دستگاه (102D)</button>
             <button onclick="conveyorCmd('out')" style="flex:1;background:#1f6feb;color:#fff;min-height:44px">⏪ خروج بورد (101D)</button>
@@ -964,14 +1045,14 @@
       </div>
 
       <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;background:#0c1117;padding:12px;border-radius:8px;border:1px solid var(--border)">
-        <button onclick="startAutoJob()" style="background:#238636;color:#fff;padding:10px 24px;font-size:14px;font-weight:700">▶ شروع اجرای چیدمان</button>
-        <button onclick="pauseAutoJob()" style="background:#d29922;color:#000;padding:10px 18px">⏸ مکث (Pause)</button>
-        <button onclick="stepAutoJob()" style="background:#1f6feb;color:#fff;padding:10px 18px">⏭ تست یک مرحله (Single Step)</button>
-        <button onclick="stopAutoJob()" style="background:var(--bad);color:#fff;padding:10px 18px">⏹ لغو عملیات</button>
-        <label style="display:flex;gap:6px;align-items:center;margin-right:auto;font-size:13px;cursor:pointer">
-          <input type="checkbox" id="dryRunCheckbox">
-          <span>حالت تست حرکتی خشک (Dry Run - بدون تخلیه وکیوم)</span>
+        <button onclick="startAutoJob()" style="background:#238636;color:#fff;padding:10px 24px;font-size:14px;font-weight:700">▶ شروع تست مسیر (دوربین روی هر قطعه)</button>
+        <button onclick="pauseAutoJob()" style="background:#d29922;color:#000;padding:10px 18px">⏸ مکث</button>
+        <button onclick="stepAutoJob()" style="background:#1f6feb;color:#fff;padding:10px 18px">⏭ قطعه‌ی بعدی</button>
+        <button onclick="stopAutoJob()" style="background:var(--bad);color:#fff;padding:10px 18px">⏹ لغو</button>
+        <label style="display:flex;gap:6px;align-items:center;font-size:13px">توقف روی هر قطعه (ثانیه):
+          <input type="number" id="dwellSec" value="1.5" min="0.2" step="0.1" class="fi" style="width:60px">
         </label>
+        <div class="note" style="width:100%">⚠ برداشتن قطعه از فیدر هنوز پیاده‌سازی نشده (مختصات برداشت فیدرها، ارتفاع برداشت و بررسی وکیوم وجود ندارد). این بخش فقط مسیر را با دوربین بالا نشان می‌دهد تا موقعیت‌ها را چک کنید.</div>
       </div>
 
       <div style="margin-top:12px">
@@ -995,8 +1076,10 @@
 
 <script>
 // --- State & Constants ---
+let NOZZLE_COUNT = 8;
+let zStepMm = 1;
 const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
-let machineState = { x: 0, y: 0, armed: true, valves: {}, z_heights: {}, rotations: {}, pump: false, clamp: false, lights: {upper: false, lower: false} };
+let machineState = { x: 0, y: 0, armed: false, valves: {}, z_heights: {}, rotations: {}, pump: false, clamp: false, lights: {upper: false, lower: false} };
 let currentStep = 1;
 let currentMicroStep = 0.005;
 let currentActiveTab = 'placement';
@@ -1038,6 +1121,45 @@ function setMicroStep(val) {
   event.target.style.color = 'var(--accent)';
 }
 
+// --- Refusals: shown on every tab, translated where the reason is known ---
+const REFUSAL_FA = [
+  [/Plain datum removed/, 'دکمه‌ی صفر ساده حذف شده: گانتری را به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
+  [/DISARMED/, 'دستگاه Disarm است - اول دکمه‌ی ARM را بزنید.'],
+  [/No datum set/, 'مرجع ثبت نشده (بعد از هر روشن شدن یا قطع ZMC پاک می‌شود). Disarm کنید، گانتری را با دست به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
+  [/Gantry drives are not enabled/, 'درایوهای گانتری روشن نیستند. یک بار Disarm و دوباره ARM کنید و پیغام پایین صفحه را ببینید.'],
+  [/ZMC not connected/, 'کنترلر ZMC وصل نیست (192.168.0.11). روشن بودن و کابل آن را چک کنید.'],
+  [/Axes still moving/, 'گانتری هنوز در حال حرکت است - صبر کنید تا حرکت قبلی تمام شود.'],
+  [/soft limit|outside the soft limits/, 'خارج از محدوده‌ی ایمن - حرکت انجام نشد.'],
+  [/Z position unknown/, 'ارتفاع Z معلوم نیست: اول نازل‌ها را بالا ببرید و «نازل‌ها بالا هستند (صفر Z)» را بزنید.'],
+  [/Z limit/, 'از حداکثر پایین رفتن Z بیشتر می‌شود - حرکت انجام نشد.'],
+  [/above Z home/, 'نازل بالاتر از صفر Z نمی‌رود.'],
+  [/not fitted/, 'این نازل روی دستگاه نصب نیست.'],
+  [/Blow valve/, 'روشن/خاموش کردن پاف هوا پشتیبانی نمی‌شود - از دکمه‌ی «پاف هوا» استفاده کنید.'],
+  [/Y2 follow ratio not verified/, 'جهت Y2 تأیید نشده است.'],
+  [/Bottom camera centre not set/, 'مرکز دوربین پایین هنوز ثبت نشده است.'],
+];
+function translateRefusal(msg) {
+  for (const [re, fa] of REFUSAL_FA) if (re.test(msg)) return fa + '\n(' + msg + ')';
+  return msg;
+}
+let toastTimer = null;
+function showToast(text) {
+  let t = document.getElementById('refusalToast');
+  if (!t) {
+    t = document.createElement('div');
+    t.id = 'refusalToast';
+    t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);z-index:9999;max-width:min(680px,92vw);' +
+      'background:#3d1418;border:1px solid #f85149;color:#fff;padding:12px 18px;border-radius:10px;font-size:14px;' +
+      'line-height:1.7;white-space:pre-line;box-shadow:0 8px 30px rgba(0,0,0,.5);cursor:pointer;direction:rtl';
+    t.onclick = () => { t.style.display = 'none'; };
+    document.body.appendChild(t);
+  }
+  t.textContent = '⛔ ' + text;
+  t.style.display = 'block';
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.style.display = 'none'; }, 7000);
+}
+
 // --- API Calls ---
 async function api(path) {
   try {
@@ -1045,6 +1167,7 @@ async function api(path) {
     const data = await res.json().catch(() => ({}));
     if (data.error) {
       logAction("⚠️ خطا: " + data.error);
+      showToast(translateRefusal(data.error));
     }
     updateUI(data);
     return data;
@@ -1053,8 +1176,8 @@ async function api(path) {
   }
 }
 
-async function jog(axis, sign) {
-  await api(`/api/jog?axis=${axis}&mm=${sign * currentStep}`);
+async function jog(axis, sign, step) {
+  await api(`/api/jog?axis=${axis}&mm=${sign * (step || currentStep)}`);
 }
 
 async function moveToAbsolute() {
@@ -1064,8 +1187,23 @@ async function moveToAbsolute() {
 }
 
 async function setDatumZero() {
-  if (!confirm("آیا موقعیت فعلی به عنوان صفر مبنا (Left-Rear Datum = 0,0) ثبت شود؟")) return;
+  if (!confirm("این Home واقعی نیست: شمارنده‌ها در همین نقطه صفر می‌شوند و همه‌ی محدوده‌های ایمنی از اینجا حساب می‌شوند.\nگانتری دقیقاً در گوشه‌ی چپ-عقب است؟")) return;
   await api(`/api/set-datum`);
+}
+
+async function goPark() {
+  await api('/api/park');
+}
+
+async function setParkHere() {
+  if (!confirm(`موقعیت فعلی (X=${machineState.x}, Y=${machineState.y}) به‌عنوان موقعیت پارک ذخیره شود؟`)) return;
+  await api('/api/park/set-here');
+}
+
+async function setDatumCorner() {
+  if (machineState.armed && machineState.gantry_enabled) { alert('اول Disarm کنید و گانتری را با دست به گوشه ببرید.'); return; }
+  if (!confirm("گانتری با دست تا ته به عقب و تا ته به راست رفته و به ایستگاه‌های مکانیکی چسبیده؟")) return;
+  await api('/api/set-datum-corner');
 }
 
 async function emergencyStop() {
@@ -1074,6 +1212,7 @@ async function emergencyStop() {
 
 async function toggleArm() {
   const next = machineState.armed ? 0 : 1;
+  if (next === 1 && !confirm("درایوهای X و Y روشن می‌شوند و Y2 به Y1 قفل می‌شود.\nدست روی E-Stop باشد. ادامه؟")) return;
   await api(`/api/arm?on=${next}`);
 }
 
@@ -1087,7 +1226,7 @@ function onCalibNozzleChange() {
   const noz = document.getElementById('calibNozSelect').value;
   if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
     const n = calibData.nozzles[noz];
-    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${n.wobble_um} µm`;
+    document.getElementById('wobbleResult').textContent = (n.wobble_um == null) ? 'لنگی شفت: اندازه‌گیری نشده' : `لنگی شفت: ${n.wobble_um} µm`;
   }
 }
 
@@ -1132,8 +1271,13 @@ async function run4PointRunoutTest() {
   btn.disabled = false;
   btn.textContent = '🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی';
   
-  let wobble_um = 6.5;
-  if (pts.length >= 2) {
+  if (pts.length < 4) {
+    document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد`;
+    logAction(`تست لنگی نازل ${noz} ناموفق بود (${pts.length}/4 نقطه) - چیزی ذخیره نشد.`);
+    return;
+  }
+  let wobble_um = null;
+  {
     const xs = pts.map(p => p.dx);
     const ys = pts.map(p => p.dy);
     const spanX = Math.max(...xs) - Math.min(...xs);
@@ -1141,11 +1285,12 @@ async function run4PointRunoutTest() {
     wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
   }
   document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
-  logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (${wobble_um < 15 ? '0201 Certified' : 'Warning'})`);
+  logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده)`);
   
   if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
     calibData.nozzles[noz].wobble_um = wobble_um;
-    calibData.nozzles[noz].certified_0201 = (wobble_um < 15.0);
+    // Not "certified": MICRONS_PER_PIXEL in camera_service.py is an unverified approximation.
+    calibData.nozzles[noz].certified_0201 = false;
     renderCalibTable(calibData);
   }
 }
@@ -1162,11 +1307,11 @@ function renderCalibTable(data) {
   const tb = document.getElementById('calibTableBody');
   if (!tb || !data || !data.nozzles) return;
   let html = '';
-  for (let i = 1; i <= 12; i++) {
+  for (let i = 1; i <= NOZZLE_COUNT; i++) {
     const n = data.nozzles[i] || {};
     const lettr = n.letter || NOZZLE_LETTERS[i];
     const isCert = !!n.certified_0201;
-    const wob = (+n.wobble_um || 0).toFixed(1);
+    const wob = (n.wobble_um == null) ? '—' : (+n.wobble_um).toFixed(1);
     const ox = (+n.offset_x_mm || 0).toFixed(3);
     const oy = (+n.offset_y_mm || 0).toFixed(3);
     
@@ -1182,7 +1327,7 @@ function renderCalibTable(data) {
         <td class="mono">${n.focus_z_steps || 600}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
-            ${isCert ? '0201 Certified' : 'نیاز به تست'}
+            ${n.calibrated ? 'تنظیم‌شده توسط اپراتور' : 'اندازه‌گیری نشده'}
           </span>
         </td>
         <td style="font-size:11px;color:var(--dim)">${n.last_cal || '-'}</td>
@@ -1228,8 +1373,27 @@ async function setBottomCamCenter() {
 }
 
 // --- Head & Valve Commands ---
-async function jogNozZ(noz, steps) {
-  await api(`/api/head/z?nozzle=${noz}&steps=${steps}`);
+// dir: +1 = down, -1 = up, by the selected mm step. The server enforces 0 .. max down.
+async function jogNozZ(noz, dir) {
+  await api(`/api/head/z?nozzle=${noz}&mm=${dir * zStepMm}`);
+}
+
+function setZStep(mm) {
+  zStepMm = mm;
+  document.querySelectorAll('.chip-zstep').forEach(b => {
+    const on = parseFloat(b.dataset.mm) === mm;
+    b.style.borderColor = on ? 'var(--accent)' : 'var(--border)';
+    b.style.color = on ? 'var(--accent)' : 'var(--dim)';
+  });
+}
+
+// Hide nozzles that are not fitted from every static nozzle selector.
+function trimNozzleSelects() {
+  ['calibNozSelect', 'alignNozSelect'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    [...el.options].forEach(o => { if (parseInt(o.value, 10) > NOZZLE_COUNT) o.remove(); });
+  });
 }
 
 async function rotateNozDeg(noz, deg) {
@@ -1241,7 +1405,7 @@ async function zeroNozRot(noz) {
 }
 
 async function zeroAllRotations() {
-  for (let i = 1; i <= 12; i++) {
+  for (let i = 1; i <= NOZZLE_COUNT; i++) {
     await rotateNozDeg(i, 0.0);
   }
 }
@@ -1260,13 +1424,18 @@ async function allValves(act) {
   await api(`/api/head/all-valves?action=${act}`);
 }
 
+// Raise every fitted nozzle by the selected step (allowed while Z is unknown: up only).
 async function allZUpMaster() {
-  if (!confirm("تایید بالا بردن تمام ۱۲ نازل به حد ایمن (Z Safe)?")) return;
-  for (let i = 1; i <= 12; i++) {
-    await fetch(`/api/head/z?nozzle=${i}&steps=-2000`, {method:'POST'});
+  for (let i = 1; i <= NOZZLE_COUNT; i++) {
+    await fetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' });
   }
   const r = await (await fetch('/api/status')).json();
   updateUI(r);
+}
+
+async function zZeroHere() {
+  if (!confirm("همه‌ی نازل‌ها با چشم بالاترین نقطه هستند؟\nاز این لحظه Z=0 همین‌جاست و حداکثر پایین رفتن از اینجا حساب می‌شود.")) return;
+  await api('/api/head/z-zero-here');
 }
 
 async function toggleMasterPump() {
@@ -1419,6 +1588,11 @@ async function conveyorCmd(dir) {
 async function toggleCylinderClamp() {
   await api(`/api/clamp`);
 }
+async function initGantryBoard() {
+  if (!confirm("پارامترهای کارخانه (سرعت و شتاب موتورها) برای برد گانتری فرستاده می‌شود، همان کاری که نرم‌افزار اصلی هنگام اتصال انجام می‌داد.\nدست روی E-Stop باشد. ادامه؟")) return;
+  await api('/api/gantry-board/init');
+}
+
 async function adjustRailWidth(sign) {
   const d = (parseFloat(document.getElementById('railMmInput').value) || 5) * sign;
   await api(`/api/rail?delta_mm=${d}`);
@@ -1428,6 +1602,17 @@ async function adjustRailWidth(sign) {
 function updateUI(s) {
   if (!s) return;
   machineState = s;
+  // A restarted server may have different code and state: never keep driving it from a stale page.
+  if (s.server_started) {
+    if (window.__serverStarted && window.__serverStarted !== s.server_started) { location.reload(); return; }
+    window.__serverStarted = s.server_started;
+  }
+  const gi = document.getElementById('btnGantryInit');
+  if (gi) gi.textContent = s.gantry_board_init ? '✅ برد گانتری راه‌اندازی شد (دوباره بفرست)' : '🔌 راه‌اندازی برد گانتری (ارسال پارامترها)';
+  if (s.nozzle_count && s.nozzle_count !== NOZZLE_COUNT) {
+    NOZZLE_COUNT = s.nozzle_count;
+    trimNozzleSelects();
+  }
   
   const x = (+s.x || 0).toFixed(2);
   const y = (+s.y || 0).toFixed(2);
@@ -1436,7 +1621,7 @@ function updateUI(s) {
 
   const bArm = document.getElementById('btnArm');
   bArm.className = 'btn-arm ' + (s.armed ? 'on' : 'off');
-  bArm.textContent = s.armed ? 'ARMED (حرکت واقعی فعال)' : 'DISARMED (تست خشک)';
+  bArm.textContent = s.armed ? 'ARMED (درایوها روشن - دست روی E-Stop)' : 'DISARMED (درایوها خاموش)';
 
   const pBtn = document.getElementById('btnMasterPump');
   if (pBtn && s.pump !== undefined) {
@@ -1468,12 +1653,16 @@ function renderNozzleCards(s) {
   const ro = (s && s.rotations) || {};
 
   let html = '';
-  for (let i = 1; i <= 12; i++) {
+  const zc = (s && s.z_cfg) || { z_pulses_per_mm: 100, z_max_down_mm: 15 };
+  const homed = !!(s && s.z_homed);
+  for (let i = 1; i <= NOZZLE_COUNT; i++) {
     const letter = NOZZLE_LETTERS[i];
     const isVac = !!v[`v_${i}`];
     const isBlow = !!v[`b_${i}`];
     const curRot = (+ro[`r_${i}`] || 0).toFixed(1);
     const curZ = zh[`z_${i}`] || 0;
+    const zMm = curZ / zc.z_pulses_per_mm;
+    const zPct = Math.max(0, Math.min(100, zMm / zc.z_max_down_mm * 100));
 
     html += `
       <div class="noz-card ${isVac ? 'active-vac' : (isBlow ? 'active-blow' : '')}">
@@ -1486,14 +1675,17 @@ function renderNozzleCards(s) {
         
         <!-- Height & Rotation Readout -->
         <div style="font-size:12px;color:var(--dim);display:flex;justify-content:space-between;background:#090d13;padding:5px 8px;border-radius:6px">
-          <span>ارتفاع: <b style="color:#fff">${curZ}</b> st</span>
+          <span>Z: <b style="color:#fff">${homed ? zMm.toFixed(2) + ' / ' + zc.z_max_down_mm + ' mm' : 'نامعلوم'}</b></span>
           <span>زاویه: <b style="color:var(--accent)">${curRot}°</b></span>
         </div>
 
         <!-- Z-Lift Controls -->
         <div style="display:flex;gap:4px">
-          <button onclick="jogNozZ(${i}, 500)" style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
-          <button onclick="jogNozZ(${i}, -500)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
+          <button onclick="jogNozZ(${i}, 1)" ${homed ? '' : 'disabled title="اول نازل‌ها را بالا ببرید و «نازل‌ها بالا هستند» را بزنید"'} style="flex:1;padding:4px;font-size:11px;background:#238636;color:#fff">▼ Z پایین</button>
+          <button onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px;background:#1f6feb;color:#fff">▲ Z بالا</button>
+        </div>
+        <div style="height:6px;background:#090d13;border-radius:3px;overflow:hidden" title="۰ = بالا (Home)، پر = حداکثر پایین">
+          <div style="height:100%;width:${homed ? zPct : 0}%;background:${zPct > 90 ? 'var(--bad)' : 'var(--accent)'}"></div>
         </div>
 
         <!-- R-Rotation Angle Controls -->
@@ -1583,6 +1775,45 @@ function drawRadar() {
 }
 
 // --- CAD PCB Canvas ---
+// --- Placement job: components, board origin, per-component feeder / nozzle, verification ---
+// A component's x / y are board coordinates (mm from the board origin, as in the CAD file).
+// Machine position = board origin + (flip ? -1 : 1) * board coordinate. The top camera is
+// assumed to be the gantry reference point, and the board is assumed square on the table.
+let boardOrigin = null;          // { x, y } in machine mm, taught with the top camera
+let selectedIdx = -1;
+let pcbView = null;              // last drawPCB transform, for click hit-testing
+
+function flipSx() { return document.getElementById('flipX').checked ? -1 : 1; }
+function flipSy() { return document.getElementById('flipY').checked ? -1 : 1; }
+function boardToMachine(c) {
+  return { x: boardOrigin.x + flipSx() * c.x, y: boardOrigin.y + flipSy() * c.y };
+}
+function machineToBoard(mx, my) {
+  return { x: flipSx() * (mx - boardOrigin.x), y: flipSy() * (my - boardOrigin.y) };
+}
+function vStepVal() { return parseFloat(document.getElementById('vStep').value) || 0.1; }
+function esc(s) { return String(s ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
+
+function feederOptions(sel) {
+  let h = `<option value="" ${!sel ? 'selected' : ''}>—</option>`;
+  for (let i = 1; i <= 80; i++) h += `<option value="${i}" ${sel == i ? 'selected' : ''}>F${i}</option>`;
+  return h;
+}
+function nozzleOptions(sel) {
+  let h = `<option value="" ${!sel ? 'selected' : ''}>—</option>`;
+  for (let i = 1; i <= NOZZLE_COUNT; i++) h += `<option value="${i}" ${sel == i ? 'selected' : ''}>N${i} (${NOZZLE_LETTERS[i]})</option>`;
+  return h;
+}
+
+function refreshPlacement() {
+  drawPCB();
+  renderPlacementTable();
+  updateAlignmentSelector();
+  updateVerifyPanel();
+  document.getElementById('originText').textContent = boardOrigin
+    ? `X=${boardOrigin.x.toFixed(2)}  Y=${boardOrigin.y.toFixed(2)} mm` : 'ثبت نشده';
+}
+
 function drawPCB() {
   const cv = document.getElementById('stageCanvas');
   const empty = document.getElementById('emptyPlaceholder');
@@ -1591,6 +1822,7 @@ function drawPCB() {
   if (components.length === 0) {
     if (empty) empty.style.display = 'flex';
     cv.style.display = 'none';
+    pcbView = null;
     return;
   }
 
@@ -1604,7 +1836,6 @@ function drawPCB() {
   ctx.fillStyle = '#080c12';
   ctx.fillRect(0, 0, w, h);
 
-  // Compute PCB Bounding Box
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
   components.forEach(c => {
     minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x);
@@ -1613,78 +1844,305 @@ function drawPCB() {
   const spanX = Math.max(40, maxX - minX);
   const spanY = Math.max(40, maxY - minY);
   const scale = Math.min((w - 80) / spanX, (h - 80) / spanY);
-  const cx = w / 2 - ((minX + maxX) / 2) * scale;
-  const cy = h / 2 - ((minY + maxY) / 2) * scale;
+  // CAD Y points up; the canvas Y points down.
+  const toPx = (x, y) => ({ px: w / 2 + (x - (minX + maxX) / 2) * scale, py: h / 2 - (y - (minY + maxY) / 2) * scale });
+  pcbView = { toPx };
 
-  // PCB Board Outline
   ctx.fillStyle = '#101720';
   ctx.strokeStyle = '#388bfd';
   ctx.lineWidth = 1.5;
-  ctx.fillRect(minX * scale + cx - 15, minY * scale + cy - 15, spanX * scale + 30, spanY * scale + 30);
-  ctx.strokeRect(minX * scale + cx - 15, minY * scale + cy - 15, spanX * scale + 30, spanY * scale + 30);
+  const a = toPx(minX, maxY), b = toPx(maxX, minY);
+  ctx.fillRect(a.px - 15, a.py - 15, b.px - a.px + 30, b.py - a.py + 30);
+  ctx.strokeRect(a.px - 15, a.py - 15, b.px - a.px + 30, b.py - a.py + 30);
 
-  // Render Components
-  components.forEach(c => {
+  components.forEach((c, idx) => {
     if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
-
-    const px = c.x * scale + cx;
-    const py = c.y * scale + cy;
+    const { px, py } = toPx(c.x, c.y);
 
     ctx.save();
     ctx.translate(px, py);
-    ctx.rotate((c.rot || 0) * Math.PI / 180);
-
-    ctx.fillStyle = c.skip ? '#484f58' : (c.side === 'top' ? '#f0883e' : '#3fb950');
+    ctx.rotate(-(c.rot || 0) * Math.PI / 180);
+    ctx.fillStyle = c.skip ? '#484f58' : (c.verified ? '#3fb950' : (c.feeder && c.nozzle ? '#f0883e' : '#f85149'));
     ctx.fillRect(-6, -4, 12, 8);
     ctx.restore();
 
+    if (idx === selectedIdx) {
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(px - 10, py - 8, 20, 16);
+    }
     ctx.fillStyle = '#8b949e';
     ctx.font = '9px monospace';
     ctx.fillText(c.ref, px + 8, py + 3);
   });
 }
 
+function onCanvasClick(ev) {
+  if (!pcbView) return;
+  const r = ev.target.getBoundingClientRect();
+  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  let best = -1, bestD = 14 * 14;
+  components.forEach((c, idx) => {
+    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+    const { px, py } = pcbView.toPx(c.x, c.y);
+    const d = (px - mx) ** 2 + (py - my) ** 2;
+    if (d < bestD) { bestD = d; best = idx; }
+  });
+  if (best >= 0) selectComponent(best);
+}
+
 function renderPlacementTable() {
   const tb = document.getElementById('pnpTableBody');
   if (!tb) return;
   if (components.length === 0) {
-    tb.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">فایل CSV هنوز آپلود نشده است.</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:30px;color:var(--dim)">هنوز قطعه‌ای وارد نشده است.</td></tr>`;
+    document.getElementById('jobSummary').textContent = '';
     return;
   }
 
   let html = '';
   components.forEach((c, idx) => {
     if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+    const sel = idx === selectedIdx ? 'background:rgba(56,139,253,.15)' : '';
     html += `
-      <tr>
-        <td><b>${c.ref}</b></td>
-        <td style="color:var(--dim)">${c.pkg}</td>
-        <td>${c.val}</td>
-        <td class="mono">${c.x.toFixed(2)}</td>
-        <td class="mono">${c.y.toFixed(2)}</td>
-        <td class="mono">${c.rot}°</td>
-        <td>F${c.feeder || 1}</td>
-        <td>N${c.nozzle || 1}</td>
+      <tr style="${sel}">
+        <td title="${c.verified ? 'موقعیت تأیید شده' : 'موقعیت تأیید نشده'}">${c.verified ? '✅' : '⬜'}</td>
+        <td><b>${esc(c.ref)}</b></td>
+        <td style="color:var(--dim)">${esc(c.val)} / ${esc(c.pkg)}</td>
+        <td><input type="number" step="0.01" class="fi" style="width:74px" value="${c.x}" onchange="editComponent(${idx}, 'x', this.value)"></td>
+        <td><input type="number" step="0.01" class="fi" style="width:74px" value="${c.y}" onchange="editComponent(${idx}, 'y', this.value)"></td>
+        <td><input type="number" step="0.1" class="fi" style="width:60px" value="${c.rot}" onchange="editComponent(${idx}, 'rot', this.value)"></td>
+        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'feeder', this.value)">${feederOptions(c.feeder)}</select></td>
+        <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'nozzle', this.value)">${nozzleOptions(c.nozzle)}</select></td>
         <td style="text-align:center">
           <input type="checkbox" ${c.skip ? 'checked' : ''} onchange="toggleComponentSkip(${idx}, this.checked)">
         </td>
-        <td>
-          <button onclick="jogToComponent(${c.x}, ${c.y})" style="padding:3px 8px;font-size:11px">حرکت به قطعه</button>
+        <td style="white-space:nowrap">
+          <button onclick="selectComponent(${idx})" style="padding:3px 8px;font-size:11px">انتخاب</button>
+          <button onclick="deleteComponent(${idx})" style="padding:3px 8px;font-size:11px;color:var(--bad)">حذف</button>
         </td>
       </tr>`;
   });
   tb.innerHTML = html;
+
+  const active = components.filter(c => !c.skip);
+  const unassigned = active.filter(c => !c.feeder || !c.nozzle).length;
+  const unverified = active.filter(c => !c.verified).length;
+  document.getElementById('jobSummary').textContent =
+    `${active.length} قطعه برای نصب · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`;
+}
+
+function editComponent(idx, field, value) {
+  const v = parseFloat(value);
+  if (isNaN(v)) { renderPlacementTable(); return; }
+  components[idx][field] = v;
+  // A changed position has not been checked on the machine.
+  if (field === 'x' || field === 'y') components[idx].verified = false;
+  refreshPlacement();
+}
+
+function assignFeederNozzle(idx, field, value) {
+  const v = value ? parseInt(value, 10) : null;
+  const c = components[idx];
+  const group = document.getElementById('groupAssign').checked;
+  let n = 0;
+  components.forEach(o => {
+    if (o === c || (group && o.val === c.val && o.pkg === c.pkg)) { o[field] = v; n++; }
+  });
+  if (n > 1) logAction(`${field === 'feeder' ? 'فیدر' : 'نازل'} ${v ? (field === 'feeder' ? 'F' : 'N') + v : '—'} روی ${n} قطعه‌ی ${c.val} / ${c.pkg} اعمال شد.`);
+  refreshPlacement();
 }
 
 function toggleComponentSkip(idx, skip) {
   components[idx].skip = skip;
-  drawPCB();
+  refreshPlacement();
 }
 
-async function jogToComponent(x, y) {
-  const targetX = Math.max(20, Math.min(660, 200 + x));
-  const targetY = Math.max(20, Math.min(500, 200 + y));
-  await api(`/api/moveto?x=${targetX}&y=${targetY}`);
+function deleteComponent(idx) {
+  if (!confirm(`قطعه‌ی ${components[idx].ref} حذف شود؟`)) return;
+  components.splice(idx, 1);
+  if (selectedIdx === idx) selectedIdx = -1;
+  else if (selectedIdx > idx) selectedIdx--;
+  refreshPlacement();
+}
+
+function toggleManualForm() {
+  const f = document.getElementById('manualForm');
+  f.style.display = f.style.display === 'none' ? 'flex' : 'none';
+  document.getElementById('mFeeder').innerHTML = feederOptions(null);
+  document.getElementById('mNozzle').innerHTML = nozzleOptions(null);
+}
+
+function addManualComponent(fromCamera) {
+  const ref = document.getElementById('mRef').value.trim();
+  if (!ref) { alert('نام قطعه (Ref) را وارد کنید.'); return; }
+  if (components.some(c => c.ref === ref)) { alert(`قطعه‌ای با نام ${ref} قبلاً وجود دارد.`); return; }
+  let x = parseFloat(document.getElementById('mX').value);
+  let y = parseFloat(document.getElementById('mY').value);
+  let verified = false;
+  if (fromCamera) {
+    if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
+    const b = machineToBoard(machineState.x, machineState.y);
+    x = Math.round(b.x * 100) / 100;
+    y = Math.round(b.y * 100) / 100;
+    verified = true;   // taken from where the operator is looking
+  }
+  if (isNaN(x) || isNaN(y)) { alert('X و Y را وارد کنید.'); return; }
+  const fd = document.getElementById('mFeeder').value;
+  const nz = document.getElementById('mNozzle').value;
+  components.push({
+    ref,
+    val: document.getElementById('mVal').value.trim(),
+    pkg: document.getElementById('mPkg').value.trim(),
+    x, y,
+    rot: parseFloat(document.getElementById('mRot').value) || 0,
+    side: document.getElementById('mSide').value,
+    skip: false,
+    feeder: fd ? parseInt(fd, 10) : null,
+    nozzle: nz ? parseInt(nz, 10) : null,
+    verified
+  });
+  logAction(`قطعه‌ی ${ref} به‌صورت دستی اضافه شد (X=${x}, Y=${y}).`);
+  document.getElementById('mRef').value = '';
+  selectedIdx = components.length - 1;
+  refreshPlacement();
+}
+
+// --- Board origin ---
+function teachBoardOrigin() {
+  if (!machineState.datum_set) { alert('اول در زبانه‌ی حرکت، «📍 مرجع گوشه» را ثبت کنید.'); return; }
+  if (!confirm(`مرکز دوربین بالا الان دقیقاً روی مبدأ برد (نقطه‌ی 0,0 فایل CAD) است؟\nموقعیت فعلی: X=${machineState.x} Y=${machineState.y}`)) return;
+  const hadOrigin = !!boardOrigin;
+  boardOrigin = { x: +machineState.x, y: +machineState.y };
+  // Every verified position was verified against the old origin.
+  if (hadOrigin) components.forEach(c => c.verified = false);
+  logAction(`مبدأ برد ثبت شد: X=${boardOrigin.x} Y=${boardOrigin.y}` + (hadOrigin ? ' (تأییدهای قبلی پاک شد)' : ''));
+  refreshPlacement();
+}
+
+function onFlipChange() {
+  components.forEach(c => c.verified = false);
+  logAction('جهت محورهای برد تغییر کرد؛ همه‌ی تأییدهای موقعیت پاک شد.');
+  refreshPlacement();
+}
+
+async function gotoBoardOrigin() {
+  if (!boardOrigin) { alert('مبدأ برد ثبت نشده است.'); return; }
+  await api(`/api/moveto?x=${boardOrigin.x}&y=${boardOrigin.y}`);
+}
+
+// Move the top camera over a component. Out-of-range targets are refused, never clamped.
+async function moveCameraToComponent(c) {
+  if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return null; }
+  const m = boardToMachine(c);
+  const lim = machineState.limits || {};
+  if (lim.x_min_safe_mm !== undefined &&
+      (m.x < lim.x_min_safe_mm || m.x > lim.x_max_safe_mm || m.y < lim.y_min_safe_mm || m.y > lim.y_max_safe_mm)) {
+    logAction(`⚠️ ${c.ref}: موقعیت دستگاه X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)} خارج از محدوده‌ی ایمن است - حرکت انجام نشد.`);
+    return null;
+  }
+  const r = await api(`/api/moveto?x=${m.x.toFixed(3)}&y=${m.y.toFixed(3)}`);
+  if (!r || r.error) return null;
+  return await waitUntilStopped(30000);
+}
+
+async function waitUntilStopped(timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    await new Promise(r => setTimeout(r, 150));
+    try {
+      const s = await (await fetch('/api/status', { method: 'POST' })).json();
+      updateUI(s);
+      if (!s.armed) return null;
+      if (s.moving === false) return s;
+    } catch (e) {}
+  }
+  return null;
+}
+
+// --- Selection & verification ---
+function selectComponent(idx) {
+  selectedIdx = idx;
+  refreshPlacement();
+}
+
+function selectRelative(d) {
+  if (components.length === 0) return;
+  let i = selectedIdx;
+  for (let n = 0; n < components.length; n++) {
+    i = (i + d + components.length) % components.length;
+    const c = components[i];
+    if (!c.skip && (currentSideFilter === 'all' || c.side === currentSideFilter)) break;
+  }
+  selectComponent(i);
+}
+
+function updateVerifyPanel() {
+  const c = components[selectedIdx];
+  const badge = document.getElementById('verifyRef');
+  const info = document.getElementById('verifyInfo');
+  if (!c) { badge.textContent = 'هیچ قطعه‌ای انتخاب نشده'; info.textContent = 'یک قطعه را از جدول یا نقشه انتخاب کنید.'; return; }
+  badge.textContent = `${c.ref} ${c.verified ? '✅' : ''}`;
+  const m = boardOrigin ? boardToMachine(c) : null;
+  info.innerHTML = `<b>${esc(c.ref)}</b> — ${esc(c.val)} / ${esc(c.pkg)}<br>` +
+    `برد: X=${c.x} Y=${c.y} · زاویه ${c.rot}°<br>` +
+    (m ? `دستگاه: X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)}<br>` : 'مبدأ برد ثبت نشده<br>') +
+    `فیدر: ${c.feeder ? 'F' + c.feeder : '<span style="color:var(--bad)">انتخاب نشده</span>'} · ` +
+    `نازل: ${c.nozzle ? 'N' + c.nozzle : '<span style="color:var(--bad)">انتخاب نشده</span>'}`;
+}
+
+async function gotoSelected() {
+  const c = components[selectedIdx];
+  if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
+  logAction(`در حال بردن دوربین بالا روی ${c.ref}...`);
+  const s = await moveCameraToComponent(c);
+  if (s) logAction(`دوربین روی ${c.ref} است. اگه مرکز پد زیر خط قرمز نیست، با جوگ اصلاح کنید و «موقعیت درست است» را بزنید.`);
+}
+
+function confirmSelectedPosition() {
+  const c = components[selectedIdx];
+  if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
+  if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
+  const b = machineToBoard(+machineState.x, +machineState.y);
+  const nx = Math.round(b.x * 100) / 100, ny = Math.round(b.y * 100) / 100;
+  const dx = nx - c.x, dy = ny - c.y;
+  if (Math.hypot(dx, dy) > 3 &&
+      !confirm(`موقعیت فعلی ${Math.hypot(dx, dy).toFixed(2)} mm با موقعیت فایل فاصله دارد. واقعاً دوربین روی ${c.ref} است؟`)) return;
+  c.x = nx; c.y = ny; c.verified = true;
+  logAction(`موقعیت ${c.ref} تأیید شد: X=${nx} Y=${ny} (اصلاح ΔX=${dx.toFixed(2)} ΔY=${dy.toFixed(2)} mm)`);
+  refreshPlacement();
+}
+
+// --- Save / load the job on the server (job.json next to webui-server.ps1) ---
+async function saveJob() {
+  const job = {
+    saved_at: new Date().toISOString(),
+    board_origin: boardOrigin,
+    flip_x: document.getElementById('flipX').checked,
+    flip_y: document.getElementById('flipY').checked,
+    components
+  };
+  try {
+    const r = await fetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
+    const d = await r.json();
+    if (d.error) throw new Error(d.error);
+    logAction(`کار با ${components.length} قطعه ذخیره شد.`);
+  } catch (e) { alert('ذخیره نشد: ' + e.message); }
+}
+
+async function loadJob() {
+  try {
+    const d = await (await fetch('/api/job/load', { method: 'POST' })).json();
+    if (!d || !d.components) { alert('کار ذخیره‌شده‌ای پیدا نشد.'); return; }
+    if (components.length && !confirm('لیست فعلی با کار ذخیره‌شده جایگزین شود؟')) return;
+    components = d.components;
+    boardOrigin = d.board_origin || null;
+    document.getElementById('flipX').checked = !!d.flip_x;
+    document.getElementById('flipY').checked = d.flip_y !== false;
+    selectedIdx = -1;
+    refreshPlacement();
+    logAction(`کار ذخیره‌شده (${d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.`);
+  } catch (e) { alert('بارگذاری نشد: ' + e.message); }
 }
 
 function toggleSideFilter(side) {
@@ -1692,8 +2150,7 @@ function toggleSideFilter(side) {
   document.getElementById('btnSideAll').style.background = side === 'all' ? 'var(--accent)' : 'var(--surface-2)';
   document.getElementById('btnSideTop').style.background = side === 'top' ? 'var(--accent)' : 'var(--surface-2)';
   document.getElementById('btnSideBot').style.background = side === 'bottom' ? 'var(--accent)' : 'var(--surface-2)';
-  drawPCB();
-  renderPlacementTable();
+  refreshPlacement();
 }
 
 function handleDropFile(ev) {
@@ -1752,17 +2209,18 @@ function parseCSV(text) {
         rot: parseFloat(parts[rotIdx]) || 0,
         side: (layerIdx !== -1 && parts[layerIdx]) ? (parts[layerIdx].toLowerCase().includes('bot') ? 'bottom' : 'top') : 'top',
         skip: false,
-        feeder: (i % 80) + 1,
-        nozzle: (i % 12) + 1
+        // Not guessed: the operator assigns feeder and nozzle per component.
+        feeder: null,
+        nozzle: null,
+        verified: false
       });
     }
   }
 
   if (parsed.length > 0) {
     components = parsed;
-    drawPCB();
-    renderPlacementTable();
-    updateAlignmentSelector();
+    selectedIdx = -1;
+    refreshPlacement();
     logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.`);
   }
 }
@@ -1790,15 +2248,42 @@ function logAction(msg) {
 let autoRunning = false;
 let autoIndex = 0;
 
+// The pick from a feeder is NOT implemented: no feeder pick coordinates, pick height or
+// vacuum check exist in this UI. The previous runner lowered the nozzle over the board and
+// opened vacuum there, which places nothing. Until a real pick-place cycle exists, the runner
+// is a route test: it takes the top camera to every component so the operator can watch the
+// positions, and it refuses to start on an incomplete job.
+function jobProblems() {
+  const p = [];
+  if (!boardOrigin) p.push('مبدأ برد ثبت نشده است.');
+  const active = components.filter(c => !c.skip);
+  if (active.length === 0) p.push('هیچ قطعه‌ای برای نصب وجود ندارد.');
+  const noAssign = active.filter(c => !c.feeder || !c.nozzle).map(c => c.ref);
+  if (noAssign.length) p.push(`${noAssign.length} قطعه فیدر یا نازل ندارد: ${noAssign.slice(0, 8).join(', ')}${noAssign.length > 8 ? ' …' : ''}`);
+  const dup = {};
+  active.forEach(c => { dup[c.ref] = (dup[c.ref] || 0) + 1; });
+  const dups = Object.keys(dup).filter(k => dup[k] > 1);
+  if (dups.length) p.push(`نام تکراری: ${dups.join(', ')}`);
+  return p;
+}
+
 function startAutoJob() {
   if (components.length === 0) {
-    alert("لطفا ابتدا فایل Pick & Place را بارگذاری نمایید.");
+    alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید.");
     return;
   }
+  const probs = jobProblems();
+  if (probs.length) {
+    alert('اجرا شروع نشد:\n\n' + probs.join('\n'));
+    logAction('⚠️ اجرا شروع نشد: ' + probs.join(' | '));
+    return;
+  }
+  const unverified = components.filter(c => !c.skip && !c.verified).length;
+  if (unverified && !confirm(`${unverified} قطعه موقعیت تأییدشده ندارد. تست مسیر برای دیدن همین‌ها مفید است. ادامه؟`)) return;
   autoRunning = true;
-  document.getElementById('runnerStateBadge').textContent = 'در حال اجرا...';
+  document.getElementById('runnerStateBadge').textContent = 'تست مسیر در حال اجرا...';
   document.getElementById('runnerStateBadge').style.color = 'var(--ok)';
-  logAction("فرآیند چیدمان خودکار آغاز شد.");
+  logAction("تست مسیر آغاز شد: دوربین بالا به ترتیب روی هر قطعه می‌رود.");
   runNextStep();
 }
 
@@ -1820,59 +2305,54 @@ function stopAutoJob() {
 }
 
 async function stepAutoJob() {
+  if (jobProblems().length) { startAutoJob(); return; }
   await executePlacementStep();
 }
 
 async function runNextStep() {
   if (!autoRunning) return;
   if (autoIndex >= components.length) {
-    logAction("✅ تمامی قطعات با موفقیت چیده شدند!");
-    stopAutoJob();
+    logAction("✅ تست مسیر تمام شد.");
+    autoRunning = false;
+    document.getElementById('runnerStateBadge').textContent = 'تمام شد';
+    autoIndex = 0;
     return;
   }
-  await executePlacementStep();
-  if (autoRunning) {
-    setTimeout(runNextStep, 500);
+  const ok = await executePlacementStep();
+  if (!ok) {
+    pauseAutoJob();
+    logAction('⚠️ حرکت انجام نشد - تست مسیر متوقف شد. پیغام خطا را بالا ببینید.');
+    return;
   }
+  const dwell = (parseFloat(document.getElementById('dwellSec').value) || 1.5) * 1000;
+  if (autoRunning) setTimeout(runNextStep, dwell);
 }
 
 async function executePlacementStep() {
   const c = components[autoIndex];
-  if (!c) return;
+  if (!c) return false;
 
   if (c.skip) {
     logAction(`قطعه ${c.ref} با پرچم عدم نصب نادیده گرفته شد.`);
     autoIndex++;
     updateProgress();
-    return;
+    return true;
   }
 
-  logAction(`در حال چیدمان قطعه ${c.ref} (${c.val}) توسط نازل ${c.nozzle}...`);
-  // 1. Move gantry to component coordinates
-  await jogToComponent(c.x, c.y);
-  
-  // 2. Align nozzle rotation to component angle
-  await rotateNozDeg(c.nozzle, c.rot || 0);
-
-  // 3. Lower Z, engage vacuum, retract, place, and puff release
-  const isDry = document.getElementById('dryRunCheckbox').checked;
-  await jogNozZ(c.nozzle, 500);
-  if (!isDry) {
-    await toggleNozValve(c.nozzle, 'vacuum');
-  }
-  await jogNozZ(c.nozzle, -500);
-  if (!isDry) {
-    await purgeNozzle(c.nozzle);
-  }
+  selectComponent(autoIndex);
+  logAction(`دوربین بالا → ${c.ref} (${c.val}) · فیدر F${c.feeder} · نازل N${c.nozzle}`);
+  const s = await moveCameraToComponent(c);
+  if (!s) return false;
 
   autoIndex++;
   updateProgress();
+  return true;
 }
 
 function updateProgress() {
   const pct = Math.round((autoIndex / components.length) * 100);
   document.getElementById('progressBarFill').style.width = `${pct}%`;
-  document.getElementById('progressText').textContent = `${autoIndex} / ${components.length} قطعه نصب شد (${pct}%)`;
+  document.getElementById('progressText').textContent = `${autoIndex} / ${components.length} قطعه بازدید شد (${pct}%)`;
 }
 
 // --- Boot ---

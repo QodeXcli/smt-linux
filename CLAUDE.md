@@ -56,6 +56,12 @@ still true of the **controllers**, which is what the rest of this section is abo
 change is logged in `docs/SAFETY-RESIDUALS.md` and detailed in `docs/HARDWARE-FINDINGS.md`
 §6, in that order, as the standing rule at the bottom of this file requires.
 
+⚠ **Corrected 2026-10-16 — the Delta `ASD-A2-0421-L` drives ARE fitted** (owner), driven by
+the `ZMC` at `192.168.0.11`. The `PS100` paragraphs below describe a drive no longer on the
+machine; logged first in `docs/SAFETY-RESIDUALS.md` (2026-10-16). The `-L` encoder outputs make
+position feedback and racking detection buildable — ⚠ neither is wired yet, and the
+`ECMA-C20604RS` motors are 17-bit **incremental**, so homing at power-up stays necessary.
+
 ⚠ **Corrected again 2026-09-26 — the Delta drives are no longer fitted.** The owner bought
 replacement drives **from the machine's own factory**, the same family as the originals, so
 the gantry now runs **`PS100` drives** with the Delta motors set aside. He has also **removed

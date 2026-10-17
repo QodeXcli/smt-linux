@@ -25,9 +25,8 @@ function Exec([string]$cmd) {
     return $sb.ToString().Trim()
 }
 
-Write-Output "Stopping Task 0..."
-Exec "STOPTASK 0"
-Write-Output "--- Controller Tasks after STOPTASK 0 ---"
+# Read-only: an earlier version ran STOPTASK 0 here, which halts the controller's own program.
+Write-Output "--- Controller Tasks ---"
 Write-Output (Exec "?*task")
 
 Write-Output "--- Globals ---"

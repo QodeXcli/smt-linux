@@ -2,3 +2,5 @@
 target/
 /fw.bin
 /venv/
+/logs/
+__pycache__/

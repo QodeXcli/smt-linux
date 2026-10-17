@@ -1188,3 +1188,84 @@ Nothing about a correct pulse voltage makes a first move safe. Still true, all o
 
 Nothing in the register. `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety
 wiring, no external device monitoring, no guard interlock, and an E-stop that needs a person.
+
+---
+
+## ⚠⚠ 2026-10-17 — a review of the new control stack, and three safety claims it makes
+
+Two owner commits (`a8d6d06`, 2026-10-14; `6794fbe`, 2026-10-17) added a Windows control
+stack: `autorun.bas` for the motion controller, `burn-autorun-to-rom.ps1` to write it to ROM,
+`webui-server.ps1`, a Tauri shell and a Python camera service. **This entry reviews only the
+safety-relevant claims.** It changes no code and retires no residual.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+### ⚠⚠ 1. A software stop is labelled `EMERGENCY STOP` and reaches one controller of three
+
+`webui-server.ps1` `/api/stop` sets `$machineState.last` to
+*"EMERGENCY STOP (ABS Cancel) executed on all axes & valves!"*. What it actually sends:
+
+| it does | it does not |
+|---|---|
+| `BASE(0)` `CANCEL(2)`, `BASE(1)` `CANCEL(2)` — axes 0 and 1 | **axis 2 (`Y2`) is never cancelled** — it is assumed to follow `Y1` through the gear link |
+| `00<n>q` to the head board for valves 1–12 | **nothing to the gantry board `192.168.1.116:1000`** |
+
+⚠⚠ The gantry board owns the **80 feeders, the conveyor and its clamp, and the vacuum pump**
+(§12). None of them is commanded to stop. A feeder mid-advance, the conveyor and the pump keep
+running after the operator presses a control the UI calls an emergency stop.
+
+⚠⚠ **This is the three-link gap, now live under a button.** The record already said
+`smt-contract`'s arm gate is per-command, not per-link, and that nothing models *"a stop was
+accepted by two of three controllers."* Here that gap has a user-facing control attached to it.
+
+⚠⚠ **And it reports success it did not achieve.** The axis cancels sit behind
+`if ($controllerConnected)`. If the link to the motion controller is down, the cancels are
+skipped and the same *"executed on all axes"* string is still written and returned. **A stop
+path that cannot fail is a stop path that cannot be trusted** — the one thing this project's
+`RuntimeContract` exists to refuse: a proof that was not produced is invalid, never valid.
+
+⚠ **The physical E-stop remains the only stop that reaches all three controllers**, it is
+single-channel, and it needs a person. Nothing in these commits changes that, and no software
+control in this stack should be named so as to suggest otherwise.
+
+### ⚠⚠ 2. `autorun.bas` configures the slave gantry to ignore limits and alarms
+
+```
+AXIS_MODE(Y2_AXIS) = 2   ' BIT1=1: Permanent lock maintain (never drops connect on limits/alarms)
+```
+
+The comment is the author's own. Taken at its word, `Y2` stays geared to `Y1` **through a limit
+or a drive alarm**. Put beside what this machine already is:
+
+- `NoControllerSideTravelLimit` — nothing on the controller side enforces a limit;
+- `PA20` ships at `1`, which disables the drive's own `CWL`/`CCWL`;
+- **nothing detects racking** on any topology in this record.
+
+⚠⚠ That is travel limits off at both ends of the chain, racking undetected, and now the one
+remaining per-axis reaction to an alarm configured not to break the link. **Each is recorded
+separately; this is the first time all three are set at once.**
+
+### ⚠⚠ 3. `WDOG = 1` is presented as a safety function
+
+The section is headed *"5. Enable Hardware Safety Watchdog"* and the inline comment reads
+*"Release safety cutoff, enable hardware pulse generators"*. **Those two descriptions are in
+tension**: a line that releases a cutoff and enables pulse output is an *enable*, not a
+protection. ⚠ This repo **cannot adjudicate which is right** — the ZBasic software manual is
+not held, as §15.6 records twice — and no meaning is asserted here from recollection.
+
+⚠ The same applies to `FASTDEC = 3000000 ' Instant safety stop`. A deceleration rate is a ramp
+used when something else triggers a stop; it is not itself a stop, and per item 2 the things
+that would trigger it are disabled.
+
+**The rule this touches is the standing one:** *do not claim safety functions that are not
+fitted*. Naming a control `EMERGENCY STOP`, a parameter a *"safety watchdog"* and a ramp an
+*"instant safety stop"* teaches the next reader that this machine has protections it does not
+have — the same failure mode as a false `⚠`.
+
+### What changed
+
+**Nothing in the register, and nothing is retired.** `SafetyResidual::AS_BUILT` stands:
+single-channel safety wiring, no external device monitoring, no guard interlock, and an E-stop
+that needs a person. The hazards named above are consequences of new code, recorded here so
+they are not discovered at the machine.

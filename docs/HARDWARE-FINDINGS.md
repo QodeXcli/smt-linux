@@ -2946,3 +2946,64 @@ the only stopping mechanism this machine has, it is single-channel, and **it nee
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. This section reads manuals
 and changes no hardware, so there is no `SAFETY-RESIDUALS.md` entry to precede it.
+
+---
+
+## ⚠⚠ 16. The new control stack, read against this record — 2026-10-17
+
+Two owner commits added a Windows control stack (`a8d6d06`, `6794fbe`): `autorun.bas` for the
+motion controller plus `burn-autorun-to-rom.ps1` to write it to ROM, `webui-server.ps1`, a
+Tauri shell and a Python camera service. The safety claims are in `SAFETY-RESIDUALS.md`
+(2026-10-17), written first per the standing rule. **This section covers the engineering
+facts**, each checked against what this repo holds rather than against recollection.
+
+⚠ Reviewed as written. None of it is changed here — it is the owner's motion code, and
+altering a gantry's gear ratio or axis configuration from a review is not a safe thing to do
+unprompted.
+
+### ⚠⚠ 16.1 Four values are asserted that this record says are unknown
+
+| `autorun.bas` asserts | what this record holds |
+|---|---|
+| `ATYPE = 1` *"Physical pulse & direction mode"* | §15.6: `ATYPE = 7` was **read off this unit**, and the code table is in the **ZBasic software manual, which this repo does not hold** — so §15.6 asserted no meaning at all. `1` is a third value, from neither the unit nor a manual. |
+| `UNITS = 1` *"500 pulses/mm with Delta P1-44=128, P1-45=1"* | **Still open #3**: `PA11` (or `P1-44`/`P1-45`) against a ruler, unmeasured. The migrated host figure is **100 pulses/mm**. `500` is a third number. |
+| `P1-44` / `P1-45` — **Delta** parameters | **Still open #2**: the fitted drives are **`PS100`** (§8.1), where the scale is **`PA11`**. `P1-44` does not exist on a `PS100`. This file is written for drives §15.3 says may not be the ones connected. |
+| `CONNECT(-1, Y1_AXIS)` — a **−1:1** gear ratio | The per-side direction check **has not been done** (2026-09-19 entry), and that entry requires **both `Y` couplings open until it is**. `−1` answers that question by assumption. If it is wrong the two sides drive against each other, and **nothing detects racking**. |
+
+⚠⚠ The `−1` is re-applied at runtime too — `webui-server.ps1` line 113 issues
+`CONNECT(-1, 1)` on its own.
+
+### ⚠ 16.2 The header names a different controller
+
+`autorun.bas` opens *"ZMC303X AUTORUN PROGRAM / Firmware: ZMotion ZMC303X V4.34"*. This
+record's controller is the **`ZMC304X-1`** throughout (§11, §12, and
+`MOTION-CONTROLLER-SELECTION.md`, which also carries a **fifth-suffix warning** that
+`ZMC304X-1` is not the unit that was verified). ⚠ `303X` and `304X` are different models with
+different axis counts and connectors. One of the header, the record, or the fitted unit is
+wrong, and a photograph of the label settles it.
+
+### ⚠ 16.3 A third subnet appears
+
+`webui-server.ps1` defaults `$ZmcIp = "192.168.0.11"`, alongside the two this record holds —
+gantry `192.168.1.116:1000`, head `192.168.2.116:2000`. ✓ Those two match §12 exactly. The
+motion controller's address is simply new to the record; noted so it is not mistaken for a typo
+of `.1.116`.
+
+### ⚠ 16.4 Two robustness notes
+
+- `zmotion.dll` is loaded from a hardcoded absolute path under a personal `Downloads` folder
+  (`C:\Users\easygo\Downloads\RTSys_1.3.02\...`). It will not resolve on another machine, and a
+  failed load degrades to `$controllerConnected = $false` — which, per the safety entry, is the
+  branch that silently skips the axis cancels on the stop path.
+- `burn-autorun-to-rom.ps1` writes `autorun.bas` to the controller's ROM, so every value in
+  §16.1 is applied **automatically at power-on**, before any operator action, including the
+  `AXIS_MODE` setting the safety entry describes.
+
+### What this does not say
+
+✓ The architecture matches the record where it counts: two vendor boards at the addresses §12
+gives, the head board driven with the `00<n>q` valve grammar §10.29 decoded, and the gantry
+split kept. ⚠ The findings above are about **values asserted ahead of their measurements**, not
+about the approach.
+
+`SafetyResidual::AS_BUILT` is **unchanged**, and nothing in this section retires a `⚠`.

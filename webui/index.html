@@ -762,6 +762,21 @@
             <span style="font-size:12px;color:var(--dim)">تعریف این نقطه به عنوان صفر مرجع دوربین پایین:</span>
             <button onclick="setBottomCamCenter()" style="font-size:11.5px;padding:4px 10px">⌂ ثبت مرکز دوربین</button>
           </div>
+          <div style="border-top:1px solid var(--hair);padding-top:8px">
+            <div style="font-size:12px;color:var(--dim);line-height:1.8">
+              <b>مقدار پیش‌فرض آفست نازل‌ها از فایل کارخانهٔ خود دستگاه خوانده می‌شود</b>
+              (<span class="mono">贴片机运行参数.txt</span> خط ۱۲ تا ۱۴ — فاصلهٔ هر نازل از نازل ۱ روی محور X:
+              ۲۲٫۲۵، ۴۴٫۲۰، ۶۶٫۱۰، ۸۶٫۷۰، ۱۰۹٫۶۰، ۱۳۳٫۲۰، ۱۵۴٫۸۰ میلی‌متر).
+              این عددها با اندازه‌گیری دستی خودِ هدها روی پنل کارخانه تا حدود ۰٫۱ میلی‌متر می‌خوانند،
+              ولی <b>اندازه‌گیری‌شده روی این نرم‌افزار نیستند</b>: نقطهٔ شروع‌اند، نه کالیبراسیون.
+              تا وقتی نازلی را با دوربین پایین کالیبره نکنید «اندازه‌گیری نشده» می‌ماند.
+              آفست Y عمداً صفر گذاشته می‌شود، چون جهت مثبت آن در این نرم‌افزار هنوز معلوم نیست و
+              یک اشتباهِ علامت، خطا را دو برابر می‌کند به‌جای آنکه برش دارد.
+            </div>
+            <button onclick="seedOffsetsFromFactory()" style="margin-top:8px;font-size:11.5px;padding:4px 10px">
+              ↺ بارگذاری دوبارهٔ مقادیر کارخانه (نازل‌های کالیبره‌شده دست‌نخورده می‌مانند)
+            </button>
+          </div>
         </div>
 
       </div>
@@ -1741,6 +1756,23 @@ async function saveCurrentCalibration() {
   });
   logAction(`ماتریس کالیبراسیون میکرونی نازل ${noz} روی دیسک ذخیره شد.`);
   alert("کالیبراسیون میکرونی با موفقیت ذخیره گردید!");
+  loadCalibrationData();
+}
+
+// Re-seeds only the nozzles nobody has measured. A measured offset is the authority;
+// the factory file is its seed. No motion, nothing energised.
+async function seedOffsetsFromFactory() {
+  if (!confirm("آفست نازل‌هایی که کالیبره نشده‌اند، از فایل کارخانه بارگذاری شود؟ نازل‌های کالیبره‌شده تغییر نمی‌کنند.")) return;
+  const r = await fetch('/api/calibration/seed-from-factory', { method: 'POST' });
+  let d = null;
+  try { d = await r.json(); } catch (e) {}
+  if (d && d.success) {
+    const n = (d.seeded || []).length;
+    const k = (d.kept_measured || []).length;
+    logAction(`آفست ${n} نازل از فایل کارخانه بارگذاری شد؛ ${k} نازل کالیبره‌شده دست‌نخورده ماند.`);
+  } else {
+    logAction('بارگذاری مقادیر کارخانه انجام نشد: ' + ((d && (d.refusal || d.message)) || 'پاسخ نامعتبر'));
+  }
   loadCalibrationData();
 }
 

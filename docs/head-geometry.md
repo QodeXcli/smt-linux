@@ -92,3 +92,31 @@ So this measurement is real progress on the head geometry and Z, and it is exact
 right *kind* of data — but per Axiom A6 it does not by itself flip any blocking gap to
 resolved. The `MigrationGap` flags stay as they are until the specific closing measurement
 each one names is done.
+
+## 2026-10-17 — the factory table is now the operator console's seed
+
+The console used to seed nozzle offsets with a **nominal 20 mm pitch** when no calibration
+file existed. That is an invented comb: it is already ~2 mm wrong at nozzle 2 and ~35 mm
+wrong at nozzle 12 against the machine's own stored table. The seed is now the factory
+table above — nozzle *N*'s X distance from nozzle 1, from `贴片机运行参数.txt` L12–14:
+
+| nozzle | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| mm from nozzle 1 | 22.25 | 44.20 | 66.10 | 86.70 | 109.60 | 133.20 | 154.80 | 225.68 | 247.68 | 269.68 | 291.68 |
+
+⚠ **A seed, not a calibration, and nothing about it sets `calibrated`.** The rule the
+`xzsj.txt:nozzle.offset_reference` gap states is unchanged: *they are the seed and the
+cross-check; the measurement is the authority.* The bottom-camera wizard remains the only
+thing that marks a nozzle calibrated (fix-branch commit `76a059e`), and it overwrites the
+seed when it runs.
+
+⚠ **Nozzles 9–12 are nominal in the factory file itself** — exactly 22.00 mm apart with one
+shared Y, after an unexplained 70.88 mm jump from nozzle 8 — so they carry a different
+`offset_source` string. This machine has 8 heads fitted, so in practice they are unused.
+
+⚠ **The per-nozzle Y spread (±0.25 mm) is deliberately NOT seeded.** Its sign against the
+console's Y axis is unestablished; a sign error would double the error rather than remove
+it, so `offset_y_mm` stays `0.0` until the camera measures it.
+
+`POST /api/calibration/seed-from-factory` re-seeds on demand and **skips every nozzle the
+operator has measured**. It moves nothing and energises nothing.

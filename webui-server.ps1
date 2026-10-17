@@ -407,6 +407,48 @@ $nozzleLetters = @{
     7 = "G"; 8 = "H"; 9 = "I"; 10 = "J"; 11 = "M"; 12 = "N"
 }
 
+# ---------------------------------------------------------------------------
+# The factory head table, as a SEED for nozzle offsets (not as a calibration).
+#
+# Source: the machine's own master config file 贴片机运行参数.txt, lines 12-14 --
+# twelve (x, y) pairs in the FLIGHT-camera frame (docs/operating-params.md L11-L13,
+# docs/run-parameter-file.md "Lines 12-14"). Below are the X distances of nozzle N
+# from nozzle 1, in mm, along the head row.
+#
+# Why these and not the nominal 20 mm pitch the code used to seed:
+#   - the owner jogged heads 1-8 on the vendor panel on 2026-09-09 and the readings
+#     match this table to ~0.1 mm on every populated head (docs/head-geometry.md).
+#     Two independent sources agreeing to 0.1 mm beats an invented comb.
+#   - the real pitch is NOT uniform: 20.60 .. 23.60 mm. A nominal 20 mm seed is
+#     already ~2 mm wrong at nozzle 2 and ~35 mm wrong at nozzle 12.
+#
+# ⚠ Still NOT a calibration, and nothing here sets calibrated = $true:
+#   - the file is read, never measured on this machine
+#     (smt_contract::migration gap "xzsj.txt:nozzle.offset_reference":
+#      "They are the seed and the cross-check; the measurement is the authority").
+#   - nozzles 9-12 are nominal IN THE FACTORY FILE ITSELF: they step by exactly
+#     22.00 mm and share one Y to two decimals, with an unexplained 70.88 mm jump
+#     from nozzle 8. This machine has 8 heads fitted, so they are seeded and marked.
+#   - the per-nozzle Y spread (±0.25 mm) is NOT seeded: its sign against this UI's
+#     Y axis is unestablished, and a sign error would double the error rather than
+#     remove it. 0.0 is the safer seed; the bottom-camera wizard measures the truth.
+#   - head 5 carried no nozzle in xzsj.txt and is the one outlier in the 2026-09-09
+#     panel readings.
+$factoryNozzleOffsetsX = @{
+    1 = 0.00; 2 = 22.25; 3 = 44.20; 4 = 66.10; 5 = 86.70; 6 = 109.60;
+    7 = 133.20; 8 = 154.80; 9 = 225.68; 10 = 247.68; 11 = 269.68; 12 = 291.68
+}
+
+# What a seeded nozzle's offset_source says. Kept apart from "nominal 20 mm pitch"
+# so the operator can see which of the two is in front of them, and apart from
+# "imprint" / "bottom camera", which are the only two the UI counts as calibrated.
+function Get-FactoryOffsetSource([int]$noz) {
+    if ($noz -ge 9) {
+        return "factory file 贴片机运行参数.txt L12-14 - and NOMINAL even there (exact 22.00 pitch) - NOT measured"
+    }
+    return "factory file 贴片机运行参数.txt L12-14 - read, NOT measured"
+}
+
 # Shared Live Machine State
 $machineState = [hashtable]::Synchronized(@{
     armed = $false
@@ -1560,7 +1602,8 @@ while ($listener.IsListening) {
                 $nozzlesObj = @{}
                 for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
                     $letter = $nozzleLetters[$i]
-                    $pitchOffset = ($i - 1) * 20.0
+                    # Seeded from the factory head table, not from an invented pitch.
+                    $pitchOffset = if ($factoryNozzleOffsetsX.ContainsKey($i)) { [double]$factoryNozzleOffsetsX[$i] } else { ($i - 1) * 22.0 }
                     $nozzlesObj["$i"] = @{
                         id = $i
                         letter = $letter
@@ -1570,7 +1613,7 @@ while ($listener.IsListening) {
                         wobble_phase_deg = $null
                         focus_z_steps = 600
                         tip_type = "unknown"
-                        offset_source = "nominal 20 mm pitch - NOT measured"
+                        offset_source = (Get-FactoryOffsetSource $i)
                         calibrated = $false
                         certified_0201 = $false
                         last_cal = $null
@@ -1584,6 +1627,42 @@ while ($listener.IsListening) {
                 try { $data | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
             }
             Send-Json $data
+            continue
+        }
+
+        # 22b. API: Re-seed uncalibrated nozzle offsets from the factory head table.
+        # Changes NOTHING on a nozzle the operator has measured: a measured offset is the
+        # authority and the factory file is only its seed. Moves nothing, energises nothing.
+        if ($urlPath -eq "/api/calibration/seed-from-factory" -and $method -eq "POST") {
+            $data = $null
+            if (Test-Path $calibFile) {
+                try { $data = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
+            }
+            if (-not $data -or -not $data.nozzles) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+
+            $seeded = @()
+            $kept = @()
+            for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
+                $nKey = "$i"
+                $n = $data.nozzles.$nKey
+                if (-not $n) { continue }
+                $src = [string]$n.offset_source
+                if ($n.calibrated -eq $true -or $src.StartsWith("imprint") -or $src.StartsWith("bottom camera")) {
+                    $kept += $i
+                    continue
+                }
+                if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
+                $n.offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)
+                # Y is deliberately not seeded - see $factoryNozzleOffsetsX.
+                $n.offset_y_mm = 0.0
+                $n.offset_source = (Get-FactoryOffsetSource $i)
+                $n.calibrated = $false
+                $seeded += $i
+            }
+            $data.last_updated = (Get-Date).ToString("o")
+            try { $data | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
+            $machineState.last = "Nozzle offsets seeded from the factory file for " + $seeded.Count + " nozzle(s); " + $kept.Count + " measured nozzle(s) left untouched"
+            Send-Json @{ success = $true; seeded = $seeded; kept_measured = $kept; message = $machineState.last }
             continue
         }
 

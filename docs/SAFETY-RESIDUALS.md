@@ -1379,3 +1379,78 @@ split owes; it is stated in the code at both ends.
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external
 device monitoring, no guard interlock, and an E-stop that needs a person — which remains
 the only stop that reaches all three controllers.
+
+---
+
+## 2026-10-17 (third entry) — the hand-pushed corner reference retires itself, and Reset becomes the one press
+
+**Not a hardware change.** A change to a safety-relevant code path, logged here first per the
+standing rule in `CLAUDE.md`, because it changes **when motion is refused** and makes a
+single button command an unbounded move.
+
+### What the owner asked, and why it is right
+
+*"Before, when we did not know the sensors existed, we added manual settings — select and
+confirm that the gantry is exactly at the rear-right. Now that the sensors are confirmed and
+work automatically, make this part automatic: every time the machine is switched off and on,
+press reset once first, then the work starts."* (owner, 2026-10-17)
+
+The hand-pushed corner reference was always a workaround. It is repeatable only as far as the
+mechanical end stops are, the X stroke it assumes is **unmeasured**, and it needs a person to
+have pushed the gantry correctly and then told the truth about it.
+
+### What changed
+
+- A datum now records **how it was obtained**: `switch_home`, `mark`, or `corner_manual`.
+  Nothing downstream had any way to tell them apart before, so the worst reference and the
+  best one were the same fact to every gate in the server.
+- ⚠⚠ **`Test-GantryReady` now refuses to move from a `corner_manual` datum once a real
+  homing cycle is available**, and names the one press that fixes it. Refusing rather than
+  quietly running from the worse reference is the point: a silent fallback is how an operator
+  comes to believe the machine homed itself when it did not.
+- `/api/datum/reset` is the single press after a power-on. It homes on the switches **or
+  refuses** — it never falls back.
+- A banner above every tab states what the machine currently knows about its own position,
+  and stays up until a datum exists. A notice inside one tab is a notice the operator can be
+  looking away from.
+
+### ⚠⚠ Why a sensor must prove itself before homing turns on
+
+Homing is not switched on by a setting anybody can type. `/api/io/datum-check` takes a
+baseline of every input, the operator triggers that one sensor on the machine, and the server
+samples again. Confirmation is granted **only if exactly one input changed and it is the one
+named for that axis**; two inputs changing is refused as proving nothing, and the wrong input
+changing reports which input the sensor is actually on.
+
+The reason is the hazard, not tidiness: **a homing search on this machine is an unbounded
+move.** No controller and no drive enforces a travel limit (`P2-15 = P2-16 = P2-17 = 0`, and
+the `ZMC`'s inputs define none), so the only bound is the software travel-and-time limit in
+`Invoke-AxisDatum`, in the same host that would be at fault. If the configured input is the
+wrong one, the search never sees its switch and runs to the end stop. A number somebody typed
+into a file is not evidence for that; a number the controller was **seen** to change is.
+
+When both axes confirm, the server sets `homing.method = "switch"` itself and the corner
+reference demotes. That config write is triggered by the operator's own two-step check on the
+machine, and it switches on a **refusal**, not a motion.
+
+### ⚠ What is deliberately NOT automatic
+
+**The homing cycle does not start by itself at boot.** It would be easy to add and it must not
+be: an unbounded move with nobody standing at the machine is the one thing this project must
+not ship. The software's job here is to make the press *required and sufficient*, not to
+replace the person. The first homing cycle after this lands is run with a hand on the E-stop.
+
+### Residuals this does not retire
+
+- ⚠⚠ Homing moves Y1 and Y2 together on **one** switch. It homes the gantry; it does **not**
+  square it, and **racking stays undetected** — there is no sensor on the left Y side and
+  nothing compares the two.
+- ⚠ There is no second sensor at either opposite end, so neither axis has a travel limit the
+  hardware enforces, homed or not.
+- ⚠ `500 pulses/mm` is still unverified with a ruler, so a homed position is a number in an
+  unverified unit, and `x_at_home_mm` / `y_at_home_mm` are still `0.0` placeholders until the
+  owner's measurement from the mechanical end to where each sensor fires arrives.
+- ⚠ The `DATUM()` mode numbers are still unverified on this unit.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

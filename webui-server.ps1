@@ -414,6 +414,13 @@ $homingCfg = @{
     # method stays "none" and /api/datum/home still refuses.
     x_datum_in = 10
     y1_datum_in = 11
+    # ⚠⚠ Set to $true ONLY by /api/io/datum-check, which watches the input change while the
+    # operator triggers that sensor on the machine. Not a checkbox and not a note: the
+    # controller has to have SEEN the input move, because the whole homing cycle is an
+    # unbounded move at a switch nothing else can vouch for. When both are $true the server
+    # sets method = "switch" itself and the hand-pushed corner reference retires.
+    x_input_confirmed = $false
+    y1_input_confirmed = $false
     # DATUM mode passed to the controller. The ZBasic DATUM() modes are in the RTSys
     # help; 3 / 4 are the datum-switch searches (negative / positive direction) and
     # 5 / 6 add the drive's Z pulse after the switch. ⚠ Not verified on this unit:
@@ -490,6 +497,9 @@ if (Test-Path $stateFile) {
         }
         if ($loaded.homing) {
             if ($loaded.homing.method) { $homingCfg.method = [string]$loaded.homing.method }
+            foreach ($k in @("x_input_confirmed", "y1_input_confirmed")) {
+                if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [bool]$loaded.homing.$k }
+            }
             foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
             }
@@ -587,6 +597,7 @@ $machineState = [hashtable]::Synchronized(@{
     armed = $false
     armed_by = ""
     datum_set = $false
+    datum_source = $null
     moving = $false
     # "armed" = the operator authorised motion (head, feeders, conveyor). The gantry drives are
     # a separate, stricter state: ZMC connected and Y2 direction verified.
@@ -664,7 +675,12 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
 
 # Set the position counters so the gantry reads (xMm, yMm) where it stands now.
 # X on the wire: xMm = x_sign * DPOS(0) / pulses_per_mm_x. Y: yMm = DPOS(1) / pulses_per_mm_y.
-function Set-Datum([double]$xMm, [double]$yMm) {
+# $source records HOW this datum was obtained, and it is not decoration: a job may run off
+# a switch home and may not run off a hand-push once a switch home is available. Values:
+#   "switch_home"   - the controller found both home switches. The only self-sufficient one.
+#   "mark"          - recovered from the reference mark by the top camera, no motion.
+#   "corner_manual" - the gantry was pushed into the rear-right corner by hand.
+function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual") {
     Zmc-Exec "STOPTASK 0" | Out-Null
     foreach ($ax in 0, 1, 2) { Zmc-Exec "BASE($ax)" | Out-Null; Zmc-Exec "UNITS=1" | Out-Null }
     Zmc-Exec "BASE(2)" | Out-Null
@@ -678,6 +694,7 @@ function Set-Datum([double]$xMm, [double]$yMm) {
     }
     [void](Lock-Gantry)
     $machineState.datum_set = $true
+    $machineState.datum_source = $source
 }
 
 # Everything that stops /api/datum/home from being a real homing cycle, as a list of
@@ -692,7 +709,17 @@ function Get-HomingBlockers {
     if ($null -eq $homingCfg.x_datum_in) { $why += "homing.x_datum_in is not set: no ZMC input is named for the X home switch." }
     if ($null -eq $homingCfg.y1_datum_in) { $why += "homing.y1_datum_in is not set: no ZMC input is named for the Y home switch." }
     if ($homingCfg.search_max_mm -le 0) { $why += "homing.search_max_mm must be positive: it is the only bound on a search that never finds its switch." }
+    if (-not $homingCfg.x_input_confirmed) { $why += "The X home sensor has not been seen to change input $($homingCfg.x_datum_in) on this machine. Run the sensor check (it moves nothing)." }
+    if (-not $homingCfg.y1_input_confirmed) { $why += "The Y home sensor has not been seen to change input $($homingCfg.y1_datum_in) on this machine. Run the sensor check (it moves nothing)." }
     return $why
+}
+
+# Whether a real homing cycle is available right now. When it is, a job no longer starts
+# off a hand-pushed corner reference: the owner's point on 2026-10-17 was that the manual
+# confirmations were a workaround for not knowing the sensors existed, and they should
+# retire once the sensors are proven.
+function Test-SwitchHomeAvailable {
+    return (@(Get-HomingBlockers).Count -eq 0)
 }
 
 # Home one axis against its datum switch, bounded in time and in travel.
@@ -878,6 +905,7 @@ function Sync-Hardware-State {
             }
             gantry = $gantryCfg
             homing = $homingCfg
+            switch_home_available = [bool](Test-SwitchHomeAvailable)
             head = $headCfg
             status = @{
                 # Never a homing cycle: only "the counters were zeroed in this session".
@@ -974,7 +1002,17 @@ while ($listener.IsListening) {
             if (-not (Test-Armed)) { return $false }
             if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; return $false }
             if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; return $false }
-            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless"; return $false }
+            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors."; return $false }
+            # ⚠⚠ Once a real homing cycle is available, a hand-pushed corner reference is no
+            # longer good enough to move from. It is repeatable only as far as the end stops
+            # are, and the X stroke it assumes is unmeasured. The owner's point on 2026-10-17
+            # was exactly this: the manual confirmations were a workaround for not knowing
+            # the sensors existed. So this refuses rather than quietly running from the worse
+            # reference, and it names the one press that fixes it.
+            if ($machineState.datum_source -eq "corner_manual" -and (Test-SwitchHomeAvailable)) {
+                Send-Refusal "This datum came from the gantry being pushed into the corner by hand, and this machine can now home on its own sensors. Press Reset once before moving."
+                return $false
+            }
             if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; return $false }
             return $true
         }
@@ -1302,6 +1340,102 @@ while ($listener.IsListening) {
             continue
         }
 
+        # Prove a home sensor actually reaches the input it is supposed to, by WATCHING THE
+        # INPUT CHANGE. Read-only: it sends no motion command, needs no arm, energises nothing.
+        #
+        # ⚠⚠ Why this exists rather than a checkbox. Everything downstream is an unbounded
+        # move: no controller and no drive on this machine enforces a travel limit, so if
+        # `homing.x_datum_in` names the wrong input the search runs to the end stop and the
+        # only thing that stops it is the software bound in Invoke-AxisDatum, in the same
+        # host that would be at fault. A number somebody typed is not evidence. A number the
+        # controller was seen to change, while the operator put a flag in that sensor's slot,
+        # is.
+        #
+        #   phase=baseline  -> samples every input and remembers it
+        #   phase=trigger   -> samples again and compares. Confirmation is granted ONLY if
+        #                      EXACTLY ONE input changed and it is the one named for that
+        #                      axis. Two inputs changing means something else moved too and
+        #                      is refused; the wrong input changing names what it actually
+        #                      found, which is the answer the operator needs.
+        #
+        # When both axes are confirmed the server sets homing.method = "switch" itself. That
+        # is the owner's 2026-10-17 point: the manual confirmations were a workaround for not
+        # knowing the sensors existed, and they retire once the sensors are proven.
+        if ($urlPath -eq "/api/io/datum-check") {
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            $axis = $request.QueryString["axis"]
+            if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "axis must be x or y"; continue }
+            $phase = $request.QueryString["phase"]
+            $want = if ($axis -eq "x") { $homingCfg.x_datum_in } else { $homingCfg.y1_datum_in }
+            if ($null -eq $want) { Send-Refusal "No ZMC input is named for the $axis home sensor yet"; continue }
+
+            $now = @{}
+            for ($n = 0; $n -le 23; $n++) {
+                $v = Zmc-Exec "?IN($n)"
+                if ($v -match '^-?\d+$') { $now["$n"] = [int]$v }
+            }
+            if ($phase -eq "baseline") {
+                $script:datumCheckBase = @{ axis = $axis; inputs = $now }
+                $machineState.last = "Sensor check, step 1 of 2: inputs recorded with the $axis sensor clear. Now put the flag in that sensor's slot (or jog the gantry to it by hand, drives off) and press step 2."
+                Send-Json $machineState
+                continue
+            }
+            if ($phase -ne "trigger") { Send-Refusal "phase must be baseline or trigger"; continue }
+            if ($null -eq $script:datumCheckBase -or $script:datumCheckBase.axis -ne $axis) {
+                Send-Refusal "Run step 1 for this axis first: the check compares against a reading taken with the sensor clear"
+                continue
+            }
+            $changed = @()
+            foreach ($k in $now.Keys) {
+                if ($script:datumCheckBase.inputs.ContainsKey($k) -and $script:datumCheckBase.inputs[$k] -ne $now[$k]) {
+                    $changed += [int]$k
+                }
+            }
+            $script:datumCheckBase = $null
+            if ($changed.Count -eq 0) {
+                Send-Refusal "No input changed. Either the sensor is not reaching the controller, or the flag did not break its beam. Nothing was confirmed."
+                continue
+            }
+            if ($changed.Count -gt 1) {
+                Send-Refusal ("More than one input changed (" + ($changed -join ", ") + "). Something else moved at the same time, so this proves nothing and nothing was confirmed.")
+                continue
+            }
+            if ($changed[0] -ne $want) {
+                Send-Refusal ("Input " + $changed[0] + " changed, not " + $want + ". The $axis home sensor is on input " + $changed[0] + " - put that number in homing." + $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" }) + " and run the check again.")
+                continue
+            }
+            if ($axis -eq "x") { $homingCfg.x_input_confirmed = $true } else { $homingCfg.y1_input_confirmed = $true }
+            $msg = "Confirmed: the $axis home sensor changes input $want on this machine."
+            if ($homingCfg.x_input_confirmed -and $homingCfg.y1_input_confirmed -and $homingCfg.method -ne "switch") {
+                $homingCfg.method = "switch"
+                $msg += " Both sensors are now proven, so homing is switched on and the hand-pushed corner reference is no longer how this machine finds itself. ⚠ The first homing cycle is still an unbounded move - run it with a hand on the E-stop."
+            }
+            $machineState.last = $msg
+            Sync-Hardware-State
+            Send-Json $machineState
+            continue
+        }
+
+        # The one button to press after a power-on, which is what the owner asked for on
+        # 2026-10-17: *"every time the machine is switched off and on, press reset once first,
+        # then start the work."*
+        #
+        # It is a real homing cycle when one is available, and it REFUSES rather than falling
+        # back to anything else. A silent fallback to the hand-pushed corner is how an
+        # operator comes to believe the machine homed itself when it did not.
+        #
+        # ⚠⚠ This is NOT run automatically at boot, deliberately. A homing search on this
+        # machine is an unbounded move with no controller- or drive-enforced travel limit, and
+        # starting one while nobody is standing at the machine is the one thing that must not
+        # happen. A person presses once; the software makes that press REQUIRED and SUFFICIENT.
+        if ($urlPath -eq "/api/datum/reset") {
+            if (-not (Test-SwitchHomeAvailable)) {
+                Send-Refusal ("Reset cannot home this machine yet: " + ((Get-HomingBlockers) -join " "))
+                continue
+            }
+            $urlPath = "/api/datum/home"
+        }
+
         # A real homing cycle: each axis driven to its own home switch by the controller.
         # This is the only datum on this machine that does not depend on a person putting the
         # gantry somewhere first - and it needs switches the ZMC can read, which it does not
@@ -1329,7 +1463,7 @@ while ($listener.IsListening) {
             if ($err) { Enter-SafeState $err; Send-Refusal $err; continue }
 
             # Both switches found. DPOS is 0 on each axis; say what that point is called.
-            Set-Datum $homingCfg.x_at_home_mm $homingCfg.y_at_home_mm
+            Set-Datum $homingCfg.x_at_home_mm $homingCfg.y_at_home_mm "switch_home"
             Sync-Hardware-State
             $machineState.last = ("Homed on the switches: X = " + $homingCfg.x_at_home_mm + " mm, Y = " + $homingCfg.y_at_home_mm + " mm. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
             Send-Json $machineState
@@ -1372,7 +1506,7 @@ while ($listener.IsListening) {
             }
             $newX = $gantryCfg.mark_x_mm + $offX
             $newY = $gantryCfg.mark_y_mm + $offY
-            Set-Datum $newX $newY
+            Set-Datum $newX $newY "mark"
             Sync-Hardware-State
             $machineState.last = ("Datum recovered from the reference mark with no motion: the gantry is at X " + [Math]::Round($newX, 3) + " mm, Y " + [Math]::Round($newY, 3) + " mm (" + [Math]::Round($offX, 3) + ", " + [Math]::Round($offY, 3) + " mm from the mark).")
             Send-Json $machineState
@@ -1386,7 +1520,7 @@ while ($listener.IsListening) {
             if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
             if ($machineState.gantry_enabled) { Send-Refusal "Disarm first: the gantry is pushed into the corner by hand with the drives off"; continue }
             if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
-            Set-Datum $cal.x_total_stroke_mm 0
+            Set-Datum $cal.x_total_stroke_mm 0 "corner_manual"
             $machineState.last = ("Reference set: rear-right corner = X " + $cal.x_total_stroke_mm + " mm, Y 0 mm. First move: X- and Y+ by at least " + $cal.safety_margin_mm + " mm into the safe area.")
             Sync-Hardware-State
             Send-Json $machineState

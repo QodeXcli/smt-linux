@@ -192,3 +192,38 @@ next to the stream and not in a preferences page.
 This pass changed no command, no endpoint and no datagram. The standing residuals are
 unchanged: single-channel safety wiring, no external device monitoring, no guard interlock,
 and an E-stop that needs a person — the only stop that reaches all three controllers.
+
+## Third pass, same day: the power-on bar, and one press
+
+The gantry's position at power-on used to be an operator's statement. The UI asked them to
+confirm the gantry sat at the rear-right corner, and it asked for it inside one tab, where an
+operator working in another tab never saw it. With the home switches confirmed on the
+machine, that whole interaction retires.
+
+**`#powerOnBar` sits above the tabs, not inside one.** It states what the machine currently
+knows about its own position — nothing, a hand-pushed corner, a camera mark, or a real home —
+and it stays up until a datum exists. A position the machine does not have is not a detail
+belonging to a tab; it is the condition every other control on the page depends on.
+
+**Reset is the one press.** `pressReset()` calls `/api/datum/reset`, which homes on the
+switches or refuses. It has the ⚠ in its markup that every button after which the machine
+picks its own destination and moves carries, by the convention set in the second pass.
+
+**The sensor check is a wizard, not a checkbox**, because that is what it has to be: the
+operator takes a baseline, triggers one sensor by hand, and the server decides. The UI never
+offers a way to assert that a sensor exists — `datumCheck(axis, phase)` can only report what
+the inputs did. Where the wrong input changed, the wizard says which input the sensor is
+actually on, which is the answer the operator needs to fix the wiring.
+
+**The corner control is still reachable and now reads as what it is.** It is not deleted —
+a machine whose inputs have not been confirmed still needs some way to start — but
+`#cornerNote` says plainly that it is a workaround over an unmeasured stroke, and once
+switch homing is available the move gates refuse a datum that came from it.
+
+### ⚠ Safety
+
+The homing cycle is not started automatically at boot, and the UI does not offer to. See
+`docs/SAFETY-RESIDUALS.md` (2026-10-17, third entry) and `docs/HARDWARE-FINDINGS.md` §22.
+Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
+guard interlock, and an E-stop that needs a person — the only stop that reaches all three
+controllers. Homing does not square Y1 against Y2, and racking stays undetected.

@@ -535,6 +535,21 @@
       text-align: center; font-size: 11px; color: var(--dim); padding: var(--sp-3); background: #000;
     }
 
+    /* --- Power-on banner: above every tab, because until it is cleared the machine does
+           not know where its gantry is, and a notice inside one tab is a notice the
+           operator can be looking away from. --- */
+    .poweron {
+      display: flex; align-items: center; gap: var(--sp-4);
+      padding: var(--sp-3) var(--sp-5);
+      background: var(--warn-soft);
+      border-bottom: 1px solid var(--warn);
+      position: sticky; top: 0; z-index: 90;
+      flex-wrap: wrap;
+    }
+    .poweron.ready { background: var(--ok-soft); border-bottom-color: var(--ok); }
+    .poweron-txt { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 220px; }
+    .poweron-txt b { font-size: 13px; }
+
     /* --- Scrollbars, so panes do not each look like a different toolkit. --- */
     * { scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
     ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -600,6 +615,17 @@
     <button class="tab-btn" onclick="setTab('evidence')">🗂️ سوابق و تصویر هر قطعه (Traceability)</button>
   </div>
 </header>
+
+<!-- Power-on banner. The one thing to do after switching the machine on. It is here, above
+     every tab, because the machine does not know where its gantry is until it is done, and
+     a message inside one tab is a message an operator can be looking away from. -->
+<div id="powerOnBar" class="poweron" style="display:none">
+  <div class="poweron-txt">
+    <b id="powerOnTitle">⏻ دستگاه تازه روشن شده</b>
+    <span class="note" id="powerOnWhy"></span>
+  </div>
+  <button data-motion class="btn btn-primary btn-tall" id="powerOnBtn" onclick="pressReset()">⟲ ریست (Home روی سنسورها)</button>
+</div>
 
 <!-- Main Wrap -->
 <div class="main-wrap">
@@ -1078,13 +1104,34 @@
             <button data-motion class="btn btn-alt" onclick="homeOnSwitches()">🏠 Home واقعی روی سنسورها</button>
             <span class="note" id="homeBlockers">—</span>
             <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
-            <b style="font-size:12px">🔌 پیدا کردن شمارهٔ ورودی سنسور</b>
-            <span class="note">سنسور را سیم کنید، این دکمه را بزنید، یک تکه فلز داخل شکاف سنسور ببرید و دوباره بزنید: هر ورودی که عوض شد، همان است. هیچ موتوری روشن نمی‌شود و هیچ حرکتی انجام نمی‌شود.</span>
-            <button class="btn" onclick="scanInputs()">خواندن ورودی‌های کنترلر (فقط خواندن)</button>
-            <div id="inputGrid" class="note" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px"></div>
+            <b style="font-size:12px">🔌 تأیید سنسورهای Home (دو مرحله، بدون هیچ حرکتی)</b>
+            <span class="note">تا وقتی کنترلر خودش تغییر ورودی را <b>ندیده باشد</b>، Home اجرا نمی‌شود — چون جست‌وجوی Home حرکتی است که هیچ حد سخت‌افزاری جلودارش نیست، و شمارهٔ ورودی که فقط تایپ شده باشد مدرک نیست.</span>
+            <div class="row" id="datumCheckRow">
+              <div class="field" style="flex:1;min-width:150px">
+                <span class="fl">سنسور X (هد، انتهای تیر)</span>
+                <div class="toolbar">
+                  <button class="btn btn-sm btn-grow" onclick="datumCheck('x','baseline')">۱) سنسور آزاد است</button>
+                  <button class="btn btn-sm btn-grow" onclick="datumCheck('x','trigger')">۲) فلز داخل شکاف است</button>
+                </div>
+              </div>
+              <div class="field" style="flex:1;min-width:150px">
+                <span class="fl">سنسور Y (انتهای ریل راست)</span>
+                <div class="toolbar">
+                  <button class="btn btn-sm btn-grow" onclick="datumCheck('y','baseline')">۱) سنسور آزاد است</button>
+                  <button class="btn btn-sm btn-grow" onclick="datumCheck('y','trigger')">۲) فلز داخل شکاف است</button>
+                </div>
+              </div>
+            </div>
+            <span class="note" id="datumCheckState">—</span>
+            <details><summary class="note" style="cursor:pointer">خواندن خام همهٔ ورودی‌ها (فقط خواندن)</summary>
+              <div style="margin-top:6px">
+                <button class="btn btn-sm" onclick="scanInputs()">خواندن ورودی‌های کنترلر</button>
+                <div id="inputGrid" class="note" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px"></div>
+              </div>
+            </details>
           </div>
         </div>
-        <div class="note" style="margin-top:6px">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
+        <div class="note" style="margin-top:6px" id="cornerNote">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
         <div class="note" style="margin-top:10px">
           <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به صفر مبنایی که دستی ثبت شده</b> — Home واقعی و سنسور حد وجود ندارد.
         </div>
@@ -1423,6 +1470,90 @@ function setTab(name) {
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') loadCalibrationData();
   if (name === 'evidence') loadEvidence();
+}
+
+// ======================= Power-on: one press, and it is required =======================
+//
+// The owner's ask (2026-10-17): the manual confirmations were a workaround for not knowing
+// the sensors existed; now that they are proven, every power-on should be one Reset press
+// and then work starts.
+//
+// ⚠⚠ The homing cycle is deliberately NOT started automatically at boot. A homing search on
+// this machine is an unbounded move - no controller and no drive enforces a travel limit -
+// and starting one while nobody is standing at the machine is the one thing that must not
+// happen. The software's job is to make the press REQUIRED and SUFFICIENT, not to replace
+// the person: the server refuses to move from a hand-pushed reference once a real home is
+// available, and this banner stays up until the datum exists.
+function renderPowerOnBar(st) {
+  const bar = document.getElementById('powerOnBar');
+  if (!bar || !st) return;
+  const avail = !!st.switch_home_available;
+  const src = st.datum_source;
+  const title = document.getElementById('powerOnTitle');
+  const why = document.getElementById('powerOnWhy');
+  const btn = document.getElementById('powerOnBtn');
+
+  // The corner reference is a workaround. It is offered only while nothing better exists,
+  // and the note next to it says which case the machine is in.
+  const cornerNote = document.getElementById('cornerNote');
+  if (cornerNote) {
+    cornerNote.style.opacity = avail ? '0.55' : '1';
+    cornerNote.innerHTML = avail
+      ? 'مرجع گوشه دیگر لازم نیست: سنسورها تأیید شده‌اند و دستگاه خودش Home می‌شود. این دکمه فقط برای وقتی است که سنسوری در دسترس نباشد — و حرکت از روی آن رد می‌شود تا یک‌بار ریست بزنید.'
+      : 'مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.';
+  }
+
+  if (!st.datum_set) {
+    bar.style.display = '';
+    bar.classList.remove('ready');
+    title.textContent = '⏻ دستگاه مکان گانتری را نمی‌داند';
+    why.textContent = avail
+      ? 'یک‌بار ریست بزنید: هر دو محور روی سنسور خودشان Home می‌شوند. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
+      : 'ریست هنوز نمی‌تواند Home کند. اول سنسورها را تأیید کنید (در زبانهٔ کنترل حرکتی، بدون هیچ حرکتی).';
+    btn.disabled = !avail;
+    return;
+  }
+  if (src === 'corner_manual' && avail) {
+    bar.style.display = '';
+    bar.classList.remove('ready');
+    title.textContent = '⚠ مرجع فعلی از هل‌دادن دستی گانتری آمده';
+    why.textContent = 'این دستگاه حالا خودش Home می‌شود، و مرجع دستی فقط به اندازهٔ ته‌بندهای مکانیکی تکرارپذیر است. ریست بزنید؛ تا آن موقع حرکت رد می‌شود.';
+    btn.disabled = false;
+    return;
+  }
+  if (src === 'switch_home') {
+    bar.style.display = '';
+    bar.classList.add('ready');
+    title.textContent = '✓ گانتری روی سنسورهای خودش Home شده';
+    why.textContent = '⚠ Home شده، ولی گونیا نشده: Y1 و Y2 با هم حرکت کردند و هیچ‌چیز آن‌ها را مقایسه نکرد — پیچش گانتری هنوز تشخیص داده نمی‌شود.';
+    btn.disabled = false;
+    return;
+  }
+  // A datum from the mark, or from the corner while nothing better exists: say which, and
+  // leave the bar up, because neither is a homing cycle.
+  bar.style.display = '';
+  bar.classList.remove('ready');
+  title.textContent = src === 'mark' ? 'مرجع از علامت بازیابی شد (بدون حرکت)' : 'مرجع دستی گوشه ثبت شد';
+  why.textContent = src === 'mark'
+    ? 'این همان مرجع دستیِ قبلی است که از روی علامت جلو آورده شده، نه یک چرخهٔ Home.'
+    : 'تکرارپذیری‌اش فقط به اندازهٔ ته‌بندهای مکانیکی است و طول کورس X اندازه‌گیری نشده.';
+  btn.disabled = !avail;
+}
+
+async function pressReset() {
+  const r = await api('/api/datum/reset');
+  if (r) logAction(r.last || 'ریست انجام شد.');
+}
+
+// Two steps, and the controller has to see the input change. A number somebody typed is not
+// evidence for a move nothing can stop; a number the controller was seen to change is.
+async function datumCheck(axis, phase) {
+  const el = document.getElementById('datumCheckState');
+  const r = await api(`/api/io/datum-check?axis=${axis}&phase=${phase}`);
+  if (r && r.last) {
+    if (el) el.textContent = r.last;
+    logAction(r.last);
+  }
 }
 
 // ======================= Traceability: the image archive =======================
@@ -2411,6 +2542,7 @@ function updateUI(s) {
         ? 'در دسترس نیست: ' + why.join(' ')
         : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
     }
+    renderPowerOnBar(s);
   } catch (e) {}
 
   if (!s) return;

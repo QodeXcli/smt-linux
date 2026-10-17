@@ -3634,3 +3634,77 @@ real seconds — the same measurement §19 and the planner already wait on.
 ⚠ Unmeasured and carried rather than guessed: how long the tape needs to settle *after* the
 last datagram. `FeederAdvance::settle_s` defaults to zero, which is the vendor's own
 assumption inherited, not a figure established here.
+
+## §22 The datum has a provenance, and one press after power-on (2026-10-17)
+
+§17 established *why* the controller does not know where the gantry is at power-on: the
+`ECMA-C20604RS` encoders are incremental, the `ZMC` keeps its position in volatile count,
+and `autorun.bas` has no home cycle. What it left behind was a workaround — the operator
+ticked a box saying the gantry had been pushed to the rear-right corner, and the server took
+that as the origin.
+
+The home switches are now confirmed on the machine (team note *gantry-home-sensors*: two
+`EE-SX672-WR`, `NPN`, at the right extreme; the upper homes X, the lower homes Y; a
+`MS-324/988` reed switch at the beam's left end is an X travel limit, **not** a home). So the
+workaround can retire. This section records what replaced it and, more usefully, **what the
+machine had to prove before it was allowed to**.
+
+### 22.1 Three ways to know where the gantry is, and they are not interchangeable
+
+A datum now carries `datum_source`:
+
+| source | how it was obtained | worth |
+|---|---|---|
+| `switch_home` | the axis drove onto its own switch and the controller reported the edge | repeatable to the switch's own repeatability |
+| `mark` | the top camera found a taught mark | only valid if the gantry was parked on it and nobody pushed it |
+| `corner_manual` | a person pushed the gantry to a mechanical end and said so | repeatable only as far as the end stops, over an **unmeasured** X stroke |
+
+Before this, all three produced the same fact — "the datum is set" — and every gate in the
+server treated them alike. ⚠⚠ `Test-GantryReady` now **refuses** to move from a
+`corner_manual` datum once switch homing is available, and names the press that fixes it.
+A silent fallback to the worse reference is how an operator comes to believe the machine
+homed itself when it did not.
+
+### 22.2 The input check: why a sensor proves itself on the wire
+
+Homing is not switched on by a setting anyone can type into `machine-state.json`.
+`/api/io/datum-check` reads every input as a baseline, the operator triggers that one sensor
+by hand on the machine, and the server reads again. Confirmation is granted **only if exactly
+one input changed and it is the input named for that axis**. Two inputs changing proves
+nothing and is refused; the wrong input changing reports which input the sensor is actually
+on, which is the more useful answer anyway. Both axes confirmed, the server writes
+`homing.method = "switch"` itself.
+
+The reason is the hazard and not tidiness. ⚠⚠ **A homing search on this machine is an
+unbounded move.** `P2-15 = P2-16 = P2-17 = 0` on the Delta drives (§9.4) and the `ZMC`'s
+inputs define no limit, so the only bound on the search is the travel-and-time limit in
+`Invoke-AxisDatum` — software, in the same host that would be at fault for the wrong input
+number. A figure typed into a config file is not evidence for an unbounded move. A figure the
+controller was **seen** to change is. The whole check is read-only: `/api/io/inputs` and two
+samples of it.
+
+### 22.3 What is deliberately not automatic
+
+⚠ **The homing cycle does not start by itself at boot**, and this is a decision, not an
+omission. An unbounded move with nobody at the machine is the one thing this project must not
+ship. What the software does instead is make the press *required* — a banner above every tab
+states what the machine knows about its own position and stays up until a datum exists, and
+the move gates refuse without one — and *sufficient*: one `/api/datum/reset` homes both axes
+or refuses, and never falls back.
+
+### 22.4 Residuals this does not retire
+
+- ⚠⚠ Homing moves Y1 and Y2 together on **one** switch. It homes the gantry; it does not
+  square it, and **racking stays undetected** — no sensor on the left Y side, and nothing
+  compares the two counts (§3).
+- ⚠ No second sensor at either opposite end, so neither axis has a hardware-enforced travel
+  limit, homed or not. The `MS-324/988` is one end of one axis and is read as a limit input,
+  not as a home.
+- ⚠ `500 pulses/mm` is still unverified with a ruler on this machine (§19), so a homed
+  position is an exact count in an unverified unit.
+- ⚠ `x_at_home_mm` and `y_at_home_mm` are still `0.0`. The owner's measurement — the distance
+  from each mechanical end to where that sensor first fires, **labelled by axis** — is what
+  fills them; a swap is about 22 mm.
+- ⚠ The `DATUM()` mode numbers are unverified on this unit.
+
+Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-17, third entry) first, per `CLAUDE.md`.

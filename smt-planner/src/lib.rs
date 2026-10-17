@@ -54,6 +54,7 @@ pub mod limits;
 pub mod profile;
 
 pub mod moves;
+pub mod optimize;
 
 pub mod batch;
 pub mod checkpoint;
@@ -66,5 +67,6 @@ pub mod program;
 
 pub use eligibility::{EligibilityMap, EligibilityView, FeederEligibility};
 pub use limits::MotionLimits;
+pub use optimize::{CostModel, OptimizedRoute, RouteOptimizer};
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};

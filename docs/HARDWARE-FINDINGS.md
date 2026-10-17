@@ -3531,3 +3531,41 @@ lengths this machine makes: reaching 1000 mm/s within a 50 mm hop needs about 10
 below that the axis never reaches its top speed at all, so the ceiling is not what is
 costing time. `AxisDrive` therefore offers **no** conversion into `MotionLimits` — the
 planner's limits stay non-authoritative until the acceleration is measured on the machine.
+
+### 20 Should the 80 feeders move to the `ZMC`? Not yet, and not alone (2026-10-17)
+
+Owner's question: the feeders hang off the vendor `STM32` gantry board — should the `ZMC`
+take all 80 over?
+
+**It is possible.** The controller has **12 general outputs** on board (plus one per axis),
+which is nowhere near 80 — but its manual's feature list offers CAN expansion to **512
+isolated inputs or outputs** over `ZCAN` with `ZIO` modules (§1.3, §1.4 table, ch. 3). At
+16 outputs a module that is five to seven modules, their power, their panel space and 80
+re-landed feeder wires.
+
+**Three reasons to say not yet.**
+
+1. ⚠⚠ **It removes no controller.** The vendor gantry board also owns the conveyor and its
+   clamp, the vacuum pump and the rail width (§12). Move only the feeders and the board is
+   still there, still on its own link — so the stop still has to reach three controllers
+   over three links, which is the gap `CLAUDE.md` names. The consolidation argument only
+   pays if *everything* on that board moves, and that is a much larger job than 80 wires.
+2. ✓ **The speed gain people expect from this is already available in software.** A feeder
+   advance is `01<n>k` / `01<n>q` to `:1000`, and the vendor boards **never acknowledge
+   anything**. So the host can fire the next feeder's advance and travel to the board in
+   the same breath; nothing about the present wiring forces the wait. If the current code
+   waits, that is a host-side sequencing choice, not a hardware limit.
+3. ⚠ **It is the kind of rewiring that is expensive to get wrong.** 80 circuits, no label
+   convention recorded, on a machine that currently advances feeders correctly.
+
+**What moving them would actually buy**, and it is worth revisiting for: *deterministic*
+timing. On the `ZMC` a feeder output can be fired from the motion program at a position,
+rather than by the host guessing across a `UDP` link with no acknowledgement. That is a
+real gain for a machine running near its limits, and no gain at all for one that has not
+yet placed a part.
+
+⚠ Unchecked if it is ever done: what a feeder solenoid draws against the `ZMC`'s **300 mA**
+per output (§1.3), and whether the feeder coil is 24 V. Neither is in this repository.
+
+**Recorded position:** keep the feeders on the vendor board. Revisit when a measurement
+shows the feeder path is costing cycle time, or as one part of retiring that board whole.

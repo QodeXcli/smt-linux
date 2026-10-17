@@ -52,6 +52,7 @@
 
 pub mod limits;
 pub mod profile;
+pub mod slots;
 
 pub mod moves;
 pub mod optimize;
@@ -70,3 +71,4 @@ pub use limits::MotionLimits;
 pub use optimize::{CostModel, OptimizedRoute, RouteOptimizer};
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};
+pub use slots::{SlotPlan, SlotPlanner};

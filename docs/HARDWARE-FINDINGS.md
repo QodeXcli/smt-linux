@@ -3166,3 +3166,76 @@ on a machine where no controller and no drive enforces a travel limit; the bound
 are software, in the host that could itself be at fault. Single-channel safety wiring, no
 external device monitoring, no guard interlock, and **the E-stop needs a person** — a hand on
 it for the first home.
+
+---
+
+## ✓✓ 18. The controller hardware manual, in the repo's hands at last — 2026-10-17
+
+Owner supplied `ZMC304X306X 运动控制器硬件手册 V1.3` (Zmotion). This is the **first controller
+hardware manual this project has held**, and it closes questions §12.4 and §17.5 left open —
+and reopens one §16 thought settled.
+
+### ✓✓ 18.1 The general inputs are **sinking**, and an NPN sensor wires straight in
+
+§2.2.4 (p. 7) gives the input circuit, and it is unambiguous: a filter, then an optocoupler
+whose far side is tied **through a resistor to `E24V`**; the `IN` pin is the near side, and the
+diagram shows the external switch connecting **`IN` to `EGND`**.
+
+So the input is **internally pulled up to 24 V and made active by pulling it down to `EGND`**:
+sinking, 漏型, NPN. ✓✓ **An NPN open-collector sensor's output wire goes directly to the input
+pin, with no resistor and no level converter.** That is exactly what the `EE-SX672-WR` in §17.5
+is — if it reads NPN on the meter.
+
+| the home sensor's wire | goes to |
+|---|---|
+| brown `+V` | `E+24V` (the controller's own supply terminal, so the grounds are common) |
+| blue `0V` | `EGND` |
+| black output | the chosen `INn` |
+| pink `L` | **open** (dark-ON), cut back and insulated — ⚠⚠ never to `0V` |
+
+### ✓ 18.2 Where the inputs are, and one to avoid
+
+§2.2.4.1–3: three 10-pin terminal blocks, each starting with **two `EGND` pins**, then
+`IN0`–`IN7`, `IN8`–`IN15`, `IN16`–`IN23`. ✓ They are **silkscreened on the board** (layout
+p. 4), so the terminal is read off the unit itself and needs no manual.
+
+⚠ `IN0` and `IN1` carry a second function — **锁存 A / 锁存 B**, the hardware position latch.
+Leave them free: a latch input captures an axis position at the signal edge, which is a
+*better* home than a `DATUM()` creep, and spending them on an ordinary switch throws that away.
+Use something from `IN2` upward.
+
+✓ §2.2.8: **each axis connector carries one more general input** (`IN24`–`29`, pin 2,
+"suggested: drive alarm") **and one more general output** (`OUT12`–`17`, pin 3, "suggested:
+drive enable").
+
+### ✓ 18.3 §15.1 confirmed from the manual, and §12.4's enable question answered
+
+§2.2.5's output circuit is an optocoupler driving a **MOS transistor whose source is `EGND`**,
+with a freewheel diode to `E24V` — a **low-side switch**. ✓ That is `NPN` / sinking, exactly as
+§15.1 concluded from the seller's drawing, now from the vendor's own manual. ⚠⚠ §12.4 asked
+"whether the `ZMC`'s outputs are `NPN` or `PNP` is recorded nowhere in this repo" — **it is
+recorded now**: sinking, and the drive's `SON` is wired from `+24V` through the `ENABLE` pin
+down to the controller.
+
+### ⚠⚠ 18.4 And it reopens the model question §16 closed
+
+§2.2.8's axis connector is a **26-pin DB26**: `EGND 1`, `IN24-29/ALM 2`, `OUT12-17/ENABLE 3`,
+`EA− 4`, `EB− 5`, `EZ− 6`, `+5V 7`, `DIR+ 9`, `GND 10`, `PUL− 11`, `GND 13`, `OVCC 14` (+24 V
+out), `EA+ 17`, `EB+ 18`, `EZ+ 19`, `GND 20/21`, `DIR− 22`, `PUL+ 23`, `GND 24`.
+
+⚠⚠ **That is §11.2's table, the one §16 declared inapplicable.** `PUL+ 23` / `GND 24` is the
+pair the owner metered at 5 V on 2026-09-26. §16 recorded the unit as a **`ZMC303X`** with
+**three DB15** axis connectors, on the owner's word and a `ZMC303` manual on the machine PC;
+the owner confirmed `ZMC303X` again on 2026-10-17 — and then supplied the `304X/306X` manual.
+
+⚠ Both cannot be true of one unit. **Counting the pins on an axis connector settles it** —
+26 or 15, visible without a meter — and it decides how many general inputs exist, which is
+the number §17.5's rewire needs. Until it is counted, no input number is written into
+`machine-state.json`.
+
+⚠ **Standing residuals, because this section is read in support of a motion path:** nothing in
+it changes the machine. Single-channel safety wiring, no external device monitoring, no guard
+interlock, and **the E-stop needs a person**. Racking is undetected; no controller- or
+drive-enforced travel limit exists at either end of either axis. `SafetyResidual::AS_BUILT` is
+unchanged, and this section reads a manual and changes no hardware, so there is no
+`SAFETY-RESIDUALS.md` entry to precede it.

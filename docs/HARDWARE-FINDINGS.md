@@ -3384,3 +3384,31 @@ which needs the frame's origin as well, i.e. the stroke. They stay `0.0`.
 (`gantry.park_x_mm 557.0`, `park_y_mm 118.1`) agrees on X to ~0.3 mm against a ~670 mm stroke,
 and differs on Y by ~17 mm. ⚠ Nothing applies either figure yet — a post-home park move needs
 a home first, and that needs the sensors on the ZMC.
+
+### 17.8 A third sensor, at the left end of the beam (owner, 2026-10-17)
+
+Owner: there is another sensor at the **top-left end of the gantry**, unmarked — no brand, no
+model — with **two wires**, almost certainly sensing that the **head has reached the left end
+of the beam**. He suspects the existing loom was terminated on these sensors and will trace it.
+
+⚖ Two wires is normally a **dry contact** (microswitch or reed): no 24 V, one wire to the
+input and the other to `EGND`. The alternative is a 2-wire DC proximity sensor, which is
+polarised and must sit in the supply line. ⚠ The two cannot be told apart by looking, so the
+owner meters the pair with the power **off** (continuity while passing metal) before anything
+is connected. If it is a dry contact, the NO/NC state at rest decides whether the input reads
+inverted.
+
+✓ **Why it matters beyond homing.** X has had a sensor at the right end only, so the axis had
+a home but no travel limit. With both ends sensed, this input can be assigned as the
+controller's own limit — the manual states plainly that the positive/negative limit and origin
+signals may be mapped to any input (`轴正负限位信号口/原点信号口可以随意配置为任何输入口`,
+§1 feature list). That would put a stop between a wrong target and the mechanical end stop
+that does not depend on this software being correct.
+
+⚠⚠ **It closes nothing on Y.** Y still has one end sensed and nothing compares Y1 with Y2, so
+`SafetyResidual::NoControllerSideTravelLimit` stands for Y, racking stays undetected, and the
+single-channel E-stop still needs a person's hand.
+
+Planned input if it proves a dry contact: `IN12` (pin 7 of the `IN8`…`IN15` block), return on
+the `IN16`…`IN23` block's `EGND` pin 1, since that block's own two `EGND` pins carry the blue
+wires of the two `EE-SX672-WR` sensors. ⚠ Nothing is written to config for it yet.

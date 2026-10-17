@@ -56,6 +56,7 @@ pub mod slots;
 
 pub mod moves;
 pub mod optimize;
+pub mod overlap;
 
 pub mod batch;
 pub mod checkpoint;
@@ -69,6 +70,7 @@ pub mod program;
 pub use eligibility::{EligibilityMap, EligibilityView, FeederEligibility};
 pub use limits::MotionLimits;
 pub use optimize::{CostModel, OptimizedRoute, RouteOptimizer};
+pub use overlap::{FeederAdvance, OverlapPlan, PickEvent};
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};
 pub use slots::{SlotPlan, SlotPlanner};

@@ -3569,3 +3569,68 @@ per output (§1.3), and whether the feeder coil is 24 V. Neither is in this repo
 
 **Recorded position:** keep the feeders on the vendor board. Revisit when a measurement
 shows the feeder path is costing cycle time, or as one part of retiring that board whole.
+
+---
+
+## §21 The feeder stroke is host-side time, and it was being paid twice (2026-10-17)
+
+Follows §20, which recorded why the 80 feeders stay on the vendor board. The owner's
+question there was about throughput, and §20's second answer — *the expected speed gain is
+already available in software* — is now built.
+
+### Where the time was going
+
+The pneumatic stroke (`docs/udp-protocol.md` §10.21) is three datagrams with the feeder
+row's own `间隔时间` between them:
+
+```text
+"01" + <feeder> + "k"   →  :1000      solenoid off
+Sleep(间隔时间)
+"01" + <feeder> + "q"   →  :1000      solenoid on
+Sleep(间隔时间)
+"01" + <feeder> + "k"   →  :1000      solenoid off
+```
+
+**Those sleeps belong to the host, not to the board.** The gantry board is `UDP` and
+acknowledges nothing, so no part of the link requires the host to be idle across them. A
+host that waits pays the stroke twice: once in the feeder, and once in a gantry that could
+have been travelling. Over several hundred placements it is the largest single piece of
+avoidable host-side time this project has identified.
+
+⚠⚠ It was also costing something that is not throughput: `webui-server.ps1` ran those
+sleeps on the thread that owns `$listener.GetContext()`, so **`/api/stop` could not be
+served while a feeder advanced**. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-17, second
+entry), before this section, per the standing rule.
+
+### The scheduling result
+
+`smt_planner::overlap` places each stroke as **late as it can start and still be finished
+on arrival**: `start = max(arrival − stroke, the moment the nozzle last lifted clear of
+that feeder)`. Three outcomes follow, and they are the useful part:
+
+| case | outcome | what it means |
+|---|---|---|
+| the approach move is longer than the stroke | `Hidden { slack_s }` | the stroke costs the run **nothing** |
+| the window is shorter | `Delays { wait_s }` | the machine still waits, and by exactly this much |
+| two picks from the **same** feeder in quick succession | the window opens only at the lift | the second stroke is clamped, never shortened |
+
+`OverlapPlan::still_waiting()` ranks the feeders that still cost time, worst first. That
+list is the actionable output: a feeder near the top either has an interval longer than it
+needs, or sits too close in the route to the placement before it. Nothing is averaged away.
+
+### The rule that makes overlapping safe
+
+A feeder may be stroked at any time **except while a nozzle is inside it**. The clamp is per
+feeder, which is the granularity the hazard has — a tape moves only inside its own feeder,
+so a stroke on feeder 12 is unconstrained by a nozzle down in feeder 13.
+`OverlapPlan::violations()` re-checks the finished schedule against both bounds instead of
+trusting the construction, and a test asserts it is empty for every case in the module.
+
+⚠ The seconds are computed under `MotionLimits`, which is still the placeholder set, so
+`CostBasis` travels with every plan and says the figures **rank** schedules and are not a
+cycle time. The axes' acceleration ceilings measured on the machine are what turn them into
+real seconds — the same measurement §19 and the planner already wait on.
+
+⚠ Unmeasured and carried rather than guessed: how long the tape needs to settle *after* the
+last datagram. `FeederAdvance::settle_s` defaults to zero, which is the vendor's own
+assumption inherited, not a figure established here.

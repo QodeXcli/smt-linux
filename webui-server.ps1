@@ -1,4 +1,4 @@
-param(
+﻿param(
     [int]$Port = 8080,
     [string]$ZmcIp = "192.168.0.11",
     [string]$GantryIp = "192.168.1.116",
@@ -105,6 +105,101 @@ function Send-Gantry-Udp([string]$cmd) {
     } catch {
         return $false
     }
+}
+
+# ---------------------------------------------------------------------------------------
+# Feeder strokes, run on their own thread so the gantry does not wait for them.
+#
+# The vendor's pneumatic stroke is "01<n>k", wait, "01<n>q", wait, "01<n>k"
+# (docs/udp-protocol.md 10.21). Those waits are the HOST's: the gantry board is UDP and
+# acknowledges nothing, so nothing about the link requires the host to stand still across
+# them. Until now this server did stand still - two Start-Sleep calls inside the request
+# handler, on the one thread that also owns $listener.GetContext(). That cost twice over:
+#   1. the gantry could not be travelling while a feeder advanced, which is the largest
+#      piece of avoidable host-side time in a run of several hundred placements; and
+#   2. WARNING: /api/stop could not be SERVED while a stroke was sleeping. A stop request
+#      arriving mid-stroke waited out the sleeps before a single stop frame went out.
+#
+# So the three frames are timestamped and handed to a worker runspace, and the handler
+# returns at once. smt_planner::overlap is the scheduling model this mirrors: it decides
+# when a stroke must START so it has FINISHED as the nozzle arrives.
+#
+# WARNING A stop must cancel what is queued. Separating the frames in time means a stop
+# issued between them would otherwise leave an "01<n>q" pending - a solenoid energised
+# AFTER the machine was told to stop. Clear-FeederQueue is called from Enter-SafeState,
+# and it sends the "off" frame for every feeder it cancels rather than only dropping the
+# queue. That is the one rule this split owes and the code must keep.
+#
+# WARNING The boards never acknowledge, so nobody can know a stroke completed. Serial
+# execution hid that behind a wait that happened to be long enough; this does not. The
+# tape's settle time after the last datagram is NOT measured on this machine.
+$feederSync = [hashtable]::Synchronized(@{})
+$feederSync.queue = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+$feederSync.gantryIp = $GantryIp
+$feederSync.run = $true
+
+$feederWorker = {
+    param($sync)
+    while ($sync.run) {
+        $now = [datetime]::UtcNow
+        $due = @()
+        [System.Threading.Monitor]::Enter($sync.queue.SyncRoot)
+        try {
+            for ($i = $sync.queue.Count - 1; $i -ge 0; $i--) {
+                if ($sync.queue[$i].due -le $now) {
+                    $due += ,$sync.queue[$i]
+                    $sync.queue.RemoveAt($i)
+                }
+            }
+        } finally { [System.Threading.Monitor]::Exit($sync.queue.SyncRoot) }
+        foreach ($f in ($due | Sort-Object due)) {
+            try {
+                $udp = New-Object System.Net.Sockets.UdpClient
+                $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($sync.gantryIp), 1000)
+                $bytes = [System.Text.Encoding]::ASCII.GetBytes($f.cmd)
+                $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
+                $udp.Close()
+            } catch { }
+        }
+        Start-Sleep -Milliseconds 4
+    }
+}
+
+$feederRunspace = [runspacefactory]::CreateRunspace()
+$feederRunspace.Open()
+$feederShell = [powershell]::Create()
+$feederShell.Runspace = $feederRunspace
+[void]$feederShell.AddScript($feederWorker).AddArgument($feederSync)
+[void]$feederShell.BeginInvoke()
+
+# Queue one pneumatic stroke. The first frame goes out on this thread so the response the
+# operator gets is not ahead of the machine; the other two are timestamped and left to the
+# worker. Returns immediately - the caller is free to command a move in the same breath.
+function Add-FeederStroke([int]$fd, [int]$intervalMs) {
+    $off = "01" + $fd + "k"
+    $on  = "01" + $fd + "q"
+    Send-Gantry-Udp $off | Out-Null
+    $t0 = [datetime]::UtcNow
+    [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
+    try {
+        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd })
+        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd })
+    } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+}
+
+# Drop every queued frame and de-energise each feeder that had one. Returns the feeder
+# numbers affected. WARNING Dropping the queue alone is not enough: a cancelled stroke may
+# already have had its "01<n>q" sent, so the "off" frame goes out unconditionally for every
+# feeder that appears in the queue.
+function Clear-FeederQueue {
+    $feeders = @()
+    [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
+    try {
+        foreach ($e in $feederSync.queue) { if ($feeders -notcontains $e.feeder) { $feeders += $e.feeder } }
+        $feederSync.queue.Clear()
+    } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+    foreach ($fd in $feeders) { Send-Gantry-Udp ("01" + $fd + "k") | Out-Null }
+    return $feeders
 }
 
 # ⚠⚠ SAFETY RESIDUALS (CLAUDE.md "Non-negotiable", docs/SAFETY-RESIDUALS.md):
@@ -685,6 +780,13 @@ function Test-EncoderLimits {
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
 function Enter-SafeState([string]$reason) {
+    # WARNING First, before the drives: a queued feeder frame is a solenoid that would
+    # energise AFTER the stop. Clear-FeederQueue drops the queue and sends the off frame
+    # for every feeder in it.
+    $cancelled = Clear-FeederQueue
+    if ($cancelled.Count -gt 0) {
+        Write-Output ("Stop cancelled queued feeder strokes: " + ($cancelled -join ", "))
+    }
     Disable-Drives
     $machineState.armed = $false
     $machineState.armed_by = ""
@@ -1461,15 +1563,13 @@ while ($listener.IsListening) {
             $fd = [int]($request.QueryString["id"])
             $interval = if ($request.QueryString["interval"]) { [int]$request.QueryString["interval"] } else { 80 }
             if ($fd -ge 1 -and $fd -le 80) {
-                # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k
-                $cmd1 = "01" + $fd + "k"
-                $cmd2 = "01" + $fd + "q"
-                Send-Gantry-Udp $cmd1
-                Start-Sleep -Milliseconds $interval
-                Send-Gantry-Udp $cmd2
-                Start-Sleep -Milliseconds $interval
-                Send-Gantry-Udp $cmd1
-                $machineState.last = "Feeder $fd advanced (interval $interval ms)"
+                # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k. The first frame
+                # goes out now; the other two are queued for the worker thread, so this
+                # handler returns at once and the gantry can travel across the stroke.
+                # It also means /api/stop stays answerable while a feeder is advancing,
+                # which it was not while this slept.
+                Add-FeederStroke $fd $interval
+                $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
             }
             Send-Json $machineState
             continue
@@ -1879,6 +1979,10 @@ while ($listener.IsListening) {
         } catch {}
     }
 }
+
+$feederSync.run = $false
+try { $feederShell.Dispose() } catch {}
+try { $feederRunspace.Close() } catch {}
 
 if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
     [ZmcHardware]::ZMC_Close($zmcHandle) | Out-Null

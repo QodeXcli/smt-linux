@@ -1319,3 +1319,63 @@ beginning and now does not" are the same fact seen twice.
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+---
+
+## 2026-10-17 (second entry) — the feeder stroke stops blocking the server, and a stop now cancels it
+
+**Not a hardware change.** A change to a safety-relevant code path, logged here first per the
+standing rule in `CLAUDE.md`, because it alters *when a stop is served* and introduces a
+command that can be in flight while the machine is being stopped.
+
+### What was wrong
+
+`webui-server.ps1` served `/api/feeder/advance` by sending `01<n>k`, sleeping the feeder
+row's `间隔时间`, sending `01<n>q`, sleeping again, and sending `01<n>k`. Those two
+`Start-Sleep` calls ran on the **one thread that also owns `$listener.GetContext()`**.
+
+⚠⚠ So **`/api/stop` could not be served while a feeder was advancing.** A stop pressed
+mid-stroke waited out both sleeps before a single stop frame left the host. With the
+default 80 ms interval that is 160 ms of a dead stop button; with a feeder row's own
+interval it is whatever that row holds. Nobody had noticed because nothing in this
+software runs a placement cycle yet — but the manual feeder buttons are live today.
+
+### What changed
+
+The three frames are timestamped and handed to a worker runspace; the handler returns at
+once. The practical gain the owner asked for is that the gantry may travel across the
+stroke instead of waiting for it — the boards are `UDP` and **acknowledge nothing**, so
+nothing about the link ever required the host to stand still. The safety gain is that the
+stop button is answerable at every instant.
+
+`smt_planner::overlap` is the scheduling model behind it: it decides when a stroke must
+*start* so that it has *finished* as the nozzle arrives, under one rule — **a feeder is
+never stroked while a nozzle is inside it**. `OverlapPlan::violations` re-checks the
+finished schedule against that rule rather than trusting how it was built.
+
+### The residual this change creates, and how it is answered
+
+⚠⚠ **Separating the frames in time means a stop can land between them.** A dropped queue
+alone is not enough: the `01<n>q` may already have gone out, leaving a solenoid energised
+*after* the machine was told to stop. `Enter-SafeState` therefore calls `Clear-FeederQueue`
+**before** it disables the drives, and that function sends the off frame for every feeder
+that appears in the queue, whether or not its on frame was sent. This is the one rule the
+split owes; it is stated in the code at both ends.
+
+### Residuals this does not retire
+
+- ⚠ **The boards never acknowledge, so nobody can know a stroke completed.** Serial
+  execution hid that behind a wait that happened to be long enough. Overlapping removes the
+  accidental margin: the nozzle now arrives at the instant the last datagram goes out. The
+  tape's settle time after that datagram is **not measured on this machine**;
+  `FeederAdvance::settle_s` carries it and defaults to zero, which reproduces the vendor's
+  own assumption and is an assumption, not a measurement.
+- ⚠ A solenoid now fires while the gantry is moving. No new motion — the moves are the ones
+  the program already held — but an operator can no longer tell "advancing a feeder" from
+  "travelling" by watching.
+- ⚠ The off frame sent on cancellation goes out over the same unacknowledged link as
+  everything else. It is the best this software can do and it is not a guarantee.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external
+device monitoring, no guard interlock, and an E-stop that needs a person — which remains
+the only stop that reaches all three controllers.

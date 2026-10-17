@@ -3157,6 +3157,22 @@ not nothing.
 now uses `500`. The **millimetre** figure is what is being compared, so the scale does not enter
 the comparison — but it does mean a match here says nothing about which pulse scale is right.
 
+⚠⚠ **And `x_at_home_mm` is a machine coordinate, not a distance from the end stop.** If the X
+sensor fires `113.33` mm in from the right and the corner reference calls the rear-right corner
+`X = 680`, the value to write is `680 − 113.33 = 566.67` — so **the unmeasured stroke enters the
+arithmetic**. Even a perfectly correct `113.33` yields an unverified coordinate until the stroke
+is confirmed. The same applies to Y, where the corner reference calls that end `Y = 0` and the
+value is the offset itself.
+
+⚠ The owner's position, 2026-10-17: *"if these numbers were in the factory file then it is
+certain."* ⚖ What is certain is that the **vendor's software sent** them as the initial stop
+position. What is not is that this is the point where the **sensor fires** — the vendor board
+may have homed on the switch and then moved to this coordinate, and the file cannot distinguish
+the two. `as_read()`'s own comment is the rule this project set itself: *"Read, not measured,
+like everything else from that file."* The measurement is being taken anyway, so the file is
+used as the **prediction** and the ruler as the **confirmation**; nothing is written into
+`machine-state.json` before that.
+
 ⚠ Owner's chosen inputs, 2026-10-17: **`IN10`** and **`IN16`**. ✓ Clear of `IN0`/`IN1` (§18.2's
 position latch). ⚠ They sit on **two different 10-pin blocks** (`IN8`–`IN15` and `IN16`–`IN23`),
 each with its own pair of `EGND` pins. ⚠⚠ Which input is X and which is Y is **not written into

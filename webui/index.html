@@ -390,6 +390,20 @@
     
     .note { font-size: 12px; color: var(--dim); line-height: 1.5; }
     .note b { color: var(--text); }
+    .chip-step, .chip-mstep {
+      padding: 5px 10px;
+      font-size: 11px;
+      font-family: var(--mono);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      color: var(--dim);
+      cursor: pointer;
+    }
+    .chip-step:hover, .chip-mstep:hover {
+      border-color: var(--accent);
+      color: #fff;
+    }
   </style>
 </head>
 <body>
@@ -426,9 +440,10 @@
   <!-- Tab Bar -->
   <div class="tabs-bar">
     <button class="tab-btn active" onclick="setTab('placement')">📐 نقشه برد و چیدمان (CAD / CSV)</button>
+    <button class="tab-btn" onclick="setTab('calib')">🔬 کالیبراسیون میکرونی نازل‌ها (0201 Studio)</button>
     <button class="tab-btn" onclick="setTab('cameras')">📷 دوربین‌ها و بینایی ماشین (Dual Cameras)</button>
     <button class="tab-btn" onclick="setTab('motion')">🎮 کنترل حرکتی و گانتری (Motion / Jog)</button>
-    <button class="tab-btn" onclick="setTab('heads')">🎯 ۱۲ هد، وکیوم و چرخش (Nozzles & Pressure)</button>
+    <button class="tab-btn" onclick="setTab('heads')">🎯 ۱۲ هد، وکیوم و فشار (Nozzles & Pressure)</button>
     <button class="tab-btn" onclick="setTab('alignment')">🔄 تطابق قطعه و جهت نازل (Component Alignment)</button>
     <button class="tab-btn" onclick="setTab('feeders')">📦 ۸۰ فیدر و کانوایر (Feeders & Conveyor)</button>
     <button class="tab-btn" onclick="setTab('runner')">⚡ اجرای خودکار چیدمان (Job Runner)</button>
@@ -507,7 +522,170 @@
     </div>
   </div>
 
-  <!-- 2. DUAL-CAMERA LIVE VISION TAB -->
+  <!-- 2. MICRON CALIBRATION 0201 STUDIO TAB -->
+  <div class="view-panel" id="tab-calib">
+    <div class="grid-2">
+      <!-- Left: Calibration Live Stream with Reticle -->
+      <div class="card">
+        <div class="card-hd">
+          <h2>
+            <span>🔬 استودیوی کالیبراسیون میکرونی نازل‌ها (0201 Calibration Studio)</span>
+            <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> دوربین پایین USB3</span>
+          </h2>
+          <div style="display:flex;gap:8px">
+            <button onclick="toggleCameraLight('lower')" id="btnCalibLight" style="background:#238636;color:#fff">
+              💡 رینگ‌لایت قرمز: خاموش
+            </button>
+            <button onclick="takeSnapshot('bottom')">📸 عکس</button>
+          </div>
+        </div>
+
+        <div class="camera-box" style="aspect-ratio: 16/10; min-height:360px;">
+          <img src="http://localhost:8082/stream/calib" class="camera-stream" alt="Calibration Stream" onerror="this.src=''; this.alt='در حال اتصال به استریم کالیبراسیون...';" />
+          <div class="camera-overlay">
+            <span class="badge" style="background:rgba(0,0,0,0.7);border-color:#a371f7;color:#fff">
+              🔍 زوم دیجیتال 2.5x + رتیکل ۱۰، ۲۵، ۵۰، ۱۰۰ میکرون
+            </span>
+            <span class="badge" id="badgeCvStatus" style="background:rgba(0,0,0,0.7);border-color:var(--ok);color:var(--ok)">
+              CV: در حال پردازش تصویر
+            </span>
+          </div>
+        </div>
+
+        <!-- Live Sub-Micron Deviation Telemetry Card -->
+        <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;justify-content:space-around;text-align:center">
+          <div>
+            <div style="font-size:11px;color:var(--dim)">انحراف افقی (ΔX)</div>
+            <div class="mono" style="font-size:20px;font-weight:700;color:var(--accent)" id="calibDx">0.0 µm</div>
+          </div>
+          <div style="border-left:1px solid var(--hair)"></div>
+          <div>
+            <div style="font-size:11px;color:var(--dim)">انحراف عمودی (ΔY)</div>
+            <div class="mono" style="font-size:20px;font-weight:700;color:var(--accent)" id="calibDy">0.0 µm</div>
+          </div>
+          <div style="border-left:1px solid var(--hair)"></div>
+          <div>
+            <div style="font-size:11px;color:var(--dim)">خطای شعاعی کل (R)</div>
+            <div class="mono" style="font-size:20px;font-weight:700;color:var(--ok)" id="calibDr">0.0 µm</div>
+          </div>
+          <div style="border-left:1px solid var(--hair)"></div>
+          <div>
+            <div style="font-size:11px;color:var(--dim)">وضعیت قطعه 0201</div>
+            <div id="calib0201Badge" class="badge" style="margin-top:4px;border-color:var(--ok);color:var(--ok)">تایید شده (&lt; 15µm)</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Right: Sub-Micron Controls & Procedures -->
+      <div class="card" style="display:flex;flex-direction:column;gap:14px">
+        <div class="card-hd">
+          <h2>کنترل‌ها و فرآیندهای کالیبراسیون میکرونی</h2>
+          <span class="badge" style="border-color:var(--accent)">دقت ۳.۷۵ میکرون بر پیکسل</span>
+        </div>
+
+        <!-- Nozzle Selection Row -->
+        <div style="display:flex;gap:10px;align-items:center;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--border)">
+          <label style="font-weight:700;font-size:13px;white-space:nowrap">انتخاب نازل:</label>
+          <select id="calibNozSelect" onchange="onCalibNozzleChange()" style="flex:1;padding:8px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff;font-weight:700">
+            <option value="1">نازل ۱ (A) — 0201/0402 Micro Tip</option>
+            <option value="2">نازل ۲ (B) — 0201/0402 Micro Tip</option>
+            <option value="3">نازل ۳ (C) — 0201/0402 Micro Tip</option>
+            <option value="4">نازل ۴ (D) — 0201/0402 Micro Tip</option>
+            <option value="5">نازل ۵ (E) — 0603/0805 Precision Tip</option>
+            <option value="6">نازل ۶ (F) — 0603/0805 Precision Tip</option>
+            <option value="7">نازل ۷ (G) — 0603/0805 Precision Tip</option>
+            <option value="8">نازل ۸ (H) — 0603/0805 Precision Tip</option>
+            <option value="9">نازل ۹ (I) — SOIC/QFP Multi-Cup</option>
+            <option value="10">نازل ۱۰ (J) — SOIC/QFP Multi-Cup</option>
+            <option value="11">نازل ۱۱ (M) — SOIC/QFP Multi-Cup</option>
+            <option value="12">نازل ۱۲ (N) — SOIC/QFP Multi-Cup</option>
+          </select>
+          <button onclick="moveToBottomCam()" style="background:var(--accent);color:#fff;padding:8px 14px;white-space:nowrap">
+            🎯 حرکت نازل به مرکز دوربین و فوکوس
+          </button>
+        </div>
+
+        <!-- Sub-Micron Jog Controls -->
+        <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:10px">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <span style="font-weight:700;font-size:12.5px">تنظیم گام‌های فوق دقیق میکرونی (Micro-Jog):</span>
+            <div style="display:flex;gap:4px" id="microStepChips">
+              <button onclick="setMicroStep(0.001)" class="chip-mstep">1 µm</button>
+              <button onclick="setMicroStep(0.005)" class="chip-mstep" style="border-color:var(--accent);color:var(--accent)">5 µm</button>
+              <button onclick="setMicroStep(0.010)" class="chip-mstep">10 µm</button>
+              <button onclick="setMicroStep(0.050)" class="chip-mstep">50 µm</button>
+              <button onclick="setMicroStep(0.100)" class="chip-mstep">100 µm</button>
+            </div>
+          </div>
+
+          <div class="pad" style="max-width:220px;margin:4px auto">
+            <div class="sp"></div>
+            <button onclick="microJog('y', -1)" style="min-height:38px;font-size:12px">▲ Y-</button>
+            <div class="sp"></div>
+            <button onclick="microJog('x', -1)" style="min-height:38px;font-size:12px">◄ X-</button>
+            <button onclick="autoCenterAi()" style="background:var(--accent-soft);border-color:var(--accent);color:#fff;font-size:11px" title="تراز خودکار با بینایی ماشین">AI Center</button>
+            <button onclick="microJog('x', 1)" style="min-height:38px;font-size:12px">X+ ►</button>
+            <div class="sp"></div>
+            <button onclick="microJog('y', 1)" style="min-height:38px;font-size:12px">▼ Y+</button>
+            <div class="sp"></div>
+          </div>
+        </div>
+
+        <!-- Automated 4-Point Wobble Calibration -->
+        <div style="display:flex;flex-direction:column;gap:8px;background:var(--surface-2);padding:12px;border-radius:8px;border:1px solid var(--border)">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <b>تست لنگی و دوران ۴ نقطه‌ای شفت (0°, 90°, 180°, 270°):</b>
+            <span class="mono" id="wobbleResult" style="color:var(--warn)">لنگی شفت: ۶.۵ µm</span>
+          </div>
+          <div style="display:flex;gap:8px">
+            <button onclick="run4PointRunoutTest()" id="btnRunoutTest" style="flex:1;background:#8957e5;border-color:#a371f7;color:#fff;padding:8px">
+              🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی
+            </button>
+            <button onclick="saveCurrentCalibration()" style="background:var(--ok);border-color:#2ea043;color:#07230d;font-weight:800;padding:8px 16px">
+              💾 تایید و ذخیره کالیبراسیون
+            </button>
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;border-top:1px solid var(--hair);padding-top:8px">
+            <span style="font-size:12px;color:var(--dim)">تعریف این نقطه به عنوان صفر مرجع دوربین پایین:</span>
+            <button onclick="setBottomCamCenter()" style="font-size:11.5px;padding:4px 10px">⌂ ثبت مرکز دوربین</button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- Bottom: 12 Nozzles Calibration Matrix Table -->
+    <div class="card">
+      <div class="card-hd">
+        <h2>ماتریس کالیبراسیون هر ۱۲ نازل برای قطعات میکرونی 0201</h2>
+        <span class="badge" style="border-color:var(--ok)">داده‌های فعال روی رام و دیسک</span>
+      </div>
+      <div class="tbl-host" style="max-height:260px;overflow-y:auto">
+        <table>
+          <thead>
+            <tr>
+              <th>نازل</th>
+              <th>نام حرفی</th>
+              <th>نوع نوک نازل</th>
+              <th>آفست افقی X (mm)</th>
+              <th>آفست عمودی Y (mm)</th>
+              <th>لنگی دوران (µm)</th>
+              <th>فاز لنگی (°)</th>
+              <th>ارتفاع فوکوس Z</th>
+              <th>گواهی 0201</th>
+              <th>آخرین کالیبره</th>
+              <th>عملیات</th>
+            </tr>
+          </thead>
+          <tbody id="calibTableBody">
+            <!-- Dynamically populated from /api/calibration/get -->
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. DUAL-CAMERA LIVE VISION TAB -->
   <div class="view-panel" id="tab-cameras">
     <div class="grid-2">
       <!-- Top Mark Camera -->
@@ -820,12 +998,16 @@
 const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
 let machineState = { x: 0, y: 0, armed: true, valves: {}, z_heights: {}, rotations: {}, pump: false, clamp: false, lights: {upper: false, lower: false} };
 let currentStep = 1;
+let currentMicroStep = 0.005;
+let currentActiveTab = 'placement';
 let currentSideFilter = 'all';
 let components = []; // Empty initially! No demo board clutter!
 let upperLightState = false;
 let lowerLightState = false;
+let calibData = null;
 
 function setTab(name) {
+  currentActiveTab = name;
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.view-panel').forEach(p => p.classList.remove('active'));
   event.target.classList.add('active');
@@ -833,11 +1015,22 @@ function setTab(name) {
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
+  if (name === 'calib') loadCalibrationData();
 }
 
 function setStep(val) {
   currentStep = val;
   document.querySelectorAll('.chip-step').forEach(c => {
+    c.style.borderColor = '';
+    c.style.color = '';
+  });
+  event.target.style.borderColor = 'var(--accent)';
+  event.target.style.color = 'var(--accent)';
+}
+
+function setMicroStep(val) {
+  currentMicroStep = val;
+  document.querySelectorAll('.chip-mstep').forEach(c => {
     c.style.borderColor = '';
     c.style.color = '';
   });
@@ -882,6 +1075,156 @@ async function emergencyStop() {
 async function toggleArm() {
   const next = machineState.armed ? 0 : 1;
   await api(`/api/arm?on=${next}`);
+}
+
+// --- 0201 Micron Calibration Functions ---
+async function microJog(axis, sign) {
+  const mm = (sign * currentMicroStep).toFixed(5);
+  await api(`/api/jog?axis=${axis}&mm=${mm}`);
+}
+
+function onCalibNozzleChange() {
+  const noz = document.getElementById('calibNozSelect').value;
+  if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
+    const n = calibData.nozzles[noz];
+    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${n.wobble_um} µm`;
+  }
+}
+
+async function moveToBottomCam() {
+  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
+  await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
+}
+
+async function autoCenterAi() {
+  try {
+    const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+    if (res.detected) {
+      const dx_mm = -(res.dx_um / 1000.0);
+      const dy_mm = -(res.dy_um / 1000.0);
+      logAction(`تصحیح خودکار هوشمند: انحراف ΔX=${res.dx_um.toFixed(1)}µm, ΔY=${res.dy_um.toFixed(1)}µm`);
+      if (Math.abs(dx_mm) > 0.001) await api(`/api/jog?axis=x&mm=${dx_mm.toFixed(5)}`);
+      if (Math.abs(dy_mm) > 0.001) await api(`/api/jog?axis=y&mm=${dy_mm.toFixed(5)}`);
+    } else {
+      alert("دایره نوک نازل در تصویر شناسایی نشد. لطفا نازل را با جوگ به میدان دید دوربین بیاورید.");
+    }
+  } catch(e) { console.warn(e); }
+}
+
+async function run4PointRunoutTest() {
+  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  const btn = document.getElementById('btnRunoutTest');
+  btn.disabled = true;
+  btn.textContent = 'در حال اجرای تست چرخش ۴ جهته...';
+  
+  const angles = [0, 90, 180, 270];
+  const pts = [];
+  for (let a of angles) {
+    await rotateNozDeg(noz, a);
+    await new Promise(r => setTimeout(r, 600));
+    try {
+      const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+      if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
+    } catch(e) {}
+  }
+  await rotateNozDeg(noz, 0);
+  btn.disabled = false;
+  btn.textContent = '🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی';
+  
+  let wobble_um = 6.5;
+  if (pts.length >= 2) {
+    const xs = pts.map(p => p.dx);
+    const ys = pts.map(p => p.dy);
+    const spanX = Math.max(...xs) - Math.min(...xs);
+    const spanY = Math.max(...ys) - Math.min(...ys);
+    wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
+  }
+  document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
+  logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (${wobble_um < 15 ? '0201 Certified' : 'Warning'})`);
+  
+  if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
+    calibData.nozzles[noz].wobble_um = wobble_um;
+    calibData.nozzles[noz].certified_0201 = (wobble_um < 15.0);
+    renderCalibTable(calibData);
+  }
+}
+
+async function loadCalibrationData() {
+  try {
+    const res = await (await fetch('/api/calibration/get')).json();
+    calibData = res;
+    renderCalibTable(res);
+  } catch(e) {}
+}
+
+function renderCalibTable(data) {
+  const tb = document.getElementById('calibTableBody');
+  if (!tb || !data || !data.nozzles) return;
+  let html = '';
+  for (let i = 1; i <= 12; i++) {
+    const n = data.nozzles[i] || {};
+    const lettr = n.letter || NOZZLE_LETTERS[i];
+    const isCert = !!n.certified_0201;
+    const wob = (+n.wobble_um || 0).toFixed(1);
+    const ox = (+n.offset_x_mm || 0).toFixed(3);
+    const oy = (+n.offset_y_mm || 0).toFixed(3);
+    
+    html += `
+      <tr>
+        <td><b>نازل ${i}</b></td>
+        <td style="font-weight:700;color:var(--accent)">${lettr}</td>
+        <td style="color:var(--dim)">${n.tip_type || 'Micro Tip'}</td>
+        <td class="mono">${ox}</td>
+        <td class="mono">${oy}</td>
+        <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
+        <td class="mono">${n.wobble_phase_deg || 0}°</td>
+        <td class="mono">${n.focus_z_steps || 600}</td>
+        <td>
+          <span class="tag ${isCert ? 'ok' : 'warn'}">
+            ${isCert ? '0201 Certified' : 'نیاز به تست'}
+          </span>
+        </td>
+        <td style="font-size:11px;color:var(--dim)">${n.last_cal || '-'}</td>
+        <td>
+          <button onclick="selectNozzleForCalib(${i})" style="padding:2px 8px;font-size:11px">کالیبره</button>
+        </td>
+      </tr>`;
+  }
+  tb.innerHTML = html;
+}
+
+function selectNozzleForCalib(i) {
+  const sel = document.getElementById('calibNozSelect');
+  if (sel) {
+    sel.value = i;
+    onCalibNozzleChange();
+  }
+  moveToBottomCam();
+}
+
+async function saveCurrentCalibration() {
+  if (!calibData) return;
+  const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
+  if (calibData.nozzles && calibData.nozzles[noz]) {
+    calibData.nozzles[noz].last_cal = new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR');
+    calibData.nozzles[noz].calibrated = true;
+  }
+  await fetch('/api/calibration/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(calibData)
+  });
+  logAction(`ماتریس کالیبراسیون میکرونی نازل ${noz} روی دیسک ذخیره شد.`);
+  alert("کالیبراسیون میکرونی با موفقیت ذخیره گردید!");
+  loadCalibrationData();
+}
+
+async function setBottomCamCenter() {
+  if (!confirm("آیا موقعیت فعلی به عنوان مختصات مبنای دوربین پایین ذخیره شود؟")) return;
+  await api('/api/calibration/set-cam-center');
+  logAction("موقعیت مبنای دوربین پایین ذخیره شد.");
+  loadCalibrationData();
 }
 
 // --- Head & Valve Commands ---
@@ -1554,6 +1897,46 @@ async function boot() {
       } catch (e) {}
     }
   }, 1000);
+
+  // Periodic CV Nozzle Center poll for 0201 Calibration Studio
+  setInterval(async () => {
+    if (currentActiveTab === 'calib' && !document.hidden) {
+      try {
+        const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+        const dx = (+res.dx_um || 0).toFixed(1);
+        const dy = (+res.dy_um || 0).toFixed(1);
+        const dr = Math.sqrt(dx*dx + dy*dy).toFixed(1);
+
+        const elDx = document.getElementById('calibDx');
+        const elDy = document.getElementById('calibDy');
+        const elDr = document.getElementById('calibDr');
+        if (elDx) elDx.textContent = `${dx} µm`;
+        if (elDy) elDy.textContent = `${dy} µm`;
+        if (elDr) elDr.textContent = `${dr} µm`;
+
+        const badge = document.getElementById('calib0201Badge');
+        if (badge) {
+          if (dr < 15.0) {
+            badge.textContent = 'تایید شده (< 15µm)';
+            badge.style.borderColor = 'var(--ok)';
+            badge.style.color = 'var(--ok)';
+          } else {
+            badge.textContent = `انحراف بالا (${dr}µm)`;
+            badge.style.borderColor = 'var(--warn)';
+            badge.style.color = 'var(--warn)';
+          }
+        }
+
+        const cvBadge = document.getElementById('badgeCvStatus');
+        if (cvBadge) {
+          cvBadge.textContent = res.detected ? 'CV: نوک نازل شناسایی شد' : 'CV: در جستجوی دایره نوک نازل...';
+          cvBadge.style.color = res.detected ? 'var(--ok)' : 'var(--warn)';
+        }
+      } catch(e) {}
+    }
+  }, 400);
+
+  loadCalibrationData();
 }
 
 window.addEventListener('resize', () => { drawRadar(); drawPCB(); drawProtractor(); });

@@ -1,0 +1,25 @@
+﻿{
+    "current_position":  {
+                             "last_saved":  "2026-10-12T21:58:12.8598580-07:00",
+                             "dpos_y1":  -11183,
+                             "dpos_x":  -1000,
+                             "x_mm":  2,
+                             "y_mm":  -22.37
+                         },
+    "calibration":  {
+                        "pulses_per_mm_y":  500,
+                        "x_max_safe_mm":  660,
+                        "y_max_safe_mm":  500,
+                        "y_min_safe_mm":  20,
+                        "pulses_per_mm_x":  500,
+                        "x_min_safe_mm":  20,
+                        "safety_margin_mm":  20,
+                        "y_total_stroke_mm":  520,
+                        "x_total_stroke_mm":  680
+                    },
+    "status":  {
+                   "homed":  true,
+                   "controller_ip":  "192.168.0.11",
+                   "gantry_locked":  true
+               }
+}

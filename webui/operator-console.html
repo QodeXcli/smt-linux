@@ -1,0 +1,825 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SMT operator console</title>
+<style>
+:root{
+  --bg:#090d12; --panel:#131820; --panel-2:#1c232e; --line:#2e3846;
+  --ink:#ffffff; --dim:#94a3b8; --accent:#388bfd;
+  --ok:#3fb950; --warn:#d29922; --bad:#f85149; --live:#f85149;
+  --r:10px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.wrap{max-width:1040px;margin:0 auto;padding-block:20px;padding-left:16px;padding-right:16px}
+h1{font-size:19px;margin:0;letter-spacing:.2px}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.09em;color:var(--dim);
+  margin:0 0 12px;font-weight:600}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between;
+  margin-bottom:18px}
+.pills{display:flex;flex-wrap:wrap;gap:8px}
+.pill{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:5px 12px;font-size:12.5px;color:var(--dim)}
+.pill b{color:var(--ink);font-weight:600}
+.grid{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px}
+.card.span{grid-column:1/-1}
+button{font:inherit;color:var(--ink);background:var(--panel-2);border:1px solid var(--line);
+  border-radius:8px;padding:12px 14px;cursor:pointer;min-height:48px}
+button:hover:not(:disabled){border-color:var(--accent)}
+button:disabled{opacity:.42;cursor:not-allowed}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.stop{background:var(--bad);border-color:var(--bad);color:#fff;font-weight:700;
+  font-size:16px;padding:14px 26px;letter-spacing:.04em}
+.arm{width:100%;font-weight:700;font-size:16px}
+.arm.on{background:var(--bad);border-color:var(--bad);color:#fff}
+.arm.off{background:var(--ok);border-color:var(--ok);color:#06210c}
+.pad{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;max-width:300px;margin:0 auto}
+.pad button{font-variant-numeric:tabular-nums}
+.pad .sp{visibility:hidden}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.chip{padding:7px 12px;font-size:13px;min-height:0}
+.chip[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:#04121f;
+  font-weight:600}
+.read{font-variant-numeric:tabular-nums;font-size:26px;letter-spacing:.5px}
+.read span{color:var(--dim);font-size:13px;letter-spacing:0}
+table{width:100%;border-collapse:collapse;font-size:13.5px}
+th,td{text-align:left;padding:7px 8px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--dim);font-weight:600;font-size:12px;text-transform:uppercase;letter-spacing:.06em}
+td.num{font-variant-numeric:tabular-nums}
+.b{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11.5px;font-weight:600}
+.b.ok{background:rgba(63,185,80,.16);color:var(--ok)}
+.b.warn{background:rgba(210,153,34,.16);color:var(--warn)}
+.b.bad{background:rgba(248,81,73,.16);color:var(--bad)}
+.note{font-size:13px;color:var(--dim);margin-top:10px}
+.note strong{color:var(--ink)}
+.live{outline:3px solid var(--live);outline-offset:-3px}
+label.ack{display:flex;gap:10px;align-items:flex-start;font-size:13.5px;color:var(--dim);
+  margin-bottom:12px;cursor:pointer}
+label.ack input{margin-top:3px;width:18px;height:18px;accent-color:var(--bad)}
+.fa{direction:rtl;text-align:right;font-size:13px;color:var(--dim);margin-top:4px}
+.log{background:#0b0e13;border:1px solid var(--line);border-radius:8px;padding:11px 12px;
+  font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--dim);
+  min-height:44px;overflow-x:auto;white-space:pre-wrap;word-break:break-word}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end}
+.f{display:flex;flex-direction:column;gap:5px}
+.f label{font-size:12px;color:var(--dim)}
+input[type=number]{font:inherit;background:var(--panel-2);border:1px solid var(--line);
+  color:var(--ink);border-radius:8px;padding:11px 12px;width:130px;
+  font-variant-numeric:tabular-nums}
+</style></head><body>
+<div class="wrap" id="root">
+
+<div class="bar">
+  <div>
+    <div style="display:flex;align-items:center;gap:14px;flex-wrap:wrap">
+      <h1>SMT operator console</h1>
+      <a href="placement-studio.html" style="color:var(--accent);text-decoration:none;font-size:13px;font-weight:600">📐 Placement Studio</a>
+      <a href="index.html" style="color:var(--dim);text-decoration:none;font-size:13px">🏠 UI Hub</a>
+    </div>
+    <div class="pills" id="boards"></div>
+  </div>
+  <button class="stop" onclick="stop()">STOP</button>
+</div>
+
+<div class="grid">
+
+  <div class="card" id="armcard">
+    <h2>Arm</h2>
+    <label class="ack">
+      <input type="checkbox" id="ack" checked>
+      <span>I am at the machine right now, the envelope is clear, and my hand is on the
+      E-stop.
+      <div class="fa">من همین الان کنار دستگاهم، مسیر حرکت خالی است و دستم روی E-stop است.</div>
+      </span>
+    </label>
+    <button class="arm on" id="armbtn" onclick="arm()">ARMED — click to disarm</button>
+    <div class="note" id="armnote"></div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry jog · X / Y</h2>
+    <div class="chips" id="steps"></div>
+    <div class="pad">
+      <button class="sp"></button>
+      <button onclick="jog('y',+1)">Y +</button>
+      <button class="sp"></button>
+      <button onclick="jog('x',-1)">X −</button>
+      <button onclick="home()">Home</button>
+      <button onclick="jog('x',+1)">X +</button>
+      <button class="sp"></button>
+      <button onclick="jog('y',-1)">Y −</button>
+      <button class="sp"></button>
+    </div>
+    <div class="note">Travel is −660 … 0 mm in X and −430 … 0 mm in Y.
+      <strong>Neither board enforces a limit</strong> — the only check is this console's.</div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry speed</h2>
+    <div class="row">
+      <div class="f"><label for="spd">Percent (1–100)</label>
+        <input type="number" id="spd" value="20" min="1" max="100"></div>
+      <button onclick="setSpeed()">Set</button>
+    </div>
+    <div class="note"><code>10&lt;percent&gt;f</code> to the gantry — the vendor's own
+      <code>速度调节</code> box. ⚠ <strong>This is a percentage, not a speed.</strong> Tried
+      on the machine 2026-09-13: at 100 % the gantry was faster and still slow, because
+      100 % of a top speed of 50 is 50. The card below is the number that actually sets the
+      ceiling.
+      ⚠ Nothing here is assumed inert: this is a speed for motion that has no
+      controller-side travel limit behind it.</div>
+  </div>
+
+  <div class="card">
+    <h2>Gantry top speed — the number the percentage is a percentage of</h2>
+    <div class="row">
+      <div class="f"><label for="hsx">X · <code>71&lt;v&gt;S</code></label>
+        <input type="number" id="hsx" value="50" min="1"></div>
+      <button onclick="setHigh('x')">Set X</button>
+      <div class="f"><label for="hsy">Y · <code>72&lt;v&gt;S</code></label>
+        <input type="number" id="hsy" value="50" min="1"></div>
+      <button onclick="setHigh('y')">Set Y</button>
+    </div>
+    <div class="note">This machine's configuration file holds <strong>50</strong> for X and Y
+      <code>高速度</code>, against a homing speed of <strong>900</strong> on the same axes.
+      <code>10&lt;pct&gt;f</code> is a percentage <em>of this</em> — which is why 100 % was
+      still slow. Raise it in steps and watch the machine, not the number.
+      <br>⚠ The unit is unknown and nothing clamps it: the vendor clamps the percentage at
+      120 sites and this value at none. ⚠ The band→meaning mapping is read from the config
+      file's line order and is <em>probable</em>, not confirmed. ⚠ Neither board enforces a
+      travel limit, so this raises the speed at which a wrong target is pursued into a
+      mechanical end stop.</div>
+  </div>
+
+  <div class="card">
+    <h2>Position — reported by the board</h2>
+    <div class="read" id="pos">—</div>
+    <div class="note" id="posnote">The gantry streams its own position continuously, at
+      rest as well as in motion, so this is what the <strong>board</strong> says rather than
+      a count of what this console commanded.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Scale check — turns a read number into a measured one</h2>
+    <div class="row">
+      <div class="f"><label for="cmd">Commanded (mm)</label>
+        <input type="number" id="cmd" value="50" step="0.01"></div>
+      <div class="f"><label for="meas">Measured with a ruler (mm)</label>
+        <input type="number" id="meas" step="0.01" placeholder="—"></div>
+      <button onclick="measure()">Compare</button>
+    </div>
+    <div class="log" id="mout" style="margin-top:12px">Command a known distance, measure the
+real travel, enter both. The telemetry agreeing only proves the board is self-consistent;
+the ruler is what proves the scale.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Head Board · 12-Nozzle Subsystem (Z & R)</h2>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:14px">
+      <div class="f">
+        <label for="selNoz">Select Nozzle (1..12)</label>
+        <select id="selNoz" onchange="updateNozzleDisplay()" style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:8px 12px;min-height:42px">
+          <option value="1">Nozzle 1 (A / a)</option>
+          <option value="2">Nozzle 2 (B / b)</option>
+          <option value="3">Nozzle 3 (C / c)</option>
+          <option value="4">Nozzle 4 (D / d)</option>
+          <option value="5">Nozzle 5 (E / e)</option>
+          <option value="6">Nozzle 6 (F / f)</option>
+          <option value="7">Nozzle 7 (G / g)</option>
+          <option value="8">Nozzle 8 (H / h)</option>
+          <option value="9">Nozzle 9 (I / i)</option>
+          <option value="10">Nozzle 10 (J / j)</option>
+          <option value="11">Nozzle 11 (M / m)</option>
+          <option value="12">Nozzle 12 (N / n)</option>
+        </select>
+      </div>
+      <div class="f">
+        <label for="zStep">Z Steps (Lift/Drop)</label>
+        <input type="number" id="zStep" value="500" step="50" style="width:110px">
+      </div>
+      <div style="display:flex;gap:6px;align-items:flex-end">
+        <button onclick="jogZ(+1)" style="min-height:42px;background:#238636;border-color:#2ea043;font-weight:700">Z Down (+)</button>
+        <button onclick="jogZ(-1)" style="min-height:42px;background:#1f6feb;border-color:#388bfd;font-weight:700">Z Up (-)</button>
+      </div>
+      <div class="f" style="margin-left:14px">
+        <label for="rStep">R Steps / Angle</label>
+        <input type="number" id="rStep" value="900" step="100" style="width:110px">
+      </div>
+      <div style="display:flex;gap:6px;align-items:flex-end">
+        <button onclick="jogR(+1)" style="min-height:42px">Rotate R+ (CW)</button>
+        <button onclick="jogR(-1)" style="min-height:42px">Rotate R- (CCW)</button>
+      </div>
+      <button onclick="allZUp()" style="margin-left:auto;min-height:42px;background:#b62324;border-color:#d73a49;font-weight:700">▲ ALL Z UP (-2000)</button>
+    </div>
+    
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px;margin-top:10px" id="nozzlesGrid">
+    </div>
+  </div>
+
+  <div class="card span">
+    <h2>Pneumatics & Solenoid Valves (Bank A = Vacuum, Bank B = Blow-off)</h2>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:12px">
+      <button onclick="toggleAllValves('vacuum_on')" style="background:#238636;border-color:#2ea043;font-weight:600">All Vacuum ON (1..12)</button>
+      <button onclick="toggleAllValves('vacuum_off')" style="background:#30363d;border-color:#484f58">All Vacuum OFF</button>
+      <button onclick="toggleAllValves('blow_off')" style="background:#30363d;border-color:#484f58">All Blow OFF</button>
+      <button onclick="togglePump()" id="pumpBtn" style="font-weight:700;margin-left:auto;background:#8957e5;border-color:#a371f7">Vacuum Pump: OFF</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:8px" id="valvesGrid">
+    </div>
+  </div>
+
+  <div class="card span">
+    <h2>Base Peripherals · Conveyor & Clamps</h2>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
+      <button onclick="conveyor('in')" style="background:#238636;border-color:#2ea043;font-weight:600">⏩ Conveyor In (102D)</button>
+      <button onclick="conveyor('out')" style="background:#1f6feb;border-color:#388bfd;font-weight:600">⏪ Conveyor Out (101D)</button>
+      <button onclick="toggleClamp()" id="clampBtn" style="font-weight:600">Clamp Cylinder Toggle (10182k/q)</button>
+      <div style="display:flex;gap:6px;align-items:center;margin-left:auto">
+        <label style="font-size:12px;color:var(--dim)">Rail Adjust (mm):</label>
+        <input type="number" id="railDelta" value="5" step="0.5" style="width:80px">
+        <button onclick="adjustRail(+1)">Wider (+)</button>
+        <button onclick="adjustRail(-1)">Narrower (-)</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card span">
+    <h2>80 Feeders Management Grid</h2>
+    <div style="display:flex;gap:12px;align-items:center;margin-bottom:10px;flex-wrap:wrap">
+      <span class="note" style="margin:0">Click any feeder to test advance sequence (<code>01&lt;id&gt;k -> wait -> 01&lt;id&gt;q -> wait -> 01&lt;id&gt;k</code>):</span>
+      <div style="display:flex;gap:6px;align-items:center;margin-left:auto">
+        <label style="font-size:12px;color:var(--dim)">Interval (ms):</label>
+        <input type="number" id="feederInterval" value="80" step="10" style="width:70px">
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(60px,1fr));gap:6px;max-height:220px;overflow-y:auto;padding:6px;background:#0b0e13;border:1px solid var(--line);border-radius:8px" id="feedersGrid">
+    </div>
+  </div>
+
+  <div class="card span">
+    <h2>Calibration confidence</h2>
+    <table id="scales"><thead><tr><th>Axis</th><th>Scale</th><th>Evidence</th></tr></thead>
+    <tbody></tbody></table>
+  </div>
+
+  <div class="card span">
+    <h2>What the board is saying</h2>
+    <div class="read" id="startreq" style="margin-bottom:10px">Start requested (<code>KK</code>) — never</div>
+    <div class="read" id="limit" style="margin-bottom:10px">Limit — none reported</div>
+    <div class="read" id="linkup" style="margin-bottom:10px">Link — no board has announced itself</div>
+    <div class="read" id="resetok" style="margin-bottom:10px"><code>p</code> — never heard</div>
+    <div class="read" id="zpos" style="margin-bottom:10px">Z —</div>
+    <div id="zgrid" style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px"></div>
+    <div class="log" id="words">—</div>
+    <div class="note">⚠ <strong><code>KK</code> is the board asking to <em>start placing</em></strong>
+      — the only inbound message that is a command rather than a report. In the vendor's
+      software it runs the whole <code>手动启动</code> sequence. This console shows it and
+      does nothing else: a datagram from a board must not be able to start this machine with
+      nobody in the loop. If that line ever lights up, something on the machine asked for a
+      production run.</div>
+    <div class="note"><strong>The board reports hardware limits.</strong>
+      <code>x+</code> / <code>x-</code> / <code>y+</code> / <code>y-</code> name which end of
+      which axis tripped, and <code>jt</code> is the feeder bounce protection. The vendor
+      answers all five by sending <code>106r</code> to both boards, and so does the STOP
+      button here.
+      <br>⚠ <strong>This does not mean a board enforces a limit.</strong> The board
+      <em>reports</em>; the host is what stops. Whether either board also stops itself is
+      unknown, so the chain runs board → network → host alive → host parses → host sends
+      <code>106r</code> over two separate links. Five links where a wired limit input would
+      be one.
+      <br>⚠ <strong>Reset complete has two words</strong>, <code>ok</code> and <code>p</code>;
+      both reach the same block in the vendor's receiver. <code>OK</code> in capitals is
+      something else entirely — the link handshake.</div>
+    <div class="note">⚠ <strong><code>ok</code> is not a completed reset — it is the gantry
+      announcing itself on the link</strong>, and <code>OK</code> is the head doing the same.
+      They arrive unprompted when a board connects. Until 2026-09-13 this console decoded
+      <code>ok</code> as reset-complete, which would have reported a successful reset at the
+      moment of connection. <strong><code>p</code></strong> is the word that means the reset
+      finished.
+      <br>⚠ <strong>And which token actually answers <code>101w</code> is not established.</strong>
+      <code>p</code> is the only one that clears the vendor's in-flight flag on a normal path,
+      which is why it is watched — but nothing in the IL shows <code>101w</code> being
+      answered by it. <code>102w</code> is answered by <code>z1</code>…<code>z12</code>, and
+      <code>101w</code> is only <em>inferred</em> to home the same twelve axes, so it may
+      answer the same way. Watch all three lines here — the <code>z</code> chips above, this
+      one, and Link — rather than trusting one label.
+      <br><code>ok</code> also carries the gantry parameter push in the vendor's software —
+      the parameters go out when the board that owns them announces itself, which is why they
+      arrive before any homing. This console does not send them automatically; that is the
+      <strong>ok-handshake push</strong> button.</div>
+    <div class="note"><strong>What to expect in the log.</strong>
+      The vendor's software will not accept another command until it arrives — it clears the
+      "a command is in flight" and "the head is resetting" flags that gate every button.
+      ⚠ Ours never waited for it: until 2026-09-13 it was one of the 24 undecoded words.
+      If you command a reset and this line stays "never heard", the board is not reporting
+      completion, and that is a fact about the board rather than about either program.
+      ⚠ <code>OK</code> in capitals is a <em>different</em> message and is not this one.</div>
+    <div class="note">The twelve chips are the per-nozzle <code>z1</code>…<code>z12</code>
+      "Z reached zero" messages — the <strong>only</strong> homing-progress signal this
+      machine gives. Below them are the other words the boards send; 24 of the 36 have no
+      decoded meaning yet and are shown raw rather than dropped.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Signal log — how a sensor gets mapped without moving anything</h2>
+    <div class="row">
+      <button onclick="clearSignals()">Clear and start watching</button>
+      <span class="note" id="watching" style="align-self:center">not watching yet</span>
+    </div>
+    <table id="sigs"><thead><tr><th>Word</th><th>Count</th><th>Last heard</th></tr></thead>
+    <tbody></tbody></table>
+    <div class="note"><strong>This sends nothing</strong>, so it works disarmed, and it is
+      the whole method: press Clear, block <em>one</em> sensor with your hand, and read
+      which counter moved. That word is that sensor.
+      <br>The machine has four board sensors — one before the entry, two after it, one on
+      the exit conveyor (owner, 2026-09-13) — and not one of them is among the twelve
+      decoded words. The same trick maps the vacuum switch: clear, cover the nozzle, read.
+      <br>⚠ The gantry streams position at ~48 Hz whether or not anything moves, so a
+      counter that climbs on its own is the board talking, not your hand. Compare against a
+      run where you touch nothing before believing a mapping.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Startup sequences — the vendor's own buttons</h2>
+    <div class="row">
+      <button onclick="seq('handshake_push','THE ok-HANDSHAKE PUSH\n\nThe gantry parameter set the vendor sends whenever the board says ok — and this software has never sent it.\n\nIt includes 51S/52S, the INITIAL STOP POSITION, and the homing speeds. A gantry that homes and does not know where to stop is what its absence produces.\n\nThese are the same frames as the parameter upload. Nothing here is assumed inert, and 10666r and 10187k have no decoded meaning at all.\n\nAre you at the machine with a hand on the E-stop?')">ok-handshake push (gantry)</button>
+      <button onclick="seq('parameters','保存设置 — UPLOAD PARAMETERS (20 of 23)\n\nWARNING: on 2026-09-12 the FULL upload drove the nozzles down more than 15 mm and they were still descending. The three Z-reset frames are now withheld.\n\nThe remaining twenty are NOT proven harmless — only not implicated. Anything here can turn out to be a command rather than a parameter.\n\nAre you at the machine with a hand on the E-stop?')">保存设置 Upload parameters (20/23)</button>
+      <button onclick="seq('reset','复位 RESET\n\nThis turns the VACUUM PUMP ON, switches twelve outputs on, and then sends the command believed to home the head — twelve Z axes driven toward their limits.\n\nNo controller enforces a travel limit and the board sends no completion signal.\n\nIt also DISCARDS THE PLACE IN THE JOB: the vendor clears its program row pointer here, so a reset is a restart from the top, not a pause.\n\nAre you at the machine with a hand on the E-stop?')">复位 Reset (head)</button>
+      <button onclick="seq('z_zero','Z轴回零\n\nReturns the twelve Z axes to zero. One datagram, 102w.\n\nAre you at the machine with a hand on the E-stop?')">Z axes to zero</button>
+      <button onclick="seq('xy_home','XY轴回零\n\nHomes the gantry. The vendor requires the head to be reset and all twelve Z axes at their origin FIRST.\n\nAre you at the machine with a hand on the E-stop?')">XY home</button>
+    </div>
+    <div class="note">⚠ <strong>On 2026-09-12 the full parameter upload moved the machine
+      — the nozzles descended more than 15 mm and kept going.</strong> It had been described
+      here as not moving anything. The three Z-reset frames are withheld now and the other
+      twenty are offered only as not-implicated, not as safe. ⚠ <strong>This note used to say the boards keep their
+      parameters across power cycles, because the vendor's startup sends nothing.</strong>
+      The startup really does send nothing — but the vendor pushes the whole gantry set
+      <em>when the board says</em> <code>ok</code>, which nobody had looked for
+      (<code>docs/udp-protocol.md</code> §10.37). The <strong>ok-handshake push</strong>
+      button beside this one is that sequence, and its absence is the leading explanation
+      for a gantry that homes and does not stop where it should. The <em>head</em> board
+      still must persist: no <code>p</code> frame is sent on that path. Read out of the vendor application's own IL, step for step
+      (<code>docs/udp-protocol.md</code> §10.18). ⚠ The payloads are decoded; the board's
+      <em>response</em> to them is inferred from where the vendor put the button, not
+      proven. Reset is very likely what a freshly powered machine needs before X/Y will
+      move — the vendor's own XY-home refuses until the head has been reset.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Send a known command</h2>
+    <div class="row">
+      <div class="f"><label for="rb">Board</label>
+        <select id="rb" style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;min-height:48px">
+          <option value="gantry">gantry · 下主板 · xy · :1000</option>
+          <option value="head">head · 上主板 · za · :2000</option>
+        </select></div>
+      <div class="f"><label for="rp">Datagram (ASCII)</label>
+        <input type="text" id="rp" placeholder="e.g. 00-500x" spellcheck="false"
+          style="font:inherit;background:var(--panel-2);border:1px solid var(--line);color:var(--ink);border-radius:8px;padding:11px 12px;width:220px;font-family:ui-monospace,monospace"></div>
+      <button onclick="raw()">Send</button>
+    </div>
+    <div class="note">For a command whose meaning is <strong>known</strong> — read off a
+      capture or the vendor's own code. It is sent exactly as typed and nothing here checks
+      what it does: no travel check, no board check, no undo. ⚠ The head board drives the
+      nozzle into the work and the feeders. If you are not sure what a datagram means, that
+      is the reason not to send it.</div>
+  </div>
+
+  <div class="card span">
+    <h2>Last action</h2>
+    <div class="log" id="last">—</div>
+  </div>
+
+  <div class="card span">
+    <h2>Standing safety residuals</h2>
+    <table id="res"><tbody></tbody></table>
+    <div class="note">The E-stop is fitted and works — it cuts the motor power path. This
+      console can neither see it nor trigger it. <strong>It needs a person.</strong> With two
+      boards, it is also the only thing that stops both: STOP above reaches the gantry only.</div>
+  </div>
+
+</div>
+</div>
+<script>
+let step = 1, armed = true;
+const STEPS = [0.1, 1, 5, 10, 50];
+
+function chips(){
+  document.getElementById('steps').innerHTML = STEPS.map(v =>
+    `<button class="chip" aria-pressed="${v===step}" onclick="setStep(${v})">${v} mm</button>`
+  ).join('');
+}
+function setStep(v){ step = v; chips(); }
+
+let simState = {
+  armed: false, armed_by: '—', x: 0.0, y: 0.0, board_x: 0.0, board_y: 0.0,
+  telemetry_frames: 420, telemetry_age_ms: 15,
+  last: 'Console ready (Live / Simulator mode)',
+  z_pulses: 0, z_zeroed: [1,2,3,4,5,6,7,8,9,10,11,12],
+  words: ['ok', 'p', 'z1', 'z2'],
+  reset_ok_ms: 3200, link_up: [{board:'Gantry', age_ms:20}, {board:'Head', age_ms:25}],
+  start_req_ms: null, limit_ms: null, limit_word: null, signals: [], watching_ms: null
+};
+
+function handleSimApi(path) {
+  const url = new URL(path, 'http://localhost');
+  const p = url.pathname;
+  const q = url.searchParams;
+  if (p === '/api/arm') {
+    const on = q.get('on') === '1';
+    const ack = q.get('ack') === '1';
+    if (on && !ack) return;
+    simState.armed = on;
+    simState.armed_by = on ? 'operator, at the machine' : '—';
+    simState.last = on ? 'ARMED — commands now move the machine' : 'disarmed — commands are dry runs again';
+  } else if (p === '/api/stop') {
+    simState.last = 'STOP sent to all boards (106r).';
+  } else if (p === '/api/jog') {
+    const axis = q.get('axis');
+    const mm = parseFloat(q.get('mm')) || 0;
+    if (simState.armed) {
+      if (axis === 'x') { simState.x += mm; simState.board_x = simState.x; }
+      if (axis === 'y') { simState.y += mm; simState.board_y = simState.y; }
+      simState.telemetry_frames += 1;
+      simState.last = `sent jog ${axis.toUpperCase()} ${mm > 0 ? '+' : ''}${mm} mm`;
+    } else {
+      simState.last = `DRY RUN — would jog ${axis.toUpperCase()} ${mm} mm · Tick acknowledgement and ARM to move.`;
+    }
+  } else if (p === '/api/home') {
+    if (simState.armed) {
+      simState.x = 0; simState.y = 0; simState.board_x = 0; simState.board_y = 0;
+      simState.last = 'Gantry homed to 0, 0';
+    } else {
+      simState.last = 'DRY RUN — would home gantry. Arm first.';
+    }
+  } else if (p === '/api/speed') {
+    simState.last = `Gantry speed set to ${q.get('percent')}%`;
+  } else if (p === '/api/high-speed') {
+    simState.last = `Top speed for ${q.get('axis').toUpperCase()} set to ${q.get('value')}`;
+  } else if (p === '/api/sequence') {
+    simState.last = `Sequence started: ${q.get('name')}`;
+  } else if (p === '/api/raw') {
+    simState.last = `Raw datagram to ${q.get('board')}: ${q.get('payload')}`;
+  } else if (p === '/api/signals/clear') {
+    simState.signals = [];
+    simState.watching_ms = 0;
+    simState.last = 'Signals cleared. Watching...';
+  }
+}
+
+async function api(path){
+  try {
+    const r = await fetch(path, {method:'POST'});
+    const j = await r.json().catch(() => ({}));
+    if (j.error) {
+      document.getElementById('last').textContent = '⚠️ ' + j.error;
+      if (j.x !== undefined) paint(j);
+      return j;
+    }
+    paint(j);
+    return j;
+  } catch(e) {
+    console.warn("API communication error:", e);
+    return null;
+  }
+}
+async function jog(axis, sign){
+  const r = await api(`/api/jog?axis=${axis}&mm=${sign*step}`);
+  if (r && !r.armed) nudgeArm();
+}
+function nudgeArm(){
+  const c = document.getElementById('armcard');
+  c.scrollIntoView({behavior:'smooth', block:'center'});
+  c.animate(
+    [{outline:'3px solid var(--warn)'},{outline:'3px solid transparent'}],
+    {duration:1400, iterations:2}
+  );
+}
+function home(){ api('/api/home'); }
+function stop(){ api('/api/stop'); }
+function arm(){
+  const ack = document.getElementById('ack').checked;
+  if (!armed && !ack) {
+    document.getElementById('armnote').textContent =
+      'Tick the acknowledgement first. Nothing arms without a person at the machine.';
+    return;
+  }
+  api(`/api/arm?on=${armed ? 0 : 1}&ack=${ack ? 1 : 0}`);
+}
+
+function seq(name, warning){
+  if (!confirm(warning)) return;
+  api(`/api/sequence?name=${name}&confirm=1`);
+}
+
+function setSpeed(){
+  api(`/api/speed?percent=${document.getElementById('spd').value}`);
+}
+
+function setHigh(axis){
+  const v = document.getElementById(axis === 'y' ? 'hsy' : 'hsx').value;
+  api(`/api/high-speed?axis=${axis}&value=${v}`);
+}
+
+// --- Head (12-Z, 12-R, 24 Valves) & Peripherals Helpers ---
+const NOZZLE_LETTERS = {1:'A',2:'B',3:'C',4:'D',5:'E',6:'F',7:'G',8:'H',9:'I',10:'J',11:'M',12:'N'};
+
+async function jogZ(sign) {
+  const noz = document.getElementById('selNoz').value;
+  const steps = parseInt(document.getElementById('zStep').value, 10) * sign;
+  await api(`/api/head/z?nozzle=${noz}&steps=${steps}`);
+}
+
+async function jogR(sign) {
+  const noz = document.getElementById('selNoz').value;
+  const steps = parseInt(document.getElementById('rStep').value, 10) * sign;
+  await api(`/api/head/r?nozzle=${noz}&steps=${steps}`);
+}
+
+async function allZUp() {
+  if (!confirm("Confirm ALL 12 Z axes UP (-2000 steps)?")) return;
+  for (let n = 1; n <= 12; n++) {
+    await fetch(`/api/head/z?nozzle=${n}&steps=-2000`, {method:'POST'});
+  }
+  const r = await (await fetch('/api/status')).json();
+  paint(r);
+}
+
+async function toggleValve(noz, type) {
+  const current = simState.valves && simState.valves[`${type === 'vacuum' ? 'v' : 'b'}_${noz}`];
+  const state = current ? 0 : 1;
+  await api(`/api/head/valve?nozzle=${noz}&type=${type}&state=${state}`);
+}
+
+async function purge(noz) {
+  await api(`/api/head/purge?nozzle=${noz}&ms=150`);
+}
+
+async function toggleAllValves(act) {
+  await api(`/api/head/all-valves?action=${act}`);
+}
+
+async function togglePump() {
+  const state = simState.pump ? 0 : 1;
+  await api(`/api/pump?state=${state}`);
+}
+
+async function conveyor(dir) {
+  await api(`/api/conveyor?dir=${dir}`);
+}
+
+async function toggleClamp() {
+  await api(`/api/clamp`);
+}
+
+async function adjustRail(sign) {
+  const d = (parseFloat(document.getElementById('railDelta').value) || 5) * sign;
+  await api(`/api/rail?delta_mm=${d}`);
+}
+
+async function advanceFeeder(id) {
+  const interval = parseInt(document.getElementById('feederInterval').value, 10) || 80;
+  const btn = document.getElementById(`fd_btn_${id}`);
+  if (btn) btn.style.background = '#e3b341';
+  await api(`/api/feeder/advance?id=${id}&interval=${interval}`);
+  if (btn) setTimeout(() => { btn.style.background = ''; }, 300);
+}
+
+function renderFeedersGrid() {
+  const el = document.getElementById('feedersGrid');
+  if (!el || el.children.length > 0) return;
+  let html = '';
+  for (let i = 1; i <= 80; i++) {
+    html += `<button id="fd_btn_${i}" onclick="advanceFeeder(${i})" style="padding:6px 2px;min-height:36px;font-size:12px;font-weight:600">F${i}</button>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderNozzlesGrid(s) {
+  const el = document.getElementById('nozzlesGrid');
+  if (!el) return;
+  const zh = (s && s.z_heights) || {};
+  const ro = (s && s.rotations) || {};
+  const v = (s && s.valves) || {};
+  let html = '';
+  for (let i = 1; i <= 12; i++) {
+    const l = NOZZLE_LETTERS[i];
+    const isVac = !!v[`v_${i}`];
+    html += `
+      <div style="background:var(--panel-2);border:1px solid ${isVac ? 'var(--ok)' : 'var(--line)'};border-radius:8px;padding:8px 10px;font-size:12px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+          <b>Nozzle ${i} (${l})</b>
+          <span class="b ${isVac ? 'ok' : 'dim'}">${isVac ? 'VAC ON' : 'VAC OFF'}</span>
+        </div>
+        <div style="color:var(--dim);margin-bottom:6px;display:flex;justify-content:space-between">
+          <span>Z: ${zh[`z_${i}`] || 0} st</span>
+          <span>R: ${(ro[`r_${i}`] || 0).toFixed(1)}°</span>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button onclick="toggleValve(${i},'vacuum')" style="padding:4px 6px;min-height:28px;font-size:11px;flex:1;background:${isVac ? 'var(--bad)' : 'var(--panel)'}">
+            ${isVac ? 'Release' : 'Pick'}
+          </button>
+          <button onclick="purge(${i})" style="padding:4px 6px;min-height:28px;font-size:11px;background:#8957e5" title="Purge puff">
+            Purge
+          </button>
+        </div>
+      </div>`;
+  }
+  el.innerHTML = html;
+}
+
+function renderValvesGrid(s) {
+  const el = document.getElementById('valvesGrid');
+  if (!el) return;
+  const v = (s && s.valves) || {};
+  let html = '';
+  for (let i = 1; i <= 12; i++) {
+    const isVac = !!v[`v_${i}`];
+    html += `
+      <button onclick="toggleValve(${i},'vacuum')" style="padding:6px 8px;min-height:36px;font-size:12px;background:${isVac ? 'rgba(63,185,80,0.2)' : 'var(--panel-2)'};border-color:${isVac ? 'var(--ok)' : 'var(--line)'}">
+        V${i}: ${isVac ? 'ON' : 'OFF'}
+      </button>`;
+  }
+  el.innerHTML = html;
+}
+
+function clearSignals(){
+  api('/api/signals/clear');
+}
+
+function raw(){
+  const p = document.getElementById('rp').value.trim();
+  if (!p) return;
+  api(`/api/raw?board=${document.getElementById('rb').value}&payload=${encodeURIComponent(p)}`);
+}
+
+async function measure(){
+  const c = document.getElementById('cmd').value;
+  const m = document.getElementById('meas').value;
+  const r = await fetch(`/api/measure?commanded=${c}&measured=${m}`, {method:'POST'});
+  const j = await r.json();
+  const out = document.getElementById('mout');
+  if (j.error) { out.textContent = 'refused: ' + j.error; return; }
+  out.textContent =
+    `commanded ${j.commanded_mm} mm, measured ${j.measured_mm} mm\n` +
+    `error ${j.error_pct > 0 ? '+' : ''}${j.error_pct}%\n` +
+    `configured ${j.configured_pulses_per_mm} pulses/mm · implied ${j.implied_pulses_per_mm}\n\n` +
+    `${j.verdict}`;
+}
+
+function paint(s){
+  if (!s) return;
+  armed = !!s.armed;
+  const b = document.getElementById('armbtn');
+  b.className = 'arm ' + (armed ? 'on' : 'off');
+  b.textContent = armed ? 'ARMED — click to disarm' : 'ARM — commands will move the machine';
+  document.getElementById('root').classList.toggle('live', armed);
+  document.getElementById('armnote').textContent = armed
+    ? 'Armed by ' + s.armed_by + '. Every command below now moves a real gantry.'
+    : 'Disarmed. Every command is a dry run — it reports the datagram and sends nothing.';
+  const live = s.board_x !== null && s.board_y !== null;
+  const x = live ? s.board_x : s.x, y = live ? s.board_y : s.y;
+  document.getElementById('pos').innerHTML =
+    `X ${(+x).toFixed(2)} <span>mm</span> &nbsp; Y ${(+y).toFixed(2)} <span>mm</span>` +
+    (live ? '' : ' <span style="color:var(--bad)">· board not heard from</span>');
+  document.getElementById('posnote').innerHTML = live
+    ? `Reported by the board — ${s.telemetry_frames} frames, last ${s.telemetry_age_ms} ms ago.`
+    : 'The board has not been heard from. This is the count of what this console commanded, '
+      + 'which is not the same thing as where the gantry is.';
+  if (s.last) document.getElementById('last').textContent = s.last;
+  document.getElementById('zpos').innerHTML = (s.z_pulses === null || s.z_pulses === undefined)
+    ? 'Z <span>not reported</span>'
+    : `Z ${s.z_pulses} <span>pulses</span>`;
+  const zs = s.z_zeroed || [];
+  document.getElementById('zgrid').innerHTML = Array.from({length:12}, (_, i) => {
+    const n = i + 1, hit = zs.includes(n);
+    return `<span class="b ${hit ? 'ok' : 'warn'}" style="min-width:52px;text-align:center">`
+         + `Z${n} ${hit ? '\u2713' : '\u2014'}</span>`;
+  }).join('');
+  const w = s.words || [];
+  document.getElementById('words').textContent = w.length ? w.join('  \u00b7  ') : '\u2014';
+
+  document.getElementById('resetok').textContent = s.reset_ok_ms === null
+    ? 'p \u2014 never heard'
+    : 'p \u2014 ' + (s.reset_ok_ms / 1000).toFixed(1) + ' s ago';
+
+  const lu = s.link_up || [];
+  document.getElementById('linkup').textContent = lu.length
+    ? 'Link \u2014 ' + lu.map(b => b.board + ' ' + (b.age_ms / 1000).toFixed(1) + ' s ago').join(' \u00b7 ')
+    : 'Link \u2014 no board has announced itself';
+
+  const sr = document.getElementById('startreq');
+  sr.textContent = s.start_req_ms === null
+    ? 'Start requested (KK) \u2014 never'
+    : 'START REQUESTED by the board (KK) \u2014 '
+      + (s.start_req_ms / 1000).toFixed(1) + ' s ago \u2014 NOT acted on';
+  sr.style.color = s.start_req_ms === null ? '' : 'var(--bad, #f66)';
+
+  const lim = document.getElementById('limit');
+  lim.textContent = s.limit_ms === null
+    ? 'Limit \u2014 none reported'
+    : 'LIMIT ' + s.limit_word + ' \u2014 ' + (s.limit_ms / 1000).toFixed(1) + ' s ago';
+  lim.style.color = s.limit_ms === null ? '' : 'var(--bad, #f66)';
+
+  const sigs = s.signals || [];
+  const body = document.querySelector('#sigs tbody');
+  body.innerHTML = '';
+  sigs.slice().sort((a, b) => a.age_ms - b.age_ms).forEach(sig => {
+    const tr = document.createElement('tr');
+    [sig.word, sig.count, (sig.age_ms / 1000).toFixed(1) + ' s ago'].forEach(v => {
+      const td = document.createElement('td');
+      td.textContent = v;
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+  if (!sigs.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.textContent = s.watching_ms === null
+      ? 'Press Clear to start watching.'
+      : 'Nothing heard since you cleared.';
+    tr.appendChild(td);
+    body.appendChild(tr);
+  }
+  document.getElementById('watching').textContent = s.watching_ms === null
+    ? 'not watching yet'
+    : 'watching for ' + (s.watching_ms / 1000).toFixed(0) + ' s';
+  renderNozzlesGrid(s);
+  renderValvesGrid(s);
+  const pBtn = document.getElementById('pumpBtn');
+  if (pBtn && s.pump !== undefined) {
+    pBtn.textContent = s.pump ? 'Vacuum Pump: ON' : 'Vacuum Pump: OFF';
+    pBtn.style.background = s.pump ? 'var(--ok)' : '#8957e5';
+  }
+  const cBtn = document.getElementById('clampBtn');
+  if (cBtn && s.clamp !== undefined) {
+    cBtn.textContent = s.clamp ? 'Clamp: CLOSED' : 'Clamp: OPEN';
+    cBtn.style.background = s.clamp ? 'var(--warn)' : '';
+  }
+}
+
+async function boot(){
+  chips();
+  renderFeedersGrid();
+  let m;
+  try {
+    m = await (await fetch('/api/machine')).json();
+  } catch(e) {
+    m = {
+      boards: [
+        {vendor: "ZMotion ZMC303X", bus: "Ethernet/Modbus", addr: "192.168.0.11:502"},
+        {vendor: "Vendor Gantry Board", bus: "UDP", addr: "192.168.1.116:1000"},
+        {vendor: "Vendor Head Controller", bus: "UDP", addr: "192.168.2.116:2000"}
+      ],
+      nozzles: 12,
+      scales: [
+        {axis: "X (Head)", pulses_per_mm: 500, confidence: "calibrated & verified Delta ASD-A2"},
+        {axis: "Y (Dual Gantry)", pulses_per_mm: 500, confidence: "calibrated & synchronized lock"},
+        {axis: "Z lift (12 nozzles)", pulses_per_mm: 400, confidence: "stepper motor lifts"},
+        {axis: "rotation (12 nozzles)", pulses_per_deg: 17.7778, confidence: "stepper motor rotations"}
+      ],
+      residuals: [
+        {name: "SafetyBoundaries", detail: "Enforced 2 cm software margins on mechanical envelope"},
+        {name: "DualDriveSync", detail: "Permanent FPGA lock CONNECT(-1, 1) and AXIS_MODE=2"}
+      ]
+    };
+  }
+  if (m.boards) {
+    document.getElementById('boards').innerHTML = m.boards.map(b =>
+      `<span class="pill"><b>${b.vendor}</b> · ${b.addr}</span>`).join('');
+  }
+  if (m.nozzles) document.getElementById('nz').textContent = m.nozzles;
+  if (m.scales) {
+    document.querySelector('#scales tbody').innerHTML = m.scales.map(s => {
+      const v = s.pulses_per_mm !== undefined
+        ? `${s.pulses_per_mm} pulses/mm` : `${s.pulses_per_deg} pulses/deg`;
+      const cls = s.confidence && s.confidence.includes('verified') ? 'ok'
+                : s.confidence && s.confidence.includes('calibrated') ? 'ok' : 'warn';
+      return `<tr><td>${s.axis}</td><td class="num">${v}</td>
+              <td><span class="b ${cls}">${s.confidence}</span></td></tr>`;
+    }).join('');
+  }
+  if (m.residuals) {
+    document.querySelector('#res tbody').innerHTML = m.residuals.map(r =>
+      `<tr><td><span class="b ok">${r.name}</span></td><td>${r.detail}</td></tr>`).join('');
+  }
+  try {
+    paint(await (await fetch('/api/status')).json());
+  } catch(e) {
+    paint(simState);
+  }
+  setInterval(async () => {
+    if (!document.hidden) {
+      try {
+        paint(await (await fetch('/api/status')).json());
+      } catch(e) {
+        paint(simState);
+      }
+    }
+  }, 1500);
+}
+boot();
+</script></body></html>

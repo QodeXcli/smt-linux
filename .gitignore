@@ -4,3 +4,7 @@ target/
 /venv/
 /logs/
 __pycache__/
+
+# Placement image archive written by camera_service.py on the machine PC.
+# Content-addressed images and the daily record files: machine data, not source.
+/evidence/

@@ -18,6 +18,7 @@ import time
 import socket
 import threading
 import json
+import hashlib
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from urllib.parse import urlparse, parse_qs
 import cv2
@@ -59,6 +60,244 @@ camera_state = {
 }
 
 lock = threading.Lock()
+
+# =======================================================================================
+# Placement image archive  (Axiom A7: evidence is a product feature)
+# =======================================================================================
+# A Juki or an ASM keeps the picture its upward camera took of every part on the nozzle,
+# bound to the placement it belongs to, so an operator can answer "why was R47 rejected"
+# a shift later instead of guessing. This machine took the picture and threw it away: the
+# only image that ever existed was the live MJPEG frame, overwritten ~30 times a second.
+#
+# The store here is CONTENT-ADDRESSED: the file name is the SHA-256 of the JPEG bytes.
+#   evidence/images/<first 2 hex>/<full 64 hex>.jpg
+#   evidence/records/<YYYY-MM-DD>.jsonl        one JSON object per line, append only
+#
+# Three things follow from content addressing, and they are the reason for it:
+#   1. The record names an image by its hash, so an image cannot be quietly swapped for
+#      another one. That is what makes the record evidence rather than a note.
+#   2. Identical frames cost one file. A nozzle photographed twice in a row stores once.
+#   3. Writing is idempotent, so a retried capture cannot produce a second copy.
+#
+# The ARCHIVED image is the CLEAN grayscale frame, not the annotated preview. Overlays
+# are drawn for a human watching live; an archived image has to be re-measurable, and a
+# crosshair burnt into the pixels is a measurement baked in at capture time.
+#
+# WARNING What is NOT claimed here:
+#   * MICRONS_PER_PIXEL is approximate and unverified on this machine, so an offset
+#     recorded in microns is in an unverified unit. Every record carries the scale it
+#     was computed with AND "scale_verified": false, so a later run can be told apart
+#     from this one rather than silently mixed with it.
+#   * The archive proves what the camera saw. It proves nothing about where the part
+#     ended up: this machine has no post-placement inspection.
+#   * Nothing here is a safety function. An image is written after the fact and stops
+#     nothing; the E-stop remains the only stop, and it needs a person.
+
+EVIDENCE_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "evidence")
+EVIDENCE_IMAGES = os.path.join(EVIDENCE_ROOT, "images")
+EVIDENCE_RECORDS = os.path.join(EVIDENCE_ROOT, "records")
+
+# Retention. Records are text and are never deleted - the whole run history stays
+# readable. IMAGES are the bulk, so they are capped. When the cap is reached the oldest
+# images belonging only to "ok" placements go first; an image belonging to any record
+# whose outcome is not "ok" is never evicted, because those are the ones anybody ever
+# goes back to look at.
+EVIDENCE_IMAGE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB
+
+# Why a placement is being photographed. Kept to a closed set so a review screen can
+# group by it instead of parsing free text.
+EVIDENCE_KINDS = (
+    "pick_verify",      # the part on the nozzle, bottom camera - the Juki-style shot
+    "pick_reject",      # same shot, for a part vision refused
+    "board_fiducial",   # the board mark, top camera
+    "pre_place",        # the board under the nozzle before release, top camera
+    "post_place",       # the same spot after release, top camera
+    "nozzle_check",     # a bare nozzle, bottom camera (calibration / tip inspection)
+    "manual",           # an operator pressed the button
+)
+
+
+def _evidence_dirs():
+    for d in (EVIDENCE_IMAGES, EVIDENCE_RECORDS):
+        try:
+            os.makedirs(d, exist_ok=True)
+        except Exception:
+            pass
+
+
+def _clean_jpeg(cam_key):
+    """The archived frame: the grayscale image with no overlay drawn on it.
+
+    Returns (jpeg_bytes, width, height) or (None, 0, 0) when the camera has produced
+    nothing yet - which is reported as a failure, never as an empty image.
+    """
+    with lock:
+        gray = camera_state.get(cam_key, {}).get("gray")
+        gray = None if gray is None else gray.copy()
+    if gray is None:
+        return None, 0, 0
+    ok, buf = cv2.imencode('.jpg', gray, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    if not ok:
+        return None, 0, 0
+    h, w = gray.shape[:2]
+    return buf.tobytes(), int(w), int(h)
+
+
+def _store_image(jpeg_bytes):
+    """Write the bytes under their own hash. Returns the hex digest."""
+    digest = hashlib.sha256(jpeg_bytes).hexdigest()
+    sub = os.path.join(EVIDENCE_IMAGES, digest[:2])
+    os.makedirs(sub, exist_ok=True)
+    path = os.path.join(sub, digest + ".jpg")
+    if not os.path.exists(path):
+        # Write to a temporary name and rename, so a crash mid-write cannot leave a
+        # truncated file sitting under a hash that promises its contents.
+        tmp = path + ".part"
+        with open(tmp, "wb") as f:
+            f.write(jpeg_bytes)
+        os.replace(tmp, path)
+    return digest
+
+
+def _image_path(digest):
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        return None
+    return os.path.join(EVIDENCE_IMAGES, digest[:2], digest + ".jpg")
+
+
+def _append_record(rec):
+    day = time.strftime("%Y-%m-%d", time.gmtime(rec["t"]))
+    path = os.path.join(EVIDENCE_RECORDS, day + ".jsonl")
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+
+def _read_records(limit=200, **filters):
+    """Newest first, across day files, stopping once `limit` matches are collected."""
+    try:
+        days = sorted(os.listdir(EVIDENCE_RECORDS), reverse=True)
+    except Exception:
+        return []
+    out = []
+    for day in days:
+        if not day.endswith(".jsonl"):
+            continue
+        try:
+            with open(os.path.join(EVIDENCE_RECORDS, day), encoding="utf-8") as f:
+                lines = f.readlines()
+        except Exception:
+            continue
+        for line in reversed(lines):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except Exception:
+                continue
+            if all(str(rec.get(k, "")) == str(v) for k, v in filters.items() if v not in (None, "")):
+                out.append(rec)
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+def _evidence_stats():
+    total = 0
+    count = 0
+    for root, _dirs, files in os.walk(EVIDENCE_IMAGES):
+        for name in files:
+            if name.endswith(".jpg"):
+                count += 1
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except Exception:
+                    pass
+    return {"images": count, "bytes": total, "budget_bytes": EVIDENCE_IMAGE_BUDGET_BYTES}
+
+
+def _prune_images():
+    """Evict oldest 'ok'-only images until the store is inside its budget.
+
+    An image referenced by ANY record whose outcome is not "ok" is kept, however old.
+    Records are never touched: a record whose image has been evicted keeps its hash and
+    the review screen reports the image as pruned rather than as missing. Returns how
+    many files were removed and how many bytes that freed.
+    """
+    protected = set()
+    for rec in _read_records(limit=1000000):
+        if rec.get("outcome") != "ok" and rec.get("image"):
+            protected.add(rec["image"])
+    files = []
+    for root, _dirs, names in os.walk(EVIDENCE_IMAGES):
+        for name in names:
+            if not name.endswith(".jpg"):
+                continue
+            path = os.path.join(root, name)
+            try:
+                files.append((os.path.getmtime(path), os.path.getsize(path), path, name[:-4]))
+            except Exception:
+                pass
+    total = sum(f[1] for f in files)
+    files.sort(key=lambda f: f[0])
+    removed = 0
+    freed = 0
+    for _mtime, size, path, digest in files:
+        if total <= EVIDENCE_IMAGE_BUDGET_BYTES:
+            break
+        if digest in protected:
+            continue
+        try:
+            os.remove(path)
+            total -= size
+            freed += size
+            removed += 1
+        except Exception:
+            pass
+    return {"removed": removed, "freed_bytes": freed, "remaining_bytes": total,
+            "protected": len(protected)}
+
+
+def capture_evidence(cam_key, kind, meta):
+    """Photograph what the camera sees now and bind it to a placement.
+
+    `meta` carries the placement context the caller knows (refdes, nozzle, feeder, seq,
+    outcome, board). Nothing is invented: a field the caller did not supply is absent
+    from the record rather than defaulted, so a review screen can tell "nozzle 3" from
+    "nobody said which nozzle".
+    """
+    _evidence_dirs()
+    jpeg, w, h = _clean_jpeg(cam_key)
+    if jpeg is None:
+        return {"success": False, "error": "camera has produced no frame"}
+    digest = _store_image(jpeg)
+    now = time.time()
+    rec = {
+        "t": now,
+        "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "cam": cam_key,
+        "kind": kind if kind in EVIDENCE_KINDS else "manual",
+        "image": digest,
+        "bytes": len(jpeg),
+        "width": w,
+        "height": h,
+    }
+    for key in ("refdes", "nozzle", "feeder", "seq", "outcome", "board", "note"):
+        val = meta.get(key)
+        if val not in (None, ""):
+            rec[key] = val
+    if cam_key == "bottom":
+        with lock:
+            off = dict(camera_state["bottom"]["offset"])
+        rec["measured"] = off
+        # WARNING The micron figures above rest on a scale nobody has verified on this
+        # machine. Carried with the record so a later, measured run is distinguishable.
+        rec["microns_per_pixel"] = MICRONS_PER_PIXEL
+        rec["scale_verified"] = False
+    _append_record(rec)
+    return {"success": True, "record": rec}
+
+
 
 # Per-camera image settings. exposure (us) and gain (dB) go to the camera through the MVS
 # SDK; contrast / brightness are applied to the image here (preview, stream and detection).
@@ -473,6 +712,84 @@ class StreamHandler(BaseHTTPRequestHandler):
             return
 
         # 4. Snapshots
+        # --- Placement image archive ----------------------------------------------
+        # Photograph what a camera sees now and bind it to a placement.
+        #   /api/evidence/capture?cam=bottom&kind=pick_verify&refdes=R47&nozzle=3&feeder=17&outcome=ok
+        # Every field but cam and kind is optional and is omitted from the record when
+        # not supplied, never defaulted.
+        if path == "/api/evidence/capture":
+            cam_key = "top" if qs.get("cam", ["bottom"])[0] == "top" else "bottom"
+            kind = qs.get("kind", ["manual"])[0]
+            meta = {k: qs.get(k, [None])[0]
+                    for k in ("refdes", "nozzle", "feeder", "seq", "outcome", "board", "note")}
+            result = capture_evidence(cam_key, kind, meta)
+            self.send_response(200 if result.get("success") else 503)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(result, ensure_ascii=False).encode('utf-8'))
+            return
+
+        # The review list, newest first.
+        #   /api/evidence/records?limit=60&outcome=reject&refdes=R47&nozzle=3&kind=pick_verify
+        if path == "/api/evidence/records":
+            try:
+                limit = max(1, min(500, int(qs.get("limit", ["60"])[0])))
+            except Exception:
+                limit = 60
+            filters = {k: qs.get(k, [None])[0]
+                       for k in ("outcome", "refdes", "nozzle", "feeder", "kind", "cam")}
+            recs = _read_records(limit=limit, **filters)
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps({"records": recs, "kinds": list(EVIDENCE_KINDS)},
+                                        ensure_ascii=False).encode('utf-8'))
+            return
+
+        # One archived image by its own hash. 410 when retention has evicted it: the
+        # record still exists and still names it, so "pruned" and "never existed" are
+        # different answers and the screen says which.
+        if path.startswith("/api/evidence/image/"):
+            digest = path.rsplit("/", 1)[-1].lower()
+            img_path = _image_path(digest)
+            if img_path is None:
+                self.send_response(400)
+                self.end_headers()
+                self.wfile.write(b"not a sha-256 hex digest")
+                return
+            if not os.path.exists(img_path):
+                self.send_response(410)
+                self.send_header('Content-Type', 'application/json')
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": "image pruned under retention",
+                                             "image": digest}).encode('utf-8'))
+                return
+            with open(img_path, "rb") as f:
+                blob = f.read()
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/jpeg')
+            self.send_header('Content-Length', str(len(blob)))
+            # Content-addressed, so the bytes behind a URL can never change.
+            self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+            self.end_headers()
+            self.wfile.write(blob)
+            return
+
+        if path == "/api/evidence/stats":
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(_evidence_stats()).encode('utf-8'))
+            return
+
+        if path == "/api/evidence/prune":
+            result = _prune_images()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(result).encode('utf-8'))
+            return
+
         if path in ("/snapshot/top", "/snapshot/bottom"):
             cam_key = "top" if "top" in path else "bottom"
             with lock:

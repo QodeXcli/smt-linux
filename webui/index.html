@@ -449,6 +449,7 @@
     <button class="tab-btn" onclick="setTab('alignment')">🔄 تطابق قطعه و جهت نازل (Component Alignment)</button>
     <button class="tab-btn" onclick="setTab('feeders')">📦 ۸۰ فیدر و کانوایر (Feeders & Conveyor)</button>
     <button class="tab-btn" onclick="setTab('runner')">⚡ اجرای خودکار چیدمان (Job Runner)</button>
+    <button class="tab-btn" onclick="setTab('evidence')">🗂️ سوابق و تصویر هر قطعه (Traceability)</button>
   </div>
 </header>
 
@@ -527,7 +528,7 @@
           <div class="card-hd"><h2>تأیید موقعیت قطعه</h2><span class="badge" id="verifyRef">هیچ قطعه‌ای انتخاب نشده</span></div>
           <div style="display:flex;gap:12px;flex-wrap:wrap">
             <div style="position:relative;width:320px;max-width:100%;aspect-ratio:3/2;background:#000;border-radius:8px;overflow:hidden">
-              <img src="http://localhost:8082/stream/top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا" onerror="this.alt='دوربین بالا در دسترس نیست';" />
+              <img data-stream="top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا" onerror="this.alt='دوربین بالا در دسترس نیست';" />
               <div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:#ff3b3b;opacity:.8"></div>
               <div style="position:absolute;top:50%;left:0;right:0;height:1px;background:#ff3b3b;opacity:.8"></div>
             </div>
@@ -595,11 +596,11 @@
       <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:8px">
         <div style="display:flex;flex-direction:column;gap:4px">
           <b class="note">دوربین بالا</b>
-          <div style="position:relative;width:300px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden"><img src="http://localhost:8082/stream/top" style="width:100%;height:100%;object-fit:contain"></div>
+          <div style="position:relative;width:300px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden"><img data-stream="top" style="width:100%;height:100%;object-fit:contain"></div>
         </div>
         <div style="display:flex;flex-direction:column;gap:4px">
           <b class="note">دوربین پایین</b>
-          <div style="position:relative;width:300px;aspect-ratio:5/4;background:#000;border-radius:6px;overflow:hidden"><img src="http://localhost:8082/stream/bottom" style="width:100%;height:100%;object-fit:contain"></div>
+          <div style="position:relative;width:300px;aspect-ratio:5/4;background:#000;border-radius:6px;overflow:hidden"><img data-stream="bottom" style="width:100%;height:100%;object-fit:contain"></div>
           <div style="display:flex;gap:4px;flex-wrap:wrap">
             <button onclick="camPreset('nozzle')" style="background:#8957e5;color:#fff">حالت نازل (تیره، کنتراست بالا)</button>
             <button onclick="camPreset('normal')">حالت عادی</button>
@@ -654,7 +655,7 @@
         </div>
 
         <div class="camera-box" style="aspect-ratio: 16/10; min-height:360px;">
-          <img src="http://localhost:8082/stream/calib" class="camera-stream" alt="Calibration Stream" onerror="this.src=''; this.alt='در حال اتصال به استریم کالیبراسیون...';" />
+          <img data-stream="calib" class="camera-stream" alt="Calibration Stream" onerror="this.removeAttribute('src'); this.alt='در حال اتصال به استریم کالیبراسیون...';" />
           <div class="camera-overlay">
             <span class="badge" style="background:rgba(0,0,0,0.7);border-color:#a371f7;color:#fff">
               🔍 زوم دیجیتال 2.5x + رتیکل ۱۰، ۲۵، ۵۰، ۱۰۰ میکرون
@@ -832,7 +833,7 @@
           </div>
         </div>
         <div class="camera-box">
-          <img src="http://localhost:8082/stream/top" class="camera-stream" alt="Top Camera Live" onerror="this.src=''; this.alt='در حال اتصال به دوربین بالا...';" />
+          <img data-stream="top" class="camera-stream" alt="Top Camera Live" onerror="this.removeAttribute('src'); this.alt='در حال اتصال به دوربین بالا...';" />
           <div class="camera-overlay">
             <span class="badge" style="background:rgba(0,0,0,0.6);border-color:#388bfd;color:#fff">FOV: Mark & Stage</span>
             <span class="badge" style="background:rgba(0,0,0,0.6)">رزولوشن: 3072x2048</span>
@@ -858,7 +859,7 @@
           </div>
         </div>
         <div class="camera-box">
-          <img src="http://localhost:8082/stream/bottom" class="camera-stream" alt="Bottom Camera Live" onerror="this.src=''; this.alt='در حال اتصال به دوربین پایین...';" />
+          <img data-stream="bottom" class="camera-stream" alt="Bottom Camera Live" onerror="this.removeAttribute('src'); this.alt='در حال اتصال به دوربین پایین...';" />
           <div class="camera-overlay">
             <span class="badge" style="background:rgba(0,0,0,0.6);border-color:#3fb950;color:#fff">FOV: Nozzle & Part</span>
             <span class="badge" style="background:rgba(0,0,0,0.6)">رزولوشن: 1280x1024</span>
@@ -912,7 +913,7 @@
           <b style="font-size:13px">🎯 مرجع دقیق با دوربین بالا</b>
           <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
             <div style="position:relative;width:240px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden">
-              <img src="http://localhost:8082/stream/top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا">
+              <img data-stream="top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا">
             </div>
             <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
               <button onclick="visionHome()" style="background:#238636;color:#fff;font-weight:700">🎯 دقیق کردن مرجع با دوربین</button>
@@ -1181,6 +1182,58 @@
     </div>
   </div>
 
+  <!-- ======================= TRACEABILITY / PLACEMENT IMAGES ======================= -->
+  <div class="view-panel" id="tab-evidence">
+    <div class="card">
+      <div class="card-hd">
+        <h2>سوابق و تصویر هر قطعه</h2>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button class="btn" onclick="evidenceCapture('bottom')">📸 عکس از دوربین پایین</button>
+          <button class="btn" onclick="evidenceCapture('top')">📸 عکس از دوربین بالا</button>
+          <button class="btn" onclick="loadEvidence()">↻ بازخوانی</button>
+        </div>
+      </div>
+      <div class="note">دستگاه‌های رده‌بالا (Juki، ASM) از هر قطعه‌ای که برداشته می‌شود یک عکس با دوربین پایین نگه می‌دارند
+        تا یک شیفت بعد بشود پرسید «چرا R47 رد شد؟» و جواب را دید، نه حدس زد. این بخش همان است.</div>
+      <div class="note">هر عکس با <b>اثر انگشت محتوای خودش (SHA-256)</b> ذخیره می‌شود و رکورد قطعه با همان اثر انگشت
+        به عکس اشاره می‌کند. یعنی عکس را نمی‌شود بی‌سروصدا با عکس دیگری عوض کرد — همین چیزی است که این را از یک
+        یادداشت ساده به «سند» تبدیل می‌کند. دو فریم یکسان هم یک فایل می‌گیرند.</div>
+      <div class="note">⚠ مقیاس میکرون‌بر‌پیکسل دوربین پایین روی این دستگاه <b>اندازه‌گیری نشده</b> است، پس عددهای میکرونی
+        زیر عکس‌ها در واحدی هستند که هنوز تأیید نشده. مقیاسی که با آن حساب شده‌اند داخل خود رکورد ذخیره می‌شود تا یک
+        اجرای اندازه‌گیری‌شدهٔ بعدی با این قاطی نشود.</div>
+      <div class="note">⚠ این آرشیو نشان می‌دهد دوربین <b>چه دید</b>. دربارهٔ اینکه قطعه آخرش کجا نشست چیزی نمی‌گوید:
+        این دستگاه بازرسی بعد از نصب ندارد.</div>
+
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:end;margin:10px 0">
+        <div><label class="fl">نوع</label>
+          <select id="evKind" class="fi" onchange="loadEvidence()">
+            <option value="">همه</option>
+            <option value="pick_verify">تأیید برداشت (قطعه روی نازل)</option>
+            <option value="pick_reject">قطعهٔ ردشده</option>
+            <option value="board_fiducial">مارک برد</option>
+            <option value="pre_place">قبل از نصب</option>
+            <option value="post_place">بعد از نصب</option>
+            <option value="nozzle_check">بازبینی نازل</option>
+            <option value="manual">دستی</option>
+          </select></div>
+        <div><label class="fl">نتیجه</label>
+          <select id="evOutcome" class="fi" onchange="loadEvidence()">
+            <option value="">همه</option><option value="ok">موفق</option>
+            <option value="reject">ردشده</option><option value="abort">متوقف‌شده</option>
+          </select></div>
+        <div><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
+        <div><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
+        <div><label class="fl">تعداد</label><input id="evLimit" class="fi" type="number" value="60" style="width:80px" onchange="loadEvidence()"></div>
+        <div style="margin-right:auto"><span class="note" id="evStats">—</span></div>
+        <button class="btn" onclick="evidencePrune()" title="عکس‌های قدیمیِ قطعاتِ موفق را تا رسیدن به سقف فضا پاک می‌کند. عکس هیچ قطعهٔ ردشده‌ای پاک نمی‌شود و هیچ رکوردی حذف نمی‌شود.">🧹 آزادسازی فضا</button>
+      </div>
+
+      <div id="evGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px"></div>
+      <div class="note" id="evEmpty" style="display:none">هنوز عکسی ثبت نشده. دکمه‌های بالا یک عکس دستی ثبت می‌کنند؛
+        وقتی چرخهٔ خودکار برداشت‌ونصب راه بیفتد، هر برداشت خودش یک رکورد می‌سازد.</div>
+    </div>
+  </div>
+
 </div>
 
 <script>
@@ -1198,16 +1251,136 @@ let upperLightState = false;
 let lowerLightState = false;
 let calibData = null;
 
+// Connect the MJPEG streams of the visible tab and disconnect the rest.
+//
+// An <img> whose src is an MJPEG stream holds its HTTP connection open for as long as
+// the src is set -- display:none on its tab does NOT close it. This page carries seven
+// such images across four tabs, all on http://localhost:8082, and a browser allows about
+// six connections per host. With every stream connected at once the seventh never starts
+// AND every fetch() to the camera service queues behind them, which looks like the
+// service having died. So the src is attached on the way in and removed on the way out,
+// which is also seven fewer frame encoders running in camera_service.py for nobody.
+function syncCameraStreams() {
+  document.querySelectorAll('img[data-stream]').forEach(img => {
+    const visible = img.closest('.view-panel');
+    const want = visible && visible.classList.contains('active');
+    const url = `${CAM}/stream/${img.dataset.stream}`;
+    if (want && img.getAttribute('src') !== url) {
+      img.setAttribute('src', url);
+    } else if (!want && img.hasAttribute('src')) {
+      img.removeAttribute('src');
+    }
+  });
+}
+
 function setTab(name) {
   currentActiveTab = name;
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.view-panel').forEach(p => p.classList.remove('active'));
   event.target.classList.add('active');
   document.getElementById(`tab-${name}`).classList.add('active');
+  syncCameraStreams();
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') loadCalibrationData();
+  if (name === 'evidence') loadEvidence();
+}
+
+// ======================= Traceability: the image archive =======================
+// The camera service owns the frames, so it owns the archive too (camera_service.py).
+// Base URL kept in one place here; the older panels still hard-code it, which is listed
+// in the UI review in docs/OPERATOR-UI-REVIEW.md.
+const CAM = 'http://localhost:8082';
+
+const EV_KIND_FA = {
+  pick_verify: 'تأیید برداشت', pick_reject: 'قطعهٔ ردشده', board_fiducial: 'مارک برد',
+  pre_place: 'قبل از نصب', post_place: 'بعد از نصب', nozzle_check: 'بازبینی نازل',
+  manual: 'دستی'
+};
+const EV_OUTCOME_FA = { ok: 'موفق', reject: 'ردشده', abort: 'متوقف‌شده' };
+
+function evEsc(v) {
+  return String(v).replace(/[&<>"']/g, c =>
+    ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+async function loadEvidence() {
+  const grid = document.getElementById('evGrid');
+  const empty = document.getElementById('evEmpty');
+  if (!grid) return;
+  const q = new URLSearchParams();
+  const put = (k, id) => { const v = (document.getElementById(id) || {}).value; if (v) q.set(k, v); };
+  put('kind', 'evKind'); put('outcome', 'evOutcome');
+  put('refdes', 'evRefdes'); put('nozzle', 'evNozzle'); put('limit', 'evLimit');
+  let data;
+  try {
+    data = await (await fetch(`${CAM}/api/evidence/records?${q}`)).json();
+  } catch (e) {
+    grid.innerHTML = '';
+    empty.style.display = '';
+    empty.textContent = 'سرویس دوربین در دسترس نیست، پس سوابق خوانده نشد. camera_service.py را اجرا کنید.';
+    return;
+  }
+  const recs = (data && data.records) || [];
+  empty.style.display = recs.length ? 'none' : '';
+  grid.innerHTML = recs.map(r => {
+    const m = r.measured || {};
+    // Offsets are shown only when the detector actually found something: a blank is a
+    // different fact from a measured zero, and this screen must not blur the two.
+    const off = (m.detected)
+      ? `<div style="font-family:var(--mono);font-size:11px;color:#cbd5e1">ΔX ${(+m.dx_um).toFixed(1)} µm · ΔY ${(+m.dy_um).toFixed(1)} µm</div>
+         <div style="font-size:10px;color:var(--dim)">⚠ مقیاس تأییدنشده (${r.microns_per_pixel} µm/px)</div>`
+      : (r.cam === 'bottom' ? '<div style="font-size:11px;color:var(--dim)">چیزی تشخیص داده نشد</div>' : '');
+    const badge = r.outcome
+      ? `<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:${r.outcome === 'ok' ? '#14532d' : '#7f1d1d'};color:#fff">${EV_OUTCOME_FA[r.outcome] || evEsc(r.outcome)}</span>`
+      : '';
+    const who = [r.refdes && 'قطعه ' + evEsc(r.refdes), r.nozzle && 'نازل ' + evEsc(r.nozzle),
+                 r.feeder && 'فیدر ' + evEsc(r.feeder)].filter(Boolean).join(' · ');
+    return `<div style="background:var(--surface-2);border:1px solid var(--border);border-radius:8px;overflow:hidden">
+      <a href="${CAM}/api/evidence/image/${r.image}" target="_blank" rel="noopener">
+        <img src="${CAM}/api/evidence/image/${r.image}" loading="lazy"
+             style="width:100%;aspect-ratio:5/4;object-fit:contain;background:#000;display:block"
+             onerror="this.replaceWith(Object.assign(document.createElement('div'),{textContent:'عکس در پاک‌سازی فضا حذف شده (رکوردش هست)',style:'aspect-ratio:5/4;display:flex;align-items:center;justify-content:center;text-align:center;font-size:11px;color:#94a3b8;padding:8px;background:#000'}))">
+      </a>
+      <div style="padding:6px 8px;display:flex;flex-direction:column;gap:2px">
+        <div style="display:flex;gap:5px;align-items:center;justify-content:space-between">
+          <b style="font-size:12px">${EV_KIND_FA[r.kind] || evEsc(r.kind)}</b>${badge}
+        </div>
+        ${who ? `<div style="font-size:11.5px;color:#cbd5e1">${who}</div>` : ''}
+        ${off}
+        <div style="font-size:10px;color:var(--dim);font-family:var(--mono)" title="اثر انگشت محتوای عکس (SHA-256)">${evEsc(r.iso)} · ${evEsc(String(r.image).slice(0, 12))}…</div>
+      </div>
+    </div>`;
+  }).join('');
+  evidenceStats();
+}
+
+async function evidenceStats() {
+  const el = document.getElementById('evStats');
+  if (!el) return;
+  try {
+    const st = await (await fetch(`${CAM}/api/evidence/stats`)).json();
+    const mb = v => (v / 1048576).toFixed(0);
+    el.textContent = `${st.images} عکس · ${mb(st.bytes)} از ${mb(st.budget_bytes)} مگابایت`;
+  } catch (e) { el.textContent = 'سرویس دوربین در دسترس نیست'; }
+}
+
+async function evidenceCapture(cam) {
+  try {
+    const r = await (await fetch(`${CAM}/api/evidence/capture?cam=${cam}&kind=manual`)).json();
+    if (!r.success) { logAction('ثبت عکس نشد: ' + (r.error || 'دوربین فریمی نداده')); return; }
+    logAction(`عکس ${cam === 'top' ? 'دوربین بالا' : 'دوربین پایین'} ثبت شد.`);
+    loadEvidence();
+  } catch (e) { logAction('سرویس دوربین در دسترس نیست، عکس ثبت نشد.'); }
+}
+
+async function evidencePrune() {
+  try {
+    const r = await (await fetch(`${CAM}/api/evidence/prune`)).json();
+    logAction(`آزادسازی فضا: ${r.removed} عکس پاک شد، ${r.protected} عکسِ قطعاتِ ردشده دست‌نخورده ماند.`);
+    loadEvidence();
+  } catch (e) { logAction('سرویس دوربین در دسترس نیست.'); }
 }
 
 function setStep(val) {
@@ -1763,6 +1936,13 @@ async function saveCurrentCalibration() {
     body: JSON.stringify(calibData)
   });
   logAction(`ماتریس کالیبراسیون میکرونی نازل ${noz} روی دیسک ذخیره شد.`);
+  // Archive the nozzle as the bottom camera saw it at the moment the offset was accepted.
+  // A calibration figure with no picture behind it cannot be argued with six months later;
+  // this is the same archive the placement cycle will write to. Failure to capture never
+  // blocks the save: the offset is the result, the picture is evidence about it.
+  try {
+    await fetch(`${CAM}/api/evidence/capture?cam=bottom&kind=nozzle_check&nozzle=${noz}&outcome=ok&note=calibration%20accepted`);
+  } catch (e) { logAction('عکس نازل ثبت نشد (سرویس دوربین در دسترس نبود)؛ کالیبراسیون ذخیره شد.'); }
   alert("کالیبراسیون میکرونی با موفقیت ذخیره گردید!");
   loadCalibrationData();
 }
@@ -2851,6 +3031,8 @@ async function boot() {
   }, 400);
 
   loadCalibrationData();
+  // Attach the first tab's streams; the rest stay disconnected until their tab opens.
+  syncCameraStreams();
 }
 
 window.addEventListener('resize', () => { drawRadar(); drawPCB(); drawProtractor(); });

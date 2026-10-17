@@ -3228,10 +3228,36 @@ pair the owner metered at 5 V on 2026-09-26. §16 recorded the unit as a **`ZMC3
 **three DB15** axis connectors, on the owner's word and a `ZMC303` manual on the machine PC;
 the owner confirmed `ZMC303X` again on 2026-10-17 — and then supplied the `304X/306X` manual.
 
-⚠ Both cannot be true of one unit. **Counting the pins on an axis connector settles it** —
-26 or 15, visible without a meter — and it decides how many general inputs exist, which is
-the number §17.5's rewire needs. Until it is counted, no input number is written into
-`machine-state.json`.
+### ✓✓ 18.5 Settled by the wiring that already works — 2026-10-17 (owner)
+
+Owner, asked to count the pins: *"the wiring did not change at all from the `304X-1` — I used
+the same `DB26`, the same connector with the same pin numbers, and it answered and it works."*
+
+✓✓ **So the connector and its pin numbering are `DB26` as §11.2 and §2.2.8 give them**, and
+that is established by a **working pulse path** rather than by a document: the drive turns, in
+both directions, on those pins. This manual is the one that describes this unit's I/O.
+
+Consequences, and the one limit of what this proves:
+
+- ✓✓ The unit has **`IN0`–`IN23` on three 10-pin blocks**, plus one general input per axis
+  connector. §17.5's rewire has its input count, and §18.1's wiring is the right wiring.
+- ⚠⚠ **§16.2's `DB15` ↔ `CN1` table is superseded** and was never what this machine was
+  wired to. It stays on the record as a reading that was overtaken, not as a map to follow.
+- ⚠ What this does **not** establish is the nameplate. The owner has said `ZMC303X` twice;
+  what is proven is the connector, not the model number printed on the case. No conclusion
+  about the model is drawn here beyond the I/O, and nothing needs one.
+
+#### How the input number gets settled without a pin table at all
+
+`/api/io/inputs` reads every input live and is **read-only** — it sends no motion command,
+needs no arm and energises nothing. Wire a sensor, read, put a flag in its slot, read again:
+the input that changed is the one, and the direction it changed in is the sensor's polarity.
+That answers both of §17.5's meter questions at once, at no risk, and it is what the operator
+UI's "پیدا کردن شمارهٔ ورودی سنسور" panel does.
+
+⚠ `homing.x_datum_in` / `y1_datum_in` stay `null` until that read has actually been taken on
+this machine. A plausible input number is still a guess, and a guessed datum input is an axis
+searching for a switch that is not on that pin.
 
 ⚠ **Standing residuals, because this section is read in support of a motion path:** nothing in
 it changes the machine. Single-channel safety wiring, no external device monitoring, no guard

@@ -1089,6 +1089,37 @@ while ($listener.IsListening) {
             continue
         }
 
+        # Read every general input the controller has, live. Read-only: it sends no motion
+        # command, needs no arm, and energises nothing.
+        #
+        # This is how the home switches get their input numbers WITHOUT reading a pin table:
+        # wire a sensor, open this, put a flag in its slot and watch which input changes. It
+        # answers the input number and the sensor's polarity in one go, and it is the only
+        # check of a new sensor that carries no risk at all.
+        #
+        # IN0..IN23 on three 10-pin blocks (ZMC304X/306X hardware manual V1.3 §2.2.4), plus
+        # the one general input on each axis connector (IN24.., pin 2, "suggested: drive
+        # alarm"). ⚠ IN0 and IN1 are also the hardware position latch (锁存 A/B) - leave them
+        # free for that rather than spending them on a switch (HARDWARE-FINDINGS.md §18.2).
+        if ($urlPath -eq "/api/io/inputs") {
+            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+            $last = [int]($request.QueryString["last"])
+            if ($last -le 0 -or $last -gt 31) { $last = 23 }
+            $vals = @{}
+            for ($n = 0; $n -le $last; $n++) {
+                $v = Zmc-Exec "?IN($n)"
+                # The controller answers -1 for on and 0 for off; anything else means the
+                # input does not exist on this unit, and is reported as such rather than as off.
+                if ($v -match '^-?\d+$') { $vals["in_$n"] = [int]$v } else { $vals["in_$n"] = $null }
+            }
+            $obj = @{}
+            foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+            $obj.inputs = $vals
+            $obj.last = "Read inputs 0..$last from the controller (read-only, nothing was moved or energised)"
+            Send-Json $obj
+            continue
+        }
+
         # A real homing cycle: each axis driven to its own home switch by the controller.
         # This is the only datum on this machine that does not depend on a person putting the
         # gantry somewhere first - and it needs switches the ZMC can read, which it does not

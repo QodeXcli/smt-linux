@@ -922,6 +922,11 @@
             <span class="note">اگر دستگاه روی علامت مرجع پارک شده باشد و با دست جابه‌جا نشده باشد، دوربین بالا همان‌جا که ایستاده مرجع را برمی‌گرداند. اگر علامت در تصویر نباشد، رد می‌شود.</span>
             <button onclick="homeOnSwitches()" style="background:#8957e5;color:#fff;font-weight:700">🏠 Home واقعی روی سنسورها</button>
             <span class="note" id="homeBlockers">—</span>
+            <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
+            <b style="font-size:12px">🔌 پیدا کردن شمارهٔ ورودی سنسور</b>
+            <span class="note">سنسور را سیم کنید، این دکمه را بزنید، یک تکه فلز داخل شکاف سنسور ببرید و دوباره بزنید: هر ورودی که عوض شد، همان است. هیچ موتوری روشن نمی‌شود و هیچ حرکتی انجام نمی‌شود.</span>
+            <button onclick="scanInputs()">خواندن ورودی‌های کنترلر (فقط خواندن)</button>
+            <div id="inputGrid" class="note" style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px"></div>
           </div>
         </div>
         <div class="note" style="margin-top:6px">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
@@ -1529,6 +1534,36 @@ async function homeOnSwitches() {
   if (!confirm('گانتری تا رسیدن به سنسور Home حرکت می‌کند. دست روی دکمهٔ قارچی (E-stop) باشد. ادامه؟')) return;
   const d = await api('/api/datum/home');
   if (d && !d.error) vInfo('✅ ' + d.last);
+}
+
+// Read every controller input, live and read-only. Remembers the previous read so a
+// changed input stands out: that is how a newly wired sensor's input number is found.
+let lastInputs = null;
+async function scanInputs() {
+  const d = await api('/api/io/inputs');
+  if (!d || d.error || !d.inputs) { vInfo(d && d.error ? translateRefusal(d.error) : 'خواندن ورودی‌ها ناموفق بود.'); return; }
+  const grid = document.getElementById('inputGrid');
+  if (!grid) return;
+  grid.innerHTML = '';
+  let changed = [];
+  Object.keys(d.inputs).sort((a, b) => (+a.slice(3)) - (+b.slice(3))).forEach(k => {
+    const n = k.slice(3), v = d.inputs[k];
+    const was = lastInputs ? lastInputs[k] : undefined;
+    const moved = was !== undefined && was !== v;
+    if (moved) changed.push(n);
+    const on = (v !== 0 && v !== null);
+    const el = document.createElement('span');
+    el.textContent = 'IN' + n + (v === null ? ' —' : (on ? ' ●' : ' ○'));
+    el.style.cssText = 'padding:2px 6px;border-radius:4px;border:1px solid ' +
+      (moved ? '#f0883e' : 'var(--border)') + ';color:' +
+      (v === null ? 'var(--text-muted)' : (on ? '#3fb950' : 'inherit')) +
+      (moved ? ';font-weight:700' : '');
+    grid.appendChild(el);
+  });
+  lastInputs = d.inputs;
+  vInfo(changed.length
+    ? 'این ورودی‌ها نسبت به خواندن قبلی عوض شدند: ' + changed.map(n => 'IN' + n).join('، ')
+    : 'خوانده شد. حالا فلز را داخل شکاف سنسور ببرید و دوباره بزنید.');
 }
 
 async function goPark() {

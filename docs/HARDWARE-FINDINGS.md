@@ -3338,3 +3338,49 @@ interlock, and **the E-stop needs a person**. Racking is undetected; no controll
 drive-enforced travel limit exists at either end of either axis. `SafetyResidual::AS_BUILT` is
 unchanged, and this section reads a manual and changes no hardware, so there is no
 `SAFETY-RESIDUALS.md` entry to precede it.
+
+### 17.6 The planned sensor wiring, off the controller's own manual (2026-10-17)
+
+The owner asked for the input numbers and a colour-by-colour map, and said he would wire it
+exactly as given. Taken from `ZMC304X306X 运动控制器硬件手册` V1.3 §2.2.4 and the board
+drawing on p. 4 — both sensors on the block the board prints as `IN8`…`IN15`, so both inputs
+and both returns land on one connector:
+
+| wire | sensor | to | pin of that block |
+|---|---|---|---|
+| black | upper (head at the end of the beam → **X**) | `IN10` | 5 |
+| black | lower (end of the right rail → **Y**) | `IN11` | 6 |
+| blue | upper | `EGND` | 1 |
+| blue | lower | `EGND` | 2 |
+| brown | both | `+24 V` of the supply that feeds the controller | — |
+| pink | both | left open and insulated (dark-ON) | — |
+
+✓ **The input circuit is sinking**, read off the figure in §2.2.4: inside the controller the
+opto is pulled through a resistor to `E24V` and the external switch connects `IN` to `EGND`.
+So the sensor's NPN open-collector output lands directly, with no resistor and no level
+converter. ⚠ A PNP sensor on such an input simply never activates; it is not destroyed.
+
+⚠ `IN0` / `IN1` are kept free: they are the hardware position latch (锁存 A/B), which captures
+an axis position at the signal edge and would make a better home than a `DATUM()` creep.
+
+`homing.x_datum_in = 10` / `y1_datum_in = 11` are now written in `machine-state.json` as the
+**planned** wiring. ⚠ `homing.method` stays `"none"`, so `/api/datum/home` still refuses: the
+numbers are confirmed by an `/api/io/inputs` read on the machine (pass metal through the slot,
+see which input changes), not by this table.
+
+### 17.7 The vendor's initial stop position, carried as the factory default (2026-10-17)
+
+Owner: *"put the factory default in, I will give you the exact one tomorrow, because the
+factory figure counts as real for now."* So `homing.x_stop_from_home_mm = 113.33` and
+`y_stop_from_home_mm = 135.00` now sit in `machine-state.json`, from `贴片机运行参数.txt` via
+`smt_link::udp`'s `as_read()` (11333 / 13500 pulses at that file's 100 pulses/mm).
+
+⚠⚠ **They are not `x_at_home_mm` / `y_at_home_mm`, and that distinction matters tomorrow.**
+These two are where the vendor *parked* the gantry after homing — X 113.33 mm in from the
+right end. `x_at_home_mm` is a machine **coordinate** of the point where the **sensor fires**,
+which needs the frame's origin as well, i.e. the stroke. They stay `0.0`.
+
+⚖ The owner's own reading off this console with the gantry parked there
+(`gantry.park_x_mm 557.0`, `park_y_mm 118.1`) agrees on X to ~0.3 mm against a ~670 mm stroke,
+and differs on Y by ~17 mm. ⚠ Nothing applies either figure yet — a post-home park move needs
+a home first, and that needs the sensors on the ZMC.

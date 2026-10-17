@@ -114,9 +114,14 @@ seed when it runs.
 shared Y, after an unexplained 70.88 mm jump from nozzle 8 — so they carry a different
 `offset_source` string. This machine has 8 heads fitted, so in practice they are unused.
 
-⚠ **The per-nozzle Y spread (±0.25 mm) is deliberately NOT seeded.** Its sign against the
-console's Y axis is unestablished; a sign error would double the error rather than remove
-it, so `offset_y_mm` stays `0.0` until the camera measures it.
+**The per-nozzle Y column is seeded too** (owner, 2026-10-17: the factory figures count as
+real until he measures his own), as `Y1 − YN` — the same convention the X column uses:
+0, −0.05, 0.20, 0.15, −0.25, −0.05, 0.25, −0.05, then −3.31 for nozzles 9–12.
+
+⚠ **Its sign against the console's Y axis is not established**, only its consistency with
+the X column. A nozzle landing 0.5 mm out in Y where the file says 0.25 means the sign is
+inverted. The spread is ±0.25 mm, so the cost of being wrong is small and the bottom-camera
+wizard overwrites it either way.
 
 `POST /api/calibration/seed-from-factory` re-seeds on demand and **skips every nozzle the
 operator has measured**. It moves nothing and energises nothing.

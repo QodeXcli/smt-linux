@@ -51,8 +51,8 @@
                },
     "homing":  {
                    "method":  "none",
-                   "x_datum_in":  null,
-                   "y1_datum_in":  null,
+                   "x_datum_in":  10,
+                   "y1_datum_in":  11,
                    "x_datum_mode":  3,
                    "y_datum_mode":  3,
                    "search_speed":  20000,
@@ -60,6 +60,8 @@
                    "search_max_mm":  750.0,
                    "x_at_home_mm":  0.0,
                    "y_at_home_mm":  0.0,
+                   "x_stop_from_home_mm":  113.33,
+                   "y_stop_from_home_mm":  135.0,
                    "mark_recover_max_mm":  30.0
                }
 }

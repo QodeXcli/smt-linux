@@ -312,8 +312,13 @@ $homingCfg = @{
     # x_datum_in is the upper sensor (head at the end of the beam), y1_datum_in the lower
     # one (end of the right rail). Wiring: brown +24V, blue 0V with the ZMC's input common,
     # black to the input, pink (L) left open = dark-ON - and never to 0V.
-    x_datum_in = $null
-    y1_datum_in = $null
+    # 2026-10-17: the planned wiring, given to the owner off the controller manual -
+    # upper sensor (head at the end of the beam) to IN10, lower sensor (end of the right
+    # rail) to IN11, both on the board's IN8..IN15 block, blues on that block's two EGND
+    # pins. ⚠ Not yet confirmed by an /api/io/inputs read on the machine, which is why
+    # method stays "none" and /api/datum/home still refuses.
+    x_datum_in = 10
+    y1_datum_in = 11
     # DATUM mode passed to the controller. The ZBasic DATUM() modes are in the RTSys
     # help; 3 / 4 are the datum-switch searches (negative / positive direction) and
     # 5 / 6 add the drive's Z pulse after the switch. ⚠ Not verified on this unit:
@@ -327,9 +332,26 @@ $homingCfg = @{
     # server stops the axis and goes to the safe state, rather than letting an axis
     # with no travel limit of its own run into the end stop.
     search_max_mm = 750.0
-    # Where the switches are in this machine's coordinates, once homed.
+    # Where the switches are in this machine's coordinates, once homed. ⚠ Still 0.0:
+    # these are COORDINATES, so each needs the sensor point AND the frame's origin, and
+    # the owner measures both tomorrow. Not the same thing as the two factory figures
+    # below - see the comment there.
     x_at_home_mm = 0.0
     y_at_home_mm = 0.0
+    # The vendor's INITIAL STOP POSITION, from the machine's own 贴片机运行参数.txt and
+    # uploaded by the vendor software as `51...S` / `52...S` (smt_link::udp as_read():
+    # 11333 and 13500 pulses at the file's 100 pulses/mm). Carried here as the factory
+    # default at the owner's instruction, 2026-10-17.
+    #
+    # ⚠ This is where the vendor PARKED the gantry after homing, not where the sensor
+    # fires: X 113.33 mm in from the right end, Y 135.00 mm. The owner's own reading off
+    # this console with the gantry parked there (gantry.park_x_mm 557.0, park_y_mm 118.1)
+    # agrees on X to ~0.3 mm against a ~670 mm stroke and differs on Y by ~17 mm.
+    # ⚠ Nothing applies these yet: a post-home park move needs a home first, and that
+    # needs the sensors on the ZMC. Recorded so tomorrow's measurement is a CHECK on a
+    # migrated figure rather than a number from nothing.
+    x_stop_from_home_mm = 113.33
+    y_stop_from_home_mm = 135.00
     # Camera datum recovery: the largest offset from the reference mark that will be
     # accepted. A mark inside the top camera's field cannot be further away than this,
     # so a larger figure means the detection or the calibration is wrong.
@@ -376,7 +398,7 @@ if (Test-Path $stateFile) {
             foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
             }
-            foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm') {
+            foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm', 'x_stop_from_home_mm', 'y_stop_from_home_mm') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [double]$loaded.homing.$k }
             }
         }
@@ -429,14 +451,30 @@ $nozzleLetters = @{
 #   - nozzles 9-12 are nominal IN THE FACTORY FILE ITSELF: they step by exactly
 #     22.00 mm and share one Y to two decimals, with an unexplained 70.88 mm jump
 #     from nozzle 8. This machine has 8 heads fitted, so they are seeded and marked.
-#   - the per-nozzle Y spread (±0.25 mm) is NOT seeded: its sign against this UI's
-#     Y axis is unestablished, and a sign error would double the error rather than
-#     remove it. 0.0 is the safer seed; the bottom-camera wizard measures the truth.
+#   - the per-nozzle Y column is seeded too, in $factoryNozzleOffsetsY below, with
+#     the sign caveat recorded there.
 #   - head 5 carried no nozzle in xzsj.txt and is the one outlier in the 2026-09-09
 #     panel readings.
 $factoryNozzleOffsetsX = @{
     1 = 0.00; 2 = 22.25; 3 = 44.20; 4 = 66.10; 5 = 86.70; 6 = 109.60;
     7 = 133.20; 8 = 154.80; 9 = 225.68; 10 = 247.68; 11 = 269.68; 12 = 291.68
+}
+
+# The Y column of the same factory table, as Y1 - YN, i.e. the SAME convention the X
+# column above uses (X1 - XN). Added 2026-10-17 at the owner's instruction: the factory
+# figures count as real until he measures his own.
+#
+# ⚠ The spread is only ±0.25 mm and its SIGN against this console's Y axis is not
+# established - it is consistent with the X column, which is the best that can be said.
+# If a nozzle lands 0.5 mm off in Y where the file says 0.25, the sign is inverted; the
+# bottom-camera wizard measures it properly and overwrites this.
+# ⚠ Nozzles 9-12 share one Y in the file (-348.15 against nozzle 1's -351.46), which is
+# the same "nominal, untaught" signature as their exact 22.00 mm X pitch.
+# ⚠ Head 5 carried no nozzle in xzsj.txt and is the outlier in the 2026-09-09 panel
+# readings (-353.01 there against -351.21 in the file).
+$factoryNozzleOffsetsY = @{
+    1 = 0.00; 2 = -0.05; 3 = 0.20; 4 = 0.15; 5 = -0.25; 6 = -0.05;
+    7 = 0.25; 8 = -0.05; 9 = -3.31; 10 = -3.31; 11 = -3.31; 12 = -3.31
 }
 
 # What a seeded nozzle's offset_source says. Kept apart from "nominal 20 mm pitch"
@@ -1604,11 +1642,12 @@ while ($listener.IsListening) {
                     $letter = $nozzleLetters[$i]
                     # Seeded from the factory head table, not from an invented pitch.
                     $pitchOffset = if ($factoryNozzleOffsetsX.ContainsKey($i)) { [double]$factoryNozzleOffsetsX[$i] } else { ($i - 1) * 22.0 }
+                    $yOffset = if ($factoryNozzleOffsetsY.ContainsKey($i)) { [double]$factoryNozzleOffsetsY[$i] } else { 0.0 }
                     $nozzlesObj["$i"] = @{
                         id = $i
                         letter = $letter
                         offset_x_mm = [Math]::Round($pitchOffset, 3)
-                        offset_y_mm = 0.0
+                        offset_y_mm = [Math]::Round($yOffset, 3)
                         wobble_um = $null
                         wobble_phase_deg = $null
                         focus_z_steps = 600
@@ -1653,8 +1692,7 @@ while ($listener.IsListening) {
                 }
                 if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
                 $n.offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)
-                # Y is deliberately not seeded - see $factoryNozzleOffsetsX.
-                $n.offset_y_mm = 0.0
+                $n.offset_y_mm = [Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)
                 $n.offset_source = (Get-FactoryOffsetSource $i)
                 $n.calibrated = $false
                 $seeded += $i

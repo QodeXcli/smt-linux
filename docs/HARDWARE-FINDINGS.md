@@ -3455,40 +3455,79 @@ not yet checked is that the two pass close enough (the sheet allows 1–40 mm, m
 dependent) as the head arrives. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
 actuated every cycle.
 
-### 19 The gantry's real speed ceiling is the controller, not the servo (2026-10-17)
+### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
-Owner: *"three thousand revolutions is our speed ceiling"* — the `ECMA-C20604RS`'s rated
-speed, 3000 rpm. ⚖ That is a motor figure, and a step/direction axis has **two** velocity
+Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,
+3000 rpm. ⚖ That is a motor figure, and a step/direction axis has **two** velocity
 ceilings. The lower one wins:
 
-| ceiling | arithmetic | with the measured numbers |
-|---|---|---|
-| motor | `rpm / 60 × mm per rev` | `3000/60 × 20` = **1000 mm/s** |
-| controller | `max pulse rate ÷ pulses per mm` | `500 000 ÷ 5000` = **100 mm/s** |
+| ceiling | arithmetic |
+|---|---|
+| motor | `rpm / 60 × mm per rev` |
+| controller | `max pulse rate ÷ pulses per mm` |
 
-⚠⚠ **So the axis tops out at 100 mm/s, a tenth of what the servo can turn, and the limit is
-the pulse rate rather than the mechanics.** The `ZMC`'s line-driver output runs at 500 kpps
-(§11.2); at `P1-44/P1-45 = 128/10`, the drive's factory default, one revolution is 100 000
-command pulses, which with the measured 20 mm lead is 5000 pulses/mm (§16.3, the 2026-10-06
-ruler run). Reaching 3000 rpm would need 5 Mpps, ten times what the controller emits.
+⚠⚠ **This section first claimed the machine was locked at 100 mm/s, a tenth of the servo.
+That was wrong, and it is corrected here rather than quietly rewritten.** The 100 mm/s
+came from `P1-44/P1-45 = 128/10` and the 5000 pulses/mm of the **bench rail** (§16.3), and
+was carried over to the machine without evidence. The owner then stated (2026-10-17) that
+**all three gantry axes are set to `128/1`**, which is a different machine entirely. The
+error is recorded because a reader acting on the first version would have coarsened the
+gear tenfold for nothing.
 
-✓ **The fix is the drive's electronic gear, not the software.** At **500 pulses/mm** the
-pulse rate reaches the motor's rated speed exactly, and the resolution becomes 2 µm per
-pulse — still far finer than this machine places, and four times finer than the legacy
-software's own 10 µm command step. Modelled in `smt_planner::limits::AxisDrive`, which
-reports which ceiling binds and what the coarser gear would cost.
+#### What `128/1` actually gives
 
-⚠ **Measured on the bench rail, not on the machine's own X or Y.** The 20 mm lead and the
-5000 pulses/mm come from the separate Delta rail (§16.3, and the owner's 2026-10-06 note that
-it is not attached to the machine). The arithmetic holds for any axis; the numbers must be
-re-measured per axis before they drive anything.
+`1 280 000` internal counts per revolution divided by a gear of `128` is **10 000 command
+pulses per motor revolution**. At the rated 3000 rpm — 50 rev/s — the drive therefore wants
+`50 × 10 000` = **500 000 pulses/s**, and the `ZMC`'s line-driver output delivers exactly
+**500 kpps** (§11.2).
 
-⚠⚠ **Changing `P1-44`/`P1-45` is a drive parameter write and needs the owner's word.** And
-Y1 and Y2 must end up **byte-identical**: a mismatch twists the gantry and nothing on this
-machine detects racking (§3).
+✓✓ **The two ceilings coincide exactly, and — the useful part — they coincide for any
+mechanical lead.** Let the lead be `L` mm/rev. The motor ceiling is `50 × L` mm/s. The
+scale is `10 000 / L` pulses/mm, so the controller ceiling is `500 000 ÷ (10 000 / L)`
+= `50 × L` mm/s. Identical, whatever `L` is. **So this gear can be called optimal without
+knowing the machine's lead**, which is exactly the number nobody has measured.
+
+With the 20 mm lead measured on the bench rail, both come to 1000 mm/s and the scale is
+500 pulses/mm — which is what `autorun.bas` already carries, from an independent route.
+
+#### The 17-bit trap, and why it does not apply here
+
+⚠ A reader reaching for the motor's encoder depth at this point gets the wrong answer. The
+`ECMA-C20604RS` is **incremental 17-bit**, 131 072 counts/rev (§ the `ECMA` naming table) —
+and that figure plays **no part** in the gear arithmetic. The drive's own citation settles
+it: *"the `ASDA-A2`'s internal encoder unit is **1 280 000 pulse/rev, fixed**, whatever the
+motor's own encoder bit depth"* (MANUAL §7.6; `P1-44`/`P1-45` at p. 8-69), already recorded
+above in the gear-ratio section. `P1-44/P1-45 = 1 280 000 / P`, so `128/1` gives
+`P = 1 280 000 × 1 / 128` = **10 000**, and `128/10` gives 100 000 — which is exactly the
+figure the bench rail's 2026-10-06 run was read against.
+
+Substituting 131 072 instead would give 1 024 pulses/rev, about 51 kpps at rated speed and
+tenfold headroom, and would make this section's conclusion wrong. It is the motor's number,
+not the drive's.
+
+⚠ This holds because these are **Delta** drives. `P1-44`/`P1-45` do not exist on a `PS100`,
+so the owner setting them on three axes is itself evidence that all three gantry axes are
+Delta — consistent with `CLAUDE.md`'s 2026-10-16 correction, though not a statement of it.
+
+#### Why neither direction is an improvement
+
+* **Coarser** (fewer pulses/mm): the controller gains headroom it cannot use, because the
+  motor still stops at 3000 rpm. No speed, less resolution.
+* **Finer** (more pulses/mm): the pulse rate becomes the limit and the axis falls behind
+  the servo — the bench rail's state.
+
+So `P1-44/P1-45` is **not** a parameter to change on this machine. Modelled in
+`smt_planner::limits::AxisDrive`, which reports which ceiling binds and what a change
+would cost.
+
+⚠ **Which drive sits on X, Y1 and Y2 is worth confirming.** `CLAUDE.md`'s latest dated
+correction (2026-10-16) says the Delta `ASD-A2-0421-L` units are fitted and `ZMC`-driven;
+earlier entries describe `PS100` units. The owner setting `P1-44`/`P1-45` on three axes is
+a Delta parameter on three axes, which supports the 2026-10-16 reading, but it has not been
+stated outright.
 
 ⚠ **Velocity is not the number that decides cycle time.** Acceleration is, on the move
 lengths this machine makes: reaching 1000 mm/s within a 50 mm hop needs about 10 m/s², and
-below that the axis never reaches its top speed at all, so raising the ceiling buys nothing.
-`AxisDrive` therefore offers **no** conversion into `MotionLimits` — the planner's limits
-stay non-authoritative until the acceleration is measured on the machine.
+below that the axis never reaches its top speed at all, so the ceiling is not what is
+costing time. `AxisDrive` therefore offers **no** conversion into `MotionLimits` — the
+planner's limits stay non-authoritative until the acceleration is measured on the machine.

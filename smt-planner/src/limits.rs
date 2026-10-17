@@ -293,15 +293,15 @@ mod tests {
         assert_eq!(Axis::X.unit(), "mm");
     }
 
-    /// The machine as it stands on 2026-10-17, using the numbers that are measured:
-    /// 20 mm/rev and 5000 pulses/mm from the 2026-10-06 ruler run, the ZMC's 500 kpps
-    /// line-driver rate, and the owner's 3000 rpm.
+    /// The **bench rail**, at `P1-44/P1-45 = 128/10`: 20 mm/rev and 5000 pulses/mm from
+    /// the 2026-10-06 ruler run, the ZMC's 500 kpps, and the motor's 3000 rpm.
     ///
-    /// ⚠ The lead and the scale were measured on the bench rail, not on the machine's
-    /// own X or Y. The ARITHMETIC here holds for any axis; the numbers must be
-    /// re-measured per axis before they drive anything.
+    /// ⚠ This is NOT the machine's gantry, whose three axes the owner stated are set to
+    /// `128/1` — see `the_gantry_gear_sits_exactly_on_the_crossover` below. Keeping both
+    /// cases here is deliberate: the difference between them is a factor of ten in top
+    /// speed, and this session first reported the bench rail's figure as the machine's.
     #[test]
-    fn the_factory_gear_makes_the_controller_the_limit_not_the_servo() {
+    fn the_bench_rails_fine_gear_makes_the_controller_the_limit_not_the_servo() {
         let axis = AxisDrive {
             motor_rpm_max: 3_000.0,
             mm_per_rev: 20.0,
@@ -322,8 +322,16 @@ mod tests {
         assert!(axis.describe().contains("thrown away"));
     }
 
+    /// The machine's gantry, which the owner states is at `P1-44/P1-45 = 128/1` on all
+    /// three axes: 10 000 command pulses per revolution, so at the rated 50 rev/s the
+    /// drive wants exactly the 500 kpps the ZMC emits. The two ceilings meet.
+    ///
+    /// ⚠ 10 000 comes from `P1-44/P1-45 = 1 280 000 / P` — the ASDA-A2's **fixed**
+    /// internal unit, which is NOT the motor's 17-bit encoder depth
+    /// (`docs/HARDWARE-FINDINGS.md` §19, citing the Delta manual §7.6). Substituting
+    /// 131 072 there gives 1 024 pulses/rev and a different conclusion entirely.
     #[test]
-    fn a_coarse_enough_gear_puts_the_limit_back_on_the_mechanics() {
+    fn the_gantry_gear_sits_exactly_on_the_crossover() {
         let axis = AxisDrive {
             motor_rpm_max: 3_000.0,
             mm_per_rev: 20.0,
@@ -335,6 +343,53 @@ mod tests {
         assert!((axis.v_max_mm_s() - 1_000.0).abs() < 1e-9);
         assert!((axis.speed_lost_factor() - 1.0).abs() < 1e-9);
         assert!(axis.describe().contains("mechanics are the limit"));
+    }
+
+    /// The result that makes the gantry gear defensible without the one number nobody
+    /// has measured: at 10 000 pulses per revolution and 500 kpps, the motor ceiling and
+    /// the pulse ceiling are equal **for every mechanical lead**.
+    ///
+    /// motor: `50 × L`.  controller: `500 000 ÷ (10 000 / L)` = `50 × L`.
+    ///
+    /// So the lead cancels, and no measurement of it can make this gear the wrong one.
+    #[test]
+    fn at_this_gear_the_two_ceilings_agree_whatever_the_lead_turns_out_to_be() {
+        for lead in [2.0_f64, 5.0, 10.0, 16.0, 20.0, 25.0, 40.0] {
+            let axis = AxisDrive {
+                motor_rpm_max: 3_000.0,
+                mm_per_rev: lead,
+                // 10 000 command pulses per revolution is what 128/1 gives, whatever the
+                // lead; the pulses/mm that implies moves with the lead.
+                pulses_per_mm: 10_000.0 / lead,
+                controller_max_pps: 500_000.0,
+            };
+
+            assert!(
+                (axis.motor_limited_mm_s() - axis.pulse_limited_mm_s()).abs() < 1e-6,
+                "lead {lead}: motor {} vs pulse {}",
+                axis.motor_limited_mm_s(),
+                axis.pulse_limited_mm_s()
+            );
+            assert!((axis.speed_lost_factor() - 1.0).abs() < 1e-9, "lead {lead}");
+            assert!((axis.v_max_mm_s() - 50.0 * lead).abs() < 1e-6, "lead {lead}");
+        }
+    }
+
+    /// Coarsening the gear past the crossover buys no speed at all — the motor still
+    /// stops at its rated rpm — and costs resolution. The pair of assertions is the
+    /// argument for leaving P1-44/P1-45 alone.
+    #[test]
+    fn going_coarser_than_the_crossover_buys_nothing_and_costs_resolution() {
+        let at_crossover = AxisDrive {
+            motor_rpm_max: 3_000.0,
+            mm_per_rev: 20.0,
+            pulses_per_mm: 500.0,
+            controller_max_pps: 500_000.0,
+        };
+        let coarser = AxisDrive { pulses_per_mm: 100.0, ..at_crossover };
+
+        assert!((coarser.v_max_mm_s() - at_crossover.v_max_mm_s()).abs() < 1e-9, "no speed gained");
+        assert!(coarser.mm_per_pulse() > at_crossover.mm_per_pulse(), "resolution is lost");
     }
 
     #[test]

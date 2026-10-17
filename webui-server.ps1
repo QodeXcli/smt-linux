@@ -262,6 +262,12 @@ $gantryCfg = @{
     # X 113.33 from the right end, Y 135, within ~10 mm).
     park_x_mm = 557.0
     park_y_mm = 118.1
+    # Vision datum: a fixed round mark on the frame, seen by the top camera. mark_* is its
+    # position in this machine's coordinates (taught once); cam_* is how the mark moves in
+    # the top-camera preview (960x640 px) per +1 mm of gantry X and Y (measured by the UI).
+    mark_x_mm = $null
+    mark_y_mm = $null
+    cam_xx = $null; cam_xy = $null; cam_yx = $null; cam_yy = $null
 }
 
 # Head configuration (machine-state.json "head"). This machine has 8 nozzles fitted
@@ -295,6 +301,9 @@ if (Test-Path $stateFile) {
             if ($loaded.gantry.racking_limit_mm) { $gantryCfg.racking_limit_mm = [double]$loaded.gantry.racking_limit_mm }
             if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
+            foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy') {
+                if ($null -ne $loaded.gantry.$k) { $gantryCfg[$k] = [double]$loaded.gantry.$k }
+            }
         }
         if ($loaded.head) {
             if ($loaded.head.nozzle_count) { $headCfg.nozzle_count = [Math]::Max(1, [Math]::Min(12, [int]$loaded.head.nozzle_count)) }
@@ -333,6 +342,7 @@ $machineState = [hashtable]::Synchronized(@{
     # a separate, stricter state: ZMC connected and Y2 direction verified.
     gantry_enabled = $false
     y2_locked = $false
+    gantry_cfg = $gantryCfg
     gantry_board_init = $false
     following_error_mm = @{}
     racking_mm = $null
@@ -838,6 +848,46 @@ while ($listener.IsListening) {
             }
             Sync-Hardware-State
             $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+            Send-Json $machineState
+            continue
+        }
+
+        # Top-camera scale: px shift of the mark per +1 mm X and per +1 mm Y.
+        if ($urlPath -eq "/api/topcam/cal" -and $method -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "Bad calibration data"; continue }
+            $det = [double]$b.xx * [double]$b.yy - [double]$b.yx * [double]$b.xy
+            if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Camera calibration rejected: X and Y shifts are parallel or too small"; continue }
+            $gantryCfg.cam_xx = [double]$b.xx; $gantryCfg.cam_xy = [double]$b.xy
+            $gantryCfg.cam_yx = [double]$b.yx; $gantryCfg.cam_yy = [double]$b.yy
+            $machineState.last = ("Top camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
+            Sync-Hardware-State
+            Send-Json $machineState
+            continue
+        }
+
+        # The camera is centred on the reference mark now: remember where that is.
+        if ($urlPath -eq "/api/refmark/set-here") {
+            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+            Sync-Hardware-State
+            $gantryCfg.mark_x_mm = [double]$machineState.x
+            $gantryCfg.mark_y_mm = [double]$machineState.y
+            $machineState.last = "Reference mark taught at X=" + $gantryCfg.mark_x_mm + " Y=" + $gantryCfg.mark_y_mm + " mm"
+            Send-Json $machineState
+            continue
+        }
+
+        # The camera is centred on the reference mark now: correct the datum so that this
+        # position reads as the taught mark position. Reports the correction.
+        if ($urlPath -eq "/api/datum/from-mark") {
+            if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet"; continue }
+            if (-not (Test-GantryReady)) { continue }
+            Sync-Hardware-State
+            $ex = [Math]::Round([double]$machineState.x - $gantryCfg.mark_x_mm, 3)
+            $ey = [Math]::Round([double]$machineState.y - $gantryCfg.mark_y_mm, 3)
+            Set-Datum $gantryCfg.mark_x_mm $gantryCfg.mark_y_mm
+            Sync-Hardware-State
+            $machineState.last = "Datum refined on the reference mark (correction X $ex mm, Y $ey mm)"
             Send-Json $machineState
             continue
         }

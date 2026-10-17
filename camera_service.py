@@ -60,6 +60,44 @@ camera_state = {
 
 lock = threading.Lock()
 
+# Top camera reference-mark detection (used to refine the gantry datum).
+# Works on the 960x640 preview; offsets are in those pixels, positive = right / down.
+# The mark is any fixed round feature on the frame (screw head, hole, round sticker): the
+# round blob closest to the image centre wins.
+top_mark = {"detected": False, "dx_px": 0.0, "dy_px": 0.0, "r_px": 0.0, "t": 0.0}
+
+def detect_round_mark(gray):
+    h, w = gray.shape[:2]
+    cx, cy = w / 2.0, h / 2.0
+    blur = cv2.GaussianBlur(gray, (9, 9), 2)
+    best = None
+    circles = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=1.2, minDist=30,
+                               param1=100, param2=35, minRadius=6, maxRadius=int(min(w, h) * 0.35))
+    if circles is not None:
+        for x, y, r in circles[0]:
+            d = (x - cx) ** 2 + (y - cy) ** 2
+            if best is None or d < best[3]:
+                best = (float(x), float(y), float(r), d)
+    if best is None:
+        # Fallback: the roundest high-contrast blob, by Otsu threshold in both polarities.
+        for inv in (cv2.THRESH_BINARY, cv2.THRESH_BINARY_INV):
+            _, th = cv2.threshold(blur, 0, 255, inv | cv2.THRESH_OTSU)
+            cnts, _ = cv2.findContours(th, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            for c in cnts:
+                a = cv2.contourArea(c)
+                if a < 100 or a > w * h * 0.3:
+                    continue
+                per = cv2.arcLength(c, True)
+                if per == 0 or 4 * np.pi * a / (per * per) < 0.75:
+                    continue
+                (x, y), r = cv2.minEnclosingCircle(c)
+                d = (x - cx) ** 2 + (y - cy) ** 2
+                if best is None or d < best[3]:
+                    best = (float(x), float(y), float(r), d)
+    if best is None:
+        return {"detected": False, "dx_px": 0.0, "dy_px": 0.0, "r_px": 0.0}
+    return {"detected": True, "dx_px": round(best[0] - cx, 2), "dy_px": round(best[1] - cy, 2), "r_px": round(best[2], 2)}
+
 def send_udp(ip, port, cmd):
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -150,6 +188,14 @@ class CameraWorker(threading.Thread):
                     color_img = cv2.cvtColor(preview, cv2.COLOR_GRAY2BGR)
                     ch, cw = color_img.shape[:2]
                     cx, cy = cw // 2, ch // 2
+                    with lock:
+                        camera_state["top"]["gray"] = preview
+                        mk = dict(top_mark)
+                    # Show the last detected mark for 1.5 s.
+                    if mk["detected"] and time.time() - mk["t"] < 1.5:
+                        mx, my = int(cx + mk["dx_px"]), int(cy + mk["dy_px"])
+                        cv2.circle(color_img, (mx, my), max(4, int(mk["r_px"])), (0, 0, 255), 2)
+                        cv2.drawMarker(color_img, (mx, my), (0, 0, 255), cv2.MARKER_CROSS, 16, 2)
                     
                     # Top camera crosshair
                     cv2.line(color_img, (cx, 0), (cx, ch), (0, 255, 120), 1)
@@ -337,6 +383,23 @@ class StreamHandler(BaseHTTPRequestHandler):
             with lock:
                 off = camera_state["bottom"]["offset"]
             self.wfile.write(json.dumps(off).encode('utf-8'))
+            return
+
+        # Top camera: find the reference mark nearest the image centre.
+        if path == "/api/vision/top-mark":
+            with lock:
+                gray = camera_state["top"].get("gray")
+                online = camera_state["top"]["online"]
+            res = {"detected": False, "dx_px": 0.0, "dy_px": 0.0, "r_px": 0.0, "online": online}
+            if gray is not None:
+                res.update(detect_round_mark(gray))
+                with lock:
+                    top_mark.update(res)
+                    top_mark["t"] = time.time()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(res).encode('utf-8'))
             return
 
         # 4. Snapshots

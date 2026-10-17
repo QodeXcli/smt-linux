@@ -300,9 +300,18 @@ $gantryCfg = @{
 # Nothing here is measured. Every value is a placeholder until it is set on the
 # machine, which is why `method` starts at "none" and /api/datum/home refuses and
 # names what is missing rather than guessing a direction.
+#
+# ⚠ The sensors themselves are on the machine (HARDWARE-FINDINGS.md 17.5, owner 2026-10-17):
+# two AOMINGGS EE-SX672-WR slot photomicrosensors on the right-hand side - the upper one sees
+# the head at the end of the beam (X), the lower one the end of the right rail (Y). One per
+# axis, which is what a homing cycle needs. There is no second sensor at either opposite end
+# and none on the left Y side, so nothing here can square the gantry or enforce a travel limit.
 $homingCfg = @{
     method = "none"                  # "none" | "switch"
     # ZMC input numbers carrying the home switches (IN0..IN23). $null = not wired.
+    # x_datum_in is the upper sensor (head at the end of the beam), y1_datum_in the lower
+    # one (end of the right rail). Wiring: brown +24V, blue 0V with the ZMC's input common,
+    # black to the input, pink (L) left open = dark-ON - and never to 0V.
     x_datum_in = $null
     y1_datum_in = $null
     # DATUM mode passed to the controller. The ZBasic DATUM() modes are in the RTSys

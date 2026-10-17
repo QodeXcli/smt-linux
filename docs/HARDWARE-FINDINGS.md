@@ -3087,13 +3087,68 @@ that is a second decision, nothing here does it, and **racking stays undetected*
 - `/api/datum/home` and `/api/datum/recover-from-mark`, and the Persian explanation of both in
   the operator UI.
 
+### ✓✓ 17.5 The sensors, identified by the owner — 2026-10-17
+
+Owner, asked which home switches the machine has and where: **two**, both on the **right-hand
+side** of the gantry.
+
+| position | what it sees | the axis it homes |
+|---|---|---|
+| upper | **the head** reaching the end of the beam | **X** |
+| lower | **the end of travel** of the right rail | **Y** |
+
+✓✓ That is one home sensor per axis — exactly the two signals 17.3(a) needs, and they are
+already on the machine. ⚠ An earlier reading in this thread took them for the two ends of one
+rail; the owner's description corrects it, and the corrected reading is the better one.
+
+⚠ What the machine still does **not** have: a second sensor at the opposite end of either axis
+(so no end-of-travel limit the controller can enforce, in either direction, on either axis),
+and **no sensor on the left-hand Y side** — so a homing cycle homes the gantry and cannot
+square it. **Racking stays undetected.**
+
+#### Part: `AOMINGGS` `EE-SX672-WR`, four wires
+
+A clone of the Omron `EE-SX67` slot photomicrosensor. The owner confirms a four-core lead in
+**pink, brown, blue, black**, which is the Omron series' own colour code:
+
+| wire | function |
+|---|---|
+| brown | `+V`, 5–24 VDC |
+| blue | `0V` |
+| black | output — **NPN open collector**, 100 mA max |
+| pink | `L` terminal, mode select: **open = dark-ON**, tied to **brown** = light-ON |
+
+⚠⚠ The pink `L` wire must **never** go to `0V`. Unused, it is cut at the base and insulated,
+or it picks up noise (Omron's own note).
+
+Planned wiring to the controller: brown → `+24V`, blue → `0V` common with the `ZMC`'s input
+common, black → one of `IN0`–`IN23`, pink open.
+
+⚠⚠ **Two things are checked with a meter before anything is connected**, because this is a
+clone and not the Omron part, and because a third-party listing of this very model number
+calls it PNP while Omron's own ordering table puts it in the NPN column (the `-P` suffix is
+Omron's PNP variant):
+
+1. Power the sensor from 24 V, put a flag in the slot, and see whether **black** goes to
+   **blue** (NPN, sinking) or to **brown** (PNP, sourcing).
+2. The `ZMC303X`'s own input type — sinking or sourcing — and its input common, from the
+   `ZMC303X` manual. §15.1 established the `ZMC`'s general *outputs* are NPN; its *inputs*
+   are not established in this record.
+
+Once both are answered, `homing.x_datum_in` and `homing.y1_datum_in` in `machine-state.json`
+take the two input numbers and `homing.method` becomes `"switch"`.
+
 ### Still open after this section
 
-1. ⚠⚠ **Where do the X / Y home switches physically terminate on the vendor board, and what
-   type are they** (NPN / PNP, NO / NC)? The rewire in 17.3(a) cannot be scoped without it.
-2. ⚠ The `DATUM()` mode table and the completed-datum status bit, from the RTSys help, checked
+1. ✓ ~~Where do the X / Y home switches terminate, and what type are they?~~ **Answered in
+   §17.5** for the type and the roles. ⚠ Where their leads terminate **today** (presumed the
+   vendor gantry board) is still unconfirmed, and the vendor board loses them when they move.
+2. ⚠⚠ The two meter checks in §17.5 — sensor output polarity, and the `ZMC`'s input type.
+3. ⚠ The `DATUM()` mode table and the completed-datum status bit, from the RTSys help, checked
    against this unit.
-3. ⚠ `500 pulses/mm` against a ruler — unchanged from §16.4, and it scales every homed
+4. ⚠ The search direction and the machine coordinate of each sensor (`x_at_home_mm`,
+   `y_at_home_mm`), measured once against a corner reference.
+5. ⚠ `500 pulses/mm` against a ruler — unchanged from §16.4, and it scales every homed
    coordinate.
 
 ⚠ **Standing residuals, because this is a motion path:** a homing search is an unbounded move

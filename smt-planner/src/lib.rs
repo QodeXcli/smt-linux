@@ -58,11 +58,13 @@ pub mod moves;
 pub mod batch;
 pub mod checkpoint;
 pub mod cycle;
+pub mod eligibility;
 pub mod execution;
 pub mod fiducial;
 pub mod planner;
 pub mod program;
 
+pub use eligibility::{EligibilityMap, EligibilityView, FeederEligibility};
 pub use limits::MotionLimits;
 pub use planner::{Plan, PlanDefect, Planner};
 pub use program::{MotionProgram, PlannedOp};

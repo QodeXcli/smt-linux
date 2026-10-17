@@ -3128,6 +3128,35 @@ measured: the strokes (`680` / `520` mm) and `500 pulses/mm`. The sensor gives a
 measurement after the first successful home settles both — and it is the same measurement §16.4
 and `CAPABILITY-GAP.md` have been asking for since 2026-10-05.
 
+#### ⚖ The home point looks like the **vendor's initial stop position** — a lead, 2026-10-17
+
+Owner, approximate and to be measured exactly: the home point is *"about 12 cm in from the
+extreme right, and about 15 cm to the left"*.
+
+⚖ Those are the two numbers this project already holds. `smt_link::udp`'s `as_read()` carries
+the vendor's **initial stop position** from `贴片机运行参数.txt` as **X `113.33` mm** and
+**Y `135.00` mm** — the only two values the vendor scales before uploading them as `51…S` /
+`52…S`. `11.33` cm and `13.50` cm against the owner's *"about 12"* and *"about 15"*.
+
+✓ If that holds, it is worth more than a coincidence: `CLAUDE.md` has carried *"a gantry that
+homes and does not know where to stop is exactly what its absence produces"* since the
+ok-handshake push was found (§10.37). The sensors' home point being that same point would mean
+the migrated figure can **be** `x_at_home_mm` / `y_at_home_mm`, and tomorrow's measurement is a
+**check on migrated calibration** rather than a measurement from nothing.
+
+⚠⚠ **Which number belongs to which axis is exactly what is not settled.** The owner's phrasing
+pairs *12 cm* with travel in from the right and *15 cm* with travel to the left; the vendor's
+file pairs `113.33` with **X** and `135.00` with **Y**. Swap them and both axes land ~22 mm
+off their true home. The exact figures must come **named by axis**.
+
+⚠ And measured from the mechanical end stop to the point where the sensor **just fires**, not
+to where the flag sits — those differ by the width of the flag, which on a 5 mm slot sensor is
+not nothing.
+
+⚠ The migrated `113.33` mm was read from a file whose scale was `100 pulses/mm`, where this UI
+now uses `500`. The **millimetre** figure is what is being compared, so the scale does not enter
+the comparison — but it does mean a match here says nothing about which pulse scale is right.
+
 ⚠ Owner's chosen inputs, 2026-10-17: **`IN10`** and **`IN16`**. ✓ Clear of `IN0`/`IN1` (§18.2's
 position latch). ⚠ They sit on **two different 10-pin blocks** (`IN8`–`IN15` and `IN16`–`IN23`),
 each with its own pair of `EGND` pins. ⚠⚠ Which input is X and which is Y is **not written into

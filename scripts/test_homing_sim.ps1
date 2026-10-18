@@ -46,7 +46,7 @@ function New-Sim([hashtable]$o) {
         ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; minH = @{ 0 = 1e9; 1 = 1e9 }; followRedefine = [bool]$o.followRedefine
         darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0
         stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); deadAt = $(if ($o.deadAt) { [double]$o.deadAt } else { 1e9 })
-        sensorMm = 3.0; ppm = $ppm; headDown = [bool]$o.headDown; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
+        sensorMm = 3.0; ppm = $ppm; headDown = [bool]$o.headDown; missingZ = @($o.missingZ); xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
     }
     # h = distance from the home end in mm. Home is in the NEGATIVE controller direction.
     $strokes = @{ 0 = 680.0; 1 = 520.0; 2 = 520.0 }
@@ -161,7 +161,7 @@ $script:simHeadReplies = New-Object System.Collections.Queue
 function Send-Head-Udp([string]$c) {
     [void]$sim.log.Add("HEAD:$c")
     # The head board answers its reset with one zN per fitted nozzle, then P.
-    if ($c -eq "101w") { for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $script:simHeadReplies.Enqueue("z$n") }; $script:simHeadReplies.Enqueue("P") }
+    if ($c -eq "101w") { for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($sim.missingZ -notcontains $n) { $script:simHeadReplies.Enqueue("z$n") } }; $script:simHeadReplies.Enqueue("P") }
     return $true
 }
 function Read-HeadReport { if ($script:simHeadReplies.Count) { return $script:simHeadReplies.Dequeue() } return $null }
@@ -297,6 +297,18 @@ function Nozzle-Run([string]$name, [bool]$headDown, [scriptblock]$expect) {
 }
 Nozzle-Run "nozzle Z with the head board answering" $false { param($why, $z, $sent) $why -eq "" -and $z -eq 600 -and $sent -eq 1 }
 Nozzle-Run "nozzle Z with the head board silent: refused, not recorded" $true { param($why, $z, $sent) $why -like "Head board command not delivered:*" -and $z -eq 0 -and $sent -eq 0 }
+
+# A nozzle whose home sensor does not report in the head reset (nozzle 2 on 2026-10-18): Reset
+# names it, it may move up (with no top bound to refuse it) but never down; the others move.
+$script:sim = New-Sim @{ xStart = 300; yStart = 250; missingZ = @(2) }
+$machineState.z_homed = $false; $machineState.z_unhomed = @()
+$hi = Invoke-HeadInit 5
+$down2 = Move-NozzleZ 2 600; $up2 = Move-NozzleZ 2 -100; $down3 = Move-NozzleZ 3 600
+$ok = $hi.ok -and $hi.msg -like "*NOT homed: nozzle 2 *" -and (@($machineState.z_unhomed) -contains 2) -and $down2 -like "Nozzle 2 did not reach its home sensor*" -and $up2 -eq "" -and [int]$machineState.z_heights["z_2"] -eq 0 -and $down3 -eq "" -and [int]$machineState.z_heights["z_3"] -eq 600
+"{0,-5} {1}" -f $(if ($ok) { "PASS" } else { "FAIL" }), "nozzle 2 does not report home: up only, the others move"
+"      msg='" + $hi.msg + "' down2='" + $down2 + "' up2='" + $up2 + "' z_3=" + $machineState.z_heights["z_3"]
+if (-not $ok) { $script:failures++ }
+$machineState.z_unhomed = @()
 
 "failures: $script:failures"
 exit [int]($script:failures -ne 0)

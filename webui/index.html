@@ -1190,7 +1190,7 @@
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
         <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
-        <button class="btn" onclick="zHomeBoard()">⌂ Reset هد: Home همه‌ی نازل‌ها روی سنسور</button>
+        <button data-motion class="btn" onclick="zHomeBoard()">⌂ Reset هد: Home همه‌ی نازل‌ها روی سنسور</button>
         <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
@@ -1564,26 +1564,24 @@ function renderPowerOnBar(st) {
 // One button (owner, 2026-10-18): when the gantry is not live, Reset arms it first, so this
 // is the one place that asks - the same question the ARM button asks.
 async function pressReset() {
-  // Reset no longer raises the nozzles (102w hangs the head board), so the sweep relies on the
-  // operator's eye. Asked only when the page does not already know every Z is at the top, in
-  // the same one confirm as arming; the answer is recorded as Z zero, like the Z-zero button.
-  const zh = Object.values(machineState.z_heights || {});
-  const zUp = machineState.z_homed && zh.length > 0 && zh.every(v => Number(v) === 0);
-  const needArm = !machineState.armed || !machineState.gantry_enabled;
-  if (needArm || !zUp) {
-    const say = ['ریست: گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.'];
-    if (needArm) say.push('درایوهای X و Y روشن می‌شوند.');
-    if (!zUp) say.push('ریست نازل‌ها را بالا نمی‌برد. با چشم ببینید همهٔ نازل‌ها بالا هستند؛ «OK» یعنی Z همه صفر است.');
-    say.push('دست روی E-Stop باشد. ادامه؟');
-    if (!confirm(say.join('\n'))) return;
-    if (!zUp) await api('/api/head/z-zero-here');
-  }
+  if ((!machineState.armed || !machineState.gantry_enabled)
+      && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
+    // Set only when the head reset failed or a nozzle did not reach its sensor.
+    if (r.home_head_problem) showToast(headResetFa(r.home_head_problem));
   }
   else if (r) logAction(r.last || 'ریست انجام شد.');
+}
+
+// The head reset's outcome in Persian: which nozzles did not reach their home sensor, or why
+// the board did not answer at all.
+function headResetFa(msg) {
+  const m = /NOT homed: nozzle ([\d, ]+)/.exec(msg || '');
+  if (m) return `نازل ${m[1].trim()} در ریست هد به سنسور بالای خود نرسید. سنسور، کابل یا مکانیک آن را ببینید؛ این نازل تا Home نشود فقط بالا می‌رود.\n(${msg})`;
+  return translateRefusal(msg) + '\nبا چشم ببینید همهٔ نازل‌ها بالا هستند.';
 }
 
 // The sensor check, as one press. The controller still has to SEE each input change - a
@@ -1781,7 +1779,9 @@ function axisAlarmFa(msg) {
 }
 
 const REFUSAL_FA = [
-  [/Z home \(102w\) is disabled/, 'Home Z (102w) غیرفعال است: روی این دستگاه برد هد را قفل می‌کند تا برقش قطع و وصل شود (۱۲ محور Z را Home می‌کند و فقط ۸ نازل نصب است). نازل‌ها را با ▲ بالا ببرید و «نازل‌ها بالا هستند (صفر Z)» را بزنید.'],
+  [/did not report its reset/, 'برد هد پایان ریست خود را گزارش نکرد. آدرس 192.168.2.106 باید روی پورت Ethernet 2 کامپیوتر باشد، چون برد گزارش‌هایش را به آن می‌فرستد.'],
+  [/did not reach its home sensor in the last head reset/, 'این نازل در آخرین ریست هد به سنسور بالای خود نرسید، پس ارتفاعش معلوم نیست. تا دوباره Home نشود فقط بالا می‌رود.'],
+  [/Stopped by the operator during the head reset/, 'ریست هد با دکمهٔ توقف متوقف شد. برای ادامه دوباره «⟲ ریست».'],
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
@@ -2553,9 +2553,13 @@ async function allZUpMaster() {
   updateUI(r);
 }
 
-// 102w is refused by the server (it hangs the head board); the button only explains why.
+// The vendor's head reset (parameters + 101w), never 102w, which hangs the head board.
 async function zHomeBoard() {
-  await api('/api/head/z-home');
+  const r = await api('/api/head/z-home');
+  if (r && !r.error) {
+    logAction(r.last || 'ریست هد انجام شد.');
+    if (/NOT homed/.test(r.last || '')) showToast(headResetFa(r.last));
+  }
 }
 
 async function zZeroHere() {
@@ -2807,6 +2811,8 @@ function renderNozzleCards(s) {
   let html = '';
   const zc = (s && s.z_cfg) || { z_pulses_per_mm: 100, z_max_down_mm: 15 };
   const homed = !!(s && s.z_homed);
+  // Nozzles that did not report their home sensor in the last head reset: height unknown.
+  const unhomed = ((s && s.z_unhomed) || []).map(Number);
   for (let i = 1; i <= NOZZLE_COUNT; i++) {
     const letter = NOZZLE_LETTERS[i];
     const isVac = !!v[`v_${i}`];
@@ -2827,7 +2833,7 @@ function renderNozzleCards(s) {
         
         <!-- Height & Rotation Readout -->
         <div style="font-size:12px;color:var(--dim);display:flex;justify-content:space-between;background:#090d13;padding:5px 8px;border-radius:6px">
-          <span>Z: <b style="color:#fff">${homed ? zMm.toFixed(2) + ' / ' + zc.z_max_down_mm + ' mm' : 'نامعلوم'}</b></span>
+          <span>Z: <b style="color:#fff">${unhomed.includes(i) ? '<span style="color:var(--bad)">Home نشد</span>' : (homed ? zMm.toFixed(2) + ' / ' + zc.z_max_down_mm + ' mm' : 'نامعلوم')}</b></span>
           <span>زاویه: <b style="color:var(--accent)">${curRot}°</b></span>
         </div>
 

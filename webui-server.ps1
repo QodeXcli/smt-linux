@@ -652,9 +652,9 @@ $homingCfg = @{
 # Head configuration (machine-state.json "head"). This machine has 8 nozzles fitted
 # (docs/head-geometry.md: heads 1-8 populated, 9-12 empty), so nothing is sent to 9-12.
 # Z: the wire command is a RELATIVE step count, so the position below is only what this
-# server has commanded since the last Z home (102w). 100 pulses/mm is the vendor run-parameter
-# value (run-parameter-file.md line 2, never checked with a ruler); 15 mm is the stroke the
-# owner confirmed by feel (head-geometry.md).
+# server has commanded since the last head reset (101w). 100 pulses/mm is the vendor
+# run-parameter value, measured on 2026-10-18 (1000 steps = 10 mm); 42 mm is the owner's
+# limit (the feeder pick is 39 mm down; head-geometry.md had 15 mm by feel).
 # Inside this server "down" is positive. On the wire the sign is z_down_sign: observed on
 # this machine 2026-10-16 that NEGATIVE step counts move a nozzle DOWN, so z_down_sign = -1.
 $headCfg = @{
@@ -856,7 +856,8 @@ $machineState = [hashtable]::Synchronized(@{
     lock_note = ""
     nozzle_count = $headCfg.nozzle_count
     z_cfg = $headCfg
-    # False until 102w (Z home) is sent in this session: before that, Z positions are unknown.
+    # False until a head reset (101w) or the operator's Z zero in this session: before that,
+    # Z positions are unknown.
     z_homed = $false
     z_unhomed = @()
     # Lets an open UI page notice that the server restarted and reload itself.
@@ -900,14 +901,16 @@ for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
 function Move-NozzleZ([int]$noz, [int]$steps) {
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
-    if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz) -and $steps -gt 0) {
-        return "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"
-    }
+    # A nozzle that did not report its home sensor in the last head reset has no known height,
+    # exactly like every nozzle before any home: up only, with no top bound to check against.
+    $unhomed = [bool]($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))
+    $known = $machineState.z_homed -and -not $unhomed
     $cur = [int]$machineState.z_heights["z_$noz"]
     $target = $cur + $steps
     $maxSteps = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
-    if (-not $machineState.z_homed) {
+    if (-not $known) {
         # Position unknown: allow moving up only (towards the home stop), never down.
+        if ($steps -gt 0 -and $unhomed) { return "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes" }
         if ($steps -gt 0) { return "Z position unknown - raise the nozzles to the top, then press 'nozzles are at the top (Z zero)'" }
     } else {
         if ($target -gt $maxSteps) {
@@ -922,7 +925,7 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     if ($why) { return ("Head board command not delivered: " + $why + ".") }
     $letter = $nozzleLetters[$noz].ToUpper()
     Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter) | Out-Null
-    $machineState.z_heights["z_$noz"] = $(if ($machineState.z_homed) { $target } else { 0 })
+    $machineState.z_heights["z_$noz"] = $(if ($known) { $target } else { 0 })
     return ""
 }
 
@@ -2043,7 +2046,7 @@ while ($listener.IsListening) {
         # A real homing cycle, which is what the owner described on 2026-10-18 - wherever the
         # gantry is: *"first it goes and finds the rear sensors, goes slower, then comes
         # forward and stops on home."* In order:
-        #   1. every nozzle up (102w, as the vendor's own reset did): the search sweeps the
+        #   1. every nozzle up (the vendor's head reset, 101w; never 102w): the search sweeps the
         #      gantry across the work area and a nozzle left down would hit what is there;
         #   2. X to its sensor at the right end and 3. Y to its sensor at the rear, with Y2
         #      following Y1: both fast and at the same time, then each creeping off its sensor
@@ -2079,13 +2082,11 @@ while ($listener.IsListening) {
             $machineState.datum_set = $false
             $machineState.homing_active = $true
 
-            # 1. Nozzles: ⚠⚠ 2026-10-18: 102w is NOT sent. On this machine the head board stops answering the
-            #    network the moment it receives 102w and stays silent until its power is cycled
-            #    (headwatch log, 01:09:53). The likeliest reason is that 102w homes all twelve Z
-            #    axes and only eight are fitted, so the board waits for sensors 9-12 forever.
-            #    The nozzles are therefore NOT raised by Reset: unless every Z is already known to
-            #    be at the top, the page asks the operator to look before the sweep (one confirm,
-            #    shared with arming, recorded as Z zero), and the result says so again.
+            # 1. Nozzles up: the vendor's head reset (parameters + 101w, Invoke-HeadInit), which
+            #    homes each nozzle on its own sensor and reports zN, then P. ⚠⚠ Never 102w: it
+            #    hangs this head board until a power cycle (headwatch log, 2026-10-18 01:09:53).
+            #    A head board that does not answer, or a nozzle that does not report home, does
+            #    not stop the gantry sweep: the result names it and says to look, as before.
             $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
             $hi = Invoke-HeadInit 30
             if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Send-Refusal $hi.msg; continue }
@@ -2222,25 +2223,21 @@ while ($listener.IsListening) {
             continue
         }
 
-        # Z home: the vendor's Z-axis-zero button (102w) homes every Z to the top stop.
-        # The board reports z1..z12 when done; this server does not listen for them, so it
-        # waits a fixed time and then treats every Z as at 0.
-        # The operator has raised every nozzle to its top stop and says so: Z = 0 from here.
+        # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
+        # for every nozzle, including one the last head reset did not see reach its sensor.
         if ($urlPath -eq "/api/head/z-zero-here") {
             for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
             $machineState.z_homed = $true
+            $machineState.z_unhomed = @()
             $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
             Send-Json $machineState
             continue
         }
 
-        # Z home: the vendor's Z-axis-zero button (102w). The head board drives every Z up to
-        # its own home sensor (head board, 12 sensor inputs). Re-enabled 2026-10-16: the
-        # "all nozzles went down" event that disabled it was -2000 steps from a stale page;
-        # 102w itself had not been sent. The board reports z1..z12; this server does not
-        # receive them yet, so it waits a fixed time and then treats every Z as at 0.
+        # Z home: the vendor's head reset (parameters + 101w, Invoke-HeadInit). Each nozzle homes
+        # on its own sensor and is recorded at 0 only when the board reports it (zN). Never
+        # 102w, the vendor's Z-axis-zero button: it hangs this head board until a power cycle.
         if ($urlPath -eq "/api/head/z-home") {
-            # The vendor's head reset (parameters + 101w), not 102w - see Invoke-HeadInit.
             if (-not (Test-Armed)) { continue }
             $hi = Invoke-HeadInit 30
             if (-not $hi.ok) { Send-Refusal $hi.msg; continue }

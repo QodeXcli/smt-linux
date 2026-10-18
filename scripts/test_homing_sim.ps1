@@ -1,0 +1,258 @@
+# Offline test of the Reset homing cycle and the sensor check in webui-server.ps1, against a
+# simulated ZMC. Moves nothing: it never loads zmotion.dll and opens no socket.
+#
+# It parses the server, takes its REAL top-level functions and configuration, swaps the
+# controller (Zmc-Exec), the two UDP links and the clock for a simulator, and runs the real
+# /api/datum/home and /api/io/datum-check handler bodies. The simulated gantry has a home
+# sensor 3 mm in from each home-side end stop, end stops at both ends (hitting one is a
+# failure), Y2 following Y1, and switches for the things this repo could not confirm on the
+# real controller: which way DATUM(4) searches, the sensor's polarity, and whether Y2 follows
+# a redefinition of Y1's position.
+#
+#   pwsh -NoProfile -File scripts/test_homing_sim.ps1
+#
+# ⚠ A simulator built from the same reading of the ZMotion documentation as the server. It
+# proves the server does what it intends in each case; it cannot prove the intent matches the
+# controller. The first home on the machine is still run with a hand on the E-stop.
+param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
+$top = $ast.EndBlock.Statements
+$defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'axisAlarmMask', 'machineState'
+$state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$homeIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/datum/home"' }, $true) | Select-Object -First 1
+$homeBody = $homeIf.Clauses[0].Item2.Extent.Text; $homeBody = $homeBody.Substring(1, $homeBody.Length - 2)
+$checkIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/io/datum-check"' }, $true) | Select-Object -First 1
+$checkBody = $checkIf.Clauses[0].Item2.Extent.Text; $checkBody = $checkBody.Substring(1, $checkBody.Length - 2)
+
+$GantryIp = "192.168.1.116"; $HeadIp = "192.168.2.116"; $ZmcIp = "192.168.0.11"
+$controllerConnected = $true; $zmcHandle = [IntPtr]1
+$feederSync = @{ queue = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList)) }
+$defs = $defs.Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-SimWatch)')
+$homeBody = $homeBody.Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-SimWatch)')
+. ([scriptblock]::Create($defs))
+. ([scriptblock]::Create($state))
+
+# ------------------------------- the simulated controller -------------------------------
+function New-Sim([hashtable]$o) {
+    $ppm = 500.0
+    $s = @{
+        t = 0.0; base = 0; wdog = 0; link = $true; ratio = -1; log = New-Object System.Collections.ArrayList
+        ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; followRedefine = [bool]$o.followRedefine
+        modeFlip = [bool]$o.modeFlip; darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true })
+        stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); datumOnActive = 0
+        sensorMm = 3.0; ppm = $ppm; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
+    }
+    # h = distance from the home end in mm. Home is in the NEGATIVE controller direction.
+    $strokes = @{ 0 = 680.0; 1 = 520.0; 2 = 520.0 }
+    foreach ($a in 0, 1, 2) {
+        $s.ax[$a] = @{ p = 0.0; off = 0.0; mpos_off = 0.0; mode = "idle"; v = 0.0; target = 0.0; speed = 100000.0; accel = 500000.0; decel = 1000000.0; creep = 1000.0; datum_in = -1; stroke = $strokes[$a] }
+    }
+    $s.ax[0].h0 = [double]$o.xStart; $s.ax[1].h0 = [double]$o.yStart; $s.ax[2].h0 = [double]$o.yStart
+    foreach ($a in 0, 1, 2) { $s.ax[$a].p = $s.ax[$a].h0 * $ppm }   # p measured from the home end, + = inward
+    return $s
+}
+function Get-H($a) { return $sim.ax[$a].p / $sim.ppm }
+function Get-RawIn([int]$n) {
+    # Which input each sensor is really wired to (the server is told 0 and 1).
+    $blocked = $false
+    if ($n -eq $sim.xIn) { $blocked = (Get-H 0) -le $sim.sensorMm -or $sim.fingerX }
+    if ($n -eq $sim.yIn) { $blocked = (Get-H 1) -le $sim.sensorMm -or $sim.fingerY }
+    if (-not $sim.darkOn) { if ($n -le 1) { $blocked = -not $blocked } }
+    $on = $blocked
+    if ($sim.inv[$n]) { $on = -not $on }
+    return $on
+}
+function Move-Axis([int]$a, [double]$dp) {
+    # Controller pulses: home is negative, so +dp moves inward (+h).
+    $ax = $sim.ax[$a]
+    $ax.p += $dp
+    # Y2 follows Y1's MOTION: physically the same way (the -1 ratio only mirrors its pulses).
+    if ($a -eq 1 -and $sim.link) { $sim.ax[2].p += $dp }
+    foreach ($b in 0, 1, 2) {
+        $h = Get-H $b
+        if ($h -lt 0 -and -not $sim.crash) { $sim.crash = "axis $b hit its HOME-side end stop at t=$([Math]::Round($sim.t,2))" }
+        if ($h -gt $sim.ax[$b].stroke -and -not $sim.crash) { $sim.crash = "axis $b hit its FAR end stop at t=$([Math]::Round($sim.t,2))" }
+    }
+    $rack = [Math]::Abs($sim.ax[1].p - $sim.ax[2].p) / $sim.ppm
+    if ($rack -gt $sim.maxRack) { $sim.maxRack = $rack }
+}
+function Step-Sim([double]$dt) {
+    $steps = [Math]::Max(1, [int]($dt / 0.001))
+    $h = $dt / $steps
+    for ($i = 0; $i -lt $steps; $i++) {
+        $sim.t += $h
+        foreach ($a in 0, 1) {
+            $ax = $sim.ax[$a]
+            if ($sim.wdog -ne 1 -and $ax.mode -ne "idle") { continue }   # no pulses with WDOG=0
+            switch ($ax.mode) {
+                "move" {
+                    $d = $ax.target - $ax.p
+                    $stp = [Math]::Min([Math]::Abs($d), $ax.speed * $h)
+                    Move-Axis $a ([Math]::Sign($d) * $stp)
+                    if ([Math]::Abs($ax.target - $ax.p) -lt 0.5) { $ax.mode = "idle" }
+                }
+                "search" {
+                    Move-Axis $a ($ax.dir * $ax.speed * $h)
+                    if (-not (Get-RawIn $ax.datum_in)) {   # ACTIVE WHEN OFF
+                        Move-Axis $a ($ax.dir * ($ax.speed * $ax.speed) / (2 * $ax.decel))
+                        $ax.mode = "creep"
+                    }
+                }
+                "creep" {
+                    Move-Axis $a (-$ax.dir * $ax.creep * $h)
+                    if (Get-RawIn $ax.datum_in) {
+                        $ax.off = -$ax.p; $ax.mpos_off = -$ax.p
+                        $ax.mode = "idle"
+                    }
+                }
+            }
+        }
+    }
+}
+function Get-Dpos($a) {
+    # The commanded counter: physical pulses + offset, expressed in CONTROLLER sign (home = -).
+    # Physical p is +inward; controller + is inward too (home is the negative end).
+    return [Math]::Round($sim.ax[$a].p + $sim.ax[$a].off)
+}
+function Zmc-Exec([string]$cmd) {
+    [void]$sim.log.Add($cmd)
+    Step-Sim 0.001
+    $c = $cmd.Trim()
+    if ($c -match '^BASE\((\d)\)$') { $sim.base = [int]$matches[1]; return "" }
+    if ($c -match '^\?DPOS\((\d)\)$') { return [string](Get-Dpos ([int]$matches[1])) }
+    if ($c -match '^\?MPOS\((\d)\)$') { return [string]([Math]::Round($sim.ax[[int]$matches[1]].p + $sim.ax[[int]$matches[1]].mpos_off)) }
+    if ($c -match '^DPOS=(-?\d+)$') {
+        $a = $sim.base; $new = [double]$matches[1]; $old = Get-Dpos $a
+        $sim.ax[$a].off = $new - $sim.ax[$a].p
+        if ($a -eq 1 -and $sim.link -and $sim.followRedefine) {
+            $delta = $new - $old
+            if ($sim.wdog -eq 1) { $sim.ax[2].p += $delta } else { $sim.ax[2].off += $sim.ratio * $delta }
+        }
+        return ""
+    }
+    if ($c -match '^MPOS=(-?\d+)$') { $sim.ax[$sim.base].mpos_off = [double]$matches[1] - $sim.ax[$sim.base].p; return "" }
+    if ($c -match '^\?IDLE\((\d)\)$') { $a = [int]$matches[1]; if ($a -eq 2) { return $(if ($sim.link) { "0" } else { "-1" }) }; return $(if ($sim.ax[$a].mode -eq "idle") { "-1" } else { "0" }) }
+    if ($c -match '^\?IN\((\d+)\)$') { return $(if (Get-RawIn ([int]$matches[1])) { "-1" } else { "0" }) }
+    if ($c -match '^INVERT_IN\((\d+),(ON|OFF)\)$') { $sim.inv[[int]$matches[1]] = ($matches[2] -eq "ON"); return "" }
+    if ($c -match '^DATUM_IN=(\d+)$') { $sim.ax[$sim.base].datum_in = [int]$matches[1]; return "" }
+    if ($c -match '^(SPEED|ACCEL|DECEL|CREEP)=(\d+(\.\d+)?)$') { $sim.ax[$sim.base][$matches[1].ToLower()] = [double]$matches[2]; return "" }
+    if ($c -match '^\?(SPEED|ACCEL|DECEL)\((\d)\)$') { return [string]$sim.ax[[int]$matches[2]][$matches[1].ToLower()] }
+    if ($c -match '^DATUM\((\d+)\)$') {
+        $a = $sim.base; $ax = $sim.ax[$a]; $mode = [int]$matches[1]
+        $dir = $(if ($mode -eq 3) { 1 } else { -1 }); if ($sim.modeFlip) { $dir = -$dir }
+        if (-not (Get-RawIn $ax.datum_in)) { $sim.datumOnActive++ }
+        $ax.dir = $dir; $ax.mode = "search"; return ""
+    }
+    if ($c -match '^MOVE\((-?\d+)\)$') { $a = $sim.base; $sim.ax[$a].target = $sim.ax[$a].p + [double]$matches[1]; $sim.ax[$a].mode = "move"; return "" }
+    if ($c -match '^CANCEL\(2\)$') { if ($sim.base -eq 2) { $sim.link = $false } else { $sim.ax[$sim.base].mode = "idle" }; return "" }
+    if ($c -eq 'RAPIDSTOP(2)') { foreach ($a in 0, 1) { $sim.ax[$a].mode = "idle" }; $sim.link = $false; return "" }
+    if ($c -match '^CONNECT\((-?\d+), 1\)$') { $sim.link = $true; return "" }
+    if ($c -eq '?LINK_AXIS(2)') { return $(if ($sim.link) { "1" } else { "0" }) }
+    if ($c -match '^\?AXISSTATUS\(\d\)$') { return "0" }
+    if ($c -match '^WDOG=(\d)$') { $sim.wdog = [int]$matches[1]; return "" }
+    if ($c -eq '?*task') { return "" }
+    if ($c -match '^\?UNITS\(\d\)$') { return "1" }
+    return ""
+}
+function New-SimWatch {
+    $w = [pscustomobject]@{ t0 = $sim.t }
+    $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { ($sim.t - $this.t0) * 1000 }
+    return $w
+}
+function Start-Sleep { param([int]$Milliseconds) Step-Sim ($Milliseconds / 1000.0) }
+function Send-Head-Udp([string]$c) { [void]$sim.log.Add("HEAD:$c"); return $true }
+function Send-Gantry-Udp([string]$c) { [void]$sim.log.Add("GANTRY:$c"); return $true }
+function Clear-FeederQueue { return @() }
+function Test-EncoderLimits { return $true }
+function Sync-Hardware-State {
+    $machineState.x = [Math]::Round($cal.x_sign * (Get-Dpos 0) / $cal.pulses_per_mm_x, 2)
+    $machineState.y = [Math]::Round((Get-Dpos 1) / $cal.pulses_per_mm_y, 2)
+}
+function Test-StopRequested {
+    if ($sim.t -ge $sim.stopAt) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; Invoke-SoftwareStop; $sim.stopAt = 1e9; return $true }
+    return $false
+}
+function Send-Refusal([string]$m) { $script:result = "REFUSED: $m" }
+function Send-Json($o) { $script:result = "OK: " + $o.last }
+function Test-Armed { return $true }
+
+function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
+    $script:sim = New-Sim $o
+    $gantryCfg.y2_direction_verified = $true; $gantryCfg.y2_connect_ratio = -1
+    $homingCfg.method = "switch"; $homingCfg.x_input_confirmed = $true; $homingCfg.y1_input_confirmed = $true
+    $lvl = $(if ($sim.darkOn) { -1 } else { 0 })
+    $homingCfg.x_home_active_level = $lvl; $homingCfg.y1_home_active_level = $lvl
+    $machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.y2_locked = $true
+    $sim.wdog = 0
+    $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
+    $sim.wdog = 1
+    $script:result = ""
+    $urlPath = "/api/datum/home"
+    foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) }
+    Sync-Hardware-State
+    $r = [pscustomobject]@{
+        name = $name; result = $script:result; x = $machineState.x; y = $machineState.y
+        hx = [Math]::Round((Get-H 0), 2); hy = [Math]::Round((Get-H 1), 2); crash = $sim.crash; rack = [Math]::Round($sim.maxRack, 3)
+        datumWhileActive = $sim.datumOnActive; t = [Math]::Round($sim.t, 1); follows = $machineState.link_follows_redefine
+        source = $machineState.datum_source; datum = $machineState.datum_set; homing = $machineState.homing_active
+        invLeft = (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
+    }
+    $ok = & $expect $r
+    "{0,-5} {1}`n      {2}`n      x={3} y={4} (phys from home: X {5} mm, Y {6} mm) rack={7} mm crash='{8}' simT={9}s follows={10} source={11} invLeft={12}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $r.result, $r.x, $r.y, $r.hx, $r.hy, $r.rack, $r.crash, $r.t, $r.follows, $r.source, $r.invLeft
+    if (-not $ok) { $script:failures++ }
+}
+$script:failures = 0
+$good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.2 -and [Math]::Abs($r.hy - 138) -lt 0.2 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing }
+
+Run-Case "mid-travel start" @{ xStart = 300; yStart = 250 } $good
+Run-Case "far-end start (X 670, Y 510)" @{ xStart = 670; yStart = 510 } $good
+Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
+Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
+Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good
+Run-Case "controller searches the other way for mode 4" @{ xStart = 300; yStart = 250; modeFlip = $true } { param($r) $r.result -like "*WRONG way*" -and -not $r.crash -and [Math]::Abs($r.hx - 300) -lt 5 -and -not $r.datum }
+Run-Case "Y2 follows a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } { param($r) $r.result -like "REFUSED*follows a redefinition*" -and -not $r.crash -and $r.follows -eq $true -and $r.hx -eq 300 }
+Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 8 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
+
+# ------------------------------- the sensor check -------------------------------
+function Invoke-Check([string]$axis, [string]$phase) {
+    $script:request = [pscustomobject]@{ QueryString = @{ axis = $axis; phase = $phase } }
+    $script:reply = $null; $script:result = ""
+    $urlPath = "/api/io/datum-check"
+    foreach ($once in 1) { . ([scriptblock]::Create($checkBody)) }
+    return $script:result
+}
+function Send-Json($o) { $script:result = "OK[" + $o.check_state + "]: " + $o.last }
+function Check-Run([string]$name, [hashtable]$o, [scriptblock]$expect) {
+    $script:sim = New-Sim $o
+    $homingCfg.method = "none"; $homingCfg.x_input_confirmed = $false; $homingCfg.y1_input_confirmed = $false
+    $homingCfg.x_home_active_level = $null; $homingCfg.y1_home_active_level = $null
+    $script:datumCheckBase = $null
+    $steps = @()
+    $steps += "x baseline: " + (Invoke-Check x baseline)
+    $steps += "x watch: " + (Invoke-Check x watch)
+    $sim.fingerX = $true
+    $steps += "x watch: " + (Invoke-Check x watch)
+    $steps += "x released: " + (Invoke-Check x released)
+    $sim.fingerX = $false
+    $steps += "x released: " + (Invoke-Check x released)
+    $steps += "y baseline: " + (Invoke-Check y baseline)
+    $sim.fingerY = $true
+    $steps += "y watch: " + (Invoke-Check y watch)
+    $sim.fingerY = $false
+    $ok = [bool](& $expect -s $steps)
+    "{0,-5} {1}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name
+    $steps | ForEach-Object { "      " + $_ }
+    "      method=" + $homingCfg.method + " xLevel=" + $homingCfg.x_home_active_level + " yLevel=" + $homingCfg.y1_home_active_level + " blockers=" + @(Get-HomingBlockers).Count + " invLeft=" + (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
+    if (-not $ok) { $script:failures++ }
+}
+Check-Run "sensor check, dark-ON, wired as told" @{ xStart = 300; yStart = 250 } { param($s) ($s[1].Contains("OK[waiting]")) -and $s[2].Contains("OK[confirmed]: Confirmed: the x home sensor changes input 0 on this machine, and reads ON") -and ($s[3].Contains("OK[held]")) -and ($s[4].Contains("OK[released]")) -and $s[6].Contains("OK[confirmed]") -and $s[6].Contains("homing is switched on") -and $homingCfg.method -eq "switch" -and $homingCfg.x_home_active_level -eq -1 -and @(Get-HomingBlockers).Count -eq 0 }
+$machineState.link_follows_redefine = $false
+Check-Run "sensor check, X and Y swapped" @{ xStart = 300; yStart = 250; swap = $true } { param($s) $s[2] -like "*REFUSED: Input 1 changed, not 0, and input 1 already belongs to another sensor*" -and $homingCfg.method -ne "switch" -and -not $homingCfg.x_input_confirmed -and $homingCfg.x_datum_in -eq 0 }
+Check-Run "sensor check, X sensor on IN5 (adopted, not confirmed)" @{ xStart = 300; yStart = 250; xIn = 5 } { param($s) $s[2] -like "*REFUSED: The x home sensor is on input 5, not 0*" -and $homingCfg.x_datum_in -eq 5 -and -not $homingCfg.x_input_confirmed -and $homingCfg.method -ne "switch" }
+$homingCfg.x_datum_in = 0
+Check-Run "sensor check, light-ON" @{ xStart = 300; yStart = 250; darkOn = $false } { param($s) $s[2].Contains("OK[confirmed]") -and $s[2].Contains("reads OFF") -and $homingCfg.x_home_active_level -eq 0 -and ($s[4].Contains("OK[released]")) }
+"failures: $script:failures"
+exit [int]($script:failures -ne 0)

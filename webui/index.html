@@ -1102,7 +1102,7 @@
           <b style="font-size:13px">⏻ بعد از روشن شدن دستگاه: کنترلر مکان گانتری را نمی‌داند</b>
           <div class="note" style="margin-top:6px">
             درایوها با پالس کار می‌کنند و انکودر موتورها افزایشی است، پس تنها شمارندهٔ پالس ZMC جای گانتری را می‌داند و آن شمارنده با هر بار خاموش‌شدن صفر می‌شود.
-            سنسورهای Home محور X و Y روی برد قدیمی گانتری سیم‌کشی شده‌اند، نه روی ZMC، برای همین ZMC هیچ سیگنال Home ندارد.
+            برای همین بعد از هر روشن‌شدن یک بار «⟲ ریست»: نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف کارخانه (X ۱۱۳٫۳۳ میلی‌متر به چپ، Y ۱۳۵ میلی‌متر به جلو).
           </div>
           <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
             <button class="btn btn-primary" onclick="recoverDatumFromMark()">📷 بازیابی مرجع از علامت (بدون هیچ حرکتی)</button>
@@ -1110,23 +1110,10 @@
             <button data-motion class="btn btn-alt" onclick="homeOnSwitches()">🏠 Home واقعی روی سنسورها</button>
             <span class="note" id="homeBlockers">—</span>
             <hr style="border:0;border-top:1px solid var(--border);margin:8px 0">
-            <b style="font-size:12px">🔌 تأیید سنسورهای Home (دو مرحله، بدون هیچ حرکتی)</b>
-            <span class="note">تا وقتی کنترلر خودش تغییر ورودی را <b>ندیده باشد</b>، Home اجرا نمی‌شود — چون جست‌وجوی Home حرکتی است که هیچ حد سخت‌افزاری جلودارش نیست، و شمارهٔ ورودی که فقط تایپ شده باشد مدرک نیست.</span>
-            <div class="row" id="datumCheckRow">
-              <div class="field" style="flex:1;min-width:150px">
-                <span class="fl">سنسور X (هد، انتهای تیر)</span>
-                <div class="toolbar">
-                  <button class="btn btn-sm btn-grow" onclick="datumCheck('x','baseline')">۱) سنسور آزاد است</button>
-                  <button class="btn btn-sm btn-grow" onclick="datumCheck('x','trigger')">۲) فلز داخل شکاف است</button>
-                </div>
-              </div>
-              <div class="field" style="flex:1;min-width:150px">
-                <span class="fl">سنسور Y (انتهای ریل راست)</span>
-                <div class="toolbar">
-                  <button class="btn btn-sm btn-grow" onclick="datumCheck('y','baseline')">۱) سنسور آزاد است</button>
-                  <button class="btn btn-sm btn-grow" onclick="datumCheck('y','trigger')">۲) فلز داخل شکاف است</button>
-                </div>
-              </div>
+            <b style="font-size:12px">🔌 بررسی سنسورهای Home (یک بار، بدون هیچ حرکتی)</b>
+            <span class="note">ریست تا وقتی قفل است که کنترلر خودش تغییر هر دو سنسور را <b>دیده باشد</b>. به سیم‌کشی شک نیست: این بررسی دو چیز را ثبت می‌کند که ریست لازم دارد — اینکه X و Y جابه‌جا نیستند، و اینکه هر سنسور وقتی جلویش گرفته می‌شود ON می‌خواند یا OFF. دکمه را بزنید و وقتی گفت، یک انگشت یا تکه کاغذ را داخل شکاف همان سنسور نگه دارید. اگر گانتری در گوشهٔ عقب-راست است، اول با دست (Disarm) چند سانت از سنسورها دورش کنید.</span>
+            <div class="toolbar">
+              <button class="btn btn-primary btn-grow" id="sensorCheckBtn" onclick="sensorCheckAll()">🔌 بررسی سنسورها (بدون حرکت)</button>
             </div>
             <span class="note" id="datumCheckState">—</span>
             <details><summary class="note" style="cursor:pointer">خواندن خام همهٔ ورودی‌ها (فقط خواندن)</summary>
@@ -1513,16 +1500,24 @@ function renderPowerOnBar(st) {
     cornerNote.style.opacity = avail ? '0.55' : '1';
     cornerNote.innerHTML = avail
       ? 'سنسورها تأیید شده‌اند: بعد از هر روشن شدن فقط یک بار «⟲ ریست». مرجع دستی گوشه دیگر نشان داده نمی‌شود، و حرکت از روی مرجع دستیِ قدیمی رد می‌شود.'
-      : 'ریست هنوز قفل است چون سنسورهای Home روی این دستگاه تأیید نشده‌اند. ۱) سیم‌کشی (X → IN0، Y → IN1)، ۲) «بررسی سنسور» بالا برای هر محور — هیچ حرکتی نمی‌فرستد. تا آن موقع فقط مرجع دستی گوشه: Disarm، گانتری را با دست تا ته به عقب و راست ببرید، دکمه را بزنید.';
+      : 'ریست هنوز قفل است چون کنترلر تغییر سنسورهای Home (X → IN0، Y → IN1) را هنوز ندیده. «🔌 بررسی سنسورها» را بالا بزنید — هیچ حرکتی نمی‌فرستد. تا آن موقع فقط مرجع دستی گوشه: Disarm، گانتری را با دست تا ته به عقب و راست ببرید، دکمه را بزنید.';
   }
 
+  if (st.homing_active) {
+    bar.style.display = '';
+    bar.classList.remove('ready');
+    title.textContent = '⟲ در حال Home…';
+    why.textContent = (st.last || '') + ' — تا تمام شود فقط دکمهٔ توقف کار می‌کند. دست روی دکمهٔ قطع اضطراری.';
+    btn.disabled = true;
+    return;
+  }
   if (!st.datum_set) {
     bar.style.display = '';
     bar.classList.remove('ready');
     title.textContent = '⏻ دستگاه مکان گانتری را نمی‌داند';
     why.textContent = avail
-      ? 'یک‌بار ریست بزنید: هر دو محور روی سنسور خودشان Home می‌شوند. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
-      : 'ریست هنوز نمی‌تواند Home کند. اول سنسورها را تأیید کنید (در زبانهٔ کنترل حرکتی، بدون هیچ حرکتی).';
+      ? 'ARM و یک‌بار ریست: نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
+      : 'ریست هنوز قفل است: یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد).';
     btn.disabled = !avail;
     return;
   }
@@ -1558,14 +1553,61 @@ async function pressReset() {
   if (r) logAction(r.last || 'ریست انجام شد.');
 }
 
-// Two steps, and the controller has to see the input change. A number somebody typed is not
-// evidence for a move nothing can stop; a number the controller was seen to change is.
-async function datumCheck(axis, phase) {
+// The sensor check, as one press. The controller still has to SEE each input change - a
+// number somebody typed is not evidence for a move nothing can stop, a number the controller
+// was seen to change is - but the page now does the clicking: it records the inputs with the
+// sensor clear, then polls while the operator holds a finger in the slot, then waits for the
+// hand to come out before the next sensor. The server records each sensor's polarity at the
+// same moment, which the homing search needs. Nothing here moves anything.
+const SENSOR_FA = { x: 'بالایی (X، کنار هد)', y: 'پایینی (Y، روی ریل)' };
+let sensorCheckRunning = false;
+
+async function datumCheckCall(axis, phase) {
+  return api(`/api/io/datum-check?axis=${axis}&phase=${phase}`);
+}
+
+async function sensorCheckAxis(axis, say) {
+  let r = await datumCheckCall(axis, 'baseline');
+  if (!r || r.error) return false;
+  say(`سنسور ${SENSOR_FA[axis]}: حالا یک انگشت یا تکه کاغذ را داخل شکاف همین سنسور نگه دارید…`);
+  const t0 = Date.now();
+  while (Date.now() - t0 < 60000) {
+    await new Promise(res => setTimeout(res, 300));
+    r = await datumCheckCall(axis, 'watch');
+    if (!r || r.error) return false;
+    if (r.check_state === 'confirmed') break;
+  }
+  if (!r || r.check_state !== 'confirmed') {
+    say(`در ۶۰ ثانیه هیچ ورودی‌ای عوض نشد. اگر گانتری در گوشهٔ عقب-راست است، فلز همین حالا داخل شکاف است: Disarm، گانتری را با دست چند سانت دور کنید و دوباره بزنید. اگر نه، سیم مشکی سنسور ${SENSOR_FA[axis]} به کنترلر نمی‌رسد.`);
+    return false;
+  }
+  say(`✓ سنسور ${SENSOR_FA[axis]} تأیید شد. دستتان را از شکاف بردارید…`);
+  const t1 = Date.now();
+  while (Date.now() - t1 < 30000) {
+    await new Promise(res => setTimeout(res, 300));
+    const q = await datumCheckCall(axis, 'released');
+    if (q && q.check_state === 'released') return true;
+  }
+  say(`سنسور ${SENSOR_FA[axis]} هنوز بسته است. دستتان را بردارید و دوباره بزنید.`);
+  return false;
+}
+
+async function sensorCheckAll() {
+  if (sensorCheckRunning) return;
+  sensorCheckRunning = true;
   const el = document.getElementById('datumCheckState');
-  const r = await api(`/api/io/datum-check?axis=${axis}&phase=${phase}`);
-  if (r && r.last) {
-    if (el) el.textContent = r.last;
-    logAction(r.last);
+  const btn = document.getElementById('sensorCheckBtn');
+  const say = t => { if (el) el.textContent = t; };
+  if (btn) btn.disabled = true;
+  try {
+    for (const axis of ['x', 'y']) {
+      if (!await sensorCheckAxis(axis, say)) return;
+    }
+    say('✓ هر دو سنسور تأیید شدند. حالا ARM و یک بار «⟲ ریست» — دستتان روی دکمهٔ قطع اضطراری باشد.');
+    logAction('بررسی سنسورها کامل شد: X و Y تأیید شدند.');
+  } finally {
+    sensorCheckRunning = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -1694,13 +1736,24 @@ const REFUSAL_FA = [
   // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
   // translateRefusal, so this line says what to DO and never restates them - a hard-coded
   // blocker here goes stale the moment the machine changes.
-  [/Homing is not available/, 'Home روی سنسور هنوز روشن نیست. دلیلش پایین آمده. اگر سنسورها را تازه سیم‌کشی کرده‌اید، «بررسی سنسور» را برای هر محور اجرا کنید (هیچ حرکتی نمی‌فرستد): یک بار با سنسور آزاد، یک بار وقتی با دست تحریکش می‌کنید. تا سرور خودش ندیده باشد که آن ورودی عوض شد، Home روشن نمی‌شود.'],
+  [/Homing is not available|Reset cannot home/, 'ریست هنوز قفل است. یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد) و وقتی گفت، انگشت را داخل شکاف هر سنسور نگه دارید. بعد از آن، بعد از هر روشن‌شدن فقط یک بار ریست.'],
   [/Reference mark not taught/, 'علامت مرجع هنوز ثبت نشده: یک بار مرجع گوشه را بگیرید، دوربین را روی علامت ببرید و «ثبت علامت مرجع» را بزنید.'],
   [/Top camera not calibrated/, 'دوربین بالا کالیبره نشده: یک بار «کالیبره‌ی دوربین» را اجرا کنید.'],
   [/mark was not found|degenerate/, 'علامت مرجع در تصویر پیدا نشد یا کالیبراسیون دوربین معتبر نیست.'],
   [/implies an offset of/, 'فاصله‌ای که از روی علامت حساب شد بیش از حد بزرگ است: یا چیز دیگری به‌جای علامت پیدا شده یا کالیبراسیون دوربین اشتباه است.'],
   [/Y2 is not linked/, 'محور Y2 به Y1 قفل نیست: Home گرفتن Y یک طرف گانتری را تنها حرکت می‌دهد.'],
-  [/searched more than|did not finish homing|datum switch was not found/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
+  [/travelled more than|searched more than|did not finish homing|datum switch was not found/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
+  [/the WRONG way/, 'جست‌وجوی Home در جهت اشتباه شروع شد و بعد از چند میلی‌متر متوقف شد. چیزی خراب نشده. دوباره نزنید و همین پیغام را برای ما بفرستید.'],
+  [/polarity was never recorded|before its polarity was recorded/, 'قطبیت سنسور ثبت نشده: «🔌 بررسی سنسورها» را یک بار دیگر بزنید (هیچ حرکتی نمی‌فرستد).'],
+  [/still on its home sensor/, 'محور بعد از ۳ سانت دور شدن هنوز روی سنسور است: یا فلزش بلندتر است یا سنسور گیر کرده. چیز دیگری حرکت داده نشد.'],
+  [/Stopped by the operator during homing/, 'Home با دکمهٔ توقف متوقف شد. درایوها خاموش شدند؛ برای ادامه ARM و دوباره «⟲ ریست».'],
+  [/No input changed/, 'هیچ ورودی‌ای عوض نشد: یا سیم سنسور به کنترلر نمی‌رسد، یا چیزی جلوی شکاف گرفته نشد. چیزی تأیید نشد.'],
+  [/More than one input changed/, 'بیش از یک ورودی هم‌زمان عوض شد (احتمالاً گانتری یا سنسور دیگری هم تکان خورد)، پس چیزی ثابت نشد. دوباره بزنید و فقط همان یک سنسور را بگیرید.'],
+  [/home sensor is on input \d+, not/, 'سنسور روی ورودی دیگری بود و شمارهٔ آن عوض شد (در پیغام انگلیسی پایین). «🔌 بررسی سنسورها» را یک بار دیگر بزنید تا تأیید شود.'],
+  [/changed, not \d+/, 'سنسور روی ورودی دیگری است (شماره در پیغام انگلیسی پایین). یعنی سیم‌ها جابه‌جا هستند یا ورودی دیگری عوض شد. چیزی تأیید نشد.'],
+  [/Busy: the gantry is homing/, 'گانتری در حال Home است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  [/Y link check did not run|follows a redefinition/, 'بررسی اتصال Y2 به Y1 که موقع ARM انجام می‌شود نتیجه نداد یا نشان داد Home کردن Y1 ممکن است Y2 را تنها حرکت دهد. یک بار Disarm و دوباره ARM کنید؛ اگر باز آمد، به ما خبر دهید.'],
+  [/stop position after homing/, 'نقطهٔ توقف بعد از Home خارج از محدودهٔ ایمن است — تنظیمات x_stop_from_home_mm / y_stop_from_home_mm را بررسی کنید.'],
   [/Plain datum removed/, () => switchHomeOn()
     ? 'دکمه‌ی صفر ساده حذف شده: «⟲ ریست» را بزنید تا دستگاه روی سنسورهای خودش Home کند.'
     : 'دکمه‌ی صفر ساده حذف شده: گانتری را به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
@@ -2084,7 +2137,7 @@ async function recoverDatumFromMark() {
 async function homeOnSwitches() {
   const why = (machineState.homing_blockers || []);
   if (why.length) { alert('Home روی سنسور ممکن نیست:\n\n' + why.join('\n')); return; }
-  if (!confirm('گانتری تا رسیدن به سنسور Home حرکت می‌کند. دست روی دکمهٔ قارچی (E-stop) باشد. ادامه؟')) return;
+  if (!confirm('نازل‌ها بالا می‌روند، X و Y تا سنسورهای عقب-راست می‌روند و بعد تا نقطهٔ توقف جلو می‌آیند. دست روی دکمهٔ قارچی (E-stop) باشد. ادامه؟')) return;
   const d = await api('/api/datum/home');
   if (d && !d.error) vInfo('✅ ' + d.last);
 }

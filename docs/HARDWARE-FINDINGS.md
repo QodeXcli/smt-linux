@@ -3706,6 +3706,90 @@ changes nothing about that gate. ⚠ `x_limit_in` / `y_limit_in` are **read by n
 input is configured as a controller-side limit, so `SafetyResidual::NoControllerSideTravelLimit`
 stands for both axes.
 
+#### 17.8g Reset as the owner described it, and four defects it would have hit first (2026-10-18)
+
+Owner, with both sensors wired to the `ZMC`: *"It doesn't matter where the gantry is: when we
+press home, it first goes and finds the rear sensors, goes slower, then comes forward and
+stops on home."* Logged first in `docs/SAFETY-RESIDUALS.md` (2026-10-18).
+
+### The cycle `/api/datum/reset` now runs
+
+| step | what | bounded by |
+|---|---|---|
+| 1 | every nozzle up (`102w`, as the vendor's reset did) | fixed 3 s; the head board acknowledges nothing |
+| 2 | X to its sensor at the right end at 20 mm/s, then `CREEP` (2 mm/s) back off it — `DATUM(4)` | wrong-way stop at 3 mm, travel ≤ stroke + 20 mm, time |
+| 3 | Y to its sensor at the rear the same way, Y2 following Y1 | the same three |
+| 4 | that corner named in the corner frame: X = stroke − `x_home_gap_mm`, Y = `y_home_gap_mm` | — |
+| 5 | out to the factory stop position: X 113.33 mm left, Y 135 mm forward → X 566.67, Y 135 | checked inside the soft limits before step 1 |
+
+A search that **starts on its sensor** first moves off it inward (≤ `sensor_escape_max_mm`,
+30 mm) until the input clears. STOP and disarm from the page are served throughout.
+
+### ⚠⚠ The four defects, none of which had reached the machine
+
+1. **Wrong search direction.** Both modes were a typed `3`. ZMotion's own example describes
+   `datum(3)` as searching **forward**; both homes are in the **negative** controller
+   direction (X: `x_sign = −1`, right = `−DPOS(0)`; Y: rear = `−DPOS(1)`). Both axes would have
+   searched away from their sensors into the far end stops. The mode is now derived from
+   `x_home_dir` / `y_home_dir` (the end the sensor is at) and the axis sign. ⚠ Mode 4 as the
+   reverse search is **inferred** from the same pattern (it is the Trio convention ZBasic
+   copies); the wrong-way guard is what makes that inference cost 3 mm if it is wrong.
+2. **Wrong active level.** The `ZMC` treats an origin input as **active when OFF**
+   (ZMotion: *ZMC控制器输入OFF时,认为有信号输入*). The `EE-SX672` with its pink lead open is
+   **dark-ON**: the input goes ON when the flag is in the slot. Sent as written, `DATUM()`
+   would have seen "home" everywhere except at home. The sensor check now records the level
+   each input reads while blocked; the search sets `INVERT_IN` from it, for the search only.
+3. **Wrong frame for X.** `x_at_home_mm = 0.0` put X = 0 at the right-hand end. The soft-limit
+   rule lets a jog run "inward" toward 20 mm, which from X = 0 is `X+` — into the end stop.
+   Replaced by `x_home_gap_mm` / `y_home_gap_mm` (end stop to the point where the sensor
+   clears; 0 until measured) in the frame the corner reference always used.
+4. **Defaults that could not change.** The server writes the whole homing block to
+   `machine-state.json` on every sync and read every field back, so the committed file's
+   `IN10` / `IN11`, mode 3 and 40 mm/s would have overridden this code silently. Input numbers
+   and polarity now load only once confirmed on the machine; modes and speeds do not load.
+
+### ⚠⚠ Y2 and the zeroing of Y1 — measured at arm, not assumed
+
+`DATUM()` zeroes Y1's position when it finds the switch, with Y2 linked to Y1 by `CONNECT`.
+Nothing in this repo says whether `CONNECT` takes a **redefinition** of the driving axis as
+motion. If it does, Y2 would be driven by the whole search distance with Y1 standing still.
+At every arm, with `WDOG=0`, the server moves Y1's counters by 100 pulses and back and watches
+Y2's commanded position (`Test-LinkFollowsRedefinition`). Y2 moved → Y homing refused. The
+counters are no longer written with the link in place anywhere (`Set-GantryCounters`).
+⚠ It tests a counter write, not `DATUM()` itself — the nearest thing measurable with the
+drives off.
+
+### The sensor check, in one press
+
+The page records the inputs with the sensors clear, then polls while the operator holds a
+finger in the upper slot, waits for the hand to come out, and does the same for the lower one.
+Same proof as before — exactly one input changed and it was the named one — plus the polarity.
+A sensor found on one other, unused input has that number adopted **unconfirmed** and is
+checked again (the change pushed to this branch alongside this one); an input that already has
+a job — the other home sensor, so a swapped pair, or a travel limit — is refused and nothing
+changes.
+
+### Tested offline, not on the machine
+
+`scripts/test_homing_sim.ps1` runs the server's own handler against a simulated `ZMC` with end
+stops at both ends: start mid-travel, at the far end, on one sensor, on both, a light-ON
+sensor, a controller whose mode 4 searches the other way (stopped after 3.2 mm, no end stop
+hit), a Y2 that follows redefinitions (refused before any motion), STOP mid-search, and the
+sensor check wired right, swapped, on an unexpected input, and light-ON. `scripts/test_stop_during_homing.ps1` checks
+STOP over real HTTP while a homing cycle holds the server. ⚠ The simulator is built from the
+same reading of the ZMotion documentation as the server; it proves the server does what it
+intends, not that the controller agrees. The first home is run with a hand on the E-stop.
+
+### Still open
+
+- The X/Y pairing of the factory stop figures (§17.8e): after the first Reset, a tape measure
+  from the stopped gantry to the rear end — 135 mm means the file's pairing is right, ~110 mm
+  means it is transposed.
+- `x_home_gap_mm` / `y_home_gap_mm`: the owner's measurement from each end stop to where its
+  sensor fires.
+- The reed limits on `IN2` / `IN3` are read by nothing; no controller-side limit exists.
+- Latch homing on `IN0` / `IN1` (§17.8f) is still not written.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

@@ -206,7 +206,10 @@ function Clear-FeederQueue {
 #   single-channel safety wiring, no external device monitoring, no guard interlock,
 #   and the E-stop needs a person - nothing stops this machine automatically except
 #   software that may itself have failed. Racking (Y1 vs Y2) is NOT detected by anything.
-#   Homing is NOT implemented: "set datum" only zeroes the counters where the gantry stands.
+#   Homing (since 2026-10-18, home sensors on ZMC IN0/IN1): Reset runs a real homing cycle
+#   once the on-machine sensor check has proven both inputs; until then the only datum is a
+#   hand-pushed corner reference. Homing does NOT square the gantry, and no controller or
+#   drive enforces a travel limit - the reed limits on IN2/IN3 are read by nothing.
 #   This server talks to three controllers over three links; there is no known stop
 #   command for the head board, so a software stop cannot reach the Z lifts / rotations.
 
@@ -255,7 +258,13 @@ function Enable-Drives {
         Zmc-Exec "DECEL=2000000"
         Zmc-Exec "FASTDEC=3000000"
         Zmc-Exec "SRAMP=50"
-        
+
+        # Before the drives come on: does Y2 follow a redefinition of Y1's position? The Y home
+        # depends on the answer (Test-LinkFollowsRedefinition). WDOG=0 first, so the 100-pulse
+        # probe happens with the drives off even when this is a re-arm.
+        Zmc-Exec "WDOG=0" | Out-Null
+        $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
+
         Zmc-Exec "WDOG=1"
         Write-Output ("Drives enabled. Axis 2 follows axis 1 at ratio " + $gantryCfg.y2_connect_ratio)
     }
@@ -436,25 +445,54 @@ $homingCfg = @{
     # sets method = "switch" itself and the hand-pushed corner reference retires.
     x_input_confirmed = $false
     y1_input_confirmed = $false
-    # DATUM mode passed to the controller. The ZBasic DATUM() modes are in the RTSys
-    # help; 3 / 4 are the datum-switch searches (negative / positive direction) and
-    # 5 / 6 add the drive's Z pulse after the switch. ⚠ Not verified on this unit:
-    # whichever is set here is sent as written.
-    x_datum_mode = 3
-    y_datum_mode = 3
-    # Search and creep speeds, in pulses/s on the wire (500 pulses/mm today).
-    search_speed = 20000             # 40 mm/s
+    # The raw level (-1 = ON, 0 = OFF, as ?IN() answers) each home input reads WHILE ITS
+    # SENSOR IS TRIGGERED. Recorded by /api/io/datum-check from what the controller was seen
+    # to read, never typed. Homing needs it because the ZMC treats an origin/limit input as
+    # ACTIVE WHEN OFF (ZMotion: "ZMC控制器输入OFF时,认为有信号输入"), while the EE-SX672 in
+    # dark-ON mode pulls its input ON when the flag is in the slot. Sent as written, DATUM()
+    # would read "at home" everywhere EXCEPT at home. Invoke-AxisDatum sets INVERT_IN from
+    # this level for the search only. HARDWARE-FINDINGS.md §17.8g.
+    x_home_active_level = $null
+    y1_home_active_level = $null
+    # Which END of each axis its home sensor is at, in the operator's terms (owner,
+    # 2026-10-18): X at the RIGHT end (+1, towards X+), Y at the REAR (-1, towards Y-).
+    # The controller direction of the search is derived from this and cal.x_sign, and the
+    # DATUM() mode from that - so the mode is never a free number that can disagree with
+    # where the sensor physically is.
+    #
+    # ⚠⚠ Until 2026-10-18 both modes were a typed 3, with a comment calling 3 the NEGATIVE
+    # search. ZMotion's own example describes datum(3) as searching FORWARD (正向). Both homes
+    # are in the negative controller direction (X because x_sign = -1, Y because the rear is
+    # Y-), so mode 3 would have driven both axes AWAY from their sensors into the far end
+    # stops, with a travel bound larger than either stroke.
+    x_home_dir = 1
+    y_home_dir = -1
+    # Search and creep speeds, in pulses/s on the wire (500 pulses/mm today). The search is
+    # slow on purpose: the owner says each home sensor fires at the mechanical extreme, so
+    # the room to decelerate past it is unmeasured and may be none.
+    search_speed = 10000             # 20 mm/s
     creep_speed = 1000               # 2 mm/s
-    # Hard bound on the search. If the switch is not seen within this travel the
-    # server stops the axis and goes to the safe state, rather than letting an axis
-    # with no travel limit of its own run into the end stop.
+    # Upper cap on the search travel. The bound actually used is the axis stroke + 20 mm,
+    # whichever is smaller: a bound longer than the stroke bounds nothing.
     search_max_mm = 750.0
-    # Where the switches are in this machine's coordinates, once homed. ⚠ Still 0.0:
-    # these are COORDINATES, so each needs the sensor point AND the frame's origin, and
-    # the owner measures both tomorrow. Not the same thing as the two factory figures
-    # below - see the comment there.
-    x_at_home_mm = 0.0
-    y_at_home_mm = 0.0
+    # How far a search may run the WRONG way before it is stopped. The direction of DATUM()
+    # is a documented convention, not something seen on this unit; this is what makes a wrong
+    # one cost a few millimetres instead of a run into the far end stop.
+    wrong_way_stop_mm = 3.0
+    # A search that STARTS on its sensor (the gantry was left at home, or pushed there) first
+    # moves this far at most away from the end stop, until the input clears. The flag on this
+    # machine is not measured; if it is longer than this, Reset says so and stops.
+    sensor_escape_max_mm = 30.0
+    # Distance from each axis's mechanical end stop to the point where its home sensor fires.
+    # The owner: "the sensor reaches it and the travel is finished" - so 0 until measured.
+    # The homed coordinate is derived from the corner frame (rear-right = X stroke, Y 0), so
+    # a switch home lands in the SAME frame as the corner reference it replaces.
+    #
+    # ⚠⚠ This replaces x_at_home_mm / y_at_home_mm, which were 0.0 placeholders. X = 0 at the
+    # RIGHT end is the wrong frame: the soft-limit rule lets a jog run "inward" toward 20 mm,
+    # which from X = 0 is X+ - physically INTO the right-hand end stop.
+    x_home_gap_mm = 0.0
+    y_home_gap_mm = 0.0
     # The vendor's INITIAL STOP POSITION, from the machine's own 贴片机运行参数.txt and
     # uploaded by the vendor software as `51...S` / `52...S` (smt_link::udp as_read():
     # 11333 and 13500 pulses at the file's 100 pulses/mm). Carried here as the factory
@@ -464,9 +502,12 @@ $homingCfg = @{
     # fires: X 113.33 mm in from the right end, Y 135.00 mm. The owner's own reading off
     # this console with the gantry parked there (gantry.park_x_mm 557.0, park_y_mm 118.1)
     # agrees on X to ~0.3 mm against a ~670 mm stroke and differs on Y by ~17 mm.
-    # ⚠ Nothing applies these yet: a post-home park move needs a home first, and that
-    # needs the sensors on the ZMC. Recorded so tomorrow's measurement is a CHECK on a
-    # migrated figure rather than a number from nothing.
+    # Applied since 2026-10-18 as the last step of Reset, which is what the owner described:
+    # "it finds the sensors, goes slower, then comes forward and stops on home". From the
+    # homed corner that is X 680 - 113.33 = 566.67 and Y 0 + 135 = 135 mm.
+    # ⚠ The pairing is not settled: the owner's own figures were "about 11 cm forward and
+    # 13 cm left", the file's opposite way round (HARDWARE-FINDINGS.md §17.8e). The file is
+    # used; a tape measure from the stopped gantry to the rear end settles it (110 vs 135 mm).
     x_stop_from_home_mm = 113.33
     y_stop_from_home_mm = 135.00
     # Camera datum recovery: the largest offset from the reference mark that will be
@@ -515,15 +556,27 @@ if (Test-Path $stateFile) {
             foreach ($k in @("x_input_confirmed", "y1_input_confirmed")) {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [bool]$loaded.homing.$k }
             }
-            # A home input number is taken from the file only once the sensor check has proven it
-            # on the wire. An unproven number in the file is a leftover (2026-10-18: a saved
-            # IN10/IN11 silently overrode the IN0/IN1 decision in code).
-            if ($homingCfg.x_input_confirmed -and $null -ne $loaded.homing.x_datum_in) { $homingCfg.x_datum_in = [int]$loaded.homing.x_datum_in }
-            if ($homingCfg.y1_input_confirmed -and $null -ne $loaded.homing.y1_datum_in) { $homingCfg.y1_datum_in = [int]$loaded.homing.y1_datum_in }
-            foreach ($k in 'x_limit_in', 'y_limit_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
+            # ⚠ This server saves the WHOLE homing block on every sync, so a value in the file is
+            # usually just an old default written back, not a choice anyone made. Loading every
+            # field made defaults impossible to change: the IN0/IN1 move of 2026-10-18 would
+            # have been silently replaced by the IN10/IN11 still sitting in the file. So:
+            #  - an input number and its polarity are taken from the file only once the sensor
+            #    check has CONFIRMED them on the machine;
+            #  - the datum modes are not loaded at all (derived from x_home_dir / y_home_dir);
+            #  - x_at_home_mm / y_at_home_mm are not loaded (replaced by the *_home_gap_mm pair);
+            #  - search and creep speed are not loaded (lowered 2026-10-18, see above).
+            if ($homingCfg.x_input_confirmed) {
+                if ($null -ne $loaded.homing.x_datum_in) { $homingCfg.x_datum_in = [int]$loaded.homing.x_datum_in }
+                if ($null -ne $loaded.homing.x_home_active_level) { $homingCfg.x_home_active_level = [int]$loaded.homing.x_home_active_level }
+            }
+            if ($homingCfg.y1_input_confirmed) {
+                if ($null -ne $loaded.homing.y1_datum_in) { $homingCfg.y1_datum_in = [int]$loaded.homing.y1_datum_in }
+                if ($null -ne $loaded.homing.y1_home_active_level) { $homingCfg.y1_home_active_level = [int]$loaded.homing.y1_home_active_level }
+            }
+            foreach ($k in 'x_limit_in', 'y_limit_in') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
             }
-            foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm', 'x_stop_from_home_mm', 'y_stop_from_home_mm') {
+            foreach ($k in 'search_max_mm', 'wrong_way_stop_mm', 'sensor_escape_max_mm', 'x_home_gap_mm', 'y_home_gap_mm', 'mark_recover_max_mm', 'x_stop_from_home_mm', 'y_stop_from_home_mm') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [double]$loaded.homing.$k }
             }
         }
@@ -631,6 +684,10 @@ $machineState = [hashtable]::Synchronized(@{
     # stayed disabled even after both sensors had been confirmed - the automatic path could
     # never have turned on. Refreshed with the blockers in Sync-Hardware-State.
     switch_home_available = $false
+    # Measured at every arm by Test-LinkFollowsRedefinition: $true / $false, $null = not yet.
+    link_follows_redefine = $null
+    # True while a homing cycle runs; the page shows it and only STOP is served meanwhile.
+    homing_active = $false
     gantry_board_init = $false
     following_error_mm = @{}
     racking_mm = $null
@@ -708,18 +765,88 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
 function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual") {
     Zmc-Exec "STOPTASK 0" | Out-Null
     foreach ($ax in 0, 1, 2) { Zmc-Exec "BASE($ax)" | Out-Null; Zmc-Exec "UNITS=1" | Out-Null }
-    Zmc-Exec "BASE(2)" | Out-Null
-    Zmc-Exec "CANCEL(2)" | Out-Null
     $px = [int][Math]::Round($cal.x_sign * $xMm * $cal.pulses_per_mm_x)
     $py = [int][Math]::Round($yMm * $cal.pulses_per_mm_y)
+    [void](Set-GantryCounters $px $py)
+    $machineState.datum_set = $true
+    $machineState.datum_source = $source
+}
+
+# Write the three gantry position counters, in pulses, with the Y2 link OUT of the way: the
+# link is cancelled, the counters written, the link taken again. Only counters change and the
+# axes are idle, so nothing moves. Returns $true when Y2 is linked again afterwards.
+#
+# Never written with the link in place: whether this controller's CONNECT treats a
+# REDEFINITION of Y1's position as motion for Y2 is not documented in this repo. It is
+# measured at every arm instead (Test-LinkFollowsRedefinition).
+function Set-GantryCounters([int]$px, [int]$py) {
+    Zmc-Exec "BASE(2)" | Out-Null
+    Zmc-Exec "CANCEL(2)" | Out-Null
     foreach ($pair in @(@(0, $px), @(1, $py), @(2, -$py))) {
         Zmc-Exec ("BASE(" + $pair[0] + ")") | Out-Null
         Zmc-Exec ("DPOS=" + $pair[1]) | Out-Null
         Zmc-Exec ("MPOS=" + $pair[1]) | Out-Null
     }
-    [void](Lock-Gantry)
-    $machineState.datum_set = $true
-    $machineState.datum_source = $source
+    return (Lock-Gantry)
+}
+
+# ⚠⚠ Does Y2 follow a REDEFINITION of Y1's position, or only Y1's motion?
+#
+# The Y home runs DATUM() on Y1 with Y2 linked to it, and DATUM() zeroes Y1's position when it
+# finds the switch. If this controller's CONNECT took that zeroing as motion of the driving
+# axis, Y2 would be driven by the whole search distance at the moment Y1 homes, with Y1
+# standing still - a racking event nothing on this machine detects. So it is MEASURED, not
+# assumed: at every arm, before the drives are enabled, Y1's counters are moved by 100 pulses
+# (0.2 mm) and back while Y2's commanded position is watched.
+# Returns $true (Y2 followed: Y homing is refused), $false (it did not), $null (not measured).
+#
+# ⚠ Bounded on purpose. If WDOG=0 did not hold the pulses AND the follower did follow, the
+# worst this does is move Y2 0.2 mm and back. Called only from Enable-Drives, before WDOG=1.
+function Test-LinkFollowsRedefinition {
+    if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") { return $null }
+    if ((Zmc-Exec "?IDLE(1)") -ne "-1") { return $null }
+    $num = '^-?\d+(\.\d+)?$'
+    $d1 = Zmc-Exec "?DPOS(1)"; $m1 = Zmc-Exec "?MPOS(1)"
+    $d2 = Zmc-Exec "?DPOS(2)"; $m2 = Zmc-Exec "?MPOS(2)"
+    if (-not ($d1 -match $num -and $m1 -match $num -and $d2 -match $num -and $m2 -match $num)) { return $null }
+    $d1i = [int][Math]::Round([double]$d1); $m1i = [int][Math]::Round([double]$m1)
+    $d2i = [int][Math]::Round([double]$d2); $m2i = [int][Math]::Round([double]$m2)
+
+    Zmc-Exec "BASE(1)" | Out-Null
+    Zmc-Exec ("DPOS=" + ($d1i + 100)) | Out-Null
+    Zmc-Exec ("MPOS=" + ($m1i + 100)) | Out-Null
+    Start-Sleep -Milliseconds 100
+    $d2b = Zmc-Exec "?DPOS(2)"
+    Zmc-Exec "BASE(1)" | Out-Null
+    Zmc-Exec ("DPOS=" + $d1i) | Out-Null
+    Zmc-Exec ("MPOS=" + $m1i) | Out-Null
+    Start-Sleep -Milliseconds 100
+    if (-not ($d2b -match $num)) { return $null }
+    $followed = ([Math]::Abs([double]$d2b - $d2i) -gt 0.5)
+
+    # Whatever the follower did on the way back, Y2's counters end where they started.
+    $d2c = Zmc-Exec "?DPOS(2)"
+    if (-not ($d2c -match $num) -or [Math]::Abs([double]$d2c - $d2i) -gt 0.5) {
+        Zmc-Exec "BASE(2)" | Out-Null
+        Zmc-Exec "CANCEL(2)" | Out-Null
+        Zmc-Exec ("DPOS=" + $d2i) | Out-Null
+        Zmc-Exec ("MPOS=" + $m2i) | Out-Null
+        [void](Lock-Gantry)
+    }
+    return $followed
+}
+
+# The coordinate of the point where an axis's home search ends, in the corner frame this
+# server has always used (rear-right corner = X at full stroke, Y at 0). Derived from which
+# end the sensor is at, so a switch home lands in the SAME frame as the corner reference it
+# replaces, and every taught position (mark, park, feeders) keeps its meaning.
+function Get-HomedCoordinate([string]$axis) {
+    if ($axis -eq "x") {
+        if ($homingCfg.x_home_dir -gt 0) { return ($cal.x_total_stroke_mm - $homingCfg.x_home_gap_mm) }
+        return $homingCfg.x_home_gap_mm
+    }
+    if ($homingCfg.y_home_dir -gt 0) { return ($cal.y_total_stroke_mm - $homingCfg.y_home_gap_mm) }
+    return $homingCfg.y_home_gap_mm
 }
 
 # Everything that stops /api/datum/home from being a real homing cycle, as a list of
@@ -728,7 +855,7 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
 function Get-HomingBlockers {
     $why = @()
     if ($homingCfg.method -ne "switch") {
-        $why += "No homing method is configured. The X/Y home switches are wired to the vendor gantry board, not to the ZMC, so the ZMC has no home signal (HARDWARE-FINDINGS.md 12.3). Land them on the ZMC inputs and set homing.method = 'switch' with the input numbers in machine-state.json."
+        $why += ("Homing stays off until the sensor check has seen each home sensor change its own input on this machine (X on input " + $homingCfg.x_datum_in + ", Y on input " + $homingCfg.y1_datum_in + "). The check moves nothing: press it, then hold a finger or a piece of paper in each sensor's slot when asked.")
         return $why
     }
     if ($null -eq $homingCfg.x_datum_in) { $why += "homing.x_datum_in is not set: no ZMC input is named for the X home switch." }
@@ -736,6 +863,9 @@ function Get-HomingBlockers {
     if ($homingCfg.search_max_mm -le 0) { $why += "homing.search_max_mm must be positive: it is the only bound on a search that never finds its switch." }
     if (-not $homingCfg.x_input_confirmed) { $why += "The X home sensor has not been seen to change input $($homingCfg.x_datum_in) on this machine. Run the sensor check (it moves nothing)." }
     if (-not $homingCfg.y1_input_confirmed) { $why += "The Y home sensor has not been seen to change input $($homingCfg.y1_datum_in) on this machine. Run the sensor check (it moves nothing)." }
+    if ($homingCfg.x_input_confirmed -and $null -eq $homingCfg.x_home_active_level) { $why += "The X home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
+    if ($homingCfg.y1_input_confirmed -and $null -eq $homingCfg.y1_home_active_level) { $why += "The Y home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
+    if ($machineState.link_follows_redefine -eq $true) { $why += "Measured at arming: on this controller Y2 follows a redefinition of Y1's position, so DATUM() on Y1 would drive Y2 alone when it zeroes Y1. Y homing is refused until another Y homing method is written." }
     return $why
 }
 
@@ -747,54 +877,235 @@ function Test-SwitchHomeAvailable {
     return (@(Get-HomingBlockers).Count -eq 0)
 }
 
-# Home one axis against its datum switch, bounded in time and in travel.
-# Returns "" on success, or the reason it failed. The caller has already checked that the
-# drives are enabled and the axes are idle.
-#
-# ⚠⚠ SAFETY. This axis has no travel limit the controller enforces and no limit the drive
-# enforces (PA20 / P2-15..17), and the E-stop is single-channel and needs a person. If the
-# datum input is wrong, or inverted, or the search direction is wrong, the only thing that
-# stops this move before the end stop is the timeout below. Run the first home with a hand
-# on the E-stop. Racking between Y1 and Y2 is not detected by anything while this runs.
-function Invoke-AxisDatum([int]$axis, [int]$mode, [int]$datumIn, [double]$maxMm, [double]$pulsesPerMm) {
-    Zmc-Exec "BASE($axis)" | Out-Null
-    Zmc-Exec ("DATUM_IN=" + $datumIn) | Out-Null
-    Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
-    Zmc-Exec ("CREEP=" + $homingCfg.creep_speed) | Out-Null
-    # The position is meaningless from here until the cycle completes (the caller has already
-    # cleared the datum), so zero the counter and measure the search as travel from zero.
-    # DATUM() zeroes DPOS itself when it finds the switch, which is why travel cannot be
-    # measured against whatever the counter happened to read before.
-    Zmc-Exec "DPOS=0" | Out-Null
-    Zmc-Exec "MPOS=0" | Out-Null
-    Zmc-Exec ("DATUM(" + $mode + ")") | Out-Null
+# The DATUM() mode for a search in the given CONTROLLER direction (+1 / -1).
+# ZMotion's own example describes datum(3) as: search FORWARD (正向) at SPEED to the origin
+# switch, then CREEP in reverse until it leaves the switch, DPOS = 0 there. Mode 4 is taken as
+# the same search in the reverse direction - an inference from that pattern, not a page read
+# on this unit, which is why Invoke-AxisDatum stops any search that moves the wrong way.
+# Modes 1-9 stop if a limit input is met; 11-19 reverse instead. No limit is configured yet.
+function Get-DatumMode([int]$ctrlDir) {
+    if ($ctrlDir -gt 0) { return 3 }
+    return 4
+}
 
-    # Two bounds on a search that has nothing else to stop it: travel, and elapsed time.
-    $searchPulses = [Math]::Abs($maxMm) * $pulsesPerMm
-    $timeoutMs = [int](($searchPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 30000
+# Controller direction of each axis's home search, from where the sensor physically is.
+# X: cal.x_sign maps operator X+ to the wire (-1 on this machine: right = negative DPOS(0)).
+# Y: operator Y+ (front) is positive DPOS(1).
+function Get-HomeCtrlDir([string]$axis) {
+    if ($axis -eq "x") { return [int]($cal.x_sign * $homingCfg.x_home_dir) }
+    return [int]$homingCfg.y_home_dir
+}
+
+# ---------------------------------------------------------------------------------------
+# ⚠⚠ Serving STOP while a homing cycle is watched.
+#
+# This server answers one request at a time, and a homing cycle holds that one thread for up
+# to a minute per axis. Until 2026-10-18 nothing else was answered in that minute - /api/stop
+# included - so the page's STOP button did nothing while the gantry searched for its sensor.
+# While a homing move is watched, the NEXT request is now taken asynchronously: STOP (or
+# disarm) is carried out at once and answered, a status poll gets the current state, and
+# anything else is refused as busy. The main loop picks up a request taken this way.
+#
+# ⚠ Only the homing cycle watches like this. Park and the absolute move still hold the
+# server while they run (up to 30 s each), and STOP is not served during them. The E-stop
+# is single-channel and needs a person; it remains the only stop that reaches all three
+# controllers.
+$script:pendingCtx = $null
+
+function Write-JsonTo($resp, $obj) {
+    $resp.AddHeader("Cache-Control", "no-store, max-age=0")
+    $resp.ContentType = "application/json; charset=utf-8"
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes(($obj | ConvertTo-Json -Depth 5))
+    $resp.ContentLength64 = $bytes.Length
+    $resp.OutputStream.Write($bytes, 0, $bytes.Length)
+    $resp.Close()
+}
+
+# The software stop, shared by /api/stop and by the homing watch below.
+function Invoke-SoftwareStop {
+    # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
+    Enter-SafeState "Software STOP"
+    # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
+    Send-Gantry-Udp "101n" | Out-Null
+    Send-Gantry-Udp "102n" | Out-Null
+    # 3) 106r to BOTH boards: the vendor's limit-alarm stop (smt_link::udp
+    #    SOFT_STOP_BOTH_BOARDS). Read from context, not from a capture, so it is sent
+    #    alongside the jog stops, never instead of them. Vacuum is left as it is, so held
+    #    parts are not dropped onto the board.
+    Send-Gantry-Udp "106r" | Out-Null
+    Send-Head-Udp "106r" | Out-Null
+    $machineState.homing_active = $false
+    $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
+        "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+}
+
+# Called from the homing watch loops. Returns $true when a STOP arrived (it has already been
+# carried out and answered), $false otherwise.
+function Test-StopRequested {
+    if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
+    if (-not $script:pendingCtx.IsCompleted) { return $false }
+    $ctx = $listener.EndGetContext($script:pendingCtx)
+    $script:pendingCtx = $null
+    $path = $ctx.Request.Url.AbsolutePath
+    $isStop = ($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1")
+    if ($isStop) {
+        # Stop first, answer after: a stop is never refused and never waits on anything.
+        Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+        Invoke-SoftwareStop
+    }
+    try {
+        $obj = @{}
+        foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+        if (-not $isStop -and $path -ne "/api/status") {
+            $obj.error = "Busy: the gantry is homing. Only STOP is served until it finishes."
+        }
+        Write-JsonTo $ctx.Response $obj
+    } catch {
+        try { $ctx.Response.Close() } catch {}
+    }
+    return $isStop
+}
+
+# Wait for both gantry axes to stop, serving STOP meanwhile. Returns "" when idle, otherwise
+# why not (after stopping the axes).
+function Wait-IdleServingStop([int]$timeoutMs, [string]$what) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-        if ((Zmc-Exec "?IDLE($axis)") -eq "-1") { break }
-        $now = Zmc-Exec "?DPOS($axis)"
-        if ($now -match '^-?[\d.]+$' -and [Math]::Abs([double]$now) -gt $searchPulses) {
-            Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-            return ("Axis $axis travelled more than $maxMm mm without reaching its home switch - stopped.")
-        }
+        if (Test-AxesIdle) { return "" }
+        if (Test-StopRequested) { return "Stopped by the operator during homing ($what)." }
         Start-Sleep -Milliseconds 50
     }
-    if ((Zmc-Exec "?IDLE($axis)") -ne "-1") {
-        Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-        return ("Axis $axis did not finish homing within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
+    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+    return ("$what did not finish within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
+}
+
+# The axis starts ON its home sensor: it was left at home, or pushed there by hand. Move it
+# off - away from its end stop, so inward - until the input clears; the normal search then
+# runs from just outside. DATUM() is not trusted with this: what it does when it starts on the
+# switch is not documented in this repo, and the wrong guess pushes the axis into its own end
+# stop. Returns "" when the sensor is clear, otherwise why not.
+function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeLevel, [double]$pulsesPerMm) {
+    $maxMm = [Math]::Abs($homingCfg.sensor_escape_max_mm)
+    $maxPulses = [int][Math]::Round($maxMm * $pulsesPerMm)
+    Zmc-Exec "BASE($axis)" | Out-Null
+    Zmc-Exec ("MOVE(" + (-$ctrlDir * $maxPulses) + ")") | Out-Null
+    $timeoutMs = [int](($maxPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        $v = Zmc-Exec ("?IN(" + $datumIn + ")")
+        if ($v -match '^-?\d+$' -and [int]$v -ne $activeLevel) { break }
+        if ((Zmc-Exec "?IDLE($axis)") -eq "-1") { break }
+        if (Test-StopRequested) { return "Stopped by the operator during homing." }
+        Start-Sleep -Milliseconds 20
     }
-    $st = Zmc-Exec "?AXISSTATUS($axis)"
-    if ($st -match '^-?[\d.]+$' -and [double]$st -ne 0) {
-        return ("Axis $axis ended the homing search with AXISSTATUS=$st (not 0): an axis error, not a completed home.")
+    # Stop the escape where the sensor cleared (decelerating; Y2 follows Y1 through it).
+    Zmc-Exec "BASE($axis)" | Out-Null
+    Zmc-Exec "CANCEL(2)" | Out-Null
+    $err = Wait-IdleServingStop 5000 "moving off the home sensor"
+    if ($err) { return $err }
+    $v = Zmc-Exec ("?IN(" + $datumIn + ")")
+    if (-not ($v -match '^-?\d+$') -or [int]$v -eq $activeLevel) {
+        return ("Axis $axis is still on its home sensor after moving " + $maxMm + " mm off it. Either its flag is longer than that, or the sensor is stuck on. Nothing else was moved.")
     }
-    # ⚠ What is NOT checked: that the switch was actually crossed rather than already made
-    # when the search started. A datum input stuck ON looks exactly like a gantry that was
-    # already at home, and nothing here can tell them apart. The travel bound above catches
-    # the opposite failure - a switch that never makes.
     return ""
+}
+
+# Home one axis against its datum switch, bounded in direction, travel and time.
+# Returns "" on success, or the reason it failed. The caller has already checked that the
+# drives are enabled and the axes are idle, and has zeroed the counters (Set-GantryCounters).
+#
+# ⚠⚠ SAFETY. This axis has no travel limit the controller enforces and no limit the drive
+# enforces (P2-15..17), and the E-stop is single-channel and needs a person. What bounds this
+# move is software in this host: the wrong-way stop, the travel bound and the timeout below.
+# Run the first home with a hand on the E-stop. Racking between Y1 and Y2 is not detected by
+# anything while this runs.
+function Invoke-AxisDatum([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel, [double]$maxMm, [double]$pulsesPerMm) {
+    if ($null -eq $activeLevel) { return "Axis ${axis}: the home sensor's polarity was never recorded - run the sensor check for this axis again." }
+    $mode = Get-DatumMode $ctrlDir
+    Zmc-Exec "BASE($axis)" | Out-Null
+
+    # This routine changes the axis's SPEED, ACCEL and DECEL; they are put back afterwards, or
+    # the next jog would crawl at the search speed.
+    $saved = @{}
+    foreach ($p in 'SPEED', 'ACCEL', 'DECEL') {
+        $v = Zmc-Exec ("?" + $p + "(" + $axis + ")")
+        if ($v -match '^\d+(\.\d+)?$') { $saved[$p] = $v }
+    }
+
+    # Read the input RAW. An inversion left on by an interrupted cycle would read upside down.
+    Zmc-Exec ("INVERT_IN(" + $datumIn + ",OFF)") | Out-Null
+    try {
+        $raw = Zmc-Exec ("?IN(" + $datumIn + ")")
+        if (-not ($raw -match '^-?\d+$')) { return "Axis ${axis}: could not read home input $datumIn (answer: '$raw')." }
+        Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
+        # Explicit, so the overshoot past a switch that sits at the mechanical extreme is set
+        # here and not by whatever the last jog left behind: 20 mm/s stops in ~0.1 mm.
+        Zmc-Exec "ACCEL=500000" | Out-Null
+        Zmc-Exec "DECEL=1000000" | Out-Null
+
+        # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
+        if ([int]$raw -eq [int]$activeLevel) {
+            $err = Exit-HomeSensor $axis $datumIn $ctrlDir ([int]$activeLevel) $pulsesPerMm
+            if ($err) { return $err }
+            Zmc-Exec "BASE($axis)" | Out-Null
+        }
+
+        # The ZMC treats an origin input as ACTIVE WHEN OFF. A sensor whose input goes ON when
+        # triggered (the EE-SX672, dark-ON) therefore needs the input inverted for the search.
+        if ([int]$activeLevel -eq -1) { Zmc-Exec ("INVERT_IN(" + $datumIn + ",ON)") | Out-Null }
+        Zmc-Exec ("DATUM_IN=" + $datumIn) | Out-Null
+        Zmc-Exec ("CREEP=" + $homingCfg.creep_speed) | Out-Null
+
+        # Travel is measured from here. The counters were zeroed before the cycle, and the only
+        # move since (the escape) went the other way, so when DATUM() zeroes the axis at the
+        # switch the jump is in the search direction and cannot trip the wrong-way guard.
+        $s = Zmc-Exec "?DPOS($axis)"
+        if (-not ($s -match '^-?[\d.]+$')) { return "Axis ${axis}: could not read its position before the search (answer: '$s')." }
+        $start = [double]$s
+        Zmc-Exec ("DATUM(" + $mode + ")") | Out-Null
+
+        # Three bounds on a search that has nothing else to stop it: direction, travel, time.
+        $searchPulses = [Math]::Abs($maxMm) * $pulsesPerMm
+        $wrongWayPulses = [Math]::Abs($homingCfg.wrong_way_stop_mm) * $pulsesPerMm
+        $timeoutMs = [int](($searchPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000)
+        $timeoutMs = [Math]::Min($timeoutMs, [int](($searchPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 30000)
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+            if ((Zmc-Exec "?IDLE($axis)") -eq "-1") { break }
+            if (Test-StopRequested) { return "Stopped by the operator during homing." }
+            $now = Zmc-Exec "?DPOS($axis)"
+            if ($now -match '^-?[\d.]+$') {
+                $d = [double]$now - $start
+                # ⚠⚠ The direction guard. A search moving away from its sensor runs to the far
+                # end stop; this stops it after a few millimetres, whatever the cause - a mode
+                # convention that differs on this unit, an inverted input, a wrong x_sign.
+                if (($ctrlDir * $d) -lt (-$wrongWayPulses)) {
+                    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+                    return ("Axis $axis started its home search the WRONG way (DATUM($mode) moved " + [Math]::Round($d / $pulsesPerMm, 1) + " mm, expected the other sign) - stopped. The controller's search direction for mode $mode is not what this server assumed. Report this before trying again.")
+                }
+                if ([Math]::Abs($d) -gt $searchPulses) {
+                    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+                    return ("Axis $axis travelled more than " + [Math]::Round($maxMm) + " mm without reaching its home switch - stopped.")
+                }
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        if ((Zmc-Exec "?IDLE($axis)") -ne "-1") {
+            Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+            return ("Axis $axis did not finish homing within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
+        }
+        $st = Zmc-Exec "?AXISSTATUS($axis)"
+        if ($st -match '^-?[\d.]+$' -and [double]$st -ne 0) {
+            return ("Axis $axis ended the homing search with AXISSTATUS=$st (not 0): an axis error, not a completed home.")
+        }
+        return ""
+    } finally {
+        # The inversion is for the search only. Left on, every later ?IN() of this input -
+        # the operator's input scan included - would read upside down.
+        Zmc-Exec ("INVERT_IN(" + $datumIn + ",OFF)") | Out-Null
+        Zmc-Exec "BASE($axis)" | Out-Null
+        foreach ($p in $saved.Keys) { Zmc-Exec ($p + "=" + $saved[$p]) | Out-Null }
+    }
 }
 
 # With encoders wired: per-axis following error and Y1/Y2 racking. Returns $false (after
@@ -851,6 +1162,10 @@ function Enter-SafeState([string]$reason) {
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
 # disarms the machine and the operator has to arm again.
 function Sync-Hardware-State {
+    # This runs only from the main loop, never inside a homing cycle (which answers status
+    # polls itself), so no cycle can be in progress here. Clearing the flag means a cycle that
+    # ended in an exception cannot leave the page showing "homing" forever.
+    $machineState.homing_active = $false
     $machineState.homing_blockers = @(Get-HomingBlockers)
     $machineState.switch_home_available = [bool](Test-SwitchHomeAvailable)
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
@@ -973,7 +1288,14 @@ Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm 
 
 while ($listener.IsListening) {
     try {
-        $context = $listener.GetContext()
+        # A request may already have been taken while a homing cycle was watching for STOP
+        # (Test-StopRequested); finish taking that one before waiting for a new one.
+        if ($null -ne $script:pendingCtx) {
+            $context = $listener.EndGetContext($script:pendingCtx)
+            $script:pendingCtx = $null
+        } else {
+            $context = $listener.GetContext()
+        }
         $request = $context.Request
         $response = $context.Response
 
@@ -1303,20 +1625,9 @@ while ($listener.IsListening) {
 
         # 6. API: Stop
         if ($urlPath -eq "/api/stop") {
-            # A stop is never refused, whatever the arm state.
-            # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
-            Enter-SafeState "Software STOP"
-            # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
-            Send-Gantry-Udp "101n" | Out-Null
-            Send-Gantry-Udp "102n" | Out-Null
-            # 3) 106r to BOTH boards: the vendor's limit-alarm stop (smt_link::udp
-            #    SOFT_STOP_BOTH_BOARDS). Read from context, not from a capture, so it is sent
-            #    alongside the jog stops, never instead of them. Vacuum is left as it is, so held
-            #    parts are not dropped onto the board.
-            Send-Gantry-Udp "106r" | Out-Null
-            Send-Head-Udp "106r" | Out-Null
-            $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
-                "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+            # A stop is never refused, whatever the arm state. The same stop is served during a
+            # homing cycle by Test-StopRequested.
+            Invoke-SoftwareStop
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -1383,14 +1694,21 @@ while ($listener.IsListening) {
         # only thing that stops it is the software bound in Invoke-AxisDatum, in the same
         # host that would be at fault. A number somebody typed is not evidence. A number the
         # controller was seen to change, while the operator put a flag in that sensor's slot,
-        # is.
+        # is. It also records the sensor's POLARITY - the level the input reads while the
+        # sensor is blocked - which the search needs, because the ZMC takes an origin input as
+        # active when OFF and this sensor goes ON when blocked.
         #
-        #   phase=baseline  -> samples every input and remembers it
-        #   phase=trigger   -> samples again and compares. Confirmation is granted ONLY if
-        #                      EXACTLY ONE input changed and it is the one named for that
-        #                      axis. Two inputs changing means something else moved too and
-        #                      is refused; the wrong input changing names what it actually
-        #                      found, which is the answer the operator needs.
+        #   phase=baseline  -> samples every input and remembers it (sensor clear)
+        #   phase=watch     -> samples again and compares, without forgetting the baseline,
+        #                      so the page can poll it while the operator blocks the sensor:
+        #                      "waiting" until something changes. Confirmation is granted ONLY
+        #                      if EXACTLY ONE input changed and it is the one named for that
+        #                      axis. Two inputs changing means something else moved too and is
+        #                      refused; the wrong input changing names what it actually found,
+        #                      which is the answer the operator needs.
+        #   phase=trigger   -> the same comparison, once (the older two-button form).
+        #   phase=released  -> whether the confirmed sensor reads clear again, so the page can
+        #                      wait for the operator's hand before checking the next sensor.
         #
         # When both axes are confirmed the server sets homing.method = "switch" itself. That
         # is the owner's 2026-10-17 point: the manual confirmations were a workaround for not
@@ -1402,6 +1720,21 @@ while ($listener.IsListening) {
             $phase = $request.QueryString["phase"]
             $want = if ($axis -eq "x") { $homingCfg.x_datum_in } else { $homingCfg.y1_datum_in }
             if ($null -eq $want) { Send-Refusal "No ZMC input is named for the $axis home sensor yet"; continue }
+            $levelKey = if ($axis -eq "x") { "x_home_active_level" } else { "y1_home_active_level" }
+            $reply = @{}
+            foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
+
+            # Raw levels only. An inversion left on by an interrupted homing cycle would make the
+            # recorded polarity upside down.
+            Zmc-Exec ("INVERT_IN(" + $want + ",OFF)") | Out-Null
+
+            if ($phase -eq "released") {
+                $v = Zmc-Exec "?IN($want)"
+                $lvl = $homingCfg[$levelKey]
+                $reply.check_state = $(if ($v -match '^-?\d+$' -and $null -ne $lvl -and [int]$v -ne [int]$lvl) { "released" } else { "held" })
+                Send-Json $reply
+                continue
+            }
 
             $now = @{}
             for ($n = 0; $n -le 23; $n++) {
@@ -1410,11 +1743,13 @@ while ($listener.IsListening) {
             }
             if ($phase -eq "baseline") {
                 $script:datumCheckBase = @{ axis = $axis; inputs = $now }
-                $machineState.last = "Sensor check, step 1 of 2: inputs recorded with the $axis sensor clear. Now put the flag in that sensor's slot (or jog the gantry to it by hand, drives off) and press step 2."
-                Send-Json $machineState
+                $machineState.last = "Sensor check: inputs recorded with the $axis sensor clear. Now hold a finger or a piece of paper in that sensor's slot."
+                $reply.last = $machineState.last
+                $reply.check_state = "baseline"
+                Send-Json $reply
                 continue
             }
-            if ($phase -ne "trigger") { Send-Refusal "phase must be baseline or trigger"; continue }
+            if ($phase -ne "trigger" -and $phase -ne "watch") { Send-Refusal "phase must be baseline, watch, trigger or released"; continue }
             if ($null -eq $script:datumCheckBase -or $script:datumCheckBase.axis -ne $axis) {
                 Send-Refusal "Run step 1 for this axis first: the check compares against a reading taken with the sensor clear"
                 continue
@@ -1424,6 +1759,11 @@ while ($listener.IsListening) {
                 if ($script:datumCheckBase.inputs.ContainsKey($k) -and $script:datumCheckBase.inputs[$k] -ne $now[$k]) {
                     $changed += [int]$k
                 }
+            }
+            if ($changed.Count -eq 0 -and $phase -eq "watch") {
+                $reply.check_state = "waiting"
+                Send-Json $reply
+                continue
             }
             $script:datumCheckBase = $null
             if ($changed.Count -eq 0) {
@@ -1437,20 +1777,31 @@ while ($listener.IsListening) {
             if ($changed[0] -ne $want) {
                 # Exactly one input changed, so this is where the sensor is. Adopt that number,
                 # but do NOT confirm it: the check has to be run again against the new number.
+                # Never an input that already has a job: one job per input, and a home input is
+                # never also a limit (HARDWARE-FINDINGS.md §17.8d).
+                $other = $(if ($axis -eq "x") { $homingCfg.y1_datum_in } else { $homingCfg.x_datum_in })
+                if ($changed[0] -eq $other -or $changed[0] -eq $homingCfg.x_limit_in -or $changed[0] -eq $homingCfg.y_limit_in) {
+                    Send-Refusal ("Input " + $changed[0] + " changed, not " + $want + ", and input " + $changed[0] + " already belongs to another sensor (the other home sensor or a travel limit). Nothing was changed or confirmed - check which sensor was blocked, and the wiring.")
+                    continue
+                }
                 $key = $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" })
                 $homingCfg[$key] = [int]$changed[0]
-                Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the two-step check once more to confirm it.")
+                Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the sensor check once more to confirm it.")
                 continue
             }
             if ($axis -eq "x") { $homingCfg.x_input_confirmed = $true } else { $homingCfg.y1_input_confirmed = $true }
-            $msg = "Confirmed: the $axis home sensor changes input $want on this machine."
+            $homingCfg[$levelKey] = $now["$want"]
+            $msg = "Confirmed: the $axis home sensor changes input $want on this machine, and reads " + $(if ($now["$want"] -eq -1) { "ON" } else { "OFF" }) + " while blocked."
             if ($homingCfg.x_input_confirmed -and $homingCfg.y1_input_confirmed -and $homingCfg.method -ne "switch") {
                 $homingCfg.method = "switch"
                 $msg += " Both sensors are now proven, so homing is switched on and the hand-pushed corner reference is no longer how this machine finds itself. ⚠ The first homing cycle is still an unbounded move - run it with a hand on the E-stop."
             }
             $machineState.last = $msg
             Sync-Hardware-State
-            Send-Json $machineState
+            $reply = @{}
+            foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
+            $reply.check_state = "confirmed"
+            Send-Json $reply
             continue
         }
 
@@ -1474,10 +1825,16 @@ while ($listener.IsListening) {
             $urlPath = "/api/datum/home"
         }
 
-        # A real homing cycle: each axis driven to its own home switch by the controller.
-        # This is the only datum on this machine that does not depend on a person putting the
-        # gantry somewhere first - and it needs switches the ZMC can read, which it does not
-        # have yet. Get-HomingBlockers says exactly what is missing.
+        # A real homing cycle, which is what the owner described on 2026-10-18 - wherever the
+        # gantry is: *"first it goes and finds the rear sensors, goes slower, then comes
+        # forward and stops on home."* In order:
+        #   1. every nozzle up (102w, as the vendor's own reset did): the search sweeps the
+        #      gantry across the work area and a nozzle left down would hit what is there;
+        #   2. X to its sensor at the right end, fast, then creeping off it (DATUM);
+        #   3. Y to its sensor at the rear, the same way, with Y2 following Y1;
+        #   4. that corner is named in the frame this server has always used;
+        #   5. X and Y move out to the factory stop position and stop.
+        # STOP from the page is served throughout (Test-StopRequested).
         #
         # Y2 stays linked to Y1 throughout, so the Y search moves both sides together. That
         # homes the gantry; it does NOT square it. Squaring needs a second switch on Y2 and
@@ -1490,20 +1847,83 @@ while ($listener.IsListening) {
             if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; continue }
             if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; continue }
             if (-not $machineState.y2_locked) { Send-Refusal "Y2 is not linked to Y1: homing Y would move one side of the gantry alone"; continue }
+            if ($machineState.link_follows_redefine -ne $false) {
+                Send-Refusal "The Y link check did not run when the gantry was armed, so it is not known whether homing Y1 would drive Y2 alone. Disarm and arm again."
+                continue
+            }
+
+            # Where the cycle will end, checked before anything moves.
+            $homeX = Get-HomedCoordinate "x"
+            $homeY = Get-HomedCoordinate "y"
+            $stopX = $homeX - $homingCfg.x_home_dir * $homingCfg.x_stop_from_home_mm
+            $stopY = $homeY - $homingCfg.y_home_dir * $homingCfg.y_stop_from_home_mm
+            if ($stopX -lt $cal.x_min_safe_mm -or $stopX -gt $cal.x_max_safe_mm -or $stopY -lt $cal.y_min_safe_mm -or $stopY -gt $cal.y_max_safe_mm) {
+                Send-Refusal ("The stop position after homing (X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm) is outside the soft limits. Check homing.x_stop_from_home_mm / y_stop_from_home_mm.")
+                continue
+            }
 
             # The datum is false from the first pulse of the search until the cycle completes.
             $machineState.datum_set = $false
-            $machineState.last = "Homing: X to its home switch..."
-            $err = Invoke-AxisDatum 0 $homingCfg.x_datum_mode $homingCfg.x_datum_in $homingCfg.search_max_mm $cal.pulses_per_mm_x
-            if ($err) { Enter-SafeState $err; Send-Refusal $err; continue }
-            $machineState.last = "Homing: Y to its home switch..."
-            $err = Invoke-AxisDatum 1 $homingCfg.y_datum_mode $homingCfg.y1_datum_in $homingCfg.search_max_mm $cal.pulses_per_mm_y
-            if ($err) { Enter-SafeState $err; Send-Refusal $err; continue }
+            $machineState.homing_active = $true
 
-            # Both switches found. DPOS is 0 on each axis; say what that point is called.
-            Set-Datum $homingCfg.x_at_home_mm $homingCfg.y_at_home_mm "switch_home"
+            # 1. Nozzles up. ⚠ The head board acknowledges nothing: this is the vendor's own
+            #    Z home and the same fixed wait the Z-home button uses, not a confirmation.
+            $machineState.last = "Homing: raising every nozzle (Z home)..."
+            Send-Head-Udp "102w" | Out-Null
+            $err = ""
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            while ($sw.ElapsedMilliseconds -lt 3000) {
+                if (Test-StopRequested) { $err = "Stopped by the operator during homing."; break }
+                Start-Sleep -Milliseconds 50
+            }
+            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+            $machineState.z_homed = $true
+
+            # Counters to zero, with the link out of the way: travel is measured from here.
+            if (-not (Set-GantryCounters 0 0)) {
+                $err = "Y2 did not link to Y1 again after the counters were zeroed - homing not started."
+                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+            }
+
+            # 2. X
+            $machineState.last = "Homing: X to its sensor at the right end..."
+            $xMax = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20)
+            $err = Invoke-AxisDatum 0 $homingCfg.x_datum_in (Get-HomeCtrlDir "x") $homingCfg.x_home_active_level $xMax $cal.pulses_per_mm_x
+            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+
+            # 3. Y, both sides together
+            if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                $err = "Y2 is no longer linked to Y1 - Y not homed."
+                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+            }
+            $machineState.last = "Homing: Y to its sensor at the rear..."
+            $yMax = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20)
+            $err = Invoke-AxisDatum 1 $homingCfg.y1_datum_in (Get-HomeCtrlDir "y") $homingCfg.y1_home_active_level $yMax $cal.pulses_per_mm_y
+            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+
+            # 4. Both sensors found. Name that corner.
+            Set-Datum $homeX $homeY "switch_home"
+            if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                $err = "Homed, but Y2 did not link to Y1 again - not moving to the stop position."
+                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+            }
+
+            # 5. Out to the factory stop position: X first, then Y, each waited for.
+            $machineState.last = "Homing: moving to the stop position..."
+            Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+            Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $homeX) * $cal.pulses_per_mm_x)) + ")") | Out-Null
+            $err = Wait-IdleServingStop 30000 "the X move to the stop position"
+            if (-not $err) {
+                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=60000" | Out-Null
+                Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $homeY) * $cal.pulses_per_mm_y) + ")") | Out-Null
+                $err = Wait-IdleServingStop 30000 "the Y move to the stop position"
+            }
+            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+
+            $machineState.homing_active = $false
             Sync-Hardware-State
-            $machineState.last = ("Homed on the switches: X = " + $homingCfg.x_at_home_mm + " mm, Y = " + $homingCfg.y_at_home_mm + " mm. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
+            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + "). The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
             Send-Json $machineState
             continue
         }

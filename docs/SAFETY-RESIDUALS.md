@@ -1454,3 +1454,96 @@ replace the person. The first homing cycle after this lands is run with a hand o
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 — the home sensors are on the ZMC, and Reset becomes a complete homing cycle
+
+**A hardware change, and a change to a motion path.** The owner wired both home sensors to the
+`ZMC` on 2026-10-18 — X (upper `EE-SX672`) on `IN0`, Y (lower) on `IN1`, the two reed travel
+limits on `IN2` / `IN3` (`docs/HARDWARE-FINDINGS.md` §17.8f) — and reports the wiring exact
+and the sensors tested. Logged here first, per `CLAUDE.md`, because it is what lets the
+server's header note *"Homing is NOT implemented"* be rewritten, and because Reset now drives
+both axes and the head without a further confirmation.
+
+### What the owner asked
+
+*"It doesn't matter where the gantry is: when we press home, it first goes and finds the rear
+sensors, goes slower, then comes forward and stops on home."* (owner, 2026-10-18)
+
+### What changed, in the order Reset now runs
+
+1. **Every nozzle up first** (`102w`, as the vendor's own reset did). The search sweeps the
+   gantry across the work area; a nozzle left down would hit what is there.
+2. **X, then Y, each to its sensor fast, then creeping off it** (`DATUM()`), Y with Y2
+   following Y1.
+3. The corner is named in the frame this server has always used (rear-right = X at full
+   stroke, Y 0), and the gantry **moves out to the factory stop position** (X 113.33 mm left,
+   Y 135 mm forward, from `贴片机运行参数.txt`) and stops.
+
+### ⚠⚠ Four defects found in the homing path before it ever ran
+
+None of these had reached the machine — Reset was locked until the sensor check — and each
+would have on the first press:
+
+- **Both searches would have run the wrong way.** The modes were a typed `3`, commented as
+  the negative search. ZMotion's own example describes `datum(3)` as searching **forward**.
+  Both homes are in the negative controller direction (X because `x_sign = -1`, Y because the
+  rear is `Y−`), so both axes would have driven **away** from their sensors into the far end
+  stops, under a travel bound longer than either stroke. The mode is now **derived** from
+  which end the sensor is at; mode 4 for the reverse search is an inference from the same
+  pattern, which is why a **wrong-way guard** now stops any search that moves more than
+  3 mm the other way.
+- **The search would have looked for the wrong level.** The `ZMC` takes an origin input as
+  active when **OFF**; an `EE-SX672` in dark-ON mode pulls its input **ON** when the flag is
+  in the slot. `DATUM()` would have read "at home" everywhere except at home. The sensor check
+  now records the level each input reads while blocked, and the search inverts the input for
+  its own duration only.
+- **X would have been homed into the wrong frame.** `x_at_home_mm = 0.0` put X = 0 at the
+  right-hand end; the soft-limit rule lets a jog run "inward" toward 20 mm, which from there is
+  `X+` — physically **into** the right-hand end stop. Replaced by a gap from the end stop in
+  the corner frame.
+- **Defaults could not be changed.** The server saves the whole homing block on every sync
+  and loaded every field back, so the old `IN10` / `IN11`, mode 3 and speeds already in
+  `machine-state.json` would have silently replaced the new code. Input numbers and polarity
+  now load only once the sensor check has confirmed them; modes and speeds do not load.
+
+### What else changed
+
+- ⚠⚠ **STOP now works during homing.** This server answers one request at a time and a
+  search holds it for up to a minute per axis; the page's STOP did nothing meanwhile. During a
+  homing cycle the next request is now taken asynchronously: STOP or disarm is carried out at
+  once, a status poll is answered, anything else is refused as busy.
+- ⚠⚠ **Whether Y2 follows a redefinition of Y1 is measured, not assumed.** `DATUM()` zeroes Y1
+  when it finds the switch. If this controller's `CONNECT` took that as motion, Y2 would be
+  driven by the whole search distance with Y1 standing still. At every arm, before the drives
+  come on (`WDOG=0`), Y1's counters are moved 100 pulses (0.2 mm) and back while Y2's commanded
+  position is watched. If Y2 followed, Y homing is **refused**. The probe's own worst case is
+  Y2 moving 0.2 mm and back, and only if `WDOG=0` does not hold the pulses. Counters are also
+  no longer written with the link in place.
+- A search that **starts on its sensor** first moves off it — inward, at most 30 mm, until
+  the input clears — rather than trusting `DATUM()` with that case, which is not documented in
+  this repo; the wrong guess pushes the axis into its own end stop.
+- The sensor check is **one press**: the page polls the inputs while the operator holds a
+  finger in each slot in turn. It is the same proof — exactly one input changed, and it was the
+  named one — plus the polarity.
+
+### Residuals this does not retire
+
+- ⚠⚠ **Racking stays undetected.** Y1 and Y2 home on one switch; nothing compares them.
+- ⚠⚠ **No travel limit is enforced by any controller or drive.** The reed switches on `IN2` /
+  `IN3` are wired and **read by nothing**; `NoControllerSideTravelLimit` stands.
+- ⚠ Each home sensor sits at the mechanical extreme (owner), so the room to stop past it is
+  unmeasured and may be none. The search runs at 20 mm/s with explicit deceleration for that
+  reason; `SPEED` / `CREEP` are not validated on this unit.
+- ⚠ The Y-link probe tests a counter write, not `DATUM()` itself. It is the closest thing
+  measurable with the drives off; the first Y home is still watched with a hand on the E-stop.
+- ⚠ The head board acknowledges nothing: "nozzles up" is the vendor's `102w` and a fixed
+  3 s wait, not a confirmation.
+- ⚠ `500 pulses/mm` is unverified with a ruler, so the stop position and every homed
+  coordinate are in an unverified unit; the X/Y pairing of the factory stop figures is open
+  (`docs/HARDWARE-FINDINGS.md` §17.8e).
+- ⚠ Park and the absolute move still hold the server while they run, and STOP is not served
+  during them.
+- The homing cycle still does **not** start by itself at boot (2026-10-17, third entry).
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

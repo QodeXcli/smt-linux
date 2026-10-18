@@ -268,3 +268,27 @@ Until then the page correctly offers the manual corner — but now says that is 
 Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
 guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
 axis, and racking undetected.
+
+## Fifth pass, 2026-10-18: the sensor check becomes one press, and Reset shows its progress
+
+The owner, after wiring both sensors: Reset was still locked, because the sensor check had not
+run, and the check was two buttons per axis. That is a lot to ask of someone who has just said
+the wiring is right.
+
+- **One button, `🔌 بررسی سنسورها`.** The page records the inputs, says which slot to put a
+  finger in, polls until the controller sees that input change, waits for the hand to come out,
+  then does the other sensor. The proof is unchanged — exactly one input changed and it was the
+  named one — and the server records each sensor's polarity at the same moment, which the
+  homing search needs (`docs/HARDWARE-FINDINGS.md` §17.8g). The text beside it says that this is
+  not doubt about the wiring: it is what tells X from Y and ON from OFF.
+- **The power-on bar shows the cycle running** (`homing_active`) and says that only STOP works
+  until it finishes; the server now answers STOP during homing.
+- The note under the power-on section no longer says the sensors are on the vendor board, and
+  describes the cycle the owner asked for: nozzles up, both axes fast to the rear-right sensors,
+  slow off them, then forward to the factory stop position.
+- Refusals from the check and from the new homing guards have Persian lines; the regex for a
+  search that never found its sensor now matches the server's actual wording.
+
+Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
+guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
+axis, and racking undetected.

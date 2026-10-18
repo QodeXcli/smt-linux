@@ -1,0 +1,67 @@
+# Offline test that STOP is served while a homing cycle holds the server (Test-StopRequested
+# in webui-server.ps1), over real HTTP on localhost:18741. Moves nothing: the controller and
+# the UDP links are replaced by recorders.
+#
+#   pwsh -NoProfile -File scripts/test_stop_during_homing.ps1
+param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
+$ErrorActionPreference = 'Stop'
+$t = $null; $e = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$t, [ref]$e)
+$top = $ast.EndBlock.Statements
+$defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and @('cal','gantryCfg','homingCfg','headCfg','machineState') -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$GantryIp = "x"; $HeadIp = "y"; $ZmcIp = "z"; $controllerConnected = $true; $zmcHandle = [IntPtr]1
+. ([scriptblock]::Create($defs)); . ([scriptblock]::Create($state))
+$script:pendingCtx = $null
+$script:sent = New-Object System.Collections.ArrayList
+function Zmc-Exec([string]$c) { [void]$script:sent.Add($c); return "" }
+function Send-Head-Udp([string]$c) { [void]$script:sent.Add("HEAD:$c"); return $true }
+function Send-Gantry-Udp([string]$c) { [void]$script:sent.Add("GANTRY:$c"); return $true }
+function Clear-FeederQueue { return @() }
+
+$listener = New-Object System.Net.HttpListener
+$listener.Prefixes.Add("http://localhost:18741/")
+$listener.Start()
+$client = New-Object System.Net.Http.HttpClient
+function Serve-Until([System.Threading.Tasks.Task]$task) {
+    $stop = $false
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while (-not $task.IsCompleted -and $sw.ElapsedMilliseconds -lt 5000) { if (Test-StopRequested) { $stop = $true }; [System.Threading.Thread]::Sleep(10) }
+    return $stop
+}
+$fails = 0
+$machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.homing_active = $true
+
+$task = $client.GetAsync("http://localhost:18741/api/status")
+$stop = Serve-Until $task
+$body = $task.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+if ($stop -or $body.error -or -not $machineState.armed) { "FAIL status during homing"; $fails++ } else { "PASS status during homing is answered, not a stop" }
+
+$task = $client.PostAsync("http://localhost:18741/api/jog?axis=x&mm=5", $null)
+$stop = Serve-Until $task
+$body = $task.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+if ($stop -or $body.error -notlike "Busy*") { "FAIL jog during homing"; $fails++ } else { "PASS jog during homing is refused as busy" }
+
+$script:sent.Clear()
+$task = $client.PostAsync("http://localhost:18741/api/stop", $null)
+$stop = Serve-Until $task
+$body = $task.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+$first = $script:sent[0]
+if (-not $stop -or $machineState.armed -or $machineState.homing_active -or $first -ne "RAPIDSTOP(2)" -or ($script:sent -notcontains "HEAD:106r") -or $body.last -notlike "SOFTWARE STOP*") { "FAIL stop during homing (first=$first armed=$($machineState.armed))"; $fails++ } else { "PASS stop during homing: RAPIDSTOP first, disarmed, UDP stops sent, answered" }
+
+$machineState.armed = $true
+$task = $client.PostAsync("http://localhost:18741/api/arm?on=0", $null)
+$stop = Serve-Until $task
+if (-not $stop -or $machineState.armed) { "FAIL disarm during homing"; $fails++ } else { "PASS disarm during homing is treated as a stop" }
+
+# A pending BeginGetContext is left behind; the main loop must pick up the next request from it.
+[void](Test-StopRequested)
+if ($null -eq $script:pendingCtx) { "FAIL no pending context left"; $fails++ }
+$task = $client.GetAsync("http://localhost:18741/index.html")
+$ctx = $listener.EndGetContext($script:pendingCtx); $script:pendingCtx = $null
+if ($ctx.Request.Url.AbsolutePath -ne "/index.html") { "FAIL main loop pickup"; $fails++ } else { "PASS main loop picks up the request taken during homing" }
+$ctx.Response.StatusCode = 200; $ctx.Response.Close()
+[void]$task.Wait(2000)
+$listener.Stop()
+"failures: $fails"
+exit [int]($fails -ne 0)

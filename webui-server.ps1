@@ -164,7 +164,12 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     for ($k = 0; $k -lt 200; $k++) { if ($null -eq (Read-HeadReport)) { break } }   # drop stale reports
     # The eight :2000 frames of the vendor's 保存设置 from this machine's run-parameter file
     # (smt_link::udp ParameterUpload::as_read), without the Z-reset groups 51/52/53p, which move nozzles.
-    foreach ($f in @("50100.00p", "61100p", "6210p", "71300p", "72100p", "81100p", "8210p", "91300p")) { Send-Head-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
+    # Z high speed (71p, 300) and Z acceleration (81p, 100) are scaled by motion.z_factor (1 unless
+    # the owner raised it on the page); the unit of both is not known (run-parameter-file.md).
+    $zf = [Math]::Max(1.0, [Math]::Min(2.0, [double]$motionCfg.z_factor))
+    $zHigh = "71" + [int][Math]::Round(300 * $zf) + "p"
+    $zAcc = "81" + [int][Math]::Round(100 * $zf) + "p"
+    foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { Send-Head-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
     for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { Send-Head-Udp ("00" + $n + "q") | Out-Null; Start-Sleep -Milliseconds 5 }
     Send-Head-Udp "101w" | Out-Null
     $homed = @{}; $done = $false
@@ -313,6 +318,30 @@ function Clear-FeederQueue {
 #   This server talks to three controllers over three links; there is no known stop
 #   command for the head board, so a software stop cannot reach the Z lifts / rotations.
 
+# One gantry axis's speed, acceleration, deceleration and S-curve, from $motionCfg (axis 0 = X,
+# 1 = Y1, 2 = Y2, which follows Y1 while linked). $capMmS lowers the speed for a move that has
+# its own ceiling. Leaves BASE on that axis, so the MOVE that follows goes to it. At level 1
+# these are exactly the figures every move used before 2026-10-18. FASTDEC (RAPIDSTOP) never
+# drops below what arming set before: X 6000, Y 4000 mm/s^2.
+function Set-GantryProfile([int]$axis, [double]$capMmS = 0) {
+    $isX = ($axis -eq 0)
+    $ppm = $(if ($isX) { $cal.pulses_per_mm_x } else { $cal.pulses_per_mm_y })
+    $v = $(if ($isX) { $motionCfg.x_speed } else { $motionCfg.y_speed })
+    if ($capMmS -gt 0) { $v = [Math]::Min($v, $capMmS) }
+    $acc = $(if ($isX) { $motionCfg.x_accel } else { $motionCfg.y_accel })
+    $dec = $(if ($isX) { $motionCfg.x_decel } else { $motionCfg.y_decel })
+    $sp = [long][Math]::Min($motionLimits.max_pps, [Math]::Round($v * $ppm))
+    $ac = [long][Math]::Round($acc * $ppm)
+    $dc = [long][Math]::Round($dec * $ppm)
+    $fd = [long][Math]::Max(1.5 * $dc, $(if ($isX) { 6000 } else { 4000 }) * $ppm)
+    Zmc-Exec "BASE($axis)" | Out-Null
+    Zmc-Exec "SPEED=$sp" | Out-Null
+    Zmc-Exec "ACCEL=$ac" | Out-Null
+    Zmc-Exec "DECEL=$dc" | Out-Null
+    Zmc-Exec "FASTDEC=$fd" | Out-Null
+    Zmc-Exec ("SRAMP=" + [int]$motionCfg.sramp_ms) | Out-Null
+}
+
 # Gantry drive configuration. Applied ONLY when the operator arms (never at startup).
 # The Y2 follow ratio must be confirmed on the machine (docs/HARDWARE-FINDINGS.md §3f:
 # hand-turn test with couplings open) and recorded in machine-state.json as
@@ -337,25 +366,25 @@ function Enable-Drives {
             Zmc-Exec "DATUM_IN=-1" | Out-Null
         }
 
+        # The controller's own pulse ceiling: a SPEED above MAX_SPEED is clipped by the ZMC
+        # (AXISSTATUS 4096), so a faster level would quietly not be faster.
+        $mx = Zmc-Exec "?MAX_SPEED(0)"
+        if ($mx -match '^\d+(\.\d+)?$' -and [double]$mx -gt 0) {
+            $motionLimits.controller_max_speed = [double]$mx
+            $motionLimits.max_pps = [long][Math]::Min(500000, [double]$mx)
+        }
+
         Zmc-Exec "BASE(1)"
         Zmc-Exec "CANCEL(2)"
         Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.y_encoders_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
-        Zmc-Exec "SPEED=100000"
-        Zmc-Exec "ACCEL=500000"
-        Zmc-Exec "DECEL=1000000"
-        Zmc-Exec "FASTDEC=2000000"
-        Zmc-Exec "SRAMP=50"
-        
+        Set-GantryProfile 1
+
         Zmc-Exec "BASE(2)"
         Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.y_encoders_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
-        Zmc-Exec "SPEED=100000"
-        Zmc-Exec "ACCEL=500000"
-        Zmc-Exec "DECEL=1000000"
-        Zmc-Exec "FASTDEC=2000000"
-        Zmc-Exec "SRAMP=50"
-        
+        Set-GantryProfile 2
+
         # Software gear link on the ZMC: axis 2 follows axis 1 at the verified ratio.
         # This is a controller-side follow, not a hardware lock, and it does not detect racking.
         # AXIS_MODE back to 0 (an earlier version set 2 = "keep the link through alarms/limits").
@@ -365,11 +394,7 @@ function Enable-Drives {
         Zmc-Exec "CANCEL(2)"
         Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.x_encoder_wired) { 4 } else { 1 }))
         Zmc-Exec "UNITS=1"
-        Zmc-Exec "SPEED=250000"
-        Zmc-Exec "ACCEL=1500000"
-        Zmc-Exec "DECEL=2000000"
-        Zmc-Exec "FASTDEC=3000000"
-        Zmc-Exec "SRAMP=50"
+        Set-GantryProfile 0
 
         Zmc-Exec "WDOG=1"
         Write-Output ("Drives enabled. Axis 2 follows axis 1 at ratio " + $gantryCfg.y2_connect_ratio)
@@ -662,8 +687,68 @@ $headCfg = @{
     z_pulses_per_mm = 100.0
     z_max_down_mm = 42.0   # owner 2026-10-18: the feeder pick is 39 mm down; 100 pulses/mm measured
     z_down_sign = -1
-    # Taught by the operator: how far below home a nozzle goes to pick from a feeder.
-    pick_depth_mm = $null
+    # How far below home a nozzle goes to pick from a feeder. 33 mm is the owner's figure
+    # (2026-10-18 12:24, "about 33 mm down the nozzle reaches the feeder"); a depth taught on
+    # the machine with 'save pick depth' replaces it.
+    pick_depth_mm = 33.0
+}
+
+# Motion profile (machine-state.json "motion"): gantry speed and acceleration in mm/s and
+# mm/s^2, the S-curve in ms, and a factor on the head board's Z speed. Every gantry move this
+# server makes (jog, absolute move, park, the end of Reset, the bottom camera) takes its speed
+# from here; homing keeps its own search and creep speeds.
+#
+# Made adjustable 2026-10-18 at the owner's request ("raise the pick speed and the
+# acceleration, I want maximum performance"). Level 1 is what every move used before, and
+# stays the default: X 500 mm/s and 3000 mm/s^2, Y 200 mm/s and 1000 mm/s^2. Levels 2-5 are
+# one press on the page, so a faster profile is written to the controller only when the owner
+# picks it, and the page's repeatability test (marker, far corner, back, five times) says what
+# each level costs in accuracy before a level is kept. docs/SAFETY-RESIDUALS.md 2026-10-18.
+#
+# ⚠⚠ Faster is not checked by anything on the machine. No controller or drive enforces a
+# travel limit, the drives' alarm outputs reach nothing (HARDWARE-FINDINGS.md 16.2: DB15 pin 7
+# not wired), so a Delta drive that trips on a hard acceleration goes servo-off while the ZMC
+# keeps counting - and if that is one Y side, the gantry racks and nothing detects it. The
+# E-stop is single-channel and needs a person, and from a higher speed the gantry runs further
+# before it stops.
+#
+# z_factor multiplies the vendor's Z high speed (71p, 300) and Z acceleration (81p, 100), sent
+# at the next head reset. ⚠ Z is an open-loop stepper with no position feedback: a stall loses
+# height silently, and a nozzle that did not come all the way up is still recorded at 0. So
+# it stays 1 until the owner raises it and checks by eye that a nozzle still just touches at
+# the pick depth after a run of fast strokes.
+$motionCfg = @{
+    level = 1
+    x_speed = 500.0; x_accel = 3000.0; x_decel = 4000.0
+    y_speed = 200.0; y_accel = 1000.0; y_decel = 2000.0
+    sramp_ms = 50
+    z_factor = 1.0
+    # A gantry move longer than travel_jog_mm is refused while any nozzle was last sent more
+    # than z_travel_clear_mm down. 10 mm is inferred, not measured: it leaves the 33 mm pick
+    # plane with 23 mm of air, and lets a nozzle sit at its bottom-camera focus (about 6 mm)
+    # while the gantry centres it.
+    z_travel_clear_mm = 10.0
+    travel_jog_mm = 2.0
+    # True once the owner picks a level on the page; until then the file's copy is an old
+    # default written back by the sync, and is not loaded.
+    set_by_operator = $false
+}
+$motionLevels = @(
+    @{ level = 1; x_speed = 500; x_accel = 3000; x_decel = 4000; y_speed = 200; y_accel = 1000; y_decel = 2000; sramp_ms = 50 },
+    @{ level = 2; x_speed = 700; x_accel = 5000; x_decel = 6000; y_speed = 400; y_accel = 2500; y_decel = 3000; sramp_ms = 40 },
+    @{ level = 3; x_speed = 850; x_accel = 8000; x_decel = 9000; y_speed = 600; y_accel = 4000; y_decel = 5000; sramp_ms = 30 },
+    @{ level = 4; x_speed = 1000; x_accel = 12000; x_decel = 12000; y_speed = 800; y_accel = 6000; y_decel = 7000; sramp_ms = 25 },
+    @{ level = 5; x_speed = 1000; x_accel = 16000; x_decel = 16000; y_speed = 1000; y_accel = 9000; y_decel = 9000; sramp_ms = 20 }
+)
+# The ZMC's pulse output tops out at 500 kpps, which is also the motors' 3000 rpm at
+# 10,000 pulses/rev (P1-44/45 = 128/1): 1000 mm/s at 500 pulses/mm. Arming reads the
+# controller's own MAX_SPEED and lowers this if that is lower.
+$motionLimits = @{
+    max_pps = 500000
+    max_accel = 20000.0
+    min_speed = 10.0
+    min_accel = 100.0
+    z_factors = @(1.0, 1.25, 1.5, 2.0)
 }
 
 # ZMC AXISSTATUS bits that stop and disarm, by ZMotion's table (Get-AxisStatusText):
@@ -754,6 +839,12 @@ if (Test-Path $stateFile) {
             # and refuse every feeder pick (39 mm). The figure above is the one that counts.
             if ($loaded.head.z_down_sign -eq 1 -or $loaded.head.z_down_sign -eq -1) { $headCfg.z_down_sign = [int]$loaded.head.z_down_sign }
             if ($null -ne $loaded.head.pick_depth_mm) { $headCfg.pick_depth_mm = [double]$loaded.head.pick_depth_mm }
+        }
+        if ($loaded.motion -and $loaded.motion.set_by_operator -eq $true) {
+            foreach ($k in 'level', 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms', 'z_factor') {
+                if ($null -ne $loaded.motion.$k) { $motionCfg[$k] = [double]$loaded.motion.$k }
+            }
+            $motionCfg.set_by_operator = $true
         }
         if ($loaded.calibration) {
             $cal.pulses_per_mm_x = [double]$loaded.calibration.pulses_per_mm_x
@@ -861,6 +952,9 @@ $machineState = [hashtable]::Synchronized(@{
     lock_note = ""
     nozzle_count = $headCfg.nozzle_count
     z_cfg = $headCfg
+    motion_cfg = $motionCfg
+    motion_levels = $motionLevels
+    motion_limits = $motionLimits
     # False until a head reset (101w) or the operator's Z zero in this session: before that,
     # Z positions are unknown.
     z_homed = $false
@@ -899,6 +993,24 @@ for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
     $machineState.valves["b_$i"] = $false       # Blow-off (Bank B)
     $machineState.rotations["r_$i"] = 0.0       # Angle deg
     $machineState.z_heights["z_$i"] = 0         # Steps
+}
+
+# Why a gantry move of $moveMm may not run now, or "" when it may: a nozzle this server last
+# sent more than z_travel_clear_mm down would be dragged through whatever is under it (a
+# feeder, the board). Short moves (travel_jog_mm) stay allowed, for centring a nozzle that is
+# down on purpose. ⚠ It knows only what was COMMANDED: the head board reports no height, and a
+# stalled Z stepper that did not come up is recorded as up. Added 2026-10-18 with the faster
+# profiles - before it, nothing stopped a gantry move with a nozzle in a feeder.
+function Get-NozzleTravelProblem([double]$moveMm) {
+    if ([Math]::Abs($moveMm) -le $motionCfg.travel_jog_mm) { return "" }
+    $lim = [int][Math]::Round($motionCfg.z_travel_clear_mm * $headCfg.z_pulses_per_mm)
+    $down = @()
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        $h = [int]$machineState.z_heights["z_$n"]
+        if ($h -gt $lim) { $down += ("$n (" + [Math]::Round($h / $headCfg.z_pulses_per_mm, 1) + " mm)") }
+    }
+    if ($down.Count -eq 0) { return "" }
+    return ("Nozzle down: " + ($down -join ", ") + " - raise it before moving the gantry more than " + $motionCfg.travel_jog_mm + " mm")
 }
 
 # Move one nozzle's Z by a relative step count (positive = DOWN), inside 0 (top) .. z_max_down_mm.
@@ -1462,6 +1574,7 @@ function Sync-Hardware-State {
             homing = $homingCfg
             switch_home_available = [bool](Test-SwitchHomeAvailable)
             head = $headCfg
+            motion = $motionCfg
             status = @{
                 # Never a homing cycle: only "the counters were zeroed in this session".
                 datum_set_this_session = [bool]$machineState.datum_set
@@ -1643,6 +1756,8 @@ while ($listener.IsListening) {
             $mm = [double]($request.QueryString["mm"])
             if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "Unknown axis '$axis'"; continue }
             if (-not (Test-GantryReady)) { continue }
+            $why = Get-NozzleTravelProblem $mm
+            if ($why) { Send-Refusal $why; continue }
             Sync-Hardware-State
 
             $currentX = [double]$machineState.x
@@ -1691,17 +1806,11 @@ while ($listener.IsListening) {
             if ($true) {
                 if ($axis -eq "x") {
                     $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
-                    Zmc-Exec "BASE(0)"
-                    Zmc-Exec "SPEED=250000"
-                    Zmc-Exec "ACCEL=1500000"
-                    Zmc-Exec "DECEL=2000000"
+                    Set-GantryProfile 0
                     Zmc-Exec "MOVE($pulses)"
                 } elseif ($axis -eq "y") {
                     $pulses = [int][Math]::Round($mm * $cal.pulses_per_mm_y)
-                    Zmc-Exec "BASE(1)"
-                    Zmc-Exec "SPEED=100000"
-                    Zmc-Exec "ACCEL=500000"
-                    Zmc-Exec "DECEL=1000000"
+                    Set-GantryProfile 1
                     Zmc-Exec "MOVE($pulses)"
                 }
                 $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
@@ -1729,25 +1838,21 @@ while ($listener.IsListening) {
 
             $currentX = [double]$machineState.x
             $currentY = [double]$machineState.y
-            
+
             $deltaX = $safeX - $currentX
             $deltaY = $safeY - $currentY
-            
+            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($deltaX), [Math]::Abs($deltaY)))
+            if ($why) { Send-Refusal $why; continue }
+
             if ($true) {
                 if ([Math]::Abs($deltaX) -gt 0.01) {
                     $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
-                    Zmc-Exec "BASE(0)"
-                    Zmc-Exec "SPEED=250000"
-                    Zmc-Exec "ACCEL=1500000"
-                    Zmc-Exec "DECEL=2000000"
+                    Set-GantryProfile 0
                     Zmc-Exec "MOVE($pulsesX)"
                 }
                 if ([Math]::Abs($deltaY) -gt 0.01) {
                     $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
-                    Zmc-Exec "BASE(1)"
-                    Zmc-Exec "SPEED=100000"
-                    Zmc-Exec "ACCEL=500000"
-                    Zmc-Exec "DECEL=1000000"
+                    Set-GantryProfile 1
                     Zmc-Exec "MOVE($pulsesY)"
                 }
                 $machineState.last = "Moved to absolute X=$safeX mm, Y=$safeY mm"
@@ -1764,18 +1869,63 @@ while ($listener.IsListening) {
             Sync-Hardware-State
             $dx = $gantryCfg.park_x_mm - [double]$machineState.x
             $dy = $gantryCfg.park_y_mm - [double]$machineState.y
+            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)))
+            if ($why) { Send-Refusal $why; continue }
             if ([Math]::Abs($dx) -gt 0.01) {
-                Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+                Set-GantryProfile 0 200
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
                 if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: X did not arrive within 30 s"; Send-Json $machineState; continue }
             }
             if ([Math]::Abs($dy) -gt 0.01) {
-                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=60000" | Out-Null
+                Set-GantryProfile 1 120
                 Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
                 if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: Y did not arrive within 30 s"; Send-Json $machineState; continue }
             }
             Sync-Hardware-State
             $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+            Send-Json $machineState
+            continue
+        }
+
+        # The gantry motion profile: a level (1-5, $motionLevels) or explicit figures, and the
+        # head's Z speed factor. Stored only; the next move takes it (Set-GantryProfile runs
+        # before every MOVE), so a move already running keeps its own speed. The Z factor goes
+        # to the head board at the next head reset.
+        if ($urlPath -eq "/api/motion/profile") {
+            if ($machineState.homing_active) { Send-Refusal "Busy: homing in progress"; continue }
+            $q = $request.QueryString
+            $new = @{}
+            foreach ($k in 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms') { $new[$k] = $motionCfg[$k] }
+            $lvl = [int]$motionCfg.level
+            if ($q["level"]) {
+                $lvl = [int]$q["level"]
+                $preset = $motionLevels | Where-Object { $_.level -eq $lvl } | Select-Object -First 1
+                if (-not $preset) { Send-Refusal ("Unknown speed level $lvl (1.." + $motionLevels.Count + ")"); continue }
+                foreach ($k in @($new.Keys)) { $new[$k] = [double]$preset[$k] }
+            }
+            foreach ($k in @($new.Keys)) { if ($q[$k]) { $new[$k] = [double]$q[$k]; if (-not $q["level"]) { $lvl = 0 } } }
+            $bad = @()
+            $vMaxX = $motionLimits.max_pps / $cal.pulses_per_mm_x
+            $vMaxY = $motionLimits.max_pps / $cal.pulses_per_mm_y
+            if ($new.x_speed -lt $motionLimits.min_speed -or $new.x_speed -gt $vMaxX) { $bad += ("X speed " + $new.x_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxX) + ")") }
+            if ($new.y_speed -lt $motionLimits.min_speed -or $new.y_speed -gt $vMaxY) { $bad += ("Y speed " + $new.y_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxY) + ")") }
+            foreach ($k in 'x_accel', 'x_decel', 'y_accel', 'y_decel') {
+                if ($new[$k] -lt $motionLimits.min_accel -or $new[$k] -gt $motionLimits.max_accel) { $bad += ("$k " + $new[$k] + " mm/s2 (allowed " + $motionLimits.min_accel + ".." + $motionLimits.max_accel + ")") }
+            }
+            if ($new.sramp_ms -lt 0 -or $new.sramp_ms -gt 250) { $bad += ("S-curve " + $new.sramp_ms + " ms (allowed 0..250)") }
+            $zf = $motionCfg.z_factor
+            if ($q["z_factor"]) {
+                $zf = [double]$q["z_factor"]
+                if (-not ($motionLimits.z_factors -contains $zf)) { $bad += ("Z speed factor $zf (allowed " + ($motionLimits.z_factors -join ", ") + ")") }
+            }
+            if ($bad.Count) { Send-Refusal ("Speed setting refused: " + ($bad -join "; ")); continue }
+            foreach ($k in @($new.Keys)) { $motionCfg[$k] = $new[$k] }
+            $motionCfg.level = $lvl
+            $zChanged = ($zf -ne $motionCfg.z_factor)
+            $motionCfg.z_factor = $zf
+            $motionCfg.set_by_operator = $true
+            $machineState.last = ("Speed " + $(if ($lvl) { "level $lvl" } else { "custom" }) + ": X " + $new.x_speed + " mm/s, " + $new.x_accel + " mm/s2; Y " + $new.y_speed + " mm/s, " + $new.y_accel + " mm/s2; S-curve " + $new.sramp_ms + " ms. Takes effect on the next move." + $(if ($zChanged) { " Z speed x$zf from the next head reset (Reset)." } else { "" }))
+            Sync-Hardware-State
             Send-Json $machineState
             continue
         }
@@ -2096,6 +2246,15 @@ while ($listener.IsListening) {
             $hi = Invoke-HeadInit 30
             if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Send-Refusal $hi.msg; continue }
             $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
+            # ...except a nozzle this server itself sent down and nobody has seen come up: the
+            # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
+            # after a look, clears this.
+            $why = Get-NozzleTravelProblem 1000
+            if ($why) {
+                $machineState.homing_active = $false
+                Send-Refusal ("Reset stopped before the gantry moved. " + $why + ": the head reset did not see it come up. " + $hi.msg)
+                continue
+            }
 
             # The counters are not touched before the search: each axis's travel is measured
             # from where it starts, and nothing is redefined until both sensors are found.
@@ -2131,13 +2290,13 @@ while ($listener.IsListening) {
             }
 
             # 5. Out to the factory stop position, X and Y together, waited for.
-            # At the jog speeds (arming's X 250000 / Y 100000 pulses/s): an ordinary move with a
-            # known endpoint inside the stroke, not a search. Both ends of the line are inside
-            # the soft limits (checked above), so every point between them is too.
+            # At the jog profile ($motionCfg): an ordinary move with a known endpoint inside the
+            # stroke, not a search. Both ends of the line are inside the soft limits (checked
+            # above), so every point between them is too.
             $machineState.last = "Homing: moving to the stop position..."
-            Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=250000" | Out-Null
+            Set-GantryProfile 0
             Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
-            Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+            Set-GantryProfile 1
             Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
             $err = Wait-IdleServingStop 30000 "the move to the stop position"
             if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
@@ -2714,6 +2873,9 @@ while ($listener.IsListening) {
             $safeX = [Math]::Max($cal.x_min_safe_mm, [Math]::Min($cal.x_max_safe_mm, $targetGantryX))
             $safeY = [Math]::Max($cal.y_min_safe_mm, [Math]::Min($cal.y_max_safe_mm, $targetGantryY))
 
+            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($safeX - [double]$machineState.x), [Math]::Abs($safeY - [double]$machineState.y)))
+            if ($why) { Send-Refusal $why; continue }
+
             $moved = $true
             if ($true) {
                 $curX = [double]$machineState.x
@@ -2723,14 +2885,12 @@ while ($listener.IsListening) {
 
                 if ([Math]::Abs($deltaX) -gt 0.005) {
                     $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
-                    Zmc-Exec "BASE(0)"
-                    Zmc-Exec "SPEED=150000"
+                    Set-GantryProfile 0 300
                     Zmc-Exec "MOVE($pulsesX)"
                 }
                 if ([Math]::Abs($deltaY) -gt 0.005) {
                     $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
-                    Zmc-Exec "BASE(1)"
-                    Zmc-Exec "SPEED=80000"
+                    Set-GantryProfile 1 160
                     Zmc-Exec "MOVE($pulsesY)"
                 }
                 # MOVE does not wait. The nozzle must not come down until the gantry has arrived.

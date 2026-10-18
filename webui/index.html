@@ -137,13 +137,17 @@
       padding: 7px 12px;
       font-size: 12.5px;
       font-weight: 600;
-      transition: all 0.12s ease;
+      /* Only what changes, never `all`: a layout property in a transition makes the page
+         re-flow on every hover. The press scale is the feedback that the click landed. */
+      transition: background-color .15s ease, border-color .15s ease, color .15s ease, filter .15s ease, transform .1s ease-out;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
+      touch-action: manipulation;
     }
-    button:hover:not(:disabled) { border-color: var(--accent); }
+    @media (hover: hover) { button:hover:not(:disabled) { border-color: var(--accent); } }
+    button:active:not(:disabled) { transform: scale(0.97); }
     button:disabled { opacity: 0.4; cursor: not-allowed; }
     
     .btn-stop {
@@ -169,7 +173,7 @@
       overflow-x: auto;
     }
     .tab-btn {
-      padding: 10px 16px;
+      padding: 10px 12px;
       border-radius: 0;
       border: none;
       background: transparent;
@@ -178,6 +182,7 @@
       border-bottom: 2px solid transparent;
       white-space: nowrap;
     }
+    .tab-btn:active:not(:disabled) { transform: none; }
     .tab-btn:hover { color: var(--text); background: transparent; }
     .tab-btn.active {
       color: var(--accent);
@@ -200,8 +205,11 @@
     .view-panel.active { display: flex; flex-direction: column; gap: 16px; flex: 1; }
 
     /* Layout Cards & Grids */
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    /* minmax(0, 1fr): a plain 1fr column grows to its widest child, which pushed the
+       calibration tab 17 px past the window at 1280 px. */
+    .grid-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; }
     .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 16px; }
+    .grid-2 > *, .grid-3 > * { min-width: 0; }
     @media(max-width: 1000px) { .grid-2 { grid-template-columns: 1fr; } }
     
     .card {
@@ -569,6 +577,77 @@
       .cam-ctl-grid { grid-template-columns: 1fr; }
     }
 
+    /* =================================================================================
+       2026-10-18 pass: hierarchy and grouping. The header took three rows at 1280 px, the
+       tab labels did not fit (the ninth tab was off screen), the heads toolbar was one
+       undifferentiated line of eleven controls, and three different chip styles each set
+       their "selected" look inline.
+       ================================================================================= */
+
+    /* Header: brand and the two buttons that matter (ARM, STOP) on one line, status below. */
+    .badges { order: 3; flex-basis: 100%; gap: 6px; }
+    .badge { padding: 3px 9px; font-size: 11px; }
+
+    /* Step chips: one look, one selected state (aria-pressed), numbers kept left-to-right. */
+    .chips { display: flex; flex-wrap: wrap; gap: 4px; }
+    .chip-step, .chip-mstep { direction: ltr; unicode-bidi: isolate; min-width: 48px; min-height: 30px; }
+    .chip-step[aria-pressed="true"], .chip-mstep[aria-pressed="true"] {
+      border-color: var(--accent); color: var(--accent); background: var(--accent-soft);
+    }
+
+    /* A labelled group of controls: a caption, then its buttons. */
+    .groups { display: flex; flex-wrap: wrap; gap: var(--sp-4) var(--sp-5); align-items: flex-start; }
+    .group { display: flex; flex-direction: column; gap: var(--sp-2); min-width: 0; }
+    .group-cap { font-size: 11px; font-weight: 700; color: var(--dim); letter-spacing: .02em; }
+    .group + .group { padding-inline-start: var(--sp-5); border-inline-start: 1px solid var(--hair); }
+
+    /* Segmented control: levels, factors. */
+    .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 4px; }
+    .seg button { flex-direction: column; gap: 0; padding: 6px 4px; min-height: 44px; line-height: 1.25; }
+    .seg button small { font-size: 10.5px; font-weight: 500; color: var(--dim); font-family: var(--mono); direction: ltr; }
+    .seg button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+    .seg button[aria-pressed="true"] small { color: var(--text); }
+
+    /* Figures: a label over a mono value. */
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: var(--sp-3); }
+    .stat { background: #090d13; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); }
+    .stat .fl { margin: 0; }
+    .stat b { font-family: var(--mono); font-size: 14px; direction: ltr; unicode-bidi: isolate; }
+    .stat b small { color: var(--dim); font-size: 11px; font-weight: 500; }
+
+    /* A toggle that shows its state, not the action it would take. */
+    .tgl[aria-pressed="true"] { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
+
+    /* Rarely used tools, folded away. */
+    details.adv { border: 1px solid var(--border); border-radius: var(--radius-md); background: #0c1117; }
+    details.adv > summary {
+      cursor: pointer; padding: var(--sp-3) var(--sp-4); font-size: 12.5px; font-weight: 700;
+      color: var(--dim); list-style: none; display: flex; align-items: center; gap: var(--sp-2);
+    }
+    details.adv > summary::-webkit-details-marker { display: none; }
+    details.adv > summary::before { content: "▸"; transition: transform .15s ease; }
+    details.adv[open] > summary::before { transform: rotate(90deg); }
+    [dir="rtl"] details.adv > summary::before { content: "◂"; }
+    [dir="rtl"] details.adv[open] > summary::before { transform: rotate(-90deg); }
+    details.adv > .adv-body { padding: 0 var(--sp-4) var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    .sub { border: 1px solid var(--border); border-radius: var(--radius-md); background: #0c1117; padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    .sub > b, .sub-title { font-size: 13px; font-weight: 700; }
+    .warn-note { font-size: 12px; line-height: 1.6; color: var(--warn); background: var(--warn-soft); border: 1px solid rgba(210,153,34,.35); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); }
+    .num { font-family: var(--mono); direction: ltr; unicode-bidi: isolate; }
+
+    /* Nozzle card. */
+    .noz-read { display: flex; align-items: baseline; justify-content: space-between; background: #090d13; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; color: var(--dim); }
+    .noz-read .z { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); direction: ltr; unicode-bidi: isolate; }
+    .noz-read .z small { font-size: 11px; color: var(--dim); font-weight: 500; }
+    .zbar { height: 4px; background: #090d13; border-radius: 999px; overflow: hidden; }
+    .zbar > div { height: 100%; background: var(--accent); border-radius: 999px; transition: width .2s ease-out; }
+    .zbar > div.deep { background: var(--warn); }
+    .noz-card .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; }
+    .noz-card .row3 { display: grid; grid-template-columns: 1.6fr 1fr; gap: 4px; }
+    .noz-card button { min-height: 32px; font-size: 11.5px; padding: 4px 6px; }
+    .noz-card .linkish { background: transparent; border-color: transparent; color: var(--dim); font-weight: 500; min-height: 24px; padding: 2px 4px; justify-content: flex-start; }
+    @media (hover: hover) { .noz-card .linkish:hover:not(:disabled) { color: var(--accent); border-color: transparent; } }
+
     /* --- Respect the setting. An operator who turned motion off meant it. --- */
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
@@ -612,15 +691,16 @@
 
   <!-- Tab Bar -->
   <div class="tabs-bar">
-    <button class="tab-btn active" onclick="setTab('placement')">📐 نقشه برد و چیدمان (CAD / CSV)</button>
-    <button class="tab-btn" onclick="setTab('calib')">🔬 کالیبراسیون میکرونی نازل‌ها (0201 Studio)</button>
-    <button class="tab-btn" onclick="setTab('cameras')">📷 دوربین‌ها و بینایی ماشین (Dual Cameras)</button>
-    <button class="tab-btn" onclick="setTab('motion')">🎮 کنترل حرکتی و گانتری (Motion / Jog)</button>
-    <button class="tab-btn" onclick="setTab('heads')">🎯 ۱۲ هد، وکیوم و فشار (Nozzles & Pressure)</button>
-    <button class="tab-btn" onclick="setTab('alignment')">🔄 تطابق قطعه و جهت نازل (Component Alignment)</button>
-    <button class="tab-btn" onclick="setTab('feeders')">📦 ۸۰ فیدر و کانوایر (Feeders & Conveyor)</button>
-    <button class="tab-btn" onclick="setTab('runner')">⚡ اجرای خودکار چیدمان (Job Runner)</button>
-    <button class="tab-btn" onclick="setTab('evidence')">🗂️ سوابق و تصویر هر قطعه (Traceability)</button>
+    <!-- Short labels so all nine fit at 1280 px; the long name is the tooltip. -->
+    <button class="tab-btn active" onclick="setTab('placement')" title="نقشه برد و چیدمان (CAD / CSV)">📐 برد و چیدمان</button>
+    <button class="tab-btn" onclick="setTab('calib')" title="کالیبراسیون میکرونی نازل‌ها (0201 Studio)">🔬 کالیبره نازل</button>
+    <button class="tab-btn" onclick="setTab('cameras')" title="دوربین‌ها و بینایی ماشین (Dual Cameras)">📷 دوربین‌ها</button>
+    <button class="tab-btn" onclick="setTab('motion')" title="کنترل حرکتی و گانتری، سرعت و شتاب (Motion / Jog)">🎮 حرکت و سرعت</button>
+    <button class="tab-btn" onclick="setTab('heads')" title="هد، نازل‌ها، وکیوم و هوا (Nozzles & Pressure)">🎯 هد و نازل‌ها</button>
+    <button class="tab-btn" onclick="setTab('alignment')" title="تطابق قطعه و جهت نازل (Component Alignment)">🔄 جهت قطعه</button>
+    <button class="tab-btn" onclick="setTab('feeders')" title="۸۰ فیدر و کانوایر (Feeders & Conveyor)">📦 فیدر و کانوایر</button>
+    <button class="tab-btn" onclick="setTab('runner')" title="اجرای خودکار چیدمان (Job Runner)">⚡ اجرای خودکار</button>
+    <button class="tab-btn" onclick="setTab('evidence')" title="سوابق و تصویر هر قطعه (Traceability)">🗂️ سوابق</button>
   </div>
 </header>
 
@@ -871,7 +951,7 @@
           <div style="border-left:1px solid var(--hair)"></div>
           <div>
             <div style="font-size:11px;color:var(--dim)">وضعیت قطعه 0201</div>
-            <div id="calib0201Badge" class="badge" style="margin-top:4px;border-color:var(--ok);color:var(--ok)">تایید شده (&lt; 15µm)</div>
+            <div id="calib0201Badge" class="badge" style="margin-top:4px">اندازه‌گیری نشده</div>
           </div>
         </div>
       </div>
@@ -880,13 +960,13 @@
       <div class="card" style="display:flex;flex-direction:column;gap:14px">
         <div class="card-hd">
           <h2>کنترل‌ها و فرآیندهای کالیبراسیون میکرونی</h2>
-          <span class="badge" style="border-color:var(--accent)">دقت ۳.۷۵ میکرون بر پیکسل</span>
+          <span class="badge" style="border-color:var(--warn);color:var(--warn)" title="camera_service.py: MICRONS_PER_PIXEL = 3.75، تقریبی و روی این دستگاه اندازه‌گیری نشده. همهٔ عددهای µm این صفحه با همین مقیاس حساب می‌شوند.">مقیاس فرضی ۳٫۷۵ µm/px (اندازه‌گیری نشده)</span>
         </div>
 
         <!-- Nozzle Selection Row -->
-        <div style="display:flex;gap:10px;align-items:center;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--border)">
-          <label style="font-weight:700;font-size:13px;white-space:nowrap">انتخاب نازل:</label>
-          <select id="calibNozSelect" onchange="onCalibNozzleChange()" style="flex:1;padding:8px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff;font-weight:700">
+        <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--border)">
+          <label style="font-weight:700;font-size:13px;white-space:nowrap" for="calibNozSelect">انتخاب نازل:</label>
+          <select id="calibNozSelect" onchange="onCalibNozzleChange()" style="flex:1;min-width:180px;padding:8px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff;font-weight:700">
             <option value="1">نازل ۱ (A) — 0201/0402 Micro Tip</option>
             <option value="2">نازل ۲ (B) — 0201/0402 Micro Tip</option>
             <option value="3">نازل ۳ (C) — 0201/0402 Micro Tip</option>
@@ -909,12 +989,12 @@
         <div style="background:#090d13;border:1px solid var(--border);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:10px">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <span style="font-weight:700;font-size:12.5px">تنظیم گام‌های فوق دقیق میکرونی (Micro-Jog):</span>
-            <div style="display:flex;gap:4px" id="microStepChips">
-              <button onclick="setMicroStep(0.001)" class="chip-mstep">1 µm</button>
-              <button onclick="setMicroStep(0.005)" class="chip-mstep" style="border-color:var(--accent);color:var(--accent)">5 µm</button>
-              <button onclick="setMicroStep(0.010)" class="chip-mstep">10 µm</button>
-              <button onclick="setMicroStep(0.050)" class="chip-mstep">50 µm</button>
-              <button onclick="setMicroStep(0.100)" class="chip-mstep">100 µm</button>
+            <div class="chips" id="microStepChips">
+              <button onclick="setMicroStep(0.001)" class="chip-mstep" data-v="0.001" aria-pressed="false">1 µm</button>
+              <button onclick="setMicroStep(0.005)" class="chip-mstep" data-v="0.005" aria-pressed="true">5 µm</button>
+              <button onclick="setMicroStep(0.010)" class="chip-mstep" data-v="0.01" aria-pressed="false">10 µm</button>
+              <button onclick="setMicroStep(0.050)" class="chip-mstep" data-v="0.05" aria-pressed="false">50 µm</button>
+              <button onclick="setMicroStep(0.100)" class="chip-mstep" data-v="0.1" aria-pressed="false">100 µm</button>
             </div>
           </div>
 
@@ -935,7 +1015,7 @@
         <div style="display:flex;flex-direction:column;gap:8px;background:var(--surface-2);padding:12px;border-radius:8px;border:1px solid var(--border)">
           <div style="display:flex;justify-content:space-between;align-items:center">
             <b>تست لنگی و دوران ۴ نقطه‌ای شفت (0°, 90°, 180°, 270°):</b>
-            <span class="mono" id="wobbleResult" style="color:var(--warn)">لنگی شفت: ۶.۵ µm</span>
+            <span class="mono" id="wobbleResult" style="color:var(--dim)">لنگی شفت: اندازه‌گیری نشده</span>
           </div>
           <div style="display:flex;gap:8px">
             <button data-motion class="btn btn-alt" onclick="run4PointRunoutTest()" id="btnRunoutTest" style="flex:1;padding:8px">
@@ -1065,53 +1145,58 @@
     <div class="grid-2">
       <!-- Gantry Jog Pad -->
       <div class="card">
+        <!-- ⚠ A fixed green "Y2 follows Y1" badge stood here. The header badge shows the live
+             link state; a second one that is always green says the opposite when the link is
+             down, which is the case a safety display exists for. -->
         <div class="card-hd">
           <h2>کنترل جوگ گانتری (X و Y)</h2>
-          <span class="badge" style="border-color:var(--ok)"><span class="dot"></span> Y2 پیرو Y1 (نرم‌افزاری روی ZMC)</span>
+          <span class="note">گام هر فشار</span>
         </div>
-        
-        <div style="display:flex;gap:6px;justify-content:center;margin-bottom:12px" id="stepChips">
-          <button onclick="setStep(0.1)" class="chip-step">0.1 mm</button>
-          <button onclick="setStep(1)" class="chip-step" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
-          <button onclick="setStep(10)" class="chip-step">10 mm</button>
-          <button onclick="setStep(50)" class="chip-step">50 mm</button>
-          <button onclick="setStep(100)" class="chip-step">100 mm</button>
+
+        <div class="chips" style="justify-content:center" id="stepChips">
+          <button onclick="setStep(0.1)" class="chip-step" data-v="0.1" aria-pressed="false">0.1 mm</button>
+          <button onclick="setStep(1)" class="chip-step" data-v="1" aria-pressed="true">1 mm</button>
+          <button onclick="setStep(10)" class="chip-step" data-v="10" aria-pressed="false">10 mm</button>
+          <button onclick="setStep(50)" class="chip-step" data-v="50" aria-pressed="false">50 mm</button>
+          <button onclick="setStep(100)" class="chip-step" data-v="100" aria-pressed="false">100 mm</button>
         </div>
 
         <div class="pad">
           <div class="sp"></div>
           <button class="btn" onclick="jog('y', -1)">▲ Y- (عقب)</button>
           <div class="sp"></div>
-          
+
           <button class="btn" onclick="jog('x', -1)">◄ X- (چپ)</button>
-          <button data-motion class="btn btn-primary reset-btn" onclick="pressReset()" style="font-size:11px" title="Home هر دو محور روی سنسورهای خودشان">⟲ ریست<br>(Home)</button>
+          <button data-motion class="btn btn-primary reset-btn" onclick="pressReset()" title="Home هر دو محور روی سنسورهای خودشان، بعد نقطهٔ توقف">⟲ ریست</button>
           <button class="btn" onclick="jog('x', 1)">X+ (راست) ►</button>
-          
+
           <div class="sp"></div>
           <button class="btn" onclick="jog('y', 1)">▼ Y+ (جلو)</button>
           <div class="sp"></div>
         </div>
 
-        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-          <button data-motion class="btn btn-primary reset-btn" onclick="pressReset()" style="flex:1">⟲ ریست: Home روی سنسورها</button>
+        <div style="display:grid;grid-template-columns:1fr auto;gap:8px">
           <!-- ⚠ This used to be labelled "Reset" and went to the PARK position. Two buttons both
                called Reset that do different things is how an operator presses the wrong one. -->
-          <button data-motion class="btn btn-go" onclick="goPark()" style="flex:1">🅿 رفتن به موقعیت پارک</button>
-          <button class="btn" onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
+          <button data-motion class="btn btn-go btn-tall" onclick="goPark()">🅿 رفتن به موقعیت پارک</button>
+          <button class="btn btn-tall" onclick="setParkHere()">ثبت این‌جا به‌عنوان پارک</button>
         </div>
-        <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
-          <b style="font-size:13px">🎯 نشانگر دوربین بالا</b>
-          <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
+        <div class="sub">
+          <b>🎯 نشانگر دوربین بالا</b>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
             <div style="position:relative;width:240px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden">
               <img data-stream="top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا">
             </div>
             <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
-              <button data-motion class="btn btn-go" onclick="goToMarker()">🎯 رفتن دقیق روی نشانگر</button>
+              <button data-motion class="btn btn-go btn-tall" onclick="goToMarker()">🎯 رفتن دقیق روی نشانگر</button>
               <span class="note" id="vhomeInfo">بعد از ریست بزنید: چراغ بالا روشن می‌شود، گانتری سر نشانگر می‌رود و آن‌قدر جابه‌جا می‌شود که نشانگر درست وسط تصویر بنشیند. بار اول نشانگر باید در تصویر باشد؛ همان بار دوربین را خودش کالیبره می‌کند (۱ میلی‌متر در X و Y) و جای نشانگر را ثبت می‌کند.</span>
             </div>
           </div>
         </div>
-        <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
+        <details class="adv">
+          <summary>پیشرفته: مرجع، سنسورهای Home و محدودهٔ ایمن</summary>
+          <div class="adv-body">
+        <div>
           <b style="font-size:13px">⏻ بعد از روشن شدن دستگاه: کنترلر مکان گانتری را نمی‌داند</b>
           <div class="note" style="margin-top:6px">
             درایوها با پالس کار می‌کنند و انکودر موتورها افزایشی است، پس تنها شمارندهٔ پالس ZMC جای گانتری را می‌داند و آن شمارنده با هر بار خاموش‌شدن صفر می‌شود.
@@ -1141,12 +1226,16 @@
           <button class="btn btn-alt btn-sm" onclick="setDatumCorner()">📍 مرجع دستی گوشه (موقت — فقط تا تأیید سنسورها)</button>
         </div>
         <div class="note" style="margin-top:6px" id="cornerNote">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
-        <div class="note" style="margin-top:10px">
+          </div>
+        </details>
+        <!-- Stays outside the fold: it is a standing safety residual (CLAUDE.md). -->
+        <div class="note">
           <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به مرجع فعلی</b> (Home روی سنسور، یا تا تأیید سنسورها مرجع دستی گوشه).
           ⚠ این حد را فقط همین نرم‌افزار اعمال می‌کند. سنسورهای حد (آهنربایی) هنوز به‌عنوان حد کنترلر تعریف نشده‌اند، پس هیچ حد سخت‌افزاری جلودار گانتری نیست.
         </div>
       </div>
 
+      <div class="stack" style="gap:16px">
       <!-- Radar Real-time Location -->
       <div class="card">
         <div class="card-hd">
@@ -1157,17 +1246,63 @@
           <canvas id="radarCanvas"></canvas>
         </div>
 
-        <div style="display:flex;gap:12px;align-items:flex-end;margin-top:8px">
-          <div style="flex:1">
-            <label style="font-size:12px;color:var(--dim)">مختصات مطلق X (mm):</label>
-            <input type="number" id="absX" value="100" style="width:100%;padding:7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+        <div style="display:flex;gap:12px;align-items:flex-end">
+          <div class="field" style="flex:1">
+            <label class="fl" for="absX">مختصات مطلق X (mm)</label>
+            <input type="number" id="absX" value="100" class="fi num" style="width:100%;padding:7px">
           </div>
-          <div style="flex:1">
-            <label style="font-size:12px;color:var(--dim)">مختصات مطلق Y (mm):</label>
-            <input type="number" id="absY" value="100" style="width:100%;padding:7px;border-radius:6px;background:var(--surface-2);border:1px solid var(--border);color:#fff">
+          <div class="field" style="flex:1">
+            <label class="fl" for="absY">مختصات مطلق Y (mm)</label>
+            <input type="number" id="absY" value="100" class="fi num" style="width:100%;padding:7px">
           </div>
-          <button data-motion class="btn btn-primary" onclick="moveToAbsolute()" style="min-height:36px">حرکت به موقعیت ➔</button>
+          <button data-motion class="btn btn-primary btn-tall" onclick="moveToAbsolute()">حرکت به موقعیت ➔</button>
         </div>
+      </div>
+
+      <!-- Speed and acceleration (2026-10-18, owner: "raise the pick speed and the acceleration,
+           I want maximum performance"). The level is chosen here and written to the controller
+           only with the next move; the test below says what it costs in accuracy. -->
+      <div class="card" id="speedCard">
+        <div class="card-hd">
+          <h2>⚡ سرعت و شتاب گانتری</h2>
+          <span class="badge" id="speedLevelBadge">سطح ۱</span>
+        </div>
+        <span class="note">سطح بالاتر یعنی حرکت سریع‌تر و توقف تندتر. هر سطح را با «تست دقت» امتحان کنید؛ اگر خطای برگشت بزرگ شد یا یکی از درایوها آلارم داد، یک سطح پایین بیاورید. از حرکت بعدی اعمال می‌شود.</span>
+        <div class="seg" id="speedSeg" role="group" aria-label="سطح سرعت"></div>
+        <div class="stats" id="speedStats" style="grid-template-columns:repeat(3,minmax(0,1fr))"></div>
+        <details class="adv">
+          <summary>عددهای دلخواه</summary>
+          <div class="adv-body">
+            <div class="stats">
+              <div class="field"><label class="fl" for="spXv">سرعت X (mm/s)</label><input class="fi num" id="spXv" type="number" step="10"></div>
+              <div class="field"><label class="fl" for="spXa">شتاب X (mm/s²)</label><input class="fi num" id="spXa" type="number" step="100"></div>
+              <div class="field"><label class="fl" for="spXd">ترمز X (mm/s²)</label><input class="fi num" id="spXd" type="number" step="100"></div>
+              <div class="field"><label class="fl" for="spYv">سرعت Y (mm/s)</label><input class="fi num" id="spYv" type="number" step="10"></div>
+              <div class="field"><label class="fl" for="spYa">شتاب Y (mm/s²)</label><input class="fi num" id="spYa" type="number" step="100"></div>
+              <div class="field"><label class="fl" for="spYd">ترمز Y (mm/s²)</label><input class="fi num" id="spYd" type="number" step="100"></div>
+              <div class="field"><label class="fl" for="spS">نرمی S (ms)</label><input class="fi num" id="spS" type="number" step="5"></div>
+            </div>
+            <div class="toolbar"><button class="btn btn-primary" onclick="applyCustomSpeed()">اعمال این عددها</button><span class="note" id="speedLimitsNote"></span></div>
+          </div>
+        </details>
+
+        <div class="sub">
+          <span class="sub-title">سرعت بالا و پایین رفتن نازل (Z)</span>
+          <div class="seg" id="zSeg" role="group" aria-label="ضریب سرعت Z"></div>
+          <span class="note">از «⟲ ریست» بعدی اعمال می‌شود. ⚠ موتور Z پله‌ای و بدون بازخورد است: اگر جا بماند، ارتفاع بی‌صدا گم می‌شود و نازلی که کامل بالا نیامده، بالا حساب می‌شود. بعد از بالا بردن، چند بار تا عمق برداشت بروید و با چشم ببینید نوک نازل هنوز درست به فیدر می‌رسد.</span>
+        </div>
+
+        <div class="sub">
+          <span class="sub-title">🎯 تست دقت و زمان</span>
+          <span class="note">گانتری روی نشانگر می‌نشیند، ۵ بار تا دورترین گوشهٔ محدودهٔ ایمن می‌رود و برمی‌گردد، و هر بار با دوربین بالا می‌سنجد نشانگر چقدر جابه‌جا شده. همهٔ نازل‌ها باید بالا باشند.</span>
+          <button data-motion class="btn btn-go btn-tall" id="repeatBtn" onclick="motionRepeatTest()">🎯 تست دقت (۵ رفت و برگشت)</button>
+          <div class="note" id="repeatInfo" style="white-space:pre-line">—</div>
+          <div class="tbl-host" id="repeatHistHost" style="display:none">
+            <table><thead><tr><th>سطح</th><th>زمان هر رفت و برگشت</th><th>بیشترین خطا</th><th>میانگین خطا</th><th>نویز اندازه‌گیری</th></tr></thead><tbody id="repeatHist"></tbody></table>
+          </div>
+        </div>
+        <div class="warn-note">⚠ با سرعت بالاتر هیچ چیز روی دستگاه جلودار نیست: حد حرکتی سخت‌افزاری فعال نیست، خروجی آلارم درایوها به کنترلر وصل نیست (اگر یک طرف Y آلارم بدهد، گانتری کج می‌شود و چیزی تشخیص نمی‌دهد)، و E-Stop تک‌کاناله است و دست شما را لازم دارد. سرعت بیشتر یعنی مسافت توقف بیشتر.</div>
+      </div>
       </div>
     </div>
   </div>
@@ -1175,25 +1310,39 @@
   <!-- 4. HEADS, VALVES & PRESSURE TAB -->
   <div class="view-panel" id="tab-heads">
     <!-- Master Head Actions -->
-    <div class="card" style="flex-direction:row;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px">
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-        <button class="btn btn-go" onclick="allValves('vacuum_on')">روشن کردن همه ساکشن‌ها (۱..۱۲)</button>
-        <button class="btn btn-quiet" onclick="allValves('vacuum_off')">خاموش کردن همه ساکشن‌ها</button>
-        <button class="btn btn-quiet" onclick="allValves('blow_off')">قطع کردن تمام پاف‌های هوا</button>
-        <button class="btn btn-alt" onclick="toggleMasterPump()" id="btnMasterPump">پمپ خلاء مرکزی: خاموش</button>
-      </div>
-      <div style="display:flex;gap:8px">
-        <button class="btn" onclick="zeroAllRotations()">↺ صفر کردن تمام زوایا (0°)</button>
-        <span class="note">گام Z:</span>
-        <button class="chip-zstep chip-step" data-mm="0.1" onclick="setZStep(0.1)">0.1</button>
-        <button class="chip-zstep chip-step" data-mm="0.5" onclick="setZStep(0.5)">0.5</button>
-        <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
-        <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
-        <button class="chip-zstep chip-step" data-mm="10" onclick="setZStep(10)">10 mm</button>
-        <button class="chip-zstep chip-step" data-mm="20" onclick="setZStep(20)">20 mm</button>
-        <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
-        <button data-motion class="btn" onclick="zHomeBoard()">⌂ Reset هد: Home همه‌ی نازل‌ها روی سنسور</button>
-        <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
+    <!-- Grouped by what each control acts on, the same order as on every nozzle card below:
+         height, angle, air. It was one line of eleven controls with nothing between them. -->
+    <div class="card">
+      <div class="groups">
+        <div class="group">
+          <span class="group-cap">ارتفاع Z · گام هر فشار</span>
+          <div class="chips" id="zStepChips">
+            <button class="chip-step" data-v="0.1" aria-pressed="false" onclick="setZStep(0.1)">0.1 mm</button>
+            <button class="chip-step" data-v="0.5" aria-pressed="false" onclick="setZStep(0.5)">0.5 mm</button>
+            <button class="chip-step" data-v="1" aria-pressed="true" onclick="setZStep(1)">1 mm</button>
+            <button class="chip-step" data-v="5" aria-pressed="false" onclick="setZStep(5)">5 mm</button>
+            <button class="chip-step" data-v="10" aria-pressed="false" onclick="setZStep(10)">10 mm</button>
+            <button class="chip-step" data-v="20" aria-pressed="false" onclick="setZStep(20)">20 mm</button>
+          </div>
+          <div class="toolbar">
+            <button class="btn btn-primary" onclick="allZUpMaster()">▲ همهٔ نازل‌ها بالا (یک گام)</button>
+            <button data-motion class="btn" onclick="zHomeBoard()" title="پارامترها و 101w به برد هد؛ هر نازل روی سنسور خودش Home می‌شود">⌂ ریست هد</button>
+            <button class="btn" onclick="zZeroHere()" title="با چشم دیده‌اید که همهٔ نازل‌ها بالا هستند: Z همه صفر ثبت می‌شود">✓ نازل‌ها بالا هستند</button>
+          </div>
+        </div>
+        <div class="group">
+          <span class="group-cap">زاویه</span>
+          <button class="btn" onclick="zeroAllRotations()">↺ همه روی 0°</button>
+        </div>
+        <div class="group">
+          <span class="group-cap">وکیوم و هوا</span>
+          <div class="toolbar">
+            <button class="btn tgl" onclick="toggleMasterPump()" id="btnMasterPump" aria-pressed="false">پمپ خلاء: خاموش</button>
+            <button class="btn" onclick="allValves('vacuum_on')">همهٔ وکیوم‌ها روشن</button>
+            <button class="btn" onclick="allValves('vacuum_off')">همهٔ وکیوم‌ها خاموش</button>
+            <button class="btn btn-quiet" onclick="allValves('blow_off')">قطع همهٔ پاف‌ها</button>
+          </div>
+        </div>
       </div>
     </div>
 
@@ -1739,25 +1888,13 @@ async function evidencePrune() {
   } catch (e) { logAction('سرویس دوربین در دسترس نیست.'); }
 }
 
-function setStep(val) {
-  currentStep = val;
-  document.querySelectorAll('.chip-step').forEach(c => {
-    c.style.borderColor = '';
-    c.style.color = '';
-  });
-  event.target.style.borderColor = 'var(--accent)';
-  event.target.style.color = 'var(--accent)';
+// Step chips show their state with aria-pressed, one group at a time. The old version cleared
+// every .chip-step on the page, so picking an XY step also un-highlighted the Z step.
+function markChips(sel, val) {
+  document.querySelectorAll(sel).forEach(b => b.setAttribute('aria-pressed', String(parseFloat(b.dataset.v) === val)));
 }
-
-function setMicroStep(val) {
-  currentMicroStep = val;
-  document.querySelectorAll('.chip-mstep').forEach(c => {
-    c.style.borderColor = '';
-    c.style.color = '';
-  });
-  event.target.style.borderColor = 'var(--accent)';
-  event.target.style.color = 'var(--accent)';
-}
+function setStep(val) { currentStep = val; markChips('#stepChips [data-v]', val); }
+function setMicroStep(val) { currentMicroStep = val; markChips('#microStepChips [data-v]', val); }
 
 // --- Refusals: shown on every tab, translated where the reason is known ---
 // ⚠ A Persian line here OVERRIDES what the server said, so any entry whose advice depends on
@@ -1781,6 +1918,9 @@ function axisAlarmFa(msg) {
 }
 
 const REFUSAL_FA = [
+  [/Reset stopped before the gantry moved\. Nozzle down: ([^-]+?) - /, (msg) => `ریست قبل از حرکت گانتری متوقف شد: نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین فرستاده شده بود و ریست هد بالا رفتنش را ندید. با چشم ببینید؛ اگر پایین است با «▲ بالا» بالایش ببرید، اگر بالاست «✓ نازل‌ها بالا هستند» را بزنید. بعد دوباره «⟲ ریست».`],
+  [/Nozzle down: ([^-]+?) - raise it/, (msg) => `نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین است. گانتری با نازل پایین بیشتر از ${(machineState.motion_cfg || {}).travel_jog_mm || 2} میلی‌متر حرکت نمی‌کند، چون نازل از روی فیدر یا برد کشیده می‌شود. اول نازل را بالا ببرید.`],
+  [/Speed setting refused/, 'این سرعت یا شتاب خارج از محدودهٔ مجاز است. حدها در پیغام انگلیسی پایین آمده‌اند.'],
   [/did not report its reset/, 'برد هد پایان ریست خود را گزارش نکرد. آدرس 192.168.2.106 باید روی پورت Ethernet 2 کامپیوتر باشد، چون برد گزارش‌هایش را به آن می‌فرستد.'],
   [/did not reach its home sensor in the last head reset/, 'این نازل در آخرین ریست هد به سنسور بالای خود نرسید، پس ارتفاعش معلوم نیست. تا دوباره Home نشود فقط بالا می‌رود.'],
   [/Stopped by the operator during the head reset/, 'ریست هد با دکمهٔ توقف متوقف شد. برای ادامه دوباره «⟲ ریست».'],
@@ -2216,6 +2356,136 @@ async function recoverDatumFromMark() {
   vInfo('✅ ' + d.last);
 }
 
+// --- Speed and acceleration (server: $motionCfg, /api/motion/profile) ---------------------
+const faNum = n => String(n).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]);
+function renderSpeedCard(s) {
+  const m = s && s.motion_cfg, lv = (s && s.motion_levels) || [], lim = (s && s.motion_limits) || {};
+  const seg = document.getElementById('speedSeg');
+  if (!m || !seg) return;
+  const level = +m.level || 0;
+  // Rebuilt only when the choice changes, so a status poll never swaps a button under a press.
+  const key = JSON.stringify([level, m.z_factor, lv.length]);
+  if (seg.dataset.k !== key) {
+    seg.innerHTML = lv.map(p => `<button class="btn" aria-pressed="${p.level === level}" onclick="applySpeedLevel(${p.level})" title="X ${p.x_speed} mm/s و ${p.x_accel} mm/s² · Y ${p.y_speed} mm/s و ${p.y_accel} mm/s²">سطح ${faNum(p.level)}<small>X${p.x_speed} · Y${p.y_speed}</small></button>`).join('');
+    const z = document.getElementById('zSeg');
+    if (z) z.innerHTML = (lim.z_factors || [1]).map(f => `<button class="btn" aria-pressed="${f === +m.z_factor}" onclick="applyZFactor(${f})"><span class="num">×${f}</span><small>${f === 1 ? 'سرعت کارخانه' : Math.round(300 * f)}</small></button>`).join('');
+    seg.dataset.k = key;
+  }
+  const b = document.getElementById('speedLevelBadge');
+  if (b) b.textContent = level ? `سطح ${faNum(level)}${level === 1 ? ' (پیش‌فرض)' : ''}` : 'عددهای دلخواه';
+  const st = document.getElementById('speedStats');
+  if (st) st.innerHTML = [
+    ['سرعت X', m.x_speed, 'mm/s'], ['شتاب X', m.x_accel, 'mm/s²'],
+    ['سرعت Y', m.y_speed, 'mm/s'], ['شتاب Y', m.y_accel, 'mm/s²'],
+    ['نرمی S', m.sramp_ms, 'ms'], ['سرعت Z', '×' + m.z_factor, ''],
+  ].map(([l, v, u]) => `<div class="stat"><span class="fl">${l}</span><b>${v} <small>${u}</small></b></div>`).join('');
+  // The custom fields follow the server unless the operator is typing in one of them.
+  const typing = document.activeElement && /^sp[XYS]/.test(document.activeElement.id || '');
+  if (!typing) {
+    const put = (id, v) => { const e = document.getElementById(id); if (e) e.value = v; };
+    put('spXv', m.x_speed); put('spXa', m.x_accel); put('spXd', m.x_decel);
+    put('spYv', m.y_speed); put('spYa', m.y_accel); put('spYd', m.y_decel); put('spS', m.sramp_ms);
+  }
+  const ppm = (s.limits || {}).pulses_per_mm_x || 500;
+  const ln = document.getElementById('speedLimitsNote');
+  if (ln) ln.textContent = `حد: سرعت تا ${Math.round((lim.max_pps || 500000) / ppm)} mm/s، شتاب تا ${lim.max_accel} mm/s²` + (lim.controller_max_speed ? ` · سقف پالس کنترلر ${lim.controller_max_speed}` : '');
+}
+async function applySpeedLevel(l) {
+  const cur = +((machineState.motion_cfg || {}).level) || 0;
+  const p = (machineState.motion_levels || []).find(q => q.level === l);
+  if (!p) return;
+  if (l > cur && !confirm(`سطح ${faNum(l)}: X تا ${p.x_speed} mm/s با شتاب ${p.x_accel} mm/s²، Y تا ${p.y_speed} mm/s با شتاب ${p.y_accel} mm/s².\nحرکت بعدی گانتری با این سرعت انجام می‌شود. دست روی E-Stop باشد. ادامه؟`)) return;
+  const r = await api(`/api/motion/profile?level=${l}`);
+  if (r && !r.error) logAction(`سرعت روی سطح ${faNum(l)} گذاشته شد؛ از حرکت بعدی.`);
+}
+async function applyZFactor(f) {
+  const cur = +((machineState.motion_cfg || {}).z_factor) || 1;
+  if (f > cur && !confirm(`سرعت Z ×${f}. از ریست بعدی به برد هد فرستاده می‌شود.\nZ بدون بازخورد است: بعد از آن چند بار تا عمق برداشت بروید و با چشم ببینید نوک نازل درست به فیدر می‌رسد. ادامه؟`)) return;
+  const r = await api(`/api/motion/profile?z_factor=${f}`);
+  if (r && !r.error) logAction(`سرعت Z ×${f}؛ با «⟲ ریست» بعدی اعمال می‌شود.`);
+}
+async function applyCustomSpeed() {
+  const v = id => parseFloat((document.getElementById(id) || {}).value);
+  const q = { x_speed: v('spXv'), x_accel: v('spXa'), x_decel: v('spXd'), y_speed: v('spYv'), y_accel: v('spYa'), y_decel: v('spYd'), sramp_ms: v('spS') };
+  if (Object.values(q).some(x => !isFinite(x))) { showToast('همهٔ خانه‌ها باید عدد باشند.'); return; }
+  if (!confirm(`X ${q.x_speed} mm/s، شتاب ${q.x_accel} · Y ${q.y_speed} mm/s، شتاب ${q.y_accel}.\nحرکت بعدی با این عددها انجام می‌شود. دست روی E-Stop باشد. ادامه؟`)) return;
+  const r = await api('/api/motion/profile?' + new URLSearchParams(q).toString());
+  if (r && !r.error) logAction('عددهای دلخواه سرعت اعمال شد؛ از حرکت بعدی.');
+}
+
+// --- Repeatability test: the marker, the far corner, and back, five times ------------------
+// What it measures is the RETURN error at the current level: how far the marker sits from
+// where it sat before the round trips, read by the top camera through its own calibration.
+// It is not absolute accuracy (that needs a ruler or a glass scale), and it cannot see below
+// the camera's own noise, which it measures first and reports beside the result.
+let repeatHistory = [];
+try { repeatHistory = JSON.parse(localStorage.getItem('smtRepeatHist') || '[]'); } catch (e) { repeatHistory = []; }
+function markMm(m) {
+  const g = machineState.gantry_cfg, det = g.cam_xx * g.cam_yy - g.cam_yx * g.cam_xy;
+  return { x: (m.dx_px * g.cam_yy - g.cam_yx * m.dy_px) / det, y: (g.cam_xx * m.dy_px - g.cam_xy * m.dx_px) / det };
+}
+function renderRepeatHistory() {
+  const host = document.getElementById('repeatHistHost'), tb = document.getElementById('repeatHist');
+  if (!host || !tb) return;
+  host.style.display = repeatHistory.length ? '' : 'none';
+  tb.innerHTML = repeatHistory.slice(-8).reverse().map(h => `<tr><td>${h.label}</td><td class="mono">${h.t.toFixed(2)} s</td><td class="mono">${h.max.toFixed(0)} µm</td><td class="mono">${h.mean.toFixed(0)} µm</td><td class="mono">${h.noise.toFixed(0)} µm</td></tr>`).join('');
+}
+async function motionRepeatTest() {
+  const info = t => { const e = document.getElementById('repeatInfo'); if (e) e.textContent = t; };
+  const g = machineState.gantry_cfg || {}, L = machineState.limits || {}, m = machineState.motion_cfg || {};
+  if (!machineState.datum_set) { info('اول «⟲ ریست» را بزنید.'); return; }
+  if (g.mark_x_mm == null || g.cam_xx == null) { info('اول یک بار «🎯 رفتن دقیق روی نشانگر» را بزنید تا جای نشانگر و مقیاس دوربین ثبت شود.'); return; }
+  // The corner of the safe area furthest from the marker, 10 mm inside it: a long diagonal,
+  // so both axes reach full speed.
+  const corners = [[L.x_min_safe_mm + 10, L.y_min_safe_mm + 10], [L.x_min_safe_mm + 10, L.y_max_safe_mm - 10], [L.x_max_safe_mm - 10, L.y_min_safe_mm + 10], [L.x_max_safe_mm - 10, L.y_max_safe_mm - 10]];
+  const far = corners.reduce((a, c) => Math.hypot(c[0] - g.mark_x_mm, c[1] - g.mark_y_mm) > Math.hypot(a[0] - g.mark_x_mm, a[1] - g.mark_y_mm) ? c : a);
+  const dist = Math.hypot(far[0] - g.mark_x_mm, far[1] - g.mark_y_mm);
+  const label = +m.level ? `سطح ${faNum(+m.level)}` : 'دلخواه';
+  if (!confirm(`تست دقت با ${label}: ۵ بار بین نشانگر و X ${far[0].toFixed(0)}، Y ${far[1].toFixed(0)} رفت و برگشت (${dist.toFixed(0)} میلی‌متر).\nهمهٔ نازل‌ها بالا باشند و دست روی E-Stop. ادامه؟`)) return;
+  const btn = document.getElementById('repeatBtn'); if (btn) btn.disabled = true;
+  try {
+    if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    info('رفتن روی نشانگر و نشاندن آن وسط تصویر...');
+    let r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
+    if (!r || r.error) { info('حرکت رد شد؛ علتش در پیغام قرمز است.'); return; }
+    if (!await centerOnMark()) { info(MARK_NOT_SEEN); return; }
+    const s0 = await waitUntilStopped(5000);
+    if (!s0) { info('گانتری نایستاد یا Disarm شد.'); return; }
+    const home = { x: s0.x, y: s0.y };
+    const a = await settleMark(), b = await settleMark();
+    if (!a || !b) { info(MARK_NOT_SEEN); return; }
+    const ma = markMm(a), mb = markMm(b);
+    const base = { x: (ma.x + mb.x) / 2, y: (ma.y + mb.y) / 2 };
+    const noise = Math.hypot(ma.x - mb.x, ma.y - mb.y) * 1000;
+    const errs = [], times = [];
+    for (let i = 1; i <= 5; i++) {
+      info(`رفت و برگشت ${faNum(i)} از ۵...`);
+      const t0 = performance.now();
+      r = await api(`/api/moveto?x=${far[0].toFixed(3)}&y=${far[1].toFixed(3)}`);
+      if (!r || r.error || !await waitUntilStopped(20000, 30)) { info(`در رفت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
+      r = await api(`/api/moveto?x=${home.x.toFixed(3)}&y=${home.y.toFixed(3)}`);
+      if (!r || r.error || !await waitUntilStopped(20000, 30)) { info(`در برگشت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
+      times.push((performance.now() - t0) / 1000);
+      const mk = await settleMark();
+      if (!mk) { info(`بعد از برگشت ${faNum(i)} نشانگر دیده نشد؛ یعنی گانتری بیش از نیمی از تصویر جابه‌جا شده است. یک سطح پایین بیاورید و ریست کنید.`); return; }
+      const e = markMm(mk);
+      errs.push(Math.hypot(e.x - base.x, e.y - base.y) * 1000);
+    }
+    const max = Math.max(...errs), mean = errs.reduce((x, y) => x + y, 0) / errs.length;
+    const t = times.reduce((x, y) => x + y, 0) / times.length;
+    const umPerPx = 1000 / Math.hypot(g.cam_xx, g.cam_xy);
+    const floor = Math.max(noise * 2, umPerPx / 2);
+    const verdict = max <= Math.max(20, floor) ? '✅ خوب: خطای برگشت در حد دقت اندازه‌گیری است.'
+      : max <= 50 ? '🟡 قابل قبول برای قطعه‌های 0603 و بزرگ‌تر؛ برای 0402 و 0201 یک سطح پایین‌تر را هم امتحان کنید.'
+      : '⚠ زیاد: یک سطح پایین بیاورید. اگر در سطح ۱ هم زیاد است، ایراد از سرعت نیست.';
+    info(`${label}: هر رفت و برگشت ${t.toFixed(2)} ثانیه (${(2 * dist).toFixed(0)} میلی‌متر، با تأخیر شبکه).\n` +
+      `خطای برگشت: بیشترین ${max.toFixed(0)} µm، میانگین ${mean.toFixed(0)} µm. نویز خود اندازه‌گیری ${noise.toFixed(0)} µm؛ هر پیکسل دوربین حدود ${umPerPx.toFixed(0)} µm.\n` + verdict);
+    repeatHistory.push({ label, t, max, mean, noise, when: new Date().toISOString() });
+    try { localStorage.setItem('smtRepeatHist', JSON.stringify(repeatHistory.slice(-20))); } catch (e) {}
+    renderRepeatHistory();
+  } finally { if (btn) btn.disabled = false; }
+}
+
 // A real homing cycle on the controller. Refuses, with the reason, until the home switches
 // reach the ZMC's inputs - they are on the old gantry board today.
 async function homeOnSwitches() {
@@ -2511,14 +2781,7 @@ async function jogNozZ(noz, dir) {
   await api(`/api/head/z?nozzle=${noz}&mm=${dir * zStepMm}`);
 }
 
-function setZStep(mm) {
-  zStepMm = mm;
-  document.querySelectorAll('.chip-zstep').forEach(b => {
-    const on = parseFloat(b.dataset.mm) === mm;
-    b.style.borderColor = on ? 'var(--accent)' : 'var(--border)';
-    b.style.color = on ? 'var(--accent)' : 'var(--dim)';
-  });
-}
+function setZStep(mm) { zStepMm = mm; markChips('#zStepChips [data-v]', mm); }
 
 // Hide nozzles that are not fitted from every static nozzle selector.
 function trimNozzleSelects() {
@@ -2796,9 +3059,10 @@ function updateUI(s) {
 
   const pBtn = document.getElementById('btnMasterPump');
   if (pBtn && s.pump !== undefined) {
-    pBtn.textContent = s.pump ? 'پمپ خلاء مرکزی: روشن' : 'پمپ خلاء مرکزی: خاموش';
-    pBtn.style.background = s.pump ? 'var(--ok)' : '#8957e5';
+    pBtn.textContent = s.pump ? 'پمپ خلاء: روشن' : 'پمپ خلاء: خاموش';
+    pBtn.setAttribute('aria-pressed', String(!!s.pump));
   }
+  renderSpeedCard(s);
 
   const cBtn = document.getElementById('btnClampStatus');
   if (cBtn && s.clamp !== undefined) {
@@ -2828,6 +3092,8 @@ function renderNozzleCards(s) {
   const homed = !!(s && s.z_homed);
   // Nozzles that did not report their home sensor in the last head reset: height unknown.
   const unhomed = ((s && s.z_unhomed) || []).map(Number);
+  // Below this the server refuses gantry moves (Get-NozzleTravelProblem): the card says so.
+  const travelClear = ((s && s.motion_cfg) || {}).z_travel_clear_mm;
   for (let i = 1; i <= NOZZLE_COUNT; i++) {
     const letter = NOZZLE_LETTERS[i];
     const isVac = !!v[`v_${i}`];
@@ -2838,51 +3104,43 @@ function renderNozzleCards(s) {
     const pickMm = (zc && zc.pick_depth_mm != null) ? zc.pick_depth_mm : null;
     const zPct = Math.max(0, Math.min(100, zMm / zc.z_max_down_mm * 100));
 
+    const isUnhomed = unhomed.includes(i);
+    const deep = travelClear != null && zMm > travelClear;
+    const tagCls = isUnhomed ? 'warn' : (isVac ? 'ok' : (isBlow ? 'warn' : (deep ? 'warn' : 'dim')));
+    const tagTxt = isUnhomed ? 'Home نشد' : (isVac ? 'وکیوم روشن' : (isBlow ? 'پاف هوا' : (deep ? 'پایین است' : 'آماده')));
+    const zTxt = isUnhomed ? 'نامعلوم' : (homed ? zMm.toFixed(2) : 'نامعلوم');
+    // One order on every card: what it reads, height, angle, air. Down is not green: green is
+    // "go", and down is the move toward the board.
     html += `
       <div class="noz-card ${isVac ? 'active-vac' : (isBlow ? 'active-blow' : '')}">
         <div class="noz-card-top">
-          <b>نازل ${i} (${letter})</b>
-          <span class="tag ${isVac ? 'ok' : (isBlow ? 'warn' : 'dim')}">
-            ${isVac ? 'وکیوم فعال' : (isBlow ? 'پاف هوا' : 'آماده')}
-          </span>
-        </div>
-        
-        <!-- Height & Rotation Readout -->
-        <div style="font-size:12px;color:var(--dim);display:flex;justify-content:space-between;background:#090d13;padding:5px 8px;border-radius:6px">
-          <span>Z: <b style="color:#fff">${unhomed.includes(i) ? '<span style="color:var(--bad)">Home نشد</span>' : (homed ? zMm.toFixed(2) + ' / ' + zc.z_max_down_mm + ' mm' : 'نامعلوم')}</b></span>
-          <span>زاویه: <b style="color:var(--accent)">${curRot}°</b></span>
+          <b>نازل ${i} · ${letter}</b>
+          <span class="tag ${tagCls}">${tagTxt}</span>
         </div>
 
-        <!-- Z-Lift Controls -->
-        <div style="display:flex;gap:4px">
-          <button class="btn btn-go" onclick="jogNozZ(${i}, 1)" style="flex:1;padding:4px;font-size:11px">▼ Z پایین</button>
-          <button class="btn btn-primary" onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px">▲ Z بالا</button>
+        <div class="noz-read">
+          <span>Z <span class="z">${zTxt}${homed && !isUnhomed ? ' <small>/ ' + zc.z_max_down_mm + ' mm</small>' : ''}</span></span>
+          <span>زاویه <b class="num" style="color:var(--accent)">${curRot}°</b></span>
         </div>
-        <div style="display:flex;gap:4px">
-          <button data-motion class="btn" onclick="nozToPick(${i})" style="flex:1;padding:4px;font-size:11px" title="${pickMm != null ? 'عمق برداشت: ' + pickMm + ' mm' : 'عمق برداشت ثبت نشده'}">⤓ عمق برداشت${pickMm != null ? ' (' + pickMm + ')' : ''}</button>
-          <button class="btn" onclick="nozToTop(${i})" style="padding:4px 8px;font-size:11px" title="برگشت به بالا (۰)">⤒ ۰</button>
-          <button class="btn" onclick="savePickDepth(${i})" style="padding:4px 8px;font-size:11px" title="ارتفاع فعلی این نازل = عمق برداشت">ثبت</button>
+        <div class="zbar" title="۰ = بالا (Home)، پر = ${zc.z_max_down_mm} میلی‌متر پایین"><div class="${deep ? 'deep' : ''}" style="width:${homed && !isUnhomed ? zPct : 0}%"></div></div>
+
+        <div class="row2">
+          <button class="btn" onclick="jogNozZ(${i}, -1)">▲ بالا</button>
+          <button class="btn" onclick="jogNozZ(${i}, 1)">▼ پایین</button>
         </div>
-        <div style="height:6px;background:#090d13;border-radius:3px;overflow:hidden" title="۰ = بالا (Home)، پر = حداکثر پایین">
-          <div style="height:100%;width:${homed ? zPct : 0}%;background:${zPct > 90 ? 'var(--bad)' : 'var(--accent)'}"></div>
+        <div class="row3">
+          <button data-motion class="btn" onclick="nozToPick(${i})" title="${pickMm != null ? 'یک‌باره تا عمق برداشت: ' + pickMm + ' mm' : 'عمق برداشت ثبت نشده'}">تا عمق برداشت${pickMm != null ? ' <span class="num">' + pickMm + '</span>' : ''}</button>
+          <button class="btn" onclick="nozToTop(${i})" title="یک‌باره تا بالا (۰)">⤒ تا بالا</button>
+        </div>
+        <button class="btn linkish" onclick="savePickDepth(${i})" title="ارتفاع فعلی این نازل به‌عنوان عمق برداشت همهٔ نازل‌ها ثبت می‌شود">⤓ ثبت این ارتفاع به‌عنوان عمق برداشت</button>
+
+        <div class="seg" role="group" aria-label="زاویهٔ نازل ${i}">
+          ${[0, 90, 180, 270].map(d => `<button class="btn" aria-pressed="${Math.abs(+curRot - d) < 0.05}" onclick="rotateNozDeg(${i}, ${d})">${d}°</button>`).join('')}
         </div>
 
-        <!-- R-Rotation Angle Controls -->
-        <div style="display:flex;gap:4px;align-items:center">
-          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 0)">0°</button>
-          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 90)">90°</button>
-          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 180)">180°</button>
-          <button class="btn btn-grow btn-xs" onclick="rotateNozDeg(${i}, 270)">270°</button>
-        </div>
-
-        <!-- Vacuum & Blow Solenoids -->
-        <div style="display:flex;gap:4px">
-          <button class="btn" onclick="toggleNozValve(${i},'vacuum')" style="flex:1;padding:6px;font-size:11.5px;background:${isVac ? 'var(--bad)' : 'var(--surface)'}">
-            ${isVac ? 'قطع وکیوم' : 'برداشتن (Pick)'}
-          </button>
-          <button class="btn btn-sm btn-alt" onclick="purgeNozzle(${i})" title="تخلیه لحظه‌ای با پاف هوا">
-            پاف هوا
-          </button>
+        <div class="row3">
+          <button class="btn tgl" aria-pressed="${isVac}" onclick="toggleNozValve(${i},'vacuum')">${isVac ? 'وکیوم: روشن' : 'وکیوم: خاموش'}</button>
+          <button class="btn" onclick="purgeNozzle(${i})" title="تخلیهٔ لحظه‌ای با پاف هوا">پاف هوا</button>
         </div>
       </div>`;
   }
@@ -3247,10 +3505,10 @@ async function moveCameraToComponent(c) {
   return await waitUntilStopped(30000);
 }
 
-async function waitUntilStopped(timeoutMs) {
+async function waitUntilStopped(timeoutMs, everyMs = 150) {
   const t0 = Date.now();
   while (Date.now() - t0 < timeoutMs) {
-    await new Promise(r => setTimeout(r, 150));
+    await new Promise(r => setTimeout(r, everyMs));
     try {
       const s = await (await fetch('/api/status', { method: 'POST' })).json();
       updateUI(s);
@@ -3634,7 +3892,13 @@ async function boot() {
         if (elDr) elDr.textContent = `${dr} µm`;
 
         const badge = document.getElementById('calib0201Badge');
-        if (badge) {
+        // ⚠ With no tip in view the service reports 0 / 0, which used to show here as a green
+        // "verified (< 15 um)". Nothing was measured, so nothing is verified.
+        if (badge && !res.detected) {
+          badge.textContent = 'نوک نازل دیده نمی‌شود';
+          badge.style.borderColor = 'var(--border)';
+          badge.style.color = 'var(--dim)';
+        } else if (badge) {
           if (dr < 15.0) {
             badge.textContent = 'تایید شده (< 15µm)';
             badge.style.borderColor = 'var(--ok)';
@@ -3657,6 +3921,7 @@ async function boot() {
 
   loadCalibrationData();
   renderCameraControls();
+  renderRepeatHistory();
   // Attach the first tab's streams; the rest stay disconnected until their tab opens.
   syncCameraStreams();
 }

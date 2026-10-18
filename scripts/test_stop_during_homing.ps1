@@ -11,7 +11,7 @@ $t = $null; $e = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$t, [ref]$e)
 $top = $ast.EndBlock.Statements
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
-$state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and @('cal','gantryCfg','homingCfg','headCfg','machineState') -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and @('cal','gantryCfg','homingCfg','headCfg','motionCfg','motionLevels','motionLimits','machineState') -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $GantryIp = "x"; $HeadIp = "y"; $ZmcIp = "z"; $controllerConnected = $true; $zmcHandle = [IntPtr]1
 . ([scriptblock]::Create($defs)); . ([scriptblock]::Create($state))
 $script:pendingCtx = $null

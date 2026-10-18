@@ -21,7 +21,7 @@ $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
-$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'axisAlarmMask', 'machineState', 'nozzleLetters'
+$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $homeIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/datum/home"' }, $true) | Select-Object -First 1
 $homeBody = $homeIf.Clauses[0].Item2.Extent.Text; $homeBody = $homeBody.Substring(1, $homeBody.Length - 2)
@@ -154,6 +154,7 @@ function Zmc-Exec([string]$cmd) {
 function New-SimWatch {
     $w = [pscustomobject]@{ t0 = $sim.t }
     $w | Add-Member -MemberType ScriptProperty -Name ElapsedMilliseconds -Value { ($sim.t - $this.t0) * 1000 }
+    $w | Add-Member -MemberType ScriptProperty -Name Elapsed -Value { [TimeSpan]::FromSeconds($sim.t - $this.t0) }
     return $w
 }
 function Start-Sleep { param([int]$Milliseconds) Step-Sim ($Milliseconds / 1000.0) }
@@ -189,6 +190,9 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $lvl = $(if ($sim.darkOn) { -1 } else { 0 })
     $homingCfg.x_home_active_level = $lvl; $homingCfg.y1_home_active_level = $lvl
     $script:result = ""; $machineState.z_homed = $false
+    # Nozzle heights as this server last sent them before Reset (steps, + = down).
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+    if ($o.zDown) { foreach ($k in $o.zDown.Keys) { $machineState.z_heights["z_$k"] = [int]$o.zDown[$k] } }
     if ($o.disarmed) {
         # The one-button path: Reset from a disarmed machine arms it (Invoke-Arm, the real
         # arm sequence against the simulator), then homes.
@@ -236,6 +240,12 @@ Run-Case "Y nearer its sensor than X" @{ xStart = 400; yStart = 20 } $fast
 Run-Case "Reset never sends 102w" @{ xStart = 300; yStart = 250 } { param($r) (& $good $r) -and -not ($sim.log -contains "HEAD:102w") }
 Run-Case "Reset sends the head reset (parameters, 101w) and every nozzle homes" @{ xStart = 300; yStart = 250 } { param($r) (& $good $r) -and ($sim.log -contains "HEAD:101w") -and ($sim.log -contains "HEAD:71300p") -and $r.result -like "*Every nozzle homed*" -and $machineState.z_homed }
 Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*Head board command not delivered*" -and -not $machineState.z_homed }
+# A nozzle this server sent down and nobody saw come up would be dragged by the sweep: Reset
+# stops before the gantry moves. One the head reset does see home does not stop it.
+$noGantryMove = { param($r) -not (@($sim.log | Where-Object { $_ -like "MOVE(*" }).Count) -and [Math]::Abs($r.hx - 300) -lt 0.001 -and [Math]::Abs($r.hy - 250) -lt 0.001 -and -not $r.homing }
+Run-Case "nozzle 2 left at 33 mm and not seen home: Reset stops before the gantry moves" @{ xStart = 300; yStart = 250; missingZ = @(2); zDown = @{ 2 = 3300 } } { param($r) $r.result -like "REFUSED: Reset stopped before the gantry moved. Nozzle down: 2 (33 mm)*" -and (& $noGantryMove $r) }
+Run-Case "head board silent with nozzle 5 left at 33 mm: Reset stops" @{ xStart = 300; yStart = 250; headDown = $true; zDown = @{ 5 = 3300 } } { param($r) $r.result -like "REFUSED: Reset stopped before the gantry moved. Nozzle down: 5 (33 mm)*" -and (& $noGantryMove $r) }
+Run-Case "nozzle 3 left at 33 mm that homes in the head reset: Reset goes on" @{ xStart = 300; yStart = 250; zDown = @{ 3 = 3300 } } { param($r) (& $good $r) -and [int]$machineState.z_heights["z_3"] -eq 0 }
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good
@@ -309,6 +319,49 @@ $ok = $hi.ok -and $hi.msg -like "*NOT homed: nozzle 2 *" -and (@($machineState.z
 "      msg='" + $hi.msg + "' down2='" + $down2 + "' up2='" + $up2 + "' z_3=" + $machineState.z_heights["z_3"]
 if (-not $ok) { $script:failures++ }
 $machineState.z_unhomed = @()
+
+# ------------------------------- the motion profile -------------------------------
+# Level 1 must be exactly what every move sent before 2026-10-18, level 5 must stop at the
+# ZMC's 500 kpps, and a faster Z reaches the head board only through its own factor.
+function Get-ProfileLog([int]$axis, [double]$cap = 0) {
+    $script:sim = New-Sim @{ xStart = 300; yStart = 250 }
+    Set-GantryProfile $axis $cap
+    return (@($sim.log) -join " ")
+}
+function Set-Level([int]$l) { $p = $motionLevels | Where-Object { $_.level -eq $l }; foreach ($k in 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms') { $motionCfg[$k] = [double]$p[$k] }; $motionCfg.level = $l }
+function Report([string]$name, [bool]$ok, [string]$detail) {
+    "{0,-5} {1}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name
+    "      $detail"
+    if (-not $ok) { $script:failures++ }
+}
+Set-Level 1
+$lx = Get-ProfileLog 0; $ly = Get-ProfileLog 1; $lp = Get-ProfileLog 1 120
+Report "level 1 is the old X profile" ($lx -eq "BASE(0) SPEED=250000 ACCEL=1500000 DECEL=2000000 FASTDEC=3000000 SRAMP=50") $lx
+Report "level 1 is the old Y profile" ($ly -eq "BASE(1) SPEED=100000 ACCEL=500000 DECEL=1000000 FASTDEC=2000000 SRAMP=50") $ly
+Report "park keeps its old Y speed (120 mm/s)" ($lp -like "BASE(1) SPEED=60000 *") $lp
+Set-Level 5
+$lx = Get-ProfileLog 0; $ly = Get-ProfileLog 1
+Report "level 5 stops at 500 kpps" ($lx -like "BASE(0) SPEED=500000 ACCEL=8000000 DECEL=8000000 FASTDEC=12000000 SRAMP=20" -and $ly -like "BASE(1) SPEED=500000 ACCEL=4500000 *") "$lx | $ly"
+$motionLimits.max_pps = 400000
+$lx = Get-ProfileLog 0
+Report "a lower controller MAX_SPEED caps the speed" ($lx -like "BASE(0) SPEED=400000 *") $lx
+$motionLimits.max_pps = 500000
+Set-Level 1
+$motionCfg.z_factor = 1.5
+$script:sim = New-Sim @{ xStart = 300; yStart = 250 }
+$hi = Invoke-HeadInit 5
+Report "Z factor 1.5 reaches the head reset as 71450p / 81150p" (($sim.log -contains "HEAD:71450p") -and ($sim.log -contains "HEAD:81150p") -and -not ($sim.log -contains "HEAD:71300p")) ((@($sim.log | Where-Object { $_ -like "HEAD:7*" -or $_ -like "HEAD:8*" })) -join " ")
+$motionCfg.z_factor = 1.0
+
+# A nozzle down stops long gantry moves but not the short ones that centre it, and a nozzle at
+# its bottom-camera focus (6 mm) stops nothing.
+for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+$machineState.z_heights["z_3"] = 3300
+$long = Get-NozzleTravelProblem 50; $short = Get-NozzleTravelProblem 1.5
+$machineState.z_heights["z_3"] = 600
+$focus = Get-NozzleTravelProblem 50
+$machineState.z_heights["z_3"] = 0
+Report "nozzle at 33 mm: long move refused, 1.5 mm jog allowed, 6 mm focus allowed" ($long -like "Nozzle down: 3 (33 mm)*" -and $short -eq "" -and $focus -eq "") "long='$long' short='$short' focus='$focus'"
 
 "failures: $script:failures"
 exit [int]($script:failures -ne 0)

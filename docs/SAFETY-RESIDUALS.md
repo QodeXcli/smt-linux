@@ -1780,3 +1780,44 @@ Measured on the machine, raw UDP with the board's reports captured on UDP 6666:
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — gantry speed becomes a chosen level; a nozzle left down stops long gantry moves
+
+The owner (12:24): *"raise the pick speed and the machine's acceleration, I want maximum
+performance"*, and *"about 33 mm down the nozzle reaches the feeder"*.
+
+### What changed
+- Every gantry move (jog, absolute move, park, the end of Reset, the bottom camera) now takes its
+  speed, acceleration, deceleration and S-curve from one profile (`$motionCfg`,
+  `Set-GantryProfile`), instead of figures copied into each handler.
+- **Level 1 is the default and is exactly what every move sent before** (X 500 mm/s and
+  3000 mm/s², Y 200 mm/s and 1000 mm/s², FASTDEC X 6000 / Y 4000 mm/s², SRAMP 50 ms; the
+  homing simulator checks the controller commands byte for byte). Park and the bottom camera
+  keep their own lower caps. Levels 2-5 go up to X 1000 mm/s and 16000 mm/s², Y 1000 mm/s and
+  9000 mm/s²; a faster level reaches the controller only when the owner picks it on the page,
+  and only with the next move. Speed is capped at the ZMC's 500 kpps, and at its own
+  `MAX_SPEED` when arming reads a lower one.
+- The page measures what a level costs: centre on the top-camera marker, five round trips to
+  the far corner of the safe area, the marker's return error each time, and the camera's own
+  noise beside it. That is the **return** error, not absolute accuracy.
+- The head board's Z high speed (`71p`) and Z acceleration (`81p`) can be multiplied ×1.25,
+  ×1.5 or ×2, sent at the next head reset. Default ×1 (the vendor's 300 / 100, unit unknown).
+- **New check:** a gantry move longer than 2 mm is refused while any nozzle was last sent more
+  than 10 mm down, and Reset stops before the gantry moves if such a nozzle was not seen home in
+  the head reset. Before this, nothing stopped the gantry with a nozzle in a feeder. 10 mm is
+  inferred, not measured (the pick plane is ~33 mm down; bottom-camera focus is ~6 mm).
+- The default pick depth is the owner's 33 mm until one is taught.
+
+### ⚠ Residuals, and what a faster level adds to them
+- ⚠ **Nothing on the machine supervises speed.** No controller or drive enforces a travel
+  limit. The Delta drives' alarm outputs reach nothing (HARDWARE-FINDINGS §16.2, DB15 pin 7 not
+  wired), so a drive that trips on a hard acceleration goes servo-off while the ZMC keeps
+  counting; if that is one Y side, the gantry racks and **nothing detects it**.
+- ⚠ The nozzle check knows only what this server **commanded**. The head board reports no
+  height, and Z is an open-loop stepper: a stalled nozzle that did not come up is recorded as up.
+  A faster Z makes that stall more likely, which is why its factor stays ×1 until raised by hand.
+- ⚠ From a higher speed the gantry runs further before it stops, and the E-stop is
+  single-channel and needs a person.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

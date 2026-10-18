@@ -1190,7 +1190,7 @@
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
         <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
-        <button data-motion class="btn btn-danger" onclick="zHomeBoard()">⌂ Home Z با سنسور (102w)</button>
+        <button data-motion class="btn btn-danger" onclick="zHomeBoard()">⌂ Home Z (102w) — غیرفعال، برد هد را قفل می‌کند</button>
         <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
@@ -1771,6 +1771,7 @@ function axisAlarmFa(msg) {
 }
 
 const REFUSAL_FA = [
+  [/Z home \(102w\) is disabled/, 'Home Z (102w) غیرفعال است: روی این دستگاه برد هد را قفل می‌کند تا برقش قطع و وصل شود (۱۲ محور Z را Home می‌کند و فقط ۸ نازل نصب است). نازل‌ها را با ▲ بالا ببرید و «نازل‌ها بالا هستند (صفر Z)» را بزنید.'],
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],

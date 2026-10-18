@@ -1727,3 +1727,27 @@ as raised, and says to look.
 - ⚠⚠ The margin past each sensor is still **unmeasured**; the measured slide is 1.5 mm.
 - `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
   monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.
+
+## 2026-10-18 (later) — 102w hangs the head board; Reset and Z home no longer send it
+
+Watched on the machine (head-board ping every 0.2 s against every server message): the head
+board answered continuously through vacuum and Z commands, then stopped answering the network
+at 01:09:53, the moment Z home (`102w`) was pressed, and stayed silent with its cable link up
+until its power was cycled at 01:12 (it answered 5 s later). The earlier report "after two
+commands it disconnects" is the same thing: Reset's first step was `102w`.
+
+The likeliest reason, not proven: `102w` homes **twelve** Z axes and only **eight** are fitted
+(`docs/head-geometry.md`), so the board waits for sensors 9-12 and stops servicing its network.
+
+### What changed
+- `/api/head/z-home` refuses and says why; the button is labelled disabled.
+- Reset no longer raises the nozzles. ⚠⚠ Nothing raises them before the gantry sweep now: the
+  operator must see every nozzle up before pressing Reset, and the result says so.
+- The simulator asserts Reset never sends `102w`.
+
+### ⚠ Open
+- Z has no homing at all on this machine now; "nozzles are at the top (Z zero)" is the
+  operator's word. A per-nozzle home, or `102w` with nozzles 9-12 masked, is not known.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

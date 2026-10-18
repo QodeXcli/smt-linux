@@ -2020,21 +2020,14 @@ while ($listener.IsListening) {
             #    A head board that does not answer still gets the datagram (a failed check is
             #    not proof), but the nozzles are then not recorded as raised, and the result
             #    says to look: nothing else stands between a lowered nozzle and the sweep.
-            $machineState.last = "Homing: raising every nozzle (Z home)..."
-            $headWhy = Get-HeadBoardProblem
-            Send-Head-Udp "102w" | Out-Null
-            $err = ""
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            while ($sw.ElapsedMilliseconds -lt 3000) {
-                if (Test-StopRequested) { $err = "Stopped by the operator during homing."; break }
-                Start-Sleep -Milliseconds 50
-            }
-            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
-            $machineState.home_head_problem = $(if ($headWhy) { $headWhy } else { "" })
-            if (-not $headWhy) {
-                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
-                $machineState.z_homed = $true
-            }
+            # ⚠⚠ 2026-10-18: 102w is NOT sent. On this machine the head board stops answering the
+            #    network the moment it receives 102w and stays silent until its power is cycled
+            #    (headwatch log, 01:09:53). The likeliest reason is that 102w homes all twelve Z
+            #    axes and only eight are fitted, so the board waits for sensors 9-12 forever.
+            #    The nozzles are therefore NOT raised by Reset: the operator confirms on the page
+            #    that every nozzle is up before the sweep, and the result says so again.
+            $machineState.last = "Homing: nozzles are NOT raised by Reset (102w hangs this head board) - they must already be up."
+            $machineState.home_head_problem = "Reset did not raise the nozzles (102w hangs this head board). Check by eye that every nozzle is up."
 
             # The counters are not touched before the search: each axis's travel is measured
             # from where it starts, and nothing is redefined until both sensors are found.
@@ -2086,7 +2079,7 @@ while ($listener.IsListening) {
             $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
             $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
             $machineState.home_ms_per_read = $hg.ms_per_read
-            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($headWhy) { " ⚠ The nozzle-up command did not reach the head board (" + $headWhy + "): check by eye that every nozzle is up." } else { "" }))
+            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + " ⚠ Reset did not raise the nozzles (102w hangs this head board): check by eye that every nozzle is up.")
             Send-Json $machineState
             continue
         }
@@ -2185,6 +2178,10 @@ while ($listener.IsListening) {
         # 102w itself had not been sent. The board reports z1..z12; this server does not
         # receive them yet, so it waits a fixed time and then treats every Z as at 0.
         if ($urlPath -eq "/api/head/z-home") {
+            # ⚠⚠ Disabled 2026-10-18: the head board stops answering the network after 102w and
+            # stays silent until its power is cycled (see the Reset note above).
+            Send-Refusal "Z home (102w) is disabled: on this machine it hangs the head board until its power is cycled (it homes 12 Z axes and only 8 are fitted). Raise the nozzles with the up button, then press 'nozzles are at the top (Z zero)'."
+            continue
             if (-not (Test-Armed)) { continue }
             if (-not (Test-HeadReachable)) { continue }
             Send-Head-Udp "102w" | Out-Null

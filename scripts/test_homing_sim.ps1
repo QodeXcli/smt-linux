@@ -226,7 +226,8 @@ Run-Case "start at the stop position" @{ xStart = 116.33; yStart = 138 } $fast
 # Y meets its sensor before X (BASE is on X when it does).
 Run-Case "Y nearer its sensor than X" @{ xStart = 400; yStart = 20 } $fast
 # Head board silent: Reset still homes, but does not record the nozzles as raised, and says so.
-Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*did not reach the head board*" -and -not $machineState.z_homed }
+Run-Case "Reset never sends 102w" @{ xStart = 300; yStart = 250 } { param($r) (& $good $r) -and -not ($sim.log -contains "HEAD:102w") }
+Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*did not raise the nozzles*" -and -not $machineState.z_homed }
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good
@@ -234,8 +235,8 @@ Run-Case "Reset pressed while disarmed: arms, then homes" @{ xStart = 300; yStar
 # A controller whose CONNECT moves Y2 on a redefinition of Y1: nothing on the homing path
 # redefines a linked axis, so the gantry must still home square to the link (rack 0).
 Run-Case "Y2 would follow a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } $good
-Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 8 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
-Run-Case "controller stops answering mid X search" @{ xStart = 300; yStart = 250; deadAt = 8 } { param($r) $r.result -like "*stopped answering*" -and -not $r.datum -and -not $r.homing }
+Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 5 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
+Run-Case "controller stops answering mid X search" @{ xStart = 300; yStart = 250; deadAt = 5 } { param($r) $r.result -like "*stopped answering*" -and -not $r.datum -and -not $r.homing }
 
 # ------------------------------- the sensor check -------------------------------
 function Invoke-Check([string]$axis, [string]$phase) {

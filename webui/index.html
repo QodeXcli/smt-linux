@@ -2093,6 +2093,17 @@ const REFUSAL_FA = [
   [/Gantry drives are not enabled/, 'درایوهای گانتری روشن نیستند. یک بار Disarm و دوباره ARM کنید و پیغام پایین صفحه را ببینید.'],
   [/ZMC not connected/, 'کنترلر ZMC وصل نیست (192.168.0.11). روشن بودن و کابل آن را چک کنید.'],
   [/Axes still moving/, 'گانتری هنوز در حال حرکت است - صبر کنید تا حرکت قبلی تمام شود.'],
+  [/Calibration file unreadable - not replaced; the previous copy/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً با عددهای کارخانه جایگزین نشد. نسخه‌ی قبلی nozzle-calibration.json.bak است؛ آن را به‌جای فایل خراب بگذارید.'],
+  [/Calibration file unreadable/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً جایگزین نشد. نسخه‌ی پشتیبانی هم کنارش نیست؛ فایل را از پشتیبان خودتان برگردانید.'],
+  [/Calibration file missing - not seeded/, 'فایل کالیبراسیون نازل‌ها نیست ولی نسخه‌ی پشتیبانش هست (نامش در پیغام انگلیسی پایین است)، پس عددهای کارخانه رویش نوشته نشد. آن نسخه را به نام nozzle-calibration.json برگردانید.'],
+  [/Calibration not saved: not valid/, 'فایل کالیبراسیون ذخیره نشد: داده‌ی فرستاده‌شده JSON معتبر نیست. فایل قبلی دست‌نخورده ماند.'],
+  [/nozzle 1 offset must be 0/, 'آفست نازل ۱ همیشه صفر است؛ اثر خمیر جداگانه (پیوند به دوربین بالا) ذخیره می‌شود.'],
+  [/outside the soft limits - re-measure/, 'جای این نازل روی دوربین پایین بیرون از محدوده‌ی ایمن است؛ به‌جای بریدن عدد، حرکتی انجام نشد. آفست‌ها را دوباره بسنجید.'],
+  [/has no offset in nozzle-calibration/, 'برای این نازل آفستی ثبت نشده؛ عدد فرضی ۲۰ میلی‌متری دیگر به کار نمی‌رود. آفست این نازل را اندازه بگیرید.'],
+  [/Calibration not saved/, 'کالیبراسیون ذخیره نشد؛ علت در پیغام انگلیسی پایین است. فایل قبلی دست‌نخورده ماند.'],
+  [/Offsets not applied/, 'آفست‌ها در فایل نوشته نشد؛ علت در پیغام انگلیسی پایین است. فایل قبلی دست‌نخورده ماند.'],
+  [/could not write nozzle-calibration/, 'فایل کالیبراسیون نازل‌ها نوشته نشد (علت در پیغام انگلیسی پایین). فایل قبلی دست‌نخورده ماند.'],
+  [/is not a number/, 'مقصد حرکت عدد نیست، پس حرکتی فرستاده نشد.'],
   [/soft limit|outside the soft limits/, 'خارج از محدوده‌ی ایمن - حرکت انجام نشد.'],
   [/Z position unknown/, 'پایین رفتن قفل است چون ارتفاع Z معلوم نیست. اول «⌂ Home Z با سنسور» را بزنید (یا نازل‌ها را با ▲ بالا ببرید و «نازل‌ها بالا هستند» را بزنید).'],
   [/Z limit/, 'از حداکثر پایین رفتن Z بیشتر می‌شود - حرکت انجام نشد.'],
@@ -2242,10 +2253,12 @@ async function camPreset(cam, kind) {
 }
 
 // --- Nozzle calibration wizard ------------------------------------------------------
-// Machine X/Y is where the TOP camera looks. A nozzle offset is (nozzle - top camera).
-// Step 1 measures nozzle 1's offset with an imprint seen by the top camera; step 2 finds
-// the bottom camera from nozzle 1; step 3 gives every other nozzle's offset from where it
-// sits when centred over the bottom camera: offset_n = bottomCam - gantry_n.
+// One frame (offset_frame "nozzle_1", server Get-CalibFrame): a nozzle offset is
+// (nozzle n - nozzle 1), so nozzle 1's offset is always 0. The bottom-camera centre is the
+// gantry position with nozzle 1 centred over that camera. Step 1's imprint is the one link
+// from nozzle 1 to the top camera and is stored on its own, as top_link. Step 3 gives every
+// other nozzle's offset from where it sits when centred over the bottom camera:
+// offset_n = bottomCam - gantry_n.
 let wiz = { press: null, off1: null };
 function wInfo(t) { const e = document.getElementById('wizInfo'); if (e) e.textContent = t; logAction(t); }
 
@@ -2282,10 +2295,16 @@ function wizReady() {
   return true;
 }
 async function loadCalib() { try { return await (await fetch('/api/calibration/get', { method: 'POST' })).json(); } catch (e) { return null; } }
+// The server refuses a body it cannot vouch for (not valid JSON, nozzle 1 not at 0, a file it
+// cannot read) and keeps the old file. Returns false then, after saying so, so no caller
+// reports a save that did not happen.
 async function saveCalib(c) {
   c.last_updated = new Date().toISOString();
-  await fetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) });
+  let d = null;
+  try { d = await (await fetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) })).json(); } catch (e) {}
+  if (!d || d.error) { showToast(d ? translateRefusal(d.error) : 'سرور جواب نداد؛ کالیبراسیون ذخیره نشد.'); loadCalibrationData(); return false; }
   calibData = c; if (typeof renderCalibTable === 'function') renderCalibTable(c);
+  return true;
 }
 
 function wizPressPoint() {
@@ -2301,11 +2320,13 @@ async function wizImprint() {
   if (!await centerWith(topMark, topM())) return;
   const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
   wiz.off1 = { x: +(s.x - wiz.press.x).toFixed(3), y: +(s.y - wiz.press.y).toFixed(3) };
-  const c = await loadCalib(); if (!c || !c.nozzles) return;
-  c.nozzles['1'].offset_x_mm = wiz.off1.x; c.nozzles['1'].offset_y_mm = wiz.off1.y;
-  c.nozzles['1'].offset_source = 'imprint, top camera ' + new Date().toISOString().slice(0, 16);
-  await saveCalib(c);
-  wInfo(`✅ جای نازل ۱ نسبت به دوربین بالا: X=${wiz.off1.x} Y=${wiz.off1.y} mm.\nحالا مرحله‌ی ۲.`);
+  // The imprint is nozzle 1 relative to the top camera: top_link, never nozzle 1's offset.
+  const top_link = { x_mm: wiz.off1.x, y_mm: wiz.off1.y, source: 'imprint, top camera ' + new Date().toISOString().slice(0, 16) };
+  let d = null;
+  try { d = await (await fetch('/api/calibration/apply-offsets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ offset_frame: 'nozzle_1', top_link }) })).json(); } catch (e) {}
+  if (!d || d.error) { showToast(d ? translateRefusal(d.error) : 'سرور جواب نداد؛ پیوند نازل ۱ ذخیره نشد.'); return; }
+  loadCalibrationData();
+  wInfo(`✅ جای نازل ۱ نسبت به دوربین بالا: X=${wiz.off1.x} Y=${wiz.off1.y} mm (جدا از آفست‌ها ذخیره شد).\nحالا مرحله‌ی ۲.`);
 }
 async function wizBottomCal() {
   if (!wizReady()) return;
@@ -2337,19 +2358,19 @@ async function wizNozzleOverBottom(n) {
   if (!await centerWith(bottomMark, botM())) return;
   const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
   if (n === 1) {
+    // The centre is where the gantry stands with nozzle 1 centred: nozzle 1 is the reference.
     const o = c.nozzles['1'];
-    if (!o || !(o.offset_source || '').startsWith('imprint')) { alert('اول مرحله‌ی ۱ (رد فشار نازل ۱).'); return; }
-    c.bottom_camera_center = { x_mm: +(s.x + o.offset_x_mm).toFixed(3), y_mm: +(s.y + o.offset_y_mm).toFixed(3), set_by_operator: true };
-    o.calibrated = true; o.last_cal = new Date().toISOString().slice(0, 16);
-    await saveCalib(c);
+    c.bottom_camera_center = { x_mm: +(+s.x).toFixed(3), y_mm: +(+s.y).toFixed(3), set_by_operator: true };
+    if (o) { o.calibrated = true; o.last_cal = new Date().toISOString().slice(0, 16); }
+    if (!await saveCalib(c)) return;
     wInfo(`✅ جای دوربین پایین: X=${c.bottom_camera_center.x_mm} Y=${c.bottom_camera_center.y_mm} mm. حالا نازل‌های بعدی (مرحله‌ی ۳).`);
   } else {
     const nz = c.nozzles[String(n)];
     nz.offset_x_mm = +(cam.x_mm - s.x).toFixed(3); nz.offset_y_mm = +(cam.y_mm - s.y).toFixed(3);
     nz.offset_source = 'bottom camera ' + new Date().toISOString().slice(0, 16);
     nz.calibrated = true; nz.last_cal = new Date().toISOString().slice(0, 16);
-    await saveCalib(c);
-    wInfo(`✅ نازل ${n}: X=${nz.offset_x_mm} Y=${nz.offset_y_mm} mm نسبت به دوربین بالا.`);
+    if (!await saveCalib(c)) return;
+    wInfo(`✅ نازل ${n}: X=${nz.offset_x_mm} Y=${nz.offset_y_mm} mm نسبت به نازل ۱.`);
   }
   renderWizButtons();
 }
@@ -2771,6 +2792,9 @@ async function run4PointRunoutTest() {
 async function loadCalibrationData() {
   try {
     const res = await (await fetch('/api/calibration/get')).json();
+    // An unreadable or missing-with-backup file is refused, not replaced: say so instead of
+    // drawing an empty table that looks like nothing was ever measured.
+    if (res && res.error) { showToast(translateRefusal(res.error)); return; }
     calibData = res;
     renderCalibTable(res);
   } catch(e) {}
@@ -2827,8 +2851,8 @@ function selectNozzleForCalib(i) {
 // that brought it there, so the next "go to the bottom camera" lands where it was left).
 // ⚠ Fixed 2026-10-18: this used to save the file without touching the offset, so every
 // adjustment was lost and the nozzle went back to its factory position (owner, nozzle 5).
-// For nozzle 1 with an imprint-measured offset the nozzle stays and the camera centre moves,
-// as in wizard step 2b: nozzle 1 is what places the camera in the top camera's frame.
+// For nozzle 1 the camera centre moves instead, as in wizard step 2b: offsets are relative to
+// nozzle 1, so its own offset stays 0 and the centre is where the gantry stands now.
 async function saveCurrentCalibration() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   if (bottomCamNozzle !== noz) { alert(`اول «کالیبره» یا «رفتن روی دوربین پایین» را برای همین نازل ${noz} بزنید، با جوگ نوکش را وسط تصویر بیاورید، بعد ذخیره کنید.`); return; }
@@ -2841,8 +2865,8 @@ async function saveCurrentCalibration() {
   const now = new Date().toISOString().slice(0, 16);
   if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].wobble_um != null) nz.wobble_um = calibData.nozzles[noz].wobble_um;
   let said;
-  if (noz === 1 && (nz.offset_source || '').startsWith('imprint')) {
-    const nx = +(s.x + nz.offset_x_mm).toFixed(3), ny = +(s.y + nz.offset_y_mm).toFixed(3);
+  if (noz === 1) {
+    const nx = +(+s.x).toFixed(3), ny = +(+s.y).toFixed(3);
     if (!confirm(`نازل ۱ مرجع است، پس مرکز دوربین پایین جابه‌جا می‌شود:\nX ${cam.x_mm} → ${nx}\nY ${cam.y_mm} → ${ny}\nذخیره شود؟`)) return;
     c.bottom_camera_center = { x_mm: nx, y_mm: ny, set_by_operator: true };
     said = `مرکز دوربین پایین با نازل ۱ ذخیره شد: X ${nx}، Y ${ny} میلی‌متر.`;
@@ -2854,7 +2878,7 @@ async function saveCurrentCalibration() {
     said = `آفست نازل ${noz} ذخیره شد: X ${ox}، Y ${oy} میلی‌متر.`;
   }
   nz.calibrated = true; nz.last_cal = now;
-  await saveCalib(c);
+  if (!await saveCalib(c)) return;
   logAction(said);
   // Archive the nozzle as the bottom camera saw it at the moment the offset was accepted.
   // A calibration figure with no picture behind it cannot be argued with six months later;

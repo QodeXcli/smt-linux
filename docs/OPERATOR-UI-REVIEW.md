@@ -292,3 +292,39 @@ the wiring is right.
 Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
 guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
 axis, and racking undetected.
+
+## Sixth pass, 2026-10-18: panels and board fiducials
+
+The owner asked whether every position has to be checked on the machine before a run, and how
+a panel of 2, 4 or 8 boards would work. The answer is that the positions come from the CSV and
+need no check, but the board's own position on the rails does: it sits a few tenths of a
+millimetre off and slightly turned every time. That is what fiducials measure.
+
+- **Panel card** on the placement tab: columns × rows (presets for 1, 2, 4 and 8 boards across
+  or along), a pitch per axis typed or taken from the camera on the next board's zero, and a grid
+  where a click sets a bad board aside. The board view draws every board, numbered.
+- **Fiducial card**: two marks in board-1 coordinates, taken from the CSV (`FID*`/`MARK*`
+  references and fiducial footprints are found on import, taken off the placement list, and the
+  two furthest apart become M1 and M2), typed, or taken from where the camera is. Read once for
+  the whole panel (M1 on the first board, M2 on the last) or on every board.
+- **The correction**: rotation and shift about the marks' midpoint, applied in
+  `boardToMachine` for every board; `machineToBoard` inverts it, so a position confirmed with the
+  camera is stored in true board coordinates. It is held in memory only, cleared when the origin,
+  the flips, the panel or a mark changes, and read again at the start of every run.
+- **What is refused, and why**: a mark found more than 3 mm from where it should be, and a pair
+  whose measured distance differs from the file's by more than the tolerance (0.3 mm by default,
+  on the card). Either means a wrong circle was found, a definition is wrong, or the machine's
+  pulses/mm is; applying it would move every part on the board. Marks closer than 5 mm cannot
+  fix a rotation and are named as a job problem.
+- **The runner** visits every component on every placed board, board by board, after reading
+  the marks. Pause and resume keep the place; a changed panel or list starts over.
+- Canvas labels were right-aligned at their x because the canvas inherits the page's
+  right-to-left direction, which put each name on top of its own part and outside its click
+  area. The board view now draws left-to-right.
+
+⚠ Reading a mark moves the gantry: the card says so, with the residuals. The page's soft-limit
+check is the only travel limit, and nothing detects Y1/Y2 racking.
+
+Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
+guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
+axis, and racking undetected.

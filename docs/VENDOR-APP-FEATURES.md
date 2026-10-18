@@ -239,7 +239,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | **repair / right now** — immediate re-run of a slice | **partial** | `Selection::Slice` covers the selection; the *immediacy* is a supervisor concern |
 | `run sum 40 slices` — slice-wise execution | **modelled** | `Selection::Slice`, 1-based and inclusive as the vendor numbers them |
 | **PCB track adjustment**: current width 77, pcb breadth 156, enter/ward/adjust/exit/clamp, reset/stop/pump | partial | `smt_link::udp::encode_rail` has the command shape only |
-| Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | partial | Studio teaches points; no incline/offset solve |
+| Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | **have** (Studio, 2026-10-18) | the placement tab reads both marks with the top camera and applies rotation + offset to every position, for the whole panel or per board; the distance between the two marks is checked against the file and a mismatch above 0.3 mm is refused, not applied. Scale is reported, not applied |
 | MARK size MK1X/Y, MK2X/Y (search window) | missing | |
 | `no mark` / `no element` / `compile` / `delete` toggles | missing | |
 | current / sum counters | partial | |
@@ -262,8 +262,8 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | establish/test **mark1**, **mark2**, and **origin** | **modelled** | `smt_planner::fiducial` computes the board transform from the marks: two give rotation + translation, one gives translation only and *says so*, none is a named identity a job can refuse to run on |
-| 自动寻找中心 (auto centre finding) | missing | needs the live camera |
-| GO MARK1 / GO MARK2 | partial | |
+| 自动寻找中心 (auto centre finding) | partial | the camera service finds the round mark nearest the image centre and the page moves until it is under the cross; no search window yet |
+| GO MARK1 / GO MARK2 | **have** (Studio) | `برو و پیدا کن` per mark |
 | **paster exposure** / **examine exposure** (20000 µs each), mark-camera exposure | missing | two exposure profiles for two jobs |
 | LED ON / camera ON | partial | Studio has light toggles |
 | photograph / amplifier / erasure / eraser size | missing | template authoring |
@@ -277,8 +277,8 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-position list with X/Y | **have** | |
-| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); the panel array still takes rows/cols/step by hand |
-| Per-position 不贴 (skip a bad board) | partial | parsed; Studio skips by click, and had the flag inverted |
+| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); Studio's panel takes columns × rows and a pitch typed or taken from the camera on the next board's zero |
+| Per-position 不贴 (skip a bad board) | **have** (Studio) | one click per board in the panel grid; the run skips it |
 | 修改原点 per position | missing | |
 | sum (40 = 8 × 5) | **have** | |
 | save / to lead | missing | |

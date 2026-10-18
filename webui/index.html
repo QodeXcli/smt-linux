@@ -614,6 +614,7 @@
     .stat .fl { margin: 0; }
     .stat b { font-family: var(--mono); font-size: 14px; direction: ltr; unicode-bidi: isolate; }
     .stat b small { color: var(--dim); font-size: 11px; font-weight: 500; }
+    .stat b.fa { font-family: inherit; direction: rtl; }
 
     /* A toggle that shows its state, not the action it would take. */
     .tgl[aria-pressed="true"] { background: var(--ok-soft); border-color: var(--ok); color: var(--ok); }
@@ -634,6 +635,20 @@
     .sub > b, .sub-title { font-size: 13px; font-weight: 700; }
     .warn-note { font-size: 12px; line-height: 1.6; color: var(--warn); background: var(--warn-soft); border: 1px solid rgba(210,153,34,.35); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); }
     .num { font-family: var(--mono); direction: ltr; unicode-bidi: isolate; }
+
+    /* Panel and fiducials, on the placement tab. */
+    .pf-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); gap: var(--sp-4); }
+    .pn-grid { display: grid; gap: 4px; justify-content: start; direction: ltr; }
+    .pn-grid button { min-width: 44px; min-height: 34px; padding: 4px 8px; font-family: var(--mono); }
+    .pn-grid button[aria-pressed="true"] { border-color: var(--ok); background: var(--ok-soft); color: var(--ok); }
+    .pn-grid button[aria-pressed="false"] { color: var(--dim); text-decoration: line-through; }
+    .chip-fa { min-height: 30px; padding: 4px 10px; }
+    .chip-fa[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+    .seg button small.fa { direction: rtl; font-family: inherit; }
+    .fid-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .fid-num { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: var(--dim); font-family: var(--mono); }
+    .fid-row select { max-width: 170px; }
+    .fid-tag { font-family: var(--mono); color: var(--warn); min-width: 26px; }
 
     /* Nozzle card. */
     .noz-read { display: flex; align-items: baseline; justify-content: space-between; background: #090d13; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; color: var(--dim); }
@@ -772,7 +787,78 @@
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipX" onchange="onFlipChange()"> X برد برعکس X دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="flipY" onchange="onFlipChange()" checked> Y برد برعکس Y دستگاه</label>
       <label style="display:flex;gap:4px;align-items:center;font-size:12.5px;margin-right:auto"><input type="checkbox" id="groupAssign" checked> تغییر فیدر/نازل روی همه‌ی قطعات هم‌مقدار و هم‌پکیج اعمال شود</label>
-      <span class="note" style="width:100%">⚠ فرض شده دوربین بالا نقطه‌ی مرجع گانتری است و برد روی میز چرخش ندارد. اگه موقعیت‌ها کمی جابجا هستند، با «تأیید موقعیت» تک‌تک اصلاحشان کنید.</span>
+      <span class="note" style="width:100%">⚠ فرض شده دوربین بالا نقطه‌ی مرجع گانتری است. بدون مارک برد (کارت پایین)، چرخش و جابه‌جایی برد روی ریل دیده نمی‌شود؛ با دو مارک، دوربین بالا قبل از کار آن را اندازه می‌گیرد و از همه‌ی موقعیت‌ها کم می‌کند.</span>
+    </div>
+
+    <!-- Panel (several copies of one board) and board fiducials. -->
+    <div class="card" style="padding:12px 16px">
+      <div class="pf-grid">
+        <div class="sub" id="panelSub">
+          <div class="row" style="justify-content:space-between"><b class="sub-title">پنل: چند برد یکسان در یک قاب</b><span class="badge" id="panelBadge">۱ برد</span></div>
+          <div class="note">اگر ۲، ۴ یا ۸ برد به هم چسبیده‌اند، تعداد و گامشان را بدهید. موقعیت قطعه‌ها برای هر برد از همان فایل CSV حساب می‌شود و مبدأ، مبدأ <b>برد ۱</b> است.</div>
+          <div class="chips" id="panelPresets">
+            <button class="btn chip-fa" data-cr="1x1" onclick="setPanelPreset(1,1)">۱ برد</button>
+            <button class="btn chip-fa" data-cr="2x1" onclick="setPanelPreset(2,1)">۲ افقی</button>
+            <button class="btn chip-fa" data-cr="1x2" onclick="setPanelPreset(1,2)">۲ عمودی</button>
+            <button class="btn chip-fa" data-cr="2x2" onclick="setPanelPreset(2,2)">۴ (۲×۲)</button>
+            <button class="btn chip-fa" data-cr="4x1" onclick="setPanelPreset(4,1)">۴ افقی</button>
+            <button class="btn chip-fa" data-cr="1x4" onclick="setPanelPreset(1,4)">۴ عمودی</button>
+            <button class="btn chip-fa" data-cr="4x2" onclick="setPanelPreset(4,2)">۸ (۴×۲)</button>
+            <button class="btn chip-fa" data-cr="2x4" onclick="setPanelPreset(2,4)">۸ (۲×۴)</button>
+          </div>
+          <div class="row">
+            <label class="field"><span class="fl">ستون (در جهت X فایل)</span><input id="pnCols" type="number" min="1" max="20" step="1" value="1" class="fi num" style="width:70px" onchange="onPanelInput()"></label>
+            <label class="field"><span class="fl">ردیف (در جهت Y فایل)</span><input id="pnRows" type="number" min="1" max="20" step="1" value="1" class="fi num" style="width:70px" onchange="onPanelInput()"></label>
+            <label class="field"><span class="fl">گام X (میلی‌متر)</span><input id="pnPx" type="number" step="0.01" value="0" class="fi num" style="width:84px" onchange="onPanelInput()"></label>
+            <label class="field"><span class="fl">گام Y (میلی‌متر)</span><input id="pnPy" type="number" step="0.01" value="0" class="fi num" style="width:84px" onchange="onPanelInput()"></label>
+          </div>
+          <div class="note">گام = فاصله‌ی یک نقطه روی برد ۱ تا همان نقطه روی برد کناری، در جهت فایل CAD (منفی یعنی برد بعدی در جهت منفی است). اگر نمی‌دانید: دوربین را روی نقطه‌ی صفر برد کناری ببرید و دکمه‌ی گام را بزنید.</div>
+          <div class="row">
+            <button class="btn btn-xs" onclick="teachPitch('x')" title="دوربین بالا روی نقطه‌ی صفر بردی باشد که در جهت X کنار برد ۱ است">📍 گام X = موقعیت فعلی دوربین</button>
+            <button class="btn btn-xs" onclick="teachPitch('y')" title="دوربین بالا روی نقطه‌ی صفر بردی باشد که در جهت Y کنار برد ۱ است">📍 گام Y = موقعیت فعلی دوربین</button>
+          </div>
+          <div class="field">
+            <span class="fl">کدام بردها نصب شوند؟ روی برد خراب کلیک کنید تا کنار گذاشته شود (چینش مثل نمای برد).</span>
+            <div class="pn-grid" id="panelGrid"></div>
+          </div>
+        </div>
+
+        <div class="sub" id="fidSub">
+          <div class="row" style="justify-content:space-between"><b class="sub-title">مارک‌های برد (فیدوشال)</b><span class="badge" id="fidBadge">تعریف نشده</span></div>
+          <div class="note">دو دایره‌ی مسی کوچک روی برد، بهتر در دو گوشه‌ی مخالف. هر دو را روی <b>برد ۱</b> تعریف کنید: از لیست قطعه‌ها (FID/MARK خودکار پیدا می‌شود)، با عدد، یا با بردن دوربین رویش. یک مارک فقط جابه‌جایی را اصلاح می‌کند؛ دو مارک چرخش را هم.</div>
+          <div class="fid-row">
+            <b class="fid-tag">M1</b>
+            <select id="fidSel0" class="fi" onchange="pickFidComponent(0, this.value)"></select>
+            <label class="fid-num">X <input id="fidX0" type="number" step="0.01" class="fi num" style="width:76px" onchange="editFid(0)" aria-label="X مارک ۱ (mm)"></label>
+            <label class="fid-num">Y <input id="fidY0" type="number" step="0.01" class="fi num" style="width:76px" onchange="editFid(0)" aria-label="Y مارک ۱ (mm)"></label>
+            <button class="btn btn-xs" onclick="teachFidHere(0)" title="دوربین بالا روی مارک ۱ روی برد ۱ باشد؛ اگر مارک در تصویر دیده شود، مرکز خود مارک ثبت می‌شود">📍 از دوربین</button>
+            <button data-motion class="btn btn-xs" onclick="findFid(0)">برو و پیدا کن</button>
+          </div>
+          <div class="fid-row">
+            <b class="fid-tag">M2</b>
+            <select id="fidSel1" class="fi" onchange="pickFidComponent(1, this.value)"></select>
+            <label class="fid-num">X <input id="fidX1" type="number" step="0.01" class="fi num" style="width:76px" onchange="editFid(1)" aria-label="X مارک ۲ (mm)"></label>
+            <label class="fid-num">Y <input id="fidY1" type="number" step="0.01" class="fi num" style="width:76px" onchange="editFid(1)" aria-label="Y مارک ۲ (mm)"></label>
+            <button class="btn btn-xs" onclick="teachFidHere(1)" title="دوربین بالا روی مارک ۲ روی برد ۱ باشد؛ اگر مارک در تصویر دیده شود، مرکز خود مارک ثبت می‌شود">📍 از دوربین</button>
+            <button data-motion class="btn btn-xs" onclick="findFid(1)">برو و پیدا کن</button>
+          </div>
+          <div class="field">
+            <span class="fl">در پنل چندتایی، مارک‌ها کجا خوانده شوند؟</span>
+            <div class="seg" id="fidModeSeg">
+              <button class="btn" data-mode="panel" onclick="setFidMode('panel')">یک جفت برای کل پنل<small class="fa">M1 روی برد اول، M2 روی برد آخر</small></button>
+              <button class="btn" data-mode="each" onclick="setFidMode('each')">هر برد جدا<small class="fa" id="fidEachCount">۲ خواندن برای هر برد</small></button>
+            </div>
+          </div>
+          <div class="row">
+            <button data-motion class="btn btn-primary" onclick="readFiducials()">🔍 خواندن مارک‌ها الان</button>
+            <button class="btn" onclick="clearFidResult('به دست اپراتور')">پاک کردن اصلاح</button>
+            <label class="field" title="اگر فاصله‌ی دو مارک روی دستگاه با فاصله‌شان در فایل بیشتر از این فرق کند، اصلاح انجام نمی‌شود: یعنی چیز دیگری به‌جای مارک پیدا شده یا عددها اشتباه است"><span class="fl">حد اختلاف فاصله‌ی دو مارک (میلی‌متر)</span><input id="fidTol" type="number" min="0.05" max="2" step="0.05" value="0.3" class="fi num" style="width:70px" onchange="onFidTolInput()"></label>
+          </div>
+          <div class="stats" id="fidStats" style="display:none"></div>
+          <div class="note" id="fidInfo">اجرای خودکار، اگر مارک تعریف شده باشد، اول خودش مارک‌ها را می‌خواند.</div>
+          <div class="warn-note">⚠ خواندن مارک گانتری را حرکت می‌دهد. محدوده‌ی ایمن فقط در نرم‌افزار چک می‌شود (حد حرکتی سخت‌افزاری فعال نیست) و کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد. همه‌ی نازل‌ها بالا و دست روی E-Stop.</div>
+        </div>
+      </div>
     </div>
 
     <div class="grid-2" style="flex:1">
@@ -1508,7 +1594,7 @@
         <label style="display:flex;gap:6px;align-items:center;font-size:13px">توقف روی هر قطعه (ثانیه):
           <input type="number" id="dwellSec" value="1.5" min="0.2" step="0.1" class="fi" style="width:60px">
         </label>
-        <div class="note" style="width:100%">⚠ برداشتن قطعه از فیدر هنوز پیاده‌سازی نشده (مختصات برداشت فیدرها، ارتفاع برداشت و بررسی وکیوم وجود ندارد). این بخش فقط مسیر را با دوربین بالا نشان می‌دهد تا موقعیت‌ها را چک کنید.</div>
+        <div class="note" style="width:100%">⚠ برداشتن قطعه از فیدر هنوز پیاده‌سازی نشده (مختصات برداشت فیدرها، ارتفاع برداشت و بررسی وکیوم وجود ندارد). این بخش فقط مسیر را با دوربین بالا نشان می‌دهد تا موقعیت‌ها را چک کنید. در پنل چندتایی همه‌ی بردهای نصب‌شدنی به ترتیب بازدید می‌شوند، و اگر مارک برد تعریف شده باشد، اول مارک‌ها خوانده می‌شوند و همه‌ی موقعیت‌ها با چرخش و جابه‌جایی واقعی برد اصلاح می‌شوند.</div>
       </div>
 
       <div style="margin-top:12px">
@@ -2254,7 +2340,7 @@ async function settleMark() {
   await new Promise(r => setTimeout(r, 150));
   const b = await topMark();
   if (!a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
-  return { dx_px: (a.dx_px + b.dx_px) / 2, dy_px: (a.dy_px + b.dy_px) / 2 };
+  return { dx_px: (a.dx_px + b.dx_px) / 2, dy_px: (a.dy_px + b.dy_px) / 2, r_px: ((+a.r_px || 0) + (+b.r_px || 0)) / 2 };
 }
 async function jogMm(axis, mm) {
   if (Math.abs(mm) < 0.001) return true;
@@ -3218,15 +3304,48 @@ function drawRadar() {
 // assumed to be the gantry reference point, and the board is assumed square on the table.
 let boardOrigin = null;          // { x, y } in machine mm, taught with the top camera
 let selectedIdx = -1;
+let selectedCopy = 0;            // which board of the panel the selection and the camera are on
 let pcbView = null;              // last drawPCB transform, for click hit-testing
+
+// A panel is cols x rows copies of the one board in the CSV. Copy k sits at column k % cols,
+// row floor(k / cols); its board coordinates are the CSV's plus (col * pitch_x, row * pitch_y),
+// in the CAD file's own axes. Copy 0 is board 1, whose zero is the taught origin.
+let panel = { cols: 1, rows: 1, pitch_x: 0, pitch_y: 0, skip: [] };
+// Fiducials: up to two marks in board-1 coordinates. 'panel' reads M1 on the first board and
+// M2 on the last (the longest baseline, one correction for the whole panel); 'each' reads both
+// on every board that is placed and corrects each board on its own.
+let fiducials = { mode: 'panel', tol_mm: 0.3, marks: [null, null] };
+// What the top camera last measured: per copy (or '*' for the whole panel), the nominal and
+// measured centre of the marks and the rotation between them. Not saved with the job: it
+// belongs to the board on the rails now, and the next board must be read again.
+let fidResult = null;
 
 function flipSx() { return document.getElementById('flipX').checked ? -1 : 1; }
 function flipSy() { return document.getElementById('flipY').checked ? -1 : 1; }
-function boardToMachine(c) {
-  return { x: boardOrigin.x + flipSx() * c.x, y: boardOrigin.y + flipSy() * c.y };
+function copyCount() { return Math.max(1, panel.cols * panel.rows); }
+function copyOffset(k) { return { x: (k % panel.cols) * panel.pitch_x, y: Math.floor(k / panel.cols) * panel.pitch_y }; }
+function copyPlaced(k) { return !panel.skip.includes(k); }
+function placedCopies() { return [...Array(copyCount()).keys()].filter(copyPlaced); }
+function copyTag(k) { return copyCount() > 1 ? `برد ${faNum(k + 1)} · ` : ''; }
+// Where a board point would be if the board sat exactly as taught: origin, flips, panel offset.
+function nominalMachine(bx, by, k = 0) {
+  const o = copyOffset(k);
+  return { x: boardOrigin.x + flipSx() * (bx + o.x), y: boardOrigin.y + flipSy() * (by + o.y) };
 }
-function machineToBoard(mx, my) {
-  return { x: flipSx() * (mx - boardOrigin.x), y: flipSy() * (my - boardOrigin.y) };
+function fidFor(k) { return fidResult ? (fidResult.per['*'] || fidResult.per[k] || null) : null; }
+// Machine position of a component on copy k, with the fiducial correction when one was read.
+function boardToMachine(c, k = 0) {
+  const n = nominalMachine(c.x, c.y, k), t = fidFor(k);
+  if (!t) return n;
+  const dx = n.x - t.nx, dy = n.y - t.ny;
+  return { x: t.px + t.cos * dx - t.sin * dy, y: t.py + t.sin * dx + t.cos * dy };
+}
+function machineToBoard(mx, my, k = 0) {
+  const t = fidFor(k);
+  let n = { x: mx, y: my };
+  if (t) { const dx = mx - t.px, dy = my - t.py; n = { x: t.nx + t.cos * dx + t.sin * dy, y: t.ny - t.sin * dx + t.cos * dy }; }
+  const o = copyOffset(k);
+  return { x: flipSx() * (n.x - boardOrigin.x) - o.x, y: flipSy() * (n.y - boardOrigin.y) - o.y };
 }
 function vStepVal() { return parseFloat(document.getElementById('vStep').value) || 0.1; }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch])); }
@@ -3248,6 +3367,8 @@ function refreshPlacement() {
   updateAlignmentSelector();
   updateVerifyPanel();
   renderJobSteps();
+  renderPanelCard();
+  renderFidCard();
   document.getElementById('originText').textContent = boardOrigin
     ? `X=${boardOrigin.x.toFixed(2)}  Y=${boardOrigin.y.toFixed(2)} mm` : 'ثبت نشده';
 }
@@ -3273,47 +3394,88 @@ function drawPCB() {
 
   ctx.fillStyle = '#080c12';
   ctx.fillRect(0, 0, w, h);
+  // The page is right-to-left and a canvas inherits that, which right-aligns every label at
+  // its x: names would sit on top of their own parts, outside the click area measured for them.
+  ctx.direction = 'ltr';
+  ctx.textAlign = 'left';
 
+  // One board's extent (components and marks), then the panel's: every copy shifted by its offset.
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  components.forEach(c => {
-    minX = Math.min(minX, c.x); maxX = Math.max(maxX, c.x);
-    minY = Math.min(minY, c.y); maxY = Math.max(maxY, c.y);
+  const grow = (x, y) => { minX = Math.min(minX, x); maxX = Math.max(maxX, x); minY = Math.min(minY, y); maxY = Math.max(maxY, y); };
+  components.forEach(c => grow(c.x, c.y));
+  fiducials.marks.forEach(m => { if (m) grow(m.x, m.y); });
+  const one = { minX: minX - 1.5, maxX: maxX + 1.5, minY: minY - 1.5, maxY: maxY + 1.5 };
+  const n = copyCount(), offs = [...Array(n).keys()].map(copyOffset);
+  let pMinX = Infinity, pMaxX = -Infinity, pMinY = Infinity, pMaxY = -Infinity;
+  offs.forEach(o => {
+    pMinX = Math.min(pMinX, one.minX + o.x); pMaxX = Math.max(pMaxX, one.maxX + o.x);
+    pMinY = Math.min(pMinY, one.minY + o.y); pMaxY = Math.max(pMaxY, one.maxY + o.y);
   });
-  const spanX = Math.max(40, maxX - minX);
-  const spanY = Math.max(40, maxY - minY);
-  const scale = Math.min((w - 80) / spanX, (h - 80) / spanY);
+  const spanX = Math.max(40, pMaxX - pMinX);
+  const spanY = Math.max(40, pMaxY - pMinY);
+  const scale = Math.min((w - 60) / spanX, (h - 70) / spanY);
   // CAD Y points up; the canvas Y points down.
-  const toPx = (x, y) => ({ px: w / 2 + (x - (minX + maxX) / 2) * scale, py: h / 2 - (y - (minY + maxY) / 2) * scale });
+  const toPx = (x, y) => ({ px: w / 2 + (x - (pMinX + pMaxX) / 2) * scale, py: h / 2 + 6 - (y - (pMinY + pMaxY) / 2) * scale });
   // What a click may land on for each component: its mark and its name, both drawn below.
   pcbView = { toPx, hits: [] };
+  // Names on every copy of a big panel are unreadable; then only the selected board has them.
+  const namesOn = k => n === 1 || k === selectedCopy;
 
-  ctx.fillStyle = '#101720';
-  ctx.strokeStyle = '#388bfd';
-  ctx.lineWidth = 1.5;
-  const a = toPx(minX, maxY), b = toPx(maxX, minY);
-  ctx.fillRect(a.px - 15, a.py - 15, b.px - a.px + 30, b.py - a.py + 30);
-  ctx.strokeRect(a.px - 15, a.py - 15, b.px - a.px + 30, b.py - a.py + 30);
-
-  components.forEach((c, idx) => {
-    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
-    const { px, py } = toPx(c.x, c.y);
-
-    ctx.save();
-    ctx.translate(px, py);
-    ctx.rotate(-(c.rot || 0) * Math.PI / 180);
-    ctx.fillStyle = c.skip ? '#484f58' : (c.verified ? '#3fb950' : (c.feeder && c.nozzle ? '#f0883e' : '#f85149'));
-    ctx.fillRect(-6, -4, 12, 8);
-    ctx.restore();
-
-    if (idx === selectedIdx) {
-      ctx.strokeStyle = '#fff';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(px - 10, py - 8, 20, 16);
+  offs.forEach((o, k) => {
+    const placed = copyPlaced(k);
+    const a = toPx(one.minX + o.x, one.maxY + o.y), b = toPx(one.maxX + o.x, one.minY + o.y);
+    ctx.fillStyle = placed ? '#101720' : '#0b0f15';
+    ctx.strokeStyle = placed ? (k === selectedCopy && n > 1 ? '#79b8ff' : '#388bfd') : '#484f58';
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash(placed ? [] : [5, 4]);
+    ctx.fillRect(a.px, a.py, b.px - a.px, b.py - a.py);
+    ctx.strokeRect(a.px, a.py, b.px - a.px, b.py - a.py);
+    ctx.setLineDash([]);
+    if (n > 1) {
+      ctx.fillStyle = placed ? '#79b8ff' : '#6e7681';
+      ctx.font = 'bold 12px sans-serif';
+      ctx.fillText(placed ? `#${k + 1}` : `#${k + 1} ✕`, a.px, a.py - 5);
     }
-    ctx.fillStyle = '#8b949e';
-    ctx.font = '9px monospace';
-    ctx.fillText(c.ref, px + 8, py + 3);
-    pcbView.hits.push({ idx, px, py, x0: px - 10, x1: px + 10 + ctx.measureText(c.ref).width, y0: py - 9, y1: py + 9 });
+    if (!placed) return;
+
+    components.forEach((c, idx) => {
+      if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+      const { px, py } = toPx(c.x + o.x, c.y + o.y);
+
+      ctx.save();
+      ctx.translate(px, py);
+      ctx.rotate(-(c.rot || 0) * Math.PI / 180);
+      ctx.fillStyle = c.skip ? '#484f58' : (c.verified ? '#3fb950' : (c.feeder && c.nozzle ? '#f0883e' : '#f85149'));
+      ctx.fillRect(-6, -4, 12, 8);
+      ctx.restore();
+
+      if (idx === selectedIdx && k === selectedCopy) {
+        ctx.strokeStyle = '#fff';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(px - 10, py - 8, 20, 16);
+      }
+      let x1 = px + 10;
+      if (namesOn(k)) {
+        ctx.fillStyle = '#8b949e';
+        ctx.font = '9px monospace';
+        ctx.fillText(c.ref, px + 8, py + 3);
+        x1 += ctx.measureText(c.ref).width;
+      }
+      pcbView.hits.push({ idx, k, px, py, x0: px - 10, x1, y0: py - 9, y1: py + 9 });
+    });
+  });
+
+  // Fiducials where they will be read: a ring and a cross, green once read on that board.
+  fidReadPlan().forEach(([k, m]) => {
+    const f = fiducials.marks[m]; if (!f) return;
+    const o = copyOffset(k), { px, py } = toPx(f.x + o.x, f.y + o.y);
+    ctx.strokeStyle = fidFor(k) ? '#3fb950' : '#d29922';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(px, py, 7, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(px - 11, py); ctx.lineTo(px + 11, py); ctx.moveTo(px, py - 11); ctx.lineTo(px, py + 11); ctx.stroke();
+    ctx.fillStyle = ctx.strokeStyle;
+    ctx.font = 'bold 10px monospace';
+    ctx.fillText(`M${m + 1}`, px + 9, py - 8);
   });
 }
 
@@ -3323,13 +3485,13 @@ function onCanvasClick(ev) {
   if (!pcbView) return;
   const r = ev.target.getBoundingClientRect();
   const mx = (ev.clientX - r.left) * (ev.target.width / r.width), my = (ev.clientY - r.top) * (ev.target.height / r.height);
-  let best = -1, bestD = Infinity;
+  let best = null, bestD = Infinity;
   (pcbView.hits || []).forEach(h => {
     const d = (h.px - mx) ** 2 + (h.py - my) ** 2;
     const onIt = mx >= h.x0 && mx <= h.x1 && my >= h.y0 && my <= h.y1;
-    if ((onIt || d < 20 * 20) && d < bestD) { bestD = d; best = h.idx; }
+    if ((onIt || d < 20 * 20) && d < bestD) { bestD = d; best = h; }
   });
-  if (best >= 0) selectComponent(best);
+  if (best) selectComponent(best.idx, best.k);
 }
 
 function renderPlacementTable() {
@@ -3441,7 +3603,7 @@ function addManualComponent(fromCamera) {
   let verified = false;
   if (fromCamera) {
     if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
-    const b = machineToBoard(machineState.x, machineState.y);
+    const b = machineToBoard(+machineState.x, +machineState.y, selectedCopy);
     x = Math.round(b.x * 100) / 100;
     y = Math.round(b.y * 100) / 100;
     verified = true;   // taken from where the operator is looking
@@ -3475,12 +3637,14 @@ function teachBoardOrigin() {
   boardOrigin = { x: +machineState.x, y: +machineState.y };
   // Every verified position was verified against the old origin.
   if (hadOrigin) components.forEach(c => c.verified = false);
+  clearFidResult('مبدأ برد عوض شد', true);
   logAction(`مبدأ برد ثبت شد: X=${boardOrigin.x} Y=${boardOrigin.y}` + (hadOrigin ? ' (تأییدهای قبلی پاک شد)' : ''));
   refreshPlacement();
 }
 
 function onFlipChange() {
   components.forEach(c => c.verified = false);
+  clearFidResult('جهت محورهای برد عوض شد', true);
   logAction('جهت محورهای برد تغییر کرد؛ همه‌ی تأییدهای موقعیت پاک شد.');
   refreshPlacement();
 }
@@ -3491,13 +3655,16 @@ async function gotoBoardOrigin() {
 }
 
 // Move the top camera over a component. Out-of-range targets are refused, never clamped.
-async function moveCameraToComponent(c) {
+async function moveCameraToComponent(c, k = 0) {
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return null; }
-  const m = boardToMachine(c);
+  return await moveCameraTo(boardToMachine(c, k), copyTag(k) + c.ref);
+}
+// The page's own soft-limit check, then the move, then the wait. Refused, never clamped.
+async function moveCameraTo(m, label) {
   const lim = machineState.limits || {};
   if (lim.x_min_safe_mm !== undefined &&
       (m.x < lim.x_min_safe_mm || m.x > lim.x_max_safe_mm || m.y < lim.y_min_safe_mm || m.y > lim.y_max_safe_mm)) {
-    logAction(`⚠️ ${c.ref}: موقعیت دستگاه X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)} خارج از محدوده‌ی ایمن است - حرکت انجام نشد.`);
+    logAction(`⚠️ ${label}: موقعیت دستگاه X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)} خارج از محدوده‌ی ایمن است - حرکت انجام نشد.`);
     return null;
   }
   const r = await api(`/api/moveto?x=${m.x.toFixed(3)}&y=${m.y.toFixed(3)}`);
@@ -3520,8 +3687,10 @@ async function waitUntilStopped(timeoutMs, everyMs = 150) {
 }
 
 // --- Selection & verification ---
-function selectComponent(idx) {
+function selectComponent(idx, k) {
   selectedIdx = idx;
+  if (k !== undefined) selectedCopy = k;
+  if (selectedCopy >= copyCount()) selectedCopy = 0;
   refreshPlacement();
   // Bring the row into view inside the table's own scroll box only: scrolling the page would
   // move the board view the operator just clicked out from under the mouse.
@@ -3553,7 +3722,7 @@ function renderJobSteps() {
   const steps = [
     [!!s.datum_set, 'گانتری Home شده باشد: بعد از هر روشن‌شدن یک بار «⟲ ریست» بالای صفحه.'],
     [components.length > 0, 'فایل Pick & Place (CSV) را بارگذاری کنید (یا قطعه‌ها را دستی اضافه کنید).'],
-    [!!boardOrigin, `مبدأ برد: دوربین بالا را با جوگ پنل «تأیید موقعیت» (قدم ۵ یا ۱۰ میلی‌متر برای راه دور) روی ${boardZeroHint()} ببرید تا خط‌های قرمز رویش باشند، بعد «📍 ثبت مبدأ برد». اگر بعد دوربین آینه‌ای رفت، تیک «X/Y برد برعکس» را عوض کنید.`],
+    [!!boardOrigin, `مبدأ برد${copyCount() > 1 ? ' ۱ (بردی که در نمای برد شماره‌ی ۱ دارد)' : ''}: دوربین بالا را با جوگ پنل «تأیید موقعیت» (قدم ۵ یا ۱۰ میلی‌متر برای راه دور) روی ${boardZeroHint()} ببرید تا خط‌های قرمز رویش باشند، بعد «📍 ثبت مبدأ برد». اگر بعد دوربین آینه‌ای رفت، تیک «X/Y برد برعکس» را عوض کنید.`],
     [!!c, 'یک قطعه انتخاب کنید: روی ردیفش در جدول یا روی خودش در نقشه کلیک کنید.'],
     [!!(c && c.verified), '«۱) بردن دوربین بالا روی قطعه». اگر وسط پد نبود با جوگ درستش کنید و «۲) موقعیت درست است». «قطعهٔ بعدی» می‌رود سراغ بعدی.'],
     [active.length > 0 && active.every(o => o.feeder && o.nozzle), 'برای هر قطعه‌ای که نصب می‌شود فیدر و نازل انتخاب کنید (هم‌مقدارها با هم عوض می‌شوند).'],
@@ -3579,11 +3748,11 @@ function updateVerifyPanel() {
   const badge = document.getElementById('verifyRef');
   const info = document.getElementById('verifyInfo');
   if (!c) { badge.textContent = 'هیچ قطعه‌ای انتخاب نشده'; info.textContent = 'یک قطعه را از جدول یا نقشه انتخاب کنید.'; return; }
-  badge.textContent = `${c.ref} ${c.verified ? '✅' : ''}`;
-  const m = boardOrigin ? boardToMachine(c) : null;
-  info.innerHTML = `<b>${esc(c.ref)}</b> — ${esc(c.val)} / ${esc(c.pkg)}<br>` +
+  badge.textContent = `${copyTag(selectedCopy)}${c.ref} ${c.verified ? '✅' : ''}`;
+  const m = boardOrigin ? boardToMachine(c, selectedCopy) : null;
+  info.innerHTML = `<b>${esc(c.ref)}</b> — ${esc(c.val)} / ${esc(c.pkg)}` + (copyCount() > 1 ? ` · روی برد ${faNum(selectedCopy + 1)} از ${faNum(copyCount())}` : '') + '<br>' +
     `برد: X=${c.x} Y=${c.y} · زاویه ${c.rot}°<br>` +
-    (m ? `دستگاه: X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)}<br>` : 'مبدأ برد ثبت نشده<br>') +
+    (m ? `دستگاه: X=${m.x.toFixed(2)} Y=${m.y.toFixed(2)}${fidFor(selectedCopy) ? ' (با اصلاح مارک)' : ''}<br>` : 'مبدأ برد ثبت نشده<br>') +
     `فیدر: ${c.feeder ? 'F' + c.feeder : '<span style="color:var(--bad)">انتخاب نشده</span>'} · ` +
     `نازل: ${c.nozzle ? 'N' + c.nozzle : '<span style="color:var(--bad)">انتخاب نشده</span>'}`;
 }
@@ -3591,16 +3760,16 @@ function updateVerifyPanel() {
 async function gotoSelected() {
   const c = components[selectedIdx];
   if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
-  logAction(`در حال بردن دوربین بالا روی ${c.ref}...`);
-  const s = await moveCameraToComponent(c);
-  if (s) logAction(`دوربین روی ${c.ref} است. اگه مرکز پد زیر خط قرمز نیست، با جوگ اصلاح کنید و «موقعیت درست است» را بزنید.`);
+  logAction(`در حال بردن دوربین بالا روی ${copyTag(selectedCopy)}${c.ref}...`);
+  const s = await moveCameraToComponent(c, selectedCopy);
+  if (s) logAction(`دوربین روی ${copyTag(selectedCopy)}${c.ref} است. اگه مرکز پد زیر خط قرمز نیست، با جوگ اصلاح کنید و «موقعیت درست است» را بزنید.`);
 }
 
 function confirmSelectedPosition() {
   const c = components[selectedIdx];
   if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return; }
-  const b = machineToBoard(+machineState.x, +machineState.y);
+  const b = machineToBoard(+machineState.x, +machineState.y, selectedCopy);
   const nx = Math.round(b.x * 100) / 100, ny = Math.round(b.y * 100) / 100;
   const dx = nx - c.x, dy = ny - c.y;
   if (Math.hypot(dx, dy) > 3 &&
@@ -3610,6 +3779,295 @@ function confirmSelectedPosition() {
   refreshPlacement();
 }
 
+// --- Panel ----------------------------------------------------------------------------------
+function clampInt(v, lo, hi) { v = parseInt(v, 10); return isFinite(v) ? Math.max(lo, Math.min(hi, v)) : lo; }
+
+function setPanel(cols, rows, px, py, how) {
+  const before = JSON.stringify(panel);
+  panel.cols = clampInt(cols, 1, 20); panel.rows = clampInt(rows, 1, 20);
+  panel.pitch_x = isFinite(+px) ? Math.round(+px * 1000) / 1000 : 0;
+  panel.pitch_y = isFinite(+py) ? Math.round(+py * 1000) / 1000 : 0;
+  panel.skip = panel.skip.filter(k => k < copyCount());
+  if (selectedCopy >= copyCount()) selectedCopy = 0;
+  if (JSON.stringify(panel) === before) { renderPanelCard(); return; }
+  // A correction read with the old layout put M2 on a board that may no longer be the last.
+  clearFidResult('پنل عوض شد', true);
+  logAction(`پنل: ${faNum(copyCount())} برد (${faNum(panel.cols)} ستون × ${faNum(panel.rows)} ردیف)، گام X ${panel.pitch_x} و گام Y ${panel.pitch_y} mm` + (how ? ` (${how})` : '') + '.');
+  refreshPlacement();
+}
+function setPanelPreset(cols, rows) { setPanel(cols, rows, panel.pitch_x, panel.pitch_y); }
+function onPanelInput() {
+  const v = id => document.getElementById(id).value;
+  setPanel(v('pnCols'), v('pnRows'), parseFloat(v('pnPx')), parseFloat(v('pnPy')));
+}
+function togglePanelCopy(k) {
+  panel.skip = copyPlaced(k) ? [...panel.skip, k] : panel.skip.filter(x => x !== k);
+  logAction(copyPlaced(k) ? `برد ${faNum(k + 1)} دوباره نصب می‌شود.` : `برد ${faNum(k + 1)} کنار گذاشته شد و نصب نمی‌شود.`);
+  refreshPlacement();
+}
+// The pitch is where the camera stands, in board-1 axes, after it was put on the zero of the
+// next board along that axis.
+function teachPitch(axis) {
+  if (!boardOrigin) { alert('اول مبدأ برد ۱ را ثبت کنید؛ گام، فاصله‌ی دوربین تا همین مبدأ است.'); return; }
+  const b = machineToBoard(+machineState.x, +machineState.y, 0);
+  const along = axis === 'x' ? b.x : b.y, across = axis === 'x' ? b.y : b.x, A = axis.toUpperCase();
+  if (Math.abs(along) < 2) { alert(`دوربین تقریباً روی مبدأ برد ۱ است (${along.toFixed(2)} mm). اول آن را روی نقطه‌ی صفر بردی که در جهت ${A} کنار برد ۱ است ببرید.`); return; }
+  if (Math.abs(across) > 1 && !confirm(`دوربین در جهت دیگر هم ${across.toFixed(2)} mm از مبدأ برد ۱ فاصله دارد؛ بردهای یک پنل صاف کنار هم هستند، پس یا دوربین روی نقطه‌ی درست نیست یا مبدأ برد ۱ جابه‌جاست.\nگام ${A} = ${along.toFixed(2)} mm ثبت شود؟`)) return;
+  const r = Math.round(along * 100) / 100;
+  setPanel(axis === 'x' ? Math.max(2, panel.cols) : panel.cols, axis === 'y' ? Math.max(2, panel.rows) : panel.rows,
+    axis === 'x' ? r : panel.pitch_x, axis === 'y' ? r : panel.pitch_y, `گام ${A} از دوربین`);
+}
+function renderPanelCard() {
+  const badge = document.getElementById('panelBadge');
+  if (!badge) return;
+  const n = copyCount(), off = n - placedCopies().length;
+  badge.textContent = n === 1 ? '۱ برد' : `${faNum(n)} برد (${faNum(panel.cols)}×${faNum(panel.rows)})` + (off ? ` · ${faNum(off)} کنار گذاشته` : '');
+  const ae = document.activeElement && document.activeElement.id;
+  const put = (id, v) => { if (ae !== id) document.getElementById(id).value = v; };
+  put('pnCols', panel.cols); put('pnRows', panel.rows); put('pnPx', panel.pitch_x); put('pnPy', panel.pitch_y);
+  document.querySelectorAll('#panelPresets [data-cr]').forEach(e => e.setAttribute('aria-pressed', String(e.dataset.cr === `${panel.cols}x${panel.rows}`)));
+  // Laid out like the board view: CAD X to the right, CAD Y up, each in the pitch's direction.
+  const g = document.getElementById('panelGrid');
+  const cs = [...Array(panel.cols).keys()], rs = [...Array(panel.rows).keys()];
+  if (panel.pitch_x < 0) cs.reverse();
+  if (!(panel.pitch_y < 0)) rs.reverse();
+  g.style.gridTemplateColumns = `repeat(${panel.cols}, auto)`;
+  g.innerHTML = rs.map(r => cs.map(c => {
+    const k = r * panel.cols + c, on = copyPlaced(k);
+    return `<button class="btn" aria-pressed="${on}" onclick="togglePanelCopy(${k})" title="${on ? 'نصب می‌شود؛ کلیک = کنار گذاشتن (برد خراب)' : 'کنار گذاشته شده؛ کلیک = برگرداندن'}">${k + 1}</button>`;
+  }).join('')).join('');
+}
+
+// --- Board fiducials -------------------------------------------------------------------------
+// A wrong circle (a hole, a round pad) found instead of the mark would move the whole board, so
+// a mark further than this from where it should be is refused rather than believed.
+const FID_MAX_SHIFT_MM = 3;
+// Below this the two marks cannot fix a rotation: 10 µm of reading noise over 5 mm is 0.1°.
+const FID_MIN_BASELINE_MM = 5;
+let fidReading = false;
+
+function isFiducialLike(c) { return /^(fid|fiducial|mark)/i.test(c.ref || '') || /fiducial|^fid/i.test(c.pkg || ''); }
+function fidDefined() { return fiducials.marks.some(Boolean); }
+function fidInfo(t) { const e = document.getElementById('fidInfo'); if (e) e.textContent = t; logAction(t); }
+// [copy, mark] in the order they are read.
+function fidReadPlan() {
+  const ms = [0, 1].filter(m => fiducials.marks[m]);
+  if (!ms.length) return [];
+  if (fiducials.mode === 'each' && copyCount() > 1) return placedCopies().flatMap(k => ms.map(m => [k, m]));
+  // One pair for the whole panel: M1 on the first board, M2 on the last, the longest baseline.
+  return ms.length === 2 ? [[0, 0], [copyCount() - 1, 1]] : [[0, ms[0]]];
+}
+function fidBaseline() {
+  const [a, b] = fiducials.marks;
+  if (!a || !b) return null;
+  const o = (fiducials.mode === 'each' || copyCount() === 1) ? { x: 0, y: 0 } : copyOffset(copyCount() - 1);
+  return Math.hypot(b.x + o.x - a.x, b.y + o.y - a.y);
+}
+function fidProblems() {
+  const L = fidBaseline();
+  return (L !== null && L < FID_MIN_BASELINE_MM)
+    ? [`دو مارک برد فقط ${L.toFixed(2)} mm از هم فاصله دارند؛ با این فاصله چرخش برد درست اندازه‌گیری نمی‌شود. مارک‌هایی دورتر از هم (دو گوشه‌ی مخالف) انتخاب کنید، یا یکی را پاک کنید تا فقط جابه‌جایی اصلاح شود.`]
+    : [];
+}
+function fidReadBlocker() {
+  if (!machineState.datum_set) return 'اول «⟲ ریست» را بزنید تا گانتری Home شود.';
+  if (!boardOrigin) return 'اول مبدأ برد ۱ را ثبت کنید.';
+  if ((machineState.gantry_cfg || {}).cam_xx == null) return 'مقیاس دوربین بالا هنوز اندازه‌گیری نشده: یک بار در زبانه‌ی «حرکت و سرعت» دکمه‌ی «🎯 رفتن دقیق روی نشانگر» را بزنید.';
+  return '';
+}
+
+function setFidMark(m, f, how) {
+  fiducials.marks[m] = f;
+  clearFidResult(`مارک M${m + 1} عوض شد`, true);
+  logAction(f ? `مارک M${m + 1}: X=${f.x} Y=${f.y} (${how}).` : `مارک M${m + 1} پاک شد.`);
+  refreshPlacement();
+}
+function pickFidComponent(m, v) {
+  if (v === '') return;   // "by number": the operator types over the fields
+  if (v === 'clear') { setFidMark(m, null); return; }
+  const c = components[+v];
+  if (c) setFidMark(m, { x: c.x, y: c.y, ref: c.ref }, `از ${c.ref} در فایل`);
+}
+function editFid(m) {
+  const xs = document.getElementById('fidX' + m).value.trim(), ys = document.getElementById('fidY' + m).value.trim();
+  if (xs === '' && ys === '') { if (fiducials.marks[m]) setFidMark(m, null); return; }
+  const x = parseFloat(xs), y = parseFloat(ys);
+  if (!isFinite(x) || !isFinite(y)) return;   // the other number is still to come
+  setFidMark(m, { x: Math.round(x * 1000) / 1000, y: Math.round(y * 1000) / 1000, ref: '' }, 'عدد دستی');
+}
+// The mark's board-1 coordinates from where the top camera is: the centre of the circle it
+// sees when it sees one, else the image centre (the red cross).
+async function teachFidHere(m) {
+  if (!boardOrigin) { alert('اول مبدأ برد ۱ را ثبت کنید؛ مارک نسبت به آن ثبت می‌شود.'); return; }
+  let how = 'مرکز تصویر دوربین (دایره‌ای دیده نشد)';
+  let off = { x: 0, y: 0 };
+  if ((machineState.gantry_cfg || {}).cam_xx != null) {
+    const d = await settleMark();
+    if (d) { off = markMm(d); how = `مرکز دایره‌ای که دوربین دید، ${Math.hypot(off.x, off.y).toFixed(2)} mm از مرکز تصویر`; }
+  }
+  const b = machineToBoard(+machineState.x - off.x, +machineState.y - off.y, 0);
+  setFidMark(m, { x: Math.round(b.x * 1000) / 1000, y: Math.round(b.y * 1000) / 1000, ref: '' }, how);
+}
+
+// Take the camera to where a mark should be and find it. The mark's machine position is where
+// the gantry stands minus the mark's offset in the image, through the camera's own calibration;
+// up to two corrective moves bring it under the centre, where that calibration matters least.
+async function locateMark(target, label) {
+  const lost = `${label} در تصویر دوربین بالا دیده نشد (جای انتظار X ${target.x.toFixed(2)}، Y ${target.y.toFixed(2)}). نور بالا روشن است؟ اگر مارک نزدیک است، با جوگ رویش بروید و «📍 از دوربین» را بزنید تا جایش درست ثبت شود.`;
+  const moved = `${label}: حرکت انجام نشد (خارج از محدوده‌ی ایمن، Disarm، یا علت در پیغام قرمز).`;
+  if (!await moveCameraTo(target, label)) return { error: moved };
+  for (let pass = 0; ; pass++) {
+    const d = await settleMark();
+    if (!d) return { error: lost };
+    const g = machineState.gantry_cfg, o = markMm(d);
+    const p = { x: +machineState.x - o.x, y: +machineState.y - o.y };
+    if (Math.hypot(o.x, o.y) < 0.05 || pass >= 2) return { ...p, d_mm: 2 * d.r_px / Math.hypot(g.cam_xx, g.cam_xy) };
+    if (!await moveCameraTo(p, label)) return { error: moved };
+  }
+}
+async function findFid(m) {
+  const f = fiducials.marks[m];
+  if (!f) { fidInfo(`مارک M${m + 1} تعریف نشده.`); return; }
+  const why = fidReadBlocker();
+  if (why) { fidInfo(why); return; }
+  if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+  const want = boardToMachine(f, 0);
+  const r = await locateMark(want, `M${m + 1}`);
+  if (r.error) { fidInfo(r.error); return; }
+  const ex = r.x - want.x, ey = r.y - want.y;
+  fidInfo(`M${m + 1} پیدا شد، ${Math.hypot(ex, ey).toFixed(3)} mm از جای انتظار (X ${ex.toFixed(3)}، Y ${ey.toFixed(3)})؛ قطر دایره ${r.d_mm.toFixed(2)} mm. دوربین الان رویش است؛ «📍 از دوربین» جایش را دقیق ثبت می‌کند.`);
+}
+
+// Rotation and shift that carry the nominal pair onto the measured pair, about their midpoint,
+// so a disagreement in their distance is split between the two. Scale is not applied: it is
+// reported, because a board does not shrink by a measurable amount and a wrong pulses/mm does.
+// theta_deg is in machine axes; a real placement must add it to each part's nozzle angle.
+function rigidFrom(N1, N2, P1, P2) {
+  const vn = { x: N2.x - N1.x, y: N2.y - N1.y }, vp = { x: P2.x - P1.x, y: P2.y - P1.y };
+  let th = Math.atan2(vp.y, vp.x) - Math.atan2(vn.y, vn.x);
+  th = Math.atan2(Math.sin(th), Math.cos(th));
+  const ln = Math.hypot(vn.x, vn.y), lp = Math.hypot(vp.x, vp.y);
+  return { nx: (N1.x + N2.x) / 2, ny: (N1.y + N2.y) / 2, px: (P1.x + P2.x) / 2, py: (P1.y + P2.y) / 2,
+    cos: Math.cos(th), sin: Math.sin(th), theta_deg: th * 180 / Math.PI, ln, lp, dist_err: lp - ln };
+}
+
+async function readFiducials(opts = {}) {
+  const fromRunner = !!opts.fromRunner;
+  const plan = fidReadPlan();
+  if (!plan.length) { fidInfo('هیچ مارکی تعریف نشده.'); return false; }
+  const why = fidReadBlocker() || fidProblems()[0];
+  if (why) { fidInfo(why); return false; }
+  if (fidReading) return false;
+  if (!fromRunner && !confirm(`دوربین بالا ${faNum(plan.length)} مارک را می‌خواند (${faNum(plan.length)} حرکت گانتری).\nهمه‌ی نازل‌ها بالا باشند و دست روی E-Stop. ادامه؟`)) return false;
+  fidReading = true;
+  try {
+    fidResult = null;   // read against the positions as taught
+    drawPCB();
+    if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    const got = {};
+    for (const [k, m] of plan) {
+      if (fromRunner && runAbort) { fidInfo('خواندن مارک‌ها با مکث یا لغو متوقف شد.'); return false; }
+      const f = fiducials.marks[m], N = nominalMachine(f.x, f.y, k), label = `${copyTag(k)}M${m + 1}`;
+      fidInfo(`خواندن ${label}...`);
+      const r = await locateMark(N, label);
+      if (r.error) { fidInfo(r.error); return false; }
+      const sh = Math.hypot(r.x - N.x, r.y - N.y);
+      if (sh > FID_MAX_SHIFT_MM) {
+        fidInfo(`${label} ${sh.toFixed(2)} mm دورتر از جایی که باید باشد پیدا شد (بیشتر از ${FID_MAX_SHIFT_MM} mm)، پس اصلاحی اعمال نشد: احتمالاً دایره‌ی دیگری (سوراخ یا پد گرد) دیده شده، یا برد جای همیشگی‌اش روی ریل نایستاده. با «برو و پیدا کن» ببینید چه پیدا می‌شود؛ اگر برد واقعاً آنجاست، مبدأ برد ۱ را دوباره ثبت کنید.`);
+        return false;
+      }
+      got[`${k}:${m}`] = { N, P: { x: r.x, y: r.y }, d_mm: r.d_mm };
+    }
+    const groups = (fiducials.mode === 'each' && copyCount() > 1)
+      ? placedCopies().map(k => ({ key: k, pts: plan.filter(([kk]) => kk === k) }))
+      : [{ key: '*', pts: plan }];
+    const per = {};
+    for (const { key, pts } of groups) {
+      const a = got[pts[0].join(':')], b = pts[1] ? got[pts[1].join(':')] : null;
+      const t = b ? rigidFrom(a.N, b.N, a.P, b.P)
+        : { nx: a.N.x, ny: a.N.y, px: a.P.x, py: a.P.y, cos: 1, sin: 0, theta_deg: 0, ln: null, lp: null, dist_err: null };
+      t.shift = Math.hypot(t.px - t.nx, t.py - t.ny);
+      if (b && Math.abs(t.dist_err) > fiducials.tol_mm) {
+        const where = key === '*' ? '' : `برد ${faNum(key + 1)}: `;
+        fidInfo(`${where}فاصله‌ی دو مارک روی دستگاه ${t.lp.toFixed(3)} mm است و طبق تعریف ${t.ln.toFixed(3)} mm؛ اختلاف ${(t.dist_err * 1000).toFixed(0)} µm بیشتر از حد ${fiducials.tol_mm} mm است، پس اصلاحی اعمال نشد. یعنی یکی از دو دایره‌ی پیدا شده مارک نیست، یا جای مارک${copyCount() > 1 ? ' یا گام پنل' : ''} در تعریف اشتباه است، یا پالس بر میلی‌متر دستگاه درست نیست. هر مارک را با «برو و پیدا کن» جدا ببینید.`);
+        return false;
+      }
+      per[key] = t;
+    }
+    fidResult = { mode: groups[0].key === '*' ? 'panel' : 'each', at: new Date().toISOString(), per };
+    const ts = Object.values(per);
+    const maxShift = Math.max(...ts.map(t => t.shift)), maxTh = Math.max(...ts.map(t => Math.abs(t.theta_deg)));
+    const errs = ts.filter(t => t.dist_err !== null).map(t => Math.abs(t.dist_err) * 1000);
+    const two = errs.length > 0;
+    fidInfo(groups[0].key === '*'
+      ? `✅ مارک‌ها خوانده شد: برد ${maxShift.toFixed(3)} mm جابه‌جا` + (two ? ` و ${ts[0].theta_deg.toFixed(3)}° چرخیده است؛ اختلاف فاصله‌ی دو مارک ${errs[0].toFixed(0)} µm` : ' است (یک مارک: چرخش اصلاح نمی‌شود)') + '. همه‌ی موقعیت‌ها از این به بعد با این اصلاح حساب می‌شوند.'
+      : `✅ مارک‌های ${faNum(ts.length)} برد خوانده شد: بیشترین جابه‌جایی ${maxShift.toFixed(3)} mm` + (two ? `، بیشترین چرخش ${maxTh.toFixed(3)}°، بیشترین اختلاف فاصله ${Math.max(...errs).toFixed(0)} µm` : '') + '.');
+    return true;
+  } finally {
+    fidReading = false;
+    refreshPlacement();
+  }
+}
+function clearFidResult(why, quiet) {
+  if (!fidResult) { if (!quiet) fidInfo('اصلاحی برای پاک کردن نیست.'); return; }
+  fidResult = null;
+  fidInfo(`اصلاح مارک برد پاک شد (${why}). اجرای بعدی دوباره مارک‌ها را می‌خواند.`);
+  if (!quiet) refreshPlacement();
+}
+function setFidMode(mode) {
+  if (fiducials.mode === mode) return;
+  fiducials.mode = mode;
+  clearFidResult('نحوه‌ی خواندن عوض شد', true);
+  refreshPlacement();
+}
+function onFidTolInput() {
+  const v = parseFloat(document.getElementById('fidTol').value);
+  if (v >= 0.05 && v <= 2) fiducials.tol_mm = v;
+  renderFidCard();
+}
+function renderFidCard() {
+  const badge = document.getElementById('fidBadge');
+  if (!badge) return;
+  const ae = document.activeElement;
+  const cands = components.map((c, i) => [c, i]).filter(([c]) => isFiducialLike(c));
+  [0, 1].forEach(m => {
+    const f = fiducials.marks[m];
+    const sel = document.getElementById('fidSel' + m);
+    const hit = f && f.ref ? cands.find(([c]) => c.ref === f.ref && c.x === f.x && c.y === f.y) : null;
+    const key = JSON.stringify([cands.map(([c, i]) => c.ref + i), hit ? hit[1] : -1, !!f]);
+    if (sel !== ae && sel.dataset.k !== key) {
+      sel.innerHTML = `<option value="">${f ? 'عدد دستی یا از دوربین' : (cands.length ? 'از فایل انتخاب کنید…' : 'در فایل مارکی (FID/MARK) نیست')}</option>` +
+        cands.map(([c, i]) => `<option value="${i}">${esc(c.ref)} (${c.x}, ${c.y})</option>`).join('') +
+        (f ? '<option value="clear">✕ پاک کردن این مارک</option>' : '');
+      sel.value = hit ? String(hit[1]) : '';
+      sel.dataset.k = key;
+    }
+    ['X', 'Y'].forEach(a => { const e = document.getElementById(`fid${a}${m}`); if (e !== ae) e.value = f ? f[a.toLowerCase()] : ''; });
+  });
+  const n = copyCount();
+  const field = document.getElementById('fidModeSeg').closest('.field');
+  field.style.display = n > 1 ? '' : 'none';
+  document.querySelectorAll('#fidModeSeg [data-mode]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.mode === fiducials.mode)));
+  const marks = fiducials.marks.filter(Boolean).length;
+  document.getElementById('fidEachCount').textContent = `${faNum(marks * placedCopies().length)} خواندن`;
+  if (document.getElementById('fidTol') !== ae) document.getElementById('fidTol').value = fiducials.tol_mm;
+  const ok = !!fidResult;
+  badge.textContent = !marks ? 'تعریف نشده' : (ok ? `خوانده شد ✓` : `${faNum(marks)} مارک · خوانده نشده`);
+  badge.style.color = ok ? 'var(--ok)' : (marks ? 'var(--warn)' : '');
+  badge.style.borderColor = ok ? 'var(--ok)' : (marks ? 'var(--warn)' : '');
+  const st = document.getElementById('fidStats');
+  if (!ok) { st.style.display = 'none'; return; }
+  const ts = Object.values(fidResult.per);
+  const errs = ts.filter(t => t.dist_err !== null).map(t => Math.abs(t.dist_err) * 1000);
+  st.style.display = '';
+  st.innerHTML = [
+    ['جابه‌جایی برد', Math.max(...ts.map(t => t.shift)).toFixed(3), 'mm'],
+    ['چرخش برد', errs.length ? Math.max(...ts.map(t => Math.abs(t.theta_deg))).toFixed(3) : '—', '°'],
+    ['اختلاف فاصله', errs.length ? Math.max(...errs).toFixed(0) : '—', 'µm'],
+    ['خوانده شده', fidResult.mode === 'each' ? `${faNum(ts.length)} برد` : 'کل پنل', '', 'fa'],
+  ].map(([l, v, u, cls]) => `<div class="stat"><span class="fl">${l}</span><b class="${cls || ''}">${v} <small>${u}</small></b></div>`).join('');
+}
+
 // --- Save / load the job on the server (job.json next to webui-server.ps1) ---
 async function saveJob() {
   const job = {
@@ -3617,6 +4075,8 @@ async function saveJob() {
     board_origin: boardOrigin,
     flip_x: document.getElementById('flipX').checked,
     flip_y: document.getElementById('flipY').checked,
+    panel,
+    fiducials,
     components
   };
   try {
@@ -3636,7 +4096,14 @@ async function loadJob() {
     boardOrigin = d.board_origin || null;
     document.getElementById('flipX').checked = !!d.flip_x;
     document.getElementById('flipY').checked = d.flip_y !== false;
-    selectedIdx = -1;
+    // Jobs saved before panels and fiducials existed are one board with no marks.
+    const p = d.panel || {};
+    panel = { cols: clampInt(p.cols, 1, 20), rows: clampInt(p.rows, 1, 20), pitch_x: +p.pitch_x || 0, pitch_y: +p.pitch_y || 0, skip: Array.isArray(p.skip) ? p.skip.map(Number) : [] };
+    const f = d.fiducials || {};
+    const mk = m => (m && isFinite(+m.x) && isFinite(+m.y)) ? { x: +m.x, y: +m.y, ref: m.ref || '' } : null;
+    fiducials = { mode: f.mode === 'each' ? 'each' : 'panel', tol_mm: +f.tol_mm > 0 ? +f.tol_mm : 0.3, marks: [mk((f.marks || [])[0]), mk((f.marks || [])[1])] };
+    fidResult = null;
+    selectedIdx = -1; selectedCopy = 0;
     refreshPlacement();
     logAction(`کار ذخیره‌شده (${d.saved_at || ''}) با ${components.length} قطعه بارگذاری شد.`);
   } catch (e) { alert('بارگذاری نشد: ' + e.message); }
@@ -3716,9 +4183,24 @@ function parseCSV(text) {
 
   if (parsed.length > 0) {
     components = parsed;
-    selectedIdx = -1;
+    selectedIdx = -1; selectedCopy = 0;
+    // Fiducials are copper, not parts: they are taken off the placement list, and the two
+    // furthest apart become M1 and M2, replacing marks that belonged to the previous file.
+    const fids = components.filter(isFiducialLike);
+    fids.forEach(c => { c.skip = true; });
+    let note = fidDefined() && !fids.length ? ' مارک‌های قبلی برد نگه داشته شد؛ اگر برد عوض شده، دوباره تعریفشان کنید.' : '';
+    if (fids.length) {
+      let pair = [fids[0], null], best = -1;
+      for (let i = 0; i < fids.length; i++) for (let j = i + 1; j < fids.length; j++) {
+        const d = Math.hypot(fids[i].x - fids[j].x, fids[i].y - fids[j].y);
+        if (d > best) { best = d; pair = [fids[i], fids[j]]; }
+      }
+      fiducials.marks = pair.map(c => c ? { x: c.x, y: c.y, ref: c.ref } : null);
+      note = ` مارک برد: ${pair.filter(Boolean).map(c => c.ref).join(' و ')}.`;
+    }
+    fidResult = null;
     refreshPlacement();
-    logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.`);
+    logAction(`تعداد ${components.length} قطعه با موفقیت از فایل بارگذاری شد.` + (fids.length ? ` ${fids.length} مارک (${fids.map(c => c.ref).join(', ')}) از لیست نصب کنار گذاشته شد.` + note : ''));
   }
 }
 
@@ -3743,13 +4225,16 @@ function logAction(msg) {
 
 // --- Automated Job Runner ---
 let autoRunning = false;
-let autoIndex = 0;
+let autoIndex = 0;      // index into runList
+let runList = [];       // [{ k, i }]: board k of the panel, component i, in the order visited
+let runKey = '';        // the panel and placement list runList was built from
+let runAbort = false;   // set by pause and stop, so a fiducial read in progress gives up
 
 // The pick from a feeder is NOT implemented: no feeder pick coordinates, pick height or
 // vacuum check exist in this UI. The previous runner lowered the nozzle over the board and
 // opened vacuum there, which places nothing. Until a real pick-place cycle exists, the runner
-// is a route test: it takes the top camera to every component so the operator can watch the
-// positions, and it refuses to start on an incomplete job.
+// is a route test: it takes the top camera to every component on every board of the panel so
+// the operator can watch the positions, and it refuses to start on an incomplete job.
 function jobProblems() {
   const p = [];
   if (!boardOrigin) p.push('مبدأ برد ثبت نشده است.');
@@ -3761,57 +4246,101 @@ function jobProblems() {
   active.forEach(c => { dup[c.ref] = (dup[c.ref] || 0) + 1; });
   const dups = Object.keys(dup).filter(k => dup[k] > 1);
   if (dups.length) p.push(`نام تکراری: ${dups.join(', ')}`);
-  return p;
+  // Copies on top of each other would place every part twice in one spot.
+  if (panel.cols > 1 && !panel.pitch_x) p.push('پنل چند ستون دارد ولی گام X صفر است، پس همه‌ی بردها روی هم می‌افتند. گام X را بدهید یا با دوربین ثبت کنید.');
+  if (panel.rows > 1 && !panel.pitch_y) p.push('پنل چند ردیف دارد ولی گام Y صفر است، پس همه‌ی بردها روی هم می‌افتند. گام Y را بدهید یا با دوربین ثبت کنید.');
+  if (!placedCopies().length) p.push('همه‌ی بردهای پنل کنار گذاشته شده‌اند.');
+  return p.concat(fidProblems());
 }
 
-function startAutoJob() {
-  if (components.length === 0) {
-    alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید.");
-    return;
-  }
+function setRunnerBadge(text, color) {
+  const b = document.getElementById('runnerStateBadge');
+  b.textContent = text; b.style.color = color;
+}
+function runStructureKey() { return JSON.stringify([panel, components.map(c => c.ref + (c.skip ? '-' : '+'))]); }
+// Board by board, so the camera finishes one board before it moves to the next.
+function buildRunList() {
+  const list = [];
+  placedCopies().forEach(k => components.forEach((c, i) => { if (!c.skip) list.push({ k, i }); }));
+  return list;
+}
+// A paused run resumes where it stopped. Anything else - a first run, a finished one, or one
+// whose panel or list changed - starts at the first placement, and reads the board marks first
+// when any are defined: the board on the rails now is the one whose position counts.
+async function prepareRun() {
   const probs = jobProblems();
   if (probs.length) {
     alert('اجرا شروع نشد:\n\n' + probs.join('\n'));
     logAction('⚠️ اجرا شروع نشد: ' + probs.join(' | '));
+    return false;
+  }
+  const key = runStructureKey();
+  if (key === runKey && autoIndex > 0 && autoIndex < runList.length) return true;
+  const unverified = components.filter(c => !c.skip && !c.verified).length;
+  if (unverified && !confirm(`${unverified} قطعه موقعیت تأییدشده ندارد. تست مسیر برای دیدن همین‌ها مفید است. ادامه؟`)) return false;
+  runList = buildRunList(); runKey = key; autoIndex = 0;
+  updateProgress();
+  if (fidDefined()) {
+    setRunnerBadge('خواندن مارک‌های برد...', 'var(--accent)');
+    if (!await readFiducials({ fromRunner: true })) {
+      if (!runAbort) logAction('اجرا بدون خواندن مارک‌ها شروع نمی‌شود؛ علتش در خط بالاست. برای اجرای بدون اصلاح، مارک‌ها را در کارت «مارک‌های برد» پاک کنید.');
+      return false;
+    }
+  } else {
+    logAction('مارک برد تعریف نشده: موقعیت‌ها فقط از مبدأ برد حساب می‌شوند و چرخش یا جابه‌جایی برد روی ریل اصلاح نمی‌شود.');
+  }
+  return true;
+}
+
+async function startAutoJob() {
+  if (components.length === 0) {
+    alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید.");
     return;
   }
-  const unverified = components.filter(c => !c.skip && !c.verified).length;
-  if (unverified && !confirm(`${unverified} قطعه موقعیت تأییدشده ندارد. تست مسیر برای دیدن همین‌ها مفید است. ادامه؟`)) return;
+  if (autoRunning) return;
+  runAbort = false;
   autoRunning = true;
-  document.getElementById('runnerStateBadge').textContent = 'تست مسیر در حال اجرا...';
-  document.getElementById('runnerStateBadge').style.color = 'var(--ok)';
-  logAction("تست مسیر آغاز شد: دوربین بالا به ترتیب روی هر قطعه می‌رود.");
+  setRunnerBadge('آماده‌سازی...', 'var(--accent)');
+  const ok = await prepareRun();
+  if (runAbort) return;   // paused or stopped meanwhile: that button has already said so
+  if (!ok) { autoRunning = false; setRunnerBadge('شروع نشد', 'var(--bad)'); return; }
+  setRunnerBadge('تست مسیر در حال اجرا...', 'var(--ok)');
+  logAction(`تست مسیر: دوربین بالا به ترتیب روی ${faNum(runList.length - autoIndex)} جای قطعه می‌رود` + (copyCount() > 1 ? ` (${faNum(placedCopies().length)} برد).` : '.'));
   runNextStep();
 }
 
 function pauseAutoJob() {
+  runAbort = true;
   autoRunning = false;
-  document.getElementById('runnerStateBadge').textContent = 'مکث شده';
-  document.getElementById('runnerStateBadge').style.color = 'var(--warn)';
+  setRunnerBadge('مکث شده', 'var(--warn)');
   logAction("عملیات به حالت مکث رفت.");
 }
 
 function stopAutoJob() {
+  runAbort = true;
   autoRunning = false;
   autoIndex = 0;
-  document.getElementById('runnerStateBadge').textContent = 'متوقف شد';
-  document.getElementById('runnerStateBadge').style.color = 'var(--bad)';
-  document.getElementById('progressBarFill').style.width = '0%';
-  document.getElementById('progressText').textContent = `0 / ${components.length} قطعه`;
+  runList = [];
+  setRunnerBadge('متوقف شد', 'var(--bad)');
+  updateProgress();
   logAction("عملیات لغو گردید.");
 }
 
 async function stepAutoJob() {
-  if (jobProblems().length) { startAutoJob(); return; }
+  if (autoRunning) return;   // a running job moves on by itself
+  if (components.length === 0) { alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید."); return; }
+  runAbort = false;
+  if (!await prepareRun()) return;
   await executePlacementStep();
+  if (autoIndex >= runList.length) { logAction('✅ آخرین جای قطعه بازدید شد.'); autoIndex = 0; }
 }
 
 async function runNextStep() {
   if (!autoRunning) return;
-  if (autoIndex >= components.length) {
+  if (autoIndex >= runList.length) {
     logAction("✅ تست مسیر تمام شد.");
     autoRunning = false;
-    document.getElementById('runnerStateBadge').textContent = 'تمام شد';
+    setRunnerBadge('تمام شد', 'var(--ok)');
     autoIndex = 0;
     return;
   }
@@ -3826,19 +4355,19 @@ async function runNextStep() {
 }
 
 async function executePlacementStep() {
-  const c = components[autoIndex];
-  if (!c) return false;
-
-  if (c.skip) {
-    logAction(`قطعه ${c.ref} با پرچم عدم نصب نادیده گرفته شد.`);
+  const st = runList[autoIndex];
+  if (!st) return false;
+  const c = components[st.i];
+  if (!c || c.skip || !copyPlaced(st.k)) {
+    if (c) logAction(`${copyTag(st.k)}${c.ref} نصب نمی‌شود و رد شد.`);
     autoIndex++;
     updateProgress();
     return true;
   }
 
-  selectComponent(autoIndex);
-  logAction(`دوربین بالا → ${c.ref} (${c.val}) · فیدر F${c.feeder} · نازل N${c.nozzle}`);
-  const s = await moveCameraToComponent(c);
+  selectComponent(st.i, st.k);
+  logAction(`دوربین بالا → ${copyTag(st.k)}${c.ref} (${c.val}) · فیدر F${c.feeder} · نازل N${c.nozzle}`);
+  const s = await moveCameraToComponent(c, st.k);
   if (!s) return false;
 
   autoIndex++;
@@ -3847,9 +4376,11 @@ async function executePlacementStep() {
 }
 
 function updateProgress() {
-  const pct = Math.round((autoIndex / components.length) * 100);
+  const total = runList.length || buildRunList().length;
+  const pct = total ? Math.round((autoIndex / total) * 100) : 0;
   document.getElementById('progressBarFill').style.width = `${pct}%`;
-  document.getElementById('progressText').textContent = `${autoIndex} / ${components.length} قطعه بازدید شد (${pct}%)`;
+  document.getElementById('progressText').textContent = `${autoIndex} / ${total} جای قطعه بازدید شد (${pct}%)` +
+    (copyCount() > 1 ? ` · ${faNum(placedCopies().length)} برد` : '');
 }
 
 // --- Boot ---
@@ -3857,6 +4388,8 @@ async function boot() {
   initFeeders();
   drawPCB();
   renderPlacementTable();
+  renderPanelCard();
+  renderFidCard();
   drawRadar();
   drawProtractor();
 

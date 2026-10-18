@@ -1516,7 +1516,7 @@ function renderPowerOnBar(st) {
     bar.classList.remove('ready');
     title.textContent = '⏻ دستگاه مکان گانتری را نمی‌داند';
     why.textContent = avail
-      ? 'ARM و یک‌بار ریست: نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
+      ? 'یک‌بار «⟲ ریست» (اگر ARM نباشد خودش ARM می‌کند): نازل‌ها بالا، X و Y سریع تا سنسورهای عقب-راست، آهسته از روی سنسور، بعد جلو تا نقطهٔ توقف. ⚠ این یک حرکت است و هیچ حد سخت‌افزاری جلودارش نیست — دست روی دکمهٔ قطع اضطراری.'
       : 'ریست هنوز قفل است: یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد).';
     btn.disabled = !avail;
     return;
@@ -1548,7 +1548,11 @@ function renderPowerOnBar(st) {
   btn.disabled = !avail;
 }
 
+// One button (owner, 2026-10-18): when the gantry is not live, Reset arms it first, so this
+// is the one place that asks - the same question the ARM button asks.
 async function pressReset() {
+  if ((!machineState.armed || !machineState.gantry_enabled)
+      && !confirm("ریست: درایوهای X و Y روشن می‌شوند، نازل‌ها بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
   if (r) logAction(r.last || 'ریست انجام شد.');
 }
@@ -1736,23 +1740,27 @@ const REFUSAL_FA = [
   // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
   // translateRefusal, so this line says what to DO and never restates them - a hard-coded
   // blocker here goes stale the moment the machine changes.
+  [/follows a redefinition/, 'ریست قفل است: موقع ARM اندازه‌گیری شد که در این کنترلر Y2 با تعریف دوبارهٔ مکان Y1 جابه‌جا می‌شود، و این قفل ایمنی تا تصمیم شما باقی است.'],
+  [/Y link check did not run/, 'بررسی اتصال Y2 به Y1 موقع ARM نتیجه نداد، پس Home رد شد. Disarm کنید و دوباره «⟲ ریست» را بزنید.'],
   [/Homing is not available|Reset cannot home/, 'ریست هنوز قفل است. یک بار «🔌 بررسی سنسورها» را در زبانهٔ کنترل حرکتی بزنید (هیچ حرکتی نمی‌فرستد) و وقتی گفت، انگشت را داخل شکاف هر سنسور نگه دارید. بعد از آن، بعد از هر روشن‌شدن فقط یک بار ریست.'],
   [/Reference mark not taught/, 'علامت مرجع هنوز ثبت نشده: یک بار مرجع گوشه را بگیرید، دوربین را روی علامت ببرید و «ثبت علامت مرجع» را بزنید.'],
   [/Top camera not calibrated/, 'دوربین بالا کالیبره نشده: یک بار «کالیبره‌ی دوربین» را اجرا کنید.'],
   [/mark was not found|degenerate/, 'علامت مرجع در تصویر پیدا نشد یا کالیبراسیون دوربین معتبر نیست.'],
   [/implies an offset of/, 'فاصله‌ای که از روی علامت حساب شد بیش از حد بزرگ است: یا چیز دیگری به‌جای علامت پیدا شده یا کالیبراسیون دوربین اشتباه است.'],
   [/Y2 is not linked/, 'محور Y2 به Y1 قفل نیست: Home گرفتن Y یک طرف گانتری را تنها حرکت می‌دهد.'],
-  [/travelled more than|searched more than|did not finish homing|datum switch was not found/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
-  [/the WRONG way/, 'جست‌وجوی Home در جهت اشتباه شروع شد و بعد از چند میلی‌متر متوقف شد. چیزی خراب نشده. دوباره نزنید و همین پیغام را برای ما بفرستید.'],
+  [/Reset armed the machine but the gantry is not live/, 'ریست دستگاه را ARM کرد ولی درایوهای گانتری روشن نشدند. علت در پیغام انگلیسی پایین است.'],
+  [/stopped answering/, 'کنترلر ZMC وسط Home جواب نداد و دستور توقف فرستاده شد. اگر چیزی هنوز حرکت می‌کند، E-Stop را بزنید.'],
+  [/could not be read back/, 'هر دو سنسور پیدا شدند ولی مکان گانتری از کنترلر خوانده نشد، پس مرجع ثبت نشد.'],
+  [/did not leave its home sensor/, 'محور در زمان مقرر از روی سنسور بیرون نیامد و متوقف شد.'],
+  [/travelled \d+ mm without reaching|did not reach its home sensor|travelled more than|did not finish homing/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
   [/polarity was never recorded|before its polarity was recorded/, 'قطبیت سنسور ثبت نشده: «🔌 بررسی سنسورها» را یک بار دیگر بزنید (هیچ حرکتی نمی‌فرستد).'],
   [/still on its home sensor/, 'محور بعد از ۳ سانت دور شدن هنوز روی سنسور است: یا فلزش بلندتر است یا سنسور گیر کرده. چیز دیگری حرکت داده نشد.'],
-  [/Stopped by the operator during homing/, 'Home با دکمهٔ توقف متوقف شد. درایوها خاموش شدند؛ برای ادامه ARM و دوباره «⟲ ریست».'],
+  [/Stopped by the operator during homing/, 'Home با دکمهٔ توقف متوقف شد و درایوها خاموش شدند. برای ادامه دوباره «⟲ ریست» (خودش ARM می‌کند).'],
   [/No input changed/, 'هیچ ورودی‌ای عوض نشد: یا سیم سنسور به کنترلر نمی‌رسد، یا چیزی جلوی شکاف گرفته نشد. چیزی تأیید نشد.'],
   [/More than one input changed/, 'بیش از یک ورودی هم‌زمان عوض شد (احتمالاً گانتری یا سنسور دیگری هم تکان خورد)، پس چیزی ثابت نشد. دوباره بزنید و فقط همان یک سنسور را بگیرید.'],
   [/home sensor is on input \d+, not/, 'سنسور روی ورودی دیگری بود و شمارهٔ آن عوض شد (در پیغام انگلیسی پایین). «🔌 بررسی سنسورها» را یک بار دیگر بزنید تا تأیید شود.'],
   [/changed, not \d+/, 'سنسور روی ورودی دیگری است (شماره در پیغام انگلیسی پایین). یعنی سیم‌ها جابه‌جا هستند یا ورودی دیگری عوض شد. چیزی تأیید نشد.'],
   [/Busy: the gantry is homing/, 'گانتری در حال Home است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
-  [/Y link check did not run|follows a redefinition/, 'بررسی اتصال Y2 به Y1 که موقع ARM انجام می‌شود نتیجه نداد یا نشان داد Home کردن Y1 ممکن است Y2 را تنها حرکت دهد. یک بار Disarm و دوباره ARM کنید؛ اگر باز آمد، به ما خبر دهید.'],
   [/stop position after homing/, 'نقطهٔ توقف بعد از Home خارج از محدودهٔ ایمن است — تنظیمات x_stop_from_home_mm / y_stop_from_home_mm را بررسی کنید.'],
   [/Plain datum removed/, () => switchHomeOn()
     ? 'دکمه‌ی صفر ساده حذف شده: «⟲ ریست» را بزنید تا دستگاه روی سنسورهای خودش Home کند.'

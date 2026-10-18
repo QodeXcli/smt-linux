@@ -3790,6 +3790,49 @@ intends, not that the controller agrees. The first home is run with a hand on th
 - The reed limits on `IN2` / `IN3` are read by nothing; no controller-side limit exists.
 - Latch homing on `IN0` / `IN1` (§17.8f) is still not written.
 
+#### 17.8h One button, and a search this host drives instead of `DATUM()` (2026-10-18, later)
+
+Owner, after confirming both sensors with the one-press check: *"the sensors are confirmed but
+it won't arm … one button: it arms, I press reset, it goes to the right corner, the sensor
+confirms the position, it goes onto home and stops."* Logged first in
+`docs/SAFETY-RESIDUALS.md` (2026-10-18, second entry).
+
+**Why it would not go.** §17.8g's probe runs at every arm and writes Y1's counters with Y2
+linked. If Y2 followed (`$true`), Reset was disabled and the page — matching the general
+"Reset cannot home" line first — told the operator to run the sensor check he had just passed;
+if the probe could not run (`$null`), Reset refused with "disarm and arm again". Either way the
+operator saw a machine that would not arm. ⚠ Which of the two happened is **not known** from
+here: the line under the page would say.
+
+**What changed.**
+
+| step | before (§17.8g) | now |
+|---|---|---|
+| arm | separate ARM press, then Reset | Reset arms itself if the gantry is not live (`Invoke-Arm`, the ARM button's own sequence); the page asks once |
+| search | `DATUM(4)` with `INVERT_IN`, a wrong-way guard, and counters zeroed first | `MOVE` toward the sensor at 20 mm/s, `?IN` polled with no sleep, `CANCEL` the moment it reads blocked; then `MOVE` out at 2 mm/s until it reads clear — that `DPOS` is the edge |
+| datum | `DATUM()` zeroes each axis (Y1 with Y2 linked) | nothing redefined during the search; once both edges are known, `Set-Datum` names the current position from them with the Y2 link out |
+| stop position | relative to the home corner | relative to where the gantry actually stands after creeping off |
+
+✓ It relies only on `MOVE`, `?IN`, `?DPOS` and `CANCEL`, all already used on this machine,
+plus the level the sensor check recorded. None of §17.8g's three inferences — mode 4's
+direction, the origin input's active level, `CONNECT` and a redefinition of Y1 — is on its path.
+
+⚠ Precision now depends on the poll: about one LAN round trip × 2 mm/s at the edge (a few µm
+in the simulator), and ≈ 0.1–0.2 mm overshoot past the sensor on the fast approach, where a
+sensor at the mechanical extreme leaves little room. A stalled link stalls the stop, so a
+search that cannot read its input sends `RAPIDSTOP` and gives up.
+
+⚠⚠ **The arm probe is still in place.** Removing it was proposed — on the new path it guards
+nothing, since no linked axis is redefined — and is **waiting on the owner's decision**. Until
+then Reset still refuses when the probe measures "Y2 follows" or cannot run, and the page now
+says that instead of sending the operator back to the sensor check.
+
+`scripts/test_homing_sim.ps1` now also runs Reset from a **disarmed** machine through the real
+arm sequence, a controller that stops answering mid-search, and counts writes to Y1's counters
+while Y2 is linked (zero on every homing path). 14 cases pass; the end position is within
+0.005 mm of where the simulated sensor puts it. ⚠ Same caveat as §17.8g: a simulator built
+from this repo's reading of the controller.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

@@ -3,11 +3,12 @@
 #
 # It parses the server, takes its REAL top-level functions and configuration, swaps the
 # controller (Zmc-Exec), the two UDP links and the clock for a simulator, and runs the real
-# /api/datum/home and /api/io/datum-check handler bodies. The simulated gantry has a home
-# sensor 3 mm in from each home-side end stop, end stops at both ends (hitting one is a
-# failure), Y2 following Y1, and switches for the things this repo could not confirm on the
-# real controller: which way DATUM(4) searches, the sensor's polarity, and whether Y2 follows
-# a redefinition of Y1's position.
+# /api/datum/reset, /api/datum/home and /api/io/datum-check handler bodies. The simulated
+# gantry has a home sensor 3 mm in from each home-side end stop, end stops at both ends
+# (hitting one is a failure), Y2 following Y1, a stop that decelerates past where it was
+# cancelled, and switches for the things this repo could not confirm on the real controller:
+# the sensor's polarity, and whether Y2 follows a redefinition of Y1's position. It also
+# counts every write to Y1's counters while Y2 is linked: the home search must make none.
 #
 #   pwsh -NoProfile -File scripts/test_homing_sim.ps1
 #
@@ -24,6 +25,8 @@ $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'axisAlarmMask', 'mach
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $homeIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/datum/home"' }, $true) | Select-Object -First 1
 $homeBody = $homeIf.Clauses[0].Item2.Extent.Text; $homeBody = $homeBody.Substring(1, $homeBody.Length - 2)
+$resetIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/datum/reset"' }, $true) | Select-Object -First 1
+$resetBody = $resetIf.Clauses[0].Item2.Extent.Text; $resetBody = $resetBody.Substring(1, $resetBody.Length - 2)
 $checkIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/io/datum-check"' }, $true) | Select-Object -First 1
 $checkBody = $checkIf.Clauses[0].Item2.Extent.Text; $checkBody = $checkBody.Substring(1, $checkBody.Length - 2)
 
@@ -41,14 +44,14 @@ function New-Sim([hashtable]$o) {
     $s = @{
         t = 0.0; base = 0; wdog = 0; link = $true; ratio = -1; log = New-Object System.Collections.ArrayList
         ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; followRedefine = [bool]$o.followRedefine
-        modeFlip = [bool]$o.modeFlip; darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true })
-        stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); datumOnActive = 0
+        darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0
+        stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); deadAt = $(if ($o.deadAt) { [double]$o.deadAt } else { 1e9 })
         sensorMm = 3.0; ppm = $ppm; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
     }
     # h = distance from the home end in mm. Home is in the NEGATIVE controller direction.
     $strokes = @{ 0 = 680.0; 1 = 520.0; 2 = 520.0 }
     foreach ($a in 0, 1, 2) {
-        $s.ax[$a] = @{ p = 0.0; off = 0.0; mpos_off = 0.0; mode = "idle"; v = 0.0; target = 0.0; speed = 100000.0; accel = 500000.0; decel = 1000000.0; creep = 1000.0; datum_in = -1; stroke = $strokes[$a] }
+        $s.ax[$a] = @{ p = 0.0; off = 0.0; mpos_off = 0.0; mode = "idle"; target = 0.0; speed = 100000.0; accel = 500000.0; decel = 1000000.0; stroke = $strokes[$a] }
     }
     $s.ax[0].h0 = [double]$o.xStart; $s.ax[1].h0 = [double]$o.yStart; $s.ax[2].h0 = [double]$o.yStart
     foreach ($a in 0, 1, 2) { $s.ax[$a].p = $s.ax[$a].h0 * $ppm }   # p measured from the home end, + = inward
@@ -94,20 +97,6 @@ function Step-Sim([double]$dt) {
                     Move-Axis $a ([Math]::Sign($d) * $stp)
                     if ([Math]::Abs($ax.target - $ax.p) -lt 0.5) { $ax.mode = "idle" }
                 }
-                "search" {
-                    Move-Axis $a ($ax.dir * $ax.speed * $h)
-                    if (-not (Get-RawIn $ax.datum_in)) {   # ACTIVE WHEN OFF
-                        Move-Axis $a ($ax.dir * ($ax.speed * $ax.speed) / (2 * $ax.decel))
-                        $ax.mode = "creep"
-                    }
-                }
-                "creep" {
-                    Move-Axis $a (-$ax.dir * $ax.creep * $h)
-                    if (Get-RawIn $ax.datum_in) {
-                        $ax.off = -$ax.p; $ax.mpos_off = -$ax.p
-                        $ax.mode = "idle"
-                    }
-                }
             }
         }
     }
@@ -120,12 +109,14 @@ function Get-Dpos($a) {
 function Zmc-Exec([string]$cmd) {
     [void]$sim.log.Add($cmd)
     Step-Sim 0.001
+    if ($sim.t -ge $sim.deadAt) { return "" }   # the link has gone: nothing answers, nothing arrives
     $c = $cmd.Trim()
     if ($c -match '^BASE\((\d)\)$') { $sim.base = [int]$matches[1]; return "" }
     if ($c -match '^\?DPOS\((\d)\)$') { return [string](Get-Dpos ([int]$matches[1])) }
     if ($c -match '^\?MPOS\((\d)\)$') { return [string]([Math]::Round($sim.ax[[int]$matches[1]].p + $sim.ax[[int]$matches[1]].mpos_off)) }
     if ($c -match '^DPOS=(-?\d+)$') {
         $a = $sim.base; $new = [double]$matches[1]; $old = Get-Dpos $a
+        if ($a -eq 1 -and $sim.link) { $sim.redefLinked++ }
         $sim.ax[$a].off = $new - $sim.ax[$a].p
         if ($a -eq 1 -and $sim.link -and $sim.followRedefine) {
             $delta = $new - $old
@@ -133,21 +124,23 @@ function Zmc-Exec([string]$cmd) {
         }
         return ""
     }
-    if ($c -match '^MPOS=(-?\d+)$') { $sim.ax[$sim.base].mpos_off = [double]$matches[1] - $sim.ax[$sim.base].p; return "" }
+    if ($c -match '^MPOS=(-?\d+)$') { if ($sim.base -eq 1 -and $sim.link) { $sim.redefLinked++ }; $sim.ax[$sim.base].mpos_off = [double]$matches[1] - $sim.ax[$sim.base].p; return "" }
     if ($c -match '^\?IDLE\((\d)\)$') { $a = [int]$matches[1]; if ($a -eq 2) { return $(if ($sim.link) { "0" } else { "-1" }) }; return $(if ($sim.ax[$a].mode -eq "idle") { "-1" } else { "0" }) }
     if ($c -match '^\?IN\((\d+)\)$') { return $(if (Get-RawIn ([int]$matches[1])) { "-1" } else { "0" }) }
     if ($c -match '^INVERT_IN\((\d+),(ON|OFF)\)$') { $sim.inv[[int]$matches[1]] = ($matches[2] -eq "ON"); return "" }
-    if ($c -match '^DATUM_IN=(\d+)$') { $sim.ax[$sim.base].datum_in = [int]$matches[1]; return "" }
-    if ($c -match '^(SPEED|ACCEL|DECEL|CREEP)=(\d+(\.\d+)?)$') { $sim.ax[$sim.base][$matches[1].ToLower()] = [double]$matches[2]; return "" }
+    if ($c -match '^(SPEED|ACCEL|DECEL)=(\d+(\.\d+)?)$') { $sim.ax[$sim.base][$matches[1].ToLower()] = [double]$matches[2]; return "" }
     if ($c -match '^\?(SPEED|ACCEL|DECEL)\((\d)\)$') { return [string]$sim.ax[[int]$matches[2]][$matches[1].ToLower()] }
-    if ($c -match '^DATUM\((\d+)\)$') {
-        $a = $sim.base; $ax = $sim.ax[$a]; $mode = [int]$matches[1]
-        $dir = $(if ($mode -eq 3) { 1 } else { -1 }); if ($sim.modeFlip) { $dir = -$dir }
-        if (-not (Get-RawIn $ax.datum_in)) { $sim.datumOnActive++ }
-        $ax.dir = $dir; $ax.mode = "search"; return ""
-    }
     if ($c -match '^MOVE\((-?\d+)\)$') { $a = $sim.base; $sim.ax[$a].target = $sim.ax[$a].p + [double]$matches[1]; $sim.ax[$a].mode = "move"; return "" }
-    if ($c -match '^CANCEL\(2\)$') { if ($sim.base -eq 2) { $sim.link = $false } else { $sim.ax[$sim.base].mode = "idle" }; return "" }
+    if ($c -match '^CANCEL\(2\)$') {
+        if ($sim.base -eq 2) { $sim.link = $false; return "" }
+        # A cancelled move decelerates: it runs on by v^2 / 2a before it stops.
+        $ax = $sim.ax[$sim.base]
+        if ($ax.mode -eq "move") {
+            $d = $ax.target - $ax.p
+            Move-Axis $sim.base ([Math]::Sign($d) * [Math]::Min([Math]::Abs($d), ($ax.speed * $ax.speed) / (2 * $ax.decel)))
+        }
+        $ax.mode = "idle"; return ""
+    }
     if ($c -eq 'RAPIDSTOP(2)') { foreach ($a in 0, 1) { $sim.ax[$a].mode = "idle" }; $sim.link = $false; return "" }
     if ($c -match '^CONNECT\((-?\d+), 1\)$') { $sim.link = $true; return "" }
     if ($c -eq '?LINK_AXIS(2)') { return $(if ($sim.link) { "1" } else { "0" }) }
@@ -185,36 +178,51 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $homingCfg.method = "switch"; $homingCfg.x_input_confirmed = $true; $homingCfg.y1_input_confirmed = $true
     $lvl = $(if ($sim.darkOn) { -1 } else { 0 })
     $homingCfg.x_home_active_level = $lvl; $homingCfg.y1_home_active_level = $lvl
-    $machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.y2_locked = $true
-    $sim.wdog = 0
-    $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
-    $sim.wdog = 1
     $script:result = ""
-    $urlPath = "/api/datum/home"
-    foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) }
+    if ($o.disarmed) {
+        # The one-button path: Reset from a disarmed machine arms it (Invoke-Arm, the real
+        # arm sequence against the simulator), then homes.
+        $machineState.armed = $false; $machineState.gantry_enabled = $false; $machineState.y2_locked = $true
+        $machineState.link_follows_redefine = $null
+        $urlPath = "/api/datum/reset"
+        foreach ($once in 1) { . ([scriptblock]::Create($resetBody)) }
+        $sim.redefLinked = 0   # the arm probe writes Y1's counters on purpose; the search must not
+        if ($urlPath -eq "/api/datum/home") { foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) } }
+    } else {
+        $machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.y2_locked = $true
+        $sim.wdog = 0
+        $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
+        $sim.wdog = 1
+        $sim.redefLinked = 0
+        $urlPath = "/api/datum/home"
+        foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) }
+    }
     Sync-Hardware-State
     $r = [pscustomobject]@{
         name = $name; result = $script:result; x = $machineState.x; y = $machineState.y
-        hx = [Math]::Round((Get-H 0), 2); hy = [Math]::Round((Get-H 1), 2); crash = $sim.crash; rack = [Math]::Round($sim.maxRack, 3)
-        datumWhileActive = $sim.datumOnActive; t = [Math]::Round($sim.t, 1); follows = $machineState.link_follows_redefine
+        hx = [Math]::Round((Get-H 0), 3); hy = [Math]::Round((Get-H 1), 3); crash = $sim.crash; rack = [Math]::Round($sim.maxRack, 3)
+        redefLinked = $sim.redefLinked; armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $machineState.link_follows_redefine
         source = $machineState.datum_source; datum = $machineState.datum_set; homing = $machineState.homing_active
         invLeft = (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
     }
     $ok = & $expect $r
-    "{0,-5} {1}`n      {2}`n      x={3} y={4} (phys from home: X {5} mm, Y {6} mm) rack={7} mm crash='{8}' simT={9}s follows={10} source={11} invLeft={12}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $r.result, $r.x, $r.y, $r.hx, $r.hy, $r.rack, $r.crash, $r.t, $r.follows, $r.source, $r.invLeft
+    "{0,-5} {1}`n      {2}`n      x={3} y={4} (phys from home: X {5} mm, Y {6} mm) rack={7} mm crash='{8}' simT={9}s follows={10} source={11} invLeft={12} Y1-redefined-while-linked={13}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $r.result, $r.x, $r.y, $r.hx, $r.hy, $r.rack, $r.crash, $r.t, $r.follows, $r.source, $r.invLeft, $r.redefLinked
     if (-not $ok) { $script:failures++ }
 }
 $script:failures = 0
-$good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.2 -and [Math]::Abs($r.hy - 138) -lt 0.2 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing }
+# Physically: the sensor fires 3 mm from the home end, and the stop position is 113.33 / 135 mm
+# further in, so the gantry must end within 0.02 mm of 116.33 / 138 mm from the end stops.
+$good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.02 -and [Math]::Abs($r.hy - 138) -lt 0.02 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing -and $r.redefLinked -eq 0 }
 
 Run-Case "mid-travel start" @{ xStart = 300; yStart = 250 } $good
 Run-Case "far-end start (X 670, Y 510)" @{ xStart = 670; yStart = 510 } $good
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good
-Run-Case "controller searches the other way for mode 4" @{ xStart = 300; yStart = 250; modeFlip = $true } { param($r) $r.result -like "*WRONG way*" -and -not $r.crash -and [Math]::Abs($r.hx - 300) -lt 5 -and -not $r.datum }
+Run-Case "Reset pressed while disarmed: arms, then homes" @{ xStart = 300; yStart = 250; disarmed = $true } { param($r) (& $good $r) -and $r.armed }
 Run-Case "Y2 follows a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } { param($r) $r.result -like "REFUSED*follows a redefinition*" -and -not $r.crash -and $r.follows -eq $true -and $r.hx -eq 300 }
 Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 8 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
+Run-Case "controller stops answering mid X search" @{ xStart = 300; yStart = 250; deadAt = 8 } { param($r) $r.result -like "*stopped answering*" -and -not $r.datum -and -not $r.homing }
 
 # ------------------------------- the sensor check -------------------------------
 function Invoke-Check([string]$axis, [string]$phase) {

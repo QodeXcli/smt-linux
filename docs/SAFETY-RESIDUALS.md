@@ -1547,3 +1547,57 @@ would have on the first press:
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (second entry) — the home search moves from `DATUM()` to a search this host drives and watches; Reset arms first
+
+**A change to a motion path, logged first per `CLAUDE.md`.** Owner, after confirming both
+sensors with the new check: *"the sensors are confirmed but it won't arm … one button: it
+arms, I press reset, it goes to the right corner, the sensor confirms the position, it goes
+onto home and stops."*
+
+### Why `DATUM()` is replaced
+
+The first entry today made `DATUM()` usable by stacking three things on top of it, each
+answering a controller behaviour this repo **cannot confirm**: which way mode 4 searches (a
+wrong-way guard), which input level `DATUM()` takes as "home" (`INVERT_IN` from the recorded
+polarity), and whether Y2 follows `DATUM()`'s own zeroing of Y1 (a probe at every arm that
+writes Y1's counters with the link in place, and refuses Y homing unless it measured "no").
+The probe is in the arm path, and arming is what stopped working on the machine. Whatever the
+exact cause, a search that needs three inferred behaviours and a probe in the arm path is the
+wrong design.
+
+The search is now **driven and watched by this host**, with plain moves:
+
+1. `MOVE` toward the sensor at 20 mm/s, the input read in a tight loop; the moment it reads
+   blocked, `CANCEL` (decelerating). Overshoot ≈ one poll × 20 mm/s + deceleration ≈ 0.2 mm.
+2. `MOVE` back out at 2 mm/s, the input read the same way; the position where it reads clear
+   is home, known to about one poll × 2 mm/s ≈ 0.01 mm.
+
+It depends on **none** of the three: the direction comes from `x_sign` (confirmed on the
+machine 2026-10-16) and the end each sensor is at; the level from the sensor check; and no
+linked axis is ever redefined — the counters are written only with the Y2 link out, once at
+the end (`Set-Datum`). The search writes no counter at all.
+
+⚠⚠ **The arm probe stays, pending the owner.** On the new path it has no consumer, and it is
+the only place left in the server that writes Y1's counters with Y2 linked. Removing it, and
+the refusal that rests on it, was proposed and is **not done**: it removes a safety check, so
+it waits on the owner's explicit decision. Until then Reset refuses whenever the probe measures
+that Y2 follows a redefinition, or cannot run — the state that stopped the machine today.
+
+### What else changed
+
+- **Reset arms the gantry itself** if it is not armed, with the same arm sequence as the ARM
+  button, then homes. The page asks once before it energises the drives.
+
+### Residuals
+
+- ⚠ The edge is found by host polling, so its precision depends on the LAN round trip to the
+  `ZMC`; a stalled link stalls the stop. The search still has its travel and time bounds, STOP
+  is served during it, and the hand on the E-stop is still required.
+- ⚠ A wrong `x_sign` or a wrong `x_home_dir` / `y_home_dir` would send an axis away from its
+  sensor until the travel bound — the same exposure every jog already has to `x_sign`.
+- Everything listed under today's first entry still stands: racking undetected, no
+  controller- or drive-enforced travel limit (the reeds are read by nothing), the home sensor
+  at the mechanical extreme, `102w` unacknowledged, `500 pulses/mm` unverified.
+
+`SafetyResidual::AS_BUILT` is **unchanged**.

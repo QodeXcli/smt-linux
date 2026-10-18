@@ -3601,6 +3601,57 @@ in `docs/SAFETY-RESIDUALS.md` first, per `CLAUDE.md`.
 with `Y2`, and there is still no sensor on the left Y side. `SafetyResidual::AS_BUILT` is
 unchanged.
 
+#### 17.8e The park is a move FROM home — and the owner's two figures are swapped against the file (2026-10-18)
+
+Owner: *"it goes there, you get the zero point, then it comes forward about 11 cm per the
+factory documentation, which is correct, and 13 cm to the left."*
+
+### ✓✓ The useful half: the stop position is relative to the datum
+
+This settles what §17.7 could only suspect. The vendor's sequence is **home, then move** —
+the initial stop position is an offset **from the home point**, not a coordinate in an
+absolute frame. That matters because §17.6 recorded the unmeasured stroke entering the
+arithmetic of `x_at_home_mm`: it does not enter *this*. A post-home park can be commanded as
+a relative move the moment the switches are wired, with no stroke measurement and no verified
+machine origin. One dependency removed, and not by measuring anything.
+
+### ⚠⚠ The other half: which number goes on which axis is now contradicted, not confirmed
+
+Taking the geometry as this repo has it — X runs along the beam (left/right, the head moves),
+Y runs along the rails (front/rear, the gantry moves) — the two readings do not agree:
+
+| | travel **forward** (Y, from the rear home) | travel **left** (X, from the right home) |
+|---|---|---|
+| `贴片机运行参数.txt` via `as_read()` | `Y = 135.00` mm = **13.5 cm** | `X = 113.33` mm = **11.33 cm** |
+| owner, 2026-10-18 | **about 11 cm** | **about 13 cm** |
+
+⚠⚠ **They are transposed.** The owner's sentence pairs *forward* with the figure the file
+pairs with *X*, and *left* with the figure the file pairs with *Y*. This is exactly the swap
+§17.6 warned about — the two differ by 21.67 mm, so getting it backwards puts the park ~22 mm
+out on **both** axes, which on this machine is many feeder pitches.
+
+⚖ The owner's own words are *"per the factory documentation, which is correct"*, i.e. he
+reads his description as agreeing with the file. Under this repo's axis mapping it does not,
+so one of three things is true and the repo cannot choose between them:
+
+1. the cm figures are from memory and approximate, and the file's pairing stands;
+2. the **vendor's** `X` in that file is the front/rear axis, i.e. its axis naming is not ours;
+3. this repo has the beam and rail axes the wrong way round.
+
+⚠ Nothing is changed in config on the strength of this. `homing.x_stop_from_home_mm = 113.33`
+and `y_stop_from_home_mm = 135.00` stay as they are, from the file, because a figure from a
+file beats a figure recalled in centimetres — and because changing them would make the error
+silent either way.
+
+### How it gets settled, at no cost
+
+It settles itself on the first homed park: home, move the recorded offsets, then put a ruler
+on the two gaps. One measurement — the distance from the rear end stop to where the gantry
+sits — distinguishes 110 mm from 135 mm with no ambiguity at all. ⚠ Until then the park
+position is **one of two values 22 mm apart**, and the operator UI should not present it as a
+taught position. Noted alongside the `x_at_home_mm` / `y_at_home_mm` placeholders, which are
+unaffected: they are machine coordinates and still need the stroke.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

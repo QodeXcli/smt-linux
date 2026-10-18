@@ -1625,3 +1625,24 @@ following error limit (256) and **forward** soft limit (512). Its value is uncha
 does **not** include the reverse hardware limit (32) or the reverse soft limit (1024) — a gap,
 recorded here and not closed blind while the machine cannot arm; no input is configured as a
 hardware limit today (`FWD_IN`/`REV_IN` are not set by this server or `autorun.bas`).
+## 2026-10-18 (later) — MAIN.BAS limit inputs blocked X, and the alarm mask was one bit off
+
+The first Reset on the machine armed and immediately stopped: `SAFE STATE: Axis 0 alarm
+(AXISSTATUS=48)`. Read off the controller: `FWD_IN(0) = REV_IN(0) = 0` and `FWD_IN(1) = 2`,
+left by `MAIN.BAS` (another machine's program, autorun at every ZMC boot). `IN0` is now the
+X home sensor and `IN2` the X reed limit, so X showed both hard limits at once (16 + 32) and
+could not move at all, and Y1 had the X reed as its forward limit.
+
+### What changed
+- Arming clears `FWD_IN`, `REV_IN` and `DATUM_IN` on axes 0, 1 and 2. No input is a
+  controller-side limit or origin on this machine; the home search reads its sensors itself.
+- `$axisAlarmMask` is corrected against the RTSys help table: 4 comms, 8 remote drive error,
+  16 / 32 forward / reverse hard limit, 256 following error, 512 / 1024 soft limits. It had
+  treated 128 (the HOLD input) as an alarm and missed 32 and 1024.
+
+### ⚠ Residuals unchanged
+- ⚠⚠ With the limit inputs cleared, **no input stops an axis in the controller**. The reed
+  limits on `IN2` / `IN3` are read by nothing until they are configured as limits on purpose
+  (`NoControllerSideTravelLimit` stands for both axes).
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person.

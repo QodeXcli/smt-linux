@@ -225,6 +225,18 @@ function Enable-Drives {
         # behind this server's back.
         Zmc-Exec "STOPTASK 0"
 
+        # MAIN.BAS (another machine's program, autorun at every ZMC boot) maps limit and
+        # origin inputs onto inputs this machine now uses for its home sensors: found
+        # 2026-10-18 FWD_IN(0)=REV_IN(0)=0 (IN0 = X home sensor) and FWD_IN(1)=2 (IN2 = X reed),
+        # which raised AXISSTATUS 48 (both hard limits) on X and blocked every X move.
+        # No input is a controller-side limit or origin on this machine yet, so all are cleared.
+        foreach ($ax in 0, 1, 2) {
+            Zmc-Exec "BASE($ax)" | Out-Null
+            Zmc-Exec "FWD_IN=-1" | Out-Null
+            Zmc-Exec "REV_IN=-1" | Out-Null
+            Zmc-Exec "DATUM_IN=-1" | Out-Null
+        }
+
         Zmc-Exec "BASE(1)"
         Zmc-Exec "CANCEL(2)"
         Zmc-Exec ("ATYPE=" + $(if ($gantryCfg.y_encoders_wired) { 4 } else { 1 }))
@@ -545,13 +557,13 @@ $headCfg = @{
     z_down_sign = -1
 }
 
-# ZMC AXISSTATUS bits that stop and disarm. ⚠ Corrected 2026-10-18: this comment used to name
-# them remote drive error (4), forward/reverse limit (8/16), following error (128) and soft
-# limits (256/512), one bit off from ZMotion's table. By the table (Get-AxisStatusText) the
-# mask is: remote-axis link error (4), remote drive error (8), forward hardware limit (16),
-# HOLD input (128), following error limit (256), forward soft limit (512). The value is
-# unchanged; what it names is now said correctly, and every disarm it causes says which bit.
-$axisAlarmMask = 4 + 8 + 16 + 128 + 256 + 512
+# ZMC AXISSTATUS bits that stop and disarm, by ZMotion's table (Get-AxisStatusText):
+# remote-axis link error (4), remote drive error (8), forward / reverse hardware limit
+# (16 / 32), HOLD input (128), following error limit (256), forward / reverse soft limit
+# (512 / 1024). ⚠ Corrected 2026-10-18 twice: the comment had named the bits one off, and the
+# value lacked 32 and 1024 - which mattered, because MAIN.BAS (autorun) had set FWD_IN(0) =
+# REV_IN(0) = 0 on the controller; Enable-Drives now clears those inputs.
+$axisAlarmMask = 4 + 8 + 16 + 32 + 128 + 256 + 512 + 1024
 
 # The AXISSTATUS bits as words, so a disarm says WHY instead of a bare number. ZMotion's
 # AXISSTATUS table; 32 (reverse hardware limit), 64 (homing), 512 (+ soft limit, "576 =

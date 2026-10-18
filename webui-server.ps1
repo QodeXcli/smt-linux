@@ -621,6 +621,11 @@ $machineState = [hashtable]::Synchronized(@{
     gantry_cfg = $gantryCfg
     homing_cfg = $homingCfg
     homing_blockers = @()
+    # ⚠⚠ Must be in the LIVE state. It used to be written only into machine-state.json, so
+    # /api/status never carried it, the page read it as false forever, and the Reset button
+    # stayed disabled even after both sensors had been confirmed - the automatic path could
+    # never have turned on. Refreshed with the blockers in Sync-Hardware-State.
+    switch_home_available = $false
     gantry_board_init = $false
     following_error_mm = @{}
     racking_mm = $null
@@ -842,6 +847,7 @@ function Enter-SafeState([string]$reason) {
 # disarms the machine and the operator has to arm again.
 function Sync-Hardware-State {
     $machineState.homing_blockers = @(Get-HomingBlockers)
+    $machineState.switch_home_available = [bool](Test-SwitchHomeAvailable)
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
         if ($machineState.gantry_enabled) {
@@ -968,6 +974,13 @@ while ($listener.IsListening) {
 
         $urlPath = $request.Url.AbsolutePath
         $method = $request.HttpMethod
+
+        # ⚠ Nothing this server sends may be cached. Without this header the desktop shell's
+        # webview kept serving an older index.html against a newer server: the operator saw
+        # yesterday's buttons and yesterday's instructions with today's refusals underneath,
+        # which is exactly how a page comes to tell someone to push the gantry by hand after
+        # the server has stopped asking for it.
+        $response.AddHeader("Cache-Control", "no-store, max-age=0")
 
         # Helper to return JSON
         function Send-Json($obj) {

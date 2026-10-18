@@ -227,3 +227,44 @@ The homing cycle is not started automatically at boot, and the UI does not offer
 Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
 guard interlock, and an E-stop that needs a person — the only stop that reaches all three
 controllers. Homing does not square Y1 against Y2, and racking stays undetected.
+
+## Fourth pass, 2026-10-18: why the page still looked manual
+
+The owner sent a screenshot of the Motion tab after the one-press Reset had shipped: the
+corner buttons were still the main controls, and a refusal read, in Persian, *"Disarm, push
+the gantry by hand to the rear-right corner"* with the server's new English — *"Press Reset:
+it homes the gantry on its own sensors"* — in brackets underneath. He was right that it looked
+unchanged. Four defects, three of them in the previous pass:
+
+1. ⚠⚠ **`switch_home_available` never reached the page.** The server wrote it into the saved
+   `machine-state.json` and not into the live `$machineState` that `/api/status` returns, so
+   the page read it as `false` forever. The banner's Reset button is disabled while that flag
+   is false — so **even after both sensors had been confirmed, Reset could never have been
+   pressed**. The automatic path could not have turned on. Now refreshed with the homing
+   blockers in `Sync-Hardware-State`.
+2. ⚠ **No `Cache-Control` on anything the server sends.** The desktop shell's webview served
+   an older `index.html` against a newer server — which is why the screenshot has no power-on
+   banner at all. Every response now carries `no-store`.
+3. **The Persian refusal table overrode the server.** `translateRefusal` puts a fixed Persian
+   line above the server's message. Three entries (`No datum set`, `Plain datum removed`,
+   `Homing is not available`) still gave the manual-corner advice. Entries whose advice depends
+   on the homing state are now functions that read it; `Homing is not available` no longer
+   restates a blocker at all, because the server's own list follows it and a hard-coded one goes
+   stale the moment the machine changes.
+4. **Two buttons were called "Reset".** The green one under the jog cross went to the **park
+   position**. It is now `🅿 رفتن به موقعیت پارک`, and the Motion tab carries the real Reset in
+   the centre of the jog cross and in that row. The manual corner button moves to its own row,
+   labelled as temporary, and is **hidden** once switch homing is available.
+
+Also fixed on the same screen: a fixed green badge read *"gantry lock: permanent (FPGA
+Lock)"*. There is no FPGA lock — Y2 follows Y1 by a software `CONNECT` on the `ZMC`, and nothing
+compares them. It now shows the live `y2_locked` state and says it is software with racking
+undetected. The soft-limit badge and note now say the limit is enforced by this software only.
+
+⚠ **What still has to happen on the machine** before Reset is live, and this pass does not
+change it: the sensors are wired (`IN0`/`IN1`), and the sensor check is run once per axis.
+Until then the page correctly offers the manual corner — but now says that is why.
+
+Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
+guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
+axis, and racking undetected.

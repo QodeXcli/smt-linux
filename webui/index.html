@@ -584,8 +584,12 @@
     <!-- Status Badges -->
     <div class="badges">
       <div class="badge"><span class="dot" id="dotZmc"></span><b>ZMC303X:</b> 192.168.0.11</div>
-      <div class="badge" style="border-color:var(--ok)"><span class="dot" id="dotLock"></span><b>قفل گانتری:</b> <span style="color:var(--ok)">دائمی (FPGA Lock)</span></div>
-      <div class="badge"><span class="dot" id="dotMargin"></span><b>محدوده ایمن:</b> ۲ سانتی‌متر فعال</div>
+      <!-- ⚠ This badge used to read, in fixed green, "permanent (FPGA Lock)". There is no FPGA
+           lock: Y2 follows Y1 by a software CONNECT on the ZMC, and nothing compares the two,
+           so racking is undetected. A safety function shown as fitted when it is not is worse
+           than no badge (CLAUDE.md). It now shows the live state and says what it is. -->
+      <div class="badge" id="badgeLock"><span class="dot" id="dotLock"></span><b>Y2 پیرو Y1:</b> <span id="lockText">نامعلوم</span></div>
+      <div class="badge"><span class="dot" id="dotMargin"></span><b>محدوده ایمن:</b> ۲ سانتی‌متر، فقط نرم‌افزاری</div>
       <div class="badge"><span class="dot" id="dotCam"></span><b>دوربین‌ها:</b> <span id="camStatusText">آنلاین (Top/Bottom)</span></div>
       <div class="badge"><span class="dot" id="dotHead"></span><b>هد:</b> :2000</div>
       <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
@@ -1060,7 +1064,7 @@
           <div class="sp"></div>
           
           <button class="btn" onclick="jog('x', -1)">◄ X- (چپ)</button>
-          <button class="btn btn-alt" onclick="setDatumCorner()" style="font-size:11px" title="گانتری در گوشه‌ی عقب-راست = X680 Y0">📍 مرجع گوشه</button>
+          <button data-motion class="btn btn-primary reset-btn" onclick="pressReset()" style="font-size:11px" title="Home هر دو محور روی سنسورهای خودشان">⟲ ریست<br>(Home)</button>
           <button class="btn" onclick="jog('x', 1)">X+ (راست) ►</button>
           
           <div class="sp"></div>
@@ -1069,8 +1073,10 @@
         </div>
 
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
-          <button class="btn btn-alt" onclick="setDatumCorner()" style="flex:1">📍 گانتری در گوشه‌ی عقب-راست است (مرجع)</button>
-          <button data-motion class="btn btn-go" onclick="goPark()" style="flex:1">⟲ ریست: رفتن به موقعیت پارک</button>
+          <button data-motion class="btn btn-primary reset-btn" onclick="pressReset()" style="flex:1">⟲ ریست: Home روی سنسورها</button>
+          <!-- ⚠ This used to be labelled "Reset" and went to the PARK position. Two buttons both
+               called Reset that do different things is how an operator presses the wrong one. -->
+          <button data-motion class="btn btn-go" onclick="goPark()" style="flex:1">🅿 رفتن به موقعیت پارک</button>
           <button class="btn" onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
         </div>
         <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
@@ -1081,7 +1087,7 @@
             </div>
             <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
               <button class="btn btn-go" onclick="visionHome()">🎯 دقیق کردن مرجع با دوربین</button>
-              <span class="note" id="vhomeInfo">بعد از «مرجع گوشه» و ARM بزنید.</span>
+              <span class="note" id="vhomeInfo">بعد از ریست (یا تا تأیید سنسورها، مرجع دستی گوشه) و ARM بزنید.</span>
               <details><summary class="note" style="cursor:pointer">تنظیم اولیه (یک بار)</summary>
                 <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
                   <span class="note">۱) دوربین را با جوگ روی یک علامت گرد ثابت روی بدنه ببرید.</span>
@@ -1131,9 +1137,13 @@
             </details>
           </div>
         </div>
+        <div class="row" id="cornerRow" style="margin-top:8px">
+          <button class="btn btn-alt btn-sm" onclick="setDatumCorner()">📍 مرجع دستی گوشه (موقت — فقط تا تأیید سنسورها)</button>
+        </div>
         <div class="note" style="margin-top:6px" id="cornerNote">مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.</div>
         <div class="note" style="margin-top:10px">
-          <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به صفر مبنایی که دستی ثبت شده</b> — Home واقعی و سنسور حد وجود ندارد.
+          <b>محدوده ایمن نرم‌افزاری:</b> X: 20 الی 660 و Y: 20 الی 500 میلی‌متر، <b>نسبت به مرجع فعلی</b> (Home روی سنسور، یا تا تأیید سنسورها مرجع دستی گوشه).
+          ⚠ این حد را فقط همین نرم‌افزار اعمال می‌کند. سنسورهای حد (آهنربایی) هنوز به‌عنوان حد کنترلر تعریف نشده‌اند، پس هیچ حد سخت‌افزاری جلودار گانتری نیست.
         </div>
       </div>
 
@@ -1495,12 +1505,15 @@ function renderPowerOnBar(st) {
 
   // The corner reference is a workaround. It is offered only while nothing better exists,
   // and the note next to it says which case the machine is in.
+  document.querySelectorAll('.reset-btn').forEach(b => { b.disabled = !avail; });
+  const cornerRow = document.getElementById('cornerRow');
+  if (cornerRow) cornerRow.style.display = avail ? 'none' : '';
   const cornerNote = document.getElementById('cornerNote');
   if (cornerNote) {
     cornerNote.style.opacity = avail ? '0.55' : '1';
     cornerNote.innerHTML = avail
-      ? 'مرجع گوشه دیگر لازم نیست: سنسورها تأیید شده‌اند و دستگاه خودش Home می‌شود. این دکمه فقط برای وقتی است که سنسوری در دسترس نباشد — و حرکت از روی آن رد می‌شود تا یک‌بار ریست بزنید.'
-      : 'مرجع گوشه: درایوها خاموش (Disarm)، گانتری را با دست تا ته به عقب و راست ببرید، بعد این دکمه را بزنید. اولین حرکت باید X- و Y+ باشد.';
+      ? 'سنسورها تأیید شده‌اند: بعد از هر روشن شدن فقط یک بار «⟲ ریست». مرجع دستی گوشه دیگر نشان داده نمی‌شود، و حرکت از روی مرجع دستیِ قدیمی رد می‌شود.'
+      : 'ریست هنوز قفل است چون سنسورهای Home روی این دستگاه تأیید نشده‌اند. ۱) سیم‌کشی (X → IN0، Y → IN1)، ۲) «بررسی سنسور» بالا برای هر محور — هیچ حرکتی نمی‌فرستد. تا آن موقع فقط مرجع دستی گوشه: Disarm، گانتری را با دست تا ته به عقب و راست ببرید، دکمه را بزنید.';
   }
 
   if (!st.datum_set) {
@@ -1672,17 +1685,29 @@ function setMicroStep(val) {
 }
 
 // --- Refusals: shown on every tab, translated where the reason is known ---
+// ⚠ A Persian line here OVERRIDES what the server said, so any entry whose advice depends on
+// whether switch homing exists has to be a function and read the live state. A static string
+// here is how the page went on telling the operator to push the gantry by hand for a whole
+// release after the server had stopped asking for it.
+function switchHomeOn() { return !!(machineState && machineState.switch_home_available); }
 const REFUSAL_FA = [
-  [/Homing is not available/, 'Home روی سنسور در دسترس نیست: سنسورهای Home محور X و Y روی برد قدیمی گانتری سیم‌کشی شده‌اند و ZMC آن‌ها را نمی‌بیند. تا وقتی به ورودی‌های ZMC وصل نشوند، مرجع باید با دست (گوشه) یا با دوربین گرفته شود.'],
+  // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
+  // translateRefusal, so this line says what to DO and never restates them - a hard-coded
+  // blocker here goes stale the moment the machine changes.
+  [/Homing is not available/, 'Home روی سنسور هنوز روشن نیست. دلیلش پایین آمده. اگر سنسورها را تازه سیم‌کشی کرده‌اید، «بررسی سنسور» را برای هر محور اجرا کنید (هیچ حرکتی نمی‌فرستد): یک بار با سنسور آزاد، یک بار وقتی با دست تحریکش می‌کنید. تا سرور خودش ندیده باشد که آن ورودی عوض شد، Home روشن نمی‌شود.'],
   [/Reference mark not taught/, 'علامت مرجع هنوز ثبت نشده: یک بار مرجع گوشه را بگیرید، دوربین را روی علامت ببرید و «ثبت علامت مرجع» را بزنید.'],
   [/Top camera not calibrated/, 'دوربین بالا کالیبره نشده: یک بار «کالیبره‌ی دوربین» را اجرا کنید.'],
   [/mark was not found|degenerate/, 'علامت مرجع در تصویر پیدا نشد یا کالیبراسیون دوربین معتبر نیست.'],
   [/implies an offset of/, 'فاصله‌ای که از روی علامت حساب شد بیش از حد بزرگ است: یا چیز دیگری به‌جای علامت پیدا شده یا کالیبراسیون دوربین اشتباه است.'],
   [/Y2 is not linked/, 'محور Y2 به Y1 قفل نیست: Home گرفتن Y یک طرف گانتری را تنها حرکت می‌دهد.'],
   [/searched more than|did not finish homing|datum switch was not found/, 'چرخهٔ Home ناموفق بود و حرکت متوقف شد: سنسور Home دیده نشد.'],
-  [/Plain datum removed/, 'دکمه‌ی صفر ساده حذف شده: گانتری را به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
+  [/Plain datum removed/, () => switchHomeOn()
+    ? 'دکمه‌ی صفر ساده حذف شده: «⟲ ریست» را بزنید تا دستگاه روی سنسورهای خودش Home کند.'
+    : 'دکمه‌ی صفر ساده حذف شده: گانتری را به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
   [/DISARMED/, 'دستگاه Disarm است - اول دکمه‌ی ARM را بزنید.'],
-  [/No datum set/, 'مرجع ثبت نشده (بعد از هر روشن شدن یا قطع ZMC پاک می‌شود). Disarm کنید، گانتری را با دست به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
+  [/No datum set/, () => switchHomeOn()
+    ? 'مرجع ثبت نشده (بعد از هر روشن شدن یا قطع ZMC پاک می‌شود). یک بار «⟲ ریست» را بزنید: دستگاه خودش روی سنسورهای Home می‌رود. دستتان روی توقف اضطراری باشد.'
+    : 'مرجع ثبت نشده (بعد از هر روشن شدن یا قطع ZMC پاک می‌شود). سنسورها هنوز تأیید نشده‌اند، پس فعلاً: Disarm کنید، گانتری را با دست به گوشه‌ی عقب-راست ببرید و «📍 مرجع گوشه» را بزنید.'],
   [/Gantry drives are not enabled/, 'درایوهای گانتری روشن نیستند. یک بار Disarm و دوباره ARM کنید و پیغام پایین صفحه را ببینید.'],
   [/ZMC not connected/, 'کنترلر ZMC وصل نیست (192.168.0.11). روشن بودن و کابل آن را چک کنید.'],
   [/Axes still moving/, 'گانتری هنوز در حال حرکت است - صبر کنید تا حرکت قبلی تمام شود.'],
@@ -1696,7 +1721,9 @@ const REFUSAL_FA = [
   [/Bottom camera centre not set/, 'مرکز دوربین پایین هنوز ثبت نشده است.'],
 ];
 function translateRefusal(msg) {
-  for (const [re, fa] of REFUSAL_FA) if (re.test(msg)) return fa + '\n(' + msg + ')';
+  for (const [re, fa] of REFUSAL_FA) {
+    if (re.test(msg)) return (typeof fa === 'function' ? fa() : fa) + '\n(' + msg + ')';
+  }
   return msg;
 }
 let toastTimer = null;
@@ -2021,7 +2048,7 @@ async function centerOnMark() {
 }
 
 async function teachRefMark() {
-  if (!machineState.datum_set) { alert('اول «📍 مرجع گوشه» را ثبت کنید.'); return; }
+  if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
   if (!await centerOnMark()) return;
   const d = await api('/api/refmark/set-here');
   if (d && !d.error) vInfo(`علامت مرجع ثبت شد: X=${d.gantry_cfg.mark_x_mm} Y=${d.gantry_cfg.mark_y_mm}`);
@@ -2045,7 +2072,7 @@ async function recoverDatumFromMark() {
   if (g.mark_x_mm == null || g.cam_xx == null) { vInfo('تنظیم اولیه انجام نشده: اول دوربین را کالیبره کنید و علامت مرجع را ثبت کنید.'); return; }
   vInfo('دنبال علامت مرجع در تصویر دوربین بالا...');
   const m = await settleMark();
-  if (!m) { vInfo('علامت در تصویر دیده نشد. گانتری روی علامت نیست؛ مرجع گوشه را با دست بگیرید.'); return; }
+  if (!m) { vInfo('علامت در تصویر دیده نشد. گانتری روی علامت نیست؛ ریست بزنید (یا تا تأیید سنسورها، مرجع دستی گوشه).'); return; }
   const r = await fetch('/api/datum/recover-from-mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dx_px: m.dx_px, dy_px: m.dy_px }) });
   const d = await r.json(); updateUI(d);
   if (d.error) { vInfo(translateRefusal(d.error)); return; }
@@ -2543,6 +2570,13 @@ function updateUI(s) {
         : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
     }
     renderPowerOnBar(s);
+    const lt = document.getElementById('lockText');
+    if (lt && s) {
+      lt.textContent = s.y2_locked
+        ? 'وصل (نرم‌افزاری روی ZMC، کج‌شدن تشخیص داده نمی‌شود)'
+        : 'وصل نیست';
+      lt.style.color = s.y2_locked ? 'var(--warn)' : 'var(--bad)';
+    }
   } catch (e) {}
 
   if (!s) return;
@@ -2955,7 +2989,7 @@ function addManualComponent(fromCamera) {
 
 // --- Board origin ---
 function teachBoardOrigin() {
-  if (!machineState.datum_set) { alert('اول در زبانه‌ی حرکت، «📍 مرجع گوشه» را ثبت کنید.'); return; }
+  if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول در زبانه‌ی حرکت یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول در زبانه‌ی حرکت مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
   if (!confirm(`مرکز دوربین بالا الان دقیقاً روی مبدأ برد (نقطه‌ی 0,0 فایل CAD) است؟\nموقعیت فعلی: X=${machineState.x} Y=${machineState.y}`)) return;
   const hadOrigin = !!boardOrigin;
   boardOrigin = { x: +machineState.x, y: +machineState.y };

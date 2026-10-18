@@ -3835,6 +3835,43 @@ while Y2 is linked (zero on every path, arming included). 13 cases pass; the end
 within 0.005 mm of where the simulated sensor puts it. ⚠ Same caveat as §17.8g: a simulator built
 from this repo's reading of the controller.
 
+#### 17.8i First Reset on the machine; faster search; the marker button (2026-10-18, 05:03 UTC)
+
+✓ **Reset worked on the machine** after `ae4571d` cleared `MAIN.BAS`'s limit inputs: it armed,
+homed both axes and stopped on the factory stop position (owner: *"it came exactly here and
+stopped"*). Then he asked for two things.
+
+**Faster.** The search ran at 20 mm/s. Speed costs nothing in precision here — the home is the
+point where the input clears on the 2 mm/s creep — but it does set how far an axis slides past
+the point its sensor fires, and §17.8d says that margin is unmeasured. So the search goes to
+50 mm/s with the stop made sharper instead of longer: no S-curve during the search (arming sets
+`SRAMP = 50`), `DECEL` 5000 mm/s², cancel before reading the position, `IDLE` read every fourth
+poll. Estimated slide ≈ 0.5 mm; the simulator (1 ms per command) gives 0.40 mm on both axes.
+**Every Reset now reports the slide it measured** ("past the sensor: X … mm, Y … mm", and in
+Persian in the page log), so the margin question gets data instead of guesses. The move out to
+the stop position runs at the jog speeds (X 500, Y 200 mm/s). Logged first in
+`docs/SAFETY-RESIDUALS.md` (2026-10-18, fourth).
+
+**"A button that stopped exactly on the marker."** The top camera's round-mark tools already
+existed as a three-step setup (`calibrateTopCam`, `teachRefMark`, `visionHome`). They are now one
+button, **🎯 رفتن دقیق روی نشانگر** in the motion tab: top lamp on, go to the recorded marker if
+it is not in view, centre it on the image (≤ 5 mm steps, two agreeing detections each). The
+first press, with the marker in view, calibrates the camera (1 mm in X and Y) and records the
+marker. It **positions only** — the datum stays the sensor home — and reports the marker's
+distance from where it was recorded, i.e. the sensor home's repeatability, measured. A record
+more than 2 mm off is from an older reference and is taken again.
+
+✗ **Found on the way:** `/api/datum/from-mark` called `Set-Datum` without a source, so the datum
+became `corner_manual` and every move after it was refused once sensor homing was on. Fixed
+(source `mark`); the new button does not call it.
+
+⚠ **The top lamp did not light because nothing reached the head board.** Its port on the PC
+(`Ethernet 2`, `192.168.2.100`) reads *Disconnected* — no cable or no power at the board — so
+the nozzles and valves cannot be commanded either. The server used to report the lamp ON
+regardless (unacknowledged UDP); it now checks for a live port on the board's subnet and says
+which port is down. Also seen at 05:02 UTC: the ZMC and the gantry board stopped answering the
+PC at all (ping timed out), and the server disarmed and cleared the datum as designed.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

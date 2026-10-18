@@ -43,7 +43,7 @@ function New-Sim([hashtable]$o) {
     $ppm = 500.0
     $s = @{
         t = 0.0; base = 0; wdog = 0; link = $true; ratio = -1; log = New-Object System.Collections.ArrayList
-        ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; followRedefine = [bool]$o.followRedefine
+        ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; minH = @{ 0 = 1e9; 1 = 1e9 }; followRedefine = [bool]$o.followRedefine
         darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0
         stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); deadAt = $(if ($o.deadAt) { [double]$o.deadAt } else { 1e9 })
         sensorMm = 3.0; ppm = $ppm; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
@@ -81,6 +81,7 @@ function Move-Axis([int]$a, [double]$dp) {
     }
     $rack = [Math]::Abs($sim.ax[1].p - $sim.ax[2].p) / $sim.ppm
     if ($rack -gt $sim.maxRack) { $sim.maxRack = $rack }
+    foreach ($b in 0, 1) { $h = Get-H $b; if ($h -lt $sim.minH[$b]) { $sim.minH[$b] = $h } }
 }
 function Step-Sim([double]$dt) {
     $steps = [Math]::Max(1, [int]($dt / 0.001))
@@ -199,9 +200,13 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
         redefLinked = $sim.redefLinked; armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $sim.followRedefine
         source = $machineState.datum_source; datum = $machineState.datum_set; homing = $machineState.homing_active
         invLeft = (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
+        # How far each axis went past the point its sensor fires (3 mm from the end stop), and
+        # what the server reported for it.
+        slideX = [Math]::Round($sim.sensorMm - $sim.minH[0], 3); slideY = [Math]::Round($sim.sensorMm - $sim.minH[1], 3)
+        pastX = $(if ($machineState.home_past_mm) { $machineState.home_past_mm.x } else { $null }); pastY = $(if ($machineState.home_past_mm) { $machineState.home_past_mm.y } else { $null })
     }
     $ok = & $expect $r
-    "{0,-5} {1}`n      {2}`n      x={3} y={4} (phys from home: X {5} mm, Y {6} mm) rack={7} mm crash='{8}' simT={9}s follows={10} source={11} invLeft={12} Y1-redefined-while-linked={13}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $r.result, $r.x, $r.y, $r.hx, $r.hy, $r.rack, $r.crash, $r.t, $r.follows, $r.source, $r.invLeft, $r.redefLinked
+    "{0,-5} {1}`n      {2}`n      x={3} y={4} (phys from home: X {5} mm, Y {6} mm) rack={7} mm crash='{8}' simT={9}s follows={10} source={11} invLeft={12} Y1-redefined-while-linked={13} slid past sensor X {14} / Y {15} mm" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name, $r.result, $r.x, $r.y, $r.hx, $r.hy, $r.rack, $r.crash, $r.t, $r.follows, $r.source, $r.invLeft, $r.redefLinked, $r.slideX, $r.slideY
     if (-not $ok) { $script:failures++ }
 }
 $script:failures = 0
@@ -209,8 +214,11 @@ $script:failures = 0
 # further in, so the gantry must end within 0.02 mm of 116.33 / 138 mm from the end stops.
 $good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.02 -and [Math]::Abs($r.hy - 138) -lt 0.02 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing -and $r.redefLinked -eq 0 }
 
-Run-Case "mid-travel start" @{ xStart = 300; yStart = 250 } $good
-Run-Case "far-end start (X 670, Y 510)" @{ xStart = 670; yStart = 510 } $good
+# From outside the sensors, the slide past each firing point must stay under 1 mm at the
+# search speed, and the figure the server reports must be the slide that happened.
+$fast = { param($r) (& $good $r) -and $r.slideX -lt 1.0 -and $r.slideY -lt 1.0 -and [Math]::Abs($r.pastX - $r.slideX) -lt 0.05 -and [Math]::Abs($r.pastY - $r.slideY) -lt 0.05 }
+Run-Case "mid-travel start" @{ xStart = 300; yStart = 250 } $fast
+Run-Case "far-end start (X 670, Y 510)" @{ xStart = 670; yStart = 510 } $fast
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good

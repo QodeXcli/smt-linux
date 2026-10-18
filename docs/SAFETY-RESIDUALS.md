@@ -1646,3 +1646,42 @@ could not move at all, and Y1 had the X reed as its forward limit.
   (`NoControllerSideTravelLimit` stands for both axes).
 - `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
   monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (fourth) — the home search runs 2.5× faster; the stop past the sensor is measured, not assumed
+
+The first Reset on the machine homed both axes and stopped on the factory stop position
+(owner, 05:03 UTC: *"it came exactly here and stopped"*), and the owner asked for it faster:
+*"the reset is very slow, can you make it faster, the sensors work accurately"*.
+
+The sensors' accuracy is not what limits the search speed. The home is the point where the
+input clears on the **creep** out (2 mm/s, unchanged), so precision does not depend on the
+fast approach at all. What the fast approach decides is how far the axis **slides past the
+point where its sensor fires** before it stops — and each sensor sits at its axis's mechanical
+extreme with an unmeasured margin (§17 of `docs/HARDWARE-FINDINGS.md`). So the change keeps
+that slide about where it was rather than letting it grow with speed:
+
+- `search_speed` 20 → **50 mm/s** (10000 → 25000 pulses/s at 500 pulses/mm).
+- During the search only, `SRAMP` = 0 and `DECEL` = 2,500,000 pulses/s² (5000 mm/s²), both put
+  back afterwards with `SPEED` / `ACCEL` / `DECEL`. The arm sequence sets `SRAMP = 50`; an
+  S-curve stretches every stop by about `v × SRAMP / 2` (0.5 mm from 20 mm/s if `CANCEL` honours
+  it — not confirmed for this controller), so dropping it for the search is most of the margin.
+- The fast approach now cancels **before** it reads the position (it used to read, then cancel:
+  one extra LAN round trip of travel), and checks `IDLE` every fourth poll instead of every poll.
+- Estimated slide past the firing point: ≈ 0.3 mm of link latency + ≈ 0.25 mm of deceleration
+  ≈ **0.5 mm**, against ≈ 0.3–0.8 mm for the 20 mm/s search that already ran on this machine.
+  ⚠ An estimate. **Measured now on every Reset**: the stop position minus the edge, per axis,
+  is reported in the result line ("past the sensor: X … mm, Y … mm"), so the first fast Reset
+  says what it actually did.
+- The move out to the stop position uses the jog speeds (X 500, Y 200 mm/s) instead of 200 /
+  120 mm/s. It is an ordinary move with a known endpoint inside the stroke.
+
+### ⚠ Residuals unchanged
+- ⚠⚠ The margin past each sensor is still **unmeasured**. If it is smaller than the slide, the
+  axis touches its end stop at a few mm/s. Run the first fast Reset with a hand on the E-stop,
+  and read the "past the sensor" figures it reports.
+- ⚠⚠ Nothing in the controller stops an axis on any input (see the previous entry): the search
+  is bounded by this host's polling, travel bound and timeouts, and a stalled link stalls it.
+- ⚠ Correction to the previous entry: `$axisAlarmMask` still **includes** 128 (HOLD). The line
+  "it had treated 128 as an alarm" describes the old value; the corrected value keeps it.
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.

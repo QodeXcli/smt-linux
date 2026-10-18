@@ -94,6 +94,29 @@ function Send-Head-Udp([string]$cmd) {
     }
 }
 
+# The vendor boards acknowledge nothing, so whether this PC has a live network port on the
+# board's subnet is the one thing the server can know about their link: a datagram sent to a
+# subnet with no live port is lost without an error. Returns "" when a port on that /24 is up,
+# otherwise why not; $null when the check itself could not run.
+function Get-BoardPortProblem([string]$ip) {
+    try {
+        $prefix = $ip.Substring(0, $ip.LastIndexOf('.') + 1)
+        $down = @()
+        foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+            foreach ($u in $nic.GetIPProperties().UnicastAddresses) {
+                if ($u.Address.AddressFamily -eq 'InterNetwork' -and $u.Address.ToString().StartsWith($prefix)) {
+                    # "Unknown" is not evidence of a dead port: only a port reported down refuses.
+                    if ($nic.OperationalStatus -eq 'Up' -or $nic.OperationalStatus -eq 'Unknown') { return "" }
+                    $down += ("'" + $nic.Name + "' (" + $u.Address + ") is " + $nic.OperationalStatus)
+                }
+            }
+        }
+        if ($down.Count -gt 0) { return ("this PC's network port for $ip, " + ($down -join ", ") + ": no cable, or the board is off") }
+        # Windows shows no address on a port with no cable, so this is usually the same thing.
+        return ("this PC has no live network port on ${prefix}x (a port with no cable shows no address), so nothing reaches $ip")
+    } catch { return $null }
+}
+
 function Send-Gantry-Udp([string]$cmd) {
     try {
         $udp = New-Object System.Net.Sockets.UdpClient
@@ -497,10 +520,14 @@ $homingCfg = @{
     # stops, with a travel bound larger than either stroke.
     x_home_dir = 1
     y_home_dir = -1
-    # Search and creep speeds, in pulses/s on the wire (500 pulses/mm today). The search is
-    # slow on purpose: the owner says each home sensor fires at the mechanical extreme, so
-    # the room to decelerate past it is unmeasured and may be none.
-    search_speed = 10000             # 20 mm/s
+    # Search and creep speeds, in pulses/s on the wire (500 pulses/mm today). The home is
+    # where the input clears on the CREEP, so precision depends on creep_speed only. The
+    # search speed decides how far an axis slides past the point its sensor fires, and the
+    # owner says each sensor sits at the mechanical extreme with a margin nobody has measured.
+    # Raised 20 -> 50 mm/s on 2026-10-18 at the owner's request, with the stop made sharper
+    # (no S-curve, cancel before reading, Invoke-AxisHome) so the slide stays ~0.5 mm, and
+    # every Reset now reports the slide it measured (docs/SAFETY-RESIDUALS.md, fourth entry).
+    search_speed = 25000             # 50 mm/s
     creep_speed = 1000               # 2 mm/s
     # Upper cap on the search travel. The bound actually used is the axis stroke + 20 mm,
     # whichever is smaller: a bound longer than the stroke bounds nothing.
@@ -999,25 +1026,38 @@ function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeL
 }
 
 # Watch one home input while a MOVE runs on its axis, as fast as the link answers - no sleep:
-# at 20 mm/s every 5 ms of delay is another 0.1 mm past a sensor that sits at the end stop.
+# at 50 mm/s every 5 ms of delay is another 0.25 mm past a sensor that sits at the end stop.
 # The moment the input reads the wanted state, the axis position is read and the move is
 # cancelled (it decelerates; Y2 follows Y1 through it). STOP from the page is served
 # throughout. Returns @{ how = "edge"; pos = DPOS at the edge } or how = "ended" (the move
 # ran out first), "stopped", "lost" (the controller stopped answering) or "timeout".
 function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [bool]$wantBlocked, [int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $polls = 0
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         $v = Zmc-Exec ("?IN(" + $datumIn + ")")
         # A search that cannot see its sensor must not keep moving.
         if (-not ($v -match '^-?\d+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
         if (([int]$v -eq $activeLevel) -eq $wantBlocked) {
-            $p = Zmc-Exec "?DPOS($axis)"
-            Zmc-Exec "BASE($axis)" | Out-Null
-            Zmc-Exec "CANCEL(2)" | Out-Null
+            if ($wantBlocked) {
+                # Fast approach: every round trip before the cancel is travel past the sensor,
+                # so cancel first. This position is not the home; it only says where it stopped.
+                Zmc-Exec "BASE($axis)" | Out-Null
+                Zmc-Exec "CANCEL(2)" | Out-Null
+                $p = Zmc-Exec "?DPOS($axis)"
+            } else {
+                # Creep: this reading IS the home, so it is taken before anything else.
+                $p = Zmc-Exec "?DPOS($axis)"
+                Zmc-Exec "BASE($axis)" | Out-Null
+                Zmc-Exec "CANCEL(2)" | Out-Null
+            }
             if (-not ($p -match '^-?[\d.]+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
             return @{ how = "edge"; pos = [double]$p }
         }
-        if ((Zmc-Exec "?IDLE($axis)") -eq "-1") { return @{ how = "ended" } }
+        # IDLE only catches a move that ran out without meeting the sensor, so it is read every
+        # fourth poll: each read is another round trip between two looks at the sensor.
+        $polls++
+        if (($polls % 4) -eq 0 -and (Zmc-Exec "?IDLE($axis)") -eq "-1") { return @{ how = "ended" } }
         if (Test-StopRequested) { return @{ how = "stopped" } }
     }
     Zmc-Exec "RAPIDSTOP(2)" | Out-Null
@@ -1047,10 +1087,10 @@ function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel,
     $level = [int]$activeLevel
     Zmc-Exec "BASE($axis)" | Out-Null
 
-    # This routine changes the axis's SPEED, ACCEL and DECEL; they are put back afterwards, or
-    # the next jog would crawl at the search speed.
+    # This routine changes the axis's SPEED, ACCEL, DECEL and SRAMP; they are put back
+    # afterwards, or the next jog would crawl at the search speed.
     $saved = @{}
-    foreach ($p in 'SPEED', 'ACCEL', 'DECEL') {
+    foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'SRAMP') {
         $v = Zmc-Exec ("?" + $p + "(" + $axis + ")")
         if ($v -match '^\d+(\.\d+)?$') { $saved[$p] = $v }
     }
@@ -1063,9 +1103,12 @@ function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel,
         if (-not ($raw -match '^-?\d+$')) { return @{ err = "Axis ${axis}: could not read home input $datumIn (answer: '$raw')." } }
         Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
         # Explicit, so the stop past a sensor that sits at the mechanical extreme is set here
-        # and not by whatever the last jog left behind: from 20 mm/s it stops in ~0.1 mm.
-        Zmc-Exec "ACCEL=500000" | Out-Null
-        Zmc-Exec "DECEL=1000000" | Out-Null
+        # and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s in 0.25 mm.
+        # No S-curve: arming sets SRAMP=50, which would stretch that stop by ~v*SRAMP/2
+        # (another 1.25 mm at 50 mm/s) if CANCEL honours it.
+        Zmc-Exec "ACCEL=1000000" | Out-Null
+        Zmc-Exec "DECEL=2500000" | Out-Null
+        Zmc-Exec "SRAMP=0" | Out-Null
 
         # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
         if ([int]$raw -eq $level) {
@@ -1090,9 +1133,11 @@ function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel,
         }
         $err = Wait-IdleServingStop 5000 "stopping on the home sensor"
         if ($err) { return @{ err = $err } }
+        # Where it came to rest: against the edge found below, how far it slid past the sensor.
+        $stopPos = Zmc-Exec "?DPOS($axis)"
 
         # 2. Back out, slowly. Where the input reads clear again is home: at 2 mm/s one poll
-        #    of the link is a few micrometres, against ~0.1 mm for the fast approach.
+        #    of the link is a few micrometres, against ~0.5 mm of slide on the fast approach.
         $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $pulsesPerMm)
         Zmc-Exec "BASE($axis)" | Out-Null
         Zmc-Exec ("SPEED=" + $homingCfg.creep_speed) | Out-Null
@@ -1113,7 +1158,9 @@ function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel,
         if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
             return @{ err = ("Axis $axis ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
         }
-        return @{ err = ""; edge = $r.pos }
+        $past = $null
+        if ($stopPos -match '^-?[\d.]+$') { $past = [Math]::Round([Math]::Abs([double]$stopPos - $r.pos) / $pulsesPerMm, 2) }
+        return @{ err = ""; edge = $r.pos; past_mm = $past }
     } finally {
         Zmc-Exec "BASE($axis)" | Out-Null
         foreach ($p in $saved.Keys) { Zmc-Exec ($p + "=" + $saved[$p]) | Out-Null }
@@ -1604,7 +1651,9 @@ while ($listener.IsListening) {
             Sync-Hardware-State
             $ex = [Math]::Round([double]$machineState.x - $gantryCfg.mark_x_mm, 3)
             $ey = [Math]::Round([double]$machineState.y - $gantryCfg.mark_y_mm, 3)
-            Set-Datum $gantryCfg.mark_x_mm $gantryCfg.mark_y_mm
+            # "mark", not the default "corner_manual": with that default every move after a
+            # refinement was refused as a hand-pushed datum once sensor homing was on.
+            Set-Datum $gantryCfg.mark_x_mm $gantryCfg.mark_y_mm "mark"
             Sync-Hardware-State
             $machineState.last = "Datum refined on the reference mark (correction X $ex mm, Y $ey mm)"
             Send-Json $machineState
@@ -1923,12 +1972,14 @@ while ($listener.IsListening) {
             }
 
             # 5. Out to the factory stop position: X first, then Y, each waited for.
+            # At the jog speeds (arming's X 250000 / Y 100000 pulses/s): an ordinary move with a
+            # known endpoint inside the stroke, not a search.
             $machineState.last = "Homing: moving to the stop position..."
-            Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+            Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=250000" | Out-Null
             Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
             $err = Wait-IdleServingStop 30000 "the X move to the stop position"
             if (-not $err) {
-                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=60000" | Out-Null
+                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
                 Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
                 $err = Wait-IdleServingStop 30000 "the Y move to the stop position"
             }
@@ -1936,7 +1987,8 @@ while ($listener.IsListening) {
 
             $machineState.homing_active = $false
             Sync-Hardware-State
-            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + "). The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
+            $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
+            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + "). Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
             Send-Json $machineState
             continue
         }
@@ -2247,6 +2299,11 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/camera/light") {
             $cam = $request.QueryString["cam"].ToLower()
             $state = [int]($request.QueryString["state"]) # 1 = ON, 0 = OFF
+            # Unacknowledged UDP: a lamp command into a dead port used to report ON. Say so instead.
+            $portProblem = ""
+            if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") { $portProblem = Get-BoardPortProblem $HeadIp }
+            if (-not $portProblem -and ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")) { $portProblem = Get-BoardPortProblem $GantryIp }
+            if ($portProblem) { Send-Refusal ("Camera lamp command not delivered: " + $portProblem + "."); continue }
             if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") {
                 $cmd = if ($state -eq 1) { "1025q" } else { "1025k" }
                 Send-Head-Udp $cmd

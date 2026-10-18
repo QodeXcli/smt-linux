@@ -1080,21 +1080,14 @@
           <button class="btn" onclick="setParkHere()" style="font-size:12px">ثبت این‌جا به‌عنوان پارک</button>
         </div>
         <div style="margin-top:10px;padding:10px;border:1px solid var(--border);border-radius:8px;background:#0c1117">
-          <b style="font-size:13px">🎯 مرجع دقیق با دوربین بالا</b>
+          <b style="font-size:13px">🎯 نشانگر دوربین بالا</b>
           <div style="display:flex;gap:10px;margin-top:8px;flex-wrap:wrap">
             <div style="position:relative;width:240px;aspect-ratio:3/2;background:#000;border-radius:6px;overflow:hidden">
               <img data-stream="top" style="width:100%;height:100%;object-fit:contain" alt="دوربین بالا">
             </div>
             <div style="flex:1;min-width:180px;display:flex;flex-direction:column;gap:6px">
-              <button class="btn btn-go" onclick="visionHome()">🎯 دقیق کردن مرجع با دوربین</button>
-              <span class="note" id="vhomeInfo">بعد از ریست (یا تا تأیید سنسورها، مرجع دستی گوشه) و ARM بزنید.</span>
-              <details><summary class="note" style="cursor:pointer">تنظیم اولیه (یک بار)</summary>
-                <div style="display:flex;flex-direction:column;gap:6px;margin-top:6px">
-                  <span class="note">۱) دوربین را با جوگ روی یک علامت گرد ثابت روی بدنه ببرید.</span>
-                  <button class="btn" onclick="calibrateTopCam()">۲) کالیبره‌ی دوربین (۱ mm در X و Y حرکت می‌کند)</button>
-                  <button class="btn" onclick="teachRefMark()">۳) ثبت علامت مرجع</button>
-                </div>
-              </details>
+              <button data-motion class="btn btn-go" onclick="goToMarker()">🎯 رفتن دقیق روی نشانگر</button>
+              <span class="note" id="vhomeInfo">بعد از ریست بزنید: چراغ بالا روشن می‌شود، گانتری سر نشانگر می‌رود و آن‌قدر جابه‌جا می‌شود که نشانگر درست وسط تصویر بنشیند. بار اول نشانگر باید در تصویر باشد؛ همان بار دوربین را خودش کالیبره می‌کند (۱ میلی‌متر در X و Y) و جای نشانگر را ثبت می‌کند.</span>
             </div>
           </div>
         </div>
@@ -1554,7 +1547,9 @@ async function pressReset() {
   if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، نازل‌ها بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
-  if (r) logAction(r.last || 'ریست انجام شد.');
+  // How far each axis slid past its sensor before stopping: the margin the search speed uses.
+  if (r && !r.error && r.home_past_mm) logAction(`ریست شد. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر.`);
+  else if (r) logAction(r.last || 'ریست انجام شد.');
 }
 
 // The sensor check, as one press. The controller still has to SEE each input change - a
@@ -1755,6 +1750,8 @@ const REFUSAL_FA = [
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
+  [/Camera lamp command not delivered: .*192\.168\.2\./, 'فرمان چراغ دوربین بالا به برد هد نرسید: پورت شبکهٔ کامپیوتر که به برد هد (192.168.2.116) می‌رود وصل نیست. کابل شبکهٔ برد هد و روشن بودن آن را چک کنید؛ تا وصل نشود نازل‌ها و وکیوم هم فرمان نمی‌گیرند.'],
+  [/Camera lamp command not delivered/, 'فرمان چراغ دوربین پایین به برد گانتری نرسید: پورت شبکهٔ کامپیوتر که به برد گانتری (192.168.1.116) می‌رود وصل نیست. کابل و برق برد را چک کنید.'],
   [/Armed, but the gantry is not live/, 'ARM شد ولی درایوهای گانتری روشن نشدند. علت در پیغام انگلیسی پایین است.'],
   // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
   // translateRefusal, so this line says what to DO and never restates them - a hard-coded
@@ -2089,20 +2086,24 @@ async function jogMm(axis, mm) {
 }
 function vInfo(t) { const e = document.getElementById('vhomeInfo'); if (e) e.textContent = t; logAction(t); }
 
+const MARK_NOT_SEEN = 'نشانگر در تصویر دوربین بالا دیده نمی‌شود. چراغ بالا روشن است؟ اگر هست، دوربین را با جوگ روی نشانگر ببرید و دوباره بزنید.';
+
+// Camera scale and orientation from the marker itself: 1 mm in X, back, 1 mm in Y, back.
+// Returns true when stored. Run by goToMarker the first time, with the marker in view.
 async function calibrateTopCam() {
-  if (!confirm('علامت گرد زیر دوربین است؟ گانتری ۱ میلی‌متر در X و ۱ میلی‌متر در Y حرکت می‌کند و برمی‌گردد.')) return;
-  const p0 = await settleMark(); if (!p0) { vInfo('علامت در تصویر پیدا نشد.'); return; }
-  if (!await jogMm('x', 1)) return;
+  const p0 = await settleMark(); if (!p0) { vInfo(MARK_NOT_SEEN); return false; }
+  if (!await jogMm('x', 1)) return false;
   const p1 = await settleMark(); await jogMm('x', -1);
-  if (!await jogMm('y', 1)) return;
+  if (!await jogMm('y', 1)) return false;
   const p2 = await settleMark(); await jogMm('y', -1);
-  if (!p1 || !p2) { vInfo('کالیبره ناموفق: علامت در یکی از حالت‌ها دیده نشد.'); return; }
+  if (!p1 || !p2) { vInfo('کالیبره ناموفق: نشانگر در یکی از حالت‌ها دیده نشد.'); return false; }
   const cal = { xx: p1.dx_px - p0.dx_px, xy: p1.dy_px - p0.dy_px, yx: p2.dx_px - p0.dx_px, yy: p2.dy_px - p0.dy_px };
-  if (Math.hypot(cal.xx, cal.xy) < 3 || Math.hypot(cal.yx, cal.yy) < 3) { vInfo('کالیبره ناموفق: جابه‌جایی تصویر خیلی کم بود.'); return; }
+  if (Math.hypot(cal.xx, cal.xy) < 3 || Math.hypot(cal.yx, cal.yy) < 3) { vInfo('کالیبره ناموفق: جابه‌جایی تصویر خیلی کم بود.'); return false; }
   const r = await fetch('/api/topcam/cal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) });
   const d = await r.json(); updateUI(d);
-  if (d.error) { showToast(translateRefusal(d.error)); return; }
-  vInfo(`کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px، ۱ mm Y = ${Math.hypot(cal.yx, cal.yy).toFixed(1)} px`);
+  if (d.error) { showToast(translateRefusal(d.error)); return false; }
+  vInfo(`دوربین کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px، ۱ mm Y = ${Math.hypot(cal.yx, cal.yy).toFixed(1)} px`);
+  return true;
 }
 
 // Move the gantry until the mark sits on the image centre. Returns true when centred.
@@ -2112,7 +2113,7 @@ async function centerOnMark() {
   const det = g.cam_xx * g.cam_yy - g.cam_yx * g.cam_xy;
   for (let i = 0; i < 8; i++) {
     const m = await settleMark();
-    if (!m) { vInfo('علامت در تصویر پیدا نشد.'); return false; }
+    if (!m) { vInfo(MARK_NOT_SEEN); return false; }
     if (Math.hypot(m.dx_px, m.dy_px) < 1.5) return true;
     // shift (px) = mx * (xx, xy) + my * (yx, yy); we want shift = -(dx, dy).
     const tx = -m.dx_px, ty = -m.dy_px;
@@ -2125,22 +2126,42 @@ async function centerOnMark() {
   return false;
 }
 
-async function teachRefMark() {
-  if (!machineState.datum_set) { alert(switchHomeOn() ? 'اول یک بار «⟲ ریست» را بزنید تا گانتری Home شود.' : 'اول مرجع بگیرید: سنسورها هنوز تأیید نشده‌اند، پس فعلاً «📍 مرجع دستی گوشه».'); return; }
-  if (!await centerOnMark()) return;
-  const d = await api('/api/refmark/set-here');
-  if (d && !d.error) vInfo(`علامت مرجع ثبت شد: X=${d.gantry_cfg.mark_x_mm} Y=${d.gantry_cfg.mark_y_mm}`);
-}
-
-async function visionHome() {
+// "There used to be a button that stopped exactly on this marker" (owner, 2026-10-18). One
+// press: top lamp on; if the marker is not in view, go to where it was recorded; then move
+// until it sits on the image centre. The first time, the marker must be in view: the press
+// then calibrates the camera (1 mm in X and Y) and records where the marker is.
+// It positions only - the datum stays the sensor home - and says how far the marker sat from
+// where it was recorded, which is the sensor home's repeatability, measured.
+async function goToMarker() {
+  if (!machineState.datum_set) { vInfo('اول «⟲ ریست» را بزنید تا گانتری Home شود.'); return; }
+  if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
   const g = machineState.gantry_cfg || {};
-  if (g.mark_x_mm == null || g.cam_xx == null) { vInfo('تنظیم اولیه انجام نشده (کالیبره‌ی دوربین و ثبت علامت).'); return; }
-  vInfo('رفتن روی علامت مرجع...');
-  const r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
-  if (!r || r.error) return;
+  const taught = g.mark_x_mm != null;
+  if (!await settleMark()) {
+    if (!taught) { vInfo('بار اول: ' + MARK_NOT_SEEN); return; }
+    vInfo('رفتن سر نشانگر...');
+    const r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
+    if (!r || r.error) return;
+  }
+  if ((machineState.gantry_cfg || {}).cam_xx == null) {
+    vInfo('بار اول: کالیبره‌ی دوربین بالا (۱ میلی‌متر در X و Y و برگشت)...');
+    if (!await calibrateTopCam()) return;
+  }
+  vInfo('نشاندن نشانگر وسط تصویر...');
   if (!await centerOnMark()) return;
-  const d = await api('/api/datum/from-mark');
-  if (d && !d.error) vInfo('✅ ' + d.last);
+  const s = await waitUntilStopped(5000);
+  if (!s) return;
+  const ex = taught ? s.x - g.mark_x_mm : 0, ey = taught ? s.y - g.mark_y_mm : 0;
+  // More than 2 mm from where it was recorded is not the home's scatter: the record is from
+  // an older reference (the hand-pushed corner), so it is taken again here.
+  if (!taught || Math.hypot(ex, ey) > 2) {
+    const d = await api('/api/refmark/set-here');
+    if (!d || d.error) return;
+    vInfo(`✅ روی نشانگر است و جایش ثبت شد (X ${d.gantry_cfg.mark_x_mm}، Y ${d.gantry_cfg.mark_y_mm})` +
+      (taught ? `؛ جای قبلی ${ex.toFixed(2)} / ${ey.toFixed(2)} میلی‌متر دورتر و از مرجع قدیمی بود.` : '. از این به بعد همین دکمه مستقیم سر آن می‌رود.'));
+    return;
+  }
+  vInfo(`✅ روی نشانگر است. فاصله با جای ثبت‌شده: X ${ex.toFixed(2)}، Y ${ey.toFixed(2)} میلی‌متر.`);
 }
 
 // Recover the datum after a power-on without moving: the top camera looks at the fixed

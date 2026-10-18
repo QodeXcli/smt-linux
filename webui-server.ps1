@@ -515,7 +515,12 @@ if (Test-Path $stateFile) {
             foreach ($k in @("x_input_confirmed", "y1_input_confirmed")) {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [bool]$loaded.homing.$k }
             }
-            foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_limit_in', 'y_limit_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
+            # A home input number is taken from the file only once the sensor check has proven it
+            # on the wire. An unproven number in the file is a leftover (2026-10-18: a saved
+            # IN10/IN11 silently overrode the IN0/IN1 decision in code).
+            if ($homingCfg.x_input_confirmed -and $null -ne $loaded.homing.x_datum_in) { $homingCfg.x_datum_in = [int]$loaded.homing.x_datum_in }
+            if ($homingCfg.y1_input_confirmed -and $null -ne $loaded.homing.y1_datum_in) { $homingCfg.y1_datum_in = [int]$loaded.homing.y1_datum_in }
+            foreach ($k in 'x_limit_in', 'y_limit_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
             }
             foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm', 'x_stop_from_home_mm', 'y_stop_from_home_mm') {
@@ -1430,7 +1435,11 @@ while ($listener.IsListening) {
                 continue
             }
             if ($changed[0] -ne $want) {
-                Send-Refusal ("Input " + $changed[0] + " changed, not " + $want + ". The $axis home sensor is on input " + $changed[0] + " - put that number in homing." + $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" }) + " and run the check again.")
+                # Exactly one input changed, so this is where the sensor is. Adopt that number,
+                # but do NOT confirm it: the check has to be run again against the new number.
+                $key = $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" })
+                $homingCfg[$key] = [int]$changed[0]
+                Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the two-step check once more to confirm it.")
                 continue
             }
             if ($axis -eq "x") { $homingCfg.x_input_confirmed = $true } else { $homingCfg.y1_input_confirmed = $true }

@@ -10,11 +10,15 @@ SMT Industrial Dual-Camera Video & Micron Calibration Service
   * Sub-Micron Nozzle Tip Computer Vision Auto-Centering (0201 Ready)
   * Concentric 10um, 25um, 50um, 100um Reticle Overlay
   * Hardware UDP Red LED Lights (1025q/k & 10190q/k)
+  * /api/v2: read-only measurements on fresh full-resolution RAW frames, with the camera's
+    serial, pixel format and frame age checked (plan0201 section 5.1)
 """
 
 import sys
 import os
 import time
+import math
+import re
 import socket
 import threading
 import json
@@ -29,6 +33,17 @@ try:
     from MvCameraControl_class import *
 except Exception as e:
     print(f"Error importing MvCameraControl: {e}")
+
+# The pure vision maths (dot plates, nozzle tips). Guarded like the SDK import above: if it is
+# missing or broken, the streams and every existing endpoint keep working and only /api/v2
+# answers, with "vision_unavailable" and the import error.
+VCORE_ERROR = None
+try:
+    import vision_core as vcore
+except Exception as e:
+    vcore = None
+    VCORE_ERROR = f"{type(e).__name__}: {e}"
+    print(f"Error importing vision_core: {e}")
 
 PORT = 8082
 HEAD_IP = "192.168.2.116"
@@ -46,7 +61,8 @@ camera_state = {
         "frame": None, 
         "fps": 0, 
         "model": "MV-CB060-10GM-S-W", 
-        "light": False
+        "light": False,
+        "serial": None      # read from the device at open; None = not read (yet)
     },
     "bottom": {
         "online": False, 
@@ -55,7 +71,9 @@ camera_state = {
         "fps": 0, 
         "model": "MV-CU013-A0UM", 
         "light": False,
-        "offset": {"detected": False, "dx_um": 0.0, "dy_um": 0.0, "radius_um": 0.0}
+        "serial": None,
+        "offset": {"detected": False, "dx_um": 0.0, "dy_um": 0.0, "radius_um": 0.0},
+        "offset_t": None    # time.monotonic() of the frame `offset` was measured on
     }
 }
 
@@ -385,6 +403,193 @@ def set_camera_light(target, state_on):
         send_udp(GANTRY_IP, GANTRY_PORT, cmd)
         camera_state["bottom"]["light"] = state_on
 
+# =======================================================================================
+# Raw frames for measurement (plan0201: the /api/v2 endpoints)
+# =======================================================================================
+# Everything above this point that looks at an image looks at the PREVIEW: downscaled
+# (960x640 / 640x512), with the operator's contrast and brightness applied, and overwritten
+# every frame whether anybody looked at it or not. A measurement needs the opposite on every
+# count:
+#   * the FULL-RESOLUTION RAW frame, taken before convertScaleAbs, so a slider moved for a
+#     better view never moves a measured centre;
+#   * a frame whose exposure BEGAN AFTER the request, so a gantry that has just stopped is not
+#     measured from an image taken while it was still on its way;
+#   * the frame's identity - sequence number, device frame number, size, pixel format, and the
+#     serial of the camera it came from - so a result can name the image it was taken from and
+#     refuse an image it cannot decode or a camera it was not calibrated with.
+# FrameSlot provides the first two; _frame_meta and _dev_serial the third.
+#
+# WARNING What is NOT claimed here:
+#   * "Fresh" means the exposure began after the request reached THIS service. It does not
+#     mean the machine had stopped: the head board acknowledges neither Z nor R, so the page
+#     waits a fixed time after those and the measurement then requires the image to be steady
+#     over several frames (not_settled).
+#   * Even that holds only while the grab loop keeps up with the camera. Frames are counted when
+#     the SDK HANDS them over; a frame the SDK had queued (its image node count is not set
+#     here) was exposed before it was handed over, so a backlog deeper than `skip` frames would
+#     pass an old image as fresh. Nothing here measures the backlog: the settle check - several
+#     frames that must agree - is what catches an image taken while the gantry was still moving.
+#   * The SDK field names read here (MV_FRAME_OUT_INFO_EX nFrameNum, nHostTimeStamp,
+#     enPixelType, nFrameLen; MV_CC_DEVICE_INFO SpecialInfo.stGigEInfo / stUsb3VInfo
+#     .chSerialNumber) are inferred from the MVS Python samples, not checked against the
+#     MvImport on the machine PC. Each is read on its own and reports None - "unknown" - when it
+#     is missing; nothing here can raise in the grab thread and take the live preview down.
+#   * Nothing here moves or stops the machine. A measurement feeds a correction the page then
+#     applies with the standing residuals: a single-channel E-stop that needs a person, no
+#     external device monitoring, no guard interlock, nothing that detects Y1/Y2 racking, and
+#     travel limits that exist only as a host-side check.
+
+PIXEL_MONO8 = 0x01080001    # PixelType_Gvsp_Mono8 (GenICam PFNC): the only format decoded here
+
+
+class FrameSlot:
+    """The raw frames of one camera, handed from its grab thread to the HTTP threads.
+
+    The grab thread calls publish() for every frame with the raw image and its metadata.
+    publish() is a counter increment unless a request is waiting in fresh(): only then is the
+    image copied (what the grab loop hands in is a view into the SDK buffer that the next grab
+    overwrites), so a camera nobody measures costs nothing extra.
+
+    fresh(n, skip) returns n frames the SDK handed over after the call: the frame that was in
+    flight when the request arrived is dropped (skip=1), so the first frame returned has
+    seq >= seq_at_request + 2 (plan0201 section 3). Their exposure began after the call only
+    while the grab loop keeps up with the camera - see the WARNING above.
+
+    It returns None - camera_stale - when no frame is DELIVERED within `timeout` seconds of the
+    call or of the previous delivered frame. A slow camera (long exposure) is therefore not
+    mistaken for a dead one, however many frames are asked for. A frame that arrives but cannot
+    be copied (publish records the fault) is no frame: it does not restart the clock, so a copy
+    that keeps failing ends the request as camera_stale instead of holding it for as long as
+    the camera keeps sending. The wait is bounded: at most n + skip + 1 deliveries can each
+    restart the clock.
+    """
+
+    KEEP = 8    # frames held while someone waits; fresh() never asks for more than this
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.seq = 0            # frames published so far (survives reconnects)
+        self.delivered = 0      # frames copied and handed to waiters so far
+        self.want = 0           # requests waiting in fresh()
+        self.frames = []        # (seq, image copy, meta), only while want > 0
+        self.t_last = None      # time.monotonic() of the last publish
+        self.meta = {}          # metadata of the last frame published
+        self.fault = None       # the last exception the grab thread's hook swallowed
+
+    def publish(self, img, meta):
+        t = time.monotonic()
+        with self.cond:
+            self.seq += 1
+            seq = self.seq
+            meta = dict(meta, seq=seq, t=t)
+            self.t_last = t
+            self.meta = meta
+            wanted = self.want > 0
+            if not wanted:
+                # Wake nobody, copy nothing. A waiter that registers after this point asked
+                # for a later frame anyway (its first seq is this one + 2).
+                return
+        try:
+            frame = img.copy()  # outside the lock: the HTTP threads are not held up by it
+        except Exception as e:
+            # A 6 MB copy can fail (MemoryError). The frame is then not delivered - it does not
+            # restart a waiter's clock - and the fault is recorded, never raised: the grab
+            # thread must keep the preview running.
+            self.fault = f"{type(e).__name__}: {e}"
+            return
+        with self.cond:
+            if self.want > 0:
+                self.frames.append((seq, frame, meta))
+                del self.frames[:-self.KEEP]
+                self.delivered += 1
+            self.cond.notify_all()
+
+    def fresh(self, n=1, skip=1, timeout=1.5):
+        n = max(1, min(int(n), self.KEEP))
+        with self.cond:
+            first = self.seq + 1 + int(skip)
+            self.want += 1
+
+            def enough():
+                return sum(1 for f in self.frames if f[0] >= first) >= n
+
+            try:
+                while not enough():
+                    # Wait for the frames, or for any newer DELIVERED frame: each delivery
+                    # restarts the clock. A frame counted in seq whose copy failed never is,
+                    # so it cannot keep this wait alive.
+                    seen = self.delivered
+                    if not self.cond.wait_for(lambda: enough() or self.delivered > seen, timeout):
+                        return None
+                return [f for f in self.frames if f[0] >= first][:n]
+            finally:
+                self.want -= 1
+                if not self.want:
+                    self.frames = []
+
+    def snapshot(self):
+        """(seq, t_last, meta of the last frame), read together."""
+        with self.cond:
+            return self.seq, self.t_last, dict(self.meta)
+
+
+frame_slots = {"top": FrameSlot(), "bottom": FrameSlot()}
+
+
+def _frame_meta(frame_info, w, h, cam_key, serial=None):
+    """What a measurement needs to know about one grabbed frame. Never raises.
+
+    Mono8 holds when the SDK says PixelType_Gvsp_Mono8; when the pixel type field is absent,
+    when the frame is exactly w*h bytes long; when both are absent it is None - unknown - and
+    the v2 endpoints refuse the frame (pixel_format) rather than decode bytes they cannot vouch
+    for. The grab loop reads w*h bytes whatever the format, so a Mono10/12 frame read as Mono8 is
+    a garbage image that would still "measure". `serial` is the serial of the camera the grab
+    loop opened (None = could not be read), carried by every frame so a frame names its camera."""
+    def field(name):
+        try:
+            return int(getattr(frame_info, name))
+        except Exception:
+            return None
+
+    meta = {"cam": cam_key, "serial": serial, "w": None, "h": None, "frame_num": field("nFrameNum"),
+            "host_ts": field("nHostTimeStamp"), "pixel_type": field("enPixelType"),
+            "frame_len": field("nFrameLen"), "exposure": None, "gain": None, "mono8": None}
+    try:
+        meta["w"], meta["h"] = int(w), int(h)
+        st = cam_settings.get(cam_key) or {}
+        meta["exposure"], meta["gain"] = st.get("exposure"), st.get("gain")
+        if meta["pixel_type"] is not None:
+            meta["mono8"] = meta["pixel_type"] == PIXEL_MONO8
+        elif meta["frame_len"] is not None:
+            meta["mono8"] = meta["frame_len"] == meta["w"] * meta["h"]
+    except Exception:
+        pass
+    return meta
+
+
+def _dev_serial(stDevInfo, dev_type):
+    """The camera's serial number from its enumeration record, or None when it cannot be read.
+
+    GigE: SpecialInfo.stGigEInfo.chSerialNumber; USB3: SpecialInfo.stUsb3VInfo.chSerialNumber;
+    both NUL-terminated byte arrays (names from the MVS samples, inferred - see the WARNING
+    above). A serial that cannot be read is None, never a guess: the identity check then has
+    nothing to compare and says so."""
+    try:
+        special = stDevInfo.SpecialInfo
+        info = special.stGigEInfo if dev_type == MV_GIGE_DEVICE else special.stUsb3VInfo
+        raw = info.chSerialNumber
+        chars = []
+        for c in raw:
+            c = ord(c) if isinstance(c, (str, bytes)) else int(c)
+            if c == 0:
+                break
+            chars.append(chr(c))
+        serial = "".join(chars).strip()
+        return serial or None
+    except Exception:
+        return None
+
+
 class CameraWorker(threading.Thread):
     def __init__(self, dev_type, cam_key, index):
         super().__init__(daemon=True)
@@ -414,24 +619,38 @@ class CameraWorker(threading.Thread):
             return
 
         stDevInfo = cast(dev_list.pDeviceInfo[0], POINTER(MV_CC_DEVICE_INFO)).contents
+        # Identity: which physical camera this is. Read from the enumeration record now and
+        # published once the camera is open, so a calibration can be checked against it.
+        serial = _dev_serial(stDevInfo, self.dev_type)
         ret = cam.MV_CC_CreateHandle(stDevInfo)
         if ret != 0:
             time.sleep(1)
             return
 
-        ret = cam.MV_CC_OpenDevice(MV_ACCESS_Exclusive, 0)
-        if ret != 0:
-            cam.MV_CC_DestroyHandle()
+        # Whatever ends the grab - a failed open, the worker stopping, or an exception anywhere
+        # in the loop - the camera is released here. Before this, an exception skipped the
+        # release: run() reconnected while the device was still opened EXCLUSIVELY by a handle
+        # nobody held any more, and an exclusive open of a device already open is refused.
+        opened = grabbing = False
+        try:
+            opened = cam.MV_CC_OpenDevice(MV_ACCESS_Exclusive, 0) == 0
+            if opened:
+                grabbing = cam.MV_CC_StartGrabbing() == 0
+            if grabbing:
+                self.grab_frames(cam, serial)
+        finally:
+            steps = ([cam.MV_CC_StopGrabbing] if grabbing else []) + \
+                    ([cam.MV_CC_CloseDevice] if opened else []) + [cam.MV_CC_DestroyHandle]
+            for step in steps:
+                try:
+                    step()
+                except Exception:
+                    pass
+        if not grabbing:
             time.sleep(1)
-            return
 
-        ret = cam.MV_CC_StartGrabbing()
-        if ret != 0:
-            cam.MV_CC_CloseDevice()
-            cam.MV_CC_DestroyHandle()
-            time.sleep(1)
-            return
-
+    def grab_frames(self, cam, serial):
+        camera_state[self.cam_key]["serial"] = serial
         camera_state[self.cam_key]["online"] = True
         print(f"[{self.cam_key.upper()} CAMERA] Online & Grabbing frames...")
         cam_settings[self.cam_key]["dirty"] = True   # re-apply after every (re)connect
@@ -452,6 +671,13 @@ class CameraWorker(threading.Thread):
                 
                 img_data = np.frombuffer(data_buf, dtype=np.uint8, count=w * h)
                 img = img_data.reshape((h, w))
+                # Measurements take the RAW frame - here, before the contrast and brightness
+                # below - and it is copied only while a request is waiting for one. A fault in
+                # this hook is recorded, never raised: it must not take the preview down.
+                try:
+                    frame_slots[self.cam_key].publish(img, _frame_meta(frame_info, w, h, self.cam_key, serial))
+                except Exception as e:
+                    frame_slots[self.cam_key].fault = f"{type(e).__name__}: {e}"
                 stc = cam_settings[self.cam_key]
                 if stc["contrast"] != 1.0 or stc["brightness"] != 0:
                     img = cv2.convertScaleAbs(img, alpha=float(stc["contrast"]), beta=float(stc["brightness"]))
@@ -587,6 +813,7 @@ class CameraWorker(threading.Thread):
                             "dy_um": dy_um,
                             "radius_um": r_um
                         }
+                        camera_state["bottom"]["offset_t"] = time.monotonic()
 
                 fps_count += 1
                 now = time.time()
@@ -596,10 +823,527 @@ class CameraWorker(threading.Thread):
                     last_time = now
             else:
                 time.sleep(0.01)
+        # The camera is stopped, closed and released by capture_loop's finally.
 
-        cam.MV_CC_StopGrabbing()
-        cam.MV_CC_CloseDevice()
-        cam.MV_CC_DestroyHandle()
+
+# =======================================================================================
+# /api/v2 - measurements on fresh raw frames (plan0201 section 5.1)
+# =======================================================================================
+# GET, read-only, no state change:
+#   /api/v2/health?cam=bottom                 can this camera be measured on, and if not, why
+#   /api/v2/dots?cam=top&pitch_mm=1.0         one plate image: the fit_plate summary
+#   /api/v2/tip?cam=bottom&near=u,v           the nozzle tip, sub-pixel
+# optional on dots and tip: frames=N, how many fresh frames must agree - 2..5 top, 3..5 bottom,
+# default the minimum (fewer could not fail the settle check); on tip: search_px.
+#
+# Every answer is a JSON object with "ok"; a refusal carries "reason" (an id the page
+# translates - plan0201 section 7) and "detail". The HTTP status only sorts them:
+#   200  the measurement ran: ok true, or ok false with tip_not_found / too_few_dots /
+#        no_lattice / not_settled
+#   400  bad_request / bad_json, 403 origin_refused, 404 not_found, 405 method_not_allowed
+#   409  the frames cannot be used: pixel_format / image_size_changed / camera_changed /
+#        camera_reconnected
+#   500  internal_error, which includes a calibration store that exists and cannot be read
+#   503  camera_stale (no fresh frame), vision_unavailable
+# Every v2 answer carries Cache-Control: no-store - a measurement is about now.
+#
+# V2_REASONS lists every reason id answered here. Eight of them are NOT in plan0201 section 7,
+# so the page's VISION_FA (commit C5) must add Persian text for them; the first four can reach
+# the operator in normal use:
+#   vision_unavailable   vision_core.py did not import on this PC (detail.error says why); the
+#                        streams work, nothing can be measured
+#   internal_error       an unexpected error, or vision-cal/active.json or a record it points to
+#                        that cannot be read (detail.error names the file): every measurement on
+#                        that camera refuses until the file is fixed
+#   no_lattice           dots were found but they do not lie on a grid - no plate in view (sensor
+#                        noise, a textured surface, scattered dust), or one too dirty to index
+#   camera_reconnected   the camera was reconnected during the request and the frames come from
+#                        two cameras; nothing was measured, asking again measures on the new one
+#   bad_request, bad_json, not_found, method_not_allowed: requests the page never makes
+# Detail values that section 7's templates interpolate can be null, and the page must print
+# them as "unknown": camera_stale "age" when no frame has arrived since the service started,
+# not_settled "spread" when the frames could not be matched to each other (the plate moved by
+# more than 0.3 pitch between them).
+#
+# POSTs write state (the calibration sessions), so each one is Origin-checked before anything
+# else. This service answers everything with Access-Control-Allow-Origin: *, so without the
+# check any web page open in the same browser could write a calibration. Allowed: the console
+# pages (localhost / 127.0.0.1, ports 8080 and 8085), and no Origin at all (a local script).
+#
+# Pixels are vision_core's: (u, v) = (column, row) of the FULL-RESOLUTION raw frame, with the
+# image centre at ((w-1)/2, (h-1)/2) - not the preview's pixels the older endpoints use.
+
+V2_ALLOWED_ORIGINS = ("http://localhost:8080", "http://localhost:8085",
+                      "http://127.0.0.1:8080", "http://127.0.0.1:8085")
+V2_MAX_BODY = 1 << 20
+
+# plan0201 section 3, "Settle and freshness".
+FRESH_TIMEOUT_S = 1.5       # no new frame for this long -> camera_stale
+SETTLE_TIMEOUT_S = 2.5      # still moving after this long -> not_settled
+SETTLE_FRAMES = {"top": 2, "bottom": 3}
+TIP_SETTLE_PX = 0.15        # peak-to-peak spread of the tip centre over the frames
+DOTS_SETTLE_PX = 0.05       # median dot shift between the frames
+DOTS_MIN = 9                # index_lattice's own floor: fewer dots are no lattice
+# A plate image fits its lattice to a tiny fraction of the pitch; anything else does not.
+# index_lattice accepts a dot whose fractional index error is under 0.3, so about a third of
+# RANDOM blobs index onto some lattice, and a fit through them has an rms near 0.2 pitch
+# (measured: uniform sensor noise 0.236-0.243 pitch, 300 and 1500 scattered dots 0.21 and
+# 0.23). Synthetic plates fit to 0.0002-0.003 pitch, and a grid with 1 px of centroid jitter
+# at 16.7 um/px to 0.024. Above this fraction the answer is no_lattice, never ok.
+DOTS_MAX_RMS_PITCH = 0.1
+
+V2_REASONS = (
+    # plan0201 section 7
+    "camera_stale", "not_settled", "pixel_format", "image_size_changed", "camera_changed",
+    "too_few_dots", "tip_not_found", "origin_refused",
+    # not in section 7 (see above)
+    "no_lattice", "camera_reconnected", "vision_unavailable", "internal_error",
+    "bad_request", "bad_json", "not_found", "method_not_allowed",
+)
+
+# The calibration store (written by the session endpoints). Read here only to check that the
+# frames being measured come from the camera, and at the size, the active calibration was
+# made with.
+VCAL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision-cal")
+CAL_KINDS = ("top_plate", "bottom_map", "nozzle_axes", "r_cal")
+_RECORD_ID = re.compile(r"^[a-z0-9_]+-[0-9a-f]{16}\Z")     # \Z: "$" would pass a trailing "\n"
+
+
+class _V2Refusal(Exception):
+    """An answer with ok false. Raised anywhere below a route; v2_dispatch returns it."""
+
+    def __init__(self, status, reason, **detail):
+        super().__init__(reason)
+        self.status = status
+        self.body = {"ok": False, "reason": reason, "detail": detail}
+
+
+def _active_calibration():
+    """{kind: record} for the records vision-cal/active.json points to ({kind: record id}).
+
+    No store, no active.json, or a kind without a record: nothing is active for it. A pointer
+    or a record that exists and cannot be read RAISES - a calibration that cannot be read must
+    not pass for one that is not there."""
+    path = os.path.join(VCAL_ROOT, "active.json")
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        active = json.load(f)
+    if not isinstance(active, dict):
+        raise ValueError("vision-cal/active.json is not a JSON object")
+    out = {}
+    for kind in CAL_KINDS:
+        rid = active.get(kind)
+        if rid is None:
+            continue
+        if not isinstance(rid, str) or not _RECORD_ID.match(rid):
+            raise ValueError(f"vision-cal/active.json: {kind} is not a record id")
+        with open(os.path.join(VCAL_ROOT, "records", rid + ".json"), encoding="utf-8") as f:
+            rec = json.load(f)
+        if not isinstance(rec, dict):
+            raise ValueError(f"vision-cal/records/{rid}.json is not a JSON object")
+        out[kind] = dict(rec, id=rid)
+    return out
+
+
+def _identity_problem(cam, w, h, serial):
+    """May frames of `cam`, w x h, from the camera with `serial`, be measured against its active
+    calibration? Returns (problem, info): problem is None or (reason, detail).
+
+    A record names its camera in record["camera"] = {"cam": "top"|"bottom", "serial": ...} and
+    its frame in record["image"] = {"w", "h"} (plan0201 section 2: every pixel quantity carries
+    its image size). A record naming another camera, or none, is not checked here. A record
+    made while the serial could not be read can be held to its image size only, and info says
+    so (serial_checked false) rather than implying more. A record of this camera WITHOUT an
+    image size is malformed, not a size change: it RAISES, naming itself, like any record that
+    cannot be read (500 internal_error) - the size is always known when a record is made."""
+    checked, serial_checked = [], True
+    for _kind, rec in sorted(_active_calibration().items()):
+        camrec = rec.get("camera") or {}
+        if not isinstance(camrec, dict):
+            raise ValueError(f"vision-cal/records/{rec['id']}.json: 'camera' is not an object")
+        if camrec.get("cam") != cam:
+            continue
+        img = rec.get("image")
+        cw, ch = (img.get("w"), img.get("h")) if isinstance(img, dict) else (None, None)
+        if not all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in (cw, ch)):
+            raise ValueError(f"vision-cal/records/{rec['id']}.json names camera {cam} but no image size")
+        checked.append(rec["id"])
+        cal_serial = camrec.get("serial")
+        if cal_serial is None:
+            serial_checked = False
+        elif cal_serial != serial:
+            return ("camera_changed", {"cam": cam, "serial": serial, "cal_serial": cal_serial,
+                                       "record": rec["id"]}), None
+        if (cw, ch) != (w, h):
+            return ("image_size_changed", {"cam": cam, "w": w, "h": h, "cw": cw, "ch": ch,
+                                           "record": rec["id"]}), None
+    return None, {"records": checked, "serial_checked": serial_checked if checked else None}
+
+
+def _q(qs, name, default=None):
+    v = qs.get(name)
+    return v[0] if v else default
+
+
+def _q_cam(qs, default):
+    cam = _q(qs, "cam", default)
+    if cam not in frame_slots:
+        raise _V2Refusal(400, "bad_request", param="cam", value=cam)
+    return cam
+
+
+def _q_float(qs, name, lo, hi):
+    raw = _q(qs, name)
+    if raw is None:
+        return None
+    try:
+        v = float(raw)
+    except ValueError:
+        v = float("nan")
+    if not (math.isfinite(v) and lo <= v <= hi):
+        raise _V2Refusal(400, "bad_request", param=name, value=raw)
+    return v
+
+
+def _q_frames(qs, cam):
+    """frames=: how many fresh frames must agree. Never fewer than the plan's settle count for
+    the camera (SETTLE_FRAMES): one frame has no spread, so frames=1 would answer ok with
+    spread 0 for a tip still swinging - the not_settled check switched off with no sign of it."""
+    raw = _q(qs, "frames")
+    lo = SETTLE_FRAMES[cam]
+    if raw is None:
+        return lo
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if not lo <= n <= 5:
+        raise _V2Refusal(400, "bad_request", param="frames", value=raw)
+    return n
+
+
+def _header(headers, name):
+    """A request header, case-insensitively, from the handler's message or a plain dict."""
+    if headers is None:
+        return None
+    v = headers.get(name)
+    if v is None and isinstance(headers, dict):
+        for k, val in headers.items():
+            if str(k).lower() == name.lower():
+                return val
+    return v
+
+
+def _origin_refusal(headers):
+    """(403, body) for a POST from a page that is not this console's, else None."""
+    origin = _header(headers, "Origin")
+    if origin is not None and origin not in V2_ALLOWED_ORIGINS:
+        return 403, {"ok": False, "reason": "origin_refused", "detail": {"origin": origin}}
+    return None
+
+
+def _age_ms(t):
+    return None if t is None else round((time.monotonic() - t) * 1000.0, 1)
+
+
+def _fmt_name(meta):
+    pt = meta.get("pixel_type")
+    if pt is not None:
+        return "Mono8" if pt == PIXEL_MONO8 else "0x%08X" % (pt & 0xFFFFFFFF)
+    if meta.get("frame_len") is not None:
+        return "Mono8" if meta.get("mono8") else "%s bytes for %sx%s" % (meta["frame_len"], meta.get("w"), meta.get("h"))
+    return "unknown"
+
+
+def _fresh_frames(cam, n, check_identity=True):
+    """n frames of `cam` handed over after this call (FrameSlot.fresh), each one checked: Mono8,
+    one size, one camera, and - unless check_identity is False (a run that re-calibrates this
+    camera) - the camera and size the active calibration was made with. Raises _V2Refusal
+    otherwise."""
+    slot = frame_slots[cam]
+    got = slot.fresh(n, skip=1, timeout=FRESH_TIMEOUT_S)
+    if got is None:
+        _seq, t_last, _meta = slot.snapshot()
+        age = None if t_last is None else round(time.monotonic() - t_last, 1)
+        raise _V2Refusal(503, "camera_stale", cam=cam, age=age)
+    w, h = got[0][2].get("w"), got[0][2].get("h")
+    serial = got[0][2].get("serial")
+    for _seq, img, meta in got:
+        if meta.get("mono8") is not True:
+            raise _V2Refusal(409, "pixel_format", cam=cam, fmt=_fmt_name(meta))
+        if (meta.get("w"), meta.get("h")) != (w, h) or img.shape != (h, w):
+            raise _V2Refusal(409, "image_size_changed", cam=cam, w=meta.get("w"), h=meta.get("h"),
+                             cw=w, ch=h)
+        if meta.get("serial") != serial:
+            # The camera was reconnected in the middle of the request, and another one answered.
+            # Not camera_changed: that names a calibration, and there may be none. Asking again
+            # measures on frames all from the camera now open, and the identity check below
+            # then holds THAT camera to the calibration.
+            raise _V2Refusal(409, "camera_reconnected", cam=cam, serial=meta.get("serial"),
+                             earlier_serial=serial)
+    if check_identity:
+        # The serial the FRAMES carry (read when their camera was opened), not whatever the
+        # worker holds now: the check is about the images being measured.
+        problem, _info = _identity_problem(cam, w, h, serial)
+        if problem:
+            raise _V2Refusal(409, problem[0], **problem[1])
+    return got
+
+
+def _settled(cam, n, measure, spread_of, tol, check_identity=True):
+    """Measure n fresh frames until the results agree to `tol` (spread_of -> peak-to-peak), on
+    new frames each time, for at most SETTLE_TIMEOUT_S - then not_settled: a gantry still
+    ringing or a part still swinging biases a measurement, and averaging does not remove it.
+    A frame the measurement fails on ends the call with that failure (ok false, status 200).
+    Returns (frames, results, spread, seconds)."""
+    t0 = time.monotonic()
+    while True:
+        got = _fresh_frames(cam, n, check_identity)
+        res = []
+        for seq, img, _meta in got:
+            r = measure(img)
+            if not r.get("ok"):
+                refusal = _V2Refusal(200, r["reason"])
+                refusal.body["detail"] = dict(r.get("detail") or {}, cam=cam, seq=seq)
+                raise refusal
+            res.append(r)
+        spread = spread_of(res)
+        elapsed = time.monotonic() - t0
+        if spread <= tol:       # a NaN spread is never settled
+            return got, res, float(spread), elapsed
+        if elapsed >= SETTLE_TIMEOUT_S:
+            raise _V2Refusal(200, "not_settled", cam=cam, t=round(elapsed, 2),
+                             spread=round(spread, 3) if math.isfinite(spread) else None, tol=tol)
+
+
+def _frames_block(got, spread, elapsed):
+    """Which frames a result came from, and how old the newest one is now."""
+    last = got[-1][2]
+    return {"frames": len(got), "seq": got[-1][0], "seqs": [g[0] for g in got],
+            "frame_num": last.get("frame_num"), "age_ms": _age_ms(last.get("t")),
+            "serial": last.get("serial"), "image": {"w": last.get("w"), "h": last.get("h")},
+            "spread_px": round(spread, 4), "elapsed_ms": round(elapsed * 1000.0, 1)}
+
+
+def _tip_one(img, near, search_px):
+    t = vcore.detect_tip(img, near, search_px)
+    if t is None:
+        return {"ok": False, "reason": "tip_not_found", "detail": {}}
+    return dict(t, ok=True)
+
+
+def _dots_one(img, pitch_mm):
+    """detect_blobs -> index_lattice -> fit_plate on one frame, or ok false: too_few_dots, or
+    no_lattice when the dots that indexed do not fit a grid (DOTS_MAX_RMS_PITCH) - ok means a
+    plate is in view, not merely that a fit ran."""
+    H, W = img.shape
+    det = vcore.detect_blobs(img)
+    n_found = 0 if det is None else len(det["points"])
+    lat = vcore.index_lattice(det["points"], W, H) if n_found >= DOTS_MIN else None
+    if lat is None:
+        return {"ok": False, "reason": "too_few_dots", "detail": {"n": n_found, "min": DOTS_MIN}}
+    ij, mask = lat
+    P, IJ = det["points"][mask], ij[mask]
+    fit = vcore.fit_plate(P, IJ, pitch_mm, W, H) if len(P) >= DOTS_MIN else None
+    dec = vcore.decompose_2x2(fit["J_mm_per_px"]) if fit is not None else None
+    um = 1000.0 * math.sqrt(abs(dec["det"])) if dec is not None else 0.0
+    if not (um > 0.0 and math.isfinite(um)):
+        return {"ok": False, "reason": "too_few_dots", "detail": {"n": int(len(P)), "min": DOTS_MIN}}
+    lim_um = DOTS_MAX_RMS_PITCH * pitch_mm * 1000.0
+    if not fit["rms_um"] <= lim_um:      # NaN refuses too
+        return {"ok": False, "reason": "no_lattice",
+                "detail": {"n": int(fit["n"]), "rms_um": round(float(fit["rms_um"]), 1),
+                           "lim_um": round(lim_um, 1), "pitch_mm": pitch_mm}}
+    c = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
+    k = int(np.argmin(((P - c) ** 2).sum(axis=1)))
+    return {"ok": True, "points": P, "centre": P[k], "pitch_px": pitch_mm * 1000.0 / um,
+            "n": fit["n"], "rejected": fit["rejected"], "deg": fit["deg"], "um_per_px": um,
+            "rot_deg": dec["rot_deg"], "mirrored": dec["mirrored"], "rms_um": fit["rms_um"],
+            "max_um": fit["max_um"], "hull_frac": fit["hull_frac"],
+            "distortion_max_um": fit["distortion_max_um"], "polarity": det["polarity"],
+            "n_outliers": det["n_outliers"]}
+
+
+def _dot_shift(P0, P1, pitch_px):
+    """Median (du, dv) of frame 1's dots against frame 0's, each matched to the nearest frame-0
+    dot within 0.3 pitch; None when fewer than half of them match (the plate moved by a large
+    part of a pitch, or a different plate)."""
+    grid = {}
+    for k, (u, v) in enumerate(P0):
+        grid.setdefault((int(u // pitch_px), int(v // pitch_px)), []).append(k)
+    lim2 = (0.3 * pitch_px) ** 2
+    du, dv = [], []
+    for u, v in P1:
+        cu, cv = int(u // pitch_px), int(v // pitch_px)
+        best = None
+        for gu in (cu - 1, cu, cu + 1):
+            for gv in (cv - 1, cv, cv + 1):
+                for k in grid.get((gu, gv), ()):
+                    d2 = (P0[k, 0] - u) ** 2 + (P0[k, 1] - v) ** 2
+                    if d2 <= lim2 and (best is None or d2 < best[0]):
+                        best = (d2, k)
+        if best is not None:
+            du.append(u - P0[best[1], 0])
+            dv.append(v - P0[best[1], 1])
+    if len(du) < max(3, 0.5 * min(len(P0), len(P1))):
+        return None
+    return float(np.median(du)), float(np.median(dv))
+
+
+def _dots_spread(res):
+    """The plate's movement between the frames: each frame's median dot shift against the
+    first, peak to peak. Stores each frame's shift in its result."""
+    res[0]["shift"] = (0.0, 0.0)
+    for r in res[1:]:
+        s = _dot_shift(res[0]["points"], r["points"], res[0]["pitch_px"])
+        if s is None:
+            return float("inf")
+        r["shift"] = s
+    return vcore.settle([r["shift"] for r in res], DOTS_SETTLE_PX)[1]
+
+
+def _v2_health(qs):
+    cam = _q_cam(qs, "bottom")
+    slot = frame_slots[cam]
+    seq, t_last, meta = slot.snapshot()
+    with lock:
+        st = camera_state[cam]
+        online, fps, model, serial = bool(st["online"]), st["fps"], st["model"], st.get("serial")
+    age_ms = _age_ms(t_last)
+    stale = age_ms is None or age_ms > FRESH_TIMEOUT_S * 1000.0
+    w, h, mono8 = meta.get("w"), meta.get("h"), meta.get("mono8")
+    problem, ident = (None, None) if not (w and h) else _identity_problem(cam, w, h, serial)
+    expected = vcore.EXPECTED_SERIALS.get(cam)
+    if not online or stale:
+        reason, detail = "camera_stale", {"cam": cam, "age": None if age_ms is None else round(age_ms / 1000.0, 1)}
+    elif mono8 is not True:
+        reason, detail = "pixel_format", {"cam": cam, "fmt": _fmt_name(meta)}
+    elif problem:
+        reason, detail = problem
+    else:
+        reason, detail = None, {}
+    return 200, {
+        "ok": reason is None, "reason": reason, "detail": detail, "cam": cam,
+        "online": online, "stale": stale, "age_ms": age_ms, "fps": fps, "seq": seq,
+        "frame_num": meta.get("frame_num"),
+        # Identity: the serial read from the device at open (None = could not be read), and
+        # the one docs/camera-integration.md records. A mismatch with the document is REPORTED,
+        # not refused; a mismatch with the active calibration is refused (camera_changed).
+        "serial": serial, "expected_serial": expected,
+        "serial_matches_doc": None if serial is None else serial == expected,
+        "model": model, "w": w, "h": h, "pixel_type": meta.get("pixel_type"),
+        "pixel_format": _fmt_name(meta) if meta else None, "mono8": mono8,
+        "calibration": ident, "hook_fault": slot.fault,
+    }
+
+
+def _v2_dots(qs):
+    cam = _q_cam(qs, "top")
+    pitch = _q_float(qs, "pitch_mm", 0.01, 50.0)
+    if pitch is None:
+        raise _V2Refusal(400, "bad_request", param="pitch_mm", value=None)
+    n = _q_frames(qs, cam)
+    got, res, spread, elapsed = _settled(cam, n, lambda img: _dots_one(img, pitch), _dots_spread,
+                                         DOTS_SETTLE_PX)
+    r0 = res[0]
+    centre = np.asarray(r0["centre"]) + np.mean([r["shift"] for r in res], axis=0)
+    out = {"ok": True, "cam": cam, "pitch_mm": pitch,
+           "centre_dot": {"u": float(centre[0]), "v": float(centre[1])}}
+    for key in ("n", "rejected", "deg", "um_per_px", "rot_deg", "mirrored", "rms_um", "max_um",
+                "hull_frac", "distortion_max_um", "polarity", "n_outliers"):
+        out[key] = r0[key]
+    out.update(_frames_block(got, spread, elapsed))
+    return 200, out
+
+
+def _v2_tip(qs):
+    cam = _q_cam(qs, "bottom")
+    near = None
+    raw = _q(qs, "near")
+    if raw is not None:
+        try:
+            near = [float(t) for t in raw.split(",")]
+        except ValueError:
+            near = []
+        if len(near) != 2 or not all(math.isfinite(t) for t in near):
+            raise _V2Refusal(400, "bad_request", param="near", value=raw)
+    search = _q_float(qs, "search_px", 8.0, 4096.0)
+    n = _q_frames(qs, cam)
+
+    def spread_of(res):
+        return vcore.settle([(r["u"], r["v"]) for r in res], TIP_SETTLE_PX)[1]
+
+    got, res, spread, elapsed = _settled(cam, n, lambda img: _tip_one(img, near, search), spread_of,
+                                         TIP_SETTLE_PX)
+    out = {"ok": True, "cam": cam, "near": near, "search_px": search,
+           "u": float(np.mean([r["u"] for r in res])), "v": float(np.mean([r["v"] for r in res])),
+           "r_px": float(np.mean([r["r_px"] for r in res])),
+           "edge_rms_px": float(max(r["edge_rms_px"] for r in res)),
+           "sharpness": float(np.mean([r["sharpness"] for r in res])),
+           "polarity": res[-1]["polarity"]}
+    out.update(_frames_block(got, spread, elapsed))
+    return 200, out
+
+
+_V2_GET = {
+    "/api/v2/health": _v2_health,
+    "/api/v2/dots": _v2_dots,
+    "/api/v2/tip": _v2_tip,
+}
+# path -> handler(qs, body_dict); the calibration sessions register here.
+_V2_POST = {}
+
+
+def v2_dispatch(method, path, qs, headers, body):
+    """One /api/v2 request -> (HTTP status, JSON-able dict).
+
+    Opens no socket and needs no handler: StreamHandler calls it with what it read off the
+    wire, and scripts/test_camera_v2.py calls it directly. Never raises - an unexpected error is
+    a 500 internal_error answer, so a bad request cannot kill the handler thread silently."""
+    try:
+        if method == "POST":
+            refused = _origin_refusal(headers)
+            if refused:
+                return refused
+        if vcore is None:
+            return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": VCORE_ERROR}}
+        if method == "GET":
+            route = _V2_GET.get(path)
+            if route is None:
+                return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
+            return route(qs)
+        if method == "POST":
+            try:
+                data = json.loads(body.decode("utf-8")) if body else {}
+            except Exception:
+                data = None
+            if not isinstance(data, dict):
+                return 400, {"ok": False, "reason": "bad_json", "detail": {}}
+            route = _V2_POST.get(path)
+            if route is None:
+                return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
+            return route(qs, data)
+        return 405, {"ok": False, "reason": "method_not_allowed", "detail": {"method": method}}
+    except _V2Refusal as r:
+        return r.status, r.body
+    except Exception as e:
+        return 500, {"ok": False, "reason": "internal_error", "detail": {"error": f"{type(e).__name__}: {e}"}}
+
+
+def nozzle_center_payload():
+    """/api/vision/nozzle-center: the live tip offset, now with how old it is and whether the
+    camera is online. The offset is recomputed on every bottom frame; when frames stop arriving
+    it keeps its last value, and only age_ms shows that. (Honesty only: its scale is still the
+    unverified MICRONS_PER_PIXEL, and its consumers are unchanged.)"""
+    with lock:
+        off = dict(camera_state["bottom"]["offset"])
+        t = camera_state["bottom"].get("offset_t")
+        online = camera_state["bottom"]["online"]
+    off["age_ms"] = _age_ms(t)
+    off["online"] = online
+    return off
+
 
 class StreamHandler(BaseHTTPRequestHandler):
     def end_headers(self):
@@ -608,12 +1352,58 @@ class StreamHandler(BaseHTTPRequestHandler):
 
     def do_OPTIONS(self):
         self.send_response(200)
+        # The console page (localhost:8080) POSTs JSON to /api/v2: cross-origin with a body,
+        # which the browser preflights and will not send unless these two allow it.
+        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type')
         self.end_headers()
+
+    def _send_v2(self, status, obj):
+        try:
+            data = vcore.canonical_json(obj) if vcore is not None else json.dumps(obj).encode('utf-8')
+        except Exception as e:
+            status = 500
+            data = json.dumps({"ok": False, "reason": "internal_error",
+                               "detail": {"error": f"{type(e).__name__}: {e}"}}).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        url = urlparse(self.path)
+        if not url.path.startswith("/api/v2/"):
+            # Only /api/v2 takes a POST; anywhere else, the answer this server gave before it
+            # had a do_POST at all.
+            self.send_error(501, "Unsupported method ('POST')")
+            return
+        refused = _origin_refusal(self.headers)
+        if refused:
+            self._send_v2(*refused)
+            return
+        try:
+            length = int(self.headers.get('Content-Length') or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > V2_MAX_BODY:
+            self._send_v2(413 if length > V2_MAX_BODY else 400,
+                          {"ok": False, "reason": "bad_request",
+                           "detail": {"content_length": self.headers.get('Content-Length'), "max": V2_MAX_BODY}})
+            return
+        body = self.rfile.read(length) if length else b""
+        self._send_v2(*v2_dispatch("POST", url.path, parse_qs(url.query), self.headers, body))
 
     def do_GET(self):
         url = urlparse(self.path)
         path = url.path
         qs = parse_qs(url.query)
+
+        # 0. /api/v2: measurements on fresh raw frames (see v2_dispatch).
+        if path.startswith("/api/v2/"):
+            self._send_v2(*v2_dispatch("GET", path, qs, self.headers, b""))
+            return
 
         # 1. API: Camera LED Controls
         if path == "/api/camera/light":
@@ -655,9 +1445,7 @@ class StreamHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
             self.end_headers()
-            with lock:
-                off = camera_state["bottom"]["offset"]
-            self.wfile.write(json.dumps(off).encode('utf-8'))
+            self.wfile.write(json.dumps(nozzle_center_payload()).encode('utf-8'))
             return
 
         # Camera image settings: /api/camera/settings?cam=bottom&exposure=200&gain=0&contrast=2.5&brightness=-40

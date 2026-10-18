@@ -23,6 +23,11 @@ def check(name, cond):
     print(("PASS  " if cond else "FAIL  ") + name)
     if not cond: fails.append(name)
 
+# 0. vision_core makes no module-level numpy/cv2 call: it imports under these same stubs.
+#    camera_service guards that import, so without this check a broken one would pass unseen.
+check("vision_core imports with cv2 and numpy stubbed" + ("" if cs.vcore is not None else ": " + str(cs.VCORE_ERROR)),
+      cs.vcore is not None)
+
 # 1. The same bytes land under one file, twice over.
 d1 = cs._store_image(b"the same frame")
 d2 = cs._store_image(b"the same frame")

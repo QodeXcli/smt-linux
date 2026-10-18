@@ -1189,6 +1189,8 @@
         <button class="chip-zstep chip-step" data-mm="0.5" onclick="setZStep(0.5)">0.5</button>
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
+        <button class="chip-zstep chip-step" data-mm="10" onclick="setZStep(10)">10 mm</button>
+        <button class="chip-zstep chip-step" data-mm="20" onclick="setZStep(20)">20 mm</button>
         <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
         <button data-motion class="btn" onclick="zHomeBoard()">⌂ Reset هد: Home همه‌ی نازل‌ها روی سنسور</button>
         <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
@@ -2491,6 +2493,19 @@ async function setBottomCamCenter() {
 }
 
 // --- Head & Valve Commands ---
+async function nozToPick(n) {
+  const pd = (machineState.z_cfg || {}).pick_depth_mm;
+  if (pd == null) { showToast('عمق برداشت ثبت نشده: یک نازل را با جوگ دقیق تا روی قطعه‌ی فیدر پایین ببرید و «ثبت» را بزنید.'); return; }
+  if (!confirm(`نازل ${n} یک‌باره تا ${pd} میلی‌متر پایین می‌رود. زیر نازل فقط فیدر باشد. ادامه؟`)) return;
+  await api(`/api/head/z-to?nozzle=${n}&mm=pick`);
+}
+async function nozToTop(n) { await api(`/api/head/z-to?nozzle=${n}&mm=0`); }
+async function savePickDepth(n) {
+  const zc = machineState.z_cfg || {}; const cur = ((machineState.z_heights || {})['z_' + n] || 0) / (zc.z_pulses_per_mm || 100);
+  if (!confirm(`ارتفاع فعلی نازل ${n} (${cur.toFixed(2)} mm) به‌عنوان عمق برداشت ثبت شود؟ نوک نازل باید دقیقاً روی قطعه‌ی فیدر باشد.`)) return;
+  await api(`/api/head/pick-depth/set?nozzle=${n}`);
+}
+
 // dir: +1 = down, -1 = up, by the selected mm step. The server enforces 0 .. max down.
 async function jogNozZ(noz, dir) {
   await api(`/api/head/z?nozzle=${noz}&mm=${dir * zStepMm}`);
@@ -2820,6 +2835,7 @@ function renderNozzleCards(s) {
     const curRot = (+ro[`r_${i}`] || 0).toFixed(1);
     const curZ = zh[`z_${i}`] || 0;
     const zMm = curZ / zc.z_pulses_per_mm;
+    const pickMm = (zc && zc.pick_depth_mm != null) ? zc.pick_depth_mm : null;
     const zPct = Math.max(0, Math.min(100, zMm / zc.z_max_down_mm * 100));
 
     html += `
@@ -2841,6 +2857,11 @@ function renderNozzleCards(s) {
         <div style="display:flex;gap:4px">
           <button class="btn btn-go" onclick="jogNozZ(${i}, 1)" style="flex:1;padding:4px;font-size:11px">▼ Z پایین</button>
           <button class="btn btn-primary" onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px">▲ Z بالا</button>
+        </div>
+        <div style="display:flex;gap:4px">
+          <button class="btn" onclick="nozToPick(${i})" style="flex:1;padding:4px;font-size:11px" title="${pickMm != null ? 'عمق برداشت: ' + pickMm + ' mm' : 'عمق برداشت ثبت نشده'}">⤓ عمق برداشت${pickMm != null ? ' (' + pickMm + ')' : ''}</button>
+          <button class="btn" onclick="nozToTop(${i})" style="padding:4px 8px;font-size:11px" title="برگشت به بالا (۰)">⤒ ۰</button>
+          <button class="btn" onclick="savePickDepth(${i})" style="padding:4px 8px;font-size:11px" title="ارتفاع فعلی این نازل = عمق برداشت">ثبت</button>
         </div>
         <div style="height:6px;background:#090d13;border-radius:3px;overflow:hidden" title="۰ = بالا (Home)، پر = حداکثر پایین">
           <div style="height:100%;width:${homed ? zPct : 0}%;background:${zPct > 90 ? 'var(--bad)' : 'var(--accent)'}"></div>

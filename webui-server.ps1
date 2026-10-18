@@ -662,6 +662,8 @@ $headCfg = @{
     z_pulses_per_mm = 100.0
     z_max_down_mm = 42.0   # owner 2026-10-18: the feeder pick is 39 mm down; 100 pulses/mm measured
     z_down_sign = -1
+    # Taught by the operator: how far below home a nozzle goes to pick from a feeder.
+    pick_depth_mm = $null
 }
 
 # ZMC AXISSTATUS bits that stop and disarm, by ZMotion's table (Get-AxisStatusText):
@@ -749,6 +751,7 @@ if (Test-Path $stateFile) {
             if ($loaded.head.z_pulses_per_mm) { $headCfg.z_pulses_per_mm = [double]$loaded.head.z_pulses_per_mm }
             if ($loaded.head.z_max_down_mm) { $headCfg.z_max_down_mm = [double]$loaded.head.z_max_down_mm }
             if ($loaded.head.z_down_sign -eq 1 -or $loaded.head.z_down_sign -eq -1) { $headCfg.z_down_sign = [int]$loaded.head.z_down_sign }
+            if ($null -ne $loaded.head.pick_depth_mm) { $headCfg.pick_depth_mm = [double]$loaded.head.pick_depth_mm }
         }
         if ($loaded.calibration) {
             $cal.pulses_per_mm_x = [double]$loaded.calibration.pulses_per_mm_x
@@ -2205,6 +2208,35 @@ while ($listener.IsListening) {
         }
 
         # 8. API: Head Z-Lift (Nozzle 1..12)
+        # One nozzle to an absolute depth below home (mm), through the same limits as a jog.
+        if ($urlPath -eq "/api/head/z-to") {
+            if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
+            $noz = [int]($request.QueryString["nozzle"])
+            $q = "$($request.QueryString["mm"])"
+            $mmTarget = $(if ($q -eq "pick") { $headCfg.pick_depth_mm } else { [double]$q })
+            if ($null -eq $mmTarget) { Send-Refusal "No pick depth taught yet: jog a nozzle down onto a part in a feeder, then press 'save pick depth'"; continue }
+            if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }
+            $steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]
+            $why = Move-NozzleZ $noz $steps
+            if ($why) { Send-Refusal $why; continue }
+            $machineState.last = "Head Z: nozzle $noz to " + [Math]::Round($mmTarget, 2) + " mm below home ($steps steps)"
+            Send-Json $machineState
+            continue
+        }
+
+        # The current height of one nozzle becomes the pick depth (kept in machine-state.json).
+        if ($urlPath -eq "/api/head/pick-depth/set") {
+            $noz = [int]($request.QueryString["nozzle"])
+            if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))) { Send-Refusal "Nozzle $noz has no known height - Reset first"; continue }
+            $mm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
+            if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto a part first"; continue }
+            $headCfg.pick_depth_mm = $mm
+            $machineState.last = "Pick depth saved: $mm mm below home (from nozzle $noz)"
+            Send-Json $machineState
+            continue
+        }
+
         if ($urlPath -eq "/api/head/z") {
             if (-not (Test-Armed)) { continue }
             if (-not (Test-HeadReachable)) { continue }

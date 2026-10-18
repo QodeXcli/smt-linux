@@ -2859,7 +2859,7 @@ function renderNozzleCards(s) {
           <button class="btn btn-primary" onclick="jogNozZ(${i}, -1)" style="flex:1;padding:4px;font-size:11px">▲ Z بالا</button>
         </div>
         <div style="display:flex;gap:4px">
-          <button class="btn" onclick="nozToPick(${i})" style="flex:1;padding:4px;font-size:11px" title="${pickMm != null ? 'عمق برداشت: ' + pickMm + ' mm' : 'عمق برداشت ثبت نشده'}">⤓ عمق برداشت${pickMm != null ? ' (' + pickMm + ')' : ''}</button>
+          <button data-motion class="btn" onclick="nozToPick(${i})" style="flex:1;padding:4px;font-size:11px" title="${pickMm != null ? 'عمق برداشت: ' + pickMm + ' mm' : 'عمق برداشت ثبت نشده'}">⤓ عمق برداشت${pickMm != null ? ' (' + pickMm + ')' : ''}</button>
           <button class="btn" onclick="nozToTop(${i})" style="padding:4px 8px;font-size:11px" title="برگشت به بالا (۰)">⤒ ۰</button>
           <button class="btn" onclick="savePickDepth(${i})" style="padding:4px 8px;font-size:11px" title="ارتفاع فعلی این نازل = عمق برداشت">ثبت</button>
         </div>

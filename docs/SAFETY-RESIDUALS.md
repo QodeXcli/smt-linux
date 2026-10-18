@@ -1769,6 +1769,9 @@ Measured on the machine, raw UDP with the board's reports captured on UDP 6666:
 - Reset and the Z home button run this head reset (`Invoke-HeadInit`) and wait for `zN` / `P`.
   A nozzle that does not report home is named and may only move up.
 - `z_max_down_mm` 15 -> 42 (owner: the feeder pick is 39 mm down).
+  ⚠ Until the next commit it was **not in effect**: `machine-state.json` (rewritten with the
+  head settings on every sync) still held 15 and was read back over the code at start. The saved
+  value is no longer read back, so 42 mm is the limit after the next server start.
 
 ### ⚠ Open
 - ⚠ **Nozzle 2 did not report home** (`z2` missing): its sensor, cable or mechanics need a look.

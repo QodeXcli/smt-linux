@@ -749,7 +749,9 @@ if (Test-Path $stateFile) {
         if ($loaded.head) {
             if ($loaded.head.nozzle_count) { $headCfg.nozzle_count = [Math]::Max(1, [Math]::Min(12, [int]$loaded.head.nozzle_count)) }
             if ($loaded.head.z_pulses_per_mm) { $headCfg.z_pulses_per_mm = [double]$loaded.head.z_pulses_per_mm }
-            if ($loaded.head.z_max_down_mm) { $headCfg.z_max_down_mm = [double]$loaded.head.z_max_down_mm }
+            # z_max_down_mm is NOT read back: this file is rewritten with $headCfg on every sync, so
+            # the 15 mm saved before 2026-10-18 would silently override the owner's 42 mm above
+            # and refuse every feeder pick (39 mm). The figure above is the one that counts.
             if ($loaded.head.z_down_sign -eq 1 -or $loaded.head.z_down_sign -eq -1) { $headCfg.z_down_sign = [int]$loaded.head.z_down_sign }
             if ($null -ne $loaded.head.pick_depth_mm) { $headCfg.pick_depth_mm = [double]$loaded.head.pick_depth_mm }
         }
@@ -2217,6 +2219,8 @@ while ($listener.IsListening) {
             $mmTarget = $(if ($q -eq "pick") { $headCfg.pick_depth_mm } else { [double]$q })
             if ($null -eq $mmTarget) { Send-Refusal "No pick depth taught yet: jog a nozzle down onto a part in a feeder, then press 'save pick depth'"; continue }
             if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }
+            # A nozzle the last head reset did not see home has no height to move from.
+            if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz)) { Send-Refusal "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"; continue }
             $steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]
             $why = Move-NozzleZ $noz $steps
             if ($why) { Send-Refusal $why; continue }

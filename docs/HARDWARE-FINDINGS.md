@@ -3550,6 +3550,57 @@ routed through the drag chain with slack for the whole stroke, not pulled taut a
 travel. ⚠ A reed's two leads have no polarity, so an extension cannot be joined the wrong way
 round — the failure mode here is mechanical, not electrical.
 
+#### 17.8d Y home is at the rear — and the datum switch IS the end of travel (owner, 2026-10-18)
+
+Owner, answering §17.8c's one open question: *"the Y home is at the rear — it goes to the
+rear-right exactly, they put a piece of metal there, the sensor reaches it and the travel is
+finished, the far extreme right, the last place the gantry can go."*
+
+✓ **§17.8c's condition is met.** The lower optical sensor is at the **rear** of Y, so the
+front-of-gantry reed is at the **opposite** end. Each axis now has a sensor at both ends:
+
+| axis | one end | other end |
+|---|---|---|
+| X | optical upper, right end of the beam — **home** | reed, left end — limit (`IN12`) |
+| Y | optical lower, rear — **home** | reed, front — limit (`IN13`) |
+
+### ⚠⚠ The consequence nobody asked for: the datum has no overtravel margin
+
+The owner's sentence says more than where the sensor is. *"The sensor reaches it and the
+travel is finished"* means the home switch sits at the **mechanical extreme** — there is
+little or no travel beyond it. A homing cycle normally wants room past the switch to
+decelerate into; here there may be none, so:
+
+- ⚠⚠ **The approach must be slow enough to stop within whatever margin exists**, and that
+  margin is unmeasured. `Invoke-AxisDatum` sets `SPEED` and `CREEP`; the creep figure stops
+  being a tuning preference and becomes the thing standing between the search and the end
+  stop. Neither value is validated on this machine.
+- ⚠⚠ **An overshoot has nothing to catch it.** The software travel-and-time bound in
+  `Invoke-AxisDatum` is still the only limit, and it is in the host that would be at fault.
+  First home with a hand on the E-stop (`docs/SAFETY-RESIDUALS.md` 2026-10-17, third entry).
+
+### ⚠ So home and limit must not be the same input
+
+Because the home switch is also physically the end of travel, it is tempting to configure
+that input as both the origin and a limit. **Do not**: the controller would trip its own
+limit during every homing cycle, which is a fault and not a datum. The assignment that
+follows from this section is one job per input — rear optical = **origin** for Y, front reed
+= **limit** for Y; right optical = **origin** for X, left reed = **limit** for X. The ZMC
+allows any mapping (`轴正负限位信号口/原点信号口可以随意配置为任何输入口`), which is exactly
+why the choice has to be made deliberately.
+
+### Residuals unchanged
+
+⚠ Both ends of both axes being *sensed* is not a limit being *enforced*. Nothing is wired to
+the `ZMC` yet, no input is configured as a limit, and
+`SafetyResidual::NoControllerSideTravelLimit` therefore stands for both axes. It is retired
+when the wiring is in, the scan has named the inputs and the limits are configured — recorded
+in `docs/SAFETY-RESIDUALS.md` first, per `CLAUDE.md`.
+
+⚠⚠ **Racking is untouched.** Both Y sensors see the gantry as one body, nothing compares `Y1`
+with `Y2`, and there is still no sensor on the left Y side. `SafetyResidual::AS_BUILT` is
+unchanged.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

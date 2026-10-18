@@ -21,7 +21,7 @@ $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
-$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'axisAlarmMask', 'machineState'
+$stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'axisAlarmMask', 'machineState', 'nozzleLetters'
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $homeIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/datum/home"' }, $true) | Select-Object -First 1
 $homeBody = $homeIf.Clauses[0].Item2.Extent.Text; $homeBody = $homeBody.Substring(1, $homeBody.Length - 2)
@@ -274,5 +274,20 @@ Check-Run "sensor check, X and Y swapped" @{ xStart = 300; yStart = 250; swap = 
 Check-Run "sensor check, X sensor on IN5 (adopted, not confirmed)" @{ xStart = 300; yStart = 250; xIn = 5 } { param($s) $s[2] -like "*REFUSED: The x home sensor is on input 5, not 0*" -and $homingCfg.x_datum_in -eq 5 -and -not $homingCfg.x_input_confirmed -and $homingCfg.method -ne "switch" }
 $homingCfg.x_datum_in = 0
 Check-Run "sensor check, light-ON" @{ xStart = 300; yStart = 250; darkOn = $false } { param($s) $s[2].Contains("OK[confirmed]") -and $s[2].Contains("reads OFF") -and $homingCfg.x_home_active_level -eq 0 -and ($s[4].Contains("OK[released]")) }
+# ------------------------------- a nozzle height the board never got -------------------------------
+# 2026-10-18: the bottom-camera move recorded nozzles 2, 5 and 8 as 6 mm down with the head
+# board's port down. Move-NozzleZ itself must refuse, so no caller can record a height unsent.
+function Nozzle-Run([string]$name, [bool]$headDown, [scriptblock]$expect) {
+    $script:sim = New-Sim @{ xStart = 300; yStart = 250; headDown = $headDown }
+    $machineState.z_homed = $true; $machineState.z_heights["z_2"] = 0
+    $why = Move-NozzleZ 2 600
+    $ok = [bool](& $expect -why $why -z ([int]$machineState.z_heights["z_2"]) -sent (@($sim.log | Where-Object { $_ -like "HEAD:*" }).Count))
+    "{0,-5} {1}" -f $(if ($ok) { "PASS" } else { "FAIL" }), $name
+    "      why='" + $why + "' z_2=" + $machineState.z_heights["z_2"]
+    if (-not $ok) { $script:failures++ }
+}
+Nozzle-Run "nozzle Z with the head board answering" $false { param($why, $z, $sent) $why -eq "" -and $z -eq 600 -and $sent -eq 1 }
+Nozzle-Run "nozzle Z with the head board silent: refused, not recorded" $true { param($why, $z, $sent) $why -like "Head board command not delivered:*" -and $z -eq 0 -and $sent -eq 0 }
+
 "failures: $script:failures"
 exit [int]($script:failures -ne 0)

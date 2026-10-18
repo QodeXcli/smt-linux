@@ -851,6 +851,11 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
         }
         if ($target -lt 0) { return ("Nozzle $noz would go above Z home (top): it is " + [Math]::Round($cur / $headCfg.z_pulses_per_mm, 2) + " mm down, move up at most that much") }
     }
+    # Checked here, not only in /api/head/z: on 2026-10-18 the bottom-camera move lowered
+    # nozzles 2, 5 and 8 "to 6 mm" with the head board's port down, and the cards showed them
+    # down while they had not moved. A height the board never received is not recorded.
+    $why = Get-HeadBoardProblem
+    if ($why) { return ("Head board command not delivered: " + $why + ".") }
     $letter = $nozzleLetters[$noz].ToUpper()
     Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter) | Out-Null
     $machineState.z_heights["z_$noz"] = $(if ($machineState.z_homed) { $target } else { 0 })
@@ -2214,8 +2219,10 @@ while ($listener.IsListening) {
             $type = "$($request.QueryString["type"])".ToLower() # "vacuum" or "blow"
             $state = [int]($request.QueryString["state"])   # 1 = ON, 0 = OFF
             
-            # Closing a vacuum valve is always allowed; opening one needs the machine armed.
+            # Closing a vacuum valve is always allowed; opening one needs the machine armed, and
+            # a head board that answers: an "on" into a dead port used to show as vacuum on.
             if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-Armed)) { continue }
+            if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-HeadReachable)) { continue }
             # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no
             # on/off is offered for a blow valve - use the purge pulse, which sends the vendor's pair.
             if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
@@ -2245,6 +2252,7 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/head/all-valves") {
             $act = "$($request.QueryString["action"])".ToLower()
             if ($act -eq "vacuum_on" -and -not (Test-Armed)) { continue }
+            if ($act -eq "vacuum_on" -and -not (Test-HeadReachable)) { continue }
             if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
             if ($act -eq "vacuum_off") {
                 for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
@@ -2273,6 +2281,7 @@ while ($listener.IsListening) {
         # 12. API: Purge Pulse (Puff air for N ms)
         if ($urlPath -eq "/api/head/purge") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $ms = if ($request.QueryString["ms"]) { [int]$request.QueryString["ms"] } else { 120 }
             if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {

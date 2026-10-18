@@ -1774,7 +1774,7 @@ const REFUSAL_FA = [
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
-  [/Head board command not delivered/, 'فرمان به برد هد نرسید، پس فرستاده نشد و انجام‌شده هم حساب نشد: برد هد (192.168.2.116) از این کامپیوتر جواب نمی‌دهد. برق برد هد و کابل شبکه‌اش روی پورت Ethernet 2 کامپیوتر را چک کنید. تا جواب ندهد، بالا و پایین رفتن و چرخش نازل‌ها کار نمی‌کند.'],
+  [/Head board command not delivered/, 'فرمان به برد هد نرسید، پس فرستاده نشد و انجام‌شده هم حساب نشد: برد هد (192.168.2.116) از این کامپیوتر جواب نمی‌دهد. برق برد هد و کابل شبکه‌اش روی پورت Ethernet 2 کامپیوتر را چک کنید. تا جواب ندهد، بالا و پایین رفتن، چرخش، وکیوم و پاف هوای نازل‌ها کار نمی‌کند.'],
   [/Camera lamp command not delivered: .*192\.168\.2\./, 'فرمان چراغ دوربین بالا به برد هد نرسید: پورت شبکهٔ کامپیوتر که به برد هد (192.168.2.116) می‌رود وصل نیست. کابل شبکهٔ برد هد و روشن بودن آن را چک کنید؛ تا وصل نشود نازل‌ها و وکیوم هم فرمان نمی‌گیرند.'],
   [/Camera lamp command not delivered/, 'فرمان چراغ دوربین پایین به برد گانتری نرسید: پورت شبکهٔ کامپیوتر که به برد گانتری (192.168.1.116) می‌رود وصل نیست. کابل و برق برد را چک کنید.'],
   [/Armed, but the gantry is not live/, 'ARM شد ولی درایوهای گانتری روشن نشدند. علت در پیغام انگلیسی پایین است.'],
@@ -2292,6 +2292,9 @@ async function moveToBottomCam() {
   logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
   const r = await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
   bottomCamNozzle = (r && !r.error) ? noz : null;
+  // The gantry arrives even when the nozzle cannot be lowered; say why it stayed up.
+  const why = r && !r.error && /Z NOT lowered: (.*)$/.exec(r.last || '');
+  if (why && /Head board command not delivered/.test(why[1])) showToast('نازل پایین نیامد. ' + translateRefusal(why[1]));
 }
 
 async function autoCenterAi() {

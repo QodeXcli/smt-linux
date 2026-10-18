@@ -259,12 +259,6 @@ function Enable-Drives {
         Zmc-Exec "FASTDEC=3000000"
         Zmc-Exec "SRAMP=50"
 
-        # Before the drives come on: does Y2 follow a redefinition of Y1's position? The Y home
-        # depends on the answer (Test-LinkFollowsRedefinition). WDOG=0 first, so the 100-pulse
-        # probe happens with the drives off even when this is a re-arm.
-        Zmc-Exec "WDOG=0" | Out-Null
-        $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
-
         Zmc-Exec "WDOG=1"
         Write-Output ("Drives enabled. Axis 2 follows axis 1 at ratio " + $gantryCfg.y2_connect_ratio)
     }
@@ -704,8 +698,6 @@ $machineState = [hashtable]::Synchronized(@{
     # stayed disabled even after both sensors had been confirmed - the automatic path could
     # never have turned on. Refreshed with the blockers in Sync-Hardware-State.
     switch_home_available = $false
-    # Measured at every arm by Test-LinkFollowsRedefinition: $true / $false, $null = not yet.
-    link_follows_redefine = $null
     # True while a homing cycle runs; the page shows it and only STOP is served meanwhile.
     homing_active = $false
     gantry_board_init = $false
@@ -796,9 +788,11 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
 # link is cancelled, the counters written, the link taken again. Only counters change and the
 # axes are idle, so nothing moves. Returns $true when Y2 is linked again afterwards.
 #
-# Never written with the link in place: whether this controller's CONNECT treats a
-# REDEFINITION of Y1's position as motion for Y2 is not documented in this repo. It is
-# measured at every arm instead (Test-LinkFollowsRedefinition).
+# ⚠⚠ Never written with the link in place: whether this controller's CONNECT treats a
+# REDEFINITION of Y1's position as motion for Y2 is not documented in this repo, and since
+# 2026-10-18 it is not measured either (the arm-time probe was removed by the owner's
+# decision once nothing redefined a linked axis - docs/SAFETY-RESIDUALS.md). This is the only
+# place the server writes a gantry counter; anything that needs to must come through here.
 function Set-GantryCounters([int]$px, [int]$py) {
     Zmc-Exec "BASE(2)" | Out-Null
     Zmc-Exec "CANCEL(2)" | Out-Null
@@ -808,52 +802,6 @@ function Set-GantryCounters([int]$px, [int]$py) {
         Zmc-Exec ("MPOS=" + $pair[1]) | Out-Null
     }
     return (Lock-Gantry)
-}
-
-# ⚠⚠ Does Y2 follow a REDEFINITION of Y1's position, or only Y1's motion?
-#
-# The Y home runs DATUM() on Y1 with Y2 linked to it, and DATUM() zeroes Y1's position when it
-# finds the switch. If this controller's CONNECT took that zeroing as motion of the driving
-# axis, Y2 would be driven by the whole search distance at the moment Y1 homes, with Y1
-# standing still - a racking event nothing on this machine detects. So it is MEASURED, not
-# assumed: at every arm, before the drives are enabled, Y1's counters are moved by 100 pulses
-# (0.2 mm) and back while Y2's commanded position is watched.
-# Returns $true (Y2 followed: Y homing is refused), $false (it did not), $null (not measured).
-#
-# ⚠ Bounded on purpose. If WDOG=0 did not hold the pulses AND the follower did follow, the
-# worst this does is move Y2 0.2 mm and back. Called only from Enable-Drives, before WDOG=1.
-function Test-LinkFollowsRedefinition {
-    if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") { return $null }
-    if ((Zmc-Exec "?IDLE(1)") -ne "-1") { return $null }
-    $num = '^-?\d+(\.\d+)?$'
-    $d1 = Zmc-Exec "?DPOS(1)"; $m1 = Zmc-Exec "?MPOS(1)"
-    $d2 = Zmc-Exec "?DPOS(2)"; $m2 = Zmc-Exec "?MPOS(2)"
-    if (-not ($d1 -match $num -and $m1 -match $num -and $d2 -match $num -and $m2 -match $num)) { return $null }
-    $d1i = [int][Math]::Round([double]$d1); $m1i = [int][Math]::Round([double]$m1)
-    $d2i = [int][Math]::Round([double]$d2); $m2i = [int][Math]::Round([double]$m2)
-
-    Zmc-Exec "BASE(1)" | Out-Null
-    Zmc-Exec ("DPOS=" + ($d1i + 100)) | Out-Null
-    Zmc-Exec ("MPOS=" + ($m1i + 100)) | Out-Null
-    Start-Sleep -Milliseconds 100
-    $d2b = Zmc-Exec "?DPOS(2)"
-    Zmc-Exec "BASE(1)" | Out-Null
-    Zmc-Exec ("DPOS=" + $d1i) | Out-Null
-    Zmc-Exec ("MPOS=" + $m1i) | Out-Null
-    Start-Sleep -Milliseconds 100
-    if (-not ($d2b -match $num)) { return $null }
-    $followed = ([Math]::Abs([double]$d2b - $d2i) -gt 0.5)
-
-    # Whatever the follower did on the way back, Y2's counters end where they started.
-    $d2c = Zmc-Exec "?DPOS(2)"
-    if (-not ($d2c -match $num) -or [Math]::Abs([double]$d2c - $d2i) -gt 0.5) {
-        Zmc-Exec "BASE(2)" | Out-Null
-        Zmc-Exec "CANCEL(2)" | Out-Null
-        Zmc-Exec ("DPOS=" + $d2i) | Out-Null
-        Zmc-Exec ("MPOS=" + $m2i) | Out-Null
-        [void](Lock-Gantry)
-    }
-    return $followed
 }
 
 # The coordinate of the point where an axis's home search ends, in the corner frame this
@@ -885,7 +833,6 @@ function Get-HomingBlockers {
     if (-not $homingCfg.y1_input_confirmed) { $why += "The Y home sensor has not been seen to change input $($homingCfg.y1_datum_in) on this machine. Run the sensor check (it moves nothing)." }
     if ($homingCfg.x_input_confirmed -and $null -eq $homingCfg.x_home_active_level) { $why += "The X home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
     if ($homingCfg.y1_input_confirmed -and $null -eq $homingCfg.y1_home_active_level) { $why += "The Y home sensor was confirmed before its polarity was recorded. Run the sensor check once more (it moves nothing)." }
-    if ($machineState.link_follows_redefine -eq $true) { $why += "Measured at arming: on this controller Y2 follows a redefinition of Y1's position, so DATUM() on Y1 would drive Y2 alone when it zeroes Y1. Y homing is refused until another Y homing method is written." }
     return $why
 }
 
@@ -1862,10 +1809,6 @@ while ($listener.IsListening) {
             if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; continue }
             if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; continue }
             if (-not $machineState.y2_locked) { Send-Refusal "Y2 is not linked to Y1: homing Y would move one side of the gantry alone"; continue }
-            if ($machineState.link_follows_redefine -ne $false) {
-                Send-Refusal "The Y link check did not run when the gantry was armed, so it is not known whether homing Y1 would drive Y2 alone. Disarm and arm again."
-                continue
-            }
 
             # Where the cycle will end, checked before anything moves.
             $homeX = Get-HomedCoordinate "x"

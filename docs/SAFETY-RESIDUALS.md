@@ -1578,11 +1578,18 @@ machine 2026-10-16) and the end each sensor is at; the level from the sensor che
 linked axis is ever redefined — the counters are written only with the Y2 link out, once at
 the end (`Set-Datum`). The search writes no counter at all.
 
-⚠⚠ **The arm probe stays, pending the owner.** On the new path it has no consumer, and it is
-the only place left in the server that writes Y1's counters with Y2 linked. Removing it, and
-the refusal that rests on it, was proposed and is **not done**: it removes a safety check, so
-it waits on the owner's explicit decision. Until then Reset refuses whenever the probe measures
-that Y2 follows a redefinition, or cannot run — the state that stopped the machine today.
+⚠⚠ **The arm probe is removed, by the owner's decision (2026-10-18, 04:23 UTC).** On the new
+path it had no consumer, and it was the only place left in the server that wrote Y1's counters
+with Y2 linked. Because removing it removes a safety check, it was put to the owner as a
+question first rather than done; he chose to remove it. Removed with it: the homing blocker
+and the Reset refusal that rested on its result.
+
+What still holds the hazard it measured: the only remaining write to the gantry counters is
+`Set-GantryCounters`, which cancels the Y2 link before writing and relinks after, and the
+offline simulator counts every write to Y1's counters while Y2 is linked and fails the run if
+any homing path makes one. ⚠ Whether this controller's `CONNECT` moves Y2 on a redefinition
+of Y1 is now **not measured anywhere** — so any future code that writes `DPOS`/`MPOS` on axis 1
+must go through `Set-GantryCounters`, never directly.
 
 ### What else changed
 

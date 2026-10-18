@@ -3822,15 +3822,17 @@ in the simulator), and ≈ 0.1–0.2 mm overshoot past the sensor on the fast ap
 sensor at the mechanical extreme leaves little room. A stalled link stalls the stop, so a
 search that cannot read its input sends `RAPIDSTOP` and gives up.
 
-⚠⚠ **The arm probe is still in place.** Removing it was proposed — on the new path it guards
-nothing, since no linked axis is redefined — and is **waiting on the owner's decision**. Until
-then Reset still refuses when the probe measures "Y2 follows" or cannot run, and the page now
-says that instead of sending the operator back to the sensor check.
+⚠⚠ **The arm probe is removed** — put to the owner as a question first, since it is a safety
+check, and removed on his answer (2026-10-18, 04:23 UTC). On the new path it guarded nothing:
+no linked axis is redefined, and the one function that writes gantry counters
+(`Set-GantryCounters`) drops the Y2 link first. ⚠ Whether `CONNECT` moves Y2 on a redefinition
+of Y1 is therefore measured nowhere now; the simulator runs a controller that does, and the
+gantry still homes with zero racking.
 
 `scripts/test_homing_sim.ps1` now also runs Reset from a **disarmed** machine through the real
 arm sequence, a controller that stops answering mid-search, and counts writes to Y1's counters
-while Y2 is linked (zero on every homing path). 14 cases pass; the end position is within
-0.005 mm of where the simulated sensor puts it. ⚠ Same caveat as §17.8g: a simulator built
+while Y2 is linked (zero on every path, arming included). 13 cases pass; the end position is
+within 0.005 mm of where the simulated sensor puts it. ⚠ Same caveat as §17.8g: a simulator built
 from this repo's reading of the controller.
 
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)

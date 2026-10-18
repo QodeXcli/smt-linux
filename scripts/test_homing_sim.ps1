@@ -183,17 +183,12 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
         # The one-button path: Reset from a disarmed machine arms it (Invoke-Arm, the real
         # arm sequence against the simulator), then homes.
         $machineState.armed = $false; $machineState.gantry_enabled = $false; $machineState.y2_locked = $true
-        $machineState.link_follows_redefine = $null
         $urlPath = "/api/datum/reset"
         foreach ($once in 1) { . ([scriptblock]::Create($resetBody)) }
-        $sim.redefLinked = 0   # the arm probe writes Y1's counters on purpose; the search must not
         if ($urlPath -eq "/api/datum/home") { foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) } }
     } else {
         $machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.y2_locked = $true
-        $sim.wdog = 0
-        $machineState.link_follows_redefine = Test-LinkFollowsRedefinition
         $sim.wdog = 1
-        $sim.redefLinked = 0
         $urlPath = "/api/datum/home"
         foreach ($once in 1) { . ([scriptblock]::Create($homeBody)) }
     }
@@ -201,7 +196,7 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $r = [pscustomobject]@{
         name = $name; result = $script:result; x = $machineState.x; y = $machineState.y
         hx = [Math]::Round((Get-H 0), 3); hy = [Math]::Round((Get-H 1), 3); crash = $sim.crash; rack = [Math]::Round($sim.maxRack, 3)
-        redefLinked = $sim.redefLinked; armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $machineState.link_follows_redefine
+        redefLinked = $sim.redefLinked; armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $sim.followRedefine
         source = $machineState.datum_source; datum = $machineState.datum_set; homing = $machineState.homing_active
         invLeft = (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
     }
@@ -220,7 +215,9 @@ Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good
 Run-Case "Reset pressed while disarmed: arms, then homes" @{ xStart = 300; yStart = 250; disarmed = $true } { param($r) (& $good $r) -and $r.armed }
-Run-Case "Y2 follows a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } { param($r) $r.result -like "REFUSED*follows a redefinition*" -and -not $r.crash -and $r.follows -eq $true -and $r.hx -eq 300 }
+# A controller whose CONNECT moves Y2 on a redefinition of Y1: nothing on the homing path
+# redefines a linked axis, so the gantry must still home square to the link (rack 0).
+Run-Case "Y2 would follow a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } $good
 Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 8 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
 Run-Case "controller stops answering mid X search" @{ xStart = 300; yStart = 250; deadAt = 8 } { param($r) $r.result -like "*stopped answering*" -and -not $r.datum -and -not $r.homing }
 
@@ -257,7 +254,6 @@ function Check-Run([string]$name, [hashtable]$o, [scriptblock]$expect) {
     if (-not $ok) { $script:failures++ }
 }
 Check-Run "sensor check, dark-ON, wired as told" @{ xStart = 300; yStart = 250 } { param($s) ($s[1].Contains("OK[waiting]")) -and $s[2].Contains("OK[confirmed]: Confirmed: the x home sensor changes input 0 on this machine, and reads ON") -and ($s[3].Contains("OK[held]")) -and ($s[4].Contains("OK[released]")) -and $s[6].Contains("OK[confirmed]") -and $s[6].Contains("homing is switched on") -and $homingCfg.method -eq "switch" -and $homingCfg.x_home_active_level -eq -1 -and @(Get-HomingBlockers).Count -eq 0 }
-$machineState.link_follows_redefine = $false
 Check-Run "sensor check, X and Y swapped" @{ xStart = 300; yStart = 250; swap = $true } { param($s) $s[2] -like "*REFUSED: Input 1 changed, not 0, and input 1 already belongs to another sensor*" -and $homingCfg.method -ne "switch" -and -not $homingCfg.x_input_confirmed -and $homingCfg.x_datum_in -eq 0 }
 Check-Run "sensor check, X sensor on IN5 (adopted, not confirmed)" @{ xStart = 300; yStart = 250; xIn = 5 } { param($s) $s[2] -like "*REFUSED: The x home sensor is on input 5, not 0*" -and $homingCfg.x_datum_in -eq 5 -and -not $homingCfg.x_input_confirmed -and $homingCfg.method -ne "switch" }
 $homingCfg.x_datum_in = 0

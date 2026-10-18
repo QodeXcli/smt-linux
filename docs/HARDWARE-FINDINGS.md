@@ -3652,6 +3652,60 @@ position is **one of two values 22 mm apart**, and the operator UI should not pr
 taught position. Noted alongside the `x_at_home_mm` / `y_at_home_mm` placeholders, which are
 unaffected: they are machine coordinates and still need the stroke.
 
+#### 17.8f The home switches go on `IN0` / `IN1` — decided before the wiring (2026-10-18)
+
+Owner: *"say right now which is better and write the program for it, so I do the correct
+wiring — there is no time to come back later and change it."* A fair constraint, and it
+changes which way to be wrong: an input choice that is merely *fine* today but closes a door
+is worse than one that is identical today and leaves it open.
+
+### The choice
+
+**Both home sensors move from `IN10` / `IN11` to `IN0` / `IN1`.** The two reed limits take
+`IN2` and `IN3`, so all four land on the block the board prints `IN0`…`IN7`.
+
+### Why, and why it is low-regret rather than clever
+
+§18.2 recorded `IN0` / `IN1` as carrying a second function — **锁存 A / 锁存 B**, the hardware
+position latch — and said to leave them free rather than spend them on a switch. That advice
+is **inverted here, deliberately**, and the reasoning is worth stating because it reads like
+a contradiction:
+
+- A latch input is still an **ordinary input**. `DATUM()` on `IN0` behaves exactly as on
+  `IN10`, so **today the two wirings are indistinguishable**. Nothing is risked.
+- The latch captures the axis position **at the signal edge, in hardware**. That is a better
+  datum than a creep, and it is better *specifically here*: §17.8d established that the home
+  switch sits at the mechanical extreme, so the creep pass this machine most wants to avoid
+  is exactly the one `DATUM()` requires.
+- Nothing else on this machine needs an on-the-fly position capture. "Leave them free" was
+  advice to reserve them for the best available use, and homing **is** that use.
+- The cost of being wrong is asymmetric. Home on `IN0`/`IN1` and never building the latch
+  path loses nothing. Home on `IN10`/`IN11` and later wanting the latch costs a rewire on a
+  machine whose owner has just said there is no second visit.
+
+### ⚠ What is NOT being claimed
+
+**No latch homing is written, and none is promised on a date.** This repo holds exactly one
+line about the latch — a sentence from the manual's feature list, quoted in §18.2. There is
+no documentation here of the register names, of how many latch channels exist, or of whether
+two axes can latch independently. Writing a motion routine against guessed register names,
+for a search that is already an unbounded move (§17.8d), is precisely what this project does
+not do. The latch chapter gets read first; until then `/api/datum/reset` uses `DATUM()` on
+these inputs exactly as before.
+
+### What changed in code
+
+`webui-server.ps1`: `homing.x_datum_in = 0`, `y1_datum_in = 1`, and the two reed limits
+recorded as `x_limit_in = 2` / `y_limit_in = 3`. ✓ Every guard on these fields is a
+`$null -eq` test, so the value `0` passes correctly where a truthiness test would have read
+it as unset — checked at all nine use sites.
+
+⚠ They remain **PLANNED**. `homing.method` stays `"none"` and `/api/io/datum-check` still has
+to see each input change on the machine before switch homing turns on; moving the numbers
+changes nothing about that gate. ⚠ `x_limit_in` / `y_limit_in` are **read by nothing** — no
+input is configured as a controller-side limit, so `SafetyResidual::NoControllerSideTravelLimit`
+stands for both axes.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

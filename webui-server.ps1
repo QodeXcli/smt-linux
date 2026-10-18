@@ -412,8 +412,23 @@ $homingCfg = @{
     # rail) to IN11, both on the board's IN8..IN15 block, blues on that block's two EGND
     # pins. ⚠ Not yet confirmed by an /api/io/inputs read on the machine, which is why
     # method stays "none" and /api/datum/home still refuses.
-    x_datum_in = 10
-    y1_datum_in = 11
+    # ⚠⚠ Changed 2026-10-18 from IN10/IN11 to IN0/IN1, before the wiring was made, at the
+    # owner's "decide now, there is no time to come back and change it". IN0/IN1 are
+    # ORDINARY inputs as well as the hardware position latch (锁存 A/B), so DATUM() on them
+    # behaves exactly as it would on IN10/IN11 - today the two wirings are indistinguishable.
+    # What putting the HOME switches there buys is that the latch option stays open without
+    # a rewire, and a latch captures the axis position at the signal edge in hardware, which
+    # is a better datum than a creep. ⚠ Nothing in this server uses the latch yet; this repo
+    # holds one line about it (HARDWARE-FINDINGS.md §18.2). The choice is low-regret, not a
+    # promise. See §17.8f.
+    x_datum_in = 0
+    y1_datum_in = 1
+    # The two reed TRAVEL LIMITS (HARDWARE-FINDINGS.md §17.8c): X's at the left end of the
+    # beam, Y's at the front of the gantry. ⚠ Recorded so the wiring has one home, and read
+    # by nothing yet - no input is configured as a controller-side limit, so
+    # SafetyResidual::NoControllerSideTravelLimit stands for both axes.
+    x_limit_in = 2
+    y_limit_in = 3
     # ⚠⚠ Set to $true ONLY by /api/io/datum-check, which watches the input change while the
     # operator triggers that sensor on the machine. Not a checkbox and not a note: the
     # controller has to have SEEN the input move, because the whole homing cycle is an
@@ -500,7 +515,7 @@ if (Test-Path $stateFile) {
             foreach ($k in @("x_input_confirmed", "y1_input_confirmed")) {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [bool]$loaded.homing.$k }
             }
-            foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
+            foreach ($k in 'x_datum_in', 'y1_datum_in', 'x_limit_in', 'y_limit_in', 'x_datum_mode', 'y_datum_mode', 'search_speed', 'creep_speed') {
                 if ($null -ne $loaded.homing.$k) { $homingCfg[$k] = [int]$loaded.homing.$k }
             }
             foreach ($k in 'search_max_mm', 'x_at_home_mm', 'y_at_home_mm', 'mark_recover_max_mm', 'x_stop_from_home_mm', 'y_stop_from_home_mm') {
@@ -1319,8 +1334,9 @@ while ($listener.IsListening) {
         #
         # IN0..IN23 on three 10-pin blocks (ZMC304X/306X hardware manual V1.3 §2.2.4), plus
         # the one general input on each axis connector (IN24.., pin 2, "suggested: drive
-        # alarm"). ⚠ IN0 and IN1 are also the hardware position latch (锁存 A/B) - leave them
-        # free for that rather than spending them on a switch (HARDWARE-FINDINGS.md §18.2).
+        # alarm"). ⚠ IN0 and IN1 are also the hardware position latch (锁存 A/B), which is
+        # why the two HOME switches are wired there (§17.8f) - a latch is a better datum than
+        # a creep, and nothing else on this machine needs an on-the-fly position capture.
         if ($urlPath -eq "/api/io/inputs") {
             if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
             $last = [int]($request.QueryString["last"])

@@ -157,7 +157,14 @@ function New-SimWatch {
     return $w
 }
 function Start-Sleep { param([int]$Milliseconds) Step-Sim ($Milliseconds / 1000.0) }
-function Send-Head-Udp([string]$c) { [void]$sim.log.Add("HEAD:$c"); return $true }
+$script:simHeadReplies = New-Object System.Collections.Queue
+function Send-Head-Udp([string]$c) {
+    [void]$sim.log.Add("HEAD:$c")
+    # The head board answers its reset with one zN per fitted nozzle, then P.
+    if ($c -eq "101w") { for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $script:simHeadReplies.Enqueue("z$n") }; $script:simHeadReplies.Enqueue("P") }
+    return $true
+}
+function Read-HeadReport { if ($script:simHeadReplies.Count) { return $script:simHeadReplies.Dequeue() } return $null }
 # The head board answers unless a case says otherwise (no ping leaves this test).
 function Get-HeadBoardProblem { if ($sim.headDown) { return "the head board does not answer (simulated)" }; return "" }
 function Send-Gantry-Udp([string]$c) { [void]$sim.log.Add("GANTRY:$c"); return $true }
@@ -227,7 +234,8 @@ Run-Case "start at the stop position" @{ xStart = 116.33; yStart = 138 } $fast
 Run-Case "Y nearer its sensor than X" @{ xStart = 400; yStart = 20 } $fast
 # Head board silent: Reset still homes, but does not record the nozzles as raised, and says so.
 Run-Case "Reset never sends 102w" @{ xStart = 300; yStart = 250 } { param($r) (& $good $r) -and -not ($sim.log -contains "HEAD:102w") }
-Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*did not raise the nozzles*" -and -not $machineState.z_homed }
+Run-Case "Reset sends the head reset (parameters, 101w) and every nozzle homes" @{ xStart = 300; yStart = 250 } { param($r) (& $good $r) -and ($sim.log -contains "HEAD:101w") -and ($sim.log -contains "HEAD:71300p") -and $r.result -like "*Every nozzle homed*" -and $machineState.z_homed }
+Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*Head board command not delivered*" -and -not $machineState.z_homed }
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good

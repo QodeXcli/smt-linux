@@ -134,6 +134,66 @@ function Get-HeadBoardProblem {
     } catch { return $null }
 }
 
+# ---- Head board start-up (found on the machine 2026-10-18) -------------------------------
+# After power-on the head board does ONE move and then ignores motion until it has been given
+# its motion parameters and the vendor's head reset (101w). Measured: with the eight factory
+# parameter frames below and 101w, nozzle 4 went down/up three times and rotated three times;
+# without them, one move and nothing more. The board reports each nozzle reaching its home
+# sensor as z1..z12, then "P", to the factory PC's address 192.168.2.106 on UDP 6666 - so that
+# address must be on this PC (Ethernet 2) and this server listens on 6666.
+# 102w (home twelve Z axes) is still never sent: it hangs this board until a power cycle.
+$script:headRx = $null
+function Get-HeadRx {
+    if (-not $script:headRx) {
+        try { $u = New-Object System.Net.Sockets.UdpClient(6666); $u.Client.ReceiveTimeout = 20; $script:headRx = $u } catch {}
+    }
+    return $script:headRx
+}
+# One report from either board, or $null when none is waiting.
+function Read-HeadReport {
+    $u = Get-HeadRx
+    if (-not $u) { return $null }
+    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+    try { return ([System.Text.Encoding]::ASCII.GetString($u.Receive([ref]$ep))).Trim([char]0, [char]32) } catch { return $null }
+}
+# Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
+# Returns @{ ok; homed; missing; msg }.
+function Invoke-HeadInit([double]$timeoutSec = 30) {
+    $why = Get-HeadBoardProblem
+    if ($why) { return @{ ok = $false; homed = @(); missing = @(); msg = "Head board command not delivered: $why" } }
+    for ($k = 0; $k -lt 200; $k++) { if ($null -eq (Read-HeadReport)) { break } }   # drop stale reports
+    # The eight :2000 frames of the vendor's 保存设置 from this machine's run-parameter file
+    # (smt_link::udp ParameterUpload::as_read), without the Z-reset groups 51/52/53p, which move nozzles.
+    foreach ($f in @("50100.00p", "61100p", "6210p", "71300p", "72100p", "81100p", "8210p", "91300p")) { Send-Head-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { Send-Head-Udp ("00" + $n + "q") | Out-Null; Start-Sleep -Milliseconds 5 }
+    Send-Head-Udp "101w" | Out-Null
+    $homed = @{}; $done = $false
+    $w = [System.Diagnostics.Stopwatch]::StartNew(); $iter = 0
+    while ($w.Elapsed.TotalSeconds -lt $timeoutSec -and $iter -lt 6000) {
+        $iter++
+        if ((Get-Command Test-StopRequested -ErrorAction SilentlyContinue) -and (Test-StopRequested)) {
+            return @{ ok = $false; homed = @($homed.Keys); missing = @(); msg = "Stopped by the operator during the head reset." }
+        }
+        $m = Read-HeadReport
+        if ($null -eq $m) { Start-Sleep -Milliseconds 10; continue }
+        if ($m -match '^z(\d+)$') { $homed[[int]$Matches[1]] = $true }
+        elseif ($m -ceq 'P' -or $m -ceq 'p') { $done = $true }
+        $all = $true
+        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $all = $false } }
+        if ($done -and ($all -or $w.Elapsed.TotalSeconds -gt 3)) { break }
+    }
+    $missing = @(); for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $missing += $n } }
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
+    $machineState.z_unhomed = $missing
+    if ($homed.Count -gt 0) { $machineState.z_homed = $true }
+    if (-not $done -and $homed.Count -eq 0) {
+        return @{ ok = $false; homed = @(); missing = $missing; msg = "The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." }
+    }
+    $msg = "Head reset done: " + $homed.Count + " of " + $headCfg.nozzle_count + " nozzles reached their home sensor."
+    if ($missing.Count) { $msg += " NOT homed: nozzle " + ($missing -join ", ") + " - check its home sensor; it may still be down." }
+    return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; msg = $msg }
+}
+
 function Send-Gantry-Udp([string]$cmd) {
     try {
         $udp = New-Object System.Net.Sockets.UdpClient
@@ -600,7 +660,7 @@ $homingCfg = @{
 $headCfg = @{
     nozzle_count = 8
     z_pulses_per_mm = 100.0
-    z_max_down_mm = 15.0
+    z_max_down_mm = 42.0   # owner 2026-10-18: the feeder pick is 39 mm down; 100 pulses/mm measured
     z_down_sign = -1
 }
 
@@ -798,6 +858,7 @@ $machineState = [hashtable]::Synchronized(@{
     z_cfg = $headCfg
     # False until 102w (Z home) is sent in this session: before that, Z positions are unknown.
     z_homed = $false
+    z_unhomed = @()
     # Lets an open UI page notice that the server restarted and reload itself.
     server_started = (Get-Date).ToString("o")
     x = 0.0
@@ -839,6 +900,9 @@ for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
 function Move-NozzleZ([int]$noz, [int]$steps) {
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
+    if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz) -and $steps -gt 0) {
+        return "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"
+    }
     $cur = [int]$machineState.z_heights["z_$noz"]
     $target = $cur + $steps
     $maxSteps = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
@@ -2022,8 +2086,10 @@ while ($listener.IsListening) {
             #    The nozzles are therefore NOT raised by Reset: unless every Z is already known to
             #    be at the top, the page asks the operator to look before the sweep (one confirm,
             #    shared with arming, recorded as Z zero), and the result says so again.
-            $machineState.last = "Homing: nozzles are NOT raised by Reset (102w hangs this head board) - they must already be up."
-            $machineState.home_head_problem = "Reset did not raise the nozzles (102w hangs this head board). Check by eye that every nozzle is up."
+            $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
+            $hi = Invoke-HeadInit 30
+            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Send-Refusal $hi.msg; continue }
+            $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
 
             # The counters are not touched before the search: each axis's travel is measured
             # from where it starts, and nothing is redefined until both sensors are found.
@@ -2075,7 +2141,7 @@ while ($listener.IsListening) {
             $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
             $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
             $machineState.home_ms_per_read = $hg.ms_per_read
-            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + " ⚠ Reset did not raise the nozzles (102w hangs this head board): check by eye that every nozzle is up.")
+            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { " Every nozzle homed on its sensor." }))
             Send-Json $machineState
             continue
         }
@@ -2174,17 +2240,11 @@ while ($listener.IsListening) {
         # 102w itself had not been sent. The board reports z1..z12; this server does not
         # receive them yet, so it waits a fixed time and then treats every Z as at 0.
         if ($urlPath -eq "/api/head/z-home") {
-            # ⚠⚠ Disabled 2026-10-18: the head board stops answering the network after 102w and
-            # stays silent until its power is cycled (see the Reset note above).
-            Send-Refusal "Z home (102w) is disabled: on this machine it hangs the head board until its power is cycled (it homes 12 Z axes and only 8 are fitted). Raise the nozzles with the up button, then press 'nozzles are at the top (Z zero)'."
-            continue
+            # The vendor's head reset (parameters + 101w), not 102w - see Invoke-HeadInit.
             if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            Send-Head-Udp "102w" | Out-Null
-            Start-Sleep -Milliseconds 3000
-            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
-            $machineState.z_homed = $true
-            $machineState.last = "Z home sent (102w). All Z assumed at the top stop - check visually."
+            $hi = Invoke-HeadInit 30
+            if (-not $hi.ok) { Send-Refusal $hi.msg; continue }
+            $machineState.last = $hi.msg
             Send-Json $machineState
             continue
         }

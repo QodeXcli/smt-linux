@@ -1751,3 +1751,29 @@ The likeliest reason, not proven: `102w` homes **twelve** Z axes and only **eigh
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — the head board needs its parameters and 101w after power-on
+
+Measured on the machine, raw UDP with the board's reports captured on UDP 6666:
+- The head board reports to **192.168.2.106** (the factory PC; it ARPs for it). With that
+  address added to Ethernet 2 (and 192.168.1.106 to Ethernet, for the gantry board) its reports
+  arrive: `z,<pulses>,s`, `D`, `z1`..`z8`, `P`.
+- Without anything else, after power-on the board does **one** move and then ignores motion.
+- The eight `:2000` frames of the vendor's 保存设置 from this machine's run-parameter file
+  (`50100.00p 61100p 6210p 71300p 72100p 81100p 8210p 91300p`, not the moving 51/52/53p),
+  then the vendor reset's `001q`..`008q` and **`101w`**: every nozzle homed on its sensor
+  (`z1 z3 z4 z5 z6 z7 z8`, then `P`), and nozzle 4 went down/up three times and rotated three
+  times. Z scale confirmed: 1000 steps = 10 mm.
+
+### What changed
+- Reset and the Z home button run this head reset (`Invoke-HeadInit`) and wait for `zN` / `P`.
+  A nozzle that does not report home is named and may only move up.
+- `z_max_down_mm` 15 -> 42 (owner: the feeder pick is 39 mm down).
+
+### ⚠ Open
+- ⚠ **Nozzle 2 did not report home** (`z2` missing): its sensor, cable or mechanics need a look.
+- The parameter frames are written to the head board's non-volatile memory at every reset.
+- `102w` is still never sent.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

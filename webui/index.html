@@ -353,6 +353,10 @@
     th { background: var(--surface-2); color: var(--dim); font-size: 11.5px; text-transform: uppercase; }
     td.mono { font-family: var(--mono); }
     tr.selected { background: rgba(56, 139, 253, 0.15); }
+    #pnpTableBody tr.pnp-row { cursor: pointer; }
+    #pnpTableBody tr.pnp-row:hover { background: rgba(56, 139, 253, 0.07); }
+    #pnpTableBody tr.selected { background: rgba(56, 139, 253, 0.25); outline: 2px solid var(--accent); outline-offset: -2px; }
+    #pnpTableBody tr.skipped td:not(:first-child) { opacity: 0.45; }
     
     /* CAD Canvas Host */
     .cv-host {
@@ -654,6 +658,13 @@
       </div>
     </div>
 
+    <!-- How to get the camera onto the board and onto a component, as live steps. -->
+    <div class="card" style="padding:10px 16px">
+      <div class="card-hd"><h2>مراحل رفتن روی برد و قطعه</h2><span class="note">هر مرحله که انجام شود ✅ می‌گیرد</span></div>
+      <ol id="jobSteps" style="margin:0;padding-inline-start:22px;font-size:13px;line-height:1.9"></ol>
+      <div class="note">⚠ برداشتن قطعه با نازل از فیدر و گذاشتن آن روی برد هنوز ساخته نشده است. الان دوربین بالا روی برد و روی هر قطعه می‌رود تا موقعیت‌ها را ببینید و درست کنید.</div>
+    </div>
+
     <!-- Manual add form -->
     <div class="card" id="manualForm" style="display:none;padding:12px 16px">
       <div class="card-hd"><h2>افزودن دستی قطعه</h2><span class="note">مختصات نسبت به مبدأ برد (mm)، همان مختصات فایل CAD</span></div>
@@ -712,10 +723,14 @@
             </div>
             <div style="flex:1;min-width:200px;display:flex;flex-direction:column;gap:8px">
               <div class="note" id="verifyInfo">یک قطعه را از جدول یا نقشه انتخاب کنید.</div>
-              <button class="btn btn-primary" onclick="gotoSelected()">۱) بردن دوربین بالا روی قطعه</button>
+              <div style="display:flex;gap:6px;flex-wrap:wrap">
+                <button class="btn btn-grow" onclick="teachBoardOrigin()" title="مرکز دوربین بالا (خط قرمز) باید روی نقطهٔ صفر فایل CAD روی برد باشد">📍 ثبت مبدأ برد = مرکز دوربین</button>
+                <button data-motion class="btn btn-grow" onclick="gotoBoardOrigin()">رفتن به مبدأ برد</button>
+              </div>
+              <button data-motion class="btn btn-primary" onclick="gotoSelected()">۱) بردن دوربین بالا روی قطعه</button>
               <div style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">
-                <span class="note">اصلاح با جوگ:</span>
-                <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option></select>
+                <span class="note">جوگ (mm):</span>
+                <select id="vStep" class="fi"><option>0.05</option><option selected>0.1</option><option>0.5</option><option>1</option><option>5</option><option>10</option></select>
                 <button class="btn" onclick="jog('x',-1,vStepVal())">X-</button>
                 <button class="btn" onclick="jog('x',1,vStepVal())">X+</button>
                 <button class="btn" onclick="jog('y',-1,vStepVal())">Y-</button>
@@ -735,13 +750,19 @@
       <div class="card" style="max-height:760px;overflow-y:auto">
         <div class="card-hd">
           <h2>لیست قطعات چیدمان</h2>
-          <span class="note" id="jobSummary"></span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+            <span class="note" id="jobSummary"></span>
+            <button class="btn btn-xs" onclick="setAllPlaced(true)">✓ همه نصب شوند</button>
+            <button class="btn btn-xs" onclick="setAllPlaced(false)">✗ هیچ‌کدام نصب نشود</button>
+          </div>
         </div>
+        <div class="note">روی هر ردیف کلیک کنید تا انتخاب شود. تیک «نصب» یعنی این قطعه گذاشته می‌شود؛ تیک را بردارید تا برداشته نشود.</div>
         <div class="tbl-host">
           <table>
             <thead>
               <tr>
-                <th>✓</th>
+                <th title="تیک = این قطعه نصب می‌شود"><label style="display:flex;gap:4px;align-items:center;cursor:pointer;white-space:nowrap"><input type="checkbox" id="placeAllBox" onchange="setAllPlaced(this.checked)"> نصب</label></th>
+                <th title="موقعیت با دوربین بالا تأیید شده">تأیید</th>
                 <th>نام</th>
                 <th>مقدار / پکیج</th>
                 <th>X (mm)</th>
@@ -749,7 +770,6 @@
                 <th>زاویه</th>
                 <th>فیدر</th>
                 <th>نازل</th>
-                <th style="text-align:center">عدم نصب</th>
                 <th></th>
               </tr>
             </thead>
@@ -1548,7 +1568,11 @@ async function pressReset() {
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، نازل‌ها بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
-  if (r && !r.error && r.home_past_mm) logAction(`ریست شد. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر.`);
+  if (r && !r.error && r.home_past_mm) {
+    logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
+    // The nozzle-up command went out but the head board did not answer: say so where it is seen.
+    if (r.home_head_problem) showToast('برد هد جواب نداد، پس فرمان بالا بردن نازل‌ها احتمالاً نرسید. با چشم ببینید همهٔ نازل‌ها بالا هستند.\n(' + r.home_head_problem + ')');
+  }
   else if (r) logAction(r.last || 'ریست انجام شد.');
 }
 
@@ -1750,6 +1774,7 @@ const REFUSAL_FA = [
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
   [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
+  [/Head board command not delivered/, 'فرمان به برد هد نرسید، پس فرستاده نشد و انجام‌شده هم حساب نشد: برد هد (192.168.2.116) از این کامپیوتر جواب نمی‌دهد. برق برد هد و کابل شبکه‌اش روی پورت Ethernet 2 کامپیوتر را چک کنید. تا جواب ندهد، بالا و پایین رفتن و چرخش نازل‌ها کار نمی‌کند.'],
   [/Camera lamp command not delivered: .*192\.168\.2\./, 'فرمان چراغ دوربین بالا به برد هد نرسید: پورت شبکهٔ کامپیوتر که به برد هد (192.168.2.116) می‌رود وصل نیست. کابل شبکهٔ برد هد و روشن بودن آن را چک کنید؛ تا وصل نشود نازل‌ها و وکیوم هم فرمان نمی‌گیرند.'],
   [/Camera lamp command not delivered/, 'فرمان چراغ دوربین پایین به برد گانتری نرسید: پورت شبکهٔ کامپیوتر که به برد گانتری (192.168.1.116) می‌رود وصل نیست. کابل و برق برد را چک کنید.'],
   [/Armed, but the gantry is not live/, 'ARM شد ولی درایوهای گانتری روشن نشدند. علت در پیغام انگلیسی پایین است.'],
@@ -2506,7 +2531,9 @@ async function allValves(act) {
 // Raise every fitted nozzle by the selected step (allowed while Z is unknown: up only).
 async function allZUpMaster() {
   for (let i = 1; i <= NOZZLE_COUNT; i++) {
-    await fetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' });
+    const d = await (await fetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' })).json().catch(() => ({}));
+    // The head board not answering refuses every nozzle the same way: say it once and stop.
+    if (d.error && /Head board command not delivered/.test(d.error)) { showToast(translateRefusal(d.error)); break; }
   }
   const r = await (await fetch('/api/status')).json();
   updateUI(r);
@@ -2712,6 +2739,7 @@ function updateUI(s) {
   }
   if (!s.armed) window.__expectDisarm = false;
   machineState = s;
+  try { renderJobSteps(); } catch (e) {}
   // A restarted server may have different code and state: never keep driving it from a stale page.
   if (s.server_started) {
     if (window.__serverStarted && window.__serverStarted !== s.server_started) { location.reload(); return; }
@@ -2920,6 +2948,7 @@ function refreshPlacement() {
   renderPlacementTable();
   updateAlignmentSelector();
   updateVerifyPanel();
+  renderJobSteps();
   document.getElementById('originText').textContent = boardOrigin
     ? `X=${boardOrigin.x.toFixed(2)}  Y=${boardOrigin.y.toFixed(2)} mm` : 'ثبت نشده';
 }
@@ -2956,7 +2985,8 @@ function drawPCB() {
   const scale = Math.min((w - 80) / spanX, (h - 80) / spanY);
   // CAD Y points up; the canvas Y points down.
   const toPx = (x, y) => ({ px: w / 2 + (x - (minX + maxX) / 2) * scale, py: h / 2 - (y - (minY + maxY) / 2) * scale });
-  pcbView = { toPx };
+  // What a click may land on for each component: its mark and its name, both drawn below.
+  pcbView = { toPx, hits: [] };
 
   ctx.fillStyle = '#101720';
   ctx.strokeStyle = '#388bfd';
@@ -2984,19 +3014,21 @@ function drawPCB() {
     ctx.fillStyle = '#8b949e';
     ctx.font = '9px monospace';
     ctx.fillText(c.ref, px + 8, py + 3);
+    pcbView.hits.push({ idx, px, py, x0: px - 10, x1: px + 10 + ctx.measureText(c.ref).width, y0: py - 9, y1: py + 9 });
   });
 }
 
+// Selects the component whose mark or name was clicked; between several, the nearest mark.
+// Clicking near a mark (20 px) counts too: the marks are only 12 px wide.
 function onCanvasClick(ev) {
   if (!pcbView) return;
   const r = ev.target.getBoundingClientRect();
-  const mx = ev.clientX - r.left, my = ev.clientY - r.top;
-  let best = -1, bestD = 14 * 14;
-  components.forEach((c, idx) => {
-    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
-    const { px, py } = pcbView.toPx(c.x, c.y);
-    const d = (px - mx) ** 2 + (py - my) ** 2;
-    if (d < bestD) { bestD = d; best = idx; }
+  const mx = (ev.clientX - r.left) * (ev.target.width / r.width), my = (ev.clientY - r.top) * (ev.target.height / r.height);
+  let best = -1, bestD = Infinity;
+  (pcbView.hits || []).forEach(h => {
+    const d = (h.px - mx) ** 2 + (h.py - my) ** 2;
+    const onIt = mx >= h.x0 && mx <= h.x1 && my >= h.y0 && my <= h.y1;
+    if ((onIt || d < 20 * 20) && d < bestD) { bestD = d; best = h.idx; }
   });
   if (best >= 0) selectComponent(best);
 }
@@ -3013,10 +3045,10 @@ function renderPlacementTable() {
   let html = '';
   components.forEach((c, idx) => {
     if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
-    const sel = idx === selectedIdx ? 'background:rgba(56,139,253,.15)' : '';
     html += `
-      <tr style="${sel}">
-        <td title="${c.verified ? 'موقعیت تأیید شده' : 'موقعیت تأیید نشده'}">${c.verified ? '✅' : '⬜'}</td>
+      <tr data-idx="${idx}" class="pnp-row${idx === selectedIdx ? ' selected' : ''}${c.skip ? ' skipped' : ''}" onclick="onRowClick(event, ${idx})">
+        <td style="text-align:center"><input type="checkbox" ${c.skip ? '' : 'checked'} title="تیک = این قطعه نصب می‌شود" onchange="toggleComponentSkip(${idx}, !this.checked)"></td>
+        <td style="text-align:center" title="${c.verified ? 'موقعیت تأیید شده' : 'موقعیت تأیید نشده'}">${c.verified ? '✅' : '—'}</td>
         <td><b>${esc(c.ref)}</b></td>
         <td style="color:var(--dim)">${esc(c.val)} / ${esc(c.pkg)}</td>
         <td><input type="number" step="0.01" class="fi" style="width:74px" value="${c.x}" onchange="editComponent(${idx}, 'x', this.value)"></td>
@@ -3024,22 +3056,40 @@ function renderPlacementTable() {
         <td><input type="number" step="0.1" class="fi" style="width:60px" value="${c.rot}" onchange="editComponent(${idx}, 'rot', this.value)"></td>
         <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'feeder', this.value)">${feederOptions(c.feeder)}</select></td>
         <td><select class="fi" onchange="assignFeederNozzle(${idx}, 'nozzle', this.value)">${nozzleOptions(c.nozzle)}</select></td>
-        <td style="text-align:center">
-          <input type="checkbox" ${c.skip ? 'checked' : ''} onchange="toggleComponentSkip(${idx}, this.checked)">
-        </td>
-        <td style="white-space:nowrap">
-          <button class="btn btn-xs" onclick="selectComponent(${idx})">انتخاب</button>
-          <button class="btn btn-xs btn-quiet" onclick="deleteComponent(${idx})">حذف</button>
-        </td>
+        <td style="white-space:nowrap"><button class="btn btn-xs btn-quiet" onclick="deleteComponent(${idx})">حذف</button></td>
       </tr>`;
   });
   tb.innerHTML = html;
+
+  // The header box is ticked when every shown component will be placed, half-ticked when some.
+  const shown = components.filter(c => currentSideFilter === 'all' || c.side === currentSideFilter);
+  const placed = shown.filter(c => !c.skip).length;
+  const box = document.getElementById('placeAllBox');
+  if (box) { box.checked = placed > 0 && placed === shown.length; box.indeterminate = placed > 0 && placed < shown.length; }
 
   const active = components.filter(c => !c.skip);
   const unassigned = active.filter(c => !c.feeder || !c.nozzle).length;
   const unverified = active.filter(c => !c.verified).length;
   document.getElementById('jobSummary').textContent =
-    `${active.length} قطعه برای نصب · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`;
+    `${active.length} از ${components.length} قطعه نصب می‌شود · ${unassigned} بدون فیدر/نازل · ${unverified} موقعیت تأییدنشده`;
+}
+
+// A click anywhere on a row selects that component, except on the row's own controls: the
+// table is redrawn on selection, which would close a list or box being clicked.
+function onRowClick(ev, idx) {
+  if (ev.target.closest('input, select, button, label, option')) return;
+  selectComponent(idx);
+}
+
+// Place every shown component, or none (the side filter decides which are shown).
+function setAllPlaced(on) {
+  let n = 0;
+  components.forEach(c => {
+    if (currentSideFilter !== 'all' && c.side !== currentSideFilter) return;
+    if (c.skip === on) { c.skip = !on; n++; }
+  });
+  logAction(on ? `${n} قطعه به لیست نصب اضافه شد.` : `${n} قطعه از لیست نصب برداشته شد.`);
+  refreshPlacement();
 }
 
 function editComponent(idx, field, value) {
@@ -3174,6 +3224,44 @@ async function waitUntilStopped(timeoutMs) {
 function selectComponent(idx) {
   selectedIdx = idx;
   refreshPlacement();
+  // Bring the row into view inside the table's own scroll box only: scrolling the page would
+  // move the board view the operator just clicked out from under the mouse.
+  const row = document.querySelector(`#pnpTableBody tr[data-idx="${idx}"]`);
+  const box = row && row.closest('.card');
+  if (box) {
+    const rr = row.getBoundingClientRect(), br = box.getBoundingClientRect();
+    if (rr.top < br.top || rr.bottom > br.bottom) box.scrollTop += rr.top - br.top - br.height / 2;
+  }
+}
+
+// Where the CAD file's zero is likely to be on the board, read from the signs of its
+// coordinates (CAD Y points up). Only a hint: the file's own drawing is the authority.
+function boardZeroHint() {
+  if (!components.length) return 'نقطهٔ صفر فایل CAD';
+  const xs = components.map(c => c.x), ys = components.map(c => c.y);
+  const h = Math.min(...xs) >= -1 ? 'چپ' : (Math.max(...xs) <= 1 ? 'راست' : '');
+  const v = Math.min(...ys) >= -1 ? 'پایین' : (Math.max(...ys) <= 1 ? 'بالا' : '');
+  return (h && v) ? `نقطهٔ صفر فایل CAD (در این فایل احتمالاً گوشهٔ ${v}-${h} برد)` : 'نقطهٔ صفر فایل CAD (در این فایل داخل برد است؛ از نقشهٔ CAD ببینید کجاست)';
+}
+
+// The steps card on the placement tab: what is done, and what to do next.
+function renderJobSteps() {
+  const ol = document.getElementById('jobSteps');
+  if (!ol) return;
+  const s = machineState || {};
+  const c = components[selectedIdx];
+  const active = components.filter(o => !o.skip);
+  const steps = [
+    [!!s.datum_set, 'گانتری Home شده باشد: بعد از هر روشن‌شدن یک بار «⟲ ریست» بالای صفحه.'],
+    [components.length > 0, 'فایل Pick & Place (CSV) را بارگذاری کنید (یا قطعه‌ها را دستی اضافه کنید).'],
+    [!!boardOrigin, `مبدأ برد: دوربین بالا را با جوگ پنل «تأیید موقعیت» (قدم ۵ یا ۱۰ میلی‌متر برای راه دور) روی ${boardZeroHint()} ببرید تا خط‌های قرمز رویش باشند، بعد «📍 ثبت مبدأ برد». اگر بعد دوربین آینه‌ای رفت، تیک «X/Y برد برعکس» را عوض کنید.`],
+    [!!c, 'یک قطعه انتخاب کنید: روی ردیفش در جدول یا روی خودش در نقشه کلیک کنید.'],
+    [!!(c && c.verified), '«۱) بردن دوربین بالا روی قطعه». اگر وسط پد نبود با جوگ درستش کنید و «۲) موقعیت درست است». «قطعهٔ بعدی» می‌رود سراغ بعدی.'],
+    [active.length > 0 && active.every(o => o.feeder && o.nozzle), 'برای هر قطعه‌ای که نصب می‌شود فیدر و نازل انتخاب کنید (هم‌مقدارها با هم عوض می‌شوند).'],
+  ];
+  const next = steps.findIndex(st => !st[0]);
+  ol.innerHTML = steps.map(([done, text], i) =>
+    `<li style="${i === next ? 'color:#fff;font-weight:700' : (done ? 'color:var(--dim)' : '')}">${done ? '✅' : (i === next ? '👉' : '○')} ${text}</li>`).join('');
 }
 
 function selectRelative(d) {

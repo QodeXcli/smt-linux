@@ -46,7 +46,7 @@ function New-Sim([hashtable]$o) {
         ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; minH = @{ 0 = 1e9; 1 = 1e9 }; followRedefine = [bool]$o.followRedefine
         darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0
         stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); deadAt = $(if ($o.deadAt) { [double]$o.deadAt } else { 1e9 })
-        sensorMm = 3.0; ppm = $ppm; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
+        sensorMm = 3.0; ppm = $ppm; headDown = [bool]$o.headDown; xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
     }
     # h = distance from the home end in mm. Home is in the NEGATIVE controller direction.
     $strokes = @{ 0 = 680.0; 1 = 520.0; 2 = 520.0 }
@@ -158,6 +158,8 @@ function New-SimWatch {
 }
 function Start-Sleep { param([int]$Milliseconds) Step-Sim ($Milliseconds / 1000.0) }
 function Send-Head-Udp([string]$c) { [void]$sim.log.Add("HEAD:$c"); return $true }
+# The head board answers unless a case says otherwise (no ping leaves this test).
+function Get-HeadBoardProblem { if ($sim.headDown) { return "the head board does not answer (simulated)" }; return "" }
 function Send-Gantry-Udp([string]$c) { [void]$sim.log.Add("GANTRY:$c"); return $true }
 function Clear-FeederQueue { return @() }
 function Test-EncoderLimits { return $true }
@@ -179,7 +181,7 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $homingCfg.method = "switch"; $homingCfg.x_input_confirmed = $true; $homingCfg.y1_input_confirmed = $true
     $lvl = $(if ($sim.darkOn) { -1 } else { 0 })
     $homingCfg.x_home_active_level = $lvl; $homingCfg.y1_home_active_level = $lvl
-    $script:result = ""
+    $script:result = ""; $machineState.z_homed = $false
     if ($o.disarmed) {
         # The one-button path: Reset from a disarmed machine arms it (Invoke-Arm, the real
         # arm sequence against the simulator), then homes.
@@ -219,6 +221,12 @@ $good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($
 $fast = { param($r) (& $good $r) -and $r.slideX -lt 1.0 -and $r.slideY -lt 1.0 -and [Math]::Abs($r.pastX - $r.slideX) -lt 0.05 -and [Math]::Abs($r.pastY - $r.slideY) -lt 0.05 }
 Run-Case "mid-travel start" @{ xStart = 300; yStart = 250 } $fast
 Run-Case "far-end start (X 670, Y 510)" @{ xStart = 670; yStart = 510 } $fast
+# The usual start: from the stop position the last Reset left it at.
+Run-Case "start at the stop position" @{ xStart = 116.33; yStart = 138 } $fast
+# Y meets its sensor before X (BASE is on X when it does).
+Run-Case "Y nearer its sensor than X" @{ xStart = 400; yStart = 20 } $fast
+# Head board silent: Reset still homes, but does not record the nozzles as raised, and says so.
+Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $true } { param($r) (& $good $r) -and $r.result -like "*did not reach the head board*" -and -not $machineState.z_homed }
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good
 Run-Case "light-ON sensor (active level OFF)" @{ xStart = 300; yStart = 250; darkOn = $false } $good

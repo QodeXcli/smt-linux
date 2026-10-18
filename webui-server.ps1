@@ -117,6 +117,23 @@ function Get-BoardPortProblem([string]$ip) {
     } catch { return $null }
 }
 
+# A live port is not a live board. On 2026-10-18 the head board's port on the PC was up while
+# the board answered nothing at all, not even ARP: every lift and rotation was lost without a
+# message, and the server still recorded each move as made. The board answers ping (docs/
+# camera-integration.md, 2026-09-12), so a head command checks the port and pings the board
+# first; an answer is trusted for 5 s, so jogging stays quick. Returns "" when the board
+# answered, otherwise why not; $null when the check itself could not run.
+function Get-HeadBoardProblem {
+    $port = Get-BoardPortProblem $HeadIp
+    if ($port) { return $port }
+    if ($script:headSeenAt -and ([DateTime]::Now - $script:headSeenAt).TotalSeconds -lt 5) { return "" }
+    try {
+        $reply = (New-Object System.Net.NetworkInformation.Ping).Send($HeadIp, 300)
+        if ($reply.Status -eq 'Success') { $script:headSeenAt = [DateTime]::Now; return "" }
+        return ("the head board $HeadIp does not answer this PC (ping: " + $reply.Status + "), although this PC's port on its network is up: the board is off, its cable is in another port, or its address is not $HeadIp")
+    } catch { return $null }
+}
+
 function Send-Gantry-Udp([string]$cmd) {
     try {
         $udp = New-Object System.Net.Sockets.UdpClient
@@ -501,7 +518,7 @@ $homingCfg = @{
     y1_input_confirmed = $false
     # The raw level (-1 = ON, 0 = OFF, as ?IN() answers) each home input reads WHILE ITS
     # SENSOR IS TRIGGERED. Recorded by /api/io/datum-check from what the controller was seen
-    # to read, never typed. The home search (Invoke-AxisHome) compares the raw input with
+    # to read, never typed. The home search (Invoke-GantryHome) compares the raw input with
     # this level, so it does not depend on how the controller itself reads an origin input -
     # ZMotion takes one as ACTIVE WHEN OFF ("ZMC控制器输入OFF时,认为有信号输入"), while the
     # EE-SX672 in dark-ON mode pulls its input ON when the flag is in the slot, which is why
@@ -525,8 +542,11 @@ $homingCfg = @{
     # search speed decides how far an axis slides past the point its sensor fires, and the
     # owner says each sensor sits at the mechanical extreme with a margin nobody has measured.
     # Raised 20 -> 50 mm/s on 2026-10-18 at the owner's request, with the stop made sharper
-    # (no S-curve, cancel before reading, Invoke-AxisHome) so the slide stays ~0.5 mm, and
+    # (no S-curve, cancel before reading, Invoke-GantryHome) so the slide stays ~0.5 mm, and
     # every Reset now reports the slide it measured (docs/SAFETY-RESIDUALS.md, fourth entry).
+    # Not doubled when the owner asked for a Reset twice as fast: the first Reset at 50 mm/s
+    # measured 1.5 mm past each sensor, three times the estimate, and the margin is unmeasured.
+    # X and Y search together instead, which halves the search time (fifth entry).
     search_speed = 25000             # 50 mm/s
     creep_speed = 1000               # 2 mm/s
     # Upper cap on the search travel. The bound actually used is the axis stroke + 20 mm,
@@ -999,7 +1019,7 @@ function Wait-IdleServingStop([int]$timeoutMs, [string]$what) {
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         if (Test-AxesIdle) { return "" }
         if (Test-StopRequested) { return "Stopped by the operator during homing ($what)." }
-        Start-Sleep -Milliseconds 50
+        Start-Sleep -Milliseconds 10
     }
     Zmc-Exec "RAPIDSTOP(2)" | Out-Null
     return ("$what did not finish within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
@@ -1014,7 +1034,7 @@ function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeL
     Zmc-Exec "BASE($axis)" | Out-Null
     Zmc-Exec ("MOVE(" + (-$ctrlDir * $maxPulses) + ")") | Out-Null
     $timeoutMs = [int](($maxPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000
-    $r = Wait-HomeEdge $axis $datumIn $activeLevel $false $timeoutMs
+    $r = Wait-HomeEdge $axis $datumIn $activeLevel $timeoutMs
     switch ($r.how) {
         "edge" { }
         "stopped" { return "Stopped by the operator during homing." }
@@ -1025,36 +1045,27 @@ function Exit-HomeSensor([int]$axis, [int]$datumIn, [int]$ctrlDir, [int]$activeL
     return (Wait-IdleServingStop 5000 "moving off the home sensor")
 }
 
-# Watch one home input while a MOVE runs on its axis, as fast as the link answers - no sleep:
-# at 50 mm/s every 5 ms of delay is another 0.25 mm past a sensor that sits at the end stop.
-# The moment the input reads the wanted state, the axis position is read and the move is
-# cancelled (it decelerates; Y2 follows Y1 through it). STOP from the page is served
-# throughout. Returns @{ how = "edge"; pos = DPOS at the edge } or how = "ended" (the move
-# ran out first), "stopped", "lost" (the controller stopped answering) or "timeout".
-function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [bool]$wantBlocked, [int]$timeoutMs) {
+# Watch one home input while a MOVE runs its axis OFF the sensor, as fast as the link answers -
+# no sleep. The moment the input reads clear, the axis position is read (on the creep that
+# reading IS the home, so it comes before anything else) and the move is cancelled. STOP from
+# the page is served throughout. Returns @{ how = "edge"; pos = DPOS at the edge } or how =
+# "ended" (the move ran out first), "stopped", "lost" (the controller stopped answering) or
+# "timeout".
+function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $polls = 0
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         $v = Zmc-Exec ("?IN(" + $datumIn + ")")
         # A search that cannot see its sensor must not keep moving.
         if (-not ($v -match '^-?\d+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
-        if (([int]$v -eq $activeLevel) -eq $wantBlocked) {
-            if ($wantBlocked) {
-                # Fast approach: every round trip before the cancel is travel past the sensor,
-                # so cancel first. This position is not the home; it only says where it stopped.
-                Zmc-Exec "BASE($axis)" | Out-Null
-                Zmc-Exec "CANCEL(2)" | Out-Null
-                $p = Zmc-Exec "?DPOS($axis)"
-            } else {
-                # Creep: this reading IS the home, so it is taken before anything else.
-                $p = Zmc-Exec "?DPOS($axis)"
-                Zmc-Exec "BASE($axis)" | Out-Null
-                Zmc-Exec "CANCEL(2)" | Out-Null
-            }
+        if ([int]$v -ne $activeLevel) {
+            $p = Zmc-Exec "?DPOS($axis)"
+            Zmc-Exec "BASE($axis)" | Out-Null
+            Zmc-Exec "CANCEL(2)" | Out-Null
             if (-not ($p -match '^-?[\d.]+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
             return @{ how = "edge"; pos = [double]$p }
         }
-        # IDLE only catches a move that ran out without meeting the sensor, so it is read every
+        # IDLE only catches a move that ran out without leaving the sensor, so it is read every
         # fourth poll: each read is another round trip between two looks at the sensor.
         $polls++
         if (($polls % 4) -eq 0 -and (Zmc-Exec "?IDLE($axis)") -eq "-1") { return @{ how = "ended" } }
@@ -1064,11 +1075,57 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [bool]$want
     return @{ how = "timeout" }
 }
 
-# Home one axis on its sensor: toward it at search speed until the input reads blocked, then
-# back out at creep speed until it reads clear. The point where it clears is this axis's
-# home, and its DPOS is returned: @{ err = ""; edge = <pulses> }, or @{ err = <why not> }.
-# Nothing is redefined here; the caller names the corner once both axes are found, with the
-# Y2 link out of the way (Set-Datum).
+# The fast approach, for X and Y at once. Each searching axis's input is read in turn, as fast
+# as the link answers - no sleep: at 50 mm/s every 5 ms of delay is another 0.25 mm past a
+# sensor that sits at the end stop. The moment one reads blocked, that axis is cancelled (it
+# decelerates; Y2 follows Y1 through it) and the other keeps going. Every round trip between
+# seeing a sensor and cancelling its axis is travel past it, so BASE is moved to the axis still
+# searching between looks, not after it is seen; $base is the axis BASE points at on entry.
+# STOP from the page is served throughout. Returns @{ how = "edge"; ms_per_read } once every
+# axis has met its sensor, otherwise how = "ended" (a move ran out first), "stopped", "lost"
+# (the controller stopped answering) or "timeout", with the axis concerned.
+function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
+    $left = New-Object System.Collections.ArrayList
+    foreach ($a in $axes) { [void]$left.Add($a) }
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $polls = 0; $reads = 0
+    while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        foreach ($a in @($left)) {
+            $v = Zmc-Exec ("?IN(" + $a.input + ")")
+            $reads++
+            # A search that cannot see its sensor must not keep moving.
+            if (-not ($v -match '^-?\d+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost"; axis = $a.axis } }
+            if ([int]$v -eq $a.level) {
+                if ($base -ne $a.axis) { Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null; $base = $a.axis }
+                Zmc-Exec "CANCEL(2)" | Out-Null
+                $left.Remove($a)
+            }
+        }
+        if ($left.Count -eq 0) { return @{ how = "edge"; ms_per_read = [Math]::Round($sw.ElapsedMilliseconds / [Math]::Max(1, $reads), 1) } }
+        if ($left.Count -eq 1 -and $base -ne $left[0].axis) { Zmc-Exec ("BASE(" + $left[0].axis + ")") | Out-Null; $base = $left[0].axis }
+        # IDLE only catches a move that ran out without meeting its sensor, so it is read every
+        # fourth pass: each read is another round trip between two looks at a sensor.
+        $polls++
+        if (($polls % 4) -eq 0) {
+            foreach ($a in @($left)) {
+                if ((Zmc-Exec ("?IDLE(" + $a.axis + ")")) -eq "-1") { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "ended"; axis = $a.axis } }
+            }
+        }
+        if (Test-StopRequested) { return @{ how = "stopped" } }
+    }
+    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+    return @{ how = "timeout"; axis = $left[0].axis }
+}
+
+# Home X and Y on their sensors: toward them at search speed until each input reads blocked,
+# then back out at creep speed until it reads clear. The point where it clears is that axis's
+# home. Both fast approaches run AT ONCE - the two sensors are independent: X's is fixed on
+# the beam and sees the head, Y's is fixed at the rear and sees the gantry (HARDWARE-FINDINGS
+# 17.8c) - and the creeps run one axis at a time, so each edge is watched on its own and is as
+# precise as before. $axes lists @{ name; axis; input; dir; level; maxMm; ppm }, X first.
+# Returns @{ err = ""; ms_per_read; <name> = @{ edge = <DPOS pulses>; past_mm } per axis }, or
+# @{ err = <why not> }. Nothing is redefined here; the caller names the corner afterwards,
+# with the Y2 link out of the way (Set-Datum).
 #
 # Why not DATUM(): it needed three controller behaviours this repo could not confirm - which
 # way mode 4 searches, which input level it takes as "home", and whether Y2 follows its
@@ -1076,94 +1133,113 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [bool]$want
 # machine, the direction from x_sign and the end each sensor is at, and the level the sensor
 # check recorded. docs/SAFETY-RESIDUALS.md 2026-10-18 (second entry).
 #
-# ⚠⚠ SAFETY. This axis has no travel limit the controller enforces and no limit the drive
-# enforces (P2-15..17), and the E-stop is single-channel and needs a person. What bounds this
-# move is software in this host: the travel bound and the timeouts below, and a search that
-# stops the moment it cannot read its sensor. The edge is found by polling over the LAN, so a
-# stalled link stalls the stop too. Run the first home with a hand on the E-stop. Racking
-# between Y1 and Y2 is not detected by anything while this runs.
-function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel, [double]$maxMm, [double]$pulsesPerMm) {
-    if ($null -eq $activeLevel) { return @{ err = "Axis ${axis}: the home sensor's polarity was never recorded - run the sensor check for this axis again." } }
-    $level = [int]$activeLevel
-    Zmc-Exec "BASE($axis)" | Out-Null
-
-    # This routine changes the axis's SPEED, ACCEL, DECEL and SRAMP; they are put back
-    # afterwards, or the next jog would crawl at the search speed.
-    $saved = @{}
-    foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'SRAMP') {
-        $v = Zmc-Exec ("?" + $p + "(" + $axis + ")")
-        if ($v -match '^\d+(\.\d+)?$') { $saved[$p] = $v }
+# ⚠⚠ SAFETY. Neither axis has a travel limit the controller enforces or a limit the drive
+# enforces (P2-15..17), and the E-stop is single-channel and needs a person. What bounds these
+# moves is software in this host: the travel bounds and the timeouts below, and a search that
+# stops everything the moment it cannot read a sensor. Edges are found by polling over the
+# LAN, so a stalled link stalls the stop too. Run the first home with a hand on the E-stop.
+# Racking between Y1 and Y2 is not detected by anything while this runs.
+function Invoke-GantryHome([object[]]$axes) {
+    foreach ($a in $axes) {
+        if ($null -eq $a.level) { return @{ err = ("Axis " + $a.axis + ": the home sensor's polarity was never recorded - run the sensor check for this axis again.") } }
+        $a.level = [int]$a.level
     }
 
-    # Read the input RAW. An inversion left on by an earlier version of this server, which
-    # homed with DATUM(), would read upside down.
-    Zmc-Exec ("INVERT_IN(" + $datumIn + ",OFF)") | Out-Null
+    # This routine changes each axis's SPEED, ACCEL, DECEL and SRAMP; they are put back
+    # afterwards, or the next jog would crawl at the search speed.
+    $saved = @{}
+    foreach ($a in $axes) {
+        $saved[$a.axis] = @{}
+        foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'SRAMP') {
+            $v = Zmc-Exec ("?" + $p + "(" + $a.axis + ")")
+            if ($v -match '^\d+(\.\d+)?$') { $saved[$a.axis][$p] = $v }
+        }
+    }
+
     try {
-        $raw = Zmc-Exec ("?IN(" + $datumIn + ")")
-        if (-not ($raw -match '^-?\d+$')) { return @{ err = "Axis ${axis}: could not read home input $datumIn (answer: '$raw')." } }
-        Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
-        # Explicit, so the stop past a sensor that sits at the mechanical extreme is set here
-        # and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s in 0.25 mm.
-        # No S-curve: arming sets SRAMP=50, which would stretch that stop by ~v*SRAMP/2
-        # (another 1.25 mm at 50 mm/s) if CANCEL honours it.
-        Zmc-Exec "ACCEL=1000000" | Out-Null
-        Zmc-Exec "DECEL=2500000" | Out-Null
-        Zmc-Exec "SRAMP=0" | Out-Null
+        foreach ($a in $axes) {
+            # Read the input RAW. An inversion left on by an earlier version of this server,
+            # which homed with DATUM(), would read upside down.
+            Zmc-Exec ("INVERT_IN(" + $a.input + ",OFF)") | Out-Null
+            $raw = Zmc-Exec ("?IN(" + $a.input + ")")
+            if (-not ($raw -match '^-?\d+$')) { return @{ err = ("Axis " + $a.axis + ": could not read home input " + $a.input + " (answer: '$raw').") } }
+            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
+            Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
+            # Explicit, so the stop past a sensor that sits at the mechanical extreme is set
+            # here and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s in
+            # 0.25 mm. No S-curve: arming sets SRAMP=50, which would stretch that stop by
+            # ~v*SRAMP/2 (another 1.25 mm at 50 mm/s) if CANCEL honours it.
+            Zmc-Exec "ACCEL=1000000" | Out-Null
+            Zmc-Exec "DECEL=2500000" | Out-Null
+            Zmc-Exec "SRAMP=0" | Out-Null
 
-        # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
-        if ([int]$raw -eq $level) {
-            $err = Exit-HomeSensor $axis $datumIn $ctrlDir $level $pulsesPerMm
+            # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
+            if ([int]$raw -eq $a.level) {
+                $err = Exit-HomeSensor $a.axis $a.input $a.dir $a.level $a.ppm
+                if ($err) { return @{ err = $err } }
+            }
+        }
+
+        # 1. Both toward their sensors, fast and together. The bound is each axis's stroke: a
+        #    search that has not met its sensor by then is not moving toward it. The MOVEs go
+        #    out last axis first, so BASE is left on X, which from the stop position meets
+        #    its sensor first and so is cancelled with no BASE round trip in between.
+        $timeoutMs = 0
+        for ($i = $axes.Count - 1; $i -ge 0; $i--) {
+            $a = $axes[$i]
+            $pulses = [int][Math]::Round([Math]::Abs($a.maxMm) * $a.ppm)
+            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
+            Zmc-Exec ("MOVE(" + ($a.dir * $pulses) + ")") | Out-Null
+            $timeoutMs = [Math]::Max($timeoutMs, [int](($pulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000)
+        }
+        $r = Wait-HomeEdges $axes $axes[0].axis $timeoutMs
+        $failed = @($axes | Where-Object { $_.axis -eq $r.axis }) | Select-Object -First 1
+        switch ($r.how) {
+            "edge" { }
+            "stopped" { return @{ err = "Stopped by the operator during homing." } }
+            "ended" { return @{ err = ("Axis " + $r.axis + " travelled " + [Math]::Round($failed.maxMm) + " mm without reaching its home sensor - stopped.") } }
+            "lost" { return @{ err = ("Axis " + $r.axis + ": the controller stopped answering during the home search - RAPIDSTOP sent. Use the E-stop if anything is still moving.") } }
+            default { return @{ err = ("Axis " + $r.axis + " did not reach its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") } }
+        }
+        $err = Wait-IdleServingStop 5000 "stopping on the home sensors"
+        if ($err) { return @{ err = $err } }
+
+        # 2. Back off each sensor, slowly, one axis at a time. Where the input reads clear
+        #    again is home: at 2 mm/s one poll of the link is a few micrometres.
+        $out = @{ err = ""; ms_per_read = $r.ms_per_read }
+        foreach ($a in $axes) {
+            # Where it came to rest: against the edge found below, how far it slid past the sensor.
+            $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
+            $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
+            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
+            Zmc-Exec ("SPEED=" + $homingCfg.creep_speed) | Out-Null
+            Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
+            $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
+            $e = Wait-HomeEdge $a.axis $a.input $a.level $creepMs
+            switch ($e.how) {
+                "edge" { }
+                "stopped" { return @{ err = "Stopped by the operator during homing." } }
+                "ended" { return @{ err = ("Axis " + $a.axis + " is still on its home sensor after creeping " + $homingCfg.sensor_escape_max_mm + " mm off it. Either its flag is longer than that, or the sensor is stuck on.") } }
+                "lost" { return @{ err = ("Axis " + $a.axis + ": the controller stopped answering while creeping off the home sensor - RAPIDSTOP sent.") } }
+                default { return @{ err = ("Axis " + $a.axis + " did not leave its home sensor within " + [Math]::Round($creepMs / 1000) + " s - stopped.") } }
+            }
+            $err = Wait-IdleServingStop 5000 "stopping off the home sensor"
             if ($err) { return @{ err = $err } }
+            # The same alarm bits that disarm the machine anywhere else end a home as a failure.
+            $st = Zmc-Exec ("?AXISSTATUS(" + $a.axis + ")")
+            if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
+                return @{ err = ("Axis " + $a.axis + " ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
+            }
+            $past = $null
+            if ($stopPos -match '^-?[\d.]+$') { $past = [Math]::Round([Math]::Abs([double]$stopPos - $e.pos) / $a.ppm, 2) }
+            $out[$a.name] = @{ edge = $e.pos; past_mm = $past }
         }
-
-        # 1. Toward the sensor, fast. The bound is the stroke: a search that has not met its
-        #    sensor by then is not moving toward it.
-        $searchPulses = [int][Math]::Round([Math]::Abs($maxMm) * $pulsesPerMm)
-        Zmc-Exec "BASE($axis)" | Out-Null
-        Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
-        Zmc-Exec ("MOVE(" + ($ctrlDir * $searchPulses) + ")") | Out-Null
-        $timeoutMs = [int](($searchPulses / [Math]::Max(1, $homingCfg.search_speed)) * 1000) + 5000
-        $r = Wait-HomeEdge $axis $datumIn $level $true $timeoutMs
-        switch ($r.how) {
-            "edge" { }
-            "stopped" { return @{ err = "Stopped by the operator during homing." } }
-            "ended" { return @{ err = ("Axis $axis travelled " + [Math]::Round($maxMm) + " mm without reaching its home sensor - stopped.") } }
-            "lost" { return @{ err = "Axis ${axis}: the controller stopped answering during the home search - RAPIDSTOP sent. Use the E-stop if anything is still moving." } }
-            default { return @{ err = ("Axis $axis did not reach its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") } }
-        }
-        $err = Wait-IdleServingStop 5000 "stopping on the home sensor"
-        if ($err) { return @{ err = $err } }
-        # Where it came to rest: against the edge found below, how far it slid past the sensor.
-        $stopPos = Zmc-Exec "?DPOS($axis)"
-
-        # 2. Back out, slowly. Where the input reads clear again is home: at 2 mm/s one poll
-        #    of the link is a few micrometres, against ~0.5 mm of slide on the fast approach.
-        $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $pulsesPerMm)
-        Zmc-Exec "BASE($axis)" | Out-Null
-        Zmc-Exec ("SPEED=" + $homingCfg.creep_speed) | Out-Null
-        Zmc-Exec ("MOVE(" + (-$ctrlDir * $escPulses) + ")") | Out-Null
-        $timeoutMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
-        $r = Wait-HomeEdge $axis $datumIn $level $false $timeoutMs
-        switch ($r.how) {
-            "edge" { }
-            "stopped" { return @{ err = "Stopped by the operator during homing." } }
-            "ended" { return @{ err = ("Axis $axis is still on its home sensor after creeping " + $homingCfg.sensor_escape_max_mm + " mm off it. Either its flag is longer than that, or the sensor is stuck on.") } }
-            "lost" { return @{ err = "Axis ${axis}: the controller stopped answering while creeping off the home sensor - RAPIDSTOP sent." } }
-            default { return @{ err = ("Axis $axis did not leave its home sensor within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.") } }
-        }
-        $err = Wait-IdleServingStop 5000 "stopping off the home sensor"
-        if ($err) { return @{ err = $err } }
-        # The same alarm bits that disarm the machine anywhere else end a home as a failure.
-        $st = Zmc-Exec "?AXISSTATUS($axis)"
-        if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
-            return @{ err = ("Axis $axis ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
-        }
-        $past = $null
-        if ($stopPos -match '^-?[\d.]+$') { $past = [Math]::Round([Math]::Abs([double]$stopPos - $r.pos) / $pulsesPerMm, 2) }
-        return @{ err = ""; edge = $r.pos; past_mm = $past }
+        return $out
     } finally {
-        Zmc-Exec "BASE($axis)" | Out-Null
-        foreach ($p in $saved.Keys) { Zmc-Exec ($p + "=" + $saved[$p]) | Out-Null }
+        foreach ($a in $axes) {
+            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
+            foreach ($p in $saved[$a.axis].Keys) { Zmc-Exec ($p + "=" + $saved[$a.axis][$p]) | Out-Null }
+        }
     }
 }
 
@@ -1410,6 +1486,14 @@ while ($listener.IsListening) {
         # Every command that can move something or energise an output passes this gate.
         function Test-Armed {
             if (-not $machineState.armed) { Send-Refusal "Machine is DISARMED - arm first"; return $false }
+            return $true
+        }
+
+        # A head command the board will not receive is refused, not sent and recorded as made
+        # (Get-HeadBoardProblem). A failed check is not evidence of a dead board.
+        function Test-HeadReachable {
+            $why = Get-HeadBoardProblem
+            if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
             return $true
         }
 
@@ -1741,7 +1825,7 @@ while ($listener.IsListening) {
         # ⚠⚠ Why this exists rather than a checkbox. Everything downstream is an unbounded
         # move: no controller and no drive on this machine enforces a travel limit, so if
         # `homing.x_datum_in` names the wrong input the search runs to the end stop and the
-        # only thing that stops it is the software bound in Invoke-AxisHome, in the same
+        # only thing that stops it is the software bound in Invoke-GantryHome, in the same
         # host that would be at fault. A number somebody typed is not evidence. A number the
         # controller was seen to change, while the operator put a flag in that sensor's slot,
         # is. It also records the sensor's POLARITY - the level the input reads while the
@@ -1892,10 +1976,11 @@ while ($listener.IsListening) {
         # forward and stops on home."* In order:
         #   1. every nozzle up (102w, as the vendor's own reset did): the search sweeps the
         #      gantry across the work area and a nozzle left down would hit what is there;
-        #   2. X to its sensor at the right end, fast, then creeping off it (Invoke-AxisHome);
-        #   3. Y to its sensor at the rear, the same way, with Y2 following Y1;
+        #   2. X to its sensor at the right end and 3. Y to its sensor at the rear, with Y2
+        #      following Y1: both fast and at the same time, then each creeping off its sensor
+        #      in turn (Invoke-GantryHome);
         #   4. that corner is named in the frame this server has always used;
-        #   5. X and Y move out to the factory stop position and stop.
+        #   5. X and Y move out to the factory stop position together and stop.
         # STOP from the page is served throughout (Test-StopRequested).
         #
         # Y2 stays linked to Y1 throughout, so the Y search moves both sides together. That
@@ -1921,12 +2006,17 @@ while ($listener.IsListening) {
             }
 
             # The datum is false from the first pulse of the search until the cycle completes.
+            $resetWatch = [System.Diagnostics.Stopwatch]::StartNew()
             $machineState.datum_set = $false
             $machineState.homing_active = $true
 
             # 1. Nozzles up. ⚠ The head board acknowledges nothing: this is the vendor's own
             #    Z home and the same fixed wait the Z-home button uses, not a confirmation.
+            #    A head board that does not answer still gets the datagram (a failed check is
+            #    not proof), but the nozzles are then not recorded as raised, and the result
+            #    says to look: nothing else stands between a lowered nozzle and the sweep.
             $machineState.last = "Homing: raising every nozzle (Z home)..."
+            $headWhy = Get-HeadBoardProblem
             Send-Head-Udp "102w" | Out-Null
             $err = ""
             $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -1935,27 +2025,28 @@ while ($listener.IsListening) {
                 Start-Sleep -Milliseconds 50
             }
             if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
-            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
-            $machineState.z_homed = $true
+            $machineState.home_head_problem = $(if ($headWhy) { $headWhy } else { "" })
+            if (-not $headWhy) {
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+                $machineState.z_homed = $true
+            }
 
             # The counters are not touched before the search: each axis's travel is measured
             # from where it starts, and nothing is redefined until both sensors are found.
 
-            # 2. X
-            $machineState.last = "Homing: X to its sensor at the right end..."
-            $xMax = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20)
-            $hx = Invoke-AxisHome 0 $homingCfg.x_datum_in (Get-HomeCtrlDir "x") $homingCfg.x_home_active_level $xMax $cal.pulses_per_mm_x
-            if ($hx.err) { $err = $hx.err; Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
-
-            # 3. Y, both sides together
+            # 2 and 3. X to its sensor at the right end and Y (both sides together) to its sensor
+            #    at the rear, at the same time; then each creeps off its sensor in turn.
             if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
                 $err = "Y2 is no longer linked to Y1 - Y not homed."
                 Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
             }
-            $machineState.last = "Homing: Y to its sensor at the rear..."
-            $yMax = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20)
-            $hy = Invoke-AxisHome 1 $homingCfg.y1_datum_in (Get-HomeCtrlDir "y") $homingCfg.y1_home_active_level $yMax $cal.pulses_per_mm_y
-            if ($hy.err) { $err = $hy.err; Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+            $machineState.last = "Homing: X and Y to their sensors at the rear right..."
+            $hg = Invoke-GantryHome @(
+                @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = $homingCfg.x_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
+                @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = $homingCfg.y1_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
+            )
+            if ($hg.err) { $err = $hg.err; Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+            $hx = $hg.x; $hy = $hg.y
 
             # 4. Both sensors found: each edge is the home corner on its axis. Name where the
             #    gantry stands now from those edges (Set-Datum writes the counters with the Y2
@@ -1973,24 +2064,24 @@ while ($listener.IsListening) {
                 Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
             }
 
-            # 5. Out to the factory stop position: X first, then Y, each waited for.
+            # 5. Out to the factory stop position, X and Y together, waited for.
             # At the jog speeds (arming's X 250000 / Y 100000 pulses/s): an ordinary move with a
-            # known endpoint inside the stroke, not a search.
+            # known endpoint inside the stroke, not a search. Both ends of the line are inside
+            # the soft limits (checked above), so every point between them is too.
             $machineState.last = "Homing: moving to the stop position..."
             Zmc-Exec "BASE(0)" | Out-Null; Zmc-Exec "SPEED=250000" | Out-Null
             Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
-            $err = Wait-IdleServingStop 30000 "the X move to the stop position"
-            if (-not $err) {
-                Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
-                Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
-                $err = Wait-IdleServingStop 30000 "the Y move to the stop position"
-            }
+            Zmc-Exec "BASE(1)" | Out-Null; Zmc-Exec "SPEED=100000" | Out-Null
+            Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
+            $err = Wait-IdleServingStop 30000 "the move to the stop position"
             if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
 
             $machineState.homing_active = $false
             Sync-Hardware-State
             $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
-            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + "). Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them.")
+            $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
+            $machineState.home_ms_per_read = $hg.ms_per_read
+            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($headWhy) { " ⚠ The nozzle-up command did not reach the head board (" + $headWhy + "): check by eye that every nozzle is up." } else { "" }))
             Send-Json $machineState
             continue
         }
@@ -2055,6 +2146,7 @@ while ($listener.IsListening) {
         # 8. API: Head Z-Lift (Nozzle 1..12)
         if ($urlPath -eq "/api/head/z") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             # Either mm (preferred) or raw steps. Positive = down.
             if ($request.QueryString["mm"]) {
@@ -2089,6 +2181,7 @@ while ($listener.IsListening) {
         # receive them yet, so it waits a fixed time and then treats every Z as at 0.
         if ($urlPath -eq "/api/head/z-home") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             Send-Head-Udp "102w" | Out-Null
             Start-Sleep -Milliseconds 3000
             for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
@@ -2101,6 +2194,7 @@ while ($listener.IsListening) {
         # 9. API: Head R-Rotation (Nozzle 1..12)
         if ($urlPath -eq "/api/head/r") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $steps = [int]($request.QueryString["steps"]) # degrees or steps
             if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
@@ -2324,6 +2418,7 @@ while ($listener.IsListening) {
         # 20. API: Rotate Nozzle to Absolute Degree (0..360)
         if ($urlPath -eq "/api/nozzle/rotate-deg") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
             $targetDeg = [double]($request.QueryString["deg"])
             if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { Send-Refusal "Nozzle $noz is not fitted"; continue }
@@ -2347,6 +2442,7 @@ while ($listener.IsListening) {
         # 21. API: Match Component Orientation to Nozzle
         if ($urlPath -eq "/api/nozzle/align-component") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-HeadReachable)) { continue }
             $ref = $request.QueryString["ref"]
             $compRot = [double]($request.QueryString["comp_rot"])
             $feederAngle = if ($request.QueryString["feeder_angle"]) { [double]($request.QueryString["feeder_angle"]) } else { 0.0 }

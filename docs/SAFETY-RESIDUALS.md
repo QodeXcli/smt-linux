@@ -1685,3 +1685,45 @@ that slide about where it was rather than letting it grow with speed:
   "it had treated 128 as an alarm" describes the old value; the corrected value keeps it.
 - `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
   monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.
+
+## 2026-10-18 (fifth) — X and Y search together; the search speed stays at 50 mm/s
+
+Owner, 05:52 UTC: *"the reset is still very slow, double it."* The first Reset at 50 mm/s had
+just measured how far each axis ran past its sensor before stopping: **X 1.51 mm, Y 1.54 mm**
+— three times the 0.5 mm estimated in the fourth entry. Doubling the search speed would put
+that near **3 mm** (latency and any S-curve both scale with speed) into a margin nobody has
+measured, at the end of travel where the owner says the sensor sits. And it would barely
+shorten the Reset: the 2 mm/s creep that finds the edge has to come back over the longer
+slide. So the speed is **not** raised, and the time is taken out elsewhere:
+
+- **X and Y run their fast approaches at the same time** (`Invoke-GantryHome`). The two
+  sensors are independent — X's is fixed on the beam and sees the head, Y's is fixed at the rear
+  and sees the gantry (`docs/HARDWARE-FINDINGS.md` §17.8c) — so neither search needs the other
+  axis anywhere. The creeps still run one axis at a time, so each edge is watched on its own
+  and is as precise as before.
+- BASE is pointed at the axis still searching *between* looks, not after a hit, so the axis
+  that meets its sensor first from the stop position (X) is cancelled one round trip sooner
+  than before; Y, when it meets its sensor second, likewise.
+- The move out to the stop position runs X and Y together (both ends inside the soft limits,
+  so the line between them is too), and the idle polls during homing wait 10 ms, not 50.
+- Each Reset now also reports how long it took and **how many ms each sensor read took**
+  during the search. That separates the two candidate causes of the 1.5 mm: link latency
+  (≈ 10 ms per read would explain it) or an S-curve still applied to the stop (`SRAMP`; a
+  fast read would point there).
+- In the offline simulator, from the stop position: 9.5 s → 6.9 s. On the machine expect
+  roughly 13 s → 9–10 s; the fixed 3 s nozzle-up wait and the two creeps are what is left.
+
+Also in this change: a lift, rotation or Z home sent to a head board that does not answer ping
+is **refused**, where before it was sent into nothing and recorded as made. Reset still sends
+its nozzle-up command when the head board does not answer, but no longer records the nozzles
+as raised, and says to look.
+
+### ⚠ Residuals
+- ⚠⚠ **New with this change: a link lost mid-search now leaves TWO axes running toward their
+  end stops instead of one.** Nothing in the controller stops an axis on any input; the
+  search is bounded by this host's polling, so a stalled link stalls both stops. The offline
+  simulator shows exactly this (Y reaches its end stop in the "controller stops answering"
+  case). Hand on the E-stop during a Reset.
+- ⚠⚠ The margin past each sensor is still **unmeasured**; the measured slide is 1.5 mm.
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.

@@ -3504,6 +3504,52 @@ a supply — putting it across 24 V and `EGND` is a short through the contact.
 servo or commands motion. The first homing cycle after the scan confirms the inputs is run
 with a hand on the E-stop (`docs/SAFETY-RESIDUALS.md` 2026-10-17, third entry).
 
+#### 17.8c Both reeds placed, and what that does for Y (owner, 2026-10-18)
+
+The owner described all four sensors by mounting. Written out, because *which part each one
+is bolted to* decides what it can see:
+
+| sensor | the part it is ON | the part its target is ON | so it senses |
+|---|---|---|---|
+| optical, upper | fixed | the **head** | head along the beam → **X home** |
+| optical, lower | fixed | the **gantry** | gantry along the rail → **Y home** |
+| reed, front of the gantry, right side | the **gantry** (moves) | magnet on the **machine body** (fixed) | gantry travel → **Y, far end** |
+| reed, left of the gantry, at the top | the **gantry** (moves) | magnet on the **head** (moves in X) | head at the left end → **X, far end** |
+
+✓ The two optical sensors are confirmed as already recorded (§17.5): upper sees the head,
+lower sees the gantry. No change to `IN10` / `IN11`.
+
+✓✓ **The input map given in §17.8b stands unchanged** — the left-end reed is `IN12` and the
+front reed is `IN13`, which is the assignment already sent. Nothing needs rewiring.
+
+### ⚖ What this changes: Y may have both ends sensed for the first time
+
+§17.8 could only claim this for X. If the lower optical sensor is at the **rear** of the Y
+travel — which is what the operator console's rear-right corner reference has always assumed
+(X = stroke, Y = 0) — then the front reed sits at the **opposite** end, and Y gains an end
+stop the controller can enforce on `IN13`, exactly as X gains one on `IN12`. The manual allows
+either: `轴正负限位信号口/原点信号口可以随意配置为任何输入口`.
+
+⚠ **Stated as conditional because this project has not established that the Y home sensor is
+at the rear rather than the front.** Two sensors on the same axis at the same end would give
+Y no limit at all, and the difference is not visible from the description. The `/api/io/inputs`
+scan settles it in the same pass that names the inputs: trigger each by hand and watch which
+input changes, then drive nothing until both ends are accounted for.
+
+⚠⚠ **It does not touch racking.** Both Y sensors — home and limit — see the gantry as one
+body. Nothing compares `Y1` against `Y2`, there is still no sensor on the **left Y side**, and
+`SafetyResidual::AS_BUILT` is unchanged. A limit at each end of Y stops the gantry running
+into its end stop; it cannot tell that the gantry arrived there twisted.
+
+### ⚠ Both reed cables move
+
+Both reeds are bolted to the **gantry**, so unlike the two optical sensors their cables travel
+with it over the full Y stroke. The spec sheet gives 300 mm `UL1007` AWG24 flying leads
+(§17.8a), which does not reach the controller from a moving gantry: each pair is extended and
+routed through the drag chain with slack for the whole stroke, not pulled taut at one end of
+travel. ⚠ A reed's two leads have no polarity, so an extension cannot be joined the wrong way
+round — the failure mode here is mechanical, not electrical.
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

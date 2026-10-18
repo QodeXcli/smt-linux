@@ -2259,10 +2259,14 @@ function onCalibNozzleChange() {
   }
 }
 
+// Which nozzle the last "go to the bottom camera" took there: the save below turns the jogged
+// gantry position into THAT nozzle's offset, so it refuses if the selection changed since.
+let bottomCamNozzle = null;
 async function moveToBottomCam() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
-  await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
+  const r = await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
+  bottomCamNozzle = (r && !r.error) ? noz : null;
 }
 
 async function autoCenterAi() {
@@ -2378,22 +2382,40 @@ function selectNozzleForCalib(i) {
   moveToBottomCam();
 }
 
+// The nozzle was taken over the bottom camera and jogged until its tip sits on the centre:
+// that gantry position IS its offset, offset = camera centre - gantry (the inverse of the move
+// that brought it there, so the next "go to the bottom camera" lands where it was left).
+// ⚠ Fixed 2026-10-18: this used to save the file without touching the offset, so every
+// adjustment was lost and the nozzle went back to its factory position (owner, nozzle 5).
+// For nozzle 1 with an imprint-measured offset the nozzle stays and the camera centre moves,
+// as in wizard step 2b: nozzle 1 is what places the camera in the top camera's frame.
 async function saveCurrentCalibration() {
-  if (!calibData) return;
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
-  if (calibData.nozzles && calibData.nozzles[noz]) {
-    calibData.nozzles[noz].last_cal = new Date().toLocaleDateString('fa-IR') + ' ' + new Date().toLocaleTimeString('fa-IR');
-    // Only a measured offset counts as calibrated (the wizard sets it). Saving here used to
-    // mark the nominal 20 mm pitch as calibrated, which made nozzles land in the wrong place.
-    const src = calibData.nozzles[noz].offset_source || '';
-    calibData.nozzles[noz].calibrated = src.startsWith('imprint') || src.startsWith('bottom camera');
+  if (bottomCamNozzle !== noz) { alert(`اول «کالیبره» یا «رفتن روی دوربین پایین» را برای همین نازل ${noz} بزنید، با جوگ نوکش را وسط تصویر بیاورید، بعد ذخیره کنید.`); return; }
+  const s = await waitUntilStopped(5000);
+  if (!s) { alert('موقعیت گانتری خوانده نشد: ARM است و گانتری ایستاده؟'); return; }
+  const c = await loadCalib(); if (!c || !c.nozzles || !c.nozzles[noz]) return;
+  const cam = c.bottom_camera_center || {};
+  if (!cam.set_by_operator) { alert('مرکز دوربین پایین هنوز ثبت نشده است.'); return; }
+  const nz = c.nozzles[noz];
+  const now = new Date().toISOString().slice(0, 16);
+  if (calibData && calibData.nozzles && calibData.nozzles[noz] && calibData.nozzles[noz].wobble_um != null) nz.wobble_um = calibData.nozzles[noz].wobble_um;
+  let said;
+  if (noz === 1 && (nz.offset_source || '').startsWith('imprint')) {
+    const nx = +(s.x + nz.offset_x_mm).toFixed(3), ny = +(s.y + nz.offset_y_mm).toFixed(3);
+    if (!confirm(`نازل ۱ مرجع است، پس مرکز دوربین پایین جابه‌جا می‌شود:\nX ${cam.x_mm} → ${nx}\nY ${cam.y_mm} → ${ny}\nذخیره شود؟`)) return;
+    c.bottom_camera_center = { x_mm: nx, y_mm: ny, set_by_operator: true };
+    said = `مرکز دوربین پایین با نازل ۱ ذخیره شد: X ${nx}، Y ${ny} میلی‌متر.`;
+  } else {
+    const ox = +(cam.x_mm - s.x).toFixed(3), oy = +(cam.y_mm - s.y).toFixed(3);
+    if (!confirm(`آفست نازل ${noz}:\nX ${(+nz.offset_x_mm).toFixed(3)} → ${ox}\nY ${(+nz.offset_y_mm).toFixed(3)} → ${oy}\nذخیره شود؟`)) return;
+    nz.offset_x_mm = ox; nz.offset_y_mm = oy;
+    nz.offset_source = 'bottom camera, centred by the operator ' + now;
+    said = `آفست نازل ${noz} ذخیره شد: X ${ox}، Y ${oy} میلی‌متر.`;
   }
-  await fetch('/api/calibration/save', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(calibData)
-  });
-  logAction(`ماتریس کالیبراسیون میکرونی نازل ${noz} روی دیسک ذخیره شد.`);
+  nz.calibrated = true; nz.last_cal = now;
+  await saveCalib(c);
+  logAction(said);
   // Archive the nozzle as the bottom camera saw it at the moment the offset was accepted.
   // A calibration figure with no picture behind it cannot be argued with six months later;
   // this is the same archive the placement cycle will write to. Failure to capture never
@@ -2401,7 +2423,7 @@ async function saveCurrentCalibration() {
   try {
     await fetch(`${CAM}/api/evidence/capture?cam=bottom&kind=nozzle_check&nozzle=${noz}&outcome=ok&note=calibration%20accepted`);
   } catch (e) { logAction('عکس نازل ثبت نشد (سرویس دوربین در دسترس نبود)؛ کالیبراسیون ذخیره شد.'); }
-  alert("کالیبراسیون میکرونی با موفقیت ذخیره گردید!");
+  showToast('✅ ' + said);
   loadCalibrationData();
 }
 

@@ -1285,12 +1285,14 @@ function Sync-Hardware-State {
 
         if ($dpos0 -match '^-?\d+') {
             $xMm = $cal.x_sign * [double]$dpos0 / $cal.pulses_per_mm_x
-            $machineState.x = [Math]::Round($xMm, 2)
+            # 3 decimals: one pulse is 0.002 mm, and a nozzle offset is read off this figure
+            # after micro-jogging in 1-5 um steps; 2 decimals threw away the last 10 um.
+            $machineState.x = [Math]::Round($xMm, 3)
             $machineState.board_x = [Math]::Round($xMm, 2)
         }
         if ($dpos1 -match '^-?\d+') {
             $yMm = [double]$dpos1 / $cal.pulses_per_mm_y
-            $machineState.y = [Math]::Round($yMm, 2)
+            $machineState.y = [Math]::Round($yMm, 3)
             $machineState.board_y = [Math]::Round($yMm, 2)
         }
         

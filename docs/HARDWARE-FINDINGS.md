@@ -3870,7 +3870,17 @@ became `corner_manual` and every move after it was refused once sensor homing wa
 the nozzles and valves cannot be commanded either. The server used to report the lamp ON
 regardless (unacknowledged UDP); it now checks for a live port on the board's subnet and says
 which port is down. Also seen at 05:02 UTC: the ZMC and the gantry board stopped answering the
-PC at all (ping timed out), and the server disarmed and cleared the datum as designed.
+PC at all (ping timed out), and the server disarmed and cleared the datum as designed. Rotation
+and Z lift (owner, 05:27) are head-board commands too, so they share that cause.
+
+✗ **"Nozzle 5's adjustment is not saved; it goes back to its default"** (owner, 05:26). The
+calibration tab's flow — go over the bottom camera, micro-jog the tip to the centre, *save* —
+saved the file without ever turning the jogged position into an offset, so the next visit used
+the factory offset again. Save now sets `offset = bottom camera centre − gantry` for the nozzle
+last taken there (refusing if the selection changed), shows old → new before writing, and
+marks it `bottom camera, centred by the operator`. Nozzle 1 with an imprint offset moves the
+camera centre instead, as wizard step 2b does. The status position is now reported to 0.001 mm
+(one pulse is 0.002 mm); at 0.01 mm the last 10 µm of a micro-jog were thrown away.
 
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 

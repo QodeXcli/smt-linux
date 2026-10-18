@@ -16,6 +16,10 @@ if (-not (Test-Path $webuiDir)) {
 
 $stateFile = Join-Path $scriptDir "machine-state.json"
 $jobFile = Join-Path $scriptDir "job.json"
+# One line per finished run, and the counters the operator page shows. Kept apart so the
+# counters can be zeroed for a new job or shift without losing the history.
+$prodLogFile = Join-Path $scriptDir "production-log.jsonl"
+$prodCountFile = Join-Path $scriptDir "production-counters.json"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 
 # C# P/Invoke for 32-bit zmotion.dll
@@ -993,6 +997,30 @@ for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
     $machineState.valves["b_$i"] = $false       # Blow-off (Bank B)
     $machineState.rotations["r_$i"] = 0.0       # Angle deg
     $machineState.z_heights["z_$i"] = 0         # Steps
+}
+
+# Production counters: route tests and real production are kept apart (/api/production/*).
+# "since" is written as plain text, not ISO 8601, so neither PowerShell edition turns it into a
+# DateTime on the way back in.
+function New-ProductionCounters {
+    return @{
+        route_test = @{ boards = 0; panels = 0; placements = 0 }
+        production = @{ boards = 0; panels = 0; placements = 0 }
+        since = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm 'UTC'")
+    }
+}
+function Get-ProductionCounters {
+    $c = New-ProductionCounters
+    if (Test-Path $prodCountFile) {
+        try {
+            $d = Get-Content $prodCountFile -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($k in @("route_test", "production")) {
+                if ($d.$k) { foreach ($f in @("boards", "panels", "placements")) { $c[$k][$f] = [int]$d.$k.$f } }
+            }
+            if ($d.since) { $c.since = [string]$d.since }
+        } catch {}
+    }
+    return $c
 }
 
 # Why a gantry move of $moveMm may not run now, or "" when it may: a nozzle this server last
@@ -2733,6 +2761,46 @@ while ($listener.IsListening) {
             Send-Json @{ success = $true }
             continue
         }
+        # API: production counters and history. The page sends one record when a run finishes;
+        # the server appends it to production-log.jsonl and adds it to the counters. A route
+        # test (camera only, nothing picked or placed) is counted apart from real production,
+        # so the board counter never counts a board that received no parts.
+        if ($urlPath -eq "/api/production/record" -and $method -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            $jsonBody = $reader.ReadToEnd()
+            $rec = $null
+            try { $rec = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Production record is not valid JSON"; continue }
+            $kind = if ($rec.kind -eq "production") { "production" } else { "route_test" }
+            $boards = [int]$rec.boards; $placements = [int]$rec.placements
+            if ($boards -lt 1 -or $placements -lt 1) { Send-Refusal "Production record has no boards or placements"; continue }
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::AppendAllText($prodLogFile, ($rec | ConvertTo-Json -Compress -Depth 6) + "`n", $utf8)
+            $c = Get-ProductionCounters
+            $c[$kind].boards += $boards
+            $c[$kind].panels += 1
+            $c[$kind].placements += $placements
+            [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), $utf8)
+            Send-Json @{ success = $true; counters = $c }
+            continue
+        }
+        if ($urlPath -eq "/api/production/stats") {
+            $recent = @()
+            if (Test-Path $prodLogFile) {
+                foreach ($line in (Get-Content $prodLogFile -Tail 200 -Encoding UTF8)) {
+                    if ($line.Trim()) { try { $recent += ($line | ConvertFrom-Json) } catch {} }
+                }
+            }
+            Send-Json @{ counters = (Get-ProductionCounters); recent = $recent }
+            continue
+        }
+        # Zeroes the counters only; the history file is never cleared from the page.
+        if ($urlPath -eq "/api/production/reset-counters" -and $method -eq "POST") {
+            $c = New-ProductionCounters
+            [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            Send-Json @{ success = $true; counters = $c }
+            continue
+        }
+
         if ($urlPath -eq "/api/job/load") {
             $response.ContentType = "application/json; charset=utf-8"
             $bytes = if (Test-Path $jobFile) { [System.IO.File]::ReadAllBytes($jobFile) } else { [System.Text.Encoding]::UTF8.GetBytes("{}") }

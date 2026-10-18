@@ -328,3 +328,40 @@ check is the only travel limit, and nothing detects Y1/Y2 racking.
 Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
 guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
 axis, and racking undetected.
+
+## Seventh pass, 2026-10-18: a board counter, a progress bar, and the real time per board
+
+hamed's ask: count the boards produced, show how much of the board is done and how much is
+left, and time each board, so that the speed levels are compared on measured figures.
+
+- **Runner tab, this board**: elapsed time, percent done, placements left with an estimate at
+  this run's own pace, the average move, and a bar. The clock runs only while the runner runs:
+  a pause stops it, so the figure is the machine's time per board, not the operator's.
+- **What is timed**: each move from the command to the status that says the gantry stopped,
+  polled every 30 ms (so each move carries some tens of ms of network and polling latency); the
+  dwell on each part; the board-mark read; and one lap per board of a panel. Distance is
+  between the positions the controller reported before and after each move.
+- **Counter and history** (`/api/production/record`, `/stats`, `/reset-counters`): one record
+  per finished run, appended to `production-log.jsonl` beside `job.json`, and counters in
+  `production-counters.json`. Zeroing the counters keeps the history. A cancelled run is not a
+  board and is not recorded.
+- ⚠ **Every run is counted as a route test, never as a produced board.** The runner takes the
+  camera to each part and picks and places nothing. The production counter exists and stays at
+  zero until a pick-place cycle sends `kind: "production"`; the server counts any other kind as a
+  route test, so a typo cannot inflate it.
+- **Speed-level comparison** for one job (the loaded one, or else the last one run): time per
+  board without dwell, average move, effective speed (distance ÷ move time, so acceleration and
+  settling are in it), and placements per hour from move time alone. A run stepped by hand, or
+  one whose speed was changed mid-run, is recorded but left out of the comparison.
+- **Two runner races fixed on the way.** A pause does not stop a move already sent, and the dwell
+  timer outlived it, so a quick pause and start left the old loop running beside the new one,
+  with two move commands in flight. Every start, pause and stop now ends the loops of earlier
+  starts, and a restart waits for the move still in flight. A double click on "next part" now
+  moves once; a second press while the first is still moving is ignored, not queued.
+
+Not timed, because it does not exist yet: the pick from the feeder, Z down and up, and the
+bottom camera. The times are gantry travel and camera dwell only.
+
+Standing residuals unchanged: single-channel safety wiring, no external device monitoring, no
+guard interlock, an E-stop that needs a person, no controller-enforced travel limit on either
+axis, and racking undetected.

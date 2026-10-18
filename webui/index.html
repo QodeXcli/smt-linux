@@ -650,6 +650,11 @@
     .fid-row select { max-width: 170px; }
     .fid-tag { font-family: var(--mono); color: var(--warn); min-width: 26px; }
 
+    /* Runner: the board's progress bar and the production figures. */
+    .pbar { width: 100%; height: 14px; background: var(--surface-2); border-radius: 999px; overflow: hidden; }
+    .pbar > div { width: 0%; height: 100%; background: var(--ok); transition: width .25s ease; }
+    .stat b.big { font-size: 22px; }
+
     /* Nozzle card. */
     .noz-read { display: flex; align-items: baseline; justify-content: space-between; background: #090d13; padding: 6px 8px; border-radius: var(--radius-sm); font-size: 12px; color: var(--dim); }
     .noz-read .z { font-family: var(--mono); font-size: 15px; font-weight: 700; color: var(--text); direction: ltr; unicode-bidi: isolate; }
@@ -1597,20 +1602,57 @@
         <div class="note" style="width:100%">⚠ برداشتن قطعه از فیدر هنوز پیاده‌سازی نشده (مختصات برداشت فیدرها، ارتفاع برداشت و بررسی وکیوم وجود ندارد). این بخش فقط مسیر را با دوربین بالا نشان می‌دهد تا موقعیت‌ها را چک کنید. در پنل چندتایی همه‌ی بردهای نصب‌شدنی به ترتیب بازدید می‌شوند، و اگر مارک برد تعریف شده باشد، اول مارک‌ها خوانده می‌شوند و همه‌ی موقعیت‌ها با چرخش و جابه‌جایی واقعی برد اصلاح می‌شوند.</div>
       </div>
 
-      <div style="margin-top:12px">
-        <div style="display:flex;justify-content:space-between;margin-bottom:6px">
-          <span style="font-size:13px;color:var(--dim)">پیشرفت فرآیند چیدمان:</span>
-          <span class="mono" id="progressText">0 / 0 قطعه نصب شد</span>
+      <!-- This board: the clock, the bar, what is left. -->
+      <div class="stack" style="margin-top:12px">
+        <div class="stats" id="runStats">
+          <div class="stat"><span class="fl">زمان این برد</span><b id="runClock">0:00</b></div>
+          <div class="stat"><span class="fl">انجام شده</span><b id="runPct">0%</b></div>
+          <div class="stat"><span class="fl">مانده</span><b id="runLeft">—</b></div>
+          <div class="stat"><span class="fl">میانگین هر حرکت</span><b id="runAvgMove">—</b></div>
         </div>
-        <div style="width:100%;height:10px;background:var(--surface-2);border-radius:999px;overflow:hidden">
-          <div id="progressBarFill" style="width:0%;height:100%;background:var(--ok);transition:width 0.2s"></div>
+        <div>
+          <div style="display:flex;justify-content:space-between;gap:8px;margin-bottom:6px;flex-wrap:wrap">
+            <span style="font-size:13px;color:var(--dim)">پیشرفت این برد:</span>
+            <span class="note" id="progressText">۰ از ۰ جای قطعه</span>
+          </div>
+          <div class="pbar"><div id="progressBarFill"></div></div>
         </div>
+        <div class="note">زمان این برد بدون زمان مکث حساب می‌شود و شامل خواندن مارک‌ها، حرکت‌ها و توقف روی هر قطعه است. «میانگین هر حرکت» از فرمان تا ایستادن گانتری است، با تأخیر شبکه و نمونه‌برداری ۳۰ میلی‌ثانیه‌ای.</div>
       </div>
 
       <div style="margin-top:14px">
         <div style="font-size:12px;color:var(--dim);margin-bottom:4px">لاگ عملیات در حال انجام:</div>
         <div id="jobLogBox" style="background:#080c12;border:1px solid var(--border);border-radius:8px;padding:10px;font-family:var(--mono);font-size:12px;color:#cbd5e1;height:140px;overflow-y:auto;white-space:pre-wrap">سیستم آماده است. برای شروع فرآیند، فایل قطعات را در زبانه اول بارگذاری کنید.</div>
       </div>
+    </div>
+
+  <!-- Production counter and real speed figures, one record per finished board. -->
+    <div class="card" id="prodCard">
+      <div class="card-hd">
+        <h2>شمارنده و آمار سرعت</h2>
+        <div class="row">
+          <span class="badge" id="prodSince">—</span>
+          <button class="btn btn-xs" onclick="resetProductionCounters()">صفر کردن شمارنده</button>
+        </div>
+      </div>
+      <div class="stats" id="prodCounters"></div>
+      <div class="note" id="prodLast">هنوز بردی تمام نشده است.</div>
+      <div class="warn-note">⚠ چرخه‌ی برداشت و گذاشتن هنوز ساخته نشده، پس هر اجرای کامل الان «تست مسیر» شمرده می‌شود، نه برد تولیدشده. شمارنده‌ی تولید فقط وقتی بالا می‌رود که قطعه واقعاً روی برد گذاشته شود. زمان‌ها حرکت واقعی گانتری هستند، ولی برداشت از فیدر، پایین و بالا رفتن Z و دوربین پایین در آن‌ها نیست.</div>
+      <div class="sub">
+        <b>مقایسه‌ی سطح‌های سرعت <span class="note" id="prodLevelJob"></span></b>
+        <div class="tbl-host"><table>
+          <thead><tr><th>سطح سرعت</th><th>اجرا</th><th>زمان هر برد</th><th>میانگین هر حرکت</th><th>سرعت مؤثر</th><th>جای قطعه در ساعت (فقط حرکت)</th></tr></thead>
+          <tbody id="prodLevels"></tbody>
+        </table></div>
+        <div class="note">برای مقایسه‌ی درست، یک کار را با سطح‌های مختلف اجرا کنید؛ جدول فقط اجراهای همین کار را مقایسه می‌کند. «سرعت مؤثر» = مسافت طی‌شده ÷ زمان حرکت، پس شتاب و ایستادن را هم در خود دارد.</div>
+      </div>
+      <details class="adv">
+        <summary>اجراهای اخیر</summary>
+        <div class="adv-body"><div class="tbl-host"><table>
+          <thead><tr><th>پایان</th><th>کار</th><th>نوع</th><th>برد</th><th>جای قطعه</th><th>زمان کل</th><th>حرکت</th><th>مکث روی قطعه</th><th>مارک</th><th>سطح</th></tr></thead>
+          <tbody id="prodRecent"></tbody>
+        </table></div></div>
+      </details>
     </div>
   </div>
 
@@ -1717,6 +1759,7 @@ function setTab(name) {
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') loadCalibrationData();
   if (name === 'evidence') loadEvidence();
+  if (name === 'runner') { updateProgress(); loadProductionStats(); }
 }
 
 // ======================= Power-on: one press, and it is required =======================
@@ -3655,12 +3698,14 @@ async function gotoBoardOrigin() {
 }
 
 // Move the top camera over a component. Out-of-range targets are refused, never clamped.
-async function moveCameraToComponent(c, k = 0) {
+async function moveCameraToComponent(c, k = 0, everyMs) {
   if (!boardOrigin) { alert('اول مبدأ برد را ثبت کنید.'); return null; }
-  return await moveCameraTo(boardToMachine(c, k), copyTag(k) + c.ref);
+  return await moveCameraTo(boardToMachine(c, k), copyTag(k) + c.ref, everyMs);
 }
 // The page's own soft-limit check, then the move, then the wait. Refused, never clamped.
-async function moveCameraTo(m, label) {
+// everyMs is how often the wait asks whether the gantry stopped; the runner asks every 30 ms
+// so its move times are not rounded up to the default 150.
+async function moveCameraTo(m, label, everyMs = 150) {
   const lim = machineState.limits || {};
   if (lim.x_min_safe_mm !== undefined &&
       (m.x < lim.x_min_safe_mm || m.x > lim.x_max_safe_mm || m.y < lim.y_min_safe_mm || m.y > lim.y_max_safe_mm)) {
@@ -3669,7 +3714,7 @@ async function moveCameraTo(m, label) {
   }
   const r = await api(`/api/moveto?x=${m.x.toFixed(3)}&y=${m.y.toFixed(3)}`);
   if (!r || r.error) return null;
-  return await waitUntilStopped(30000);
+  return await waitUntilStopped(30000, everyMs);
 }
 
 async function waitUntilStopped(timeoutMs, everyMs = 150) {
@@ -4072,6 +4117,7 @@ function renderFidCard() {
 async function saveJob() {
   const job = {
     saved_at: new Date().toISOString(),
+    name: jobName,
     board_origin: boardOrigin,
     flip_x: document.getElementById('flipX').checked,
     flip_y: document.getElementById('flipY').checked,
@@ -4093,6 +4139,8 @@ async function loadJob() {
     if (!d || !d.components) { alert('کار ذخیره‌شده‌ای پیدا نشد.'); return; }
     if (components.length && !confirm('لیست فعلی با کار ذخیره‌شده جایگزین شود؟')) return;
     components = d.components;
+    jobName = typeof d.name === 'string' ? d.name : '';
+    document.getElementById('csvFileName').textContent = jobName || 'کار ذخیره‌شده';
     boardOrigin = d.board_origin || null;
     document.getElementById('flipX').checked = !!d.flip_x;
     document.getElementById('flipY').checked = d.flip_y !== false;
@@ -4130,7 +4178,10 @@ function handleFileUpload(ev) {
   processCSVFile(file);
 }
 
+// The job's name, for the run history: the file it was imported from, kept in job.json.
+let jobName = '';
 function processCSVFile(file) {
+  jobName = file.name;
   document.getElementById('csvFileName').textContent = file.name;
   const reader = new FileReader();
   reader.onload = function(e) {
@@ -4229,6 +4280,15 @@ let autoIndex = 0;      // index into runList
 let runList = [];       // [{ k, i }]: board k of the panel, component i, in the order visited
 let runKey = '';        // the panel and placement list runList was built from
 let runAbort = false;   // set by pause and stop, so a fiducial read in progress gives up
+// A pause does not stop a move already sent, and the dwell timer outlives it. Without these, a
+// quick pause and start left the old loop running beside the new one, two move commands in
+// flight at once. Every start, pause and stop bumps runGen, and a loop from an earlier start
+// ends when it sees that; a restart first waits for the step still in flight.
+let runGen = 0;
+let stepBusy = null;
+// A press of "next part" runs to the end before another is taken: a second press while the
+// first is still moving is ignored, not queued, so a double click is one move.
+let handStep = null;
 
 // The pick from a feeder is NOT implemented: no feeder pick coordinates, pick height or
 // vacuum check exist in this UI. The previous runner lowered the nozzle over the board and
@@ -4275,14 +4335,26 @@ async function prepareRun() {
     return false;
   }
   const key = runStructureKey();
-  if (key === runKey && autoIndex > 0 && autoIndex < runList.length) return true;
+  if (key === runKey && autoIndex > 0 && autoIndex < runList.length) {
+    // A clock lost on the way (it should not be) restarts here, and the run is then left out
+    // of the speed comparison rather than reported as faster than it was.
+    if (!runClock) { runClock = newRunClock(); runClock.clean = false; }
+    clockResume();
+    return true;
+  }
   const unverified = components.filter(c => !c.skip && !c.verified).length;
   if (unverified && !confirm(`${unverified} قطعه موقعیت تأییدشده ندارد. تست مسیر برای دیدن همین‌ها مفید است. ادامه؟`)) return false;
   runList = buildRunList(); runKey = key; autoIndex = 0;
+  runClock = newRunClock(); clockResume();
   updateProgress();
   if (fidDefined()) {
     setRunnerBadge('خواندن مارک‌های برد...', 'var(--accent)');
-    if (!await readFiducials({ fromRunner: true })) {
+    const t0 = performance.now();
+    const read = await readFiducials({ fromRunner: true });
+    if (runClock) runClock.fidMs += performance.now() - t0;
+    if (!read) {
+      // No run started, so there is no time to keep: the next start reads the marks again.
+      clockPause(); runClock = null; renderRunClock();
       if (!runAbort) logAction('اجرا بدون خواندن مارک‌ها شروع نمی‌شود؛ علتش در خط بالاست. برای اجرای بدون اصلاح، مارک‌ها را در کارت «مارک‌های برد» پاک کنید.');
       return false;
     }
@@ -4300,18 +4372,24 @@ async function startAutoJob() {
   if (autoRunning) return;
   runAbort = false;
   autoRunning = true;
+  runGen++;
   setRunnerBadge('آماده‌سازی...', 'var(--accent)');
+  if (handStep) await handStep;
+  if (stepBusy) await stepBusy;
+  if (runAbort) return;
   const ok = await prepareRun();
   if (runAbort) return;   // paused or stopped meanwhile: that button has already said so
   if (!ok) { autoRunning = false; setRunnerBadge('شروع نشد', 'var(--bad)'); return; }
   setRunnerBadge('تست مسیر در حال اجرا...', 'var(--ok)');
   logAction(`تست مسیر: دوربین بالا به ترتیب روی ${faNum(runList.length - autoIndex)} جای قطعه می‌رود` + (copyCount() > 1 ? ` (${faNum(placedCopies().length)} برد).` : '.'));
-  runNextStep();
+  runNextStep(++runGen);
 }
 
 function pauseAutoJob() {
   runAbort = true;
   autoRunning = false;
+  runGen++;
+  clockPause();
   setRunnerBadge('مکث شده', 'var(--warn)');
   logAction("عملیات به حالت مکث رفت.");
 }
@@ -4319,42 +4397,63 @@ function pauseAutoJob() {
 function stopAutoJob() {
   runAbort = true;
   autoRunning = false;
+  runGen++;
   autoIndex = 0;
   runList = [];
+  clockPause(); runClock = null;   // a cancelled run is not a board, so nothing is recorded
   setRunnerBadge('متوقف شد', 'var(--bad)');
   updateProgress();
   logAction("عملیات لغو گردید.");
 }
 
 async function stepAutoJob() {
-  if (autoRunning) return;   // a running job moves on by itself
+  if (autoRunning || handStep) return;   // a running job moves on by itself
   if (components.length === 0) { alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید."); return; }
+  const p = handStepOnce();
+  handStep = p;
+  try { await p; } finally { if (handStep === p) handStep = null; }
+}
+async function handStepOnce() {
   runAbort = false;
+  if (stepBusy) await stepBusy;
   if (!await prepareRun()) return;
+  // The clock runs for the step only; the time between presses is the operator's. A run that
+  // was stepped has no dwell and gaps in it, so it stays out of the speed comparison.
+  if (runClock) runClock.clean = false;
   await executePlacementStep();
-  if (autoIndex >= runList.length) { logAction('✅ آخرین جای قطعه بازدید شد.'); autoIndex = 0; }
+  if (autoIndex >= runList.length) await finishRun();
+  else clockPause();
 }
 
-async function runNextStep() {
-  if (!autoRunning) return;
+async function runNextStep(gen) {
+  if (!autoRunning || gen !== runGen) return;
+  if (runClock && runClock.dwellFrom !== null) { runClock.dwellMs += performance.now() - runClock.dwellFrom; runClock.dwellFrom = null; }
   if (autoIndex >= runList.length) {
-    logAction("✅ تست مسیر تمام شد.");
     autoRunning = false;
     setRunnerBadge('تمام شد', 'var(--ok)');
-    autoIndex = 0;
+    // autoIndex stays at the end, so the bar reads 100% until the next start begins again.
+    await finishRun();
     return;
   }
   const ok = await executePlacementStep();
+  if (gen !== runGen) return;   // paused or stopped during the move: that button has said so
   if (!ok) {
     pauseAutoJob();
     logAction('⚠️ حرکت انجام نشد - تست مسیر متوقف شد. پیغام خطا را بالا ببینید.');
     return;
   }
   const dwell = (parseFloat(document.getElementById('dwellSec').value) || 1.5) * 1000;
-  if (autoRunning) setTimeout(runNextStep, dwell);
+  if (!autoRunning) return;
+  if (runClock) runClock.dwellFrom = performance.now();
+  setTimeout(() => runNextStep(gen), dwell);
 }
 
 async function executePlacementStep() {
+  const p = placementStep();
+  stepBusy = p;
+  try { return await p; } finally { if (stepBusy === p) stepBusy = null; }
+}
+async function placementStep() {
   const st = runList[autoIndex];
   if (!st) return false;
   const c = components[st.i];
@@ -4367,7 +4466,8 @@ async function executePlacementStep() {
 
   selectComponent(st.i, st.k);
   logAction(`دوربین بالا → ${copyTag(st.k)}${c.ref} (${c.val}) · فیدر F${c.feeder} · نازل N${c.nozzle}`);
-  const s = await moveCameraToComponent(c, st.k);
+  clockLap(st.k);
+  const s = await timedMove(c, st.k);
   if (!s) return false;
 
   autoIndex++;
@@ -4376,11 +4476,219 @@ async function executePlacementStep() {
 }
 
 function updateProgress() {
-  const total = runList.length || buildRunList().length;
-  const pct = total ? Math.round((autoIndex / total) * 100) : 0;
+  // A list built for a panel or parts list that has since changed is not this job's progress.
+  const live = runList.length > 0 && runKey === runStructureKey();
+  const total = live ? runList.length : buildRunList().length;
+  const done = live ? Math.min(autoIndex, total) : 0;
+  const pct = total ? Math.round((done / total) * 100) : 0;
   document.getElementById('progressBarFill').style.width = `${pct}%`;
-  document.getElementById('progressText').textContent = `${autoIndex} / ${total} جای قطعه بازدید شد (${pct}%)` +
-    (copyCount() > 1 ? ` · ${faNum(placedCopies().length)} برد` : '');
+  const boards = live ? new Set(runList.map(st => st.k)).size : placedCopies().length;
+  const now = live && done < total && done > 0 ? runList[done].k : null;
+  document.getElementById('progressText').textContent = `${faNum(done)} از ${faNum(total)} جای قطعه (${faNum(pct)}٪)` +
+    (boards > 1 ? ` · ${faNum(boards)} برد` + (now !== null ? `، الان برد ${faNum(now + 1)}` : '') : '');
+  renderRunClock();
+}
+
+// --- Board clock and production counters ---------------------------------------------------
+// hamed's ask (2026-10-18): a count of the boards produced, a bar showing how much of the
+// board is done and how much is left, and the real time each board took, so the speed levels
+// are compared on measured figures instead of the numbers typed into them.
+//
+// The clock runs only while the runner runs. A pause stops it, so the figure is the machine's
+// time per board, not the operator's. A move is timed from the command to the status saying
+// the gantry stopped, polled every RUN_POLL_MS, so each move carries some tens of milliseconds
+// of network and polling latency that a controller-side timer would not.
+const RUN_POLL_MS = 30;
+let runClock = null;
+let clockTimer = null;
+let prodStats = { counters: null, recent: [] };
+
+function newRunClock() {
+  const m = machineState.motion_cfg || {};
+  return {
+    startedMs: Date.now(), activeMs: 0, resumedAt: null,
+    fidMs: 0, motionMs: 0, dwellMs: 0, dwellFrom: null,
+    moves: 0, distMm: 0, maxMoveMs: 0,
+    lapK: null, lapFrom: 0, laps: [],
+    clean: true,   // false when stepped by hand or the speed changed mid-run
+    profile: { level: +m.level || 0, x_speed: m.x_speed, x_accel: m.x_accel, y_speed: m.y_speed, y_accel: m.y_accel, sramp_ms: m.sramp_ms },
+  };
+}
+function clockActiveMs() {
+  if (!runClock) return 0;
+  return runClock.activeMs + (runClock.resumedAt === null ? 0 : performance.now() - runClock.resumedAt);
+}
+function clockResume() {
+  if (!runClock || runClock.resumedAt !== null) return;
+  runClock.resumedAt = performance.now();
+  if (!clockTimer) clockTimer = setInterval(renderRunClock, 250);
+}
+function clockPause() {
+  if (runClock && runClock.resumedAt !== null) {
+    const now = performance.now();
+    // A dwell cut short by the pause counts for what it lasted; the step after the resume
+    // starts at once.
+    if (runClock.dwellFrom !== null) { runClock.dwellMs += now - runClock.dwellFrom; runClock.dwellFrom = null; }
+    runClock.activeMs += now - runClock.resumedAt;
+    runClock.resumedAt = null;
+  }
+  if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+  renderRunClock();
+}
+// Each board of a panel gets its own lap, from its first move to the next board's first move.
+// clockLap(null) closes the last one.
+function clockLap(k) {
+  if (!runClock || runClock.lapK === k) return;
+  const t = clockActiveMs();
+  if (runClock.lapK !== null) runClock.laps.push({ k: runClock.lapK, ms: t - runClock.lapFrom });
+  runClock.lapK = k; runClock.lapFrom = t;
+}
+// One runner move, timed. Distance is between the positions the controller reported before
+// and after, so a move cut short is not credited with the whole way.
+async function timedMove(c, k) {
+  const x0 = +machineState.x, y0 = +machineState.y, t0 = performance.now();
+  const s = await moveCameraToComponent(c, k, RUN_POLL_MS);
+  if (!s || !runClock) return s;
+  const ms = performance.now() - t0;
+  runClock.motionMs += ms; runClock.moves++;
+  runClock.maxMoveMs = Math.max(runClock.maxMoveMs, ms);
+  if ([x0, y0, +s.x, +s.y].every(isFinite)) runClock.distMm += Math.hypot(+s.x - x0, +s.y - y0);
+  return s;
+}
+
+function fmtDur(ms) {
+  if (!isFinite(ms) || ms < 0) return '—';
+  const t = Math.round(ms / 1000), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = String(t % 60).padStart(2, '0');
+  return h ? `${h}:${String(m).padStart(2, '0')}:${sec}` : `${m}:${sec}`;
+}
+function setText(id, t) { const e = document.getElementById(id); if (e) e.textContent = t; }
+function renderRunClock() {
+  const t = clockActiveMs();
+  setText('runClock', runClock ? fmtDur(t) : '0:00');
+  const total = runList.length, done = Math.min(autoIndex, total), left = total - done;
+  setText('runPct', total ? `${Math.round((done / total) * 100)}%` : '0%');
+  // What is left, at this run's own pace so far: everything after the mark read, per visit.
+  let eta = '';
+  if (runClock && done > 0 && left > 0) eta = fmtDur(((t - runClock.fidMs) / done) * left);
+  setText('runLeft', total && left > 0 ? `${left}` + (eta ? ` · ~${eta}` : '') : '—');
+  setText('runAvgMove', runClock && runClock.moves ? `${(runClock.motionMs / runClock.moves / 1000).toFixed(2)} s` : '—');
+}
+
+// Short and stable, so runs of the same job and panel can be grouped in the history.
+function shortHash(str) {
+  let h = 5381;
+  for (let i = 0; i < str.length; i++) h = ((h * 33) ^ str.charCodeAt(i)) >>> 0;
+  return h.toString(16);
+}
+function profileLabel(p) {
+  if (!p) return '—';
+  return +p.level ? `سطح ${faNum(p.level)}` : `دلخواه X${p.x_speed} Y${p.y_speed}`;
+}
+function profileKey(p) { return p ? (+p.level ? `L${p.level}` : `C${p.x_speed}/${p.x_accel}/${p.y_speed}/${p.y_accel}/${p.sramp_ms}`) : '-'; }
+
+// The run reached its last placement: stop the clock, say what the board took, record it.
+// ⚠ Every run is recorded as a ROUTE TEST: the runner takes the camera to each part and picks
+// and places nothing, so it may never add to the production counter. kind 'production' is
+// for the pick-place cycle, which does not exist yet.
+async function finishRun() {
+  clockLap(null);
+  clockPause();
+  const rc = runClock;
+  if (!rc || !rc.moves) { logAction('✅ تست مسیر تمام شد.'); return; }
+  const m = machineState.motion_cfg || {};
+  if (profileKey({ level: +m.level || 0, x_speed: m.x_speed, x_accel: m.x_accel, y_speed: m.y_speed, y_accel: m.y_accel, sramp_ms: m.sramp_ms }) !== profileKey(rc.profile)) rc.clean = false;
+  const boards = new Set(runList.map(st => st.k)).size;
+  const r3 = v => Math.round(v) / 1000;
+  const rec = {
+    kind: 'route_test',
+    finished_ms: Date.now(), started_ms: rc.startedMs,
+    job: jobName || `${faNum(components.filter(c => !c.skip).length)} قطعه`, job_key: shortHash(runKey),
+    boards, panel: `${panel.cols}x${panel.rows}`, placements: rc.moves,
+    active_s: r3(rc.activeMs), fid_s: r3(rc.fidMs), motion_s: r3(rc.motionMs), dwell_s: r3(rc.dwellMs),
+    moves: rc.moves, dist_mm: Math.round(rc.distMm * 10) / 10, max_move_s: r3(rc.maxMoveMs),
+    board_s: rc.laps.map(l => r3(l.ms)),
+    fiducials: fidResult ? fidResult.mode : 'none',
+    clean: rc.clean,
+    profile: rc.profile,
+  };
+  const perBoard = boards > 1 ? ` · هر برد به‌طور میانگین ${fmtDur(rc.activeMs / boards)}` : '';
+  logAction(`✅ تست مسیر تمام شد: ${faNum(boards)} برد، ${faNum(rc.moves)} جای قطعه در ${fmtDur(rc.activeMs)}${perBoard}. ` +
+    `حرکت ${fmtDur(rc.motionMs)}، مکث روی قطعه ${fmtDur(rc.dwellMs)}` + (rc.fidMs ? `، خواندن مارک ${fmtDur(rc.fidMs)}` : '') +
+    ` · ${profileLabel(rc.profile)}` + (rc.clean ? '' : ' (در مقایسه‌ی سرعت حساب نمی‌شود: دستی جلو رفت یا سرعت وسط کار عوض شد)'));
+  try {
+    const r = await (await fetch('/api/production/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rec) })).json();
+    if (r.error) logAction('⚠️ آمار این اجرا ثبت نشد: ' + r.error);
+  } catch (e) {
+    logAction('⚠️ آمار این اجرا ثبت نشد: سرور جواب نداد.');
+  }
+  await loadProductionStats();
+}
+
+async function loadProductionStats() {
+  try {
+    const d = await (await fetch('/api/production/stats', { method: 'POST' })).json();
+    if (d && d.counters) prodStats = { counters: d.counters, recent: Array.isArray(d.recent) ? d.recent : [] };
+  } catch (e) {}
+  renderProduction();
+}
+async function resetProductionCounters() {
+  if (!confirm('شمارنده‌ها صفر شود؟\nسابقه‌ی اجراها و جدول مقایسه‌ی سرعت پاک نمی‌شود.')) return;
+  try {
+    const d = await (await fetch('/api/production/reset-counters', { method: 'POST' })).json();
+    if (d.error) { showToast(d.error); return; }
+    logAction('شمارنده‌های تولید صفر شد.');
+  } catch (e) { showToast('سرور جواب نداد.'); return; }
+  await loadProductionStats();
+}
+
+function renderProduction() {
+  const c = prodStats.counters, recent = prodStats.recent.slice().reverse();   // newest first
+  const host = document.getElementById('prodCounters');
+  if (!host) return;
+  const pr = (c && c.production) || {}, rt = (c && c.route_test) || {};
+  const stat = (label, v, sub, big) => `<div class="stat"><span class="fl">${label}</span><b class="${big ? 'big' : ''}">${v || 0}${sub ? ` <small>${sub}</small>` : ''}</b></div>`;
+  host.innerHTML = [
+    stat('برد تولیدشده', pr.boards, pr.panels ? `در ${faNum(pr.panels)} پنل` : '', true),
+    stat('قطعه‌ی نصب‌شده', pr.placements),
+    stat('برد در تست مسیر', rt.boards),
+    stat('جای قطعه در تست مسیر', rt.placements),
+  ].join('');
+  // The date is Latin text inside a right-to-left line: isolated, or its parts swap places.
+  setText('prodSince', c && c.since ? `از \u2066${c.since}\u2069` : '—');
+
+  const last = recent[0];
+  setText('prodLast', last ? `آخرین اجرا: ${last.kind === 'production' ? 'تولید' : 'تست مسیر'} · ${faNum(last.boards)} برد، ${faNum(last.placements)} جای قطعه در ${fmtDur(last.active_s * 1000)}` +
+    (last.boards > 1 ? ` (هر برد ${fmtDur(last.active_s * 1000 / last.boards)})` : '') + ` · ${profileLabel(last.profile)} · ${fmtClock(last.finished_ms)}` : 'هنوز بردی تمام نشده است.');
+
+  // Speed levels compared on ONE job: the one loaded now, or else the last one run.
+  const key = runList.length ? shortHash(runKey) : (components.length ? shortHash(runStructureKey()) : (last && last.job_key));
+  let same = recent.filter(r => r.job_key === key);
+  if (!same.length && last) same = recent.filter(r => r.job_key === last.job_key);
+  setText('prodLevelJob', same.length ? `(${same[0].job})` : '');
+  const groups = {};
+  same.filter(r => r.clean !== false && r.moves > 0 && r.motion_s > 0).forEach(r => {
+    const g = groups[profileKey(r.profile)] || (groups[profileKey(r.profile)] = { p: r.profile, n: 0, perBoard: 0, motion: 0, moves: 0, dist: 0, placements: 0 });
+    g.n++; g.perBoard += (r.active_s - (r.dwell_s || 0)) / r.boards;
+    g.motion += r.motion_s; g.moves += r.moves; g.dist += r.dist_mm || 0; g.placements += r.placements;
+  });
+  const rows = Object.values(groups).sort((a, b) => (+a.p.level || 99) - (+b.p.level || 99));
+  document.getElementById('prodLevels').innerHTML = rows.length ? rows.map(g =>
+    `<tr><td>${profileLabel(g.p)}</td><td class="mono">${g.n}</td><td class="mono">${fmtDur(g.perBoard / g.n * 1000)}</td>` +
+    `<td class="mono">${(g.motion / g.moves).toFixed(2)} s</td><td class="mono">${Math.round(g.dist / g.motion)} mm/s</td>` +
+    `<td class="mono">${Math.round(g.placements / g.motion * 3600)}</td></tr>`).join('')
+    : '<tr><td colspan="6" class="note">هنوز اجرای کاملی برای مقایسه نیست. یک کار را یک بار با هر سطح سرعت تا آخر اجرا کنید.</td></tr>';
+
+  document.getElementById('prodRecent').innerHTML = recent.slice(0, 10).map(r =>
+    `<tr><td class="mono">${fmtClock(r.finished_ms)}</td><td>${esc(r.job)}</td><td>${r.kind === 'production' ? 'تولید' : 'تست مسیر'}${r.clean === false ? ' *' : ''}</td>` +
+    `<td class="mono">${r.boards}</td><td class="mono">${r.placements}</td><td class="mono">${fmtDur(r.active_s * 1000)}</td>` +
+    `<td class="mono">${fmtDur(r.motion_s * 1000)}</td><td class="mono">${fmtDur(r.dwell_s * 1000)}</td>` +
+    `<td>${r.fiducials === 'none' || !r.fiducials ? '—' : (r.fiducials === 'each' ? 'هر برد' : 'پنل')}</td><td>${profileLabel(r.profile)}</td></tr>`).join('')
+    || '<tr><td colspan="10" class="note">سابقه‌ای نیست.</td></tr>';
+}
+function fmtClock(ms) {
+  const d = new Date(+ms);
+  if (isNaN(d)) return '—';
+  return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
 }
 
 // --- Boot ---
@@ -4392,6 +4700,8 @@ async function boot() {
   renderFidCard();
   drawRadar();
   drawProtractor();
+  updateProgress();
+  loadProductionStats();
 
   try {
     const s = await (await fetch('/api/status')).json();

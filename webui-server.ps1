@@ -338,12 +338,22 @@ function Set-GantryProfile([int]$axis, [double]$capMmS = 0) {
     $ac = [long][Math]::Round($acc * $ppm)
     $dc = [long][Math]::Round($dec * $ppm)
     $fd = [long][Math]::Max(1.5 * $dc, $(if ($isX) { 6000 } else { 4000 }) * $ppm)
-    Zmc-Exec "BASE($axis)" | Out-Null
-    Zmc-Exec "SPEED=$sp" | Out-Null
-    Zmc-Exec "ACCEL=$ac" | Out-Null
-    Zmc-Exec "DECEL=$dc" | Out-Null
-    Zmc-Exec "FASTDEC=$fd" | Out-Null
-    Zmc-Exec ("SRAMP=" + [int]$motionCfg.sramp_ms) | Out-Null
+    Set-AxisParams $axis ([ordered]@{ SPEED = $sp; ACCEL = $ac; DECEL = $dc; FASTDEC = $fd; SRAMP = [int]$motionCfg.sramp_ms })
+}
+
+# Y2 follows Y1 through CONNECT, but RAPIDSTOP ends that link (see Lock-Gantry) and each side
+# then brakes on its OWN parameters. So Y1 and Y2 carry the same SPEED, ACCEL, DECEL, FASTDEC and
+# SRAMP at every moment: a write to Y1 goes to Y2 first, and BASE is left on Y1 for the MOVE that
+# follows. Until 2026-10-18 a speed-level change rewrote Y1 alone, and a stop at level 5 would
+# have braked Y1 at 13,500 mm/s^2 and Y2 at 4,000 - about 88 mm of commanded racking from
+# 1000 mm/s (docs/SAFETY-RESIDUALS.md, 2026-10-18). ⚠ How CONNECT behaves under RAPIDSTOP on
+# this ZMC is unmeasured, and nothing detects racking.
+function Set-AxisParams([int]$axis, [System.Collections.Specialized.OrderedDictionary]$p) {
+    $targets = $(if ($axis -eq 1) { @(2, 1) } else { @($axis) })
+    foreach ($t in $targets) {
+        Zmc-Exec "BASE($t)" | Out-Null
+        foreach ($k in $p.Keys) { Zmc-Exec ($k + "=" + $p[$k]) | Out-Null }
+    }
 }
 
 # Gantry drive configuration. Applied ONLY when the operator arms (never at startup).
@@ -1363,13 +1373,16 @@ function Invoke-GantryHome([object[]]$axes) {
     }
 
     # This routine changes each axis's SPEED, ACCEL, DECEL and SRAMP; they are put back
-    # afterwards, or the next jog would crawl at the search speed.
+    # afterwards, or the next jog would crawl at the search speed. Y2 gets every figure Y1 gets
+    # (Set-AxisParams), so it is saved and put back too.
     $saved = @{}
-    foreach ($a in $axes) {
-        $saved[$a.axis] = @{}
+    $touched = @($axes | ForEach-Object { [int]$_.axis })
+    if ($touched -contains 1) { $touched += 2 }
+    foreach ($ax in $touched) {
+        $saved[$ax] = [ordered]@{}
         foreach ($p in 'SPEED', 'ACCEL', 'DECEL', 'SRAMP') {
-            $v = Zmc-Exec ("?" + $p + "(" + $a.axis + ")")
-            if ($v -match '^\d+(\.\d+)?$') { $saved[$a.axis][$p] = $v }
+            $v = Zmc-Exec ("?" + $p + "(" + $ax + ")")
+            if ($v -match '^\d+(\.\d+)?$') { $saved[$ax][$p] = $v }
         }
     }
 
@@ -1380,15 +1393,11 @@ function Invoke-GantryHome([object[]]$axes) {
             Zmc-Exec ("INVERT_IN(" + $a.input + ",OFF)") | Out-Null
             $raw = Zmc-Exec ("?IN(" + $a.input + ")")
             if (-not ($raw -match '^-?\d+$')) { return @{ err = ("Axis " + $a.axis + ": could not read home input " + $a.input + " (answer: '$raw').") } }
-            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
-            Zmc-Exec ("SPEED=" + $homingCfg.search_speed) | Out-Null
-            # Explicit, so the stop past a sensor that sits at the mechanical extreme is set
-            # here and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s in
-            # 0.25 mm. No S-curve: arming sets SRAMP=50, which would stretch that stop by
+            # DECEL explicit, so the stop past a sensor that sits at the mechanical extreme is
+            # set here and not by whatever the last jog left behind: 5000 mm/s^2 stops 50 mm/s
+            # in 0.25 mm. No S-curve: arming sets SRAMP=50, which would stretch that stop by
             # ~v*SRAMP/2 (another 1.25 mm at 50 mm/s) if CANCEL honours it.
-            Zmc-Exec "ACCEL=1000000" | Out-Null
-            Zmc-Exec "DECEL=2500000" | Out-Null
-            Zmc-Exec "SRAMP=0" | Out-Null
+            Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.search_speed; ACCEL = 1000000; DECEL = 2500000; SRAMP = 0 })
 
             # Starting on the sensor ("wherever the gantry is", the owner's words): move off first.
             if ([int]$raw -eq $a.level) {
@@ -1428,8 +1437,7 @@ function Invoke-GantryHome([object[]]$axes) {
             # Where it came to rest: against the edge found below, how far it slid past the sensor.
             $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
-            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
-            Zmc-Exec ("SPEED=" + $homingCfg.creep_speed) | Out-Null
+            Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
             $e = Wait-HomeEdge $a.axis $a.input $a.level $creepMs
@@ -1453,9 +1461,9 @@ function Invoke-GantryHome([object[]]$axes) {
         }
         return $out
     } finally {
-        foreach ($a in $axes) {
-            Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null
-            foreach ($p in $saved[$a.axis].Keys) { Zmc-Exec ($p + "=" + $saved[$a.axis][$p]) | Out-Null }
+        foreach ($ax in @($saved.Keys | Sort-Object -Descending)) {
+            Zmc-Exec ("BASE(" + $ax + ")") | Out-Null
+            foreach ($p in $saved[$ax].Keys) { Zmc-Exec ($p + "=" + $saved[$ax][$p]) | Out-Null }
         }
     }
 }

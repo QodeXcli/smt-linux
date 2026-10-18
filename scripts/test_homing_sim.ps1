@@ -8,7 +8,9 @@
 # (hitting one is a failure), Y2 following Y1, a stop that decelerates past where it was
 # cancelled, and switches for the things this repo could not confirm on the real controller:
 # the sensor's polarity, and whether Y2 follows a redefinition of Y1's position. It also
-# counts every write to Y1's counters while Y2 is linked: the home search must make none.
+# counts every write to Y1's counters while Y2 is linked: the home search must make none. And
+# since RAPIDSTOP ends the Y2 link, after which each Y side brakes on its own parameters, it
+# fails any RAPIDSTOP that finds the linked Y axes with different braking parameters.
 #
 #   pwsh -NoProfile -File scripts/test_homing_sim.ps1
 #
@@ -44,14 +46,14 @@ function New-Sim([hashtable]$o) {
     $s = @{
         t = 0.0; base = 0; wdog = 0; link = $true; ratio = -1; log = New-Object System.Collections.ArrayList
         ax = @{}; inv = @{}; crash = ""; maxRack = 0.0; minH = @{ 0 = 1e9; 1 = 1e9 }; followRedefine = [bool]$o.followRedefine
-        darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0
+        darkOn = $(if ($null -ne $o.darkOn) { [bool]$o.darkOn } else { $true }); redefLinked = 0; stopMismatch = @()
         stopAt = $(if ($o.stopAt) { [double]$o.stopAt } else { 1e9 }); deadAt = $(if ($o.deadAt) { [double]$o.deadAt } else { 1e9 })
         sensorMm = 3.0; ppm = $ppm; headDown = [bool]$o.headDown; missingZ = @($o.missingZ); xIn = $(if ($o.swap) { 1 } elseif ($null -ne $o.xIn) { [int]$o.xIn } else { 0 }); yIn = $(if ($o.swap) { 0 } else { 1 }); fingerX = $false; fingerY = $false
     }
     # h = distance from the home end in mm. Home is in the NEGATIVE controller direction.
     $strokes = @{ 0 = 680.0; 1 = 520.0; 2 = 520.0 }
     foreach ($a in 0, 1, 2) {
-        $s.ax[$a] = @{ p = 0.0; off = 0.0; mpos_off = 0.0; mode = "idle"; target = 0.0; speed = 100000.0; accel = 500000.0; decel = 1000000.0; stroke = $strokes[$a] }
+        $s.ax[$a] = @{ p = 0.0; off = 0.0; mpos_off = 0.0; mode = "idle"; target = 0.0; speed = 100000.0; accel = 500000.0; decel = 1000000.0; fastdec = 2000000.0; sramp = 50.0; stroke = $strokes[$a] }
     }
     $s.ax[0].h0 = [double]$o.xStart; $s.ax[1].h0 = [double]$o.yStart; $s.ax[2].h0 = [double]$o.yStart
     foreach ($a in 0, 1, 2) { $s.ax[$a].p = $s.ax[$a].h0 * $ppm }   # p measured from the home end, + = inward
@@ -129,8 +131,8 @@ function Zmc-Exec([string]$cmd) {
     if ($c -match '^\?IDLE\((\d)\)$') { $a = [int]$matches[1]; if ($a -eq 2) { return $(if ($sim.link) { "0" } else { "-1" }) }; return $(if ($sim.ax[$a].mode -eq "idle") { "-1" } else { "0" }) }
     if ($c -match '^\?IN\((\d+)\)$') { return $(if (Get-RawIn ([int]$matches[1])) { "-1" } else { "0" }) }
     if ($c -match '^INVERT_IN\((\d+),(ON|OFF)\)$') { $sim.inv[[int]$matches[1]] = ($matches[2] -eq "ON"); return "" }
-    if ($c -match '^(SPEED|ACCEL|DECEL)=(\d+(\.\d+)?)$') { $sim.ax[$sim.base][$matches[1].ToLower()] = [double]$matches[2]; return "" }
-    if ($c -match '^\?(SPEED|ACCEL|DECEL)\((\d)\)$') { return [string]$sim.ax[[int]$matches[2]][$matches[1].ToLower()] }
+    if ($c -match '^(SPEED|ACCEL|DECEL|FASTDEC|SRAMP)=(\d+(\.\d+)?)$') { $sim.ax[$sim.base][$matches[1].ToLower()] = [double]$matches[2]; return "" }
+    if ($c -match '^\?(SPEED|ACCEL|DECEL|FASTDEC|SRAMP)\((\d)\)$') { return [string]$sim.ax[[int]$matches[2]][$matches[1].ToLower()] }
     if ($c -match '^MOVE\((-?\d+)\)$') { $a = $sim.base; $sim.ax[$a].target = $sim.ax[$a].p + [double]$matches[1]; $sim.ax[$a].mode = "move"; return "" }
     if ($c -match '^CANCEL\(2\)$') {
         if ($sim.base -eq 2) { $sim.link = $false; return "" }
@@ -142,7 +144,13 @@ function Zmc-Exec([string]$cmd) {
         }
         $ax.mode = "idle"; return ""
     }
-    if ($c -eq 'RAPIDSTOP(2)') { foreach ($a in 0, 1) { $sim.ax[$a].mode = "idle" }; $sim.link = $false; return "" }
+    if ($c -eq 'RAPIDSTOP(2)') {
+        # The link ends here and each Y side brakes on its own figures: they must be the same.
+        if ($sim.link) {
+            foreach ($k in 'decel', 'fastdec', 'sramp') { if ($sim.ax[1][$k] -ne $sim.ax[2][$k]) { $sim.stopMismatch += "$k Y1=$($sim.ax[1][$k]) Y2=$($sim.ax[2][$k])" } }
+        }
+        foreach ($a in 0, 1) { $sim.ax[$a].mode = "idle" }; $sim.link = $false; return ""
+    }
     if ($c -match '^CONNECT\((-?\d+), 1\)$') { $sim.link = $true; return "" }
     if ($c -eq '?LINK_AXIS(2)') { return $(if ($sim.link) { "1" } else { "0" }) }
     if ($c -match '^\?AXISSTATUS\(\d\)$') { return "0" }
@@ -210,7 +218,7 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $r = [pscustomobject]@{
         name = $name; result = $script:result; x = $machineState.x; y = $machineState.y
         hx = [Math]::Round((Get-H 0), 3); hy = [Math]::Round((Get-H 1), 3); crash = $sim.crash; rack = [Math]::Round($sim.maxRack, 3)
-        redefLinked = $sim.redefLinked; armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $sim.followRedefine
+        redefLinked = $sim.redefLinked; stopMismatch = ($sim.stopMismatch -join "; "); armed = $machineState.armed; t = [Math]::Round($sim.t, 1); follows = $sim.followRedefine
         source = $machineState.datum_source; datum = $machineState.datum_set; homing = $machineState.homing_active
         invLeft = (@($sim.inv.Keys | Where-Object { $sim.inv[$_] }).Count)
         # How far each axis went past the point its sensor fires (3 mm from the end stop), and
@@ -225,7 +233,7 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
 $script:failures = 0
 # Physically: the sensor fires 3 mm from the home end, and the stop position is 113.33 / 135 mm
 # further in, so the gantry must end within 0.02 mm of 116.33 / 138 mm from the end stops.
-$good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.02 -and [Math]::Abs($r.hy - 138) -lt 0.02 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing -and $r.redefLinked -eq 0 }
+$good = { param($r) $r.result -like "OK:*" -and -not $r.crash -and [Math]::Abs($r.x - 566.67) -lt 0.05 -and [Math]::Abs($r.y - 135) -lt 0.05 -and [Math]::Abs($r.hx - 116.33) -lt 0.02 -and [Math]::Abs($r.hy - 138) -lt 0.02 -and $r.rack -lt 0.01 -and $r.source -eq "switch_home" -and $r.invLeft -eq 0 -and -not $r.homing -and $r.redefLinked -eq 0 -and $r.stopMismatch -eq "" }
 
 # From outside the sensors, the slide past each firing point must stay under 1 mm at the
 # search speed, and the figure the server reports must be the slide that happened.
@@ -253,7 +261,8 @@ Run-Case "Reset pressed while disarmed: arms, then homes" @{ xStart = 300; yStar
 # A controller whose CONNECT moves Y2 on a redefinition of Y1: nothing on the homing path
 # redefines a linked axis, so the gantry must still home square to the link (rack 0).
 Run-Case "Y2 would follow a redefinition of Y1" @{ xStart = 300; yStart = 250; followRedefine = $true } $good
-Run-Case "STOP pressed mid X search" @{ xStart = 300; yStart = 250; stopAt = 5 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 }
+Run-Case "STOP pressed mid X search: both Y sides brake alike" @{ xStart = 300; yStart = 250; stopAt = 5 } { param($r) $r.result -like "*Stopped by the operator*" -and -not $r.crash -and -not $r.datum -and -not $r.homing -and $r.invLeft -eq 0 -and $r.stopMismatch -eq "" -and $sim.log -contains "RAPIDSTOP(2)" }
+Run-Case "STOP pressed mid search after a disarmed Reset: both Y sides brake alike" @{ xStart = 300; yStart = 250; stopAt = 5; disarmed = $true } { param($r) $r.result -like "*Stopped by the operator*" -and $r.stopMismatch -eq "" -and $sim.log -contains "RAPIDSTOP(2)" }
 Run-Case "controller stops answering mid X search" @{ xStart = 300; yStart = 250; deadAt = 5 } { param($r) $r.result -like "*stopped answering*" -and -not $r.datum -and -not $r.homing }
 
 # ------------------------------- the sensor check -------------------------------
@@ -337,11 +346,22 @@ function Report([string]$name, [bool]$ok, [string]$detail) {
 Set-Level 1
 $lx = Get-ProfileLog 0; $ly = Get-ProfileLog 1; $lp = Get-ProfileLog 1 120
 Report "level 1 is the old X profile" ($lx -eq "BASE(0) SPEED=250000 ACCEL=1500000 DECEL=2000000 FASTDEC=3000000 SRAMP=50") $lx
-Report "level 1 is the old Y profile" ($ly -eq "BASE(1) SPEED=100000 ACCEL=500000 DECEL=1000000 FASTDEC=2000000 SRAMP=50") $ly
-Report "park keeps its old Y speed (120 mm/s)" ($lp -like "BASE(1) SPEED=60000 *") $lp
+# Y1's figures are the old ones, and Y2 gets the same first, so BASE is left on Y1.
+$oldY = "SPEED=100000 ACCEL=500000 DECEL=1000000 FASTDEC=2000000 SRAMP=50"
+Report "level 1 is the old Y profile, on Y2 and Y1 alike" ($ly -eq "BASE(2) $oldY BASE(1) $oldY") $ly
+Report "park keeps its old Y speed (120 mm/s)" ($lp -like "BASE(2) SPEED=60000 * BASE(1) SPEED=60000 *") $lp
 Set-Level 5
 $lx = Get-ProfileLog 0; $ly = Get-ProfileLog 1
-Report "level 5 stops at 500 kpps" ($lx -like "BASE(0) SPEED=500000 ACCEL=8000000 DECEL=8000000 FASTDEC=12000000 SRAMP=20" -and $ly -like "BASE(1) SPEED=500000 ACCEL=4500000 *") "$lx | $ly"
+Report "level 5 stops at 500 kpps" ($lx -like "BASE(0) SPEED=500000 ACCEL=8000000 DECEL=8000000 FASTDEC=12000000 SRAMP=20" -and $ly -like "*BASE(1) SPEED=500000 ACCEL=4500000 *") "$lx | $ly"
+# Armed at level 1, then level 5 picked and a Y move made: a stop must find Y1 and Y2 braking
+# alike. Before 2026-10-18 (later) only Y1 got the level-5 figures.
+Set-Level 1
+$script:sim = New-Sim @{ xStart = 300; yStart = 250 }
+Set-GantryProfile 1; Set-GantryProfile 2
+Set-Level 5
+Set-GantryProfile 1
+Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+Report "level change then a stop: Y1 and Y2 brake alike" ($sim.stopMismatch.Count -eq 0 -and $sim.ax[1].fastdec -eq 6750000 -and $sim.ax[2].fastdec -eq 6750000) ("mismatch: '" + ($sim.stopMismatch -join "; ") + "' FASTDEC Y1=" + $sim.ax[1].fastdec + " Y2=" + $sim.ax[2].fastdec)
 $motionLimits.max_pps = 400000
 $lx = Get-ProfileLog 0
 Report "a lower controller MAX_SPEED caps the speed" ($lx -like "BASE(0) SPEED=400000 *") $lx

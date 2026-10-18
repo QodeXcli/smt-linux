@@ -1821,3 +1821,47 @@ performance"*, and *"about 33 mm down the nozzle reaches the feeder"*.
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — a software stop could rack the gantry after a speed-level change; Y1 and Y2 now carry identical braking
+
+Found by the 2026-10-18 gap audit, in code this project added the same day (the speed levels
+above).
+
+### What was wrong
+- Y2 follows Y1 through `CONNECT`. Every software stop (STOP, disarm, an axis alarm, a home search
+  that times out or loses the controller) is `RAPIDSTOP(2)`, and the server's own comment records
+  that `RAPIDSTOP` ends the `CONNECT`. From then on each Y side brakes on **its own**
+  `FASTDEC`/`DECEL`/`SRAMP`.
+- Arming wrote those to both Y axes. After that, `Set-GantryProfile 1` (every Y move) and the home
+  search wrote **Y1 only**. Before the speed levels that did not matter, because every move sent
+  the same figures arming had written. Since the levels it did: arm at level 1, pick level 5, and
+  a stop from 1000 mm/s brakes Y1 at 13,500 mm/s² and Y2 at 4,000 mm/s², which is 37 mm against
+  125 mm of stopping distance, **about 88 mm of commanded racking** (level 3: about 21 mm). During
+  the home search Y1 also ran with `SRAMP=0` and `DECEL` 5000 mm/s² while Y2 kept the arm-time
+  values.
+- Nothing reads `DPOS(2)` after a stop, and the next datum writes `DPOS(2) = -DPOS(1)`, so the
+  counters would have agreed while the beam stayed twisted.
+
+### What changed
+- Every write of `SPEED`, `ACCEL`, `DECEL`, `FASTDEC` or `SRAMP` to Y1 now goes to Y2 first, with
+  the same value (`Set-AxisParams`), in the profile and in the home search, and the search saves
+  and restores Y2's figures alongside Y1's. Y1 and Y2 therefore brake alike from any stop.
+- The homing simulator now models these parameters per axis and fails any `RAPIDSTOP` that finds
+  the two linked Y axes with different braking parameters. It fails on the old code for a level
+  change followed by a stop, and for a STOP pressed during the home search.
+
+### ⚠ Residuals
+- ⚠ **How `CONNECT` behaves under `RAPIDSTOP` on this ZMC has not been measured.** If each side
+  brakes on its own parameters, identical parameters make them brake alike. If the slave instead
+  stops dead, the racking is set by the master's stopping distance and this change does not cover
+  it. Settling it needs one low-speed stop at the machine (50 mm/s or less) reading `DPOS(1)` and
+  `DPOS(2)`, with the owner's hand on the E-stop. Holding the link through the stop (stopping Y
+  with `CANCEL` on the master, or an `AXIS_MODE` that keeps the link) is the fuller fix and is
+  not written until that test says which is needed.
+- ⚠ Nothing compares `DPOS(2)` with `DPOS(1)` after a stop, and **racking is still undetected**:
+  the drives' encoder outputs reach nothing, and a Y drive that trips servo-off is invisible.
+- ⚠ Until this change is on the machine, a stop at any speed level other than the one the machine
+  was armed at decelerates the two Y sides differently.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.

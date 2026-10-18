@@ -939,12 +939,209 @@ function Get-FactoryOffsetSource([int]$noz) {
     return "factory file 贴片机运行参数.txt L12-14 - read, NOT measured"
 }
 
+# ---------------------------------------------------------------------------
+# nozzle-calibration.json: ONE offset frame, and a file that is never silently replaced.
+#
+# The frame, offset_frame = "nozzle_1" (2026-10-18):
+#   - offset_x_mm / offset_y_mm of nozzle N = (nozzle N axis) - (nozzle 1 axis), so nozzle 1
+#     is 0, 0 by definition;
+#   - bottom_camera_center = the gantry position with nozzle 1's axis on the bottom camera's
+#     image centre, so nozzle N goes over the camera at bottom_camera_center - offset_N
+#     (/api/calibration/move-to-bottom-cam, unchanged arithmetic);
+#   - top_link = (nozzle 1 axis) - (top-camera centre ray) at board height: the putty imprint,
+#     the one vector tying the nozzles to the TOP camera, in its own field.
+# Before this the wizard's step 1 wrote the imprint INTO nozzle 1's offset, which put that
+# nozzle and every nozzle centred after it relative to the top camera, while the factory seeds
+# and set-cam-center were relative to nozzle 1 - two frames in one file, told apart by nothing.
+# Such a file ("top_camera_legacy") is re-expressed once, the first time it is read, and the
+# old file is kept byte for byte as nozzle-calibration.top_camera_legacy.json - written once,
+# never rotated, because .bak holds one generation and the next write replaces it.
+#
+# ⚠ Re-expressing it changes no position this server computes: bottom_camera_center -
+# offset_N is the same before and after, for every nozzle. It does not make a factory-seeded
+# offset measured, and a factory-seeded offset in a top_camera_legacy file was already off by
+# the imprint (the seeds are relative to nozzle 1); it stays off by the same amount until it
+# is re-seeded or measured.
+
+# Which frame a calibration object's offsets are in: its offset_frame when it carries one;
+# otherwise "top_camera_legacy" when nozzle 1's offset came from the imprint (the old wizard's
+# step 1) and is a nonzero figure, with no top_link; otherwise "nozzle_1".
+# vision_session.infer_offset_frame mirrors this.
+# ⚠ A converted file keeps nozzle 1's "imprint" source (the page's step 3 still looks for it),
+# so the tag alone used to be all that stopped a second conversion: a converted file that lost
+# offset_frame (a hand edit, a writer that does not carry it) was converted again, and that
+# replaced the measured top_link with nozzle 1's 0, 0. top_link exists only in the nozzle_1
+# frame, and an imprint offset of 0, 0 has nothing to move, so either one now means nozzle_1.
+function Get-CalibFrame($data) {
+    if ($null -eq $data) { return "nozzle_1" }
+    if ($data.offset_frame) { return [string]$data.offset_frame }
+    if ($null -ne $data.top_link) { return "nozzle_1" }
+    $n1 = $null
+    if ($data.nozzles) { $n1 = $data.nozzles."1" }
+    if (-not $n1 -or -not ([string]$n1.offset_source).StartsWith("imprint")) { return "nozzle_1" }
+    $x = $n1.offset_x_mm
+    $y = $n1.offset_y_mm
+    if ((Test-FiniteNumber $x 1000) -and (Test-FiniteNumber $y 1000) -and -not ((Test-FiniteNumber $x 0) -and (Test-FiniteNumber $y 0))) { return "top_camera_legacy" }
+    return "nozzle_1"
+}
+
+# True when $v is a JSON number (not a string, not a boolean), finite, and no larger than
+# $maxAbs either way. Everything a page sends into the calibration file passes through it.
+function Test-FiniteNumber($v, [double]$maxAbs) {
+    if ($null -eq $v -or $v -is [bool] -or $v -is [string] -or $v -is [char] -or -not ($v -is [ValueType])) { return $false }
+    $d = 0.0
+    try { $d = [double]$v } catch { return $false }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $false }
+    return ([Math]::Abs($d) -le $maxAbs)
+}
+
+# Reads nozzle-calibration.json. exists: the file is there. data: the parsed object, only when
+# it is a calibration this server can interpret (an object with nozzles, in a frame it knows).
+# problem: the refusal to send when the file is there and data is not - or when it is missing
+# but a .bak or .tmp of it is not.
+# ⚠ A file that exists and cannot be read is REFUSED, never replaced: until 2026-10-18
+# /api/calibration/get wrote the factory seeds over it, so one stray byte cost every measured
+# offset. Read as UTF-8 explicitly: the file is written without a BOM, and Windows
+# PowerShell 5.1's Get-Content would read it in the ANSI code page.
+# ⚠ A MISSING file is seeded only when nothing of it is left. With a .bak or .tmp beside it
+# (an operator who deleted a broken file to put the .bak back, a write cut off half-way) the
+# seeds would go in, the next write would copy them into .bak, and every measured offset
+# would be gone - so that is refused too, and the copy is put back by hand.
+function Read-CalibFile {
+    $r = @{ exists = $false; data = $null; problem = "" }
+    if (-not (Test-Path -LiteralPath $calibFile)) {
+        $left = @()
+        foreach ($ext in @(".bak", ".tmp")) {
+            if (Test-Path -LiteralPath ($calibFile + $ext)) { $left += ("nozzle-calibration.json" + $ext) }
+        }
+        if ($left.Count) { $r.problem = "Calibration file missing - not seeded; " + ($left -join " and ") + $(if ($left.Count -gt 1) { " are there - copy one" } else { " is there - copy it" }) + " back to nozzle-calibration.json" }
+        return $r
+    }
+    $r.exists = $true
+    $d = $null
+    try { $d = [System.IO.File]::ReadAllText($calibFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $d = $null }
+    if ($d -and $d.nozzles -and (@("nozzle_1", "top_camera_legacy") -contains (Get-CalibFrame $d))) {
+        $r.data = $d
+        return $r
+    }
+    if (Test-Path -LiteralPath ($calibFile + ".bak")) {
+        $r.problem = "Calibration file unreadable - not replaced; the previous copy is nozzle-calibration.json.bak"
+    } else {
+        $r.problem = "Calibration file unreadable - not replaced; there is no nozzle-calibration.json.bak to go back to"
+    }
+    return $r
+}
+
+# Brings a calibration object read from the file (or sent by the page) into the nozzle_1
+# frame, in place. Returns $true when it re-expressed a top_camera_legacy file, which the
+# caller then writes; a nozzle_1 object only gets its offset_frame tag.
+#   top_link            = old nozzle 1 offset (the imprint)
+#   offset_N            = old offset_N - old nozzle 1 offset, for every nozzle (nozzle 1 -> 0, 0)
+#   bottom_camera_center = old centre - old nozzle 1 offset, when the operator had set it
+# What was subtracted is recorded in offset_frame_migrated, so it can be undone by hand.
+function Convert-CalibToNozzle1Frame($data) {
+    $frame = Get-CalibFrame $data
+    if ($frame -ne "top_camera_legacy") {
+        if ($frame -eq "nozzle_1" -and -not $data.offset_frame) {
+            Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
+        }
+        return $false
+    }
+    $now = (Get-Date).ToUniversalTime()
+    # Invariant: on a Persian-locale PC the current culture writes the Persian calendar.
+    $day = $now.ToString("yyyy-MM-dd", [Globalization.CultureInfo]::InvariantCulture)
+    $n1 = $data.nozzles."1"
+    $ox = 0.0
+    $oy = 0.0
+    $imprint = (Test-FiniteNumber $n1.offset_x_mm 1000) -and (Test-FiniteNumber $n1.offset_y_mm 1000)
+    if ($imprint) {
+        $ox = [double]$n1.offset_x_mm
+        $oy = [double]$n1.offset_y_mm
+        # Never over a top_link already there: that one was measured.
+        if ($null -eq $data.top_link) {
+            Add-Member -InputObject $data -NotePropertyName top_link -NotePropertyValue ([ordered]@{ x_mm = $ox; y_mm = $oy; source = [string]$n1.offset_source }) -Force
+        }
+    }
+    foreach ($p in @($data.nozzles.PSObject.Properties)) {
+        $n = $p.Value
+        if ($null -eq $n) { continue }
+        if ($p.Name -eq "1") {
+            # The source keeps its "imprint" start: it says where nozzle 1's figure came from,
+            # and the figure now lives in top_link.
+            Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue 0.0 -Force
+            Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue 0.0 -Force
+            Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue ([string]$n.offset_source + " - moved to top_link " + $day + "; nozzle 1 is the reference, offset 0 by definition") -Force
+            continue
+        }
+        if (-not ((Test-FiniteNumber $n.offset_x_mm 1e6) -and (Test-FiniteNumber $n.offset_y_mm 1e6))) { continue }
+        Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue ([Math]::Round([double]$n.offset_x_mm - $ox, 6)) -Force
+        Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue ([Math]::Round([double]$n.offset_y_mm - $oy, 6)) -Force
+        if ($ox -ne 0 -or $oy -ne 0) {
+            Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue ([string]$n.offset_source + " (re-expressed relative to nozzle 1 " + $day + ")") -Force
+        }
+    }
+    $c = $data.bottom_camera_center
+    $shifted = $false
+    if ($c -and $c.set_by_operator -eq $true -and (Test-FiniteNumber $c.x_mm 1e6) -and (Test-FiniteNumber $c.y_mm 1e6)) {
+        Add-Member -InputObject $c -NotePropertyName x_mm -NotePropertyValue ([Math]::Round([double]$c.x_mm - $ox, 6)) -Force
+        Add-Member -InputObject $c -NotePropertyName y_mm -NotePropertyValue ([Math]::Round([double]$c.y_mm - $oy, 6)) -Force
+        Add-Member -InputObject $c -NotePropertyName frame -NotePropertyValue "nozzle_1" -Force
+        $shifted = $true
+    }
+    Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
+    Add-Member -InputObject $data -NotePropertyName offset_frame_migrated -NotePropertyValue ([ordered]@{
+        from = "top_camera_legacy"; at = $now.ToString("o"); subtracted_x_mm = $ox; subtracted_y_mm = $oy; bottom_camera_center_shifted = $shifted
+    }) -Force
+    Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue $now.ToString("o") -Force
+    return $true
+}
+
+# Writes nozzle-calibration.json so that a failure at any point leaves a whole file behind:
+# the new one is written to .tmp (UTF-8 without BOM, which Python's json reads as it is) and
+# swapped in with File.Replace, which keeps the current file as .bak in the same call - the
+# Win32 ReplaceFile on Windows, link + rename on .NET Core. Move-Item -Force, used before, deletes
+# the file and then renames .tmp onto it, so for that moment there was no file at all.
+# Returns "" when written, otherwise why not.
+# A current file that is itself unreadable is kept as .unreadable instead, so it never
+# replaces the last good .bak. A file still in the top_camera_legacy frame is also copied, once,
+# to nozzle-calibration.top_camera_legacy.json, which nothing rotates.
+# A missing file with a .bak or .tmp beside it is refused (Read-CalibFile), not written.
+function Write-CalibFile($data) {
+    $tmp = $calibFile + ".tmp"
+    $cur = Read-CalibFile
+    if (-not $cur.exists -and $cur.problem) { return $cur.problem }
+    try {
+        $json = $data | ConvertTo-Json -Depth 8
+        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        if ($cur.exists) {
+            $legacy = Join-Path (Split-Path -Parent $calibFile) "nozzle-calibration.top_camera_legacy.json"
+            if ($cur.data -and (Get-CalibFrame $cur.data) -eq "top_camera_legacy" -and -not (Test-Path -LiteralPath $legacy)) {
+                Copy-Item -LiteralPath $calibFile -Destination $legacy -ErrorAction Stop
+            }
+            $keep = $(if ($cur.data) { $calibFile + ".bak" } else { $calibFile + ".unreadable" })
+            [System.IO.File]::Replace($tmp, $calibFile, $keep)
+        } else {
+            [System.IO.File]::Move($tmp, $calibFile)
+        }
+        return ""
+    } catch {
+        $msg = "could not write nozzle-calibration.json: " + $_.Exception.Message
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        return $msg
+    }
+}
+
 # Shared Live Machine State
 $machineState = [hashtable]::Synchronized(@{
     armed = $false
     armed_by = ""
     datum_set = $false
     datum_source = $null
+    # Which datum the current gantry coordinates belong to, new at every Set-Datum, and when
+    # it was taken (UTC). Provenance only: a gantry position stored in a calibration carries
+    # it, so a position taken under an earlier Reset can be told apart. Nothing refuses on it.
+    datum_id = $null
+    datum_at = $null
     moving = $false
     # "armed" = the operator authorised motion (head, feeders, conveyor). The gantry drives are
     # a separate, stricter state: ZMC connected and Y2 direction verified.
@@ -997,6 +1194,10 @@ $machineState = [hashtable]::Synchronized(@{
     clamp = $false
     valves = @{}
     rotations = @{}
+    # R steps commanded per nozzle since this server started (integer, cumulative). R has no
+    # home and reports nothing back, so this count - not the rounded angle - is what a
+    # measured R angle is referred to. ⚠ What was SENT, not what the board did.
+    r_steps = @{}
     z_heights = @{}
     lights = @{ upper = $false; lower = $false }
 })
@@ -1006,6 +1207,7 @@ for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
     $machineState.valves["v_$i"] = $false       # Vacuum (Bank A)
     $machineState.valves["b_$i"] = $false       # Blow-off (Bank B)
     $machineState.rotations["r_$i"] = 0.0       # Angle deg
+    $machineState.r_steps["r_$i"] = 0           # Steps sent, cumulative
     $machineState.z_heights["z_$i"] = 0         # Steps
 }
 
@@ -1099,6 +1301,11 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
     [void](Set-GantryCounters $px $py)
     $machineState.datum_set = $true
     $machineState.datum_source = $source
+    # A new identity for every datum, even one taken at the same place: a Reset lands within the
+    # homing repeatability, not on the same pulse, so a position from before it is not one from
+    # after it. Provenance only.
+    $machineState.datum_id = [guid]::NewGuid().ToString("N").Substring(0, 12)
+    $machineState.datum_at = (Get-Date).ToUniversalTime().ToString("o")
 }
 
 # Write the three gantry position counters, in pulses, with the Y2 link OUT of the way: the
@@ -1864,6 +2071,9 @@ while ($listener.IsListening) {
             if (-not (Test-GantryReady)) { continue }
             Sync-Hardware-State
 
+            # Not a number is refused by name: NaN passes every comparison below, and its pulse
+            # count then threw, so the page got an HTTP 500 it reads as an empty answer.
+            if (-not ((Test-FiniteNumber $reqX 1e6) -and (Test-FiniteNumber $reqY 1e6))) { Send-Refusal "Target X=$reqX Y=$reqY is not a number"; continue }
             # Refuse, never clamp: a clamped target is a different position than the one asked for.
             if ($reqX -lt $cal.x_min_safe_mm -or $reqX -gt $cal.x_max_safe_mm -or $reqY -lt $cal.y_min_safe_mm -or $reqY -gt $cal.y_max_safe_mm) {
                 Send-Refusal ("Target X=$reqX Y=$reqY is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm)
@@ -1881,13 +2091,18 @@ while ($listener.IsListening) {
             if ($why) { Send-Refusal $why; continue }
 
             if ($true) {
-                if ([Math]::Abs($deltaX) -gt 0.01) {
-                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                # An axis is left alone only when its move rounds to 0 pulses. Until 2026-10-18 any
+                # delta up to 0.01 mm (5 pulses) was dropped, which made every correction smaller
+                # than 10 um - the size a 0201 needs - silently do nothing.
+                # ⚠ No controller or drive enforces a travel limit, racking is detected by nothing,
+                # and the E-stop is single-channel and needs a person - no EDM, no guard interlock.
+                $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
+                if ($pulsesX -ne 0) {
                     Set-GantryProfile 0
                     Zmc-Exec "MOVE($pulsesX)"
                 }
-                if ([Math]::Abs($deltaY) -gt 0.01) {
-                    $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
+                if ($pulsesY -ne 0) {
                     Set-GantryProfile 1
                     Zmc-Exec "MOVE($pulsesY)"
                 }
@@ -2478,18 +2693,31 @@ while ($listener.IsListening) {
         }
 
         # 9. API: Head R-Rotation (Nozzle 1..12)
+        # A relative step count. The tracked angle moves by steps / 17.778 degrees, the factory
+        # figure /api/nozzle/rotate-deg also uses (6400 steps per turn, NOT measured); until
+        # 2026-10-18 it moved by steps / 10, so 1600 steps showed as 160 degrees. r_steps keeps
+        # the integer total, which a measured R scale is applied to.
+        # The angle is kept unrounded (the page shows one decimal): rounding it at every call
+        # added up, and rotate-deg and align-component take their step counts from it.
+        # ⚠ Both are beliefs: R has no home and no feedback, and the head board acknowledges
+        # nothing, so a dropped datagram leaves them wrong with nothing to show it. A datagram
+        # this host could not send is refused and counted nowhere. The E-stop is single-channel
+        # and needs a person, and no software stop reaches the head board.
         if ($urlPath -eq "/api/head/r") {
             if (-not (Test-Armed)) { continue }
             if (-not (Test-HeadReachable)) { continue }
             $noz = [int]($request.QueryString["nozzle"])
-            $steps = [int]($request.QueryString["steps"]) # degrees or steps
-            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
-                $letter = $nozzleLetters[$noz].ToLower()
-                $cmd = "00" + $steps + $letter
-                $ok = Send-Head-Udp $cmd
-                $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 10.0) # approx
-                $machineState.last = "Head R: Nozzle $noz ($letter) rotated $steps steps (Cmd: $cmd)"
-            }
+            $steps = [int]($request.QueryString["steps"])
+            # Refused, not ignored: an unfitted nozzle used to answer with the state and no
+            # error, which reads as a rotation that happened.
+            if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz))) { Send-Refusal "Nozzle $noz is not fitted"; continue }
+            $letter = $nozzleLetters[$noz].ToLower()
+            $cmd = "00" + $steps + $letter
+            $ok = Send-Head-Udp $cmd
+            if (-not $ok) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
+            $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 17.778)
+            $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+            $machineState.last = "Head R: Nozzle $noz ($letter) rotated $steps steps (Cmd: $cmd)"
             Send-Json $machineState
             continue
         }
@@ -2720,8 +2948,9 @@ while ($listener.IsListening) {
                 if ($steps -ne 0) {
                     $letter = $nozzleLetters[$noz].ToLower()
                     $cmd = "00" + $steps + $letter
-                    Send-Head-Udp $cmd
+                    if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
                     $machineState.rotations["r_$noz"] = [Math]::Round($targetDeg, 1)
+                    $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
                     $machineState.last = "Nozzle $noz rotated to $targetDeg deg ($steps steps, Cmd: $cmd)"
                 }
             }
@@ -2750,8 +2979,9 @@ while ($listener.IsListening) {
                 if ($steps -ne 0) {
                     $letter = $nozzleLetters[$noz].ToLower()
                     $cmd = "00" + $steps + $letter
-                    Send-Head-Udp $cmd
+                    if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
                     $machineState.rotations["r_$noz"] = [Math]::Round($netAngle, 1)
+                    $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
                 }
                 $machineState.last = "Aligned Nozzle $noz to Component $ref (Comp: $compRot deg -> Net Nozzle: $netAngle deg)"
             }
@@ -2819,10 +3049,25 @@ while ($listener.IsListening) {
         }
 
         # 22. API: Get Calibration Data (12 Nozzles + Camera Center)
+        # ⚠ A file that is there but cannot be read is refused, never replaced (Read-CalibFile):
+        # the seeds below are written only when there is no file at all, and no .bak or .tmp of
+        # one either. A file still in the old top-camera frame is re-expressed in the nozzle_1
+        # frame here, once, and the old file is kept as nozzle-calibration.top_camera_legacy.json
+        # (Convert-CalibToNozzle1Frame, Write-CalibFile).
         if ($urlPath -eq "/api/calibration/get") {
-            $data = $null
-            if (Test-Path $calibFile) {
-                try { $data = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
+            $rd = Read-CalibFile
+            if ($rd.problem) { Send-Refusal $rd.problem; continue }
+            $data = $rd.data
+            if ($data -and (Convert-CalibToNozzle1Frame $data)) {
+                $why = Write-CalibFile $data
+                $tl = $data.top_link
+                if ($why) {
+                    $machineState.last = "Nozzle calibration re-expressed relative to nozzle 1 for this read only - " + $why
+                } elseif ($tl) {
+                    $machineState.last = "Nozzle calibration moved to the nozzle_1 frame: nozzle 1's imprint (X " + $tl.x_mm + ", Y " + $tl.y_mm + " mm) is now top_link; the old file is nozzle-calibration.top_camera_legacy.json"
+                } else {
+                    $machineState.last = "Nozzle calibration moved to the nozzle_1 frame; the old file is nozzle-calibration.top_camera_legacy.json"
+                }
             }
             if (-not $data) {
                 # No file yet: nominal placeholders only. Nothing here is measured, so nothing is
@@ -2848,12 +3093,14 @@ while ($listener.IsListening) {
                         last_cal = $null
                     }
                 }
+                # The factory table is relative to nozzle 1 (its nozzle 1 is 0, 0): nozzle_1 frame.
                 $data = @{
+                    offset_frame = "nozzle_1"
                     bottom_camera_center = @{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false }
                     nozzles = $nozzlesObj
                     last_updated = (Get-Date).ToString("o")
                 }
-                try { $data | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
+                [void](Write-CalibFile $data)
             }
             Send-Json $data
             continue
@@ -2863,11 +3110,13 @@ while ($listener.IsListening) {
         # Changes NOTHING on a nozzle the operator has measured: a measured offset is the
         # authority and the factory file is only its seed. Moves nothing, energises nothing.
         if ($urlPath -eq "/api/calibration/seed-from-factory" -and $method -eq "POST") {
-            $data = $null
-            if (Test-Path $calibFile) {
-                try { $data = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
-            }
-            if (-not $data -or -not $data.nozzles) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+            # Read and written through the same helpers as every other writer of the file: the
+            # factory seeds are relative to nozzle 1, so they go into a nozzle_1-frame file only.
+            $rd = Read-CalibFile
+            if ($rd.problem) { Send-Refusal $rd.problem; continue }
+            $data = $rd.data
+            if (-not $data) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+            [void](Convert-CalibToNozzle1Frame $data)
 
             $seeded = @()
             $kept = @()
@@ -2881,73 +3130,201 @@ while ($listener.IsListening) {
                     continue
                 }
                 if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
-                $n.offset_x_mm = [Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)
-                $n.offset_y_mm = [Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)
-                $n.offset_source = (Get-FactoryOffsetSource $i)
-                $n.calibrated = $false
+                # Add-Member: an entry saved without one of these fields would throw on assignment.
+                Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)) -Force
+                Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)) -Force
+                Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue (Get-FactoryOffsetSource $i) -Force
+                Add-Member -InputObject $n -NotePropertyName calibrated -NotePropertyValue $false -Force
                 $seeded += $i
             }
-            $data.last_updated = (Get-Date).ToString("o")
-            try { $data | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
+            Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
+            $why = Write-CalibFile $data
+            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
             $machineState.last = "Nozzle offsets seeded from the factory file for " + $seeded.Count + " nozzle(s); " + $kept.Count + " measured nozzle(s) left untouched"
             Send-Json @{ success = $true; seeded = $seeded; kept_measured = $kept; message = $machineState.last }
             continue
         }
 
         # 23. API: Save Calibration Data
+        # The page sends the whole file. Until 2026-10-18 it was written verbatim, so a body cut
+        # short emptied the file. Now it must be a calibration (JSON with nozzles, in a frame this
+        # server knows) before anything is written, and the old file is kept as .bak.
+        # In the nozzle_1 frame nozzle 1's offset is 0 by definition: an imprint written there
+        # (the old wizard's step 1) would shift every other nozzle by it, so it is refused.
         if ($urlPath -eq "/api/calibration/save" -and $method -eq "POST") {
             $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
             $jsonBody = $reader.ReadToEnd()
-            [System.IO.File]::WriteAllText($calibFile, $jsonBody, [System.Text.Encoding]::UTF8)
+            $data = $null
+            try { $data = $jsonBody | ConvertFrom-Json } catch { $data = $null }
+            $frame = Get-CalibFrame $data
+            if (-not $data -or -not $data.nozzles -or (@("nozzle_1", "top_camera_legacy") -notcontains $frame)) { Send-Refusal "Calibration not saved: not valid calibration JSON"; continue }
+            if ($frame -eq "nozzle_1" -and $data.nozzles."1") {
+                $n1 = $data.nozzles."1"
+                $bad = $false
+                foreach ($v in @($n1.offset_x_mm, $n1.offset_y_mm)) {
+                    if ($null -ne $v -and -not (Test-FiniteNumber $v 0)) { $bad = $true }
+                }
+                if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
+            }
+            # A body still in the old frame (a page that read the file before it was converted)
+            # is converted the same way before it is written.
+            [void](Convert-CalibToNozzle1Frame $data)
+            $why = Write-CalibFile $data
+            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
             $machineState.last = "Nozzle calibration saved to disk"
             $res = @{ success = $true; message = "Calibration saved successfully" }
             Send-Json $res
             continue
         }
 
+        # 23b. API: Apply measured offsets to nozzle-calibration.json (POST, JSON body):
+        #   {record_id, offset_frame:"nozzle_1", datum_id,
+        #    bottom_camera_center:{x_mm,y_mm}?, top_link:{x_mm,y_mm,source}?,
+        #    nozzles:{"n":{offset_x_mm, offset_y_mm, focus_z_steps, wobble_um, wobble_phase_deg, offset_source}}?}
+        # A validated MERGE, never a whole-file save: only the nozzles listed change, and the
+        # centre and top_link only when sent. Everything is checked before anything is written,
+        # so a refusal leaves the file exactly as it was. Nozzles and the centre are measurements
+        # and need the record_id of the measurement they came from; a top_link alone (the
+        # imprint) may come without one. A listed nozzle that carries focus_z_steps becomes
+        # calibrated - from then on move-to-bottom-cam LOWERS it to that depth on its own - and
+        # one without keeps the calibrated flag it had, so a factory 600 steps is never switched
+        # on by an offset. certified_0201 stays false: nothing here certifies a nozzle. Only
+        # fitted nozzles are accepted. Moves nothing and energises nothing itself.
+        # ⚠ The automatic Z-down this enables is open loop: Z height is a belief (the head board
+        # acknowledges nothing), and the E-stop is single-channel and needs a person - no EDM,
+        # no guard interlock.
+        if ($urlPath -eq "/api/calibration/apply-offsets" -and $method -eq "POST") {
+            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+            $jsonBody = $reader.ReadToEnd()
+            $body = $null
+            try { $body = $jsonBody | ConvertFrom-Json } catch { $body = $null }
+            if (-not ($body -is [System.Management.Automation.PSCustomObject])) { Send-Refusal "Offsets not applied: the request is not a JSON object"; continue }
+            $why = ""
+            $maxFocus = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
+            $items = @()
+            $bcc = $body.bottom_camera_center
+            $tl = $body.top_link
+            if ([string]$body.offset_frame -ne "nozzle_1") { $why = "offset_frame must be nozzle_1 (every offset relative to nozzle 1)" }
+            elseif ($null -ne $body.record_id -and -not ($body.record_id -is [string])) { $why = "record_id must be text" }
+            elseif (($null -ne $body.nozzles -or $null -ne $bcc) -and -not ([string]$body.record_id).Trim()) { $why = "record_id is required with nozzles or bottom_camera_center - they must name the measurement they came from" }
+            elseif ($null -ne $body.datum_id -and -not ($body.datum_id -is [string])) { $why = "datum_id must be text" }
+            elseif ($null -ne $body.nozzles -and -not ($body.nozzles -is [System.Management.Automation.PSCustomObject])) { $why = "nozzles must be an object keyed by nozzle number" }
+            elseif ($null -ne $bcc -and -not ((Test-FiniteNumber $bcc.x_mm 1000) -and (Test-FiniteNumber $bcc.y_mm 1000))) { $why = "bottom_camera_center needs x_mm and y_mm as finite numbers within 1000 mm" }
+            elseif ($null -ne $tl -and -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) { $why = "top_link needs x_mm and y_mm as finite numbers within 1000 mm" }
+            elseif ($null -ne $tl -and $null -ne $tl.source -and -not ($tl.source -is [string])) { $why = "top_link source must be text" }
+            if (-not $why -and $null -ne $body.nozzles) {
+                $seen = @()
+                foreach ($p in @($body.nozzles.PSObject.Properties)) {
+                    $k = $p.Name
+                    $v = $p.Value
+                    if ($k -notmatch '^[0-9]{1,2}$' -or [int]$k -lt 1 -or [int]$k -gt 12) { $why = "nozzle '$k' is not 1..12"; break }
+                    $nn = [int]$k
+                    if ($nn -gt $headCfg.nozzle_count -or -not $nozzleLetters.ContainsKey($nn)) { $why = "nozzle $nn is not fitted"; break }
+                    if ($seen -contains $nn) { $why = "nozzle $nn is listed twice"; break }
+                    $seen += $nn
+                    if (-not ($v -is [System.Management.Automation.PSCustomObject])) { $why = "nozzle $nn has no values"; break }
+                    if (-not ((Test-FiniteNumber $v.offset_x_mm 1000) -and (Test-FiniteNumber $v.offset_y_mm 1000))) { $why = "nozzle $nn offset_x_mm / offset_y_mm must be finite numbers within 1000 mm"; break }
+                    if ($nn -eq 1 -and -not ((Test-FiniteNumber $v.offset_x_mm 0) -and (Test-FiniteNumber $v.offset_y_mm 0))) { $why = "nozzle 1 offset must be 0 - the imprint goes to top_link"; break }
+                    if ($null -ne $v.focus_z_steps -and -not ((Test-FiniteNumber $v.focus_z_steps $maxFocus) -and [double]$v.focus_z_steps -ge 0)) { $why = "nozzle $nn focus_z_steps must be 0.." + $maxFocus + " (z_max_down_mm x z_pulses_per_mm)"; break }
+                    if ($null -ne $v.wobble_um -and -not ((Test-FiniteNumber $v.wobble_um 1000) -and [double]$v.wobble_um -ge 0)) { $why = "nozzle $nn wobble_um must be 0..1000"; break }
+                    if ($null -ne $v.wobble_phase_deg -and -not (Test-FiniteNumber $v.wobble_phase_deg 360)) { $why = "nozzle $nn wobble_phase_deg must be within 360"; break }
+                    if ($null -ne $v.offset_source -and -not ($v.offset_source -is [string])) { $why = "nozzle $nn offset_source must be text"; break }
+                    $items += , @($nn, $v)
+                }
+            }
+            if (-not $why -and $items.Count -eq 0 -and $null -eq $bcc -and $null -eq $tl) { $why = "nothing to apply (no nozzles, bottom_camera_center or top_link)" }
+            if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
+
+            $rd = Read-CalibFile
+            if ($rd.problem) { Send-Refusal ("Offsets not applied: " + $rd.problem); continue }
+            if (-not $rd.exists) { Send-Refusal "Offsets not applied: there is no nozzle-calibration.json yet - open the calibration tab once so it is created"; continue }
+            $data = $rd.data
+            [void](Convert-CalibToNozzle1Frame $data)
+            $now = (Get-Date).ToUniversalTime()
+            $stamp = $now.ToString("yyyy-MM-dd'T'HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+            $rid = $null
+            if (([string]$body.record_id).Trim()) { $rid = ([string]$body.record_id).Trim() }
+            $did = $null
+            if ($body.datum_id) { $did = [string]$body.datum_id }
+            $applied = @()
+            foreach ($it in $items) {
+                $nn = $it[0]
+                $v = $it[1]
+                $e = $data.nozzles."$nn"
+                if ($null -eq $e) {
+                    $e = [pscustomobject][ordered]@{ id = $nn; letter = $nozzleLetters[$nn]; tip_type = "unknown"; calibrated = $false }
+                    Add-Member -InputObject $data.nozzles -NotePropertyName "$nn" -NotePropertyValue $e -Force
+                }
+                $src = $(if ($v.offset_source) { [string]$v.offset_source } else { "bottom camera, vision calibration " + $rid })
+                $set = [ordered]@{ offset_x_mm = [double]$v.offset_x_mm; offset_y_mm = [double]$v.offset_y_mm; offset_source = $src; certified_0201 = $false; last_cal = $stamp }
+                if ($null -ne $v.focus_z_steps) {
+                    $set.focus_z_steps = [int][Math]::Round([double]$v.focus_z_steps)
+                    $set.calibrated = $true
+                }
+                if ($null -ne $v.wobble_um) { $set.wobble_um = [double]$v.wobble_um }
+                if ($null -ne $v.wobble_phase_deg) { $set.wobble_phase_deg = [double]$v.wobble_phase_deg }
+                foreach ($k in $set.Keys) { Add-Member -InputObject $e -NotePropertyName $k -NotePropertyValue $set[$k] -Force }
+                $applied += $nn
+            }
+            if ($null -ne $bcc) {
+                Add-Member -InputObject $data -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
+                    x_mm = [double]$bcc.x_mm; y_mm = [double]$bcc.y_mm; set_by_operator = $true; frame = "nozzle_1"; datum_id = $did; source = $rid
+                }) -Force
+            }
+            if ($null -ne $tl) {
+                $tsrc = $(if ($tl.source) { [string]$tl.source } elseif ($rid) { $rid } else { $null })
+                Add-Member -InputObject $data -NotePropertyName top_link -NotePropertyValue ([ordered]@{ x_mm = [double]$tl.x_mm; y_mm = [double]$tl.y_mm; source = $tsrc }) -Force
+            }
+            Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
+            # A top_link sent alone carries no record: the last record that did stays named.
+            if ($rid) { Add-Member -InputObject $data -NotePropertyName last_record_id -NotePropertyValue $rid -Force }
+            Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue $now.ToString("o") -Force
+            $why = Write-CalibFile $data
+            if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
+            $parts = @()
+            if ($applied.Count) { $parts += ("nozzle(s) " + ($applied -join ", ")) }
+            if ($null -ne $bcc) { $parts += "bottom camera centre" }
+            if ($null -ne $tl) { $parts += "top_link" }
+            $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" })
+            Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; message = $machineState.last }
+            continue
+        }
+
         # 24. API: Move Nozzle over Bottom Fly Camera
+        # Target = bottom_camera_center - the nozzle's offset, both in the nozzle_1 frame.
+        # ⚠ Refused, never clamped: until 2026-10-18 a target outside the soft limits was moved
+        # to the nearest edge, which puts the nozzle BESIDE the camera - and a calibrated nozzle
+        # is then lowered onto whatever is there. And there is no nominal 20 mm pitch to fall
+        # back on any more: a nozzle with no offset in the file is refused by name.
+        # ⚠ A calibrated nozzle is lowered here on its own, open loop: Z height is a belief (the
+        # head board acknowledges nothing), and the E-stop is single-channel and needs a person -
+        # no EDM, no guard interlock.
         if ($urlPath -eq "/api/calibration/move-to-bottom-cam") {
             $noz = [int]($request.QueryString["nozzle"])
             if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }
             if (-not (Test-GantryReady)) { continue }
             Sync-Hardware-State
-            $camCenterSet = $false
-            $nozCalibrated = $false
 
-            # Load calib
-            $camX = 210.0
-            $camY = 55.0
-            $offX = ($noz - 1) * 20.0
-            $offY = 0.0
-            $zSteps = 600
-
-            if (Test-Path $calibFile) {
-                try {
-                    $cdata = Get-Content $calibFile -Raw | ConvertFrom-Json
-                    if ($cdata.bottom_camera_center) {
-                        $camX = [double]$cdata.bottom_camera_center.x_mm
-                        $camY = [double]$cdata.bottom_camera_center.y_mm
-                        $camCenterSet = ($cdata.bottom_camera_center.set_by_operator -eq $true)
-                    }
-                    $nKey = "$noz"
-                    if ($cdata.nozzles.$nKey) {
-                        $offX = [double]$cdata.nozzles.$nKey.offset_x_mm
-                        $offY = [double]$cdata.nozzles.$nKey.offset_y_mm
-                        $zSteps = [int]$cdata.nozzles.$nKey.focus_z_steps
-                        $nozCalibrated = ($cdata.nozzles.$nKey.calibrated -eq $true)
-                    }
-                } catch {}
-            }
-
-            if (-not $camCenterSet) { Send-Refusal "Bottom camera centre not set by the operator yet - jog nozzle 1 over the camera and press 'set camera centre'"; continue }
+            $rd = Read-CalibFile
+            if ($rd.problem) { Send-Refusal $rd.problem; continue }
+            $cdata = $rd.data
+            $cam = $null
+            if ($cdata) { $cam = $cdata.bottom_camera_center }
+            if (-not $cam -or $cam.set_by_operator -ne $true -or -not ((Test-FiniteNumber $cam.x_mm 1000) -and (Test-FiniteNumber $cam.y_mm 1000))) { Send-Refusal "Bottom camera centre not set by the operator yet - jog nozzle 1 over the camera and press 'set camera centre'"; continue }
+            $nz = $cdata.nozzles."$noz"
+            if (-not $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) { Send-Refusal "Nozzle $noz has no offset in nozzle-calibration.json"; continue }
+            $zSteps = [int]$nz.focus_z_steps
+            $nozCalibrated = ($nz.calibrated -eq $true)
 
             # Target gantry position so Nozzle i is over bottom camera
-            $targetGantryX = $camX - $offX
-            $targetGantryY = $camY - $offY
-
-            # Clamp to safe boundaries
-            $safeX = [Math]::Max($cal.x_min_safe_mm, [Math]::Min($cal.x_max_safe_mm, $targetGantryX))
-            $safeY = [Math]::Max($cal.y_min_safe_mm, [Math]::Min($cal.y_max_safe_mm, $targetGantryY))
+            $targetGantryX = [double]$cam.x_mm - [double]$nz.offset_x_mm
+            $targetGantryY = [double]$cam.y_mm - [double]$nz.offset_y_mm
+            if ($targetGantryX -lt $cal.x_min_safe_mm -or $targetGantryX -gt $cal.x_max_safe_mm -or $targetGantryY -lt $cal.y_min_safe_mm -or $targetGantryY -gt $cal.y_max_safe_mm) {
+                Send-Refusal ("Bottom-camera position for nozzle $noz (X=" + [Math]::Round($targetGantryX, 3) + ", Y=" + [Math]::Round($targetGantryY, 3) + ") is outside the soft limits - re-measure the nozzle offsets (step 3)")
+                continue
+            }
+            $safeX = $targetGantryX
+            $safeY = $targetGantryY
 
             $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($safeX - [double]$machineState.x), [Math]::Abs($safeY - [double]$machineState.y)))
             if ($why) { Send-Refusal $why; continue }
@@ -3003,19 +3380,28 @@ while ($listener.IsListening) {
         }
 
         # 25. API: Set Bottom Camera Center Reference
+        # The gantry position with NOZZLE 1 centred over the bottom camera: already the nozzle_1
+        # frame's bottom_camera_center, so the meaning is unchanged. What changed 2026-10-18:
+        # it refuses when there is no file, or one it cannot read, instead of writing a file
+        # holding nothing but the centre over it; and it assigns through Add-Member, because
+        # assigning a property a parsed file does not have throws.
         if ($urlPath -eq "/api/calibration/set-cam-center") {
             $curX = [double]$machineState.x
             $curY = [double]$machineState.y
-            
-            $cdata = $null
-            if (Test-Path $calibFile) {
-                try { $cdata = Get-Content $calibFile -Raw | ConvertFrom-Json } catch {}
-            }
-            if (-not $cdata) { $cdata = @{} }
+
             if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
-            $cdata.bottom_camera_center = @{ x_mm = $curX; y_mm = $curY; set_by_operator = $true }
-            try { $cdata | ConvertTo-Json -Depth 6 | Set-Content -Path $calibFile -Encoding UTF8 } catch {}
-            
+            $rd = Read-CalibFile
+            if ($rd.problem) { Send-Refusal $rd.problem; continue }
+            $cdata = $rd.data
+            if (-not $cdata) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+            [void](Convert-CalibToNozzle1Frame $cdata)
+            Add-Member -InputObject $cdata -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
+                x_mm = $curX; y_mm = $curY; set_by_operator = $true; frame = "nozzle_1"; datum_id = $machineState.datum_id
+            }) -Force
+            Add-Member -InputObject $cdata -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
+            $why = Write-CalibFile $cdata
+            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
+
             $machineState.last = "Bottom Camera Center set to current Gantry position: X=$curX, Y=$curY mm"
             Send-Json @{ success = $true; x_mm = $curX; y_mm = $curY }
             continue

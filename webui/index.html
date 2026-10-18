@@ -1190,7 +1190,7 @@
         <button class="chip-zstep chip-step" data-mm="1" onclick="setZStep(1)" style="border-color:var(--accent);color:var(--accent)">1 mm</button>
         <button class="chip-zstep chip-step" data-mm="5" onclick="setZStep(5)">5 mm</button>
         <button class="btn btn-primary" onclick="allZUpMaster()">▲ همه‌ی نازل‌ها بالا (یک گام)</button>
-        <button data-motion class="btn btn-danger" onclick="zHomeBoard()">⌂ Home Z (102w) — غیرفعال، برد هد را قفل می‌کند</button>
+        <button class="btn" onclick="zHomeBoard()">⌂ Home Z (102w) — غیرفعال، برد هد را قفل می‌کند</button>
         <button class="btn btn-go" onclick="zZeroHere()">✓ نازل‌ها بالا هستند (صفر Z)</button>
       </div>
     </div>
@@ -1564,14 +1564,24 @@ function renderPowerOnBar(st) {
 // One button (owner, 2026-10-18): when the gantry is not live, Reset arms it first, so this
 // is the one place that asks - the same question the ARM button asks.
 async function pressReset() {
-  if ((!machineState.armed || !machineState.gantry_enabled)
-      && !confirm("ریست: درایوهای X و Y روشن می‌شوند، نازل‌ها بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
+  // Reset no longer raises the nozzles (102w hangs the head board), so the sweep relies on the
+  // operator's eye. Asked only when the page does not already know every Z is at the top, in
+  // the same one confirm as arming; the answer is recorded as Z zero, like the Z-zero button.
+  const zh = Object.values(machineState.z_heights || {});
+  const zUp = machineState.z_homed && zh.length > 0 && zh.every(v => Number(v) === 0);
+  const needArm = !machineState.armed || !machineState.gantry_enabled;
+  if (needArm || !zUp) {
+    const say = ['ریست: گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.'];
+    if (needArm) say.push('درایوهای X و Y روشن می‌شوند.');
+    if (!zUp) say.push('ریست نازل‌ها را بالا نمی‌برد. با چشم ببینید همهٔ نازل‌ها بالا هستند؛ «OK» یعنی Z همه صفر است.');
+    say.push('دست روی E-Stop باشد. ادامه؟');
+    if (!confirm(say.join('\n'))) return;
+    if (!zUp) await api('/api/head/z-zero-here');
+  }
   const r = await api('/api/datum/reset');
   // How far each axis slid past its sensor before stopping: the margin the search speed uses.
   if (r && !r.error && r.home_past_mm) {
     logAction(`ریست شد در ${r.home_seconds} ثانیه. لغزش بعد از سنسور تا ایستادن: X ${r.home_past_mm.x} و Y ${r.home_past_mm.y} میلی‌متر (هر خواندن سنسور ${r.home_ms_per_read} میلی‌ثانیه).`);
-    // The nozzle-up command went out but the head board did not answer: say so where it is seen.
-    if (r.home_head_problem) showToast('برد هد جواب نداد، پس فرمان بالا بردن نازل‌ها احتمالاً نرسید. با چشم ببینید همهٔ نازل‌ها بالا هستند.\n(' + r.home_head_problem + ')');
   }
   else if (r) logAction(r.last || 'ریست انجام شد.');
 }
@@ -2543,8 +2553,8 @@ async function allZUpMaster() {
   updateUI(r);
 }
 
+// 102w is refused by the server (it hangs the head board); the button only explains why.
 async function zHomeBoard() {
-  if (!confirm("فرمان Home Z نرم‌افزار اصلی (102w): برد هد همه‌ی نازل‌ها را تا سنسور بالا می‌برد.\nاولین بار است که از این برنامه فرستاده می‌شود: دست روی E-Stop، و نگاه کنید نازل‌ها بالا بروند. ادامه؟")) return;
   await api('/api/head/z-home');
 }
 

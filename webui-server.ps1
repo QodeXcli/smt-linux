@@ -2015,17 +2015,13 @@ while ($listener.IsListening) {
             $machineState.datum_set = $false
             $machineState.homing_active = $true
 
-            # 1. Nozzles up. ⚠ The head board acknowledges nothing: this is the vendor's own
-            #    Z home and the same fixed wait the Z-home button uses, not a confirmation.
-            #    A head board that does not answer still gets the datagram (a failed check is
-            #    not proof), but the nozzles are then not recorded as raised, and the result
-            #    says to look: nothing else stands between a lowered nozzle and the sweep.
-            # ⚠⚠ 2026-10-18: 102w is NOT sent. On this machine the head board stops answering the
+            # 1. Nozzles: ⚠⚠ 2026-10-18: 102w is NOT sent. On this machine the head board stops answering the
             #    network the moment it receives 102w and stays silent until its power is cycled
             #    (headwatch log, 01:09:53). The likeliest reason is that 102w homes all twelve Z
             #    axes and only eight are fitted, so the board waits for sensors 9-12 forever.
-            #    The nozzles are therefore NOT raised by Reset: the operator confirms on the page
-            #    that every nozzle is up before the sweep, and the result says so again.
+            #    The nozzles are therefore NOT raised by Reset: unless every Z is already known to
+            #    be at the top, the page asks the operator to look before the sweep (one confirm,
+            #    shared with arming, recorded as Z zero), and the result says so again.
             $machineState.last = "Homing: nozzles are NOT raised by Reset (102w hangs this head board) - they must already be up."
             $machineState.home_head_problem = "Reset did not raise the nozzles (102w hangs this head board). Check by eye that every nozzle is up."
 

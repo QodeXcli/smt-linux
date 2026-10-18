@@ -3455,6 +3455,55 @@ not yet checked is that the two pass close enough (the sheet allows 1–40 mm, m
 dependent) as the head arrives. ⚠ 10⁶ operations is ample for a limit that rarely trips, and not for anything
 actuated every cycle.
 
+#### 17.8b A SECOND magnetic sensor, and the wiring given for both (owner, 2026-10-18)
+
+Owner, asked for the colour-by-colour map: *"there are two magnetic sensors"*. This repo has
+carried **one** since §17.8a — the `PIC MS-324/988` reed at the top-left end of the beam. A
+second is new information and **where it is mounted is not yet stated**.
+
+✓ **It does not block the wiring**, because a reed is a dry contact: two leads, no supply, no
+polarity, one lead to an input and one to `EGND`. The same pair of wires is correct wherever
+the sensor turns out to be, so both can be run now and **named afterwards** by the read-only
+`/api/io/inputs` scan — which is how the input number is established in this project anyway
+(§17.7), never by typing a number into a file.
+
+⚠ Which axis and which end each reed guards decides what it is *used for*, and nothing is
+written to config until the scan says which input is which. ⚠ A reed bounces, so neither is a
+datum: homing stays on the two optical sensors (§17.8a).
+
+**The complete map given to the owner on 2026-10-18.** Both optical sensors on the block the
+board prints `IN8`…`IN15`; both reeds on the next two inputs of that same block, with their
+returns on the `IN16`…`IN23` block's `EGND` pins, because this block's own two `EGND` pins are
+taken by the optical sensors' blue wires. All `EGND` pins are common.
+
+| sensor | lead | to | pin |
+|---|---|---|---|
+| optical upper — head at the right end of the beam (**X home**) | black | `IN10` | 5 |
+| | blue | `EGND` | 1 |
+| | brown | `+24 V` of the controller's own supply | — |
+| | pink | **open, insulated** | — |
+| optical lower — gantry at the end of the right rail (**Y home**) | black | `IN11` | 6 |
+| | blue | `EGND` | 2 |
+| | brown | `+24 V` of the controller's own supply | — |
+| | pink | **open, insulated** | — |
+| reed 1 (`MS-324`, left end of the beam) | either lead | `IN12` | 7 |
+| | other lead | `EGND`, `IN16`…`IN23` block | 1 |
+| reed 2 (position not yet stated) | either lead | `IN13` | 8 |
+| | other lead | `EGND`, `IN16`…`IN23` block | 2 |
+
+⚠⚠ **The pink lead never goes to `0 V`.** Open is dark-ON, which is the mode this wiring
+assumes; tied to blue it would select the opposite output state and the homing search would
+read inverted.
+
+⚠⚠ **No 24 V on a reed.** Its contact is rated < 0.5 A and it is a switch, not a sensor with
+a supply — putting it across 24 V and `EGND` is a short through the contact.
+
+⚠ `IN0` and `IN1` stay free (hardware position latch, §18.2).
+
+⚠ Wiring is done with the controller and the 24 V supply **off**, and nothing here energises a
+servo or commands motion. The first homing cycle after the scan confirms the inputs is run
+with a hand on the E-stop (`docs/SAFETY-RESIDUALS.md` 2026-10-17, third entry).
+
 ### 19 Both velocity ceilings, and why the gantry's gear is already right (2026-10-17)
 
 Owner: *"three thousand revolutions is our speed ceiling"* — the motor's rated speed,

@@ -5,6 +5,8 @@
 #   pwsh -NoProfile -File scripts/test_stop_during_homing.ps1
 param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 does not load System.Net.Http by default (PowerShell 7 does).
+Add-Type -AssemblyName System.Net.Http
 $t = $null; $e = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$t, [ref]$e)
 $top = $ast.EndBlock.Statements

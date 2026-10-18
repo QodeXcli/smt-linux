@@ -1736,7 +1736,26 @@ function setMicroStep(val) {
 // here is how the page went on telling the operator to push the gantry by hand for a whole
 // release after the server had stopped asking for it.
 function switchHomeOn() { return !!(machineState && machineState.switch_home_available); }
+// ZMotion's AXISSTATUS bits, as the server names them (Get-AxisStatusText).
+const AXISSTATUS_FA = [[2, 'هشدار خطای تعقیب'], [4, 'خطای ارتباط محور راه‌دور'], [8, 'خطای درایو'],
+  [16, 'لیمیت سخت‌افزاری جهت مثبت'], [32, 'لیمیت سخت‌افزاری جهت منفی'], [64, 'در حال جست‌وجوی مبدأ'],
+  [128, 'ورودی HOLD'], [256, 'خطای تعقیب بیش از حد'], [512, 'عبور از لیمیت نرم‌افزاری مثبت'],
+  [1024, 'عبور از لیمیت نرم‌افزاری منفی'], [2048, 'CANCEL در حال اجرا'],
+  [4096, 'فرکانس پالس بیشتر از MAX_SPEED'], [4194304, 'ورودی آلارم']];
+function axisAlarmFa(msg) {
+  const m = /Axis (\d) alarm \(AXISSTATUS=(\d+)/.exec(msg || '');
+  if (!m) return 'کنترلر روی یکی از محورها آلارم داد و درایوها خاموش شدند.';
+  const n = +m[2];
+  const on = AXISSTATUS_FA.filter(([b]) => (n & b) !== 0).map(([, t]) => t);
+  const ax = ['X', 'Y1', 'Y2'][+m[1]] || ('محور ' + m[1]);
+  return `کنترلر روی محور ${ax} آلارم داد (${on.join('، ') || ('کد ' + n)})، پس دستگاه خودش Disarm شد و درایوها خاموش شدند.`;
+}
+
 const REFUSAL_FA = [
+  [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
+  [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
+  [/Arm did not take/, 'ARM نگه داشته نشد. علت در پیغام انگلیسی پایین است.'],
+  [/Armed, but the gantry is not live/, 'ARM شد ولی درایوهای گانتری روشن نشدند. علت در پیغام انگلیسی پایین است.'],
   // ⚠ The reasons come from Get-HomingBlockers on the server and are appended below by
   // translateRefusal, so this line says what to DO and never restates them - a hard-coded
   // blocker here goes stale the moment the machine changes.
@@ -1781,7 +1800,7 @@ const REFUSAL_FA = [
 ];
 function translateRefusal(msg) {
   for (const [re, fa] of REFUSAL_FA) {
-    if (re.test(msg)) return (typeof fa === 'function' ? fa() : fa) + '\n(' + msg + ')';
+    if (re.test(msg)) return (typeof fa === 'function' ? fa(msg) : fa) + '\n(' + msg + ')';
   }
   return msg;
 }
@@ -2194,12 +2213,14 @@ async function setDatumCorner() {
 }
 
 async function emergencyStop() {
+  window.__expectDisarm = true;
   await api(`/api/stop`);
 }
 
 async function toggleArm() {
   const next = machineState.armed ? 0 : 1;
   if (next === 1 && !confirm("درایوهای X و Y روشن می‌شوند و Y2 به Y1 قفل می‌شود.\nدست روی E-Stop باشد. ادامه؟")) return;
+  if (next === 0) window.__expectDisarm = true;
   await api(`/api/arm?on=${next}`);
 }
 
@@ -2639,6 +2660,14 @@ function updateUI(s) {
   } catch (e) {}
 
   if (!s) return;
+  // The machine disarmed itself (an axis alarm, a lost link): say why, once. Until 2026-10-18 the
+  // reason went only into a field this page never showed, and the ARM button simply stayed off.
+  const wasArmed = !!(machineState && machineState.armed);
+  if (wasArmed && !s.armed && !window.__expectDisarm && s.last) {
+    logAction('⚠️ ' + s.last);
+    showToast(translateRefusal(s.last));
+  }
+  if (!s.armed) window.__expectDisarm = false;
   machineState = s;
   // A restarted server may have different code and state: never keep driving it from a stale page.
   if (s.server_started) {

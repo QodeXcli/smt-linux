@@ -545,9 +545,40 @@ $headCfg = @{
     z_down_sign = -1
 }
 
-# ZMC AXISSTATUS bits that stop and disarm: remote drive error (4), forward/reverse limit
-# (8/16), following error limit (128), forward/reverse soft limit (256/512).
+# ZMC AXISSTATUS bits that stop and disarm. ⚠ Corrected 2026-10-18: this comment used to name
+# them remote drive error (4), forward/reverse limit (8/16), following error (128) and soft
+# limits (256/512), one bit off from ZMotion's table. By the table (Get-AxisStatusText) the
+# mask is: remote-axis link error (4), remote drive error (8), forward hardware limit (16),
+# HOLD input (128), following error limit (256), forward soft limit (512). The value is
+# unchanged; what it names is now said correctly, and every disarm it causes says which bit.
 $axisAlarmMask = 4 + 8 + 16 + 128 + 256 + 512
+
+# The AXISSTATUS bits as words, so a disarm says WHY instead of a bare number. ZMotion's
+# AXISSTATUS table; 32 (reverse hardware limit), 64 (homing), 512 (+ soft limit, "576 =
+# homing past the forward soft limit") and 4096 (pulse rate) are confirmed against ZMotion's
+# own worked examples, the rest are the table as read.
+function Get-AxisStatusText($st) {
+    if (-not ("$st" -match '^\d+')) { return "unreadable" }
+    $n = [int]$st
+    # Pairs, not an [ordered] table: indexing an ordered table with an integer reads by
+    # position, not by key.
+    $names = @(
+        @(2, "following error warning"), @(4, "remote axis link error"), @(8, "remote drive error"),
+        @(16, "forward hardware limit"), @(32, "reverse hardware limit"), @(64, "homing in progress"),
+        @(128, "HOLD input"), @(256, "following error limit"), @(512, "past the forward soft limit"),
+        @(1024, "past the reverse soft limit"), @(2048, "CANCEL in progress"),
+        @(4096, "pulse rate above MAX_SPEED"), @(4194304, "alarm input")
+    )
+    $on = @()
+    $rest = $n
+    foreach ($pair in $names) {
+        if (($n -band $pair[0]) -ne 0) { $on += ("" + $pair[0] + " " + $pair[1]) }
+        $rest = $rest -band (-bnot $pair[0])
+    }
+    if ($rest -ne 0) { $on += ("other bits " + $rest) }
+    if ($on.Count -eq 0) { return "no bits" }
+    return ($on -join ", ")
+}
 
 if (Test-Path $stateFile) {
     try {
@@ -1065,9 +1096,10 @@ function Invoke-AxisHome([int]$axis, [int]$datumIn, [int]$ctrlDir, $activeLevel,
         }
         $err = Wait-IdleServingStop 5000 "stopping off the home sensor"
         if ($err) { return @{ err = $err } }
+        # The same alarm bits that disarm the machine anywhere else end a home as a failure.
         $st = Zmc-Exec "?AXISSTATUS($axis)"
-        if ($st -match '^-?[\d.]+$' -and [double]$st -ne 0) {
-            return @{ err = ("Axis $axis ended the home search with AXISSTATUS=$st (not 0): an axis error, not a completed home.") }
+        if ($st -match '^\d+$' -and ([int]$st -band $axisAlarmMask) -ne 0) {
+            return @{ err = ("Axis $axis ended the home search with AXISSTATUS=$st (" + (Get-AxisStatusText $st) + "): an axis error, not a completed home.") }
         }
         return @{ err = ""; edge = $r.pos }
     } finally {
@@ -1184,7 +1216,7 @@ function Sync-Hardware-State {
                     $st = Zmc-Exec "?AXISSTATUS($ax)"
                     if ($st -match '^\d+') {
                         if (([int]$st -band $axisAlarmMask) -ne 0) {
-                            Enter-SafeState "Axis $ax alarm (AXISSTATUS=$st)"
+                            Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")")
                             break
                         }
                     }
@@ -1374,6 +1406,11 @@ while ($listener.IsListening) {
             # Head, feeders and conveyor do not depend on the ZMC: arming always authorises them.
             Invoke-Arm
             Sync-Hardware-State
+            # An arm that did not take says why, as a refusal the page shows - until 2026-10-18
+            # the reason went only into a field the page never displayed, and the operator saw
+            # a button that stayed DISARMED with nothing to go on.
+            if (-not $machineState.armed) { Send-Refusal ("Arm did not take. " + $machineState.last); continue }
+            if (-not $machineState.gantry_enabled) { Send-Refusal ("Armed, but the gantry is not live. " + $script:armGantryMsg); continue }
             Send-Json $machineState
             continue
         }

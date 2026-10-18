@@ -1608,3 +1608,20 @@ must go through `Set-GantryCounters`, never directly.
   at the mechanical extreme, `102w` unacknowledged, `500 pulses/mm` unverified.
 
 `SafetyResidual::AS_BUILT` is **unchanged**.
+
+### Later the same morning — a disarm now says why
+
+The owner, after the probe came out: *"it still won't arm."* The page had **never shown** why
+the machine disarmed itself: an axis alarm in `Sync-Hardware-State` calls `Enter-SafeState`,
+whose reason went into a field (`last`) the page does not display, so the ARM button simply
+stayed off. Now a failed arm comes back as a refusal the page shows, an automatic disarm is
+shown when the next status poll sees it, and an axis alarm names its `AXISSTATUS` bits in words
+(`Get-AxisStatusText`, Persian on the page).
+
+⚠ The alarm mask's comment was **one bit off** from ZMotion's `AXISSTATUS` table (four of its
+bits confirmed against ZMotion's own worked examples). By the table the mask is remote-axis
+link error (4), remote drive error (8), **forward** hardware limit (16), HOLD input (128),
+following error limit (256) and **forward** soft limit (512). Its value is unchanged. ⚠ It
+does **not** include the reverse hardware limit (32) or the reverse soft limit (1024) — a gap,
+recorded here and not closed blind while the machine cannot arm; no input is configured as a
+hardware limit today (`FWD_IN`/`REV_IN` are not set by this server or `autorun.bas`).

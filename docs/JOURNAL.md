@@ -747,8 +747,10 @@ machine PC before the journal service relies on them:
 
 Run from the repository root. CI runs the workspace-wide `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, which
-include items 1 to 3. CI runs no Python or node: items 4 to 9 are run by hand (Python 3.8 or
-newer, standard library only; the machine PC has `C:\Python314`).
+include items 1 to 3. CI runs no Python, and runs node only for the page tests
+(`scripts/test_*.mjs`, which `scripts/run_ps_tests.ps1` runs in the `ps-tests` job), none of
+which is listed here: items 4 to 9 are run by hand (Python 3.8 or newer, standard library only;
+the machine PC has `C:\Python314`).
 
 1. `cargo test -p smt-contract --test journal_fault_catalogue`: `journal_faults.json` matches
    `FaultCode::ALL` and `default_policy_table()` text for text; 902 `OperatorStopRequest` and

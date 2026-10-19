@@ -2137,11 +2137,90 @@ function showToast(text) {
   toastTimer = setTimeout(() => { t.style.display = 'none'; }, 7000);
 }
 
-// --- API Calls ---
-async function api(path) {
+// --- STOP never waits behind this page's own requests ---------------------------------------
+//
+// A browser opens at most six HTTP/1.1 connections to one host and port (Chromium and Edge,
+// Firefox by default), and every further fetch() to it waits INSIDE THE BROWSER until one of
+// them frees. The server answers one request at a time, and some routes hold it for long:
+// /api/park waits up to twice 30 s for the axes. The 1 s status poll used to fire whether or
+// not its last request had been answered, so about five seconds into a park all six
+// connections held a request nobody was answering (park's own and five polls), and the STOP
+// button's request queued behind them in the browser. It did not reach the server until park
+// returned, and no priority on the server can change that: the server cannot serve a request it
+// has not been sent.
+//
+// Repeated operator actions fill them the same way: every switch to the calibration or the
+// runner tab loads that tab's data again, whether or not the last load was answered.
+//
+// So every request this page makes to its server goes through serverFetch() and stays
+// registered until its answer has been read, the status poll never has two in flight, and STOP
+// and Disarm abort every registered request before they send their own. The newest is aborted
+// first, so a request still waiting in the browser is cancelled before an older one frees a
+// connection it could take: normally it is never sent, though the page cannot rule out a
+// browser that hands a freed connection on before the next cancel reaches it. An aborted
+// request frees its connection, so the stop takes one at once - provided no other page of this
+// browser holds this server's connections. /console (webui/operator-console.html) polls
+// /api/status every 1.5 s with no in-flight guard, and a second tab of this page has requests
+// of its own; they share the same six connections, and STOP here aborts neither.
+//
+// What an abort does not undo: a request the server has already received still runs when the
+// server gets to it, so while it serves requests in the order they came, a jog sent during park
+// runs before the STOP sent after it; only its answer is lost. That holds for a save as well:
+// one still in the browser is not made and its caller says it failed, one the server already
+// had is made although its caller says it failed. An answer whose body was still arriving at the
+// press is dropped like one that never came. A stop request is never aborted, by a second press
+// or anything else.
+//
+// ⚠ None of this is a safety function. It gets the page's STOP to the server sooner; it does not
+// make a busy server act on it sooner, and it reaches nothing when the browser, the network or
+// the server has frozen. The E-stop is the only stop known to reach all three controllers. The
+// standing residuals are unchanged: a single-channel E-stop that needs a person; no external
+// device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit
+// (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor
+// boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the
+// head board's Z lifts (106r's effect is unproven).
+const inflightFetches = new Set();   // AbortController of every registered fetch not yet done
+let stopCount = 0;                   // STOP and Disarm presses: a wait that sees it change ends
+// True once STOP or Disarm has been pressed since `since`, the stopCount a wait or a wizard
+// took when it started. Neither makes a further move once it is.
+const stoppedSince = since => stopCount !== since;
+
+// fetch() to this server, registered until its body has been read (the connection is not free
+// before), so that abortServerFetches() can cancel it. read(res) turns the answer into the
+// result; a stop passes stop = true and is never registered.
+async function serverFetch(path, opts, read = res => res.json(), stop = false) {
+  if (stop) return read(await fetch(path, opts));
+  const ctl = new AbortController();
+  inflightFetches.add(ctl);
   try {
-    const res = await fetch(path, { method: 'POST' });
-    const data = await res.json().catch(() => ({}));
+    return await read(await fetch(path, Object.assign({}, opts, { signal: ctl.signal })));
+  } finally {
+    inflightFetches.delete(ctl);
+  }
+}
+
+// A read for serverFetch(): the body as JSON, or fallback() when it is not JSON. An abort that
+// lands while the body is still arriving is thrown on, never turned into the fallback: the
+// aborted request answers its caller with nothing, as a failed one does.
+const jsonOr = fallback => res => res.json().catch(e => {
+  if (e && e.name === 'AbortError') throw e;
+  return fallback();
+});
+
+// Called by STOP and Disarm before they send their own request. It is synchronous, so nothing
+// this page does can start between the aborts and that request. Newest first (see above).
+function abortServerFetches() {
+  stopCount++;
+  for (const ctl of [...inflightFetches].reverse()) ctl.abort();
+  inflightFetches.clear();
+}
+
+// --- API Calls ---
+// stop = true marks a stop request (/api/stop, a Disarm): it is not registered, so no later
+// press aborts it.
+async function api(path, stop = false) {
+  try {
+    const data = await serverFetch(path, { method: 'POST' }, jsonOr(() => ({})), stop);
     if (data.error) {
       logAction("⚠️ خطا: " + data.error);
       showToast(translateRefusal(data.error));
@@ -2266,11 +2345,14 @@ async function bottomMark() {
   try { const r = await (await fetch('http://localhost:8082/api/vision/bottom-mark')).json(); return r && r.detected ? r : null; }
   catch (e) { return null; }
 }
+// null when the target is not seen steadily, and when STOP or Disarm is pressed during it.
 async function settleWith(detect) {
+  const stops = stopCount;
   await waitUntilStopped(20000);
+  if (stoppedSince(stops)) return null;
   await new Promise(r => setTimeout(r, 350));
   const a = await detect(); await new Promise(r => setTimeout(r, 150)); const b = await detect();
-  if (!a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
+  if (stoppedSince(stops) || !a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
   return { dx_px: (a.dx_px + b.dx_px) / 2, dy_px: (a.dy_px + b.dy_px) / 2 };
 }
 async function centerWith(detect, m) {
@@ -2294,14 +2376,14 @@ function wizReady() {
   if (!machineState.gantry_enabled) { alert('گانتری فعال نیست: ARM کنید.'); return false; }
   return true;
 }
-async function loadCalib() { try { return await (await fetch('/api/calibration/get', { method: 'POST' })).json(); } catch (e) { return null; } }
+async function loadCalib() { try { return await serverFetch('/api/calibration/get', { method: 'POST' }); } catch (e) { return null; } }
 // The server refuses a body it cannot vouch for (not valid JSON, nozzle 1 not at 0, a file it
 // cannot read) and keeps the old file. Returns false then, after saying so, so no caller
 // reports a save that did not happen.
 async function saveCalib(c) {
   c.last_updated = new Date().toISOString();
   let d = null;
-  try { d = await (await fetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) })).json(); } catch (e) {}
+  try { d = await serverFetch('/api/calibration/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(c) }); } catch (e) {}
   if (!d || d.error) { showToast(d ? translateRefusal(d.error) : 'سرور جواب نداد؛ کالیبراسیون ذخیره نشد.'); loadCalibrationData(); return false; }
   calibData = c; if (typeof renderCalibTable === 'function') renderCalibTable(c);
   return true;
@@ -2318,12 +2400,12 @@ async function wizImprint() {
   if (topM().xx == null) { alert('اول دوربین بالا را کالیبره کنید (زبانه‌ی حرکت، تنظیم اولیه).'); return; }
   wInfo('دوربین بالا را با جوگ تقریباً روی رد ببرید؛ در حال جستجو...');
   if (!await centerWith(topMark, topM())) return;
-  const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
+  const s = await serverFetch('/api/status', { method: 'POST' }); updateUI(s);
   wiz.off1 = { x: +(s.x - wiz.press.x).toFixed(3), y: +(s.y - wiz.press.y).toFixed(3) };
   // The imprint is nozzle 1 relative to the top camera: top_link, never nozzle 1's offset.
   const top_link = { x_mm: wiz.off1.x, y_mm: wiz.off1.y, source: 'imprint, top camera ' + new Date().toISOString().slice(0, 16) };
   let d = null;
-  try { d = await (await fetch('/api/calibration/apply-offsets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ offset_frame: 'nozzle_1', top_link }) })).json(); } catch (e) {}
+  try { d = await serverFetch('/api/calibration/apply-offsets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ offset_frame: 'nozzle_1', top_link }) }); } catch (e) {}
   if (!d || d.error) { showToast(d ? translateRefusal(d.error) : 'سرور جواب نداد؛ پیوند نازل ۱ ذخیره نشد.'); return; }
   loadCalibrationData();
   wInfo(`✅ جای نازل ۱ نسبت به دوربین بالا: X=${wiz.off1.x} Y=${wiz.off1.y} mm (جدا از آفست‌ها ذخیره شد).\nحالا مرحله‌ی ۲.`);
@@ -2331,12 +2413,15 @@ async function wizImprint() {
 async function wizBottomCal() {
   if (!wizReady()) return;
   if (!confirm('نوک نازل ۱ در تصویر دوربین پایین دیده می‌شود؟ گانتری ۱ mm در X و Y حرکت می‌کند و برمی‌گردد.')) return;
+  // Each move back is made whether or not the tip was seen, but never after a STOP or Disarm.
+  const stops = stopCount;
   const p0 = await settleWith(bottomMark); if (!p0) { wInfo('نوک نازل در دوربین پایین پیدا نشد (چراغ دوربین پایین را روشن کنید).'); return; }
-  if (!await jogMm('x', 1)) return; const p1 = await settleWith(bottomMark); await jogMm('x', -1);
-  if (!await jogMm('y', 1)) return; const p2 = await settleWith(bottomMark); await jogMm('y', -1);
+  if (!await jogMm('x', 1)) return; const p1 = await settleWith(bottomMark); if (stoppedSince(stops)) return; await jogMm('x', -1);
+  if (stoppedSince(stops) || !await jogMm('y', 1)) return; const p2 = await settleWith(bottomMark); if (stoppedSince(stops)) return; await jogMm('y', -1);
+  if (stoppedSince(stops)) return;
   if (!p1 || !p2) { wInfo('کالیبره ناموفق: نازل در یکی از حالت‌ها دیده نشد.'); return; }
   const cal = { xx: p1.dx_px - p0.dx_px, xy: p1.dy_px - p0.dy_px, yx: p2.dx_px - p0.dx_px, yy: p2.dy_px - p0.dy_px };
-  const d = await (await fetch('/api/topcam/cal?cam=bottom', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) })).json();
+  const d = await serverFetch('/api/topcam/cal?cam=bottom', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) });
   updateUI(d);
   if (d.error) { showToast(translateRefusal(d.error)); return; }
   wInfo(`✅ دوربین پایین کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px`);
@@ -2356,7 +2441,7 @@ async function wizNozzleOverBottom(n) {
   }
   wInfo(`مرکز کردن نازل ${n} روی دوربین پایین...`);
   if (!await centerWith(bottomMark, botM())) return;
-  const s = await (await fetch('/api/status', { method: 'POST' })).json(); updateUI(s);
+  const s = await serverFetch('/api/status', { method: 'POST' }); updateUI(s);
   if (n === 1) {
     // The centre is where the gantry stands with nozzle 1 centred: nozzle 1 is the reference.
     const o = c.nozzles['1'];
@@ -2397,13 +2482,18 @@ async function topMark() {
   } catch (e) { return null; }
 }
 async function settleMark() {
-  // Two consecutive detections close together, after the gantry has stopped.
+  // Two consecutive detections close together, after the gantry has stopped. null when the
+  // mark is not seen steadily, and when STOP or Disarm is pressed during it: a caller that
+  // would move on a null (to look for the mark, or back to where it started) checks
+  // stoppedSince() first.
+  const stops = stopCount;
   await waitUntilStopped(20000);
+  if (stoppedSince(stops)) return null;
   await new Promise(r => setTimeout(r, 350));
   const a = await topMark();
   await new Promise(r => setTimeout(r, 150));
   const b = await topMark();
-  if (!a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
+  if (stoppedSince(stops) || !a || !b || Math.hypot(a.dx_px - b.dx_px, a.dy_px - b.dy_px) > 3) return null;
   return { dx_px: (a.dx_px + b.dx_px) / 2, dy_px: (a.dy_px + b.dy_px) / 2, r_px: ((+a.r_px || 0) + (+b.r_px || 0)) / 2 };
 }
 async function jogMm(axis, mm) {
@@ -2419,16 +2509,19 @@ const MARK_NOT_SEEN = 'نشانگر در تصویر دوربین بالا دید
 // Camera scale and orientation from the marker itself: 1 mm in X, back, 1 mm in Y, back.
 // Returns true when stored. Run by goToMarker the first time, with the marker in view.
 async function calibrateTopCam() {
+  // Each move back is made whether or not the mark was seen, but never after a STOP or Disarm.
+  const stops = stopCount;
   const p0 = await settleMark(); if (!p0) { vInfo(MARK_NOT_SEEN); return false; }
   if (!await jogMm('x', 1)) return false;
-  const p1 = await settleMark(); await jogMm('x', -1);
-  if (!await jogMm('y', 1)) return false;
-  const p2 = await settleMark(); await jogMm('y', -1);
+  const p1 = await settleMark(); if (stoppedSince(stops)) return false; await jogMm('x', -1);
+  if (stoppedSince(stops) || !await jogMm('y', 1)) return false;
+  const p2 = await settleMark(); if (stoppedSince(stops)) return false; await jogMm('y', -1);
+  if (stoppedSince(stops)) return false;
   if (!p1 || !p2) { vInfo('کالیبره ناموفق: نشانگر در یکی از حالت‌ها دیده نشد.'); return false; }
   const cal = { xx: p1.dx_px - p0.dx_px, xy: p1.dy_px - p0.dy_px, yx: p2.dx_px - p0.dx_px, yy: p2.dy_px - p0.dy_px };
   if (Math.hypot(cal.xx, cal.xy) < 3 || Math.hypot(cal.yx, cal.yy) < 3) { vInfo('کالیبره ناموفق: جابه‌جایی تصویر خیلی کم بود.'); return false; }
-  const r = await fetch('/api/topcam/cal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) });
-  const d = await r.json(); updateUI(d);
+  const d = await serverFetch('/api/topcam/cal', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(cal) });
+  updateUI(d);
   if (d.error) { showToast(translateRefusal(d.error)); return false; }
   vInfo(`دوربین کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px، ۱ mm Y = ${Math.hypot(cal.yx, cal.yy).toFixed(1)} px`);
   return true;
@@ -2462,15 +2555,18 @@ async function centerOnMark() {
 // where it was recorded, which is the sensor home's repeatability, measured.
 async function goToMarker() {
   if (!machineState.datum_set) { vInfo('اول «⟲ ریست» را بزنید تا گانتری Home شود.'); return; }
+  const stops = stopCount;
   if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
   const g = machineState.gantry_cfg || {};
   const taught = g.mark_x_mm != null;
   if (!await settleMark()) {
+    if (stoppedSince(stops)) return;
     if (!taught) { vInfo('بار اول: ' + MARK_NOT_SEEN); return; }
     vInfo('رفتن سر نشانگر...');
     const r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
     if (!r || r.error) return;
   }
+  if (stoppedSince(stops)) return;
   if ((machineState.gantry_cfg || {}).cam_xx == null) {
     vInfo('بار اول: کالیبره‌ی دوربین بالا (۱ میلی‌متر در X و Y و برگشت)...');
     if (!await calibrateTopCam()) return;
@@ -2500,8 +2596,8 @@ async function recoverDatumFromMark() {
   vInfo('دنبال علامت مرجع در تصویر دوربین بالا...');
   const m = await settleMark();
   if (!m) { vInfo('علامت در تصویر دیده نشد. گانتری روی علامت نیست؛ ریست بزنید (یا تا تأیید سنسورها، مرجع دستی گوشه).'); return; }
-  const r = await fetch('/api/datum/recover-from-mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dx_px: m.dx_px, dy_px: m.dy_px }) });
-  const d = await r.json(); updateUI(d);
+  const d = await serverFetch('/api/datum/recover-from-mark', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dx_px: m.dx_px, dy_px: m.dy_px }) });
+  updateUI(d);
   if (d.error) { vInfo(translateRefusal(d.error)); return; }
   vInfo('✅ ' + d.last);
 }
@@ -2594,7 +2690,9 @@ async function motionRepeatTest() {
   if (!confirm(`تست دقت با ${label}: ۵ بار بین نشانگر و X ${far[0].toFixed(0)}، Y ${far[1].toFixed(0)} رفت و برگشت (${dist.toFixed(0)} میلی‌متر).\nهمهٔ نازل‌ها بالا باشند و دست روی E-Stop. ادامه؟`)) return;
   const btn = document.getElementById('repeatBtn'); if (btn) btn.disabled = true;
   try {
+    const stops = stopCount;
     if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    if (stoppedSince(stops)) return;
     info('رفتن روی نشانگر و نشاندن آن وسط تصویر...');
     let r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
     if (!r || r.error) { info('حرکت رد شد؛ علتش در پیغام قرمز است.'); return; }
@@ -2691,16 +2789,22 @@ async function setDatumCorner() {
   await api('/api/set-datum-corner');
 }
 
+// STOP and Disarm first abort this page's own requests still in flight, so that theirs is not
+// queued in the browser behind them (see "STOP never waits behind this page's own requests").
 async function emergencyStop() {
   window.__expectDisarm = true;
-  await api(`/api/stop`);
+  abortServerFetches();
+  await api(`/api/stop`, true);
 }
 
 async function toggleArm() {
   const next = machineState.armed ? 0 : 1;
   if (next === 1 && !confirm("درایوهای X و Y روشن می‌شوند و Y2 به Y1 قفل می‌شود.\nدست روی E-Stop باشد. ادامه؟")) return;
-  if (next === 0) window.__expectDisarm = true;
-  await api(`/api/arm?on=${next}`);
+  if (next === 0) {
+    window.__expectDisarm = true;
+    abortServerFetches();
+  }
+  await api(`/api/arm?on=${next}`, next === 0);
 }
 
 // --- 0201 Micron Calibration Functions ---
@@ -2791,7 +2895,7 @@ async function run4PointRunoutTest() {
 
 async function loadCalibrationData() {
   try {
-    const res = await (await fetch('/api/calibration/get')).json();
+    const res = await serverFetch('/api/calibration/get');
     // An unreadable or missing-with-backup file is refused, not replaced: say so instead of
     // drawing an empty table that looks like nothing was ever measured.
     if (res && res.error) { showToast(translateRefusal(res.error)); return; }
@@ -2895,9 +2999,7 @@ async function saveCurrentCalibration() {
 // the factory file is its seed. No motion, nothing energised.
 async function seedOffsetsFromFactory() {
   if (!confirm("آفست نازل‌هایی که کالیبره نشده‌اند، از فایل کارخانه بارگذاری شود؟ نازل‌های کالیبره‌شده تغییر نمی‌کنند.")) return;
-  const r = await fetch('/api/calibration/seed-from-factory', { method: 'POST' });
-  let d = null;
-  try { d = await r.json(); } catch (e) {}
+  const d = await serverFetch('/api/calibration/seed-from-factory', { method: 'POST' }, jsonOr(() => null));
   if (d && d.success) {
     const n = (d.seeded || []).length;
     const k = (d.kept_measured || []).length;
@@ -2976,11 +3078,11 @@ async function allValves(act) {
 // Raise every fitted nozzle by the selected step (allowed while Z is unknown: up only).
 async function allZUpMaster() {
   for (let i = 1; i <= NOZZLE_COUNT; i++) {
-    const d = await (await fetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' })).json().catch(() => ({}));
+    const d = await serverFetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' }, jsonOr(() => ({})));
     // The head board not answering refuses every nozzle the same way: say it once and stop.
     if (d.error && /Head board command not delivered/.test(d.error)) { showToast(translateRefusal(d.error)); break; }
   }
-  const r = await (await fetch('/api/status')).json();
+  const r = await serverFetch('/api/status');
   updateUI(r);
 }
 
@@ -3741,16 +3843,23 @@ async function moveCameraTo(m, label, everyMs = 150) {
   return await waitUntilStopped(30000, everyMs);
 }
 
+// Its status requests are registered, so STOP can abort them, an answer whose body is still
+// arriving included. A STOP or Disarm pressed during the wait ends it with null, as a disarm
+// seen in the status does.
 async function waitUntilStopped(timeoutMs, everyMs = 150) {
   const t0 = Date.now();
+  const stops = stopCount;
   while (Date.now() - t0 < timeoutMs) {
     await new Promise(r => setTimeout(r, everyMs));
+    if (stoppedSince(stops)) return null;
     try {
-      const s = await (await fetch('/api/status', { method: 'POST' })).json();
+      const s = await serverFetch('/api/status', { method: 'POST' });
       updateUI(s);
       if (!s.armed) return null;
       if (s.moving === false) return s;
-    } catch (e) {}
+    } catch (e) {
+      if (stoppedSince(stops)) return null;
+    }
   }
   return null;
 }
@@ -3971,7 +4080,9 @@ async function teachFidHere(m) {
   let how = 'مرکز تصویر دوربین (دایره‌ای دیده نشد)';
   let off = { x: 0, y: 0 };
   if ((machineState.gantry_cfg || {}).cam_xx != null) {
+    const stops = stopCount;
     const d = await settleMark();
+    if (stoppedSince(stops)) return;   // nothing is taught from a look a STOP cut short
     if (d) { off = markMm(d); how = `مرکز دایره‌ای که دوربین دید، ${Math.hypot(off.x, off.y).toFixed(2)} mm از مرکز تصویر`; }
   }
   const b = machineToBoard(+machineState.x - off.x, +machineState.y - off.y, 0);
@@ -3999,7 +4110,9 @@ async function findFid(m) {
   if (!f) { fidInfo(`مارک M${m + 1} تعریف نشده.`); return; }
   const why = fidReadBlocker();
   if (why) { fidInfo(why); return; }
+  const stops = stopCount;
   if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+  if (stoppedSince(stops)) return;
   const want = boardToMachine(f, 0);
   const r = await locateMark(want, `M${m + 1}`);
   if (r.error) { fidInfo(r.error); return; }
@@ -4032,7 +4145,9 @@ async function readFiducials(opts = {}) {
   try {
     fidResult = null;   // read against the positions as taught
     drawPCB();
+    const stops = stopCount;
     if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
+    if (stoppedSince(stops)) return false;
     const got = {};
     for (const [k, m] of plan) {
       if (fromRunner && runAbort) { fidInfo('خواندن مارک‌ها با مکث یا لغو متوقف شد.'); return false; }
@@ -4150,8 +4265,7 @@ async function saveJob() {
     components
   };
   try {
-    const r = await fetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
-    const d = await r.json();
+    const d = await serverFetch('/api/job/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(job) });
     if (d.error) throw new Error(d.error);
     logAction(`کار با ${components.length} قطعه ذخیره شد.`);
   } catch (e) { alert('ذخیره نشد: ' + e.message); }
@@ -4159,7 +4273,7 @@ async function saveJob() {
 
 async function loadJob() {
   try {
-    const d = await (await fetch('/api/job/load', { method: 'POST' })).json();
+    const d = await serverFetch('/api/job/load', { method: 'POST' });
     if (!d || !d.components) { alert('کار ذخیره‌شده‌ای پیدا نشد.'); return; }
     if (components.length && !confirm('لیست فعلی با کار ذخیره‌شده جایگزین شود؟')) return;
     components = d.components;
@@ -4640,7 +4754,7 @@ async function finishRun() {
     `حرکت ${fmtDur(rc.motionMs)}، مکث روی قطعه ${fmtDur(rc.dwellMs)}` + (rc.fidMs ? `، خواندن مارک ${fmtDur(rc.fidMs)}` : '') +
     ` · ${profileLabel(rc.profile)}` + (rc.clean ? '' : ' (در مقایسه‌ی سرعت حساب نمی‌شود: دستی جلو رفت یا سرعت وسط کار عوض شد)'));
   try {
-    const r = await (await fetch('/api/production/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rec) })).json();
+    const r = await serverFetch('/api/production/record', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(rec) });
     if (r.error) logAction('⚠️ آمار این اجرا ثبت نشد: ' + r.error);
   } catch (e) {
     logAction('⚠️ آمار این اجرا ثبت نشد: سرور جواب نداد.');
@@ -4650,7 +4764,7 @@ async function finishRun() {
 
 async function loadProductionStats() {
   try {
-    const d = await (await fetch('/api/production/stats', { method: 'POST' })).json();
+    const d = await serverFetch('/api/production/stats', { method: 'POST' });
     if (d && d.counters) prodStats = { counters: d.counters, recent: Array.isArray(d.recent) ? d.recent : [] };
   } catch (e) {}
   renderProduction();
@@ -4658,7 +4772,7 @@ async function loadProductionStats() {
 async function resetProductionCounters() {
   if (!confirm('شمارنده‌ها صفر شود؟\nسابقه‌ی اجراها و جدول مقایسه‌ی سرعت پاک نمی‌شود.')) return;
   try {
-    const d = await (await fetch('/api/production/reset-counters', { method: 'POST' })).json();
+    const d = await serverFetch('/api/production/reset-counters', { method: 'POST' });
     if (d.error) { showToast(d.error); return; }
     logAction('شمارنده‌های تولید صفر شد.');
   } catch (e) { showToast('سرور جواب نداد.'); return; }
@@ -4728,23 +4842,34 @@ async function boot() {
   loadProductionStats();
 
   try {
-    const s = await (await fetch('/api/status')).json();
+    const s = await serverFetch('/api/status');
     updateUI(s);
   } catch (e) {}
 
-  // Periodic status poll
+  // Periodic status poll. A tick is skipped while the last poll is still unanswered: a server
+  // busy in a long route would otherwise collect one more request per second until the
+  // browser's six connections are full and STOP waits behind them (see "STOP never waits behind
+  // this page's own requests"). STOP aborts the one in flight.
+  let statusPollBusy = false;
   setInterval(async () => {
-    if (!document.hidden) {
-      try {
-        const s = await (await fetch('/api/status')).json();
-        updateUI(s);
-      } catch (e) {}
+    if (document.hidden || statusPollBusy) return;
+    statusPollBusy = true;
+    try {
+      const s = await serverFetch('/api/status');
+      updateUI(s);
+    } catch (e) {
+    } finally {
+      statusPollBusy = false;
     }
   }, 1000);
 
-  // Periodic CV Nozzle Center poll for 0201 Calibration Studio
+  // Periodic CV Nozzle Center poll for 0201 Calibration Studio. Like the status poll it skips a
+  // tick while its last request is unanswered: a camera service that hangs would otherwise
+  // collect one more request every 400 ms and starve the wizards' own camera reads.
+  let nozzleCenterPollBusy = false;
   setInterval(async () => {
-    if (currentActiveTab === 'calib' && !document.hidden) {
+    if (currentActiveTab === 'calib' && !document.hidden && !nozzleCenterPollBusy) {
+      nozzleCenterPollBusy = true;
       try {
         const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
         const dx = (+res.dx_um || 0).toFixed(1);
@@ -4782,7 +4907,10 @@ async function boot() {
           cvBadge.textContent = res.detected ? 'CV: نوک نازل شناسایی شد' : 'CV: در جستجوی دایره نوک نازل...';
           cvBadge.style.color = res.detected ? 'var(--ok)' : 'var(--warn)';
         }
-      } catch(e) {}
+      } catch(e) {
+      } finally {
+        nozzleCenterPollBusy = false;
+      }
     }
   }, 400);
 

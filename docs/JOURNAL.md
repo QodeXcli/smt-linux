@@ -7,12 +7,14 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 and 2**: the fault catalogue, and the
-core that every later step builds on: the spool writer (`journal_client.py`) and the store
-(`journal_store.py`), which turns spool files into the database exactly once. No process runs
-the store yet, and the server, the launcher and the page write no spool yet, so nothing on the
-machine is recorded and nothing that runs on the machine has changed. The journal service, the
-producers and the page arrive in later steps.
+and describes only what exists. **Today that is steps 1 to 3**: the fault catalogue; the core
+that every later step builds on, the spool writer (`journal_client.py`) and the store
+(`journal_store.py`), which turns spool files into the database exactly once; and the store's
+reading and keeping: the queries, the production report, CSV export, verified backups and
+corruption recovery. No process runs the store yet, and the server, the launcher and the page
+write no spool yet, so nothing on the machine is recorded and nothing that runs on the machine
+has changed. A backup or a rebuild can be run by hand from the command line. The journal
+service, the producers and the page arrive in later steps.
 
 ## ⚠ A record, not a safety function
 
@@ -59,9 +61,10 @@ the ZMC is not connected, and keeps no answer when it is, so a `safe_state` row 
 that the drives went off, and its title does not say so. The test fails on a kind or cause
 title that claims a drive off, an axis stopped or a frame sent.
 
-"Written by" is the producer the plan assigns. **Only the store's derived events and
-`production.record` exist after step 2**; the server, the launcher, the journal service and
-the page start writing in later steps.
+"Written by" is the producer the plan assigns. **Only the store's derived events,
+`production.record`, and the store's own `backup.done`, `backup.failed` and `db.recovered`
+exist after step 3**; the server, the launcher, the journal service and the page start writing
+in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -109,9 +112,9 @@ the page start writing in later steps.
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
 | `session.ended_armed` | system | warning | جلسهٔ سرور در حالت ARM تمام شد | the store (derived) |
-| `backup.done` | system | info | پشتیبان سالم گرفته شد | journal service |
-| `backup.failed` | system | warning | پشتیبان گرفته نشد | journal service |
-| `db.recovered` | system | warning | بانک سوابق از پشتیبان بازسازی شد | journal service |
+| `backup.done` | system | info | پشتیبان سالم گرفته شد | `journal_store.backup_now`, through the journal's spool (this step) |
+| `backup.failed` | system | warning | پشتیبان گرفته نشد | `journal_store.backup_now`, one per failed stage (this step) |
+| `db.recovered` | system | warning | بانک سوابق بازسازی شد | `journal_store.recover`, after a restore or a rebuild (this step) |
 
 Adjustments the store makes to a kind's row:
 
@@ -182,11 +185,17 @@ The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another fold
 |---|---|---|
 | `spool\<src>-<yyyymmddThhmmssZ>-<boot>.jsonl` | one append-only file per producer process start | never, in v1 |
 | `smt.db`, `smt.db-wal`, `smt.db-shm` | the database, in WAL mode | never by the journal |
+| `backup\smt-YYYYMMDD-HHMMSS.db` and `.sha256` | a verified database backup; the name is UTC | by retention: the newest of each of the 14 most recent days and of the 12 most recent months are kept |
+| `backup\config-YYYYMMDD.zip` and `.sha256` | the configuration files, with a `MANIFEST` of their sha256s | by retention: the 30 most recent days, and the newest of every month |
 | `backup\smt-premigration-v<from>-to-v<to>-<utc>.db` and `.sha256` | the verified copy taken before a migration | kept |
+| `backup\*.part` | a copy being written; one left by a crash | after an hour, by the next backup |
+| `smt.db.corrupt-<utc>`, with `-wal`, `-shm` | a damaged database and its side files, moved aside by recovery | never by the journal |
+| `smt.db.before-rebuild-<utc>`, with `-wal`, `-shm` | the database a `--rebuild` replaced | never by the journal |
+| `journal.lock` | held by the one process that writes `smt.db` | never; the lock, not the file, is what counts |
 | `<code folder>\production-log.jsonl` | the server's own run log, read in place (source `code:production-log.jsonl`) | never by the journal |
 
-The daily backups, `journal.lock` and the configuration archive arrive with the journal service
-in later steps.
+The journal service (a later step) takes the daily backups on its schedule; until then
+`python journal_store.py --backup-now` takes one by hand.
 
 ## The spool format (v1)
 
@@ -281,8 +290,9 @@ only re-reads, and the database can be rebuilt from the spools, which are never 
   confirmed actions: the boards acknowledge nothing and no vacuum sensor is read. They are kept
   per hour in `usage_hour`, which is order-independent. `v_usage` gives each item's lifetime
   total and its count since the last `reset` maintenance action, counted from the start of the
-  reset's hour (the plan's SQL, kept as written): up to an hour of use before the reset is
-  included, so a count does not read 0 right after it is reset.
+  reset's hour (the plan's SQL, kept as written; hours are cut on UTC, so in Tehran at minute
+  30): up to an hour of use before the reset is included, so a count does not read 0 right
+  after it is reset.
 - **Gantry enabled time** runs, within one process, from the first record with `st.en = true`
   to the first with `st.en = false`, or to the last record of a process that ended uncleanly.
   It is summed step by step as the records are read: each step between two records counts the
@@ -316,11 +326,187 @@ not understand:
 | SQLite older than 3.38 | refused, no file made | `sqlite_too_old` |
 | made by a newer version (`user_version` > 1) | opened read-only; `ingest_once` writes nothing; `smt.db` and `smt.db-wal` left byte for byte | `db_newer` |
 | another application's id, or id 0 with tables in it | refused; `smt.db` and `smt.db-wal` left byte for byte | `db_foreign` |
-| not a database at all | raises `sqlite3.DatabaseError`: corruption, for recovery (step 3), never a silent new file | |
+| not a database at all | raises `sqlite3.DatabaseError`: corruption, for `recover()`, never a silent new file | |
+| an applied migration whose text has changed since (`schema_migration.sha256`) | opened and written as usual; the migration is not run again | `migration_edited` |
 
 SQLite may still rebuild the `smt.db-shm` index of a file it only read; that file holds no data.
 Meanwhile the spools keep every event. The warnings' Persian texts are `journal_store.WARNINGS`;
 each says why and what clears it, and none disables a button.
+
+## Reading it back
+
+The query functions only read, so they run on a read-only connection
+(`journal_store.read_only_connection(path)`: `mode=ro` and `query_only`). They are what the
+journal service's API serves in a later step. A filter that makes no sense raises `ValueError`,
+which the API is to answer with HTTP 400. Times are UTC epoch milliseconds, and every row also
+carries its Jalali date, its Tehran time and its UTC time.
+
+| function | returns | the plan's endpoint |
+|---|---|---|
+| `events_page(conn, from_ms, to_ms, cat, kind, severity, subject, q, before_t, before_id, limit)` | events newest first, with `title_fa`, `cause_fa` and `fault_name` joined, and `next` for the page before | `/api/events` |
+| `events_summary(conn, day)` | one Tehran day: stops by cause, STOP requests counted apart, the 10 most frequent refusals, counts by category, runs left open, sessions that ended uncleanly, the gaps in the record | `/api/events/summary` |
+| `runs(conn, from_ms, to_ms, kind, limit)` | runs newest first, each with `status` `completed`, `cancelled` or `open` | `/api/runs` |
+| `production_report(conn, from, to, group, kind)` | see *The production report* | `/api/production/report` |
+| `usage(conn)` | each counter's lifetime total and the part since its last reset, counted from the start of the reset's hour (`since_reset_from_ms`, and a Persian note saying so), with Persian labels; the gantry's enabled time in hours | `/api/usage` |
+| `measurements(conn, kind, limit, from_ms, to_ms)` | repeat tests, wobble tests and homings, newest first, failed and aborted ones included | `/api/measurements` |
+| `config_history(conn, file, path)` | a file's changes newest first, old and new values decoded, and the distinct contents seen | `/api/config/history` |
+| `config_version(conn, file, sha256)` | one recorded content of a file, pretty-printed, for restoring by hand | `/api/config/version` |
+| `vcal_history(conn, kind)` | every change of `vision-cal\active.json`, with the record it pointed to when the vision-cal index knows it | `/api/vcal/history` |
+
+- **Paging** is keyset on `(t_ms, id)`: pass `next.before_t` and `next.before_id` for the page
+  before. Events in the same millisecond are neither skipped nor repeated. `limit` is at most
+  500, `from_ms` is inclusive and `to_ms` exclusive.
+- `cat`, `kind` and `severity` each take one value or several (a list, or comma-separated
+  text). `q` is one phrase, normalised the way `event.search` is.
+- The summary's stops are the rows of `v_stop`: every `stop`-severity event except the
+  `stop.software` request, whose `safe_state` is the stop itself. The requests are counted
+  apart, so one press of STOP is not two stops.
+
+## The production report
+
+`production_report(conn, from, to, group="day" | "shift", kind="production" | "route_test")`
+counts runs of one kind, never both mixed, from the day `from` to the day `to` inclusive.
+
+- **Shifts** come from the setting `shifts` (`[{"name": "A", "start": "07:00"}, ...]`, one to
+  six shifts, Tehran time), else the default A 07:00, B 15:00, C 23:00. The report says which
+  (`shifts_source`), so a fallback is never presented as the owner's choice.
+- **A shift belongs to the local day it started.** Shift C of 19 October runs into the morning
+  of the 20th, and a run started at 02:00 on the 20th counts in shift C of the 19th. The
+  production day therefore starts with the first shift (07:00 by default) in both groupings,
+  so a day's total is always the sum of its shifts. A run counts in the shift and the day it
+  started in; one never seen starting counts where it ended.
+- **Only completed runs are counted** in runs, boards, placements, work time and the average
+  per board. Cancelled runs and open runs (no end recorded: still running, or never closed
+  because the page or the PC stopped first) are counted apart in every row and listed apart,
+  with the shift each belongs to.
+- A row is given for each day or shift that has a run; a total row follows.
+- Until a pick-and-place cycle exists, every run is a route test, and its "placements" are
+  positions the gantry visited, not parts placed. The report carries the plan's Persian note
+  saying that every run is a route test until then.
+
+## CSV export
+
+`export_csv(conn, view, filters, raw=False)` returns one view as bytes, oldest row first. The
+views are `events`, `runs`, `production`, `usage`, `measurements` and `params` (the
+configuration changes), and their filters are the matching query's.
+
+- UTF-8 with a BOM (Excel shows Persian only with one) and CRLF line ends.
+- The first line is the Persian not-a-safety-function note quoted above. The `production`,
+  `runs` and `usage` exports add their own notes on the lines after it (what a run, a
+  placement, a production day and a counter are). `raw=True` leaves every note out, for a
+  program to read; the BOM stays.
+- Every row has «تاریخ شمسی», «ساعت (تهران)» and «UTC» columns. Production rows give the
+  start of their day or shift, and usage rows the time of their last reset.
+- Numbers are written raw (`-1.5`, never `'-1.5`). A text cell that starts with `=`, `+`, `-`,
+  `@`, TAB or CR gets a leading apostrophe, so Excel never runs it as a formula. Persian text is
+  written as stored: no letter or digit is rewritten.
+- The `params` export decodes each old and new value, which `param_change` keeps as JSON: a
+  number is written as a number (a nozzle offset of `-0.05` stays a number Excel can sort and
+  sum), a text as its text, `true`, `false` and `null` as JSON writes them, an object or a list
+  as compact JSON, and a path that was not there as an empty cell.
+- The `usage` export's column is «از ابتدای ساعتِ آخرین صفر کردن», and its notes say why: the
+  count since a reset starts at the beginning of the reset's hour (the plan's `v_usage`; hours
+  are cut on UTC, so in Tehran at minute 30), and up to an hour of use before the reset is in
+  it.
+- A cell longer than Excel keeps (32,767 characters) is cut at 32,000 and ends in `…`.
+- An export of more than 100,000 rows is refused (`TooManyRows`, a `ValueError`) and a shorter
+  range asked for. A file is never cut short.
+
+## Backups and retention
+
+`backup_now(conn_factory, data_root, code_root, mirror_dir)` takes one backup. It never raises
+for a failed stage; it records it and goes on to the stages that can still help:
+
+0. With less than 500 MB free on the data drive, nothing is written: the stage
+   `disk_space` fails and the `disk_critical` banner says backups wait for space.
+1. `Connection.backup` from a read-only connection to `backup\smt-YYYYMMDD-HHMMSS.db.part`
+   (UTC in the name).
+2. On the copy, `PRAGMA quick_check` must be `ok`, `application_id` must be `SMTJ` and
+   `user_version` must be the source's.
+3. The copy is fsynced.
+4. Its sha256 goes into `.sha256.part` beside it, in `sha256sum` format.
+5. `os.replace` gives the copy its name, and only then the sidecar its own (`.sha256`); the
+   folder is fsynced where the OS allows. A rename that fails (on Windows, a file another
+   process holds open) therefore never leaves a file beside a sidecar that describes another:
+   the old file keeps its old sidecar. The configuration archive and the mirror copies are
+   put in place the same way.
+6. `config-YYYYMMDD.zip` of `machine-state.json`, `nozzle-calibration.json` and `.bak`,
+   `job.json` and `.bak`, `production-log.jsonl`, `production-counters.json`,
+   `vision-cal\active.json` and every file in `vision-cal\records\`, with a `MANIFEST` of each
+   one's sha256 (`sha256sum -c MANIFEST` checks it). It is read back before it is kept, and is
+   made even when steps 1 to 5 failed, since those files are worth keeping on their own. A
+   JSON file caught mid-write is read again, and so is a file whose read was refused (on
+   Windows a sharing or lock violation while the server rewrites it, or an antivirus scan);
+   one still unparseable is kept as read and named in the MANIFEST, as is a file that is absent
+   or still unreadable, and the other files are archived all the same. A file still unreadable
+   is also a `config` failure, so `backup.failed` names it. Evidence images (up to 2 GiB) are
+   excluded: they are not configuration.
+7. Both files are copied to the second folder, `backup_mirror_dir`, when one is named, read
+   back and checked against their sha256. A named folder that is not there is a failure
+   (`mirror_missing`) and is **never created**, because a missing USB stick is not a place to
+   make one. No folder named is the `mirror_unset` warning: the backups then live on one disk.
+8. `backup.done` when the database copy was verified, and one `backup.failed {stage, error}`
+   for each stage that failed, through the journal's own spool. So a verified backup whose
+   mirror failed writes both.
+
+**Retention** runs after every backup, in `backup\` and, once the copies are there, in the
+mirror. A file it cannot remove (on Windows, one another process holds open) is passed over,
+the rest are still pruned, and the failure is reported as stage `retention`, never as a
+missing mirror. It keeps the newest
+database backup of each of the 14 most recent days that have one and of each of the 12 most
+recent months, and the configuration archives of the 30 most recent days plus the newest of
+every month. It counts days that **have** a backup, so a machine left off for a month still
+keeps its last 14. The backup just taken, pre-migration backups and any other file are never
+removed; a `.part` left by a crash, of a backup or of its sidecar, goes after an hour. Spool
+files are never deleted in v1.
+
+The journal service takes a backup on its own schedule in a later step. Until then
+`python journal_store.py --backup-now` takes one by hand.
+
+## Corruption and recovery
+
+`recover(data_root)` replaces a damaged `smt.db`, for a failed `quick_check`, `SQLITE_CORRUPT`
+or `NOTADB`. The caller has stopped ingesting and closed every connection; the spools keep
+growing meanwhile.
+
+1. `smt.db` and its `-wal`, `-shm` and `-journal` are renamed to `smt.db.corrupt-<utc>` with
+   the same endings, and kept. The side files go first, so a stale WAL can never be applied to
+   the restored file.
+2. The newest backup (daily or pre-migration) whose sha256 still matches its sidecar and that
+   passes `quick_check` is copied in. One that no longer matches, fails its check, is not the
+   journal's or was made by a newer version is passed over, and the report says why.
+3. The spools and `production-log.jsonl` are replayed from the restored backup's own cursors,
+   which is exact: the rows come back identical, table by table.
+4. `db.recovered` goes into the journal's spool, naming the backup, the kept files and the
+   number of events replayed. It reaches the database at the next ingest pass. The Persian
+   banner `db_recovered` names the backup's date and the kept file.
+
+With no usable backup, a new database is built from every spool file and `production-log.jsonl`,
+and the banner is `db_rebuilt`. The rows are the same as before, though they may be numbered in
+another order. The vision-cal index (`vcal_record`) belongs to the journal service, which reads
+`vision-cal\` itself in a later step.
+
+Recovery is exact only while the spool files are kept, and v1 never deletes them.
+
+## The command line
+
+Each of these takes `journal.lock` in the data folder first. It is the lock the journal service
+will hold for its whole life, so **close SMT Studio first**. While the lock is held by anything
+else, the command prints why, changes nothing and exits **3**. The OS releases the lock when
+its holder dies, so a killed process never leaves it stuck for long. **On Windows the release
+can lag a kill** (the OS frees a dead process's locks when it gets to it), so a command run
+right after one may exit 3 once: run it again. The journal service will wait a few seconds for
+the lock (`DataLock.acquire(wait_s)`) before it gives up.
+
+- `python journal_store.py --backup-now [--mirror DIR]`: one verified backup, with the
+  configuration archive, mirrored to `DIR` or to the setting `backup_mirror_dir`. It prints
+  the report as JSON and exits 0 only when every stage succeeded.
+- `python journal_store.py --rebuild`: a new `smt.db` from every spool file and
+  `production-log.jsonl`. The old file is kept as `smt.db.before-rebuild-<utc>`. It prints the
+  report as JSON.
+- `--data-root DIR` and `--code-root DIR` override the data folder (default `SMT_DATA_ROOT`,
+  else `<code folder>\data\`) and the code folder (default: the folder `journal_store.py` is
+  in).
 
 ## What can still be lost
 
@@ -342,18 +528,23 @@ remain:
 ## Restoring by hand
 
 The database is a cache of the spools, so restoring is never a loss of anything the spools
-hold:
+hold. `recover()` replaces a damaged database (*Corruption and recovery*), and the journal
+service will call it by itself in a later step. These steps are for choosing a backup yourself:
 
 1. Close SMT Studio, so nothing has `smt.db` open.
 2. Either copy a verified backup from `data\backup\` over `data\smt.db` (check its `.sha256`
-   first, and delete `smt.db-wal` and `smt.db-shm`), or delete `smt.db`, `smt.db-wal` and
-   `smt.db-shm` to rebuild from scratch.
-3. Re-read the spools. Once the journal service runs (a later step), starting SMT Studio does
-   this. Until then nothing runs the store, so run it by hand from the code folder (with
-   `SMT_DATA_ROOT` set, that folder in place of `data`):
+   first, and move `smt.db-wal` and `smt.db-shm` out of the folder, or a stale WAL is applied
+   to the copy), or run `python journal_store.py --rebuild` to rebuild from scratch, which
+   keeps the old file as `smt.db.before-rebuild-<utc>`.
+3. Re-read the spools. `--rebuild` has already done it. After copying a backup: once the
+   journal service runs (a later step), starting SMT Studio re-reads whatever is newer than the
+   restored copy's cursors. Until then nothing runs the store, so run it by hand from the code
+   folder (with `SMT_DATA_ROOT` set, that folder in place of `data`):
    `python -c "import journal_store as js; c = js.open_db(r'data\smt.db')[0]; [0 for _ in iter(lambda: js.ingest_once(c, 'data', '.')['progress'], False)]"`
-   It re-reads whatever is newer than the restored copy's cursors, or every spool file and
-   `production-log.jsonl` for a rebuild.
+
+A configuration file is restored the same way, by hand, with SMT Studio closed: from its
+`config-YYYYMMDD.zip` (`sha256sum -c MANIFEST` checks it) or from the version the journal
+recorded (`config_version`).
 
 Keep the spool folder: it is the record. A rebuild from it gives the same rows, which
 `scripts/test_journal_store.py` checks table by table.
@@ -417,11 +608,13 @@ These were decided before the code that uses them, so that later steps build to 
   STOP, a disarm or a jog), and only while events are actually being dropped.
 - **Shifts.** *Default, the owner may change it.* A from 07:00, B from 15:00, C from 23:00,
   Tehran time. A shift belongs to the local day it started on, so shift C of 19 October runs
-  into the morning of the 20th.
+  into the morning of the 20th. In effect from step 3 in `production_report`; the setting
+  `shifts` replaces it.
 - **No second backup target.** *Default, the owner may change it.* Backups stay on the
   machine PC's own disk until hamed names a second one (a USB stick or a second disk) for
   `backup_mirror_dir`. Until then the journal's health reports warn that the backups live on
-  one disk: they survive bugs and a corrupt database, but not a failed disk.
+  one disk: they survive bugs and a corrupt database, but not a failed disk. In effect from
+  step 3: every `backup_now` without a mirror reports `mirror_unset`.
 
 ### Where the plan was silent (step 2)
 
@@ -463,6 +656,69 @@ Implementation choices taken in step 2, each the conservative one. Each can chan
 - **Titles** state what the server asked for or saw, and the ZMC bypass kinds are warnings,
   never stops (see *What is recorded*).
 
+### Where the plan was silent (step 3)
+
+Implementation choices taken in step 3, each the conservative one.
+
+- **One production day for both groupings.** A day starts with the first shift (07:00 by
+  default), so a run started at 02:00 counts on the day before in `group=day` as well as in
+  `group=shift`, and a day's total is the sum of its shifts. A calendar-midnight day would have
+  counted shift C in two days.
+- `production_report` takes one `kind`, `production` by default, and never mixes route tests
+  into production figures. It gives a row only for a day or shift that has a run.
+- The summary's stops come from `v_stop`, which leaves out the `stop.software` request; the
+  requests are counted apart.
+- `usage` shows the gantry's enabled time in hours, and every other counter as a count.
+- `config_version` returns the recorded content pretty-printed: the sha256 names the file as it
+  was read, and its original spacing is not kept.
+- **Exports are refused, never cut.** Over 100,000 rows raises `TooManyRows`; a cell over
+  Excel's limit is cut at 32,000 characters and ends in `…`, so the cut shows. The
+  `production`, `runs` and `usage` exports carry their own notes after the safety note.
+- **`backup.done` and `backup.failed` can both be written** for one backup: done when the
+  database copy was verified, and failed once per stage that failed (a mirror, the archive).
+- **Retention counts days and months that have a backup**, not calendar age, so a machine left
+  off keeps its last 14. Configuration archives keep 30 such days plus the newest of every
+  month, without a limit on months. Pre-migration backups are never pruned. The mirror is
+  pruned the same way.
+- Backup and archive names carry **UTC**, as the plan's `<utc>` names do, so a clock change
+  or a day boundary in Tehran never reorders them.
+- **Below 500 MB free, no backup is written** (`disk_space`, with the `disk_critical` banner):
+  a backup that fills the disk would stop the spools.
+- **A named mirror that is not there is never created** (`mirror_missing`).
+- The configuration archive is made even when the database copy failed, and is read back before
+  it is kept. A JSON file caught mid-write is read again before it is archived as read.
+- `journal.lock` exists from this step, because the command line needs it; the journal service
+  takes the same lock in a later step. A held lock is exit 3 with nothing written.
+  `DataLock.acquire(wait_s)` can try again for a while, for Windows, where the lock of a killed
+  holder is freed late; the command line does not wait.
+- **`check_db(path)`**, which the plan does not list: `PRAGMA quick_check` through a read-only
+  connection, answering ok, damaged (with why), or no verdict when the file could not be
+  checked (none there, locked). It is the corruption probe the journal service will run before
+  it calls `recover()`, in a later step; nothing calls it yet but the tests.
+- **A backup's sidecar is renamed after the file it describes**, and the configuration archive
+  and mirror copies follow the same order, so a failed rename never pairs a file with another
+  file's sha256.
+- **A configuration file that stays unreadable** is named in the MANIFEST and the archive is kept
+  with the others; one sharing violation never loses the day's archive. The missing file is
+  still a `config` failure, so the day's record says the archive is incomplete.
+- **Retention that fails is its own stage**, in `backup\` and in the mirror, and goes on past
+  the file it could not remove.
+- The `params` export decodes the JSON values, and the `usage` export labels the count since
+  a reset as counted from the reset's hour (see *CSV export*).
+- `recover()` passes over a backup made by a newer version or one that fails its check, and
+  takes a pre-migration backup when it is the newest that verifies. It moves the side files
+  (`-wal`, `-shm`, `-journal`) aside before the main file.
+- A rebuild with no backup re-reads the spools and `production-log.jsonl`. `vision-cal\` is
+  re-read by the journal service's index in a later step, not by `recover()`.
+- `db.recovered`'s Persian title is «بانک سوابق بازسازی شد» rather than «بانک سوابق از پشتیبان
+  بازسازی شد», because a rebuild with no backup writes it too.
+- Two Persian health texts beyond the plan's banner list, in the same form: `db_rebuilt` (no
+  usable backup, rebuilt from the spools) and `migration_edited` (an applied migration's text
+  changed since; the database still opens, and the migration is not run again).
+- `backup_now` and `recover` write their events through the spool they are given, else through
+  a `journal` spool writer of their own that they close at once. `journal_client` is loaded from
+  beside `journal_store.py`, since `python -I` leaves that folder off the import path.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -479,12 +735,19 @@ machine PC before the journal service relies on them:
   so that Python can read it while it writes.
 - **FlushFileBuffers** being honoured by the PC's disk (see *What can still be lost*).
 - **PowerShell 5.1 itself** writing the format: the accepted shapes are tested from samples.
+- **`msvcrt` locking of `journal.lock`**, and how late Windows frees it after a kill.
+- **Renames, replaces and removes of files another process holds open**: a backup or archive
+  put in place over one Explorer or an antivirus has open, retention removing one, and
+  `recover()` moving the damaged database and its side files aside. Here they are simulated by
+  making the call fail.
+- **Sharing violations while the configuration archive reads** `machine-state.json`, which the
+  server rewrites on every status poll; simulated here the same way.
 
 ## How to test
 
 Run from the repository root. CI runs the workspace-wide `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, which
-include items 1 to 3. CI runs no Python or node: items 4 to 7 are run by hand (Python 3.8 or
+include items 1 to 3. CI runs no Python or node: items 4 to 9 are run by hand (Python 3.8 or
 newer, standard library only; the machine PC has `C:\Python314`).
 
 1. `cargo test -p smt-contract --test journal_fault_catalogue`: `journal_faults.json` matches
@@ -518,6 +781,32 @@ newer, standard library only; the machine PC has `C:\Python314`).
    negative count are bad lines; a bad line is dated alike however the passes fell; a run's kind
    does not depend on the order its events arrive in; a refused or newer database's file and
    WAL are left byte for byte; and no title claims a physical outcome.
+   Step 3 added: events page newest first on `(t_ms, id)` with ties, for every page size, with
+   the Persian titles and the fault name joined, and filters that make no sense refused; the
+   day's summary, runs, usage, measurements, configuration history and versions and vision-cal
+   history; a night shift that runs past midnight is counted on the day it started, in both
+   groupings, and cancelled and open runs stay out of the counts but are listed; the CSV starts
+   with a BOM, uses CRLF, has the note first (not with `raw=1`), applies the formula guard,
+   keeps numbers raw and round-trips Persian, and an export too large is refused; a backup taken
+   while another thread ingests passes `quick_check` and keeps `application_id`,
+   `user_version` and its sha256 sidecar, its configuration archive matches its MANIFEST, a
+   mirror is verified and a missing one is never created, and too little disk space writes
+   nothing; retention with an injected clock keeps 14 daily and 12 monthly backups; corrupting
+   bytes in pages of `smt.db` leads `recover()` to keep the damaged file and a stale WAL beside
+   it, restore the newest backup that verifies (passing over a tampered one and one made by a
+   newer version) and replay to an identical `(src, boot, seq)` set and identical tables; with
+   no backup a rebuild is identical; a newer `user_version` gives read-only mode with no ingest
+   and the `db_newer` warning; a test-only migration 2 takes a pre-migration backup and records
+   its sha256; an edited migration is reported as `migration_edited`; and `journal.lock` keeps
+   `--rebuild` from running beside another holder. And what the review of step 3 asked for: a
+   negative nozzle offset in the `params` export is a number; the `usage` export and `usage()`
+   say the count since a reset runs from the reset's hour; an archive or a mirror copy that
+   cannot be put in place over a file held open leaves the kept one matching its sidecar, and a
+   sidecar that cannot be put in place leaves none; a sharing violation on `machine-state.json`
+   is read again, and one that persists is named in the MANIFEST and is a `config` failure while
+   the other files are archived; retention goes on past a file it cannot remove, here and in the
+   mirror, and says so as stage `retention`; and `DataLock.acquire(wait_s)` waits for a lock
+   that is let go and gives up after `wait_s`.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -525,3 +814,10 @@ newer, standard library only; the machine PC has `C:\Python314`).
    line, an unknown kind or a seq that is not contiguous. The producers' tests use it.
 7. `python3 journal_store.py --dump-kinds`: the kinds, causes, chips, warnings and the fixed
    note as UTF-8 JSON, for the page's tests.
+8. `python3 journal_store.py --backup-now --data-root DIR`: with SMT Studio closed, one
+   verified backup and configuration archive in `DIR\backup\`; exits 0 only when every stage
+   succeeded, and 3 without writing anything while `journal.lock` is held.
+9. `python3 journal_store.py --rebuild --data-root DIR`: with SMT Studio closed, rebuilds
+   `smt.db` from every spool file and `production-log.jsonl` and keeps the old file as
+   `smt.db.before-rebuild-<utc>`; exits 3 without changing anything while `journal.lock` is
+   held.

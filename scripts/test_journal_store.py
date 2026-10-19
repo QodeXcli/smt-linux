@@ -1,4 +1,5 @@
-"""Exercise the journal's spool writer and store: schema, exactly-once ingest, projections.
+"""Exercise the journal's spool writer and store: schema, exactly-once ingest, projections,
+queries, the production report, CSV export, backups and corruption recovery.
 
     python3 -I scripts/test_journal_store.py
 
@@ -15,7 +16,9 @@ detects nothing in time. The machine's protection is unchanged by it:
   * no software stop reaches the head board's Z lifts or rotations.
 These tests prove what the record keeps, never that anything was stopped.
 """
+import csv
 import hashlib
+import io
 import json
 import os
 import random
@@ -25,8 +28,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, ROOT)
@@ -132,6 +137,16 @@ def snapshot(conn):
 B = "b" * 32      # a boot id
 FAULTS = os.path.join(ROOT, "journal_faults.json")
 
+
+class _Quiet:
+    """A spool that writes nothing, for the backups whose record a case does not look at."""
+
+    def emit(self, kind, msg="", data=None, subj=""):
+        return 0
+
+
+QUIET = _Quiet()
+
 # ==========================================================================================
 # 1. Schema: loads, STRICT, application_id and user_version, refusals
 # ==========================================================================================
@@ -199,7 +214,13 @@ except sqlite3.Error:
     ro = True
 check("... it cannot be written", ro)
 check("... and ingest leaves it alone", js.ingest_once(conn, os.path.dirname(newer), ROOT).get("skipped") == "db_newer")
+check("... while it still answers queries", js.events_page(conn)["events"] == [] and js.usage(conn)["rows"] == [])
 conn.close()
+empty_code = os.path.join(TMP, "empty-code")
+os.makedirs(empty_code)
+nbk = js.backup_now(None, os.path.dirname(newer), empty_code, None, t_ms=T0, spool=QUIET)
+check("... and a backup of it is verified with its own user_version, never rewritten",
+      nbk["ok"] and nbk["user_version"] == 7 and not nbk["failures"], nbk["failures"])
 
 foreign = os.path.join(new_root("foreign"), "smt.db")
 c = sqlite3.connect(foreign)
@@ -246,14 +267,38 @@ try:
           and b.execute("PRAGMA user_version").fetchone()[0] == 1
           and b.execute("PRAGMA application_id").fetchone()[0] == js.APPLICATION_ID
           and b.execute("SELECT COUNT(*) FROM event").fetchone()[0] == 1, info)
-    check("... and then applies migration 2 with its bookkeeping",
+    check("... and then applies migration 2 with its bookkeeping, recording the sha256 of its text",
           one(c, "PRAGMA user_version") == 2 and one(c, "SELECT COUNT(*) FROM schema_migration") == 2
+          and one(c, "SELECT sha256 FROM schema_migration WHERE version=2")
+          == hashlib.sha256(b"CREATE TABLE test_v2 (x INTEGER) STRICT;").hexdigest()
           and one(c, "SELECT COUNT(*) FROM event") == 1 and not os.path.exists(bpath + ".part"))
     if b:
         b.close()
     c.close()
 finally:
     js.MIGRATIONS, js.SCHEMA_VERSION = saved
+
+# An applied migration whose text was edited afterwards is reported, and nothing is changed.
+edit_root = new_root("edited-migration")
+c = opened(edit_root)
+c.close()
+edit_db = os.path.join(edit_root, "smt.db")
+before = open(edit_db, "rb").read()
+saved = js.MIGRATIONS
+try:
+    js.MIGRATIONS = [(1, js.SCHEMA_V1 + "-- an edit made after the migration was applied\n")]
+    c, info = js.open_db(edit_db)
+    codes = [w["code"] for w in info["warnings"]]
+    check("an edited migration's sha256 is reported (migration_edited), and the database still opens",
+          info["state"] == "ok" and codes == ["migration_edited"] and info["migrations_edited"][0]["version"] == 1
+          and info["migrations_edited"][0]["recorded"] == hashlib.sha256(js.SCHEMA_V1.encode("utf-8")).hexdigest()
+          and "1" in info["warnings"][0]["fa"], info["warnings"])
+    c.close()
+finally:
+    js.MIGRATIONS = saved
+c, info = js.open_db(edit_db)
+check("... and an unedited one is not", info["warnings"] == [] and info["migrations_edited"] == [])
+c.close()
 
 # ==========================================================================================
 # 2. The spool writer
@@ -1181,7 +1226,853 @@ check("g2j matches node Intl (%s, ICU %s) on all %d fixture dates" % (fixture["l
       len(fixture["dates"]) > 1000 and not miss, miss[:5])
 
 # ==========================================================================================
-# 14. The command line, the docs and the headers
+# 14. Reading the record: events, the day's summary, runs, usage, measurements, history
+# ==========================================================================================
+TZ = 210 * 60_000
+
+
+def tehran(iso):
+    """'2026-10-19T08:00:00' on a Tehran clock -> epoch ms."""
+    return ms(iso) - TZ
+
+
+qroot = new_root("queries")
+conn = opened(qroot)
+Q, O, EN = "q" * 32, "o" * 32, "w" * 32
+D1 = tehran("2026-10-19T08:30:00")          # 1405/07/27
+D2 = D1 + 86_400_000                         # 1405/07/28
+FORMULAS = ["=SUM(A1:A9)", "+98 912 000", "-5 mm", "@admin", "\tTAB first", "\rCR first", "plain text"]
+PERSIAN = "نازل ۳ گیر کرد؛ كيس عوض شد"
+spool_file(qroot, "ps-20261019T040000Z-" + O + ".jsonl",              # an older session that never closed
+           line("ps", O, 1, "server.start", D1 - 3_600_000, data={"pid": 7}),
+           line("ps", O, 2, "arm", D1 - 3_000_000, st={"armed": True, "en": True}), mtime_ago_s=600)
+spool_file(qroot, "ps-20261019T050000Z-" + Q + ".jsonl",
+           line("ps", Q, 1, "server.start", D1, data={"pid": 4242}),
+           line("ps", Q, 2, "stop.software", D1 + 1000, data={"via": "api/stop", "frames": ["RAPIDSTOP(2)"]}),
+           line("ps", Q, 3, "safe_state", D1 + 1000, msg="Software STOP", st={"armed": False, "en": False}),
+           line("ps", Q, 4, "refusal", D1 + 2000, msg="ZMC not connected", route="/api/jog"),
+           line("ps", Q, 5, "refusal", D1 + 3000, msg="ZMC not connected", route="/api/jog"),
+           line("ps", Q, 6, "refusal", D1 + 4000, msg="Machine is DISARMED - arm first", route="/api/move"),
+           line("ps", Q, 7, "note", D1 + 5000, msg=PERSIAN, subj="nozzle:3", st={"x": -1.5, "y": 451.25}),
+           line("ps", Q, 8, "zmc.connection_lost", D1 + 6000, data={"gantry_was_enabled": True}),
+           line("ps", Q, 9, "log.gap", D1 + 7000, data={"dropped": 5, "from_ms": D1, "to_ms": D1 + 7000}),
+           line("ps", Q, 11, "counters", D1 + 8000, data={"delta": {"feeder:10|strokes_cmd": 1, "feeder:2|strokes_cmd": 3,
+                                                                     "nozzle:3|vacuum_open_cmd": 4}}),
+           line("ps", Q, 12, "homing.done", D1 + 9000, data={"seconds": 41.5}),
+           line("ps", Q, 13, "config.file_changed", D1 + 10_000,
+                data={"file": "nozzle-calibration.json", "sha256": "11" * 32,
+                      "body": {"nozzles": {"3": {"offset_x_mm": 0.1}}}, "changes": [
+                          {"path": "nozzles.3.offset_x_mm", "new": 0.1}]}),
+           line("ps", Q, 14, "config.file_changed", D1 + 11_000,
+                data={"file": "nozzle-calibration.json", "sha256": "22" * 32,
+                      "body": {"nozzles": {"3": {"offset_x_mm": 0.12}, "4": {"offset_x_mm": 0.3}}}, "changes": [
+                          {"path": "nozzles.3.offset_x_mm", "old": 0.1, "new": 0.12},
+                          {"path": "nozzles.4.offset_x_mm", "new": 0.3}]}),
+           line("ps", Q, 15, "config.file_changed", D1 + 12_000,
+                data={"file": "vision-cal/active.json", "sha256": "33" * 32, "body": {"top": "r2"},
+                      "changes": [{"path": "top", "old": "r1", "new": "r2"}]}),
+           *[line("ps", Q, 15 + i, "note", D1 + 13_000 + i, msg=m) for i, m in enumerate(FORMULAS, 1)],
+           line("ps", Q, 23, "safe_state", D2, msg="Operator disarmed"))
+spool_file(qroot, "ps-20261019T060000Z-" + EN + ".jsonl",
+           line("ps", EN, 1, "arm", D1, st={"armed": True, "en": True}),
+           line("ps", EN, 2, "safe_state", D1 + 1_800_000, msg="Operator disarmed", st={"armed": False, "en": False}),
+           line("ps", EN, 3, "spool.close", D1 + 1_800_001))
+spool_file(qroot, "journal-20261019T050000Z-" + J + ".jsonl",
+           line("page", "m-1", 0, "measurement", D1 + 100,
+                data={"uid": "rep-1", "kind": "repeat_test", "outcome": "aborted", "max_um": 12.5, "label": "X 100"}),
+           line("page", "run-open", 0, "run.start", D1 + 200, data={"run_uid": "OPEN-1", "job_name": "Board Z"}),
+           line("page", "maint-q", 0, "maintenance.action", D1 + 300,
+                data={"item": "feeder:2", "metric": "strokes_cmd", "action": "reset", "note": "new feeder"}))
+drain(conn, qroot, t_ms=int(time.time() * 1000))
+conn.execute("INSERT INTO vcal_record (id, kind, created_utc, verdict, file_sha256, body, indexed_ms) "
+             "VALUES ('r2', 'top', '2026-10-19T05:00:00Z', 'pass', ?, '{}', 0)", ("44" * 32,))
+qdb = os.path.join(qroot, "smt.db")
+ro = js.read_only_connection(qdb)
+order = [r[0] for r in ro.execute("SELECT id FROM event ORDER BY t_ms DESC, id DESC")]
+same_t = one(ro, "SELECT COUNT(*) FROM event WHERE t_ms = ?", D1 + 1000)
+pages_ok = True
+for lim in (1, 2, 3, 7):
+    got, cur = [], {}
+    while True:
+        page = js.events_page(ro, limit=lim, **cur)
+        got += [e["id"] for e in page["events"]]
+        if not page["next"]:
+            break
+        cur = page["next"]
+    pages_ok = pages_ok and got == order
+check("events_page pages newest first on (t_ms, id), ties included, with every limit", pages_ok and same_t >= 2, same_t)
+first = js.events_page(ro, kind="stop.software")["events"][0]
+check("... joining the kind's title and the fault code's name",
+      first["title_fa"] == js.KIND_INFO["stop.software"][2] and first["fault_code"] == 902
+      and first["fault_name"] == "OperatorStopRequest" and first["data"]["via"] == "api/stop")
+ref = js.events_page(ro, kind="refusal", limit=1)["events"][0]
+check("... and the cause's title, with the Jalali day, the Tehran clock and UTC",
+      ref["cause"] == "arm_gate" and ref["cause_fa"] == js.CAUSE_INFO["arm_gate"][2] and ref["jalali"] == "1405/07/27"
+      and ref["time_local"] == "08:30:04" and ref["utc"] == js.utc_iso(D1 + 4000), ref)
+
+
+def ids(**f):
+    return {(e["kind"], e["seq"]) for e in js.events_page(ro, limit=500, **f)["events"]}
+
+
+check("filters: category, several kinds, severity, subject",
+      ids(cat="stop") == {("stop.software", 2), ("safe_state", 3)}
+      and {k for k, _ in ids(kind="refusal,note")} == {"refusal", "note"} and len(ids(kind=["refusal"])) == 3
+      and ids(severity="stop") == {("stop.software", 2), ("safe_state", 3)}
+      and ids(subject="nozzle:3") == {("note", 7)})
+check("... a Persian search finds 'نازل ۳' from 'نازل 3', and a time window bounds the rows",
+      ids(q="نازل 3") == {("note", 7)} and ids(q="  نازل   ٣ ") == {("note", 7)}
+      and ids(from_ms=D2) == {("safe_state", 23)} and ("safe_state", 23) not in ids(to_ms=D2))
+bad = 0
+for kw in ({"from_ms": "yesterday"}, {"cat": "stops"}, {"severity": "fatal"}, {"before_id": 5}, {"subject": "nozzle 3"},
+           {"kind": "DROP TABLE"}):
+    try:
+        js.events_page(ro, **kw)
+    except ValueError:
+        bad += 1
+check("... a filter that makes no sense is a ValueError (400), never a guess", bad == 6, bad)
+check("... at most 500 rows a page", js.events_page(ro, limit=10_000)["limit"] == 500
+      and js.events_page(ro, limit="3")["limit"] == 3)
+s1 = js.events_summary(ro, "2026-10-19")
+check("events_summary counts the day's stops by cause, apart from the STOP requests; a ZMC link loss is not one",
+      s1["stops"] == 1 and s1["stop_requests"] == 1 and s1["jalali"] == "1405/07/27"
+      and {(s["kind"], s["cause"]) for s in s1["stops_by_cause"]} == {("safe_state", "software_stop")}
+      and s1["stops"] == len(ids(cat="stop")) - s1["stop_requests"], s1["stops_by_cause"])
+check("... the most frequent refusals first",
+      s1["top_refusals"][0]["msg"] == "ZMC not connected" and s1["top_refusals"][0]["n"] == 2
+      and s1["top_refusals"][0]["cause_fa"] == js.CAUSE_INFO["zmc_down"][2])
+check("... counts by category, runs left open, sessions that ended uncleanly, gaps",
+      s1["by_category"].get("refusal") == 3 and s1["by_category"].get("stop") == 2
+      and [r["run_uid"] for r in s1["open_runs"]] == ["OPEN-1"]
+      and [(b["boot"], b["last_armed"]) for b in s1["unclean_boots"]] == [(O, 1)]
+      and s1["gaps"] == {"journal_gap": 1, "missing_lines": 1, "log_gap": 1, "dropped": 5, "bad_lines": 0,
+                         "ended_armed": 1}, s1)
+s2 = js.events_summary(ro, "2026-10-20")
+check("... and the next day has the disarm, which is not a stop",
+      s2["stops"] == 0 and s2["by_category"] == {"arm": 1} and s2["gaps"]["journal_gap"] == 0, s2)
+u = {(r["item"], r["metric"]): r for r in js.usage(ro)["rows"]}
+check("usage: Persian labels, counts as whole numbers, the gantry's enabled time in hours",
+      u[("feeder:2", "strokes_cmd")]["label_fa"] == "فرمان ضربهٔ فیدر" and u[("feeder:2", "strokes_cmd")]["item_fa"] == "فیدر 2"
+      and u[("nozzle:3", "vacuum_open_cmd")]["total"] == 4 and isinstance(u[("nozzle:3", "vacuum_open_cmd")]["total"], int)
+      and u[("gantry", "enabled_s")]["total"] == 0.5 and u[("gantry", "enabled_s")]["unit_fa"] == "ساعت"
+      and u[("machine", "stops")]["total"] == 1)
+rows_u = js.usage(ro)["rows"]
+feeders = [r["item"] for r in rows_u if r["metric"] == "strokes_cmd"]
+check("... feeders in machine order (2 before 10), a reset kept as a marker, and the note",
+      feeders == ["feeder:2", "feeder:10"] and u[("feeder:2", "strokes_cmd")]["since_reset"] == 3
+      and u[("feeder:2", "strokes_cmd")]["last_reset_ms"] == D1 + 300 and "تأیید نمی‌کنند" in js.usage(ro)["note_fa"])
+mm = js.measurements(ro)
+check("measurements: newest first, aborted ones kept, homings included, filtered by kind",
+      [m["kind"] for m in mm] == ["homing", "repeat_test"] and mm[1]["outcome"] == "aborted"
+      and [m["uid"] for m in js.measurements(ro, kind="repeat_test")] == ["rep-1"])
+try:
+    js.measurements(ro, kind="vibes")
+    mbad = False
+except ValueError:
+    mbad = True
+check("... and an unknown kind is a ValueError", mbad)
+rs = js.runs(ro)
+check("runs: a run.start with no end is open", [(r["run_uid"], r["status"]) for r in rs] == [("OPEN-1", "open")])
+ch = js.config_history(ro, "nozzle-calibration.json")
+check("config_history: every change newest first, old and new decoded, a first value has no old",
+      [(c["path"], c["old"], c["new"]) for c in ch["changes"]]
+      == [("nozzles.4.offset_x_mm", None, 0.3), ("nozzles.3.offset_x_mm", 0.1, 0.12), ("nozzles.3.offset_x_mm", None, 0.1)]
+      and ch["changes"][2]["had_old"] is False and [v["sha256"] for v in ch["versions"]] == ["22" * 32, "11" * 32])
+check("... one path, or every path under a prefix",
+      len(js.config_history(ro, "nozzle-calibration.json", path="nozzles.3.offset_x_mm")["changes"]) == 2
+      and len(js.config_history(ro, "nozzle-calibration.json", prefix="nozzles.4.")["changes"]) == 1
+      and len(js.config_history(ro, "nozzle-calibration.json", prefix="nozzles_")["changes"]) == 0)
+v = js.config_version(ro, "nozzle-calibration.json", "11" * 32)
+check("config_version gives a recorded content back for restoring by hand, None for one never seen",
+      v is not None and json.loads(v["body"]) == {"nozzles": {"3": {"offset_x_mm": 0.1}}} and v["body"].endswith("\n")
+      and js.config_version(ro, "nozzle-calibration.json", "ff" * 32) is None)
+vh = js.vcal_history(ro)
+check("vcal_history: each activation with the record it pointed to when that record is indexed",
+      [(a["kind"], a["record_id"], a["previous_id"], a["verdict"], a["indexed"]) for a in vh] == [("top", "r2", "r1", "pass", True)])
+try:
+    ro.execute("INSERT INTO meta (key, value) VALUES ('x', 'y')")
+    ro_writes = True
+except sqlite3.Error:
+    ro_writes = False
+check("every query runs on a read-only connection, which cannot write", not ro_writes)
+
+# ==========================================================================================
+# 15. The production report: shifts, a night shift past midnight, completed vs the rest
+# ==========================================================================================
+proot = new_root("production")
+pconn = opened(proot)
+PR = []
+
+
+def prod_line(uid, start_iso, boards, placements, active, clean, kind="production"):
+    st = tehran(start_iso)
+    rec = {"kind": kind, "run_uid": uid, "started_ms": st, "finished_ms": st + int(active * 1000) + 5000, "job": "Board " + uid,
+           "boards": boards, "placements": placements, "active_s": active, "clean": clean, "profile": {"level": 2}}
+    PR.append(json.dumps(rec, separators=(",", ":")).encode() + b"\n")
+
+
+prod_line("A1", "2026-10-19T08:00:00", 2, 40, 300.5, True)
+prod_line("B1", "2026-10-19T16:00:00", 1, 10, 100, False)
+prod_line("C1", "2026-10-19T23:30:00", 1, 5, 50, True)
+prod_line("C2", "2026-10-20T02:00:00", 3, 30, 90, True)          # shift C of the 19th, after midnight
+prod_line("A2", "2026-10-20T07:00:00", 1, 1, 10, True)            # exactly when shift A starts
+prod_line("X0", "2026-10-19T06:59:59", 1, 1, 10, True)            # still shift C of the 18th
+prod_line("RT", "2026-10-19T09:00:00", 1, 4, 20, True, kind="route_test")
+open(os.path.join(proot, "production-log.jsonl"), "wb").write(b"".join(PR))
+spool_file(proot, "journal-20261019T050000Z-" + J + ".jsonl",
+           line("page", "s-cx", 0, "run.start", tehran("2026-10-19T10:00:00"), data={"run_uid": "CX", "kind": "production"}),
+           line("page", "e-cx", 0, "run.end", tehran("2026-10-19T10:05:00"), data={"run_uid": "CX", "end_state": "cancelled"}),
+           line("page", "s-op", 0, "run.start", tehran("2026-10-19T17:00:00"), data={"run_uid": "OP", "kind": "production"}))
+drain(pconn, proot)
+rep = js.production_report(pconn, "2026-10-19", "2026-10-19", group="shift")
+got = [(r["day"], r["shift"], r["runs"], r["boards"], r["placements"], r["active_s"], r["clean_runs"], r["cancelled"], r["open"])
+       for r in rep["rows"]]
+check("by shift: a night shift that runs past midnight is counted on the day it started",
+      got == [("2026-10-19", "A", 1, 2, 40, 300.5, 1, 1, 0), ("2026-10-19", "B", 1, 1, 10, 100, 0, 0, 1),
+              ("2026-10-19", "C", 2, 4, 35, 140, 2, 0, 0)], got)
+check("... the run at 06:59:59 belongs to the day before and the one at 07:00:00 to the next, both out of range",
+      js.shift_of(tehran("2026-10-19T06:59:59"), js.parse_shifts([{"name": "A", "start": "07:00"},
+                                                                  {"name": "C", "start": "23:00"}]), 210) == ("2026-10-18", "C")
+      and js.shift_of(tehran("2026-10-20T07:00:00"), js.shifts(pconn)[0]) == ("2026-10-20", "A")
+      and js.shift_of(tehran("2026-10-19T23:00:00"), js.shifts(pconn)[0]) == ("2026-10-19", "C")
+      and js.shift_of(tehran("2026-10-19T15:00:00"), js.shifts(pconn)[0]) == ("2026-10-19", "B"))
+check("... only completed runs count; cancelled and open runs are listed apart, with their shift",
+      rep["totals"]["runs"] == 4 and rep["totals"]["boards"] == 7 and rep["totals"]["placements"] == 85
+      and rep["totals"]["active_s"] == 540.5 and rep["totals"]["avg_board_s"] == round(540.5 / 7, 3)
+      and [(r["run_uid"], r["shift"]) for r in rep["cancelled_runs"]] == [("CX", "A")]
+      and [(r["run_uid"], r["shift"]) for r in rep["open_runs"]] == [("OP", "B")], rep["totals"])
+check("... the defaults are A 07:00, B 15:00, C 23:00 and say they are the defaults",
+      rep["shifts"] == [{"name": "A", "start": "07:00"}, {"name": "B", "start": "15:00"}, {"name": "C", "start": "23:00"}]
+      and rep["shifts_source"] == "default" and rep["day_starts_at"] == "07:00" and "تست مسیر" in rep["note_fa"])
+day = js.production_report(pconn, "2026-10-19", "2026-10-20")
+check("by day: the production day starts with shift A, so the 02:00 run is the 19th's",
+      [(r["day"], r["runs"], r["placements"]) for r in day["rows"]] == [("2026-10-19", 4, 85), ("2026-10-20", 1, 1)]
+      and day["rows"][0]["jalali"] == "1405/07/27")
+check("route tests and production are never mixed",
+      [(r["runs"], r["placements"]) for r in js.production_report(pconn, "2026-10-19", "2026-10-19", kind="route_test")["rows"]]
+      == [(1, 4)])
+spool_file(proot, "journal-20261019T060000Z-" + "s" * 32 + ".jsonl",
+           line("page", "set-shifts", 0, "setting.changed", T0, data={"key": "shifts", "value": [{"name": "روز", "start": "00:00"}]}))
+drain(pconn, proot)
+cal = js.production_report(pconn, "2026-10-19", "2026-10-20")
+check("setting 'shifts' replaces the default: one shift from 00:00 gives calendar days",
+      cal["shifts_source"] == "setting" and [(r["day"], r["runs"]) for r in cal["rows"]] == [("2026-10-19", 4), ("2026-10-20", 2)])
+spool_file(proot, "journal-20261019T070000Z-" + "t" * 32 + ".jsonl",
+           line("page", "set-shifts-2", 0, "setting.changed", T0 + 1, data={"key": "shifts", "value": [{"name": "A"}]}))
+drain(pconn, proot)
+check("... an unusable setting falls back to the default and says so",
+      js.production_report(pconn, "2026-10-19", "2026-10-19")["shifts_source"].startswith("default (setting 'shifts' not usable"))
+bad = 0
+for args in (("2026-10-20", "2026-10-19"), ("2026-02-30", "2026-03-01"), ("2026-10-19", "2026-10-19", "week"),
+             ("2026-10-19", "2026-10-19", "day", "both")):
+    try:
+        js.production_report(pconn, *args)
+    except ValueError:
+        bad += 1
+check("... and a report that makes no sense is a ValueError", bad == 4, bad)
+
+# ==========================================================================================
+# 16. CSV export: BOM, CRLF, the note first, the formula guard, raw numbers, Persian
+# ==========================================================================================
+
+
+BOM = b"\xef\xbb\xbf"
+
+
+def csv_text(b):
+    """The export's text after its BOM. Without one, the BOM check below fails rather than the decode."""
+    return b[len(BOM):].decode("utf-8") if b.startswith(BOM) else b.decode("utf-8", "replace")
+
+
+def csv_rows(b):
+    return list(csv.reader(io.StringIO(csv_text(b), newline="")))
+
+
+blob = js.export_csv(ro, "events")
+text = csv_text(blob)
+rows = csv_rows(blob)
+head_i = next(i for i, r in enumerate(rows) if "UTC" in r)
+head = rows[head_i]
+by_msg = {r[head.index("پیام سرور")]: r for r in rows[head_i + 1:]}
+check("the CSV starts with a UTF-8 BOM and every line ends in CRLF",
+      blob.startswith(BOM) and text.endswith("\r\n") and "\n" not in text.replace("\r\n", ""))
+check("... its first line is the Persian not-a-safety-function note", rows[0] == [js.NOTE_FA] and head_i == 1)
+check("... with «تاریخ شمسی», «ساعت (تهران)» and «UTC» columns",
+      head[:3] == ["تاریخ شمسی", "ساعت (تهران)", "UTC"] and by_msg[PERSIAN][:3] == ["1405/07/27", "08:30:05", js.utc_iso(D1 + 5000)])
+guarded = {m: by_msg.get("'" + m) is not None for m in FORMULAS[:-1]}
+check("... text starting with = + - @ TAB or CR gets a leading apostrophe", all(guarded.values()) and "plain text" in by_msg,
+      guarded)
+xr = by_msg[PERSIAN]
+check("... numbers are written raw: -1.5 stays a number, and so do ids",
+      xr[head.index("X (mm)")] == "-1.5" and xr[head.index("Y (mm)")] == "451.25" and xr[head.index("شناسه")].isdigit()
+      and xr[head.index("شماره")] == "7")
+check("... Persian text round-trips unchanged (no ی/ي or digit rewriting)", PERSIAN in by_msg and "كيس" in text)
+rawrows = csv_rows(js.export_csv(ro, "events", {"kind": "note"}, raw=True))
+check("raw=1 leaves the note out: the header is the first line, still after a BOM",
+      rawrows[0][:3] == ["تاریخ شمسی", "ساعت (تهران)", "UTC"] and len(rawrows) == 1 + len(FORMULAS) + 1)
+views_ok = {}
+for view, flt in (("runs", {}), ("production", {"from": "2026-10-19", "to": "2026-10-20", "group": "shift"}), ("usage", {}),
+                  ("measurements", {}), ("params", {"file": "nozzle-calibration.json"}), ("events", {"cat": "stop"})):
+    c = pconn if view == "production" else ro
+    rr = csv_rows(js.export_csv(c, view, flt))
+    h = next((r for r in rr if "UTC" in r), [])
+    views_ok[view] = rr[0] == [js.NOTE_FA] and all(col in h for col in ("تاریخ شمسی", "ساعت (تهران)", "UTC"))
+check("every view (%s) exports with the note and the three time columns" % ", ".join(js.CSV_VIEWS), all(views_ok.values())
+      and set(views_ok) == set(js.CSV_VIEWS), views_ok)
+pr = csv_rows(js.export_csv(pconn, "production", {"from": "2026-10-19", "to": "2026-10-19", "group": "shift"}))
+phead = next(i for i, r in enumerate(pr) if "UTC" in r)
+check("the production export carries its own note, one row per shift and a total",
+      js.PRODUCTION_NOTE_FA in pr[1][0] and pr[-1][0] == "جمع" and [r[4] for r in pr[phead + 1:-1]] == ["A", "B", "C"]
+      and pr[-1][5] == "4" and pr[-1][8] == "540.5", pr[-1])
+bad = 0
+for view, flt in (("everything", {}), ("production", {}), ("events", {"from_ms": "x"})):
+    try:
+        js.export_csv(ro, view, flt)
+    except ValueError:
+        bad += 1
+saved_max = js.EXPORT_MAX_ROWS
+js.EXPORT_MAX_ROWS = 3
+try:
+    js.export_csv(ro, "events")
+    too_many = False
+except js.TooManyRows:
+    too_many = True
+finally:
+    js.EXPORT_MAX_ROWS = saved_max
+check("an unknown view or filter is a ValueError, and an export too large is refused, never cut short",
+      bad == 3 and too_many)
+check("a cell longer than Excel keeps is cut, and says so",
+      len(js.csv_cell("x" * 40_000)) == js.EXCEL_CELL_CHARS + 1 and js.csv_cell("x" * 40_000).endswith("…")
+      and js.csv_cell(-3) == "-3" and js.csv_cell(True) == "1" and js.csv_cell(None) == "" and js.csv_cell("-3") == "'-3")
+ur = csv_rows(js.export_csv(ro, "usage"))
+uh = next(i for i, r in enumerate(ur) if "UTC" in r)
+f2 = next(r for r in ur[uh + 1:] if r[0] == "فیدر 2" and r[1] == "فرمان ضربهٔ فیدر")
+uq = {(r["item"], r["metric"]): r for r in js.usage(ro)["rows"]}
+check("the usage export labels the count since a reset as counted from the reset's hour, and its notes say why",
+      ur[1] == [js.USAGE_NOTE_FA + " تاریخ و ساعت هر ردیف، زمان آخرین صفر کردن آن است."] and ur[2] == [js.SINCE_RESET_NOTE_FA]
+      and uh == 3 and ur[uh][3] == "از ابتدای ساعتِ آخرین صفر کردن" and f2[3] == "3" and "UTC" in js.SINCE_RESET_NOTE_FA, ur[:4])
+check("... and usage() gives the hour it counts from, and the same note",
+      uq[("feeder:2", "strokes_cmd")].get("since_reset_from_ms") == (D1 + 300) // H * H
+      and "since_reset_from_ms" in uq[("feeder:10", "strokes_cmd")] and uq[("feeder:10", "strokes_cmd")]["since_reset_from_ms"] is None
+      and js.usage(ro).get("since_reset_note_fa") == js.SINCE_RESET_NOTE_FA)
+# The params export decodes param_change's JSON: a negative nozzle offset is a number, as -1.5 is
+prmroot = new_root("params-csv")
+prmconn = opened(prmroot)
+spool_file(prmroot, "ps-20261019T050000Z-" + Q + ".jsonl",
+           line("ps", Q, 1, "config.file_changed", D1,
+                data={"file": "nozzle-calibration.json", "sha256": "55" * 32, "body": {"nozzles": {}}, "changes": [
+                    {"path": "nozzles.3.dx", "old": 0.12, "new": -0.05},
+                    {"path": "nozzles.3.dy", "old": -0.3, "new": 7},
+                    {"path": "nozzles.3.note", "old": "-tip", "new": "قدیمی"},
+                    {"path": "nozzles.3.on", "old": True, "new": None},
+                    {"path": "nozzles.3.extra", "new": {"a": [1, -2]}}]}))
+drain(prmconn, prmroot)
+prm = csv_rows(js.export_csv(prmconn, "params"))
+prh = next(i for i, r in enumerate(prm) if "UTC" in r)
+pcol = [prm[prh].index(c) for c in ("مسیر", "مقدار قبلی", "مقدار جدید")]
+pv = {r[pcol[0]]: (r[pcol[1]], r[pcol[2]]) for r in prm[prh + 1:]}
+check("the params export writes a negative offset raw (-0.05, never '-0.05); a text stays guarded text, true and null JSON",
+      pv == {"nozzles.3.dx": ("0.12", "-0.05"), "nozzles.3.dy": ("-0.3", "7"), "nozzles.3.note": ("'-tip", "قدیمی"),
+             "nozzles.3.on": ("true", "null"), "nozzles.3.extra": ("", '{"a":[1,-2]}')}, pv)
+prmconn.close()
+ro.close()
+conn.close()
+pconn.close()
+
+# ==========================================================================================
+# 17. Backups: verified, with the configuration archive, mirrored, recorded; retention
+# ==========================================================================================
+broot = new_root("backup")
+code = os.path.join(TMP, "backup-code")
+os.makedirs(os.path.join(code, "vision-cal", "records"))
+CONFIG = {"machine-state.json": b'{"park": {"x": 10}}', "nozzle-calibration.json": b'{"nozzles": {}}',
+          "job.json": "{\"name\": \"برد آزمایشی\"}".encode("utf-8"), "production-log.jsonl": L1,
+          "vision-cal/active.json": b'{"top": "r2"}', "vision-cal/records/r2.json": b'{"id": "r2"}'}
+for rel, data in CONFIG.items():
+    open(os.path.join(code, *rel.split("/")), "wb").write(data)
+bconn = opened(broot)
+spool_file(broot, "ps-20261019T050000Z-" + B + ".jsonl", line("ps", B, 1, "note", T0, msg="before the backup"))
+drain(bconn, broot)
+usb = os.path.join(TMP, "usb-stick")
+os.makedirs(usb)
+b1 = js.backup_now(None, broot, code, usb, t_ms=T0)
+bpath = os.path.join(broot, "backup", "smt-20261019-050000.db")
+bc = sqlite3.connect(bpath)
+check("backup_now: a verified copy named by its UTC time, application_id and user_version kept",
+      b1["ok"] and not b1["failures"] and b1["file"] == "smt-20261019-050000.db"
+      and bc.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+      and bc.execute("PRAGMA application_id").fetchone()[0] == js.APPLICATION_ID
+      and bc.execute("PRAGMA user_version").fetchone()[0] == 1 and bc.execute("SELECT COUNT(*) FROM event").fetchone()[0] == 1,
+      b1["failures"])
+bc.close()
+
+
+def sha_of(p):
+    return hashlib.sha256(open(p, "rb").read()).hexdigest()
+
+
+def sidecar(p):
+    return open(p + ".sha256", encoding="ascii").read().split()
+
+
+check("... its .sha256 sidecar reads '<sha256>  <name>' and matches", sidecar(bpath) == [sha_of(bpath), b1["file"]]
+      and b1["sha256"] == sha_of(bpath) and not os.path.exists(bpath + ".part"))
+zpath = os.path.join(broot, "backup", "config-20261019.zip")
+with zipfile.ZipFile(zpath) as z:
+    names = set(z.namelist())
+    manifest = z.read("MANIFEST").decode("utf-8").splitlines()
+    sums = dict((l.split("  ", 1)[1], l.split("  ", 1)[0]) for l in manifest if not l.startswith("#"))
+    members_ok = all(hashlib.sha256(z.read(n)).hexdigest() == sums[n] and z.read(n) == CONFIG[n] for n in CONFIG)
+check("the configuration archive holds every file there is, each with its sha256 in MANIFEST",
+      names == set(CONFIG) | {"MANIFEST"} and members_ok and sidecar(zpath)[0] == sha_of(zpath)
+      and "# absent: job.json.bak" in manifest and "# absent: production-counters.json" in manifest, names)
+check("... and leaves evidence images out", not any(n.startswith("evidence") for n in names))
+check("the mirror holds both, each read back and checked",
+      b1["mirror"]["ok"] and sorted(os.listdir(usb)) == sorted([b1["file"], b1["file"] + ".sha256", "config-20261019.zip",
+                                                                "config-20261019.zip.sha256"])
+      and sha_of(os.path.join(usb, b1["file"])) == b1["sha256"] and sha_of(os.path.join(usb, "config-20261019.zip"))
+      == sha_of(zpath) and not b1["warnings"], b1["mirror"])
+stick = os.path.join(TMP, "no-such-stick")
+b2 = js.backup_now(None, broot, code, stick, t_ms=T0 + 1000)
+check("a mirror folder that is not there: the local backup stands, the mirror stage fails, and no folder is made",
+      b2["ok"] and [f["stage"] for f in b2["failures"]] == ["mirror"] and not os.path.exists(stick)
+      and [w["code"] for w in b2["warnings"]] == ["mirror_missing"] and stick in b2["warnings"][0]["fa"])
+b3 = js.backup_now(None, broot, code, None, t_ms=T0 + 2000)
+check("no mirror named: a warning that the backups live on one disk", b3["ok"] and not b3["failures"]
+      and [w["code"] for w in b3["warnings"]] == ["mirror_unset"])
+check("... and only the newest backup of a day is kept", sorted(n for n in os.listdir(os.path.join(broot, "backup"))
+                                                              if n.endswith(".db")) == ["smt-20261019-050002.db"])
+before_files = sorted(os.listdir(os.path.join(broot, "backup")))
+b4 = js.backup_now(None, broot, code, None, t_ms=T0 + 3000, min_free_bytes=1 << 62)
+check("too little free space: nothing is written, the stage is disk_space, the banner says backups wait",
+      not b4["ok"] and [f["stage"] for f in b4["failures"]] == ["disk_space"]
+      and sorted(os.listdir(os.path.join(broot, "backup"))) == before_files
+      and b4["warnings"][0]["code"] == "disk_critical" and "پشتیبان‌گیری تا آزاد شدن فضا" in b4["warnings"][0]["fa"])
+noroot = new_root("backup-no-db")
+b5 = js.backup_now(None, noroot, code, None, t_ms=T0)
+check("no database yet: the db stage fails and the configuration archive is still made",
+      not b5["ok"] and [f["stage"] for f in b5["failures"]] == ["db"] and b5["config_zip"]["name"] == "config-20261019.zip")
+drain(bconn, broot)
+done = [json.loads(d) for (d,) in bconn.execute("SELECT data FROM event WHERE kind='backup.done' ORDER BY t_ms, id")]
+failed = [json.loads(d)["stage"] for (d,) in bconn.execute("SELECT data FROM event WHERE kind='backup.failed' ORDER BY t_ms, id")]
+check("every backup says what it did through the journal's spool: backup.done, backup.failed {stage}",
+      [d["file"] for d in done] == ["smt-20261019-050000.db", "smt-20261019-050001.db", "smt-20261019-050002.db"]
+      and done[0]["mirror"]["ok"] is True and done[1]["mirror"]["ok"] is False and failed == ["mirror", "disk_space"]
+      and done[0]["config_zip"] == "config-20261019.zip", (done, failed))
+bconn.close()
+
+# What Windows refuses (a file another process holds open, a sharing violation), simulated by
+# making the call fail: the kept files must still match their sidecars, and one refused file
+# or removal never loses the rest.
+froot = new_root("backup-refused")
+fconn = opened(froot)
+fconn.close()
+fmirror = os.path.join(TMP, "usb-refused")
+os.makedirs(fmirror)
+fdir = os.path.join(froot, "backup")
+f1 = js.backup_now(None, froot, code, fmirror, t_ms=T0, spool=QUIET)
+fz, fmz = os.path.join(fdir, "config-20261019.zip"), os.path.join(fmirror, "config-20261019.zip")
+real_replace, real_remove = os.replace, os.remove
+
+
+def refuse(names, call):
+    def patched(*a):
+        if any(str(a[-1] if call is real_replace else a[0]).endswith(n) for n in names):
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process")
+        return call(*a)
+    return patched
+
+
+def matches(p):
+    return os.path.exists(p) and sidecar(p) == [sha_of(p), os.path.basename(p)]
+
+
+def leftovers(*dirs):
+    return [n for d in dirs for n in os.listdir(d) if n.endswith(".part")]
+
+
+z_before, mz_before = sha_of(fz), sha_of(fmz)
+js.os.replace = refuse([os.path.join(fdir, "config-20261019.zip")], real_replace)
+try:
+    f2 = js.backup_now(None, froot, code, fmirror, t_ms=T0 + 60_000, spool=QUIET)
+finally:
+    js.os.replace = real_replace
+check("a day's second archive that cannot replace the first: stage config fails, and the kept one still matches its sidecar",
+      f1["ok"] and not f1["failures"] and f2["ok"] and [f["stage"] for f in f2["failures"]] == ["config"]
+      and sha_of(fz) == z_before and matches(fz) and matches(os.path.join(fdir, f2["file"])) and not leftovers(fdir, fmirror),
+      (f2["failures"], leftovers(fdir, fmirror)))
+js.os.replace = refuse([fmz], real_replace)
+try:
+    f3 = js.backup_now(None, froot, code, fmirror, t_ms=T0 + 120_000, spool=QUIET)
+finally:
+    js.os.replace = real_replace
+check("... the same in the mirror: the mirror stage fails, and the mirror's archive still matches its sidecar",
+      f3["ok"] and [f["stage"] for f in f3["failures"]] == ["mirror"] and sha_of(fmz) == mz_before and matches(fmz)
+      and matches(fz) and sha_of(fz) != z_before and not leftovers(fdir, fmirror), (f3["failures"], leftovers(fdir, fmirror)))
+js.os.replace = refuse([fz + ".sha256"], real_replace)
+try:
+    f4 = js.backup_now(None, froot, code, None, t_ms=T0 + 180_000, spool=QUIET)
+finally:
+    js.os.replace = real_replace
+check("... and a sidecar that cannot be put in place leaves none, never one that describes another file",
+      [f["stage"] for f in f4["failures"]] == ["config"] and os.path.exists(fz) and not os.path.exists(fz + ".sha256")
+      and not leftovers(fdir), (f4["failures"], leftovers(fdir)))
+f5 = js.backup_now(None, froot, code, None, t_ms=T0 + 240_000, spool=QUIET)
+check("... which the next backup of the day puts right", not f5["failures"] and matches(fz), f5["failures"])
+
+state_file = os.path.join(code, "machine-state.json")
+hits = []
+
+
+def refused_open(times):
+    def patched(path, *a, **k):
+        if str(path) == state_file and len(hits) < times:
+            hits.append(path)
+            raise PermissionError(13, "The process cannot access the file because it is being used by another process",
+                                  str(path))
+        return open(path, *a, **k)
+    return patched
+
+
+js.open = refused_open(1)
+try:
+    s1b = js.backup_now(None, froot, code, None, t_ms=T0 + 300_000, spool=QUIET)
+finally:
+    del js.open
+check("a sharing violation while machine-state.json is read: it is read again and archived, and nothing fails",
+      len(hits) == 1 and not s1b["failures"] and "machine-state.json" in (s1b["config_zip"] or {}).get("files", [])
+      and not (s1b["config_zip"] or {}).get("unreadable"), s1b["failures"])
+hits.clear()
+js.open = refused_open(10 ** 6)
+try:
+    s2b = js.backup_now(None, froot, code, None, t_ms=T0 + 360_000, spool=QUIET)
+finally:
+    del js.open
+with zipfile.ZipFile(fz) as z:
+    znames = set(z.namelist())
+    zman = z.read("MANIFEST").decode("utf-8").splitlines()
+check("... one that stays refused is named in the MANIFEST, the other files are archived, and stage config says so",
+      s2b["ok"] and (s2b["config_zip"] or {}).get("unreadable") == ["machine-state.json"] and "machine-state.json" not in znames
+      and znames == set(CONFIG) - {"machine-state.json"} | {"MANIFEST"} and matches(fz)
+      and any(l.startswith("# unreadable, not archived (PermissionError") and l.endswith(": machine-state.json")
+              for l in zman)
+      and [(f["stage"], "machine-state.json" in f["error"]) for f in s2b["failures"]] == [("config", True)],
+      (s2b["failures"], sorted(znames)))
+
+# Retention past a file it cannot remove, here and in the mirror
+old_days = ["202609%02d" % d for d in range(1, 21)]
+for d_ in (fdir, fmirror):
+    for day in old_days:
+        n = "smt-%s-050000.db" % day
+        open(os.path.join(d_, n), "wb").write(b"x")
+        open(os.path.join(d_, n + ".sha256"), "w").write("0" * 64 + "  " + n + "\n")
+stuck = ["smt-202609%02d-050000.db" % d for d in (1, 4, 7)]
+js.os.remove = refuse(stuck, real_remove)
+try:
+    rp = js.backup_now(None, froot, code, fmirror, t_ms=T0 + 420_000, spool=QUIET)
+finally:
+    js.os.remove = real_remove
+gone = ["smt-202609%02d-050000.db" % d for d in (2, 3, 5, 6)]
+check("retention that cannot remove a file goes on with the rest, here and in the mirror",
+      all(all(n in os.listdir(d_) and n + ".sha256" in os.listdir(d_) for n in stuck)
+          and not any(g in os.listdir(d_) for g in gone) and "smt-%s-050000.db" % old_days[7] in os.listdir(d_)
+          for d_ in (fdir, fmirror)), rp["pruned"])
+check("... and says so as stage retention, never as a missing mirror, while the mirror holds both files verified",
+      rp["ok"] and [f["stage"] for f in rp["failures"]] == ["retention"] * 6
+      and sum(fmirror in f["error"] for f in rp["failures"]) == 3 and rp["mirror"]["ok"] and not rp["mirror"]["error"]
+      and not any(w["code"] == "mirror_missing" for w in rp["warnings"])
+      and matches(os.path.join(fmirror, rp["file"])) and matches(fmz), (rp["failures"], rp["warnings"]))
+
+# A backup taken while another thread ingests
+croot = new_root("backup-concurrent")
+CC = "k" * 32
+with open(os.path.join(croot, "spool", "ps-20261019T050000Z-" + CC + ".jsonl"), "wb") as f:
+    f.write(b"".join(line("ps", CC, i, "counters", T0 + i, data={"delta": {"feeder:5|strokes_cmd": 1}})
+                     for i in range(1, 20_001)))
+cconn = opened(croot)
+worker = threading.Thread(target=lambda: drain(cconn, croot, read_max=8192))
+worker.start()
+verified = []
+for k in range(3):
+    time.sleep(0.15)
+    if not worker.is_alive():
+        break
+    r = js.backup_now(None, croot, code, None, t_ms=T0 + k * 1000)
+    p = r["path"] or ""
+    ok = r["ok"] and os.path.exists(p) and sidecar(p)[0] == sha_of(p)
+    if ok:
+        c = sqlite3.connect(p)
+        ok = (c.execute("PRAGMA quick_check").fetchone()[0] == "ok" and c.execute("PRAGMA application_id").fetchone()[0]
+              == js.APPLICATION_ID and c.execute("PRAGMA user_version").fetchone()[0] == 1)
+        n = c.execute("SELECT COUNT(*) FROM event WHERE kind='counters'").fetchone()[0]
+        u = c.execute("SELECT COALESCE(SUM(value), 0) FROM usage_hour WHERE item='feeder:5'").fetchone()[0]
+        c.close()
+        verified.append((ok, n, u))
+worker.join()
+check("backups taken while another thread ingests pass quick_check, keep application_id, user_version and sidecar",
+      len(verified) >= 2 and all(v[0] for v in verified), verified)
+check("... and each is one consistent moment: its events and its usage totals agree (%s)" % [v[1] for v in verified],
+      all(v[1] == v[2] for v in verified) and any(0 < v[1] < 20_000 for v in verified), verified)
+check("... while the ingest itself finished every line", one(cconn, "SELECT COUNT(*) FROM event WHERE kind='counters'") == 20_000)
+cconn.close()
+
+# Retention, on names alone: 450 days with two backups each, configuration archives for 100 days
+rdir = os.path.join(TMP, "retention")
+os.makedirs(rdir)
+start = datetime(2025, 7, 1, tzinfo=timezone.utc)
+db_names, zip_names = [], []
+for d in range(450):
+    day = (start + timedelta(days=d)).strftime("%Y%m%d")
+    for hms in ("020000", "140000"):
+        n = "smt-%s-%s.db" % (day, hms)
+        db_names.append(n)
+        open(os.path.join(rdir, n), "wb").write(b"x")
+        open(os.path.join(rdir, n + ".sha256"), "w").write("0" * 64 + "  " + n + "\n")
+    if d >= 350:
+        zip_names.append("config-%s.zip" % day)
+        open(os.path.join(rdir, zip_names[-1]), "wb").write(b"z")
+others = ["smt-premigration-v1-to-v2-20250701-000000.db", "notes.txt", "smt-20250701-000000.db.part"]
+for n in others:
+    open(os.path.join(rdir, n), "wb").write(b"keep")
+old_part = "smt-20250702-000000.db.part"
+open(os.path.join(rdir, old_part), "wb").write(b"crash")
+os.utime(os.path.join(rdir, old_part), (time.time() - 7200, time.time() - 7200))
+removed = js.prune_backups(os.path.join(rdir))
+left = set(os.listdir(rdir))
+days = sorted({n[4:12] for n in db_names}, reverse=True)
+months = sorted({n[4:10] for n in db_names}, reverse=True)
+want_db = {"smt-%s-140000.db" % d for d in days[:14]} | {max(n for n in db_names if n[4:10] == m) for m in months[:12]}
+zdays = sorted({n[7:15] for n in zip_names}, reverse=True)
+want_zip = {"config-%s.zip" % d for d in zdays[:30]} | {max(n for n in zip_names if n[7:13] == m) for m in {z[7:13] for z in zip_names}}
+check("retention keeps the newest backup of each of the 14 most recent days and of the 12 most recent months",
+      {n for n in left if n.endswith(".db")} == want_db | {others[0]} and len(want_db) == 14 + 12 - 1, len(want_db))
+check("... removes a pruned backup's sidecar with it and keeps each kept one's",
+      {n for n in left if n.endswith(".sha256")} == {n + ".sha256" for n in want_db})
+check("... keeps configuration archives for 30 days plus the newest of every month",
+      {n for n in left if n.endswith(".zip")} == want_zip and len(want_zip) == 30 + 2, sorted(want_zip))
+check("... never touches a pre-migration backup or any other file, and clears a crash's stale .part only",
+      all(n in left for n in others) and old_part not in left and old_part in removed)
+
+# Retention through backup_now itself, with an injected clock: 20 days, across a month's end
+iroot = new_root("retention-clock")
+iconn = opened(iroot)
+iconn.close()
+t_first = ms("2026-09-25T05:00:00")
+for d in range(20):
+    rr = js.backup_now(None, iroot, code, None, t_ms=t_first + d * 86_400_000, spool=QUIET)
+    if not rr["ok"] or rr["failures"]:
+        break
+kept_db = sorted(n for n in os.listdir(os.path.join(iroot, "backup")) if n.endswith(".db"))
+want = sorted({"smt-%s-050000.db" % (datetime(2026, 9, 25) + timedelta(days=d)).strftime("%Y%m%d") for d in range(6, 20)}
+              | {"smt-20260930-050000.db"})
+check("backup_now with an injected clock applies the same retention: 14 daily, and September's newest",
+      kept_db == want and len(want) == 15, kept_db)
+check("... and keeps all 20 days of configuration archives",
+      len([n for n in os.listdir(os.path.join(iroot, "backup")) if n.endswith(".zip")]) == 20)
+
+# ==========================================================================================
+# 18. Recovery: a corrupt page is restored from the newest verified backup and replayed
+# ==========================================================================================
+
+
+def mixed(boot, n, t0, seq0=1):
+    out = []
+    for i in range(n):
+        s, t = seq0 + i, t0 + i * 1000
+        k = i % 5
+        if k == 0:
+            out.append(line("ps", boot, s, "counters", t, mono=t - t0, data={"delta": {"feeder:3|strokes_cmd": 1}}))
+        elif k == 1:
+            out.append(line("ps", boot, s, "refusal", t, mono=t - t0, msg="ZMC not connected", route="/api/jog"))
+        elif k == 2:
+            out.append(line("ps", boot, s, "note", t, mono=t - t0, msg="یادداشت %d" % i, subj="nozzle:%d" % (1 + i % 12)))
+        elif k == 3:
+            out.append(line("ps", boot, s, "arm", t, mono=t - t0, st={"armed": True, "en": True}))
+        else:
+            out.append(line("ps", boot, s, "safe_state", t, mono=t - t0, msg="Operator disarmed", st={"armed": False, "en": False}))
+    return out
+
+
+def identities(c):
+    return set(c.execute("SELECT src, boot, seq FROM event").fetchall())
+
+
+EVENT_ID_COLS = {"run": ("start_event_id", "end_event_id"), "measurement": ("event_id",), "maintenance_action": ("event_id",),
+                 "config_snapshot": ("event_id",), "param_change": ("event_id",), "vcal_activation": ("event_id",),
+                 "setting": ("event_id",)}
+
+
+def canonical(c):
+    """Every table's rows with event ids replaced by the event's (src, boot, seq): what a
+    rebuild must reproduce even when it numbers the rows in another order."""
+    ident = {i: (s, b, q) for i, s, b, q in c.execute("SELECT id, src, boot, seq FROM event")}
+    out = {}
+    for t in [r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table' AND name NOT IN "
+                                      "('meta', 'schema_migration')")]:
+        cols = [r[1] for r in c.execute("PRAGMA table_info(%s)" % t)]
+        rows = []
+        for r in c.execute("SELECT * FROM " + t):
+            d = dict(zip(cols, r))
+            if t in ("event", "bad_line", "param_change"):
+                d.pop("id")
+            for col in EVENT_ID_COLS.get(t, ()):
+                d[col] = ident.get(d[col], d[col])
+            rows.append(repr(sorted(d.items())))
+        out[t] = sorted(rows)
+    return out
+
+
+rroot = new_root("recover")
+RA, RB = "1" * 32, "2" * 32
+spool_file(rroot, "ps-20261019T050000Z-" + RA + ".jsonl", *mixed(RA, 1500, T0))
+open(os.path.join(rroot, "production-log.jsonl"), "wb").write(PR[0])
+rconn = opened(rroot)
+drain(rconn, rroot, t_ms=FIXED)
+bk = js.backup_now(None, rroot, rroot, None, t_ms=T0)
+spool_file(rroot, "ps-20261019T060000Z-" + RB + ".jsonl", *mixed(RB, 1500, T0 + H))
+open(os.path.join(rroot, "production-log.jsonl"), "ab").write(PR[1])
+drain(rconn, rroot, t_ms=FIXED)
+before_ids, before_snap = identities(rconn), snapshot(rconn)
+rconn.close()
+db = os.path.join(rroot, "smt.db")
+
+
+def corrupt(path):
+    size = os.path.getsize(path)
+    with open(path, "r+b") as f:
+        for pg in range(3, min(size // 4096, 40), 3):
+            f.seek((pg - 1) * 4096)
+            f.write(b"\xff" * 48)
+
+
+# A stale, non-empty WAL beside the damaged file, holding a row smt.db never had: recover() must
+# keep it with the damaged file and never let SQLite apply it to the restored one.
+stale = os.path.join(TMP, "stale.db")
+shutil.copyfile(db, stale)
+c = sqlite3.connect(stale)
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("INSERT INTO setting(key, value) VALUES ('stale_wal', '\"applied\"')")
+c.commit()
+stale_wal = open(stale + "-wal", "rb").read()
+c.close()
+corrupt(db)
+damaged = sha_of(db)
+verdict = js.check_db(db)
+check("corrupting bytes in pages of smt.db is found by check_db", verdict[0] is False, verdict)
+open(db + "-wal", "wb").write(stale_wal)
+rec = js.recover(rroot, rroot, t_ms=FIXED)
+kept_main = os.path.join(rroot, rec["kept"][0])
+check("recover() keeps the damaged file under smt.db.corrupt-<utc>, byte for byte",
+      rec["kept"][0].startswith("smt.db.corrupt-") and sha_of(kept_main) == damaged
+      and all(k.startswith("smt.db.corrupt-") for k in rec["kept"]), rec["kept"])
+kept_wal = [k for k in rec["kept"] if k.endswith("-wal")]
+c = js.read_only_connection(db)
+stale_rows = one(c, "SELECT COUNT(*) FROM setting WHERE key='stale_wal'")
+c.close()
+check("... and the stale WAL beside it too, byte for byte, never applied to the restored file",
+      len(stale_wal) > 32 and kept_wal == [rec["kept"][0] + "-wal"]
+      and open(os.path.join(rroot, kept_wal[0]), "rb").read() == stale_wal
+      and js.check_db(db)[0] is True and stale_rows == 0, (rec["kept"], stale_rows))
+check("... restores the newest backup whose sha256 verifies", rec["backup"] and rec["backup"]["name"] == bk["file"]
+      and not rec["rebuilt"] and rec["events"] > 1500, rec)
+rconn = opened(rroot)
+check("... and replays from its cursors to the identical (src, boot, seq) set", identities(rconn) == before_ids,
+      len(identities(rconn) ^ before_ids))
+after_snap = snapshot(rconn)
+check("... indeed to identical tables, row for row", after_snap == before_snap,
+      [t for t in before_snap if after_snap.get(t) != before_snap[t]])
+check("... with the Persian banner naming the backup's date and the kept file",
+      rec["warning"]["code"] == "db_recovered" and "1405/07/27" in rec["warning"]["fa"] and rec["kept"][0] in rec["warning"]["fa"])
+drain(rconn, rroot, t_ms=FIXED)
+dr = [json.loads(d) for (d,) in rconn.execute("SELECT data FROM event WHERE kind='db.recovered'")]
+check("db.recovered reaches the database at the next ingest, through the journal's spool",
+      len(dr) == 1 and dr[0]["backup"] == bk["file"] and dr[0]["events_replayed"] == rec["events"]
+      and dr[0]["kept"] == rec["kept"], dr)
+
+# A newer backup that no longer matches its sidecar, and one made by a newer version, are passed over.
+nb = js.backup_now(None, rroot, rroot, None, t_ms=T0 + 86_400_000)
+drain(rconn, rroot, t_ms=FIXED)
+reference = identities(rconn)
+with open(nb["path"], "r+b") as f:
+    f.seek(nb["bytes"] // 2)
+    f.write(b"\x00garbage\x00")
+newer_name = "smt-20261021-050000.db"
+newer = os.path.join(rroot, "backup", newer_name)
+shutil.copyfile(os.path.join(rroot, "backup", bk["file"]), newer)
+c = sqlite3.connect(newer)
+c.execute("PRAGMA user_version=7")
+c.commit()
+c.close()
+open(newer + ".sha256", "w").write(sha_of(newer) + "  " + newer_name + "\n")
+rconn.close()
+corrupt(db)
+try:
+    rec2 = js.recover(rroot, rroot, t_ms=FIXED)
+except sqlite3.DatabaseError as e:            # it restored one it may not write to
+    rec2 = {"backup": None, "rejected": [], "error": str(e)}
+why = {r["name"]: r["why"] for r in rec2["rejected"]}
+check("recover() passes over a backup made by a newer version and one that no longer matches its sidecar",
+      rec2["backup"] and rec2["backup"]["name"] == bk["file"] and "newer version" in why.get(newer_name, "")
+      and "sidecar" in why.get(nb["file"], ""), rec2["rejected"])
+rconn = opened(rroot)
+check("... and still replays to the identical set", identities(rconn) == reference)
+drain(rconn, rroot, t_ms=FIXED)
+reference = canonical(rconn)
+rconn.close()
+
+# No usable backup: the database is rebuilt from every source.
+shutil.rmtree(os.path.join(rroot, "backup"))
+corrupt(db)
+rec3 = js.recover(rroot, rroot, t_ms=FIXED)
+rconn = opened(rroot)
+check("with no backup, recover() rebuilds from every spool and production-log.jsonl",
+      rec3["rebuilt"] and rec3["backup"] is None and rec3["warning"]["code"] == "db_rebuilt" and len(rec3["kept"]) >= 1)
+check("... and the rebuild is identical, row for row, up to the order rows were numbered in",
+      canonical(rconn) == reference, [t for t in reference if canonical(rconn).get(t) != reference[t]])
+drain(rconn, rroot, t_ms=FIXED)
+reference_ids = identities(rconn)
+rconn.close()
+
+# The command line: --rebuild and --backup-now, and the lock that keeps them from the service
+STORE = [sys.executable, "-I", os.path.join(ROOT, "journal_store.py")]
+lock = js.DataLock(rroot)
+check("journal.lock: a second holder is refused at once", lock.acquire() and not js.DataLock(rroot).acquire())
+t_wait = time.monotonic()
+late = js.DataLock(rroot).acquire(wait_s=0.3)
+t_wait = time.monotonic() - t_wait
+check("... and one that waits (acquire(wait_s), for Windows' late release after a kill) gives up after wait_s",
+      not late and 0.25 <= t_wait < 2.0, t_wait)
+held_sha = sha_of(db)
+r = subprocess.run(STORE + ["--rebuild", "--data-root", rroot, "--code-root", rroot], capture_output=True)
+check("--rebuild exits 3 and changes nothing while journal.lock is held",
+      r.returncode == 3 and sha_of(db) == held_sha and not any("before-rebuild" in n for n in os.listdir(rroot)), r.stdout[-300:])
+lock.release()
+holder, waiter = js.DataLock(rroot), js.DataLock(rroot)
+held = holder.acquire()
+threading.Timer(0.2, holder.release).start()
+t_wait = time.monotonic()
+got = waiter.acquire(wait_s=5)
+t_wait = time.monotonic() - t_wait
+waiter.release()
+check("... while a waiter gets the lock once its holder lets go", held and got and 0.15 <= t_wait < 4.0, t_wait)
+r = subprocess.run(STORE + ["--rebuild", "--data-root", rroot, "--code-root", rroot], capture_output=True)
+out = json.loads(r.stdout.decode("utf-8")) if r.returncode == 0 else {}
+rconn = opened(rroot)
+check("--rebuild rebuilds from every source and keeps the old file as smt.db.before-rebuild-<utc>",
+      out.get("rebuilt") and out.get("reason") == "rebuild" and out["kept"][0].startswith("smt.db.before-rebuild-")
+      and identities(rconn) == reference_ids, (r.returncode, r.stderr[-300:]))
+rconn.close()
+r = subprocess.run(STORE + ["--backup-now", "--data-root", rroot, "--code-root", code], capture_output=True)
+out = json.loads(r.stdout.decode("utf-8")) if r.stdout else {}
+check("--backup-now takes a verified backup and prints what it did",
+      r.returncode == 0 and out.get("ok") and os.path.exists(os.path.join(rroot, "backup", out["file"]))
+      and out["config_zip"]["files"], (r.returncode, r.stderr[-300:]))
+check("check_db: ok for a sound file, not a verdict for a missing one, damaged for one that is not a database",
+      js.check_db(db) == (True, "ok") and js.check_db(os.path.join(rroot, "nothing.db"))[0] is None
+      and js.check_db(junk)[0] is False)
+
+# ==========================================================================================
+# 19. The command line, the docs and the headers
 # ==========================================================================================
 good = spool_file(new_root("cli"), "ps-20261019T050000Z-" + B + ".jsonl", line("ps", B, 1, "note", T0), line("ps", B, 2, "spool.close", T0 + 1))
 r = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "journal_store.py"), "--check-spool", good], capture_output=True)

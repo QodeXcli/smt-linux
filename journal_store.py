@@ -2,8 +2,9 @@
 The SMT journal's store: one SQLite file of what the machine did, filled from spool files.
 
 Standard library only, and no sockets. journal_service.py (a later step), which will be the only
-process that writes smt.db, calls into this module; so do the tests. It must never import
-vision_core (cv2, numpy).
+process that writes smt.db while SMT Studio runs, calls into this module; so do the tests, and
+the command line (--rebuild, --backup-now), which takes the same journal.lock and so never runs
+beside the service. It must never import vision_core (cv2, numpy).
 
 WARNING The journal is a RECORD, not a safety function. It stops nothing, prevents nothing and
 detects nothing in time. The machine's protection is unchanged by it:
@@ -38,6 +39,18 @@ Derived events (src 'derived') are not spooled: a seq that skips (journal.gap), 
 line (journal.bad_line), a wall clock that moved against the monotonic one (clock.jump) and a
 server session whose last record was armed (session.ended_armed). Each one's identity is
 computed from what it describes, so a rebuild finds the same ones.
+
+Reading it back, keeping it (journal plan sections 7 and 9)
+-----------------------------------------------------------
+The query functions (events_page, events_summary, runs, production_report, usage,
+measurements, config_history, config_version, vcal_history) and export_csv only read, so they
+run on read-only connections. backup_now copies smt.db through SQLite's online backup, keeps
+the copy only once it is verified, archives the configuration files beside it, mirrors both to
+a second folder when one is named, and prunes to 14 daily and 12 monthly copies. recover keeps
+a damaged smt.db under a new name, restores the newest backup whose sha256 still verifies and
+replays the spools from that backup's own cursors; with no usable backup it rebuilds from every
+source. Both say what they did through the journal's own spool (backup.done, backup.failed,
+db.recovered).
 
 Conventions
 -----------
@@ -79,20 +92,31 @@ WARNING What is NOT claimed here:
     a second bad line at the same offset as an earlier one keeps only the first.
   * A t_ms outside 1980..2100 (seconds, microseconds or .NET ticks by mistake) makes its line a
     bad line: it is never stored, so it can never stop the lines after it.
+  * The production report counts runs as the page and production-log.jsonl recorded them. Until
+    a pick-and-place cycle exists every run is a route test, and its placements are positions
+    the gantry visited, not parts placed.
+  * Backups survive bugs and a corrupt database. Until the owner names a second folder
+    (backup_mirror_dir), they live on the same disk and do not survive that disk failing.
+  * Recovery and --rebuild are exact only while the spool files are kept. v1 never deletes them.
 """
 
 import argparse
+import csv
 import hashlib
+import importlib.util
+import io
 import json
 import math
 import os
 import pathlib
 import re
+import shutil
 import sqlite3
 import sys
 import time
 import uuid
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 
 APPLICATION_ID = 0x534D544A          # 'SMTJ' in the database header: a foreign file is refused
 SCHEMA_VERSION = 1
@@ -113,9 +137,20 @@ CLASSIFIER_VERSION = 1               # bump when a rule below changes: old rows 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
 BACKUP_DIR = "backup"
+LOCK_FILE = "journal.lock"
 PRODLOG_FILE = "production-log.jsonl"
 PRODLOG_SOURCE = "code:production-log.jsonl"
 FAULTS_FILE = "journal_faults.json"
+
+EVENTS_MAX_LIMIT = 500               # rows per events_page call
+EXPORT_MAX_ROWS = 100_000            # a CSV export larger than this is refused, never cut short
+EXCEL_CELL_CHARS = 32_000            # Excel keeps at most 32,767 characters of a cell
+BACKUP_KEEP_DAILY = 14               # the newest copy of each of the 14 most recent days...
+BACKUP_KEEP_MONTHLY = 12             # ...and of each of the 12 most recent months
+CONFIG_KEEP_DAILY = 30               # configuration archives: 30 days, plus the newest of every month
+MIN_FREE_BYTES = 500 * 1024 * 1024   # below this no backup is taken (the disk_critical banner)
+STALE_PART_S = 3600                  # an unfinished .part this old was left by a crash
+REPLAY_MAX_PASSES = 1_000_000        # recover() stops replaying after this many passes
 
 # ==========================================================================================
 # Schema v1, applied as migration 1. The text is the plan's, character for character: its
@@ -291,7 +326,7 @@ EVENT_KINDS = [
     ("session.ended_armed", "system", "warning", "جلسهٔ سرور در حالت ARM تمام شد"),
     ("backup.done", "system", "info", "پشتیبان سالم گرفته شد"),
     ("backup.failed", "system", "warning", "پشتیبان گرفته نشد"),
-    ("db.recovered", "system", "warning", "بانک سوابق از پشتیبان بازسازی شد"),
+    ("db.recovered", "system", "warning", "بانک سوابق بازسازی شد"),
 ]
 KIND_INFO = {k: (c, s, t) for k, c, s, t in EVENT_KINDS}
 
@@ -466,7 +501,23 @@ WARNINGS = {
     "db_foreign": ("فایل data\\smt.db بانک سوابق این دستگاه نیست و دست نخورد؛ رویدادها روی دیسک (data\\spool) "
                    "نگه داشته می‌شوند. رفع: آن فایل را از پوشهٔ data بیرون ببرید و SMT Studio را دوباره باز کنید "
                    "تا بانک تازه ساخته شود."),
+    "db_rebuilt": ("بانک سوابق آسیب دیده بود و پشتیبان سالمی از آن نبود؛ از نو از همهٔ فایل‌های data\\spool و "
+                   "production-log.jsonl ساخته شد. فایل آسیب‌دیده نگه داشته شد: {نام}. رفع: کاری لازم نیست."),
+    "migration_edited": ("متن مرحلهٔ {n} ساختار بانک سوابق در این نسخهٔ نرم‌افزار با متنی که روی این بانک اجرا شده "
+                         "فرق دارد. ثبت ادامه دارد و چیزی پاک نشده است. رفع: همان نسخه‌ای از نرم‌افزار را نصب کنید "
+                         "که بانک را ساخته، یا این پیغام را به سازندهٔ نرم‌افزار بفرستید."),
 }
+
+# The notes the plan puts on the production and maintenance views; the CSV exports of those
+# views carry them on their second line.
+PRODUCTION_NOTE_FA = "تا وقتی چرخهٔ برداشتن و گذاشتن قطعه ساخته نشده، همهٔ اجراها «تست مسیر» هستند."
+USAGE_NOTE_FA = ("این شمارنده‌ها فرمان‌های فرستاده‌شده را می‌شمارند، نه کارهای انجام‌شده را: بردها چیزی را تأیید "
+                 "نمی‌کنند و سنسور وکیوم خوانده نمی‌شود.")
+# v_usage (the plan's SQL) counts "since the last reset" from the start of the reset's UTC hour,
+# so up to an hour of use before the reset is in it. Said wherever the figure is shown.
+SINCE_RESET_NOTE_FA = ("شمارش از آخرین صفر کردن از ابتدای همان ساعتی شروع می‌شود که صفر کردن در آن ثبت شد (ساعت‌ها "
+                       "به وقت UTC بریده می‌شوند، یعنی در تهران از دقیقهٔ 30): تا یک ساعتِ پیش از صفر کردن هم در آن "
+                       "هست و درست بعد از صفر کردن صفر نمی‌شود.")
 
 
 class _Keep(dict):
@@ -630,61 +681,150 @@ def _pragmas(conn):
     conn.execute("PRAGMA journal_size_limit=67108864")
 
 
+class BackupFailed(Exception):
+    """A backup that did not happen, and the stage it stopped at ('copy', 'verify', 'write')."""
+
+    def __init__(self, stage, error):
+        super().__init__("%s: %s" % (stage, error))
+        self.stage = stage
+        self.error = error
+
+
+def _remove_quietly(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+def _fsync_dir(path):
+    """Make a rename durable where the OS allows it (POSIX). Windows has no directory handle
+    to flush; NTFS journals the rename itself."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _write_sidecar(side, sha, name):
+    """A sidecar file in the form sha256sum -c reads: '<hex>  <name>'."""
+    with open(side, "w", encoding="ascii", newline="\n") as f:
+        f.write("%s  %s\n" % (sha, name))
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _install(part, dest, sha):
+    """Put a checked file in place with its sidecar. The sidecar is written as
+    <dest>.sha256.part, the file renamed onto dest, and only then the sidecar onto
+    <dest>.sha256. A rename onto dest that fails (on Windows: dest held open by another
+    process) leaves dest and its old sidecar as they were; a sidecar rename that fails leaves
+    no sidecar rather than one that describes another file. Raises OSError; the caller removes
+    part."""
+    side = dest + ".sha256.part"
+    _write_sidecar(side, sha, os.path.basename(dest))
+    try:
+        os.replace(part, dest)
+    except OSError:
+        _remove_quietly(side)
+        raise
+    try:
+        os.replace(side, dest + ".sha256")
+    except OSError:
+        _remove_quietly(dest + ".sha256")
+        _remove_quietly(side)
+        raise
+    _fsync_dir(os.path.dirname(os.path.abspath(dest)))
+
+
+def _read_sidecar(path):
+    """The sha256 that <path>.sha256 records, or None when there is no readable one."""
+    try:
+        with open(path + ".sha256", encoding="ascii") as f:
+            token = f.read(200).split()
+    except (OSError, UnicodeDecodeError):
+        return None
+    if token and re.match(r"^[0-9a-f]{64}$", token[0]):
+        return token[0]
+    return None
+
+
+def _sha256_file(path, fsync=False):
+    h = hashlib.sha256()
+    with open(path, "r+b" if fsync else "rb") as f:     # r+: FlushFileBuffers needs a handle that may write
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+        if fsync:
+            os.fsync(f.fileno())
+    return h.hexdigest()
+
+
 def verified_backup(conn, dest, expect_user_version=None):
     """Copy the live database to dest through SQLite's online backup, check the COPY, keep it.
 
     The copy is written as dest.part, checked (quick_check, application_id, user_version) and
-    fsynced; its sha256 goes to dest.sha256.part; then the copy is renamed to dest and only then
-    its sidecar to dest.sha256, so a rename that fails never leaves a file at dest beside a
-    sidecar that describes another. A copy that fails a check is deleted and the error raised:
-    a backup that was not verified does not exist."""
+    fsynced, and put in place with its sha256 by _install: the copy is renamed to dest before its
+    sidecar to dest.sha256, so a rename that fails never leaves a file at dest beside a sidecar
+    that describes another. A copy that fails a check is deleted and BackupFailed raised: a
+    backup that was not verified does not exist. conn may be read-only; the backup reads it in
+    one step, so a writer committing meanwhile cannot leave the copy half old and half new."""
     os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
     part = dest + ".part"
-    if os.path.exists(part):
-        os.remove(part)
-    dst = sqlite3.connect(part)
     try:
-        conn.backup(dst)
-        qc = dst.execute("PRAGMA quick_check").fetchone()[0]
-        app = dst.execute("PRAGMA application_id").fetchone()[0]
-        uv = dst.execute("PRAGMA user_version").fetchone()[0]
-        dst.execute("PRAGMA journal_mode=DELETE").fetchone()   # one self-contained file
-    finally:
-        dst.close()
+        if os.path.exists(part):
+            os.remove(part)
+        dst = sqlite3.connect(part)
+        try:
+            conn.backup(dst)
+        finally:
+            dst.close()
+    except (sqlite3.Error, OSError) as e:
+        _remove_quietly(part)
+        raise BackupFailed("copy", "%s: %s" % (type(e).__name__, e))
     problem = ""
-    if qc != "ok":
-        problem = "quick_check: %s" % qc
-    elif app != APPLICATION_ID:
-        problem = "application_id %d" % app
-    elif expect_user_version is not None and uv != expect_user_version:
-        problem = "user_version %d, expected %d" % (uv, expect_user_version)
-    if problem:
-        os.remove(part)
-        raise sqlite3.DatabaseError("backup copy failed its check (%s)" % problem)
-    h = hashlib.sha256()
-    with open(part, "r+b") as f:          # r+: FlushFileBuffers needs a handle that may write
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-        os.fsync(f.fileno())
-    side = dest + ".sha256.part"
-    with open(side, "w", encoding="ascii", newline="\n") as f:
-        f.write("%s  %s\n" % (h.hexdigest(), os.path.basename(dest)))
-        f.flush()
-        os.fsync(f.fileno())
     try:
-        os.replace(part, dest)
-    except OSError:
-        os.remove(side)
-        raise
-    os.replace(side, dest + ".sha256")
-    return {"path": dest, "sha256": h.hexdigest(), "bytes": os.path.getsize(dest), "user_version": uv}
+        dst = sqlite3.connect(part)
+        try:
+            qc = [r[0] for r in dst.execute("PRAGMA quick_check").fetchall()]
+            app = dst.execute("PRAGMA application_id").fetchone()[0]
+            uv = dst.execute("PRAGMA user_version").fetchone()[0]
+            dst.execute("PRAGMA journal_mode=DELETE").fetchone()   # one self-contained file
+        finally:
+            dst.close()
+    except sqlite3.Error as e:
+        qc, app, uv = ["%s: %s" % (type(e).__name__, e)], None, None
+    if qc != ["ok"]:
+        problem = "quick_check: %s" % "; ".join(qc[:5])
+    elif app != APPLICATION_ID:
+        problem = "application_id %s" % app
+    elif expect_user_version is not None and uv != expect_user_version:
+        problem = "user_version %s, expected %d" % (uv, expect_user_version)
+    if problem:
+        _remove_quietly(part)
+        raise BackupFailed("verify", "the copy failed its check (%s)" % problem)
+    try:
+        sha = _sha256_file(part, fsync=True)
+        _install(part, dest, sha)
+    except OSError as e:
+        _remove_quietly(part)
+        raise BackupFailed("write", "%s: %s" % (type(e).__name__, e))
+    return {"path": dest, "sha256": sha, "bytes": os.path.getsize(dest), "user_version": uv}
 
 
 def _migrate(conn, path, from_version, t_ms):
     """Apply every migration above from_version, each in one transaction with its bookkeeping.
 
     A database that already holds data (from_version >= 1) is copied first, verified, to
-    backup/smt-premigration-v<from>-to-v<to>-<utc>.db."""
+    backup/smt-premigration-v<from>-to-v<to>-<utc>.db. When that copy cannot be verified,
+    BackupFailed is raised and nothing is migrated."""
     pending = [(v, sql) for v, sql in MIGRATIONS if v > from_version]
     if not pending:
         return None
@@ -798,11 +938,36 @@ def reclassify(conn, force=False):
     return changed
 
 
+def check_migrations(conn):
+    """Applied migrations whose recorded sha256 is not the sha256 of this software's text for
+    the same version: [{version, recorded, expected}]. An applied migration is never edited;
+    when one was, open_db reports it (migration_edited) and changes nothing."""
+    try:
+        rows = conn.execute("SELECT version, sha256 FROM schema_migration ORDER BY version").fetchall()
+    except sqlite3.Error:
+        return []
+    texts = dict(MIGRATIONS)
+    out = []
+    for version, recorded in rows:
+        if version in texts:
+            expected = hashlib.sha256(texts[version].encode("utf-8")).hexdigest()
+            if expected != recorded:
+                out.append({"version": version, "recorded": recorded, "expected": expected})
+    return out
+
+
+def _report_migrations(conn, info):
+    edited = check_migrations(conn)
+    info["migrations_edited"] = edited
+    if edited:
+        info["warnings"].append(warning("migration_edited", n=", ".join(str(e["version"]) for e in edited)))
+
+
 def open_db(path, faults_path=None, sqlite_version_info=None, t_ms=None):
     """Open (creating or migrating) the journal database. Returns (conn, info).
 
-    info = {state, path, warnings: [{code, fa}], schema_version, sqlite_version, backup}, and
-    state is one of:
+    info = {state, path, warnings: [{code, fa}], schema_version, sqlite_version, backup,
+    migrations_edited}, and state is one of:
       'ok'         writable, at SCHEMA_VERSION, catalogue seeded;
       'read_only'  made by a newer version: opened read-only, never changed (db_newer);
       'refused'    conn is None: SQLite older than 3.38 (sqlite_too_old), or a file with another
@@ -815,7 +980,7 @@ def open_db(path, faults_path=None, sqlite_version_info=None, t_ms=None):
     t_ms = now_ms() if t_ms is None else int(t_ms)
     ver = tuple(sqlite_version_info or sqlite3.sqlite_version_info)
     info = {"state": "ok", "path": path, "warnings": [], "schema_version": None,
-            "sqlite_version": ".".join(str(v) for v in ver), "backup": None}
+            "sqlite_version": ".".join(str(v) for v in ver), "backup": None, "migrations_edited": []}
     if ver < MIN_SQLITE:
         info["state"] = "refused"
         info["warnings"].append(warning("sqlite_too_old", v=info["sqlite_version"]))
@@ -844,6 +1009,7 @@ def open_db(path, faults_path=None, sqlite_version_info=None, t_ms=None):
             info["state"] = "read_only"
             info["schema_version"] = uv
             info["warnings"].append(warning("db_newer"))
+            _report_migrations(ro, info)
             return ro, info
         ro.close()
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
@@ -854,6 +1020,7 @@ def open_db(path, faults_path=None, sqlite_version_info=None, t_ms=None):
         info["backup"] = _migrate(conn, path, uv, t_ms)
         seed_catalogue(conn, faults_path, data_root=os.path.dirname(os.path.abspath(path)), t_ms=t_ms)
         reclassify(conn)
+        _report_migrations(conn, info)
     except BaseException:
         conn.close()
         raise
@@ -1684,7 +1851,1333 @@ def ingest_once(conn, data_root, code_root, t_ms=None, read_max=READ_MAX_BYTES, 
 
 
 # ==========================================================================================
-# Command line: --check-spool FILE (producers' tests), --dump-kinds (the page's test)
+# Reading the record. Every function here only reads, so it runs on the read-only connections
+# the service's HTTP threads hold (read_only_connection); filters may arrive as query-string
+# text. A filter that makes no sense raises ValueError, which the service answers with 400.
+# ==========================================================================================
+
+_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+# The production report's default shifts (docs/JOURNAL.md, Decisions and defaults): a default
+# the owner may change through setting 'shifts' = [{"name": "A", "start": "07:00"}, ...].
+DEFAULT_SHIFTS = (("A", "07:00"), ("B", "15:00"), ("C", "23:00"))
+
+RUN_KIND_FA = {"production": "تولید واقعی", "route_test": "تست مسیر"}
+RUN_STATUS_FA = {"completed": "تمام‌شده", "cancelled": "لغوشده", "open": "ناتمام"}
+MEASUREMENT_KIND_FA = {"repeat_test": "تست دقت", "wobble": "تست لنگی شفت ۴ نقطه‌ای", "homing": "Home گانتری"}
+MEASUREMENT_OUTCOME_FA = {"done": "انجام شد", "aborted": "نیمه‌کاره متوقف شد", "failed": "ناموفق"}
+
+# The maintenance view's rows (journal plan section 8). Every one counts COMMANDS the server
+# sent, or what the record shows; none is a confirmed action (USAGE_NOTE_FA).
+# metric: (label_fa, unit, unit_fa, divisor from the stored figure to the unit)
+USAGE_METRICS = {
+    "strokes_cmd": ("فرمان ضربهٔ فیدر", "count", "بار", 1),
+    "vacuum_open_cmd": ("فرمان باز شدن وکیوم", "count", "بار", 1),
+    "z_down_cmd": ("فرمان پایین رفتن Z", "count", "بار", 1),
+    "homings": ("تعداد Home گانتری", "count", "بار", 1),
+    "resets": ("تعداد ریست هد", "count", "بار", 1),
+    "stops": ("تعداد توقف/حالت امن", "count", "بار", 1),
+    "enabled_s": ("ساعت فعال بودن درایو گانتری (حد پایین)", "h", "ساعت", 3600),
+}
+USAGE_ITEMS_FA = {"machine": "دستگاه", "gantry": "گانتری", "head": "هد", "feeder": "فیدر", "nozzle": "نازل"}
+
+
+def read_only_connection(path):
+    """A connection that can only read (mode=ro, query_only): for queries, exports, backups."""
+    return _open_read_only(path)
+
+
+def _check_day(day, what="day"):
+    if not isinstance(day, str) or not _DAY_RE.match(day):
+        raise ValueError("%s must be a date like 2026-10-19, got %r" % (what, day))
+    try:
+        datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("%s %r is not a date" % (what, day))
+    return day
+
+
+def _opt_int(v, what):
+    """None for an absent filter; an int from an int or from decimal text; ValueError otherwise."""
+    if v is None or v == "":
+        return None
+    if isinstance(v, bool):
+        raise ValueError("%s must be a whole number" % what)
+    if isinstance(v, int):
+        return v
+    if isinstance(v, str) and re.match(r"^-?\d{1,19}$", v.strip()):
+        return int(v.strip())
+    raise ValueError("%s must be a whole number, got %r" % (what, v))
+
+
+def _as_list(v):
+    """A filter that may name several values: a list, or comma-separated text."""
+    if v is None or v == "":
+        return []
+    if isinstance(v, str):
+        return [p.strip() for p in v.split(",") if p.strip()]
+    if isinstance(v, (list, tuple)):
+        return [str(p) for p in v if str(p)]
+    raise ValueError("expected text or a list, got %r" % (v,))
+
+
+def _limit(v, default, cap):
+    n = _opt_int(v, "limit")
+    return max(1, min(cap, default if n is None else n))
+
+
+def _like(text):
+    return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _tz(conn):
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='tz_offset_min'").fetchone()
+        return int(row[0]) if row else TZ_OFFSET_MIN
+    except (sqlite3.Error, ValueError):
+        return TZ_OFFSET_MIN
+
+
+def get_setting(conn, key, default=None):
+    """A journal setting's value (decoded JSON), or default when it was never set."""
+    row = conn.execute("SELECT value FROM setting WHERE key=?", (key,)).fetchone()
+    if row is None:
+        return default
+    try:
+        return json.loads(row[0])
+    except ValueError:
+        return default
+
+
+def day_start_ms(day, tz_offset_min=TZ_OFFSET_MIN):
+    """The UTC instant a local day begins: 2026-10-19 in Tehran begins at 2026-10-18T20:30Z."""
+    d = datetime.strptime(_check_day(day), "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    return int(d.timestamp()) * 1000 - int(tz_offset_min) * 60_000
+
+
+def local_time(t_ms, tz_offset_min=TZ_OFFSET_MIN):
+    """'HH:MM:SS' at the fixed offset."""
+    s = int(t_ms) // 1000 + int(tz_offset_min) * 60
+    return datetime.fromtimestamp(s, tz=timezone.utc).strftime("%H:%M:%S")
+
+
+def utc_iso(t_ms):
+    """2026-10-19T05:00:00.000Z, whatever the locale."""
+    t_ms = int(t_ms)
+    return datetime.fromtimestamp(t_ms // 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".%03dZ" % (t_ms % 1000)
+
+
+def _when(t_ms, tz):
+    """The three ways every row carries its instant: Jalali day, Tehran clock, UTC."""
+    if t_ms is None:
+        return {"jalali": None, "time_local": None, "utc": None}
+    return {"jalali": jalali(local_day(t_ms, tz)), "time_local": local_time(t_ms, tz), "utc": utc_iso(t_ms)}
+
+
+def _json_or_none(text):
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError:
+        return text
+
+
+_EVENT_COLS = ("e.id", "e.t_ms", "e.local_day", "e.src", "e.boot", "e.seq", "e.kind", "k.title_fa", "e.category",
+               "e.cause", "c.title_fa", "e.severity", "e.subject", "e.fault_code", "f.name", "e.route", "e.req",
+               "e.armed", "e.gantry_enabled", "e.datum_set", "e.x_mm", "e.y_mm", "e.msg", "e.data")
+EVENT_FIELDS = ("id", "t_ms", "local_day", "src", "boot", "seq", "kind", "title_fa", "category", "cause", "cause_fa",
+                "severity", "subject", "fault_code", "fault_name", "route", "req", "armed", "gantry_enabled",
+                "datum_set", "x_mm", "y_mm", "msg", "data")
+_EVENT_FROM = (" FROM event e LEFT JOIN event_kind k ON k.kind = e.kind LEFT JOIN cause c ON c.cause = e.cause "
+               "LEFT JOIN fault_code f ON f.number = e.fault_code")
+
+
+def _event_where(from_ms=None, to_ms=None, cat=None, kind=None, severity=None, subject=None, q=None):
+    where, args = [], []
+    lo, hi = _opt_int(from_ms, "from_ms"), _opt_int(to_ms, "to_ms")
+    if lo is not None:
+        where.append("e.t_ms >= ?")
+        args.append(lo)
+    if hi is not None:
+        where.append("e.t_ms < ?")
+        args.append(hi)
+    cats = _as_list(cat)
+    bad = [c for c in cats if c not in CATEGORY_NAMES]
+    if bad:
+        raise ValueError("unknown category %s (one of %s)" % (", ".join(bad), ", ".join(CATEGORY_NAMES)))
+    kinds = _as_list(kind)
+    bad = [k for k in kinds if len(k) > 64 or not _KIND_RE.match(k)]
+    if bad:
+        raise ValueError("%r is not a kind name" % bad[0])
+    sevs = _as_list(severity)
+    bad = [s for s in sevs if s not in SEVERITIES]
+    if bad:
+        raise ValueError("unknown severity %s (one of %s)" % (", ".join(bad), ", ".join(SEVERITIES)))
+    for col, values in (("e.category", cats), ("e.kind", kinds), ("e.severity", sevs)):
+        if values:
+            where.append("%s IN (%s)" % (col, ",".join("?" * len(values))))
+            args += values
+    if subject:
+        if not isinstance(subject, str) or not _ITEM_RE.match(subject):
+            raise ValueError("subject %r is not a name like 'machine' or 'nozzle:3'" % (subject,))
+        where.append("e.subject = ?")
+        args.append(subject)
+    key = " ".join(normalize_search(q).split()) if q else ""
+    if key:
+        # One phrase, normalised like the stored text: 'نازل 3' finds 'نازل ۳'.
+        where.append("e.search LIKE ? ESCAPE '\\'")
+        args.append(_like(key))
+    return where, args
+
+
+def _event_dict(row, tz):
+    d = dict(zip(EVENT_FIELDS, row))
+    d.update(_when(d["t_ms"], tz))
+    d["data"] = _json_or_none(d["data"]) or {}
+    return d
+
+
+def events_page(conn, from_ms=None, to_ms=None, cat=None, kind=None, severity=None, subject=None, q=None,
+                before_t=None, before_id=None, limit=100):
+    """Events newest first, with their Persian titles joined: {events, next, limit}.
+
+    Paging is keyset on (t_ms, id): pass next's before_t and before_id for the page before this
+    one. from_ms is inclusive, to_ms exclusive. cat, kind and severity may each name several
+    values (a list, or comma-separated text). q is one phrase, found in the kind, its title, the
+    cause and its title, the subject, the message and the data, normalised (normalize_search)."""
+    where, args = _event_where(from_ms, to_ms, cat, kind, severity, subject, q)
+    bt, bi = _opt_int(before_t, "before_t"), _opt_int(before_id, "before_id")
+    if bt is not None and bi is not None:
+        where.append("(e.t_ms < ? OR (e.t_ms = ? AND e.id < ?))")
+        args += [bt, bt, bi]
+    elif bt is not None:
+        where.append("e.t_ms < ?")
+        args.append(bt)
+    elif bi is not None:
+        raise ValueError("before_id needs before_t: events are paged on (t_ms, id)")
+    n = _limit(limit, 100, EVENTS_MAX_LIMIT)
+    sql = ("SELECT " + ", ".join(_EVENT_COLS) + _EVENT_FROM + (" WHERE " + " AND ".join(where) if where else "")
+           + " ORDER BY e.t_ms DESC, e.id DESC LIMIT ?")
+    rows = conn.execute(sql, args + [n + 1]).fetchall()
+    tz = _tz(conn)
+    events = [_event_dict(r, tz) for r in rows[:n]]
+    nxt = {"before_t": events[-1]["t_ms"], "before_id": events[-1]["id"]} if len(rows) > n else None
+    return {"events": events, "next": nxt, "limit": n}
+
+
+def events_summary(conn, day):
+    """One Tehran day at a glance: stops by cause, the 10 most frequent refusals, counts by
+    category, runs left open, sessions that ended uncleanly, and the gaps in the record.
+
+    'stops' are the rows of v_stop (every severity-stop event except the stop.software
+    request, whose safe_state is the stop); the requests are counted apart."""
+    _check_day(day)
+    tz = _tz(conn)
+    lo = day_start_ms(day, tz)
+    hi = lo + 86_400_000
+    stops = [{"kind": k, "title_fa": t, "cause": c, "cause_fa": cf, "n": n} for k, t, c, cf, n in conn.execute(
+        "SELECT s.kind, k.title_fa, s.cause, c.title_fa, COUNT(*) FROM v_stop s LEFT JOIN event_kind k ON k.kind = s.kind "
+        "LEFT JOIN cause c ON c.cause = s.cause WHERE s.local_day = ? GROUP BY s.kind, s.cause ORDER BY 5 DESC, 1, 3",
+        (day,))]
+    refusals = [{"cause": c, "cause_fa": cf, "msg": m, "n": n, "last_t_ms": t} for c, cf, m, n, t in conn.execute(
+        "SELECT e.cause, c.title_fa, e.msg, COUNT(*), MAX(e.t_ms) FROM event e LEFT JOIN cause c ON c.cause = e.cause "
+        "WHERE e.local_day = ? AND e.kind IN ('refusal', 'request.forbidden') GROUP BY e.cause, e.msg "
+        "ORDER BY 4 DESC, 5 DESC LIMIT 10", (day,))]
+    categories = dict(conn.execute("SELECT category, COUNT(*) FROM event WHERE local_day = ? GROUP BY category", (day,)))
+    open_runs = [{"run_uid": u, "kind": k, "job_name": j, "started_ms": s} for u, k, j, s in conn.execute(
+        "SELECT run_uid, kind, job_name, started_ms FROM run WHERE local_day = ? AND end_state IS NULL "
+        "ORDER BY started_ms", (day,))]
+    unclean = [{"src": s, "boot": b, "started_ms": st, "last_ms": lm, "last_armed": la} for s, b, st, lm, la in conn.execute(
+        "SELECT src, boot, started_ms, last_ms, last_armed FROM boot WHERE finished = 1 AND closed = 0 "
+        "AND last_ms >= ? AND last_ms < ? ORDER BY last_ms", (lo, hi))]
+    gaps = {"journal_gap": 0, "missing_lines": 0, "log_gap": 0, "dropped": 0, "bad_lines": 0, "ended_armed": 0}
+    for kind, data_text in conn.execute(
+            "SELECT kind, data FROM event WHERE local_day = ? AND kind IN "
+            "('journal.gap', 'log.gap', 'journal.bad_line', 'session.ended_armed')", (day,)):
+        d = _json_or_none(data_text) or {}
+        if kind == "journal.gap":
+            gaps["journal_gap"] += 1
+            gaps["missing_lines"] += _int(d.get("missing")) or 0
+        elif kind == "log.gap":
+            gaps["log_gap"] += 1
+            gaps["dropped"] += _int(d.get("dropped")) or 0
+        elif kind == "journal.bad_line":
+            gaps["bad_lines"] += 1
+        else:
+            gaps["ended_armed"] += 1
+    stop_requests = conn.execute("SELECT COUNT(*) FROM event WHERE local_day = ? AND kind = 'stop.software'",
+                                 (day,)).fetchone()[0]
+    return {"day": day, "jalali": jalali(day), "stops": sum(s["n"] for s in stops), "stops_by_cause": stops,
+            "stop_requests": stop_requests, "top_refusals": refusals, "by_category": categories,
+            "open_runs": open_runs, "unclean_boots": unclean, "gaps": gaps}
+
+
+_RUN_COLS = ("run_uid", "kind", "job_name", "job_key", "panel", "started_ms", "finished_ms", "local_day", "end_state",
+             "boards", "placements", "active_s", "fid_s", "motion_s", "dwell_s", "max_move_s", "moves", "dist_mm",
+             "fiducials", "clean", "profile_key")
+
+
+def _run_kind(kind):
+    if kind in (None, ""):
+        return None
+    if kind not in RUN_KIND_FA:
+        raise ValueError("run kind must be one of %s" % ", ".join(RUN_KIND_FA))
+    return kind
+
+
+def runs(conn, from_ms=None, to_ms=None, kind=None, limit=500):
+    """Runs newest first, by the instant they started (or ended, for one never seen starting).
+    status is the end state, or 'open' for a run that has no end: still running, or never
+    closed because the page or the PC stopped first."""
+    where, args = [], []
+    lo, hi = _opt_int(from_ms, "from_ms"), _opt_int(to_ms, "to_ms")
+    if lo is not None:
+        where.append("COALESCE(started_ms, finished_ms) >= ?")
+        args.append(lo)
+    if hi is not None:
+        where.append("COALESCE(started_ms, finished_ms) < ?")
+        args.append(hi)
+    k = _run_kind(kind)
+    if k:
+        where.append("kind = ?")
+        args.append(k)
+    n = _limit(limit, 500, EXPORT_MAX_ROWS + 1)
+    rows = conn.execute("SELECT " + ", ".join(_RUN_COLS) + " FROM run" + (" WHERE " + " AND ".join(where) if where else "")
+                        + " ORDER BY COALESCE(started_ms, finished_ms) DESC, run_uid LIMIT ?", args + [n]).fetchall()
+    tz = _tz(conn)
+    out = []
+    for r in rows:
+        d = dict(zip(_RUN_COLS, r))
+        d["status"] = d["end_state"] or "open"
+        d.update(_when(d["started_ms"] if d["started_ms"] is not None else d["finished_ms"], tz))
+        out.append(d)
+    return out
+
+
+def parse_shifts(value):
+    """[{"name": "A", "start": "07:00"}, ...] -> [(name, start minute)] sorted by start time.
+    ValueError when the value is not one to six shifts with distinct names and start times."""
+    if not isinstance(value, list) or not 1 <= len(value) <= 6:
+        raise ValueError("shifts must be a list of 1 to 6 {name, start}")
+    out = []
+    for s in value:
+        if not isinstance(s, dict):
+            raise ValueError("a shift must be {name, start}")
+        name, start = s.get("name"), s.get("start")
+        if not isinstance(name, str) or not name.strip() or len(name) > 20:
+            raise ValueError("a shift name must be text of 1..20 characters")
+        m = _HHMM_RE.match(start) if isinstance(start, str) else None
+        if not m:
+            raise ValueError("shift %s: start must be HH:MM, got %r" % (name, start))
+        out.append((name.strip(), int(m.group(1)) * 60 + int(m.group(2))))
+    if len({n for n, _ in out}) != len(out) or len({m for _, m in out}) != len(out):
+        raise ValueError("shift names and start times must be distinct")
+    return sorted(out, key=lambda s: s[1])
+
+
+def shifts(conn):
+    """(shifts, source): setting 'shifts' when it is usable, else DEFAULT_SHIFTS. source says
+    which, so the report never presents a fallback as the owner's choice."""
+    default = parse_shifts([{"name": n, "start": s} for n, s in DEFAULT_SHIFTS])
+    value = get_setting(conn, "shifts")
+    if value is None:
+        return default, "default"
+    try:
+        return parse_shifts(value), "setting"
+    except ValueError as e:
+        return default, "default (setting 'shifts' not usable: %s)" % e
+
+
+def _day_name(day_no):
+    return (datetime(1970, 1, 1) + timedelta(days=int(day_no))).strftime("%Y-%m-%d")
+
+
+def shift_of(t_ms, shift_list, tz_offset_min=TZ_OFFSET_MIN):
+    """(production day, shift name) of an instant. A shift belongs to the local day it STARTED:
+    with A 07:00, B 15:00 and C 23:00, 02:00 on the 20th is shift C of the 19th. The production
+    day therefore starts with the first shift, and 06:59 still belongs to the day before."""
+    day_no, minute = divmod(int(t_ms) // 60_000 + int(tz_offset_min), 1440)
+    if minute < shift_list[0][1]:
+        return _day_name(day_no - 1), shift_list[-1][0]
+    name = shift_list[0][0]
+    for n, start in shift_list:
+        if start <= minute:
+            name = n
+    return _day_name(day_no), name
+
+
+def _hhmm(minute):
+    return "%02d:%02d" % divmod(int(minute), 60)
+
+
+def production_report(conn, day_from, day_to, group="day", kind="production"):
+    """Runs by production day (group='day') or by shift (group='shift'), day_from..day_to
+    inclusive, of one kind: 'production' or 'route_test', never mixed.
+
+    A run counts in the shift, and the production day, it STARTED in (shift_of); one never seen
+    starting counts where it ended. Only completed runs are counted in runs, boards, placements,
+    work time and the average per board. Cancelled runs and open runs (no end recorded) are
+    counted apart in every row and listed apart, with the shift each belongs to."""
+    _check_day(day_from, "from")
+    _check_day(day_to, "to")
+    if day_from > day_to:
+        raise ValueError("from %s is after to %s" % (day_from, day_to))
+    if group not in ("day", "shift"):
+        raise ValueError("group must be day or shift")
+    if kind not in RUN_KIND_FA:
+        raise ValueError("kind must be one of %s" % ", ".join(RUN_KIND_FA))
+    tz = _tz(conn)
+    sl, source = shifts(conn)
+    first = sl[0][1] * 60_000
+    lo = day_start_ms(day_from, tz) + first
+    hi = day_start_ms(day_to, tz) + 86_400_000 + first
+    starts = dict(sl)
+    groups, cancelled, opened = {}, [], []
+    for uid, job, st, fi, end, boards, placements, active, clean in conn.execute(
+            "SELECT run_uid, job_name, started_ms, finished_ms, end_state, boards, placements, active_s, clean FROM run "
+            "WHERE kind = ? AND COALESCE(started_ms, finished_ms) >= ? AND COALESCE(started_ms, finished_ms) < ? "
+            "ORDER BY COALESCE(started_ms, finished_ms), run_uid", (kind, lo, hi)):
+        t = st if st is not None else fi
+        day, shift = shift_of(t, sl, tz)
+        key = (day, shift if group == "shift" else None)
+        g = groups.setdefault(key, {"runs": 0, "boards": 0, "placements": 0, "active_s": 0.0, "clean_runs": 0,
+                                    "cancelled": 0, "open": 0})
+        if end == "completed":
+            g["runs"] += 1
+            g["boards"] += boards or 0
+            g["placements"] += placements or 0
+            g["active_s"] += active or 0.0
+            g["clean_runs"] += 1 if clean == 1 else 0
+        else:
+            g["cancelled" if end == "cancelled" else "open"] += 1
+            (cancelled if end == "cancelled" else opened).append(
+                {"run_uid": uid, "job_name": job, "started_ms": st, "finished_ms": fi, "day": day, "jalali": jalali(day),
+                 "shift": shift})
+    rows = []
+    for (day, shift), g in sorted(groups.items(), key=lambda kv: (kv[0][0], starts.get(kv[0][1], -1))):
+        start_min = starts[shift] if shift is not None else sl[0][1]
+        start_ms = day_start_ms(day, tz) + start_min * 60_000
+        g["active_s"] = round(g["active_s"], 3)
+        rows.append(dict({"day": day, "jalali": jalali(day), "shift": shift, "start_local": _hhmm(start_min),
+                          "start_ms": start_ms, "avg_board_s": round(g["active_s"] / g["boards"], 3) if g["boards"] else None},
+                         **g))
+    totals = {k: sum(r[k] for r in rows) for k in ("runs", "boards", "placements", "clean_runs", "cancelled", "open")}
+    totals["active_s"] = round(sum(r["active_s"] for r in rows), 3)
+    totals["avg_board_s"] = round(totals["active_s"] / totals["boards"], 3) if totals["boards"] else None
+    return {"group": group, "kind": kind, "kind_fa": RUN_KIND_FA[kind], "from": day_from, "to": day_to,
+            "shifts": [{"name": n, "start": _hhmm(m)} for n, m in sl], "shifts_source": source,
+            "day_starts_at": _hhmm(sl[0][1]), "rows": rows, "totals": totals, "cancelled_runs": cancelled,
+            "open_runs": opened, "note_fa": PRODUCTION_NOTE_FA}
+
+
+def _item_key(item):
+    head, _, num = item.partition(":")
+    return head, int(num) if num.isdigit() else -1, item
+
+
+def _shown(value, div):
+    v = round(float(value) / div, 3)
+    return int(v) if div == 1 and v.is_integer() else v
+
+
+def usage(conn):
+    """Every usage counter: lifetime total and the part since its last reset, in the unit its
+    row is shown in (gantry enabled time in hours), with Persian labels. A reset is a marker
+    (maintenance_action), never a zeroing: the lifetime total survives it.
+
+    since_reset counts from the start of the reset's UTC hour (since_reset_from_ms), as v_usage
+    does: up to an hour of use before the reset is in it. since_reset_note_fa says so, for
+    wherever the figure is shown."""
+    order = {m: i for i, m in enumerate(USAGE_METRICS)}
+    tz = _tz(conn)
+    out = []
+    for item, metric, total, since, last_reset in conn.execute(
+            "SELECT item, metric, total, since_reset, last_reset_ms FROM v_usage"):
+        label, unit, unit_fa, div = USAGE_METRICS.get(metric, (metric, "", "", 1))
+        head, _, num = item.partition(":")
+        out.append({"item": item, "metric": metric, "item_fa": USAGE_ITEMS_FA.get(head, head) + (" " + num if num else ""),
+                    "label_fa": label, "known": metric in USAGE_METRICS, "unit": unit, "unit_fa": unit_fa,
+                    "total": _shown(total, div), "since_reset": _shown(since, div), "last_reset_ms": last_reset,
+                    "since_reset_from_ms": last_reset - last_reset % 3_600_000 if last_reset is not None else None,
+                    "last_reset": _when(last_reset, tz) if last_reset is not None else None})
+    out.sort(key=lambda r: (order.get(r["metric"], len(order)), r["metric"], _item_key(r["item"])))
+    return {"rows": out, "note_fa": USAGE_NOTE_FA, "since_reset_note_fa": SINCE_RESET_NOTE_FA}
+
+
+_MEASUREMENT_COLS = ("uid", "event_id", "kind", "t_ms", "local_day", "label", "subject", "outcome", "verdict", "max_um",
+                     "mean_um", "noise_um", "um_per_px", "cycle_s", "distance_mm", "profile_key", "data", "imported_from")
+
+
+def measurements(conn, kind=None, limit=200, from_ms=None, to_ms=None):
+    """Measurements newest first: repeat tests, wobble tests and homings, failed and aborted
+    ones included."""
+    where, args = [], []
+    if kind not in (None, ""):
+        if kind not in MEASUREMENT_KINDS:
+            raise ValueError("measurement kind must be one of %s" % ", ".join(MEASUREMENT_KINDS))
+        where.append("kind = ?")
+        args.append(kind)
+    lo, hi = _opt_int(from_ms, "from_ms"), _opt_int(to_ms, "to_ms")
+    if lo is not None:
+        where.append("t_ms >= ?")
+        args.append(lo)
+    if hi is not None:
+        where.append("t_ms < ?")
+        args.append(hi)
+    n = _limit(limit, 200, EXPORT_MAX_ROWS + 1)
+    tz = _tz(conn)
+    out = []
+    for r in conn.execute("SELECT " + ", ".join(_MEASUREMENT_COLS) + " FROM measurement"
+                          + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY t_ms DESC, uid LIMIT ?",
+                          args + [n]):
+        d = dict(zip(_MEASUREMENT_COLS, r))
+        d["data"] = _json_or_none(d["data"])
+        d.update(_when(d["t_ms"], tz))
+        out.append(d)
+    return out
+
+
+def config_history(conn, file, path=None, prefix=None, limit=500):
+    """What changed in one configuration file: {changes, versions}.
+
+    changes are param_change rows newest first, old and new decoded (None where the value was
+    absent), for one path or every path that starts with prefix. versions are the distinct
+    contents seen, newest first; config_version returns one of them."""
+    if not isinstance(file, str) or not file:
+        raise ValueError("file is needed")
+    where, args = ["file = ?"], [file]
+    if path:
+        where.append("path = ?")
+        args.append(path)
+    if prefix:
+        where.append("path LIKE ? ESCAPE '\\'")
+        args.append(_like(prefix)[1:])
+    n = _limit(limit, 500, EXPORT_MAX_ROWS + 1)
+    tz = _tz(conn)
+    changes = []
+    for cid, eid, t, p, old, new in conn.execute(
+            "SELECT id, event_id, t_ms, path, old, new FROM param_change WHERE " + " AND ".join(where)
+            + " ORDER BY t_ms DESC, id DESC LIMIT ?", args + [n]):
+        d = {"id": cid, "event_id": eid, "t_ms": t, "file": file, "path": p, "old": _json_or_none(old),
+             "new": _json_or_none(new), "had_old": old is not None, "has_new": new is not None}
+        d.update(_when(t, tz))
+        changes.append(d)
+    versions = [dict({"sha256": s, "first_ms": f, "last_ms": la, "bytes": b, "event_id": e}, **_when(f, tz))
+                for s, f, la, b, e in conn.execute(
+                    "SELECT sha256, first_ms, last_ms, length(CAST(body AS BLOB)), event_id FROM config_snapshot "
+                    "WHERE file = ? ORDER BY first_ms DESC", (file,))]
+    return {"file": file, "changes": changes, "versions": versions}
+
+
+def config_version(conn, file, sha256):
+    """One recorded content of a configuration file, for restoring by hand, or None.
+
+    body is the same JSON values, pretty-printed: the sha256 names the file as it was read, and
+    the original bytes (spacing, key order) are not kept."""
+    row = conn.execute("SELECT body, first_ms, last_ms, event_id FROM config_snapshot WHERE file = ? AND sha256 = ?",
+                       (file, sha256)).fetchone()
+    if row is None:
+        return None
+    body = json.dumps(json.loads(row[0]), ensure_ascii=False, indent=2) + "\n"
+    return {"file": file, "sha256": sha256, "first_ms": row[1], "last_ms": row[2], "event_id": row[3], "body": body}
+
+
+def vcal_history(conn, kind=None, limit=200):
+    """Every change of vision-cal/active.json, newest first, with the record it pointed to when
+    the vision-cal index knows it: the history active.json alone cannot give."""
+    where, args = [], []
+    if kind:
+        where.append("a.kind = ?")
+        args.append(kind)
+    n = _limit(limit, 200, EXPORT_MAX_ROWS + 1)
+    tz = _tz(conn)
+    out = []
+    for eid, t, k, rid, prev, created, verdict, fsha, datum in conn.execute(
+            "SELECT a.event_id, a.t_ms, a.kind, a.record_id, a.previous_id, r.created_utc, r.verdict, r.file_sha256, "
+            "r.datum_id FROM vcal_activation a LEFT JOIN vcal_record r ON r.id = a.record_id"
+            + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY a.t_ms DESC, a.event_id DESC LIMIT ?",
+            args + [n]):
+        d = {"event_id": eid, "t_ms": t, "kind": k, "record_id": rid, "previous_id": prev, "indexed": created is not None
+             or verdict is not None or fsha is not None, "created_utc": created, "verdict": verdict,
+             "file_sha256": fsha, "datum_id": datum}
+        d.update(_when(t, tz))
+        out.append(d)
+    return out
+
+
+# ==========================================================================================
+# CSV export. UTF-8 with a BOM (Excel shows Persian only with it) and CRLF. The first line is
+# the fixed note, unless raw. Numbers are written raw; a text cell that Excel would read as a
+# formula gets a leading apostrophe.
+# ==========================================================================================
+
+CSV_VIEWS = ("events", "runs", "production", "usage", "measurements", "params")
+COL_JALALI, COL_TIME, COL_UTC = "تاریخ شمسی", "ساعت (تهران)", "UTC"
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+class TooManyRows(ValueError):
+    """An export over EXPORT_MAX_ROWS: refused, so that no file is silently cut short."""
+
+
+def csv_cell(v):
+    """One cell as text. Numbers raw ('-1.5', never "'-1.5"); text starting with = + - @ TAB or
+    CR gets a leading apostrophe; text is cut to what Excel keeps in a cell, and says so."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return "1" if v else "0"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v) if math.isfinite(v) else ""
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+    if len(s) > EXCEL_CELL_CHARS:
+        s = s[:EXCEL_CELL_CHARS] + "…"
+    if s.startswith(_FORMULA_START):
+        s = "'" + s
+    return s
+
+
+def _three(t_ms, tz):
+    w = _when(t_ms, tz)
+    return [w["jalali"], w["time_local"], w["utc"]]
+
+
+def _export_events(conn, f, tz):
+    head = [COL_JALALI, COL_TIME, COL_UTC, "شناسه", "رویداد", "نوع", "دسته", "علت", "شرح علت", "شدت", "موضوع",
+            "کد خطا", "نام کد خطا", "مسیر", "پیام سرور", "ARM", "درایو گانتری فعال", "مرجع ثبت‌شده", "X (mm)",
+            "Y (mm)", "منبع", "جلسه", "شماره", "داده"]
+    where, args = _event_where(f.get("from_ms"), f.get("to_ms"), f.get("cat"), f.get("kind"), f.get("severity"),
+                               f.get("subject"), f.get("q"))
+    rows = conn.execute("SELECT " + ", ".join(_EVENT_COLS) + _EVENT_FROM + (" WHERE " + " AND ".join(where) if where else "")
+                        + " ORDER BY e.t_ms, e.id LIMIT ?", args + [EXPORT_MAX_ROWS + 1]).fetchall()
+    out = []
+    for r in rows:
+        d = dict(zip(EVENT_FIELDS, r))
+        out.append(_three(d["t_ms"], tz) + [d["id"], d["title_fa"], d["kind"], d["category"], d["cause"], d["cause_fa"],
+                                            d["severity"], d["subject"], d["fault_code"], d["fault_name"], d["route"],
+                                            d["msg"], d["armed"], d["gantry_enabled"], d["datum_set"], d["x_mm"],
+                                            d["y_mm"], d["src"], d["boot"], d["seq"], d["data"]])
+    return head, out, []
+
+
+def _export_runs(conn, f, tz):
+    head = [COL_JALALI, COL_TIME, COL_UTC, "پایان (UTC)", "وضعیت", "نوع اجرا", "برنامهٔ برد", "پنل", "برد", "جای قطعه",
+            "زمان کار (ثانیه)", "زمان مارک‌خوانی (ثانیه)", "زمان حرکت (ثانیه)", "زمان مکث (ثانیه)",
+            "طولانی‌ترین حرکت (ثانیه)", "تعداد حرکت", "مسافت (mm)", "مارک‌ها", "بی‌وقفه", "پروفایل سرعت", "شناسهٔ اجرا"]
+    rs = runs(conn, f.get("from_ms"), f.get("to_ms"), f.get("kind"), limit=EXPORT_MAX_ROWS + 1)
+    out = []
+    for d in reversed(rs):
+        t = d["started_ms"] if d["started_ms"] is not None else d["finished_ms"]
+        out.append(_three(t, tz) + [utc_iso(d["finished_ms"]) if d["finished_ms"] is not None else None,
+                                    RUN_STATUS_FA[d["status"]], RUN_KIND_FA.get(d["kind"], d["kind"]), d["job_name"],
+                                    d["panel"], d["boards"], d["placements"], d["active_s"], d["fid_s"], d["motion_s"],
+                                    d["dwell_s"], d["max_move_s"], d["moves"], d["dist_mm"], d["fiducials"], d["clean"],
+                                    d["profile_key"], d["run_uid"]])
+    return head, out, [PRODUCTION_NOTE_FA]
+
+
+def _export_production(conn, f, tz):
+    if not f.get("from") or not f.get("to"):
+        raise ValueError("the production export needs from and to (days like 2026-10-19)")
+    rep = production_report(conn, f["from"], f["to"], f.get("group") or "day", f.get("kind") or "production")
+    head = [COL_JALALI, "تاریخ میلادی", COL_TIME, COL_UTC, "شیفت", "تعداد اجرا", "برد", "جای قطعه", "زمان کار (ثانیه)",
+            "میانگین هر برد (ثانیه)", "اجرای بی‌وقفه", "لغوشده", "ناتمام"]
+    out = []
+    for r in rep["rows"]:
+        out.append([r["jalali"], r["day"], local_time(r["start_ms"], tz), utc_iso(r["start_ms"]), r["shift"], r["runs"],
+                    r["boards"], r["placements"], r["active_s"], r["avg_board_s"], r["clean_runs"], r["cancelled"],
+                    r["open"]])
+    t = rep["totals"]
+    out.append(["جمع", None, None, None, None, t["runs"], t["boards"], t["placements"], t["active_s"], t["avg_board_s"],
+                t["clean_runs"], t["cancelled"], t["open"]])
+    note = ("%s روز تولید از ساعت %s (تهران) شروع می‌شود و هر اجرا در شیفت و روزی شمرده می‌شود که در آن شروع شد. "
+            "اجراهای لغوشده و ناتمام در جمع اجراها، بردها و زمان کار نیستند."
+            % (RUN_KIND_FA[rep["kind"]] + ":", rep["day_starts_at"]))
+    return head, out, [PRODUCTION_NOTE_FA, note]
+
+
+def _export_usage(conn, f, tz):
+    head = ["مورد", "شمارنده", "کل عمر", "از ابتدای ساعتِ آخرین صفر کردن", "واحد", COL_JALALI, COL_TIME, COL_UTC]
+    out = []
+    for r in usage(conn)["rows"]:
+        out.append([r["item_fa"], r["label_fa"], r["total"], r["since_reset"], r["unit_fa"]]
+                   + (_three(r["last_reset_ms"], tz) if r["last_reset_ms"] is not None else [None, None, None]))
+    return head, out, [USAGE_NOTE_FA + " تاریخ و ساعت هر ردیف، زمان آخرین صفر کردن آن است.", SINCE_RESET_NOTE_FA]
+
+
+def _export_measurements(conn, f, tz):
+    head = [COL_JALALI, COL_TIME, COL_UTC, "نوع", "برچسب", "موضوع", "نتیجه", "حکم", "بیشترین خطا (µm)",
+            "میانگین خطا (µm)", "نویز (µm)", "µm بر پیکسل", "زمان چرخه (ثانیه)", "مسافت (mm)", "پروفایل سرعت", "شناسه",
+            "داده"]
+    ms_ = measurements(conn, f.get("kind"), EXPORT_MAX_ROWS + 1, f.get("from_ms"), f.get("to_ms"))
+    out = []
+    for d in reversed(ms_):
+        out.append(_three(d["t_ms"], tz) + [MEASUREMENT_KIND_FA.get(d["kind"], d["kind"]), d["label"], d["subject"],
+                                            MEASUREMENT_OUTCOME_FA.get(d["outcome"], d["outcome"]), d["verdict"],
+                                            d["max_um"], d["mean_um"], d["noise_um"], d["um_per_px"], d["cycle_s"],
+                                            d["distance_mm"], d["profile_key"], d["uid"], d["data"]])
+    return head, out, []
+
+
+def _export_params(conn, f, tz):
+    head = [COL_JALALI, COL_TIME, COL_UTC, "فایل", "مسیر", "مقدار قبلی", "مقدار جدید", "شناسهٔ رویداد"]
+    where, args = [], []
+    if f.get("file"):
+        where.append("file = ?")
+        args.append(f["file"])
+    if f.get("path"):
+        where.append("path = ?")
+        args.append(f["path"])
+    out = []
+    for t, file, path, old, new, eid in conn.execute(
+            "SELECT t_ms, file, path, old, new, event_id FROM param_change" + (" WHERE " + " AND ".join(where) if where else "")
+            + " ORDER BY t_ms, id LIMIT ?", args + [EXPORT_MAX_ROWS + 1]):
+        out.append(_three(t, tz) + [file, path, _param_value(old), _param_value(new), eid])
+    return head, out, []
+
+
+def _param_value(text):
+    """A param_change old/new (JSON text) as a CSV cell's value: a number as a number, so Excel
+    sorts and sums it and a negative offset is never "'-0.05"; a text as its text; true, false
+    and null as JSON writes them; an object or a list as compact JSON. NULL (the path was not
+    there) is an empty cell."""
+    if text is None:
+        return None
+    try:
+        v = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(v, bool) or v is None:
+        return json.dumps(v)
+    return v
+
+
+_EXPORTS = {"events": _export_events, "runs": _export_runs, "production": _export_production, "usage": _export_usage,
+            "measurements": _export_measurements, "params": _export_params}
+
+
+def export_csv(conn, view, filters=None, raw=False):
+    """One view as CSV bytes, oldest row first: UTF-8 with a BOM, CRLF.
+
+    The first line is NOTE_FA (the not-a-safety-function note) and, for production, runs and
+    usage, the next lines are that view's own notes; raw=True leaves those lines out, for a
+    program to read. Every row carries «تاریخ شمسی», «ساعت (تهران)» and «UTC». filters are
+    the view's query: events take events_page's; runs from_ms, to_ms, kind; production from,
+    to, group, kind; measurements kind, from_ms, to_ms; params file, path. More than
+    EXPORT_MAX_ROWS rows raises TooManyRows: a shorter range is asked for, never a cut file."""
+    if view not in _EXPORTS:
+        raise ValueError("view must be one of %s" % ", ".join(CSV_VIEWS))
+    head, rows, notes = _EXPORTS[view](conn, dict(filters or {}), _tz(conn))
+    if len(rows) > EXPORT_MAX_ROWS:
+        raise TooManyRows("more than %d rows: choose a shorter range" % EXPORT_MAX_ROWS)
+    buf = io.StringIO()
+    w = csv.writer(buf, lineterminator="\r\n")
+    if not raw:
+        for note in [NOTE_FA] + notes:
+            w.writerow([csv_cell(note)])
+    w.writerow([csv_cell(h) for h in head])
+    for r in rows:
+        w.writerow([csv_cell(v) for v in r])
+    return b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
+
+
+# ==========================================================================================
+# Backups, retention, corruption recovery (journal plan section 9)
+# ==========================================================================================
+
+# The configuration files archived beside every database backup, relative to the code folder.
+# Evidence images (up to 2 GiB) are deliberately excluded: they are not configuration.
+CONFIG_FILES = ("machine-state.json", "nozzle-calibration.json", "nozzle-calibration.json.bak", "job.json",
+                "job.json.bak", "production-log.jsonl", "production-counters.json", "vision-cal/active.json")
+CONFIG_RECORDS_DIR = "vision-cal/records"     # every file in it
+
+_DAILY_RE = re.compile(r"^smt-(\d{8})-(\d{6})\.db$")
+_PREMIGRATION_RE = re.compile(r"^smt-premigration-v\d+-to-v\d+-(\d{8})-(\d{6})\.db$")
+_CONFIG_RE = re.compile(r"^config-(\d{8})\.zip$")
+
+
+class DataLock:
+    """journal.lock: one writer of smt.db at a time. The journal service holds it for its whole
+    life and the command line for one --rebuild or --backup-now; a second holder is refused
+    (acquire() is False) instead of waiting. The OS releases it when its process dies, so a
+    killed holder never leaves it stuck for long. On Windows (LockFile) that release comes when
+    the OS gets to it, not at once, so a holder started right after a kill may find it still
+    held: acquire(wait_s) tries again for that long. Not a safety function: it guards a file."""
+
+    def __init__(self, data_root):
+        self.path = os.path.join(data_root, LOCK_FILE)
+        self._f = None
+
+    def acquire(self, wait_s=0.0):
+        """True once the lock is held. wait_s > 0 tries again every 0.1 s for that long; the
+        command line passes 0 and says at once that the lock is held."""
+        deadline = time.monotonic() + max(0.0, float(wait_s))
+        while not self._try():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
+
+    def _try(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        f = open(self.path, "a+b")
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+        self._f = f
+        return True
+
+    def release(self):
+        f, self._f = self._f, None
+        if f is None:
+            return
+        try:
+            if os.name == "nt":
+                import msvcrt
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        finally:
+            f.close()
+
+
+def _code_root():
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+def _client():
+    """journal_client, from beside this file: python -I (the tests, the command line) leaves
+    this folder off sys.path."""
+    mod = sys.modules.get("journal_client")
+    if mod is not None:
+        return mod
+    try:
+        import journal_client
+        return journal_client
+    except ImportError:
+        spec = importlib.util.spec_from_file_location("journal_client", os.path.join(_code_root(), "journal_client.py"))
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["journal_client"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+
+
+def _emit(spool, data_root, events):
+    """Write the journal's own events [(kind, msg, data)] through its spool: the writer given,
+    else one of its own, closed at once (a file of its own, finished by its spool.close).
+
+    Returns "" or the error. A backup or a recovery never fails because its record could not
+    be written; the caller reports the error instead."""
+    if not events:
+        return ""
+    try:
+        if spool is not None:
+            for kind, msg, data in events:
+                spool.emit(kind, msg=msg, data=data)
+            return ""
+        w = _client().SpoolWriter(os.path.join(data_root, SPOOL_DIR), "journal")
+        try:
+            for kind, msg, data in events:
+                w.emit(kind, msg=msg, data=data)
+        finally:
+            w.close()
+        return ""
+    except Exception as e:
+        return "%s: %s" % (type(e).__name__, e)
+
+
+def _stamp_ms(ymd, hms="000000"):
+    return int(datetime.strptime(ymd + hms, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc).timestamp()) * 1000
+
+
+def list_backups(directory):
+    """Database backups in a folder, newest first: {name, path, kind ('daily' or
+    'premigration'), t_ms, sha256 (from the sidecar, or None)}. File names carry UTC."""
+    out = []
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return out
+    for n in names:
+        m = _DAILY_RE.match(n)
+        kind = "daily"
+        if not m:
+            m, kind = _PREMIGRATION_RE.match(n), "premigration"
+        if not m:
+            continue
+        p = os.path.join(directory, n)
+        out.append({"name": n, "path": p, "kind": kind, "t_ms": _stamp_ms(m.group(1), m.group(2)),
+                    "sha256": _read_sidecar(p)})
+    out.sort(key=lambda b: (b["t_ms"], b["kind"] == "daily", b["name"]), reverse=True)
+    return out
+
+
+def _keep(stamped, daily, monthly):
+    """stamped: [(name, 'YYYYMMDD', sort key)]. The newest of each of the `daily` most recent
+    days that have one, and of each of the `monthly` most recent months (None: every month)."""
+    by_day, by_month = {}, {}
+    for name, ymd, key in stamped:
+        if ymd not in by_day or key > by_day[ymd][0]:
+            by_day[ymd] = (key, name)
+        if ymd[:6] not in by_month or key > by_month[ymd[:6]][0]:
+            by_month[ymd[:6]] = (key, name)
+    keep = {by_day[d][1] for d in sorted(by_day, reverse=True)[:daily]}
+    months = sorted(by_month, reverse=True)
+    keep |= {by_month[m][1] for m in (months if monthly is None else months[:monthly])}
+    return keep
+
+
+def prune_backups(directory, keep=(), now_s=None, errors=None):
+    """Retention in one folder: database backups smt-YYYYMMDD-HHMMSS.db beyond the newest of
+    the 14 most recent days and of the 12 most recent months, and configuration archives
+    config-YYYYMMDD.zip beyond the 30 most recent days and the newest of every month, go with
+    their .sha256. Counted in days that HAVE a backup, so a machine left off for a month keeps
+    its last 14 all the same.
+
+    Never touched: names in keep (the backup just taken), pre-migration backups, any other
+    file. An unfinished .part of those names or of their sidecars is removed once it is
+    STALE_PART_S old (a crash left it). Returns the names removed.
+
+    A file that cannot be removed (on Windows: one another process holds open) is passed over
+    and the rest are still pruned. Its error goes to errors when a list is given, else the
+    first such error is raised once every other file was tried."""
+    try:
+        names = os.listdir(directory)
+    except OSError:
+        return []
+    now_s = time.time() if now_s is None else now_s
+    dbs = [(n, m.group(1), m.group(1) + m.group(2)) for n in names for m in [_DAILY_RE.match(n)] if m]
+    zips = [(n, m.group(1), m.group(1)) for n in names for m in [_CONFIG_RE.match(n)] if m]
+    keep = set(keep) | _keep(dbs, BACKUP_KEEP_DAILY, BACKUP_KEEP_MONTHLY) | _keep(zips, CONFIG_KEEP_DAILY, None)
+    removed, failed = [], []
+    for n, _, _ in dbs + zips:
+        if n in keep:
+            continue
+        try:
+            for p in (os.path.join(directory, n), os.path.join(directory, n + ".sha256")):
+                if os.path.exists(p):
+                    os.remove(p)
+        except OSError as e:
+            failed.append(e)
+            continue
+        removed.append(n)
+    for n in names:
+        base = n[:-5] if n.endswith(".part") else None
+        if base is not None and base.endswith(".sha256"):
+            base = base[:-7]
+        if base is not None and (_DAILY_RE.match(base) or _CONFIG_RE.match(base)):
+            p = os.path.join(directory, n)
+            try:
+                if now_s - os.path.getmtime(p) >= STALE_PART_S:
+                    os.remove(p)
+                    removed.append(n)
+            except OSError:
+                pass
+    if errors is not None:
+        errors.extend("%s: %s" % (type(e).__name__, e) for e in failed)
+    elif failed:
+        raise failed[0]
+    return sorted(removed)
+
+
+def _read_settled(path, tries=5):
+    """(bytes, parses, error) for one file. bytes is None when it is absent or unreadable, and
+    error then says why it was unreadable. A .json file that does not parse is read again a few
+    times: the server rewrites machine-state.json in place, and a read can land mid-write. A
+    read that is refused (on Windows a sharing or lock violation while another process writes,
+    or an antivirus scan) is tried again the same way. parses is None for a file that is not
+    .json."""
+    data, error = None, None
+    for i in range(tries):
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            return None, None, None
+        except OSError as e:
+            data, error = None, "%s: %s" % (type(e).__name__, e)
+            time.sleep(0.05 * (i + 1))
+            continue
+        if not path.endswith(".json"):
+            return data, None, None
+        try:
+            json.loads(data.decode("utf-8-sig"))
+            return data, True, None
+        except ValueError:
+            time.sleep(0.05 * (i + 1))
+    if data is None:
+        return None, None, error
+    return data, False, None
+
+
+def _config_zip(code_root, directory, t_ms):
+    """config-YYYYMMDD.zip of CONFIG_FILES and vision-cal/records, with a MANIFEST of each
+    member's sha256 (sha256sum -c reads it), checked after writing, fsynced, with a sidecar."""
+    name = "config-%s.zip" % _utc_stamp(t_ms)[:8]
+    dest = os.path.join(directory, name)
+    part = dest + ".part"
+    rels = list(CONFIG_FILES)
+    rdir = os.path.join(code_root, *CONFIG_RECORDS_DIR.split("/"))
+    try:
+        rels += sorted(CONFIG_RECORDS_DIR + "/" + n for n in os.listdir(rdir) if os.path.isfile(os.path.join(rdir, n)))
+    except OSError:
+        pass
+    members, absent, torn, unreadable = [], [], [], []
+    for rel in rels:
+        p = os.path.join(code_root, *rel.split("/"))
+        data, parses, error = _read_settled(p)
+        if error is not None:
+            unreadable.append((rel, error))     # listed in the MANIFEST; the rest are still kept
+            continue
+        if data is None:
+            absent.append(rel)
+            continue
+        if parses is False:
+            torn.append(rel)
+        try:
+            mtime = time.gmtime(os.path.getmtime(p))
+        except OSError:
+            mtime = time.gmtime(t_ms / 1000.0)
+        members.append((rel, data, tuple(mtime[:6]) if mtime.tm_year >= 1980 else (1980, 1, 1, 0, 0, 0)))
+    manifest = ["# SMT configuration archive, %s. sha256 of each file as it was read; check with sha256sum -c MANIFEST."
+                % utc_iso(t_ms)]
+    manifest += ["%s  %s" % (hashlib.sha256(data).hexdigest(), rel) for rel, data, _ in members]
+    manifest += ["# absent: %s" % rel for rel in absent]
+    manifest += ["# not valid JSON when read (kept as read): %s" % rel for rel in torn]
+    manifest += ["# unreadable, not archived (%s): %s" % (error, rel) for rel, error in unreadable]
+    os.makedirs(directory, exist_ok=True)
+    try:
+        with zipfile.ZipFile(part, "w", zipfile.ZIP_DEFLATED) as z:
+            for rel, data, dt in members:
+                zi = zipfile.ZipInfo(rel, date_time=dt)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(zi, data)
+            z.writestr("MANIFEST", ("\n".join(manifest) + "\n").encode("utf-8"))
+        with zipfile.ZipFile(part) as z:
+            bad = z.testzip()
+            if bad is not None:
+                raise ValueError("member %s of the archive does not read back" % bad)
+            for rel, data, _ in members:
+                if hashlib.sha256(z.read(rel)).hexdigest() != hashlib.sha256(data).hexdigest():
+                    raise ValueError("member %s of the archive does not match its MANIFEST line" % rel)
+        sha = _sha256_file(part, fsync=True)
+        _install(part, dest, sha)
+    except BaseException:
+        _remove_quietly(part)
+        raise
+    return {"name": name, "path": dest, "sha256": sha, "files": [rel for rel, _, _ in members], "absent": absent,
+            "not_json": torn, "unreadable": [rel for rel, _ in unreadable]}
+
+
+def _copy_verified(src, directory, expect_sha):
+    """Copy src (and its .sha256) into directory as a .part, read the copy back, and keep it
+    only when its sha256 is expect_sha."""
+    name = os.path.basename(src)
+    dest = os.path.join(directory, name)
+    part = dest + ".part"
+    try:
+        shutil.copyfile(src, part)
+        got = _sha256_file(part, fsync=True)
+        if got != expect_sha:
+            raise ValueError("the copy of %s reads back as %s, not %s" % (name, got, expect_sha))
+        _install(part, dest, expect_sha)
+    except BaseException:
+        _remove_quietly(part)
+        raise
+    return name
+
+
+def _free_bytes(path):
+    p = os.path.abspath(path)
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
+
+
+def _drive(path):
+    d = os.path.splitdrive(os.path.abspath(path))[0]
+    return d or os.path.abspath(path)
+
+
+def backup_now(conn_factory=None, data_root=None, code_root=None, mirror_dir=None, spool=None, t_ms=None,
+               min_free_bytes=MIN_FREE_BYTES):
+    """One backup, journal plan section 9 steps 1 to 8. Returns a report; never raises for a
+    failed stage, which is recorded instead.
+
+      0. Below min_free_bytes free on the data drive, nothing is written (disk_critical).
+      1-5. smt.db is copied from a read-only connection (conn_factory(), default
+         read_only_connection) to backup/smt-YYYYMMDD-HHMMSS.db.part; the copy must pass
+         quick_check and carry application_id 'SMTJ' and the source's user_version; it is
+         fsynced, renamed, and only then given its .sha256 (verified_backup, _install).
+      6. config-YYYYMMDD.zip of the configuration files, with its MANIFEST, even when step 1-5
+         failed: those files are worth keeping on their own. A file that stays unreadable
+         (a sharing violation) is named in the MANIFEST and is a 'config' failure, and the
+         others are still archived.
+      7. Both are copied to mirror_dir when one is named, each read back and checked against
+         its sha256. A named folder that is not there is a failure (mirror_missing); it is
+         never created, because a missing USB stick is not a place to make one. No folder named
+         is a warning (mirror_unset): the backups then live on one disk.
+         Retention (prune_backups) runs in backup/ and, once the copies are there, in the
+         mirror; a file it cannot remove is a 'retention' failure, never a missing mirror.
+      8. backup.done when the database copy was verified, and backup.failed {stage, error} for
+         each stage that failed, through the journal's spool (spool, or a writer of its own).
+
+    File names carry the UTC time of t_ms (default now), so a test can inject a clock."""
+    code_root = code_root or _code_root()
+    data_root = data_root or _client().data_root(code_root)
+    t = now_ms() if t_ms is None else int(t_ms)
+    db_path = os.path.join(data_root, DB_FILE)
+    bdir = os.path.join(data_root, BACKUP_DIR)
+    report = {"ok": False, "t_ms": t, "file": None, "path": None, "sha256": None, "bytes": None, "user_version": None,
+              "config_zip": None, "mirror": None, "pruned": [], "failures": [], "warnings": [], "free_bytes": None,
+              "spool_error": ""}
+
+    def fail(stage, error):
+        report["failures"].append({"stage": stage, "error": error})
+
+    free = _free_bytes(data_root)
+    report["free_bytes"] = free
+    if free is not None and free < min_free_bytes:
+        fail("disk_space", "%d MB free on %s, below the %d MB a backup needs"
+             % (free // 1048576, _drive(data_root), min_free_bytes // 1048576))
+        report["warnings"].append(warning("disk_critical", d=_drive(data_root)))
+    else:
+        made = []
+        if not os.path.isfile(db_path):
+            fail("db", "there is no database at %s" % db_path)
+        else:
+            try:
+                conn = (conn_factory or (lambda: read_only_connection(db_path)))()
+            except sqlite3.Error as e:
+                fail("open", "%s: %s" % (type(e).__name__, e))
+            else:
+                try:
+                    uv = conn.execute("PRAGMA user_version").fetchone()[0]
+                    if uv < 1:
+                        raise BackupFailed("db", "the database has no schema yet (user_version 0)")
+                    b = verified_backup(conn, os.path.join(bdir, "smt-%s.db" % _utc_stamp(t)), expect_user_version=uv)
+                    report.update(ok=True, file=os.path.basename(b["path"]), path=b["path"], sha256=b["sha256"],
+                                  bytes=b["bytes"], user_version=uv)
+                    made.append((b["path"], b["sha256"]))
+                except BackupFailed as e:
+                    fail(e.stage, e.error)
+                except sqlite3.Error as e:
+                    fail("open", "%s: %s" % (type(e).__name__, e))
+                finally:
+                    conn.close()
+        try:
+            z = _config_zip(code_root, bdir, t)
+            report["config_zip"] = {k: z[k] for k in ("name", "sha256", "files", "absent", "not_json", "unreadable")}
+            made.append((z["path"], z["sha256"]))
+            if z["unreadable"]:
+                # The archive is kept, but it is missing a file: backup.failed says which.
+                fail("config", "unreadable, not archived: %s" % ", ".join(z["unreadable"]))
+        except (OSError, ValueError, zipfile.BadZipFile) as e:
+            fail("config", "%s: %s" % (type(e).__name__, e))
+        keep = [os.path.basename(p) for p, _ in made]
+        if mirror_dir:
+            m = {"dir": mirror_dir, "ok": False, "files": [], "error": ""}
+            report["mirror"] = m
+            if not os.path.isdir(mirror_dir):
+                m["error"] = "the folder is not there"
+                fail("mirror", "%s: %s" % (mirror_dir, m["error"]))
+                report["warnings"].append(warning("mirror_missing", مسیر=mirror_dir))
+            else:
+                try:
+                    for p, sha in made:
+                        m["files"].append(_copy_verified(p, mirror_dir, sha))
+                    m["ok"] = True
+                except (OSError, ValueError) as e:
+                    m["error"] = "%s: %s" % (type(e).__name__, e)
+                    fail("mirror", m["error"])
+                    report["warnings"].append(warning("mirror_missing", مسیر=mirror_dir))
+                if m["ok"]:
+                    # Retention in the mirror is its own stage: a file it cannot remove says
+                    # nothing about whether the copies reached the mirror.
+                    errs = []
+                    report["pruned"] += [os.path.join("mirror", n) for n in prune_backups(mirror_dir, keep, errors=errs)]
+                    for e in errs:
+                        fail("retention", "mirror %s: %s" % (mirror_dir, e))
+        else:
+            report["warnings"].append(warning("mirror_unset"))
+        errs = []
+        report["pruned"] = prune_backups(bdir, keep, errors=errs) + report["pruned"]
+        for e in errs:
+            fail("retention", e)
+    events = []
+    if report["ok"]:
+        events.append(("backup.done", "verified backup %s" % report["file"],
+                       {"file": report["file"], "sha256": report["sha256"], "bytes": report["bytes"],
+                        "user_version": report["user_version"],
+                        "config_zip": report["config_zip"]["name"] if report["config_zip"] else None,
+                        "config_files": len(report["config_zip"]["files"]) if report["config_zip"] else 0,
+                        "mirror": {k: report["mirror"][k] for k in ("dir", "ok", "error")} if report["mirror"] else None,
+                        "pruned": len(report["pruned"]), "free_mb": free // 1048576 if free is not None else None}))
+    for f in report["failures"]:
+        events.append(("backup.failed", "backup stage %s failed: %s" % (f["stage"], f["error"]),
+                       {"stage": f["stage"], "error": f["error"], "file": report["file"]}))
+    report["spool_error"] = _emit(spool, data_root, events)
+    return report
+
+
+def check_db(path):
+    """PRAGMA quick_check on a database file, read-only: (True, 'ok'), (False, why) for a
+    damaged file or one that is not a database, (None, why) when it could not be checked (no
+    file, locked): not a verdict either way."""
+    if not os.path.isfile(path):
+        return None, "there is no file at %s" % path
+    try:
+        _header(path)
+        c = _open_read_only(path)
+        try:
+            rows = [r[0] for r in c.execute("PRAGMA quick_check").fetchall()]
+        finally:
+            c.close()
+    except sqlite3.OperationalError as e:
+        if "malformed" in str(e) or "not a database" in str(e):
+            return False, str(e)
+        return None, str(e)
+    except sqlite3.DatabaseError as e:
+        return False, str(e)
+    return rows == ["ok"], "; ".join(rows[:5])
+
+
+def _restore(b, db_path):
+    """Copy backup b over db_path when it still is what its sidecar says, and a database this
+    software may write. None when restored, else why not."""
+    if not b["sha256"]:
+        return "it has no readable .sha256 sidecar"
+    part = db_path + ".part"
+    try:
+        h = hashlib.sha256()
+        with open(b["path"], "rb") as src, open(part, "wb") as dst:
+            for block in iter(lambda: src.read(1 << 20), b""):
+                h.update(block)
+                dst.write(block)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if h.hexdigest() != b["sha256"]:
+            raise ValueError("its sha256 is %s, not %s as its sidecar says" % (h.hexdigest(), b["sha256"]))
+        c = _open_read_only(part)
+        try:
+            qc = [r[0] for r in c.execute("PRAGMA quick_check").fetchall()]
+            app = c.execute("PRAGMA application_id").fetchone()[0]
+            uv = c.execute("PRAGMA user_version").fetchone()[0]
+        finally:
+            c.close()
+        if qc != ["ok"]:
+            raise ValueError("quick_check: %s" % "; ".join(qc[:5]))
+        if app != APPLICATION_ID:
+            raise ValueError("application_id %d is not 'SMTJ'" % app)
+        if not 1 <= uv <= SCHEMA_VERSION:
+            raise ValueError("user_version %d: made by %s" % (uv, "a newer version" if uv > SCHEMA_VERSION else "nothing"))
+        for ext in ("-wal", "-shm"):
+            _remove_quietly(part + ext)          # the read-only check may have left them
+        os.replace(part, db_path)
+        _fsync_dir(os.path.dirname(os.path.abspath(db_path)))
+    except (OSError, ValueError, sqlite3.Error) as e:
+        for ext in ("", "-wal", "-shm"):
+            _remove_quietly(part + ext)
+        return "%s: %s" % (type(e).__name__, e) if not isinstance(e, ValueError) else str(e)
+    return None
+
+
+def recover(data_root, code_root=None, spool=None, faults_path=None, t_ms=None, use_backups=True, reason="corrupt",
+            read_max=READ_MAX_BYTES):
+    """Replace smt.db (journal plan section 9, Corruption), and say so. Returns a report.
+
+    The caller has stopped ingesting and closed every connection to smt.db: journal_service
+    does, and the command line holds journal.lock.
+
+      1. smt.db and its -wal, -shm and -journal are renamed to smt.db.corrupt-<utc> (with the
+         same endings), or smt.db.before-rebuild-<utc> for a rebuild asked for by hand, and
+         kept. The side files go first, so a stale WAL can never be applied to the new file.
+      2. The newest backup (daily or pre-migration) whose sha256 still matches its sidecar and
+         that passes quick_check is copied in; one made by a newer version is passed over. With
+         use_backups=False or no usable backup, a new database is made instead.
+      3. The spools and production-log.jsonl are replayed from the restored backup's own
+         cursors, which is exact; or from the start, for a new database.
+      4. db.recovered goes into the journal's spool (spool, or a writer of its own). It reaches
+         the database at the next ingest pass, so the rows replayed here are exactly the ones
+         the spools hold.
+    """
+    code_root = code_root or _code_root()
+    t = now_ms() if t_ms is None else int(t_ms)
+    db = os.path.join(data_root, DB_FILE)
+    label = "corrupt" if reason == "corrupt" else "before-rebuild"
+    report = {"reason": reason, "kept": [], "backup": None, "rejected": [], "rebuilt": False, "events": 0,
+              "derived": 0, "bad_lines": 0, "passes": 0, "warning": None, "spool_error": ""}
+    stamp, n = _utc_stamp(t), 1
+    while any(os.path.exists(db + ".%s-%s" % (label, stamp) + ext) for ext in ("", "-wal", "-shm", "-journal")):
+        n += 1
+        stamp = "%s-%d" % (_utc_stamp(t), n)
+    for ext in ("-journal", "-wal", "-shm", ""):
+        if os.path.exists(db + ext):
+            dest = db + ".%s-%s" % (label, stamp) + ext
+            os.rename(db + ext, dest)
+            report["kept"].append(os.path.basename(dest))
+    report["kept"].reverse()
+    if use_backups:
+        for b in list_backups(os.path.join(data_root, BACKUP_DIR)):
+            why = _restore(b, db)
+            if why is None:
+                report["backup"] = {"name": b["name"], "sha256": b["sha256"], "t_ms": b["t_ms"]}
+                break
+            report["rejected"].append({"name": b["name"], "why": why})
+    report["rebuilt"] = report["backup"] is None
+    conn, info = open_db(db, faults_path, t_ms=t)
+    if conn is None or info["state"] != "ok":
+        if conn is not None:
+            conn.close()
+        raise sqlite3.DatabaseError("the new smt.db did not open for writing: %s" % info)
+    try:
+        while report["passes"] < REPLAY_MAX_PASSES:
+            st = ingest_once(conn, data_root, code_root, t_ms=t, read_max=read_max)
+            report["passes"] += 1
+            for k in ("events", "derived", "bad_lines"):
+                report[k] += st.get(k, 0)
+            if not st.get("progress"):
+                break
+    finally:
+        conn.close()
+    kept = report["kept"][0] if report["kept"] else ""
+    if reason == "corrupt":
+        if report["backup"]:
+            bt = report["backup"]["t_ms"]
+            report["warning"] = warning("db_recovered", تاریخ="%s %s" % (jalali(local_day(bt)), local_time(bt)), نام=kept)
+        else:
+            report["warning"] = warning("db_rebuilt", نام=kept)
+    if report["backup"]:
+        msg = "smt.db was replaced by backup %s and the spools were replayed from its cursors" % report["backup"]["name"]
+    else:
+        msg = "smt.db was rebuilt from every spool file and production-log.jsonl"
+    report["spool_error"] = _emit(spool, data_root, [("db.recovered", msg, {
+        "reason": reason, "backup": report["backup"]["name"] if report["backup"] else None,
+        "backup_sha256": report["backup"]["sha256"] if report["backup"] else None,
+        "backup_t_ms": report["backup"]["t_ms"] if report["backup"] else None, "kept": report["kept"],
+        "rejected": report["rejected"], "events_replayed": report["events"], "bad_lines": report["bad_lines"]})])
+    return report
+
+
+# ==========================================================================================
+# Command line: --check-spool FILE (producers' tests), --dump-kinds (the page's test),
+# --rebuild and --backup-now (by hand, with SMT Studio closed)
 # ==========================================================================================
 
 def check_spool(path):
@@ -1736,18 +3229,62 @@ def _print_json(obj):
     sys.stdout.flush()
 
 
+def _mirror_setting(db_path):
+    """backup_mirror_dir from the journal's settings, read-only; None when unset or unreadable."""
+    if not os.path.isfile(db_path):
+        return None
+    try:
+        c = read_only_connection(db_path)
+        try:
+            value = get_setting(c, "backup_mirror_dir")
+        finally:
+            c.close()
+    except sqlite3.Error:
+        return None
+    return value if isinstance(value, str) and value.strip() else None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description="SMT journal store. A record, not a safety function.")
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--check-spool", metavar="FILE", help="validate one spool file; exit 0 when every line is good")
     g.add_argument("--dump-kinds", action="store_true", help="print the kinds, causes and warnings as JSON")
+    g.add_argument("--rebuild", action="store_true",
+                   help="rebuild smt.db from every spool file and production-log.jsonl; the old file is kept as "
+                        "smt.db.before-rebuild-<utc>. Close SMT Studio first")
+    g.add_argument("--backup-now", action="store_true",
+                   help="take a verified backup of smt.db and the configuration files now. Close SMT Studio first; "
+                        "while it runs, use the page's backup button")
+    p.add_argument("--data-root", metavar="DIR", help="default: SMT_DATA_ROOT, else <code folder>/data")
+    p.add_argument("--code-root", metavar="DIR", help="default: the folder this file is in")
+    p.add_argument("--mirror", metavar="DIR", help="--backup-now: second folder (default: setting backup_mirror_dir)")
     a = p.parse_args(argv)
     if a.dump_kinds:
         _print_json(dump_kinds())
         return 0
-    report = check_spool(a.check_spool)
-    _print_json(report)
-    return 0 if report["ok"] else 1
+    if a.check_spool:
+        report = check_spool(a.check_spool)
+        _print_json(report)
+        return 0 if report["ok"] else 1
+    code_root = os.path.abspath(a.code_root) if a.code_root else _code_root()
+    data_root = os.path.abspath(a.data_root) if a.data_root else _client().data_root(code_root)
+    lock = DataLock(data_root)
+    if not lock.acquire():
+        # Exit 3, the journal's "another instance holds the lock", and nothing written.
+        _print_json({"ok": False, "error": "%s is held: the journal service (SMT Studio) or another command is "
+                                           "using this data folder. Close SMT Studio first." % lock.path})
+        return 3
+    try:
+        if a.rebuild:
+            report = recover(data_root, code_root, use_backups=False, reason="rebuild")
+            _print_json(report)
+            return 0
+        mirror = a.mirror if a.mirror is not None else _mirror_setting(os.path.join(data_root, DB_FILE))
+        report = backup_now(None, data_root, code_root, mirror)
+        _print_json(report)
+        return 0 if report["ok"] and not report["failures"] else 1
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":

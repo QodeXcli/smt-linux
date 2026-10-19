@@ -42,7 +42,10 @@ $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-St
     'Write-Journal', 'Invoke-Stop', 'Add-StopFrame', 'Send-StopFrame', 'Get-MonoMs',
     'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
     # production-cycle plan step 6: Test-StopRequested asks it whether a request is a STOP
-    'Test-IsStopRequest'
+    'Test-IsStopRequest',
+    # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
+    'Take-OneCompletedRequest', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest',
+    'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest', 'Write-JournalForbidden'
 $fnAsts = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'

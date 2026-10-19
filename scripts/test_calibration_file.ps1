@@ -66,6 +66,8 @@ function Sync-Hardware-State { }
 function Wait-AxesIdle([int]$timeoutMs) { return $true }
 # The bottom-camera move waits with STOP served (production-cycle plan step 6); here the gantry arrives.
 function Wait-GantryServingStop([int]$timeoutMs, [string]$busy, [string]$what) { $script:idleWaitOutcome = "idle"; return "" }
+# The move checks for a STOP before the light and before the nozzle moves (production-cycle plan step 7); none arrives here.
+function Test-StopRequested { return $false }
 function Get-HeadBoardProblem { return "" }
 function Enter-SafeState([string]$reason) { [void]$script:sent.Add("SAFE:$reason") }
 function Test-GantryReady { return $true }

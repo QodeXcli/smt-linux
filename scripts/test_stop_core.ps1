@@ -673,14 +673,23 @@ $texts = @(
     @("SAFE STATE: ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving.", 'ZMC connection lost - machine disarmed'),
     @("SAFE STATE: ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving.", 'ZMC stopped answering - machine disarmed'),
     @("SAFE STATE: ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again.", 'ZMC program restarted \(controller reboot\?\) - machine disarmed'),
-    @("SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), then RAPIDSTOP(2) and WDOG=0 to the ZMC. WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving.", '^SOFTWARE STOP: ')
+    @("SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), then RAPIDSTOP(2) and WDOG=0 to the ZMC. WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving.", '^SOFTWARE STOP: '),
+    # Production-cycle plan step 6 and 7 (review): the busy and purge refusals and the superseded
+    # refusal. Their Persian entries name the STOP button rather than the E-Stop, so the E-Stop
+    # assertion does not apply to them (the fifth element is $false).
+    @("Busy: the gantry is parking. Only STOP is served until it finishes.", 'Busy: the gantry is parking', $false),
+    @("Busy: the gantry is moving to the bottom camera. Only STOP is served until it finishes.", 'Busy: the gantry is moving to the bottom camera', $false),
+    @("Busy: the gantry is purging. Only STOP is served until it finishes.", 'Busy: the gantry is purging', $false),
+    @("Purge ms must be a whole number from 20 to 300 - nothing was sent.", 'Purge ms must be', $false),
+    @("Superseded by a STOP that arrived after it - nothing was done.", 'Superseded by a STOP', $false)
 )
 $wrong = @()
 foreach ($t in $texts) {
+    $needEStop = $(if ($t.Count -gt 2) { [bool]$t[2] } else { $true })
     $first = $entries | Where-Object { $_.rx.IsMatch($t[0]) } | Select-Object -First 1
-    if ($null -eq $first -or $first.pattern -ne $t[1] -or $first.text -notmatch '[؀-ۿ]' -or $first.text -notmatch 'E-Stop') { $wrong += $t[0] }
+    if ($null -eq $first -or $first.pattern -ne $t[1] -or $first.text -notmatch '[؀-ۿ]' -or ($needEStop -and $first.text -notmatch 'E-Stop')) { $wrong += $t[0] }
 }
-Check ($entries.Count -ge 40 -and $wrong.Count -eq 0) "the page shows its own Persian entry, naming the E-Stop, for each new text a stop leaves in last ($($entries.Count) entries read)"
+Check ($entries.Count -ge 40 -and $wrong.Count -eq 0) "the page shows its own Persian entry, naming the E-Stop where a stop leaves it in last, for each new text a stop, a busy refusal, a purge refusal or a superseded refusal shows ($($entries.Count) entries read)"
 foreach ($w in $wrong) { "      not shown right: $w" }
 # The texts the server sets are the ones tried above.
 $srcText = [System.IO.File]::ReadAllText($serverPath)

@@ -1,7 +1,10 @@
-﻿# Offline test of the request drain in webui-server.ps1 (production-cycle plan step 7). The
-# server is busy for 300 ms while 20 status polls and then one STOP queue up; the drain takes
-# them all in one pass and serves the STOP first, in every trial. Real HTTP on localhost:18744,
-# with Get-ReadyRequests and Test-IsStopRequest taken from webui-server.ps1. Moves nothing.
+﻿# Offline test of the request batch in webui-server.ps1 (production-cycle plan step 7). The
+# server is busy for 300 ms while 20 status polls and then one STOP queue up; one pass takes
+# them all and the STOP is served first, in every trial. Real HTTP on localhost:18744, with
+# Get-ReadyRequests and the functions it queues through taken from webui-server.ps1. Moves nothing.
+# ⚠ The serve loop below is a COPY of the main loop's drain, not the server's own: the server's loop
+# is run for real by test_main_loop_tick.ps1 and test_stop_order.ps1. What this test checks is the
+# order Get-ReadyRequests leaves the queue in, which is what the copy serves.
 #
 #   pwsh -NoProfile -File scripts/test_stop_first.ps1
 param(
@@ -18,11 +21,14 @@ Add-Type -AssemblyName System.Net.Http
 $t = $null; $e = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$t, [ref]$e)
 $top = $ast.EndBlock.Statements
-$fnNames = 'Test-IsStopRequest', 'Get-ReadyRequests'
-$defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+# Get-ReadyRequests queues through these (production-cycle plan step 7, review): each STOP-first rule,
+# refusal and listener take that the batch uses.
+$fnNames = 'Test-IsStopRequest', 'Get-ReadyRequests', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest', 'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest'
+$matched = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $_.Name })
+$defs = ($matched | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'pendingCtx', 'readyRest', 'readyMax'
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains ($_.Left.VariablePath.UserPath -replace "^script:", "") } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
-if (($defs -split 'function ').Count -ne 3 -or ($state -split '\n').Count -lt 3) { "FAIL could not extract the drain from $Server"; exit 1 }
+if ($matched.Count -ne $fnNames.Count -or ($state -split '\n').Count -lt 3) { "FAIL could not extract the drain from $Server"; exit 1 }
 $listener = $null
 . ([scriptblock]::Create($defs)); . ([scriptblock]::Create($state))
 

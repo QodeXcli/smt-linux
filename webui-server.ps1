@@ -667,14 +667,19 @@ $zmcHandle = [IntPtr]::Zero
 $controllerConnected = $false
 [void](Try-ConnectZmc)
 
+# The ZMC's answer to a command. A call waits up to 1000 ms, or what a wait has set in $script:zmcCallTimeoutMs
+# for its poll (Wait-IdleServingStop sets 100 ms; null otherwise).
+$script:zmcCallTimeoutMs = $null
 # The answer is the same whatever the return code. A non-zero code, or a call that throws, is
 # recorded (zmc.execute_error, at most one per command head every 10 s) and changes nothing
 # else; a command answered with 0 is never recorded.
 function Zmc-Exec([string]$cmd) {
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
+    $timeoutMs = 1000
+    if ($null -ne $script:zmcCallTimeoutMs) { $timeoutMs = [int]$script:zmcCallTimeoutMs }
     try {
         $sb = New-Object System.Text.StringBuilder 1024
-        $r = [ZmcHardware]::ZMC_Execute($zmcHandle, $cmd, 1000, $sb, 1024)
+        $r = [ZmcHardware]::ZMC_Execute($zmcHandle, $cmd, $timeoutMs, $sb, 1024)
         if ($r -ne 0) { Write-JournalZmcError $cmd $r "" }
         return $sb.ToString().Trim()
     } catch {
@@ -2317,8 +2322,9 @@ function Get-HomeCtrlDir([string]$axis) {
 # head board's Z lifts (the effect of 106r is unproven).
 $script:pendingCtx = $null
 # The requests the main loop has taken and not yet served, in the order it serves them: a STOP or
-# disarm first (Get-ReadyRequests). Test-StopRequested takes from it before the listener, so a
-# request that queued behind a long handler is answered as busy there, not served after it.
+# disarm first, and a state-changing request that arrived before a STOP is refused, not kept
+# (Add-WaitingRequest). Test-StopRequested takes the listener's completed request into it first, so a
+# request that queued behind a long handler is answered as busy in a wait, not served after it.
 $script:readyRest = New-Object System.Collections.ArrayList
 # The most requests one pass takes, and how long a pass waits for the first. The wait is what
 # makes the tick run about every 50 ms while the server is idle.
@@ -2395,23 +2401,155 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
     Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
 
-# Whether a request is one the server serves ahead of everything else: /api/stop, and /api/arm
-# unless it arms (on=1). Shared by Test-StopRequested and by the main loop's drain (production-
+# Whether a request is STOP-class, which the server serves ahead of the requests queued after it: /api/stop,
+# and /api/arm unless it arms (on=1). A state-changing request queued before it is refused as superseded
+# (Add-WaitingRequest). Shared by Test-StopRequested and by the main loop's drain (production-
 # cycle plan step 7), so both agree on what a STOP is. Returns $true or $false, nothing else.
 function Test-IsStopRequest($ctx) {
     $path = $ctx.Request.Url.AbsolutePath
     return (($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1"))
 }
 
-# Takes every request that is waiting, in one pass (production-cycle plan step 7). It waits up to
-# $waitMs for the first request, then takes each one that has already arrived, up to
-# $script:readyMax. The batch goes into $script:readyRest: STOP and disarm requests first, the rest
-# in arrival order, so a stop is served before the status polls that queued ahead of it. One
-# BeginGetContext stays pending afterwards, for Test-StopRequested to take up as before.
-# ⚠ Not a safety function. A STOP that arrives after the batch was taken is served in the next
-# pass, after the requests already taken. The standing residuals (the E-stop is single-channel and
-# needs a person; no external device monitoring; no guard interlock; racking undetected) are in
-# docs/SAFETY-RESIDUALS.md.
+# Whether a request changes nothing when it is served: a GET of a page (anything outside /api/), and a
+# status poll. A state-changing request that arrived before a STOP is refused; these are not.
+function Test-IsReadOnlyRequest($ctx) {
+    if ([string]$ctx.Request.HttpMethod -ne "GET") { return $false }
+    $path = [string]$ctx.Request.Url.AbsolutePath
+    return ((-not $path.StartsWith("/api/")) -or ($path -eq "/api/status"))
+}
+
+# Whether a request is refused for coming from another site: an /api/ request from an origin other than this
+# server's, one a browser marks as cross-site, and every OPTIONS. The same test as the drain's (Main loop,
+# "Same-origin only"), applied when a request is queued, so that a foreign request is answered before it can
+# wait behind others.
+function Test-IsForbiddenRequest($ctx) {
+    $request = $ctx.Request
+    $path = [string]$request.Url.AbsolutePath
+    if (-not $path.StartsWith("/api/")) { return $false }
+    $headers = $request.Headers
+    if ($null -eq $headers) { return $false }
+    $origin = $headers["Origin"]
+    $fetchSite = $headers["Sec-Fetch-Site"]
+    $allowedOrigins = @("http://localhost:$Port", "http://127.0.0.1:$Port")
+    $badOrigin = ($origin -and ($allowedOrigins -notcontains $origin))
+    $badSite = ($fetchSite -and ($fetchSite -ne "same-origin") -and ($fetchSite -ne "none"))
+    return [bool]($request.HttpMethod -eq "OPTIONS" -or $badOrigin -or $badSite)
+}
+
+# The cross-origin refusal, answered when a request is queued: the same 403 and body the drain sends.
+# Its journal record carries the request's path (Write-JournalOutsideRequest).
+function Send-ForbiddenRequest($ctx) {
+    $request = $ctx.Request
+    $response = $ctx.Response
+    $path = [string]$request.Url.AbsolutePath
+    $origin = [string]$request.Headers["Origin"]
+    $fetchSite = [string]$request.Headers["Sec-Fetch-Site"]
+    $method = [string]$request.HttpMethod
+    Write-JournalOutsideRequest $path { Write-JournalForbidden $origin $fetchSite $path $method }
+    try {
+        $response.StatusCode = 403
+        $msg = [System.Text.Encoding]::UTF8.GetBytes("Forbidden: cross-origin request")
+        $response.OutputStream.Write($msg, 0, $msg.Length)
+        $response.Close()
+    } catch {
+        try { $response.Close() } catch {}
+    }
+}
+
+# The refusal of a state-changing request that a STOP arrived after (production-cycle plan step 7, review
+# of 2026-10-19). Nothing is run. Its record is written before the answer goes out, as Send-Refusal's is.
+function Send-SupersededRequest($ctx) {
+    $response = $ctx.Response
+    $path = [string]$ctx.Request.Url.AbsolutePath
+    $msg = "Superseded by a STOP that arrived after it - nothing was done."
+    Write-JournalOutsideRequest $path { Write-Journal "refusal" $msg }
+    try {
+        $machineState.last = "REFUSED: $msg"
+        $obj = @{}
+        foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+        $obj.error = $msg
+        Write-JsonTo $response $obj
+    } catch {
+        try { $response.Close() } catch {}
+    }
+}
+
+# Journal records made for a request that is answered outside the drain: at intake, or in a wait's queue.
+# They carry that request's path and request number 0, as the tick's and the listener's failures do. The
+# route and number of the request being served are put back afterwards. Never throws.
+function Write-JournalOutsideRequest([string]$path, [scriptblock]$record) {
+    $savedRoute = [string]$script:journalRoute
+    $savedReq = $script:journalReq
+    try {
+        $script:journalRoute = $path
+        $script:journalReq = [long]0
+        & $record
+    } catch { }
+    finally {
+        $script:journalRoute = $savedRoute
+        $script:journalReq = $savedReq
+    }
+}
+
+# Queues one request the listener has handed over (production-cycle plan step 7, review). A cross-origin
+# request is answered 403 and not queued. A STOP or a disarm goes ahead of the requests already queued, behind
+# the STOPs that are; each state-changing request already queued arrived before it, so it is refused as
+# superseded and is not run. Read-only requests stay queued. Any other request joins the end of the queue.
+# ⚠ A STOP that arrives after this is served when the next queue check takes it: the drain checks before each
+# request, a wait before each poll. The residual is in docs/SAFETY-RESIDUALS.md (step 7).
+function Add-WaitingRequest($ctx) {
+    if ($null -eq $script:readyRest) { $script:readyRest = New-Object System.Collections.ArrayList }
+    if (Test-IsForbiddenRequest $ctx) { Send-ForbiddenRequest $ctx; return }
+    if (-not (Test-IsStopRequest $ctx)) { [void]$script:readyRest.Add($ctx); return }
+    for ($i = $script:readyRest.Count - 1; $i -ge 0; $i--) {
+        $waiting = $script:readyRest[$i]
+        if (-not (Test-IsStopRequest $waiting) -and -not (Test-IsReadOnlyRequest $waiting)) {
+            $script:readyRest.RemoveAt($i)
+            Send-SupersededRequest $waiting
+        }
+    }
+    $pos = 0
+    while ($pos -lt $script:readyRest.Count -and (Test-IsStopRequest $script:readyRest[$pos])) { $pos++ }
+    $script:readyRest.Insert($pos, $ctx)
+}
+
+# Takes the listener's request if one has arrived, without waiting for it, and queues it (Add-WaitingRequest).
+# At most one per call, so a fake or busy listener cannot hold a call. Returns $true when one was taken.
+function Take-OneCompletedRequest {
+    # A listener that has been stopped (the server is shutting down) has nothing to take.
+    if ($listener.IsListening -eq $false) { return $false }
+    if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
+    if (-not $script:pendingCtx.IsCompleted) { return $false }
+    $taken = $script:pendingCtx
+    $script:pendingCtx = $null
+    $ctx = $listener.EndGetContext($taken)
+    Add-WaitingRequest $ctx
+    return $true
+}
+
+# Whether a request is queued for the drain. First the listener's completed requests are taken in, up to the
+# queue's limit, so that a STOP which has arrived is queued ahead of the requests it supersedes before any of
+# them is served.
+function Test-QueuedRequest {
+    try {
+        while ($script:readyRest.Count -lt $script:readyMax -and (Take-OneCompletedRequest)) { }
+    } catch {
+        # The listener failed while a request was taken in. That is no request's error: it is recorded as the
+        # listener's, as the pass's own catch records it, and the requests already queued are still served.
+        $listenerError = $_
+        Write-JournalOutsideRequest "listener" { Write-JournalException $listenerError "" "" }
+    }
+    return ($script:readyRest.Count -gt 0)
+}
+
+# Takes every request that is waiting, in one pass (production-cycle plan step 7). It waits up to $waitMs for
+# the first request, then takes each one that has already arrived, up to $script:readyMax, and queues them in
+# arrival order (Add-WaitingRequest). One BeginGetContext stays pending afterwards, for Test-StopRequested and
+# the drain to take up as they go.
+# ⚠ Not a safety function. A STOP that arrives after the batch was taken is served by the next queue check,
+# which is before each request the drain serves and before each wait poll; the standing residuals (the E-stop
+# is single-channel and needs a person; no external device monitoring; no guard interlock; racking undetected)
+# are in docs/SAFETY-RESIDUALS.md.
 function Get-ReadyRequests([int]$waitMs) {
     $batch = New-Object System.Collections.ArrayList
     try {
@@ -2427,34 +2565,32 @@ function Get-ReadyRequests([int]$waitMs) {
         }
     } finally {
         # A request already taken is queued even when the listener fails part way: the loop answers it.
-        foreach ($ctx in $batch) { if (Test-IsStopRequest $ctx) { [void]$script:readyRest.Add($ctx) } }
-        foreach ($ctx in $batch) { if (-not (Test-IsStopRequest $ctx)) { [void]$script:readyRest.Add($ctx) } }
+        foreach ($ctx in $batch) {
+            try { Add-WaitingRequest $ctx } catch { try { $ctx.Response.Close() } catch {} }
+        }
     }
 }
 
-# Called from the homing watch loops, and from the waits of park, the bottom-camera move and the
-# purge (production-cycle plan step 6). Returns $true when a STOP arrived (it has already been
-# carried out and answered), $false otherwise. A request that is not a STOP is refused as busy
-# with $script:busyWhat, which names what holds the thread, except a status poll, which is answered.
-# A request the main loop took earlier and has not served yet (Get-ReadyRequests) is answered first:
-# it was waiting before this wait began, so it is refused here, not served after the wait.
+# Called from the homing watch loops, and from the waits of park, the bottom-camera move and the purge
+# (production-cycle plan step 6). Returns $true when a STOP arrived (it has already been carried out and
+# answered), $false otherwise. A request that is not a STOP is refused as busy with $script:busyWhat, which
+# names what holds the thread, except a status poll, which is answered. The listener is looked at first
+# (Take-OneCompletedRequest), so a STOP that has arrived is served ahead of the requests queued before it,
+# and the state-changing requests that arrived before it are refused as superseded. A request the main loop
+# took earlier and has not served yet is answered here, in its turn: it was waiting before this wait began.
 function Test-StopRequested {
-    if ($null -ne $script:readyRest -and $script:readyRest.Count -gt 0) {
-        $ctx = $script:readyRest[0]
-        $script:readyRest.RemoveAt(0)
-    } else {
-        if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
-        if (-not $script:pendingCtx.IsCompleted) { return $false }
-        $ctx = $listener.EndGetContext($script:pendingCtx)
-        $script:pendingCtx = $null
-    }
+    [void](Take-OneCompletedRequest)
+    if ($null -eq $script:readyRest -or $script:readyRest.Count -eq 0) { return $false }
+    $ctx = $script:readyRest[0]
+    $script:readyRest.RemoveAt(0)
     $path = $ctx.Request.Url.AbsolutePath
     $isStop = Test-IsStopRequest $ctx
     $busyFor = [string]$script:busyWhat
     if (-not $busyFor) { $busyFor = "homing" }
     $busyText = "Busy: the gantry is " + $busyFor + ". Only STOP is served until it finishes."
     if ($isStop) {
-        # Stop first, answer after: a stop is never refused and never waits on anything. Until
+        # Stop first, answer after: a stop is never refused and is carried out at once, but its answer
+        # follows the stop core's own 300 ms WDOG wait (Disable-Drives). Until
         # production-cycle plan step 5 a RAPIDSTOP(2) went out here ahead of the stop; the stop
         # core now sends it after the board frames, as every other stop does. ⚠ Not a safety
         # function. The standing residuals: the E-stop is single-channel and needs a person, and
@@ -2498,10 +2634,22 @@ function Test-StopRequested {
 # board's Z lifts (the effect of 106r is unproven).
 function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeout = $true) {
     $script:idleWaitOutcome = "idle"
+    # The homing waits keep the text the journal files as a homing failure. A park, a camera move or a purge
+    # is not a homing search, and the word 'homing' would be wrong for it.
+    $stoppedText = $(if ($stopOnTimeout) { "Stopped by the operator during homing ($what)." } else { "The operator's STOP ended the wait for $what." })
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
-        if (Test-AxesIdle) { return "" }
-        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return "Stopped by the operator during homing ($what)." }
+        # The queue is looked at before the axes are polled, so a ZMC that does not answer cannot hold back a
+        # STOP that has arrived (production-cycle plan step 7, review).
+        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+        # The poll gets 100 ms, not the 1000 ms of an ordinary ZMC call (Zmc-Exec reads $script:zmcCallTimeoutMs).
+        $script:zmcCallTimeoutMs = 100
+        try { $idle = Test-AxesIdle } finally { $script:zmcCallTimeoutMs = $null }
+        if ($idle) {
+            # A STOP that arrived while the axes were polled is served before the caller moves anything.
+            if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return $stoppedText }
+            return ""
+        }
         Start-Sleep -Milliseconds 10
     }
     # Ran out of time.
@@ -2718,6 +2866,8 @@ function Invoke-GantryHome([object[]]$axes) {
             # Where it came to rest: against the edge found below, how far it slid past the sensor.
             $stopPos = Zmc-Exec ("?DPOS(" + $a.axis + ")")
             $escPulses = [int][Math]::Round([Math]::Abs($homingCfg.sensor_escape_max_mm) * $a.ppm)
+            # A STOP that arrived during the wait before this move ends the search before the move (production-cycle plan step 7).
+            if (Test-StopRequested) { return @{ err = "Stopped by the operator during homing." } }
             Set-AxisParams $a.axis ([ordered]@{ SPEED = $homingCfg.creep_speed })
             Zmc-Exec ("MOVE(" + (-$a.dir * $escPulses) + ")") | Out-Null
             $creepMs = [int](($escPulses / [Math]::Max(1, $homingCfg.creep_speed)) * 1000) + 5000
@@ -3286,8 +3436,22 @@ Write-JournalServerStart
 
 # Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
 # The tick is the loop's periodic work, run once per pass and never inside a request. It is empty
-# until production-cycle plan step 8 (board reports) and step 9 (supervision) fill it.
+# until production-cycle plan step 8 (board reports) and step 9 (supervision) fill it. Its records
+# carry route 'tick' and request number 0; journalRoute and journalReq are put back afterwards, so the
+# requests keep counting up.
 function Invoke-MachineTick {
+    $savedRoute = [string]$script:journalRoute
+    $savedReq = $script:journalReq
+    try {
+        $script:journalRoute = "tick"
+        $script:journalReq = [long]0
+        # Nothing yet: see the comment above.
+    } catch {
+        try { Write-JournalException $_ "tick" "" } catch {}
+    } finally {
+        $script:journalRoute = $savedRoute
+        $script:journalReq = $savedReq
+    }
 }
 
 # Whether a production run holds the machine. Nothing in this build sets $script:runActive.
@@ -3301,16 +3465,19 @@ while ($listener.IsListening) {
     try {
         Get-ReadyRequests $script:requestWaitMs
     } catch {
-        # The listener did not hand a request over. That is no request's error, so it belongs to no
-        # route. A request it had already taken is in the queue (Get-ReadyRequests), and the next pass
-        # goes on from the listener.
-        try { Write-JournalException $_ "" "" } catch {}
-        # Only this failure path sleeps: a listener that keeps failing would otherwise spin the loop
-        # and the journal. A normal pass does not sleep, because Get-ReadyRequests waits.
-        Start-Sleep -Milliseconds 50
+        # The listener did not hand a request over. That is no request's error, so it belongs to no route, and
+        # its record carries request number 0, as the tick's does. A request it had already taken is in the queue
+        # (Get-ReadyRequests), and the next pass goes on from the listener.
+        $listenerError = $_
+        Write-JournalOutsideRequest "listener" { Write-JournalException $listenerError "" "" }
+        # Only this failure path sleeps: a listener that keeps failing would otherwise spin the loop and the
+        # journal. It does not sleep while a request is queued, so a request already taken is served at once.
+        if ($script:readyRest.Count -eq 0) { Start-Sleep -Milliseconds 50 }
     }
 
-    while ($script:readyRest.Count -gt 0) {
+    # Requests are served one at a time. Test-QueuedRequest takes in what the listener has received first, so a
+    # STOP that has arrived is queued ahead of the requests it supersedes.
+    while (Test-QueuedRequest) {
         $context = $script:readyRest[0]
         $script:readyRest.RemoveAt(0)
         try {
@@ -3356,6 +3523,8 @@ while ($listener.IsListening) {
                 Send-Json $obj
             }
 
+            # Also checked when a request is queued (Add-WaitingRequest), so a foreign request is answered there, before it
+            # can wait behind others. This is the check for anything that reaches a route here.
             # Same-origin only. No CORS headers are sent, and any /api/ request that a browser
             # marks as coming from another site is rejected, so a web page open in another tab
             # cannot arm or move the machine.
@@ -3610,7 +3779,8 @@ while ($listener.IsListening) {
                 if ($why) { Send-Refusal $why; continue }
                 # Each axis is waited for with STOP served (Wait-GantryServingStop, production-cycle
                 # plan step 6). A STOP ends this request with the stop's state, and no later axis
-                # moves; a timeout enters the safe state with its own cause, as before.
+                # moves; a timeout enters the safe state with its own cause, as before. A STOP's answer follows
+                # the stop core's 300 ms WDOG wait (Disable-Drives); its board frames and RAPIDSTOP(2) do not wait.
                 # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs
                 # a person, and it is the only stop known to reach all three controllers; there is no
                 # external device monitoring (EDM) and no guard interlock; no controller or drive
@@ -3620,6 +3790,7 @@ while ($listener.IsListening) {
                 if ([Math]::Abs($dx) -gt 0.01) {
                     Set-GantryProfile 0 200
                     Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                    # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
                     if ($parkErr) {
                         if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
@@ -3627,8 +3798,11 @@ while ($listener.IsListening) {
                     }
                 }
                 if ([Math]::Abs($dy) -gt 0.01) {
+                    # A STOP that has arrived since the X wait ended is served before Y moves (production-cycle plan step 7).
+                    if (Test-StopRequested) { Send-Json $machineState; continue }
                     Set-GantryProfile 1 120
                     Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
+                    # STOP is served during this wait; its answer follows the 300 ms WDOG wait (see above).
                     $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
                     if ($parkErr) {
                         if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
@@ -4315,7 +4489,9 @@ while ($listener.IsListening) {
             # refused before a frame is sent. Its two waits are 10 ms slices that call Test-StopRequested,
             # so a STOP is served during the pulse. The blow pair is registered in $script:blowOpen before
             # its opening frame leaves, so a STOP during the blow sends the closing frame 00<n+12>q with
-            # the rest of the stop (Send-StopBoardFrames), and the stop, not this handler, closes it.
+            # the rest of the stop (Send-StopBoardFrames): the stop sends the closing frame, and this handler sends
+            # it only when an exception leaves the blow open. The answer says a frame was sent, not that the valve
+            # moved: the head board acknowledges nothing.
             # ⚠ A pulse is a belief about the blow valve: the head board acknowledges nothing, and the
             # blow's polarity is unproven (see /api/head/valve). Not a safety function. The standing
             # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
@@ -4336,6 +4512,9 @@ while ($listener.IsListening) {
                 if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
                     $prevBusy = $script:busyWhat
                     $script:busyWhat = "purging"
+                    # Set once the blow's closing has been decided below. A handler that throws before then leaves a
+                    # blow open, which the finally closes (production-cycle plan step 7, review).
+                    $purgeDecided = $false
                     try {
                         $v = $noz + 12
                         # Turn off vacuum first
@@ -4343,18 +4522,20 @@ while ($listener.IsListening) {
                         $machineState.valves["v_$noz"] = $false
                         # The gap before the blow (20 ms, as before), served in slices.
                         $purgeStopped = Wait-SlicesServingStop 20
+                        $opened = $false
                         if (-not $purgeStopped) {
-                            # Registered before the opening frame leaves: a STOP from here on closes this blow.
+                            # Registered before the opening frame leaves: a STOP from here on sends this blow's closing frame.
                             if ($null -eq $script:blowOpen) { $script:blowOpen = @{} }
                             $script:blowOpen[$noz] = $true
-                            # Open blow
-                            Send-Head-Udp ("00" + $v + "k") | Out-Null
+                            # Open blow. Whether its frame left this PC is kept, so the answer does not say that a
+                            # pulse was sent when none was.
+                            $opened = [bool](Send-Head-Udp ("00" + $v + "k"))
                             $machineState.valves["b_$noz"] = $true
                             $purgeStopped = Wait-SlicesServingStop $ms
                         }
                         if ($purgeStopped) {
-                            # A STOP was served and answered. The stop core closed the blow, and forgot it,
-                            # only if its closing frame left; the valve belief follows the registration.
+                            # A STOP was served and answered. The stop core sent the closing frame, and forgot the
+                            # nozzle only if that frame left this PC; the valve belief follows the registration.
                             $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
                         } else {
                             # Close blow. Forgotten only once its frame has left; otherwise it stays
@@ -4363,13 +4544,30 @@ while ($listener.IsListening) {
                             if ($closed) {
                                 [void]$script:blowOpen.Remove($noz)
                                 $machineState.valves["b_$noz"] = $false
-                                $machineState.last = "Purge completed on nozzle $noz ($ms ms pulse)"
+                                # Sent, not confirmed: the head board acknowledges nothing.
+                                if ($opened) {
+                                    $machineState.last = "Purge sent on nozzle $noz ($ms ms pulse); the head board acknowledges nothing."
+                                } else {
+                                    $machineState.last = "Purge on nozzle ${noz}: its opening frame did not leave this PC; no blow was sent."
+                                }
                             } else {
                                 $machineState.valves["b_$noz"] = $true
                                 $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
                             }
                         }
+                        $purgeDecided = $true
                     } finally {
+                        # Closes a blow that an exception left open, once, through the stop core's own send. A STOP that
+                        # closed it has forgotten it, and a blow whose closing frame did not leave stays registered, as
+                        # the answer says; neither is sent a second time from here.
+                        if (-not $purgeDecided) {
+                            try {
+                                if ($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz) -and (Send-StopFrame $null "head" ("00" + ($noz + 12) + "q"))) {
+                                    [void]$script:blowOpen.Remove($noz)
+                                    $machineState.valves["b_$noz"] = $false
+                                }
+                            } catch { }
+                        }
                         $script:busyWhat = $prevBusy
                     }
                 }
@@ -4389,6 +4587,7 @@ while ($listener.IsListening) {
                             "74800S", "815S", "825S", "91900S", "92900S", "10187k")
                 # The first frame that cannot be sent ends the push: the rest, 10187k among them
                 # (no decoded meaning), stay unsent, and the board counts as not initialised.
+                # bounded: at most 14 frames, 8 ms apart (one sleep per frame).
                 $initSent = 0
                 foreach ($f in $frames) {
                     if (-not (Send-Gantry-Udp $f)) { break }
@@ -4497,6 +4696,7 @@ while ($listener.IsListening) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
                     continue
                 }
+                # bounded: one 60 ms sleep, between the two halves of the press.
                 Start-Sleep -Milliseconds 60
                 # Half a press: what the cylinder does on 10182k alone is not known, so the clamp's
                 # state is left as it was, and the message says how to finish the pair.
@@ -4984,8 +5184,10 @@ while ($listener.IsListening) {
                     }
                     # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
                     # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
-                    # here, before the light or the nozzle is touched. ⚠ Not a safety function; the
-                    # standing residuals are the ones stated at /api/park.
+                    # here, before the light or the nozzle is touched. Its answer follows the stop core's 300 ms
+                    # WDOG wait (Disable-Drives). "Arrived" means the axes were seen idle: no check is race-free, so
+                    # the checks before the light and before the nozzle moves catch a STOP that came after the last
+                    # poll. ⚠ Not a safety function; the standing residuals are the ones stated at /api/park.
                     $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
                     $moved = ($bcErr -eq "")
                     $bcStopped = ($script:idleWaitOutcome -eq "stopped")
@@ -4999,6 +5201,8 @@ while ($listener.IsListening) {
                 }
 
                 # Turn on Bottom Camera Red Ring LED (10190q to Gantry board)
+                # A STOP that arrived since the wait ended is served before the light is turned on.
+                if (Test-StopRequested) { Send-Json $machineState; continue }
                 Send-Gantry-Udp "10190q"
                 $machineState.lights.lower = $true
 
@@ -5007,6 +5211,8 @@ while ($listener.IsListening) {
                 $letter = $nozzleLetters[$noz].ToUpper()
                 if ($nozCalibrated) {
                     # The wire command is relative: move by the difference to the focus height.
+                    # A STOP that arrived since the wait ended is served before the nozzle moves.
+                    if (Test-StopRequested) { Send-Json $machineState; continue }
                     $why = Move-NozzleZ $noz ($zSteps - [int]$machineState.z_heights["z_$noz"])
                     if ($why) {
                         $machineState.last = "Positioned Nozzle $noz above Bottom Camera - Z NOT lowered: $why"
@@ -5091,25 +5297,27 @@ while ($listener.IsListening) {
 
         } catch {
             $journalError = $_
+            # Plan step 7: a request that failed while a run is active leaves a machine nobody has checked, so it is
+            # stopped as a cycle fault, before the 500 answer goes out (the plan's order). No run exists in this build,
+            # so it is not reached.
+            if (Test-RunActive) { try { [void](Invoke-Stop ("server error in " + [string]$script:journalRoute) 'cycle_fault') } catch {} }
             try {
                 $response.StatusCode = 500
-                $err = [System.Text.Encoding]::UTF8.GetBytes("Server Error: $_")
+                $err = [System.Text.Encoding]::UTF8.GetBytes("Server Error: $journalError")
                 $response.OutputStream.Write($err, 0, $err.Length)
                 $response.Close()
             } catch {}
             Write-JournalException $journalError ([string]$script:journalRoute) $(if ($script:journalRoute) { [string]$method } else { "" })
-            # Plan step 7: a request that failed while a run is active leaves a machine nobody has
-            # checked, so it is stopped as a cycle fault. No run exists in this build, so it is not reached.
-            if (Test-RunActive) { try { [void](Invoke-Stop ("server error in " + [string]$script:journalRoute) 'cycle_fault') } catch {} }
         }
     }
 
     # The tick: after every request taken in this pass. A failure in it is recorded, and the loop goes on.
-    $script:journalRoute = ""
+    # Its records carry route 'tick' and request number 0 (Invoke-MachineTick sets them).
     try {
         Invoke-MachineTick
     } catch {
-        try { Write-JournalException $_ "" "" } catch {}
+        $tickError = $_
+        Write-JournalOutsideRequest "tick" { Write-JournalException $tickError "" "" }
     }
 }
 # With what Test-JournalRate still held back, so no ZMC execute error or cross-origin request

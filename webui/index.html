@@ -2099,6 +2099,8 @@ const REFUSAL_FA = [
   [/Busy: the gantry is moving to the bottom camera/, 'گانتری در حال رفتن زیر دوربین پایین است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
   [/Busy: the gantry is purging/, 'پاف هوای یک نازل در حال انجام است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
   [/Purge ms must be/, 'مدت پاف هوا باید عددی صحیح از ۲۰ تا ۳۰۰ میلی‌ثانیه باشد؛ هیچ فرمانی فرستاده نشد.'],
+  // Production-cycle plan step 7 (review): a request that arrived before a STOP is refused and not run.
+  [/Superseded by a STOP/, 'این فرمان اجرا نشد: دستور توقف بعد از آن رسید و آخرین دستور اپراتور توقف بود، پس هیچ کاری انجام نشد.'],
   [/stop position after homing/, 'نقطهٔ توقف بعد از Home خارج از محدودهٔ ایمن است — تنظیمات x_stop_from_home_mm / y_stop_from_home_mm را بررسی کنید.'],
   [/Plain datum removed/, () => switchHomeOn()
     ? 'دکمه‌ی صفر ساده حذف شده: «⟲ ریست» را بزنید تا دستگاه روی سنسورهای خودش Home کند.'

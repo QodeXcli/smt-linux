@@ -1190,13 +1190,39 @@ is served until it finishes.`) now names what holds the thread in `data.during`:
 `purging`. Its Persian title, which still reads as the machine being busy with Home, is not changed in
 this step: the title and its row above are not rewritten here, and `data.during` is the field that says
 what was running. (2) A STOP served during a park, a bottom-camera move or a purge is recorded as the
-other STOPs the watch takes: a `stop.software` with `data.via` = `homing_watch_stop` (or
-`homing_watch_disarm`) and a `safe_state` with cause `software_stop`. The `via` name is the watch's, not
-the work's; it is kept because `VIA_902` reads it, so such a STOP is still an operator STOP (902), and
-the closing frame of a blow the STOP closes is listed in its `frames_sent` as `00<n+12>q head`, for nozzle 3 as `0015q head`.
+other STOPs the watch takes: a `stop.software` with `data.via` = `homing_watch_stop` and a
+`safe_state` with cause `software_stop`. The `via` name is the watch's, not the work's. `VIA_902` reads
+`homing_watch_stop`, so such a STOP is still an operator STOP (902). A disarm taken in the same wait is
+recorded with `data.via` = `homing_watch_disarm`, which `VIA_902` does not read: it is a `stop.software`
+without fault 902, with cause `software_stop`, as a homing watch's disarm already was (step 5; decision
+(a) in the review paragraph below). The closing frame of a blow the STOP closes is listed in its `frames_sent` as `00<n+12>q head`, for nozzle 3 as `0015q head`.
 (3) A purge refused for its time (`Purge ms must be a whole number from 20 to 300 - nothing was sent.`)
 is a `refusal` with cause `request_invalid`, and no frame is recorded because none was sent. A park
 or bottom-camera move that times out still records its `safe_state` with cause `move_timeout`.
+
+Review of steps 6 and 7 (2026-10-19, commits `fd6f037` and `57c5677`). The corrections are in the commit
+"Review fixes for production-cycle steps 6 and 7", and neither commit is rewritten. Four things above are
+corrected or added here.
+- **Item (2) is corrected.** Only `homing_watch_stop` carries fault 902, and never `homing_watch_disarm`,
+  as the step 5 rule says. A disarm taken in a park, a bottom-camera move, a purge or a homing wait is a
+  `stop.software` with `data.via` = `homing_watch_disarm` and cause `software_stop`, and no fault code.
+- **Decision (a), awaiting the owner's confirmation: a disarm in a wait is a software stop.** The drain
+  records the same disarm as `operator_disarm`, which the store shows in category arm and does not count as
+  a stop. The two rules differ in the stop count, depending on whether a wait was running. The owner may
+  prefer the drain's rule for all disarms, which would also change the homing watch's records from step 5.
+- **Decision (b), awaiting the owner's confirmation: a foreign STOP is refused in a wait, as in the drain.**
+  A request from another origin (an `Origin` other than this server's, a `Sec-Fetch-Site` other than
+  `same-origin` or `none`, or an OPTIONS) is answered 403 `Forbidden: cross-origin request` when it is taken,
+  and recorded as `request.forbidden`. Before this review a wait served such a STOP. A page on another origin
+  can no longer stop the machine during a wait; the operator's own STOP is not affected.
+- **Records made outside a request carry request number 0.** A request queued before a STOP and refused as
+  superseded is a `refusal` with its own text, which no rule names, so the store files it as `refusal_other`.
+  A queued cross-origin refusal carries the refused request's path, and the listener's failures (route
+  `listener`) and the tick's (route `tick`) carry their route. All three carry request number 0, so none is
+  taken for the request before it. The plan's sentence that a request taken by `Test-StopRequested` is returned by the next
+  pass is not what was built: the wait answers what it takes (a STOP is served, a status poll is answered,
+  anything else is refused busy), and the next pass serves only what a wait left pending. The plan file is
+  outside this repository and is not edited here.
 
 ## Fault codes: `journal_faults.json`
 

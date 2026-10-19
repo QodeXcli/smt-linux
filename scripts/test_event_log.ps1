@@ -78,6 +78,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
     # production-cycle plan step 6: what Test-StopRequested calls to tell a STOP from other requests
     'Test-IsStopRequest',
+    # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
+    'Take-OneCompletedRequest', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest',
+    'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest',
     # production-cycle plan step 7: the request loop's 500 catch asks it whether a run is active
     'Test-RunActive',
     # step 6

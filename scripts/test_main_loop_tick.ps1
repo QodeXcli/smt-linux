@@ -1,11 +1,13 @@
 ﻿# Offline test of the main request loop in webui-server.ps1 (production-cycle plan step 7), run
 # for real: the loop's while statement is taken from the file and run over a real HttpListener
 # on localhost:18743. Checked: the tick runs while the server is idle; requests are served while
-# the ticks run; a tick that throws does not end the loop; a request that a wait took
-# (Test-StopRequested) is served by the next pass; a request queued behind a long handler is
-# refused busy by that wait, not run after it; a STOP queued with others is served first; a
-# failed request is answered 500 and stops the machine only while a run is active. The handlers'
-# hardware calls and the stop core are stand-ins that only record. Moves nothing.
+# the ticks run; a tick that throws does not end the loop; a request that a wait left pending
+# (no request had arrived) is served by the next pass, and a request a wait takes is answered by
+# that wait; a STOP queued with others is served first, and a jog queued ahead of that STOP is
+# refused as superseded, not refused busy and not run; a failed request is answered 500 and stops the
+# machine only while a run is active. The order cases that need arm, reset and feeder handlers are in
+# test_stop_order.ps1. The handlers' hardware calls and the stop core are stand-ins that only record.
+# Moves nothing.
 #
 #   pwsh -NoProfile -File scripts/test_main_loop_tick.ps1
 param(
@@ -127,7 +129,8 @@ $client = {
         $sync.probeCode = [int]$r.StatusCode
         $sync.probeBody = $r.Content.ReadAsStringAsync().Result
         # 8. Queued together while the tick holds the pass: a status poll that starts a long wait,
-        #    then a jog, then a STOP. The STOP is served first; the wait refuses the jog as busy.
+        #    then a jog, then a STOP. The STOP is served first. The jog arrived before the STOP, so it
+        #    is refused as superseded by it, and is not run.
         $sync.gate = 'closed'
         $waited = 0
         while (-not $sync.blocked -and $waited -lt 5000) { [System.Threading.Thread]::Sleep(5); $waited += 5 }
@@ -193,6 +196,6 @@ Check ($script:probeResult -eq $false -and $sync.probeCode -eq 200 -and $sync.pr
 Check ($statusCount -eq 5) "each status poll is served exactly once (5 of 5: idle, two while ticks throw, the pending one, the queued one)" "status polls served $statusCount, expected 5"
 Check ($stopServed -eq 2) "each STOP is served exactly once (2 of 2)" "STOPs served $stopServed, expected 2"
 Check ($sync.queueStatusCode -eq 200 -and $sync.queueStopCode -eq 200 -and $tail.Count -eq 2 -and $tail[0] -eq '/api/stop' -and $tail[1] -eq '/api/status') "queued together, the STOP is served before the status poll that queued ahead of it" "queued order: last served [$($tail -join ', ')], codes $($sync.queueStatusCode) and $($sync.queueStopCode)"
-Check ($sync.jogBody -match 'Busy' -and -not (@($script:served) -contains '/api/jog')) "a jog queued behind a long handler is refused busy by the wait, and is not run after it" "queued jog: code $($sync.jogCode), body [$($sync.jogBody)]"
+Check ($sync.jogBody -match 'Superseded by a STOP that arrived after it' -and -not (@($script:served) -contains '/api/jog')) "a jog queued ahead of a STOP in the same batch is refused as superseded by it, and is not run" "queued jog: code $($sync.jogCode), body [$($sync.jogBody)]"
 "failures: $fails"
 exit [int]($fails -ne 0)

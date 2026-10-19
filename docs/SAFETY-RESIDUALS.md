@@ -2018,16 +2018,26 @@ proven to reach the head board's Z lifts.
 ### What this does not change
 - A STOP's answer still follows the stop core's own wait: `Disable-Drives` sleeps 300 ms after
   `RAPIDSTOP(2)` before `WDOG=0`, and the answer is written after the stop. The board frames and
-  `RAPIDSTOP(2)` are sent first, within a few milliseconds of the stop's start. The STOP answer
-  therefore comes some hundreds of milliseconds after the press, not within 200 ms. The timing
+  `RAPIDSTOP(2)` are sent first. ⚠ **Corrected in the 2026-10-19 (review) entry below:** this entry
+  said "within a few milliseconds of the stop's start", and that was not measured. What is tested is a
+  limit of 200 ms on a simulated clock. `scripts/test_stop_during_waits.ps1` takes the first board frame
+  and `RAPIDSTOP(2)` from the press in park X, park Y and the bottom-camera move. Its last run measured
+  51.6 to 81.1 ms for the first board frame (116.7 ms with the ZMC silent on `?IDLE`) and 52.0 to 97.8 ms
+  for `RAPIDSTOP(2)`. That is a simulator with stub sends under PowerShell 7 in a sandbox, not the machine.
+  The STOP answer was 423 ms after the press in park X, so it comes some hundreds of milliseconds after
+  the press, not within 200 ms. The timing
   constant is not changed here; this is an owner decision if the answer is to come sooner.
 - A park or bottom-camera move stopped by a STOP does not raise the nozzles. The stop does not raise
   Z (its design: `docs/SAFETY-RESIDUALS.md`, 2026-10-19 entries of production-cycle step 5).
 
 ### ⚠ Residuals
-- ⚠ **A STOP taken during a park or a bottom-camera move is recorded with `via` = `homing_watch_stop`**
-  (or `homing_watch_disarm`). The name belongs to the watch, not the work; the journal's fault-902
-  rule reads it, so the record is still an operator STOP.
+- ⚠ **A STOP taken during a park or a bottom-camera move is recorded with `via` = `homing_watch_stop`**.
+  The name belongs to the watch, not the work; the journal's fault-902 rule reads it (`VIA_902`,
+  `journal_store.py`), so the record is still an operator STOP. ⚠ **Corrected in the 2026-10-19 (review)
+  entry below:** this bullet also put a disarm under 902. A disarm taken in the same wait is recorded with
+  `via` = `homing_watch_disarm`, which that rule does not read. It is a `stop.software` without fault 902,
+  with cause `software_stop`, as a homing watch's disarm already was (step 5). Whether it should carry 902
+  is an owner decision, awaiting confirmation.
 - ⚠ **`106r` is still unproven.** The STOP sends `106r` to the head board like every stop, and no
   software stop is known to reach a head Z lift: a nozzle moving down at the moment of the STOP may
   finish its move.
@@ -2100,7 +2110,10 @@ proven to reach the head board's Z lifts.
 - The stop core is unchanged: its frames, `RAPIDSTOP(2)` and the 300 ms wait before `WDOG=0` are as
   they were, so a STOP's answer comes after that wait, as in the entry above.
 - A STOP that arrives after a pass has taken its batch is served by the next pass, or by a wait that
-  is running. A pass takes at most 32 requests.
+  is running. ⚠ **Corrected in the 2026-10-19 (review) entry below:** the next pass starts only after
+  the requests the batch took are served, so a handler that does not watch for STOP delays it, and a
+  wait takes one request from the listener per check, so a STOP behind a backlog in the listener is
+  read after those ahead of it. A pass takes at most 32 requests.
 - Supervision is not in this step. The tick is empty until production-cycle plan step 9.
 
 ### ⚠ Residuals
@@ -2112,3 +2125,117 @@ proven to reach the head board's Z lifts.
   travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; a Z
   height is a belief; and no software stop is known to reach a head Z lift (the effect of `106r` is
   unproven).
+
+## 2026-10-19 (review of steps 6 and 7) — a request queued before a STOP is refused, not run; the waits check for STOP first
+
+A review of production-cycle steps 6 and 7 (commits `fd6f037` and `57c5677`) found the faults below.
+They are fixed in the commit "Review fixes for production-cycle steps 6 and 7". Neither commit is
+rewritten: this entry, the commit body and the corrections above carry the change.
+
+### What was wrong
+- **A request that arrived before a STOP could run after the STOP was answered.** `Get-ReadyRequests`
+  moved every STOP-class request (`/api/stop`, and `/api/arm` unless `on=1`) ahead of its batch. An
+  arm, a datum reset, a feeder stroke or a jog queued before the STOP was therefore served after it:
+  `[ARM, STOP]` could end with the machine armed and the drives enabled, and `[RESET, STOP]` could
+  start the gantry homing after the STOP. The commit's tests did not catch it, because
+  `test_stop_during_waits.ps1` replaced `Test-Armed` with a function that returns true.
+- **The waits polled the ZMC before they read the queue.** Each `Wait-IdleServingStop` poll (`?IDLE`,
+  up to 1000 ms) ran before the STOP check. With a ZMC that is connected but silent, a STOP was read
+  one or two seconds late, and the board frames went out that late. A queued request was also served
+  before the listener was read, so a STOP behind 10 or 30 status polls waited for each of them.
+- **A STOP that arrived as the axes were seen idle** was not seen before the next move: the park's
+  Y leg, and the bottom camera's light and nozzle Z move.
+- **A purge whose opening frame did not leave** still said `Purge completed`. **A purge that threw**
+  while its blow was open left the blow open until the next STOP.
+- **A foreign request was handled differently in a wait and in the drain.** A wait served a
+  cross-origin `/api/stop`, which the drain refused with 403. A disarm in a wait was recorded as a
+  stop, where the drain records `operator_disarm`.
+- **Documents and comments said more than was built.** The journal text said a disarm through
+  `homing_watch_disarm` carries fault 902; only `homing_watch_stop` does (`journal_store.py`,
+  `VIA_902`). "Within a few milliseconds" was not measured. The comment "a stop is never refused and
+  never waits on anything" was false: the answer follows the 300 ms WDOG wait. The purge comments said
+  the stop "closed" the blow, where a frame was only sent. The step 7 entry's "by the next pass, or by
+  a wait that is running" was true only while the queue was empty.
+- **The 500 was sent before the cycle-fault stop**, where plan step 7 puts the stop first. No run is
+  active in this build, so the branch is not reached.
+- **Smaller points.** The 50 ms sleep ran before the requests already taken were served. The tick and
+  the listener's failures carried the previous request's number. The clamp and the gantry-board init
+  had no stated bound. The park and camera waits returned "Stopped by the operator during homing", which
+  the journal files as a homing failure.
+
+### What changed
+- **Superseded, not run.** A state-changing request queued before a STOP or a disarm is answered
+  `Superseded by a STOP that arrived after it - nothing was done.` and is not run. It is recorded as a
+  `refusal` with cause `refusal_other`, because no rule names that text. A read-only request (a GET
+  outside `/api/`, and `/api/status`) stays queued. A STOP or disarm goes ahead of the queued requests,
+  behind the STOPs already queued (`Add-WaitingRequest`).
+- **The listener is read first.** Before the queue is checked, the listener's completed request is
+  taken, one per check. That happens in the drain before each request it serves (up to 32 queued), and in
+  each wait check (`Test-StopRequested`, which also serves the STOP). A STOP that has arrived is
+  therefore queued ahead of the requests it supersedes, and is served on the first check after it arrives.
+- **The waits check for STOP first.** `Wait-IdleServingStop` checks the queue before each `?IDLE` poll,
+  and again after an idle answer, before its caller moves. The poll gets 100 ms, not 1000 ms
+  (`$script:zmcCallTimeoutMs`), so one silent poll holds the thread for 100 ms.
+- **The moves after a wait check again.** The park checks before its Y leg. The bottom camera checks
+  before its light and before its nozzle Z move. Each answers a STOP as the stop core does, and ends the
+  request.
+- **The purge reports what it sent.** `Purge sent on nozzle N (ms pulse); the head board acknowledges
+  nothing.` when the opening frame left. `Purge on nozzle N: its opening frame did not leave this PC; no
+  blow was sent.` when it did not. Neither says the pulse completed. Its `finally` sends the closing frame
+  `00<n+12>q` while the blow is still registered, so a throw does not leave the blow open. A STOP that
+  closed the blow has forgotten it, so the closing frame is not sent twice.
+- **A foreign request is refused when it is taken.** A cross-origin request, a `Sec-Fetch-Site` other than
+  `same-origin` or `none`, and every OPTIONS get 403 in the drain and in a wait alike. Decision (b) below.
+- **The 500 follows the cycle-fault stop** (plan step 7's order), when a run is active.
+- **The tick and the listener record their own identity**: route `tick`, or `listener`, and request number
+  0, restored afterwards. The pass sleeps 50 ms only when the queue is empty.
+- **The clamp and the gantry-board init state their bounds** in their comments: one 60 ms sleep, and at
+  most 14 frames 8 ms apart.
+- **The homing text is used only by the homing waits.** A park, a camera move or a purge gets
+  `The operator's STOP ended the wait for <what>.`
+- **Plan wording.** The plan says a request that `Test-StopRequested` takes inside a handler is returned
+  by the next `Get-ReadyRequests`. It is not built that way: the wait answers what it takes (a STOP is
+  served, a status poll is answered, anything else is refused busy). The next pass serves only what a wait
+  left pending. The plan file is outside this repository and is not edited here.
+- **Tests.** `scripts/test_stop_order.ps1` is new. It runs the real loop over a real listener with the real
+  `Test-Armed`: `[ARM, STOP]`, `[RESET, STOP]`, `[ARM, feeder advance, STOP]`, `[ARM, DISARM]`, a STOP behind
+  a long handler with ten polls queued, `[slow status, jog, STOP]`, and a jog with no STOP. Six of its
+  checks fail on `57c5677`. `scripts/test_stop_during_waits.ps1` now times park Y and the bottom camera as
+  well as park X, asserts that no Y move follows an X STOP, checks that the blow is registered when its
+  opening frame leaves, and tests a ZMC that is silent on `?IDLE` with the wait's 100 ms poll.
+  `scripts/test_stop_core.ps1` pins the three busy texts and the purge's refusal text in the page's table.
+
+### Decisions taken in the review, awaiting the owner's confirmation
+- **(a) A disarm taken in a wait is a software stop.** A disarm (`/api/arm` with `on` not `1`) taken by a
+  park, a bottom-camera move, a purge or a homing wait is recorded as `stop.software` with `via` =
+  `homing_watch_disarm` and cause `software_stop`, with no fault 902. The drain records the same disarm as
+  `operator_disarm`, which is not a stop. The two differ in the stop count, depending on whether a wait was
+  running. This keeps the homing watch's rule from step 5 for every wait. The owner may prefer the drain's
+  rule for all disarms, which would also change the homing watch's records.
+- **(b) A foreign STOP is refused in a wait, as in the drain.** A foreign STOP during a wait used to stop the
+  machine, and now it is refused with 403 and not carried out. The operator's own STOP is unaffected. If the
+  owner wants every foreign STOP to stop the machine, the rule changes here and the journal records such a
+  STOP as coming from another origin.
+
+### ⚠ Residuals
+- ⚠ **A wait takes one request from the listener per check.** A STOP that arrives behind a backlog in the
+  listener is read after the requests ahead of it, one per check (every 10 ms, or per wait poll). This code
+  does not bound that time.
+- ⚠ **The queue holds at most 32 requests** (`readyMax`). The drain reads nothing more from the listener while
+  the queue is full, so a STOP behind more than 32 requests is read when the queue has room.
+- ⚠ **A handler that does not watch for STOP still holds the server's one thread until it returns.** A STOP
+  that arrives during it, and the requests queued behind it, are served after it. A STOP is served first only
+  among the requests taken together, and during a wait as described above.
+- ⚠ **No check of the axes is race-free.** A STOP that arrives after a wait's last check and before its caller's
+  move is seen after that move's first frame. The park's Y leg and the bottom camera's light and nozzle Z are
+  checked once more before they are sent, but a window remains between a check and a frame.
+- ⚠ **The 300 ms WDOG wait and the 200 ms owner question are unchanged, and are reported here, not decided.**
+  `Disable-Drives` sleeps 300 ms after `RAPIDSTOP(2)` before `WDOG=0`, so a STOP's answer follows that wait.
+  Whether the answer should come sooner is the owner's question.
+- ⚠ **A purge is a belief about the blow valve.** The head board acknowledges nothing, and the blow's polarity
+  is unproven.
+- ⚠ **`106r` is still unproven**, and no software stop is known to reach a head Z lift.
+- ⚠ **Nothing a stop sends is acknowledged.** A frame "sent" left this PC, nothing more.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is no external
+  device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft
+  limits live only in this host); racking (Y1 against Y2) is undetected; a Z height is a belief.

@@ -132,7 +132,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 2               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 3               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -369,6 +369,7 @@ CAUSES = [
     ("calib_content", "refusal", "notice", "محتوای کالیبراسیون پذیرفته نشد"),
     ("removed_endpoint", "refusal", "notice", "این فرمان حذف شده است"),
     ("busy", "refusal", "notice", "دستگاه مشغول Home است"),
+    ("feeders_halted", "refusal", "warning", "فیدرها پس از توقف، تا ARM دوباره قفل‌اند"),
     ("cross_origin", "request.forbidden", "warning", "درخواست از صفحهٔ دیگری آمده بود"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
@@ -380,6 +381,7 @@ CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
 # session - soft limits would be meaningless" is gantry state, not a soft limit.
 REFUSAL_RULES = [
     ("busy", r"^Busy:"),
+    ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
     ("zmc_down", r"^ZMC not connected"),
@@ -407,7 +409,8 @@ REFUSAL_RULES = [
                             r"|Top camera calibration is degenerate|The mark implies an offset)"),
     ("request_invalid", r"^(Unknown axis|Target X=\S* Y=\S* is not a number|Unknown speed level|Speed setting refused"
                         r"|Bad calibration data|Camera calibration rejected|No mark detection sent|Job is not valid JSON"
-                        r"|Production record is not valid JSON|Production record has no boards or placements)"),
+                        r"|Production record is not valid JSON|Production record has no boards or placements"
+                        r"|Feeder stroke refused: the (feeder|interval) must be)"),
 ]
 REFUSAL_FALLBACK = "refusal_other"
 

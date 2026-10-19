@@ -951,7 +951,10 @@ $fo += @(Add-FeederStroke 9 5)
 $script:gantryOk = $true
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 while (($feederSync.queue.Count -gt 0 -or [long]$feederSync.sendErrors[7] -lt 6 -or [long]$feederSync.sendErrors[9] -lt 2) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
-Check ($feederAsts.Count -eq 6 -and $fo.Count -eq 0 -and $feederSync.queue.Count -eq 0 -and [long]$feederSync.sendErrors[7] -eq 6 -and [long]$feederSync.sendErrors[9] -eq 2 -and -not $fHandle.IsCompleted) "the feeder worker counts each frame it could not send, per feeder, and carries on (7: 6, 9: 2); Add-FeederStroke returns nothing"
+# Since production-cycle plan step 3 the block also holds gantryPort, halt and restAt (9), and
+# Add-FeederStroke answers $true for a queued stroke ($false only while a stop has halted the
+# feeders): its answer, and nothing else, reaches the pipeline.
+Check ($feederAsts.Count -eq 9 -and $fo.Count -eq 4 -and @($fo | Where-Object { $_ -ne $true }).Count -eq 0 -and $feederSync.queue.Count -eq 0 -and [long]$feederSync.sendErrors[7] -eq 6 -and [long]$feederSync.sendErrors[9] -eq 2 -and -not $fHandle.IsCompleted) "the feeder worker counts each frame it could not send, per feeder, and carries on (7: 6, 9: 2); Add-FeederStroke returns `$true for each stroke and nothing else"
 . ([scriptblock]::Create($feederLink.Extent.Text))
 $feederSync.run = $false
 $sw.Restart()
@@ -1107,7 +1110,9 @@ $oiText = $oi.Clauses[0].Item2.Extent.Text
 $oiLast = $oi.Clauses[0].Item2.Statements[-1].Extent.Text
 Check ($oiText.IndexOf('Write-JournalForbidden') -gt $oiText.IndexOf('$response.StatusCode = 403') -and $oiText.IndexOf('Write-JournalForbidden') -lt $oiText.IndexOf('$response.OutputStream.Write(') -and $oiLast -eq 'continue') "the cross-origin branch records before its answer, as Send-Refusal does, and still ends in continue"
 $fw = $top | Where-Object { $_ -is $AssignAst -and $_.Left.VariablePath.UserPath -eq 'feederWorker' }
-$sendTry = $fw.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -like '*$udp.Send(*' }, $true) | Select-Object -First 1
+# The try around the send that has a catch: since production-cycle plan step 3 the send also sits
+# inside the queue lock's try, which has only a finally.
+$sendTry = $fw.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -like '*$udp.Send(*' -and $n.CatchClauses.Count -gt 0 }, $true) | Select-Object -First 1
 $fwCatch = $sendTry.CatchClauses[0].Body.Statements
 Check ($fwCatch.Count -eq 1 -and $fwCatch[0] -is [System.Management.Automation.Language.TryStatementAst] -and $fwCatch[0].CatchClauses.Count -eq 1 -and $fwCatch[0].Body.Extent.Text -like '*$sync.sendErrors*') "the feeder worker's catch only counts, inside a try of its own: counting can never end its loop"
 $linkAt = $src.IndexOf('$journalSync.feeder = $feederSync')

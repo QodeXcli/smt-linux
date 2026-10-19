@@ -1865,3 +1865,56 @@ above).
 
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-19 — a stop could still leave a feeder solenoid on; the feeders now stay halted until the next arm
+
+**Not a hardware change.** A change to a safety-relevant code path (production-cycle plan step
+3), logged here because it corrects what the 2026-10-17 (second entry) promised and changes
+what a stop leaves behind.
+
+### What was wrong
+- The 2026-10-17 entry made one rule of the feeder worker: a stop sends the off frame `01<n>k`
+  for every feeder in the queue, so nothing is left energised. The rule was kept in letter and
+  broken by a race. The worker took its due frames under the queue lock and **sent them after
+  letting it go**; a stop whose `Clear-FeederQueue` ran in that gap sent its `k` first and the
+  worker's `01<n>q` after it. Re-run on loopback, 11 of 200 stops ended with a feeder's last
+  frame `q`: a solenoid energised after the machine was told to stop, until something else
+  sent that feeder a `k`.
+
+### What changed
+- The worker takes **and sends** its due frames while holding the queue lock, so a frame it
+  has taken is on the wire before the stop's `k`, never after it. Under the lock it does nothing
+  else: its one socket is made outside it and kept (a new one only after a send that failed),
+  and its frames are ordered by a plain loop.
+- A stop now sets a halt under that lock. While it is set the worker sends nothing and no new
+  stroke is queued or started (`/api/feeder/advance` refuses). Only arming releases it: after any
+  stop the feeders stay still until the operator arms again.
+- A stroke's last `k` never leaves sooner than the interval after its `q` did, even when the
+  `q` went late, as the vendor's own `Sleep` between them promised.
+- `/api/feeder/advance` refuses a feeder outside 1..80 (until now answered as if done) and an
+  interval outside 10..500 ms.
+- `scripts/test_feeder_stop.ps1` runs the real worker against 400 stops around the moment a
+  `q` falls due: none ends on `q`. On the old code 5 to 30 of 400 did.
+
+### ⚠ Residuals
+- ⚠ **A server process killed or frozen between a stroke's `q` and its last `k` still leaves
+  that solenoid energised.** Nothing on the gantry board turns it off (production-cycle plan step
+  11).
+- ⚠ `k` is the rest state only because it is the first and the last frame of the vendor's own
+  stroke (`docs/udp-protocol.md` §10.21). If the owner's stroke video shows otherwise, every rest
+  frame this software sends is wrong together.
+- ⚠ The gantry board acknowledges nothing. "At rest" is when the last `k` **left this PC**, not
+  when the board took it and not when the tape settled, which is not measured on this machine.
+- ⚠ Ordering is kept on this PC's side only; two frames sent over the one unacknowledged link
+  are assumed to arrive in the order sent.
+- ⚠ **A stop waits for the worker's queue lock** before its own frames go, and that lock now
+  covers the worker's sends too, and any pause (a garbage collection) that lands inside them. Measured on
+  loopback in PowerShell 7 at a random instant with 1 to 6 strokes in flight: a median of
+  0.01 ms, 99 in 100 under 2.3 ms, the worst 8.7 ms; with garbage collections forced alongside,
+  99 in 100 under 8.4 ms and the worst 41 ms. **Not measured in Windows PowerShell 5.1 x86 on the
+  machine PC**, where it must be before anything leans on it.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
+enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
+proven to reach the head board's Z lifts.

@@ -199,8 +199,15 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `calib_content` | `refusal` | notice | محتوای کالیبراسیون پذیرفته نشد |
 | `removed_endpoint` | `refusal` | notice | این فرمان حذف شده است |
 | `busy` | `refusal` | notice | دستگاه مشغول Home است |
+| `feeders_halted` | `refusal` | warning | فیدرها پس از توقف، تا ARM دوباره قفل‌اند |
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
+
+The feeder refusals (production-cycle plan step 3, `CLASSIFIER_VERSION` 3). A feeder outside
+1..80 or an interval outside 10..500 ms is `request_invalid`. `feeders_halted` is a stroke asked
+for after a stop and before the next arm: every stop halts the feeders and only arming releases
+them. It is a warning because the arm check comes first, so it is seen only while the machine is
+still armed after a stop, which means that stop did not finish disarming.
 
 ## Where the data lives
 

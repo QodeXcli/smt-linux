@@ -804,8 +804,13 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
 
 function Send-Gantry-Udp([string]$cmd) {
     try {
+        # The gantry board's port is kept with the feeder worker's state, which that worker's
+        # runspace reads too, so its frames and these go to the same port: 1000, unless a test
+        # has pointed both at a private loopback port.
+        $gantryPort = 1000
+        if ($null -ne $feederSync -and $feederSync.gantryPort) { $gantryPort = [int]$feederSync.gantryPort }
         $udp = New-Object System.Net.Sockets.UdpClient
-        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($GantryIp), 1000)
+        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($GantryIp), $gantryPort)
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($cmd)
         $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
         $udp.Close()
@@ -841,44 +846,149 @@ function Send-Gantry-Udp([string]$cmd) {
 # WARNING The boards never acknowledge, so nobody can know a stroke completed. Serial
 # execution hid that behind a wait that happened to be long enough; this does not. The
 # tape's settle time after the last datagram is NOT measured on this machine.
+#
+# How that rule is kept (production-cycle plan step 3, 2026-10-19). Until then the worker took
+# its due frames under the queue lock and sent them after letting it go, so a stop whose
+# Clear-FeederQueue ran in between sent its "01<n>k" first and the worker's "01<n>q" after it:
+# 11 of 200 stops on loopback left a feeder's last frame "q", a solenoid energised after the
+# stop (scripts/test_feeder_stop.ps1, which fails on that code). Now:
+#   - the worker takes AND sends its due frames while holding the queue lock (a UDP send is
+#     well under a millisecond), so a frame it has taken is on the wire before
+#     Clear-FeederQueue's off frame, never after it. Under the lock it only takes, orders and
+#     sends: its one socket is made outside it and kept for its life (a new one only after a
+#     send that failed), and the frames are ordered by a plain loop, not Sort-Object. Every stop
+#     waits for this lock before its own frames go, so a stop also waits for the worker's sends,
+#     and for any pause (a garbage collection) that lands inside them. Measured on loopback in
+#     PowerShell 7, at a random instant with 1 to 6 strokes in flight: a median of 0.01 ms, 99 in
+#     100 under 2.3 ms, the worst 8.7 ms; with garbage collections forced alongside, 99 in 100
+#     under 8.4 ms and the worst 41 ms. NOT measured in Windows PowerShell 5.1 x86 on the machine
+#     PC, where it must be before anything leans on it;
+#   - Clear-FeederQueue sets $feederSync.halt under that same lock. While it is set the worker
+#     sends nothing and Add-FeederStroke queues and sends nothing (it returns $false). Only
+#     Invoke-Arm clears it, so after any stop the feeders stay still until the operator arms;
+#   - a stroke's last "01<n>k" never leaves sooner than the interval after its "01<n>q" did,
+#     even when a late pass (a garbage collection, a busy PC) sent the "q" late: the vendor's
+#     Sleep between the two promised as much, and a shorter "on" may not complete the advance.
+#     Measured on the UTC clock the queue has always run on, which Windows may advance in
+#     steps of up to 15.6 ms, so the real gap can be short of the interval by one such step;
+#   - $feederSync.restAt[n] is when feeder n's last stroke finished: the UTC ticks at which its
+#     final "01<n>k" left this PC. It is set only when all three frames of the stroke left and
+#     nothing else for that feeder is queued; a new stroke removes it, and a stroke cut short by
+#     a stop never sets it. Test-FeederAtRest reads it.
+#
+# "k" is treated as the rest state whichever letter energises the solenoid, because it is the
+# first and the last frame of the vendor's own stroke k, q, k (docs/udp-protocol.md 10.21): the
+# vendor leaves every feeder on "k". If the owner's stroke video shows otherwise, every rest
+# frame here (this worker, Clear-FeederQueue, the stops that call it) is wrong together.
+# WARNING The boards acknowledge nothing: restAt is when the frame LEFT this PC, not when the
+# board received it and not when the tape settled.
+# WARNING Residual, not closed here: a server process killed or frozen between a stroke's "q"
+# and its last "k" still leaves that solenoid energised. Nothing on the gantry board turns it
+# off (production-cycle plan step 11).
+#
+# ⚠⚠ None of this is a safety function, and the standing residuals are unchanged: the E-stop is
+# single-channel and needs a person; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; and no software stop is proven to reach the head board's Z lifts (the
+# effect of 106r is unproven).
 $feederSync = [hashtable]::Synchronized(@{})
 $feederSync.queue = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
 $feederSync.gantryIp = $GantryIp
+# The gantry board's UDP port, for this worker and Send-Gantry-Udp alike. A test points it at a
+# private loopback port; nothing else changes it.
+$feederSync.gantryPort = 1000
 $feederSync.run = $true
+# Set by Clear-FeederQueue (every stop), cleared only by Invoke-Arm. While set, nothing is sent
+# or queued for any feeder.
+$feederSync.halt = $false
+# Feeder -> UTC ticks at which its last stroke's final "01<n>k" left this PC (Test-FeederAtRest).
+$feederSync.restAt = [hashtable]::Synchronized(@{})
 # Frames this worker could not send, feeder -> n, for the journal (feeder:<n>|send_errors).
 # Written by the worker alone; counted, never acted on.
 $feederSync.sendErrors = [hashtable]::Synchronized(@{})
 
 $feederWorker = {
     param($sync)
+    # One socket, kept, and the board's address parsed only when it changes, both outside the
+    # queue lock: under it this loop only takes, orders and sends, because every stop waits for
+    # that lock (Clear-FeederQueue) before its own frames go.
+    $udp = $null
+    $ep = $null; $epKey = $null
     while ($sync.run) {
+        $port = 1000
+        if ($sync.gantryPort) { $port = [int]$sync.gantryPort }
+        $key = [string]$sync.gantryIp + ":" + $port
+        if ($key -ne $epKey) {
+            $epKey = $key
+            try { $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($sync.gantryIp), $port) } catch { $ep = $null }
+        }
+        if ($null -eq $udp) { try { $udp = New-Object System.Net.Sockets.UdpClient } catch { $udp = $null } }
         $now = [datetime]::UtcNow
-        $due = @()
+        # Take AND send under the queue lock: Clear-FeederQueue takes the same lock to halt, so a
+        # frame taken here is on the wire before its off frame, and none is taken after it.
         [System.Threading.Monitor]::Enter($sync.queue.SyncRoot)
         try {
-            for ($i = $sync.queue.Count - 1; $i -ge 0; $i--) {
-                if ($sync.queue[$i].due -le $now) {
-                    $due += ,$sync.queue[$i]
-                    $sync.queue.RemoveAt($i)
+            if (-not $sync.halt) {
+                $due = @()
+                for ($i = $sync.queue.Count - 1; $i -ge 0; $i--) {
+                    $e = $sync.queue[$i]
+                    # A stroke's last "k" waits for its "q" to have gone, and then for the interval.
+                    $ready = $e.due -le $now
+                    if ($ready -and $e.last -and $null -ne $e.stroke) {
+                        $ready = $null -ne $e.stroke.qAt -and $now -ge $e.stroke.qAt.AddMilliseconds($e.stroke.gap)
+                    }
+                    if ($ready) {
+                        $due += ,$e
+                        $sync.queue.RemoveAt($i)
+                    }
+                }
+                # Oldest first, by a plain insertion sort over these few: a Sort-Object pipeline
+                # costs milliseconds, and a stop waits for this lock.
+                for ($a = 1; $a -lt $due.Count; $a++) {
+                    $x = $due[$a]; $b = $a - 1
+                    while ($b -ge 0 -and $due[$b].due -gt $x.due) { $due[$b + 1] = $due[$b]; $b-- }
+                    $due[$b + 1] = $x
+                }
+                for ($j = 0; $j -lt $due.Count; $j++) {
+                    $f = $due[$j]
+                    $sent = $false
+                    try {
+                        if ($null -eq $ep) { throw "the gantry board's address does not parse" }
+                        $bytes = [System.Text.Encoding]::ASCII.GetBytes($f.cmd)
+                        [void]$udp.Send($bytes, $bytes.Length, $ep)
+                        $sent = $true
+                    } catch {
+                        # A frame that did not go out is counted for the journal and nothing
+                        # else: the worker carries on exactly as before. Inside its own try, so
+                        # counting can never end this loop.
+                        try { $sync.sendErrors[[int]$f.feeder] = [long]$sync.sendErrors[[int]$f.feeder] + 1 } catch { }
+                    }
+                    if (-not $sent) {
+                        # The socket is not trusted again. A new one at once, here, so the next
+                        # frame (perhaps a stroke's last "k") does not fail with it: the only
+                        # socket made under the lock, and only after a send that failed. The frame
+                        # that failed is not sent again.
+                        try { if ($null -ne $udp) { $udp.Close() } } catch { }
+                        $udp = $null
+                        try { $udp = New-Object System.Net.Sockets.UdpClient } catch { $udp = $null }
+                    }
+                    if ($null -eq $f.stroke) { continue }
+                    if (-not $sent) { $f.stroke.failed = $true }
+                    if (-not $f.last) { $f.stroke.qAt = [datetime]::UtcNow; continue }
+                    # The stroke's final "k": it is at rest from now, if every frame of it left and
+                    # no later frame for the same feeder is waiting (a second stroke queued on top).
+                    if ($f.stroke.failed -or $null -eq $sync.restAt) { continue }
+                    $more = $false
+                    for ($m = $j + 1; $m -lt $due.Count; $m++) { if ($due[$m].feeder -eq $f.feeder) { $more = $true } }
+                    foreach ($e in $sync.queue) { if ($e.feeder -eq $f.feeder) { $more = $true } }
+                    if (-not $more) { $sync.restAt[[int]$f.feeder] = [datetime]::UtcNow.Ticks }
                 }
             }
         } finally { [System.Threading.Monitor]::Exit($sync.queue.SyncRoot) }
-        foreach ($f in ($due | Sort-Object due)) {
-            try {
-                $udp = New-Object System.Net.Sockets.UdpClient
-                $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($sync.gantryIp), 1000)
-                $bytes = [System.Text.Encoding]::ASCII.GetBytes($f.cmd)
-                $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
-                $udp.Close()
-            } catch {
-                # A frame that did not go out is counted for the journal and nothing else: the
-                # worker carries on exactly as before. Inside its own try, so counting can never
-                # end this loop.
-                try { $sync.sendErrors[[int]$f.feeder] = [long]$sync.sendErrors[[int]$f.feeder] + 1 } catch { }
-            }
-        }
         Start-Sleep -Milliseconds 4
     }
+    try { if ($null -ne $udp) { $udp.Close() } } catch { }
 }
 
 $feederRunspace = [runspacefactory]::CreateRunspace()
@@ -894,36 +1004,64 @@ if ($null -ne $journalSync) { $journalSync.feeder = $feederSync }
 # Queue one pneumatic stroke. The first frame goes out on this thread so the response the
 # operator gets is not ahead of the machine; the other two are timestamped and left to the
 # worker. Returns immediately - the caller is free to command a move in the same breath.
+# Returns $true once the stroke is queued, and $false, having sent and queued nothing, while
+# the feeders are halted by a stop (until the next arm). The halt is read under the queue lock,
+# with the first frame sent under it too, so no stroke can start after Clear-FeederQueue's.
 function Add-FeederStroke([int]$fd, [int]$intervalMs) {
     $off = "01" + $fd + "k"
     $on  = "01" + $fd + "q"
-    $firstSent = Send-Gantry-Udp $off
-    $t0 = [datetime]::UtcNow
+    $firstSent = $false
     [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
     try {
-        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd })
-        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd })
+        if ($feederSync.halt) { return $false }
+        $firstSent = Send-Gantry-Udp $off
+        $t0 = [datetime]::UtcNow
+        # Unfinished from now: Test-FeederAtRest answers $null until the worker's last "k".
+        if ($null -ne $feederSync.restAt) { $feederSync.restAt.Remove($fd) }
+        $stroke = [pscustomobject]@{ gap = $intervalMs; qAt = $null; failed = (-not $firstSent) }
+        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd; stroke = $stroke; last = $false })
+        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd; stroke = $stroke; last = $true })
     } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
     # Counted for the journal: a stroke COMMANDED, never one seen to advance the tape (the
     # gantry board acknowledges nothing), and the first frame when it could not be sent; the
     # worker counts the other two.
     Add-JournalCount ("feeder:" + $fd) "strokes_cmd"
     if (-not $firstSent) { Add-JournalCount ("feeder:" + $fd) "send_errors" }
+    return $true
 }
 
-# Drop every queued frame and de-energise each feeder that had one. Returns the feeder
-# numbers affected. WARNING Dropping the queue alone is not enough: a cancelled stroke may
-# already have had its "01<n>q" sent, so the "off" frame goes out unconditionally for every
-# feeder that appears in the queue.
+# Halt the feeders, drop every queued frame and de-energise each feeder that had one. Returns
+# the feeder numbers affected. The halt, the list and the clearing happen under the queue lock
+# the worker sends under, so by the time this holds the lock every frame the worker took has
+# gone out, and it takes none after: its "01<n>q" can no longer follow the "01<n>k" sent here.
+# The halt holds until Invoke-Arm.
+# WARNING Dropping the queue alone is not enough: a cancelled stroke may already have had its
+# "01<n>q" sent, so the "off" frame goes out unconditionally for every feeder that appears in
+# the queue. Like every frame to the gantry board it is unacknowledged: it LEFT this PC.
 function Clear-FeederQueue {
     $feeders = @()
+    if ($null -eq $feederSync -or $null -eq $feederSync.queue) { return $feeders }
     [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
     try {
+        $feederSync.halt = $true
         foreach ($e in $feederSync.queue) { if ($feeders -notcontains $e.feeder) { $feeders += $e.feeder } }
         $feederSync.queue.Clear()
     } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
     foreach ($fd in $feeders) { Send-Gantry-Udp ("01" + $fd + "k") | Out-Null }
     return $feeders
+}
+
+# How long feeder $fd has been at rest, in ms: the time since its last stroke's final
+# "01<n>k" left this PC. $null while a stroke is queued or under way, after a stroke a stop cut
+# short or one with a frame that could not be sent, and for a feeder not stroked since the
+# server started. A FACT about this PC's socket only: the board acknowledges nothing, and the
+# tape's settle time after that frame is not measured on this machine, so a caller that needs
+# the tape still adds a settle time of its own.
+function Test-FeederAtRest([int]$fd) {
+    if ($null -eq $feederSync -or $null -eq $feederSync.restAt) { return $null }
+    $at = $feederSync.restAt[$fd]
+    if ($null -eq $at) { return $null }
+    return ([datetime]::UtcNow.Ticks - [long]$at) / [double][TimeSpan]::TicksPerMillisecond
 }
 
 # ⚠⚠ SAFETY RESIDUALS (CLAUDE.md "Non-negotiable", docs/SAFETY-RESIDUALS.md):
@@ -1079,6 +1217,9 @@ function Disable-Drives {
 # arms first when it has to (owner, 2026-10-18: one button). What happened to the gantry is
 # left in $script:armGantryMsg; $machineState.gantry_enabled says whether it is live.
 function Invoke-Arm {
+    # Arming is what releases the feeders a stop halted (Clear-FeederQueue): the operator's
+    # authorisation, never something a stop or a timer undoes on its own.
+    if ($null -ne $feederSync) { $feederSync.halt = $false }
     $machineState.armed = $true
     $machineState.armed_by = "Operator at machine"
     if (-not $controllerConnected) {
@@ -3561,19 +3702,38 @@ while ($listener.IsListening) {
         }
 
         # 13. API: Feeders Advance (1..80)
+        # A feeder outside 1..80, an interval outside 10..500 ms (80 when none is given) and a
+        # stroke while a stop has halted the feeders are refused, and nothing is sent. Until
+        # 2026-10-19 a feeder outside 1..80 was answered as if nothing were wrong, and any
+        # interval was taken.
         if ($urlPath -eq "/api/feeder/advance") {
             if (-not (Test-Armed)) { continue }
-            $fd = [int]($request.QueryString["id"])
-            $interval = if ($request.QueryString["interval"]) { [int]$request.QueryString["interval"] } else { 80 }
-            if ($fd -ge 1 -and $fd -le 80) {
-                # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k. The first frame
-                # goes out now; the other two are queued for the worker thread, so this
-                # handler returns at once and the gantry can travel across the stroke.
-                # It also means /api/stop stays answerable while a feeder is advancing,
-                # which it was not while this slept.
-                Add-FeederStroke $fd $interval
-                $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
+            $fdText = [string]$request.QueryString["id"]
+            $ivText = [string]$request.QueryString["interval"]
+            $fd = 0
+            $interval = 80
+            $intStyle = [System.Globalization.NumberStyles]::Integer
+            $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+            if (-not [int]::TryParse($fdText, $intStyle, $invCulture, [ref]$fd) -or $fd -lt 1 -or $fd -gt 80) {
+                if ($fdText.Length -gt 12) { $fdText = $fdText.Substring(0, 12) + "..." }
+                Send-Refusal ("Feeder stroke refused: the feeder must be a whole number from 1 to 80, not '" + $fdText + "'. Nothing was sent")
+                continue
             }
+            if ($ivText -and (-not [int]::TryParse($ivText, $intStyle, $invCulture, [ref]$interval) -or $interval -lt 10 -or $interval -gt 500)) {
+                if ($ivText.Length -gt 12) { $ivText = $ivText.Substring(0, 12) + "..." }
+                Send-Refusal ("Feeder stroke refused: the interval must be a whole number of ms from 10 to 500, not '" + $ivText + "'. Nothing was sent")
+                continue
+            }
+            # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k. The first frame
+            # goes out now; the other two are queued for the worker thread, so this
+            # handler returns at once and the gantry can travel across the stroke.
+            # It also means /api/stop stays answerable while a feeder is advancing,
+            # which it was not while this slept.
+            if (-not (Add-FeederStroke $fd $interval)) {
+                Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
+                continue
+            }
+            $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
             Send-Json $machineState
             continue
         }

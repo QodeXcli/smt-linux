@@ -1709,13 +1709,35 @@ function Test-EncoderLimits {
 }
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
+#
+# ⚠⚠ SAFETY RESIDUALS (CLAUDE.md "Non-negotiable", docs/SAFETY-RESIDUALS.md). This is the
+# software's stop, and it reaches the ZMC and the feeder queue only. The E-stop is
+# single-channel and needs a person, and it is the only stop that reaches all three
+# controllers. There is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected, because
+# the check in Test-EncoderLimits runs only with encoders wired and none is; and no software
+# stop reaches the head board's Z lifts or rotations. Nothing sent here is acknowledged:
+# Disable-Drives sends nothing while the ZMC is not connected and keeps no answer when it is.
+#
+# Its two lines go to [Console]::Out, which the launcher redirects to logs\server.log, and
+# never to the pipeline. A PowerShell function's pipeline output IS its return value, so the
+# Write-Output used here until 2026-10-19 joined the return of every function that called
+# this one: Test-EncoderLimits returned @("SAFE STATE: ...", $false), which made
+# -not (Test-EncoderLimits) in Sync-Hardware-State false, so the AXISSTATUS checks still ran
+# after the safe state had been entered (dormant while the encoders are unwired); and the
+# SAFE STATE line of a STOP taken by Test-StopRequested was consumed by its caller's if and
+# never reached the log. Here only where the text goes changed: the same actions run in the
+# same order. The callers now get the return they were written for (Test-EncoderLimits exactly
+# $false, Test-StopRequested exactly $true), so Sync-Hardware-State reads no AXISSTATUS after a
+# following-error or racking safe state. A print that fails is dropped, so it can never keep
+# the rest of the stop from running.
 function Enter-SafeState([string]$reason) {
     # WARNING First, before the drives: a queued feeder frame is a solenoid that would
     # energise AFTER the stop. Clear-FeederQueue drops the queue and sends the off frame
     # for every feeder in it.
     $cancelled = Clear-FeederQueue
     if ($cancelled.Count -gt 0) {
-        Write-Output ("Stop cancelled queued feeder strokes: " + ($cancelled -join ", "))
+        try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
     }
     Disable-Drives
     $machineState.armed = $false
@@ -1723,7 +1745,7 @@ function Enter-SafeState([string]$reason) {
     $machineState.gantry_enabled = $false
     $machineState.datum_set = $false
     $machineState.last = "SAFE STATE: $reason"
-    Write-Output "SAFE STATE: $reason"
+    try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
 }
 
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm

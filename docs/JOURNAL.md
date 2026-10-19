@@ -7,14 +7,18 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 3**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 4**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
-(`journal_store.py`), which turns spool files into the database exactly once; and the store's
+(`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
-corruption recovery. No process runs the store yet, and the server, the launcher and the page
-write no spool yet, so nothing on the machine is recorded and nothing that runs on the machine
-has changed. A backup or a rebuild can be run by hand from the command line. The journal
-service, the producers and the page arrive in later steps.
+corruption recovery; and, in the server, the fix the server's recording will stand on:
+`Enter-SafeState` prints its lines to the console instead of returning them (*The server's
+SAFE STATE line*). No process runs the store yet, and the server, the launcher and the page
+write no spool yet, so nothing on the machine is recorded. Step 4 is the only one that changes
+what runs on the machine: where two lines are printed and, in a path that is dormant while no
+encoder is wired, what `Test-EncoderLimits` returns. The stop's own actions are unchanged. A
+backup or a rebuild can be run by hand from the command line. The journal service, the
+producers and the page arrive in later steps.
 
 ## ⚠ A record, not a safety function
 
@@ -63,8 +67,8 @@ title that claims a drive off, an axis stopped or a frame sent.
 
 "Written by" is the producer the plan assigns. **Only the store's derived events,
 `production.record`, and the store's own `backup.done`, `backup.failed` and `db.recovered`
-exist after step 3**; the server, the launcher, the journal service and the page start writing
-in later steps.
+exist after step 4** (step 4 adds no kind and writes no event); the server, the launcher, the
+journal service and the page start writing in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -549,6 +553,48 @@ recorded (`config_version`).
 Keep the spool folder: it is the record. A rebuild from it gives the same rows, which
 `scripts/test_journal_store.py` checks table by table.
 
+## The server's SAFE STATE line
+
+Step 4 records nothing. It is in the journal's plan because the server's recording (step 5)
+puts its `safe_state` hook inside `Enter-SafeState`, and that hook must write nothing to the
+PowerShell pipeline. `Enter-SafeState` itself did, and that was a bug of its own.
+
+A PowerShell function's pipeline output **is** its return value. `Enter-SafeState` printed its
+two lines, `Stop cancelled queued feeder strokes: …` and `SAFE STATE: <reason>`, with
+`Write-Output`, so the text joined the return of whichever function called it:
+
+- `Test-EncoderLimits` returned `@("SAFE STATE: …", $false)` after a following error or racking,
+  so `-not (Test-EncoderLimits)` in `Sync-Hardware-State` was false. The AXISSTATUS checks then
+  still ran after the safe state had been entered, and an axis alarm read there would have
+  entered it a second time and replaced the reason in `last`. This was dormant, because no
+  encoder is wired (`x_encoder_wired` and `y_encoders_wired` are false).
+- `Test-StopRequested` returned `@("SAFE STATE: Software STOP", $true)` for a STOP or disarm taken
+  during homing. Its callers only test it with `if`, so they behaved correctly, but the line
+  was consumed there and never reached `logs\server.log`.
+
+Since step 4, both lines go to `[Console]::Out`, which the launcher redirects to
+`logs\server.log` just as it does the server's other output. Each write sits in its own
+`try`/`catch`, so a console that cannot be written to drops the line and the stop goes on.
+`Test-EncoderLimits` now returns exactly `$false` and `Test-StopRequested` exactly `$true` or
+`$false`. The SAFE STATE line of a STOP taken during homing is now in `server.log`, and the two
+existing server tests that take one show it (`test_stop_during_homing.ps1` and
+`test_homing_sim.ps1` each print two more `SAFE STATE: Software STOP` lines, and pass as
+before).
+
+Nothing else changes. `Enter-SafeState` clears the feeder queue, calls `Disable-Drives` and
+clears `armed`, `armed_by`, `gantry_enabled` and `datum_set` in the same order, with the same
+`last`. `Invoke-SoftwareStop` sends the same frames in the same order, and every answer and
+refusal is the same. The callers in the main loop printed the line to `server.log` before, and
+still do.
+
+⚠ This is the software's stop, and it is not made any safer here. It reaches the ZMC and the
+feeder queue only, and nothing it sends is acknowledged. The residuals stand as stated at the
+top of this document: a single-channel E-stop that needs a person; no external device
+monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+(Y1 against Y2) undetected; no software stop reaches the head board's Z lifts or rotations. The
+comment above `Enter-SafeState` restates them, and `scripts/test_safe_state_output.ps1` fails
+if any of them leaves it.
+
 ## Fault codes: `journal_faults.json`
 
 The journal's store seeds its `fault_code` table from `journal_faults.json`, at the repository
@@ -742,15 +788,24 @@ machine PC before the journal service relies on them:
   making the call fail.
 - **Sharing violations while the configuration archive reads** `machine-state.json`, which the
   server rewrites on every status poll; simulated here the same way.
+- **The SAFE STATE line in the 32-bit Windows PowerShell 5.1, under the launcher.** Here it is
+  tested with PowerShell 7 and a captured `[Console]::Out`. Not proven: that the line reaches
+  `logs\server.log` through the launcher's stdout redirect; where it lands among the server's
+  other lines, since the host and `[Console]::Out` are two writers on one redirected handle;
+  and the code page it is written in (every reason is ASCII today). On the PC, run
+  `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File
+  scripts\test_safe_state_output.ps1`, then press DISARM once and look for
+  `SAFE STATE: Operator disarmed` in `logs\server.log`.
 
 ## How to test
 
 Run from the repository root. CI runs the workspace-wide `cargo fmt --all --check`,
 `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, which
-include items 1 to 3. CI runs no Python, and runs node only for the page tests
-(`scripts/test_*.mjs`, which `scripts/run_ps_tests.ps1` runs in the `ps-tests` job), none of
-which is listed here: items 4 to 9 are run by hand (Python 3.8 or newer, standard library only;
-the machine PC has `C:\Python314`).
+include items 1 to 3. CI runs no Python. Its `ps-tests` job runs every `scripts/test_*.ps1`
+under PowerShell 7 and every `scripts/test_*.mjs` with node, through `scripts/run_ps_tests.ps1`,
+so the PowerShell items below run in CI as well. The Python items are run by hand (Python 3.8
+or newer, standard library only, where the machine PC has `C:\Python314`), and Windows
+PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
 
 1. `cargo test -p smt-contract --test journal_fault_catalogue`: `journal_faults.json` matches
    `FaultCode::ALL` and `default_policy_table()` text for text; 902 `OperatorStopRequest` and
@@ -823,3 +878,25 @@ the machine PC has `C:\Python314`).
    `smt.db` from every spool file and `production-log.jsonl` and keeps the old file as
    `smt.db.before-rebuild-<utc>`; exits 3 without changing anything while `journal.lock` is
    held.
+10. `pwsh -NoProfile -File scripts/test_safe_state_output.ps1` (step 4): `Test-EncoderLimits`
+    returns exactly one `$false` after a following error (`x_encoder_wired`, DPOS - MPOS over
+    the limit) and after racking, and exactly one `$true` within the limits and with no encoder
+    wired; `Sync-Hardware-State` then reads no AXISSTATUS and enters the safe state once,
+    keeping the following error as the reason; `Test-StopRequested` returns exactly one `$true`
+    for STOP and for disarm, and exactly one `$false` for a status poll and for a request
+    refused as busy; each SAFE STATE line reaches the console and nothing reaches the pipeline;
+    `Enter-SafeState` still clears the feeder queue before the drives and sets the same state,
+    and `Invoke-SoftwareStop` sends the same frames in the same order, after RAPIDSTOP when
+    `Test-StopRequested` takes the STOP; a console that throws on every write keeps no part of
+    the safe state from running; `Enter-SafeState` calls no `Write-Output` (nor `echo`,
+    `Write-Host`, `Out-Host`, `Out-Default`) and both its console writes sit in a `try` with a
+    `catch`; the comment above `Enter-SafeState` names every standing residual, and the test's
+    own header carries the statement. Run against the server before step 4, it fails 19 of its
+    28 checks: the returns, the console lines, the source checks and `Sync-Hardware-State`'s
+    second safe state. The checks of what `Enter-SafeState`, `Invoke-SoftwareStop` and
+    `Test-StopRequested` send, and in what order, pass there too.
+11. The server's existing offline tests, re-run whenever `webui-server.ps1` changes:
+    `pwsh -NoProfile -File scripts/test_homing_sim.ps1`, `scripts/test_stop_during_homing.ps1`,
+    `scripts/test_production_counters.ps1` and `scripts/test_calibration_file.ps1`. Each takes
+    the server's real functions from its source, so it must still parse and every top-level
+    function must still load without the server running.

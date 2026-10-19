@@ -825,6 +825,36 @@ check("... rebuilds machine|stops to the same total, and is a no-op the second t
       and js.reclassify(conn) == 0)
 conn.close()
 
+# One STOP pressed during a homing cycle: the homing watch's software stop, then the homing
+# route's own safe state for the same press, which the server marks follows_stop. One stop.
+root = new_root("follows-stop")
+conn = opened(root)
+G = "g" * 32
+spool_file(root, "ps-20261019T050000Z-" + G + ".jsonl",
+           line("ps", G, 1, "safe_state", T0, msg="Software STOP", data={"follows_stop": False}, route="/api/datum/home", req=7),
+           line("ps", G, 2, "stop.software", T0 + 1, data={"via": "homing_watch_stop", "path": "/api/stop"},
+                route="/api/datum/home", req=7),
+           line("ps", G, 3, "safe_state", T0 + 2, msg="Stopped by the operator during the head reset.",
+                data={"follows_stop": True}, route="/api/datum/home", req=7),
+           line("ps", G, 4, "safe_state", T0 + 3, msg="Stopped by the operator during homing.",
+                data={"follows_stop": True}, route="/api/datum/home", req=9),
+           line("ps", G, 5, "safe_state", T0 + 4, msg="Stopped by the operator during homing.", route="/api/datum/home", req=11))
+drain(conn, root)
+rows = conn.execute("SELECT seq, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (G,)).fetchall()
+check("a safe state that follows a stop already taken keeps its cause, as a warning and never a stop",
+      rows == [(1, "software_stop", "stop", None), (2, None, "stop", 902), (3, "head_reset_stopped", "warning", None),
+               (4, "homing_failed", "warning", None), (5, "homing_failed", "stop", None)], rows)
+check("... so one press is one row in v_stop and one in machine|stops (the unmarked one is still a stop)",
+      [s for (s,) in conn.execute("SELECT msg FROM v_stop ORDER BY t_ms")]
+      == ["Software STOP", "Stopped by the operator during homing."]
+      and one(conn, "SELECT total FROM v_usage WHERE item='machine' AND metric='stops'") == 2)
+conn.execute("UPDATE meta SET value='0' WHERE key='classifier_version'")
+js.reclassify(conn)
+check("... and a reclassification gives the same severities and the same machine|stops",
+      conn.execute("SELECT seq, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (G,)).fetchall() == rows
+      and one(conn, "SELECT total FROM v_usage WHERE item='machine' AND metric='stops'") == 2)
+conn.close()
+
 # ==========================================================================================
 # 10. Usage: counters, reset markers, the gantry's enabled time
 # ==========================================================================================
@@ -1035,6 +1065,25 @@ spool_file(root, "ps-20261020T050000Z-" + CN + ".jsonl",
 drain(conn, root, t_ms=NOW)
 check("... and two lines a day apart with no monotonic clock add nothing for that step",
       enabled_s(conn) == 300, enabled_s(conn))
+conn.close()
+
+# A writer's own line put ahead of events that were still queued (what the server's worker did
+# before its lines waited for an empty queue): each step is counted once, never twice.
+root = new_root("out-of-order")
+conn = opened(root)
+OO = "o" * 32
+spool_file(root, "ps-20261019T050000Z-" + OO + ".jsonl",
+           line("ps", OO, 1, "arm", T0, mono=0, st={"armed": True, "en": True}),
+           line("ps", OO, 2, "counters", T0 + 3000, mono=3000, data={"delta": {"feeder:1|strokes_cmd": 1}}),
+           line("ps", OO, 3, "note", T0 + 1000, mono=1000, st={"armed": True, "en": True}),
+           line("ps", OO, 4, "note", T0 + 2000, mono=2000, st={"armed": True, "en": True}),
+           line("ps", OO, 5, "note", T0 + 4000, mono=4000, st={"armed": True, "en": True}),
+           line("ps", OO, 6, "safe_state", T0 + 5000, mono=5000, msg="Operator disarmed", st={"armed": False, "en": False}),
+           line("ps", OO, 7, "spool.close", T0 + 5001, mono=5001))
+drain(conn, root, t_ms=NOW)
+check("lines written out of order: the 5 s enabled are counted once (not 7), with no clock jump and no gap",
+      enabled_s(conn) == 5 and one(conn, "SELECT COUNT(*) FROM event WHERE kind IN ('clock.jump', 'journal.gap')") == 0
+      and one(conn, "SELECT last_seq FROM boot WHERE boot=?", OO) == 7, enabled_s(conn))
 conn.close()
 
 # A PC that booted with a stale clock names its files wrongly: supersession is not read from names.
@@ -2095,7 +2144,7 @@ check("docs/JOURNAL.md names every kind and cause", not missing, missing)
 RESIDUALS = ["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
              "Z lifts or rotations"]
 for rel in ("journal_client.py", "journal_store.py", "scripts/test_journal_store.py", "scripts/gen_jalali_fixture.js",
-            "docs/JOURNAL.md"):
+            "scripts/test_event_log.ps1", "docs/JOURNAL.md"):
     text = open(os.path.join(ROOT, rel), encoding="utf-8").read()
     head = text[:4000] if rel != "docs/JOURNAL.md" else text
     gone = [r for r in RESIDUALS if r not in head]
@@ -2110,6 +2159,42 @@ check("the fixture carries the statement word for word, with every residual",
 check("journal_store imports no sockets and no vision code",
       not re.search(r"^\s*(import|from)\s+(socket|http|urllib|vision_core|cv2|numpy)\b",
                     open(os.path.join(ROOT, "journal_store.py"), encoding="utf-8").read(), re.M))
+
+# ==========================================================================================
+# 20. What webui-server.ps1 writes (journal plan step 5): registered kinds only, no E-stop
+# ==========================================================================================
+# Every call, in either quote style; one whose kind is not a quoted constant fails here, since
+# no check could then see which kind it writes.
+written, not_constant = [], []
+for n, text in enumerate(SERVER.splitlines(), 1):
+    if text.lstrip().startswith("#"):
+        continue
+    for m in re.finditer(r"Write-Journal(?![\w-])", text):
+        if text[:m.start()].rstrip().endswith("function"):
+            continue
+        lit = re.match(r"""\s+(["'])([^"'`$]+)\1""", text[m.end():])
+        if lit:
+            written.append(lit.group(2))
+        else:
+            not_constant.append("webui-server.ps1:%d: %s" % (n, text.strip()[:120]))
+own = [k for _, k in re.findall(r"""New-SpoolEvent \$w \$s (["'])([^"']+)\1""", SERVER)]
+check("found the server's Write-Journal calls and its worker's own lines",
+      len(written) >= 18 and set(own) == {"log.gap", "counters", "alive", "spool.close"}, (len(written), sorted(set(own))))
+check("every Write-Journal call names its kind as a quoted constant", not not_constant, not_constant)
+unknown = sorted({k for k in written + own if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
+check("every kind webui-server.ps1 writes is in EVENT_KINDS with a Persian title", not unknown, unknown)
+check("... and none of them is an E-stop kind", not [k for k in written + own if re.search(r"(^|\.)e_?stop", k)])
+busy = re.findall(r'Write-Journal "refusal" "((?:[^"`]|`.)*)"', SERVER)
+check("the busy answer recorded during homing classifies as busy",
+      busy and all(js.classify_refusal(subst(t)) == "busy" for t in busy), busy)
+check("the homing watch's stops are named so that only STOP carries 902, never a disarm",
+      set(re.findall(r'"(homing_watch_[a-z]+)"', SERVER)) == {"homing_watch_stop", "homing_watch_disarm"}
+      and "homing_watch_stop" in js.VIA_902 and "homing_watch_disarm" not in js.VIA_902 and "api/stop" in js.VIA_902)
+i, j = SERVER.find("# The journal: what this server did"), SERVER.find("$journalDataRoot = ")
+block = re.sub(r"\s*\n#\s*", " ", SERVER[i:j]) if 0 <= i < j else ""
+gone = [r for r in RESIDUALS if r not in block]
+check("webui-server.ps1's journal block states it is a record, not a safety function, with every residual",
+      "RECORD, not a safety function" in block and "no E-stop event kind" in block and not gone, gone)
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

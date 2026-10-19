@@ -7,17 +7,23 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 4**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 5**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
-corruption recovery; and, in the server, the fix the server's recording will stand on:
+corruption recovery; in the server, the fix the server's recording stands on:
 `Enter-SafeState` prints its lines to the console instead of returning them (*The server's
-SAFE STATE line*). No process runs the store yet, and the server, the launcher and the page
-write no spool yet, so nothing on the machine is recorded. Step 4 is the only one that changes
-what runs on the machine: where two lines are printed and, in a path that is dormant while no
-encoder is wired, what `Test-EncoderLimits` returns. The stop's own actions are unchanged. A
-backup or a rebuild can be run by hand from the command line. The journal service, the
+SAFE STATE line*); and the server's own record: from step 5, `webui-server.ps1` writes its
+stops, safe states, refusals, arm, datum, homing and head-reset results, ZMC connects and link
+losses, internal errors and its start to a spool file from a worker runspace (*What the server
+records*). No process runs the store yet, so that spool reaches `smt.db` only when the store is
+run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write no
+spool yet. Steps 4 and 5 are the ones that change what runs on the machine. Step 4 changed
+where two lines are printed and, in a path that is dormant while no encoder is wired, what
+`Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
+every refusal and every answer are unchanged, and the one thing the server sends that it did
+not send before is a read-only `?WDOG` query at start, recorded and never acted on. A backup
+or a rebuild can be run by hand from the command line. The journal service, the other
 producers and the page arrive in later steps.
 
 ## ⚠ A record, not a safety function
@@ -65,32 +71,33 @@ the ZMC is not connected, and keeps no answer when it is, so a `safe_state` row 
 that the drives went off, and its title does not say so. The test fails on a kind or cause
 title that claims a drive off, an axis stopped or a frame sent.
 
-"Written by" is the producer the plan assigns. **Only the store's derived events,
-`production.record`, and the store's own `backup.done`, `backup.failed` and `db.recovered`
-exist after step 4** (step 4 adds no kind and writes no event); the server, the launcher, the
+"Written by" is the producer the plan assigns. **What exists after step 5**: the store's
+derived events, `production.record`, the store's own `backup.done`, `backup.failed` and
+`db.recovered`, and the server's kinds marked *(step 5)* below (*What the server records*).
+The rows marked "server" without *(step 5)* are the plan's next server step; the launcher, the
 journal service and the page start writing in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
-| `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, and the homing watch (`data.via`) |
-| `safe_state` | stop | stop | حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود) | server: `Enter-SafeState` |
-| `refusal` | refusal | notice | فرمان رد شد | server: `Send-Refusal` |
+| `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, and the homing watch (`data.via`) *(step 5)* |
+| `safe_state` | stop | stop | حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود) | server: `Enter-SafeState` *(step 5)* |
+| `refusal` | refusal | notice | فرمان رد شد | server: `Send-Refusal`, and the busy answer during homing (`data.during`) *(step 5)* |
 | `request.forbidden` | refusal | warning | درخواستی از صفحهٔ دیگر رد شد | server: cross-origin check |
-| `arm` | arm | info | ARM زده شد | server |
-| `datum.set` | homing | info | مرجع گانتری ثبت شد | server |
-| `homing.done` | homing | info | Home گانتری کامل شد | server |
-| `head.reset` | homing | info | ریست هد | server |
-| `head.z_zero_asserted` | homing | notice | اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند | server |
-| `zmc.connected` | zmc | info | به کنترلر ZMC وصل شد | server |
-| `zmc.connect_failed` | zmc | warning | اتصال به کنترلر ZMC برقرار نشد | server |
-| `zmc.connection_lost` | zmc | warning | ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass in `Sync-Hardware-State` |
-| `zmc.not_answering` | zmc | warning | کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass |
-| `zmc.program_restarted` | zmc | warning | برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست) | server: ZMC bypass |
+| `arm` | arm | info | ARM زده شد | server: `Invoke-Arm` *(step 5)* |
+| `datum.set` | homing | info | مرجع گانتری ثبت شد | server: `Set-Datum` *(step 5)* |
+| `homing.done` | homing | info | Home گانتری کامل شد | server: the Reset homing cycle *(step 5)* |
+| `head.reset` | homing | info | ریست هد | server: the Reset homing cycle and `/api/head/z-home` (`data.via`) *(step 5)* |
+| `head.z_zero_asserted` | homing | notice | اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند | server: `/api/head/z-zero-here` *(step 5)* |
+| `zmc.connected` | zmc | info | به کنترلر ZMC وصل شد | server: `Try-ConnectZmc` *(step 5)* |
+| `zmc.connect_failed` | zmc | warning | اتصال به کنترلر ZMC برقرار نشد | server: `Try-ConnectZmc`, the first failure only *(step 5)* |
+| `zmc.connection_lost` | zmc | warning | ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass in `Sync-Hardware-State` *(step 5)* |
+| `zmc.not_answering` | zmc | warning | کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass *(step 5)* |
+| `zmc.program_restarted` | zmc | warning | برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server |
 | `config.changed` | config | info | تنظیمی از صفحه عوض شد | server |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
-| `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server |
+| `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)* |
 | `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server |
 | `job.saved` | config | info | برنامهٔ برد ذخیره شد | server |
 | `setting.changed` | config | info | تنظیم سوابق عوض شد | journal service |
@@ -101,17 +108,17 @@ journal service and the page start writing in later steps.
 | `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server |
 | `measurement` | measurement | info | اندازه‌گیری | page |
 | `maintenance.action` | maintenance | info | کار نگهداری یا صفر کردن شمارنده | page, through the journal service |
-| `counters` | maintenance | info | شمارش فرمان‌های فرستاده‌شده | server's journal worker, every 10 s when non-empty |
+| `counters` | maintenance | info | شمارش فرمان‌های فرستاده‌شده | server's journal worker, every 10 s when non-empty and with a stop or a safe state *(step 5; nothing counts until the next step)* |
 | `note` | note | info | یادداشت | page, through the journal service |
-| `server.start` | system | info | سرور شروع به کار کرد | server |
-| `server.stop` | system | info | سرور بسته شد | server |
-| `server.exception` | system | warning | خطای داخلی سرور (HTTP 500) | server |
+| `server.start` | system | info | سرور شروع به کار کرد | server, once the listener is up *(step 5)* |
+| `server.stop` | system | info | سرور بسته شد | server, when its request loop ends *(step 5)* |
+| `server.exception` | system | warning | خطای داخلی سرور (HTTP 500) | server: the loop's 500 answer *(step 5)* |
 | `launcher.start` | system | info | SMT Studio باز شد | launcher |
 | `launcher.session_end` | system | info | SMT Studio بسته شد | launcher, with the disarm POST's result |
 | `journal.start` | system | info | سرویس سوابق شروع به کار کرد | journal service |
-| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`) |
-| `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s |
-| `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events |
+| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5) |
+| `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
+| `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -125,6 +132,10 @@ Adjustments the store makes to a kind's row:
 - `safe_state` with cause `operator_disarm` is severity `info` in category `arm`: a disarm is
   shown with ARM and is not a stop.
 - `head.reset` is a `warning` when `data.missing` is non-empty or `data.ok` is false.
+- `safe_state` with `data.follows_stop` = true is a `warning` and keeps its cause: it is the
+  safe state the homing route enters for a STOP the same request already took, which the
+  server marks (*What the server records*). It is not in `v_stop` and adds nothing to
+  `machine|stops`, so one press is one stop (classifier version 2).
 - `zmc.connection_lost`, `zmc.not_answering` and `zmc.program_restarted` stay `warning` and
   are **never a stop**, whether or not `data.gantry_was_enabled` is true. These are the
   server's ZMC bypass paths in `Sync-Hardware-State`: the server clears its own
@@ -236,7 +247,7 @@ fsynced, and that, not a row in the database, is what "recorded" means.
 - A line is at most 1 MB. A new file is opened per process start, so a crashed writer's torn
   last line is never appended to; a writer that reopens after an error writes `\n` first when
   the file does not end in one.
-- The store accepts what PowerShell 5.1 and 7 write: a BOM, `<`-style escapes,
+- The store accepts what PowerShell 5.1 and 7 write: a BOM, `\u003c`-style escapes,
   `\/Date(...)\/` strings inside `data` (kept as text), CRLF, integral numbers written as
   floats.
 
@@ -301,8 +312,11 @@ only re-reads, and the database can be rebuilt from the spools, which are never 
   to the first with `st.en = false`, or to the last record of a process that ended uncleanly.
   It is summed step by step as the records are read: each step between two records counts the
   smaller of its wall-clock and monotonic deltas that is not negative, nothing when neither
-  is, and nothing for a step over a day. So a clock set forward or back adds no time that was
-  not measured, and the time after a process's last record is never counted. It is split
+  is, and nothing for a step over a day. A record behind the last one on the monotonic clock
+  (a line written out of order) adds nothing, is not a clock jump, and leaves the point the next
+  step is measured from where it was. So a clock set forward or back adds no time that was not
+  measured, no stretch is counted twice, and the time after a process's last record is never
+  counted. It is split
   across hours into `gantry|enabled_s` and is a **lower bound**. It deliberately does not use
   `armed`, which the three ZMC bypass paths leave true.
 - **Days.** `local_day` is the Gregorian date at the fixed offset in `meta.tz_offset_min`
@@ -519,11 +533,23 @@ of any process (the journal's included), a corrupt database and a lost WAL. Thes
 remain:
 
 - **Before the line is written.** Events still in a producer's memory: for the server, about one
-  20 ms cycle plus serialisation, at a power cut or `Stop-Process -Force` (the launcher waits
-  500 ms after its disarm POST to cover the normal close); for the page, between a click and its
-  outbox write. When a queue overflows, the drops are counted and written as `log.gap`.
+  20 ms cycle plus serialisation, at a power cut or a kill; for the page, between a click and
+  its outbox write. When a queue overflows, the drops are counted and written as `log.gap`.
+- **The server's last events when the launcher closes it.** The launcher, as built, posts its
+  disarm when the window closes and then ends the server with `Stop-Process -Force` at once,
+  without waiting. What the journal worker has not written by then is lost: up to about one
+  cycle, which can include the disarm's own `safe_state`. The request loop never ends, so
+  `spool.close` is not written and every close by the launcher reads as a session that did not
+  end cleanly. The counts are not held back 10 s in that case: the batch that writes the
+  disarm's `safe_state` writes the `counters` line with it. The plan's 500 ms wait after the
+  disarm POST is the launcher's own step and is not built, nor is a close that lets the request
+  loop end.
 - **A STOP is carried out before it is recorded.** A `stop.software` row says that software
   asked for a stop and which frames it sent, never that anything stopped.
+- **The server's queue while its disk refuses.** The worker retries the failed batch every
+  second; the queue then fills to 20,000 events (21,000 for stops and safe states) and drops the
+  rest, which the `log.gap` written after recovery counts. At the end of the request loop the
+  worker gets at most 1 s to finish.
 - **A disk that ignores FlushFileBuffers** (Windows write-cache policy, consumer SSDs) can lose
   a flushed line at a power cut. A UPS is the real mitigation.
 - **A lost tail is not a gap.** A seq gap shows a line lost in the middle of a session; lines
@@ -595,6 +621,133 @@ monitoring (EDM); no guard interlock; no controller- or drive-enforced travel li
 comment above `Enter-SafeState` restates them, and `scripts/test_safe_state_output.ps1` fails
 if any of them leaves it.
 
+## What the server records
+
+From step 5, `webui-server.ps1` writes its own events to a spool file in the v1 format, through
+code of its own (PowerShell, not `journal_client.py`). This section describes only what is built
+and tested; the rest of the server's hooks (configuration changes, maintenance counts, ZMC
+execute errors, cross-origin refusals, job and calibration saves) are the plan's next step.
+
+⚠ **The journal is a RECORD, not a safety function.** It stops nothing, prevents nothing and
+detects nothing in time. The machine's protection is unchanged by it: a single-channel E-stop
+that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+drive-enforced travel limit; racking (Y1 against Y2) undetected; no software stop reaches the
+head board's Z lifts or rotations. The E-stop input is mapped to no controller, so pressing it
+is not recorded and there is no E-stop kind. The comment on the journal block in the server and
+the header of `scripts/test_event_log.ps1` say the same, and `scripts/test_event_log.ps1` and
+`scripts/test_journal_store.py` fail if a residual leaves them.
+
+**Where.** `<data root>\spool\ps-<yyyymmddThhmmssZ>-<boot>.jsonl`, one file per server start.
+The data root is the server's new `-DataRoot` parameter, else `SMT_DATA_ROOT`, else `data\`
+beside the server script, which is `journal_client.data_root()`'s rule with the parameter in
+front. The paths are built by concatenation, not `Join-Path`, which in Windows PowerShell 5.1
+throws on a drive that does not exist: a bad data root shows as a journal error, and never
+keeps the server from starting.
+
+**How, and why a hook cannot hold up a stop.** Every hook is one call, to `Write-Journal` or to
+a helper that calls it, placed after the action it records (a refusal goes in just before its
+answer is sent; see the table). `Write-Journal` only puts the event (kind, msg, subj, data, the UTC
+time, the monotonic clock, the request's path and number, and `st`: armed, gantry enabled,
+datum, x, y copied from memory) in a synchronized queue. It touches no file, waits on nothing,
+writes nothing to the pipeline (a PowerShell function's pipeline output is its return value,
+*The server's SAFE STATE line*) and swallows its own errors; with no journal set up it returns
+at once. One worker runspace, started like the feeder worker and given only the journal's
+synchronized state, does the rest every 20 ms: it takes up to 2000 events, numbers them (`seq`
+from 1 for this start, contiguous), serialises each with the invariant culture (so a
+Persian-calendar Windows still writes Gregorian `t`) and `ConvertTo-Json -Compress -Depth 6`,
+appends the batch through a `FileStream` opened `Append`, `Write`, `FileShare.Read`, 64 KB,
+`WriteThrough`, and calls `Flush($true)`. A line over 1 MB, or one that cannot be serialised,
+is written with its `data` replaced by `{journal_note}` saying why. The main thread's cost per
+event, printed by the test as an INFO line, was 50 to 90 µs on PowerShell 7.4 here.
+
+**When the disk refuses.** The worker keeps the failed batch, with its numbers, and tries it
+again every second, reopening the file with the newline guard (a fragment left by a half-done
+write stays on its own line). This differs from `journal_client.py`, where a failed line uses
+its number up: here the same lines are written again, and the store keeps the first copy of a
+number it has read, so a half-written batch written again in full loses nothing and doubles
+nothing (`--check-spool` would report the repeat as a seq problem). While it waits, new events
+queue up to 20,000; past that they are counted as dropped, by kind, except that `stop.software`
+and `safe_state` may go 1,000 further. Once the disk takes writes again, the events queued
+meanwhile are written in order and then, once the queue is empty, a `log.gap` line (`dropped`,
+`by_kind`, `from_ms`, `to_ms`) for what was dropped (*The worker's own lines*). Nothing is
+refused because the journal cannot write (*Decisions and defaults*).
+
+**Health.** `/api/status` carries `journal`: `state` (`ok`, `error`, or `off` when the journal
+was not set up), `error` (why, in English), `queued` (waiting, including a batch being retried),
+`dropped`, `written`, `spool` and `boot`. A worker that has not looped for 5 s (a disk hanging
+inside a write), or has not started 10 s after the server did, is an `error`. The page shows
+none of it yet; its banners come with the page's steps.
+
+**The worker's own lines.** `counters` every 10 s when something was counted, and in the batch
+that writes a `stop.software` or a `safe_state`, so the counts up to a stop do not wait for the
+next 10 s (nothing calls `Add-JournalCount` until the next step; its names are checked against
+the store's rule, so one bad name cannot spoil the line);
+`alive` every 60 s (not stored); `log.gap` as above; and `spool.close` when the server's request
+loop ends: `server.stop` is queued, the existing shutdown runs as before, and then the worker is
+given at most 1 s to write what is queued and `spool.close`. The loop ends only when the
+listener fails, so a closed window or a kill leaves no `spool.close`, which the store reads as a
+session that did not end cleanly (*What can still be lost*).
+
+These lines are formed only once the queue is empty, so none is put in the file ahead of an
+event queued before it, and each is stamped with the latest of: the last line put in the file,
+the start of the worker's previous 20 ms cycle, and, for `log.gap`, its last drop. The request
+thread queues its events in the order it stamps them, so an event stamped before the previous
+cycle began is already in the file: times in the spool never go back, unless the request thread
+stalls for a whole cycle between taking an event's time and queuing it. Even then the store
+counts no stretch of enabled time twice (*How the store reads the spools*).
+
+What each hook records (`msg`, `subj`, `data`), with `route` and `req` the request being
+served:
+
+| kind | where | msg | subj | data |
+|---|---|---|---|---|
+| `refusal` | `Send-Refusal`, before its answer goes out, so a refusal whose answer fails is still recorded | the refusal text | | |
+| `refusal` | `Test-StopRequested`, the busy answer while homing, and during `/api/head/z-home`'s head reset, which the same watch serves; a status poll is not recorded | `Busy: the gantry is homing. …` (in both) | | `during` = `homing` or `head_reset`, `path` |
+| `safe_state` | the end of `Enter-SafeState`, after its actions and assignments | the reason | `machine` | `feeders_cancelled`, `zmc_connected`, `follows_stop` (true when the same request already took a software stop: the homing route entering the safe state again for that STOP) |
+| `stop.software` | the end of `Invoke-SoftwareStop`, after `safe_state` | `Software STOP: stop frames sent, none acknowledged.` | `machine` | `via` (`api/stop`, `homing_watch_stop`, `homing_watch_disarm`), `path`, `frames_sent`, `not_reached` = `head Z lifts and rotations`, `zmc_connected`, `shown` (what the page was told) |
+| `zmc.connected` | `Try-ConnectZmc`, on success, after the connect's own actions | `Connected to the ZMC at <ip>.` | `zmc` | `ip` |
+| `zmc.connect_failed` | `Try-ConnectZmc`: the first failure at start or after a success; the retries every 10 s are not recorded | `No connection to the ZMC at <ip> (ping: …). …` | `zmc` | `ip`, `rc` (null when the ping failed), `ping` |
+| `zmc.connection_lost`, `zmc.not_answering`, `zmc.program_restarted` | the three bypasses in `Sync-Hardware-State`, each once per transition | what the server did: cleared its own flags, nothing reached the drives | `zmc` | `armed_left`, `gantry_was_enabled`, `shown`; `ping` for `not_answering` |
+| `arm` | the end of `Invoke-Arm` | what happened to the gantry | `machine` | `gantry_enabled`, `zmc_connected` |
+| `datum.set` | the end of `Set-Datum` | the source | `gantry` | `source`, `id`, `x_mm`, `y_mm` |
+| `homing.done` | the Reset homing cycle, after its result is set and before it is answered | the result shown | `gantry` | `seconds`, `past_x_mm`, `past_y_mm`, `ms_per_read`, `head_problem`, `stop_x`, `stop_y` |
+| `head.reset` | after both `Invoke-HeadInit` calls (`Write-JournalHeadReset`); when a STOP ended the Reset homing cycle's head reset, after the route's own safe state, never before a stop action | the head reset's message | `head` | `ok`, `homed`, `missing`, `z_factor`, `via` (`homing`, `api/head/z-home`) |
+| `head.z_zero_asserted` | `/api/head/z-zero-here`, which stays ungated | the result shown | `head` | `nozzle_count` |
+| `server.exception` | the loop's 500 catch, after the 500 answer | the error | | `route`, `method`, `type`, `line` |
+| `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load` |
+| `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
+| `server.stop` | when the request loop ends | `The server's request loop ended.` | | |
+
+- **Nothing is recorded per `/api/status` poll or per successful `Zmc-Exec`.** The bypasses in
+  `Sync-Hardware-State` record a transition, not a state; `zmc.connection_lost` only while the
+  gantry was enabled, which is when that bypass changes anything.
+- **The three ZMC bypasses are recorded, not fixed.** The server clears `gantry_enabled` and
+  `datum_set` and leaves `armed` as it was (`armed_left`); it clears no feeder queue and sends
+  nothing to the drives, because it cannot reach the ZMC. A ZMC that accepts a connection and
+  then does not answer gives a `zmc.connected` and a `zmc.not_answering` at most every 10 s,
+  the connect throttle.
+- **`wdog_at_start` is a read-only `?WDOG` query**, whose syntax is not verified on this
+  controller; it is recorded and never acted on. It is the one thing the server sends that it
+  did not send before step 5.
+- `frames_sent` lists the commands the stop sent, in the order sent: the ZMC's only while it was
+  connected, since `Disable-Drives` sends nothing otherwise; the homing watch's own
+  `RAPIDSTOP(2)` first; then `RAPIDSTOP(2)`, `WDOG=0` and, when `Lock-Gantry` found Y2 unlinked
+  and relinked it, `BASE(2)`, `AXIS_MODE=0`, `CLUTCH_RATE=1000000` and `CONNECT(<ratio>, 1)`,
+  which gear Y2 to Y1 again with the drives off; then the four UDP frames. The read-only
+  queries (`?LINK_AXIS(2)` and the like) are not listed. Nothing acknowledges any of them.
+- **One STOP during homing enters the safe state twice.** The homing watch takes the STOP
+  (`safe_state` `Software STOP`, then `stop.software`), and the homing route, finding its step
+  ended by it, calls `Enter-SafeState` again with `Stopped by the operator during …`. That is
+  what the server does, unchanged. The second record carries `follows_stop` = true (the server
+  notes the request in which `Invoke-SoftwareStop` ran), and the store keeps it as a `warning`
+  with its cause, out of `v_stop` and the stop count, so one press is one stop.
+
+What did not change: every stop runs the same actions in the same order; every refusal, answer
+and return value is the same (`Test-EncoderLimits` exactly `$false`, `Test-StopRequested`
+exactly `$true` or `$false`, `Try-ConnectZmc` exactly one bool); the ZMC-stopped-answering
+line in the server log still carries the ping status, now kept for the record as well.
+`scripts/test_event_log.ps1` checks each of these.
+
 ## Fault codes: `journal_faults.json`
 
 The journal's store seeds its `fault_code` table from `journal_faults.json`, at the repository
@@ -645,13 +798,16 @@ These were decided before the code that uses them, so that later steps build to 
 - **Data root.** *Default, the owner may change it.* `<code folder>\data\`, beside `evidence\`
   and `vision-cal\`, and gitignored as `/data/`. The `SMT_DATA_ROOT` environment variable
   overrides it, for example `C:\SMT-Data`. SQLite's WAL needs a plain local NTFS disk, so the
-  code folder must not be under OneDrive or a redirected Desktop or Documents folder.
+  code folder must not be under OneDrive or a redirected Desktop or Documents folder. In effect
+  for the server's spool from step 5, where the server's `-DataRoot` parameter overrides both.
 - **A journal that cannot write only warns.** *Default, the owner may change it.* When the
   journal or its spool cannot write, the page shows a Persian banner saying why and what clears
   it. No command is refused and no button is disabled. **This deviates from the contract**,
   whose `EvidenceWriteFailure` (503) policy is a ControlledStop, and the deviation stands
   pending hamed's word. The alternative on offer is to refuse to START the next board (never a
-  STOP, a disarm or a jog), and only while events are actually being dropped.
+  STOP, a disarm or a jog), and only while events are actually being dropped. In effect in the
+  server from step 5: a spool it cannot write is reported in `/api/status` (`journal.state`
+  `error`) and refuses nothing; the banner comes with the page.
 - **Shifts.** *Default, the owner may change it.* A from 07:00, B from 15:00, C from 23:00,
   Tehran time. A shift belongs to the local day it started on, so shift C of 19 October runs
   into the morning of the 20th. In effect from step 3 in `production_report`; the setting
@@ -765,6 +921,73 @@ Implementation choices taken in step 3, each the conservative one.
   a `journal` spool writer of their own that they close at once. `journal_client` is loaded from
   beside `journal_store.py`, since `python -I` leaves that folder off the import path.
 
+### Where the plan was silent (step 5)
+
+Implementation choices taken in step 5, each the conservative one.
+
+- **The data root also honours `SMT_DATA_ROOT`** when `-DataRoot` is not given, as
+  `journal_client.data_root()` does; the plan names only the parameter and the code folder.
+- **A failed write keeps its numbers.** The worker writes the same batch again rather than
+  spending the numbers as `journal_client.py` does, since the store keeps the first copy of a
+  number; nothing is lost and nothing is doubled.
+- **The shutdown wait comes last.** `server.stop` is queued as soon as the loop ends, but the
+  worker's wait of at most 1 s comes after the existing feeder-worker shutdown and `ZMC_Close`,
+  so the journal does not delay them.
+- **`frames_sent` is what was sent**, not the plan's fixed list: the ZMC's frames only while
+  the ZMC was connected, the homing watch's own `RAPIDSTOP(2)` ahead of them, and the Y2 relink
+  `Lock-Gantry` sends after `WDOG=0` when it sends one. The plan's
+  `Invoke-SoftwareStop` parameter `$via` is joined by `$path`, the request that asked for the
+  stop, which the homing watch knows and the route of the request being served does not.
+- **Messages say what the server did.** `stop.software` and the three ZMC bypass kinds carry a
+  `msg` stating what was sent or which of the server's own flags changed, and keep the text the
+  page was shown in `data.shown`: the page's "ZMC axes stopped and disabled" and "SAFE STATE:
+  ZMC connection lost" would otherwise be recorded as claims.
+- **`Send-Refusal` records before it answers**, so a refusal whose answer fails (the page went
+  away) is recorded, with the failure's own `server.exception` after it.
+- **`config.file_unreadable` also when `machine-state.json` is missing**, as the plan says
+  ("when it is not ok"), with `data.load` saying which; a file that parses to nothing is
+  `unreadable` rather than `ok`.
+- **The worker's health has two more checks**: a worker that has not looped for 5 s, or has not
+  started 10 s after the server, makes `journal.state` `error`.
+- **A count with a name the store would refuse is not counted** (`Add-JournalCount` checks the
+  item and metric patterns and refuses a negative or non-finite number), so one bad name cannot
+  turn a whole `counters` line into a bad line.
+- **The two existing tests that take named functions out of the server**
+  (`test_safe_state_output.ps1` and `test_calibration_file.ps1`) now take `Write-Journal` too,
+  because the functions they test call it; with no journal set up there it returns at once.
+
+### Where step 5 changed after review
+
+- **One STOP during homing is one stop.** The homing watch takes the STOP and the homing route
+  then enters the safe state again for it (`Stopped by the operator during …`), as it did
+  before; what the server does is unchanged. The second `safe_state` carries `follows_stop` =
+  true, from the request number `Invoke-SoftwareStop` notes (`$journalStopReq`), and the store
+  keeps it as a `warning` with its cause, out of `v_stop` and `machine|stops`
+  (`CLASSIFIER_VERSION` 2 applies this to rows already stored).
+- **`frames_sent` lists the Y2 relink.** `Disable-Drives` calls `Lock-Gantry` after `WDOG=0`,
+  which can send `BASE(2)`, `AXIS_MODE=0`, `CLUTCH_RATE=1000000` and `CONNECT(<ratio>, 1)`.
+  `Lock-Gantry` notes what it sent (`$journalRelinkSent`, which `Disable-Drives` empties first)
+  and the stop lists it. Its read-only queries are not listed.
+- **The worker's own lines come after the backlog.** The plan writes `log.gap` first. A line
+  formed while events were still queued was stamped later than they and put ahead of them, so
+  a file's times went back and the store counted that stretch of enabled time twice. Now
+  `log.gap`, `counters`, `alive` and `spool.close` are formed only once the queue is empty and
+  stamped no earlier than any line before them, so `log.gap` follows the events queued while
+  the disk refused. The store also takes a line behind on the monotonic clock as no step.
+- **The counts go out with a stop.** The batch that writes a `stop.software` or a `safe_state`
+  also writes the `counters` line, so the counts up to the launcher's disarm at a close are not
+  left for a 10 s cycle that the kill cuts short.
+- **The loss window at a close is stated as built** (*What can still be lost*): the launcher
+  does not wait after its disarm POST, so the 500 ms the plan gives it is not there.
+- **`during` names what was running.** The homing watch also serves `/api/head/z-home`'s head
+  reset, whose busy answer still says homing; the record says `head_reset` there.
+- **`head.reset` comes after the safe state** when a STOP ended the Reset homing cycle's head
+  reset (`Write-JournalHeadReset`, called after the route's `Enter-SafeState`), so no hook
+  comes before a stop action.
+- **Every `Write-Journal` call names its kind as a constant**, checked from the parse in
+  `test_event_log.ps1` and in either quote style in `test_journal_store.py`, so the checks that
+  each kind is registered and none is an E-stop kind cannot miss a call they cannot read.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -777,8 +1000,19 @@ machine PC before the journal service relies on them:
   unfinished file's size and time with `os.stat` and a finished file's growth from its
   directory entry, which NTFS may update late while the writer keeps its handle open: a
   finished file that grows could then be read on later than here.
-- **File sharing between the PowerShell writer and Python**: whether the server opens its spool
-  so that Python can read it while it writes.
+- **File sharing between the PowerShell writer and Python**: the server opens its spool
+  `FileShare.Read` and reads its last byte `FileShare.ReadWrite`; whether Python reads it while
+  it writes, and whether an antivirus holding it open makes the worker's retry loop run, is
+  untested on Windows.
+- **The server's journal worker under the 32-bit Windows PowerShell 5.1.** The runspace, the
+  synchronized queue, `FileStream` with `FileOptions.WriteThrough` and `Flush($true)`, and the
+  worker's exit at shutdown are tested here on PowerShell 7.4 only. So is what PowerShell 5.1's
+  `ConvertTo-Json` writes for the server's own data: `\u003c`-style escapes are accepted, but an
+  array wrapped as `{"value": [...], "Count": n}` would be stored as an object, and a `NaN`
+  written bare would be a bad line. Run
+  `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_event_log.ps1`
+  on the PC: it also prints the enqueue cost there, which is the number that matters, and runs
+  the worker under fa-IR, which needs ICU and is skipped here.
 - **FlushFileBuffers** being honoured by the PC's disk (see *What can still be lost*).
 - **PowerShell 5.1 itself** writing the format: the accepted shapes are tested from samples.
 - **`msvcrt` locking of `journal.lock`**, and how late Windows frees it after a kill.
@@ -864,6 +1098,16 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
    the other files are archived; retention goes on past a file it cannot remove, here and in the
    mirror, and says so as stage `retention`; and `DataLock.acquire(wait_s)` waits for a lock
    that is let go and gives up after `wait_s`.
+   Step 5 added: every kind `webui-server.ps1` writes (each `Write-Journal "<kind>"` literal,
+   and the worker's own `log.gap`, `counters`, `alive` and `spool.close`) is in `EVENT_KINDS`
+   with a Persian title, and none is an E-stop kind; the busy answer it records during homing
+   classifies as `busy`; the homing watch names its stops so that only `homing_watch_stop`
+   carries 902, never `homing_watch_disarm`; the comment on the server's journal block and the
+   header of `scripts/test_event_log.ps1` carry the statement with every residual.
+   After review: every `Write-Journal` call names its kind as a quoted constant, in either
+   quote style; a `safe_state` marked `follows_stop` is a `warning` that keeps its cause, out
+   of `v_stop` and `machine|stops`, and a reclassification gives the same; and lines written
+   out of order count their enabled time once, with no clock jump or gap.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -894,9 +1138,56 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     own header carries the statement. Run against the server before step 4, it fails 19 of its
     28 checks: the returns, the console lines, the source checks and `Sync-Hardware-State`'s
     second safe state. The checks of what `Enter-SafeState`, `Invoke-SoftwareStop` and
-    `Test-StopRequested` send, and in what order, pass there too.
+    `Test-StopRequested` send, and in what order, pass there too. From step 5 it also takes
+    `Write-Journal` out of the server, because those functions call it; with no journal set up
+    it returns at once, so the checks are unchanged.
 11. The server's existing offline tests, re-run whenever `webui-server.ps1` changes:
     `pwsh -NoProfile -File scripts/test_homing_sim.ps1`, `scripts/test_stop_during_homing.ps1`,
     `scripts/test_production_counters.ps1` and `scripts/test_calibration_file.ps1`. Each takes
     the server's real functions from its source, so it must still parse and every top-level
-    function must still load without the server running.
+    function must still load without the server running. `Write-Journal` returns at once when
+    no journal is set up, which is how these run the hooked code unchanged (and
+    `test_calibration_file.ps1` takes it out of the server from step 5, since `Set-Datum`
+    calls it).
+12. `pwsh -NoProfile -File scripts/test_event_log.ps1` (step 5; on the PC
+    `powershell.exe -NoProfile -File scripts\test_event_log.ps1`): takes the server's real
+    journal block (its state, worker and start), the real hooked functions, `Send-Refusal`, the
+    `/api/head/z-zero-here` and `/api/head/z-home` bodies and the loop's 500 catch, with the data
+    root in a temporary folder, and checks that: `Write-Journal` writes nothing to the pipeline
+    or the console; `Test-EncoderLimits` still returns exactly one `$false` after a following
+    error, `Test-StopRequested` exactly one `$true` for STOP and disarm and one `$false` for a
+    jog and a status poll, `Try-ConnectZmc` exactly one bool, and every hooked function the
+    same actions in the same order and the same answer; `Write-Journal` is a no-op with
+    `$journalSync = $null` and a broken queue raises nothing; each hook records its kind with
+    the data listed under *What the server records* (via `homing_watch_stop`,
+    `homing_watch_disarm` and `api/stop` with the request's route and number; the busy refusal
+    but no status poll; no event for five steady-state `Sync-Hardware-State` calls; each ZMC
+    bypass once; `zmc.connect_failed` for the first failure only, again after a success;
+    `server.start` with the script's sha256, and `config.file_unreadable`); the kinds arrive in
+    order, a stop's `safe_state` before its `stop.software`; a stop through the REAL
+    `Disable-Drives` and `Lock-Gantry` lists every command it sent in order, the Y2 relink after
+    `WDOG=0` included, and one that finds Y2 linked lists none; one STOP during the homing
+    route's head reset gives the watch's `safe_state` and `stop.software`, then the route's own
+    `safe_state` with `follows_stop` true (the only one), then `head.reset` and its refusal; a
+    jog during `/api/head/z-home`'s head reset is recorded with `during` = `head_reset`; 10,000
+    more events are each written once, with `seq` contiguous from 1, UTF-8 without a BOM, LF
+    only, Persian intact, `t` invariant ISO and `t_ms` the same instant, ending in
+    `spool.close`, the events' `mono_ms` never going back and no worker line stamped before a
+    line ahead of it, and the counts go out in `counters` lines without the name the store
+    would refuse; a torn fragment left in the file stays on its own line when the worker
+    reopens it; a spool folder that cannot be created raises nothing on the main thread,
+    `Get-JournalStatus` says `error` with 55 queued and 10 dropped, and once it can be the 5
+    earlier events, the 50 queued and then a `log.gap` of 10 are written in that order, no
+    line's time going back; a backlog of 30 events and a safe state, found when the worker
+    starts, is written first, then `log.gap` and `counters` in the same batch, well before
+    10 s, with neither `mono_ms` nor `t_ms` going back;
+    past the queue cap 52 events are dropped and counted while 1,000
+    stop-class events still fit; the spools pass `journal_store.py --check-spool` (the torn one
+    with exactly its one bad line), when a Python is found; and, in the source, every
+    `Write-Journal` call names its kind as a constant (from the parse) and none is an E-stop
+    kind, the homing route records `head.reset` after its safe state for a STOP, the journal is
+    set up and its worker started before `Add-Type` and the first connect, its clock is made in
+    no function, `/api/status` reports the journal and records nothing, `Zmc-Exec` records
+    nothing, and `Enter-SafeState` and `Invoke-SoftwareStop` record as their last statement. It
+    prints the enqueue cost as an INFO line. Run against the server before step 5, it fails at
+    once: there is no journal block to take.

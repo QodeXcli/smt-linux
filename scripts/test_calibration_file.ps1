@@ -15,7 +15,9 @@ $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
 $want = 'Get-CalibFrame', 'Test-FiniteNumber', 'Read-CalibFile', 'Convert-CalibToNozzle1Frame', 'Write-CalibFile',
-    'Set-Datum', 'Move-NozzleZ', 'Get-NozzleTravelProblem', 'Get-FactoryOffsetSource'
+    'Set-Datum', 'Move-NozzleZ', 'Get-NozzleTravelProblem', 'Get-FactoryOffsetSource',
+    # Set-Datum records datum.set; with no $journalSync defined here it returns at once.
+    'Write-Journal'
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'nozzleLetters',
     'factoryNozzleOffsetsX', 'factoryNozzleOffsetsY', 'machineState'

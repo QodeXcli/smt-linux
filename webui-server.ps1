@@ -3,7 +3,10 @@
     [string]$ZmcIp = "192.168.0.11",
     [string]$GantryIp = "192.168.1.116",
     [string]$HeadIp = "192.168.2.116",
-    [switch]$NoBrowser
+    [switch]$NoBrowser,
+    # Where the journal's spool goes: <DataRoot>\spool. Empty means SMT_DATA_ROOT, else the
+    # data folder next to this script (docs/JOURNAL.md, "Where the data lives").
+    [string]$DataRoot = ''
 )
 
 $ErrorActionPreference = "Continue"
@@ -21,6 +24,415 @@ $jobFile = Join-Path $scriptDir "job.json"
 $prodLogFile = Join-Path $scriptDir "production-log.jsonl"
 $prodCountFile = Join-Path $scriptDir "production-counters.json"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
+
+# ---------------------------------------------------------------------------------------
+# The journal: what this server did, appended line by line to a spool file that
+# journal_store.py reads into smt.db (docs/JOURNAL.md, spool format v1). This block comes
+# before the first ZMC connect so that connect is recorded too.
+#
+# ⚠⚠ The journal is a RECORD, not a safety function. It stops nothing, prevents nothing and
+# detects nothing in time. The machine's protection is unchanged by it: a single-channel
+# E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; and no
+# software stop reaches the head board's Z lifts or rotations. The E-stop input is mapped to
+# no controller, so pressing it cannot be recorded, and there is deliberately no E-stop event
+# kind. A ZMC alarm or link loss that follows an E-stop is recorded as what it is.
+#
+# The hooks sit inside the stop path, so every one keeps these rules:
+#   * Write-Journal only puts the event in a queue. It never touches the disk, never waits,
+#     never throws to its caller and never writes to the pipeline (a PowerShell function's
+#     pipeline output IS its return value - see Enter-SafeState). A STOP never waits on it.
+#   * One worker runspace owns the file. It numbers the lines (seq, contiguous from 1 for
+#     this process), serialises them, appends them and flushes them through to the disk. A
+#     disk that refuses shows in /api/status as journal.state "error" and NEVER refuses a
+#     command; what was queued is written once the disk takes it again.
+#   * The queue is bounded at journalSync.max. Past it an event is counted as dropped, and a
+#     log.gap line goes out ahead of the next ones, so a loss shows as a loss. A stop or a
+#     safe state may still go 1000 past the bound.
+#   * No event per /api/status poll and none per successful Zmc-Exec.
+#   * An event says what the server SENT or SAW. Nothing reports back that a drive switched
+#     off or an axis stopped, so no event claims it.
+$journalDataRoot = $(if ($DataRoot) { $DataRoot } elseif (([string]$env:SMT_DATA_ROOT).Trim()) { ([string]$env:SMT_DATA_ROOT).Trim() } else { $scriptDir + [System.IO.Path]::DirectorySeparatorChar + "data" })
+$journalBoot = [guid]::NewGuid().ToString("N")
+# Paths by concatenation: Join-Path in Windows PowerShell 5.1 throws on a drive that does not
+# exist, and the journal must not be able to stop the server from starting.
+$journalSpoolPath = $journalDataRoot + [System.IO.Path]::DirectorySeparatorChar + "spool" + [System.IO.Path]::DirectorySeparatorChar + "ps-" + [DateTime]::UtcNow.ToString("yyyyMMdd'T'HHmmss'Z'", [System.Globalization.CultureInfo]::InvariantCulture) + "-" + $journalBoot + ".jsonl"
+# The request being served: its path and its number in this process. Set at the loop head.
+$journalRoute = ""
+$journalReq = [long]0
+# The number of the request in which Invoke-SoftwareStop last ran. A safe state entered later
+# in the same request (the homing route's "Stopped by the operator ...") repeats a stop already
+# taken, and its record says so (follows_stop), so one press is never counted as two stops.
+$journalStopReq = [long]-1
+# The Y2 relink commands Lock-Gantry sent during the stop under way, for its frames_sent.
+$journalRelinkSent = @()
+$journalZmcFailed = $false
+$journalSync = [hashtable]::Synchronized(@{
+    queue = [System.Collections.Queue]::Synchronized((New-Object System.Collections.Queue))
+    max = 20000
+    # Stop-class kinds: these may go keepExtra past max before they too are dropped.
+    keep = @{ "stop.software" = $true; "safe_state" = $true }
+    keepExtra = 1000
+    # Drops: in total and by kind for this process, and the current gap (under gapLock) that
+    # the worker turns into a log.gap line.
+    dropped = [long]0
+    droppedKinds = @{}
+    gap = $null
+    gapLock = New-Object System.Object
+    written = [long]0
+    pending = 0
+    error = ""
+    run = $true
+    beat = $null
+    # Created here, never inside a function: the monotonic clock of every line (mono_ms).
+    clock = [System.Diagnostics.Stopwatch]::StartNew()
+    off = [int][Math]::Round([System.TimeZoneInfo]::Local.GetUtcOffset([DateTime]::UtcNow).TotalMinutes)
+    boot = $journalBoot
+    dataRoot = $journalDataRoot
+    dir = $journalDataRoot + [System.IO.Path]::DirectorySeparatorChar + "spool"
+    path = $journalSpoolPath
+    script = [string]$MyInvocation.MyCommand.Path
+    # Usage counts (COMMANDS sent, never confirmed actions), "item|metric" -> n, under countLock.
+    counts = @{}
+    countLock = New-Object System.Object
+})
+
+# Queue one event. Returns nothing, whatever happens.
+function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") {
+    if ($null -eq $journalSync) { return }
+    try {
+        $ticks = [DateTime]::UtcNow.Ticks
+        $q = $journalSync.queue
+        $n = $q.Count
+        if ($n -ge $journalSync.max -and ($n -ge ($journalSync.max + $journalSync.keepExtra) -or -not $journalSync.keep.ContainsKey($kind))) {
+            [System.Threading.Monitor]::Enter($journalSync.gapLock)
+            try {
+                $journalSync.dropped = [long]$journalSync.dropped + 1
+                $journalSync.droppedKinds[$kind] = [long]$journalSync.droppedKinds[$kind] + 1
+                if ($null -eq $journalSync.gap) { $journalSync.gap = @{ n = [long]0; from = $ticks; to = $ticks; toMono = [long]0; kinds = @{} } }
+                $g = $journalSync.gap
+                $g.n = $g.n + 1
+                $g.to = $ticks
+                $g.toMono = [long]$journalSync.clock.ElapsedMilliseconds
+                $g.kinds[$kind] = [long]$g.kinds[$kind] + 1
+            } finally { [System.Threading.Monitor]::Exit($journalSync.gapLock) }
+            return
+        }
+        $st = $null
+        if ($null -ne $machineState) {
+            $st = @{ armed = [bool]$machineState.armed; en = [bool]$machineState.gantry_enabled; datum = [bool]$machineState.datum_set; x = $machineState.x; y = $machineState.y }
+        }
+        $q.Enqueue(@{ ticks = $ticks; mono = $journalSync.clock.ElapsedMilliseconds; kind = $kind; msg = $msg; subj = $subj; route = [string]$script:journalRoute; req = $script:journalReq; st = $st; data = $data })
+    } catch { }
+}
+
+# Count n COMMANDS (never confirmed actions) against item|metric. The worker writes the sums
+# as one counters line every 10 s, and in the batch that writes a stop or a safe state. A name
+# the store would refuse is not counted, rather than spoiling the whole counters line.
+function Add-JournalCount([string]$item, [string]$metric, [double]$n = 1) {
+    if ($null -eq $journalSync) { return }
+    try {
+        if ($item -notmatch '^[a-z][a-z0-9_]*(:[A-Za-z0-9_]+)?$' -or $metric -notmatch '^[a-z][a-z0-9_]{0,63}$') { return }
+        if ([double]::IsNaN($n) -or [double]::IsInfinity($n) -or $n -lt 0) { return }
+        $key = $item + "|" + $metric
+        [System.Threading.Monitor]::Enter($journalSync.countLock)
+        try { $journalSync.counts[$key] = [double]$journalSync.counts[$key] + $n }
+        finally { [System.Threading.Monitor]::Exit($journalSync.countLock) }
+    } catch { }
+}
+
+# The journal's health for /api/status, as scalars. state: ok | error | off.
+function Get-JournalStatus {
+    if ($null -eq $journalSync) {
+        return @{ state = "off"; error = "the journal was not set up"; queued = 0; dropped = 0; written = 0; spool = ""; boot = "" }
+    }
+    try {
+        $state = "ok"
+        $why = [string]$journalSync.error
+        # A worker that has not looped for 5 s is stuck (a disk that hangs inside a write), and
+        # one that has not looped at all 10 s after the start never ran.
+        $now = [long]$journalSync.clock.ElapsedMilliseconds
+        if ($null -ne $journalSync.beat -and ($now - [long]$journalSync.beat) -gt 5000) {
+            $why = "the journal worker has not run for " + [int](($now - [long]$journalSync.beat) / 1000) + " s. " + $why
+        } elseif ($null -eq $journalSync.beat -and $now -gt 10000) {
+            $why = "the journal worker has not started. " + $why
+        }
+        if ($why) { $state = "error" }
+        return @{ state = $state; error = $why; queued = [int]$journalSync.queue.Count + [int]$journalSync.pending
+                  dropped = [long]$journalSync.dropped; written = [long]$journalSync.written; spool = [string]$journalSync.path; boot = [string]$journalSync.boot }
+    } catch {
+        return @{ state = "error"; error = "the journal status could not be read"; queued = 0; dropped = 0; written = 0; spool = ""; boot = "" }
+    }
+}
+
+# Try-ConnectZmc's record: every success, and only the FIRST failure after a success or at
+# start, so a ZMC that is off is one line and not one every 10 s.
+function Write-JournalZmcConnect([bool]$ok, $rc, [string]$ping) {
+    if ($null -eq $journalSync) { return }
+    try {
+        if ($ok) {
+            $script:journalZmcFailed = $false
+            Write-Journal "zmc.connected" ("Connected to the ZMC at " + $ZmcIp + ".") @{ ip = [string]$ZmcIp } "zmc"
+        } elseif (-not $script:journalZmcFailed) {
+            $script:journalZmcFailed = $true
+            Write-Journal "zmc.connect_failed" ("No connection to the ZMC at " + $ZmcIp + " (ping: " + $ping + "). The retries every 10 s are not recorded; zmc.connected follows when one succeeds.") @{ ip = [string]$ZmcIp; rc = $rc; ping = $ping } "zmc"
+        }
+    } catch { }
+}
+
+# server.start, once the listener is up: what this process is and what it started from.
+# wdog_at_start is a read-only query (?WDOG, syntax not verified on this controller), RECORDED
+# ONLY and never acted on. Plus config.file_unreadable when machine-state.json was not read.
+function Write-JournalServerStart {
+    if ($null -eq $journalSync) { return }
+    try {
+        $sha = ""
+        try {
+            $hasher = [System.Security.Cryptography.SHA256]::Create()
+            try { $sha = ([System.BitConverter]::ToString($hasher.ComputeHash([System.IO.File]::ReadAllBytes([string]$journalSync.script)))).Replace("-", "").ToLowerInvariant() }
+            finally { $hasher.Dispose() }
+        } catch { $sha = "" }
+        $wdog = ""
+        try { $wdog = [string](Zmc-Exec "?WDOG") } catch { $wdog = "" }
+        $load = [string]$machineStateLoad
+        Write-Journal "server.start" ("Server started on port " + $Port + ".") @{
+            ps_version = [string]$PSVersionTable.PSVersion; clr = [string][System.Environment]::Version
+            is64 = [bool][System.Environment]::Is64BitProcess; culture = [string][System.Globalization.CultureInfo]::CurrentCulture.Name
+            tz = [string][System.TimeZoneInfo]::Local.Id; port = $Port; pid = $PID; script_sha256 = $sha
+            data_root = [string]$journalSync.dataRoot; spool = [string]$journalSync.path
+            zmc_connected = [bool]$controllerConnected; wdog_at_start = $wdog; machine_state_load = $load
+        }
+        if ($load -ne "ok") {
+            Write-Journal "config.file_unreadable" ("machine-state.json: " + $load + ". Every value not read from it is the built-in default.") @{ file = "machine-state.json"; load = $load }
+        }
+    } catch { }
+}
+
+# The 500 answer's record, so an internal error is no longer visible only in an HTTP body.
+function Write-JournalException($caught, [string]$route, [string]$method) {
+    if ($null -eq $journalSync) { return }
+    try {
+        $text = ""; $type = ""; $line = 0
+        try { $text = [string]$caught } catch { }
+        try { $type = [string]$caught.Exception.GetType().FullName } catch { }
+        try { $line = [int]$caught.InvocationInfo.ScriptLineNumber } catch { }
+        Write-Journal "server.exception" $text @{ route = $route; method = $method; type = $type; line = $line }
+    } catch { }
+}
+
+# head.reset: what Invoke-HeadInit reported, recorded after it returned and, when a STOP ended
+# it, after the route's own safe state, so no hook comes before a stop action.
+function Write-JournalHeadReset($hi, [string]$via) {
+    if ($null -eq $journalSync) { return }
+    try {
+        Write-Journal "head.reset" ([string]$hi.msg) @{ ok = [bool]$hi.ok; homed = @($hi.homed); missing = @($hi.missing); z_factor = $motionCfg.z_factor; via = $via } "head"
+    } catch { }
+}
+
+# The worker. It is given $journalSync and nothing else, and it never stops on an error: it
+# reports it in journalSync.error and carries on.
+$journalWorker = {
+    param($s)
+    $w = @{
+        seq = [long]0; fs = $null; buf = $null; events = 0; retryAt = [long]0; failSince = [long]-1
+        closing = $false; closed = $false
+        countersAt = [long]$s.clock.ElapsedMilliseconds; aliveAt = [long]$s.clock.ElapsedMilliseconds
+        # Set when a batch held a stop or a safe state: the counters line is then due at once.
+        countersNow = $false
+        # The latest time of any line put in the file so far (hi), and when this cycle and the
+        # previous one began (cyc, prev): what the worker's own lines are stamped with.
+        hiTicks = [long]0; hiMono = [long]-1
+        prevTicks = [DateTime]::UtcNow.Ticks; prevMono = [long]$s.clock.ElapsedMilliseconds
+        cycTicks = [DateTime]::UtcNow.Ticks; cycMono = [long]$s.clock.ElapsedMilliseconds
+        inv = [System.Globalization.CultureInfo]::InvariantCulture
+        utf8 = New-Object System.Text.UTF8Encoding($false)
+    }
+
+    # One event -> one numbered line in the batch. Times are the invariant culture's, so a
+    # Persian-calendar Windows still writes 2026-10-19T00:07:31.123Z. A line that cannot be
+    # serialised, or is over 1 MB, is written with its data replaced by a note saying so; a
+    # line that cannot be written even then uses no number.
+    function Add-SpoolLine($w, $s, $e) {
+        $d = [long]$e.ticks - 621355968000000000
+        $o = [ordered]@{
+            v = 1; src = "ps"; boot = [string]$s.boot; seq = $w.seq + 1
+            t = (New-Object System.DateTime([long]$e.ticks, ([System.DateTimeKind]::Utc))).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $w.inv)
+            t_ms = [long](($d - ($d % 10000)) / 10000); mono_ms = [long]$e.mono; off = [int]$s.off
+            kind = [string]$e.kind; msg = [string]$e.msg; subj = [string]$e.subj
+            route = [string]$e.route; req = [long]$e.req; st = $e.st; data = @{}
+        }
+        if ($e.data -is [System.Collections.IDictionary]) { $o.data = $e.data } elseif ($null -ne $e.data) { $o.data = @{ value = $e.data } }
+        $bytes = $null; $note = ""
+        try {
+            $bytes = $w.utf8.GetBytes((ConvertTo-Json -InputObject $o -Compress -Depth 6) + "`n")
+            if ($bytes.Length -gt 1048576) { $note = "data not recorded: the line was " + $bytes.Length + " bytes, over the 1 MB limit"; $bytes = $null }
+        } catch { $note = "data not recorded: it could not be written as JSON (" + $_.Exception.Message + ")" }
+        if ($null -eq $bytes) {
+            if ($o.msg.Length -gt 2000) { $o.msg = $o.msg.Substring(0, 2000) }
+            $o.data = @{ journal_note = $note }
+            $bytes = $w.utf8.GetBytes((ConvertTo-Json -InputObject $o -Compress -Depth 6) + "`n")
+        }
+        $w.buf.Write($bytes, 0, $bytes.Length)
+        $w.seq = $w.seq + 1
+        $w.events = $w.events + 1
+        if ([long]$e.mono -gt $w.hiMono -or ([long]$e.mono -eq $w.hiMono -and [long]$e.ticks -gt $w.hiTicks)) {
+            $w.hiMono = [long]$e.mono; $w.hiTicks = [long]$e.ticks
+        }
+    }
+    # The worker's own line (log.gap, counters, alive, spool.close), stamped with the latest of:
+    # the last line put in the file, the start of the previous cycle, and $atTicks/$atMono when
+    # given (log.gap: its last drop). So it is never earlier than a line before it. It is formed
+    # only once the queue is empty, and the request thread queues its events in the order it
+    # stamps them, so an event stamped before the previous cycle began - 20 ms or more ago - is
+    # already in the file: times in the spool never go back, unless that thread stalls for a
+    # whole cycle between taking an event's time and queuing it. Even then journal_store counts
+    # no stretch of time twice.
+    function New-SpoolEvent($w, $s, [string]$kind, [string]$msg, $data, [long]$atTicks = 0, [long]$atMono = -1) {
+        $ticks = [long]$w.prevTicks; $mono = [long]$w.prevMono
+        if ($w.hiMono -gt $mono) { $ticks = [long]$w.hiTicks; $mono = [long]$w.hiMono }
+        if ($atMono -gt $mono) { $ticks = $atTicks; $mono = $atMono }
+        return @{ ticks = $ticks; mono = $mono; kind = $kind; msg = $msg; subj = ""; route = ""; req = 0; st = $null; data = $data }
+    }
+    function Get-EpochMs([long]$ticks) {
+        $d = $ticks - 621355968000000000
+        return [long](($d - ($d % 10000)) / 10000)
+    }
+
+    # The next batch: up to 2000 queued events and, once the queue is empty, the worker's own
+    # lines: log.gap if the queue dropped anything, the counters (every 10 s, and in the batch
+    # that writes a stop or a safe state), alive (every 60 s) and, when stopping, spool.close.
+    function New-SpoolBatch($w, $s, [bool]$stopping) {
+        $w.buf = New-Object System.IO.MemoryStream
+        $w.events = 0
+        try { Add-SpoolBatchLines $w $s $stopping }
+        finally {
+            # Whatever went wrong part way, the lines already in the batch are kept and written.
+            $s.pending = $w.events
+            if ($w.events -eq 0) { $w.buf = $null }
+        }
+    }
+    function Add-SpoolBatchLines($w, $s, [bool]$stopping) {
+        $q = $s.queue
+        $taken = 0
+        while ($taken -lt 2000 -and $q.Count -gt 0) {
+            $e = $q.Dequeue()
+            $taken++
+            # A stop or a safe state brings the counters line forward to this batch, so the
+            # counts up to it - the launcher's disarm at the window's close among them - do not
+            # wait up to 10 s for the next one.
+            if ($s.keep.ContainsKey([string]$e.kind)) { $w.countersNow = $true }
+            try { Add-SpoolLine $w $s $e } catch { }
+        }
+        # The worker's own lines wait while a backlog lasts, so none is written ahead of an
+        # event queued before it (New-SpoolEvent); the drops stay in the gap meanwhile.
+        if ($q.Count -gt 0) { return }
+        $now = [long]$s.clock.ElapsedMilliseconds
+        $g = $null
+        [System.Threading.Monitor]::Enter($s.gapLock)
+        try { $g = $s.gap; $s.gap = $null } finally { [System.Threading.Monitor]::Exit($s.gapLock) }
+        if ($null -ne $g) {
+            $byKind = @{}
+            foreach ($k in @($g.kinds.Keys)) { $byKind[[string]$k] = $g.kinds[$k] }
+            try { Add-SpoolLine $w $s (New-SpoolEvent $w $s "log.gap" ("" + $g.n + " events were not recorded: the journal's queue was full.") @{ dropped = $g.n; by_kind = $byKind; from_ms = (Get-EpochMs $g.from); to_ms = (Get-EpochMs $g.to) } ([long]$g.to) ([long]$g.toMono)) } catch { }
+        }
+        if ($stopping -or $w.countersNow -or ($now - $w.countersAt) -ge 10000) {
+            $w.countersAt = $now
+            $w.countersNow = $false
+            $delta = @{}
+            [System.Threading.Monitor]::Enter($s.countLock)
+            try {
+                foreach ($k in @($s.counts.Keys)) { $delta[[string]$k] = $s.counts[$k] }
+                $s.counts.Clear()
+            } finally { [System.Threading.Monitor]::Exit($s.countLock) }
+            if ($delta.Count -gt 0) {
+                try { Add-SpoolLine $w $s (New-SpoolEvent $w $s "counters" "" @{ delta = $delta }) } catch { }
+            }
+        }
+        if (($now - $w.aliveAt) -ge 60000) {
+            $w.aliveAt = $now
+            try { Add-SpoolLine $w $s (New-SpoolEvent $w $s "alive" "" @{ queued = $q.Count; written = [long]$s.written; dropped = [long]$s.dropped }) } catch { }
+        }
+        if ($stopping -and -not $w.closing) {
+            try {
+                Add-SpoolLine $w $s (New-SpoolEvent $w $s "spool.close" "" @{ written = [long]$s.written + $w.events; dropped = [long]$s.dropped })
+                $w.closing = $true
+            } catch { }
+        }
+    }
+
+    # Open (or reopen) the file for appending, through to the disk. The newline guard: when
+    # the last byte is not a newline (a write that failed half way), one is written first, so
+    # the fragment stays on its own line and journal_store quarantines it alone.
+    function Open-SpoolFile($s) {
+        [void][System.IO.Directory]::CreateDirectory([string]$s.dir)
+        $last = -1
+        if ([System.IO.File]::Exists([string]$s.path)) {
+            $r = New-Object System.IO.FileStream([string]$s.path, ([System.IO.FileMode]::Open), ([System.IO.FileAccess]::Read), ([System.IO.FileShare]::ReadWrite))
+            try { if ($r.Length -gt 0) { [void]$r.Seek(-1, [System.IO.SeekOrigin]::End); $last = $r.ReadByte() } } finally { $r.Dispose() }
+        }
+        $f = New-Object System.IO.FileStream([string]$s.path, ([System.IO.FileMode]::Append), ([System.IO.FileAccess]::Write), ([System.IO.FileShare]::Read), 65536, ([System.IO.FileOptions]::WriteThrough))
+        try {
+            if ($last -ge 0 -and $last -ne 10) { $f.WriteByte(10); $f.Flush($true) }
+        } catch { $f.Dispose(); throw }
+        return $f
+    }
+
+    while ($true) {
+        $stopping = -not $s.run
+        try {
+            $now = [long]$s.clock.ElapsedMilliseconds
+            $s.beat = $now
+            $w.prevTicks = $w.cycTicks; $w.prevMono = $w.cycMono
+            $w.cycTicks = [DateTime]::UtcNow.Ticks; $w.cycMono = $now
+            if ($null -eq $w.buf) { New-SpoolBatch $w $s $stopping }
+            if ($null -ne $w.buf -and $now -ge $w.retryAt) {
+                try {
+                    if ($null -eq $w.fs) { $w.fs = Open-SpoolFile $s }
+                    $w.fs.Write($w.buf.GetBuffer(), 0, [int]$w.buf.Length)
+                    $w.fs.Flush($true)
+                    $s.written = [long]$s.written + $w.events
+                    $s.pending = 0
+                    $s.error = ""
+                    $w.buf = $null
+                    $w.failSince = [long]-1
+                    if ($w.closing) { $w.closed = $true }
+                } catch {
+                    # The same lines, with the same numbers, are written again on the retry: the
+                    # store keeps the first copy of a number it has already read.
+                    $s.error = "the spool file could not be written (" + [string]$s.path + "): " + $_.Exception.Message
+                    try { if ($null -ne $w.fs) { $w.fs.Dispose() } } catch { }
+                    $w.fs = $null
+                    $w.retryAt = $now + $(if ($stopping) { 100 } else { 1000 })
+                    if ($w.failSince -lt 0) { $w.failSince = $now }
+                }
+            }
+            if ($stopping) {
+                if ($w.closed) { break }
+                # A disk that still refuses after 2 s of stopping: give up, and say so.
+                if ($w.failSince -ge 0 -and ($now - $w.failSince) -ge 2000) { break }
+            }
+        } catch {
+            $s.error = "the journal worker: " + $_.Exception.Message
+        }
+        Start-Sleep -Milliseconds $(if ($stopping) { 5 } else { 20 })
+    }
+    try { if ($null -ne $w.fs) { $w.fs.Dispose() } } catch { }
+}
+
+$journalShell = $null
+$journalHandle = $null
+if ($null -ne $journalSync) {
+    try {
+        $journalRunspace = [runspacefactory]::CreateRunspace()
+        $journalRunspace.Open()
+        $journalShell = [powershell]::Create()
+        $journalShell.Runspace = $journalRunspace
+        [void]$journalShell.AddScript($journalWorker).AddArgument($journalSync)
+        $journalHandle = $journalShell.BeginInvoke()
+    } catch {
+        $journalSync.error = "the journal worker did not start: " + $_.Exception.Message
+    }
+}
 
 # C# P/Invoke for 32-bit zmotion.dll
 $csharp = @"
@@ -51,8 +463,8 @@ function Try-ConnectZmc {
     $script:lastConnectTry = [DateTime]::Now
     try {
         $reply = (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300)
-        if ($reply.Status -ne 'Success') { return $false }
-    } catch { return $false }
+        if ($reply.Status -ne 'Success') { Write-JournalZmcConnect $false $null ([string]$reply.Status); return $false }
+    } catch { Write-JournalZmcConnect $false $null ("ping failed: " + $_.Exception.Message); return $false }
     $h = [IntPtr]::Zero
     $r = [ZmcHardware]::ZMC_OpenEth($ZmcIp, [ref]$h)
     if ($r -eq 0 -and $h -ne [IntPtr]::Zero) {
@@ -63,8 +475,10 @@ function Try-ConnectZmc {
         if ($machineState) { $machineState.datum_set = $false }
         # At startup Lock-Gantry is not defined yet; the first status sync takes the lock.
         if (Get-Command Lock-Gantry -ErrorAction SilentlyContinue) { [void](Lock-Gantry) }
+        Write-JournalZmcConnect $true $r "Success"
         return $true
     }
+    Write-JournalZmcConnect $false $r "Success"
     return $false
 }
 
@@ -439,6 +853,9 @@ function Lock-Gantry {
     Zmc-Exec "AXIS_MODE=0" | Out-Null
     Zmc-Exec "CLUTCH_RATE=1000000" | Out-Null
     Zmc-Exec ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)") | Out-Null
+    # For the journal only: the four commands just sent, as sent, which a software stop lists
+    # in its frames_sent (Disable-Drives empties this before it calls here).
+    $script:journalRelinkSent = @("BASE(2)", "AXIS_MODE=0", "CLUTCH_RATE=1000000", ("CONNECT(" + $gantryCfg.y2_connect_ratio + ", 1)"))
     Start-Sleep -Milliseconds 100
     return ((Zmc-Exec "?LINK_AXIS(2)") -eq "1")
 }
@@ -450,6 +867,8 @@ function Disable-Drives {
         Zmc-Exec "RAPIDSTOP(2)" | Out-Null
         Start-Sleep -Milliseconds 300
         Zmc-Exec "WDOG=0" | Out-Null
+        # For the journal only, after the stop: Lock-Gantry lists here the relink it sends.
+        $script:journalRelinkSent = @()
         [void](Lock-Gantry)
     }
 }
@@ -477,6 +896,7 @@ function Invoke-Arm {
         }
     }
     $machineState.last = "ARMED - head, feeders and conveyor live. $script:armGantryMsg Hand on the E-stop: it is the only stop that reaches all three controllers."
+    Write-Journal "arm" $script:armGantryMsg @{ gantry_enabled = [bool]$machineState.gantry_enabled; zmc_connected = [bool]$controllerConnected } "machine"
 }
 
 function Test-AxesIdle {
@@ -800,6 +1220,8 @@ function Get-AxisStatusText($st) {
     return ($on -join ", ")
 }
 
+# How the load went, for the journal's server.start: ok | missing | unreadable: <why>.
+$machineStateLoad = "missing"
 if (Test-Path $stateFile) {
     try {
         $loaded = Get-Content $stateFile -Raw | ConvertFrom-Json
@@ -872,7 +1294,8 @@ if (Test-Path $stateFile) {
             $cal.y_min_safe_mm = [double]$loaded.calibration.y_min_safe_mm
             $cal.y_max_safe_mm = [double]$loaded.calibration.y_max_safe_mm
         }
-    } catch {}
+        $machineStateLoad = $(if ($null -ne $loaded) { "ok" } else { "unreadable: the file is empty or could not be read" })
+    } catch { $machineStateLoad = "unreadable: " + $_.Exception.Message }
 }
 
 # Nozzle letters mapping: 1..12 -> A, B, C, D, E, F, G, H, I, J, M, N (skipping K, L)
@@ -1306,6 +1729,7 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
     # after it. Provenance only.
     $machineState.datum_id = [guid]::NewGuid().ToString("N").Substring(0, 12)
     $machineState.datum_at = (Get-Date).ToUniversalTime().ToString("o")
+    Write-Journal "datum.set" $source @{ source = $source; id = $machineState.datum_id; x_mm = $xMm; y_mm = $yMm } "gantry"
 }
 
 # Write the three gantry position counters, in pulses, with the Y2 link OUT of the way: the
@@ -1401,8 +1825,10 @@ function Write-JsonTo($resp, $obj) {
     $resp.Close()
 }
 
-# The software stop, shared by /api/stop and by the homing watch below.
-function Invoke-SoftwareStop {
+# The software stop, shared by /api/stop and by the homing watch below. $via and $path are for
+# the journal only (which stop this was, and the request that asked for it); empty means the
+# request being served, /api/stop. They change nothing the stop does.
+function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
     # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
     Enter-SafeState "Software STOP"
     # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
@@ -1417,6 +1843,25 @@ function Invoke-SoftwareStop {
     $machineState.homing_active = $false
     $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
         "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
+    # Recorded after the stop, never before it. frames_sent are the commands this stop SENT, in
+    # the order sent: the ZMC's only while it was connected (Disable-Drives sends nothing
+    # otherwise), the homing watch's own RAPIDSTOP(2) first, and after WDOG=0 the Y2 relink
+    # Lock-Gantry sends when it sends one (BASE(2), AXIS_MODE=0, CLUTCH_RATE, CONNECT), which
+    # gears Y2 to Y1 again with the drives off. The read-only queries (?...) are not listed.
+    # Nothing acknowledges any of them, so the record says sent, and keeps what the page was
+    # shown apart (shown). journalStopReq marks this request as one that took a stop.
+    # ⚠ A record of the request, not a safety function: this stop reaches no head Z lift or
+    # rotation (not_reached), and the single-channel E-stop, which needs a person, remains the
+    # only stop that reaches all three controllers. The other residuals: the journal block.
+    $script:journalStopReq = $script:journalReq
+    Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." @{
+        via = $(if ($via) { $via } else { ([string]$script:journalRoute).TrimStart("/") })
+        path = $(if ($path) { $path } else { [string]$script:journalRoute })
+        frames_sent = @($(if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) { if ($via) { "RAPIDSTOP(2)" }; "RAPIDSTOP(2)"; "WDOG=0"; foreach ($f in @($script:journalRelinkSent)) { if ($f) { [string]$f } } }); "101n gantry"; "102n gantry"; "106r gantry"; "106r head")
+        not_reached = "head Z lifts and rotations"
+        zmc_connected = [bool]$controllerConnected
+        shown = [string]$machineState.last
+    } "machine"
 }
 
 # Called from the homing watch loops. Returns $true when a STOP arrived (it has already been
@@ -1431,7 +1876,7 @@ function Test-StopRequested {
     if ($isStop) {
         # Stop first, answer after: a stop is never refused and never waits on anything.
         Zmc-Exec "RAPIDSTOP(2)" | Out-Null
-        Invoke-SoftwareStop
+        Invoke-SoftwareStop $(if ($path -eq "/api/stop") { "homing_watch_stop" } else { "homing_watch_disarm" }) $path
     }
     try {
         $obj = @{}
@@ -1442,6 +1887,12 @@ function Test-StopRequested {
         Write-JsonTo $ctx.Response $obj
     } catch {
         try { $ctx.Response.Close() } catch {}
+    }
+    # The busy answer is a refusal like any other; a status poll is not recorded. This watch
+    # also serves /api/head/z-home's head reset (Invoke-HeadInit), where the answer still says
+    # "homing": during names what was really running, and the record's route the request.
+    if (-not $isStop -and $path -ne "/api/status") {
+        Write-Journal "refusal" "Busy: the gantry is homing. Only STOP is served until it finishes." @{ during = $(if ([string]$script:journalRoute -eq "/api/head/z-home") { "head_reset" } else { "homing" }); path = [string]$path }
     }
     return $isStop
 }
@@ -1746,6 +2197,11 @@ function Enter-SafeState([string]$reason) {
     $machineState.datum_set = $false
     $machineState.last = "SAFE STATE: $reason"
     try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
+    # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
+    # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
+    # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
+    # the safe state a second time. The store counts it once.
+    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq) } "machine"
 }
 
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
@@ -1763,6 +2219,9 @@ function Sync-Hardware-State {
             $machineState.gantry_enabled = $false
             $machineState.datum_set = $false
             $machineState.last = "SAFE STATE: ZMC connection lost - gantry disabled, datum cleared"
+            # ⚠ Recorded, not fixed: only this server's flags changed. Nothing reached the drives,
+            # the feeder queue was not cleared, and armed stays as it was (armed_left).
+            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server cleared its gantry-enabled and datum flags; nothing reached the drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $true; shown = [string]$machineState.last } "zmc"
         }
         [void](Try-ConnectZmc)
     }
@@ -1770,13 +2229,17 @@ function Sync-Hardware-State {
         $dpos0 = Zmc-Exec "?DPOS(0)"
         if ($dpos0 -eq "") {
             # Execute failed: treat the link as lost.
-            Write-Output ("{0:HH:mm:ss} ZMC stopped answering (ping: {1})" -f (Get-Date), (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300).Status)
+            $journalPing = $null
+            Write-Output ("{0:HH:mm:ss} ZMC stopped answering (ping: {1})" -f (Get-Date), ($journalPing = (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300).Status))
             $script:controllerConnected = $false
+            $journalWasEnabled = [bool]$machineState.gantry_enabled
             if ($machineState.gantry_enabled) {
                 $machineState.gantry_enabled = $false
                 $machineState.datum_set = $false
                 $machineState.last = "SAFE STATE: ZMC stopped answering - gantry disabled, datum cleared"
             }
+            # ⚠ Recorded, not fixed: as above, only this server's flags changed.
+            Write-Journal "zmc.not_answering" ("ZMC stopped answering (ping: " + [string]$journalPing + "): the server marked it not connected and cleared its own flags; nothing reached the drives.") @{ ping = [string]$journalPing; armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last } "zmc"
             return
         }
         $dpos1 = Zmc-Exec "?DPOS(1)"
@@ -1785,9 +2248,12 @@ function Sync-Hardware-State {
         if ($machineState.datum_set -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
             # The controller's own program is running again: it was rebooted or restarted.
             Write-Output ("{0:HH:mm:ss} ZMC program running again - controller reboot?" -f (Get-Date))
+            $journalWasEnabled = [bool]$machineState.gantry_enabled
             $machineState.datum_set = $false
             $machineState.gantry_enabled = $false
             $machineState.last = "ZMC program restarted (controller reboot?) - datum cleared, gantry disabled. Arm again."
+            # ⚠ Recorded, not fixed: as above, only this server's flags changed.
+            Write-Journal "zmc.program_restarted" "ZMC program running again (controller reboot?): the server cleared its datum and gantry-enabled flags; nothing reached the drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last } "zmc"
         }
         if (-not $machineState.gantry_enabled -and $link2 -ne "1") {
             if (Lock-Gantry) { $link2 = "1" }
@@ -1877,9 +2343,12 @@ Write-Output "  Head Controller: ${HeadIp}:2000"
 Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
+Write-JournalServerStart
 
 while ($listener.IsListening) {
     try {
+        # No request yet: an error before the next one is read belongs to no route.
+        $script:journalRoute = ""
         # A request may already have been taken while a homing cycle was watching for STOP
         # (Test-StopRequested); finish taking that one before waiting for a new one.
         if ($null -ne $script:pendingCtx) {
@@ -1893,6 +2362,9 @@ while ($listener.IsListening) {
 
         $urlPath = $request.Url.AbsolutePath
         $method = $request.HttpMethod
+        # Every event recorded while this request is served carries its path and number.
+        $script:journalReq++
+        $script:journalRoute = $urlPath
 
         # ⚠ Nothing this server sends may be cached. Without this header the desktop shell's
         # webview kept serving an older index.html against a newer server: the operator saw
@@ -1917,6 +2389,9 @@ while ($listener.IsListening) {
             $obj = @{}
             foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
             $obj.error = $msg
+            # Recorded before the answer goes out, so a refusal whose answer fails (the page
+            # went away) is still recorded, followed by the server.exception of that failure.
+            Write-Journal "refusal" $msg
             Send-Json $obj
         }
 
@@ -1975,6 +2450,8 @@ while ($listener.IsListening) {
         # 1. API: Status
         if ($urlPath -eq "/api/status") {
             Sync-Hardware-State
+            # The journal's health, for the page. A status poll itself is never recorded.
+            $machineState.journal = Get-JournalStatus
             Send-Json $machineState
             continue
         }
@@ -2517,7 +2994,8 @@ while ($listener.IsListening) {
             #    not stop the gantry sweep: the result names it and says to look, as before.
             $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
             $hi = Invoke-HeadInit 30
-            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Send-Refusal $hi.msg; continue }
+            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
+            Write-JournalHeadReset $hi "homing"
             $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
             # ...except a nozzle this server itself sent down and nobody has seen come up: the
             # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
@@ -2580,6 +3058,7 @@ while ($listener.IsListening) {
             $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
             $machineState.home_ms_per_read = $hg.ms_per_read
             $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { " Every nozzle homed on its sensor." }))
+            Write-Journal "homing.done" $machineState.last @{ seconds = $machineState.home_seconds; past_x_mm = $hx.past_mm; past_y_mm = $hy.past_mm; ms_per_read = $hg.ms_per_read; head_problem = [string]$machineState.home_head_problem; stop_x = $stopX; stop_y = $stopY } "gantry"
             Send-Json $machineState
             continue
         }
@@ -2698,6 +3177,8 @@ while ($listener.IsListening) {
             $machineState.z_homed = $true
             $machineState.z_unhomed = @()
             $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
+            # Ungated, and recorded: the operator's word that every nozzle is up.
+            Write-Journal "head.z_zero_asserted" $machineState.last @{ nozzle_count = $headCfg.nozzle_count } "head"
             Send-Json $machineState
             continue
         }
@@ -2708,6 +3189,7 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/head/z-home") {
             if (-not (Test-Armed)) { continue }
             $hi = Invoke-HeadInit 30
+            Write-JournalHeadReset $hi "api/head/z-home"
             if (-not $hi.ok) { Send-Refusal $hi.msg; continue }
             $machineState.last = $hi.msg
             Send-Json $machineState
@@ -3470,14 +3952,17 @@ while ($listener.IsListening) {
         $response.Close()
 
     } catch {
+        $journalError = $_
         try {
             $response.StatusCode = 500
             $err = [System.Text.Encoding]::UTF8.GetBytes("Server Error: $_")
             $response.OutputStream.Write($err, 0, $err.Length)
             $response.Close()
         } catch {}
+        Write-JournalException $journalError ([string]$script:journalRoute) $(if ($script:journalRoute) { [string]$method } else { "" })
     }
 }
+Write-Journal "server.stop" "The server's request loop ended."
 
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}
@@ -3485,4 +3970,12 @@ try { $feederRunspace.Close() } catch {}
 
 if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
     [ZmcHardware]::ZMC_Close($zmcHandle) | Out-Null
+}
+
+# The journal last, so the shutdown above keeps its timing: the worker writes what is queued
+# and spool.close, and is waited for at most 1 s.
+if ($null -ne $journalSync) {
+    $journalSync.run = $false
+    try { if ($null -ne $journalHandle) { [void]$journalHandle.AsyncWaitHandle.WaitOne(1000) } } catch { }
+    try { if ($null -ne $journalHandle -and $journalHandle.IsCompleted) { $journalShell.Dispose(); $journalRunspace.Close() } } catch { }
 }

@@ -132,7 +132,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 1               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 2               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -595,6 +595,14 @@ def classify_safe_state(reason):
     return SAFE_STATE_FALLBACK
 
 
+# A safe state the server entered a second time for a stop it had already taken in the same
+# request (data.follows_stop: the homing route's "Stopped by the operator ..." after the homing
+# watch's software stop). It is kept and shown, as a warning, and is not a second stop: it is
+# not in v_stop and adds nothing to machine|stops. (Version 2 of the classifier.)
+def _follows_stop(kind, data):
+    return kind == "safe_state" and isinstance(data, dict) and data.get("follows_stop") is True
+
+
 def _raise_severity(a, b):
     return a if SEVERITIES.index(a) >= SEVERITIES.index(b) else b
 
@@ -613,6 +621,8 @@ def _classify(kind, msg, data, kind_row):
         severity = CAUSE_INFO[cause][1]
         if cause == "operator_disarm":
             category = "arm"          # a disarm is shown with ARM, and is not a stop
+        elif severity == "stop" and _follows_stop(kind, data):
+            severity = "warning"      # the same press as the stop before it, never a second stop
     if kind == "head.reset" and (data.get("missing") or data.get("ok") is False):
         severity = _raise_severity(severity, "warning")
     elif kind == "launcher.session_end" and "disarm_post" in data and data.get("disarm_post") != "ok":
@@ -927,7 +937,8 @@ def reclassify(conn, force=False):
         conn.execute("DELETE FROM usage_hour WHERE item='machine' AND metric='stops'")
         conn.execute("INSERT INTO usage_hour (item, metric, hour_ms, value) "
                      "SELECT 'machine', 'stops', (t_ms / 3600000) * 3600000, COUNT(*) FROM event "
-                     "WHERE kind='safe_state' AND cause IS NOT 'operator_disarm' GROUP BY 3")
+                     "WHERE kind='safe_state' AND cause IS NOT 'operator_disarm' "
+                     "AND json_type(data, '$.follows_stop') IS NOT 'true' GROUP BY 3")
         conn.execute("INSERT INTO meta (key, value) VALUES ('classifier_version', ?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(CLASSIFIER_VERSION),))
         conn.execute("COMMIT")
@@ -1353,7 +1364,13 @@ def _track_boot(cur, env, source, source_off, ctx):
     first line with st.en true and closes at the first with st.en false, and every step between
     two lines inside it is counted as it is read (_elapsed), ending on the later line's hour.
     The time after a process's last line is never counted, so a finish adds nothing and a file
-    that grows after it was finished goes on exactly where a single read would."""
+    that grows after it was finished goes on exactly where a single read would.
+
+    A line whose monotonic time is earlier than the line read before it was written out of
+    order (a writer's own line put ahead of an event that was still queued): one process's
+    monotonic clock never goes back. Its time lies inside what was already counted up to that
+    later line, so it adds no step, is no clock jump, and leaves last_ms / last_mono_ms where
+    they are: no stretch is counted twice, and the figure stays a lower bound."""
     src, boot, seq, t = env["src"], env["boot"], env["seq"], env["t_ms"]
     row = cur.execute("SELECT last_seq, last_ms, last_mono_ms, enabled_since_ms FROM boot WHERE src=? AND boot=?",
                       (src, boot)).fetchone()
@@ -1370,7 +1387,8 @@ def _track_boot(cur, env, source, source_off, ctx):
                  source, source_off, ctx)
     mono = env["mono_ms"]
     mono_delta = mono - last_mono if last_mono is not None and mono is not None else None
-    if last_ms is not None and mono_delta is not None:
+    behind = mono_delta is not None and mono_delta < 0
+    if not behind and last_ms is not None and mono_delta is not None:
         jump = (t - last_ms) - mono_delta
         if abs(jump) > CLOCK_JUMP_MS:
             _derived(cur, "clock.jump", "clock:%s:%s" % (src, boot), seq, t,
@@ -1378,7 +1396,7 @@ def _track_boot(cur, env, source, source_off, ctx):
                      {"src": src, "boot": boot, "seq": seq, "jump_ms": jump, "prev_t_ms": last_ms, "t_ms": t,
                       "wall_delta_ms": t - last_ms, "mono_delta_ms": mono_delta},
                      source, source_off, ctx)
-    if since is not None and last_ms is not None:
+    if not behind and since is not None and last_ms is not None:
         piece = _elapsed(t - last_ms, mono_delta)
         if piece:
             _add_interval(cur, "gantry", "enabled_s", t - piece, t)        # a lower bound
@@ -1390,7 +1408,8 @@ def _track_boot(cur, env, source, source_off, ctx):
         since = None
     cur.execute("UPDATE boot SET last_seq=?, last_ms=?, last_mono_ms=?, last_armed=COALESCE(?, last_armed), "
                 "enabled_since_ms=?, closed=CASE WHEN ? THEN 1 ELSE closed END WHERE src=? AND boot=?",
-                (seq, t, mono, None if armed is None else int(armed), since, env["kind"] == "spool.close", src, boot))
+                (seq, last_ms if behind else t, last_mono if behind else mono, None if armed is None else int(armed),
+                 since, env["kind"] == "spool.close", src, boot))
     if env["kind"] in START_KINDS:
         d = env["data"] or {}
         cur.execute("UPDATE boot SET pid=?, info=? WHERE src=? AND boot=?",
@@ -1438,7 +1457,7 @@ def _project(cur, env, eid, cause, source_off, ctx):
     """Projections of a NEW event, in its transaction. Never run for a line seen before."""
     kind, d, t = env["kind"], env["data"] or {}, env["t_ms"]
     if kind == "safe_state":
-        if cause != "operator_disarm":
+        if cause != "operator_disarm" and not _follows_stop(kind, d):
             _add_usage(cur, "machine", "stops", t, 1)
     elif kind == "homing.done":
         _measurement(cur, "homing:%s:%s:%d" % (env["src"], env["boot"], env["seq"]), eid, "homing", t, ctx, d,

@@ -45,6 +45,17 @@ except Exception as e:
     VCORE_ERROR = f"{type(e).__name__}: {e}"
     print(f"Error importing vision_core: {e}")
 
+# The calibration sessions, their verdicts and the record store (plan0201 section 4). Guarded
+# the same way: without it /api/v2/session/* and /api/v2/cal/* answer vision_unavailable, and
+# the measurements above keep working.
+VSESS_ERROR = None
+try:
+    import vision_session as vsess
+except Exception as e:
+    vsess = None
+    VSESS_ERROR = f"{type(e).__name__}: {e}"
+    print(f"Error importing vision_session: {e}")
+
 PORT = 8082
 HEAD_IP = "192.168.2.116"
 HEAD_PORT = 2000
@@ -132,6 +143,8 @@ EVIDENCE_KINDS = (
     "post_place",       # the same spot after release, top camera
     "nozzle_check",     # a bare nozzle, bottom camera (calibration / tip inspection)
     "manual",           # an operator pressed the button
+    "calibration",      # the first and last full-resolution frames of a calibration session
+                        # (/api/v2/session/<id>/finish); outcome "calibration", never pruned
 )
 
 
@@ -835,17 +848,49 @@ class CameraWorker(threading.Thread):
 #   /api/v2/tip?cam=bottom&near=u,v           the nozzle tip, sub-pixel
 # optional on dots and tip: frames=N, how many fresh frames must agree - 2..5 top, 3..5 bottom,
 # default the minimum (fewer could not fail the settle check); on tip: search_px.
+#   /api/v2/cal/active                        the active record of each kind, and the bridges
+#                                             (from records that still hash to their ids only)
+#   /api/v2/cal/history?kind=&limit=          every stored record, newest first
+#   /api/v2/cal/record/<id>                   one record, and whether it still hashes to its id
+#   /api/v2/session/<id>                      is this session still the live one: the page asks
+#                                             before every motion op of its plan (404 not_found,
+#                                             abort true, once it was cancelled or ended)
+#
+# POST, Origin-checked, JSON body (the calibration sessions - vision_session.py):
+#   /api/v2/session/begin         {kind, params, status, calib} -> {ok, session_id, steps, stage,
+#                                 envelope}; kind plate (B1) or tipgrid (B2); axes, part,
+#                                 part_turns and part_verify answer not_available until C6/C7
+#   /api/v2/session/<id>/sample   {i, status} -> the settled fresh frames of step i measured:
+#                                 {ok, live, replace_remaining?, insert?} or {ok false, reason,
+#                                 detail, abort}
+#   /api/v2/session/<id>/finish   fit, verdict, store -> {ok, record_id, result, verdict,
+#                                 activated, images}; an ok verdict is activated at once
+#   /api/v2/session/<id>/cancel   ends the session (and stops nothing that is moving)
+#   /api/v2/cal/activate?id=      makes a warn-level record active; a fail-level one is refused
+# A session PLANS motion and never sends any: the page executes the plan through the PS server
+# (:8080) and asks for a sample at each measure op. One session at a time: a begin while one
+# exists is session_busy, however long it has been idle - its page may be at an ask step or in
+# its confirm dialog. Taking over is the operator's decision: the page cancels that session by
+# the id session_busy names, then begins.
 #
 # Every answer is a JSON object with "ok"; a refusal carries "reason" (an id the page
 # translates - plan0201 section 7) and "detail". The HTTP status only sorts them:
 #   200  the measurement ran: ok true, or ok false with tip_not_found / too_few_dots /
-#        no_lattice / not_settled
+#        no_lattice / not_settled; a session sample or finish that ended the run (abort true)
 #   400  bad_request / bad_json, 403 origin_refused, 404 not_found, 405 method_not_allowed
 #   409  the frames cannot be used: pixel_format / image_size_changed / camera_changed /
-#        camera_reconnected
+#        camera_reconnected; session_busy; a plan or a record the session refuses
 #   500  internal_error, which includes a calibration store that exists and cannot be read
+#   501  not_available (a session kind that a later commit brings)
 #   503  camera_stale (no fresh frame), vision_unavailable
 # Every v2 answer carries Cache-Control: no-store - a measurement is about now.
+#
+# Every refusal of a session sample or finish carries "abort": true when the session is over
+# (the page stops the run there: not_found for one that was cancelled, ended or never existed),
+# false when the same step may be asked for again (camera_stale, not_settled, pixel_format and
+# the other frame problems; session_busy while another request on it runs). Neither moves
+# anything back. The page stops on ANY ok false all the same - abort says only whether the
+# session can still be continued after the cause is fixed.
 #
 # V2_REASONS lists every reason id answered here. Eight of them are NOT in plan0201 section 7,
 # so the page's VISION_FA (commit C5) must add Persian text for them; the first four can reach
@@ -860,6 +905,9 @@ class CameraWorker(threading.Thread):
 #   camera_reconnected   the camera was reconnected during the request and the frames come from
 #                        two cameras; nothing was measured, asking again measures on the new one
 #   bad_request, bad_json, not_found, method_not_allowed: requests the page never makes
+# The session endpoints also pass on vision_session's own refusals (plan_outside_limits,
+# index_ambiguous, nozzle_unhomed, not_available, pose_mismatch, ...): every one of those, and
+# every id here, is in vision_session.REASONS - the one list VISION_FA is checked against.
 # Detail values that section 7's templates interpolate can be null, and the page must print
 # them as "unknown": camera_stale "age" when no frame has arrived since the service started,
 # not_settled "spread" when the frames could not be matched to each other (the plate moved by
@@ -895,14 +943,16 @@ DOTS_MAX_RMS_PITCH = 0.1
 V2_REASONS = (
     # plan0201 section 7
     "camera_stale", "not_settled", "pixel_format", "image_size_changed", "camera_changed",
-    "too_few_dots", "tip_not_found", "origin_refused",
+    "too_few_dots", "tip_not_found", "origin_refused", "session_busy", "fit_residual",
     # not in section 7 (see above)
     "no_lattice", "camera_reconnected", "vision_unavailable", "internal_error",
     "bad_request", "bad_json", "not_found", "method_not_allowed",
 )
 
-# The calibration store (written by the session endpoints). Read here only to check that the
-# frames being measured come from the camera, and at the size, the active calibration was
+# The calibration store: vision_session.Store(VCAL_ROOT) - records/<id>.json, never
+# overwritten; records/<id>.samples.json, the measurements a record was fitted from; active.json,
+# {kind: record id}. Written by the session endpoints below, and read before every measurement
+# to check that the frames come from the camera, and at the size, the active calibration was
 # made with.
 VCAL_ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vision-cal")
 CAL_KINDS = ("top_plate", "bottom_map", "nozzle_axes", "r_cal")
@@ -1286,13 +1336,385 @@ def _v2_tip(qs):
     return 200, out
 
 
+# ---------------------------------------------------------------------------------------
+# Calibration sessions and the record store (plan0201 commit C4)
+# ---------------------------------------------------------------------------------------
+# vision_session plans and grades; this service measures and stores. The session holds the
+# plan, the measurements and the fit; the page executes the plan's ops through the PS server
+# and calls sample at each measure op. Records are immutable (vision_session.Store); the first
+# and last full-resolution frames of each run go to the evidence archive as kind and outcome
+# "calibration", which _prune_images never evicts.
+#
+# WARNING What is NOT claimed here - the residuals every session plan runs under:
+#   * This service sends no motion and stops none: the page moves the machine, and the E-stop -
+#     single-channel, and it needs a person - is the only stop. There is no external device
+#     monitoring and no guard interlock. cancel ends the session here; it stops nothing that is
+#     already moving.
+#   * Nothing detects Y1/Y2 racking; the plate session's yaw figure is a one-off indicator.
+#   * The soft limits a plan is checked against exist only in host software, relative to the
+#     datum of the session; no controller or drive enforces any travel limit on this machine.
+#   * The head and gantry boards acknowledge nothing: a Z height or an R angle in a status is
+#     what was sent, not where the nozzle is.
+#   * A verdict grades a fit. An ok calibration is not a safety function and makes no motion safe.
+
+CAL_JPEG_QUALITY = 95       # the calibration evidence frames: full resolution, JPEG q95
+
+
+def _software_block():
+    """The software a record is made with: the sha256 of the three source files and the python /
+    OpenCV / numpy versions. Read once, at import - the code that is running, not whatever is on
+    disk by the time a session finishes."""
+    if vsess is None:
+        return None
+    return vsess.software_block({"vision_core.py": vcore.__file__, "vision_session.py": vsess.__file__,
+                                 "camera_service.py": os.path.abspath(__file__)})
+
+
+SOFTWARE = _software_block()
+
+
+class _LiveSession:
+    """The one session this service holds: vision_session's state machine, the lock a sample or
+    finish holds while it runs, and when it was last used (reported as idle_s; a session is
+    never replaced for being idle - its page may be waiting on the operator)."""
+
+    def __init__(self, sid, core):
+        self.id = sid
+        self.core = core
+        self.busy = threading.Lock()
+        self.t_active = time.monotonic()
+        self.fin = None         # finish()'s result, kept until it is stored
+
+
+_session_lock = threading.Lock()    # guards _session
+_session = None                     # the live session, or None
+_store_lock = threading.Lock()      # serialises writes to the record store and active.json
+
+
+def _cal_store():
+    return vsess.Store(VCAL_ROOT)
+
+
+def _session_take(sid):
+    """The live session `sid`, with its busy lock now held by the caller. Refused: not_found when
+    there is no such session (finished, aborted or cancelled - the run is over: abort true),
+    session_busy while another request on it runs (the same step may be asked again: abort
+    false)."""
+    with _session_lock:
+        live = _session
+        if live is None or live.id != sid:
+            r = _V2Refusal(404, "not_found", session_id=sid, why="no_such_session")
+            r.body["abort"] = True
+            raise r
+        if not live.busy.acquire(blocking=False):
+            r = _V2Refusal(409, "session_busy", session_id=sid, kind=live.core.kind, why="request_in_progress")
+            r.body["abort"] = False
+            raise r
+        return live
+
+
+def _session_drop(live):
+    global _session
+    with _session_lock:
+        if _session is live:
+            _session = None
+
+
+def _session_call(sid, work):
+    """Run work(live) on session `sid` with its busy lock held. Every refusal says whether the
+    run is over (abort). An unexpected error ends the session: its state cannot be trusted any
+    more, and a calibration must not continue from it."""
+    live = _session_take(sid)
+    try:
+        return work(live)
+    except _V2Refusal as r:
+        r.body.setdefault("abort", False)
+        live.t_active = time.monotonic()
+        raise
+    except Exception as e:
+        if vsess is not None and isinstance(e, vsess.Refusal):
+            if e.abort:
+                _session_drop(live)
+            else:
+                live.t_active = time.monotonic()
+            raise
+        _session_drop(live)
+        live.core.ended = live.core.ended or "internal_error"
+        return 500, {"ok": False, "reason": "internal_error", "abort": True,
+                     "detail": {"error": f"{type(e).__name__}: {e}", "session_id": sid}}
+    finally:
+        live.busy.release()
+
+
+def _tip_spread(res):
+    return vcore.settle([(r["u"], r["v"]) for r in res], TIP_SETTLE_PX)[1]
+
+
+def _verified_active():
+    """The active records as a session may use them: {kind: record} for each that still hashes
+    to its id and whose samples match (Store.verify), and {kind: {id, verified: False, why}} -
+    no result to take anything from - for each that does not. A record edited by hand must not
+    feed a bridge, a centring move or another record's scale."""
+    store = _cal_store()
+    out = {}
+    for kind, rec in _active_calibration().items():
+        ok, why = store.verify(rec["id"])
+        out[kind] = rec if ok else {"id": rec["id"], "kind": kind, "verified": False, "why": why}
+    return out
+
+
+def _v2_session_begin(qs, data):
+    """A new session and its plan. One at a time: a begin while a session exists is
+    session_busy, naming it, however long it has been idle - its page may be at an ask step
+    with the operator jogging, or in its confirm dialog, and taking it over silently would put
+    two pages' plans on the machine at once. Replacing it is the operator's decision: the page
+    cancels it by that id (session/<id>/cancel), then begins.
+    WARNING session_busy keeps this service's sessions apart; it does not stop a page from
+    sending motion through the PS server, and a cancelled session's page keeps running its
+    plan until it next asks GET session/<id> (before every motion op) or for a sample. The
+    E-stop - single-channel, and it needs a person - is the only stop; no EDM, no guard
+    interlock."""
+    global _session
+    params = data.get("params")
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        raise _V2Refusal(400, "bad_request", param="params")
+    with _session_lock:
+        cur = _session
+        if cur is not None:
+            raise _V2Refusal(409, "session_busy", session_id=cur.id, kind=cur.core.kind,
+                             idle_s=round(time.monotonic() - cur.t_active, 1), busy=cur.busy.locked(),
+                             why="another_session")
+        # Plans, and refuses a plan that would leave the soft limits, before any step runs.
+        core = vsess.open_session(data.get("kind"), params, data.get("status"), data.get("calib"),
+                                  _verified_active())
+        sid = os.urandom(8).hex()
+        core.session_id = sid
+        _session = _LiveSession(sid, core)
+    return 200, {"ok": True, "session_id": sid, "kind": core.kind, "record_kind": core.record_kind,
+                 "cam": core.cam, "stage": "bootstrap", "steps": core.steps, "next_i": core.next_i,
+                 "envelope": core.envelope()}
+
+
+def _v2_session_get(sid, qs):
+    """Is session `sid` still the live one? The page asks before every motion op of its plan, so
+    a run whose session was cancelled from another window stops before its next move instead of
+    at its next measurement. 404 not_found (abort true) once it is gone."""
+    with _session_lock:
+        live = _session
+        if live is None or live.id != sid:
+            return 404, {"ok": False, "reason": "not_found", "abort": True,
+                         "detail": {"session_id": sid, "why": "no_such_session"}}
+        return 200, {"ok": True, "session_id": sid, "kind": live.core.kind, "next_i": live.core.next_i,
+                     "busy": live.busy.locked(), "idle_s": round(time.monotonic() - live.t_active, 1)}
+
+
+def _v2_session_sample(sid, qs, data):
+    """Step i of the plan: the pose is checked against the status the page read right before
+    the call, then settled fresh frames of the step's camera are measured and handed to the
+    session. A frame the measurement fails on (too_few_dots, no_lattice, tip_not_found) ends the
+    run - except a tip missing at the tip grid's first stop, which the session answers with an ask
+    step (ok, and an ask op in replace_remaining); a camera problem (camera_stale, not_settled,
+    pixel_format...) does not end it."""
+    def work(live):
+        core = live.core
+        i = data.get("i")
+        spec = core.measure_spec(i)
+        status = data.get("status")
+        if not isinstance(status, dict):
+            raise _V2Refusal(400, "bad_request", param="status")
+        bad = core.check_pose(i, status)
+        if bad:
+            _session_drop(live)
+            return 200, bad
+        failed = []
+
+        def measure(img):
+            r = core.measure_one(i, img)
+            if not r.get("ok"):
+                failed.append(r)
+            return r
+
+        spread_of, tol = (_dots_spread, DOTS_SETTLE_PX) if spec["what"] == "dots" else (_tip_spread, TIP_SETTLE_PX)
+        try:
+            # check_identity False: this run calibrates the camera, so the active record of it
+            # is not the reference. The session holds its own frames to one camera and one size.
+            got, res, spread, elapsed = _settled(spec["cam"], spec["frames"], measure, spread_of, tol,
+                                                 check_identity=False)
+        except _V2Refusal as r:
+            if failed:
+                out = core.on_measure_failure(i, r.body["reason"], r.body["detail"])
+                if out.get("ok"):
+                    live.t_active = time.monotonic()
+                else:
+                    _session_drop(live)
+                return 200, out
+            raise
+        frames = [(g[0], g[1], g[2], m) for g, m in zip(got, res)]
+        out = core.on_sample(i, frames, status, {"spread_px": round(float(spread), 4),
+                                                 "elapsed_s": round(elapsed, 3)})
+        out.update(_frames_block(got, spread, elapsed))
+        if out.get("ok"):
+            live.t_active = time.monotonic()
+        else:
+            _session_drop(live)
+        return 200, out
+
+    return _session_call(sid, work)
+
+
+def _save_calibration(fin, sid):
+    """Store a finished session: the evidence frames, the record with its samples sidecar, and -
+    for an ok verdict - activate it. Returns (record id, evidence entries, activated, {kind: id})."""
+    rec0 = fin["record"]
+    cam = (rec0.get("camera") or {}).get("cam")
+    _evidence_dirs()
+    images = []
+    for fr in fin["frames"]:
+        img = fr["img"]
+        ok, buf = cv2.imencode('.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), CAL_JPEG_QUALITY])
+        if not ok:
+            raise RuntimeError("JPEG encoding of a calibration frame failed")
+        jpeg = buf.tobytes()
+        meta = fr.get("meta") or {}
+        h, w = img.shape[:2]
+        images.append({"image": _store_image(jpeg), "which": fr["which"], "i": fr["i"], "pose": fr["pose"],
+                       "cam": meta.get("cam") or cam, "frame_seq": fr["seq"], "frame_num": meta.get("frame_num"),
+                       "serial": meta.get("serial"), "w": int(w), "h": int(h), "bytes": len(jpeg)})
+    record = dict(rec0, evidence=images)
+    record["provenance"] = dict(rec0.get("provenance") or {}, software=SOFTWARE)
+    with _store_lock:
+        store = _cal_store()
+        rid = store.id_of(record, fin["samples"])
+        now = time.time()
+        for im in images:
+            # Written before the record, so no stored image is ever unprotected from pruning.
+            _append_record({"t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                            "cam": im["cam"], "kind": "calibration", "image": im["image"], "bytes": im["bytes"],
+                            "width": im["w"], "height": im["h"], "outcome": "calibration",
+                            "note": "%s, %s frame, stop %d" % (rec0.get("kind"), im["which"], im["pose"] + 1),
+                            "cal_record": rid, "session": sid, "frame_seq": im["frame_seq"]})
+        if store.save(record, fin["samples"]) != rid:
+            raise RuntimeError("the record's id changed between naming it and saving it")
+        activated = False
+        if fin["verdict"]["level"] == "ok":
+            store.activate(rid)
+            activated = True
+        active = store.active()
+    return rid, images, activated, active
+
+
+def _v2_session_finish(sid, qs, data):
+    """Fit, grade and store. ok means the record was stored; verdict.level says whether it may
+    be used: ok is activated now, warn waits for cal/activate, fail never is - both answer with
+    reason fit_residual and its detail beside ok true, so the page can say why."""
+    def work(live):
+        if live.fin is None:
+            live.fin = live.core.finish()
+        fin = live.fin
+        rid, images, activated, active = _save_calibration(fin, sid)
+        _session_drop(live)
+        level = fin["verdict"]["level"]
+        out = {"ok": True, "session_id": sid, "record_id": rid, "kind": fin["kind"], "result": fin["result"],
+               "verdict": fin["verdict"], "activated": activated, "active": active,
+               "images": [im["image"] for im in images], "evidence": images}
+        if level != "ok":
+            out.update({"reason": "fit_residual",
+                        "detail": dict(vsess.residual_detail(fin["verdict"], fin["result"]) or {}, id=rid)})
+        return 200, out
+
+    return _session_call(sid, work)
+
+
+def _v2_session_cancel(sid, qs, data):
+    """End the session. Idempotent: cancelling one that is already gone answers ok with
+    cancelled false. It stops nothing that is moving - that is the STOP button's job."""
+    global _session
+    with _session_lock:
+        live = _session
+        if live is None or live.id != sid:
+            return 200, {"ok": True, "session_id": sid, "cancelled": False}
+        _session = None
+    live.core.ended = live.core.ended or "cancelled"
+    return 200, {"ok": True, "session_id": sid, "cancelled": True, "kind": live.core.kind}
+
+
+def _v2_cal_active(qs):
+    """The active record of each kind (summary, and whether it still hashes to its id), and the
+    bridges the page posts to the PS server: cam_preview for the top camera, bcam_preview for
+    the bottom one - from a record that verifies only. A bridge drives centerOnMark's motion and
+    recover-from-mark's Set-Datum, so one whose record no longer hashes to its id is None, and
+    that kind's verified false and why say so. Its result is withheld here too (null), so no
+    page computes with it; cal/record/<id> still shows the whole record, marked verified false."""
+    act = _active_calibration()
+    store = _cal_store()
+    out, usable = {"ok": True}, {}
+    for kind in CAL_KINDS:
+        rec = act.get(kind)
+        out[kind] = None
+        if rec is not None:
+            ok, why = store.verify(rec["id"])
+            out[kind] = dict(vsess.summary(rec), verified=ok, why=why)
+            if ok:
+                usable[kind] = rec
+            else:
+                out[kind]["result"] = None
+    out["bridges"] = vsess.bridges(usable)
+    return 200, out
+
+
+def _v2_cal_history(qs):
+    kind = _q(qs, "kind") or None
+    if kind is not None and kind not in CAL_KINDS:
+        raise _V2Refusal(400, "bad_request", param="kind", value=kind)
+    raw = _q(qs, "limit", "30")
+    try:
+        limit = int(raw)
+    except ValueError:
+        limit = 0
+    if not 1 <= limit <= 500:
+        raise _V2Refusal(400, "bad_request", param="limit", value=raw)
+    return 200, {"ok": True, "kind": kind, "rows": _cal_store().history(kind, limit)}
+
+
+def _v2_cal_record(rid, qs):
+    store = _cal_store()
+    rec = store.get(rid)
+    ok, why = store.verify(rid)
+    return 200, {"ok": True, "id": rid, "verified": ok, "why": why,
+                 "active": store.active().get(rec.get("kind")) == rid, "record": rec}
+
+
+def _v2_cal_activate(qs, data):
+    """Make a stored record the active one of its kind (a warn-level record needs this click).
+    Refused: a fail-level record (fit_residual), one that no longer hashes to its id."""
+    rid = _q(qs, "id") or data.get("id")
+    if not vsess.Store.valid_id(rid):
+        raise _V2Refusal(400, "bad_request", param="id", value=rid)
+    with _store_lock:
+        act = _cal_store().activate(rid)
+    return 200, {"ok": True, "id": rid, "activated": True, "active": act}
+
+
 _V2_GET = {
     "/api/v2/health": _v2_health,
     "/api/v2/dots": _v2_dots,
     "/api/v2/tip": _v2_tip,
+    "/api/v2/cal/active": _v2_cal_active,
+    "/api/v2/cal/history": _v2_cal_history,
 }
-# path -> handler(qs, body_dict); the calibration sessions register here.
-_V2_POST = {}
+# path -> handler(qs, body_dict)
+_V2_POST = {
+    "/api/v2/session/begin": _v2_session_begin,
+    "/api/v2/cal/activate": _v2_cal_activate,
+}
+# /api/v2/session/<id>/<action> -> handler(id, qs, body_dict); GET /api/v2/cal/record/<id> and
+# GET /api/v2/session/<id> -> handler(id, qs)
+_V2_SESSION_POST = {"sample": _v2_session_sample, "finish": _v2_session_finish, "cancel": _v2_session_cancel}
+_V2_SESSION_PATH = re.compile(r"^/api/v2/session/([A-Za-z0-9_-]{1,64})/(sample|finish|cancel)\Z")
+_V2_SESSION_GET_PATH = re.compile(r"^/api/v2/session/([A-Za-z0-9_-]{1,64})\Z")    # GET: still live?
+_V2_RECORD_PATH = re.compile(r"^/api/v2/cal/record/([^/]{1,128})\Z")
 
 
 def v2_dispatch(method, path, qs, headers, body):
@@ -1308,11 +1730,19 @@ def v2_dispatch(method, path, qs, headers, body):
                 return refused
         if vcore is None:
             return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": VCORE_ERROR}}
+        if vsess is None and path.startswith(("/api/v2/session/", "/api/v2/cal/")):
+            return 503, {"ok": False, "reason": "vision_unavailable", "detail": {"error": VSESS_ERROR}}
         if method == "GET":
             route = _V2_GET.get(path)
-            if route is None:
-                return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
-            return route(qs)
+            if route is not None:
+                return route(qs)
+            m = _V2_RECORD_PATH.match(path)
+            if m:
+                return _v2_cal_record(m.group(1), qs)
+            m = _V2_SESSION_GET_PATH.match(path)
+            if m:
+                return _v2_session_get(m.group(1), qs)
+            return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
         if method == "POST":
             try:
                 data = json.loads(body.decode("utf-8")) if body else {}
@@ -1321,13 +1751,20 @@ def v2_dispatch(method, path, qs, headers, body):
             if not isinstance(data, dict):
                 return 400, {"ok": False, "reason": "bad_json", "detail": {}}
             route = _V2_POST.get(path)
-            if route is None:
-                return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
-            return route(qs, data)
+            if route is not None:
+                return route(qs, data)
+            m = _V2_SESSION_PATH.match(path)
+            if m:
+                return _V2_SESSION_POST[m.group(2)](m.group(1), qs, data)
+            return 404, {"ok": False, "reason": "not_found", "detail": {"path": path}}
         return 405, {"ok": False, "reason": "method_not_allowed", "detail": {"method": method}}
     except _V2Refusal as r:
         return r.status, r.body
     except Exception as e:
+        if vsess is not None and isinstance(e, vsess.Refusal):
+            # vision_session's refusals (a plan outside the soft limits, a session kind not yet
+            # available, a record that cannot be activated...): its reason ids, its detail.
+            return e.status, e.body()
         return 500, {"ok": False, "reason": "internal_error", "detail": {"error": f"{type(e).__name__}: {e}"}}
 
 

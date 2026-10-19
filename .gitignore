@@ -8,3 +8,7 @@ __pycache__/
 # Placement image archive written by camera_service.py on the machine PC.
 # Content-addressed images and the daily record files: machine data, not source.
 /evidence/
+
+# Calibration records written by camera_service.py on the machine PC (vision_session.Store):
+# immutable records, their samples and active.json - machine data, not source.
+/vision-cal/

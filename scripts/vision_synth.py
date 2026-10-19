@@ -11,8 +11,13 @@ Gaussian. Noise comes from numpy's seeded generator, so a failing run can be rep
   nozzle tips  disc or ring (dark bore), either polarity      -> tip_shapes + render_scene
   chips        body, two terminals, the tip ring visible round them; tombstones; two parts
                                                              -> chip_shapes + render_scene
+  the machine  gantry, Z, R, lamps, the plate and the nozzle tips, rendered into the two
+               cameras for the calibration-session tests (scripts/test_camera_v2.py)
+                                                             -> FakeRig
 """
 import math
+import threading
+import time
 
 import numpy as np
 
@@ -236,3 +241,217 @@ def render_scene(W, H, J_px_per_mm, ref_px, shapes, bg=25.0, noise=3.0, blur=0.8
         patch = val.reshape(bh, ss, bw, ss).mean(axis=(1, 3))
         img[y0:y1, x0:x1] = gaussian_blur(patch, blur) if blur else patch
     return to_u8(img, noise, seed)
+
+
+# ---------------------------------------------------------------- a simulated machine
+class FakeRig:
+    """A simulated machine for the calibration-session tests (scripts/test_camera_v2.py, plan0201
+    commit C4). Test only: it opens nothing and sends nothing.
+
+    It plays the PS server and the two cameras. apply(op) executes one op of a session plan the
+    way the console page does through the server: a moveto is refused outside the soft limits
+    and otherwise quantised to whole pulses (status() reports the commanded pulses / ppm to 1 um,
+    as /api/status does); z and r are recorded as commanded; light switches a lamp; wait and ask
+    are only logged. The PHYSICAL gantry is the commanded one plus pose_noise_mm of seeded
+    scatter per move, and every frame is rendered from the physical state:
+
+      top     the glass dot plate, lit by the upper lamp. The plate point on the image-centre ray
+              is T = t0 + A (g - g_ref): A = plate mm per commanded mm (the plate's rotation and
+              the gantry's scale and squareness), g_ref the pose the rig was set up at. Drawn
+              through Mcam (plate mm per px at the centre) with radial distortion k1.
+      bottom  the nozzle tips, lit by the lower lamp. Nozzle n's tip sits at machine mm
+              m = (g - g_ref) + off_n + runout_n (turned by R at k_r steps per degree) and is seen
+              at px = p_ref + J m; it is drawn while its Z is within depth_mm of its focus.
+
+    start(publish) runs one producer per camera that hands the frame on show to
+    publish(cam, img, frame_num) at fps. apply() re-renders before it returns, so a frame handed
+    over after that shows the new state - which frames count is the slot's business
+    (FrameSlot.fresh drops the one in flight). log lists every op applied, with its outcome."""
+
+    def __init__(self, x=300.0, y=250.0, ppm=500.0, limits=None, pose_noise_mm=0.0, seed=0, datum_id="rigdatum0001",
+                 nozzle_count=12, z_ppm=100.0):
+        self.ppm = float(ppm)
+        self.pulses = [int(round(x * self.ppm)), int(round(y * self.ppm))]
+        self.g_ref = np.array([self.pulses[0] / self.ppm, self.pulses[1] / self.ppm])
+        self.phys = self.g_ref.copy()
+        self.pose_noise_mm = float(pose_noise_mm)
+        self.rng = np.random.default_rng(seed)
+        self.limits = dict(limits or {"x_min_safe_mm": 20.0, "x_max_safe_mm": 660.0, "y_min_safe_mm": 20.0,
+                                      "y_max_safe_mm": 500.0, "pulses_per_mm_x": self.ppm, "pulses_per_mm_y": self.ppm})
+        self.datum_id = datum_id
+        self.nozzle_count = int(nozzle_count)
+        self.z_ppm = float(z_ppm)
+        self.z = {n: 0.0 for n in range(1, self.nozzle_count + 1)}      # commanded mm down
+        self.r = {n: 0 for n in range(1, self.nozzle_count + 1)}        # commanded steps, cumulative
+        self.z_homed = True
+        self.z_unhomed = []
+        self.lights = {"upper": 0, "lower": 0}
+        self.drop = set()           # op indices (i) the rig loses, like a datagram that never arrives
+        self.log = []
+        self.top = self.bottom = None
+        self.frames = {"top": None, "bottom": None}
+        self.renders = {"top": 0, "bottom": 0}
+        self.lock = threading.Lock()
+        self._threads, self._stop = [], [False]
+
+    # --- the cameras -------------------------------------------------------------------
+    def set_top(self, W, H, um_per_px=16.0, rot_deg=181.3, mirror=False, A=None, t0=(0.237, -0.411), k1=2e-3,
+                pitch=1.0, dot_mm=0.5, plate_half=25, noise=2.0, defocus=1.0, ss=2, polarity="bright", fps=30.0):
+        self.top = {"W": int(W), "H": int(H), "M": cam_matrix(um_per_px, rot_deg, mirror),
+                    "A": np.eye(2) if A is None else np.asarray(A, dtype=np.float64), "t0": np.asarray(t0, dtype=np.float64),
+                    "k1": float(k1), "pitch": float(pitch), "dot_mm": float(dot_mm), "plate_half": plate_half,
+                    "noise": float(noise), "defocus": float(defocus), "ss": int(ss), "polarity": polarity, "fps": float(fps)}
+        self._render("top")
+
+    def set_bottom(self, W, H, J, p_ref, offsets=None, focus_mm=6.0, depth_mm=0.15, runout_mm=None, k_r=17.778,
+                   od=0.40, bore=0.15, level=180.0, bg=30.0, noise=2.0, blur=0.8, ss=2, fps=30.0):
+        offsets = offsets or {1: (0.0, 0.0)}
+        self.bottom = {"W": int(W), "H": int(H), "J": np.asarray(J, dtype=np.float64),
+                       "p_ref": np.asarray(p_ref, dtype=np.float64),
+                       "off": {int(n): np.asarray(v, dtype=np.float64) for n, v in offsets.items()},
+                       "focus": {int(n): float(focus_mm) for n in offsets} if not isinstance(focus_mm, dict)
+                       else {int(n): float(v) for n, v in focus_mm.items()},
+                       "runout": {int(n): np.asarray(v, dtype=np.float64) for n, v in (runout_mm or {}).items()},
+                       "depth": float(depth_mm), "k_r": float(k_r), "od": float(od), "bore": float(bore),
+                       "level": float(level), "bg": float(bg), "noise": float(noise), "blur": float(blur),
+                       "ss": int(ss), "fps": float(fps)}
+        self._render("bottom")
+
+    def move_plate(self, dx, dy):
+        """The plate slides on the table by (dx, dy) plate mm (a knock; nothing commanded it)."""
+        with self.lock:
+            self.top["t0"] = self.top["t0"] - np.array([dx, dy], dtype=np.float64)
+        self._render("top")
+
+    def top_T(self, g):
+        """The plate point on the image-centre ray with the gantry PHYSICALLY at g."""
+        return self.top["t0"] + self.top["A"] @ (np.asarray(g, dtype=np.float64) - self.g_ref)
+
+    def top_point_px(self, Q, g):
+        """Where plate point Q (plate mm) appears in the top image with the gantry at g (full-res px)."""
+        t = self.top
+        c = np.array([(t["W"] - 1) / 2.0, (t["H"] - 1) / 2.0])
+        s = max(t["W"], t["H"]) / 2.0
+        r = np.linalg.solve(t["M"], np.asarray(Q, dtype=np.float64) - self.top_T(g))
+        return c + r * (1.0 + t["k1"] * float(r @ r) / (s * s))
+
+    def tip_mm(self, n, g):
+        """Nozzle n's tip in the bottom camera's machine mm with the gantry at g."""
+        b = self.bottom
+        m = np.asarray(g, dtype=np.float64) - self.g_ref + b["off"][n]
+        ro = b["runout"].get(n)
+        if ro is not None:
+            m = m + rot(self.r[n] / b["k_r"]) @ ro
+        return m
+
+    def tip_px(self, n, g):
+        """Where nozzle n's tip centre appears in the bottom image with the gantry at g (full-res px)."""
+        return self.bottom["p_ref"] + self.bottom["J"] @ self.tip_mm(n, g)
+
+    def _render(self, cam):
+        if cam == "top" and self.top is not None:
+            t = self.top
+            seed = 1000 + self.renders["top"]
+            if self.lights["upper"]:
+                img, _ij, _px = render_dots(t["W"], t["H"], t["M"], self.top_T(self.phys), k1=t["k1"], pitch=t["pitch"],
+                                            dot_mm=t["dot_mm"], polarity=t["polarity"], defocus=t["defocus"],
+                                            noise=t["noise"], plate_half=t["plate_half"], ss=t["ss"], seed=seed)
+            else:
+                img = to_u8(np.full((t["H"], t["W"]), 12.0, dtype=np.float32), t["noise"], seed)
+        elif cam == "bottom" and self.bottom is not None:
+            b = self.bottom
+            seed = 2000 + self.renders["bottom"]
+            shapes, blur = [], b["blur"]
+            if self.lights["lower"]:
+                for n in sorted(b["off"]):
+                    dz = abs(self.z.get(n, 0.0) - b["focus"].get(n, 0.0))
+                    if dz <= b["depth"]:
+                        shapes += tip_shapes(self.tip_mm(n, self.phys), od=b["od"], bore=b["bore"], level=b["level"])
+            img = render_scene(b["W"], b["H"], b["J"], b["p_ref"], shapes, bg=b["bg"], noise=b["noise"], blur=blur,
+                               ss=b["ss"], seed=seed)
+        else:
+            return
+        with self.lock:
+            self.frames[cam] = img
+            self.renders[cam] += 1
+
+    # --- the PS server -----------------------------------------------------------------
+    def status(self):
+        """The /api/status subset a session is sent (plan0201 section 5.1)."""
+        return {"x": round(self.pulses[0] / self.ppm, 3), "y": round(self.pulses[1] / self.ppm, 3),
+                "datum_id": self.datum_id, "datum_source": "home",
+                "z_homed": self.z_homed, "z_unhomed": list(self.z_unhomed),
+                "z_heights": {"z_%d" % n: int(round(mm * self.z_ppm)) for n, mm in self.z.items()},
+                "r_steps": {"r_%d" % n: s for n, s in self.r.items()},
+                "rotations": {"r_%d" % n: s / 17.778 for n, s in self.r.items()},
+                "limits": dict(self.limits), "nozzle_count": self.nozzle_count,
+                "z_cfg": {"z_pulses_per_mm": self.z_ppm}, "armed": True}
+
+    def apply(self, op):
+        """Execute one plan op. Returns {ok} or {error} the way the server answers; a measure op
+        is the camera's, not the server's, and is refused here."""
+        kind, i = op.get("op"), op.get("i")
+        if i in self.drop:
+            self.log.append((i, kind, "dropped"))
+            return {"ok": True}
+        if kind == "moveto":
+            x, y = float(op["x"]), float(op["y"])
+            L = self.limits
+            if not (L["x_min_safe_mm"] <= x <= L["x_max_safe_mm"] and L["y_min_safe_mm"] <= y <= L["y_max_safe_mm"]):
+                self.log.append((i, kind, "refused"))
+                return {"error": "Target outside the soft limits"}
+            self.pulses = [int(round(x * self.ppm)), int(round(y * self.ppm))]
+            cmd = np.array([self.pulses[0] / self.ppm, self.pulses[1] / self.ppm])
+            noise = self.rng.normal(0.0, self.pose_noise_mm, 2) if self.pose_noise_mm else np.zeros(2)
+            self.phys = cmd + noise
+            self._render("top")
+            self._render("bottom")
+        elif kind == "z":
+            self.z[int(op["nozzle"])] = float(op["mm"])
+            self._render("bottom")
+        elif kind == "r":
+            self.r[int(op["nozzle"])] += int(op["steps"])
+            self._render("bottom")
+        elif kind == "light":
+            self.lights[op["cam"]] = 1 if op.get("state") else 0
+            self._render("top" if op["cam"] == "upper" else "bottom")
+        elif kind in ("wait", "ask"):
+            pass
+        else:
+            self.log.append((i, kind, "refused"))
+            return {"error": "not a server op: %r" % (kind,)}
+        self.log.append((i, kind, "ok"))
+        return {"ok": True}
+
+    def jog(self, dx, dy):
+        """The operator's jog buttons: a relative move through the server, under the same limits."""
+        return self.apply({"op": "moveto", "x": self.pulses[0] / self.ppm + dx, "y": self.pulses[1] / self.ppm + dy,
+                           "i": "jog"})
+
+    # --- the frame producers -----------------------------------------------------------
+    def start(self, publish):
+        """One thread per configured camera: publish(cam, img, frame_num) at the camera's fps."""
+        self._stop = stop = [False]
+
+        def run(cam, fps):
+            k = 0
+            while not stop[0]:
+                time.sleep(1.0 / fps)
+                with self.lock:
+                    img = self.frames[cam]
+                if img is None:
+                    continue
+                k += 1
+                publish(cam, img, k)
+
+        for cam, cfg in (("top", self.top), ("bottom", self.bottom)):
+            if cfg is not None:
+                th = threading.Thread(target=run, args=(cam, cfg["fps"]), daemon=True)
+                th.start()
+                self._threads.append(th)
+
+    def stop(self):
+        self._stop[0] = True
+        for th in self._threads:
+            th.join(2.0)
+        self._threads = []

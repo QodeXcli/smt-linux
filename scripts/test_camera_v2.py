@@ -1,4 +1,5 @@
-"""camera_service /api/v2 (plan0201, commit C3): raw fresh frames, identity, health, dots, tip.
+"""camera_service /api/v2 (plan0201, commits C3 and C4): raw fresh frames, identity, health, dots,
+tip; and the calibration sessions (vision_session.py), their records and the session endpoints.
 
 Run both ways - the machine PC has OpenCV 4.x, this repo's own python may have 5.x:
     python3 -I scripts/test_camera_v2.py
@@ -10,6 +11,12 @@ fake MVS: ctypes structures shaped like the SDK's, and devices that serve synthe
 capture_loop over it, so the publish hook, the serial read and the handle release are the
 shipped code, not a copy. The endpoints are called through v2_dispatch and, for the HTTP
 plumbing, through StreamHandler with in-memory streams.
+
+The calibration sessions (section 8) are played the way the console page plays them: begin,
+then each op of the plan applied to vision_synth.FakeRig - a simulated gantry, Z, R, lamps,
+glass plate and nozzle tips, rendered into camera_service's frame slots - with a sample at each
+measure op, then finish, into a temporary VCAL_ROOT and evidence archive. Nothing moves: the
+rig is numpy.
 
 No socket is opened: socket.socket is replaced before camera_service is imported, and every
 attempt to make one is counted and must be zero at the end.
@@ -719,8 +726,10 @@ check("POST from http://evil.example: 403 origin_refused",
       st == 403 and json.loads(body)["reason"] == "origin_refused" and hd.get("cache-control") == "no-store", body.decode())
 st, hd, body = request("POST", "/api/v2/session/begin", {"Origin": "http://localhost:8080", "Content-Type": "application/json"},
                        b'{"kind": "plate"}')
-check("POST from http://localhost:8080 passes the Origin check (no route yet in this commit: 404)",
-      st == 404 and json.loads(body)["reason"] == "not_found", body.decode())
+check("POST from http://localhost:8080 passes the Origin check and reaches the route (no status: 400 bad_request,"
+      " and no session is opened)",
+      st == 400 and json.loads(body)["reason"] == "bad_request" and json.loads(body)["detail"].get("param") == "status"
+      and cs._session is None, body.decode())
 st, hd, body = request("POST", "/api/v2/session/begin", {"Content-Type": "application/json"}, b"{not json")
 check("POST with no Origin passes the check and reaches the body (bad JSON: 400 bad_json)",
       st == 400 and json.loads(body)["reason"] == "bad_json", body.decode())
@@ -854,7 +863,836 @@ check("every reason id camera_service answers is in V2_REASONS",
           sorted(SEEN_REASONS - set(cs.V2_REASONS)), sorted(in_src - set(cs.V2_REASONS)), len(in_src)))
 check("and V2_REASONS lists no id nothing answers", set(cs.V2_REASONS) <= in_src, str(sorted(set(cs.V2_REASONS) - in_src)))
 check("no socket was opened, at any point", not SOCKET_ATTEMPTS, "%d attempts" % len(SOCKET_ATTEMPTS))
+
+# ---------------------------------------------------------------------------------------
+# 8. Calibration sessions (commit C4): the page's loop played against FakeRig, the record
+#    store, the verdicts, and the refusals that keep a bad calibration out of use.
+#    The workers are stopped (section 5); from here the frame slots are fed by the rig.
+# ---------------------------------------------------------------------------------------
+import hashlib  # noqa: E402
+import subprocess  # noqa: E402
+
+import vision_session as vsess  # noqa: E402
+
+t8 = time.time()
+check("camera_service imported vision_session", cs.vsess is vsess and cs.VSESS_ERROR is None, str(cs.VSESS_ERROR))
 shutil.rmtree(VCAL, ignore_errors=True)
+os.makedirs(VCAL)
+EVID = tempfile.mkdtemp(prefix="evid-")
+cs.EVIDENCE_ROOT = EVID
+cs.EVIDENCE_IMAGES = os.path.join(EVID, "images")
+cs.EVIDENCE_RECORDS = os.path.join(EVID, "records")
+cs.frame_slots["top"], cs.frame_slots["bottom"] = cs.FrameSlot(), cs.FrameSlot()
+SERIALS = {"top": "DA6699970", "bottom": "DA5607758"}
+SESSION_SEEN = set()    # every reason the session and cal endpoints answered: each must be in REASONS
+RECORDS = os.path.join(VCAL, "records")
+ACTIVE = os.path.join(VCAL, "active.json")
+
+
+def rig_publish(cam, img, frame_num):
+    """What the capture loop does with a grabbed frame: its metadata, then the camera's slot."""
+    h, w = img.shape
+    info = types.SimpleNamespace(nFrameNum=frame_num, enPixelType=MONO8, nFrameLen=int(img.size),
+                                 nHostTimeStamp=int(time.time() * 1000))
+    cs.frame_slots[cam].publish(img, cs._frame_meta(info, w, h, cam, SERIALS[cam]))
+
+
+def v2(method, path, obj=None, **q):
+    """One /api/v2 call as the page makes it (POST from the console's Origin), its answer read
+    back through JSON as the page would see it."""
+    body = b"" if method == "GET" else json.dumps(obj or {}).encode("utf-8")
+    hdrs = {} if method == "GET" else {"Origin": "http://localhost:8080", "Content-Type": "application/json"}
+    status, out = cs.v2_dispatch(method, path, {k: [str(v)] for k, v in q.items()}, hdrs, body)
+    out = json.loads(cs.vcore.canonical_json(out).decode("utf-8"))
+    if out.get("reason"):
+        SESSION_SEEN.add(out["reason"])
+    return status, out
+
+
+def play(kind, params, rig, hook=None):
+    """The page's executor (plan0201 section 6), without the page: begin with a fresh status;
+    then each op in turn - a measure op is a sample with the status re-read right before it,
+    any other op goes to the rig - with every replace_remaining checked against the soft limits
+    before it runs; then finish. hook(rig, op) runs before each op. Stops at the first answer
+    that is not ok, as the page does."""
+    run = {"samples": [], "replans": [], "replan_problems": [], "sid": None, "end": None, "steps": None}
+    start = (rig.status()["x"], rig.status()["y"])
+    st, b = v2("POST", "/api/v2/session/begin", {"kind": kind, "params": params, "status": rig.status()})
+    run["begin"] = (st, b)
+    if not b.get("ok"):
+        return run
+    run["sid"] = sid = b["session_id"]
+    steps = list(b["steps"])
+    k = 0
+    while k < len(steps):
+        op = steps[k]
+        if hook:
+            hook(rig, op)
+        if op["op"] == "measure":
+            st, r = v2("POST", "/api/v2/session/%s/sample" % sid, {"i": op["i"], "status": rig.status()})
+            run["samples"].append((st, r))
+            if not r.get("ok"):
+                run["end"] = (st, r)
+                run["steps"] = steps
+                return run
+            if r.get("replace_remaining") is not None:
+                new = r["replace_remaining"]
+                run["replans"].append(new)
+                run["replan_problems"].append(vsess.check_plan_limits(new, rig.limits, start))
+                steps = steps[:k + 1] + new
+        else:
+            res = rig.apply(op)
+            if res.get("error"):
+                run["end"] = (None, res)
+                run["steps"] = steps
+                return run
+        k += 1
+    run["steps"] = steps
+    run["end"] = v2("POST", "/api/v2/session/%s/finish" % sid)
+    return run
+
+
+def all_ok(run):
+    return all(st == 200 and r.get("ok") for st, r in run["samples"])
+
+
+def numbered(steps):
+    return all(op["i"] == n and op.get("why_fa") for n, op in enumerate(steps))
+
+
+def within(steps, start, half, tol=1e-9):
+    """Every move of the plan within +-half of the start (tol: a plan rounds its targets to 0.1 um)."""
+    return all(abs(op["x"] - start[0]) <= half + tol and abs(op["y"] - start[1]) <= half + tol
+               for op in steps if op["op"] == "moveto")
+
+
+def preview_fd(point_px, g0, div):
+    """The preview pixels a fixed feature moves by per +1 mm of gantry X and of Y, by finite
+    difference on the rig's own geometry: what cam_* / bcam_* must reproduce."""
+    p0 = point_px(g0)
+    px, py = point_px(g0 + np.array([1.0, 0.0])), point_px(g0 + np.array([0.0, 1.0]))
+    return {"xx": (px - p0)[0] / div, "xy": (px - p0)[1] / div, "yx": (py - p0)[0] / div, "yy": (py - p0)[1] / div}
+
+
+def bridge_matches(bridge, fd, tol=0.01):
+    """Same sign on every element, and within tol of the largest element."""
+    if not isinstance(bridge, dict):
+        return False
+    big = max(abs(v) for v in fd.values())
+    return all(np.sign(bridge[k]) == np.sign(fd[k]) and abs(bridge[k] - fd[k]) <= tol * big for k in fd)
+
+
+def raised_status(fn):
+    """The HTTP status of the vision_session.Refusal fn raises, or None."""
+    try:
+        fn()
+    except vsess.Refusal as r:
+        return r.status
+    return None
+
+
+def file_sha(name):
+    with open(os.path.join(ROOT, name), "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+def read_bytes(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+# --- B1: the plate session, full resolution ----------------------------------------------
+Q_T = 1.2e-4
+A_TRUE = vs.rot(0.9) @ np.array([[1.003, 0.998 * math.sin(Q_T)], [0.0, 0.998 * math.cos(Q_T)]])
+rigA = vs.FakeRig(pose_noise_mm=0.001, seed=81)
+rigA.set_top(TW, TH, um_per_px=16.0, rot_deg=181.3, A=A_TRUE)
+rigA.start(rig_publish)
+t = time.time()
+runA = play("plate", {"pitch_mm": 1.0, "plate_mm": 50, "pitch_tol_um": 2}, rigA)
+rigA.stop()
+print("      (plate session at %dx%d: %.1f s)" % (TW, TH, time.time() - t))
+st, bA = runA["begin"]
+check("plate begin: ok, a session id, the plan as ops - the upper lamp, then 31 stops - each with i and why_fa",
+      lambda: st == 200 and bA["ok"] and len(bA["session_id"]) == 16 and bA["steps"][0] == dict(bA["steps"][0], op="light", cam="upper", state=1)
+      and sum(op["op"] == "measure" for op in bA["steps"]) == 31 and numbered(bA["steps"]) and bA["stage"] == "bootstrap"
+      and {op["op"] for op in bA["steps"]} == {"light", "moveto", "measure"}, lambda: json.dumps(bA)[:300])
+check("plate begin: the envelope the operator confirms - 30 moves, +-16 mm from the start, no nozzle down, every Z known",
+      lambda: bA["envelope"]["moves"] == 30 and bA["envelope"]["half_x_mm"] == 16.0 and bA["envelope"]["half_y_mm"] == 16.0
+      and bA["envelope"]["nozzle_down"] is None and bA["envelope"]["z"] == [] and bA["envelope"]["r"] == []
+      and bA["envelope"]["z_known"] is True and bA["envelope"]["z_unknown"] == [],
+      lambda: json.dumps(bA["envelope"]))
+check("plate begin: the plan does not open with a move to the start - its first stop is measured where the gantry stands",
+      lambda: [op["op"] for op in bA["steps"][:3]] == ["light", "measure", "moveto"] and bA["next_i"] == 1,
+      lambda: json.dumps(bA["steps"][:3]))
+check("plate: all 31 samples ok, from settled frames of the top camera",
+      lambda: all_ok(runA) and len(runA["samples"]) == 31
+      and all(r["frames"] >= 2 and r["serial"] == "DA6699970" and r["image"] == {"w": TW, "h": TH} for _s, r in runA["samples"]),
+      lambda: json.dumps([r for _s, r in runA["samples"] if not r.get("ok")])[:300])
+check("plate: one re-plan, after the 5 bootstrap stops, square on the plate and inside the confirmed +-16 mm",
+      lambda: len(runA["replans"]) == 1 and runA["replan_problems"] == [None] and runA["samples"][4][1].get("replace_remaining")
+      and within(runA["steps"], rigA.g_ref, 16.0) and numbered(runA["steps"])
+      and sum(op["op"] == "measure" for op in runA["steps"]) == 31, lambda: str(runA["replan_problems"]))
+st, fA = runA["end"]
+check("plate finish: ok, stored, verdict ok, activated at once (no fit_residual)",
+      lambda: st == 200 and fA["ok"] and fA["verdict"]["level"] == "ok" and fA["activated"] is True and "reason" not in fA
+      and fA["active"]["top_plate"] == fA["record_id"], lambda: json.dumps(fA)[:300])
+gA = fA.get("result", {}).get("gantry", {})
+check("plate finish: the gantry scales (1.003 / 0.998) recovered within 5e-5",
+      lambda: abs(gA["scale_x"] - 1.003) < 5e-5 and abs(gA["scale_y"] - 0.998) < 5e-5,
+      lambda: "x %.6f y %.6f (sigma %.1e / %.1e)" % (gA["scale_x"], gA["scale_y"], gA["sigma_x"], gA["sigma_y"]))
+# Which of A and the camera's J carries a mirror depends on the frame the first image was indexed
+# in; their product (px per gantry mm) does not, and here it is not mirrored.
+check("plate finish: squareness 0.12 mrad within 0.15, no mirror overall; pulses/mm suggested, not applied",
+      lambda: abs(gA["nonortho_mrad"] - Q_T * 1000) < 0.15 and gA["mirrored"] == fA["result"]["camera"]["mirrored"]
+      and gA["ppm_applied"] is False
+      and abs(gA["ppm_suggested"][0] - 500.0 / gA["scale_x"]) < 1e-9, lambda: json.dumps({k: gA.get(k) for k in ("nonortho_mrad", "ppm_suggested")}))
+fdA = preview_fd(lambda g: rigA.top_point_px(rigA.top_T(rigA.g_ref), g), rigA.g_ref, TW / 960.0)
+check("plate finish: cam_preview has the sign (and size, 1 %) of a fixed mark's preview motion on the rig",
+      lambda: bridge_matches(fA["result"]["cam_preview"], fdA),
+      lambda: "bridge %s / rig %s" % (json.dumps(fA["result"]["cam_preview"]), json.dumps({k: round(v, 3) for k, v in fdA.items()})))
+ridA = fA.get("record_id")
+storeV = vsess.Store(VCAL)
+check("plate record: id top_plate-<16 hex>, and it verifies against its id and its samples sidecar",
+      lambda: re.match(r"^top_plate-[0-9a-f]{16}\Z", ridA) and storeV.verify(ridA) == (True, None), lambda: str(ridA))
+recA = storeV.get(ridA) if ridA else {}
+check("plate record: the sidecar's sha256 and size are in the record, with every stop's dots",
+      lambda: recA["samples"]["sha256"] == hashlib.sha256(read_bytes(os.path.join(RECORDS, ridA + ".samples.json"))).hexdigest()
+      and recA["samples"]["n"] == 31 and len(json.loads(read_bytes(os.path.join(RECORDS, ridA + ".samples.json")))["samples"]) == 31
+      and all(len(s["P"]) == len(s["ij"]) >= 9 for s in json.loads(read_bytes(os.path.join(RECORDS, ridA + ".samples.json")))["samples"]))
+swA = recA.get("provenance", {}).get("software") or {}
+check("plate record: software provenance - sha256 of vision_core.py, vision_session.py, camera_service.py; python, cv2, numpy",
+      lambda: swA["sha256"] == {n: file_sha(n) for n in ("vision_core.py", "vision_session.py", "camera_service.py")}
+      and swA["python"] == sys.version.split()[0] and swA["cv2"] == cv2.__version__ and swA["numpy"] == np.__version__,
+      lambda: json.dumps(swA))
+check("plate record: the camera, serial and image size later frames are held to; the datum; the pitch and its certificate",
+      lambda: recA["camera"]["cam"] == "top" and recA["camera"]["serial"] == "DA6699970" and recA["camera"]["serial_matches_doc"] is True
+      and recA["image"] == {"w": TW, "h": TH} and recA["provenance"]["datum_id"] == rigA.datum_id
+      and recA["provenance"]["plate"] == {"pitch_mm": 1.0, "pitch_tol_um": 2.0, "plate_mm": 50.0}
+      and recA["schema"] == "smt-vcal/1" and recA["session"]["id"] == runA["sid"], lambda: json.dumps(recA.get("camera")))
+check("active.json points to it", lambda: json.loads(read_bytes(ACTIVE))["top_plate"] == ridA, lambda: read_bytes(ACTIVE).decode())
+st, caA = v2("GET", "/api/v2/cal/active")
+check("GET cal/active: the top_plate summary (verified) and its cam_preview bridge; no bottom map yet",
+      lambda: st == 200 and caA["top_plate"]["id"] == ridA and caA["top_plate"]["verified"] is True and caA["top_plate"]["verdict"] == "ok"
+      and caA["bridges"]["cam_preview"] == fA["result"]["cam_preview"] and caA["bottom_map"] is None and caA["bridges"]["bcam_preview"] is None
+      and caA["top_plate"]["key_fa"], lambda: json.dumps(caA)[:300])
+st, crA = v2("GET", "/api/v2/cal/record/" + str(ridA))
+check("GET cal/record/<id>: the record, verified and active",
+      lambda: st == 200 and crA["verified"] is True and crA["active"] is True and crA["record"]["id"] == ridA
+      and crA["record"]["result"]["gantry"]["scale_x"] == gA["scale_x"], lambda: json.dumps(crA)[:200])
+calA = [r for r in cs._read_records(limit=100) if r.get("cal_record") == ridA]
+check("plate evidence: the first and last frames, full resolution JPEG, kind and outcome 'calibration', naming the record",
+      lambda: len(fA["images"]) == 2 and sorted(r["image"] for r in calA) == sorted(fA["images"])
+      and all(r["kind"] == "calibration" and r["outcome"] == "calibration" and r["session"] == runA["sid"] for r in calA)
+      and all(cv2.imread(cs._image_path(d), cv2.IMREAD_GRAYSCALE).shape == (TH, TW) for d in fA["images"])
+      and [e["which"] for e in recA["evidence"]] == ["first", "last"] and [e["image"] for e in recA["evidence"]] == fA["images"],
+      lambda: json.dumps(calA)[:300])
+
+# --- B1 with a mirror: the camera's image, then the plate itself face down ------------------
+for label, kw in (("a mirrored camera", {"mirror": True, "A": A_TRUE}),
+                  ("the plate face down (A mirrored)", {"A": A_TRUE @ np.diag([1.0, -1.0])})):
+    rigM = vs.FakeRig(pose_noise_mm=0.001, seed=87)
+    rigM.set_top(1536, 1024, um_per_px=16.0, rot_deg=181.3, **kw)
+    rigM.start(rig_publish)
+    runM = play("plate", {"pitch_mm": 1.0, "plate_mm": 50}, rigM)
+    rigM.stop()
+    st, fM = runM["end"] or (None, {})
+    gM = fM.get("result", {}).get("gantry", {})
+    fdM = preview_fd(lambda g: rigM.top_point_px(rigM.top_T(rigM.g_ref), g), rigM.g_ref, 1536 / 960.0)
+    check("plate with %s: every stop indexed, scales within 5e-5, cam_preview's sign right, record verifies" % label,
+          lambda: all_ok(runM) and fM["ok"] and abs(gM["scale_x"] - 1.003) < 5e-5 and abs(gM["scale_y"] - 0.998) < 5e-5
+          and gM["mirrored"] != fM["result"]["camera"]["mirrored"]
+          and bridge_matches(fM["result"]["cam_preview"], fdM) and storeV.verify(fM["record_id"]) == (True, None),
+          lambda: "%s; scales %s %s; bridge %s / rig %s" % (
+              json.dumps(fM)[:160] if not fM.get("ok") else "ok", gM.get("scale_x"), gM.get("scale_y"),
+              json.dumps(fM.get("result", {}).get("cam_preview")), json.dumps({k: round(v, 3) for k, v in fdM.items()})))
+# Leave the full-resolution record active: the bottom map below names it.
+v2("POST", "/api/v2/cal/activate", {"id": ridA})
+
+# --- B2: the bottom-camera map with nozzle 1's tip, at 29.2 and at 3.75 um/px -------------
+# Gantry repeatability per scale: 1.5 um at 29.2 um/px, 0.75 um at 3.75 um/px (0.2 px), so the
+# plan's J tolerance (1e-3) stays over three standard errors of the fit away at both.
+for um, noise in ((3.75, 0.00075), (29.2, 0.0015)):     # 29.2 last: its record stays active
+    J_true = (1000.0 / um) * vs.rot(178.6) @ np.diag([1.0, -1.0])
+    rigB = vs.FakeRig(pose_noise_mm=noise, seed=82)
+    rigB.z[1] = 6.0         # nozzle 1 lowered to focus over the camera by hand, before the run
+    rigB.z[3] = 1.0         # and nozzle 3 left 1 mm down: the plan raises it before any move
+    rigB.set_bottom(BW, BH, J_true, TIP_REF)
+    rigB.start(rig_publish)
+    t = time.time()
+    runB = play("tipgrid", {"nozzle": 1}, rigB)
+    rigB.stop()
+    st, bB = runB["begin"]
+    st, fB = runB["end"] or (None, {})
+    rB = fB.get("result", {})
+    print("      (tip grid at %.2f um/px: %.1f s)" % (um, time.time() - t))
+    check("tipgrid %.2f: begin - lower lamp, nozzle 3 raised and waited for, nozzle 1 left down at its hand-set depth" % um,
+          lambda: [op["op"] for op in bB["steps"][:5]] == ["light", "z", "wait", "measure", "moveto"] and bB["steps"][1]["nozzle"] == 3
+          and bB["steps"][1]["mm"] == 0.0 and bB["steps"][2]["ms"] == 400 and bB["envelope"]["nozzle_down"]["nozzle"] == 1
+          and bB["envelope"]["nozzle_down"]["z_mm"] == 6.0 and sum(op["op"] == "measure" for op in bB["steps"]) == 28
+          and bB["envelope"]["moves"] == 28 and bB["envelope"]["z_known"] is True,
+          lambda: json.dumps(bB)[:300])
+    J_fit = np.array(rB.get("J", np.zeros((2, 2))), dtype=float)
+    relJ = float(np.abs(J_fit - J_true).max() / np.abs(J_true).max())
+    H_fov = 0.25 * min(BW, BH) / float(np.linalg.norm(J_true, 2))
+    check("tipgrid %.2f: 28 samples, one re-plan after 3 stops, inside the limits; J relative error < 1e-3" % um,
+          lambda: all_ok(runB) and len(runB["samples"]) == 28 and len(runB["replans"]) == 1 and runB["replan_problems"] == [None]
+          and runB["samples"][2][1].get("replace_remaining") and fB["ok"] and relJ < 1e-3 and numbered(runB["steps"]),
+          lambda: "relJ %.1e, rms %s px, %s" % (relJ, rB.get("rms_px"), json.dumps(fB)[:200] if not fB.get("ok") else ""))
+    if um > 10:
+        check("tipgrid 29.2: H stays at max_half_mm (2 mm fits the field), verdict ok, activated",
+              lambda: rB["half_mm"] == 2.0 and within(runB["steps"], rigB.g_ref, 2.0) and fB["verdict"]["level"] == "ok"
+              and fB["activated"] is True, lambda: "H %s, verdict %s" % (rB.get("half_mm"), fB.get("verdict", {}).get("level")))
+    else:
+        H_exp = vsess.tip_grid_half(J_true, BW, BH, 2.0, rigB.tip_px(1, rigB.g_ref), rB.get("tip_r_px", 0.0))
+        # The session shrinks H with J_est from the three bootstrap stops, so it matches the value
+        # the TRUE J gives to within that estimate (2 %), not exactly.
+        check("tipgrid 3.75: H shrinks from 2 mm to the field of view (%.2f mm by the 0.25-frame rule, the tip kept inside)"
+              % H_fov, lambda: rB["half_mm"] < 1.0 and abs(rB["half_mm"] - H_exp) < 0.02 * H_exp
+              and within(runB["steps"], rigB.g_ref, rB["half_mm"], tol=5e-5),
+              lambda: "H %.4f (%.4f from the true J)" % (rB["half_mm"], H_exp))
+    fdB = preview_fd(lambda g: rigB.tip_px(1, g), rigB.g_ref, 2.0)
+    check("tipgrid %.2f: bcam_preview has the sign (and size) of the tip's preview motion on the rig" % um,
+          lambda: bridge_matches(rB["bcam_preview"], fdB),
+          lambda: "bridge %s / rig %s" % (json.dumps(rB.get("bcam_preview")), json.dumps({k: round(v, 3) for k, v in fdB.items()})))
+    recB = storeV.get(fB["record_id"]) if fB.get("record_id") else {}
+    check("tipgrid %.2f: the record - bottom camera's serial and size, verifies; the true scale through the active plate" % um,
+          lambda: recB["camera"]["serial"] == "DA5607758" and recB["image"] == {"w": BW, "h": BH}
+          and storeV.verify(recB["id"]) == (True, None) and rB["top_plate_id"] == ridA and rB["um_per_px_true"] > 0
+          and rB["um_per_px_true_why"] is None and rB["n_distinct"] == 27 and rB["n"] == 28 and rB["mirrored"] is True and recB["provenance"]["software"]["sha256"] == swA["sha256"],
+          lambda: json.dumps(recB.get("camera")))
+    if um > 10:
+        ridB = fB.get("record_id")
+st, caB = v2("GET", "/api/v2/cal/active")
+check("GET cal/active after an ok bottom map: both bridges", lambda: caB["bottom_map"]["id"] == ridB
+      and caB["bridges"]["bcam_preview"] == storeV.get(ridB)["result"]["bcam_preview"], lambda: json.dumps(caB)[:200])
+
+# --- refusals ------------------------------------------------------------------------------
+# A plate that moves in the middle of the run: the dots are not where the plan predicts.
+rigE = vs.FakeRig(pose_noise_mm=0.001, seed=84)
+rigE.set_top(1536, 1024, A=A_TRUE)
+rigE.start(rig_publish)
+n_records = len(os.listdir(RECORDS))
+
+
+def knock(rig, op):
+    if op["op"] == "measure" and op["pose"] == 7 and not getattr(rig, "knocked", False):
+        rig.knocked = True
+        rig.move_plate(0.6, 0.6)
+
+
+runE = play("plate", {"pitch_mm": 1.0, "plate_mm": 50}, rigE, hook=knock)
+rigE.stop()
+st, rE = runE["end"]
+check("a plate moved by 0.6 pitch mid-run -> index_ambiguous at that stop, abort, nothing stored",
+      lambda: st == 200 and rE["ok"] is False and rE["reason"] == "index_ambiguous" and rE["abort"] is True
+      and rE["detail"]["k"] == 8 and len(os.listdir(RECORDS)) == n_records and cs._session is None
+      and len(runE["samples"]) == 8, lambda: json.dumps(rE)[:300])
+st, rE2 = v2("POST", "/api/v2/session/%s/sample" % runE["sid"], {"i": 0, "status": rigE.status()})
+check("... and the session is gone: a further sample is 404 not_found", st == 404 and rE2["reason"] == "not_found", json.dumps(rE2))
+
+# A start near the soft limit: the whole plan is refused before any step runs.
+rigF = vs.FakeRig(x=25.0, y=250.0)
+rigF.set_top(1536, 1024)
+runF = play("plate", {"pitch_mm": 1.0, "plate_mm": 50}, rigF)
+st, bF = runF["begin"]
+check("a begin 5 mm inside the soft limit -> 409 plan_outside_limits, naming step 11 (X=9), d 11 mm; no op ran, no session",
+      lambda: st == 409 and bF["reason"] == "plan_outside_limits" and bF["detail"]["k"] == 11 and bF["detail"]["x"] == 9.0
+      and bF["detail"]["d"] == 11.0 and rigF.log == [] and cs._session is None and runF["sid"] is None, lambda: json.dumps(bF))
+
+# One session at a time, and never taken over behind its page's back.
+rigG = vs.FakeRig()
+rigG.z[1] = 6.0
+st, g1 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": rigG.status()})
+st2, g2 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "status": rigG.status()})
+check("a second begin while a session is active -> 409 session_busy, naming the session that holds it",
+      lambda: g1["ok"] and st2 == 409 and g2["reason"] == "session_busy" and g2["detail"]["session_id"] == g1["session_id"]
+      and g2["detail"]["kind"] == "tipgrid" and g2["detail"]["why"] == "another_session" and g2["detail"]["busy"] is False
+      and cs._session.id == g1["session_id"], lambda: json.dumps(g2))
+live = cs._session
+live.busy.acquire()
+st, gb = v2("POST", "/api/v2/session/%s/sample" % g1["session_id"], {"i": g1["next_i"], "status": rigG.status()})
+st_q, gq = v2("GET", "/api/v2/session/" + g1["session_id"])
+live.busy.release()
+check("a sample while another request on the session runs -> 409 session_busy, abort false (not a second measurement at"
+      " once); the session is still live, and says it is busy",
+      lambda: st == 409 and gb["reason"] == "session_busy" and gb["detail"]["why"] == "request_in_progress" and gb["abort"] is False
+      and st_q == 200 and gq["busy"] is True, lambda: json.dumps([gb, gq]))
+st, gi = v2("POST", "/api/v2/session/%s/sample" % g1["session_id"], {"i": g1["next_i"] + 1, "status": rigG.status()})
+st5, gf = v2("POST", "/api/v2/session/%s/finish" % g1["session_id"])
+check("a sample out of order is 400 (abort false), a finish before the last stop 409 session_incomplete; the session stays",
+      lambda: st == 400 and gi["reason"] == "bad_request" and gi["abort"] is False and st5 == 409
+      and gf["reason"] == "session_incomplete" and gf["abort"] is False and cs._session is live, lambda: json.dumps(gi) + json.dumps(gf))
+live.t_active -= 600.0      # ten minutes with nobody asking: the page at an ask step, or in its confirm dialog
+st, g3 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "status": rigG.status()})
+st_a, ga = v2("GET", "/api/v2/session/" + g1["session_id"])
+check("a session idle for ten minutes is still not taken over: begin is session_busy with its idle time, and the session"
+      " lives on (GET session/<id> ok, its next step)",
+      lambda: st == 409 and g3["reason"] == "session_busy" and g3["detail"]["session_id"] == g1["session_id"]
+      and g3["detail"]["idle_s"] >= 600.0 and cs._session is live and live.core.ended is None
+      and st_a == 200 and ga["ok"] and ga["next_i"] == g1["next_i"] and ga["kind"] == "tipgrid" and ga["busy"] is False,
+      lambda: json.dumps([g3, ga])[:300])
+st6, c1 = v2("POST", "/api/v2/session/%s/cancel" % g1["session_id"])
+st, g4 = v2("POST", "/api/v2/session/%s/sample" % g1["session_id"], {"i": g1["next_i"], "status": rigG.status()})
+st4f, g4f = v2("POST", "/api/v2/session/%s/finish" % g1["session_id"])
+st4g, g4g = v2("GET", "/api/v2/session/" + g1["session_id"])
+check("taking over is cancel by that id: the cancelled session's sample, finish and GET are 404 not_found, abort true",
+      lambda: c1 == {"ok": True, "session_id": g1["session_id"], "cancelled": True, "kind": "tipgrid"}
+      and (st, g4["reason"], g4["abort"]) == (404, "not_found", True) and (st4f, g4f["reason"], g4f["abort"]) == (404, "not_found", True)
+      and (st4g, g4g["reason"], g4g["abort"]) == (404, "not_found", True), lambda: json.dumps([c1, g4, g4f, g4g]))
+over = []
+for fn in (lambda: live.core.measure_spec(g1["next_i"]), live.core.finish):
+    try:
+        fn()
+    except vsess.Refusal as r:
+        over.append((r.status, r.reason, r.abort, r.detail.get("why")))
+check("a session that is over refuses its own steps with abort true (session_over), not as a step to ask again",
+      over == [(409, "not_found", True, "session_over")] * 2, str(over))
+st, g5 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "status": rigG.status()})
+st7, c2 = v2("POST", "/api/v2/session/%s/cancel" % g5.get("session_id"))
+st8, c3 = v2("POST", "/api/v2/session/%s/cancel" % g5.get("session_id"))
+check("then the new begin is ok; cancel ends it, and cancelling again is harmless",
+      lambda: st == 200 and g5["ok"] and "replaced" not in g5 and c2["cancelled"] is True and c3["ok"] and c3["cancelled"] is False
+      and cs._session is None, lambda: json.dumps([g5.get("reason"), c2, c3]))
+
+# A gantry that is not where the plan put it: a lost move, then a datum that changed.
+for why in ("xy", "datum"):
+    rigP = vs.FakeRig(seed=86)
+    rigP.z[1] = 6.0
+    rigP.set_bottom(BW, BH, J_B, TIP_REF)
+    rigP.start(rig_publish)
+    moves = []
+
+    def lose(rig, op, why=why):
+        if op["op"] == "moveto":
+            moves.append(op["i"])
+            if why == "xy" and len(moves) == 5:
+                rig.drop.add(op["i"])           # the 5th move (to stop 6) never arrives
+        if why == "datum" and op["op"] == "measure" and op["pose"] == 1:
+            rig.datum_id = "rehomed000002"     # a Reset re-homed the machine between two stops
+
+    runP = play("tipgrid", {"nozzle": 1}, rigP, hook=lose)
+    rigP.stop()
+    st, rP = runP["end"]
+    check("a %s -> pose_mismatch at that stop, abort, the session gone" % ("lost move" if why == "xy" else "datum changed mid-run"),
+          lambda: st == 200 and rP["reason"] == "pose_mismatch" and rP["abort"] is True and rP["detail"]["why"] == why
+          and rP["detail"]["k"] == (6 if why == "xy" else 2) and cs._session is None, lambda: json.dumps(rP)[:300])
+
+# The tip not in view at the first stop: plan0201 section 7's ask step. The operator jogs it into
+# the image and presses continue; where he left the gantry is the new start.
+rigK = vs.FakeRig(pose_noise_mm=0.0015, seed=89)
+rigK.z[1] = 6.0
+rigK.set_bottom(BW, BH, J_B, TIP_REF, offsets={1: (25.0, 0.0)})      # 25 mm off: outside a 37 mm field
+rigK.start(rig_publish)
+
+
+def jog_in(rig, op):
+    if op["op"] == "ask":
+        rig.jog(-25.0, 0.0)
+
+
+runK = play("tipgrid", {"nozzle": 1}, rigK, hook=jog_in)
+rigK.stop()
+st, fK = runK["end"]
+rK0 = runK["samples"][0][1]
+askK = (rK0.get("replace_remaining") or [{}, {}])[:2]
+check("tip not in view at the first stop -> ok, and an ask op (tip_not_found, nozzle 1, section 7's text), then the"
+      " measurement again marked rejog",
+      lambda: rK0["ok"] and rK0["live"]["stage"] == "ask" and askK[0]["op"] == "ask" and askK[0]["reason"] == "tip_not_found"
+      and askK[0]["detail"] == {"n": 1} and "۱" in askK[0]["fa"] and askK[1]["op"] == "measure" and askK[1]["rejog"] is True
+      and askK[1]["pose"] == 0 and askK[1]["i"] == askK[0]["i"] + 1, lambda: json.dumps(rK0)[:300])
+J_K = np.array(fK.get("result", {}).get("J", np.zeros((2, 2))), dtype=float)
+recK = storeV.get(fK["record_id"]) if fK.get("record_id") else {}
+check("after the jog the run starts from where the operator left the gantry: re-planned there, inside +-2 mm of it, stored",
+      lambda: all_ok(runK) and fK["ok"] and recK["session"]["start"] == [275.0, 250.0]
+      and recK["session"]["start_at_begin"] == [300.0, 250.0] and len(recK["session"]["start_moves"]) == 1
+      and within(runK["steps"][runK["steps"].index(askK[1]):], (275.0, 250.0), 2.0) and numbered(runK["steps"])
+      and float(np.abs(J_K - J_B).max() / np.abs(J_B).max()) < 1e-3 and len(runK["replans"]) == 3
+      and runK["replan_problems"] == [None, None, None], lambda: json.dumps(fK)[:300])
+rigK2 = vs.FakeRig(seed=90)
+rigK2.z[1] = 6.0
+rigK2.set_bottom(BW, BH, J_B, TIP_REF, offsets={1: (25.0, 0.0)})
+rigK2.start(rig_publish)
+runK2 = play("tipgrid", {"nozzle": 1}, rigK2)                          # nobody jogs
+rigK2.stop()
+st, rK2 = runK2["end"]
+check("asked 3 times and the tip still not in view -> tip_not_found, abort, the session gone",
+      lambda: [r["ok"] for _s, r in runK2["samples"]] == [True, True, True, False] and rK2["reason"] == "tip_not_found"
+      and rK2["abort"] is True and rK2["detail"]["n"] == 1 and cs._session is None, lambda: json.dumps(rK2)[:300])
+
+# Kinds that come later, and what a tip grid needs before it may begin.
+later = {k: v2("POST", "/api/v2/session/begin", {"kind": k, "params": {}, "status": rigG.status()}) for k in ("axes", "part", "part_turns", "part_verify")}
+check("axes / part / part_turns / part_verify -> 501 not_available, naming the commit that brings them",
+      lambda: all(st == 501 and r["reason"] == "not_available" and r["detail"]["kind"] == k for k, (st, r) in later.items())
+      and later["axes"][1]["detail"]["commit"] == "C6" and later["part"][1]["detail"]["commit"] == "C7" and cs._session is None,
+      lambda: json.dumps(later)[:300])
+rigQ = vs.FakeRig()
+st, q0 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": rigQ.status()})
+rigQ.z[1] = 6.0
+rigQ.z_unhomed = [1]
+st1, q1 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": rigQ.status()})
+rigQ.z_unhomed = []
+st2, q2 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1, "max_half_mm": 9}, "status": rigQ.status()})
+check("tipgrid refused before it begins: nozzle 1 not lowered to focus (ref_focus_not_set), not homed (nozzle_unhomed),"
+      " a parameter out of range (bad_request)",
+      lambda: st == 409 and q0["reason"] == "ref_focus_not_set" and st1 == 409 and q1["reason"] == "nozzle_unhomed"
+      and st2 == 400 and q2["reason"] == "bad_request" and q2["detail"]["param"] == "params.max_half_mm" and cs._session is None,
+      lambda: json.dumps([q0, q1, q2])[:300])
+
+# Plate parameters whose bootstrap (2 mm, 0.3 pitch) would leave the third of the plate the page
+# promises; a plate session before any head reset (every Z unknown); a nozzle the reset did not home.
+pq = {pm: v2("POST", "/api/v2/session/begin", {"kind": "plate", "params": {"pitch_mm": pm[0], "plate_mm": pm[1]},
+                                                "status": rigQ.status()}) for pm in ((10.0, 5.0), (0.5, 6.0))}
+st, pq_ok = v2("POST", "/api/v2/session/begin", {"kind": "plate", "params": {"pitch_mm": 1.0, "plate_mm": 6.25}, "status": rigQ.status()})
+v2("POST", "/api/v2/session/%s/cancel" % pq_ok.get("session_id"))
+check("plate refused when its bootstrap would go further than a third of the plate (10 mm pitch on 5 mm, 6 mm plate);"
+      " 6.25 mm with a 1 mm pitch fits, within +-2 mm",
+      lambda: all(st_ == 400 and r["reason"] == "bad_request" and r["detail"]["param"] == "params.plate_mm"
+                  and r["detail"]["boot_mm"] > r["detail"]["half_mm"] for st_, r in pq.values())
+      and st == 200 and pq_ok["envelope"]["half_x_mm"] == 2.0 and pq_ok["envelope"]["half_y_mm"] == 2.0 and cs._session is None,
+      lambda: json.dumps([r for _s, r in pq.values()] + [pq_ok.get("envelope")])[:400])
+rigZ = vs.FakeRig()
+rigZ.z_homed = False
+st, zq0 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "status": rigZ.status()})
+rigZ.z_homed, rigZ.z_unhomed = True, [2]
+rigZ.z[2] = 6.0         # what the server last sent it: the reset did not see it reach the top
+st1, zq1 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "status": rigZ.status()})
+v2("POST", "/api/v2/session/%s/cancel" % zq1.get("session_id"))
+rigZ.z[1] = 6.0
+st2, zq2 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": rigZ.status()})
+v2("POST", "/api/v2/session/%s/cancel" % zq2.get("session_id"))
+check("a plate session before any head reset -> 409 z_unknown; a nozzle the reset did not home is in the envelope as"
+      " z_unknown (z_known false), never passed off as up, and is not 'raised' by the plan (plate and tip grid alike)",
+      lambda: st == 409 and zq0["reason"] == "z_unknown" and zq0["detail"]["why"] == "not_homed"
+      and st1 == 200 and zq1["envelope"]["z_known"] is False and zq1["envelope"]["z_unknown"] == [2]
+      and not any(op["op"] == "z" and op["nozzle"] == 2 for op in zq1["steps"])
+      and st2 == 200 and zq2["envelope"]["z_known"] is False and zq2["envelope"]["z_unknown"] == [2]
+      and zq2["envelope"]["nozzle_down"]["nozzle"] == 1 and cs._session is None,
+      lambda: json.dumps([zq0, zq1.get("envelope"), zq2.get("envelope")])[:400])
+
+# The gantry moved between begin and the run (another window's jog while this page sat in its
+# confirm dialog): the plan opens with the first measurement, not a move to its start, so the run
+# ends there with pose_mismatch and no move of the plan is ever sent.
+rigJ = vs.FakeRig(seed=92)
+rigJ.z[1] = 6.0
+
+
+def jog_away(rig, op):
+    if op["i"] == 0 and not getattr(rig, "jogged", False):
+        rig.jogged = True
+        rig.jog(-150.0, 0.0)
+
+
+runJ = play("tipgrid", {"nozzle": 1}, rigJ, hook=jog_away)
+st, rJ = runJ["end"]
+check("the gantry jogged 150 mm between begin and the run -> pose_mismatch at the first stop, abort, and not one move of"
+      " the plan was applied (the nozzle stays where the operator put it)",
+      lambda: st == 200 and rJ["reason"] == "pose_mismatch" and rJ["abort"] is True and rJ["detail"]["k"] == 1
+      and rJ["detail"]["why"] == "xy" and [e for e in rigJ.log if e[1] == "moveto" and e[0] != "jog"] == []
+      and len(runJ["samples"]) == 1 and cs._session is None, lambda: json.dumps(rJ)[:300] + " " + str(rigJ.log))
+
+# A tip started near the image edge: the grid would shrink to a few tens of um, so the run ends
+# after the bootstrap rather than map the camera over nothing.
+rigN = vs.FakeRig(pose_noise_mm=0.0015, seed=93)
+rigN.z[1] = 6.0
+rigN.set_bottom(BW, BH, J_B, np.array([20.0, 500.0]))
+rigN.start(rig_publish)
+n_records = len(os.listdir(RECORDS))
+runN = play("tipgrid", {"nozzle": 1}, rigN)
+rigN.stop()
+st, rN = runN["end"]
+check("a tip 20 px from the image edge -> tip_near_edge at stop 3 (the grid would keep under half the field allows), abort,"
+      " nothing stored",
+      lambda: st == 200 and rN["reason"] == "tip_near_edge" and rN["abort"] is True and rN["detail"]["k"] == 3
+      and rN["detail"]["half_mm"] < 0.5 * rN["detail"]["min_half_mm"] and rN["detail"]["min_half_mm"] == 1.0
+      and len(os.listdir(RECORDS)) == n_records and cs._session is None, lambda: json.dumps(rN)[:300])
+
+# The gantry's own scale is what the plate measures: reported, not gated, as far as the bootstrap
+# can index through it (SCALE_RANGE); beyond, scale_mismatch names both possible causes' figures.
+for s_g in (1.15, 1.28):
+    rigS = vs.FakeRig(pose_noise_mm=0.001, seed=61)
+    rigS.set_top(1536, 1024, um_per_px=16.0, rot_deg=181.3, A=vs.rot(0.9) @ np.diag([s_g, s_g]))
+    rigS.start(rig_publish)
+    runS = play("plate", {"pitch_mm": 1.0, "plate_mm": 50}, rigS)
+    rigS.stop()
+    st, fS = runS["end"] or (None, {})
+    if s_g < 1.25:
+        gS = fS.get("result", {}).get("gantry", {})
+        check("a gantry 15 %% long, the pitch entered right: the run finishes and reports the scale (%.5f / %.5f), and the"
+              " pulses/mm it suggests" % (gS.get("scale_x", 0), gS.get("scale_y", 0)),
+              lambda: fS["ok"] and abs(gS["scale_x"] - s_g) < 5e-4 and abs(gS["scale_y"] - s_g) < 5e-4
+              and abs(gS["ppm_suggested"][0] - 500.0 / gS["scale_x"]) < 1e-9 and gS["ppm_applied"] is False,
+              lambda: json.dumps(fS)[:300])
+        # Back to the full-resolution plate record: the bottom maps below name it.
+        v2("POST", "/api/v2/cal/activate", {"id": ridA})
+    else:
+        check("a gantry 28 % long -> scale_mismatch at stop 3 with both scales and the range, abort (the pitch entered, or"
+              " the gantry's pulses/mm, is that far off)",
+              lambda: fS["ok"] is False and fS["reason"] == "scale_mismatch" and fS["abort"] is True and fS["detail"]["k"] == 3
+              and abs(fS["detail"]["scale_x"] - s_g) < 0.02 and (fS["detail"]["lo"], fS["detail"]["hi"]) == vsess.SCALE_RANGE
+              and cs._session is None, lambda: json.dumps(fS)[:300])
+
+# A bad fit: stored with verdict fail for the history, never activated, refused on activate.
+active_before = read_bytes(ACTIVE)
+rigH = vs.FakeRig(seed=85)
+rigH.z[1] = 6.0
+rigH.set_bottom(BW, BH, J_B, TIP_REF)
+rigH.start(rig_publish)
+
+
+def shake(rig, op):
+    if op["op"] == "measure" and op["pose"] == 2:
+        rig.pose_noise_mm = 0.06       # after the bootstrap: 60 um of scatter on every later stop
+
+
+runH = play("tipgrid", {"nozzle": 1}, rigH, hook=shake)
+rigH.stop()
+st, fH = runH["end"]
+ridH = fH.get("record_id")
+check("a forced bad fit (60 um of gantry scatter) is stored with verdict fail, not activated, and says fit_residual in um",
+      lambda: st == 200 and fH["ok"] and fH["verdict"]["level"] == "fail" and fH["activated"] is False
+      and fH["reason"] == "fit_residual" and fH["detail"]["level"] == "fail" and fH["detail"]["x"] > fH["detail"]["lim"]
+      and fH["detail"]["id"] == ridH and storeV.verify(ridH) == (True, None) and read_bytes(ACTIVE) == active_before,
+      lambda: json.dumps({k: fH.get(k) for k in ("verdict", "reason", "detail")})[:400])
+st, aH = v2("POST", "/api/v2/cal/activate", {"id": ridH})
+check("activate refuses the fail-level record (409 fit_residual), and active.json is byte for byte unchanged",
+      lambda: st == 409 and aH["reason"] == "fit_residual" and aH["detail"]["id"] == ridH and read_bytes(ACTIVE) == active_before,
+      lambda: json.dumps(aH)[:300])
+
+# A warn-level record waits for one click, and then is used.
+recW = dict(storeV.get(ridB))
+recW.pop("id")
+recW["verdict"] = vsess.verdict_for("bottom_map", dict(recW["result"], rms_px=0.45))
+recW["result"] = dict(recW["result"], rms_px=0.45)
+ridW = storeV.save(recW)
+st, aW = cs.v2_dispatch("POST", "/api/v2/cal/activate", {"id": [ridW]}, {"Origin": "http://127.0.0.1:8085"}, b"")
+check("a warn-level record is activated by cal/activate?id= (the one click), and active.json then names it",
+      lambda: recW["verdict"]["level"] == "warn" and st == 200 and aW["active"]["bottom_map"] == ridW
+      and json.loads(read_bytes(ACTIVE))["bottom_map"] == ridW and json.loads(read_bytes(ACTIVE))["top_plate"] == ridA,
+      lambda: json.dumps(aW)[:300])
+st, aB = v2("POST", "/api/v2/cal/activate", {"id": ridB})
+st2, aX = v2("POST", "/api/v2/cal/activate", {"id": "bottom_map-0000000000000000"})
+st3, aY = v2("POST", "/api/v2/cal/activate", {"id": "../active"})
+check("an ok record can be re-activated; an id with no record is 404, a malformed one 400",
+      lambda: st == 200 and aB["active"]["bottom_map"] == ridB and st2 == 404 and aX["reason"] == "not_found"
+      and st3 == 400 and aY["reason"] == "bad_request", lambda: json.dumps([aX, aY]))
+
+# History, newest first.
+st, hi = v2("GET", "/api/v2/cal/history")
+rows = hi.get("rows", [])
+st_b, hib = v2("GET", "/api/v2/cal/history", kind="bottom_map", limit=2)
+st_x, hix = v2("GET", "/api/v2/cal/history", kind="plate")
+st_l, hil = v2("GET", "/api/v2/cal/history", limit=0)
+check("GET cal/history: every record, newest first, the fail one listed but not active; kind and limit filter",
+      lambda: st == 200 and len(rows) == len([n for n in os.listdir(RECORDS) if not n.endswith(".samples.json")])
+      and [r["created_utc"] for r in rows] == sorted((r["created_utc"] for r in rows), reverse=True)
+      and {r["id"]: (r["verdict"], r["active"]) for r in rows}[ridH] == ("fail", False)
+      and sum(r["active"] for r in rows) == 2 and all(r["key_fa"] for r in rows)
+      and len(hib["rows"]) == 2 and all(r["kind"] == "bottom_map" for r in hib["rows"])
+      and st_x == 400 and hix["reason"] == "bad_request" and st_l == 400, lambda: json.dumps(rows)[:300])
+
+# Records are immutable: a changed byte no longer verifies, and is refused on activate.
+pathB = os.path.join(RECORDS, ridB + ".json")
+origB = read_bytes(pathB)
+tam = json.loads(origB.decode("utf-8"))
+tam["result"]["rms_px"] = 0.01          # a better-looking fit, typed in by hand
+with open(pathB, "wb") as f:
+    f.write(cs.vcore.canonical_json(tam))
+okT, whyT = storeV.verify(ridB)
+st, aT = v2("POST", "/api/v2/cal/activate", {"id": ridB})
+st2, rT = v2("GET", "/api/v2/cal/record/" + ridB)
+st3, caT = v2("GET", "/api/v2/cal/active")
+with open(pathB, "wb") as f:
+    f.write(origB)
+check("a record edited by hand no longer verifies: activate is 500 internal_error, cal/record says verified false",
+      lambda: okT is False and "hash" in whyT and st == 500 and aT["reason"] == "internal_error" and rT["verified"] is False,
+      lambda: "%s / %s" % (whyT, json.dumps(aT)[:200]))
+check("... and while it is the active bottom map, cal/active withholds its bridge and result (verified false, why)"
+      " - a bridge drives centring moves and Set-Datum - and still serves the top camera's",
+      lambda: st3 == 200 and caT["bottom_map"]["id"] == ridB and caT["bottom_map"]["verified"] is False and "hash" in caT["bottom_map"]["why"]
+      and caT["bottom_map"]["result"] is None and caT["bridges"]["bcam_preview"] is None and caT["bridges"]["cam_preview"] == storeV.get(ridA)["result"]["cam_preview"],
+      lambda: json.dumps(caT.get("bridges")))
+
+# An active plate record edited by hand (its A doubled): a bottom map made while it is active
+# takes no scale from it, and says why.
+pathA = os.path.join(RECORDS, ridA + ".json")
+origA = read_bytes(pathA)
+tamA = json.loads(origA.decode("utf-8"))
+tamA["result"]["gantry"]["A"] = (2.0 * np.asarray(tamA["result"]["gantry"]["A"])).tolist()
+with open(pathA, "wb") as f:
+    f.write(cs.vcore.canonical_json(tamA))
+vact = cs._verified_active()
+rigT = vs.FakeRig(pose_noise_mm=0.0015, seed=91)
+rigT.z[1] = 6.0
+rigT.set_bottom(BW, BH, J_B, TIP_REF)
+rigT.start(rig_publish)
+runT = play("tipgrid", {"nozzle": 1}, rigT)
+rigT.stop()
+st, caU = v2("GET", "/api/v2/cal/active")
+with open(pathA, "wb") as f:
+    f.write(origA)
+st, fT = runT["end"] or (None, {})
+rT_ = fT.get("result", {})
+check("a tip grid run while the active top_plate record does not verify: the session is handed {id, verified false, why}"
+      " and no result; the new bottom map has um_per_px_true None, why top_plate_unverified, and names no top_plate_id",
+      lambda: vact["top_plate"] == {"id": ridA, "kind": "top_plate", "verified": False, "why": vact["top_plate"]["why"]}
+      and "hash" in vact["top_plate"]["why"] and fT["ok"] and rT_["um_per_px_true"] is None and rT_["top_plate_id"] is None
+      and rT_["um_per_px_true_why"] == "top_plate_unverified" and rT_["top_plate_unverified"]["id"] == ridA
+      and storeV.verify(fT["record_id"]) == (True, None) and caU["bridges"]["cam_preview"] is None
+      and caU["top_plate"]["verified"] is False, lambda: json.dumps({k: rT_.get(k) for k in ("um_per_px_true", "um_per_px_true_why", "top_plate_id")}))
+v2("POST", "/api/v2/cal/activate", {"id": ridB})
+try:
+    storeV._write_once(pathB, origB + b" ")
+    overwrote = True
+except ValueError:
+    overwrote = False
+check("and a record file is never overwritten with other content", not overwrote and read_bytes(pathB) == origB)
+check("the same record saved twice is the same id and the same file",
+      lambda: storeV.save(recW) == ridW and vsess.Store.id_of(recW) == ridW)
+
+# The evidence frames survive pruning, whatever the budget.
+ok_digest = cs._store_image(b"\xff\xd8 an ok placement, prunable \xff\xd9")
+cs._append_record({"t": time.time(), "iso": "2026-10-18T00:00:00Z", "cam": "bottom", "kind": "pick_verify",
+                   "image": ok_digest, "bytes": 30, "width": 1, "height": 1, "outcome": "ok"})
+cal_imgs = sorted({r["image"] for r in cs._read_records(limit=1000) if r.get("kind") == "calibration"})
+budget0 = cs.EVIDENCE_IMAGE_BUDGET_BYTES
+cs.EVIDENCE_IMAGE_BUDGET_BYTES = 0
+pr = cs._prune_images()
+cs.EVIDENCE_IMAGE_BUDGET_BYTES = budget0
+check("with the image budget at 0, pruning removes the ok placement image and keeps every calibration frame",
+      lambda: not os.path.exists(cs._image_path(ok_digest)) and len(cal_imgs) >= 12
+      and all(os.path.exists(cs._image_path(d)) for d in cal_imgs) and pr["removed"] == 1,
+      lambda: "%s; %d calibration images" % (json.dumps(pr), len(cal_imgs)))
+check("'calibration' is an evidence kind", "calibration" in cs.EVIDENCE_KINDS)
+
+# --- the planners, the limit check and the verdicts on their own ---------------------------
+LIM = {"x_min_safe_mm": 20.0, "x_max_safe_mm": 660.0, "y_min_safe_mm": 20.0, "y_max_safe_mm": 500.0}
+pp = vsess.plan_plate((300.0, 250.0), 1.0, 50.0)
+boot = [(round(op["x"] - 300.0, 4), round(op["y"] - 250.0, 4)) for op in pp if op["op"] == "moveto"][:4]
+check("plan_plate: bootstrap (0,0) measured where it stands, then (.3p,0) (0,.3p) (2,0) (0,2), a 5x5 serpentine at +-16,"
+      " back to the start; 31 stops, 30 moves",
+      pp[0]["op"] == "measure" and pp[0]["pose"] == 0 and boot == [(0.3, 0.0), (0.0, 0.3), (2.0, 0.0), (0.0, 2.0)]
+      and sum(op["op"] == "measure" for op in pp) == 31 and sum(op["op"] == "moveto" for op in pp) == 30
+      and (pp[-2]["x"], pp[-2]["y"]) == (300.0, 250.0) and within(pp, (300.0, 250.0), 16.0)
+      and max(abs(op["x"] - 300.0) for op in pp if op["op"] == "moveto") == 16.0, str(boot))
+check("plan_plate: a 20 mm plate keeps the gantry within a third of it (6.4 mm)",
+      within(vsess.plan_plate((300.0, 250.0), 0.5, 20.0), (300.0, 250.0), 6.4) and vsess.plate_half_span(20.0) == 6.4)
+pr90 = vsess.plan_plate((300.0, 250.0), 1.0, 50.0, A_est=vs.rot(37.0) @ np.diag([1.002, -0.999]))
+check("plan_plate with A_est (plate at 37 deg, mirrored): the grid is square on the plate and still within +-16 mm",
+      within(pr90, (300.0, 250.0), 16.0) and sum(op["op"] == "measure" for op in pr90) == 31)
+pt = vsess.plan_tip_grid((300.0, 250.0), None, BW, BH)
+check("plan_tip_grid: (0,0) measured where it stands, (0.1,0) (0,0.1), a 5x5 serpentine at +-2, then back to the start;"
+      " 28 stops",
+      sum(op["op"] == "measure" for op in pt) == 28 and pt[-1]["op"] == "moveto" and (pt[-1]["x"], pt[-1]["y"]) == (300.0, 250.0)
+      and within(pt, (300.0, 250.0), 2.0) and pt[0]["op"] == "measure" and (pt[1]["x"], pt[3]["y"]) == (300.1, 250.1))
+ok_plan = [{"op": "moveto", "x": 21.0, "y": 499.0, "i": 0}, {"op": "measure", "i": 1}]
+bad_plan = ok_plan + [{"op": "moveto", "x": 19.95, "y": 250.0, "i": 2}, {"op": "moveto", "x": 300.0, "y": 503.31, "i": 3}]
+cpl = vsess.check_plan_limits(bad_plan, LIM, (100.0, 250.0))
+check("check_plan_limits: inside -> None; outside -> the first step (1-based), its target, and the shift d that fixes all",
+      vsess.check_plan_limits(ok_plan, LIM, (100.0, 250.0)) is None and cpl["reason"] == "plan_outside_limits"
+      and cpl["detail"]["k"] == 3 and cpl["detail"]["x"] == 19.95 and cpl["detail"]["d"] == 3.4
+      and vsess.check_plan_limits(bad_plan, LIM, (100.0, 250.0), from_index=4) is None, json.dumps(cpl))
+check("check_plan_limits refuses, never passes: no limits, no start, a target that is not a number",
+      vsess.check_plan_limits(ok_plan, {}, (100.0, 250.0))["detail"]["why"] == "no_limits"
+      and vsess.check_plan_limits(ok_plan, LIM, (None, 1.0))["detail"]["why"] == "no_start"
+      and vsess.check_plan_limits([{"op": "moveto", "x": "100", "y": 250.0, "i": 0}], LIM, (100.0, 250.0))["detail"]["why"] == "not_a_number"
+      and vsess.check_plan_limits([{"op": "moveto", "x": float("nan"), "y": 250.0, "i": 0}], LIM, (100.0, 250.0))["detail"]["why"] == "not_a_number")
+
+TP = {"intrinsic_rms_um": 1.0, "intrinsic_max_um": 5.0, "gantry_rms_um": 4.0, "n_poses": 31, "dots_per_pose_median": 400}
+vl = lambda kind, res: vsess.verdict_for(kind, res)["level"]      # noqa: E731
+check("verdict top_plate: ok at the limits, warn up to 2x (half, for counts), fail beyond or when a figure is missing",
+      vl("top_plate", TP) == "ok" and vl("top_plate", dict(TP, intrinsic_rms_um=2.0, n_poses=20)) == "ok"
+      and vl("top_plate", dict(TP, intrinsic_rms_um=3.9)) == "warn" and vl("top_plate", dict(TP, dots_per_pose_median=120)) == "warn"
+      and vl("top_plate", dict(TP, gantry_rms_um=20.5)) == "fail" and vl("top_plate", dict(TP, n_poses=9)) == "fail"
+      and vl("top_plate", dict(TP, intrinsic_max_um=None)) == "fail")
+BM = {"rms_px": 0.2, "max_px": 0.8, "n": 28, "n_distinct": 27, "um_per_px": 29.2}
+check("verdict bottom_map: rms <= 0.3 px, max <= 1 px, 20 stops at different places; warn up to 2x; fit_residual's detail in um",
+      vl("bottom_map", BM) == "ok" and vl("bottom_map", dict(BM, rms_px=0.5)) == "warn" and vl("bottom_map", dict(BM, max_px=2.5)) == "fail"
+      and vsess.residual_detail(vsess.verdict_for("bottom_map", dict(BM, rms_px=0.5)), dict(BM, rms_px=0.5))["x"] == 14.6
+      and vsess.residual_detail(vsess.verdict_for("bottom_map", BM), BM) is None)
+check("verdict bottom_map: 28 measurements at 3 places (a grid shrunk to its start) fail, however many there were",
+      vl("bottom_map", dict(BM, n=28, n_distinct=3)) == "fail" and vl("bottom_map", dict(BM, n_distinct=12)) == "warn")
+rd_cnt = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, dots_per_pose_median=150)), {})
+rd_um = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, intrinsic_rms_um=3.0, dots_per_pose_median=150)), {})
+rd_px = vsess.residual_detail(vsess.verdict_for("bottom_map", dict(BM, rms_px=0.5)), {})
+check("fit_residual's x / lim (section 7's 'x um ... lim um') only for a residual: a count shortfall leaves them None and"
+      " says what fell short (value, limit, unit, fa); a residual comes first; a px figure with no scale is not converted",
+      rd_cnt["check"] == "dots_per_pose_median" and rd_cnt["x"] is None and rd_cnt["lim"] is None and rd_cnt["unit"] == "count"
+      and rd_cnt["value"] == 150 and rd_cnt["limit"] == 200 and rd_cnt["fa"]
+      and (rd_um["check"], rd_um["x"], rd_um["lim"]) == ("intrinsic_rms_um", 3.0, 2.0)
+      and rd_px["check"] == "rms_px" and rd_px["x"] is None and rd_px["value"] == 0.5, json.dumps([rd_cnt, rd_um, rd_px]))
+NA = {"nozzles": {"1": {"rms_um": 3.0, "n_angles": 8}, "5": {"skipped": "nozzle_unhomed"}}}
+check("verdict nozzle_axes: circle rms <= 5 um (warn <= 10), >= 6 angles, skipped nozzles not graded, none measured fails",
+      vl("nozzle_axes", NA) == "ok" and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 7.0, "n_angles": 8}}}) == "warn"
+      and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 3.0, "n_angles": 5}}}) == "fail"
+      and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 11.0, "n_angles": 8}}}) == "fail"
+      and vl("nozzle_axes", {"nozzles": {"5": {"skipped": "nozzle_unhomed"}}}) == "fail")
+RC = {"k_r": -17.81, "angle_rms_deg": 0.4, "closure_deg": 0.6}
+check("verdict r_cal: rms <= 1 deg, closure <= 2 deg, 0.5 <= |k_R|/17.778 <= 2, else warn; r_not_turned fails; unknown kind fails",
+      vl("r_cal", RC) == "ok" and vl("r_cal", dict(RC, closure_deg=-2.5)) == "warn" and vl("r_cal", dict(RC, k_r=40.0)) == "warn"
+      and vl("r_cal", {"reason": "r_not_turned", "k_r": None}) == "fail" and vl("tipgrid", {}) == "fail")
+
+st_mm = vsess.Store(tempfile.mkdtemp(prefix="vcal-store-"))
+check("Store: an empty store has nothing active and no history; a record that is not there is 404, a bad id 400",
+      lambda: st_mm.active() == {} and st_mm.history() == [] and raised_status(lambda: st_mm.get("top_plate-0123456789abcdef")) == 404
+      and raised_status(lambda: st_mm.get("../x")) == 400)
+with open(st_mm.active_path, "w") as f:
+    f.write(json.dumps({"top_plate": "bottom_map-0123456789abcdef"}))
+check("Store: an active.json pointing a kind at another kind's record is unreadable (500), not 'no calibration'",
+      lambda: raised_status(st_mm.active) == 500)
+shutil.rmtree(st_mm.root, ignore_errors=True)
+
+empty = vs.render_scene(BW, BH, J_B, TIP_REF, [], bg=30.0, noise=2.0, blur=0.8, ss=2, seed=5)
+m_empty, m_tip = vsess.measure_tip(empty), vsess.measure_tip(BOTTOM_FRAMES[0])
+check("measure_tip: a frame with no tip is tip_not_found (contrast), though detect_tip alone fits a circle to its noise;"
+      " a real tip passes with tens of noise sigmas",
+      lambda: cs.vcore.detect_tip(empty) is not None and m_empty["ok"] is False
+      and m_empty["detail"]["why"] == "contrast" and m_tip["ok"] and m_tip["contrast"] > 20 * m_tip["noise"],
+      lambda: "%s / %s" % (json.dumps(m_empty), m_tip.get("contrast")))
+
+IOF = [(None, "nozzle_1"), ({}, "nozzle_1"), ({"offset_frame": "nozzle_1"}, "nozzle_1"),
+       ({"offset_frame": "top_camera_legacy"}, "top_camera_legacy"), ({"offset_frame": ""}, "nozzle_1"),
+       ({"top_link": {"x_mm": 1.0}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "imprint 2026-09", "offset_x_mm": 31.2, "offset_y_mm": -4.1}}}, "top_camera_legacy"),
+       ({"top_link": None, "nozzles": {"1": {"offset_source": "imprint", "offset_x_mm": 31.2, "offset_y_mm": 0}}}, "top_camera_legacy"),
+       ({"nozzles": {"1": {"offset_source": "Imprint", "offset_x_mm": 31.2, "offset_y_mm": -4.1}}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "imprint", "offset_x_mm": 0, "offset_y_mm": 0.0}}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "imprint", "offset_x_mm": 1200.0, "offset_y_mm": 1.0}}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "imprint", "offset_x_mm": "31.2", "offset_y_mm": 1.0}}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "imprint", "offset_x_mm": True, "offset_y_mm": 1.0}}}, "nozzle_1"),
+       ({"nozzles": {"1": {"offset_source": "factory", "offset_x_mm": 31.2, "offset_y_mm": 1.0}}}, "nozzle_1")]
+bad_iof = [(c, e, vsess.infer_offset_frame(c)) for c, e in IOF if vsess.infer_offset_frame(c) != e]
+check("infer_offset_frame follows webui-server.ps1 Get-CalibFrame case for case", not bad_iof, json.dumps(bad_iof)[:300])
+
+# --- the reason ids -----------------------------------------------------------------------
+# plan0201 section 7's table, every reason in it (the page's VISION_FA is checked against REASONS).
+SECTION7 = ("camera_offline", "camera_stale", "not_settled", "pixel_format", "image_size_changed", "camera_changed",
+            "session_busy", "runner_active", "plan_outside_limits", "too_few_dots", "index_ambiguous", "fit_residual",
+            "ref_focus_not_set", "tip_not_found", "focus_not_found", "z_not_moved", "nozzle_unhomed",
+            "nozzle_not_measured", "no_bottom_map", "r_not_turned", "views_disagree", "terminals_not_found",
+            "terminal_spacing", "size_mismatch", "extra_material", "off_axis", "angle_too_large",
+            "reference_nozzle_missing", "origin_refused", "stopped")
+src_vs = open(os.path.join(ROOT, "vision_session.py"), encoding="utf-8").read()
+vs_lit = set(re.findall(r'Refusal\(\d+,\s*"([a-z_]+)"', src_vs)) | set(re.findall(r'_Abort\("([a-z_]+)"', src_vs)) \
+    | set(re.findall(r'_end\("([a-z_]+)"', src_vs)) | set(re.findall(r'"reason":\s*"([a-z_]+)"', src_vs))
+R = set(vsess.REASONS)
+check("vision_session.REASONS: every reason id of plan0201 section 7, each once", set(SECTION7) <= R and len(R) == len(vsess.REASONS),
+      str(sorted(set(SECTION7) - R)))
+check("REASONS also holds every id camera_service answers (V2_REASONS) and every id vision_session raises",
+      set(cs.V2_REASONS) <= R and vs_lit <= R and len(vs_lit) >= 12, "%s / %s" % (sorted(set(cs.V2_REASONS) - R), sorted(vs_lit - R)))
+check("every reason the session and cal endpoints answered in this run is in REASONS", SESSION_SEEN <= R and len(SESSION_SEEN) >= 12,
+      "%s; seen %s" % (sorted(SESSION_SEEN - R), sorted(SESSION_SEEN)))
+
+# vision_session imports with numpy and cv2 stubbed (test_evidence_archive.py imports camera_service that way).
+stub = ("import sys, types; sys.path.insert(0, %r); sys.modules['numpy'] = types.ModuleType('numpy');"
+        " sys.modules['cv2'] = types.ModuleType('cv2'); import vision_session as v; print(len(v.REASONS))") % ROOT
+proc = subprocess.run([sys.executable, "-I", "-c", stub], capture_output=True, text=True, timeout=60)
+check("vision_session imports with numpy and cv2 stubbed: no module-level numpy or OpenCV call",
+      proc.returncode == 0 and proc.stdout.strip() == str(len(vsess.REASONS)), (proc.stderr or proc.stdout)[-300:])
+check("no socket was opened by the sessions either", not SOCKET_ATTEMPTS, "%d attempts" % len(SOCKET_ATTEMPTS))
+print("      (section 8: %.1f s)" % (time.time() - t8))
+
+shutil.rmtree(VCAL, ignore_errors=True)
+shutil.rmtree(EVID, ignore_errors=True)
 
 print()
 print("%.1f s" % (time.time() - T_START))

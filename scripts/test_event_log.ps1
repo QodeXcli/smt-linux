@@ -78,6 +78,8 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
     # production-cycle plan step 6: what Test-StopRequested calls to tell a STOP from other requests
     'Test-IsStopRequest',
+    # production-cycle plan step 7: the request loop's 500 catch asks it whether a run is active
+    'Test-RunActive',
     # step 6
     'Test-JournalRate', 'Get-JournalSuppressed', 'Write-JournalZmcError', 'Write-JournalForbidden', 'Write-JournalJobSaved',
     'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-CalibFrame', 'Test-FiniteNumber',
@@ -90,7 +92,10 @@ $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLe
 $state = ($top | Where-Object { $_ -is $A -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -Last 1
 $refusalAst = $loop.FindAll({ param($n) $n -is $F -and $n.Name -eq 'Send-Refusal' }, $true) | Select-Object -First 1
-$loopTry = $loop.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] } | Select-Object -First 1
+# The request's try, inside the loop's pass over the requests it took (production-cycle plan step 7);
+# the loop's first top-level try belongs to taking the requests, and has a catch of its own.
+$passLoop = $loop.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -First 1
+$loopTry = $passLoop.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] } | Select-Object -First 1
 function Get-Body([string]$path) {
     $if = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -like "`$urlPath -eq `"$path`"*" }, $true) | Select-Object -First 1
     if (-not $if) { throw "handler $path not found" }

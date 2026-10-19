@@ -2316,6 +2316,16 @@ function Get-HomeCtrlDir([string]$axis) {
 # acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the
 # head board's Z lifts (the effect of 106r is unproven).
 $script:pendingCtx = $null
+# The requests the main loop has taken and not yet served, in the order it serves them: a STOP or
+# disarm first (Get-ReadyRequests). Test-StopRequested takes from it before the listener, so a
+# request that queued behind a long handler is answered as busy there, not served after it.
+$script:readyRest = New-Object System.Collections.ArrayList
+# The most requests one pass takes, and how long a pass waits for the first. The wait is what
+# makes the tick run about every 50 ms while the server is idle.
+$script:readyMax = 32
+$script:requestWaitMs = 50
+# Whether a production run holds the machine. Nothing in this build sets it.
+$script:runActive = $false
 $script:busyWhat = "homing"
 # How the last Wait-IdleServingStop ended: 'idle', 'stopped' (a STOP was served and answered, so
 # the caller ends its request) or 'timeout' (Stop-HomingSearch has been sent; the caller enters
@@ -2393,15 +2403,51 @@ function Test-IsStopRequest($ctx) {
     return (($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1"))
 }
 
+# Takes every request that is waiting, in one pass (production-cycle plan step 7). It waits up to
+# $waitMs for the first request, then takes each one that has already arrived, up to
+# $script:readyMax. The batch goes into $script:readyRest: STOP and disarm requests first, the rest
+# in arrival order, so a stop is served before the status polls that queued ahead of it. One
+# BeginGetContext stays pending afterwards, for Test-StopRequested to take up as before.
+# ⚠ Not a safety function. A STOP that arrives after the batch was taken is served in the next
+# pass, after the requests already taken. The standing residuals (the E-stop is single-channel and
+# needs a person; no external device monitoring; no guard interlock; racking undetected) are in
+# docs/SAFETY-RESIDUALS.md.
+function Get-ReadyRequests([int]$waitMs) {
+    $batch = New-Object System.Collections.ArrayList
+    try {
+        if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
+        $wait = $waitMs
+        while ($batch.Count -lt $script:readyMax) {
+            if (-not $script:pendingCtx.AsyncWaitHandle.WaitOne($wait)) { break }
+            $taken = $script:pendingCtx
+            $script:pendingCtx = $null
+            [void]$batch.Add($listener.EndGetContext($taken))
+            $script:pendingCtx = $listener.BeginGetContext($null, $null)
+            $wait = 0
+        }
+    } finally {
+        # A request already taken is queued even when the listener fails part way: the loop answers it.
+        foreach ($ctx in $batch) { if (Test-IsStopRequest $ctx) { [void]$script:readyRest.Add($ctx) } }
+        foreach ($ctx in $batch) { if (-not (Test-IsStopRequest $ctx)) { [void]$script:readyRest.Add($ctx) } }
+    }
+}
+
 # Called from the homing watch loops, and from the waits of park, the bottom-camera move and the
 # purge (production-cycle plan step 6). Returns $true when a STOP arrived (it has already been
 # carried out and answered), $false otherwise. A request that is not a STOP is refused as busy
 # with $script:busyWhat, which names what holds the thread, except a status poll, which is answered.
+# A request the main loop took earlier and has not served yet (Get-ReadyRequests) is answered first:
+# it was waiting before this wait began, so it is refused here, not served after the wait.
 function Test-StopRequested {
-    if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
-    if (-not $script:pendingCtx.IsCompleted) { return $false }
-    $ctx = $listener.EndGetContext($script:pendingCtx)
-    $script:pendingCtx = $null
+    if ($null -ne $script:readyRest -and $script:readyRest.Count -gt 0) {
+        $ctx = $script:readyRest[0]
+        $script:readyRest.RemoveAt(0)
+    } else {
+        if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
+        if (-not $script:pendingCtx.IsCompleted) { return $false }
+        $ctx = $listener.EndGetContext($script:pendingCtx)
+        $script:pendingCtx = $null
+    }
     $path = $ctx.Request.Url.AbsolutePath
     $isStop = Test-IsStopRequest $ctx
     $busyFor = [string]$script:busyWhat
@@ -3238,1801 +3284,1832 @@ Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm 
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
 
+# Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
+# The tick is the loop's periodic work, run once per pass and never inside a request. It is empty
+# until production-cycle plan step 8 (board reports) and step 9 (supervision) fill it.
+function Invoke-MachineTick {
+}
+
+# Whether a production run holds the machine. Nothing in this build sets $script:runActive.
+function Test-RunActive { return ([bool]$script:runActive) }
+
 while ($listener.IsListening) {
+    # One pass: wait up to $script:requestWaitMs for a request, then take every request that is
+    # waiting and serve them in the order Get-ReadyRequests left them, STOP first. The tick runs
+    # once after them, so it runs about every 50 ms while the server is idle.
+    $script:journalRoute = ""
     try {
-        # No request yet: an error before the next one is read belongs to no route.
-        $script:journalRoute = ""
-        # A request may already have been taken while a homing cycle was watching for STOP
-        # (Test-StopRequested); finish taking that one before waiting for a new one.
-        if ($null -ne $script:pendingCtx) {
-            $context = $listener.EndGetContext($script:pendingCtx)
-            $script:pendingCtx = $null
-        } else {
-            $context = $listener.GetContext()
-        }
-        $request = $context.Request
-        $response = $context.Response
+        Get-ReadyRequests $script:requestWaitMs
+    } catch {
+        # The listener did not hand a request over. That is no request's error, so it belongs to no
+        # route. A request it had already taken is in the queue (Get-ReadyRequests), and the next pass
+        # goes on from the listener.
+        try { Write-JournalException $_ "" "" } catch {}
+        # Only this failure path sleeps: a listener that keeps failing would otherwise spin the loop
+        # and the journal. A normal pass does not sleep, because Get-ReadyRequests waits.
+        Start-Sleep -Milliseconds 50
+    }
 
-        $urlPath = $request.Url.AbsolutePath
-        $method = $request.HttpMethod
-        # Every event recorded while this request is served carries its path and number.
-        $script:journalReq++
-        $script:journalRoute = $urlPath
+    while ($script:readyRest.Count -gt 0) {
+        $context = $script:readyRest[0]
+        $script:readyRest.RemoveAt(0)
+        try {
+            $request = $context.Request
+            $response = $context.Response
 
-        # ⚠ Nothing this server sends may be cached. Without this header the desktop shell's
-        # webview kept serving an older index.html against a newer server: the operator saw
-        # yesterday's buttons and yesterday's instructions with today's refusals underneath,
-        # which is exactly how a page comes to tell someone to push the gantry by hand after
-        # the server has stopped asking for it.
-        $response.AddHeader("Cache-Control", "no-store, max-age=0")
+            $urlPath = $request.Url.AbsolutePath
+            $method = $request.HttpMethod
+            # Every event recorded while this request is served carries its path and number.
+            $script:journalRoute = ""
+            $script:journalReq++
+            $script:journalRoute = $urlPath
 
-        # Helper to return JSON
-        function Send-Json($obj) {
-            $response.ContentType = "application/json; charset=utf-8"
-            $json = $obj | ConvertTo-Json -Depth 5
-            $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
-            $response.ContentLength64 = $bytes.Length
-            $response.OutputStream.Write($bytes, 0, $bytes.Length)
-            $response.Close()
-        }
+            # ⚠ Nothing this server sends may be cached. Without this header the desktop shell's
+            # webview kept serving an older index.html against a newer server: the operator saw
+            # yesterday's buttons and yesterday's instructions with today's refusals underneath,
+            # which is exactly how a page comes to tell someone to push the gantry by hand after
+            # the server has stopped asking for it.
+            $response.AddHeader("Cache-Control", "no-store, max-age=0")
 
-        # Refuse an action with a message the UI shows, and the current state. $code, when given,
-        # is the refusal's stable code, answered as "code" beside the English text; the journal
-        # derives the same cause from that text (journal_store.REFUSAL_RULES).
-        function Send-Refusal([string]$msg, [string]$code = "") {
-            $machineState.last = "REFUSED: $msg"
-            $obj = @{}
-            foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
-            $obj.error = $msg
-            if ($code) { $obj.code = $code }
-            # Recorded before the answer goes out, so a refusal whose answer fails (the page
-            # went away) is still recorded, followed by the server.exception of that failure.
-            Write-Journal "refusal" $msg
-            Send-Json $obj
-        }
+            # Helper to return JSON
+            function Send-Json($obj) {
+                $response.ContentType = "application/json; charset=utf-8"
+                $json = $obj | ConvertTo-Json -Depth 5
+                $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+                $response.ContentLength64 = $bytes.Length
+                $response.OutputStream.Write($bytes, 0, $bytes.Length)
+                $response.Close()
+            }
 
-        # Same-origin only. No CORS headers are sent, and any /api/ request that a browser
-        # marks as coming from another site is rejected, so a web page open in another tab
-        # cannot arm or move the machine.
-        if ($urlPath.StartsWith("/api/")) {
-            $origin = $request.Headers["Origin"]
-            $fetchSite = $request.Headers["Sec-Fetch-Site"]
-            $allowedOrigins = @("http://localhost:$Port", "http://127.0.0.1:$Port")
-            $badOrigin = ($origin -and ($allowedOrigins -notcontains $origin))
-            $badSite = ($fetchSite -and ($fetchSite -ne "same-origin") -and ($fetchSite -ne "none"))
-            if ($method -eq "OPTIONS" -or $badOrigin -or $badSite) {
-                $response.StatusCode = 403
-                # Recorded before the answer goes out, as Send-Refusal is, and at most one every
-                # 10 s with the count of the rest (Write-JournalForbidden).
-                Write-JournalForbidden $origin $fetchSite $urlPath $method
-                $msg = [System.Text.Encoding]::UTF8.GetBytes("Forbidden: cross-origin request")
-                $response.OutputStream.Write($msg, 0, $msg.Length)
+            # Refuse an action with a message the UI shows, and the current state. $code, when given,
+            # is the refusal's stable code, answered as "code" beside the English text; the journal
+            # derives the same cause from that text (journal_store.REFUSAL_RULES).
+            function Send-Refusal([string]$msg, [string]$code = "") {
+                $machineState.last = "REFUSED: $msg"
+                $obj = @{}
+                foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+                $obj.error = $msg
+                if ($code) { $obj.code = $code }
+                # Recorded before the answer goes out, so a refusal whose answer fails (the page
+                # went away) is still recorded, followed by the server.exception of that failure.
+                Write-Journal "refusal" $msg
+                Send-Json $obj
+            }
+
+            # Same-origin only. No CORS headers are sent, and any /api/ request that a browser
+            # marks as coming from another site is rejected, so a web page open in another tab
+            # cannot arm or move the machine.
+            if ($urlPath.StartsWith("/api/")) {
+                $origin = $request.Headers["Origin"]
+                $fetchSite = $request.Headers["Sec-Fetch-Site"]
+                $allowedOrigins = @("http://localhost:$Port", "http://127.0.0.1:$Port")
+                $badOrigin = ($origin -and ($allowedOrigins -notcontains $origin))
+                $badSite = ($fetchSite -and ($fetchSite -ne "same-origin") -and ($fetchSite -ne "none"))
+                if ($method -eq "OPTIONS" -or $badOrigin -or $badSite) {
+                    $response.StatusCode = 403
+                    # Recorded before the answer goes out, as Send-Refusal is, and at most one every
+                    # 10 s with the count of the rest (Write-JournalForbidden).
+                    Write-JournalForbidden $origin $fetchSite $urlPath $method
+                    $msg = [System.Text.Encoding]::UTF8.GetBytes("Forbidden: cross-origin request")
+                    $response.OutputStream.Write($msg, 0, $msg.Length)
+                    $response.Close()
+                    continue
+                }
+            }
+
+            # Every command that can move something or energise an output passes this gate.
+            function Test-Armed {
+                if (-not $machineState.armed) { Send-Refusal "Machine is DISARMED - arm first"; return $false }
+                return $true
+            }
+
+            # A head command the board will not receive is refused, not sent and recorded as made
+            # (Get-HeadBoardProblem). A failed check is not evidence of a dead board.
+            function Test-HeadReachable {
+                $why = Get-HeadBoardProblem
+                if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
+                return $true
+            }
+
+            # The same for the gantry board's own commands: the feeders, the pump, the conveyor, the
+            # clamp, the rail width and its parameter push (production-cycle plan step 4). Until then
+            # they checked neither this nor what Send-Gantry-Udp answered, so a dead :1000 link
+            # looked like success. Refused with the code gantry_not_delivered and nothing sent when
+            # this PC has no live port on the board's network; each route also refuses, saying what
+            # did leave, when a frame cannot be sent. Only this PC's port is checked: whether the
+            # gantry board answers ping is not recorded anywhere, and it acknowledges nothing, so a
+            # frame that left may still be lost. A failed check is not evidence of a dead link. The
+            # camera lamp keeps its own check, and no stop is ever refused: Clear-FeederQueue and
+            # the stops send regardless.
+            # ⚠ A refusal here is not a safety function, and a command let through is one that LEFT
+            # this PC, never one the board is known to have taken. The standing residuals are
+            # unchanged: the E-stop is single-channel and needs a person; there is no external
+            # device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel
+            # limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected;
+            # the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop
+            # is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+            function Test-GantryBoardReachable {
+                $why = Get-BoardPortProblem $GantryIp
+                if ($why) { Send-Refusal ("Gantry board command not delivered: " + $why + ". Nothing was sent.") "gantry_not_delivered"; return $false }
+                return $true
+            }
+
+            # Gantry motion additionally needs the ZMC, a datum, and no motion already in progress.
+            function Test-GantryReady {
+                if (-not (Test-Armed)) { return $false }
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; return $false }
+                if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; return $false }
+                if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors."; return $false }
+                # ⚠⚠ Once a real homing cycle is available, a hand-pushed corner reference is no
+                # longer good enough to move from. It is repeatable only as far as the end stops
+                # are, and the X stroke it assumes is unmeasured. The owner's point on 2026-10-17
+                # was exactly this: the manual confirmations were a workaround for not knowing
+                # the sensors existed. So this refuses rather than quietly running from the worse
+                # reference, and it names the one press that fixes it.
+                if ($machineState.datum_source -eq "corner_manual" -and (Test-SwitchHomeAvailable)) {
+                    Send-Refusal "This datum came from the gantry being pushed into the corner by hand, and this machine can now home on its own sensors. Press Reset once before moving."
+                    return $false
+                }
+                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; return $false }
+                return $true
+            }
+
+            # 1. API: Status
+            if ($urlPath -eq "/api/status") {
+                Sync-Hardware-State
+                # The journal's health, for the page. A status poll itself is never recorded.
+                $machineState.journal = Get-JournalStatus
+                Send-Json $machineState
+                continue
+            }
+
+            # 2. API: Machine Info
+            if ($urlPath -eq "/api/machine") {
+                $info = @{
+                    controller = "ZMotion ZMC (IP $ZmcIp)"
+                    gantry_controller = "${GantryIp}:1000"
+                    head_controller = "${HeadIp}:2000"
+                    gantry_mode = "ZMC software follow: axis 2 CONNECT to axis 1 (ratio from machine-state.json; racking not detected)"
+                    limits = $cal
+                    nozzles = 12
+                    feeders = 80
+                }
+                Send-Json $info
+                continue
+            }
+
+            # 3. API: Arm / Disarm
+            if ($urlPath -eq "/api/arm") {
+                $on = $request.QueryString["on"] -eq "1"
+                if (-not $on) {
+                    Enter-SafeState "Operator disarmed" "operator_disarm"
+                    Sync-Hardware-State
+                    Send-Json $machineState
+                    continue
+                }
+                # Head, feeders and conveyor do not depend on the ZMC: arming always authorises them.
+                Invoke-Arm
+                Sync-Hardware-State
+                # An arm that did not take says why, as a refusal the page shows - until 2026-10-18
+                # the reason went only into a field the page never displayed, and the operator saw
+                # a button that stayed DISARMED with nothing to go on.
+                if (-not $machineState.armed) { Send-Refusal ("Arm did not take. " + $machineState.last); continue }
+                if (-not $machineState.gantry_enabled) { Send-Refusal ("Armed, but the gantry is not live. " + $script:armGantryMsg); continue }
+                Send-Json $machineState
+                continue
+            }
+
+            # 4. API: Jog (WITH 2 CM BOUNDARY SAFETY ENFORCEMENT)
+            if ($urlPath -eq "/api/jog") {
+                $axis = "$($request.QueryString["axis"])".ToLower()
+                $mm = [double]($request.QueryString["mm"])
+                if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "Unknown axis '$axis'"; continue }
+                if (-not (Test-GantryReady)) { continue }
+                $why = Get-NozzleTravelProblem $mm
+                if ($why) { Send-Refusal $why; continue }
+                Sync-Hardware-State
+
+                $currentX = [double]$machineState.x
+                $currentY = [double]$machineState.y
+            
+                $targetX = if ($axis -eq "x") { $currentX + $mm } else { $currentX }
+                $targetY = if ($axis -eq "y") { $currentY + $mm } else { $currentY }
+            
+                # Check 2 cm Safety Limits!
+                $violates = $false
+                $errorMsg = ""
+            
+                # Soft limits, relative to the datum set this session (not to a homed position).
+                # The same bounds as /api/moveto, so a jog cannot reach what an absolute move refuses.
+                if ($axis -eq "x") {
+                    if ($targetX -lt $cal.x_min_safe_mm) {
+                        $violates = $true
+                        $errorMsg = "X- soft limit (" + $cal.x_min_safe_mm + " mm from datum)"
+                    } elseif ($targetX -gt $cal.x_max_safe_mm) {
+                        $violates = $true
+                        $errorMsg = "X+ soft limit (" + $cal.x_max_safe_mm + " mm from datum)"
+                    }
+                } elseif ($axis -eq "y") {
+                    if ($targetY -lt $cal.y_min_safe_mm) {
+                        $violates = $true
+                        $errorMsg = "Y- soft limit (" + $cal.y_min_safe_mm + " mm from datum)"
+                    } elseif ($targetY -gt $cal.y_max_safe_mm) {
+                        $violates = $true
+                        $errorMsg = "Y+ soft limit (" + $cal.y_max_safe_mm + " mm from datum)"
+                    }
+                }
+
+                # Outside the safe area (just after the corner reference) a jog that brings the axis
+                # back towards the safe area is allowed; one that goes further out never is.
+                if ($violates) {
+                    $inward = $false
+                    if ($axis -eq "x") {
+                        $inward = ($currentX -gt $cal.x_max_safe_mm -and $targetX -lt $currentX) -or ($currentX -lt $cal.x_min_safe_mm -and $targetX -gt $currentX)
+                    } else {
+                        $inward = ($currentY -gt $cal.y_max_safe_mm -and $targetY -lt $currentY) -or ($currentY -lt $cal.y_min_safe_mm -and $targetY -gt $currentY)
+                    }
+                    if (-not $inward) { Send-Refusal $errorMsg; continue }
+                }
+
+                # Execute Real Motion on ZMC
+                if ($true) {
+                    if ($axis -eq "x") {
+                        $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
+                        Set-GantryProfile 0
+                        Zmc-Exec "MOVE($pulses)"
+                    } elseif ($axis -eq "y") {
+                        $pulses = [int][Math]::Round($mm * $cal.pulses_per_mm_y)
+                        Set-GantryProfile 1
+                        Zmc-Exec "MOVE($pulses)"
+                    }
+                    $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
+                }
+            
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # 5. API: MoveTo Absolute (Clamped to Safe Boundaries)
+            if ($urlPath -eq "/api/moveto") {
+                $reqX = [double]($request.QueryString["x"])
+                $reqY = [double]($request.QueryString["y"])
+                if (-not (Test-GantryReady)) { continue }
+                Sync-Hardware-State
+
+                # Not a number is refused by name: NaN passes every comparison below, and its pulse
+                # count then threw, so the page got an HTTP 500 it reads as an empty answer.
+                if (-not ((Test-FiniteNumber $reqX 1e6) -and (Test-FiniteNumber $reqY 1e6))) { Send-Refusal "Target X=$reqX Y=$reqY is not a number"; continue }
+                # Refuse, never clamp: a clamped target is a different position than the one asked for.
+                if ($reqX -lt $cal.x_min_safe_mm -or $reqX -gt $cal.x_max_safe_mm -or $reqY -lt $cal.y_min_safe_mm -or $reqY -gt $cal.y_max_safe_mm) {
+                    Send-Refusal ("Target X=$reqX Y=$reqY is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm)
+                    continue
+                }
+                $safeX = $reqX
+                $safeY = $reqY
+
+                $currentX = [double]$machineState.x
+                $currentY = [double]$machineState.y
+
+                $deltaX = $safeX - $currentX
+                $deltaY = $safeY - $currentY
+                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($deltaX), [Math]::Abs($deltaY)))
+                if ($why) { Send-Refusal $why; continue }
+
+                if ($true) {
+                    # An axis is left alone only when its move rounds to 0 pulses. Until 2026-10-18 any
+                    # delta up to 0.01 mm (5 pulses) was dropped, which made every correction smaller
+                    # than 10 um - the size a 0201 needs - silently do nothing.
+                    # ⚠ No controller or drive enforces a travel limit, racking is detected by nothing,
+                    # and the E-stop is single-channel and needs a person - no EDM, no guard interlock.
+                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                    $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
+                    if ($pulsesX -ne 0) {
+                        Set-GantryProfile 0
+                        Zmc-Exec "MOVE($pulsesX)"
+                    }
+                    if ($pulsesY -ne 0) {
+                        Set-GantryProfile 1
+                        Zmc-Exec "MOVE($pulsesY)"
+                    }
+                    $machineState.last = "Moved to absolute X=$safeX mm, Y=$safeY mm"
+                }
+            
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # Park (the vendor's reset end position). X first, then Y, each waited for.
+            if ($urlPath -eq "/api/park") {
+                if (-not (Test-GantryReady)) { continue }
+                Sync-Hardware-State
+                $dx = $gantryCfg.park_x_mm - [double]$machineState.x
+                $dy = $gantryCfg.park_y_mm - [double]$machineState.y
+                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)))
+                if ($why) { Send-Refusal $why; continue }
+                # Each axis is waited for with STOP served (Wait-GantryServingStop, production-cycle
+                # plan step 6). A STOP ends this request with the stop's state, and no later axis
+                # moves; a timeout enters the safe state with its own cause, as before.
+                # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs
+                # a person, and it is the only stop known to reach all three controllers; there is no
+                # external device monitoring (EDM) and no guard interlock; no controller or drive
+                # enforces a travel limit (the soft limits live only in this host); racking (Y1 against
+                # Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+                # and no software stop is proven to reach the head board's Z lifts (106r is unproven).
+                if ([Math]::Abs($dx) -gt 0.01) {
+                    Set-GantryProfile 0 200
+                    Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                    $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
+                    if ($parkErr) {
+                        if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
+                        Enter-SafeState "Park: X did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
+                    }
+                }
+                if ([Math]::Abs($dy) -gt 0.01) {
+                    Set-GantryProfile 1 120
+                    Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
+                    $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
+                    if ($parkErr) {
+                        if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
+                        Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
+                    }
+                }
+                Sync-Hardware-State
+                $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+                Send-Json $machineState
+                continue
+            }
+
+            # The gantry motion profile: a level (1-5, $motionLevels) or explicit figures, and the
+            # head's Z speed factor. Stored only; the next move takes it (Set-GantryProfile runs
+            # before every MOVE), so a move already running keeps its own speed. The Z factor goes
+            # to the head board at the next head reset.
+            if ($urlPath -eq "/api/motion/profile") {
+                if ($machineState.homing_active) { Send-Refusal "Busy: homing in progress"; continue }
+                $q = $request.QueryString
+                $new = @{}
+                foreach ($k in 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms') { $new[$k] = $motionCfg[$k] }
+                $lvl = [int]$motionCfg.level
+                if ($q["level"]) {
+                    $lvl = [int]$q["level"]
+                    $preset = $motionLevels | Where-Object { $_.level -eq $lvl } | Select-Object -First 1
+                    if (-not $preset) { Send-Refusal ("Unknown speed level $lvl (1.." + $motionLevels.Count + ")"); continue }
+                    foreach ($k in @($new.Keys)) { $new[$k] = [double]$preset[$k] }
+                }
+                foreach ($k in @($new.Keys)) { if ($q[$k]) { $new[$k] = [double]$q[$k]; if (-not $q["level"]) { $lvl = 0 } } }
+                $bad = @()
+                $vMaxX = $motionLimits.max_pps / $cal.pulses_per_mm_x
+                $vMaxY = $motionLimits.max_pps / $cal.pulses_per_mm_y
+                if ($new.x_speed -lt $motionLimits.min_speed -or $new.x_speed -gt $vMaxX) { $bad += ("X speed " + $new.x_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxX) + ")") }
+                if ($new.y_speed -lt $motionLimits.min_speed -or $new.y_speed -gt $vMaxY) { $bad += ("Y speed " + $new.y_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxY) + ")") }
+                foreach ($k in 'x_accel', 'x_decel', 'y_accel', 'y_decel') {
+                    if ($new[$k] -lt $motionLimits.min_accel -or $new[$k] -gt $motionLimits.max_accel) { $bad += ("$k " + $new[$k] + " mm/s2 (allowed " + $motionLimits.min_accel + ".." + $motionLimits.max_accel + ")") }
+                }
+                if ($new.sramp_ms -lt 0 -or $new.sramp_ms -gt 250) { $bad += ("S-curve " + $new.sramp_ms + " ms (allowed 0..250)") }
+                $zf = $motionCfg.z_factor
+                if ($q["z_factor"]) {
+                    $zf = [double]$q["z_factor"]
+                    if (-not ($motionLimits.z_factors -contains $zf)) { $bad += ("Z speed factor $zf (allowed " + ($motionLimits.z_factors -join ", ") + ")") }
+                }
+                if ($bad.Count) { Send-Refusal ("Speed setting refused: " + ($bad -join "; ")); continue }
+                foreach ($k in @($new.Keys)) { $motionCfg[$k] = $new[$k] }
+                $motionCfg.level = $lvl
+                $zChanged = ($zf -ne $motionCfg.z_factor)
+                $motionCfg.z_factor = $zf
+                $motionCfg.set_by_operator = $true
+                $machineState.last = ("Speed " + $(if ($lvl) { "level $lvl" } else { "custom" }) + ": X " + $new.x_speed + " mm/s, " + $new.x_accel + " mm/s2; Y " + $new.y_speed + " mm/s, " + $new.y_accel + " mm/s2; S-curve " + $new.sramp_ms + " ms. Takes effect on the next move." + $(if ($zChanged) { " Z speed x$zf from the next head reset (Reset)." } else { "" }))
+                # Recorded once applied: the new values (the old ones are in the journal's snapshot
+                # of machine-state.json, section motion).
+                Write-Journal "config.changed" $machineState.last @{ what = "motion_profile"; section = "motion"; level = $lvl; x_speed = $new.x_speed; x_accel = $new.x_accel; x_decel = $new.x_decel; y_speed = $new.y_speed; y_accel = $new.y_accel; y_decel = $new.y_decel; sramp_ms = $new.sramp_ms; z_factor = $zf }
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # Top-camera scale: px shift of the mark per +1 mm X and per +1 mm Y.
+            if ($urlPath -eq "/api/topcam/cal" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "Bad calibration data"; continue }
+                $det = [double]$b.xx * [double]$b.yy - [double]$b.yx * [double]$b.xy
+                if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Camera calibration rejected: X and Y shifts are parallel or too small"; continue }
+                $pre = $(if ($request.QueryString["cam"] -eq "bottom") { "bcam_" } else { "cam_" })
+                $gantryCfg[$pre + "xx"] = [double]$b.xx; $gantryCfg[$pre + "xy"] = [double]$b.xy
+                $gantryCfg[$pre + "yx"] = [double]$b.yx; $gantryCfg[$pre + "yy"] = [double]$b.yy
+                $machineState.last = ($(if ($pre -eq "bcam_") { "Bottom" } else { "Top" }) + " camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
+                Write-Journal "config.changed" $machineState.last @{ what = "camera_scale"; section = "gantry"; camera = $(if ($pre -eq "bcam_") { "bottom" } else { "top" }); ($pre + "xx") = $gantryCfg[$pre + "xx"]; ($pre + "xy") = $gantryCfg[$pre + "xy"]; ($pre + "yx") = $gantryCfg[$pre + "yx"]; ($pre + "yy") = $gantryCfg[$pre + "yy"] }
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # The camera is centred on the reference mark now: remember where that is.
+            if ($urlPath -eq "/api/refmark/set-here") {
+                if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+                Sync-Hardware-State
+                $gantryCfg.mark_x_mm = [double]$machineState.x
+                $gantryCfg.mark_y_mm = [double]$machineState.y
+                $machineState.last = "Reference mark taught at X=" + $gantryCfg.mark_x_mm + " Y=" + $gantryCfg.mark_y_mm + " mm"
+                Write-Journal "config.changed" $machineState.last @{ what = "reference_mark"; section = "gantry"; mark_x_mm = $gantryCfg.mark_x_mm; mark_y_mm = $gantryCfg.mark_y_mm; datum_id = $machineState.datum_id }
+                Send-Json $machineState
+                continue
+            }
+
+            # The camera is centred on the reference mark now: correct the datum so that this
+            # position reads as the taught mark position. Reports the correction.
+            if ($urlPath -eq "/api/datum/from-mark") {
+                if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet"; continue }
+                if (-not (Test-GantryReady)) { continue }
+                Sync-Hardware-State
+                $ex = [Math]::Round([double]$machineState.x - $gantryCfg.mark_x_mm, 3)
+                $ey = [Math]::Round([double]$machineState.y - $gantryCfg.mark_y_mm, 3)
+                # "mark", not the default "corner_manual": with that default every move after a
+                # refinement was refused as a hand-pushed datum once sensor homing was on.
+                Set-Datum $gantryCfg.mark_x_mm $gantryCfg.mark_y_mm "mark"
+                Sync-Hardware-State
+                $machineState.last = "Datum refined on the reference mark (correction X $ex mm, Y $ey mm)"
+                Send-Json $machineState
+                continue
+            }
+
+            # The current position becomes the park position (kept in machine-state.json).
+            if ($urlPath -eq "/api/park/set-here") {
+                if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+                Sync-Hardware-State
+                $gantryCfg.park_x_mm = [double]$machineState.x
+                $gantryCfg.park_y_mm = [double]$machineState.y
+                $machineState.last = "Park position set to X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+                Write-Journal "config.changed" $machineState.last @{ what = "park_position"; section = "gantry"; park_x_mm = $gantryCfg.park_x_mm; park_y_mm = $gantryCfg.park_y_mm; datum_id = $machineState.datum_id }
+                Send-Json $machineState
+                continue
+            }
+
+            # 6. API: Stop
+            if ($urlPath -eq "/api/stop") {
+                # A stop is never refused, whatever the arm state. The same stop is served during a
+                # homing cycle by Test-StopRequested.
+                Invoke-SoftwareStop
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # 7. API: Home / Set Datum
+            if ($urlPath -eq "/api/home" -or $urlPath -eq "/api/set-datum") {
+                # Removed 2026-10-16: "here = X0 Y0" taken at the rear-right corner (the only physical
+                # reference this machine has) made the next park move drive the gantry INTO the
+                # right end stop. The corner reference (/api/set-datum-corner) is the only datum.
+                Send-Refusal "Plain datum removed: push the gantry to the rear-right corner and use the corner reference"
+                continue
+                # ⚠ NOT a homing cycle: no limit or home switch is read. This zeroes the counters
+                # wherever the gantry stands, and every soft limit is measured from here. Only valid
+                # if the operator has put the gantry at the left-rear reference by hand/jog.
+                # Done disarmed, so the Y2 link is not in place while the counters change.
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+                Set-Datum 0 0
+                $machineState.last = "Datum set at the current position (manual datum, not a homing cycle)"
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # Read every general input the controller has, live. Read-only: it sends no motion
+            # command, needs no arm, and energises nothing.
+            #
+            # This is how the home switches get their input numbers WITHOUT reading a pin table:
+            # wire a sensor, open this, put a flag in its slot and watch which input changes. It
+            # answers the input number and the sensor's polarity in one go, and it is the only
+            # check of a new sensor that carries no risk at all.
+            #
+            # IN0..IN23 on three 10-pin blocks (ZMC304X/306X hardware manual V1.3 §2.2.4), plus
+            # the one general input on each axis connector (IN24.., pin 2, "suggested: drive
+            # alarm"). ⚠ IN0 and IN1 are also the hardware position latch (锁存 A/B), which is
+            # why the two HOME switches are wired there (§17.8f) - a latch is a better datum than
+            # a creep, and nothing else on this machine needs an on-the-fly position capture.
+            if ($urlPath -eq "/api/io/inputs") {
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                $last = [int]($request.QueryString["last"])
+                if ($last -le 0 -or $last -gt 31) { $last = 23 }
+                $vals = @{}
+                for ($n = 0; $n -le $last; $n++) {
+                    $v = Zmc-Exec "?IN($n)"
+                    # The controller answers -1 for on and 0 for off; anything else means the
+                    # input does not exist on this unit, and is reported as such rather than as off.
+                    if ($v -match '^-?\d+$') { $vals["in_$n"] = [int]$v } else { $vals["in_$n"] = $null }
+                }
+                $obj = @{}
+                foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+                $obj.inputs = $vals
+                $obj.last = "Read inputs 0..$last from the controller (read-only, nothing was moved or energised)"
+                Send-Json $obj
+                continue
+            }
+
+            # Prove a home sensor actually reaches the input it is supposed to, by WATCHING THE
+            # INPUT CHANGE. Read-only: it sends no motion command, needs no arm, energises nothing.
+            #
+            # ⚠⚠ Why this exists rather than a checkbox. Everything downstream is an unbounded
+            # move: no controller and no drive on this machine enforces a travel limit, so if
+            # `homing.x_datum_in` names the wrong input the search runs to the end stop and the
+            # only thing that stops it is the software bound in Invoke-GantryHome, in the same
+            # host that would be at fault. A number somebody typed is not evidence. A number the
+            # controller was seen to change, while the operator put a flag in that sensor's slot,
+            # is. It also records the sensor's POLARITY - the level the input reads while the
+            # sensor is blocked - which the search needs, because the ZMC takes an origin input as
+            # active when OFF and this sensor goes ON when blocked.
+            #
+            #   phase=baseline  -> samples every input and remembers it (sensor clear)
+            #   phase=watch     -> samples again and compares, without forgetting the baseline,
+            #                      so the page can poll it while the operator blocks the sensor:
+            #                      "waiting" until something changes. Confirmation is granted ONLY
+            #                      if EXACTLY ONE input changed and it is the one named for that
+            #                      axis. Two inputs changing means something else moved too and is
+            #                      refused; the wrong input changing names what it actually found,
+            #                      which is the answer the operator needs.
+            #   phase=trigger   -> the same comparison, once (the older two-button form).
+            #   phase=released  -> whether the confirmed sensor reads clear again, so the page can
+            #                      wait for the operator's hand before checking the next sensor.
+            #
+            # When both axes are confirmed the server sets homing.method = "switch" itself. That
+            # is the owner's 2026-10-17 point: the manual confirmations were a workaround for not
+            # knowing the sensors existed, and they retire once the sensors are proven.
+            if ($urlPath -eq "/api/io/datum-check") {
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                $axis = $request.QueryString["axis"]
+                if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "axis must be x or y"; continue }
+                $phase = $request.QueryString["phase"]
+                $want = if ($axis -eq "x") { $homingCfg.x_datum_in } else { $homingCfg.y1_datum_in }
+                if ($null -eq $want) { Send-Refusal "No ZMC input is named for the $axis home sensor yet"; continue }
+                $levelKey = if ($axis -eq "x") { "x_home_active_level" } else { "y1_home_active_level" }
+                $reply = @{}
+                foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
+
+                # Raw levels only. An inversion left on by an interrupted homing cycle would make the
+                # recorded polarity upside down.
+                Zmc-Exec ("INVERT_IN(" + $want + ",OFF)") | Out-Null
+
+                if ($phase -eq "released") {
+                    $v = Zmc-Exec "?IN($want)"
+                    $lvl = $homingCfg[$levelKey]
+                    $reply.check_state = $(if ($v -match '^-?\d+$' -and $null -ne $lvl -and [int]$v -ne [int]$lvl) { "released" } else { "held" })
+                    Send-Json $reply
+                    continue
+                }
+
+                $now = @{}
+                for ($n = 0; $n -le 23; $n++) {
+                    $v = Zmc-Exec "?IN($n)"
+                    if ($v -match '^-?\d+$') { $now["$n"] = [int]$v }
+                }
+                if ($phase -eq "baseline") {
+                    $script:datumCheckBase = @{ axis = $axis; inputs = $now }
+                    $machineState.last = "Sensor check: inputs recorded with the $axis sensor clear. Now hold a finger or a piece of paper in that sensor's slot."
+                    $reply.last = $machineState.last
+                    $reply.check_state = "baseline"
+                    Send-Json $reply
+                    continue
+                }
+                if ($phase -ne "trigger" -and $phase -ne "watch") { Send-Refusal "phase must be baseline, watch, trigger or released"; continue }
+                if ($null -eq $script:datumCheckBase -or $script:datumCheckBase.axis -ne $axis) {
+                    Send-Refusal "Run step 1 for this axis first: the check compares against a reading taken with the sensor clear"
+                    continue
+                }
+                $changed = @()
+                foreach ($k in $now.Keys) {
+                    if ($script:datumCheckBase.inputs.ContainsKey($k) -and $script:datumCheckBase.inputs[$k] -ne $now[$k]) {
+                        $changed += [int]$k
+                    }
+                }
+                if ($changed.Count -eq 0 -and $phase -eq "watch") {
+                    $reply.check_state = "waiting"
+                    Send-Json $reply
+                    continue
+                }
+                $script:datumCheckBase = $null
+                if ($changed.Count -eq 0) {
+                    Send-Refusal "No input changed. Either the sensor is not reaching the controller, or the flag did not break its beam. Nothing was confirmed."
+                    continue
+                }
+                if ($changed.Count -gt 1) {
+                    Send-Refusal ("More than one input changed (" + ($changed -join ", ") + "). Something else moved at the same time, so this proves nothing and nothing was confirmed.")
+                    continue
+                }
+                if ($changed[0] -ne $want) {
+                    # Exactly one input changed, so this is where the sensor is. Adopt that number,
+                    # but do NOT confirm it: the check has to be run again against the new number.
+                    # Never an input that already has a job: one job per input, and a home input is
+                    # never also a limit (HARDWARE-FINDINGS.md §17.8d).
+                    $other = $(if ($axis -eq "x") { $homingCfg.y1_datum_in } else { $homingCfg.x_datum_in })
+                    if ($changed[0] -eq $other -or $changed[0] -eq $homingCfg.x_limit_in -or $changed[0] -eq $homingCfg.y_limit_in) {
+                        Send-Refusal ("Input " + $changed[0] + " changed, not " + $want + ", and input " + $changed[0] + " already belongs to another sensor (the other home sensor or a travel limit). Nothing was changed or confirmed - check which sensor was blocked, and the wiring.")
+                        continue
+                    }
+                    $key = $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" })
+                    $homingCfg[$key] = [int]$changed[0]
+                    # A configuration change, though it is answered as a refusal: recorded as both.
+                    Write-Journal "config.changed" ("The $axis home sensor's input changed from " + $want + " to " + $changed[0] + ", not yet confirmed.") @{ what = "home_input"; section = "homing"; axis = $axis; ($key) = [int]$changed[0]; asked = $want; confirmed = $false }
+                    Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the sensor check once more to confirm it.")
+                    continue
+                }
+                if ($axis -eq "x") { $homingCfg.x_input_confirmed = $true } else { $homingCfg.y1_input_confirmed = $true }
+                $homingCfg[$levelKey] = $now["$want"]
+                $msg = "Confirmed: the $axis home sensor changes input $want on this machine, and reads " + $(if ($now["$want"] -eq -1) { "ON" } else { "OFF" }) + " while blocked."
+                if ($homingCfg.x_input_confirmed -and $homingCfg.y1_input_confirmed -and $homingCfg.method -ne "switch") {
+                    $homingCfg.method = "switch"
+                    $msg += " Both sensors are now proven, so homing is switched on and the hand-pushed corner reference is no longer how this machine finds itself. ⚠ The first homing cycle is still an unbounded move - run it with a hand on the E-stop."
+                }
+                $machineState.last = $msg
+                Write-Journal "config.changed" $msg @{ what = "home_input_confirmed"; section = "homing"; axis = $axis; input = $want; ($(if ($axis -eq "x") { "x_input_confirmed" } else { "y1_input_confirmed" })) = $true; ($levelKey) = $homingCfg[$levelKey]; method = [string]$homingCfg.method }
+                Sync-Hardware-State
+                $reply = @{}
+                foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
+                $reply.check_state = "confirmed"
+                Send-Json $reply
+                continue
+            }
+
+            # The one button to press after a power-on, which is what the owner asked for on
+            # 2026-10-17: *"every time the machine is switched off and on, press reset once first,
+            # then start the work."*
+            #
+            # It is a real homing cycle when one is available, and it REFUSES rather than falling
+            # back to anything else. A silent fallback to the hand-pushed corner is how an
+            # operator comes to believe the machine homed itself when it did not.
+            #
+            # ⚠⚠ This is NOT run automatically at boot, deliberately. A homing search on this
+            # machine is an unbounded move with no controller- or drive-enforced travel limit, and
+            # starting one while nobody is standing at the machine is the one thing that must not
+            # happen. A person presses once; the software makes that press REQUIRED and SUFFICIENT.
+            if ($urlPath -eq "/api/datum/reset") {
+                if (-not (Test-SwitchHomeAvailable)) {
+                    Send-Refusal ("Reset cannot home this machine yet: " + ((Get-HomingBlockers) -join " "))
+                    continue
+                }
+                # One button (owner, 2026-10-18): Reset arms the machine itself when the gantry is
+                # not live, exactly as the ARM button would. The page asks once before it does.
+                if (-not $machineState.armed -or -not $machineState.gantry_enabled) {
+                    Invoke-Arm
+                    Sync-Hardware-State
+                    if (-not $machineState.gantry_enabled) {
+                        # Either the arm could not enable it, or the first check after it took it down.
+                        $whyNot = $(if ($script:armGantryMsg -like "Gantry NOT*") { $script:armGantryMsg } else { $machineState.last })
+                        Send-Refusal ("Reset armed the machine but the gantry is not live. " + $whyNot)
+                        continue
+                    }
+                }
+                $urlPath = "/api/datum/home"
+            }
+
+            # A real homing cycle, which is what the owner described on 2026-10-18 - wherever the
+            # gantry is: *"first it goes and finds the rear sensors, goes slower, then comes
+            # forward and stops on home."* In order:
+            #   1. every nozzle up (the vendor's head reset, 101w; never 102w): the search sweeps the
+            #      gantry across the work area and a nozzle left down would hit what is there;
+            #   2. X to its sensor at the right end and 3. Y to its sensor at the rear, with Y2
+            #      following Y1: both fast and at the same time, then each creeping off its sensor
+            #      in turn (Invoke-GantryHome);
+            #   4. that corner is named in the frame this server has always used;
+            #   5. X and Y move out to the factory stop position together and stop.
+            # STOP from the page is served throughout (Test-StopRequested).
+            #
+            # Y2 stays linked to Y1 throughout, so the Y search moves both sides together. That
+            # homes the gantry; it does NOT square it. Squaring needs a second switch on Y2 and
+            # the link dropped, and nothing here does that - racking stays undetected.
+            if ($urlPath -eq "/api/datum/home") {
+                $why = @(Get-HomingBlockers)
+                if ($why.Count -gt 0) { Send-Refusal ("Homing is not available: " + ($why -join " ")); continue }
+                if (-not (Test-Armed)) { continue }
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; continue }
+                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; continue }
+                if (-not $machineState.y2_locked) { Send-Refusal "Y2 is not linked to Y1: homing Y would move one side of the gantry alone"; continue }
+
+                # Where the cycle will end, checked before anything moves.
+                $homeX = Get-HomedCoordinate "x"
+                $homeY = Get-HomedCoordinate "y"
+                $stopX = $homeX - $homingCfg.x_home_dir * $homingCfg.x_stop_from_home_mm
+                $stopY = $homeY - $homingCfg.y_home_dir * $homingCfg.y_stop_from_home_mm
+                if ($stopX -lt $cal.x_min_safe_mm -or $stopX -gt $cal.x_max_safe_mm -or $stopY -lt $cal.y_min_safe_mm -or $stopY -gt $cal.y_max_safe_mm) {
+                    Send-Refusal ("The stop position after homing (X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm) is outside the soft limits. Check homing.x_stop_from_home_mm / y_stop_from_home_mm.")
+                    continue
+                }
+
+                # The datum is false from the first pulse of the search until the cycle completes.
+                $resetWatch = [System.Diagnostics.Stopwatch]::StartNew()
+                $machineState.datum_set = $false
+                $machineState.homing_active = $true
+
+                # 1. Nozzles up: the vendor's head reset (parameters + 101w, Invoke-HeadInit), which
+                #    homes each nozzle on its own sensor and reports zN, then P. ⚠⚠ Never 102w: it
+                #    hangs this head board until a power cycle (headwatch log, 2026-10-18 01:09:53).
+                #    A head board that does not answer, or a nozzle that does not report home, does
+                #    not stop the gantry sweep: the result names it and says to look, as before.
+                $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
+                $hi = Invoke-HeadInit 30
+                if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg "head_reset_stopped"; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
+                Write-JournalHeadReset $hi "homing"
+                $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
+                # ...except a nozzle this server itself sent down and nobody has seen come up: the
+                # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
+                # after a look, clears this.
+                $why = Get-NozzleTravelProblem 1000
+                if ($why) {
+                    $machineState.homing_active = $false
+                    Send-Refusal ("Reset stopped before the gantry moved. " + $why + ": the head reset did not see it come up. " + $hi.msg)
+                    continue
+                }
+
+                # The counters are not touched before the search: each axis's travel is measured
+                # from where it starts, and nothing is redefined until both sensors are found.
+
+                # 2 and 3. X to its sensor at the right end and Y (both sides together) to its sensor
+                #    at the rear, at the same time; then each creeps off its sensor in turn.
+                if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                    $err = "Y2 is no longer linked to Y1 - Y not homed."
+                    Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
+                }
+                $machineState.last = "Homing: X and Y to their sensors at the rear right..."
+                $hg = Invoke-GantryHome @(
+                    @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = $homingCfg.x_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
+                    @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = $homingCfg.y1_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
+                )
+                if ($hg.err) { $err = $hg.err; Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
+                $hx = $hg.x; $hy = $hg.y
+
+                # 4. Both sensors found: each edge is the home corner on its axis. Name where the
+                #    gantry stands now from those edges (Set-Datum writes the counters with the Y2
+                #    link out of the way, the axes idle, so nothing moves).
+                $d0 = Zmc-Exec "?DPOS(0)"; $d1 = Zmc-Exec "?DPOS(1)"
+                if (-not ($d0 -match '^-?[\d.]+$' -and $d1 -match '^-?[\d.]+$')) {
+                    $err = "Both sensors found, but the gantry position could not be read back - no datum set."
+                    Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
+                }
+                $xNow = $homeX + $cal.x_sign * ([double]$d0 - $hx.edge) / $cal.pulses_per_mm_x
+                $yNow = $homeY + ([double]$d1 - $hy.edge) / $cal.pulses_per_mm_y
+                Set-Datum $xNow $yNow "switch_home"
+                if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+                    $err = "Homed, but Y2 did not link to Y1 again - not moving to the stop position."
+                    Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
+                }
+
+                # 5. Out to the factory stop position, X and Y together, waited for.
+                # At the jog profile ($motionCfg): an ordinary move with a known endpoint inside the
+                # stroke, not a search. Both ends of the line are inside the soft limits (checked
+                # above), so every point between them is too.
+                $machineState.last = "Homing: moving to the stop position..."
+                Set-GantryProfile 0
+                Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
+                Set-GantryProfile 1
+                Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
+                $err = Wait-IdleServingStop 30000 "the move to the stop position"
+                if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
+
+                $machineState.homing_active = $false
+                Sync-Hardware-State
+                $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
+                $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
+                $machineState.home_ms_per_read = $hg.ms_per_read
+                $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { " Every nozzle homed on its sensor." }))
+                Write-Journal "homing.done" $machineState.last @{ seconds = $machineState.home_seconds; past_x_mm = $hx.past_mm; past_y_mm = $hy.past_mm; ms_per_read = $hg.ms_per_read; head_problem = [string]$machineState.home_head_problem; stop_x = $stopX; stop_y = $stopY } "gantry"
+                Send-Json $machineState
+                continue
+            }
+
+            # Recover the datum from the fixed reference mark, WITHOUT moving and WITHOUT knowing
+            # where the gantry is. This is the one answer to "the controller does not know where
+            # the gantry is after a power-on" that needs no new wiring.
+            #
+            # The top camera is on the gantry and the mark is fixed to the frame, so where the mark
+            # falls in the picture says where the gantry is. The UI sends the mark's offset from the
+            # image centre in pixels; cam_* turns that into millimetres (taught by /api/topcam/cal),
+            # and mark_* is the point that offset is measured from (taught by /api/refmark/set-here).
+            # If the mark is not in the picture this refuses - it never guesses and never searches.
+            #
+            # ⚠ It is only as good as the mark teaching, which was itself taken from the hand-pushed
+            # corner reference. It carries that reference forward across a power cycle; it does not
+            # replace a homing cycle, and it says nothing about Y1 against Y2.
+            if ($urlPath -eq "/api/datum/recover-from-mark") {
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet: set the datum at the corner once, centre the camera on the mark and teach it"; continue }
+                if ($null -eq $gantryCfg.cam_xx) { Send-Refusal "Top camera not calibrated: run the camera calibration once"; continue }
+                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "No mark detection sent"; continue }
+                if ($null -eq $b.dx_px -or $null -eq $b.dy_px) { Send-Refusal "The mark was not found in the top camera"; continue }
+
+                # Inverse of the calibration: the mark sits (dx, dy) px off centre, and a +1 mm move
+                # in X shifts it by (cam_xx, cam_xy) px, in Y by (cam_yx, cam_yy) px. Solve for the
+                # gantry's offset from the taught mark position.
+                $det = $gantryCfg.cam_xx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $gantryCfg.cam_xy
+                if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Top camera calibration is degenerate - calibrate again"; continue }
+                $dx = [double]$b.dx_px; $dy = [double]$b.dy_px
+                $offX = ($dx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $dy) / $det
+                $offY = ($gantryCfg.cam_xx * $dy - $gantryCfg.cam_xy * $dx) / $det
+                if ([Math]::Abs($offX) -gt $homingCfg.mark_recover_max_mm -or [Math]::Abs($offY) -gt $homingCfg.mark_recover_max_mm) {
+                    Send-Refusal ("The mark implies an offset of X " + [Math]::Round($offX, 1) + " mm, Y " + [Math]::Round($offY, 1) + " mm, more than the " + $homingCfg.mark_recover_max_mm + " mm a mark inside the camera's field can be. Either the detection found something else or the camera calibration is wrong.")
+                    continue
+                }
+                $newX = $gantryCfg.mark_x_mm + $offX
+                $newY = $gantryCfg.mark_y_mm + $offY
+                Set-Datum $newX $newY "mark"
+                Sync-Hardware-State
+                $machineState.last = ("Datum recovered from the reference mark with no motion: the gantry is at X " + [Math]::Round($newX, 3) + " mm, Y " + [Math]::Round($newY, 3) + " mm (" + [Math]::Round($offX, 3) + ", " + [Math]::Round($offY, 3) + " mm from the mark).")
+                Send-Json $machineState
+                continue
+            }
+
+            # Mechanical reference: the gantry pushed by hand to the rear-right end stops.
+            # That point is X = full X stroke, Y = 0. Not a homing cycle - repeatable only as far
+            # as the end stops are, and the stroke itself is unmeasured.
+            if ($urlPath -eq "/api/set-datum-corner") {
+                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
+                if ($machineState.gantry_enabled) { Send-Refusal "Disarm first: the gantry is pushed into the corner by hand with the drives off"; continue }
+                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
+                Set-Datum $cal.x_total_stroke_mm 0 "corner_manual"
+                $machineState.last = ("Reference set: rear-right corner = X " + $cal.x_total_stroke_mm + " mm, Y 0 mm. First move: X- and Y+ by at least " + $cal.safety_margin_mm + " mm into the safe area.")
+                Sync-Hardware-State
+                Send-Json $machineState
+                continue
+            }
+
+            # 8. API: Head Z-Lift (Nozzle 1..12)
+            # One nozzle to an absolute depth below home (mm), through the same limits as a jog.
+            if ($urlPath -eq "/api/head/z-to") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                $q = "$($request.QueryString["mm"])"
+                $mmTarget = $(if ($q -eq "pick") { $headCfg.pick_depth_mm } else { [double]$q })
+                if ($null -eq $mmTarget) { Send-Refusal "No pick depth taught yet: jog a nozzle down onto a part in a feeder, then press 'save pick depth'"; continue }
+                if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }
+                # A nozzle the last head reset did not see home has no height to move from.
+                if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz)) { Send-Refusal "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"; continue }
+                $steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]
+                $why = Move-NozzleZ $noz $steps
+                if ($why) { Send-Refusal $why; continue }
+                $machineState.last = "Head Z: nozzle $noz to " + [Math]::Round($mmTarget, 2) + " mm below home ($steps steps)"
+                Send-Json $machineState
+                continue
+            }
+
+            # The current height of one nozzle becomes the pick depth (kept in machine-state.json).
+            if ($urlPath -eq "/api/head/pick-depth/set") {
+                $noz = [int]($request.QueryString["nozzle"])
+                if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))) { Send-Refusal "Nozzle $noz has no known height - Reset first"; continue }
+                $mm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
+                if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto a part first"; continue }
+                $headCfg.pick_depth_mm = $mm
+                $machineState.last = "Pick depth saved: $mm mm below home (from nozzle $noz)"
+                Write-Journal "config.changed" $machineState.last @{ what = "pick_depth"; section = "head"; pick_depth_mm = $mm; nozzle = $noz }
+                Send-Json $machineState
+                continue
+            }
+
+            if ($urlPath -eq "/api/head/z") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                # Either mm (preferred) or raw steps. Positive = down.
+                if ($request.QueryString["mm"]) {
+                    $steps = [int][Math]::Round([double]($request.QueryString["mm"]) * $headCfg.z_pulses_per_mm)
+                } else {
+                    $steps = [int]($request.QueryString["steps"])
+                }
+                $why = Move-NozzleZ $noz $steps
+                if ($why) { Send-Refusal $why; continue }
+                $zmm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
+                $machineState.last = "Head Z: nozzle $noz moved $steps steps -> " + $(if ($machineState.z_homed) { "$zmm mm below home" } else { "position unknown (not homed)" })
+                Send-Json $machineState
+                continue
+            }
+
+            # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
+            # for every nozzle, including one the last head reset did not see reach its sensor.
+            if ($urlPath -eq "/api/head/z-zero-here") {
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+                $machineState.z_homed = $true
+                $machineState.z_unhomed = @()
+                $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
+                # Ungated, and recorded: the operator's word that every nozzle is up.
+                Write-Journal "head.z_zero_asserted" $machineState.last @{ nozzle_count = $headCfg.nozzle_count } "head"
+                Send-Json $machineState
+                continue
+            }
+
+            # Z home: the vendor's head reset (parameters + 101w, Invoke-HeadInit). Each nozzle homes
+            # on its own sensor and is recorded at 0 only when the board reports it (zN). Never
+            # 102w, the vendor's Z-axis-zero button: it hangs this head board until a power cycle.
+            if ($urlPath -eq "/api/head/z-home") {
+                if (-not (Test-Armed)) { continue }
+                $hi = Invoke-HeadInit 30
+                Write-JournalHeadReset $hi "api/head/z-home"
+                if (-not $hi.ok) { Send-Refusal $hi.msg; continue }
+                $machineState.last = $hi.msg
+                Send-Json $machineState
+                continue
+            }
+
+            # 9. API: Head R-Rotation (Nozzle 1..12)
+            # A relative step count. The tracked angle moves by steps / 17.778 degrees, the factory
+            # figure /api/nozzle/rotate-deg also uses (6400 steps per turn, NOT measured); until
+            # 2026-10-18 it moved by steps / 10, so 1600 steps showed as 160 degrees. r_steps keeps
+            # the integer total, which a measured R scale is applied to.
+            # The angle is kept unrounded (the page shows one decimal): rounding it at every call
+            # added up, and rotate-deg and align-component take their step counts from it.
+            # ⚠ Both are beliefs: R has no home and no feedback, and the head board acknowledges
+            # nothing, so a dropped datagram leaves them wrong with nothing to show it. A datagram
+            # this host could not send is refused and counted nowhere. The E-stop is single-channel
+            # and needs a person, and no software stop reaches the head board.
+            if ($urlPath -eq "/api/head/r") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                $steps = [int]($request.QueryString["steps"])
+                # Refused, not ignored: an unfitted nozzle used to answer with the state and no
+                # error, which reads as a rotation that happened.
+                if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz))) { Send-Refusal "Nozzle $noz is not fitted"; continue }
+                $letter = $nozzleLetters[$noz].ToLower()
+                $cmd = "00" + $steps + $letter
+                $ok = Send-Head-Udp $cmd
+                if (-not $ok) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
+                $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 17.778)
+                $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+                $machineState.last = "Head R: Nozzle $noz ($letter) rotated $steps steps (Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 10. API: Solenoid Valves (Bank A = Vacuum 1..12, Bank B = Blow 13..24)
+            if ($urlPath -eq "/api/head/valve") {
+                $noz = [int]($request.QueryString["nozzle"])
+                $type = "$($request.QueryString["type"])".ToLower() # "vacuum" or "blow"
+                $state = [int]($request.QueryString["state"])   # 1 = ON, 0 = OFF
+            
+                # Closing a vacuum valve is always allowed; opening one needs the machine armed, and
+                # a head board that answers: an "on" into a dead port used to show as vacuum on.
+                if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-Armed)) { continue }
+                if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-HeadReachable)) { continue }
+                # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no
+                # on/off is offered for a blow valve - use the purge pulse, which sends the vendor's pair.
+                if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
+                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
+                    if ($type -eq "vacuum") {
+                        # Bank A: 00<n>k (on) / 00<n>q (off)
+                        $letter = if ($state -eq 1) { "k" } else { "q" }
+                        $cmd = "00" + $noz + $letter
+                        Send-Head-Udp $cmd
+                        $machineState.valves["v_$noz"] = ($state -eq 1)
+                        $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
+                        # Counted for the journal: a vacuum-open COMMAND, never a valve seen open (the
+                        # head board acknowledges nothing and no vacuum sensor is read).
+                        if ($state -eq 1) { Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd" }
+                    } elseif ($type -eq "blow") {
+                        # Bank B: 00<n+12>k (on) / 00<n+12>q (off)
+                        $valveNum = $noz + 12
+                        $letter = if ($state -eq 1) { "k" } else { "q" }
+                        $cmd = "00" + $valveNum + $letter
+                        Send-Head-Udp $cmd
+                        $machineState.valves["b_$noz"] = ($state -eq 1)
+                        $machineState.last = "Blow-off Nozzle ${noz}: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
+                    }
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # 11. API: All Valves Master Control
+            if ($urlPath -eq "/api/head/all-valves") {
+                $act = "$($request.QueryString["action"])".ToLower()
+                if ($act -eq "vacuum_on" -and -not (Test-Armed)) { continue }
+                if ($act -eq "vacuum_on" -and -not (Test-HeadReachable)) { continue }
+                if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
+                if ($act -eq "vacuum_off") {
+                    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+                        Send-Head-Udp ("00" + $n + "q")
+                        $machineState.valves["v_$n"] = $false
+                    }
+                    $machineState.last = "All 12 Vacuum Valves CLOSED"
+                } elseif ($act -eq "vacuum_on") {
+                    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+                        Send-Head-Udp ("00" + $n + "k")
+                        $machineState.valves["v_$n"] = $true
+                        # A vacuum-open COMMAND per nozzle, as in /api/head/valve.
+                        Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd"
+                    }
+                    $machineState.last = "All 12 Vacuum Valves OPEN"
+                } elseif ($act -eq "blow_off") {
+                    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+                        $v = $n + 12
+                        Send-Head-Udp ("00" + $v + "q")
+                        $machineState.valves["b_$n"] = $false
+                    }
+                    $machineState.last = "All 12 Blow Valves CLOSED"
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # 12. API: Purge Pulse (Puff air for N ms)
+            # Production-cycle plan step 6 (2026-10-19). The pulse is 20..300 ms, and anything else is
+            # refused before a frame is sent. Its two waits are 10 ms slices that call Test-StopRequested,
+            # so a STOP is served during the pulse. The blow pair is registered in $script:blowOpen before
+            # its opening frame leaves, so a STOP during the blow sends the closing frame 00<n+12>q with
+            # the rest of the stop (Send-StopBoardFrames), and the stop, not this handler, closes it.
+            # ⚠ A pulse is a belief about the blow valve: the head board acknowledges nothing, and the
+            # blow's polarity is unproven (see /api/head/valve). Not a safety function. The standing
+            # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
+            # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
+            # height is a belief, and no software stop is proven to reach the head board's Z lifts.
+            if ($urlPath -eq "/api/head/purge") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $msText = [string]$request.QueryString["ms"]
+                $ms = 120
+                $msOk = $true
+                if ($msText) {
+                    $msParsed = 0
+                    if ([int]::TryParse($msText, [ref]$msParsed)) { $ms = $msParsed } else { $msOk = $false }
+                }
+                if (-not $msOk -or $ms -lt 20 -or $ms -gt 300) { Send-Refusal "Purge ms must be a whole number from 20 to 300 - nothing was sent."; continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
+                    $prevBusy = $script:busyWhat
+                    $script:busyWhat = "purging"
+                    try {
+                        $v = $noz + 12
+                        # Turn off vacuum first
+                        Send-Head-Udp ("00" + $noz + "q") | Out-Null
+                        $machineState.valves["v_$noz"] = $false
+                        # The gap before the blow (20 ms, as before), served in slices.
+                        $purgeStopped = Wait-SlicesServingStop 20
+                        if (-not $purgeStopped) {
+                            # Registered before the opening frame leaves: a STOP from here on closes this blow.
+                            if ($null -eq $script:blowOpen) { $script:blowOpen = @{} }
+                            $script:blowOpen[$noz] = $true
+                            # Open blow
+                            Send-Head-Udp ("00" + $v + "k") | Out-Null
+                            $machineState.valves["b_$noz"] = $true
+                            $purgeStopped = Wait-SlicesServingStop $ms
+                        }
+                        if ($purgeStopped) {
+                            # A STOP was served and answered. The stop core closed the blow, and forgot it,
+                            # only if its closing frame left; the valve belief follows the registration.
+                            $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
+                        } else {
+                            # Close blow. Forgotten only once its frame has left; otherwise it stays
+                            # registered for the next stop to close.
+                            $closed = [bool](Send-Head-Udp ("00" + $v + "q"))
+                            if ($closed) {
+                                [void]$script:blowOpen.Remove($noz)
+                                $machineState.valves["b_$noz"] = $false
+                                $machineState.last = "Purge completed on nozzle $noz ($ms ms pulse)"
+                            } else {
+                                $machineState.valves["b_$noz"] = $true
+                                $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
+                            }
+                        }
+                    } finally {
+                        $script:busyWhat = $prevBusy
+                    }
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # Gantry-board parameter push: what the vendor software sends every time the gantry
+            # board says "ok" (udp-protocol.md 10.37; frames from smt_link::udp
+            # vendor_handshake_parameter_push, values from the run-parameter file). The board does
+            # not keep them through power-off, so without this its rail / conveyor / feeder motors
+            # may have no speed. 10666r and 10187k have no decoded meaning.
+            if ($urlPath -eq "/api/gantry-board/init") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-GantryBoardReachable)) { continue }
+                $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
+                            "74800S", "815S", "825S", "91900S", "92900S", "10187k")
+                # The first frame that cannot be sent ends the push: the rest, 10187k among them
+                # (no decoded meaning), stay unsent, and the board counts as not initialised.
+                $initSent = 0
+                foreach ($f in $frames) {
+                    if (-not (Send-Gantry-Udp $f)) { break }
+                    $initSent++
+                    Start-Sleep -Milliseconds 8
+                }
+                if ($initSent -lt $frames.Count) {
+                    $machineState.gantry_board_init = $false
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send parameter frame " + ($initSent + 1) + " of " + $frames.Count + " (" + $frames[$initSent] + ": " + $script:gantryUdpError + "). The " + $initSent + " before it left this PC and the rest were not sent; send the parameters again once the link is back.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.gantry_board_init = $true
+                $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
+                # The frames COMMANDED: the gantry board acknowledges nothing and keeps none of it
+                # through a power-off.
+                Write-Journal "config.changed" $machineState.last @{ what = "gantry_board_parameters"; frames_commanded = $frames; acknowledged = $false }
+                Send-Json $machineState
+                continue
+            }
+
+            # 13. API: Feeders Advance (1..80)
+            # A feeder outside 1..80, an interval outside 10..500 ms (80 when none is given) and a
+            # stroke while a stop has halted the feeders are refused, and nothing is sent. Until
+            # 2026-10-19 a feeder outside 1..80 was answered as if nothing were wrong, and any
+            # interval was taken. So is a stroke the gantry board cannot be sent
+            # (gantry_not_delivered, Test-GantryBoardReachable), which until plan step 4 was
+            # answered as advancing.
+            if ($urlPath -eq "/api/feeder/advance") {
+                if (-not (Test-Armed)) { continue }
+                $fdText = [string]$request.QueryString["id"]
+                $ivText = [string]$request.QueryString["interval"]
+                $fd = 0
+                $interval = 80
+                $intStyle = [System.Globalization.NumberStyles]::Integer
+                $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
+                if (-not [int]::TryParse($fdText, $intStyle, $invCulture, [ref]$fd) -or $fd -lt 1 -or $fd -gt 80) {
+                    if ($fdText.Length -gt 12) { $fdText = $fdText.Substring(0, 12) + "..." }
+                    Send-Refusal ("Feeder stroke refused: the feeder must be a whole number from 1 to 80, not '" + $fdText + "'. Nothing was sent")
+                    continue
+                }
+                if ($ivText -and (-not [int]::TryParse($ivText, $intStyle, $invCulture, [ref]$interval) -or $interval -lt 10 -or $interval -gt 500)) {
+                    if ($ivText.Length -gt 12) { $ivText = $ivText.Substring(0, 12) + "..." }
+                    Send-Refusal ("Feeder stroke refused: the interval must be a whole number of ms from 10 to 500, not '" + $ivText + "'. Nothing was sent")
+                    continue
+                }
+                # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k. The first frame
+                # goes out now; the other two are queued for the worker thread, so this
+                # handler returns at once and the gantry can travel across the stroke.
+                # It also means /api/stop stays answerable while a feeder is advancing,
+                # which it was not while this slept.
+                if (-not (Test-GantryBoardReachable)) { continue }
+                if (-not (Add-FeederStroke $fd $interval)) {
+                    if ($feederSync.halt) {
+                        Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
+                    } else {
+                        Send-Refusal ("Gantry board command not delivered: this PC could not send 01" + $fd + "k (" + $script:gantryUdpError + "), so the stroke was not queued. Nothing was sent.") "gantry_not_delivered"
+                    }
+                    continue
+                }
+                $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 14. API: Main Vacuum Pump
+            if ($urlPath -eq "/api/pump") {
+                $state = [int]($request.QueryString["state"])
+                if ($state -eq 1 -and -not (Test-Armed)) { continue }
+                # 10188k = on, 10188q = off
+                # WARNING: CLAUDE.md records that the vendor's own buttons contradict each other on
+                # this polarity (reset sends 10188q as "on"). Unresolved - verify on the machine.
+                $letter = if ($state -eq 1) { "k" } else { "q" }
+                $cmd = "10188" + $letter
+                if (-not (Test-GantryBoardReachable)) { continue }
+                if (-not (Send-Gantry-Udp $cmd)) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.pump = ($state -eq 1)
+                $machineState.last = "Main Vacuum Pump: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 15. API: Conveyor In / Out
+            if ($urlPath -eq "/api/conveyor") {
+                if (-not (Test-Armed)) { continue }
+                $dir = $request.QueryString["dir"].ToLower()
+                $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
+                if (-not (Test-GantryBoardReachable)) { continue }
+                if (-not (Send-Gantry-Udp $cmd)) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.last = "Conveyor: Manual Board " + $dir.ToUpper() + " (Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 16. API: PCB Clamp Cylinder
+            if ($urlPath -eq "/api/clamp") {
+                if (-not (Test-Armed)) { continue }
+                # HaRbhix5G: 10182k then 10182q
+                if (-not (Test-GantryBoardReachable)) { continue }
+                if (-not (Send-Gantry-Udp "10182k")) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                Start-Sleep -Milliseconds 60
+                # Half a press: what the cylinder does on 10182k alone is not known, so the clamp's
+                # state is left as it was, and the message says how to finish the pair.
+                if (-not (Send-Gantry-Udp "10182q")) {
+                    Send-Refusal ("Gantry board command not delivered: 10182k left this PC but 10182q could not be sent (" + $script:gantryUdpError + "), so the clamp output may be left on 10182k. Press the clamp again once the link is back.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.clamp = -not $machineState.clamp
+                $machineState.last = "PCB Clamp Cylinder toggled (Cmd: 10182k/q)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 17. API: Rail Width Adjustment Stepper
+            if ($urlPath -eq "/api/rail") {
+                if (-not (Test-Armed)) { continue }
+                $deltaMm = [double]($request.QueryString["delta_mm"])
+                $steps = [int][Math]::Round($deltaMm * 400.0) # 400 steps/mm from run-parameter
+                $cmd = "10" + $steps + "B"
+                if (-not (Test-GantryBoardReachable)) { continue }
+                # A relative move: never sent twice, so a frame that failed is reported, not retried.
+                if (-not (Send-Gantry-Udp $cmd)) {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                    continue
+                }
+                $machineState.last = "Rail width adjust: $deltaMm mm ($steps steps, Cmd: $cmd)"
+                Send-Json $machineState
+                continue
+            }
+
+            # 18. API: Upload Pick & Place CSV
+            if ($urlPath -eq "/api/upload-csv" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $csvContent = $reader.ReadToEnd()
+                $csvFile = Join-Path $webuiDir "pnp-uploaded.csv"
+                [System.IO.File]::WriteAllText($csvFile, $csvContent, [System.Text.Encoding]::UTF8)
+                $res = @{ success = $true; message = "CSV uploaded successfully"; length = $csvContent.Length }
+                Send-Json $res
+                continue
+            }
+
+            # 19. API: Camera LED Lights (Head & Base)
+            if ($urlPath -eq "/api/camera/light") {
+                $cam = $request.QueryString["cam"].ToLower()
+                $state = [int]($request.QueryString["state"]) # 1 = ON, 0 = OFF
+                # Unacknowledged UDP: a lamp command into a dead port used to report ON. Say so instead.
+                $portProblem = ""
+                if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") { $portProblem = Get-BoardPortProblem $HeadIp }
+                if (-not $portProblem -and ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")) { $portProblem = Get-BoardPortProblem $GantryIp }
+                if ($portProblem) { Send-Refusal ("Camera lamp command not delivered: " + $portProblem + "."); continue }
+                if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") {
+                    $cmd = if ($state -eq 1) { "1025q" } else { "1025k" }
+                    Send-Head-Udp $cmd
+                    $machineState.lights.upper = ($state -eq 1)
+                }
+                if ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both") {
+                    $cmd = if ($state -eq 1) { "10190q" } else { "10190k" }
+                    Send-Gantry-Udp $cmd
+                    $machineState.lights.lower = ($state -eq 1)
+                }
+                $machineState.last = "Camera LED light ($cam): " + $(if ($state -eq 1) { "ON" } else { "OFF" })
+                Send-Json $machineState
+                continue
+            }
+
+            # 20. API: Rotate Nozzle to Absolute Degree (0..360)
+            if ($urlPath -eq "/api/nozzle/rotate-deg") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                $targetDeg = [double]($request.QueryString["deg"])
+                if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { Send-Refusal "Nozzle $noz is not fitted"; continue }
+                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
+                    $currentDeg = [double]($machineState.rotations["r_$noz"])
+                    $deltaDeg = $targetDeg - $currentDeg
+                    # Stepper: 17.778 steps per degree (6400 steps / 360 deg)
+                    $steps = [int][Math]::Round($deltaDeg * 17.778)
+                    if ($steps -ne 0) {
+                        $letter = $nozzleLetters[$noz].ToLower()
+                        $cmd = "00" + $steps + $letter
+                        if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
+                        $machineState.rotations["r_$noz"] = [Math]::Round($targetDeg, 1)
+                        $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+                        $machineState.last = "Nozzle $noz rotated to $targetDeg deg ($steps steps, Cmd: $cmd)"
+                    }
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # 21. API: Match Component Orientation to Nozzle
+            if ($urlPath -eq "/api/nozzle/align-component") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $ref = $request.QueryString["ref"]
+                $compRot = [double]($request.QueryString["comp_rot"])
+                $feederAngle = if ($request.QueryString["feeder_angle"]) { [double]($request.QueryString["feeder_angle"]) } else { 0.0 }
+                $noz = [int]($request.QueryString["nozzle"])
+            
+                # Net angle = (Comp - Feeder) % 360
+                $netAngle = ($compRot - $feederAngle) % 360.0
+                if ($netAngle -lt 0) { $netAngle += 360.0 }
+            
+                # Rotate nozzle
+                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
+                    $currentDeg = [double]($machineState.rotations["r_$noz"])
+                    $deltaDeg = $netAngle - $currentDeg
+                    $steps = [int][Math]::Round($deltaDeg * 17.778)
+                    if ($steps -ne 0) {
+                        $letter = $nozzleLetters[$noz].ToLower()
+                        $cmd = "00" + $steps + $letter
+                        if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
+                        $machineState.rotations["r_$noz"] = [Math]::Round($netAngle, 1)
+                        $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+                    }
+                    $machineState.last = "Aligned Nozzle $noz to Component $ref (Comp: $compRot deg -> Net Nozzle: $netAngle deg)"
+                }
+                Send-Json $machineState
+                continue
+            }
+
+            # API: Save / load the placement job (components, feeder / nozzle assignment, board origin)
+            if ($urlPath -eq "/api/job/save" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $jsonBody = $reader.ReadToEnd()
+                try { $jobParsed = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
+                if (Test-Path $jobFile) { Copy-Item $jobFile ($jobFile + ".bak") -Force }
+                [System.IO.File]::WriteAllText($jobFile, $jsonBody, (New-Object System.Text.UTF8Encoding($false)))
+                Write-JournalJobSaved $jsonBody $jobParsed
+                Send-Json @{ success = $true }
+                continue
+            }
+            # API: production counters and history. The page sends one record when a run finishes;
+            # the server appends it to production-log.jsonl and adds it to the counters. A route
+            # test (camera only, nothing picked or placed) is counted apart from real production,
+            # so the board counter never counts a board that received no parts.
+            if ($urlPath -eq "/api/production/record" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $jsonBody = $reader.ReadToEnd()
+                $rec = $null
+                try { $rec = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Production record is not valid JSON"; continue }
+                $kind = if ($rec.kind -eq "production") { "production" } else { "route_test" }
+                $boards = [int]$rec.boards; $placements = [int]$rec.placements
+                if ($boards -lt 1 -or $placements -lt 1) { Send-Refusal "Production record has no boards or placements"; continue }
+                $utf8 = New-Object System.Text.UTF8Encoding($false)
+                [System.IO.File]::AppendAllText($prodLogFile, ($rec | ConvertTo-Json -Compress -Depth 6) + "`n", $utf8)
+                $c = Get-ProductionCounters
+                $c[$kind].boards += $boards
+                $c[$kind].panels += 1
+                $c[$kind].placements += $placements
+                [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), $utf8)
+                Send-Json @{ success = $true; counters = $c }
+                continue
+            }
+            if ($urlPath -eq "/api/production/stats") {
+                $recent = @()
+                if (Test-Path $prodLogFile) {
+                    foreach ($line in (Get-Content $prodLogFile -Tail 200 -Encoding UTF8)) {
+                        if ($line.Trim()) { try { $recent += ($line | ConvertFrom-Json) } catch {} }
+                    }
+                }
+                Send-Json @{ counters = (Get-ProductionCounters); recent = $recent }
+                continue
+            }
+            # Zeroes the counters only; the history file is never cleared from the page.
+            if ($urlPath -eq "/api/production/reset-counters" -and $method -eq "POST") {
+                # What the zeroing replaces is recorded with it, so the journal keeps the counts the
+                # file no longer does (and a reset is a marker, not a silent zero).
+                $previous = $null
+                try { $previous = Get-ProductionCounters } catch { $previous = $null }
+                $c = New-ProductionCounters
+                [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+                Write-Journal "production.counters_reset" "Production counters zeroed; production-log.jsonl is kept." @{ previous = $previous; since = $c.since }
+                Send-Json @{ success = $true; counters = $c }
+                continue
+            }
+
+            if ($urlPath -eq "/api/job/load") {
+                $response.ContentType = "application/json; charset=utf-8"
+                $bytes = if (Test-Path $jobFile) { [System.IO.File]::ReadAllBytes($jobFile) } else { [System.Text.Encoding]::UTF8.GetBytes("{}") }
+                $response.ContentLength64 = $bytes.Length
+                $response.OutputStream.Write($bytes, 0, $bytes.Length)
                 $response.Close()
                 continue
             }
-        }
 
-        # Every command that can move something or energise an output passes this gate.
-        function Test-Armed {
-            if (-not $machineState.armed) { Send-Refusal "Machine is DISARMED - arm first"; return $false }
-            return $true
-        }
-
-        # A head command the board will not receive is refused, not sent and recorded as made
-        # (Get-HeadBoardProblem). A failed check is not evidence of a dead board.
-        function Test-HeadReachable {
-            $why = Get-HeadBoardProblem
-            if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
-            return $true
-        }
-
-        # The same for the gantry board's own commands: the feeders, the pump, the conveyor, the
-        # clamp, the rail width and its parameter push (production-cycle plan step 4). Until then
-        # they checked neither this nor what Send-Gantry-Udp answered, so a dead :1000 link
-        # looked like success. Refused with the code gantry_not_delivered and nothing sent when
-        # this PC has no live port on the board's network; each route also refuses, saying what
-        # did leave, when a frame cannot be sent. Only this PC's port is checked: whether the
-        # gantry board answers ping is not recorded anywhere, and it acknowledges nothing, so a
-        # frame that left may still be lost. A failed check is not evidence of a dead link. The
-        # camera lamp keeps its own check, and no stop is ever refused: Clear-FeederQueue and
-        # the stops send regardless.
-        # ⚠ A refusal here is not a safety function, and a command let through is one that LEFT
-        # this PC, never one the board is known to have taken. The standing residuals are
-        # unchanged: the E-stop is single-channel and needs a person; there is no external
-        # device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel
-        # limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected;
-        # the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop
-        # is proven to reach the head board's Z lifts (the effect of 106r is unproven).
-        function Test-GantryBoardReachable {
-            $why = Get-BoardPortProblem $GantryIp
-            if ($why) { Send-Refusal ("Gantry board command not delivered: " + $why + ". Nothing was sent.") "gantry_not_delivered"; return $false }
-            return $true
-        }
-
-        # Gantry motion additionally needs the ZMC, a datum, and no motion already in progress.
-        function Test-GantryReady {
-            if (-not (Test-Armed)) { return $false }
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; return $false }
-            if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; return $false }
-            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors."; return $false }
-            # ⚠⚠ Once a real homing cycle is available, a hand-pushed corner reference is no
-            # longer good enough to move from. It is repeatable only as far as the end stops
-            # are, and the X stroke it assumes is unmeasured. The owner's point on 2026-10-17
-            # was exactly this: the manual confirmations were a workaround for not knowing
-            # the sensors existed. So this refuses rather than quietly running from the worse
-            # reference, and it names the one press that fixes it.
-            if ($machineState.datum_source -eq "corner_manual" -and (Test-SwitchHomeAvailable)) {
-                Send-Refusal "This datum came from the gantry being pushed into the corner by hand, and this machine can now home on its own sensors. Press Reset once before moving."
-                return $false
-            }
-            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; return $false }
-            return $true
-        }
-
-        # 1. API: Status
-        if ($urlPath -eq "/api/status") {
-            Sync-Hardware-State
-            # The journal's health, for the page. A status poll itself is never recorded.
-            $machineState.journal = Get-JournalStatus
-            Send-Json $machineState
-            continue
-        }
-
-        # 2. API: Machine Info
-        if ($urlPath -eq "/api/machine") {
-            $info = @{
-                controller = "ZMotion ZMC (IP $ZmcIp)"
-                gantry_controller = "${GantryIp}:1000"
-                head_controller = "${HeadIp}:2000"
-                gantry_mode = "ZMC software follow: axis 2 CONNECT to axis 1 (ratio from machine-state.json; racking not detected)"
-                limits = $cal
-                nozzles = 12
-                feeders = 80
-            }
-            Send-Json $info
-            continue
-        }
-
-        # 3. API: Arm / Disarm
-        if ($urlPath -eq "/api/arm") {
-            $on = $request.QueryString["on"] -eq "1"
-            if (-not $on) {
-                Enter-SafeState "Operator disarmed" "operator_disarm"
-                Sync-Hardware-State
-                Send-Json $machineState
-                continue
-            }
-            # Head, feeders and conveyor do not depend on the ZMC: arming always authorises them.
-            Invoke-Arm
-            Sync-Hardware-State
-            # An arm that did not take says why, as a refusal the page shows - until 2026-10-18
-            # the reason went only into a field the page never displayed, and the operator saw
-            # a button that stayed DISARMED with nothing to go on.
-            if (-not $machineState.armed) { Send-Refusal ("Arm did not take. " + $machineState.last); continue }
-            if (-not $machineState.gantry_enabled) { Send-Refusal ("Armed, but the gantry is not live. " + $script:armGantryMsg); continue }
-            Send-Json $machineState
-            continue
-        }
-
-        # 4. API: Jog (WITH 2 CM BOUNDARY SAFETY ENFORCEMENT)
-        if ($urlPath -eq "/api/jog") {
-            $axis = "$($request.QueryString["axis"])".ToLower()
-            $mm = [double]($request.QueryString["mm"])
-            if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "Unknown axis '$axis'"; continue }
-            if (-not (Test-GantryReady)) { continue }
-            $why = Get-NozzleTravelProblem $mm
-            if ($why) { Send-Refusal $why; continue }
-            Sync-Hardware-State
-
-            $currentX = [double]$machineState.x
-            $currentY = [double]$machineState.y
-            
-            $targetX = if ($axis -eq "x") { $currentX + $mm } else { $currentX }
-            $targetY = if ($axis -eq "y") { $currentY + $mm } else { $currentY }
-            
-            # Check 2 cm Safety Limits!
-            $violates = $false
-            $errorMsg = ""
-            
-            # Soft limits, relative to the datum set this session (not to a homed position).
-            # The same bounds as /api/moveto, so a jog cannot reach what an absolute move refuses.
-            if ($axis -eq "x") {
-                if ($targetX -lt $cal.x_min_safe_mm) {
-                    $violates = $true
-                    $errorMsg = "X- soft limit (" + $cal.x_min_safe_mm + " mm from datum)"
-                } elseif ($targetX -gt $cal.x_max_safe_mm) {
-                    $violates = $true
-                    $errorMsg = "X+ soft limit (" + $cal.x_max_safe_mm + " mm from datum)"
-                }
-            } elseif ($axis -eq "y") {
-                if ($targetY -lt $cal.y_min_safe_mm) {
-                    $violates = $true
-                    $errorMsg = "Y- soft limit (" + $cal.y_min_safe_mm + " mm from datum)"
-                } elseif ($targetY -gt $cal.y_max_safe_mm) {
-                    $violates = $true
-                    $errorMsg = "Y+ soft limit (" + $cal.y_max_safe_mm + " mm from datum)"
-                }
-            }
-
-            # Outside the safe area (just after the corner reference) a jog that brings the axis
-            # back towards the safe area is allowed; one that goes further out never is.
-            if ($violates) {
-                $inward = $false
-                if ($axis -eq "x") {
-                    $inward = ($currentX -gt $cal.x_max_safe_mm -and $targetX -lt $currentX) -or ($currentX -lt $cal.x_min_safe_mm -and $targetX -gt $currentX)
-                } else {
-                    $inward = ($currentY -gt $cal.y_max_safe_mm -and $targetY -lt $currentY) -or ($currentY -lt $cal.y_min_safe_mm -and $targetY -gt $currentY)
-                }
-                if (-not $inward) { Send-Refusal $errorMsg; continue }
-            }
-
-            # Execute Real Motion on ZMC
-            if ($true) {
-                if ($axis -eq "x") {
-                    $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
-                    Set-GantryProfile 0
-                    Zmc-Exec "MOVE($pulses)"
-                } elseif ($axis -eq "y") {
-                    $pulses = [int][Math]::Round($mm * $cal.pulses_per_mm_y)
-                    Set-GantryProfile 1
-                    Zmc-Exec "MOVE($pulses)"
-                }
-                $machineState.last = "Moving $axis by $mm mm (target: X=$targetX mm, Y=$targetY mm)"
-            }
-            
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # 5. API: MoveTo Absolute (Clamped to Safe Boundaries)
-        if ($urlPath -eq "/api/moveto") {
-            $reqX = [double]($request.QueryString["x"])
-            $reqY = [double]($request.QueryString["y"])
-            if (-not (Test-GantryReady)) { continue }
-            Sync-Hardware-State
-
-            # Not a number is refused by name: NaN passes every comparison below, and its pulse
-            # count then threw, so the page got an HTTP 500 it reads as an empty answer.
-            if (-not ((Test-FiniteNumber $reqX 1e6) -and (Test-FiniteNumber $reqY 1e6))) { Send-Refusal "Target X=$reqX Y=$reqY is not a number"; continue }
-            # Refuse, never clamp: a clamped target is a different position than the one asked for.
-            if ($reqX -lt $cal.x_min_safe_mm -or $reqX -gt $cal.x_max_safe_mm -or $reqY -lt $cal.y_min_safe_mm -or $reqY -gt $cal.y_max_safe_mm) {
-                Send-Refusal ("Target X=$reqX Y=$reqY is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm)
-                continue
-            }
-            $safeX = $reqX
-            $safeY = $reqY
-
-            $currentX = [double]$machineState.x
-            $currentY = [double]$machineState.y
-
-            $deltaX = $safeX - $currentX
-            $deltaY = $safeY - $currentY
-            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($deltaX), [Math]::Abs($deltaY)))
-            if ($why) { Send-Refusal $why; continue }
-
-            if ($true) {
-                # An axis is left alone only when its move rounds to 0 pulses. Until 2026-10-18 any
-                # delta up to 0.01 mm (5 pulses) was dropped, which made every correction smaller
-                # than 10 um - the size a 0201 needs - silently do nothing.
-                # ⚠ No controller or drive enforces a travel limit, racking is detected by nothing,
-                # and the E-stop is single-channel and needs a person - no EDM, no guard interlock.
-                $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
-                $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
-                if ($pulsesX -ne 0) {
-                    Set-GantryProfile 0
-                    Zmc-Exec "MOVE($pulsesX)"
-                }
-                if ($pulsesY -ne 0) {
-                    Set-GantryProfile 1
-                    Zmc-Exec "MOVE($pulsesY)"
-                }
-                $machineState.last = "Moved to absolute X=$safeX mm, Y=$safeY mm"
-            }
-            
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # Park (the vendor's reset end position). X first, then Y, each waited for.
-        if ($urlPath -eq "/api/park") {
-            if (-not (Test-GantryReady)) { continue }
-            Sync-Hardware-State
-            $dx = $gantryCfg.park_x_mm - [double]$machineState.x
-            $dy = $gantryCfg.park_y_mm - [double]$machineState.y
-            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)))
-            if ($why) { Send-Refusal $why; continue }
-            # Each axis is waited for with STOP served (Wait-GantryServingStop, production-cycle
-            # plan step 6). A STOP ends this request with the stop's state, and no later axis
-            # moves; a timeout enters the safe state with its own cause, as before.
-            # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs
-            # a person, and it is the only stop known to reach all three controllers; there is no
-            # external device monitoring (EDM) and no guard interlock; no controller or drive
-            # enforces a travel limit (the soft limits live only in this host); racking (Y1 against
-            # Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
-            # and no software stop is proven to reach the head board's Z lifts (106r is unproven).
-            if ([Math]::Abs($dx) -gt 0.01) {
-                Set-GantryProfile 0 200
-                Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
-                $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
-                if ($parkErr) {
-                    if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
-                    Enter-SafeState "Park: X did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
-                }
-            }
-            if ([Math]::Abs($dy) -gt 0.01) {
-                Set-GantryProfile 1 120
-                Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
-                $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
-                if ($parkErr) {
-                    if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
-                    Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
-                }
-            }
-            Sync-Hardware-State
-            $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
-            Send-Json $machineState
-            continue
-        }
-
-        # The gantry motion profile: a level (1-5, $motionLevels) or explicit figures, and the
-        # head's Z speed factor. Stored only; the next move takes it (Set-GantryProfile runs
-        # before every MOVE), so a move already running keeps its own speed. The Z factor goes
-        # to the head board at the next head reset.
-        if ($urlPath -eq "/api/motion/profile") {
-            if ($machineState.homing_active) { Send-Refusal "Busy: homing in progress"; continue }
-            $q = $request.QueryString
-            $new = @{}
-            foreach ($k in 'x_speed', 'x_accel', 'x_decel', 'y_speed', 'y_accel', 'y_decel', 'sramp_ms') { $new[$k] = $motionCfg[$k] }
-            $lvl = [int]$motionCfg.level
-            if ($q["level"]) {
-                $lvl = [int]$q["level"]
-                $preset = $motionLevels | Where-Object { $_.level -eq $lvl } | Select-Object -First 1
-                if (-not $preset) { Send-Refusal ("Unknown speed level $lvl (1.." + $motionLevels.Count + ")"); continue }
-                foreach ($k in @($new.Keys)) { $new[$k] = [double]$preset[$k] }
-            }
-            foreach ($k in @($new.Keys)) { if ($q[$k]) { $new[$k] = [double]$q[$k]; if (-not $q["level"]) { $lvl = 0 } } }
-            $bad = @()
-            $vMaxX = $motionLimits.max_pps / $cal.pulses_per_mm_x
-            $vMaxY = $motionLimits.max_pps / $cal.pulses_per_mm_y
-            if ($new.x_speed -lt $motionLimits.min_speed -or $new.x_speed -gt $vMaxX) { $bad += ("X speed " + $new.x_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxX) + ")") }
-            if ($new.y_speed -lt $motionLimits.min_speed -or $new.y_speed -gt $vMaxY) { $bad += ("Y speed " + $new.y_speed + " mm/s (allowed " + $motionLimits.min_speed + ".." + [Math]::Round($vMaxY) + ")") }
-            foreach ($k in 'x_accel', 'x_decel', 'y_accel', 'y_decel') {
-                if ($new[$k] -lt $motionLimits.min_accel -or $new[$k] -gt $motionLimits.max_accel) { $bad += ("$k " + $new[$k] + " mm/s2 (allowed " + $motionLimits.min_accel + ".." + $motionLimits.max_accel + ")") }
-            }
-            if ($new.sramp_ms -lt 0 -or $new.sramp_ms -gt 250) { $bad += ("S-curve " + $new.sramp_ms + " ms (allowed 0..250)") }
-            $zf = $motionCfg.z_factor
-            if ($q["z_factor"]) {
-                $zf = [double]$q["z_factor"]
-                if (-not ($motionLimits.z_factors -contains $zf)) { $bad += ("Z speed factor $zf (allowed " + ($motionLimits.z_factors -join ", ") + ")") }
-            }
-            if ($bad.Count) { Send-Refusal ("Speed setting refused: " + ($bad -join "; ")); continue }
-            foreach ($k in @($new.Keys)) { $motionCfg[$k] = $new[$k] }
-            $motionCfg.level = $lvl
-            $zChanged = ($zf -ne $motionCfg.z_factor)
-            $motionCfg.z_factor = $zf
-            $motionCfg.set_by_operator = $true
-            $machineState.last = ("Speed " + $(if ($lvl) { "level $lvl" } else { "custom" }) + ": X " + $new.x_speed + " mm/s, " + $new.x_accel + " mm/s2; Y " + $new.y_speed + " mm/s, " + $new.y_accel + " mm/s2; S-curve " + $new.sramp_ms + " ms. Takes effect on the next move." + $(if ($zChanged) { " Z speed x$zf from the next head reset (Reset)." } else { "" }))
-            # Recorded once applied: the new values (the old ones are in the journal's snapshot
-            # of machine-state.json, section motion).
-            Write-Journal "config.changed" $machineState.last @{ what = "motion_profile"; section = "motion"; level = $lvl; x_speed = $new.x_speed; x_accel = $new.x_accel; x_decel = $new.x_decel; y_speed = $new.y_speed; y_accel = $new.y_accel; y_decel = $new.y_decel; sramp_ms = $new.sramp_ms; z_factor = $zf }
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # Top-camera scale: px shift of the mark per +1 mm X and per +1 mm Y.
-        if ($urlPath -eq "/api/topcam/cal" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "Bad calibration data"; continue }
-            $det = [double]$b.xx * [double]$b.yy - [double]$b.yx * [double]$b.xy
-            if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Camera calibration rejected: X and Y shifts are parallel or too small"; continue }
-            $pre = $(if ($request.QueryString["cam"] -eq "bottom") { "bcam_" } else { "cam_" })
-            $gantryCfg[$pre + "xx"] = [double]$b.xx; $gantryCfg[$pre + "xy"] = [double]$b.xy
-            $gantryCfg[$pre + "yx"] = [double]$b.yx; $gantryCfg[$pre + "yy"] = [double]$b.yy
-            $machineState.last = ($(if ($pre -eq "bcam_") { "Bottom" } else { "Top" }) + " camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
-            Write-Journal "config.changed" $machineState.last @{ what = "camera_scale"; section = "gantry"; camera = $(if ($pre -eq "bcam_") { "bottom" } else { "top" }); ($pre + "xx") = $gantryCfg[$pre + "xx"]; ($pre + "xy") = $gantryCfg[$pre + "xy"]; ($pre + "yx") = $gantryCfg[$pre + "yx"]; ($pre + "yy") = $gantryCfg[$pre + "yy"] }
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # The camera is centred on the reference mark now: remember where that is.
-        if ($urlPath -eq "/api/refmark/set-here") {
-            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
-            Sync-Hardware-State
-            $gantryCfg.mark_x_mm = [double]$machineState.x
-            $gantryCfg.mark_y_mm = [double]$machineState.y
-            $machineState.last = "Reference mark taught at X=" + $gantryCfg.mark_x_mm + " Y=" + $gantryCfg.mark_y_mm + " mm"
-            Write-Journal "config.changed" $machineState.last @{ what = "reference_mark"; section = "gantry"; mark_x_mm = $gantryCfg.mark_x_mm; mark_y_mm = $gantryCfg.mark_y_mm; datum_id = $machineState.datum_id }
-            Send-Json $machineState
-            continue
-        }
-
-        # The camera is centred on the reference mark now: correct the datum so that this
-        # position reads as the taught mark position. Reports the correction.
-        if ($urlPath -eq "/api/datum/from-mark") {
-            if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet"; continue }
-            if (-not (Test-GantryReady)) { continue }
-            Sync-Hardware-State
-            $ex = [Math]::Round([double]$machineState.x - $gantryCfg.mark_x_mm, 3)
-            $ey = [Math]::Round([double]$machineState.y - $gantryCfg.mark_y_mm, 3)
-            # "mark", not the default "corner_manual": with that default every move after a
-            # refinement was refused as a hand-pushed datum once sensor homing was on.
-            Set-Datum $gantryCfg.mark_x_mm $gantryCfg.mark_y_mm "mark"
-            Sync-Hardware-State
-            $machineState.last = "Datum refined on the reference mark (correction X $ex mm, Y $ey mm)"
-            Send-Json $machineState
-            continue
-        }
-
-        # The current position becomes the park position (kept in machine-state.json).
-        if ($urlPath -eq "/api/park/set-here") {
-            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
-            Sync-Hardware-State
-            $gantryCfg.park_x_mm = [double]$machineState.x
-            $gantryCfg.park_y_mm = [double]$machineState.y
-            $machineState.last = "Park position set to X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
-            Write-Journal "config.changed" $machineState.last @{ what = "park_position"; section = "gantry"; park_x_mm = $gantryCfg.park_x_mm; park_y_mm = $gantryCfg.park_y_mm; datum_id = $machineState.datum_id }
-            Send-Json $machineState
-            continue
-        }
-
-        # 6. API: Stop
-        if ($urlPath -eq "/api/stop") {
-            # A stop is never refused, whatever the arm state. The same stop is served during a
-            # homing cycle by Test-StopRequested.
-            Invoke-SoftwareStop
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # 7. API: Home / Set Datum
-        if ($urlPath -eq "/api/home" -or $urlPath -eq "/api/set-datum") {
-            # Removed 2026-10-16: "here = X0 Y0" taken at the rear-right corner (the only physical
-            # reference this machine has) made the next park move drive the gantry INTO the
-            # right end stop. The corner reference (/api/set-datum-corner) is the only datum.
-            Send-Refusal "Plain datum removed: push the gantry to the rear-right corner and use the corner reference"
-            continue
-            # ⚠ NOT a homing cycle: no limit or home switch is read. This zeroes the counters
-            # wherever the gantry stands, and every soft limit is measured from here. Only valid
-            # if the operator has put the gantry at the left-rear reference by hand/jog.
-            # Done disarmed, so the Y2 link is not in place while the counters change.
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
-            Set-Datum 0 0
-            $machineState.last = "Datum set at the current position (manual datum, not a homing cycle)"
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # Read every general input the controller has, live. Read-only: it sends no motion
-        # command, needs no arm, and energises nothing.
-        #
-        # This is how the home switches get their input numbers WITHOUT reading a pin table:
-        # wire a sensor, open this, put a flag in its slot and watch which input changes. It
-        # answers the input number and the sensor's polarity in one go, and it is the only
-        # check of a new sensor that carries no risk at all.
-        #
-        # IN0..IN23 on three 10-pin blocks (ZMC304X/306X hardware manual V1.3 §2.2.4), plus
-        # the one general input on each axis connector (IN24.., pin 2, "suggested: drive
-        # alarm"). ⚠ IN0 and IN1 are also the hardware position latch (锁存 A/B), which is
-        # why the two HOME switches are wired there (§17.8f) - a latch is a better datum than
-        # a creep, and nothing else on this machine needs an on-the-fly position capture.
-        if ($urlPath -eq "/api/io/inputs") {
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            $last = [int]($request.QueryString["last"])
-            if ($last -le 0 -or $last -gt 31) { $last = 23 }
-            $vals = @{}
-            for ($n = 0; $n -le $last; $n++) {
-                $v = Zmc-Exec "?IN($n)"
-                # The controller answers -1 for on and 0 for off; anything else means the
-                # input does not exist on this unit, and is reported as such rather than as off.
-                if ($v -match '^-?\d+$') { $vals["in_$n"] = [int]$v } else { $vals["in_$n"] = $null }
-            }
-            $obj = @{}
-            foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
-            $obj.inputs = $vals
-            $obj.last = "Read inputs 0..$last from the controller (read-only, nothing was moved or energised)"
-            Send-Json $obj
-            continue
-        }
-
-        # Prove a home sensor actually reaches the input it is supposed to, by WATCHING THE
-        # INPUT CHANGE. Read-only: it sends no motion command, needs no arm, energises nothing.
-        #
-        # ⚠⚠ Why this exists rather than a checkbox. Everything downstream is an unbounded
-        # move: no controller and no drive on this machine enforces a travel limit, so if
-        # `homing.x_datum_in` names the wrong input the search runs to the end stop and the
-        # only thing that stops it is the software bound in Invoke-GantryHome, in the same
-        # host that would be at fault. A number somebody typed is not evidence. A number the
-        # controller was seen to change, while the operator put a flag in that sensor's slot,
-        # is. It also records the sensor's POLARITY - the level the input reads while the
-        # sensor is blocked - which the search needs, because the ZMC takes an origin input as
-        # active when OFF and this sensor goes ON when blocked.
-        #
-        #   phase=baseline  -> samples every input and remembers it (sensor clear)
-        #   phase=watch     -> samples again and compares, without forgetting the baseline,
-        #                      so the page can poll it while the operator blocks the sensor:
-        #                      "waiting" until something changes. Confirmation is granted ONLY
-        #                      if EXACTLY ONE input changed and it is the one named for that
-        #                      axis. Two inputs changing means something else moved too and is
-        #                      refused; the wrong input changing names what it actually found,
-        #                      which is the answer the operator needs.
-        #   phase=trigger   -> the same comparison, once (the older two-button form).
-        #   phase=released  -> whether the confirmed sensor reads clear again, so the page can
-        #                      wait for the operator's hand before checking the next sensor.
-        #
-        # When both axes are confirmed the server sets homing.method = "switch" itself. That
-        # is the owner's 2026-10-17 point: the manual confirmations were a workaround for not
-        # knowing the sensors existed, and they retire once the sensors are proven.
-        if ($urlPath -eq "/api/io/datum-check") {
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            $axis = $request.QueryString["axis"]
-            if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "axis must be x or y"; continue }
-            $phase = $request.QueryString["phase"]
-            $want = if ($axis -eq "x") { $homingCfg.x_datum_in } else { $homingCfg.y1_datum_in }
-            if ($null -eq $want) { Send-Refusal "No ZMC input is named for the $axis home sensor yet"; continue }
-            $levelKey = if ($axis -eq "x") { "x_home_active_level" } else { "y1_home_active_level" }
-            $reply = @{}
-            foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
-
-            # Raw levels only. An inversion left on by an interrupted homing cycle would make the
-            # recorded polarity upside down.
-            Zmc-Exec ("INVERT_IN(" + $want + ",OFF)") | Out-Null
-
-            if ($phase -eq "released") {
-                $v = Zmc-Exec "?IN($want)"
-                $lvl = $homingCfg[$levelKey]
-                $reply.check_state = $(if ($v -match '^-?\d+$' -and $null -ne $lvl -and [int]$v -ne [int]$lvl) { "released" } else { "held" })
-                Send-Json $reply
-                continue
-            }
-
-            $now = @{}
-            for ($n = 0; $n -le 23; $n++) {
-                $v = Zmc-Exec "?IN($n)"
-                if ($v -match '^-?\d+$') { $now["$n"] = [int]$v }
-            }
-            if ($phase -eq "baseline") {
-                $script:datumCheckBase = @{ axis = $axis; inputs = $now }
-                $machineState.last = "Sensor check: inputs recorded with the $axis sensor clear. Now hold a finger or a piece of paper in that sensor's slot."
-                $reply.last = $machineState.last
-                $reply.check_state = "baseline"
-                Send-Json $reply
-                continue
-            }
-            if ($phase -ne "trigger" -and $phase -ne "watch") { Send-Refusal "phase must be baseline, watch, trigger or released"; continue }
-            if ($null -eq $script:datumCheckBase -or $script:datumCheckBase.axis -ne $axis) {
-                Send-Refusal "Run step 1 for this axis first: the check compares against a reading taken with the sensor clear"
-                continue
-            }
-            $changed = @()
-            foreach ($k in $now.Keys) {
-                if ($script:datumCheckBase.inputs.ContainsKey($k) -and $script:datumCheckBase.inputs[$k] -ne $now[$k]) {
-                    $changed += [int]$k
-                }
-            }
-            if ($changed.Count -eq 0 -and $phase -eq "watch") {
-                $reply.check_state = "waiting"
-                Send-Json $reply
-                continue
-            }
-            $script:datumCheckBase = $null
-            if ($changed.Count -eq 0) {
-                Send-Refusal "No input changed. Either the sensor is not reaching the controller, or the flag did not break its beam. Nothing was confirmed."
-                continue
-            }
-            if ($changed.Count -gt 1) {
-                Send-Refusal ("More than one input changed (" + ($changed -join ", ") + "). Something else moved at the same time, so this proves nothing and nothing was confirmed.")
-                continue
-            }
-            if ($changed[0] -ne $want) {
-                # Exactly one input changed, so this is where the sensor is. Adopt that number,
-                # but do NOT confirm it: the check has to be run again against the new number.
-                # Never an input that already has a job: one job per input, and a home input is
-                # never also a limit (HARDWARE-FINDINGS.md §17.8d).
-                $other = $(if ($axis -eq "x") { $homingCfg.y1_datum_in } else { $homingCfg.x_datum_in })
-                if ($changed[0] -eq $other -or $changed[0] -eq $homingCfg.x_limit_in -or $changed[0] -eq $homingCfg.y_limit_in) {
-                    Send-Refusal ("Input " + $changed[0] + " changed, not " + $want + ", and input " + $changed[0] + " already belongs to another sensor (the other home sensor or a travel limit). Nothing was changed or confirmed - check which sensor was blocked, and the wiring.")
-                    continue
-                }
-                $key = $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" })
-                $homingCfg[$key] = [int]$changed[0]
-                # A configuration change, though it is answered as a refusal: recorded as both.
-                Write-Journal "config.changed" ("The $axis home sensor's input changed from " + $want + " to " + $changed[0] + ", not yet confirmed.") @{ what = "home_input"; section = "homing"; axis = $axis; ($key) = [int]$changed[0]; asked = $want; confirmed = $false }
-                Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the sensor check once more to confirm it.")
-                continue
-            }
-            if ($axis -eq "x") { $homingCfg.x_input_confirmed = $true } else { $homingCfg.y1_input_confirmed = $true }
-            $homingCfg[$levelKey] = $now["$want"]
-            $msg = "Confirmed: the $axis home sensor changes input $want on this machine, and reads " + $(if ($now["$want"] -eq -1) { "ON" } else { "OFF" }) + " while blocked."
-            if ($homingCfg.x_input_confirmed -and $homingCfg.y1_input_confirmed -and $homingCfg.method -ne "switch") {
-                $homingCfg.method = "switch"
-                $msg += " Both sensors are now proven, so homing is switched on and the hand-pushed corner reference is no longer how this machine finds itself. ⚠ The first homing cycle is still an unbounded move - run it with a hand on the E-stop."
-            }
-            $machineState.last = $msg
-            Write-Journal "config.changed" $msg @{ what = "home_input_confirmed"; section = "homing"; axis = $axis; input = $want; ($(if ($axis -eq "x") { "x_input_confirmed" } else { "y1_input_confirmed" })) = $true; ($levelKey) = $homingCfg[$levelKey]; method = [string]$homingCfg.method }
-            Sync-Hardware-State
-            $reply = @{}
-            foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
-            $reply.check_state = "confirmed"
-            Send-Json $reply
-            continue
-        }
-
-        # The one button to press after a power-on, which is what the owner asked for on
-        # 2026-10-17: *"every time the machine is switched off and on, press reset once first,
-        # then start the work."*
-        #
-        # It is a real homing cycle when one is available, and it REFUSES rather than falling
-        # back to anything else. A silent fallback to the hand-pushed corner is how an
-        # operator comes to believe the machine homed itself when it did not.
-        #
-        # ⚠⚠ This is NOT run automatically at boot, deliberately. A homing search on this
-        # machine is an unbounded move with no controller- or drive-enforced travel limit, and
-        # starting one while nobody is standing at the machine is the one thing that must not
-        # happen. A person presses once; the software makes that press REQUIRED and SUFFICIENT.
-        if ($urlPath -eq "/api/datum/reset") {
-            if (-not (Test-SwitchHomeAvailable)) {
-                Send-Refusal ("Reset cannot home this machine yet: " + ((Get-HomingBlockers) -join " "))
-                continue
-            }
-            # One button (owner, 2026-10-18): Reset arms the machine itself when the gantry is
-            # not live, exactly as the ARM button would. The page asks once before it does.
-            if (-not $machineState.armed -or -not $machineState.gantry_enabled) {
-                Invoke-Arm
-                Sync-Hardware-State
-                if (-not $machineState.gantry_enabled) {
-                    # Either the arm could not enable it, or the first check after it took it down.
-                    $whyNot = $(if ($script:armGantryMsg -like "Gantry NOT*") { $script:armGantryMsg } else { $machineState.last })
-                    Send-Refusal ("Reset armed the machine but the gantry is not live. " + $whyNot)
-                    continue
-                }
-            }
-            $urlPath = "/api/datum/home"
-        }
-
-        # A real homing cycle, which is what the owner described on 2026-10-18 - wherever the
-        # gantry is: *"first it goes and finds the rear sensors, goes slower, then comes
-        # forward and stops on home."* In order:
-        #   1. every nozzle up (the vendor's head reset, 101w; never 102w): the search sweeps the
-        #      gantry across the work area and a nozzle left down would hit what is there;
-        #   2. X to its sensor at the right end and 3. Y to its sensor at the rear, with Y2
-        #      following Y1: both fast and at the same time, then each creeping off its sensor
-        #      in turn (Invoke-GantryHome);
-        #   4. that corner is named in the frame this server has always used;
-        #   5. X and Y move out to the factory stop position together and stop.
-        # STOP from the page is served throughout (Test-StopRequested).
-        #
-        # Y2 stays linked to Y1 throughout, so the Y search moves both sides together. That
-        # homes the gantry; it does NOT square it. Squaring needs a second switch on Y2 and
-        # the link dropped, and nothing here does that - racking stays undetected.
-        if ($urlPath -eq "/api/datum/home") {
-            $why = @(Get-HomingBlockers)
-            if ($why.Count -gt 0) { Send-Refusal ("Homing is not available: " + ($why -join " ")); continue }
-            if (-not (Test-Armed)) { continue }
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; continue }
-            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; continue }
-            if (-not $machineState.y2_locked) { Send-Refusal "Y2 is not linked to Y1: homing Y would move one side of the gantry alone"; continue }
-
-            # Where the cycle will end, checked before anything moves.
-            $homeX = Get-HomedCoordinate "x"
-            $homeY = Get-HomedCoordinate "y"
-            $stopX = $homeX - $homingCfg.x_home_dir * $homingCfg.x_stop_from_home_mm
-            $stopY = $homeY - $homingCfg.y_home_dir * $homingCfg.y_stop_from_home_mm
-            if ($stopX -lt $cal.x_min_safe_mm -or $stopX -gt $cal.x_max_safe_mm -or $stopY -lt $cal.y_min_safe_mm -or $stopY -gt $cal.y_max_safe_mm) {
-                Send-Refusal ("The stop position after homing (X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm) is outside the soft limits. Check homing.x_stop_from_home_mm / y_stop_from_home_mm.")
-                continue
-            }
-
-            # The datum is false from the first pulse of the search until the cycle completes.
-            $resetWatch = [System.Diagnostics.Stopwatch]::StartNew()
-            $machineState.datum_set = $false
-            $machineState.homing_active = $true
-
-            # 1. Nozzles up: the vendor's head reset (parameters + 101w, Invoke-HeadInit), which
-            #    homes each nozzle on its own sensor and reports zN, then P. ⚠⚠ Never 102w: it
-            #    hangs this head board until a power cycle (headwatch log, 2026-10-18 01:09:53).
-            #    A head board that does not answer, or a nozzle that does not report home, does
-            #    not stop the gantry sweep: the result names it and says to look, as before.
-            $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
-            $hi = Invoke-HeadInit 30
-            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg "head_reset_stopped"; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
-            Write-JournalHeadReset $hi "homing"
-            $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
-            # ...except a nozzle this server itself sent down and nobody has seen come up: the
-            # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
-            # after a look, clears this.
-            $why = Get-NozzleTravelProblem 1000
-            if ($why) {
-                $machineState.homing_active = $false
-                Send-Refusal ("Reset stopped before the gantry moved. " + $why + ": the head reset did not see it come up. " + $hi.msg)
-                continue
-            }
-
-            # The counters are not touched before the search: each axis's travel is measured
-            # from where it starts, and nothing is redefined until both sensors are found.
-
-            # 2 and 3. X to its sensor at the right end and Y (both sides together) to its sensor
-            #    at the rear, at the same time; then each creeps off its sensor in turn.
-            if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
-                $err = "Y2 is no longer linked to Y1 - Y not homed."
-                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
-            }
-            $machineState.last = "Homing: X and Y to their sensors at the rear right..."
-            $hg = Invoke-GantryHome @(
-                @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = $homingCfg.x_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
-                @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = $homingCfg.y1_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
-            )
-            if ($hg.err) { $err = $hg.err; Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
-            $hx = $hg.x; $hy = $hg.y
-
-            # 4. Both sensors found: each edge is the home corner on its axis. Name where the
-            #    gantry stands now from those edges (Set-Datum writes the counters with the Y2
-            #    link out of the way, the axes idle, so nothing moves).
-            $d0 = Zmc-Exec "?DPOS(0)"; $d1 = Zmc-Exec "?DPOS(1)"
-            if (-not ($d0 -match '^-?[\d.]+$' -and $d1 -match '^-?[\d.]+$')) {
-                $err = "Both sensors found, but the gantry position could not be read back - no datum set."
-                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
-            }
-            $xNow = $homeX + $cal.x_sign * ([double]$d0 - $hx.edge) / $cal.pulses_per_mm_x
-            $yNow = $homeY + ([double]$d1 - $hy.edge) / $cal.pulses_per_mm_y
-            Set-Datum $xNow $yNow "switch_home"
-            if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
-                $err = "Homed, but Y2 did not link to Y1 again - not moving to the stop position."
-                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
-            }
-
-            # 5. Out to the factory stop position, X and Y together, waited for.
-            # At the jog profile ($motionCfg): an ordinary move with a known endpoint inside the
-            # stroke, not a search. Both ends of the line are inside the soft limits (checked
-            # above), so every point between them is too.
-            $machineState.last = "Homing: moving to the stop position..."
-            Set-GantryProfile 0
-            Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round(($stopX - $xNow) * $cal.pulses_per_mm_x)) + ")") | Out-Null
-            Set-GantryProfile 1
-            Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
-            $err = Wait-IdleServingStop 30000 "the move to the stop position"
-            if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
-
-            $machineState.homing_active = $false
-            Sync-Hardware-State
-            $machineState.home_past_mm = @{ x = $hx.past_mm; y = $hy.past_mm }
-            $machineState.home_seconds = [Math]::Round($resetWatch.ElapsedMilliseconds / 1000.0, 1)
-            $machineState.home_ms_per_read = $hg.ms_per_read
-            $machineState.last = ("Homed on the sensors and stopped at X " + [Math]::Round($stopX, 2) + ", Y " + [Math]::Round($stopY, 2) + " mm (home corner X " + [Math]::Round($homeX, 2) + ", Y " + [Math]::Round($homeY, 2) + ") in " + $machineState.home_seconds + " s. Past the sensor before stopping: X " + $hx.past_mm + " mm, Y " + $hy.past_mm + " mm; " + $hg.ms_per_read + " ms per sensor read during the search. The gantry is homed, NOT squared - Y1 and Y2 moved together and nothing compared them." + $(if ($machineState.home_head_problem) { " ⚠ " + $machineState.home_head_problem } else { " Every nozzle homed on its sensor." }))
-            Write-Journal "homing.done" $machineState.last @{ seconds = $machineState.home_seconds; past_x_mm = $hx.past_mm; past_y_mm = $hy.past_mm; ms_per_read = $hg.ms_per_read; head_problem = [string]$machineState.home_head_problem; stop_x = $stopX; stop_y = $stopY } "gantry"
-            Send-Json $machineState
-            continue
-        }
-
-        # Recover the datum from the fixed reference mark, WITHOUT moving and WITHOUT knowing
-        # where the gantry is. This is the one answer to "the controller does not know where
-        # the gantry is after a power-on" that needs no new wiring.
-        #
-        # The top camera is on the gantry and the mark is fixed to the frame, so where the mark
-        # falls in the picture says where the gantry is. The UI sends the mark's offset from the
-        # image centre in pixels; cam_* turns that into millimetres (taught by /api/topcam/cal),
-        # and mark_* is the point that offset is measured from (taught by /api/refmark/set-here).
-        # If the mark is not in the picture this refuses - it never guesses and never searches.
-        #
-        # ⚠ It is only as good as the mark teaching, which was itself taken from the hand-pushed
-        # corner reference. It carries that reference forward across a power cycle; it does not
-        # replace a homing cycle, and it says nothing about Y1 against Y2.
-        if ($urlPath -eq "/api/datum/recover-from-mark") {
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            if ($null -eq $gantryCfg.mark_x_mm) { Send-Refusal "Reference mark not taught yet: set the datum at the corner once, centre the camera on the mark and teach it"; continue }
-            if ($null -eq $gantryCfg.cam_xx) { Send-Refusal "Top camera not calibrated: run the camera calibration once"; continue }
-            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            try { $b = $reader.ReadToEnd() | ConvertFrom-Json } catch { Send-Refusal "No mark detection sent"; continue }
-            if ($null -eq $b.dx_px -or $null -eq $b.dy_px) { Send-Refusal "The mark was not found in the top camera"; continue }
-
-            # Inverse of the calibration: the mark sits (dx, dy) px off centre, and a +1 mm move
-            # in X shifts it by (cam_xx, cam_xy) px, in Y by (cam_yx, cam_yy) px. Solve for the
-            # gantry's offset from the taught mark position.
-            $det = $gantryCfg.cam_xx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $gantryCfg.cam_xy
-            if ([Math]::Abs($det) -lt 1.0) { Send-Refusal "Top camera calibration is degenerate - calibrate again"; continue }
-            $dx = [double]$b.dx_px; $dy = [double]$b.dy_px
-            $offX = ($dx * $gantryCfg.cam_yy - $gantryCfg.cam_yx * $dy) / $det
-            $offY = ($gantryCfg.cam_xx * $dy - $gantryCfg.cam_xy * $dx) / $det
-            if ([Math]::Abs($offX) -gt $homingCfg.mark_recover_max_mm -or [Math]::Abs($offY) -gt $homingCfg.mark_recover_max_mm) {
-                Send-Refusal ("The mark implies an offset of X " + [Math]::Round($offX, 1) + " mm, Y " + [Math]::Round($offY, 1) + " mm, more than the " + $homingCfg.mark_recover_max_mm + " mm a mark inside the camera's field can be. Either the detection found something else or the camera calibration is wrong.")
-                continue
-            }
-            $newX = $gantryCfg.mark_x_mm + $offX
-            $newY = $gantryCfg.mark_y_mm + $offY
-            Set-Datum $newX $newY "mark"
-            Sync-Hardware-State
-            $machineState.last = ("Datum recovered from the reference mark with no motion: the gantry is at X " + [Math]::Round($newX, 3) + " mm, Y " + [Math]::Round($newY, 3) + " mm (" + [Math]::Round($offX, 3) + ", " + [Math]::Round($offY, 3) + " mm from the mark).")
-            Send-Json $machineState
-            continue
-        }
-
-        # Mechanical reference: the gantry pushed by hand to the rear-right end stops.
-        # That point is X = full X stroke, Y = 0. Not a homing cycle - repeatable only as far
-        # as the end stops are, and the stroke itself is unmeasured.
-        if ($urlPath -eq "/api/set-datum-corner") {
-            if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; continue }
-            if ($machineState.gantry_enabled) { Send-Refusal "Disarm first: the gantry is pushed into the corner by hand with the drives off"; continue }
-            if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving"; continue }
-            Set-Datum $cal.x_total_stroke_mm 0 "corner_manual"
-            $machineState.last = ("Reference set: rear-right corner = X " + $cal.x_total_stroke_mm + " mm, Y 0 mm. First move: X- and Y+ by at least " + $cal.safety_margin_mm + " mm into the safe area.")
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
-
-        # 8. API: Head Z-Lift (Nozzle 1..12)
-        # One nozzle to an absolute depth below home (mm), through the same limits as a jog.
-        if ($urlPath -eq "/api/head/z-to") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $noz = [int]($request.QueryString["nozzle"])
-            $q = "$($request.QueryString["mm"])"
-            $mmTarget = $(if ($q -eq "pick") { $headCfg.pick_depth_mm } else { [double]$q })
-            if ($null -eq $mmTarget) { Send-Refusal "No pick depth taught yet: jog a nozzle down onto a part in a feeder, then press 'save pick depth'"; continue }
-            if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }
-            # A nozzle the last head reset did not see home has no height to move from.
-            if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz)) { Send-Refusal "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"; continue }
-            $steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]
-            $why = Move-NozzleZ $noz $steps
-            if ($why) { Send-Refusal $why; continue }
-            $machineState.last = "Head Z: nozzle $noz to " + [Math]::Round($mmTarget, 2) + " mm below home ($steps steps)"
-            Send-Json $machineState
-            continue
-        }
-
-        # The current height of one nozzle becomes the pick depth (kept in machine-state.json).
-        if ($urlPath -eq "/api/head/pick-depth/set") {
-            $noz = [int]($request.QueryString["nozzle"])
-            if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))) { Send-Refusal "Nozzle $noz has no known height - Reset first"; continue }
-            $mm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
-            if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto a part first"; continue }
-            $headCfg.pick_depth_mm = $mm
-            $machineState.last = "Pick depth saved: $mm mm below home (from nozzle $noz)"
-            Write-Journal "config.changed" $machineState.last @{ what = "pick_depth"; section = "head"; pick_depth_mm = $mm; nozzle = $noz }
-            Send-Json $machineState
-            continue
-        }
-
-        if ($urlPath -eq "/api/head/z") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $noz = [int]($request.QueryString["nozzle"])
-            # Either mm (preferred) or raw steps. Positive = down.
-            if ($request.QueryString["mm"]) {
-                $steps = [int][Math]::Round([double]($request.QueryString["mm"]) * $headCfg.z_pulses_per_mm)
-            } else {
-                $steps = [int]($request.QueryString["steps"])
-            }
-            $why = Move-NozzleZ $noz $steps
-            if ($why) { Send-Refusal $why; continue }
-            $zmm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
-            $machineState.last = "Head Z: nozzle $noz moved $steps steps -> " + $(if ($machineState.z_homed) { "$zmm mm below home" } else { "position unknown (not homed)" })
-            Send-Json $machineState
-            continue
-        }
-
-        # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
-        # for every nozzle, including one the last head reset did not see reach its sensor.
-        if ($urlPath -eq "/api/head/z-zero-here") {
-            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
-            $machineState.z_homed = $true
-            $machineState.z_unhomed = @()
-            $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
-            # Ungated, and recorded: the operator's word that every nozzle is up.
-            Write-Journal "head.z_zero_asserted" $machineState.last @{ nozzle_count = $headCfg.nozzle_count } "head"
-            Send-Json $machineState
-            continue
-        }
-
-        # Z home: the vendor's head reset (parameters + 101w, Invoke-HeadInit). Each nozzle homes
-        # on its own sensor and is recorded at 0 only when the board reports it (zN). Never
-        # 102w, the vendor's Z-axis-zero button: it hangs this head board until a power cycle.
-        if ($urlPath -eq "/api/head/z-home") {
-            if (-not (Test-Armed)) { continue }
-            $hi = Invoke-HeadInit 30
-            Write-JournalHeadReset $hi "api/head/z-home"
-            if (-not $hi.ok) { Send-Refusal $hi.msg; continue }
-            $machineState.last = $hi.msg
-            Send-Json $machineState
-            continue
-        }
-
-        # 9. API: Head R-Rotation (Nozzle 1..12)
-        # A relative step count. The tracked angle moves by steps / 17.778 degrees, the factory
-        # figure /api/nozzle/rotate-deg also uses (6400 steps per turn, NOT measured); until
-        # 2026-10-18 it moved by steps / 10, so 1600 steps showed as 160 degrees. r_steps keeps
-        # the integer total, which a measured R scale is applied to.
-        # The angle is kept unrounded (the page shows one decimal): rounding it at every call
-        # added up, and rotate-deg and align-component take their step counts from it.
-        # ⚠ Both are beliefs: R has no home and no feedback, and the head board acknowledges
-        # nothing, so a dropped datagram leaves them wrong with nothing to show it. A datagram
-        # this host could not send is refused and counted nowhere. The E-stop is single-channel
-        # and needs a person, and no software stop reaches the head board.
-        if ($urlPath -eq "/api/head/r") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $noz = [int]($request.QueryString["nozzle"])
-            $steps = [int]($request.QueryString["steps"])
-            # Refused, not ignored: an unfitted nozzle used to answer with the state and no
-            # error, which reads as a rotation that happened.
-            if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz))) { Send-Refusal "Nozzle $noz is not fitted"; continue }
-            $letter = $nozzleLetters[$noz].ToLower()
-            $cmd = "00" + $steps + $letter
-            $ok = Send-Head-Udp $cmd
-            if (-not $ok) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-            $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 17.778)
-            $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
-            $machineState.last = "Head R: Nozzle $noz ($letter) rotated $steps steps (Cmd: $cmd)"
-            Send-Json $machineState
-            continue
-        }
-
-        # 10. API: Solenoid Valves (Bank A = Vacuum 1..12, Bank B = Blow 13..24)
-        if ($urlPath -eq "/api/head/valve") {
-            $noz = [int]($request.QueryString["nozzle"])
-            $type = "$($request.QueryString["type"])".ToLower() # "vacuum" or "blow"
-            $state = [int]($request.QueryString["state"])   # 1 = ON, 0 = OFF
-            
-            # Closing a vacuum valve is always allowed; opening one needs the machine armed, and
-            # a head board that answers: an "on" into a dead port used to show as vacuum on.
-            if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-Armed)) { continue }
-            if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-HeadReachable)) { continue }
-            # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no
-            # on/off is offered for a blow valve - use the purge pulse, which sends the vendor's pair.
-            if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
-            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
-                if ($type -eq "vacuum") {
-                    # Bank A: 00<n>k (on) / 00<n>q (off)
-                    $letter = if ($state -eq 1) { "k" } else { "q" }
-                    $cmd = "00" + $noz + $letter
-                    Send-Head-Udp $cmd
-                    $machineState.valves["v_$noz"] = ($state -eq 1)
-                    $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
-                    # Counted for the journal: a vacuum-open COMMAND, never a valve seen open (the
-                    # head board acknowledges nothing and no vacuum sensor is read).
-                    if ($state -eq 1) { Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd" }
-                } elseif ($type -eq "blow") {
-                    # Bank B: 00<n+12>k (on) / 00<n+12>q (off)
-                    $valveNum = $noz + 12
-                    $letter = if ($state -eq 1) { "k" } else { "q" }
-                    $cmd = "00" + $valveNum + $letter
-                    Send-Head-Udp $cmd
-                    $machineState.valves["b_$noz"] = ($state -eq 1)
-                    $machineState.last = "Blow-off Nozzle ${noz}: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
-                }
-            }
-            Send-Json $machineState
-            continue
-        }
-
-        # 11. API: All Valves Master Control
-        if ($urlPath -eq "/api/head/all-valves") {
-            $act = "$($request.QueryString["action"])".ToLower()
-            if ($act -eq "vacuum_on" -and -not (Test-Armed)) { continue }
-            if ($act -eq "vacuum_on" -and -not (Test-HeadReachable)) { continue }
-            if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
-            if ($act -eq "vacuum_off") {
-                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                    Send-Head-Udp ("00" + $n + "q")
-                    $machineState.valves["v_$n"] = $false
-                }
-                $machineState.last = "All 12 Vacuum Valves CLOSED"
-            } elseif ($act -eq "vacuum_on") {
-                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                    Send-Head-Udp ("00" + $n + "k")
-                    $machineState.valves["v_$n"] = $true
-                    # A vacuum-open COMMAND per nozzle, as in /api/head/valve.
-                    Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd"
-                }
-                $machineState.last = "All 12 Vacuum Valves OPEN"
-            } elseif ($act -eq "blow_off") {
-                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                    $v = $n + 12
-                    Send-Head-Udp ("00" + $v + "q")
-                    $machineState.valves["b_$n"] = $false
-                }
-                $machineState.last = "All 12 Blow Valves CLOSED"
-            }
-            Send-Json $machineState
-            continue
-        }
-
-        # 12. API: Purge Pulse (Puff air for N ms)
-        # Production-cycle plan step 6 (2026-10-19). The pulse is 20..300 ms, and anything else is
-        # refused before a frame is sent. Its two waits are 10 ms slices that call Test-StopRequested,
-        # so a STOP is served during the pulse. The blow pair is registered in $script:blowOpen before
-        # its opening frame leaves, so a STOP during the blow sends the closing frame 00<n+12>q with
-        # the rest of the stop (Send-StopBoardFrames), and the stop, not this handler, closes it.
-        # ⚠ A pulse is a belief about the blow valve: the head board acknowledges nothing, and the
-        # blow's polarity is unproven (see /api/head/valve). Not a safety function. The standing
-        # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
-        # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
-        # height is a belief, and no software stop is proven to reach the head board's Z lifts.
-        if ($urlPath -eq "/api/head/purge") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $msText = [string]$request.QueryString["ms"]
-            $ms = 120
-            $msOk = $true
-            if ($msText) {
-                $msParsed = 0
-                if ([int]::TryParse($msText, [ref]$msParsed)) { $ms = $msParsed } else { $msOk = $false }
-            }
-            if (-not $msOk -or $ms -lt 20 -or $ms -gt 300) { Send-Refusal "Purge ms must be a whole number from 20 to 300 - nothing was sent."; continue }
-            $noz = [int]($request.QueryString["nozzle"])
-            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
-                $prevBusy = $script:busyWhat
-                $script:busyWhat = "purging"
-                try {
-                    $v = $noz + 12
-                    # Turn off vacuum first
-                    Send-Head-Udp ("00" + $noz + "q") | Out-Null
-                    $machineState.valves["v_$noz"] = $false
-                    # The gap before the blow (20 ms, as before), served in slices.
-                    $purgeStopped = Wait-SlicesServingStop 20
-                    if (-not $purgeStopped) {
-                        # Registered before the opening frame leaves: a STOP from here on closes this blow.
-                        if ($null -eq $script:blowOpen) { $script:blowOpen = @{} }
-                        $script:blowOpen[$noz] = $true
-                        # Open blow
-                        Send-Head-Udp ("00" + $v + "k") | Out-Null
-                        $machineState.valves["b_$noz"] = $true
-                        $purgeStopped = Wait-SlicesServingStop $ms
-                    }
-                    if ($purgeStopped) {
-                        # A STOP was served and answered. The stop core closed the blow, and forgot it,
-                        # only if its closing frame left; the valve belief follows the registration.
-                        $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
+            # 22. API: Get Calibration Data (12 Nozzles + Camera Center)
+            # ⚠ A file that is there but cannot be read is refused, never replaced (Read-CalibFile):
+            # the seeds below are written only when there is no file at all, and no .bak or .tmp of
+            # one either. A file still in the old top-camera frame is re-expressed in the nozzle_1
+            # frame here, once, and the old file is kept as nozzle-calibration.top_camera_legacy.json
+            # (Convert-CalibToNozzle1Frame, Write-CalibFile).
+            if ($urlPath -eq "/api/calibration/get") {
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                $data = $rd.data
+                if ($data -and (Convert-CalibToNozzle1Frame $data)) {
+                    $why = Write-CalibFile $data
+                    $tl = $data.top_link
+                    if ($why) {
+                        $machineState.last = "Nozzle calibration re-expressed relative to nozzle 1 for this read only - " + $why
+                    } elseif ($tl) {
+                        $machineState.last = "Nozzle calibration moved to the nozzle_1 frame: nozzle 1's imprint (X " + $tl.x_mm + ", Y " + $tl.y_mm + " mm) is now top_link; the old file is nozzle-calibration.top_camera_legacy.json"
                     } else {
-                        # Close blow. Forgotten only once its frame has left; otherwise it stays
-                        # registered for the next stop to close.
-                        $closed = [bool](Send-Head-Udp ("00" + $v + "q"))
-                        if ($closed) {
-                            [void]$script:blowOpen.Remove($noz)
-                            $machineState.valves["b_$noz"] = $false
-                            $machineState.last = "Purge completed on nozzle $noz ($ms ms pulse)"
-                        } else {
-                            $machineState.valves["b_$noz"] = $true
-                            $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
+                        $machineState.last = "Nozzle calibration moved to the nozzle_1 frame; the old file is nozzle-calibration.top_camera_legacy.json"
+                    }
+                }
+                if (-not $data) {
+                    # No file yet: nominal placeholders only. Nothing here is measured, so nothing is
+                    # marked calibrated (CLAUDE.md head.rs: "an invented offset is a fabricated calibration").
+                    $nozzlesObj = @{}
+                    for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
+                        $letter = $nozzleLetters[$i]
+                        # Seeded from the factory head table, not from an invented pitch.
+                        $pitchOffset = if ($factoryNozzleOffsetsX.ContainsKey($i)) { [double]$factoryNozzleOffsetsX[$i] } else { ($i - 1) * 22.0 }
+                        $yOffset = if ($factoryNozzleOffsetsY.ContainsKey($i)) { [double]$factoryNozzleOffsetsY[$i] } else { 0.0 }
+                        $nozzlesObj["$i"] = @{
+                            id = $i
+                            letter = $letter
+                            offset_x_mm = [Math]::Round($pitchOffset, 3)
+                            offset_y_mm = [Math]::Round($yOffset, 3)
+                            wobble_um = $null
+                            wobble_phase_deg = $null
+                            focus_z_steps = 600
+                            tip_type = "unknown"
+                            offset_source = (Get-FactoryOffsetSource $i)
+                            calibrated = $false
+                            certified_0201 = $false
+                            last_cal = $null
                         }
                     }
-                } finally {
-                    $script:busyWhat = $prevBusy
+                    # The factory table is relative to nozzle 1 (its nozzle 1 is 0, 0): nozzle_1 frame.
+                    $data = @{
+                        offset_frame = "nozzle_1"
+                        bottom_camera_center = @{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false }
+                        nozzles = $nozzlesObj
+                        last_updated = (Get-Date).ToString("o")
+                    }
+                    [void](Write-CalibFile $data)
                 }
-            }
-            Send-Json $machineState
-            continue
-        }
-
-        # Gantry-board parameter push: what the vendor software sends every time the gantry
-        # board says "ok" (udp-protocol.md 10.37; frames from smt_link::udp
-        # vendor_handshake_parameter_push, values from the run-parameter file). The board does
-        # not keep them through power-off, so without this its rail / conveyor / feeder motors
-        # may have no speed. 10666r and 10187k have no decoded meaning.
-        if ($urlPath -eq "/api/gantry-board/init") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-GantryBoardReachable)) { continue }
-            $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
-                        "74800S", "815S", "825S", "91900S", "92900S", "10187k")
-            # The first frame that cannot be sent ends the push: the rest, 10187k among them
-            # (no decoded meaning), stay unsent, and the board counts as not initialised.
-            $initSent = 0
-            foreach ($f in $frames) {
-                if (-not (Send-Gantry-Udp $f)) { break }
-                $initSent++
-                Start-Sleep -Milliseconds 8
-            }
-            if ($initSent -lt $frames.Count) {
-                $machineState.gantry_board_init = $false
-                Send-Refusal ("Gantry board command not delivered: this PC could not send parameter frame " + ($initSent + 1) + " of " + $frames.Count + " (" + $frames[$initSent] + ": " + $script:gantryUdpError + "). The " + $initSent + " before it left this PC and the rest were not sent; send the parameters again once the link is back.") "gantry_not_delivered"
+                Send-Json $data
                 continue
             }
-            $machineState.gantry_board_init = $true
-            $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
-            # The frames COMMANDED: the gantry board acknowledges nothing and keeps none of it
-            # through a power-off.
-            Write-Journal "config.changed" $machineState.last @{ what = "gantry_board_parameters"; frames_commanded = $frames; acknowledged = $false }
-            Send-Json $machineState
-            continue
-        }
 
-        # 13. API: Feeders Advance (1..80)
-        # A feeder outside 1..80, an interval outside 10..500 ms (80 when none is given) and a
-        # stroke while a stop has halted the feeders are refused, and nothing is sent. Until
-        # 2026-10-19 a feeder outside 1..80 was answered as if nothing were wrong, and any
-        # interval was taken. So is a stroke the gantry board cannot be sent
-        # (gantry_not_delivered, Test-GantryBoardReachable), which until plan step 4 was
-        # answered as advancing.
-        if ($urlPath -eq "/api/feeder/advance") {
-            if (-not (Test-Armed)) { continue }
-            $fdText = [string]$request.QueryString["id"]
-            $ivText = [string]$request.QueryString["interval"]
-            $fd = 0
-            $interval = 80
-            $intStyle = [System.Globalization.NumberStyles]::Integer
-            $invCulture = [System.Globalization.CultureInfo]::InvariantCulture
-            if (-not [int]::TryParse($fdText, $intStyle, $invCulture, [ref]$fd) -or $fd -lt 1 -or $fd -gt 80) {
-                if ($fdText.Length -gt 12) { $fdText = $fdText.Substring(0, 12) + "..." }
-                Send-Refusal ("Feeder stroke refused: the feeder must be a whole number from 1 to 80, not '" + $fdText + "'. Nothing was sent")
-                continue
-            }
-            if ($ivText -and (-not [int]::TryParse($ivText, $intStyle, $invCulture, [ref]$interval) -or $interval -lt 10 -or $interval -gt 500)) {
-                if ($ivText.Length -gt 12) { $ivText = $ivText.Substring(0, 12) + "..." }
-                Send-Refusal ("Feeder stroke refused: the interval must be a whole number of ms from 10 to 500, not '" + $ivText + "'. Nothing was sent")
-                continue
-            }
-            # Sequence: 01<fd>k -> wait -> 01<fd>q -> wait -> 01<fd>k. The first frame
-            # goes out now; the other two are queued for the worker thread, so this
-            # handler returns at once and the gantry can travel across the stroke.
-            # It also means /api/stop stays answerable while a feeder is advancing,
-            # which it was not while this slept.
-            if (-not (Test-GantryBoardReachable)) { continue }
-            if (-not (Add-FeederStroke $fd $interval)) {
-                if ($feederSync.halt) {
-                    Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
-                } else {
-                    Send-Refusal ("Gantry board command not delivered: this PC could not send 01" + $fd + "k (" + $script:gantryUdpError + "), so the stroke was not queued. Nothing was sent.") "gantry_not_delivered"
-                }
-                continue
-            }
-            $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
-            Send-Json $machineState
-            continue
-        }
+            # 22b. API: Re-seed uncalibrated nozzle offsets from the factory head table.
+            # Changes NOTHING on a nozzle the operator has measured: a measured offset is the
+            # authority and the factory file is only its seed. Moves nothing, energises nothing.
+            if ($urlPath -eq "/api/calibration/seed-from-factory" -and $method -eq "POST") {
+                # Read and written through the same helpers as every other writer of the file: the
+                # factory seeds are relative to nozzle 1, so they go into a nozzle_1-frame file only.
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                $data = $rd.data
+                if (-not $data) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+                [void](Convert-CalibToNozzle1Frame $data)
 
-        # 14. API: Main Vacuum Pump
-        if ($urlPath -eq "/api/pump") {
-            $state = [int]($request.QueryString["state"])
-            if ($state -eq 1 -and -not (Test-Armed)) { continue }
-            # 10188k = on, 10188q = off
-            # WARNING: CLAUDE.md records that the vendor's own buttons contradict each other on
-            # this polarity (reset sends 10188q as "on"). Unresolved - verify on the machine.
-            $letter = if ($state -eq 1) { "k" } else { "q" }
-            $cmd = "10188" + $letter
-            if (-not (Test-GantryBoardReachable)) { continue }
-            if (-not (Send-Gantry-Udp $cmd)) {
-                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
-                continue
-            }
-            $machineState.pump = ($state -eq 1)
-            $machineState.last = "Main Vacuum Pump: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
-            Send-Json $machineState
-            continue
-        }
-
-        # 15. API: Conveyor In / Out
-        if ($urlPath -eq "/api/conveyor") {
-            if (-not (Test-Armed)) { continue }
-            $dir = $request.QueryString["dir"].ToLower()
-            $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
-            if (-not (Test-GantryBoardReachable)) { continue }
-            if (-not (Send-Gantry-Udp $cmd)) {
-                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
-                continue
-            }
-            $machineState.last = "Conveyor: Manual Board " + $dir.ToUpper() + " (Cmd: $cmd)"
-            Send-Json $machineState
-            continue
-        }
-
-        # 16. API: PCB Clamp Cylinder
-        if ($urlPath -eq "/api/clamp") {
-            if (-not (Test-Armed)) { continue }
-            # HaRbhix5G: 10182k then 10182q
-            if (-not (Test-GantryBoardReachable)) { continue }
-            if (-not (Send-Gantry-Udp "10182k")) {
-                Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
-                continue
-            }
-            Start-Sleep -Milliseconds 60
-            # Half a press: what the cylinder does on 10182k alone is not known, so the clamp's
-            # state is left as it was, and the message says how to finish the pair.
-            if (-not (Send-Gantry-Udp "10182q")) {
-                Send-Refusal ("Gantry board command not delivered: 10182k left this PC but 10182q could not be sent (" + $script:gantryUdpError + "), so the clamp output may be left on 10182k. Press the clamp again once the link is back.") "gantry_not_delivered"
-                continue
-            }
-            $machineState.clamp = -not $machineState.clamp
-            $machineState.last = "PCB Clamp Cylinder toggled (Cmd: 10182k/q)"
-            Send-Json $machineState
-            continue
-        }
-
-        # 17. API: Rail Width Adjustment Stepper
-        if ($urlPath -eq "/api/rail") {
-            if (-not (Test-Armed)) { continue }
-            $deltaMm = [double]($request.QueryString["delta_mm"])
-            $steps = [int][Math]::Round($deltaMm * 400.0) # 400 steps/mm from run-parameter
-            $cmd = "10" + $steps + "B"
-            if (-not (Test-GantryBoardReachable)) { continue }
-            # A relative move: never sent twice, so a frame that failed is reported, not retried.
-            if (-not (Send-Gantry-Udp $cmd)) {
-                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
-                continue
-            }
-            $machineState.last = "Rail width adjust: $deltaMm mm ($steps steps, Cmd: $cmd)"
-            Send-Json $machineState
-            continue
-        }
-
-        # 18. API: Upload Pick & Place CSV
-        if ($urlPath -eq "/api/upload-csv" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $csvContent = $reader.ReadToEnd()
-            $csvFile = Join-Path $webuiDir "pnp-uploaded.csv"
-            [System.IO.File]::WriteAllText($csvFile, $csvContent, [System.Text.Encoding]::UTF8)
-            $res = @{ success = $true; message = "CSV uploaded successfully"; length = $csvContent.Length }
-            Send-Json $res
-            continue
-        }
-
-        # 19. API: Camera LED Lights (Head & Base)
-        if ($urlPath -eq "/api/camera/light") {
-            $cam = $request.QueryString["cam"].ToLower()
-            $state = [int]($request.QueryString["state"]) # 1 = ON, 0 = OFF
-            # Unacknowledged UDP: a lamp command into a dead port used to report ON. Say so instead.
-            $portProblem = ""
-            if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") { $portProblem = Get-BoardPortProblem $HeadIp }
-            if (-not $portProblem -and ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")) { $portProblem = Get-BoardPortProblem $GantryIp }
-            if ($portProblem) { Send-Refusal ("Camera lamp command not delivered: " + $portProblem + "."); continue }
-            if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") {
-                $cmd = if ($state -eq 1) { "1025q" } else { "1025k" }
-                Send-Head-Udp $cmd
-                $machineState.lights.upper = ($state -eq 1)
-            }
-            if ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both") {
-                $cmd = if ($state -eq 1) { "10190q" } else { "10190k" }
-                Send-Gantry-Udp $cmd
-                $machineState.lights.lower = ($state -eq 1)
-            }
-            $machineState.last = "Camera LED light ($cam): " + $(if ($state -eq 1) { "ON" } else { "OFF" })
-            Send-Json $machineState
-            continue
-        }
-
-        # 20. API: Rotate Nozzle to Absolute Degree (0..360)
-        if ($urlPath -eq "/api/nozzle/rotate-deg") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $noz = [int]($request.QueryString["nozzle"])
-            $targetDeg = [double]($request.QueryString["deg"])
-            if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { Send-Refusal "Nozzle $noz is not fitted"; continue }
-            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
-                $currentDeg = [double]($machineState.rotations["r_$noz"])
-                $deltaDeg = $targetDeg - $currentDeg
-                # Stepper: 17.778 steps per degree (6400 steps / 360 deg)
-                $steps = [int][Math]::Round($deltaDeg * 17.778)
-                if ($steps -ne 0) {
-                    $letter = $nozzleLetters[$noz].ToLower()
-                    $cmd = "00" + $steps + $letter
-                    if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-                    $machineState.rotations["r_$noz"] = [Math]::Round($targetDeg, 1)
-                    $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
-                    $machineState.last = "Nozzle $noz rotated to $targetDeg deg ($steps steps, Cmd: $cmd)"
-                }
-            }
-            Send-Json $machineState
-            continue
-        }
-
-        # 21. API: Match Component Orientation to Nozzle
-        if ($urlPath -eq "/api/nozzle/align-component") {
-            if (-not (Test-Armed)) { continue }
-            if (-not (Test-HeadReachable)) { continue }
-            $ref = $request.QueryString["ref"]
-            $compRot = [double]($request.QueryString["comp_rot"])
-            $feederAngle = if ($request.QueryString["feeder_angle"]) { [double]($request.QueryString["feeder_angle"]) } else { 0.0 }
-            $noz = [int]($request.QueryString["nozzle"])
-            
-            # Net angle = (Comp - Feeder) % 360
-            $netAngle = ($compRot - $feederAngle) % 360.0
-            if ($netAngle -lt 0) { $netAngle += 360.0 }
-            
-            # Rotate nozzle
-            if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
-                $currentDeg = [double]($machineState.rotations["r_$noz"])
-                $deltaDeg = $netAngle - $currentDeg
-                $steps = [int][Math]::Round($deltaDeg * 17.778)
-                if ($steps -ne 0) {
-                    $letter = $nozzleLetters[$noz].ToLower()
-                    $cmd = "00" + $steps + $letter
-                    if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-                    $machineState.rotations["r_$noz"] = [Math]::Round($netAngle, 1)
-                    $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
-                }
-                $machineState.last = "Aligned Nozzle $noz to Component $ref (Comp: $compRot deg -> Net Nozzle: $netAngle deg)"
-            }
-            Send-Json $machineState
-            continue
-        }
-
-        # API: Save / load the placement job (components, feeder / nozzle assignment, board origin)
-        if ($urlPath -eq "/api/job/save" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $jsonBody = $reader.ReadToEnd()
-            try { $jobParsed = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
-            if (Test-Path $jobFile) { Copy-Item $jobFile ($jobFile + ".bak") -Force }
-            [System.IO.File]::WriteAllText($jobFile, $jsonBody, (New-Object System.Text.UTF8Encoding($false)))
-            Write-JournalJobSaved $jsonBody $jobParsed
-            Send-Json @{ success = $true }
-            continue
-        }
-        # API: production counters and history. The page sends one record when a run finishes;
-        # the server appends it to production-log.jsonl and adds it to the counters. A route
-        # test (camera only, nothing picked or placed) is counted apart from real production,
-        # so the board counter never counts a board that received no parts.
-        if ($urlPath -eq "/api/production/record" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $jsonBody = $reader.ReadToEnd()
-            $rec = $null
-            try { $rec = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Production record is not valid JSON"; continue }
-            $kind = if ($rec.kind -eq "production") { "production" } else { "route_test" }
-            $boards = [int]$rec.boards; $placements = [int]$rec.placements
-            if ($boards -lt 1 -or $placements -lt 1) { Send-Refusal "Production record has no boards or placements"; continue }
-            $utf8 = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::AppendAllText($prodLogFile, ($rec | ConvertTo-Json -Compress -Depth 6) + "`n", $utf8)
-            $c = Get-ProductionCounters
-            $c[$kind].boards += $boards
-            $c[$kind].panels += 1
-            $c[$kind].placements += $placements
-            [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), $utf8)
-            Send-Json @{ success = $true; counters = $c }
-            continue
-        }
-        if ($urlPath -eq "/api/production/stats") {
-            $recent = @()
-            if (Test-Path $prodLogFile) {
-                foreach ($line in (Get-Content $prodLogFile -Tail 200 -Encoding UTF8)) {
-                    if ($line.Trim()) { try { $recent += ($line | ConvertFrom-Json) } catch {} }
-                }
-            }
-            Send-Json @{ counters = (Get-ProductionCounters); recent = $recent }
-            continue
-        }
-        # Zeroes the counters only; the history file is never cleared from the page.
-        if ($urlPath -eq "/api/production/reset-counters" -and $method -eq "POST") {
-            # What the zeroing replaces is recorded with it, so the journal keeps the counts the
-            # file no longer does (and a reset is a marker, not a silent zero).
-            $previous = $null
-            try { $previous = Get-ProductionCounters } catch { $previous = $null }
-            $c = New-ProductionCounters
-            [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
-            Write-Journal "production.counters_reset" "Production counters zeroed; production-log.jsonl is kept." @{ previous = $previous; since = $c.since }
-            Send-Json @{ success = $true; counters = $c }
-            continue
-        }
-
-        if ($urlPath -eq "/api/job/load") {
-            $response.ContentType = "application/json; charset=utf-8"
-            $bytes = if (Test-Path $jobFile) { [System.IO.File]::ReadAllBytes($jobFile) } else { [System.Text.Encoding]::UTF8.GetBytes("{}") }
-            $response.ContentLength64 = $bytes.Length
-            $response.OutputStream.Write($bytes, 0, $bytes.Length)
-            $response.Close()
-            continue
-        }
-
-        # 22. API: Get Calibration Data (12 Nozzles + Camera Center)
-        # ⚠ A file that is there but cannot be read is refused, never replaced (Read-CalibFile):
-        # the seeds below are written only when there is no file at all, and no .bak or .tmp of
-        # one either. A file still in the old top-camera frame is re-expressed in the nozzle_1
-        # frame here, once, and the old file is kept as nozzle-calibration.top_camera_legacy.json
-        # (Convert-CalibToNozzle1Frame, Write-CalibFile).
-        if ($urlPath -eq "/api/calibration/get") {
-            $rd = Read-CalibFile
-            if ($rd.problem) { Send-Refusal $rd.problem; continue }
-            $data = $rd.data
-            if ($data -and (Convert-CalibToNozzle1Frame $data)) {
-                $why = Write-CalibFile $data
-                $tl = $data.top_link
-                if ($why) {
-                    $machineState.last = "Nozzle calibration re-expressed relative to nozzle 1 for this read only - " + $why
-                } elseif ($tl) {
-                    $machineState.last = "Nozzle calibration moved to the nozzle_1 frame: nozzle 1's imprint (X " + $tl.x_mm + ", Y " + $tl.y_mm + " mm) is now top_link; the old file is nozzle-calibration.top_camera_legacy.json"
-                } else {
-                    $machineState.last = "Nozzle calibration moved to the nozzle_1 frame; the old file is nozzle-calibration.top_camera_legacy.json"
-                }
-            }
-            if (-not $data) {
-                # No file yet: nominal placeholders only. Nothing here is measured, so nothing is
-                # marked calibrated (CLAUDE.md head.rs: "an invented offset is a fabricated calibration").
-                $nozzlesObj = @{}
+                $seeded = @()
+                $kept = @()
                 for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
-                    $letter = $nozzleLetters[$i]
-                    # Seeded from the factory head table, not from an invented pitch.
-                    $pitchOffset = if ($factoryNozzleOffsetsX.ContainsKey($i)) { [double]$factoryNozzleOffsetsX[$i] } else { ($i - 1) * 22.0 }
-                    $yOffset = if ($factoryNozzleOffsetsY.ContainsKey($i)) { [double]$factoryNozzleOffsetsY[$i] } else { 0.0 }
-                    $nozzlesObj["$i"] = @{
-                        id = $i
-                        letter = $letter
-                        offset_x_mm = [Math]::Round($pitchOffset, 3)
-                        offset_y_mm = [Math]::Round($yOffset, 3)
-                        wobble_um = $null
-                        wobble_phase_deg = $null
-                        focus_z_steps = 600
-                        tip_type = "unknown"
-                        offset_source = (Get-FactoryOffsetSource $i)
-                        calibrated = $false
-                        certified_0201 = $false
-                        last_cal = $null
+                    $nKey = "$i"
+                    $n = $data.nozzles.$nKey
+                    if (-not $n) { continue }
+                    $src = [string]$n.offset_source
+                    if ($n.calibrated -eq $true -or $src.StartsWith("imprint") -or $src.StartsWith("bottom camera")) {
+                        $kept += $i
+                        continue
+                    }
+                    if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
+                    # Add-Member: an entry saved without one of these fields would throw on assignment.
+                    Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)) -Force
+                    Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)) -Force
+                    Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue (Get-FactoryOffsetSource $i) -Force
+                    Add-Member -InputObject $n -NotePropertyName calibrated -NotePropertyValue $false -Force
+                    $seeded += $i
+                }
+                Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
+                $why = Write-CalibFile $data
+                if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
+                $machineState.last = "Nozzle offsets seeded from the factory file for " + $seeded.Count + " nozzle(s); " + $kept.Count + " measured nozzle(s) left untouched"
+                Send-Json @{ success = $true; seeded = $seeded; kept_measured = $kept; message = $machineState.last }
+                continue
+            }
+
+            # 23. API: Save Calibration Data
+            # The page sends the whole file. Until 2026-10-18 it was written verbatim, so a body cut
+            # short emptied the file. Now it must be a calibration (JSON with nozzles, in a frame this
+            # server knows) before anything is written, and the old file is kept as .bak.
+            # In the nozzle_1 frame nozzle 1's offset is 0 by definition: an imprint written there
+            # (the old wizard's step 1) would shift every other nozzle by it, so it is refused.
+            if ($urlPath -eq "/api/calibration/save" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $jsonBody = $reader.ReadToEnd()
+                $data = $null
+                try { $data = $jsonBody | ConvertFrom-Json } catch { $data = $null }
+                $frame = Get-CalibFrame $data
+                if (-not $data -or -not $data.nozzles -or (@("nozzle_1", "top_camera_legacy") -notcontains $frame)) { Send-Refusal "Calibration not saved: not valid calibration JSON"; continue }
+                if ($frame -eq "nozzle_1" -and $data.nozzles."1") {
+                    $n1 = $data.nozzles."1"
+                    $bad = $false
+                    foreach ($v in @($n1.offset_x_mm, $n1.offset_y_mm)) {
+                        if ($null -ne $v -and -not (Test-FiniteNumber $v 0)) { $bad = $true }
+                    }
+                    if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
+                }
+                # A body still in the old frame (a page that read the file before it was converted)
+                # is converted the same way before it is written.
+                [void](Convert-CalibToNozzle1Frame $data)
+                $why = Write-CalibFile $data
+                if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
+                $machineState.last = "Nozzle calibration saved to disk"
+                $res = @{ success = $true; message = "Calibration saved successfully" }
+                Send-Json $res
+                continue
+            }
+
+            # 23b. API: Apply measured offsets to nozzle-calibration.json (POST, JSON body):
+            #   {record_id, offset_frame:"nozzle_1", datum_id,
+            #    bottom_camera_center:{x_mm,y_mm}?, top_link:{x_mm,y_mm,source}?,
+            #    nozzles:{"n":{offset_x_mm, offset_y_mm, focus_z_steps, wobble_um, wobble_phase_deg, offset_source}}?}
+            # A validated MERGE, never a whole-file save: only the nozzles listed change, and the
+            # centre and top_link only when sent. Everything is checked before anything is written,
+            # so a refusal leaves the file exactly as it was. Nozzles and the centre are measurements
+            # and need the record_id of the measurement they came from; a top_link alone (the
+            # imprint) may come without one. A listed nozzle that carries focus_z_steps becomes
+            # calibrated - from then on move-to-bottom-cam LOWERS it to that depth on its own - and
+            # one without keeps the calibrated flag it had, so a factory 600 steps is never switched
+            # on by an offset. certified_0201 stays false: nothing here certifies a nozzle. Only
+            # fitted nozzles are accepted. Moves nothing and energises nothing itself.
+            # ⚠ The automatic Z-down this enables is open loop: Z height is a belief (the head board
+            # acknowledges nothing), and the E-stop is single-channel and needs a person - no EDM,
+            # no guard interlock.
+            if ($urlPath -eq "/api/calibration/apply-offsets" -and $method -eq "POST") {
+                $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
+                $jsonBody = $reader.ReadToEnd()
+                $body = $null
+                try { $body = $jsonBody | ConvertFrom-Json } catch { $body = $null }
+                if (-not ($body -is [System.Management.Automation.PSCustomObject])) { Send-Refusal "Offsets not applied: the request is not a JSON object"; continue }
+                $why = ""
+                $maxFocus = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
+                $items = @()
+                $bcc = $body.bottom_camera_center
+                $tl = $body.top_link
+                if ([string]$body.offset_frame -ne "nozzle_1") { $why = "offset_frame must be nozzle_1 (every offset relative to nozzle 1)" }
+                elseif ($null -ne $body.record_id -and -not ($body.record_id -is [string])) { $why = "record_id must be text" }
+                elseif (($null -ne $body.nozzles -or $null -ne $bcc) -and -not ([string]$body.record_id).Trim()) { $why = "record_id is required with nozzles or bottom_camera_center - they must name the measurement they came from" }
+                elseif ($null -ne $body.datum_id -and -not ($body.datum_id -is [string])) { $why = "datum_id must be text" }
+                elseif ($null -ne $body.nozzles -and -not ($body.nozzles -is [System.Management.Automation.PSCustomObject])) { $why = "nozzles must be an object keyed by nozzle number" }
+                elseif ($null -ne $bcc -and -not ((Test-FiniteNumber $bcc.x_mm 1000) -and (Test-FiniteNumber $bcc.y_mm 1000))) { $why = "bottom_camera_center needs x_mm and y_mm as finite numbers within 1000 mm" }
+                elseif ($null -ne $tl -and -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) { $why = "top_link needs x_mm and y_mm as finite numbers within 1000 mm" }
+                elseif ($null -ne $tl -and $null -ne $tl.source -and -not ($tl.source -is [string])) { $why = "top_link source must be text" }
+                if (-not $why -and $null -ne $body.nozzles) {
+                    $seen = @()
+                    foreach ($p in @($body.nozzles.PSObject.Properties)) {
+                        $k = $p.Name
+                        $v = $p.Value
+                        if ($k -notmatch '^[0-9]{1,2}$' -or [int]$k -lt 1 -or [int]$k -gt 12) { $why = "nozzle '$k' is not 1..12"; break }
+                        $nn = [int]$k
+                        if ($nn -gt $headCfg.nozzle_count -or -not $nozzleLetters.ContainsKey($nn)) { $why = "nozzle $nn is not fitted"; break }
+                        if ($seen -contains $nn) { $why = "nozzle $nn is listed twice"; break }
+                        $seen += $nn
+                        if (-not ($v -is [System.Management.Automation.PSCustomObject])) { $why = "nozzle $nn has no values"; break }
+                        if (-not ((Test-FiniteNumber $v.offset_x_mm 1000) -and (Test-FiniteNumber $v.offset_y_mm 1000))) { $why = "nozzle $nn offset_x_mm / offset_y_mm must be finite numbers within 1000 mm"; break }
+                        if ($nn -eq 1 -and -not ((Test-FiniteNumber $v.offset_x_mm 0) -and (Test-FiniteNumber $v.offset_y_mm 0))) { $why = "nozzle 1 offset must be 0 - the imprint goes to top_link"; break }
+                        if ($null -ne $v.focus_z_steps -and -not ((Test-FiniteNumber $v.focus_z_steps $maxFocus) -and [double]$v.focus_z_steps -ge 0)) { $why = "nozzle $nn focus_z_steps must be 0.." + $maxFocus + " (z_max_down_mm x z_pulses_per_mm)"; break }
+                        if ($null -ne $v.wobble_um -and -not ((Test-FiniteNumber $v.wobble_um 1000) -and [double]$v.wobble_um -ge 0)) { $why = "nozzle $nn wobble_um must be 0..1000"; break }
+                        if ($null -ne $v.wobble_phase_deg -and -not (Test-FiniteNumber $v.wobble_phase_deg 360)) { $why = "nozzle $nn wobble_phase_deg must be within 360"; break }
+                        if ($null -ne $v.offset_source -and -not ($v.offset_source -is [string])) { $why = "nozzle $nn offset_source must be text"; break }
+                        $items += , @($nn, $v)
                     }
                 }
-                # The factory table is relative to nozzle 1 (its nozzle 1 is 0, 0): nozzle_1 frame.
-                $data = @{
-                    offset_frame = "nozzle_1"
-                    bottom_camera_center = @{ x_mm = 210.0; y_mm = 55.0; set_by_operator = $false }
-                    nozzles = $nozzlesObj
-                    last_updated = (Get-Date).ToString("o")
+                if (-not $why -and $items.Count -eq 0 -and $null -eq $bcc -and $null -eq $tl) { $why = "nothing to apply (no nozzles, bottom_camera_center or top_link)" }
+                if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
+
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal ("Offsets not applied: " + $rd.problem); continue }
+                if (-not $rd.exists) { Send-Refusal "Offsets not applied: there is no nozzle-calibration.json yet - open the calibration tab once so it is created"; continue }
+                $data = $rd.data
+                [void](Convert-CalibToNozzle1Frame $data)
+                $now = (Get-Date).ToUniversalTime()
+                $stamp = $now.ToString("yyyy-MM-dd'T'HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+                $rid = $null
+                if (([string]$body.record_id).Trim()) { $rid = ([string]$body.record_id).Trim() }
+                $did = $null
+                if ($body.datum_id) { $did = [string]$body.datum_id }
+                $applied = @()
+                foreach ($it in $items) {
+                    $nn = $it[0]
+                    $v = $it[1]
+                    $e = $data.nozzles."$nn"
+                    if ($null -eq $e) {
+                        $e = [pscustomobject][ordered]@{ id = $nn; letter = $nozzleLetters[$nn]; tip_type = "unknown"; calibrated = $false }
+                        Add-Member -InputObject $data.nozzles -NotePropertyName "$nn" -NotePropertyValue $e -Force
+                    }
+                    $src = $(if ($v.offset_source) { [string]$v.offset_source } else { "bottom camera, vision calibration " + $rid })
+                    $set = [ordered]@{ offset_x_mm = [double]$v.offset_x_mm; offset_y_mm = [double]$v.offset_y_mm; offset_source = $src; certified_0201 = $false; last_cal = $stamp }
+                    if ($null -ne $v.focus_z_steps) {
+                        $set.focus_z_steps = [int][Math]::Round([double]$v.focus_z_steps)
+                        $set.calibrated = $true
+                    }
+                    if ($null -ne $v.wobble_um) { $set.wobble_um = [double]$v.wobble_um }
+                    if ($null -ne $v.wobble_phase_deg) { $set.wobble_phase_deg = [double]$v.wobble_phase_deg }
+                    foreach ($k in $set.Keys) { Add-Member -InputObject $e -NotePropertyName $k -NotePropertyValue $set[$k] -Force }
+                    $applied += $nn
                 }
-                [void](Write-CalibFile $data)
-            }
-            Send-Json $data
-            continue
-        }
-
-        # 22b. API: Re-seed uncalibrated nozzle offsets from the factory head table.
-        # Changes NOTHING on a nozzle the operator has measured: a measured offset is the
-        # authority and the factory file is only its seed. Moves nothing, energises nothing.
-        if ($urlPath -eq "/api/calibration/seed-from-factory" -and $method -eq "POST") {
-            # Read and written through the same helpers as every other writer of the file: the
-            # factory seeds are relative to nozzle 1, so they go into a nozzle_1-frame file only.
-            $rd = Read-CalibFile
-            if ($rd.problem) { Send-Refusal $rd.problem; continue }
-            $data = $rd.data
-            if (-not $data) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
-            [void](Convert-CalibToNozzle1Frame $data)
-
-            $seeded = @()
-            $kept = @()
-            for ($i = 1; $i -le $headCfg.nozzle_count; $i++) {
-                $nKey = "$i"
-                $n = $data.nozzles.$nKey
-                if (-not $n) { continue }
-                $src = [string]$n.offset_source
-                if ($n.calibrated -eq $true -or $src.StartsWith("imprint") -or $src.StartsWith("bottom camera")) {
-                    $kept += $i
-                    continue
+                if ($null -ne $bcc) {
+                    Add-Member -InputObject $data -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
+                        x_mm = [double]$bcc.x_mm; y_mm = [double]$bcc.y_mm; set_by_operator = $true; frame = "nozzle_1"; datum_id = $did; source = $rid
+                    }) -Force
                 }
-                if (-not $factoryNozzleOffsetsX.ContainsKey($i)) { continue }
-                # Add-Member: an entry saved without one of these fields would throw on assignment.
-                Add-Member -InputObject $n -NotePropertyName offset_x_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsX[$i], 3)) -Force
-                Add-Member -InputObject $n -NotePropertyName offset_y_mm -NotePropertyValue ([Math]::Round([double]$factoryNozzleOffsetsY[$i], 3)) -Force
-                Add-Member -InputObject $n -NotePropertyName offset_source -NotePropertyValue (Get-FactoryOffsetSource $i) -Force
-                Add-Member -InputObject $n -NotePropertyName calibrated -NotePropertyValue $false -Force
-                $seeded += $i
-            }
-            Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
-            $why = Write-CalibFile $data
-            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-            $machineState.last = "Nozzle offsets seeded from the factory file for " + $seeded.Count + " nozzle(s); " + $kept.Count + " measured nozzle(s) left untouched"
-            Send-Json @{ success = $true; seeded = $seeded; kept_measured = $kept; message = $machineState.last }
-            continue
-        }
-
-        # 23. API: Save Calibration Data
-        # The page sends the whole file. Until 2026-10-18 it was written verbatim, so a body cut
-        # short emptied the file. Now it must be a calibration (JSON with nozzles, in a frame this
-        # server knows) before anything is written, and the old file is kept as .bak.
-        # In the nozzle_1 frame nozzle 1's offset is 0 by definition: an imprint written there
-        # (the old wizard's step 1) would shift every other nozzle by it, so it is refused.
-        if ($urlPath -eq "/api/calibration/save" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $jsonBody = $reader.ReadToEnd()
-            $data = $null
-            try { $data = $jsonBody | ConvertFrom-Json } catch { $data = $null }
-            $frame = Get-CalibFrame $data
-            if (-not $data -or -not $data.nozzles -or (@("nozzle_1", "top_camera_legacy") -notcontains $frame)) { Send-Refusal "Calibration not saved: not valid calibration JSON"; continue }
-            if ($frame -eq "nozzle_1" -and $data.nozzles."1") {
-                $n1 = $data.nozzles."1"
-                $bad = $false
-                foreach ($v in @($n1.offset_x_mm, $n1.offset_y_mm)) {
-                    if ($null -ne $v -and -not (Test-FiniteNumber $v 0)) { $bad = $true }
+                if ($null -ne $tl) {
+                    $tsrc = $(if ($tl.source) { [string]$tl.source } elseif ($rid) { $rid } else { $null })
+                    Add-Member -InputObject $data -NotePropertyName top_link -NotePropertyValue ([ordered]@{ x_mm = [double]$tl.x_mm; y_mm = [double]$tl.y_mm; source = $tsrc }) -Force
                 }
-                if ($bad) { Send-Refusal "Calibration not saved: nozzle 1 offset must be 0 - the imprint goes to top_link"; continue }
-            }
-            # A body still in the old frame (a page that read the file before it was converted)
-            # is converted the same way before it is written.
-            [void](Convert-CalibToNozzle1Frame $data)
-            $why = Write-CalibFile $data
-            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-            $machineState.last = "Nozzle calibration saved to disk"
-            $res = @{ success = $true; message = "Calibration saved successfully" }
-            Send-Json $res
-            continue
-        }
-
-        # 23b. API: Apply measured offsets to nozzle-calibration.json (POST, JSON body):
-        #   {record_id, offset_frame:"nozzle_1", datum_id,
-        #    bottom_camera_center:{x_mm,y_mm}?, top_link:{x_mm,y_mm,source}?,
-        #    nozzles:{"n":{offset_x_mm, offset_y_mm, focus_z_steps, wobble_um, wobble_phase_deg, offset_source}}?}
-        # A validated MERGE, never a whole-file save: only the nozzles listed change, and the
-        # centre and top_link only when sent. Everything is checked before anything is written,
-        # so a refusal leaves the file exactly as it was. Nozzles and the centre are measurements
-        # and need the record_id of the measurement they came from; a top_link alone (the
-        # imprint) may come without one. A listed nozzle that carries focus_z_steps becomes
-        # calibrated - from then on move-to-bottom-cam LOWERS it to that depth on its own - and
-        # one without keeps the calibrated flag it had, so a factory 600 steps is never switched
-        # on by an offset. certified_0201 stays false: nothing here certifies a nozzle. Only
-        # fitted nozzles are accepted. Moves nothing and energises nothing itself.
-        # ⚠ The automatic Z-down this enables is open loop: Z height is a belief (the head board
-        # acknowledges nothing), and the E-stop is single-channel and needs a person - no EDM,
-        # no guard interlock.
-        if ($urlPath -eq "/api/calibration/apply-offsets" -and $method -eq "POST") {
-            $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
-            $jsonBody = $reader.ReadToEnd()
-            $body = $null
-            try { $body = $jsonBody | ConvertFrom-Json } catch { $body = $null }
-            if (-not ($body -is [System.Management.Automation.PSCustomObject])) { Send-Refusal "Offsets not applied: the request is not a JSON object"; continue }
-            $why = ""
-            $maxFocus = [int][Math]::Round($headCfg.z_max_down_mm * $headCfg.z_pulses_per_mm)
-            $items = @()
-            $bcc = $body.bottom_camera_center
-            $tl = $body.top_link
-            if ([string]$body.offset_frame -ne "nozzle_1") { $why = "offset_frame must be nozzle_1 (every offset relative to nozzle 1)" }
-            elseif ($null -ne $body.record_id -and -not ($body.record_id -is [string])) { $why = "record_id must be text" }
-            elseif (($null -ne $body.nozzles -or $null -ne $bcc) -and -not ([string]$body.record_id).Trim()) { $why = "record_id is required with nozzles or bottom_camera_center - they must name the measurement they came from" }
-            elseif ($null -ne $body.datum_id -and -not ($body.datum_id -is [string])) { $why = "datum_id must be text" }
-            elseif ($null -ne $body.nozzles -and -not ($body.nozzles -is [System.Management.Automation.PSCustomObject])) { $why = "nozzles must be an object keyed by nozzle number" }
-            elseif ($null -ne $bcc -and -not ((Test-FiniteNumber $bcc.x_mm 1000) -and (Test-FiniteNumber $bcc.y_mm 1000))) { $why = "bottom_camera_center needs x_mm and y_mm as finite numbers within 1000 mm" }
-            elseif ($null -ne $tl -and -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) { $why = "top_link needs x_mm and y_mm as finite numbers within 1000 mm" }
-            elseif ($null -ne $tl -and $null -ne $tl.source -and -not ($tl.source -is [string])) { $why = "top_link source must be text" }
-            if (-not $why -and $null -ne $body.nozzles) {
-                $seen = @()
-                foreach ($p in @($body.nozzles.PSObject.Properties)) {
-                    $k = $p.Name
-                    $v = $p.Value
-                    if ($k -notmatch '^[0-9]{1,2}$' -or [int]$k -lt 1 -or [int]$k -gt 12) { $why = "nozzle '$k' is not 1..12"; break }
-                    $nn = [int]$k
-                    if ($nn -gt $headCfg.nozzle_count -or -not $nozzleLetters.ContainsKey($nn)) { $why = "nozzle $nn is not fitted"; break }
-                    if ($seen -contains $nn) { $why = "nozzle $nn is listed twice"; break }
-                    $seen += $nn
-                    if (-not ($v -is [System.Management.Automation.PSCustomObject])) { $why = "nozzle $nn has no values"; break }
-                    if (-not ((Test-FiniteNumber $v.offset_x_mm 1000) -and (Test-FiniteNumber $v.offset_y_mm 1000))) { $why = "nozzle $nn offset_x_mm / offset_y_mm must be finite numbers within 1000 mm"; break }
-                    if ($nn -eq 1 -and -not ((Test-FiniteNumber $v.offset_x_mm 0) -and (Test-FiniteNumber $v.offset_y_mm 0))) { $why = "nozzle 1 offset must be 0 - the imprint goes to top_link"; break }
-                    if ($null -ne $v.focus_z_steps -and -not ((Test-FiniteNumber $v.focus_z_steps $maxFocus) -and [double]$v.focus_z_steps -ge 0)) { $why = "nozzle $nn focus_z_steps must be 0.." + $maxFocus + " (z_max_down_mm x z_pulses_per_mm)"; break }
-                    if ($null -ne $v.wobble_um -and -not ((Test-FiniteNumber $v.wobble_um 1000) -and [double]$v.wobble_um -ge 0)) { $why = "nozzle $nn wobble_um must be 0..1000"; break }
-                    if ($null -ne $v.wobble_phase_deg -and -not (Test-FiniteNumber $v.wobble_phase_deg 360)) { $why = "nozzle $nn wobble_phase_deg must be within 360"; break }
-                    if ($null -ne $v.offset_source -and -not ($v.offset_source -is [string])) { $why = "nozzle $nn offset_source must be text"; break }
-                    $items += , @($nn, $v)
-                }
-            }
-            if (-not $why -and $items.Count -eq 0 -and $null -eq $bcc -and $null -eq $tl) { $why = "nothing to apply (no nozzles, bottom_camera_center or top_link)" }
-            if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
-
-            $rd = Read-CalibFile
-            if ($rd.problem) { Send-Refusal ("Offsets not applied: " + $rd.problem); continue }
-            if (-not $rd.exists) { Send-Refusal "Offsets not applied: there is no nozzle-calibration.json yet - open the calibration tab once so it is created"; continue }
-            $data = $rd.data
-            [void](Convert-CalibToNozzle1Frame $data)
-            $now = (Get-Date).ToUniversalTime()
-            $stamp = $now.ToString("yyyy-MM-dd'T'HH:mm", [Globalization.CultureInfo]::InvariantCulture)
-            $rid = $null
-            if (([string]$body.record_id).Trim()) { $rid = ([string]$body.record_id).Trim() }
-            $did = $null
-            if ($body.datum_id) { $did = [string]$body.datum_id }
-            $applied = @()
-            foreach ($it in $items) {
-                $nn = $it[0]
-                $v = $it[1]
-                $e = $data.nozzles."$nn"
-                if ($null -eq $e) {
-                    $e = [pscustomobject][ordered]@{ id = $nn; letter = $nozzleLetters[$nn]; tip_type = "unknown"; calibrated = $false }
-                    Add-Member -InputObject $data.nozzles -NotePropertyName "$nn" -NotePropertyValue $e -Force
-                }
-                $src = $(if ($v.offset_source) { [string]$v.offset_source } else { "bottom camera, vision calibration " + $rid })
-                $set = [ordered]@{ offset_x_mm = [double]$v.offset_x_mm; offset_y_mm = [double]$v.offset_y_mm; offset_source = $src; certified_0201 = $false; last_cal = $stamp }
-                if ($null -ne $v.focus_z_steps) {
-                    $set.focus_z_steps = [int][Math]::Round([double]$v.focus_z_steps)
-                    $set.calibrated = $true
-                }
-                if ($null -ne $v.wobble_um) { $set.wobble_um = [double]$v.wobble_um }
-                if ($null -ne $v.wobble_phase_deg) { $set.wobble_phase_deg = [double]$v.wobble_phase_deg }
-                foreach ($k in $set.Keys) { Add-Member -InputObject $e -NotePropertyName $k -NotePropertyValue $set[$k] -Force }
-                $applied += $nn
-            }
-            if ($null -ne $bcc) {
-                Add-Member -InputObject $data -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
-                    x_mm = [double]$bcc.x_mm; y_mm = [double]$bcc.y_mm; set_by_operator = $true; frame = "nozzle_1"; datum_id = $did; source = $rid
-                }) -Force
-            }
-            if ($null -ne $tl) {
-                $tsrc = $(if ($tl.source) { [string]$tl.source } elseif ($rid) { $rid } else { $null })
-                Add-Member -InputObject $data -NotePropertyName top_link -NotePropertyValue ([ordered]@{ x_mm = [double]$tl.x_mm; y_mm = [double]$tl.y_mm; source = $tsrc }) -Force
-            }
-            Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
-            # A top_link sent alone carries no record: the last record that did stays named.
-            if ($rid) { Add-Member -InputObject $data -NotePropertyName last_record_id -NotePropertyValue $rid -Force }
-            Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue $now.ToString("o") -Force
-            $why = Write-CalibFile $data
-            if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
-            $parts = @()
-            if ($applied.Count) { $parts += ("nozzle(s) " + ($applied -join ", ")) }
-            if ($null -ne $bcc) { $parts += "bottom camera centre" }
-            if ($null -ne $tl) { $parts += "top_link" }
-            $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" })
-            Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; message = $machineState.last }
-            continue
-        }
-
-        # 24. API: Move Nozzle over Bottom Fly Camera
-        # Target = bottom_camera_center - the nozzle's offset, both in the nozzle_1 frame.
-        # ⚠ Refused, never clamped: until 2026-10-18 a target outside the soft limits was moved
-        # to the nearest edge, which puts the nozzle BESIDE the camera - and a calibrated nozzle
-        # is then lowered onto whatever is there. And there is no nominal 20 mm pitch to fall
-        # back on any more: a nozzle with no offset in the file is refused by name.
-        # ⚠ A calibrated nozzle is lowered here on its own, open loop: Z height is a belief (the
-        # head board acknowledges nothing), and the E-stop is single-channel and needs a person -
-        # no EDM, no guard interlock.
-        if ($urlPath -eq "/api/calibration/move-to-bottom-cam") {
-            $noz = [int]($request.QueryString["nozzle"])
-            if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }
-            if (-not (Test-GantryReady)) { continue }
-            Sync-Hardware-State
-
-            $rd = Read-CalibFile
-            if ($rd.problem) { Send-Refusal $rd.problem; continue }
-            $cdata = $rd.data
-            $cam = $null
-            if ($cdata) { $cam = $cdata.bottom_camera_center }
-            if (-not $cam -or $cam.set_by_operator -ne $true -or -not ((Test-FiniteNumber $cam.x_mm 1000) -and (Test-FiniteNumber $cam.y_mm 1000))) { Send-Refusal "Bottom camera centre not set by the operator yet - jog nozzle 1 over the camera and press 'set camera centre'"; continue }
-            $nz = $cdata.nozzles."$noz"
-            if (-not $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) { Send-Refusal "Nozzle $noz has no offset in nozzle-calibration.json"; continue }
-            $zSteps = [int]$nz.focus_z_steps
-            $nozCalibrated = ($nz.calibrated -eq $true)
-
-            # Target gantry position so Nozzle i is over bottom camera
-            $targetGantryX = [double]$cam.x_mm - [double]$nz.offset_x_mm
-            $targetGantryY = [double]$cam.y_mm - [double]$nz.offset_y_mm
-            if ($targetGantryX -lt $cal.x_min_safe_mm -or $targetGantryX -gt $cal.x_max_safe_mm -or $targetGantryY -lt $cal.y_min_safe_mm -or $targetGantryY -gt $cal.y_max_safe_mm) {
-                Send-Refusal ("Bottom-camera position for nozzle $noz (X=" + [Math]::Round($targetGantryX, 3) + ", Y=" + [Math]::Round($targetGantryY, 3) + ") is outside the soft limits - re-measure the nozzle offsets (step 3)")
+                Add-Member -InputObject $data -NotePropertyName offset_frame -NotePropertyValue "nozzle_1" -Force
+                # A top_link sent alone carries no record: the last record that did stays named.
+                if ($rid) { Add-Member -InputObject $data -NotePropertyName last_record_id -NotePropertyValue $rid -Force }
+                Add-Member -InputObject $data -NotePropertyName last_updated -NotePropertyValue $now.ToString("o") -Force
+                $why = Write-CalibFile $data
+                if ($why) { Send-Refusal ("Offsets not applied: " + $why); continue }
+                $parts = @()
+                if ($applied.Count) { $parts += ("nozzle(s) " + ($applied -join ", ")) }
+                if ($null -ne $bcc) { $parts += "bottom camera centre" }
+                if ($null -ne $tl) { $parts += "top_link" }
+                $machineState.last = "Offsets applied to nozzle-calibration.json: " + ($parts -join ", ") + $(if ($rid) { " (record " + $rid + ")" } else { "" })
+                Send-Json @{ success = $true; nozzles = $applied; bottom_camera_center = ($null -ne $bcc); top_link = ($null -ne $tl); record_id = $rid; message = $machineState.last }
                 continue
             }
-            $safeX = $targetGantryX
-            $safeY = $targetGantryY
 
-            $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($safeX - [double]$machineState.x), [Math]::Abs($safeY - [double]$machineState.y)))
-            if ($why) { Send-Refusal $why; continue }
+            # 24. API: Move Nozzle over Bottom Fly Camera
+            # Target = bottom_camera_center - the nozzle's offset, both in the nozzle_1 frame.
+            # ⚠ Refused, never clamped: until 2026-10-18 a target outside the soft limits was moved
+            # to the nearest edge, which puts the nozzle BESIDE the camera - and a calibrated nozzle
+            # is then lowered onto whatever is there. And there is no nominal 20 mm pitch to fall
+            # back on any more: a nozzle with no offset in the file is refused by name.
+            # ⚠ A calibrated nozzle is lowered here on its own, open loop: Z height is a belief (the
+            # head board acknowledges nothing), and the E-stop is single-channel and needs a person -
+            # no EDM, no guard interlock.
+            if ($urlPath -eq "/api/calibration/move-to-bottom-cam") {
+                $noz = [int]($request.QueryString["nozzle"])
+                if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }
+                if (-not (Test-GantryReady)) { continue }
+                Sync-Hardware-State
 
-            $moved = $true
-            $bcStopped = $false
-            if ($true) {
-                $curX = [double]$machineState.x
-                $curY = [double]$machineState.y
-                $deltaX = $safeX - $curX
-                $deltaY = $safeY - $curY
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                $cdata = $rd.data
+                $cam = $null
+                if ($cdata) { $cam = $cdata.bottom_camera_center }
+                if (-not $cam -or $cam.set_by_operator -ne $true -or -not ((Test-FiniteNumber $cam.x_mm 1000) -and (Test-FiniteNumber $cam.y_mm 1000))) { Send-Refusal "Bottom camera centre not set by the operator yet - jog nozzle 1 over the camera and press 'set camera centre'"; continue }
+                $nz = $cdata.nozzles."$noz"
+                if (-not $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) { Send-Refusal "Nozzle $noz has no offset in nozzle-calibration.json"; continue }
+                $zSteps = [int]$nz.focus_z_steps
+                $nozCalibrated = ($nz.calibrated -eq $true)
 
-                if ([Math]::Abs($deltaX) -gt 0.005) {
-                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
-                    Set-GantryProfile 0 300
-                    Zmc-Exec "MOVE($pulsesX)"
+                # Target gantry position so Nozzle i is over bottom camera
+                $targetGantryX = [double]$cam.x_mm - [double]$nz.offset_x_mm
+                $targetGantryY = [double]$cam.y_mm - [double]$nz.offset_y_mm
+                if ($targetGantryX -lt $cal.x_min_safe_mm -or $targetGantryX -gt $cal.x_max_safe_mm -or $targetGantryY -lt $cal.y_min_safe_mm -or $targetGantryY -gt $cal.y_max_safe_mm) {
+                    Send-Refusal ("Bottom-camera position for nozzle $noz (X=" + [Math]::Round($targetGantryX, 3) + ", Y=" + [Math]::Round($targetGantryY, 3) + ") is outside the soft limits - re-measure the nozzle offsets (step 3)")
+                    continue
                 }
-                if ([Math]::Abs($deltaY) -gt 0.005) {
-                    $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
-                    Set-GantryProfile 1 160
-                    Zmc-Exec "MOVE($pulsesY)"
-                }
-                # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
-                # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
-                # here, before the light or the nozzle is touched. ⚠ Not a safety function; the
-                # standing residuals are the ones stated at /api/park.
-                $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
-                $moved = ($bcErr -eq "")
-                $bcStopped = ($script:idleWaitOutcome -eq "stopped")
-            }
+                $safeX = $targetGantryX
+                $safeY = $targetGantryY
 
-            if (-not $moved -and $bcStopped) { Send-Json $machineState; continue }
-            if (-not $moved) {
-                Enter-SafeState "Gantry did not reach the bottom camera within 20 s" "move_timeout"
+                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($safeX - [double]$machineState.x), [Math]::Abs($safeY - [double]$machineState.y)))
+                if ($why) { Send-Refusal $why; continue }
+
+                $moved = $true
+                $bcStopped = $false
+                if ($true) {
+                    $curX = [double]$machineState.x
+                    $curY = [double]$machineState.y
+                    $deltaX = $safeX - $curX
+                    $deltaY = $safeY - $curY
+
+                    if ([Math]::Abs($deltaX) -gt 0.005) {
+                        $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
+                        Set-GantryProfile 0 300
+                        Zmc-Exec "MOVE($pulsesX)"
+                    }
+                    if ([Math]::Abs($deltaY) -gt 0.005) {
+                        $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
+                        Set-GantryProfile 1 160
+                        Zmc-Exec "MOVE($pulsesY)"
+                    }
+                    # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
+                    # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
+                    # here, before the light or the nozzle is touched. ⚠ Not a safety function; the
+                    # standing residuals are the ones stated at /api/park.
+                    $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
+                    $moved = ($bcErr -eq "")
+                    $bcStopped = ($script:idleWaitOutcome -eq "stopped")
+                }
+
+                if (-not $moved -and $bcStopped) { Send-Json $machineState; continue }
+                if (-not $moved) {
+                    Enter-SafeState "Gantry did not reach the bottom camera within 20 s" "move_timeout"
+                    Send-Json $machineState
+                    continue
+                }
+
+                # Turn on Bottom Camera Red Ring LED (10190q to Gantry board)
+                Send-Gantry-Udp "10190q"
+                $machineState.lights.lower = $true
+
+                # Lower the nozzle to the focal plane only for a nozzle whose focus height was
+                # actually set by the operator; an uncalibrated nozzle stays where it is.
+                $letter = $nozzleLetters[$noz].ToUpper()
+                if ($nozCalibrated) {
+                    # The wire command is relative: move by the difference to the focus height.
+                    $why = Move-NozzleZ $noz ($zSteps - [int]$machineState.z_heights["z_$noz"])
+                    if ($why) {
+                        $machineState.last = "Positioned Nozzle $noz above Bottom Camera - Z NOT lowered: $why"
+                    } else {
+                        $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera (Z=$zSteps steps, LED=ON)"
+                    }
+                } else {
+                    $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera - Z NOT lowered (nozzle not calibrated)"
+                }
+                Sync-Hardware-State
                 Send-Json $machineState
                 continue
             }
 
-            # Turn on Bottom Camera Red Ring LED (10190q to Gantry board)
-            Send-Gantry-Udp "10190q"
-            $machineState.lights.lower = $true
+            # 25. API: Set Bottom Camera Center Reference
+            # The gantry position with NOZZLE 1 centred over the bottom camera: already the nozzle_1
+            # frame's bottom_camera_center, so the meaning is unchanged. What changed 2026-10-18:
+            # it refuses when there is no file, or one it cannot read, instead of writing a file
+            # holding nothing but the centre over it; and it assigns through Add-Member, because
+            # assigning a property a parsed file does not have throws.
+            if ($urlPath -eq "/api/calibration/set-cam-center") {
+                $curX = [double]$machineState.x
+                $curY = [double]$machineState.y
 
-            # Lower the nozzle to the focal plane only for a nozzle whose focus height was
-            # actually set by the operator; an uncalibrated nozzle stays where it is.
-            $letter = $nozzleLetters[$noz].ToUpper()
-            if ($nozCalibrated) {
-                # The wire command is relative: move by the difference to the focus height.
-                $why = Move-NozzleZ $noz ($zSteps - [int]$machineState.z_heights["z_$noz"])
-                if ($why) {
-                    $machineState.last = "Positioned Nozzle $noz above Bottom Camera - Z NOT lowered: $why"
-                } else {
-                    $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera (Z=$zSteps steps, LED=ON)"
-                }
+                if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
+                $rd = Read-CalibFile
+                if ($rd.problem) { Send-Refusal $rd.problem; continue }
+                $cdata = $rd.data
+                if (-not $cdata) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
+                [void](Convert-CalibToNozzle1Frame $cdata)
+                Add-Member -InputObject $cdata -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
+                    x_mm = $curX; y_mm = $curY; set_by_operator = $true; frame = "nozzle_1"; datum_id = $machineState.datum_id
+                }) -Force
+                Add-Member -InputObject $cdata -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
+                $why = Write-CalibFile $cdata
+                if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
+
+                $machineState.last = "Bottom Camera Center set to current Gantry position: X=$curX, Y=$curY mm"
+                Send-Json @{ success = $true; x_mm = $curX; y_mm = $curY }
+                continue
+            }
+
+            # 26. Serve Static Web Files (HTML, JS, CSS, CSV)
+            $filePath = $null
+            if ($urlPath -eq "/" -or $urlPath -eq "/studio" -or $urlPath -eq "/index.html") {
+                $filePath = Join-Path $webuiDir "index.html"
+            } elseif ($urlPath -eq "/console") {
+                $filePath = Join-Path $webuiDir "operator-console.html"
+            } elseif ($urlPath -eq "/legacy") {
+                $filePath = Join-Path $webuiDir "placement-studio.html"
             } else {
-                $machineState.last = "Positioned Nozzle $noz ($letter) above Bottom Camera - Z NOT lowered (nozzle not calibrated)"
+                $cleanRel = $urlPath.TrimStart("/").Replace("/", "\")
+                $candidate = Join-Path $webuiDir $cleanRel
+                if (Test-Path $candidate) {
+                    $filePath = $candidate
+                }
             }
-            Sync-Hardware-State
-            Send-Json $machineState
-            continue
-        }
 
-        # 25. API: Set Bottom Camera Center Reference
-        # The gantry position with NOZZLE 1 centred over the bottom camera: already the nozzle_1
-        # frame's bottom_camera_center, so the meaning is unchanged. What changed 2026-10-18:
-        # it refuses when there is no file, or one it cannot read, instead of writing a file
-        # holding nothing but the centre over it; and it assigns through Add-Member, because
-        # assigning a property a parsed file does not have throws.
-        if ($urlPath -eq "/api/calibration/set-cam-center") {
-            $curX = [double]$machineState.x
-            $curY = [double]$machineState.y
-
-            if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session"; continue }
-            $rd = Read-CalibFile
-            if ($rd.problem) { Send-Refusal $rd.problem; continue }
-            $cdata = $rd.data
-            if (-not $cdata) { Send-Refusal "No calibration file yet - open the calibration tab once so it is created"; continue }
-            [void](Convert-CalibToNozzle1Frame $cdata)
-            Add-Member -InputObject $cdata -NotePropertyName bottom_camera_center -NotePropertyValue ([ordered]@{
-                x_mm = $curX; y_mm = $curY; set_by_operator = $true; frame = "nozzle_1"; datum_id = $machineState.datum_id
-            }) -Force
-            Add-Member -InputObject $cdata -NotePropertyName last_updated -NotePropertyValue ((Get-Date).ToString("o")) -Force
-            $why = Write-CalibFile $cdata
-            if ($why) { Send-Refusal ("Calibration not saved: " + $why); continue }
-
-            $machineState.last = "Bottom Camera Center set to current Gantry position: X=$curX, Y=$curY mm"
-            Send-Json @{ success = $true; x_mm = $curX; y_mm = $curY }
-            continue
-        }
-
-        # 26. Serve Static Web Files (HTML, JS, CSS, CSV)
-        $filePath = $null
-        if ($urlPath -eq "/" -or $urlPath -eq "/studio" -or $urlPath -eq "/index.html") {
-            $filePath = Join-Path $webuiDir "index.html"
-        } elseif ($urlPath -eq "/console") {
-            $filePath = Join-Path $webuiDir "operator-console.html"
-        } elseif ($urlPath -eq "/legacy") {
-            $filePath = Join-Path $webuiDir "placement-studio.html"
-        } else {
-            $cleanRel = $urlPath.TrimStart("/").Replace("/", "\")
-            $candidate = Join-Path $webuiDir $cleanRel
-            if (Test-Path $candidate) {
-                $filePath = $candidate
+            if ($filePath -and (Test-Path $filePath)) {
+                $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
+                $mime = switch ($ext) {
+                    ".html" { "text/html; charset=utf-8" }
+                    ".js"   { "application/javascript; charset=utf-8" }
+                    ".css"  { "text/css; charset=utf-8" }
+                    ".json" { "application/json; charset=utf-8" }
+                    ".csv"  { "text/csv; charset=utf-8" }
+                    default { "application/octet-stream" }
+                }
+                $response.ContentType = $mime
+                $contentBytes = [System.IO.File]::ReadAllBytes($filePath)
+                $response.ContentLength64 = $contentBytes.Length
+                $response.OutputStream.Write($contentBytes, 0, $contentBytes.Length)
+                $response.Close()
+                continue
             }
-        }
 
-        if ($filePath -and (Test-Path $filePath)) {
-            $ext = [System.IO.Path]::GetExtension($filePath).ToLower()
-            $mime = switch ($ext) {
-                ".html" { "text/html; charset=utf-8" }
-                ".js"   { "application/javascript; charset=utf-8" }
-                ".css"  { "text/css; charset=utf-8" }
-                ".json" { "application/json; charset=utf-8" }
-                ".csv"  { "text/csv; charset=utf-8" }
-                default { "application/octet-stream" }
-            }
-            $response.ContentType = $mime
-            $contentBytes = [System.IO.File]::ReadAllBytes($filePath)
-            $response.ContentLength64 = $contentBytes.Length
-            $response.OutputStream.Write($contentBytes, 0, $contentBytes.Length)
+            # 404
+            $response.StatusCode = 404
+            $msg = [System.Text.Encoding]::UTF8.GetBytes("Not Found: $urlPath")
+            $response.OutputStream.Write($msg, 0, $msg.Length)
             $response.Close()
-            continue
+
+        } catch {
+            $journalError = $_
+            try {
+                $response.StatusCode = 500
+                $err = [System.Text.Encoding]::UTF8.GetBytes("Server Error: $_")
+                $response.OutputStream.Write($err, 0, $err.Length)
+                $response.Close()
+            } catch {}
+            Write-JournalException $journalError ([string]$script:journalRoute) $(if ($script:journalRoute) { [string]$method } else { "" })
+            # Plan step 7: a request that failed while a run is active leaves a machine nobody has
+            # checked, so it is stopped as a cycle fault. No run exists in this build, so it is not reached.
+            if (Test-RunActive) { try { [void](Invoke-Stop ("server error in " + [string]$script:journalRoute) 'cycle_fault') } catch {} }
         }
+    }
 
-        # 404
-        $response.StatusCode = 404
-        $msg = [System.Text.Encoding]::UTF8.GetBytes("Not Found: $urlPath")
-        $response.OutputStream.Write($msg, 0, $msg.Length)
-        $response.Close()
-
+    # The tick: after every request taken in this pass. A failure in it is recorded, and the loop goes on.
+    $script:journalRoute = ""
+    try {
+        Invoke-MachineTick
     } catch {
-        $journalError = $_
-        try {
-            $response.StatusCode = 500
-            $err = [System.Text.Encoding]::UTF8.GetBytes("Server Error: $_")
-            $response.OutputStream.Write($err, 0, $err.Length)
-            $response.Close()
-        } catch {}
-        Write-JournalException $journalError ([string]$script:journalRoute) $(if ($script:journalRoute) { [string]$method } else { "" })
+        try { Write-JournalException $_ "" "" } catch {}
     }
 }
 # With what Test-JournalRate still held back, so no ZMC execute error or cross-origin request

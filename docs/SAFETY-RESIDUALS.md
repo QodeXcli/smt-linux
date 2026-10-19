@@ -2074,3 +2074,41 @@ proven to reach the head board's Z lifts.
 - ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is
   no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
   travel limit; racking (Y1 against Y2) is undetected; a Z height is a belief.
+
+## 2026-10-19 (step 7) — the request loop takes every waiting request, serves STOP first, and ticks between passes
+
+### What was wrong
+- The request loop took one request at a time (`GetContext`). A STOP that had arrived behind other
+  requests was served after them, in arrival order, and the loop had no periodic work of its own:
+  it ran only when a request arrived.
+
+### What changed
+- Each pass waits up to 50 ms for a request, then takes every request that has already arrived (up
+  to 32). A STOP or a disarm is placed first, the rest keep their arrival order, and the loop serves
+  them in that order (`Get-ReadyRequests`).
+- `Test-StopRequested` takes a request that the pass has taken but not yet served before it takes
+  one from the listener. A request that queued behind a long handler is therefore refused as busy
+  by that handler's wait, as it was before this change, and is not run after the handler.
+- `Invoke-MachineTick` runs once per pass, after the requests and never inside one. It is empty in
+  this build. A failure in it is recorded and the loop goes on.
+- A request that throws is answered 500. If a run is active, it is also stopped as a cycle fault.
+  No run is active in this build (`Test-RunActive` is false), so that stop is not reached.
+- A failure taking a request from the listener is recorded, and the pass sleeps 50 ms before it
+  tries again.
+
+### What this does not change
+- The stop core is unchanged: its frames, `RAPIDSTOP(2)` and the 300 ms wait before `WDOG=0` are as
+  they were, so a STOP's answer comes after that wait, as in the entry above.
+- A STOP that arrives after a pass has taken its batch is served by the next pass, or by a wait that
+  is running. A pass takes at most 32 requests.
+- Supervision is not in this step. The tick is empty until production-cycle plan step 9.
+
+### ⚠ Residuals
+- ⚠ **A handler that does not watch for STOP still holds the server's one thread until it returns.**
+  Requests queued behind it are answered only after it, or refused busy by a wait that watches.
+  The STOP is served first only among the requests taken together.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is
+  no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+  travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; a Z
+  height is a belief; and no software stop is known to reach a head Z lift (the effect of `106r` is
+  unproven).

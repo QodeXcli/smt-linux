@@ -12,3 +12,7 @@ __pycache__/
 # Calibration records written by camera_service.py on the machine PC (vision_session.Store):
 # immutable records, their samples and active.json - machine data, not source.
 /vision-cal/
+
+# The journal's data root (docs/JOURNAL.md): spool files, smt.db and its backups. Machine data,
+# not source. SMT_DATA_ROOT can move it out of the code folder.
+/data/

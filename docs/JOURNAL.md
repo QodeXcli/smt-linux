@@ -7,20 +7,23 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 6**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 7**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
 corruption recovery; in the server, the fix the server's recording stands on:
 `Enter-SafeState` prints its lines to the console instead of returning them (*The server's
-SAFE STATE line*); and the server's own record: from step 5, `webui-server.ps1` writes its
+SAFE STATE line*); the server's own record: from step 5, `webui-server.ps1` writes its
 stops, safe states, refusals, arm, datum, homing and head-reset results, ZMC connects and link
 losses, internal errors and its start to a spool file from a worker runspace, and from step 6
 its settings and calibration changes, job saves, production-counter resets, ZMC commands
-answered with an error, cross-origin refusals and its usage counts (*What the server records*).
-No process runs the store yet, so that spool reaches `smt.db` only when the store is
-run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write no
-spool yet. Steps 4 to 6 are the ones that change what runs on the machine. Step 4 changed
+answered with an error, cross-origin refusals and its usage counts (*What the server records*);
+and, from step 7, the journal service (`journal_service.py`), the one process that writes the
+database, with its API on 127.0.0.1:8083, its config watcher, its vision-cal index, its health
+report and its scheduled backups (*The journal service*).
+Nothing starts the service or the store yet, so that spool reaches `smt.db` only when one of
+them is run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write
+no spool yet. Steps 4 to 6 are the ones that change what runs on the machine. Step 4 changed
 where two lines are printed and, in a path that is dormant while no encoder is wired, what
 `Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
 every refusal and every answer are unchanged, and the one thing the server sends that it did
@@ -28,9 +31,9 @@ not send before is a read-only `?WDOG` query at start, recorded and never acted 
 adds recording only, in the same way: it sends nothing new, and every answer and return value
 is unchanged; beyond recording, the one thing it does that the server did not do before is
 read `production-counters.json` once more when the counters are reset, to record what they
-were. A backup
-or a rebuild can be run by hand from the command line. The journal service, the other
-producers and the page arrive in later steps.
+were. Step 7 changes nothing that runs on the machine. A backup or a rebuild can be run by
+hand from the command line (*The command line*). The launcher's start of the service, the
+page's writes and the other producers arrive in later steps.
 
 ## ⚠ A record, not a safety function
 
@@ -77,11 +80,13 @@ the ZMC is not connected, and keeps no answer when it is, so a `safe_state` row 
 that the drives went off, and its title does not say so. The test fails on a kind or cause
 title that claims a drive off, an axis stopped or a frame sent.
 
-"Written by" is the producer the plan assigns. **What exists after step 6**: the store's
-derived events, `production.record`, the store's own `backup.done`, `backup.failed` and
-`db.recovered`, and the server's kinds, marked *(step 5)* or *(step 6)* below (*What the server
-records*). Every row that names the server is now written by it; the launcher, the journal
-service and the page start writing in later steps.
+"Written by" is the producer the plan assigns. **What is written today** is the store's
+derived events, `production.record`, `backup.done`, `backup.failed` and `db.recovered` (steps 2
+and 3); the server's kinds, marked *(step 5)* or *(step 6)* below (*What the server records*);
+and, from step 7, the journal service's own `journal.start`, `spool.close`, `config.file_changed`
+and `config.values_lost`. The service also relays what the page posts (`measurement`, `run.*`,
+`note`, `maintenance.action`, `setting.changed`), but the page posts nothing yet. The launcher and
+the page start writing in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -106,13 +111,13 @@ service and the page start writing in later steps.
 | `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)* |
 | `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server: `Write-CalibFile` *(step 6)* |
 | `job.saved` | config | info | برنامهٔ برد ذخیره شد | server: `/api/job/save` *(step 6)* |
-| `setting.changed` | config | info | تنظیم سوابق عوض شد | journal service |
-| `run.start` | run | info | اجرا شروع شد | page |
-| `run.paused` | run | info | اجرا مکث کرد | page |
-| `run.end` | run | info | پایان اجرا | page |
+| `setting.changed` | config | info | تنظیم سوابق عوض شد | page, through the journal service (`/api/settings`) |
+| `run.start` | run | info | اجرا شروع شد | page, through the journal service (`/api/page-event`) |
+| `run.paused` | run | info | اجرا مکث کرد | page, through the journal service |
+| `run.end` | run | info | پایان اجرا | page, through the journal service |
 | `production.record` | run | info | اجرا تمام و ثبت شد | the server's `production-log.jsonl`, read by the store (this step) |
 | `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server: `/api/production/reset-counters`, with the counters it replaced *(step 6)* |
-| `measurement` | measurement | info | اندازه‌گیری | page |
+| `measurement` | measurement | info | اندازه‌گیری | page, through the journal service (`/api/measurements`) |
 | `maintenance.action` | maintenance | info | کار نگهداری یا صفر کردن شمارنده | page, through the journal service |
 | `counters` | maintenance | info | شمارش فرمان‌های فرستاده‌شده | server's journal worker, every 10 s when non-empty and with a stop or a safe state *(step 5; counts COMMANDS from step 6)* |
 | `note` | note | info | یادداشت | page, through the journal service |
@@ -121,7 +126,7 @@ service and the page start writing in later steps.
 | `server.exception` | system | warning | خطای داخلی سرور (HTTP 500) | server: the loop's 500 answer *(step 5)* |
 | `launcher.start` | system | info | SMT Studio باز شد | launcher |
 | `launcher.session_end` | system | info | SMT Studio بسته شد | launcher, with the disarm POST's result |
-| `journal.start` | system | info | سرویس سوابق شروع به کار کرد | journal service |
+| `journal.start` | system | info | سرویس سوابق شروع به کار کرد | journal service, the first line of its spool (step 7) |
 | `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5) |
 | `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
@@ -129,9 +134,9 @@ service and the page start writing in later steps.
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
 | `session.ended_armed` | system | warning | جلسهٔ سرور در حالت ARM تمام شد | the store (derived) |
-| `backup.done` | system | info | پشتیبان سالم گرفته شد | `journal_store.backup_now`, through the journal's spool (this step) |
-| `backup.failed` | system | warning | پشتیبان گرفته نشد | `journal_store.backup_now`, one per failed stage (this step) |
-| `db.recovered` | system | warning | بانک سوابق بازسازی شد | `journal_store.recover`, after a restore or a rebuild (this step) |
+| `backup.done` | system | info | پشتیبان سالم گرفته شد | `journal_store.backup_now`, through the journal's spool (step 3) |
+| `backup.failed` | system | warning | پشتیبان گرفته نشد | `journal_store.backup_now`, one per failed stage (step 3) |
+| `db.recovered` | system | warning | بانک سوابق بازسازی شد | `journal_store.recover`, after a restore or a rebuild (step 3) |
 
 Adjustments the store makes to a kind's row:
 
@@ -215,8 +220,9 @@ The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another fold
 | `journal.lock` | held by the one process that writes `smt.db` | never; the lock, not the file, is what counts |
 | `<code folder>\production-log.jsonl` | the server's own run log, read in place (source `code:production-log.jsonl`) | never by the journal |
 
-The journal service (a later step) takes the daily backups on its schedule; until then
-`python journal_store.py --backup-now` takes one by hand.
+The journal service takes a backup when the newest verified one is older than 20 hours, and
+`/api/backup/now` takes one at once. With SMT Studio closed, `python journal_store.py
+--backup-now` takes one by hand.
 
 ## The spool format (v1)
 
@@ -262,8 +268,8 @@ fsynced, and that, not a row in the database, is what "recorded" means.
 
 ## How the store reads the spools
 
-`journal_store.ingest_once(conn, data_root, code_root)` is one pass (the journal service will
-call it every 250 ms). For every spool file in name order, then `production-log.jsonl`:
+`journal_store.ingest_once(conn, data_root, code_root)` is one pass (the journal service calls
+it every 250 ms). For every spool file in name order, then `production-log.jsonl`:
 
 1. Read at most 4 MB after the file's cursor, up to the last LF. A torn tail waits for its
    newline. A single line longer than that is read on to its end; one over 1 MB goes to
@@ -361,8 +367,8 @@ each says why and what clears it, and none disables a button.
 
 The query functions only read, so they run on a read-only connection
 (`journal_store.read_only_connection(path)`: `mode=ro` and `query_only`). They are what the
-journal service's API serves in a later step. A filter that makes no sense raises `ValueError`,
-which the API is to answer with HTTP 400. Times are UTC epoch milliseconds, and every row also
+journal service's API serves (*The API*). A filter that makes no sense raises `ValueError`,
+which the API answers with HTTP 400 `bad_request`. Times are UTC epoch milliseconds, and every row also
 carries its Jalali date, its Tehran time and its UTC time.
 
 | function | returns | the plan's endpoint |
@@ -484,8 +490,9 @@ keeps its last 14. The backup just taken, pre-migration backups and any other fi
 removed; a `.part` left by a crash, of a backup or of its sidecar, goes after an hour. Spool
 files are never deleted in v1.
 
-The journal service takes a backup on its own schedule in a later step. Until then
-`python journal_store.py --backup-now` takes one by hand.
+The journal service takes a backup on its own schedule (*The journal service*) and on
+`/api/backup/now`. With SMT Studio closed, `python journal_store.py --backup-now` takes one by
+hand.
 
 ## Corruption and recovery
 
@@ -508,19 +515,282 @@ growing meanwhile.
 With no usable backup, a new database is built from every spool file and `production-log.jsonl`,
 and the banner is `db_rebuilt`. The rows are the same as before, though they may be numbered in
 another order. The vision-cal index (`vcal_record`) belongs to the journal service, which reads
-`vision-cal\` itself in a later step.
+every record in `vision-cal\records\` again after a recovery.
 
 Recovery is exact only while the spool files are kept, and v1 never deletes them.
+
+## The journal service: `journal_service.py`
+
+The one process that writes `smt.db` while SMT Studio runs, and the API the page reads from and
+posts to. Standard library only. It never imports `vision_core` (cv2, numpy), never talks to the
+machine, the ZMC or the vendor boards, and cannot block or slow the PowerShell server, which is
+a separate process that only appends its own spool files. It is a record like the rest of the
+journal: it stops nothing, prevents nothing and detects nothing in time, and every residual in
+*A record, not a safety function* stands.
+
+Nothing starts it yet; the launcher will, in a later step. Until the server, the launcher and the
+page write their spools (later steps too), it records its own events, the configuration files
+and the vision-cal records. Run it by hand from the code folder:
+
+```
+python journal_service.py                      the service on 127.0.0.1:8083, until it is stopped
+python journal_service.py --once               read everything there is into smt.db, then exit
+C:\Python314\python.exe journal_service.py     the same on the machine PC
+```
+
+| option | default | what |
+|---|---|---|
+| `--data-root DIR` | `SMT_DATA_ROOT`, else `<code folder>\data\` | the data folder |
+| `--code-root DIR` | the folder `journal_service.py` is in | where the watched files, `vision-cal\` and `production-log.jsonl` are |
+| `--port N` | 8083 | `0` picks a free port (the tests) |
+| `--once` | | open the database (recovering a damaged one), look at the watched files and the vision-cal records once, ingest until nothing is left, close its spool and exit |
+| `--lock-wait S` | 5 | how long to keep trying for `journal.lock` before exiting 3 |
+
+`SMT_JOURNAL_DISK_LOW_MB` (2048) and `SMT_JOURNAL_DISK_CRITICAL_MB` (500) set the free-space
+thresholds of `disk_low` and `disk_critical`.
+
+- **Start.** It takes `journal.lock` first. While another journal service or a
+  `journal_store.py` command holds it, it prints why and exits **3** having written nothing. It
+  tries every 0.1 s for `--lock-wait` seconds before that, because Windows frees a killed
+  holder's lock late. Then it opens a spool writer of its own (src `journal`), whose first line is
+  `journal.start` {the sha256 of `journal_service.py`, `journal_store.py` and
+  `journal_client.py`, python, sqlite_version, data_root, code_root, pid, port}. Once the port is
+  bound it prints `{"listening": "127.0.0.1:<port>", ...}` on stdout; its log goes to stderr.
+- **Exit codes.** 0: a clean end (SIGTERM, Ctrl+C, Ctrl+Break), or `--once` with everything read.
+  1: `--once` with a database that did not open or an ingest error, or a data folder that cannot
+  be used. 3: `journal.lock` is held.
+- **A clean end** first waits, at most 60 s, for a backup or a recovery that is running (the
+  button's backup runs in a request thread that nothing else waits for), so that it ends with
+  `backup.done` or `backup.failed` in the spool and no half-written copy; then it stops the
+  threads, closes the journal's spool with `spool.close`, reads that close into the database and
+  closes the database. A kill skips all of that and loses nothing: the session then shows as one
+  that ended without `spool.close`, and a backup it cut leaves a `.part` (and SQLite's
+  `.part-journal`) that retention removes an hour later.
+
+Three threads do the work. A failure in any of them is a Persian warning in `/api/health`, never
+a refused command:
+
+| thread | every | what |
+|---|---|---|
+| ingest | 250 ms | owns the one write connection: `journal_store.ingest_once` until nothing is left (at most 1 s per tick); the config watcher every 2 s; the vision-cal index every 10 s. A database that will not open (locked) is tried again every 5 s |
+| maintenance | 60 s | free disk space; a backup when the newest verified one is older than 20 h (one that failed is tried again after an hour; one whose name is dated after the clock does not count); a weekly `PRAGMA integrity_check`, only after 5 minutes with nothing ingested; a daily `PRAGMA optimize` |
+| http | | the API below, on 127.0.0.1 only. A port that cannot be bound is tried again every second, and logged once a minute, while ingesting goes on |
+
+### The config watcher
+
+Every 2 s it looks at four files in the code folder: `machine-state.json`,
+`nozzle-calibration.json`, `job.json` and `vision-cal\active.json`. A file whose
+`(mtime_ns, size)` has not changed is not read again.
+
+- `machine-state.json` is read as UTF-8 with or without a BOM, and only its configuration
+  sections are recorded: `calibration`, `gantry`, `homing`, `head` and `motion`. Never
+  `current_position`, `status` or `switch_home_available`, which change every second.
+- A file that does not parse is **torn**: the server truncates and rewrites
+  `machine-state.json` in place every second while the ZMC answers. Nothing is recorded, the
+  file is read again at the next tick, and health counts it (`config.files.<file>.torn_reads`).
+- Its canonical sha256 (sorted keys, compact, an integral number written as an integer, so
+  `750.0` and `750` are one value) is compared with the file's latest `config_snapshot`. When
+  it differs, `config.file_changed` {file, sha256, prev_sha256, body, changes:[{path, old,
+  new}]} goes into the journal's spool. A path is dot-joined (`nozzles.3.offset_x_mm`). A value
+  that appeared has no `old` and one that went has no `new`. Lists of the same length are
+  compared item by item; a list that changed length is one change.
+- **First sight.** A file seen for the first time with nothing recorded before is a
+  **baseline** (`first_seen: "baseline"`, no changes), because nobody changed anything. A file
+  that appears while the service watches (`first_seen: "appeared"`) has every value new.
+- **`config.values_lost`** follows when, in `machine-state.json`, `gantry.y2_direction_verified`
+  goes from true to anything else, `homing.method` goes from a method to `none` (or null), or a
+  `cam_*` or `bcam_*` value goes from a number to null or absent. These are the values the
+  server's defaults erase when it reads a torn file.
+- `vision-cal\active.json` maps `{kind: record id}`, so each of its changes is also a
+  `vcal_activation` row: the history that `active.json` itself cannot give.
+- A change of more than 2000 paths is recorded with its body and `changes_omitted`, not the
+  list. A body too large for one spool line (1 MB) is not recorded, and health says so.
+- **What it does not see.** A value that changed and changed back between two looks. A file
+  that was deleted: no kind records that, and health shows it as `absent`.
+
+### The vision-cal index
+
+Every 10 s each `vision-cal\records\<id>.json` (never a `.samples.json`) not yet indexed goes
+into `vcal_record`, with its kind, `created_utc`, verdict level, datum id, samples sha256 and the
+sha256 of the file as read. The id is the file name and is **not verified** against the content:
+that would need `vision_core`, which imports cv2 and numpy. A name that is not an id
+(`<kind>-<16 hex>`) is reported in health and skipped. Records are immutable: a file of an
+indexed id that later reads differently is reported as a conflict, and the indexed row stands.
+
+### Corruption, and a database it may not write
+
+A database found damaged goes to `journal_store.recover()` (*Corruption and recovery*). Damage is
+found by `quick_check` at start, by `SQLITE_CORRUPT` or `SQLITE_NOTADB` while ingesting,
+watching, indexing, maintaining or reading, by a failed weekly `integrity_check`, or by a backup
+whose copy fails its `quick_check` (the copy is the live file page for page, so the live file is
+then checked too). From that moment nothing more is written into the damaged file: the write
+connection is closed. A backup that is running is let finish. Open reads are waited for, because
+Windows cannot rename a file another handle holds: new reads are turned away (503
+`db_unavailable`) and, while a long export still reads after 30 s, the recovery is asked for again
+at every tick, so it happens as soon as the last read ends. Then the damaged file is kept, and
+the newest verified backup is restored and replayed, or the database is rebuilt. Health shows
+`db_recovered` or `db_rebuilt` for 24 hours, and the vision-cal index reads every record again.
+
+A recovery that fails (on Windows, a rename refused while an antivirus, the search indexer or
+another program holds `smt.db`) is not a recovery: health shows `recovery_failed` with the cause,
+and it is tried again after 5 s, 30 s, then every 2 minutes. When the file then passes
+`quick_check` (the failed attempt had already moved a damaged WAL aside), writing simply goes on.
+A database damaged again within 10 minutes of a recovery that **succeeded** is not recovered
+again. Writing stops and health shows `recovery_failed` until the service is restarted, rather
+than renaming files in a loop.
+
+A database this software may not write (`db_newer`, `db_foreign`, `sqlite_too_old`) is never
+changed. One made by a newer version is still read, through read-only connections, and the
+config watcher still records a change against the version that database holds.
+
+## The API: 127.0.0.1:8083
+
+The API is bound to 127.0.0.1 only, never to the network. Every answer is JSON
+(`application/json; charset=utf-8`) except the two downloads, and carries
+`Cache-Control: no-store`; that includes the HTTP layer's own refusals (a request line that does
+not parse is 400 `bad_request`, an unknown method 501 `method_not_allowed`), and `HEAD` is 405
+with the headers only. There is one request per connection (HTTP/1.0).
+
+- **Origins.** `Access-Control-Allow-Origin` is echoed only for `http://localhost:8080`,
+  `http://localhost:8085`, `http://127.0.0.1:8080` and `http://127.0.0.1:8085` (camera_service's
+  `V2_ALLOWED_ORIGINS`). It is never `*` and always comes with `Vary: Origin`. An OPTIONS
+  preflight from one of them is answered 204 (GET, POST, OPTIONS; `Content-Type`), and from
+  any other origin 403.
+- **POSTs** from any other Origin are refused 403 `origin_refused`. A request with no Origin
+  and no `Sec-Fetch-Site` (a local program; a browser sends Origin with a POST) is accepted, as
+  camera_service does. One with no Origin whose `Sec-Fetch-Site` is anything but `same-origin` or
+  `none` is a browser's request from another site, and is refused 403 `origin_refused` too.
+- **Host.** A `Host` header other than `127.0.0.1:<port>`, `localhost:<port>` or
+  `[::1]:<port>` is refused 403 `host_refused`, because that is a page reaching the port through
+  DNS rebinding.
+- **Bodies** are JSON objects of at most 64 KiB, with a `Content-Length`.
+- **Query parameters** are read once each; one given twice counts with its last value, except
+  the events filters `cat`, `kind` and `severity` (of `/api/events` and of the events export),
+  which keep every value. `q` is at most 200 characters, and a number SQLite cannot hold is 400
+  `bad_request`, never 503.
+- **POSTs never write the database.**
+  - Each is first checked as the store will check it, so that what the store would quarantine
+    is refused instead: `journal_store.parse_line` and data nested no deeper than 100 levels with
+    no whole number beyond SQLite's INTEGER (400 `bad_request`), and a `uid` the database already
+    holds with another kind, text, subject or data (409 `uid_conflict`; it reads the database
+    for that, never writes it).
+  - That last check cannot be made while the database cannot be read, nor for two different
+    POSTs of one `uid` that both arrive before the first is ingested: the store then keeps the
+    first and quarantines the other with its bytes (`bad_lines`).
+  - It is then appended to the journal's spool with fsync, and only then answered
+    `{ok: true, uid}`.
+  - It is in the database at the next ingest pass, within 250 ms.
+  - Page events are relayed as `(page, uid, 0)`, so the same `uid` posted twice with the same
+    body is one row.
+- **A refusal** is `{ok: false, reason, fa, ...}`, with the details in English in `error`.
+  Nothing refused is written anywhere.
+
+| GET | parameters | answers |
+|---|---|---|
+| `/api/health` | | see *Health and its warnings* |
+| `/api/kinds` | | `{kinds, causes, fault_codes, categories, severities, warnings, refusals, note_fa, source}`: the database's catalogue (`source: "db"`, unregistered kinds included), or this software's when the database cannot be read (`"software"`) |
+| `/api/events` | `from_ms`, `to_ms`, `cat`, `kind`, `severity`, `subject`, `q`, `before_t`, `before_id`, `limit` (at most 500) | `events_page`: `{events, next, limit}`, newest first, keyset on `(t_ms, id)` |
+| `/api/events/summary` | `day` (a Tehran day, default today) | `events_summary` |
+| `/api/runs` | `from_ms`, `to_ms`, `kind`, `limit` | `{runs}` |
+| `/api/production/report` | `from` and `to` (days, default today), `group` (`day` or `shift`), `kind` (`production` or `route_test`) | `production_report` |
+| `/api/usage` | | `usage` |
+| `/api/measurements` | `kind`, `limit`, `from_ms`, `to_ms` | `{measurements}` |
+| `/api/config/history` | `file`, `path`, `prefix`, `limit` | `config_history` |
+| `/api/config/version` | `file`, `sha256` | the recorded content as a download, `<file stem>-<first 12 of sha256>.json`, for restoring by hand; 404 for a version never recorded |
+| `/api/vcal/history` | `kind`, `limit` | `{activations}` |
+| `/api/export.csv` | `view` (`events`, `runs`, `production`, `usage`, `measurements` or `params`), `raw=1`, and the view's filters | the CSV of *CSV export*, as `text/csv; charset=utf-8` and `attachment; filename="smt-<view>-<utc>Z.csv"` |
+
+| POST | body | spooled as |
+|---|---|---|
+| `/api/measurements` | `{uid, kind, outcome, t_ms?, ...}`: kind `repeat_test`, `wobble` or `homing`; outcome `done`, `aborted` or `failed` | `measurement`, with the body as its data |
+| `/api/page-event` | `{uid, kind, data, t_ms?}`, kind `run.start`, `run.end` or `run.paused` | that kind. `run.start` and `run.end` need `data.run_uid`, and `run.end` an `end_state` (`completed` or `cancelled`). No other kind is accepted: the page cannot post an arm or a stop |
+| `/api/note` | `{uid, text, subject?, t_ms?}`: text of 1 to 4000 characters, a subject like `nozzle:3` or `feeder:17` | `note` |
+| `/api/usage/reset` | `{uid, item, metric, action, note?}`, action `reset` by default | `maintenance.action`: a reset marker, never a zeroing |
+| `/api/settings` | `{key, value, uid?}`, key `shifts` or `backup_mirror_dir` | `setting.changed`. Shifts must parse (one to six `{name, start}`). `backup_mirror_dir` is an absolute folder, or null for none |
+| `/api/backup/now` | `{}` | `backup.done` or `backup.failed`, written by `backup_now` itself: it runs at once and answers its report `{ok, file, sha256, bytes, config_zip, mirror, failures, warnings}`. 409 `backup_busy` while a backup or a recovery runs; 503 `backup_failed` when no verified copy was made. A verified copy whose mirror failed is 200, with the failure listed |
+
+A `uid` is the page's own id for one event: 1 to 128 characters, with no control characters.
+
+These are the refusals, with the Persian text the page shows:
+
+| reason | HTTP | when | Persian text |
+|---|---|---|---|
+| `origin_refused` | 403 | a POST or a preflight from an origin not in the list, or a POST with no Origin that `Sec-Fetch-Site` marks as from another site | این درخواست از صفحه‌ای جز SMT Studio آمده بود و در سوابق نوشته نشد. رفع: سوابق را از صفحهٔ SMT Studio روی همین رایانه باز کنید. |
+| `host_refused` | 403 | a `Host` other than this loopback port (DNS rebinding) | این درخواست با نشانی‌ای جز localhost یا 127.0.0.1 آمده بود و پاسخ داده نشد. رفع: سوابق را از صفحهٔ SMT Studio روی همین رایانه باز کنید. |
+| `body_too_large` | 413 | a body over 64 KiB | درخواست بزرگ‌تر از ۶۴ کیلوبایت بود و در سوابق نوشته نشد. رفع: یادداشت یا داده را کوتاه‌تر کنید. |
+| `length_required` | 411 | a body without `Content-Length` (chunked) | اندازهٔ درخواست معلوم نبود و در سوابق نوشته نشد. رفع: صفحه را دوباره بارگذاری کنید. |
+| `bad_json` | 400 | a body that is not a JSON object | متن درخواست JSON معتبر نبود و در سوابق نوشته نشد. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `bad_request` | 400 | a field missing or invalid, a POST the store would quarantine, a filter that makes no sense, a request line that does not parse; `error` says which | درخواست ناقص یا نامعتبر بود و در سوابق نوشته نشد؛ جزئیات به انگلیسی در error آمده است. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `uid_conflict` | 409 | a POST whose `uid` the database already holds with another kind, text, subject or data; the recorded one stands | این شناسه (uid) پیش‌تر با محتوای دیگری در سوابق ثبت شده است؛ این درخواست نوشته نشد و سابقهٔ ثبت‌شده همان می‌ماند. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `not_found` | 404 | no such path, or a configuration version never recorded | چنین نشانی یا سابقه‌ای در سرویس سوابق نیست. رفع: صفحه را دوباره بارگذاری کنید. |
+| `method_not_allowed` | 405 | the wrong method for the path (`HEAD` included); `Allow` says which. 501 for a method HTTP does not know | این نشانی این نوع درخواست را نمی‌پذیرد. رفع: صفحه را دوباره بارگذاری کنید. |
+| `spool_error` | 503 | the journal's spool refused the write: the page keeps the event and posts it again | سرویس سوابق نتوانست این رویداد را روی دیسک (data\spool) بنویسد و آن را نپذیرفت. دستگاه کار می‌کند و صفحه رویداد را نگه می‌دارد و دوباره می‌فرستد. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
+| `db_unavailable` | 503 | the database cannot be read now: opening, recovering, refused or failed | بانک سوابق الان خوانده نمی‌شود (در حال باز شدن یا بازسازی است، یا این نسخه آن را نمی‌شناسد)؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند. رفع: چند ثانیه بعد دوباره امتحان کنید؛ اگر ماند، هشدارهای «💾 پشتیبان و سلامت سوابق» را ببینید. |
+| `too_many_rows` | 400 | an export of more than 100,000 rows | خروجی بیش از ۱۰۰٬۰۰۰ ردیف می‌شد و ساخته نشد، چون فایل هیچ‌وقت نیمه‌کاره بریده نمی‌شود. رفع: بازهٔ کوتاه‌تری انتخاب کنید. |
+| `backup_busy` | 409 | `/api/backup/now` while a backup or a recovery runs | پشتیبان‌گیری یا بازسازی دیگری در جریان است. رفع: چند ثانیه بعد دوباره «💾 پشتیبان‌گیری الان» را بزنید. |
+| `backup_failed` | 503 | `/api/backup/now` made no verified copy; `failures` lists the stages | پشتیبان سالم گرفته نشد؛ مرحله‌ها و علت‌ها در failures آمده است. رفع: فضای درایو را بررسی کنید و دوباره «💾 پشتیبان‌گیری الان» را بزنید. |
+| `internal_error` | 500 | a bug in the service; the traceback is on its stderr | خطای داخلی در سرویس سوابق؛ دستگاه کار می‌کند و رویدادها روی دیسک نگه داشته می‌شوند. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+
+## Health and its warnings
+
+`GET /api/health` answers with these fields:
+
+- `ok`;
+- `db`: `{state, path, bytes, wal_bytes, schema_version, sqlite_version, error}`, where `state`
+  is `opening`, `ok`, `read_only`, `refused`, `recovering` or `failed`;
+- `ingest`: `{last_ms, backlog_bytes, pending_files, bad_lines, gaps, ...}`;
+- `backup`: `{last_ok_ms, file, error, mirror: {dir, named, there, last_ok, error}, running, ...}`.
+  `last_ok_ms` and `file` are the newest verified backup not dated after the clock. `there` is
+  whether the mirror folder was there when last looked for: it is looked for in a thread of its
+  own every 30 s, never while health answers, because on Windows looking at an unreachable
+  network share waits for the SMB timeout; `null` until the first look;
+- `disk_free_mb`, `data_root` and `code_root`;
+- `warnings`: `[{code, fa}]`;
+- `thresholds_mb`, `tz`, `service`, `spool`, `config`, `vcal`, `integrity` and `recovery`;
+- `note_fa`.
+
+Every warning says in Persian why it is shown and what clears it. **None disables a button or
+refuses a command** (*Decisions and defaults*). Text in braces is filled in when the warning is
+shown.
+
+These are the plan's codes:
+
+| code | shown when | Persian text |
+|---|---|---|
+| `db_newer` | `smt.db` was made by a newer version: it is read, never written, and the spools keep everything | بانک سوابق با نسخهٔ جدیدتری ساخته شده و این نسخه آن را تغییر نمی‌دهد؛ رویدادها روی دیسک نگه داشته می‌شوند. رفع: نسخهٔ جدیدتر را نصب کنید. |
+| `db_recovered` | a damaged database was replaced by a verified backup and the spools replayed; shown for 24 hours | بانک سوابق آسیب دیده بود و از پشتیبان {تاریخ} بازسازی شد؛ رویدادهای بعد از آن دوباره از data\spool خوانده شدند. فایل آسیب‌دیده نگه داشته شد: {نام}. |
+| `sqlite_too_old` | Python's SQLite is older than 3.38: no database, the spools keep everything | نسخهٔ SQLite پایتون ({v}) قدیمی است (حداقل 3.38)؛ بانک ساخته نشد و رویدادها روی دیسک می‌مانند. رفع: پایتون را به‌روز کنید. |
+| `disk_low` | less than 2 GB free on the data drive (`SMT_JOURNAL_DISK_LOW_MB`; a threshold set there is written in the text in place of «۲ گیگابایت») | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. |
+| `disk_critical` | less than 500 MB free (`SMT_JOURNAL_DISK_CRITICAL_MB`; a threshold set there is written in the text in place of «۲ گیگابایت»): no backup is taken | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود. |
+| `backup_stale` | no verified backup for more than 48 hours | بیش از ۲ روز است پشتیبان سالمی گرفته نشده ({آخرین}، علت: {خطا}). رفع: «💾 پشتیبان‌گیری الان» را بزنید. |
+| `mirror_missing` | `reason: not_there`, the named second folder is not there; `reason: copy_failed`, the last copy to it failed | پوشهٔ پشتیبان دوم ({مسیر}) در دسترس نیست؛ پشتیبان فقط روی همین دیسک است. رفع: فلش یا درایو دوم را وصل کنید یا مسیر را عوض کنید. |
+| `data_root_risky` | the data folder is UNC, under OneDrive, on a network drive or on a removable drive; `reason` says which | پوشهٔ سوابق روی OneDrive یا شبکه است و بانک ممکن است خراب شود. رفع: SMT_DATA_ROOT را روی یک پوشهٔ محلی مثل C:\SMT-Data بگذارید. |
+| `tz_mismatch` | this PC's UTC offset is not the database's (`meta.tz_offset_min`, +210, Tehran) | منطقهٔ زمانی ویندوز تهران (+۳:۳۰) نیست؛ ساعت ویندوز را بررسی کنید. |
+| `bad_lines` | spool lines were quarantined in the last 24 hours | {n} خط از فایل‌های صف رویدادها خوانده نشد؛ بایت‌هایش در بانک نگه داشته شده و در فهرست «خط خوانده‌نشده در فایل صف» آمده است. بیشترِ وقت‌ها از قطع برق یا بسته شدن ناگهانی برنامه است. رفع: کاری لازم نیست؛ اگر بی قطع برق تکرار شد، پوشهٔ data\spool را برای بررسی بفرستید. |
+| `previous_session_armed` | a server session ended armed (`session.ended_armed`), and no session started after it has logged an arm, a safe state or a STOP yet; a restart alone does not clear it. A hint from the record, not a measurement of drive state | جلسهٔ قبلی نرم‌افزار در حالت ARM تمام شد و DISARM شدنش ثبت نشده است؛ ممکن است درایوهای گانتری هنوز فعال باشند. پیش از نزدیک شدن به دستگاه یک بار DISARM را بزنید. این پیغام بعد از اولین ARM یا DISARM پاک می‌شود. (این یادآوری از روی سوابق است، نه اندازه‌گیری وضعیت درایو.) |
+
+Health also shows these, in the same form:
+
+| code | shown when | Persian text |
+|---|---|---|
+| `mirror_missing` | `reason: unset`: no second folder named, the default until hamed names one; the text is `mirror_unset`'s | پشتیبان‌ها فقط روی همین دیسک‌اند، چون پوشهٔ پشتیبان دوم تعیین نشده است؛ از خرابی بانک محافظت می‌کنند، نه از خرابی خود دیسک. رفع: فلش یا دیسک دوم را وصل کنید و مسیرش را به عنوان پشتیبان دوم تعیین کنید. |
+| `db_rebuilt` | a damaged database had no usable backup and was rebuilt from the spools; shown for 24 hours | بانک سوابق آسیب دیده بود و پشتیبان سالمی از آن نبود؛ از نو از همهٔ فایل‌های data\spool و production-log.jsonl ساخته شد. فایل آسیب‌دیده نگه داشته شد: {نام}. رفع: کاری لازم نیست. |
+| `db_foreign` | `smt.db` is another application's file: left alone | فایل data\smt.db بانک سوابق این دستگاه نیست و دست نخورد؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند. رفع: آن فایل را از پوشهٔ data بیرون ببرید و SMT Studio را دوباره باز کنید تا بانک تازه ساخته شود. |
+| `migration_edited` | an applied migration's text changed since; the database still opens | متن مرحلهٔ {n} ساختار بانک سوابق در این نسخهٔ نرم‌افزار با متنی که روی این بانک اجرا شده فرق دارد. ثبت ادامه دارد و چیزی پاک نشده است. رفع: همان نسخه‌ای از نرم‌افزار را نصب کنید که بانک را ساخته، یا این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `ingest_failed` | an ingest pass failed (a full disk, a lock); tried again every 250 ms | سرویس سوابق نمی‌تواند رویدادها را وارد بانک کند ({علت})؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و بعد از رفع مشکل وارد بانک می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید. |
+| `journal_spool_error` | the journal's own spool refused a write | سرویس سوابق نمی‌تواند در فایل صف خودش در data\spool بنویسد ({علت}). یادداشت‌ها، اندازه‌گیری‌ها و رویدادهای صفحه تا رفع مشکل در صف خود صفحه می‌مانند و دوباره فرستاده می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
+| `db_open_failed` | `smt.db` did not open (locked, unreadable); tried again every 5 s | بانک سوابق (data\smt.db) باز نشد ({علت})؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و سرویس هر چند ثانیه دوباره تلاش می‌کند. رفع: اگر برنامهٔ دیگری آن فایل را باز کرده، ببندید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید. |
+| `recovery_failed` | a damaged database could not be recovered (tried again after 5 s, 30 s, then every 2 minutes), or was damaged again within 10 minutes of a recovery that succeeded (writing then stops until a restart) | بانک سوابق آسیب دیده بود و بازسازی آن انجام نشد ({علت}). رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و چیزی پاک نشده است. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، پوشهٔ data را برای بررسی بفرستید. |
 
 ## The command line
 
 Each of these takes `journal.lock` in the data folder first. It is the lock the journal service
-will hold for its whole life, so **close SMT Studio first**. While the lock is held by anything
+holds for its whole life, so **close SMT Studio first** (or stop the service). While the lock is held by anything
 else, the command prints why, changes nothing and exits **3**. The OS releases the lock when
 its holder dies, so a killed process never leaves it stuck for long. **On Windows the release
 can lag a kill** (the OS frees a dead process's locks when it gets to it), so a command run
-right after one may exit 3 once: run it again. The journal service will wait a few seconds for
-the lock (`DataLock.acquire(wait_s)`) before it gives up.
+right after one may exit 3 once: run it again. The journal service waits 5 s for the lock
+(`--lock-wait`, `DataLock.acquire(wait_s)`) before it gives up.
 
 - `python journal_store.py --backup-now [--mirror DIR]`: one verified backup, with the
   configuration archive, mirrored to `DIR` or to the setting `backup_mirror_dir`. It prints
@@ -565,22 +835,22 @@ remain:
 
 The database is a cache of the spools, so restoring is never a loss of anything the spools
 hold. `recover()` replaces a damaged database (*Corruption and recovery*), and the journal
-service will call it by itself in a later step. These steps are for choosing a backup yourself:
+service calls it by itself. These steps are for choosing a backup yourself:
 
-1. Close SMT Studio, so nothing has `smt.db` open.
+1. Close SMT Studio and stop the journal service, so nothing has `smt.db` open.
 2. Either copy a verified backup from `data\backup\` over `data\smt.db` (check its `.sha256`
    first, and move `smt.db-wal` and `smt.db-shm` out of the folder, or a stale WAL is applied
    to the copy), or run `python journal_store.py --rebuild` to rebuild from scratch, which
    keeps the old file as `smt.db.before-rebuild-<utc>`.
-3. Re-read the spools. `--rebuild` has already done it. After copying a backup: once the
-   journal service runs (a later step), starting SMT Studio re-reads whatever is newer than the
-   restored copy's cursors. Until then nothing runs the store, so run it by hand from the code
-   folder (with `SMT_DATA_ROOT` set, that folder in place of `data`):
-   `python -c "import journal_store as js; c = js.open_db(r'data\smt.db')[0]; [0 for _ in iter(lambda: js.ingest_once(c, 'data', '.')['progress'], False)]"`
+3. Re-read the spools. `--rebuild` has already done it. After copying a backup, starting the
+   journal service re-reads whatever is newer than the restored copy's cursors. Until the
+   launcher starts it (a later step), run it by hand from the code folder:
+   `python journal_service.py --once` reads everything and exits (`SMT_DATA_ROOT` or
+   `--data-root` names another data folder).
 
 A configuration file is restored the same way, by hand, with SMT Studio closed: from its
 `config-YYYYMMDD.zip` (`sha256sum -c MANIFEST` checks it) or from the version the journal
-recorded (`config_version`).
+recorded (`config_version`, which `/api/config/version` downloads).
 
 Keep the spool folder: it is the record. A rebuild from it gives the same rows, which
 `scripts/test_journal_store.py` checks table by table.
@@ -861,6 +1131,9 @@ These were decided before the code that uses them, so that later steps build to 
   overrides it, for example `C:\SMT-Data`. SQLite's WAL needs a plain local NTFS disk, so the
   code folder must not be under OneDrive or a redirected Desktop or Documents folder. In effect
   for the server's spool from step 5, where the server's `-DataRoot` parameter overrides both.
+  From step 7 the service takes `--data-root`, else `SMT_DATA_ROOT`, else `<code folder>\data\`,
+  shows the folder in its health report, and warns `data_root_risky` for a UNC, OneDrive,
+  network or removable one.
 - **A journal that cannot write only warns.** *Default, the owner may change it.* When the
   journal or its spool cannot write, the page shows a Persian banner saying why and what clears
   it. No command is refused and no button is disabled. **This deviates from the contract**,
@@ -868,16 +1141,21 @@ These were decided before the code that uses them, so that later steps build to 
   pending hamed's word. The alternative on offer is to refuse to START the next board (never a
   STOP, a disarm or a jog), and only while events are actually being dropped. In effect in the
   server from step 5: a spool it cannot write is reported in `/api/status` (`journal.state`
-  `error`) and refuses nothing; the banner comes with the page.
+  `error`) and refuses nothing; the banner comes with the page. From step 7 in the service: every
+  failure it meets is a warning in `/api/health`, and it refuses nothing on the machine; it could
+  not, since it talks to nothing but its own files. A POST its spool refuses is answered 503
+  `spool_error`, which the page is to keep in its outbox and post again.
 - **Shifts.** *Default, the owner may change it.* A from 07:00, B from 15:00, C from 23:00,
   Tehran time. A shift belongs to the local day it started on, so shift C of 19 October runs
   into the morning of the 20th. In effect from step 3 in `production_report`; the setting
-  `shifts` replaces it.
+  `shifts` replaces it, and from step 7 `/api/settings` sets it.
 - **No second backup target.** *Default, the owner may change it.* Backups stay on the
   machine PC's own disk until hamed names a second one (a USB stick or a second disk) for
   `backup_mirror_dir`. Until then the journal's health reports warn that the backups live on
   one disk: they survive bugs and a corrupt database, but not a failed disk. In effect from
-  step 3: every `backup_now` without a mirror reports `mirror_unset`.
+  step 3: every `backup_now` without a mirror reports `mirror_unset`. From step 7 the health
+  report shows `mirror_missing` with `reason: unset` and the `mirror_unset` text, and
+  `/api/settings` names a folder.
 
 ### Where the plan was silent (step 2)
 
@@ -951,13 +1229,13 @@ Implementation choices taken in step 3, each the conservative one.
 - The configuration archive is made even when the database copy failed, and is read back before
   it is kept. A JSON file caught mid-write is read again before it is archived as read.
 - `journal.lock` exists from this step, because the command line needs it; the journal service
-  takes the same lock in a later step. A held lock is exit 3 with nothing written.
+  takes the same lock (step 7). A held lock is exit 3 with nothing written.
   `DataLock.acquire(wait_s)` can try again for a while, for Windows, where the lock of a killed
   holder is freed late; the command line does not wait.
 - **`check_db(path)`**, which the plan does not list: `PRAGMA quick_check` through a read-only
   connection, answering ok, damaged (with why), or no verdict when the file could not be
-  checked (none there, locked). It is the corruption probe the journal service will run before
-  it calls `recover()`, in a later step; nothing calls it yet but the tests.
+  checked (none there, locked). It is the corruption probe the journal service runs at start
+  before it calls `recover()` (step 7).
 - **A backup's sidecar is renamed after the file it describes**, and the configuration archive
   and mirror copies follow the same order, so a failed rename never pairs a file with another
   file's sha256.
@@ -972,7 +1250,7 @@ Implementation choices taken in step 3, each the conservative one.
   takes a pre-migration backup when it is the newest that verifies. It moves the side files
   (`-wal`, `-shm`, `-journal`) aside before the main file.
 - A rebuild with no backup re-reads the spools and `production-log.jsonl`. `vision-cal\` is
-  re-read by the journal service's index in a later step, not by `recover()`.
+  re-read by the journal service's index (step 7), not by `recover()`.
 - `db.recovered`'s Persian title is «بانک سوابق بازسازی شد» rather than «بانک سوابق از پشتیبان
   بازسازی شد», because a rebuild with no backup writes it too.
 - Two Persian health texts beyond the plan's banner list, in the same form: `db_rebuilt` (no
@@ -1101,6 +1379,87 @@ Implementation choices taken in step 6, each the conservative one.
 - **`test_calibration_file.ps1` also takes `Add-JournalCount`** out of the server, as it took
   `Write-Journal` in step 5, because `Move-NozzleZ` now calls it; with no journal set up it
   returns at once.
+### Where the plan was silent (step 7)
+
+Implementation choices taken in step 7, each the conservative one.
+
+- **`mirror_missing` for a folder never named.** The plan lists `mirror_missing` and the owner's
+  default is "no second folder until hamed names one", so health shows `mirror_missing` with
+  `reason: unset` and the `mirror_unset` text, which says what is true: nothing is missing, none
+  was named. `reason: not_there` and `reason: copy_failed` use the `mirror_missing` text.
+- **The lock is tried for 5 s** (`--lock-wait`) before exit 3, because Windows frees a killed
+  holder's lock late; `--lock-wait 0` is the plan's single non-blocking try. `--port 0` picks a
+  free port, for the tests, and the bound port is printed on stdout.
+- **Requests without an Origin** (a local program) are accepted, as camera_service accepts
+  them; a browser sends one with a POST. One without an Origin that a browser marked with a
+  `Sec-Fetch-Site` other than `same-origin` or `none` is refused like a foreign Origin.
+  **A foreign `Host`** is refused 403 `host_refused`, which the plan does not list: it closes DNS
+  rebinding, and a page that reaches the port that way is not the console.
+- **Every POST is checked as the store will check it** before it is spooled, so a POST that
+  would become a bad line is refused instead: `journal_store.parse_line`, data no deeper than 100
+  levels, no whole number beyond SQLite's INTEGER (400), and a `uid` already recorded with another
+  body (409 `uid_conflict`, which the plan does not list). The last needs a readable database and
+  the first POST already ingested; otherwise the store keeps the first and quarantines the other.
+- **Every answer is JSON**, the HTTP layer's own refusals included (no HTML page). A query
+  parameter given twice counts with its last value, except the events filters that take several;
+  a search phrase is at most 200 characters, and a number SQLite cannot hold is 400, not 503.
+- **The page posts only what the plan gives it.** `/api/page-event` takes `run.start`,
+  `run.end` and `run.paused`, and nothing else, so the page can never write an arm, a stop or a
+  safe state. `/api/settings` takes `shifts` (checked with `parse_shifts`) and
+  `backup_mirror_dir` (an absolute folder or null; it is not created, and not required to be
+  there when it is named, since a USB stick may be out).
+- **`uid`** is required for a measurement, a page event, a note and a usage reset, and minted
+  by the service for a setting, which is idempotent. A note is 1 to 4000 characters and may name
+  a subject; a usage reset's action defaults to `reset`.
+- **`/api/backup/now`** answers 409 `backup_busy` while a backup or a recovery runs, 503
+  `backup_failed` when no verified copy was made, and 200 for a verified copy whose mirror
+  failed, with that failure listed. A scheduled backup that failed is tried again after an hour,
+  not every minute. A backup whose name is dated after the clock (more than 5 minutes ahead: a
+  CMOS reset, a wrong date corrected) does not count as the newest, so one is taken under the
+  clock as it is, and not one at every tick. A clean end waits up to 60 s for a running backup.
+- **The config watcher's first sight is a baseline**, with no changes, because nobody changed
+  anything; a file that appears while it watches has every value new. A deleted file is no
+  event (no kind records one) and shows in health as `absent`. A `cam_*` or `bcam_*` key that
+  disappears counts as gone to null. More than 2000 changed paths are counted
+  (`changes_omitted`), not listed. Against a database made by a newer version, the latest
+  version is read read-only, so a change is still recorded with what it changed.
+- **The vision-cal index** checks only that a file name has an id's form, and reports a record
+  whose file changes after it was indexed instead of overwriting the row. It reads every record
+  again after a recovery.
+- **Recovery is not repeated in a loop, and not given up either.** A database damaged again
+  within 10 minutes of a recovery that succeeded stops the writing until a restart
+  (`recovery_failed`). A recovery that failed is no recovery: it is tried again after 5 s, 30 s,
+  then every 2 minutes. Recovery closes the write connection at once, lets a running backup
+  finish, and waits for open reads, asking again at every tick while a long export still reads.
+  A read that finds damage asks for recovery too, but only in a database this software writes,
+  and so does a backup whose copy fails its check when the live file fails it too.
+- **`previous_session_armed`** is cleared by an `arm`, a `safe_state` or a `stop.software` in a
+  server session that started after the one that ended armed, which are the "arm, safe_state or
+  stop" of the plan. The step's words check only the session before the newest, so a restart
+  in which nobody armed or disarmed would clear it; its Persian text (the plan's) promises it
+  goes at the first ARM or DISARM, and a session that did neither changed nothing about the
+  drives, so the text's promise is what is kept. Sessions are ordered by their first record's
+  time.
+- **More health codes than the plan's list**, in the same form (why, and what clears it): the
+  store's `db_rebuilt`, `db_foreign` and `migration_edited`, and the service's own
+  `ingest_failed`, `journal_spool_error`, `db_open_failed` and `recovery_failed`. The two disk
+  thresholds can be set through `SMT_JOURNAL_DISK_LOW_MB` and `SMT_JOURNAL_DISK_CRITICAL_MB`; the
+  Persian text then names the threshold that was set, not the plan's 2 GB.
+- **`tz_mismatch`** compares this PC's UTC offset now with the database's `meta.tz_offset_min`
+  (+210).
+- **Downloads** expose `Content-Disposition` to the page (`Access-Control-Expose-Headers`), so
+  a fetch can read the file name. `/api/config/version` names its file
+  `<file stem>-<first 12 of sha256>.json`.
+- `/api/events/summary` defaults to today, and `/api/production/report` to today for both
+  `from` and `to` (Tehran days). `/api/kinds` falls back to this software's catalogue while the
+  database cannot be read, and carries the warning and refusal texts too.
+- One request per connection (HTTP/1.0), so no idle connection holds a thread; a chunked body
+  is 411 `length_required`. A port that cannot be bound is tried again every second (logged once
+  a minute): `journal.lock` keeps a second service out, so trying often is safe, and after a quick
+  restart the API is back the moment the old service's closed connections let the port go. On
+  Linux only, the socket sets `SO_REUSEADDR`, which there means only "bind past those closed
+  connections" and never lets a second socket listen on the port; on Windows
+  `allow_reuse_address` stays off and `SO_EXCLUSIVEADDRUSE` is set.
 
 ## Not yet run on the machine PC
 
@@ -1155,6 +1514,35 @@ machine PC before the journal service relies on them:
   `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File
   scripts\test_safe_state_output.ps1`, then press DISARM once and look for
   `SAFE STATE: Operator disarmed` in `logs\server.log`.
+- **The journal service against the server's own writes.** The config watcher opens each
+  watched file for one read with Python's default sharing (read and write, not delete).
+  Whether `os.replace` onto a file it holds at that instant (camera_service writing
+  `vision-cal\active.json`, or an editor) fails on Windows, and how the server's in-place rewrite
+  of `machine-state.json` interleaves with the read, is untested; here a torn file is written by
+  the test.
+- **The service under `pythonw.exe`**, which has no console: its stdout line and its stderr log
+  go nowhere unless the launcher redirects them (a later step).
+- **Its port on Windows**: `SO_EXCLUSIVEADDRUSE` on 127.0.0.1:8083, and the drive type
+  (`GetDriveTypeW`) behind `data_root_risky`. How long Windows keeps 8083 after the service
+  stops (Microsoft documents that an exclusive port stays taken while its accepted connections
+  are not fully closed) is not measured: the service tries every second, so the API is back as
+  soon as Windows lets it, and here a restart on the same port is tested on Linux only.
+- **Its clean end on Windows**: Ctrl+Break (SIGBREAK) is handled, and waits for a running
+  backup; a `Stop-Process -Force` (the launcher's `Stop-Ours`) is a kill, after which the session
+  shows as one that ended without `spool.close` and a backup it cut leaves a `.part` for
+  retention to remove an hour later.
+- **A save of `nozzle-calibration.json` while the config watcher reads it.** The server's
+  `Write-CalibFile` replaces the file with `[System.IO.File]::Replace`, which needs DELETE access,
+  and has no retry. Python's `open()` does not share DELETE, so a save that lands in the
+  millisecond of the watcher's one read after a save (or of the daily archive's read) fails with
+  "being used by another process". The fix is a short retry in `Write-CalibFile`, as
+  `vision_session._atomic_write` already does for its own files: a server change, not this one.
+- **A mirror folder on a network share that is off**: how long `os.path.isdir` waits on Windows.
+  Health no longer waits for it (the folder is looked for in a thread of its own), so only how
+  late `mirror_missing` appears depends on it.
+- **The real page origin.** The CORS answers are tested with the allowed origins written into
+  the requests; the console's page at `http://localhost:8080`, in the machine PC's browser, has
+  not called the service yet, because the page does not use it before a later step.
 
 ## How to test
 
@@ -1370,3 +1758,70 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     prints the count cost as an INFO line. Run against the server before step 6, it fails its
     first check (the step 6 functions are not there) and the `Zmc-Exec` check, and stops at the
     first step 6 call.
+13. `python3 -I scripts/test_journal_service.py`: starts the journal service as a subprocess on
+    127.0.0.1 with an ephemeral port (never 8083), a data folder and a code folder of its own,
+    and stops every process it started, on failure too. It checks:
+    - the health JSON's shape, `mirror_missing` while no second folder is named, `tz_mismatch`
+      exactly when the clock is not +3:30, and `journal.start` with the three files' sha256s;
+    - a POST from a foreign Origin is 403 `origin_refused` with the Persian text and nothing
+      spooled, an allowed Origin is echoed and `*` is never sent, OPTIONS preflight answers
+      204 or 403, and a foreign `Host` is 403 `host_refused`;
+    - a measurement POSTed twice with the same uid is one row, a note and a usage reset reach
+      the database within 1 s, page events make a run, and shifts set through `/api/settings`
+      reach the production report;
+    - events page on `(t_ms, id)` with ties, 7 at a time, identical to one page of 500 while a
+      newer event arrives between pages;
+    - `export.csv` is `text/csv; charset=utf-8` with a `Content-Disposition` file name and a
+      BOM, and the note is left out with `raw=1`;
+    - a second instance, and `--once`, exit 3 and write nothing while the lock is held;
+    - a rewritten `nozzle-calibration.json` gives a `config_snapshot` and a `param_change`
+      within 3 s, after a baseline with no changes; `/api/config/history` and
+      `/api/config/version` serve them; a file that appears has every value new;
+    - `machine-state.json` is recorded by its configuration sections only, a torn one is
+      skipped and then picked up, `config.values_lost` names what went unknown, and a BOM is
+      read;
+    - a fake `vision-cal\records\` is indexed (not `.samples.json`, not a name that is no id),
+      and `active.json` appearing and changing gives `vcal_activation` rows;
+    - `/api/backup/now` writes a file whose sha256, sidecar and answer agree and that passes
+      `quick_check`; a named mirror receives verified copies, and a missing one is
+      `mirror_missing` with its path;
+    - `disk_low` and `disk_critical` follow thresholds set through the environment, and below
+      the critical one no backup is written;
+    - an armed session followed by a new one gives `previous_session_armed` until the new one
+      logs an arm, and, in process, until it logs a safe state;
+    - a damaged `smt.db` at start is kept and rebuilt (`db_rebuilt`); `SQLITE_CORRUPT` while
+      ingesting leads to a restored backup (`db_recovered`), and damage again within 10 minutes
+      to `recovery_failed`, not a loop;
+    - a database made by a newer version is read only, left byte for byte, and a configuration
+      change is still spooled against it;
+    - `--once` ingests, records the watched files and exits 0, and a second run adds no
+      version;
+    - a port already taken is logged while ingesting goes on;
+    - SIGTERM ends the service with exit 0, its spool closed with `spool.close` and that close
+      in the database;
+    - 400, 404, 405, 411 and 413 answers carry their reason and Persian text;
+    - this document names every endpoint, health code and refusal with its Persian text, and
+      the new files carry the not-a-safety-function statement with every residual.
+    And what the review of step 7 asked for:
+    - the maintenance schedule on a clock the test moves: no backup at 19 h and one at 21 h, a
+      failed one tried again after an hour and not at the next tick, none below
+      `disk_critical`, `integrity_check` only after 5 quiet minutes and weekly, `PRAGMA
+      optimize` daily; a backup dated 30 days ahead of the clock does not make every tick take
+      one;
+    - a recovery while a read is open: postponed, asked for again, new reads turned away and
+      nothing written into the damaged file, then done once the read ends; a recovery that
+      fails (a rename refused) is tried again and arms no loop guard; a backup whose copy fails
+      its check has the live file checked and recovered; a clean end waits for a running backup;
+    - `previous_session_armed` survives a restart in which nobody armed or disarmed, and a STOP
+      in a later session clears it; SQLite's "malformed JSON" is not damage, with its error
+      code (Python 3.11 on) or without (3.8);
+    - the mirror folder is looked for aside, so a slow share never holds health; `disk_low`
+      names a threshold set through the environment;
+    - `HEAD`, an unknown method and a request line that does not parse are answered JSON; a POST
+      with no Origin is refused when `Sec-Fetch-Site` says another site, and accepted from a
+      local program; a parameter given twice, a number SQLite cannot hold and a search phrase
+      too long are 200 or 400, never 500 or 503; data nested too deep, a body too deep to read,
+      a whole number too large and a `uid` reused with another body are refused (400, 400, 400,
+      409) and none of them is spooled or quarantined;
+    - a port taken by another program is listened on within seconds of coming free; on Linux, a
+      restart on the same port right after a clean end listens at once.

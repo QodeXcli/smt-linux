@@ -1880,12 +1880,15 @@ for d in range(450):
     if d >= 350:
         zip_names.append("config-%s.zip" % day)
         open(os.path.join(rdir, zip_names[-1]), "wb").write(b"z")
-others = ["smt-premigration-v1-to-v2-20250701-000000.db", "notes.txt", "smt-20250701-000000.db.part"]
+others = ["smt-premigration-v1-to-v2-20250701-000000.db", "notes.txt", "smt-20250701-000000.db.part",
+          "smt-20250701-000000.db.part-journal"]
 for n in others:
     open(os.path.join(rdir, n), "wb").write(b"keep")
 old_part = "smt-20250702-000000.db.part"
-open(os.path.join(rdir, old_part), "wb").write(b"crash")
-os.utime(os.path.join(rdir, old_part), (time.time() - 7200, time.time() - 7200))
+old_part_journal = "smt-20250702-000000.db.part-journal"     # SQLite's rollback journal beside a .part copy
+for n in (old_part, old_part_journal):
+    open(os.path.join(rdir, n), "wb").write(b"crash")
+    os.utime(os.path.join(rdir, n), (time.time() - 7200, time.time() - 7200))
 removed = js.prune_backups(os.path.join(rdir))
 left = set(os.listdir(rdir))
 days = sorted({n[4:12] for n in db_names}, reverse=True)
@@ -1901,6 +1904,8 @@ check("... keeps configuration archives for 30 days plus the newest of every mon
       {n for n in left if n.endswith(".zip")} == want_zip and len(want_zip) == 30 + 2, sorted(want_zip))
 check("... never touches a pre-migration backup or any other file, and clears a crash's stale .part only",
       all(n in left for n in others) and old_part not in left and old_part in removed)
+check("... and a stale .part-journal with it (a backup stopped half way), never a fresh one",
+      old_part_journal not in left and old_part_journal in removed and others[3] in left)
 
 # Retention through backup_now itself, with an injected clock: 20 days, across a month's end
 iroot = new_root("retention-clock")

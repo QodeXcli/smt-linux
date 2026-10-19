@@ -1,10 +1,10 @@
 """
 The SMT journal's spool writer: one append-only file of JSON lines per producer process.
 
-Standard library only. journal_service.py (a later step) will write its own events and the
-page's through it, and camera_service.py after that. The PowerShell server and the launcher write
-the same format with their own code (journal plan section 4); journal_store.py reads all of them
-into smt.db. Nothing writes a spool yet.
+Standard library only. journal_service.py writes its own events and the page's through it, and
+camera_service.py will after a later step. The PowerShell server and the launcher will write the
+same format with their own code (journal plan section 4); journal_store.py reads all of them into
+smt.db.
 
 WARNING The journal is a RECORD, not a safety function. It stops nothing, prevents nothing and
 detects nothing in time. The machine's protection is unchanged by it:

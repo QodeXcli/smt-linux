@@ -1,8 +1,8 @@
 """
 The SMT journal's store: one SQLite file of what the machine did, filled from spool files.
 
-Standard library only, and no sockets. journal_service.py (a later step), which will be the only
-process that writes smt.db while SMT Studio runs, calls into this module; so do the tests, and
+Standard library only, and no sockets. journal_service.py, the only process that writes smt.db
+while SMT Studio runs, calls into this module; so do the tests, and
 the command line (--rebuild, --backup-now), which takes the same journal.lock and so never runs
 beside the service. It must never import vision_core (cv2, numpy).
 
@@ -2769,8 +2769,9 @@ def prune_backups(directory, keep=(), now_s=None, errors=None):
     its last 14 all the same.
 
     Never touched: names in keep (the backup just taken), pre-migration backups, any other
-    file. An unfinished .part of those names or of their sidecars is removed once it is
-    STALE_PART_S old (a crash left it). Returns the names removed.
+    file. An unfinished .part of those names or of their sidecars, and the rollback journal
+    SQLite keeps beside a .part copy (.part-journal), is removed once it is STALE_PART_S old (a
+    crash or a stop in the middle of a backup left it). Returns the names removed.
 
     A file that cannot be removed (on Windows: one another process holds open) is passed over
     and the rest are still pruned. Its error goes to errors when a list is given, else the
@@ -2796,7 +2797,7 @@ def prune_backups(directory, keep=(), now_s=None, errors=None):
             continue
         removed.append(n)
     for n in names:
-        base = n[:-5] if n.endswith(".part") else None
+        base = n[:-5] if n.endswith(".part") else n[:-13] if n.endswith(".part-journal") else None
         if base is not None and base.endswith(".sha256"):
             base = base[:-7]
         if base is not None and (_DAILY_RE.match(base) or _CONFIG_RE.match(base)):

@@ -400,7 +400,11 @@ def in_hull(pts, hull_pts, tol=1e-6):
 
 def choose_degree(n, hull_frac):
     """Polynomial degree the data can carry: 3 needs >= 100 dots covering >= 40 % of the frame
-    (a cubic fitted to one corner extrapolates wildly); 2 needs >= 40 dots; else affine."""
+    (a cubic fitted to one corner extrapolates wildly); 2 needs >= 40 dots; else affine.
+
+    n and hull_frac are what pins the model: for one image (fit_plate) its dots and their hull;
+    for a plate session (solve_plate_session) the dots of every pose less one per extra pose, and
+    the hull of all of them together."""
     if n >= 100 and hull_frac >= 0.40:
         return 3
     if n >= 40:
@@ -601,6 +605,19 @@ def solve_plate_session(obs, pitch_mm, w, h, deg=None):
     rejected) raises ValueError("too_few_samples") rather than entering the fit as T_k = 0;
     poses that all lie on one line (A unobservable across it) raise ValueError("singular_system").
 
+    Degree (unless given): choose_degree over what pins P0, which is every pose at once - not
+    what one pose sees. Each pose's T_k is free and P0 is shared, so a pose's dots constrain P0
+    through their differences: n = lens_dots = sum over poses of (n_k - 1), plus 1 - every dot,
+    less one per pose for its offset, which for a single pose is exactly fit_plate's n - and
+    hull_frac = the hull of every pose's dots together, the region P0 is fitted over (and whose
+    hull it keeps, so apply_poly flags anything outside it as an extrapolation, as before). A
+    sparse plate (9 x 9 dots: at most 81 a pose, under the cubic's 100) gives about 2100 lens
+    dots over 87 % of the frame in a 31-stop session at 16 um/px, and so the cubic a lens's
+    radial r^3 term needs; the median a pose sees would give it a quadratic, which has no such
+    term and leaks the distortion into the T_k (21 um rms, and a gantry scale 4e-4 off, at 1 %
+    barrel - simulated, T6b). The degree is chosen on every dot handed in; lens_dots and
+    hull_frac are reported over the dots kept.
+
     Yaw indicator: each pose's small rotation that best explains its residuals after the joint
     fit (so the shared lens model does not leak into it), and its slope against g_y. Report
     only - it is not a racking monitor, and nothing on this machine detects racking.
@@ -616,7 +633,7 @@ def solve_plate_session(obs, pitch_mm, w, h, deg=None):
     IJs = [np.asarray(o["ij"], dtype=np.float64).reshape(-1, 2) for o in obs]
     allP = np.vstack(Ps)
     if deg is None:
-        deg = choose_degree(int(np.median([len(p) for p in Ps])), hull_fraction(allP, w, h))
+        deg = choose_degree(_lens_dots([len(p) for p in Ps]), hull_fraction(allP, w, h))
     nt = _n_terms(deg) - 1
     pose = np.concatenate([np.full(len(p), k) for k, p in enumerate(Ps)])
     X = np.zeros((len(allP), nt + K))
@@ -675,6 +692,7 @@ def solve_plate_session(obs, pitch_mm, w, h, deg=None):
     repeat = None
     if float(np.hypot(*(G[-1] - G[0]))) < 1e-9:
         repeat = float(np.hypot(*(Tk[-1] - Tk[0]))) * 1000.0
+    n_kept = np.bincount(pose[keep], minlength=K)
     model = {"c": c, "s": float(s), "deg": int(deg),
              "coef": np.vstack([np.zeros((1, 2)), poly]), "hull": hull(allP[keep])}
     return {"A": A, "A_sigma": A_sigma, "t": t, "J_mm_per_px": _linear_J(model["coef"], s),
@@ -682,7 +700,16 @@ def solve_plate_session(obs, pitch_mm, w, h, deg=None):
             "intrinsic_max_um": float(ek.max()) * 1000.0,
             "gantry_rms_um": float(np.sqrt((gres ** 2).sum(axis=1).mean())) * 1000.0,
             "Tk": Tk, "yaw_urad": yaw, "yaw_slope_urad_per_mm_y": slope, "repeat_um": repeat,
-            "deg": int(deg), "n_poses": K, "n_dots": int(keep.sum()), "rejected": int((~keep).sum())}
+            "deg": int(deg), "n_poses": K, "n_dots": int(keep.sum()), "rejected": int((~keep).sum()),
+            "dots_per_pose": [int(v) for v in n_kept], "lens_dots": _lens_dots(n_kept),
+            "hull_frac": _polygon_area(model["hull"]) / float(w * h)}
+
+
+def _lens_dots(counts):
+    """The dots that pin a plate session's shared lens model P0: every pose's dots less the one
+    its own offset T_k takes, plus the one a single image spends on its constant term - so one
+    pose counts exactly as fit_plate counts it (solve_plate_session)."""
+    return int(sum(max(int(n) - 1, 0) for n in counts)) + 1
 
 
 def gantry_scale_report(A, A_sigma, ppm_now):

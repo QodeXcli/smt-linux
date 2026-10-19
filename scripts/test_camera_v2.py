@@ -1105,6 +1105,83 @@ for label, kw in (("a mirrored camera", {"mirror": True, "A": A_TRUE}),
           lambda: "%s; scales %s %s; bridge %s / rig %s" % (
               json.dumps(fM)[:160] if not fM.get("ok") else "ok", gM.get("scale_x"), gM.get("scale_y"),
               json.dumps(fM.get("result", {}).get("cam_preview")), json.dumps({k: round(v, 3) for k, v in fdM.items()})))
+
+# --- B1 with the plate bought for the machine (DEVision HC9-36-1.5), begun with no params ---------
+# 9 x 9 dots at a 3 mm pitch - at most 81 at a stop - under the full-resolution top camera at 16
+# um/px (Mark.tup, unmeasured): a lens with about 1 % barrel at the corners, the plate turned 3.7
+# deg, a gantry 0.3 % long in X and 0.3 % short in Y with 1 mrad of squareness, 0.05 px of centroid
+# noise, and the plate's printed frame in view. The 36 mm glass is smaller than the 49 x 33 mm
+# field, so what it rests on is in view at every stop: here 400 dot-sized features (1.6 mm) over
+# +-60 mm of it, none on the glass - without the off-plate rule they end this run as
+# index_ambiguous, a plate that "moved". The joint fit must be the cubic - from the dots of every
+# stop, not of one - and grade ok. (The same session with a 1.5x smaller field, and the fit a
+# per-stop median would have chosen, are T6b in test_vision_core.py.)
+A_HC9 = vs.rot(3.7) @ np.array([[1.003, 0.997 * math.sin(1e-3)], [0.0, 0.997 * math.cos(1e-3)]])
+rig9 = vs.FakeRig(pose_noise_mm=0.001, seed=97)
+rig9.set_top(TW, TH, um_per_px=16.0, rot_deg=181.3 + 3.7, A=A_HC9, k1=vs.corner_k1(TW, TH, -0.01),
+             centroid_noise_px=0.05, clutter=(400, 60.0, 19.5, 1.6), **vs.HC9_36_1_5)
+rig9.start(rig_publish)
+t = time.time()
+run9 = play("plate", {}, rig9)
+rig9.stop()
+print("      (HC9-36-1.5 plate session at %dx%d: %.1f s)" % (TW, TH, time.time() - t))
+st, b9 = run9["begin"]
+st, f9 = run9["end"] or (None, {})
+r9 = f9.get("result", {})
+g9 = r9.get("gantry", {})
+check("plate with no params: the HC9-36-1.5's defaults - 3 mm pitch, 36 mm plate, 31 stops within +-11.52 mm (0.32 x 36)",
+      lambda: b9["ok"] and b9["envelope"]["half_x_mm"] == 11.52 and b9["envelope"]["half_y_mm"] == 11.52
+      and sum(op["op"] == "measure" for op in b9["steps"]) == 31 and r9["pitch_mm"] == 3.0 and r9["plate_mm"] == 36.0,
+      lambda: json.dumps(b9.get("envelope")))
+check("HC9: every stop indexed with the frame in view, at most 81 dots each; finish ok, verdict ok, activated at once",
+      lambda: all_ok(run9) and len(run9["samples"]) == 31 and f9["ok"] and f9["verdict"]["level"] == "ok"
+      and f9["activated"] is True and len(r9["dots_per_pose"]) == 31 and max(r9["dots_per_pose"]) <= 81,
+      lambda: json.dumps({k: f9.get(k) for k in ("reason", "detail", "verdict")})[:400]
+      + json.dumps([r.get("detail") for _s, r in run9["samples"] if not r.get("ok")])[:300])
+off9 = [r.get("live", {}).get("off_plate") for _s, r in run9["samples"]]
+check("HC9: what lies round the glass is dropped as off the plate (%s at %d of 31 stops) - not counted against the"
+      " index, not fitted" % (sum(v or 0 for v in off9), sum(bool(v) for v in off9)),
+      lambda: all(isinstance(v, int) for v in off9) and sum(bool(v) for v in off9) >= 10, json.dumps(off9))
+# Pose 0's half of the rule, on one wide view (74 x 49 mm at 36 um/px) where index_lattice takes
+# some of those features onto the plate's lattice: dropped before the fit, every plate dot kept.
+img_w, _ij_w, _px_w = vs.render_dots(2048, 1366, vs.cam_matrix(36.0, 181.3 + 3.7), (0.237, -0.411),
+                                     k1=vs.corner_k1(2048, 1366, -0.01), noise=2.0, ss=2,
+                                     clutter=(400, 60.0, 19.5, 1.6), **vs.HC9_36_1_5)
+m_all, m_on = vsess.measure_dots_first(img_w, 3.0), vsess.measure_dots_first(img_w, 3.0, 36.0)
+check("measure_dots_first with plate_mm: what index_lattice took onto the lattice beyond the glass (%s of %s) is dropped"
+      " before the fit; the plate's 81 dots are all kept; on_plate is plate_mm / 2 plus a pitch" % (
+          m_on.get("n_off_plate"), len(m_all.get("ij", []))),
+      lambda: m_all["ok"] and m_on["ok"] and m_all["n_off_plate"] == 0 and m_on["n_off_plate"] > 0
+      and len(m_on["ij"]) + m_on["n_off_plate"] == len(m_all["ij"]) and np.abs(m_on["ij"]).max() * 3.0 <= 21.0
+      and int((np.abs(m_on["ij"]) <= 4).all(axis=1).sum()) == 81 and m_on["fit"]["n"] == m_all["fit"]["n"] == 81
+      and list(vsess.on_plate([[7, -7], [8, 0], [0, -8]], 3.0, 36.0)) == [True, False, False],
+      lambda: json.dumps({k: (m.get("n_off_plate"), len(m.get("ij", [])), m.get("fit", {}).get("n")) for k, m in
+                          (("all", m_all), ("on", m_on))}))
+check("HC9: the joint fit is the cubic - %s lens dots over %s of the frame, where one stop sees %s (min %s)"
+      % (r9.get("lens_dots"), r9.get("hull_frac") and round(r9["hull_frac"], 2), r9.get("dots_per_pose_median"),
+         r9.get("dots_per_pose_min")),
+      lambda: r9["deg"] == 3 and r9["lens_dots"] == r9["n_dots"] - 31 + 1 and r9["hull_frac"] >= 0.6
+      and r9["dots_per_pose_median"] < 100 and r9["dots_per_pose_min"] >= 16)
+check("HC9: back at the start, the plate is where it was (repeat %s um, graded at 10)" % (
+      r9.get("repeat_um") is not None and round(r9["repeat_um"], 2)),
+      lambda: r9["repeat_um"] is not None and r9["repeat_um"] < 5.0)
+check("HC9: intrinsic rms at the centroid noise (< 1.5 um); gantry scales (1.003 / 0.997) within 1e-4, squareness 1 mrad"
+      " within 0.15",
+      lambda: r9["intrinsic_rms_um"] < 1.5 and abs(g9["scale_x"] - 1.003) < 1e-4 and abs(g9["scale_y"] - 0.997) < 1e-4
+      and abs(g9["nonortho_mrad"] - 1.0) < 0.15,
+      lambda: "rms %.2f um, max %.2f um, gantry %.2f um; scales %.6f / %.6f (sigma %.1e); %.3f mrad" % (
+          r9["intrinsic_rms_um"], r9["intrinsic_max_um"], r9["gantry_rms_um"], g9["scale_x"], g9["scale_y"],
+          g9["sigma_x"], g9["nonortho_mrad"]))
+fd9 = preview_fd(lambda g: rig9.top_point_px(rig9.top_T(rig9.g_ref), g), rig9.g_ref, TW / 960.0)
+check("HC9: the verdict grades each stop's dots, the union hull and the return to the start (no median per stop, no lens"
+      " dots); cam_preview's sign and size right; the record names the plate (3.0 mm, 2 um, 36 mm) and verifies",
+      lambda: [c["id"] for c in f9["verdict"]["checks"]] == ["intrinsic_rms_um", "intrinsic_max_um", "gantry_rms_um", "n_poses",
+                                                              "dots_per_pose_min", "hull_frac", "repeat_um"]
+      and bridge_matches(r9["cam_preview"], fd9)
+      and storeV.get(f9["record_id"])["provenance"]["plate"] == {"pitch_mm": 3.0, "pitch_tol_um": 2.0, "plate_mm": 36.0}
+      and storeV.verify(f9["record_id"]) == (True, None),
+      lambda: json.dumps(f9["verdict"]["checks"])[:300])
+
 # Leave the full-resolution record active: the bottom map below names it.
 v2("POST", "/api/v2/cal/activate", {"id": ridA})
 
@@ -1597,13 +1674,27 @@ check("check_plan_limits refuses, never passes: no limits, no start, a target th
       and vsess.check_plan_limits([{"op": "moveto", "x": "100", "y": 250.0, "i": 0}], LIM, (100.0, 250.0))["detail"]["why"] == "not_a_number"
       and vsess.check_plan_limits([{"op": "moveto", "x": float("nan"), "y": 250.0, "i": 0}], LIM, (100.0, 250.0))["detail"]["why"] == "not_a_number")
 
-TP = {"intrinsic_rms_um": 1.0, "intrinsic_max_um": 5.0, "gantry_rms_um": 4.0, "n_poses": 31, "dots_per_pose_median": 400}
+TP = {"intrinsic_rms_um": 1.0, "intrinsic_max_um": 5.0, "gantry_rms_um": 4.0, "n_poses": 31, "dots_per_pose_min": 52,
+      "lens_dots": 2100, "hull_frac": 0.87, "repeat_um": 1.6}
 vl = lambda kind, res: vsess.verdict_for(kind, res)["level"]      # noqa: E731
-check("verdict top_plate: ok at the limits, warn up to 2x (half, for counts), fail beyond or when a figure is missing",
-      vl("top_plate", TP) == "ok" and vl("top_plate", dict(TP, intrinsic_rms_um=2.0, n_poses=20)) == "ok"
-      and vl("top_plate", dict(TP, intrinsic_rms_um=3.9)) == "warn" and vl("top_plate", dict(TP, dots_per_pose_median=120)) == "warn"
+check("verdict top_plate: ok at the limits (DOTS_MIN dots at the fewest stop, back at the start within 10 um), warn up to"
+      " 2x (half, for counts and the hull), fail beyond or when a figure is missing",
+      vl("top_plate", TP) == "ok" and vsess.DOTS_MIN == 9
+      and vl("top_plate", dict(TP, intrinsic_rms_um=2.0, n_poses=20, dots_per_pose_min=9, hull_frac=0.40, repeat_um=10.0)) == "ok"
+      and vl("top_plate", dict(TP, intrinsic_rms_um=3.9)) == "warn" and vl("top_plate", dict(TP, dots_per_pose_min=5)) == "warn"
+      and vl("top_plate", dict(TP, hull_frac=0.25)) == "warn" and vl("top_plate", dict(TP, repeat_um=19.5)) == "warn"
       and vl("top_plate", dict(TP, gantry_rms_um=20.5)) == "fail" and vl("top_plate", dict(TP, n_poses=9)) == "fail"
+      and vl("top_plate", dict(TP, dots_per_pose_min=4)) == "fail" and vl("top_plate", dict(TP, hull_frac=0.19)) == "fail"
+      and vl("top_plate", dict(TP, repeat_um=20.5)) == "fail" and vl("top_plate", dict(TP, repeat_um=None)) == "fail"
       and vl("top_plate", dict(TP, intrinsic_max_um=None)) == "fail")
+TP_OLD = {k: v for k, v in TP.items() if k not in ("dots_per_pose_min", "lens_dots", "hull_frac", "repeat_um")}
+check("verdict top_plate: a 9 x 9 plate's 81 dots at a stop is no shortfall (no median-per-stop gate); the lens dots are"
+      " reported, not graded - 20 stops of 9 dots already make 161, the cubic's 100 - and a result without the per-stop"
+      " minimum, the hull or the return to the start (made before they existed) fails",
+      vl("top_plate", dict(TP, dots_per_pose_median=72)) == "ok" and vl("top_plate", dict(TP, lens_dots=1)) == "ok"
+      and not {"dots_per_pose_median", "lens_dots"} & {c["id"] for c in vsess.verdict_for("top_plate", TP)["checks"]}
+      and cs.vcore._lens_dots([vsess.DOTS_MIN] * 20) == 161 and cs.vcore.choose_degree(161, 0.40) == 3
+      and vl("top_plate", dict(TP_OLD, dots_per_pose_median=1273)) == "fail")
 BM = {"rms_px": 0.2, "max_px": 0.8, "n": 28, "n_distinct": 27, "um_per_px": 29.2}
 check("verdict bottom_map: rms <= 0.3 px, max <= 1 px, 20 stops at different places; warn up to 2x; fit_residual's detail in um",
       vl("bottom_map", BM) == "ok" and vl("bottom_map", dict(BM, rms_px=0.5)) == "warn" and vl("bottom_map", dict(BM, max_px=2.5)) == "fail"
@@ -1611,15 +1702,25 @@ check("verdict bottom_map: rms <= 0.3 px, max <= 1 px, 20 stops at different pla
       and vsess.residual_detail(vsess.verdict_for("bottom_map", BM), BM) is None)
 check("verdict bottom_map: 28 measurements at 3 places (a grid shrunk to its start) fail, however many there were",
       vl("bottom_map", dict(BM, n=28, n_distinct=3)) == "fail" and vl("bottom_map", dict(BM, n_distinct=12)) == "warn")
-rd_cnt = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, dots_per_pose_median=150)), {})
-rd_um = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, intrinsic_rms_um=3.0, dots_per_pose_median=150)), {})
+rd_cnt = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, dots_per_pose_min=6)), {})
+rd_um = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, intrinsic_rms_um=3.0, dots_per_pose_min=6)), {})
 rd_px = vsess.residual_detail(vsess.verdict_for("bottom_map", dict(BM, rms_px=0.5)), {})
-check("fit_residual's x / lim (section 7's 'x um ... lim um') only for a residual: a count shortfall leaves them None and"
-      " says what fell short (value, limit, unit, fa); a residual comes first; a px figure with no scale is not converted",
-      rd_cnt["check"] == "dots_per_pose_median" and rd_cnt["x"] is None and rd_cnt["lim"] is None and rd_cnt["unit"] == "count"
-      and rd_cnt["value"] == 150 and rd_cnt["limit"] == 200 and rd_cnt["fa"]
+rd_hull = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, hull_frac=0.3)), {})
+rd_rep = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, repeat_um=30.0)), {})
+rd_rep2 = vsess.residual_detail(vsess.verdict_for("top_plate", dict(TP, repeat_um=30.0, intrinsic_rms_um=3.0)), {})
+check("fit_residual's x / lim (section 7's 'x um ... lim um') only for a residual: a count, hull or return-to-start"
+      " shortfall leaves them None and says what fell short (value, limit, unit, fa); a residual comes first, a plate that"
+      " slipped is no fit residual even at fail; a px figure with no scale is not converted",
+      lambda: rd_cnt["check"] == "dots_per_pose_min" and rd_cnt["x"] is None and rd_cnt["lim"] is None and rd_cnt["unit"] == "count"
+      and rd_cnt["value"] == 6 and rd_cnt["limit"] == 9 and rd_cnt["fa"]
       and (rd_um["check"], rd_um["x"], rd_um["lim"]) == ("intrinsic_rms_um", 3.0, 2.0)
-      and rd_px["check"] == "rms_px" and rd_px["x"] is None and rd_px["value"] == 0.5, json.dumps([rd_cnt, rd_um, rd_px]))
+      and (rd_hull["check"], rd_hull["unit"], rd_hull["value"], rd_hull["limit"]) == ("hull_frac", "ratio", 0.3, 0.4)
+      and rd_hull["x"] is None and rd_hull["lim"] is None and rd_hull["fa"]
+      and (rd_rep["check"], rd_rep["level"], rd_rep["unit"], rd_rep["value"], rd_rep["limit"]) == ("repeat_um", "fail", "um", 30.0, 10.0)
+      and rd_rep["x"] is None and rd_rep["lim"] is None and rd_rep["fa"]
+      and (rd_rep2["check"], rd_rep2["level"]) == ("repeat_um", "fail")
+      and rd_px["check"] == "rms_px" and rd_px["x"] is None and rd_px["value"] == 0.5,
+      json.dumps([rd_cnt, rd_um, rd_px, rd_hull, rd_rep, rd_rep2]))
 NA = {"nozzles": {"1": {"rms_um": 3.0, "n_angles": 8}, "5": {"skipped": "nozzle_unhomed"}}}
 check("verdict nozzle_axes: circle rms <= 5 um (warn <= 10), >= 6 angles, skipped nozzles not graded, none measured fails",
       vl("nozzle_axes", NA) == "ok" and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 7.0, "n_angles": 8}}}) == "warn"

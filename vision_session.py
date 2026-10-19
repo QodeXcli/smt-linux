@@ -523,11 +523,28 @@ def plan_tip_grid(start, J_est, w, h, max_half_mm=2.0, n=5, tip_px=None, tip_r_p
 # One frame's measurements (camera_service's settle loop calls these on every fresh frame)
 # =======================================================================================
 
-def measure_dots_first(img, pitch_mm):
+def on_plate(ij, pitch_mm, plate_mm):
+    """bool per dot: does its session index lie on the plate? The session's index origin is pose
+    0's dot nearest the image centre, and the start is set over the plate's middle (plan_plate),
+    so a plate dot is within plate_mm / 2 of it in each plate axis - plus a pitch of slack for a
+    start that is not dead centre. What lies beyond is the surface round the plate: a plate
+    smaller than the field (the HC9-36-1.5's 36 mm glass in a 49 x 33 mm view) shows it at every
+    stop, and a dot-sized feature there (a tapped hole, a screw head, a pad) is not a plate dot.
+    Measured with the dot's index, so to half a pitch, inside the pitch of slack. A start off the
+    middle moves the window with it: on the far side a plate whose dots reach its edge loses its
+    last rows (fewer dots, never a wrong one; the HC9's dots end 6 mm inside its glass), and on
+    the near side more of the surround is kept (simulated, 6 mm off in both axes among 400 such
+    features: index_ambiguous, as without the rule)."""
+    lim = float(plate_mm) / 2.0 + float(pitch_mm)
+    return (np.abs(np.asarray(ij, dtype=np.float64).reshape(-1, 2)) * float(pitch_mm) <= lim + 1e-9).all(axis=1)
+
+
+def measure_dots_first(img, pitch_mm, plate_mm=None):
     """The first plate image: detect_blobs -> index_lattice -> fit_plate, with camera_service's
     dots rule (too_few_dots below DOTS_MIN; no_lattice when the indexed dots do not fit a grid to
-    DOTS_MAX_RMS_PITCH of a pitch). Returns {ok, points, ij, fit, polarity, pitch_px, um_per_px}
-    or {ok: false, reason, detail}."""
+    DOTS_MAX_RMS_PITCH of a pitch). With plate_mm, a dot indexed off the plate (on_plate) is
+    dropped before the fit and counted in n_off_plate. Returns {ok, points, ij, fit, polarity,
+    pitch_px, um_per_px, n_off_plate} or {ok: false, reason, detail}."""
     H, W = img.shape
     det = vcore.detect_blobs(img)
     n_found = 0 if det is None else len(det["points"])
@@ -536,6 +553,13 @@ def measure_dots_first(img, pitch_mm):
         return {"ok": False, "reason": "too_few_dots", "detail": {"n": n_found, "min": DOTS_MIN}}
     ij, mask = lat
     P, IJ = det["points"][mask], ij[mask]
+    n_off = 0
+    if plate_mm is not None:
+        on = on_plate(IJ, pitch_mm, plate_mm)
+        n_off = int((~on).sum())
+        P, IJ = P[on], IJ[on]
+        if len(P) < DOTS_MIN:
+            return {"ok": False, "reason": "too_few_dots", "detail": {"n": int(len(P)), "min": DOTS_MIN, "off_plate": n_off}}
     fit = vcore.fit_plate(P, IJ, pitch_mm, W, H) if len(P) >= DOTS_MIN else None
     dec = vcore.decompose_2x2(fit["J_mm_per_px"]) if fit is not None else None
     um = 1000.0 * math.sqrt(abs(dec["det"])) if dec is not None else 0.0
@@ -547,7 +571,8 @@ def measure_dots_first(img, pitch_mm):
                 "detail": {"n": int(fit["n"]), "rms_um": round(float(fit["rms_um"]), 1),
                            "lim_um": round(lim_um, 1), "pitch_mm": float(pitch_mm)}}
     return {"ok": True, "points": P, "ij": IJ, "fit": fit, "polarity": det["polarity"],
-            "pitch_px": float(pitch_mm) * 1000.0 / um, "um_per_px": um, "n_outliers": det["n_outliers"]}
+            "pitch_px": float(pitch_mm) * 1000.0 / um, "um_per_px": um, "n_outliers": det["n_outliers"],
+            "n_off_plate": n_off}
 
 
 def measure_dots_later(img, pitch_px, polarity):
@@ -885,15 +910,21 @@ class PlateSession(Session):
     frame. Every later pose is indexed against it (assign_to_session) from a predicted offset:
     T_0 for the two 0.3-pitch bootstrap moves (with the commanded distance passed as moved_mm),
     then the affine fit over the poses so far. check_assignment's index_ambiguous ends the run -
-    the plate moved, or the gantry lost steps. After the bootstrap the grid is re-planned in
-    plate axes with A_est (replace_remaining). finish() is the joint fit, solve_plate_session."""
+    the plate moved, or the gantry lost steps. Before that rule, and before pose 0's fit, a dot
+    indexed off the plate (on_plate: the surface round a plate smaller than the field) is dropped
+    and counted (off_plate), so it can neither end the run nor enter the fit. After the bootstrap
+    the grid is re-planned in plate axes with A_est (replace_remaining). finish() is the joint
+    fit, solve_plate_session."""
 
     kind, record_kind, cam = "plate", "top_plate", "top"
     N_BOOT = 5
 
     def _params(self, p):
-        out = {"pitch_mm": _param(p, "pitch_mm", 1.0, 0.05, 10.0),
-               "plate_mm": _param(p, "plate_mm", 50.0, 5.0, 300.0),
+        # Defaults: the plate hamed was told to buy (plan0201-steps, "Plate chosen" 2026-10-19),
+        # a DEVision HC9-36-1.5 - 9 x 9 dots of 1.5 mm at a 3.0 mm pitch, 36 mm glass. Any other
+        # plate is these two parameters; nothing else in the session assumes this one.
+        out = {"pitch_mm": _param(p, "pitch_mm", 3.0, 0.05, 10.0),
+               "plate_mm": _param(p, "plate_mm", 36.0, 5.0, 300.0),
                "pitch_tol_um": _param(p, "pitch_tol_um", 2.0, 0.0, 100.0),
                "grid_n": _param(p, "grid_n", 5, 3, 9, integer=True),
                "z_ms_per_mm": _param(p, "z_ms_per_mm", Z_MS_PER_MM, 0.0, 2000.0)}
@@ -924,7 +955,7 @@ class PlateSession(Session):
         pose = int(self.steps[i].get("pose", 0))
         try:
             if pose == 0:
-                return measure_dots_first(img, self.params["pitch_mm"])
+                return measure_dots_first(img, self.params["pitch_mm"], self.params["plate_mm"])
             return measure_dots_later(img, self.pitch_px, self.polarity)
         except ValueError as e:
             return {"ok": False, "reason": "too_few_dots", "detail": {"n": 0, "min": DOTS_MIN, "error": str(e)}}
@@ -964,9 +995,10 @@ class PlateSession(Session):
             self.polarity, self.pitch_px = r0["polarity"], r0["pitch_px"]
             ij = np.asarray(r0["ij"], dtype=np.int64)
             T = vcore.apply_poly(self.model0, self.c[None, :])[0]
-            entry.update(n_dots=int(len(P)), polarity=self.polarity, um_per_px=r0["um_per_px"],
+            off = int(r0.get("n_off_plate") or 0)
+            entry.update(n_dots=int(len(P)), off_plate=off, polarity=self.polarity, um_per_px=r0["um_per_px"],
                          fit={k_: fit[k_] for k_ in ("rms_um", "max_um", "n", "rejected", "deg", "distortion_max_um", "hull_frac")})
-            live.update(n_dots=int(len(P)), um_per_px=round(r0["um_per_px"], 4), polarity=self.polarity)
+            live.update(n_dots=int(len(P)), off_plate=off, um_per_px=round(r0["um_per_px"], 4), polarity=self.polarity)
             keep = np.ones(len(P), dtype=bool)
         else:
             if k < 3:
@@ -975,15 +1007,26 @@ class PlateSession(Session):
                 A, t = self._A_est()
                 T_pred, moved = A @ np.asarray(d) + t, None
             ij, T, err = vcore.assign_to_session(P, self.model0, self.c, T_pred, pitch)
+            # The plate's dots only (on_plate), before the index_ambiguous rule: what lies round a
+            # small plate would otherwise count as dots off their index - with the HC9's 52-81 dots
+            # at a stop, a few dozen such features are over its 20 % - and end the run as a plate
+            # that moved. T is then taken again from the plate's dots alone.
+            on = on_plate(ij, pitch, self.params["plate_mm"])
+            off = int((~on).sum())
+            if off:
+                P = P[on]
+                if len(P) < DOTS_MIN:
+                    raise _Abort("too_few_dots", k=k + 1, i=i, n=int(len(P)), min=DOTS_MIN, off_plate=off)
+                ij, T, err = vcore.assign_to_session(P, self.model0, self.c, T_pred, pitch)
             ok, reason, det = vcore.check_assignment(T, T_pred, err, pitch, moved_mm=moved)
-            entry.update(T_pred=list(map(float, T_pred)), check=det)
+            entry.update(T_pred=list(map(float, T_pred)), check=det, off_plate=off)
             if not ok:
                 raise _Abort(reason, k=k + 1, i=i, e=det.get("e"), bad_frac=round(det["bad_frac"], 3),
-                             shift_mm=round(det["shift_mm"], 4), moved_mm=moved)
+                             shift_mm=round(det["shift_mm"], 4), moved_mm=moved, off_plate=off)
             keep = err <= 0.3
             if int(keep.sum()) < DOTS_MIN:
-                raise _Abort("too_few_dots", k=k + 1, i=i, n=int(keep.sum()), min=DOTS_MIN)
-            live.update(n_dots=int(keep.sum()), shift_um=round(1000.0 * float(np.hypot(*(T - T_pred))), 1),
+                raise _Abort("too_few_dots", k=k + 1, i=i, n=int(keep.sum()), min=DOTS_MIN, off_plate=off)
+            live.update(n_dots=int(keep.sum()), off_plate=off, shift_um=round(1000.0 * float(np.hypot(*(T - T_pred))), 1),
                         bad_frac=round(float(det["bad_frac"]), 3))
         P, ij = P[keep], ij[keep]
         self.obs.append({"g": np.asarray(d, dtype=np.float64), "P": P, "ij": ij})
@@ -1029,10 +1072,15 @@ class PlateSession(Session):
         pw, ph = PREVIEW_PX["top"]
         div = W / float(pw)
         bridge = vcore.cam_preview_matrix(sol["J_mm_per_px"], sol["A"], div) if abs(H / float(ph) - div) < 1e-9 else None
+        npp = sol["dots_per_pose"]
         return {
             "pitch_mm": p["pitch_mm"], "pitch_tol_um": p["pitch_tol_um"], "plate_mm": p["plate_mm"],
             "n_poses": int(sol["n_poses"]), "n_dots": int(sol["n_dots"]), "rejected": int(sol["rejected"]),
-            "dots_per_pose_median": float(np.median([len(o["P"]) for o in self.obs])), "deg": int(sol["deg"]),
+            # What the joint fit kept, per pose (pins its T_k) and over the session (pins the lens
+            # model P0): the verdict grades dots_per_pose_min and hull_frac; lens_dots is what
+            # chose the degree, reported (_CHECKS says why it is not graded).
+            "dots_per_pose": npp, "dots_per_pose_min": int(min(npp)), "dots_per_pose_median": float(np.median(npp)),
+            "lens_dots": int(sol["lens_dots"]), "hull_frac": float(sol["hull_frac"]), "deg": int(sol["deg"]),
             "intrinsic_rms_um": sol["intrinsic_rms_um"], "intrinsic_max_um": sol["intrinsic_max_um"],
             "gantry_rms_um": sol["gantry_rms_um"], "repeat_um": sol["repeat_um"],
             "yaw_urad": sol["yaw_urad"], "yaw_slope_urad_per_mm_y": sol["yaw_slope_urad_per_mm_y"],
@@ -1284,14 +1332,58 @@ def open_session(kind, params, status, calib=None, active=None, now=None):
 # Verdicts (plan0201 section 7)
 # =======================================================================================
 
-# (result key, rule, ok limit, unit, Persian name). warn up to 2x the limit (half, for a count).
+# (result key, rule, ok limit, unit, Persian name). warn up to 2x the limit (half, for a count or
+# a fraction).
+#
+# top_plate's data checks follow what pins each part of the joint fit (vision_core.
+# solve_plate_session), so they mean the same for any plate - plan0201 section 7's "median >= 200
+# dots per pose" assumed a dense plate, and the 9 x 9 HC9-36-1.5 shows at most 81 at a stop:
+#   dots_per_pose_min >= 9    DOTS_MIN, the floor every stop is already held to (too_few_dots),
+#                             graded again after the joint fit's outlier rule - which can take
+#                             more of a stop's dots. Above it the count does not limit the
+#                             gantry: a pose's offset T_k is the mean of its dots through the
+#                             shared P0, so one kept dot e off moves it by e/n, and a kept dot is
+#                             at most _robust_keep's 4 x 1.4826 x the median residual off (about
+#                             5.5 um in a simulated HC9 session): 0.6 um at 9 dots, and A by under
+#                             5e-6 (simulated), against a scale sigma near 5e-5. The HC9's fewest
+#                             at a stop, simulated from a centred start: 52 at 16 um/px, 24 with a
+#                             1.5x smaller field (15 there when the start is a pitch off the middle
+#                             in both axes). Warn at 5-8, fail at 3-4; under 3, solve_plate_session
+#                             refuses.
+#   hull_frac >= 0.40         the hull of every kept dot, all poses together, as a fraction of the
+#                             frame: where P0 was fitted (apply_poly flags anything outside it).
+#                             0.40 is choose_degree's other condition for the cubic - fitted to a
+#                             smaller patch it extrapolates wildly. The HC9's 31 stops cover 0.87
+#                             of the frame at 16 um/px (0.81 with the smaller field); one stop 0.36.
+#   repeat_um <= 10 um        the plan ends where it began (plan_plate), and this is how far the
+#                             plate seems to have moved between the two: a plate that slipped or
+#                             crept during the run, or a gantry that does not come back. Nothing
+#                             else here sees it - the joint fit takes most of it into A, not into
+#                             gantry_rms: simulated, a 30 um slip part-way through left gantry_rms
+#                             at 9.2 um and the gantry scale 1.7e-3 (9 sigma) off, or the squareness
+#                             1.7 mrad; 40 um of steady creep, 8.5 um and 1.2e-3. A clean session
+#                             reads 0.5-2.5 um with 1 um of gantry scatter per move (simulated).
+#                             10 um is a decision, not a measurement - this gantry's repeatability
+#                             is unmeasured - and a slip or creep under it is NOT detected: it
+#                             moves the gantry scale by up to about 5e-5 per um over the HC9's
+#                             23 mm grid (simulated), so up to about 5e-4 at the limit. The figure
+#                             exists only when the last stop's reported x/y is the first's
+#                             (missing: fail); /api/status reports the demand position, so a
+#                             return to the start reads the same.
+# lens_dots is reported, not graded: every dot less one per pose for its T_k (plus one: fit_plate's
+# count, for a single pose) is what pins P0, and choose_degree's cubic needs 100 of them. At the ok
+# limits of n_poses (20) and dots_per_pose_min (9) it is at least 20 x 8 + 1 = 161, so with
+# hull_frac >= 0.40 the fit is the cubic a lens's radial r^3 term needs; below those limits they
+# already warn. A check that can never decide the verdict would only look like one more guard.
 _CHECKS = {
     "top_plate": (
         ("intrinsic_rms_um", "le", 2.0, "um", "خطای مدل دوربین بالا (rms)"),
         ("intrinsic_max_um", "le", 8.0, "um", "بیشترین خطای مدل دوربین بالا"),
         ("gantry_rms_um", "le", 10.0, "um", "خطای مدل حرکت گانتری (rms)"),
         ("n_poses", "ge", 20, "count", "تعداد توقف‌های اندازه‌گیری‌شده"),
-        ("dots_per_pose_median", "ge", 200, "count", "میانه‌ی تعداد نقطه در هر توقف"),
+        ("dots_per_pose_min", "ge", DOTS_MIN, "count", "کمترین تعداد نقطه در یک توقف"),
+        ("hull_frac", "ge", 0.40, "ratio", "بخشی از تصویر که نقطه‌های همه‌ی توقف‌ها پوشانده‌اند"),
+        ("repeat_um", "le", 10.0, "um", "اختلاف برگشت به نقطه‌ی شروع (لغزش صفحه یا گانتری)"),
     ),
     "bottom_map": (
         ("rms_px", "le", 0.3, "px", "خطای نقشه‌ی دوربین پایین (rms)"),
@@ -1300,6 +1392,8 @@ _CHECKS = {
         ("n_distinct", "ge", 20, "count", "تعداد جاهای متفاوتِ اندازه‌گیری‌شده"),
     ),
 }
+# Checks in um that are not a fit's residual, so residual_detail never words them as one.
+_NOT_RESIDUAL = ("repeat_um",)
 
 
 def _grade(value, rule, limit, warn_factor=2.0):
@@ -1321,8 +1415,10 @@ def verdict_for(kind, result):
     """{level: "ok"|"warn"|"fail", checks: [{id, ok, level, value, limit, warn_limit, unit, fa}]}
     by plan0201 section 7; the level is the worst check's.
 
-      top_plate   intrinsic rms <= 2 um, max <= 8 um, gantry rms <= 10 um, >= 20 poses,
-                  median >= 200 dots per pose; warn up to 2x those (half, for the counts)
+      top_plate   intrinsic rms <= 2 um, max <= 8 um, gantry rms <= 10 um, >= 20 poses, >= 9
+                  (DOTS_MIN) dots kept at every pose, a union hull >= 0.40 of the frame, back at
+                  the start within 10 um (_CHECKS says why each); warn up to 2x those (half, for
+                  counts and the hull)
       bottom_map  rms <= 0.3 px, max <= 1 px, n_distinct (stops at different places) >= 20;
                   warn up to 2x (half, for the count)
       nozzle_axes per measured nozzle: circle rms <= 5 um (warn <= 10), >= 6 angles (else fail);
@@ -1378,23 +1474,28 @@ def residual_detail(verdict, result=None):
 
     x and lim are what section 7's template interpolates as 'x um ... lim um', so they are set
     ONLY for a residual: um as it is, px converted with the result's um_per_px. For anything
-    else - a count (too few stops, too few dots per stop), an angle, a ratio, or a px figure
-    with no scale to convert it - x and lim are None, and value / limit / unit / fa (the
-    check's Persian name) say what fell short; the page words that case from fa, never with
-    the residual template."""
+    else - a count (too few stops, too few dots per stop), an angle, a ratio, a px figure with
+    no scale to convert it, or a length that is not a fit's residual (_NOT_RESIDUAL: the plate's
+    return to its start, whose remedy is a plate that cannot slip, not a cleaner plate) - x and
+    lim are None, and value / limit / unit / fa (the check's Persian name) say what fell short;
+    the page words that case from fa, never with the residual template."""
     if not verdict or verdict.get("level") == "ok":
         return None
     bad = [c for c in verdict.get("checks", []) if c["level"] != "ok"]
     if not bad:
         return None
-    bad.sort(key=lambda c: (-LEVELS.index(c["level"]), c["unit"] not in ("um", "px")))
+
+    def residual(c):
+        return c["unit"] in ("um", "px") and c["id"] not in _NOT_RESIDUAL
+
+    bad.sort(key=lambda c: (-LEVELS.index(c["level"]), not residual(c)))
     c = bad[0]
     x = lim = None
     v, limit = _num(c["value"]), _num(c["limit"])
     um = _num((result or {}).get("um_per_px"))
-    if c["unit"] == "um":
+    if residual(c) and c["unit"] == "um":
         x, lim = v, limit
-    elif c["unit"] == "px" and um is not None and um > 0:
+    elif residual(c) and um is not None and um > 0:
         x, lim = (None if v is None else v * um), (None if limit is None else limit * um)
     return {"check": c["id"], "level": c["level"], "value": c["value"], "limit": c["limit"], "unit": c["unit"],
             "fa": c["fa"], "x": None if x is None else round(x, 2), "lim": None if lim is None else round(lim, 2)}

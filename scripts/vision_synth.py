@@ -7,7 +7,8 @@ whose own rounding could hide (or invent) a centroid bias. Defocus is a separabl
 Gaussian. Noise comes from numpy's seeded generator, so a failing run can be replayed.
 
   dot plates   scale, rotation, mirror, k1 radial distortion, polarity, vignette, defocus,
-               dust, noise                                   -> render_dots
+               dust, noise, centroid noise, the plate's printed frame, dot-sized features
+               round the plate                               -> render_dots, HC9_36_1_5
   nozzle tips  disc or ring (dark bore), either polarity      -> tip_shapes + render_scene
   chips        body, two terminals, the tip ring visible round them; tombstones; two parts
                                                              -> chip_shapes + render_scene
@@ -86,14 +87,39 @@ def to_u8(img, noise=0.0, seed=0):
 
 
 # ---------------------------------------------------------------- dot plates
+# The plate hamed was told to buy (plan0201-steps, "Plate chosen", 2026-10-19): DEVision
+# HC9-36-1.5, 9 x 9 chrome dots of 1.5 mm at a 3.0 mm pitch (centres over 24 x 24 mm) on 36 x 36
+# mm clear glass, pitch accuracy +-0.5 um, inside a printed frame with one corner chamfered. The
+# dots are the seller's figures. The frame's size, line width and chamfer are NOT: no drawing was
+# supplied, so they are a guess (centreline +-15 mm, between the dots' edge at 12.75 mm and the
+# glass edge at 18, a 0.3 mm line, 3 mm chamfer) - there to show that a frame in view is never
+# taken for a dot, not to model this plate's frame.
+HC9_36_1_5 = {"pitch": 3.0, "dot_mm": 1.5, "plate_half": 4, "frame": (15.0, 0.3, 3.0)}
+
+
+def corner_k1(W, H, frac):
+    """The k1 of dot_grid's radial model that moves the image's corners by frac of their radius
+    (frac < 0: barrel, the corners pulled in)."""
+    s = max(W, H) / 2.0
+    return frac / ((W - 1) ** 2 / 4.0 + (H - 1) ** 2 / 4.0) * s * s
+
+
+def plate_px(W, H, M_mm_per_px, T, k1, Q):
+    """Where plate points Q (Nx2, plate mm) appear: px = c + d(M^-1 (Q - T)), d the radial
+    distortion r(1 + k1 |r|^2 / s^2), s = max(W, H)/2, T the plate point on the image-centre ray."""
+    Minv = np.linalg.inv(np.asarray(M_mm_per_px, dtype=np.float64))
+    c = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
+    s = max(W, H) / 2.0
+    r = (np.asarray(Q, dtype=np.float64).reshape(-1, 2) - np.asarray(T, dtype=np.float64)) @ Minv.T
+    rr = (r ** 2).sum(axis=1, keepdims=True) / (s * s)
+    return c + r * (1.0 + k1 * rr)
+
+
 def dot_grid(W, H, M_mm_per_px, T, k1=0.0, pitch=1.0, plate_half=None, n=None, margin=20):
     """Dot centres in px. Plate point Q = (I, J).pitch maps to px = c + d(M^-1 (Q - T)), where d
     is radial distortion r(1 + k1 |r|^2 / s^2), s = max(W, H)/2, and T is the plate point on
     the image-centre ray. plate_half limits |I|, |J| (the physical plate). Returns (IJ, px)."""
     M = np.asarray(M_mm_per_px, dtype=np.float64)
-    Minv = np.linalg.inv(M)
-    c = np.array([(W - 1) / 2.0, (H - 1) / 2.0])
-    s = max(W, H) / 2.0
     T = np.asarray(T, dtype=np.float64)
     if n is None:
         reach = (math.hypot(W, H) / 2.0 + margin) * float(np.linalg.svd(M, compute_uv=False)[0]) * (1 + abs(k1)) + 2 * pitch
@@ -102,11 +128,32 @@ def dot_grid(W, H, M_mm_per_px, T, k1=0.0, pitch=1.0, plate_half=None, n=None, m
     IJ = np.column_stack([I.ravel(), Jg.ravel()])
     if plate_half is not None:
         IJ = IJ[(np.abs(IJ) <= plate_half).all(axis=1)]
-    r = (IJ * pitch - T) @ Minv.T
-    rr = (r ** 2).sum(axis=1, keepdims=True) / (s * s)
-    px = c + r * (1.0 + k1 * rr)
+    px = plate_px(W, H, M, T, k1, IJ * pitch)
     ok = (px[:, 0] > -margin) & (px[:, 0] < W + margin) & (px[:, 1] > -margin) & (px[:, 1] < H + margin)
     return IJ[ok], px[ok]
+
+
+def frame_line(half, width, chamfer):
+    """Plate-mm centreline samples of a square frame of half-size `half` whose (+I, +J) corner is
+    cut by `chamfer`, a third of the line width apart: drawn as overlapping discs of the line's
+    width, it is a solid band."""
+    corners = [(-half, -half), (half, -half), (half, half - chamfer), (half - chamfer, half), (-half, half)]
+    step = width / 3.0
+    pts = []
+    for a, b in zip(corners, corners[1:] + corners[:1]):
+        a, b = np.asarray(a, dtype=np.float64), np.asarray(b, dtype=np.float64)
+        n = max(1, int(math.ceil(float(np.hypot(*(b - a))) / step)))
+        pts.append(a + (np.arange(n) / float(n))[:, None] * (b - a))
+    return np.vstack(pts)
+
+
+def clutter_points(n, reach_mm, keep_out_mm, seed=12345):
+    """Plate-mm centres of n dot-sized features scattered over +-reach_mm of the surface a plate
+    rests on, none within keep_out_mm of the plate's middle in either axis (the glass): tapped
+    holes, screw heads or a board's pads round a plate smaller than the field. Seeded, and fixed
+    to the plate (they move with it, as the glass does)."""
+    q = np.random.default_rng(seed).uniform(-reach_mm, reach_mm, (int(n), 2))
+    return q[np.abs(q).max(axis=1) > keep_out_mm]
 
 
 def disc_coverage(W, H, px, rad_px, ss=4, cov=None):
@@ -139,14 +186,39 @@ def disc_coverage(W, H, px, rad_px, ss=4, cov=None):
 
 
 def render_dots(W, H, M_mm_per_px, T, k1=0.0, pitch=1.0, dot_mm=0.5, polarity="bright", fg=210.0, bg=35.0,
-                vignette=0.0, defocus=1.0, dust=0, noise=3.0, plate_half=None, ss=4, seed=0):
+                vignette=0.0, defocus=1.0, dust=0, noise=3.0, plate_half=None, ss=4, seed=0, centroid_noise_px=0.0,
+                frame=None, clutter=None):
     """A glass dot plate as the top camera sees it. Returns (uint8 image, IJ, px of every
-    rendered dot centre). polarity "dark" swaps the levels (dark dots on a bright field)."""
+    rendered dot centre). polarity "dark" swaps the levels (dark dots on a bright field).
+
+    centroid_noise_px: each dot is drawn that far (Gaussian, per axis, seeded) from where the
+    plate puts it - the centroid scatter a real sensor and a real chrome edge add, which this
+    renderer's pixel noise alone leaves at about 0.01 px rms on a dot 94 px across (noise 2,
+    ss 2, measured). The px returned are where the dots were drawn.
+    frame: (half_mm, width_mm, chamfer_mm), the plate's printed frame (frame_line), drawn in the
+    dots' level.
+    clutter: (n, reach_mm, keep_out_mm, dot_mm), dot-sized features round the plate
+    (clutter_points), drawn in the dots' level and not returned: what the session must not take
+    for plate dots."""
     IJ, px = dot_grid(W, H, M_mm_per_px, T, k1, pitch, plate_half)
+    if centroid_noise_px:
+        px = px + np.random.default_rng(seed + 2).normal(0.0, float(centroid_noise_px), px.shape)
     s_mm = float(math.sqrt(abs(np.linalg.det(np.asarray(M_mm_per_px)))))
     rad = dot_mm / 2.0 / s_mm
     lo, hi = (bg, fg) if polarity == "bright" else (fg, bg)
     img = disc_coverage(W, H, px, rad, ss)
+    if frame is not None:
+        half, width, chamfer = (float(v) for v in frame)
+        fpx = plate_px(W, H, M_mm_per_px, T, k1, frame_line(half, width, chamfer))
+        fr = width / 2.0 / s_mm
+        on = (fpx[:, 0] > -fr - 2) & (fpx[:, 0] < W + fr + 2) & (fpx[:, 1] > -fr - 2) & (fpx[:, 1] < H + fr + 2)
+        disc_coverage(W, H, fpx[on], fr, ss, cov=img)
+    if clutter is not None:
+        n, reach, keep_out, c_mm = clutter
+        cpx = plate_px(W, H, M_mm_per_px, T, k1, clutter_points(n, reach, keep_out))
+        cr = float(c_mm) / 2.0 / s_mm
+        on = (cpx[:, 0] > -cr - 2) & (cpx[:, 0] < W + cr + 2) & (cpx[:, 1] > -cr - 2) & (cpx[:, 1] < H + cr + 2)
+        disc_coverage(W, H, cpx[on], cr, ss, cov=img)
     np.clip(img, 0.0, 1.0, out=img)
     img *= np.float32(hi - lo)
     img += np.float32(lo)
@@ -296,11 +368,16 @@ class FakeRig:
 
     # --- the cameras -------------------------------------------------------------------
     def set_top(self, W, H, um_per_px=16.0, rot_deg=181.3, mirror=False, A=None, t0=(0.237, -0.411), k1=2e-3,
-                pitch=1.0, dot_mm=0.5, plate_half=25, noise=2.0, defocus=1.0, ss=2, polarity="bright", fps=30.0):
+                pitch=1.0, dot_mm=0.5, plate_half=25, noise=2.0, defocus=1.0, ss=2, polarity="bright", fps=30.0,
+                centroid_noise_px=0.0, frame=None, clutter=None):
+        """The top camera and the plate under it. The defaults are a dense plate (1 mm pitch, 51 x
+        51 dots); **HC9_36_1_5 gives the plate bought for the machine. centroid_noise_px, frame and
+        clutter (what the plate rests on): render_dots."""
         self.top = {"W": int(W), "H": int(H), "M": cam_matrix(um_per_px, rot_deg, mirror),
                     "A": np.eye(2) if A is None else np.asarray(A, dtype=np.float64), "t0": np.asarray(t0, dtype=np.float64),
                     "k1": float(k1), "pitch": float(pitch), "dot_mm": float(dot_mm), "plate_half": plate_half,
-                    "noise": float(noise), "defocus": float(defocus), "ss": int(ss), "polarity": polarity, "fps": float(fps)}
+                    "noise": float(noise), "defocus": float(defocus), "ss": int(ss), "polarity": polarity, "fps": float(fps),
+                    "centroid_noise_px": float(centroid_noise_px), "frame": frame, "clutter": clutter}
         self._render("top")
 
     def set_bottom(self, W, H, J, p_ref, offsets=None, focus_mm=6.0, depth_mm=0.15, runout_mm=None, k_r=17.778,
@@ -355,7 +432,9 @@ class FakeRig:
             if self.lights["upper"]:
                 img, _ij, _px = render_dots(t["W"], t["H"], t["M"], self.top_T(self.phys), k1=t["k1"], pitch=t["pitch"],
                                             dot_mm=t["dot_mm"], polarity=t["polarity"], defocus=t["defocus"],
-                                            noise=t["noise"], plate_half=t["plate_half"], ss=t["ss"], seed=seed)
+                                            noise=t["noise"], plate_half=t["plate_half"], ss=t["ss"], seed=seed,
+                                            centroid_noise_px=t["centroid_noise_px"], frame=t["frame"],
+                                            clutter=t["clutter"])
             else:
                 img = to_u8(np.full((t["H"], t["W"]), 12.0, dtype=np.float32), t["noise"], seed)
         elif cam == "bottom" and self.bottom is not None:

@@ -131,19 +131,22 @@ check("T5 a point outside the dot hull is flagged", list(inside) == [True, False
 # ---------------------------------------------------------------------------------------
 # T6-T7: plate session (point level: the image path is T1-T3's; this is the session maths)
 # ---------------------------------------------------------------------------------------
-def session_points(Mcam, Tk, rng, k1=2e-3, yaw_rad=0.0):
+def session_points(Mcam, Tk, rng, k1=2e-3, yaw_rad=0.0, pitch=1.0, plate_half=25, noise_px=0.015, margin=-20):
     """What detect_blobs returns at one pose, with T1's measured centroid noise (0.015 px),
-    in shuffled order. yaw turns the camera about its own centre for this pose only."""
+    in shuffled order. yaw turns the camera about its own centre for this pose only. margin: how
+    far inside the frame a dot centre must be (a dot cut by the border is not detected)."""
     Mp = vs.rot(math.degrees(yaw_rad)) @ Mcam if yaw_rad else Mcam
-    IJ, px = vs.dot_grid(TW, TH, Mp, Tk, k1, 1.0, plate_half=25, margin=-20)
+    IJ, px = vs.dot_grid(TW, TH, Mp, Tk, k1, pitch, plate_half=plate_half, margin=margin)
     order = rng.permutation(len(px))
-    return IJ[order], px[order] + rng.normal(0.0, 0.015, (len(px), 2))
+    return IJ[order], px[order] + rng.normal(0.0, noise_px, (len(px), 2))
 
 
-def run_session(A_true, poses, rng, yaw_per_mm_y=0.0, displace_at=None, displace=(0.0, 0.0)):
+def run_session(A_true, poses, rng, yaw_per_mm_y=0.0, displace_at=None, displace=(0.0, 0.0), um=16.0, **plate):
     """Plays the plate session the way vision_session will: index pose 0, bootstrap poses
-    predicted from T_0, then predictions from an affine fit to the poses so far."""
-    Mcam = vs.cam_matrix(16.0, 181.3)
+    predicted from T_0, then predictions from an affine fit to the poses so far. plate:
+    session_points' plate and noise keywords (a dense 1 mm plate unless given)."""
+    Mcam = vs.cam_matrix(um, 181.3)
+    pitch = float(plate.get("pitch", 1.0))
     t0 = np.array([0.31, -0.22])
     obs, T_hist, G_hist = [], [], []
     report = {"frames": [], "checks": [], "T": T_hist, "G": G_hist}
@@ -153,11 +156,12 @@ def run_session(A_true, poses, rng, yaw_per_mm_y=0.0, displace_at=None, displace
         Tk = A_true @ g + t0 + rng.normal(0.0, 0.002, 2)
         if displace_at == k:
             Tk = Tk + np.asarray(displace, float)
-        IJ, P = session_points(Mcam, Tk, rng, yaw_rad=yaw_per_mm_y * 1e-6 * g[1])
+        IJ, P = session_points(Mcam, Tk, rng, yaw_rad=yaw_per_mm_y * 1e-6 * g[1], **plate)
         if k == 0:
             ij, mask = vc.index_lattice(P, TW, TH)
             P, ij, IJ = P[mask], ij[mask], IJ[mask]
-            f0 = vc.fit_plate(P, ij, 1.0, TW, TH)
+            f0 = vc.fit_plate(P, ij, pitch, TW, TH)
+            report["fit0"] = f0
             model0 = f0["model"]
             T = vc.apply_poly(model0, C_TOP[None, :])[0]
             Q, o, ok0 = integer_frame(ij, IJ)
@@ -169,9 +173,10 @@ def run_session(A_true, poses, rng, yaw_per_mm_y=0.0, displace_at=None, displace
             else:
                 f = vc.fit_affine(np.array(G_hist), np.array(T_hist))
                 T_pred, moved = f["M"] @ g + f["t"], None
-            ij, T, err = vc.assign_to_session(P, model0, C_TOP, T_pred, 1.0)
-            ok, reason, detail = vc.check_assignment(T, T_pred, err, 1.0, moved_mm=moved)
+            ij, T, err = vc.assign_to_session(P, model0, C_TOP, T_pred, pitch)
+            ok, reason, detail = vc.check_assignment(T, T_pred, err, pitch, moved_mm=moved)
             report["checks"].append((k, ok, reason, detail))
+            report["frac_max"] = max(report.get("frac_max", 0.0), float(err.max()) if err.size else 0.0)
             if not ok:
                 report["stopped_at"] = k
                 return None, report
@@ -257,6 +262,60 @@ for at, disp in ((3, (0.2, 0.0)), (1, (0.05, 0.0))):
     c7b = [c for c in rep7b["checks"] if c[0] == at]
     ctl.append(bool(c7b) and c7b[0][1] and len(rep7b["frames"]) > at and rep7b["frames"][at])
 check("T7 control: 0.2 pitch off a prediction, 0.05 off a bootstrap move: accepted, indices right", all(ctl), str(ctl))
+
+# T6b: the plate bought for the machine, a DEVision HC9-36-1.5 - 9 x 9 dots at a 3 mm pitch, so
+# at most 81 at a pose, under the 100 a cubic needs in one image. The joint fit's P0 is shared by
+# every pose, so its degree comes from the session's lens dots and union hull, not from one pose:
+# the cubic a ~1 % barrel lens needs. 16 um/px is the vendor's Mark.tup figure, unmeasured, so the
+# same session runs again with a field 1.5x smaller. Centroid noise 0.05 px; gantry scale +0.3 % /
+# -0.3 %, 1 mrad of squareness, the plate turned 3.7 deg; poses as plan_plate lays them out for a
+# 36 mm plate (+-11.52 mm). A dot cut by the image's edge is not detected, hence the margin.
+t = time.time()
+A_hc9 = vs.rot(3.7) @ np.array([[1.003, 0.997 * math.sin(1e-3)], [0.0, 0.997 * math.cos(1e-3)]])
+H9 = 0.32 * 36.0
+v9 = [-H9, -H9 / 2.0, 0.0, H9 / 2.0, H9]
+poses9 = [(0, 0), (0.9, 0), (0, 0.9), (2, 0), (0, 2)] + [(x, y) for j, y in enumerate(v9)
+                                                         for x in (v9 if j % 2 == 0 else v9[::-1])] + [(0, 0)]
+for um9 in (16.0, 16.0 / 1.5):
+    plate9 = {"pitch": 3.0, "plate_half": 4, "noise_px": 0.05, "k1": vs.corner_k1(TW, TH, -0.01),
+              "margin": -(0.75 / (um9 / 1000.0) + 2.0)}
+    obs9, rep9 = run_session(A_hc9, poses9, np.random.default_rng(19), um=um9, **plate9)
+    tag = "HC9 at %.2f um/px" % um9
+    n9 = [len(o["P"]) for o in obs9] if obs9 is not None else [0]
+    check("T6b %s: every pose indexed right, at most 81 dots each (%d..%d), index error under 0.3 pitch (%.3f)"
+          % (tag, min(n9), max(n9), rep9.get("frac_max", 9.0)),
+          obs9 is not None and all(rep9["frames"]) and len(obs9) == 31 and max(n9) <= 81 and rep9["frac_max"] < 0.3)
+    if obs9 is None:
+        continue
+    s9 = vc.solve_plate_session(obs9, 3.0, TW, TH)
+    g9 = vc.gantry_scale_report(s9["A"], s9["A_sigma"], 500.0)
+    sig9 = max(g9["sigma_x"], g9["sigma_y"])
+    check("T6b %s: the joint fit is a cubic - from %d lens dots over %.2f of the frame, not the %d a pose sees"
+          % (tag, s9["lens_dots"], s9["hull_frac"], int(np.median(n9))),
+          s9["deg"] == 3 and s9["lens_dots"] == sum(s9["dots_per_pose"]) - 31 + 1 and sum(s9["dots_per_pose"]) == s9["n_dots"]
+          and s9["hull_frac"] > 0.6 and vc.choose_degree(int(np.median(n9)), s9["hull_frac"]) == 2)
+    # In the session's own sigma: its 2 um of gantry scatter per pose leaves about 5e-5 in scale and
+    # 0.07 mrad in squareness, so a fixed 1e-4 / 0.15 mrad would be 2 sigma - a seed's luck. Over 12
+    # seeds at this start, both fields, the worst was 2.1 sigma in scale and 1.7 in squareness.
+    sq9 = 1000.0 * math.hypot(g9["sigma_x"], g9["sigma_y"])
+    check("T6b %s: intrinsic rms at the centroid noise (< 1.5 um); scales (1.003 / 0.997) and squareness (1 mrad) within 4"
+          " sigma of the session's own" % tag,
+          s9["intrinsic_rms_um"] < 1.5 and abs(g9["scale_x"] - 1.003) < 4 * g9["sigma_x"]
+          and abs(g9["scale_y"] - 0.997) < 4 * g9["sigma_y"] and abs(g9["nonortho_mrad"] - 1.0) < 4 * sq9,
+          "rms %.2f um, max %.2f um; scales %.6f / %.6f (sigma %.1e / %.1e); %.3f mrad (sigma %.3f)"
+          % (s9["intrinsic_rms_um"], s9["intrinsic_max_um"], g9["scale_x"], g9["scale_y"], g9["sigma_x"], g9["sigma_y"],
+             g9["nonortho_mrad"], sq9))
+    # At 16 um/px each pose's dots are a 24 mm block that the grid moves across the frame, so the
+    # barrel a quadratic leaves differs from pose to pose and leaks into the T_k - into the gantry
+    # scale. With the smaller field the plate fills every pose's frame and the leak mostly cancels.
+    q9 = vc.solve_plate_session(obs9, 3.0, TW, TH, deg=2)
+    gq9 = vc.gantry_scale_report(q9["A"], None, 500.0)
+    leak9 = max(abs(gq9["scale_x"] - 1.003), abs(gq9["scale_y"] - 0.997))
+    check("T6b %s: the quadratic the per-pose median chose cannot carry the barrel - rms over 5 um%s"
+          % (tag, ", and a gantry scale off by over 3 of the cubic's sigma (%.1e > %.1e)" % (leak9, 3 * sig9) if um9 == 16.0 else ""),
+          q9["intrinsic_rms_um"] > 5.0 and (um9 != 16.0 or leak9 > 3 * sig9),
+          "quadratic rms %.1f um, scale errors %.1e / %.1e" % (q9["intrinsic_rms_um"], gq9["scale_x"] - 1.003, gq9["scale_y"] - 0.997))
+print("      (T6b %.1f s)" % (time.time() - t))
 
 
 # ---------------------------------------------------------------------------------------

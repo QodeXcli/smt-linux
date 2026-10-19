@@ -2195,6 +2195,14 @@ block = re.sub(r"\s*\n#\s*", " ", SERVER[i:j]) if 0 <= i < j else ""
 gone = [r for r in RESIDUALS if r not in block]
 check("webui-server.ps1's journal block states it is a record, not a safety function, with every residual",
       "RECORD, not a safety function" in block and "no E-stop event kind" in block and not gone, gone)
+# Step 6: every metric the server counts has a row title, and send_errors says the frames were
+# NOT sent, so it cannot be read as a count of strokes.
+counted = set(re.findall(r'Add-JournalCount \([^)]*\) "([a-z_]+)"', SERVER)) | set(re.findall(r'"\|([a-z_]+)"', SERVER))
+check("every metric webui-server.ps1 counts has a Persian title in USAGE_METRICS",
+      counted >= {"strokes_cmd", "vacuum_open_cmd", "z_down_cmd", "send_errors"}
+      and not [m for m in counted if m not in js.USAGE_METRICS], sorted(counted))
+check("... and send_errors is labelled as frames this PC did not send",
+      "فرستاده نشد" in js.USAGE_METRICS["send_errors"][0] and js.USAGE_METRICS["send_errors"][1] == "count")
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

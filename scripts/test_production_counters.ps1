@@ -4,6 +4,14 @@
 # It parses the server, takes its REAL counter functions and the REAL handler bodies, and runs
 # them against a temporary folder with a fake request body.
 #
+# From journal plan step 6 it also checks what the reset records: production.counters_reset,
+# carrying the counters it replaced, caught by a stub Write-Journal. The journal is a RECORD, not
+# a safety function: it stops nothing, prevents nothing and detects nothing in time. The
+# machine's protection is unchanged: a single-channel E-stop that needs a person; no external
+# device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+# racking (Y1 against Y2) undetected; no software stop reaches the head board's Z lifts or
+# rotations.
+#
 #   pwsh -NoProfile -File scripts/test_production_counters.ps1
 param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
 $ErrorActionPreference = 'Stop'
@@ -29,6 +37,9 @@ $prodCountFile = Join-Path $dir "production-counters.json"
 . ([scriptblock]::Create($defs))
 
 $script:result = $null
+# The journal's one call here, caught: kind, msg and data of every event the bodies record.
+$script:journal = New-Object System.Collections.ArrayList
+function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") { [void]$script:journal.Add(@{ kind = $kind; msg = $msg; data = $data }) }
 function Send-Json($o) { $script:result = $o }
 function Send-Refusal([string]$m) { $script:result = @{ error = $m } }
 $method = "POST"
@@ -65,8 +76,17 @@ $rec = @($r.recent)
 Check ($rec.Count -eq 3 -and $rec[0].profile.level -eq 2 -and $rec[0].active_s -eq 61.5) "history keeps every accepted record with its speed profile"
 Check ($r.counters.production.boards -eq 2) "counters survive a re-read from disk"
 
+Check ($script:journal.Count -eq 0) "recording a run or reading the stats writes no journal event (the store reads production-log.jsonl itself)"
+$sinceBefore = (Get-ProductionCounters).since
 $r = Invoke-Body $resetBody ""
 Check ($r.counters.production.boards -eq 0 -and $r.counters.route_test.panels -eq 0 -and [bool]$r.counters.since) "reset zeroes the counters"
+$ev = @($script:journal)
+$p = $(if ($ev.Count -eq 1) { $ev[0].data.previous } else { $null })
+Check ($ev.Count -eq 1 -and $ev[0].kind -eq "production.counters_reset" -and $p.production.boards -eq 2 -and $p.production.panels -eq 1 -and $p.production.placements -eq 10 -and $p.route_test.boards -eq 5 -and $p.route_test.panels -eq 2 -and $p.route_test.placements -eq 41 -and $p.since -eq $sinceBefore -and $ev[0].data.since -eq $r.counters.since) "reset records production.counters_reset once, carrying the counters it replaced and the new since"
+$script:journal.Clear()
+$r = Invoke-Body $resetBody ""
+$ev = @($script:journal)
+Check ($ev.Count -eq 1 -and $ev[0].data.previous.production.boards -eq 0 -and $ev[0].data.previous.route_test.panels -eq 0) "a second reset records zeros as what it replaced: a marker every time, never a silent zero"
 $r = Invoke-Body $statsBody ""
 Check (@($r.recent).Count -eq 3) "reset keeps the history"
 Check (($r.counters.since -as [string]) -match 'UTC$') "the reset time reads back as text"

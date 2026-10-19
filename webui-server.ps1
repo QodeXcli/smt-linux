@@ -49,9 +49,13 @@ $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 #   * The queue is bounded at journalSync.max. Past it an event is counted as dropped, and a
 #     log.gap line goes out ahead of the next ones, so a loss shows as a loss. A stop or a
 #     safe state may still go 1000 past the bound.
-#   * No event per /api/status poll and none per successful Zmc-Exec.
+#   * No event per /api/status poll and none per successful Zmc-Exec. The two hooks that can
+#     repeat as fast as something else calls them (a ZMC command answered with an error, a
+#     cross-origin request) go through Test-JournalRate: one event per 10 s, counting the rest.
 #   * An event says what the server SENT or SAW. Nothing reports back that a drive switched
-#     off or an axis stopped, so no event claims it.
+#     off or an axis stopped, so no event claims it. The usage counts (feeder strokes, vacuum
+#     opens, Z downs, feeder frames that could not be sent) are COMMANDS, never confirmed
+#     actions: the vendor boards acknowledge nothing and no vacuum sensor is read.
 $journalDataRoot = $(if ($DataRoot) { $DataRoot } elseif (([string]$env:SMT_DATA_ROOT).Trim()) { ([string]$env:SMT_DATA_ROOT).Trim() } else { $scriptDir + [System.IO.Path]::DirectorySeparatorChar + "data" })
 $journalBoot = [guid]::NewGuid().ToString("N")
 # Paths by concatenation: Join-Path in Windows PowerShell 5.1 throws on a drive that does not
@@ -95,6 +99,12 @@ $journalSync = [hashtable]::Synchronized(@{
     # Usage counts (COMMANDS sent, never confirmed actions), "item|metric" -> n, under countLock.
     counts = @{}
     countLock = New-Object System.Object
+    # Test-JournalRate's gates, "key" -> @{ at; held }: when an event under that key was last
+    # recorded, and how many were held back since. Main thread only.
+    rate = @{}
+    # The feeder worker's synchronized state, set once the feeder block has run: the journal
+    # worker records its send errors per feeder.
+    feeder = $null
 })
 
 # Queue one event. Returns nothing, whatever happens.
@@ -127,13 +137,25 @@ function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]
 }
 
 # Count n COMMANDS (never confirmed actions) against item|metric. The worker writes the sums
-# as one counters line every 10 s, and in the batch that writes a stop or a safe state. A name
-# the store would refuse is not counted, rather than spoiling the whole counters line.
+# as one counters line every 10 s, and in the batch that writes a stop or a safe state. A
+# count the store would refuse is not counted, rather than spoiling the whole counters line:
+# that includes a nozzle or a feeder without its number, a nozzle outside 1..12 and a feeder
+# outside 1..80, the store's own ranges, and a fraction of a count (only an _s duration may
+# have one).
 function Add-JournalCount([string]$item, [string]$metric, [double]$n = 1) {
     if ($null -eq $journalSync) { return }
     try {
-        if ($item -notmatch '^[a-z][a-z0-9_]*(:[A-Za-z0-9_]+)?$' -or $metric -notmatch '^[a-z][a-z0-9_]{0,63}$') { return }
+        # Case-sensitive, as the store's patterns are: "Feeder:3" would spoil the line.
+        if ($item -cnotmatch '^[a-z][a-z0-9_]*(:[A-Za-z0-9_]+)?$' -or $metric -cnotmatch '^[a-z][a-z0-9_]{0,63}$') { return }
+        if ($item -cmatch '^(nozzle|feeder)(:|$)') {
+            $num = 0
+            if ($item -cnotmatch '^(nozzle|feeder):[0-9]{1,9}$' -or -not [int]::TryParse($item.Substring(7), [ref]$num)) { return }
+            if ($num -lt 1 -or $num -gt $(if ($item.StartsWith("nozzle")) { 12 } else { 80 })) { return }
+        }
         if ([double]::IsNaN($n) -or [double]::IsInfinity($n) -or $n -lt 0) { return }
+        # A count goes up by whole commands; only a duration (a metric ending in _s) may hold a
+        # fraction. The store refuses the whole line otherwise.
+        if ($metric -cnotlike '*_s' -and [Math]::Floor($n) -ne $n) { return }
         $key = $item + "|" + $metric
         [System.Threading.Monitor]::Enter($journalSync.countLock)
         try { $journalSync.counts[$key] = [double]$journalSync.counts[$key] + $n }
@@ -229,6 +251,100 @@ function Write-JournalHeadReset($hi, [string]$via) {
     } catch { }
 }
 
+# Whether an event under $key may be recorded now: at most one every $sec seconds per key, for
+# the two hooks that can repeat as fast as something else calls them. $true when it may. One
+# that may not is counted, and $suppressed (when given) receives the count held back since the
+# last one recorded under the key, which the one now recorded carries as data.suppressed; what
+# is still held when the server stops goes out with server.stop (Get-JournalSuppressed). Main
+# thread only. Past 256 keys a new key shares the gate "overflow", so the table stays bounded.
+function Test-JournalRate([string]$key, [int]$sec, [ref]$suppressed) {
+    if ($null -eq $journalSync) { return $false }
+    try {
+        $rate = $journalSync.rate
+        if (-not $rate.ContainsKey($key) -and $rate.Count -ge 256) { $key = "overflow" }
+        $g = $rate[$key]
+        if ($null -eq $g) { $g = @{ at = [long]-1; held = [long]0 }; $rate[$key] = $g }
+        $now = [long]$journalSync.clock.ElapsedMilliseconds
+        if ($g.at -ge 0 -and ($now - $g.at) -lt ([long]$sec * 1000)) {
+            $g.held = [long]$g.held + 1
+            return $false
+        }
+        if ($null -ne $suppressed) { $suppressed.Value = [long]$g.held }
+        $g.at = $now
+        $g.held = [long]0
+        return $true
+    } catch { return $false }
+}
+
+# What Test-JournalRate still holds back, "key" -> n, for server.stop.
+function Get-JournalSuppressed {
+    $out = @{}
+    if ($null -eq $journalSync) { return $out }
+    try {
+        foreach ($k in @($journalSync.rate.Keys)) {
+            $n = [long]$journalSync.rate[$k].held
+            if ($n -gt 0) { $out[[string]$k] = $n }
+        }
+    } catch { }
+    return $out
+}
+
+# zmc.execute_error: a ZMC command the controller answered with a non-zero code, or whose call
+# threw. What a code means on this controller is not verified, and a controller that answers
+# every command with an error would otherwise fill the journal, so it is at most one every 10 s
+# per command head (the text before "(" or "="). Recorded only, never acted on: Zmc-Exec
+# answers exactly as it did.
+function Write-JournalZmcError([string]$cmd, $rc, [string]$why) {
+    if ($null -eq $journalSync) { return }
+    try {
+        $head = $cmd
+        $cut = $cmd.IndexOfAny([char[]]@('(', '='))
+        if ($cut -ge 0) { $head = $cmd.Substring(0, $cut) }
+        $head = $head.Trim()
+        if ($head.Length -gt 40) { $head = $head.Substring(0, 40) }
+        $held = [long]0
+        if (Test-JournalRate ("zmc:" + $head) 10 ([ref]$held)) {
+            $d = @{ rc = $rc; head = $head; suppressed = $held }
+            if ($why) { $d.error = $why }
+            Write-Journal "zmc.execute_error" $cmd $d "zmc"
+        }
+    } catch { }
+}
+
+# request.forbidden: the cross-origin refusal, at most one every 10 s (a page in another tab
+# can send these as fast as it likes). What the request said about itself is kept to 200
+# characters a field.
+function Write-JournalForbidden([string]$origin, [string]$fetchSite, [string]$path, [string]$method) {
+    if ($null -eq $journalSync) { return }
+    try {
+        $held = [long]0
+        if (Test-JournalRate "forbidden" 10 ([ref]$held)) {
+            $d = @{ origin = $origin; fetch_site = $fetchSite; path = $path; method = $method }
+            foreach ($k in @($d.Keys)) { if ($d[$k].Length -gt 200) { $d[$k] = $d[$k].Substring(0, 200) } }
+            $d.suppressed = $held
+            Write-Journal "request.forbidden" "Forbidden: cross-origin request" $d
+        }
+    } catch { }
+}
+
+# job.saved, once job.json is written: the sha256 and size of exactly the bytes written, and
+# the job's name. The body itself is the journal service's to keep (its config watcher). An
+# operator's save, never on the stop path; the hash of a job file takes milliseconds.
+function Write-JournalJobSaved([string]$body, $parsed) {
+    if ($null -eq $journalSync) { return }
+    try {
+        $bytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($body)
+        $sha = ""
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        try { $sha = ([System.BitConverter]::ToString($hasher.ComputeHash($bytes))).Replace("-", "").ToLowerInvariant() }
+        finally { $hasher.Dispose() }
+        $name = ""
+        try { $name = [string]$parsed.name } catch { $name = "" }
+        if ($name.Length -gt 200) { $name = $name.Substring(0, 200) }
+        Write-Journal "job.saved" ("job.json written: " + $bytes.Length + " bytes.") @{ file = "job.json"; sha256 = $sha; bytes = $bytes.Length; name = $name }
+    } catch { }
+}
+
 # The worker. It is given $journalSync and nothing else, and it never stops on an error: it
 # reports it in journalSync.error and carries on.
 $journalWorker = {
@@ -244,8 +360,41 @@ $journalWorker = {
         hiTicks = [long]0; hiMono = [long]-1
         prevTicks = [DateTime]::UtcNow.Ticks; prevMono = [long]$s.clock.ElapsedMilliseconds
         cycTicks = [DateTime]::UtcNow.Ticks; cycMono = [long]$s.clock.ElapsedMilliseconds
+        # The feeder worker's send-error totals already counted, feeder -> n.
+        feederSeen = @{}
         inv = [System.Globalization.CultureInfo]::InvariantCulture
         utf8 = New-Object System.Text.UTF8Encoding($false)
+    }
+
+    # A NaN or an infinite number, as the string PowerShell 7 writes for it ("NaN", "Infinity",
+    # "-Infinity"). Windows PowerShell 5.1's ConvertTo-Json writes one bare, which is not JSON,
+    # and the store would refuse the whole line, so a line holding one is written again with
+    # every such number replaced, in a copy (the event's own data is never changed). Returns
+    # its result as one object: call it as @(Get-JsonSafe $v 0)[0].
+    function Get-JsonSafe($v, [int]$depth) {
+        if ($v -is [double] -or $v -is [single]) {
+            if ([double]::IsNaN([double]$v)) { return "NaN" }
+            if ([double]::IsPositiveInfinity([double]$v)) { return "Infinity" }
+            if ([double]::IsNegativeInfinity([double]$v)) { return "-Infinity" }
+            return ,$v
+        }
+        if ($null -eq $v -or $v -is [string] -or $depth -ge 8) { return ,$v }
+        if ($v -is [System.Collections.IDictionary]) {
+            $h = New-Object System.Collections.Specialized.OrderedDictionary
+            foreach ($k in @($v.Keys)) { $h[[string]$k] = @(Get-JsonSafe $v[$k] ($depth + 1))[0] }
+            return ,$h
+        }
+        if ($v -is [System.Management.Automation.PSCustomObject]) {
+            $h = New-Object System.Collections.Specialized.OrderedDictionary
+            foreach ($p in $v.PSObject.Properties) { $h[[string]$p.Name] = @(Get-JsonSafe $p.Value ($depth + 1))[0] }
+            return ,$h
+        }
+        if ($v -is [System.Collections.IEnumerable]) {
+            $list = New-Object System.Collections.ArrayList
+            foreach ($x in $v) { [void]$list.Add(@(Get-JsonSafe $x ($depth + 1))[0]) }
+            return ,($list.ToArray())
+        }
+        return ,$v
     }
 
     # One event -> one numbered line in the batch. Times are the invariant culture's, so a
@@ -264,11 +413,18 @@ $journalWorker = {
         if ($e.data -is [System.Collections.IDictionary]) { $o.data = $e.data } elseif ($null -ne $e.data) { $o.data = @{ value = $e.data } }
         $bytes = $null; $note = ""
         try {
-            $bytes = $w.utf8.GetBytes((ConvertTo-Json -InputObject $o -Compress -Depth 6) + "`n")
+            $json = ConvertTo-Json -InputObject $o -Compress -Depth 6
+            if ($json.IndexOf("NaN", [System.StringComparison]::Ordinal) -ge 0 -or $json.IndexOf("Infinity", [System.StringComparison]::Ordinal) -ge 0) {
+                $o.st = @(Get-JsonSafe $o.st 0)[0]
+                $o.data = @(Get-JsonSafe $o.data 0)[0]
+                $json = ConvertTo-Json -InputObject $o -Compress -Depth 6
+            }
+            $bytes = $w.utf8.GetBytes($json + "`n")
             if ($bytes.Length -gt 1048576) { $note = "data not recorded: the line was " + $bytes.Length + " bytes, over the 1 MB limit"; $bytes = $null }
         } catch { $note = "data not recorded: it could not be written as JSON (" + $_.Exception.Message + ")" }
         if ($null -eq $bytes) {
             if ($o.msg.Length -gt 2000) { $o.msg = $o.msg.Substring(0, 2000) }
+            $o.st = @(Get-JsonSafe $o.st 0)[0]
             $o.data = @{ journal_note = $note }
             $bytes = $w.utf8.GetBytes((ConvertTo-Json -InputObject $o -Compress -Depth 6) + "`n")
         }
@@ -296,6 +452,29 @@ $journalWorker = {
     function Get-EpochMs([long]$ticks) {
         $d = $ticks - 621355968000000000
         return [long](($d - ($d % 10000)) / 10000)
+    }
+
+    # The feeder worker keeps a running total of the frames it could not send, per feeder
+    # (feederSync.sendErrors, written by that worker alone). The increase since the last
+    # counters line goes into $delta as feeder:<n>|send_errors, added to what the request
+    # thread counted for the stroke's first frame. COMMAND frames that did not go out.
+    function Add-FeederSendErrors($w, $s, $delta) {
+        $f = $s.feeder
+        if ($null -eq $f) { return }
+        $by = $f.sendErrors
+        if ($null -eq $by) { return }
+        $now = @{}
+        [System.Threading.Monitor]::Enter($by.SyncRoot)
+        try { foreach ($k in @($by.Keys)) { $now[[int]$k] = [long]$by[$k] } }
+        finally { [System.Threading.Monitor]::Exit($by.SyncRoot) }
+        foreach ($k in @($now.Keys)) {
+            $d = $now[$k] - [long]$w.feederSeen[$k]
+            $w.feederSeen[$k] = $now[$k]
+            if ($d -gt 0 -and $k -ge 1 -and $k -le 80) {
+                $key = "feeder:" + $k + "|send_errors"
+                $delta[$key] = [double]$delta[$key] + $d
+            }
+        }
     }
 
     # The next batch: up to 2000 queued events and, once the queue is empty, the worker's own
@@ -344,6 +523,7 @@ $journalWorker = {
                 foreach ($k in @($s.counts.Keys)) { $delta[[string]$k] = $s.counts[$k] }
                 $s.counts.Clear()
             } finally { [System.Threading.Monitor]::Exit($s.countLock) }
+            try { Add-FeederSendErrors $w $s $delta } catch { }
             if ($delta.Count -gt 0) {
                 try { Add-SpoolLine $w $s (New-SpoolEvent $w $s "counters" "" @{ delta = $delta }) } catch { }
             }
@@ -487,13 +667,18 @@ $zmcHandle = [IntPtr]::Zero
 $controllerConnected = $false
 [void](Try-ConnectZmc)
 
+# The answer is the same whatever the return code. A non-zero code, or a call that throws, is
+# recorded (zmc.execute_error, at most one per command head every 10 s) and changes nothing
+# else; a command answered with 0 is never recorded.
 function Zmc-Exec([string]$cmd) {
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
     try {
         $sb = New-Object System.Text.StringBuilder 1024
         $r = [ZmcHardware]::ZMC_Execute($zmcHandle, $cmd, 1000, $sb, 1024)
+        if ($r -ne 0) { Write-JournalZmcError $cmd $r "" }
         return $sb.ToString().Trim()
     } catch {
+        Write-JournalZmcError $cmd $null $_.Exception.Message
         return ""
     }
 }
@@ -660,6 +845,9 @@ $feederSync = [hashtable]::Synchronized(@{})
 $feederSync.queue = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
 $feederSync.gantryIp = $GantryIp
 $feederSync.run = $true
+# Frames this worker could not send, feeder -> n, for the journal (feeder:<n>|send_errors).
+# Written by the worker alone; counted, never acted on.
+$feederSync.sendErrors = [hashtable]::Synchronized(@{})
 
 $feederWorker = {
     param($sync)
@@ -682,7 +870,12 @@ $feederWorker = {
                 $bytes = [System.Text.Encoding]::ASCII.GetBytes($f.cmd)
                 $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
                 $udp.Close()
-            } catch { }
+            } catch {
+                # A frame that did not go out is counted for the journal and nothing else: the
+                # worker carries on exactly as before. Inside its own try, so counting can never
+                # end this loop.
+                try { $sync.sendErrors[[int]$f.feeder] = [long]$sync.sendErrors[[int]$f.feeder] + 1 } catch { }
+            }
         }
         Start-Sleep -Milliseconds 4
     }
@@ -695,19 +888,27 @@ $feederShell.Runspace = $feederRunspace
 [void]$feederShell.AddScript($feederWorker).AddArgument($feederSync)
 [void]$feederShell.BeginInvoke()
 
+# The journal worker reads the feeder worker's send errors from here (journal plan step 6).
+if ($null -ne $journalSync) { $journalSync.feeder = $feederSync }
+
 # Queue one pneumatic stroke. The first frame goes out on this thread so the response the
 # operator gets is not ahead of the machine; the other two are timestamped and left to the
 # worker. Returns immediately - the caller is free to command a move in the same breath.
 function Add-FeederStroke([int]$fd, [int]$intervalMs) {
     $off = "01" + $fd + "k"
     $on  = "01" + $fd + "q"
-    Send-Gantry-Udp $off | Out-Null
+    $firstSent = Send-Gantry-Udp $off
     $t0 = [datetime]::UtcNow
     [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
     try {
         [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd })
         [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd })
     } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+    # Counted for the journal: a stroke COMMANDED, never one seen to advance the tape (the
+    # gantry board acknowledges nothing), and the first frame when it could not be sent; the
+    # worker counts the other two.
+    Add-JournalCount ("feeder:" + $fd) "strokes_cmd"
+    if (-not $firstSent) { Add-JournalCount ("feeder:" + $fd) "send_errors" }
 }
 
 # Drop every queued frame and de-energise each feeder that had one. Returns the feeder
@@ -1546,6 +1747,9 @@ function Write-CalibFile($data) {
         } else {
             [System.IO.File]::Move($tmp, $calibFile)
         }
+        # Recorded once the file is in place, with the request that wrote it. The content is the
+        # journal service's to keep (its config watcher). Write-Journal never throws.
+        Write-Journal "calibration.saved" "nozzle-calibration.json written." @{ route = [string]$script:journalRoute; file = "nozzle-calibration.json"; previous_kept_as = $(if (-not $cur.exists) { "" } elseif ($cur.data) { "nozzle-calibration.json.bak" } else { "nozzle-calibration.json.unreadable" }) }
         return ""
     } catch {
         $msg = "could not write nozzle-calibration.json: " + $_.Exception.Message
@@ -1704,8 +1908,11 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     $why = Get-HeadBoardProblem
     if ($why) { return ("Head board command not delivered: " + $why + ".") }
     $letter = $nozzleLetters[$noz].ToUpper()
-    Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter) | Out-Null
+    $zSent = Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter)
     $machineState.z_heights["z_$noz"] = $(if ($known) { $target } else { 0 })
+    # Counted for the journal: a Z-down COMMAND that went out, never a move seen (the head
+    # board reports no height).
+    if ($zSent -and $steps -gt 0) { Add-JournalCount ("nozzle:" + $noz) "z_down_cmd" }
     return ""
 }
 
@@ -2406,6 +2613,9 @@ while ($listener.IsListening) {
             $badSite = ($fetchSite -and ($fetchSite -ne "same-origin") -and ($fetchSite -ne "none"))
             if ($method -eq "OPTIONS" -or $badOrigin -or $badSite) {
                 $response.StatusCode = 403
+                # Recorded before the answer goes out, as Send-Refusal is, and at most one every
+                # 10 s with the count of the rest (Write-JournalForbidden).
+                Write-JournalForbidden $origin $fetchSite $urlPath $method
                 $msg = [System.Text.Encoding]::UTF8.GetBytes("Forbidden: cross-origin request")
                 $response.OutputStream.Write($msg, 0, $msg.Length)
                 $response.Close()
@@ -2675,6 +2885,9 @@ while ($listener.IsListening) {
             $motionCfg.z_factor = $zf
             $motionCfg.set_by_operator = $true
             $machineState.last = ("Speed " + $(if ($lvl) { "level $lvl" } else { "custom" }) + ": X " + $new.x_speed + " mm/s, " + $new.x_accel + " mm/s2; Y " + $new.y_speed + " mm/s, " + $new.y_accel + " mm/s2; S-curve " + $new.sramp_ms + " ms. Takes effect on the next move." + $(if ($zChanged) { " Z speed x$zf from the next head reset (Reset)." } else { "" }))
+            # Recorded once applied: the new values (the old ones are in the journal's snapshot
+            # of machine-state.json, section motion).
+            Write-Journal "config.changed" $machineState.last @{ what = "motion_profile"; section = "motion"; level = $lvl; x_speed = $new.x_speed; x_accel = $new.x_accel; x_decel = $new.x_decel; y_speed = $new.y_speed; y_accel = $new.y_accel; y_decel = $new.y_decel; sramp_ms = $new.sramp_ms; z_factor = $zf }
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -2690,6 +2903,7 @@ while ($listener.IsListening) {
             $gantryCfg[$pre + "xx"] = [double]$b.xx; $gantryCfg[$pre + "xy"] = [double]$b.xy
             $gantryCfg[$pre + "yx"] = [double]$b.yx; $gantryCfg[$pre + "yy"] = [double]$b.yy
             $machineState.last = ($(if ($pre -eq "bcam_") { "Bottom" } else { "Top" }) + " camera calibrated: 1 mm X = (" + $b.xx + ", " + $b.xy + ") px, 1 mm Y = (" + $b.yx + ", " + $b.yy + ") px")
+            Write-Journal "config.changed" $machineState.last @{ what = "camera_scale"; section = "gantry"; camera = $(if ($pre -eq "bcam_") { "bottom" } else { "top" }); ($pre + "xx") = $gantryCfg[$pre + "xx"]; ($pre + "xy") = $gantryCfg[$pre + "xy"]; ($pre + "yx") = $gantryCfg[$pre + "yx"]; ($pre + "yy") = $gantryCfg[$pre + "yy"] }
             Sync-Hardware-State
             Send-Json $machineState
             continue
@@ -2702,6 +2916,7 @@ while ($listener.IsListening) {
             $gantryCfg.mark_x_mm = [double]$machineState.x
             $gantryCfg.mark_y_mm = [double]$machineState.y
             $machineState.last = "Reference mark taught at X=" + $gantryCfg.mark_x_mm + " Y=" + $gantryCfg.mark_y_mm + " mm"
+            Write-Journal "config.changed" $machineState.last @{ what = "reference_mark"; section = "gantry"; mark_x_mm = $gantryCfg.mark_x_mm; mark_y_mm = $gantryCfg.mark_y_mm; datum_id = $machineState.datum_id }
             Send-Json $machineState
             continue
         }
@@ -2730,6 +2945,7 @@ while ($listener.IsListening) {
             $gantryCfg.park_x_mm = [double]$machineState.x
             $gantryCfg.park_y_mm = [double]$machineState.y
             $machineState.last = "Park position set to X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
+            Write-Journal "config.changed" $machineState.last @{ what = "park_position"; section = "gantry"; park_x_mm = $gantryCfg.park_x_mm; park_y_mm = $gantryCfg.park_y_mm; datum_id = $machineState.datum_id }
             Send-Json $machineState
             continue
         }
@@ -2897,6 +3113,8 @@ while ($listener.IsListening) {
                 }
                 $key = $(if ($axis -eq "x") { "x_datum_in" } else { "y1_datum_in" })
                 $homingCfg[$key] = [int]$changed[0]
+                # A configuration change, though it is answered as a refusal: recorded as both.
+                Write-Journal "config.changed" ("The $axis home sensor's input changed from " + $want + " to " + $changed[0] + ", not yet confirmed.") @{ what = "home_input"; section = "homing"; axis = $axis; ($key) = [int]$changed[0]; asked = $want; confirmed = $false }
                 Send-Refusal ("The $axis home sensor is on input " + $changed[0] + ", not " + $want + ". The number has been changed to " + $changed[0] + " - run the sensor check once more to confirm it.")
                 continue
             }
@@ -2908,6 +3126,7 @@ while ($listener.IsListening) {
                 $msg += " Both sensors are now proven, so homing is switched on and the hand-pushed corner reference is no longer how this machine finds itself. ⚠ The first homing cycle is still an unbounded move - run it with a hand on the E-stop."
             }
             $machineState.last = $msg
+            Write-Journal "config.changed" $msg @{ what = "home_input_confirmed"; section = "homing"; axis = $axis; input = $want; ($(if ($axis -eq "x") { "x_input_confirmed" } else { "y1_input_confirmed" })) = $true; ($levelKey) = $homingCfg[$levelKey]; method = [string]$homingCfg.method }
             Sync-Hardware-State
             $reply = @{}
             foreach ($k in $machineState.Keys) { $reply[$k] = $machineState[$k] }
@@ -3148,6 +3367,7 @@ while ($listener.IsListening) {
             if ($mm -le 0) { Send-Refusal "Nozzle $noz is at home (0 mm) - jog it down onto a part first"; continue }
             $headCfg.pick_depth_mm = $mm
             $machineState.last = "Pick depth saved: $mm mm below home (from nozzle $noz)"
+            Write-Journal "config.changed" $machineState.last @{ what = "pick_depth"; section = "head"; pick_depth_mm = $mm; nozzle = $noz }
             Send-Json $machineState
             continue
         }
@@ -3247,6 +3467,9 @@ while ($listener.IsListening) {
                     Send-Head-Udp $cmd
                     $machineState.valves["v_$noz"] = ($state -eq 1)
                     $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
+                    # Counted for the journal: a vacuum-open COMMAND, never a valve seen open (the
+                    # head board acknowledges nothing and no vacuum sensor is read).
+                    if ($state -eq 1) { Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd" }
                 } elseif ($type -eq "blow") {
                     # Bank B: 00<n+12>k (on) / 00<n+12>q (off)
                     $valveNum = $noz + 12
@@ -3277,6 +3500,8 @@ while ($listener.IsListening) {
                 for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
                     Send-Head-Udp ("00" + $n + "k")
                     $machineState.valves["v_$n"] = $true
+                    # A vacuum-open COMMAND per nozzle, as in /api/head/valve.
+                    Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd"
                 }
                 $machineState.last = "All 12 Vacuum Valves OPEN"
             } elseif ($act -eq "blow_off") {
@@ -3328,6 +3553,9 @@ while ($listener.IsListening) {
             foreach ($f in $frames) { Send-Gantry-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
             $machineState.gantry_board_init = $true
             $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
+            # The frames COMMANDED: the gantry board acknowledges nothing and keeps none of it
+            # through a power-off.
+            Write-Journal "config.changed" $machineState.last @{ what = "gantry_board_parameters"; frames_commanded = $frames; acknowledged = $false }
             Send-Json $machineState
             continue
         }
@@ -3497,9 +3725,10 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/job/save" -and $method -eq "POST") {
             $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
             $jsonBody = $reader.ReadToEnd()
-            try { $null = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
+            try { $jobParsed = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Job is not valid JSON"; continue }
             if (Test-Path $jobFile) { Copy-Item $jobFile ($jobFile + ".bak") -Force }
             [System.IO.File]::WriteAllText($jobFile, $jsonBody, (New-Object System.Text.UTF8Encoding($false)))
+            Write-JournalJobSaved $jsonBody $jobParsed
             Send-Json @{ success = $true }
             continue
         }
@@ -3537,8 +3766,13 @@ while ($listener.IsListening) {
         }
         # Zeroes the counters only; the history file is never cleared from the page.
         if ($urlPath -eq "/api/production/reset-counters" -and $method -eq "POST") {
+            # What the zeroing replaces is recorded with it, so the journal keeps the counts the
+            # file no longer does (and a reset is a marker, not a silent zero).
+            $previous = $null
+            try { $previous = Get-ProductionCounters } catch { $previous = $null }
             $c = New-ProductionCounters
             [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+            Write-Journal "production.counters_reset" "Production counters zeroed; production-log.jsonl is kept." @{ previous = $previous; since = $c.since }
             Send-Json @{ success = $true; counters = $c }
             continue
         }
@@ -3962,7 +4196,9 @@ while ($listener.IsListening) {
         Write-JournalException $journalError ([string]$script:journalRoute) $(if ($script:journalRoute) { [string]$method } else { "" })
     }
 }
-Write-Journal "server.stop" "The server's request loop ended."
+# With what Test-JournalRate still held back, so no ZMC execute error or cross-origin request
+# goes uncounted.
+Write-Journal "server.stop" "The server's request loop ended." @{ suppressed = (Get-JournalSuppressed) }
 
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}

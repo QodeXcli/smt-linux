@@ -7,7 +7,7 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 5**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 6**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
@@ -15,14 +15,20 @@ corruption recovery; in the server, the fix the server's recording stands on:
 `Enter-SafeState` prints its lines to the console instead of returning them (*The server's
 SAFE STATE line*); and the server's own record: from step 5, `webui-server.ps1` writes its
 stops, safe states, refusals, arm, datum, homing and head-reset results, ZMC connects and link
-losses, internal errors and its start to a spool file from a worker runspace (*What the server
-records*). No process runs the store yet, so that spool reaches `smt.db` only when the store is
+losses, internal errors and its start to a spool file from a worker runspace, and from step 6
+its settings and calibration changes, job saves, production-counter resets, ZMC commands
+answered with an error, cross-origin refusals and its usage counts (*What the server records*).
+No process runs the store yet, so that spool reaches `smt.db` only when the store is
 run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write no
-spool yet. Steps 4 and 5 are the ones that change what runs on the machine. Step 4 changed
+spool yet. Steps 4 to 6 are the ones that change what runs on the machine. Step 4 changed
 where two lines are printed and, in a path that is dormant while no encoder is wired, what
 `Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
 every refusal and every answer are unchanged, and the one thing the server sends that it did
-not send before is a read-only `?WDOG` query at start, recorded and never acted on. A backup
+not send before is a read-only `?WDOG` query at start, recorded and never acted on. Step 6
+adds recording only, in the same way: it sends nothing new, and every answer and return value
+is unchanged; beyond recording, the one thing it does that the server did not do before is
+read `production-counters.json` once more when the counters are reset, to record what they
+were. A backup
 or a rebuild can be run by hand from the command line. The journal service, the other
 producers and the page arrive in later steps.
 
@@ -71,18 +77,18 @@ the ZMC is not connected, and keeps no answer when it is, so a `safe_state` row 
 that the drives went off, and its title does not say so. The test fails on a kind or cause
 title that claims a drive off, an axis stopped or a frame sent.
 
-"Written by" is the producer the plan assigns. **What exists after step 5**: the store's
+"Written by" is the producer the plan assigns. **What exists after step 6**: the store's
 derived events, `production.record`, the store's own `backup.done`, `backup.failed` and
-`db.recovered`, and the server's kinds marked *(step 5)* below (*What the server records*).
-The rows marked "server" without *(step 5)* are the plan's next server step; the launcher, the
-journal service and the page start writing in later steps.
+`db.recovered`, and the server's kinds, marked *(step 5)* or *(step 6)* below (*What the server
+records*). Every row that names the server is now written by it; the launcher, the journal
+service and the page start writing in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
 | `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, and the homing watch (`data.via`) *(step 5)* |
 | `safe_state` | stop | stop | حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود) | server: `Enter-SafeState` *(step 5)* |
 | `refusal` | refusal | notice | فرمان رد شد | server: `Send-Refusal`, and the busy answer during homing (`data.during`) *(step 5)* |
-| `request.forbidden` | refusal | warning | درخواستی از صفحهٔ دیگر رد شد | server: cross-origin check |
+| `request.forbidden` | refusal | warning | درخواستی از صفحهٔ دیگر رد شد | server: the cross-origin check, at most one every 10 s *(step 6)* |
 | `arm` | arm | info | ARM زده شد | server: `Invoke-Arm` *(step 5)* |
 | `datum.set` | homing | info | مرجع گانتری ثبت شد | server: `Set-Datum` *(step 5)* |
 | `homing.done` | homing | info | Home گانتری کامل شد | server: the Reset homing cycle *(step 5)* |
@@ -93,22 +99,22 @@ journal service and the page start writing in later steps.
 | `zmc.connection_lost` | zmc | warning | ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass in `Sync-Hardware-State` *(step 5)* |
 | `zmc.not_answering` | zmc | warning | کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.program_restarted` | zmc | warning | برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست) | server: ZMC bypass *(step 5)* |
-| `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server |
-| `config.changed` | config | info | تنظیمی از صفحه عوض شد | server |
+| `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server: `Zmc-Exec`, a non-zero code or a call that throws, at most one per command head every 10 s *(step 6)* |
+| `config.changed` | config | info | تنظیمی از صفحه عوض شد | server: seven settings routes, `data.what` saying which *(step 6)* |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
 | `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)* |
-| `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server |
-| `job.saved` | config | info | برنامهٔ برد ذخیره شد | server |
+| `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server: `Write-CalibFile` *(step 6)* |
+| `job.saved` | config | info | برنامهٔ برد ذخیره شد | server: `/api/job/save` *(step 6)* |
 | `setting.changed` | config | info | تنظیم سوابق عوض شد | journal service |
 | `run.start` | run | info | اجرا شروع شد | page |
 | `run.paused` | run | info | اجرا مکث کرد | page |
 | `run.end` | run | info | پایان اجرا | page |
 | `production.record` | run | info | اجرا تمام و ثبت شد | the server's `production-log.jsonl`, read by the store (this step) |
-| `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server |
+| `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server: `/api/production/reset-counters`, with the counters it replaced *(step 6)* |
 | `measurement` | measurement | info | اندازه‌گیری | page |
 | `maintenance.action` | maintenance | info | کار نگهداری یا صفر کردن شمارنده | page, through the journal service |
-| `counters` | maintenance | info | شمارش فرمان‌های فرستاده‌شده | server's journal worker, every 10 s when non-empty and with a stop or a safe state *(step 5; nothing counts until the next step)* |
+| `counters` | maintenance | info | شمارش فرمان‌های فرستاده‌شده | server's journal worker, every 10 s when non-empty and with a stop or a safe state *(step 5; counts COMMANDS from step 6)* |
 | `note` | note | info | یادداشت | page, through the journal service |
 | `server.start` | system | info | سرور شروع به کار کرد | server, once the listener is up *(step 5)* |
 | `server.stop` | system | info | سرور بسته شد | server, when its request loop ends *(step 5)* |
@@ -624,9 +630,10 @@ if any of them leaves it.
 ## What the server records
 
 From step 5, `webui-server.ps1` writes its own events to a spool file in the v1 format, through
-code of its own (PowerShell, not `journal_client.py`). This section describes only what is built
-and tested; the rest of the server's hooks (configuration changes, maintenance counts, ZMC
-execute errors, cross-origin refusals, job and calibration saves) are the plan's next step.
+code of its own (PowerShell, not `journal_client.py`). Step 6 added the rest of the server's
+hooks: settings changes, calibration and job saves, the production-counter reset, ZMC commands
+answered with an error, cross-origin refusals, and the usage counts. This section describes
+only what is built and tested.
 
 ⚠ **The journal is a RECORD, not a safety function.** It stops nothing, prevents nothing and
 detects nothing in time. The machine's protection is unchanged by it: a single-channel E-stop
@@ -658,7 +665,8 @@ Persian-calendar Windows still writes Gregorian `t`) and `ConvertTo-Json -Compre
 appends the batch through a `FileStream` opened `Append`, `Write`, `FileShare.Read`, 64 KB,
 `WriteThrough`, and calls `Flush($true)`. A line over 1 MB, or one that cannot be serialised,
 is written with its `data` replaced by `{journal_note}` saying why. The main thread's cost per
-event, printed by the test as an INFO line, was 50 to 90 µs on PowerShell 7.4 here.
+event, printed by the test as an INFO line, was 50 to 90 µs on PowerShell 7.4 here, and 68 to
+273 µs in step 6's runs on a busier sandbox; one `Add-JournalCount` cost about 25 µs.
 
 **When the disk refuses.** The worker keeps the failed batch, with its numbers, and tries it
 again every second, reopening the file with the newline guard (a fragment left by a half-done
@@ -680,8 +688,9 @@ none of it yet; its banners come with the page's steps.
 
 **The worker's own lines.** `counters` every 10 s when something was counted, and in the batch
 that writes a `stop.software` or a `safe_state`, so the counts up to a stop do not wait for the
-next 10 s (nothing calls `Add-JournalCount` until the next step; its names are checked against
-the store's rule, so one bad name cannot spoil the line);
+next 10 s (the usage counts below; `Add-JournalCount` checks each name against the store's
+rule, case and range included, and refuses a fraction of a count, so that one bad count
+cannot spoil the line);
 `alive` every 60 s (not stored); `log.gap` as above; and `spool.close` when the server's request
 loop ends: `server.stop` is queued, the existing shutdown runs as before, and then the worker is
 given at most 1 s to write what is queued and `spool.close`. The loop ends only when the
@@ -716,9 +725,57 @@ served:
 | `server.exception` | the loop's 500 catch, after the 500 answer | the error | | `route`, `method`, `type`, `line` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load` |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
-| `server.stop` | when the request loop ends | `The server's request loop ended.` | | |
+| `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
+| `request.forbidden` | the loop's cross-origin check, after `StatusCode = 403` and before the answer is written, as `Send-Refusal` records; at most one every 10 s *(step 6)* | `Forbidden: cross-origin request` | | `origin`, `fetch_site`, `path`, `method` (each cut to 200 characters), `suppressed` |
+| `config.changed` | seven routes, once the change is applied and before the answer (the next table) *(step 6)* | the route's own message (`machineState.last`) | | `what`, `section`, the new values |
+| `calibration.saved` | `Write-CalibFile`, once the new file is in place, just before it returns `""`; a refused write records nothing *(step 6)* | `nozzle-calibration.json written.` | | `route` (the request that wrote it), `file`, `previous_kept_as` (`""` for a first file, `nozzle-calibration.json.bak`, or `.unreadable`) |
+| `job.saved` | `/api/job/save`, after `job.json` is written and before the answer *(step 6)* | `job.json written: <n> bytes.` | | `file`, `sha256` and `bytes` of exactly the bytes written, `name` (the job's, cut to 200 characters) |
+| `production.counters_reset` | `/api/production/reset-counters`, after the file is written and before the answer *(step 6)* | `Production counters zeroed; production-log.jsonl is kept.` | | `previous` (the counters it replaced, with their `since`), `since` (the new one) |
+| `server.stop` | when the request loop ends | `The server's request loop ended.` | | `suppressed`: what the rate limit still held back, by key (`zmc:<head>`, `forbidden`) *(step 6)* |
 
-- **Nothing is recorded per `/api/status` poll or per successful `Zmc-Exec`.** The bypasses in
+`config.changed` comes from these routes, with `section` naming the `machine-state.json`
+section the value lives in and each value under its name there. The old values are the journal
+service's to know, from its copy of the file (`machine-state.json` is only rewritten while the
+ZMC answers, so for a change made with the ZMC off, this event is the record):
+
+| route | `what` | `section` | data |
+|---|---|---|---|
+| `/api/motion/profile` | `motion_profile` | `motion` | `level`, `x_speed`, `x_accel`, `x_decel`, `y_speed`, `y_accel`, `y_decel`, `sramp_ms`, `z_factor`; a value refused is a `refusal`, not a change |
+| `/api/topcam/cal` | `camera_scale` | `gantry` | `camera` (`top`, `bottom`), `cam_xx` … `cam_yy` or `bcam_xx` … `bcam_yy` |
+| `/api/refmark/set-here` | `reference_mark` | `gantry` | `mark_x_mm`, `mark_y_mm`, `datum_id` |
+| `/api/park/set-here` | `park_position` | `gantry` | `park_x_mm`, `park_y_mm`, `datum_id` |
+| `/api/head/pick-depth/set` | `pick_depth` | `head` | `pick_depth_mm`, `nozzle` |
+| `/api/io/datum-check`, the sensor found on another input | `home_input` | `homing` | `axis`, `x_datum_in` or `y1_datum_in` (the new input), `asked`, `confirmed` = false. The route changes the number and answers with a refusal, so both are recorded, the change first |
+| `/api/io/datum-check`, confirmed | `home_input_confirmed` | `homing` | `axis`, `input`, `x_input_confirmed` or `y1_input_confirmed` = true, `x_home_active_level` or `y1_home_active_level`, `method` |
+| `/api/gantry-board/init` | `gantry_board_parameters` | | `frames_commanded` (the frames, in order), `acknowledged` = false: the board acknowledges nothing and keeps none of it through a power-off |
+
+**The rate limit.** The two hooks that can repeat as fast as something else calls them, a ZMC
+command answered with an error and a cross-origin request, go through `Test-JournalRate`: one
+event per key every 10 s, on the journal's monotonic clock. The ones in between are counted, and
+the next event under the key carries the count as `suppressed`; what is still held when the
+loop ends goes out with `server.stop`. The key table is the main thread's alone and holds at
+most 256 keys; a 257th and later share the key `overflow`, so a controller that rejects many
+different commands cannot grow it. What a ZMC return code means on this controller is not
+verified, so a code is recorded as it came and never acted on.
+
+**Usage counts are COMMANDS sent, never actions confirmed.** The vendor boards acknowledge
+nothing, no vacuum sensor is read and the head board reports no height. The worker sums the
+counts into the `counters` line every 10 s and with a stop or a safe state, `item|metric` → n:
+
+| `item\|metric` | counted when |
+|---|---|
+| `feeder:<n>\|strokes_cmd` | `Add-FeederStroke`, once per stroke commanded (its three frames: off, on, off) |
+| `feeder:<n>\|send_errors` | a feeder frame the PC could not send: the stroke's first frame on the request thread, when `Send-Gantry-Udp` returned false, and the other two in the feeder worker's `catch`, which the journal worker reads from the feeder worker's own synchronized table and writes as the increase since the last line |
+| `nozzle:<n>\|vacuum_open_cmd` | `/api/head/valve` with the vacuum turned on, and each nozzle of `/api/head/all-valves` `vacuum_on` |
+| `nozzle:<n>\|z_down_cmd` | `Move-NozzleZ`, a move down (steps > 0) whose frame `Send-Head-Udp` reported sent |
+
+`send_errors` counts only what failed on this PC (a bad address, no network): a UDP datagram
+that leaves the PC and is lost on the wire, or sent to a subnet with no live port, raises no
+error and is counted as sent. A count is the one thing a feeder stroke or a Z move records: it
+is never an event of its own.
+
+- **Nothing is recorded per `/api/status` poll or per successful `Zmc-Exec`**, and an
+  unsuccessful one at most once per command head every 10 s. The bypasses in
   `Sync-Hardware-State` record a transition, not a state; `zmc.connection_lost` only while the
   gantry was enabled, which is when that bypass changes anything.
 - **The three ZMC bypasses are recorded, not fixed.** The server clears `gantry_enabled` and
@@ -745,8 +802,12 @@ served:
 What did not change: every stop runs the same actions in the same order; every refusal, answer
 and return value is the same (`Test-EncoderLimits` exactly `$false`, `Test-StopRequested`
 exactly `$true` or `$false`, `Try-ConnectZmc` exactly one bool); the ZMC-stopped-answering
-line in the server log still carries the ping status, now kept for the record as well.
-`scripts/test_event_log.ps1` checks each of these.
+line in the server log still carries the ping status, now kept for the record as well. From
+step 6: `Zmc-Exec` returns the same text whatever the code; the cross-origin answer is the same
+403 and still ends the request; each settings route, `Write-CalibFile`, `/api/job/save` and the
+reset answer as before; `Add-FeederStroke` and `Move-NozzleZ` send the same frames and return
+the same, and the feeder worker's loop carries on after a frame it could not send exactly as
+before. `scripts/test_event_log.ps1` checks each of these.
 
 ## Fault codes: `journal_faults.json`
 
@@ -988,6 +1049,59 @@ Implementation choices taken in step 5, each the conservative one.
   `test_event_log.ps1` and in either quote style in `test_journal_store.py`, so the checks that
   each kind is registered and none is an E-stop kind cannot miss a call they cannot read.
 
+### Where the plan was silent (step 6)
+
+Implementation choices taken in step 6, each the conservative one.
+
+- **Send errors are counted per feeder**, as `feeder:<n>|send_errors`. The plan's
+  `feeder:*|send_errors` is a name the store refuses (`*` is not a subject, and a feeder needs
+  its number), and one refused name turns the whole `counters` line into a bad line. The feeder
+  worker therefore keeps a synchronized table, feeder → total, rather than one number, and the
+  journal worker writes the increase since its last line.
+- **The stroke's first frame counts too.** It goes out on the request thread, not through the
+  feeder worker, so `Add-FeederStroke` keeps `Send-Gantry-Udp`'s answer (instead of discarding
+  it with `Out-Null`, which behaves the same) and counts a `send_errors` when it was false.
+- **`send_errors` has a row title of its own** in `journal_store.USAGE_METRICS`, «فرمان فیدر که
+  از این رایانه فرستاده نشد (خطای ارسال)»: the feeder frames this PC did NOT send, so the
+  maintenance view cannot read it as strokes. The fixed note above that view (`USAGE_NOTE_FA`)
+  is the plan's text and is unchanged. (After review: the step first left it unlabelled.)
+- **`Add-JournalCount` checks names as the store does**: case-sensitive (`Feeder:3` would be a
+  bad line there), and a nozzle or feeder needs its number within the store's ranges (nozzle
+  1 to 12, feeder 1 to 80). Step 5 checked the patterns without case or range. It also refuses
+  a fraction of a count (after review): only a duration, a metric ending in `_s`, may hold one,
+  and the store refuses the whole `counters` line otherwise.
+- **The rate limit hands back what it held** through a `[ref]` parameter, its key table is
+  bounded at 256 keys plus `overflow`, and what is still held when the loop ends goes out with
+  `server.stop`, so nothing held back goes uncounted. It is the main thread's alone, as
+  `Zmc-Exec` and the cross-origin check are.
+- **`zmc.execute_error` adds `head`** (the key it was limited under), and `error` for a call
+  that threw. A command not sent because the ZMC is not connected is never recorded: nothing
+  was asked of the controller.
+- **`request.forbidden` adds `method`** (an `OPTIONS` preflight is refused too) and is recorded
+  before the 403 answer is written, as `Send-Refusal` records before its answer.
+- **`config.changed` adds `section`**, the `machine-state.json` section the values live in, and
+  names each value as the file does. The datum check's renumber adds `asked` and `confirmed`
+  and is recorded as a change as well as the refusal the route answers with. The gantry-board
+  init records `frames_commanded` and `acknowledged` = false: what was sent, not what the board
+  took.
+- **`calibration.saved` adds `file` and `previous_kept_as`**, and `job.saved` adds `file`. The
+  job is hashed on the request thread: an operator's save, never on the stop path.
+- **The reset reads the counters it replaces** inside a `try`, so a file it cannot read gives
+  `previous` = null and the reset goes on as before. It adds the new `since`.
+- **A vacuum open is counted when it is commanded**, as the route sends it, whatever
+  `Send-Head-Udp` answered (the routes leave that answer as they found it). A Z down is counted
+  only when `Send-Head-Udp` reported the frame sent and the move was down.
+- **Found while adding the hooks, not changed here**: `/api/motion/profile` lets a `NaN` query
+  value through its range checks (a comparison with `NaN` is false). Refusing it would change
+  what the server accepts, which this step does not do. Its record is safe (after review):
+  PowerShell 5.1's `ConvertTo-Json` writes a `NaN` or an infinite number bare, which is not
+  JSON and would make the store refuse the line, so the worker writes such a line again from a
+  copy with each one as the string PowerShell 7 writes (`"NaN"`, `"Infinity"`, `"-Infinity"`);
+  the event's own data is not changed.
+- **`test_calibration_file.ps1` also takes `Add-JournalCount`** out of the server, as it took
+  `Write-Journal` in step 5, because `Move-NozzleZ` now calls it; with no journal set up it
+  returns at once.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -1008,11 +1122,22 @@ machine PC before the journal service relies on them:
   synchronized queue, `FileStream` with `FileOptions.WriteThrough` and `Flush($true)`, and the
   worker's exit at shutdown are tested here on PowerShell 7.4 only. So is what PowerShell 5.1's
   `ConvertTo-Json` writes for the server's own data: `\u003c`-style escapes are accepted, but an
-  array wrapped as `{"value": [...], "Count": n}` would be stored as an object, and a `NaN`
-  written bare would be a bad line. Run
+  array wrapped as `{"value": [...], "Count": n}` would be stored as an object (a `NaN` or an
+  infinite number is written as a string even there, which the test checks against an emulated
+  5.1 `ConvertTo-Json`). Run
   `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_event_log.ps1`
   on the PC: it also prints the enqueue cost there, which is the number that matters, and runs
   the worker under fa-IR, which needs ICU and is skipped here.
+- **Step 6's hooks under the 32-bit Windows PowerShell 5.1**: the `[ref]` parameter of
+  `Test-JournalRate`, the feeder worker's synchronized `sendErrors` table read under its lock
+  from the journal worker, `SHA256` and `UTF8Encoding` in `Write-JournalJobSaved`, and what 5.1's
+  `ConvertTo-Json` writes for `frames_commanded` (an array in a hashtable) and for the
+  `previous` counters. The same `test_event_log.ps1` run on the PC covers them, and prints the
+  count cost there.
+- **What a failed UDP send looks like on the PC.** `send_errors` counts the exceptions
+  `UdpClient.Send` raises on this PC; which failures Windows reports at send time (no route, a
+  disabled adapter) and which it does not is untested. A datagram lost on the wire is never an
+  error here.
 - **FlushFileBuffers** being honoured by the PC's disk (see *What can still be lost*).
 - **PowerShell 5.1 itself** writing the format: the accepted shapes are tested from samples.
 - **`msvcrt` locking of `journal.lock`**, and how late Windows frees it after a kill.
@@ -1107,7 +1232,9 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
    After review: every `Write-Journal` call names its kind as a quoted constant, in either
    quote style; a `safe_state` marked `follows_stop` is a `warning` that keeps its cause, out
    of `v_stop` and `machine|stops`, and a reclassification gives the same; and lines written
-   out of order count their enabled time once, with no clock jump or gap.
+   out of order count their enabled time once, with no clock jump or gap. Step 6 added: every
+   metric the server counts has a Persian title in `USAGE_METRICS`, and `send_errors`'s says
+   the frames were not sent.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -1148,7 +1275,13 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     function must still load without the server running. `Write-Journal` returns at once when
     no journal is set up, which is how these run the hooked code unchanged (and
     `test_calibration_file.ps1` takes it out of the server from step 5, since `Set-Datum`
-    calls it).
+    calls it, and `Add-JournalCount` from step 6, since `Move-NozzleZ` calls it).
+    Step 6 added to `test_production_counters.ps1`, through a stub `Write-Journal` that keeps
+    what it is given: recording a run and reading the stats record nothing; a reset records
+    `production.counters_reset` once, carrying the counters it replaced (both kinds, with their
+    `since`) and the new `since`; and a second reset records zeros as what it replaced, a marker
+    every time rather than a silent zero. Run against the server before step 6, those two reset
+    checks fail.
 12. `pwsh -NoProfile -File scripts/test_event_log.ps1` (step 5; on the PC
     `powershell.exe -NoProfile -File scripts\test_event_log.ps1`): takes the server's real
     journal block (its state, worker and start), the real hooked functions, `Send-Refusal`, the
@@ -1188,6 +1321,52 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     kind, the homing route records `head.reset` after its safe state for a STOP, the journal is
     set up and its worker started before `Add-Type` and the first connect, its clock is made in
     no function, `/api/status` reports the journal and records nothing, `Zmc-Exec` records
-    nothing, and `Enter-SafeState` and `Invoke-SoftwareStop` record as their last statement. It
-    prints the enqueue cost as an INFO line. Run against the server before step 5, it fails at
-    once: there is no journal block to take.
+    only a non-zero code or a call that throws, and `Enter-SafeState` and `Invoke-SoftwareStop`
+    record as their last statement. It prints the enqueue cost as an INFO line. Run against the
+    server before step 5, it fails at once: there is no journal block to take.
+    Step 6 added a section of its own, with the real `Zmc-Exec` against the stand-in
+    controller's `ZMC_Execute` returning a chosen code, the loop's cross-origin check, the
+    seven settings routes, `Write-CalibFile`, `/api/job/save`, the feeder block and its worker
+    (in a runspace, against an address that cannot be sent to), `Add-FeederStroke`,
+    `Move-NozzleZ` and the two valve routes. It checks that: `Test-JournalRate` returns exactly
+    one `$true`, then exactly one `$false` each within 10 s, then `$true` handing back the 3 it
+    held, keeps at most 256 keys plus `overflow`, and with `$journalSync = $null` every step 6
+    helper is a no-op; `Zmc-Exec` answered with code 3 five times returns the same single string
+    each time and records one `zmc.execute_error` (rc 3, head `MOVE`, nothing held), the next
+    one 10 s on carries the 4 held back, fifty answered with 0 never reach the rate limit, a call
+    that throws records its error with no code, and one not sent for want of a connection
+    records nothing; five cross-site requests are each answered 403 with the same body, not
+    served and nothing on the pipeline, and record one `request.forbidden` with the origin cut
+    to 200 characters, the next (an `OPTIONS` preflight, 10 s on) carrying the 4 held back,
+    while a same-origin request goes on unrecorded; each settings route records
+    `config.changed` once, after its change and before its answer (from the source, and the
+    datum check in both branches), and run with fake requests answers as before and records
+    the new values under their names, a refused speed as a `refusal` only, and the datum
+    check's renumber as a change followed by its refusal; `Write-CalibFile` returns exactly
+    `""` for two writes, recording `calibration.saved` with the route and what the previous
+    file was kept as, and its refusal for a third with nothing recorded; `/api/job/save`
+    records the sha256 and size of the file as written and the job's Persian name, and a body
+    that is not JSON only its refusal; three strokes on feeder 7 and one on feeder 9 whose first
+    frame failed leave the feeder worker counting 6 and 2 frames it could not send while its
+    loop carries on, and it still stops when told to; `Move-NozzleZ` returns exactly one string
+    and keeps the same heights for a move down, up, unsent, to nozzle 13 and of zero steps;
+    the valve routes answer as before; ten names the store would refuse (`feeder:81`, `Feeder:3`,
+    a bare `nozzle`, a metric `Strokes_cmd` and others) and two fractions of a stroke reach no
+    `counters` line; `server.stop`,
+    run as the statement in the server, carries `{zmc:MOVE: 1, forbidden: 2}` held back; the
+    `counters` lines sum to exactly 3 and 1 strokes, 6 and 3 send errors (the worker's and the
+    request thread's), one Z down, and one vacuum open per nozzle with two for nozzle 5; the
+    spool passes `--check-spool`; the speed route still takes `x_speed=NaN` (found, not
+    changed), and a worker whose `ConvertTo-Json` writes a `NaN` or an infinite number bare, as
+    5.1's does (emulated), writes each as a string, nested ones and the state's too, leaves a
+    text that says `NaN` as it was, and its spool passes `--check-spool`; and, in the source,
+    `calibration.saved` is the statement
+    before `Write-CalibFile`'s `return ""`, `job.saved` and `production.counters_reset` come
+    after their file is written and before the answer, the cross-origin branch records before
+    its answer and still ends in `continue`, the feeder worker's `catch` holds only a `try` of
+    its own, the journal is handed the feeder state after the feeder block, every count is a
+    `*_cmd` or `send_errors`, `Add-FeederStroke` and `Move-NozzleZ` write no event, and each
+    step 6 helper returns at once without a journal and does the rest inside a `try`. It also
+    prints the count cost as an INFO line. Run against the server before step 6, it fails its
+    first check (the step 6 functions are not there) and the `Zmc-Exec` check, and stops at the
+    first step 6 call.

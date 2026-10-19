@@ -3,6 +3,15 @@
 # no socket except one ping to 127.0.0.1. The controller, the feeder queue, the drives, both UDP
 # links and the HTTP listener are replaced by recorders and fakes.
 #
+# This is journal plan steps 5 and 6. The journal is a RECORD, not a safety function: it stops
+# nothing, prevents nothing and detects nothing in time. The machine's protection is unchanged:
+#   a single-channel E-stop that needs a person; no external device monitoring (EDM);
+#   no guard interlock; no controller- or drive-enforced travel limit;
+#   racking (Y1 against Y2) undetected;
+#   no software stop reaches the head board's Z lifts or rotations.
+# These checks prove what the record keeps and that the stop runs as before, never that
+# anything was stopped.
+#
 # It parses the server and takes the REAL journal block ($journalSync and its worker, the start
 # block, Write-Journal, Add-JournalCount, Get-JournalStatus and the helpers), the REAL hooked
 # functions (Enter-SafeState, Test-EncoderLimits, Invoke-SoftwareStop, Test-StopRequested,
@@ -27,19 +36,27 @@
 #     line for what the full queue dropped;
 #   - the queue cap drops and counts, while stop-class kinds still fit;
 #   - the spools it wrote pass journal_store.py --check-spool (when a Python is found).
-# It prints the enqueue cost as an INFO line: re-measure it on the machine PC.
+# From journal plan step 6 it also takes the REAL Zmc-Exec (against a stand-in controller that
+# answers with a chosen code), the cross-origin check, the configuration routes, Write-CalibFile,
+# /api/job/save, the feeder block and its worker, Add-FeederStroke, Move-NozzleZ and the two valve
+# routes, and checks that:
+#   - a ZMC command answered with a non-zero code is recorded once per 10 s per command head,
+#     the next one carrying the count held back, a call that throws likewise, and one answered
+#     with 0 never, while Zmc-Exec answers exactly as before;
+#   - a cross-origin request is answered 403 as before and recorded at most once per 10 s;
+#   - each configuration route records config.changed after the change, before its answer;
+#   - a calibration file written, a job saved, record what was written; a refused write nothing;
+#   - feeder strokes, vacuum opens and Z downs are counted as COMMANDS, and a frame the feeder
+#     worker could not send reaches the counters line as feeder:<n>|send_errors; a fraction of
+#     a count is not counted;
+#   - server.stop carries what the rate limit still held back;
+#   - a NaN or an infinite number in an event (the speed route lets a NaN through) is written
+#     as a string, even by a worker whose ConvertTo-Json writes it bare as Windows PowerShell
+#     5.1's does (emulated here), so the store accepts the line.
+# It prints the enqueue cost and the count cost as INFO lines: re-measure them on the machine PC.
 #
 #   pwsh -NoProfile -File scripts/test_event_log.ps1
 #   (on the machine PC: powershell.exe -NoProfile -File scripts\test_event_log.ps1)
-#
-# This is journal plan step 5. The journal is a RECORD, not a safety function: it stops nothing,
-# prevents nothing and detects nothing in time. The machine's protection is unchanged:
-#   a single-channel E-stop that needs a person; no external device monitoring (EDM);
-#   no guard interlock; no controller- or drive-enforced travel limit;
-#   racking (Y1 against Y2) undetected;
-#   no software stop reaches the head board's Z lifts or rotations.
-# These checks prove what the record keeps and that the stop runs as before, never that
-# anything was stopped.
 param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
 $ErrorActionPreference = 'Stop'
 $serverPath = (Resolve-Path $Server).Path
@@ -58,7 +75,10 @@ $journalState = ($journalAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $startIf = $top | Where-Object { $_ -is $I -and $_.Clauses[0].Item1.Extent.Text -eq '$null -ne $journalSync' } | Select-Object -First 1
 $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-JournalZmcConnect', 'Write-JournalServerStart',
     'Write-JournalException', 'Write-JournalHeadReset', 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested',
-    'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum'
+    'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
+    # step 6
+    'Test-JournalRate', 'Get-JournalSuppressed', 'Write-JournalZmcError', 'Write-JournalForbidden', 'Write-JournalJobSaved',
+    'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-CalibFrame', 'Test-FiniteNumber'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
@@ -67,7 +87,7 @@ $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.Whil
 $refusalAst = $loop.FindAll({ param($n) $n -is $F -and $n.Name -eq 'Send-Refusal' }, $true) | Select-Object -First 1
 $loopTry = $loop.Body.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] } | Select-Object -First 1
 function Get-Body([string]$path) {
-    $if = $ast.FindAll({ param($n) $n -is $I -and $n.Clauses[0].Item1.Extent.Text -eq "`$urlPath -eq `"$path`"" }, $true) | Select-Object -First 1
+    $if = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -like "`$urlPath -eq `"$path`"*" }, $true) | Select-Object -First 1
     if (-not $if) { throw "handler $path not found" }
     $b = $if.Clauses[0].Item2.Extent.Text
     return $b.Substring(1, $b.Length - 2)
@@ -95,14 +115,25 @@ $controllerConnected = $true; $zmcHandle = [IntPtr]1
 . ([scriptblock]::Create($defs))
 . ([scriptblock]::Create($state))
 
-# Try-ConnectZmc's controller: a stand-in for zmotion.dll that answers with Rc.
+# Try-ConnectZmc's controller: a stand-in for zmotion.dll that answers with Rc. The real
+# Zmc-Exec (section 6) calls its ZMC_Execute, which answers Reply with ExecRc, or throws.
 if (-not ('ZmcHardware' -as [type])) {
     Add-Type -TypeDefinition @"
 public class ZmcHardware {
     public static int Rc = 0;
+    public static int ExecRc = 0;
+    public static bool ExecThrows = false;
+    public static string Reply = "";
+    public static int ExecCalls = 0;
     public static int ZMC_OpenEth(string ip, out System.IntPtr handle) {
         handle = (Rc == 0) ? new System.IntPtr(1) : System.IntPtr.Zero;
         return Rc;
+    }
+    public static int ZMC_Execute(System.IntPtr handle, string cmd, uint timeoutMs, System.Text.StringBuilder resp, uint len) {
+        ExecCalls++;
+        if (ExecThrows) { throw new System.InvalidOperationException("stand-in controller: no answer"); }
+        resp.Append(Reply);
+        return ExecRc;
     }
 }
 "@
@@ -686,7 +717,8 @@ $inFn = @($fnAsts | Where-Object { $_.Name -like '*Journal*' -and $_.Extent.Text
 Check ($syncAst.Extent.Text -match 'clock = \[System\.Diagnostics\.Stopwatch\]::StartNew\(\)' -and $inFn.Count -eq 0) "the journal's clock is created at the top level, in no function"
 Check ($statusBody -match '\$machineState\.journal = Get-JournalStatus' -and $statusBody -notmatch 'Write-Journal') "/api/status reports the journal and records nothing"
 $zmcExec = $top | Where-Object { $_ -is $F -and $_.Name -eq 'Zmc-Exec' }
-Check ($zmcExec.Extent.Text -notmatch 'Journal') "Zmc-Exec records nothing"
+$zmcJournal = @([regex]::Matches($zmcExec.Extent.Text, '[^\r\n]*Journal[^\r\n]*') | ForEach-Object { $_.Value.Trim() })
+Check ($zmcJournal.Count -eq 2 -and $zmcJournal[0] -eq 'if ($r -ne 0) { Write-JournalZmcError $cmd $r "" }' -and $zmcJournal[1] -eq 'Write-JournalZmcError $cmd $null $_.Exception.Message' -and $zmcExec.Extent.Text -match '\s+return \$sb\.ToString\(\)\.Trim\(\)' -and $zmcExec.Extent.Text -notmatch 'Write-Journal ') "Zmc-Exec records only a non-zero code or a call that throws (step 6), and answers as before"
 foreach ($fn in 'Enter-SafeState', 'Invoke-SoftwareStop') {
     $last = ($fnAsts | Where-Object { $_.Name -eq $fn }).Body.EndBlock.Statements[-1].Extent.Text
     Check ($last.StartsWith('Write-Journal "')) "$fn records as its last statement, after every action"
@@ -695,6 +727,402 @@ $hd = $homeBody.IndexOf('Write-Journal "homing.done"')
 Check ($hd -gt $homeBody.IndexOf('$machineState.last = ("Homed on the sensors') -and $hd -lt $homeBody.LastIndexOf('Send-Json $machineState')) "homing.done is recorded after the homing result is set and before it is answered"
 $loopText = $loop.Body.Extent.Text
 Check ($loopText.IndexOf('$script:journalReq++') -gt $loopText.IndexOf('$method = $request.HttpMethod') -and $loopText.IndexOf('$script:journalRoute = $urlPath') -gt $loopText.IndexOf('$method = $request.HttpMethod')) "the loop head numbers each request and keeps its path for the record"
+
+# =============================== 6. step 6: execute errors, cross-origin, configuration, counts ===============================
+# The pieces step 6 hooks, REAL, with the same kind of recorders: the controller answers through
+# the stand-in's ZMC_Execute, a request is a fake carrying a query, a body and headers, and the
+# feeder worker runs in a runspace of its own against an address that cannot be sent to.
+# The section-1 aliases $A, $F and $I share their names with loop and result variables ($a, $f, $i)
+# because PowerShell names ignore case, so this section keeps its own.
+$AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
+$FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
+$IfAst = [System.Management.Automation.Language.IfStatementAst]
+. Initialize-TestJournal (Join-Path $base "six")
+Reset-Machine
+$six = New-Object System.Collections.ArrayList
+function Sync-Hardware-State { [void]$script:log.Add("Sync-Hardware-State") }
+function Test-HeadReachable { return $true }
+function Get-HeadBoardProblem { return "" }
+$script:headOk = $true
+function Send-Head-Udp([string]$c) { [void]$script:log.Add("HEAD:$c"); return $script:headOk }
+$script:gantryOk = $true
+function Send-Gantry-Udp([string]$c) { [void]$script:log.Add("GANTRY:$c"); return $script:gantryOk }
+. ([scriptblock]::Create(($zmcExec.Extent.Text -replace '^function Zmc-Exec', 'function Invoke-RealZmcExec')))
+# One route body as the loop runs it: the request's path and number first, its `continue` caught.
+function Invoke-Route([string]$path, [string]$body, [hashtable]$query = @{}, [string]$json = "") {
+    $script:journalRoute = $path
+    $script:journalReq = $script:journalReq + 1
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+    $script:request = [pscustomobject]@{ QueryString = $query; InputStream = (New-Object System.IO.MemoryStream(, $bytes)); Headers = @{} }
+    $script:answer = $null
+    $null = @(foreach ($once in 1) { . ([scriptblock]::Create($body)) })
+    $script:journalRoute = ""
+    return [pscustomobject]@{ answer = $script:answer }
+}
+
+# --- Test-JournalRate, on a gate table of its own ---
+$savedRate = $journalSync.rate
+$journalSync.rate = @{}
+$h = [long]-1
+$o1 = @(Test-JournalRate "unit" 10 ([ref]$h))
+$h1 = $h
+$heldOut = @(); for ($n6 = 0; $n6 -lt 3; $n6++) { $heldOut += ,@(Test-JournalRate "unit" 10 ([ref]$h)) }
+$journalSync.rate["unit"].at = [long]$journalSync.rate["unit"].at - 10001
+$o2 = @(Test-JournalRate "unit" 10 ([ref]$h))
+Check ((Test-OnlyBool $o1 $true) -and $h1 -eq 0 -and @($heldOut | Where-Object { -not (Test-OnlyBool $_ $false) }).Count -eq 0 -and (Test-OnlyBool $o2 $true) -and $h -eq 3) "Test-JournalRate: exactly one `$true, then exactly one `$false each within 10 s, then `$true with the 3 held back"
+[void](Test-JournalRate "unit" 10 ([ref]$h)); [void](Test-JournalRate "unit" 10 ([ref]$h))
+$sup = Get-JournalSuppressed
+Check ($sup -is [hashtable] -and $sup.Count -eq 1 -and $sup["unit"] -eq 2) "Get-JournalSuppressed: what is still held back, by key"
+for ($n6 = 0; $n6 -lt 300; $n6++) { [void](Test-JournalRate ("k" + $n6) 10 ([ref]$h)) }
+Check ($journalSync.rate.Count -eq 257 -and $journalSync.rate.ContainsKey("overflow")) "past 256 keys a new key shares one gate, so the table stays bounded ($($journalSync.rate.Count) keys)"
+$journalSync.rate = $savedRate
+$savedSync = $journalSync
+$journalSync = $null
+$threw = $null
+try {
+    $o3 = @(Test-JournalRate "x" 10 ([ref]$h)); $sup0 = Get-JournalSuppressed
+    Write-JournalZmcError "MOVE(1)" 3 ""; Write-JournalForbidden "o" "s" "/api/x" "GET"; Write-JournalJobSaved "{}" $null
+} catch { $threw = $_ }
+$journalSync = $savedSync
+Check ($null -eq $threw -and (Test-OnlyBool $o3 $false) -and $sup0 -is [hashtable] -and $sup0.Count -eq 0) "with `$journalSync = `$null the step 6 helpers are no-ops (Test-JournalRate `$false, nothing held)"
+
+# --- Zmc-Exec, the real one ---
+[ZmcHardware]::ExecRc = 3; [ZmcHardware]::Reply = " 12 "; [ZmcHardware]::ExecThrows = $false
+$zOut = @(); for ($n6 = 0; $n6 -lt 5; $n6++) { $zOut += ,@(Invoke-RealZmcExec "MOVE(100)") }
+Check (@($zOut | Where-Object { -not ($_.Count -eq 1 -and $_[0] -is [string] -and $_[0] -eq "12") }).Count -eq 0) "Zmc-Exec answered with code 3: exactly one string, the same answer each time (x5)"
+[void]$six.Add("zmc.execute_error")
+$journalSync.rate["zmc:MOVE"].at = [long]$journalSync.rate["zmc:MOVE"].at - 10001
+[void](Invoke-RealZmcExec "MOVE(200)")
+[void]$six.Add("zmc.execute_error")
+[ZmcHardware]::ExecRc = 0
+$calls = [ZmcHardware]::ExecCalls
+$zOk = 0; for ($n6 = 0; $n6 -lt 50; $n6++) { $z = @(Invoke-RealZmcExec "?DPOS(0)"); if ($z.Count -eq 1 -and $z[0] -eq "12") { $zOk++ } }
+Check ($zOk -eq 50 -and [ZmcHardware]::ExecCalls -eq $calls + 50 -and -not $journalSync.rate.ContainsKey("zmc:?DPOS")) "answered with 0 (x50): the same answers, and the journal is not even asked"
+[ZmcHardware]::ExecThrows = $true
+$z = @(Invoke-RealZmcExec "?IN(3)")
+Check ($z.Count -eq 1 -and $z[0] -eq "") "a call that throws: exactly one empty answer, as before"
+[void]$six.Add("zmc.execute_error")
+[ZmcHardware]::ExecThrows = $false; [ZmcHardware]::ExecRc = 3
+[void](Invoke-RealZmcExec "MOVE(300)")
+$script:controllerConnected = $false
+$calls = [ZmcHardware]::ExecCalls
+$z = @(Invoke-RealZmcExec "MOVE(400)")
+Check ($z.Count -eq 1 -and $z[0] -eq "" -and [ZmcHardware]::ExecCalls -eq $calls) "not connected: an empty answer and no call, as before (and nothing recorded)"
+[ZmcHardware]::ExecRc = 0
+$script:controllerConnected = $true
+
+# --- the cross-origin check, from the loop ---
+$originIf = $loop.FindAll({ param($n) $n -is $IfAst -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath.StartsWith("/api/")' }, $true) | Select-Object -First 1
+function Invoke-OriginCheck([string]$path, [string]$verb, [hashtable]$headers) {
+    $script:journalRoute = $path
+    $urlPath = $path; $method = $verb
+    $request = [pscustomobject]@{ Headers = $headers }
+    $response = [pscustomobject]@{ StatusCode = 200; OutputStream = (New-Object System.IO.MemoryStream); Closed = $false }
+    Add-Member -InputObject $response -MemberType ScriptMethod -Name Close -Value { $this.Closed = $true }
+    $fell = $false
+    $out = @(foreach ($once in 1) { . ([scriptblock]::Create($originIf.Extent.Text)); $fell = $true })
+    $script:journalRoute = ""
+    return [pscustomobject]@{ fell = $fell; out = $out.Count; status = $response.StatusCode; closed = $response.Closed; body = [System.Text.Encoding]::UTF8.GetString($response.OutputStream.ToArray()) }
+}
+$evil = "http://evil.example/" + ("a" * 300)
+$fb = @(); for ($n6 = 0; $n6 -lt 5; $n6++) { $fb += Invoke-OriginCheck "/api/arm" "POST" @{ "Origin" = $evil; "Sec-Fetch-Site" = "cross-site" } }
+Check ($null -ne $originIf -and @($fb | Where-Object { $_.fell -or $_.out -ne 0 -or $_.status -ne 403 -or -not $_.closed -or $_.body -ne "Forbidden: cross-origin request" }).Count -eq 0) "a cross-origin request: 403, the same body, closed and not served, nothing on the pipeline (x5)"
+[void]$six.Add("request.forbidden")
+$journalSync.rate["forbidden"].at = [long]$journalSync.rate["forbidden"].at - 10001
+$f = Invoke-OriginCheck "/api/stop" "OPTIONS" @{}
+Check ($f.status -eq 403 -and -not $f.fell) "an OPTIONS preflight: 403 as before"
+[void]$six.Add("request.forbidden")
+for ($n6 = 0; $n6 -lt 2; $n6++) { [void](Invoke-OriginCheck "/api/jog" "POST" @{ "Sec-Fetch-Site" = "same-site" }) }
+$f = Invoke-OriginCheck "/api/status" "GET" @{ "Origin" = "http://localhost:8080"; "Sec-Fetch-Site" = "same-origin" }
+Check ($f.fell -and $f.status -eq 200) "a same-origin request goes on to its route, unrecorded"
+
+# --- the configuration routes ---
+Reset-Machine
+$cfgOrder = [ordered]@{
+    "/api/motion/profile" = @('$motionCfg.set_by_operator = $true', 'Sync-Hardware-State')
+    "/api/topcam/cal" = @('$gantryCfg[$pre + "yy"] = [double]$b.yy', 'Sync-Hardware-State')
+    "/api/refmark/set-here" = @('$gantryCfg.mark_y_mm = ', 'Send-Json')
+    "/api/park/set-here" = @('$gantryCfg.park_y_mm = ', 'Send-Json')
+    "/api/head/pick-depth/set" = @('$headCfg.pick_depth_mm = $mm', 'Send-Json')
+    "/api/gantry-board/init" = @('$machineState.gantry_board_init = $true', 'Send-Json')
+}
+$badOrder = @()
+foreach ($p in $cfgOrder.Keys) {
+    $b = Get-Body $p
+    $at = $b.IndexOf('Write-Journal "config.changed"')
+    $n = ([regex]::Matches($b, 'Write-Journal "config\.changed"')).Count
+    if ($n -ne 1 -or $at -lt 0 -or $at -lt $b.IndexOf($cfgOrder[$p][0]) -or $b.IndexOf($cfgOrder[$p][0]) -lt 0 -or $at -gt $b.LastIndexOf($cfgOrder[$p][1])) { $badOrder += $p }
+}
+$dcBody = Get-Body "/api/io/datum-check"
+$dcAt = @([regex]::Matches($dcBody, 'Write-Journal "config\.changed"') | ForEach-Object { $_.Index })
+$dcOk = ($dcAt.Count -eq 2 -and $dcAt[0] -gt $dcBody.IndexOf('$homingCfg[$key] = [int]$changed[0]') -and $dcAt[0] -lt $dcBody.IndexOf('Send-Refusal ("The $axis home sensor is on input') -and $dcAt[1] -gt $dcBody.IndexOf('$machineState.last = $msg') -and $dcAt[1] -lt $dcBody.LastIndexOf('Sync-Hardware-State'))
+if (-not $dcOk) { $badOrder += "/api/io/datum-check" }
+Check ($badOrder.Count -eq 0) "each configuration route records config.changed once its change is applied and before it answers (7 routes; /api/io/datum-check in both its branches)"
+if ($badOrder.Count) { "      out of place: " + ($badOrder -join ", ") }
+
+$lv2 = $motionLevels | Where-Object { $_.level -eq 2 } | Select-Object -First 1
+$r = Invoke-Route "/api/motion/profile" (Get-Body "/api/motion/profile") @{ level = "2" }
+Check ($r.answer -eq $machineState -and $machineState.last -like "Speed level 2: X 700 mm/s*" -and [double]$motionCfg.x_speed -eq [double]$lv2.x_speed -and [int]$motionCfg.level -eq 2) "/api/motion/profile applies level 2 and answers as before"
+[void]$six.Add("config.changed")
+$r = Invoke-Route "/api/motion/profile" (Get-Body "/api/motion/profile") @{ x_speed = "-5" }
+Check ($r.answer.error -like "Speed setting refused*" -and [double]$motionCfg.x_speed -eq [double]$lv2.x_speed) "... a speed out of range is refused as before, and recorded as a refusal, not a change"
+[void]$six.Add("refusal")
+$machineState.x = 12.5; $machineState.y = 7.25
+$r = Invoke-Route "/api/park/set-here" (Get-Body "/api/park/set-here")
+Check ($r.answer -eq $machineState -and $gantryCfg.park_x_mm -eq 12.5 -and $machineState.last -eq "Park position set to X=12.5 Y=7.25 mm") "/api/park/set-here sets the park position and answers as before"
+[void]$six.Add("config.changed")
+$machineState.x = 30.125; $machineState.y = 40.5
+$r = Invoke-Route "/api/refmark/set-here" (Get-Body "/api/refmark/set-here")
+Check ($r.answer -eq $machineState -and $gantryCfg.mark_x_mm -eq 30.125) "/api/refmark/set-here teaches the mark and answers as before"
+[void]$six.Add("config.changed")
+$machineState.z_homed = $true; $machineState.z_unhomed = @()
+for ($n = 1; $n -le 12; $n++) { $machineState.z_heights["z_$n"] = 0 }
+$machineState.z_heights["z_4"] = 1250
+$r = Invoke-Route "/api/head/pick-depth/set" (Get-Body "/api/head/pick-depth/set") @{ nozzle = "4" }
+Check ($r.answer -eq $machineState -and $headCfg.pick_depth_mm -eq 12.5) "/api/head/pick-depth/set keeps the depth and answers as before"
+[void]$six.Add("config.changed")
+$machineState.z_heights["z_4"] = 0
+$r = Invoke-Route "/api/topcam/cal" (Get-Body "/api/topcam/cal") @{ cam = "bottom" } '{"xx":101.5,"xy":-2,"yx":3,"yy":99.25}'
+Check ($r.answer -eq $machineState -and $gantryCfg.bcam_xx -eq 101.5 -and $gantryCfg.bcam_yy -eq 99.25 -and $machineState.last -like "Bottom camera calibrated*") "/api/topcam/cal (bottom) keeps the scale and answers as before"
+[void]$six.Add("config.changed")
+$homingCfg.x_datum_in = 0; $homingCfg.y1_datum_in = 1; $homingCfg.x_limit_in = 2; $homingCfg.y_limit_in = 3
+$homingCfg.x_input_confirmed = $false; $homingCfg.y1_input_confirmed = $false; $homingCfg.method = "none"
+for ($n = 0; $n -le 23; $n++) { $script:zmc["?IN($n)"] = "0" }
+$r = Invoke-Route "/api/io/datum-check" $dcBody @{ axis = "x"; phase = "baseline" }
+$script:zmc["?IN(9)"] = "-1"
+$r = Invoke-Route "/api/io/datum-check" $dcBody @{ axis = "x"; phase = "trigger" }
+Check ($r.answer.error -like "The x home sensor is on input 9, not 0.*" -and $homingCfg.x_datum_in -eq 9 -and -not $homingCfg.x_input_confirmed) "/api/io/datum-check, the sensor found on another input: renumbered and answered as a refusal, as before"
+[void]$six.Add("config.changed"); [void]$six.Add("refusal")
+$script:zmc["?IN(9)"] = "0"
+$r = Invoke-Route "/api/io/datum-check" $dcBody @{ axis = "x"; phase = "baseline" }
+$script:zmc["?IN(9)"] = "-1"
+$r = Invoke-Route "/api/io/datum-check" $dcBody @{ axis = "x"; phase = "trigger" }
+Check ($r.answer.check_state -eq "confirmed" -and $homingCfg.x_input_confirmed -and $homingCfg.x_home_active_level -eq -1 -and $homingCfg.method -eq "none") "... and run again on it: confirmed, as before"
+[void]$six.Add("config.changed")
+$script:log.Clear()
+$r = Invoke-Route "/api/gantry-board/init" (Get-Body "/api/gantry-board/init")
+$gFrames = @($script:log | Where-Object { $_ -like "GANTRY:*" } | ForEach-Object { $_.Substring(7) })
+Check ($r.answer -eq $machineState -and $machineState.gantry_board_init -and $gFrames.Count -eq 14) "/api/gantry-board/init sends its 14 frames and answers as before"
+[void]$six.Add("config.changed")
+
+# --- Write-CalibFile ---
+$calibDir = Join-Path $base "six-calib"
+New-Item -ItemType Directory -Path $calibDir | Out-Null
+$calibFile = Join-Path $calibDir "nozzle-calibration.json"
+$script:journalRoute = "/api/calibration/save"
+$calData = @{ offset_frame = "nozzle_1"; nozzles = @{ "1" = @{ offset_x_mm = 0; offset_y_mm = 0 } } }
+$w1 = @(Write-CalibFile $calData)
+[void]$six.Add("calibration.saved")
+$w2 = @(Write-CalibFile $calData)
+[void]$six.Add("calibration.saved")
+Remove-Item -LiteralPath $calibFile
+$w3 = @(Write-CalibFile $calData)
+$script:journalRoute = ""
+Check ($w1.Count -eq 1 -and $w1[0] -eq "" -and $w2.Count -eq 1 -and $w2[0] -eq "" -and (Test-Path -LiteralPath ($calibFile + ".bak")) -and $w3.Count -eq 1 -and $w3[0] -like "Calibration file missing - not seeded*" -and -not (Test-Path -LiteralPath $calibFile)) "Write-CalibFile returns exactly `"`" when it writes and its refusal when it does not, as before"
+
+# --- /api/job/save ---
+$jobFile = Join-Path $base "six-job.json"
+$jobJson = '{"saved_at":"2026-10-19T00:00:00Z","name":"' + $fa + '","components":[{"ref":"R1"}]}'
+$jobSaveBody = Get-Body "/api/job/save"
+$r = Invoke-Route "/api/job/save" $jobSaveBody @{} $jobJson
+$jobBytes = [System.IO.File]::ReadAllBytes($jobFile)
+$jobSha = (Get-FileHash -LiteralPath $jobFile -Algorithm SHA256).Hash.ToLowerInvariant()
+Check ($r.answer.success -eq $true -and (New-Object System.Text.UTF8Encoding($false)).GetString($jobBytes) -eq $jobJson) "/api/job/save writes the job as sent and answers as before"
+[void]$six.Add("job.saved")
+$r = Invoke-Route "/api/job/save" $jobSaveBody @{} 'not json'
+Check ($r.answer.error -eq "Job is not valid JSON" -and (Get-FileHash -LiteralPath $jobFile -Algorithm SHA256).Hash.ToLowerInvariant() -eq $jobSha) "... and refuses one that is not JSON, leaving the file, as before"
+[void]$six.Add("refusal")
+
+# --- the counts: feeder strokes and the feeder worker's send errors, Z downs, vacuum opens ---
+Reset-Machine
+# The feeder block's own assignments: those before the journal is handed its state (the shutdown's
+# $feederSync.run = $false, near the end of the file, is not one of them).
+$feederLink = $top | Where-Object { $_ -is $IfAst -and $_.Clauses[0].Item2.Extent.Text -match '\$journalSync\.feeder = \$feederSync' } | Select-Object -First 1
+$feederAsts = @($top | Where-Object { $_ -is $AssignAst -and $_.Extent.Text -match '^\$feeder(Sync|Worker)\b' -and $_.Extent.EndOffset -lt $feederLink.Extent.StartOffset })
+. ([scriptblock]::Create((($feederAsts | ForEach-Object { $_.Extent.Text }) -join "`n")))
+$feederSync.gantryIp = "not-an-address"
+$fShell = [powershell]::Create()
+[void]$fShell.AddScript($feederWorker).AddArgument($feederSync)
+$fHandle = $fShell.BeginInvoke()
+$fo = @()
+for ($n6 = 0; $n6 -lt 3; $n6++) { $fo += @(Add-FeederStroke 7 5) }
+$script:gantryOk = $false
+$fo += @(Add-FeederStroke 9 5)
+$script:gantryOk = $true
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while (($feederSync.queue.Count -gt 0 -or [long]$feederSync.sendErrors[7] -lt 6 -or [long]$feederSync.sendErrors[9] -lt 2) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
+Check ($feederAsts.Count -eq 6 -and $fo.Count -eq 0 -and $feederSync.queue.Count -eq 0 -and [long]$feederSync.sendErrors[7] -eq 6 -and [long]$feederSync.sendErrors[9] -eq 2 -and -not $fHandle.IsCompleted) "the feeder worker counts each frame it could not send, per feeder, and carries on (7: 6, 9: 2); Add-FeederStroke returns nothing"
+. ([scriptblock]::Create($feederLink.Extent.Text))
+$feederSync.run = $false
+$sw.Restart()
+while (-not $fHandle.IsCompleted -and $sw.ElapsedMilliseconds -lt 5000) { Start-Sleep -Milliseconds 20 }
+Check ($fHandle.IsCompleted -and [string]$fShell.InvocationStateInfo.State -eq "Completed" -and $journalSync.feeder -eq $feederSync) "... it stops when told to, and the journal reads it from here"
+$fShell.Dispose()
+$machineState.z_homed = $true; $machineState.z_unhomed = @()
+for ($n = 1; $n -le 12; $n++) { $machineState.z_heights["z_$n"] = 0 }
+$down = [int]$headCfg.z_pulses_per_mm
+$m1 = @(Move-NozzleZ 4 $down)
+$m2 = @(Move-NozzleZ 4 (-$down))
+$script:headOk = $false
+$m3 = @(Move-NozzleZ 4 $down)
+$script:headOk = $true
+$m4 = @(Move-NozzleZ 13 $down)
+$m5 = @(Move-NozzleZ 4 0)
+Check ($m1.Count -eq 1 -and $m1[0] -eq "" -and $m2.Count -eq 1 -and $m2[0] -eq "" -and $m3.Count -eq 1 -and $m3[0] -eq "" -and $m4.Count -eq 1 -and $m4[0] -eq "Nozzle 13 is not fitted" -and $m5.Count -eq 1 -and $m5[0] -eq "" -and [int]$machineState.z_heights["z_4"] -eq $down) "Move-NozzleZ returns exactly one string and keeps the same heights, as before (down, up, a frame not sent, not fitted, zero)"
+$vBody = Get-Body "/api/head/valve"; $avBody = Get-Body "/api/head/all-valves"
+$r = Invoke-Route "/api/head/valve" $vBody @{ nozzle = "5"; type = "vacuum"; state = "1" }
+Check ($r.answer -eq $machineState -and $machineState.valves["v_5"] -eq $true -and ($script:log -contains "HEAD:005k")) "/api/head/valve vacuum on: the same frame and answer"
+$r = Invoke-Route "/api/head/valve" $vBody @{ nozzle = "5"; type = "vacuum"; state = "0" }
+$r = Invoke-Route "/api/head/all-valves" $avBody @{ action = "vacuum_on" }
+$r = Invoke-Route "/api/head/all-valves" $avBody @{ action = "vacuum_off" }
+Check ($r.answer -eq $machineState -and $machineState.valves["v_5"] -eq $false -and $machineState.last -eq "All 12 Vacuum Valves CLOSED") "/api/head/all-valves on then off: the same answers"
+foreach ($bad in @("feeder:81", "feeder:0", "feeder", "nozzle:13", "nozzle:0", "nozzle:x", "nozzle", "Feeder:3", "feeder:3 ")) { Add-JournalCount $bad "strokes_cmd" }
+Add-JournalCount "feeder:3" "Strokes_cmd"
+# A count goes up by whole commands: a fraction would make the store refuse the whole line.
+Add-JournalCount "feeder:3" "strokes_cmd" 0.5
+Add-JournalCount "feeder:3" "strokes_cmd" 2.25
+$n = 10000
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+for ($n6 = 0; $n6 -lt $n; $n6++) { Add-JournalCount "feeder:80" "strokes_cmd" }
+$sw.Stop()
+"INFO count cost: {0:N1} us per Add-JournalCount over {1} calls ({2})" -f ($sw.Elapsed.TotalMilliseconds * 1000 / $n), $n, $PSVersionTable.PSVersion
+
+# --- server.stop, the statement itself, with what is still held back ---
+$stopStmt = $top | Where-Object { $_.Extent.Text -like 'Write-Journal "server.stop"*' } | Select-Object -First 1
+. ([scriptblock]::Create($stopStmt.Extent.Text))
+[void]$six.Add("server.stop")
+
+$okStopped = Stop-TestJournal 30000
+Check ($okStopped -and $journalSync.error -eq "") "the worker wrote section 6's events and stopped"
+$sp = Read-Spool $journalSync.path
+$objs = @($sp.lines | ForEach-Object { $_ | ConvertFrom-Json })
+$kinds6 = @($objs | Where-Object { @("counters", "spool.close", "alive") -notcontains $_.kind } | ForEach-Object { $_.kind })
+Check (($kinds6 -join ",") -eq ($six -join ",")) "step 6's hooks recorded exactly the expected kinds, in order ($($six.Count))"
+if (($kinds6 -join ",") -ne ($six -join ",")) { "      got:      " + ($kinds6 -join ","); "      expected: " + ($six -join ",") }
+$k6 = @{}
+foreach ($o in $objs) { if (-not $k6.ContainsKey($o.kind)) { $k6[$o.kind] = New-Object System.Collections.ArrayList }; [void]$k6[$o.kind].Add($o) }
+$ze = $k6["zmc.execute_error"]
+Check ($ze[0].msg -eq "MOVE(100)" -and [int]$ze[0].data.rc -eq 3 -and [int]$ze[0].data.suppressed -eq 0 -and $ze[0].data.head -eq "MOVE" -and $ze[0].subj -eq "zmc" -and $null -eq $ze[0].data.error) "zmc.execute_error: the command, its code and head, nothing held back yet"
+Check ($ze[1].msg -eq "MOVE(200)" -and [int]$ze[1].data.suppressed -eq 4) "... the next one, 10 s on, carries the 4 held back"
+Check ($ze[2].msg -eq "?IN(3)" -and $null -eq $ze[2].data.rc -and $ze[2].data.error -like "*stand-in controller: no answer*" -and $ze[2].data.head -eq "?IN") "... a call that throws: no code, the error, its own command head"
+$fbo = $k6["request.forbidden"]
+Check ($fbo[0].data.origin.Length -eq 200 -and $fbo[0].data.origin.StartsWith("http://evil.example/") -and $fbo[0].data.fetch_site -eq "cross-site" -and $fbo[0].data.path -eq "/api/arm" -and $fbo[0].data.method -eq "POST" -and [int]$fbo[0].data.suppressed -eq 0 -and $fbo[0].msg -eq "Forbidden: cross-origin request" -and $fbo[0].route -eq "/api/arm") "request.forbidden: the origin cut to 200 characters, the fetch site, the path and the method"
+Check ($fbo[1].data.method -eq "OPTIONS" -and $fbo[1].data.origin -eq "" -and [int]$fbo[1].data.suppressed -eq 4) "... the next one, 10 s on, carries the 4 held back"
+$byWhat = @{}
+foreach ($o in $k6["config.changed"]) { $byWhat[[string]$o.data.what] = $o }
+$mp = $byWhat["motion_profile"]
+Check ($mp.data.section -eq "motion" -and [int]$mp.data.level -eq 2 -and [double]$mp.data.x_speed -eq [double]$lv2.x_speed -and [double]$mp.data.y_accel -eq [double]$lv2.y_accel -and [double]$mp.data.sramp_ms -eq [double]$lv2.sramp_ms -and $mp.msg -like "Speed level 2*" -and $mp.route -eq "/api/motion/profile") "config.changed motion_profile: the section, the level and the new values, with the message shown"
+$pk = $byWhat["park_position"]; $rm = $byWhat["reference_mark"]; $pd = $byWhat["pick_depth"]; $cs6 = $byWhat["camera_scale"]
+Check ([double]$pk.data.park_x_mm -eq 12.5 -and [double]$pk.data.park_y_mm -eq 7.25 -and $pk.data.section -eq "gantry" -and [double]$rm.data.mark_x_mm -eq 30.125 -and [double]$rm.data.mark_y_mm -eq 40.5) "config.changed park_position and reference_mark: the positions taught"
+Check ([double]$pd.data.pick_depth_mm -eq 12.5 -and [int]$pd.data.nozzle -eq 4 -and $pd.data.section -eq "head" -and $cs6.data.camera -eq "bottom" -and [double]$cs6.data.bcam_xx -eq 101.5 -and [double]$cs6.data.bcam_yy -eq 99.25 -and $null -eq $cs6.data.cam_xx) "config.changed pick_depth and camera_scale: the values set, named as in machine-state.json"
+$hi = $byWhat["home_input"]; $hc = $byWhat["home_input_confirmed"]
+$hiIdx = [array]::IndexOf($objs, $hi)
+Check ([int]$hi.data.x_datum_in -eq 9 -and [int]$hi.data.asked -eq 0 -and $hi.data.confirmed -eq $false -and $objs[$hiIdx + 1].kind -eq "refusal" -and $objs[$hiIdx + 1].msg -like "The x home sensor is on input 9*") "config.changed home_input: the new input, the one asked for, unconfirmed, then its refusal"
+Check ([int]$hc.data.input -eq 9 -and $hc.data.x_input_confirmed -eq $true -and [int]$hc.data.x_home_active_level -eq -1 -and $hc.data.method -eq "none") "config.changed home_input_confirmed: the input, confirmed, its level and the homing method"
+$gb = $byWhat["gantry_board_parameters"]
+Check (((@($gb.data.frames_commanded) -join ",") -eq ($gFrames -join ",")) -and $gb.data.acknowledged -eq $false) "config.changed gantry_board_parameters: the frames commanded, in order, unacknowledged"
+$cv = $k6["calibration.saved"]
+Check ($cv.Count -eq 2 -and $cv[0].data.route -eq "/api/calibration/save" -and $cv[0].data.file -eq "nozzle-calibration.json" -and $cv[0].data.previous_kept_as -eq "" -and $cv[1].data.previous_kept_as -eq "nozzle-calibration.json.bak") "calibration.saved: the route that wrote it and what the previous file was kept as; nothing for a refused write"
+$jsv = $k6["job.saved"][0]
+Check ($jsv.data.sha256 -eq $jobSha -and [int]$jsv.data.bytes -eq $jobBytes.Length -and $jsv.data.name -eq $fa -and $jsv.data.file -eq "job.json") "job.saved: the sha256 and size of the file as written, and the job's name (Persian intact)"
+$ss6 = $k6["server.stop"][0]
+Check ([int]$ss6.data.suppressed.'zmc:MOVE' -eq 1 -and [int]$ss6.data.suppressed.forbidden -eq 2 -and @($ss6.data.suppressed.PSObject.Properties).Count -eq 2) "server.stop carries what the rate limit still held back, by key"
+$sum = @{}
+foreach ($o in @($objs | Where-Object { $_.kind -eq "counters" })) { foreach ($p in $o.data.delta.PSObject.Properties) { $sum[$p.Name] = [double]$sum[$p.Name] + [double]$p.Value } }
+$expectCounts = @{ "feeder:7|strokes_cmd" = 3; "feeder:9|strokes_cmd" = 1; "feeder:7|send_errors" = 6; "feeder:9|send_errors" = 3; "nozzle:4|z_down_cmd" = 1; "feeder:80|strokes_cmd" = $n }
+for ($k = 1; $k -le [int]$headCfg.nozzle_count; $k++) { $expectCounts["nozzle:$k|vacuum_open_cmd"] = $(if ($k -eq 5) { 2 } else { 1 }) }
+$countDiff = @(@($sum.Keys) + @($expectCounts.Keys) | Sort-Object -Unique | Where-Object { [double]$sum[$_] -ne [double]$expectCounts[$_] } | ForEach-Object { $_ + "=" + $sum[$_] + " (expected " + $expectCounts[$_] + ")" })
+Check ($countDiff.Count -eq 0) "the counters lines hold exactly the COMMANDS counted: strokes, the send errors of both threads, one Z down, the vacuum opens; no up move, no unsent Z frame, no name the store would refuse, no fraction of a count"
+if ($countDiff.Count) { "      " + ($countDiff -join "; ") }
+if ($python) {
+    $cs = Invoke-CheckSpool $journalSync.path
+    Check ($cs.code -eq 0 -and $cs.report.ok -and [int]$cs.report.valid -eq $objs.Count) "journal_store.py --check-spool accepts step 6's spool ($($cs.report.valid) lines)"
+} else { "SKIP journal_store.py --check-spool (no Python found)" }
+
+# --- a NaN under Windows PowerShell 5.1 ---
+# 5.1's ConvertTo-Json writes a NaN or an infinite double bare (NaN, Infinity, -Infinity), which
+# is not JSON, and the store refuses the whole line; PowerShell 7's writes a string. The worker
+# runs here with a ConvertTo-Json that writes them as 5.1 does, and the speed route, which lets a
+# NaN through its range checks (found, not changed), records one.
+. Initialize-TestJournal (Join-Path $base "six-nan") -NoWorker
+$emu51 = @'
+param($s)
+function ConvertTo-Json($InputObject, [switch]$Compress, [int]$Depth = 2) {
+    function Set-Bare($v, [int]$d) {
+        if ($v -is [double] -or $v -is [single]) {
+            if ([double]::IsNaN([double]$v) -or [double]::IsInfinity([double]$v)) { return ("~bare~" + ([double]$v).ToString([System.Globalization.CultureInfo]::InvariantCulture) + "~") }
+            return ,$v
+        }
+        if ($null -eq $v -or $v -is [string] -or $d -ge 8) { return ,$v }
+        if ($v -is [System.Collections.IDictionary]) {
+            $h = New-Object System.Collections.Specialized.OrderedDictionary
+            foreach ($k in @($v.Keys)) { $h[[string]$k] = @(Set-Bare $v[$k] ($d + 1))[0] }
+            return ,$h
+        }
+        if ($v -is [System.Collections.IEnumerable]) { return ,@(foreach ($x in $v) { @(Set-Bare $x ($d + 1))[0] }) }
+        return ,$v
+    }
+    $j = Microsoft.PowerShell.Utility\ConvertTo-Json -InputObject @(Set-Bare $InputObject 0)[0] -Compress:$Compress -Depth $Depth
+    return [regex]::Replace($j, '"~bare~([^~"]*)~"', '$1')
+}
+'@
+$journalShell = [powershell]::Create()
+[void]$journalShell.AddScript($emu51 + "`n. {" + $journalWorker.ToString() + "`n} `$s").AddArgument($journalSync)
+$journalHandle = $journalShell.BeginInvoke()
+$savedMotion = @{}; foreach ($key in @($motionCfg.Keys)) { $savedMotion[$key] = $motionCfg[$key] }
+$r = Invoke-Route "/api/motion/profile" (Get-Body "/api/motion/profile") @{ x_speed = "NaN" }
+Check ($r.answer -eq $machineState -and [double]::IsNaN([double]$motionCfg.x_speed)) "/api/motion/profile still takes x_speed=NaN, as before (found, not changed)"
+foreach ($key in @($savedMotion.Keys)) { $motionCfg[$key] = $savedMotion[$key] }
+$savedX = $machineState.x
+$machineState.x = [double]::NaN
+Write-Journal "note" "NaN" @{ inf = [double]::PositiveInfinity; nested = @{ list = @(1.5, [double]::NegativeInfinity); text = "NaN" } }
+$machineState.x = $savedX
+$ok = Wait-Written 2 20000
+$ok = (Stop-TestJournal 20000) -and $ok
+$sp = Read-Spool $journalSync.path
+$objs = @($sp.lines | ForEach-Object { $_ | ConvertFrom-Json })
+$bare = @($sp.lines | Where-Object { $_ -match '[:\[,]-?(NaN|Infinity)\b' })
+$cfgNan = $objs | Where-Object { $_.kind -eq "config.changed" } | Select-Object -First 1
+$noteNan = $objs | Where-Object { $_.kind -eq "note" } | Select-Object -First 1
+Check ($ok -and $bare.Count -eq 0 -and $cfgNan.data.x_speed -is [string] -and $cfgNan.data.x_speed -eq "NaN" -and [double]$cfgNan.data.y_speed -eq [double]$savedMotion.y_speed) "a NaN in an event is written as the string NaN by a 5.1-style worker, the other numbers as numbers"
+Check ($noteNan.msg -eq "NaN" -and $noteNan.data.inf -eq "Infinity" -and $noteNan.data.nested.list[1] -eq "-Infinity" -and [double]$noteNan.data.nested.list[0] -eq 1.5 -and $noteNan.data.nested.text -eq "NaN" -and $noteNan.st.x -eq "NaN") "... nested ones and the state's too, and a text that says NaN is left as it was"
+if ($python) {
+    $cs = Invoke-CheckSpool $journalSync.path
+    Check ($cs.code -eq 0 -and $cs.report.ok -and [int]$cs.report.valid -eq $objs.Count) "journal_store.py --check-spool accepts the 5.1-style worker's lines ($($cs.report.valid))"
+} else { "SKIP journal_store.py --check-spool (no Python found)" }
+
+# --- step 6 in the source ---
+$wcf = $fnAsts | Where-Object { $_.Name -eq 'Write-CalibFile' }
+$wcfTry = $wcf.Body.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.TryStatementAst] } | Select-Object -First 1
+$wcfStmts = $wcfTry.Body.Statements
+Check ($wcfStmts[-1].Extent.Text -eq 'return ""' -and $wcfStmts[-2].Extent.Text.StartsWith('Write-Journal "calibration.saved"')) "Write-CalibFile records calibration.saved last, once the file is in place, just before its `"`""
+$order = @(
+    @("/api/job/save", '[System.IO.File]::WriteAllText($jobFile', 'Write-JournalJobSaved $jsonBody $jobParsed', 'Send-Json @{ success = $true }'),
+    @("/api/production/reset-counters", '[System.IO.File]::WriteAllText($prodCountFile', 'Write-Journal "production.counters_reset"', 'Send-Json @{ success = $true; counters = $c }')
+)
+$badSeq = @($order | Where-Object { $b = Get-Body $_[0]; $i1 = $b.IndexOf($_[1]); $i2 = $b.IndexOf($_[2]); $i3 = $b.IndexOf($_[3]); -not ($i1 -ge 0 -and $i2 -gt $i1 -and $i3 -gt $i2) } | ForEach-Object { $_[0] })
+Check ($badSeq.Count -eq 0) "job.saved and production.counters_reset are recorded after the file is written and before the answer"
+$oi = $originIf.Clauses[0].Item2.Statements | Where-Object { $_ -is $IfAst } | Select-Object -First 1
+$oiText = $oi.Clauses[0].Item2.Extent.Text
+$oiLast = $oi.Clauses[0].Item2.Statements[-1].Extent.Text
+Check ($oiText.IndexOf('Write-JournalForbidden') -gt $oiText.IndexOf('$response.StatusCode = 403') -and $oiText.IndexOf('Write-JournalForbidden') -lt $oiText.IndexOf('$response.OutputStream.Write(') -and $oiLast -eq 'continue') "the cross-origin branch records before its answer, as Send-Refusal does, and still ends in continue"
+$fw = $top | Where-Object { $_ -is $AssignAst -and $_.Left.VariablePath.UserPath -eq 'feederWorker' }
+$sendTry = $fw.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -like '*$udp.Send(*' }, $true) | Select-Object -First 1
+$fwCatch = $sendTry.CatchClauses[0].Body.Statements
+Check ($fwCatch.Count -eq 1 -and $fwCatch[0] -is [System.Management.Automation.Language.TryStatementAst] -and $fwCatch[0].CatchClauses.Count -eq 1 -and $fwCatch[0].Body.Extent.Text -like '*$sync.sendErrors*') "the feeder worker's catch only counts, inside a try of its own: counting can never end its loop"
+$linkAt = $src.IndexOf('$journalSync.feeder = $feederSync')
+Check ($null -ne $feederLink -and $linkAt -gt $src.IndexOf('[void]$feederShell.BeginInvoke()')) "the journal is handed the feeder worker's state after the feeder block"
+$metrics = @([regex]::Matches($src, 'Add-JournalCount \([^)]*\) "([a-z_]+)"') | ForEach-Object { $_.Groups[1].Value })
+Check ($metrics.Count -ge 5 -and @($metrics | Where-Object { $_ -notmatch '_cmd$' -and $_ -ne 'send_errors' }).Count -eq 0) "every count the server makes is a COMMAND (*_cmd) or a frame that could not be sent (send_errors) ($($metrics.Count) calls)"
+$nofold = @('Add-FeederStroke', 'Move-NozzleZ' | Where-Object { $nm = $_; ($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq $nm }).Extent.Text -match 'Write-Journal ' })
+Check ($nofold.Count -eq 0) "a feeder stroke or a Z move is counted, never an event of its own"
+$shapeBad = @()
+foreach ($nm in 'Write-JournalZmcError', 'Write-JournalForbidden', 'Write-JournalJobSaved', 'Test-JournalRate') {
+    $st6 = ($fnAsts | Where-Object { $_.Name -eq $nm }).Body.EndBlock.Statements
+    $firstOk = $(if ($nm -eq 'Test-JournalRate') { 'if ($null -eq $journalSync) { return $false }' } else { 'if ($null -eq $journalSync) { return }' })
+    if ($st6.Count -ne 2 -or $st6[0].Extent.Text -ne $firstOk -or -not ($st6[1] -is [System.Management.Automation.Language.TryStatementAst] -and $st6[1].CatchClauses.Count -eq 1)) { $shapeBad += $nm }
+}
+Check ($shapeBad.Count -eq 0) "the step 6 helpers return at once without a journal and do everything else inside a try with a catch"
 
 Remove-Item -Recurse -Force $base
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

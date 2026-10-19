@@ -1888,12 +1888,14 @@ MEASUREMENT_KIND_FA = {"repeat_test": "تست دقت", "wobble": "تست لنگ�
 MEASUREMENT_OUTCOME_FA = {"done": "انجام شد", "aborted": "نیمه‌کاره متوقف شد", "failed": "ناموفق"}
 
 # The maintenance view's rows (journal plan section 8). Every one counts COMMANDS the server
-# sent, or what the record shows; none is a confirmed action (USAGE_NOTE_FA).
+# sent, or what the record shows; none is a confirmed action (USAGE_NOTE_FA). send_errors is
+# the opposite: feeder frames this PC could NOT send, and its label says so.
 # metric: (label_fa, unit, unit_fa, divisor from the stored figure to the unit)
 USAGE_METRICS = {
     "strokes_cmd": ("فرمان ضربهٔ فیدر", "count", "بار", 1),
     "vacuum_open_cmd": ("فرمان باز شدن وکیوم", "count", "بار", 1),
     "z_down_cmd": ("فرمان پایین رفتن Z", "count", "بار", 1),
+    "send_errors": ("فرمان فیدر که از این رایانه فرستاده نشد (خطای ارسال)", "count", "بار", 1),
     "homings": ("تعداد Home گانتری", "count", "بار", 1),
     "resets": ("تعداد ریست هد", "count", "بار", 1),
     "stops": ("تعداد توقف/حالت امن", "count", "بار", 1),

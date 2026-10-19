@@ -29,10 +29,11 @@
 //! ## No fabricated defaults
 //!
 //! Three numeric columns in the placement row and the trailing column of the feeder
-//! row have **no confirmed meaning** in the legacy report. They are preserved as raw
-//! typed values ([`placement::UnconfirmedPlaceColumns`]) with their candidate meanings
-//! documented, never given an invented semantic name. Confirming them needs a capture
-//! of live traffic or the firmware, per `CLAUDE.md`.
+//! row had **no confirmed meaning** in the legacy report, and the feeder row's columns 5
+//! to 7 had wrong ones. Each now carries the name the vendor's own grid header gives it
+//! (`docs/VENDOR-APP-FEATURES.md` §2.2-§2.3: [`placement::PlaceColumns`] and
+//! [`feeder_map::FeederAssignment`]), never a name guessed from the values, and an empty
+//! feeder cell is `None` rather than a number nobody wrote.
 //!
 //! ## Secrets stay out of the repository
 //!

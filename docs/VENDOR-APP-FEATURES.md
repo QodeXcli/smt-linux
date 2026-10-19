@@ -100,6 +100,20 @@ and normally zero, and the negative values (−15, −27) in that position are i
 缺料 (out of material); column 14 is 飞达规格, the **feeder pitch in mm** (4 mm on every
 lane here).
 
+Fixed in the Rust parsers on 2026-10-19: `smt_migration::feeder::FeederSlot` and
+`smt_job::feeder_map::FeederAssignment` read columns 5, 6, 7 and 14 as `angle_comp_deg`,
+`pick_height_legacy_mm`, `interval_ms` and `feeder_pitch_mm`, an empty cell is `None`, and
+`smt_planner` turns the nozzle to the compensation at the pick. They used to be `z_mm` (or
+`z_offset_mm`), `pick_angle_deg`, `pitch` and `group` (or `trailing`), so the planner turned
+the nozzle to the pick height, in degrees, at every pick. Which way a positive compensation
+turns the nozzle is unmeasured, so a non-zero one leaves the plan not production-ready
+(`AngleCompensationSignUnmeasured`), and a lane whose compensation is empty has its
+placements skipped (`AngleCompensationMissing`) rather than picked at whatever rotation the
+last placement left.
+`smt_contract::migration`'s legacy snapshot still carries the report's labels
+(`FeederSlotCalibration::pick_angle` holds the `-15` / `-27` heights); nothing reads it to
+move anything.
+
 ### 2.4 DECODED — the nozzle table is height + offsets + a mask
 
 `main interface → suction` headers: 吸嘴号 | 吸嘴规格 | **放料高度** | **X轴偏移** |
@@ -251,7 +265,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | 80-lane table with X/Y, angle compensation, pick height, interval time | **have** | `smt-migration` parses all of it |
 | 连打 (continuous fire) per lane | missing | |
 | 缺料 (out-of-material) flag per lane | **modelled** | `smt_job::material` — the flag and the count are kept apart, and a pre-job check names the placement each lane runs dry at |
-| 飞达规格 (feeder pitch, mm) per lane | partial | parsed as an opaque trailing field |
+| 飞达规格 (feeder pitch, mm) per lane | partial | parsed as `feeder_pitch_mm`, carried verbatim; nothing uses it yet |
 | Per-lane 打开 (open/advance), 校正 (correct), 模板 (template) | missing | |
 | **Vision feeder calibration**: 抓拍飞达图片 → 设置模板中心点 → 擦除不需要的特征 → 创建飞达模板 → 匹配飞达测试, with 范围X 110 / 范围Y 100 | **missing** | this is how lane coordinates stay accurate |
 | 单个飞达校正 / 自动飞达校正 (single / **all-lanes automatic**) | **missing** | |

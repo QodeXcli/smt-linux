@@ -64,6 +64,8 @@ function Set-GantryCounters([int]$px, [int]$py) { [void]$script:sent.Add("COUNTE
 function Set-GantryProfile([int]$axis, [double]$capMmS = 0) { [void]$script:sent.Add("PROFILE:$axis") }
 function Sync-Hardware-State { }
 function Wait-AxesIdle([int]$timeoutMs) { return $true }
+# The bottom-camera move waits with STOP served (production-cycle plan step 6); here the gantry arrives.
+function Wait-GantryServingStop([int]$timeoutMs, [string]$busy, [string]$what) { $script:idleWaitOutcome = "idle"; return "" }
 function Get-HeadBoardProblem { return "" }
 function Enter-SafeState([string]$reason) { [void]$script:sent.Add("SAFE:$reason") }
 function Test-GantryReady { return $true }

@@ -358,9 +358,13 @@ $p = Get-StopProblems $r "following_error" $true
 Check ($p.Count -eq 0 -and (Test-OnlyBool $r.out $false)) "Test-EncoderLimits, following error: the stop, cause following_error, and still exactly one `$false"
 Show-Problems $p $r
 
-# The park move that does not arrive.
+# The park move that does not arrive. Production-cycle plan step 6: the park waits with STOP served
+# (Wait-IdleServingStop, on the simulated clock), so the axes are made never to arrive: ?IDLE stays 0.
 Reset-Case
+$script:idle = "0"
+$script:reqPending = $false   # no request arrives during the wait (Reset-Case queues a STOP)
 $r = Invoke-Case { foreach ($once in 1) { . ([scriptblock]::Create($parkBody)) } }
+$script:idle = "-1"
 $p = Get-StopProblems $r "move_timeout" $true
 Check ($p.Count -eq 0 -and (Test-Nothing $r.out) -and $machineState.last -eq "SAFE STATE: Park: X did not arrive within 30 s" -and @($script:log | Where-Object { $_.e -like "ZMC:MOVE(*" }).Count -eq 1) "/api/park, X not arrived: the stop, cause move_timeout, nothing returned"
 Show-Problems $p $r

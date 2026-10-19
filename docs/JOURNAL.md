@@ -1183,6 +1183,21 @@ reset answer as before; `Add-FeederStroke` and `Move-NozzleZ` send the same fram
 the same, and the feeder worker's loop carries on after a frame it could not send exactly as
 before. `scripts/test_event_log.ps1` checks each of these.
 
+Production-cycle plan step 6 (2026-10-19) adds no event kind and no cause, and three things a
+reader will see differ. (1) The busy refusal (`refusal`, text `Busy: the gantry is <what>. Only STOP
+is served until it finishes.`) now names what holds the thread in `data.during`: `homing`,
+`head_reset` (the same watch serving `/api/head/z-home`), `parking`, `moving to the bottom camera` or
+`purging`. Its Persian title, which still reads as the machine being busy with Home, is not changed in
+this step: the title and its row above are not rewritten here, and `data.during` is the field that says
+what was running. (2) A STOP served during a park, a bottom-camera move or a purge is recorded as the
+other STOPs the watch takes: a `stop.software` with `data.via` = `homing_watch_stop` (or
+`homing_watch_disarm`) and a `safe_state` with cause `software_stop`. The `via` name is the watch's, not
+the work's; it is kept because `VIA_902` reads it, so such a STOP is still an operator STOP (902), and
+the closing frame of a blow the STOP closes is listed in its `frames_sent` as `00<n+12>q head`, for nozzle 3 as `0015q head`.
+(3) A purge refused for its time (`Purge ms must be a whole number from 20 to 300 - nothing was sent.`)
+is a `refusal` with cause `request_invalid`, and no frame is recorded because none was sent. A park
+or bottom-camera move that times out still records its `safe_state` with cause `move_timeout`.
+
 ## Fault codes: `journal_faults.json`
 
 The journal's store seeds its `fault_code` table from `journal_faults.json`, at the repository

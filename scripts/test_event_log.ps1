@@ -76,6 +76,8 @@ $startIf = $top | Where-Object { $_ -is $I -and $_.Clauses[0].Item1.Extent.Text 
 $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-JournalZmcConnect', 'Write-JournalServerStart',
     'Write-JournalException', 'Write-JournalHeadReset', 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested',
     'Sync-Hardware-State', 'Try-ConnectZmc', 'Invoke-Arm', 'Set-Datum',
+    # production-cycle plan step 6: what Test-StopRequested calls to tell a STOP from other requests
+    'Test-IsStopRequest',
     # step 6
     'Test-JournalRate', 'Get-JournalSuppressed', 'Write-JournalZmcError', 'Write-JournalForbidden', 'Write-JournalJobSaved',
     'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-CalibFrame', 'Test-FiniteNumber',

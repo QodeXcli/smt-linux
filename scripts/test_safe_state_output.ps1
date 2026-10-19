@@ -40,7 +40,9 @@ $top = $ast.EndBlock.Statements
 # (production-cycle plan step 5); Clear-FeederQueue and Disable-Drives stay recorders.
 $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested', 'Sync-Hardware-State',
     'Write-Journal', 'Invoke-Stop', 'Add-StopFrame', 'Send-StopFrame', 'Get-MonoMs',
-    'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch'
+    'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
+    # production-cycle plan step 6: Test-StopRequested asks it whether a request is a STOP
+    'Test-IsStopRequest'
 $fnAsts = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'

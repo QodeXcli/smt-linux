@@ -428,7 +428,7 @@ REFUSAL_RULES = [
     ("request_invalid", r"^(Unknown axis|Target X=\S* Y=\S* is not a number|Unknown speed level|Speed setting refused"
                         r"|Bad calibration data|Camera calibration rejected|No mark detection sent|Job is not valid JSON"
                         r"|Production record is not valid JSON|Production record has no boards or placements"
-                        r"|Feeder stroke refused: the (feeder|interval) must be)"),
+                        r"|Feeder stroke refused: the (feeder|interval) must be|Purge ms must be)"),
 ]
 REFUSAL_FALLBACK = "refusal_other"
 

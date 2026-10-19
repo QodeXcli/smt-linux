@@ -2094,6 +2094,11 @@ const REFUSAL_FA = [
   [/home sensor is on input \d+, not/, 'سنسور روی ورودی دیگری بود و شمارهٔ آن عوض شد (در پیغام انگلیسی پایین). «🔌 بررسی سنسورها» را یک بار دیگر بزنید تا تأیید شود.'],
   [/changed, not \d+/, 'سنسور روی ورودی دیگری است (شماره در پیغام انگلیسی پایین). یعنی سیم‌ها جابه‌جا هستند یا ورودی دیگری عوض شد. چیزی تأیید نشد.'],
   [/Busy: the gantry is homing/, 'گانتری در حال Home است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  // Production-cycle plan step 6: what holds the thread while STOP is served (busyWhat on the server).
+  [/Busy: the gantry is parking/, 'گانتری در حال رفتن به نقطهٔ پارک است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  [/Busy: the gantry is moving to the bottom camera/, 'گانتری در حال رفتن زیر دوربین پایین است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  [/Busy: the gantry is purging/, 'پاف هوای یک نازل در حال انجام است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  [/Purge ms must be/, 'مدت پاف هوا باید عددی صحیح از ۲۰ تا ۳۰۰ میلی‌ثانیه باشد؛ هیچ فرمانی فرستاده نشد.'],
   [/stop position after homing/, 'نقطهٔ توقف بعد از Home خارج از محدودهٔ ایمن است — تنظیمات x_stop_from_home_mm / y_stop_from_home_mm را بررسی کنید.'],
   [/Plain datum removed/, () => switchHomeOn()
     ? 'دکمه‌ی صفر ساده حذف شده: «⟲ ریست» را بزنید تا دستگاه روی سنسورهای خودش Home کند.'

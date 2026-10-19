@@ -2304,11 +2304,27 @@ function Get-HomeCtrlDir([string]$axis) {
 # disarm) is carried out at once and answered, a status poll gets the current state, and
 # anything else is refused as busy. The main loop picks up a request taken this way.
 #
-# ⚠ Only the homing cycle watches like this. Park and the absolute move still hold the
-# server while they run (up to 30 s each), and STOP is not served during them. The E-stop
-# is single-channel and needs a person; it remains the only stop that reaches all three
-# controllers.
+# Production-cycle plan step 6 (2026-10-19): park, the move to the bottom camera and the purge
+# watch the same way, through Wait-IdleServingStop and Wait-SlicesServingStop. The absolute move
+# (/api/moveto) does not wait at all: it sends its MOVE and answers, so there is nothing to watch.
+# $script:busyWhat names what holds the thread for the busy answer ('homing' by default).
+#
+# ⚠ Only the waits named above watch like this. The E-stop is single-channel and needs a person;
+# it remains the only stop that reaches all three controllers. There is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the
+# soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the
+# head board's Z lifts (the effect of 106r is unproven).
 $script:pendingCtx = $null
+$script:busyWhat = "homing"
+# How the last Wait-IdleServingStop ended: 'idle', 'stopped' (a STOP was served and answered, so
+# the caller ends its request) or 'timeout' (Stop-HomingSearch has been sent; the caller enters
+# its safe state with its own cause).
+$script:idleWaitOutcome = "idle"
+# The nozzles whose blow pair this server has opened and not yet closed: nozzle -> $true. The
+# stop core sends each one's closing frame, 00<n+12>q, and removes it once that frame has left
+# (Send-StopBoardFrames). The purge sets it before its opening frame leaves.
+$script:blowOpen = @{}
 
 function Write-JsonTo($resp, $obj) {
     $resp.AddHeader("Cache-Control", "no-store, max-age=0")
@@ -2369,15 +2385,28 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
     Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
 
-# Called from the homing watch loops. Returns $true when a STOP arrived (it has already been
-# carried out and answered), $false otherwise.
+# Whether a request is one the server serves ahead of everything else: /api/stop, and /api/arm
+# unless it arms (on=1). Shared by Test-StopRequested and by the main loop's drain (production-
+# cycle plan step 7), so both agree on what a STOP is. Returns $true or $false, nothing else.
+function Test-IsStopRequest($ctx) {
+    $path = $ctx.Request.Url.AbsolutePath
+    return (($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1"))
+}
+
+# Called from the homing watch loops, and from the waits of park, the bottom-camera move and the
+# purge (production-cycle plan step 6). Returns $true when a STOP arrived (it has already been
+# carried out and answered), $false otherwise. A request that is not a STOP is refused as busy
+# with $script:busyWhat, which names what holds the thread, except a status poll, which is answered.
 function Test-StopRequested {
     if ($null -eq $script:pendingCtx) { $script:pendingCtx = $listener.BeginGetContext($null, $null) }
     if (-not $script:pendingCtx.IsCompleted) { return $false }
     $ctx = $listener.EndGetContext($script:pendingCtx)
     $script:pendingCtx = $null
     $path = $ctx.Request.Url.AbsolutePath
-    $isStop = ($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1")
+    $isStop = Test-IsStopRequest $ctx
+    $busyFor = [string]$script:busyWhat
+    if (-not $busyFor) { $busyFor = "homing" }
+    $busyText = "Busy: the gantry is " + $busyFor + ". Only STOP is served until it finishes."
     if ($isStop) {
         # Stop first, answer after: a stop is never refused and never waits on anything. Until
         # production-cycle plan step 5 a RAPIDSTOP(2) went out here ahead of the stop; the stop
@@ -2394,7 +2423,7 @@ function Test-StopRequested {
         $obj = @{}
         foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
         if (-not $isStop -and $path -ne "/api/status") {
-            $obj.error = "Busy: the gantry is homing. Only STOP is served until it finishes."
+            $obj.error = $busyText
         }
         Write-JsonTo $ctx.Response $obj
     } catch {
@@ -2404,23 +2433,58 @@ function Test-StopRequested {
     # also serves /api/head/z-home's head reset (Invoke-HeadInit), where the answer still says
     # "homing": during names what was really running, and the record's route the request.
     if (-not $isStop -and $path -ne "/api/status") {
-        Write-Journal "refusal" "Busy: the gantry is homing. Only STOP is served until it finishes." @{ during = $(if ([string]$script:journalRoute -eq "/api/head/z-home") { "head_reset" } else { "homing" }); path = [string]$path }
+        Write-Journal "refusal" "Busy: the gantry is $busyFor. Only STOP is served until it finishes." @{ during = $(if ([string]$script:journalRoute -eq "/api/head/z-home") { "head_reset" } else { $busyFor }); path = [string]$path }
     }
     return $isStop
 }
 
 # Wait for both gantry axes to stop, serving STOP meanwhile. Returns "" when idle, otherwise
-# why not (after stopping the axes).
-function Wait-IdleServingStop([int]$timeoutMs, [string]$what) {
+# why not. $script:idleWaitOutcome says which: 'stopped' when a STOP was served (its answer is
+# already sent), 'timeout' when the wait ran out. On a timeout the homing callers' search has
+# already failed, so $stopOnTimeout (the default) sends the board frames and RAPIDSTOP(2) at once
+# (Stop-HomingSearch). The park and bottom-camera waits pass $false: their caller enters the safe
+# state at once, and that one stop sends everything, as it did before they served STOP.
+# ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person,
+# and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft
+# limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head
+# board's Z lifts (the effect of 106r is unproven).
+function Wait-IdleServingStop([int]$timeoutMs, [string]$what, [bool]$stopOnTimeout = $true) {
+    $script:idleWaitOutcome = "idle"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         if (Test-AxesIdle) { return "" }
-        if (Test-StopRequested) { return "Stopped by the operator during homing ($what)." }
+        if (Test-StopRequested) { $script:idleWaitOutcome = "stopped"; return "Stopped by the operator during homing ($what)." }
         Start-Sleep -Milliseconds 10
     }
-    # Ran out of time: the stop core's board frames and RAPIDSTOP(2) at once (Stop-HomingSearch).
-    Stop-HomingSearch
+    # Ran out of time.
+    $script:idleWaitOutcome = "timeout"
+    if ($stopOnTimeout) { Stop-HomingSearch }
     return ("$what did not finish within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
+}
+
+# Wait-IdleServingStop with $script:busyWhat set to $busy for the wait, so a request refused
+# meanwhile says what holds the thread. Returns what Wait-IdleServingStop returns, and leaves the
+# outcome in $script:idleWaitOutcome. Its caller enters the safe state on a timeout.
+function Wait-GantryServingStop([int]$timeoutMs, [string]$busy, [string]$what) {
+    $prevBusy = $script:busyWhat
+    $script:busyWhat = $busy
+    try { return (Wait-IdleServingStop $timeoutMs $what $false) }
+    finally { $script:busyWhat = $prevBusy }
+}
+
+# Waits $ms in 10 ms slices, calling Test-StopRequested after each one, so that a STOP is served
+# during a wait that is not about the axes (the purge's gap and its blow time, production-cycle
+# plan step 6). Returns $true when a STOP was served and answered, $false when the time ran out.
+# The clock is Get-MonoMs; the slices are the only sleeps.
+function Wait-SlicesServingStop([int]$ms) {
+    $end = [double](Get-MonoMs) + $ms
+    do {
+        Start-Sleep -Milliseconds 10
+        if (Test-StopRequested) { return $true }
+    } while ([double](Get-MonoMs) -lt $end)
+    return $false
 }
 
 # The axis starts ON its home sensor: it was left at home, or pushed there by hand. Move it
@@ -3479,15 +3543,32 @@ while ($listener.IsListening) {
             $dy = $gantryCfg.park_y_mm - [double]$machineState.y
             $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)))
             if ($why) { Send-Refusal $why; continue }
+            # Each axis is waited for with STOP served (Wait-GantryServingStop, production-cycle
+            # plan step 6). A STOP ends this request with the stop's state, and no later axis
+            # moves; a timeout enters the safe state with its own cause, as before.
+            # ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs
+            # a person, and it is the only stop known to reach all three controllers; there is no
+            # external device monitoring (EDM) and no guard interlock; no controller or drive
+            # enforces a travel limit (the soft limits live only in this host); racking (Y1 against
+            # Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+            # and no software stop is proven to reach the head board's Z lifts (106r is unproven).
             if ([Math]::Abs($dx) -gt 0.01) {
                 Set-GantryProfile 0 200
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
-                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: X did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue }
+                $parkErr = Wait-GantryServingStop 30000 "parking" "park X"
+                if ($parkErr) {
+                    if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
+                    Enter-SafeState "Park: X did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
+                }
             }
             if ([Math]::Abs($dy) -gt 0.01) {
                 Set-GantryProfile 1 120
                 Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
-                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue }
+                $parkErr = Wait-GantryServingStop 30000 "parking" "park Y"
+                if ($parkErr) {
+                    if ($script:idleWaitOutcome -eq "stopped") { Send-Json $machineState; continue }
+                    Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue
+                }
             }
             Sync-Hardware-State
             $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
@@ -4165,25 +4246,67 @@ while ($listener.IsListening) {
         }
 
         # 12. API: Purge Pulse (Puff air for N ms)
+        # Production-cycle plan step 6 (2026-10-19). The pulse is 20..300 ms, and anything else is
+        # refused before a frame is sent. Its two waits are 10 ms slices that call Test-StopRequested,
+        # so a STOP is served during the pulse. The blow pair is registered in $script:blowOpen before
+        # its opening frame leaves, so a STOP during the blow sends the closing frame 00<n+12>q with
+        # the rest of the stop (Send-StopBoardFrames), and the stop, not this handler, closes it.
+        # ⚠ A pulse is a belief about the blow valve: the head board acknowledges nothing, and the
+        # blow's polarity is unproven (see /api/head/valve). Not a safety function. The standing
+        # residuals are the ones stated at /api/park: the E-stop is single-channel and needs a person,
+        # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
+        # height is a belief, and no software stop is proven to reach the head board's Z lifts.
         if ($urlPath -eq "/api/head/purge") {
             if (-not (Test-Armed)) { continue }
             if (-not (Test-HeadReachable)) { continue }
+            $msText = [string]$request.QueryString["ms"]
+            $ms = 120
+            $msOk = $true
+            if ($msText) {
+                $msParsed = 0
+                if ([int]::TryParse($msText, [ref]$msParsed)) { $ms = $msParsed } else { $msOk = $false }
+            }
+            if (-not $msOk -or $ms -lt 20 -or $ms -gt 300) { Send-Refusal "Purge ms must be a whole number from 20 to 300 - nothing was sent."; continue }
             $noz = [int]($request.QueryString["nozzle"])
-            $ms = if ($request.QueryString["ms"]) { [int]$request.QueryString["ms"] } else { 120 }
             if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
-                # Turn off vacuum first
-                Send-Head-Udp ("00" + $noz + "q")
-                $machineState.valves["v_$noz"] = $false
-                Start-Sleep -Milliseconds 20
-                # Open blow
-                $v = $noz + 12
-                Send-Head-Udp ("00" + $v + "k")
-                $machineState.valves["b_$noz"] = $true
-                Start-Sleep -Milliseconds $ms
-                # Close blow
-                Send-Head-Udp ("00" + $v + "q")
-                $machineState.valves["b_$noz"] = $false
-                $machineState.last = "Purge completed on nozzle $noz ($ms ms pulse)"
+                $prevBusy = $script:busyWhat
+                $script:busyWhat = "purging"
+                try {
+                    $v = $noz + 12
+                    # Turn off vacuum first
+                    Send-Head-Udp ("00" + $noz + "q") | Out-Null
+                    $machineState.valves["v_$noz"] = $false
+                    # The gap before the blow (20 ms, as before), served in slices.
+                    $purgeStopped = Wait-SlicesServingStop 20
+                    if (-not $purgeStopped) {
+                        # Registered before the opening frame leaves: a STOP from here on closes this blow.
+                        if ($null -eq $script:blowOpen) { $script:blowOpen = @{} }
+                        $script:blowOpen[$noz] = $true
+                        # Open blow
+                        Send-Head-Udp ("00" + $v + "k") | Out-Null
+                        $machineState.valves["b_$noz"] = $true
+                        $purgeStopped = Wait-SlicesServingStop $ms
+                    }
+                    if ($purgeStopped) {
+                        # A STOP was served and answered. The stop core closed the blow, and forgot it,
+                        # only if its closing frame left; the valve belief follows the registration.
+                        $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
+                    } else {
+                        # Close blow. Forgotten only once its frame has left; otherwise it stays
+                        # registered for the next stop to close.
+                        $closed = [bool](Send-Head-Udp ("00" + $v + "q"))
+                        if ($closed) {
+                            [void]$script:blowOpen.Remove($noz)
+                            $machineState.valves["b_$noz"] = $false
+                            $machineState.last = "Purge completed on nozzle $noz ($ms ms pulse)"
+                        } else {
+                            $machineState.valves["b_$noz"] = $true
+                            $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
+                        }
+                    }
+                } finally {
+                    $script:busyWhat = $prevBusy
+                }
             }
             Send-Json $machineState
             continue
@@ -4777,6 +4900,7 @@ while ($listener.IsListening) {
             if ($why) { Send-Refusal $why; continue }
 
             $moved = $true
+            $bcStopped = $false
             if ($true) {
                 $curX = [double]$machineState.x
                 $curY = [double]$machineState.y
@@ -4794,9 +4918,15 @@ while ($listener.IsListening) {
                     Zmc-Exec "MOVE($pulsesY)"
                 }
                 # MOVE does not wait. The nozzle must not come down until the gantry has arrived.
-                $moved = Wait-AxesIdle 20000
+                # The wait serves STOP (production-cycle plan step 6): a STOP ends this request
+                # here, before the light or the nozzle is touched. ⚠ Not a safety function; the
+                # standing residuals are the ones stated at /api/park.
+                $bcErr = Wait-GantryServingStop 20000 "moving to the bottom camera" "the move to the bottom camera"
+                $moved = ($bcErr -eq "")
+                $bcStopped = ($script:idleWaitOutcome -eq "stopped")
             }
 
+            if (-not $moved -and $bcStopped) { Send-Json $machineState; continue }
             if (-not $moved) {
                 Enter-SafeState "Gantry did not reach the bottom camera within 20 s" "move_timeout"
                 Send-Json $machineState

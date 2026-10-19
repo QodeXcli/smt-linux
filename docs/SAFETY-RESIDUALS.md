@@ -1989,3 +1989,88 @@ proven to reach the head board's Z lifts.
 monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
 enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
 proven to reach the head board's Z lifts.
+
+## 2026-10-19 (step 6) — STOP is served while the gantry parks or goes to the bottom camera
+
+### What was wrong
+- `/api/park` waited for each axis with `Wait-AxesIdle` (up to 30 s per axis) and
+  `/api/calibration/move-to-bottom-cam` waited up to 20 s, holding the server's one thread. A STOP
+  sent during either was not read until the axes arrived or the wait ran out, and the page's status
+  polls queued behind it.
+
+### What changed
+- Both waits are `Wait-GantryServingStop`, which is `Wait-IdleServingStop` with the busy word set to
+  `parking` or `moving to the bottom camera`. A STOP or disarm is served through `Test-StopRequested`
+  during the wait, at once, by the stop core as every other STOP is. The request that was waiting
+  then ends with the stop's state: `/api/park` does not move the next axis, and the bottom-camera
+  move does not lower a nozzle or turn on its light.
+- A status poll is answered during the wait. Any other request is refused with
+  `Busy: the gantry is parking. Only STOP is served until it finishes.` (or `moving to the bottom
+  camera`), and the page translates it.
+- A timeout still enters the safe state with cause `move_timeout`, as before. The wait does not send
+  the board frames itself on a timeout (`$stopOnTimeout` is false here), so the timeout is one stop
+  with one record, as it was.
+- The poll interval of these two waits is 10 ms (it was 50 ms in `Wait-AxesIdle`), so the ZMC is
+  asked `?IDLE` five times as often during a park or a bottom-camera move. No other ZMC traffic is
+  added.
+- The absolute move (`/api/moveto`) does not wait, and is not changed.
+
+### What this does not change
+- A STOP's answer still follows the stop core's own wait: `Disable-Drives` sleeps 300 ms after
+  `RAPIDSTOP(2)` before `WDOG=0`, and the answer is written after the stop. The board frames and
+  `RAPIDSTOP(2)` are sent first, within a few milliseconds of the stop's start. The STOP answer
+  therefore comes some hundreds of milliseconds after the press, not within 200 ms. The timing
+  constant is not changed here; this is an owner decision if the answer is to come sooner.
+- A park or bottom-camera move stopped by a STOP does not raise the nozzles. The stop does not raise
+  Z (its design: `docs/SAFETY-RESIDUALS.md`, 2026-10-19 entries of production-cycle step 5).
+
+### ⚠ Residuals
+- ⚠ **A STOP taken during a park or a bottom-camera move is recorded with `via` = `homing_watch_stop`**
+  (or `homing_watch_disarm`). The name belongs to the watch, not the work; the journal's fault-902
+  rule reads it, so the record is still an operator STOP.
+- ⚠ **`106r` is still unproven.** The STOP sends `106r` to the head board like every stop, and no
+  software stop is known to reach a head Z lift: a nozzle moving down at the moment of the STOP may
+  finish its move.
+- ⚠ **Nothing a stop sends is acknowledged**: a board frame "sent" left this PC, nothing more.
+- ⚠ A single-channel E-stop, which needs a person, remains the only stop known to reach all three
+  controllers. There is no external device monitoring (EDM), no guard interlock, no controller- or
+  drive-enforced travel limit (the soft limits live only in this host), racking (Y1 against Y2) is
+  undetected, and a Z height is a belief.
+
+## 2026-10-19 (step 6, second entry) — the purge is bounded, and a STOP during it closes its blow
+
+### What was wrong
+- `/api/head/purge` took its time from the query without a bound (`[int]`, so 5000 held the thread
+  for 5 s, and a non-number threw). Its two sleeps could not be interrupted.
+- A purge opens a blow valve (`00<n+12>k`) and no stop knew about it, so a STOP during the pulse
+  left that blow open. The only closing frame was the purge's own, after its sleep.
+
+### What changed
+- The pulse must be a whole number of milliseconds from 20 to 300. Anything else is refused with
+  `Purge ms must be a whole number from 20 to 300 - nothing was sent.` before any frame is sent.
+  The page sends 120 and 150 ms.
+- The two sleeps (the 20 ms gap before the blow, and the pulse itself) are served in 10 ms slices,
+  each calling `Test-StopRequested`, so a STOP is answered during the pulse. The busy word is
+  `purging`.
+- The blow is registered in `$script:blowOpen` before its opening frame leaves. A STOP during the
+  pulse sends its closing frame `00<n+12>q` through the stop core (`Send-StopBoardFrames`), and the
+  stop forgets the blow only when that frame has left. The purge forgets its blow only when its own
+  closing frame has left; if it did not, the blow stays registered for the next STOP, and the
+  answer says so.
+- The vacuum-off frame and the 20 ms gap are unchanged, and no settle delay is added to any pick or
+  place.
+
+### ⚠ Residuals
+- ⚠ **A purge is a belief about the blow valve.** The head board acknowledges nothing, and the blow's
+  polarity is unproven (`/api/head/valve` does not offer an on/off for it). A closing frame that
+  left this PC is not a closed valve.
+- ⚠ **The closing frame of a STOP is sent to the head board with the stop's other frames, and the
+  stop says it was sent, not that it arrived.** If it did not leave this PC the blow stays
+  registered, and the stop's record lists it as not sent.
+- ⚠ **`106r` is still unproven** and no software stop is known to reach a head Z lift, as in the
+  entry above. A purge turns the vacuum of its own nozzle off before the pulse, as it did before
+  this change, so a purge on a nozzle that holds a part drops the part; a STOP does not turn any
+  vacuum off.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is
+  no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+  travel limit; racking (Y1 against Y2) is undetected; a Z height is a belief.

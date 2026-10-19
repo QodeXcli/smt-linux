@@ -132,7 +132,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 4               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 5               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -287,6 +287,12 @@ EVENT_KINDS = [
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
     # The three ZMC bypass paths: the server only clears its own flags, and nothing reaches the
     # drives. A loss of control, recorded as what it is, and never a stop.
+    # Production-cycle plan step 5: while gantry.zmc_lost_stops is true (the default), the server
+    # first enters the safe state - for a lost connection while the gantry is enabled, for a ZMC
+    # not answering or its program running again while the machine is armed or the gantry
+    # enabled - recorded as its own safe_state with cause zmc_lost, zmc_not_answering or
+    # zmc_restarted; that row is the stop, and the zmc.* row after it (data.safe_state true) stays
+    # a warning, so it is counted once.
     ("zmc.connection_lost", "zmc", "warning", "ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.not_answering", "zmc", "warning", "کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.program_restarted", "zmc", "warning", "برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست)"),
@@ -348,6 +354,16 @@ CAUSES = [
     ("head_reset_stopped", "safe_state", "stop", "سرور ریست هد را با STOP اپراتور نیمه‌کاره گذاشت"),
     ("following_error", "safe_state", "stop", "خطای تعقیب محور (فقط با انکودر وصل‌شده)"),
     ("racking", "safe_state", "stop", "اختلاف Y1 و Y2 (فقط با انکودرهای وصل‌شده)"),
+    # Production-cycle plan step 5: the ZMC losses Sync-Hardware-State stops on (while
+    # gantry.zmc_lost_stops is true), and the causes the later steps' callers pass.
+    ("zmc_lost", "safe_state", "stop", "ارتباط با کنترلر ZMC از دست رفت"),
+    ("zmc_not_answering", "safe_state", "stop", "کنترلر ZMC جواب نداد"),
+    ("zmc_restarted", "safe_state", "stop", "برنامهٔ کنترلر ZMC از نو اجرا شد (کنترلر ریست شد؟)"),
+    ("cycle_fault", "safe_state", "stop", "خطا در چرخهٔ خودکار"),
+    ("board_restarted", "safe_state", "stop", "برد هد یا گانتری از نو راه‌اندازی شد"),
+    ("console_lost", "safe_state", "stop", "صفحهٔ کنترل اپراتور مدتی به سرور سر نزد"),
+    ("sentinel_stop", "safe_state", "stop", "STOP از درِ دوم توقف"),
+    ("server_error", "safe_state", "stop", "خطای داخلی سرور در میانهٔ کار"),
     ("other", "safe_state", "stop", "حالت امن با علت دسته‌بندی‌نشده"),
     # refused commands, in the groups of the server map
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
@@ -428,10 +444,23 @@ SAFE_STATE_RULES = [
     ("y2_unlinked", r"^Y2 is no longer linked to Y1 \(LINK_AXIS"),
     ("head_reset_stopped", r"^Stopped by the operator during the head reset"),
     ("move_timeout", r"^Park: \S+ did not arrive within|^Gantry did not reach the bottom camera within"),
+    ("zmc_lost", r"^ZMC connection lost"),
+    ("zmc_not_answering", r"^ZMC stopped answering"),
+    ("zmc_restarted", r"^ZMC program restarted"),
+    ("cycle_fault", r"^Cycle fault"),
+    ("board_restarted", r"^(Head|Gantry) board restarted"),
+    ("console_lost", r"^Console lost"),
+    ("sentinel_stop", r"^Sentinel STOP"),
+    ("server_error", r"^Server error"),
     ("homing_failed", r"^Stopped by the operator during homing|home sensor|home search|home input|^Both sensors found"
                       r"|^Homed, but|Y not homed|did not finish within"),
 ]
 SAFE_STATE_FALLBACK = "other"
+# The safe-state causes a server may name itself in data.cause (production-cycle plan step 5:
+# Enter-SafeState and Invoke-Stop pass their caller's). One of these other than the fallback is
+# preferred to the rules above; anything else (absent, unknown, a refusal's cause, or "other",
+# which is Enter-SafeState's default) leaves the reason to the rules.
+SAFE_STATE_CAUSES = frozenset(c for c, k, _, _ in CAUSES if k == "safe_state" and c != SAFE_STATE_FALLBACK)
 
 _REFUSAL_RX = [(c, re.compile(p)) for c, p in REFUSAL_RULES]
 _SAFE_STATE_RX = [(c, re.compile(p)) for c, p in SAFE_STATE_RULES]
@@ -443,7 +472,8 @@ VIA_902 = ("api/stop", "homing_watch_stop")
 # bypass paths in Sync-Hardware-State (zmc.connection_lost, zmc.not_answering,
 # zmc.program_restarted) are not among them: the server only clears its own gantry_enabled and
 # leaves armed=true, nothing reaches the drives, so they stay warnings and are never a stop,
-# whether or not the gantry was live.
+# whether or not the gantry was live. (Production-cycle plan step 5: with gantry.zmc_lost_stops
+# true, the stop is the safe_state row the server writes before them; they stay warnings.)
 RECLASSIFIED_KINDS = ("refusal", "safe_state", "request.forbidden", "stop.software", "head.reset",
                       "launcher.session_end")
 
@@ -593,7 +623,12 @@ def classify_refusal(msg):
     return REFUSAL_FALLBACK
 
 
-def classify_safe_state(reason):
+def classify_safe_state(reason, data=None):
+    """The cause of a safe state: data.cause when it names a safe-state cause other than the
+    fallback (the server's own, production-cycle plan step 5), else the rules over the reason."""
+    named = data.get("cause") if isinstance(data, dict) else None
+    if isinstance(named, str) and named in SAFE_STATE_CAUSES:
+        return named
     for cause, rx in _SAFE_STATE_RX:
         if rx.search(reason or ""):
             return cause
@@ -619,7 +654,7 @@ def _classify(kind, msg, data, kind_row):
     if kind == "refusal":
         cause = classify_refusal(msg)
     elif kind == "safe_state":
-        cause = classify_safe_state(msg)
+        cause = classify_safe_state(msg, data)
     elif kind == "request.forbidden":
         cause = "cross_origin"
     if cause is not None:

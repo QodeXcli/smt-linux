@@ -48,8 +48,18 @@ $script:sent.Clear()
 $task = $client.PostAsync("http://localhost:18741/api/stop", $null)
 $stop = Serve-Until $task
 $body = $task.Result.Content.ReadAsStringAsync().Result | ConvertFrom-Json
-$first = $script:sent[0]
-if (-not $stop -or $machineState.armed -or $machineState.homing_active -or $first -ne "RAPIDSTOP(2)" -or ($script:sent -notcontains "HEAD:106r") -or $body.last -notlike "SOFTWARE STOP*") { "FAIL stop during homing (first=$first armed=$($machineState.armed))"; $fails++ } else { "PASS stop during homing: RAPIDSTOP first, disarmed, UDP stops sent, answered" }
+# Production-cycle plan step 5: the stop core sends the vendor boards' frames first, then the
+# ZMC's; the homing watch no longer sends a RAPIDSTOP(2) of its own ahead of them.
+$sentList = @($script:sent)
+$zmcAt = -1
+for ($i = 0; $i -lt $sentList.Count; $i++) { if ($sentList[$i] -notlike "HEAD:*" -and $sentList[$i] -notlike "GANTRY:*") { $zmcAt = $i; break } }
+$first = $(if ($zmcAt -ge 0) { $sentList[$zmcAt] } else { "(none)" })
+$boardsBefore = $true
+foreach ($f in "HEAD:106r", "GANTRY:101n", "GANTRY:102n", "GANTRY:106r") {
+    $at = [array]::IndexOf($sentList, $f)
+    if ($at -lt 0 -or $zmcAt -lt 0 -or $at -gt $zmcAt) { $boardsBefore = $false }
+}
+if (-not $stop -or $machineState.armed -or $machineState.homing_active -or $first -ne "RAPIDSTOP(2)" -or -not $boardsBefore -or $body.last -notlike "SOFTWARE STOP*") { "FAIL stop during homing (first ZMC command=$first boards first=$boardsBefore armed=$($machineState.armed) sent=$($sentList -join ','))"; $fails++ } else { "PASS stop during homing: RAPIDSTOP is the first ZMC command, and head 106r and gantry 101n/102n/106r precede it; disarmed, answered" }
 
 $machineState.armed = $true
 $task = $client.PostAsync("http://localhost:18741/api/arm?on=0", $null)

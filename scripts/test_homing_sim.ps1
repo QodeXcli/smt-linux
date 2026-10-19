@@ -183,8 +183,10 @@ function Sync-Hardware-State {
     $machineState.x = [Math]::Round($cal.x_sign * (Get-Dpos 0) / $cal.pulses_per_mm_x, 2)
     $machineState.y = [Math]::Round((Get-Dpos 1) / $cal.pulses_per_mm_y, 2)
 }
+# As the real one since production-cycle plan step 5: no RAPIDSTOP(2) of its own; the stop core
+# (Invoke-SoftwareStop) sends the vendor boards' frames, then RAPIDSTOP(2) through Disable-Drives.
 function Test-StopRequested {
-    if ($sim.t -ge $sim.stopAt) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; Invoke-SoftwareStop; $sim.stopAt = 1e9; return $true }
+    if ($sim.t -ge $sim.stopAt) { Invoke-SoftwareStop; $sim.stopAt = 1e9; return $true }
     return $false
 }
 function Send-Refusal([string]$m) { $script:result = "REFUSED: $m" }

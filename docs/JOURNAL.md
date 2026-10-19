@@ -179,6 +179,14 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `head_reset_stopped` | `safe_state` | stop | سرور ریست هد را با STOP اپراتور نیمه‌کاره گذاشت |
 | `following_error` | `safe_state` | stop | خطای تعقیب محور (فقط با انکودر وصل‌شده) |
 | `racking` | `safe_state` | stop | اختلاف Y1 و Y2 (فقط با انکودرهای وصل‌شده) |
+| `zmc_lost` | `safe_state` | stop | ارتباط با کنترلر ZMC از دست رفت |
+| `zmc_not_answering` | `safe_state` | stop | کنترلر ZMC جواب نداد |
+| `zmc_restarted` | `safe_state` | stop | برنامهٔ کنترلر ZMC از نو اجرا شد (کنترلر ریست شد؟) |
+| `cycle_fault` | `safe_state` | stop | خطا در چرخهٔ خودکار |
+| `board_restarted` | `safe_state` | stop | برد هد یا گانتری از نو راه‌اندازی شد |
+| `console_lost` | `safe_state` | stop | صفحهٔ کنترل اپراتور مدتی به سرور سر نزد |
+| `sentinel_stop` | `safe_state` | stop | STOP از درِ دوم توقف |
+| `server_error` | `safe_state` | stop | خطای داخلی سرور در میانهٔ کار |
 | `other` | `safe_state` | stop | حالت امن با علت دسته‌بندی‌نشده |
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
@@ -217,6 +225,86 @@ because a frame could not be sent; the answer carries the same name as its `code
 what did leave, if anything. A stroke whose first frame could not be sent is no longer queued, so
 it counts one `send_errors` and no `strokes_cmd`. The boards acknowledge nothing: a command not
 refused is one that left this PC, never one the board is known to have received.
+
+The stop core (production-cycle plan step 5, `CLASSIFIER_VERSION` 5). Every stop the server
+takes now goes through one function, `Invoke-Stop`: the STOP button and the homing watch's STOP
+and disarm (`Invoke-SoftwareStop`) and every `Enter-SafeState` caller, which now names its cause.
+`safe_state` carries it as `data.cause`, and the store **prefers `data.cause`** to its own
+reading of the reason whenever it is a `safe_state` cause other than `other`; an absent, unknown
+or `other` cause (`Enter-SafeState`'s default) leaves the reason to `SAFE_STATE_RULES`, so rows
+stored before this step keep the cause they had. 203 follows the cause, so it is attached to a
+`following_error` named in `data.cause` exactly as to one read from the reason. `zmc_lost`,
+`zmc_not_answering` and `zmc_restarted` are the three ZMC losses, below. `cycle_fault`,
+`board_restarted`, `console_lost`, `sentinel_stop` and `server_error` are named for the later
+steps' callers (the cycle, a vendor board seen restarting, the operator's page gone quiet, the
+second stop door, an exception mid-run); the server passes none of them yet. None of the eight
+carries a fault code, and 102 is still never attached.
+
+`safe_state` also carries `data.frames`: what the stop sent, in the order sent, each as
+`{f, ms, ok}`, the frame and its board or the ZMC command, when its call returned in ms from the
+start of the stop, and whether a board frame left this PC (`null` for a ZMC command). The Y2
+relink's four commands are the exception to "when its call returned": they are listed together
+once the relink has finished, so they share its ms. A board frame whose first send failed is
+sent once more, through a new socket, and listed once (`ok` true when either try left). The
+board frames come first: `01<n>k` for each queued feeder, `106r` to the head board, the closing
+frame of any blow pair the server left open, then `101n`, `102n` and `106r` to the gantry board;
+then, only while the ZMC is connected, `RAPIDSTOP(2)`, `WDOG=0` and the Y2 relink.
+`relink_skipped` is true when `WDOG=0` took 500 ms or more, a ZMC that does not answer, and the
+relink was left to the next pass of `Sync-Hardware-State`. `stop.software`'s `frames_sent` is the
+same list's frames that left this PC, and `frames_not_sent`, when there is one, the board frames
+this PC could not send. The homing watch no longer sends a `RAPIDSTOP(2)` of its own ahead of
+the stop. ⚠ None of these frames is acknowledged, and `106r`, which now goes out on every safe
+state, has an unproven effect: what a stop is known to reach is still the ZMC (while it answers)
+and the feeder queue, and no software stop is known to reach the head board's Z lifts.
+
+A homing search's own failure is the one stop whose frames start before its `safe_state` call. A
+sensor the search can no longer read, a fast approach that runs out with the other axis still
+moving, or a search, creep or settle that runs out of time sends the board frames and
+`RAPIDSTOP(2)` at once, in the same order (`Stop-HomingSearch`), where it used to send
+`RAPIDSTOP(2)` alone and the board frames waited for the homing route's `Enter-SafeState`: one
+ZMC call later after a timeout, about 16 s later when the ZMC had stopped answering. The
+`homing_failed` `safe_state` that follows in the same request continues that record, so its
+`data.frames` list those frames first, with `ms` counted from the failure, and then the whole
+stop again (the board frames a second time, then the ZMC's sequence).
+
+Two defaults of this step, each **a default the owner may change**, not his decision:
+
+- **The order: the vendor boards first, then the ZMC.** `$stopOrder = 'boards_first'` in
+  `webui-server.ps1`, one constant; `'zmc_first'` sends `RAPIDSTOP(2)` before the board frames.
+  Boards first costs `RAPIDSTOP(2)` the board frames' time, about 2 ms simulated, plus any wait
+  for the feeder worker's queue lock (not yet measured in Windows PowerShell 5.1 x86); ZMC first
+  can hold the board frames for one ZMC timeout (1000 ms).
+- **A lost ZMC stops the machine.** `gantry.zmc_lost_stops` in `machine-state.json`, default
+  true. Two of the three ZMC bypasses in `Sync-Hardware-State`, the ZMC not answering and its
+  program running again, enter the safe state while the machine is armed or the gantry enabled;
+  the third, its connection lost, only while the gantry is enabled, so a machine armed with the
+  gantry off stays armed, as arming without a ZMC leaves it. The cause is `zmc_lost`,
+  `zmc_not_answering` or `zmc_restarted`, and the `safe_state` comes before their `zmc.*` row:
+  the feeders go to rest and halt, both vendor boards get their stop frames, the machine is
+  disarmed, and a ZMC that is still marked connected (`zmc_not_answering`, `zmc_restarted`) is
+  sent `RAPIDSTOP(2)` and `WDOG=0` after them. The `zmc.*` row follows with `data.safe_state`
+  true and stays a warning, so the stop is counted once, in its `safe_state`. A JSON `false`
+  keeps the behaviour before this step, `safe_state` false: only the server's own flags are
+  cleared, `armed` is left as it was, and nothing is sent. ⚠ A lost ZMC is never reached by its
+  stop, and one that has stopped answering may never receive it: a move it was running goes on
+  until it ends or until the E-stop, which needs a person.
+
+Since production-cycle plan step 5 these entries elsewhere in this file read with an addition,
+kept here so that their own text stays as it was:
+
+- *What the server records*, the hooks table, `safe_state`: written at the end of `Invoke-Stop`,
+  which `Enter-SafeState` calls, and its `data` also carries `cause`, `frames` and
+  `relink_skipped` (above).
+- The same table, `stop.software`: `data.frames_not_sent` when a board frame could not be sent.
+- The same table, `zmc.connection_lost`, `zmc.not_answering`, `zmc.program_restarted`:
+  `data.safe_state`, true when the server entered the safe state first, and the message then
+  says so.
+- *What is recorded*, the `zmc.*` bullet of the store's adjustments, and *What the server
+  records*, "The three ZMC bypasses are recorded, not fixed": "sends nothing" and "`armed` left
+  as it was" are the behaviour with `gantry.zmc_lost_stops` false. By default each bypass first
+  enters the safe state, under the conditions above, and that `safe_state` row is the stop.
+- *What the server records*, the `frames_sent` bullet: the order is the stop core's, the board
+  frames first and then the ZMC's, and the homing watch's own `RAPIDSTOP(2)` is gone.
 
 ## Where the data lives
 

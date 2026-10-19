@@ -759,9 +759,74 @@ expect = {"Software STOP": "software_stop", "Operator disarmed": "operator_disar
           "Axis 1 following error 1 mm (limit 1 mm)": "following_error", "RACKING: Y1 and Y2 disagree by 1 mm (limit 1 mm)": "racking",
           "Y2 is no longer linked to Y1 (LINK_AXIS(2)=1)": "y2_unlinked", "Axis 1 alarm (AXISSTATUS=1: 1)": "axis_alarm",
           "Park: X did not arrive within 30 s": "move_timeout", "Stopped by the operator during homing.": "homing_failed",
-          "Stopped by the operator during the head reset.": "head_reset_stopped"}
+          "Stopped by the operator during the head reset.": "head_reset_stopped",
+          "ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving.": "zmc_lost",
+          "ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving.": "zmc_not_answering",
+          "ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again.": "zmc_restarted",
+          "Cycle fault: 1": "cycle_fault", "Head board restarted": "board_restarted", "Gantry board restarted": "board_restarted",
+          "Console lost": "console_lost", "Sentinel STOP": "sentinel_stop", "Server error: 1": "server_error"}
 got = {t: js.classify_safe_state(t) for t, _ in expect.items()}
 check("the safe-state causes are the ones meant", got == expect, {t: c for t, c in got.items() if expect[t] != c})
+check("every safe-state cause but the fallback has a rule (production-cycle plan step 5)",
+      sorted(js.SAFE_STATE_CAUSES) == sorted(c for c, _ in js.SAFE_STATE_RULES), sorted(js.SAFE_STATE_CAUSES))
+
+# Production-cycle plan step 5: every Enter-SafeState call names its cause as a quoted constant,
+# a safe-state cause the store knows (never the fallback), and a literal reason the rules read
+# as that same cause, so a row stored with data.cause and one re-read from its text agree.
+
+
+def first_arg_end(s):
+    """Where the first argument of a call ends in s (the text after the name), or None."""
+    s0 = len(s) - len(s.lstrip())
+    t = s[s0:]
+    if t.startswith('"'):
+        m = STR.match(t)
+        return s0 + m.end() if m else None
+    if t.startswith("("):
+        depth, instr, i = 0, False, 0
+        while i < len(t):
+            ch = t[i]
+            if instr:
+                if ch == "`":
+                    i += 1
+                elif ch == '"':
+                    instr = False
+            elif ch == '"':
+                instr = True
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    return s0 + i + 1
+            i += 1
+        return None
+    m = re.match(r"\$[A-Za-z_][\w.:]*", t)
+    return s0 + m.end() if m else None
+
+
+named, unnamed = [], []
+for n, text in enumerate(SLINES, 1):
+    if text.lstrip().startswith(("function ", "#")):
+        continue
+    for m in re.finditer(r"Enter-SafeState\s+", text):
+        rest = text[m.end():]
+        end = first_arg_end(rest)
+        c = re.match(r'\s+"([a-z0-9_]+)"', rest[end:]) if end is not None else None
+        if c is None:
+            unnamed.append((n, text.strip()))
+        else:
+            named.append((n, c.group(1), arg_text(rest)))
+for n, t in unnamed:
+    print("      Enter-SafeState without a quoted cause, webui-server.ps1:%d: %s" % (n, t))
+bad_c = [(n, c) for n, c, _ in named if c not in js.SAFE_STATE_CAUSES]
+bad_t = [(n, c, t, js.classify_safe_state(t)) for n, c, t in named if t is not None and js.classify_safe_state(t) != c]
+check("every Enter-SafeState call names its cause as a quoted constant", len(named) >= 17 and not unnamed,
+      (len(named), unnamed))
+check("... a safe-state cause the store knows, never 'other'", not bad_c, bad_c)
+check("... and a literal reason the rules read as the same cause", not bad_t, bad_t)
+check("... the three ZMC losses among them",
+      {"zmc_lost", "zmc_not_answering", "zmc_restarted"} <= {c for _, c, _ in named}, sorted({c for _, c, _ in named}))
 sample = {"Machine is DISARMED - arm first": "arm_gate", "ZMC not connected": "zmc_down",
           "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors.": "gantry_state",
           "X- soft limit (1 mm from datum)": "soft_limit", "Busy: homing in progress": "busy",
@@ -853,6 +918,42 @@ js.reclassify(conn)
 check("... and a reclassification gives the same severities and the same machine|stops",
       conn.execute("SELECT seq, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (G,)).fetchall() == rows
       and one(conn, "SELECT total FROM v_usage WHERE item='machine' AND metric='stops'") == 2)
+conn.close()
+
+# data.cause (production-cycle plan step 5): the server names its safe state's cause, and the
+# store prefers it to the rules; an absent, unknown, refusal or 'other' cause leaves the rules.
+root = new_root("data-cause")
+conn = opened(root)
+K = "d" * 32
+spool_file(root, "ps-20261019T050000Z-" + K + ".jsonl",
+           line("ps", K, 1, "safe_state", T0, msg="A reason the rules do not know", data={"cause": "zmc_lost"}),
+           line("ps", K, 2, "safe_state", T0 + 1, msg="Operator disarmed", data={"cause": "other"}),
+           line("ps", K, 3, "safe_state", T0 + 2, msg="Park: X did not arrive within 30 s", data={"cause": "nonsense"}),
+           line("ps", K, 4, "safe_state", T0 + 3, msg="RACKING: Y1 and Y2 disagree by 1 mm", data={"cause": "arm_gate"}),
+           line("ps", K, 5, "safe_state", T0 + 4, msg="Something else", data={"cause": "following_error"}),
+           line("ps", K, 6, "safe_state", T0 + 5, msg="Axis 0 following error 4 mm (limit 3 mm)", data={"cause": "axis_alarm"}),
+           line("ps", K, 7, "safe_state", T0 + 6, msg="Software STOP", data={"cause": "software_stop", "frames": [
+               {"f": "106r head", "ms": 0.05, "ok": True}, {"f": "RAPIDSTOP(2)", "ms": 1.3, "ok": None}]}),
+           line("ps", K, 8, "safe_state", T0 + 7, msg="Operator disarmed", data={"cause": "operator_disarm"}),
+           line("ps", K, 9, "zmc.not_answering", T0 + 8, data={"safe_state": True, "gantry_was_enabled": True}),
+           line("ps", K, 10, "safe_state", T0 + 9, msg="ZMC stopped answering - machine disarmed", data={"cause": 7}))
+drain(conn, root)
+rows = conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall()
+check("data.cause names a safe state's cause, and the rules read the reason when it is absent, unknown, a refusal's or 'other'",
+      rows == [(1, "stop", "zmc_lost", "stop", None), (2, "arm", "operator_disarm", "info", None),
+               (3, "stop", "move_timeout", "stop", None), (4, "stop", "racking", "stop", None),
+               (5, "stop", "following_error", "stop", 203), (6, "stop", "axis_alarm", "stop", None),
+               (7, "stop", "software_stop", "stop", None), (8, "arm", "operator_disarm", "info", None),
+               (9, "zmc", None, "warning", None), (10, "stop", "zmc_not_answering", "stop", None)], rows)
+check("... a zmc.* row after the stop it entered stays a warning, out of v_stop",
+      one(conn, "SELECT COUNT(*) FROM v_stop WHERE kind LIKE 'zmc.%'") == 0
+      and one(conn, "SELECT COUNT(*) FROM v_stop") == 7)
+conn.execute("UPDATE event SET cause='other', fault_code=NULL WHERE boot=? AND kind='safe_state'", (K,))
+conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
+js.reclassify(conn)
+check("... and a reclassification from version 4 applies data.cause to rows already stored",
+      conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
+      and js.CLASSIFIER_VERSION == 5)
 conn.close()
 
 # ==========================================================================================

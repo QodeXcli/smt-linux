@@ -1918,3 +1918,74 @@ what a stop leaves behind.
 monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
 enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
 proven to reach the head board's Z lifts.
+
+## 2026-10-19 (later) — every stop sends the vendor boards' stop frames first, and a lost ZMC disarms the machine
+
+**Not a hardware change.** A change to a safety-relevant code path (production-cycle plan step
+5), logged here because it changes what every stop sends and in what order.
+
+### What was wrong
+- Only the STOP button (and a STOP or disarm taken during homing) sent the vendor boards their
+  stop frames, and only after the whole ZMC sequence: about 412 ms after the press with a ZMC
+  answering in 1 ms, about 7.3 s with one whose every call runs to its 1000 ms timeout. The homing
+  watch sent a `RAPIDSTOP(2)` of its own ahead of that.
+- A disarm, an axis alarm, Y2 found unlinked, a following error or racking, a move timeout and a
+  failed homing step sent the vendor boards no stop frame: no `106r` to the head board, no jog
+  stop to the gantry board (only the queued feeders' rest frames).
+- When the ZMC was lost (not connected, not answering, or its own program running again), the
+  server cleared its own flags and left the machine **armed**: the head, the feeders and the
+  conveyor stayed live, and nothing was sent anywhere.
+
+### What changed
+- Every stop goes through one function, `Invoke-Stop`, with each stage in its own `try`: the
+  feeders halt and every queued feeder gets `01<n>k`, `106r` goes to the head board, the closing
+  frame of any blow pair the server left open, then `101n`, `102n` and `106r` to the gantry
+  board; **then** the ZMC (`RAPIDSTOP(2)`, 300 ms, `WDOG=0`, the Y2 relink) while it is
+  connected; then the machine is disarmed. Simulated: `RAPIDSTOP(2)` gone 1.3 ms after the stop
+  began with a 1 ms ZMC; with a 1000 ms one, every board frame by 0.3 ms and the thread released
+  after 2.3 s (the relink is left to the next sync when `WDOG=0` took 500 ms or more). A board
+  stop frame whose send fails is sent once more, through a new socket.
+- A homing search's own failure (a sensor it can no longer read, a fast approach that runs out
+  with the other axis still moving, a search, creep or settle that runs out of time) sends the
+  board frames and `RAPIDSTOP(2)` when it is found, in the same order, where it used to send
+  `RAPIDSTOP(2)` alone and leave the board frames to the safe state that followed: one ZMC call
+  later after a timeout, about 16 s later when the ZMC had stopped answering, because the search
+  first wrote its saved axis parameters back one 1000 ms timeout at a time. That write-back is
+  now given up at its first call taking 500 ms or more; every move sets its own profile, and
+  arming sets all three axes'.
+- The order is one constant, `$stopOrder = 'boards_first'`, a default taken for the owner that he
+  may change (`'zmc_first'` puts `RAPIDSTOP(2)` first, at the cost of holding the board frames for
+  one ZMC call).
+- `gantry.zmc_lost_stops` (default true, a default the owner may change): the ZMC's connection
+  lost while the gantry is enabled, or the ZMC not answering or its program running again while
+  the machine is armed or the gantry enabled, enters the safe state. A machine armed with the
+  gantry off whose connection is found lost stays armed, because arming without a ZMC is allowed
+  and stays so. A ZMC that has stopped answering is still sent `RAPIDSTOP(2)` and `WDOG=0` after
+  the board frames, about 2.3 s of the request thread when it is really gone. False keeps the
+  behaviour before this change.
+- `scripts/test_stop_core.ps1` runs every caller against a simulated clock and checks the order,
+  the timing, a ZMC that is not connected, a head send that throws, and a homing search that
+  loses its ZMC or runs out of time.
+
+### ⚠ Residuals
+- ⚠ **`106r` now goes out on every safe state, and its effect is unproven.** No software stop is
+  known to reach a head Z lift: after a stop a lift may finish its commanded move. What a stop is
+  known to reach is still the ZMC (while it answers) and the feeder queue.
+- ⚠ **A lost ZMC is never reached by its stop**, and one that has stopped answering is sent a
+  `RAPIDSTOP(2)` and a `WDOG=0` it may never receive. The boards get their frames and the server
+  disarms, but a move the ZMC was running goes on until it ends or until the E-stop.
+- ⚠ **A machine armed with the gantry off is not stopped when the ZMC's connection is found
+  lost**: the head, the feeders and the conveyor stay armed, as they were armed without it.
+- ⚠ Nothing any stop sends is acknowledged: a board frame "sent" left this PC, nothing more. The
+  stop runs on the request thread, so it waits for the request being served, and a frozen server
+  sends nothing.
+- ⚠ The board frames now leave before `RAPIDSTOP(2)` instead of after it, so the ZMC's own stop
+  waits for them: their own time (about 0.3 ms on a simulated clock with stub sends) **plus any
+  wait for the feeder worker's queue lock**, which a stop takes first. That wait is the one
+  measured in the 2026-10-19 entry above, with PowerShell 7 in a sandbox, and it is **not
+  measured in Windows PowerShell 5.1 x86 on the machine PC**. It is not a ZMC timeout.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
+enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
+proven to reach the head board's Z lifts.

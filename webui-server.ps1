@@ -683,6 +683,16 @@ function Zmc-Exec([string]$cmd) {
     }
 }
 
+# This server's monotonic clock in ms (production-cycle plan step 5): what the stop core times
+# its frames and the ZMC's answers with. The Stopwatch is made here, outside every function, so a
+# test can put a simulated clock in Get-MonoMs's place; where it is missing (a test that loads the
+# functions alone) the same performance counter is read directly.
+$monoClock = [System.Diagnostics.Stopwatch]::StartNew()
+function Get-MonoMs {
+    if ($null -ne $script:monoClock) { return $script:monoClock.Elapsed.TotalMilliseconds }
+    return ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+}
+
 # UDP Communication helpers
 #
 # One socket per vendor board (production-cycle plan step 4, 2026-10-19). Until then every frame
@@ -696,10 +706,10 @@ function Zmc-Exec([string]$cmd) {
 #   - A frame whose send threw is never sent again here. Whether any of it left is not known,
 #     and a relative frame repeated (the rail's 10<steps>B, a Z lift) would move twice.
 #   - Except a stop's own frames, which their callers send once more when the first send fails
-#     (Invoke-SoftwareStop, Clear-FeederQueue). They are idempotent - 106r, 101n, 102n and a
-#     feeder's rest frame 01<n>k leave the same state however often they arrive - and the
-#     failure has just dropped the socket, so the second try goes out through a new one. A kept
-#     socket gone bad, for whatever reason (none has been seen on the machine; an error an
+#     (the stop core's Send-StopFrame, Clear-FeederQueue). They are idempotent - 106r, 101n,
+#     102n and a feeder's rest frame 01<n>k leave the same state however often they arrive - and
+#     the failure has just dropped the socket, so the second try goes out through a new one. A
+#     kept socket gone bad, for whatever reason (none has been seen on the machine; an error an
 #     earlier datagram left on the socket is one candidate, unverified), would otherwise cost a
 #     stop the one frame that met it, which a socket made per frame never could.
 #   - Every frame from this thread to a board now leaves from one source port for the life of
@@ -1106,7 +1116,9 @@ function Add-FeederStroke([int]$fd, [int]$intervalMs) {
 # WARNING Dropping the queue alone is not enough: a cancelled stroke may already have had its
 # "01<n>q" sent, so the "off" frame goes out unconditionally for every feeder that appears in
 # the queue. Like every frame to the gantry board it is unacknowledged: it LEFT this PC.
-function Clear-FeederQueue {
+# $failed, when given (a list), receives each feeder whose off frame this PC could not send, for
+# the stop core's record (production-cycle plan step 5). Nothing else changes with it.
+function Clear-FeederQueue($failed = $null) {
     $feeders = @()
     if ($null -eq $feederSync -or $null -eq $feederSync.queue) { return $feeders }
     [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
@@ -1120,7 +1132,9 @@ function Clear-FeederQueue {
     # socket gone bad. A stroke's own frames are never sent twice.
     foreach ($fd in $feeders) {
         $rest = "01" + $fd + "k"
-        if (-not (Send-Gantry-Udp $rest)) { [void](Send-Gantry-Udp $rest) }
+        $sent = [bool](Send-Gantry-Udp $rest)
+        if (-not $sent) { $sent = [bool](Send-Gantry-Udp $rest) }
+        if (-not $sent -and $null -ne $failed) { [void]$failed.Add($fd) }
     }
     return $feeders
 }
@@ -1275,14 +1289,41 @@ function Lock-Gantry {
 
 # Stop every axis on the ZMC and remove drive enable. RAPIDSTOP also ends the Y2 CONNECT,
 # so the link is put back straight away (drives off, nothing moves).
-function Disable-Drives {
+# Production-cycle plan step 5: $rec, when given, is the stop core's record (Invoke-Stop), and
+# RAPIDSTOP(2) and WDOG=0 are listed in it as each call returns; the relink's four commands are
+# listed together once Lock-Gantry has returned, so they share the ms at which it finished. The
+# relink is left out when WDOG=0 took 500 ms or more: that is a controller that does not answer,
+# whose call runs to its 1000 ms timeout, and the relink's five reads would hold this thread
+# about 5 s more for nothing (a dead ZMC's stop: about 2.3 s instead of 7.3 s).
+# Sync-Hardware-State relinks Y2 on its next pass, as it always has after a stop that found the
+# link gone.
+# ⚠ Asked, never confirmed: no answer here says a drive switched off, and a ZMC that does not
+# answer is still sent RAPIDSTOP(2) and WDOG=0, which it may never receive. The standing
+# residuals: the E-stop is single-channel and needs a person, and it is the only stop known to
+# reach all three controllers; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; and no software stop is proven to reach the head board's Z lifts (the
+# effect of 106r is unproven).
+function Disable-Drives($rec = $null) {
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
         Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+        if ($null -ne $rec) { Add-StopFrame $rec "RAPIDSTOP(2)" $null }
         Start-Sleep -Milliseconds 300
+        $wdogAt = $null
+        try { $wdogAt = [double](Get-MonoMs) } catch { $wdogAt = $null }
         Zmc-Exec "WDOG=0" | Out-Null
+        if ($null -ne $rec) { Add-StopFrame $rec "WDOG=0" $null }
         # For the journal only, after the stop: Lock-Gantry lists here the relink it sends.
         $script:journalRelinkSent = @()
-        [void](Lock-Gantry)
+        $slow = $false
+        if ($null -ne $wdogAt) { try { $slow = (([double](Get-MonoMs) - $wdogAt) -ge 500) } catch { $slow = $false } }
+        if ($slow) {
+            if ($null -ne $rec) { $rec.relink_skipped = $true }
+        } else {
+            [void](Lock-Gantry)
+            if ($null -ne $rec) { foreach ($f in @($script:journalRelinkSent)) { if ($f) { Add-StopFrame $rec ([string]$f) $null } } }
+        }
     }
 }
 
@@ -1304,6 +1345,17 @@ function Invoke-Arm {
         Enable-Drives
         Start-Sleep -Milliseconds 200
         if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
+            # Not a stop cause, so not the stop core (production-cycle plan step 5): an arm whose
+            # gantry half did not take. Only the drives this arm just enabled are switched off
+            # again; the head, the feeders and the conveyor stay armed by design, as they do when
+            # the ZMC is not connected, and the page says the gantry is not enabled. ⚠ Asked, not
+            # confirmed: nothing says the drives switched off. The standing residuals: the E-stop
+            # is single-channel and needs a person, and it is the only stop known to reach all
+            # three controllers; there is no external device monitoring (EDM) and no guard
+            # interlock; no controller or drive enforces a travel limit (the soft limits live only
+            # in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+            # nothing, so a Z height is a belief; and no software stop is proven to reach the head
+            # board's Z lifts (the effect of 106r is unproven).
             Disable-Drives
             $script:armGantryMsg = "Gantry NOT enabled: Y2 link did not take after CONNECT - drives disabled again."
         } else {
@@ -1367,6 +1419,25 @@ $gantryCfg = @{
     # errors disagreeing (both sides lagging together is not racking; one side lagging is).
     following_error_limit_mm = 3.0
     racking_limit_mm = 0.5
+    # What Sync-Hardware-State does when it finds the ZMC lost (production-cycle plan step 5,
+    # 2026-10-19): its connection lost while the gantry is enabled, or not answering, or its own
+    # program running again, while the machine is armed or the gantry enabled. (A machine armed
+    # with the gantry off whose connection is found lost is left armed: arming without a ZMC
+    # works, and stays so.) true: the full stop, Enter-SafeState with cause zmc_lost,
+    # zmc_not_answering or zmc_restarted, so the feeders go to rest and halt, both vendor boards
+    # get their stop frames and the machine is disarmed. false: what it did before, only this
+    # server's gantry_enabled and datum flags cleared, armed left as it was and nothing sent.
+    # true is a default taken for the owner, which he may change; it is not his decision yet
+    # (production-cycle plan, owner decision 1). Only a JSON false in machine-state.json's
+    # "gantry" section turns it off. ⚠ Neither value is known to reach a ZMC that is gone: a move
+    # it was running goes on until it ends or until the E-stop. The standing residuals: the
+    # E-stop is single-channel and needs a person, and it is the only stop known to reach all
+    # three controllers; there is no external device monitoring (EDM) and no guard interlock; no
+    # controller or drive enforces a travel limit (the soft limits live only in this host);
+    # racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height
+    # is a belief; and no software stop is proven to reach the head board's Z lifts (the effect
+    # of 106r is unproven).
+    zmc_lost_stops = $true
     # Park position: where the vendor's reset left the gantry. Read off this UI by the owner
     # 2026-10-16 with the gantry standing there (matches the vendor's initial stop
     # X 113.33 from the right end, Y 135, within ~10 mm).
@@ -1648,6 +1719,7 @@ if (Test-Path $stateFile) {
             $gantryCfg.x_encoder_wired = ($loaded.gantry.x_encoder_wired -eq $true)
             if ($loaded.gantry.following_error_limit_mm) { $gantryCfg.following_error_limit_mm = [double]$loaded.gantry.following_error_limit_mm }
             if ($loaded.gantry.racking_limit_mm) { $gantryCfg.racking_limit_mm = [double]$loaded.gantry.racking_limit_mm }
+            if ($loaded.gantry.zmc_lost_stops -is [bool] -and -not $loaded.gantry.zmc_lost_stops) { $gantryCfg.zmc_lost_stops = $false }
             if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
             foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy', 'bcam_xx', 'bcam_xy', 'bcam_yx', 'bcam_yy') {
@@ -2250,43 +2322,51 @@ function Write-JsonTo($resp, $obj) {
 # The software stop, shared by /api/stop and by the homing watch below. $via and $path are for
 # the journal only (which stop this was, and the request that asked for it); empty means the
 # request being served, /api/stop. They change nothing the stop does.
+# Production-cycle plan step 5: the stop itself is the stop core's (Invoke-Stop), the same as
+# every other cause's: the vendor boards' frames first (the feeders to rest, 106r to the head
+# board, 101n/102n/106r to the gantry board: the vendor's X / Y jog stops, udp-protocol.md
+# §10.21, and its limit-alarm stop, smt_link::udp SOFT_STOP_BOTH_BOARDS), then the ZMC. 106r is
+# read from context, not from a capture, so it is sent alongside the jog stops, never instead of
+# them. Vacuum is left as it is, so held parts are not dropped onto the board.
 function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
-    # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
-    Enter-SafeState "Software STOP"
-    # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
-    #    Each stop frame whose send fails is sent once more, through the new socket the failure
-    #    left: they are idempotent, so a kept socket gone bad costs the stop none of them (see
-    #    "UDP Communication helpers"). No other frame is ever sent twice.
-    if (-not (Send-Gantry-Udp "101n")) { [void](Send-Gantry-Udp "101n") }
-    if (-not (Send-Gantry-Udp "102n")) { [void](Send-Gantry-Udp "102n") }
-    # 3) 106r to BOTH boards: the vendor's limit-alarm stop (smt_link::udp
-    #    SOFT_STOP_BOTH_BOARDS). Read from context, not from a capture, so it is sent
-    #    alongside the jog stops, never instead of them. Vacuum is left as it is, so held
-    #    parts are not dropped onto the board.
-    if (-not (Send-Gantry-Udp "106r")) { [void](Send-Gantry-Udp "106r") }
-    if (-not (Send-Head-Udp "106r")) { [void](Send-Head-Udp "106r") }
+    $stopVia = $(if ($via) { $via } else { ([string]$script:journalRoute).TrimStart("/") })
+    $script:lastStop = $null
+    Invoke-Stop "Software STOP" "software_stop" $stopVia
     $machineState.homing_active = $false
-    $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
+    $frames = @(); $notSent = @(); $zmcSent = $false
+    if ($null -ne $script:lastStop) {
+        foreach ($fr in @($script:lastStop.frames)) {
+            if ($fr.ok -eq $false) { $notSent += [string]$fr.f } else { $frames += [string]$fr.f }
+            if ($fr.f -eq "RAPIDSTOP(2)") { $zmcSent = $true }
+        }
+    }
+    $machineState.last = "SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), " +
+        $(if ($zmcSent) { "then RAPIDSTOP(2) and WDOG=0 to the ZMC. " } else { "and nothing to the ZMC, which is not connected. " }) +
+        $(if ($notSent.Count) { "NOT SENT (this PC could not send them): " + ($notSent -join ", ") + ". " } else { "" }) +
         "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
     # Recorded after the stop, never before it. frames_sent are the commands this stop SENT, in
-    # the order sent: the ZMC's only while it was connected (Disable-Drives sends nothing
-    # otherwise), the homing watch's own RAPIDSTOP(2) first, and after WDOG=0 the Y2 relink
-    # Lock-Gantry sends when it sends one (BASE(2), AXIS_MODE=0, CLUTCH_RATE, CONNECT), which
-    # gears Y2 to Y1 again with the drives off. The read-only queries (?...) are not listed.
+    # the order sent (the stop core's record, $script:lastStop): the board frames first, the
+    # feeders' rest frames among them, then the ZMC's only while it was connected
+    # (Disable-Drives sends nothing otherwise), and after WDOG=0 the Y2 relink Lock-Gantry sends
+    # when it sends one (BASE(2), AXIS_MODE=0, CLUTCH_RATE, CONNECT), which gears Y2 to Y1 again
+    # with the drives off. A board frame this PC could not send is listed apart (frames_not_sent).
+    # The read-only queries (?...) are not listed.
     # Nothing acknowledges any of them, so the record says sent, and keeps what the page was
     # shown apart (shown). journalStopReq marks this request as one that took a stop.
     # ⚠ A record of the request, not a safety function: this stop reaches no head Z lift or
     # rotation (not_reached), and the single-channel E-stop, which needs a person, remains the
     # only stop that reaches all three controllers. The other residuals: the journal block.
     $script:journalStopReq = $script:journalReq
-    Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." @{
-        via = $(if ($via) { $via } else { ([string]$script:journalRoute).TrimStart("/") })
+    $journalData = @{
+        via = $stopVia
         path = $(if ($path) { $path } else { [string]$script:journalRoute })
-        frames_sent = @($(if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) { if ($via) { "RAPIDSTOP(2)" }; "RAPIDSTOP(2)"; "WDOG=0"; foreach ($f in @($script:journalRelinkSent)) { if ($f) { [string]$f } } }); "101n gantry"; "102n gantry"; "106r gantry"; "106r head")
+        frames_sent = $frames
         not_reached = "head Z lifts and rotations"
         zmc_connected = [bool]$controllerConnected
         shown = [string]$machineState.last
-    } "machine"
+    }
+    if ($notSent.Count) { $journalData.frames_not_sent = $notSent }
+    Write-Journal "stop.software" "Software STOP: stop frames sent, none acknowledged." $journalData "machine"
 }
 
 # Called from the homing watch loops. Returns $true when a STOP arrived (it has already been
@@ -2299,8 +2379,15 @@ function Test-StopRequested {
     $path = $ctx.Request.Url.AbsolutePath
     $isStop = ($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1")
     if ($isStop) {
-        # Stop first, answer after: a stop is never refused and never waits on anything.
-        Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+        # Stop first, answer after: a stop is never refused and never waits on anything. Until
+        # production-cycle plan step 5 a RAPIDSTOP(2) went out here ahead of the stop; the stop
+        # core now sends it after the board frames, as every other stop does. ⚠ Not a safety
+        # function. The standing residuals: the E-stop is single-channel and needs a person, and
+        # it is the only stop known to reach all three controllers; there is no external device
+        # monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit
+        # (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
+        # vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is
+        # proven to reach the head board's Z lifts (the effect of 106r is unproven).
         Invoke-SoftwareStop $(if ($path -eq "/api/stop") { "homing_watch_stop" } else { "homing_watch_disarm" }) $path
     }
     try {
@@ -2331,7 +2418,8 @@ function Wait-IdleServingStop([int]$timeoutMs, [string]$what) {
         if (Test-StopRequested) { return "Stopped by the operator during homing ($what)." }
         Start-Sleep -Milliseconds 10
     }
-    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+    # Ran out of time: the stop core's board frames and RAPIDSTOP(2) at once (Stop-HomingSearch).
+    Stop-HomingSearch
     return ("$what did not finish within " + [Math]::Round($timeoutMs / 1000) + " s - stopped.")
 }
 
@@ -2367,12 +2455,12 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [int]$timeo
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
         $v = Zmc-Exec ("?IN(" + $datumIn + ")")
         # A search that cannot see its sensor must not keep moving.
-        if (-not ($v -match '^-?\d+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
+        if (-not ($v -match '^-?\d+$')) { Stop-HomingSearch; return @{ how = "lost" } }
         if ([int]$v -ne $activeLevel) {
             $p = Zmc-Exec "?DPOS($axis)"
             Zmc-Exec "BASE($axis)" | Out-Null
             Zmc-Exec "CANCEL(2)" | Out-Null
-            if (-not ($p -match '^-?[\d.]+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost" } }
+            if (-not ($p -match '^-?[\d.]+$')) { Stop-HomingSearch; return @{ how = "lost" } }
             return @{ how = "edge"; pos = [double]$p }
         }
         # IDLE only catches a move that ran out without leaving the sensor, so it is read every
@@ -2381,7 +2469,7 @@ function Wait-HomeEdge([int]$axis, [int]$datumIn, [int]$activeLevel, [int]$timeo
         if (($polls % 4) -eq 0 -and (Zmc-Exec "?IDLE($axis)") -eq "-1") { return @{ how = "ended" } }
         if (Test-StopRequested) { return @{ how = "stopped" } }
     }
-    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+    Stop-HomingSearch
     return @{ how = "timeout" }
 }
 
@@ -2404,7 +2492,7 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
             $v = Zmc-Exec ("?IN(" + $a.input + ")")
             $reads++
             # A search that cannot see its sensor must not keep moving.
-            if (-not ($v -match '^-?\d+$')) { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "lost"; axis = $a.axis } }
+            if (-not ($v -match '^-?\d+$')) { Stop-HomingSearch; return @{ how = "lost"; axis = $a.axis } }
             if ([int]$v -eq $a.level) {
                 if ($base -ne $a.axis) { Zmc-Exec ("BASE(" + $a.axis + ")") | Out-Null; $base = $a.axis }
                 Zmc-Exec "CANCEL(2)" | Out-Null
@@ -2418,12 +2506,12 @@ function Wait-HomeEdges([object[]]$axes, [int]$base, [int]$timeoutMs) {
         $polls++
         if (($polls % 4) -eq 0) {
             foreach ($a in @($left)) {
-                if ((Zmc-Exec ("?IDLE(" + $a.axis + ")")) -eq "-1") { Zmc-Exec "RAPIDSTOP(2)" | Out-Null; return @{ how = "ended"; axis = $a.axis } }
+                if ((Zmc-Exec ("?IDLE(" + $a.axis + ")")) -eq "-1") { Stop-HomingSearch; return @{ how = "ended"; axis = $a.axis } }
             }
         }
         if (Test-StopRequested) { return @{ how = "stopped" } }
     }
-    Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+    Stop-HomingSearch
     return @{ how = "timeout"; axis = $left[0].axis }
 }
 
@@ -2544,9 +2632,30 @@ function Invoke-GantryHome([object[]]$axes) {
         }
         return $out
     } finally {
+        # Given up at the first call that takes 500 ms or more: that is a ZMC that does not
+        # answer, whose every call runs to its 1000 ms timeout, and the restore's fifteen calls
+        # would hold this thread about 15 s, and the safe state the homing route enters next with
+        # it (review of production-cycle plan step 5). Nothing depends on them then: every move
+        # this server makes sets its own profile first (Set-GantryProfile), and arming again
+        # sets all three axes' (Enable-Drives). ⚠ Not a safety function: the standing residuals
+        # are the E-stop, single-channel and needing a person, the only stop known to reach all
+        # three controllers; no external device monitoring (EDM) and no guard interlock; no
+        # controller- or drive-enforced travel limit (the soft limits live only in this host);
+        # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height
+        # is a belief; and no software stop proven to reach the head board's Z lifts (the effect
+        # of 106r is unproven).
+        $slowRestore = $false
         foreach ($ax in @($saved.Keys | Sort-Object -Descending)) {
-            Zmc-Exec ("BASE(" + $ax + ")") | Out-Null
-            foreach ($p in $saved[$ax].Keys) { Zmc-Exec ($p + "=" + $saved[$ax][$p]) | Out-Null }
+            $writes = @("BASE(" + $ax + ")")
+            foreach ($p in $saved[$ax].Keys) { $writes += ($p + "=" + $saved[$ax][$p]) }
+            foreach ($w in $writes) {
+                $t = $null
+                try { $t = [double](Get-MonoMs) } catch { $t = $null }
+                Zmc-Exec $w | Out-Null
+                if ($null -ne $t) { try { if (([double](Get-MonoMs) - $t) -ge 500) { $slowRestore = $true } } catch { } }
+                if ($slowRestore) { break }
+            }
+            if ($slowRestore) { break }
         }
     }
 }
@@ -2568,7 +2677,7 @@ function Test-EncoderLimits {
         $fe[$ax] = ([double]$d - [double]$m) / $ppm
         $machineState.following_error_mm["axis_$ax"] = [Math]::Round($fe[$ax], 3)
         if ([Math]::Abs($fe[$ax]) -gt $gantryCfg.following_error_limit_mm) {
-            Enter-SafeState ("Axis $ax following error " + [Math]::Round($fe[$ax], 2) + " mm (limit " + $gantryCfg.following_error_limit_mm + " mm)")
+            Enter-SafeState ("Axis $ax following error " + [Math]::Round($fe[$ax], 2) + " mm (limit " + $gantryCfg.following_error_limit_mm + " mm)") "following_error"
             return $false
         }
     }
@@ -2577,11 +2686,257 @@ function Test-EncoderLimits {
         $rack = $fe[1] - ($fe[2] / $gantryCfg.y2_connect_ratio)
         $machineState.racking_mm = [Math]::Round($rack, 3)
         if ([Math]::Abs($rack) -gt $gantryCfg.racking_limit_mm) {
-            Enter-SafeState ("RACKING: Y1 and Y2 disagree by " + [Math]::Round($rack, 2) + " mm (limit " + $gantryCfg.racking_limit_mm + " mm)")
+            Enter-SafeState ("RACKING: Y1 and Y2 disagree by " + [Math]::Round($rack, 2) + " mm (limit " + $gantryCfg.racking_limit_mm + " mm)") "racking"
             return $false
         }
     }
     return $true
+}
+
+# ---------------------------------------------------------------------------------------
+# ⚠⚠ The stop core (production-cycle plan step 5, 2026-10-19). Every way this server stops the
+# machine comes through Invoke-Stop: /api/stop and the homing watch's STOP and disarm
+# (Invoke-SoftwareStop), and every Enter-SafeState caller - the operator's disarm, an axis alarm,
+# Y2 found unlinked, a following error or racking (encoders only), a park, bottom-camera or
+# homing move that did not finish or was stopped, and, while gantry.zmc_lost_stops is true, the
+# three ZMC losses Sync-Hardware-State finds (the connection lost while the gantry is enabled;
+# not answering, or its program running again, while the machine is armed or the gantry
+# enabled). Until then only Invoke-SoftwareStop sent the vendor boards their stop frames (106r,
+# 101n, 102n), and only after the whole ZMC sequence: about 412 ms after the press with a ZMC
+# that answers in 1 ms, about 7.3 s with one whose every call runs to its 1000 ms timeout; a
+# disarm, an axis alarm, a timeout or a ZMC loss sent them none (only the queued feeders' rest
+# frames).
+#
+# The stages, each in its own try/catch so that one that throws cannot keep back the rest, and
+# each board frame in its own, so that one send that throws cannot keep back the next:
+#   0. memory only: the feeder worker halts ($feederSync.halt, set again by Clear-FeederQueue
+#      under its lock), and so do the second stop door ($stopSync, step 10) and a run
+#      (Stop-ActiveRun, step 18) when they exist;
+#   1. the vendor boards, through Send-Gantry-Udp and Send-Head-Udp only: Clear-FeederQueue (the
+#      feeders halt until the next arm and every feeder with a frame queued gets 01<n>k), 106r to
+#      the head board, the vendor's closing frame 00<n+12>q for each blow pair this server opened
+#      and has not closed ($script:blowOpen: the nozzles 1..12, a list or a table keyed by
+#      nozzle; step 12 fills it), then 101n, 102n and 106r to the gantry board;
+#   2. the ZMC, only while it is connected (Disable-Drives): RAPIDSTOP(2), 300 ms, WDOG=0, and the
+#      Y2 relink unless WDOG=0 took 500 ms or more;
+#   3. this server's state: armed, armed_by, gantry_enabled and datum_set cleared, last set, the
+#      console lines, $script:lastStop = { cause, via, reason, frames: [{ f, ms, ok }] }, and the
+#      safe_state record, last. f is the frame and its board, or the ZMC command; ms is when its
+#      call returned, from the start of the stop on Get-MonoMs, except the Y2 relink's four
+#      commands, which Disable-Drives lists together once Lock-Gantry has returned, so they share
+#      the ms at which the relink finished; ok is whether a board frame left this PC (null for a
+#      ZMC command, whose answer is not checked here). A board frame whose send failed is sent
+#      once more (Send-StopFrame) and listed once.
+# Boards first because that costs RAPIDSTOP the board frames' own time, about 2 ms on a
+# simulated clock, plus any wait for the feeder worker's queue lock (Clear-FeederQueue: measured
+# with pwsh 7 in the feeder block's comment, not yet in Windows PowerShell 5.1 x86 on the machine
+# PC), while RAPIDSTOP first can hold the board frames for a whole ZMC timeout. $stopOrder below
+# flips it.
+#
+# A homing search's own failures (a sensor that cannot be read, a fast approach that runs out
+# with the other axis still moving, a search, creep or settle that runs out of time) do not wait
+# for the safe state: Stop-HomingSearch sends stages 0 and 1 and RAPIDSTOP(2) at the failure, in
+# $stopOrder's order, where the search used to send RAPIDSTOP(2) alone, and the safe state the
+# homing route enters next continues its record (review of production-cycle plan step 5).
+#
+# What a stop deliberately does not do: raise a nozzle, close a vacuum, switch the pump or move
+# the conveyor. A held part is not dropped, and a stop is not motion.
+#
+# ⚠⚠ None of this is a safety function, and nothing it sends is acknowledged: a board frame
+# "sent" LEFT this PC, nothing more. 106r now goes out on every safe state, and its effect is
+# unproven, so nothing here is known to stop a Z lift: after a STOP a lift may finish its
+# commanded move and rest on a part, the board or a feeder. 101n and 102n are the vendor board's
+# own X / Y jog stops, and that board no longer drives the gantry. What a safe state is KNOWN to
+# reach is still the ZMC (while it answers) and the feeder queue. The standing residuals are
+# unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to
+# reach all three controllers; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; and no software stop is proven to reach the head board's Z lifts (the
+# effect of 106r is unproven). This runs on the request thread: a stop waits for the request
+# being served, and a frozen server sends nothing at all.
+
+# The order of the stop's stages 1 and 2: one constant, flipped in this one line. A default
+# taken for the owner, which he may change; it is not his decision yet (production-cycle plan,
+# owner decision 3).
+#   'boards_first' (the default): the vendor boards' frames, then the ZMC. RAPIDSTOP waits for
+#       the board frames (about 2 ms simulated, plus any wait for the feeder queue's lock), and
+#       the board frames never wait for the ZMC.
+#   'zmc_first': RAPIDSTOP(2) at once, then the board frames, then the ZMC's own sequence (a
+#       second RAPIDSTOP(2), 300 ms, WDOG=0, the relink). The board frames then wait for one ZMC
+#       call, up to its 1000 ms timeout.
+# Any other value is 'boards_first'.
+$stopOrder = 'boards_first'
+
+# One entry in the stop core's record (Invoke-Stop's $rec). Never throws, and does nothing
+# without a record.
+function Add-StopFrame($rec, [string]$f, $ok) {
+    if ($null -eq $rec) { return }
+    try { [void]$rec.frames.Add([ordered]@{ f = $f; ms = [Math]::Round([double](Get-MonoMs) - [double]$rec.t0, 2); ok = $ok }) } catch { }
+}
+
+# One of the stop's board frames, through Send-Head-Udp or Send-Gantry-Udp and nothing else, so
+# every recorder sees it; listed in the record once, with whether it left this PC. Returns that,
+# as one bool, and never throws. A frame whose send failed is sent once more: a stop frame is
+# idempotent, and the failure has dropped that board's kept socket, so the second try goes out
+# through a new one (the UDP helpers' comment). ok is true when either try left this PC.
+function Send-StopFrame($rec, [string]$board, [string]$f) {
+    $ok = $false
+    foreach ($try in 1, 2) {
+        try {
+            if ($board -eq "head") { $ok = [bool](Send-Head-Udp $f) } else { $ok = [bool](Send-Gantry-Udp $f) }
+        } catch { $ok = $false }
+        if ($ok) { break }
+    }
+    Add-StopFrame $rec ($f + " " + $board) $ok
+    return $ok
+}
+
+# A new record for the stop core: t0 on Get-MonoMs, the frames in the order sent, the feeders
+# whose queued frames the stop dropped, and whether the relink was left out.
+function New-StopRecord {
+    $rec = @{ t0 = [double]0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
+    try { $rec.t0 = [double](Get-MonoMs) } catch { }
+    return $rec
+}
+
+# The stop core's stage 0, memory only: the feeder worker halts ($feederSync.halt, set again by
+# Clear-FeederQueue under its lock), and so do the second stop door ($stopSync, step 10) and a
+# run (Stop-ActiveRun, step 18) when they exist. Each in its own try; returns nothing.
+function Set-StopHalts([string]$cause) {
+    try { if ($null -ne $feederSync) { $feederSync.halt = $true } } catch { }
+    try { if ($null -ne $script:stopSync) { $script:stopSync.halt = $true } } catch { }
+    # Looked up on the function drive, not with Get-Command: a Get-Command that finds nothing
+    # searches the modules first, about 10 ms here, and this is ahead of every board frame.
+    try { if ($null -ne ${function:Stop-ActiveRun}) { $null = Stop-ActiveRun $cause } } catch { }
+}
+
+# The stop core's RAPIDSTOP(2) ahead of its own ZMC sequence ('zmc_first', and a homing search's
+# failure, Stop-HomingSearch): only while the ZMC is connected. Returns nothing.
+function Send-StopRapid($rec) {
+    try {
+        if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
+            Zmc-Exec "RAPIDSTOP(2)" | Out-Null
+            Add-StopFrame $rec "RAPIDSTOP(2)" $null
+        }
+    } catch { }
+}
+
+# The stop core's stage 1, the vendor boards, through Send-Gantry-Udp and Send-Head-Udp only,
+# each frame in its own try, so that one send that throws cannot keep back the next. The feeders
+# whose queued frames were dropped are added to $rec.cancelled. Returns nothing.
+function Send-StopBoardFrames($rec) {
+    # WARNING First, before the drives: a queued feeder frame is a solenoid that would
+    # energise AFTER the stop. Clear-FeederQueue drops the queue and sends the off frame
+    # for every feeder in it.
+    try {
+        $restFailed = New-Object System.Collections.ArrayList
+        $dropped = @(Clear-FeederQueue $restFailed)
+        foreach ($fd in $dropped) {
+            try { [void]$rec.cancelled.Add($fd) } catch { }
+            Add-StopFrame $rec ("01" + $fd + "k gantry") (-not ($restFailed -contains $fd))
+        }
+    } catch { }
+    try { $null = Send-StopFrame $rec "head" "106r" } catch { }
+    # A blow pair's closing frame: the nozzle stays in $script:blowOpen until one has left.
+    try {
+        $open = $script:blowOpen
+        if ($null -ne $open) {
+            $nozzles = @($(if ($open -is [System.Collections.IDictionary]) { $open.Keys } else { $open }))
+            foreach ($n in $nozzles) {
+                $k = 0
+                if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
+                $closed = $false
+                try { $closed = Send-StopFrame $rec "head" ("00" + ($k + 12) + "q") } catch { $closed = $false }
+                if ($closed) { try { [void]$open.Remove($n) } catch { } }
+            }
+        }
+    } catch { }
+    try { $null = Send-StopFrame $rec "gantry" "101n" } catch { }
+    try { $null = Send-StopFrame $rec "gantry" "102n" } catch { }
+    try { $null = Send-StopFrame $rec "gantry" "106r" } catch { }
+}
+
+# A homing search's own failure, where the search used to send RAPIDSTOP(2) alone (review of
+# production-cycle plan step 5): the ZMC stopped answering while a search or creep watched its
+# sensor (Wait-HomeEdge, Wait-HomeEdges), a fast approach ran out with the other axis still
+# moving, or a search or a settle ran out of time (Wait-IdleServingStop). Until then the vendor
+# boards' stop frames followed only when the homing route reached Enter-SafeState: one ZMC call
+# later after a settle timeout, and about 16 s later when the ZMC had stopped answering, because
+# Invoke-GantryHome first wrote its saved parameters back to the dead ZMC one 1000 ms timeout at
+# a time. Now the stop core's stages 0 and 1 and RAPIDSTOP(2) go here, at the failure, in
+# $stopOrder's order, and their record is kept in $script:preStop for this request: the safe
+# state the homing route enters next (Invoke-Stop) continues that record, so its data.frames
+# start with them and their ms count from the failure. That safe state is still the whole stop:
+# it sends the board frames again (stop frames, idempotent) and the ZMC its own sequence.
+#
+# ⚠⚠ Not a safety function. A homing search is bounded by software in this host and nothing
+# else, and none of this changes that. The standing residuals: the E-stop is single-channel and
+# needs a person, and it is the only stop known to reach all three controllers; there is no
+# external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+# travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software
+# stop is proven to reach the head board's Z lifts (the effect of 106r is unproven). A ZMC that
+# has stopped answering gets a RAPIDSTOP(2) it may never receive.
+function Stop-HomingSearch {
+    $rec = New-StopRecord
+    $rec.req = $script:journalReq
+    Set-StopHalts 'homing_failed'
+    $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
+    if ($zmcFirst) { Send-StopRapid $rec }
+    Send-StopBoardFrames $rec
+    if (-not $zmcFirst) { Send-StopRapid $rec }
+    $script:preStop = $rec
+}
+$script:preStop = $null
+
+# The stop core. Returns nothing, whatever happens: a PowerShell function's pipeline output IS
+# its return value, and its callers' returns are read (Test-EncoderLimits, Test-StopRequested).
+function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '') {
+    $rec = $null
+    # A homing search that failed in this request has already sent stages 0 and 1 and
+    # RAPIDSTOP(2) (Stop-HomingSearch): this stop continues its record. Taken once, whatever
+    # the request.
+    try {
+        $pre = $script:preStop
+        $script:preStop = $null
+        if ($null -ne $pre -and $null -ne $pre.req -and $pre.req -eq $script:journalReq) { $rec = $pre }
+    } catch { }
+    if ($null -eq $rec) { $rec = New-StopRecord }
+
+    # 0. Memory only.
+    Set-StopHalts $cause
+
+    $zmcFirst = ([string]$script:stopOrder -eq 'zmc_first')
+    if ($zmcFirst) { Send-StopRapid $rec }
+
+    # 1. The vendor boards.
+    Send-StopBoardFrames $rec
+
+    # 2. The ZMC (Disable-Drives sends nothing while it is not connected).
+    try { Disable-Drives $rec } catch { }
+
+    # 3. This server's state, then the record.
+    $cancelled = @()
+    try { $cancelled = @($rec.cancelled) } catch { }
+    try {
+        $machineState.armed = $false
+        $machineState.armed_by = ""
+        $machineState.gantry_enabled = $false
+        $machineState.datum_set = $false
+        $machineState.last = "SAFE STATE: $reason"
+    } catch { }
+    if ($cancelled.Count -gt 0) {
+        try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
+    }
+    try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
+    try { $script:lastStop = @{ cause = $cause; via = $via; reason = $reason; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } } catch { }
+    # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
+    # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
+    # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
+    # the safe state a second time. The store counts it once. cause is the caller's, which the
+    # store prefers to its own reading of the reason; frames is the stop's record.
+    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq); cause = $cause; frames = @($rec.frames); relink_skipped = [bool]$rec.relink_skipped } "machine"
 }
 
 # Force the machine to a safe state: stop the ZMC axes, remove drive enable, forget the datum.
@@ -2607,26 +2962,14 @@ function Test-EncoderLimits {
 # $false, Test-StopRequested exactly $true), so Sync-Hardware-State reads no AXISSTATUS after a
 # following-error or racking safe state. A print that fails is dropped, so it can never keep
 # the rest of the stop from running.
-function Enter-SafeState([string]$reason) {
-    # WARNING First, before the drives: a queued feeder frame is a solenoid that would
-    # energise AFTER the stop. Clear-FeederQueue drops the queue and sends the off frame
-    # for every feeder in it.
-    $cancelled = Clear-FeederQueue
-    if ($cancelled.Count -gt 0) {
-        try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
-    }
-    Disable-Drives
-    $machineState.armed = $false
-    $machineState.armed_by = ""
-    $machineState.gantry_enabled = $false
-    $machineState.datum_set = $false
-    $machineState.last = "SAFE STATE: $reason"
-    try { [Console]::Out.WriteLine("SAFE STATE: $reason") } catch { }
-    # What was ASKED of the drives, after it was asked: nothing confirms they switched off.
-    # follows_stop: this request already took a software stop (Invoke-SoftwareStop), so this
-    # is the homing route ending on it ("Stopped by the operator ..."), the same press entering
-    # the safe state a second time. The store counts it once.
-    Write-Journal "safe_state" $reason @{ feeders_cancelled = @($cancelled); zmc_connected = [bool]$controllerConnected; follows_stop = ($script:journalStopReq -eq $script:journalReq) } "machine"
+#
+# Production-cycle plan step 5 (2026-10-19): Enter-SafeState is the stop core, Invoke-Stop
+# above, given a cause the journal stores as data.cause, so every safe state now also sends the
+# vendor boards' stop frames, before the ZMC. Those frames are unacknowledged and 106r's effect is
+# unproven, so what a safe state is KNOWN to reach is still the ZMC and the feeder queue, as
+# stated above. Its console lines are Invoke-Stop's, and go where they went.
+function Enter-SafeState([string]$reason, [string]$cause = 'other') {
+    Invoke-Stop $reason $cause
 }
 
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
@@ -2640,13 +2983,36 @@ function Sync-Hardware-State {
     $machineState.switch_home_available = [bool](Test-SwitchHomeAvailable)
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
-        if ($machineState.gantry_enabled) {
+        if ($machineState.gantry_enabled -and $gantryCfg.zmc_lost_stops -ne $false) {
+            # The full stop for a lost ZMC (production-cycle plan step 5; gantry.zmc_lost_stops, a
+            # default the owner may change): the stop core runs as for any other cause, so the
+            # feeders go to rest and halt, both vendor boards get their stop frames and the machine
+            # is disarmed. Only while the gantry is enabled: a machine armed with the gantry off is
+            # left armed here, as arming without a ZMC leaves it. Recorded after the stop, so
+            # zmc.connection_lost follows its safe_state.
+            # No path reaches this branch today: controllerConnected becomes false only where the
+            # ZMC stops answering (below), which clears gantry_enabled whatever this flag says, and
+            # gantry_enabled becomes true only while the ZMC is connected (Invoke-Arm). It guards a
+            # path that would drop the connection with the gantry enabled, and
+            # scripts/test_stop_core.ps1 reaches it by setting that state by hand.
+            # ⚠ It cannot reach the ZMC: a move the ZMC was running goes on until it ends, or until
+            # the E-stop. The standing residuals: the E-stop is single-channel and needs a person,
+            # and it is the only stop known to reach all three controllers; there is no external
+            # device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+            # travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+            # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
+            # software stop is proven to reach the head board's Z lifts (the effect of 106r is
+            # unproven).
+            Enter-SafeState "ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving." "zmc_lost"
+            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server entered the safe state (stop frames to both vendor boards, machine disarmed); nothing reached the ZMC or its drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $true; shown = [string]$machineState.last; safe_state = $true } "zmc"
+        } elseif ($machineState.gantry_enabled) {
             $machineState.gantry_enabled = $false
             $machineState.datum_set = $false
             $machineState.last = "SAFE STATE: ZMC connection lost - gantry disabled, datum cleared"
             # ⚠ Recorded, not fixed: only this server's flags changed. Nothing reached the drives,
             # the feeder queue was not cleared, and armed stays as it was (armed_left).
-            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server cleared its gantry-enabled and datum flags; nothing reached the drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $true; shown = [string]$machineState.last } "zmc"
+            # (With gantry.zmc_lost_stops false; with it true the branch above runs instead.)
+            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server cleared its gantry-enabled and datum flags; nothing reached the drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $true; shown = [string]$machineState.last; safe_state = $false } "zmc"
         }
         [void](Try-ConnectZmc)
     }
@@ -2654,17 +3020,40 @@ function Sync-Hardware-State {
         $dpos0 = Zmc-Exec "?DPOS(0)"
         if ($dpos0 -eq "") {
             # Execute failed: treat the link as lost.
-            $journalPing = $null
-            Write-Output ("{0:HH:mm:ss} ZMC stopped answering (ping: {1})" -f (Get-Date), ($journalPing = (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300).Status))
-            $script:controllerConnected = $false
             $journalWasEnabled = [bool]$machineState.gantry_enabled
+            # The full stop, as above, while anything is live (the machine armed or the gantry
+            # enabled; a disarmed machine has nothing to stop), and before the ping below, which
+            # can take 300 ms. Still marked connected, so after the board frames the ZMC is sent
+            # RAPIDSTOP(2) and WDOG=0 too (review of production-cycle plan step 5): one missed
+            # answer is not a dead controller, and a ZMC that answers again must not be left with
+            # its drives enabled under a server that shows the machine disarmed. On a ZMC that is
+            # really gone each call runs to its 1000 ms timeout and the relink is left out, about
+            # 2.3 s of this thread; no board frame waits for it, and nothing says the ZMC got any
+            # of it.
+            # ⚠ The standing residuals: the E-stop is single-channel and needs a person, and it is
+            # the only stop known to reach all three controllers; there is no external device
+            # monitoring (EDM) and no guard interlock; no controller or drive enforces a travel
+            # limit (the soft limits live only in this host); racking (Y1 against Y2) is
+            # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
+            # software stop is proven to reach the head board's Z lifts (the effect of 106r is
+            # unproven).
+            $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
+            if ($zmcLostStop) {
+                Enter-SafeState "ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving." "zmc_not_answering"
+            }
+            # To the console only, never to the pipeline: whatever a function prints there is part
+            # of its return, and this one ends in a stop.
+            $journalPing = (New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300).Status
+            try { [Console]::Out.WriteLine(("{0:HH:mm:ss} ZMC stopped answering (ping: {1})" -f (Get-Date), $journalPing)) } catch { }
+            $script:controllerConnected = $false
             if ($machineState.gantry_enabled) {
                 $machineState.gantry_enabled = $false
                 $machineState.datum_set = $false
                 $machineState.last = "SAFE STATE: ZMC stopped answering - gantry disabled, datum cleared"
             }
             # ⚠ Recorded, not fixed: as above, only this server's flags changed.
-            Write-Journal "zmc.not_answering" ("ZMC stopped answering (ping: " + [string]$journalPing + "): the server marked it not connected and cleared its own flags; nothing reached the drives.") @{ ping = [string]$journalPing; armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last } "zmc"
+            # (When the stop above did not run; when it did, its safe_state comes first.)
+            Write-Journal "zmc.not_answering" ("ZMC stopped answering (ping: " + [string]$journalPing + "): the server " + $(if ($zmcLostStop) { "entered the safe state (stop frames to both vendor boards, then RAPIDSTOP(2) and WDOG=0 to the ZMC, which may not have received them; machine disarmed) and marked it not connected." } else { "marked it not connected and cleared its own flags; nothing reached the drives." })) @{ ping = [string]$journalPing; armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last; safe_state = [bool]$zmcLostStop } "zmc"
             return
         }
         $dpos1 = Zmc-Exec "?DPOS(1)"
@@ -2672,13 +3061,28 @@ function Sync-Hardware-State {
         $machineState.moving = -not (Test-AxesIdle)
         if ($machineState.datum_set -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
             # The controller's own program is running again: it was rebooted or restarted.
-            Write-Output ("{0:HH:mm:ss} ZMC program running again - controller reboot?" -f (Get-Date))
             $journalWasEnabled = [bool]$machineState.gantry_enabled
+            # The full stop, as above, while anything is live. This ZMC answers, so it gets
+            # RAPIDSTOP(2) and WDOG=0 as well; neither stops its program (arming does), and
+            # nothing confirms a drive switched off.
+            # ⚠ The standing residuals: the E-stop is single-channel and needs a person, and it is
+            # the only stop known to reach all three controllers; there is no external device
+            # monitoring (EDM) and no guard interlock; no controller or drive enforces a travel
+            # limit (the soft limits live only in this host); racking (Y1 against Y2) is
+            # undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no
+            # software stop is proven to reach the head board's Z lifts (the effect of 106r is
+            # unproven).
+            $zmcLostStop = ($gantryCfg.zmc_lost_stops -ne $false) -and ($machineState.gantry_enabled -or $machineState.armed)
+            if ($zmcLostStop) {
+                Enter-SafeState "ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again." "zmc_restarted"
+            }
+            try { [Console]::Out.WriteLine(("{0:HH:mm:ss} ZMC program running again - controller reboot?" -f (Get-Date))) } catch { }
             $machineState.datum_set = $false
             $machineState.gantry_enabled = $false
-            $machineState.last = "ZMC program restarted (controller reboot?) - datum cleared, gantry disabled. Arm again."
+            if (-not $zmcLostStop) { $machineState.last = "ZMC program restarted (controller reboot?) - datum cleared, gantry disabled. Arm again." }
             # ⚠ Recorded, not fixed: as above, only this server's flags changed.
-            Write-Journal "zmc.program_restarted" "ZMC program running again (controller reboot?): the server cleared its datum and gantry-enabled flags; nothing reached the drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last } "zmc"
+            # (When the stop above did not run; when it did, its safe_state comes first.)
+            Write-Journal "zmc.program_restarted" ("ZMC program running again (controller reboot?): the server " + $(if ($zmcLostStop) { "entered the safe state (stop frames to both vendor boards and to the ZMC, machine disarmed)." } else { "cleared its datum and gantry-enabled flags; nothing reached the drives." })) @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last; safe_state = [bool]$zmcLostStop } "zmc"
         }
         if (-not $machineState.gantry_enabled -and $link2 -ne "1") {
             if (Lock-Gantry) { $link2 = "1" }
@@ -2688,7 +3092,7 @@ function Sync-Hardware-State {
         if ($machineState.gantry_enabled) {
             # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
             if ($link2 -ne "1") {
-                Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)"
+                Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)" "y2_unlinked"
             } elseif (-not (Test-EncoderLimits)) {
                 # Test-EncoderLimits has already put the machine in the safe state.
             } else {
@@ -2696,7 +3100,7 @@ function Sync-Hardware-State {
                     $st = Zmc-Exec "?AXISSTATUS($ax)"
                     if ($st -match '^\d+') {
                         if (([int]$st -band $axisAlarmMask) -ne 0) {
-                            Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")")
+                            Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
                             break
                         }
                     }
@@ -2929,7 +3333,7 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/arm") {
             $on = $request.QueryString["on"] -eq "1"
             if (-not $on) {
-                Enter-SafeState "Operator disarmed"
+                Enter-SafeState "Operator disarmed" "operator_disarm"
                 Sync-Hardware-State
                 Send-Json $machineState
                 continue
@@ -3078,12 +3482,12 @@ while ($listener.IsListening) {
             if ([Math]::Abs($dx) -gt 0.01) {
                 Set-GantryProfile 0 200
                 Zmc-Exec ("MOVE(" + ($cal.x_sign * [int][Math]::Round($dx * $cal.pulses_per_mm_x)) + ")") | Out-Null
-                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: X did not arrive within 30 s"; Send-Json $machineState; continue }
+                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: X did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue }
             }
             if ([Math]::Abs($dy) -gt 0.01) {
                 Set-GantryProfile 1 120
                 Zmc-Exec ("MOVE(" + [int][Math]::Round($dy * $cal.pulses_per_mm_y) + ")") | Out-Null
-                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: Y did not arrive within 30 s"; Send-Json $machineState; continue }
+                if (-not (Wait-AxesIdle 30000)) { Enter-SafeState "Park: Y did not arrive within 30 s" "move_timeout"; Send-Json $machineState; continue }
             }
             Sync-Hardware-State
             $machineState.last = "Parked at X=" + $gantryCfg.park_x_mm + " Y=" + $gantryCfg.park_y_mm + " mm"
@@ -3457,7 +3861,7 @@ while ($listener.IsListening) {
             #    not stop the gantry sweep: the result names it and says to look, as before.
             $machineState.last = "Homing: head reset (parameters + 101w) - raising every nozzle to its home sensor..."
             $hi = Invoke-HeadInit 30
-            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
+            if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg "head_reset_stopped"; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
             Write-JournalHeadReset $hi "homing"
             $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
             # ...except a nozzle this server itself sent down and nobody has seen come up: the
@@ -3477,14 +3881,14 @@ while ($listener.IsListening) {
             #    at the rear, at the same time; then each creeps off its sensor in turn.
             if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
                 $err = "Y2 is no longer linked to Y1 - Y not homed."
-                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
             }
             $machineState.last = "Homing: X and Y to their sensors at the rear right..."
             $hg = Invoke-GantryHome @(
                 @{ name = "x"; axis = 0; input = [int]$homingCfg.x_datum_in; dir = (Get-HomeCtrlDir "x"); level = $homingCfg.x_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.x_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_x },
                 @{ name = "y"; axis = 1; input = [int]$homingCfg.y1_datum_in; dir = (Get-HomeCtrlDir "y"); level = $homingCfg.y1_home_active_level; maxMm = [Math]::Min($homingCfg.search_max_mm, $cal.y_total_stroke_mm + 20); ppm = $cal.pulses_per_mm_y }
             )
-            if ($hg.err) { $err = $hg.err; Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+            if ($hg.err) { $err = $hg.err; Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
             $hx = $hg.x; $hy = $hg.y
 
             # 4. Both sensors found: each edge is the home corner on its axis. Name where the
@@ -3493,14 +3897,14 @@ while ($listener.IsListening) {
             $d0 = Zmc-Exec "?DPOS(0)"; $d1 = Zmc-Exec "?DPOS(1)"
             if (-not ($d0 -match '^-?[\d.]+$' -and $d1 -match '^-?[\d.]+$')) {
                 $err = "Both sensors found, but the gantry position could not be read back - no datum set."
-                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
             }
             $xNow = $homeX + $cal.x_sign * ([double]$d0 - $hx.edge) / $cal.pulses_per_mm_x
             $yNow = $homeY + ([double]$d1 - $hy.edge) / $cal.pulses_per_mm_y
             Set-Datum $xNow $yNow "switch_home"
             if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
                 $err = "Homed, but Y2 did not link to Y1 again - not moving to the stop position."
-                Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue
+                Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue
             }
 
             # 5. Out to the factory stop position, X and Y together, waited for.
@@ -3513,7 +3917,7 @@ while ($listener.IsListening) {
             Set-GantryProfile 1
             Zmc-Exec ("MOVE(" + [int][Math]::Round(($stopY - $yNow) * $cal.pulses_per_mm_y) + ")") | Out-Null
             $err = Wait-IdleServingStop 30000 "the move to the stop position"
-            if ($err) { Enter-SafeState $err; $machineState.homing_active = $false; Send-Refusal $err; continue }
+            if ($err) { Enter-SafeState $err "homing_failed"; $machineState.homing_active = $false; Send-Refusal $err; continue }
 
             $machineState.homing_active = $false
             Sync-Hardware-State
@@ -4394,7 +4798,7 @@ while ($listener.IsListening) {
             }
 
             if (-not $moved) {
-                Enter-SafeState "Gantry did not reach the bottom camera within 20 s"
+                Enter-SafeState "Gantry did not reach the bottom camera within 20 s" "move_timeout"
                 Send-Json $machineState
                 continue
             }

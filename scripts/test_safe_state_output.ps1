@@ -11,7 +11,9 @@
 #   - Sync-Hardware-State then reads no AXISSTATUS and enters the safe state once;
 #   - Test-StopRequested returns exactly one $true for STOP and disarm and exactly one $false
 #     otherwise, and the SAFE STATE line of a STOP it takes reaches the console;
-#   - the stop actions run in the same order as before;
+#   - the stop actions run in the stop core's order (production-cycle plan step 5: the feeders,
+#     then the vendor boards' frames, then the drives), and Test-StopRequested no longer sends a
+#     RAPIDSTOP(2) of its own ahead of them;
 #   - a console that cannot be written to keeps no part of the stop from running;
 #   - the comment above Enter-SafeState still names every standing residual.
 #
@@ -33,9 +35,12 @@ $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
 # Write-Journal comes along because these functions call it; with no $journalSync defined here it
-# returns at once, so these checks see the stop exactly as before the journal (step 5).
+# returns at once, so these checks see the stop exactly as before the journal (step 5). The stop
+# core and its helpers come along because Enter-SafeState and Invoke-SoftwareStop are it
+# (production-cycle plan step 5); Clear-FeederQueue and Disable-Drives stay recorders.
 $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-StopRequested', 'Sync-Hardware-State',
-    'Write-Journal'
+    'Write-Journal', 'Invoke-Stop', 'Add-StopFrame', 'Send-StopFrame', 'Get-MonoMs',
+    'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch'
 $fnAsts = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
@@ -190,7 +195,8 @@ $script:cancelled = @(3, 17)
 $r = Invoke-Captured { Enter-SafeState "test reason" }
 Check ($r.out.Count -eq 0) "Enter-SafeState writes nothing to the pipeline"
 Check ($r.console.Count -eq 2 -and $r.console[0] -eq "Stop cancelled queued feeder strokes: 3, 17" -and $r.console[1] -eq "SAFE STATE: test reason") "... and prints the cancelled feeders, then SAFE STATE, on the console"
-Check ((($script:log -join ",") -eq "Clear-FeederQueue,Disable-Drives") -and (Test-SafeStateEntered) -and $machineState.last -eq "SAFE STATE: test reason") "... clears the feeder queue before the drives, and sets the same state as before"
+$coreOrder = "Clear-FeederQueue,HEAD:106r,GANTRY:101n,GANTRY:102n,GANTRY:106r,Disable-Drives"
+Check ((($script:log -join ",") -eq $coreOrder) -and (Test-SafeStateEntered) -and $machineState.last -eq "SAFE STATE: test reason") "... clears the feeder queue, sends the vendor boards' stop frames, then the drives, and sets the same state as before"
 
 Reset-Machine
 $r = Invoke-Captured { Enter-SafeState "nothing queued" }
@@ -207,16 +213,17 @@ $threw = $null
 try {
     try { $out = @(Enter-SafeState "console gone") } catch { $threw = $_ }
 } finally { [Console]::SetOut($orig) }
-Check ($null -eq $threw -and $out.Count -eq 0 -and (($script:log -join ",") -eq "Clear-FeederQueue,Disable-Drives") -and (Test-SafeStateEntered) -and $machineState.last -eq "SAFE STATE: console gone") "a console that cannot be written keeps no part of the safe state from running, and raises nothing"
+Check ($null -eq $threw -and $out.Count -eq 0 -and (($script:log -join ",") -eq $coreOrder) -and (Test-SafeStateEntered) -and $machineState.last -eq "SAFE STATE: console gone") "a console that cannot be written keeps no part of the safe state from running, and raises nothing"
 if ($threw) { "      raised: $threw" }
 
 # ----------------------------------- Invoke-SoftwareStop -----------------------------------
-$stopOrder = "Clear-FeederQueue,Disable-Drives,GANTRY:101n,GANTRY:102n,GANTRY:106r,HEAD:106r"
+# Not $stopOrder: that name is the server's, which Invoke-Stop reads.
+$wantOrder = $coreOrder
 Reset-Machine
 $machineState.homing_active = $true
 $r = Invoke-Captured { Invoke-SoftwareStop }
 Check ($r.out.Count -eq 0 -and @($r.console | Where-Object { $_ -eq "SAFE STATE: Software STOP" }).Count -eq 1) "Invoke-SoftwareStop writes nothing to the pipeline and prints SAFE STATE: Software STOP"
-Check ((($script:log -join ",") -eq $stopOrder) -and (Test-SafeStateEntered) -and -not $machineState.homing_active -and $machineState.last -like "SOFTWARE STOP*") "... sends the same stop frames in the same order"
+Check ((($script:log -join ",") -eq $wantOrder) -and (Test-SafeStateEntered) -and -not $machineState.homing_active -and $machineState.last -like "SOFTWARE STOP*") "... sends the stop core's frames in its order, the vendor boards before the drives"
 
 # ------------------------------------ Test-StopRequested ------------------------------------
 Reset-Machine
@@ -224,7 +231,7 @@ $script:reqPath = "/api/stop"; $script:reqOn = $null
 $r = Invoke-Captured { Test-StopRequested }
 Check (Test-OnlyBool $r.out $true) "STOP during homing: Test-StopRequested returns exactly one `$true"
 Check (@($r.console | Where-Object { $_ -eq "SAFE STATE: Software STOP" }).Count -eq 1) "STOP during homing: its SAFE STATE line reaches the console"
-Check ((($script:log -join ",") -eq ("RAPIDSTOP(2)," + $stopOrder)) -and (Test-SafeStateEntered) -and $script:answer.last -like "SOFTWARE STOP*") "STOP during homing: RAPIDSTOP first, the same stop frames after it, answered"
+Check ((($script:log -join ",") -eq $wantOrder) -and (Test-SafeStateEntered) -and $script:answer.last -like "SOFTWARE STOP*") "STOP during homing: the stop core's frames, with no RAPIDSTOP(2) of its own ahead of them, answered"
 if ($fails) { Show $r }
 
 Reset-Machine
@@ -244,12 +251,20 @@ Check ((Test-OnlyBool $r.out $false) -and $script:log.Count -eq 0 -and $script:a
 
 # ------------------------------------- the source itself -------------------------------------
 $esa = $fnAsts | Where-Object { $_.Name -eq 'Enter-SafeState' } | Select-Object -First 1
-$printers = @($esa.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Write-Output', 'echo', 'Write-Host', 'Out-Host', 'Out-Default') -contains $n.GetCommandName() }, $true))
-Check ($printers.Count -eq 0) "Enter-SafeState calls no Write-Output, echo, Write-Host, Out-Host or Out-Default"
-$writes = @($esa.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -eq 'WriteLine' }, $true))
+# The console lines are the stop core's since production-cycle plan step 5 (Enter-SafeState calls it).
+# Nothing that is the stop or calls it prints to the pipeline either (production-cycle plan
+# section 4): Sync-Hardware-State's two ZMC log lines went to [Console]::Out after review.
+$core = $fnAsts | Where-Object { $_.Name -eq 'Invoke-Stop' } | Select-Object -First 1
+$quiet = 'Enter-SafeState', 'Invoke-Stop', 'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
+    'Sync-Hardware-State', 'Test-EncoderLimits', 'Test-StopRequested', 'Invoke-SoftwareStop'
+$quietAsts = @($fnAsts | Where-Object { $quiet -contains $_.Name })
+$printers = @($quietAsts | ForEach-Object { $_.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Write-Output', 'echo', 'Write-Host', 'Out-Host', 'Out-Default') -contains $n.GetCommandName() }, $true) })
+Check ($quietAsts.Count -eq $quiet.Count -and $printers.Count -eq 0) "the stop core, its stages, Enter-SafeState and every function here that calls them call no Write-Output, echo, Write-Host, Out-Host or Out-Default"
+foreach ($pr in $printers) { "      prints: " + $pr.Extent.Text }
+$writes = @($core.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -eq 'WriteLine' }, $true))
 $guarded = @($writes | Where-Object {
     $p = $_.Parent; $inTry = $false
-    while ($p -and $p -ne $esa) {
+    while ($p -and $p -ne $core) {
         if ($p -is [System.Management.Automation.Language.TryStatementAst] -and $p.CatchClauses.Count -gt 0) { $inTry = $true; break }
         $p = $p.Parent
     }

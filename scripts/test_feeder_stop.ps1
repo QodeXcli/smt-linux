@@ -262,6 +262,8 @@ try {
     # --- (4) the advance handler body ----------------------------------------------------------
     $script:answer = $null
     function Test-Armed { return $true }
+    # The gantry board's port check (production-cycle plan step 4) is scripts/test_board_send.ps1's.
+    function Test-GantryBoardReachable { return $true }
     function Send-Json($o) { $script:answer = @{ json = $o } }
     function Send-Refusal([string]$m) { $script:answer = @{ error = $m } }
     function Invoke-Advance([hashtable]$advanceQuery) {

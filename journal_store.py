@@ -132,7 +132,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 3               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 4               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -355,6 +355,7 @@ CAUSES = [
     ("zmc_down", "refusal", "warning", "کنترلر ZMC وصل نیست"),
     ("head_link", "refusal", "warning", "فرمان به برد هد نرسید"),
     ("lamp_link", "refusal", "warning", "فرمان چراغ دوربین نرسید"),
+    ("gantry_not_delivered", "refusal", "warning", "فرمان به برد گانتری نرسید"),
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
     ("soft_limit", "refusal", "notice", "بیرون از محدودهٔ مجاز حرکت"),
     ("nozzle_down", "refusal", "notice", "نازلی پایین است"),
@@ -387,6 +388,7 @@ REFUSAL_RULES = [
     ("zmc_down", r"^ZMC not connected"),
     ("head_link", r"^Head board command not delivered"),
     ("lamp_link", r"^Camera lamp command not delivered"),
+    ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),
     ("blow_policy", r"^Blow valve on/off is not offered"),
     ("homing_unavailable", r"^(Homing is not available|Reset cannot home this machine yet)"),

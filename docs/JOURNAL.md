@@ -185,6 +185,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `zmc_down` | `refusal` | warning | کنترلر ZMC وصل نیست |
 | `head_link` | `refusal` | warning | فرمان به برد هد نرسید |
 | `lamp_link` | `refusal` | warning | فرمان چراغ دوربین نرسید |
+| `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |
 | `soft_limit` | `refusal` | notice | بیرون از محدودهٔ مجاز حرکت |
 | `nozzle_down` | `refusal` | notice | نازلی پایین است |
@@ -208,6 +209,14 @@ The feeder refusals (production-cycle plan step 3, `CLASSIFIER_VERSION` 3). A fe
 for after a stop and before the next arm: every stop halts the feeders and only arming releases
 them. It is a warning because the arm check comes first, so it is seen only while the machine is
 still armed after a stop, which means that stop did not finish disarming.
+
+The gantry board's own commands (production-cycle plan step 4, `CLASSIFIER_VERSION` 4).
+`gantry_not_delivered` is a feeder stroke, the pump, the conveyor, the clamp, the rail width or
+the board's parameter push refused because this PC has no live port on the board's network, or
+because a frame could not be sent; the answer carries the same name as its `code`. Its text says
+what did leave, if anything. A stroke whose first frame could not be sent is no longer queued, so
+it counts one `send_errors` and no `strokes_cmd`. The boards acknowledge nothing: a command not
+refused is one that left this PC, never one the board is known to have received.
 
 ## Where the data lives
 

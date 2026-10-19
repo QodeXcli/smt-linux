@@ -743,6 +743,8 @@ $six = New-Object System.Collections.ArrayList
 function Sync-Hardware-State { [void]$script:log.Add("Sync-Hardware-State") }
 function Test-HeadReachable { return $true }
 function Get-HeadBoardProblem { return "" }
+# The gantry board's port check (production-cycle plan step 4) is scripts/test_board_send.ps1's.
+function Test-GantryBoardReachable { return $true }
 $script:headOk = $true
 function Send-Head-Udp([string]$c) { [void]$script:log.Add("HEAD:$c"); return $script:headOk }
 $script:gantryOk = $true
@@ -947,14 +949,18 @@ $fHandle = $fShell.BeginInvoke()
 $fo = @()
 for ($n6 = 0; $n6 -lt 3; $n6++) { $fo += @(Add-FeederStroke 7 5) }
 $script:gantryOk = $false
-$fo += @(Add-FeederStroke 9 5)
+$fo9 = @(Add-FeederStroke 9 5)
+$queued9 = @($feederSync.queue.ToArray() | Where-Object { $_.feeder -eq 9 }).Count
 $script:gantryOk = $true
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
-while (($feederSync.queue.Count -gt 0 -or [long]$feederSync.sendErrors[7] -lt 6 -or [long]$feederSync.sendErrors[9] -lt 2) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
+while (($feederSync.queue.Count -gt 0 -or [long]$feederSync.sendErrors[7] -lt 6) -and $sw.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 20 }
 # Since production-cycle plan step 3 the block also holds gantryPort, halt and restAt (9), and
 # Add-FeederStroke answers $true for a queued stroke ($false only while a stop has halted the
-# feeders): its answer, and nothing else, reaches the pipeline.
-Check ($feederAsts.Count -eq 9 -and $fo.Count -eq 4 -and @($fo | Where-Object { $_ -ne $true }).Count -eq 0 -and $feederSync.queue.Count -eq 0 -and [long]$feederSync.sendErrors[7] -eq 6 -and [long]$feederSync.sendErrors[9] -eq 2 -and -not $fHandle.IsCompleted) "the feeder worker counts each frame it could not send, per feeder, and carries on (7: 6, 9: 2); Add-FeederStroke returns `$true for each stroke and nothing else"
+# feeders): its answer, and nothing else, reaches the pipeline. Since step 4 a stroke whose first
+# frame could not be sent is not queued either, and answers $false: nothing of feeder 9's reaches
+# the worker.
+Check ($feederAsts.Count -eq 9 -and $fo.Count -eq 3 -and @($fo | Where-Object { $_ -ne $true }).Count -eq 0 -and $feederSync.queue.Count -eq 0 -and [long]$feederSync.sendErrors[7] -eq 6 -and -not $fHandle.IsCompleted) "the feeder worker counts each frame it could not send, per feeder, and carries on (7: 6); Add-FeederStroke returns `$true for each stroke and nothing else"
+Check ($fo9.Count -eq 1 -and $fo9[0] -eq $false -and $queued9 -eq 0 -and [long]$feederSync.sendErrors[9] -eq 0) "a stroke whose first frame could not be sent: Add-FeederStroke returns exactly `$false and queues nothing for the worker"
 . ([scriptblock]::Create($feederLink.Extent.Text))
 $feederSync.run = $false
 $sw.Restart()
@@ -1032,7 +1038,7 @@ $ss6 = $k6["server.stop"][0]
 Check ([int]$ss6.data.suppressed.'zmc:MOVE' -eq 1 -and [int]$ss6.data.suppressed.forbidden -eq 2 -and @($ss6.data.suppressed.PSObject.Properties).Count -eq 2) "server.stop carries what the rate limit still held back, by key"
 $sum = @{}
 foreach ($o in @($objs | Where-Object { $_.kind -eq "counters" })) { foreach ($p in $o.data.delta.PSObject.Properties) { $sum[$p.Name] = [double]$sum[$p.Name] + [double]$p.Value } }
-$expectCounts = @{ "feeder:7|strokes_cmd" = 3; "feeder:9|strokes_cmd" = 1; "feeder:7|send_errors" = 6; "feeder:9|send_errors" = 3; "nozzle:4|z_down_cmd" = 1; "feeder:80|strokes_cmd" = $n }
+$expectCounts = @{ "feeder:7|strokes_cmd" = 3; "feeder:7|send_errors" = 6; "feeder:9|send_errors" = 1; "nozzle:4|z_down_cmd" = 1; "feeder:80|strokes_cmd" = $n }
 for ($k = 1; $k -le [int]$headCfg.nozzle_count; $k++) { $expectCounts["nozzle:$k|vacuum_open_cmd"] = $(if ($k -eq 5) { 2 } else { 1 }) }
 $countDiff = @(@($sum.Keys) + @($expectCounts.Keys) | Sort-Object -Unique | Where-Object { [double]$sum[$_] -ne [double]$expectCounts[$_] } | ForEach-Object { $_ + "=" + $sum[$_] + " (expected " + $expectCounts[$_] + ")" })
 Check ($countDiff.Count -eq 0) "the counters lines hold exactly the COMMANDS counted: strokes, the send errors of both threads, one Z down, the vacuum opens; no up move, no unsent Z frame, no name the store would refuse, no fraction of a count"

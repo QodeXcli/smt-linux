@@ -684,15 +684,67 @@ function Zmc-Exec([string]$cmd) {
 }
 
 # UDP Communication helpers
+#
+# One socket per vendor board (production-cycle plan step 4, 2026-10-19). Until then every frame
+# made a UdpClient of its own and closed it again, as the vendor's software does
+# (docs/udp-protocol.md section 1), so each of a stop's frames cost a socket. Now
+# Send-Head-Udp and Send-Gantry-Udp each keep one ($script:headUdp, $script:gantryUdp), made on
+# that board's first frame. A send that throws closes it, and the next frame makes a new one.
+# They answer as before: $true once the datagram was handed to this PC's network stack, $false
+# when it was not; $script:headUdpError and $script:gantryUdpError keep why the last send
+# failed, so that a refusal can name it.
+#   - A frame whose send threw is never sent again here. Whether any of it left is not known,
+#     and a relative frame repeated (the rail's 10<steps>B, a Z lift) would move twice.
+#   - Except a stop's own frames, which their callers send once more when the first send fails
+#     (Invoke-SoftwareStop, Clear-FeederQueue). They are idempotent - 106r, 101n, 102n and a
+#     feeder's rest frame 01<n>k leave the same state however often they arrive - and the
+#     failure has just dropped the socket, so the second try goes out through a new one. A kept
+#     socket gone bad, for whatever reason (none has been seen on the machine; an error an
+#     earlier datagram left on the socket is one candidate, unverified), would otherwise cost a
+#     stop the one frame that met it, which a socket made per frame never could.
+#   - Every frame from this thread to a board now leaves from one source port for the life of
+#     the server, where the vendor's left from a new one each time. The boards report to this
+#     PC's port 6666 whatever the source, so this is expected to change nothing for them; it is
+#     not yet tested on the machine.
+#   - These two sockets belong to the request thread that calls these functions. The feeder
+#     worker sends from its own runspace, with one socket of its own (production-cycle plan
+#     step 3).
+# WARNING $true says the datagram LEFT this PC, nothing more. The boards acknowledge nothing, and
+# a datagram sent to a subnet with no live port is lost without an error, which is why the head
+# board's commands ask Get-HeadBoardProblem first and the gantry board's Get-BoardPortProblem. A
+# stop asks neither: it is never refused, and sends whatever the answer.
+#
+# ⚠⚠ None of this is a safety function: it spares each of a stop's board frames a socket of its
+# own and changes nothing about what they reach. The standing residuals are unchanged: the
+# E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and
+# no guard interlock; no controller or drive enforces a travel limit (the soft limits live only
+# in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so
+# a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the
+# effect of 106r is unproven).
+$script:headUdp = $null
+$script:gantryUdp = $null
+$script:headUdpError = ""
+$script:gantryUdpError = ""
+# The head board's UDP port. A test points it at a private loopback port; nothing else changes it.
+$headPort = 2000
+
 function Send-Head-Udp([string]$cmd) {
     try {
-        $udp = New-Object System.Net.Sockets.UdpClient
-        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($HeadIp), 2000)
+        $port = 2000
+        if ($script:headPort) { $port = [int]$script:headPort }
+        if ($null -eq $script:headUdp) { $script:headUdp = New-Object System.Net.Sockets.UdpClient }
+        $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($HeadIp), $port)
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($cmd)
-        $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
-        $udp.Close()
+        [void]$script:headUdp.Send($bytes, $bytes.Length, $ep)
         return $true
     } catch {
+        # The .NET reason, not PowerShell's "Exception calling Send" around it, on one line.
+        $e = $_.Exception
+        if ($null -ne $e.InnerException) { $e = $e.InnerException }
+        $script:headUdpError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+        # Not trusted again: the next frame to the head board makes a new socket.
+        if ($null -ne $script:headUdp) { try { $script:headUdp.Close() } catch { } }
+        $script:headUdp = $null
         return $false
     }
 }
@@ -809,13 +861,20 @@ function Send-Gantry-Udp([string]$cmd) {
         # has pointed both at a private loopback port.
         $gantryPort = 1000
         if ($null -ne $feederSync -and $feederSync.gantryPort) { $gantryPort = [int]$feederSync.gantryPort }
-        $udp = New-Object System.Net.Sockets.UdpClient
+        # The board's one socket (see "UDP Communication helpers").
+        if ($null -eq $script:gantryUdp) { $script:gantryUdp = New-Object System.Net.Sockets.UdpClient }
         $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($GantryIp), $gantryPort)
         $bytes = [System.Text.Encoding]::ASCII.GetBytes($cmd)
-        $udp.Send($bytes, $bytes.Length, $ep) | Out-Null
-        $udp.Close()
+        [void]$script:gantryUdp.Send($bytes, $bytes.Length, $ep)
         return $true
     } catch {
+        # The .NET reason, not PowerShell's "Exception calling Send" around it, on one line.
+        $e = $_.Exception
+        if ($null -ne $e.InnerException) { $e = $e.InnerException }
+        $script:gantryUdpError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+        # Not trusted again: the next frame to the gantry board makes a new socket.
+        if ($null -ne $script:gantryUdp) { try { $script:gantryUdp.Close() } catch { } }
+        $script:gantryUdp = $null
         return $false
     }
 }
@@ -1007,6 +1066,10 @@ if ($null -ne $journalSync) { $journalSync.feeder = $feederSync }
 # Returns $true once the stroke is queued, and $false, having sent and queued nothing, while
 # the feeders are halted by a stop (until the next arm). The halt is read under the queue lock,
 # with the first frame sent under it too, so no stroke can start after Clear-FeederQueue's.
+# Also $false, with nothing queued, when the first frame could not be sent (production-cycle
+# plan step 4): the stroke goes no further, so its "q" can never follow a rest frame this PC
+# failed to send, and /api/feeder/advance can say the command was not delivered without a
+# stroke still running behind that answer. Until then the stroke was queued all the same.
 function Add-FeederStroke([int]$fd, [int]$intervalMs) {
     $off = "01" + $fd + "k"
     $on  = "01" + $fd + "q"
@@ -1018,15 +1081,20 @@ function Add-FeederStroke([int]$fd, [int]$intervalMs) {
         $t0 = [datetime]::UtcNow
         # Unfinished from now: Test-FeederAtRest answers $null until the worker's last "k".
         if ($null -ne $feederSync.restAt) { $feederSync.restAt.Remove($fd) }
-        $stroke = [pscustomobject]@{ gap = $intervalMs; qAt = $null; failed = (-not $firstSent) }
-        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd; stroke = $stroke; last = $false })
-        [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd; stroke = $stroke; last = $true })
+        if ($firstSent) {
+            $stroke = [pscustomobject]@{ gap = $intervalMs; qAt = $null; failed = $false }
+            [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds($intervalMs);       cmd = $on;  feeder = $fd; stroke = $stroke; last = $false })
+            [void]$feederSync.queue.Add([pscustomobject]@{ due = $t0.AddMilliseconds(2 * $intervalMs);   cmd = $off; feeder = $fd; stroke = $stroke; last = $true })
+        }
     } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
     # Counted for the journal: a stroke COMMANDED, never one seen to advance the tape (the
-    # gantry board acknowledges nothing), and the first frame when it could not be sent; the
-    # worker counts the other two.
+    # gantry board acknowledges nothing), and the first frame when it could not be sent, which
+    # leaves no stroke to count; the worker counts the other two.
+    if (-not $firstSent) {
+        Add-JournalCount ("feeder:" + $fd) "send_errors"
+        return $false
+    }
     Add-JournalCount ("feeder:" + $fd) "strokes_cmd"
-    if (-not $firstSent) { Add-JournalCount ("feeder:" + $fd) "send_errors" }
     return $true
 }
 
@@ -1047,7 +1115,13 @@ function Clear-FeederQueue {
         foreach ($e in $feederSync.queue) { if ($feeders -notcontains $e.feeder) { $feeders += $e.feeder } }
         $feederSync.queue.Clear()
     } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
-    foreach ($fd in $feeders) { Send-Gantry-Udp ("01" + $fd + "k") | Out-Null }
+    # A rest frame whose send fails is sent once more, through the new socket the failure left
+    # (production-cycle plan step 4): it is idempotent, and a stop must not lose it to a kept
+    # socket gone bad. A stroke's own frames are never sent twice.
+    foreach ($fd in $feeders) {
+        $rest = "01" + $fd + "k"
+        if (-not (Send-Gantry-Udp $rest)) { [void](Send-Gantry-Udp $rest) }
+    }
     return $feeders
 }
 
@@ -2180,14 +2254,17 @@ function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
     # 1) ZMC: RAPIDSTOP all axes (incl. buffered moves), drop Y2 link, remove enable.
     Enter-SafeState "Software STOP"
     # 2) Gantry board: the vendor's X / Y jog-stop frames (udp-protocol.md §10.21).
-    Send-Gantry-Udp "101n" | Out-Null
-    Send-Gantry-Udp "102n" | Out-Null
+    #    Each stop frame whose send fails is sent once more, through the new socket the failure
+    #    left: they are idempotent, so a kept socket gone bad costs the stop none of them (see
+    #    "UDP Communication helpers"). No other frame is ever sent twice.
+    if (-not (Send-Gantry-Udp "101n")) { [void](Send-Gantry-Udp "101n") }
+    if (-not (Send-Gantry-Udp "102n")) { [void](Send-Gantry-Udp "102n") }
     # 3) 106r to BOTH boards: the vendor's limit-alarm stop (smt_link::udp
     #    SOFT_STOP_BOTH_BOARDS). Read from context, not from a capture, so it is sent
     #    alongside the jog stops, never instead of them. Vacuum is left as it is, so held
     #    parts are not dropped onto the board.
-    Send-Gantry-Udp "106r" | Out-Null
-    Send-Head-Udp "106r" | Out-Null
+    if (-not (Send-Gantry-Udp "106r")) { [void](Send-Gantry-Udp "106r") }
+    if (-not (Send-Head-Udp "106r")) { [void](Send-Head-Udp "106r") }
     $machineState.homing_active = $false
     $machineState.last = "SOFTWARE STOP: ZMC axes stopped and disabled; 101n/102n and 106r sent to the gantry board, 106r to the head board. " +
         "WARNING: 106r is inferred, not proven - use the E-stop if anything keeps moving."
@@ -2731,12 +2808,15 @@ while ($listener.IsListening) {
             $response.Close()
         }
 
-        # Refuse an action with a message the UI shows, and the current state.
-        function Send-Refusal([string]$msg) {
+        # Refuse an action with a message the UI shows, and the current state. $code, when given,
+        # is the refusal's stable code, answered as "code" beside the English text; the journal
+        # derives the same cause from that text (journal_store.REFUSAL_RULES).
+        function Send-Refusal([string]$msg, [string]$code = "") {
             $machineState.last = "REFUSED: $msg"
             $obj = @{}
             foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
             $obj.error = $msg
+            if ($code) { $obj.code = $code }
             # Recorded before the answer goes out, so a refusal whose answer fails (the page
             # went away) is still recorded, followed by the server.exception of that failure.
             Write-Journal "refusal" $msg
@@ -2775,6 +2855,29 @@ while ($listener.IsListening) {
         function Test-HeadReachable {
             $why = Get-HeadBoardProblem
             if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
+            return $true
+        }
+
+        # The same for the gantry board's own commands: the feeders, the pump, the conveyor, the
+        # clamp, the rail width and its parameter push (production-cycle plan step 4). Until then
+        # they checked neither this nor what Send-Gantry-Udp answered, so a dead :1000 link
+        # looked like success. Refused with the code gantry_not_delivered and nothing sent when
+        # this PC has no live port on the board's network; each route also refuses, saying what
+        # did leave, when a frame cannot be sent. Only this PC's port is checked: whether the
+        # gantry board answers ping is not recorded anywhere, and it acknowledges nothing, so a
+        # frame that left may still be lost. A failed check is not evidence of a dead link. The
+        # camera lamp keeps its own check, and no stop is ever refused: Clear-FeederQueue and
+        # the stops send regardless.
+        # ⚠ A refusal here is not a safety function, and a command let through is one that LEFT
+        # this PC, never one the board is known to have taken. The standing residuals are
+        # unchanged: the E-stop is single-channel and needs a person; there is no external
+        # device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel
+        # limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected;
+        # the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop
+        # is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+        function Test-GantryBoardReachable {
+            $why = Get-BoardPortProblem $GantryIp
+            if ($why) { Send-Refusal ("Gantry board command not delivered: " + $why + ". Nothing was sent.") "gantry_not_delivered"; return $false }
             return $true
         }
 
@@ -3689,9 +3792,22 @@ while ($listener.IsListening) {
         # may have no speed. 10666r and 10187k have no decoded meaning.
         if ($urlPath -eq "/api/gantry-board/init") {
             if (-not (Test-Armed)) { continue }
+            if (-not (Test-GantryBoardReachable)) { continue }
             $frames = @("10666r", "5111333S", "5213500S", "6110S", "6210S", "7150S", "7250S", "73400S",
                         "74800S", "815S", "825S", "91900S", "92900S", "10187k")
-            foreach ($f in $frames) { Send-Gantry-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
+            # The first frame that cannot be sent ends the push: the rest, 10187k among them
+            # (no decoded meaning), stay unsent, and the board counts as not initialised.
+            $initSent = 0
+            foreach ($f in $frames) {
+                if (-not (Send-Gantry-Udp $f)) { break }
+                $initSent++
+                Start-Sleep -Milliseconds 8
+            }
+            if ($initSent -lt $frames.Count) {
+                $machineState.gantry_board_init = $false
+                Send-Refusal ("Gantry board command not delivered: this PC could not send parameter frame " + ($initSent + 1) + " of " + $frames.Count + " (" + $frames[$initSent] + ": " + $script:gantryUdpError + "). The " + $initSent + " before it left this PC and the rest were not sent; send the parameters again once the link is back.") "gantry_not_delivered"
+                continue
+            }
             $machineState.gantry_board_init = $true
             $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
             # The frames COMMANDED: the gantry board acknowledges nothing and keeps none of it
@@ -3705,7 +3821,9 @@ while ($listener.IsListening) {
         # A feeder outside 1..80, an interval outside 10..500 ms (80 when none is given) and a
         # stroke while a stop has halted the feeders are refused, and nothing is sent. Until
         # 2026-10-19 a feeder outside 1..80 was answered as if nothing were wrong, and any
-        # interval was taken.
+        # interval was taken. So is a stroke the gantry board cannot be sent
+        # (gantry_not_delivered, Test-GantryBoardReachable), which until plan step 4 was
+        # answered as advancing.
         if ($urlPath -eq "/api/feeder/advance") {
             if (-not (Test-Armed)) { continue }
             $fdText = [string]$request.QueryString["id"]
@@ -3729,8 +3847,13 @@ while ($listener.IsListening) {
             # handler returns at once and the gantry can travel across the stroke.
             # It also means /api/stop stays answerable while a feeder is advancing,
             # which it was not while this slept.
+            if (-not (Test-GantryBoardReachable)) { continue }
             if (-not (Add-FeederStroke $fd $interval)) {
-                Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
+                if ($feederSync.halt) {
+                    Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
+                } else {
+                    Send-Refusal ("Gantry board command not delivered: this PC could not send 01" + $fd + "k (" + $script:gantryUdpError + "), so the stroke was not queued. Nothing was sent.") "gantry_not_delivered"
+                }
                 continue
             }
             $machineState.last = "Feeder $fd advancing (interval $interval ms; stroke runs in the background, overlapping gantry travel)"
@@ -3747,7 +3870,11 @@ while ($listener.IsListening) {
             # this polarity (reset sends 10188q as "on"). Unresolved - verify on the machine.
             $letter = if ($state -eq 1) { "k" } else { "q" }
             $cmd = "10188" + $letter
-            Send-Gantry-Udp $cmd
+            if (-not (Test-GantryBoardReachable)) { continue }
+            if (-not (Send-Gantry-Udp $cmd)) {
+                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                continue
+            }
             $machineState.pump = ($state -eq 1)
             $machineState.last = "Main Vacuum Pump: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
             Send-Json $machineState
@@ -3759,7 +3886,11 @@ while ($listener.IsListening) {
             if (-not (Test-Armed)) { continue }
             $dir = $request.QueryString["dir"].ToLower()
             $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
-            Send-Gantry-Udp $cmd
+            if (-not (Test-GantryBoardReachable)) { continue }
+            if (-not (Send-Gantry-Udp $cmd)) {
+                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                continue
+            }
             $machineState.last = "Conveyor: Manual Board " + $dir.ToUpper() + " (Cmd: $cmd)"
             Send-Json $machineState
             continue
@@ -3769,9 +3900,18 @@ while ($listener.IsListening) {
         if ($urlPath -eq "/api/clamp") {
             if (-not (Test-Armed)) { continue }
             # HaRbhix5G: 10182k then 10182q
-            Send-Gantry-Udp "10182k"
+            if (-not (Test-GantryBoardReachable)) { continue }
+            if (-not (Send-Gantry-Udp "10182k")) {
+                Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                continue
+            }
             Start-Sleep -Milliseconds 60
-            Send-Gantry-Udp "10182q"
+            # Half a press: what the cylinder does on 10182k alone is not known, so the clamp's
+            # state is left as it was, and the message says how to finish the pair.
+            if (-not (Send-Gantry-Udp "10182q")) {
+                Send-Refusal ("Gantry board command not delivered: 10182k left this PC but 10182q could not be sent (" + $script:gantryUdpError + "), so the clamp output may be left on 10182k. Press the clamp again once the link is back.") "gantry_not_delivered"
+                continue
+            }
             $machineState.clamp = -not $machineState.clamp
             $machineState.last = "PCB Clamp Cylinder toggled (Cmd: 10182k/q)"
             Send-Json $machineState
@@ -3784,7 +3924,12 @@ while ($listener.IsListening) {
             $deltaMm = [double]($request.QueryString["delta_mm"])
             $steps = [int][Math]::Round($deltaMm * 400.0) # 400 steps/mm from run-parameter
             $cmd = "10" + $steps + "B"
-            Send-Gantry-Udp $cmd
+            if (-not (Test-GantryBoardReachable)) { continue }
+            # A relative move: never sent twice, so a frame that failed is reported, not retried.
+            if (-not (Send-Gantry-Udp $cmd)) {
+                Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
+                continue
+            }
             $machineState.last = "Rail width adjust: $deltaMm mm ($steps steps, Cmd: $cmd)"
             Send-Json $machineState
             continue
@@ -4363,6 +4508,9 @@ Write-Journal "server.stop" "The server's request loop ended." @{ suppressed = (
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}
 try { $feederRunspace.Close() } catch {}
+# The two board sockets, last used by the request loop above.
+try { if ($null -ne $script:headUdp) { $script:headUdp.Close() } } catch {}
+try { if ($null -ne $script:gantryUdp) { $script:gantryUdp.Close() } } catch {}
 
 if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
     [ZmcHardware]::ZMC_Close($zmcHandle) | Out-Null

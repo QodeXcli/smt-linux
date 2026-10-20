@@ -2027,6 +2027,20 @@ proven to reach the head board's Z lifts.
   The STOP answer was 423 ms after the press in park X, so it comes some hundreds of milliseconds after
   the press, not within 200 ms. The timing
   constant is not changed here; this is an owner decision if the answer is to come sooner.
+  The 2026-10-19 review adds order checks: in each STOP case the board stop frames go before `RAPIDSTOP(2)`, and
+  `RAPIDSTOP(2)` goes before `WDOG=0` (by position in the sent list), with one `Start-Sleep` of 300 ms between the
+  two sends, read from the stop core's source. The 200 ms and 1.5 s limits are asserted in the simulator, and the
+  device test list is still to be written, so they are not yet measured on the machine. The first-board-frame limit
+  went over 200 ms in some runs on this host: at 214.5 ms in one run of the HEAD test on a copy of the 65efa7c server,
+  and at 871.8 and 950.2 ms in two more runs there (scratchpad logs `run_waits_head_on_65.txt`, `rep65_3.txt`,
+  `headtests_test_stop_during_waits_on_65.txt`); and at 243.8 and 202.9 ms on a copy of the repaired tree in two of
+  three back-to-back runs (scratchpad logs `ab-logs/final.1.log`, `ab-logs/final.2.log`). No scratchpad log names a
+  cause, so none is stated here. Of the runs above, only the 202.9 ms run has a recorded overlap: another run's output
+  (scratchpad `probe_tick.log`) was written inside its window. The logs do not record what else ran during the others,
+  so this entry does not call them serial or non-serial. They were not reproduced by the serial run of 2026-10-20
+  (scratchpad `serial2026-10-20_waits.log`: 41.8 ms for the same check, and no first board frame above 117 ms), by a run
+  made alone for this repair (scratchpad `fix_waits_run.txt`: 42.5 ms for the same check), or by the verifier's three
+  reruns (scratchpad `flake_waits_1.txt` to `flake_waits_3.txt`: 42.8 to 43.2 ms for the same check).
 - A park or bottom-camera move stopped by a STOP does not raise the nozzles. The stop does not raise
   Z (its design: `docs/SAFETY-RESIDUALS.md`, 2026-10-19 entries of production-cycle step 5).
 
@@ -2164,14 +2178,19 @@ rewritten: this entry, the commit body and the corrections above carry the chang
   the journal files as a homing failure.
 
 ### What changed
-- **Superseded, not run.** A state-changing request queued before a STOP or a disarm is answered
-  `Superseded by a STOP that arrived after it - nothing was done.` and is not run. It is recorded as a
-  `refusal` with cause `refusal_other`, because no rule names that text. A read-only request (a GET
-  outside `/api/`, and `/api/status`) stays queued. A STOP or disarm goes ahead of the queued requests,
-  behind the STOPs already queued (`Add-WaitingRequest`).
+- **Refused, not run: superseded or busy.** A state-changing request queued before a STOP or a disarm is
+  refused, and nothing it asks for runs. Which refusal it gets depends on where the STOP is when the request
+  is taken. If the STOP is taken while the request is still in the queue (the drain takes both from the
+  listener in one batch, for example), the request is answered `Superseded by a STOP that arrived after it -
+  nothing was done.` (`Add-WaitingRequest`). If a wait takes the request while the STOP is still in the
+  listener, the request is answered `Busy: the gantry is <what>. Only STOP is served until it finishes.`: a
+  wait takes one listener request per check, so the STOP is taken at the next check and served there. Both
+  refusals are recorded as a `refusal`; the superseded text has cause `refusal_other`, because no rule names
+  it. The superseding rule does not refuse a read-only request (a GET outside `/api/`, and `/api/status`): it
+  stays queued. A STOP or disarm goes ahead of the queued requests, behind the STOPs already queued.
 - **The listener is read first.** Before the queue is checked, the listener's completed request is
-  taken, one per check. That happens in the drain before each request it serves (up to 32 queued), and in
-  each wait check (`Test-StopRequested`, which also serves the STOP). A STOP that has arrived is
+  taken. The drain takes every request that has completed, up to 32 queued, before each request it serves
+  (`Test-QueuedRequest`); each wait check takes one (`Test-StopRequested`, which also serves the STOP). A STOP that has arrived is
   therefore queued ahead of the requests it supersedes, and is served on the first check after it arrives.
 - **The waits check for STOP first.** `Wait-IdleServingStop` checks the queue before each `?IDLE` poll,
   and again after an idle answer, before its caller moves. The poll gets 100 ms, not 1000 ms
@@ -2189,6 +2208,12 @@ rewritten: this entry, the commit body and the corrections above carry the chang
 - **The 500 follows the cycle-fault stop** (plan step 7's order), when a run is active.
 - **The tick and the listener record their own identity**: route `tick`, or `listener`, and request number
   0, restored afterwards. The pass sleeps 50 ms only when the queue is empty.
+- **A listener failure in a wait's take is the listener's.** `Test-StopRequested` guarded its take with no
+  `try`, so a failure there was raised into the park, bottom-camera move or purge that was waiting, and was
+  recorded under that request's route. It is now caught as the drain's and the tick's failures are: recorded
+  as route `listener`, request number 0, and the wait goes on to its next check and its own timeout.
+  `scripts/test_stop_during_waits.ps1` injects one failure during a park and checks the record and that the
+  park ends `Parked at`.
 - **The clamp and the gantry-board init state their bounds** in their comments: one 60 ms sleep, and at
   most 14 frames 8 ms apart.
 - **The homing text is used only by the homing waits.** A park, a camera move or a purge gets
@@ -2202,8 +2227,20 @@ rewritten: this entry, the commit body and the corrections above carry the chang
   a long handler with ten polls queued, `[slow status, jog, STOP]`, and a jog with no STOP. Six of its
   checks fail on `57c5677`. `scripts/test_stop_during_waits.ps1` now times park Y and the bottom camera as
   well as park X, asserts that no Y move follows an X STOP, checks that the blow is registered when its
-  opening frame leaves, and tests a ZMC that is silent on `?IDLE` with the wait's 100 ms poll.
-  `scripts/test_stop_core.ps1` pins the three busy texts and the purge's refusal text in the page's table.
+  opening frame leaves, and tests a ZMC that is silent on `?IDLE` with the wait's 100 ms poll. It also checks
+  a cross-origin STOP and a cross-site request during a park (403, nothing sent), a STOP between the park's
+  legs, between the bottom camera's move and its light, and between the light and the nozzle's Z move, a STOP
+  in the idle poll with no Y leg, and the listener failure above, in every check for a whole park and for a whole
+  bottom-camera move, each of which must run out its own limit (30 s and 20 s) and enter the safe state. Those two
+  cases add about 51 s to each run of the test (the park 30.3 to 30.5 s, the move 20.3 to 20.7 s, in the runs that
+  printed their durations). Only the lower bound of each limit is asserted; neither case asserts an upper bound.
+  `scripts/test_main_loop_tick.ps1` checks the call order: the cycle-fault stop is entered before the 500 answer is
+  started, by the stub's own flag; and a slow status poll's watch served no STOP, because the STOP queued with it
+  is served first. The stop's `safe_state` record is written inside the real `Invoke-Stop`, which that
+  file replaces, so the record is not checked there. `scripts/test_stop_core.ps1` checks that record (once per stop,
+  with the caller's cause) for the other causes, such as `move_timeout`; no test runs the `cycle_fault` cause.
+  `scripts/test_stop_core.ps1` pins the three busy
+  texts and the purge's refusal text in the page's table.
 
 ### Decisions taken in the review, awaiting the owner's confirmation
 - **(a) A disarm taken in a wait is a software stop.** A disarm (`/api/arm` with `on` not `1`) taken by a
@@ -2220,7 +2257,10 @@ rewritten: this entry, the commit body and the corrections above carry the chang
 ### ⚠ Residuals
 - ⚠ **A wait takes one request from the listener per check.** A STOP that arrives behind a backlog in the
   listener is read after the requests ahead of it, one per check (every 10 ms, or per wait poll). This code
-  does not bound that time.
+  does not bound that time. In the simulator, where the ZMC answers at once, a check came about every 10.9 to 12.7 ms
+  (measured: the every-check park case wrote one record per check, 2397 to 2779 of them in 30 s, over 27 runs;
+  see the journal paragraph below). The real ZMC's answer time is not measured. When a silent ZMC holds each poll to
+  its 100 ms timeout, a check comes about every 110 ms (by that arithmetic, not measured).
 - ⚠ **The queue holds at most 32 requests** (`readyMax`). The drain reads nothing more from the listener while
   the queue is full, so a STOP behind more than 32 requests is read when the queue has room.
 - ⚠ **A handler that does not watch for STOP still holds the server's one thread until it returns.** A STOP
@@ -2236,6 +2276,36 @@ rewritten: this entry, the commit body and the corrections above carry the chang
   is unproven.
 - ⚠ **`106r` is still unproven**, and no software stop is known to reach a head Z lift.
 - ⚠ **Nothing a stop sends is acknowledged.** A frame "sent" left this PC, nothing more.
+- ⚠ **While the listener keeps failing, a wait cannot take a STOP.** A failed take is recorded at each check
+  (about every 10 ms) and the wait goes on. No STOP can be read until the listener recovers. The park and the
+  bottom-camera move end at their own 30 s and 20 s timeouts, which enter the safe state; the purge ends after
+  its own pulse. This is a new way for a STOP to be late, and it is not bounded here. A STOP already in the queue
+  is not affected: `Test-StopRequested` serves the head of the queue after a failed take, one request per check, so a
+  queued STOP is served when it reaches the head, and a STOP is queued ahead of the requests it supersedes. Any other
+  queued request is refused busy, or answered if it is a status poll.
+  **The journal volume is not bounded either.** Each failed take queues one `server.exception` record (route
+  `listener`, request number 0) with no `Test-JournalRate` gate, so there is one record per check. A check comes at
+  least every 10 ms, so a 30 s wait writes at most about 3000 of them, and about 270 when each ZMC poll runs to its
+  100 ms timeout. Once the journal queue holds 20 000 records, a `server.exception` is dropped and counted in a
+  `log.gap` line instead. `scripts/test_stop_during_waits.ps1` checks one record per failed check over four checks.
+  Over 27 runs of the repaired file on 2026-10-19 and 2026-10-20: the 26 logs of the scratchpad's `runs`, `final-logs`
+  and `ab-logs` directories and of `final_waits_run1.log` to `final_waits_run3.log`, the verifier's `verify_runner.txt`,
+  `flake_waits_1.txt` to `flake_waits_3.txt` and `v_flake_waits_1.txt` to `v_flake_waits_3.txt`, the serial run
+  `serial2026-10-20_waits.log`, and the run made alone for this repair, `fix_waits_run.txt`. One of them is a run against
+  a mutated server (`runs/waits_mutant_a2.txt`). Over those runs the every-check park case wrote 2397 to 2779 such
+  records, and the every-check bottom-camera move wrote 1693 to 1857, one per failed check. The durations, 30.3 to 30.5 s
+  and 20.3 to 20.7 s, are from the 14 runs that printed them. Each count is below the 3000 bound above.
+  The standing residuals are unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
+- ⚠ **The 200 ms and 1.5 s limits are asserted in the simulator, and the device test list is still to be written.**
+  `scripts/test_stop_during_waits.ps1` asserts them on the simulated clock, which is a stopwatch in that test and reads
+  the real clock, with stub sends under PowerShell 7 in a sandbox. They are not yet measured on the machine, because the
+  device test list that would measure them is still to be written.
+- ⚠ **A delay that changes no frame or order is caught only by the first-frame limit.** Mutant M7, a 400 ms sleep before
+  the bottom camera's check before the light, changes no frame and no order, so the order checks pass. On a scratch copy
+  it failed on the restored 200 ms limit: its first board stop frame was 402.5 ms after the press and RAPIDSTOP(2) 402.8 ms
+  (scratchpad log `mut_M7.txt`, 2026-10-20), and in an earlier run 403.2 ms and 403.5 ms (scratchpad `mut_M7_run.txt`); the
+  mutant's three lines are in `mut_M7_new.txt`, and both runs' summaries read `failures: 2`. An earlier reading of 402.3 ms,
+  taken before the limits were restored, is not kept: its log was overwritten.
 - ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is no external
   device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft
   limits live only in this host); racking (Y1 against Y2) is undetected; a Z height is a belief.

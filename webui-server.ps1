@@ -2579,7 +2579,14 @@ function Get-ReadyRequests([int]$waitMs) {
 # and the state-changing requests that arrived before it are refused as superseded. A request the main loop
 # took earlier and has not served yet is answered here, in its turn: it was waiting before this wait began.
 function Test-StopRequested {
-    [void](Take-OneCompletedRequest)
+    # A listener failure in the take is the listener's, not the waiting request's: it is recorded as route
+    # listener with request number 0, as the drain's and the tick's are, and the wait goes on. While the
+    # listener keeps failing no STOP can be taken; each check records the failure again, and the wait ends at
+    # its own timeout or, for the purge, its pulse. ⚠ Not a safety function. Standing residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
+    try { [void](Take-OneCompletedRequest) } catch {
+        $listenerError = $_
+        Write-JournalOutsideRequest "listener" { Write-JournalException $listenerError "" "" }
+    }
     if ($null -eq $script:readyRest -or $script:readyRest.Count -eq 0) { return $false }
     $ctx = $script:readyRest[0]
     $script:readyRest.RemoveAt(0)

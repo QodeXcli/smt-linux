@@ -1251,7 +1251,7 @@ A code is attached to an event only where the code means that event exactly:
 
 | event | code | why |
 |---|---|---|
-| `stop.software` with `data.via` = `api/stop` or `homing_watch_stop` | 902 `OperatorStopRequest` | "the operator pressed the software stop in the UI": the STOP button, served by `/api/stop` or, during homing, by the homing watch |
+| `stop.software` with `data.via` = `api/stop` or `homing_watch_stop` | 902 `OperatorStopRequest` | "the operator pressed the software stop in the UI": the STOP button, served by `/api/stop` or, while a homing search, a park, a bottom-camera move or a purge is waiting, by that wait (recorded as the homing watch; item (2) of the review of steps 6 and 7 above) |
 | `safe_state` with cause `following_error` | 203 `AxisFollowingError` | the dormant encoder following-error safe state |
 | every other event, every `zmc.*` event included | none | no contract code means it exactly |
 

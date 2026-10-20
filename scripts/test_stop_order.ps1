@@ -3,9 +3,14 @@
 # taken from webui-server.ps1 and run over a real HttpListener on localhost:18745. The handlers of
 # /api/arm, /api/datum/reset, /api/feeder/advance, /api/jog and /api/stop are the server's own, and
 # their own Test-Armed is the real one. What they would send to the controllers is stood in for by
-# recorders, so nothing reaches hardware. Checked: a state-changing request that arrived before a
-# STOP is refused as superseded and is not run (arm, reset, feeder advance, disarm, jog); a STOP
-# queued behind a long handler is served while requests are still queued behind that handler; a
+# recorders, so nothing reaches hardware. The gantry board's and the head board's send functions (Send-Gantry-Udp,
+# Send-Head-Udp) and the ZMC's call (Zmc-Exec, the only path to ZMC_Execute) are replaced too, so no frame is sent
+# through them and no ZMC command is sent. The feeder worker runspace is started only by the server's own top level, which this test does not run, so
+# no socket of its own sends. The last check fails if any of them recorded a frame or command, so a handler that
+# transmitted through them would be seen. Checked: a state-changing request that
+# arrived before a STOP is refused as superseded and is not run (arm, reset, feeder advance, jog). A disarm
+# is STOP-class (Test-IsStopRequest) and is served, not refused: case D shows an arm superseded by a later
+# disarm. A STOP queued behind a long handler is served while requests are still queued behind that handler; a
 # jog queued behind a long handler with no STOP is refused busy by that wait.
 #
 #   pwsh -NoProfile -File scripts/test_stop_order.ps1
@@ -64,6 +69,12 @@ function Test-SwitchHomeAvailable { return $true }
 function Get-HomingBlockers { return @() }
 function Test-GantryBoardReachable { return $true }
 function Add-FeederStroke([int]$fd, [int]$intervalMs) { [void]$script:served.Add('FEEDER-RUN'); return $true }
+# Every send to a controller is a recorder: the gantry board's and the head board's send functions, and the ZMC's call.
+# None of them sends a frame or calls the ZMC here, and the check after the loop fails if any of them was called.
+$script:transmitted = New-Object System.Collections.ArrayList
+function Send-Gantry-Udp([string]$c) { [void]$script:transmitted.Add("GANTRY:" + $c); return $true }
+function Send-Head-Udp([string]$c) { [void]$script:transmitted.Add("HEAD:" + $c); return $true }
+function Zmc-Exec([string]$c) { [void]$script:transmitted.Add("ZMC:" + $c); return "" }
 # The tick: it holds the pass while the client queues requests together, and it stops the listener
 # after 30 s, which is a failure; the client stops it when it is done.
 function Invoke-MachineTick {
@@ -156,7 +167,7 @@ $client = {
         $tStop = $h.PostAsync("$base/api/stop", $null)
         $sync.E_stop = Answer $tStop
         $sync.E_slow = Answer $tSlow
-        $sync.E_polls = @($polls | ForEach-Object { Answer $_ }).Count
+        $sync.E_polls = @($polls | ForEach-Object { Answer $_ } | Where-Object { $_.code -eq 200 }).Count
         $sync.slow = $false
 
         # F. A jog, then STOP, queued behind a long handler: the jog arrived first, so it is refused as
@@ -237,5 +248,6 @@ Check ($sync.E_stop.code -eq 200 -and $sync.remainingAtStop -ge 3) "a STOP poste
 Check ($sync.E_slow.code -eq 200 -and $sync.E_polls -eq 10) "the status polls queued behind that handler are all answered 200 ($($sync.E_polls) of 10)" "queued polls: handler code $($sync.E_slow.code), answered $($sync.E_polls) of 10"
 Check ((Errored $sync.F_jog "Superseded by a STOP that arrived after it") -and $sync.F_stop.code -eq 200 -and $sync.F_slow.code -eq 200) "[slow status, jog, STOP]: the jog that arrived before the STOP is refused as superseded, not run and not refused busy" "[slow status, jog, STOP]: jog body [$($sync.F_jog.body)], STOP code $($sync.F_stop.code)"
 Check ((Errored $sync.G_jog "Busy: the gantry is") -and $sync.G_slow.code -eq 200) "[slow status, jog] with no STOP: the jog is refused busy by the wait, and is not run" "[slow status, jog]: jog body [$($sync.G_jog.body)], status code $($sync.G_slow.code)"
+Check ($script:transmitted.Count -eq 0) "no frame or ZMC command was sent in any case (the recorders saw none)" "frames or ZMC commands recorded, which must not happen in these cases: $(@($script:transmitted) -join ', ')"
 "failures: $fails"
 exit [int]($fails -ne 0)

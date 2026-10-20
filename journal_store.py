@@ -293,9 +293,9 @@ EVENT_KINDS = [
     # (below), or, with gantry.zmc_lost_stops false, only its own flags.
     # Production-cycle plan step 5: while gantry.zmc_lost_stops is true (the default), the server
     # first enters the safe state - for a lost connection, a ZMC not answering or its program
-    # running again, while the machine is armed or the gantry enabled (the restart check only while
-    # the datum is set, a gate that predates this change; an armed machine with no ZMC is disarmed
-    # at the next sync, 2026-10-20) - recorded as its own safe_state with cause zmc_lost,
+    # running again, while the machine is armed or the gantry enabled (the restart check while the
+    # datum is set or, from 2026-10-20, while armed; an armed machine with no ZMC is disarmed at the
+    # next sync) - recorded as its own safe_state with cause zmc_lost,
     # zmc_not_answering or zmc_restarted; that row is the stop, and the zmc.* row after it
     # (data.safe_state true) stays a warning, so it is counted once.
     ("zmc.connection_lost", "zmc", "warning", "ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),

@@ -117,6 +117,7 @@ function Zmc-Exec([string]$c) {
     }
     if ($c -like "MOVE(*" -and $script:dieAfterMoves -gt 0) { $script:dieAfterMoves--; if ($script:dieAfterMoves -eq 0) { $script:dieNext = $true } }
     if ($c -eq "RAPIDSTOP(2)") { $script:link = $script:linkAfterStop; return "" }
+    if ($c -eq "STOPTASK 0") { $script:task = "Task:0 Stopped"; return "" }
     if ($c -like "CONNECT(*") { $script:link = "1"; return "" }
     if ($c -eq "?LINK_AXIS(2)") { return $script:link }
     if ($c -match '^\?(DPOS|MPOS)\(\d\)$') { return "0" }
@@ -432,6 +433,89 @@ $gantryCfg.zmc_lost_stops = $false
 $script:task = "Task:0 Running"
 $r = Invoke-Case { Sync-Hardware-State }
 Check ($r.begin -lt 0 -and $machineState.armed -and -not $machineState.datum_set -and (Test-Nothing $r.out) -and $machineState.last -like "ZMC program restarted (controller reboot?) - datum cleared*") "zmc_lost_stops false, program restarted: no stop, armed left, the old text"
+
+# The restart check also watches an armed machine with no datum (the owner's choice, card of 2026-10-20
+# 03:21 UTC, option "فقط مسلح"). Arm stops the controller's program when the Y2 ratio is verified (Enable-Drives,
+# STOPTASK 0), so with the ratio verified a program running while armed started after the arm: the stop, the
+# disarm, and one zmc.program_restarted row after its safe_state.
+Reset-Case
+$machineState.datum_set = $false
+$script:task = "Task:0 Running"
+$r = Invoke-Case { Sync-Hardware-State }
+$p = Get-StopProblems $r "zmc_restarted" $true
+$z = @($script:journal | Where-Object { $_.kind -eq "zmc.program_restarted" })
+Check ($p.Count -eq 0 -and (Test-Nothing $r.out) -and @($r.console | Where-Object { $_ -like "*ZMC program running again*" }).Count -eq 1 -and $z.Count -eq 1 -and $z[0].data.safe_state -eq $true -and $r.safe.Count -eq 1 -and [array]::IndexOf(@($script:journal), $z[0]) -gt [array]::IndexOf(@($script:journal), $r.safe[0]) -and -not $machineState.armed -and $machineState.last -like "SAFE STATE: ZMC program restarted*") "armed with no datum, program restarted: the stop, cause zmc_restarted, disarmed, one zmc.program_restarted after its safe_state"
+Show-Problems $p $r
+# A guard against over-triggering: it passes with the restart branch removed, so it does not show that the gate
+# opens (the armed cases above do).
+# The same program still running at a second sync, now disarmed with no datum: nothing more is stopped,
+# sent or recorded.
+$jBefore = $script:journal.Count
+$script:log.Clear()
+$r2 = Invoke-Case { Sync-Hardware-State }
+$sent2 = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
+Check ($r2.begin -lt 0 -and $sent2.Count -eq 0 -and (Test-Nothing $r2.out) -and $script:journal.Count -eq $jBefore) "the same program at a second sync, disarmed with no datum: no stop, nothing sent, nothing recorded"
+
+# gantry.zmc_lost_stops false: an armed machine with no datum and the program running is not stopped, and
+# nothing is recorded at either sync, so the row is not repeated at every poll.
+Reset-Case
+$gantryCfg.zmc_lost_stops = $false
+$machineState.datum_set = $false
+$machineState.gantry_enabled = $false
+$script:task = "Task:0 Running"
+$r = Invoke-Case { Sync-Hardware-State }
+$r2 = Invoke-Case { Sync-Hardware-State }
+$sentF = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
+Check ($r.begin -lt 0 -and $r2.begin -lt 0 -and $sentF.Count -eq 0 -and (Test-Nothing $r.out) -and (Test-Nothing $r2.out) -and $script:journal.Count -eq 0 -and $machineState.armed -and -not $machineState.gantry_enabled) "zmc_lost_stops false, armed with no datum, program running: no stop, nothing sent or recorded at either sync, armed left"
+
+# A guard against over-triggering, as the two above: it passes with the restart branch removed.
+# Disarmed with no datum and the vendor's program running, as at every boot: not a restart, and nothing is
+# recorded or sent at any sync.
+Reset-Case
+$machineState.armed = $false
+$machineState.gantry_enabled = $false
+$machineState.datum_set = $false
+$script:task = "Task:0 Running"
+$r = Invoke-Case { Sync-Hardware-State }
+$r2 = Invoke-Case { Sync-Hardware-State }
+$sentB = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
+Check ($r.begin -lt 0 -and $r2.begin -lt 0 -and $sentB.Count -eq 0 -and (Test-Nothing $r.out) -and (Test-Nothing $r2.out) -and $script:journal.Count -eq 0 -and -not $machineState.armed) "disarmed, no datum, the vendor's program running at boot: no stop, nothing sent or recorded at either sync"
+
+# Armed with the gantry off and no datum, the program running, flag true: the armed term alone opens the gate.
+# The earlier armed cases all had the drives on. Reset-Case sets gantry_enabled true, so it is cleared here.
+Reset-Case
+$machineState.gantry_enabled = $false
+$machineState.datum_set = $false
+$script:task = "Task:0 Running"
+$r = Invoke-Case { Sync-Hardware-State }
+$p = Get-StopProblems $r "zmc_restarted" $true
+$z = @($script:journal | Where-Object { $_.kind -eq "zmc.program_restarted" })
+Check ($p.Count -eq 0 -and (Test-Nothing $r.out) -and $z.Count -eq 1 -and $z[0].data.safe_state -eq $true -and $r.safe.Count -eq 1 -and [array]::IndexOf(@($script:journal), $z[0]) -gt [array]::IndexOf(@($script:journal), $r.safe[0]) -and -not $machineState.armed) "armed with the gantry off and no datum, program restarted: the stop, cause zmc_restarted, disarmed, one zmc.program_restarted after its safe_state"
+Show-Problems $p $r
+
+# Datum set, disarmed and the gantry off, the program restarted, flag true: the datum term alone opens the gate.
+# Nothing is stopped (not armed, not enabled); the datum is cleared and one row is recorded with safe_state false.
+Reset-Case
+$machineState.armed = $false
+$machineState.gantry_enabled = $false
+$machineState.datum_set = $true
+$script:task = "Task:0 Running"
+$r = Invoke-Case { Sync-Hardware-State }
+$z = @($script:journal | Where-Object { $_.kind -eq "zmc.program_restarted" })
+Check ($r.begin -lt 0 -and $r.safe.Count -eq 0 -and (Test-Nothing $r.out) -and $z.Count -eq 1 -and $z[0].data.safe_state -eq $false -and -not $machineState.datum_set -and -not $machineState.armed) "datum set, disarmed, gantry off, program restarted: no stop, datum cleared, one zmc.program_restarted with safe_state false"
+
+# The arm itself, with the Y2 ratio verified and the vendor program running. Enable-Drives sends STOPTASK 0 before the
+# arm's own sync reads the task, so the arm takes and the restart check does not trip. Not covered here: an arm with the
+# ratio unverified, which sends no STOPTASK 0 (an open decision, see SAFETY-RESIDUALS.md 2026-10-20 later).
+Reset-Case
+$machineState.armed = $false
+$machineState.gantry_enabled = $false
+$machineState.datum_set = $false
+$script:task = "Task:0 Running"
+$gantryCfg.y2_direction_verified = $true
+$r = Invoke-Case { Invoke-Arm; Sync-Hardware-State }
+$stops = @($script:log | Where-Object { $_.e -eq "ZMC:STOPTASK 0" }).Count
+Check ($r.begin -lt 0 -and $r.safe.Count -eq 0 -and $machineState.armed -and $machineState.gantry_enabled -and $script:task -eq "Task:0 Stopped" -and $stops -eq 1 -and @($script:journal | Where-Object { $_.kind -eq "zmc.program_restarted" }).Count -eq 0) "arm with the ratio verified and the vendor program running: STOPTASK 0 sent once, the arm takes, no restart stop"
 # A disarmed machine has nothing live to stop: a ZMC that stops answering then is recorded only.
 Reset-Case
 $machineState.armed = $false; $machineState.gantry_enabled = $false

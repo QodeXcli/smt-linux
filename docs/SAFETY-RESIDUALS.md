@@ -1958,8 +1958,8 @@ proven to reach the head board's Z lifts.
   one ZMC call).
 - `gantry.zmc_lost_stops` (default true, a default the owner may change): the ZMC's connection
   lost, the ZMC not answering, or its program running again, while the machine is armed or the
-  gantry enabled, enters the safe state (the restart check only while the datum is set, a gate that
-  predates this change). Since 2026-10-20 that includes a machine armed with the
+  gantry enabled, enters the safe state (the restart check while the datum is set, or while armed with this flag
+  true, from 2026-10-20). Since 2026-10-20 that includes a machine armed with the
   gantry off whose connection is found lost: arming without a ZMC is allowed, and the next sync
   disarms it (the 2026-10-20 entry below). A ZMC that has stopped answering is still sent
   `RAPIDSTOP(2)` and `WDOG=0` after the board frames, about 2.3 s of the request thread when it is
@@ -2324,8 +2324,7 @@ still allowed (`Invoke-Arm`). With the default, an armed machine whose ZMC is ab
 the next sync: the feeders go to rest and halt, both vendor boards get their stop frames, and the journal records
 a `safe_state` with cause `zmc_lost` followed by `zmc.connection_lost` with `gantry_was_enabled` false. The ARM
 endpoint runs the same sync right after arming, so with the default an ARM with the ZMC down does not take, and
-its reply is `Arm did not take. SAFE STATE: ZMC connection lost ...`. Only the connection-lost branch changed; the
-not-answering and program-restarted branches already used "armed or gantry enabled".
+its reply is `Arm did not take. SAFE STATE: ZMC connection lost ...`. Only the connection-lost branch changed on this decision; the not-answering branch already used "armed or gantry enabled". The restart branch's gate changed later the same day, see the entry below.
 
 **With the flag false** (`gantry.zmc_lost_stops` set to `false` in `machine-state.json`, which the owner may do),
 none of this happens: the machine stays armed with the gantry off, nothing is sent, and the ARM reply is
@@ -2360,3 +2359,24 @@ path that sets the connection flag writes `zmc.not_answering`, and cases (a) and
 skip it. These run in CI (the ps-tests job) and have not run on Windows PowerShell 5.1. Device tests 5 and 5b in
 `device-tests-batches-2-3-fa.md` (the shared project folder, outside this repository) are written to measure the
 default and the flag-false behaviour on the machine; they have not been run.
+
+## 2026-10-20 (later) — the restart check also watches an armed machine with no datum (owner's choice: card "فقط مسلح", 2026-10-20 03:21 UTC)
+
+**What changed.** The restart branch of `Sync-Hardware-State` tests `?*task` for `Task:0 Running` when the datum is set, as before, and now also while the machine is armed with `gantry.zmc_lost_stops` true (the default). Before, an armed machine with no datum was not checked. A program found running while armed enters the safe state with cause `zmc_restarted`: stop frames to both vendor boards, `RAPIDSTOP(2)` and `WDOG=0` to the ZMC, the machine disarmed, then the `safe_state` row and `zmc.program_restarted`.
+
+**Why the gate is an OR and was not removed.** The vendor's `MAIN.BAS` runs in task 0 from every ZMC boot, so `Task:0 Running` is the normal state before arming. With no datum, a disarmed machine would record a restart at every sync. The check therefore watches a machine that is armed, or one that has a datum; a disarmed machine with no datum is not watched.
+
+**Why a program running while armed is a restart.** `Enable-Drives` runs `STOPTASK 0` at arm, but only when the Y2 follow ratio is verified (`gantry.y2_direction_verified`, true in `machine-state.json`). After a successful arm, task 0 running means the program started after the arm.
+
+**With the flag false**, the check still runs only with a datum, as before. An armed machine with no datum is not stopped, nothing is recorded at any sync, and it stays armed.
+
+**Not yet seen on the machine.**
+- The arm's own sync reads `?*task` after `STOPTASK 0`. If the controller has not stopped task 0 by that read, an arm would fail on its first sync with `SAFE STATE: ZMC program restarted`. Part A of device test 5c (`device-tests-batches-2-3-fa.md`, shared project folder) measures this.
+- With the Y2 ratio not verified, `Enable-Drives` does not run, the vendor program keeps running, and an armed machine is stopped at the next sync with the restart text. That text then reads as a controller reboot when it may not be. This machine's configuration has the ratio verified, so the case is not expected, but it is untested. The ARM reply in that case reads `Arm did not take. SAFE STATE: ZMC program restarted (controller reboot?)`, which is not what happened. Asked of the owner on a decision card on 2026-10-20: send `STOPTASK 0` on every connected arm, keep this, or limit the armed term to a verified ratio.
+- The restart check runs when the server syncs: at start, on each `/api/status` poll (the page polls about once a second while it is open), and inside request handlers. It does not run during the busy waits (park, bottom camera, homing), which answer `/api/status` without a sync, so a restart that starts during one of those waits is seen only after it. This is the same for the datum case; the armed case inherits it.
+- Only task 0 is watched, and only for `Task:0 Running`. A program started in another task, from RTSys, or from an autorun outside this server is not seen by this check.
+- `Enable-Drives` does not read the reply to `STOPTASK 0`. A STOPTASK that did not take would show as the restart text on the arm's own sync. The ZMC error is journaled by `Write-JournalZmcError`, not acted on.
+
+**What this is not.** It is not a new safety function. The restart branch sends `RAPIDSTOP(2)` and `WDOG=0` to the ZMC while it is still marked connected. Whether they halt a move the ZMC was already running has not been measured, so such a move may go on until it ends or until the E-stop. Single-channel E-stop, no EDM, no guard interlock, no enforced travel limit, racking undetected, the vendor boards' silence, and the effect of 106r on a Z lift are all unchanged.
+
+**Tests.** `scripts/test_stop_core.ps1` has seven cases for this change, with the drives on or off, the datum set or not, and the flag true or false. An armed machine with no datum and the program running stops with cause `zmc_restarted`, is disarmed, and records one `zmc.program_restarted` after its `safe_state`; the same with the gantry off. A datum-only case, disarmed with the gantry off, stops nothing and records one row with `safe_state` false. A second sync with the program still running and the machine disarmed sends and records nothing. With the flag false, armed with no datum, two syncs send and record nothing and the machine stays armed. Disarmed with no datum and the program running, as at every boot, two syncs send and record nothing. The simulator now models `STOPTASK 0` as stopping task 0. One case runs an arm (`Invoke-Arm`, then a sync) with the Y2 ratio verified and the vendor program running: `STOPTASK 0` is sent once, the arm takes, and nothing trips. Removing that `STOPTASK 0` from `Enable-Drives` makes this case fail. The armed-with-no-datum case fails against the pre-change `webui-server.ps1`. The existing restart cases use the datum and are unchanged, as are those in `scripts/test_event_log.ps1`. The full runner (`scripts/run_ps_tests.ps1`) passed under pwsh 7.4.6 in the working sandbox: 14 passed, 0 failed, both before and after the review fixes. Not run under Windows PowerShell 5.1; CI's ps-tests job runs the same runner. Not tested: an arm with the Y2 ratio unverified (decision card open).

@@ -1426,9 +1426,10 @@ $gantryCfg = @{
     racking_limit_mm = 0.5
     # What Sync-Hardware-State does when it finds the ZMC lost (production-cycle plan step 5,
     # 2026-10-19): its connection lost, not answering, or its own program running again, while
-    # the machine is armed or the gantry enabled. The restart check runs only while the datum is
-    # set, a gate that predates this change. Arming without a ZMC is allowed, so a machine armed
-    # with the gantry off whose connection is lost is disarmed at the next sync (the owner's
+    # the machine is armed or the gantry enabled. The restart check runs while the datum is set,
+    # or while armed with this flag true (2026-10-20; see Sync-Hardware-State). Arming without a ZMC
+    # is allowed, so a machine armed with the gantry off whose connection is lost is disarmed at the
+    # next sync (the owner's
     # decision, card of 2026-10-19 13:51, time zone not recorded, in force from 2026-10-20).
     # true: the full stop, Enter-SafeState with cause zmc_lost, zmc_not_answering or
     # zmc_restarted, so the feeders go to rest and halt, both vendor boards get their stop frames
@@ -3331,7 +3332,17 @@ function Sync-Hardware-State {
         $dpos1 = Zmc-Exec "?DPOS(1)"
         $link2 = Zmc-Exec "?LINK_AXIS(2)"
         $machineState.moving = -not (Test-AxesIdle)
-        if ($machineState.datum_set -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
+        # Watched while the datum is set, and while armed with gantry.zmc_lost_stops on (the owner's
+        # choice, 2026-10-20 03:21 UTC). Arm stops the controller's program first (Enable-Drives,
+        # STOPTASK 0, which runs only once the Y2 follow ratio is verified), so with the ratio verified
+        # a program running while armed started after the arm; with it unverified the arm sends no
+        # STOPTASK 0 and this check reports the vendor program (open, see SAFETY-RESIDUALS.md 2026-10-20
+        # later). Only task 0 is read. The check runs at each sync, not on a timer, so it is blind during
+        # the busy waits. Not while disarmed: the vendor's MAIN.BAS runs from every boot, and with no
+        # datum that would be recorded as a restart at every sync. With the flag false only the datum
+        # counts, as before.
+        $restartWatch = $machineState.datum_set -or ($machineState.armed -and $gantryCfg.zmc_lost_stops -ne $false)
+        if ($restartWatch -and ((Zmc-Exec "?*task") -match 'Task:0 Running')) {
             # The controller's own program is running again: it was rebooted or restarted.
             $journalWasEnabled = [bool]$machineState.gantry_enabled
             # The full stop, as above, while anything is live. This ZMC answers, so it gets

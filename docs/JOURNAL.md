@@ -155,8 +155,9 @@ Adjustments the store makes to a kind's row:
   part of the stop. With the default `gantry.zmc_lost_stops`, and the machine armed or the gantry enabled,
   each first enters the safe state, and that `safe_state` row is the stop (see
   *What the server records*). A ZMC that is still marked connected (not answering, or restarted) is
-  sent `RAPIDSTOP(2)` and `WDOG=0`; a lost connection gets no ZMC command. The restart check runs only while the datum is set, a gate that
-  predates this change, so an armed machine with no datum is not stopped by a restart. With the flag false,
+  sent `RAPIDSTOP(2)` and `WDOG=0`; a lost connection gets no ZMC command. The restart check runs while the datum is set, or while the machine
+  is armed and the flag is true (2026-10-20), so an armed machine with no datum is stopped by a restart.
+  With the flag false,
   `armed` is left as it was and nothing is sent. They are a loss of control, recorded as what it is; their titles say so, and
   they are not in `v_stop` or the day's stop count.
 - `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`.
@@ -283,8 +284,9 @@ Two defaults of this step, each **a default the owner may change**, not his deci
 - **A lost ZMC stops the machine.** `gantry.zmc_lost_stops` in `machine-state.json`, default
   true. The three ZMC bypasses in `Sync-Hardware-State` (the connection lost, the ZMC not
   answering and its program running again) enter the safe state while the machine is armed or the
-  gantry enabled. The program-restart check runs only while the datum is set (a gate that predates this
-  change), so an armed machine with no datum is not stopped by a restart: an open item. Since 2026-10-20 that includes a machine armed with the gantry off: arming
+  gantry enabled. The program-restart check runs while the datum is set, or while the machine is armed
+  with the flag true (2026-10-20): with the Y2 ratio verified, arm stops the controller's program first
+  (`STOPTASK 0`), so a program running while armed started after the arm. Since 2026-10-20 that includes a machine armed with the gantry off: arming
   without a ZMC is allowed, and the next sync disarms it (the owner's decision of 2026-10-19,
   13:51, time zone not recorded). The cause is `zmc_lost`,
   `zmc_not_answering` or `zmc_restarted`, and the `safe_state` comes before their `zmc.*` row:

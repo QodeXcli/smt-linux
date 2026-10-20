@@ -995,6 +995,80 @@
         </div>
       </div>
     </div>
+    <!-- 0201 accuracy (plan0201 commit C5): the glass-plate calibration of the top camera and the
+         gantry (block 1) and the bottom-camera map made with nozzle 1's tip (block 2). The camera
+         service (camera_service.py, vision_session.py) PLANS each run and measures; this page
+         executes the plan (vcalRun, in the script between the VCAL markers) through this server,
+         one op at a time, after one confirm that states the whole envelope.
+         ⚠ None of this is a safety function. The standing residuals hold for every move a plan
+         makes: a single-channel E-stop that needs a person; no external device monitoring (EDM);
+         no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
+         only in the PowerShell host, relative to this session's datum); Y1/Y2 racking undetected;
+         the vendor boards acknowledge nothing, so a Z height or an R angle is a belief; no software
+         stop is proven to reach the head board's Z lifts (106r's effect is unproven). -->
+    <div class="card" id="vcalCard">
+      <div class="card-hd">
+        <h2>🎯 دقت 0201: کالیبراسیون با صفحه‌ی شیشه‌ای و بررسی قطعه روی نازل</h2>
+        <span class="badge" id="vcalBadge">سرویس دوربین هنوز پرسیده نشده</span>
+      </div>
+      <div class="stats" id="vcalSummary">
+        <div class="stat"><span class="fl">دوربین بالا و گانتری</span><b class="fa" id="vcalSumTop">انجام نشده</b></div>
+        <div class="stat"><span class="fl">دوربین پایین</span><b class="fa" id="vcalSumBottom">انجام نشده</b></div>
+        <div class="stat"><span class="fl">محور نازل‌ها</span><b class="fa" id="vcalSumAxes">انجام نشده</b></div>
+        <div class="stat"><span class="fl">چرخش R</span><b class="fa" id="vcalSumR">انجام نشده</b></div>
+        <div class="stat"><span class="fl">آخرین بررسی قطعه</span><b class="fa" id="vcalSumPart">انجام نشده</b></div>
+      </div>
+      <div class="warn-note">⚠ این مرحله گانتری، Z یا چرخش نازل را خودکار حرکت می‌دهد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z و چرخش برسد شناخته نشده است. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
+      <div class="toolbar">
+        <button class="btn" id="vcalAbort" onclick="vcalAbortClick()">⏹ لغو برنامه بعد از این حرکت</button>
+        <span class="note">حرکتی که فرستاده شده را متوقف نمی‌کند؛ توقف، دکمه‌ی قرمز STOP است.</span>
+      </div>
+      <div class="note" id="vcalAbortOut" style="white-space:pre-line"></div>
+      <div class="grid-2">
+        <div class="stack">
+          <div class="sub" id="vcalB1">
+            <span class="sub-title">۱) دوربین بالا و مقیاس گانتری با صفحه‌ی شیشه‌ای</span>
+            <span class="note">صفحه‌ی شیشه‌ای را روی میز بگذارید و با چسب ثابت کنید، دوربین بالا را با جوگ روی وسط آن ببرید و همه‌ی نازل‌ها را بالا ببرید؛ بقیه را برنامه انجام می‌دهد.</span>
+            <div class="row">
+              <label class="field"><span class="fl">گام نقطه‌ها (mm)</span><input id="vcalPitch" type="number" min="0.05" max="10" step="0.01" value="3.0" class="fi num" style="width:84px" oninput="vcalB1Envelope()"><span class="note">فاصله‌ی مرکز دو نقطه‌ی کنار هم، از برگه‌ی صفحه.</span></label>
+              <label class="field"><span class="fl">اندازه‌ی صفحه (mm)</span><input id="vcalPlateMm" type="number" min="5" max="300" step="1" value="36" class="fi num" style="width:84px" oninput="vcalB1Envelope()"><span class="note">گانتری بیشتر از یک‌سوم آن از نقطه‌ی شروع دور نمی‌شود.</span></label>
+              <label class="field"><span class="fl">دقت گام از گواهی (µm)</span><input id="vcalPitchTol" type="number" min="0" max="100" step="0.5" value="2" class="fi num" style="width:84px"><span class="note">خطای خود صفحه؛ کنار هر نتیجه نوشته می‌شود و کمتر از آن ادعا نمی‌شود.</span></label>
+            </div>
+            <div class="toolbar">
+              <button class="btn" data-vcal-check onclick="vcalPlateCheck()">🔍 صفحه دیده می‌شود؟</button>
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalPlate()">اجرای کالیبراسیون صفحه (<span id="vcalB1Env">حدود ۳۱ توقف، تا ±۱۱٫۵ mm</span>)</button>
+            </div>
+            <canvas id="vcalB1Canvas" width="180" height="180" style="width:180px;height:180px;background:#090d13;border:1px solid var(--hair);border-radius:var(--radius-sm)" aria-label="جای توقف‌های برنامه نسبت به نقطه‌ی شروع"></canvas>
+            <div class="warn-note">⚠ مرحله‌ی ۱ گانتری را حدود ۳۰ بار تا یک‌سوم اندازه‌ی صفحه (حداکثر ±۱۶ mm) از نقطه‌ی شروع حرکت می‌دهد؛ نازل‌ها بالا می‌مانند و نازلی که طبق فرمان‌ها پایین است، پیش از اولین حرکت بالا برده می‌شود. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
+            <div class="note" id="vcalB1Out" style="white-space:pre-line">—</div>
+          </div>
+          <div class="sub" id="vcalB2">
+            <span class="sub-title">۲) نقشه‌ی دوربین پایین با نوک نازل ۱</span>
+            <span class="note">نازل ۱ را با جوگ روی دوربین پایین ببرید و با دکمه‌های Z (زبانه‌ی «هد و نازل‌ها») تا جایی پایین بیاورید که نوکش تیز دیده شود؛ از کنار نگاه کنید. این برنامه نازل را پایین نمی‌برد و R را نمی‌چرخاند.</span>
+            <div class="row">
+              <label class="field"><span class="fl">نیم‌دامنه‌ی شبکه (mm)</span><input id="vcalHalf" type="number" min="0.1" max="5" step="0.1" value="2" class="fi num" style="width:70px" oninput="vcalB2Envelope()"><span class="note">بیشترین جابه‌جایی نوک از نقطه‌ی شروع؛ اگر میدان دید کوچک باشد خودکار کمتر می‌شود.</span></label>
+              <div class="field"><span class="fl">پایش تیزی</span><button class="btn tgl" id="vcalSharpLive" aria-pressed="false" onclick="vcalSharpToggle()">پایش تیزی: خاموش</button><span class="note">هر ۰٫۷ ثانیه تیزی نوک را نشان می‌دهد تا عمق فوکوس را با دکمه‌های Z پیدا کنید.</span></div>
+            </div>
+            <div class="note" id="vcalSharpOut"></div>
+            <div class="toolbar">
+              <button class="btn" data-vcal-check onclick="vcalTipCheck()">🔍 نوک دیده می‌شود؟</button>
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalTipGrid()">اجرای نقشه‌ی دوربین پایین (<span id="vcalB2Env">۲۸ توقف کوچک، تا ±۲ mm</span>)</button>
+            </div>
+            <canvas id="vcalB2Canvas" width="180" height="180" style="width:180px;height:180px;background:#090d13;border:1px solid var(--hair);border-radius:var(--radius-sm)" aria-label="جای توقف‌های برنامه نسبت به نقطه‌ی شروع"></canvas>
+            <div class="warn-note">⚠ مرحله‌ی ۲ گانتری را ۲۸ بار تا <span id="vcalB2Span">±۲ mm</span> (نیم‌دامنه‌ای که بالا وارد کرده‌اید؛ اگر میدان دید کوچک باشد کمتر) حرکت می‌دهد در حالی که نازل ۱ در عمقی که با دست روی دوربین پایین گذاشته‌اید پایین است؛ R فرمانی نمی‌گیرد و هر نازل دیگری که طبق فرمان‌ها پایین است، پیش از اولین حرکت بالا برده می‌شود. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است: نوک پایین می‌ماند تا خودتان بالایش ببرید. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
+            <div class="note" id="vcalB2Out" style="white-space:pre-line">—</div>
+          </div>
+        </div>
+        <div class="stack">
+          <details class="adv">
+            <summary>⚙ زمان انتظار برد هد</summary>
+            <div class="adv-body">
+              <label class="field"><span class="fl">انتظار برای هر میلی‌متر بالا رفتن Z (ms)</span><input id="vcalZMsPerMm" type="number" min="100" max="2000" step="10" value="100" class="fi num" style="width:84px"><span class="note">برد هد پایان حرکت را خبر نمی‌دهد؛ این زمان صبر می‌شود و بعد تصویر باید ثابت شود. برنامه پیش از حرکت گانتری، بعد از بالا بردن نازل‌ها، ۳۰۰ ms به‌اضافه‌ی این عدد برای هر میلی‌متر صبر می‌کند. کمتر از ۱۰۰ پذیرفته نمی‌شود، چون این صبر برای این است که نازل پیش از حرکت گانتری بالا رسیده باشد.</span></label>
+            </div>
+          </details>
+        </div>
+      </div>
+    </div>
     <div class="grid-2">
       <!-- Left: Calibration Live Stream with Reticle -->
       <div class="card">
@@ -1757,7 +1831,7 @@ function setTab(name) {
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
-  if (name === 'calib') loadCalibrationData();
+  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); }
   if (name === 'evidence') loadEvidence();
   if (name === 'runner') { updateProgress(); loadProductionStats(); }
 }
@@ -1843,7 +1917,10 @@ function renderPowerOnBar(st) {
 
 // One button (owner, 2026-10-18): when the gantry is not live, Reset arms it first, so this
 // is the one place that asks - the same question the ARM button asks.
-async function pressReset() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function pressReset() { return pageMotion('pressReset', () => pressResetRun()); }
+async function pressResetRun() {
   if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
@@ -2124,7 +2201,8 @@ const REFUSAL_FA = [
   [/could not write nozzle-calibration/, 'فایل کالیبراسیون نازل‌ها نوشته نشد (علت در پیغام انگلیسی پایین). فایل قبلی دست‌نخورده ماند.'],
   [/is not a number/, 'مقصد حرکت عدد نیست، پس حرکتی فرستاده نشد.'],
   [/soft limit|outside the soft limits/, 'خارج از محدوده‌ی ایمن - حرکت انجام نشد.'],
-  [/Z position unknown/, 'پایین رفتن قفل است چون ارتفاع Z معلوم نیست. اول «⌂ Home Z با سنسور» را بزنید (یا نازل‌ها را با ▲ بالا ببرید و «نازل‌ها بالا هستند» را بزنید).'],
+  [/Z position unknown - press Reset/, 'ارتفاع نازل‌ها معلوم نیست، پس هیچ نازلی به ارتفاع مشخصی فرستاده نمی‌شود. «⟲ ریست» بزنید (یا «⌂ ریست هد» در زبانه‌ی هد)، بعد دوباره.'],
+  [/Z position unknown/, 'پایین رفتن قفل است چون ارتفاع Z معلوم نیست. اول «⌂ ریست هد» را بزنید (یا نازل‌ها را با ▲ بالا ببرید و «✓ نازل‌ها بالا هستند» را بزنید).'],
   [/Z limit/, 'از حداکثر پایین رفتن Z بیشتر می‌شود - حرکت انجام نشد.'],
   [/above Z home/, 'نازل بالاتر از صفر Z نمی‌رود.'],
   [/not fitted/, 'این نازل روی دستگاه نصب نیست.'],
@@ -2391,6 +2469,7 @@ async function centerWith(detect, m) {
 function topM() { const g = machineState.gantry_cfg || {}; return { xx: g.cam_xx, xy: g.cam_xy, yx: g.cam_yx, yy: g.cam_yy }; }
 function botM() { const g = machineState.gantry_cfg || {}; return { xx: g.bcam_xx, xy: g.bcam_xy, yx: g.bcam_yx, yy: g.bcam_yy }; }
 function wizReady() {
+  if (VCAL.busy) { alert('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return false; }
   if (!machineState.datum_set) { alert('اول مرجع (گوشه + 🎯) را در زبانه‌ی حرکت ثبت کنید.'); return false; }
   if (!machineState.gantry_enabled) { alert('گانتری فعال نیست: ARM کنید.'); return false; }
   return true;
@@ -2413,7 +2492,10 @@ function wizPressPoint() {
   wiz.press = { x: +machineState.x, y: +machineState.y };
   wInfo(`ثبت شد: گانتری X=${wiz.press.x} Y=${wiz.press.y} وقتی نازل ۱ بالای خمیر است.\nحالا نازل ۱ را پایین ببرید تا رد بماند، بالا بیاورید، بعد «ج» را بزنید.`);
 }
-async function wizImprint() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function wizImprint() { return pageMotion('wizImprint', () => wizImprintRun()); }
+async function wizImprintRun() {
   if (!wizReady()) return;
   if (!wiz.press) { alert('اول «الف» را بزنید.'); return; }
   if (topM().xx == null) { alert('اول دوربین بالا را کالیبره کنید (زبانه‌ی حرکت، تنظیم اولیه).'); return; }
@@ -2429,7 +2511,10 @@ async function wizImprint() {
   loadCalibrationData();
   wInfo(`✅ جای نازل ۱ نسبت به دوربین بالا: X=${wiz.off1.x} Y=${wiz.off1.y} mm (جدا از آفست‌ها ذخیره شد).\nحالا مرحله‌ی ۲.`);
 }
-async function wizBottomCal() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function wizBottomCal() { return pageMotion('wizBottomCal', () => wizBottomCalRun()); }
+async function wizBottomCalRun() {
   if (!wizReady()) return;
   if (!confirm('نوک نازل ۱ در تصویر دوربین پایین دیده می‌شود؟ گانتری ۱ mm در X و Y حرکت می‌کند و برمی‌گردد.')) return;
   // Each move back is made whether or not the tip was seen, but never after a STOP or Disarm.
@@ -2445,7 +2530,10 @@ async function wizBottomCal() {
   if (d.error) { showToast(translateRefusal(d.error)); return; }
   wInfo(`✅ دوربین پایین کالیبره شد: ۱ mm X = ${Math.hypot(cal.xx, cal.xy).toFixed(1)} px`);
 }
-async function wizNozzleOverBottom(n) {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function wizNozzleOverBottom(n) { return pageMotion('wizNozzleOverBottom', () => wizNozzleOverBottomRun(n)); }
+async function wizNozzleOverBottomRun(n) {
   if (!wizReady()) return;
   if (botM().xx == null) { alert('اول «۲-الف» کالیبره‌ی دوربین پایین.'); return; }
   const c = await loadCalib(); if (!c || !c.nozzles) return;
@@ -2493,6 +2581,1287 @@ function renderWizButtons() {
   }
 }
 
+// === VCAL BEGIN ===
+// ================ 0201 accuracy: calibration plans from the camera service, run here ================
+//
+// The camera service (camera_service.py /api/v2, vision_session.py) PLANS each calibration and
+// measures; it never moves anything. This page EXECUTES the plan, op by op, through this page's own
+// server routes (/api/moveto, /api/head/z-to, /api/head/r, /api/camera/light) - the routes the
+// operator's buttons use, with every check they make - after ONE confirm that states the envelope:
+//   1. refused up front: a run or a hand step of the runner (runner_active), another plan of this
+//      page (session_busy), a machine that is not armed, enabled and homed (not_ready);
+//   2. /api/status is read and the session begun; the camera service refuses a plan that would
+//      leave the soft limits before any step exists;
+//   3. the whole plan is checked HERE as well - every op's fields, and every move against the soft
+//      limits (vcalCheckLimits, the twin of vision_session.check_plan_limits): refuse, never clamp;
+//   4. one confirm() states the moves, their span, Z, R, lights, measurements, the speed level and
+//      the residuals, and ends «دست روی E-Stop؟». Declined: the session is cancelled, nothing moved;
+//   5. per op: STOP and ⏹ are checked first; before every motion op GET session/<id> (a session
+//      cancelled from another window stops the run before its next move); moveto: api() then
+//      waitUntilStopped; z, r, light: api(); wait: a sleep STOP and ⏹ end; ask: «ادامه» / «لغو»;
+//      measure: a fresh /api/status, then sample. A re-plan (replace_remaining: everything after
+//      the op that measured; insert: ops put right after it, before the rest - no C5 session sends
+//      one yet) is checked like the first plan, and must stay inside the envelope confirmed in 4:
+//      no move further from the start, no Z or R command that was not in the confirm;
+//   6. ANY refusal ends the run - a refusal of any route by this page's server (data.error, run_busy
+//      or any other code, a lamp included), any ok:false of the camera service, a silent server, an
+//      answer that is not the server's state object (a plain-text HTTP 500, 404 or 403, which api()
+//      reads as {}), a STOP, a disarm, a move that does not end, ⏹. The session is cancelled, the reason is shown in
+//      Persian with the step and the nozzles' Z beliefs, and NOTHING further is sent to the machine:
+//      there is no recovery move, the machine stays where it stopped;
+//   7. finish: the camera service stores the record and activates it when its verdict is ok; this
+//      page then posts that kind's preview matrix to /api/topcam/cal (cam_*, or bcam_* with
+//      ?cam=bottom) - the bridge centerOnMark and the older wizards move by. A warn verdict waits for
+//      «فعال کن»; a fail verdict is never activated and moves no bridge.
+//
+// ⚠ None of this is a safety function. It moves the machine automatically, and every standing
+// residual holds for every move it makes:
+//   - the E-stop is single-channel and needs a person: nothing stops this machine automatically
+//     except software that may itself have failed;
+//   - no external device monitoring (EDM);
+//   - no guard interlock;
+//   - no controller- or drive-enforced travel limit: the soft limits live only in the PowerShell
+//     host, relative to this session's datum, and the check here is a second copy of the same
+//     numbers, not an independent limit;
+//   - racking (Y1 against Y2) is undetected;
+//   - the vendor boards acknowledge nothing, so a Z height and an R angle are beliefs, and the wait
+//     after a Z command is timed, not confirmed;
+//   - no software stop is proven to reach the head board's Z lifts (106r's effect on a Z lift is
+//     unproven): a nozzle a plan left down stays down until the operator raises it.
+// ⏹ ends the plan after the op in flight; it stops nothing that is moving. STOP does that.
+const VCAL = {
+  busy: false,          // a plan of this page runs, from the up-front checks to its end
+  sessionId: null,      // the camera service's session that plan runs
+  abort: false,         // ⏹ pressed: no op after the one in flight
+  active: null,         // the last cal/active answer that was ok
+  activeLoading: false,
+  foreign: null,        // {session_id, kind}: a session another window began (begin answered session_busy)
+  askResolve: null,     // the open ask step's answer
+  ui: null,             // where the running plan reports: VCAL_UI.plate or VCAL_UI.tipgrid
+  log: [], progress: '', askHtml: '',
+  view: null,           // the canvas picture: {sx, sy, h, planned, measured, current, failed}
+  sharpOn: false, sharpTimer: null, sharpBusy: false, checkBusy: false,
+};
+const VCAL_HTTP_MS = 20000;       // one camera-service request
+const VCAL_FINISH_MS = 120000;    // finish: the joint fit, the record and its evidence images
+const VCAL_MOVE_MS = 20000;       // a gantry move must be reported stopped within this
+const VCAL_Z_MS_MIN = 100;        // the page may not shorten the head board's Z wait below this
+const VCAL_ENV_TOL_MM = 0.0001;   // plan coordinates arrive rounded to 0.1 um
+const VCAL_MOTION = ['moveto', 'z', 'r'];
+const VCAL_UI = {
+  plate: { out: 'vcalB1Out', canvas: 'vcalB1Canvas', title: 'کالیبراسیون صفحه (مرحله‌ی ۱)' },
+  tipgrid: { out: 'vcalB2Out', canvas: 'vcalB2Canvas', title: 'نقشه‌ی دوربین پایین (مرحله‌ی ۲)' },
+};
+const VCAL_BRIDGE = {
+  top_plate: { key: 'cam_preview', path: '/api/topcam/cal', cam: 'بالا' },
+  bottom_map: { key: 'bcam_preview', path: '/api/topcam/cal?cam=bottom', cam: 'پایین' },
+};
+const VCAL_RECORD_ID = /^[a-z0-9_]+-[0-9a-f]{16}$/;
+
+// --- This page's own motion routines, and a plan of this page: one at a time ---------------------
+// A routine of this page that moves the machine by itself - a sequence of commands made by a loop
+// of its own (motionRepeatTest's long diagonals, the runout test's turns, goToMarker's centring),
+// or one request the server turns into a sequence (park, reset, homing, the bottom-camera move that
+// also lowers a nozzle) - runs through pageMotion(). It is refused while a plan of this page runs
+// (VCAL.busy), and registered in PAGE_MOTION while it runs, so vcalRun does not begin beside it: a
+// 0201 plan and one of these never command the machine at once, the hazard the runner_active
+// refusal exists for. The runner has its own flags (autoRunning, stepBusy, handStep), checked by
+// vcalRun; whether the runner and these routines refuse each other is unchanged by this.
+// The operator's single commands - the jog, a typed move, the Z and R buttons - are left out on
+// purpose: a plan's ask step needs the jog, and each is one command the operator makes himself.
+// ⚠ Not a safety function, and it orders only this page's own loops: another window, another page
+// and the server's own runner are not seen here. The standing residuals hold for every move either
+// side makes: a single-channel E-stop that needs a person; no external device monitoring (EDM); no
+// guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+const PAGE_MOTION = new Map();   // token -> the code of a routine of this page that is moving the machine
+let pageMotionSeq = 0;
+// The routines, by code: their Persian names for the refusals.
+const PAGE_MOTION_FA = {
+  motionRepeatTest: 'تست دقت تکرار',
+  run4PointRunoutTest: 'تست لنگی ۴ جهته',
+  goToMarker: '«🎯 رفتن دقیق روی نشانگر»',
+  calibrateTopCam: 'کالیبره‌ی دوربین بالا با نشانگر',
+  centerOnMark: 'نشاندن نشانگر وسط تصویر',
+  recoverDatumFromMark: 'بازیابی مرجع از نشانگر',
+  findFid: 'پیدا کردن مارک برد',
+  readFiducials: 'خواندن مارک‌های برد',
+  gotoSelected: 'رفتن دوربین روی قطعه‌ی انتخاب‌شده',
+  goPark: 'پارک',
+  pressReset: '«⟲ ریست»',
+  homeOnSwitches: 'Home روی سنسورها',
+  moveToBottomCam: 'رفتن نازل روی دوربین پایین',
+  autoCenterAi: 'تصحیح خودکار مرکز نازل',
+  wizBottomCal: 'جادوگر نازل: کالیبره‌ی دوربین پایین',
+  wizImprint: 'جادوگر نازل: پیدا کردن رد خمیر',
+  wizNozzleOverBottom: 'جادوگر نازل: بردن نازل روی دوربین پایین',
+};
+const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار گانتری را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
+function pageMotionCodes() { return Array.from(new Set(PAGE_MOTION.values())); }
+// fn as one of this page's motion routines (code: its key in PAGE_MOTION_FA). While a plan of this
+// page runs nothing of it runs and it answers false; otherwise it is registered until it ends,
+// however it ends, and answers what fn answers.
+async function pageMotion(code, fn) {
+  if (VCAL.busy) {
+    showToast(VCAL_RUNNING_FA);
+    logAction(`${PAGE_MOTION_FA[code] || code}: شروع نشد، چون برنامه‌ی کالیبراسیون 0201 در حال اجراست.`);
+    return false;
+  }
+  const t = ++pageMotionSeq;
+  PAGE_MOTION.set(t, code);
+  try {
+    return await fn();
+  } finally {
+    PAGE_MOTION.delete(t);
+  }
+}
+
+// --- The camera service ------------------------------------------------------------------------
+// One request to /api/v2. A network failure, a timeout or an answer that is not a v2 answer (an
+// older camera service) is {ok:false, reason:'camera_offline'}: the caller treats it as any other
+// refusal. Not through serverFetch: STOP aborts this page's requests to ITS server, and the camera
+// service is another host and port whose connections STOP does not need.
+async function vc(path, opts, timeoutMs) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), timeoutMs || VCAL_HTTP_MS);
+  try {
+    const res = await fetch(`${CAM}/api/v2${path}`, Object.assign({ cache: 'no-store' }, opts || {}, { signal: ctl.signal }));
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!data || typeof data !== 'object' || typeof data.ok !== 'boolean' || (!data.ok && typeof data.reason !== 'string')) {
+      return { ok: false, reason: 'camera_offline', detail: { why: 'not_v2' } };
+    }
+    if (!data.ok && (!data.detail || typeof data.detail !== 'object')) data.detail = {};
+    return data;
+  } catch (e) {
+    return { ok: false, reason: 'camera_offline', detail: { why: ctl.signal.aborted ? 'timeout' : 'network' } };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function vcPost(path, body, timeoutMs) {
+  return vc(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, timeoutMs);
+}
+
+// --- Numbers and text ----------------------------------------------------------------------------
+// A JSON number that is finite, or null. A boolean or a string is not a number.
+const vcalNum = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+// v in Persian digits with '٫' as the decimal point and a minus sign kept in front of it, or null.
+function vcalFa(v, nd = 0, signed = false) {
+  const x = vcalNum(v);
+  if (x === null) return null;
+  const a = Math.abs(x).toFixed(nd);
+  const s = faNum(a).replace('.', '٫');
+  if (x < 0 && Number(a) !== 0) return '‎−' + s;
+  return signed ? '‎+' + s : s;
+}
+// HTML: a number in .num, or «نامعلوم» when there is none.
+function vcalN(v, nd = 0, signed = false) {
+  const s = vcalFa(v, nd, signed);
+  return s === null ? 'نامعلوم' : `<span class="num">${esc(s)}</span>`;
+}
+// HTML: a value from an answer, escaped, or «نامعلوم».
+function vcalS(v) { return (v === null || v === undefined || v === '') ? 'نامعلوم' : esc(String(v)); }
+function vcalCam(c) {
+  const m = { top: CAM_FA.top, upper: CAM_FA.top, bottom: CAM_FA.bottom, lower: CAM_FA.bottom };
+  return m[c] || vcalS(c);
+}
+const vcalPct = v => (vcalNum(v) === null ? null : 100 * v);
+// A bound as written: no decimals for a whole number, else as many as it has (up to three).
+const vcalNa = v => (vcalNum(v) === null ? 'نامعلوم' : vcalN(v, Number.isInteger(v) ? 0 : Math.min(3, (String(v).split('.')[1] || '').length)));
+function vcalList(ns) { return ns.map(n => vcalN(n)).join('، '); }
+// Python's round(x, nd): correctly rounded, an exact tie to even (toFixed rounds an exact tie up).
+function vcalRound(x, nd) {
+  const ax = Math.abs(x);
+  const s = ax.toFixed(Math.min(100, nd + 60));
+  const dot = s.indexOf('.');
+  let r = Number(ax.toFixed(nd));
+  if (/^50*$/.test(s.slice(dot + 1 + nd))) {
+    const down = Number(s.slice(0, nd ? dot + 1 + nd : dot));
+    const last = Number(s.charAt(nd ? dot + nd : dot - 1));
+    r = last % 2 === 0 ? down : Number((down + Math.pow(10, -nd)).toFixed(nd));
+  }
+  return x < 0 ? -r : r;
+}
+
+// --- Persian, keyed by reason --------------------------------------------------------------------
+// One entry for every reason the camera service can send (vision_session.REASONS; a node test
+// fails on a missing one) and for the page's own. Each names what was checked and what clears it.
+// d: the answer's detail (any field may be missing or null: «نامعلوم»); ctx: 'ask' for an ask step,
+// 'mid' for a re-plan during the run, 'check' for a 🔍 check that moves nothing.
+const VCAL_SEC = v => (vcalNum(v) === null ? 'نامعلوم' : `${vcalN(v, 1)} ثانیه`);
+const VISION_FA = {
+  // plan0201 section 7
+  camera_offline: d => (d.why === 'not_v2'
+    ? '⛔ سرویس دوربین جواب نمی‌دهد یا نسخه‌اش قدیمی است و /api/v2 را ندارد (localhost:8082).'
+    : d.why === 'timeout' ? '⛔ سرویس دوربین (localhost:8082) در زمان مقرر جواب نداد.'
+      : '⛔ سرویس دوربین جواب نمی‌دهد (localhost:8082).') +
+    ' رفع: SMT Studio را دوباره باز کنید. تا جواب ندهد هیچ اندازه‌گیری و هیچ حرکتِ این بخش شروع نمی‌شود.',
+  camera_stale: d => `⛔ تصویر تازه از دوربین ${vcalCam(d.cam)} نرسید (${vcalNum(d.age) === null ? 'از شروع سرویس هنوز هیچ تصویری نرسیده' : 'آخرین تصویر ' + VCAL_SEC(d.age) + ' پیش'}). روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد. رفع: کابل دوربین و پنجره‌ی camera_service را ببینید؛ با رسیدن تصویر تازه خودش رفع می‌شود.`,
+  not_settled: d => `⛔ تصویر بعد از ${VCAL_SEC(d.t)} ثابت نشد (جابه‌جایی بین فریم‌ها: ${vcalNum(d.spread) === null ? 'نامعلوم، چون فریم‌ها به هم نخواندند' : vcalN(d.spread, 2) + ' px'}). رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`,
+  pixel_format: d => `⛔ فرمت تصویر دوربین ${vcalCam(d.cam)} Mono8 نیست (${vcalS(d.fmt)}). رفع: در برنامه‌ی MVS فرمت را Mono8 کنید.`,
+  image_size_changed: d => `⛔ اندازه‌ی تصویر (${vcalN(d.w)}×${vcalN(d.h)}) با کالیبراسیون (${vcalN(d.cw)}×${vcalN(d.ch)}) نمی‌خواند؛ ROI یا binning عوض شده. رفع: تنظیم دوربین را برگردانید یا کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
+  camera_changed: d => `⛔ سریال دوربین ${vcalCam(d.cam)} (${vcalS(d.serial)}) با کالیبراسیون (${vcalS(d.cal_serial)}) نمی‌خواند؛ دوربین یا کابل عوض شده. رفع: کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
+  session_busy: d => (d.here
+    ? '⛔ برنامه‌ی دیگری از همین صفحه در حال اجراست. رفع: صبر کنید تمام شود یا «⏹ لغو برنامه بعد از این حرکت» را بزنید.'
+    : d.why === 'request_in_progress'
+      ? '⛔ سرویس دوربین هنوز درخواست قبلیِ همین برنامه را انجام می‌دهد؛ برنامه برای اطمینان ایستاد. رفع: چند ثانیه صبر کنید و از اول بزنید.'
+      : '⛔ برنامه‌ی دیگری در سرویس دوربین باز است (پنجره‌ی دیگر، یا صفحه‌ای که وسط کار بسته شد). رفع: صبر کنید تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» را بزنید تا آن برنامه لغو شود، بعد دوباره بزنید.'),
+  runner_active: () => '⛔ اجرای خودکار (یا یک قدم دستی آن) در جریان است. رفع: اول آن را متوقف یا تمام کنید.',
+  page_motion: (d, ctx) => {
+    const codes = Array.isArray(d.codes) ? d.codes : [];
+    const names = codes.map(c => (Object.prototype.hasOwnProperty.call(PAGE_MOTION_FA, c) ? PAGE_MOTION_FA[c] : vcalS(c)));
+    const what = ctx === 'activate' ? 'پس کالیبراسیون فعال نشد و مقیاس دوربین عوض نشد' : 'پس برنامه شروع نشد و چیزی فرستاده نشد';
+    return `⛔ ${names.length ? names.join('، ') : 'کار دیگری از همین صفحه'} هنوز در جریان است و ماشین را حرکت می‌دهد، ${what}. رفع: صبر کنید تمام شود (یا STOP بزنید)، بعد دوباره.`;
+  },
+  plan_outside_limits: (d, ctx) => {
+    const none = ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.';
+    if (d.why === 'no_limits') return `⛔ محدوده‌ی ایمن از سرور نرسید یا خالی است، پس برنامه سنجیده نمی‌شود. ${none} رفع: «⟲ ریست» بزنید تا مرجع و محدوده‌ها ساخته شوند، بعد دوباره.`;
+    if (d.why === 'no_start') return `⛔ جای فعلی گانتری از سرور عدد نیامد، پس برنامه سنجیده نمی‌شود. ${none} رفع: «⟲ ریست» بزنید، بعد دوباره.`;
+    if (d.why === 'not_a_number') return `⛔ نقطه‌ی ${vcalN(d.k)} برنامه عدد نیست، پس سنجیده نمی‌شود. ${none} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`;
+    return `⛔ نقطه‌ی ${vcalN(d.k)} برنامه بیرون از محدوده‌ی ایمن است (X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)}). ${none} رفع: صفحه یا دوربین را دست‌کم ${vcalN(d.d, 1)} mm به سمت وسط میز ببرید و دوباره بزنید.`;
+  },
+  too_few_dots: d => `⛔ فقط ${vcalN(d.n)} نقطه پیدا شد (کمتر از ${vcalN(d.min)})` + (vcalNum(d.k) !== null ? ` در توقف ${vcalN(d.k)}` : '') +
+    (vcalNum(d.off_plate) ? `؛ ${vcalN(d.off_plate)} نقطه‌ی بیرون از صفحه کنار گذاشته شد` : '') +
+    '. رفع: دوربین بالا را روی وسط صفحه ببرید، چراغ بالا را روشن کنید و زیر صفحه کاغذ سفید یا مشکی بگذارید.',
+  index_ambiguous: d => `⛔ در توقف ${vcalN(d.k)} نقطه‌ها جای پیش‌بینی‌شده نبودند (اختلاف ${vcalN(d.e, 2)} گام). گانتری همان‌جا ماند و برنامه ایستاد. رفع: صفحه را با چسب ثابت کنید و از اول بزنید؛ اگر صفحه تکان نخورده، گانتری گام گم کرده: «⟲ ریست» و دوباره.`,
+  fit_residual: d => {
+    const warn = d.level === 'warn';
+    const head = warn ? '⚠' : '⛔';
+    const tail = warn ? 'نتیجه در تاریخچه ماند و فعال نشد، ولی با یک کلیک «فعال کن» قابل استفاده است.' : 'نتیجه در تاریخچه ماند ولی فعال نشد.';
+    if (vcalNum(d.x) !== null && vcalNum(d.lim) !== null) {
+      return `${head} خطای برازش ${vcalN(d.x, 2)} µm بیشتر از حد ${vcalN(d.lim, 2)} µm است؛ ${tail} ${vcalCheckFix(d.check)}`;
+    }
+    if (d.check) {
+      return `${head} ${vcalCheckName(d.check)} ${vcalCheckValue(d.value, d.unit, d.check)} است (حد ${vcalCheckLimit(d.limit, d.unit, d.check)})؛ ${tail} ${vcalCheckFix(d.check)}`;
+    }
+    return `${head} نتیجه به حد قبول نرسید؛ ${tail} ${vcalCheckFix(null)}`;
+  },
+  ref_focus_not_set: () => '⛔ نازل ۱ هنوز روی دوربین پایین تا فوکوس پایین نیامده. رفع: نازل ۱ را با جوگ روی دوربین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید)، بعد دوباره بزنید.',
+  tip_not_found: (d, ctx) => {
+    if (ctx === 'ask') return `نوک نازل ${vcalN(d.n)} در تصویر دوربین پایین نیست. نازل را با جوگ در تصویر بیاورید و «ادامه» را بزنید (یا «لغو»).`;
+    const why = d.why === 'did_not_follow' ? ` تصویر نوک با حرکت گانتری جابه‌جا نشد (${vcalN(d.moved_px, 1)} px): نازل پایین نیست، گانتری حرکت نکرد یا چیز دیگری دیده می‌شود.`
+      : d.why === 'radius' ? ` اندازه‌ی دایره‌ی پیداشده (${vcalN(d.r_px, 1)} px) با نوک توقف اول (${vcalN(d.r0_px, 1)} px) نمی‌خواند.`
+        : d.why === 'contrast' ? ' دایره‌ای که دیده شد از نویز تصویر بیرون نمی‌زند.' : '';
+    return `⛔ نوک نازل ${vcalN(d.n)}${vcalNum(d.k) !== null ? ` در توقف ${vcalN(d.k)}` : ''} در تصویر دوربین پایین پیدا نشد.${why} رفع: نوک را وسط تصویر بیاورید، چراغ پایین را روشن کنید، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.`;
+  },
+  focus_not_found: d => `⚠ نوک نازل ${vcalN(d.n)} بین ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm تیز نشد و این نازل کنار گذاشته شد. رفع: عمقش را با دکمه‌های Z پیدا کنید (از کنار نگاه کنید) و مرحله‌ی ۳ را برای آن دوباره بزنید.`,
+  z_not_moved: d => `⛔ تصویر با تغییر عمق نازل ${vcalN(d.n)} عوض نشد: برد هد فرمان Z را انجام نداد؟ برنامه ایستاد. رفع: برق و کابل برد هد را ببینید و «⟲ ریست» بزنید؛ ارتفاعی که صفحه نشان می‌دهد فقط فرمان است.`,
+  nozzle_unhomed: d => `⚠ نازل ${vcalN(d.n)} در آخرین ریست هد به سنسور بالا نرسید، پس پایین نمی‌رود و از این مرحله کنار گذاشته شد. رفع: سنسور یا کابل نازل ${vcalN(d.n)} را ببینید و «⟲ ریست» بزنید.`,
+  nozzle_not_measured: d => `⛔ نازل ${vcalN(d.n)} هنوز در مرحله‌ی ۳ اندازه‌گیری نشده؛ عمق فوکوس و جایش روی دوربین معلوم نیست. رفع: مرحله‌ی ۳ را برای این نازل بزنید.`,
+  no_bottom_map: () => '⛔ دوربین پایین هنوز نقشه ندارد، پس پیکسل به میلی‌متر تبدیل نمی‌شود. رفع: مرحله‌ی ۲ را اجرا کنید (حدود یک دقیقه).',
+  r_not_turned: d => `⛔ نازل ${vcalN(d.n)} نچرخید (تغییر ${vcalN(d.d, 1)}° به‌جای حدود ${vcalN(d.e, 1)}°). برد هد فرمان را نگرفته یا نازل گیر کرده؛ زاویه‌ای که سرور نگه می‌دارد دیگر درست نیست. رفع: اتصال برد هد را ببینید و «⟲ ریست» بزنید.`,
+  views_disagree: d => `⛔ قطعه بین عکس‌ها روی نوک جابه‌جا شد (فاصله‌ی دو سر ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm). رفع: قطعه را دور بیندازید و قطعه‌ی دیگری بردارید.`,
+  terminals_not_found: () => '⛔ قطعه دیده نشد (دو سرِ فلزی پیدا نشد): وکیوم یا برداشت ناموفق، یا قطعه ایستاده است. رفع: قطعه را دور بیندازید و دوباره بردارید.',
+  terminal_spacing: d => VISION_FA.size_mismatch(d),
+  size_mismatch: d => `⛔ اندازه‌ی قطعه ${vcalN(d.L, 2)}×${vcalN(d.W, 2)} mm است، نه ${vcalN(d.pL, 2)}×${vcalN(d.pW, 2)} (${vcalS(d.pkg)}): ایستاده، دوتایی یا بسته‌ی اشتباه. رفع: قطعه را دور بیندازید؛ اگر بسته اشتباه انتخاب شده آن را درست کنید.`,
+  extra_material: () => '⛔ دو قطعه یا تکه‌ی اضافه روی نوک دیده می‌شود. رفع: نوک را با پاف هوا تمیز کنید و دوباره بردارید.',
+  off_axis: d => `⛔ قطعه ${vcalN(d.d, 3)} mm از محور نازل دور است (حد ${vcalN(d.lim, 3)}): لب برداشته شده. قطعه به دورریز می‌رود.`,
+  angle_too_large: d => `⛔ قطعه ${vcalN(d.a, 1)}° کج است (حد ${vcalN(d.lim, 1)}°): درست برداشته نشده. قطعه به دورریز می‌رود.`,
+  reference_nozzle_missing: () => '⚠ نازل ۱ در این اجرا اندازه‌گیری نشد، پس آفست‌ها نسبت به آن حساب نمی‌شوند؛ محورها ذخیره شدند ولی در فایل نازل‌ها نوشته نشد. رفع: مرحله‌ی ۳ را با نازل ۱ اجرا کنید.',
+  origin_refused: () => '⛔ درخواست از صفحه‌ی دیگری آمده بود؛ کالیبراسیون فقط از همین برنامه نوشته می‌شود. رفع: این صفحه را از نشانی خود سرور (localhost) باز کنید.',
+  stopped: d => {
+    const b = Object.assign({ down: [], unknown: [], homed: false }, d);
+    return `⏹ برنامه در مرحله‌ی ${vcalN(d.k)} متوقف شد. دستگاه همان‌جا ماند و فرمان دیگری فرستاده نشد. ${vcalZBeliefHtml(b)}`;
+  },
+  // camera_service /api/v2 (commit C3), not in section 7
+  no_lattice: d => `⛔ ${vcalN(d.n)} نقطه پیدا شد ولی روی یک شبکه نمی‌نشینند (خطا ${vcalN(d.rms_um, 1)} µm، حد ${vcalN(d.lim_um, 1)} µm برای گام ${vcalN(d.pitch_mm, 2)} mm): صفحه در تصویر نیست، سطح زیرش بافت دارد یا صفحه کثیف است. رفع: دوربین را روی وسط صفحه ببرید، صفحه را تمیز کنید و گام را با برگه‌ی صفحه مقایسه کنید.`,
+  camera_reconnected: d => `⛔ دوربین ${vcalCam(d.cam)} وسط اندازه‌گیری دوباره وصل شد و فریم‌ها از دو اتصال بودند؛ چیزی اندازه گرفته نشد. رفع: کابل دوربین را ببینید و دوباره بزنید.`,
+  vision_unavailable: d => '⛔ بخش اندازه‌گیری سرویس دوربین روی این رایانه بالا نیامده؛ تصویرها می‌آیند ولی چیزی اندازه گرفته نمی‌شود. رفع: پنجره‌ی camera_service را ببینید و پیغام خطای آن را برای پشتیبانی بفرستید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
+  internal_error: d => '⛔ خطای پیش‌بینی‌نشده؛ برنامه بسته شد و چیزی ذخیره نشد. اگر نام پرونده‌ای از vision-cal در پیغام است، آن پرونده خراب است و تا درست نشود با آن دوربین اندازه‌گیری نمی‌شود. رفع: پنجره‌ی camera_service را ببینید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
+  bad_request: d => (d.param === 'params.plate_mm' && vcalNum(d.boot_mm) !== null
+    ? `⛔ صفحه‌ی ${vcalN(d.value, 1)} میلی‌متری برای گام ${vcalN(d.pitch_mm, 2)} mm کوچک است: جابه‌جایی‌های شروع (${vcalN(d.boot_mm, 2)} mm) از یک‌سوم صفحه (${vcalN(d.half_mm, 2)} mm) بیشتر می‌شوند. رفع: اندازه و گام را با برگه‌ی صفحه مقایسه کنید.`
+    : `⛔ سرویس دوربین درخواست این صفحه را نپذیرفت (پارامتر ${vcalS(d.param)}). رفع: عددهای این بخش را بررسی کنید؛ اگر درست‌اند، نسخه‌ی صفحه و سرویس دوربین با هم نمی‌خوانند.`),
+  bad_json: () => '⛔ سرویس دوربین بدنه‌ی درخواست را نخواند (JSON نامعتبر). رفع: صفحه را تازه کنید (F5) و دوباره بزنید.',
+  not_found: d => (d.path
+    ? `⛔ این مسیر در سرویس دوربین نیست (${vcalS(d.path)})؛ نسخه‌ی سرویس دوربین قدیمی است. رفع: SMT Studio را به‌روز کنید.`
+    : d.id ? `⛔ رکورد کالیبراسیون ${vcalS(d.id)} پیدا نشد. رفع: فهرست را تازه کنید.`
+      : '⛔ برنامه‌ی کالیبراسیون دیگر در سرویس دوربین باز نیست: از پنجره‌ی دیگری لغو شد، تمام شده بود یا سرویس دوربین دوباره شروع شد. برنامه همین‌جا ایستاد. رفع: از اول بزنید.'),
+  method_not_allowed: () => '⛔ سرویس دوربین این نوع درخواست را نمی‌پذیرد؛ نسخه‌ی صفحه و سرویس دوربین با هم نمی‌خوانند. رفع: SMT Studio را به‌روز کنید.',
+  // vision_session (commit C4), not in section 7
+  not_available: d => `⛔ این نوع اندازه‌گیری (${vcalS(d.kind)}) هنوز در سرویس دوربین ساخته نشده. رفع: منتظر نسخه‌ی بعدی بمانید.`,
+  pose_mismatch: d => (d.why === 'datum'
+    ? `⛔ مرجع دستگاه در توقف ${vcalN(d.k)} با شروع برنامه فرق داشت («⟲ ریست» یا Home دوباره وسط برنامه)، پس همه‌ی جاها جابه‌جا شده‌اند. برنامه ایستاد. رفع: گانتری را دوباره روی نقطه‌ی شروع ببرید و از اول بزنید.`
+    : `⛔ در توقف ${vcalN(d.k)} گانتری جایی نبود که برنامه گذاشته بود (X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)} به‌جای ${vcalN(d.px, 3)}، ${vcalN(d.py, 3)}؛ بیش از ${vcalN(d.tol_mm, 3)} mm): حرکتی رد شده، جا مانده یا کسی جوگ کرده. برنامه همان‌جا ایستاد. رفع: گانتری را روی نقطه‌ی شروع برگردانید و از اول بزنید.`),
+  scale_mismatch: d => `⛔ در توقف ${vcalN(d.k)} صفحه ${vcalN(d.scale_x, 3)} و ${vcalN(d.scale_y, 3)} برابرِ حرکت فرمان‌داده‌شده‌ی گانتری جابه‌جا شد (مجاز ${vcalN(d.lo, 2)} تا ${vcalN(d.hi, 2)}): یا گام واردشده (${vcalN(d.pitch_mm, 2)} mm) گام این صفحه نیست، یا pulses/mm گانتری این‌قدر خطا دارد. برنامه ایستاد. رفع: گام را با برگه‌ی صفحه مقایسه کنید؛ اگر درست است، مقیاس گانتری را با خط‌کش بسنجید.`,
+  tip_near_edge: d => `⛔ نوک نازل ${vcalN(d.n)} نزدیک لبه‌ی تصویر است (u=${vcalN(d.u, 1)}، v=${vcalN(d.v, 1)} px در تصویر ${vcalN(d.w)}×${vcalN(d.h)})؛ شبکه فقط ±${vcalN(d.half_mm, 3)} mm جا داشت، کمتر از ±${vcalN(d.min_half_mm, 3)} mm لازم. رفع: نوک را با جوگ وسط تصویر بیاورید و دوباره بزنید.`,
+  z_unknown: () => '⛔ ارتفاع نازل‌ها معلوم نیست (از روشن شدن ریست هد انجام نشده)، پس برنامه نمی‌تواند مطمئن شود نازل‌ها بالا هستند. رفع: «⟲ ریست» بزنید (یا «⌂ ریست هد» در زبانه‌ی هد)، بعد دوباره.',
+  session_incomplete: d => `⛔ برنامه پیش از اندازه‌گیری همه‌ی توقف‌ها تمام شد (${vcalN(d.done)} از ${vcalN(d.total)})؛ چیزی ذخیره نشد. رفع: از اول بزنید.`,
+  fit_failed: d => '⛔ اندازه‌ها برازش نشدند؛ نتیجه‌ای حساب نشد و چیزی ذخیره نشد. رفع: نور و فوکوس را درست کنید و از اول بزنید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
+  // this page's own
+  stop_pressed: () => '⏹ STOP (یا خروج از ARM) زده شد؛ برنامه همین‌جا ایستاد.',
+  cancelled: d => (d.ask ? '⏹ برنامه با «لغو» در مرحله‌ی پرسش لغو شد.' : '⏹ برنامه با «⏹ لغو برنامه بعد از این حرکت» لغو شد.'),
+  declined: () => 'برنامه اجرا نشد: تأیید نکردید. هیچ حرکتی انجام نشد.',
+  not_ready: d => {
+    const miss = [];
+    if (!d.armed) miss.push('ARM نیست');
+    if (!d.gantry_enabled) miss.push('گانتری فعال نیست');
+    if (!d.datum_set) miss.push('مرجع (Home) ندارد');
+    return `⛔ دستگاه آماده‌ی حرکت نیست${miss.length ? ': ' + miss.join('، ') : ''}. هیچ حرکتی شروع نشد. رفع: ARM کنید و «⟲ ریست» بزنید تا گانتری Home شود، بعد دوباره.`;
+  },
+  server_silent: d => (d.why === 'not_state'
+    ? '⛔ سرور دستگاه پاسخی داد که وضعیت دستگاه نیست (مثلاً خطای داخلی سرور)، پس معلوم نیست فرمان انجام شد یا نه. برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: پنجره‌ی سرور را ببینید.'
+    : '⛔ سرور دستگاه جواب نداد (یا درخواست با STOP قطع شد)، پس معلوم نیست فرمان انجام شد یا نه. برنامه همین‌جا ایستاد. رفع: پنجره‌ی سرور را ببینید.'),
+  move_timeout: () => `⛔ گانتری در ${vcalN(VCAL_MOVE_MS / 1000)} ثانیه نایستاد (یا وضعیتش نرسید). برنامه ایستاد و فرمان دیگری نفرستاد. رفع: دستگاه را ببینید؛ اگر هنوز حرکت می‌کند STOP بزنید.`,
+  disarmed: () => '⛔ دستگاه وسط برنامه از ARM خارج شد. برنامه ایستاد. رفع: علت را ببینید، دوباره ARM کنید و از اول بزنید.',
+  refused: d => (d.code && VCAL_CODE_FA[d.code]
+    ? VCAL_CODE_FA[d.code] + (d.error ? `\n(${esc(String(d.error))})` : '')
+    : '⛔ سرور دستگاه این فرمان را نپذیرفت؛ برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد.\n' + esc(translateRefusal(String(d.error || '')))),
+  bad_plan: (d, ctx) => `⛔ مرحله‌ی ${vcalN(d.k)} برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست (${vcalS(d.why)}). ${ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.'} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`,
+  plan_outside_envelope: d => `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را بیشتر از آنچه تأیید کردید جابه‌جا می‌کرد (توقف ${vcalN(d.k)}: ${vcalN(d.dx, 3)} و ${vcalN(d.dy, 3)} mm از نقطه‌ی شروع، تأییدشده ±${vcalN(d.hx, 3)} و ±${vcalN(d.hy, 3)} mm). هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`,
+  bad_input: d => (d.why === 'plate_small'
+    ? `⛔ صفحه‌ی ${vcalN(d.plate, 1)} میلی‌متری برای گام ${vcalN(d.pitch, 2)} mm کوچک است: جابه‌جایی‌های شروع (${vcalN(d.boot, 2)} mm) از یک‌سوم صفحه (${vcalN(d.half, 2)} mm) بیشتر می‌شوند. هیچ برنامه‌ای شروع نشد. رفع: اندازه و گام را با برگه‌ی صفحه مقایسه کنید.`
+    : `⛔ «${vcalS(d.field)}» باید عددی بین ${vcalNa(d.min)} و ${vcalNa(d.max)} باشد. هیچ برنامه‌ای شروع نشد. رفع: عدد را درست کنید.`),
+  ask_generic: () => 'برنامه از شما کاری خواسته که این صفحه متنش را ندارد. اگر مطمئن نیستید «لغو» را بزنید.',
+};
+// This page's server answers a refusal with an English message and, for some, a stable code. The
+// code decides the Persian when there is one; translateRefusal words the rest by their message.
+const VCAL_CODE_FA = {
+  run_busy: '⛔ چرخه‌ی تولید روی سرور در حال اجراست و سرور این فرمان را نپذیرفت. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: صبر کنید چرخه تمام شود یا آن را متوقف کنید، بعد از اول بزنید.',
+  gantry_not_delivered: '⛔ فرمان به برد گانتری نرسید و چیزی فرستاده نشد. برنامه همین‌جا ایستاد. رفع: کابل شبکه و برق برد گانتری را ببینید.',
+};
+// The checks of a verdict (vision_session._CHECKS and verdict_for), by id: [Persian name, remedy].
+const VCAL_CHECK_FA = {
+  intrinsic_rms_um: ['خطای مدل دوربین بالا (rms)', 'plate'],
+  intrinsic_max_um: ['بیشترین خطای مدل دوربین بالا', 'plate'],
+  gantry_rms_um: ['خطای مدل حرکت گانتری (rms)', 'plate'],
+  n_poses: ['تعداد توقف‌های اندازه‌گیری‌شده', 'coverage'],
+  dots_per_pose_min: ['کمترین تعداد نقطه در یک توقف', 'coverage'],
+  hull_frac: ['بخشی از تصویر که نقطه‌های همه‌ی توقف‌ها پوشانده‌اند', 'coverage'],
+  repeat_um: ['اختلاف برگشت به نقطه‌ی شروع (لغزش صفحه یا گانتری)', 'repeat'],
+  rms_px: ['خطای نقشه‌ی دوربین پایین (rms)', 'tip'],
+  max_px: ['بیشترین خطای نقشه‌ی دوربین پایین', 'tip'],
+  n_distinct: ['تعداد جاهای متفاوتِ اندازه‌گیری‌شده', 'grid'],
+  nozzles_measured: ['تعداد نازل‌های اندازه‌گیری‌شده', 'generic'],
+  r_turned: ['چرخیدن نازل در هر گام', 'generic'],
+  angle_rms_deg: ['پراکندگی زاویه‌ها', 'generic'],
+  closure_deg: ['بسته‌شدن دور (برگشت به زاویه‌ی اول)', 'generic'],
+  k_r_ratio: ['نسبت گام بر درجه به عدد کارخانه', 'generic'],
+  kind: ['نوع نتیجه', 'generic'],
+};
+const VCAL_FIX_FA = {
+  plate: 'رفع: صفحه را تمیز کنید، نور و فوکوس را درست کنید و دوباره اجرا کنید.',
+  coverage: 'رفع: دوربین را روی وسط صفحه ببرید و نور را درست کنید تا در همه‌ی توقف‌ها نقطه‌های بیشتری دیده شوند، بعد دوباره اجرا کنید.',
+  repeat: 'رفع: صفحه را محکم‌تر با چسب ثابت کنید و دوباره اجرا کنید؛ اگر تکرار شد، گانتری به نقطه‌ی شروع برنمی‌گردد.',
+  tip: 'رفع: نوک نازل را تمیز کنید، چراغ پایین و فوکوس نوک را درست کنید و دوباره اجرا کنید.',
+  grid: 'رفع: نوک را وسط تصویر بیاورید تا شبکه کوچک نشود و دوباره اجرا کنید.',
+  generic: 'رفع: علت را برطرف کنید و دوباره اجرا کنید.',
+};
+function vcalCheckEntry(id) {
+  const s = String(id || '');
+  if (VCAL_CHECK_FA[s]) return VCAL_CHECK_FA[s];
+  let m = /^axis_rms_um_(\d+)$/.exec(s);
+  if (m) return [`خطای دایره‌ی محور نازل ${vcalN(+m[1])}`, 'generic'];
+  m = /^angles_(\d+)$/.exec(s);
+  if (m) return [`تعداد زاویه‌های نازل ${vcalN(+m[1])}`, 'generic'];
+  return null;
+}
+function vcalCheckName(id) { const e = vcalCheckEntry(id); return e ? e[0] : `بررسی ${vcalS(id)}`; }
+function vcalCheckFix(id) { const e = vcalCheckEntry(id); return VCAL_FIX_FA[e ? e[1] : 'plate']; }
+const VCAL_UNIT = { um: [' µm', 2], px: [' px', 3], deg: ['°', 2], count: ['', 0], ratio: ['', 2] };
+// A check's figure with its unit; a fraction of the frame (hull_frac) as a percentage.
+function vcalCheckValue(v, unit, id) {
+  if (vcalNum(v) === null) return 'نامعلوم';
+  if (id === 'hull_frac') return vcalN(v * 100, 0) + '٪';
+  const u = VCAL_UNIT[unit] || ['', 3];
+  return vcalN(v, u[1]) + u[0];
+}
+function vcalCheckLimit(l, unit, id) {
+  if (Array.isArray(l) && l.length === 2) return `${vcalCheckValue(l[0], unit, id)} تا ${vcalCheckValue(l[1], unit, id)}`;
+  return vcalCheckValue(l, unit, id);
+}
+
+// The Persian line for a refusal or a page-side problem {reason, detail}.
+function visionFa(p, ctx) {
+  if (!p || typeof p !== 'object') return VISION_FA.internal_error({});
+  const d = (p.detail && typeof p.detail === 'object' && !Array.isArray(p.detail)) ? p.detail : {};
+  const f = Object.prototype.hasOwnProperty.call(VISION_FA, p.reason) ? VISION_FA[p.reason] : null;
+  if (!f) return `⛔ پاسخی آمد که این صفحه متنش را ندارد (${vcalS(p.reason)}). برنامه همین‌جا ایستاد و فرمان دیگری فرستاده نشد.`;
+  return f(d, ctx);
+}
+
+// --- What the machine is believed to be doing ------------------------------------------------------
+// PowerShell's ConvertTo-Json writes a one-element array as the element alone, so z_unhomed can
+// arrive as a number; vision_session reads only a list, and would take that nozzle as homed.
+function vcalUnhomedList(v) {
+  if (v === null || v === undefined || v === '') return [];
+  return (Array.isArray(v) ? v : [v]).map(Number).filter(n => Number.isInteger(n) && n >= 1);
+}
+const VCAL_STATUS_KEYS = ['x', 'y', 'datum_id', 'datum_source', 'z_homed', 'z_unhomed', 'z_heights', 'r_steps',
+  'rotations', 'limits', 'nozzle_count', 'armed'];
+// The part of /api/status a session uses and its record keeps (plan0201 section 5.1).
+function vcalStatusSubset(s) {
+  const out = {};
+  if (!s || typeof s !== 'object') return out;
+  for (const k of VCAL_STATUS_KEYS) if (k in s) out[k] = s[k];
+  if ('z_unhomed' in out) out.z_unhomed = vcalUnhomedList(out.z_unhomed);
+  const zc = s.z_cfg;
+  if (zc && typeof zc === 'object' && 'z_pulses_per_mm' in zc) out.z_cfg = { z_pulses_per_mm: zc.z_pulses_per_mm };
+  return JSON.parse(JSON.stringify(out));
+}
+function vcalNozzleCount(s) {
+  const n = vcalNum(s && s.nozzle_count);
+  return n && n >= 1 ? Math.floor(n) : 12;
+}
+// What the page believes of each nozzle's height: commanded, never measured (the head board
+// acknowledges nothing).
+function vcalZBeliefs(s) {
+  s = s || machineState || {};
+  const ppm = vcalNum((s.z_cfg || {}).z_pulses_per_mm);
+  const zh = (s.z_heights && typeof s.z_heights === 'object') ? s.z_heights : {};
+  const down = [];
+  for (let n = 1; n <= vcalNozzleCount(s); n++) {
+    const z = vcalNum(zh['z_' + n]);
+    if (z !== null && z > 0) down.push({ n, mm: ppm && ppm > 0 ? z / ppm : null });
+  }
+  return { homed: s.z_homed === true, down, unknown: s.z_homed === true ? vcalUnhomedList(s.z_unhomed) : [] };
+}
+function vcalZBeliefHtml(b) {
+  if (!b || b.homed !== true) return '⚠ ارتفاع هیچ نازلی معلوم نیست (از روشن شدن ریست هد انجام نشده)؛ با چشم ببینید و اگر نازلی پایین است با «▲ بالا» بالایش ببرید.';
+  const L = [];
+  const down = Array.isArray(b.down) ? b.down : [];
+  if (down.length) L.push(down.map(o => `نازل ${vcalN(o.n)} ممکن است پایین باشد (${vcalN(o.mm, 2)} mm، فقط فرمان)`).join('؛ ') + '. با «▲ بالا» بالایش ببرید.');
+  else L.push('طبق فرمان‌ها هیچ نازلی پایین نیست (ارتفاع Z باور نرم‌افزار است، نه اندازه).');
+  const unknown = Array.isArray(b.unknown) ? b.unknown : [];
+  if (unknown.length) L.push(`⚠ ارتفاع نازل‌های ${vcalList(unknown)} معلوم نیست (در آخرین ریست هد به سنسور بالا نرسیدند)؛ با چشم ببینید.`);
+  return L.join(' ');
+}
+function vcalStoppedHtml(k) { return VISION_FA.stopped(Object.assign({ k }, vcalZBeliefs())); }
+
+// --- Checking a plan ----------------------------------------------------------------------------------
+function vcalLimitsBox(limits) {
+  if (!limits || typeof limits !== 'object') return null;
+  const v = ['x_min_safe_mm', 'x_max_safe_mm', 'y_min_safe_mm', 'y_max_safe_mm'].map(k => vcalNum(limits[k]));
+  if (v.some(x => x === null) || !(v[0] < v[1] && v[2] < v[3])) return null;
+  return v;
+}
+// The twin of vision_session.check_plan_limits: refuse - never clamp - a plan whose moves from
+// steps[fromIndex] on leave the soft limits. {reason:'plan_outside_limits', detail:{k, x, y, d,
+// start, why?}} for the first move outside (k its 1-based step, d the shift in mm, rounded up to
+// 0.1, that would bring every remaining move inside), or for limits, a start or a target that are
+// not numbers; otherwise null.
+// ⚠ These limits exist only in host software, relative to this session's datum; no controller or
+// drive enforces any travel limit on this machine. This is a second copy of them, not a third limit,
+// and not a safety function. The other standing residuals hold for every move it lets through: a
+// single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is a
+// belief; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+function vcalCheckLimits(steps, limits, startXY, fromIndex = 0) {
+  const start = (Array.isArray(startXY) && vcalNum(startXY[0]) !== null && vcalNum(startXY[1]) !== null) ? [startXY[0], startXY[1]] : null;
+  const refuse = (k, x, y, d, why) => {
+    const det = { k: k === undefined ? null : k, x: x === undefined ? null : x, y: y === undefined ? null : y,
+      d: d === undefined ? null : d, start: start ? [start[0], start[1]] : null };
+    if (why) det.why = why;
+    return { reason: 'plan_outside_limits', detail: det };
+  };
+  const box = vcalLimitsBox(limits);
+  if (!box) return refuse(null, null, null, null, 'no_limits');
+  if (!start) return refuse(null, null, null, null, 'no_start');
+  const [x0, x1, y0, y1] = box;
+  let first = null, worst = 0;
+  for (let idx = Math.max(0, Math.trunc(fromIndex)); idx < (Array.isArray(steps) ? steps.length : 0); idx++) {
+    const op = steps[idx];
+    if (!op || typeof op !== 'object' || op.op !== 'moveto') continue;
+    const k = (Number.isInteger(op.i) ? op.i : idx) + 1;
+    const x = vcalNum(op.x), y = vcalNum(op.y);
+    if (x === null || y === null) return refuse(k, op.x === undefined ? null : op.x, op.y === undefined ? null : op.y, null, 'not_a_number');
+    const excess = Math.max(x0 - x, x - x1, y0 - y, y - y1, 0);
+    if (excess > 0) {
+      worst = Math.max(worst, excess);
+      if (!first) first = [k, x, y];
+    }
+  }
+  if (!first) return null;
+  return refuse(first[0], vcalRound(first[1], 3), vcalRound(first[2], 3), Math.ceil(worst * 10 - 1e-9) / 10);
+}
+// Every op from steps[from] on is one this page can execute, with fields it can send: numbered in
+// order (i = its place), a known op, finite numbers, a fitted nozzle number. Else bad_plan.
+function vcalValidatePlan(steps, from, st) {
+  if (!Array.isArray(steps) || !steps.length) return { reason: 'bad_plan', detail: { k: null, why: 'no_steps' } };
+  const count = vcalNozzleCount(st);
+  const nozzleOk = n => Number.isInteger(n) && n >= 1 && n <= count;
+  for (let idx = from; idx < steps.length; idx++) {
+    const op = steps[idx];
+    const bad = why => ({ reason: 'bad_plan', detail: { k: idx + 1, why } });
+    if (!op || typeof op !== 'object' || Array.isArray(op)) return bad('not_an_op');
+    if (op.i !== idx) return bad('numbering');
+    switch (op.op) {
+      case 'moveto': if (vcalNum(op.x) === null || vcalNum(op.y) === null) return bad('moveto_fields'); break;
+      case 'z': if (!nozzleOk(op.nozzle) || vcalNum(op.mm) === null || op.mm < 0) return bad('z_fields'); break;
+      case 'r': if (!nozzleOk(op.nozzle) || !Number.isInteger(op.steps) || Math.abs(op.steps) > 100000) return bad('r_fields'); break;
+      case 'wait': if (vcalNum(op.ms) === null || op.ms < 0 || op.ms > 60000) return bad('wait_fields'); break;
+      case 'light': if (!['upper', 'lower'].includes(op.cam) || ![0, 1].includes(op.state)) return bad('light_fields'); break;
+      case 'ask': if (op.detail !== undefined && op.detail !== null && (typeof op.detail !== 'object' || Array.isArray(op.detail))) return bad('ask_fields'); break;
+      case 'measure': if (!['top', 'bottom'].includes(op.cam) || typeof op.what !== 'string') return bad('measure_fields'); break;
+      default: return bad('unknown_op');
+    }
+  }
+  return null;
+}
+// What the plan moves, for the one confirm and for checking a re-plan against it. Taken from the
+// steps this page will execute; the nozzle kept down on purpose and the nozzles of unknown height
+// also from the session's envelope.
+function vcalEnvelope(steps, start, srv, st) {
+  const of = t => steps.filter(o => o.op === t);
+  const mv = of('moveto');
+  const count = vcalNozzleCount(st);
+  const unknown = new Set(st && st.z_homed === true ? vcalUnhomedList(st.z_unhomed) : Array.from({ length: count }, (_, i) => i + 1));
+  if (srv && Array.isArray(srv.z_unknown)) srv.z_unknown.forEach(n => { if (Number.isInteger(n)) unknown.add(n); });
+  const env = {
+    sx: start[0], sy: start[1], moves: mv.length, measures: of('measure').length, asks: of('ask').length,
+    hx: Math.max(0, ...mv.map(o => Math.abs(o.x - start[0]))),
+    hy: Math.max(0, ...mv.map(o => Math.abs(o.y - start[1]))),
+    z: of('z').map(o => ({ nozzle: o.nozzle, mm: o.mm })),
+    r: of('r').map(o => ({ nozzle: o.nozzle, steps: o.steps })),
+    lights: of('light').filter(o => o.state === 1).map(o => o.cam),
+    cams: Array.from(new Set(of('measure').map(o => o.cam))),
+    nozzleDown: (srv && srv.nozzle_down && typeof srv.nozzle_down === 'object') ? srv.nozzle_down : null,
+    zUnknown: Array.from(unknown).sort((a, b) => a - b),
+  };
+  env.zKeys = new Set(env.z.map(o => `${o.nozzle}:${o.mm}`));
+  env.rKeys = new Set(env.r.map(o => `${o.nozzle}:${o.steps}`));
+  return env;
+}
+// A re-plan stays inside what was confirmed: no move further from the (current) start in either axis,
+// and no Z or R command that the confirm did not list.
+function vcalCheckEnvelope(steps, from, env) {
+  for (let idx = from; idx < steps.length; idx++) {
+    const op = steps[idx];
+    if (op.op === 'moveto') {
+      const dx = Math.abs(op.x - env.sx), dy = Math.abs(op.y - env.sy);
+      if (dx > env.hx + VCAL_ENV_TOL_MM || dy > env.hy + VCAL_ENV_TOL_MM) {
+        return { reason: 'plan_outside_envelope', detail: { k: idx + 1, dx, dy, hx: env.hx, hy: env.hy } };
+      }
+    } else if (op.op === 'z' && !env.zKeys.has(`${op.nozzle}:${op.mm}`)) {
+      return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_z' } };
+    } else if (op.op === 'r' && !env.rKeys.has(`${op.nozzle}:${op.steps}`)) {
+      return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_r' } };
+    }
+  }
+  return null;
+}
+
+// The one confirm before anything moves. Plain text (confirm() shows no HTML). It ends with the
+// question the operator must answer with a hand on the E-stop.
+function vcalConfirmText(title, env, st) {
+  const f = (v, nd = 0) => vcalFa(v, nd) || 'نامعلوم';
+  const fl = ns => ns.map(n => f(n)).join('، ');
+  const L = [`${title}: این برنامه دستگاه را خودکار حرکت می‌دهد.`];
+  L.push(env.moves
+    ? `• گانتری ${f(env.moves)} بار حرکت می‌کند، حداکثر ±${f(env.hx, 2)} mm در X و ±${f(env.hy, 2)} mm در Y از همین نقطه (X=${f(env.sx, 3)}، Y=${f(env.sy, 3)}).`
+    : '• گانتری حرکت نمی‌کند.');
+  const up = env.z.filter(o => o.mm === 0).map(o => o.nozzle);
+  const down = env.z.filter(o => o.mm > 0);
+  if (up.length) L.push(`• نازل‌های ${fl(up)} طبق فرمان‌های قبلی پایین‌اند و پیش از اولین حرکت گانتری بالا برده می‌شوند (۰ mm).`);
+  if (down.length) L.push('• ' + down.map(o => `نازل ${f(o.nozzle)} تا ${f(o.mm, 2)} mm پایین می‌رود`).join('؛ ') + '.');
+  if (!env.z.length) L.push('• فرمانی به Z داده نمی‌شود.');
+  const nd = env.nozzleDown;
+  if (nd) L.push(`• نازل ${f(nd.nozzle)} عمداً پایین می‌ماند (${f(nd.z_mm, 2)} mm، عمقی که با دست تنظیم کردید) و گانتری با همین حالت حرکت می‌کند. بعد از برنامه هم پایین می‌ماند تا خودتان بالایش ببرید.`);
+  if (env.zUnknown.length) L.push(`• ⚠ ارتفاع نازل‌های ${fl(env.zUnknown)} معلوم نیست (در آخرین ریست هد به سنسور بالا نرسیدند): ممکن است پایین باشند، برنامه نمی‌تواند بالایشان ببرد و سرور گانتری را با آن‌ها حرکت می‌دهد. پیش از تأیید با چشم ببینید.`);
+  L.push(env.r.length ? '• R: ' + env.r.map(o => `نازل ${f(o.nozzle)}، ${f(o.steps)} گام`).join('؛ ') + '.' : '• R: هیچ نازلی نمی‌چرخد.');
+  if (env.lights.length) L.push(`• چراغ ${env.lights.map(c => (c === 'upper' ? 'بالا' : 'پایین')).join(' و ')} روشن می‌شود.`);
+  L.push(`• ${f(env.measures)} اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}.`);
+  const lv = +((st && st.motion_cfg) || {}).level || 0;
+  L.push(lv ? `• سرعت گانتری: سطح ${f(lv)}${lv > 1 ? ' (بار اول سطح ۱ بهتر است)' : ''}.` : '• سرعت گانتری: عددهای دلخواه، بدون سطح.');
+  L.push('⚠ E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردها دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است.');
+  L.push('«⏹ لغو برنامه» بعد از حرکتی که در جریان است برنامه را متوقف می‌کند؛ توقف فوری دکمه‌ی قرمز STOP است.');
+  L.push('دست روی E-Stop؟');
+  return L.join('\n');
+}
+function vcalConfirm(title, env, st) { return confirm(vcalConfirmText(title, env, st)) === true; }
+
+// --- What the block shows ----------------------------------------------------------------------------
+function vcalSetHtml(id, html) { const el = document.getElementById(id); if (el) el.innerHTML = html; }
+function vcalRender() {
+  if (!VCAL.ui) return;
+  vcalSetHtml(VCAL.ui.out, [VCAL.progress, ...VCAL.log, VCAL.askHtml].filter(Boolean).join('\n'));
+}
+function vcalLog(...lines) { VCAL.log.push(...lines.filter(Boolean)); vcalRender(); }
+function vcalProgress(html) { VCAL.progress = html; vcalRender(); }
+// A refusal before any run of this click starts: written to the clicked block, whatever else runs.
+function vcalReport(ui, lines) { vcalSetHtml(ui.out, lines.filter(Boolean).join('\n')); }
+function vcalSetRunning(on) {
+  document.querySelectorAll('[data-vcal-run],[data-vcal-check]').forEach(b => { b.disabled = on; });
+}
+function vcalOpFa(op, j, n) {
+  const head = `مرحله‌ی ${vcalN(j + 1)} از ${vcalN(n)}: `;
+  switch (op.op) {
+    case 'moveto': return head + `حرکت گانتری به X=${vcalN(op.x, 3)}، Y=${vcalN(op.y, 3)} mm`;
+    case 'z': return head + (op.mm === 0 ? `بالا بردن نازل ${vcalN(op.nozzle)}` : `پایین بردن نازل ${vcalN(op.nozzle)} تا ${vcalN(op.mm, 2)} mm`);
+    case 'r': return head + `چرخش نازل ${vcalN(op.nozzle)}، ${vcalN(op.steps)} گام`;
+    case 'wait': return head + `صبر ${vcalN(op.ms / 1000, 1)} ثانیه؛ برد هد پایان حرکت را خبر نمی‌دهد`;
+    case 'light': return head + `${op.state ? 'روشن' : 'خاموش'} کردن چراغ ${vcalCam(op.cam)}`;
+    case 'ask': return head + 'منتظر شما';
+    case 'measure': return head + `اندازه‌گیری با دوربین ${vcalCam(op.cam)}` + (vcalNum(op.pose) !== null ? ` در توقف ${vcalN(op.pose + 1)}` : '');
+    default: return head;
+  }
+}
+function vcalLiveFa(kind, live) {
+  const l = (live && typeof live === 'object') ? live : {};
+  // The ask of TipGridSession.on_measure_failure: the tip was NOT found at this stop.
+  if (l.stage === 'ask') {
+    return `نوک در توقف ${vcalN(l.pose)} پیدا نشد (پرسش ${vcalN(l.asked)} از ${vcalN(l.max_asks)}).`;
+  }
+  const head = `توقف ${vcalN(l.pose)} از ${vcalN(l.poses)} اندازه‌گیری شد`;
+  if (kind === 'plate') {
+    return head + `: ${vcalN(l.n_dots)} نقطه` + (vcalNum(l.shift_um) !== null ? ` · اختلاف با پیش‌بینی ${vcalN(l.shift_um, 1)} µm` : '') +
+      (vcalNum(l.um_per_px) !== null ? ` · ${vcalN(l.um_per_px, 3)} µm/px` : '');
+  }
+  return head + `: نوک در u ${vcalN(l.u, 1)}، v ${vcalN(l.v, 1)} px · شعاع ${vcalN(l.r_px, 1)} px · تیزی ${vcalN(l.sharpness, 1)}` +
+    (vcalNum(l.half_mm) !== null ? ` · شبکه ±${vcalN(l.half_mm, 3)} mm` : '');
+}
+
+// --- The canvas: where the plan stops, relative to its start ------------------------------------------
+// Colours are the page's design tokens, read through getComputedStyle; with none to read, nothing
+// is drawn rather than a colour made up here.
+function vcalTokens() {
+  let cs = null;
+  try { cs = typeof getComputedStyle === 'function' ? getComputedStyle(document.documentElement) : null; } catch (e) { cs = null; }
+  if (!cs || typeof cs.getPropertyValue !== 'function') return null;
+  const t = {};
+  for (const k of ['accent', 'ok', 'bad', 'warn', 'dim', 'hair']) {
+    const v = String(cs.getPropertyValue('--' + k) || '').trim();
+    if (!v) return null;
+    t[k] = v;
+  }
+  return t;
+}
+function vcalViewFrom(steps, sx, sy, h) {
+  return { sx, sy, h, planned: steps.filter(o => o.op === 'moveto').map(o => [o.x, o.y]).concat([[sx, sy]]),
+    measured: [], current: [sx, sy], failed: null };
+}
+function vcalDraw(ui) {
+  const v = VCAL.view, cv = ui ? document.getElementById(ui.canvas) : null;
+  if (!v || !cv || typeof cv.getContext !== 'function') return;
+  const t = vcalTokens();
+  if (!t) return;
+  const ctx = cv.getContext('2d');
+  if (!ctx || typeof ctx.clearRect !== 'function') return;
+  const W = +cv.width || 180, H = +cv.height || 180;
+  const s = (Math.min(W, H) / 2 - 12) / Math.max(v.h, 0.05);
+  // X+ to the right, Y+ (the front of the machine) down: the table seen from above, operator below.
+  const at = p => [W / 2 + (p[0] - v.sx) * s, H / 2 + (p[1] - v.sy) * s];
+  const dot = (p, r, col) => { const [x, y] = at(p); ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill(); };
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = t.hair; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(W / 2, 0); ctx.lineTo(W / 2, H); ctx.moveTo(0, H / 2); ctx.lineTo(W, H / 2); ctx.stroke();
+  v.planned.forEach(p => dot(p, 2, t.dim));
+  v.measured.forEach(p => dot(p, 3, t.ok));
+  if (v.current) { const [x, y] = at(v.current); ctx.strokeStyle = t.accent; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, 6, 0, 2 * Math.PI); ctx.stroke(); }
+  if (v.failed) {
+    const [x, y] = at(v.failed);
+    ctx.strokeStyle = t.bad; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x - 6, y - 6); ctx.lineTo(x + 6, y + 6); ctx.moveTo(x + 6, y - 6); ctx.lineTo(x - 6, y + 6); ctx.stroke();
+  }
+}
+
+// --- The executor -------------------------------------------------------------------------------------
+// vcalRun(kind, params, ui): one calibration plan, begun on the camera service and executed here.
+// Returns true when the record was stored, false otherwise. The flow, and the residuals that hold for
+// every move it makes, are in the comment at the top of this block:
+// ⚠ a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+async function vcalRun(kind, params, ui) {
+  if (autoRunning || stepBusy || handStep) { vcalReport(ui, [visionFa({ reason: 'runner_active', detail: {} })]); return false; }
+  if (PAGE_MOTION.size) { vcalReport(ui, [visionFa({ reason: 'page_motion', detail: { codes: pageMotionCodes() } })]); return false; }
+  if (VCAL.busy) { vcalReport(ui, [visionFa({ reason: 'session_busy', detail: { here: true } })]); return false; }
+  VCAL.busy = true;
+  VCAL.abort = false;
+  VCAL.sessionId = null;
+  VCAL.ui = ui;
+  VCAL.log = []; VCAL.progress = ''; VCAL.askHtml = ''; VCAL.view = null;
+  vcalSetRunning(true);
+  const run = { kind, ui, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null };
+  try {
+    return await vcalRunPlan(run, params);
+  } catch (e) {
+    // A fault in this code ends the run like any refusal: the session is cancelled, nothing is sent.
+    return await vcalEnd(run, { reason: 'internal_error', detail: { error: 'page: ' + String((e && e.message) || e) } });
+  } finally {
+    VCAL.busy = false;
+    VCAL.sessionId = null;
+    VCAL.askResolve = null;
+    VCAL.askHtml = '';
+    vcalSetRunning(false);
+    vcalRender();
+  }
+}
+// Ends a run that did not finish: the reason, and - once any op was executed - the step and the Z
+// beliefs. Then the session is cancelled. Nothing is sent to this page's server here or after it.
+async function vcalEnd(run, problem, ctx) {
+  const lines = [visionFa(problem, ctx)];
+  if (run.started) lines.push(vcalStoppedHtml(run.k));
+  VCAL.progress = '';
+  VCAL.askHtml = '';
+  if (VCAL.view && run.started) VCAL.view.failed = VCAL.view.current;
+  vcalLog(...lines);
+  vcalDraw(run.ui);
+  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: ایستاد (${String((problem && problem.reason) || '')})${run.started ? `، مرحله‌ی ${faNum(run.k)}` : ''}.`);
+  if (VCAL.sessionId) {
+    const id = VCAL.sessionId;
+    VCAL.sessionId = null;
+    await vcPost(`/session/${encodeURIComponent(id)}/cancel`, {});
+  }
+  return false;
+}
+const vcalHalted = run => (stoppedSince(run.stops) ? { reason: 'stop_pressed', detail: {} } : VCAL.abort ? { reason: 'cancelled', detail: {} } : null);
+async function vcalRunPlan(run, params) {
+  const ui = run.ui;
+  vcalProgress('خواندن وضعیت دستگاه...');
+  let st = null;
+  try { st = await serverFetch('/api/status', { method: 'POST' }); } catch (e) { st = null; }
+  let h = vcalHalted(run);
+  if (h) return vcalEnd(run, h);
+  if (!st || typeof st !== 'object') return vcalEnd(run, { reason: 'server_silent', detail: {} });
+  updateUI(st);
+  if (!st.armed || !st.gantry_enabled || !st.datum_set) {
+    return vcalEnd(run, { reason: 'not_ready', detail: { armed: !!st.armed, gantry_enabled: !!st.gantry_enabled, datum_set: !!st.datum_set } });
+  }
+  vcalProgress('سرویس دوربین برنامه را می‌سازد...');
+  const b = await vcPost('/session/begin', { kind: run.kind, params, status: vcalStatusSubset(st), calib: calibData || null });
+  if (!b.ok) {
+    if (b.reason === 'session_busy' && b.detail && b.detail.session_id && b.detail.why === 'another_session') {
+      VCAL.foreign = { session_id: String(b.detail.session_id), kind: b.detail.kind };
+    }
+    return vcalEnd(run, b);
+  }
+  if (typeof b.session_id !== 'string' || !b.session_id) return vcalEnd(run, { reason: 'bad_plan', detail: { k: null, why: 'no_session_id' } });
+  VCAL.sessionId = b.session_id;
+  h = vcalHalted(run);
+  if (h) return vcalEnd(run, h);
+  const steps = Array.isArray(b.steps) ? b.steps.slice() : [];
+  const start = [st.x, st.y];
+  const bad = vcalCheckLimits(steps, st.limits, start, 0) || vcalValidatePlan(steps, 0, st);
+  if (bad) return vcalEnd(run, bad);
+  run.steps = steps;
+  run.limits = st.limits;
+  run.st = st;
+  run.env = vcalEnvelope(steps, start, b.envelope, st);
+  VCAL.view = vcalViewFrom(steps, start[0], start[1], Math.max(run.env.hx, run.env.hy));
+  vcalDraw(ui);
+  vcalProgress('منتظر تأیید شما...');
+  if (!vcalConfirm(ui.title, run.env, st)) return vcalEnd(run, { reason: 'declined', detail: {} });
+  h = vcalHalted(run);
+  if (h) return vcalEnd(run, h);
+  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: شروع (${faNum(run.steps.length)} مرحله).`);
+  run.started = true;
+  for (let j = 0; j < run.steps.length; j++) {
+    const op = run.steps[j];
+    run.k = j + 1;
+    h = vcalHalted(run);
+    if (h) return vcalEnd(run, h);
+    vcalProgress(vcalOpFa(op, j, run.steps.length));
+    if (VCAL_MOTION.includes(op.op)) {
+      // Is the session still this page's? One cancelled from another window ends the run here,
+      // before its next move.
+      const g = await vc(`/session/${encodeURIComponent(VCAL.sessionId)}`);
+      if (!g.ok) return vcalEnd(run, g);
+      h = vcalHalted(run);
+      if (h) return vcalEnd(run, h);
+    }
+    const r = await vcalStep(run, op, j);
+    if (r) return vcalEnd(run, r.problem, r.ctx);
+  }
+  return vcalFinish(run);
+}
+// One op. null when the run goes on, else {problem, ctx}.
+async function vcalStep(run, op, j) {
+  const halted = () => { const x = vcalHalted(run); return x ? { problem: x } : null; };
+  // A command to this page's server: any refusal, whatever its code, ends the run. Only the
+  // server's state object counts as an answer: every Send-Json $machineState and every
+  // Send-Refusal carries a boolean `armed`. api() reads a body that is not JSON - the server's
+  // plain-text "Server Error: ..." (HTTP 500), "Not Found" (404) or "Forbidden" (403) - as {},
+  // and that {} is not an accepted command: whether the board got the frame is unknown, so the
+  // run ends there (a Z raise that failed this way must not be followed by a gantry move).
+  const command = async path => {
+    const d = await api(path);
+    const x = halted();
+    if (x) return x;
+    if (!d) return { problem: { reason: 'server_silent', detail: {} } };
+    if (typeof d !== 'object' || typeof d.armed !== 'boolean') return { problem: { reason: 'server_silent', detail: { why: 'not_state' } } };
+    if (d.error) return { problem: { reason: 'refused', detail: { error: d.error, code: d.code || null } } };
+    return null;
+  };
+  switch (op.op) {
+    case 'moveto': {
+      const x = await command(`/api/moveto?x=${op.x.toFixed(4)}&y=${op.y.toFixed(4)}`);
+      if (x) return x;
+      const s = await waitUntilStopped(VCAL_MOVE_MS);
+      if (!s) {
+        if (stoppedSince(run.stops)) return { problem: { reason: 'stop_pressed', detail: {} } };
+        return { problem: { reason: machineState && machineState.armed === false ? 'disarmed' : 'move_timeout', detail: {} } };
+      }
+      if (VCAL.view && vcalNum(s.x) !== null && vcalNum(s.y) !== null) { VCAL.view.current = [s.x, s.y]; vcalDraw(run.ui); }
+      return null;
+    }
+    case 'z': return command(`/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}`);
+    case 'r': return command(`/api/head/r?nozzle=${op.nozzle}&steps=${op.steps}`);
+    case 'light': return command(`/api/camera/light?cam=${encodeURIComponent(op.cam)}&state=${op.state}`);
+    case 'wait': {
+      const end = Date.now() + op.ms;
+      while (Date.now() < end) {
+        await new Promise(r => setTimeout(r, Math.min(100, end - Date.now())));
+        const x = halted();
+        if (x) return x;
+      }
+      return null;
+    }
+    case 'ask': {
+      const yes = await vcalAsk(run, op);
+      if (yes) return null;
+      return halted() || { problem: { reason: 'cancelled', detail: { ask: true } } };
+    }
+    case 'measure': return vcalMeasure(run, op, j);
+    default: return { problem: { reason: 'bad_plan', detail: { k: j + 1, why: 'unknown_op' } } };
+  }
+}
+// An ask step: the plan waits for the operator («ادامه», or «لغو»). STOP and ⏹ answer it with «لغو».
+function vcalAsk(run, op) {
+  return new Promise(resolve => {
+    let timer = null;
+    const done = v => {
+      if (timer !== null) clearInterval(timer);
+      timer = null;
+      VCAL.askResolve = null;
+      VCAL.askHtml = '';
+      vcalRender();
+      resolve(v);
+    };
+    timer = setInterval(() => { if (vcalHalted(run)) done(false); }, 200);
+    VCAL.askResolve = done;
+    const detail = (op.detail && typeof op.detail === 'object') ? op.detail : {};
+    const msg = (typeof op.reason === 'string' && Object.prototype.hasOwnProperty.call(VISION_FA, op.reason))
+      ? VISION_FA[op.reason](detail, 'ask') : VISION_FA.ask_generic(detail, 'ask');
+    VCAL.askHtml = `${msg}\n<span class="toolbar"><button class="btn btn-primary" data-motion onclick="vcalAnswer(true)">ادامه</button><button class="btn" onclick="vcalAnswer(false)">لغو</button></span>`;
+    vcalRender();
+  });
+}
+function vcalAnswer(yes) { if (VCAL.askResolve) VCAL.askResolve(yes === true); }
+// A measure op: a fresh /api/status, then the sample. A re-plan in the answer is checked like the
+// first plan - fields, soft limits, the confirmed envelope - before any of it runs.
+async function vcalMeasure(run, op, j) {
+  let st = null;
+  try { st = await serverFetch('/api/status', { method: 'POST' }); } catch (e) { st = null; }
+  const h = vcalHalted(run);
+  if (h) return { problem: h };
+  if (!st || typeof st !== 'object') return { problem: { reason: 'server_silent', detail: {} } };
+  if (typeof st.armed !== 'boolean') return { problem: { reason: 'server_silent', detail: { why: 'not_state' } } };
+  updateUI(st);
+  // A machine disarmed since the last op (a lost ZMC disarms it on the server, which no press
+  // of this page counts): the plan ends here rather than at its next refused command.
+  if (st.armed !== true) return { problem: { reason: 'disarmed', detail: {} } };
+  const res = await vcPost(`/session/${encodeURIComponent(VCAL.sessionId)}/sample`, { i: op.i, status: vcalStatusSubset(st) });
+  if (!res.ok) {
+    if (VCAL.view && vcalNum(st.x) !== null) VCAL.view.current = [st.x, st.y];
+    return { problem: res };
+  }
+  const live = (res.live && typeof res.live === 'object') ? res.live : {};
+  const moved = live.start_moved;
+  if (op.rejog && moved !== undefined && moved !== null) {
+    // The operator jogged at the ask step and the camera service took where he left the gantry as
+    // the run's new start (TipGridSession._accept, live.start_moved): its re-plan is laid out from
+    // there, so the envelope he confirmed is measured from there too. Only then - a rejog measure
+    // that failed again (a second ask) leaves the session's start, and its re-plan, where they
+    // were. The new start must be the position this page just sent with the sample.
+    const to = (moved && typeof moved === 'object' && Array.isArray(moved.to)) ? moved.to : null;
+    if (!to || vcalNum(to[0]) === null || vcalNum(to[1]) === null || vcalNum(st.x) === null || vcalNum(st.y) === null
+      || Math.abs(to[0] - st.x) > VCAL_ENV_TOL_MM || Math.abs(to[1] - st.y) > VCAL_ENV_TOL_MM) {
+      return { problem: { reason: 'bad_plan', detail: { k: j + 1, why: 'start_moved' } }, ctx: 'mid' };
+    }
+    run.env.sx = to[0]; run.env.sy = to[1];
+    VCAL.view = vcalViewFrom(run.steps.slice(j + 1), to[0], to[1], VCAL.view ? VCAL.view.h : Math.max(run.env.hx, run.env.hy));
+  } else if (moved !== undefined && moved !== null) {
+    // A start that moved on a measure the operator was not asked to jog for: not this page's plan.
+    return { problem: { reason: 'bad_plan', detail: { k: j + 1, why: 'start_moved' } }, ctx: 'mid' };
+  }
+  if (VCAL.view && vcalNum(st.x) !== null && vcalNum(st.y) !== null) { VCAL.view.measured.push([st.x, st.y]); VCAL.view.current = [st.x, st.y]; }
+  VCAL.log = [vcalLiveFa(run.kind, res.live)];
+  const repl = res.replace_remaining, ins = res.insert;
+  if ((repl !== undefined && repl !== null && !Array.isArray(repl)) || (ins !== undefined && ins !== null && !Array.isArray(ins))) {
+    return { problem: { reason: 'bad_plan', detail: { k: j + 1, why: 'replan_not_a_list' } }, ctx: 'mid' };
+  }
+  if (Array.isArray(repl) || Array.isArray(ins)) {
+    let rest = Array.isArray(repl) ? repl : run.steps.slice(j + 1);
+    if (Array.isArray(ins)) rest = ins.concat(rest);
+    const cand = run.steps.slice(0, j + 1).concat(rest);
+    const bad = vcalCheckLimits(cand, run.limits, [run.env.sx, run.env.sy], j + 1) || vcalValidatePlan(cand, j + 1, run.st) ||
+      vcalCheckEnvelope(cand, j + 1, run.env);
+    if (bad) return { problem: bad, ctx: 'mid' };
+    run.steps = cand;
+    if (VCAL.view) VCAL.view.planned = cand.slice(j + 1).filter(o => o.op === 'moveto').map(o => [o.x, o.y]).concat([[run.env.sx, run.env.sy]]);
+  }
+  vcalDraw(run.ui);
+  return null;
+}
+const VCAL_RECORD_KIND = { plate: 'top_plate', tipgrid: 'bottom_map' };
+async function vcalFinish(run) {
+  vcalProgress('برازش و ذخیره‌ی نتیجه (تا دو دقیقه)...');
+  // What is active of this kind before the finish. A finish this page gives up on (no answer within
+  // VCAL_FINISH_MS, or the connection lost) goes on in the camera service - its cancel does not wait
+  // for it - and may still store the record and, for an ok verdict, activate it.
+  const kind = VCAL_RECORD_KIND[run.kind];
+  const pre = await vc('/cal/active');
+  const fin = await vcPost(`/session/${encodeURIComponent(VCAL.sessionId)}/finish`, {}, VCAL_FINISH_MS);
+  if (!fin.ok) {
+    const r = await vcalEnd(run, fin);
+    if (fin.reason === 'camera_offline') vcalLog(...await vcalFinishAftermath(kind, pre));
+    return r;
+  }
+  VCAL.sessionId = null;   // the camera service closed it with the record
+  VCAL.progress = '';
+  VCAL.log = vcalResultLines(run.kind, fin);
+  VCAL.log.push(vcalZBeliefHtml(vcalZBeliefs()));
+  vcalRender();
+  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: ذخیره شد (${String(fin.record_id || '')}، ${String((fin.verdict || {}).level || '')}).`);
+  const a = await vcalLoadActive();
+  if (fin.activated === true) vcalLog(...await vcalApplyBridges(a, [fin.kind]));
+  return true;
+}
+
+// --- Results --------------------------------------------------------------------------------------------
+function vcalVerdictTag(level) {
+  if (level === 'ok') return '<span class="tag ok">قابل قبول</span>';
+  if (level === 'warn') return '<span class="tag warn">⚠ مرزی</span>';
+  return '<span class="tag" style="background:var(--bad-soft);color:var(--bad)">⛔ رد</span>';
+}
+// The one-line summary of a record, worded here (vision_session.key_fa's figures).
+function vcalKeyFa(kind, r) {
+  if (!r || typeof r !== 'object') return 'نامعلوم';
+  if (kind === 'top_plate') {
+    const g = (r.gantry && typeof r.gantry === 'object') ? r.gantry : {};
+    const sx = vcalNum(g.scale_x), sy = vcalNum(g.scale_y), sq = vcalNum(g.nonortho_mrad);
+    return `${vcalN((r.camera || {}).um_per_px, 2)} µm/px · X ${vcalN(sx === null ? null : (sx - 1) * 100, 2, true)}٪ · Y ${vcalN(sy === null ? null : (sy - 1) * 100, 2, true)}٪ · گونیا ${vcalN(sq === null ? null : Math.abs(sq) * 100, 0)} µm در ۱۰۰ mm`;
+  }
+  if (kind === 'bottom_map') {
+    return `${vcalN(r.um_per_px, 2)} µm/px (با حرکت گانتری) · آینه‌ای: ${r.mirrored === true ? 'بله' : r.mirrored === false ? 'خیر' : 'نامعلوم'}`;
+  }
+  if (kind === 'nozzle_axes') {
+    const noz = (r.nozzles && typeof r.nozzles === 'object') ? Object.values(r.nozzles) : [];
+    const got = noz.filter(v => v && typeof v === 'object' && !v.skipped);
+    const runs = got.map(v => vcalNum(v.runout_um)).filter(v => v !== null);
+    return `${vcalN(got.length)} نازل · لنگی بیشینه ${vcalN(runs.length ? Math.max(...runs) : null, 0)} µm`;
+  }
+  if (kind === 'r_cal') return `${vcalN(r.k_r, 2, true)} گام بر درجه · جهت اندازه‌گیری‌شده`;
+  return 'نامعلوم';
+}
+function vcalChecksHtml(verdict) {
+  const checks = (verdict && Array.isArray(verdict.checks)) ? verdict.checks : [];
+  return checks.map(c => `${c.level === 'ok' ? '✓' : c.level === 'warn' ? '⚠' : '⛔'} ${vcalCheckName(c.id)}: ${vcalCheckValue(c.value, c.unit, c.id)} (حد ${vcalCheckLimit(c.limit, c.unit, c.id)})`).join('\n');
+}
+function vcalResultLines(kind, fin) {
+  const r = (fin.result && typeof fin.result === 'object') ? fin.result : {};
+  const level = (fin.verdict && fin.verdict.level) || 'fail';
+  const rid = VCAL_RECORD_ID.test(String(fin.record_id)) ? String(fin.record_id) : null;
+  const L = [`${vcalVerdictTag(level)} ${vcalKeyFa(fin.kind, r)} · رکورد ${vcalS(fin.record_id)}`];
+  if (fin.activated === true) L.push('✓ فعال شد؛ از این به بعد اندازه‌گیری‌ها با این کالیبراسیون حساب می‌شوند.');
+  else if (level === 'warn') {
+    L.push(visionFa({ reason: 'fit_residual', detail: Object.assign({ level: 'warn' }, fin.detail || {}) }));
+    // Inside a JS string in an onclick attribute esc() cannot stop a quote breakout (the HTML parser
+    // decodes &#39; back to ' before the handler is compiled), so only checked values go there: the
+    // id matched VCAL_RECORD_ID, and the kind is one of VCAL_BRIDGE's own keys, never the answer's text.
+    const kindLit = Object.keys(VCAL_BRIDGE).find(k => k === fin.kind);
+    if (rid && kindLit) L.push(`<span class="toolbar"><button class="btn" onclick="vcalActivate('${esc(rid)}', '${esc(kindLit)}')">فعال کن</button></span>`);
+  } else L.push(visionFa({ reason: 'fit_residual', detail: Object.assign({ level: 'fail' }, fin.detail || {}) }) + ' این نتیجه هرگز فعال نمی‌شود.');
+  const checks = vcalChecksHtml(fin.verdict);
+  if (checks) L.push(checks);
+  if (fin.kind === 'top_plate') {
+    const c = (r.camera && typeof r.camera === 'object') ? r.camera : {};
+    const g = (r.gantry && typeof r.gantry === 'object') ? r.gantry : {};
+    const pct = v => (vcalNum(v) === null ? null : (v - 1) * 100);
+    L.push(`دوربین بالا: ${vcalN(c.um_per_px, 3)} µm/px · چرخش ${vcalN(c.rot_deg, 2, true)}° · آینه‌ای: ${c.mirrored === true ? 'بله' : c.mirrored === false ? 'خیر' : 'نامعلوم'}`);
+    L.push(`مقیاس گانتری (اندازه‌ی صفحه بر حرکت فرمان‌داده‌شده): X ${vcalN(pct(g.scale_x), 3, true)}٪ ± ${vcalN(vcalPct(g.sigma_claimed_x), 3)}٪ · Y ${vcalN(pct(g.scale_y), 3, true)}٪ ± ${vcalN(vcalPct(g.sigma_claimed_y), 3)}٪ (دقت گام صفحه ${vcalN(r.pitch_tol_um, 1)} µm در این ± حساب شده)`);
+    L.push(`گونیای X و Y: ${vcalN(g.nonortho_mrad, 3, true)} mrad (${vcalN(vcalNum(g.nonortho_mrad) === null ? null : Math.abs(g.nonortho_mrad) * 100, 0)} µm در ۱۰۰ mm) · برگشت به نقطه‌ی شروع: ${vcalN(r.repeat_um, 1)} µm`);
+    const now = Array.isArray(g.ppm_now) ? g.ppm_now : [], sug = Array.isArray(g.ppm_suggested) ? g.ppm_suggested : [];
+    L.push(`pulses/mm پیشنهادی (فقط گزارش، اعمال نشد): X ${vcalN(now[0], 2)} → ${vcalN(sug[0], 2)} · Y ${vcalN(now[1], 2)} → ${vcalN(sug[1], 2)}. اعمال آن همه‌ی جاهای ثبت‌شده و محدوده‌ی ایمن را جابه‌جا می‌کند و تصمیم مالک دستگاه است: سرور را ببندید، machine-state.json را ویرایش کنید، دوباره روشن کنید، «⟲ ریست» بزنید و مرحله‌های ۱ تا ۳ را دوباره اجرا کنید.`);
+    L.push(`${vcalN(r.n_poses)} توقف · کمترین نقطه در یک توقف ${vcalN(r.dots_per_pose_min)} · پوشش تصویر ${vcalN(vcalPct(r.hull_frac), 0)}٪ · درجه‌ی مدل عدسی ${vcalN(r.deg)}`);
+  } else if (fin.kind === 'bottom_map') {
+    const why = { no_top_plate: 'مقیاس واقعی پس از مرحله‌ی ۱ (صفحه) معلوم می‌شود', top_plate_unverified: 'رکورد مرحله‌ی ۱ با پرونده‌اش نمی‌خواند، پس از آن استفاده نشد', top_plate_A_unusable: 'مقیاس مرحله‌ی ۱ قابل استفاده نبود' };
+    L.push(`دوربین پایین: ${vcalN(r.um_per_px, 3)} µm/px با حرکت فرمان‌داده‌شده‌ی گانتری · ` +
+      (vcalNum(r.um_per_px_true) !== null ? `${vcalN(r.um_per_px_true, 3)} µm/px با مقیاس صفحه` : (why[r.um_per_px_true_why] || 'مقیاس واقعی نامعلوم')));
+    L.push(`چرخش ${vcalN(r.rot_deg, 2, true)}° · آینه‌ای: ${r.mirrored === true ? 'بله' : r.mirrored === false ? 'خیر' : 'نامعلوم'} · خطا rms ${vcalN(r.rms_px, 3)} px، بیشینه ${vcalN(r.max_px, 3)} px · ${vcalN(r.n_distinct)} جای متفاوت از ${vcalN(r.n)} توقف · شبکه ±${vcalN(r.half_mm, 3)} mm`);
+    const gt = Array.isArray(r.g_tip_on_centre) ? r.g_tip_on_centre : [];
+    L.push(`نوک نازل ${vcalN(r.nozzle)} وسط تصویر است وقتی گانتری در X=${vcalN(gt[0], 3)}، Y=${vcalN(gt[1], 3)} mm باشد (نوک، نه محور: R نچرخید).`);
+  }
+  const ev = Array.isArray(fin.evidence) ? fin.evidence : [];
+  const links = ev.filter(e => e && /^[0-9a-f]{8,128}$/i.test(String(e.image))).map(e =>
+    `<a href="${CAM}/api/evidence/image/${encodeURIComponent(String(e.image))}" target="_blank" rel="noopener">${e.which === 'last' ? 'تصویر آخرین توقف' : 'تصویر اولین توقف'}</a>`);
+  if (links.length) L.push('شاهد: ' + links.join(' · '));
+  return L;
+}
+
+// --- The active calibration, and the bridges to the older code ---------------------------------------
+function vcalMatrixOk(m) {
+  if (!m || typeof m !== 'object') return false;
+  const v = ['xx', 'xy', 'yx', 'yy'].map(k => vcalNum(m[k]));
+  return !v.some(x => x === null) && Math.abs(v[0] * v[3] - v[2] * v[1]) >= 1;
+}
+// Posts the active record's preview matrix of each kind to this page's server: cam_* for the top
+// camera (top_plate), bcam_* for the bottom one (bottom_map). centerOnMark, recover-from-mark and the
+// older wizards move by these. Only a record that verified gives a bridge (camera_service withholds
+// the others). Returns the Persian lines saying what was posted.
+// ⚠ A bridge changes how far those routines move the gantry (and recover-from-mark sets the datum
+// from it); the server refuses only a matrix with |det| < 1, and this page applies the same rule
+// first. Not a safety function, and the standing residuals hold for every move made by it: a
+// single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height
+// is a belief; no software stop is proven to reach the head board's Z lifts (106r's effect is
+// unproven).
+async function vcalApplyBridges(active, kinds) {
+  const out = [];
+  for (const kind of kinds) {
+    const b = Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind) ? VCAL_BRIDGE[kind] : null;
+    if (!b) continue;
+    const m = active && active.ok && active.bridges ? active.bridges[b.key] : null;
+    if (!vcalMatrixOk(m)) {
+      out.push(`⚠ مقیاس پیش‌نمایش دوربین ${b.cam} به سرور داده نشد: کالیبراسیون فعال آن ماتریس قابل استفاده‌ای ندارد (یا با پرونده‌اش نمی‌خواند).`);
+      continue;
+    }
+    let d = null;
+    try {
+      d = await serverFetch(b.path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ xx: m.xx, xy: m.xy, yx: m.yx, yy: m.yy }) });
+    } catch (e) { d = null; }
+    if (!d || typeof d !== 'object' || typeof d.armed !== 'boolean') { out.push(`⚠ مقیاس پیش‌نمایش دوربین ${b.cam} به سرور نرسید (سرور جواب نداد، یا پاسخش وضعیت دستگاه نبود).`); continue; }
+    updateUI(d);
+    if (d.error) { out.push(`⚠ سرور مقیاس پیش‌نمایش دوربین ${b.cam} را نپذیرفت.\n${esc(translateRefusal(String(d.error)))}`); continue; }
+    out.push(`✓ مقیاس پیش‌نمایش دوربین ${b.cam} از کالیبراسیون فعال به سرور داده شد (۱ mm X = ${vcalN(Math.hypot(m.xx, m.xy), 1)} px)؛ «🎯 رفتن دقیق روی نشانگر» و جادوگرها از این به بعد با آن حرکت می‌کنند.`);
+  }
+  return out;
+}
+const VCAL_TILES = { top_plate: 'vcalSumTop', bottom_map: 'vcalSumBottom', nozzle_axes: 'vcalSumAxes', r_cal: 'vcalSumR' };
+function vcalRenderSummary(a) {
+  const badge = document.getElementById('vcalBadge');
+  if (badge) {
+    badge.textContent = a && a.ok ? 'سرویس دوربین: وصل' : 'سرویس دوربین جواب نمی‌دهد';
+    badge.style.color = a && a.ok ? 'var(--ok)' : 'var(--bad)';
+    badge.style.borderColor = a && a.ok ? 'var(--ok)' : 'var(--bad)';
+  }
+  for (const kind of Object.keys(VCAL_TILES)) {
+    let html;
+    const rec = a && a.ok ? a[kind] : undefined;
+    if (!a || !a.ok) html = 'نامعلوم (سرویس دوربین جواب نمی‌دهد)';
+    else if (!rec) html = 'انجام نشده';
+    else if (rec.verified === false) html = '⚠ رکورد فعال با پرونده‌اش نمی‌خواند و استفاده نمی‌شود';
+    else html = `${vcalKeyFa(kind, rec.result)} ${vcalVerdictTag(rec.verdict)} <span class="num">${esc(faNum(String(rec.created_utc || '').slice(0, 10)))}</span>`;
+    vcalSetHtml(VCAL_TILES[kind], html);
+  }
+}
+// cal/active: the summary tiles. One request at a time.
+async function vcalLoadActive() {
+  if (VCAL.activeLoading) return VCAL.active;
+  VCAL.activeLoading = true;
+  try {
+    const a = await vc('/cal/active');
+    VCAL.active = a.ok ? a : null;
+    vcalRenderSummary(a);
+    return a;
+  } finally {
+    VCAL.activeLoading = false;
+  }
+}
+// Lines added under a block's result: the plate's for top_plate, the tip grid's for bottom_map.
+function vcalAppend(kind, lines) {
+  const el = document.getElementById(kind === 'bottom_map' ? VCAL_UI.tipgrid.out : VCAL_UI.plate.out);
+  if (el) el.innerHTML = [el.innerHTML, ...lines].filter(Boolean).join('\n');
+}
+// After a finish this page gave up on: did the camera service store and activate a record of this
+// kind all the same? Says so with its id, and leaves the bridge to the operator's click
+// (vcalBridgeClick) - this page posts no scale for a run it reported as stopped.
+async function vcalFinishAftermath(kind, pre) {
+  if (!kind) return [];
+  const idOf = a => (a && a[kind] && typeof a[kind] === 'object' ? String(a[kind].id || '') : '');
+  const before = pre && pre.ok ? idOf(pre) : null;
+  const a = await vcalLoadActive();
+  if (!a || !a.ok || before === null) {
+    return ['⚠ معلوم نیست سرویس دوربین بعد از این، نتیجه‌ی این اجرا را ذخیره و فعال کرده یا نه: کالیبراسیون فعال خوانده نشد. پیش از «🎯 رفتن دقیق روی نشانگر» و جادوگرها، زبانه‌ی کالیبراسیون را دوباره باز کنید و خلاصه‌ی بالای کارت را ببینید.'];
+  }
+  const now = idOf(a);
+  if (now === before) {
+    return ['سرویس دوربین تا این لحظه کالیبراسیون تازه‌ای از این نوع فعال نکرده، ولی ممکن است هنوز در حال ذخیره باشد. پیش از «🎯 رفتن دقیق روی نشانگر» و جادوگرها، زبانه‌ی کالیبراسیون را دوباره باز کنید و خلاصه‌ی بالای کارت را ببینید.'];
+  }
+  const kindLit = Object.keys(VCAL_BRIDGE).find(k => k === kind);
+  return [`⚠ با این حال سرویس دوربین رکورد ${vcalS(now)} را ذخیره و فعال کرد. مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kindLit].cam} به سرور داده نشد، پس «🎯 رفتن دقیق روی نشانگر» و جادوگرها هنوز با مقیاس قبلی حرکت می‌کنند. اگر می‌خواهید از این به بعد با این رکورد حرکت کنند، دکمه‌ی زیر را بزنید.`,
+    `<span class="toolbar"><button class="btn" onclick="vcalBridgeClick('${esc(kindLit)}')">دادن مقیاس پیش‌نمایش به سرور</button></span>`];
+}
+// The operator's click: the active record's preview matrix of this kind to the server, after a confirm.
+async function vcalBridgeClick(kind) {
+  if (!Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind)) return false;
+  if (VCAL.busy) { vcalAppend(kind, [VISION_FA.session_busy({ here: true })]); return false; }
+  if (PAGE_MOTION.size) { vcalAppend(kind, [VISION_FA.page_motion({ codes: pageMotionCodes() }, 'activate')]); return false; }
+  if (!confirm(`مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} از کالیبراسیون فعال به سرور داده شود؟\n«🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
+  const a = await vcalLoadActive();
+  vcalAppend(kind, await vcalApplyBridges(a, [kind]));
+  return true;
+}
+// A warn-level record, activated by the operator's click.
+async function vcalActivate(rid, kind) {
+  const add = lines => vcalAppend(kind, lines);
+  if (VCAL.busy) { add([VISION_FA.session_busy({ here: true })]); return false; }
+  // A routine of this page moving by the camera scale (goToMarker's centring) reads it at every
+  // step: the scale is not changed under it.
+  if (PAGE_MOTION.size) { add([VISION_FA.page_motion({ codes: pageMotionCodes() }, 'activate')]); return false; }
+  if (!VCAL_RECORD_ID.test(String(rid)) || !Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind)) return false;
+  if (!confirm(`این کالیبراسیون مرزی است (⚠). فعالش کنیم؟\nمقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} با آن عوض می‌شود و «🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
+  const r = await vcPost(`/cal/activate?id=${encodeURIComponent(rid)}`, {});
+  if (!r.ok) { add([visionFa(r)]); return false; }
+  const a = await vcalLoadActive();
+  add(['✓ فعال شد.', ...await vcalApplyBridges(a, [kind])]);
+  return true;
+}
+// At boot: the summary, and each bridge the server does not have yet (its cam_xx or bcam_xx is null)
+// from the active record that verified. A bridge the server already has is never overwritten here.
+async function vcalBoot() {
+  vcalB1Envelope();
+  vcalB2Envelope();
+  const a = await vcalLoadActive();
+  const g = machineState && machineState.gantry_cfg;
+  if (!a || !a.ok || !g || typeof g !== 'object') return;
+  const kinds = [];
+  if (g.cam_xx == null && vcalMatrixOk((a.bridges || {}).cam_preview)) kinds.push('top_plate');
+  if (g.bcam_xx == null && vcalMatrixOk((a.bridges || {}).bcam_preview)) kinds.push('bottom_map');
+  if (!kinds.length) return;
+  const lines = await vcalApplyBridges(a, kinds);
+  vcalSetHtml('vcalAbortOut', lines.join('\n'));
+}
+
+// --- The blocks -----------------------------------------------------------------------------------------
+function vcalField(id, min, max, field) {
+  const el = document.getElementById(id);
+  const raw = el ? String(el.value === undefined || el.value === null ? '' : el.value).trim() : '';
+  const v = raw === '' ? NaN : Number(raw);
+  if (!isFinite(v) || v < min || v > max) return { bad: { field, min, max } };
+  return { v };
+}
+function vcalPlateParams() {
+  const pitch = vcalField('vcalPitch', 0.05, 10, 'گام نقطه‌ها (mm)');
+  const plate = vcalField('vcalPlateMm', 5, 300, 'اندازه‌ی صفحه (mm)');
+  const tol = vcalField('vcalPitchTol', 0, 100, 'دقت گام از گواهی (µm)');
+  const zms = vcalField('vcalZMsPerMm', VCAL_Z_MS_MIN, 2000, 'انتظار برای هر میلی‌متر بالا رفتن Z (ms)');
+  for (const f of [pitch, plate, tol, zms]) if (f.bad) return { bad: f.bad };
+  const boot = Math.max(2, 0.3 * pitch.v), half = Math.min(0.32 * plate.v, 16);
+  if (boot > half) return { bad: { why: 'plate_small', boot, half, pitch: pitch.v, plate: plate.v } };
+  return { params: { pitch_mm: pitch.v, plate_mm: plate.v, pitch_tol_um: tol.v, grid_n: 5, z_ms_per_mm: zms.v } };
+}
+function vcalTipParams() {
+  const half = vcalField('vcalHalf', 0.1, 5, 'نیم‌دامنه‌ی شبکه (mm)');
+  const zms = vcalField('vcalZMsPerMm', VCAL_Z_MS_MIN, 2000, 'انتظار برای هر میلی‌متر بالا رفتن Z (ms)');
+  for (const f of [half, zms]) if (f.bad) return { bad: f.bad };
+  return { params: { nozzle: 1, max_half_mm: half.v, grid_n: 5, z_ms_per_mm: zms.v } };
+}
+// The run button's label: how many stops, and how far from the start (plan_plate: 5 bootstrap stops,
+// n x n, and the return; a third of the plate, at most 16 mm).
+function vcalB1Envelope() {
+  const el = document.getElementById('vcalB1Env');
+  if (!el) return;
+  const p = vcalPlateParams();
+  if (p.bad) { el.textContent = 'اندازه‌ها را درست کنید'; return; }
+  const n = p.params.grid_n;
+  el.textContent = `حدود ${vcalFa(5 + n * n + 1)} توقف، تا ±${vcalFa(Math.min(0.32 * p.params.plate_mm, 16), 1)} mm`;
+}
+// Block 2's run button and warn-note: 28 stops (plan_tip_grid: 3 bootstrap stops, 5 x 5, and the
+// move back) up to the half-span in the form - the most the grid moves with nozzle 1 down (the
+// camera service only shrinks it, to the field of view). The confirm states the plan's own span.
+function vcalB2Envelope() {
+  const btn = document.getElementById('vcalB2Env'), note = document.getElementById('vcalB2Span');
+  const half = vcalField('vcalHalf', 0.1, 5, 'نیم‌دامنه‌ی شبکه (mm)');
+  if (half.bad) {
+    if (btn) btn.textContent = 'نیم‌دامنه را درست کنید';
+    if (note) note.textContent = 'نیم‌دامنه‌ای که وارد می‌کنید (حداکثر ±۵ mm)';
+    return;
+  }
+  const H = half.v;
+  const t = vcalFa(H, Number.isInteger(H) ? 0 : Math.abs(H * 10 - Math.round(H * 10)) < 1e-9 ? 1 : 2);
+  if (btn) btn.textContent = `${vcalFa(3 + 5 * 5)} توقف کوچک، تا ±${t} mm`;
+  if (note) note.textContent = `±${t} mm`;
+}
+async function vcalPlate() {
+  const p = vcalPlateParams();
+  if (p.bad) { vcalReport(VCAL_UI.plate, [VISION_FA.bad_input(p.bad)]); return false; }
+  return vcalRun('plate', p.params, VCAL_UI.plate);
+}
+async function vcalTipGrid() {
+  const p = vcalTipParams();
+  if (p.bad) { vcalReport(VCAL_UI.tipgrid, [VISION_FA.bad_input(p.bad)]); return false; }
+  return vcalRun('tipgrid', p.params, VCAL_UI.tipgrid);
+}
+// 🔍: one look through the camera; nothing moves.
+async function vcalLook(ui, path, render) {
+  if (VCAL.busy) { vcalReport(ui, [VISION_FA.session_busy({ here: true })]); return; }
+  if (VCAL.checkBusy) return;
+  VCAL.checkBusy = true;
+  vcalReport(ui, ['نگاه با دوربین...']);
+  try {
+    const r = await vc(path);
+    vcalReport(ui, [r.ok ? render(r) : visionFa(r, 'check')]);
+  } finally {
+    VCAL.checkBusy = false;
+  }
+}
+async function vcalPlateCheck() {
+  const p = vcalField('vcalPitch', 0.05, 10, 'گام نقطه‌ها (mm)');
+  if (p.bad) { vcalReport(VCAL_UI.plate, [VISION_FA.bad_input(p.bad)]); return; }
+  await vcalLook(VCAL_UI.plate, `/dots?cam=top&pitch_mm=${encodeURIComponent(p.v)}`, r =>
+    `✓ صفحه دیده می‌شود: ${vcalN(r.n)} نقطه · ${vcalN(r.um_per_px, 2)} µm/px · چرخش ${vcalN(r.rot_deg, 2, true)}° · خطای شبکه ${vcalN(r.rms_um, 1)} µm · پوشش تصویر ${vcalN(vcalPct(r.hull_frac), 0)}٪ · فریم #${vcalN(r.seq)}`);
+}
+async function vcalTipCheck() {
+  await vcalLook(VCAL_UI.tipgrid, '/tip?cam=bottom', r =>
+    `✓ نوک دیده می‌شود: u ${vcalN(r.u, 1)}، v ${vcalN(r.v, 1)} px · شعاع ${vcalN(r.r_px, 1)} px · تیزی ${vcalN(r.sharpness, 1)} · فریم #${vcalN(r.seq)}`);
+}
+// The sharpness monitor: every 0.7 s while it is on, this tab is open, the page is visible, no plan of
+// this page runs, and its last look has been answered.
+function vcalSharpToggle() {
+  VCAL.sharpOn = !VCAL.sharpOn;
+  const b = document.getElementById('vcalSharpLive');
+  if (b) {
+    b.setAttribute('aria-pressed', VCAL.sharpOn ? 'true' : 'false');
+    b.textContent = VCAL.sharpOn ? 'پایش تیزی: روشن' : 'پایش تیزی: خاموش';
+  }
+  if (VCAL.sharpOn && VCAL.sharpTimer === null) VCAL.sharpTimer = setInterval(vcalSharpTick, 700);
+  if (!VCAL.sharpOn && VCAL.sharpTimer !== null) {
+    clearInterval(VCAL.sharpTimer);
+    VCAL.sharpTimer = null;
+    vcalSetHtml('vcalSharpOut', '');
+  }
+}
+async function vcalSharpTick() {
+  if (!VCAL.sharpOn || VCAL.busy || VCAL.sharpBusy || document.hidden || currentActiveTab !== 'calib') return;
+  VCAL.sharpBusy = true;
+  try {
+    const r = await vc('/tip?cam=bottom', undefined, 5000);
+    if (!VCAL.sharpOn) return;
+    vcalSetHtml('vcalSharpOut', r.ok
+      ? `تیزی ${vcalN(r.sharpness, 1)} · شعاع نوک ${vcalN(r.r_px, 1)} px · u ${vcalN(r.u, 1)} · v ${vcalN(r.v, 1)} · فریم #${vcalN(r.seq)}`
+      : visionFa(r, 'check'));
+  } finally {
+    VCAL.sharpBusy = false;
+  }
+}
+// ⏹: ends this page's plan after the op in flight (it stops nothing that is moving), or - with no plan
+// of this page running - cancels the session another window left open, after asking.
+async function vcalAbortClick() {
+  if (VCAL.busy) {
+    VCAL.abort = true;
+    if (VCAL.askResolve) VCAL.askResolve(false);
+    vcalSetHtml('vcalAbortOut', '⏹ برنامه بعد از حرکتی که در جریان است متوقف می‌شود؛ حرکتی که فرستاده شده متوقف نمی‌شود (برای آن STOP).');
+    return;
+  }
+  if (VCAL.foreign && VCAL.foreign.session_id) {
+    if (!confirm('یک برنامه‌ی کالیبراسیون از پنجره‌ی دیگری (یا صفحه‌ای که بسته شد) هنوز در سرویس دوربین باز است. لغوش کنیم؟\nآن پنجره پیش از حرکت بعدی‌اش می‌ایستد؛ حرکتی که فرستاده شده متوقف نمی‌شود.')) return;
+    const f = VCAL.foreign;
+    VCAL.foreign = null;
+    const r = await vcPost(`/session/${encodeURIComponent(f.session_id)}/cancel`, {});
+    vcalSetHtml('vcalAbortOut', r.ok
+      ? (r.cancelled ? '✓ برنامه‌ی باز لغو شد؛ حالا می‌توانید دوباره بزنید.' : 'آن برنامه دیگر باز نبود؛ حالا می‌توانید دوباره بزنید.')
+      : visionFa(r));
+    return;
+  }
+  vcalSetHtml('vcalAbortOut', 'برنامه‌ای از این صفحه در جریان نیست.');
+}
+// === VCAL END ===
+
 // --- Vision datum (top camera on a fixed round mark) ---
 async function topMark() {
   try {
@@ -2527,7 +3896,10 @@ const MARK_NOT_SEEN = 'نشانگر در تصویر دوربین بالا دید
 
 // Camera scale and orientation from the marker itself: 1 mm in X, back, 1 mm in Y, back.
 // Returns true when stored. Run by goToMarker the first time, with the marker in view.
-async function calibrateTopCam() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function calibrateTopCam() { return pageMotion('calibrateTopCam', () => calibrateTopCamRun()); }
+async function calibrateTopCamRun() {
   // Each move back is made whether or not the mark was seen, but never after a STOP or Disarm.
   const stops = stopCount;
   const p0 = await settleMark(); if (!p0) { vInfo(MARK_NOT_SEEN); return false; }
@@ -2547,7 +3919,10 @@ async function calibrateTopCam() {
 }
 
 // Move the gantry until the mark sits on the image centre. Returns true when centred.
-async function centerOnMark() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function centerOnMark() { return pageMotion('centerOnMark', () => centerOnMarkRun()); }
+async function centerOnMarkRun() {
   const g = machineState.gantry_cfg || {};
   if (g.cam_xx == null) { vInfo('اول دوربین را کالیبره کنید (تنظیم اولیه).'); return false; }
   const det = g.cam_xx * g.cam_yy - g.cam_yx * g.cam_xy;
@@ -2572,7 +3947,10 @@ async function centerOnMark() {
 // then calibrates the camera (1 mm in X and Y) and records where the marker is.
 // It positions only - the datum stays the sensor home - and says how far the marker sat from
 // where it was recorded, which is the sensor home's repeatability, measured.
-async function goToMarker() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function goToMarker() { return pageMotion('goToMarker', () => goToMarkerRun()); }
+async function goToMarkerRun() {
   if (!machineState.datum_set) { vInfo('اول «⟲ ریست» را بزنید تا گانتری Home شود.'); return; }
   const stops = stopCount;
   if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
@@ -2609,7 +3987,10 @@ async function goToMarker() {
 
 // Recover the datum after a power-on without moving: the top camera looks at the fixed
 // reference mark where the gantry already stands and the server works back to a position.
-async function recoverDatumFromMark() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function recoverDatumFromMark() { return pageMotion('recoverDatumFromMark', () => recoverDatumFromMarkRun()); }
+async function recoverDatumFromMarkRun() {
   const g = machineState.gantry_cfg || {};
   if (g.mark_x_mm == null || g.cam_xx == null) { vInfo('تنظیم اولیه انجام نشده: اول دوربین را کالیبره کنید و علامت مرجع را ثبت کنید.'); return; }
   vInfo('دنبال علامت مرجع در تصویر دوربین بالا...');
@@ -2695,7 +4076,10 @@ function renderRepeatHistory() {
   host.style.display = repeatHistory.length ? '' : 'none';
   tb.innerHTML = repeatHistory.slice(-8).reverse().map(h => `<tr><td>${h.label}</td><td class="mono">${h.t.toFixed(2)} s</td><td class="mono">${h.max.toFixed(0)} µm</td><td class="mono">${h.mean.toFixed(0)} µm</td><td class="mono">${h.noise.toFixed(0)} µm</td></tr>`).join('');
 }
-async function motionRepeatTest() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function motionRepeatTest() { return pageMotion('motionRepeatTest', () => motionRepeatTestRun()); }
+async function motionRepeatTestRun() {
   const info = t => { const e = document.getElementById('repeatInfo'); if (e) e.textContent = t; };
   const g = machineState.gantry_cfg || {}, L = machineState.limits || {}, m = machineState.motion_cfg || {};
   if (!machineState.datum_set) { info('اول «⟲ ریست» را بزنید.'); return; }
@@ -2755,7 +4139,10 @@ async function motionRepeatTest() {
 
 // A real homing cycle on the controller. Refuses, with the reason, until the home switches
 // reach the ZMC's inputs - they are on the old gantry board today.
-async function homeOnSwitches() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function homeOnSwitches() { return pageMotion('homeOnSwitches', () => homeOnSwitchesRun()); }
+async function homeOnSwitchesRun() {
   const why = (machineState.homing_blockers || []);
   if (why.length) { alert('Home روی سنسور ممکن نیست:\n\n' + why.join('\n')); return; }
   if (!confirm('نازل‌ها بالا می‌روند، X و Y تا سنسورهای عقب-راست می‌روند و بعد تا نقطهٔ توقف جلو می‌آیند. دست روی دکمهٔ قارچی (E-stop) باشد. ادامه؟')) return;
@@ -2793,7 +4180,10 @@ async function scanInputs() {
     : 'خوانده شد. حالا فلز را داخل شکاف سنسور ببرید و دوباره بزنید.');
 }
 
-async function goPark() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function goPark() { return pageMotion('goPark', () => goParkRun()); }
+async function goParkRun() {
   await api('/api/park');
 }
 
@@ -2843,7 +4233,10 @@ function onCalibNozzleChange() {
 // Which nozzle the last "go to the bottom camera" took there: the save below turns the jogged
 // gantry position into THAT nozzle's offset, so it refuses if the selection changed since.
 let bottomCamNozzle = null;
-async function moveToBottomCam() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function moveToBottomCam() { return pageMotion('moveToBottomCam', () => moveToBottomCamRun()); }
+async function moveToBottomCamRun() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   logAction(`در حال هدایت نازل ${noz} به مرکز دوربین پایین و تنظیم فوکوس...`);
   const r = await api(`/api/calibration/move-to-bottom-cam?nozzle=${noz}`);
@@ -2853,7 +4246,10 @@ async function moveToBottomCam() {
   if (why && /Head board command not delivered/.test(why[1])) showToast('نازل پایین نیامد. ' + translateRefusal(why[1]));
 }
 
-async function autoCenterAi() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function autoCenterAi() { return pageMotion('autoCenterAi', () => autoCenterAiRun()); }
+async function autoCenterAiRun() {
   try {
     const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
     if (res.detected) {
@@ -2868,7 +4264,10 @@ async function autoCenterAi() {
   } catch(e) { console.warn(e); }
 }
 
-async function run4PointRunoutTest() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function run4PointRunoutTest() { return pageMotion('run4PointRunoutTest', () => run4PointRunoutTestRun()); }
+async function run4PointRunoutTestRun() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   const btn = document.getElementById('btnRunoutTest');
   btn.disabled = true;
@@ -3954,7 +5353,10 @@ function updateVerifyPanel() {
     `نازل: ${c.nozzle ? 'N' + c.nozzle : '<span style="color:var(--bad)">انتخاب نشده</span>'}`;
 }
 
-async function gotoSelected() {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function gotoSelected() { return pageMotion('gotoSelected', () => gotoSelectedRun()); }
+async function gotoSelectedRun() {
   const c = components[selectedIdx];
   if (!c) { alert('اول یک قطعه انتخاب کنید.'); return; }
   logAction(`در حال بردن دوربین بالا روی ${copyTag(selectedCopy)}${c.ref}...`);
@@ -4124,7 +5526,10 @@ async function locateMark(target, label) {
     if (!await moveCameraTo(p, label)) return { error: moved };
   }
 }
-async function findFid(m) {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function findFid(m) { return pageMotion('findFid', () => findFidRun(m)); }
+async function findFidRun(m) {
   const f = fiducials.marks[m];
   if (!f) { fidInfo(`مارک M${m + 1} تعریف نشده.`); return; }
   const why = fidReadBlocker();
@@ -4152,7 +5557,10 @@ function rigidFrom(N1, N2, P1, P2) {
     cos: Math.cos(th), sin: Math.sin(th), theta_deg: th * 180 / Math.PI, ln, lp, dist_err: lp - ln };
 }
 
-async function readFiducials(opts = {}) {
+// Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
+// vcalRun while it runs, so the two never command the machine at once.
+async function readFiducials(opts) { return pageMotion('readFiducials', () => readFiducialsRun(opts)); }
+async function readFiducialsRun(opts = {}) {
   const fromRunner = !!opts.fromRunner;
   const plan = fidReadPlan();
   if (!plan.length) { fidInfo('هیچ مارکی تعریف نشده.'); return false; }
@@ -4527,6 +5935,14 @@ async function startAutoJob() {
     return;
   }
   if (autoRunning) return;
+  // A calibration plan of the 0201 card moves the gantry on its own; two loops commanding at once
+  // is exactly what its runner_active check refuses from the other side. ⚠ Not a safety function:
+  // a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+  // interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+  // PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z
+  // height is a belief; no software stop is proven to reach the head board's Z lifts (106r's
+  // effect is unproven).
+  if (VCAL.busy) { showToast('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return; }
   runAbort = false;
   autoRunning = true;
   runGen++;
@@ -4565,6 +5981,7 @@ function stopAutoJob() {
 
 async function stepAutoJob() {
   if (autoRunning || handStep) return;   // a running job moves on by itself
+  if (VCAL.busy) { showToast('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return; }
   if (components.length === 0) { alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید."); return; }
   const p = handStepOnce();
   handStep = p;
@@ -4887,6 +6304,9 @@ async function boot() {
   // collect one more request every 400 ms and starve the wizards' own camera reads.
   let nozzleCenterPollBusy = false;
   setInterval(async () => {
+    // A calibration plan of the 0201 card (VCAL) measures on fresh frames of the same camera
+    // service; this poll pauses meanwhile so it takes none of the service's time or connections.
+    if (VCAL.busy) return;
     if (currentActiveTab === 'calib' && !document.hidden && !nozzleCenterPollBusy) {
       nozzleCenterPollBusy = true;
       try {
@@ -4934,6 +6354,7 @@ async function boot() {
   }, 400);
 
   loadCalibrationData();
+  vcalBoot();
   renderCameraControls();
   renderRepeatHistory();
   // Attach the first tab's streams; the rest stay disconnected until their tab opens.

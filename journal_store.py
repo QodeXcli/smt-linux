@@ -59,8 +59,10 @@ Time      t_ms, UTC epoch milliseconds, is the clock of record. local_day is the
           saving time since 2022). Jalali dates are rendered (g2j), never stored.
 Severity  info < notice < warning < stop. 'stop' marks the server's STOP request and its safe
           state: software asking for the gantry to stop or be disabled, never proof that it did.
-          A refused command is never a stop, and neither is a lost ZMC link: the server then only
-          clears its own flags and nothing reaches the drives.
+          A refused command is never a stop. A lost ZMC link is never a stop as a zmc.* row: with
+          the default gantry.zmc_lost_stops the server first enters the safe state, and that
+          safe_state row is the stop; with the flag false it only clears its own flags, and nothing
+          is sent.
 Fault     a contract FaultCode only where the code means the event exactly: 902
           OperatorStopRequest for stop.software via api/stop or homing_watch_stop, 203
           AxisFollowingError for the following_error safe state. Everything else is NULL, every
@@ -69,7 +71,8 @@ Fault     a contract FaultCode only where the code means the event exactly: 902
 Counters  usage_hour counts COMMANDS the server sent (feeder strokes, vacuum opens, Z downs),
           never confirmed actions: the boards acknowledge nothing and no vacuum sensor is read.
           Gantry enabled time is a lower bound, and deliberately not taken from 'armed', which
-          the three ZMC bypass paths leave true. It is summed line by line within one process,
+          the three ZMC bypass paths leave true with the flag false. It is summed line by line
+          within one process,
           each step the smaller of its wall-clock and monotonic deltas (none over a day), so a
           clock set forward or back adds no time that was not measured.
 
@@ -285,14 +288,16 @@ EVENT_KINDS = [
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
-    # The three ZMC bypass paths: the server only clears its own flags, and nothing reaches the
-    # drives. A loss of control, recorded as what it is, and never a stop.
+    # The three ZMC bypass paths: a loss of control, recorded as what it is, and never a stop as a
+    # zmc.* row. What the server does about it is the safe_state row written before that row
+    # (below), or, with gantry.zmc_lost_stops false, only its own flags.
     # Production-cycle plan step 5: while gantry.zmc_lost_stops is true (the default), the server
-    # first enters the safe state - for a lost connection while the gantry is enabled, for a ZMC
-    # not answering or its program running again while the machine is armed or the gantry
-    # enabled - recorded as its own safe_state with cause zmc_lost, zmc_not_answering or
-    # zmc_restarted; that row is the stop, and the zmc.* row after it (data.safe_state true) stays
-    # a warning, so it is counted once.
+    # first enters the safe state - for a lost connection, a ZMC not answering or its program
+    # running again, while the machine is armed or the gantry enabled (the restart check only while
+    # the datum is set, a gate that predates this change; an armed machine with no ZMC is disarmed
+    # at the next sync, 2026-10-20) - recorded as its own safe_state with cause zmc_lost,
+    # zmc_not_answering or zmc_restarted; that row is the stop, and the zmc.* row after it
+    # (data.safe_state true) stays a warning, so it is counted once.
     ("zmc.connection_lost", "zmc", "warning", "ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.not_answering", "zmc", "warning", "کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.program_restarted", "zmc", "warning", "برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست)"),
@@ -470,10 +475,11 @@ _SAFE_STATE_RX = [(c, re.compile(p)) for c, p in SAFE_STATE_RULES]
 VIA_902 = ("api/stop", "homing_watch_stop")
 # Every kind _classify() treats specially: reclassify() re-applies it to these rows. The ZMC
 # bypass paths in Sync-Hardware-State (zmc.connection_lost, zmc.not_answering,
-# zmc.program_restarted) are not among them: the server only clears its own gantry_enabled and
-# leaves armed=true, nothing reaches the drives, so they stay warnings and are never a stop,
-# whether or not the gantry was live. (Production-cycle plan step 5: with gantry.zmc_lost_stops
-# true, the stop is the safe_state row the server writes before them; they stay warnings.)
+# zmc.program_restarted) are not among them: they stay warnings and are never a stop, whether or
+# not the gantry was live. (Production-cycle plan step 5: with gantry.zmc_lost_stops true, which is
+# the default, the stop is the safe_state row the server writes before them, cause zmc_lost,
+# zmc_not_answering or zmc_restarted; with it false the server clears only its own flags, and an
+# armed machine stays armed.)
 RECLASSIFIED_KINDS = ("refusal", "safe_state", "request.forbidden", "stop.software", "head.reset",
                       "launcher.session_end")
 

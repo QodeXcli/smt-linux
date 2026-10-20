@@ -20,7 +20,8 @@
 # (Test-StopRequested), an axis alarm and Y2 found unlinked (Sync-Hardware-State), a following
 # error (Test-EncoderLimits), the park move's timeout, and the three ZMC losses in
 # Sync-Hardware-State with gantry.zmc_lost_stops true and false (and the machine armed with the
-# gantry off, which a lost connection leaves armed). For each, it checks that:
+# gantry off, which a lost connection disarms when the flag is true, and leaves armed when false).
+# For each, it checks that:
 #   - every vendor-board frame of the stop leaves before its first ZMC command: the queued
 #     feeders' 01<n>k, 106r to the head board, then 101n, 102n and 106r to the gantry board;
 #   - the machine is disarmed and the feeders halted, the record names the caller's cause, and
@@ -438,14 +439,40 @@ $script:zmcDead = $true
 $r = Invoke-Case { Sync-Hardware-State }
 $z = @($script:journal | Where-Object { $_.kind -eq "zmc.not_answering" })
 Check ($r.begin -lt 0 -and $z.Count -eq 1 -and $z[0].data.safe_state -eq $false) "a disarmed machine whose ZMC stops answering is recorded, not stopped again"
-# Armed with the gantry off (armed without a ZMC, or its gantry half not taken), and the
-# connection found lost: that bypass stops only while the gantry is enabled, so it stays armed.
+# Armed with the gantry off (armed without a ZMC, which Invoke-Arm allows), and the connection
+# found lost: the stop runs as it does with the gantry enabled, and this sync disarms the machine
+# (owner decision, card of 2026-10-19 13:51, time zone not recorded). The record's
+# gantry_was_enabled is false, and the disarmed machine has no second stop at a later sync.
 Reset-Case
 $machineState.gantry_enabled = $false
+$machineState.armed = $true
 $script:controllerConnected = $false
 $r = Invoke-Case { Sync-Hardware-State }
-$sent = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
-Check ($r.begin -lt 0 -and $sent.Count -eq 0 -and $machineState.armed -and -not $feederSync.halt -and $feederSync.queue.Count -eq 3 -and $script:journal.Count -eq 0) "armed with the gantry off, connection lost: stays armed, nothing sent, the feeders not halted, nothing recorded"
+$p = Get-StopProblems $r "zmc_lost" $false
+$z = @($script:journal | Where-Object { $_.kind -eq "zmc.connection_lost" })
+Check ($p.Count -eq 0 -and (Test-Nothing $r.out) -and -not $machineState.armed -and $machineState.last -like "SAFE STATE: ZMC connection lost - machine disarmed*" -and $z.Count -eq 1 -and $z[0].data.safe_state -eq $true -and $z[0].data.armed_left -eq $false -and $z[0].data.gantry_was_enabled -eq $false -and [array]::IndexOf(@($script:journal), $z[0]) -gt [array]::IndexOf(@($script:journal), $r.safe[0])) "armed with the gantry off, connection lost: the stop, cause zmc_lost, every board frame out and no ZMC command; disarmed at this sync; zmc.connection_lost after its safe_state, gantry_was_enabled false"
+Show-Problems $p $r
+Check ((@($script:journal | Where-Object { $_.kind -eq "safe_state" })).Count -eq 1) "armed with the gantry off, connection lost: one safe_state recorded, the one this sync wrote"
+# A second sync, with the machine now disarmed and the ZMC still lost: nothing is stopped or
+# recorded, and no board frame or ZMC command is written to the log. Try-ConnectZmc is a stub
+# here, so a reconnect attempt's own sends are not seen by this check.
+$jBefore = $script:journal.Count
+$safeBefore = @($script:journal | Where-Object { $_.kind -eq "safe_state" }).Count
+$script:log.Clear()
+$r2 = Invoke-Case { Sync-Hardware-State }
+$sent2 = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
+Check ($r2.begin -lt 0 -and $sent2.Count -eq 0 -and (Test-Nothing $r2.out) -and $script:journal.Count -eq $jBefore -and @($script:journal | Where-Object { $_.kind -eq "safe_state" }).Count -eq $safeBefore -and -not $machineState.armed) "a second sync, disarmed with the ZMC still lost: no stop, no board frame or ZMC command in the log, nothing recorded"
+
+# gantry.zmc_lost_stops false, armed with the gantry off, connection lost: the behaviour before
+# the ARM-stop decision. Nothing is stopped, sent or recorded, and the machine stays armed.
+Reset-Case
+$gantryCfg.zmc_lost_stops = $false
+$machineState.gantry_enabled = $false
+$machineState.armed = $true
+$script:controllerConnected = $false
+$r = Invoke-Case { Sync-Hardware-State }
+$sentF = @($script:log | Where-Object { $_.e -like "HEAD:*" -or $_.e -like "GANTRY:*" -or ($_.e -like "ZMC:*" -and -not $_.e.StartsWith("ZMC:?")) })
+Check ($r.begin -lt 0 -and $sentF.Count -eq 0 -and (Test-Nothing $r.out) -and $script:journal.Count -eq 0 -and $machineState.armed -and -not $machineState.gantry_enabled) "zmc_lost_stops false, armed with the gantry off, connection lost: no stop, nothing sent or recorded, armed left as it was"
 
 # =============================== 3. timing, failures, order ===============================
 # A ZMC whose every call runs to its 1000 ms timeout: the boards by 1 ms, the thread back in 3 s.

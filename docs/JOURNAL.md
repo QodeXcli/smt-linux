@@ -69,8 +69,9 @@ changed. `docs/SAFETY-RESIDUALS.md` is not edited by any journal step.
 One row per event in `event`, with a **kind**, a **category** (the events view's chips), a
 **severity** (`info` < `notice` < `warning` < `stop`) and a Persian title. `stop` marks the
 server's STOP request and its safe state: software asking for the gantry to stop or be
-disabled, never proof that it did. A refused command is never a stop, and neither is a lost ZMC
-link, after which the server only clears its own flags and nothing reaches the drives. The
+disabled, never proof that it did. A refused command is never a stop. A lost ZMC link is not a stop as a `zmc.*`
+row: with the default `gantry.zmc_lost_stops` the server first enters the safe state, and that `safe_state`
+row is the stop; with the flag false it only clears its own flags, and nothing is sent. The
 kinds are `journal_store.EVENT_KINDS`, seeded into `event_kind` at every start, and `python3
 journal_store.py --dump-kinds` prints them as JSON.
 
@@ -150,8 +151,13 @@ Adjustments the store makes to a kind's row:
 - `zmc.connection_lost`, `zmc.not_answering` and `zmc.program_restarted` stay `warning` and
   are **never a stop**, whether or not `data.gantry_was_enabled` is true. These are the
   server's ZMC bypass paths in `Sync-Hardware-State`: the server clears its own
-  `gantry_enabled` and `datum_set`, leaves `armed=true`, and sends nothing, because it cannot
-  reach the ZMC. They are a loss of control, recorded as what it is; their titles say so, and
+  `gantry_enabled` and `datum_set` where it does not enter the safe state; the safe state clears them as
+  part of the stop. With the default `gantry.zmc_lost_stops`, and the machine armed or the gantry enabled,
+  each first enters the safe state, and that `safe_state` row is the stop (see
+  *What the server records*). A ZMC that is still marked connected (not answering, or restarted) is
+  sent `RAPIDSTOP(2)` and `WDOG=0`; a lost connection gets no ZMC command. The restart check runs only while the datum is set, a gate that
+  predates this change, so an armed machine with no datum is not stopped by a restart. With the flag false,
+  `armed` is left as it was and nothing is sent. They are a loss of control, recorded as what it is; their titles say so, and
   they are not in `v_stop` or the day's stop count.
 - `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`.
 - A kind nobody registered is **kept**, never dropped: it is added to `event_kind` with
@@ -275,10 +281,12 @@ Two defaults of this step, each **a default the owner may change**, not his deci
   for the feeder worker's queue lock (not yet measured in Windows PowerShell 5.1 x86); ZMC first
   can hold the board frames for one ZMC timeout (1000 ms).
 - **A lost ZMC stops the machine.** `gantry.zmc_lost_stops` in `machine-state.json`, default
-  true. Two of the three ZMC bypasses in `Sync-Hardware-State`, the ZMC not answering and its
-  program running again, enter the safe state while the machine is armed or the gantry enabled;
-  the third, its connection lost, only while the gantry is enabled, so a machine armed with the
-  gantry off stays armed, as arming without a ZMC leaves it. The cause is `zmc_lost`,
+  true. The three ZMC bypasses in `Sync-Hardware-State` (the connection lost, the ZMC not
+  answering and its program running again) enter the safe state while the machine is armed or the
+  gantry enabled. The program-restart check runs only while the datum is set (a gate that predates this
+  change), so an armed machine with no datum is not stopped by a restart: an open item. Since 2026-10-20 that includes a machine armed with the gantry off: arming
+  without a ZMC is allowed, and the next sync disarms it (the owner's decision of 2026-10-19,
+  13:51, time zone not recorded). The cause is `zmc_lost`,
   `zmc_not_answering` or `zmc_restarted`, and the `safe_state` comes before their `zmc.*` row:
   the feeders go to rest and halt, both vendor boards get their stop frames, the machine is
   disarmed, and a ZMC that is still marked connected (`zmc_not_answering`, `zmc_restarted`) is
@@ -434,7 +442,7 @@ only re-reads, and the database can be rebuilt from the spools, which are never 
   measured, no stretch is counted twice, and the time after a process's last record is never
   counted. It is split
   across hours into `gantry|enabled_s` and is a **lower bound**. It deliberately does not use
-  `armed`, which the three ZMC bypass paths leave true.
+  `armed`, which the three ZMC bypass paths leave true when `gantry.zmc_lost_stops` is false.
 - **Days.** `local_day` is the Gregorian date at the fixed offset in `meta.tz_offset_min`
   (+210, Tehran; Iran has kept no daylight saving time since 2022). Jalali dates are computed
   for display by `journal_store.g2j()`, which is tested against node's `Intl`
@@ -1090,7 +1098,7 @@ served:
 | `stop.software` | the end of `Invoke-SoftwareStop`, after `safe_state` | `Software STOP: stop frames sent, none acknowledged.` | `machine` | `via` (`api/stop`, `homing_watch_stop`, `homing_watch_disarm`), `path`, `frames_sent`, `not_reached` = `head Z lifts and rotations`, `zmc_connected`, `shown` (what the page was told) |
 | `zmc.connected` | `Try-ConnectZmc`, on success, after the connect's own actions | `Connected to the ZMC at <ip>.` | `zmc` | `ip` |
 | `zmc.connect_failed` | `Try-ConnectZmc`: the first failure at start or after a success; the retries every 10 s are not recorded | `No connection to the ZMC at <ip> (ping: …). …` | `zmc` | `ip`, `rc` (null when the ping failed), `ping` |
-| `zmc.connection_lost`, `zmc.not_answering`, `zmc.program_restarted` | the three bypasses in `Sync-Hardware-State`, each once per transition | what the server did: cleared its own flags, nothing reached the drives | `zmc` | `armed_left`, `gantry_was_enabled`, `shown`; `ping` for `not_answering` |
+| `zmc.connection_lost`, `zmc.not_answering`, `zmc.program_restarted` | the three bypasses in `Sync-Hardware-State`, each once per transition | with the default flag and the machine armed or the gantry enabled, the stop (its `safe_state` row is the stop, cause `zmc_lost`, `zmc_not_answering` or `zmc_restarted`); with the flag false, only the server's own flags are cleared and nothing is sent | `zmc` | `armed_left`, `gantry_was_enabled`, `shown`; `ping` for `not_answering` |
 | `arm` | the end of `Invoke-Arm` | what happened to the gantry | `machine` | `gantry_enabled`, `zmc_connected` |
 | `datum.set` | the end of `Set-Datum` | the source | `gantry` | `source`, `id`, `x_mm`, `y_mm` |
 | `homing.done` | the Reset homing cycle, after its result is set and before it is answered | the result shown | `gantry` | `seconds`, `past_x_mm`, `past_y_mm`, `ms_per_read`, `head_problem`, `stop_x`, `stop_y` |
@@ -1150,10 +1158,12 @@ is never an event of its own.
 
 - **Nothing is recorded per `/api/status` poll or per successful `Zmc-Exec`**, and an
   unsuccessful one at most once per command head every 10 s. The bypasses in
-  `Sync-Hardware-State` record a transition, not a state; `zmc.connection_lost` only while the
-  gantry was enabled, which is when that bypass changes anything.
-- **The three ZMC bypasses are recorded, not fixed.** The server clears `gantry_enabled` and
-  `datum_set` and leaves `armed` as it was (`armed_left`); it clears no feeder queue and sends
+  `Sync-Hardware-State` record a transition, not a state; `zmc.connection_lost` is written when the
+  connection is found lost while the gantry is enabled or, with the default `gantry.zmc_lost_stops`,
+  while the machine is armed, which is when that bypass changes anything.
+- **The three ZMC bypasses are recorded. With the default `gantry.zmc_lost_stops`, and the machine
+  armed or the gantry enabled, each also enters the safe state first.** With the flag false the server clears `gantry_enabled` (and `datum_set`, where the gantry
+  was enabled) and leaves `armed` as it was (`armed_left`); it clears no feeder queue and sends
   nothing to the drives, because it cannot reach the ZMC. A ZMC that accepts a connection and
   then does not answer gives a `zmc.connected` and a `zmc.not_answering` at most every 10 s,
   the connect throttle.
@@ -1257,8 +1267,8 @@ A code is attached to an event only where the code means that event exactly:
 
 - **102 `LinkTimeout` is never attached to a ZMC link loss.** The contract defines 102 as "no
   valid frame from the MCU", with an EmergencyStop / ImmediateStop policy. The server's ZMC
-  bypass only clears `gantry_enabled` and leaves `armed=true`, so that mapping would invent a
-  classification.
+  bypasses are warnings, and with the default flag their stop is the `safe_state` row (cause
+  `zmc_lost`, `zmc_not_answering` or `zmc_restarted`), so that mapping would invent a classification.
 - **901 `HardwareEstop` is never attached.** Its input is mapped to no controller.
 - The policy columns are **the contract's policy** for each code. They are never presented as
   what `webui-server.ps1` did. Where the page shows both, it shows them as separate things.

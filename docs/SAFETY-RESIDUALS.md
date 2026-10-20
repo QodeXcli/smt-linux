@@ -1957,12 +1957,13 @@ proven to reach the head board's Z lifts.
   may change (`'zmc_first'` puts `RAPIDSTOP(2)` first, at the cost of holding the board frames for
   one ZMC call).
 - `gantry.zmc_lost_stops` (default true, a default the owner may change): the ZMC's connection
-  lost while the gantry is enabled, or the ZMC not answering or its program running again while
-  the machine is armed or the gantry enabled, enters the safe state. A machine armed with the
-  gantry off whose connection is found lost stays armed, because arming without a ZMC is allowed
-  and stays so. A ZMC that has stopped answering is still sent `RAPIDSTOP(2)` and `WDOG=0` after
-  the board frames, about 2.3 s of the request thread when it is really gone. False keeps the
-  behaviour before this change.
+  lost, the ZMC not answering, or its program running again, while the machine is armed or the
+  gantry enabled, enters the safe state (the restart check only while the datum is set, a gate that
+  predates this change). Since 2026-10-20 that includes a machine armed with the
+  gantry off whose connection is found lost: arming without a ZMC is allowed, and the next sync
+  disarms it (the 2026-10-20 entry below). A ZMC that has stopped answering is still sent
+  `RAPIDSTOP(2)` and `WDOG=0` after the board frames, about 2.3 s of the request thread when it is
+  really gone. False keeps the behaviour before this change.
 - `scripts/test_stop_core.ps1` runs every caller against a simulated clock and checks the order,
   the timing, a ZMC that is not connected, a head send that throws, and a homing search that
   loses its ZMC or runs out of time.
@@ -1976,6 +1977,11 @@ proven to reach the head board's Z lifts.
   disarms, but a move the ZMC was running goes on until it ends or until the E-stop.
 - ⚠ **A machine armed with the gantry off is not stopped when the ZMC's connection is found
   lost**: the head, the feeders and the conveyor stay armed, as they were armed without it.
+  **Qualified 2026-10-20 (the entry at the end of this file):** under the default
+  `gantry.zmc_lost_stops` true that no longer holds, because the machine is now stopped and
+  disarmed and its vendor boards get their stop frames. With the flag false it still holds as
+  written. It stays open until the change is confirmed on the machine (test 5 of
+  `device-tests-batches-2-3-fa.md` in the shared project folder, outside this repository).
 - ⚠ Nothing any stop sends is acknowledged: a board frame "sent" left this PC, nothing more. The
   stop runs on the request thread, so it waits for the request being served, and a frozen server
   sends nothing.
@@ -2030,7 +2036,7 @@ proven to reach the head board's Z lifts.
   The 2026-10-19 review adds order checks: in each STOP case the board stop frames go before `RAPIDSTOP(2)`, and
   `RAPIDSTOP(2)` goes before `WDOG=0` (by position in the sent list), with one `Start-Sleep` of 300 ms between the
   two sends, read from the stop core's source. The 200 ms and 1.5 s limits are asserted in the simulator, and the
-  device test list is still to be written, so they are not yet measured on the machine. The first-board-frame limit
+  device test list that measures them is written (in the shared project folder, outside this repository) but has not been run, so they are not yet measured on the machine. The first-board-frame limit
   went over 200 ms in some runs on this host: at 214.5 ms in one run of the HEAD test on a copy of the 65efa7c server,
   and at 871.8 and 950.2 ms in two more runs there (scratchpad logs `run_waits_head_on_65.txt`, `rep65_3.txt`,
   `headtests_test_stop_during_waits_on_65.txt`); and at 243.8 and 202.9 ms on a copy of the repaired tree in two of
@@ -2296,10 +2302,10 @@ rewritten: this entry, the commit body and the corrections above carry the chang
   records, and the every-check bottom-camera move wrote 1693 to 1857, one per failed check. The durations, 30.3 to 30.5 s
   and 20.3 to 20.7 s, are from the 14 runs that printed them. Each count is below the 3000 bound above.
   The standing residuals are unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
-- ⚠ **The 200 ms and 1.5 s limits are asserted in the simulator, and the device test list is still to be written.**
+- ⚠ **The 200 ms and 1.5 s limits are asserted in the simulator, and the device test list is written but has not been run.**
   `scripts/test_stop_during_waits.ps1` asserts them on the simulated clock, which is a stopwatch in that test and reads
   the real clock, with stub sends under PowerShell 7 in a sandbox. They are not yet measured on the machine, because the
-  device test list that would measure them is still to be written.
+  device test list that measures them is `device-tests-batches-2-3-fa.md` in the shared project folder, outside this repository; it has not been run.
 - ⚠ **A delay that changes no frame or order is caught only by the first-frame limit.** Mutant M7, a 400 ms sleep before
   the bottom camera's check before the light, changes no frame and no order, so the order checks pass. On a scratch copy
   it failed on the restored 200 ms limit: its first board stop frame was 402.5 ms after the press and RAPIDSTOP(2) 402.8 ms
@@ -2309,3 +2315,48 @@ rewritten: this entry, the commit body and the corrections above carry the chang
 - ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is no external
   device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft
   limits live only in this host); racking (Y1 against Y2) is undetected; a Z height is a belief.
+
+## 2026-10-20 — ARM without a ZMC stops at the next sync (owner decision: card "ARM هم توقف کند" of 2026-10-19, 13:51, time zone not recorded)
+
+**What changed.** When `gantry.zmc_lost_stops` is true (the default), `Sync-Hardware-State` treats a lost ZMC
+connection as a stop while the machine is armed, not only while the gantry is enabled. Arming without a ZMC is
+still allowed (`Invoke-Arm`). With the default, an armed machine whose ZMC is absent is stopped and disarmed at
+the next sync: the feeders go to rest and halt, both vendor boards get their stop frames, and the journal records
+a `safe_state` with cause `zmc_lost` followed by `zmc.connection_lost` with `gantry_was_enabled` false. The ARM
+endpoint runs the same sync right after arming, so with the default an ARM with the ZMC down does not take, and
+its reply is `Arm did not take. SAFE STATE: ZMC connection lost ...`. Only the connection-lost branch changed; the
+not-answering and program-restarted branches already used "armed or gantry enabled".
+
+**With the flag false** (`gantry.zmc_lost_stops` set to `false` in `machine-state.json`, which the owner may do),
+none of this happens: the machine stays armed with the gantry off, nothing is sent, and the ARM reply is
+`Armed, but the gantry is not live. Gantry NOT enabled: ZMC not connected.` That is the behaviour before this entry.
+
+**Why.** The owner decided that, under the default, a machine must not stay armed with no ZMC in the path. Before
+this change a head-only test with the ZMC unplugged could stay armed indefinitely.
+
+**Consequence under the default.** Head-only tests with the ZMC unplugged cannot stay armed: the machine is
+disarmed at the next sync, and must be armed again each time. On the ARM button the page shows the SAFE STATE line,
+not the arm's own message. The journal records both the safe state and the connection loss.
+
+**What this is not.** It is not a new safety function. The stop still does not reach the ZMC, so a move the ZMC was
+running goes on until it ends or until the E-stop, which needs a person. The E-stop is still the only stop known to
+reach all three controllers. Single-channel E-stop, no EDM, no guard interlock, no enforced travel limit, racking
+undetected, and the vendor boards' silence all stand as recorded above. No software stop is known to reach a head Z
+lift, and the effect of 106r on a lift is unproven: after a stop a lift may finish its commanded move.
+
+**The warning it qualifies.** The ⚠ in the 2026-10-19 (later) entry, "a machine armed with the gantry off is not
+stopped when the ZMC's connection is found lost", is kept word for word and qualified in place. Under the default
+it no longer holds; with the flag false it still does. It is not deleted: the rule in this file, and in `CLAUDE.md`,
+lets a ⚠ change on a confirmed hardware fact, and this is a software change. It stays open until the change is
+confirmed on the machine.
+
+**Tests.** `scripts/test_stop_core.ps1`: (a) the case "armed with the gantry off, connection lost", which asserted
+that the machine stays armed, now asserts the stop, the disarm, one `safe_state`, and `gantry_was_enabled` false;
+(b) a second sync, with the machine disarmed and the ZMC still lost, writes no board frame or ZMC command to the log
+and records nothing; (c) with the flag false, an armed machine with the gantry off whose connection is lost stays
+armed, with nothing sent and nothing recorded. The simulator's `Try-ConnectZmc` is a stub, so its own sends and its journal rows
+(`zmc.connect_failed`) are not seen. The transition rows of a real loss are not seen either: the not-answering
+path that sets the connection flag writes `zmc.not_answering`, and cases (a) and (c) set the state by hand and
+skip it. These run in CI (the ps-tests job) and have not run on Windows PowerShell 5.1. Device tests 5 and 5b in
+`device-tests-batches-2-3-fa.md` (the shared project folder, outside this repository) are written to measure the
+default and the flag-false behaviour on the machine; they have not been run.

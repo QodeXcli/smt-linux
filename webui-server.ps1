@@ -1352,9 +1352,9 @@ function Invoke-Arm {
         if ((Zmc-Exec "?LINK_AXIS(2)") -ne "1") {
             # Not a stop cause, so not the stop core (production-cycle plan step 5): an arm whose
             # gantry half did not take. Only the drives this arm just enabled are switched off
-            # again; the head, the feeders and the conveyor stay armed by design, as they do when
-            # the ZMC is not connected, and the page says the gantry is not enabled. ⚠ Asked, not
-            # confirmed: nothing says the drives switched off. The standing residuals: the E-stop
+            # again; the head, the feeders and the conveyor stay armed by design, and the page says
+            # the gantry is not enabled. ⚠ Asked, not confirmed: nothing says the drives switched
+            # off. The standing residuals: the E-stop
             # is single-channel and needs a person, and it is the only stop known to reach all
             # three controllers; there is no external device monitoring (EDM) and no guard
             # interlock; no controller or drive enforces a travel limit (the soft limits live only
@@ -1425,13 +1425,15 @@ $gantryCfg = @{
     following_error_limit_mm = 3.0
     racking_limit_mm = 0.5
     # What Sync-Hardware-State does when it finds the ZMC lost (production-cycle plan step 5,
-    # 2026-10-19): its connection lost while the gantry is enabled, or not answering, or its own
-    # program running again, while the machine is armed or the gantry enabled. (A machine armed
-    # with the gantry off whose connection is found lost is left armed: arming without a ZMC
-    # works, and stays so.) true: the full stop, Enter-SafeState with cause zmc_lost,
-    # zmc_not_answering or zmc_restarted, so the feeders go to rest and halt, both vendor boards
-    # get their stop frames and the machine is disarmed. false: what it did before, only this
-    # server's gantry_enabled and datum flags cleared, armed left as it was and nothing sent.
+    # 2026-10-19): its connection lost, not answering, or its own program running again, while
+    # the machine is armed or the gantry enabled. The restart check runs only while the datum is
+    # set, a gate that predates this change. Arming without a ZMC is allowed, so a machine armed
+    # with the gantry off whose connection is lost is disarmed at the next sync (the owner's
+    # decision, card of 2026-10-19 13:51, time zone not recorded, in force from 2026-10-20).
+    # true: the full stop, Enter-SafeState with cause zmc_lost, zmc_not_answering or
+    # zmc_restarted, so the feeders go to rest and halt, both vendor boards get their stop frames
+    # and the machine is disarmed. false: what it did before, only this server's gantry_enabled
+    # and datum flags cleared, armed left as it was and nothing sent.
     # true is a default taken for the owner, which he may change; it is not his decision yet
     # (production-cycle plan, owner decision 1). Only a JSON false in machine-state.json's
     # "gantry" section turns it off. ⚠ Neither value is known to reach a ZMC that is gone: a move
@@ -2966,11 +2968,11 @@ function Test-EncoderLimits {
 # (Invoke-SoftwareStop), and every Enter-SafeState caller - the operator's disarm, an axis alarm,
 # Y2 found unlinked, a following error or racking (encoders only), a park, bottom-camera or
 # homing move that did not finish or was stopped, and, while gantry.zmc_lost_stops is true, the
-# three ZMC losses Sync-Hardware-State finds (the connection lost while the gantry is enabled;
-# not answering, or its program running again, while the machine is armed or the gantry
-# enabled). Until then only Invoke-SoftwareStop sent the vendor boards their stop frames (106r,
-# 101n, 102n), and only after the whole ZMC sequence: about 412 ms after the press with a ZMC
-# that answers in 1 ms, about 7.3 s with one whose every call runs to its 1000 ms timeout; a
+# three ZMC losses Sync-Hardware-State finds (the connection lost, not answering, or its program
+# running again, while the machine is armed or the gantry enabled). Until then only
+# Invoke-SoftwareStop sent the vendor boards their stop frames (106r, 101n, 102n), and only
+# after the whole ZMC sequence: about 412 ms after the press with a ZMC that answers in 1 ms,
+# about 7.3 s with one whose every call runs to its 1000 ms timeout; a
 # disarm, an axis alarm, a timeout or a ZMC loss sent them none (only the queued feeders' rest
 # frames).
 #
@@ -3250,18 +3252,21 @@ function Sync-Hardware-State {
     $machineState.switch_home_available = [bool](Test-SwitchHomeAvailable)
     $machineState.link_up[2].status = $(if ($controllerConnected) { "Connected" } else { "Not connected" })
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) {
-        if ($machineState.gantry_enabled -and $gantryCfg.zmc_lost_stops -ne $false) {
+        $journalWasEnabled = [bool]$machineState.gantry_enabled
+        if (($machineState.gantry_enabled -or $machineState.armed) -and $gantryCfg.zmc_lost_stops -ne $false) {
             # The full stop for a lost ZMC (production-cycle plan step 5; gantry.zmc_lost_stops, a
             # default the owner may change): the stop core runs as for any other cause, so the
             # feeders go to rest and halt, both vendor boards get their stop frames and the machine
-            # is disarmed. Only while the gantry is enabled: a machine armed with the gantry off is
-            # left armed here, as arming without a ZMC leaves it. Recorded after the stop, so
+            # is disarmed. Also while the machine is armed with the gantry off (in force from
+            # 2026-10-20; the owner's decision, card of 2026-10-19 13:51, time zone not recorded):
+            # Invoke-Arm allows arming without a ZMC, and this check disarms such a machine at the
+            # next sync, so it does not stay armed with no ZMC. Recorded after the stop, so
             # zmc.connection_lost follows its safe_state.
-            # No path reaches this branch today: controllerConnected becomes false only where the
-            # ZMC stops answering (below), which clears gantry_enabled whatever this flag says, and
-            # gantry_enabled becomes true only while the ZMC is connected (Invoke-Arm). It guards a
-            # path that would drop the connection with the gantry enabled, and
-            # scripts/test_stop_core.ps1 reaches it by setting that state by hand.
+            # The branch is reached in two ways. With the gantry enabled, only by a connection that
+            # drops while the ZMC is connected, which no path produces today (controllerConnected
+            # becomes false only where the ZMC stops answering, below, and that path clears
+            # gantry_enabled whatever this flag says); scripts/test_stop_core.ps1 sets that state by
+            # hand. With the machine armed and no ZMC, which Invoke-Arm produces.
             # ⚠ It cannot reach the ZMC: a move the ZMC was running goes on until it ends, or until
             # the E-stop. The standing residuals: the E-stop is single-channel and needs a person,
             # and it is the only stop known to reach all three controllers; there is no external
@@ -3271,7 +3276,7 @@ function Sync-Hardware-State {
             # software stop is proven to reach the head board's Z lifts (the effect of 106r is
             # unproven).
             Enter-SafeState "ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving." "zmc_lost"
-            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server entered the safe state (stop frames to both vendor boards, machine disarmed); nothing reached the ZMC or its drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $true; shown = [string]$machineState.last; safe_state = $true } "zmc"
+            Write-Journal "zmc.connection_lost" "ZMC connection lost: the server entered the safe state (stop frames to both vendor boards, machine disarmed); nothing reached the ZMC or its drives." @{ armed_left = [bool]$machineState.armed; gantry_was_enabled = $journalWasEnabled; shown = [string]$machineState.last; safe_state = $true } "zmc"
         } elseif ($machineState.gantry_enabled) {
             $machineState.gantry_enabled = $false
             $machineState.datum_set = $false
@@ -3643,7 +3648,11 @@ while ($listener.IsListening) {
                     Send-Json $machineState
                     continue
                 }
-                # Head, feeders and conveyor do not depend on the ZMC: arming always authorises them.
+                # Head, feeders and conveyor do not depend on the ZMC, so arming authorises them.
+                # With the ZMC down and gantry.zmc_lost_stops true (the default), the sync below stops
+                # and disarms the machine, and the arm does not take (the ARM-stop decision, card of
+                # 2026-10-19 13:51, time zone not recorded). With the flag false the machine stays
+                # armed and the reply says the gantry is not live.
                 Invoke-Arm
                 Sync-Hardware-State
                 # An arm that did not take says why, as a refusal the page shows - until 2026-10-18

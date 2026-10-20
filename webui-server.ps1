@@ -247,7 +247,7 @@ function Write-JournalException($caught, [string]$route, [string]$method) {
 function Write-JournalHeadReset($hi, [string]$via) {
     if ($null -eq $journalSync) { return }
     try {
-        Write-Journal "head.reset" ([string]$hi.msg) @{ ok = [bool]$hi.ok; homed = @($hi.homed); missing = @($hi.missing); z_factor = $motionCfg.z_factor; via = $via } "head"
+        Write-Journal "head.reset" ([string]$hi.msg) @{ ok = [bool]$hi.ok; homed = @($hi.homed); missing = @($hi.missing); reset_done = $hi.reset_done; reset_token = [string]$hi.reset_token; heard = @($hi.heard); heard_extra = $hi.heard_extra; since_seq = $hi.since_seq; code = [string]$hi.code; z_factor = $motionCfg.z_factor; via = $via } "head"
     } catch { }
 }
 
@@ -273,6 +273,22 @@ function Test-JournalRate([string]$key, [int]$sec, [ref]$suppressed) {
         $g.at = $now
         $g.held = [long]0
         return $true
+    } catch { return $false }
+}
+
+# Whether Test-JournalRate would let an event under $key be recorded now, read without counting
+# anything or taking the gate. For a hook that keeps a record it could not write yet and tries it
+# again at a later pass (Update-BoardReports, the listener gaining or losing UDP 6666): its retries
+# are one event postponed, not events held back, so they must not be counted as suppressed. $false
+# without a journal. Read-only; main thread only, like Test-JournalRate.
+function Test-JournalRateOpen([string]$key, [int]$sec) {
+    if ($null -eq $journalSync) { return $false }
+    try {
+        $rate = $journalSync.rate
+        if (-not $rate.ContainsKey($key) -and $rate.Count -ge 256) { $key = "overflow" }
+        $g = $rate[$key]
+        if ($null -eq $g -or [long]$g.at -lt 0) { return $true }
+        return (([long]$journalSync.clock.ElapsedMilliseconds - [long]$g.at) -ge ([long]$sec * 1000))
     } catch { return $false }
 }
 
@@ -813,123 +829,712 @@ function Get-HeadBoardProblem {
 # address must be on this PC (Ethernet 2) and this server listens on 6666.
 # 102w (home twelve Z axes) is still never sent: it hangs this board until a power cycle.
 # ---- Vendor-board reports on UDP 6666 (production-cycle plan step 8, 2026-10-20) ---------------
-# The listener is opened at server start, not on the first head reset as Get-HeadRx did before, so
-# every report is kept from the start. Datagrams are drained into a bounded queue at every pass of the
-# main loop (Invoke-MachineTick) and whenever a reader asks (Read-HeadReport), so the OS buffer does
-# not fill between passes. Each report keeps the board it came from, decided by its source address
-# against $HeadIp and $GantryIp; any other source is "other". This listener sends nothing.
-# Standing residuals:
-#   - A datagram that arrives while a long busy wait (homing, park, bottom camera) holds the pass
-#     waits in the OS buffer until the next pass. A burst larger than that buffer is dropped by the
-#     OS with no error this server can see.
-#   - Port 6666 is one socket. While the vendor's own software holds it, this listener cannot open;
-#     the head reset refuses at once and says why, rather than waiting 30 s for reports that cannot
-#     reach it.
-#   - The boards acknowledge nothing. A report is what a board said, not proof that it moved.
-$script:reportPort = 6666
-$script:reportUdp = $null
-$script:reportBindError = ""
-$script:reportRxError = ""
-$script:reportQueue = New-Object System.Collections.Generic.Queue[object]
-$script:reportQueueCap = 500
-$script:reportReceived = 0
-$script:reportDropped = 0
-$script:reportLast = @{}
+# Both vendor boards send what they have to say to this PC's UDP port 6666: a nozzle at its home
+# sensor (z1..z12), the end of the head reset (P), a lift that stopped (z,<pulses>,s), a hardware
+# limit (x+ ...), the gantry board's own position counters about 48 times a second (x,X,Y,s), and
+# words nobody has decoded (docs/commands.md, inbound table; docs/udp-protocol.md section 10.40).
+# One listener owns that port for the life of the server:
+#   - $boardRx is its state, a synchronized hashtable made at top level below, and $boardRxWorker
+#     its loop, started in a runspace of its own by top-level statements, as the feeder and journal
+#     workers are. It binds UdpClient(6666) at start (IPv4, ExclusiveAddressUse, no address reuse)
+#     with a 50 ms receive timeout. While the bind fails it tries again every second, so a port
+#     freed later (the vendor's software closed) is taken without restarting this server.
+#   - Each datagram becomes {seq, mono_ms, utc, ip, port, text}. seq counts every datagram this
+#     process received; mono_ms is $monoClock's, the clock Get-MonoMs reads. The board is decided
+#     by the source address alone (ConvertFrom-BoardReport): $HeadIp is the head, $GantryIp the
+#     gantry, and any other sender is foreign - counted, never queued, never used.
+#   - The gantry board's position stream (x,X,Y,s) and any board's heartbeat (t) are counted and
+#     the latest kept, never queued. Everything else from the two boards goes into THAT board's
+#     queue, 4096 deep, the oldest dropped and counted: one queue per board, so a flood from one
+#     board cannot push the other's reports out.
+#   - The request thread takes the queues (Receive-BoardReports) at every pass of the main loop
+#     (Update-BoardReports, from Invoke-MachineTick) and whenever a reader asks (Read-HeadReport).
+#     The listener's own thread keeps receiving while the request thread is held by a long wait
+#     (homing, park, the bottom camera), so no report waits in the OS buffer for a pass any more.
+#   - Each take is bounded: at most $boardRxTakeMax reports (256), oldest first by seq across both
+#     boards, the rest left queued for the next pass. Each report taken costs the request thread
+#     its record and its journal check, and while it works nothing serves a STOP: the main loop
+#     takes waiting requests only between passes, and the head reset asks Test-StopRequested only
+#     between two Read-HeadReport calls. Taking a whole backlog at once (2 x 4096 reports) took
+#     about 0.9 s under pwsh 7 (review of step 8); a bounded take keeps that wait to one batch.
+#     The time stamp a report carries is the listener's, made when it arrived, so a report taken a
+#     pass later is still timed (and paired in the Z log) by when it came.
+#   - KK (a board asking for a placement cycle to start), by (asking for the rails to widen) and bc
+#     (asking for four outputs to be set) are counted and recorded (board.motion_token,
+#     board.report) and NEVER acted on: nothing in this server sends a frame because a board said
+#     something. The listener itself sends nothing at all.
+# ⚠⚠ This is a listener, not a safety function, and it adds none. A report is what a board SAID,
+# not proof that anything moved, and the absence of a report proves nothing either. The standing
+# residuals are unchanged: the E-stop is single-channel and needs a person; there is no external
+# device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit
+# (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor
+# boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+# The listener's own residuals (docs/SAFETY-RESIDUALS.md, 2026-10-20, step 8):
+#   - Port 6666 is one socket. While another program (the vendor's software) holds it, no report
+#     reaches this server: status shows bound=false, the page says so, and the head reset and Reset
+#     refuse before any frame or any motion.
+#   - A burst larger than the OS receive buffer (1 MB is asked for) between two receives is dropped
+#     by the OS with no error this server can see. A queue overflow is counted; an OS drop is not.
+#   - A report's board is its source address. A board whose address is not $HeadIp or $GantryIp is
+#     foreign and what it says is ignored, even if it is one of this machine's boards.
 
-# What a report is, from its text: z<n> (a head lift reached its home sensor), z,<pulses>,s (a lift
-# that stopped, the measurement of plan step 10), P (the head reset is complete), p (a small p; which
-# board sends it is still to be measured on the machine), or other (kept as text).
-function Get-BoardReportKind([string]$text) {
-    if ($text -match '^z(\d+)$') { return 'z_home' }
-    if ($text -match '^z,\d+,s$') { return 'z_pulses' }
-    if ($text -ceq 'P') { return 'reset_done' }
-    if ($text -ceq 'p') { return 'p_small' }
-    return 'other'
+# What one datagram from a vendor board is (plan step 8). Pure: no I/O, no state written, the same
+# answer for the same input; the listener's runspace runs this same text. $ip decides the board;
+# $text is matched case-sensitively, digits as ASCII 0-9 only. Returns @{ board; kind; text } and,
+# for some kinds, the numbers in the text: nozzle (z_home), pulses (z_pos), x and y (gantry_pos),
+# axis and end (limit). The kinds (docs/commands.md, inbound table):
+#   heartbeat t; gantry_pos x,<X>,<Y>,s; z_pos z,<pulses>,s, which carries NO nozzle id; z_home
+#   z1..z12; reset_done P or p from the head only; link_up ok from the gantry, OK from the head;
+#   limit x+ x- y+ y-; motion_end B; feeder_marker k, d, f and jt; start_request KK; widen_request
+#   by; outputs_request bc; word for anything else, including P, p and OK from the gantry, ok from
+#   the head, D, cf1, Cb, Cc, Ca, bk, A and Z.
+# KK, by and bc are decoded so that they can be counted and recorded; nothing acts on them.
+function ConvertFrom-BoardReport([string]$ip, [string]$text) {
+    if ($null -eq $text) { $text = "" }
+    $board = 'foreign'
+    if ($ip -and $ip -eq [string]$HeadIp) { $board = 'head' } elseif ($ip -and $ip -eq [string]$GantryIp) { $board = 'gantry' }
+    $r = @{ board = $board; kind = 'word'; text = $text }
+    if ($text -ceq 't') { $r.kind = 'heartbeat'; return $r }
+    if ($text -cmatch '^x,(-?[0-9]{1,10}),(-?[0-9]{1,10}),s\z') { $r.kind = 'gantry_pos'; $r.x = [long]$Matches[1]; $r.y = [long]$Matches[2]; return $r }
+    if ($text -cmatch '^z,(-?[0-9]{1,10}),s\z') { $r.kind = 'z_pos'; $r.pulses = [long]$Matches[1]; return $r }
+    if ($text -cmatch '^z([1-9]|1[0-2])\z') { $r.kind = 'z_home'; $r.nozzle = [int]$Matches[1]; return $r }
+    if ($text -ceq 'P' -or $text -ceq 'p') { if ($board -eq 'head') { $r.kind = 'reset_done' }; return $r }
+    if ($text -ceq 'ok') { if ($board -eq 'gantry') { $r.kind = 'link_up' }; return $r }
+    if ($text -ceq 'OK') { if ($board -eq 'head') { $r.kind = 'link_up' }; return $r }
+    if ($text -cmatch '^([xy])([+-])\z') { $r.kind = 'limit'; $r.axis = $Matches[1]; $r.end = $Matches[2]; return $r }
+    if ($text -ceq 'B') { $r.kind = 'motion_end'; return $r }
+    if ($text -ceq 'k' -or $text -ceq 'd' -or $text -ceq 'f' -or $text -ceq 'jt') { $r.kind = 'feeder_marker'; return $r }
+    if ($text -ceq 'KK') { $r.kind = 'start_request'; return $r }
+    if ($text -ceq 'by') { $r.kind = 'widen_request'; return $r }
+    if ($text -ceq 'bc') { $r.kind = 'outputs_request'; return $r }
+    return $r
 }
 
-# Opens the listener, once. Returns $true when it is open (now or already); otherwise $false, with
-# $script:reportBindError saying why, which is usually another program holding the port.
-function Start-ReportListener {
-    if ($script:reportUdp) { return $true }
-    try {
-        $script:reportUdp = New-Object System.Net.Sockets.UdpClient($script:reportPort)
-        $script:reportBindError = ""
-        return $true
-    } catch {
-        $e = $_.Exception
-        if ($null -ne $e.InnerException) { $e = $e.InnerException }
-        $script:reportBindError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
-        return $false
+# One sender's counts in $boardRx.stats. n counts every datagram from it ("count" in the status:
+# a hashtable key named count would hide .Count in PowerShell).
+function New-BoardRxStats {
+    return @{
+        n = [long]0; stream = [long]0; heartbeats = [long]0; queued = [long]0; dropped = [long]0; linkUps = [long]0
+        lastMono = $null; lastUtc = ""; lastText = ""; lastKind = ""; lastIp = ""; lastPort = 0
+        wordMono = $null; wordUtc = ""; wordText = ""; wordKind = ""; linkUpMono = $null; linkUpUtc = ""
     }
 }
 
-# Takes every datagram that is waiting, without blocking. Returns how many were taken.
-function Receive-BoardReports {
-    $u = $script:reportUdp
-    if (-not $u) { return 0 }
-    $taken = 0
+$boardRx = [hashtable]::Synchronized(@{
+    port = 6666
+    headIp = [string]$HeadIp
+    gantryIp = [string]$GantryIp
+    # The receive timeout, the wait between two binds while the port is held, each board's queue
+    # depth, the OS receive buffer asked for, and the longest text kept from one datagram.
+    timeoutMs = 50
+    retryMs = 1000
+    cap = 4096
+    rcvBuf = 1048576
+    textMax = 200
+    run = $true
+    bound = $false
+    bindError = ""
+    # Why the bind failed, as a stable code for the page (Get-BoardRxProblemCode): port_held (another
+    # program holds the port), port_denied (Windows refused it: held exclusively, or reserved),
+    # bind_failed (anything else), socket_failing (being bound again after 20 failed receives),
+    # not_started (the runspace did not start); "" while bound or before the first try.
+    bindCode = ""
+    bindTries = [long]0
+    boundUtc = ""
+    rxError = ""
+    rxErrors = [long]0
+    # When the listener last looped, on clock: Get-BoardRxProblem calls a listener silent for 2 s
+    # stuck.
+    beat = $null
+    seq = [long]0
+    # Get-MonoMs's Stopwatch, made at top level above: mono_ms and the Z log share one timebase.
+    clock = $monoClock
+    # Every read or write of queues, stats, tokens and gantryPos is under this lock.
+    lock = New-Object System.Object
+    queues = @{ head = (New-Object System.Collections.Queue); gantry = (New-Object System.Collections.Queue) }
+    stats = @{ head = (New-BoardRxStats); gantry = (New-BoardRxStats); foreign = (New-BoardRxStats) }
+    tokens = @{ KK = [long]0; by = [long]0; bc = [long]0 }
+    lastToken = $null
+    gantryPos = $null
+    # ConvertFrom-BoardReport's text, which the listener's runspace defines for itself.
+    decoder = ""
+})
+$boardRx.decoder = $(try { "function ConvertFrom-BoardReport {`n" + ${function:ConvertFrom-BoardReport}.ToString() + "`n}" } catch { "" })
+
+# The listener's loop, in its own runspace. It sends nothing.
+$boardRxWorker = {
+    param($s)
+    $HeadIp = [string]$s.headIp
+    $GantryIp = [string]$s.gantryIp
+    $decoded = $false
     try {
-        while ($taken -lt 1000 -and $u.Available -gt 0) {
-            $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-            $bytes = $u.Receive([ref]$ep)
-            $taken++
-            $text = ([System.Text.Encoding]::ASCII.GetString($bytes)).Trim([char]0, [char]32)
-            $from = $ep.Address.ToString()
-            $board = 'other'
-            if ($from -eq $HeadIp) { $board = 'head' } elseif ($from -eq $GantryIp) { $board = 'gantry' }
-            $rec = @{ board = $board; from = $from; text = $text; kind = (Get-BoardReportKind $text); at = [DateTime]::UtcNow }
-            $script:reportLast[$board] = $rec
-            if ($script:reportQueue.Count -ge $script:reportQueueCap) { [void]$script:reportQueue.Dequeue(); $script:reportDropped++ }
-            $script:reportQueue.Enqueue($rec)
-            $script:reportReceived++
+        if ($s.decoder) { . ([scriptblock]::Create([string]$s.decoder)); $decoded = $true }
+    } catch { $s.rxError = "the report decoder did not load: " + $_.Exception.Message }
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $any = [System.Net.IPAddress]::Any
+    $udp = $null
+    $nextBind = [double]0
+    $errRun = 0
+    while ($s.run) {
+        try {
+            $now = $s.clock.Elapsed.TotalMilliseconds
+            $s.beat = $now
+            if ($null -eq $udp) {
+                if ($now -lt $nextBind) { Start-Sleep -Milliseconds 20; continue }
+                $s.bindTries = [long]$s.bindTries + 1
+                $u = $null
+                try {
+                    $u = New-Object System.Net.Sockets.UdpClient([System.Net.Sockets.AddressFamily]::InterNetwork)
+                    # No address reuse: while another program holds the port, this bind fails and says so.
+                    $u.ExclusiveAddressUse = $true
+                    $u.Client.ReceiveTimeout = [int]$s.timeoutMs
+                    try { $u.Client.ReceiveBufferSize = [int]$s.rcvBuf } catch { }
+                    $u.Client.Bind((New-Object System.Net.IPEndPoint($any, [int]$s.port)))
+                    $udp = $u
+                    $errRun = 0
+                    $s.bindError = ""
+                    $s.bindCode = ""
+                    $s.boundUtc = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $inv)
+                    $s.bound = $true
+                } catch {
+                    try { if ($null -ne $u) { $u.Close() } } catch { }
+                    $e = $_.Exception
+                    while ($null -ne $e.InnerException) { $e = $e.InnerException }
+                    $bc = "bind_failed"
+                    if ($e -is [System.Net.Sockets.SocketException]) {
+                        if ($e.SocketErrorCode -eq [System.Net.Sockets.SocketError]::AddressAlreadyInUse) { $bc = "port_held" }
+                        elseif ($e.SocketErrorCode -eq [System.Net.Sockets.SocketError]::AccessDenied) { $bc = "port_denied" }
+                    }
+                    # The code before the text, so a reader between the two never takes this failure for another.
+                    $s.bindCode = $bc
+                    $s.bindError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+                    $s.bound = $false
+                    $nextBind = $now + [double]$s.retryMs
+                }
+                continue
+            }
+            # Wait up to the receive timeout for a datagram, then take every one that is waiting.
+            $ready = $false
+            try { $ready = $udp.Client.Poll([int]$s.timeoutMs * 1000, [System.Net.Sockets.SelectMode]::SelectRead) }
+            catch { $ready = $true }
+            if (-not $ready) { continue }
+            for ($k = 0; $k -lt 256 -and $s.run; $k++) {
+                $ep = New-Object System.Net.IPEndPoint($any, 0)
+                $bytes = $null
+                try {
+                    $bytes = $udp.Receive([ref]$ep)
+                    $errRun = 0
+                } catch {
+                    $e = $_.Exception
+                    while ($null -ne $e.InnerException) { $e = $e.InnerException }
+                    if (-not ($e -is [System.Net.Sockets.SocketException] -and $e.SocketErrorCode -eq [System.Net.Sockets.SocketError]::TimedOut)) {
+                        $s.rxErrors = [long]$s.rxErrors + 1
+                        $s.rxError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+                        $errRun++
+                        # A socket that keeps failing is closed and bound again, as at start.
+                        if ($errRun -ge 20) {
+                            try { $udp.Close() } catch { }
+                            $udp = $null
+                            $s.bindCode = "socket_failing"
+                            $s.bindError = "the socket kept failing (" + [string]$s.rxError + ") and is being bound again"
+                            $s.bound = $false
+                            $nextBind = $s.clock.Elapsed.TotalMilliseconds + [double]$s.retryMs
+                        }
+                        Start-Sleep -Milliseconds 10
+                    }
+                    break
+                }
+                $text = ""
+                try { $text = [System.Text.Encoding]::ASCII.GetString($bytes) } catch { $text = "" }
+                $text = $text.Trim([char]0, [char]32, [char]9, [char]13, [char]10)
+                if ($text.Length -gt [int]$s.textMax) { $text = $text.Substring(0, [int]$s.textMax) }
+                $ip = $ep.Address.ToString()
+                $r = $null
+                if ($decoded) { try { $r = ConvertFrom-BoardReport $ip $text } catch { $r = $null } }
+                if ($null -eq $r) {
+                    $b0 = 'foreign'
+                    if ($ip -eq $HeadIp) { $b0 = 'head' } elseif ($ip -eq $GantryIp) { $b0 = 'gantry' }
+                    $r = @{ board = $b0; kind = 'word'; text = $text }
+                }
+                $b = [string]$r.board
+                $kind = [string]$r.kind
+                $mono = [Math]::Round($s.clock.Elapsed.TotalMilliseconds, 2)
+                $utc = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", $inv)
+                [System.Threading.Monitor]::Enter($s.lock)
+                try {
+                    $seq = [long]$s.seq + 1
+                    $s.seq = $seq
+                    $st = $s.stats[$b]
+                    $st.n = [long]$st.n + 1
+                    $st.lastMono = $mono; $st.lastUtc = $utc; $st.lastText = $text; $st.lastKind = $kind
+                    $st.lastIp = $ip; $st.lastPort = [int]$ep.Port
+                    if ($b -eq 'foreign') {
+                        # Counted above, and nothing more.
+                    } elseif ($kind -eq 'heartbeat') {
+                        $st.heartbeats = [long]$st.heartbeats + 1
+                    } elseif ($kind -eq 'gantry_pos' -and $b -eq 'gantry') {
+                        $st.stream = [long]$st.stream + 1
+                        $s.gantryPos = @{ x = $r.x; y = $r.y; text = $text; mono_ms = $mono; utc = $utc; seq = $seq }
+                    } else {
+                        $r.seq = $seq; $r.mono_ms = $mono; $r.utc = $utc; $r.ip = $ip; $r.port = [int]$ep.Port; $r.len = $bytes.Length
+                        $q = $s.queues[$b]
+                        while ($q.Count -ge [int]$s.cap) { [void]$q.Dequeue(); $st.dropped = [long]$st.dropped + 1 }
+                        $q.Enqueue($r)
+                        $st.queued = [long]$st.queued + 1
+                        $st.wordMono = $mono; $st.wordUtc = $utc; $st.wordText = $text; $st.wordKind = $kind
+                        if ($kind -eq 'link_up') { $st.linkUps = [long]$st.linkUps + 1; $st.linkUpMono = $mono; $st.linkUpUtc = $utc }
+                        if ($kind -eq 'start_request' -or $kind -eq 'widen_request' -or $kind -eq 'outputs_request') {
+                            $s.tokens[$text] = [long]$s.tokens[$text] + 1
+                            $s.lastToken = @{ board = $b; token = $text; kind = $kind; utc = $utc; mono_ms = $mono; seq = $seq }
+                        }
+                    }
+                } finally { [System.Threading.Monitor]::Exit($s.lock) }
+                try { if ($udp.Available -le 0) { break } } catch { break }
+            }
+        } catch {
+          # Whatever failed, the loop goes on: recorded, and a short pause so a fault cannot spin.
+          $s.rxErrors = [long]$s.rxErrors + 1
+          $s.rxError = "the listener: " + $_.Exception.Message
+          Start-Sleep -Milliseconds 10
         }
-        $script:reportRxError = ""
-    } catch {
-        # A receive that throws is recorded; the datagrams already taken stay queued.
-        $e = $_.Exception
-        if ($null -ne $e.InnerException) { $e = $e.InnerException }
-        $script:reportRxError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
     }
-    return $taken
+    try { if ($null -ne $udp) { $udp.Close() } } catch { }
+    $s.bound = $false
 }
 
-# The next report from either board, oldest first, or $null when none is waiting. It takes in what
-# has arrived first, so the head reset's reader and the tick read the same queue.
-function Read-HeadReport {
+# The listener, started here at top level and never inside a function.
+$boardRxShell = $null
+$boardRxRunspace = $null
+$boardRxHandle = $null
+try {
+    $boardRxRunspace = [runspacefactory]::CreateRunspace()
+    $boardRxRunspace.Open()
+    $boardRxShell = [powershell]::Create()
+    $boardRxShell.Runspace = $boardRxRunspace
+    [void]$boardRxShell.AddScript($boardRxWorker).AddArgument($boardRx)
+    $boardRxHandle = $boardRxShell.BeginInvoke()
+} catch {
+    $boardRx.bindError = "the listener did not start: " + $_.Exception.Message
+    $boardRx.bindCode = "not_started"
+}
+
+# The request thread's side: the head board's reports taken from the queue (newest last, 4096 kept),
+# how far Read-HeadReport has read them, the gantry board's newest 64 reports taken (for
+# /api/board-reports), each board's rate window, the listener state Update-BoardReports last
+# RECORDED and the foreign count it last saw, and how many reports one take may hand on.
+$boardHeadRing = New-Object System.Collections.ArrayList
+$boardHeadRingCap = 4096
+$boardHeadReadSeq = [long]-1
+$boardGantryRing = New-Object System.Collections.ArrayList
+$boardGantryRingCap = 64
+$boardRate = @{}
+$boardRxState = ""
+$boardForeignSeen = [long]0
+$boardRxTakeMax = 256
+
+# Why the boards' reports cannot reach this server now, or "" when the listener holds the port and
+# has looped within the last 2 s.
+function Get-BoardRxProblem {
+    $s = $script:boardRx
+    if ($null -eq $s) { return "the listener for the boards' reports was not set up" }
+    try {
+        if (-not $s.bound) {
+            $why = [string]$s.bindError
+            if (-not $why) { $why = "the listener has not bound the port yet" }
+            return $why
+        }
+        if ($null -ne $s.beat -and $null -ne $s.clock) {
+            $age = $s.clock.Elapsed.TotalMilliseconds - [double]$s.beat
+            if ($age -gt 2000) { return ("the listener has not run for " + [int]($age / 1000) + " s") }
+        }
+        return ""
+    } catch { return "the listener's state could not be read" }
+}
+
+# The listener's port (6666 unless a test chose another), and the number of the newest datagram
+# received, or -1 when there is no listener.
+# The same answer as Get-BoardRxProblem, as a stable code for the page, which keys its Persian by it:
+# "" (the reports are heard), not_set_up, binding (no bind tried yet), the listener's bindCode while
+# unbound (port_held, port_denied, bind_failed, socket_failing, not_started), stalled (the listener has
+# not looped for 2 s) or state_unreadable. Read-only.
+function Get-BoardRxProblemCode {
+    $s = $script:boardRx
+    if ($null -eq $s) { return "not_set_up" }
+    try {
+        if (-not $s.bound) {
+            $c = [string]$s.bindCode
+            if ($c) { return $c }
+            if ([string]$s.bindError) { return "bind_failed" }
+            return "binding"
+        }
+        if ($null -ne $s.beat -and $null -ne $s.clock) {
+            if (($s.clock.Elapsed.TotalMilliseconds - [double]$s.beat) -gt 2000) { return "stalled" }
+        }
+        return ""
+    } catch { return "state_unreadable" }
+}
+function Get-BoardRxPort {
+    if ($null -ne $script:boardRx -and $script:boardRx.port) { return [int]$script:boardRx.port }
+    return 6666
+}
+function Get-BoardRxSeq {
+    if ($null -eq $script:boardRx) { return [long]-1 }
+    try { return [long]$script:boardRx.seq } catch { return [long]-1 }
+}
+
+# What a refusal says when the reports cannot be heard: @{ state; advice }, or $null when they can.
+# state names the port and why ("UDP 6666 is not bound on this PC (<why>)", or, for a listener that
+# holds the port and has stopped looping, "UDP 6666 is bound on this PC, but its listener has
+# stopped reading it (<why>)"); advice is what to do about that one. Read-only.
+function Get-BoardRxRefusalParts {
+    $why = Get-BoardRxProblem
+    if (-not $why) { return $null }
+    $port = Get-BoardRxPort
+    if ((Get-BoardRxProblemCode) -eq "stalled") {
+        return @{ state = ("UDP " + $port + " is bound on this PC, but its listener has stopped reading it (" + $why + ")"); advice = "If this does not clear within a few seconds, restart this server." }
+    }
+    return @{ state = ("UDP " + $port + " is not bound on this PC (" + $why + ")"); advice = ("Close the vendor's software, or any other program that holds UDP " + $port + "; this server takes the port within a second of it being freed.") }
+}
+
+# How many reports the two boards' queues hold that the request thread has not taken yet; 0 without
+# a listener. Read-only: counted under the listener's lock, nothing taken.
+function Get-BoardRxWaiting {
+    $s = $script:boardRx
+    if ($null -eq $s) { return 0 }
+    try {
+        [System.Threading.Monitor]::Enter($s.lock)
+        try { return [int]($s.queues.head.Count + $s.queues.gantry.Count) } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    } catch { return 0 }
+}
+
+# Takes at most $max reports (0: $boardRxTakeMax, 256 unless set) from the two boards' queues, the
+# oldest first by seq across both, and hands each to Add-BoardReportRecord; whatever is left stays
+# queued, in order, for the next call. Bounded so that one call costs the request thread at most one
+# batch, between which the main loop serves a STOP and the head reset checks for one (the listener
+# block's comment). Returns how many were taken. Sends nothing.
+function Receive-BoardReports([int]$max = 0) {
+    $s = $script:boardRx
+    if ($null -eq $s) { return 0 }
+    if ($max -le 0) {
+        $max = 256
+        if ($script:boardRxTakeMax -and [int]$script:boardRxTakeMax -gt 0) { $max = [int]$script:boardRxTakeMax }
+    }
+    $batch = New-Object System.Collections.ArrayList
+    [System.Threading.Monitor]::Enter($s.lock)
+    try {
+        $hq = $s.queues.head
+        $gq = $s.queues.gantry
+        while ($batch.Count -lt $max -and ($hq.Count -gt 0 -or $gq.Count -gt 0)) {
+            if ($gq.Count -eq 0 -or ($hq.Count -gt 0 -and [long]$hq.Peek().seq -lt [long]$gq.Peek().seq)) { [void]$batch.Add($hq.Dequeue()) }
+            else { [void]$batch.Add($gq.Dequeue()) }
+        }
+    } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    foreach ($rec in $batch) { Add-BoardReportRecord $rec }
+    return $batch.Count
+}
+
+# One report taken from a queue: a head report is kept for Read-HeadReport, a lift's report is paired
+# into the Z log, and each is recorded - board.motion_token for KK and by, board.report for every
+# other kind, at most one per sender and kind every 10 s (the rest counted, as data.suppressed).
+# Records only: nothing is sent and nothing is decided here.
+function Add-BoardReportRecord($rec) {
+    if ($null -eq $rec) { return }
+    $b = [string]$rec.board
+    $k = [string]$rec.kind
+    $t = [string]$rec.text
+    if ($b -eq 'head') {
+        if ($null -eq $script:boardHeadRing) { $script:boardHeadRing = New-Object System.Collections.ArrayList }
+        [void]$script:boardHeadRing.Add($rec)
+        $cap = 4096
+        if ($script:boardHeadRingCap) { $cap = [int]$script:boardHeadRingCap }
+        if ($script:boardHeadRing.Count -gt $cap) { $script:boardHeadRing.RemoveRange(0, $script:boardHeadRing.Count - $cap) }
+        if ($k -eq 'z_pos' -or $t -ceq 'D') { Add-ZLogReport $rec }
+    } elseif ($b -eq 'gantry') {
+        # Only for /api/board-reports (Get-BoardRecentReports): nothing reads the gantry's reports back.
+        if ($null -eq $script:boardGantryRing) { $script:boardGantryRing = New-Object System.Collections.ArrayList }
+        [void]$script:boardGantryRing.Add($rec)
+        $gcap = 64
+        if ($script:boardGantryRingCap) { $gcap = [int]$script:boardGantryRingCap }
+        if ($script:boardGantryRing.Count -gt $gcap) { $script:boardGantryRing.RemoveRange(0, $script:boardGantryRing.Count - $gcap) }
+    }
+    $held = [long]0
+    if ($k -eq 'start_request' -or $k -eq 'widen_request') {
+        if (Test-JournalRate ("board.motion_token:" + $b + ":" + $t) 10 ([ref]$held)) {
+            Write-Journal "board.motion_token" ("The " + $b + " board sent '" + $t + "' (" + $k + "). Recorded only: this server never acts on it.") @{ board = $b; token = $t; kind = $k; ip = [string]$rec.ip; port = $rec.port; seq = $rec.seq; at = [string]$rec.utc; acted_on = $false; suppressed = $held } ("board:" + $b)
+        }
+        return
+    }
+    if (Test-JournalRate ("board.report:" + $b + ":" + $k) 10 ([ref]$held)) {
+        $note = "."
+        if ($k -eq 'outputs_request') { $note = ". Recorded only: this server never acts on it." }
+        Write-Journal "board.report" ("The " + $b + " board reported '" + $t + "' (" + $k + ")" + $note) @{ board = $b; kind = $k; text = $t; ip = [string]$rec.ip; port = $rec.port; seq = $rec.seq; at = [string]$rec.utc; suppressed = $held } ("board:" + $b)
+    }
+}
+
+# The next report from the head board's address, or $null when none is waiting. Each is returned
+# once. With $sinceSeq, only a report received after datagram $sinceSeq (Get-BoardRxSeq) counts, so a
+# reader that took the number before it sent anything sees only what arrived since. It takes one
+# bounded batch first (Receive-BoardReports), so behind a backlog it can answer $null while a head
+# report is still queued: a reader that waits for one asks Get-BoardRxWaiting before it sleeps, and
+# checks for a STOP between two calls.
+function Read-HeadReport([long]$sinceSeq = -1) {
     [void](Receive-BoardReports)
-    if ($script:reportQueue.Count -eq 0) { return $null }
-    return ([hashtable]$script:reportQueue.Dequeue()).text
+    $ring = $script:boardHeadRing
+    if ($null -eq $ring -or $ring.Count -eq 0) { return $null }
+    $after = [long]$script:boardHeadReadSeq
+    if ($sinceSeq -gt $after) { $after = $sinceSeq }
+    $i = $ring.Count
+    while ($i -gt 0 -and [long]$ring[$i - 1].seq -gt $after) { $i-- }
+    if ($i -ge $ring.Count) { return $null }
+    $rec = $ring[$i]
+    $script:boardHeadReadSeq = [long]$rec.seq
+    return [string]$rec.text
 }
 
-# /api/board-reports: the listener's state and the newest report from each source. Read-only.
-function Get-BoardReportStatus {
-    $st = @{
-        listening = [bool]$script:reportUdp
-        port = $script:reportPort
-        bind_error = $script:reportBindError
-        rx_error = $script:reportRxError
-        received = $script:reportReceived
-        dropped = $script:reportDropped
-        queued = $script:reportQueue.Count
-        last = @{}
+# At every pass of the main loop (Invoke-MachineTick): take in the reports, record the listener
+# gaining or losing the port and any foreign sender, measure each board's rate over at least 1 s, and
+# put the listener's state in $machineState.boards for /api/status. Emits nothing.
+function Update-BoardReports {
+    $s = $script:boardRx
+    if ($null -eq $s) { return }
+    try {
+        [void](Receive-BoardReports)
+        # The listener gaining or losing the port: recorded at each change, and at the first pass
+        # when it never had it; "starting" (no bind tried yet) is neither, and nor is the first bind
+        # at start-up. $script:boardRxState is the state last RECORDED, and it moves only once the
+        # row is written (or at once, with no journal to write to): at most one row a second, and a
+        # change that meets that gate is kept and written at a later pass, never dropped. The gate
+        # and the listener's bind retry share their 1 s period, so a bind that follows a failure
+        # within a second is the usual case, not a rare one (review of step 8: the bind's row used
+        # to be lost there, leaving "not bound" as the journal's last word on a bound port). The
+        # retries are one change postponed, not changes held back, so they are not counted as
+        # suppressed (Test-JournalRateOpen); a port that flaps faster than a row a second shows as
+        # bind_tries rising, and only the state each row finds is recorded.
+        $rxState = "starting"
+        if ($s.bound) { $rxState = "bound" } elseif ([string]$s.bindError) { $rxState = "unbound" }
+        if ($rxState -ne "starting" -and $rxState -ne [string]$script:boardRxState) {
+            if (-not [string]$script:boardRxState -and $rxState -eq "bound") {
+                # Bound at start-up: nothing to record.
+                $script:boardRxState = $rxState
+            } elseif ($null -eq $journalSync) {
+                $script:boardRxState = $rxState
+            } elseif (Test-JournalRateOpen "board.report:listener" 1) {
+                $held = [long]0
+                if (Test-JournalRate "board.report:listener" 1 ([ref]$held)) {
+                    if ($rxState -eq "bound") {
+                        Write-Journal "board.report" ("The boards' reports are heard again: UDP " + $s.port + " is bound.") @{ board = "listener"; kind = "listener_bound"; port = $s.port; bind_tries = [long]$s.bindTries; suppressed = $held } "board:listener"
+                    } else {
+                        Write-Journal "board.report" ("The boards' reports cannot be heard: UDP " + $s.port + " is not bound (" + [string]$s.bindError + "). A head reset and Reset refuse until it is.") @{ board = "listener"; kind = "listener_unbound"; port = $s.port; bind_error = [string]$s.bindError; bind_code = (Get-BoardRxProblemCode); bind_tries = [long]$s.bindTries; suppressed = $held } "board:listener"
+                    }
+                    $script:boardRxState = $rxState
+                }
+            }
+        }
+        $fn = [long]0; $fIp = ""; $fText = ""
+        [System.Threading.Monitor]::Enter($s.lock)
+        try { $fn = [long]$s.stats.foreign.n; $fIp = [string]$s.stats.foreign.lastIp; $fText = [string]$s.stats.foreign.lastText }
+        finally { [System.Threading.Monitor]::Exit($s.lock) }
+        if ($fn -gt [long]$script:boardForeignSeen) {
+            $held = [long]0
+            if (Test-JournalRate "board.report:foreign" 10 ([ref]$held)) {
+                Write-Journal "board.report" ("A sender that is neither board (" + $fIp + ") sent " + ($fn - [long]$script:boardForeignSeen) + " datagram(s) to UDP " + $s.port + "; counted and ignored.") @{ board = "foreign"; kind = "foreign"; n = ($fn - [long]$script:boardForeignSeen); ip = $fIp; text = $fText; suppressed = $held } "board:foreign"
+                $script:boardForeignSeen = $fn
+            }
+        }
+        $now = $s.clock.Elapsed.TotalMilliseconds
+        if ($null -eq $script:boardRate) { $script:boardRate = @{} }
+        foreach ($b in @('head', 'gantry')) {
+            $n = [long]$s.stats[$b].n
+            $w = $script:boardRate[$b]
+            if ($null -eq $w) { $script:boardRate[$b] = @{ n = $n; mono = $now; hz = $null }; continue }
+            $dt = $now - [double]$w.mono
+            if ($dt -ge 1000) {
+                $w.hz = [Math]::Round(($n - [long]$w.n) * 1000.0 / $dt, 1)
+                $w.n = $n
+                $w.mono = $now
+            }
+        }
+        if ($null -ne $machineState) { $machineState.boards = Get-BoardReportStatus }
+    } catch {
+        $held = [long]0
+        if (Test-JournalRate "board.report:error" 60 ([ref]$held)) { Write-JournalException $_ "tick" "" }
     }
-    foreach ($b in @('head', 'gantry', 'other')) {
-        if ($script:reportLast.ContainsKey($b)) {
-            $r = $script:reportLast[$b]
-            $st.last[$b] = @{ text = $r.text; kind = $r.kind; from = $r.from; age_ms = [int]([DateTime]::UtcNow - $r.at).TotalMilliseconds }
+}
+
+# The listener's state, counts and the newest report per sender, for /api/board-reports and
+# $machineState.boards. Read-only: a snapshot taken under the listener's lock.
+function Get-BoardReportStatus {
+    $s = $script:boardRx
+    if ($null -eq $s) {
+        return @{ bound = $false; listening = $false; port = 6666; problem = (Get-BoardRxProblem); problem_code = (Get-BoardRxProblemCode); bind_error = ""; seq = -1; received = 0; dropped = 0; queued = 0
+                  head = $null; gantry = $null; foreign = $null; last = @{}; motion_tokens = @{ count = 0; acted_on = $false } }
+    }
+    $now = $s.clock.Elapsed.TotalMilliseconds
+    $out = @{
+        bound = [bool]$s.bound; listening = [bool]$s.bound; port = [int]$s.port; problem = (Get-BoardRxProblem); problem_code = (Get-BoardRxProblemCode)
+        bind_error = [string]$s.bindError; bind_tries = [long]$s.bindTries; bound_at = [string]$s.boundUtc
+        rx_error = [string]$s.rxError; rx_errors = [long]$s.rxErrors; cap = [int]$s.cap
+        last = @{}
+        note = "What the boards said, attributed by source address. A report is not proof that anything moved, and KK, by and bc are never acted on."
+    }
+    [System.Threading.Monitor]::Enter($s.lock)
+    try {
+        $out.seq = [long]$s.seq
+        $out.received = [long]$s.seq
+        $out.queued = [int]($s.queues.head.Count + $s.queues.gantry.Count)
+        $dropped = [long]0
+        foreach ($b in @('head', 'gantry')) {
+            $st = $s.stats[$b]
+            $dropped += [long]$st.dropped
+            $age = $null
+            if ($null -ne $st.lastMono) { $age = [int][Math]::Max(0, $now - [double]$st.lastMono) }
+            $wordAge = $null
+            if ($null -ne $st.wordMono) { $wordAge = [int][Math]::Max(0, $now - [double]$st.wordMono) }
+            $hz = $null
+            if ($null -ne $script:boardRate -and $null -ne $script:boardRate[$b]) { $hz = $script:boardRate[$b].hz }
+            $restarted = $null
+            if ($st.linkUpUtc) { $restarted = [string]$st.linkUpUtc }
+            $ip = [string]$s.headIp
+            if ($b -eq 'gantry') { $ip = [string]$s.gantryIp }
+            $out[$b] = @{
+                ip = $ip; count = [long]$st.n; age_ms = $age; rate_hz = $hz
+                last_word = [string]$st.wordText; last_kind = [string]$st.wordKind; word_age_ms = $wordAge
+                restarted_at = $restarted; link_ups = [long]$st.linkUps
+                heartbeats = [long]$st.heartbeats; stream = [long]$st.stream; words = [long]$st.queued; dropped = [long]$st.dropped
+            }
+            if ($st.lastUtc) { $out.last[$b] = @{ text = [string]$st.lastText; kind = [string]$st.lastKind; from = [string]$st.lastIp; age_ms = $age } }
+        }
+        $gp = $s.gantryPos
+        if ($null -ne $gp) {
+            $out.gantry.position = @{ x = $gp.x; y = $gp.y; age_ms = [int][Math]::Max(0, $now - [double]$gp.mono_ms)
+                                      note = "The vendor gantry board's own counters, not the gantry's position: the ZMC drives X, Y1 and Y2." }
+        }
+        $f = $s.stats.foreign
+        $fAge = $null
+        if ($null -ne $f.lastMono) { $fAge = [int][Math]::Max(0, $now - [double]$f.lastMono) }
+        $out.foreign = @{ count = [long]$f.n; age_ms = $fAge; last_ip = [string]$f.lastIp; last_port = [int]$f.lastPort; last_text = [string]$f.lastText }
+        if ($f.lastUtc) { $out.last.foreign = @{ text = [string]$f.lastText; kind = [string]$f.lastKind; from = [string]$f.lastIp; age_ms = $fAge } }
+        $out.dropped = $dropped
+        $tk = $s.tokens
+        $lt = $null
+        if ($null -ne $s.lastToken) {
+            $lt = @{ board = [string]$s.lastToken.board; token = [string]$s.lastToken.token; at = [string]$s.lastToken.utc; age_ms = [int][Math]::Max(0, $now - [double]$s.lastToken.mono_ms) }
+        }
+        $out.motion_tokens = @{ count = ([long]$tk.KK + [long]$tk.by + [long]$tk.bc); KK = [long]$tk.KK; by = [long]$tk.by; bc = [long]$tk.bc; acted_on = $false; last = $lt }
+    } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    return $out
+}
+
+# The newest $n reports one board sent that the request thread has taken (oldest first), each as
+# {seq, mono_ms, utc, ip, port, kind, text}: the head's from the ring Read-HeadReport reads (4096 kept),
+# the gantry's from its own 64. Not its position stream or heartbeats, which are counted and never
+# queued. For GET /api/board-reports, so that the order of what arrived after a 101w (z1..zN, P or p,
+# OK) and from which address can be read off the PC: the 101w's own seq is in the Z log, and every
+# report numbered above it came after it. Read-only.
+function Get-BoardRecentReports([string]$board, [int]$n = 64) {
+    $ring = $null
+    if ($board -eq 'head') { $ring = $script:boardHeadRing } elseif ($board -eq 'gantry') { $ring = $script:boardGantryRing }
+    $out = New-Object System.Collections.ArrayList
+    if ($null -eq $ring -or $n -le 0) { return ,@($out.ToArray()) }
+    try {
+        $from = [Math]::Max(0, $ring.Count - $n)
+        for ($i = $from; $i -lt $ring.Count; $i++) {
+            $r = $ring[$i]
+            [void]$out.Add(@{ seq = $r.seq; mono_ms = $r.mono_ms; utc = [string]$r.utc; ip = [string]$r.ip; port = $r.port; kind = [string]$r.kind; text = [string]$r.text })
+        }
+    } catch { }
+    return ,@($out.ToArray())
+}
+
+# ---- The Z log (plan step 8): what each lift was told, and what the head board said after it -----
+# Move-NozzleZ adds every Z frame it sent, Invoke-HeadInit its 101w, and the stop core every 106r that
+# left for the head board (Send-StopBoardFrames), as {nozzle, steps, target, cmd, mono_ms}. A
+# z,<pulses>,s or D report from the head address is paired with the newest command sent before it
+# arrived - by time only, because z,<pulses>,s names no nozzle - so a lift's report after a STOP is
+# paired with the 106r, not with the Z move before it. 64 commands are kept, up to 32 reports each
+# (the rest counted as extra). GET /api/head/z-log serves it. NOTHING is decided from it: a pairing is
+# a guess about which lift spoke, and a report is not proof of a height. Both times are on one clock
+# ($boardRx.clock, the Stopwatch Get-MonoMs reads): a report's is the listener's, taken when it
+# arrived, never when the request thread took it in.
+$zLog = New-Object System.Collections.ArrayList
+$zLogMax = 64
+$zLogUnpaired = [long]0
+
+# The Z log's clock now, in ms: the listener's ($boardRx.clock), else $monoClock, else the performance
+# counter. Read-only.
+function Get-BoardRxMonoMs {
+    $clk = $null
+    if ($null -ne $script:boardRx) { try { $clk = $script:boardRx.clock } catch { $clk = $null } }
+    if ($null -eq $clk) { $clk = $script:monoClock }
+    if ($null -ne $clk) { try { return [double]$clk.Elapsed.TotalMilliseconds } catch { } }
+    return ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
+}
+
+# One command in the Z log. $atMono, when given, is when the frame left (Get-BoardRxMonoMs read just
+# after its send); otherwise now. Never throws, and returns nothing.
+function Add-ZLogCommand($nozzle, $steps, $target, [string]$cmd, $atMono = $null) {
+    if ($null -eq $script:zLog) { return }
+    try {
+        $mono = $atMono
+        if ($null -eq $mono) { $mono = Get-BoardRxMonoMs }
+        [void]$script:zLog.Add(@{
+            nozzle = $nozzle; steps = $steps; target = $target; cmd = $cmd; mono_ms = [Math]::Round([double]$mono, 2)
+            utc = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+            seq = (Get-BoardRxSeq); reports = (New-Object System.Collections.ArrayList); extra = [long]0
+        })
+        $max = 64
+        if ($script:zLogMax) { $max = [int]$script:zLogMax }
+        while ($script:zLog.Count -gt $max) { $script:zLog.RemoveAt(0) }
+    } catch { }
+}
+
+function Add-ZLogReport($rec) {
+    if ($null -eq $script:zLog) { return }
+    try {
+        $mono = [double]$rec.mono_ms
+        $cmd = $null
+        for ($i = $script:zLog.Count - 1; $i -ge 0; $i--) { if ([double]$script:zLog[$i].mono_ms -le $mono) { $cmd = $script:zLog[$i]; break } }
+        if ($null -eq $cmd) { $script:zLogUnpaired = [long]$script:zLogUnpaired + 1; return }
+        $rep = @{ seq = $rec.seq; kind = [string]$rec.kind; text = [string]$rec.text; pulses = $rec.pulses; at = [string]$rec.utc; after_ms = [Math]::Round($mono - [double]$cmd.mono_ms, 1) }
+        if ($cmd.reports.Count -lt 32) { [void]$cmd.reports.Add($rep) } else { $cmd.extra = [long]$cmd.extra + 1 }
+    } catch { }
+}
+
+# GET /api/head/z-log: the Z log, newest command first. Read-only.
+function Get-ZLog {
+    $cmds = New-Object System.Collections.ArrayList
+    if ($null -ne $script:zLog) {
+        for ($i = $script:zLog.Count - 1; $i -ge 0; $i--) {
+            $c = $script:zLog[$i]
+            [void]$cmds.Add(@{ nozzle = $c.nozzle; steps = $c.steps; target = $c.target; cmd = $c.cmd; mono_ms = $c.mono_ms; at = $c.utc; seq = $c.seq; reports = @($c.reports.ToArray()); extra = $c.extra })
         }
     }
-    return $st
+    return @{
+        commands = @($cmds.ToArray()); unpaired = [long]$script:zLogUnpaired; max = 64
+        note = "Each z,<pulses>,s or D report from the head board is paired with the newest Z command sent before it arrived (a Z move, the head reset's 101w, or a stop's 106r), by time only: z,<pulses>,s names no nozzle. A record: nothing is decided from it."
+    }
 }
+
 # Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
-# Returns @{ ok; homed; missing; msg }.
+# Returns @{ ok; homed; missing; msg; reset_done; reset_token; heard; heard_extra; since_seq } and,
+# when it refused, code. reset_token is the text that ended the wait as the head's reset_done ("P" or
+# "p"), "" when none came; heard is every head report the reset read, in the order read (64 kept,
+# heard_extra counts the rest); since_seq is the datagram number it started after. They are there to
+# be read off the result and the head.reset row on the machine (docs/udp-protocol.md section 10.39:
+# which token answers 101w is not established). Nothing is decided from them beyond reset_done.
 function Invoke-HeadInit([double]$timeoutSec = 30) {
-    # The reports reach this server only through the listener (plan step 8). Try to open it now, so a
-    # port freed since start-up is taken up here; while it is still held, refuse before any frame goes.
-    if (-not (Start-ReportListener)) { return @{ ok = $false; homed = @(); missing = @(); msg = "The head reset cannot hear the boards' reports: UDP $($script:reportPort) is not open on this PC ($($script:reportBindError)). Close the program that holds the port, then press Reset again." } }
+    # The reports reach this server only through the listener (plan step 8). While it does not hold
+    # UDP 6666, or holds it and has stopped reading it, refuse before any frame goes: a reset that
+    # cannot hear z1..zN and P would send 101w blind and wait 30 s for nothing.
+    $rx = Get-BoardRxRefusalParts
+    if ($null -ne $rx) { return @{ ok = $false; code = "board_reports_unbound"; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = ("The head reset cannot hear the boards' reports: " + $rx.state + ". Nothing was sent to the head board. " + $rx.advice + " Then try again.") } }
     $why = Get-HeadBoardProblem
-    if ($why) { return @{ ok = $false; homed = @(); missing = @(); msg = "Head board command not delivered: $why" } }
-    for ($k = 0; $k -lt 200; $k++) { if ($null -eq (Read-HeadReport)) { break } }   # drop stale reports
+    if ($why) { return @{ ok = $false; homed = @(); missing = @(); reset_done = $false; reset_token = ""; heard = @(); heard_extra = 0; since_seq = (Get-BoardRxSeq); msg = "Head board command not delivered: $why" } }
+    # Only what arrives from here on counts: the newest datagram's number now, before any frame, where
+    # this used to throw away up to 200 waiting reports. P or p counts only from the head's address
+    # (Read-HeadReport reads nothing else), so a p from the gantry board cannot complete it.
+    $since = Get-BoardRxSeq
     # The eight :2000 frames of the vendor's 保存设置 from this machine's run-parameter file
     # (smt_link::udp ParameterUpload::as_read), without the Z-reset groups 51/52/53p, which move nozzles.
     # Z high speed (71p, 300) and Z acceleration (81p, 100) are scaled by motion.z_factor (1 unless
@@ -940,17 +1545,26 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { Send-Head-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
     for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { Send-Head-Udp ("00" + $n + "q") | Out-Null; Start-Sleep -Milliseconds 5 }
     Send-Head-Udp "101w" | Out-Null
-    $homed = @{}; $done = $false
+    try { Add-ZLogCommand $null $null $null "101w" } catch { }
+    $homed = @{}; $done = $false; $token = ""
+    $heard = New-Object System.Collections.ArrayList; $heardExtra = 0
     $w = [System.Diagnostics.Stopwatch]::StartNew(); $iter = 0
     while ($w.Elapsed.TotalSeconds -lt $timeoutSec -and $iter -lt 6000) {
         $iter++
         if ((Get-Command Test-StopRequested -ErrorAction SilentlyContinue) -and (Test-StopRequested)) {
-            return @{ ok = $false; homed = @($homed.Keys); missing = @(); msg = "Stopped by the operator during the head reset." }
+            return @{ ok = $false; homed = @($homed.Keys); missing = @(); reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = "Stopped by the operator during the head reset." }
         }
-        $m = Read-HeadReport
-        if ($null -eq $m) { Start-Sleep -Milliseconds 10; continue }
-        if ($m -match '^z(\d+)$') { $homed[[int]$Matches[1]] = $true }
-        elseif ($m -ceq 'P' -or $m -ceq 'p') { $done = $true }
+        $m = Read-HeadReport $since
+        if ($null -eq $m) {
+            # Read-HeadReport takes one bounded batch: behind a backlog it answers null with reports
+            # still queued, and the next call takes the next batch at once, after the STOP check above.
+            if ((Get-BoardRxWaiting) -le 0) { Start-Sleep -Milliseconds 10 }
+            continue
+        }
+        if ($heard.Count -lt 64) { [void]$heard.Add([string]$m) } else { $heardExtra++ }
+        $r = ConvertFrom-BoardReport $HeadIp $m
+        if ($r.kind -eq 'z_home') { $homed[[int]$r.nozzle] = $true }
+        elseif ($r.kind -eq 'reset_done') { if (-not $done) { $token = [string]$m }; $done = $true }
         $all = $true
         for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $all = $false } }
         if ($done -and ($all -or $w.Elapsed.TotalSeconds -gt 3)) { break }
@@ -960,11 +1574,12 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     $machineState.z_unhomed = $missing
     if ($homed.Count -gt 0) { $machineState.z_homed = $true }
     if (-not $done -and $homed.Count -eq 0) {
-        return @{ ok = $false; homed = @(); missing = $missing; msg = "The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." }
+        return @{ ok = $false; homed = @(); missing = $missing; reset_done = $false; reset_token = ""; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = "The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." }
     }
     $msg = "Head reset done: " + $homed.Count + " of " + $headCfg.nozzle_count + " nozzles reached their home sensor."
     if ($missing.Count) { $msg += " NOT homed: nozzle " + ($missing -join ", ") + " - check its home sensor; it may still be down." }
-    return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; msg = $msg }
+    if (-not $done) { $msg += " The head board did not report the end of its reset (P) within $timeoutSec s." }
+    return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = $msg }
 }
 
 function Send-Gantry-Udp([string]$cmd) {
@@ -2220,6 +2835,9 @@ $machineState = [hashtable]::Synchronized(@{
     r_steps = @{}
     z_heights = @{}
     lights = @{ upper = $false; lower = $false }
+    # Plan step 8: the listener on UDP 6666 and what each board last said, filled at every pass of
+    # the main loop by Update-BoardReports. What a board SAID, never proof that anything moved.
+    boards = $null
 })
 
 # Initialize nozzle states
@@ -2301,8 +2919,12 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     $why = Get-HeadBoardProblem
     if ($why) { return ("Head board command not delivered: " + $why + ".") }
     $letter = $nozzleLetters[$noz].ToUpper()
-    $zSent = Send-Head-Udp ("00" + ($steps * $headCfg.z_down_sign) + $letter)
+    $zFrame = "00" + ($steps * $headCfg.z_down_sign) + $letter
+    $zSent = Send-Head-Udp $zFrame
     $machineState.z_heights["z_$noz"] = $(if ($known) { $target } else { 0 })
+    # The Z log (plan step 8): the frame that left, for /api/head/z-log to pair the head board's
+    # z,<pulses>,s reports with. A record only; Move-NozzleZ still answers one string.
+    if ($zSent) { try { Add-ZLogCommand $noz $steps $(if ($known) { $target } else { $null }) $zFrame } catch { } }
     # Counted for the journal: a Z-down COMMAND that went out, never a move seen (the head
     # board reports no height).
     if ($zSent -and $steps -gt 0) { Add-JournalCount ("nozzle:" + $noz) "z_down_cmd" }
@@ -3205,7 +3827,13 @@ function Send-StopBoardFrames($rec) {
             Add-StopFrame $rec ("01" + $fd + "k gantry") (-not ($restFailed -contains $fd))
         }
     } catch { }
-    try { $null = Send-StopFrame $rec "head" "106r" } catch { }
+    $headStop = $false
+    $headStopAt = $null
+    try { $headStop = [bool](Send-StopFrame $rec "head" "106r") } catch { $headStop = $false }
+    # When the 106r left, on the Z log's clock, for the record written after the last frame below.
+    # Looked up on the function drive, as Set-StopHalts does: a test that loads the stop alone has no
+    # Z log, and a failed command lookup costs about 10 ms ahead of the gantry's frames.
+    if ($headStop -and $null -ne ${function:Get-BoardRxMonoMs}) { try { $headStopAt = Get-BoardRxMonoMs } catch { $headStopAt = $null } }
     # A blow pair's closing frame: the nozzle stays in $script:blowOpen until one has left.
     try {
         $open = $script:blowOpen
@@ -3223,6 +3851,11 @@ function Send-StopBoardFrames($rec) {
     try { $null = Send-StopFrame $rec "gantry" "101n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "102n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "106r" } catch { }
+    # The Z log (plan step 8, review): the head's 106r, stamped with when it left but written only
+    # after every board frame, so that it delays none of them. A lift's z,<pulses>,s after a STOP is
+    # then paired with the 106r and timed from it, not from the Z move before it. A record only, and
+    # nothing is decided from it: the effect of 106r on a Z lift is unproven. Emits nothing.
+    if ($null -ne $headStopAt -and $null -ne ${function:Add-ZLogCommand}) { try { Add-ZLogCommand $null $null $null "106r" $headStopAt } catch { } }
 }
 
 # A homing search's own failure, where the search used to send RAPIDSTOP(2) alone (review of
@@ -3550,16 +4183,18 @@ Write-Output "SERVER_STARTED: $prefix"
 Write-Output "  ZMC Controller: $ZmcIp (connected: $controllerConnected, drives NOT enabled until operator arms)"
 Write-Output "  Gantry/Feeder Controller: ${GantryIp}:1000"
 Write-Output "  Head Controller: ${HeadIp}:2000"
-# Plan step 8: the boards' reports from the start. A head reset tries again if this fails.
-if (Start-ReportListener) { Write-Output "  Board reports: listening on UDP $($script:reportPort)" } else { Write-Output "  Board reports: NOT listening on UDP $($script:reportPort) ($($script:reportBindError)); a head reset tries again" }
+# Plan step 8: the boards' reports, heard from start-up by the listener started above. Its bind is
+# given up to half a second to report, so this line says what happened rather than guessing.
+for ($rxWait = 0; $rxWait -lt 50 -and -not $boardRx.bound -and -not $boardRx.bindError; $rxWait++) { Start-Sleep -Milliseconds 10 }
+if ($boardRx.bound) { Write-Output "  Board reports: listening on UDP $($boardRx.port) (head $HeadIp, gantry $GantryIp; any other sender is counted and ignored)" } else { Write-Output "  Board reports: NOT listening on UDP $($boardRx.port) ($($boardRx.bindError)). Close the vendor's software: the listener tries again every second, and a head reset or Reset refuses until it has the port." }
 Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
 
 # Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
-# The tick is the loop's periodic work, run once per pass and never inside a request. It drains the boards'
-# reports (plan step 8); step 9 (supervision) will add to it. Its records
+# The tick is the loop's periodic work, run once per pass and never inside a request. It takes in the boards'
+# reports and fills $machineState.boards (plan step 8, Update-BoardReports); step 9 (supervision) will add to it. Its records
 # carry route 'tick' and request number 0; journalRoute and journalReq are put back afterwards, so the
 # requests keep counting up.
 function Invoke-MachineTick {
@@ -3568,9 +4203,10 @@ function Invoke-MachineTick {
     try {
         $script:journalRoute = "tick"
         $script:journalReq = [long]0
-        # Plan step 8: take in the boards' reports every pass, so the OS buffer does not fill while the
-        # server is idle. A busy wait does not reach here (see the listener's residuals above).
-        [void](Receive-BoardReports)
+        # Plan step 8: take in what the listener queued, record it, and put its state in
+        # $machineState.boards. The listener receives on its own thread, so a busy wait that keeps
+        # the tick from running delays only this, never the receive. Emits nothing.
+        Update-BoardReports
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {
@@ -3611,6 +4247,9 @@ while ($listener.IsListening) {
 
             $urlPath = $request.Url.AbsolutePath
             $method = $request.HttpMethod
+            # Set by /api/datum/reset when it armed the machine in this request, so that the homing route it
+            # hands over to can say so if it refuses after the arm (plan step 8, review). Per request.
+            $resetArmedHere = $false
             # Every event recorded while this request is served carries its path and number.
             $script:journalRoute = ""
             $script:journalReq++
@@ -3752,9 +4391,23 @@ while ($listener.IsListening) {
                 continue
             }
 
-            # 2b. API: board reports (plan step 8). Read-only: the listener's state and the newest report per source.
+            # 2b. API: board reports (plan step 8). Read-only: the listener's state, the newest report per source,
+            # and the newest 64 reports each board sent, in the order they arrived (recent.head, recent.gantry),
+            # as far as the request thread has taken them (queued says how many are still waiting).
             if ($urlPath -eq "/api/board-reports") {
-                Send-Json (Get-BoardReportStatus)
+                Update-BoardReports
+                $boardsNow = Get-BoardReportStatus
+                $boardsNow.recent = @{ head = (Get-BoardRecentReports 'head' 64); gantry = (Get-BoardRecentReports 'gantry' 64)
+                                       note = "Oldest first, by seq: every report numbered above a 101w's seq (GET /api/head/z-log) arrived after it. Not the gantry's position stream or the heartbeats." }
+                Send-Json $boardsNow
+                continue
+            }
+
+            # Plan step 8: each Z frame sent and the head board's z,<pulses>,s and D reports paired with it,
+            # by time only (Get-ZLog). Read-only; nothing is decided from it.
+            if ($urlPath -eq "/api/head/z-log") {
+                Update-BoardReports
+                Send-Json (Get-ZLog)
                 continue
             }
 
@@ -4255,9 +4908,25 @@ while ($listener.IsListening) {
                     Send-Refusal ("Reset cannot home this machine yet: " + ((Get-HomingBlockers) -join " "))
                     continue
                 }
+                # Plan step 8: Reset raises every nozzle with the head reset before the gantry sweeps, and that
+                # reset hears z1..zN and P only through the listener on UDP 6666. While another program holds the
+                # port (or the listener holds it and has stopped reading it), refuse here, before the arm, so
+                # nothing is enabled and nothing moves. The homing route checks again before the datum is cleared,
+                # and the head reset once more before its first frame: the listener can lose the port between any
+                # two of them, and a refusal after this request armed the machine says so (board_reports_unbound_armed).
+                # ⚠ Not a safety function: the standing residuals are unchanged (a single-channel E-stop that needs
+                # a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking
+                # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift unproven).
+                $resetArmedHere = $false
+                $rx = Get-BoardRxRefusalParts
+                if ($null -ne $rx) {
+                    Send-Refusal ("Reset stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' reports, because " + $rx.state + ". Nothing was enabled and nothing was sent. " + $rx.advice + " Then press Reset again.") "board_reports_unbound"
+                    continue
+                }
                 # One button (owner, 2026-10-18): Reset arms the machine itself when the gantry is
                 # not live, exactly as the ARM button would. The page asks once before it does.
                 if (-not $machineState.armed -or -not $machineState.gantry_enabled) {
+                    $resetArmedHere = $true
                     Invoke-Arm
                     Sync-Hardware-State
                     if (-not $machineState.gantry_enabled) {
@@ -4304,6 +4973,27 @@ while ($listener.IsListening) {
                     continue
                 }
 
+                # Plan step 8: the head reset below must hear z1..zN and P on UDP 6666. While the listener does not
+                # hold that port it would refuse before sending 101w, and the sweep that follows would cross the
+                # work area with every nozzle where it was. So refuse here, before the datum is cleared and before
+                # any frame or motion. (Until this step a head reset that could not open the port went on to the
+                # sweep with no 101w sent.) When /api/datum/reset armed the machine in this request
+                # ($resetArmedHere), the port was heard at its own check and lost since: the drives are enabled
+                # by then, so the refusal says the machine was armed and stays armed (board_reports_unbound_armed)
+                # rather than that nothing was enabled.
+                # ⚠ Not a safety function: the standing residuals are unchanged (a single-channel E-stop that needs
+                # a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking
+                # undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift unproven).
+                $rx = Get-BoardRxRefusalParts
+                if ($null -ne $rx) {
+                    if ($resetArmedHere) {
+                        Send-Refusal ("Reset armed the machine, then stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' reports, because " + $rx.state + ". The machine stays armed with the gantry drives enabled; press Disarm if it is not to stay so. " + $rx.advice + " Then press Reset again.") "board_reports_unbound_armed"
+                    } else {
+                        Send-Refusal ("Reset stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' reports, because " + $rx.state + ". Nothing was sent. " + $rx.advice + " Then press Reset again.") "board_reports_unbound"
+                    }
+                    continue
+                }
+
                 # The datum is false from the first pulse of the search until the cycle completes.
                 $resetWatch = [System.Diagnostics.Stopwatch]::StartNew()
                 $machineState.datum_set = $false
@@ -4318,6 +5008,18 @@ while ($listener.IsListening) {
                 $hi = Invoke-HeadInit 30
                 if ($hi.msg -like "Stopped by the operator*") { Enter-SafeState $hi.msg "head_reset_stopped"; $machineState.homing_active = $false; Write-JournalHeadReset $hi "homing"; Send-Refusal $hi.msg; continue }
                 Write-JournalHeadReset $hi "homing"
+                # The listener lost the port between the check above and the head reset, which then refused
+                # before any frame: no 101w went out, so no nozzle was raised. Nothing has moved; the gantry
+                # does not sweep. (The datum stays cleared: it is set again by a completed Reset.)
+                if ($hi.code -eq "board_reports_unbound") {
+                    $machineState.homing_active = $false
+                    if ($resetArmedHere) {
+                        Send-Refusal ("Reset armed the machine, then stopped before anything moved, and the nozzles were not raised. The machine stays armed with the gantry drives enabled; press Disarm if it is not to stay so. The gantry's datum was cleared; a completed Reset sets it again. " + $hi.msg) "board_reports_unbound_armed"
+                    } else {
+                        Send-Refusal ("Reset stopped before anything moved, and the nozzles were not raised. The gantry's datum was cleared; a completed Reset sets it again. " + $hi.msg) "board_reports_unbound"
+                    }
+                    continue
+                }
                 $machineState.home_head_problem = $(if (-not $hi.ok) { $hi.msg + " Check by eye that every nozzle is up." } elseif ($hi.missing.Count) { $hi.msg } else { "" })
                 # ...except a nozzle this server itself sent down and nobody has seen come up: the
                 # sweep would drag it across the work area. Raising it, or 'nozzles are at the top'
@@ -4513,7 +5215,10 @@ while ($listener.IsListening) {
                 if (-not (Test-Armed)) { continue }
                 $hi = Invoke-HeadInit 30
                 Write-JournalHeadReset $hi "api/head/z-home"
-                if (-not $hi.ok) { Send-Refusal $hi.msg; continue }
+                # UDP 6666 not heard: the head reset refused before any frame. The page's code for this button is
+                # head_reset_unbound, whose Persian names the head reset's own button, not Reset's (review of step 8).
+                if ($hi.code -eq "board_reports_unbound") { Send-Refusal ([string]$hi.msg) "head_reset_unbound"; continue }
+                if (-not $hi.ok) { Send-Refusal $hi.msg ([string]$hi.code); continue }
                 $machineState.last = $hi.msg
                 Send-Json $machineState
                 continue
@@ -5462,6 +6167,12 @@ Write-Journal "server.stop" "The server's request loop ended." @{ suppressed = (
 $feederSync.run = $false
 try { $feederShell.Dispose() } catch {}
 try { $feederRunspace.Close() } catch {}
+# The listener on UDP 6666 (plan step 8): its loop ends within one receive timeout and closes the
+# socket, so the port is free for the next start; waited for at most 1 s.
+$boardRx.run = $false
+try { if ($null -ne $boardRxHandle) { [void]$boardRxHandle.AsyncWaitHandle.WaitOne(1000) } } catch {}
+try { if ($null -ne $boardRxShell) { $boardRxShell.Dispose() } } catch {}
+try { if ($null -ne $boardRxRunspace) { $boardRxRunspace.Close() } } catch {}
 # The two board sockets, last used by the request loop above.
 try { if ($null -ne $script:headUdp) { $script:headUdp.Close() } } catch {}
 try { if ($null -ne $script:gantryUdp) { $script:gantryUdp.Close() } } catch {}

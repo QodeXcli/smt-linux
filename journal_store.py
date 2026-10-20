@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 5               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 6               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -302,6 +302,13 @@ EVENT_KINDS = [
     ("zmc.not_answering", "zmc", "warning", "کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.program_restarted", "zmc", "warning", "برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست)"),
     ("zmc.execute_error", "zmc", "warning", "کنترلر ZMC فرمانی را با خطا جواب داد"),
+    # Production-cycle plan step 8: what the vendor boards SAID on UDP 6666, attributed by source
+    # address - never proof that anything moved. board.report is one per sender and kind every 10 s
+    # (the rest counted in data.suppressed), and also records the listener gaining or losing the
+    # port and foreign senders. board.motion_token is KK (a board asking for a placement cycle) or
+    # by (asking for the rails to widen): recorded, and never acted on.
+    ("board.report", "zmc", "info", "گزارشی از برد هد یا گانتری رسید"),
+    ("board.motion_token", "zmc", "warning", "بردی درخواست حرکت کرد (KK یا by)؛ سرور هرگز به آن عمل نمی‌کند"),
     # settings and calibration
     ("config.changed", "config", "info", "تنظیمی از صفحه عوض شد"),
     ("config.file_changed", "config", "info", "فایل تنظیمات عوض شد"),
@@ -392,6 +399,7 @@ CAUSES = [
     ("removed_endpoint", "refusal", "notice", "این فرمان حذف شده است"),
     ("busy", "refusal", "notice", "دستگاه مشغول Home است"),
     ("feeders_halted", "refusal", "warning", "فیدرها پس از توقف، تا ARM دوباره قفل‌اند"),
+    ("board_reports_unbound", "refusal", "warning", "پورت 6666 در دست برنامهٔ دیگری است؛ گزارش بردها شنیده نمی‌شود"),
     ("cross_origin", "request.forbidden", "warning", "درخواست از صفحهٔ دیگری آمده بود"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
@@ -413,6 +421,12 @@ REFUSAL_RULES = [
     ("removed_endpoint", r"^Plain datum removed"),
     ("blow_policy", r"^Blow valve on/off is not offered"),
     ("homing_unavailable", r"^(Homing is not available|Reset cannot home this machine yet)"),
+    # Production-cycle plan step 8: UDP 6666 not bound, so the head reset could not hear the boards.
+    # Before nozzle_down, whose "Reset stopped before" texts are about a nozzle left down. "Reset armed
+    # the machine, then stopped" is Reset that armed the machine before it found the port lost (the
+    # review of step 8); arm_not_taken's "Reset armed the machine but" is a different text.
+    ("board_reports_unbound", r"cannot hear the boards' reports|^Reset stopped before anything moved"
+                              r"|^Reset armed the machine, then stopped before anything moved"),
     ("nozzle_down", r"Nozzle down:|^Reset stopped before the gantry moved"),
     ("calib_file", r"Calibration file (missing|unreadable)|No calibration file yet|could not write nozzle-calibration\.json"
                    r"|there is no nozzle-calibration\.json yet"),

@@ -832,6 +832,7 @@ sample = {"Machine is DISARMED - arm first": "arm_gate", "ZMC not connected": "z
           "X- soft limit (1 mm from datum)": "soft_limit", "Busy: homing in progress": "busy",
           "Nozzle down: 3 (5 mm) - raise it before moving the gantry more than 2 mm": "nozzle_down",
           "Calibration file unreadable - not replaced; there is no nozzle-calibration.json.bak to go back to": "calib_file",
+          "The head reset cannot hear the boards' reports: UDP 1 is not bound on this PC (1). Nothing was sent to the head board.": "board_reports_unbound",
           "Something nobody wrote yet": "refusal_other"}
 got = {t: js.classify_refusal(t) for t in sample}
 check("the refusal groups are the ones meant, and an unknown text keeps refusal_other", got == sample,
@@ -951,9 +952,90 @@ check("... a zmc.* row after the stop it entered stays a warning, out of v_stop"
 conn.execute("UPDATE event SET cause='other', fault_code=NULL WHERE boot=? AND kind='safe_state'", (K,))
 conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
 js.reclassify(conn)
+# Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 5)
+      and js.CLASSIFIER_VERSION == 6)
+conn.close()
+
+# Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
+# board.report and board.motion_token are registered kinds in the zmc category, info and warning,
+# never a stop. The refusals for UDP 6666 not bound classify as board_reports_unbound, ahead of
+# nozzle_down, and a reclassification from version 5 applies the rule to rows already stored as
+# refusal_other. A record, not a safety function: a KK or a by is recorded and never acted on.
+check("step 8: board.report and board.motion_token are registered, zmc, info and warning, with Persian titles",
+      js.KIND_INFO.get("board.report", (None, None, ""))[:2] == ("zmc", "info")
+      and js.KIND_INFO.get("board.motion_token", (None, None, ""))[:2] == ("zmc", "warning")
+      and all(re.search(r"[\u0600-\u06FF]", js.KIND_INFO[k][2]) for k in ("board.report", "board.motion_token"))
+      and "سرور هرگز به آن عمل نمی‌کند" in js.KIND_INFO["board.motion_token"][2],
+      {k: js.KIND_INFO.get(k) for k in ("board.report", "board.motion_token")})
+causes8 = {c: (of, sev, fa) for c, of, sev, fa in js.CAUSES}
+check("step 8: board_reports_unbound is a refusal cause, a warning, whose title names port 6666",
+      causes8.get("board_reports_unbound", (None, None, ""))[:2] == ("refusal", "warning")
+      and "6666" in causes8["board_reports_unbound"][2], causes8.get("board_reports_unbound"))
+unbound_texts = [
+    "The head reset cannot hear the boards' reports: UDP 6666 is not bound on this PC (Address already in use). "
+    "Nothing was sent to the head board. Close the vendor's software, or any other program that holds UDP 6666; "
+    "this server takes the port within a second of it being freed. Then press Reset again.",
+    "Reset stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' "
+    "reports, because UDP 6666 is not bound on this PC (Address already in use). Close the vendor's software, or "
+    "any other program that holds that port; this server takes it within a second of it being freed. Then press Reset again.",
+    "Reset stopped before anything moved, and the nozzles were not raised. The head reset cannot hear the boards' reports: 1",
+    # Review of step 8: Reset that armed the machine before it found the port lost, and a listener that
+    # holds the port but has stopped reading it. The same cause: the boards' reports cannot be heard.
+    "Reset armed the machine, then stopped before anything moved, and the nozzles were not raised: the head reset cannot hear "
+    "the boards' reports, because UDP 6666 is not bound on this PC (Address already in use). The machine stays armed with "
+    "the gantry drives enabled; press Disarm if it is not to stay so.",
+    "Reset armed the machine, then stopped before anything moved, and the nozzles were not raised. The machine stays armed "
+    "with the gantry drives enabled; press Disarm if it is not to stay so. The gantry's datum was cleared; a completed Reset "
+    "sets it again. The head reset cannot hear the boards' reports: UDP 6666 is not bound on this PC (x).",
+    "The head reset cannot hear the boards' reports: UDP 6666 is bound on this PC, but its listener has stopped reading it "
+    "(the listener has not run for 3 s). Nothing was sent to the head board. If this does not clear within a few seconds, "
+    "restart this server. Then try again."]
+check("step 8: each refusal for UDP 6666 not heard classifies as board_reports_unbound",
+      [js.classify_refusal(t) for t in unbound_texts] == ["board_reports_unbound"] * 6,
+      [js.classify_refusal(t) for t in unbound_texts])
+check("... and the armed one is not taken for an arm that did not take",
+      js.classify_refusal("Reset armed the machine but the gantry is not live. x") == "arm_not_taken")
+check("... and a nozzle left down still classifies as nozzle_down",
+      js.classify_refusal("Reset stopped before the gantry moved. Nozzle 3 is not up: the head reset did not see it come up. 1") == "nozzle_down"
+      and js.classify_refusal("Nozzle down: 3 (5 mm) - raise it before moving the gantry more than 2 mm") == "nozzle_down")
+root = new_root("board-reports")
+conn = opened(root)
+R8 = "r" * 32
+spool_file(root, "ps-20261020T050000Z-" + R8 + ".jsonl",
+           line("ps", R8, 1, "board.report", T0, msg="The head board reported 'OK' (link_up).", subj="board:head",
+                data={"board": "head", "kind": "link_up", "text": "OK", "ip": "192.168.2.116", "port": 2000, "seq": 1,
+                      "at": "2026-10-20T05:00:00.000Z", "suppressed": 0}),
+           line("ps", R8, 2, "board.motion_token", T0 + 1, msg="The gantry board sent 'KK' (start_request). Recorded only: this server never acts on it.",
+                subj="board:gantry", data={"board": "gantry", "token": "KK", "kind": "start_request", "acted_on": False, "suppressed": 2}),
+           line("ps", R8, 3, "board.report", T0 + 2, msg="The boards' reports cannot be heard: UDP 6666 is not bound (Address already in use).",
+                subj="board:listener", data={"board": "listener", "kind": "listener_unbound", "port": 6666, "bind_error": "Address already in use"}),
+           line("ps", R8, 4, "board.report", T0 + 3, msg="A sender that is neither board (192.168.1.50) sent 3 datagram(s) to UDP 6666; counted and ignored.",
+                subj="board:foreign", data={"board": "foreign", "kind": "foreign", "n": 3, "ip": "192.168.1.50", "text": "x"}),
+           line("ps", R8, 5, "refusal", T0 + 4, msg=unbound_texts[0]),
+           line("ps", R8, 6, "refusal", T0 + 5, msg=unbound_texts[1]),
+           line("ps", R8, 7, "refusal", T0 + 6, msg="Reset stopped before the gantry moved. Nozzle 3 is not up: 1"))
+drain(conn, root)
+rows8 = conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq", (R8,)).fetchall()
+check("step 8: the board records are stored with their board as subject, in zmc, and none is a stop",
+      rows8 == [(1, "board.report", "zmc", None, "info", "board:head", None),
+                (2, "board.motion_token", "zmc", None, "warning", "board:gantry", None),
+                (3, "board.report", "zmc", None, "info", "board:listener", None),
+                (4, "board.report", "zmc", None, "info", "board:foreign", None),
+                (5, "refusal", "refusal", "board_reports_unbound", "warning", None, None),
+                (6, "refusal", "refusal", "board_reports_unbound", "warning", None, None),
+                (7, "refusal", "refusal", "nozzle_down", "notice", None, None)], rows8)
+check("... out of v_stop and machine|stops",
+      one(conn, "SELECT COUNT(*) FROM v_stop") == 0
+      and (conn.execute("SELECT total FROM v_usage WHERE item='machine' AND metric='stops'").fetchone() or (0,))[0] in (0, None))
+conn.execute("UPDATE event SET cause='refusal_other', severity='notice', search='' WHERE boot=? AND kind='refusal'", (R8,))
+conn.execute("UPDATE meta SET value='5' WHERE key='classifier_version'")
+changed8 = js.reclassify(conn)
+check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
+      changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
+                                     (R8,)).fetchall() == rows8
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "6", changed8)
 conn.close()
 
 # ==========================================================================================

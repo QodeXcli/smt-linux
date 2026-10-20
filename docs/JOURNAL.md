@@ -106,6 +106,8 @@ the page start writing in later steps.
 | `zmc.not_answering` | zmc | warning | کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.program_restarted` | zmc | warning | برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server: `Zmc-Exec`, a non-zero code or a call that throws, at most one per command head every 10 s *(step 6)* |
+| `board.report` | zmc | info | گزارشی از برد هد یا گانتری رسید | server: `Add-BoardReportRecord` and `Update-BoardReports`, at most one per sender and kind every 10 s; also the listener gaining or losing UDP 6666 and a foreign sender *(production-cycle step 8)* |
+| `board.motion_token` | zmc | warning | بردی درخواست حرکت کرد (KK یا by)؛ سرور هرگز به آن عمل نمی‌کند | server: `Add-BoardReportRecord`, a `KK` or `by` from either board, at most one per board and token every 10 s; `data.acted_on` is always false *(production-cycle step 8)* |
 | `config.changed` | config | info | تنظیمی از صفحه عوض شد | server: seven settings routes, `data.what` saying which *(step 6)* |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
@@ -216,6 +218,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `removed_endpoint` | `refusal` | notice | این فرمان حذف شده است |
 | `busy` | `refusal` | notice | دستگاه مشغول Home است |
 | `feeders_halted` | `refusal` | warning | فیدرها پس از توقف، تا ARM دوباره قفل‌اند |
+| `board_reports_unbound` | `refusal` | warning | پورت 6666 در دست برنامهٔ دیگری است؛ گزارش بردها شنیده نمی‌شود |
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
 
@@ -315,6 +318,67 @@ kept here so that their own text stays as it was:
   enters the safe state, under the conditions above, and that `safe_state` row is the stop.
 - *What the server records*, the `frames_sent` bullet: the order is the stop core's, the board
   frames first and then the ZMC's, and the homing watch's own `RAPIDSTOP(2)` is gone.
+
+The vendor boards' reports (production-cycle plan step 8, `CLASSIFIER_VERSION` 6). The server
+listens on UDP 6666 from start-up, in a runspace of its own, and takes in what the boards report
+at every pass of its main loop. Two kinds and one cause come with it.
+
+- `board.report` is one report a vendor board sent, attributed by the datagram's source address
+  (`$HeadIp`, `$GantryIp`), with its decoded kind in `data.kind`: `link_up` (`ok` from the gantry,
+  `OK` from the head), `reset_done` (`P` or `p` from the head), `z_home` (`z1` … `z12`), `z_pos`
+  (`z,<pulses>,s`), `limit`, `motion_end` (`B`), `feeder_marker`, `outputs_request` (`bc`) and
+  `word` for anything else. At most one per sender and kind every 10 s; the ones between are
+  counted in the next one's `data.suppressed`. The gantry's position stream and both boards'
+  heartbeats (`t`) are never recorded: they are counted in `/api/status`. The same kind also
+  records the listener itself, `data.board` = `listener`: `listener_unbound` when UDP 6666 cannot
+  be bound (the reason in `data.bind_error`) and `listener_bound` when it is bound again, at most
+  one a second; and `data.board` = `foreign`, kind `foreign`, when a sender that is neither board
+  sent to the port (`data.n`, `data.ip`, `data.text`), at most one every 10 s. A listener change that
+  meets that one-second gate is not dropped: it is kept and written at a later pass once the gate
+  opens, with the state the listener is in then, and the postponement is not counted in
+  `data.suppressed`; `data.bind_tries` (the listener's bind attempts so far) shows a port that flaps
+  faster than one row a second.
+- `board.motion_token` is a `KK` (a board asking for a placement cycle) or a `by` (asking for the
+  rails to widen), from either board: a `warning`, at most one per board and token every 10 s,
+  with `data.acted_on` = false. **The server never acts on either**, nor on `bc` (recorded as a
+  `board.report`, kind `outputs_request`). The record is there so that a board asking for motion
+  is seen, not so that anything follows from it.
+- `board_reports_unbound` is the refusal of a head reset, `/api/head/z-home` and Reset while
+  UDP 6666 is not heard on this PC: not bound (the vendor's own software, or another program, holds
+  it), or bound by a listener that has stopped reading it. The head reset refuses before its first
+  frame and Reset before the arm and before the datum is cleared, so nothing moves. The answer's
+  `code` is `board_reports_unbound` for Reset, `head_reset_unbound` for `/api/head/z-home` (the page
+  names that button), and `board_reports_unbound_armed` when Reset armed the machine in the same
+  request and only then found the port lost (`Reset armed the machine, then stopped before anything
+  moved …`: the drives are on, and the text says so); all three are this one cause. Its rule comes
+  before `nozzle_down`'s, whose `Reset stopped before …` texts are about a nozzle left down, and its
+  `Reset armed the machine, then stopped` is not `arm_not_taken`'s `Reset armed the machine but …`.
+
+⚠ A report is what a board **said**, never proof that anything moved: the vendor boards acknowledge
+nothing, a datagram can be lost on the wire unseen, and the attribution is by source address
+only. The record is a RECORD, not a safety function, and changes none of the machine's protection:
+a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+vendor boards acknowledge nothing; and the effect of `106r` on a Z lift is unproven, so no
+software stop is known to reach the head board's Z lifts or rotations.
+
+Since step 8 these entries elsewhere in this file read with an addition, kept here so that their
+own text stays as it was:
+
+- *What the server records*, the hooks table, `head.reset`: `data` also carries `reset_done` (true
+  when the head reported `P` or `p` before the reset's timeout), `reset_token` (which of the two
+  ended it, `""` when neither came), `heard` (every report from the head's address the reset read,
+  in the order read, 64 kept), `heard_extra` (how many more), `since_seq` (the listener's datagram
+  number the reset started after) and `code` (`board_reports_unbound` when the head reset refused
+  because UDP 6666 was not heard, else empty). Recorded, never acted on: they are there so that the
+  first head reset on the machine says which token answers `101w` (`docs/udp-protocol.md` §10.39).
+- *What the server records*, **Health**: `/api/status` also carries `boards`, the listener's state
+  (`bound`, `problem`, `bind_error`, `dropped`, each board's count, age, rate, last word and
+  `restarted_at`, the foreign senders, and the motion tokens with `acted_on` = false).
+- *What the server records*, **The rate limit**: `board.report` and `board.motion_token` go
+  through `Test-JournalRate` too, under the keys `board.report:<board>:<kind>`,
+  `board.motion_token:<board>:<token>`, `board.report:foreign` (10 s) and `board.report:listener`
+  (1 s), and what they still hold is in `server.stop`'s `suppressed` with the others.
 
 ## Where the data lives
 
@@ -1106,6 +1170,8 @@ served:
 | `homing.done` | the Reset homing cycle, after its result is set and before it is answered | the result shown | `gantry` | `seconds`, `past_x_mm`, `past_y_mm`, `ms_per_read`, `head_problem`, `stop_x`, `stop_y` |
 | `head.reset` | after both `Invoke-HeadInit` calls (`Write-JournalHeadReset`); when a STOP ended the Reset homing cycle's head reset, after the route's own safe state, never before a stop action | the head reset's message | `head` | `ok`, `homed`, `missing`, `z_factor`, `via` (`homing`, `api/head/z-home`) |
 | `head.z_zero_asserted` | `/api/head/z-zero-here`, which stays ungated | the result shown | `head` | `nozzle_count` |
+| `board.report` | `Add-BoardReportRecord`, for each report taken from the listener's queues, at most one per sender and kind every 10 s; `Update-BoardReports`, the listener's bind changing (at most one a second; a change that meets the gate is written once it opens, never dropped) and a foreign sender (at most one every 10 s) *(step 8)* | `The <board> board reported '<text>' (<kind>).`; the listener's and the foreign sender's own texts | `board:head`, `board:gantry`, `board:listener`, `board:foreign` | `board`, `kind`, `text`, `ip`, `port`, `seq`, `at` (the UTC time the listener took it), `suppressed`; for the listener `port`, `bind_tries` and, when unbound, `bind_error` and `bind_code`; for a foreign sender `n` |
+| `board.motion_token` | `Add-BoardReportRecord`, a `KK` or `by`, at most one per board and token every 10 s *(step 8)* | `The <board> board sent '<token>' (<kind>). Recorded only: this server never acts on it.` | `board:head`, `board:gantry` | `board`, `token`, `kind`, `ip`, `port`, `seq`, `at`, `acted_on` = false, `suppressed` |
 | `server.exception` | the loop's 500 catch, after the 500 answer | the error | | `route`, `method`, `type`, `line` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load` |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
@@ -1617,6 +1683,33 @@ Implementation choices taken in step 7, each the conservative one.
   Linux only, the socket sets `SO_REUSEADDR`, which there means only "bind past those closed
   connections" and never lets a second socket listen on the port; on Windows
   `allow_reuse_address` stays off and `SO_EXCLUSIVEADDRUSE` is set.
+
+### Where the plan was silent (step 8)
+
+Production-cycle plan step 8 names the two kinds and that they are rate-limited; these choices are
+the rest, each the conservative one.
+
+- **Category `zmc`, the communication category.** Both kinds are what came in over a link, which is
+  what that category's chip (`⚙ ZMC و ارتباط`) holds; no new category was added for two kinds.
+- **`board.report` is `info` and `board.motion_token` a `warning`.** A board asking for a placement
+  cycle or for the rails to widen is the one report the vendor's software moved the machine on, so it
+  is shown above the others even though this server never acts on it. Neither is a stop.
+- **The listener's own changes and the foreign senders are `board.report` rows**, with `data.board`
+  `listener` or `foreign`, rather than two more kinds: they are reports about the same port.
+  `BOARD_KIND_FA` in the page has a Persian entry for each `data.kind` (`listener_bound`,
+  `listener_unbound`, `foreign`), ready for a view of these rows; no page view shows `board.report`
+  rows yet, and the journal's own views show them by their kind's title.
+- **Subjects are `board:head`, `board:gantry`, `board:listener` and `board:foreign`**, the schema's
+  `board:head` form.
+- **The rate keys**: `board.report:<board>:<kind>` and `board.motion_token:<board>:<token>` every 10 s,
+  `board.report:foreign` every 10 s, and `board.report:listener` every second. The listener tries its
+  bind once a second, so its change often falls inside the second after the change before it: that
+  change waits for the gate and is written then, never dropped (the first build of this step dropped
+  it, review of step 8).
+  `bc` is a `board.report` (kind `outputs_request`) and not a motion token: the plan names only `KK` and
+  `by` for `board.motion_token`.
+- **The refusal has its own cause, `board_reports_unbound`**, a warning: a head reset or a Reset refused
+  because another program holds the port is something to fix on the PC, not an operator's mistake.
 
 ## Not yet run on the machine PC
 

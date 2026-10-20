@@ -562,6 +562,21 @@
     .poweron-txt { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 220px; }
     .poweron-txt b { font-size: 13px; }
 
+    /* --- UDP 6666 banner (production-cycle plan step 8): the server cannot hear the vendor boards'
+           reports, so the head reset and Reset are refused. Above every tab, under the power-on
+           banner and not sticky, so the two never cover each other. --- */
+    .rxbar {
+      display: flex; align-items: center; gap: var(--sp-4);
+      padding: var(--sp-3) var(--sp-5);
+      background: var(--bad-soft);
+      border-bottom: 1px solid var(--bad);
+      flex-wrap: wrap;
+    }
+    .rxbar-txt { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 220px; }
+    .rxbar-txt b { font-size: 13px; color: var(--bad); }
+    .rx-grid td .num, .rx-zlog td .num { font-size: 12px; }
+    .rx-sub { font-size: 12px; color: var(--dim); line-height: 1.6; }
+
     /* --- Scrollbars, so panes do not each look like a different toolkit. --- */
     * { scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
     ::-webkit-scrollbar { width: 10px; height: 10px; }
@@ -733,6 +748,13 @@
     <span class="note" id="powerOnWhy"></span>
   </div>
   <button data-motion class="btn btn-primary btn-tall" id="powerOnBtn" onclick="pressReset()">⟲ ریست (Home روی سنسورها)</button>
+</div>
+
+<!-- UDP 6666 banner (production-cycle plan step 8). Shown while the server cannot hear the vendor
+     boards' reports (status boards.problem_code); the head reset and Reset are refused until it can.
+     Filled by renderBoardReports from the code tables, never from the server's English. -->
+<div id="boardRxBar" class="rxbar" style="display:none" role="alert">
+  <div class="rxbar-txt" id="boardRxBarTxt"></div>
 </div>
 
 <!-- Main Wrap -->
@@ -1440,6 +1462,19 @@
     <!-- 12 Nozzles Cards Grid -->
     <div class="nozzles-grid" id="nozzlesGridContainer">
     </div>
+
+    <!-- What the vendor boards reported on UDP 6666 (production-cycle plan step 8). A record only:
+         nothing here sends anything, and nothing is decided from it. -->
+    <div class="card" id="boardReportsCard">
+      <div class="card-hd"><h2>گزارش‌های برد هد و برد گانتری</h2><span class="note" id="boardRxState"></span></div>
+      <div class="warn-note">⚠ هر گزارش فقط حرفی است که برد زده، نه نشانهٔ اینکه چیزی حرکت کرده است. بردها هیچ فرمانی را تأیید نمی‌کنند، فرستنده فقط از روی نشانی IP شناخته می‌شود، و سرور هرگز به KK، by یا bc عمل نمی‌کند. این کارت هیچ چیزی را متوقف نمی‌کند: توقف دستگاه همچنان با دکمهٔ قطع اضطراری است که یک‌کاناله است و به آدم نیاز دارد؛ پایش وسیله‌های قطع بیرونی (EDM) و قفل حفاظ نصب نیست؛ هیچ کنترلر یا درایوی حد حرکت را اعمال نمی‌کند؛ کج شدن Y1 نسبت به Y2 تشخیص داده نمی‌شود؛ و اثر 106r بر بالابرهای Z ثابت نشده است.</div>
+      <div class="tbl-host" id="boardRxTable"></div>
+      <div class="rx-sub" id="boardRxMore"></div>
+      <div class="toolbar">
+        <button class="btn" onclick="loadZLog()" title="فقط می‌خواند؛ چیزی به بردها فرستاده نمی‌شود">گزارش‌های Z پس از هر فرمان Z</button>
+      </div>
+      <div id="zLogBox"></div>
+    </div>
   </div>
 
   <!-- 5. COMPONENT & NOZZLE ORIENTATION ALIGNMENT TAB -->
@@ -2046,7 +2081,179 @@ function axisAlarmFa(msg) {
   return `کنترلر روی محور ${ax} آلارم داد (${on.join('، ') || ('کد ' + n)})، پس دستگاه خودش Disarm شد و درایوها خاموش شدند.`;
 }
 
+// ---- The vendor boards' reports on UDP 6666 (production-cycle plan step 8) -----------------------
+// The server listens on UDP 6666 from start-up and says what it heard as stable codes: the refusal's
+// code, each report's kind, and the listener's problem_code. The Persian is here, keyed by those codes;
+// scripts/test_page_board_reports.mjs fails when webui-server.ps1 has a code these tables lack.
+// ⚠ A report is what a board SAID, never proof that anything moved. Nothing on this page acts on a
+// report, and the server never acts on KK, by or bc. None of this is a safety function, and the
+// standing residuals are unchanged: a single-channel E-stop that needs a person; no external device
+// monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+// against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is
+// unproven.
+
+// A refusal's code (the answer's "code"), which the page reads before the English text.
+const REFUSAL_CODE_FA = {
+  board_reports_unbound: 'ریست انجام نشد و هیچ فرمانی فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⟲ ریست» را بزنید.',
+  // Reset armed the machine in the same press, and only then found UDP 6666 not heard (the port was lost
+  // between its two checks): the drives are on, so this one must not say that nothing was sent.
+  board_reports_unbound_armed: 'ریست دستگاه را ARM کرد و درایوهای گانتری روشن شدند، ولی بعد از آن متوقف شد: هیچ چیزی حرکت نکرد و نازل‌ها بالا برده نشدند، چون این سرور گزارش‌های بردها را روی پورت 6666 دیگر نمی‌شنود. دستگاه ARM مانده است؛ اگر نباید بماند، Disarm کنید. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⟲ ریست» را بزنید.',
+  // The head reset's own button refused for the same reason.
+  head_reset_unbound: 'ریست هد انجام نشد و هیچ فرمانی به برد هد فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⌂ ریست هد» را بزنید.',
+  // The same text as REFUSAL_FA's 'Gantry board command not delivered' entry, which the page shows for an
+  // answer without its code (scripts/test_page_board_reports.mjs checks that the two agree).
+  gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
+};
+
+// Who sent a report: decided by its source address, never by what it says.
+const BOARD_FA = { head: 'برد هد', gantry: 'برد گانتری', foreign: 'فرستندهٔ دیگر', listener: 'شنوندهٔ پورت 6666' };
+
+// Each kind ConvertFrom-BoardReport decodes, and the listener's own records.
+const BOARD_KIND_FA = {
+  heartbeat: 'برد نشانهٔ زنده بودن فرستاد (t).',
+  gantry_pos: 'برد گانتری شمارنده‌های خودش را فرستاد (x,X,Y,s). این مکان گانتری نیست، چون گانتری را ZMC می‌راند.',
+  z_pos: 'برد هد پالس‌های Z را گزارش کرد (z,…,s). شمارهٔ نازل در این گزارش نیست.',
+  z_home: 'یک نازل به سنسور بالای خود رسید (zN).',
+  reset_done: 'برد هد پایان ریست خود را گزارش کرد (P).',
+  link_up: 'برد خودش اعلام کرد که وصل شده است (ok یا OK)؛ شاید تازه روشن یا ریست شده باشد.',
+  limit: 'برد یک سنسور حد را گزارش کرد (x± یا y±).',
+  motion_end: 'برد پایان یک حرکت را گزارش کرد (B).',
+  feeder_marker: 'برد یک نشانهٔ فیدر فرستاد (k، d، f یا jt).',
+  start_request: 'برد درخواست شروع چرخه فرستاد (KK). سرور هرگز به آن عمل نمی‌کند.',
+  widen_request: 'برد درخواست باز کردن ریل فرستاد (by). سرور هرگز به آن عمل نمی‌کند.',
+  outputs_request: 'برد درخواست خروجی‌ها فرستاد (bc). سرور هرگز به آن عمل نمی‌کند.',
+  word: 'برد کلمه‌ای فرستاد که این نرم‌افزار نمی‌شناسد.',
+  listener_bound: 'پورت 6666 در دست این سرور است و گزارش‌های بردها شنیده می‌شود.',
+  listener_unbound: 'پورت 6666 در دست این سرور نیست و گزارش‌های بردها شنیده نمی‌شود.',
+  foreign: 'فرستنده‌ای که هیچ‌کدام از دو برد نیست به پورت 6666 فرستاد؛ شمرده شد و کنار گذاشته شد.',
+};
+
+// The listener's problem (status boards.problem_code). Every one refuses the head reset and Reset.
+const BOARD_RX_PROBLEM_FA = {
+  port_held: 'پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید.',
+  port_denied: 'ویندوز اجازهٔ گرفتن پورت 6666 را نداد. یا برنامهٔ دیگری آن را انحصاری گرفته است، که در این صورت نرم‌افزار کارخانه را ببندید، یا ویندوز این پورت را برای خودش کنار گذاشته است.',
+  bind_failed: 'پورت 6666 گرفته نشد. علت در پیغام انگلیسی کنار آن آمده است.',
+  socket_failing: 'دریافت از پورت 6666 پشت سر هم خطا داد و سرور دارد پورت را دوباره می‌گیرد.',
+  not_started: 'شنوندهٔ پورت 6666 راه نیفتاد. سرور را ببندید و دوباره باز کنید.',
+  not_set_up: 'شنوندهٔ پورت 6666 در این سرور راه‌اندازی نشده است.',
+  binding: 'سرور هنوز در حال گرفتن پورت 6666 است.',
+  stalled: 'شنوندهٔ پورت 6666 چند ثانیه است کار نکرده است.',
+  state_unreadable: 'وضعیت شنوندهٔ پورت 6666 خوانده نشد.',
+};
+
+function boardKindFa(kind) {
+  return BOARD_KIND_FA[kind] || (kind ? 'نوع گزارشی که این صفحه نمی‌شناسد: ' + kind + '.' : '');
+}
+
+// An age in ms as Persian text; null means never heard.
+function boardAgeFa(ms) {
+  if (ms === null || ms === undefined || !isFinite(+ms)) return 'هنوز چیزی نرسیده است';
+  const sec = Math.round(+ms / 1000);
+  if (sec < 1) return 'همین الان';
+  if (sec < 120) return faNum(sec) + ' ثانیه پیش';
+  return faNum(Math.round(sec / 60)) + ' دقیقه پیش';
+}
+
+// A UTC time from the server, shown in this PC's local time.
+function boardTimeFa(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? String(iso) : d.toLocaleTimeString('fa-IR');
+}
+
+// The banner and the card, from status boards. Rebuilt only when what they show changes, so a poll
+// never replaces the card under the operator's eyes for nothing.
+let boardRxKey = '';
+function renderBoardReports(s) {
+  const b = s && s.boards;
+  const bar = document.getElementById('boardRxBar');
+  const code = b ? String(b.problem_code || '') : '';
+  if (bar) {
+    if (!b || !code) {
+      bar.style.display = 'none';
+    } else {
+      const fa = BOARD_RX_PROBLEM_FA[code] || ('گزارش‌های بردها شنیده نمی‌شود (' + code + ').');
+      document.getElementById('boardRxBarTxt').innerHTML =
+        `<b>⛔ ${esc(fa)}</b>` +
+        `<span class="note">تا وقتی این پیغام هست، ریست هد و «⟲ ریست» رد می‌شوند و هیچ فرمانی نمی‌فرستند. ${b.problem ? '<span class="num">(' + esc(b.problem) + ')</span>' : ''}</span>`;
+      bar.style.display = '';
+    }
+  }
+  const tbl = document.getElementById('boardRxTable');
+  if (!tbl || !b) return;
+  const key = JSON.stringify([b.problem_code, b.head, b.gantry, b.foreign, b.dropped, b.motion_tokens]);
+  if (key === boardRxKey) return;
+  boardRxKey = key;
+  const st = document.getElementById('boardRxState');
+  if (st) st.innerHTML = code
+    ? `<span style="color:var(--bad)">${esc(BOARD_RX_PROBLEM_FA[code] || code)}</span>`
+    : `<span style="color:var(--ok)">${esc('پورت ' + faNum(b.port || 6666) + ' در دست این سرور است.')}</span>`;
+  const row = (name, x) => {
+    if (!x) return `<tr><td>${esc(BOARD_FA[name] || name)}</td><td colspan="6">${esc('هنوز چیزی نرسیده است')}</td></tr>`;
+    const word = x.last_word
+      ? `<span class="num">${esc(x.last_word)}</span> — ${esc(boardKindFa(x.last_kind))} <span class="rx-sub">${esc(boardAgeFa(x.word_age_ms))}</span>`
+      : esc('—');
+    const hz = (x.rate_hz === null || x.rate_hz === undefined) ? '—' : faNum(x.rate_hz) + ' بار در ثانیه';
+    return `<tr><td>${esc(BOARD_FA[name] || name)} <span class="num">${esc(x.ip)}</span></td>` +
+      `<td>${esc(faNum(x.count || 0))}</td><td>${esc(boardAgeFa(x.age_ms))}</td><td>${esc(hz)}</td>` +
+      `<td>${word}</td><td>${esc(x.restarted_at ? boardTimeFa(x.restarted_at) + ' (' + faNum(x.link_ups || 0) + ' بار)' : '—')}</td>` +
+      `<td>${esc(faNum(x.dropped || 0))}</td></tr>`;
+  };
+  const f = b.foreign || {};
+  tbl.innerHTML = '<table class="rx-grid"><thead><tr><th>فرستنده</th><th>تعداد</th><th>آخرین گزارش</th><th>نرخ</th>' +
+    '<th>آخرین کلمه</th><th>آخرین اعلام اتصال</th><th>دورریخته</th></tr></thead><tbody>' +
+    row('head', b.head) + row('gantry', b.gantry) +
+    `<tr><td>${esc(BOARD_FA.foreign)}${f.last_ip ? ' <span class="num">' + esc(f.last_ip) + '</span>' : ''}</td>` +
+    `<td>${esc(faNum(f.count || 0))}</td><td>${esc(boardAgeFa(f.age_ms))}</td><td>—</td>` +
+    `<td>${f.last_text ? '<span class="num">' + esc(f.last_text) + '</span>' : esc('—')}</td><td>—</td><td>—</td></tr>` +
+    '</tbody></table>';
+  const more = document.getElementById('boardRxMore');
+  if (more) {
+    const t = b.motion_tokens || {};
+    const lines = [];
+    lines.push(`درخواست‌های حرکت از بردها: KK ${esc(faNum(t.KK || 0))} بار، by ${esc(faNum(t.by || 0))} بار، bc ${esc(faNum(t.bc || 0))} بار. سرور هرگز به هیچ‌کدام عمل نمی‌کند.`);
+    const pos = b.gantry && b.gantry.position;
+    if (pos) lines.push(`شمارنده‌های خود برد گانتری: X <span class="num">${esc(pos.x)}</span>، Y <span class="num">${esc(pos.y)}</span> (${esc(boardAgeFa(pos.age_ms))}). این مکان گانتری نیست، چون گانتری را ZMC می‌راند.`);
+    if (+b.dropped > 0) lines.push(`${esc(faNum(b.dropped))} گزارش دورریخته شد، چون صف پر بود. این گزارش‌ها دیگر برنمی‌گردند.`);
+    more.innerHTML = lines.join('<br>');
+  }
+}
+
+// GET /api/head/z-log: each Z frame this PC sent (a Z move, the head reset's 101w, a stop's 106r), with
+// the head board's z,<pulses>,s and D reports paired to it by when they arrived, by time only. Read-only;
+// nothing here sends anything or decides anything.
+async function loadZLog() {
+  try {
+    const d = await serverFetch('/api/head/z-log', { method: 'GET' });
+    renderZLog(d);
+  } catch (e) {
+    const box = document.getElementById('zLogBox');
+    if (box) box.innerHTML = `<div class="note">${esc('گزارش‌های Z خوانده نشد.')}</div>`;
+  }
+}
+function renderZLog(d) {
+  const box = document.getElementById('zLogBox');
+  if (!box) return;
+  const cmds = (d && d.commands) || [];
+  const head = `<div class="note">هر گزارش z,…,s یا D فقط از روی زمان رسیدنش به آخرین فرمانی نسبت داده شده است که پیش از آن به برد هد رفته بود: یک حرکت Z، فرمان 101w ریست هد، یا فرمان 106r یک توقف. شمارهٔ نازل در خود گزارش نیست. این فقط سابقه است و هیچ تصمیمی از روی آن گرفته نمی‌شود؛ اثر 106r بر بالابرهای Z ثابت نشده است.` +
+    (d && +d.unpaired > 0 ? ` ${esc(faNum(d.unpaired))} گزارش پیش از هر فرمان Z رسید و به هیچ فرمانی نسبت داده نشد.` : '') + '</div>';
+  if (!cmds.length) { box.innerHTML = head + `<div class="note">${esc('هنوز فرمان Z فرستاده نشده است.')}</div>`; return; }
+  const rows = cmds.map(c => {
+    const reps = (c.reports || []).map(r => `<span class="num">${esc(r.text)}</span> <span class="rx-sub">${esc('+' + faNum(r.after_ms) + ' ms')}</span>`).join('، ');
+    const extra = +c.extra > 0 ? ` ${esc('و ' + faNum(c.extra) + ' گزارش دیگر')}` : '';
+    return `<tr><td>${esc(boardTimeFa(c.at))}</td><td>${c.nozzle === null || c.nozzle === undefined ? '—' : esc(faNum(c.nozzle))}</td>` +
+      `<td><span class="num">${esc(c.cmd)}</span></td><td>${c.steps === null || c.steps === undefined ? '—' : '<span class="num">' + esc(c.steps) + '</span>'}</td>` +
+      `<td>${reps || esc('گزارشی نرسید')}${extra}</td></tr>`;
+  }).join('');
+  box.innerHTML = head + '<div class="tbl-host"><table class="rx-zlog"><thead><tr><th>زمان</th><th>نازل</th><th>فرمان</th><th>گام</th><th>گزارش‌های برد هد پس از آن</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+}
+
 const REFUSAL_FA = [
+  // UDP 6666 not bound (production-cycle plan step 8): also when an answer arrives without its code. Reset that
+  // armed the machine first, and the head reset's own button, before the general one.
+  [/^Reset armed the machine, then stopped before anything moved/, () => REFUSAL_CODE_FA.board_reports_unbound_armed],
+  [/^The head reset cannot hear the boards' reports/, () => REFUSAL_CODE_FA.head_reset_unbound],
+  [/cannot hear the boards' reports/, () => REFUSAL_CODE_FA.board_reports_unbound],
   [/Reset stopped before the gantry moved\. Nozzle down: ([^-]+?) - /, (msg) => `ریست قبل از حرکت گانتری متوقف شد: نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین فرستاده شده بود و ریست هد بالا رفتنش را ندید. با چشم ببینید؛ اگر پایین است با «▲ بالا» بالایش ببرید، اگر بالاست «✓ نازل‌ها بالا هستند» را بزنید. بعد دوباره «⟲ ریست».`],
   [/Nozzle down: ([^-]+?) - raise it/, (msg) => `نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین است. گانتری با نازل پایین بیشتر از ${(machineState.motion_cfg || {}).travel_jog_mm || 2} میلی‌متر حرکت نمی‌کند، چون نازل از روی فیدر یا برد کشیده می‌شود. اول نازل را بالا ببرید.`],
   [/Speed setting refused/, 'این سرعت یا شتاب خارج از محدودهٔ مجاز است. حدها در پیغام انگلیسی پایین آمده‌اند.'],
@@ -2132,7 +2339,9 @@ const REFUSAL_FA = [
   [/Y2 follow ratio not verified/, 'جهت Y2 تأیید نشده است.'],
   [/Bottom camera centre not set/, 'مرکز دوربین پایین هنوز ثبت نشده است.'],
 ];
-function translateRefusal(msg) {
+// A refusal's code, when the answer carries one (plan step 8), is read before its English text.
+function translateRefusal(msg, code) {
+  if (code && Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, code)) return REFUSAL_CODE_FA[code] + '\n(' + msg + ')';
   for (const [re, fa] of REFUSAL_FA) {
     if (re.test(msg)) return (typeof fa === 'function' ? fa(msg) : fa) + '\n(' + msg + ')';
   }
@@ -2242,7 +2451,7 @@ async function api(path, stop = false) {
     const data = await serverFetch(path, { method: 'POST' }, jsonOr(() => ({})), stop);
     if (data.error) {
       logAction("⚠️ خطا: " + data.error);
-      showToast(translateRefusal(data.error));
+      showToast(translateRefusal(data.error, data.code));
     }
     updateUI(data);
     return data;
@@ -3290,6 +3499,7 @@ function updateUI(s) {
         : 'آماده است: کنترلر هر محور را تا سنسور Home می‌برد.';
     }
     renderPowerOnBar(s);
+    try { renderBoardReports(s); } catch (e) {}
     const lt = document.getElementById('lockText');
     if (lt && s) {
       lt.textContent = s.y2_locked

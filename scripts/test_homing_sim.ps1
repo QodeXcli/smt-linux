@@ -1,4 +1,4 @@
-# Offline test of the Reset homing cycle and the sensor check in webui-server.ps1, against a
+﻿# Offline test of the Reset homing cycle and the sensor check in webui-server.ps1, against a
 # simulated ZMC. Moves nothing: it never loads zmotion.dll and opens no socket.
 #
 # It parses the server, takes its REAL top-level functions and configuration, swaps the
@@ -173,9 +173,20 @@ function Send-Head-Udp([string]$c) {
     if ($c -eq "101w") { for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($sim.missingZ -notcontains $n) { $script:simHeadReplies.Enqueue("z$n") } }; $script:simHeadReplies.Enqueue("P") }
     return $true
 }
-function Read-HeadReport { if ($script:simHeadReplies.Count) { return $script:simHeadReplies.Dequeue() } return $null }
-# The real listener would bind UDP 6666 on the test machine; the reset's replies come from the queue above.
-function Start-ReportListener { return $true }
+# The head reset passes the number of the newest datagram it saw before its first frame (plan step 8);
+# every reply here is queued after that, so the stub takes the parameter and has nothing to skip.
+function Read-HeadReport([long]$sinceSeq = -1) { if ($script:simHeadReplies.Count) { return $script:simHeadReplies.Dequeue() } return $null }
+# The real listener would bind UDP 6666 on the test machine; the reset's replies come from the queue
+# above, so the listener is taken as holding the port unless a case says otherwise. $rxProblemAt makes
+# it lose the port from that call on (1 = the first check), for the race between the route and the reset.
+$script:rxProblem = ""
+$script:rxProblemAt = 0
+$script:rxChecks = 0
+function Get-BoardRxProblem {
+    $script:rxChecks++
+    if ($script:rxProblemAt -gt 0 -and $script:rxChecks -ge $script:rxProblemAt) { return "Address already in use (simulated)" }
+    return $script:rxProblem
+}
 # The head board answers unless a case says otherwise (no ping leaves this test).
 function Get-HeadBoardProblem { if ($sim.headDown) { return "the head board does not answer (simulated)" }; return "" }
 function Send-Gantry-Udp([string]$c) { [void]$sim.log.Add("GANTRY:$c"); return $true }
@@ -191,7 +202,8 @@ function Test-StopRequested {
     if ($sim.t -ge $sim.stopAt) { Invoke-SoftwareStop; $sim.stopAt = 1e9; return $true }
     return $false
 }
-function Send-Refusal([string]$m) { $script:result = "REFUSED: $m" }
+# The refusal's code too (plan step 8): the page keys its Persian by it.
+function Send-Refusal([string]$m, [string]$c = "") { $script:result = "REFUSED: $m"; $script:resultCode = $c }
 function Send-Json($o) { $script:result = "OK: " + $o.last }
 function Test-Armed { return $true }
 
@@ -201,7 +213,9 @@ function Run-Case([string]$name, [hashtable]$o, [scriptblock]$expect) {
     $homingCfg.method = "switch"; $homingCfg.x_input_confirmed = $true; $homingCfg.y1_input_confirmed = $true
     $lvl = $(if ($sim.darkOn) { -1 } else { 0 })
     $homingCfg.x_home_active_level = $lvl; $homingCfg.y1_home_active_level = $lvl
-    $script:result = ""; $machineState.z_homed = $false
+    $script:result = ""; $script:resultCode = ""; $machineState.z_homed = $false
+    # As at the start of every request in the server's loop (plan step 8, review).
+    $resetArmedHere = $false
     # Nozzle heights as this server last sent them before Reset (steps, + = down).
     for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
     if ($o.zDown) { foreach ($k in $o.zDown.Keys) { $machineState.z_heights["z_$k"] = [int]$o.zDown[$k] } }
@@ -257,6 +271,37 @@ Run-Case "head board not answering" @{ xStart = 300; yStart = 250; headDown = $t
 $noGantryMove = { param($r) -not (@($sim.log | Where-Object { $_ -like "MOVE(*" }).Count) -and [Math]::Abs($r.hx - 300) -lt 0.001 -and [Math]::Abs($r.hy - 250) -lt 0.001 -and -not $r.homing }
 Run-Case "nozzle 2 left at 33 mm and not seen home: Reset stops before the gantry moves" @{ xStart = 300; yStart = 250; missingZ = @(2); zDown = @{ 2 = 3300 } } { param($r) $r.result -like "REFUSED: Reset stopped before the gantry moved. Nozzle down: 2 (33 mm)*" -and (& $noGantryMove $r) }
 Run-Case "head board silent with nozzle 5 left at 33 mm: Reset stops" @{ xStart = 300; yStart = 250; headDown = $true; zDown = @{ 5 = 3300 } } { param($r) $r.result -like "REFUSED: Reset stopped before the gantry moved. Nozzle down: 5 (33 mm)*" -and (& $noGantryMove $r) }
+# Plan step 8: the head reset hears z1..zN and P only through the listener on UDP 6666. While another
+# program holds that port, Reset refuses before anything moves: no head frame (so no 101w sent blind),
+# no gantry motion, the datum not cleared, and a disarmed machine not armed. Until this step the
+# reset refused its own frames and the sweep went on with every nozzle where it was.
+$noHeadFrame = { -not (@($sim.log | Where-Object { $_ -like "HEAD:*" }).Count) }
+$script:rxProblem = "Address already in use (simulated)"
+$machineState.datum_set = $true
+Run-Case "UDP 6666 held by another program: Reset refuses before anything moves" @{ xStart = 300; yStart = 250 } { param($r) $r.result -like "REFUSED: Reset stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' reports, because UDP 6666 is not bound on this PC (Address already in use (simulated)). Nothing was sent.*" -and $script:resultCode -ceq "board_reports_unbound" -and (& $noHeadFrame) -and (& $noGantryMove $r) -and $r.datum }
+Run-Case "UDP 6666 held, Reset pressed while disarmed: refused before the arm" @{ xStart = 300; yStart = 250; disarmed = $true } { param($r) $r.result -like "REFUSED: Reset stopped before anything moved, and the nozzles were not raised: *Nothing was enabled and nothing was sent.*Then press Reset again." -and $script:resultCode -ceq "board_reports_unbound" -and -not $r.armed -and (@($sim.log | Where-Object { $_ -like "WDOG=*" -or $_ -like "CONNECT(*" }).Count -eq 0) -and (& $noHeadFrame) -and (& $noGantryMove $r) }
+$script:rxProblem = ""
+# The listener loses the port after the route's check and before the head reset's own: the reset
+# refuses before any frame, so no nozzle was raised, and the gantry does not sweep.
+$script:rxChecks = 0; $script:rxProblemAt = 2
+Run-Case "UDP 6666 lost between the route's check and the head reset: no sweep" @{ xStart = 300; yStart = 250 } { param($r) $r.result -like "REFUSED: Reset stopped before anything moved, and the nozzles were not raised. The gantry's datum was cleared; a completed Reset sets it again. The head reset cannot hear the boards' reports: UDP 6666 is not bound*Nothing was sent to the head board*" -and $script:resultCode -ceq "board_reports_unbound" -and (& $noHeadFrame) -and (& $noGantryMove $r) -and -not $r.datum }
+$script:rxProblemAt = 0
+# Review of step 8: Reset pressed while disarmed hears the port at its own check, arms the machine,
+# and then finds the port lost - at the homing route's check (the 2nd), or at the head reset's (the
+# 3rd). Nothing moves either way, but the drives are enabled by then, so the refusal must not say
+# that nothing was enabled: it says the machine was armed and stays armed, with its own code.
+$noArmedLie = { $script:result -notlike "*Nothing was enabled*" -and $script:result -notlike "*Nothing was sent.*" }
+$machineState.datum_set = $true
+$script:rxChecks = 0; $script:rxProblemAt = 2
+Run-Case "UDP 6666 lost after Reset armed the machine: refused armed, before the datum is cleared" @{ xStart = 300; yStart = 250; disarmed = $true } { param($r) $r.result -like "REFUSED: Reset armed the machine, then stopped before anything moved, and the nozzles were not raised: the head reset cannot hear the boards' reports, because UDP 6666 is not bound on this PC (Address already in use (simulated)). The machine stays armed with the gantry drives enabled*Then press Reset again." -and $script:resultCode -ceq "board_reports_unbound_armed" -and (& $noArmedLie) -and $r.armed -and $machineState.gantry_enabled -and (@($sim.log | Where-Object { $_ -like "WDOG=1*" }).Count -ge 1) -and (& $noHeadFrame) -and (& $noGantryMove $r) -and $r.datum }
+$script:rxChecks = 0; $script:rxProblemAt = 3
+Run-Case "UDP 6666 lost after Reset armed the machine, at the head reset's own check: refused armed, no sweep" @{ xStart = 300; yStart = 250; disarmed = $true } { param($r) $r.result -like "REFUSED: Reset armed the machine, then stopped before anything moved, and the nozzles were not raised. The machine stays armed with the gantry drives enabled*The gantry's datum was cleared*The head reset cannot hear the boards' reports: UDP 6666 is not bound*Nothing was sent to the head board*" -and $script:resultCode -ceq "board_reports_unbound_armed" -and $r.armed -and (& $noHeadFrame) -and (& $noGantryMove $r) -and -not $r.datum }
+$script:rxProblemAt = 0
+# ... and an armed Reset (the homing route alone) that loses the port at the head reset's check does
+# not claim an arm it did not make.
+$script:rxChecks = 0; $script:rxProblemAt = 2
+Run-Case "UDP 6666 lost on an armed machine's Reset: not reported as armed by it" @{ xStart = 300; yStart = 250 } { param($r) $r.result -like "REFUSED: Reset stopped before anything moved*" -and $r.result -notlike "*Reset armed the machine*" -and $script:resultCode -ceq "board_reports_unbound" }
+$script:rxProblemAt = 0
 Run-Case "nozzle 3 left at 33 mm that homes in the head reset: Reset goes on" @{ xStart = 300; yStart = 250; zDown = @{ 3 = 3300 } } { param($r) (& $good $r) -and [int]$machineState.z_heights["z_3"] -eq 0 }
 Run-Case "X starts ON its sensor" @{ xStart = 1; yStart = 250 } $good
 Run-Case "both start ON their sensors" @{ xStart = 0.5; yStart = 2 } $good

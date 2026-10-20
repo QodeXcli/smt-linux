@@ -2397,3 +2397,182 @@ default and the flag-false behaviour on the machine; they have not been run.
 - This is not a safety function, and it does not read or change the stop path. The E-stop is still single-channel and needs a person. There is no external device monitoring, no guard interlock, and no travel limit enforced by a controller or drive. Racking (Y1 against Y2) is undetected. The effect of 106r on a Z lift is unproven.
 
 **Tests.** `scripts/test_board_reports.ps1` has 14 checks: classification; open, a held port and reopen; a held-port head reset refuses before any frame; in-order delivery; gantry and other sources kept apart; a cap of 5 with 12 datagrams drops the 7 oldest and keeps the newest 5; nothing listening does not throw; the status. `scripts/test_homing_sim.ps1` stubs the listener so the simulation does not bind 6666. Not run on Windows PowerShell 5.1. Not tested against a real board: the on-machine check is listed in `/mnt/project-files/production-cycle/plan-fa.md` (the vendor's software closed, then one head reset).
+
+## 2026-10-20 (step 8, correction) — the boards' reports are taken on a thread of their own, and Reset and the head reset refuse before anything moves while UDP 6666 is not heard
+
+The first version of production-cycle plan step 8 (commit `7e377e2`, the entry above) is corrected by the
+commit that adds this entry. That commit is not rewritten, and the entry above is kept exactly as it was
+published: this entry, the commit body and the code carry the change. What the entry above says and no
+longer holds is quoted word for word under *Superseded* at the end of this one. The correction was itself
+reviewed before it was committed, and the faults that review found are fixed here too (marked *review*).
+
+### What was wrong in the first version
+- ⚠ **Reset swept the gantry after a head reset that could not hear the boards.** While UDP 6666 was held by
+  another program, the head reset refused before `101w`, as intended, but the Reset homing cycle then went on
+  to sweep the gantry across the work area with no `101w` sent, so no nozzle was raised by that reset. Only a
+  nozzle this server itself had sent down stopped the sweep (`Get-NozzleTravelProblem`). A server running
+  `7e377e2` still behaves so.
+- **A `p` from the gantry board completed a head reset**, and a `P` left over from an earlier reset could too:
+  the head reset drained up to 200 waiting reports and then took `P` or `p` from any sender.
+- **Reports were taken off the socket only by the main thread**, so during the busy waits (homing, park, the
+  bottom-camera move, purge) they waited in the OS buffer, which drops a burst larger than itself unseen.
+
+### What changed
+- **The listener.** The server listens on UDP 6666 from start-up, in a runspace of its own
+  (`$boardRxWorker`), started by top-level statements like the feeder worker and stopped at shutdown. It binds
+  once with `ExclusiveAddressUse` and no address reuse, a 50 ms receive timeout and a 1 MB receive buffer, and
+  while the bind fails it tries again every second. It takes every datagram as it arrives, whatever the main
+  thread is doing, and keeps each as `{seq, mono_ms, utc, ip, port, text}`. The board is decided by source
+  address only: `$HeadIp` is the head, `$GantryIp` the gantry, anything else is foreign (counted, never used).
+  Each text is decoded by `ConvertFrom-BoardReport`, a pure function. The gantry's position stream and both
+  boards' heartbeats are counted and never queued; every other report goes into its board's own queue, 4096
+  deep, oldest dropped first and counted. The listener sends nothing.
+- **The main thread takes the reports in, a bounded batch at a time** (*review*). `Update-BoardReports`, from
+  `Invoke-MachineTick` at every pass of the main loop, and `Read-HeadReport`, in the head reset's wait, each
+  take at most 256 reports (`$boardRxTakeMax`), oldest first by seq across both boards, and leave the rest
+  queued. The correction as first written took both queues whole: 2 x 4096 reports cost the request thread
+  0.9 s in the review's run, and while it works nothing serves a STOP (the main loop takes waiting requests only
+  between passes, and the head reset checks for a STOP only between two reads). Now one take costs a STOP at
+  most one batch, and the head reset, finding nothing new while reports are still queued, takes the next batch
+  at once instead of sleeping, after its STOP check.
+- **The status and the journal.** `Update-BoardReports` fills `$machineState.boards` for `/api/status` and
+  records `board.report` and `board.motion_token`, at most one per sender and kind every 10 s. The listener
+  gaining or losing the port is recorded at most once a second, and (*review*) a change that meets that gate is
+  kept and written when it opens: the correction as first written dropped it, so a bind that followed a failure
+  within a second (the listener retries every second, so the usual case) left "not bound" as the journal's last
+  word on a bound port.
+- **What arrived after a `101w` can be read off the PC** (*review*: the documents said so before the code did).
+  The head reset's result and its `head.reset` row carry `reset_token` (`P`, `p`, or `""`: which ended it),
+  `heard` (every report from the head's address it read, in order, 64 kept) and `since_seq`.
+  `GET /api/board-reports` carries `recent.head` and `recent.gantry`, each board's newest 64 reports with
+  `seq`, `mono_ms`, `utc`, `ip`, `port`, `kind` and `text`, oldest first.
+- **The Z log** (`GET /api/head/z-log`): each Z frame `Move-NozzleZ` sent, the head reset's `101w`, and
+  (*review*) each stop's `106r` that left for the head board, stamped when it left and written after the stop's
+  last board frame so that it delays none of them; the head's `z,<pulses>,s` and `D` reports are paired with the
+  newest command sent before each **arrived**, by the listener's time stamp, so a report taken in later is still
+  paired by when it came, and a lift's report after a STOP is paired with the `106r`. Nothing is decided from it.
+
+### A safety-relevant change: Reset and the homing route refuse before anything moves while 6666 is not heard
+- `/api/datum/reset` refuses before the arm (nothing is enabled, nothing moves) with `Reset stopped before
+  anything moved, and the nozzles were not raised: …` and code `board_reports_unbound`.
+- `/api/datum/home` refuses before the datum is cleared, with the same text and code.
+- If the listener loses the port between that check and the head reset, the head reset refuses before any
+  frame, and the homing route then refuses too, with no sweep. The datum has been cleared by then, and the text
+  says so; nothing has moved, and a completed Reset sets it again.
+- (*review*) **When Reset armed the machine in the same request** and only then found the port lost (at the
+  homing route's check or at the head reset's), the drives are enabled by then: the refusal says `Reset armed
+  the machine, then stopped before anything moved, …` and that the machine stays armed with the gantry drives
+  enabled, with code `board_reports_unbound_armed`, where the correction as first written said, in English and
+  in Persian, that nothing had been sent. The machine is left armed, as after any other Reset that stops after
+  its arm; the operator disarms it.
+- (*review*) `/api/head/z-home` answers code `head_reset_unbound`, whose Persian names the head reset's own
+  button (`⌂ ریست هد`), where it named Reset's.
+- (*review*) A listener that holds the port and has stopped looping (`stalled`) refuses the same way, and its
+  refusal says the port is bound but not read, not that it is not bound.
+
+⚠ This removes one way to sweep the gantry with the nozzles where they were. It is not a safety function: it
+depends on this server's software running correctly, and it does not change what stops the machine.
+
+### What replaces the first version's main-thread residual
+The first version took the reports off the socket only from the main thread, so during the busy waits a burst
+larger than the OS buffer was dropped by the OS unseen. The listener's own thread now takes them off the socket
+continuously. What remains:
+- ⚠ **A burst larger than the 1 MB receive buffer, arriving while the listener's thread is not running** (the PC
+  starved of CPU, or the runspace stuck), is still dropped by the operating system, and this server cannot see it.
+  A listener that has not looped for 2 s is reported (`problem_code` `stalled`) and refuses the head reset and Reset.
+- ⚠ **Each board's queue holds 4096 reports.** Past that the oldest is dropped and counted per board (`dropped`, in
+  the status and on the page). Nothing acts on the count. One board's flood cannot evict the other's reports.
+- ⚠ **A STOP waits for the batch being taken in.** One take is at most 256 reports. In one run of
+  `scripts/test_board_reports.ps1` under pwsh 7 on the build machine, the first take of a full 2 x 4096 backlog
+  took 15 ms and the slowest of its 32 takes 74 ms. Windows PowerShell 5.1 x86 on the machine PC is expected to
+  be slower and has not been measured.
+
+### Residuals, as built
+- ⚠ **Port 6666 is one socket.** While the vendor's own software (or any other program) holds it, this server
+  hears no report: the head reset, `/api/head/z-home`, Reset and the homing route refuse before any frame and
+  before anything moves (except Reset's own arm, above, when the port is lost after it), the page shows a red
+  banner, and the journal records `listener_unbound`. The server takes the port within about a second of it
+  being freed.
+- ⚠ **Attribution is by source address, and nothing authenticates it.** A device on a board's subnet that sends
+  from that board's address is taken for that board. A foreign sender is counted and recorded, never used.
+- ⚠ **A report is what a board said.** The boards acknowledge nothing. `P` does not prove a move, a `z<n>` does not
+  prove a lift is at its home sensor beyond what the board sent, and `z,<pulses>,s` names no nozzle, so the Z log's
+  pairing is a guess whenever two Z commands are close together. Nothing is decided from the Z log.
+- ⚠ **Which token answers `101w` is not established** (`docs/udp-protocol.md` §10.39). The server accepts `P` or `p`
+  from the head as the end of the reset because the plan names both. Which board sends the small `p` is not yet
+  measured on the machine; `reset_token`, `heard` and `recent` are there to measure it.
+- **`KK`, `by` and `bc` are recorded and never acted on.** The vendor's software starts a placement cycle on `KK`
+  and widens the rails on `by`; this server does neither, so a board's request does nothing here.
+- **The journal's records are rate-limited**: one per sender and kind every 10 s, the rest counted in the next
+  record's `suppressed`; the listener's own changes one a second, postponed and never dropped, and a port that
+  flaps faster shows as `bind_tries`. The status counts everything.
+- This is not a safety function, and it does not read or change the stop path, except that a stop's `106r` to
+  the head board is now written to the Z log after the stop's last board frame, which delays no frame. The
+  E-stop is still single-channel and needs a person. There is no external device monitoring (EDM), no guard
+  interlock, and no travel limit enforced by a controller or drive. Racking (Y1 against Y2) is undetected. The
+  vendor boards acknowledge nothing. The effect of `106r` on a Z lift is unproven, so no software stop is known to
+  reach the head board's Z lifts or rotations.
+
+### Not yet seen on the machine
+hamed runs one head reset on the machine, with a hand on the E-stop, after this lands and before anything else:
+the vendor's software closed first, so 6666 is free; then the head reset's result (and its `head.reset` row:
+`reset_token`, `heard`), `GET /api/board-reports` (`recent.head`, `recent.gantry`) and `GET /api/head/z-log` (the
+`101w` and its `seq`) show what arrived after `101w`, in what order, and from which address. The on-machine check
+is listed in `/mnt/project-files/production-cycle/plan-fa.md`. Nothing in this entry has run on the machine, and
+none of it has run under Windows PowerShell 5.1.
+
+### Tests
+`scripts/test_board_reports.ps1` (rewritten to the plan's list, 90 checks, with the real functions, the real
+worker and the real start and stop statements, on loopback with senders bound to 127.0.0.2, 127.0.0.3 and
+127.0.0.9): a parser table for every inbound word in `docs/commands.md`; the bind with no address reuse;
+attribution; the stream and the heartbeats never queued; the real `Invoke-HeadInit` homing 8 nozzles from `z1`…`z8`
+and `P` fired from the head's address, with its `reset_token`, `heard` and `head.reset` row; a `p` from the gantry's
+address not completing it; `KK`, `by` and `bc` causing zero outbound frames; a 3000-datagram flood dropping 2000 at a
+cap of 1000 without evicting the head's five reports; a bind conflict giving `bound=false`, `port_held`, the head
+reset refused before any frame, `/api/head/z-home` answering `head_reset_unbound`, and the port taken once freed,
+with its `listener_bound` row written although the bind came inside the one-second gate after the failure's row
+(22 ms after it in one run; *review*); the status, the journal rows and their rate limit; the Z log, with a report still queued when a second
+Z command went out paired with the first by its arrival time (*review*), a stop's `106r` logged once, stamped before
+three slowed gantry frames and written after them, and a report after it paired with it (*review*);
+`recent.head` and `recent.gantry` (*review*); no listener at all, and a stalled one, whose refusal says the port is
+bound but not read (*review*); with both queues full, one take of 256, oldest first across both boards, the whole
+backlog in 32 takes in order, a STOP during a head reset served after one take, and a head reset whose replies
+arrive behind 4096 of the gantry's reports still completing (*review*); the server's shutdown freeing the port.
+Ten mutants of the server were run against it and each failed it: pairing by drain order, a time stamp taken at the
+drain, an unbounded take, the listener's state moved on an unwritten row, the `106r` stamped after the gantry
+frames, no `106r` entry, no `reset_token`, the stalled wording, no `recent`, and no `head_reset_unbound`.
+`scripts/test_homing_sim.ps1` has six step-8 cases: Reset refused before anything moves; refused before the arm
+while disarmed; the port lost between the route's check and the head reset (no sweep, the datum cleared and
+said so); and (*review*) the port lost after Reset's own arm, at the homing route's check and at the head reset's
+(refused as armed, `board_reports_unbound_armed`, the machine left armed, nothing moved), and on an already armed
+machine (not reported as armed by Reset). `scripts/test_page_board_reports.mjs` checks that every code the server
+can answer with has its Persian, the banner's sentence, `esc()` on hostile text, the refusal's code reaching the
+toast, and (*review*) the armed and head-reset Persian, their text fallbacks, and the card's EDM term.
+`scripts/test_journal_store.py` checks the new kinds, the cause and its rule (with the armed and stalled texts),
+and a reclassification from version 5. Not run under Windows PowerShell 5.1. Not tested against a real board.
+
+### Superseded
+The entry above said the following, which no longer holds:
+- "The UDP listener on port 6666 (`Start-ReportListener`) now opens when the server starts, not on the first head
+  reset. Each datagram is drained into a bounded queue (500 entries) at every pass of the main loop
+  (`Invoke-MachineTick`) and whenever a reader asks (`Read-HeadReport`)." `Start-ReportListener` is gone; the
+  listener is the runspace above, the queues are one per board, 4096 deep, and the main thread takes them in 256 at
+  a time.
+- "any other source is `other`." It is `foreign` now.
+- "A head reset (`Invoke-HeadInit`) tries to open the listener first, and refuses at once, before any frame is
+  sent, while the port is held." It no longer opens anything: it refuses at once, before any frame, while the
+  listener does not hold the port or has stopped reading it.
+- "Port 6666 is one socket. While the vendor's own software holds it, the listener cannot open and a head reset
+  refuses, naming the port. Nothing else changes." `/api/head/z-home`, Reset and the homing route now refuse too,
+  before anything moves (above).
+- "Reports are drained at each pass of the main loop and by the head reset's own wait. They are not drained during
+  the other busy waits (homing, park, the bottom-camera move, purge). A burst larger than the OS buffer during such a
+  wait is dropped by the OS, and this server cannot see it." Replaced by the listener's own thread; what remains is
+  stated above.
+- "The head reset discards reports queued before it, as before." It no longer discards them: it counts only what
+  arrives after its start, and the earlier reports stay in the status, the journal and the head's record.
+- "`scripts/test_board_reports.ps1` has 14 checks: classification; open, a held port and reopen; a held-port head
+  reset refuses before any frame; in-order delivery; gantry and other sources kept apart; a cap of 5 with 12
+  datagrams drops the 7 oldest and keeps the newest 5; nothing listening does not throw; the status.
+  `scripts/test_homing_sim.ps1` stubs the listener so the simulation does not bind 6666." Replaced by the tests
+  above.

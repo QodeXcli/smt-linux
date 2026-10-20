@@ -2310,6 +2310,149 @@ check("every metric webui-server.ps1 counts has a Persian title in USAGE_METRICS
 check("... and send_errors is labelled as frames this PC did not send",
       "فرستاده نشد" in js.USAGE_METRICS["send_errors"][0] and js.USAGE_METRICS["send_errors"][1] == "count")
 
+# ==========================================================================================
+# 21. What Launch-SMT-Studio.ps1 writes (journal plan step 8): registered kinds only, the
+#     disarm's result, a clean close, and the statement over its journal block
+# ==========================================================================================
+LAUNCHER = open(os.path.join(ROOT, "Launch-SMT-Studio.ps1"), encoding="utf-8-sig").read()
+launched, launched_not_constant = [], []
+for n, text in enumerate(LAUNCHER.splitlines(), 1):
+    if text.lstrip().startswith("#"):
+        continue
+    for m in re.finditer(r"Write-LauncherEvent(?![\w-])", text):
+        if text[:m.start()].rstrip().endswith("function"):
+            continue
+        lit = re.match(r"""\s+(["'])([^"'`$]+)\1""", text[m.end():])
+        if lit:
+            launched.append(lit.group(2))
+        else:
+            launched_not_constant.append("Launch-SMT-Studio.ps1:%d: %s" % (n, text.strip()[:120]))
+check("found the launcher's Write-LauncherEvent calls: launcher.start, launcher.session_end and spool.close",
+      len(launched) >= 5 and set(launched) == {"launcher.start", "launcher.session_end", "spool.close"},
+      (len(launched), sorted(set(launched))))
+check("every Write-LauncherEvent call names its kind as a quoted constant", not launched_not_constant,
+      launched_not_constant)
+unknown = sorted({k for k in launched if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
+check("every kind the launcher writes is in EVENT_KINDS with a Persian title, and none is an E-stop kind",
+      not unknown and not [k for k in launched if re.search(r"(^|\.)e_?stop", k)], unknown)
+LAUNCH_RESIDUALS = RESIDUALS + ["no external device monitoring (EDM)", "the vendor boards acknowledge nothing",
+                                "the effect of 106r on a Z lift is unproven"]
+i, j = LAUNCHER.find("# The launcher's journal:"), LAUNCHER.find("function Get-DataRoot")
+block = re.sub(r"\s*\n#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+gone = [r for r in LAUNCH_RESIDUALS if r not in block]
+check("Launch-SMT-Studio.ps1's journal block states it is a record, not a safety function, with every residual",
+      "RECORD, not a safety function" in block and "no E-stop event kind" in block and not gone, gone)
+i, j = LAUNCHER.find("# The window is gone"), LAUNCHER.find("$serverRunning = $false")
+block = re.sub(r"\s*\n\s*#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+gone = [r for r in LAUNCH_RESIDUALS[:5] + LAUNCH_RESIDUALS[-3:] if r not in block]
+check("the comment over the launcher's window-close disarm says 'ok' is no confirmation, with every residual",
+      "never that a drive switched off" in block and not gone, gone)
+# The other safety-relevant comments: Stop-Started's and Stop-Ours's (each a kill without a
+# disarm), the failed start's, and the default-browser branch's (no disarm at all).
+for start, end, must in (
+        ("# Stop exactly the processes this launch started", "function Stop-Started",
+         ["A kill is not a disarm", "another launch started", "BEFORE the message box"]),
+        ("# Every process started from this folder", "function Stop-Ours",
+         ["A kill is not a disarm", "whichever launch started them"]),
+        ("# A start that fails (the server gone", "$sw = [Diagnostics.Stopwatch]::StartNew()",
+         ["gets no disarm", "only then show the message box", "never a command-line match"]),
+        ("# No app window to wait for", 'Write-LauncherEvent "spool.close" @{ ui = "default_browser"',
+         ["Nothing disarms the machine when that tab closes", "stays armed", "WDOG=1", "STOP or Disarm", "the E-stop"])):
+    i = LAUNCHER.find(start)
+    j = LAUNCHER.find(end, i) if i >= 0 else -1
+    block = re.sub(r"\s*\n\s*#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+    gone = [r for r in LAUNCH_RESIDUALS[:5] + LAUNCH_RESIDUALS[-3:] + must if r not in block]
+    check("Launch-SMT-Studio.ps1's comment from %r is a warning note with every residual" % start,
+          block and "\u26a0" in block and not gone, gone)
+# A failed start stops only what this launch started (Stop-Started on $started, never Stop-Ours's
+# command-line match) and closes its spool before its message box, the last thing before exit.
+fails_ = {}
+for m in re.finditer(r'Write-LauncherEvent "launcher\.session_end" @\{ ended = "(port_busy|server_exited|server_timeout)";'
+                     r'[^\n]*\} "start failed: \1"\r?\n(.*?)\r?\n\s*exit 1\r?\n', LAUNCHER, re.S):
+    fails_[m.group(1)] = m.group(2)
+check("each failed start says 'start failed: <how>' in msg (port_busy, server_exited, server_timeout)",
+      sorted(fails_) == ["port_busy", "server_exited", "server_timeout"], sorted(fails_))
+order_ok = []
+for how, rest in sorted(fails_.items()):
+    lines_ = [x.strip() for x in rest.strip().splitlines()]
+    want = (['Write-LauncherEvent "spool.close" @{ stopped = @() }'] if how == "port_busy" else
+            ["$stopped = @(Stop-Started $started)", 'Write-LauncherEvent "spool.close" @{ stopped = $stopped }'])
+    order_ok.append(how if lines_[:-1] == want and lines_[-1].startswith("Show-Error ") and "Stop-Ours" not in rest else
+                    "%s: %r" % (how, lines_))
+check("a failed start: then Stop-Started $started (none for a busy port), spool.close, and the message box last",
+      order_ok == ["port_busy", "server_exited", "server_timeout"], order_ok)
+TEST_PS = open(os.path.join(ROOT, "scripts", "test_launcher_journal.ps1"), encoding="utf-8-sig").read()
+block = re.sub(r"\s*\n#\s*", " ", TEST_PS[:TEST_PS.find("\nparam(")])
+gone = [r for r in LAUNCH_RESIDUALS if r not in block]
+check("scripts/test_launcher_journal.ps1's header states it is a record, not a safety function, with every residual",
+      "RECORD, not a safety function" in block and not gone, gone)
+
+# The launcher's lines as Write-LauncherEvent writes them (scripts/test_launcher_journal.ps1
+# writes them through the real function and checks the same in its section 5).
+root = new_root("launcher")
+LB = ["%032x" % (0x1A0 + n) for n in range(7)]
+
+
+def launch(n, *events, ago=None):
+    """One launcher session: (kind, minutes after T0, data[, msg]) lines, numbered from 1."""
+    lines_ = [line("launcher", LB[n], k + 1, e[0], T0 + n * H + e[1] * 60_000, mono=1000 + e[1] * 60_000, data=e[2],
+                   msg=e[3] if len(e) > 3 else "")
+              for k, e in enumerate(events)]
+    return spool_file(root, "launcher-20261019T%02d0000Z-%s.jsonl" % (5 + n, LB[n]), *lines_, mtime_ago_s=ago)
+
+
+START = {"python_found": True, "pythonw": "C:\\Python314\\pythonw.exe", "data_root": "C:\\SMT-Data", "code_root": "C:\\SMT",
+         "pids": {"server": 4242, "journal": 4243, "camera": None}, "pid": 900, "journal_error": "", "camera_error": "",
+         "rotation": {"moved": ["server-20261019-040000.log"], "pruned": [], "errors": [], "keep": 30},
+         "stopped_at_start": [{"pid": 77, "what": "server"}], "port": 8080, "ui": "C:\\msedge.exe",
+         "ps_version": "5.1.19041.1", "is64": False, "spool_error": ""}
+CLOSE = ("spool.close", 61, {"stopped": [{"pid": 4242, "what": "server"}, {"pid": 4243, "what": "journal"}]})
+launch(0, ("launcher.start", 0, START), ("launcher.session_end", 60, {"ended": "window_closed", "disarm_post": "ok",
+                                                                       "ps_pid": 4242, "server_running": True}), CLOSE)
+launch(1, ("launcher.start", 0, START), ("launcher.session_end", 60, {"ended": "window_closed", "disarm_post": "timeout",
+                                                                       "ps_pid": 4242, "server_running": True}), CLOSE)
+launch(2, ("launcher.start", 0, START), ("launcher.session_end", 60, {
+    "ended": "window_closed", "disarm_post": "error: Connection refused (localhost:8080)", "ps_pid": 4242,
+    "server_running": False}), CLOSE)
+launch(3, ("launcher.start", 0, START), ("launcher.session_end", 1, {"ended": "server_exited", "ps_pid": 4242,
+                                                                      "exit_code": 1}, "start failed: server_exited"),
+       ("spool.close", 2, {"stopped": [{"pid": 4243, "what": "journal"}]}))
+launch(4, ("launcher.session_end", 0, {"ended": "port_busy", "port": 8080, "port_owner_pid": 5, "stopped_at_start": []},
+           "start failed: port_busy"), ("spool.close", 0, {"stopped": []}))
+# A launcher killed before the window closed: no session_end, no spool.close. A later launch
+# (the file after it) finishes it once it has been idle (the file times stand in before any
+# growth is seen).
+launch(5, ("launcher.start", 0, START), ago=600)
+launch(6, ("launcher.start", 0, START), ("spool.close", 0, {"ui": "default_browser", "services_left_running": True}))
+conn = opened(root)
+drain(conn, root)
+sev = dict(conn.execute("SELECT boot, severity FROM event WHERE kind='launcher.session_end'").fetchall())
+check("launcher.session_end: disarm 'ok' is info; 'timeout' and 'error: ...' are warnings; an end with no disarm "
+      "posted (a failed start, a busy port) is info",
+      [sev.get(LB[n]) for n in range(5)] == ["info", "warning", "warning", "info", "info"], sev)
+boots = {b: (c, f, p) for b, c, f, p in conn.execute("SELECT boot, closed, finished, pid FROM boot WHERE src='launcher'")}
+check("spool.close closes a launcher session at once, and boot.pid is the launcher's own pid",
+      all(boots.get(LB[n]) == (1, 1, 900) for n in (0, 1, 2, 3, 6)) and boots.get(LB[4]) == (1, 1, None), boots)
+msgs = dict(conn.execute("SELECT boot, msg FROM event WHERE kind='launcher.session_end'").fetchall())
+check("a failed start keeps 'start failed: <how>' as its msg and in its search text; a window that closed has none",
+      [msgs.get(LB[n]) for n in range(5)] == ["", "", "", "start failed: server_exited", "start failed: port_busy"]
+      and one(conn, "SELECT COUNT(*) FROM event WHERE kind='launcher.session_end' AND search LIKE '%start failed%'") == 2,
+      msgs)
+unclean = [u["boot"] for u in js.events_summary(conn, "2026-10-19")["unclean_boots"]]
+check("a launcher killed before its close is finished by the next launch and counted unclean, the closed ones never",
+      boots.get(LB[5]) == (0, 1, 900) and unclean == [LB[5]], (boots.get(LB[5]), unclean))
+check("... and no launcher session gets a session.ended_armed hint, a gap or a bad line",
+      one(conn, "SELECT COUNT(*) FROM event WHERE src='derived'") == 0 and one(conn, "SELECT COUNT(*) FROM bad_line") == 0)
+check("the launcher's lines are system events with the registered Persian titles",
+      conn.execute("SELECT DISTINCT e.category, k.title_fa FROM event e JOIN event_kind k ON k.kind = e.kind "
+                   "WHERE e.kind = 'launcher.start'").fetchall() == [("system", js.KIND_INFO["launcher.start"][2])]
+      and one(conn, "SELECT registered FROM event_kind WHERE kind='launcher.session_end'") == 1)
+conn.execute("UPDATE event SET severity='info' WHERE kind='launcher.session_end'")
+js.reclassify(conn, force=True)
+check("... and a reclassification gives the disarm's warnings back",
+      dict(conn.execute("SELECT boot, severity FROM event WHERE kind='launcher.session_end'").fetchall()) == sev)
+conn.close()
+
 shutil.rmtree(TMP, ignore_errors=True)
 print()
 print("%d FAILED" % len(fails) if fails else "all passed")

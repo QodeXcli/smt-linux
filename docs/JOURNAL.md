@@ -7,7 +7,7 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 7**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 8**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
@@ -20,10 +20,13 @@ its settings and calibration changes, job saves, production-counter resets, ZMC 
 answered with an error, cross-origin refusals and its usage counts (*What the server records*);
 and, from step 7, the journal service (`journal_service.py`), the one process that writes the
 database, with its API on 127.0.0.1:8083, its config watcher, its vision-cal index, its health
-report and its scheduled backups (*The journal service*).
-Nothing starts the service or the store yet, so that spool reaches `smt.db` only when one of
-them is run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write
-no spool yet. Steps 4 to 6 are the ones that change what runs on the machine. Step 4 changed
+report and its scheduled backups (*The journal service*); and, from step 8, the launcher
+(`Launch-SMT-Studio.ps1`), which moves the previous session's logs aside, starts the journal
+service first, gives it and the server the data root, and writes a spool of its own: its start,
+how the session ended and what the window-close disarm POST returned (*What the launcher
+records*). From step 8 the spools reach `smt.db` while SMT Studio runs, because the launcher
+starts the service; with SMT Studio closed, *Restoring by hand* has the one-liner. The page
+writes no spool yet. Steps 4 to 6 and step 8 are the ones that change what runs on the machine PC. Step 4 changed
 where two lines are printed and, in a path that is dormant while no encoder is wired, what
 `Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
 every refusal and every answer are unchanged, and the one thing the server sends that it did
@@ -31,9 +34,13 @@ not send before is a read-only `?WDOG` query at start, recorded and never acted 
 adds recording only, in the same way: it sends nothing new, and every answer and return value
 is unchanged; beyond recording, the one thing it does that the server did not do before is
 read `production-counters.json` once more when the counters are reset, to record what they
-were. Step 7 changes nothing that runs on the machine. A backup or a rebuild can be run by
-hand from the command line (*The command line*). The launcher's start of the service, the
-page's writes and the other producers arrive in later steps.
+were. Step 7 changes nothing that runs on the machine. Step 8 changes the launcher: it sends
+the machine nothing new (the window-close disarm is the same POST with the same 5 s timeout),
+but it now records what that POST returned and waits 500 ms after it before the kill instead of
+killing at once, it starts a third process (the journal service), and a start that fails now
+stops exactly what that launch started, before its message box (*What the launcher records*). A backup or a rebuild can be run by
+hand from the command line (*The command line*). The page's writes and the other producers
+arrive in later steps.
 
 ## ⚠ A record, not a safety function
 
@@ -62,7 +69,10 @@ the first line of every CSV export unless `raw=1` is asked for:
 > نمی‌رسد. فشردن E-Stop اینجا ثبت نمی‌شود، چون ورودی آن به هیچ کنترلری وصل نشده است.
 
 None of the standing ⚠ notes in this repository change because of the journal: no hardware
-changed. `docs/SAFETY-RESIDUALS.md` is not edited by any journal step.
+changed. `docs/SAFETY-RESIDUALS.md` is not edited by any journal step but step 8, whose entry
+(2026-10-20, journal step 8) records two changes to the launcher's kills: the window-close
+disarm's result is recorded and the kill now follows it by 500 ms, and a start that fails now
+kills only what it started, before its message box. No residual changed and none closed.
 
 ## What is recorded
 
@@ -85,9 +95,10 @@ title that claims a drive off, an axis stopped or a frame sent.
 derived events, `production.record`, `backup.done`, `backup.failed` and `db.recovered` (steps 2
 and 3); the server's kinds, marked *(step 5)* or *(step 6)* below (*What the server records*);
 and, from step 7, the journal service's own `journal.start`, `spool.close`, `config.file_changed`
-and `config.values_lost`. The service also relays what the page posts (`measurement`, `run.*`,
-`note`, `maintenance.action`, `setting.changed`), but the page posts nothing yet. The launcher and
-the page start writing in later steps.
+and `config.values_lost`; and, from step 8, the launcher's `launcher.start`,
+`launcher.session_end` and `spool.close` (*What the launcher records*). The service also relays
+what the page posts (`measurement`, `run.*`, `note`, `maintenance.action`, `setting.changed`),
+but the page posts nothing yet. The page starts writing in a later step.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -125,10 +136,10 @@ the page start writing in later steps.
 | `server.start` | system | info | سرور شروع به کار کرد | server, once the listener is up *(step 5)* |
 | `server.stop` | system | info | سرور بسته شد | server, when its request loop ends *(step 5)* |
 | `server.exception` | system | warning | خطای داخلی سرور (HTTP 500) | server: the loop's 500 answer *(step 5)* |
-| `launcher.start` | system | info | SMT Studio باز شد | launcher |
-| `launcher.session_end` | system | info | SMT Studio بسته شد | launcher, with the disarm POST's result |
+| `launcher.start` | system | info | SMT Studio باز شد | launcher, once the three processes are started *(step 8)* |
+| `launcher.session_end` | system | info | SMT Studio بسته شد | launcher: the window closed, with the disarm POST's result (`data.disarm_post`), or a start that failed (`data.ended`) *(step 8)* |
 | `journal.start` | system | info | سرویس سوابق شروع به کار کرد | journal service, the first line of its spool (step 7) |
-| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5) |
+| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5; the launcher at every end from step 8) |
 | `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
@@ -160,7 +171,13 @@ Adjustments the store makes to a kind's row:
   With the flag false,
   `armed` is left as it was and nothing is sent. They are a loss of control, recorded as what it is; their titles say so, and
   they are not in `v_stop` or the day's stop count.
-- `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`.
+- `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`. A
+  start that failed (`data.ended` `port_busy`, `server_exited` or `server_timeout`) posts no
+  disarm and stays `info`: the launcher opened no window in that session, and it showed the
+  operator the reason in a message box (*What the launcher records*). Its `msg` says
+  `start failed: <how>` (a window that closed has none), so a search finds a failed start apart
+  from a normal close. Making it a warning is a classifier change (a `CLASSIFIER_VERSION` bump),
+  not made in step 8: an open item for the owner (*Where the plan was silent (step 8)*).
 - A kind nobody registered is **kept**, never dropped: it is added to `event_kind` with
   `registered = 0`, severity `notice`, in its prefix's category when that is one (else
   `system`).
@@ -319,7 +336,14 @@ kept here so that their own text stays as it was:
 ## Where the data lives
 
 The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another folder (see
-*Decisions and defaults*). `journal_client.data_root()` resolves it.
+*Decisions and defaults*). `journal_client.data_root()` resolves it. From step 8 the launcher
+resolves it the same way (`Get-DataRoot`), makes it a full path once (a relative
+`SMT_DATA_ROOT` is taken from the code folder, which is the folder the server and the service are
+started in; a drive-relative `D:` or `D:data` is resolved there and then, rather than three ways
+by three processes) and hands the result to both, the server as `-DataRoot` and the journal
+service as `--data-root`, so the three write and read one folder whatever the service's or the
+server's own default would have been. A `SMT_DATA_ROOT` that is not a usable path falls back to
+`<code folder>\data`, and `launcher.start` says why in `data_root_problem`.
 
 | path | what | deleted? |
 |---|---|---|
@@ -333,6 +357,7 @@ The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another fold
 | `smt.db.before-rebuild-<utc>`, with `-wal`, `-shm` | the database a `--rebuild` replaced | never by the journal |
 | `journal.lock` | held by the one process that writes `smt.db` | never; the lock, not the file, is what counts |
 | `<code folder>\production-log.jsonl` | the server's own run log, read in place (source `code:production-log.jsonl`) | never by the journal |
+| `<code folder>\logs\old\<base>-<yyyyMMdd-HHmmss>.log` (`-1`, `-2` ... when taken) | a previous session's `server`, `camera` or `journal` log (or its `.err`), moved aside by the launcher before the next start; the time is the log's last write, UTC (step 8) | by the launcher: the 30 newest of each base are kept |
 
 The journal service takes a backup when the newest verified one is older than 20 hours, and
 `/api/backup/now` takes one at once. With SMT Studio closed, `python journal_store.py
@@ -642,9 +667,18 @@ a separate process that only appends its own spool files. It is a record like th
 journal: it stops nothing, prevents nothing and detects nothing in time, and every residual in
 *A record, not a safety function* stands.
 
-Nothing starts it yet; the launcher will, in a later step. Until the server, the launcher and the
-page write their spools (later steps too), it records its own events, the configuration files
-and the vision-cal records. Run it by hand from the code folder:
+From step 8 the launcher starts it, before the camera service and the server: hidden, under
+`pythonw.exe`, with `--data-root` and `--code-root`, its stdout to `logs\journal.log` and its
+stderr to `logs\journal.err.log`. Nothing waits for it to be ready and nothing depends on it: a
+service that does not run (no `C:\Python314\pythonw.exe`, or `journal.lock` held so that it exits
+3) costs the database's freshness, never the launch, and the spools wait for it; one whose port
+is taken goes on ingesting and tries the port again (below). A service that exits at its start
+says why in one `{"ok": false, "error": ...}` line on stdout, so in `logs\journal.log`: exit 3
+for `journal.lock` held, exit 1 for a data folder it cannot use. A running service writes its
+log lines (a database that did not open among them) to stderr, so to `logs\journal.err.log`. It reads the
+server's and the launcher's spools; until the page writes its own (a later step), that and its
+own events, the configuration files and the vision-cal records are what it records. With SMT
+Studio closed, run it by hand from the code folder:
 
 ```
 python journal_service.py                      the service on 127.0.0.1:8083, until it is stopped
@@ -925,15 +959,20 @@ remain:
 - **Before the line is written.** Events still in a producer's memory: for the server, about one
   20 ms cycle plus serialisation, at a power cut or a kill; for the page, between a click and
   its outbox write. When a queue overflows, the drops are counted and written as `log.gap`.
-- **The server's last events when the launcher closes it.** The launcher, as built, posts its
-  disarm when the window closes and then ends the server with `Stop-Process -Force` at once,
-  without waiting. What the journal worker has not written by then is lost: up to about one
-  cycle, which can include the disarm's own `safe_state`. The request loop never ends, so
-  `spool.close` is not written and every close by the launcher reads as a session that did not
-  end cleanly. The counts are not held back 10 s in that case: the batch that writes the
-  disarm's `safe_state` writes the `counters` line with it. The plan's 500 ms wait after the
-  disarm POST is the launcher's own step and is not built, nor is a close that lets the request
-  loop end.
+- **The server's last events when the launcher closes it.** From step 8 the launcher posts its
+  disarm when the window closes (5 s timeout), records what came back in
+  `launcher.session_end`, waits 500 ms so the server's journal worker can write the disarm's
+  `safe_state`, and then ends the server with `Stop-Process -Force`. What the worker has not
+  written within those 500 ms is still lost (a disk that stalls, a worker retrying a refused
+  write). Before step 8 the kill came at once, and up to about one cycle was lost at every close,
+  which could include the disarm's own `safe_state`. A disarm POST that timed out
+  or failed is followed by the same kill, as before step 8, and the record now says so
+  (`disarm_post` other than `ok` is a warning). The request loop never ends, so the server's
+  `spool.close` is not written and every close by the launcher still reads as a server session
+  that did not end cleanly; so does the journal service's, which `Stop-Ours` kills too (it loses
+  nothing it had written, and reads the launcher's own last lines at its next start). The counts
+  are not held back 10 s in that case: the batch that writes the disarm's `safe_state` writes the
+  `counters` line with it. A close that lets the request loop end is not built.
 - **A STOP is carried out before it is recorded.** A `stop.software` row says that software
   asked for a stop and which frames it sent, never that anything stopped.
 - **The server's queue while its disk refuses.** The worker retries the failed batch every
@@ -957,10 +996,10 @@ service calls it by itself. These steps are for choosing a backup yourself:
    to the copy), or run `python journal_store.py --rebuild` to rebuild from scratch, which
    keeps the old file as `smt.db.before-rebuild-<utc>`.
 3. Re-read the spools. `--rebuild` has already done it. After copying a backup, starting the
-   journal service re-reads whatever is newer than the restored copy's cursors. Until the
-   launcher starts it (a later step), run it by hand from the code folder:
-   `python journal_service.py --once` reads everything and exits (`SMT_DATA_ROOT` or
-   `--data-root` names another data folder).
+   journal service re-reads whatever is newer than the restored copy's cursors: starting SMT
+   Studio does that (the launcher starts the service from step 8), or, with SMT Studio still
+   closed, run it by hand from the code folder: `python journal_service.py --once` reads
+   everything and exits (`SMT_DATA_ROOT` or `--data-root` names another data folder).
 
 A configuration file is restored the same way, by hand, with SMT Studio closed: from its
 `config-YYYYMMDD.zip` (`sha256sum -c MANIFEST` checks it) or from the version the journal
@@ -1236,6 +1275,123 @@ corrected or added here.
   anything else is refused busy), and the next pass serves only what a wait left pending. The plan file is
   outside this repository and is not edited here.
 
+## What the launcher records
+
+From journal plan step 8, `Launch-SMT-Studio.ps1` (the "SMT Studio" desktop shortcut) keeps a
+spool of its own, `<data root>\spool\launcher-<yyyymmddThhmmssZ>-<boot>.jsonl`, in the v1
+format: src `launcher`, `boot` a new GUID (32 hex digits) at every launch, `seq` contiguous from
+1. Each line is formed, given its number, and appended by `Write-LauncherEvent`, which opens the
+file per line (`FileMode.Append`, `FileOptions.WriteThrough`, shared for reading), writes it,
+calls `Flush($true)` and closes it. A fragment left by a torn write gets a newline first, so it
+stays a line of its own. The number is spent once the line is formed, so a line that never
+reached the disk shows as a `journal.gap`. A line over 1 MB, or data that cannot be written as
+JSON, is replaced by `{journal_note}` saying why. Times are written in the invariant culture,
+so a Persian-calendar Windows still writes a Gregorian `t`. `mono_ms` is the launcher's own
+`Stopwatch`. Every failure is kept and swallowed: the launch is never refused because of the
+journal and never waits for the journal service. It does wait for each of its own lines to reach
+the disk, which is the point of writing them through: a data folder that is slow to answer (an
+unreachable network share, where Windows waits tens of seconds) delays the launch, and at the
+window's close it delays the kill that follows the disarm POST, by as long as each write takes.
+The spool is set up once the splash shows, so such a delay is one the operator can see.
+
+⚠⚠ Like every part of the journal, this is a **record, not a safety function**. In particular
+the disarm at the window's close is the software's disarm, and `disarm_post` = `ok` means the
+server took the request, never that a drive switched off. The standing residuals are unchanged:
+a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected;
+the vendor boards acknowledge nothing; no software stop reaches the head board's Z lifts or
+rotations, and the effect of 106r on a Z lift is unproven.
+
+The launch, in order:
+
+1. The data root (`Get-DataRoot`: `SMT_DATA_ROOT` made a full path, a relative one taken from
+   the code folder; one that is not a usable path, or none, gives `<code folder>\data`), before
+   anything else; the launcher's spool once the splash shows.
+2. `Stop-Ours` stops what an earlier session left running from this folder: the server
+   (`webui-server.ps1`), the camera service (`camera_service.py`) and, from step 8, the journal
+   service (`journal_service.py`), all by `Stop-Process -Force`, matched by their command lines,
+   so whichever launch started them. What it stopped is recorded as `stopped_at_start`. ⚠ This is
+   a kill without a disarm, as before step 8: SMT Studio started while it is already running
+   kills the running session's server, armed or not, and leaves the gantry as the ZMC was last
+   told.
+3. Port 8080 held by another program: `launcher.session_end` {`ended` = `port_busy`, `port`,
+   `port_owner_pid`, `stopped_at_start`} with `msg` `start failed: port_busy`, `spool.close`,
+   then the message box, exit 1.
+4. `Invoke-LogRotation` moves each non-empty `logs\server.log`, `server.err.log`, `camera.log`,
+   `camera.err.log`, `journal.log` and `journal.err.log` to
+   `logs\old\<base>-<yyyyMMdd-HHmmss>.log`, named by its last write in UTC (that is, when its
+   session ended), with `-1`, `-2` ... when the name is taken, and keeps the 30 newest of each
+   base there, ordered by that name. Before step 8, `Start-Process` redirection overwrote a
+   crashed session's log at the next start. It touches no other file: not an empty log, not a
+   file under any other name in `logs\`, and in `logs\old` only names of exactly that form. What
+   it moved, removed and failed to do is recorded as `rotation`.
+5. The journal service, first (*The journal service*): hidden, `pythonw.exe journal_service.py
+   --data-root <data root> --code-root <code folder>`, stdout to `logs\journal.log`, stderr to
+   `logs\journal.err.log`, with no readiness gate. Then the camera service as before, and then
+   the server, now given `-DataRoot <data root>`. A path with a space, a quote or a trailing
+   backslash is quoted as Windows splits a command line (`ConvertTo-LauncherArg`).
+6. `launcher.start`, once the three are started and before the wait for the server.
+7. The wait for `/api/status` (40 s), as before. The server gone before it answered:
+   `launcher.session_end` {`ended` = `server_exited`, `ps_pid`, `exit_code`}; no answer in 40 s:
+   {`ended` = `server_timeout`, `ps_pid`, `waited_s`}; each with `msg` `start failed: <how>`.
+   Each is followed by `Stop-Started`, which kills exactly the server, camera service and journal
+   service this launch started, through the `Process` objects its own `Start-Process -PassThru`
+   returned, each made to keep its process's handle right after its start (`Open-ProcessHandle`),
+   so never a process another launch started, nor one that took a reused PID; then
+   `spool.close` {`stopped`}, and only then the message box and exit 1. The box is modal and
+   may stay up while the operator starts SMT Studio again; nothing runs after it but the exit,
+   so it cannot kill what that later launch started. ⚠ The server killed here gets no disarm: it
+   never answered `/api/status`, so this launch opened no page on it.
+8. The app window. When it closes: `Invoke-DisarmPost` posts `/api/arm?on=0` (5 s, as before);
+   `launcher.session_end` {`ended` = `window_closed`, `disarm_post`, `ps_pid`, `server_running`};
+   500 ms for the server's journal worker to write the disarm's own records; `Stop-Ours`;
+   `spool.close` {`stopped`}.
+9. No Edge or Chrome found: the page opens in the default browser, nothing waits for it and
+   nothing disarms the machine when that tab closes (as before step 8), and the launcher's spool
+   ends with `spool.close` {`ui` = `default_browser`, `services_left_running` = true}. ⚠ An armed
+   machine then stays armed, the ZMC's drive enable (`WDOG=1`) left on, until someone presses
+   STOP or Disarm on a page, or the E-stop; the next launch's `Stop-Ours` kills the services
+   without a disarm.
+
+| kind | data |
+|---|---|
+| `launcher.start` | `python_found`, `pythonw`, `data_root`, `data_root_problem` (`""`, or why `SMT_DATA_ROOT` was not used), `code_root`, `pids` {`server`, `journal`, `camera`; null for one not started}, `pid` (the launcher's own, which the store keeps as the boot's pid), `journal_error`, `camera_error` (`""` when it started), `rotation` {`moved`, `pruned`, `errors`, `keep`}, `stopped_at_start` [{`pid`, `what`}], `port`, `ui` (the browser's path, or `default_browser`), `ps_version`, `is64`, `spool_error` (`""`, or the last failure to write this spool) |
+| `launcher.session_end` | `ended`: `window_closed` (with `disarm_post`, `ps_pid` and `server_running`; `msg` empty), `port_busy`, `server_exited` or `server_timeout` (with the fields above; `msg` `start failed: <ended>`) |
+| `spool.close` | `stopped` [{`pid`, `what`}] as `Stop-Ours` returned it at the window's close, or as `Stop-Started` did after a failed start (`[]` for a busy port), or `ui` and `services_left_running` |
+
+`disarm_post` is one of:
+
+- `ok`: the server answered the POST with a success status. That is the `/api/arm` route's
+  `Enter-SafeState` "Operator disarmed" (the stop core): the feeders to rest, the vendor boards'
+  stop frames (106r to the head; 101n, 102n and 106r to the gantry), then `RAPIDSTOP(2)` and
+  `WDOG=0` to a ZMC that is connected. A server waiting in a homing, park, bottom-camera or purge
+  wait serves the disarm there as a stop (`stop.software`, `data.via` = `homing_watch_disarm`)
+  and answers it too. Nothing acknowledges any of it.
+- `timeout`: no answer within 5 s (Windows PowerShell 5.1: a `WebException` with status
+  `Timeout`; PowerShell 7: `TaskCanceledException`, with or without a `TimeoutException` inside;
+  the launcher cancels no request itself). The server is then killed regardless, as before step
+  8, so the gantry is left as the ZMC was last told.
+- `error: <message>`: anything else, on one line, at most 300 characters: the server answered
+  with an error status, or it was already gone (connection refused).
+
+`launcher.session_end` is a `warning` when `disarm_post` is there and not `ok`, and `info`
+otherwise (*What is recorded*). The launcher's session ends with `spool.close` at every end, so
+it never counts as an unclean boot; the server's and the journal service's sessions, which
+`Stop-Ours` kills, still do (*What can still be lost*).
+
+What step 8 changed in what the launcher does, beyond recording: the 500 ms wait between the
+disarm POST and the kill (before, the kill came at once); the journal service as a third
+process, started first and stopped with the others; the log rotation; a failed start's stop
+(before, a server that exited while starting stopped nothing and left the camera service
+running, and a server silent for 40 s was followed by the message box and then `Stop-Ours`,
+which, matching by command line, could kill what a later launch had started meanwhile; now both
+run `Stop-Started` on what this launch started, before the box, each started process's handle
+kept from its start by `Open-ProcessHandle`); the spool closed before every failed start's
+message box; the `-DataRoot` argument and a data root that is always a full
+path; and the browser's path is looked up before the wait for the server instead of after it.
+The disarm POST itself, its URL, its 5 s timeout and the `Stop-Ours` kill after it are
+unchanged, and the launcher sends nothing to the machine.
+
 ## Fault codes: `journal_faults.json`
 
 The journal's store seeds its `fault_code` table from `journal_faults.json`, at the repository
@@ -1290,7 +1446,12 @@ These were decided before the code that uses them, so that later steps build to 
   for the server's spool from step 5, where the server's `-DataRoot` parameter overrides both.
   From step 7 the service takes `--data-root`, else `SMT_DATA_ROOT`, else `<code folder>\data\`,
   shows the folder in its health report, and warns `data_root_risky` for a UNC, OneDrive,
-  network or removable one.
+  network or removable one. From step 8 the launcher resolves it once by the same rule, made
+  a full path (a relative `SMT_DATA_ROOT` taken from the code folder; one that is not a usable
+  path falls back to `<code folder>\data\`, and `launcher.start` says why in
+  `data_root_problem`), and passes it to both, so under the shortcut the server's `-DataRoot`
+  and the service's `--data-root` always name the launcher's folder, and `launcher.start`
+  records it as `data_root`.
 - **A journal that cannot write only warns.** *Default, the owner may change it.* When the
   journal or its spool cannot write, the page shows a Persian banner saying why and what clears
   it. No command is refused and no button is disabled. **This deviates from the contract**,
@@ -1301,7 +1462,16 @@ These were decided before the code that uses them, so that later steps build to 
   `error`) and refuses nothing; the banner comes with the page. From step 7 in the service: every
   failure it meets is a warning in `/api/health`, and it refuses nothing on the machine; it could
   not, since it talks to nothing but its own files. A POST its spool refuses is answered 503
-  `spool_error`, which the page is to keep in its outbox and post again.
+  `spool_error`, which the page is to keep in its outbox and post again. From step 8 in the
+  launcher: a spool it cannot write costs its own record and nothing else, the launch goes on
+  and no message box is shown; the failure is kept, and `launcher.start` carries the last one as
+  `spool_error` when a later line does reach the disk. A journal service that cannot be started
+  (no `pythonw.exe`, or `Start-Process` failing) is recorded in `launcher.start` as
+  `journal_error`. One that starts and then exits at once, because `journal.lock` is held
+  (exit 3) or the data folder cannot be used (exit 1), says so in one `{"ok": false, "error":
+  ...}` line in `logs\journal.log` (its stdout), since nothing waits for it; a running service's
+  own log lines, a database that did not open among them, are in `logs\journal.err.log` (its
+  stderr). Neither stops anything.
 - **Shifts.** *Default, the owner may change it.* A from 07:00, B from 15:00, C from 23:00,
   Tehran time. A shift belongs to the local day it started on, so shift C of 19 October runs
   into the morning of the 20th. In effect from step 3 in `production_report`; the setting
@@ -1618,6 +1788,103 @@ Implementation choices taken in step 7, each the conservative one.
   connections" and never lets a second socket listen on the port; on Windows
   `allow_reuse_address` stays off and `SO_EXCLUSIVEADDRUSE` is set.
 
+### Where the plan was silent (step 8)
+
+Implementation choices taken in step 8, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The launcher closes its spool at every end.** The plan names `launcher.start` and
+  `launcher.session_end`; the launcher also writes `spool.close` last, so a launcher session is
+  closed and finished and never counted as an unclean boot, which keeps that count for the
+  sessions that really ended without a close (the server's and the journal service's, which are
+  killed).
+- **A start that fails is recorded too**, as `launcher.session_end` with `data.ended`
+  (`port_busy`, `server_exited`, `server_timeout`), `msg` `start failed: <how>` and no
+  `disarm_post`, so the store keeps it `info` and a search for "start failed" finds it.
+  **Open item for the owner:** a failed start, a server that crashed while starting among them,
+  is shown under the same title as a normal close ("SMT Studio بسته شد") and is `info`. Making
+  it a `warning` needs a classifier change and a `CLASSIFIER_VERSION` bump in `journal_store.py`,
+  which step 8 does not make (its files are the launcher and its test).
+- **A failed start stops only what it started, before its message box.** The plan says nothing
+  of the failed starts. Before step 8, `server_exited` stopped nothing (the camera service was
+  left running) and `server_timeout` showed its message box and then ran `Stop-Ours`. With the
+  journal service started first, `server_exited` must stop something too, or a failed start
+  leaves the service and its `journal.lock` running. But `Stop-Ours` matches every server,
+  camera and journal service whose command line names the code folder, whichever launch started
+  them, and the message box is modal: an operator who starts SMT Studio again while it is up
+  gets a second launch whose services the first one's `Stop-Ours` kills when its box is
+  dismissed, the second launch's server too, possibly armed and with no disarm. So both failed
+  starts now run `Stop-Started`, which kills only the `Process` objects this launch's own
+  `Start-Process -PassThru` returned, and they do it, write `spool.close` and only then show the
+  box. Each start is followed at once by `Open-ProcessHandle`, which reads the object's `.Handle`
+  so that the object keeps it: `Start-Process` with redirected output creates the process itself
+  and hands back `Process.GetProcessById(id)`, an object that holds no handle, so every
+  `.HasExited`, `.ExitCode` or `.Kill()` would open the process again by its id (the known reason
+  `ExitCode` reads `$null` in Windows PowerShell 5.1 unless `.Handle` was read first). With the
+  handle kept, `Kill()` cannot reach a process that later took the id, and `server_exited`'s
+  `exit_code` can be read. A busy
+  port, where nothing has started, closes its spool before its box too, so a launcher killed
+  while its box is up still leaves a closed spool.
+- **`Stop-Ours` stays where the plan puts it**, at the start for the leftovers and at the
+  window's close after the disarm POST, matching by command line as before step 8. ⚠ So starting
+  SMT Studio while it is already running still kills the running session's server, camera and
+  journal service at the second launch's start, with no disarm (as before step 8). That is the
+  launcher's way of taking the port and the ZMC connection back, and it is recorded as
+  `stopped_at_start`; changing it needs the owner's decision.
+- **`launcher.start` carries more than the plan's three fields** (`python_found`,
+  `data_root`, `pids`): the launcher's own `pid` (which the store keeps as the boot's pid), the
+  `journal_error` and `camera_error` of a process that could not be started, the rotation's
+  result, what was stopped at start, the port, the UI, the PowerShell version and bitness, and
+  the spool's last error. It is written after the three starts, so `pids` is filled, and before
+  the wait for the server, so a start that hangs is still recorded.
+- **`launcher.session_end` carries `ended` and `server_running`** beside the plan's
+  `disarm_post` and `ps_pid`. `ps_pid` is null when the server could not be started.
+- **The rotated logs are named by their last write, in UTC**, not by the launch's time: that is
+  when the session that wrote them ended, and two launches in one second cannot collide (a taken
+  name gets `-1`, `-2` ...). Only the six names the plan lists are moved, and only names of
+  exactly the rotated form are ever removed from `logs\old`, so a file someone put there is never
+  touched.
+- **`SMT_DATA_ROOT` is made a full path, once.** The plan says `Join-Path $root 'data'` for the
+  default; the launcher builds paths by concatenation, because Windows PowerShell 5.1's
+  `Join-Path` throws for a drive that does not exist. It resolves every `SMT_DATA_ROOT` with
+  `GetFullPath(Combine(<code folder>, value))`: a relative value is taken from the code folder,
+  which is the folder the server and the service are started in, and a drive-relative `D:` or
+  `D:data` (which `IsPathRooted` accepts, and which the launcher, the server's concatenation and
+  the service's `os.path.abspath` would otherwise each read their own way) is resolved here, so
+  all three get the same full path. A value `GetFullPath` refuses falls back to
+  `<code folder>\data` rather than being passed on raw, and `launcher.start` records the reason
+  as `data_root_problem`.
+- **The launcher's spool is set up once the splash shows**, not before it: its folder is created
+  synchronously, and a data folder on a slow or unreachable share would otherwise hold the launch
+  with nothing on the screen, inviting a second double-click.
+- **The journal service's stderr goes to `logs\journal.err.log`.** The plan names only
+  `logs\journal.log`; `Start-Process` cannot send both streams to one file. The service's stdout,
+  so `logs\journal.log`, carries its JSON lines: the `listening` line once it listens, or the
+  one `{"ok": false, "error": ...}` line of a start that failed (exit 3 for `journal.lock` held,
+  exit 1 for a data folder it cannot use). Its running log, a database that did not open among
+  it, is on stderr, so in `logs\journal.err.log`.
+- **The disarm result is classified by a function of its own** (`Get-DisarmPostResult`), so the
+  exceptions Windows PowerShell 5.1 and PowerShell 7 raise can be tested without a server: a
+  `TimeoutException`, a `TaskCanceledException` (PowerShell 7's HttpClient timeout; the
+  launcher cancels no request itself) and a `WebException` with status `Timeout` are `timeout`;
+  everything else is `error: <message>`, one line, at most 300 characters.
+- **The plan's premise for the disarm result** was that the POST times out while the server sits
+  in a 30 s park wait. Since production-cycle plan step 6 the homing, park, bottom-camera and
+  purge waits serve a disarm as a stop (`homing_watch_disarm`) and answer it, so a park no longer
+  makes it time out; a request the server is busy with past 5 s still can, and the record shows
+  it either way.
+- **No `NaN` guard.** The server's worker writes a `NaN` or an infinite number as a string,
+  because 5.1's `ConvertTo-Json` writes it bare; the launcher's data holds no floating-point
+  number, so it needs none.
+- **The browser is looked up before the wait for the server** instead of after it, so
+  `launcher.start` can name the UI. The lookup only tests three paths.
+- **The test runs without `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT`**, which the plan's test
+  line sets: the check that `t` stays Gregorian under fa-IR needs the culture data that setting
+  removes.
+- **`Stop-Ours` still kills the journal service** (`Stop-Process -Force`), as the plan says:
+  its session then ends without `spool.close`, and it loses nothing it had written. A clean end
+  for it (Ctrl+Break to its process group) is not built.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -1678,7 +1945,9 @@ machine PC before the journal service relies on them:
   of `machine-state.json` interleaves with the read, is untested; here a torn file is written by
   the test.
 - **The service under `pythonw.exe`**, which has no console: its stdout line and its stderr log
-  go nowhere unless the launcher redirects them (a later step).
+  go nowhere unless the launcher redirects them. From step 8 it does, to `logs\journal.log` and
+  `logs\journal.err.log`; that `pythonw.exe` writes through the redirected handles is untested
+  on the PC (the camera service relies on the same).
 - **Its port on Windows**: `SO_EXCLUSIVEADDRUSE` on 127.0.0.1:8083, and the drive type
   (`GetDriveTypeW`) behind `data_root_risky`. How long Windows keeps 8083 after the service
   stops (Microsoft documents that an exclusive port stays taken while its accepted connections
@@ -1700,6 +1969,65 @@ machine PC before the journal service relies on them:
 - **The real page origin.** The CORS answers are tested with the allowed origins written into
   the requests; the console's page at `http://localhost:8080`, in the machine PC's browser, has
   not called the service yet, because the page does not use it before a later step.
+- **The launcher itself (step 8).** `Launch-SMT-Studio.ps1` runs only on Windows (WinForms,
+  `Get-CimInstance`, `Get-NetTCPConnection`), so its top level has never run here: the test takes
+  its functions out and runs them under PowerShell 7 on Linux. Untested on the PC: the launcher
+  under the shortcut's Windows PowerShell 5.1 (`Invoke-WebRequest -TimeoutSec`'s `WebException`
+  and its message text; `ConvertTo-Json` of `launcher.start`'s nested data, where 5.1 writes an
+  array a function handed back whole as `{"value": [...], "Count": n}`, which is why `Stop-Ours`
+  emits its items one by one and its callers collect them with `@()`); `Get-CimInstance` matching
+  `journal_service.py` by its command line; `Start-Process` with `-RedirectStandardOutput` and
+  `-RedirectStandardError` for `pythonw.exe`; `File.Move` of a log another program (an editor,
+  an antivirus) holds open, which is listed in `rotation.errors` and leaves that log where it
+  is, to be overwritten by the start as before step 8; `Stop-Started`'s `Process.Kill()` and
+  `WaitForExit(2000)` on the object `Start-Process -PassThru` returns with redirected streams
+  (the test kills its own sleepers under PowerShell 7 on Linux; the failed-start branches
+  themselves have never run); that 5.1's `Start-Process` hands back an object without a handle,
+  which `Open-ProcessHandle` is there for, and that `server_exited`'s `exit_code` is then filled
+  (the test shows the effect on an object from `GetProcessById` under PowerShell 7); how long a write-through line takes on the PC's disk; and whether
+  500 ms is enough for the server's worker there. Run
+  `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_launcher_journal.ps1`
+  on the PC first, then the smoke test below.
+
+### The launcher's smoke test on the machine PC (step 8, by hand)
+
+With the E-stop within reach and the gantry clear, as for any start. Nothing here moves an
+axis; the disarm at the close is the same request as before step 8.
+
+1. Close SMT Studio. Note the files in `logs\` and `logs\old\` (none on a first run).
+2. Start SMT Studio from the shortcut. Check: the previous session's non-empty `server.log`,
+   `server.err.log`, `camera.log`, `camera.err.log`, `journal.log` and `journal.err.log` are in
+   `logs\old\` as `<base>-<yyyyMMdd-HHmmss>.log`; new ones are in `logs\`; `logs\journal.log`
+   starts with the `{"listening": "127.0.0.1:8083", ...}` line, not an `{"ok": false, ...}` line
+   (a service that exited at its start: 3 for `journal.lock` held, 1 for a data folder it cannot
+   use), and `journal.err.log` shows no `database did not open` line.
+3. `data\spool\` (or `SMT_DATA_ROOT`'s) holds a new `launcher-<utc>-<boot>.jsonl` whose first
+   line is `launcher.start`, with `data_root` the folder expected, `pids` naming three processes
+   that Task Manager shows (a `powershell.exe` and two `pythonw.exe`), and empty `journal_error`
+   and `spool_error`. A `ps-...` and a `journal-...` spool of the same minute are beside it.
+4. `C:\Python314\python.exe journal_store.py --check-spool data\spool\launcher-<...>.jsonl`
+   exits 0 (the launcher opens the file only for each line, so it can be read at any time).
+5. Close the app window with the machine DISARMED. The launcher's spool ends with
+   `launcher.session_end` {`ended` `window_closed`, `disarm_post` `ok`, `ps_pid` the server's} and
+   `spool.close`, whose `stopped` lists the server, the camera service and the journal service;
+   the three processes are gone; `logs\server.log` shows `SAFE STATE: Operator disarmed`.
+6. Start SMT Studio again and open `http://127.0.0.1:8083/api/events` in the PC's browser (the
+   page shows no events before a later step): the previous session's `launcher.start` and
+   `launcher.session_end` rows are there, titled `SMT Studio باز شد` and `SMT Studio بسته شد`,
+   the latter `info`.
+7. With the machine DISARMED, end the server's `powershell.exe` from Task Manager, then close
+   the window: the session's `launcher.session_end` says `disarm_post` `error: ...` and is a
+   `warning` in `/api/events` at the next start.
+8. Set `SMT_DATA_ROOT` to a folder with a space in its name (for example `C:\SMT Data`), start
+   SMT Studio, and check that the server's, the journal service's and the launcher's spools are all
+   under that folder's `spool\` and none under `<code folder>\data\spool\`. Unset it after.
+9. With 31 or more files of one base in `logs\old\`, a start leaves the 30 newest.
+10. With SMT Studio closed, hold port 8080 with another program (for example, from a command
+    prompt in an empty folder, `C:\Python314\python.exe -m http.server 8080 --bind 127.0.0.1`)
+    and start SMT Studio. While its message box naming the port is still up, the newest
+    `launcher-<utc>-<boot>.jsonl` already ends with `launcher.session_end` {`ended` `port_busy`},
+    `msg` `start failed: port_busy`, and `spool.close`: the spool is closed before the box.
+    Press OK, then stop that program.
 
 ## How to test
 
@@ -1779,7 +2107,22 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
    of `v_stop` and `machine|stops`, and a reclassification gives the same; and lines written
    out of order count their enabled time once, with no clock jump or gap. Step 6 added: every
    metric the server counts has a Persian title in `USAGE_METRICS`, and `send_errors`'s says
-   the frames were not sent.
+   the frames were not sent. Step 8 added: every `Write-LauncherEvent` call in
+   `Launch-SMT-Studio.ps1` names its kind as a quoted constant, the kinds are exactly
+   `launcher.start`, `launcher.session_end` and `spool.close`, all registered with a Persian
+   title and none an E-stop kind; the launcher's journal comment and the one over its
+   window-close disarm, and the header of `scripts/test_launcher_journal.ps1`, carry the
+   statement with every residual, and so do the comments over `Stop-Started`, `Stop-Ours`, the
+   failed start and the default-browser branch, each saying what it does not do; each failed
+   start (`port_busy`, `server_exited`, `server_timeout`) says `start failed: <how>` in `msg`
+   and, after its `launcher.session_end`, runs `Stop-Started $started` (none for a busy port),
+   then writes `spool.close`, then shows its message box last, never using `Stop-Ours`; and
+   seven launcher sessions as the launcher writes them are read in: a disarm `ok` is `info`,
+   `timeout` and `error: ...` are warnings, a failed start (no disarm posted) is `info`, with
+   `start failed: <how>` as its `msg` and in its search text; `spool.close` closes a session at once with the launcher's pid
+   as the boot's; a launcher killed before its close is finished by the next launch and is the
+   only unclean one; no launcher session gets a `session.ended_armed` hint, a gap or a bad
+   line; and a reclassification gives the same severities.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -1982,3 +2325,88 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
       409) and none of them is spooled or quarantined;
     - a port taken by another program is listened on within seconds of coming free; on Linux, a
       restart on the same port right after a clean end listens at once.
+14. `pwsh -NoProfile -File scripts/test_launcher_journal.ps1` (step 8; on the PC
+    `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_launcher_journal.ps1`):
+    parses `Launch-SMT-Studio.ps1` and takes its real `Get-DataRoot`, `ConvertTo-LauncherArg`,
+    `Get-MonoMs`, `New-LauncherJournal`, `Write-LauncherEvent`, `Invoke-LogRotation`,
+    `Get-DisarmPostResult`, `Invoke-DisarmPost`, `Stop-Started` and `Open-ProcessHandle` out of
+    it without running its top level (no window; the only processes it starts and stops are its own sleepers), in a
+    temporary folder it removes, with every POST to a loopback port it opens itself. It checks:
+    - the source: it parses, has a UTF-8 BOM and uses nothing Windows PowerShell 5.1 lacks;
+      `Stop-Ours` matches `journal_service.py` as well; the logs are rotated after the leftovers
+      are stopped and before the first process starts; the journal service starts first (hidden,
+      `--data-root`, `--code-root`, `logs\journal.log` and `journal.err.log`) with no readiness
+      gate, then the camera service, then the server with `-DataRoot`; `launcher.start` follows
+      the three starts, before the wait for the server, with `python_found`, `data_root`,
+      `data_root_problem` and `pids`, and `$started` holds the three `Process` objects, each
+      start followed at once by `Open-ProcessHandle` on its object; the
+      launcher's spool is set up once the splash shows and before the first start;
+      `Write-LauncherEvent` opens its file as `FileStream(Append, Write, WriteThrough)`, writes,
+      calls `Flush($true)` in the try body and `Dispose()` in its finally, in that order (a test on
+      Linux cannot see durability, so this source check is the guard); the close is the disarm
+      POST (5 s), `launcher.session_end` with `disarm_post` and `ps_pid`, 500 ms, `Stop-Ours` and
+      `spool.close`, in that order, once; every `exit` is preceded by `launcher.session_end` and
+      `spool.close`; statement by statement, a busy port writes `launcher.session_end`, then
+      `spool.close`, then its message box, then exits, stopping nothing, and `server_exited` and
+      `server_timeout` each write `launcher.session_end`, then run `Stop-Started $started`, then
+      write `spool.close` with what it stopped, then show the box, then exit, with no
+      `Stop-Ours` there; each failed start's `msg` is `start failed: <how>`; `Stop-Ours` is called
+      only for the leftovers and at the close; every kind is a registered constant (through
+      `journal_store.py --dump-kinds`), none an E-stop kind; the clock is one `Stopwatch` read
+      only by `Get-MonoMs`; the comments over the journal, `Stop-Started`, `Stop-Ours`, the
+      failed start, the window-close disarm and the default-browser branch each carry every
+      residual and say what they do not do;
+    - `Get-DataRoot`: `<code folder>/data`, no doubled separator, a blank `SMT_DATA_ROOT`
+      ignored, one honoured and trimmed, a relative one taken from the code folder, a relative
+      and a rooted one with `..` made full paths, a value `GetFullPath` refuses giving
+      `<code folder>/data` with the reason (and raising nothing without a dictionary for it),
+      and the spool written under it and nothing under the code folder;
+    - nine awkward paths (spaces, quotes, trailing backslashes, a drive root, Persian, empty)
+      quoted by `ConvertTo-LauncherArg` reach a real program's argv unchanged;
+    - `Write-LauncherEvent`: a no-op without a journal and nothing on the pipeline; one file
+      `launcher-<utc>-<boot>.jsonl`, UTF-8 without a BOM, LF only; 19 lines with `seq`
+      contiguous; `t` Gregorian under fa-IR and the instant of `t_ms`; `mono_ms` from
+      `Get-MonoMs`, null without a clock; Persian, nested data and a bare value read back in
+      PowerShell and in Python; the lines pass `--check-spool`; a torn fragment stays on its own
+      line; a line over 1 MB and data that is not JSON become a note; a folder that cannot be
+      written raises nothing, keeps the error and spends the number, so `--check-spool` reports
+      the gap;
+    - the store reads 12 such lines with no bad line, gap or clock jump: `ok` is `info`,
+      `timeout` and `error: ...` are warnings, a failed start is `info` with
+      `start failed: server_exited` as its `msg` and in its search text, `spool.close` closes
+      every session and none is unclean;
+    - `Invoke-LogRotation`: the non-empty logs move to `logs\old` named by their last write
+      (UTC), a taken name getting `-1`, with their content, over nothing; an empty log stays; 36
+      old server logs become the 30 newest; every other file in `logs\` and `logs\old` is
+      untouched byte for byte; a second run moves and removes nothing; names of one second order
+      by their suffix; a `logs\old` that cannot be made, and a `logs` that does not exist, raise
+      nothing;
+    - the disarm result: a `TimeoutException`, PowerShell 7's `TaskCanceledException` (with or
+      without a `TimeoutException` inside) and 5.1's `WebException` with status `Timeout` are
+      `timeout`; a 500 is `error: <msg>` on one line, cut to 300 characters; a loopback server
+      that answers 200 gives `ok` for a `POST /api/arm?on=0`, one that answers 500 `error: ...`,
+      one that never answers `timeout` after the time given, and a port nobody listens on
+      `error: ...`;
+    - `Stop-Started`, against sleepers of the running PowerShell whose command lines both name
+      a code folder and `journal_service.py` (so `Stop-Ours` would match both): it kills only the
+      one it is given and lists it as {`pid`, `what`}, leaves the other running, skips a `$null`
+      entry, a process not started and one that has exited, lists nothing twice, and writes
+      nothing else to the pipeline; an object from `GetProcessById` (what 5.1's `Start-Process`
+      hands back) holds no handle until `Open-ProcessHandle` makes it keep one, after which
+      `Stop-Started` kills through it; for a process already gone neither raises and nothing is
+      listed.
+    Run against the launcher before step 8, it fails 34 of its 38 source checks, then says the
+    functions are missing and stops there with `failures: 35`. Each of these mutations of the
+    launcher is caught by at least one check: `WriteThrough` turned to `None` with `Flush($true)`
+    removed; the failed starts stopping nothing; the failed starts back on `Stop-Ours`; the
+    silent server's stop after its message box; `Kill()` removed from `Stop-Started`; an exited
+    process listed; a residual dropped from the default-browser comment; a rooted
+    `SMT_DATA_ROOT` left as given; a failed start's `msg` dropped; the spool set up before the
+    splash; the fallback passing the raw value on; a busy port's box before its `spool.close`;
+    `Open-ProcessHandle` not reading `.Handle`; the server's start not followed by it.
+    From the builder's first round: the 500 ms wait removed, the journal service left out of
+    `Stop-Ours`, `-DataRoot` dropped, a seq not spent on a failed write, rotation keeping
+    everything, no newline guard, a rotated log overwriting another, and a bare
+    `TaskCanceledException` read as an error. An error no check expected (a file a broken
+    launcher did not write) is printed as a `FAIL` line and counted, so the run still ends with
+    its `failures: N` line.

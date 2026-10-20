@@ -812,23 +812,121 @@ function Get-HeadBoardProblem {
 # sensor as z1..z12, then "P", to the factory PC's address 192.168.2.106 on UDP 6666 - so that
 # address must be on this PC (Ethernet 2) and this server listens on 6666.
 # 102w (home twelve Z axes) is still never sent: it hangs this board until a power cycle.
-$script:headRx = $null
-function Get-HeadRx {
-    if (-not $script:headRx) {
-        try { $u = New-Object System.Net.Sockets.UdpClient(6666); $u.Client.ReceiveTimeout = 20; $script:headRx = $u } catch {}
-    }
-    return $script:headRx
+# ---- Vendor-board reports on UDP 6666 (production-cycle plan step 8, 2026-10-20) ---------------
+# The listener is opened at server start, not on the first head reset as Get-HeadRx did before, so
+# every report is kept from the start. Datagrams are drained into a bounded queue at every pass of the
+# main loop (Invoke-MachineTick) and whenever a reader asks (Read-HeadReport), so the OS buffer does
+# not fill between passes. Each report keeps the board it came from, decided by its source address
+# against $HeadIp and $GantryIp; any other source is "other". This listener sends nothing.
+# Standing residuals:
+#   - A datagram that arrives while a long busy wait (homing, park, bottom camera) holds the pass
+#     waits in the OS buffer until the next pass. A burst larger than that buffer is dropped by the
+#     OS with no error this server can see.
+#   - Port 6666 is one socket. While the vendor's own software holds it, this listener cannot open;
+#     the head reset refuses at once and says why, rather than waiting 30 s for reports that cannot
+#     reach it.
+#   - The boards acknowledge nothing. A report is what a board said, not proof that it moved.
+$script:reportPort = 6666
+$script:reportUdp = $null
+$script:reportBindError = ""
+$script:reportRxError = ""
+$script:reportQueue = New-Object System.Collections.Generic.Queue[object]
+$script:reportQueueCap = 500
+$script:reportReceived = 0
+$script:reportDropped = 0
+$script:reportLast = @{}
+
+# What a report is, from its text: z<n> (a head lift reached its home sensor), z,<pulses>,s (a lift
+# that stopped, the measurement of plan step 10), P (the head reset is complete), p (a small p; which
+# board sends it is still to be measured on the machine), or other (kept as text).
+function Get-BoardReportKind([string]$text) {
+    if ($text -match '^z(\d+)$') { return 'z_home' }
+    if ($text -match '^z,\d+,s$') { return 'z_pulses' }
+    if ($text -ceq 'P') { return 'reset_done' }
+    if ($text -ceq 'p') { return 'p_small' }
+    return 'other'
 }
-# One report from either board, or $null when none is waiting.
+
+# Opens the listener, once. Returns $true when it is open (now or already); otherwise $false, with
+# $script:reportBindError saying why, which is usually another program holding the port.
+function Start-ReportListener {
+    if ($script:reportUdp) { return $true }
+    try {
+        $script:reportUdp = New-Object System.Net.Sockets.UdpClient($script:reportPort)
+        $script:reportBindError = ""
+        return $true
+    } catch {
+        $e = $_.Exception
+        if ($null -ne $e.InnerException) { $e = $e.InnerException }
+        $script:reportBindError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+        return $false
+    }
+}
+
+# Takes every datagram that is waiting, without blocking. Returns how many were taken.
+function Receive-BoardReports {
+    $u = $script:reportUdp
+    if (-not $u) { return 0 }
+    $taken = 0
+    try {
+        while ($taken -lt 1000 -and $u.Available -gt 0) {
+            $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+            $bytes = $u.Receive([ref]$ep)
+            $taken++
+            $text = ([System.Text.Encoding]::ASCII.GetString($bytes)).Trim([char]0, [char]32)
+            $from = $ep.Address.ToString()
+            $board = 'other'
+            if ($from -eq $HeadIp) { $board = 'head' } elseif ($from -eq $GantryIp) { $board = 'gantry' }
+            $rec = @{ board = $board; from = $from; text = $text; kind = (Get-BoardReportKind $text); at = [DateTime]::UtcNow }
+            $script:reportLast[$board] = $rec
+            if ($script:reportQueue.Count -ge $script:reportQueueCap) { [void]$script:reportQueue.Dequeue(); $script:reportDropped++ }
+            $script:reportQueue.Enqueue($rec)
+            $script:reportReceived++
+        }
+        $script:reportRxError = ""
+    } catch {
+        # A receive that throws is recorded; the datagrams already taken stay queued.
+        $e = $_.Exception
+        if ($null -ne $e.InnerException) { $e = $e.InnerException }
+        $script:reportRxError = ($e.Message -replace '\s+', ' ').Trim().TrimEnd('.')
+    }
+    return $taken
+}
+
+# The next report from either board, oldest first, or $null when none is waiting. It takes in what
+# has arrived first, so the head reset's reader and the tick read the same queue.
 function Read-HeadReport {
-    $u = Get-HeadRx
-    if (-not $u) { return $null }
-    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
-    try { return ([System.Text.Encoding]::ASCII.GetString($u.Receive([ref]$ep))).Trim([char]0, [char]32) } catch { return $null }
+    [void](Receive-BoardReports)
+    if ($script:reportQueue.Count -eq 0) { return $null }
+    return ([hashtable]$script:reportQueue.Dequeue()).text
+}
+
+# /api/board-reports: the listener's state and the newest report from each source. Read-only.
+function Get-BoardReportStatus {
+    $st = @{
+        listening = [bool]$script:reportUdp
+        port = $script:reportPort
+        bind_error = $script:reportBindError
+        rx_error = $script:reportRxError
+        received = $script:reportReceived
+        dropped = $script:reportDropped
+        queued = $script:reportQueue.Count
+        last = @{}
+    }
+    foreach ($b in @('head', 'gantry', 'other')) {
+        if ($script:reportLast.ContainsKey($b)) {
+            $r = $script:reportLast[$b]
+            $st.last[$b] = @{ text = $r.text; kind = $r.kind; from = $r.from; age_ms = [int]([DateTime]::UtcNow - $r.at).TotalMilliseconds }
+        }
+    }
+    return $st
 }
 # Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
 # Returns @{ ok; homed; missing; msg }.
 function Invoke-HeadInit([double]$timeoutSec = 30) {
+    # The reports reach this server only through the listener (plan step 8). Try to open it now, so a
+    # port freed since start-up is taken up here; while it is still held, refuse before any frame goes.
+    if (-not (Start-ReportListener)) { return @{ ok = $false; homed = @(); missing = @(); msg = "The head reset cannot hear the boards' reports: UDP $($script:reportPort) is not open on this PC ($($script:reportBindError)). Close the program that holds the port, then press Reset again." } }
     $why = Get-HeadBoardProblem
     if ($why) { return @{ ok = $false; homed = @(); missing = @(); msg = "Head board command not delivered: $why" } }
     for ($k = 0; $k -lt 200; $k++) { if ($null -eq (Read-HeadReport)) { break } }   # drop stale reports
@@ -3452,14 +3550,16 @@ Write-Output "SERVER_STARTED: $prefix"
 Write-Output "  ZMC Controller: $ZmcIp (connected: $controllerConnected, drives NOT enabled until operator arms)"
 Write-Output "  Gantry/Feeder Controller: ${GantryIp}:1000"
 Write-Output "  Head Controller: ${HeadIp}:2000"
+# Plan step 8: the boards' reports from the start. A head reset tries again if this fails.
+if (Start-ReportListener) { Write-Output "  Board reports: listening on UDP $($script:reportPort)" } else { Write-Output "  Board reports: NOT listening on UDP $($script:reportPort) ($($script:reportBindError)); a head reset tries again" }
 Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
 
 # Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
-# The tick is the loop's periodic work, run once per pass and never inside a request. It is empty
-# until production-cycle plan step 8 (board reports) and step 9 (supervision) fill it. Its records
+# The tick is the loop's periodic work, run once per pass and never inside a request. It drains the boards'
+# reports (plan step 8); step 9 (supervision) will add to it. Its records
 # carry route 'tick' and request number 0; journalRoute and journalReq are put back afterwards, so the
 # requests keep counting up.
 function Invoke-MachineTick {
@@ -3468,7 +3568,9 @@ function Invoke-MachineTick {
     try {
         $script:journalRoute = "tick"
         $script:journalReq = [long]0
-        # Nothing yet: see the comment above.
+        # Plan step 8: take in the boards' reports every pass, so the OS buffer does not fill while the
+        # server is idle. A busy wait does not reach here (see the listener's residuals above).
+        [void](Receive-BoardReports)
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {
@@ -3647,6 +3749,12 @@ while ($listener.IsListening) {
                     feeders = 80
                 }
                 Send-Json $info
+                continue
+            }
+
+            # 2b. API: board reports (plan step 8). Read-only: the listener's state and the newest report per source.
+            if ($urlPath -eq "/api/board-reports") {
+                Send-Json (Get-BoardReportStatus)
                 continue
             }
 

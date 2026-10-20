@@ -174,6 +174,8 @@ function Send-Head-Udp([string]$c) {
     return $true
 }
 function Read-HeadReport { if ($script:simHeadReplies.Count) { return $script:simHeadReplies.Dequeue() } return $null }
+# The real listener would bind UDP 6666 on the test machine; the reset's replies come from the queue above.
+function Start-ReportListener { return $true }
 # The head board answers unless a case says otherwise (no ping leaves this test).
 function Get-HeadBoardProblem { if ($sim.headDown) { return "the head board does not answer (simulated)" }; return "" }
 function Send-Gantry-Udp([string]$c) { [void]$sim.log.Add("GANTRY:$c"); return $true }

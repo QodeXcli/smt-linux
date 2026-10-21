@@ -844,6 +844,27 @@ sample = {"Machine is DISARMED - arm first": "arm_gate", "ZMC not connected": "z
           "The Y profile was not written: ZMC not answering: DECEL=5 got no return code. No MOVE was sent, and no target was recorded.": "zmc_down",
           "The Y MOVE was not sent: ZMC refused BASE(1) (rc 1). Both axes were cancelled, and CANCEL's answer is not read. The X axis may have moved before that CANCEL, so its position was not confirmed. The target was not recorded.": "zmc_refused",
           "Something nobody wrote yet": "refusal_other"}
+# Production-cycle plan step 13 (CLASSIFIER_VERSION 11): every text the Z belief, the Z-down gate, the board gate and the Z timing
+# measurement can send, grouped as the server's texts say. Each is a text the server builds, copied as it reads.
+sample13 = {
+          "Gantry moving - Z down waits for it to stop. Nothing was sent.": "gantry_state",
+          "ZMC not connected - Z down waits until the gantry's state can be read. Nothing was sent.": "zmc_down",
+          "Feeder stroke still running - Z down waits until it has finished. Nothing was sent.": "z_down_wait",
+          "Nozzle down: 3 (33 mm) - the feeders, the conveyor, the clamp and the rail wait until every nozzle is raised. Nothing was sent.": "nozzle_down",
+          "Nozzle down: 3 (raise not sent, last height 33 mm) - raise it before moving the gantry more than 2 mm": "nozzle_down",
+          "Nozzle down: 3 (moving, 0 mm) - raise it before moving the gantry more than 2 mm in total (1.5 mm already moved since then)": "nozzle_down",
+          "Z timing refused: nozzle 13 is not fitted. Nothing was sent.": "z_timing",
+          "Z timing refused: nozzle 2 has no known height, because it has not been homed. Reset first. Nothing was sent.": "z_timing",
+          "Z timing refused: the depth must be above 0 and no deeper than 42 mm. Nothing was sent.": "z_timing",
+          "Z timing refused: this PC does not hear the boards' reports on UDP 6666, so the head board's answers would not be seen. Nothing was sent.": "z_timing",
+          "Z timing refused: the gantry is moving, or its state cannot be read. Nothing was sent.": "z_timing",
+          "Z timing stopped: the Z frame did not leave this PC, so nothing was timed. Nothing more was sent.": "z_timing",
+          "Z timing stopped half-way: the nozzle was left at 3.3 mm, not raised. Head board command not delivered: x. Nothing was sent.": "z_timing",
+          "A STOP is being carried out - nothing was sent.": "stop_pending",
+          "A STOP halted the machine - arm again before anything is switched on or moved. Nothing was sent.": "stop_halted"}
+got13 = {t: js.classify_refusal(t) for t in sample13}
+check("the step-13 texts group as the server means them (the Z belief, the gates and the measurement)", got13 == sample13,
+      {t: c for t, c in got13.items() if sample13[t] != c})
 got = {t: js.classify_refusal(t) for t in sample}
 check("the refusal groups are the ones meant, and an unknown text keeps refusal_other", got == sample,
       {t: c for t, c in got.items() if sample[t] != c})
@@ -968,7 +989,7 @@ js.reclassify(conn)
 # (zmc_refused, stop_pending and stop_halted, and the move_timeout text) made it 10.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 10)
+      and js.CLASSIFIER_VERSION == 11)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1048,7 +1069,7 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "10", changed8)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "11", changed8)
 conn.close()
 
 # ==========================================================================================

@@ -1473,6 +1473,22 @@
     <div class="nozzles-grid" id="nozzlesGridContainer">
     </div>
 
+    <!-- Z as a labelled belief, and the timing measurement (production-cycle plan step 13). The height shown is what this
+         server COMMANDED: the head board reports no height, so nothing here reads a lift's position. The measurement changes
+         no model value. Z stays open loop. -->
+    <div class="card" id="zTimingCard">
+      <div class="card-hd"><h2>ارتفاع Z و زمان حرکت</h2><span class="note" id="zBeliefLabel"></span></div>
+      <div class="warn-note">⚠ ارتفاع نازل‌ها فقط همان چیزی است که این سرور فرمان داده؛ برد هد ارتفاع خود را گزارش نمی‌کند. Z همچنان حلقهٔ باز است: اگر فرمانی به برد نرسیده باشد، این باور غلط می‌ماند و هیچ‌چیز آن را نمی‌بیند.</div>
+      <div id="zBeliefBox"></div>
+      <div class="toolbar">
+        <label>نازل <select id="zTimingNozzle"></select></label>
+        <label>عمق (mm) <input id="zTimingMm" type="number" step="0.1" value="5" style="width:90px"></label>
+        <button data-motion class="btn btn-primary" onclick="zTimingMeasure()">اندازه‌گیری زمان Z</button>
+      </div>
+      <div class="rx-sub" id="zTimingStatus"></div>
+      <div id="zTimingOut"></div>
+    </div>
+
     <!-- What the vendor boards reported on UDP 6666 (production-cycle plan step 8). A record only:
          nothing here sends anything, and nothing is decided from it. -->
     <div class="card" id="boardReportsCard">
@@ -2126,7 +2142,32 @@ const REFUSAL_CODE_FA = {
   // refused with one of these and nothing is sent. A close is never refused.
   stop_pending: 'یک STOP هنوز در حال اجراست و این فرمان فرستاده نشد. پس از پایان آن، دوباره ARM کنید و فرمان را بدهید.',
   stop_halted: 'ماشین با STOP متوقف شده است و تا ARM دوباره هیچ خروجی روشن یا حرکتی فرستاده نمی‌شود. این فرمان فرستاده نشد؛ دوباره ARM کنید.',
+  // Production-cycle plan step 13: a Z DOWN waits for the gantry to stop and for a feeder stroke to finish, and a nozzle believed
+  // below clear holds the feeders, the conveyor, the clamp and the rail. Nothing is sent in either case. A Z UP is not refused by
+  // the gantry or the feeder rules; it waits only for a STOP (stop_pending, stop_halted).
+  z_down_gantry_moving: 'پایین رفتن Z قفل است، چون گانتری هنوز در حرکت است. نازل پایین نرفت و هیچ فرمانی فرستاده نشد. پس از توقف گانتری دوباره بزنید؛ بالا بردن نازل با این قاعده قفل نمی‌شود.',
+  z_down_no_gantry_state: 'پایین رفتن Z قفل است، چون این سرور وضعیت گانتری را از کنترلر ZMC نمی‌خواند. هیچ فرمانی فرستاده نشد. اول اتصال ZMC را برقرار کنید.',
+  z_down_feeder_stroke: 'پایین رفتن Z قفل است، چون یک حرکت فیدر هنوز در جریان است و نازل ممکن است داخل فیدر برود. هیچ فرمانی فرستاده نشد. پس از پایان حرکت فیدر دوباره بزنید.',
+  nozzle_down_board: 'فیدر، نوار، گیره یا ریل حرکت نمی‌کند، چون یک نازل هنوز پایین است و ممکن است از روی آن کشیده شود. هیچ فرمانی فرستاده نشد. نازل‌ها را بالا ببرید.',
+  // The measurement of a Z move's timing (GET /api/head/z-timing): refused before anything is sent, with its reason.
+  z_timing_nozzle: 'این نازل روی دستگاه نصب نیست؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد.',
+  z_timing_not_homed: 'ارتفاع این نازل معلوم نیست، چون هنوز Home نشده است؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد. اول ریست کنید.',
+  z_timing_depth: 'عمق اندازه‌گیری باید از ارتفاع فعلی نازل پایین‌تر و نه بیشتر از حد مجاز پایین رفتن باشد؛ هیچ فرمانی فرستاده نشد.',
+  z_timing_not_heard: 'این سرور گزارش‌های برد هد را روی پورت 6666 نمی‌شنود، پس پاسخ برد هد دیده نمی‌شود؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد.',
+  z_timing_gantry_busy: 'گانتری در حرکت است یا وضعیتش خوانده نمی‌شود؛ اندازه‌گیری انجام نشد و هیچ فرمانی فرستاده نشد. پس از توقف گانتری دوباره بزنید.',
+  // The frame did not leave this PC, so the head board was never asked: nothing was timed and the up stroke was not sent.
+  z_timing_not_sent: 'فرمان Z از این کامپیوتر به برد هد فرستاده نشد، پس نه حرکتی دیده شد و نه زمانی اندازه‌گیری شد. ارتفاع نازل را با چشم ببینید؛ ممکن است پایین مانده باشد.',
 };
+
+// The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
+// are the server's own words for a held nozzle; the numbers and "mm" are kept as the server wrote them. Hoisted, so REFUSAL_FA can use it.
+function nozzleListFa(list) {
+  return String(list)
+    .replace('raise not sent', 'بالا بردن فرستاده نشد')
+    .replace('last height', 'ارتفاع پیشین')
+    .replace('unknown height', 'ارتفاع نامعلوم')
+    .replace('moving', 'در حرکت');
+}
 
 // Who sent a report: decided by its source address, never by what it says.
 const BOARD_FA = { head: 'برد هد', gantry: 'برد گانتری', foreign: 'فرستندهٔ دیگر', listener: 'شنوندهٔ پورت 6666' };
@@ -2316,7 +2357,16 @@ const REFUSAL_FA = [
   [/The reset command 101w did not leave this PC/, () => REFUSAL_CODE_FA.head_reset_not_sent],
   [/cannot hear the boards' reports/, () => REFUSAL_CODE_FA.board_reports_unbound],
   [/Reset stopped before the gantry moved\. Nozzle down: ([^-]+?) - /, (msg) => `ریست قبل از حرکت گانتری متوقف شد: نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین فرستاده شده بود و ریست هد بالا رفتنش را ندید. با چشم ببینید؛ اگر پایین است با «▲ بالا» بالایش ببرید، اگر بالاست «✓ نازل‌ها بالا هستند» را بزنید. بعد دوباره «⟲ ریست».`],
-  [/Nozzle down: ([^-]+?) - raise it/, (msg) => `نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین است. گانتری با نازل پایین بیشتر از ${(machineState.motion_cfg || {}).travel_jog_mm || 2} میلی‌متر حرکت نمی‌کند، چون نازل از روی فیدر یا برد کشیده می‌شود. اول نازل را بالا ببرید.`],
+  [/Nozzle down: ([^-]+?) - raise it/, (msg) => `نازل ${nozzleListFa(/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim())} پایین است. گانتری با نازل پایین بیشتر از ${(machineState.motion_cfg || {}).travel_jog_mm || 2} میلی‌متر حرکت نمی‌کند، چون نازل از روی فیدر یا برد کشیده می‌شود. اول نازل را بالا ببرید.`],
+  // Plan step 13: the same gates for a caller that sends no code (Move-NozzleZ's text, the measurement's texts).
+  [/^Gantry moving - Z down waits/, () => REFUSAL_CODE_FA.z_down_gantry_moving],
+  [/^Feeder stroke still running - Z down waits/, () => REFUSAL_CODE_FA.z_down_feeder_stroke],
+  [/^Nozzle down: .* - the feeders, the conveyor, the clamp and the rail wait/, () => REFUSAL_CODE_FA.nozzle_down_board],
+  [/^Z timing refused: the gantry is moving/, () => REFUSAL_CODE_FA.z_timing_gantry_busy],
+  [/^Z timing stopped half-way/, 'اندازه‌گیری زمان Z نیمه‌کاره ماند: نازل پایین مانده و بالا نرفته است. متن انگلیسی پایین را بخوانید و نازل را با چشم ببینید.'],
+  [/^Z timing refused: this PC does not hear/, () => REFUSAL_CODE_FA.z_timing_not_heard],
+  [/^Z timing stopped: the Z frame did not leave/, () => REFUSAL_CODE_FA.z_timing_not_sent],
+  [/^Z timing (refused|stopped)/, 'اندازه‌گیری زمان Z انجام نشد؛ علت در پیغام انگلیسی پایین است. هیچ زمانی ثبت نشد.'],
   [/Speed setting refused/, 'این سرعت یا شتاب خارج از محدودهٔ مجاز است. حدها در پیغام انگلیسی پایین آمده‌اند.'],
   [/did not report its reset/, 'برد هد پایان ریست خود را گزارش نکرد. آدرس 192.168.2.106 باید روی پورت Ethernet 2 کامپیوتر باشد، چون برد گزارش‌هایش را به آن می‌فرستد.'],
   [/did not reach its home sensor in the last head reset/, 'این نازل در آخرین ریست هد به سنسور بالای خود نرسید، پس ارتفاعش معلوم نیست. تا دوباره Home نشود فقط بالا می‌رود.'],
@@ -3590,6 +3640,94 @@ async function adjustRailWidth(sign) {
 }
 
 // --- UI Updates ---
+// --- Z as a labelled belief, and the Z timing measurement (production-cycle plan step 13) ----------------------------
+// The heights shown are what this server COMMANDED (z_belief): the head board reports no height, so nothing here reads a
+// lift's position. "Believed down" is the server's word. The timing model is 'assumed' until it is measured.
+function zPulsesPerMm() { return ((machineState.z_cfg || {}).z_pulses_per_mm) || 100; }
+
+function renderZBelief(s) {
+  const sel = document.getElementById('zTimingNozzle');
+  if (sel && sel.options.length === 0) {
+    for (let i = 1; i <= NOZZLE_COUNT; i++) {
+      const o = document.createElement('option');
+      o.value = String(i);
+      o.textContent = String(i);
+      sel.appendChild(o);
+    }
+  }
+  const b = s && s.z_belief;
+  const box = document.getElementById('zBeliefBox');
+  const lab = document.getElementById('zBeliefLabel');
+  if (!b || !box) return;
+  // The label is Persian, built here from the server's timing source. The server's own English label ('Z: timed belief
+  // (assumed)') is kept in the title, so it is one hover away, and it is set as text, never as HTML.
+  const srcFa = b.timing_source === 'assumed' ? 'فرضی، هنوز اندازه‌گیری نشده' : String(b.timing_source || 'نامعلوم');
+  if (lab) { lab.textContent = 'باور Z بر پایهٔ فرمان (مدل زمان: ' + srcFa + ')'; lab.title = b.text || ''; }
+  const per = Number(b.pulses_per_mm) || zPulsesPerMm();
+  const rows = (b.nozzles || []).map(r => {
+    const mm = (Number(r.cmd_steps) || 0) / per;
+    const left = Number(r.busy_ms_left) || 0;
+    // held: a move whose frame did not leave this PC still holds the nozzle (the server's word, shown as its reason).
+    const downText = r.believed_down ? (r.held ? 'بله، چون بالا بردن فرستاده نشد' : 'بله') : 'خیر';
+    return '<tr><td><span class="num">' + esc(r.nozzle) + '</span></td>' +
+      '<td><span class="num">' + esc(mm.toFixed(1)) + '</span> mm</td>' +
+      '<td>' + (left > 0 ? '<span class="num">' + esc(left) + '</span> ms' : '—') + '</td>' +
+      '<td>' + esc(downText) + '</td></tr>';
+  }).join('');
+  const travel = Number(b.gantry_travel_since_clear_mm) || 0;
+  const jog = (machineState.motion_cfg || {}).travel_jog_mm || 2;
+  const model = b.timing_source === 'assumed'
+    ? 'مدل زمان فرضی است و هنوز اندازه‌گیری نشده است.'
+    : 'مدل زمان از اندازه‌گیری گرفته شده است: ' + esc(b.timing_source) + '.';
+  box.innerHTML =
+    '<p class="rx-sub">ارتفاع هر نازل فرمانی است که این سرور فرستاده (باور). ' + model + '</p>' +
+    '<div class="tbl-host"><table class="rx-zlog"><thead><tr><th>نازل</th><th>فرمان داده‌شده</th>' +
+    '<th>مانده تا پایان حرکت</th><th>پایین در نظر گرفته می‌شود</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<p class="rx-sub">گانتری از وقتی نازلی پایین است: <span class="num">' + esc(travel.toFixed(1)) + '</span> mm حرکت کرده' +
+    ' (حد مجاز: <span class="num">' + esc(jog) + '</span> mm در مجموع).</p>';
+}
+
+// The last measurement (z_timing_last): its summary, and for each stroke the head board's first report after the command.
+function renderZTiming(s) {
+  const out = document.getElementById('zTimingOut');
+  const z = s && s.z_timing_last;
+  if (!out || !z) return;
+  // One stroke, in Persian: its first report after the command (in ms), its size against the command's, and the window it was
+  // timed in. The report's sign is shown as the head board sent it and is not compared (the convention is unverified).
+  const stroke = (label, st) => {
+    if (!st) return '';
+    let got;
+    if (st.first_after_ms === null || st.first_after_ms === undefined) {
+      const secs = Math.round((Number(st.window_ms) || 3000) / 100) / 10;
+      got = 'گزارشی در <span class="num">' + esc(secs) + '</span> ثانیه نرسید';
+    } else {
+      got = 'اولین گزارش پس از <span class="num">' + esc(st.first_after_ms) + '</span> ms: z,<span class="num">' +
+        esc(st.first_pulses) + '</span>,s، اندازهٔ آن ' + (st.matches ? 'برابر با فرمان است' : 'با فرمان برابر نیست') +
+        ' (فرمان <span class="num">' + esc(st.commanded_pulses) + '</span> پالس)';
+    }
+    return '<tr><td>' + esc(label) + '</td><td>' + got + '</td></tr>';
+  };
+  const timingSrc = z.timing && z.timing.source;
+  const modelFa = timingSrc === 'assumed' ? 'مدل زمان هنوز فرضی است و تغییری نکرد.' : 'مدل زمان: ' + esc(timingSrc || 'نامعلوم') + '، تغییری نکرد.';
+  out.innerHTML = '<p class="rx-sub" title="' + esc(z.summary || '') + '">اندازه‌گیری نازل <span class="num">' + esc(z.nozzle) +
+    '</span> تا عمق <span class="num">' + esc(z.mm) + '</span> میلی‌متر انجام شد. ' + modelFa + '</p>' +
+    '<div class="tbl-host"><table class="rx-zlog"><thead><tr><th>حرکت</th><th>گزارش برد هد</th></tr></thead><tbody>' +
+    stroke('پایین', z.down) + stroke('بالا', z.up) + '</tbody></table></div>' +
+    '<p class="rx-sub">علامت گزارش‌های برد هد بررسی نمی‌شود، چون قرارداد علامت آن هنوز تأیید نشده است؛ فقط اندازه‌شان مقایسه می‌شود.</p>';
+}
+
+// The measurement: a stroke down to the depth and back up. The server answers with the state; api() renders it.
+async function zTimingMeasure() {
+  const sel = document.getElementById('zTimingNozzle');
+  const inp = document.getElementById('zTimingMm');
+  const st = document.getElementById('zTimingStatus');
+  const n = sel ? sel.value : '';
+  const mm = inp ? inp.value : '';
+  if (st) st.textContent = 'اندازه‌گیری در حال انجام است؛ بسته به عمق، چند ثانیه تا حدود ده ثانیه طول می‌کشد. دکمهٔ STOP همچنان کار می‌کند.';
+  const data = await api('/api/head/z-timing?nozzle=' + encodeURIComponent(n) + '&mm=' + encodeURIComponent(mm));
+  if (st) st.textContent = (data && !data.error) ? 'اندازه‌گیری تمام شد.' : '';
+}
+
 function updateUI(s) {
   try {
     const hb = document.getElementById('homeBlockers');
@@ -3663,6 +3801,8 @@ function updateUI(s) {
   }
 
   renderNozzleCards(s);
+  renderZBelief(s);
+  renderZTiming(s);
   drawRadar();
 }
 

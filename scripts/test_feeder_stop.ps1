@@ -43,7 +43,8 @@ $top = $ast.EndBlock.Statements
 $A = [System.Management.Automation.Language.AssignmentStatementAst]
 $F = [System.Management.Automation.Language.FunctionDefinitionAst]
 $I = [System.Management.Automation.Language.IfStatementAst]
-$want = 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Test-FeederAtRest', 'Invoke-Arm', 'Write-Journal', 'Add-JournalCount'
+# Plan step 13: the advance handler now refuses while a nozzle is believed down (Get-NozzleDownBoardRefusal), and that gate reads these.
+$want = 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Test-FeederAtRest', 'Invoke-Arm', 'Write-Journal', 'Add-JournalCount', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown', 'Get-MonoMs'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 # The feeder block's own assignments: those before the journal is handed its state.
@@ -89,8 +90,11 @@ $rxHandle = $rxShell.BeginInvoke()
 
 $GantryIp = "127.0.0.1"
 $controllerConnected = $false; $zmcHandle = [IntPtr]::Zero
-$machineState = @{ armed = $false; armed_by = ""; gantry_enabled = $false; last = "" }
+$machineState = @{ armed = $false; armed_by = ""; gantry_enabled = $false; last = ""; z_heights = @{} }
 $gantryCfg = @{ y2_direction_verified = $false }
+# Plan step 13: the nozzle gate's configuration. No nozzle is commanded below clear here, so the gate lets every feed through.
+$headCfg = @{ nozzle_count = 8; z_pulses_per_mm = 100 }
+$motionCfg = @{ z_travel_clear_mm = 10; travel_jog_mm = 2 }
 . ([scriptblock]::Create($defs))
 . ([scriptblock]::Create((($feederAsts | ForEach-Object { $_.Extent.Text }) -join "`n")))
 $feederSync.gantryIp = $GantryIp

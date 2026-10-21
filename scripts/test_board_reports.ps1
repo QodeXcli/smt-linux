@@ -140,6 +140,20 @@ function Send-Head-Udp([string]$cmd) {
 $script:gantrySlowMs = 0
 function Send-Gantry-Udp([string]$cmd) { [void]$script:frames.Add("GANTRY:" + $cmd); if ($script:gantrySlowMs -gt 0) { [System.Threading.Thread]::Sleep($script:gantrySlowMs) }; return $true }
 function Zmc-Exec([string]$cmd) { [void]$script:frames.Add("ZMC:" + $cmd); return "" }
+# Plan step 13: a Z DOWN is refused unless the ZMC is connected and the gantry is idle (Get-NozzleZDownRefusal). The Z-log
+# checks are about what is logged, not about that gate, so their Move-NozzleZ calls go through Invoke-ZMoveIdle, which
+# makes the controller connected and the gantry idle for that one call and no other. Test-AxesIdle's real answer reads
+# ?IDLE through Zmc-Exec, which would add frames to $script:frames, so the stand-in answers without it. Every other check
+# keeps the unconnected fixture it had. The checks themselves are unchanged.
+$axesIdleReal = (Get-Item function:Test-AxesIdle).ScriptBlock
+$script:idleForZ = $false
+function Test-AxesIdle { if ($script:idleForZ) { return $true }; return (& $axesIdleReal) }
+function Invoke-ZMoveIdle([int]$noz, [int]$steps) {
+    $was = $script:controllerConnected
+    $script:controllerConnected = $true; $script:idleForZ = $true
+    try { return (Move-NozzleZ $noz $steps) }
+    finally { $script:controllerConnected = $was; $script:idleForZ = $false }
+}
 function Add-FeederStroke([int]$fd, [int]$intervalMs) { [void]$script:frames.Add("FEEDER:" + $fd); return $true }
 function Clear-FeederQueue($failed) { return @() }
 function Get-HeadBoardProblem { return "" }
@@ -545,7 +559,7 @@ Send-From $HeadIp 'z,700,s'
 [void](Wait-Until { (Peek 'head').Count -ge 1 })
 Update-BoardReports
 Check ([long]$zLogUnpaired -eq 1 -and $zLog.Count -eq 0) "(11) a z,<pulses>,s with no Z command before it is counted as unpaired"
-$mv = @(Move-NozzleZ 3 200)
+$mv = @(Invoke-ZMoveIdle 3 200)
 $c1 = $zLog | Select-Object -Last 1
 Check ($mv.Count -eq 1 -and $mv[0] -eq "" -and $zLog.Count -eq 1 -and $c1.nozzle -eq 3 -and $c1.steps -eq 200 -and $c1.target -eq 200 -and $c1.cmd -eq ($script:frames[0] -replace '^HEAD:', '') -and $c1.mono_ms -gt 0) "(11) Move-NozzleZ answers one string and logs {nozzle 3, steps 200, target 200, its frame, mono_ms}" ("cmd=$($c1.cmd) frames=$($script:frames -join ' ')")
 $h0 = N 'head'
@@ -555,7 +569,7 @@ Update-BoardReports
 $zl = Get-ZLog
 $cmd0 = $zl.commands[0]
 Check ($zl.commands.Count -eq 1 -and $cmd0.reports.Count -eq 2 -and $cmd0.reports[0].kind -eq 'z_pos' -and $cmd0.reports[0].pulses -eq 800 -and $cmd0.reports[0].after_ms -ge 0 -and $cmd0.reports[1].text -eq 'D') "(11) the head's z,800,s and D are paired with that command; the gantry's z,900,s is not" ("reports: " + (($cmd0.reports | ForEach-Object { $_.text }) -join ','))
-$mv2 = @(Move-NozzleZ 3 -100)
+$mv2 = @(Invoke-ZMoveIdle 3 -100)
 $h0 = N 'head'
 Send-From $HeadIp 'z,100,s'
 [void](Wait-Until { (N 'head') -ge $h0 + 1 })
@@ -563,7 +577,7 @@ Update-BoardReports
 $zl = Get-ZLog
 Check ($mv2.Count -eq 1 -and $zl.commands.Count -eq 2 -and $zl.commands[0].steps -eq -100 -and $zl.commands[0].reports.Count -eq 1 -and $zl.commands[0].reports[0].pulses -eq 100 -and $zl.commands[1].reports.Count -eq 2) "(11) a later report pairs with the newest command before it, not an older one"
 $script:headSendOk = $false
-$mv3 = @(Move-NozzleZ 3 50)
+$mv3 = @(Invoke-ZMoveIdle 3 50)
 $script:headSendOk = $true
 Check ($mv3.Count -eq 1 -and $zLog.Count -eq 2) "(11) a Z frame that did not leave this PC is not logged"
 Check ($zl.note -like "*by time only*nothing is decided from it*" -and $zl.unpaired -eq 1) "(11) the log says the pairing is by time only and nothing is decided from it"
@@ -596,12 +610,12 @@ Check ($raJson -and $raJson -like '*"recent":*' -and $raJson -like '*"text":"z,1
 Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
 $machineState.z_heights["z_3"] = 0
-$mvA = @(Move-NozzleZ 3 100)
+$mvA = @(Invoke-ZMoveIdle 3 100)
 $h0 = N 'head'
 Send-From $HeadIp 'z,111,s'
 $queued = Wait-Until { @(Peek 'head' | Where-Object { $_.text -eq 'z,111,s' }).Count -ge 1 }
 [System.Threading.Thread]::Sleep(200)
-$mvB = @(Move-NozzleZ 3 -50)
+$mvB = @(Invoke-ZMoveIdle 3 -50)
 $stillQueued = @(Peek 'head' | Where-Object { $_.text -eq 'z,111,s' }).Count -eq 1
 Update-BoardReports
 $zt = Get-ZLog
@@ -615,7 +629,7 @@ Check ($null -ne $repA -and [double]$repA.after_ms -ge 0 -and [double]$repA.afte
 Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
 $machineState.z_heights["z_3"] = 0
-[void](Move-NozzleZ 3 100)
+[void](Invoke-ZMoveIdle 3 100)
 $script:frames.Clear()
 $script:gantrySlowMs = 30
 $tS0 = Get-MonoMs
@@ -807,11 +821,11 @@ Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
 $machineState.z_homed = $true; $machineState.z_unhomed = @()
 $machineState.z_heights["z_3"] = 500
-[void](Move-NozzleZ 3 -100)
+[void](Invoke-ZMoveIdle 3 -100)
 $zFrame100 = { param([int]$steps) return ("00" + ($steps * $headCfg.z_down_sign) + $nozzleLetters[3].ToUpper()) }
 $script:replyTo = (& $zFrame100 100)
 $script:replyText = 'z,444,s'
-$mvR = @(Move-NozzleZ 3 100)
+$mvR = @(Invoke-ZMoveIdle 3 100)
 $script:replyTo = $null
 Update-BoardReports
 $zr = Get-ZLog
@@ -883,7 +897,7 @@ Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
 $machineState.z_homed = $true; $machineState.z_unhomed = @()
 $machineState.z_heights["z_3"] = 300
-[void](Move-NozzleZ 3 50)
+[void](Invoke-ZMoveIdle 3 50)
 $script:replyTo = '106r'
 $script:replyText = 'z,888,s'
 Send-StopBoardFrames (New-StopRecord)

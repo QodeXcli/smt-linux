@@ -359,6 +359,9 @@ Check-Run "sensor check, light-ON" @{ xStart = 300; yStart = 250; darkOn = $fals
 # 2026-10-18: the bottom-camera move recorded nozzles 2, 5 and 8 as 6 mm down with the head
 # board's port down. Move-NozzleZ itself must refuse, so no caller can record a height unsent.
 function Nozzle-Run([string]$name, [bool]$headDown, [scriptblock]$expect) {
+    # A feeder halt that an earlier case's STOP left is cleared as Invoke-Arm clears it (plan step 13): these cases test the head
+    # board's answers, and the STOP gate has its own cases in scripts/test_interlocks.ps1.
+    $feederSync.halt = $false
     $script:sim = New-Sim @{ xStart = 300; yStart = 250; headDown = $headDown }
     $machineState.z_homed = $true; $machineState.z_heights["z_2"] = 0
     $why = Move-NozzleZ 2 600
@@ -372,6 +375,7 @@ Nozzle-Run "nozzle Z with the head board silent: refused, not recorded" $true { 
 
 # A nozzle whose home sensor does not report in the head reset (nozzle 2 on 2026-10-18): Reset
 # names it, it may move up (with no top bound to refuse it) but never down; the others move.
+$feederSync.halt = $false
 $script:sim = New-Sim @{ xStart = 300; yStart = 250; missingZ = @(2) }
 $machineState.z_homed = $false; $machineState.z_unhomed = @()
 $hi = Invoke-HeadInit 5

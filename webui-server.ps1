@@ -1958,7 +1958,13 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
         # earlier reset, or a late P, is no answer to this one, and taking it as one would mark every nozzle homed and
         # at the top while none had moved.
         if ($sent101w) {
-            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+                if ($homed.ContainsKey($n)) {
+                    $machineState.z_heights["z_$n"] = 0
+                    # Plan step 13: the home sensor puts this nozzle at the top, which supersedes the hold an unsent move put on it.
+                    Set-NozzleZBeliefSuperseded $n
+                }
+            }
             $machineState.z_unhomed = $missing
             if ($homed.Count -gt 0) { $machineState.z_homed = $true }
         }
@@ -2921,6 +2927,19 @@ $motionCfg = @{
     # default written back by the sync, and is not loaded.
     set_by_operator = $false
 }
+# Z timing model (production-cycle plan step 13): how long a nozzle's Z move is BELIEVED to take, in ms:
+# base_ms + ms_per_mm x |mm|. 300 ms and 100 ms/mm are the figures vision_session.py (141-143) already
+# assumes. source stays 'assumed' until hamed sets a measured value (the measurement is
+# /api/head/z-timing); the model is read from cycle.json once plan step 15 exists. window_ms is how long
+# each stroke's head reports are timed, at least; a stroke is timed for its predicted time plus margin_ms when that is
+# longer (Invoke-ZTimingStroke), so the next stroke is never sent while the belief still holds this one busy. ⚠ Z is open
+# loop: the head board reports z,<pulses>,s on its own schedule, a stall or a lost datagram leaves the belief wrong, and in
+# timed mode nothing detects it.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring
+# (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and the effect of 106r on a
+# Z lift is unproven.
+$zTimingCfg = @{ base_ms = 300.0; ms_per_mm = 100.0; source = 'assumed'; window_ms = 3000.0; margin_ms = 1000.0 }
 $motionLevels = @(
     @{ level = 1; x_speed = 500; x_accel = 3000; x_decel = 4000; y_speed = 200; y_accel = 1000; y_decel = 2000; sramp_ms = 50 },
     @{ level = 2; x_speed = 700; x_accel = 5000; x_decel = 6000; y_speed = 400; y_accel = 2500; y_decel = 3000; sramp_ms = 40 },
@@ -3380,6 +3399,16 @@ $machineState = [hashtable]::Synchronized(@{
     # measured R angle is referred to. ⚠ What was SENT, not what the board did.
     r_steps = @{}
     z_heights = @{}
+    # Plan step 13: the belief about each nozzle's Z, per nozzle as z_<n> = {cmd_steps, cmd_ms, busy_until_ms,
+    # from_steps, source 'commanded', left, superseded}: what was COMMANDED and when, never a head report. left says
+    # whether the move's frame left this PC; a move that did not leave holds its nozzle at from_steps until the operator's
+    # zero or a head reset that homed it supersedes that (Set-NozzleZBeliefSuperseded). gantry travel
+    # counted since a nozzle went below clear (Add-GantryTravelSinceClear); z_belief is the status label
+    # (Get-ZBeliefStatus) and z_timing_last the last /api/head/z-timing result. None is written to a file.
+    z_state = @{}
+    gantry_travel_since_clear_mm = 0.0
+    z_belief = $null
+    z_timing_last = $null
     lights = @{ upper = $false; lower = $false }
     # Plan step 8: the listener on UDP 6666 and what each board last said, filled at every pass of
     # the main loop by Update-BoardReports. What a board SAID, never proof that anything moved.
@@ -3432,22 +3461,230 @@ function Get-ProductionCounters {
     return $c
 }
 
-# Why a gantry move of $moveMm may not run now, or "" when it may: a nozzle this server last
-# sent more than z_travel_clear_mm down would be dragged through whatever is under it (a
-# feeder, the board). Short moves (travel_jog_mm) stay allowed, for centring a nozzle that is
-# down on purpose. ⚠ It knows only what was COMMANDED: the head board reports no height, and a
-# stalled Z stepper that did not come up is recorded as up. Added 2026-10-18 with the faster
-# profiles - before it, nothing stopped a gantry move with a nozzle in a feeder.
-function Get-NozzleTravelProblem([double]$moveMm) {
-    if ([Math]::Abs($moveMm) -le $motionCfg.travel_jog_mm) { return "" }
+# ---- Production-cycle plan step 13: Z as a labelled belief, and the command-trust holes closed ------------------
+# A nozzle's height is what this server COMMANDED. The head board's z,<pulses>,s reports arrive on their own
+# schedule and are not read back into the belief. Each Z move also records when it was sent and how long it is
+# believed to take (busy_until_ms = now + base_ms + ms_per_mm x |mm|, $zTimingCfg). A nozzle still inside that
+# window counts as down: a Z-up that starts below clear is not finished when its frame has left. Before this step
+# the travel check trusted the height at the instant of the check, so a Z-up followed at once by a gantry move
+# was let through.
+#
+# Believed down, for one nozzle at time $now: commanded more than z_travel_clear_mm down, OR held unconfirmed (a move whose
+# frame did not leave this PC, and no superseding zero or head reset since: Set-NozzleZBelief), OR inside the busy window of
+# a move that started below clear (from_steps null, an unknown start, counts as below clear). Pure reads.
+#
+# A move whose frame did not leave is a belief that cannot be confirmed, so it holds the nozzle at the height it was at before
+# that move, for as long as nothing supersedes it. It is not a time window: a timed window would let the gantry move again while
+# the nozzle may still be down. A later move that LEAVES this PC does not lift the hold, because it starts from a height that
+# the unsent move may have left wrong: the earliest unconfirmed height is kept (held_from_steps). Review of 2026-10-21 found the
+# first version of this step replaced the record on any later move, so an unsent Z up from 33 mm and a sent 1 mm Z down read
+# as 1 mm, up, with the nozzle still at 33 mm. Only the operator's zero (Set-NozzleZBeliefSuperseded) or a head reset that homes
+# the nozzle (Invoke-HeadInit) supersedes the hold.
+#
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring
+# (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and
+# the effect of 106r on a Z lift is unproven. A nozzle whose height is unknown (not homed) is believed up here, as
+# before this step: that is an open decision, not a closed hole (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13).
+function Test-NozzleBelievedDown([int]$noz, [double]$now) {
     $lim = [int][Math]::Round($motionCfg.z_travel_clear_mm * $headCfg.z_pulses_per_mm)
-    $down = @()
+    if ([int]$machineState.z_heights["z_$noz"] -gt $lim) { return $true }
+    if ($null -eq $machineState.z_state) { return $false }
+    $zs = $machineState.z_state["z_$noz"]
+    if ($null -eq $zs) { return $false }
+    if ([bool]$zs.unconfirmed -and -not [bool]$zs.superseded) { return ($null -eq $zs.held_from_steps -or [int]$zs.held_from_steps -gt $lim) }
+    if ($null -eq $zs.busy_until_ms) { return $false }
+    if ($now -ge [double]$zs.busy_until_ms) { return $false }
+    return ($null -eq $zs.from_steps -or [int]$zs.from_steps -gt $lim)
+}
+
+# Whether any nozzle is believed down at $now (Test-NozzleBelievedDown). Pure.
+function Test-AnyNozzleBelievedDown([double]$now) {
     for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-        $h = [int]$machineState.z_heights["z_$n"]
-        if ($h -gt $lim) { $down += ("$n (" + [Math]::Round($h / $headCfg.z_pulses_per_mm, 1) + " mm)") }
+        if (Test-NozzleBelievedDown $n $now) { return $true }
     }
+    return $false
+}
+
+# The nozzles believed down at $now, as the texts the refusals name: "3 (33 mm)" when commanded below clear, "3 (moving, 0 mm)"
+# when only its busy window holds it down, and "3 (raise not sent, last height 33 mm)" when an unconfirmed move holds it (the
+# height shown is the earliest one before such a move, which the nozzle may still be at; a sent move after it does not change
+# that). Pure.
+function Get-BelievedDownNozzles([double]$now) {
+    $lim = [int][Math]::Round($motionCfg.z_travel_clear_mm * $headCfg.z_pulses_per_mm)
+    $out = New-Object System.Collections.ArrayList
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        if (-not (Test-NozzleBelievedDown $n $now)) { continue }
+        $h = [int]$machineState.z_heights["z_$n"]
+        $zs = $null
+        if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+        $mmText = [string][Math]::Round($h / $headCfg.z_pulses_per_mm, 1)
+        if ($h -gt $lim) { [void]$out.Add("$n (" + $mmText + " mm)") }
+        elseif ($null -ne $zs -and [bool]$zs.unconfirmed -and -not [bool]$zs.superseded) {
+            $lastText = "unknown height"
+            if ($null -ne $zs.held_from_steps) { $lastText = [string][Math]::Round([int]$zs.held_from_steps / $headCfg.z_pulses_per_mm, 1) + " mm" }
+            [void]$out.Add("$n (raise not sent, last height " + $lastText + ")")
+        }
+        else { [void]$out.Add("$n (moving, " + $mmText + " mm)") }
+    }
+    return @($out.ToArray())
+}
+
+# The gantry travel counted since any nozzle went below clear. It starts again at 0 when every nozzle is believed up:
+# called before a Z move that may take a nozzle down, and by the status answer, so it never counts a previous episode.
+function Reset-GantryTravelIfClear([double]$now) {
+    if (-not (Test-AnyNozzleBelievedDown $now)) { $machineState.gantry_travel_since_clear_mm = 0.0 }
+}
+
+# A gantry move that has been sent (or is about to be) while a nozzle is believed down adds its length, so the
+# travel_jog_mm allowance is a total since the nozzle went down, not a per-move figure. Nothing is counted while
+# every nozzle is believed up. The callers add the move they are sending, after their own checks and before the MOVE.
+function Add-GantryTravelSinceClear([double]$mm) {
+    $now = [double](Get-MonoMs)
+    if (-not (Test-AnyNozzleBelievedDown $now)) { return }
+    $machineState.gantry_travel_since_clear_mm = [double]$machineState.gantry_travel_since_clear_mm + [Math]::Abs($mm)
+}
+
+# The length of a gantry move in mm, from its two axis distances in mm: the straight line between its two positions. That is the
+# least travel between them, and the travel counted against the allowance is this Euclidean length. It was max(|dx|, |dy|)
+# before plan step 13's review: a 2 mm diagonal (2.83 mm of straight line) counted as 2 mm. It is a LOWER BOUND, not the path:
+# Start-GantryMoveTo issues the X and Y MOVEs separately, on their own profiles, and does not interpolate them, so the nozzle's
+# path can be longer (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13). Pure arithmetic.
+function Get-GantryMoveLengthMm([double]$dxMm, [double]$dyMm) {
+    return [Math]::Sqrt($dxMm * $dxMm + $dyMm * $dyMm)
+}
+
+# Why a gantry move of $moveMm may not run now, or "" when it may: a nozzle believed down would be dragged through
+# whatever is under it (a feeder, the board). A move that keeps the travel counted since a nozzle went down within
+# travel_jog_mm is allowed, for centring a nozzle that is down on purpose; step 13 makes that allowance a total,
+# where it was per move (a series of 2 mm jogs dragged a nozzle any distance). The texts keep their step-12 words:
+# the page and the journal match "Nozzle down: ... - raise it".
+# ⚠ It knows only what was COMMANDED and its busy windows: the head board reports no height, and a stalled Z stepper
+# that did not come up is recorded as up. Residuals as at Test-NozzleBelievedDown.
+function Get-NozzleTravelProblem([double]$moveMm) {
+    $now = [double](Get-MonoMs)
+    $down = @(Get-BelievedDownNozzles $now)
     if ($down.Count -eq 0) { return "" }
-    return ("Nozzle down: " + ($down -join ", ") + " - raise it before moving the gantry more than " + $motionCfg.travel_jog_mm + " mm")
+    $used = [double]$machineState.gantry_travel_since_clear_mm
+    $jog = [double]$motionCfg.travel_jog_mm
+    if (($used + [Math]::Abs($moveMm)) -le ($jog + 0.000001)) { return "" }
+    $text = "Nozzle down: " + ($down -join ", ") + " - raise it before moving the gantry more than " + $motionCfg.travel_jog_mm + " mm"
+    if ($used -gt 0) { $text += " in total (" + [Math]::Round($used, 2) + " mm already moved since then)" }
+    return $text
+}
+
+# Records the Z move Move-NozzleZ has just commanded: the commanded height, when it was sent, and the busy window it
+# is believed to hold. The window is set whether or not the frame left this PC, because z_heights is set in that case
+# too (the open decision at Move-NozzleZ): the travel check then errs on the side of refusing. left says whether the
+# frame left, for the timing measurement. A frame that did not leave makes an unconfirmed hold (unconfirmed, held_from_steps): the
+# nozzle is held at the height it was at before that move (Test-NozzleBelievedDown) until the operator's zero or a head reset
+# supersedes it. A later move that leaves does not lift the hold: it keeps the earliest unconfirmed height (review of 2026-10-21;
+# the first version replaced the record and released the nozzle). ⚠ Residuals, unchanged (see Test-NozzleBelievedDown).
+function Set-NozzleZBelief([int]$noz, [int]$steps, [int]$fromSteps, [bool]$fromKnown, [int]$newSteps, [bool]$left) {
+    $now = [double](Get-MonoMs)
+    $mm = [Math]::Abs($steps) / [double]$headCfg.z_pulses_per_mm
+    $dur = 0.0
+    if ($null -ne $zTimingCfg) { $dur = [double]$zTimingCfg.base_ms + [double]$zTimingCfg.ms_per_mm * $mm }
+    $from = $null
+    if ($fromKnown) { $from = $fromSteps }
+    if ($null -eq $machineState.z_state) { $machineState.z_state = @{} }
+    $prev = $machineState.z_state["z_$noz"]
+    $held = [bool]($null -ne $prev -and [bool]$prev.unconfirmed -and -not [bool]$prev.superseded)
+    $unconfirmed = [bool]($held -or -not $left)
+    $holdFrom = $from
+    if ($held) { $holdFrom = $prev.held_from_steps }
+    $machineState.z_state["z_$noz"] = @{ cmd_steps = $newSteps; cmd_ms = $now; busy_until_ms = ($now + $dur); from_steps = $from; source = 'commanded'; left = $left; unconfirmed = $unconfirmed; held_from_steps = $holdFrom; superseded = $false }
+}
+
+# The operator's zero (/api/head/z-zero-here) and a head reset that homed a nozzle (Invoke-HeadInit) say where the nozzle is:
+# the top stop. They supersede the hold an unsent move put on that nozzle (Test-NozzleBelievedDown). The busy window of that
+# move is kept, so nothing is shortened: a timed hold is the timing model's, and only the unconfirmed hold is the operator's
+# or the home sensor's to lift. Null-safe; sends nothing.
+function Set-NozzleZBeliefSuperseded([int]$noz) {
+    if ($null -eq $machineState.z_state) { return }
+    $zs = $machineState.z_state["z_$noz"]
+    if ($null -ne $zs) { $zs.superseded = $true }
+}
+
+# The Z-down gate (plan step 13): a Z DOWN is refused while the gantry is moving, because the nozzle would go down
+# into a board that is still travelling, and while a feeder stroke has frames still queued (the planner's overlap rule,
+# smt-planner/src/overlap.rs, is symmetric: no nozzle may enter a feeder while it is being pulsed). A Z UP is never
+# refused by these rules. Null when the move may go on. A refusal sends nothing. Test-AxesIdle reads the ZMC; a machine
+# with no ZMC connection cannot read the gantry, so it refuses too.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing;
+# the effect of 106r on a Z lift is unproven. Open: a conveyor, clamp or rail command still moving the board is not
+# seen here (no completion is reported; docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13).
+function Get-NozzleZDownRefusal([int]$steps) {
+    if ($steps -le 0) { return $null }
+    if (-not $controllerConnected) { return (New-ActuatorRefusal "ZMC not connected - Z down waits until the gantry's state can be read. Nothing was sent." "z_down_no_gantry_state") }
+    if (-not (Test-AxesIdle)) { return (New-ActuatorRefusal "Gantry moving - Z down waits for it to stop. Nothing was sent." "z_down_gantry_moving") }
+    $feederBusy = $false
+    if ($null -ne $feederSync -and $null -ne $feederSync.queue) {
+        [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
+        try { $feederBusy = ($feederSync.queue.Count -gt 0) } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+    }
+    if ($feederBusy) { return (New-ActuatorRefusal "Feeder stroke still running - Z down waits until it has finished. Nothing was sent." "z_down_feeder_stroke") }
+    return $null
+}
+
+# The gate of every Z move (plan step 13, review of 2026-10-21): the STOP gate first, in BOTH directions, as step 12's
+# actuator rule has it (Get-StopRefusal: a STOP the second door accepted and not yet carried out, or a machine halted by a
+# STOP until ARM), then the Z-down gate for a move down. Null for a zero move (nothing to send). A refusal sends nothing.
+# A Z UP is refused under a STOP, which is a decision (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 13): the operator arms
+# again before a nozzle is raised after a STOP. The STOP's own frames are unchanged.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of
+# 106r on a Z lift is unproven, and a lift already moving when a STOP comes is not stopped by this gate (only its next move is refused).
+function Get-NozzleZMoveRefusal([int]$steps) {
+    if ($steps -eq 0) { return $null }
+    $sr = Get-StopRefusal
+    if ($null -ne $sr) { return $sr }
+    return (Get-NozzleZDownRefusal $steps)
+}
+
+# The feeders', conveyor's, clamp's and rail's gate (plan step 13): none of them moves while a nozzle is believed
+# down, because a feeder, the board or the rail can take the nozzle with it. Null when none is down. A refusal sends nothing.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing;
+# the effect of 106r on a Z lift is unproven.
+function Get-NozzleDownBoardRefusal {
+    $down = @(Get-BelievedDownNozzles ([double](Get-MonoMs)))
+    if ($down.Count -eq 0) { return $null }
+    return (New-ActuatorRefusal ("Nozzle down: " + ($down -join ", ") + " - the feeders, the conveyor, the clamp and the rail wait until every nozzle is raised. Nothing was sent.") "nozzle_down_board")
+}
+
+# The Z belief for the status answer (plan step 13): the label the page shows, and each nozzle's commanded height,
+# busy time left and whether it is believed down. The label carries the timing model's source, so it reads
+# 'timed belief (assumed)' until hamed sets a measured value. Reads only. Also resets the travel count when every
+# nozzle is believed up.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing,
+# so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-ZBeliefStatus {
+    $now = [double](Get-MonoMs)
+    Reset-GantryTravelIfClear $now
+    $src = 'unknown'
+    if ($null -ne $zTimingCfg -and $zTimingCfg.source) { $src = [string]$zTimingCfg.source }
+    $rows = New-Object System.Collections.ArrayList
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        $left = 0
+        $zs = $null
+        if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+        if ($null -ne $zs -and $null -ne $zs.busy_until_ms -and $now -lt [double]$zs.busy_until_ms) { $left = [int][Math]::Ceiling([double]$zs.busy_until_ms - $now) }
+        # frame_left: the last Z move's frame left this PC (false when none was recorded, or it did not leave). held: an unconfirmed
+        # move (one whose frame did not leave, since the last superseding zero or head reset) still holds this nozzle
+        # (Test-NozzleBelievedDown). A later move that leaves does not clear it.
+        $frameLeft = [bool]($null -ne $zs -and [bool]$zs.left)
+        $held = [bool]($null -ne $zs -and [bool]$zs.unconfirmed -and -not [bool]$zs.superseded)
+        [void]$rows.Add(@{ nozzle = $n; cmd_steps = [int]$machineState.z_heights["z_$n"]; busy_ms_left = $left; believed_down = [bool](Test-NozzleBelievedDown $n $now); frame_left = $frameLeft; held = $held; source = 'commanded' })
+    }
+    return @{
+        label = ("timed belief (" + $src + ")"); text = ("Z: timed belief (" + $src + ")")
+        source = 'commanded'; timing_source = $src; homed = [bool]$machineState.z_homed; pulses_per_mm = [double]$headCfg.z_pulses_per_mm
+        gantry_travel_since_clear_mm = [double]$machineState.gantry_travel_since_clear_mm
+        nozzles = @($rows.ToArray())
+    }
 }
 
 # Move one nozzle's Z by a relative step count (positive = DOWN), inside 0 (top) .. z_max_down_mm.
@@ -3458,6 +3695,15 @@ function Get-NozzleTravelProblem([double]$moveMm) {
 # monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
 # only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
 # height is a belief; and the effect of 106r on a Z lift is unproven.
+# Plan step 13: every Z move waits for a STOP to be carried out and for the machine to be armed again (Get-NozzleZMoveRefusal:
+# Get-StopRefusal in both directions), and a Z DOWN also waits while the gantry is moving or a feeder stroke is queued
+# (Get-NozzleZDownRefusal: z_down_gantry_moving, z_down_no_gantry_state or z_down_feeder_stroke; the routes /api/head/z and
+# /api/head/z-to send the same record with its code). After the height is recorded, the move's busy window is set
+# (Set-NozzleZBelief): a nozzle is believed down for it while the window lasts, if the move started below clear, and a move
+# whose frame did not leave holds the nozzle at its earlier height. A Z UP is never refused by the gantry or feeder rules.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; and the effect of 106r on a Z lift is unproven.
 function Move-NozzleZ([int]$noz, [int]$steps) {
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
@@ -3485,6 +3731,11 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     # above; it does NOT hold for a frame that fails in the send itself (the ⚠ after the send below).
     $why = Get-HeadBoardProblem
     if ($why) { return ("Head board command not delivered: " + $why + ".") }
+    # Plan step 13: every Z move waits for a STOP to be carried out (Get-StopRefusal, both directions), and a Z DOWN waits for
+    # the gantry and the feeders (Get-NozzleZDownRefusal). Nothing is sent and no height is recorded when it refuses. Checked
+    # here, not only in the routes: the bottom-camera route and the measurement's strokes call this function directly.
+    $zRefusal = Get-NozzleZMoveRefusal $steps
+    if ($null -ne $zRefusal) { return [string]$zRefusal.text }
     $letter = $nozzleLetters[$noz].ToUpper()
     $zFrame = "00" + ($steps * $headCfg.z_down_sign) + $letter
     # The Z log's stamp, read before the frame is handed to the network (Get-ZLogStamp).
@@ -3496,7 +3747,12 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     # lets the travel check pass a gantry move while the nozzle is down. Pre-existing at HEAD 23e5263. Changing it
     # changes the answer that scripts/test_event_log.ps1 locks, which is hamed's decision. Open:
     # docs/SAFETY-RESIDUALS.md, 2026-10-20 (step 8, review 3), "Decisions for hamed".
-    $machineState.z_heights["z_$noz"] = $(if ($known) { $target } else { 0 })
+    $newHeight = $(if ($known) { $target } else { 0 })
+    # Plan step 13: the travel count starts again only when no nozzle is believed down before this move (Reset-GantryTravelIfClear
+    # reads the beliefs before they change), and the move's busy window is recorded (Set-NozzleZBelief).
+    Reset-GantryTravelIfClear ([double](Get-MonoMs))
+    $machineState.z_heights["z_$noz"] = $newHeight
+    Set-NozzleZBelief $noz $steps $cur $known $newHeight $zSent
     # The Z log (plan step 8): the frame that was handed to the network, for /api/head/z-log to pair the head
     # board's z,<pulses>,s reports with. A record only; Move-NozzleZ still answers one string.
     if ($zSent) { try { Add-ZLogCommand $noz $steps $(if ($known) { $target } else { $null }) $zFrame $zStamp } catch { } }
@@ -3504,6 +3760,162 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     # board reports no height).
     if ($zSent -and $steps -gt 0) { Add-JournalCount ("nozzle:" + $noz) "z_down_cmd" }
     return ""
+}
+
+# ---- Production-cycle plan step 13: measuring Z timing (/api/head/z-timing) --------------------------------
+# A measurement makes two strokes through Move-NozzleZ, down to the depth and back up to the height the nozzle had. For
+# each stroke, every head report that arrives within window_ms of its command is timed from the command: the head
+# board's z,<pulses>,s after it, and whether that report equals the commanded height in pulses. Nothing here changes
+# the timing model ($zTimingCfg). The two Z moves do update the nozzle's belief (its busy window), as any Z move does, and
+# the nozzle ends where it started. It is a measurement of what the head board says, not a proof of where the lift is.
+# A STOP served during a wait ends the measurement: the stop has answered, and no up stroke is sent, so a nozzle is left
+# where the stop found it (a stop does not raise Z).
+#
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM)
+# and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host); racking
+# (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief, and a report is what the
+# head board said; and the effect of 106r on a Z lift is unproven. Z stays open loop: a lost datagram makes the belief wrong,
+# and in timed mode nothing detects it.
+
+# The measurement's own refusals, after the in-route ARM and head gates: a nozzle that is not fitted or not homed, a depth
+# outside 0 .. z_max_down_mm, a listener that does not hear UDP 6666, a STOP pending or halted, and a gantry that is moving
+# or whose state cannot be read. Null when the measurement may run. Sends nothing.
+function Get-ZTimingRefusal([int]$noz, [string]$mmText) {
+    if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count -or -not $nozzleLetters.ContainsKey($noz)) { return (New-ActuatorRefusal "Z timing refused: nozzle $noz is not fitted. Nothing was sent." "z_timing_nozzle") }
+    $unhomed = [bool]($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))
+    if (-not $machineState.z_homed -or $unhomed) { return (New-ActuatorRefusal "Z timing refused: nozzle $noz has no known height, because it has not been homed. Reset first. Nothing was sent." "z_timing_not_homed") }
+    $mm = 0.0
+    $okMm = [double]::TryParse($mmText, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$mm)
+    if (-not $okMm -or [double]::IsNaN($mm) -or $mm -le 0 -or $mm -gt [double]$headCfg.z_max_down_mm) { return (New-ActuatorRefusal ("Z timing refused: the depth must be above 0 and no deeper than " + $headCfg.z_max_down_mm + " mm. Nothing was sent.") "z_timing_depth") }
+    # The down stroke must go DOWN from where the nozzle is now, to a depth that rounds to at least one pulse: a depth at or
+    # above the nozzle's height would make the "down" stroke an up move, or no move at all, and the timing would not be of a down stroke.
+    $ppmT = [double]$headCfg.z_pulses_per_mm
+    $depthT = [int][Math]::Round($mm * $ppmT)
+    $homeT = [int]$machineState.z_heights["z_$noz"]
+    if ($depthT -lt 1 -or $depthT -le $homeT) { return (New-ActuatorRefusal ("Z timing refused: the depth must be deeper than the nozzle's height now (" + [Math]::Round($homeT / $ppmT, 2) + " mm). Nothing was sent.") "z_timing_depth") }
+    if ((Get-BoardRxProblemCode) -ne "") { return (New-ActuatorRefusal "Z timing refused: this PC does not hear the boards' reports on UDP 6666, so the head board's answers would not be seen. Nothing was sent." "z_timing_not_heard") }
+    $sg = Get-StopRefusal
+    if ($null -ne $sg) { return $sg }
+    if (-not $controllerConnected -or -not (Test-AxesIdle)) { return (New-ActuatorRefusal "Z timing refused: the gantry is moving, or its state cannot be read. Nothing was sent." "z_timing_gantry_busy") }
+    return $null
+}
+
+# One stroke of a measurement: the command through Move-NozzleZ, then up to window_ms of head reports timed from it. The
+# reports are those the listener queued after the newest datagram number read before the send, and stamped inside the
+# window. Returns the stroke: sent and left (the frame left this PC), refusal (a record, when it did not go), stopped (a
+# STOP was served and answered), the reports (at most 64), and the first z,<pulses>,s with whether its SIZE equals the commanded
+# pulses (the sign is reported and not compared). Waits serve STOP first, in 10 ms slices, and use the listener's clock, which is Get-MonoMs's.
+function Invoke-ZTimingStroke([int]$noz, [int]$steps, [int]$commandedPulses) {
+    $st = @{ steps = $steps; commanded_pulses = $commandedPulses; sent = $false; left = $false; refusal = $null; stopped = $false
+             predicted_ms = $null; window_ms = $null; reports = @(); first_after_ms = $null; first_pulses = $null; matches = $false; sign_checked = $false }
+    $lastSeq = [long](Get-BoardRxSeq)
+    # The Z gate with its code, read before anything is sent (a STOP, the gantry, the feeders). Move-NozzleZ checks the same again,
+    # and answers only its text; the code is kept here so the measurement's refusal names it (plan step 13, review).
+    $gate = Get-NozzleZMoveRefusal $steps
+    if ($null -ne $gate) { $st.refusal = $gate; return $st }
+    $cmdMs = [double](Get-MonoMs)
+    $why = Move-NozzleZ $noz $steps
+    if ($why) { $st.refusal = (New-ActuatorRefusal ([string]$why) ""); return $st }
+    $zs = $null
+    if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$noz"] }
+    if ($null -eq $zs -or -not [bool]$zs.left) {
+        $st.refusal = (New-ActuatorRefusal "Z timing stopped: the Z frame did not leave this PC, so nothing was timed. Nothing more was sent." "z_timing_not_sent")
+        return $st
+    }
+    $st.sent = $true
+    $st.left = $true
+    $st.predicted_ms = [Math]::Round([double]$zTimingCfg.base_ms + [double]$zTimingCfg.ms_per_mm * ([Math]::Abs($steps) / [double]$headCfg.z_pulses_per_mm), 1)
+    # Plan step 13 (review, should-fix): a stroke is timed for at least its predicted time plus margin_ms, and never less than
+    # window_ms. A window shorter than the predicted time let the up stroke start while the belief still held the down move
+    # busy, and the late down report was then read as the up stroke's answer. The up stroke is sent only after this window.
+    $windowMs = [Math]::Max([double]$zTimingCfg.window_ms, [double]$st.predicted_ms + [double]$zTimingCfg.margin_ms)
+    $st.window_ms = $windowMs
+    $deadline = $cmdMs + $windowMs
+    $reports = New-Object System.Collections.ArrayList
+    $prevBusy = $script:busyWhat
+    $script:busyWhat = 'measuring Z timing'
+    try {
+        while ($true) {
+            $tick = [double](Get-MonoMs)
+            if (Test-StopRequested) { $st.stopped = $true; break }
+            [void](Receive-BoardReports)
+            $fresh = New-Object System.Collections.ArrayList
+            $ring = $script:boardHeadRing
+            if ($null -ne $ring) {
+                for ($i = $ring.Count - 1; $i -ge 0; $i--) {
+                    if ([long]$ring[$i].seq -le $lastSeq) { break }
+                    [void]$fresh.Insert(0, $ring[$i])
+                }
+            }
+            foreach ($r in $fresh) {
+                $lastSeq = [long]$r.seq
+                $m = [double]$r.mono_ms
+                if ($m -lt $cmdMs -or $m -gt $deadline) { continue }
+                if ($reports.Count -lt 64) { [void]$reports.Add(@{ after_ms = [Math]::Round($m - $cmdMs, 1); kind = [string]$r.kind; text = [string]$r.text; pulses = $r.pulses }) }
+            }
+            if ($tick -ge $deadline) { break }
+            Start-Sleep -Milliseconds 10
+        }
+    } finally { $script:busyWhat = $prevBusy }
+    $st.reports = @($reports.ToArray())
+    if (-not $st.stopped) {
+        foreach ($rep in $st.reports) {
+            if ([string]$rep.kind -eq 'z_pos') {
+                $st.first_after_ms = $rep.after_ms
+                $st.first_pulses = $rep.pulses
+                # The SIZE of the report is compared with the commanded size. The sign is not: the frame's sign is z_down_sign,
+                # and the sign the head board reports its counter in is recorded nowhere in this repository (unverified).
+                $st.matches = ([Math]::Abs([long]$rep.pulses) -eq [Math]::Abs([long]$commandedPulses))
+                break
+            }
+        }
+    }
+    return $st
+}
+
+# The measurement: a stroke down to the depth (mm below home), then back up to the height the nozzle had. Returns
+# @{ result } with the timeline and a summary, or @{ refusal } when a stroke did not go (nothing more is sent, except that
+# an up stroke refused after a down stroke says the nozzle was left down), or @{ stopped = $true } when a STOP was served
+# (a STOP that refuses the up stroke, stop_pending or stop_halted, counts as served: the up stroke is not sent).
+# Changes no value of $zTimingCfg. ⚠ Residuals: see the block above.
+function Invoke-ZTimingMeasure([int]$noz, [double]$mm) {
+    $ppm = [double]$headCfg.z_pulses_per_mm
+    $homePulses = [int]$machineState.z_heights["z_$noz"]
+    $depth = [int][Math]::Round($mm * $ppm)
+    $down = Invoke-ZTimingStroke $noz ($depth - $homePulses) $depth
+    if ($down.stopped) { return @{ stopped = $true } }
+    if ($null -ne $down.refusal) { return @{ refusal = $down.refusal } }
+    $up = Invoke-ZTimingStroke $noz ($homePulses - $depth) $homePulses
+    if ($up.stopped) { return @{ stopped = $true } }
+    if ($null -ne $up.refusal) {
+        # A STOP that refuses the up stroke ends the measurement as a STOP does (its answer is the state, and the nozzle is left
+        # where the stop found it). Any other refusal is a measurement stopped half-way, which says so.
+        $upCode = [string]$up.refusal.code
+        if ($upCode -eq 'stop_pending' -or $upCode -eq 'stop_halted') { return @{ stopped = $true } }
+        return @{ refusal = (New-ActuatorRefusal ("Z timing stopped half-way: the nozzle was left at " + [Math]::Round($depth / $ppm, 2) + " mm, not raised. " + [string]$up.refusal.text) $upCode) }
+    }
+    $result = @{
+        nozzle = $noz; mm = [Math]::Round($mm, 2); home_pulses = $homePulses; depth_pulses = $depth
+        window_ms = [double]$zTimingCfg.window_ms
+        timing = @{ base_ms = [double]$zTimingCfg.base_ms; ms_per_mm = [double]$zTimingCfg.ms_per_mm; source = [string]$zTimingCfg.source }
+        down = $down; up = $up
+        summary = (Get-ZTimingSummary $noz $mm $down $up)
+        at_utc = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    return @{ result = $result }
+}
+
+# One stroke's words for the summary and the journal. The size of the first report is compared with the commanded size; its
+# sign is reported as the head board sent it, and is not compared (the sign convention is unverified).
+function Get-ZTimingStrokeText([string]$label, $st) {
+    $secs = [Math]::Round([double]$st.window_ms / 1000, 1)
+    if ($null -eq $st.first_after_ms) { return ($label + " stroke: no head report in " + $secs + " s") }
+    $size = $(if ($st.matches) { "its size is the commanded " } else { "its size is not the commanded " })
+    return ($label + " stroke: first report after " + $st.first_after_ms + " ms (z," + $st.first_pulses + ",s: " + $size + $st.commanded_pulses + " pulses)")
+}
+
+function Get-ZTimingSummary([int]$noz, [double]$mm, $down, $up) {
+    return ("Z timing, nozzle " + $noz + " to " + [Math]::Round($mm, 2) + " mm: " + (Get-ZTimingStrokeText 'down' $down) + "; " + (Get-ZTimingStrokeText 'up' $up) + ". The sign of the head board's report is not checked: its convention is unverified. The timing model (" + [string]$zTimingCfg.source + ") is unchanged.")
 }
 
 # ---- Production-cycle plan step 12: the actuators as top-level functions ------------------------------
@@ -3780,7 +4192,8 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     $ty = [long][Math]::Round($y * $ppmY)
     $dx = $tx - [long]$p0
     $dy = $ty - [long]$p1
-    $lenMm = [Math]::Max([Math]::Abs($dx) / $ppmX, [Math]::Abs($dy) / $ppmY)
+    # The travel of this move, in mm, along the straight line between the two positions (Get-GantryMoveLengthMm).
+    $lenMm = Get-GantryMoveLengthMm ([Math]::Abs($dx) / $ppmX) ([Math]::Abs($dy) / $ppmY)
     $why = Get-NozzleTravelProblem $lenMm
     if ($why) { return (New-ActuatorRefusal $why) }
     $vX = Get-AxisProfileMmS 0 $capMmS
@@ -3802,6 +4215,9 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     # followed by both MOVEs). Nothing has been sent yet, so the refusal cancels nothing.
     $r = Get-StopRefusal
     if ($null -ne $r) { return $r }
+    # Plan step 13: the travel counted since a nozzle went below clear. Counted before the first MOVE, so a move that is refused
+    # part-way is counted as well (it may have moved). Counts nothing while every nozzle is believed up (Add-GantryTravelSinceClear).
+    Add-GantryTravelSinceClear $lenMm
     $xStarted = $false
     if ($dx -ne 0) {
         $m = Invoke-GantryMoveCommand 0 $dx
@@ -6345,6 +6761,10 @@ while ($listener.IsListening) {
                 $machineState.journal = Get-JournalStatus
                 # The second stop door's port, whether it is listening, and its refusals (plan step 10). No I/O.
                 Set-StopDoorStatus
+                # Plan step 13: the Z belief, labelled (Get-ZBeliefStatus): each nozzle's commanded height, the busy time left in
+                # its window, whether it is believed down, and the timing model's source ('assumed' until hamed measures). The
+                # label says what the height is: a belief from what was commanded, not a reading. No I/O.
+                $machineState.z_belief = Get-ZBeliefStatus
                 Send-Json $machineState
                 continue
             }
@@ -6466,6 +6886,8 @@ while ($listener.IsListening) {
                 }
 
                 # Execute Real Motion on ZMC
+                # Plan step 13: the jog's length is counted against the travel allowance since a nozzle went below clear (before the MOVE).
+                Add-GantryTravelSinceClear $mm
                 if ($true) {
                     if ($axis -eq "x") {
                         $pulses = $cal.x_sign * [int][Math]::Round($mm * $cal.pulses_per_mm_x)
@@ -6511,8 +6933,11 @@ while ($listener.IsListening) {
                 Sync-Hardware-State
                 $dx = $gantryCfg.park_x_mm - [double]$machineState.x
                 $dy = $gantryCfg.park_y_mm - [double]$machineState.y
-                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($dx), [Math]::Abs($dy)))
+                $parkLen = Get-GantryMoveLengthMm $dx $dy
+                $why = Get-NozzleTravelProblem $parkLen
                 if ($why) { Send-Refusal $why; continue }
+                # Plan step 13: the same length the check above used is counted against the travel allowance (before the first MOVE).
+                Add-GantryTravelSinceClear $parkLen
                 # Each axis is waited for with STOP served (Wait-GantryServingStop, production-cycle
                 # plan step 6). A STOP ends this request with the stop's state, and no later axis
                 # moves; a timeout enters the safe state with its own cause, as before. A STOP's answer follows
@@ -7105,6 +7530,11 @@ while ($listener.IsListening) {
                 # A nozzle the last head reset did not see home has no height to move from.
                 if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz)) { Send-Refusal "Nozzle $noz did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes"; continue }
                 $steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]
+                # Plan step 13: the Z gate with its code (Get-NozzleZMoveRefusal: a STOP in both directions, then the Z-down gate for a
+                # move down), so the page and the journal can key on it. Move-NozzleZ makes the same check for every other caller and
+                # sends nothing either way.
+                $zGate = Get-NozzleZMoveRefusal $steps
+                if ($null -ne $zGate) { Send-Refusal $zGate.text $zGate.code; continue }
                 $why = Move-NozzleZ $noz $steps
                 if ($why) { Send-Refusal $why; continue }
                 $machineState.last = "Head Z: nozzle $noz to " + [Math]::Round($mmTarget, 2) + " mm below home ($steps steps)"
@@ -7135,6 +7565,10 @@ while ($listener.IsListening) {
                 } else {
                     $steps = [int]($request.QueryString["steps"])
                 }
+                # Plan step 13: the Z gate with its code (Get-NozzleZMoveRefusal: a STOP in both directions, then the Z-down gate for a
+                # move down). A Z UP is never refused by the gantry or feeder rules.
+                $zGate = Get-NozzleZMoveRefusal $steps
+                if ($null -ne $zGate) { Send-Refusal $zGate.text $zGate.code; continue }
                 $why = Move-NozzleZ $noz $steps
                 if ($why) { Send-Refusal $why; continue }
                 $zmm = [Math]::Round([int]$machineState.z_heights["z_$noz"] / $headCfg.z_pulses_per_mm, 2)
@@ -7146,12 +7580,45 @@ while ($listener.IsListening) {
             # The operator has raised every nozzle to its top stop and says so: Z = 0 from here,
             # for every nozzle, including one the last head reset did not see reach its sensor.
             if ($urlPath -eq "/api/head/z-zero-here") {
-                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $machineState.z_heights["z_$n"] = 0 }
+                for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+                    $machineState.z_heights["z_$n"] = 0
+                    # Plan step 13: the operator's word supersedes the hold an unsent move put on each nozzle (its busy window is kept).
+                    Set-NozzleZBeliefSuperseded $n
+                }
                 $machineState.z_homed = $true
                 $machineState.z_unhomed = @()
                 $machineState.last = "Z zero set: all nozzles taken as at the top stop (operator)"
                 # Ungated, and recorded: the operator's word that every nozzle is up.
                 Write-Journal "head.z_zero_asserted" $machineState.last @{ nozzle_count = $headCfg.nozzle_count } "head"
+                Send-Json $machineState
+                continue
+            }
+
+            # Plan step 13 (2026-10-21): GET /api/head/z-timing?nozzle=N&mm=D. One stroke down to D mm and one back up to the height
+            # the nozzle had. Every head report that arrives within each stroke's window (at least window_ms, and its predicted time
+            # plus margin_ms when that is longer) is timed from its command, and the answer says whether the size of the first
+            # z,<pulses>,s equals the commanded size (its sign is reported, not compared: the sign convention is unverified). It changes no value of $zTimingCfg, and the
+            # belief moves as any Z move does. While it runs, the server serves only STOP (busyWhat 'measuring Z timing').
+            # ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring
+            # (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host);
+            # racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and the
+            # effect of 106r on a Z lift is unproven. Z stays open loop: this measures what the head board SAYS, not where the lift is.
+            if ($urlPath -eq "/api/head/z-timing") {
+                if (-not (Test-Armed)) { continue }
+                if (-not (Test-HeadReachable)) { continue }
+                $noz = [int]($request.QueryString["nozzle"])
+                $mmText = [string]$request.QueryString["mm"]
+                $zt = Get-ZTimingRefusal $noz $mmText
+                if ($null -ne $zt) { Send-Refusal $zt.text $zt.code; continue }
+                $mmZt = [double]::Parse($mmText, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture)
+                $zm = Invoke-ZTimingMeasure $noz $mmZt
+                # A STOP served during the measurement ends it here: no up stroke is sent, and this request is answered with the state.
+                if ($zm.ContainsKey("stopped")) { Send-Json $machineState; continue }
+                if ($zm.ContainsKey("refusal")) { Send-Refusal $zm.refusal.text $zm.refusal.code; continue }
+                $zr = $zm.result
+                $machineState.z_timing_last = $zr
+                $machineState.last = [string]$zr.summary
+                Write-Journal "head.z_timing" ([string]$zr.summary) @{ nozzle = $noz; mm = $zr.mm; home_pulses = $zr.home_pulses; depth_pulses = $zr.depth_pulses; window_ms = $zr.window_ms; down_window_ms = $zr.down.window_ms; up_window_ms = $zr.up.window_ms; source = [string]$zr.timing.source; down_first_after_ms = $zr.down.first_after_ms; down_first_pulses = $zr.down.first_pulses; down_matches = [bool]$zr.down.matches; up_first_after_ms = $zr.up.first_after_ms; up_first_pulses = $zr.up.first_pulses; up_matches = [bool]$zr.up.matches; predicted_ms = $zr.down.predicted_ms; sign_checked = $false; changed_model = $false } "head"
                 Send-Json $machineState
                 continue
             }
@@ -7336,6 +7803,9 @@ while ($listener.IsListening) {
                 # which it was not while this slept.
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Plan step 13: a feeder stroke waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
+                $ndGate = Get-NozzleDownBoardRefusal
+                if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
                 if (-not (Add-FeederStroke $fd $interval)) {
                     if ($feederSync.halt) {
                         Send-Refusal "Feeder stroke refused: the feeders are halted since the last stop, until the machine is armed again. Nothing was sent"
@@ -7378,6 +7848,9 @@ while ($listener.IsListening) {
                 $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Plan step 13: the conveyor waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
+                $ndGate = Get-NozzleDownBoardRefusal
+                if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
                 if (-not (Send-Gantry-Udp $cmd)) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
                     continue
@@ -7393,6 +7866,9 @@ while ($listener.IsListening) {
                 # HaRbhix5G: 10182k then 10182q
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Plan step 13: the clamp waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
+                $ndGate = Get-NozzleDownBoardRefusal
+                if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
                 if (-not (Send-Gantry-Udp "10182k")) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
                     continue
@@ -7419,6 +7895,9 @@ while ($listener.IsListening) {
                 $cmd = "10" + $steps + "B"
                 if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
+                # Plan step 13: the rail waits while any nozzle is believed below clear (Get-NozzleDownBoardRefusal).
+                $ndGate = Get-NozzleDownBoardRefusal
+                if ($null -ne $ndGate) { Send-Refusal $ndGate.text $ndGate.code; continue }
                 # A relative move: never sent twice, so a frame that failed is reported, not retried.
                 if (-not (Send-Gantry-Udp $cmd)) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
@@ -7857,8 +8336,11 @@ while ($listener.IsListening) {
                 $safeX = $targetGantryX
                 $safeY = $targetGantryY
 
-                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($safeX - [double]$machineState.x), [Math]::Abs($safeY - [double]$machineState.y)))
+                $bcLen = Get-GantryMoveLengthMm ($safeX - [double]$machineState.x) ($safeY - [double]$machineState.y)
+                $why = Get-NozzleTravelProblem $bcLen
                 if ($why) { Send-Refusal $why; continue }
+                # Plan step 13: the same length is counted against the travel allowance since a nozzle went below clear, before the MOVEs.
+                Add-GantryTravelSinceClear $bcLen
 
                 $moved = $true
                 $bcStopped = $false

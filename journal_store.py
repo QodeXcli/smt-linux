@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 10              # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 11              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -285,6 +285,9 @@ EVENT_KINDS = [
     ("homing.done", "homing", "info", "Home گانتری کامل شد"),
     ("head.reset", "homing", "info", "ریست هد"),
     ("head.z_zero_asserted", "homing", "notice", "اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند"),
+    # Production-cycle plan step 13: a measurement of how the head board answers a Z move (GET /api/head/z-timing). It
+    # changes no model value: the timing model stays as it was.
+    ("head.z_timing", "homing", "info", "اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد)"),
     # the ZMC and its link
     ("zmc.connected", "zmc", "info", "به کنترلر ZMC وصل شد"),
     ("zmc.connect_failed", "zmc", "warning", "اتصال به کنترلر ZMC برقرار نشد"),
@@ -405,6 +408,11 @@ CAUSES = [
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
     ("soft_limit", "refusal", "notice", "بیرون از محدودهٔ مجاز حرکت"),
     ("nozzle_down", "refusal", "notice", "نازلی پایین است"),
+    # Production-cycle plan step 13: the measurement of a Z move's timing was refused, or stopped part-way (its own texts
+    # begin "Z timing refused" or "Z timing stopped").
+    ("z_timing", "refusal", "notice", "اندازه‌گیری زمان Z رد شد یا نیمه‌کاره ماند"),
+    # Production-cycle plan step 13: a Z DOWN waits while a feeder stroke's frames are still queued (its own text, below).
+    ("z_down_wait", "refusal", "notice", "پایین رفتن Z منتظر حرکت فیدر است"),
     ("head_state", "refusal", "notice", "ارتفاع یا وضعیت نازل معلوم یا مجاز نیست"),
     ("homing_unavailable", "refusal", "notice", "Home هنوز ممکن نیست"),
     ("homing_aborted", "refusal", "warning", "سرور Home را نیمه‌کاره رها کرد"),
@@ -441,6 +449,11 @@ REFUSAL_RULES = [
     ("stop_pending", r"^A STOP is being carried out"),
     ("stop_halted", r"^A STOP halted the machine"),
     ("zmc_refused", r"^ZMC refused MOVE|^The \S+ (profile was not written|MOVE was not sent)"),
+    # Production-cycle plan step 13 (CLASSIFIER_VERSION 11): the measurement of a Z move's timing, refused or stopped part-way.
+    # Its texts begin with "Z timing", so no earlier rule takes them.
+    ("z_timing", r"^Z timing (refused|stopped)"),
+    # Production-cycle plan step 13 (CLASSIFIER_VERSION 11): a Z DOWN waits while a feeder stroke is still running.
+    ("z_down_wait", r"^Feeder stroke still running - Z down waits"),
     # Production-cycle plan step 9 (CLASSIFIER_VERSION 9): a board that restarted after this session's init of it.
     # Each text names its board first, so no earlier rule can take it.
     ("head_rebooted", r"^The head board restarted"),
@@ -469,7 +482,8 @@ REFUSAL_RULES = [
     # Production-cycle plan step 12: a gantry move still awaited, and a move that ended off target until the datum is set again.
     ("gantry_state", r"^(Gantry drives are not enabled|No datum set in this session|This datum came from the gantry being pushed"
                      r"|Axes still moving|Y2 is not linked to Y1|Disarm first|A gantry move is still being checked"
-                     r"|The last gantry move ended off target)"),
+                     r"|The last gantry move ended off target"
+                     r"|Gantry moving - Z down waits)"),  # plan step 13 (CLASSIFIER_VERSION 11): a Z down waits for the gantry
     ("soft_limit", r"soft limit"),
     ("sensor_check", r"^(axis must be x or y|No ZMC input is named for the|phase must be |Run step 1 for this axis first"
                      r"|No input changed|More than one input changed|Input \S+ changed, not|The \S+ home sensor is on input)"),

@@ -50,7 +50,8 @@ $AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
 $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
 
-$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Start-BoardInit', 'Complete-BoardInit', 'Get-MonoMs'
+# Plan step 13: the feeders', conveyor's, clamp's and rail's gate on a nozzle believed down (Get-NozzleDownBoardRefusal), and what it reads.
+$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Start-BoardInit', 'Complete-BoardInit', 'Get-MonoMs', 'Get-NozzleDownBoardRefusal', 'Get-BelievedDownNozzles', 'Test-NozzleBelievedDown'
 $topFns = @($top | Where-Object { $_ -is $FuncAst -and $wantTop -contains $_.Name })
 $realSends = (@($topFns | Where-Object { $_.Name -like 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $feederFns = (@($topFns | Where-Object { $_.Name -notlike 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
@@ -115,7 +116,10 @@ $sinkPort = ([System.Net.IPEndPoint]$sink.Client.LocalEndPoint).Port
 
 $GantryIp = "127.0.0.1"
 $HeadIp = "127.0.0.1"
-$machineState = @{ armed = $true; pump = $false; clamp = $false; last = ""; lights = @{ upper = $false; lower = $false }; gantry_board_init = $false }
+$machineState = @{ armed = $true; pump = $false; clamp = $false; last = ""; lights = @{ upper = $false; lower = $false }; gantry_board_init = $false; z_heights = @{} }
+# Plan step 13: the nozzle gate's configuration. No nozzle is commanded below clear here, so the gate lets every feed through.
+$headCfg = @{ nozzle_count = 8; z_pulses_per_mm = 100 }
+$motionCfg = @{ z_travel_clear_mm = 10; travel_jog_mm = 2 }
 # Plan step 9: the init windows the gantry-board init route opens and closes (Start-BoardInit, Complete-BoardInit).
 $script:boardInit = @{ head = @{ started = $false; startMs = $null; endMs = $null; before = $null }; gantry = @{ started = $false; startMs = $null; endMs = $null; before = $null } }
 $script:journal = New-Object System.Collections.ArrayList

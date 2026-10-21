@@ -100,6 +100,7 @@ the page start writing in later steps.
 | `homing.done` | homing | info | Home گانتری کامل شد | server: the Reset homing cycle *(step 5)* |
 | `head.reset` | homing | info | ریست هد | server: the Reset homing cycle and `/api/head/z-home` (`data.via`) *(step 5)* |
 | `head.z_zero_asserted` | homing | notice | اپراتور اعلام کرد همهٔ نازل‌ها بالا هستند | server: `/api/head/z-zero-here` *(step 5)* |
+| `head.z_timing` | homing | info | اندازه‌گیری زمان Z روی برد هد (مدل زمان تغییری نکرد) | server: `/api/head/z-timing`, after both strokes *(step 13)* |
 | `zmc.connected` | zmc | info | به کنترلر ZMC وصل شد | server: `Try-ConnectZmc` *(step 5)* |
 | `zmc.connect_failed` | zmc | warning | اتصال به کنترلر ZMC برقرار نشد | server: `Try-ConnectZmc`, the first failure only *(step 5)* |
 | `zmc.connection_lost` | zmc | warning | ارتباط با کنترلر ZMC قطع شد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass in `Sync-Hardware-State` *(step 5)* |
@@ -214,6 +215,8 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |
 | `soft_limit` | `refusal` | notice | بیرون از محدودهٔ مجاز حرکت |
 | `nozzle_down` | `refusal` | notice | نازلی پایین است |
+| `z_timing` | `refusal` | notice | اندازه‌گیری زمان Z رد شد یا نیمه‌کاره ماند |
+| `z_down_wait` | `refusal` | notice | پایین رفتن Z منتظر حرکت فیدر است |
 | `head_state` | `refusal` | notice | ارتفاع یا وضعیت نازل معلوم یا مجاز نیست |
 | `homing_unavailable` | `refusal` | notice | Home هنوز ممکن نیست |
 | `homing_aborted` | `refusal` | warning | سرور Home را نیمه‌کاره رها کرد |
@@ -1191,6 +1194,7 @@ served:
 | `homing.done` | the Reset homing cycle, after its result is set and before it is answered | the result shown | `gantry` | `seconds`, `past_x_mm`, `past_y_mm`, `ms_per_read`, `head_problem`, `stop_x`, `stop_y` |
 | `head.reset` | after both `Invoke-HeadInit` calls (`Write-JournalHeadReset`); when a STOP ended the Reset homing cycle's head reset, after the route's own safe state, never before a stop action | the head reset's message | `head` | `ok`, `homed`, `missing`, `z_factor`, `via` (`homing`, `api/head/z-home`) |
 | `head.z_zero_asserted` | `/api/head/z-zero-here`, which stays ungated | the result shown | `head` | `nozzle_count` |
+| `head.z_timing` | `/api/head/z-timing`, after both strokes (a measurement that a STOP ended, or that was refused, writes no such row: its refusal is a `refusal` row, and a STOP is the STOP's) | `Z timing, nozzle N to M mm: down stroke: …; up stroke: …. The timing model (assumed) is unchanged.` | `head` | `nozzle`, `mm`, `home_pulses`, `depth_pulses`, `window_ms` (the least window), `down_window_ms`, `up_window_ms`, `source` (the timing model's, `assumed` until measured), `down_first_after_ms`, `down_first_pulses`, `down_matches` (the SIZE equals the commanded size), `up_first_after_ms`, `up_first_pulses`, `up_matches`, `predicted_ms`, `sign_checked` = false, `changed_model` = false |
 | `board.report` | `Add-BoardReportRecord`, for each report taken from the listener's queues, at most one per sender and kind every 10 s; `Update-BoardReports`, the listener's bind changing (at most one a second; a change that meets the gate is written once it opens, never dropped) and a foreign sender (at most one every 10 s) *(step 8)* | `The <board> board reported '<text>' (<kind>).`; the listener's and the foreign sender's own texts | `board:head`, `board:gantry`, `board:listener`, `board:foreign` | `board`, `kind`, `text`, `ip`, `port`, `seq`, `at` (the UTC time the listener took it), `suppressed`; for the listener `port`, `bind_tries` and, when unbound, `bind_error` and `bind_code`; for a foreign sender `n` |
 | `board.motion_token` | `Add-BoardReportRecord`, a `KK` or `by`, at most one per board and token every 10 s *(step 8)* | `The <board> board sent '<token>' (<kind>). Recorded only: this server never acts on it.` | `board:head`, `board:gantry` | `board`, `token`, `kind`, `ip`, `port`, `seq`, `at`, `acted_on` = false, `suppressed` |
 | `board.restarted` | `Register-BoardLinkUp`, from `Add-BoardReportRecord`, for a `link_up` outside the board's init window (from its first frame to its last, and 5 s after) once that board has been initialised this session; at most one per board every 10 s *(step 9)* | `The <board> board announced itself again (<text>) after this session's <head reset | gantry-board init>. Refused until <the head reset (101w) | the gantry-board init> succeeds. Nothing was sent.` | `board:head`, `board:gantry` | `board`, `text`, `ip`, `port`, `seq`, `at`, `suppressed`, `refused_until` |
@@ -1831,6 +1835,33 @@ Production-cycle plan step 12 names the functions; these choices are the rest. `
   before its frame is answered with the STOP's text, so the row is `stop_pending` or `stop_halted`, not `head_link`.
   Nothing was sent in either case.
 
+
+### Where the plan was silent (step 13)
+
+Production-cycle plan step 13 names the functions and the refusals; these choices are the rest. `CLASSIFIER_VERSION` is 11.
+
+- **`z_timing` is a refusal cause.** Its texts begin `Z timing refused` (the measurement's own gates: a nozzle not fitted,
+  not homed, a depth outside the range or not deeper than the nozzle, the reports not heard, the gantry moving) and
+  `Z timing stopped` (a Z frame that did not leave, and an up stroke that was refused after the nozzle went down, which
+  also says the nozzle was left down). Its codes are `z_timing_nozzle`, `z_timing_not_homed`, `z_timing_depth`,
+  `z_timing_not_heard`, `z_timing_gantry_busy` and `z_timing_not_sent`; a STOP pending refuses it as `stop_pending`.
+- **`gantry_state` also takes `Gantry moving - Z down waits`.** A Z DOWN is refused while the gantry moves (the route
+  gates and Move-NozzleZ both say it). A Z UP is never refused by that rule.
+- **`nozzle_down` takes the board gate's text.** `Nozzle down: … - the feeders, the conveyor, the clamp and the rail
+  wait until every nozzle is raised.` is the refusal of the feeder advance, the conveyor, the clamp and the rail while a
+  nozzle is believed below clear. `zmc_down` already takes `ZMC not connected - Z down waits …`. A held nozzle reads
+  `Nozzle down: 3 (raise not sent, last height 33 mm) - raise it …`, a move whose frame did not leave.
+- **`z_down_wait` is a refusal cause.** `Feeder stroke still running - Z down waits until it has finished.` is the Z DOWN
+  refused while a feeder stroke's frames are still queued (code `z_down_feeder_stroke`). It is a separate cause from
+  `gantry_state` because the feeder is not the gantry, and from `nozzle_down` because no nozzle is down yet.
+- **A STOP refuses a Z move in both directions.** `stop_pending` and `stop_halted` (the STOP rows above) take a Z UP as
+  well as a Z DOWN. Those rows already name the STOP; no new cause was needed.
+- **The measurement writes one row, `head.z_timing`, when both strokes went.** It records what the head board said and
+  when, not where the lift is: `down_matches` and `up_matches` say whether the SIZE of the first `z,<pulses>,s` after each
+  stroke equals the commanded size; `sign_checked` is `false` (the head board's sign convention is unverified, so the
+  sign is reported and not compared). `down_window_ms` and `up_window_ms` are the windows each stroke was timed in: at
+  least 3 s, and its predicted time plus 1 s when that is longer. A stroke that timed nothing is written with no
+  `first_after_ms`.
 
 ## Not yet run on the machine PC
 

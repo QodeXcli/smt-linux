@@ -92,11 +92,22 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     # production-cycle plan step 9: the full sync's gantry health, the state file's atomic write and save
     'Test-GantryHealth', 'Write-JsonAtomic', 'Save-MachineState',
     # plan step 9: the gantry-board init's window, which its route opens and closes
-    'Start-BoardInit', 'Complete-BoardInit'
+    'Start-BoardInit', 'Complete-BoardInit',
+    # production-cycle plan step 13: the Z belief Move-NozzleZ records and checks (its down gate, its busy window and the
+    # travel count it resets), and the refusal record they return
+    'Get-NozzleZDownRefusal', 'Reset-GantryTravelIfClear', 'Test-AnyNozzleBelievedDown', 'Test-NozzleBelievedDown',
+    'Set-NozzleZBelief', 'New-ActuatorRefusal',
+    # plan step 13 (review of 2026-10-21): the STOP gate every Z move passes first (Get-NozzleZMoveRefusal: Get-StopRefusal in both
+    # directions, then the Z-down gate), the superseding of an unsent move's hold (the operator's zero, /api/head/z-zero-here), and
+    # the travel's Euclidean length
+    'Get-NozzleZMoveRefusal', 'Get-StopRefusal', 'Test-StopFlag', 'Test-ActuatorsHalted', 'Set-NozzleZBeliefSuperseded',
+    'Get-GantryMoveLengthMm'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
 $stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
+# plan step 13: the Z timing model the belief's busy windows read (Set-NozzleZBelief)
+$stateNames += 'zTimingCfg'
 $state = ($top | Where-Object { $_ -is $A -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -Last 1
 $refusalAst = $loop.FindAll({ param($n) $n -is $F -and $n.Name -eq 'Send-Refusal' }, $true) | Select-Object -First 1

@@ -996,10 +996,13 @@
       </div>
     </div>
     <!-- 0201 accuracy (plan0201 commit C5): the glass-plate calibration of the top camera and the
-         gantry (block 1) and the bottom-camera map made with nozzle 1's tip (block 2). The camera
-         service (camera_service.py, vision_session.py) PLANS each run and measures; this page
-         executes the plan (vcalRun, in the script between the VCAL markers) through this server,
-         one op at a time, after one confirm that states the whole envelope.
+         gantry (block 1) and the bottom-camera map made with nozzle 1's tip (block 2). Commit C6:
+         the nozzles' rotation axes, focus depths and offsets in the nozzle_1 frame (block 3),
+         which an ok verdict writes to nozzle-calibration.json through /api/calibration/apply-offsets
+         - from then on move-to-bottom-cam lowers those nozzles to that depth on its own, open loop.
+         The camera service (camera_service.py, vision_session.py) PLANS each run and measures; this
+         page executes the plan (vcalRun, in the script between the VCAL markers) through this
+         server, one op at a time, after one confirm that states the whole envelope.
          ⚠ None of this is a safety function. The standing residuals hold for every move a plan
          makes: a single-channel E-stop that needs a person; no external device monitoring (EDM);
          no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
@@ -1058,12 +1061,27 @@
             <div class="warn-note">⚠ مرحله‌ی ۲ گانتری را ۲۸ بار تا <span id="vcalB2Span">±۲ mm</span> (نیم‌دامنه‌ای که بالا وارد کرده‌اید؛ اگر میدان دید کوچک باشد کمتر) حرکت می‌دهد در حالی که نازل ۱ در عمقی که با دست روی دوربین پایین گذاشته‌اید پایین است؛ R فرمانی نمی‌گیرد و هر نازل دیگری که طبق فرمان‌ها پایین است، پیش از اولین حرکت بالا برده می‌شود. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است: نوک پایین می‌ماند تا خودتان بالایش ببرید. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
             <div class="note" id="vcalB2Out" style="white-space:pre-line">—</div>
           </div>
+          <div class="sub" id="vcalB3">
+            <span class="sub-title">۳) محور چرخش نازل‌ها و آفست نسبت به نازل ۱</span>
+            <span class="note">نازل ۱ را مثل مرحله‌ی ۲ با جوگ روی دوربین پایین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تیز دیده شود. برنامه بقیه‌ی نازل‌ها را یکی‌یکی روی دوربین می‌برد، عمق فوکوس هر کدام را پیدا می‌کند، آن را هشت بار می‌چرخاند و آفستش را نسبت به نازل ۱ حساب می‌کند.</span>
+            <div class="row">
+              <div class="field"><span class="fl">نازل‌ها</span><span class="row" id="vcalNozList"></span><span class="note">نازل ۵ نوک ندارد؛ ۷ و ۸ در دستگاه قبلی غیرفعال بودند؛ نازلی که ریست هد بالا رفتنش را ندیده کنار گذاشته می‌شود.</span></div>
+              <label class="field"><span class="fl">بازه‌ی جستجوی فوکوس (mm)</span><input id="vcalFocusWin" type="number" min="0.25" max="1" step="0.25" value="0.5" class="fi num" style="width:70px"><span class="note">نازل حداکثر این‌قدر پایین‌تر از عمقی که برای نازل ۱ تنظیم کرده‌اید می‌رود (و ۱ mm بالاتر).</span></label>
+            </div>
+            <div class="toolbar">
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalAxes()">اندازه‌گیری محورها</button>
+            </div>
+            <div class="warn-note">⚠ مرحله‌ی ۳ گانتری را بین جای نازل‌ها روی دوربین پایین حرکت می‌دهد و پیش از هر حرکت همه‌ی نازل‌ها را بالا می‌برد؛ هر بار یک نازل را تا عمقی که برای نازل ۱ تنظیم کرده‌اید به‌اضافه‌ی بازه‌ی بالا (حداکثر ۱ mm) پایین می‌برد و آن را هفت بار ۸۰۰ گام می‌چرخاند و برمی‌گرداند. هر نازل بعدی پیش از آن‌که نوکش دیده شود، بر پایه‌ی آفست فعلی‌اش در فایل نازل‌ها پایین می‌رود؛ اگر آن آفست خیلی غلط باشد، نازل کنار دوربین پایین می‌رود. اگر نوک نازلی در تصویر نباشد برنامه می‌پرسد و شما در حالی که آن نازل پایین است با جوگ گانتری را جابه‌جا می‌کنید. اگر اجرا وسط کار بایستد (توقف، خطا یا قطع سرویس دوربین)، R به آخرین زاویه‌ای می‌ماند که فرستاده شده، تا ۷ × ۸۰۰ گام از صفر، و برگشتی فرستاده نمی‌شود؛ نازلی که پایین است پایین می‌ماند. نوکی که در هشت زاویه کمتر از ۳ µm جابه‌جا شود، یا دایره‌ای نشود، چرخیده به حساب نمی‌آید: اگر نازل ۱ باشد اجرا می‌ایستد، و هر نازل دیگر کنار گذاشته می‌شود و آفستی برایش نوشته نمی‌شود. اگر نتیجه قابل قبول باشد آفست‌ها و عمق فوکوس خودکار در فایل نازل‌ها نوشته می‌شوند و از آن به بعد «رفتن روی دوربین پایین» هر کدام از این نازل‌ها را خودش تا همان عمق پایین می‌برد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z و چرخش برسد شناخته نشده است: نازلی که پایین مانده، پایین می‌ماند تا خودتان بالایش ببرید. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
+            <div class="note" id="vcalB3Out" style="white-space:pre-line">—</div>
+            <div class="tbl-host"><table id="vcalB3Table"></table></div>
+          </div>
         </div>
         <div class="stack">
           <details class="adv">
             <summary>⚙ زمان انتظار برد هد</summary>
             <div class="adv-body">
               <label class="field"><span class="fl">انتظار برای هر میلی‌متر بالا رفتن Z (ms)</span><input id="vcalZMsPerMm" type="number" min="100" max="2000" step="10" value="100" class="fi num" style="width:84px"><span class="note">برد هد پایان حرکت را خبر نمی‌دهد؛ این زمان صبر می‌شود و بعد تصویر باید ثابت شود. برنامه پیش از حرکت گانتری، بعد از بالا بردن نازل‌ها، ۳۰۰ ms به‌اضافه‌ی این عدد برای هر میلی‌متر صبر می‌کند. کمتر از ۱۰۰ پذیرفته نمی‌شود، چون این صبر برای این است که نازل پیش از حرکت گانتری بالا رسیده باشد.</span></label>
+              <label class="field"><span class="fl">انتظار برای هر گام چرخش R (ms)</span><input id="vcalRMsPerStep" type="number" min="0" max="10" step="0.05" value="0.3" class="fi num" style="width:84px"><span class="note">برد هد پایان چرخش را هم خبر نمی‌دهد؛ مرحله‌ی ۳ بعد از هر چرخش ۳۰۰ ms به‌اضافه‌ی این عدد برای هر گام صبر می‌کند (برای ۸۰۰ گام با ۰٫۳ یعنی ۵۴۰ ms) و بعد تصویر باید ثابت شود.</span></label>
             </div>
           </details>
         </div>
@@ -1831,7 +1849,7 @@ function setTab(name) {
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
-  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); }
+  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); }
   if (name === 'evidence') loadEvidence();
   if (name === 'runner') { updateProgress(); loadProductionStats(); }
 }
@@ -2640,10 +2658,12 @@ const VCAL = {
   activeSeq: 0,         // the last cal/active request issued: only that one sets VCAL.active
   foreign: null,        // {session_id, kind}: a session another window began (begin answered session_busy)
   askResolve: null,     // the open ask step's answer
-  ui: null,             // where the running plan reports: VCAL_UI.plate or VCAL_UI.tipgrid
+  ui: null,             // where the running plan reports: VCAL_UI.plate, .tipgrid or .axes
   log: [], progress: '', askHtml: '',
   view: null,           // the canvas picture: {sx, sy, h, planned, measured, current, failed}
   sharpOn: false, sharpTimer: null, sharpBusy: false, checkBusy: false,
+  b3Ticks: new Set([1, 3, 4, 6]),   // block 3's ticked nozzles (plan0201 section 6's default)
+  offsetsBusy: false,   // «ثبت آفست‌ها در فایل نازل‌ها» in flight: one write at a time
 };
 const VCAL_HTTP_MS = 20000;       // one camera-service request
 const VCAL_FINISH_MS = 120000;    // finish: the joint fit, the record and its evidence images
@@ -2652,10 +2672,17 @@ const VCAL_Z_MS_MIN = 100;        // the page may not shorten the head board's Z
 const VCAL_ENV_TOL_MM = 0.0001;   // plan coordinates arrive rounded to 0.1 um
 const VCAL_REACH_TOL_MM = 0.01;   // a move has ended where it was sent: vision_session's POSE_TOL_MM, the figure its own pose check uses (the status rounds to 1 um)
 const VCAL_MOTION = ['moveto', 'z', 'r'];
+// Block 3 (axes). The page asks for, and confirms, these; a session that answers otherwise is refused.
+const VCAL_AXES_STEPS = 800;          // R steps per turn: 7 turns and back by 7 x 800 (net 0)
+const VCAL_AXES_RECENTRE_MM = 2.0;    // how far, per axis, the later stations may follow nozzle 1's measured axis
+const VCAL_WAIT_BASE_MS = 300;        // vision_session.WAIT_BASE_MS: the fixed part of every Z wait
 const VCAL_UI = {
   plate: { out: 'vcalB1Out', canvas: 'vcalB1Canvas', title: 'کالیبراسیون صفحه (مرحله‌ی ۱)' },
   tipgrid: { out: 'vcalB2Out', canvas: 'vcalB2Canvas', title: 'نقشه‌ی دوربین پایین (مرحله‌ی ۲)' },
+  axes: { out: 'vcalB3Out', canvas: null, table: 'vcalB3Table', title: 'محور چرخش نازل‌ها و آفست‌ها (مرحله‌ی ۳)' },
 };
+// The run kinds in the log lines (logAction).
+const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها' };
 const VCAL_BRIDGE = {
   top_plate: { key: 'cam_preview', path: '/api/topcam/cal', cam: 'بالا' },
   bottom_map: { key: 'bcam_preview', path: '/api/topcam/cal?cam=bottom', cam: 'پایین' },
@@ -2806,7 +2833,10 @@ const VISION_FA = {
       : '⛔ سرویس دوربین جواب نمی‌دهد (localhost:8082).') +
     ' رفع: SMT Studio را دوباره باز کنید. تا جواب ندهد هیچ اندازه‌گیری و هیچ حرکتِ این بخش شروع نمی‌شود.',
   camera_stale: d => `⛔ تصویر تازه از دوربین ${vcalCam(d.cam)} نرسید (${vcalNum(d.age) === null ? 'از شروع سرویس هنوز هیچ تصویری نرسیده' : 'آخرین تصویر ' + VCAL_SEC(d.age) + ' پیش'}). روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد. رفع: کابل دوربین و پنجره‌ی camera_service را ببینید؛ با رسیدن تصویر تازه خودش رفع می‌شود.`,
-  not_settled: d => `⛔ تصویر بعد از ${VCAL_SEC(d.t)} ثابت نشد (جابه‌جایی بین فریم‌ها: ${vcalNum(d.spread) === null ? 'نامعلوم، چون فریم‌ها به هم نخواندند' : vcalN(d.spread, 2) + ' px'}). رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`,
+  // A sharpness (block 3's focus sweep) settles by its spread as a fraction of the mean, not in px.
+  not_settled: d => (d.what === 'sharpness'
+    ? `⛔ تیزی نوک بعد از ${VCAL_SEC(d.t)} ثابت نشد (اختلاف فریم‌ها ${vcalNum(d.spread) === null ? 'نامعلوم' : vcalN(d.spread * 100, 1) + '٪'} از میانگین، حد ${vcalNum(d.tol) === null ? 'نامعلوم' : vcalN(d.tol * 100, 1) + '٪'}): نازل هنوز بالا یا پایین می‌رود، یا نور تغییر می‌کند. رفع: «انتظار برای هر میلی‌متر بالا رفتن Z» را بیشتر کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`
+    : `⛔ تصویر بعد از ${VCAL_SEC(d.t)} ثابت نشد (جابه‌جایی بین فریم‌ها: ${vcalNum(d.spread) === null ? 'نامعلوم، چون فریم‌ها به هم نخواندند' : vcalN(d.spread, 2) + ' px'}). رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`),
   pixel_format: d => `⛔ فرمت تصویر دوربین ${vcalCam(d.cam)} Mono8 نیست (${vcalS(d.fmt)}). رفع: در برنامه‌ی MVS فرمت را Mono8 کنید.`,
   image_size_changed: d => `⛔ اندازه‌ی تصویر (${vcalN(d.w)}×${vcalN(d.h)}) با کالیبراسیون (${vcalN(d.cw)}×${vcalN(d.ch)}) نمی‌خواند؛ ROI یا binning عوض شده. رفع: تنظیم دوربین را برگردانید یا کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
   camera_changed: d => `⛔ سریال دوربین ${vcalCam(d.cam)} (${vcalS(d.serial)}) با کالیبراسیون (${vcalS(d.cal_serial)}) نمی‌خواند؛ دوربین یا کابل عوض شده. رفع: کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
@@ -2819,7 +2849,8 @@ const VISION_FA = {
   page_motion: (d, ctx) => {
     const codes = Array.isArray(d.codes) ? d.codes : [];
     const names = codes.map(c => (Object.prototype.hasOwnProperty.call(PAGE_MOTION_FA, c) ? PAGE_MOTION_FA[c] : vcalS(c)));
-    const what = ctx === 'activate' ? 'پس کالیبراسیون فعال نشد و مقیاس دوربین عوض نشد' : 'پس برنامه شروع نشد و چیزی فرستاده نشد';
+    const what = ctx === 'activate' ? 'پس کالیبراسیون فعال نشد و مقیاس دوربین عوض نشد'
+      : ctx === 'offsets' ? 'پس آفست‌ها در فایل نازل‌ها نوشته نشد' : 'پس برنامه شروع نشد و چیزی فرستاده نشد';
     return `⛔ ${names.length ? names.join('، ') : 'کار دیگری از همین صفحه'} هنوز در جریان است و ماشین را حرکت می‌دهد، ${what}. رفع: صبر کنید تمام شود (یا STOP بزنید)، بعد دوباره.`;
   },
   plan_outside_limits: (d, ctx) => {
@@ -2836,7 +2867,9 @@ const VISION_FA = {
   fit_residual: d => {
     const warn = d.level === 'warn';
     const head = warn ? '⚠' : '⛔';
-    const tail = warn ? 'نتیجه در تاریخچه ماند و فعال نشد، ولی با یک کلیک «فعال کن» قابل استفاده است.' : 'نتیجه در تاریخچه ماند ولی فعال نشد.';
+    const tail = !warn ? 'نتیجه در تاریخچه ماند ولی فعال نشد.'
+      : d.kind === 'nozzle_axes' ? 'نتیجه در تاریخچه ماند، فعال نشد و آفست‌ها در فایل نازل‌ها نوشته نشد؛ با «ثبت آفست‌ها در فایل نازل‌ها» هر دو انجام می‌شود.'
+        : 'نتیجه در تاریخچه ماند و فعال نشد، ولی با یک کلیک «فعال کن» قابل استفاده است.';
     if (vcalNum(d.x) !== null && vcalNum(d.lim) !== null) {
       return `${head} خطای برازش ${vcalN(d.x, 2)} µm بیشتر از حد ${vcalN(d.lim, 2)} µm است؛ ${tail} ${vcalCheckFix(d.check)}`;
     }
@@ -2845,7 +2878,11 @@ const VISION_FA = {
     }
     return `${head} نتیجه به حد قبول نرسید؛ ${tail} ${vcalCheckFix(null)}`;
   },
-  ref_focus_not_set: () => '⛔ نازل ۱ هنوز روی دوربین پایین تا فوکوس پایین نیامده. رفع: نازل ۱ را با جوگ روی دوربین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید)، بعد دوباره بزنید.',
+  ref_focus_not_set: d => (d.why === 'not_homed'
+    ? '⛔ ارتفاع نازل‌ها معلوم نیست (از روشن شدن ریست هد انجام نشده)، پس عمقی که نازل ۱ با دست پایین آمده هم معلوم نیست. رفع: «⟲ ریست» بزنید، نازل ۱ را دوباره روی دوربین پایین تا فوکوس پایین بیاورید و دوباره بزنید.'
+    : d.why === 'sweep_too_short'
+      ? `⛔ نازل ۱ فقط ${vcalN(d.z_mm, 2)} mm پایین است؛ جستجوی فوکوس که ۱ mm بالاتر از آن شروع می‌شود جا ندارد. رفع: نازل ۱ را تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید) و دوباره بزنید.`
+      : '⛔ نازل ۱ هنوز روی دوربین پایین تا فوکوس پایین نیامده. رفع: نازل ۱ را با جوگ روی دوربین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید)، بعد دوباره بزنید.'),
   tip_not_found: (d, ctx) => {
     if (ctx === 'ask') return `نوک نازل ${vcalN(d.n)} در تصویر دوربین پایین نیست. نازل را با جوگ در تصویر بیاورید و «ادامه» را بزنید (یا «لغو»).`;
     const why = d.why === 'did_not_follow' ? ` تصویر نوک با حرکت گانتری جابه‌جا نشد (${vcalN(d.moved_px, 1)} px): نازل پایین نیست، گانتری حرکت نکرد یا چیز دیگری دیده می‌شود.`
@@ -2855,10 +2892,18 @@ const VISION_FA = {
   },
   focus_not_found: d => `⚠ نوک نازل ${vcalN(d.n)} بین ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm تیز نشد و این نازل کنار گذاشته شد. رفع: عمقش را با دکمه‌های Z پیدا کنید (از کنار نگاه کنید) و مرحله‌ی ۳ را برای آن دوباره بزنید.`,
   z_not_moved: d => `⛔ تصویر با تغییر عمق نازل ${vcalN(d.n)} عوض نشد: برد هد فرمان Z را انجام نداد؟ برنامه ایستاد. رفع: برق و کابل برد هد را ببینید و «⟲ ریست» بزنید؛ ارتفاعی که صفحه نشان می‌دهد فقط فرمان است.`,
-  nozzle_unhomed: d => `⚠ نازل ${vcalN(d.n)} در آخرین ریست هد به سنسور بالا نرسید، پس پایین نمی‌رود و از این مرحله کنار گذاشته شد. رفع: سنسور یا کابل نازل ${vcalN(d.n)} را ببینید و «⟲ ریست» بزنید.`,
+  nozzle_unhomed: d => (d.why === 'reference'
+    ? '⛔ نازل ۱ در آخرین ریست هد به سنسور بالا نرسید، پس عمقش معلوم نیست؛ بقیه‌ی نازل‌ها نسبت به آن اندازه گرفته می‌شوند، پس مرحله‌ی ۳ شروع نشد. رفع: سنسور یا کابل نازل ۱ را ببینید و «⟲ ریست» بزنید.'
+    : `⚠ نازل ${vcalN(d.n)} در آخرین ریست هد به سنسور بالا نرسید، پس پایین نمی‌رود و از این مرحله کنار گذاشته شد. رفع: سنسور یا کابل نازل ${vcalN(d.n)} را ببینید و «⟲ ریست» بزنید.`),
   nozzle_not_measured: d => `⛔ نازل ${vcalN(d.n)} هنوز در مرحله‌ی ۳ اندازه‌گیری نشده؛ عمق فوکوس و جایش روی دوربین معلوم نیست. رفع: مرحله‌ی ۳ را برای این نازل بزنید.`,
-  no_bottom_map: () => '⛔ دوربین پایین هنوز نقشه ندارد، پس پیکسل به میلی‌متر تبدیل نمی‌شود. رفع: مرحله‌ی ۲ را اجرا کنید (حدود یک دقیقه).',
-  r_not_turned: d => `⛔ نازل ${vcalN(d.n)} نچرخید (تغییر ${vcalN(d.d, 1)}° به‌جای حدود ${vcalN(d.e, 1)}°). برد هد فرمان را نگرفته یا نازل گیر کرده؛ زاویه‌ای که سرور نگه می‌دارد دیگر درست نیست. رفع: اتصال برد هد را ببینید و «⟲ ریست» بزنید.`,
+  no_bottom_map: d => (d.why === 'unverified'
+    ? '⛔ نقشه‌ی فعال دوربین پایین با پرونده‌اش نمی‌خواند و استفاده نمی‌شود، پس پیکسل به میلی‌متر تبدیل نمی‌شود. رفع: مرحله‌ی ۲ را دوباره اجرا کنید (حدود یک دقیقه).'
+    : '⛔ دوربین پایین هنوز نقشه ندارد، پس پیکسل به میلی‌متر تبدیل نمی‌شود. رفع: مرحله‌ی ۲ را اجرا کنید (حدود یک دقیقه).'),
+  r_not_turned: d => (d.tip_spread_um !== undefined
+    // block 3: the tip moved too little across its eight views, or its views are no circle. R has
+    // been turned back to net 0 by then, and the nozzle is still down: nothing raises it.
+    ? `⛔ نوک نازل ${vcalN(d.n)} در هشت زاویه فقط ${vcalN(d.tip_spread_um, 2)} µm جابه‌جا شد (حد ${vcalN(d.floor_um, 1)} µm) و دایره‌ای نشد. یا R نچرخانده، یا لنگی نازل از حد دیدن کمتر است؛ این دو از هم جدا نمی‌شوند. ${Number(d.n) === 1 ? `نازل ${vcalN(d.n)} مرجع است، پس اجرا ایستاد؛ نازل هنوز پایین است.` : 'این نازل کنار گذاشته می‌شود و اجرا ادامه می‌یابد.'} رفع: اتصال برد هد و نازل را ببینید؛ اگر نازل واقعاً نمی‌چرخد «⟲ ریست» بزنید، بعد دوباره از اول بزنید.`
+    : `⛔ نازل ${vcalN(d.n)} نچرخید (تغییر ${vcalN(d.d, 1)}° به‌جای حدود ${vcalN(d.e, 1)}°). برد هد فرمان را نگرفته یا نازل گیر کرده؛ زاویه‌ای که سرور نگه می‌دارد دیگر درست نیست. رفع: اتصال برد هد را ببینید و «⟲ ریست» بزنید.`),
   views_disagree: d => `⛔ قطعه بین عکس‌ها روی نوک جابه‌جا شد (فاصله‌ی دو سر ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm). رفع: قطعه را دور بیندازید و قطعه‌ی دیگری بردارید.`,
   terminals_not_found: () => '⛔ قطعه دیده نشد (دو سرِ فلزی پیدا نشد): وکیوم یا برداشت ناموفق، یا قطعه ایستاده است. رفع: قطعه را دور بیندازید و دوباره بردارید.',
   terminal_spacing: d => VISION_FA.size_mismatch(d),
@@ -2896,6 +2941,11 @@ const VISION_FA = {
   z_unknown: () => '⛔ ارتفاع نازل‌ها معلوم نیست (از روشن شدن ریست هد انجام نشده)، پس برنامه نمی‌تواند مطمئن شود نازل‌ها بالا هستند. رفع: «⟲ ریست» بزنید (یا «⌂ ریست هد» در زبانه‌ی هد)، بعد دوباره.',
   session_incomplete: d => `⛔ برنامه پیش از اندازه‌گیری همه‌ی توقف‌ها تمام شد (${vcalN(d.done)} از ${vcalN(d.total)})؛ چیزی ذخیره نشد. رفع: از اول بزنید.`,
   fit_failed: d => '⛔ اندازه‌ها برازش نشدند؛ نتیجه‌ای حساب نشد و چیزی ذخیره نشد. رفع: نور و فوکوس را درست کنید و از اول بزنید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
+  // vision_session (commit C6), not in section 7
+  nozzle_no_offset: d => (d.calib === false
+    ? '⛔ فایل کالیبراسیون نازل‌ها به این صفحه نرسیده، پس معلوم نیست گانتری برای هر نازل کجا برود؛ هیچ حرکتی شروع نشد. رفع: زبانه‌ی کالیبراسیون را دوباره باز کنید تا جدول نازل‌ها خوانده شود، بعد دوباره بزنید.'
+    : `⛔ نازل ${vcalN(d.n)} در فایل کالیبراسیون نازل‌ها آفست ندارد، پس معلوم نیست گانتری برای آن کجا برود؛ هیچ حرکتی شروع نشد. رفع: آفست این نازل را با جادوگر نازل‌ها اندازه بگیرید (نخست «ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین»، بعد دکمه‌ی «نازل ${vcalN(d.n)}»)، یا تیک این نازل را بردارید. مقدار کارخانه اندازه‌گیری نشده است و برای این کار به کار نمی‌رود.`),
+  z_scale_unknown: () => '⛔ سرور مقیاس Z (پالس بر میلی‌متر) را نفرستاده، پس عمق‌ها به میلی‌متر معلوم نیستند؛ هیچ حرکتی شروع نشد. رفع: پیکربندی سر را در سرور بررسی کنید که مقیاس Z را بخواند، بعد دوباره بزنید.',
   // this page's own
   stop_pressed: () => '⏹ STOP (یا خروج از ARM) زده شد؛ برنامه همین‌جا ایستاد.',
   cancelled: d => (d.ask ? '⏹ برنامه با «لغو» در مرحله‌ی پرسش لغو شد.' : '⏹ برنامه با «⏹ لغو برنامه بعد از این حرکت» لغو شد.'),
@@ -2916,12 +2966,41 @@ const VISION_FA = {
   refused: d => (d.code && VCAL_CODE_FA[d.code]
     ? VCAL_CODE_FA[d.code] + (d.error ? `\n(${esc(String(d.error))})` : '')
     : '⛔ سرور دستگاه این فرمان را نپذیرفت؛ برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد.\n' + esc(translateRefusal(String(d.error || '')))),
-  bad_plan: (d, ctx) => `⛔ مرحله‌ی ${vcalN(d.k)} برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست (${vcalS(d.why)}). ${ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.'} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`,
-  plan_outside_envelope: d => `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را بیشتر از آنچه تأیید کردید جابه‌جا می‌کرد (توقف ${vcalN(d.k)}: ${vcalN(d.dx, 3)} و ${vcalN(d.dy, 3)} mm از نقطه‌ی شروع، تأییدشده ±${vcalN(d.hx, 3)} و ±${vcalN(d.hy, 3)} mm). هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`,
+  bad_plan: (d, ctx) => `⛔ مرحله‌ی ${vcalN(d.k)} برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست (${vcalS(d.why)})${Object.prototype.hasOwnProperty.call(VCAL_PLAN_WHY_FA, d.why) ? ': ' + VCAL_PLAN_WHY_FA[d.why](d) : ''}. ${ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.'} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`,
+  plan_outside_envelope: d => (d.why === 'station'
+    ? `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را به جایی می‌برد (توقف ${vcalN(d.k)}: X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)}) که بیش از ±${vcalN(d.slack, 1)} mm از هر جای تأییدشده‌ی نازل‌ها فاصله دارد. هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`
+    : `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را بیشتر از آنچه تأیید کردید جابه‌جا می‌کرد (توقف ${vcalN(d.k)}: ${vcalN(d.dx, 3)} و ${vcalN(d.dy, 3)} mm از نقطه‌ی شروع، تأییدشده ±${vcalN(d.hx, 3)} و ±${vcalN(d.hy, 3)} mm). هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`),
   bad_input: d => (d.why === 'plate_small'
     ? `⛔ صفحه‌ی ${vcalN(d.plate, 1)} میلی‌متری برای گام ${vcalN(d.pitch, 2)} mm کوچک است: جابه‌جایی‌های شروع (${vcalN(d.boot, 2)} mm) از یک‌سوم صفحه (${vcalN(d.half, 2)} mm) بیشتر می‌شوند. هیچ برنامه‌ای شروع نشد. رفع: اندازه و گام را با برگه‌ی صفحه مقایسه کنید.`
-    : `⛔ «${vcalS(d.field)}» باید عددی بین ${vcalNa(d.min)} و ${vcalNa(d.max)} باشد. هیچ برنامه‌ای شروع نشد. رفع: عدد را درست کنید.`),
+    : d.why === 'no_nozzle'
+      ? '⛔ هیچ نازلی برای اندازه‌گیری تیک نخورده است. هیچ برنامه‌ای شروع نشد. رفع: دست‌کم یک نازل را تیک بزنید (نازل ۱ برای آفست‌ها لازم است).'
+      : `⛔ «${vcalS(d.field)}» باید عددی بین ${vcalNa(d.min)} و ${vcalNa(d.max)} باشد. هیچ برنامه‌ای شروع نشد. رفع: عدد را درست کنید.`),
   ask_generic: () => 'برنامه از شما کاری خواسته که این صفحه متنش را ندارد. اگر مطمئن نیستید «لغو» را بزنید.',
+  // block 3: writing a record's offsets to nozzle-calibration.json (vcalApplyOffsets)
+  offsets_unusable: d => `⛔ آفست‌های رکورد ${vcalS(d.id)} در فایل نازل‌ها نوشته نشد: ${Object.prototype.hasOwnProperty.call(VCAL_OFFSETS_WHY_FA, d.why) ? VCAL_OFFSETS_WHY_FA[d.why](d) : `پیشنهاد این رکورد قابل استفاده نیست (${vcalS(d.why)})`}. فایل نازل‌ها دست نخورد.`,
+  offsets_refused: d => '⛔ سرور آفست‌ها را در فایل نازل‌ها ننوشت و فایل دست نخورد.\n' + esc(translateRefusal(String(d.error || ''))),
+  offsets_silent: () => '⛔ سرور دستگاه به نوشتن آفست‌ها جواب نداد (یا پاسخش معلوم نبود)، پس معلوم نیست فایل نازل‌ها عوض شد یا نه. رفع: جدول نازل‌ها را تازه کنید و ببینید؛ اگر عوض نشده، دکمه‌ی «ثبت آفست‌ها در فایل نازل‌ها» را دوباره بزنید.',
+};
+// Why a record's proposal is not written (vcalOffsetsBody, vcalAxesWrite): the detail's why.
+const VCAL_OFFSETS_WHY_FA = {
+  not_axes: () => 'این رکورد اندازه‌گیری محور نازل‌ها نیست',
+  unverified: () => 'رکورد با پرونده‌اش نمی‌خواند (یا خوانده نشد)',
+  no_proposal: () => 'نازل ۱ در این اجرا اندازه‌گیری نشد، پس آفستی نسبت به آن پیشنهاد نشده',
+  frame: () => 'آفست‌های پیشنهادی نسبت به نازل ۱ نیستند',
+  centre: () => 'جای دوربین پایین در پیشنهاد عدد درستی نیست',
+  nozzle_1: () => 'آفست نازل ۱ در پیشنهاد صفر نیست',
+  nozzle: d => `مقدارهای نازل ${vcalN(d.n)} در پیشنهاد عدد درستی نیستند`,
+  nozzle_key: () => 'پیشنهاد نازلی بیرون از ۱ تا ۱۲ دارد',
+};
+// What a bad_plan's why means, for the checks block 3 adds (the others are named by their code).
+const VCAL_PLAN_WHY_FA = {
+  down_at_move: d => `هنگام این حرکت گانتری، طبق فرمان‌ها ${Array.isArray(d.nozzles) ? 'نازل ' + vcalList(d.nozzles) : 'نازلی'} هنوز پایین است`,
+  raise_not_waited: d => `پیش از این حرکت گانتری به اندازه‌ی بالا رفتن نازل‌ها صبر نمی‌شود (${vcalN(d.waited)} از ${vcalN(d.owed)} ms)`,
+  r_net: d => `جمع چرخش‌های نازل ${vcalN(d.n)} صفر نیست (${vcalN(d.net)} گام)`,
+  recentre_mm: d => `جابه‌جایی مجاز جای نازل‌ها در جواب سرویس دوربین (${vcalN(d.got, 2)} mm) با آنچه این صفحه خواست (${vcalN(d.want, 2)} mm) نمی‌خواند`,
+  z_unknown: () => 'ارتفاع نازل‌ها معلوم نیست، پس این صفحه نمی‌تواند بسنجد که پیش از هر حرکت همه بالا هستند',
+  unconfirmed_z: () => 'فرمان Z ای دارد که در تأیید شما نبود',
+  unconfirmed_r: () => 'چرخشی دارد که در تأیید شما نبود',
 };
 // This page's server answers a refusal with an English message and, for some, a stable code. The
 // code decides the Persian when there is one; translateRefusal words the rest by their message.
@@ -3109,8 +3188,16 @@ function vcalValidatePlan(steps, from, st) {
 }
 // What the plan moves, for the one confirm and for checking a re-plan against it. Taken from the
 // steps this page will execute; the nozzle kept down on purpose and the nozzles of unknown height
-// also from the session's envelope.
-function vcalEnvelope(steps, start, srv, st) {
+// also from the session's envelope. For block 3 (kind 'axes') also: the deepest Z each nozzle is
+// sent to (zMax) and its shallowest one down (zMin), the gantry stops (stations), how far a re-plan
+// may move a stop (slack: this page's VCAL_AXES_RECENTRE_MM, the figure it asked for), and the
+// nozzles the session skipped.
+// ⚠ The envelope bounds moves that the standing residuals hold for: a single-channel E-stop that needs
+// a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+// travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor
+// boards acknowledge nothing, so a Z height and an R angle are beliefs; no software stop is proven to
+// reach the head board's Z lifts (106r's effect is unproven).
+function vcalEnvelope(steps, start, srv, st, kind) {
   const of = t => steps.filter(o => o.op === t);
   const mv = of('moveto');
   const count = vcalNozzleCount(st);
@@ -3129,20 +3216,108 @@ function vcalEnvelope(steps, start, srv, st) {
   };
   env.zKeys = new Set(env.z.map(o => `${o.nozzle}:${o.mm}`));
   env.rKeys = new Set(env.r.map(o => `${o.nozzle}:${o.steps}`));
+  env.kind = kind || null;
+  if (kind === 'axes') {
+    env.zMax = {};
+    env.zMin = {};
+    for (const o of env.z) {
+      env.zMax[o.nozzle] = Math.max(env.zMax[o.nozzle] || 0, o.mm);
+      if (o.mm > 0) env.zMin[o.nozzle] = Math.min(env.zMin[o.nozzle] === undefined ? Infinity : env.zMin[o.nozzle], o.mm);
+    }
+    env.stations = mv.map(o => [o.x, o.y]);
+    env.slack = VCAL_AXES_RECENTRE_MM;
+    env.nozzles = (srv && Array.isArray(srv.nozzles)) ? srv.nozzles.filter(n => Number.isInteger(n)) : [];
+    env.skipped = (srv && Array.isArray(srv.skipped)) ? srv.skipped.filter(o => o && typeof o === 'object' && Number.isInteger(o.nozzle)) : [];
+    env.zRef = srv ? vcalNum(srv.z_ref_mm) : null;
+    const firstMeasure = steps.findIndex(o => o.op === 'measure');
+    env.raiseFirst = steps.slice(0, firstMeasure < 0 ? steps.length : firstMeasure).filter(o => o.op === 'z' && o.mm === 0).map(o => o.nozzle);
+  }
   return env;
+}
+// Block 3: walking steps[from..] from what st believes of each nozzle's height (the commands, never
+// a measurement), every gantry move must find every nozzle up, and the waits since the last raise
+// must cover the head board's time to raise it (VCAL_WAIT_BASE_MS + VCAL_Z_MS_MIN per mm: the least
+// the form allows). plan_axes promises both; this page checks them itself before anything of a
+// plan or a re-plan runs. null, or {reason: 'bad_plan', detail: {k, why, ...}}.
+// ⚠ A check of the plan against beliefs, not of the machine: the head board acknowledges nothing,
+// so a raise that was sent is taken as done after its wait. The standing residuals hold for every
+// move this lets through: a single-channel E-stop that needs a person; no external device
+// monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft
+// limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor boards
+// acknowledge nothing; no software stop is proven to reach the head board's Z lifts (106r's effect
+// is unproven).
+function vcalAxesMoveCheck(steps, from, st) {
+  const bad = (idx, why, extra) => ({ reason: 'bad_plan', detail: Object.assign({ k: idx === null ? null : idx + 1, why }, extra || {}) });
+  const ppm = vcalNum(((st && st.z_cfg) || {}).z_pulses_per_mm);
+  if (!st || st.z_homed !== true || ppm === null || ppm <= 0) return bad(null, 'z_unknown');
+  const zh = (st.z_heights && typeof st.z_heights === 'object') ? st.z_heights : {};
+  const unknown = new Set(vcalUnhomedList(st.z_unhomed));
+  const down = new Map();
+  for (let n = 1; n <= vcalNozzleCount(st); n++) {
+    const z = vcalNum(zh['z_' + n]);
+    if (z !== null && z > 0 && !unknown.has(n)) down.set(n, z / ppm);
+  }
+  let owed = 0, waited = 0;
+  for (let idx = from; idx < steps.length; idx++) {
+    const op = steps[idx];
+    if (op.op === 'z') {
+      if (op.mm > 0) down.set(op.nozzle, op.mm);
+      else if (down.has(op.nozzle)) {
+        owed = Math.max(owed, VCAL_WAIT_BASE_MS + VCAL_Z_MS_MIN * down.get(op.nozzle));
+        waited = 0;
+        down.delete(op.nozzle);
+      }
+    } else if (op.op === 'wait') {
+      waited += op.ms;
+    } else if (op.op === 'moveto') {
+      if (down.size) return bad(idx, 'down_at_move', { nozzles: Array.from(down.keys()).sort((a, b) => a - b) });
+      // 1 ms of slack: the plan rounds each wait to a whole millisecond.
+      if (waited + 1 < owed) return bad(idx, 'raise_not_waited', { waited: Math.round(waited), owed: Math.round(owed) });
+      owed = 0;
+      waited = 0;
+    }
+  }
+  return null;
+}
+// Block 3: every nozzle's R commands add up to 0 over the whole plan - what was already sent and
+// what is left (steps[0..] of a re-plan's candidate). null, or bad_plan r_net for the first nozzle
+// that does not.
+function vcalRNet(steps) {
+  const net = new Map();
+  steps.forEach(op => { if (op && op.op === 'r') net.set(op.nozzle, (net.get(op.nozzle) || 0) + op.steps); });
+  for (const [n, v] of Array.from(net.entries()).sort((a, b) => a[0] - b[0])) {
+    if (v !== 0) return { reason: 'bad_plan', detail: { k: null, why: 'r_net', n, net: v } };
+  }
+  return null;
 }
 // A re-plan stays inside what was confirmed: no move further from the (current) start in either axis,
 // and no Z, R or lamp command that the confirm did not list.
+// Block 3 (env.kind 'axes'), where the session re-plans what the confirm could not know yet: a move
+// must be within env.slack per axis of a stop the confirm listed (the later stations follow nozzle
+// 1's measured axis by at most that), and a Z the confirm did not list is allowed only between 0 and
+// the deepest the confirm sent THAT nozzle to (its focus, found by the sweep, never deeper than the
+// sweep went). R commands, and every other kind's moves and Z, stay exact.
+// ⚠ A re-plan that passes this check is still a move the standing residuals hold for: a single-channel
+// E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+// drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so each Z
+// and R is a belief; no software stop is proven to reach the head board's Z lifts (106r is unproven).
 function vcalCheckEnvelope(steps, from, env) {
   for (let idx = from; idx < steps.length; idx++) {
     const op = steps[idx];
-    if (op.op === 'moveto') {
+    if (op.op === 'moveto' && env.kind === 'axes') {
+      const tol = env.slack + VCAL_ENV_TOL_MM;
+      if (!env.stations.some(p => Math.abs(op.x - p[0]) <= tol && Math.abs(op.y - p[1]) <= tol)) {
+        return { reason: 'plan_outside_envelope', detail: { k: idx + 1, why: 'station', x: op.x, y: op.y, slack: env.slack } };
+      }
+    } else if (op.op === 'moveto') {
       const dx = Math.abs(op.x - env.sx), dy = Math.abs(op.y - env.sy);
       if (dx > env.hx + VCAL_ENV_TOL_MM || dy > env.hy + VCAL_ENV_TOL_MM) {
         return { reason: 'plan_outside_envelope', detail: { k: idx + 1, dx, dy, hx: env.hx, hy: env.hy } };
       }
     } else if (op.op === 'z' && !env.zKeys.has(`${op.nozzle}:${op.mm}`)) {
-      return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_z' } };
+      const within = env.kind === 'axes' && Object.prototype.hasOwnProperty.call(env.zMax, op.nozzle)
+        && op.mm >= 0 && op.mm <= env.zMax[op.nozzle] + VCAL_ENV_TOL_MM;
+      if (!within) return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_z' } };
     } else if (op.op === 'r' && !env.rKeys.has(`${op.nozzle}:${op.steps}`)) {
       return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_r' } };
     } else if (op.op === 'light' && op.state === 1 && !env.lights.includes(op.cam)) {
@@ -3166,6 +3341,19 @@ function vcalConfirmText(title, env, st) {
   L.push(env.moves
     ? `• گانتری ${f(env.moves)} بار حرکت می‌کند، حداکثر ±${f(env.hx, 2)} mm در X و ±${f(env.hy, 2)} mm در Y از همین نقطه (X=${f(env.sx, 3)}، Y=${f(env.sy, 3)}).`
     : '• گانتری حرکت نمی‌کند.');
+  if (env.kind === 'axes') vcalAxesConfirmLines(env, L, f, fl);
+  else vcalZConfirmLines(env, L, f, fl);
+  if (env.lights.length) L.push(`• چراغ ${env.lights.map(c => (c === 'upper' ? 'بالا' : 'پایین')).join(' و ')} روشن می‌شود.`);
+  L.push(`• ${f(env.measures)} اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}.`);
+  const lv = +((st && st.motion_cfg) || {}).level || 0;
+  L.push(lv ? `• سرعت گانتری: سطح ${f(lv)}${lv > 1 ? ' (بار اول سطح ۱ بهتر است)' : ''}.` : '• سرعت گانتری: عددهای دلخواه، بدون سطح.');
+  L.push('⚠ E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردها دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است.');
+  L.push('«⏹ لغو برنامه» بعد از حرکتی که در جریان است برنامه را متوقف می‌کند؛ توقف فوری دکمه‌ی قرمز STOP است.');
+  L.push('دست روی E-Stop؟');
+  return L.join('\n');
+}
+// Blocks 1 and 2: every Z command and every R command, one by one.
+function vcalZConfirmLines(env, L, f, fl) {
   const up = env.z.filter(o => o.mm === 0).map(o => o.nozzle);
   const down = env.z.filter(o => o.mm > 0);
   if (up.length) L.push(`• نازل‌های ${fl(up)} طبق فرمان‌های قبلی پایین‌اند و پیش از اولین حرکت گانتری بالا برده می‌شوند (۰ mm).`);
@@ -3175,14 +3363,41 @@ function vcalConfirmText(title, env, st) {
   if (nd) L.push(`• نازل ${f(nd.nozzle)} عمداً پایین می‌ماند (${f(nd.z_mm, 2)} mm، عمقی که با دست تنظیم کردید) و گانتری با همین حالت حرکت می‌کند. بعد از برنامه هم پایین می‌ماند تا خودتان بالایش ببرید.`);
   if (env.zUnknown.length) L.push(`• ⚠ ارتفاع نازل‌های ${fl(env.zUnknown)} معلوم نیست (در آخرین ریست هد به سنسور بالا نرسیدند): ممکن است پایین باشند، برنامه نمی‌تواند بالایشان ببرد و سرور گانتری را با آن‌ها حرکت می‌دهد. پیش از تأیید با چشم ببینید.`);
   L.push(env.r.length ? '• R: ' + env.r.map(o => `نازل ${f(o.nozzle)}، ${f(o.steps)} گام`).join('؛ ') + '.' : '• R: هیچ نازلی نمی‌چرخد.');
-  if (env.lights.length) L.push(`• چراغ ${env.lights.map(c => (c === 'upper' ? 'بالا' : 'پایین')).join(' و ')} روشن می‌شود.`);
-  L.push(`• ${f(env.measures)} اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}.`);
-  const lv = +((st && st.motion_cfg) || {}).level || 0;
-  L.push(lv ? `• سرعت گانتری: سطح ${f(lv)}${lv > 1 ? ' (بار اول سطح ۱ بهتر است)' : ''}.` : '• سرعت گانتری: عددهای دلخواه، بدون سطح.');
-  L.push('⚠ E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردها دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است.');
-  L.push('«⏹ لغو برنامه» بعد از حرکتی که در جریان است برنامه را متوقف می‌کند؛ توقف فوری دکمه‌ی قرمز STOP است.');
-  L.push('دست روی E-Stop؟');
-  return L.join('\n');
+}
+// Block 3: about 15 Z commands and 8 R commands per nozzle, stated per nozzle - the range of depths
+// and the turns with their sum - and what the run does besides: stations that follow nozzle 1's
+// axis, the ask with a nozzle down, the nozzles skipped, the offsets written on an ok verdict.
+function vcalAxesConfirmLines(env, L, f, fl) {
+  const has1 = env.nozzles.includes(1);
+  if (env.moves && has1) L.push(`• جای نازل‌های بعد از نازل ۱ ممکن است تا ±${f(env.slack, 1)} mm در هر محور دنبال محور اندازه‌گیری‌شده‌ی نازل ۱ جابه‌جا شود.`);
+  if (env.moves) L.push('• پیش از هر حرکت گانتری همه‌ی نازل‌ها طبق فرمان‌ها بالا (۰ mm) هستند و برای بالا رفتنشان صبر شده است؛ این صفحه برنامه و هر برنامه‌ی تازه را این‌طور می‌سنجد.');
+  if (env.raiseFirst.length) L.push(`• نازل‌های ${fl(env.raiseFirst)} طبق فرمان‌های قبلی پایین‌اند و اول بالا برده می‌شوند (۰ mm).`);
+  if (has1) L.push(`• نازل ۱ همین‌جا و در عمقی که با دست تنظیم کردید (${f(env.zRef, 2)} mm) اندازه‌گیری می‌شود؛ گانتری تا پایان کار نازل ۱ حرکت نمی‌کند.`);
+  // ⚠ The station is the nozzle file's offset (the seed), not a measurement: nothing checks it before the Z-down.
+  if (env.moves) L.push('• ⚠ هر نازل دیگر پیش از آن‌که نوکش دیده شود، در جایی که آفست فعلی‌اش در فایل نازل‌ها می‌گوید پایین می‌رود؛ اگر آن آفست خیلی غلط باشد، نازل کنار دوربین پایین می‌رود. پیش از تأیید آفست‌های جدول نازل‌ها را ببینید.');
+  const deep = Object.keys(env.zMin).map(Number).sort((a, b) => a - b);
+  if (deep.length) {
+    L.push('• Z، هر بار فقط یک نازل روی دوربین پایین: ' + deep.map(n => `نازل ${f(n)} بین ${f(env.zMin[n], 2)} و ${f(env.zMax[n], 2)} mm`).join('؛ ') +
+      '. بعد از جستجوی فوکوس هر نازل به عمق تیزترین تصویر می‌رود که از این بیشتر نیست، و پیش از رفتن به نازل بعدی بالا می‌آید.');
+  } else L.push('• هیچ نازلی پایین نمی‌رود.');
+  for (const o of env.skipped) {
+    L.push(`• نازل ${f(o.nozzle)} کنار گذاشته می‌شود: ${o.reason === 'nozzle_unhomed' ? 'در آخرین ریست هد به سنسور بالا نرسید و ارتفاعش معلوم نیست' : 'سرویس دوربین آن را کنار گذاشت'}.`);
+  }
+  if (env.zUnknown.length) L.push(`• ⚠ ارتفاع نازل‌های ${fl(env.zUnknown)} معلوم نیست (در آخرین ریست هد به سنسور بالا نرسیدند): ممکن است پایین باشند، برنامه نمی‌تواند بالایشان ببرد و سرور گانتری را با آن‌ها حرکت می‌دهد. پیش از تأیید با چشم ببینید.`);
+  const turns = new Map();
+  env.r.forEach(o => { if (!turns.has(o.nozzle)) turns.set(o.nozzle, []); turns.get(o.nozzle).push(o.steps); });
+  if (turns.size) {
+    const runs = list => {
+      const g = [];
+      list.forEach(v => { if (g.length && g[g.length - 1][0] === v) g[g.length - 1][1]++; else g.push([v, 1]); });
+      return g.map(([v, c]) => (c > 1 ? `${f(c)} × ${f(v)}` : f(v))).join('، سپس ');
+    };
+    L.push('• R: ' + Array.from(turns.keys()).sort((a, b) => a - b).map(n => `نازل ${f(n)}: ${runs(turns.get(n))} گام (جمع ${f(turns.get(n).reduce((a, b) => a + b, 0))})`).join('؛ ') + '.');
+  } else L.push('• R: هیچ نازلی نمی‌چرخد.');
+  L.push('• اگر نوک نازلی در تصویر نباشد برنامه می‌پرسد؛ شما در حالی که آن نازل پایین است با جوگ گانتری را جابه‌جا می‌کنید تا نوک در تصویر بیاید.');
+  L.push(has1
+    ? '• اگر نتیجه قابل قبول باشد، آفست‌ها و عمق فوکوس نازل‌ها خودکار در فایل نازل‌ها نوشته می‌شوند؛ از آن به بعد «رفتن روی دوربین پایین» هر کدام از این نازل‌ها را خودش تا همان عمق پایین می‌برد، بدون این‌که ارتفاعش اندازه گرفته شود.'
+    : '• نازل ۱ در این اجرا نیست، پس آفستی نسبت به آن حساب نمی‌شود و چیزی در فایل نازل‌ها نوشته نمی‌شود.');
 }
 function vcalConfirm(title, env, st) { return confirm(vcalConfirmText(title, env, st)) === true; }
 
@@ -3214,6 +3429,7 @@ function vcalOpFa(op, j, n) {
 }
 function vcalLiveFa(kind, live) {
   const l = (live && typeof live === 'object') ? live : {};
+  if (kind === 'axes') return vcalAxesLiveFa(l);
   // The ask of TipGridSession.on_measure_failure: the tip was NOT found at this stop.
   if (l.stage === 'ask') {
     return `نوک در توقف ${vcalN(l.pose)} پیدا نشد (پرسش ${vcalN(l.asked)} از ${vcalN(l.max_asks)}).`;
@@ -3225,6 +3441,34 @@ function vcalLiveFa(kind, live) {
   }
   return head + `: نوک در u ${vcalN(l.u, 1)}، v ${vcalN(l.v, 1)} px · شعاع ${vcalN(l.r_px, 1)} px · تیزی ${vcalN(l.sharpness, 1)}` +
     (vcalNum(l.half_mm) !== null ? ` · شبکه ±${vcalN(l.half_mm, 3)} mm` : '');
+}
+
+// Block 3's live line, by AxesSession's stage: locate (the tip found at nozzle 1's depth), sweep (one
+// depth of the focus search; the last one says what the sweep found), angle and closure (the tip
+// at one of the 8 angles, and back), and the ask when a tip was not in the image.
+function vcalAxesLiveFa(l) {
+  const N = vcalN(l.nozzle);
+  const tip = ` نوک در u ${vcalN(l.u, 1)}، v ${vcalN(l.v, 1)} px · شعاع ${vcalN(l.r_px, 1)} px`;
+  switch (l.stage) {
+    case 'ask': return `نوک نازل ${N} در تصویر پیدا نشد (پرسش ${vcalN(l.asked)} از ${vcalN(l.max_asks)}).`;
+    case 'locate': return `نازل ${N} پیدا شد:${tip}.`;
+    case 'sweep': {
+      let s = `جستجوی فوکوس نازل ${N}: عمق ${vcalN(l.z_mm, 2)} mm (${vcalN(l.sweep)} از ${vcalN(l.sweeps)}) · تیزی ${vcalN(l.sharpness, 1)}`;
+      if (l.skipped === 'focus_not_found') s += ` · ⚠ بین ${vcalN(l.a, 2)} و ${vcalN(l.b, 2)} mm تیز نشد؛ این نازل بالا برده و کنار گذاشته می‌شود`;
+      else if (vcalNum(l.focus_mm) !== null) s += ` · تیزترین تصویر در ${vcalN(l.focus_mm, 2)} mm (${vcalN(l.focus_z_steps)} گام)`;
+      return s + '.';
+    }
+    case 'angle': return `نازل ${N} در یکی از ۸ زاویه دیده شد:${tip}.`;
+    case 'closure': {
+      let s = `نازل ${N} بعد از برگشت چرخش دیده شد:${tip} · لنگی ${vcalN(l.runout_um, 1)} µm (خطای دایره ${vcalN(l.rms_um, 2)} µm)`;
+      const sh = Array.isArray(l.shift_mm) ? l.shift_mm : [];
+      if (l.recentre === 'applied') s += ` · جای نازل‌های بعدی ${vcalN(sh[0], 3, true)} و ${vcalN(sh[1], 3, true)} mm دنبال محور نازل ۱ جابه‌جا شد`;
+      else if (l.recentre === 'beyond_limit') s += ` · ⚠ محور نازل ۱ (${vcalN(sh[0], 3, true)} و ${vcalN(sh[1], 3, true)} mm) بیش از ±${vcalN(l.limit_mm, 1)} mm با جای شروع فرق دارد، پس جای نازل‌های بعدی جابه‌جا نشد`;
+      if (l.skipped === 'r_not_turned') s += ` · ⚠ نوکش در هشت زاویه فقط ${vcalN(l.tip_spread_um, 2)} µm جابه‌جا شد (حد ${vcalN(l.floor_um, 1)} µm) یا دایره‌ای نشد: R نچرخانده یا لنگی زیر حد است، پس این نازل کنار گذاشته می‌شود`;
+      return s + '.';
+    }
+    default: return `نازل ${N}: اندازه‌گیری انجام شد.`;
+  }
 }
 
 // --- The canvas: where the plan stops, relative to its start ------------------------------------------
@@ -3247,7 +3491,7 @@ function vcalViewFrom(steps, sx, sy, h) {
     measured: [], current: [sx, sy], failed: null };
 }
 function vcalDraw(ui) {
-  const v = VCAL.view, cv = ui ? document.getElementById(ui.canvas) : null;
+  const v = VCAL.view, cv = ui && ui.canvas ? document.getElementById(ui.canvas) : null;
   if (!v || !cv || typeof cv.getContext !== 'function') return;
   const t = vcalTokens();
   if (!t) return;
@@ -3288,6 +3532,7 @@ async function vcalRun(kind, params, ui) {
   VCAL.sessionId = null;
   VCAL.ui = ui;
   VCAL.log = []; VCAL.progress = ''; VCAL.askHtml = ''; VCAL.view = null;
+  if (ui.table) vcalSetHtml(ui.table, '');
   vcalSetRunning(true);
   const run = { kind, ui, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null };
   try {
@@ -3314,7 +3559,7 @@ async function vcalEnd(run, problem, ctx) {
   if (VCAL.view && run.started) VCAL.view.failed = VCAL.view.current;
   vcalLog(...lines);
   vcalDraw(run.ui);
-  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: ایستاد (${String((problem && problem.reason) || '')})${run.started ? `، مرحله‌ی ${faNum(run.k)}` : ''}.`);
+  logAction(`کالیبراسیون ${VCAL_KIND_FA[run.kind] || run.kind}: ایستاد (${String((problem && problem.reason) || '')})${run.started ? `، مرحله‌ی ${faNum(run.k)}` : ''}.`);
   if (VCAL.sessionId) {
     const id = VCAL.sessionId;
     VCAL.sessionId = null;
@@ -3336,6 +3581,8 @@ async function vcalRunPlan(run, params) {
     return vcalEnd(run, { reason: 'not_ready', detail: { armed: !!st.armed, gantry_enabled: !!st.gantry_enabled, datum_set: !!st.datum_set } });
   }
   vcalProgress('سرویس دوربین برنامه را می‌سازد...');
+  // The nozzle file as it was sent: block 3's old -> new table is drawn against it.
+  run.calib = calibData ? JSON.parse(JSON.stringify(calibData)) : null;
   const b = await vcPost('/session/begin', { kind: run.kind, params, status: vcalStatusSubset(st), calib: calibData || null });
   if (!b.ok) {
     if (b.reason === 'session_busy' && b.detail && b.detail.session_id && b.detail.why === 'another_session') {
@@ -3354,14 +3601,25 @@ async function vcalRunPlan(run, params) {
   run.steps = steps;
   run.limits = st.limits;
   run.st = st;
-  run.env = vcalEnvelope(steps, start, b.envelope, st);
+  run.env = vcalEnvelope(steps, start, b.envelope, st, run.kind);
+  if (run.kind === 'axes') {
+    // Block 3's own checks of the whole plan, before the confirm: the stations may follow nozzle
+    // 1's axis by no more than this page asked for, every nozzle is up (and waited for) before every
+    // move, and every nozzle's turns add up to 0.
+    const srvSlack = b.envelope && typeof b.envelope === 'object' ? vcalNum(b.envelope.recentre_mm) : null;
+    if (srvSlack === null || Math.abs(srvSlack - VCAL_AXES_RECENTRE_MM) > 1e-9) {
+      return vcalEnd(run, { reason: 'bad_plan', detail: { k: null, why: 'recentre_mm', got: srvSlack, want: VCAL_AXES_RECENTRE_MM } });
+    }
+    const axesBad = vcalAxesMoveCheck(steps, 0, st) || vcalRNet(steps);
+    if (axesBad) return vcalEnd(run, axesBad);
+  }
   VCAL.view = vcalViewFrom(steps, start[0], start[1], Math.max(run.env.hx, run.env.hy));
   vcalDraw(ui);
   vcalProgress('منتظر تأیید شما...');
   if (!vcalConfirm(ui.title, run.env, st)) return vcalEnd(run, { reason: 'declined', detail: {} });
   h = vcalHalted(run);
   if (h) return vcalEnd(run, h);
-  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: شروع (${faNum(run.steps.length)} مرحله).`);
+  logAction(`کالیبراسیون ${VCAL_KIND_FA[run.kind] || run.kind}: شروع (${faNum(run.steps.length)} مرحله).`);
   run.started = true;
   for (let j = 0; j < run.steps.length; j++) {
     const op = run.steps[j];
@@ -3517,7 +3775,10 @@ async function vcalMeasure(run, op, j) {
     if (Array.isArray(ins)) rest = ins.concat(rest);
     const cand = run.steps.slice(0, j + 1).concat(rest);
     const bad = vcalCheckLimits(cand, run.limits, [run.env.sx, run.env.sy], j + 1) || vcalValidatePlan(cand, j + 1, run.st) ||
-      vcalCheckEnvelope(cand, j + 1, run.env);
+      vcalCheckEnvelope(cand, j + 1, run.env) ||
+      // Block 3: from what the server believes now (the status read before this sample), every
+      // nozzle up and waited for before every move of the re-plan; the turns, sent and to come, net 0.
+      (run.kind === 'axes' ? vcalAxesMoveCheck(cand, j + 1, st) || vcalRNet(cand) : null);
     if (bad) return { problem: bad, ctx: 'mid' };
     run.steps = cand;
     if (VCAL.view) VCAL.view.planned = cand.slice(j + 1).filter(o => o.op === 'moveto').map(o => [o.x, o.y]).concat([[run.env.sx, run.env.sy]]);
@@ -3525,7 +3786,7 @@ async function vcalMeasure(run, op, j) {
   vcalDraw(run.ui);
   return null;
 }
-const VCAL_RECORD_KIND = { plate: 'top_plate', tipgrid: 'bottom_map' };
+const VCAL_RECORD_KIND = { plate: 'top_plate', tipgrid: 'bottom_map', axes: 'nozzle_axes' };
 async function vcalFinish(run) {
   vcalProgress('برازش و ذخیره‌ی نتیجه (تا دو دقیقه)...');
   // What is active of this kind before the finish. A finish this page gives up on (no answer within
@@ -3544,10 +3805,11 @@ async function vcalFinish(run) {
   VCAL.log = vcalResultLines(run.kind, fin);
   VCAL.log.push(vcalZBeliefHtml(vcalZBeliefs()));
   vcalRender();
-  logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: ذخیره شد (${String(fin.record_id || '')}، ${String((fin.verdict || {}).level || '')}).`);
+  logAction(`کالیبراسیون ${VCAL_KIND_FA[run.kind] || run.kind}: ذخیره شد (${String(fin.record_id || '')}، ${String((fin.verdict || {}).level || '')}).`);
   // A request of its own, after the finish: the answer in flight before it may not show the record it stored.
   const a = await vcalLoadActive(true);
   if (fin.activated === true) vcalLog(...await vcalApplyBridges(a, [fin.kind]));
+  if (run.kind === 'axes' && fin.kind === 'nozzle_axes') vcalLog(...await vcalAxesAfterFinish(run, fin));
   return true;
 }
 
@@ -3588,7 +3850,7 @@ function vcalResultLines(kind, fin) {
   const L = [`${vcalVerdictTag(level)} ${vcalKeyFa(fin.kind, r)} · رکورد ${vcalS(fin.record_id)}`];
   if (fin.activated === true) L.push('✓ فعال شد؛ از این به بعد اندازه‌گیری‌ها با این کالیبراسیون حساب می‌شوند.');
   else if (level === 'warn') {
-    L.push(visionFa({ reason: 'fit_residual', detail: Object.assign({ level: 'warn' }, fin.detail || {}) }));
+    L.push(visionFa({ reason: 'fit_residual', detail: Object.assign({ level: 'warn' }, fin.detail || {}, { kind: fin.kind === 'nozzle_axes' ? 'nozzle_axes' : null }) }));
     // Inside a JS string in an onclick attribute esc() cannot stop a quote breakout (the HTML parser
     // decodes &#39; back to ' before the handler is compiled), so only checked values go there: the
     // id matched VCAL_RECORD_ID, and the kind is one of VCAL_BRIDGE's own keys, never the answer's text.
@@ -3614,10 +3876,30 @@ function vcalResultLines(kind, fin) {
     L.push(`چرخش ${vcalN(r.rot_deg, 2, true)}° · آینه‌ای: ${r.mirrored === true ? 'بله' : r.mirrored === false ? 'خیر' : 'نامعلوم'} · خطا rms ${vcalN(r.rms_px, 3)} px، بیشینه ${vcalN(r.max_px, 3)} px · ${vcalN(r.n_distinct)} جای متفاوت از ${vcalN(r.n)} توقف · شبکه ±${vcalN(r.half_mm, 3)} mm`);
     const gt = Array.isArray(r.g_tip_on_centre) ? r.g_tip_on_centre : [];
     L.push(`نوک نازل ${vcalN(r.nozzle)} وسط تصویر است وقتی گانتری در X=${vcalN(gt[0], 3)}، Y=${vcalN(gt[1], 3)} mm باشد (نوک، نه محور: R نچرخید).`);
+  } else if (fin.kind === 'nozzle_axes') {
+    const g1 = Array.isArray(r.g_1_star) ? r.g_1_star : [];
+    L.push(g1.length
+      ? `محور نازل ۱ وسط تصویر دوربین پایین است وقتی گانتری در X=${vcalN(g1[0], 3)}، Y=${vcalN(g1[1], 3)} mm باشد؛ آفست هر نازل نسبت به همین محور است (جدول زیر).`
+      : 'نازل ۱ در این اجرا اندازه‌گیری نشد، پس آفستی نسبت به آن حساب نشد؛ محور نازل‌ها در جدول زیر است.');
+    const rc = (r.stations_followed_axis && typeof r.stations_followed_axis === 'object') ? r.stations_followed_axis : {};
+    const sh = Array.isArray(rc.shift_mm) ? rc.shift_mm : [];
+    if (rc.applied === true) L.push(`جای نازل‌های بعدی ${vcalN(sh[0], 3, true)} و ${vcalN(sh[1], 3, true)} mm دنبال محور نازل ۱ جابه‌جا شد.`);
+    else if (rc.why === 'beyond_limit') L.push(`⚠ محور نازل ۱ ${vcalN(sh[0], 3, true)} و ${vcalN(sh[1], 3, true)} mm با جای شروع فرق داشت، بیش از ±${vcalN(rc.limit_mm, 1)} mm، پس جای نازل‌های بعدی جابه‌جا نشد؛ آفست‌ها همچنان درست حساب شده‌اند.`);
+    const jogs = Array.isArray(r.jogs) ? r.jogs.length : 0;
+    if (jogs) L.push(`${vcalN(jogs)} بار نوک نازلی در تصویر نبود و با جوگ آورده شد.`);
+    const noz = (r.nozzles && typeof r.nozzles === 'object') ? r.nozzles : {};
+    const notTurned = Object.keys(noz).filter(k => /^\d{1,2}$/.test(k) && noz[k] && typeof noz[k] === 'object' && noz[k].skipped === 'r_not_turned');
+    if (notTurned.length) L.push(`⚠ R نازل‌های ${notTurned.map(k => vcalN(+k)).join('، ')} را نچرخاند (نوک کمتر از حد جابه‌جا شد یا دایره‌ای نشد)؛ این نازل‌ها کنار گذاشته شدند و برایشان آفستی نوشته نمی‌شود.`);
   }
   const ev = Array.isArray(fin.evidence) ? fin.evidence : [];
+  const evName = w => {
+    if (w === 'last') return 'تصویر آخرین توقف';
+    if (w === 'first') return 'تصویر اولین توقف';
+    const m = /^nozzle_(\d{1,2})$/.exec(String(w));
+    return m ? `تصویر نازل ${vcalN(+m[1])}` : `تصویر ${vcalS(w)}`;
+  };
   const links = ev.filter(e => e && /^[0-9a-f]{8,128}$/i.test(String(e.image))).map(e =>
-    `<a href="${CAM}/api/evidence/image/${encodeURIComponent(String(e.image))}" target="_blank" rel="noopener">${e.which === 'last' ? 'تصویر آخرین توقف' : 'تصویر اولین توقف'}</a>`);
+    `<a href="${CAM}/api/evidence/image/${encodeURIComponent(String(e.image))}" target="_blank" rel="noopener">${evName(e.which)}</a>`);
   if (links.length) L.push('شاهد: ' + links.join(' · '));
   return L;
 }
@@ -3704,9 +3986,10 @@ async function vcalLoadActive(fresh) {
   VCAL.activeLoading = job;
   return job;
 }
-// Lines added under a block's result: the plate's for top_plate, the tip grid's for bottom_map.
+// Lines added under a block's result: the plate's for top_plate, the tip grid's for bottom_map,
+// block 3's for nozzle_axes.
 function vcalAppend(kind, lines) {
-  const el = document.getElementById(kind === 'bottom_map' ? VCAL_UI.tipgrid.out : VCAL_UI.plate.out);
+  const el = document.getElementById(kind === 'bottom_map' ? VCAL_UI.tipgrid.out : kind === 'nozzle_axes' ? VCAL_UI.axes.out : VCAL_UI.plate.out);
   if (el) el.innerHTML = [el.innerHTML, ...lines].filter(Boolean).join('\n');
 }
 // After a finish this page gave up on: did the camera service store and activate a record of this
@@ -3723,6 +4006,13 @@ async function vcalFinishAftermath(kind, pre) {
   const now = idOf(a);
   if (now === before) {
     return ['سرویس دوربین تا این لحظه کالیبراسیون تازه‌ای از این نوع فعال نکرده، ولی ممکن است هنوز در حال ذخیره باشد. پیش از «🎯 رفتن دقیق روی نشانگر» و جادوگرها، زبانه‌ی کالیبراسیون را دوباره باز کنید و خلاصه‌ی بالای کارت را ببینید.'];
+  }
+  if (kind === 'nozzle_axes') {
+    // Block 3: the offsets of a run reported as stopped are not written by this page on its own.
+    // The button is put in an onclick only with an id that is a record id of this kind.
+    const ok = VCAL_RECORD_ID.test(now) && now.startsWith('nozzle_axes-');
+    return [`⚠ با این حال سرویس دوربین رکورد ${vcalS(now)} را ذخیره و فعال کرد، ولی آفست‌های آن در فایل نازل‌ها نوشته نشد. اگر می‌خواهید از این به بعد با آن کار شود، دکمه‌ی زیر را بزنید.`,
+      ok ? `<span class="toolbar"><button class="btn" onclick="vcalAxesAccept('${esc(now)}')">ثبت آفست‌ها در فایل نازل‌ها</button></span>` : ''];
   }
   const kindLit = Object.keys(VCAL_BRIDGE).find(k => k === kind);
   return [`⚠ با این حال سرویس دوربین رکورد ${vcalS(now)} را ذخیره و فعال کرد. مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kindLit].cam} به سرور داده نشد، پس «🎯 رفتن دقیق روی نشانگر» و جادوگرها هنوز با مقیاس قبلی حرکت می‌کنند. اگر می‌خواهید از این به بعد با این رکورد حرکت کنند، دکمه‌ی زیر را بزنید.`,
@@ -3753,11 +4043,198 @@ async function vcalActivate(rid, kind) {
   add(['✓ فعال شد.', ...await vcalApplyBridges(a, [kind])]);
   return true;
 }
+// --- Block 3: the nozzles' axes, and their offsets in nozzle-calibration.json ---------------------------
+// A nozzle_axes record's proposal (vision_session.propose_offsets: the nozzle_1 frame, nozzle 1 at
+// 0, 0, the centre g_1*) as /api/calibration/apply-offsets takes it - checked here field by field,
+// and only the fields that endpoint knows are sent. {body} or {bad: {why, n?}}.
+function vcalOffsetsBody(rec) {
+  const bad = (why, extra) => ({ bad: Object.assign({ why }, extra || {}) });
+  if (!rec || typeof rec !== 'object' || rec.kind !== 'nozzle_axes' || !VCAL_RECORD_ID.test(String(rec.id))) return bad('not_axes');
+  const p = (rec.result && typeof rec.result === 'object') ? rec.result.proposal : null;
+  if (!p || typeof p !== 'object' || !p.nozzles || typeof p.nozzles !== 'object' || Array.isArray(p.nozzles)) return bad('no_proposal');
+  if (p.offset_frame !== 'nozzle_1') return bad('frame');
+  const within = (v, lim) => vcalNum(v) !== null && Math.abs(v) <= lim;
+  const c = p.bottom_camera_center;
+  if (!c || typeof c !== 'object' || !within(c.x_mm, 1000) || !within(c.y_mm, 1000)) return bad('centre');
+  const given = v => v !== undefined && v !== null;
+  const out = {};
+  for (const k of Object.keys(p.nozzles)) {
+    if (!/^(?:[1-9]|1[0-2])$/.test(k)) return bad('nozzle_key');
+    const n = Number(k), v = p.nozzles[k];
+    if (!v || typeof v !== 'object' || !within(v.offset_x_mm, 1000) || !within(v.offset_y_mm, 1000)) return bad('nozzle', { n });
+    const e = { offset_x_mm: v.offset_x_mm, offset_y_mm: v.offset_y_mm };
+    if (given(v.focus_z_steps)) {
+      if (!Number.isInteger(v.focus_z_steps) || v.focus_z_steps < 0) return bad('nozzle', { n });
+      e.focus_z_steps = v.focus_z_steps;
+    }
+    if (given(v.wobble_um)) {
+      if (!within(v.wobble_um, 1000) || v.wobble_um < 0) return bad('nozzle', { n });
+      e.wobble_um = v.wobble_um;
+    }
+    if (given(v.wobble_phase_deg)) {
+      if (!within(v.wobble_phase_deg, 360)) return bad('nozzle', { n });
+      e.wobble_phase_deg = v.wobble_phase_deg;
+    }
+    out[k] = e;
+  }
+  if (!out['1'] || out['1'].offset_x_mm !== 0 || out['1'].offset_y_mm !== 0) return bad('nozzle_1');
+  return { body: { record_id: rec.id, offset_frame: 'nozzle_1', datum_id: typeof p.datum_id === 'string' ? p.datum_id : null,
+    bottom_camera_center: { x_mm: c.x_mm, y_mm: c.y_mm }, nozzles: out } };
+}
+// Writes a nozzle_axes record's proposal to nozzle-calibration.json (POST
+// /api/calibration/apply-offsets: a validated merge, a refusal leaves the file as it was), then
+// reads the file back into the calibration table (loadCalibrationData, which renders it with
+// renderCalibTable). {ok, retry, lines}.
+// ⚠ A nozzle written with focus_z_steps becomes calibrated, and from then on move-to-bottom-cam
+// LOWERS it to that depth on its own, open loop: the head board acknowledges nothing, so its height
+// is a belief, and no software stop is proven to reach its Z lift (106r's effect is unproven). The
+// other standing residuals hold for every move made by those offsets: a single-channel E-stop that
+// needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+// drive-enforced travel limit (the soft limits live only in the PowerShell host, which refuses a
+// bottom-camera target outside them); Y1/Y2 racking undetected.
+async function vcalApplyOffsets(rec) {
+  const b = vcalOffsetsBody(rec);
+  if (b.bad) return { ok: false, retry: false, lines: [VISION_FA.offsets_unusable(Object.assign({ id: rec && rec.id }, b.bad))] };
+  let d = null;
+  try {
+    d = await serverFetch('/api/calibration/apply-offsets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(b.body) });
+  } catch (e) { d = null; }
+  if (d && typeof d === 'object' && d.error) return { ok: false, retry: true, lines: [VISION_FA.offsets_refused({ error: d.error })] };
+  if (!d || typeof d !== 'object' || d.success !== true) return { ok: false, retry: true, lines: [VISION_FA.offsets_silent({})] };
+  const ns = Object.keys(b.body.nozzles).map(Number).sort((x, y) => x - y);
+  const fz = ns.filter(n => b.body.nozzles[n].focus_z_steps !== undefined);
+  logAction(`آفست نازل‌ها از رکورد ${String(rec.id)} در فایل نازل‌ها نوشته شد (نازل‌های ${ns.map(n => faNum(n)).join('، ')}).`);
+  await loadCalibrationData();
+  return { ok: true, retry: false, lines: [`✓ آفست نازل‌های ${vcalList(ns)} نسبت به نازل ۱ و جای دوربین پایین در فایل نازل‌ها نوشته شد (رکورد ${vcalS(rec.id)}).` +
+    (fz.length ? ` عمق فوکوس نازل‌های ${vcalList(fz)} هم نوشته شد، پس از این به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد.` : '')] };
+}
+// The record by its id from the camera service - only one that still hashes to its id - and its
+// proposal written (the ok verdict's automatic write; vcalAxesAccept for the operator's click).
+// ⚠ This write makes move-to-bottom-cam lower the written nozzles on its own, open loop, under the standing
+// residuals: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards
+// acknowledge nothing; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalAxesWrite(rid) {
+  const retry = `<span class="toolbar"><button class="btn" onclick="vcalAxesAccept('${esc(rid)}')">ثبت آفست‌ها در فایل نازل‌ها</button></span>`;
+  const g = await vc(`/cal/record/${encodeURIComponent(rid)}`);
+  if (!g.ok) return [visionFa(g) + ' آفست‌ها در فایل نازل‌ها نوشته نشد.', retry];
+  if (g.verified !== true || !g.record || typeof g.record !== 'object' || g.record.id !== rid) return [VISION_FA.offsets_unusable({ id: rid, why: 'unverified' })];
+  const a = await vcalApplyOffsets(g.record);
+  return a.retry ? a.lines.concat([retry]) : a.lines;
+}
+const VCAL_SKIP_FA = {
+  nozzle_unhomed: () => 'ریست هد بالا رفتنش را ندید',
+  focus_not_found: o => `بین ${vcalN(o.a, 2)} و ${vcalN(o.b, 2)} mm تیز نشد`,
+  not_measured: () => 'اندازه‌گیری نشد',
+  r_not_turned: o => `نوکش در هشت زاویه ${vcalN(o.tip_spread_um, 2)} µm جابه‌جا شد (حد ${vcalN(o.floor_um, 1)} µm) یا دایره‌ای نشد؛ R نچرخانده`,
+};
+// Block 3's result table: per nozzle the offset relative to nozzle 1 and the focus depth, old (the
+// nozzle file as the run was begun with) -> new (the proposal), the runout and the circle's error;
+// and the bottom camera's centre. mode: 'auto' (an ok verdict: written now), 'proposed' (warn:
+// written only on the click), 'none'.
+function vcalAxesTable(r, calib, mode) {
+  const noz = (r && r.nozzles && typeof r.nozzles === 'object') ? r.nozzles : {};
+  const prop = (r && r.proposal && typeof r.proposal === 'object' && r.proposal.nozzles && typeof r.proposal.nozzles === 'object') ? r.proposal : null;
+  const old = (calib && calib.offset_frame === 'nozzle_1' && calib.nozzles && typeof calib.nozzles === 'object') ? calib.nozzles : null;
+  const pair = (a, b, nd) => `${vcalN(a, nd)} → ${vcalN(b, nd)}`;
+  const cap = mode === 'auto' ? 'با نتیجه‌ی قابل قبول، ستون «بعد» خودکار در فایل نازل‌ها نوشته می‌شود.'
+    : mode === 'proposed' ? 'پیشنهاد: تا «ثبت آفست‌ها در فایل نازل‌ها» را نزنید در فایل نازل‌ها نوشته نمی‌شود.'
+      : 'چیزی در فایل نازل‌ها نوشته نمی‌شود.';
+  const rows = [];
+  for (const k of Object.keys(noz).filter(x => /^\d{1,2}$/.test(x)).sort((a, b) => a - b)) {
+    const v = (noz[k] && typeof noz[k] === 'object') ? noz[k] : {};
+    const o = old && old[k] && typeof old[k] === 'object' ? old[k] : {};
+    if (typeof v.skipped === 'string') {
+      const why = Object.prototype.hasOwnProperty.call(VCAL_SKIP_FA, v.skipped) ? VCAL_SKIP_FA[v.skipped](v) : vcalS(v.skipped);
+      rows.push(`<tr><td>نازل ${vcalN(+k)}</td><td colspan="5">—</td><td>کنار گذاشته شد: ${why}</td></tr>`);
+      continue;
+    }
+    const pn = prop && prop.nozzles[k] && typeof prop.nozzles[k] === 'object' ? prop.nozzles[k] : null;
+    rows.push(`<tr><td>نازل ${vcalN(+k)}</td><td>${pn ? pair(o.offset_x_mm, pn.offset_x_mm, 3) : '—'}</td><td>${pn ? pair(o.offset_y_mm, pn.offset_y_mm, 3) : '—'}</td>` +
+      `<td>${pair(o.focus_z_steps, v.focus_z_steps, 0)}</td><td>${vcalN(v.runout_um, 1)}</td><td>${vcalN(v.rms_um, 2)}</td><td>اندازه‌گیری شد</td></tr>`);
+  }
+  if (prop) {
+    const c = (prop.bottom_camera_center && typeof prop.bottom_camera_center === 'object') ? prop.bottom_camera_center : {};
+    const oc = (calib && calib.bottom_camera_center && typeof calib.bottom_camera_center === 'object') ? calib.bottom_camera_center : {};
+    rows.push(`<tr><td>جای دوربین پایین (محور نازل ۱ روی وسط تصویر)</td><td>${pair(oc.x_mm, c.x_mm, 3)}</td><td>${pair(oc.y_mm, c.y_mm, 3)}</td><td colspan="4">—</td></tr>`);
+  }
+  return `<caption style="caption-side:top;text-align:right;color:var(--dim);font-size:11.5px;padding:6px 12px">${cap}${old ? '' : ' (عددهای «قبل» نامعلوم‌اند: فایل نازل‌ها در این صفحه نسبت به نازل ۱ خوانده نشده بود.)'}</caption>` +
+    '<thead><tr><th>نازل</th><th>آفست X نسبت به نازل ۱ (mm، قبل → بعد)</th><th>آفست Y نسبت به نازل ۱ (mm، قبل → بعد)</th><th>عمق فوکوس (گام، قبل → بعد)</th><th>لنگی (µm)</th><th>خطای دایره (µm)</th><th>وضعیت</th></tr></thead>' +
+    `<tbody>${rows.join('')}</tbody>`;
+}
+// After block 3's finish: the table, and the offsets - written at once for an ok verdict that the
+// camera service activated, offered for a warn verdict («ثبت آفست‌ها در فایل نازل‌ها»), never for
+// a fail verdict, and not at all without nozzle 1 (reference_nozzle_missing). Returns the lines.
+// ⚠ An automatic write here is the same one vcalAxesWrite makes, under the same standing residuals: a
+// single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge
+// nothing; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalAxesAfterFinish(run, fin) {
+  const r = (fin.result && typeof fin.result === 'object') ? fin.result : {};
+  const level = (fin.verdict && fin.verdict.level) || 'fail';
+  const rid = VCAL_RECORD_ID.test(String(fin.record_id)) && String(fin.record_id).startsWith('nozzle_axes-') ? String(fin.record_id) : null;
+  const prop = (r.proposal && typeof r.proposal === 'object') ? r.proposal : null;
+  const auto = level === 'ok' && fin.activated === true && prop !== null && rid !== null;
+  vcalSetHtml(VCAL_UI.axes.table, vcalAxesTable(r, run.calib, auto ? 'auto' : level === 'warn' && prop && rid ? 'proposed' : 'none'));
+  if (!prop) return [VISION_FA.reference_nozzle_missing({})];
+  if (level === 'warn') {
+    return rid ? [`<span class="toolbar"><button class="btn" onclick="vcalAxesAccept('${esc(rid)}')">ثبت آفست‌ها در فایل نازل‌ها</button></span>`] : [];
+  }
+  if (level !== 'ok') return [];
+  if (rid === null) return [VISION_FA.offsets_unusable({ id: fin.record_id, why: 'not_axes' })];
+  if (!auto) return ['⚠ نتیجه قابل قبول بود ولی سرویس دوربین آن را فعال نکرد، پس آفست‌ها در فایل نازل‌ها نوشته نشد.'];
+  return vcalAxesWrite(rid);
+}
+// «ثبت آفست‌ها در فایل نازل‌ها»: the operator's click for a warn-level record (and the retry after a
+// write that failed): after a confirm that says what changes, the record is made the active
+// nozzle_axes and its proposal written - the end state of an ok verdict. One at a time; not while a
+// plan of this page or one of its motion routines runs (move-to-bottom-cam reads these offsets).
+// ⚠ What vcalApplyOffsets says: from then on move-to-bottom-cam lowers these nozzles on its own,
+// open loop. A single-channel E-stop that needs a person; no external device monitoring (EDM); no
+// guard interlock; no controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the
+// vendor boards acknowledge nothing; no software stop is proven to reach the Z lifts (106r).
+async function vcalAxesAccept(rid) {
+  const add = lines => vcalAppend('nozzle_axes', lines);
+  if (VCAL.busy) { add([VISION_FA.session_busy({ here: true })]); return false; }
+  if (PAGE_MOTION.size) { add([VISION_FA.page_motion({ codes: pageMotionCodes() }, 'offsets')]); return false; }
+  if (VCAL.offsetsBusy) { add(['نوشتن آفست‌ها در فایل نازل‌ها هنوز تمام نشده است؛ صبر کنید و بعد دوباره بزنید.']); return false; }
+  if (!VCAL_RECORD_ID.test(String(rid)) || !String(rid).startsWith('nozzle_axes-')) { add(['این شناسه رکورد محور نازل‌ها نیست؛ چیزی در فایل نازل‌ها نوشته نشد.']); return false; }
+  VCAL.offsetsBusy = true;
+  try {
+    const g = await vc(`/cal/record/${encodeURIComponent(rid)}`);
+    if (!g.ok) { add([visionFa(g) + ' آفست‌ها در فایل نازل‌ها نوشته نشد.']); return false; }
+    if (g.verified !== true || !g.record || typeof g.record !== 'object' || g.record.id !== rid) { add([VISION_FA.offsets_unusable({ id: rid, why: 'unverified' })]); return false; }
+    const b = vcalOffsetsBody(g.record);
+    if (b.bad) { add([VISION_FA.offsets_unusable(Object.assign({ id: rid }, b.bad))]); return false; }
+    const f = (v, nd = 0) => vcalFa(v, nd) || 'نامعلوم';
+    const ns = Object.keys(b.body.nozzles).map(Number).sort((x, y) => x - y);
+    const fz = ns.filter(n => b.body.nozzles[n].focus_z_steps !== undefined);
+    const did = b.body.datum_id;
+    const moved = did !== null && machineState && typeof machineState.datum_id === 'string' && machineState.datum_id !== did;
+    const L = [`آفست نازل‌های ${ns.map(n => f(n)).join('، ')} نسبت به نازل ۱ از رکورد ${rid} در فایل نازل‌ها نوشته شود و این رکورد فعال شود؟`,
+      `جای دوربین پایین: X=${f(b.body.bottom_camera_center.x_mm, 3)}، Y=${f(b.body.bottom_camera_center.y_mm, 3)} mm (جدول زیر مرحله‌ی ۳ قبل و بعد را نشان می‌دهد).`];
+    if (fz.length) L.push(`عمق فوکوس نازل‌های ${fz.map(n => f(n)).join('، ')} هم نوشته می‌شود: از آن به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد، بدون این‌که ارتفاعشان اندازه گرفته شود.`);
+    if (moved) L.push('⚠ مرجع دستگاه از زمان این اندازه‌گیری عوض شده (Home یا «⟲ ریست» دوباره)؛ جای دوربین پایین با مرجع قبلی اندازه گرفته شده و اگر Home دقیقاً همان‌جا نیفتاده باشد، جابه‌جاست.');
+    if (!confirm(L.join('\n'))) return false;
+    if (g.active !== true) {
+      const act = await vcPost(`/cal/activate?id=${encodeURIComponent(rid)}`, {});
+      if (!act.ok) { add([visionFa(act) + ' آفست‌ها در فایل نازل‌ها نوشته نشد.']); return false; }
+    }
+    const a = await vcalApplyOffsets(g.record);
+    await vcalLoadActive();
+    add(a.lines);
+    return a.ok;
+  } finally {
+    VCAL.offsetsBusy = false;
+  }
+}
+
 // At boot: the summary, and each bridge the server does not have yet (its cam_xx or bcam_xx is null)
 // from the active record that verified. A bridge the server already has is never overwritten here.
 async function vcalBoot() {
   vcalB1Envelope();
   vcalB2Envelope();
+  vcalB3Render();
   const a = await vcalLoadActive();
   const g = machineState && machineState.gantry_cfg;
   if (!a || !a.ok || !g || typeof g !== 'object') return;
@@ -3828,6 +4305,47 @@ async function vcalTipGrid() {
   const p = vcalTipParams();
   if (p.bad) { vcalReport(VCAL_UI.tipgrid, [VISION_FA.bad_input(p.bad)]); return false; }
   return vcalRun('tipgrid', p.params, VCAL_UI.tipgrid);
+}
+// Block 3's nozzle list: one checkbox per fitted nozzle, ticked from VCAL.b3Ticks; a nozzle the last
+// head reset did not home is marked - the camera service skips it (nozzle_unhomed), and the confirm
+// says so. No I/O: drawn from machineState at boot, when the calibration tab opens and at each run.
+function vcalB3Render() {
+  const box = document.getElementById('vcalNozList');
+  if (!box) return;
+  const st = machineState || {};
+  const unhomed = st.z_homed === true ? vcalUnhomedList(st.z_unhomed) : [];
+  const h = [];
+  for (let n = 1; n <= vcalNozzleCount(st); n++) {
+    h.push(`<label style="display:flex;gap:4px;align-items:center;font-size:12.5px"><input type="checkbox" id="vcalNoz${n}"${VCAL.b3Ticks.has(n) ? ' checked' : ''} onchange="vcalB3Tick(${n}, this.checked)"> ${vcalN(n)}` +
+      (unhomed.includes(n) ? ' <span class="tag warn">ریست هد بالا رفتنش را ندید؛ کنار گذاشته می‌شود</span>' : '') + '</label>');
+  }
+  box.innerHTML = h.join('');
+}
+function vcalB3Tick(n, on) {
+  const k = Number(n);
+  if (!Number.isInteger(k) || k < 1 || k > 12) return;
+  if (on === true) VCAL.b3Ticks.add(k); else VCAL.b3Ticks.delete(k);
+}
+// Block 3's params (vision_session.axes_params): the ticked fitted nozzles, the focus window
+// (1 mm above nozzle 1's depth, up to the field below it), 800 steps per turn, the head board's
+// waits, and how far the later stations may follow nozzle 1's axis - the figure the confirm states
+// and every re-plan is held to.
+function vcalAxesParams() {
+  const count = vcalNozzleCount(machineState);
+  const nozzles = Array.from(VCAL.b3Ticks).filter(n => Number.isInteger(n) && n >= 1 && n <= count).sort((a, b) => a - b);
+  if (!nozzles.length) return { bad: { why: 'no_nozzle' } };
+  const win = vcalField('vcalFocusWin', 0.25, 1, 'بازه‌ی جستجوی فوکوس (mm)');
+  const zms = vcalField('vcalZMsPerMm', VCAL_Z_MS_MIN, 2000, 'انتظار برای هر میلی‌متر بالا رفتن Z (ms)');
+  const rms = vcalField('vcalRMsPerStep', 0, 10, 'انتظار برای هر گام چرخش R (ms)');
+  for (const f of [win, zms, rms]) if (f.bad) return { bad: f.bad };
+  return { params: { nozzles, focus_window_mm: [-1.0, win.v], steps: VCAL_AXES_STEPS, r_ms_per_step: rms.v, z_ms_per_mm: zms.v,
+    recentre_mm: VCAL_AXES_RECENTRE_MM } };
+}
+async function vcalAxes() {
+  vcalB3Render();
+  const p = vcalAxesParams();
+  if (p.bad) { vcalReport(VCAL_UI.axes, [VISION_FA.bad_input(p.bad)]); return false; }
+  return vcalRun('axes', p.params, VCAL_UI.axes);
 }
 // 🔍: one look through the camera; nothing moves.
 async function vcalLook(ui, path, render) {

@@ -2491,3 +2491,132 @@ A plan that fails any check is refused, never clamped, and nothing is sent. Then
 **Not verified.** Nothing was run on the machine or against a camera, and the page was not run in a browser. Windows PowerShell 5.1 was not run. Python 3.8 was only compile-checked, since its OpenCV and NumPy are not installed here.
 
 **Mutants.** Sixteen new mutants of the page, one per fix or guard above (scratchpad `c5-mut/mutate.mjs`), are each caught by `scripts/test_vcal_page.mjs`, and the new test file fails on the page at HEAD. The 26 mutants of the first commit (scratchpad `mut-c5-fix/`) were run again on this page and are each still caught.
+
+## 2026-10-20 (0201 plan, commit C6) — block 3 lowers each nozzle in turn over the bottom camera, turns it, and writes the offsets it finds to the nozzle file
+
+**What changed.** The camera service has a third session kind, `axes` (`vision_session.plan_axes` and `AxesSession`), and the calibration card has block 3, `#vcalB3` in `webui/index.html`. The page runs it like blocks 1 and 2: one plan from `/api/v2/session/begin`, one confirm, then the server routes that already existed (`/api/moveto`, `/api/head/z-to`, `/api/head/r`, `/api/camera/light`). The one thing it does that blocks 1 and 2 do not is to **write**: an `ok` result goes into `nozzle-calibration.json` through `/api/calibration/apply-offsets` (section 23b of `webui-server.ps1`, unchanged). The plan:
+- turns the lower lamp on. Every nozzle the status believes down is raised first and waited for, except nozzle 1 when it is in the run.
+- measures nozzle 1 first, where the gantry stands and at the depth the operator set by hand (`z_ref`, its commanded Z). It is refused (`ref_focus_not_set`) when no head reset has homed the nozzles, when nozzle 1 is not down, or when it is too shallow for the sweep. It is also refused (`nozzle_unhomed`, `reference`) when nozzle 1 is one the last reset did not home.
+- puts every other nozzle at `G − (seed_n − seed_1)`. The seeds are the offsets in the nozzle file the page sends. A nozzle with no offset there is refused (`nozzle_no_offset`), so no station is guessed. `G` is the start until nozzle 1's axis (`g_1*`) is measured. After that the later stations follow `g_1*`, but only by up to 2.0 mm per axis. The page asks for 2.0 mm and refuses a session that answers with any other figure.
+- runs the same sequence for each nozzle:
+  1. the gantry move, made with every nozzle up;
+  2. Z down to `z_ref`;
+  3. a measurement that finds the tip;
+  4. a focus sweep from `z_ref − 1.0` to `z_ref + 0.5` mm in 0.25 mm steps. It never goes deeper than `z_ref` plus the window, and a window over 1.0 mm is refused;
+  5. Z to the sharpest depth, never deeper than the sweep went;
+  6. eight views of the tip, with R turned 7 × +800 steps between them;
+  7. R turned −5600 (net 0) and a closure view;
+  8. Z to 0.
+- waits, before every gantry move, until every nozzle is up and for 300 ms + `z_ms_per_mm` per mm after the raise. Plan §5.1 asked for this only before moves longer than 2 mm.
+- skips a listed nozzle that the last reset did not home. It is never lowered.
+- raises a nozzle whose sharpest view is at either end of the sweep, sets it aside (`focus_not_found`) and goes on with the next one.
+- ends the run (`z_not_moved`) on a sweep whose sharpness hardly changes, because the head board did not move Z.
+- asks when a tip is not in the image where expected. The operator jogs it into view and presses «ادامه». A tip lost later in the run ends the run.
+
+**What the page checks before anything runs, and again on every re-plan.** It applies the checks of blocks 1 and 2: the soft limits, the fields, `GET /session/<id>` before each motion op, and every way a run ends. Block 3 adds its own twins of what `plan_axes` promises:
+- at every gantry move every nozzle is up, judged from the heights the status reports and the commands since (`down_at_move`);
+- the waits since the last raise cover 300 ms + 100 ms per mm, the least the form allows (`raise_not_waited`);
+- every nozzle's R commands add up to 0 (`r_net`);
+- the session uses the 2.0 mm that the page asked for (`recentre_mm`).
+
+A re-plan has two further limits:
+- a gantry stop must be within 2.0 mm per axis of a stop the confirm listed;
+- a Z that the confirm did not list must lie between 0 and the deepest depth the confirm sent **that** nozzle to, which is where the sweep's focus goes.
+
+R commands stay exact. Each failure ends the run before any of the new plan is sent.
+
+**The writer.** For an `ok` verdict the camera service activates the record. The page then writes it without a further confirm, as the one confirm said it would:
+1. It reads the record back from `GET /api/v2/cal/record/<id>`. It uses the record only if it still hashes to its id and is the record that was asked for.
+2. It checks the proposal field by field (`vcalOffsetsBody`): the `nozzle_1` frame, nozzle 1 at exactly 0, 0, finite numbers within 1000 mm, nozzles 1..12, and a whole, non-negative `focus_z_steps`.
+3. It POSTs `{record_id, offset_frame: "nozzle_1", datum_id, bottom_camera_center: g_1*, nozzles: {n: offset, focus_z_steps, wobble_um, wobble_phase_deg}}` to `/api/calibration/apply-offsets`, once.
+4. It reads the file back (`loadCalibrationData`).
+
+A `warn` result is written only after «ثبت آفست‌ها در فایل نازل‌ها» and a confirm. That confirm names the nozzles, the centre, the focus consequence and a datum that changed since. The click then activates the record and writes it. The click is refused:
+- while a plan runs;
+- while one of this page's motion routines runs (move-to-bottom-cam reads these offsets);
+- while another write is in flight.
+
+A `fail` result is never written. A run without nozzle 1 writes nothing (`reference_nozzle_missing`). A refused write, an answer that is not the server's, or a record the camera service could not be asked for writes nothing, says so, and offers the same button again. A record that no longer verifies, or whose proposal fails a check, writes nothing, and no button is offered for it.
+
+**What a write changes on the machine.**
+- `bottom_camera_center` becomes `g_1*`. Move-to-bottom-cam aims every nozzle from it.
+- Each nozzle written with `focus_z_steps` becomes `calibrated`. From then on, **move-to-bottom-cam lowers it to that depth on its own**. Before, only nozzles marked calibrated by hand were lowered, so after a B3 run more nozzles are.
+- The old wizard (step 1 imprint → `top_link`; step 2b and the hand «ذخیره» for nozzle 1 → the centre; nozzle n → centre − its position) was already in this frame (e19cbcf) and is unchanged. It is now tested.
+
+**⚠ Residuals, as built.**
+- **A nozzle is lowered before its tip is seen.** Each later nozzle goes down to `z_ref` at a station computed from the nozzle file's offsets. If that offset is far wrong, it goes down beside the bottom camera, onto whatever is there. Nothing checks the seed before the Z-down. The confirm and the warn-note say so.
+- **The jog at an ask is made with that nozzle down** at nozzle 1's hand-set depth. Nothing sees the jog. The E-stop is the only stop.
+- **The page's down-at-move and raise-wait checks are on beliefs.** The head board acknowledges nothing. A raise that was sent counts as done after its wait. A nozzle the last reset did not home counts as unknown, not as down: the confirm names it, and nothing can raise it.
+- **R is commanded with no feedback.** "Net 0" is a sum of commands. A lost step leaves the nozzle's angle off without any sign.
+- **A run that ends part-way leaves the nozzle being measured down.** That covers `z_not_moved`, a tip lost, STOP, ⏹, a refusal or the camera service gone. There is no recovery raise, as in blocks 1 and 2.
+- **A run that ends part-way leaves R where it was last sent.** R is left at the last angle sent, up to 7 × 800 steps from zero. No R return is sent, and nothing moves R back. The return to net zero (−7 × steps) is sent after the eighth view and before the closure view, so a run that ends before it has R at its last angle, and the run's end is not a return to the start.
+- **The Z depths are in mm of a scale nobody has measured.** Every depth in B3 (`z_ref`, the sweep, the focus) is in mm from `z_pulses_per_mm` of the status. Without that value the plan is refused (`z_scale_unknown`), and the plate and tip-grid raises, which had assumed 100 pulses/mm, are refused the same way. The server always sends the value: when the head configuration does not hold it, `webui-server.ps1` uses **100.0** (line 1714, read at line 1866). That number is read from the configuration and checked by nothing - it is the open Z-lift scale item in the project brief - so a wrong scale puts each depth at some other height than its number says.
+- **The turn floor is a decision.** A tip counts as turned only when its views describe a circle and move at least `AXES_TURN_FLOOR_UM` = 3 µm (`_turned`). The camera's tip-centre noise is measured nowhere on this machine. In a scratch run on the rig's bottom-camera geometry (200 trials of 8 views of a still tip, not committed) the spread was 0.34 µm median and 0.53 µm at most. So a real runout under 3 µm reads as not turned, exactly as a dead R does. Nobody has chosen the floor against the real camera.
+- **The automatic write makes later motion automatic.** After it, move-to-bottom-cam lowers the written nozzles to the measured focus by itself, open loop: Z is a belief, and no software stop is known to reach a Z lift. The new `bottom_camera_center` is relative to this session's datum. A later Home that does not land in exactly the same place shifts it for every nozzle. The warn click's confirm says when the datum has changed. The automatic write is made in the same session, so it does not.
+- The thresholds behind the skips and aborts are decisions, not measurements: a flat sweep is under 5 % change, a settled sharpness is within 3 %, the window is at most 1.0 mm and the stations may follow by at most 2.0 mm.
+- As for blocks 1 and 2, and for every move here:
+  - the E-stop is single-channel and needs a person;
+  - there is no external device monitoring (EDM) and no guard interlock;
+  - no controller or drive enforces a travel limit, and the soft limits are host-only and relative to this session's datum;
+  - racking (Y1 against Y2) is undetected;
+  - the vendor boards acknowledge nothing;
+  - the effect of `106r` on a Z lift is unproven.
+
+**What this is not.** It is not a new safety function. It changes nothing in the stop path, in the server's checks or in `apply-offsets`. It adds a writer of the nozzle file and the refusals listed above.
+
+**Tests.**
+- `scripts/test_vision_core.py` (pure): `plan_axes` covers the lamp and raise first, Z up and waited for before every move, net R 0, every nozzle up at the end, no Z deeper than `z_ref` + the window, the sweep, the skip of an unhomed nozzle, the run without nozzle 1, the stations from the seeds, and the refusals. Also tested: `nozzle_axis` through a mirrored map, and `propose_offsets` (nozzle_1 frame, a skipped nozzle, no nozzle 1). The docstrings of `plan_axes`, `axes_nozzle_ops`, `AxesSession` (and its `on_measure_failure`, the jog) and `propose_offsets` each name every standing residual, checked word by word.
+- `scripts/test_camera_v2.py` (FakeRig, real HTTP on loopback): B3 end to end. It covers:
+  - the axes, runouts and foci recovered;
+  - the proposal equal to the truth in the nozzle_1 frame;
+  - every nozzle up before every move, net R 0 and nothing deeper than the window, on the rig;
+  - the ask with a jog;
+  - `focus_not_found`, the run without nozzle 1, `z_not_moved` on a rig that ignores Z, and the refusals before begin.
+- `scripts/test_vcal_page.mjs` (311 checks, after the review entry below) runs the page against a twin of `AxesSession`. Each comment above the block-3 functions that move the machine or write the nozzle file (`vcalEnvelope`, `vcalCheckEnvelope`, `vcalAxesMoveCheck`, `vcalAxesAfterFinish`, `vcalAxesWrite`, `vcalApplyOffsets`, `vcalAxesAccept`) is checked for every standing residual. The twin's plan, re-planned tail, followed stations, `axes_params` and `propose_offsets` are checked op for op against this checkout's Python when an interpreter is at hand. The checks include:
+  - an `ok` verdict POSTs apply-offsets exactly once, after the record is read back, with `offset_frame` `nozzle_1`, nozzle 1 at 0, 0 and the centre `g_1*`, then reads the file back;
+  - a `warn` verdict POSTs nothing until the click. A declined confirm posts nothing. The click activates and then writes once;
+  - a fail, a run without nozzle 1, an unactivated ok, an unverified or mismatched record, and a proposal with nozzle 1 off 0 each write nothing. A refused or silent write offers the retry;
+  - 20 malformed proposals are refused by `vcalOffsetsBody`;
+  - for the commands the page actually sent: at every gantry move every nozzle was up and waited for, each nozzle went down only at its station, and R was turned only at focus, net 0;
+  - a plan or re-plan with a nozzle down at a move, a raise not waited for, turns that do not sum to 0, a focus deeper than the sweep, a Z for a nozzle never confirmed, stations followed by 2.5 mm, or another `recentre_mm` is refused, with nothing of it sent;
+  - `z_not_moved` and «لغو» at the ask each end the run, naming the nozzle that may be down;
+  - the old wizard and the hand calibration write in the nozzle_1 frame (imprint → `top_link` only; nozzle 1 → the centre, its own offset left at 0, 0).
+- An earlier count of seven page mutants in this entry was not re-verified on 2026-10-20 and is not relied on; the page faults actually planted and caught are in the next bullet. None of this was run in a browser or on the machine.
+- **Predates the review entry below, and not repeated.** The next bullet was run before the review changed `plan_axes`, `AxesSession`, `nozzle_axis`, `_expected_px` and the page's writer. It says nothing about the code as it now stands.
+- Checked again on 2026-10-20 against scratch copies, never the worktree: five planted faults in `plan_axes` (no Z raised before a move, a sweep one step past the window, the sign of d_n flipped, an unhomed nozzle not skipped, R not netting 0), four in the page's writer (a warn written without the click, an ok written twice, a click written without its confirm, nozzle 1 not required at 0, 0) and two in `AxesSession` (`z_not_moved` and `focus_not_found` disabled) were each caught by the suite that covers it.
+- `scripts/test_calibration_file.ps1` checks that the comments above `/api/calibration/apply-offsets` and `/api/calibration/move-to-bottom-cam` name the standing residuals; a `106r` dropped from either one fails it.
+
+**Not built.** The canvas of blocks 1 and 2 has no counterpart in block 3. Its stops are a handful of stations, and the table of old and new values is what the operator reads.
+
+## 2026-10-20 (0201 plan, commit C6, review) — no Z depth is planned at an assumed 100 pulses/mm; a tip that does not turn is not measured as centred; R's residual is stated
+
+**What changed.**
+- **The Z scale is never assumed in the planners.** `plan_axes`, `_raise_ops` and the tip grid refuse with `z_scale_unknown` (409) when the status has no positive `z_cfg.z_pulses_per_mm` (missing, zero, negative, a string, a boolean, not finite). Before, they used `or 100.0`: `_raise_ops` (committed at C5) raised before every plate and tip-grid move on that guess, and `TipGridSession` (C5) converted its Z with it. Nothing is sent when refused. A plan with every nozzle up needs no scale, so no run is refused for lacking one when nothing is down.
+- **A tip is turned only when it is seen to turn.** `nozzle_axis` reports `tip_spread_um`, the largest distance of a view from the mean of the views. `_turned` needs a circle (fit `circle`, not `mean`) and a spread of at least `AXES_TURN_FLOOR_UM` = 3 µm. Otherwise nozzle 1 ends the run (`r_not_turned`, an abort), with R back at net 0 and nozzle 1 left down, and the gantry is not sent to any other station. Any other nozzle is skipped with `r_not_turned`, its planned Z-up still runs, and it gets no offset. The verdict then has an `r_turned_<n>` check for each such nozzle, which fails, so the run is `fail` and the page writes nothing from it. `propose_offsets` leaves out a nozzle whose fit is `mean`, and proposes nothing when nozzle 1's fit is `mean`. A still tip therefore never writes a runout of 0 µm with an axis at the tip.
+- **The later stations' expected pixel.** `AxesSession._expected_px` moves the first measured tip's pixel by J for the gantry's move from that tip's own G (the G of its station plus its seed relative to nozzle 1). It was wrong when the reference was not nozzle 1: a run of nozzles 3 and 4 looked J × their seed difference away from where the tip was. It changes where a tip is searched and when the ask step is raised; it moves nothing.
+- **The page.** `vcalAxesAccept` names a record id that is not a nozzle_axes record instead of returning without a word, and refuses a second press while one write is in flight (`VCAL.offsetsBusy`, cleared in `finally`). The B3 finish summary names the nozzles whose R did not turn. `VISION_FA.r_not_turned` says for block 3 whether nozzle 1 stopped the run or the nozzle is set aside. The `nozzle_no_offset` remedy points at the nozzle wizard (nozzle 1 centred and the camera's place recorded, then the nozzle), and says the factory value is not measured and not used.
+- **The wording of R's residual** in `plan_axes`, `AxesSession` and the B3 warn-note: a run that ends part-way leaves R at the last angle sent, with no R return.
+
+**Residuals, as built.**
+- **The Z scale is the server's default when the file omits it**, 100.0 (`webui-server.ps1` line 1714). The planners refuse only when the status does not carry a positive value; this server always carries one. Every B3, plate and tip-grid depth stays in mm of a scale this project has not measured.
+- **The turn floor is a decision, not a measurement** (see the C6 entry above). A real runout under 3 µm, and a dead R, read the same way and are both set aside or ended.
+- **R is left where the run stopped.** Its last angle is kept on any part-way end, and nothing moves it back. A nozzle the run leaves down stays down until the operator raises it.
+- **The later stations still come from the nozzle file's seeds.** A seed far wrong puts a nozzle down beside the bottom camera before its tip is seen (C6 entry). Nothing here checks the seed.
+- As for every move here:
+  - the E-stop is single-channel and needs a person;
+  - there is no external device monitoring (EDM) and no guard interlock;
+  - no controller or drive enforces a travel limit, and the soft limits are host-only and relative to this session's datum;
+  - racking (Y1 against Y2) is undetected;
+  - the vendor boards acknowledge nothing, so every Z height and R angle is what was sent;
+  - the effect of `106r` on a Z lift is unproven.
+
+**What this is not.** It is not a new safety function. The stop path, the server's checks and `apply-offsets` are unchanged. The Z-scale refusal and the turn check refuse some runs earlier than before, and they do not stop a machine that is already moving.
+
+**Tests** (all pass under python3 3.13 and OpenCV 4.10, the page under node, and the full `scripts/run_ps_tests.ps1` under pwsh 7):
+- `scripts/test_vision_core.py`, 130 checks: the Z-scale refusals (seven bad values, and a scale of 250 per mm giving 2.4 mm); `_raise_ops` with and without a scale; the `_turned` truth table, the 3 µm boundary included; a still tip (fit `mean`, spread 0) and an 18 µm runout (spread 18 µm); `propose_offsets` leaving out a mean nozzle and proposing nothing for a mean nozzle 1; `_expected_px` with a reference that is not nozzle 1; the words on R's residual in the docstrings of `plan_axes` and `AxesSession`.
+- `scripts/test_camera_v2.py`, 196 checks, on the FakeRig over HTTP: `beyond_limit`, where the shift equals the rig's truth and nozzle 3 is still found; `r_not_turned` on nozzle 1 (nothing stored, R at net 0, nozzle 1 down, no move to nozzle 3); `r_not_turned` on nozzle 3 (skipped, verdict `fail` on `r_turned_3`, nothing activated); `not_settled` on a swinging sharpness, with the page's cancel ending the session; `_sharp_spread`; the tip-radius guard; begin refused with `z_scale_unknown` for axes, the tip grid and the plate.
+- `scripts/test_vcal_page.mjs`, 311 checks: the two-press guard (one confirm, one POST, the flag clear after either path); the refused id line; the B3 table and summary for a nozzle set aside on `r_not_turned`; `VISION_FA.z_scale_unknown`, `r_not_turned` (block 3 for nozzle 1 and for another nozzle, and the old text without block 3's fields) and `nozzle_no_offset`.
+- `scripts/test_calibration_file.ps1`: the comments above `apply-offsets` and `move-to-bottom-cam` still name every standing residual (checked, not changed).
+- The full PowerShell and page suite: 16 suites, all pass.
+
+**Not verified.** Nothing ran in a browser or on the machine. The 3 µm floor and the Z scale are not measured against the real camera or the head. Windows PowerShell 5.1 was not run. The mutant results in the C6 entry above predate this review and are not claimed for this code.

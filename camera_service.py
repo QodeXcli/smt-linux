@@ -858,8 +858,8 @@ class CameraWorker(threading.Thread):
 #
 # POST, Origin-checked, JSON body (the calibration sessions - vision_session.py):
 #   /api/v2/session/begin         {kind, params, status, calib} -> {ok, session_id, steps, stage,
-#                                 envelope}; kind plate (B1) or tipgrid (B2); axes, part,
-#                                 part_turns and part_verify answer not_available until C6/C7
+#                                 envelope}; kind plate (B1), tipgrid (B2) or axes (B3);
+#                                 part, part_turns and part_verify answer not_available until C7
 #   /api/v2/session/<id>/sample   {i, status} -> the settled fresh frames of step i measured:
 #                                 {ok, live, replace_remaining?, insert?} or {ok false, reason,
 #                                 detail, abort}
@@ -931,6 +931,11 @@ SETTLE_TIMEOUT_S = 2.5      # still moving after this long -> not_settled
 SETTLE_FRAMES = {"top": 2, "bottom": 3}
 TIP_SETTLE_PX = 0.15        # peak-to-peak spread of the tip centre over the frames
 DOTS_SETTLE_PX = 0.05       # median dot shift between the frames
+# A focus sweep's sharpness (B3, commit C6): peak-to-peak over the frames, as a fraction of their
+# mean - a nozzle still swinging after its Z move blurs some frames. A tip's sharpness in its
+# window varies about 0.4 % from frame to frame with 2 DN of noise (simulated), so 3 % is a
+# still nozzle with room to spare; the figure is a decision, not a measurement of this machine.
+SHARP_SETTLE_REL = 0.03
 DOTS_MIN = 9                # index_lattice's own floor: fewer dots are no lattice
 # A plate image fits its lattice to a tiny fraction of the pitch; anything else does not.
 # index_lattice accepts a dot whose fractional index error is under 0.3, so about a third of
@@ -1141,10 +1146,12 @@ def _fresh_frames(cam, n, check_identity=True):
     return got
 
 
-def _settled(cam, n, measure, spread_of, tol, check_identity=True):
+def _settled(cam, n, measure, spread_of, tol, check_identity=True, what=None):
     """Measure n fresh frames until the results agree to `tol` (spread_of -> peak-to-peak), on
     new frames each time, for at most SETTLE_TIMEOUT_S - then not_settled: a gantry still
     ringing or a part still swinging biases a measurement, and averaging does not remove it.
+    what: the session measurement's kind, given back in not_settled's detail when set (a
+    sharpness spread is a fraction of the mean, not pixels).
     A frame the measurement fails on ends the call with that failure (ok false, status 200).
     Returns (frames, results, spread, seconds)."""
     t0 = time.monotonic()
@@ -1163,8 +1170,9 @@ def _settled(cam, n, measure, spread_of, tol, check_identity=True):
         if spread <= tol:       # a NaN spread is never settled
             return got, res, float(spread), elapsed
         if elapsed >= SETTLE_TIMEOUT_S:
+            extra = {"what": what} if what else {}
             raise _V2Refusal(200, "not_settled", cam=cam, t=round(elapsed, 2),
-                             spread=round(spread, 3) if math.isfinite(spread) else None, tol=tol)
+                             spread=round(spread, 3) if math.isfinite(spread) else None, tol=tol, **extra)
 
 
 def _frames_block(got, spread, elapsed):
@@ -1450,6 +1458,16 @@ def _tip_spread(res):
     return vcore.settle([(r["u"], r["v"]) for r in res], TIP_SETTLE_PX)[1]
 
 
+def _sharp_spread(res):
+    """Peak-to-peak of the frames' sharpness over their mean (SHARP_SETTLE_REL); inf for a mean
+    that is not positive - a window with nothing in it is never settled."""
+    vals = [float(r["sharpness"]) for r in res]
+    m = sum(vals) / len(vals) if vals else 0.0
+    if not (m > 0.0 and math.isfinite(m)):
+        return float("inf")
+    return (max(vals) - min(vals)) / m
+
+
 def _verified_active():
     """The active records as a session may use them: {kind: record} for each that still hashes
     to its id and whose samples match (Store.verify), and {kind: {id, verified: False, why}} -
@@ -1514,9 +1532,11 @@ def _v2_session_sample(sid, qs, data):
     """Step i of the plan: the pose is checked against the status the page read right before
     the call, then settled fresh frames of the step's camera are measured and handed to the
     session. A frame the measurement fails on (too_few_dots, no_lattice, tip_not_found) ends the
-    run - except a tip missing at the tip grid's first stop, which the session answers with an ask
-    step (ok, and an ask op in replace_remaining); a camera problem (camera_stale, not_settled,
-    pixel_format...) does not end it."""
+    run - except a tip missing at the tip grid's first stop, or where B3 looks for a nozzle's tip,
+    which the session answers with an ask step (ok, and an ask op in replace_remaining); a camera
+    problem (camera_stale, not_settled, pixel_format...) does not end it. Each measurement settles
+    by its own rule: dots DOTS_SETTLE_PX, a tip TIP_SETTLE_PX, a focus sweep's sharpness
+    SHARP_SETTLE_REL."""
     def work(live):
         core = live.core
         i = data.get("i")
@@ -1536,12 +1556,17 @@ def _v2_session_sample(sid, qs, data):
                 failed.append(r)
             return r
 
-        spread_of, tol = (_dots_spread, DOTS_SETTLE_PX) if spec["what"] == "dots" else (_tip_spread, TIP_SETTLE_PX)
+        if spec["what"] == "dots":
+            spread_of, tol = _dots_spread, DOTS_SETTLE_PX
+        elif spec["what"] == "sharpness":
+            spread_of, tol = _sharp_spread, SHARP_SETTLE_REL
+        else:
+            spread_of, tol = _tip_spread, TIP_SETTLE_PX
         try:
             # check_identity False: this run calibrates the camera, so the active record of it
             # is not the reference. The session holds its own frames to one camera and one size.
             got, res, spread, elapsed = _settled(spec["cam"], spec["frames"], measure, spread_of, tol,
-                                                 check_identity=False)
+                                                 check_identity=False, what=spec["what"])
         except _V2Refusal as r:
             if failed:
                 out = core.on_measure_failure(i, r.body["reason"], r.body["detail"])

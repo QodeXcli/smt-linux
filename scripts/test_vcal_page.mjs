@@ -85,6 +85,28 @@ report('the block calls no api() of a route outside the plan\'s four (moveto, z-
 report('the executor\'s header comment states every standing residual',
   ['single-channel and needs a person', 'external device monitoring (EDM)', 'no guard interlock', 'no controller- or drive-enforced travel limit',
     'racking (Y1 against Y2) is undetected', 'acknowledge nothing', '106r'].every(s => block.includes(s)));
+// C6 (block 3): each comment that sits directly above a function which moves the machine, or writes the nozzle file,
+// states every standing residual (plan0201 section 8; the same words as the executor's header). A comment is the run
+// of // lines immediately above `function name(`. A function with no comment above it, or one that lacks a word, fails.
+const RESIDUAL_WORDS_C6 = ['single-channel', 'needs a person', 'EDM', 'guard interlock', 'racking', 'travel limit', 'acknowledge', '106r'];
+const B3_RESIDUAL_FNS = ['vcalEnvelope', 'vcalCheckEnvelope', 'vcalAxesMoveCheck', 'vcalAxesAfterFinish', 'vcalAxesWrite',
+  'vcalApplyOffsets', 'vcalAxesAccept'];
+const commentAbove = name => {
+  const at = block.indexOf(`function ${name}(`);
+  if (at < 0) return null;
+  const lines = block.slice(0, at).split('\n');     // the last element is the function's own line's prefix ('' or 'async ')
+  const out = [];
+  for (let j = lines.length - 2; j >= 0 && lines[j].startsWith('//'); j--) out.unshift(lines[j].replace(/^\/\/ ?/, ''));
+  return out.length ? out.join(' ').replace(/\s+/g, ' ') : null;      // the // prefixes are not text: a phrase wrapped over two lines is one
+};
+const b3Lacking = B3_RESIDUAL_FNS.map(name => {
+  const c = commentAbove(name);
+  if (c === null) return `${name}: no comment`;
+  const miss = RESIDUAL_WORDS_C6.filter(w => !c.includes(w));
+  return miss.length ? `${name}: ${miss.join('/')}` : null;
+}).filter(Boolean);
+report('every block-3 comment above a function that moves the machine or writes the nozzle file states every standing residual',
+  b3Lacking.length === 0, b3Lacking.join(' | '));
 
 // What the Python services say the page must word.
 const pyText = readFileSync(join(root, 'vision_session.py'), 'utf8');
@@ -228,13 +250,180 @@ function activeAnswer(kinds) {
     a.bottom_map = { id: RID_BOT, kind: 'bottom_map', created_utc: '2026-10-20T09:10:00Z', verdict: 'ok', key_fa: 'متن سرور', result: finishAnswer('bottom_map', 'ok', true).result, verified: true, why: null };
     a.bridges.bcam_preview = BCAM_PREVIEW;
   }
+  if (kinds.includes('nozzle_axes')) {
+    a.nozzle_axes = { id: RID_AX, kind: 'nozzle_axes', created_utc: '2026-10-20T09:20:00Z', verdict: 'ok', key_fa: 'متن سرور', result: axesResult(), verified: true, why: null };
+  }
   return a;
+}
+// ------------------------- block 3 (axes): the camera service's AxesSession, as data -------------------------
+// The twin of vision_session.plan_axes / _axes_tail / axes_nozzle_ops / propose_offsets, with the
+// figures the page sees (ops and their fields). Checked against this checkout's Python below when an
+// interpreter is at hand, so a change to the plan that this twin has not followed fails there.
+const AXW = (mm, zms = 100) => Math.round(300 + zms * Math.abs(mm));              // _wait_ms
+const AXR = (steps, rms = 0.3) => Math.round(300 + rms * Math.abs(steps));        // _r_wait_ms
+function axSweep(zRef, win = [-1.0, 0.5]) {
+  const k0 = Math.ceil(win[0] / 0.25 - 1e-9), k1 = Math.floor(win[1] / 0.25 + 1e-9);
+  const pts = [];
+  for (let k = k0; k <= k1; k++) pts.push(round4(zRef + k * 0.25));
+  return pts.filter(z => z > 0);
+}
+const axTip = (n, stage, extra) => Object.assign({ op: 'measure', what: 'tip', cam: 'bottom', frames: 3, nozzle: n, stage }, extra || {});
+function axHead(n, station, zRef, sweep, move) {
+  const ops = [];
+  if (move) ops.push({ op: 'moveto', x: round4(station[0]), y: round4(station[1]) }, { op: 'z', nozzle: n, mm: round4(zRef) }, { op: 'wait', ms: AXW(zRef) });
+  ops.push(axTip(n, 'locate'));
+  let prev = zRef;
+  for (const z of sweep) {
+    ops.push({ op: 'z', nozzle: n, mm: round4(z) }, { op: 'wait', ms: AXW(z - prev) },
+      { op: 'measure', what: 'sharpness', cam: 'bottom', frames: 3, nozzle: n, stage: 'sweep', z_mm: round4(z) });
+    prev = z;
+  }
+  return ops;
+}
+function axTail(n, peak, prev) {
+  const ops = [{ op: 'z', nozzle: n, mm: round4(peak) }, { op: 'wait', ms: AXW(peak - prev) }, axTip(n, 'angle', { j: 0 })];
+  for (let j = 1; j <= 7; j++) ops.push({ op: 'r', nozzle: n, steps: 800 }, { op: 'wait', ms: AXR(800) }, axTip(n, 'angle', { j }));
+  ops.push({ op: 'r', nozzle: n, steps: -5600 }, { op: 'wait', ms: AXR(-5600) }, axTip(n, 'closure'), { op: 'z', nozzle: n, mm: 0 }, { op: 'wait', ms: AXW(peak) });
+  return ops;
+}
+// _raise_ops: every nozzle believed down (but nozzle 1 when it is measured) to 0, one wait for the deepest.
+function axRaise(list) {
+  if (!list.length) return [];
+  return list.map(([n]) => ({ op: 'z', nozzle: n, mm: 0 })).concat([{ op: 'wait', ms: AXW(Math.max(...list.map(([, mm]) => mm))) }]);
+}
+// The session: o = {sx, sy, zRef, nozzles, seeds: {n: [dx, dy]} (seed_n - seed_1), raise: [[n, mm]],
+// peaks: {n: focus mm | 'edge' (focus_not_found) | 'flat' (z_not_moved)}, axis1 (g_1*), skipped
+// (the envelope's), notFound(i, s, body) (the ask), mutate(tail, why, s) / mutatePlan(ops) (a faulty
+// session), forceRecentre (one that follows nozzle 1's axis beyond 2 mm)}.
+function axesSession(o) {
+  const sweep = axSweep(o.zRef);
+  const last = sweep[sweep.length - 1];
+  const s = { G: [o.sx, o.sy], asks: {}, focus: {}, skipped: {}, recentred: null, steps: null, o };
+  const station = n => (n === 1 ? [o.sx, o.sy] : [round4(s.G[0] - o.seeds[n][0]), round4(s.G[1] - o.seeds[n][1])]);
+  const nozOps = (n, move) => axHead(n, station(n), o.zRef, sweep, move).concat(axTail(n, o.zRef, last));
+  const rest = n => o.nozzles.slice(o.nozzles.indexOf(n) + 1).reduce((a, m) => a.concat(nozOps(m, true)), []);
+  let ops = [{ op: 'light', cam: 'lower', state: 1 }].concat(axRaise(o.raise || []));
+  o.nozzles.forEach(n => { ops = ops.concat(nozOps(n, n !== 1)); });
+  s.steps = number(o.mutatePlan ? o.mutatePlan(ops) : ops);
+  const replace = (i, tail, why) => {
+    const t = o.mutate ? o.mutate(tail, why, s) : tail;
+    s.steps = number(s.steps.slice(0, i + 1).concat(t));
+    return s.steps.slice(i + 1);
+  };
+  s.sample = (i, body) => {
+    const op = s.steps[i];
+    const n = op.nozzle;
+    const live = { stage: op.stage, nozzle: n };
+    if (op.stage === 'locate' && o.notFound && o.notFound(i, s, body)) {
+      s.asks[n] = (s.asks[n] || 0) + 1;
+      const again = Object.assign({}, op, { rejog: true });
+      delete again.i;
+      const tail = [{ op: 'ask', reason: 'tip_not_found', detail: { n }, fa: 'متن سرور' }, again].concat(s.steps.slice(i + 1).map(x => Object.assign({}, x)));
+      return { ok: true, replace_remaining: replace(i, tail, 'ask'), live: { stage: 'ask', nozzle: n, asked: s.asks[n], max_asks: 3, done: false, not_found: { n } } };
+    }
+    if (op.stage === 'sweep') {
+      const k = sweep.indexOf(op.z_mm);
+      Object.assign(live, { z_mm: op.z_mm, sharpness: 30 + k, sweep: k + 1, sweeps: sweep.length });
+      if (k < sweep.length - 1) return { ok: true, live };
+      const pk = o.peaks[n];
+      if (pk === 'flat') {
+        return { ok: false, reason: 'z_not_moved', abort: true, detail: { n, k: 9, i, rel: 0.01, lim: 0.05, z_mm: sweep, sharpness: sweep.map(() => 40) } };
+      }
+      if (pk === 'edge') {
+        s.skipped[n] = 'focus_not_found';
+        Object.assign(live, { skipped: 'focus_not_found', a: sweep[0], b: last });
+        return { ok: true, live, replace_remaining: replace(i, [{ op: 'z', nozzle: n, mm: 0 }, { op: 'wait', ms: AXW(last) }].concat(rest(n)), 'edge') };
+      }
+      s.focus[n] = pk;
+      Object.assign(live, { focus_mm: pk, focus_z_steps: Math.round(pk * 100) });
+      return { ok: true, live, replace_remaining: replace(i, axTail(n, pk, last).concat(rest(n)), 'peak') };
+    }
+    Object.assign(live, { u: 640.2, v: 511.8, r_px: 22.1, sharpness: 41.5 });
+    if (op.stage === 'closure') {
+      Object.assign(live, { runout_um: 12.3, rms_um: 0.8 });
+      if (n === 1 && o.axis1 && rest(1).length) {
+        const shift = [round4(o.axis1[0] - s.G[0]), round4(o.axis1[1] - s.G[1])];
+        if (o.forceRecentre || (Math.abs(shift[0]) <= 2 && Math.abs(shift[1]) <= 2)) {
+          s.G = o.axis1.slice();
+          s.recentred = shift;
+          Object.assign(live, { recentre: 'applied', shift_mm: shift });
+          return { ok: true, live, replace_remaining: replace(i, [{ op: 'z', nozzle: 1, mm: 0 }, { op: 'wait', ms: AXW(s.focus[1]) }].concat(rest(1)), 'recentre') };
+        }
+        Object.assign(live, { recentre: 'beyond_limit', shift_mm: shift, limit_mm: 2 });
+      }
+    }
+    return { ok: true, live };
+  };
+  // AxesSession.envelope at begin (Session.envelope plus B3's figures).
+  s.envelope = () => {
+    const zmax = {};
+    s.steps.filter(x => x.op === 'z').forEach(x => { zmax[x.nozzle] = Math.max(zmax[x.nozzle] || 0, x.mm); });
+    const mv = s.steps.filter(x => x.op === 'moveto');
+    return { moves: mv.length, measures: s.steps.filter(x => x.op === 'measure').length,
+      half_x_mm: Math.max(0, ...mv.map(x => Math.abs(x.x - o.sx))), half_y_mm: Math.max(0, ...mv.map(x => Math.abs(x.y - o.sy))),
+      z: s.steps.filter(x => x.op === 'z').map(x => ({ nozzle: x.nozzle, mm: x.mm })), r: s.steps.filter(x => x.op === 'r').map(x => ({ nozzle: x.nozzle, steps: x.steps })),
+      nozzle_down: null, z_known: !(o.unhomed || []).length, z_unknown: (o.unhomed || []).slice(),
+      z_max: Object.keys(zmax).map(Number).sort((a, b) => a - b).map(n => ({ nozzle: n, mm: zmax[n] })), recentre_mm: o.recentre_mm === undefined ? 2.0 : o.recentre_mm,
+      sweep_mm: [sweep[0], last], z_ref_mm: o.zRef, nozzles: o.nozzles.slice(), skipped: (o.skipped || []).map(x => Object.assign({}, x)) };
+  };
+  return s;
+}
+const RID_AX = 'nozzle_axes-0a1b2c3d4e5f6789';
+const G1 = [150.3, 79.85];                              // g_1*: nozzle 1's axis, 0.3 / -0.15 mm from where it stood
+const AX_AXIS = { 1: G1, 3: [190.35, 79.71], 4: [210.28, 79.97], 6: [250.1, 80.0] };
+const AX_SEEDS = { 1: [0, 0], 3: [-40.1, 0.2], 4: [-60.0, -0.1], 6: [-100, 0] };
+// The nozzle file the page sent (in the nozzle_1 frame): the stations come from these offsets.
+const AX_CALIB = { offset_frame: 'nozzle_1', bottom_camera_center: { x_mm: 149.9, y_mm: 80.1, set_by_operator: true },
+  nozzles: { 1: { offset_x_mm: 0, offset_y_mm: 0, focus_z_steps: 600 }, 3: { offset_x_mm: -40.1, offset_y_mm: 0.2, focus_z_steps: 600 },
+    4: { offset_x_mm: -60.0, offset_y_mm: -0.1 }, 6: { offset_x_mm: -100, offset_y_mm: 0 } } };
+const round2 = v => Math.round(v * 100) / 100;
+// propose_offsets's twin: the nozzle_1 frame, off_1 = 0, off_n = g_1* - g_n*, the centre g_1*.
+function axesProposal(r, datum = 'd1') {
+  const one = r.nozzles['1'];
+  if (!one || one.skipped || !Array.isArray(one.axis_pose)) return null;
+  const g1 = one.axis_pose;
+  const out = { offset_frame: 'nozzle_1', datum_id: datum, bottom_camera_center: { x_mm: g1[0], y_mm: g1[1] }, nozzles: {} };
+  for (const k of Object.keys(r.nozzles).sort((a, b) => a - b)) {
+    const v = r.nozzles[k];
+    if (!v || v.skipped || !Array.isArray(v.axis_pose)) continue;
+    const e = k === '1' ? { offset_x_mm: 0, offset_y_mm: 0 } : { offset_x_mm: g1[0] - v.axis_pose[0], offset_y_mm: g1[1] - v.axis_pose[1] };
+    e.focus_z_steps = v.focus_z_steps;
+    e.wobble_um = round2(v.runout_um);
+    e.wobble_phase_deg = round2(v.phase_deg);
+    out.nozzles[k] = e;
+  }
+  return out;
+}
+// AxesSession._finish's result, for the nozzles measured (and those it skipped).
+function axesResult(nozzles = [1, 3, 4], skipped = {}) {
+  const nz = {};
+  for (const n of nozzles.slice().sort((a, b) => a - b)) {
+    nz[String(n)] = { axis_pose: AX_AXIS[n], axis_px: [640, 512], pose: AX_AXIS[n], runout_um: 10 + n + 0.123, rms_um: 0.5 + n / 10, fit: 'circle', phase_deg: 30.456 + n,
+      phase_r_steps: 0, n_angles: 8, step_deg: 45, closure_um: 1.2, focus_z_steps: 240 + n, focus_mm: (240 + n) / 100, asks: 0 };
+  }
+  Object.assign(nz, clone(skipped));
+  const has1 = nozzles.includes(1);
+  const r = { nozzles: nz, reference_nozzle: 1, g_1_star: has1 ? G1 : null, z_ref_mm: 2.3, z_ref_steps: 230, z_ppm: 100,
+    focus_window_mm: [-1, 0.5], sweep_mm: axSweep(2.3), steps: 800, seed_frame: 'nozzle_1',
+    stations_followed_axis: has1 ? { applied: true, shift_mm: [0.3, -0.15], limit_mm: 2, why: null } : { applied: false, shift_mm: null, limit_mm: 2, why: null },
+    jogs: [], bottom_map_id: RID_BOT, k_r_assumed: false };
+  r.proposal = axesProposal(r);
+  r.proposal_reason = r.proposal ? null : 'reference_nozzle_missing';
+  return r;
+}
+function axesFinish(level, activated, o = {}) {
+  const result = o.result || axesResult(o.nozzles, o.skipped);
+  const checks = [{ id: 'axis_rms_um_1', level: 'ok', value: 0.6, limit: 3, unit: 'um' }, { id: 'axis_rms_um_3', level, value: level === 'ok' ? 0.8 : 4.2, limit: 3, unit: 'um' }];
+  const out = { ok: true, session_id: 's1', record_id: o.rid || RID_AX, kind: 'nozzle_axes', result, verdict: { level, checks }, activated, active: {},
+    images: ['0123456789abcdef0123'], evidence: [{ image: '0123456789abcdef0123', which: 'first' }, { image: 'aaaabbbbccccdddd0001', which: 'nozzle_1' }, { image: 'aaaabbbbccccdddd0003', which: 'nozzle_3' }] };
+  if (level !== 'ok') out.reason = 'fit_residual', out.detail = { check: 'axis_rms_um_3', level, value: 4.2, limit: 3, unit: 'um', id: out.record_id };
+  return out;
 }
 
 // One vm with the VCAL block and stubs. cfg: status overrides, the plan, and hooks for each kind of
 // call. Every call lands in h.calls in order: {kind: api|server|wait|cam|confirm, ...}.
 function harness(cfg = {}) {
-  const h = { calls: [], toasts: [], logs: [], confirms: [], els: new Map(), draws: [], errors: [], cfg };
+  const h = { calls: [], toasts: [], logs: [], confirms: [], els: new Map(), draws: [], errors: [], cfg, records: {}, activeIds: {} };
   const clock = { now: 5_000_000, timers: new Map(), nextId: 1 };
   h.clock = clock;
   const status = Object.assign(baseStatus(), cfg.status || {});
@@ -256,7 +445,7 @@ function harness(cfg = {}) {
     }
     return h.els.get(id);
   };
-  const inputs = Object.assign({ vcalPitch: '3.0', vcalPlateMm: '36', vcalPitchTol: '2', vcalHalf: '2', vcalZMsPerMm: '100' }, cfg.inputs || {});
+  const inputs = Object.assign({ vcalPitch: '3.0', vcalPlateMm: '36', vcalPitchTol: '2', vcalHalf: '2', vcalZMsPerMm: '100', vcalFocusWin: '0.5', vcalRMsPerStep: '0.3' }, cfg.inputs || {});
   for (const [k, v] of Object.entries(inputs)) el(k).value = v;
   h.buttons = [{ sel: 'data-vcal-run', disabled: false }, { sel: 'data-vcal-run', disabled: false }, { sel: 'data-vcal-check', disabled: false }];
   h.disabledSeen = false;
@@ -283,7 +472,7 @@ function harness(cfg = {}) {
     toast: t => h.toasts.push(t),
     log: t => h.logs.push(t),
     api: async path => {
-      h.calls.push({ kind: 'api', path });
+      h.calls.push({ kind: 'api', path, at: clock.now });
       if (cfg.api) { const r = await cfg.api(path, h); if (r !== 'default') return r; }
       const m = /^\/api\/moveto\?x=([^&]+)&y=(.+)$/.exec(path);
       if (m) { status.x = Number(m[1]); status.y = Number(m[2]); }
@@ -295,8 +484,15 @@ function harness(cfg = {}) {
       const body = opts && opts.body ? JSON.parse(opts.body) : undefined;
       h.calls.push({ kind: 'server', path, method: (opts && opts.method) || 'GET', body });
       if (cfg.server) { const r = await cfg.server(path, body, h); if (r !== 'default') return r; }
+      // webui-server.ps1's answer to a merge it wrote (section 23b): not the state object.
+      if (path === '/api/calibration/apply-offsets') {
+        return { success: true, nozzles: Object.keys((body && body.nozzles) || {}).map(Number), bottom_camera_center: !!(body && body.bottom_camera_center),
+          top_link: !!(body && body.top_link), record_id: (body && body.record_id) || null, message: 'Offsets applied' };
+      }
       return clone(status);
     },
+    loadCalib: () => { h.calls.push({ kind: 'loadCalib', at: clock.now }); },
+    renderCalib: () => { h.calls.push({ kind: 'renderCalib' }); },
     wait: async ms => {
       h.calls.push({ kind: 'wait', ms });
       if (cfg.wait) { const r = await cfg.wait(h); if (r !== 'default') return r; }
@@ -349,11 +545,27 @@ function harness(cfg = {}) {
         return { ok: true, live: { stage: 'grid', pose: 1, poses: 31, done: false, n_dots: 60, um_per_px: 16.03 } };
       }
       const fin = cfg.finish ? cfg.finish(h) : finishAnswer('top_plate', 'ok', true);
-      if (fin && fin.activated) h.activeKinds = [fin.kind];
+      if (fin && fin.activated) { h.activeKinds = [fin.kind]; h.activeIds = { [fin.kind]: fin.record_id }; }
+      // The record as the camera service stores it, for cal/record/<id>.
+      if (fin && fin.ok && typeof fin.record_id === 'string') h.records[fin.record_id] = { id: fin.record_id, kind: fin.kind, result: clone(fin.result), verdict: clone(fin.verdict) };
       return fin;
     }
     if (p === '/cal/active') return cfg.active ? cfg.active(h) : activeAnswer(h.activeKinds || []);
-    if (p.startsWith('/cal/activate?id=')) { const k = cfg.activateKind || 'top_plate'; h.activeKinds = [k]; return { ok: true, id: decodeURIComponent(p.slice(17)), activated: true }; }
+    if (p.startsWith('/cal/activate?id=')) {
+      const k = cfg.activateKind || 'top_plate', id = decodeURIComponent(p.slice(17));
+      h.activeKinds = [k];
+      h.activeIds = { [k]: id };
+      return { ok: true, id, activated: true };
+    }
+    // camera_service._v2_cal_record: the record, whether it still hashes to its id, and whether it is active.
+    m = /^\/cal\/record\/([^/?]+)$/.exec(p);
+    if (m && rec.method === 'GET') {
+      const id = decodeURIComponent(m[1]);
+      if (cfg.record) { const r = cfg.record(id, h); if (r !== undefined) return r; }
+      const r = h.records[id];
+      if (!r) return { ok: false, reason: 'not_found', detail: { id } };
+      return { ok: true, id, verified: true, why: null, active: h.activeIds[r.kind] === id, record: clone(r) };
+    }
     if (p.startsWith('/dots') || p.startsWith('/tip')) return cfg.look ? cfg.look(p, h) : { ok: true, n: 81, um_per_px: 16.0, rot_deg: 0.4, rms_um: 0.8, hull_frac: 0.5, seq: 1234, u: 640.2, v: 511.8, r_px: 22.1, sharpness: 41.5 };
     return { ok: false, reason: 'not_found', detail: { path: p } };
   }
@@ -375,11 +587,14 @@ function logAction(t) { __hooks.log(t); }
 async function api(path, stop = false) { const d = await __hooks.api(path); if (d) updateUI(d); return d; }
 async function serverFetch(path, opts) { return __hooks.server(path, opts); }
 async function waitUntilStopped(ms, every) { const s = await __hooks.wait(ms); if (s) updateUI(s); return s; }
+async function loadCalibrationData() { __hooks.loadCalib(); }
+function renderCalibTable(d) { __hooks.renderCalib(d); }
 `;
   new vm.Script(prelude, { filename: 'prelude.js' }).runInContext(ctx);
   new vm.Script(block, { filename: pagePath, lineOffset: blockLine }).runInContext(ctx);
   h.page = expr => vm.runInContext(expr, ctx);
   h.page('machineState = ' + JSON.stringify(status));
+  if (cfg.calib !== undefined) h.page('calibData = ' + JSON.stringify(cfg.calib));
   h.settle = async () => { for (let i = 0; i < 6; i++) await new Promise(r => setImmediate(r)); };
   h.advance = async ms => {
     const end = clock.now + ms;
@@ -429,7 +644,7 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
   const missing = REASONS.filter(r => !keys.includes(r));
   report('VISION_FA has an entry for every id in vision_session.REASONS', missing.length === 0, missing.join(', '));
   const pageOnly = ['stop_pressed', 'cancelled', 'declined', 'not_ready', 'server_silent', 'move_timeout', 'disarmed', 'refused', 'bad_plan',
-    'plan_outside_envelope', 'bad_input', 'ask_generic', 'move_not_reached'];
+    'plan_outside_envelope', 'bad_input', 'ask_generic', 'offsets_unusable', 'offsets_refused', 'offsets_silent', 'move_not_reached'];
   report('VISION_FA has an entry for every reason the page makes itself', pageOnly.every(r => keys.includes(r)), pageOnly.filter(r => !keys.includes(r)).join(', '));
   const codes = PS_CODES.concat(['run_busy']);
   const codeKeys = h.page('Object.keys(VCAL_CODE_FA)');
@@ -452,7 +667,9 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
   const evil = '<img src=x onerror=alert(1)>';
   const fields = ['cam', 'serial', 'cal_serial', 'fmt', 'param', 'path', 'id', 'kind', 'pkg', 'error', 'why', 'k', 'n', 'x', 'y', 'd', 'age', 't', 'spread',
     'w', 'h', 'cw', 'ch', 'min', 'max', 'e', 'a', 'b', 'L', 'W', 'pL', 'pW', 'lim', 'value', 'limit', 'unit', 'check', 'level', 'session_id', 'field',
-    'scale_x', 'scale_y', 'pitch_mm', 'u', 'v', 'half_mm', 'min_half_mm', 'px', 'py', 'tol_mm', 'done', 'total', 'rms_um', 'lim_um', 'off_plate', 'dx', 'dy', 'hx', 'hy', 'code'];
+    'scale_x', 'scale_y', 'pitch_mm', 'u', 'v', 'half_mm', 'min_half_mm', 'px', 'py', 'tol_mm', 'done', 'total', 'rms_um', 'lim_um', 'off_plate', 'dx', 'dy', 'hx', 'hy', 'code',
+    // block 3's details
+    'what', 'tol', 'z_mm', 'r_px', 'r0_px', 'moved_px', 'rel', 'got', 'want', 'waited', 'owed', 'net', 'slack', 'nozzles', 'frame', 'calib', 'nozzle', 'stage'];
   const hostile = Object.fromEntries(fields.map(f => [f, evil]));
   const leaks = [];
   for (const k of keys) for (const ctx of [undefined, 'ask', 'mid']) {
@@ -487,6 +704,27 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
   // Python's round(x, 3) for the plan_outside_limits detail, ties to even.
   report('vcalRound is Python\'s round(): an exact tie goes to even',
     h.page('[vcalRound(300.0625, 3), vcalRound(300.1875, 3), vcalRound(0.0625, 3), vcalRound(-2.5, 0), vcalRound(1.0005, 3), vcalRound(12.34567, 3)].join()') === '300.062,300.188,0.062,-2,1,12.346');
+}
+
+// C6 review: the Z-scale refusal, a tip that does not turn (B3's words, and the old R text where B3's fields are absent),
+// and the nozzle_no_offset remedy, which points at the nozzle wizard and never at a factory value.
+{
+  const hz = harness();
+  const z = plain(hz.page('VISION_FA.z_scale_unknown({ n: 1, why: "no_z_cfg" })'));
+  const rb = plain(hz.page('VISION_FA.r_not_turned({ n: 1, fit: "mean", tip_spread_um: 1.25, floor_um: 3 })'));
+  const r3 = plain(hz.page('VISION_FA.r_not_turned({ n: 3, fit: "mean", tip_spread_um: 1.25, floor_um: 3 })'));
+  const old = plain(hz.page('VISION_FA.r_not_turned({ n: 2, d: 0.4, e: 60 })'));
+  const nz = plain(hz.page('VISION_FA.nozzle_no_offset({ n: 4, calib: true, frame: "nozzle_1" })'));
+  report('z_scale_unknown says the server sent no Z scale, that the depths are unknown and no move started, with what to check',
+    z.includes('مقیاس Z') && z.includes('هیچ حرکتی شروع نشد') && !/undefined|NaN|null|\[object/.test(z), z);
+  report('r_not_turned for nozzle 1 says the tip moved too little or made no circle, gives the floor, and that nozzle 1 stops the run while it is down',
+    rb.includes('نوک نازل ۱ در هشت زاویه') && rb.includes('۱٫۲۵') && rb.includes('۳٫۰') && rb.includes('نازل ۱ مرجع است') && rb.includes('نازل هنوز پایین است')
+      && !/undefined|NaN|null|\[object/.test(rb), rb);
+  report('r_not_turned for a nozzle other than 1 says it is set aside and the run goes on, and never calls it the reference',
+    r3.includes('نوک نازل ۳') && r3.includes('کنار گذاشته می‌شود') && !r3.includes('مرجع') && !/undefined|NaN|null|\[object/.test(r3), r3);
+  report('r_not_turned without B3\'s fields keeps the old R text (nozzle 2 did not turn)', old.includes('نازل ۲ نچرخید') && !/undefined|NaN|null|\[object/.test(old), old);
+  report('nozzle_no_offset points at the nozzle wizard (nozzle 1 centred first), and says the factory value is not measured and not used',
+    nz.includes('مرکز کردن نازل ۱') && nz.includes('مقدار کارخانه') && !/مقدار کارخانه را|از مقدار کارخانه استفاده/.test(nz), nz);
 }
 
 // --------------------------- vcalCheckLimits: the twin of check_plan_limits ---------------------------
@@ -1187,6 +1425,516 @@ await midRun('the camera service gone mid-run: camera_offline, nothing after', {
   report('... off: its timer is gone', ![...h.clock.timers.values()].some(t => t.every === 700) && h.els.get('vcalSharpLive').attrs['aria-pressed'] === 'false');
 }
 
+// ======================================= block 3: the nozzles' axes =======================================
+// The twin, against this checkout's Python: plan_axes, the tail a sweep re-plans, a later nozzle's
+// ops at a followed station, axes_params of what this page sends, and propose_offsets.
+const AX_PARAMS = { nozzles: [1, 3, 4], focus_window_mm: [-1, 0.5], steps: 800, r_ms_per_step: 0.3, z_ms_per_mm: 100, recentre_mm: 2 };
+const AX_STATUS = { x: 150, y: 80, z_heights: Object.assign(baseStatus().z_heights, { z_1: 230, z_3: 120 }) };
+const AX_KEYS = ['op', 'x', 'y', 'nozzle', 'mm', 'ms', 'steps', 'cam', 'state', 'what', 'stage', 'frames', 'j', 'z_mm', 'rejog'];
+const axPick = ops => ops.map(o => Object.fromEntries(AX_KEYS.filter(k => k in o).map(k => [k, o[k]])));
+const canon = v => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.keys(x).sort().map(q => [q, x[q]])) : x));
+function axesSessionFor(o) {
+  return axesSession(Object.assign({ sx: 150, sy: 80, zRef: 2.3, nozzles: [1, 3, 4], seeds: AX_SEEDS, raise: [[3, 1.2]], peaks: { 1: 2.42, 3: 2.36, 4: 2.48 }, axis1: G1 }, o || {}));
+}
+{
+  const sess = axesSessionFor();
+  const twin = {
+    plan: axPick(sess.steps), tail: axPick(axTail(1, 2.42, 2.8)),
+    noz3: axPick(axHead(3, [190.4, 79.65], 2.3, axSweep(2.3), true).concat(axTail(3, 2.3, 2.8))), sweep: axSweep(2.3), proposal: axesProposal(axesResult()),
+  };
+  report('setup: the twin plans nozzle 1 where it stands, then 3 and 4 at their seeds\' stations, each with 7 depths, 8 angles and the turn back',
+    twin.plan.filter(o => o.op === 'moveto').map(o => `${o.x},${o.y}`).join(' ') === '190.1,79.8 210,80.1' && twin.sweep.join() === '1.3,1.55,1.8,2.05,2.3,2.55,2.8'
+      && twin.plan.filter(o => o.op === 'measure').length === 51 && twin.plan.filter(o => o.op === 'r').length === 24);
+  const script = 'import sys, types, json; sys.path.insert(0, sys.argv[1]); sys.modules["numpy"] = types.ModuleType("numpy"); '
+    + 'sys.modules["cv2"] = types.ModuleType("cv2"); import vision_session as v; fx = json.load(sys.stdin); keep = fx["keys"]; '
+    + 'pick = lambda ops: [{k: o[k] for k in keep if k in o} for o in ops]; '
+    + 'ops, info = v.plan_axes(fx["status"], fx["calib"], fx["params"]); p = v.axes_params(fx["params"]); '
+    + 'print(json.dumps({"plan": pick(ops), "params": p, "tail": pick(v._axes_tail(1, 2.42, 2.8, p)), '
+    + '"noz3": pick(v.axes_nozzle_ops(3, (190.4, 79.65), 2.3, info["sweep"], p, True)), "sweep": info["sweep"], '
+    + '"proposal": v.propose_offsets(fx["result"], "d1")}))';
+  const input = JSON.stringify({ keys: AX_KEYS, status: Object.assign(baseStatus(), AX_STATUS), calib: AX_CALIB, params: AX_PARAMS, result: axesResult() });
+  let live = null;
+  const tried = [];
+  for (const [exe, pre] of [['python3', []], ['python', []], ['py', ['-3']]]) {
+    const r = spawnSync(exe, [...pre, '-I', '-c', script, root], { input, encoding: 'utf8', timeout: 60000 });
+    tried.push(exe);
+    if (r.status === 0 && r.stdout.trim().startsWith('{')) { live = JSON.parse(r.stdout); break; }
+  }
+  if (live) {
+    const same = k => canon(live[k]) === canon(twin[k]);
+    const first = (a, b) => { for (let i = 0; i < Math.max(a.length, b.length); i++) if (canon(a[i]) !== canon(b[i])) return `${i}: ${canon(a[i])} vs ${canon(b[i])}`; return ''; };
+    report('the twin\'s plan is this checkout\'s plan_axes, op for op (run live)', same('plan'), first(live.plan, twin.plan));
+    report('the twin\'s re-planned tail and a followed station\'s ops are _axes_tail\'s and axes_nozzle_ops\'s (run live)', same('tail') && same('noz3') && same('sweep'),
+      first(live.tail, twin.tail) || first(live.noz3, twin.noz3));
+    report('the twin\'s proposal is propose_offsets\'s (run live)', same('proposal'), `${canon(live.proposal)} vs ${canon(twin.proposal)}`);
+    report('axes_params takes the page\'s params as they are (nothing clamped, nothing defaulted)', canon(live.params) === canon(AX_PARAMS), canon(live.params));
+  } else {
+    console.log(`    (no Python could import vision_session here (${tried.join(', ')}): block 3's twin was not checked against it)`);
+  }
+}
+
+// One run of block 3 on the twin. o.sess: the session's options; o.h: the harness's.
+function axesRig(o = {}) {
+  const sess = axesSessionFor(o.sess);
+  const h = harness(Object.assign({
+    status: clone(AX_STATUS), calib: clone(AX_CALIB), activateKind: 'nozzle_axes', start: 'vcalAxes()', out: 'vcalB3Out',
+    plan: () => sess.steps, envelope: sess.envelope(), sample: (i, body) => sess.sample(i, body),
+    finish: () => axesFinish('ok', true),
+  }, o.h || {}));
+  h.page(`VCAL.b3Ticks = new Set(${JSON.stringify(o.ticks || [1, 3, 4])})`);
+  return { h, sess };
+}
+const B3 = 'vcalB3Out';
+const axPath = op => (op.op === 'moveto' ? `/api/moveto?x=${op.x.toFixed(4)}&y=${op.y.toFixed(4)}` : op.op === 'z' ? `/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}`
+  : op.op === 'r' ? `/api/head/r?nozzle=${op.nozzle}&steps=${op.steps}` : `/api/camera/light?cam=${op.cam}&state=${op.state}`);
+const axOffsetPosts = h => h.ofKind('server').filter(c => c.path === '/api/calibration/apply-offsets');
+// What the commands did, nozzle by nozzle: heights from the z-to commands (from the status at the
+// start), and at each gantry move which nozzles were down and how long since the last raise.
+function axReplay(h, z0) {
+  const z = Object.assign({}, z0);
+  let pos = [h.status0x, h.status0y], owedUntil = 0;
+  const bad = [], turns = {}, downAt = {}, rWhileNotAtFocus = [];
+  for (const c of h.ofKind('api')) {
+    let m = /^\/api\/head\/z-to\?nozzle=(\d+)&mm=(.+)$/.exec(c.path);
+    if (m) {
+      const n = +m[1], mm = +m[2];
+      if (mm === 0 && z[n] > 0) owedUntil = Math.max(owedUntil, c.at + 300 + 100 * z[n]);
+      if (mm > 0 && !(z[n] > 0)) (downAt[n] = downAt[n] || []).push(pos.slice());
+      z[n] = mm;
+      continue;
+    }
+    m = /^\/api\/moveto\?x=([^&]+)&y=(.+)$/.exec(c.path);
+    if (m) {
+      const down = Object.keys(z).filter(n => z[n] > 0);
+      if (down.length) bad.push(`down ${down} at ${c.path}`);
+      if (c.at + 1 < owedUntil) bad.push(`raise not waited before ${c.path}: ${owedUntil - c.at} ms short`);
+      pos = [+m[1], +m[2]];
+      continue;
+    }
+    m = /^\/api\/head\/r\?nozzle=(\d+)&steps=(.+)$/.exec(c.path);
+    if (m) {
+      (turns[m[1]] = turns[m[1]] || []).push(+m[2]);
+      if (!(z[m[1]] > 0)) rWhileNotAtFocus.push(c.path);
+    }
+  }
+  return { z, bad, turns, downAt, rWhileNotAtFocus };
+}
+// ---------------------------------- a clean ok run: the offsets are written ----------------------------------
+{
+  const { h, sess } = axesRig();
+  h.status0x = 150; h.status0y = 80;
+  const result = await h.run('vcalAxes()');
+  const begin = h.camCalls(/^\/session\/begin$/)[0];
+  report('B3 ok run: it ends stored and the executor is free again', result === true && h.page('VCAL.busy') === false && h.errors.length === 0,
+    `${result} ${h.errors.map(e => e.stack || e.message).join(' | ')} ${plain(h.out(B3)).slice(0, 200)}`);
+  report('B3 ok run: begin carries kind axes, the ticked nozzles, the 0.5 mm window, 800 steps, the waits, recentre 2 mm and the nozzle file',
+    begin && begin.body.kind === 'axes' && canon(begin.body.params) === canon(AX_PARAMS) && canon(begin.body.calib) === canon(AX_CALIB), begin && JSON.stringify(begin.body.params));
+  const ct = h.confirms[0] || '';
+  report('B3 ok run: one confirm, before any command', h.confirms.length === 1 && h.calls.slice(0, h.calls.findIndex(c => c.kind === 'confirm')).every(c => c.kind !== 'api'));
+  const confirmWants = ['محور چرخش نازل‌ها و آفست‌ها (مرحله‌ی ۳)', 'گانتری ۲ بار حرکت می‌کند', 'دنبال محور اندازه‌گیری‌شده‌ی نازل ۱', 'پیش از هر حرکت گانتری همه‌ی نازل‌ها',
+    'نازل‌های ۳ طبق فرمان‌های قبلی پایین‌اند و اول بالا برده می‌شوند', 'نازل ۱ همین‌جا و در عمقی که با دست تنظیم کردید (۲٫۳۰ mm)',
+    'نازل ۱ بین ۱٫۳۰ و ۲٫۸۰ mm', 'نازل ۳ بین ۱٫۳۰ و ۲٫۸۰ mm', 'نازل ۴ بین ۱٫۳۰ و ۲٫۸۰ mm', 'نازل ۱: ۷ × ۸۰۰، سپس', 'چراغ پایین روشن می‌شود', '۵۱ اندازه‌گیری',
+    'با جوگ', 'پیش از آن‌که نوکش دیده شود', 'کنار دوربین پایین می‌رود', 'خودکار در فایل نازل‌ها نوشته می‌شوند', 'بدون این‌که ارتفاعش اندازه گرفته شود', 'EDM', 'Y1/Y2', 'حد حرکت'];
+  report('B3 ok run: the confirm states the stations\' ±2 mm, all-up-before-every-move, the raise, nozzle 1 at its hand depth, that a later nozzle goes down at its file offset before its tip is seen, the Z range and the turns per nozzle, the ask\'s jog, the auto-write and the residuals',
+    confirmWants.every(w => ct.includes(w)) && ct.split('(جمع ۰)').length === 4 && ct.endsWith('دست روی E-Stop؟') && !/undefined|NaN|null/.test(ct),
+    confirmWants.filter(w => !ct.includes(w)).join(' | '));
+  const apis = h.ofKind('api').map(c => c.path);
+  const expected = sess.steps.filter(o => ['moveto', 'z', 'r', 'light'].includes(o.op)).map(axPath);
+  report('B3 ok run: the commands are exactly the session\'s, its three re-plans included (two foci and the stations following nozzle 1), in order',
+    sess.recentred && sess.recentred.join() === '0.3,-0.15' && JSON.stringify(apis) === JSON.stringify(expected), `${apis.length} vs ${expected.length}`);
+  const rp = axReplay(h, { 1: 2.3, 3: 1.2 });
+  report('B3 ok run: at every gantry move every nozzle was up, and the raise had been waited for (300 ms + 100 ms/mm)', rp.bad.length === 0 && apis.filter(p => p.startsWith('/api/moveto')).length === 2,
+    rp.bad.join(' | '));
+  report('B3 ok run: each nozzle went down only at its station - nozzle 1 where it stood, 3 and 4 at g_1* - seed (the followed stations)',
+    canon(rp.downAt) === canon({ 3: [[190.4, 79.65]], 4: [[210.3, 79.95]] }), canon(rp.downAt));
+  report('B3 ok run: every nozzle turned 7 x 800 then -5600 (net 0), and only while down at its focus', ['1', '3', '4'].every(n => (rp.turns[n] || []).join() === '800,800,800,800,800,800,800,-5600')
+    && rp.rWhileNotAtFocus.length === 0 && Object.values(rp.z).every(v => v === 0), canon(rp.turns));
+  report('B3 ok run: every nozzle went to its re-planned focus (2.42, 2.36, 2.48 mm), never deeper than the sweep', ['1:2.4200', '3:2.3600', '4:2.4800'].every(f => {
+    const [n, mm] = f.split(':');
+    return apis.includes(`/api/head/z-to?nozzle=${n}&mm=${mm}`);
+  }) && apis.filter(p => p.startsWith('/api/head/z-to')).every(p => +/mm=(.+)$/.exec(p)[1] <= 2.8));
+  const posts = axOffsetPosts(h);
+  const rec = h.calls.findIndex(c => c.kind === 'cam' && c.path === `/cal/record/${RID_AX}`);
+  const post = h.calls.findIndex(c => c.kind === 'server' && c.path === '/api/calibration/apply-offsets');
+  const fin = h.calls.findIndex(c => c.kind === 'cam' && /\/finish$/.test(c.path));
+  const load = h.calls.findIndex(c => c.kind === 'loadCalib');
+  const want = { record_id: RID_AX, offset_frame: 'nozzle_1', datum_id: 'd1', bottom_camera_center: { x_mm: G1[0], y_mm: G1[1] }, nozzles: axesProposal(axesResult()).nozzles };
+  report('B3 ok run: apply-offsets is POSTed exactly once, after the finish and the record read back from the camera service', posts.length === 1 && fin < rec && rec < post, `${posts.length} posts; finish ${fin}, record ${rec}, post ${post}`);
+  report('B3 ok run: its body is the record\'s proposal in the nozzle_1 frame: nozzle 1 at 0, 0, the centre g_1*, each nozzle\'s offset, focus and runout - nothing else',
+    posts.length === 1 && canon(posts[0].body) === canon(want) && posts[0].body.nozzles['1'].offset_x_mm === 0 && posts[0].body.nozzles['1'].offset_y_mm === 0,
+    posts.length && canon(posts[0].body));
+  report('B3 ok run: the file is read back after the write (loadCalibrationData), and the line says what was written and that those nozzles now lower on their own',
+    load > post && h.ofKind('loadCalib').length === 1 && plain(h.out(B3)).includes('✓ آفست نازل‌های ۱، ۳، ۴') && plain(h.out(B3)).includes('خودش تا همان عمق پایین می‌برد'),
+    plain(h.out(B3)).slice(-300));
+  report('B3 ok run: no camera bridge is posted (a nozzle_axes record has none)', h.ofKind('server').filter(c => c.path.startsWith('/api/topcam/cal')).length === 0);
+  const tb = plain(h.out('vcalB3Table'));
+  report('B3 ok run: the table shows old -> new per nozzle against the file the run began with, and the centre',
+    tb.includes('خودکار در فایل نازل‌ها نوشته می‌شود') && tb.includes('۶۰۰ → ۲۴۳') && tb.includes('۱۴۹٫۹۰۰ → ۱۵۰٫۳۰۰') && tb.includes('‎−۴۰٫۱۰۰ → ‎−۴۰٫۰۵۰') && !/undefined|NaN/.test(tb), tb.slice(0, 400));
+  const out = plain(h.out(B3));
+  report('B3 ok run: the result names g_1*, the stations that followed it and each nozzle\'s picture', out.includes('X=۱۵۰٫۳۰۰') && out.includes('دنبال محور نازل ۱ جابه‌جا شد')
+    && h.out(B3).includes(`${CAM}/api/evidence/image/aaaabbbbccccdddd0003`) && out.includes('تصویر نازل ۳'), out.slice(0, 300));
+  report('B3 ok run: the log names the kind (محور نازل‌ها) at start and store, and the write', h.logs.some(l => l.startsWith('کالیبراسیون محور نازل‌ها: شروع'))
+    && h.logs.some(l => l.startsWith('کالیبراسیون محور نازل‌ها: ذخیره شد')) && h.logs.some(l => l.includes(`آفست نازل‌ها از رکورد ${RID_AX}`)), h.logs.join(' | '));
+}
+// ------------------------------- warn: nothing is written until the click -------------------------------
+{
+  let allow = false;
+  const { h } = axesRig({ h: { finish: () => axesFinish('warn', false), confirm: t => !t.includes('در فایل نازل‌ها نوشته شود') || allow } });
+  const r = await h.run('vcalAxes()');
+  const out = h.out(B3);
+  report('B3 warn: stored, nothing written, nothing read back, the record not fetched', r === true && axOffsetPosts(h).length === 0 && h.ofKind('loadCalib').length === 0
+    && h.camCalls(/^\/cal\/record\//).length === 0);
+  report('B3 warn: «ثبت آفست‌ها در فایل نازل‌ها» offered with the record id (no «فعال کن»), the warn line says the click does both, the table is a proposal',
+    out.includes(`onclick="vcalAxesAccept('${RID_AX}')"`) && !out.includes('vcalActivate(') && plain(out).includes('با «ثبت آفست‌ها در فایل نازل‌ها» هر دو انجام می‌شود')
+      && plain(h.out('vcalB3Table')).includes('تا «ثبت آفست‌ها در فایل نازل‌ها» را نزنید'), plain(out).slice(0, 300));
+  report('B3 warn: the button moves nothing, so it carries no data-motion', !/data-motion[^>]*vcalAxesAccept/.test(out));
+  await h.run(`vcalAxesAccept('${RID_AX}')`);
+  const ct = h.confirms[h.confirms.length - 1] || '';
+  report('B3 warn, the click declined at its confirm: the record was read, nothing activated, nothing written',
+    h.confirms.length === 2 && h.camCalls(/^\/cal\/record\//).length === 1 && h.camCalls(/^\/cal\/activate/).length === 0 && axOffsetPosts(h).length === 0);
+  report('B3 warn: the click\'s confirm names the nozzles, the record, the centre and that those nozzles will lower on their own',
+    ct.includes('آفست نازل‌های ۱، ۳، ۴') && ct.includes(RID_AX) && ct.includes('X=۱۵۰٫۳۰۰') && ct.includes('عمق فوکوس نازل‌های ۱، ۳، ۴') && !/undefined|NaN/.test(ct), ct);
+  allow = true;
+  const n0 = h.calls.length;
+  const v = await h.run(`vcalAxesAccept('${RID_AX}')`);
+  const after = h.calls.slice(n0);
+  const at = re => after.findIndex(c => (c.kind === 'cam' || c.kind === 'server') && re.test(c.path));
+  const iRec = at(/^\/cal\/record\//), iConf = after.findIndex(c => c.kind === 'confirm'), iAct = at(/^\/cal\/activate\?id=/), iPost = at(/^\/api\/calibration\/apply-offsets$/);
+  report('B3 warn, the click: record read, confirm, cal/activate, then exactly one apply-offsets, in that order', v === true && iRec >= 0 && iRec < iConf && iConf < iAct && iAct < iPost
+    && axOffsetPosts(h).length === 1 && after.filter(c => c.kind === 'cam' && c.path === `/cal/activate?id=${RID_AX}`).length === 1, `${v} ${iRec} ${iConf} ${iAct} ${iPost}`);
+  const body = axOffsetPosts(h)[0] ? axOffsetPosts(h)[0].body : {};
+  report('B3 warn, the click: the same body an ok verdict writes (nozzle_1 frame, nozzle 1 at 0, 0), then the file and the summary are read back',
+    body.offset_frame === 'nozzle_1' && body.nozzles['1'].offset_x_mm === 0 && body.nozzles['1'].offset_y_mm === 0 && body.record_id === RID_AX
+      && h.ofKind('loadCalib').length === 1 && after.some(c => c.kind === 'cam' && c.path === '/cal/active') && plain(h.out(B3)).includes('✓ آفست نازل‌های'));
+  const h2 = harness();
+  h2.page('VCAL.busy = true');
+  await h2.run(`vcalAxesAccept('${RID_AX}')`);
+  h2.page('VCAL.busy = false; PAGE_MOTION.set(99, "goPark")');
+  await h2.run(`vcalAxesAccept('${RID_AX}')`);
+  const pm = plain(h2.out(B3));
+  h2.page('PAGE_MOTION.clear()');
+  await h2.run("vcalAxesAccept('../../x')");
+  await h2.run(`vcalAxesAccept('${RID_TOP}')`);
+  report('the click is refused while a plan runs, beside a motion routine of this page (named), and for an id that is not a nozzle_axes record: nothing sent, no confirm',
+    h2.calls.length === 0 && h2.confirms.length === 0 && pm.includes('پارک') && pm.includes('آفست‌ها در فایل نازل‌ها نوشته نشد'), pm.slice(0, 200));
+}
+// ------------------------- no nozzle 1, fail, ok but not activated: nothing written -------------------------
+{
+  const { h } = axesRig({ ticks: [3], sess: { nozzles: [3], raise: [[1, 2.3], [3, 1.2]] }, h: { finish: () => axesFinish('ok', true, { nozzles: [3] }) } });
+  const r = await h.run('vcalAxes()');
+  const ct = h.confirms[0] || '';
+  report('B3 without nozzle 1: the confirm says nothing is written, and that nozzle 1 is raised first', ct.includes('نازل ۱ در این اجرا نیست') && ct.includes('نازل‌های ۱، ۳ طبق فرمان‌های قبلی')
+    && !ct.includes('خودکار در فایل نازل‌ها') && !ct.includes('دنبال محور'), ct.slice(0, 300));
+  report('B3 without nozzle 1: reference_nozzle_missing, nothing fetched, nothing written', r === true && axOffsetPosts(h).length === 0 && h.camCalls(/^\/cal\/record\//).length === 0
+    && h.out(B3).includes(h.page('VISION_FA.reference_nozzle_missing({})')) && !h.out(B3).includes('vcalAxesAccept'));
+}
+for (const [what, fin, words] of [
+  ['B3 fail', () => axesFinish('fail', false), 'هرگز فعال نمی‌شود'],
+  ['B3 ok but not activated by the camera service', () => axesFinish('ok', false), 'سرویس دوربین آن را فعال نکرد'],
+  ['B3 ok with a record id that is not a nozzle_axes one', () => axesFinish('ok', true, { rid: 'bottom_map-0a1b2c3d4e5f6789' }), 'این رکورد اندازه‌گیری محور نازل‌ها نیست'],
+]) {
+  const { h } = axesRig({ h: { finish: fin } });
+  const r = await h.run('vcalAxes()');
+  report(`${what}: nothing written, no button, and the line says why`, r === true && axOffsetPosts(h).length === 0 && !h.out(B3).includes('vcalAxesAccept') && plain(h.out(B3)).includes(words)
+    && plain(h.out('vcalB3Table')).includes('چیزی در فایل نازل‌ها نوشته نمی‌شود'), plain(h.out(B3)).slice(0, 300));
+}
+// ------------------------------ the write refused, silent, or not vouched for ------------------------------
+{
+  let refuse = 'error';
+  const { h } = axesRig({ h: { server: async path => {
+    if (path !== '/api/calibration/apply-offsets') return 'default';
+    if (refuse === 'error') return Object.assign(baseStatus(), { error: 'Offsets not applied: nozzle 4 is not fitted' });
+    if (refuse === 'empty') return {};
+    if (refuse === 'throw') throw new TypeError('Failed to fetch');
+    return 'default';
+  } } });
+  await h.run('vcalAxes()');
+  report('apply-offsets refused: its reason through translateRefusal, the file untouched, nothing read back, and a retry button', plain(h.out(B3)).includes('TR[Offsets not applied: nozzle 4 is not fitted]')
+    && plain(h.out(B3)).includes('فایل دست نخورد') && h.ofKind('loadCalib').length === 0 && h.out(B3).includes(`vcalAxesAccept('${RID_AX}')`), plain(h.out(B3)).slice(-300));
+  refuse = 'ok';
+  const n0 = h.calls.length;
+  const v = await h.run(`vcalAxesAccept('${RID_AX}')`);
+  report('... the retry: the record is already active, so no cal/activate; one more apply-offsets, then the file read back', v === true && h.calls.slice(n0).filter(c => c.kind === 'cam' && /activate/.test(c.path)).length === 0
+    && axOffsetPosts(h).length === 2 && h.ofKind('loadCalib').length === 1);
+  for (const [mode, label] of [['empty', 'an answer that is not the server\'s'], ['throw', 'no answer at all']]) {
+    refuse = mode;
+    const { h: h2 } = axesRig({ h: { server: h.cfg.server } });
+    await h2.run('vcalAxes()');
+    report(`apply-offsets with ${label}: offsets_silent (unknown whether written), nothing read back, a retry button`, plain(h2.out(B3)).includes('معلوم نیست فایل نازل‌ها عوض شد یا نه')
+      && h2.ofKind('loadCalib').length === 0 && h2.out(B3).includes(`vcalAxesAccept('${RID_AX}')`) && !plain(h2.out(B3)).includes('✓ آفست'));
+  }
+}
+for (const [what, record, words, retry] of [
+  ['a record that no longer hashes to its id (verified false)', (id, h) => ({ ok: true, id, verified: false, why: 'hash_mismatch', active: true, record: h.records[id] }), 'با پرونده‌اش نمی‌خواند', false],
+  ['a record whose id is not the one asked for', (id, h) => ({ ok: true, id, verified: true, why: null, active: true, record: Object.assign(clone(h.records[id]), { id: 'nozzle_axes-ffffffffffffffff' }) }), 'با پرونده‌اش نمی‌خواند', false],
+  ['the camera service gone when the record is read', () => ({ notV2: true }), 'سرویس دوربین جواب نمی‌دهد', true],
+  ['a record whose proposal puts nozzle 1 off 0, 0', (id, h) => {
+    const rec = clone(h.records[id]);
+    rec.result.proposal.nozzles['1'].offset_x_mm = 0.002;
+    return { ok: true, id, verified: true, why: null, active: true, record: rec };
+  }, 'آفست نازل ۱ در پیشنهاد صفر نیست', false],
+]) {
+  const { h } = axesRig({ h: { record } });
+  await h.run('vcalAxes()');
+  const s = plain(h.out(B3));
+  report(`the ok write with ${what}: nothing written${retry ? ', a retry button' : ''}`, axOffsetPosts(h).length === 0 && s.includes(words) && h.out(B3).includes('vcalAxesAccept') === retry, s.slice(-240));
+}
+// ------------------------------------ vcalOffsetsBody, field by field ------------------------------------
+{
+  const h = harness();
+  const base = { id: RID_AX, kind: 'nozzle_axes', result: axesResult() };
+  const body = rec => h.page(`vcalOffsetsBody(${JSON.stringify(rec)})`);
+  const why = rec => { const b = body(rec); return b.bad ? b.bad.why + (b.bad.n ? ':' + b.bad.n : '') : 'ok'; };
+  const mut = f => { const r = clone(base); f(r, r.result.proposal); return r; };
+  const extra = mut((r, p) => { p.nozzles['3'].offset_source = 'x'; p.nozzles['3'].axis_pose = [1, 2]; p.nozzles['3'].skipped = null; p.extra = 1; });
+  const b = body(extra).body;
+  report('vcalOffsetsBody sends only what apply-offsets knows: record_id, frame, datum, centre, and per nozzle offset, focus, runout and phase',
+    canon(b) === canon({ record_id: RID_AX, offset_frame: 'nozzle_1', datum_id: 'd1', bottom_camera_center: { x_mm: G1[0], y_mm: G1[1] }, nozzles: axesProposal(axesResult()).nozzles }), canon(b));
+  const cases = [
+    ['a record of another kind', mut(r => { r.kind = 'bottom_map'; }), 'not_axes'],
+    ['an id that is not a record id', mut(r => { r.id = "nozzle_axes-x'); alert(1); ('"; }), 'not_axes'],
+    ['no proposal (reference_nozzle_missing)', mut(r => { r.result.proposal = null; }), 'no_proposal'],
+    ['a proposal whose nozzles is a list', mut((r, p) => { p.nozzles = [1]; }), 'no_proposal'],
+    ['another frame', mut((r, p) => { p.offset_frame = 'top_camera_legacy'; }), 'frame'],
+    ['no centre', mut((r, p) => { delete p.bottom_camera_center; }), 'centre'],
+    ['a centre as text', mut((r, p) => { p.bottom_camera_center.x_mm = '150.3'; }), 'centre'],
+    ['a centre beyond 1000 mm', mut((r, p) => { p.bottom_camera_center.y_mm = 1000.5; }), 'centre'],
+    ['nozzle 13', mut((r, p) => { p.nozzles['13'] = { offset_x_mm: 0, offset_y_mm: 0 }; }), 'nozzle_key'],
+    ['nozzle "01"', mut((r, p) => { p.nozzles['01'] = { offset_x_mm: 0, offset_y_mm: 0 }; }), 'nozzle_key'],
+    ['nozzle "0"', mut((r, p) => { p.nozzles['0'] = { offset_x_mm: 0, offset_y_mm: 0 }; }), 'nozzle_key'],
+    ['an offset as text', mut((r, p) => { p.nozzles['3'].offset_y_mm = '0.14'; }), 'nozzle:3'],
+    ['an offset of null', mut((r, p) => { p.nozzles['4'].offset_x_mm = null; }), 'nozzle:4'],
+    ['a fractional focus', mut((r, p) => { p.nozzles['3'].focus_z_steps = 243.5; }), 'nozzle:3'],
+    ['a negative focus', mut((r, p) => { p.nozzles['3'].focus_z_steps = -1; }), 'nozzle:3'],
+    ['a negative runout', mut((r, p) => { p.nozzles['4'].wobble_um = -0.1; }), 'nozzle:4'],
+    ['a runout over 1000 um', mut((r, p) => { p.nozzles['4'].wobble_um = 1000.5; }), 'nozzle:4'],
+    ['a phase beyond 360', mut((r, p) => { p.nozzles['1'].wobble_phase_deg = 361; }), 'nozzle:1'],
+    ['nozzle 1 off 0', mut((r, p) => { p.nozzles['1'].offset_y_mm = -0.001; }), 'nozzle_1'],
+    ['no nozzle 1', mut((r, p) => { delete p.nozzles['1']; }), 'nozzle_1'],
+  ];
+  const wrong = cases.filter(([, rec, w]) => why(rec) !== w).map(([n, rec, w]) => `${n}: ${why(rec)} (want ${w})`);
+  report(`vcalOffsetsBody refuses ${cases.length} malformed proposals, each with its reason`, wrong.length === 0, wrong.join(' | '));
+  const lax = body(mut((r, p) => { p.datum_id = 7; delete p.nozzles['3'].focus_z_steps; p.nozzles['4'].wobble_um = null; delete p.nozzles['4'].wobble_phase_deg; })).body;
+  report('vcalOffsetsBody: a datum that is not text goes as null; a missing focus or runout is left out, never sent as null',
+    lax && lax.datum_id === null && !('focus_z_steps' in lax.nozzles['3']) && !('wobble_um' in lax.nozzles['4']) && !('wobble_phase_deg' in lax.nozzles['4']) && lax.nozzles['4'].focus_z_steps === 244);
+  report('every reason vcalOffsetsBody gives has its Persian', ['not_axes', 'unverified', 'no_proposal', 'frame', 'centre', 'nozzle_1', 'nozzle', 'nozzle_key']
+    .every(k => h.page(`Object.prototype.hasOwnProperty.call(VCAL_OFFSETS_WHY_FA, ${JSON.stringify(k)})`)));
+}
+// ------------------------------- the plan's own checks, as functions -------------------------------
+{
+  const h = harness({ status: clone(AX_STATUS) });
+  const st = Object.assign(baseStatus(), AX_STATUS);
+  const chk = (steps, from = 0, s = st) => h.page(`vcalAxesMoveCheck(${JSON.stringify(steps)}, ${from}, ${JSON.stringify(s)})`);
+  const plan = axesSessionFor().steps;
+  report('vcalAxesMoveCheck passes the session\'s plan', chk(plan) === null, canon(chk(plan)));
+  const noRaise1 = plan.filter((o, k) => !(o.op === 'z' && o.nozzle === 1 && o.mm === 0 && k < plan.findIndex(x => x.op === 'moveto')));
+  const r1 = chk(number(noRaise1));
+  report('... a move with nozzle 1 still down (its raise left out): down_at_move, naming nozzle 1 and the move', r1 && r1.detail.why === 'down_at_move' && canon(r1.detail.nozzles) === '[1]'
+    && number(noRaise1)[r1.detail.k - 1].op === 'moveto', canon(r1));
+  const noRaise3 = number(plan.filter((o, k) => !(k < 3 && o.op === 'z' && o.nozzle === 3)));
+  const r3 = chk(noRaise3);
+  report('... nozzle 3 believed down at the start and never raised: down_at_move [3]', r3 && r3.detail.why === 'down_at_move' && canon(r3.detail.nozzles) === '[3]', canon(r3));
+  const short = number(plan.map((o, k) => (o.op === 'wait' && plan[k - 1] && plan[k - 1].op === 'z' && plan[k - 1].nozzle === 1 && plan[k - 1].mm === 0 ? Object.assign({}, o, { ms: 500 }) : o)));
+  const r4 = chk(short);
+  report('... a raise followed by too short a wait: raise_not_waited (500 of 530 ms)', r4 && r4.detail.why === 'raise_not_waited' && r4.detail.waited === 500 && r4.detail.owed === 530, canon(r4));
+  report('... with no head reset, or no Z scale: z_unknown (nothing can be vouched for)', chk(plan, 0, Object.assign({}, st, { z_homed: false })).detail.why === 'z_unknown'
+    && chk(plan, 0, Object.assign({}, st, { z_cfg: {} })).detail.why === 'z_unknown');
+  report('... a nozzle the reset did not home is not counted down (its height is unknown; the confirm says so)', chk(noRaise3, 0, Object.assign({}, st, { z_unhomed: [3] })) === null);
+  report('vcalRNet passes 7 x 800 and back; refuses a nozzle whose turns do not add up to 0', h.page(`vcalRNet(${JSON.stringify(plan)})`) === null
+    && canon(h.page(`vcalRNet(${JSON.stringify(plan.filter(o => !(o.op === 'r' && o.nozzle === 4 && o.steps < 0)))})`)) === canon({ reason: 'bad_plan', detail: { k: null, why: 'r_net', n: 4, net: 5600 } }));
+  const env = `vcalEnvelope(${JSON.stringify(plan)}, [150, 80], ${JSON.stringify(axesSessionFor().envelope())}, ${JSON.stringify(st)}, 'axes')`;
+  const ce = (steps, from) => h.page(`vcalCheckEnvelope(${JSON.stringify(steps)}, ${from}, ${env})`);
+  const mv = (x, y) => [{ op: 'moveto', x, y, i: 0 }];
+  const cw = steps => { const r = ce(steps, 0); return r ? r.detail.why : null; };
+  report('vcalCheckEnvelope (axes): a stop within 2 mm per axis of a confirmed station passes; 2.01 mm off is plan_outside_envelope (station)',
+    cw(mv(192.1, 77.8)) === null && cw(mv(212, 82.1)) === null && cw(mv(192.11, 79.8)) === 'station' && cw(mv(150, 82.01)) === 'station',
+    [mv(192.1, 77.8), mv(212, 82.1), mv(192.11, 79.8), mv(150, 82.01)].map(cw).join());
+  const zs = [[3, 2.6123], [3, 2.8002], [6, 1], [3, -0.1]].map(([n, mm]) => cw([{ op: 'z', nozzle: n, mm, i: 0 }]));
+  report('vcalCheckEnvelope (axes): a Z between 0 and the deepest the confirm sent that nozzle passes; deeper, or for a nozzle it never sent, is unconfirmed_z',
+    zs.join() === ',unconfirmed_z,unconfirmed_z,unconfirmed_z', zs.join());
+  const rs = [[3, 800], [3, 801], [6, 800]].map(([n, steps]) => cw([{ op: 'r', nozzle: n, steps, i: 0 }]));
+  report('vcalCheckEnvelope (axes): R stays exact (an R the confirm did not list is unconfirmed_r)', rs.join() === ',unconfirmed_r,unconfirmed_r', rs.join());
+  report('vcalCheckEnvelope for blocks 1 and 2 is unchanged: a Z the confirm did not list is refused even when shallower', h.page(`vcalCheckEnvelope([{ op: 'z', nozzle: 3, mm: 1.0, i: 0 }], 0, vcalEnvelope(${JSON.stringify(plan)}, [150, 80], null, ${JSON.stringify(st)}, 'tipgrid'))`).detail.why === 'unconfirmed_z');
+  report('every bad_plan why block 3 adds has its Persian', ['down_at_move', 'raise_not_waited', 'r_net', 'recentre_mm', 'z_unknown', 'unconfirmed_z', 'unconfirmed_r']
+    .every(k => h.page(`Object.prototype.hasOwnProperty.call(VCAL_PLAN_WHY_FA, ${JSON.stringify(k)})`)));
+}
+// ---------------------------------- refused before anything moves ----------------------------------
+for (const [what, o, look] of [
+  ['the plan leaves nozzle 1 down at its first move', { sess: { mutatePlan: ops => ops.filter((x, k) => !(x.op === 'z' && x.nozzle === 1 && x.mm === 0 && k < ops.findIndex(y => y.op === 'moveto'))) } }, 'down_at_move'],
+  ['the plan never raises nozzle 3 (down at the start)', { sess: { mutatePlan: ops => ops.filter((x, k) => !(k < 3 && (x.op === 'z' || x.op === 'wait'))) } }, 'down_at_move'],
+  ['the plan does not wait for nozzle 1\'s raise before the first move', { sess: { mutatePlan: ops => ops.map((x, k) => (ops[k + 1] && ops[k + 1].op === 'moveto' && x.op === 'wait' && k < ops.findIndex(y => y.op === 'moveto') ? Object.assign({}, x, { ms: 300 }) : x)) } }, 'raise_not_waited'],
+  ['nozzle 4\'s turns do not add up to 0', { sess: { mutatePlan: ops => ops.filter(x => !(x.op === 'r' && x.nozzle === 4 && x.steps < 0)) } }, 'r_net'],
+  ['the session allows the stations 3 mm (the page asked for 2)', { sess: { recentre_mm: 3 } }, 'recentre_mm'],
+  ['the session does not say how far the stations may follow', { sess: { recentre_mm: null } }, 'recentre_mm'],
+]) {
+  const { h } = axesRig(o);
+  const r = await h.run('vcalAxes()');
+  report(`B3, ${what}: bad_plan (${look}) before the confirm, nothing sent, the session cancelled`, r === false && h.ofKind('api').length === 0 && h.confirms.length === 0
+    && h.camCalls(/\/cancel$/).length === 1 && h.out(B3).includes(look) && plain(h.out(B3)).includes('هیچ حرکتی شروع نشد'), plain(h.out(B3)).slice(0, 200));
+}
+{
+  // The form: nothing begins without a nozzle, or with a window, a Z wait or an R wait out of range.
+  for (const [what, ticks, inputs, word] of [
+    ['no nozzle ticked', [], {}, 'هیچ نازلی برای اندازه‌گیری تیک نخورده'],
+    ['a focus window of 1.25 mm', [1, 3], { vcalFocusWin: '1.25' }, 'بازه‌ی جستجوی فوکوس'],
+    ['an empty focus window', [1, 3], { vcalFocusWin: '' }, 'بازه‌ی جستجوی فوکوس'],
+    ['an R wait of 11 ms per step', [1, 3], { vcalRMsPerStep: '11' }, 'انتظار برای هر گام چرخش R'],
+    ['a Z wait of 50 ms per mm', [1, 3], { vcalZMsPerMm: '50' }, 'انتظار برای هر میلی‌متر بالا رفتن Z'],
+  ]) {
+    const h = harness({ inputs });
+    h.page(`VCAL.b3Ticks = new Set(${JSON.stringify(ticks)})`);
+    const r = await h.run('vcalAxes()');
+    report(`B3 form, ${what}: refused before any begin, nothing sent`, r === false && h.cam.began === 0 && h.calls.length === 0 && plain(h.out(B3)).includes(word), plain(h.out(B3)).slice(0, 160));
+  }
+  // A ticked nozzle the last head reset did not home goes in the request; the session skips it, and
+  // the confirm says so.
+  const { h } = axesRig({ ticks: [1, 2, 3, 4], sess: { skipped: [{ nozzle: 2, reason: 'nozzle_unhomed' }], unhomed: [2] }, h: { status: Object.assign(clone(AX_STATUS), { z_unhomed: [2] }), confirm: false } });
+  await h.run('vcalAxes()');
+  const ct = h.confirms[0] || '';
+  report('B3: a ticked unhomed nozzle is asked for, and the confirm says the session sets it aside and that its height is unknown',
+    canon(h.camCalls(/^\/session\/begin$/)[0].body.params.nozzles) === '[1,2,3,4]' && ct.includes('نازل ۲ کنار گذاشته می‌شود: در آخرین ریست هد به سنسور بالا نرسید') && ct.includes('ارتفاع نازل‌های ۲ معلوم نیست'),
+    ct.split('\n').filter(l => l.includes('۲')).join(' | '));
+}
+// ------------------------------- ended part-way: nothing more sent -------------------------------
+async function axesMid(name, o, expectText, more) {
+  const { h, sess } = axesRig(o);
+  const r = await h.run('vcalAxes()', o.tick);
+  const s = plain(h.out(B3));
+  const ok = r === false && h.nothingAfterCancel() && h.camCalls(/\/cancel$/).length === 1 && s.includes(expectText) && h.page('VCAL.busy') === false && h.errors.length === 0
+    && axOffsetPosts(h).length === 0;
+  report(name, ok && (!more || more(h, s, sess)), `${r}, cancel ${h.camCalls(/\/cancel$/).length}, after ${h.nothingAfterCancel()}, ${h.errors.map(e => e.message).join('|')}: ${s.slice(0, 200)}`);
+  return h;
+}
+const zTo = (h, n, mm) => h.ofKind('api').filter(c => c.path === `/api/head/z-to?nozzle=${n}&mm=${mm.toFixed(4)}`).length;
+await axesMid('B3 re-plan: a focus deeper than the sweep went (2.85 > 2.80 mm): unconfirmed_z, none of it sent', { sess: { peaks: { 1: 2.85, 3: 2.36, 4: 2.48 } } },
+  'unconfirmed_z', (h, s) => zTo(h, 1, 2.85) === 0 && s.includes('هیچ حرکتی از برنامه‌ی تازه انجام نشد'));
+await axesMid('B3 re-plan: a Z for a nozzle the confirm never sent down (6): unconfirmed_z', { sess: { mutate: (t, why) => (why === 'peak' ? [{ op: 'z', nozzle: 6, mm: 1 }].concat(t) : t) } },
+  'unconfirmed_z', h => h.ofKind('api').filter(c => /nozzle=6/.test(c.path)).length === 0);
+await axesMid('B3 re-plan: stations following nozzle 1\'s axis by 2.5 mm (a session past its own limit): plan_outside_envelope (station), no move sent',
+  { sess: { axis1: [152.5, 79.85], forceRecentre: true } }, 'هر جای تأییدشده‌ی نازل‌ها', h => h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 0);
+await axesMid('B3 re-plan: a move with nozzle 1 left down (the raise dropped): down_at_move, the move not sent', { sess: { mutate: (t, why) => (why === 'recentre' ? t.slice(2) : t) } },
+  'down_at_move', h => h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 0);
+await axesMid('B3 re-plan: a raise not waited for before the move: raise_not_waited', { sess: { mutate: (t, why) => (why === 'recentre' ? [t[0], Object.assign({}, t[1], { ms: 120 })].concat(t.slice(2)) : t) } },
+  'raise_not_waited', h => h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 0);
+await axesMid('B3 re-plan: turns that no longer add up to 0 (the turn back dropped): r_net, no turn sent', { sess: { mutate: (t, why) => (why === 'peak' ? t.filter(x => !(x.op === 'r' && x.steps < 0)) : t) } },
+  'r_net', h => h.ofKind('api').filter(c => c.path.startsWith('/api/head/r')).length === 0);
+await axesMid('B3: a sweep that did not change the image (z_not_moved): the run ends there, nozzle 3 named as maybe down at the sweep\'s last depth', { sess: { peaks: { 1: 2.42, 3: 'flat', 4: 2.48 } } },
+  'تصویر با تغییر عمق نازل ۳ عوض نشد', (h, s) => s.includes('نازل ۳ ممکن است پایین باشد') && s.includes('۲٫۸۰') && h.ofKind('api').filter(c => /nozzle=4/.test(c.path)).length === 0);
+await axesMid('B3: «لغو» at the ask: cancelled with nozzle 3 down, nothing after', {
+  sess: { notFound: (i, s) => s.steps[i].nozzle === 3 && !s.steps[i].rejog }, tick: hh => { if (hh.page('VCAL.askResolve !== null')) hh.page('vcalAnswer(false)'); },
+}, 'در مرحله‌ی پرسش لغو شد', (h, s) => s.includes('نازل ۳ ممکن است پایین باشد'));
+// ------------------------------- the ask, a skipped nozzle, the live lines -------------------------------
+{
+  let askHtml = '', askLog = '';
+  const { h, sess } = axesRig({ sess: { notFound: (i, s) => s.steps[i].nozzle === 3 && !s.steps[i].rejog && !s.asks[3] } });
+  h.status0x = 150; h.status0y = 80;
+  const r = await h.run('vcalAxes()', async hh => {
+    if (hh.page('VCAL.askResolve !== null')) {
+      askHtml = hh.out(B3);
+      askLog = plain(hh.page('VCAL.log.join("\\n")'));
+      hh.status.x = round4(hh.status.x + 0.4);    // the operator's jog, with nozzle 3 down
+      hh.page('vcalAnswer(true)');
+    }
+  });
+  const moves = h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).map(c => c.path);
+  report('B3 ask: «ادامه» (data-motion) and «لغو», the text asks for a jog of nozzle 3, and the live line says its tip was not found',
+    askHtml.includes('data-motion onclick="vcalAnswer(true)"') && askHtml.includes('onclick="vcalAnswer(false)"') && plain(askHtml).includes('نوک نازل ۳ در تصویر دوربین پایین نیست')
+      && askLog.includes('نوک نازل ۳ در تصویر پیدا نشد (پرسش ۱ از ۳)') && !askHtml.includes('متن سرور'), plain(askHtml).slice(0, 200));
+  report('B3 ask: after the jog the run goes on and completes; the next station is the planned one (the jog moves no station), and the offsets are written',
+    r === true && sess.asks[3] === 1 && moves.join(' ') === '/api/moveto?x=190.4000&y=79.6500 /api/moveto?x=210.3000&y=79.9500' && axOffsetPosts(h).length === 1, `${r} ${moves.join(' ')}`);
+  report('B3 ask: no nozzle was down at any gantry move all the same', axReplay(h, { 1: 2.3, 3: 1.2 }).bad.length === 0);
+}
+{
+  const lines = new Set();
+  const { h } = axesRig({ sess: { peaks: { 1: 2.42, 3: 'edge', 4: 2.48 } },
+    h: { finish: () => axesFinish('ok', true, { nozzles: [1, 4], skipped: { 3: { skipped: 'focus_not_found', a: 1.3, b: 2.8 } } }) } });
+  const r = await h.run('vcalAxes()', hh => { lines.add(plain(hh.page('VCAL.log.join("\\n")'))); });
+  const apis = h.ofKind('api').map(c => c.path);
+  const lastSweep3 = apis.indexOf('/api/head/z-to?nozzle=3&mm=2.8000');
+  report('B3 focus_not_found: nozzle 3 is raised right after its sweep, never turned, and the run goes on to nozzle 4', r === true && lastSweep3 > 0
+    && apis[lastSweep3 + 1] === '/api/head/z-to?nozzle=3&mm=0.0000' && !apis.some(p => p.startsWith('/api/head/r?nozzle=3')) && apis.some(p => p.startsWith('/api/head/r?nozzle=4')));
+  report('B3 focus_not_found: the live line said so, and the table names nozzle 3 as set aside', [...lines].some(l => l.includes('تیز نشد؛ این نازل بالا برده و کنار گذاشته می‌شود'))
+    && plain(h.out('vcalB3Table')).includes('کنار گذاشته شد: بین ۱٫۳۰ و ۲٫۸۰ mm تیز نشد'));
+  const body = axOffsetPosts(h)[0] ? axOffsetPosts(h)[0].body : null;
+  report('B3 focus_not_found: the offsets written are nozzle 1\'s and 4\'s only', body && Object.keys(body.nozzles).join() === '1,4');
+  const seen = [...lines].join('\n');
+  report('B3 live lines: the tip found, each depth of the sweep, the focus found, the angles, and the stations following nozzle 1',
+    seen.includes('نازل ۱ پیدا شد') && seen.includes('جستجوی فوکوس نازل ۱: عمق ۱٫۳۰ mm (۱ از ۷)') && seen.includes('تیزترین تصویر در ۲٫۴۲ mm (۲۴۲ گام)')
+      && seen.includes('نازل ۱ در یکی از ۸ زاویه دیده شد') && seen.includes('دنبال محور نازل ۱ جابه‌جا شد'), seen.slice(0, 300));
+}
+{
+  const { h } = axesRig({ sess: { peaks: { 1: 2.42, 3: 'edge', 4: 2.48 } },
+    h: { finish: () => axesFinish('ok', true, { nozzles: [1, 4], skipped: { 3: { skipped: 'r_not_turned', n: 3, fit: 'mean', tip_spread_um: 0.4, floor_um: 3 } } }) } });
+  const r = await h.run('vcalAxes()');
+  const tb = plain(h.out('vcalB3Table'));
+  report('B3 r_not_turned: nozzle 3 is set aside in the table with its tip movement and the floor, and no offset is written for it',
+    r === true && tb.includes('کنار گذاشته شد: نوکش در هشت زاویه ۰٫۴۰ µm جابه‌جا شد (حد ۳٫۰ µm)') && axOffsetPosts(h).length === 1
+      && Object.keys(axOffsetPosts(h)[0].body.nozzles).join() === '1,4', tb.slice(0, 300));
+  const fin = plain(h.out(B3));
+  report('B3 r_not_turned: the finish summary says R did not turn nozzle 3, that it was set aside, and that no offset is written for it',
+    fin.includes('R نازل‌های ۳ را نچرخاند') && fin.includes('برایشان آفستی نوشته'), fin.slice(-400));
+}
+{
+  // Two presses at once: the second is told the first is not done, and only the first asks and writes.
+  let allowed = true;
+  const { h } = axesRig({ h: { finish: () => axesFinish('warn', false), confirm: () => allowed } });
+  await h.run('vcalAxes()');
+  const c0 = h.confirms.length;                       // the run's own start confirm is not the click's
+  const twice = await h.run(`Promise.all([vcalAxesAccept('${RID_AX}'), vcalAxesAccept('${RID_AX}')])`);
+  report('B3 «ثبت آفست‌ها» pressed twice at once: one confirm and one apply-offsets write; the second press says the first is not done',
+    Array.isArray(twice) && twice[0] === true && twice[1] === false && h.confirms.length - c0 === 1 && axOffsetPosts(h).length === 1
+      && plain(h.out(B3)).includes('هنوز تمام نشده است'), `${JSON.stringify(twice)}; confirms ${h.confirms.length}, posts ${axOffsetPosts(h).length}`);
+  report('B3 «ثبت آفست‌ها»: the busy flag is clear once the write is done', h.page('VCAL.offsetsBusy') === false);
+  allowed = false;
+  const declined = await h.run(`vcalAxesAccept('${RID_AX}')`);
+  report('B3 «ثبت آفست‌ها» declined at its confirm: nothing more written, and the flag is clear so the next press asks again',
+    declined === false && h.confirms.length - c0 === 2 && axOffsetPosts(h).length === 1 && h.page('VCAL.offsetsBusy') === false);
+}
+{
+  // An id that is not a nozzle_axes record is said so in the B3 block, not dropped without a word.
+  const { h } = axesRig({ h: { finish: () => axesFinish('warn', false) } });
+  await h.run('vcalAxes()');
+  const n0 = h.calls.length;
+  const v = await h.run("vcalAxesAccept('../../x')");
+  report('B3 «ثبت آفست‌ها» with an id that is not a nozzle_axes record: says nothing was written, and sends nothing',
+    v === false && h.calls.length === n0 && axOffsetPosts(h).length === 0 && plain(h.out(B3)).includes('این شناسه رکورد محور نازل‌ها نیست')
+      && plain(h.out(B3)).includes('چیزی در فایل نازل‌ها نوشته نشد'), plain(h.out(B3)).slice(-200));
+}
+{
+  const h = harness();
+  const evil = '<img src=x onerror=alert(1)>';
+  const bad = [];
+  for (const stage of ['ask', 'locate', 'sweep', 'angle', 'closure', 'zzz', evil]) {
+    for (const l of [{ stage }, { stage, nozzle: evil, u: evil, v: evil, r_px: evil, z_mm: evil, sweep: evil, sweeps: evil, sharpness: evil, skipped: 'focus_not_found', a: evil, b: evil, focus_mm: evil,
+      runout_um: evil, rms_um: evil, recentre: 'beyond_limit', shift_mm: evil, limit_mm: evil, asked: evil, max_asks: evil }, { stage, recentre: 'applied', shift_mm: [evil, evil] }]) {
+      const s = h.page(`vcalLiveFa('axes', ${JSON.stringify(l)})`);
+      if (typeof s !== 'string' || s.includes('<img') || /undefined|NaN|\[object/.test(s)) bad.push(`${stage}: ${String(s).slice(0, 80)}`);
+    }
+  }
+  report('B3 live lines with nothing, or hostile strings, in every field: words, escaped, never undefined', bad.length === 0, bad.slice(0, 3).join(' | '));
+  const t = h.page(`vcalAxesTable(${JSON.stringify({ nozzles: { 3: { skipped: evil }, [evil]: {}, 4: { runout_um: evil, focus_z_steps: evil } }, proposal: { bottom_camera_center: evil, nozzles: { 4: { offset_x_mm: evil } } } })}, ${JSON.stringify({ offset_frame: 'nozzle_1', nozzles: { 4: { offset_x_mm: evil } } })}, 'none')`);
+  report('the B3 table with hostile values: escaped, a key that is not a nozzle number left out', !t.includes('<img') && !/undefined|NaN/.test(t) && plain(t).includes('نامعلوم'), plain(t).slice(0, 200));
+  const t2 = plain(h.page(`vcalAxesTable(${JSON.stringify(axesResult())}, ${JSON.stringify({ offset_frame: 'top_camera_legacy', nozzles: { 3: { offset_x_mm: 20 } } })}, 'proposed')`));
+  report('the B3 table does not show a file in the old frame as «قبل» (it would read as a change it is not)', t2.includes('عددهای «قبل» نامعلوم‌اند') && !t2.includes('۲۰٫۰۰۰'), t2.slice(0, 200));
+  const ns = plain(h.page('VISION_FA.not_settled({ what: "sharpness", t: 2.5, spread: 0.042, tol: 0.03 })'));
+  report('not_settled for a sharpness words its spread as a percentage of the mean, not as px', ns.includes('۴٫۲٪') && ns.includes('۳٫۰٪') && !ns.includes('px'), ns);
+  report('the run kinds in the log are Persian: صفحه، دوربین پایین، محور نازل‌ها', h.page('[VCAL_KIND_FA.plate, VCAL_KIND_FA.tipgrid, VCAL_KIND_FA.axes].join("|")') === 'صفحه|دوربین پایین|محور نازل‌ها');
+}
+// ------------------------------------- the nozzle list -------------------------------------
+{
+  const h = harness({ status: { z_unhomed: [2] } });
+  h.page('vcalB3Render()');
+  const box = h.out('vcalNozList');
+  const boxes = [...box.matchAll(/<input type="checkbox" id="vcalNoz(\d+)"( checked)?/g)];
+  report('the nozzle list: one checkbox per fitted nozzle, 1, 3, 4 and 6 ticked by default, nozzle 2 marked as not homed (and only it)',
+    boxes.length === 8 && boxes.filter(m => m[2]).map(m => m[1]).join() === '1,3,4,6' && (box.match(/ریست هد بالا رفتنش را ندید/g) || []).length === 1
+      && /id="vcalNoz2"[^<]*<\/label>|id="vcalNoz2"[\s\S]*?ریست هد بالا رفتنش را ندید[\s\S]*?<\/label>/.test(box) && box.includes('onchange="vcalB3Tick(2, this.checked)"'));
+  h.page('vcalB3Tick(2, true); vcalB3Tick(6, false); vcalB3Tick("x", true); vcalB3Tick(13, true); vcalB3Tick(0, true); vcalB3Tick(4, "yes")');
+  report('vcalB3Tick: a tick adds, an untick (or anything not true) removes, and nothing outside 1..12 is taken', h.page('Array.from(VCAL.b3Ticks).sort((a, b) => a - b).join()') === '1,2,3');
+  h.page('machineState.nozzle_count = 3; machineState.z_cfg = { z_pulses_per_mm: 100, nozzle_count: 3 }; VCAL.b3Ticks = new Set([1, 3, 4, 6])');
+  report('vcalAxesParams sends only the ticked nozzles that are fitted', canon(h.page('vcalAxesParams()').params.nozzles) === '[1,3]', canon(h.page('vcalAxesParams()')));
+}
+
 // ======================================= the card's markup =======================================
 {
   const start = html.indexOf('<div class="card" id="vcalCard">');
@@ -1218,6 +1966,19 @@ await midRun('the camera service gone mid-run: camera_offline, nothing after', {
   report('#vcalAbort is not a motion button and says it stops nothing that moves', /<button class="btn" id="vcalAbort" onclick="vcalAbortClick\(\)">/.test(card) && card.includes('حرکتی که فرستاده شده را متوقف نمی‌کند'));
   const fieldNotes = [...card.matchAll(/<label class="field">([\s\S]*?)<\/label>/g)].filter(m => !m[1].includes('class="note"'));
   report('every field of the card has its one-line note', fieldNotes.length === 0);
+  report('setup: vcalAxes leads to vcalRun; «ثبت آفست‌ها در فایل نازل‌ها» (vcalAxesAccept) and the nozzle list do not',
+    leads.has('vcalAxes') && !leads.has('vcalAxesAccept') && !leads.has('vcalB3Render') && !leads.has('vcalB3Tick') && !leads.has('vcalApplyOffsets'));
+  const b3 = (/<div class="sub" id="vcalB3">([\s\S]*?)<div class="stack">/.exec(card) || ['', ''])[1];
+  report('block 3\'s markup: the nozzle list, the focus window (0.25 to 1 mm, 0.5 by default), one motion button for vcalAxes, its warn-note, the output and the table',
+    b3.includes('<span class="row" id="vcalNozList"></span>') && /<input id="vcalFocusWin" type="number" min="0.25" max="1" step="0.25" value="0.5"/.test(b3)
+      && (b3.match(/<button\b/g) || []).length === 1 && /<button data-motion data-vcal-run class="btn btn-primary" onclick="vcalAxes\(\)">/.test(b3)
+      && b3.includes('class="warn-note"') && b3.includes('id="vcalB3Out"') && b3.includes('<table id="vcalB3Table"></table>'));
+  const b3note = (/<div class="warn-note">([\s\S]*?)<\/div>/.exec(b3) || ['', ''])[1];
+  report('block 3\'s warn-note says a later nozzle is lowered from the file\'s offset before its tip is seen, that the jog is made with a nozzle down, and that an ok result is written and lowers those nozzles on its own',
+    ['پیش از آن‌که نوکش دیده شود', 'کنار دوربین پایین می‌رود', 'در حالی که آن نازل پایین است با جوگ', 'خودکار در فایل نازل‌ها نوشته می‌شوند', 'خودش تا همان عمق پایین می‌برد'].every(w => b3note.includes(w)));
+  report('the R wait sits with the Z wait (0 to 10 ms per step, 0.3 by default)', /<input id="vcalRMsPerStep" type="number" min="0" max="10" step="0.05" value="0.3"/.test(card));
+  report('the calibration tab redraws the nozzle list when it opens; boot draws it too', /if \(name === 'calib'\) \{[^\n]*vcalB3Render\(\);/.test(code)
+    && /async function vcalBoot\(\) \{\n\s+vcalB1Envelope\(\);\n\s+vcalB2Envelope\(\);\n\s+vcalB3Render\(\);/.test(block));
   report('the card\'s comment states the residuals', /<!--[\s\S]*?single-channel E-stop that needs a person[\s\S]*?EDM[\s\S]*?guard[\s\S]*?travel limit[\s\S]*?racking undetected[\s\S]*?106r[\s\S]*?-->\s*<div class="card" id="vcalCard">/.test(html));
 }
 
@@ -1265,6 +2026,8 @@ async function bootPage(gantryCfg, camera, boot = {}) {
       if (r.path === '/api/vision/nozzle-center') return { ok: true, status: 200, json: async () => ({ detected: false }) };
       throw new TypeError('Failed to fetch');
     }
+    // boot.answer(r): a body for this request instead of the state (the calibration file, say).
+    if (boot.answer) { const a = boot.answer(r); if (a !== undefined) return { ok: true, status: 200, json: async () => clone(a), text: async () => JSON.stringify(a) }; }
     const answer = () => ({ ok: true, status: 200, json: async () => clone(state), text: async () => JSON.stringify(state) });
     if (boot.hold && boot.hold(r)) return new Promise(res => held.push(() => res(answer())));
     return answer();
@@ -1423,6 +2186,66 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   report('booted page: the park ended, the routine is unregistered', p5.page('PAGE_MOTION.size') === 0);
   report('booted page: no page error', p5.errors.length === 0, p5.errors.map(e => (e && e.message) || String(e)).join(' | '));
   p5.off();
+}
+{
+  // The older wizard and the hand calibration, in the nozzle_1 frame (plan0201 section 2; the page
+  // code is e19cbcf's): the imprint is top_link, never nozzle 1's offset; with nozzle 1 centred over
+  // the bottom camera the centre is where the gantry stands and nozzle 1 stays at 0, 0; nozzle n's
+  // offset is the centre minus where the gantry stands with n centred. The centring loop itself
+  // (centerWith) is test_page_stop.mjs's; here it reports centred at once.
+  const file = { offset_frame: 'nozzle_1', bottom_camera_center: { x_mm: 120, y_mm: 60, set_by_operator: true },
+    nozzles: { 1: { id: 1, offset_x_mm: 0, offset_y_mm: 0, calibrated: true, focus_z_steps: 230 }, 2: { id: 2, offset_x_mm: -20, offset_y_mm: 0.1, calibrated: true } } };
+  const p = await bootPage({ cam_xx: 50, cam_xy: 0, cam_yx: 0, cam_yy: 50, bcam_xx: 20, bcam_xy: 0, bcam_yx: 0, bcam_yy: 20 }, activeAnswer([]),
+    { answer: r => (r.path === '/api/calibration/get' ? clone(file) : undefined) });
+  const posts = path => p.requests.filter(r => r.method === 'POST' && r.path === path).map(r => JSON.parse(r.body));
+  const run = async expr => {
+    let fin = false;
+    Promise.resolve(p.page(expr)).then(() => { fin = true; }, e => { fin = true; p.errors.push(e); });
+    for (let k = 0; k < 40 && !fin; k++) await p.advance(250);
+    return fin;
+  };
+  p.page('centerWith = async () => true');
+  p.state.x = 130.5; p.state.y = 70.25;
+  p.page('wiz.press = { x: 100, y: 50 }; wiz.off1 = null');
+  const f1 = await run('wizImprint()');
+  const imp = posts('/api/calibration/apply-offsets');
+  report('old wizard, step 1 (the imprint): one apply-offsets with the frame and top_link only (gantry - press point); no nozzle offset, nothing saved whole',
+    f1 && imp.length === 1 && canon(Object.keys(imp[0]).sort()) === '["offset_frame","top_link"]' && imp[0].offset_frame === 'nozzle_1' && imp[0].top_link.x_mm === 30.5
+      && imp[0].top_link.y_mm === 20.25 && posts('/api/calibration/save').length === 0, canon(imp));
+  p.state.x = 120.4; p.state.y = 59.7;
+  const f2 = await run('wizNozzleOverBottom(1)');
+  const s1 = posts('/api/calibration/save');
+  report('old wizard, step 2b (nozzle 1 over the bottom camera): the centre is where the gantry stands; nozzle 1 stays 0, 0 and nozzle 2 as it was',
+    f2 && s1.length === 1 && canon(s1[0].bottom_camera_center) === canon({ x_mm: 120.4, y_mm: 59.7, set_by_operator: true }) && s1[0].offset_frame === 'nozzle_1'
+      && s1[0].nozzles['1'].offset_x_mm === 0 && s1[0].nozzles['1'].offset_y_mm === 0 && s1[0].nozzles['2'].offset_x_mm === -20 && s1[0].nozzles['2'].offset_y_mm === 0.1, canon(s1));
+  p.state.x = 140.25; p.state.y = 59.8;
+  const f3 = await run('wizNozzleOverBottom(2)');
+  const s2 = posts('/api/calibration/save');
+  report('old wizard, step 3 (nozzle 2): it starts at the centre - its offset, and its offset is the centre - where it is centred; the centre and nozzle 1 unchanged',
+    f3 && p.requests.some(r => r.path === '/api/moveto?x=140.000&y=59.900') && s2.length === 2 && s2[1].nozzles['2'].offset_x_mm === -20.25 && s2[1].nozzles['2'].offset_y_mm === 0.2
+      && canon(s2[1].bottom_camera_center) === canon(file.bottom_camera_center) && s2[1].nozzles['1'].offset_x_mm === 0 && s2[1].nozzles['1'].offset_y_mm === 0, canon(s2[1]));
+  p.page("document.getElementById('calibNozSelect').value = '1'; bottomCamNozzle = 1");
+  p.state.x = 121.111; p.state.y = 58.888;
+  const f4 = await run('saveCurrentCalibration()');
+  const s3 = posts('/api/calibration/save');
+  report('hand calibration, nozzle 1 («ذخیره»): the centre moves to where the gantry stands; nozzle 1 stays 0, 0 and nozzle 2 as it was',
+    f4 && s3.length === 3 && canon(s3[2].bottom_camera_center) === canon({ x_mm: 121.111, y_mm: 58.888, set_by_operator: true }) && s3[2].nozzles['1'].offset_x_mm === 0
+      && s3[2].nozzles['1'].offset_y_mm === 0 && s3[2].nozzles['2'].offset_x_mm === -20 && s3[2].nozzles['2'].offset_y_mm === 0.1, canon(s3[2]));
+  p.page("document.getElementById('calibNozSelect').value = '2'; bottomCamNozzle = 2");
+  p.state.x = 140.5; p.state.y = 59.95;
+  const f5 = await run('saveCurrentCalibration()');
+  const s4 = posts('/api/calibration/save');
+  report('hand calibration, nozzle 2: its offset is the centre - where the gantry stands; the centre and nozzle 1 unchanged',
+    f5 && s4.length === 4 && s4[3].nozzles['2'].offset_x_mm === -20.5 && s4[3].nozzles['2'].offset_y_mm === 0.05 && canon(s4[3].bottom_camera_center) === canon(file.bottom_camera_center)
+      && s4[3].nozzles['1'].offset_x_mm === 0 && s4[3].nozzles['1'].offset_y_mm === 0, canon(s4[3]));
+  const fnBody = name => (new RegExp(`^async function ${name}\\(([^)]*)\\) \\{([\\s\\S]*?)^\\}`, 'm').exec(code) || ['', '', ''])[2];
+  report('nothing after step 1 needs its imprint (wiz.off1), and step 1 sends no nozzle offset', fnBody('wizImprintRun').length > 100 && !/nozzles/.test(fnBody('wizImprintRun'))
+    && !fnBody('wizNozzleOverBottomRun').includes('off1') && !fnBody('saveCurrentCalibration').includes('off1') && fnBody('saveCurrentCalibration').length > 100);
+  p.page("document.getElementById('vcalNozList').innerHTML = ''; globalThis.event = { target: document.getElementById('tabButton') }; setTab('calib')");
+  await p.settle();
+  report('opening the calibration tab draws block 3\'s nozzle list', String(p.page("document.getElementById('vcalNozList').innerHTML")).includes('id="vcalNoz1" checked'));
+  report('the old wizard and the hand calibration: no page error', p.errors.length === 0, p.errors.map(e => (e && e.message) || String(e)).join(' | '));
+  p.off();
 }
 {
   // The routines' wrappers, read from the text: each is `async function NAME(...) { return

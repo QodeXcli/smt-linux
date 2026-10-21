@@ -141,7 +141,13 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # (version 12): that rule and its cause are removed, because the same condition is board_reports_unbound (a head reset,
 # Reset or /api/head/z-home refused before anything moved, UDP 6666 not heard), so the merged version is 13: it is
 # above both sides' values, and a database stored under either re-classifies on its next start.
-CLASSIFIER_VERSION = 13              # bump when a rule below changes: old rows are re-classified
+# Merge of the 0201 track (version 5, whose commit "The journal classifies the head reset's refusal when the boards' reports
+# cannot be heard" added a third name for the same condition, the cause head_reports with a rule on the text "The head reset
+# cannot hear the boards' reports", without a version bump) into the merged app (version 13): that cause, its rule and its row
+# in docs/JOURNAL.md are removed too, because board_reports_unbound's rule already matches that text and the condition keeps
+# one name. The merged version is 14, above both sides' values (13 and 5), so a database stored under either re-classifies on
+# its next start. Nothing else of the 0201 track's journal side is lost: it added that one cause and nothing else.
+CLASSIFIER_VERSION = 14              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"

@@ -1,4 +1,5 @@
-"""Synthetic tests for vision_core.py (plan0201, commit C1): T1-T18.
+"""Synthetic tests for vision_core.py (plan0201, commit C1): T1-T18 - and, at the end, the pure parts
+of vision_session's B3 (commit C6): plan_axes, nozzle_axis and propose_offsets, on plain numbers.
 
 Run both ways - the machine PC has OpenCV 4.x, this repo's own python may have 5.x:
     python3 -I scripts/test_vision_core.py
@@ -9,6 +10,7 @@ an error against that truth. Nothing opens a socket, a camera or a file outside 
 that imports vision_core with cv2 and numpy stubbed out (T17).
 """
 import ast
+import json
 import math
 import os
 import subprocess
@@ -918,6 +920,432 @@ ca_nan = vc.check_assignment(np.array([nan, nan]), np.array([0.0, 0.0]), np.full
 ca_mv = vc.check_assignment(np.array([0.3, 0.0]), np.array([0.0, 0.0]), np.zeros(10), 1.0, moved_mm=nan)
 check("extra check_assignment refuses a NaN pose, NaN index errors or a NaN commanded move",
       ca_nan[:2] == (False, "index_ambiguous") and ca_mv[:2] == (False, "index_ambiguous"), "%s %s" % (ca_nan[:2], ca_mv[:2]))
+
+# ---------------------------------------------------------------------------------------
+# C6: B3's plan, one nozzle's axis and the offsets they give (vision_session.plan_axes,
+#     nozzle_axis, propose_offsets). Pure: no image, no rig, no session.
+# ---------------------------------------------------------------------------------------
+import vision_session as vsess  # noqa: E402
+
+LIM6 = {"x_min_safe_mm": 20.0, "x_max_safe_mm": 660.0, "y_min_safe_mm": 20.0, "y_max_safe_mm": 500.0}
+
+
+def b3_status(z1=600, unhomed=(), down=None, homed=True, x=300.0, y=250.0):
+    """/api/status as a B3 begin sees it: nozzle 1 down z1 steps (100 per mm), `down` {n: steps}."""
+    zh = {"z_%d" % n: 0 for n in range(1, 13)}
+    zh["z_1"] = z1
+    for n, s in (down or {}).items():
+        zh["z_%d" % n] = s
+    return {"x": x, "y": y, "datum_id": "d6", "datum_source": "home", "z_homed": homed, "z_unhomed": list(unhomed),
+            "z_heights": zh, "r_steps": {"r_%d" % n: 0 for n in range(1, 13)}, "limits": dict(LIM6), "nozzle_count": 12,
+            "z_cfg": {"z_pulses_per_mm": 100.0}, "armed": True}
+
+
+# Offsets as nozzle-calibration.json holds them, in the nozzle_1 frame (nozzle 1 at 0, 0).
+CAL6 = {"offset_frame": "nozzle_1",
+        "nozzles": {str(n): {"offset_x_mm": round(-15.0 * (n - 1) + 0.13 * n, 3), "offset_y_mm": round(0.07 * n - 0.07, 3)}
+                    for n in range(1, 13)}}
+CAL6["nozzles"]["1"] = {"offset_x_mm": 0.0, "offset_y_mm": 0.0}
+
+
+def walk(ops, status):
+    """Play a plan's Z, R and moves on the status's beliefs: per move its length and the nozzles
+    believed down when it starts (an unhomed nozzle is unknown, not down); per nozzle the net R,
+    every R command, and the deepest Z; the beliefs at the end."""
+    unh = set(status["z_unhomed"])
+    z = {n: status["z_heights"]["z_%d" % n] / 100.0 for n in range(1, 13)}
+    pos = (status["x"], status["y"])
+    moves, net_r, rs, deepest = [], {}, {}, {}
+    for op in ops:
+        if op["op"] == "z":
+            z[op["nozzle"]] = op["mm"]
+            deepest[op["nozzle"]] = max(deepest.get(op["nozzle"], 0.0), op["mm"])
+        elif op["op"] == "r":
+            net_r[op["nozzle"]] = net_r.get(op["nozzle"], 0) + op["steps"]
+            rs.setdefault(op["nozzle"], []).append(op["steps"])
+        elif op["op"] == "moveto":
+            moves.append((math.hypot(op["x"] - pos[0], op["y"] - pos[1]), sorted(n for n, v in z.items() if v > 0 and n not in unh)))
+            pos = (op["x"], op["y"])
+    return moves, net_r, rs, deepest, z
+
+
+def refused(fn, *a, **kw):
+    """The reason id of the vision_session.Refusal fn raises, or None."""
+    try:
+        fn(*a, **kw)
+    except vsess.Refusal as r:
+        return r.reason
+    return None
+
+
+st6 = b3_status(down={7: 300})          # nozzle 7 left 3 mm down by an earlier command
+ops6, info6 = vsess.plan_axes(st6, CAL6, {})
+moves6, net6, rs6, deep6, zend6 = walk(ops6, st6)
+check("C6 plan_axes: lamp on first, nozzle 7 (down 3 mm) raised and waited for before anything moves, nozzle 1 measured"
+      " where it stands (no move before its first view), every op numbered with a why",
+      ops6[0]["op"] == "light" and ops6[0]["cam"] == "lower" and ops6[1] == dict(ops6[1], op="z", nozzle=7, mm=0.0)
+      and ops6[2]["op"] == "wait" and ops6[3]["op"] == "measure" and ops6[3]["nozzle"] == 1 and ops6[3]["stage"] == "locate"
+      and all(op["i"] == k and op["why_fa"] for k, op in enumerate(ops6)) and info6["order"] == [1, 3, 4, 6],
+      str([(o["op"], o.get("nozzle")) for o in ops6[:5]]))
+check("C6 plan_axes raises Z before every move longer than 2 mm - and before every shorter one: no nozzle is believed"
+      " down when any move starts", len(moves6) == 3 and all(not down for _L, down in moves6)
+      and all(L > 2.0 for L, _d in moves6), str(moves6))
+check("C6 plan_axes: net R per nozzle is 0 - 7 turns of +800, then one of -5600", net6 == {1: 0, 3: 0, 4: 0, 6: 0}
+      and all(rs6[n] == [800] * 7 + [-5600] for n in (1, 3, 4, 6)), str(rs6))
+check("C6 plan_axes: every nozzle is up again at the end of the plan (beliefs)", all(v == 0.0 for v in zend6.values()),
+      str({n: v for n, v in zend6.items() if v}))
+deep_ok = []
+for win, want in ((None, 6.5), (0.3, 6.25), ([-1.0, 1.0], 7.0), ([-0.5, 0.25], 6.25)):
+    o, inf = vsess.plan_axes(st6, CAL6, {} if win is None else {"focus_window_mm": win})
+    _m, _n, _r, dp, _z = walk(o, st6)
+    lo, hi = (-1.0, 0.5) if win is None else ((-1.0, win) if not isinstance(win, list) else tuple(win))
+    sweep = [op["mm"] for op in o if op["op"] == "z" and op["nozzle"] == 3][1:-2]     # after z_ref, before focus and up
+    expect = [round(6.0 + 0.25 * k, 4) for k in range(int(math.ceil(lo / 0.25)), int(math.floor(hi / 0.25 + 1e-9)) + 1)]
+    deep_ok.append((win, max(dp.values()), max(dp.values()) <= 6.0 + hi + 1e-9 and max(dp.values()) == want and sweep == expect))
+check("C6 plan_axes: no Z target deeper than z_ref + the window (0.5 by default, 0.3 stops at the 0.25 step above it, 1.0,"
+      " 0.25); the sweep runs from z_ref - 1.0 (or the window's top) in 0.25 mm steps", all(d[2] for d in deep_ok), str(deep_ok))
+o_w, _i = vsess.plan_axes(st6, CAL6, {})
+sweep3 = [op["mm"] for op in o_w if op["op"] == "z" and op["nozzle"] == 3]
+check("C6 plan_axes: nozzle 3 goes to z_ref, sweeps 5.0 .. 6.5 mm in 0.25 steps, to its focus (z_ref until measured), up",
+      sweep3 == [6.0, 5.0, 5.25, 5.5, 5.75, 6.0, 6.25, 6.5, 6.0, 0.0], str(sweep3))
+stU = b3_status(unhomed=[2], down={2: 450})
+oU, iU = vsess.plan_axes(stU, CAL6, {"nozzles": [1, 2, 3, 4, 6]})
+check("C6 plan_axes: an unhomed nozzle is skipped (nozzle_unhomed) - never lowered, raised or turned - and the run goes on",
+      iU["skipped"] == {2: "nozzle_unhomed"} and iU["order"] == [1, 3, 4, 6]
+      and not any(op.get("nozzle") == 2 for op in oU) and len([op for op in oU if op["op"] == "measure"]) == 4 * 17,
+      str(iU["skipped"]))
+st_l = b3_status(down={})
+o_l, i_l = vsess.plan_axes(st_l, CAL6, {"nozzles": [3, 4]})
+mv_l, _n, _r, _d, _z = walk(o_l, st_l)
+check("C6 plan_axes without nozzle 1: nozzle 1 (down at the reference depth) is raised before the first move",
+      [(op["op"], op.get("nozzle"), op.get("mm")) for op in o_l[1:3]] == [("z", 1, 0.0), ("wait", None, None)]
+      and all(not d for _L, d in mv_l) and i_l["order"] == [3, 4], str(o_l[:4]))
+G6 = (300.0, 250.0)
+stations = [(op["x"], op["y"]) for op in ops6 if op["op"] == "moveto"]
+want = [(round(G6[0] - CAL6["nozzles"][str(n)]["offset_x_mm"], 4), round(G6[1] - CAL6["nozzles"][str(n)]["offset_y_mm"], 4)) for n in (3, 4, 6)]
+LEG = {"nozzles": {k: {"offset_x_mm": v["offset_x_mm"] + 41.5, "offset_y_mm": v["offset_y_mm"] - 7.25} for k, v in CAL6["nozzles"].items()}}
+LEG["nozzles"]["1"]["offset_source"] = "imprint (legacy)"
+o_g, i_g = vsess.plan_axes(st6, LEG, {})
+check("C6 plan_axes: the other nozzles at G - (seed_n - seed_1), from the calib; a file still in the legacy top-camera frame"
+      " (nozzle 1 not 0) gives the same stations", stations == want and i_g["seed_frame"] == "top_camera_legacy"
+      and [(op["x"], op["y"]) for op in o_g if op["op"] == "moveto"] == want
+      and [(op["x"], op["y"]) for op in vsess.plan_axes(st6, CAL6, {}, G=(301.0, 249.5))[0] if op["op"] == "moveto"]
+      == [(round(x + 1.0, 4), round(y - 0.5, 4)) for x, y in want], str(stations) + " / " + str(want))
+CAL_no4 = {"offset_frame": "nozzle_1", "nozzles": {k: v for k, v in CAL6["nozzles"].items() if k != "4"}}
+check("C6 plan_axes refuses: nozzle 1 not lowered (z_1 = 0) or no head reset -> ref_focus_not_set; nozzle 1 unhomed ->"
+      " nozzle_unhomed; a nozzle with no offset in the calib (or no calib) -> nozzle_no_offset; a window 1.5 mm deep, a"
+      " nozzle 13, a repeated nozzle -> bad_request",
+      (refused(vsess.plan_axes, b3_status(z1=0), CAL6, {}), refused(vsess.plan_axes, b3_status(homed=False), CAL6, {}),
+       refused(vsess.plan_axes, b3_status(unhomed=[1]), CAL6, {}), refused(vsess.plan_axes, st6, CAL_no4, {}),
+       refused(vsess.plan_axes, st6, None, {}), refused(vsess.plan_axes, st6, CAL6, {"focus_window_mm": 1.5}),
+       refused(vsess.plan_axes, st6, CAL6, {"nozzles": [1, 13]}), refused(vsess.plan_axes, st6, CAL6, {"nozzles": [1, 3, 3]}))
+      == ("ref_focus_not_set", "ref_focus_not_set", "nozzle_unhomed", "nozzle_no_offset", "nozzle_no_offset",
+          "bad_request", "bad_request", "bad_request"))
+
+# One nozzle's axis from 8 views through a mirrored bottom map: exact on exact data.
+J6 = (1000.0 / 29.2) * vs.rot(178.6) @ np.diag([1.0, -1.0])
+c6 = C_BOT
+g_star = np.array([312.345, 251.678])      # the pose that puts the axis on the image centre
+gv = np.array([312.1, 251.9])              # where the views are taken
+rho, ph0 = 0.018, 30.0                     # runout 18 um, its machine angle at the first view
+
+
+def view_at(k, g=gv, step_deg=45.0):
+    off = rho * np.array([math.cos(math.radians(ph0 + step_deg * k)), math.sin(math.radians(ph0 + step_deg * k))])
+    t = c6 + J6 @ (g - g_star + off)       # the tip, off from the axis: the pose that centres it is g_star - off
+    return {"u": float(t[0]), "v": float(t[1]), "g": [float(g[0]), float(g[1])], "r_steps": 800 * k}
+
+
+ax6 = vsess.nozzle_axis([view_at(k) for k in range(8)], J6, c6, (300.0, 250.0), closure=view_at(0))
+check("C6 nozzle_axis on 8 exact views through a mirrored map: axis pose, runout, phase at the first view (r_steps 0),"
+      " 45 deg per turn, closure 0, axis pixel",
+      np.abs(ax6["axis_pose"] - g_star).max() < 1e-9 and abs(ax6["runout_um"] - 18.0) < 1e-6 and abs(ax6["phase_deg"] - 30.0) < 1e-6
+      and ax6["phase_r_steps"] == 0 and abs(ax6["step_deg"] - 45.0) < 1e-6 and ax6["closure_um"] < 1e-6 and ax6["n_angles"] == 8
+      and ax6["fit"] == "circle" and np.abs(ax6["axis_px"] - (c6 + J6 @ (gv - g_star))).max() < 1e-6,
+      "%s %.4f %.4f" % (ax6["axis_pose"], ax6["runout_um"], ax6["phase_deg"]))
+
+# The offsets: g_n* for each nozzle, nozzle 2 skipped, nozzle 1 the reference.
+g_n = {1: (310.25, 251.5), 3: (340.31, 251.43), 4: (355.22, 251.62), 6: (385.4, 251.33)}
+res6 = {"nozzles": {str(n): {"axis_pose": list(g), "focus_z_steps": 600 + n, "runout_um": 5.0 * n, "phase_deg": 10.0 * n}
+                    for n, g in g_n.items()}}
+res6["nozzles"]["2"] = {"skipped": "nozzle_unhomed"}
+prop6 = vsess.propose_offsets(res6, "d6")
+cc = prop6["bottom_camera_center"]
+check("C6 propose_offsets: the nozzle_1 frame - centre = g_1*, off_1 exactly 0, 0, and centre - off_n == g_n* for every n",
+      prop6["offset_frame"] == "nozzle_1" and (cc["x_mm"], cc["y_mm"]) == g_n[1]
+      and prop6["nozzles"]["1"]["offset_x_mm"] == 0.0 and prop6["nozzles"]["1"]["offset_y_mm"] == 0.0
+      and all(abs(cc["x_mm"] - prop6["nozzles"][str(n)]["offset_x_mm"] - g[0]) < 1e-9
+              and abs(cc["y_mm"] - prop6["nozzles"][str(n)]["offset_y_mm"] - g[1]) < 1e-9 for n, g in g_n.items()),
+      json.dumps(prop6))
+check("C6 propose_offsets: a skipped nozzle is not proposed; focus, runout and phase go with each nozzle; the datum is named",
+      sorted(prop6["nozzles"]) == ["1", "3", "4", "6"] and prop6["nozzles"]["4"] == dict(prop6["nozzles"]["4"], focus_z_steps=604,
+                                                                                         wobble_um=20.0, wobble_phase_deg=40.0)
+      and prop6["datum_id"] == "d6")
+no1 = {"nozzles": {k: v for k, v in res6["nozzles"].items() if k != "1"}}
+sk1 = {"nozzles": dict(res6["nozzles"], **{"1": {"skipped": "focus_not_found"}})}
+check("C6 propose_offsets: no proposal without nozzle 1 in the run, or with nozzle 1 skipped (reference_nozzle_missing)",
+      vsess.propose_offsets(no1) is None and vsess.propose_offsets(sk1) is None)
+
+# The C5 planners move the gantry and raise nozzles, and plan0201 section 8 says the standing residuals
+# go in their docstrings. A docstring that loses one of these words fails here, so the residual cannot
+# drop out of the text unseen. The words are matched after whitespace is folded, since the docstrings
+# are wrapped.
+RESIDUAL_WORDS = ("single-channel", "EDM", "guard interlock", "Y1/Y2 racking", "travel limit", "106r", "Z lift")
+resid_missing = {f: [w for w in RESIDUAL_WORDS if w not in " ".join(getattr(vsess, f).__doc__.split())]
+                 for f in ("plan_plate", "plan_tip_grid")}
+check("C5 plan_plate and plan_tip_grid docstrings state the standing residuals: a single-channel E-stop, no EDM, no guard "
+      "interlock, racking undetected, no controller or drive travel limit, and 106r's effect on a Z lift unproven",
+      not any(resid_missing.values()), json.dumps(resid_missing))
+
+# C5: plan_plate and plan_tip_grid move the gantry and raise nozzles, and plan0201 section 8 says the standing residuals
+# go in their docstrings. Each sentence below must be in both docstrings, after whitespace is folded (the docstrings
+# are wrapped), so a reworded or dropped residual fails here instead of leaving the text unseen.
+C5_RESIDUAL_SENTENCES = (
+    "The E-stop is single-channel and needs a person",
+    "there is no EDM and no guard interlock",
+    "Y1/Y2 racking is undetected",
+    "no controller or drive enforces a travel limit",
+    "no software stop is proven to reach the head board's Z lifts",
+    "the effect of 106r on a Z lift is unproven",
+)
+c5_missing = {f: [s for s in C5_RESIDUAL_SENTENCES if s not in " ".join(getattr(vsess, f).__doc__.split())]
+              for f in ("plan_plate", "plan_tip_grid")}
+check("C5 plan_plate and plan_tip_grid docstrings state every standing residual in full: the E-stop, no EDM, no guard "
+      "interlock, racking undetected, no controller or drive travel limit, no stop proven to reach a Z lift, and 106r unproven",
+      not any(c5_missing.values()), repr(c5_missing))
+
+# C6: B3's planner, its per-nozzle ops, the session that runs them (and the jog it asks for) and the writer of
+# its offsets move the gantry, lower nozzles, turn R or write the nozzle file, so each names every standing
+# residual in its docstring: the E-stop is single-channel and needs a person, there is no EDM and no guard
+# interlock, Y1/Y2 racking is undetected, no controller or drive enforces a travel limit, the boards acknowledge
+# nothing, and 106r's effect on a Z lift is unproven. Each word must be there, after whitespace is folded.
+C6_RESIDUAL_WORDS = ("single-channel", "needs a person", "EDM", "guard interlock", "racking", "travel limit",
+                     "acknowledge", "106r")
+C6_RESIDUAL_DOCS = {
+    "plan_axes": vsess.plan_axes,
+    "axes_nozzle_ops": vsess.axes_nozzle_ops,
+    "AxesSession": vsess.AxesSession,
+    "AxesSession.on_measure_failure": vsess.AxesSession.on_measure_failure,
+    "propose_offsets": vsess.propose_offsets,
+}
+c6_missing = {name: [w for w in C6_RESIDUAL_WORDS if w not in " ".join((obj.__doc__ or "").split())]
+              for name, obj in C6_RESIDUAL_DOCS.items()}
+check("C6 plan_axes, axes_nozzle_ops, AxesSession, its on_measure_failure (the jog) and propose_offsets state every standing "
+      "residual: the single-channel E-stop that needs a person, no EDM, no guard interlock, racking undetected, no travel limit "
+      "enforced by a controller or drive, the boards acknowledge nothing, and 106r unproven",
+      not any(c6_missing.values()), repr(c6_missing))
+
+# C6 review: the Z scale is never assumed, a tip is seen to turn only above the floor and on a circle, a still tip
+# gives no offset, R's residual is stated where a run ends, and the first measured tip's expected pixel moves by J.
+def zcfg(st, cfg):
+    """The status with its z_cfg replaced by cfg (None removes it)."""
+    s = dict(st)
+    s.pop("z_cfg", None)
+    if cfg is not None:
+        s["z_cfg"] = cfg
+    return s
+
+
+ZC_BAD = [zcfg(st6, None), zcfg(st6, {}), zcfg(st6, {"z_pulses_per_mm": 0.0}), zcfg(st6, {"z_pulses_per_mm": -100.0}),
+          zcfg(st6, {"z_pulses_per_mm": "100"}), zcfg(st6, {"z_pulses_per_mm": True}),
+          zcfg(st6, {"z_pulses_per_mm": float("nan")})]
+zc_reasons = [refused(vsess.plan_axes, s, CAL6, {}) for s in ZC_BAD]
+check("C6 review: plan_axes refuses every Z scale that is not a positive number (missing, zero, negative, a string, a boolean,"
+      " NaN) with z_scale_unknown - it never assumes 100 pulses/mm",
+      zc_reasons == ["z_scale_unknown"] * len(ZC_BAD), str(zc_reasons))
+ops_s, info_s = vsess.plan_axes(zcfg(st6, {"z_pulses_per_mm": 250.0}), CAL6, {})
+check("C6 review: plan_axes takes its depths from the status's scale (600 steps at 250 per mm is 2.4 mm), reports the scale"
+      " used and no assumed flag",
+      abs(info_s["z_ref_mm"] - 2.4) < 1e-9 and info_s["z_ppm"] == 250.0 and "z_ppm_assumed" not in info_s
+      and abs(next(op for op in ops_s if op["op"] == "z" and op["nozzle"] == 3)["mm"] - 2.4) < 1e-9, str(info_s["z_ref_mm"]))
+st_ncfg0 = zcfg(b3_status(z1=0), None)
+check("C6 review: _raise_ops refuses a nozzle the status believes down when there is no Z scale (z_scale_unknown), and needs"
+      " no scale when every nozzle is up",
+      refused(vsess._raise_ops, zcfg(st6, None)) == "z_scale_unknown" and vsess._raise_ops(st_ncfg0) == [],
+      str(refused(vsess._raise_ops, zcfg(st6, None))))
+with open(vsess.__file__, encoding="utf-8") as fh:
+    vsess_src = fh.read()
+check("C6 review: vision_session carries no 100 pulses/mm fallback for the Z scale ('or 100.0') and no z_ppm_assumed flag",
+      "or 100.0" not in vsess_src and "z_ppm_assumed" not in vsess_src, "found" if ("or 100.0" in vsess_src or "z_ppm_assumed" in vsess_src) else "")
+
+TURN_TRUTH = [(("circle", 3.0), True), (("circle", 2.99), False), (("circle", 18.0), True), (("circle", 0.0), False),
+              (("mean", 50.0), False), (("circle", None), False), (("circle", float("nan")), False),
+              (("circle", True), False), (("circle", "18"), False)]
+check("C6 review: _turned needs a circle and a tip spread of at least AXES_TURN_FLOOR_UM (3 um; the floor itself counts): a"
+      " mean fit, a spread under the floor, or a missing, NaN, boolean or string spread is not turned",
+      vsess.AXES_TURN_FLOOR_UM == 3.0 and all(vsess._turned(*args) == want for args, want in TURN_TRUTH),
+      str([(a, vsess._turned(*a), w) for a, w in TURN_TRUTH if vsess._turned(*a) != w]))
+
+
+def still_view(k, g=gv, step_deg=45.0):
+    """A view of a tip that R does not turn: the same position at every angle (no runout)."""
+    t = c6 + J6 @ (g - g_star)
+    return {"u": float(t[0]), "v": float(t[1]), "g": [float(g[0]), float(g[1])], "r_steps": 800 * k}
+
+
+ax_still = vsess.nozzle_axis([still_view(k) for k in range(8)], J6, c6, (300.0, 250.0), closure=still_view(0))
+check("C6 review: nozzle_axis of 8 views of a still tip: fit mean, runout 0, tip_spread_um 0, and _turned refuses it",
+      ax_still["fit"] == "mean" and ax_still["runout_um"] == 0.0 and ax_still["tip_spread_um"] < 1e-6
+      and not vsess._turned(ax_still["fit"], ax_still["tip_spread_um"]), str(ax_still["tip_spread_um"]))
+check("C6 review: nozzle_axis of the 18 um runout: tip_spread_um is the runout (18.0 um) and _turned accepts it",
+      abs(ax6["tip_spread_um"] - 18.0) < 1e-6 and vsess._turned(ax6["fit"], ax6["tip_spread_um"]), str(ax6["tip_spread_um"]))
+res_m3 = {"nozzles": dict(res6["nozzles"])}
+res_m3["nozzles"]["3"] = dict(res6["nozzles"]["3"], fit="mean")
+pm3 = vsess.propose_offsets(res_m3, "d6")
+check("C6 review: propose_offsets leaves out a nozzle whose fit is the mean (nozzle 3); the others keep their offsets",
+      pm3 is not None and sorted(pm3["nozzles"]) == ["1", "4", "6"]
+      and abs(pm3["nozzles"]["4"]["offset_x_mm"] - (g_n[1][0] - g_n[4][0])) < 1e-9, json.dumps(pm3))
+res_m1 = {"nozzles": dict(res6["nozzles"])}
+res_m1["nozzles"]["1"] = dict(res6["nozzles"]["1"], fit="mean")
+check("C6 review: propose_offsets proposes nothing when nozzle 1's fit is the mean (there is no reference axis)",
+      vsess.propose_offsets(res_m1) is None)
+
+ex6 = vsess.AxesSession.__new__(vsess.AxesSession)     # the expected-pixel formula alone, no rig
+ex6.J = np.array([[30.0, 1.0], [-0.5, 29.0]])
+ex6.ref = {"nozzle": 3, "px": (400.0, 300.0), "g1": (340.0, 250.0)}      # nozzle 3 first; its G is 340, 250
+ex6.G = (341.0, 249.0)
+check("C6 review: _expected_px moves the first measured tip by J for the gantry's move from its own G (the reference need"
+      " not be nozzle 1)", np.allclose(ex6._expected_px(), np.array([400.0, 300.0]) + ex6.J @ np.array([1.0, -1.0])),
+      str(ex6._expected_px()))
+ex6.ref = {"nozzle": 1, "px": (400.0, 300.0), "g1": (300.0, 250.0)}
+ex6.G = (300.0, 250.0)
+check("C6 review: _expected_px is the reference's own pixel when the gantry has not moved", np.allclose(ex6._expected_px(),
+      [400.0, 300.0]), str(ex6._expected_px()))
+
+C6_R_WORDS = ("last angle it was sent", "R return")
+c6r_missing = {name: [w for w in C6_R_WORDS if w not in " ".join((obj.__doc__ or "").split())]
+               for name, obj in {"plan_axes": vsess.plan_axes, "AxesSession": vsess.AxesSession}.items()}
+check("C6 review: plan_axes and AxesSession say where R is left when a run ends part-way: at the last angle it was sent, up to"
+      " 7 x steps from zero, with no R return", not any(c6r_missing.values()), repr(c6r_missing))
+
+# ---------------------------------------------------------------------------------------
+# C7: a part on the nozzle (vision_session's part kinds, and correction_bounds_ok's skew bound).
+#     Pure: the plans on plain numbers and the bounds on synthetic parts. The FakeRig sessions,
+#     the service answers and the evidence rows are in test_camera_v2.py.
+# ---------------------------------------------------------------------------------------
+PK7 = vc.PACKAGES["0201"]
+CALIB_C7 = {"offset_frame": "nozzle_1", "bottom_camera_center": {"x_mm": 300.0, "y_mm": 250.0, "set_by_operator": True},
+            "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0, "focus_z_steps": 600, "calibrated": True},
+                        "3": {"offset_x_mm": -30.3, "offset_y_mm": 0.2, "focus_z_steps": 620, "calibrated": True}}}
+RUN7 = {"run_uid": "RUN-C7", "ref": "R12", "board": "2", "feeder": "17", "attempt": 1}
+
+
+def part7(theta, v=(0.05, 0.0), n_pairs=1, L=None, Wd=None):
+    """A part's measured numbers as part_from_views gives them: a 0201 of the package's size."""
+    return {"n_pairs": n_pairs, "len_mm": PK7["L"] if L is None else L, "wid_mm": PK7["W"] if Wd is None else Wd,
+            "area_ratio": 1.0, "v_mm": v, "theta_meas_deg": theta}
+
+
+# The skew bound: with expected_deg the bound is on the part's skew from its pick angle, not on the
+# correction's rotation (a target 90 deg from the pick is an ordinary placement).
+corr90 = vc.place_correction((0.05, 0.0), 12.0, 102.0, -17.81)
+okS, whyS, detS = vc.correction_bounds_ok(corr90, part7(12.0), "0201", expected_deg=12.0)
+check("C7 bounds: a target 90 deg off the pick with the part skewed 0 deg from its pick is ok, on the skew basis",
+      okS and whyS is None and detS.get("basis") == "skew" and abs(detS["a"]) < 1.0, str((okS, whyS, detS)))
+okB, whyB, detB = vc.correction_bounds_ok(corr90, part7(12.0 + PK7["dtheta_max"] + 5.0), "0201", expected_deg=12.0)
+check("C7 bounds: a part skewed beyond dtheta_max from its pick is angle_too_large, with the skew and the limit named",
+      (not okB) and whyB == "angle_too_large" and detB["basis"] == "skew" and abs(detB["a"] - (PK7["dtheta_max"] + 5.0)) < 0.2
+      and detB["lim"] == PK7["dtheta_max"] and detB["expected_deg"] == 12.0, str((okB, whyB, detB)))
+okW, whyW, detW = vc.correction_bounds_ok(corr90, part7(179.0), "0201", expected_deg=-179.0)
+check("C7 bounds: the skew wraps mod 180 (179 deg against -179 deg is 2 deg of skew, ok)",
+      okW and abs(detW["a"] + 2.0) < 1e-9, str((okW, whyW, detW)))
+check("C7 bounds: a NaN pick angle or a NaN measured angle raises non_finite_sample, never passes",
+      raised(vc.correction_bounds_ok, corr90, part7(12.0), "0201", None, None, float("nan")) == "non_finite_sample"
+      and raised(vc.correction_bounds_ok, corr90, part7(float("nan")), "0201", None, None, 12.0) == "non_finite_sample")
+okO, whyO, detO = vc.correction_bounds_ok(corr90, part7(12.0, v=(0.30, 0.0)), "0201", expected_deg=12.0)
+check("C7 bounds: an off-axis part (0.3 mm, limit 0.25) is off_axis whatever its skew", (not okO) and whyO == "off_axis"
+      and detO["lim"] == PK7["d_max"], str((okO, whyO, detO)))
+okL, whyL, detL = vc.correction_bounds_ok({"rotate_deg": 25.0}, part7(12.0), "0201")
+okL2 = vc.correction_bounds_ok({"rotate_deg": 19.0}, part7(12.0), "0201")[0]
+check("C7 bounds: with no expected_deg the old rule stands: the correction's rotation within dtheta_max, and no more",
+      (not okL) and whyL == "angle_too_large" and okL2 and "basis" not in detL, str((okL, whyL, detL)))
+
+# plan_part on plain numbers: the station, the Z, S90, the executor rules, and the refusals before motion.
+PR7 = vsess.part_params({"nozzle": 1, "pkg": "0201", "target_deg": 10.0})
+ops7, info7 = vsess.plan_part(b3_status(z1=0), CALIB_C7, PR7, -17.81, "rc-7")
+zops7 = [op for op in ops7 if op["op"] == "z" and op["nozzle"] == 1]
+check("C7 plan: nozzle 1 goes to focus less T (6.00 - 0.23 = 5.77 mm), after the lamp and before its first measure",
+      abs(zops7[-1]["mm"] - 5.77) < 1e-9 and info7["focus_z_steps"] == 600 and ops7[0]["op"] == "light"
+      and [op["op"] for op in ops7].index("z") < [op["op"] for op in ops7].index("measure"),
+      str([(op["op"], op.get("mm")) for op in ops7[:6]]))
+ops_s, info_s = vsess.plan_part(b3_status(z1=0, x=300.04, y=250.0), CALIB_C7, PR7, -17.81, "rc-7")
+ops_m, info_m = vsess.plan_part(b3_status(z1=0, x=300.10, y=250.0), CALIB_C7, PR7, -17.81, "rc-7")
+check("C7 plan: the gantry stays where it is when its station is within 0.05 mm, and moves when it is not",
+      not any(op["op"] == "moveto" for op in ops_s) and info_s["moved"] is False
+      and any(op["op"] == "moveto" and op["x"] == 300.0 and op["y"] == 250.0 for op in ops_m) and info_m["moved"] is True,
+      str([op for op in ops_m if op["op"] == "moveto"]))
+check("C7 plan: S90 = round(90 x 17.81) = 1603 steps from the measured k_R (not assumed), and the plan says so",
+      [op["steps"] for op in ops7 if op["op"] == "r"] == [1603, 1603] and info7["s90_steps"] == 1603
+      and info7["k_r_assumed"] is False and info7["k_r"] == -17.81,
+      str([op["steps"] for op in ops7 if op["op"] == "r"]))
+opsF, infoF = vsess.plan_part(b3_status(z1=0), CALIB_C7, PR7, None, None)
+check("C7 plan: with no measured k_R the factory 1600 steps are used, flagged k_r_assumed",
+      [op["steps"] for op in opsF if op["op"] == "r"] == [1600, 1600] and infoF["k_r_assumed"] is True
+      and infoF["k_r"] == vc.K_R_DEFAULT, str(infoF))
+PRS = vsess.part_params({"nozzle": 1, "pkg": "0201", "target_deg": 10.0, "executor": "server", "run": RUN7})
+check("C7 plan: the server executor with no measured k_R is refused r_cal_missing, before anything moves",
+      refused(vsess.plan_part, b3_status(z1=0), CALIB_C7, PRS, None, None) == "r_cal_missing")
+check("C7 plan: the server executor with a measured k_R plans, and no part plan holds an ask op (page or server)",
+      refused(vsess.plan_part, b3_status(z1=0), CALIB_C7, PRS, -17.81, "rc-7") is None
+      and not any(op["op"] == "ask" for op in vsess.plan_part(b3_status(z1=0), CALIB_C7, PRS, -17.81, "rc")[0])
+      and not any(op["op"] == "ask" for op in ops7), "")
+st_noz = b3_status(z1=0)
+st_noz.pop("z_cfg")
+check("C7 plan (C6 finding, still blocking): no Z scale -> z_scale_unknown; the part is never lowered by a guessed scale",
+      refused(vsess.plan_part, st_noz, CALIB_C7, PR7, -17.81, "rc-7") == "z_scale_unknown"
+      and refused(vsess.plan_part, dict(b3_status(z1=0), z_cfg={"z_pulses_per_mm": 0.0}), CALIB_C7, PR7, -17.81, "rc") == "z_scale_unknown")
+check("C7 plan: a nozzle with no focus, or not marked calibrated, is nozzle_not_measured",
+      refused(vsess.plan_part, b3_status(z1=0), {"bottom_camera_center": CALIB_C7["bottom_camera_center"],
+              "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0, "calibrated": True}}}, PR7, -17.81, "rc") == "nozzle_not_measured"
+      and refused(vsess.plan_part, b3_status(z1=0), dict(CALIB_C7, nozzles={"1": dict(CALIB_C7["nozzles"]["1"], calibrated=False)}),
+                  PR7, -17.81, "rc") == "nozzle_not_measured")
+check("C7 plan: a focus lower than the part's own thickness is refused (bad_request), it would sit above its focus",
+      refused(vsess.plan_part, b3_status(z1=0), dict(CALIB_C7, nozzles={"1": dict(CALIB_C7["nozzles"]["1"], focus_z_steps=10)}),
+              PR7, -17.81, "rc") == "bad_request")
+check("C7 plan: no bottom camera centre is nozzle_no_offset (the station would be a guess); an unhomed head is z_unknown",
+      refused(vsess.plan_part, b3_status(z1=0), {"nozzles": CALIB_C7["nozzles"]}, PR7, -17.81, "rc") == "nozzle_no_offset"
+      and refused(vsess.plan_part, dict(b3_status(z1=0), z_homed=False), CALIB_C7, PR7, -17.81, "rc") == "z_unknown")
+
+# part_turns: 8 angle views and a closure; 7 turns of the steps and one of -5600 back (net 0).
+PT7 = vsess.part_turns_params({"nozzle": 1, "pkg": "0201"})
+opsT, infoT = vsess.plan_part_turns(b3_status(z1=0), CALIB_C7, PT7)
+check("C7 plan: part_turns turns R 7 times by 800 and once by -5600 (net 0), with 9 measures and no ask",
+      [op["steps"] for op in opsT if op["op"] == "r"] == [800] * 7 + [-5600]
+      and sum(op["op"] == "measure" for op in opsT) == 9 and not any(op["op"] == "ask" for op in opsT),
+      str([op["steps"] for op in opsT if op["op"] == "r"]))
+
+# part_verify: the R turn, the gantry out and back; refused before anything moves when too large.
+PVg = {"nozzle": 1, "pkg": "0201", "g0": [300.0, 250.0], "gantry_add_mm": [0.10, -0.06], "axis_mm": [300.1, 249.94],
+       "v_mm": [0.05, 0.0], "target_deg": 10.0, "r_steps": -169, "rotate_deg_actual": 9.49, "theta_meas_deg": 0.5,
+       "bottom_map_id": "bm-7", "datum_id": "d7", "verdict": "ok", "r_steps_at_check": 0}
+pvp = vsess.part_verify_params({"part": PVg})
+opsV = vsess.plan_part_verify(b3_status(z1=577), pvp["part"], pvp)
+kinds = [(op["op"], op.get("stage")) for op in opsV if op["op"] in ("measure", "moveto", "r")]
+check("C7 plan: part_verify turns R by r_steps, measures, moves the gantry by gantry_add to g0 + add, measures, and back to g0",
+      kinds == [("r", None), ("measure", "verify_rot"), ("moveto", None), ("measure", "verify_xy"), ("moveto", None)]
+      and [op for op in opsV if op["op"] == "moveto"][0]["x"] == round(300.0 + 0.10, 4)
+      and [op for op in opsV if op["op"] == "moveto"][-1]["x"] == 300.0 and not any(op["op"] == "ask" for op in opsV),
+      str(kinds))
+PVz = dict(PVg, r_steps=0, rotate_deg_actual=0.0)
+check("C7 plan: a zero rotation sends no R datagram at all", not any(op["op"] == "r" for op in vsess.plan_part_verify(
+      b3_status(z1=577), vsess.part_verify_params({"part": PVz})["part"], vsess.part_verify_params({"part": PVz}))), "")
+check("C7 part_verify bounds: a gantry move over 0.4 mm is part_move_too_large (gantry), before anything moves",
+      refused(vsess.part_verify_params, {"part": dict(PVg, gantry_add_mm=[0.5, 0.0])}) == "part_move_too_large")
+check("C7 part_verify bounds: a rotation over 1700 steps is part_move_too_large (rotation)",
+      refused(vsess.part_verify_params, {"part": dict(PVg, r_steps=-1800)}) == "part_move_too_large")
+check("C7 part_verify bounds: a part whose verdict was not ok is bad_request (verdict_not_ok), not verified",
+      refused(vsess.part_verify_params, {"part": dict(PVg, verdict="reject", reason="off_axis")}) == "bad_request")
+check("C7 part_verify: a part with no r_steps_at_check (the R angle its check measured at) is bad_request, never a guessed 0",
+      refused(vsess.part_verify_params, {"part": {k: v for k, v in PVg.items() if k != "r_steps_at_check"}}) == "bad_request")
+
+# The R scale from the 8-view plan (noise-free): k_R exactly, and its sign from the turns.
+steps8 = [800 * k for k in range(8)] + [0]
+for k8 in (-17.81, 17.778):
+    th8 = [vc.wrap(12.0 + s / k8, 180) for s in steps8]
+    rs8 = vc.r_scale_from_turns(steps8, th8)
+    check("C7 r_scale_from_turns on the 8-view plan: k_R = %+.3f exactly (the sign from the turns), angle rms and closure 0"
+          % k8, rs8["ok"] and abs(rs8["k_r"] - k8) < 1e-4 and rs8["angle_rms_deg"] < 1e-4 and abs(rs8["closure_deg"]) < 1e-4,
+          "k_R %r, rms %r, closure %r" % (rs8.get("k_r"), rs8.get("angle_rms_deg"), rs8.get("closure_deg")))
 
 print()
 print("%.1f s" % (time.time() - T_START))

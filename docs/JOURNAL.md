@@ -463,6 +463,19 @@ on it. The name was settled by the merge; the cause's Persian title and its seve
 taken, and a change to either is one row of `CAUSES` and bumps the version again. The `CLASSIFIER_VERSION` figures in the headings
 and paragraphs above and below are each step's own, as they were written; 13 is the merged value.
 
+Merge note, 2026-10-21 (the 0201 track merged into the merged app): the held report port had a third name. The 0201 track's
+commit "The journal classifies the head reset's refusal when the boards' reports cannot be heard" had added the cause
+`head_reports` (a refusal, a warning, with a rule on the text "The head reset cannot hear the boards' reports" and a row in the
+cause table above), because at the head of draft PR #19 that text fell to `refusal_other` and the store's own check failed on
+it; it did not bump `CLASSIFIER_VERSION` (5 on that track). It is the same condition as `head_reports_unheard` and
+`board_reports_unbound`, so the rule above holds: one name is kept, `board_reports_unbound`. `head_reports` is removed from the
+cause table (its row is gone), from `CAUSES` and from `REFUSAL_RULES`; `board_reports_unbound`'s rule already matches that text
+(`cannot hear the boards' reports`), and `scripts/test_journal_store.py` already holds that exact input expecting that
+classification, so no check was dropped; the docs checks of that file, which went from `CAUSES` to this table only, also run from the table to `CAUSES` now, so a row left behind for a removed cause (`head_reports` or `head_reports_unheard`) fails. `head_reports` had not shipped, so no stored row carries it. `CLASSIFIER_VERSION` is
+now **14**, above both sides' values (13 and 5), so a database stored under either is re-classified at its next start: the
+"**13**" in the note above was the merged value of that merge and is not any more. The 0201 track added no other cause and
+no event kind to the journal (its server change is comments only), so nothing else of its journal side is dropped.
+
 Merge note, 2026-10-21 (the stop count). The journal track's header chip «🛑 N توقف امروز» and the maintenance view's `machine|stops`
 sum `v_stop`, as they were written when one press was one stop. The production-cycle track's second stop door (its plan step 10)
 records a STOP it carries out as a `safe_state` with cause `sentinel_stop`, and the `/api/stop` the page sends beside it as

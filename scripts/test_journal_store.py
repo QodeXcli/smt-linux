@@ -961,6 +961,14 @@ check("... and the journal track's head_reports_unheard is not a cause or a rule
       and sum(1 for c, _, _, _ in js.CAUSES if c == "board_reports_unbound") == 1
       and sum(1 for c, _ in js.REFUSAL_RULES if c == "board_reports_unbound") == 1,
       [r for r in js.REFUSAL_RULES if "unheard" in r[0]])
+# The 0201 track's name for the same condition is gone too (merge of the 0201 track): its commit had added the cause head_reports
+# and a rule on "The head reset cannot hear the boards' reports", which is the text HEAD_UNHEARD above carries; that text is
+# classified by board_reports_unbound's rule (checked above), so nothing it covered is lost, and no stored row carries the name.
+check("... and the 0201 track's head_reports is not a cause or a rule any more either (still one name, board_reports_unbound)",
+      "head_reports" not in js.CAUSE_INFO and not [c for c in (r[0] for r in js.REFUSAL_RULES) if c == "head_reports"]
+      and one(conn, "SELECT COUNT(*) FROM event WHERE cause='head_reports'") == 0
+      and js.classify_refusal("The head reset cannot hear the boards' reports") == "board_reports_unbound",
+      [r for r in js.REFUSAL_RULES if "head_reports" == r[0]])
 conn.close()
 
 # One STOP pressed during a homing cycle: the homing watch's software stop, then the homing
@@ -1061,11 +1069,16 @@ js.reclassify(conn)
 # Merging the journal track (whose head_reports_unheard rule had made it 6) into this one removed that rule and its cause, because
 # the same condition is board_reports_unbound, and made it 13: above both sides' values, so a database stored under either
 # re-classifies on its next start.
+# Merging the 0201 track (version 5, whose head_reports rule was a third name for that same condition) into the merged app removed
+# that rule and its cause too and made it 14: above both sides' values (13 and 5), so a database stored under either re-classifies
+# on its next start. The pin below moved from 13 to 14 and is as exact as before.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
       # 13, not 12: see the comment above. The merge of the journal and production-cycle tracks removed the journal track's
       # head_reports_unheard rule (its version 6), so the version had to end above both sides.
-      and js.CLASSIFIER_VERSION == 13)
+      # 14, not 13: the merge of the 0201 track then removed that track's head_reports rule (a third name for the same
+      # condition, on its version 5) and the version had to end above both sides again (13 and 5).
+      and js.CLASSIFIER_VERSION == 14)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1146,7 +1159,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
       # "13", not "12": the merge of the journal and production-cycle tracks made CLASSIFIER_VERSION 13 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "13", changed8)
+      # "14", not "13": the merge of the 0201 track made it 14 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "14", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -2779,6 +2793,25 @@ check("docs/JOURNAL.md names every kind and cause", not missing, missing)
 doc_rows = set(line.strip() for line in doc.split("\n") if line.startswith("| `"))
 rows_wrong = [c for c, k, s, t in js.CAUSES if "| `%s` | `%s` | %s | %s |" % (c, k, s, t) not in doc_rows]
 check("docs/JOURNAL.md's cause table has each cause's row exactly as CAUSES states it", not rows_wrong, rows_wrong)
+# The checks above go from the code to the docs. These go the other way (merge of the 0201 track): every row of the cause table
+# (a bare name in the first column and one of the cause kinds in the second; the settings and routes tables have a route or a
+# settings name in the first column instead) must be a cause CAUSES has, so a row left behind for a cause that was removed
+# fails. The held-port condition was named three ways before the merges (head_reports_unheard, head_reports and
+# board_reports_unbound) and one is kept, board_reports_unbound, so the other two are also named here as absent: the
+# decision is pinned in the docs on its own, not only by the rows that happen to match.
+CAUSE_KINDS = sorted({k for _, k, _, _ in js.CAUSES})
+CAUSE_ROW = re.compile(r"\| `([a-z0-9_]+)` \| `(?:%s)` \|" % "|".join(re.escape(k) for k in CAUSE_KINDS))
+doc_cause_names = [m.group(1) for m in (CAUSE_ROW.match(line.strip()) for line in doc.split("\n")) if m]
+doc_rows_extra = sorted(set(doc_cause_names) - set(c for c, _, _, _ in js.CAUSES))
+check("docs/JOURNAL.md's cause table has no row for a cause that CAUSES does not have",
+      not doc_rows_extra and len(doc_cause_names) == len(js.CAUSES), [doc_rows_extra, len(doc_cause_names), len(js.CAUSES)])
+check("... and no cause has two rows in it", len(doc_cause_names) == len(set(doc_cause_names)),
+      sorted(n for n in set(doc_cause_names) if doc_cause_names.count(n) > 1))
+check("... and the held-port condition has one row there, board_reports_unbound (head_reports_unheard and head_reports have none)",
+      doc_cause_names.count("board_reports_unbound") == 1
+      and not [n for n in doc_cause_names if n in ("head_reports", "head_reports_unheard")]
+      and not [r for r in doc_rows if r.startswith(("| `head_reports` |", "| `head_reports_unheard` |"))],
+      [r for r in doc_rows if r.startswith("| `head_reports")])
 RESIDUALS =["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
              "Z lifts or rotations"]
 for rel in ("journal_client.py", "journal_store.py", "scripts/test_journal_store.py", "scripts/gen_jalali_fixture.js",

@@ -909,15 +909,16 @@ def v2(method, path, obj=None, **q):
     return status, out
 
 
-def play(kind, params, rig, hook=None):
-    """The page's executor (plan0201 section 6), without the page: begin with a fresh status;
+def play(kind, params, rig, hook=None, calib=None):
+    """The page's executor (plan0201 section 6), without the page: begin with a fresh status (and
+    calib, the nozzle-calibration data the page holds, as it sends it);
     then each op in turn - a measure op is a sample with the status re-read right before it,
     any other op goes to the rig - with every replace_remaining checked against the soft limits
     before it runs; then finish. hook(rig, op) runs before each op. Stops at the first answer
     that is not ok, as the page does."""
     run = {"samples": [], "replans": [], "replan_problems": [], "sid": None, "end": None, "steps": None}
     start = (rig.status()["x"], rig.status()["y"])
-    st, b = v2("POST", "/api/v2/session/begin", {"kind": kind, "params": params, "status": rig.status()})
+    st, b = v2("POST", "/api/v2/session/begin", {"kind": kind, "params": params, "status": rig.status(), "calib": calib})
     run["begin"] = (st, b)
     if not b.get("ok"):
         return run
@@ -1396,12 +1397,13 @@ check("asked 3 times and the tip still not in view -> tip_not_found, abort, the 
       lambda: [r["ok"] for _s, r in runK2["samples"]] == [True, True, True, False] and rK2["reason"] == "tip_not_found"
       and rK2["abort"] is True and rK2["detail"]["n"] == 1 and cs._session is None, lambda: json.dumps(rK2)[:300])
 
-# Kinds that come later, and what a tip grid needs before it may begin.
-later = {k: v2("POST", "/api/v2/session/begin", {"kind": k, "params": {}, "status": rigG.status()}) for k in ("axes", "part", "part_turns", "part_verify")}
-check("axes / part / part_turns / part_verify -> 501 not_available, naming the commit that brings them",
-      lambda: all(st == 501 and r["reason"] == "not_available" and r["detail"]["kind"] == k for k, (st, r) in later.items())
-      and later["axes"][1]["detail"]["commit"] == "C6" and later["part"][1]["detail"]["commit"] == "C7" and cs._session is None,
-      lambda: json.dumps(later)[:300])
+# The part kinds are built (C7): with no parameters each is refused for what it lacks, never not_available.
+# What a tip grid needs before it may begin follows.
+later = {k: v2("POST", "/api/v2/session/begin", {"kind": k, "params": {}, "status": rigG.status()}) for k in ("part", "part_turns", "part_verify")}
+check("part / part_turns / part_verify are built (C7): no parameters -> 400 bad_request naming what is missing; LATER_KINDS is empty",
+      lambda: all(st == 400 and r["reason"] == "bad_request" for st, r in later.values()) and vsess.LATER_KINDS == {}
+      and later["part"][1]["detail"]["param"] == "params.nozzle" and later["part_verify"][1]["detail"]["param"] == "params.part"
+      and cs._session is None, lambda: json.dumps(later)[:300])
 rigQ = vs.FakeRig()
 st, q0 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": rigQ.status()})
 rigQ.z[1] = 6.0
@@ -1641,6 +1643,363 @@ check("with the image budget at 0, pruning removes the ok placement image and ke
       lambda: "%s; %d calibration images" % (json.dumps(pr), len(cal_imgs)))
 check("'calibration' is an evidence kind", "calibration" in cs.EVIDENCE_KINDS)
 
+# --- B3: the nozzles' axes, focus depths and offsets (commit C6), on the active bottom map ---------
+# Four nozzles at known axis offsets (machine mm), runouts of 5 to 30 um, each with its own focus
+# depth, seen through the mirrored bottom camera (J_B) whose map ridB is active again above. The
+# seeds the page sends (nozzle-calibration.json) are a few tenths of a mm off the truth, as factory
+# offsets are; nozzle 2 is ticked but the last head reset did not home it.
+OFF6 = {1: (0.0, 0.0), 3: (-30.02, 0.013), 4: (-45.011, -0.021), 6: (-75.03, 0.008)}
+RUN6 = {1: (0.012, 0.0), 3: (0.0, 0.005), 4: (-0.021, 0.021), 6: (0.0, -0.02)}       # 12, 5, 29.7 and 20 um
+FOC6 = {1: 6.0, 3: 6.2, 4: 5.8, 6: 6.1}
+SEED6 = {"offset_frame": "nozzle_1", "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0},
+                                                 "2": {"offset_x_mm": -15.0, "offset_y_mm": 0.0},
+                                                 "3": {"offset_x_mm": -30.3, "offset_y_mm": 0.2},
+                                                 "4": {"offset_x_mm": -44.8, "offset_y_mm": -0.3},
+                                                 "6": {"offset_x_mm": -75.2, "offset_y_mm": 0.1}}}
+J_Bi = np.linalg.inv(J_B)
+
+
+def rig6(seed, focus=None, z1=6.0):
+    rig = vs.FakeRig(pose_noise_mm=0.001, seed=seed)
+    rig.z[1] = z1               # nozzle 1 lowered by hand to focus over the bottom camera
+    rig.z_unhomed = [2]
+    rig.z[2] = 4.0              # what was last sent to nozzle 2: its height is unknown
+    rig.set_bottom(BW, BH, J_B, TIP_REF, offsets=OFF6, focus_mm=focus or FOC6, depth_mm=2.5, runout_mm=RUN6,
+                   defocus_px_per_mm=3.0)
+    rig.down_at_moves = []
+    return rig
+
+
+def watch6(rig, op):
+    """Before every move of the plan: the nozzles the rig was last told to put down (nozzle 2's
+    height is unknown, and is left out)."""
+    if op["op"] == "moveto":
+        rig.down_at_moves.append([n for n, z in rig.z.items() if z > 0 and n not in rig.z_unhomed])
+
+
+def g_star6(rig, n):
+    """The truth: the commanded gantry pose that puts nozzle n's axis on the bottom image centre."""
+    return rig.g_ref - np.asarray(OFF6[n]) + J_Bi @ (C_BOT - TIP_REF)
+
+
+def um(a, b):
+    return 1000.0 * float(np.hypot(*(np.asarray(a, dtype=float) - np.asarray(b, dtype=float))))
+
+
+n_rec6 = len(os.listdir(RECORDS))
+rig6A = rig6(201)
+rig6A.start(rig_publish)
+t6 = time.time()
+run6 = play("axes", {"nozzles": [1, 2, 3, 4, 6]}, rig6A, hook=watch6, calib=SEED6)
+rig6A.stop()
+print("      (B3 on 4 nozzles: %.1f s)" % (time.time() - t6))
+st, b6 = run6["begin"]
+st, f6 = run6["end"] or (None, {})
+r6 = f6.get("result", {})
+noz6 = r6.get("nozzles", {})
+env6 = b6.get("envelope", {})
+check("axes begin: the lamp first, nozzle 2 skipped (unhomed, listed as unknown), no nozzle kept down while the gantry moves,"
+      " each nozzle's deepest Z at most nozzle 1's hand-set depth + 0.5 mm, stations may follow nozzle 1's axis by 2 mm",
+      lambda: st is not None and b6["ok"] and b6["steps"][0]["op"] == "light" and env6["skipped"] == [{"nozzle": 2, "reason": "nozzle_unhomed"}]
+      and env6["z_unknown"] == [2] and env6["nozzle_down"] is None and env6["nozzles"] == [1, 3, 4, 6]
+      and all(z["mm"] <= 6.5 for z in env6["z_max"]) and env6["recentre_mm"] == 2.0 and env6["sweep_mm"] == [5.0, 6.5]
+      and env6["moves"] == 3, lambda: json.dumps(env6)[:400])
+check("axes: every sample ok, the re-plans inside the soft limits, stored with verdict ok and activated",
+      lambda: all_ok(run6) and len(run6["samples"]) == 68 and all(p is None for p in run6["replan_problems"]) and f6["ok"]
+      and f6["verdict"]["level"] == "ok" and f6["activated"] is True and f6["kind"] == "nozzle_axes" and numbered(run6["steps"]),
+      lambda: json.dumps({k: f6.get(k) for k in ("ok", "reason", "detail", "verdict")})[:400])
+d_err = {n: um(np.asarray(noz6[str(n)]["axis_pose"]) - np.asarray(noz6["1"]["axis_pose"]),
+               g_star6(rig6A, n) - g_star6(rig6A, 1)) for n in (3, 4, 6)} if noz6 else {}
+check("axes: d_n = g_n* - g_1* recovered within 3 um for nozzles 3, 4, 6, and g_1* itself within 3 um",
+      lambda: max(d_err.values()) < 3.0 and um(r6["g_1_star"], g_star6(rig6A, 1)) < 3.0,
+      lambda: "d errors %s um, g_1* %.2f um" % ({n: round(e, 2) for n, e in d_err.items()}, um(r6["g_1_star"], g_star6(rig6A, 1))))
+check("axes: runouts recovered within 2 um (12, 5, 29.7, 20 um), each circle's rms under 2 um, 8 angles each",
+      lambda: all(abs(noz6[str(n)]["runout_um"] - 1000.0 * math.hypot(*RUN6[n])) < 2.0 and noz6[str(n)]["rms_um"] < 2.0
+                  and noz6[str(n)]["n_angles"] == 8 for n in (1, 3, 4, 6)),
+      lambda: str({n: (round(noz6[str(n)]["runout_um"], 2), round(noz6[str(n)]["rms_um"], 2)) for n in (1, 3, 4, 6)}))
+check("axes: each focus_z_steps within one sweep step (25 steps) of the nozzle's true focus (600, 620, 580, 610)",
+      lambda: all(abs(noz6[str(n)]["focus_z_steps"] - 100.0 * FOC6[n]) <= 25 for n in (1, 3, 4, 6)),
+      lambda: str({n: noz6[str(n)]["focus_z_steps"] for n in (1, 3, 4, 6)}))
+prop6 = r6.get("proposal") or {}
+check("axes: the proposal is the truth in the nozzle_1 frame - centre g_1*, nozzle 1 at 0, 0, off_n = axis_n - axis_1 within"
+      " 3 um, each with its focus and runout; nozzle 2 not in it",
+      lambda: prop6["offset_frame"] == "nozzle_1" and prop6["nozzles"]["1"]["offset_x_mm"] == 0.0 and prop6["nozzles"]["1"]["offset_y_mm"] == 0.0
+      and um([prop6["bottom_camera_center"]["x_mm"], prop6["bottom_camera_center"]["y_mm"]], g_star6(rig6A, 1)) < 3.0
+      and all(um([prop6["nozzles"][str(n)]["offset_x_mm"], prop6["nozzles"][str(n)]["offset_y_mm"]],
+                 np.asarray(OFF6[n]) - np.asarray(OFF6[1])) < 3.0 for n in (3, 4, 6))
+      and sorted(prop6["nozzles"]) == ["1", "3", "4", "6"] and prop6["datum_id"] == rig6A.datum_id
+      and all(prop6["nozzles"][str(n)]["focus_z_steps"] == noz6[str(n)]["focus_z_steps"] for n in (1, 3, 4, 6))
+      and r6["proposal_reason"] is None, lambda: json.dumps(prop6)[:400])
+z_cmds = [op for op in run6["steps"] if op["op"] == "z"]
+check("axes on the rig: every nozzle up before every move, net R 0 on every nozzle, every Z back at 0, no Z command deeper"
+      " than 6.5 mm, nozzle 2 never commanded",
+      lambda: len(rig6A.down_at_moves) == 3 and all(d == [] for d in rig6A.down_at_moves)
+      and all(v == 0 for v in rig6A.r.values()) and all(rig6A.z[n] == 0.0 for n in (1, 3, 4, 6)) and rig6A.z[2] == 4.0
+      and max(op["mm"] for op in z_cmds) <= 6.5 and not any(op.get("nozzle") == 2 for op in run6["steps"]),
+      lambda: "down %s, r %s, z %s" % (rig6A.down_at_moves, rig6A.r, {n: z for n, z in rig6A.z.items() if z}))
+rec6 = storeV.get(f6["record_id"]) if f6.get("record_id") else {}
+st, ca6 = v2("GET", "/api/v2/cal/active")
+check("axes: the record - nozzle 2 as skipped, the stations followed nozzle 1's axis, an evidence frame per nozzle, verifies,"
+      " and is the active nozzle_axes",
+      lambda: rec6["kind"] == "nozzle_axes" and rec6["result"]["nozzles"]["2"] == {"skipped": "nozzle_unhomed"}
+      and rec6["result"]["stations_followed_axis"]["applied"] is True
+      and {e["which"] for e in rec6["evidence"]} >= {"first", "last", "nozzle_1", "nozzle_3", "nozzle_4", "nozzle_6"}
+      and storeV.verify(rec6["id"]) == (True, None) and ca6["nozzle_axes"]["id"] == f6["record_id"]
+      and rec6["result"]["bottom_map_id"] == ridB and rec6["provenance"]["bottom_map_id"] == ridB,
+      lambda: json.dumps({k: rec6.get("result", {}).get(k) for k in ("stations_followed_axis", "bottom_map_id")})[:300])
+
+# A nozzle whose seed is 25 mm off: its tip is not in the image at its station; the ask step, the
+# operator's jog, and the run goes on from where he left the gantry.
+SEED6H = json.loads(json.dumps(SEED6))
+SEED6H["nozzles"]["4"]["offset_x_mm"] = -45.011 + 25.0
+
+
+def jog6(rig, op):
+    watch6(rig, op)
+    if op["op"] == "ask" and not getattr(rig, "asked", False):
+        rig.asked = op
+        rig.jog(25.0, 0.0)
+
+
+rig6H = rig6(202)
+rig6H.start(rig_publish)
+run6H = play("axes", {"nozzles": [1, 4]}, rig6H, hook=jog6, calib=SEED6H)
+rig6H.stop()
+st, f6H = run6H["end"] or (None, {})
+r6H = f6H.get("result", {})
+ask6 = getattr(rig6H, "asked", {}) or {}
+check("axes: a nozzle not in view at its station -> an ask (tip_not_found, nozzle 4); after the jog the run goes on and ends ok,"
+      " the jog recorded, nozzle 4's offset still within 3 um",
+      lambda: ask6.get("reason") == "tip_not_found" and ask6.get("detail") == {"n": 4} and "۴" in ask6.get("fa", "")
+      and all_ok(run6H) and f6H["ok"] and f6H["verdict"]["level"] == "ok" and len(r6H["jogs"]) == 1 and r6H["jogs"][0]["nozzle"] == 4
+      and abs(r6H["jogs"][0]["to"][0] - r6H["jogs"][0]["from"][0] - 25.0) < 0.002
+      and um([r6H["proposal"]["nozzles"]["4"]["offset_x_mm"], r6H["proposal"]["nozzles"]["4"]["offset_y_mm"]],
+             np.asarray(OFF6[4]) - np.asarray(OFF6[1])) < 3.0 and all(d == [] for d in rig6H.down_at_moves),
+      lambda: json.dumps({"ask": ask6, "jogs": r6H.get("jogs"), "end": f6H.get("reason")})[:400])
+
+# A nozzle whose focus is beyond the window: skipped, raised, the run goes on.
+rig6F = rig6(203, focus={**FOC6, 3: 6.9})
+rig6F.start(rig_publish)
+run6F = play("axes", {"nozzles": [1, 3]}, rig6F, hook=watch6, calib=SEED6)
+rig6F.stop()
+st, f6F = run6F["end"] or (None, {})
+r6F = f6F.get("result", {})
+skip3 = [r for _s, r in run6F["samples"] if (r.get("live") or {}).get("skipped")]
+check("axes: nozzle 3's sharpest view at the edge of the sweep -> focus_not_found, skipped and raised (net R 0, never turned),"
+      " and the run ends ok on nozzle 1 alone",
+      lambda: f6F["ok"] and r6F["nozzles"]["3"]["skipped"] == "focus_not_found" and r6F["nozzles"]["3"]["a"] == 5.0
+      and r6F["nozzles"]["3"]["b"] == 6.5 and len(skip3) == 1 and rig6F.z[3] == 0.0 and rig6F.r[3] == 0
+      and sorted(r6F["proposal"]["nozzles"]) == ["1"] and f6F["verdict"]["level"] == "ok",
+      lambda: json.dumps({"n3": r6F.get("nozzles", {}).get("3"), "end": f6F.get("reason")})[:400])
+
+# Nozzle 1 not in the run: axes stored, no offsets proposed.
+rig6R = rig6(204)
+rig6R.start(rig_publish)
+run6R = play("axes", {"nozzles": [4]}, rig6R, hook=watch6, calib=SEED6)
+rig6R.stop()
+st, f6R = run6R["end"] or (None, {})
+r6R = f6R.get("result", {})
+check("axes without nozzle 1: nozzle 1 raised before the first move, nozzle 4's axis stored, no proposal"
+      " (reference_nozzle_missing)",
+      lambda: f6R["ok"] and r6R["proposal"] is None and r6R["proposal_reason"] == "reference_nozzle_missing"
+      and r6R["g_1_star"] is None and r6R["nozzles"]["4"]["d_mm"] is None and rig6R.down_at_moves == [[]]
+      and run6R["steps"][1] == dict(run6R["steps"][1], op="z", nozzle=1, mm=0.0), lambda: json.dumps(r6R.get("nozzles"))[:300])
+
+# A head board that ignores Z: the sweep sees one picture - z_not_moved, the run ends, nothing stored.
+n_rec6Z = len(os.listdir(RECORDS))
+rig6Z = rig6(205)
+rig6Z.freeze_z()
+rig6Z.start(rig_publish)
+run6Z = play("axes", {"nozzles": [1, 3]}, rig6Z, hook=watch6, calib=SEED6)
+rig6Z.stop()
+st, e6Z = run6Z["end"] or (None, {})
+check("axes on a rig that ignores Z: z_not_moved at the end of nozzle 1's sweep (abort), the session gone, nothing stored,"
+      " and the gantry never moved",
+      lambda: e6Z["reason"] == "z_not_moved" and e6Z["abort"] is True and e6Z["detail"]["n"] == 1
+      and e6Z["detail"]["rel"] < e6Z["detail"]["lim"] and len(run6Z["samples"]) == 8 and cs._session is None
+      and len(os.listdir(RECORDS)) == n_rec6Z and rig6Z.down_at_moves == [], lambda: json.dumps(e6Z)[:300])
+
+# --- B3 on the rig, the corners of the C6 review ---------------------------------------------------
+# Nozzles 3 and 4 without nozzle 1: the reference is nozzle 3, whose station is 30 mm from G. Nozzle 4's
+# tip is expected where nozzle 3's was, moved by J for the move from nozzle 3's G (which is G itself).
+# Before _expected_px kept that G, nozzle 4 was looked for off the image and the run asked for a jog.
+rig6N = rig6(207)
+rig6N.start(rig_publish)
+run6N = play("axes", {"nozzles": [3, 4]}, rig6N, hook=watch6, calib=SEED6)
+rig6N.stop()
+st, f6N = run6N["end"] or (None, {})
+r6N = f6N.get("result", {})
+check("axes with nozzles 3 and 4 and no nozzle 1: nozzle 4's tip is found where it is expected (no ask, no jog), every sample"
+      " ok, the two axes 15 mm apart within 3 um, and no proposal (reference_nozzle_missing)",
+      lambda: all_ok(run6N) and f6N["ok"] and not any(op.get("op") == "ask" for op in run6N["steps"])
+      and r6N["jogs"] == [] and r6N["proposal"] is None and r6N["proposal_reason"] == "reference_nozzle_missing"
+      and sorted(r6N["nozzles"]) == ["3", "4"]
+      and um(np.asarray(r6N["nozzles"]["4"]["axis_pose"]) - np.asarray(r6N["nozzles"]["3"]["axis_pose"]),
+             g_star6(rig6N, 4) - g_star6(rig6N, 3)) < 3.0,
+      lambda: json.dumps({"end": f6N.get("reason"), "asks": [op for op in run6N["steps"] if op.get("op") == "ask"][:1]})[:300])
+
+
+def rig6_shifted(seed, dx):
+    """rig6 with every nozzle's true offset moved dx mm in x: nozzle 1's axis is dx from where the
+    gantry stood, and every offset relative to nozzle 1 is what it was."""
+    rig = rig6(seed)
+    rig.set_bottom(BW, BH, J_B, TIP_REF, offsets={n: (x + dx, y) for n, (x, y) in OFF6.items()}, focus_mm=FOC6,
+                   depth_mm=2.5, runout_mm=RUN6, defocus_px_per_mm=3.0)
+    return rig
+
+
+# Nozzle 1's offset moved 2.5 mm in x, so its true axis is 2.5 mm from where the other nozzles' offsets put it; from the
+# gantry's start pose the shift is the rig's truth (about 2.1 mm in x, the start is not on the axis), beyond recentre_mm
+# (2.0). So the later stations stay where the plan put them (beyond_limit, not applied), nozzle 3 is still found where
+# its planned station brings it, and the proposal still holds the nozzle_1 offsets.
+rig6B = rig6_shifted(208, 2.5)
+s6B = (rig6B.status()["x"], rig6B.status()["y"])
+shift6B_true = g_star6(rig6B, 1) - np.array([2.5, 0.0]) - np.asarray(s6B)     # the rig's axis of nozzle 1, less the move
+rig6B.start(rig_publish)
+run6B = play("axes", {"nozzles": [1, 3]}, rig6B, hook=watch6, calib=SEED6)
+rig6B.stop()
+st, f6B = run6B["end"] or (None, {})
+r6B = f6B.get("result", {})
+rc6B = r6B.get("stations_followed_axis", {})
+mv6B = [(op["x"], op["y"]) for op in run6B["steps"] if op["op"] == "moveto"]
+check("axes: nozzle 1's axis beyond recentre_mm from the start (the shift is the rig's truth, over 2 mm in x): the later stations"
+      " stay where they were planned (why beyond_limit, not applied), nozzle 3 is still found, and the proposal is the truth in"
+      " the nozzle_1 frame",
+      lambda: f6B["ok"] and all_ok(run6B) and f6B["verdict"]["level"] == "ok" and rc6B["applied"] is False
+      and rc6B["why"] == "beyond_limit" and rc6B["limit_mm"] == 2.0 and abs(rc6B["shift_mm"][0]) > 2.0
+      and um(rc6B["shift_mm"], shift6B_true) < 3.0 and mv6B[0] == (round(s6B[0] + 30.3, 4), round(s6B[1] - 0.2, 4))
+      and not any(op.get("op") == "ask" for op in run6B["steps"])
+      and um([r6B["proposal"]["nozzles"]["3"]["offset_x_mm"], r6B["proposal"]["nozzles"]["3"]["offset_y_mm"]],
+             np.asarray(OFF6[3]) - np.asarray(OFF6[1])) < 3.0,
+      lambda: json.dumps({"rc": rc6B, "truth": [round(float(v), 4) for v in shift6B_true], "first_move": mv6B[:1],
+                          "end": f6B.get("reason")})[:300])
+
+# R that does not turn nozzle 1: its eight views show one place, which is no circle above the floor. Nozzle 1 is the
+# reference, so the run ends after its closure: R back to net 0, nothing stored, nozzle 1 left down (its Z-up is never
+# sent), and the gantry never went to nozzle 3.
+n_rec6T = len(os.listdir(RECORDS))
+rig6T = rig6(209)
+rig6T.freeze_r()
+rig6T.start(rig_publish)
+run6T = play("axes", {"nozzles": [1, 3]}, rig6T, hook=watch6, calib=SEED6)
+rig6T.stop()
+st, e6T = run6T["end"] or (None, {})
+check("axes on a rig whose R does not turn nozzle 1: r_not_turned at nozzle 1's closure (abort, the run ends), nothing stored,"
+      " R back to net 0, nozzle 1 left down, and the gantry never sent to nozzle 3",
+      lambda: e6T["reason"] == "r_not_turned" and e6T["abort"] is True and e6T["detail"]["n"] == 1
+      and e6T["detail"]["tip_spread_um"] < vsess.AXES_TURN_FLOOR_UM and e6T["detail"]["floor_um"] == 3.0
+      and len(os.listdir(RECORDS)) == n_rec6T and rig6T.r[1] == 0 and rig6T.z[1] == 6.0
+      and not any(kind == "moveto" for _i, kind, _o in rig6T.log) and cs._session is None,
+      lambda: json.dumps(e6T)[:300])
+
+# R that does not turn nozzle 3 only: nozzle 3 is skipped (r_not_turned), the run goes on and ends ok on nozzle 1, the
+# verdict fails on r_turned_3 (so the page writes nothing), and the proposal lists nozzle 1 alone.
+rig6S = rig6(211)
+rig6S.freeze_r([3])
+rig6S.start(rig_publish)
+run6S = play("axes", {"nozzles": [1, 3]}, rig6S, hook=watch6, calib=SEED6)
+rig6S.stop()
+st, f6S = run6S["end"] or (None, {})
+r6S = f6S.get("result", {})
+check("axes with nozzle 3's R not turning it: nozzle 3 skipped (r_not_turned, with its tip movement), the run ends ok on"
+      " nozzle 1, the verdict fails on r_turned_3, the proposal lists nozzle 1 alone, and nothing is activated",
+      lambda: f6S["ok"] and r6S["nozzles"]["3"]["skipped"] == "r_not_turned" and r6S["nozzles"]["3"]["floor_um"] == 3.0
+      and r6S["nozzles"]["3"]["tip_spread_um"] < 3.0 and r6S["nozzles"]["1"].get("skipped") is None
+      and f6S["verdict"]["level"] == "fail" and {c["id"]: c["level"] for c in f6S["verdict"]["checks"]}.get("r_turned_3") == "fail"
+      and sorted(r6S["proposal"]["nozzles"]) == ["1"] and f6S.get("activated") is not True and rig6S.z[3] == 0.0 and rig6S.r[3] == 0,
+      lambda: json.dumps({"n3": r6S.get("nozzles", {}).get("3"), "level": f6S.get("verdict", {}).get("level")})[:300])
+
+
+# The focus sweep's sharpness swings from frame to frame (every other frame blurred): not settled, of kind sharpness. The
+# frames are the rig's, with a publish that blurs the odd ones only while the sweep is measured.
+def _blur_odd(flag):
+    def publish(cam, img, frame_num):
+        if flag[0] and cam == "bottom" and frame_num % 2:
+            img = cv2.GaussianBlur(img, (0, 0), 3.0)
+        rig_publish(cam, img, frame_num)
+    return publish
+
+
+flag6W = [False]
+
+
+def swing6(rig, op):
+    watch6(rig, op)
+    flag6W[0] = op["op"] == "measure" and op.get("stage") == "sweep"
+
+
+rig6W = rig6(210)
+rig6W.start(_blur_odd(flag6W))
+run6W = play("axes", {"nozzles": [1]}, rig6W, hook=swing6, calib=SEED6)
+rig6W.stop()
+st, e6W = run6W["end"] or (None, {})
+# A not_settled sample does not end the session (abort false), so the page cancels the run it stopped (vcalEnd).
+st_c6W, c6W = v2("POST", "/api/v2/session/%s/cancel" % run6W["sid"])
+check("axes: the not_settled sample left the session open (abort false), and the page's cancel ends it",
+      lambda: e6W.get("abort") is False and st_c6W == 200 and c6W.get("cancelled") is True and cs._session is None,
+      lambda: json.dumps({"abort": e6W.get("abort"), "cancel": c6W})[:300])
+check("axes: a focus sweep whose sharpness swings between frames is not_settled (what sharpness, a spread over the mean above"
+      " SHARP_SETTLE_REL), and the run stops there",
+      lambda: e6W["reason"] == "not_settled" and e6W["detail"]["what"] == "sharpness" and e6W["detail"]["tol"] == cs.SHARP_SETTLE_REL
+      and e6W["detail"]["spread"] > cs.SHARP_SETTLE_REL,
+      lambda: json.dumps(e6W)[:300])
+check("_sharp_spread: peak-to-peak over the mean (10 / 105 for 100 and 110), 0 for a still tip, and never settled (inf) for a mean"
+      " that is not positive, no frames, or a NaN",
+      lambda: abs(cs._sharp_spread([{"sharpness": 100.0}, {"sharpness": 110.0}]) - 10.0 / 105.0) < 1e-12
+      and cs._sharp_spread([{"sharpness": 50.0}, {"sharpness": 50.0}]) == 0.0
+      and cs._sharp_spread([{"sharpness": 0.0}, {"sharpness": 0.0}]) == float("inf") and cs._sharp_spread([]) == float("inf")
+      and cs._sharp_spread([{"sharpness": float("nan")}, {"sharpness": 5.0}]) == float("inf"))
+
+# The tip's radius on an angle view: 30 % bigger than at the first view is tip_not_found (radius); the same size is accepted.
+s_rad = vsess.open_session("axes", {"nozzles": [1]}, dict(rig6A.status(), z_heights=dict(rig6A.status()["z_heights"], z_1=600)),
+                           SEED6, {"bottom_map": {"id": ridB, "kind": "bottom_map", "verified": True, "result": {"J": J_B.tolist()},
+                                                  "camera": {"cam": "bottom"}, "image": {"w": BW, "h": BH}}})
+
+
+def tip_img(od):
+    return vs.render_scene(BW, BH, J_B, TIP_REF, vs.tip_shapes(np.zeros(2), od=od, bore=0.15, level=180.0),
+                           bg=30.0, noise=2.0, blur=0.8, ss=2, seed=11)
+
+
+m_nom = vsess.measure_tip(tip_img(0.40), near=TIP_REF, search_px=60.0, nozzle=1)
+s_rad.loc[1] = (m_nom["u"], m_nom["v"], m_nom["r_px"])
+i_ang = next(k for k, op in enumerate(s_rad.steps) if op.get("stage") == "angle")
+r_same = s_rad.measure_one(i_ang, tip_img(0.40))
+r_big = s_rad.measure_one(i_ang, tip_img(0.52))
+check("axes: an angle view whose tip is 30 % bigger than at the first view is tip_not_found (why radius); one of the same size is"
+      " accepted",
+      lambda: r_same["ok"] is True and r_big["ok"] is False and r_big["reason"] == "tip_not_found" and r_big["detail"]["why"] == "radius"
+      and r_big["detail"]["r_px"] / r_big["detail"]["r0_px"] > 1.25,
+      lambda: json.dumps({"same": r_same.get("ok"), "big": r_big})[:300])
+
+# A begin with no z_pulses_per_mm: the depth in mm is not known, so axes, the tip grid and the plate (nozzle 1 down)
+# refuse z_scale_unknown before anything is sent.
+st_nz = dict(rig6A.status(), z_heights=dict(rig6A.status()["z_heights"], z_1=600))
+st_nz.pop("z_cfg")
+st_e1, e_1 = v2("POST", "/api/v2/session/begin", {"kind": "axes", "params": {}, "status": st_nz, "calib": SEED6})
+st_e2, e_2 = v2("POST", "/api/v2/session/begin", {"kind": "tipgrid", "params": {"nozzle": 1}, "status": st_nz, "calib": None})
+st_e3, e_3 = v2("POST", "/api/v2/session/begin", {"kind": "plate", "params": {}, "status": st_nz, "calib": None})
+check("begin without z_pulses_per_mm: axes, tip grid and plate (nozzle 1 down) refuse z_scale_unknown, and no session is left open",
+      lambda: st_e1 == 409 and e_1["reason"] == "z_scale_unknown" and st_e2 == 409 and e_2["reason"] == "z_scale_unknown"
+      and st_e3 == 409 and e_3["reason"] == "z_scale_unknown" and cs._session is None,
+      lambda: json.dumps([e_1, e_2, e_3])[:300])
+
+# Begin refusals: nozzle 1 not lowered, no offsets sent, no bottom map.
+rig6Q = rig6(206, z1=0.0)
+st_q0, q60 = v2("POST", "/api/v2/session/begin", {"kind": "axes", "params": {}, "status": rig6Q.status(), "calib": SEED6})
+rig6Q.z[1] = 6.0
+st_q1, q61 = v2("POST", "/api/v2/session/begin", {"kind": "axes", "params": {}, "status": rig6Q.status(), "calib": None})
+st_q2, q62 = v2("POST", "/api/v2/session/begin", {"kind": "axes", "params": {"focus_window_mm": [-1.0, 1.5]},
+                                                  "status": rig6Q.status(), "calib": SEED6})
+q63 = raised_status(lambda: vsess.open_session("axes", {}, rig6Q.status(), SEED6, {}))
+q64 = raised_status(lambda: vsess.open_session("axes", {}, rig6Q.status(), SEED6,
+                                               {"bottom_map": {"id": ridB, "kind": "bottom_map", "verified": False, "why": "hash"}}))
+check("axes refused before it begins: nozzle 1 not lowered (ref_focus_not_set), no nozzle offsets sent (nozzle_no_offset),"
+      " a window 1.5 mm deep (bad_request); no bottom map, or one that does not verify (409 no_bottom_map)",
+      lambda: st_q0 == 409 and q60["reason"] == "ref_focus_not_set" and st_q1 == 409 and q61["reason"] == "nozzle_no_offset"
+      and q61["detail"]["n"] == 3 and st_q2 == 400 and q62["reason"] == "bad_request" and q63 == 409 and q64 == 409
+      and cs._session is None, lambda: json.dumps([q60, q61, q62])[:300])
+
 # --- the planners, the limit check and the verdicts on their own ---------------------------
 LIM = {"x_min_safe_mm": 20.0, "x_max_safe_mm": 660.0, "y_min_safe_mm": 20.0, "y_max_safe_mm": 500.0}
 pp = vsess.plan_plate((300.0, 250.0), 1.0, 50.0)
@@ -1721,12 +2080,32 @@ check("fit_residual's x / lim (section 7's 'x um ... lim um') only for a residua
       and (rd_rep2["check"], rd_rep2["level"]) == ("repeat_um", "fail")
       and rd_px["check"] == "rms_px" and rd_px["x"] is None and rd_px["value"] == 0.5,
       json.dumps([rd_cnt, rd_um, rd_px, rd_hull, rd_rep, rd_rep2]))
-NA = {"nozzles": {"1": {"rms_um": 3.0, "n_angles": 8}, "5": {"skipped": "nozzle_unhomed"}}}
+# A measured nozzle's result as nozzle_axis gives it: a circle, and the tip moved 12 um across its views.
+TURN = {"fit": "circle", "tip_spread_um": 12.0}
+NA = {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8), "5": {"skipped": "nozzle_unhomed"}}}
 check("verdict nozzle_axes: circle rms <= 5 um (warn <= 10), >= 6 angles, skipped nozzles not graded, none measured fails",
-      vl("nozzle_axes", NA) == "ok" and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 7.0, "n_angles": 8}}}) == "warn"
-      and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 3.0, "n_angles": 5}}}) == "fail"
-      and vl("nozzle_axes", {"nozzles": {"1": {"rms_um": 11.0, "n_angles": 8}}}) == "fail"
+      vl("nozzle_axes", NA) == "ok" and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=7.0, n_angles=8)}}) == "warn"
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=5)}}) == "fail"
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=11.0, n_angles=8)}}) == "fail"
       and vl("nozzle_axes", {"nozzles": {"5": {"skipped": "nozzle_unhomed"}}}) == "fail")
+# r_turned_<n> (commit C6 review): a measured nozzle must have moved AXES_TURN_FLOOR_UM across its views
+# and describe a circle; a nozzle skipped for r_not_turned fails its own check and is not graded otherwise.
+NT = {"skipped": "r_not_turned", "fit": "mean", "tip_spread_um": 0.8, "floor_um": vsess.AXES_TURN_FLOOR_UM}
+vt = vsess.verdict_for("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8), "3": NT,
+                                                   "4": {"skipped": "focus_not_found"}}})
+check("verdict nozzle_axes: r_turned_1 ok (12 um, circle), r_turned_3 fails for a tip that did not turn, a focus skip is not"
+      " checked for R, and the floor is 3 um",
+      vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8), "3": NT}}) == "fail"
+      and {c["id"]: c["level"] for c in vt["checks"]} == {"r_turned_1": "ok", "axis_rms_um_1": "ok", "angles_1": "ok",
+                                                          "r_turned_3": "fail"}
+      and vt["level"] == "fail" and vsess.AXES_TURN_FLOOR_UM == 3.0
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8, tip_spread_um=2.99)}}) == "fail"
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8, tip_spread_um=3.0)}}) == "ok"
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8, fit="mean")}}) == "fail"
+      and vl("nozzle_axes", {"nozzles": {"1": dict(TURN, rms_um=3.0, n_angles=8, tip_spread_um=None)}}) == "fail")
+check("fit_residual's x and lim are never a r_turned check's: its value is a spread, not a residual of a fit",
+      vsess.residual_detail(vt, {}) is not None and vsess.residual_detail(vt, {})["check"] == "r_turned_3"
+      and vsess.residual_detail(vt, {})["x"] is None and vsess.residual_detail(vt, {})["lim"] is None)
 RC = {"k_r": -17.81, "angle_rms_deg": 0.4, "closure_deg": 0.6}
 check("verdict r_cal: rms <= 1 deg, closure <= 2 deg, 0.5 <= |k_R|/17.778 <= 2, else warn; r_not_turned fails; unknown kind fails",
       vl("r_cal", RC) == "ok" and vl("r_cal", dict(RC, closure_deg=-2.5)) == "warn" and vl("r_cal", dict(RC, k_r=40.0)) == "warn"
@@ -1763,6 +2142,558 @@ IOF = [(None, "nozzle_1"), ({}, "nozzle_1"), ({"offset_frame": "nozzle_1"}, "noz
        ({"nozzles": {"1": {"offset_source": "factory", "offset_x_mm": 31.2, "offset_y_mm": 1.0}}}, "nozzle_1")]
 bad_iof = [(c, e, vsess.infer_offset_frame(c)) for c, e in IOF if vsess.infer_offset_frame(c) != e]
 check("infer_offset_frame follows webui-server.ps1 Get-CalibFrame case for case", not bad_iof, json.dumps(bad_iof)[:300])
+
+# --- C7: a part on the nozzle (commit C7), through camera_service on FakeRig parts ---------------
+# The rig's R scale is -17.81 steps per degree, signed: the factory figure (+17.778) is not the truth
+# here, so a correction that trusts it turns the wrong way and part_verify says so. A 0201 is set on
+# nozzle 1 at its focus less 0.23 mm, seen through the mirrored bottom camera (J_B, the active map
+# ridB). The calibration is the page's nozzle file: the bottom camera centre at the rig's start pose
+# (300, 250), nozzle 1 calibrated at 6.0 mm, nozzle 3's seed a few tenths of a mm off the rig's truth.
+K7 = -17.81
+CALIB7 = {"offset_frame": "nozzle_1", "bottom_camera_center": {"x_mm": 300.0, "y_mm": 250.0, "set_by_operator": True},
+          "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0, "focus_z_steps": 600, "calibrated": True},
+                      "3": {"offset_x_mm": -30.3, "offset_y_mm": 0.2, "focus_z_steps": 620, "calibrated": True}}}
+vc = cs.vcore
+CONTRACT = json.load(open(os.path.join(ROOT, "scripts", "sim", "part_session_contract.json"), encoding="utf-8"))
+
+
+def rig7(seed, v0=(0.10, -0.06), theta0=12.0, k=K7, z1=6.0, slip=None, tomb=False):
+    rig = vs.FakeRig(pose_noise_mm=0.001, seed=seed)
+    rig.set_bottom(BW, BH, J_B, C_BOT, offsets={1: (0.0, 0.0), 3: (-30.02, 0.013)}, focus_mm={1: 6.0, 3: 6.2},
+                   depth_mm=0.15, runout_mm=None, defocus_px_per_mm=0.0, k_r=k)
+    rig.z[1] = z1               # nozzle 1 believed down at its focus: the plan raises it first
+    rig.set_part(1, v0_mm=v0, theta0_deg=theta0, T_mm=0.23, tombstone=tomb, slip=slip)
+    return rig
+
+
+def conforms(val, spec, path="$"):
+    """Whether a JSON value has the shape the contract gives (see its notation). Returns a list of
+    the places it does not, empty when it conforms."""
+    if isinstance(spec, dict) and "enum" in spec:
+        return [] if val in spec["enum"] else ["%s: %r not in %s" % (path, val, spec["enum"])]
+    if isinstance(spec, dict) and "list_of" in spec:
+        if not isinstance(val, list):
+            return ["%s: not a list" % path]
+        return [p for k, item in enumerate(val) for p in conforms(item, spec["list_of"], "%s[%d]" % (path, k))]
+    if isinstance(spec, dict):
+        if not isinstance(val, dict):
+            return ["%s: not an object" % path]
+        out = []
+        for key, sub in spec.items():
+            if key not in val:
+                out.append("%s: missing %s" % (path, key))
+            else:
+                out += conforms(val[key], sub, path + "." + key)
+        return out
+    if spec == "any":
+        return []
+    names = spec.split("|")
+
+    def one(name):
+        if name == "int":
+            return isinstance(val, int) and not isinstance(val, bool)
+        if name == "number":
+            return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
+        if name == "str":
+            return isinstance(val, str)
+        if name == "bool":
+            return isinstance(val, bool)
+        if name == "null":
+            return val is None
+        if name == "list":
+            return isinstance(val, list)
+        if name == "object":
+            return isinstance(val, dict)
+        raise KeyError(name)
+
+    if any(one(nm) for nm in names):
+        return []
+    return ["%s: %r is not %s" % (path, val, spec)]
+
+
+CONTRACT_FAILS = []
+
+
+def contract_check(label, val, spec):
+    bad = conforms(val, spec)
+    CONTRACT_FAILS.extend(bad)
+    return not bad
+
+
+def pick_rows(rid=None):
+    return [r for r in cs._read_records(limit=10000) if r.get("kind") in ("pick_verify", "pick_reject")]
+
+
+# Before any measured R scale: the page-free server executor is refused for want of one.
+check("C7 precondition: no verified r_cal record is active yet", lambda: "r_cal" not in cs._verified_active(),
+      lambda: json.dumps(list(cs._verified_active().keys())))
+rigS0 = rig7(711)
+st, sS0 = v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rigS0.status(), "calib": CALIB7,
+                                              "params": {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                                                         "run": {"run_uid": "RUN-711", "ref": "R12", "board": "2",
+                                                                 "feeder": "17", "attempt": 1}}})
+check("part, executor server, no measured R scale -> 409 r_cal_missing, nothing begun",
+      lambda: st == 409 and sS0["reason"] == "r_cal_missing" and sS0["abort"] is False and cs._session is None
+      and contract_check("refusal", sS0, CONTRACT["begin"]["answer_refused"]), lambda: json.dumps(sS0)[:300])
+st, sS1 = v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rigS0.status(), "calib": CALIB7,
+                                              "params": {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server"}})
+check("part, executor server, no run context -> 400 bad_request naming params.run",
+      lambda: st == 400 and sS1["reason"] == "bad_request" and sS1["detail"]["param"] == "params.run" and cs._session is None,
+      lambda: json.dumps(sS1)[:300])
+st, sS2 = v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rigS0.status(), "calib": CALIB7,
+                                              "params": {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                                                         "run": {"run_uid": "RUN-x", "ref": "R12", "board": "2", "feeder": "17", "attempt": 0}}})
+check("part, executor server, attempt 0 -> 400 bad_request naming params.run.attempt",
+      lambda: st == 400 and sS2["reason"] == "bad_request" and sS2["detail"]["param"] == "params.run.attempt", lambda: json.dumps(sS2)[:200])
+st, sS3 = v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rigS0.status(), "calib": CALIB7,
+                                              "params": {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "robot"}})
+check("part, an executor the service does not know -> 400 bad_request naming params.executor",
+      lambda: st == 400 and sS3["detail"]["param"] == "params.executor", lambda: json.dumps(sS3)[:200])
+
+# A part with executor page (no measured R scale yet: the factory figure, flagged k_r_assumed).
+rigP = rig7(701)
+rigP.start(rig_publish)
+runP = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigP, calib=CALIB7)
+rigP.stop()
+stB, bP = runP["begin"]
+check("part (page, no measured R scale): begin ok, disposition evidence, no ask op, steps numbered, nozzle 1 kept down",
+      lambda: stB == 200 and bP.get("disposition") == "evidence" and bP.get("executor") == "page" and bP["record_kind"] is None
+      and not any(op["op"] == "ask" for op in bP["steps"]) and numbered(runP["steps"]) and bP["envelope"]["nozzle_down"] == 1
+      and contract_check("begin", bP, CONTRACT["begin"]["answer_ok"]),
+      lambda: json.dumps(bP)[:300])
+check("part: the plan lowers nozzle 1 to focus less T (5.77 mm), 0 first, and turns R +S90 (1600 steps, factory) twice",
+      lambda: [op["mm"] for op in runP["steps"] if op["op"] == "z"] == [0.0, 5.77]
+      and [op["steps"] for op in runP["steps"] if op["op"] == "r"] == [1600, 1600]
+      and sum(op["op"] == "measure" for op in runP["steps"]) == 3, lambda: json.dumps([op for op in runP["steps"] if op["op"] in "zr"])[:300])
+check("part: every sample answer carries frame_ts - one entry per frame, with seq, frame_num, host_ts and age",
+      lambda: len(runP["samples"]) == 3 and all(st_ == 200 and r.get("ok") and len(r["frame_ts"]) == r["frames"] == 3
+                                               and all(set(f) == {"seq", "frame_num", "host_ts", "age_ms"} for f in r["frame_ts"])
+                                               and all(contract_check("sample", r, CONTRACT["sample"]["answer_ok"]) for _ in [0])
+                                               for st_, r in runP["samples"]), lambda: json.dumps(runP["samples"][0][1])[:300])
+stF, fP = runP["end"] or (None, {})
+resP = fP.get("result", {})
+check("part (page): ok, recovers v within 5 um and theta within 1 deg, sigma under the gate, not off-axis",
+      lambda: stF == 200 and fP.get("verdict") == "ok" and fP.get("reason") is None
+      and float(np.hypot(*(np.asarray(resP["v_mm"]) - np.array([-0.10, 0.06])))) < 0.005
+      and abs(vc.wrap(resP["theta_meas_deg"] - (12.0 + 2 * 1600 / K7), 180.0)) < 1.0 and resP["sigma_um"] < vc.SIGMA_V_MAX_UM,
+      lambda: json.dumps(fP)[:400])
+check("part (page): the answer names the verdict, the correction and the evidence ids; contract holds",
+      lambda: contract_check("finish", fP, CONTRACT["finish"]["part"]) and fP["r_steps"] == resP["correction"]["r_steps"]
+      and fP["evidence_ids"]["record"].startswith("pick_verify-") and len(fP["evidence_ids"]["images"]) == 3,
+      lambda: json.dumps(fP)[:300] + " " + "; ".join(CONTRACT_FAILS[-3:]))
+check("part (page): k_R is the factory figure and says so (k_r_assumed); no measured figure to compare with",
+      lambda: resP["k_r_assumed"] is True and resP["k_r"] == vc.K_R_DEFAULT and resP["scale_source"] == "gantry_commanded"
+      and resP["correction_default"] is None,
+      lambda: json.dumps({k: resP.get(k) for k in ("k_r", "k_r_assumed", "correction_default")}))
+rowsP = [r for r in pick_rows() if r.get("evidence_id") == fP["evidence_ids"]["record"]]
+rowP = rowsP[0] if rowsP else {}
+check("part (page): one pick_verify row, the three crops in the store, no scale_verified and no microns in the row",
+      lambda: len(rowsP) == 1 and rowP["outcome"] == "ok" and rowP["kind"] == "pick_verify" and len(rowP["crops"]) == 3
+      and rowP["image"] == rowP["crops"][1] and all(os.path.exists(cs._image_path(d)) for d in rowP["crops"])
+      and "scale_verified" not in rowP and "microns_per_pixel" not in rowP and rowP["scale_source"] == "gantry_commanded"
+      and "refdes" not in rowP and rowP["nozzle"] == "1" and rowP["pick"]["calibration"]["bottom_map"] == ridB
+      and rowP["pick"]["calibration"]["r_cal"] is None,
+      lambda: json.dumps({k: rowP.get(k) for k in ("kind", "outcome", "crops", "scale_source")})[:300])
+check("part (page): the crops are cut round the part and are JPEG bytes",
+      lambda: all(open(cs._image_path(d), "rb").read(2) == b"\xff\xd8" for d in rowP.get("crops", []))
+      and all(v["crop"]["w"] > 0 and v["crop"]["h"] > 0 for v in rowP["pick"]["views"]), lambda: "")
+
+# part_turns on the same rig: the part is still on nozzle 1. The R scale and its sign, measured.
+stT, sT = v2("POST", "/api/v2/session/begin", {"kind": "part_turns", "params": {"nozzle": 1, "pkg": "0201"},
+                                              "status": rigP.status(), "calib": CALIB7})
+check("part_turns begins with disposition record and record kind r_cal", lambda: stT == 200 and sT["disposition"] == "record"
+      and sT["record_kind"] == "r_cal" and sT["executor"] is None, lambda: json.dumps(sT)[:200])
+v2("POST", "/api/v2/session/%s/cancel" % sT["session_id"])   # the probe ends here; play() begins its own
+rigP.start(rig_publish)
+runT = play("part_turns", {"nozzle": 1, "pkg": "0201"}, rigP, calib=CALIB7)
+rigP.stop()
+stTF, fT = runT["end"] or (None, {})
+resT = fT.get("result", {})
+rcal_id = fT.get("record_id")
+check("part_turns: the k_R it measures is the rig's, sign and within 0.5 %, angle rms under 1 deg, closure under 2 deg",
+      lambda: stTF == 200 and fT["ok"] and fT["activated"] is True and resT["k_r"] < 0
+      and abs(resT["k_r"] / K7 - 1.0) < 0.005 and resT["angle_rms_deg"] <= 1.0 and abs(resT["closure_deg"]) <= 2.0
+      and fT["verdict"]["level"] == "ok", lambda: json.dumps(fT)[:400])
+check("part_turns: centre repeatability at the closure view is recorded, and the answer holds the contract",
+      lambda: resT["centre_repeat_um"] < 5.0 and contract_check("finish", fT, CONTRACT["finish"]["part_turns"]),
+      lambda: "%s %s" % (resT.get("centre_repeat_um"), "; ".join(CONTRACT_FAILS[-2:])))
+check("part_turns: 8 angle views and the closure, 7 turns of 800 and 5600 back (net 0)",
+      lambda: [op["steps"] for op in runT["steps"] if op["op"] == "r"] == [800] * 7 + [-5600]
+      and sum(op["op"] == "measure" for op in runT["steps"]) == 9, lambda: "")
+st_, act_ = v2("GET", "/api/v2/cal/active")
+check("part_turns: the r_cal record is active, and it verifies", lambda: (act_.get("r_cal") or {}).get("id") == rcal_id
+      and act_["r_cal"]["verified"] is True and cs._verified_active()["r_cal"]["id"] == rcal_id,
+      lambda: json.dumps(act_)[:200])
+
+# The part again, with the measured R scale: server executor now allowed, S90 from the measurement,
+# and the correction turns the right way.
+rigP.start(rig_publish)
+runQ = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                     "run": {"run_uid": "RUN-7", "ref": "R12", "board": "2", "feeder": "17", "attempt": 1}}, rigP, calib=CALIB7)
+rigP.stop()
+stQ, bQ = runQ["begin"]
+check("part (server, measured R scale): begins; no ask op at all; S90 is round(90 x 17.81) = 1603",
+      lambda: stQ == 200 and bQ["executor"] == "server" and not any(op["op"] == "ask" for op in bQ["steps"])
+      and [op["steps"] for op in runQ["steps"] if op["op"] == "r"] == [1603, 1603], lambda: json.dumps(bQ)[:200])
+stQF, fQ = runQ["end"] or (None, {})
+resQ = fQ.get("result", {})
+check("part (server): verdict ok, the correction turns the part to the target within 0.1 deg, k_r measured (not assumed)",
+      lambda: stQF == 200 and fQ["verdict"] == "ok" and resQ["k_r_assumed"] is False and resQ["k_r"] == resT["k_r"]
+      and resQ["rotate_deg"] > 0 and resQ["rotate_deg_actual"] > 0 and resQ["r_steps"] < 0
+      and abs(vc.wrap(resQ["theta_meas_deg"] + resQ["rotate_deg_actual"] - 22.0, 180.0)) < 0.1,
+      lambda: json.dumps({k: resQ.get(k) for k in ("k_r", "k_r_assumed", "r_steps", "theta_meas_deg", "rotate_deg_actual")}))
+rowsQ = [r for r in pick_rows() if r.get("evidence_id") == fQ["evidence_ids"]["record"]]
+rowQ = rowsQ[0] if rowsQ else {}
+check("part (server): the evidence row names its run - refdes, feeder, board, run_uid, attempt - and the r_cal it used",
+      lambda: rowQ.get("refdes") == "R12" and rowQ.get("feeder") == "17" and rowQ.get("board") == "2"
+      and rowQ.get("run_uid") == "RUN-7" and rowQ.get("attempt") == 1 and rowQ["pick"]["calibration"]["r_cal"] == rcal_id
+      and rowQ["pick"]["executor"] == "server" and rowQ["outcome"] == "ok", lambda: json.dumps(rowQ)[:300])
+
+# part_verify: R by the correction, the gantry by gantry_add and back; reports only.
+rigP.start(rig_publish)
+PV_KEYS = ("nozzle", "pkg", "g0", "gantry_add_mm", "axis_mm", "v_mm", "target_deg", "r_steps",
+           "rotate_deg_actual", "theta_meas_deg", "bottom_map_id", "datum_id",
+           "k_r_assumed", "r_cal_id", "r_steps_at_check")     # C7 review: the check's R record and R base travel with it
+PV = {k: resQ[k] for k in PV_KEYS}
+PV["verdict"] = "ok"
+runV = play("part_verify", {"part": PV}, rigP, calib=CALIB7)
+rigP.stop()
+stVB, bV = runV["begin"]
+check("part_verify begins: report only, no ask, the R turn then the gantry move and back", lambda: stVB == 200 and bV["disposition"] == "report"
+      and not any(op["op"] == "ask" for op in bV["steps"]) and [op["op"] for op in runV["steps"]][-1] == "moveto", lambda: json.dumps(bV)[:200])
+stVF, fV = runV["end"] or (None, {})
+resV = fV.get("result", {})
+check("part_verify: the part is at the target within 1 deg after the turn, centre within 10 um of its prediction, and |m4 - a| under 5 um",
+      lambda: stVF == 200 and fV["verdict"] == "report" and fV["reason"] is None and abs(resV["rotate_residual_deg"]) < 1.0
+      and resV["centre_residual_um"] < 10.0 and resV["xy_residual_um"] < 5.0,
+      lambda: json.dumps({k: resV.get(k) for k in ("rotate_residual_deg", "centre_residual_um", "xy_residual_um")}))
+check("part_verify: the answer holds the contract, and nothing is stored (no record, no evidence row)",
+      lambda: contract_check("finish", fV, CONTRACT["finish"]["part_verify"]) and fV.get("evidence_ids") is None
+      and not [r for r in pick_rows() if r.get("kind") == "pick_verify" and (r.get("pick") or {}).get("session_id") == runV["sid"]],
+      lambda: "; ".join(CONTRACT_FAILS[-2:]))
+check("part_verify: the XY move is the gantry_add and no more: |gantry_add| under 0.4 mm",
+      lambda: math.hypot(*resQ["gantry_add_mm"]) <= 0.4, lambda: "")
+
+# The negatives: each refusal or verdict the plan names, through the service, and the evidence it leaves.
+def first_r_index_after(run_steps, nth):
+    rs = [op["i"] for op in run_steps if op["op"] == "r"]
+    return rs[nth]
+
+
+def drop_nth_r(nth):
+    seen = [0]
+
+    def hook(rig, op):
+        if op["op"] == "r":
+            seen[0] += 1
+            if seen[0] == nth + 1:
+                rig.drop = {op["i"]}
+    return hook
+
+
+rigD = rig7(721)
+rigD.start(rig_publish)
+runD = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigD, calib=CALIB7, hook=drop_nth_r(1))
+rigD.stop()
+stDF, fD = runD["end"]
+rowsD = [r for r in pick_rows() if r.get("evidence_id") == (fD.get("evidence_ids") or {}).get("record")]
+check("a dropped second R datagram: reject r_not_turned, a pick_reject row whose crops are kept",
+      lambda: stDF == 200 and fD["verdict"] == "reject" and fD["reason"] == "r_not_turned" and cs._session is None
+      and len(rowsD) == 1 and rowsD[0]["kind"] == "pick_reject" and rowsD[0]["outcome"] == "reject"
+      and len(rowsD[0]["crops"]) == 3 and all(os.path.exists(cs._image_path(d)) for d in rowsD[0]["crops"]),
+      lambda: json.dumps(fD)[:300])
+
+rigL = rig7(731, slip=(1, (0.10, 0.0)))
+rigL.start(rig_publish)
+runL = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigL, calib=CALIB7)
+rigL.stop()
+stLF, fL = runL["end"]
+check("a part that slid 0.1 mm between views: reject views_disagree, the sigma named",
+      lambda: stLF == 200 and fL["verdict"] == "reject" and fL["reason"] == "views_disagree" and fL["sigma_um"] > vc.SIGMA_V_MAX_UM
+      and fL["detail"].get("sigma_um") is not None, lambda: json.dumps(fL)[:300])
+
+rigO = rig7(741, v0=(0.30, 0.0))
+rigO.start(rig_publish)
+runO = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigO, calib=CALIB7)
+rigO.stop()
+stOF, fO = runO["end"]
+rowsO = [r for r in pick_rows() if r.get("evidence_id") == (fO.get("evidence_ids") or {}).get("record")]
+check("off-axis 0.3 mm (0201 limit 0.25): reject off_axis, no correction, and the evidence says reject",
+      lambda: stOF == 200 and fO["verdict"] == "reject" and fO["reason"] == "off_axis" and fO["r_steps"] is None
+      and fO["detail"]["d"] == 0.3 and len(rowsO) == 1 and rowsO[0]["outcome"] == "reject" and rowsO[0]["kind"] == "pick_reject",
+      lambda: json.dumps(fO)[:300])
+
+# A tombstone on the page executor: the sample is refused with its reason.
+rigT = rig7(751, tomb=True)
+rigT.start(rig_publish)
+runTb = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigT, calib=CALIB7)
+rigT.stop()
+stTb, rTb = runTb["end"] if runTb["end"] else (None, {})
+sTb = runTb["samples"][-1] if runTb["samples"] else (None, {})
+check("a tombstone (one terminal up): the sample refuses terminals_not_found, abort, and the session is gone",
+      lambda: sTb[1].get("ok") is False and sTb[1]["reason"] == "terminals_not_found" and sTb[1]["abort"] is True
+      and cs._session is None and contract_check("sample", sTb[1], CONTRACT["sample"]["answer_refused"]),
+      lambda: json.dumps(sTb[1])[:300])
+
+rigE = rig7(761)
+rigE.clear_part(1)
+rigE.start(rig_publish)
+runE = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigE, calib=CALIB7)
+rigE.stop()
+sE = runE["samples"][-1] if runE["samples"] else (None, {})
+check("no part on the nozzle: terminals_not_found, and the run stops with the reason",
+      lambda: sE[1].get("reason") == "terminals_not_found" and sE[1].get("abort") is True and cs._session is None,
+      lambda: json.dumps(sE[1])[:300])
+
+# No bottom map: the active record taken away for one begin (the store itself is untouched).
+_saved_va = cs._verified_active
+cs._verified_active = lambda: {k: v for k, v in _saved_va().items() if k != "bottom_map"}
+try:
+    stNB, nbB = v2("POST", "/api/v2/session/begin", {"kind": "part", "params": {"nozzle": 1, "pkg": "0201", "target_deg": 10.0},
+                                                    "status": rig7(771).status(), "calib": CALIB7})
+finally:
+    cs._verified_active = _saved_va
+check("part without an active bottom map: 409 no_bottom_map, nothing begun",
+      lambda: stNB == 409 and nbB["reason"] == "no_bottom_map" and cs._session is None, lambda: json.dumps(nbB)[:200])
+
+# A server run that loses its r_cal (taken away for one begin): r_cal_missing, nothing begun.
+_saved_va = cs._verified_active
+cs._verified_active = lambda: {k: v for k, v in _saved_va().items() if k != "r_cal"}
+try:
+    stNR, nrB = v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rig7(772).status(), "calib": CALIB7,
+                                                    "params": {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                                                               "run": {"run_uid": "RUN-772", "ref": "R1", "board": "1", "feeder": "2", "attempt": 1}}})
+finally:
+    cs._verified_active = _saved_va
+check("server executor with no verified r_cal: r_cal_missing, and the page executor without one still begins",
+      lambda: stNR == 409 and nrB["reason"] == "r_cal_missing" and cs._session is None
+      and v2("POST", "/api/v2/session/begin", {"kind": "part", "status": rig7(773).status(), "calib": CALIB7,
+                                              "params": {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}})[0] == 200
+      and cs._session is not None and v2("POST", "/api/v2/session/%s/cancel" % cs._session.id)[0] == 200,
+      lambda: json.dumps(nrB)[:200])
+
+# A server run whose part fails on the tip ends with its reason, and asks nothing: the server executor
+# has no ask steps to answer, so a part that is not seen ends the run.
+rigSV = rig7(781, tomb=True)
+rigSV.start(rig_publish)
+runSV = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                      "run": {"run_uid": "RUN-781", "ref": "R5", "board": "1", "feeder": "9", "attempt": 1}},
+             rigSV, calib=CALIB7)
+rigSV.stop()
+sSV = runSV["samples"][-1] if runSV["samples"] else (None, {})
+check("server run, a tombstone: no ask op in the plan, the sample refuses terminals_not_found with abort, the session is gone",
+      lambda: not any(op["op"] == "ask" for op in runSV["steps"]) and runSV["begin"][0] == 200
+      and sSV[1].get("reason") == "terminals_not_found" and sSV[1].get("abort") is True and cs._session is None,
+      lambda: json.dumps(sSV[1])[:200])
+
+# The skew bound: a target turned 90 deg from the pick is an ordinary placement when expected_deg says where the
+# part was picked; without it the rotation bound refuses the same part.
+rigK = rig7(791, theta0=12.0)
+rigK.start(rig_publish)
+runK = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 102.0, "expected_deg": 12.0}, rigK, calib=CALIB7)
+rigK.stop()
+stKF, fK = runK["end"] or (None, {})
+check("expected_deg 12 with the target 102 (90 deg off the pick): skew 0 - ok, and the correction turns 90 deg",
+      lambda: stKF == 200 and fK["verdict"] == "ok" and abs(abs(fK["result"]["rotate_deg"]) - 90.0) < 1.0
+      and fK["result"]["bounds"]["detail"]["basis"] == "skew" and abs(fK["result"]["bounds"]["detail"]["a"]) < 1.0,
+      lambda: json.dumps(fK)[:300])
+rigK2 = rig7(792, theta0=12.0)
+rigK2.start(rig_publish)
+runK2 = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 102.0}, rigK2, calib=CALIB7)
+rigK2.stop()
+stKF2, fK2 = runK2["end"] or (None, {})
+check("the same part with no expected_deg: angle_too_large (the rotation bound, as before C7)",
+      lambda: stKF2 == 200 and fK2["verdict"] == "reject" and fK2["reason"] == "angle_too_large",
+      lambda: json.dumps(fK2)[:300])
+
+# part_verify refuses a move beyond its bound, and a part whose verdict is not ok.
+PVbad = dict(PV, gantry_add_mm=[0.5, 0.0])
+stPB, bPB = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": PVbad},
+                                                "status": rigP.status(), "calib": CALIB7})
+check("part_verify with a gantry move of 0.5 mm: 409 part_move_too_large (0.4 mm limit), nothing begun",
+      lambda: stPB == 409 and bPB["reason"] == "part_move_too_large" and bPB["detail"]["why"] == "gantry" and cs._session is None,
+      lambda: json.dumps(bPB)[:200])
+stPN, bPN = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PV, verdict="reject")},
+                                                "status": rigP.status(), "calib": CALIB7})
+check("part_verify of a part that was not ok: 400 bad_request, why verdict_not_ok",
+      lambda: stPN == 400 and bPN["detail"]["why"] == "verdict_not_ok", lambda: json.dumps(bPN)[:200])
+stPM, bPM = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PV, g0=[1.0, 1.0])},
+                                                "status": rigP.status(), "calib": CALIB7})
+check("part_verify from another pose than the part's: 409 pose_mismatch, nothing moves",
+      lambda: stPM == 409 and bPM["reason"] == "pose_mismatch" and cs._session is None, lambda: json.dumps(bPM)[:200])
+
+# The pruning rule: a pick_reject's crops are protected, its ok neighbours are not. The store is
+# content-addressed, so one file can be named by an ok row and a reject row alike; the placement
+# used here is one whose views no reject shares (v0 and theta differ from every earlier part).
+rigU = rig7(801, v0=(0.04, 0.07), theta0=9.0)
+rigU.start(rig_publish)
+runU = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigU, calib=CALIB7)
+rigU.stop()
+stUF, fU = runU["end"] or (None, {})
+rowsU = [r for r in pick_rows() if r.get("evidence_id") == (fU.get("evidence_ids") or {}).get("record")]
+protected_now = {d for r in cs._read_records(limit=1000000) if r.get("outcome") != "ok"
+                 for d in [r.get("image")] + list(r.get("crops") or []) if d}
+budget0 = cs.EVIDENCE_IMAGE_BUDGET_BYTES
+cs.EVIDENCE_IMAGE_BUDGET_BYTES = 0
+try:
+    cs._prune_images()
+finally:
+    cs.EVIDENCE_IMAGE_BUDGET_BYTES = budget0
+check("pruning keeps every crop of a pick_reject and removes the crops of an ok placement",
+      lambda: stUF == 200 and fU["verdict"] == "ok" and len(rowsU) == 1 and not set(rowsU[0]["crops"]) & protected_now
+      and all(os.path.exists(cs._image_path(d)) for d in rowsD[0]["crops"] + rowsO[0]["crops"])
+      and not any(os.path.exists(cs._image_path(d)) for d in rowsU[0]["crops"]),
+      lambda: json.dumps({"verdict": fU.get("verdict"), "rows": len(rowsU), "shared": sorted(set(rowsU[0]["crops"]) & protected_now) if rowsU else None})[:300])
+
+# --- C7 review: each finding of the review, as a probe on the service ----------------------------
+# S1: a correction the bounds refused is not in the answer's numbers; its evidence row keeps it.
+check("S1: a correction the bounds refused (angle_too_large): no correction number in the answer's result or top level",
+      lambda: fK2["verdict"] == "reject" and fK2["reason"] == "angle_too_large"
+      and all(fK2["result"][k] is None for k in cs.PART_CORRECTION_KEYS)
+      and all(fK2[k] is None for k in ("r_steps", "gantry_add_mm", "rotate_deg_actual")),
+      lambda: json.dumps({k: fK2["result"].get(k) for k in cs.PART_CORRECTION_KEYS})[:300])
+rowsK2 = [r for r in pick_rows() if r.get("evidence_id") == fK2["evidence_ids"]["record"]]
+check("S1: the evidence row of that reject keeps the correction it was judged on, and its three crops",
+      lambda: len(rowsK2) == 1 and rowsK2[0]["pick"]["correction"] is not None and rowsK2[0]["pick"]["r_steps"] is not None
+      and len(rowsK2[0]["crops"]) == 3, lambda: json.dumps(rowsK2[0]["pick"].get("correction") if rowsK2 else None)[:200])
+
+# S4: a check whose correction part_verify could not carry out is a reject, not ok. 0201 at 0.45 mm with the 0603
+# limit of 0.5 mm: inside d_max, past part_verify's 0.4 mm gantry move. No correction is in the answer.
+rigG = rig7(831, v0=(0.45, 0.0))
+rigG.start(rig_publish)
+runG = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0, "d_max_mm": 0.5}, rigG, calib=CALIB7)
+rigG.stop()
+stGF, fG = runG["end"] or (None, {})
+rowsG = [r for r in pick_rows() if r.get("evidence_id") == (fG.get("evidence_ids") or {}).get("record")]
+check("S4: 0.45 mm off with d_max 0.5: reject part_move_too_large (in_check, why gantry), no correction in the answer; a pick_reject row keeps it",
+      lambda: stGF == 200 and fG["verdict"] == "reject" and fG["reason"] == "part_move_too_large" and fG["detail"].get("in_check") is True
+      and fG["detail"]["why"] == "gantry" and abs(fG["detail"]["d"] - 0.45) < 0.01 and fG["detail"]["lim"] == vsess.PART_VERIFY_MAX_MM
+      and all(fG["result"][k] is None for k in cs.PART_CORRECTION_KEYS) and len(rowsG) == 1 and rowsG[0]["kind"] == "pick_reject"
+      and rowsG[0]["pick"]["correction"] is not None, lambda: json.dumps(fG)[:300])
+rigG2 = rig7(832, v0=(0.35, 0.0))
+rigG2.start(rig_publish)
+runG2 = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0, "d_max_mm": 0.5}, rigG2, calib=CALIB7)
+rigG2.stop()
+stG2, fG2 = runG2["end"] or (None, {})
+check("S4: 0.35 mm off with d_max 0.5: ok, and part_verify begins with that correction (the bound of the check is the verify's)",
+      lambda: stG2 == 200 and fG2["verdict"] == "ok" and math.hypot(*fG2["gantry_add_mm"]) <= vsess.PART_VERIFY_MAX_MM, lambda: json.dumps(fG2)[:200])
+PVG = dict({k: fG2["result"][k] for k in PV_KEYS}, verdict="ok")
+stVG, bVG = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": PVG}, "status": rigG2.status(), "calib": CALIB7})
+if cs._session is not None:
+    v2("POST", "/api/v2/session/%s/cancel" % cs._session.id)
+check("S4: and that part_verify begins (its gantry move is within 0.4 mm)", lambda: stVG == 200 and bVG.get("ok") is True, lambda: json.dumps(bVG)[:200])
+check("S4: the verify limits as one function: 1700 steps passes, -1701 is part_move_too_large (rotation, in_check); 0.4 mm passes",
+      lambda: vsess._verify_move_check({"gantry_add_mm": [0.0, 0.0], "r_steps": 1700}) == (True, None, None)
+      and vsess._verify_move_check({"gantry_add_mm": [0.0, 0.0], "r_steps": -1701})[1] == "part_move_too_large"
+      and vsess._verify_move_check({"gantry_add_mm": [0.0, 0.0], "r_steps": -1701})[2]["why"] == "rotation"
+      and vsess._verify_move_check({"gantry_add_mm": [0.4, 0.0], "r_steps": 0}) == (True, None, None), lambda: "")
+stPR, bPR = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PV, r_steps=1755)},
+                                                "status": rigP.status(), "calib": CALIB7})
+check("S4: part_verify refuses a turn of 1755 steps: 409 part_move_too_large, why rotation, nothing begun",
+      lambda: stPR == 409 and bPR["reason"] == "part_move_too_large" and bPR["detail"]["why"] == "rotation" and cs._session is None,
+      lambda: json.dumps(bPR)[:200])
+
+# S2 and B2 (server): a turn starts from R where the check left it, with the measured scale the check used.
+rigR = rig7(841)
+rigR.start(rig_publish)
+runR = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 22.0, "executor": "server",
+                     "run": {"run_uid": "RUN-841", "ref": "R3", "board": "2", "feeder": "5", "attempt": 1}}, rigR, calib=CALIB7)
+rigR.stop()
+stRF, fR = runR["end"] or (None, {})
+PVR = dict({k: fR["result"][k] for k in PV_KEYS}, verdict="ok")
+check("S2: the check records R's steps where it left the nozzle (an int, the view-2 belief) and the scale it used",
+      lambda: stRF == 200 and isinstance(PVR["r_steps_at_check"], int) and PVR["k_r_assumed"] is False
+      and PVR["r_cal_id"] == rcal_id, lambda: json.dumps({k: PVR.get(k) for k in ("r_steps_at_check", "k_r_assumed", "r_cal_id")}))
+stRA, bRA = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": PVR}, "status": rigR.status(), "calib": CALIB7})
+if cs._session is not None:
+    v2("POST", "/api/v2/session/%s/cancel" % cs._session.id)
+check("S2: a turn begins while R is where the check left it", lambda: stRA == 200 and bRA.get("ok") is True, lambda: json.dumps(bRA)[:200])
+rigR.apply({"op": "r", "nozzle": 1, "steps": 5000})      # R moves after the check: the status says so
+stRM, bRM = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": PVR}, "status": rigR.status(), "calib": CALIB7})
+check("S2: R moved 5000 steps since the check: a turn is refused pose_mismatch (why r) with both figures, nothing begun",
+      lambda: stRM == 409 and bRM["reason"] == "pose_mismatch" and bRM["detail"]["why"] == "r" and cs._session is None
+      and bRM["detail"]["r_now"] - bRM["detail"]["r_at_check"] == 5000, lambda: json.dumps(bRM)[:200])
+stRZ, bRZ = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PVR, r_steps=0)},
+                                                "status": rigR.status(), "calib": CALIB7})
+if cs._session is not None:
+    v2("POST", "/api/v2/session/%s/cancel" % cs._session.id)
+check("S2: the same moved R with 0 steps (the XY repeat) begins: a verify that turns nothing does not depend on R's base",
+      lambda: stRZ == 200, lambda: json.dumps(bRZ)[:200])
+stKA, bKA = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PVR, k_r_assumed=True)},
+                                                "status": rigR.status(), "calib": CALIB7})
+stKB, bKB = v2("POST", "/api/v2/session/begin", {"kind": "part_verify", "params": {"part": dict(PVR, r_cal_id="r_cal-0000000000000000")},
+                                                "status": rigR.status(), "calib": CALIB7})
+check("B2 (server): a turn from a check made with the factory figure, or with another R record, is refused r_cal_missing (why turn)",
+      lambda: stKA == 409 and bKA["reason"] == "r_cal_missing" and bKA["detail"]["why"] == "turn"
+      and stKB == 409 and bKB["reason"] == "r_cal_missing" and bKB["detail"]["why"] == "turn" and cs._session is None,
+      lambda: json.dumps([bKA, bKB])[:300])
+
+# S3: the XY repeat after a turn must carry that turn's angle: the server predicts the centre from it.
+rigP.start(rig_publish)
+runX = play("part_verify", {"part": dict(PV, r_steps=0)}, rigP, calib=CALIB7)          # the page's ↔, as fixed
+rigP.stop()
+rigP.start(rig_publish)
+runWX = play("part_verify", {"part": dict(PV, r_steps=0, rotate_deg_actual=0.0)}, rigP, calib=CALIB7)   # ↔ as it was
+rigP.stop()
+stXF, fX = runX["end"] or (None, {})
+stWF, fW = runWX["end"] or (None, {})
+check("S3: ↔ after a 20 deg-class turn: with the turn's angle the centre residual is under 10 um; with 0 it is over 10 um",
+      lambda: stXF == 200 and fX["result"]["centre_residual_um"] < 10.0 and stWF == 200 and fW["result"]["centre_residual_um"] > 10.0,
+      lambda: json.dumps({"turn_angle": fX.get("result", {}).get("centre_residual_um"),
+                          "zero_angle": fW.get("result", {}).get("centre_residual_um"), "dphi": PV["rotate_deg_actual"]}))
+
+# S7: the evidence images are written while _store_lock is held (a part check, and a calibration), and a prune
+# waits for that lock. Without it, a prune between a crop's write and its row can delete the crop.
+seen_locks = []
+_orig_store_image = cs._store_image
+
+
+def _spy_store_image(jpeg):
+    seen_locks.append(cs._store_lock.locked())
+    return _orig_store_image(jpeg)
+
+
+rigW = rig7(851)
+rigW.start(rig_publish)
+cs._store_image = _spy_store_image
+try:
+    runW = play("part", {"nozzle": 1, "pkg": "0201", "target_deg": 10.0}, rigW, calib=CALIB7)
+finally:
+    cs._store_image = _orig_store_image
+rigW.stop()
+n_part_locks = len(seen_locks)
+check("S7: a part check writes each crop while _store_lock is held (three crops, all locked)",
+      lambda: runW["end"] is not None and n_part_locks >= 3 and all(seen_locks), lambda: str(seen_locks))
+rigCL = vs.FakeRig(pose_noise_mm=0.001, seed=86)
+rigCL.set_top(1536, 1024, A=A_TRUE)
+rigCL.start(rig_publish)
+seen_locks[:] = []
+cs._store_image = _spy_store_image
+try:
+    # No hook: knock moves the plate mid-run, which ends the run before any finish stores a frame.
+    runCL = play("plate", {"pitch_mm": 1.0, "plate_mm": 50}, rigCL)
+finally:
+    cs._store_image = _orig_store_image
+rigCL.stop()
+check("S7: a calibration's frames are written while _store_lock is held too",
+      lambda: runCL["end"] is not None and len(seen_locks) >= 1 and all(seen_locks), lambda: str(seen_locks)[:120])
+held_by = []
+prune_t = threading.Thread(target=lambda: held_by.append(cs._prune_images()), daemon=True)
+cs._store_lock.acquire()
+try:
+    prune_t.start()
+    prune_t.join(0.3)
+    waited = prune_t.is_alive()
+finally:
+    cs._store_lock.release()
+prune_t.join(10)
+check("S7: a prune waits for _store_lock: it does not finish while a writer holds it, and finishes once it is free",
+      lambda: waited and not prune_t.is_alive() and len(held_by) == 1, lambda: str((waited, held_by[:1])))
+
+check("the contract's shapes held for every answer the service gave in this section", lambda: not CONTRACT_FAILS,
+      lambda: "; ".join(CONTRACT_FAILS[:4]))
+check("the contract file names the new refusal reasons that REASONS holds", lambda: set(CONTRACT["refusals_new"]) <= set(vsess.REASONS),
+      lambda: str(sorted(set(CONTRACT["refusals_new"]) - set(vsess.REASONS))))
 
 # --- the reason ids -----------------------------------------------------------------------
 # plan0201 section 7's table, every reason in it (the page's VISION_FA is checked against REASONS).

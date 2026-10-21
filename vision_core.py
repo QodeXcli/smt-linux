@@ -1553,17 +1553,23 @@ def place_correction(v_mm, theta_meas_deg, target_deg, k_r, sym=180):
             "gantry_add_mm": -(rot(actual) @ v)}
 
 
-def correction_bounds_ok(corr, part, pkg, d_max=None, dtheta_max=None):
+def correction_bounds_ok(corr, part, pkg, d_max=None, dtheta_max=None, expected_deg=None):
     """Whether this part may be placed at all. Wrong part first (its offset means nothing),
     then the edge pick, then a wild correction. Returns (ok, reason, detail).
 
     Every comparison is written so that a NaN fails it: a number that is not a number never
     passes a gate here.
 
-    The angle bound is on the rotation the correction commands, |delta| (plan0201 Part A step 7),
-    which is the part's skew only when the target angle is the angle it was picked at. A target
-    turned 90 deg from the pick would refuse every part; bounding the skew needs the pick's own
-    reference angle, which this function is not given. Open, not decided here."""
+    The angle bound. With expected_deg (the angle the part was picked at, from its feeder or
+    the placement program) it bounds the part's SKEW: |wrap(theta_meas - expected_deg, 180)|
+    must be within dtheta_max. The correction's own rotation, corr["rotate_deg"], is not bounded
+    then: a target turned 90 deg from the pick is an ordinary placement, and refusing it for its
+    rotation would refuse every such part. A skew that is not finite raises ValueError
+    ("non_finite_sample"), so a bad reference is never read as a passing one.
+    Without expected_deg the old rule stands: |corr["rotate_deg"]| within dtheta_max. That rule
+    is the part's skew only when the target is the angle the part was picked at, so a caller
+    that has no pick angle gets the rotation bound and nothing more.
+    """
     name, p = _pkg(pkg)
     d_lim = float(p["d_max"] if d_max is None else d_max)
     a_lim = float(p["dtheta_max"] if dtheta_max is None else dtheta_max)
@@ -1581,10 +1587,18 @@ def correction_bounds_ok(corr, part, pkg, d_max=None, dtheta_max=None):
     d = float(np.hypot(*np.asarray(part["v_mm"], dtype=np.float64).reshape(2)))
     if not (d <= d_lim):
         return False, "off_axis", {"d": round(d, 3), "lim": d_lim}
-    a = float(corr["rotate_deg"])
-    if not (abs(a) <= a_lim):
-        return False, "angle_too_large", {"a": round(a, 1), "lim": a_lim}
-    return True, None, {"d": d, "a": a}
+    if expected_deg is None:
+        a = float(corr["rotate_deg"])
+        if not (abs(a) <= a_lim):
+            return False, "angle_too_large", {"a": round(a, 1), "lim": a_lim}
+        return True, None, {"d": d, "a": a}
+    if not (_finite(expected_deg, part.get("theta_meas_deg"))):
+        raise ValueError("non_finite_sample")
+    skew = wrap(float(part["theta_meas_deg"]) - float(expected_deg), 180.0)
+    if not (abs(skew) <= a_lim):
+        return False, "angle_too_large", {"a": round(skew, 1), "lim": a_lim, "basis": "skew",
+                                          "expected_deg": round(float(expected_deg), 2)}
+    return True, None, {"d": d, "a": skew, "basis": "skew"}
 
 
 def r_scale_from_turns(steps_cum, theta_deg, sym=180):

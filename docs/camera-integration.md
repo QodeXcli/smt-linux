@@ -232,9 +232,14 @@ Each camera needs a pixel→machine transform. There are **two sources in the le
 and they disagree** — record which one wins:
 
 - **Authoritative: the HALCON `.tup` files** (`Mark.tup`, `xz.tup`, `xz0.tup`), each a
-  2×3 `HomMat2D` affine, parsed by `smt_migration::tup`. Their diagonal scales are
-  **≈ 0.016 mm/px (Mark) and ≈ 0.036 mm/px (xz/xz0)**. This is the model that closed the
-  `xjsj.txt:distortion` migration gap, because it is a well-defined affine.
+  2×3 `HomMat2D` affine, parsed by `smt_migration::tup`. Their scales (√|det| of the 2×2
+  part, which the diagonal entries agree with) are **16.1 µm/px for Mark (proper rotation),
+  29.2 µm/px for xz (proper rotation) and 36.3 µm/px for xz0 (mirrored, det < 0)**. Mark and
+  xz0 are computed from the matrix entries that the tests in `smt-migration/src/tup.rs` assert
+  (its only scale check is for xz0, at about 36 µm/px and within 5 µm/px). The xz figure is taken
+  from the 0201 calibration plan: `xz.tup` itself is not in this repository, so it is not
+  re-checked here. This is the model that closed the `xjsj.txt:distortion` migration gap,
+  because it is a well-defined affine.
 - **Not authoritative: the loose `xjsj.txt` scales** (1.5 / 6.4 / 14.4 mm/px) that
   `smt_vision::calibration` currently carries as `provisional`. These **do not reconcile**
   with the `.tup` scales (off by ~40–400×) and have no stated polynomial form. Treat them
@@ -247,12 +252,81 @@ until a known-size target is imaged on each camera):
 
 | `.tup` | → camera | reasoning | self-consistency |
 |---|---|---|---|
-| `Mark.tup` (~0.016 mm/px) | `TopMark` (fiducial) | name = fiducial **mark** | 2.4 µm sensor ÷ 16 µm/obj ⇒ ~0.15× mag, FOV ≈ 49×33 mm — plausible fiducial FOV |
-| `xz.tup` / `xz0.tup` (~0.036 mm/px) | `BottomComponent` | two models ⇒ likely per-head/per-nozzle or initial-vs-tuned; `xz0` carries the large offset (18.15, −23.75) | 4.8 µm ÷ 36 µm/obj ⇒ ~0.13× mag, FOV ≈ 46×37 mm — plausible part FOV |
+| `Mark.tup` (16.1 µm/px, proper rotation) | `TopMark` (fiducial) | name = fiducial **mark** | 2.4 µm sensor ÷ 16 µm/obj ⇒ ~0.15× mag, FOV ≈ 49×33 mm — plausible fiducial FOV |
+| `xz.tup` (29.2 µm/px, proper rotation) | `BottomComponent` | one of two models ⇒ likely per-head/per-nozzle or initial-vs-tuned | 4.8 µm ÷ 29.2 µm/obj ⇒ ~0.16× mag, FOV ≈ 37×30 mm — plausible part FOV |
+| `xz0.tup` (36.3 µm/px, mirrored) | `BottomComponent` | the other model; carries the large offset (18.15, −23.75) mm | 4.8 µm ÷ 36.3 µm/obj ⇒ ~0.13× mag, FOV ≈ 46×37 mm — plausible part FOV |
 
 Until validated, corrections derived from any scale are **for observation, not motion**
 (`CameraCalibration::is_authoritative()` == `scale_validated`) — the same discipline as an
 unconfirmed link framing.
+
+## Vision-calibration records, the nozzle frame, and the routine order (0201 plan, C8)
+
+The calibration card runs four routines. Each one that finishes writes a **record**, and the
+camera service keeps them in `vision-cal/` beside `camera_service.py`:
+
+- `records/<kind>-<16 hex>.json`: one record, never overwritten; its id is the hash of the
+  record without its id.
+- `records/<id>.samples.json`: its measurements, whose sha256 the record holds.
+- `active.json`: `{kind: id}`, the record each consumer uses.
+
+| kind | made by (card block) | what it holds |
+|---|---|---|
+| `top_plate` | 1, glass plate | the top camera's scale and rotation, the gantry's scale and squareness; gives the `cam_preview` bridge |
+| `bottom_map` | 2, nozzle 1's tip | the bottom camera's J, image px per commanded mm at the tip plane; gives the `bcam_preview` bridge |
+| `nozzle_axes` | 3, the nozzles' axes | each nozzle's rotation axis, focus depth and runout, and the offsets proposed for `nozzle-calibration.json` |
+| `r_cal` | R, the R test with a part | signed steps per degree of R, measured |
+
+A part check (block 4) writes evidence (`pick_verify` or `pick_reject`) and no record, so it
+activates nothing.
+
+**Verdicts and activation.** An ok record is activated when it is finished. A warn record is
+stored and waits for «فعال کن». A fail record is stored for the history and is never activated
+(`fit_residual`). The history (`/api/v2/cal/history`, the card's «📜 تاریخچه‌ی کالیبراسیون»)
+lists the 500 newest records, newest first, which is the most one answer carries; a record older
+than those is not on the page. «فعال کن» on an older ok or warn record points `active.json`
+back at it, which is a rollback; no record is deleted or edited. A record of a kind that has a
+bridge posts its preview matrix to the server after activation (`/api/topcam/cal`, and
+`?cam=bottom` for the bottom camera). Activating a `nozzle_axes` record does not touch the nozzle
+file; «↩ دوباره ثبت در فایل نازل‌ها» does, through `/api/calibration/apply-offsets`. The page's job
+log records each activation; the journal has no event for an activation.
+
+Note, 2026-10-21 (merge of the 0201 track into the merged app): the last sentence above does not hold, and did not hold on the 0201
+branch either: the journal service (`docs/JOURNAL.md`) watches `vision-cal/active.json`, so while that service runs each activation
+or rollback is recorded as a `config.file_changed` event and a `vcal_activation` row, which the records hub's settings view lists
+(`/api/vcal/history`); a write by «↩» to `nozzle-calibration.json` is a recorded file change in the same way. It is the service's file
+watcher that sees the change, not an event the page or the camera service sends, so with the service stopped nothing records it,
+and the journal has no event for the operator's confirm. The sentence is left as the 0201 track wrote it.
+
+**The nozzle frame** (`offset_frame: "nozzle_1"`, described in `webui-server.ps1`):
+
+- `off_1 = (0, 0)` and `off_n = axis_n − axis_1`, so nozzle 1 is the reference by definition.
+- `bottom_camera_center` (bcc) is the gantry pose with nozzle 1's axis on the bottom image
+  centre. The gantry position over the bottom camera for nozzle n is `bcc − off_n`.
+- `top_link = (nozzle 1 axis) − (top camera centre ray) at board height`: the putty imprint, the
+  one vector tying the nozzles to the top camera. It has a field of its own and is not an offset.
+- A future place target would be `G = T − (top_link + off_n) + gantry_add`. This is not built:
+  there is no pick-and-place cycle yet.
+- A `focus_z_steps` written with an offset makes the nozzle calibrated. From then on
+  move-to-bottom-cam lowers it to that depth on its own, open loop, and the head board does not
+  acknowledge the Z move.
+
+**The routine order.** Each block needs what is above it:
+
+1. Block 1 (`top_plate`) needs nothing else. It raises any nozzle it believes is down, refuses to
+   begin before a head reset has homed them, and leaves them up.
+2. Block 2 (`bottom_map`) needs nozzle 1 hand-set over the bottom camera at its focus depth.
+3. Block 3 (`nozzle_axes`) needs an active `bottom_map` (`no_bottom_map` otherwise) and nozzle 1
+   at a hand-set depth (`ref_focus_not_set` otherwise). An ok result is written to the nozzle
+   file, a warn result waits for its click, and a fail result is never written.
+4. Block 4 (the part check) needs an active `bottom_map`, and a nozzle measured in block 3
+   (`nozzle_not_measured` otherwise). ⟳ turns the part by the active `r_cal`, and runs the R test
+   first when there is none.
+
+The centring routines and the older wizards move by the active preview scales, which blocks 1
+and 2 fit. Their gantry distances are the commanded ones: nothing here checks the pulses per mm
+with a ruler. The nozzle-centre figure on the old studio still uses the unmeasured 3.75 µm/px
+(`MICRONS_PER_PIXEL`), and its label says so.
 
 ## Dependencies / order of work
 

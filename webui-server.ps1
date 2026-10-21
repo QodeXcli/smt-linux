@@ -9715,7 +9715,10 @@ while ($listener.IsListening) {
             # fitted nozzles are accepted. Moves nothing and energises nothing itself.
             # ⚠ The automatic Z-down this enables is open loop: Z height is a belief (the head board
             # acknowledges nothing), and the E-stop is single-channel and needs a person - no EDM,
-            # no guard interlock.
+            # no guard interlock. The standing residuals hold for it as for every move: no controller
+            # or drive enforces a travel limit (the soft limits here are host-only, relative to this
+            # session's datum); Y1/Y2 racking is undetected; and the effect of 106r on a Z lift is
+            # unproven, so no software stop is known to reach that nozzle's Z lift.
             if ($urlPath -eq "/api/calibration/apply-offsets" -and $method -eq "POST") {
                 $reader = New-Object System.IO.StreamReader($request.InputStream, [System.Text.Encoding]::UTF8)
                 $jsonBody = $reader.ReadToEnd()
@@ -9821,7 +9824,10 @@ while ($listener.IsListening) {
             # back on any more: a nozzle with no offset in the file is refused by name.
             # ⚠ A calibrated nozzle is lowered here on its own, open loop: Z height is a belief (the
             # head board acknowledges nothing), and the E-stop is single-channel and needs a person -
-            # no EDM, no guard interlock.
+            # no EDM, no guard interlock. The standing residuals hold for it as for every move: no
+            # controller or drive enforces a travel limit (the soft limits here are host-only); Y1/Y2
+            # racking is undetected; and the effect of 106r on a Z lift is unproven, so no software
+            # stop is known to reach that nozzle's Z lift.
             if ($urlPath -eq "/api/calibration/move-to-bottom-cam") {
                 $noz = [int]($request.QueryString["nozzle"])
                 if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }

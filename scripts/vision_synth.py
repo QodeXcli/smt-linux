@@ -272,9 +272,10 @@ def _extent(sh):
     return sh[1], sh[2], 0.5 * math.hypot(sh[4], sh[5])
 
 
-def render_scene(W, H, J_px_per_mm, ref_px, shapes, bg=25.0, noise=3.0, blur=0.8, ss=4, seed=0):
+def render_scene(W, H, J_px_per_mm, ref_px, shapes, bg=25.0, noise=3.0, blur=0.8, ss=4, seed=0, raw=False):
     """Machine-mm shapes, drawn in order (later ones occlude earlier ones), seen by a camera
-    whose image moves by J px per mm: px = ref_px + J . m. Returns uint8."""
+    whose image moves by J px per mm: px = ref_px + J . m. Returns uint8 - or, with raw, the
+    float image before noise and rounding (for composing shapes rendered at different blurs)."""
     J = np.asarray(J_px_per_mm, dtype=np.float64)
     Ji = np.linalg.inv(J)
     ref = np.asarray(ref_px, dtype=np.float64)
@@ -312,7 +313,7 @@ def render_scene(W, H, J_px_per_mm, ref_px, shapes, bg=25.0, noise=3.0, blur=0.8
                 val[(a <= L / 2.0) & (b <= Wd / 2.0) & (a >= a_lo) & (a <= a_hi)] = lev
         patch = val.reshape(bh, ss, bw, ss).mean(axis=(1, 3))
         img[y0:y1, x0:x1] = gaussian_blur(patch, blur) if blur else patch
-    return to_u8(img, noise, seed)
+    return img if raw else to_u8(img, noise, seed)
 
 
 # ---------------------------------------------------------------- a simulated machine
@@ -333,7 +334,19 @@ class FakeRig:
               through Mcam (plate mm per px at the centre) with radial distortion k1.
       bottom  the nozzle tips, lit by the lower lamp. Nozzle n's tip sits at machine mm
               m = (g - g_ref) + off_n + runout_n (turned by R at k_r steps per degree) and is seen
-              at px = p_ref + J m; it is drawn while its Z is within depth_mm of its focus.
+              at px = p_ref + J m; it is drawn while its Z is within depth_mm of its focus, blurred
+              by blur + defocus_px_per_mm x |Z - focus| px (0 by default: sharp at any Z in the
+              depth, as before commit C6). Z is the commanded height, unless freeze_z() has
+              made the head board stop executing Z: the status keeps reporting what was sent.
+              R is the commanded angle, unless freeze_r() has made it stop turning a nozzle (a
+              dead or ignored R command): the frozen nozzle keeps the angle it had, and r_steps
+              keeps reporting what was sent.
+      part    (C7, set_part) a two-terminal chip held on nozzle n: its centre is the nozzle's axis
+              (the tip without runout) plus rot(turned) . v, where v is its offset at the R angle it
+              was set at and turned = (steps - base) / k_r; its angle is the set one plus turned.
+              It is drawn while |Z - (focus - T)| <= its depth, at the bottom camera's blur, and
+              occludes the tip. set_part(..., slip=(k, dv)) moves the part by dv (machine mm) once
+              the k-th R datagram to that nozzle has been applied - a part that slid on the tip.
 
     start(publish) runs one producer per camera that hands the frame on show to
     publish(cam, img, frame_num) at fps. apply() re-renders before it returns, so a frame handed
@@ -354,7 +367,11 @@ class FakeRig:
         self.nozzle_count = int(nozzle_count)
         self.z_ppm = float(z_ppm)
         self.z = {n: 0.0 for n in range(1, self.nozzle_count + 1)}      # commanded mm down
+        self.z_phys = None          # freeze_z(): the heights the nozzles really stay at
+        self.r_frozen = {}          # freeze_r(): {nozzle: the R steps it stays at}
         self.r = {n: 0 for n in range(1, self.nozzle_count + 1)}        # commanded steps, cumulative
+        self.r_ops = {n: 0 for n in range(1, self.nozzle_count + 1)}    # R datagrams applied (slip trigger)
+        self.part = {}              # set_part(): {nozzle: the held part's model}
         self.z_homed = True
         self.z_unhomed = []
         self.lights = {"upper": 0, "lower": 0}
@@ -381,7 +398,10 @@ class FakeRig:
         self._render("top")
 
     def set_bottom(self, W, H, J, p_ref, offsets=None, focus_mm=6.0, depth_mm=0.15, runout_mm=None, k_r=17.778,
-                   od=0.40, bore=0.15, level=180.0, bg=30.0, noise=2.0, blur=0.8, ss=2, fps=30.0):
+                   od=0.40, bore=0.15, level=180.0, bg=30.0, noise=2.0, blur=0.8, ss=2, fps=30.0, defocus_px_per_mm=0.0):
+        """The bottom camera and the nozzle tips over it. offsets {n: machine mm of nozzle n's
+        axis}; focus_mm one depth for all, or {n: depth}; runout_mm {n: the tip's offset from its
+        axis at R = 0}; defocus_px_per_mm the blur a tip gains per mm away from its focus."""
         offsets = offsets or {1: (0.0, 0.0)}
         self.bottom = {"W": int(W), "H": int(H), "J": np.asarray(J, dtype=np.float64),
                        "p_ref": np.asarray(p_ref, dtype=np.float64),
@@ -391,8 +411,57 @@ class FakeRig:
                        "runout": {int(n): np.asarray(v, dtype=np.float64) for n, v in (runout_mm or {}).items()},
                        "depth": float(depth_mm), "k_r": float(k_r), "od": float(od), "bore": float(bore),
                        "level": float(level), "bg": float(bg), "noise": float(noise), "blur": float(blur),
-                       "ss": int(ss), "fps": float(fps)}
+                       "ss": int(ss), "fps": float(fps), "defocus": float(defocus_px_per_mm)}
         self._render("bottom")
+
+    def freeze_z(self):
+        """The head board stops executing Z (a lost datagram, a board that hangs): every nozzle
+        stays where it is now, while z - what the status reports - keeps following the commands."""
+        with self.lock:
+            self.z_phys = dict(self.z)
+        self._render("bottom")
+
+    def freeze_r(self, nozzles=None):
+        """The head board stops turning R for the listed nozzles (all of them when none is given):
+        each keeps the angle it has now, while r - what the status reports - keeps following the
+        commands. A nozzle that does not turn its tip describes no circle about its axis."""
+        with self.lock:
+            for n in (sorted(self.r) if nozzles is None else nozzles):
+                self.r_frozen[int(n)] = self.r[int(n)]
+        self._render("bottom")
+
+    def set_part(self, n, v0_mm=(0.0, 0.0), theta0_deg=0.0, T_mm=0.23, L=0.60, W=0.30, term=0.15, body=120.0,
+                 term_level=235.0, depth_mm=0.15, tombstone=False, slip=None):
+        """A two-terminal chip (0201 by default) held on nozzle n, set at the R angle the nozzle has
+        now. v0_mm: its centre's offset from the nozzle axis at that angle; theta0_deg its machine
+        angle there; T_mm the part's thickness (the nozzle's focus less T is where it sits in focus);
+        depth_mm how far from that height it still reads sharp. tombstone: the chip on one end (the
+        camera sees one terminal). slip: None, or (k, (dx, dy)) - after the k-th R datagram to this
+        nozzle, the part moves by (dx, dy) mm on the tip."""
+        with self.lock:
+            self.part[int(n)] = {"v0": np.asarray(v0_mm, dtype=np.float64), "theta0": float(theta0_deg),
+                                 "base": int(self.r[int(n)]), "T": float(T_mm), "L": float(L), "W": float(W),
+                                 "term": float(term), "body": float(body), "term_level": float(term_level),
+                                 "depth": float(depth_mm), "tombstone": bool(tombstone),
+                                 "slip": None if slip is None else (int(slip[0]), np.asarray(slip[1], dtype=np.float64))}
+        self._render("bottom")
+
+    def clear_part(self, n):
+        """The nozzle lets go: nothing is held."""
+        with self.lock:
+            self.part.pop(int(n), None)
+        self._render("bottom")
+
+    def part_pose(self, n):
+        """The held part's machine state now: (centre mm, angle deg), or None when nothing is held.
+        The centre is the nozzle axis with the gantry physically where it is, plus rot(turned) . v."""
+        pt = self.part.get(int(n))
+        if pt is None:
+            return None
+        steps = self.r_frozen[n] if n in self.r_frozen else self.r[n]
+        turned = (steps - pt["base"]) / self.bottom["k_r"]
+        axis = np.asarray(self.phys, dtype=np.float64) - self.g_ref + self.bottom["off"][n]
+        return axis + rot(turned) @ pt["v0"], pt["theta0"] + turned
 
     def move_plate(self, dx, dy):
         """The plate slides on the table by (dx, dy) plate mm (a knock; nothing commanded it)."""
@@ -418,7 +487,8 @@ class FakeRig:
         m = np.asarray(g, dtype=np.float64) - self.g_ref + b["off"][n]
         ro = b["runout"].get(n)
         if ro is not None:
-            m = m + rot(self.r[n] / b["k_r"]) @ ro
+            steps = self.r_frozen[n] if n in self.r_frozen else self.r[n]
+            m = m + rot(steps / b["k_r"]) @ ro
         return m
 
     def tip_px(self, n, g):
@@ -440,14 +510,39 @@ class FakeRig:
         elif cam == "bottom" and self.bottom is not None:
             b = self.bottom
             seed = 2000 + self.renders["bottom"]
-            shapes, blur = [], b["blur"]
+            groups = {}         # blur -> the tips drawn at it
+            zs = self.z if self.z_phys is None else self.z_phys
             if self.lights["lower"]:
                 for n in sorted(b["off"]):
-                    dz = abs(self.z.get(n, 0.0) - b["focus"].get(n, 0.0))
+                    dz = abs(zs.get(n, 0.0) - b["focus"].get(n, 0.0))
                     if dz <= b["depth"]:
-                        shapes += tip_shapes(self.tip_mm(n, self.phys), od=b["od"], bore=b["bore"], level=b["level"])
-            img = render_scene(b["W"], b["H"], b["J"], b["p_ref"], shapes, bg=b["bg"], noise=b["noise"], blur=blur,
-                               ss=b["ss"], seed=seed)
+                        blur = round(b["blur"] + b["defocus"] * dz, 6)
+                        groups.setdefault(blur, []).extend(
+                            tip_shapes(self.tip_mm(n, self.phys), od=b["od"], bore=b["bore"], level=b["level"]))
+                for n in sorted(self.part):
+                    pt = self.part[n]
+                    if n not in b["focus"] or n not in b["off"]:
+                        continue
+                    dz = abs(zs.get(n, 0.0) - (b["focus"][n] - pt["T"]))
+                    if dz > pt["depth"]:
+                        continue
+                    centre, ang = self.part_pose(n)
+                    if pt["tombstone"]:
+                        shapes = tombstone_shapes(centre, ang, W=pt["W"], T=pt["T"], level=pt["term_level"])
+                    else:
+                        shapes = chip_shapes(centre, ang, L=pt["L"], W=pt["W"], term=pt["term"], body=pt["body"],
+                                             term_level=pt["term_level"])
+                    groups.setdefault(round(b["blur"], 6), []).extend(shapes)
+            if len(groups) <= 1:
+                blur, shapes = next(iter(groups.items())) if groups else (b["blur"], [])
+                img = render_scene(b["W"], b["H"], b["J"], b["p_ref"], shapes, bg=b["bg"], noise=b["noise"], blur=blur,
+                                   ss=b["ss"], seed=seed)
+            else:
+                acc = np.full((b["H"], b["W"]), b["bg"])
+                for blur, shapes in groups.items():
+                    acc += render_scene(b["W"], b["H"], b["J"], b["p_ref"], shapes, bg=b["bg"], noise=0.0, blur=blur,
+                                        ss=b["ss"], seed=seed, raw=True) - b["bg"]
+                img = to_u8(acc, b["noise"], seed)
         else:
             return
         with self.lock:
@@ -489,7 +584,12 @@ class FakeRig:
             self.z[int(op["nozzle"])] = float(op["mm"])
             self._render("bottom")
         elif kind == "r":
-            self.r[int(op["nozzle"])] += int(op["steps"])
+            n = int(op["nozzle"])
+            self.r[n] += int(op["steps"])
+            self.r_ops[n] += 1
+            pt = self.part.get(n)
+            if pt is not None and pt["slip"] is not None and self.r_ops[n] == pt["slip"][0]:
+                pt["v0"] = pt["v0"] + pt["slip"][1]
             self._render("bottom")
         elif kind == "light":
             self.lights[op["cam"]] = 1 if op.get("state") else 0

@@ -753,7 +753,10 @@ Check ($ruleAt -gt $firstRuleAt -and $ruleAt -lt $busyAt -and $firstRuleAt -gt 0
 # journal track had reached 6 with a head_reports_unheard rule that the merge removed in favour of board_reports_unbound, and a
 # merged version must end above both sides' values, so a database stored under either is re-classified. The pin moved from 12 to 13
 # and is as exact as before (scripts/test_journal_store.py pins the same 13).
-Check ($jsText -match 'CLASSIFIER_VERSION = 13\b') "(14) the classifier is at version 13: 12 was where the cycle_data rule was added, and the merge with the journal track made it 13"
+# Merge of the 0201 track: its head_reports rule (version 5 on that track, a third name for the same condition) was removed in favour
+# of board_reports_unbound too, and the version had to end above both sides' values again (13 and 5), so it is 14. The pin moved from
+# 13 to 14 and is as exact as before (scripts/test_journal_store.py pins the same 14).
+Check ($jsText -match 'CLASSIFIER_VERSION = 14\b') "(14) the classifier is at version 14: 12 was where the cycle_data rule was added, the merge with the journal track made it 13, and the merge with the 0201 track made it 14"
 Check ($jvText.Contains('("feeders.json", None)') -and $jvText.Contains('("cycle.json", None)')) "(14) journal_service.py watches feeders.json and cycle.json as whole files"
 
 # =====================================================================================================================

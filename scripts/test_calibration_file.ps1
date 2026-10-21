@@ -509,5 +509,28 @@ if ($fa -and $fa.Calendar -is [Globalization.PersianCalendar]) {
     "SKIP the fa-IR date check (no ICU cultures in this run)"
 }
 
+# --- the standing residuals are named where a nozzle is lowered or its offsets written (C6) -------
+# The page's automatic write (apply-offsets) and move-to-bottom-cam, which lowers a calibrated nozzle
+# on its own, each carry the standing residuals in the comment directly above the route (plan0201
+# section 8). A comment is no control, but a reworded or dropped residual should fail here, not go
+# unseen. The comment is the run of # lines immediately above the route's if statement.
+$serverText = [System.IO.File]::ReadAllText($Server)
+function Get-RouteComment([string]$routePath) {
+    $routeIf = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -like "`$urlPath -eq `"$routePath`"*" }, $true) | Select-Object -First 1
+    if (-not $routeIf) { return "" }
+    $before = $serverText.Substring(0, $routeIf.Extent.StartOffset) -split "`n"
+    $lines = @()
+    for ($i = $before.Count - 2; $i -ge 0 -and $before[$i].TrimStart().StartsWith("#"); $i--) { $lines = @($before[$i].Trim()) + $lines }
+    return ($lines -join " ")
+}
+$residualWords = "single-channel", "needs a person", "EDM", "guard interlock", "travel limit", "racking", "acknowledges", "106r"
+foreach ($routePath in "/api/calibration/apply-offsets", "/api/calibration/move-to-bottom-cam") {
+    $routeComment = Get-RouteComment $routePath
+    $lacking = @($residualWords | Where-Object { $routeComment -notlike "*$_*" })
+    $lackText = ""
+    if ($lacking.Count) { $lackText = " (lacks: " + ($lacking -join ", ") + ")" }
+    Check ($routeComment.Length -gt 0 -and $lacking.Count -eq 0) ("the comment above $routePath names every standing residual" + $lackText)
+}
+
 Remove-Item -Recurse -Force $dir
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

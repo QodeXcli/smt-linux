@@ -673,6 +673,84 @@
       *, *::before, *::after { transition-duration: 0.01ms !important; animation-duration: 0.01ms !important; }
     }
   </style>
+  <style id="journalStyles">
+    /* =================================================================================
+       Records hub (journal plan step 9): tab 9's views, the header chips and the journal's
+       banners. Its own block, on the page's tokens, so the other tabs' rules stay as they were.
+       ================================================================================= */
+    /* `hidden` loses to a class that sets display, so these say it again. */
+    .j-badge[hidden], .j-banners[hidden], .j-view[hidden], .j-custom[hidden], #jNoteForm[hidden], #jMore[hidden] { display: none !important; }
+    button.badge.j-badge { font-weight: 600; font-family: var(--sans); min-height: 0; cursor: pointer; }
+    button.badge.j-badge-stop { color: var(--text); border-color: rgba(248, 81, 73, .45); }
+    button.badge.j-badge-stop .num { color: var(--bad); font-weight: 700; }
+    button.badge.j-badge-warn { color: var(--warn); border-color: var(--warn); background: var(--warn-soft); }
+    .j-banners {
+      display: flex; flex-direction: column; gap: var(--sp-2);
+      padding: var(--sp-3) var(--sp-5);
+      background: var(--warn-soft);
+      border-top: 1px solid var(--warn);
+      max-height: 40vh; overflow-y: auto;
+    }
+    .j-banners-hd { display: flex; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
+    .j-banners-hd b { color: var(--warn); }
+    .j-banner { font-size: 12.5px; line-height: 1.75; border-inline-start: 3px solid var(--warn); padding-inline-start: var(--sp-3); }
+    .j-banner.j-urgent { border-inline-start-color: var(--bad); }
+    .j-banner small { display: block; color: var(--dim); font-size: 11px; }
+
+    .j-seg { display: flex; flex-wrap: wrap; gap: 4px; }
+    .j-seg button { min-height: 34px; padding: 5px 11px; }
+    .j-seg button[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+    .j-hub { padding: var(--sp-3) var(--sp-4); }
+    .j-view { display: flex; flex-direction: column; gap: 16px; }
+    .j-search { min-width: 260px; flex: 1; max-width: 520px; }
+    .j-note-text { width: 100%; font-family: var(--sans); font-size: 13px; resize: vertical; }
+    a.btn {
+      display: inline-flex; align-items: center; gap: 6px; text-decoration: none;
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: var(--radius-md); padding: 7px 12px; font-size: 12.5px; font-weight: 600;
+    }
+    a.btn:hover { border-color: var(--accent); }
+
+    .j-list { display: flex; flex-direction: column; border: 1px solid var(--hair); border-radius: var(--radius-sm); }
+    .j-row {
+      display: grid; grid-template-columns: 158px minmax(0, 1fr) auto; gap: var(--sp-2) var(--sp-4);
+      padding: var(--sp-2) var(--sp-3); border-bottom: 1px solid var(--hair);
+      border-inline-start: 3px solid transparent; align-items: start;
+    }
+    .j-row:last-child { border-bottom: none; }
+    .j-row.j-stop { border-inline-start-color: var(--bad); background: var(--bad-soft); }
+    .j-row.j-refusal { border-inline-start-color: var(--warn); background: var(--warn-soft); }
+    .j-row.j-warning { border-inline-start-color: var(--warn); }
+    .j-time { font-family: var(--mono); font-size: 12px; color: var(--dim); direction: ltr; unicode-bidi: isolate; text-align: right; }
+    .j-title { font-size: 13px; }
+    .j-title .j-cause { color: var(--dim); font-weight: 500; }
+    .j-row.j-stop .j-title b { color: var(--bad); }
+    .j-row.j-refusal .j-title b { color: var(--warn); }
+    .j-fa { font-size: 12.5px; line-height: 1.7; margin-top: 2px; }
+    .j-srv {
+      display: block; margin-top: 2px; font-family: var(--mono); font-size: 11px; color: var(--dim);
+      direction: ltr; unicode-bidi: isolate; text-align: left; overflow-wrap: anywhere;
+    }
+    .j-subj { font-family: var(--mono); font-size: 11px; color: var(--dim); direction: ltr; unicode-bidi: isolate; margin-inline-start: var(--sp-2); }
+    .j-acts { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+    .j-acts button { min-height: 28px; padding: 3px 8px; font-size: 11.5px; }
+    .j-det, .j-before { grid-column: 1 / -1; }
+    .j-det pre {
+      margin: 0; padding: var(--sp-2) var(--sp-3); background: #090d13; border: 1px solid var(--hair);
+      border-radius: var(--radius-sm); font-family: var(--mono); font-size: 11px; direction: ltr; text-align: left;
+      white-space: pre-wrap; overflow-wrap: anywhere; max-height: 320px; overflow: auto;
+    }
+    .j-before { border: 1px dashed var(--border); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    .j-before-row { display: grid; grid-template-columns: 158px minmax(0, 1fr); gap: var(--sp-4); font-size: 12px; }
+    .j-before-row.j-self { color: var(--bad); font-weight: 600; }
+    .j-empty { padding: var(--sp-4); color: var(--dim); font-size: 12.5px; line-height: 1.7; }
+    .j-steps { padding-inline-start: 22px; font-size: 12.5px; line-height: 1.9; }
+    @media (max-width: 760px) {
+      .j-row, .j-before-row { grid-template-columns: 1fr; }
+      .j-acts { justify-content: flex-start; }
+      .j-search { min-width: 0; width: 100%; }
+    }
+  </style>
 </head>
 <body>
 
@@ -696,6 +774,19 @@
       <div class="badge"><span class="dot" id="dotCam"></span><b>دوربین‌ها:</b> <span id="camStatusText">آنلاین (Top/Bottom)</span></div>
       <div class="badge"><span class="dot" id="dotHead"></span><b>هد:</b> :2000</div>
       <div class="badge"><span class="dot" id="dotGantry"></span><b>فیدر:</b> :1000</div>
+      <!-- The journal (journal plan step 9): today's stops as the record has them, and a chip
+           that shows only when the record itself has a problem. Both are a RECORD, not a safety
+           function: they stop nothing, prevent nothing, detect nothing in time and disable no
+           button. The standing residuals are unchanged: a single-channel E-stop that needs a
+           person; no external device monitoring (EDM); no guard interlock; no controller- or
+           drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+           acknowledge nothing; no software stop reaches the head board's Z lifts or rotations,
+           and the effect of 106r on a Z lift is unproven. Pressing the E-stop is not recorded:
+           its input is wired to no controller. -->
+      <button type="button" class="badge j-badge j-badge-stop" id="jStopChip" hidden onclick="journalOpenStops()"
+              title="توقف‌های امروز (به وقت تهران) از روی سوابق. با زدن آن فهرست همین توقف‌ها باز می‌شود.">🛑 <span class="num" id="jStopN">0</span> توقف امروز</button>
+      <button type="button" class="badge j-badge j-badge-warn" id="jWarnChip" hidden onclick="journalToggleBanners()"
+              aria-expanded="false" aria-controls="jBanners" title="ثبت سوابق مشکلی دارد. با زدن آن، علت و راه رفعش نشان داده می‌شود.">⚠ ثبت سوابق <span class="num" id="jWarnN"></span></button>
     </div>
 
     <!-- Right Controls -->
@@ -709,6 +800,18 @@
     </div>
   </div>
 
+  <!-- The journal's banners (journal plan step 9). Each says why it is shown and what clears it.
+       None disables a button or refuses a command, and none stops anything: the journal is a
+       record, not a safety function (see the comment over the chips above for the residuals). -->
+  <div id="jBanners" class="j-banners" hidden role="status" aria-live="polite">
+    <div class="j-banners-hd">
+      <b>⚠ ثبت سوابق</b>
+      <span class="note">این پیغام‌ها از ثبت سوابق می‌آیند. هیچ‌کدام دکمه‌ای را غیرفعال نمی‌کند و هیچ‌کدام دستگاه را متوقف نمی‌کند.</span>
+      <button type="button" class="btn btn-quiet btn-xs toolbar-end" onclick="journalCloseBanners()">بستن</button>
+    </div>
+    <div id="jBannerList" class="stack"></div>
+  </div>
+
   <!-- Tab Bar -->
   <div class="tabs-bar">
     <!-- Short labels so all nine fit at 1280 px; the long name is the tooltip. -->
@@ -720,7 +823,7 @@
     <button class="tab-btn" onclick="setTab('alignment')" title="تطابق قطعه و جهت نازل (Component Alignment)">🔄 جهت قطعه</button>
     <button class="tab-btn" onclick="setTab('feeders')" title="۸۰ فیدر و کانوایر (Feeders & Conveyor)">📦 فیدر و کانوایر</button>
     <button class="tab-btn" onclick="setTab('runner')" title="اجرای خودکار چیدمان (Job Runner)">⚡ اجرای خودکار</button>
-    <button class="tab-btn" onclick="setTab('evidence')" title="سوابق و تصویر هر قطعه (Traceability)">🗂️ سوابق</button>
+    <button class="tab-btn" id="tabBtnEvidence" onclick="setTab('evidence')" title="سوابق و تصویر هر قطعه (Traceability)">🗂️ سوابق</button>
   </div>
 </header>
 
@@ -1656,8 +1759,119 @@
     </div>
   </div>
 
-  <!-- ======================= TRACEABILITY / PLACEMENT IMAGES ======================= -->
+  <!-- ======================= RECORDS HUB (journal plan step 9) ======================= -->
+  <!-- Tab 9 is the records hub: seven views over the journal (journal_service.py on
+       127.0.0.1:8083) and the camera service's image archive. Step 9 builds «📒 رویدادها» and
+       «💾 پشتیبان و سلامت سوابق»; the image archive moved under «📸 عکس قطعه‌ها» unchanged; the
+       other four views come with step 10 and say so.
+       ⚠ The journal is a RECORD, not a safety function: it stops nothing, prevents nothing and
+       detects nothing in time, and nothing here disables a button or refuses a command. The
+       standing residuals are unchanged: a single-channel E-stop that needs a person; no external
+       device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+       racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; no software stop
+       reaches the head board's Z lifts or rotations, and the effect of 106r on a Z lift is
+       unproven. Pressing the E-stop is not recorded: its input is wired to no controller. -->
   <div class="view-panel" id="tab-evidence">
+    <div class="card j-hub">
+      <div class="j-seg" id="jViews" role="group" aria-label="بخش‌های سوابق">
+        <button type="button" data-jview="events" aria-pressed="true" onclick="journalSetView('events')">📒 رویدادها</button>
+        <button type="button" data-jview="production" aria-pressed="false" onclick="journalSetView('production')">🏭 تولید</button>
+        <button type="button" data-jview="maintenance" aria-pressed="false" onclick="journalSetView('maintenance')">🔧 نگهداری</button>
+        <button type="button" data-jview="measurements" aria-pressed="false" onclick="journalSetView('measurements')">📏 اندازه‌گیری‌ها</button>
+        <button type="button" data-jview="settings" aria-pressed="false" onclick="journalSetView('settings')">🎯 تنظیمات و کالیبراسیون</button>
+        <button type="button" data-jview="photos" aria-pressed="false" onclick="journalSetView('photos')">📸 عکس قطعه‌ها</button>
+        <button type="button" data-jview="health" aria-pressed="false" onclick="journalSetView('health')">💾 پشتیبان و سلامت سوابق</button>
+      </div>
+    </div>
+
+    <!-- «📒 رویدادها»: the journal's events, newest first. -->
+    <div class="j-view" id="jView-events">
+      <div class="card">
+        <div class="card-hd">
+          <h2>📒 رویدادها</h2>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="journalNoteOpen()">✍ یادداشت</button>
+            <a class="btn" id="jCsv" href="http://localhost:8083/api/export.csv?view=events" target="_blank" rel="noopener"
+               title="همین فهرست با همین بازه و فیلترها، به صورت فایل CSV که Excel باز می‌کند. در زبانهٔ تازه باز می‌شود.">⬇ خروجی Excel (CSV)</a>
+            <button type="button" class="btn" onclick="journalReload()">↻ بازخوانی</button>
+          </div>
+        </div>
+        <div class="warn-note" id="jSafetyNote">این فهرست سابقه است، نه سامانهٔ ایمنی: چیزی را متوقف نمی‌کند، جلوی چیزی را نمی‌گیرد و چیزی را به‌موقع تشخیص نمی‌دهد. تنها توقفی که به هر سه کنترلر می‌رسد کلید E-Stop است؛ تک‌کاناله است و یک نفر باید آن را بزند. پایش دستگاه خارجی (EDM)، قفل درِ محافظ و حد حرکتی اجباری وجود ندارد، کج‌شدن گانتری تشخیص داده نمی‌شود و توقف نرم‌افزاری به Z و چرخش نازل‌ها نمی‌رسد. فشردن E-Stop اینجا ثبت نمی‌شود، چون ورودی آن به هیچ کنترلری وصل نشده است.</div>
+
+        <div class="sub" id="jNoteForm" hidden>
+          <b>✍ یادداشت تازه</b>
+          <div class="note">یادداشت با ساعت همین لحظه در سوابق ثبت می‌شود و بعداً پاک یا ویرایش نمی‌شود. اگر سرویس سوابق الان جواب ندهد، این صفحه یادداشت را نگه می‌دارد و بعداً می‌فرستد.</div>
+          <textarea id="jNoteText" class="fi j-note-text" rows="3" maxlength="4000" placeholder="مثلاً: نوار فیدر ۱۷ عوض شد."></textarea>
+          <div class="toolbar">
+            <div class="field"><label class="fl" for="jNoteSubject">دربارهٔ (اختیاری)</label>
+              <input id="jNoteSubject" class="fi num" style="width:140px" maxlength="40" placeholder="nozzle:3 یا feeder:17"></div>
+            <button type="button" class="btn btn-primary" onclick="journalNoteSend()">ثبت یادداشت</button>
+            <button type="button" class="btn btn-quiet" onclick="journalNoteOpen(false)">انصراف</button>
+            <span class="note" id="jNoteStatus"></span>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <span class="group-cap">بازه:</span>
+          <div class="j-seg" id="jRanges" role="group" aria-label="بازهٔ زمانی">
+            <button type="button" data-range="shift" aria-pressed="false" onclick="journalSetRange('shift')">این شیفت</button>
+            <button type="button" data-range="today" aria-pressed="true" onclick="journalSetRange('today')">امروز</button>
+            <button type="button" data-range="yesterday" aria-pressed="false" onclick="journalSetRange('yesterday')">دیروز</button>
+            <button type="button" data-range="7d" aria-pressed="false" onclick="journalSetRange('7d')">۷ روز</button>
+            <button type="button" data-range="custom" aria-pressed="false" onclick="journalSetRange('custom')">بازه…</button>
+          </div>
+          <span class="toolbar j-custom" id="jCustom" hidden>
+            <label class="fl" for="jFrom">از روز</label><input id="jFrom" class="fi" type="date">
+            <label class="fl" for="jTo">تا روز</label><input id="jTo" class="fi" type="date">
+            <button type="button" class="btn btn-sm" onclick="journalApplyCustom()">نمایش</button>
+          </span>
+          <span class="note" id="jRangeText"></span>
+        </div>
+        <div class="chips" id="jCats" role="group" aria-label="دسته‌ها"></div>
+        <div class="toolbar">
+          <input id="jQ" class="fi j-search" type="search" maxlength="200" placeholder="جستجو (فارسی یا انگلیسی)"
+                 oninput="journalSearchChanged()" onkeydown="if (event.key === 'Enter') journalSearchNow()">
+          <span class="note" id="jStatus"></span>
+        </div>
+        <div id="jList" class="j-list"></div>
+        <div class="toolbar"><button type="button" class="btn" id="jMore" hidden onclick="journalMore()">بیشتر…</button></div>
+      </div>
+    </div>
+
+    <!-- Step 10 builds these four. Until then each says what is recorded and where it shows. -->
+    <div class="j-view" id="jView-production" hidden>
+      <div class="card">
+        <div class="card-hd"><h2>🏭 تولید</h2></div>
+        <div class="note">جدول تولید به تفکیک روز و شیفت هنوز ساخته نشده است. هر اجرایی که تا آخر برود همین حالا در سوابق ثبت می‌شود و در «📒 رویدادها» با فیلتر «🏭 اجرا و تولید» دیده می‌شود.</div>
+        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('run')">نمایش اجراها در «📒 رویدادها»</button></div>
+      </div>
+    </div>
+    <div class="j-view" id="jView-maintenance" hidden>
+      <div class="card">
+        <div class="card-hd"><h2>🔧 نگهداری</h2></div>
+        <div class="note">جدول شمارنده‌های نگهداری هنوز ساخته نشده است. سرور همین حالا فرمان‌هایی را که می‌فرستد می‌شمارد و هر ۱۰ ثانیه در سوابق می‌نویسد. این شمارنده‌ها فرمان‌های فرستاده‌شده را می‌شمارند، نه کارهای انجام‌شده را: بردها چیزی را تأیید نمی‌کنند و سنسور وکیوم خوانده نمی‌شود.</div>
+        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('maintenance')">نمایش در «📒 رویدادها»</button></div>
+      </div>
+    </div>
+    <div class="j-view" id="jView-measurements" hidden>
+      <div class="card">
+        <div class="card-hd"><h2>📏 اندازه‌گیری‌ها</h2></div>
+        <div class="note">فهرست اندازه‌گیری‌ها هنوز ساخته نشده است، و تست دقت و تست لنگی شفت هنوز در سوابق ثبت نمی‌شوند: سابقهٔ تست دقت فعلاً فقط در همین مرورگر، در زبانهٔ «🎮 حرکت و سرعت»، نگه داشته می‌شود. Home گانتری همین حالا ثبت می‌شود و در «📒 رویدادها» با فیلتر «⟲ ریست و Home» دیده می‌شود.</div>
+        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('homing')">نمایش Homeها در «📒 رویدادها»</button></div>
+      </div>
+    </div>
+    <div class="j-view" id="jView-settings" hidden>
+      <div class="card">
+        <div class="card-hd"><h2>🎯 تنظیمات و کالیبراسیون</h2></div>
+        <div class="note">تاریخچهٔ آفست نازل‌ها، کالیبراسیون دوربین‌ها و تنظیمات دستگاه هنوز ساخته نشده است. هر تغییر فایل‌های تنظیمات و کالیبراسیون همین حالا ثبت می‌شود و در «📒 رویدادها» با فیلتر «🛠 تنظیمات و کالیبراسیون» دیده می‌شود.</div>
+        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('config')">نمایش تغییرها در «📒 رویدادها»</button></div>
+      </div>
+    </div>
+
+    <!-- ======================= TRACEABILITY / PLACEMENT IMAGES ======================= -->
+    <!-- «📸 عکس قطعه‌ها»: the camera service's image archive, moved here unchanged (plus the
+         calibration kind and outcome). -->
+    <div class="j-view" id="jView-photos" hidden>
     <div class="card">
       <div class="card-hd">
         <h2>سوابق و تصویر هر قطعه</h2>
@@ -1688,12 +1902,14 @@
             <option value="pre_place">قبل از نصب</option>
             <option value="post_place">بعد از نصب</option>
             <option value="nozzle_check">بازبینی نازل</option>
+            <option value="calibration">کالیبراسیون</option>
             <option value="manual">دستی</option>
           </select></div>
         <div class="field"><label class="fl">نتیجه</label>
           <select id="evOutcome" class="fi" onchange="loadEvidence()">
             <option value="">همه</option><option value="ok">موفق</option>
             <option value="reject">ردشده</option><option value="abort">متوقف‌شده</option>
+            <option value="calibration">کالیبراسیون</option>
           </select></div>
         <div class="field"><label class="fl">رفرنس قطعه</label><input id="evRefdes" class="fi" style="width:110px" placeholder="R47" onchange="loadEvidence()"></div>
         <div class="field"><label class="fl">نازل</label><input id="evNozzle" class="fi" style="width:70px" placeholder="3" onchange="loadEvidence()"></div>
@@ -1705,6 +1921,54 @@
       <div id="evGrid" class="thumb-grid"></div>
       <div class="note" id="evEmpty" style="display:none">هنوز عکسی ثبت نشده. دکمه‌های بالا یک عکس دستی ثبت می‌کنند؛
         وقتی چرخهٔ خودکار برداشت‌ونصب راه بیفتد، هر برداشت خودش یک رکورد می‌سازد.</div>
+    </div>
+    </div>
+
+    <!-- «💾 پشتیبان و سلامت سوابق»: the journal service's health, its backups, the warnings and
+         how to restore by hand. A backup reads files only and moves nothing. -->
+    <div class="j-view" id="jView-health" hidden>
+      <div class="card">
+        <div class="card-hd">
+          <h2>💾 پشتیبان و سلامت سوابق</h2>
+          <div class="toolbar">
+            <button type="button" class="btn btn-primary" id="jBackupBtn" onclick="journalBackupNow()">💾 پشتیبان‌گیری الان</button>
+            <button type="button" class="btn" onclick="journalPollTick(true)">↻ بازخوانی</button>
+          </div>
+        </div>
+        <div class="note">پشتیبان‌گیری فقط از بانک سوابق و فایل‌های تنظیمات کپی می‌گیرد؛ به دستگاه هیچ فرمانی نمی‌فرستد و هیچ چیزی را حرکت نمی‌دهد.</div>
+        <div class="note" id="jHealthState"></div>
+        <div class="stats" id="jHealthStats"></div>
+        <div class="note" id="jBackupResult" role="status" aria-live="polite"></div>
+        <div class="sub">
+          <b>هشدارهای ثبت سوابق</b>
+          <div id="jHealthWarnings" class="stack"></div>
+        </div>
+        <div class="sub">
+          <b>صف همین صفحه</b>
+          <div class="note">یادداشت‌ها و رویدادهای این صفحه اول در حافظهٔ همین مرورگر نگه داشته می‌شوند و هر ۳۰ ثانیه دوباره فرستاده می‌شوند تا سرویس سوابق آن‌ها را بپذیرد.</div>
+          <div id="jOutboxInfo" class="note"></div>
+          <div class="toolbar">
+            <button type="button" class="btn btn-sm" onclick="journalFlush()">ارسال دوباره الان</button>
+            <button type="button" class="btn btn-sm btn-quiet" onclick="journalOutboxClearCounts()">صفر کردن شمارش</button>
+          </div>
+        </div>
+        <div class="sub">
+          <b>پوشهٔ پشتیبان‌ها</b>
+          <div class="num" id="jBackupDir">—</div>
+          <div class="note">تا وقتی SMT Studio باز است، تقریباً هر روز یک پشتیبان سالم و بررسی‌شده خودکار گرفته می‌شود. از ۱۴ روز آخر هر روز یکی و از ۱۲ ماه آخر هر ماه یکی نگه داشته می‌شود.</div>
+        </div>
+        <details class="adv">
+          <summary>بازگرداندن سوابق با دست</summary>
+          <div class="adv-body">
+            <ol class="j-steps">
+              <li>SMT Studio را ببندید تا سرویس سوابق هم بسته شود و هیچ برنامه‌ای فایل data\smt.db را باز نگه ندارد.</li>
+              <li>یکی از این دو راه را بروید. یا یک پشتیبان سالم از پوشهٔ data\backup را روی data\smt.db کپی کنید؛ پیش از آن، فایل .sha256 کنارش را با اثر انگشت خود فایل مقایسه کنید، و فایل‌های smt.db-wal و smt.db-shm را از پوشهٔ data بیرون ببرید، وگرنه روی نسخهٔ کپی‌شده اعمال می‌شوند. یا در پوشهٔ برنامه دستور <span class="num">python journal_store.py --rebuild</span> را اجرا کنید تا بانک از نو از همهٔ فایل‌های data\spool ساخته شود؛ فایل قبلی با نام smt.db.before-rebuild-… نگه داشته می‌شود.</li>
+              <li>SMT Studio را دوباره باز کنید. سرویس سوابق هر رویدادی را که بعد از نسخهٔ برگردانده‌شده در data\spool آمده است دوباره می‌خواند.</li>
+              <li>پوشهٔ data\spool را هیچ‌وقت پاک نکنید: خود سابقه همان است و بانک هر بار از روی آن دوباره ساخته می‌شود.</li>
+            </ol>
+          </div>
+        </details>
+      </div>
     </div>
   </div>
 
@@ -1758,7 +2022,7 @@ function setTab(name) {
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') loadCalibrationData();
-  if (name === 'evidence') loadEvidence();
+  if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
   if (name === 'runner') { updateProgress(); loadProductionStats(); }
 }
 
@@ -1927,13 +2191,23 @@ async function sensorCheckAll() {
 // Base URL kept in one place here; the older panels still hard-code it, which is listed
 // in the UI review in docs/OPERATOR-UI-REVIEW.md.
 const CAM = 'http://localhost:8082';
+// The journal service (journal_service.py), the records hub's source (journal plan step 9). A
+// different port from this page's server, so its requests never take one of the six connections
+// STOP needs to this server (see "STOP never waits behind this page's own requests").
+const JOURNAL = 'http://localhost:8083';
 
 const EV_KIND_FA = {
   pick_verify: 'تأیید برداشت', pick_reject: 'قطعهٔ ردشده', board_fiducial: 'مارک برد',
   pre_place: 'قبل از نصب', post_place: 'بعد از نصب', nozzle_check: 'بازبینی نازل',
-  manual: 'دستی'
+  calibration: 'کالیبراسیون', manual: 'دستی'
 };
-const EV_OUTCOME_FA = { ok: 'موفق', reject: 'ردشده', abort: 'متوقف‌شده' };
+const EV_OUTCOME_FA = { ok: 'موفق', reject: 'ردشده', abort: 'متوقف‌شده', calibration: 'کالیبراسیون' };
+// The badge's background per outcome: ok green, calibration neutral (it is not a failure). Any other
+// outcome is shown red, as the grid always has, so an outcome this table lacks reads as a failure.
+const EV_OUTCOME_BG = { ok: '#14532d', calibration: '#334155' };
+function evOutcomeBg(o) {
+  return Object.prototype.hasOwnProperty.call(EV_OUTCOME_BG, o) ? EV_OUTCOME_BG[o] : '#7f1d1d';
+}
 
 function evEsc(v) {
   return String(v).replace(/[&<>"']/g, c =>
@@ -1968,7 +2242,7 @@ async function loadEvidence() {
          <div style="font-size:10px;color:var(--dim)">⚠ مقیاس تأییدنشده (${r.microns_per_pixel} µm/px)</div>`
       : (r.cam === 'bottom' ? '<div style="font-size:11px;color:var(--dim)">چیزی تشخیص داده نشد</div>' : '');
     const badge = r.outcome
-      ? `<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:${r.outcome === 'ok' ? '#14532d' : '#7f1d1d'};color:#fff">${EV_OUTCOME_FA[r.outcome] || evEsc(r.outcome)}</span>`
+      ? `<span style="font-size:10px;padding:1px 5px;border-radius:4px;background:${evOutcomeBg(r.outcome)};color:#fff">${EV_OUTCOME_FA[r.outcome] || evEsc(r.outcome)}</span>`
       : '';
     const who = [r.refdes && 'قطعه ' + evEsc(r.refdes), r.nozzle && 'نازل ' + evEsc(r.nozzle),
                  r.feeder && 'فیدر ' + evEsc(r.feeder)].filter(Boolean).join(' · ');
@@ -2191,6 +2465,11 @@ function showToast(text) {
 // press is dropped like one that never came. A stop request is never aborted, by a second press
 // or anything else.
 //
+// The journal service (JOURNAL, localhost:8083) is not this server and is not on the stop path, so
+// its requests are not registered in inflightFetches: they go through serverFetch() too, into their
+// own registry, journalInflight (the journal section below), which abortServerFetches() never
+// touches. One funnel for every request the page makes; STOP and Disarm never abort a journal request.
+//
 // ⚠ None of this is a safety function. It gets the page's STOP to the server sooner; it does not
 // make a busy server act on it sooner, and it reaches nothing when the browser, the network or
 // the server has frozen. The E-stop is the only stop known to reach all three controllers. The
@@ -2207,15 +2486,22 @@ const stoppedSince = since => stopCount !== since;
 
 // fetch() to this server, registered until its body has been read (the connection is not free
 // before), so that abortServerFetches() can cancel it. read(res) turns the answer into the
-// result; a stop passes stop = true and is never registered.
-async function serverFetch(path, opts, read = res => res.json(), stop = false) {
+// result; a stop passes stop = true and is never registered. lane, when given, is
+// { registry, signal }: the request is registered in that registry instead, and cancelled when
+// signal aborts (the journal's timeout). Only journalFetch passes one.
+async function serverFetch(path, opts, read = res => res.json(), stop = false, lane = null) {
   if (stop) return read(await fetch(path, opts));
   const ctl = new AbortController();
-  inflightFetches.add(ctl);
+  const registry = lane && lane.registry ? lane.registry : inflightFetches;
+  if (lane && lane.signal) {
+    if (lane.signal.aborted) ctl.abort();
+    else lane.signal.addEventListener('abort', () => ctl.abort(), { once: true });
+  }
+  registry.add(ctl);
   try {
     return await read(await fetch(path, Object.assign({}, opts, { signal: ctl.signal })));
   } finally {
-    inflightFetches.delete(ctl);
+    registry.delete(ctl);
   }
 }
 
@@ -4943,6 +5229,1368 @@ async function boot() {
 
 window.addEventListener('resize', () => { drawRadar(); drawPCB(); drawProtractor(); });
 boot();
+
+// =====================================================================================================
+// Records hub: the journal's page (journal plan step 9)
+// -----------------------------------------------------------------------------------------------------
+// Tab 9 reads the journal service (journal_service.py, JOURNAL = localhost:8083) and shows:
+//   * «📒 رویدادها»: the events newest first, by category chip, quick range and search, paged back by
+//     «بیشتر…» on (t_ms, id), refreshed every 5 s while that view is open and the page is visible;
+//   * «💾 پشتیبان و سلامت سوابق»: the service's health, «💾 پشتیبان‌گیری الان», where the backups
+//     are and how to restore by hand;
+//   * in the header, «🛑 N توقف امروز» from /api/events/summary, and «⚠ ثبت سوابق», shown only
+//     when the server's journal block (the `journal` of the status poll this page already makes)
+//     has an error or drops, when /api/health cannot be read or has warnings, or when this page's
+//     own outbox lost or could not keep something. Both are read every 10 s while the page is
+//     visible. A new warning opens the banners under the header; «بستن» closes them until another
+//     one appears.
+// What the page writes (a note now; run and measurement events from step 10) goes through
+// journalPost: an outbox in localStorage ('smtJournalOutbox', at most 500 items, the oldest dropped
+// and counted), each item with a uid minted once, posted on load and every 30 s until the service
+// answers 200, or a permanent 4xx, after which it is set aside and counted. The service relays a page
+// event as (page, uid, 0), so an item posted twice, by a retry or by a second tab, is one row.
+//
+// Rules this section keeps:
+//   * Its Persian lives here, in tables keyed by the service's codes (JOURNAL_WARN_FA,
+//     JOURNAL_REFUSAL_FA, JOURNAL_CATEGORIES), with the same texts as journal_store.py and
+//     journal_service.py (scripts/test_page_journal.mjs compares them). The service sends a warning
+//     with its values filled into its own copy of the text; the page reads them back out against its
+//     template and shows the service's text as it came only when that does not match (a disk
+//     threshold set through the environment changes the text).
+//   * Every value put into HTML goes through esc(): in this section a ${...} holds esc(...),
+//     JOURNAL, or a name ending in Html that was built that way (the page test checks it).
+//   * Its requests go to JOURNAL only, never to this page's server, so none of them can take one of
+//     the six connections STOP needs, and none is registered with serverFetch: STOP has nothing of
+//     its to abort. A request that hangs is given up after 8 s, and no poll has two in flight.
+//   * Nothing here disables a button, refuses a command or changes what another tab does. A journal
+//     that cannot write only warns (docs/JOURNAL.md, Decisions and defaults).
+//
+// WARNING The journal is a RECORD, not a safety function: it stops nothing, prevents nothing and
+// detects nothing in time. A stop row says that software asked for a stop, never that anything
+// stopped, and «🛑 N توقف امروز» counts rows. The previous_session_armed banner is a hint from the
+// record, not a measurement of drive state. The standing residuals are unchanged: a single-channel
+// E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host);
+// racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a
+// belief; no software stop reaches the head board's Z lifts or rotations, and the effect of 106r on
+// a Z lift is unproven. Pressing the E-stop is not recorded: its input is wired to no controller,
+// and there is no E-stop event kind.
+// =====================================================================================================
+const JOURNAL_OUTBOX_KEY = 'smtJournalOutbox';
+const JOURNAL_OUTBOX_UNREADABLE_KEY = 'smtJournalOutbox.unreadable';
+const JOURNAL_BANNERS_KEY = 'smtJournalBannersClosed';
+const JOURNAL_OUTBOX_CAP = 500;
+const JOURNAL_OUTBOX_RETRY_MS = 30000;
+const JOURNAL_POLL_MS = 10000;
+const JOURNAL_EVENTS_REFRESH_MS = 5000;
+const JOURNAL_FETCH_TIMEOUT_MS = 8000;
+const JOURNAL_BACKUP_TIMEOUT_MS = 180000;
+const JOURNAL_PAGE_LIMIT = 100;
+const JOURNAL_BEFORE_MS = 60000;
+const JOURNAL_SEARCH_DEBOUNCE_MS = 400;
+const JOURNAL_FAIL_STREAK = 3;          // outbox: this many 5xx answers in a row end a pass
+const JOURNAL_TZ_MIN = 210;             // Tehran, +3:30: the journal's meta.tz_offset_min
+const JOURNAL_DAY_MS = 86400000;
+const JOURNAL_VIEWS = ['events', 'production', 'maintenance', 'measurements', 'settings', 'photos', 'health'];
+const JOURNAL_RANGES = ['shift', 'today', 'yesterday', '7d', 'custom'];
+// journal_store.DEFAULT_SHIFTS, for «این شیفت» while the service's own list cannot be read.
+const JOURNAL_DEFAULT_SHIFTS = [{ name: 'A', start: '07:00' }, { name: 'B', start: '15:00' }, { name: 'C', start: '23:00' }];
+const JOURNAL_SUBJECT_RANGES = { nozzle: [1, 12], feeder: [1, 80] };   // journal_store.SUBJECT_RANGES
+const JOURNAL_NO_T_MS = ['/api/settings', '/api/backup/now'];          // POSTs that take no t_ms
+
+// The events view's chips, in the journal's order (journal_store.CATEGORIES). /api/kinds answers
+// the same list; this one is used until it has.
+const JOURNAL_CATEGORIES = [
+  ['stop', '🛑 توقف‌ها'],
+  ['refusal', '⛔ فرمان‌های ردشده'],
+  ['arm', '🔌 ARM/DISARM'],
+  ['homing', '⟲ ریست و Home'],
+  ['zmc', '⚙ ZMC و ارتباط'],
+  ['config', '🛠 تنظیمات و کالیبراسیون'],
+  ['run', '🏭 اجرا و تولید'],
+  ['measurement', '📏 اندازه‌گیری'],
+  ['maintenance', '🔧 نگهداری'],
+  ['note', '✍ یادداشت'],
+  ['system', '💾 سیستم و سوابق'],
+];
+
+// Every warning the banners can show, keyed by code. Each says why and what clears it; none
+// disables anything. The service's codes carry its texts word for word (journal_store.WARNINGS and
+// journal_service.SERVICE_WARNINGS); spool_error and dropped are filled from the server's journal
+// block; journal_down (no answer at all) and health_refused (an answer that is not the health
+// report) are the page's own reading of /api/health; outbox_dropped, outbox_refused and
+// storage_unavailable are this page's outbox; warning_unknown stands for a code this table lacks.
+const JOURNAL_WARN_FA = {
+  journal_down: 'سرویس سوابق جواب نمی‌دهد. دستگاه کار می‌کند و سرور رویدادها را روی دیسک (data\\spool) نگه می‌دارد؛ با اجرای دوبارهٔ سرویس وارد بانک می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر نشد، وجود C:\\Python314 را بررسی کنید.',
+  spool_error: 'ثبت رویدادها روی دیسک متوقف شده: {علت}. دستگاه کار می‌کند و تا ۲۰٬۰۰۰ رویداد در حافظه نگه داشته می‌شود؛ اگر ادامه پیدا کند رویدادها از دست می‌روند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید.',
+  dropped: '{n} رویداد ثبت نشد چون صف حافظه پر شد ({از} تا {تا})؛ در فهرست «شکاف ثبت» نشان داده می‌شود.',
+  db_newer: 'بانک سوابق با نسخهٔ جدیدتری ساخته شده و این نسخه آن را تغییر نمی‌دهد؛ رویدادها روی دیسک نگه داشته می‌شوند. رفع: نسخهٔ جدیدتر را نصب کنید.',
+  db_recovered: 'بانک سوابق آسیب دیده بود و از پشتیبان {تاریخ} بازسازی شد؛ رویدادهای بعد از آن دوباره از data\\spool خوانده شدند. فایل آسیب‌دیده نگه داشته شد: {نام}.',
+  sqlite_too_old: 'نسخهٔ SQLite پایتون ({v}) قدیمی است (حداقل 3.38)؛ بانک ساخته نشد و رویدادها روی دیسک می‌مانند. رفع: پایتون را به‌روز کنید.',
+  disk_low: 'فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو.',
+  disk_critical: 'فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود.',
+  journal_not_set_up: 'ثبت سوابق در این اجرای SMT Studio راه نیفتاده است، پس رویدادها، از جمله توقف‌ها، ثبت نمی‌شوند. دستگاه کار می‌کند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  backup_stale: 'بیش از ۲ روز است پشتیبان سالمی گرفته نشده ({آخرین}، علت: {خطا}). رفع: «💾 پشتیبان‌گیری الان» را بزنید.',
+  mirror_missing: 'پوشهٔ پشتیبان دوم ({مسیر}) در دسترس نیست؛ پشتیبان فقط روی همین دیسک است. رفع: فلش یا درایو دوم را وصل کنید یا مسیر را عوض کنید.',
+  data_root_risky: 'پوشهٔ سوابق روی OneDrive یا شبکه است و بانک ممکن است خراب شود. رفع: SMT_DATA_ROOT را روی یک پوشهٔ محلی مثل C:\\SMT-Data بگذارید.',
+  tz_mismatch: 'منطقهٔ زمانی ویندوز تهران (+۳:۳۰) نیست؛ ساعت ویندوز را بررسی کنید.',
+  previous_session_armed: 'جلسهٔ قبلی نرم‌افزار در حالت ARM تمام شد و DISARM شدنش ثبت نشده است؛ ممکن است درایوهای گانتری هنوز فعال باشند. پیش از نزدیک شدن به دستگاه یک بار DISARM را بزنید. این پیغام بعد از اولین ARM یا DISARM پاک می‌شود. (این یادآوری از روی سوابق است، نه اندازه‌گیری وضعیت درایو.)',
+  mirror_unset: 'پشتیبان‌ها فقط روی همین دیسک‌اند، چون پوشهٔ پشتیبان دوم تعیین نشده است؛ از خرابی بانک محافظت می‌کنند، نه از خرابی خود دیسک. رفع: فلش یا دیسک دوم را وصل کنید و مسیرش را به عنوان پشتیبان دوم تعیین کنید.',
+  bad_lines: '{n} خط از فایل‌های صف رویدادها خوانده نشد؛ بایت‌هایش در بانک نگه داشته شده و در فهرست «خط خوانده‌نشده در فایل صف» آمده است. بیشترِ وقت‌ها از قطع برق یا بسته شدن ناگهانی برنامه است. رفع: کاری لازم نیست؛ اگر بی قطع برق تکرار شد، پوشهٔ data\\spool را برای بررسی بفرستید.',
+  db_foreign: 'فایل data\\smt.db بانک سوابق این دستگاه نیست و دست نخورد؛ رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند. رفع: آن فایل را از پوشهٔ data بیرون ببرید و SMT Studio را دوباره باز کنید تا بانک تازه ساخته شود.',
+  db_rebuilt: 'بانک سوابق آسیب دیده بود و پشتیبان سالمی از آن نبود؛ از نو از همهٔ فایل‌های data\\spool و production-log.jsonl ساخته شد. فایل آسیب‌دیده نگه داشته شد: {نام}. رفع: کاری لازم نیست.',
+  migration_edited: 'متن مرحلهٔ {n} ساختار بانک سوابق در این نسخهٔ نرم‌افزار با متنی که روی این بانک اجرا شده فرق دارد. ثبت ادامه دارد و چیزی پاک نشده است. رفع: همان نسخه‌ای از نرم‌افزار را نصب کنید که بانک را ساخته، یا این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  ingest_failed: 'سرویس سوابق نمی‌تواند رویدادها را وارد بانک کند ({علت})؛ رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند و بعد از رفع مشکل وارد بانک می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید.',
+  journal_spool_error: 'سرویس سوابق نمی‌تواند در فایل صف خودش در data\\spool بنویسد ({علت}). یادداشت‌ها، اندازه‌گیری‌ها و رویدادهای صفحه تا رفع مشکل در صف خود صفحه می‌مانند و دوباره فرستاده می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید.',
+  db_open_failed: 'بانک سوابق (data\\smt.db) باز نشد ({علت})؛ رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند و سرویس هر چند ثانیه دوباره تلاش می‌کند. رفع: اگر برنامهٔ دیگری آن فایل را باز کرده، ببندید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید.',
+  recovery_failed: 'بانک سوابق آسیب دیده بود و بازسازی آن انجام نشد ({علت}). رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند و چیزی پاک نشده است. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، پوشهٔ data را برای بررسی بفرستید.',
+  outbox_dropped: '{n} رویداد این صفحه (مثل یادداشت) ثبت نشد، چون صف این صفحه از ۵۰۰ مورد پر شد و قدیمی‌ترین‌ها کنار گذاشته شدند. دستگاه کار می‌کند. رفع: سرویس سوابق را دوباره راه بیندازید (SMT Studio را ببندید و دوباره باز کنید) تا صف خالی شود؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید.',
+  outbox_refused: '{n} رویداد این صفحه را سرویس سوابق نپذیرفت و کنار گذاشته شد (آخرین علت: {علت}). دستگاه کار می‌کند. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید.',
+  storage_unavailable: 'حافظهٔ مرورگر (localStorage) در دسترس نیست، پس رویدادهای این صفحه که هنوز به سرویس سوابق نرسیده‌اند فقط تا بسته شدن همین صفحه نگه داشته می‌شوند. رفع: صفحه را در پنجرهٔ معمولی مرورگر باز کنید، نه در پنجرهٔ ناشناس، و ذخیرهٔ داده را در تنظیمات مرورگر مجاز کنید.',
+  warning_unknown: 'سرویس سوابق هشداری با کد {کد} فرستاد که این صفحه متنش را ندارد. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  health_refused: 'سرویس سوابق جواب داد ولی وضعیت خودش را نفرستاد ({علت})، پس هشدارهایش اینجا دیده نمی‌شوند. دستگاه کار می‌کند و رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+};
+// The codes only this page raises. journal_not_set_up is the server's journal block in state off.
+const JOURNAL_PAGE_WARNINGS = ['journal_down', 'health_refused', 'spool_error', 'dropped', 'outbox_dropped', 'outbox_refused', 'storage_unavailable', 'warning_unknown', 'journal_not_set_up'];
+// Shown with a red edge: events being lost now, or the drives possibly left on.
+const JOURNAL_URGENT = ['previous_session_armed', 'spool_error', 'dropped', 'outbox_dropped', 'storage_unavailable', 'journal_not_set_up'];
+
+// The service's refusals by reason (journal_service.REFUSAL_FA, word for word).
+const JOURNAL_REFUSAL_FA = {
+  origin_refused: 'این درخواست از صفحه‌ای جز SMT Studio آمده بود و در سوابق نوشته نشد. رفع: سوابق را از صفحهٔ SMT Studio روی همین رایانه باز کنید.',
+  host_refused: 'این درخواست با نشانی‌ای جز localhost یا 127.0.0.1 آمده بود و پاسخ داده نشد. رفع: سوابق را از صفحهٔ SMT Studio روی همین رایانه باز کنید.',
+  body_too_large: 'درخواست بزرگ‌تر از ۶۴ کیلوبایت بود و در سوابق نوشته نشد. رفع: یادداشت یا داده را کوتاه‌تر کنید.',
+  length_required: 'اندازهٔ درخواست معلوم نبود و در سوابق نوشته نشد. رفع: صفحه را دوباره بارگذاری کنید.',
+  bad_json: 'متن درخواست JSON معتبر نبود و در سوابق نوشته نشد. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  bad_request: 'درخواست ناقص یا نامعتبر بود و در سوابق نوشته نشد؛ جزئیات به انگلیسی در error آمده است. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  uid_conflict: 'این شناسه (uid) پیش‌تر با محتوای دیگری در سوابق ثبت شده است؛ این درخواست نوشته نشد و سابقهٔ ثبت‌شده همان می‌ماند. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+  not_found: 'چنین نشانی یا سابقه‌ای در سرویس سوابق نیست. رفع: صفحه را دوباره بارگذاری کنید.',
+  method_not_allowed: 'این نشانی این نوع درخواست را نمی‌پذیرد. رفع: صفحه را دوباره بارگذاری کنید.',
+  spool_error: 'سرویس سوابق نتوانست این رویداد را روی دیسک (data\\spool) بنویسد و آن را نپذیرفت. دستگاه کار می‌کند و صفحه رویداد را نگه می‌دارد و دوباره می‌فرستد. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید.',
+  db_unavailable: 'بانک سوابق الان خوانده نمی‌شود (در حال باز شدن یا بازسازی است، یا این نسخه آن را نمی‌شناسد)؛ رویدادها روی دیسک (data\\spool) نگه داشته می‌شوند. رفع: چند ثانیه بعد دوباره امتحان کنید؛ اگر ماند، هشدارهای «💾 پشتیبان و سلامت سوابق» را ببینید.',
+  too_many_rows: 'خروجی بیش از ۱۰۰٬۰۰۰ ردیف می‌شد و ساخته نشد، چون فایل هیچ‌وقت نیمه‌کاره بریده نمی‌شود. رفع: بازهٔ کوتاه‌تری انتخاب کنید.',
+  backup_busy: 'پشتیبان‌گیری یا بازسازی دیگری در جریان است. رفع: چند ثانیه بعد دوباره «💾 پشتیبان‌گیری الان» را بزنید.',
+  backup_failed: 'پشتیبان سالم گرفته نشد؛ مرحله‌ها و علت‌ها در failures آمده است. رفع: فضای درایو را بررسی کنید و دوباره «💾 پشتیبان‌گیری الان» را بزنید.',
+  internal_error: 'خطای داخلی در سرویس سوابق؛ دستگاه کار می‌کند و رویدادها روی دیسک نگه داشته می‌شوند. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید.',
+};
+
+// The rest of this section's own text.
+const JOURNAL_MSG_FA = {
+  unknown: 'نامعلوم',
+  none: 'هیچ',
+  loading: 'در حال خواندن سوابق…',
+  empty: 'در این بازه و با این فیلترها رویدادی ثبت نشده است.',
+  shown: '{n} رویداد نشان داده شده است؛ برای رویدادهای قدیمی‌تر «بیشتر…» را بزنید.',
+  all: 'همهٔ رویدادهای این بازه نشان داده شده است ({n} رویداد).',
+  more_failed: 'رویدادهای قدیمی‌تر خوانده نشد: {علت}',
+  refused: 'سرویس سوابق این درخواست را نپذیرفت (HTTP {status}).',
+  details: 'جزئیات',
+  details_title: 'همهٔ آنچه برای این رویداد ثبت شده است، همان‌طور که سرویس سوابق نگه داشته است.',
+  before: '۶۰ ثانیهٔ قبل',
+  before_title: 'رویدادهای ۶۰ ثانیهٔ پیش از این توقف، از همهٔ دسته‌ها، به ترتیب زمان:',
+  before_empty: 'در ۶۰ ثانیهٔ پیش از این توقف رویداد دیگری ثبت نشده است.',
+  before_more: 'بیش از ۵۰۰ رویداد در این ۶۰ ثانیه ثبت شده است؛ فقط ۵۰۰ رویداد آخر نشان داده شده است.',
+  range_from: 'از {از} تا الان (به وقت تهران)',
+  range_between: 'از {از} تا پیش از {تا} (به وقت تهران)',
+  shift: 'شیفت {نام} از ساعت {ساعت}',
+  shift_default: 'شیفت‌های پیش‌فرض',
+  custom_bad: 'روز شروع و روز پایان بازه را انتخاب کنید؛ روز شروع نباید بعد از روز پایان باشد.',
+  note_empty: 'متن یادداشت خالی است؛ چیزی ثبت نشد.',
+  note_long: 'یادداشت بیشتر از ۴۰۰۰ نویسه است؛ کوتاه‌ترش کنید. چیزی ثبت نشد.',
+  note_subject: '«دربارهٔ» باید مثل nozzle:3 (نازل ۱ تا ۱۲) یا feeder:17 (فیدر ۱ تا ۸۰) باشد، یا خالی بماند. چیزی ثبت نشد.',
+  note_queued: 'یادداشت در صف ثبت گذاشته شد. به محض اینکه سرویس سوابق آن را بپذیرد در فهرست دیده می‌شود.',
+  backup_running: 'پشتیبان‌گیری در جریان است؛ ممکن است چند ثانیه طول بکشد.',
+  backup_ok: 'پشتیبان سالم گرفته و بررسی شد: {file}.',
+  backup_mirror_ok: 'نسخهٔ دوم هم در پوشهٔ پشتیبان دوم کپی و بررسی شد.',
+  backup_mirror_failed: 'نسخهٔ دوم در پوشهٔ پشتیبان دوم کپی نشد: {علت}',
+  backup_failures: 'مرحله‌هایی که انجام نشد: {list}',
+  outbox_waiting: '{n} مورد در صف این صفحه منتظر است تا سرویس سوابق آن را بپذیرد.',
+  outbox_empty: 'صف این صفحه خالی است: هر چه این صفحه فرستاده، سرویس سوابق پذیرفته است.',
+  outbox_last_error: 'آخرین تلاش ناموفق: {علت}',
+  outbox_counts: 'از اول: {cap} مورد به خاطر پر شدن صف کنار گذاشته شد و {refused} مورد را سرویس نپذیرفت.',
+  outbox_memory: 'حافظهٔ مرورگر در دسترس نیست؛ صف فقط تا بسته شدن همین صفحه نگه داشته می‌شود.',
+  health_unknown: 'هنوز از سرویس سوابق جوابی نیامده است.',
+  health_at: 'آخرین خوانده‌شده: {t}',
+  stat_last_backup: 'آخرین پشتیبان سالم',
+  stat_mirror: 'پشتیبان دوم',
+  stat_disk: 'فضای آزاد',
+  stat_db: 'اندازهٔ بانک',
+  stat_backlog: 'در صف ورود به بانک',
+  stat_bad_lines: 'خطوط خوانده‌نشده',
+  stat_db_state: 'وضعیت بانک',
+  stat_ps: 'ثبت سرور (این جلسه)',
+  stat_outbox: 'در صف همین صفحه',
+  mirror_unset: 'تعیین نشده',
+  mirror_there: 'وصل است',
+  mirror_not_there: 'در دسترس نیست',
+  mirror_copy_failed: 'آخرین کپی ناموفق',
+  files: '{n} فایل',
+  ps_written: '{w} نوشته، {q} در صف، {d} ثبت‌نشده',
+  no_warnings: 'هشداری نیست.',
+  stop_title: 'توقف‌های امروز (به وقت تهران) از روی سوابق: {n}. با زدن آن فهرست همین توقف‌ها باز می‌شود.',
+};
+const JOURNAL_DB_STATE_FA = {
+  opening: 'در حال باز شدن', ok: 'سالم', read_only: 'فقط خواندنی (نسخهٔ جدیدتری آن را ساخته است)',
+  refused: 'دست نخورده (بانک این دستگاه یا این نسخه نیست)', recovering: 'در حال بازسازی', failed: 'باز نشد',
+};
+const JOURNAL_PS_STATE_FA = { ok: 'می‌نویسد', error: 'نمی‌نویسد', off: 'راه نیفتاده است' };
+const JOURNAL_SIZE_FA = { b: 'بایت', kb: 'کیلوبایت', mb: 'مگابایت', gb: 'گیگابایت' };
+
+const jState = {
+  view: 'events',
+  kinds: null, causes: null, categories: null, kindsBusy: false,
+  cats: new Set(), range: 'today', custom: { from: '', to: '' }, q: '', window: null,
+  events: [], next: null, listError: null, loaded: false, gen: 0,
+  loading: false, moreBusy: false, refreshBusy: false, searchTimer: null,
+  open: new Set(), before: new Map(),
+  health: null, healthError: null, healthAt: null, summary: null, pollBusy: false,
+  tzMin: JOURNAL_TZ_MIN, shifts: null, shiftsSource: '', shiftsAt: 0,
+  dropSpan: null, outboxMem: null, storageOk: true,
+  bannersOpen: false, warnings: [], backupBusy: false, timers: [],
+};
+
+// ------------------------------------------- dates -------------------------------------------
+// The Jalali date and the Tehran clock, from the page's own Intl (the calendar journal_store's g2j
+// is tested against), with ASCII digits like the CSV export's. A browser without the Persian
+// calendar gets the same arithmetic as journal_store.g2j at the fixed +3:30 (Iran keeps no summer
+// time since 2022).
+const JOURNAL_DTF = (() => {
+  try {
+    return new Intl.DateTimeFormat('fa-IR-u-ca-persian', {
+      timeZone: 'Asia/Tehran', calendar: 'persian', numberingSystem: 'latn', hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    });
+  } catch (e) {
+    return null;
+  }
+})();
+
+function journalAscii(s) {
+  return String(s).replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+    .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+}
+
+// journal_store.g2j: Gregorian (y, m, d) -> Jalali [y, m, d], the 33-year arithmetic of jdf.scr.ir.
+function journalG2J(gy, gm, gd) {
+  const gdm = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+  const gy2 = gm > 2 ? gy + 1 : gy;
+  let days = 355666 + 365 * gy + Math.floor((gy2 + 3) / 4) - Math.floor((gy2 + 99) / 100) +
+    Math.floor((gy2 + 399) / 400) + gd + gdm[gm - 1];
+  let jy = -1595 + 33 * Math.floor(days / 12053);
+  days %= 12053;
+  jy += 4 * Math.floor(days / 1461);
+  days %= 1461;
+  if (days > 365) {
+    jy += Math.floor((days - 1) / 365);
+    days = (days - 1) % 365;
+  }
+  if (days < 186) return [jy, 1 + Math.floor(days / 31), 1 + (days % 31)];
+  return [jy, 7 + Math.floor((days - 186) / 30), 1 + ((days - 186) % 30)];
+}
+
+// {y, m, d, H, M, S} of an instant in Tehran, Jalali; null for a value that is no instant.
+// arithmetic = true takes the fallback even where Intl has the calendar (for the test).
+function journalParts(t_ms, arithmetic) {
+  const t = Number(t_ms);
+  if (t_ms === null || t_ms === undefined || t_ms === '' || !Number.isFinite(t)) return null;
+  if (!arithmetic && JOURNAL_DTF) {
+    try {
+      const p = {};
+      for (const x of JOURNAL_DTF.formatToParts(new Date(t))) p[x.type] = journalAscii(x.value);
+      const y = parseInt(p.year, 10), m = parseInt(p.month, 10), d = parseInt(p.day, 10);
+      const H = parseInt(p.hour, 10) % 24, M = parseInt(p.minute, 10), S = parseInt(p.second, 10);
+      // A Gregorian year here means this browser has no Persian calendar.
+      if (y > 1200 && y < 1700 && m >= 1 && m <= 12 && d >= 1 && d <= 31 && M >= 0 && S >= 0) return { y, m, d, H, M, S };
+    } catch (e) {}
+  }
+  const local = new Date(t + JOURNAL_TZ_MIN * 60000);
+  if (isNaN(local.getTime())) return null;
+  const j = journalG2J(local.getUTCFullYear(), local.getUTCMonth() + 1, local.getUTCDate());
+  return { y: j[0], m: j[1], d: j[2], H: local.getUTCHours(), M: local.getUTCMinutes(), S: local.getUTCSeconds() };
+}
+
+function journalTwo(n) { return String(n).padStart(2, '0'); }
+
+// '1405/07/27 03:37' for 2026-10-19T00:07:31Z; withSeconds gives '1405/07/27 03:37:31'.
+function faDateTime(t_ms, withSeconds, arithmetic) {
+  const p = journalParts(t_ms, arithmetic);
+  if (!p) return '—';
+  return String(p.y).padStart(4, '0') + '/' + journalTwo(p.m) + '/' + journalTwo(p.d) + ' ' +
+    journalTwo(p.H) + ':' + journalTwo(p.M) + (withSeconds ? ':' + journalTwo(p.S) : '');
+}
+function faDate(t_ms, arithmetic) {
+  const p = journalParts(t_ms, arithmetic);
+  return p ? String(p.y).padStart(4, '0') + '/' + journalTwo(p.m) + '/' + journalTwo(p.d) : '—';
+}
+
+// The journal's day: local_day at the database's offset (meta.tz_offset_min, from /api/health).
+function journalDayStart(t_ms, tzMin) {
+  const off = (tzMin === undefined ? jState.tzMin : tzMin) * 60000;
+  return Math.floor((t_ms + off) / JOURNAL_DAY_MS) * JOURNAL_DAY_MS - off;
+}
+// 'YYYY-MM-DD' of the journal's day an instant falls in.
+function journalDayName(t_ms, tzMin) {
+  const off = (tzMin === undefined ? jState.tzMin : tzMin) * 60000;
+  return new Date(t_ms + off).toISOString().slice(0, 10);
+}
+
+// ------------------------------------------- text --------------------------------------------
+function journalFill(tpl, values) {
+  return String(tpl).replace(/\{([^{}]+)\}/g, (m, name) => {
+    const v = values ? values[name] : undefined;
+    return v === undefined || v === null || v === '' ? JOURNAL_MSG_FA.unknown : String(v);
+  });
+}
+
+// The values the service filled into its copy of a template, read back out; null when its text is
+// not this template (a threshold or a wording changed on the service's side).
+function journalValuesFrom(tpl, text) {
+  const parts = String(tpl).split(/\{([^{}]+)\}/);
+  if (parts.length < 3 || typeof text !== 'string') return null;
+  let rx = '^';
+  const names = [];
+  for (let i = 0; i < parts.length; i++) {
+    if (i % 2) { rx += '([\\s\\S]*?)'; names.push(parts[i]); }
+    else rx += parts[i].replace(/[.*+?^$(){}|[\]\\]/g, '\\$&');
+  }
+  const m = new RegExp(rx + '$').exec(text);
+  if (!m) return null;
+  const out = {};
+  names.forEach((n, i) => { out[n] = m[i + 1]; });
+  return out;
+}
+
+// A warning's Persian text: this page's template for its code, filled with its values.
+function journalWarnText(w) {
+  const code = w && w.code === 'mirror_missing' && w.reason === 'unset' ? 'mirror_unset' : (w && w.code);
+  const tpl = JOURNAL_WARN_FA[code];
+  if (!tpl) return journalFill(JOURNAL_WARN_FA.warning_unknown, { 'کد': code || JOURNAL_MSG_FA.unknown });
+  if (!/\{[^{}]+\}/.test(tpl)) return tpl;
+  let values = w.values || null;
+  if (!values && typeof w.fa === 'string') values = journalValuesFrom(tpl, w.fa);
+  if (!values && typeof w.fa === 'string' && w.fa) return w.fa;
+  return journalFill(tpl, values || {});
+}
+
+function journalRefusalText(reason) {
+  return JOURNAL_REFUSAL_FA[reason] || JOURNAL_REFUSAL_FA.internal_error;
+}
+
+// translateRefusal's Persian for a refusal's server text without the server text it appends, or ''
+// when it has no translation. The row shows the server's text itself underneath.
+// ⚠ An entry of REFUSAL_FA that reads the live machine state (a jog limit, whether switch homing
+// is available) describes the machine as it is now, not as it was when the row was written; the
+// server text underneath is what was said then.
+function journalRefusalFa(msg) {
+  const s = String(msg || '');
+  if (!s) return '';
+  let t;
+  try { t = translateRefusal(s); } catch (e) { return ''; }
+  if (typeof t !== 'string' || t === s) return '';
+  const tail = '\n(' + s + ')';
+  return t.endsWith(tail) ? t.slice(0, -tail.length) : t;
+}
+
+function journalSizeFa(bytes) {
+  const b = Number(bytes);
+  if (bytes === null || bytes === undefined || !Number.isFinite(b) || b < 0) return JOURNAL_MSG_FA.unknown;
+  if (b < 1024) return String(b) + ' ' + JOURNAL_SIZE_FA.b;
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' ' + JOURNAL_SIZE_FA.kb;
+  if (b < 1073741824) return (b / 1048576).toFixed(1) + ' ' + JOURNAL_SIZE_FA.mb;
+  return (b / 1073741824).toFixed(2) + ' ' + JOURNAL_SIZE_FA.gb;
+}
+
+// ------------------------------------------ requests ------------------------------------------
+// Every request of this section goes through here, to JOURNAL, given up after timeoutMs. It is
+// serverFetch() with the journal's own registry (see serverFetch), so STOP and Disarm never abort
+// it. Throws on a network failure or a timeout; any answer resolves {status, ok, body}, body null
+// when not JSON.
+const journalInflight = new Set();   // the journal's requests not yet answered; STOP leaves them
+async function journalFetch(path, opts, timeoutMs) {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(), timeoutMs || JOURNAL_FETCH_TIMEOUT_MS);
+  try {
+    return await serverFetch(`${JOURNAL}${path}`, Object.assign({}, opts || {}), res => {
+      const answer = { status: res.status, ok: res.ok };
+      return res.json().then(body => Object.assign(answer, { body }), () => Object.assign(answer, { body: null }));
+    }, false, { registry: journalInflight, signal: timeout.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// GET: {ok, body} | {down, error} | {refused, status, reason, error}.
+async function journalGet(path, timeoutMs) {
+  let r;
+  try {
+    r = await journalFetch(path, { method: 'GET' }, timeoutMs);
+  } catch (e) {
+    return { down: true, error: String((e && e.message) || e) };
+  }
+  if (r.ok && r.body && typeof r.body === 'object') return { ok: true, body: r.body };
+  const b = r.body && typeof r.body === 'object' ? r.body : {};
+  return { refused: true, status: r.status, reason: String(b.reason || ''), error: String(b.error || '') };
+}
+
+// What a failed GET says, in Persian.
+function journalGetProblem(r) {
+  if (!r || r.down) return JOURNAL_WARN_FA.journal_down;
+  if (r.reason && JOURNAL_REFUSAL_FA[r.reason]) return JOURNAL_REFUSAL_FA[r.reason];
+  return journalFill(JOURNAL_MSG_FA.refused, { status: r.status });
+}
+
+// ------------------------------------------- outbox -------------------------------------------
+// localStorage 'smtJournalOutbox' = {v: 1, items: [{uid, path, body, queued_ms, tries, last_ms,
+// last_error}], dropped: {cap, refused, last_refused}}. Every change reads the stored copy again
+// first, so a second tab's items are kept; the uids make a double post harmless.
+function journalOutboxEmpty() {
+  return { v: 1, items: [], dropped: { cap: 0, refused: 0, last_refused: null } };
+}
+function journalOutboxNormal(o) {
+  const out = journalOutboxEmpty();
+  if (!o || typeof o !== 'object') return out;
+  if (Array.isArray(o.items)) {
+    out.items = o.items.filter(i => i && typeof i === 'object' && typeof i.uid === 'string' && i.uid &&
+      typeof i.path === 'string' && i.path.indexOf('/api/') === 0 && i.body && typeof i.body === 'object');
+  }
+  const d = o.dropped && typeof o.dropped === 'object' ? o.dropped : {};
+  out.dropped.cap = Math.max(0, Number(d.cap) || 0);
+  out.dropped.refused = Math.max(0, Number(d.refused) || 0);
+  out.dropped.last_refused = d.last_refused && typeof d.last_refused === 'object' ? d.last_refused : null;
+  return out;
+}
+function journalOutboxRead() {
+  let raw;
+  try {
+    raw = localStorage.getItem(JOURNAL_OUTBOX_KEY);
+  } catch (e) {
+    jState.storageOk = false;
+    return journalOutboxNormal(jState.outboxMem);
+  }
+  if (raw === null || raw === undefined) {
+    // Nothing stored: keep what memory holds when storage failed before (it may work again now).
+    return journalOutboxNormal(jState.storageOk ? null : jState.outboxMem);
+  }
+  try {
+    return journalOutboxNormal(JSON.parse(raw));
+  } catch (e) {
+    // Not JSON (edited by hand, cut short): kept aside under its own key, never thrown away.
+    try { localStorage.setItem(JOURNAL_OUTBOX_UNREADABLE_KEY, String(raw)); } catch (e2) {}
+    return journalOutboxEmpty();
+  }
+}
+function journalOutboxWrite(o) {
+  jState.outboxMem = o;
+  try {
+    localStorage.setItem(JOURNAL_OUTBOX_KEY, JSON.stringify(o));
+    jState.storageOk = true;
+  } catch (e) {
+    jState.storageOk = false;
+  }
+}
+
+// A uid for one event, minted once and kept for every retry.
+function journalUid() {
+  try {
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  } catch (e) {}
+  try {
+    if (typeof crypto !== 'undefined' && crypto && typeof crypto.getRandomValues === 'function') {
+      const a = new Uint8Array(16);
+      crypto.getRandomValues(a);
+      a[6] = (a[6] & 0x0f) | 0x40;
+      a[8] = (a[8] & 0x3f) | 0x80;
+      const h = Array.from(a, x => x.toString(16).padStart(2, '0')).join('');
+      return h.slice(0, 8) + '-' + h.slice(8, 12) + '-' + h.slice(12, 16) + '-' + h.slice(16, 20) + '-' + h.slice(20);
+    }
+  } catch (e) {}
+  return 'p' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 12) + Math.random().toString(36).slice(2, 12);
+}
+
+// Queues one POST to the journal service and starts a flush. Returns the uid. The body keeps its
+// time (t_ms, when the event happened, not when it was finally accepted) and its uid through every
+// retry. A uid already waiting is not queued twice.
+function journalPost(path, body) {
+  const b = Object.assign({}, body || {});
+  if (typeof b.uid !== 'string' || !b.uid) b.uid = journalUid();
+  if (b.t_ms === undefined && JOURNAL_NO_T_MS.indexOf(path) < 0) b.t_ms = Date.now();
+  const o = journalOutboxRead();
+  if (!o.items.some(i => i.uid === b.uid && i.path === path)) {
+    o.items.push({ uid: b.uid, path, body: b, queued_ms: Date.now(), tries: 0, last_ms: null, last_error: '' });
+    while (o.items.length > JOURNAL_OUTBOX_CAP) {
+      o.items.shift();
+      o.dropped.cap += 1;
+    }
+    journalOutboxWrite(o);
+  }
+  journalFlush();
+  journalEvaluate();
+  return b.uid;
+}
+
+// 4xx is the request's own fault and never better on a retry; 408 and 429 are not.
+function journalPermanent(status) {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+let journalFlushing = null;
+// Posts the waiting items oldest first. A network failure ends the pass (the service is down; the
+// next tick tries again); so do JOURNAL_FAIL_STREAK 5xx answers in a row, while a single 5xx moves
+// on to the next item, so one that the service cannot take does not hold the others back. Only one
+// flush runs at a time; a second call gets the running one.
+function journalFlush() {
+  if (journalFlushing) return journalFlushing;
+  journalFlushing = (async () => {
+    // Yield first: a pass with nothing to send would otherwise run to its end, clearing
+    // journalFlushing, before the assignment above stores this promise there for good, and every
+    // later flush would return it and post nothing.
+    await null;
+    let delivered = 0;
+    try {
+      const tried = new Set();
+      let streak = 0;
+      for (;;) {
+        const pending = journalOutboxRead().items.find(i => !tried.has(i.uid + ' ' + i.path));
+        if (!pending) break;
+        tried.add(pending.uid + ' ' + pending.path);
+        let r = null, err = '';
+        try {
+          r = await journalFetch(pending.path, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(pending.body),
+          });
+        } catch (e) {
+          err = String((e && e.message) || e);
+        }
+        const o = journalOutboxRead();
+        const same = i => i.uid === pending.uid && i.path === pending.path;
+        if (r && r.status === 200) {
+          o.items = o.items.filter(i => !same(i));
+          journalOutboxWrite(o);
+          delivered += 1;
+          streak = 0;
+          continue;
+        }
+        if (r && journalPermanent(r.status)) {
+          const b = r.body && typeof r.body === 'object' ? r.body : {};
+          o.items = o.items.filter(i => !same(i));
+          o.dropped.refused += 1;
+          o.dropped.last_refused = { uid: pending.uid, path: pending.path, status: r.status, reason: String(b.reason || ''),
+                                     error: String(b.error || '').slice(0, 300), t_ms: Date.now() };
+          journalOutboxWrite(o);
+          streak = 0;
+          continue;
+        }
+        const it = o.items.find(same);
+        if (it) {
+          it.tries = (Number(it.tries) || 0) + 1;
+          it.last_ms = Date.now();
+          const b = r && r.body && typeof r.body === 'object' ? r.body : {};
+          it.last_error = r ? ('HTTP ' + r.status + (b.reason ? ' ' + b.reason : '')) : err;
+          journalOutboxWrite(o);
+        }
+        if (!r) break;
+        streak += 1;
+        if (streak >= JOURNAL_FAIL_STREAK) break;
+      }
+    } finally {
+      journalFlushing = null;
+      journalRenderOutboxInfo();
+      journalEvaluate();
+      // The service ingests within 250 ms: show what was just accepted.
+      if (delivered && journalEventsVisible()) setTimeout(() => { journalRefreshTick(); }, 400);
+    }
+    return delivered;
+  })();
+  return journalFlushing;
+}
+
+function journalOutboxClearCounts() {
+  const o = journalOutboxRead();
+  o.dropped = { cap: 0, refused: 0, last_refused: null };
+  journalOutboxWrite(o);
+  journalRenderOutboxInfo();
+  journalEvaluate();
+}
+
+// --------------------------------------- header and banners ---------------------------------------
+// Every warning in force now: [{code, key, src, values?, fa?, reason?}]. src says which reading it
+// came from, so that a key is forgotten only when its source was read and did not have it.
+function journalWarnings() {
+  const out = [];
+  const pj = machineState && machineState.journal && typeof machineState.journal === 'object' ? machineState.journal : null;
+  // 'error': the service keeps running but cannot keep its spool. 'off': the journal never started
+  // in this run, so nothing is kept at all (webui-server.ps1, Write-Journal returns while the
+  // journal's sync block is null). The two say different things, so each has its own warning.
+  if (pj && pj.state === 'error') {
+    out.push({ code: 'spool_error', src: 'ps', values: { 'علت': String(pj.error || pj.state) } });
+  } else if (pj && pj.state === 'off') {
+    out.push({ code: 'journal_not_set_up', src: 'ps' });
+  }
+  const dropped = pj ? Number(pj.dropped) || 0 : 0;
+  if (dropped > 0) {
+    const span = jState.dropSpan && jState.dropSpan.boot === pj.boot ? jState.dropSpan : null;
+    out.push({ code: 'dropped', src: 'ps', values: {
+      n: String(dropped),
+      'از': span && span.from !== null ? faDateTime(span.from, true) : JOURNAL_MSG_FA.unknown,
+      'تا': span && span.to !== null && span.recorded >= dropped ? faDateTime(span.to, true) : JOURNAL_MSG_FA.unknown,
+    } });
+  }
+  if (jState.healthError === 'down') {
+    out.push({ code: 'journal_down', src: 'health' });
+  } else if (jState.healthError) {
+    out.push({ code: 'health_refused', src: 'health', values: { 'علت': jState.healthError } });
+  } else if (jState.health && Array.isArray(jState.health.warnings)) {
+    for (const w of jState.health.warnings) {
+      if (!w || typeof w !== 'object' || typeof w.code !== 'string') continue;
+      out.push({ code: w.code, src: 'health', fa: typeof w.fa === 'string' ? w.fa : '', reason: w.reason || '' });
+    }
+  }
+  const o = journalOutboxRead();
+  if (o.dropped.cap > 0) out.push({ code: 'outbox_dropped', src: 'page', values: { n: String(o.dropped.cap) } });
+  if (o.dropped.refused > 0) {
+    const last = o.dropped.last_refused || {};
+    const why = (last.reason || ('HTTP ' + (last.status || '?'))) + (last.error ? ': ' + last.error : '');
+    out.push({ code: 'outbox_refused', src: 'page', values: { n: String(o.dropped.refused), 'علت': why } });
+  }
+  if (!jState.storageOk) out.push({ code: 'storage_unavailable', src: 'page' });
+  for (const w of out) w.key = w.code + (w.reason ? ':' + w.reason : '');
+  return out;
+}
+
+function journalClosedKeys() {
+  try {
+    const v = JSON.parse(localStorage.getItem(JOURNAL_BANNERS_KEY) || '[]');
+    return new Set(Array.isArray(v) ? v.filter(k => typeof k === 'string') : []);
+  } catch (e) {
+    return new Set(jState.closedMem || []);
+  }
+}
+function journalSaveClosedKeys(set) {
+  jState.closedMem = [...set];
+  try { localStorage.setItem(JOURNAL_BANNERS_KEY, JSON.stringify([...set])); } catch (e) {}
+}
+
+function journalBannerHtml(w) {
+  const urgent = JOURNAL_URGENT.indexOf(w.code) >= 0 ? ' j-urgent' : '';
+  return `<div class="j-banner${esc(urgent)}" data-code="${esc(w.code)}">${esc(journalWarnText(w))}</div>`;
+}
+
+// Recomputes the warnings, the chips and the banners. Runs after every reading; makes no request.
+function journalEvaluate() {
+  const ws = journalWarnings();
+  jState.warnings = ws;
+  // A key the operator closed stays closed while it is in force. One whose source was read and
+  // no longer has it is forgotten, so that it opens the banners again if it comes back.
+  const closed = journalClosedKeys();
+  const read = new Set(['page']);
+  if (machineState && machineState.journal) read.add('ps');
+  if (jState.health || jState.healthError) read.add('health');
+  const now = new Set(ws.map(w => w.key));
+  let changed = false;
+  for (const k of [...closed]) {
+    const code = k.split(':')[0];
+    const src = code === 'spool_error' || code === 'dropped' || code === 'journal_not_set_up' ? 'ps'
+      : (JOURNAL_PAGE_WARNINGS.indexOf(code) >= 0 && code !== 'journal_down' && code !== 'health_refused' ? 'page' : 'health');
+    if (read.has(src) && !now.has(k)) { closed.delete(k); changed = true; }
+  }
+  if (changed) journalSaveClosedKeys(closed);
+  if (ws.some(w => !closed.has(w.key))) jState.bannersOpen = true;
+  if (!ws.length) jState.bannersOpen = false;
+
+  const chip = document.getElementById('jWarnChip');
+  if (chip) {
+    chip.hidden = ws.length === 0;
+    chip.setAttribute('aria-expanded', String(!!jState.bannersOpen));
+  }
+  const n = document.getElementById('jWarnN');
+  if (n) n.textContent = ws.length ? '(' + ws.length + ')' : '';
+  const list = document.getElementById('jBannerList');
+  if (list) list.innerHTML = ws.map(journalBannerHtml).join('');
+  const box = document.getElementById('jBanners');
+  if (box) box.hidden = !(jState.bannersOpen && ws.length);
+
+  const stop = document.getElementById('jStopChip');
+  const sum = jState.summary;
+  if (stop) {
+    const ok = !!(sum && typeof sum === 'object' && Number.isFinite(Number(sum.stops)));
+    stop.hidden = !ok;
+    if (ok) {
+      const sn = document.getElementById('jStopN');
+      if (sn) sn.textContent = String(Number(sum.stops));
+      stop.title = journalFill(JOURNAL_MSG_FA.stop_title, { n: String(Number(sum.stops)) });
+    }
+  }
+  if (jState.view === 'health') journalRenderHealthWarnings();
+}
+
+function journalToggleBanners() {
+  if (jState.bannersOpen) { journalCloseBanners(); return; }
+  jState.bannersOpen = true;
+  journalEvaluate();
+}
+function journalCloseBanners() {
+  const closed = journalClosedKeys();
+  for (const w of jState.warnings) closed.add(w.key);
+  journalSaveClosedKeys(closed);
+  jState.bannersOpen = false;
+  journalEvaluate();
+}
+
+// The server's drops, dated from its log.gap lines in the journal (from_ms, to_ms, dropped), for
+// the dropped banner's «از» and «تا». Asked again only while the count changes or the log.gap lines
+// read so far do not yet account for every drop (the server writes them after the queue drains).
+async function journalDropSpan() {
+  const pj = machineState && machineState.journal && typeof machineState.journal === 'object' ? machineState.journal : null;
+  const n = pj ? Number(pj.dropped) || 0 : 0;
+  if (n <= 0) { jState.dropSpan = null; return; }
+  const span = jState.dropSpan;
+  if (span && span.boot === pj.boot && span.n === n && span.recorded >= n) return;
+  const r = await journalGet('/api/events?' + new URLSearchParams({ kind: 'log.gap', limit: '500' }).toString());
+  if (!r.ok) return;
+  let from = null, to = null, recorded = 0;
+  for (const ev of r.body.events || []) {
+    if (!ev || ev.src !== 'ps' || ev.boot !== pj.boot) continue;
+    const d = ev.data && typeof ev.data === 'object' ? ev.data : {};
+    const f = Number(d.from_ms), t = Number(d.to_ms);
+    if (Number.isFinite(f)) from = from === null ? f : Math.min(from, f);
+    if (Number.isFinite(t)) to = to === null ? t : Math.max(to, t);
+    recorded += Number(d.dropped) || 0;
+  }
+  jState.dropSpan = { boot: pj.boot, n, from, to, recorded };
+}
+
+async function journalLoadKinds() {
+  if (jState.kindsBusy) return;
+  jState.kindsBusy = true;
+  try {
+    const r = await journalGet('/api/kinds');
+    if (!r.ok) return;
+    const kinds = {}, causes = {};
+    for (const k of r.body.kinds || []) if (k && typeof k.kind === 'string') kinds[k.kind] = k;
+    for (const c of r.body.causes || []) if (c && typeof c.cause === 'string') causes[c.cause] = c;
+    jState.kinds = kinds;
+    jState.causes = causes;
+    const cats = (r.body.categories || []).filter(c => c && typeof c.category === 'string' && typeof c.chip_fa === 'string')
+      .map(c => [c.category, c.chip_fa]);
+    jState.categories = cats.length ? cats : null;
+    journalRenderCats();
+    if (jState.events.length) journalRenderEvents();
+  } finally {
+    jState.kindsBusy = false;
+  }
+}
+
+// Every 10 s while the page is visible: /api/health, then today's summary for the stop chip, then
+// (only while the server reports drops) their dates. force = true for a press of «↻ بازخوانی».
+async function journalPollTick(force) {
+  if ((document.hidden && !force) || jState.pollBusy) return;
+  jState.pollBusy = true;
+  try {
+    const h = await journalGet('/api/health');
+    if (h.ok) {
+      jState.health = h.body;
+      jState.healthError = null;
+      jState.healthAt = Date.now();
+      const tz = h.body.tz && Number(h.body.tz.expected_offset_min);
+      if (Number.isFinite(tz) && Math.abs(tz) <= 840) jState.tzMin = tz;
+      if (!jState.kinds) await journalLoadKinds();
+      const s = await journalGet('/api/events/summary');
+      jState.summary = s.ok ? s.body : null;
+      await journalDropSpan();
+      // The service is back: what this page holds for it goes now, not at the next 30 s tick.
+      if (journalOutboxRead().items.length) journalFlush();
+    } else {
+      jState.health = null;
+      jState.healthError = h.down ? 'down' : ('HTTP ' + h.status + (h.reason ? ' ' + h.reason : ''));
+      jState.summary = null;
+    }
+  } finally {
+    jState.pollBusy = false;
+    journalEvaluate();
+    if (jState.view === 'health' && currentActiveTab === 'evidence') journalRenderHealth();
+  }
+}
+
+// «🛑 N توقف امروز»: the records tab, the events view, today's stops.
+function journalOpenStops() {
+  journalShowCategory('stop', 'today');
+}
+// The events view with one chip pressed (and a range, when given).
+function journalShowCategory(cat, range) {
+  jState.cats = new Set([cat]);
+  if (range) jState.range = range;
+  jState.q = '';
+  const q = document.getElementById('jQ');
+  if (q) q.value = '';
+  jState.view = 'events';
+  jState.loaded = false;
+  journalApplyView();
+  // Opening the tab loads its view (setTab calls journalViewShown); on the tab already, load it here.
+  if (currentActiveTab === 'evidence') journalViewShown();
+  else journalShowTab();
+}
+// Opens the records tab through its own button, as a click on it would (setTab reads the event).
+function journalShowTab() {
+  if (currentActiveTab === 'evidence') return;
+  const b = document.getElementById('tabBtnEvidence');
+  if (b && typeof b.click === 'function') b.click();
+}
+
+// --------------------------------------------- views ---------------------------------------------
+// Shows jState.view's panel and presses its button; loads nothing.
+function journalApplyView() {
+  const v = jState.view;
+  for (const x of JOURNAL_VIEWS) {
+    const el = document.getElementById('jView-' + x);
+    if (el) el.hidden = x !== v;
+  }
+  const bar = document.getElementById('jViews');
+  if (bar && bar.querySelectorAll) bar.querySelectorAll('[data-jview]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.jview === v)));
+}
+function journalSetView(v) {
+  if (JOURNAL_VIEWS.indexOf(v) < 0) return;
+  jState.view = v;
+  journalApplyView();
+  journalViewShown();
+}
+
+// The records tab or one of its views came into sight: load what that view shows.
+function journalViewShown() {
+  if (jState.view === 'events') {
+    journalRenderCats();
+    journalRenderRanges();
+    const w = journalWindow();
+    const stale = !jState.window || w.from !== jState.window.from || w.to !== jState.window.to;
+    if (!jState.loaded || jState.listError || stale) journalReload();
+    else journalRefreshTick();
+  } else if (jState.view === 'photos') {
+    loadEvidence();
+  } else if (jState.view === 'health') {
+    journalRenderHealth();
+    journalPollTick(true);
+  }
+}
+
+function journalEventsVisible() {
+  return currentActiveTab === 'evidence' && jState.view === 'events' && !document.hidden;
+}
+
+// ------------------------------------------- filters -------------------------------------------
+function journalCategories() {
+  return jState.categories || JOURNAL_CATEGORIES;
+}
+function journalCatHtml(c) {
+  const on = jState.cats.has(c[0]);
+  // The code goes into the handler as a JSON string, then through esc(): a value with a quote in it
+  // would otherwise end the JavaScript string inside the attribute.
+  return `<button type="button" class="chip-fa" data-cat="${esc(c[0])}" aria-pressed="${esc(String(on))}" onclick="journalToggleCat(${esc(JSON.stringify(c[0]))})">${esc(c[1])}</button>`;
+}
+function journalRenderCats() {
+  const host = document.getElementById('jCats');
+  if (host) host.innerHTML = journalCategories().map(journalCatHtml).join('');
+}
+function journalToggleCat(cat) {
+  if (!journalCategories().some(c => c[0] === cat)) return;
+  if (jState.cats.has(cat)) jState.cats.delete(cat); else jState.cats.add(cat);
+  journalRenderCats();
+  journalReload();
+}
+
+function journalRenderRanges() {
+  const bar = document.getElementById('jRanges');
+  if (bar && bar.querySelectorAll) bar.querySelectorAll('[data-range]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === jState.range)));
+  const custom = document.getElementById('jCustom');
+  if (custom) custom.hidden = jState.range !== 'custom';
+}
+function journalSetRange(r) {
+  if (JOURNAL_RANGES.indexOf(r) < 0) return;
+  jState.range = r;
+  journalRenderRanges();
+  if (r === 'custom') {
+    const f = document.getElementById('jFrom'), t = document.getElementById('jTo');
+    const today = journalDayName(Date.now());
+    if (f && !f.value) f.value = jState.custom.from || today;
+    if (t && !t.value) t.value = jState.custom.to || today;
+    return;   // «نمایش» applies it
+  }
+  if (r === 'shift') { journalEnsureShifts().then(() => journalReload()); return; }
+  journalReload();
+}
+function journalApplyCustom() {
+  const f = (document.getElementById('jFrom') || {}).value || '';
+  const t = (document.getElementById('jTo') || {}).value || '';
+  const ok = /^\d{4}-\d{2}-\d{2}$/.test(f) && /^\d{4}-\d{2}-\d{2}$/.test(t) && f <= t;
+  if (!ok) { journalSetStatus(JOURNAL_MSG_FA.custom_bad); return; }
+  jState.custom = { from: f, to: t };
+  jState.range = 'custom';
+  journalRenderRanges();
+  journalReload();
+}
+
+function journalSearchChanged() {
+  clearTimeout(jState.searchTimer);
+  jState.searchTimer = setTimeout(journalSearchNow, JOURNAL_SEARCH_DEBOUNCE_MS);
+}
+function journalSearchNow() {
+  clearTimeout(jState.searchTimer);
+  const el = document.getElementById('jQ');
+  const q = String((el && el.value) || '').trim().slice(0, 200);
+  if (q === jState.q && jState.loaded) return;
+  jState.q = q;
+  journalReload();
+}
+
+// The shifts the production report uses (journal_store.shifts), for «این شیفت»; the defaults until
+// the service answers. Read again after a minute.
+async function journalEnsureShifts() {
+  if (jState.shifts && Date.now() - jState.shiftsAt < 60000) return;
+  const day = journalDayName(Date.now());
+  const r = await journalGet('/api/production/report?' + new URLSearchParams({ from: day, to: day }).toString());
+  if (r.ok && Array.isArray(r.body.shifts) && r.body.shifts.length) {
+    jState.shifts = r.body.shifts;
+    jState.shiftsSource = String(r.body.shifts_source || '');
+    jState.shiftsAt = Date.now();
+  }
+}
+function journalMinute(hhmm) {
+  const m = /^(\d{2}):(\d{2})$/.exec(String(hhmm || ''));
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+}
+// The shift an instant is in: {name, start (HH:MM), from_ms}. A shift belongs to the day it
+// started on (journal_store.shift_of), so 02:00 is in the night shift that began the day before.
+function journalShiftAt(t_ms, shifts) {
+  const list = (shifts && shifts.length ? shifts : JOURNAL_DEFAULT_SHIFTS)
+    .map(s => ({ name: String(s.name), start: String(s.start), m: journalMinute(s.start) }))
+    .filter(s => s.m !== null).sort((a, b) => a.m - b.m);
+  if (!list.length) return null;
+  const day = journalDayStart(t_ms);
+  const minute = Math.floor((t_ms - day) / 60000);
+  if (minute < list[0].m) {
+    const last = list[list.length - 1];
+    return { name: last.name, start: last.start, from_ms: day - JOURNAL_DAY_MS + last.m * 60000 };
+  }
+  let cur = list[0];
+  for (const s of list) if (s.m <= minute) cur = s;
+  return { name: cur.name, start: cur.start, from_ms: day + cur.m * 60000 };
+}
+
+// The range as {from, to, label}: from inclusive, to exclusive (null: open), as /api/events reads them.
+function journalWindow() {
+  const now = Date.now();
+  const today = journalDayStart(now);
+  if (jState.range === 'shift') {
+    const s = journalShiftAt(now, jState.shifts);
+    if (s) {
+      let label = journalFill(JOURNAL_MSG_FA.shift, { 'نام': s.name, 'ساعت': s.start });
+      if (!jState.shifts || jState.shiftsSource.indexOf('default') === 0) label += ' (' + JOURNAL_MSG_FA.shift_default + ')';
+      return { from: s.from_ms, to: null, label };
+    }
+  }
+  if (jState.range === 'yesterday') return { from: today - JOURNAL_DAY_MS, to: today };
+  if (jState.range === '7d') return { from: today - 6 * JOURNAL_DAY_MS, to: null };
+  if (jState.range === 'custom' && jState.custom.from && jState.custom.to) {
+    const off = jState.tzMin * 60000;
+    const f = Date.parse(jState.custom.from + 'T00:00:00Z') - off;
+    const t = Date.parse(jState.custom.to + 'T00:00:00Z') - off + JOURNAL_DAY_MS;
+    if (Number.isFinite(f) && Number.isFinite(t) && f < t) return { from: f, to: t };
+  }
+  return { from: today, to: null };
+}
+
+function journalFilterParams(win) {
+  const p = new URLSearchParams();
+  const w = win || jState.window || journalWindow();
+  if (w.from !== null && w.from !== undefined) p.set('from_ms', String(w.from));
+  if (w.to !== null && w.to !== undefined) p.set('to_ms', String(w.to));
+  for (const c of journalCategories()) if (jState.cats.has(c[0])) p.append('cat', c[0]);
+  if (jState.q) p.set('q', jState.q);
+  return p;
+}
+
+function journalRangeText(w) {
+  const base = w.to === null || w.to === undefined
+    ? journalFill(JOURNAL_MSG_FA.range_from, { 'از': faDateTime(w.from) })
+    : journalFill(JOURNAL_MSG_FA.range_between, { 'از': faDateTime(w.from), 'تا': faDateTime(w.to) });
+  return w.label ? w.label + '، ' + base : base;
+}
+
+function journalRenderCsvLink() {
+  const a = document.getElementById('jCsv');
+  if (!a) return;
+  const p = journalFilterParams();
+  const q = new URLSearchParams({ view: 'events' });
+  p.forEach((v, k) => q.append(k, v));
+  a.href = JOURNAL + '/api/export.csv?' + q.toString();
+}
+
+function journalSetStatus(text) {
+  const el = document.getElementById('jStatus');
+  if (el) el.textContent = text || '';
+}
+
+// --------------------------------------------- events ---------------------------------------------
+function journalSort(list) {
+  return list.sort((a, b) => (Number(b.t_ms) - Number(a.t_ms)) || (Number(b.id) - Number(a.id)));
+}
+
+async function journalReload() {
+  const gen = ++jState.gen;
+  jState.loading = true;
+  if (jState.range === 'shift') await journalEnsureShifts();
+  if (gen !== jState.gen) return;
+  jState.window = journalWindow();
+  jState.open.clear();
+  jState.before.clear();
+  journalRenderRanges();
+  journalRenderCsvLink();
+  const rt = document.getElementById('jRangeText');
+  if (rt) rt.textContent = journalRangeText(jState.window);
+  journalSetStatus(JOURNAL_MSG_FA.loading);
+  const p = journalFilterParams(jState.window);
+  p.set('limit', String(JOURNAL_PAGE_LIMIT));
+  const r = await journalGet('/api/events?' + p.toString());
+  if (gen !== jState.gen) return;   // a newer reload took over
+  jState.loading = false;
+  jState.loaded = true;
+  if (r.ok) {
+    jState.events = journalSort((r.body.events || []).filter(e => e && Number.isSafeInteger(Number(e.id))));
+    jState.next = r.body.next || null;
+    jState.listError = null;
+  } else {
+    jState.events = [];
+    jState.next = null;
+    jState.listError = r;
+  }
+  journalRenderEvents();
+  if (!jState.kinds && r.ok) journalLoadKinds();
+}
+
+async function journalMore() {
+  if (!jState.next || jState.moreBusy || jState.loading) return;
+  const gen = jState.gen;
+  const next = jState.next;
+  jState.moreBusy = true;
+  try {
+    const p = journalFilterParams(jState.window);
+    p.set('before_t', String(next.before_t));
+    p.set('before_id', String(next.before_id));
+    p.set('limit', String(JOURNAL_PAGE_LIMIT));
+    const r = await journalGet('/api/events?' + p.toString());
+    if (gen !== jState.gen) return;
+    if (!r.ok) {
+      journalSetStatus(journalFill(JOURNAL_MSG_FA.more_failed, { 'علت': journalGetProblem(r) }));
+      return;
+    }
+    const known = new Set(jState.events.map(e => Number(e.id)));
+    const add = (r.body.events || []).filter(e => e && Number.isSafeInteger(Number(e.id)) && !known.has(Number(e.id)));
+    jState.events = journalSort(jState.events.concat(add));
+    jState.next = r.body.next || null;
+    journalRenderEvents();
+  } finally {
+    jState.moreBusy = false;
+  }
+}
+
+// Every 5 s while the events view is in sight: the newest page again, merged in by id. More new
+// events than one page starts the list again from them, so «بیشتر…» never skips a stretch. An
+// event that arrives late with an older time than the newest page shows after «↻ بازخوانی».
+async function journalRefreshTick() {
+  if (!journalEventsVisible() || jState.refreshBusy || jState.loading || jState.moreBusy) return;
+  if (!jState.loaded || jState.listError) { journalReload(); return; }
+  jState.refreshBusy = true;
+  try {
+    const gen = jState.gen;
+    const p = journalFilterParams(jState.window);
+    p.set('limit', String(JOURNAL_PAGE_LIMIT));
+    const r = await journalGet('/api/events?' + p.toString());
+    if (gen !== jState.gen) return;
+    if (!r.ok) { jState.listError = r; journalRenderEvents(); return; }
+    const page = (r.body.events || []).filter(e => e && Number.isSafeInteger(Number(e.id)));
+    const known = new Set(jState.events.map(e => Number(e.id)));
+    const fresh = page.filter(e => !known.has(Number(e.id)));
+    if (!fresh.length) return;
+    if (jState.events.length && fresh.length === page.length && r.body.next) {
+      jState.events = journalSort(page);
+      jState.next = r.body.next;
+    } else {
+      jState.events = journalSort(jState.events.concat(fresh));
+      if (!jState.events.length) jState.next = r.body.next || null;
+    }
+    journalRenderEvents();
+  } finally {
+    jState.refreshBusy = false;
+  }
+}
+
+function journalKindTitle(ev) {
+  const k = jState.kinds && jState.kinds[ev.kind];
+  return (k && k.title_fa) || ev.title_fa || String(ev.kind || '');
+}
+function journalCauseTitle(ev) {
+  if (!ev.cause) return '';
+  const c = jState.causes && jState.causes[ev.cause];
+  return (c && c.title_fa) || ev.cause_fa || String(ev.cause);
+}
+function journalIsStop(ev) {
+  return ev.category === 'stop' || ev.severity === 'stop';
+}
+
+function journalDetailsHtml(ev) {
+  const keep = ['id', 'utc', 'jalali', 'time_local', 'kind', 'category', 'severity', 'cause', 'subject', 'fault_code',
+    'fault_name', 'src', 'boot', 'seq', 'route', 'req', 'armed', 'gantry_enabled', 'datum_set', 'x_mm', 'y_mm', 'msg', 'data'];
+  const d = {};
+  for (const k of keep) if (ev[k] !== undefined && ev[k] !== null && ev[k] !== '') d[k] = ev[k];
+  return `<div class="j-det" title="${esc(JOURNAL_MSG_FA.details_title)}"><pre>${esc(JSON.stringify(d, null, 2))}</pre></div>`;
+}
+
+function journalBeforeRowHtml(e, selfId) {
+  const self = Number(e.id) === selfId ? ' j-self' : '';
+  const causeTitle = journalCauseTitle(e);
+  const causeHtml = causeTitle ? ' · ' + esc(causeTitle) : '';
+  const msgHtml = e.msg ? `<span class="j-srv">${esc(e.msg)}</span>` : '';
+  return `<div class="j-before-row${esc(self)}"><span class="j-time">${esc(faDateTime(e.t_ms, true))}</span>` +
+    `<span><b>${esc(journalKindTitle(e))}</b>${causeHtml}${msgHtml}</span></div>`;
+}
+function journalBeforeHtml(ev) {
+  const b = jState.before.get(Number(ev.id));
+  if (!b) return '';
+  let bodyHtml;
+  if (b.loading) bodyHtml = `<div class="note">${esc(JOURNAL_MSG_FA.loading)}</div>`;
+  else if (b.error) bodyHtml = `<div class="note">${esc(journalGetProblem(b.error))}</div>`;
+  else {
+    const rows = b.events.slice().sort((x, y) => (Number(x.t_ms) - Number(y.t_ms)) || (Number(x.id) - Number(y.id)));
+    const others = rows.filter(e => Number(e.id) !== Number(ev.id));
+    const rowsHtml = rows.map(e => journalBeforeRowHtml(e, Number(ev.id))).join('');
+    const emptyHtml = others.length ? '' : `<div class="note">${esc(JOURNAL_MSG_FA.before_empty)}</div>`;
+    const moreHtml = b.more ? `<div class="note">${esc(JOURNAL_MSG_FA.before_more)}</div>` : '';
+    bodyHtml = moreHtml + rowsHtml + emptyHtml;
+  }
+  return `<div class="j-before"><div class="note">${esc(JOURNAL_MSG_FA.before_title)}</div>${bodyHtml}</div>`;
+}
+
+function journalRowHtml(ev) {
+  const id = Number(ev.id);
+  const cls = ['j-row'];
+  if (journalIsStop(ev)) cls.push('j-stop');
+  else if (ev.category === 'refusal') cls.push('j-refusal');
+  else if (ev.severity === 'warning') cls.push('j-warning');
+  const causeTitle = journalCauseTitle(ev);
+  const causeHtml = causeTitle ? ` <span class="j-cause">· ${esc(causeTitle)}</span>` : '';
+  const subjHtml = ev.subject ? `<span class="j-subj">${esc(ev.subject)}</span>` : '';
+  const fa = ev.kind === 'refusal' ? journalRefusalFa(ev.msg) : '';
+  const faHtml = fa ? `<div class="j-fa">${esc(fa)}</div>` : '';
+  const msgHtml = ev.msg ? `<span class="j-srv">${esc(ev.msg)}</span>` : '';
+  const beforeBtnHtml = journalIsStop(ev)
+    ? `<button type="button" class="btn btn-xs" onclick="journalShowBefore(${esc(id)})">${esc(JOURNAL_MSG_FA.before)}</button>` : '';
+  const detHtml = jState.open.has(id) ? journalDetailsHtml(ev) : '';
+  const beforeHtml = journalBeforeHtml(ev);
+  return `<div class="${esc(cls.join(' '))}" data-id="${esc(id)}">` +
+    `<div class="j-time" title="${esc(ev.utc || '')}">${esc(faDateTime(ev.t_ms, true))}</div>` +
+    `<div><div class="j-title"><b>${esc(journalKindTitle(ev))}</b>${causeHtml}${subjHtml}</div>${faHtml}${msgHtml}</div>` +
+    `<div class="j-acts"><button type="button" class="btn btn-xs" aria-pressed="${esc(String(jState.open.has(id)))}" onclick="journalToggleDetails(${esc(id)})">${esc(JOURNAL_MSG_FA.details)}</button>${beforeBtnHtml}</div>` +
+    `${detHtml}${beforeHtml}</div>`;
+}
+
+function journalRenderEvents() {
+  const list = document.getElementById('jList');
+  const more = document.getElementById('jMore');
+  if (more) more.hidden = !jState.next;
+  if (!list) return;
+  if (jState.listError) {
+    list.innerHTML = `<div class="j-empty">${esc(journalGetProblem(jState.listError))}</div>`;
+    journalSetStatus('');
+    return;
+  }
+  if (!jState.events.length) {
+    list.innerHTML = `<div class="j-empty">${esc(JOURNAL_MSG_FA.empty)}</div>`;
+    journalSetStatus('');
+    return;
+  }
+  list.innerHTML = jState.events.map(journalRowHtml).join('');
+  journalSetStatus(journalFill(jState.next ? JOURNAL_MSG_FA.shown : JOURNAL_MSG_FA.all, { n: String(jState.events.length) }));
+}
+
+function journalToggleDetails(id) {
+  const n = Number(id);
+  if (jState.open.has(n)) jState.open.delete(n); else jState.open.add(n);
+  journalRenderEvents();
+}
+
+// «۶۰ ثانیهٔ قبل»: every event of the 60 s up to and including this stop, whatever the filters.
+async function journalShowBefore(id) {
+  const n = Number(id);
+  const ev = jState.events.find(e => Number(e.id) === n);
+  if (!ev) return;
+  if (jState.before.has(n)) { jState.before.delete(n); journalRenderEvents(); return; }
+  jState.before.set(n, { loading: true });
+  journalRenderEvents();
+  const t = Number(ev.t_ms);
+  const p = new URLSearchParams({ from_ms: String(t - JOURNAL_BEFORE_MS), to_ms: String(t + 1), limit: '500' });
+  const r = await journalGet('/api/events?' + p.toString());
+  if (!jState.before.has(n)) return;   // closed meanwhile
+  jState.before.set(n, r.ok ? { events: r.body.events || [], more: !!r.body.next } : { error: r });
+  journalRenderEvents();
+}
+
+// ---------------------------------------------- note ----------------------------------------------
+function journalNoteOpen(open) {
+  const f = document.getElementById('jNoteForm');
+  if (!f) return;
+  f.hidden = open === undefined ? !f.hidden : !open;
+  const s = document.getElementById('jNoteStatus');
+  if (s && !f.hidden) s.textContent = '';
+}
+function journalSubjectOk(s) {
+  const m = /^([a-z][a-z0-9_]*)(?::([A-Za-z0-9_]+))?$/.exec(s);
+  if (!m) return false;
+  const range = JOURNAL_SUBJECT_RANGES[m[1]];
+  if (!range) return true;
+  if (!m[2] || !/^\d{1,9}$/.test(m[2])) return false;
+  const n = Number(m[2]);
+  return n >= range[0] && n <= range[1];
+}
+function journalNoteSend() {
+  const textEl = document.getElementById('jNoteText');
+  const subjEl = document.getElementById('jNoteSubject');
+  const status = document.getElementById('jNoteStatus');
+  const say = t => { if (status) status.textContent = t; };
+  const text = String((textEl && textEl.value) || '').trim();
+  const subject = String((subjEl && subjEl.value) || '').trim();
+  if (!text) { say(JOURNAL_MSG_FA.note_empty); return null; }
+  if (text.length > 4000) { say(JOURNAL_MSG_FA.note_long); return null; }
+  if (subject && !journalSubjectOk(subject)) { say(JOURNAL_MSG_FA.note_subject); return null; }
+  const body = { text };
+  if (subject) body.subject = subject;
+  const uid = journalPost('/api/note', body);
+  if (textEl) textEl.value = '';
+  say(JOURNAL_MSG_FA.note_queued);
+  return uid;
+}
+
+// --------------------------------------------- health ---------------------------------------------
+function journalStatHtml(label, value) {
+  return `<div class="stat"><span class="fl">${esc(label)}</span><b class="fa">${esc(value)}</b></div>`;
+}
+function journalRenderHealthWarnings() {
+  const host = document.getElementById('jHealthWarnings');
+  if (!host) return;
+  host.innerHTML = jState.warnings.length
+    ? jState.warnings.map(journalBannerHtml).join('')
+    : `<div class="note">${esc(JOURNAL_MSG_FA.no_warnings)}</div>`;
+}
+function journalRenderOutboxInfo() {
+  const host = document.getElementById('jOutboxInfo');
+  if (!host) return;
+  const o = journalOutboxRead();
+  const lines = [o.items.length ? journalFill(JOURNAL_MSG_FA.outbox_waiting, { n: String(o.items.length) }) : JOURNAL_MSG_FA.outbox_empty];
+  const last = o.items.filter(i => i.last_error).sort((a, b) => (Number(b.last_ms) || 0) - (Number(a.last_ms) || 0))[0];
+  if (last) lines.push(journalFill(JOURNAL_MSG_FA.outbox_last_error, { 'علت': last.last_error }));
+  if (o.dropped.cap || o.dropped.refused) lines.push(journalFill(JOURNAL_MSG_FA.outbox_counts, { cap: String(o.dropped.cap), refused: String(o.dropped.refused) }));
+  if (!jState.storageOk) lines.push(JOURNAL_MSG_FA.outbox_memory);
+  host.innerHTML = lines.map(l => `<div>${esc(l)}</div>`).join('');
+}
+function journalRenderHealth() {
+  const h = jState.health;
+  const stateEl = document.getElementById('jHealthState');
+  const stats = document.getElementById('jHealthStats');
+  const dir = document.getElementById('jBackupDir');
+  if (stateEl) {
+    stateEl.textContent = jState.healthError === 'down' ? JOURNAL_WARN_FA.journal_down
+      : jState.healthError ? journalFill(JOURNAL_WARN_FA.health_refused, { 'علت': jState.healthError })
+      : (h ? journalFill(JOURNAL_MSG_FA.health_at, { t: faDateTime(jState.healthAt, true) }) : JOURNAL_MSG_FA.health_unknown);
+  }
+  const pj = machineState && machineState.journal && typeof machineState.journal === 'object' ? machineState.journal : null;
+  const outbox = journalOutboxRead();
+  const cells = [];
+  if (h) {
+    const b = h.backup || {}, m = b.mirror || {}, db = h.db || {}, ing = h.ingest || {};
+    cells.push([JOURNAL_MSG_FA.stat_last_backup, b.last_ok_ms ? faDateTime(b.last_ok_ms) + (b.file ? ' (' + b.file + ')' : '') : JOURNAL_MSG_FA.none]);
+    let mirror = JOURNAL_MSG_FA.mirror_unset;
+    if (m.named) {
+      mirror = String(m.dir || '') + ': ' + (m.there === false ? JOURNAL_MSG_FA.mirror_not_there
+        : (m.last_ok === false ? JOURNAL_MSG_FA.mirror_copy_failed : (m.there === true ? JOURNAL_MSG_FA.mirror_there : JOURNAL_MSG_FA.unknown)));
+    }
+    cells.push([JOURNAL_MSG_FA.stat_mirror, mirror]);
+    cells.push([JOURNAL_MSG_FA.stat_disk, h.disk_free_mb === null || h.disk_free_mb === undefined ? JOURNAL_MSG_FA.unknown : journalSizeFa(Number(h.disk_free_mb) * 1048576)]);
+    cells.push([JOURNAL_MSG_FA.stat_db, journalSizeFa(db.bytes)]);
+    cells.push([JOURNAL_MSG_FA.stat_db_state, JOURNAL_DB_STATE_FA[db.state] || String(db.state || JOURNAL_MSG_FA.unknown)]);
+    cells.push([JOURNAL_MSG_FA.stat_backlog, journalSizeFa(ing.backlog_bytes) + '، ' + journalFill(JOURNAL_MSG_FA.files, { n: String(Number(ing.pending_files) || 0) })]);
+    cells.push([JOURNAL_MSG_FA.stat_bad_lines, ing.bad_lines === null || ing.bad_lines === undefined ? JOURNAL_MSG_FA.unknown : String(ing.bad_lines)]);
+  }
+  if (pj) {
+    cells.push([JOURNAL_MSG_FA.stat_ps, (JOURNAL_PS_STATE_FA[pj.state] || String(pj.state)) + '؛ ' +
+      journalFill(JOURNAL_MSG_FA.ps_written, { w: String(Number(pj.written) || 0), q: String(Number(pj.queued) || 0), d: String(Number(pj.dropped) || 0) })]);
+  }
+  cells.push([JOURNAL_MSG_FA.stat_outbox, String(outbox.items.length)]);
+  if (stats) stats.innerHTML = cells.map(c => journalStatHtml(c[0], c[1])).join('');
+  if (dir) {
+    const root = h && typeof h.data_root === 'string' ? h.data_root : '';
+    const sep = root.indexOf('\\') >= 0 || /^[A-Za-z]:/.test(root) ? '\\' : '/';
+    dir.textContent = root ? root.replace(/[\\/]+$/, '') + sep + 'backup' : '—';
+  }
+  journalRenderOutboxInfo();
+  journalRenderHealthWarnings();
+}
+
+// «💾 پشتیبان‌گیری الان»: the service takes a verified backup at once and answers its report. Not
+// through the outbox: it is an action whose answer the operator waits for, not a record.
+async function journalBackupNow() {
+  if (jState.backupBusy) return;
+  jState.backupBusy = true;
+  const out = document.getElementById('jBackupResult');
+  const say = lines => { if (out) out.innerHTML = lines.map(l => `<div>${esc(l)}</div>`).join(''); };
+  say([JOURNAL_MSG_FA.backup_running]);
+  let r = null;
+  try {
+    r = await journalFetch('/api/backup/now', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
+      JOURNAL_BACKUP_TIMEOUT_MS);
+  } catch (e) {
+    r = null;
+  }
+  try {
+    if (!r) { say([JOURNAL_WARN_FA.journal_down]); return; }
+    const b = r.body && typeof r.body === 'object' ? r.body : {};
+    const lines = [];
+    if (r.status === 200 && b.ok !== false) lines.push(journalFill(JOURNAL_MSG_FA.backup_ok, { file: b.file || JOURNAL_MSG_FA.unknown }));
+    else lines.push(journalRefusalText(b.reason));
+    const m = b.mirror && typeof b.mirror === 'object' ? b.mirror : null;
+    if (m && m.ok === true) lines.push(JOURNAL_MSG_FA.backup_mirror_ok);
+    if (m && m.ok === false) lines.push(journalFill(JOURNAL_MSG_FA.backup_mirror_failed, { 'علت': m.error || JOURNAL_MSG_FA.unknown }));
+    const failures = Array.isArray(b.failures) ? b.failures : [];
+    if (failures.length) {
+      lines.push(journalFill(JOURNAL_MSG_FA.backup_failures, {
+        list: failures.map(f => (f && typeof f === 'object') ? (String(f.stage || '?') + ': ' + String(f.error || '')) : String(f)).join('؛ '),
+      }));
+    }
+    if (b.error) lines.push(String(b.error));
+    say(lines);
+  } finally {
+    jState.backupBusy = false;
+    journalPollTick(true);
+  }
+}
+
+// --------------------------------------------- start ---------------------------------------------
+// Runs once, at the end of the page's script: the outbox goes at once and every 30 s, the header's
+// readings every 10 s and the events view every 5 s, each skipping its turn while the page is
+// hidden or its last request is unanswered. Nothing here waits for the journal service.
+function journalBoot() {
+  journalRenderCats();
+  journalRenderRanges();
+  journalFlush();
+  journalPollTick();
+  jState.timers.push(setInterval(() => { journalFlush(); }, JOURNAL_OUTBOX_RETRY_MS));
+  jState.timers.push(setInterval(() => { journalPollTick(); }, JOURNAL_POLL_MS));
+  jState.timers.push(setInterval(() => { journalRefreshTick(); }, JOURNAL_EVENTS_REFRESH_MS));
+  try {
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) return;
+      journalPollTick();
+      journalRefreshTick();
+    });
+  } catch (e) {}
+}
+journalBoot();
 </script>
 </body>
 </html>

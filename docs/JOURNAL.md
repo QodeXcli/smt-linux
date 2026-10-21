@@ -7,7 +7,7 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 8**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 9**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
 reading and keeping: the queries, the production report, CSV export, verified backups and
@@ -24,9 +24,14 @@ report and its scheduled backups (*The journal service*); and, from step 8, the 
 (`Launch-SMT-Studio.ps1`), which moves the previous session's logs aside, starts the journal
 service first, gives it and the server the data root, and writes a spool of its own: its start,
 how the session ended and what the window-close disarm POST returned (*What the launcher
-records*). From step 8 the spools reach `smt.db` while SMT Studio runs, because the launcher
-starts the service; with SMT Studio closed, *Restoring by hand* has the one-liner. The page
-writes no spool yet. Steps 4 to 6 and step 8 are the ones that change what runs on the machine PC. Step 4 changed
+records*); and, from step 9, the page's records hub in tab 9 «🗂️ سوابق» (`webui/index.html`): the
+events view «📒 رویدادها», the backup and health view «💾 پشتیبان و سلامت سوابق», the header chips
+«🛑 N توقف امروز» and «⚠ ثبت سوابق» with their Persian banners, and notes («✍ یادداشت») posted through
+an outbox the page keeps in the browser (*The page: tab 9 and the header*). From step 8 the spools
+reach `smt.db` while SMT Studio runs, because the launcher starts the service; with SMT Studio
+closed, *Restoring by hand* has the one-liner. The page writes no spool file of its own: from
+step 9 it posts its notes to the service, which writes them into its own spool as `page` events.
+Steps 4 to 6, step 8 and step 9 are the ones that change what runs on the machine PC. Step 4 changed
 where two lines are printed and, in a path that is dormant while no encoder is wired, what
 `Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
 every refusal and every answer are unchanged, and the one thing the server sends that it did
@@ -38,9 +43,16 @@ were. Step 7 changes nothing that runs on the machine. Step 8 changes the launch
 the machine nothing new (the window-close disarm is the same POST with the same 5 s timeout),
 but it now records what that POST returned and waits 500 ms after it before the kill instead of
 killing at once, it starts a third process (the journal service), and a start that fails now
-stops exactly what that launch started, before its message box (*What the launcher records*). A backup or a rebuild can be run by
-hand from the command line (*The command line*). The page's writes and the other producers
-arrive in later steps.
+stops exactly what that launch started, before its message box (*What the launcher records*).
+Step 9 changes the page (tab 9, the header, a style block, one line of `setTab` and a section at
+the end of its script), one text in `journal_store.py` (the disk texts name the button that exists),
+and the page's requests to the journal service on `localhost:8083`. Those requests go through the
+page's `serverFetch` into a registry of their own, so STOP and Disarm never abort them, and none of
+them takes one of the six connections STOP needs to the server's port. No button, check or command
+elsewhere on the page changes, nothing it shows disables anything, and nothing it shows is a safety
+function.
+A backup or a rebuild can be run by hand from the command line (*The command line*). The page's
+other writes (runs, measurements, maintenance resets) arrive in step 10.
 
 ## ⚠ A record, not a safety function
 
@@ -97,8 +109,8 @@ and 3); the server's kinds, marked *(step 5)* or *(step 6)* below (*What the ser
 and, from step 7, the journal service's own `journal.start`, `spool.close`, `config.file_changed`
 and `config.values_lost`; and, from step 8, the launcher's `launcher.start`,
 `launcher.session_end` and `spool.close` (*What the launcher records*). The service also relays
-what the page posts (`measurement`, `run.*`, `note`, `maintenance.action`, `setting.changed`),
-but the page posts nothing yet. The page starts writing in a later step.
+what the page posts (`measurement`, `run.*`, `note`, `maintenance.action`, `setting.changed`). From
+step 9 the page posts `note` («✍ یادداشت»); it starts posting the others in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -688,8 +700,9 @@ is taken goes on ingesting and tries the port again (below). A service that exit
 says why in one `{"ok": false, "error": ...}` line on stdout, so in `logs\journal.log`: exit 3
 for `journal.lock` held, exit 1 for a data folder it cannot use. A running service writes its
 log lines (a database that did not open among them) to stderr, so to `logs\journal.err.log`. It reads the
-server's and the launcher's spools; until the page writes its own (a later step), that and its
-own events, the configuration files and the vision-cal records are what it records. With SMT
+server's and the launcher's spools; with its own events, what the page posts (from step 9, notes,
+which it writes into its own spool), the configuration files and the vision-cal records, that is
+what it records. With SMT
 Studio closed, run it by hand from the code folder:
 
 ```
@@ -920,8 +933,8 @@ These are the plan's codes:
 | `db_newer` | `smt.db` was made by a newer version: it is read, never written, and the spools keep everything | بانک سوابق با نسخهٔ جدیدتری ساخته شده و این نسخه آن را تغییر نمی‌دهد؛ رویدادها روی دیسک نگه داشته می‌شوند. رفع: نسخهٔ جدیدتر را نصب کنید. |
 | `db_recovered` | a damaged database was replaced by a verified backup and the spools replayed; shown for 24 hours | بانک سوابق آسیب دیده بود و از پشتیبان {تاریخ} بازسازی شد؛ رویدادهای بعد از آن دوباره از data\spool خوانده شدند. فایل آسیب‌دیده نگه داشته شد: {نام}. |
 | `sqlite_too_old` | Python's SQLite is older than 3.38: no database, the spools keep everything | نسخهٔ SQLite پایتون ({v}) قدیمی است (حداقل 3.38)؛ بانک ساخته نشد و رویدادها روی دیسک می‌مانند. رفع: پایتون را به‌روز کنید. |
-| `disk_low` | less than 2 GB free on the data drive (`SMT_JOURNAL_DISK_LOW_MB`; a threshold set there is written in the text in place of «۲ گیگابایت») | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. |
-| `disk_critical` | less than 500 MB free (`SMT_JOURNAL_DISK_CRITICAL_MB`; a threshold set there is written in the text in place of «۲ گیگابایت»): no backup is taken | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود. |
+| `disk_low` | less than 2 GB free on the data drive (`SMT_JOURNAL_DISK_LOW_MB`; a threshold set there is written in the text in place of «۲ گیگابایت») | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. |
+| `disk_critical` | less than 500 MB free (`SMT_JOURNAL_DISK_CRITICAL_MB`; a threshold set there is written in the text in place of «۲ گیگابایت»): no backup is taken | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود. |
 | `backup_stale` | no verified backup for more than 48 hours | بیش از ۲ روز است پشتیبان سالمی گرفته نشده ({آخرین}، علت: {خطا}). رفع: «💾 پشتیبان‌گیری الان» را بزنید. |
 | `mirror_missing` | `reason: not_there`, the named second folder is not there; `reason: copy_failed`, the last copy to it failed | پوشهٔ پشتیبان دوم ({مسیر}) در دسترس نیست؛ پشتیبان فقط روی همین دیسک است. رفع: فلش یا درایو دوم را وصل کنید یا مسیر را عوض کنید. |
 | `data_root_risky` | the data folder is UNC, under OneDrive, on a network drive or on a removable drive; `reason` says which | پوشهٔ سوابق روی OneDrive یا شبکه است و بانک ممکن است خراب شود. رفع: SMT_DATA_ROOT را روی یک پوشهٔ محلی مثل C:\SMT-Data بگذارید. |
@@ -941,6 +954,153 @@ Health also shows these, in the same form:
 | `journal_spool_error` | the journal's own spool refused a write | سرویس سوابق نمی‌تواند در فایل صف خودش در data\spool بنویسد ({علت}). یادداشت‌ها، اندازه‌گیری‌ها و رویدادهای صفحه تا رفع مشکل در صف خود صفحه می‌مانند و دوباره فرستاده می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
 | `db_open_failed` | `smt.db` did not open (locked, unreadable); tried again every 5 s | بانک سوابق (data\smt.db) باز نشد ({علت})؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و سرویس هر چند ثانیه دوباره تلاش می‌کند. رفع: اگر برنامهٔ دیگری آن فایل را باز کرده، ببندید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید. |
 | `recovery_failed` | a damaged database could not be recovered (tried again after 5 s, 30 s, then every 2 minutes), or was damaged again within 10 minutes of a recovery that succeeded (writing then stops until a restart) | بانک سوابق آسیب دیده بود و بازسازی آن انجام نشد ({علت}). رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و چیزی پاک نشده است. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، پوشهٔ data را برای بررسی بفرستید. |
+
+## The page: tab 9 and the header
+
+From step 9, tab 9 «🗂️ سوابق» of `webui/index.html` is the journal's page, with two chips in the
+header. ⚠ **It is a record, not a safety function.** Nothing on it stops, prevents or detects
+anything in time: a stop row says that software asked for a stop, never that anything stopped,
+and «🛑 N توقف امروز» counts rows. The standing residuals are unchanged: a single-channel E-stop
+that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+nothing; no software stop reaches the head board's Z lifts or rotations, and the effect of `106r`
+on a Z lift is unproven. Pressing the E-stop is not recorded: its input is wired to no controller.
+
+### The records hub
+
+The tab's segmented bar has the plan's seven views: «📒 رویدادها» (the default), «🏭 تولید»،
+«🔧 نگهداری»، «📏 اندازه‌گیری‌ها»، «🎯 تنظیمات و کالیبراسیون»، «📸 عکس قطعه‌ها» and
+«💾 پشتیبان و سلامت سوابق». Step 9 builds the events view and the backup and health view, and moves
+the camera service's evidence grid, unchanged, under «📸 عکس قطعه‌ها», with the `calibration` kind
+and outcome («کالیبراسیون») it lacked. The other four say in Persian that their table is not built
+yet and where their records show meanwhile, with a button to the events view and their chip; step
+10 builds them. Opening the tab loads the view last open.
+
+### «📒 رویدادها»
+
+- The fixed note (`NOTE_FA`) is shown verbatim at the top.
+- **Ranges.** «این شیفت»: the shift now, from the production report's shifts
+  (`/api/production/report`, the defaults until it answers), a shift belonging to the day it
+  started on, so 02:00 is in the night shift begun at 23:00 the day before; «امروز»: from Tehran
+  midnight (the database's offset, `tz.expected_offset_min` of `/api/health`, +210 until it
+  answers); «دیروز»; «۷ روز»: today and the six days before; «بازه…»: two Gregorian days, from the
+  first's Tehran midnight to the end of the last, refused with a sentence when the first is after
+  the last. `from_ms` is inclusive and `to_ms` exclusive, as `/api/events` reads them, and the line
+  under the ranges spells the range out in Jalali dates.
+- **Chips**, one per category, labelled from `/api/kinds` (the page's own copy of
+  `journal_store.CATEGORIES` until it answers). Pressed chips are sent as repeated `cat`; none
+  pressed is every category.
+- **Search** «جستجو (فارسی یا انگلیسی)»: `q`, at most 200 characters, 400 ms after the last key or
+  at Enter.
+- **Rows**, newest first: the Jalali date and the Tehran time to the second, the kind's Persian
+  title from `/api/kinds`, the cause's title and the subject. Stops are red and refusals amber;
+  a warning is marked. A refusal shows `translateRefusal(msg)`'s Persian with the server's own
+  text small underneath (⚠ an entry of `REFUSAL_FA` that reads the live machine state, a jog limit
+  or whether switch homing is available, describes the machine now, not when the row was
+  written; the server's text underneath is what was said then). «جزئیات» shows what was stored
+  for the row, its data included. Every value is escaped.
+- **«۶۰ ثانیهٔ قبل»**, on a stop: every event of the 60 s up to and including it, whatever the
+  chips and the search, oldest first, at most 500 (`from_ms` = t − 60000, `to_ms` = t + 1).
+- **«بیشتر…»**: 100 rows a request, then the page before the last row, keyset on the `next`
+  that `/api/events` answers (`before_t`, `before_id`), so no row is skipped or shown twice.
+- **Refresh** every 5 s while tab 9, this view and the page are all in sight: the newest page
+  again, merged in by id; more new rows than a page starts the list again from them. An event
+  that arrives late with a time older than the newest page shows after «↻ بازخوانی».
+- **«⬇ خروجی Excel (CSV)»** is a link to `/api/export.csv?view=events` with the same range,
+  chips and search (*CSV export*), opened in a new tab.
+- **«✍ یادداشت»**: a text of 1 to 4000 characters and an optional subject (`nozzle:1`..`12`,
+  `feeder:1`..`80`, or a plain name), checked in the page as the service checks them, posted to
+  `/api/note` through the outbox with the moment «ثبت یادداشت» was pressed as its `t_ms`. A note
+  is never edited or removed.
+- The chip «🛑 N توقف امروز» counts `/api/events/summary`'s `stops` (the rows of `v_stop`, which
+  leave out the `stop.software` requests themselves). The list it opens (the stop chip, today) has
+  both: each `stop.software` request and each `safe_state` row, in one list in time order, not
+  paired with one another. A `safe_state` row is the server's record that it asked for the drives
+  to be switched off, never that they were.
+
+### The header: «🛑 N توقف امروز» and «⚠ ثبت سوابق»
+
+- **«🛑 N توقف امروز»** shows today's `stops` from `/api/events/summary`, 0 included, whenever the
+  summary was read, and hides while it cannot be. Pressing it opens tab 9's events view with the
+  stop chip and «امروز».
+- **«⚠ ثبت سوابق»** shows only while something is wrong with the record, and with the number of
+  warnings: the server's journal block (`spool_error` for `state` `error`, `journal_not_set_up` for `off`, `dropped`
+  while `dropped` is above zero, dated from that session's `log.gap` lines and «نامعلوم» until
+  they account for every drop); `/api/health` not answering (`journal_down`), answering something
+  that is not its report (`health_refused`, with the status and reason), or listing warnings; or
+  this page's own outbox (`outbox_dropped`, `outbox_refused`, `storage_unavailable`). The server's
+  block comes from the status the page already polls every second, so the journal adds no
+  request to the server's port; `/api/health` and the summary are read every 10 s while the page
+  is visible, at once when it becomes visible, and never with two requests in flight.
+- **The banners** under the header: a warning not seen before opens them; «بستن» closes them
+  until another appears; one that clears and comes back opens them again (the closed ones are
+  kept in `localStorage` `smtJournalBannersClosed`). `previous_session_armed`, `spool_error`,
+  `dropped`, `outbox_dropped`, `journal_not_set_up` and `storage_unavailable` have a red edge. **None disables a button,
+  refuses a command or stops anything.**
+- The page holds every Persian text itself, keyed by code, word for word the service's (*Health
+  and its warnings*), and reads the values the service filled into its copy back out against
+  its template; a text that does not match it (a disk threshold set through the environment) is
+  shown as the service sent it, and a code the page has no text for is shown as
+  `warning_unknown`, with the code. The codes only the page raises:
+
+| code | shown when | Persian text |
+|---|---|---|
+| `journal_down` | `/api/health` does not answer (8 s) | سرویس سوابق جواب نمی‌دهد. دستگاه کار می‌کند و سرور رویدادها را روی دیسک (data\spool) نگه می‌دارد؛ با اجرای دوبارهٔ سرویس وارد بانک می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر نشد، وجود C:\Python314 را بررسی کنید. |
+| `health_refused` | `/api/health` answers with something that is not its report | سرویس سوابق جواب داد ولی وضعیت خودش را نفرستاد ({علت})، پس هشدارهایش اینجا دیده نمی‌شوند. دستگاه کار می‌کند و رویدادها روی دیسک (data\spool) نگه داشته می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `spool_error` | the server's `journal.state` is `error` | ثبت رویدادها روی دیسک متوقف شده: {علت}. دستگاه کار می‌کند و تا ۲۰٬۰۰۰ رویداد در حافظه نگه داشته می‌شود؛ اگر ادامه پیدا کند رویدادها از دست می‌روند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
+| `journal_not_set_up` | the server's `journal.state` is `off`: the journal never started in this run, so nothing is recorded, stops included | ثبت سوابق در این اجرای SMT Studio راه نیفتاده است، پس رویدادها، از جمله توقف‌ها، ثبت نمی‌شوند. دستگاه کار می‌کند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `dropped` | the server's `journal.dropped` is above zero | {n} رویداد ثبت نشد چون صف حافظه پر شد ({از} تا {تا})؛ در فهرست «شکاف ثبت» نشان داده می‌شود. |
+| `outbox_dropped` | the page's outbox passed 500 items and dropped its oldest | {n} رویداد این صفحه (مثل یادداشت) ثبت نشد، چون صف این صفحه از ۵۰۰ مورد پر شد و قدیمی‌ترین‌ها کنار گذاشته شدند. دستگاه کار می‌کند. رفع: سرویس سوابق را دوباره راه بیندازید (SMT Studio را ببندید و دوباره باز کنید) تا صف خالی شود؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید. |
+| `outbox_refused` | the service refused an item for good (a 4xx but 408 and 429) | {n} رویداد این صفحه را سرویس سوابق نپذیرفت و کنار گذاشته شد (آخرین علت: {علت}). دستگاه کار می‌کند. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید. |
+| `storage_unavailable` | the browser's `localStorage` cannot be read or written | حافظهٔ مرورگر (localStorage) در دسترس نیست، پس رویدادهای این صفحه که هنوز به سرویس سوابق نرسیده‌اند فقط تا بسته شدن همین صفحه نگه داشته می‌شوند. رفع: صفحه را در پنجرهٔ معمولی مرورگر باز کنید، نه در پنجرهٔ ناشناس، و ذخیرهٔ داده را در تنظیمات مرورگر مجاز کنید. |
+| `warning_unknown` | `/api/health` sends a code the page has no text for | سرویس سوابق هشداری با کد {کد} فرستاد که این صفحه متنش را ندارد. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+
+### The page's outbox
+
+What the page writes goes through `journalPost`: an outbox in `localStorage` `smtJournalOutbox`,
+`{v: 1, items: [{uid, path, body, queued_ms, tries, last_ms, last_error}], dropped: {cap,
+refused, last_refused}}`, read again before every change so a second tab's items are kept.
+
+- Each item gets a `uid` once (`crypto.randomUUID`, or random text where it is missing) and
+  keeps it and its `t_ms` (when it happened, not when it was accepted) through every retry; a
+  uid already waiting is not queued twice. The service relays a page event as (`page`, uid, 0),
+  so an item posted twice, by a retry or by a second tab, is one row, and the same uid with
+  another body is refused `409 uid_conflict`.
+- It is posted at once, at every load, every 30 s, and after each `/api/health` read that
+  succeeds, oldest first, one pass at a time, each request given up after 8 s. A 200 removes the
+  item. A 4xx other than 408 and 429 is the request's own fault and never better on a retry: the
+  item is set aside and counted (`dropped.refused`, with the last one's reason), and
+  `outbox_refused` shows. A network failure ends the pass; a 5xx keeps the item and moves on to
+  the next, and three 5xx in a row end the pass.
+- At most 500 items: past that the oldest are dropped and counted (`dropped.cap`), and
+  `outbox_dropped` shows. «صفر کردن شمارش» in the health view clears both counts.
+- Without `localStorage` the outbox lives in the page's memory until it closes, and
+  `storage_unavailable` shows. An outbox that is not JSON is kept aside under
+  `smtJournalOutbox.unreadable`, never thrown away.
+- The launcher's app window keeps its profile in `%LOCALAPPDATA%\SMT-Studio\browser-profile`, so
+  what waits when SMT Studio closes is posted at the next start.
+
+### «💾 پشتیبان و سلامت سوابق»
+
+«آخرین پشتیبان سالم»، «پشتیبان دوم»، «فضای آزاد»، «اندازهٔ بانک»، «در صف ورود به بانک» and
+«خطوط خوانده‌نشده» from `/api/health`, the database's state, the server's journal block and the
+outbox; the warnings in force; the outbox and its counts; the backup folder (`<data root>\backup`)
+with what is kept; and «بازگرداندن سوابق با دست», the four steps of *Restoring by hand* in Persian.
+«💾 پشتیبان‌گیری الان» posts `/api/backup/now` straight to the service, not through the outbox (it
+is an action whose answer the operator waits for, not a record), one at a time, given up after
+180 s, and shows the report in Persian: the file, the second copy, and the stages that failed. A
+backup copies files only; it sends the machine nothing and moves nothing.
+
+### The page's requests, and STOP
+
+Every request of the journal's section goes to `JOURNAL = 'http://localhost:8083'` through one function, `journalFetch`, which calls the page's `serverFetch` with the journal's own registry, `journalInflight`, and an 8 s timeout. `serverFetch` is the page's one funnel for requests. `abortServerFetches` (STOP and Disarm) aborts only the server's registry, `inflightFetches`, so STOP never aborts a journal request; and the journal's requests never take one of the six connections STOP needs to the server, since a browser opens at most six per host and port. `scripts/test_page_stop.mjs` section 9 is unchanged. The journal section makes no `fetch()` of its own. Section 9b of that test pins `CAM` and `JOURNAL` to their ports, checks that `${JOURNAL}` appears once, in `journalFetch`, and that every request the page made went to localhost 8080, 8082 or 8083. `scripts/test_page_journal.mjs` checks that the journal section calls `serverFetch` once, into `journalInflight`, and that nothing in it touches `inflightFetches`.
+
+### Dates
+
+`faDateTime(t_ms)` is the page's `Intl.DateTimeFormat('fa-IR-u-ca-persian', {timeZone:
+'Asia/Tehran'})` with ASCII digits and a 24-hour clock that never shows 24:00: 2026-10-19T00:07:31Z
+is `1405/07/27 03:37`. A browser without the Persian calendar gets `journal_store.g2j`'s arithmetic
+at the fixed +3:30. Both are tested against `scripts/fixtures/jalali.json`.
 
 ## The command line
 
@@ -1118,8 +1278,11 @@ refused because the journal cannot write (*Decisions and defaults*).
 **Health.** `/api/status` carries `journal`: `state` (`ok`, `error`, or `off` when the journal
 was not set up), `error` (why, in English), `queued` (waiting, including a batch being retried),
 `dropped`, `written`, `spool` and `boot`. A worker that has not looped for 5 s (a disk hanging
-inside a write), or has not started 10 s after the server did, is an `error`. The page shows
-none of it yet; its banners come with the page's steps.
+inside a write), or has not started 10 s after the server did, is an `error`. From step 9 the
+page reads it from the status it already polls every second and, every 10 s while it is visible,
+shows «⚠ ثبت سوابق» with the `spool_error` banner for an `error`, the `journal_not_set_up` banner for `off`, and the `dropped` banner
+while `dropped` is above zero, dated from the session's `log.gap` lines (*The page: tab 9 and the
+header*).
 
 **The worker's own lines.** `counters` every 10 s when something was counted, and in the batch
 that writes a `stop.software` or a `safe_state`, so the counts up to a stop do not wait for the
@@ -1479,7 +1642,8 @@ These were decided before the code that uses them, so that later steps build to 
   pending hamed's word. The alternative on offer is to refuse to START the next board (never a
   STOP, a disarm or a jog), and only while events are actually being dropped. In effect in the
   server from step 5: a spool it cannot write is reported in `/api/status` (`journal.state`
-  `error`) and refuses nothing; the banner comes with the page. From step 7 in the service: every
+  `error`) and refuses nothing; from step 9 the page shows it as the `spool_error` banner and
+  disables nothing. From step 7 in the service: every
   failure it meets is a warning in `/api/health`, and it refuses nothing on the machine; it could
   not, since it talks to nothing but its own files. A POST its spool refuses is answered 503
   `spool_error`, which the page is to keep in its outbox and post again. From step 8 in the
@@ -1923,6 +2087,55 @@ from the plan's words.
   its session then ends without `spool.close`, and it loses nothing it had written. A clean end
   for it (Ctrl+Break to its process group) is not built.
 
+### Where the plan was silent (step 9)
+
+Implementation choices taken in step 9, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The test is `scripts/test_page_journal.mjs`**, not the plan's `.js`: `scripts/run_ps_tests.ps1`
+  runs `scripts/test_*.mjs` (and CI with it), and the file is an ES module like
+  `scripts/test_page_stop.mjs`. It runs the page's whole script in node vm contexts rather than
+  extracting single functions, so the functions are tested as they call each other, and its last
+  section runs the page's code against the real `journal_service.py` on 127.0.0.1.
+- **No second `<script>` block.** The plan's "new script block" is a delimited section at the end
+  of the page's one inline script, after `boot();`: `scripts/test_page_stop.mjs` requires exactly
+  one inline script, and a second would also run after the first's errors.
+- **Beyond the three places the plan names** (tab-evidence, the header, the script section):
+  a `<style id="journalStyles">` block of the section's own, with the page's tokens; the
+  evidence tab's button gets `id="tabBtnEvidence"`, so the stop chip can open the tab as a click
+  does (`setTab` reads the click's event); and `setTab`'s one line for tab 9 now calls
+  `journalViewShown()`, which loads the evidence grid in «📸 عکس قطعه‌ها» as that line did before.
+- **`scripts/test_page_stop.mjs`'s section 9 is unchanged.** The journal's requests go through `serverFetch`, into their own registry, so the rule holds for them as for every request, and the journal section makes no `fetch()` of its own. A new section 9b, beside it, pins `CAM` and `JOURNAL` to their ports and checks the origin of every request. A first build widened section 9 to allow `${JOURNAL}` outside `serverFetch`. That changed an existing check, so it was withdrawn; the reasoning is in the SAFETY-RESIDUALS entry of 2026-10-20 (journal step 9).
+- **Warnings beyond the plan's list**, in the same form (why, and what clears it): `health_refused`
+  (an answer that is not the health report, kept apart from `journal_down`, which would say the
+  service does not answer), and the outbox's `outbox_dropped`, `outbox_refused` and
+  `storage_unavailable`, which also show «⚠ ثبت سوابق»; and `warning_unknown` for a code the page
+  has no text for. A server journal block in `state` `off` (the journal never set up) shows
+  `journal_not_set_up`, not `spool_error`: that journal keeps nothing, so the text says events are not recorded.
+- **The page keeps the Persian; the service's filled text is read back.** The service sends each
+  warning with its values in its own copy of the text. The page's table is the authority (one
+  place to fix a word), so it reads the values back out against its template and fills its own;
+  it shows the service's text as sent only when that does not match, which a disk threshold set
+  through the environment does.
+- **The closed banners are remembered** in `localStorage` `smtJournalBannersClosed`, per code
+  (and reason), and forgotten once their source was read without them, so a warning that clears
+  and returns opens the banners again.
+- **The outbox's retry rules the plan leaves open**: 408 and 429 are not permanent; a network
+  failure ends a pass, a single 5xx moves on, three in a row end the pass; the outbox is also
+  flushed after every successful health read, so a service that comes back gets what waits
+  within 10 s rather than 30.
+- **«💾 پشتیبان‌گیری الان» is not posted through the outbox**: it is an action whose answer the
+  operator waits for, not a record to deliver later.
+- **The four views step 10 builds** are present in the bar now, each with a Persian sentence and
+  a button to «📒 رویدادها» with its chip, rather than missing or empty.
+- **The stop chip shows 0** whenever the summary was read, and hides while it cannot be.
+- **The calibration badge in «📸 عکس قطعه‌ها»** is neutral: `evOutcomeBg` gives `ok` green, `calibration` a neutral colour, and any other outcome red, as the grid always had. The first build painted calibration red; the page test checks the badge.
+- **`disk_low` and `disk_critical`** name «🧹 آزادسازی فضا» in «📸 عکس قطعه‌ها», the button that exists. The first build named «پاک‌سازی تصاویر», which no control carries. The store's text changed with the page's, and the page test checks that the label is in the markup.
+- **translateRefusal's coverage**, as the plan's INFO line asks: 76 of the server's 98 literal
+  `Send-Refusal` messages have a Persian translation today (42 of 61 written as one string, 34 of
+  37 built with `+`; the plan counted 61 of 86). The others show the server's English under the
+  cause's Persian title.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -2005,8 +2218,13 @@ machine PC before the journal service relies on them:
   Health no longer waits for it (the folder is looked for in a thread of its own), so only how
   late `mirror_missing` appears depends on it.
 - **The real page origin.** The CORS answers are tested with the allowed origins written into
-  the requests; the console's page at `http://localhost:8080`, in the machine PC's browser, has
-  not called the service yet, because the page does not use it before a later step.
+  the requests, and from step 9 `scripts/test_page_journal.mjs` runs the page's own code against
+  the real service with the browser's `Origin: http://localhost:8080` and checks the preflight
+  its JSON POST needs. The page in the machine PC's Edge, in the launcher's app window, has not
+  called the service yet: whether Edge sends the preflight the test expects, keeps the outbox in
+  the launcher's profile (`%LOCALAPPDATA%\SMT-Studio\browser-profile`) across a restart, and
+  shows the Persian calendar (`fa-IR-u-ca-persian`) are checked by hand there (*The page on the
+  machine PC*).
 - **The launcher itself (step 8).** `Launch-SMT-Studio.ps1` runs only on Windows (WinForms,
   `Get-CimInstance`, `Get-NetTCPConnection`), so its top level has never run here: the test takes
   its functions out and runs them under PowerShell 7 on Linux. Untested on the PC: the launcher
@@ -2049,8 +2267,8 @@ axis; the disarm at the close is the same request as before step 8.
    `launcher.session_end` {`ended` `window_closed`, `disarm_post` `ok`, `ps_pid` the server's} and
    `spool.close`, whose `stopped` lists the server, the camera service and the journal service;
    the three processes are gone; `logs\server.log` shows `SAFE STATE: Operator disarmed`.
-6. Start SMT Studio again and open `http://127.0.0.1:8083/api/events` in the PC's browser (the
-   page shows no events before a later step): the previous session's `launcher.start` and
+6. Start SMT Studio again and open tab 9 «🗂️ سوابق», «📒 رویدادها» (from step 9; before it,
+   `http://127.0.0.1:8083/api/events` in the PC's browser): the previous session's `launcher.start` and
    `launcher.session_end` rows are there, titled `SMT Studio باز شد` and `SMT Studio بسته شد`,
    the latter `info`.
 7. With the machine DISARMED, end the server's `powershell.exe` from Task Manager, then close
@@ -2066,6 +2284,27 @@ axis; the disarm at the close is the same request as before step 8.
     `launcher-<utc>-<boot>.jsonl` already ends with `launcher.session_end` {`ended` `port_busy`},
     `msg` `start failed: port_busy`, and `spool.close`: the spool is closed before the box.
     Press OK, then stop that program.
+
+### The page on the machine PC (step 9, by hand)
+
+With the machine DISARMED and nobody near it; none of this moves anything.
+
+1. Start SMT Studio and open tab 9 «🗂️ سوابق». «📒 رویدادها» lists today's events with dates
+   like `1405/07/27 11:30:05`. Open one of them with «جزئیات»: the date on the row must be the
+   `jalali` value there (`1405/07/27`, the Tehran day of the event). The page reads the date from
+   the browser's Persian calendar when Edge has one, and from the store's own arithmetic when it
+   does not; the two agree, so a difference is a fault to report, whichever calendar Edge has.
+   «⚠ ثبت سوابق» shows `mirror_missing` until a second backup folder is named (the default).
+2. «✍ یادداشت»: write a note and press «ثبت یادداشت». It shows in the list within about 5 s.
+3. Press STOP with tab 9 open: it stops as before, a STOP row and its safe state appear, and
+   «🛑 N توقف امروز» counts one more.
+4. End `pythonw.exe` (`journal_service.py`) in Task Manager. Within 10 s «⚠ ثبت سوابق» opens the
+   `journal_down` banner, and every other button works as before. Write a note: the health
+   view's «صف همین صفحه» says one item waits. Close and start SMT Studio again: the note is in
+   the list.
+5. «💾 پشتیبان و سلامت سوابق»: «💾 پشتیبان‌گیری الان» says the backup was taken, and the folder
+   shown holds the new `smt-YYYYMMDD-HHMMSS.db` with its `.sha256`.
+6. «⬇ خروجی Excel (CSV)» downloads a file Excel opens with the Persian intact.
 
 ## How to test
 
@@ -2448,3 +2687,86 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     `TaskCanceledException` read as an error. An error no check expected (a file a broken
     launcher did not write) is printed as a `FAIL` line and counted, so the run still ends with
     its `failures: N` line.
+15. `node scripts/test_page_journal.mjs` (step 9; run by `scripts/run_ps_tests.ps1` with the other
+    page tests): runs the page's whole inline script, `boot()` included, in node vm contexts with
+    fake timers and a fake DOM, against a stand-in for the server on localhost:8080 (every answer
+    a status whose `journal` block a section sets), nothing on localhost:8082, and on
+    localhost:8083 a stub of the journal service or, in its last section, the real
+    `journal_service.py` on 127.0.0.1 with an ephemeral port and a temporary data folder it
+    removes. Python (`SMT_PYTHON`, `C:\Python314\python.exe`, `python3` or `python`) gives the texts
+    to match; without one, those parts print `SKIP`. It checks:
+    - the markup: one inline script that parses; `JOURNAL` next to `CAM`; the seven views in the
+      plan's order and labels, only the events view shown at first; `NOTE_FA` verbatim in the
+      events view; the ranges, the search, the CSV link, «✍ یادداشت» and «بیشتر…»; the two chips
+      hidden at first, and `[hidden]` winning over `.badge`; the banners saying they disable
+      nothing; no `data-motion` and no motion handler in tab 9 or the chips; the photos view
+      holding the evidence grid with `calibration` in both filters; the health view's backup
+      button, folder and four restore steps; the residuals over the chips, the tab and the
+      script section;
+    - the script section: every `${...}` is `esc(...)`, `JOURNAL` or an `...Html` value; no `fetch()` of its own, one `serverFetch` into `journalInflight`, always to `${JOURNAL}`; nothing disabled and no motion, ARM or STOP control touched; no
+      machine address or server port; `setTab` handing tab 9 to `journalViewShown`; `EV_KIND_FA`
+      and `EV_OUTCOME_FA` with «کالیبراسیون»;
+    - `faDateTime`: 2026-10-19T00:07:31Z is `1405/07/27 03:37` (and `03:37:31` with seconds), by
+      Intl and by the arithmetic; Tehran midnight is 00:00 and Nowruz turns the year; every day of
+      `scripts/fixtures/jalali.json` both ways; a value that is no instant is «—»;
+    - the texts: every warning code of `journal_store.py --dump-kinds` has the page's Persian,
+      word for word, as have `journal_service.SERVICE_WARNINGS` and `REFUSAL_FA` (and the page has
+      no refusal the service lacks); every category has a chip, in order; every warning the
+      service fills (with `$&`, brackets and a backslash among the values) reads back to the
+      service's text; `mirror_missing` `unset` shows `mirror_unset`; a changed disk threshold is
+      shown as sent; the page's own codes say what clears them; an unknown code shows
+      `warning_unknown`; the note limits, subject ranges, default shifts and offset match the
+      service's; an `INFO` line counts the server's literal `Send-Refusal` messages
+      `translateRefusal` covers;
+    - the outbox: a note is stored with its uid, text, subject and time, posted at once as JSON
+      to 8083, kept and retried every 30 s with the same body while the service is down, kept on
+      a 503 and removed on the 200 that follows; 400, 404, 409 and 413 drop and count it and show
+      `outbox_refused`, never posted again; 408, 429, 500 and 503 keep it; «صفر کردن شمارش» clears
+      the counts; one uid is one item; three 5xx in a row end a pass and one does not hold the
+      rest back; one flush at a time, a hanging POST given up after 8 s; 510 items keep the 500
+      newest and count 10, in a red banner; a reloaded page posts what waits at once, oldest
+      first, the stored body byte for byte; storage that throws keeps the note in memory, shows
+      `storage_unavailable` and still delivers; an outbox that is not JSON is kept aside; a uid
+      without `crypto`; the form refuses an empty note, one over 4000 characters and a bad
+      subject;
+    - the header: hidden when all is well; the stop chip's count and title; a server journal
+      error opening the banners; «بستن», a new warning reopening them, the chip toggling them, a
+      cleared warning forgotten and reopening when it returns; drops dated from `log.gap`, asked
+      once, and «نامعلوم» without one; `journal_down`, `health_refused`, an unknown code, markup
+      escaped; `/api/health` three times in 30 s while visible, never while hidden, at once when
+      shown again, a hanging one given up after 8 s with never two in flight; the stop chip
+      opening today's stops in one request;
+    - the events view: opening tab 9 loads today once; newest first, today only; Jalali times;
+      titles from `/api/kinds`, a cause's title; stop, refusal and warning classes, «۶۰ ثانیهٔ قبل»
+      only on stops; a refusal's Persian with the server's text under it; markup escaped; the
+      status and range lines; «جزئیات»; the 60 s before a stop, every category, oldest first;
+      chips as repeated `cat`, in the list and the CSV link; an unknown chip ignored; the search
+      debounced and cut to 200; «دیروز», «۷ روز», «این شیفت» (and the night shift at 02:00),
+      «بازه…» with a bad and a good range; «بیشتر…» through 238 rows, each once; the 5 s refresh
+      while in sight, never hidden, on another tab or another view, a hanging request given up
+      with never two in flight, the error shown and cleared; a refused list in Persian; a
+      delivered note refreshing the list 400 ms later; the chips' labels from `/api/kinds`;
+    - the health view: the six figures with their values, the backup folder, the outbox; backup
+      now posted once, straight to the service, with its report, `backup_busy`, a failure's stages
+      and second copy, a second press posting nothing, a 180 s timeout; the photos view loading
+      the camera service's archive; every request to localhost 8080, 8082 or 8083 and none of the
+      journal's to the server's port;
+    - STOP and DISARM with the service hanging (three of its requests in flight, a note among
+      them) and with it down: each is posted to the server on 8080 at the same instant and
+      answered, STOP leaves the journal's requests alone, and the `journal_down` that follows shows
+      its banner and disables neither ARM nor the chips; `previous_session_armed` says it is a hint
+      from the record, not a measurement of drive state, and is urgent;
+    - against the real `journal_service.py`: the page reads its health, kinds and summary;
+      every warning it gives reads back to its text; the preflight for the page's POST from
+      `http://localhost:8080` is answered; a note goes through the outbox and comes back in the
+      list escaped, with its time; the same uid again stays one row; another body under it is
+      refused 409 and an empty one 400, both set aside; a refused GET's reason has Persian;
+      130 notes page through «بیشتر…» each once; the search finds 11; the CSV link's query
+      exports a CSV with its BOM; «۶۰ ثانیهٔ قبل»'s query is answered; «💾 پشتیبان‌گیری الان»
+      takes a verified backup; with the service stopped the page shows `journal_down` and keeps
+      a note, which it delivers at the next 30 s retry once the service is back.
+    Each of these mutations of the page is caught: an unescaped `${ev.msg}`; a flush that does
+    not yield first (the pass that cleared its own lock before it was set, a bug the test found);
+    a cap of 400; 408 and 429 made permanent; one word of `disk_low` changed; the health poll
+    running while hidden; a `.disabled` set on ARM; STOP made to wait for the outbox's flush
+    before its own request.

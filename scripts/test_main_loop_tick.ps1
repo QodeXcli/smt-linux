@@ -31,6 +31,7 @@ $top = $ast.EndBlock.Statements
 # Every top-level function is taken from the file; the ones this test replaces are defined below.
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'machineState', 'journalRoute', 'journalReq', 'journalSync', 'journalStopReq', 'pendingCtx', 'readyRest', 'readyMax', 'requestWaitMs', 'runActive', 'busyWhat', 'idleWaitOutcome', 'blowOpen'
+$stateNames += 'boardInit', 'boardInitGraceMs', 'gantrySilentMs', 'streamRecorded', 'stateSaved', 'jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains ($_.Left.VariablePath.UserPath -replace '^script:', '') } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -Last 1
 if ($null -eq $loop -or $state.Length -eq 0 -or $defs.Length -eq 0) { "FAIL could not extract the main loop from $Server"; exit 1 }

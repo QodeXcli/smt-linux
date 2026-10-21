@@ -2723,3 +2723,175 @@ above. Run on the build machine under pwsh 7, not under Windows PowerShell 5.1: 
 `scripts/test_journal_store.py` and `scripts/test_journal_service.py` pass on three interpreters. The Python classifier's
 version is 8, from 6 at HEAD: the first pass of this step's review added the `head_link` rule (7), and review 3 added the
 phrase's other position (8).
+
+## 2026-10-21 (step 9) — supervision runs from the main-loop tick, /api/status is answered from a snapshot, the state file is written atomically, and a board that restarts or a gantry stream that goes silent is refused or shown (open for hamed)
+
+**What changed.**
+- **Supervision runs from the main-loop tick, not from a page request.** `Invoke-MachineTick` runs four steps, each in
+  its own `try`: `Update-BoardReports`, `Update-HeadPing`, `Update-BoardLiveness` and `Invoke-Supervision`. A step that
+  throws is recorded as a `server.exception` with route `tick` (`Write-TickFault`), at most once a minute per step (rate
+  key `tick.fault:<step>`), and the others still run. None of the four waits.
+- **`Invoke-Supervision` checks the gantry while it is live** (armed, a datum set, or the gantry enabled). While the
+  gantry is enabled and the ZMC connected, it runs `Test-GantryHealth` every 250 ms and `Sync-Hardware-State` at least
+  once a second. `Test-GantryHealth` is the health check moved out of the sync: Y2 still linked (`LINK_AXIS(2)`),
+  `Test-EncoderLimits`, and `AXISSTATUS` of axes 0 to 2 against `$axisAlarmMask`. A failure goes through
+  `Enter-SafeState`, which stops the machine and disarms it. A `LINK_AXIS(2)` that gets no answer goes to the full
+  sync instead, so the existing `zmc_not_answering` path runs unchanged.
+- **With a datum set and the machine disarmed, the full sync runs too.** It sends no board frame. Its only ZMC writes
+  are the Y2 relink that `Lock-Gantry` sends when the link is down, which the status poll sent at HEAD (decision 1).
+- **`/api/status` is answered from the snapshot.** The route runs the full sync first only when the last full sync is
+  1 s old or older. Otherwise it answers the state that sync left, with `snapshot_age_ms` saying how old that is. A
+  fresh snapshot costs no ZMC call and writes no file. The page can therefore show a state up to 1 s old; the tick, not
+  the poll, is what stops the machine.
+- **The state file is written atomically.** `Write-JsonAtomic` writes a temp file beside `machine-state.json` (UTF-8
+  with a byte-order mark). The temp file is opened `WriteThrough` and flushed; where the runtime has
+  `FileStream.Flush(bool)`, it is also flushed to disk, and that overload is looked for at run time rather than assumed.
+  The file is then replaced with `File.Replace` (keeping the previous one as `machine-state.json.bak` when asked), or
+  moved into place when there is none. A swap that meets an `IOException` is tried again, four times in all, 50 ms apart.
+  `Save-MachineState` writes only when the content has changed or 30 s have passed. A failed write is journalled as
+  `state.write_failed` (at most once a minute), the previous file stays, and the next sync tries again. A leftover temp
+  file is not read.
+- **Board restarts.** A `link_up` from the head or the gantry board, outside that board's init window (from its first
+  frame to its last, and 5 s after the last), sets `head_needs_reset` or `gantry_board_restarted`. This applies once that
+  board has been initialised this session. The window opens in `Invoke-HeadInit` before its first parameter frame, and
+  in the gantry-board init route. A `link_up` that arrived before the start of the init that last succeeded for that
+  board is not a restart (decision 9). A head reset counts as succeeded when `Invoke-HeadInit` returns ok: at least one
+  nozzle reported home, or the head's `P` came (decision 8).
+- **Refusals, nothing sent.** While `head_needs_reset` is set, the head commands refuse with `head_rebooted`, before the
+  ping check. The bottom-camera route refuses the same way for a calibrated nozzle, before its first gantry move, and
+  `Move-NozzleZ` refuses any move of one or more steps, for every caller. While `gantry_board_restarted` is set, the feeder advance, conveyor, clamp,
+  rail and pump ON refuse with `gantry_board_restarted`. The pump OFF, both init routes and every stop are not refused.
+  The head reset and the gantry-board init are the cure, so they are not gated.
+- **Liveness facts shown.** `Update-BoardLiveness` sets `gantry_stream_silent` when the gantry's position stream
+  (`x,X,Y,s`) has been silent for more than 1 s since it was first heard. It builds `board_alerts` for the page:
+  `port_unbound` (UDP 6666 not bound), `gantry_silent`, `head_restarted` and `gantry_restarted`. A silence is not a
+  refusal: the gantry's position on the page stops updating, and nothing else changes.
+- **The head ping is kept by the tick.** `Update-HeadPing` sends one asynchronous ping to the head every 2 s and reads it
+  at a later pass. A success is trusted for 5 s after it was sent. A ping not finished 5 s after it was sent counts as
+  "no answer". `Get-HeadBoardProblem` uses that answer, and pings synchronously only when no answer was read in the last
+  2.5 s.
+- **Journal.** `board.restarted` (at most one per board every 10 s), `board.stream_silent` and `board.stream_resumed`
+  (one per change, the change held until it is written), and `state.write_failed`. `CLASSIFIER_VERSION` is 9.
+  `docs/JOURNAL.md` names each of them, and a tick step that throws is a `server.exception` with route `tick`.
+
+**Why.** A board that restarts loses its parameter set (`docs/udp-protocol.md` §10.37, the ok-handshake push), and until
+now nothing said so. A stop for an axis alarm or a lost Y2 link waited for the page to poll. `/api/status` cost nine ZMC
+round trips on every poll, and the state file was rewritten in place. This step moves the supervision to the tick,
+answers the status poll from a snapshot at most a second old, writes the state file so that an interrupted write leaves
+the previous file, and refuses the commands that a restarted board would ignore.
+
+**What did not change, on purpose.**
+- hamed's ZMC decisions stand as committed. Losing the ZMC while armed still stops and disarms at the next sync, under
+  `gantry.zmc_lost_stops` (default true, commit 41ec6e6). The ZMC program restart is watched while armed or with a datum
+  (commit fdeb9dc). The plan's text said only `Try-ConnectZmc` while disarmed; keeping fdeb9dc needed the full sync with
+  a datum set. See *Decisions for hamed*, 1 and 6.
+- The stop core sends the same frames in the same order.
+- The state loader reads the same fields as before. `armed` and `gantry_enabled` are not read from the file.
+- Nothing about the E-stop, the vendor boards' protocol or the Z log changed.
+
+### Residuals, as built
+- ⚠ **The E-stop is single-channel and needs a person.** Nothing stops this machine automatically except software that may
+  itself have failed. The supervision added here is software too.
+- ⚠ **There is no external device monitoring (EDM), no guard interlock, and no travel limit enforced by a controller or a
+  drive.** The soft limits live only in this host.
+- ⚠ **Racking (Y1 against Y2) is undetected.** `LINK_AXIS(2)` shows the Y2 link is still in place. It does not show that
+  the two motors are in step.
+- ⚠ **The vendor boards acknowledge nothing.** `ok`, `OK`, `P` and `p` do not prove a move or a parameter set.
+- ⚠ **Whether a board repeats `ok` or `OK` after connect is not established.** `docs/udp-protocol.md` §10.38 says they
+  arrive unprompted at connect. It does not say whether a board repeats them later. This step reads a repeat outside an
+  init window as a restart. If the boards do repeat them, each repeat refuses the gantry or head motion until the init or
+  the reset succeeds: the machine stops being able to move, and does not move blind. The tests cannot settle this. It
+  needs one listen on the machine, with nothing sent.
+- ⚠ **A restart is detected only when the board announces itself on UDP 6666.** A board that restarts without a `link_up`
+  is not detected.
+- ⚠ **Supervision runs between requests, not during a busy wait.** Homing, park, the bottom-camera move and the purge do
+  not return to the main loop, so no supervision pass runs until they end. `scripts/test_supervision.ps1` confirms from
+  the code that the homing cycle does not run the tick. This is as it was before this step, when the status poll was the
+  only supervision and was not answered during these waits either.
+- ⚠ **Reachability of the head is a ping.** A ping that left this PC and came back says the board's network stack
+  answers. It says nothing about its lifts, and it is trusted for 5 s after the last answer, as before.
+- ⚠ **The effect of `106r` on a Z lift is unproven.** No software stop is known to reach the head board's Z lifts or
+  rotations.
+- ⚠ **The state file's swap can be refused by a reader that holds the file.** `journal_service.py` opens
+  `machine-state.json` with `open(path, "rb")`, which on Windows does not share delete. A `File.Replace` that meets that
+  hold fails with a sharing violation. The server tries four times, 50 ms apart; past that the previous file stays and
+  `state.write_failed` is journalled. Whether this happens on the machine PC is not measured. The reader's own handling
+  of a held file (count it, read again at the next tick) is unchanged. Letting the reader share delete is a separate
+  change, not made here.
+- ⚠ **Neither write-through path is verified on the machine PC.** Where the runtime has `FileStream.Flush(bool)`, the
+  temp file is flushed to disk; where it has not, only `WriteThrough` applies. Which of the two Windows PowerShell 5.1
+  (.NET Framework) has is not established, and the probe is not run there.
+- ⚠ **Nothing here has run on the machine or under Windows PowerShell 5.1.**
+
+### Decisions for hamed (not taken here)
+1. **The datum keeps the full sync while disarmed.** The plan said only `Try-ConnectZmc` while disarmed. Keeping `fdeb9dc`
+   (the ZMC restart is watched while armed or with a datum) needs the full sync whenever a datum is set. That is the
+   deviation from the plan's text, and it is kept. The sync sends no board frame in that case (see What changed).
+2. **The pump OFF is never refused**, and nor are the init routes or the stops. A refusal on the stop's direction would be
+   a stop that can be refused.
+3. **The 5 s grace after an init window** (`boardInitGraceMs`) is a number chosen here. It is not in the plan or the
+   vendor's software. A board that announces itself late could be read as a restart, or a real restart missed inside the
+   grace. Check it on the machine.
+4. **A restart flag is set whether or not its journal row is written.** Rows are rate-limited to one per board per 10 s,
+   and the held count goes in the next row. The flag is what refuses commands, so it is not rate-limited.
+5. **`Test-RunActive` is never set.** The 100 ms cadence it selects for a production run is therefore not in use: the
+   health check runs every 250 ms during a run too. Set the flag when the run is built, or remove the branch.
+6. **`Sync-Hardware-State` still calls `Try-ConnectZmc` while armed**, when the ZMC is gone and `zmc_lost_stops` is false.
+   The plan said this call is never made while armed. It was made at HEAD on every status poll, so it is not new. What is
+   new is that the tick now reaches it, at most once every 10 s (the throttle), including while armed, and it can hold the
+   tick for the 300 ms ping and `ZMC_OpenEth`'s wait. It is kept: for a machine that `zmc_lost_stops` false leaves armed,
+   it is the only way back to the ZMC. Not decided here.
+7. **The `ok`/`OK` repeat question** (above). Until one listen settles it, the restart rule stands as written.
+8. **A head reset with homing reports and no `P` is complete.** `Invoke-HeadInit` returns ok when at least one nozzle
+   reported home or the head's `P` came. `docs/udp-protocol.md` §10.38 calls `P` the end of a reset, so this is a reading
+   of it, not a fact. A reset that homed and was not followed by a `P` clears `head_needs_reset`. A reset with neither
+   leaves the flag set. Whether the head sends `P` after every reset is not established; check it on the machine.
+9. **A `link_up` that arrived before the init that cured a board is not a restart.** When an init or reset returns ok, its
+   start time is recorded for that board, and a board report whose arrival time (`mono_ms`) is earlier than that is
+   ignored. A report that arrives after the cure is judged as before. The rule stops an announcement made before a
+   successful reset from flagging the board again afterwards. The judgment is on arrival, not on when the report was read.
+
+### Found by the tests, and fixed
+Two faults in the server, found by `scripts/test_state_file.ps1` and fixed before this entry:
+- `Write-JsonAtomic` passed `$null` to `File.Replace` as the backup path. PowerShell passes `$null` to a .NET string as
+  `""`, and the replace threw. Its only caller passes `-Backup`, so the running server's state writes were not affected.
+  A later caller without `-Backup` would have been. It now passes a real null,
+  `[System.Management.Automation.Language.NullString]::Value` (section 4).
+- `Save-MachineState` compared JSON built in a hashtable's enumeration order, which can change with how the table was
+  filled. An unchanged state could compare unequal and be written again, and the test observed a write caused by a
+  change to `last_saved` alone. The keys are now inserted in sorted order (section 5). The test first passed on the broken
+  version, by luck of the hash order, so it now adds 30 keys and checks eight seeded orders.
+
+The harness `scripts/test_safe_state_output.ps1` failed on the new helpers that `Sync-Hardware-State` now calls. Its list of
+functions to load is updated (`Test-GantryHealth`, `Save-MachineState`, `Write-JsonAtomic`, `Test-JournalRate`). Its list of
+routines that must not emit is extended with `Invoke-Supervision`, `Update-BoardLiveness`, `Update-HeadPing` and
+`Invoke-MachineTick`, which reach `Enter-SafeState` through `Test-GantryHealth`. The server is unchanged by those edits.
+
+### Found in review, and fixed
+- The bottom-camera route (`/api/calibration/move-to-bottom-cam`) sent a Z move for a calibrated nozzle without the head
+  gate, so a head flagged `head_needs_reset` could be moved. It now refuses with `head_rebooted` before its first gantry
+  move, and `Move-NozzleZ` refuses any move of one or more steps, for every caller.
+- An exception inside `Invoke-HeadInit` left its init window open, so a head `OK` that arrived later could be read as no
+  restart. A `finally` now closes the window on every exit, a throw included.
+- A `link_up` that arrived before the start of the init that cured the board was judged as a restart. It is now ignored
+  (decision 9).
+- `Write-JsonAtomic` opened its temp file without `WriteThrough` and did not retry a swap that met a held file. It now
+  does both, and probes for `Flush(bool)` at run time.
+
+### Tests
+- `scripts/test_supervision.ps1`: 112 of 112 under pwsh 7.4.6.
+- `scripts/test_state_file.ps1`: 42 of 42 under pwsh 7.4.6.
+- Mutants of the server, each with one fix undone, were run from scratch copies passed as `-Server`; the repository file
+  was not changed. Each was caught: the `Move-NozzleZ` gate (`test_supervision.ps1`, 1 check failed), the bottom-camera
+  gate (4), the `finally` that closes the init window (4), the cured-before-init check (1), `WriteThrough` (1 in
+  `test_state_file.ps1`) and the swap retry (3 in `test_state_file.ps1`).
+- `scripts/test_safe_state_output.ps1`: all pass.
+- `scripts/run_ps_tests.ps1` under pwsh 7.4.6, under `flock`: 18 of 18 passed, 0 failed. That includes
+  `test_page_board_reports.mjs` and `test_page_stop.mjs`.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py` pass on python3 (3.13.16), on the `cv4env`
+  interpreter and on python3.8. The reclassify check pins `CLASSIFIER_VERSION` to 9.
+- Not exercised: `Invoke-HeadInit` runs under stubs in tests 17 to 19 (a throw, a cured board, a reset with no `P`), and
+  its window pairing is also checked statically (section 16). The real `Try-ConnectZmc` throttle (10 s, wall clock) is
+  stubbed. `Invoke-HeadPingNow`'s real datagram is stubbed. Sync's ping of 127.0.0.1 is real. Nothing ran under Windows
+  PowerShell 5.1 or on the machine PC, so `scripts/run_ps_tests.ps1` has not been run there, and the `Flush(bool)` path is
+  unverified on .NET Framework.

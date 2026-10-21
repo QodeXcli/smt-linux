@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 8               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 9               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -309,6 +309,13 @@ EVENT_KINDS = [
     # by (asking for the rails to widen): recorded, and never acted on.
     ("board.report", "zmc", "info", "گزارشی از برد هد یا گانتری رسید"),
     ("board.motion_token", "zmc", "warning", "بردی درخواست حرکت کرد (KK یا by)؛ سرور هرگز به آن عمل نمی‌کند"),
+    # Production-cycle plan step 9: a board that announced itself again after this session's init of it
+    # (board.restarted, a refusal until its reset or init succeeds: see the refusal causes below), the gantry
+    # board's position stream silent for more than 1 s (board.stream_silent) and heard again
+    # (board.stream_resumed). None of them stops anything: the server only refuses the commands listed.
+    ("board.restarted", "zmc", "warning", "برد هد یا گانتری دوباره خودش را معرفی کرد؛ فرمان‌های آن تا ریست یا راه‌اندازی دوباره رد می‌شوند"),
+    ("board.stream_silent", "zmc", "warning", "گزارش موقعیت گانتری بیش از ۱ ثانیه نرسیده است (جریان x,X,Y,s)؛ موقعیت روی صفحه به‌روز نمی‌شود"),
+    ("board.stream_resumed", "zmc", "info", "گزارش موقعیت گانتری دوباره رسید"),
     # settings and calibration
     ("config.changed", "config", "info", "تنظیمی از صفحه عوض شد"),
     ("config.file_changed", "config", "info", "فایل تنظیمات عوض شد"),
@@ -338,6 +345,9 @@ EVENT_KINDS = [
     ("spool.close", "system", "info", "فایل صف رویدادها عادی بسته شد"),
     ("alive", "system", "info", "نشانهٔ زنده بودن (ذخیره نمی‌شود)"),
     ("log.gap", "system", "warning", "شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد"),
+    # Production-cycle plan step 9: machine-state.json could not be written (the previous file is kept and
+    # the next sync tries again). Recorded at most once a minute; the state itself is not lost from memory.
+    ("state.write_failed", "system", "warning", "فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند"),
     ("journal.gap", "system", "warning", "شکاف ثبت: شمارهٔ رویدادها پیوسته نیست"),
     ("journal.bad_line", "system", "warning", "خط خوانده‌نشده در فایل صف"),
     ("clock.jump", "system", "warning", "ساعت ویندوز جابه‌جا شد"),
@@ -400,6 +410,9 @@ CAUSES = [
     ("busy", "refusal", "notice", "دستگاه مشغول Home است"),
     ("feeders_halted", "refusal", "warning", "فیدرها پس از توقف، تا ARM دوباره قفل‌اند"),
     ("board_reports_unbound", "refusal", "warning", "پورت 6666 در دست برنامهٔ دیگری است؛ گزارش بردها شنیده نمی‌شود"),
+    # Production-cycle plan step 9: the head or the gantry board restarted after this session's init of it.
+    ("head_rebooted", "refusal", "warning", "برد هد دوباره راه افتاده؛ تا ریست هد، حرکت آن رد می‌شود"),
+    ("gantry_board_restarted", "refusal", "warning", "برد گانتری دوباره راه افتاده؛ تا راه‌اندازی برد، فیدر، پمپ، نوار، کلمپ و ریل رد می‌شوند"),
     ("cross_origin", "request.forbidden", "warning", "درخواست از صفحهٔ دیگری آمده بود"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
@@ -415,6 +428,10 @@ REFUSAL_RULES = [
     ("arm_gate", r"^Machine is DISARMED"),
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
     ("zmc_down", r"^ZMC not connected"),
+    # Production-cycle plan step 9 (CLASSIFIER_VERSION 9): a board that restarted after this session's init of it.
+    # Each text names its board first, so no earlier rule can take it.
+    ("head_rebooted", r"^The head board restarted"),
+    ("gantry_board_restarted", r"^The gantry board restarted"),
     # Production-cycle plan step 8, review 2: a head reset whose 101w did not leave this PC is a head link
     # failure, as "Head board command not delivered" is (CLASSIFIER_VERSION 7). Review 3 (CLASSIFIER_VERSION 8):
     # the phrase is matched wherever it stands, so the same cause is the same cause whatever else the message

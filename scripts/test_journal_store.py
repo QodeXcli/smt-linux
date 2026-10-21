@@ -954,10 +954,11 @@ conn.execute("UPDATE event SET cause='other', fault_code=NULL WHERE boot=? AND k
 conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
 js.reclassify(conn)
 # Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6; step 8's review 2 (the head reset's
-# "NOT done" text under head_link) made it 7; review 3 (the phrase under head_link wherever it stands) made it 8.
+# "NOT done" text under head_link) made it 7; review 3 (the phrase under head_link wherever it stands) made it 8;
+# step 9 (the two board-restart refusals, head_rebooted and gantry_board_restarted) made it 9.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 8)
+      and js.CLASSIFIER_VERSION == 9)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1037,7 +1038,7 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "8", changed8)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "9", changed8)
 conn.close()
 
 # ==========================================================================================

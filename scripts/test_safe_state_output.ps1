@@ -1,4 +1,4 @@
-# Offline test that Enter-SafeState in webui-server.ps1 prints its two lines to the console and
+﻿# Offline test that Enter-SafeState in webui-server.ps1 prints its two lines to the console and
 # never to the pipeline, so that its text cannot become part of what its callers return. Moves
 # nothing and opens no socket: the controller, the feeder queue, the drives and both UDP links
 # are replaced by recorders, and the HTTP listener by a fake.
@@ -45,10 +45,18 @@ $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-St
     'Test-IsStopRequest',
     # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
     'Take-OneCompletedRequest', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest',
-    'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest', 'Write-JournalForbidden'
+    'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest', 'Write-JournalForbidden',
+    # production-cycle plan step 9: Sync-Hardware-State runs the gantry's health through this (Y2 link, limits, AXISSTATUS),
+    # and writes the state file through Save-MachineState, which writes it with Write-JsonAtomic and rate-limits its
+    # journal line with Test-JournalRate (none of which prints)
+    'Test-GantryHealth', 'Save-MachineState', 'Write-JsonAtomic', 'Test-JournalRate',
+    # production-cycle plan step 9 (review): the tick and the supervision reach Enter-SafeState (through Test-GantryHealth),
+    # so they must emit nothing either; the head ping and the liveness facts are run from the tick
+    'Invoke-Supervision', 'Update-BoardLiveness', 'Update-HeadPing', 'Invoke-MachineTick'
 $fnAsts = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
+$stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 
 $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("safestate-" + [guid]::NewGuid().ToString("N"))
@@ -261,7 +269,8 @@ $esa = $fnAsts | Where-Object { $_.Name -eq 'Enter-SafeState' } | Select-Object 
 # section 4): Sync-Hardware-State's two ZMC log lines went to [Console]::Out after review.
 $core = $fnAsts | Where-Object { $_.Name -eq 'Invoke-Stop' } | Select-Object -First 1
 $quiet = 'Enter-SafeState', 'Invoke-Stop', 'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid', 'Send-StopBoardFrames', 'Stop-HomingSearch',
-    'Sync-Hardware-State', 'Test-EncoderLimits', 'Test-StopRequested', 'Invoke-SoftwareStop'
+    'Sync-Hardware-State', 'Test-EncoderLimits', 'Test-StopRequested', 'Invoke-SoftwareStop', 'Test-GantryHealth', 'Save-MachineState',
+    'Invoke-Supervision', 'Update-BoardLiveness', 'Update-HeadPing', 'Invoke-MachineTick'
 $quietAsts = @($fnAsts | Where-Object { $quiet -contains $_.Name })
 $printers = @($quietAsts | ForEach-Object { $_.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and @('Write-Output', 'echo', 'Write-Host', 'Out-Host', 'Out-Default') -contains $n.GetCommandName() }, $true) })
 Check ($quietAsts.Count -eq $quiet.Count -and $printers.Count -eq 0) "the stop core, its stages, Enter-SafeState and every function here that calls them call no Write-Output, echo, Write-Host, Out-Host or Out-Default"

@@ -50,7 +50,7 @@ $AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
 $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
 
-$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue'
+$wantTop = 'Send-Head-Udp', 'Send-Gantry-Udp', 'Add-FeederStroke', 'Clear-FeederQueue', 'Start-BoardInit', 'Complete-BoardInit', 'Get-MonoMs'
 $topFns = @($top | Where-Object { $_ -is $FuncAst -and $wantTop -contains $_.Name })
 $realSends = (@($topFns | Where-Object { $_.Name -like 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $feederFns = (@($topFns | Where-Object { $_.Name -notlike 'Send-*-Udp' }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
@@ -58,7 +58,8 @@ $udpNames = '$script:headUdp', '$script:gantryUdp', '$script:headUdpError', '$sc
 $udpAsts = @($top | Where-Object { $_ -is $AssignAst -and $udpNames -contains $_.Left.Extent.Text })
 $feederLink = $top | Where-Object { $_ -is $IfAst -and $_.Clauses[0].Item2.Extent.Text -match '\$journalSync\.feeder = \$feederSync' } | Select-Object -First 1
 $feederAsts = @($top | Where-Object { $_ -is $AssignAst -and $_.Extent.Text -match '^\$feeder(Sync|Worker)\b' -and $null -ne $feederLink -and $_.Extent.EndOffset -lt $feederLink.Extent.StartOffset })
-$loopFns = @($ast.FindAll({ param($n) $n -is $FuncAst -and ('Send-Refusal', 'Test-GantryBoardReachable') -contains $n.Name }, $true))
+# Plan step 9 adds Test-GantryBoardLive, the gantry board's restart gate, which the same route bodies call.
+$loopFns = @($ast.FindAll({ param($n) $n -is $FuncAst -and ('Send-Refusal', 'Test-GantryBoardReachable', 'Test-GantryBoardLive') -contains $n.Name }, $true))
 function Get-Body([string]$p) {
     $n = $ast.FindAll({ param($x) $x -is $IfAst -and $x.Clauses[0].Item1.Extent.Text -eq ('$urlPath -eq "' + $p + '"') }, $true) | Select-Object -First 1
     if ($null -eq $n) { return $null }
@@ -73,7 +74,7 @@ $fails = 0
 function Check([bool]$ok, [string]$what) {
     if ($ok) { "PASS $what" } else { "FAIL $what"; $script:fails++ }
 }
-Check ($errs.Count -eq 0 -and $topFns.Count -eq $wantTop.Count -and $udpAsts.Count -eq $udpNames.Count -and $feederAsts.Count -ge 2 -and $loopFns.Count -eq 2 -and @($paths | Where-Object { $null -eq $bodies[$_] }).Count -eq 0) "found the two sends and their state, the feeder block and functions, Send-Refusal, Test-GantryBoardReachable and the $($paths.Count) routes"
+Check ($errs.Count -eq 0 -and $topFns.Count -eq $wantTop.Count -and $udpAsts.Count -eq $udpNames.Count -and $feederAsts.Count -ge 2 -and $loopFns.Count -eq 3 -and @($paths | Where-Object { $null -eq $bodies[$_] }).Count -eq 0) "found the two sends and their state, the feeder block and functions, Send-Refusal, Test-GantryBoardReachable and the $($paths.Count) routes"
 if ($fails -gt 0) { exit 1 }
 
 # ------------------------------- the two boards, on loopback -------------------------------
@@ -113,6 +114,8 @@ $sinkPort = ([System.Net.IPEndPoint]$sink.Client.LocalEndPoint).Port
 $GantryIp = "127.0.0.1"
 $HeadIp = "127.0.0.1"
 $machineState = @{ armed = $true; pump = $false; clamp = $false; last = ""; lights = @{ upper = $false; lower = $false }; gantry_board_init = $false }
+# Plan step 9: the init windows the gantry-board init route opens and closes (Start-BoardInit, Complete-BoardInit).
+$script:boardInit = @{ head = @{ started = $false; startMs = $null; endMs = $null; before = $null }; gantry = @{ started = $false; startMs = $null; endMs = $null; before = $null } }
 $script:journal = New-Object System.Collections.ArrayList
 $script:counts = New-Object System.Collections.ArrayList
 function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") { [void]$script:journal.Add([pscustomobject]@{ kind = $kind; msg = $msg; data = $data }) }

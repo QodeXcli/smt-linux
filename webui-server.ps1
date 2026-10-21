@@ -806,19 +806,144 @@ function Get-BoardPortProblem([string]$ip) {
 # A live port is not a live board. On 2026-10-18 the head board's port on the PC was up while
 # the board answered nothing at all, not even ARP: every lift and rotation was lost without a
 # message, and the server still recorded each move as made. The board answers ping (docs/
-# camera-integration.md, 2026-09-12), so a head command checks the port and pings the board
-# first; an answer is trusted for 5 s, so jogging stays quick. Returns "" when the board
+# camera-integration.md, 2026-09-12), so a head command checks the port and the board's answer
+# to ping first; an answer is trusted for 5 s, so jogging stays quick. Returns "" when the board
 # answered, otherwise why not; $null when the check itself could not run.
+#
+# Production-cycle plan step 9 (2026-10-20): the ping is no longer sent and waited for here (up
+# to 300 ms of the request thread, at each head command 5 s after the last answer). The tick sends
+# one every 2 s without waiting (Update-HeadPing, Ping.SendPingAsync) and reads its answer at a
+# later pass; this reads what the tick last heard. The port check stays here, and synchronous.
+# Only when the tick has kept no answer up to date (none read in the last 2.5 s: the first second
+# after start-up, or a long request such as homing, a park or the bottom-camera move holding the
+# thread) does this send one ping and wait for it, as it always did. A ping that left this PC and
+# came back says the board's network stack answers; it says nothing about its lifts.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
+# the effect of 106r on a Z lift is unproven.
 function Get-HeadBoardProblem {
     $port = Get-BoardPortProblem $HeadIp
     if ($port) { return $port }
-    if ($script:headSeenAt -and ([DateTime]::Now - $script:headSeenAt).TotalSeconds -lt 5) { return "" }
-    try {
-        $reply = (New-Object System.Net.NetworkInformation.Ping).Send($HeadIp, 300)
-        if ($reply.Status -eq 'Success') { $script:headSeenAt = [DateTime]::Now; return "" }
-        return ("the head board $HeadIp does not answer this PC (ping: " + $reply.Status + "), although this PC's port on its network is up: the board is off, its cable is in another port, or its address is not $HeadIp")
-    } catch { return $null }
+    $now = $null
+    try { $now = [double](Get-MonoMs) } catch { $now = $null }
+    $hp = $script:headPing
+    $trust = 5000.0
+    if ($script:headPingTrustMs) { $trust = [double]$script:headPingTrustMs }
+    $kept = 2500.0
+    if ($script:headPingEveryMs) { $kept = [double]$script:headPingEveryMs + 500.0 }
+    if ($null -ne $hp -and $null -ne $now) {
+        if ($null -ne $hp.seenMs -and ($now - [double]$hp.seenMs) -lt $trust) { return "" }
+        if ($null -ne $hp.checkedMs -and ($now - [double]$hp.checkedMs) -lt $kept -and [string]$hp.status -ne 'Success') {
+            return (Get-HeadPingProblemText ([string]$hp.status))
+        }
+    }
+    $st = Invoke-HeadPingNow
+    if ($null -eq $st) { return $null }
+    if ($st -eq 'Success') { return "" }
+    return (Get-HeadPingProblemText $st)
 }
+
+# Why a head command is refused when the board's answer to ping was not Success.
+function Get-HeadPingProblemText([string]$status) {
+    return ("the head board $HeadIp does not answer this PC (ping: " + $status + "), although this PC's port on its network is up: the board is off, its cable is in another port, or its address is not $HeadIp")
+}
+
+# The refusal for a head motion while the head board has restarted (plan step 9): one text wherever a head motion
+# is refused for it (Test-HeadReachable, Move-NozzleZ, the bottom-camera route), beginning with the words the
+# page's REFUSAL_FA matches. The lifts ignore motion until the head reset (101w) has run again (docs/udp-protocol.md
+# section 10.39). Making this text sends nothing. ⚠ Residuals, unchanged: the E-stop is single-channel and needs a
+# person; there is no external device monitoring (EDM) and no guard interlock; no controller- or drive-enforced
+# travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+function Get-HeadRebootedText {
+    return ("The head board restarted (it announced itself on UDP 6666 at " + [string]$machineState.head_restarted_at + ", after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.")
+}
+
+# The head board's ping, kept by the tick (plan step 9): task (the ping in flight, or $null) and
+# ping (the Ping that owns it); startedMs, when it was sent (Get-MonoMs); status, the newest answer
+# read ('Success', 'TimedOut', ...; 'error' when the ping could not run, with error; 'no answer' when
+# it was given up); checkedMs, when that answer was read; seenMs, when the newest ping that was
+# answered Success was SENT (the earlier of the two, so the 5 s of trust are never stretched by the
+# 300 ms of the ping's own timeout). Made by the first Update-HeadPing or Invoke-HeadPingNow.
+function New-HeadPingState {
+    return @{ task = $null; ping = $null; startedMs = $null; status = ""; error = ""; checkedMs = $null; seenMs = $null }
+}
+
+# One ICMP echo to the head board, not waited for: @{ ping; task }, task a Task of PingReply.
+# It sends one datagram, so it is called only from the tick (Update-HeadPing), never when defined.
+function Start-HeadPing {
+    $p = New-Object System.Net.NetworkInformation.Ping
+    return @{ ping = $p; task = $p.SendPingAsync([string]$HeadIp, 300) }
+}
+
+# One ICMP echo to the head board, waited for (up to 300 ms): its status as text, or $null when the
+# ping could not run. The answer is kept as the tick's would be.
+function Invoke-HeadPingNow {
+    $st = $null
+    try { $st = [string]((New-Object System.Net.NetworkInformation.Ping).Send([string]$HeadIp, 300)).Status } catch { return $null }
+    try {
+        if ($null -eq $script:headPing) { $script:headPing = New-HeadPingState }
+        $t = [double](Get-MonoMs)
+        $script:headPing.status = $st
+        $script:headPing.error = ""
+        $script:headPing.checkedMs = $t
+        if ($st -eq 'Success') { $script:headPing.seenMs = $t }
+    } catch { }
+    return $st
+}
+
+# At every pass of the tick: read the answer of the ping in flight once it has come, and send the
+# next one 2 s after the last. Never waits; a ping that has not ended 5 s after it was sent (its own
+# timeout is 300 ms) is given up and counted as "no answer". Emits nothing.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing;
+# and the effect of 106r on a Z lift is unproven. A ping answers the network stack, not the lifts.
+function Update-HeadPing($now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    if ($null -eq $script:headPing) { $script:headPing = New-HeadPingState }
+    $hp = $script:headPing
+    if ($null -ne $hp.task) {
+        $over = ($null -ne $hp.startedMs -and ($now - [double]$hp.startedMs) -gt 5000)
+        $doneNow = $false
+        try { $doneNow = [bool]$hp.task.IsCompleted } catch { $doneNow = $true }
+        if (-not $doneNow -and -not $over) { return }
+        $st = "no answer"
+        if ($doneNow) {
+            try { $st = [string]$hp.task.Result.Status; $hp.error = "" } catch {
+                $e = $_.Exception
+                while ($null -ne $e.InnerException) { $e = $e.InnerException }
+                $st = "error"
+                $hp.error = ($e.Message -replace '\s+', ' ').Trim()
+            }
+        }
+        $hp.status = $st
+        $hp.checkedMs = $now
+        if ($st -eq 'Success' -and $null -ne $hp.startedMs) { $hp.seenMs = [double]$hp.startedMs }
+        try { if ($null -ne $hp.ping) { $hp.ping.Dispose() } } catch { }
+        $hp.task = $null
+        $hp.ping = $null
+    }
+    $every = 2000.0
+    if ($script:headPingEveryMs) { $every = [double]$script:headPingEveryMs }
+    if ($null -eq $hp.startedMs -or ($now - [double]$hp.startedMs) -ge $every) {
+        $hp.startedMs = $now
+        try {
+            $started = Start-HeadPing
+            $hp.task = $started.task
+            $hp.ping = $started.ping
+        } catch {
+            $hp.status = "error"
+            $hp.error = ($_.Exception.Message -replace '\s+', ' ').Trim()
+            $hp.checkedMs = $now
+        }
+    }
+}
+# The tick's ping (plan step 9): one every 2 s; an answer that said Success is trusted for 5 s.
+$script:headPing = $null
+$script:headPingEveryMs = 2000
+$script:headPingTrustMs = 5000
 
 # ---- Head board start-up (found on the machine 2026-10-18) -------------------------------
 # After power-on the head board does ONE move and then ignores motion until it has been given
@@ -1258,6 +1383,12 @@ function Add-BoardReportRecord($rec) {
         if ($script:boardGantryRingCap) { $gcap = [int]$script:boardGantryRingCap }
         if ($script:boardGantryRing.Count -gt $gcap) { $script:boardGantryRing.RemoveRange(0, $script:boardGantryRing.Count - $gcap) }
     }
+    # Plan step 9: a link_up outside this board's init window is a restart (Register-BoardLinkUp), and that
+    # refuses motion until the board's init or reset succeeds. It is recorded below as well, as board.report,
+    # as every other kind is. ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external
+    # device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+    # against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+    if ($k -eq 'link_up') { try { Register-BoardLinkUp $rec } catch { } }
     $held = [long]0
     if ($k -eq 'start_request' -or $k -eq 'widen_request') {
         if (Test-JournalRate ("board.motion_token:" + $b + ":" + $t) 10 ([ref]$held)) {
@@ -1530,6 +1661,178 @@ function Get-ZLog {
     }
 }
 
+# ---- Board liveness (production-cycle plan step 9) -------------------------------------------
+# Three facts about the vendor boards, kept from what the listener takes in (step 8) and from this
+# server's own init frames. None of them sends a frame or stops anything. They refuse a command the
+# board will not take as it was, and show a chip on the page.
+#   - A board that says link_up (ok from the gantry, OK from the head) OUTSIDE its own init window,
+#     after this session has initialised that board, has restarted: the boards announce themselves on
+#     connect. A head that restarted ignores motion until its head reset (101w) has run again
+#     (docs/udp-protocol.md section 10.39; 2026-10-18), so head_needs_reset refuses head motion with
+#     head_rebooted until a head reset succeeds. A gantry board that restarted has lost the parameter
+#     set its ok-handshake push sends (section 10.37), so gantry_board_restarted refuses the feeders, the
+#     pump on, the conveyor, the clamp and the rail until a gantry-board init succeeds. The window is the
+#     init's own time, and 5 s after it ends, so what a board says to its own frames is not a restart.
+#     Before any init this session nothing is flagged, as the boards' power-on announcements are not
+#     restarts of anything this server has set up.
+#   - The gantry board's position stream (x,X,Y,s, 45-48 Hz) silent for more than 1 s, after it was first
+#     heard this session: gantry_stream_silent, a chip only. Nothing is refused on it.
+#   - The listener's port, reported as the port_unbound chip (board_alerts) when it is not heard.
+# ⚠ A restart is what a board SAID. The boards acknowledge nothing, so a restart the server did not hear
+# (a frame the board never answered, a link_up lost in the OS buffer) is not flagged, and a flag does not
+# prove the board lost anything. The standing residuals are unchanged: the E-stop is single-channel and
+# needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or
+# drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is
+# proven to reach the head board's Z lifts (the effect of 106r is unproven).
+#
+# Each board's init window: started (frames about to leave), startMs and endMs (Get-MonoMs's clock, the
+# listener's clock in production), and before (the window it replaced, restored when no frame left).
+$script:boardInitGraceMs = 5000.0
+$script:gantrySilentMs = 1000.0
+$script:boardInit = @{
+    head   = @{ started = $false; startMs = $null; endMs = $null; before = $null }
+    gantry = @{ started = $false; startMs = $null; endMs = $null; before = $null }
+}
+# Whether the gantry stream silence last recorded in the journal, so a change the journal's rate gate
+# held back is written at a later pass.
+$script:streamRecorded = $false
+# For each board, the start (Get-MonoMs) of its newest init that succeeded after sending frames. A link_up
+# that arrived before that start was answered by that init's frames, so it is not a restart; it can be
+# judged only at the tick's drain, after the init has ended (Register-BoardLinkUp).
+$script:boardCuredMs = @{ head = $null; gantry = $null }
+
+# An init of one board is starting: its frames are about to leave. Any link_up from it from now until
+# the init ends (and grace after) is the init's own answer, not a restart.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
+# the effect of 106r on a Z lift is unproven.
+function Start-BoardInit([string]$board, $now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    $old = $script:boardInit[$board]
+    $script:boardInit[$board] = @{ started = $true; startMs = [double]$now; endMs = $null; before = $old }
+}
+
+# An init of one board has ended. $sent says whether any of its frames left this PC: when none did, the
+# window it replaced stands, so a board that restarted after an earlier init is still flagged. $ok says
+# the init succeeded, which clears that board's restart flag (the reset or the init is what cures it).
+# A head reset counts as succeeded when Invoke-HeadInit returns ok: at least one nozzle reported home, or the
+# head's P came (docs/udp-protocol.md section 10.38 calls P the end of a reset; a reset with homing reports and
+# no P is accepted as complete, a decision recorded for hamed in docs/SAFETY-RESIDUALS.md, 2026-10-21, step 9).
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
+# the effect of 106r on a Z lift is unproven. Clearing a restart flag re-admits motion, so it is one of this
+# step's decisions, not a convenience.
+function Complete-BoardInit([string]$board, [bool]$ok, [bool]$sent, $now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    $cur = $script:boardInit[$board]
+    if ($null -eq $cur) { $cur = @{ started = $false; startMs = $null; endMs = $null; before = $null } }
+    if ($sent) {
+        $cur.endMs = [double]$now
+        $cur.before = $null
+        $script:boardInit[$board] = $cur
+    } elseif ($null -ne $cur.before) {
+        $script:boardInit[$board] = $cur.before
+    } else {
+        $script:boardInit[$board] = @{ started = $false; startMs = $null; endMs = $null; before = $null }
+    }
+    if ($ok) {
+        # The init that cured the board: a link_up that arrived before its start is not a restart (Register-BoardLinkUp).
+        if ($sent -and $null -ne $cur.startMs) {
+            if ($null -eq $script:boardCuredMs) { $script:boardCuredMs = @{ head = $null; gantry = $null } }
+            $script:boardCuredMs[$board] = [double]$cur.startMs
+        }
+        if ($board -eq 'head') { $machineState.head_needs_reset = $false; $machineState.head_restarted_at = $null }
+        elseif ($board -eq 'gantry') { $machineState.gantry_board_restarted = $false; $machineState.gantry_restarted_at = $null }
+    }
+}
+
+# A link_up from a board, taken from the listener's queue (Add-BoardReportRecord). Sets the board's
+# restart flag when the board has been initialised this session and the report is outside its window.
+# Records board.restarted, at most one every 10 s per board; the flag is set whether or not that row is
+# written. Sends nothing.
+# A report that arrived before the start of an init which then succeeded is not a restart: that init's
+# frames answered it (boardCuredMs). The window is judged on when the report ARRIVED (mono_ms), not when
+# the tick takes it, so a report queued before an init is not flagged after the init by a late drain.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing,
+# so a restart is what a board said, not proof; and the effect of 106r on a Z lift is unproven.
+function Register-BoardLinkUp($rec) {
+    if ($null -eq $rec) { return }
+    $b = [string]$rec.board
+    if ($b -ne 'head' -and $b -ne 'gantry') { return }
+    $st = $script:boardInit[$b]
+    if ($null -eq $st -or -not $st.started) { return }
+    $t = [double]$rec.mono_ms
+    $cured = $null
+    if ($null -ne $script:boardCuredMs) { $cured = $script:boardCuredMs[$b] }
+    if ($null -ne $cured -and $t -lt [double]$cured) { return }
+    $inWindow = ($t -ge [double]$st.startMs) -and ($null -eq $st.endMs -or $t -le ([double]$st.endMs + [double]$script:boardInitGraceMs))
+    if ($inWindow) { return }
+    $utc = [string]$rec.utc
+    if ($b -eq 'head') { $machineState.head_needs_reset = $true; $machineState.head_restarted_at = $utc }
+    else { $machineState.gantry_board_restarted = $true; $machineState.gantry_restarted_at = $utc }
+    $held = [long]0
+    if (Test-JournalRate ("board.restarted:" + $b) 10 ([ref]$held)) {
+        $what = "the head reset (101w)"
+        if ($b -eq 'gantry') { $what = "the gantry-board init" }
+        Write-Journal "board.restarted" ("The " + $b + " board announced itself again (" + [string]$rec.text + ") after this session's " + $(if ($b -eq 'head') { "head reset" } else { "gantry-board init" }) + ". Refused until " + $what + " succeeds. Nothing was sent.") @{ board = $b; text = [string]$rec.text; ip = [string]$rec.ip; port = $rec.port; seq = $rec.seq; at = $utc; suppressed = $held; refused_until = $what } ("board:" + $b)
+    }
+}
+
+# At every pass of the tick: the gantry stream's silence, the chips in $machineState.board_alerts, and
+# the journal rows for the silence changing. Never waits, sends nothing. $now is Get-MonoMs's clock.
+# It sets no refusal itself: the restart flags are set by Register-BoardLinkUp and cleared by a successful
+# init. ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and
+# the effect of 106r on a Z lift is unproven. A silent position stream means the page's position is stale.
+function Update-BoardLiveness($now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    $s = $script:boardRx
+    if ($null -ne $s) {
+        $seen = $false; $gpMono = $null
+        [System.Threading.Monitor]::Enter($s.lock)
+        try {
+            $seen = ([long]$s.stats.gantry.stream -gt 0)
+            if ($null -ne $s.gantryPos) { $gpMono = [double]$s.gantryPos.mono_ms }
+        } finally { [System.Threading.Monitor]::Exit($s.lock) }
+        $silent = $false; $age = $null
+        if ($seen -and $null -ne $gpMono) {
+            $gap = $now - $gpMono
+            $age = [int][Math]::Max(0, $gap)
+            $silent = ($gap -gt [double]$script:gantrySilentMs)
+        }
+        $machineState.gantry_stream_age_ms = $age
+        $machineState.gantry_stream_silent = $silent
+        if ($silent -ne [bool]$script:streamRecorded) {
+            $held = [long]0
+            if ($silent) {
+                if (Test-JournalRate "board.stream:gantry" 10 ([ref]$held)) {
+                    Write-Journal "board.stream_silent" ("The gantry board's position stream (x,X,Y,s) has been silent for " + $age + " ms. The gantry's position on this page is not being updated; nothing is refused on it.") @{ board = "gantry"; age_ms = $age; suppressed = $held } "board:gantry"
+                    $script:streamRecorded = $true
+                }
+            } else {
+                if (Test-JournalRate "board.stream:gantry" 10 ([ref]$held)) {
+                    Write-Journal "board.stream_resumed" "The gantry board's position stream (x,X,Y,s) is heard again." @{ board = "gantry"; suppressed = $held } "board:gantry"
+                    $script:streamRecorded = $false
+                }
+            }
+        }
+    }
+    $alerts = New-Object System.Collections.ArrayList
+    $portCode = ""
+    try { $portCode = [string](Get-BoardRxProblemCode) } catch { $portCode = "state_unreadable" }
+    if ($portCode) { [void]$alerts.Add(@{ code = 'port_unbound'; detail = $portCode }) }
+    if ($machineState.gantry_stream_silent) { [void]$alerts.Add(@{ code = 'gantry_silent'; detail = [string]$machineState.gantry_stream_age_ms }) }
+    if ($machineState.head_needs_reset) { [void]$alerts.Add(@{ code = 'head_restarted'; detail = [string]$machineState.head_restarted_at }) }
+    if ($machineState.gantry_board_restarted) { [void]$alerts.Add(@{ code = 'gantry_restarted'; detail = [string]$machineState.gantry_restarted_at }) }
+    $machineState.board_alerts = @($alerts.ToArray())
+}
+
 # Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
 # Returns @{ ok; homed; missing; msg; reset_done; reset_token; heard; heard_extra; since_seq } and,
 # when it refused, code: board_reports_unbound (UDP 6666 not heard, nothing sent) or head_reset_not_sent (the
@@ -1538,6 +1841,12 @@ function Get-ZLog {
 # heard_extra counts the rest); since_seq is the datagram number it started after. They are there to
 # be read off the result and the head.reset row on the machine (docs/udp-protocol.md section 10.39:
 # which token answers 101w is not established). Nothing is decided from them beyond reset_done.
+# Plan step 9: this reset is also the cure for a restarted head (Complete-BoardInit clears head_needs_reset when it
+# returns ok). Its init window is closed on every exit, a throw included (the finally at the end of this function).
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring
+# (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so ok and P are what the head
+# said, not proof that its lifts moved; and the effect of 106r on a Z lift is unproven.
 function Invoke-HeadInit([double]$timeoutSec = 30) {
     # The reports reach this server only through the listener (plan step 8). While it does not hold
     # UDP 6666, or holds it and has stopped reading it, refuse before any frame goes: a reset that
@@ -1560,71 +1869,94 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     # Each frame's result is kept. A frame that did not leave this PC is named in the reset's message, and the
     # reset still runs, as before (plan step 8, review 3). Refusing a reset whose parameters did not all leave is
     # a behaviour decision not taken here: docs/SAFETY-RESIDUALS.md, 2026-10-20 (step 8, review 3), Deviations.
-    $unsentParams = New-Object System.Collections.ArrayList
-    foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { if (-not (Send-Head-Udp $f)) { [void]$unsentParams.Add($f) }; Start-Sleep -Milliseconds 8 }
-    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $fq = "00" + $n + "q"; if (-not (Send-Head-Udp $fq)) { [void]$unsentParams.Add($fq) }; Start-Sleep -Milliseconds 5 }
-    $unsentNote = ""
-    if ($unsentParams.Count) { $unsentNote = " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
-    # The reset command. It is logged in the Z log only if it was handed to the network, and the result says
-    # so when it was not. The wait below is unchanged: the homing route's sweep, and how long a STOP can wait
-    # before it, follow from how long this waits (plan step 8, review).
-    $zStamp101 = $null
-    try { $zStamp101 = Get-ZLogStamp } catch { $zStamp101 = $null }
-    $sent101w = [bool](Send-Head-Udp "101w")
-    $notSent101w = ""
-    if ($sent101w) { try { Add-ZLogCommand $null $null $null "101w" $zStamp101 } catch { } }
-    else {
-        $why101 = [string]$script:headUdpError
-        if (-not $why101) { $why101 = "no reason was given" }
-        $notSent101w = " The reset command 101w did not leave this PC (" + $why101 + "), so the head board was not asked to reset."
-    }
-    $homed = @{}; $done = $false; $token = ""
-    $heard = New-Object System.Collections.ArrayList; $heardExtra = 0
-    $w = [System.Diagnostics.Stopwatch]::StartNew(); $iter = 0
-    while ($w.Elapsed.TotalSeconds -lt $timeoutSec -and $iter -lt 6000) {
-        $iter++
-        if ((Get-Command Test-StopRequested -ErrorAction SilentlyContinue) -and (Test-StopRequested)) {
-            return @{ ok = $false; homed = @($homed.Keys); missing = @(); reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = "Stopped by the operator during the head reset." }
+    # Plan step 9: this board's init window opens here, before its first frame. Its link_up answers inside
+    # the window (and 5 s after it) are not restarts. Complete-BoardInit closes it on every return below; the
+    # finally at the end closes it when this leaves by an exception (review, blocking: an open window after a
+    # throw hid a real head restart). $headSent is set as soon as one frame of this init leaves this PC.
+    $headSent = $false
+    $headWindowOpen = $false
+    Start-BoardInit 'head'
+    $headWindowOpen = $true
+    try {
+        $unsentParams = New-Object System.Collections.ArrayList
+        foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { if (Send-Head-Udp $f) { $headSent = $true } else { [void]$unsentParams.Add($f) }; Start-Sleep -Milliseconds 8 }
+        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $fq = "00" + $n + "q"; if (Send-Head-Udp $fq) { $headSent = $true } else { [void]$unsentParams.Add($fq) }; Start-Sleep -Milliseconds 5 }
+        $unsentNote = ""
+        if ($unsentParams.Count) { $unsentNote = " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
+        # The reset command. It is logged in the Z log only if it was handed to the network, and the result says
+        # so when it was not. The wait below is unchanged: the homing route's sweep, and how long a STOP can wait
+        # before it, follow from how long this waits (plan step 8, review).
+        $zStamp101 = $null
+        try { $zStamp101 = Get-ZLogStamp } catch { $zStamp101 = $null }
+        $sent101w = [bool](Send-Head-Udp "101w")
+        if ($sent101w) { $headSent = $true }
+        $notSent101w = ""
+        if ($sent101w) { try { Add-ZLogCommand $null $null $null "101w" $zStamp101 } catch { } }
+        else {
+            $why101 = [string]$script:headUdpError
+            if (-not $why101) { $why101 = "no reason was given" }
+            $notSent101w = " The reset command 101w did not leave this PC (" + $why101 + "), so the head board was not asked to reset."
         }
-        $m = Read-HeadReport $since
-        if ($null -eq $m) {
-            # Read-HeadReport takes one bounded batch: behind a backlog it answers null with reports
-            # still queued, and the next call takes the next batch at once, after the STOP check above.
-            if ((Get-BoardRxWaiting) -le 0) { Start-Sleep -Milliseconds 10 }
-            continue
+        # $headSent (set above) says whether any frame of this init left the PC (the parameters or the 101w): only then
+        # is the window one that a restart can be measured against (Complete-BoardInit).
+        $homed = @{}; $done = $false; $token = ""
+        $heard = New-Object System.Collections.ArrayList; $heardExtra = 0
+        $w = [System.Diagnostics.Stopwatch]::StartNew(); $iter = 0
+        while ($w.Elapsed.TotalSeconds -lt $timeoutSec -and $iter -lt 6000) {
+            $iter++
+            if ((Get-Command Test-StopRequested -ErrorAction SilentlyContinue) -and (Test-StopRequested)) {
+                Complete-BoardInit 'head' $false $headSent
+                $headWindowOpen = $false
+                return @{ ok = $false; homed = @($homed.Keys); missing = @(); reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = "Stopped by the operator during the head reset." }
+            }
+            $m = Read-HeadReport $since
+            if ($null -eq $m) {
+                # Read-HeadReport takes one bounded batch: behind a backlog it answers null with reports
+                # still queued, and the next call takes the next batch at once, after the STOP check above.
+                if ((Get-BoardRxWaiting) -le 0) { Start-Sleep -Milliseconds 10 }
+                continue
+            }
+            if ($heard.Count -lt 64) { [void]$heard.Add([string]$m) } else { $heardExtra++ }
+            $r = ConvertFrom-BoardReport $HeadIp $m
+            if ($r.kind -eq 'z_home') { $homed[[int]$r.nozzle] = $true }
+            elseif ($r.kind -eq 'reset_done') { if (-not $done) { $token = [string]$m }; $done = $true }
+            $all = $true
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $all = $false } }
+            if ($done -and ($all -or $w.Elapsed.TotalSeconds -gt 3)) { break }
         }
-        if ($heard.Count -lt 64) { [void]$heard.Add([string]$m) } else { $heardExtra++ }
-        $r = ConvertFrom-BoardReport $HeadIp $m
-        if ($r.kind -eq 'z_home') { $homed[[int]$r.nozzle] = $true }
-        elseif ($r.kind -eq 'reset_done') { if (-not $done) { $token = [string]$m }; $done = $true }
-        $all = $true
-        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $all = $false } }
-        if ($done -and ($all -or $w.Elapsed.TotalSeconds -gt 3)) { break }
+        $missing = @(); for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $missing += $n } }
+        # The lifts' state is written only by a reset whose 101w left this PC (plan step 8, review 3). A reset that did
+        # not run records nothing about the lifts, whatever the head is heard to report in its wait: a z<n> from an
+        # earlier reset, or a late P, is no answer to this one, and taking it as one would mark every nozzle homed and
+        # at the top while none had moved.
+        if ($sent101w) {
+            for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
+            $machineState.z_unhomed = $missing
+            if ($homed.Count -gt 0) { $machineState.z_homed = $true }
+        }
+        # A reset whose 101w never left this PC was not run, whatever the board is heard to say in this wait: ok is
+        # true only when the command was handed to the network (plan step 8, review). This return comes before the
+        # timeout's, so one cause has one message, whether or not the board said anything in the wait.
+        if (-not $sent101w) {
+            Complete-BoardInit 'head' $false $headSent
+            $headWindowOpen = $false
+            return @{ ok = $false; code = "head_reset_not_sent"; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("Head reset NOT done." + $notSent101w + " Nothing the head board reported in this wait is taken for that reset's answer." + $unsentNote) }
+        }
+        if (-not $done -and $homed.Count -eq 0) {
+            Complete-BoardInit 'head' $false $headSent
+            $headWindowOpen = $false
+            return @{ ok = $false; homed = @(); missing = $missing; reset_done = $false; reset_token = ""; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." + $unsentNote) }
+        }
+        $msg = "Head reset done: " + $homed.Count + " of " + $headCfg.nozzle_count + " nozzles reached their home sensor."
+        if ($missing.Count) { $msg += " NOT homed: nozzle " + ($missing -join ", ") + " - check its home sensor; it may still be down." }
+        if (-not $done) { $msg += " The head board did not report the end of its reset (P) within $timeoutSec s." }
+        $msg += $unsentNote
+        Complete-BoardInit 'head' $true $headSent
+        $headWindowOpen = $false
+        return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = $msg }
+    } finally {
+        if ($headWindowOpen) { Complete-BoardInit 'head' $false $headSent }
     }
-    $missing = @(); for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $missing += $n } }
-    # The lifts' state is written only by a reset whose 101w left this PC (plan step 8, review 3). A reset that did
-    # not run records nothing about the lifts, whatever the head is heard to report in its wait: a z<n> from an
-    # earlier reset, or a late P, is no answer to this one, and taking it as one would mark every nozzle homed and
-    # at the top while none had moved.
-    if ($sent101w) {
-        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
-        $machineState.z_unhomed = $missing
-        if ($homed.Count -gt 0) { $machineState.z_homed = $true }
-    }
-    # A reset whose 101w never left this PC was not run, whatever the board is heard to say in this wait: ok is
-    # true only when the command was handed to the network (plan step 8, review). This return comes before the
-    # timeout's, so one cause has one message, whether or not the board said anything in the wait.
-    if (-not $sent101w) {
-        return @{ ok = $false; code = "head_reset_not_sent"; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("Head reset NOT done." + $notSent101w + " Nothing the head board reported in this wait is taken for that reset's answer." + $unsentNote) }
-    }
-    if (-not $done -and $homed.Count -eq 0) {
-        return @{ ok = $false; homed = @(); missing = $missing; reset_done = $false; reset_token = ""; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." + $unsentNote) }
-    }
-    $msg = "Head reset done: " + $homed.Count + " of " + $headCfg.nozzle_count + " nozzles reached their home sensor."
-    if ($missing.Count) { $msg += " NOT homed: nozzle " + ($missing -join ", ") + " - check its home sensor; it may still be down." }
-    if (-not $done) { $msg += " The head board did not report the end of its reset (P) within $timeoutSec s." }
-    $msg += $unsentNote
-    return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = $msg }
 }
 
 function Send-Gantry-Udp([string]$cmd) {
@@ -2883,6 +3215,19 @@ $machineState = [hashtable]::Synchronized(@{
     # Plan step 8: the listener on UDP 6666 and what each board last said, filled at every pass of
     # the main loop by Update-BoardReports. What a board SAID, never proof that anything moved.
     boards = $null
+    # Plan step 9: the snapshot /api/status answers from (ms since the last full Sync-Hardware-State;
+    # -1 before the first), and the board facts Update-BoardLiveness keeps. head_needs_reset refuses
+    # head motion (head_rebooted), and gantry_board_restarted refuses the gantry board's feeders, pump
+    # on, conveyor, clamp and rail (gantry_board_restarted), each until its own init succeeds.
+    # gantry_stream_silent is a page chip only. board_alerts lists the chips, by code.
+    snapshot_age_ms = -1
+    head_needs_reset = $false
+    head_restarted_at = $null
+    gantry_board_restarted = $false
+    gantry_restarted_at = $null
+    gantry_stream_silent = $false
+    gantry_stream_age_ms = $null
+    board_alerts = @()
 })
 
 # Initialize nozzle states
@@ -2938,9 +3283,16 @@ function Get-NozzleTravelProblem([double]$moveMm) {
 
 # Move one nozzle's Z by a relative step count (positive = DOWN), inside 0 (top) .. z_max_down_mm.
 # Returns "" when sent, otherwise the reason it was refused.
+# Plan step 9 (review, blocking): a head board that restarted refuses this for every caller, the bottom-camera
+# route included, and sends nothing (head_needs_reset; the same text as Test-HeadReachable's refusal).
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
+# only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; and the effect of 106r on a Z lift is unproven.
 function Move-NozzleZ([int]$noz, [int]$steps) {
     if (-not $nozzleLetters.ContainsKey($noz) -or $noz -gt $headCfg.nozzle_count) { return "Nozzle $noz is not fitted" }
     if ($steps -eq 0) { return "" }
+    if ($machineState.head_needs_reset) { return (Get-HeadRebootedText) }
     # A nozzle that did not report its home sensor in the last head reset has no known height,
     # exactly like every nozzle before any home: up only, with no top bound to check against.
     $unhomed = [bool]($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz))
@@ -4030,9 +4382,141 @@ function Enter-SafeState([string]$reason, [string]$cause = 'other') {
     Invoke-Stop $reason $cause
 }
 
+# ---- Atomic JSON writes and the state file (production-cycle plan step 9) -----------------------
+# $script:jsonAtomicBeforeSwap is a test's seam, run before each swap attempt (inside the retry); it is null here.
+$script:jsonAtomicBeforeSwap = $null
+# Whether this runtime's FileStream has Flush(bool). Found at the first write.
+$script:fsFlushToDisk = $null
+# Write-JsonAtomic writes $obj to a temp file in the same folder as $path, UTF-8 with a byte order mark
+# (as before), then swaps it in: [IO.File]::Replace when $path exists (keeping $path.bak with -Backup),
+# otherwise a move. A failure before the swap leaves $path as it was; the temp file is removed either way.
+# The swap is tried up to four times, 50 ms apart, but only when it throws an IOException: another program
+# may hold $path open, and journal_service.py opens machine-state.json without FILE_SHARE_DELETE, so a
+# replace can meet a sharing violation while it reads. Any other exception is not retried.
+# The temp file is opened WriteThrough and flushed. Where the runtime has FileStream.Flush(bool) (.NET Core
+# 3.0+, .NET Standard 2.1) that is called too, to flush to the disk. Windows PowerShell 5.1 runs on .NET
+# Framework, where that overload is not known to exist: there the write goes through to the device by
+# WriteThrough and nothing more is claimed. Neither path is verified on the machine PC (docs/SAFETY-RESIDUALS.md,
+# 2026-10-21, step 9).
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+# monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
+# only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and the
+# effect of 106r on a Z lift is unproven. The file says what the server believes, not what the machine does.
+function Write-JsonAtomic([string]$path, $obj, [switch]$Backup) {
+    $full = [System.IO.Path]::GetFullPath($path)
+    $dir = [System.IO.Path]::GetDirectoryName($full)
+    $tmp = Join-Path $dir ("." + [System.IO.Path]::GetFileName($full) + "." + [guid]::NewGuid().ToString("N") + ".tmp")
+    $text = [string]($obj | ConvertTo-Json -Depth 5) + "`r`n"
+    if ($null -eq $script:fsFlushToDisk) { $script:fsFlushToDisk = [bool]([System.IO.FileStream].GetMethod('Flush', [type[]]@([bool]))) }
+    try {
+        $fs = [System.IO.FileStream]::new($tmp, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::WriteThrough)
+        try {
+            $pre = (New-Object System.Text.UTF8Encoding($true)).GetPreamble()
+            $fs.Write($pre, 0, $pre.Length)
+            $body = (New-Object System.Text.UTF8Encoding($false)).GetBytes($text)
+            $fs.Write($body, 0, $body.Length)
+            $fs.Flush()
+            if ($script:fsFlushToDisk) { $fs.Flush($true) }
+        } finally { $fs.Dispose() }
+        for ($attempt = 1; $attempt -le 4; $attempt++) {
+            try {
+                if ($null -ne $script:jsonAtomicBeforeSwap) { & $script:jsonAtomicBeforeSwap $tmp $full }
+                if ([System.IO.File]::Exists($full)) {
+                    # A real null, not $null: PowerShell passes $null to a .NET string parameter as "", and File.Replace
+                    # throws on "" (found by scripts/test_state_file.ps1, which replaces without -Backup on an existing file).
+                    $bak = [System.Management.Automation.Language.NullString]::Value
+                    if ($Backup) { $bak = $full + ".bak" }
+                    [System.IO.File]::Replace($tmp, $full, $bak)
+                } else {
+                    [System.IO.File]::Move($tmp, $full)
+                }
+                break
+            } catch [System.IO.IOException] {
+                if ($attempt -ge 4) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+    } finally {
+        if ([System.IO.File]::Exists($tmp)) { try { [System.IO.File]::Delete($tmp) } catch { } }
+    }
+}
+
+# What the last write of machine-state.json held (without last_saved, which changes at every sync) and
+# when it was written, on Get-MonoMs's clock.
+$script:stateSaved = @{ json = $null; mono = $null }
+# Writes machine-state.json from the full sync's $data only when its content has changed (last_saved
+# left out of the comparison) or 30 s have passed since the last write. A failed write keeps the
+# previous file and is recorded (state.write_failed, at most one every 60 s); the next sync tries again.
+# Returns $true when a write was made. A write does not change what the machine does: the state file holds
+# the server's flags and the calibration, so a file that is not written is a file that does not say what the
+# server now believes. ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no
+# external device monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the
+# soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing; and the effect of 106r on a Z lift is unproven.
+function Save-MachineState($data, $now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    # Keys inserted in sorted order: a hashtable's enumeration order can change with how it was built, and
+    # ConvertTo-Json writes keys in that order, so unsorted keys would make the same state compare unequal
+    # (found by scripts/test_state_file.ps1, section 5: a changed last_saved alone was written).
+    $body = @{}
+    foreach ($k in @($data.Keys | Sort-Object)) { $body[$k] = $data[$k] }
+    $pos = @{}
+    foreach ($k in @($data.current_position.Keys | Sort-Object)) { if ($k -ne 'last_saved') { $pos[$k] = $data.current_position[$k] } }
+    $body.current_position = $pos
+    $cmp = [string]($body | ConvertTo-Json -Depth 5)
+    $due = ($null -eq $script:stateSaved.mono) -or (([double]$now - [double]$script:stateSaved.mono) -ge 30000)
+    if (($cmp -ceq [string]$script:stateSaved.json) -and -not $due) { return $false }
+    try {
+        Write-JsonAtomic $stateFile $data -Backup
+        $script:stateSaved = @{ json = $cmp; mono = [double]$now }
+        return $true
+    } catch {
+        $msg = ($_.Exception.Message -replace '\s+', ' ').Trim()
+        $held = [long]0
+        if (Test-JournalRate "state.write_failed" 60 ([ref]$held)) {
+            Write-Journal "state.write_failed" ("machine-state.json was not written (" + $msg + "). The previous file is kept, and the next sync tries again.") @{ error = $msg; suppressed = $held } "system"
+        }
+        return $false
+    }
+}
+
+# The gantry's health, while the gantry is enabled (plan step 9; extracted from Sync-Hardware-State, which
+# runs it too): Y2 still linked to Y1 (LINK_AXIS(2)), Test-EncoderLimits, and AXISSTATUS of axes 0, 1 and 2
+# against $axisAlarmMask. A failure puts the machine in the safe state through Enter-SafeState, which
+# stops it and disarms it. $link2 is the LINK_AXIS(2) answer the caller has read, or $null to read it here.
+# ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only
+# stop known to reach all three controllers; there is no external device monitoring (EDM) and no guard
+# interlock; no controller or drive enforces a travel limit (the soft limits live only in this host); racking
+# (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+function Test-GantryHealth($link2 = $null) {
+    if (-not $machineState.gantry_enabled) { return }
+    if ($null -eq $link2) { $link2 = Zmc-Exec "?LINK_AXIS(2)" }
+    # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
+    if ($link2 -ne "1") {
+        Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)" "y2_unlinked"
+    } elseif (-not (Test-EncoderLimits)) {
+        # Test-EncoderLimits has already put the machine in the safe state.
+    } else {
+        foreach ($ax in 0, 1, 2) {
+            $st = Zmc-Exec "?AXISSTATUS($ax)"
+            if ($st -match '^\d+') {
+                if (([int]$st -band $axisAlarmMask) -ne 0) {
+                    Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
+                    break
+                }
+            }
+        }
+    }
+}
+
 # Sync with hardware. Never re-enables anything on its own: a dropped link or an axis alarm
 # disarms the machine and the operator has to arm again.
 function Sync-Hardware-State {
+    # Plan step 9: when this full sync began. /api/status answers from the state this sync left while it
+    # is under 1 s old, and Invoke-Supervision runs the next one once a second.
+    $script:lastFullSyncMs = [double](Get-MonoMs)
+    $script:lastHealthMs = $script:lastFullSyncMs
     # This runs only from the main loop, never inside a homing cycle (which answers status
     # polls itself), so no cycle can be in progress here. Clearing the flag means a cycle that
     # ended in an exception cannot leave the page showing "homing" forever.
@@ -4160,24 +4644,8 @@ function Sync-Hardware-State {
         }
         $machineState.y2_locked = ($link2 -eq "1")
 
-        if ($machineState.gantry_enabled) {
-            # The Y2 link must still be in place while the gantry is enabled; if it is not, Y1 could move alone.
-            if ($link2 -ne "1") {
-                Enter-SafeState "Y2 is no longer linked to Y1 (LINK_AXIS(2)=$link2)" "y2_unlinked"
-            } elseif (-not (Test-EncoderLimits)) {
-                # Test-EncoderLimits has already put the machine in the safe state.
-            } else {
-                foreach ($ax in 0, 1, 2) {
-                    $st = Zmc-Exec "?AXISSTATUS($ax)"
-                    if ($st -match '^\d+') {
-                        if (([int]$st -band $axisAlarmMask) -ne 0) {
-                            Enter-SafeState ("Axis $ax alarm (AXISSTATUS=${st}: " + (Get-AxisStatusText $st) + ")") "axis_alarm"
-                            break
-                        }
-                    }
-                }
-            }
-        }
+        # The gantry's health (plan step 9: Test-GantryHealth, also run every 250 ms by Invoke-Supervision).
+        Test-GantryHealth $link2
 
         if ($dpos0 -match '^-?\d+') {
             $xMm = $cal.x_sign * [double]$dpos0 / $cal.pulses_per_mm_x
@@ -4213,9 +4681,8 @@ function Sync-Hardware-State {
                 controller_ip = $ZmcIp
             }
         }
-        try {
-            $saveData | ConvertTo-Json -Depth 5 | Set-Content -Path $stateFile -Encoding UTF8
-        } catch {}
+        # Written only when its content changed, or every 30 s (plan step 9; Save-MachineState).
+        [void](Save-MachineState $saveData)
     }
 }
 
@@ -4249,6 +4716,54 @@ Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm 
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
 
+# ---- Supervision without the page (production-cycle plan step 9) -----------------------------------
+# Invoke-Supervision runs from Invoke-MachineTick, at every pass of the main loop, and never waits on
+# anything but a ZMC call (about a millisecond each; a call that does not answer takes 1000 ms, and the
+# Try-ConnectZmc it may make is throttled to one every 10 s).
+#   - While the ZMC is connected and the gantry is enabled: Test-GantryHealth every 250 ms (every 100 ms while
+#     a run is active, see Test-RunActive, which nothing sets in this build). An axis alarm or a lost Y2 link
+#     stops the machine whether or not a page is open. A LINK_AXIS(2) that gets no answer goes to the full
+#     sync instead, which finds the ZMC not answering in the same way as before.
+#   - While armed, with a datum set, or with the gantry enabled: Sync-Hardware-State once a second. That is the
+#     sync that finds a lost ZMC (gantry.zmc_lost_stops: a stop, and a disarm, at the next sync) and a restarted
+#     ZMC program (the restart watch, while armed or with a datum: fdeb9dc).
+#   - Otherwise (disarmed, no datum, gantry off) only Try-ConnectZmc runs. This branch cannot run while armed,
+#     because armed makes the machine live. A datum keeps the full sync running while disarmed: the plan said
+#     "only Try-ConnectZmc" there, but the program-restart watch with a datum (fdeb9dc) needs the sync, so the
+#     datum is the one case kept. With a datum and no gantry, that sync sends no board frame; its ZMC writes are
+#     the Y2 relink Lock-Gantry sends when the link is down (BASE(2), AXIS_MODE=0, CLUTCH_RATE, CONNECT), which
+#     the status poll sent at HEAD. Recorded in docs/SAFETY-RESIDUALS.md (2026-10-21, step 9, decisions 1 and 6).
+#   - Sync-Hardware-State, run by the live branch, also calls Try-ConnectZmc when the ZMC is gone (pre-existing,
+#     at HEAD on each status poll). So while ARMED with the ZMC gone it is called from the tick too, at most once
+#     every 10 s (the throttle), and it can hold the tick for the 300 ms ping plus ZMC_OpenEth's wait. The plan
+#     said "never while armed" for this call. It is kept: it is the only way back to the ZMC for a machine that
+#     gantry.zmc_lost_stops false leaves armed. Decision for hamed (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 9, 6).
+# ⚠ Nothing here is a safety function, and it adds none: it runs the checks the sync already ran, sooner and
+# with the page closed. The standing residuals are unchanged: the E-stop is single-channel and needs a person,
+# and it is the only stop known to reach all three controllers; there is no external device monitoring (EDM)
+# and no guard interlock; no controller or drive enforces a travel limit (the soft limits live only in this
+# host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+# and no software stop is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+# It emits nothing: it reaches Enter-SafeState through Test-GantryHealth.
+function Invoke-Supervision($now = $null) {
+    if ($null -eq $now) { $now = [double](Get-MonoMs) }
+    $live = [bool]($machineState.armed -or $machineState.datum_set -or $machineState.gantry_enabled)
+    if (-not $live) {
+        if (-not $controllerConnected) { [void](Try-ConnectZmc) }
+        return
+    }
+    if ($controllerConnected -and $machineState.gantry_enabled) {
+        $every = 250.0
+        if (Test-RunActive) { $every = 100.0 }
+        if ($null -eq $script:lastHealthMs -or ($now - [double]$script:lastHealthMs) -ge $every) {
+            $script:lastHealthMs = $now
+            $link = Zmc-Exec "?LINK_AXIS(2)"
+            if ($link -eq "") { Sync-Hardware-State } else { Test-GantryHealth $link }
+        }
+    }
+    if ($null -eq $script:lastFullSyncMs -or ($now - [double]$script:lastFullSyncMs) -ge 1000.0) { Sync-Hardware-State }
+}
+
 # Plan step 7: nothing here is a safety function; see Get-ReadyRequests for the standing residuals.
 # The tick is the loop's periodic work, run once per pass and never inside a request. It takes in the boards'
 # reports and fills $machineState.boards (plan step 8, Update-BoardReports); step 9 (supervision) will add to it. Its records
@@ -4263,13 +4778,29 @@ function Invoke-MachineTick {
         # Plan step 8: take in what the listener queued, record it, and put its state in
         # $machineState.boards. The listener receives on its own thread, so a busy wait that keeps
         # the tick from running delays only this, never the receive. Emits nothing.
-        Update-BoardReports
+        try {
+            Update-BoardReports
+        } catch { try { Write-JournalException $_ "tick" "" } catch {} }
+        # Plan step 9: each step in its own block, so that one that throws does not stop the others. None of
+        # them waits; the ZMC calls inside Invoke-Supervision take milliseconds.
+        try { Update-HeadPing } catch { Write-TickFault $_ "head_ping" }
+        try { Update-BoardLiveness } catch { Write-TickFault $_ "board_liveness" }
+        try { Invoke-Supervision } catch { Write-TickFault $_ "supervision" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {
         $script:journalRoute = $savedRoute
         $script:journalReq = $savedReq
     }
+}
+
+# A tick step that threw: recorded as an exception, at most one every 60 s per step (a step that throws on
+# every pass would otherwise fill the journal). Never throws.
+function Write-TickFault($err, [string]$where) {
+    try {
+        $held = [long]0
+        if (Test-JournalRate ("tick.fault:" + $where) 60 ([ref]$held)) { Write-JournalException $err "tick" "" }
+    } catch { }
 }
 
 # Whether a production run holds the machine. Nothing in this build sets $script:runActive.
@@ -4376,6 +4907,18 @@ while ($listener.IsListening) {
             # A head command the board will not receive is refused, not sent and recorded as made
             # (Get-HeadBoardProblem). A failed check is not evidence of a dead board.
             function Test-HeadReachable {
+                # Plan step 9: a head board that restarted ignores motion until its head reset has run again (one
+                # move, then nothing; docs/udp-protocol.md section 10.39). Refused with its own code, before the
+                # ping check. The head reset itself (Invoke-HeadInit) is not gated here: it is the cure. Every head
+                # motion route passes this, except the bottom-camera route, which has its own gate before its
+                # gantry move (and Move-NozzleZ refuses the Z frame itself). ⚠ Residuals, unchanged: the E-stop is
+                # single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+                # controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+                # acknowledge nothing; the effect of 106r on a Z lift is unproven.
+                if ($machineState.head_needs_reset) {
+                    Send-Refusal (Get-HeadRebootedText) "head_rebooted"
+                    return $false
+                }
                 $why = Get-HeadBoardProblem
                 if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
                 return $true
@@ -4404,6 +4947,21 @@ while ($listener.IsListening) {
                 return $true
             }
 
+            # Plan step 9: a gantry board that restarted has lost its parameter set (the ok-handshake push), so
+            # the feeders, the pump on, the conveyor, the clamp and the rail are refused until the gantry-board
+            # init has succeeded. The init itself, and every stop, are not gated. Nothing is sent.
+            # ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device
+            # monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+            # live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing;
+            # and the effect of 106r on a Z lift is unproven. A refusal here is a command NOT sent, never a stop.
+            function Test-GantryBoardLive {
+                if ($machineState.gantry_board_restarted) {
+                    Send-Refusal ("The gantry board restarted (it announced itself on UDP 6666 at " + [string]$machineState.gantry_restarted_at + ", after this session's gantry-board init), and its parameters are lost. Run the gantry-board init first. Nothing was sent.") "gantry_board_restarted"
+                    return $false
+                }
+                return $true
+            }
+
             # Gantry motion additionally needs the ZMC, a datum, and no motion already in progress.
             function Test-GantryReady {
                 if (-not (Test-Armed)) { return $false }
@@ -4426,7 +4984,17 @@ while ($listener.IsListening) {
 
             # 1. API: Status
             if ($urlPath -eq "/api/status") {
-                Sync-Hardware-State
+                # Plan step 9: answered from the state the last full sync left, while that is under 1 s old, with no
+                # ZMC call and no file write (it used to cost nine ZMC round trips and a write). Otherwise the full
+                # sync runs here first, as it always did. snapshot_age_ms says how old what is answered is. The page
+                # may show a state up to 1 s old: that is what the tick last read, and the tick, not this poll, is what
+                # stops the machine. ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is
+                # no external device monitoring (EDM) and no guard interlock; no controller- or drive-enforced travel
+                # limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r
+                # on a Z lift is unproven.
+                $nowS = [double](Get-MonoMs)
+                if ($null -eq $script:lastFullSyncMs -or ($nowS - [double]$script:lastFullSyncMs) -ge 1000.0) { Sync-Hardware-State }
+                $machineState.snapshot_age_ms = [int][Math]::Max(0, [double](Get-MonoMs) - [double]$script:lastFullSyncMs)
                 # The journal's health, for the page. A status poll itself is never recorded.
                 $machineState.journal = Get-JournalStatus
                 Send-Json $machineState
@@ -5485,6 +6053,8 @@ while ($listener.IsListening) {
                 # The first frame that cannot be sent ends the push: the rest, 10187k among them
                 # (no decoded meaning), stay unsent, and the board counts as not initialised.
                 # bounded: at most 14 frames, 8 ms apart (one sleep per frame).
+                # Plan step 9: this board's init window opens before its first frame (Complete-BoardInit closes it).
+                Start-BoardInit 'gantry'
                 $initSent = 0
                 foreach ($f in $frames) {
                     if (-not (Send-Gantry-Udp $f)) { break }
@@ -5493,10 +6063,13 @@ while ($listener.IsListening) {
                 }
                 if ($initSent -lt $frames.Count) {
                     $machineState.gantry_board_init = $false
+                    Complete-BoardInit 'gantry' $false ($initSent -gt 0)
                     Send-Refusal ("Gantry board command not delivered: this PC could not send parameter frame " + ($initSent + 1) + " of " + $frames.Count + " (" + $frames[$initSent] + ": " + $script:gantryUdpError + "). The " + $initSent + " before it left this PC and the rest were not sent; send the parameters again once the link is back.") "gantry_not_delivered"
                     continue
                 }
                 $machineState.gantry_board_init = $true
+                # The init that cures a gantry board restart: its flag is cleared here (plan step 9).
+                Complete-BoardInit 'gantry' $true $true
                 $machineState.last = "Gantry board parameters sent (" + $frames.Count + " frames, vendor ok-handshake set)"
                 # The frames COMMANDED: the gantry board acknowledges nothing and keeps none of it
                 # through a power-off.
@@ -5535,6 +6108,7 @@ while ($listener.IsListening) {
                 # handler returns at once and the gantry can travel across the stroke.
                 # It also means /api/stop stays answerable while a feeder is advancing,
                 # which it was not while this slept.
+                if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 if (-not (Add-FeederStroke $fd $interval)) {
                     if ($feederSync.halt) {
@@ -5558,6 +6132,8 @@ while ($listener.IsListening) {
                 # this polarity (reset sends 10188q as "on"). Unresolved - verify on the machine.
                 $letter = if ($state -eq 1) { "k" } else { "q" }
                 $cmd = "10188" + $letter
+                # Pump OFF is never refused here (plan step 9): it is the stop's direction.
+                if ($state -eq 1 -and -not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 if (-not (Send-Gantry-Udp $cmd)) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
@@ -5574,6 +6150,7 @@ while ($listener.IsListening) {
                 if (-not (Test-Armed)) { continue }
                 $dir = $request.QueryString["dir"].ToLower()
                 $cmd = if ($dir -eq "in") { "102D" } else { "101D" }
+                if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 if (-not (Send-Gantry-Udp $cmd)) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send " + $cmd + " (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
@@ -5588,6 +6165,7 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/clamp") {
                 if (-not (Test-Armed)) { continue }
                 # HaRbhix5G: 10182k then 10182q
+                if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 if (-not (Send-Gantry-Udp "10182k")) {
                     Send-Refusal ("Gantry board command not delivered: this PC could not send 10182k (" + $script:gantryUdpError + "). Nothing was sent.") "gantry_not_delivered"
@@ -5613,6 +6191,7 @@ while ($listener.IsListening) {
                 $deltaMm = [double]($request.QueryString["delta_mm"])
                 $steps = [int][Math]::Round($deltaMm * 400.0) # 400 steps/mm from run-parameter
                 $cmd = "10" + $steps + "B"
+                if (-not (Test-GantryBoardLive)) { continue }
                 if (-not (Test-GantryBoardReachable)) { continue }
                 # A relative move: never sent twice, so a frame that failed is reported, not retried.
                 if (-not (Send-Gantry-Udp $cmd)) {
@@ -6047,6 +6626,14 @@ while ($listener.IsListening) {
                 if (-not $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) { Send-Refusal "Nozzle $noz has no offset in nozzle-calibration.json"; continue }
                 $zSteps = [int]$nz.focus_z_steps
                 $nozCalibrated = ($nz.calibrated -eq $true)
+                # Plan step 9 (review, blocking): a restarted head refuses the Z lowering that this route is for (Move-NozzleZ
+                # refuses it too, but only after the gantry has moved and the light has come on). For a calibrated nozzle
+                # the route is therefore refused here, before any motion, with the head's reason; nothing is sent. An
+                # uncalibrated nozzle's Z is not touched, so the route runs as before. ⚠ Residuals, unchanged: the E-stop is
+                # single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+                # or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing;
+                # the effect of 106r on a Z lift is unproven.
+                if ($nozCalibrated -and $machineState.head_needs_reset) { Send-Refusal (Get-HeadRebootedText) "head_rebooted"; continue }
 
                 # Target gantry position so Nozzle i is over bottom camera
                 $targetGantryX = [double]$cam.x_mm - [double]$nz.offset_x_mm

@@ -108,6 +108,9 @@ the page start writing in later steps.
 | `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server: `Zmc-Exec`, a non-zero code or a call that throws, at most one per command head every 10 s *(step 6)* |
 | `board.report` | zmc | info | گزارشی از برد هد یا گانتری رسید | server: `Add-BoardReportRecord` and `Update-BoardReports`, at most one per sender and kind every 10 s; also the listener gaining or losing UDP 6666 and a foreign sender *(production-cycle step 8)* |
 | `board.motion_token` | zmc | warning | بردی درخواست حرکت کرد (KK یا by)؛ سرور هرگز به آن عمل نمی‌کند | server: `Add-BoardReportRecord`, a `KK` or `by` from either board, at most one per board and token every 10 s; `data.acted_on` is always false *(production-cycle step 8)* |
+| `board.restarted` | zmc | warning | برد هد یا گانتری دوباره خودش را معرفی کرد؛ فرمان‌های آن تا ریست یا راه‌اندازی دوباره رد می‌شوند | server: `Register-BoardLinkUp`, a `link_up` from a board outside its init window (and 5 s after the window ends), once that board has been initialised this session; at most one per board every 10 s *(production-cycle step 9)* |
+| `board.stream_silent` | zmc | warning | گزارش موقعیت گانتری بیش از ۱ ثانیه نرسیده است (جریان x,X,Y,s)؛ موقعیت روی صفحه به‌روز نمی‌شود | server: `Update-BoardLiveness`, the gantry's position stream silent for more than 1 s after it was first heard; once per silence *(step 9)* |
+| `board.stream_resumed` | zmc | info | گزارش موقعیت گانتری دوباره رسید | server: `Update-BoardLiveness`, the stream heard again after a `board.stream_silent` *(step 9)* |
 | `config.changed` | config | info | تنظیمی از صفحه عوض شد | server: seven settings routes, `data.what` saying which *(step 6)* |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
@@ -133,6 +136,7 @@ the page start writing in later steps.
 | `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5) |
 | `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
+| `state.write_failed` | system | warning | فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند | server: `Save-MachineState`, when `Write-JsonAtomic` throws; at most one every 60 s, with `data.suppressed` *(step 9)* |
 | `journal.gap` | system | warning | شکاف ثبت: شمارهٔ رویدادها پیوسته نیست | the store (derived) |
 | `journal.bad_line` | system | warning | خط خوانده‌نشده در فایل صف | the store (derived) |
 | `clock.jump` | system | warning | ساعت ویندوز جابه‌جا شد | the store (derived) |
@@ -219,6 +223,8 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `busy` | `refusal` | notice | دستگاه مشغول Home است |
 | `feeders_halted` | `refusal` | warning | فیدرها پس از توقف، تا ARM دوباره قفل‌اند |
 | `board_reports_unbound` | `refusal` | warning | پورت 6666 در دست برنامهٔ دیگری است؛ گزارش بردها شنیده نمی‌شود |
+| `head_rebooted` | `refusal` | warning | برد هد دوباره راه افتاده؛ تا ریست هد، حرکت آن رد می‌شود |
+| `gantry_board_restarted` | `refusal` | warning | برد گانتری دوباره راه افتاده؛ تا راه‌اندازی برد، فیدر، پمپ، نوار، کلمپ و ریل رد می‌شوند |
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
 
@@ -1182,7 +1188,11 @@ served:
 | `head.z_zero_asserted` | `/api/head/z-zero-here`, which stays ungated | the result shown | `head` | `nozzle_count` |
 | `board.report` | `Add-BoardReportRecord`, for each report taken from the listener's queues, at most one per sender and kind every 10 s; `Update-BoardReports`, the listener's bind changing (at most one a second; a change that meets the gate is written once it opens, never dropped) and a foreign sender (at most one every 10 s) *(step 8)* | `The <board> board reported '<text>' (<kind>).`; the listener's and the foreign sender's own texts | `board:head`, `board:gantry`, `board:listener`, `board:foreign` | `board`, `kind`, `text`, `ip`, `port`, `seq`, `at` (the UTC time the listener took it), `suppressed`; for the listener `port`, `bind_tries` and, when unbound, `bind_error` and `bind_code`; for a foreign sender `n` |
 | `board.motion_token` | `Add-BoardReportRecord`, a `KK` or `by`, at most one per board and token every 10 s *(step 8)* | `The <board> board sent '<token>' (<kind>). Recorded only: this server never acts on it.` | `board:head`, `board:gantry` | `board`, `token`, `kind`, `ip`, `port`, `seq`, `at`, `acted_on` = false, `suppressed` |
-| `server.exception` | the loop's 500 catch, after the 500 answer | the error | | `route`, `method`, `type`, `line` |
+| `board.restarted` | `Register-BoardLinkUp`, from `Add-BoardReportRecord`, for a `link_up` outside the board's init window (from its first frame to its last, and 5 s after) once that board has been initialised this session; at most one per board every 10 s *(step 9)* | `The <board> board announced itself again (<text>) after this session's <head reset | gantry-board init>. Refused until <the head reset (101w) | the gantry-board init> succeeds. Nothing was sent.` | `board:head`, `board:gantry` | `board`, `text`, `ip`, `port`, `seq`, `at`, `suppressed`, `refused_until` |
+| `board.stream_silent` | `Update-BoardLiveness`, the gantry's stream silent for more than 1 s after it was first heard; once per silence, at most one every 10 s *(step 9)* | `The gantry board's position stream (x,X,Y,s) has been silent for <n> ms. ...` | `board:gantry` | `board`, `age_ms`, `suppressed` |
+| `board.stream_resumed` | `Update-BoardLiveness`, the stream heard again after a `board.stream_silent` (held back by the same 10 s gate and written at a later pass, never dropped) *(step 9)* | `The gantry board's position stream (x,X,Y,s) is heard again.` | `board:gantry` | `board`, `suppressed` |
+| `server.exception` | the loop's 500 catch, after the 500 answer; also a tick step that throws (route `tick`, at most one a minute per step, *(step 9)*) | the error | | `route`, `method`, `type`, `line` |
+| `state.write_failed` | `Save-MachineState`, when `Write-JsonAtomic` throws, at most one every 60 s *(step 9)* | `machine-state.json was not written (<error>). The previous file is kept, and the next sync tries again.` | `system` | `error`, `suppressed` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load` |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
 | `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
@@ -1720,6 +1730,39 @@ the rest, each the conservative one.
   `by` for `board.motion_token`.
 - **The refusal has its own cause, `board_reports_unbound`**, a warning: a head reset or a Reset refused
   because another program holds the port is something to fix on the PC, not an operator's mistake.
+
+### Where the plan was silent (step 9)
+
+Production-cycle plan step 9 names the restarts, the stream and the state file's atomic write; these
+choices are the rest, each the conservative one. `CLASSIFIER_VERSION` is 9.
+
+- **A restart is a `link_up` outside the board's own init window**, and only once that board has been
+  initialised this session. The window runs from the first frame the init sends to its last, and five
+  seconds after the last (`boardInitGraceMs`), because a board's answer can arrive after its last frame.
+  A `link_up` before any init of that board is not a restart. Whether the boards repeat `ok` or `OK`
+  unprompted after connect is **not established** (`docs/udp-protocol.md` section 10.38): if they do, any
+  repeat outside a window is read as a restart and refuses motion until the head reset or the gantry-board
+  init succeeds. That is the conservative reading, and it is recorded for hamed in
+  `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 9) rather than decided here.
+- **The two refusals are causes of `refusal`, both warnings**: `head_rebooted` (the head's `/api/head/z`,
+  and every other head command, until the head reset succeeds) and `gantry_board_restarted` (the feeders,
+  the conveyor, the clamp, the rail and the pump **on**, until the gantry-board init succeeds). The head
+  reset and the init are not refused, since they are the cure; nor is the pump **off**, nor any stop. The
+  head refusal is decided before the head ping is looked at.
+- **`board.restarted` is a warning and `board.stream_silent` a warning; `board.stream_resumed` is info.**
+  A restart is shown above the reports because it refuses motion. A silent position stream refuses
+  nothing: the server does not know where the gantry is, and the page says so (`BOARD_ALERT_FA`).
+- **The restart flag is set whether or not its row is written.** A second `board.restarted` for the same
+  board inside 10 s is not written; it is counted in the `suppressed` of the next row written for that
+  board. The refusal does not depend on the row.
+- **`board.stream_resumed` is held back, not dropped, when the gate is closed**: the change is not recorded
+  as done until its row is written, so the next pass writes it.
+- **`state.write_failed` is a system row, at most one a minute, with `data.suppressed`.** A failed write
+  keeps the file on disk and the state in memory; the next sync tries again. The file is written
+  atomically (a temp file in the same folder, then a swap), so a failed write leaves the previous file
+  whole rather than half of the new one.
+- **The page shows the restarts and the silence as chips** (`#boardAlertBar`), keyed by code, not by the
+  server's English. A code the page does not know shows as unknown, with its text escaped.
 
 ## Not yet run on the machine PC
 

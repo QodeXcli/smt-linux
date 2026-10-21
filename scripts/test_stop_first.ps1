@@ -27,6 +27,7 @@ $fnNames = 'Test-IsStopRequest', 'Get-ReadyRequests', 'Add-WaitingRequest', 'Tes
 $matched = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $_.Name })
 $defs = ($matched | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'pendingCtx', 'readyRest', 'readyMax'
+$stateNames += 'boardInit', 'boardInitGraceMs', 'gantrySilentMs', 'streamRecorded', 'stateSaved', 'jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains ($_.Left.VariablePath.UserPath -replace "^script:", "") } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 if ($matched.Count -ne $fnNames.Count -or ($state -split '\n').Count -lt 3) { "FAIL could not extract the drain from $Server"; exit 1 }
 $listener = $null

@@ -28,6 +28,7 @@ $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$
 $top = $ast.EndBlock.Statements
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'machineState', 'journalRoute', 'journalReq', 'journalSync', 'journalStopReq', 'pendingCtx', 'readyRest', 'readyMax', 'requestWaitMs', 'runActive', 'busyWhat', 'idleWaitOutcome', 'blowOpen'
+$stateNames += 'boardInit', 'boardInitGraceMs', 'gantrySilentMs', 'streamRecorded', 'stateSaved', 'jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $stateNames -contains ($_.Left.VariablePath.UserPath -replace '^script:', '') } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -Last 1
 if ($null -eq $loop -or $state.Length -eq 0 -or $defs.Length -eq 0) { "FAIL could not extract the main loop from $Server"; exit 1 }
@@ -68,6 +69,7 @@ function Invoke-GantryHome([object[]]$axes) { [void]$script:served.Add('HOME-RUN
 function Test-SwitchHomeAvailable { return $true }
 function Get-HomingBlockers { return @() }
 function Test-GantryBoardReachable { return $true }
+function Test-GantryBoardLive { return $true }
 function Add-FeederStroke([int]$fd, [int]$intervalMs) { [void]$script:served.Add('FEEDER-RUN'); return $true }
 # Every send to a controller is a recorder: the gantry board's and the head board's send functions, and the ZMC's call.
 # None of them sends a frame or calls the ZMC here, and the check after the loop fails if any of them was called.

@@ -75,8 +75,8 @@ const boards = uniq([...decoder.matchAll(/\$board\s*=\s*'([a-z_]+)'/g)].map(m =>
 const problemCodes = uniq([...fnBody('Get-BoardRxProblemCode').matchAll(/return\s+"([a-z_]+)"/g)].map(m => m[1])
   .concat([...server.matchAll(/(?:bindCode|\$bc)\s*=\s*"([a-z_]+)"/g)].map(m => m[1])));
 
-report('found the server\'s refusal codes, among them board_reports_unbound, board_reports_unbound_armed, head_reset_unbound and gantry_not_delivered',
-  ['board_reports_unbound', 'board_reports_unbound_armed', 'head_reset_unbound', 'gantry_not_delivered'].every(c => codes.includes(c)), codes.join(', '));
+report('found the server\'s refusal codes, among them board_reports_unbound, board_reports_unbound_armed, head_reset_unbound, gantry_not_delivered, head_rebooted and gantry_board_restarted',
+  ['board_reports_unbound', 'board_reports_unbound_armed', 'head_reset_unbound', 'gantry_not_delivered', 'head_rebooted', 'gantry_board_restarted'].every(c => codes.includes(c)), codes.join(', '));
 const PLAN_KINDS = ['heartbeat', 'gantry_pos', 'z_pos', 'z_home', 'reset_done', 'link_up', 'limit', 'motion_end',
   'feeder_marker', 'start_request', 'widen_request', 'outputs_request', 'word'];
 report('found every kind the plan names in ConvertFrom-BoardReport, and no other',
@@ -267,6 +267,39 @@ report('with the reports heard, the banner is hidden', bar.style.display === 'no
 page(`updateUI(${JSON.stringify(statusBase)})`);
 report('a status without boards (an older server) hides the banner and throws nothing', bar.style.display === 'none' && pageErrors.length === 0);
 
+// ------------------------------------ the board alerts ------------------------------------
+// Production-cycle plan step 9: the chips of board_alerts (the head or gantry board restarted, the gantry's
+// position stream silent, the listener's port). Keyed by code, as the banner is; never the server's English.
+const alertCodes = uniq([...fnBody('Update-BoardLiveness').matchAll(/code\s*=\s*'([a-z_]+)'/g)].map(m => m[1]));
+report('found the board-alert codes Update-BoardLiveness sets: head_restarted, gantry_restarted, gantry_silent and port_unbound',
+  JSON.stringify(alertCodes) === JSON.stringify(['gantry_restarted', 'gantry_silent', 'head_restarted', 'port_unbound']), alertCodes.join(', '));
+const alertFa = table('BOARD_ALERT_FA') || {};
+report('every board-alert code has a Persian line in BOARD_ALERT_FA', missing(alertCodes, alertFa).length === 0, missing(alertCodes, alertFa).join(', '));
+const alertBar = el('boardAlertBar');
+const alertChips = el('boardAlertChips');
+page(`updateUI(${JSON.stringify(Object.assign({}, statusBase, { board_alerts: [
+  { code: 'head_restarted', detail: '2026-10-21T05:00:00.000Z' },
+  { code: 'port_unbound', detail: 'port_held' },
+  { code: 'gantry_silent', detail: '1500' },
+  { code: 'x<b>', detail: '' },
+] }))})`);
+const chipsA = String(alertChips.innerHTML);
+report('a board alert shows its chip, with the Persian line for its code',
+  alertBar.style.display === '' && chipsA.includes(alertFa.head_restarted) && chipsA.includes('data-alert="head_restarted"'), `display '${alertBar.style.display}'`);
+report('port_unbound adds the listener\'s reason in Persian, and gantry_silent its age',
+  chipsA.includes(alertFa.port_unbound + ' ' + problemFa.port_held) && chipsA.includes(alertFa.gantry_silent + ' (1500 ms)'), chipsA.slice(0, 300));
+report('a code the page does not know is shown as unknown, its text escaped',
+  chipsA.includes('نشانهٔ ناشناختهٔ برد: x&lt;b&gt;.') && !chipsA.includes('<b>'), chipsA.slice(-200));
+page(`updateUI(${JSON.stringify(Object.assign({}, statusBase, { board_alerts: [{ code: 'gantry_silent', detail: HOSTILE }] }))})`);
+const chipsB = String(alertChips.innerHTML);
+report('a hostile detail in a board alert is escaped, never markup',
+  !chipsB.includes('<img') && chipsB.includes('&lt;img src=x onerror=&quot;alert(1)&quot;&gt;'), chipsB.slice(0, 300));
+page(`updateUI(${JSON.stringify(Object.assign({}, statusBase, { board_alerts: [] }))})`);
+report('with no board alerts the bar is hidden and its chips are cleared',
+  alertBar.style.display === 'none' && String(alertChips.innerHTML) === '', `display '${alertBar.style.display}'`);
+page(`updateUI(${JSON.stringify(statusBase)})`);
+report('a status without board_alerts (an older server) hides the bar and throws nothing', alertBar.style.display === 'none' && pageErrors.length === 0);
+
 // ------------------------------------ the card ------------------------------------
 page(`updateUI(${JSON.stringify(Object.assign({}, statusBase, { boards: boardsWith({
   head: { ip: '192.168.2.116', count: 3, age_ms: 1500, rate_hz: null, last_word: HOSTILE, last_kind: 'word', word_age_ms: 1500, restarted_at: null, link_ups: 0, dropped: 0 },
@@ -314,5 +347,21 @@ report('the card\'s residual note names EDM as the monitoring of external switch
 // The head reset button is still a motion button.
 report('the head reset and Reset buttons still carry data-motion',
   /<button data-motion[^>]*onclick="zHomeBoard\(\)"/.test(html) && /<button data-motion[^>]*onclick="pressReset\(\)"/.test(html));
+// Plan step 9: the two board-restart refusals, translated by their code and by their text alone (the text is
+// all an older page would get). Each names the button that cures it, and that button's label must be on the page.
+const headRestartMsg = "The head board restarted (it announced itself on UDP 6666 at 2026-10-21T05:00:00.000Z, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.";
+const gantryRestartMsg = "The gantry board restarted (it announced itself on UDP 6666 at 2026-10-21T05:00:00.000Z, after this session's gantry-board init), and its parameters are lost. Run the gantry-board init first. Nothing was sent.";
+const headByCode = page(`translateRefusal(${JSON.stringify(headRestartMsg)}, 'head_rebooted')`);
+const gantryByCode = page(`translateRefusal(${JSON.stringify(gantryRestartMsg)}, 'gantry_board_restarted')`);
+const headByText = page(`translateRefusal(${JSON.stringify(headRestartMsg)})`);
+const gantryByText = page(`translateRefusal(${JSON.stringify(gantryRestartMsg)})`);
+report('the head restart refusal is translated by its code, and by its text when the code is missing',
+  headByCode.startsWith(refusalFa.head_rebooted) && headByText.startsWith(refusalFa.head_rebooted) && PERSIAN.test(refusalFa.head_rebooted), headByText.slice(0, 120));
+report('the gantry restart refusal is translated by its code, and by its text when the code is missing',
+  gantryByCode.startsWith(refusalFa.gantry_board_restarted) && gantryByText.startsWith(refusalFa.gantry_board_restarted) && PERSIAN.test(refusalFa.gantry_board_restarted), gantryByText.slice(0, 120));
+report('... the head one names the head reset button, and the gantry one the gantry init button, and both labels are on the page',
+  (refusalFa.head_rebooted || '').includes('«⌂ ریست هد»') && (refusalFa.gantry_board_restarted || '').includes('«🔌 راه‌اندازی برد گانتری (ارسال پارامترها)»')
+  && html.includes('⌂ ریست هد</button>') && html.includes('🔌 راه‌اندازی برد گانتری (ارسال پارامترها)</button>'));
+report('... and both say that nothing was sent', /هیچ فرمانی فرستاده نشد/.test(refusalFa.head_rebooted || '') && /هیچ فرمانی فرستاده نشد/.test(refusalFa.gantry_board_restarted || ''));
 report('no page error while rendering', pageErrors.length === 0, pageErrors.map(e => (e && e.message) || String(e)).join(' | '));
 done();

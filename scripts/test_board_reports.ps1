@@ -88,6 +88,7 @@ $stateNames = 'monoClock', 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCf
     'machineState', 'nozzleLetters', 'boardRx', 'boardRx.decoder', 'boardRxWorker', 'boardHeadRing', 'boardHeadRingCap',
     'boardHeadReadSeq', 'boardGantryRing', 'boardGantryRingCap', 'boardRate', 'boardRxState', 'boardForeignSeen', 'boardRxTakeMax',
     'zLog', 'zLogMax', 'zLogUnpaired'
+$stateNames += 'boardInit', 'boardInitGraceMs', 'gantrySilentMs', 'streamRecorded', 'stateSaved', 'jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $stateStmts = @($top | Where-Object { $_ -is $AssignAst -and $stateNames -contains ($_.Left.Extent.Text -replace '^\$(script:)?', '') })
 $state = ($stateStmts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $rxStateText = (@($stateStmts | Where-Object { @('$boardRx', '$boardRx.decoder') -contains $_.Left.Extent.Text }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"

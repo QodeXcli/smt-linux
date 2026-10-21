@@ -576,6 +576,10 @@
     .rxbar-txt b { font-size: 13px; color: var(--bad); }
     .rx-grid td .num, .rx-zlog td .num { font-size: 12px; }
     .rx-sub { font-size: 12px; color: var(--dim); line-height: 1.6; }
+    /* --- Board alerts (production-cycle plan step 9): chips under the UDP 6666 banner. A warning, not a stop:
+           they say what a board did, and the refusals say what is refused. --- */
+    .board-alert { display: flex; flex-wrap: wrap; gap: var(--sp-2); padding: var(--sp-2) var(--sp-5); background: var(--warn-soft); border-bottom: 1px solid var(--warn); }
+    .board-alert-chip { display: inline-block; padding: 4px 10px; border: 1px solid var(--warn); border-radius: 999px; color: var(--warn); font-size: 12px; line-height: 1.6; max-width: 100%; }
 
     /* --- Scrollbars, so panes do not each look like a different toolkit. --- */
     * { scrollbar-color: var(--border) transparent; scrollbar-width: thin; }
@@ -755,6 +759,12 @@
      Filled by renderBoardReports from the code tables, never from the server's English. -->
 <div id="boardRxBar" class="rxbar" style="display:none" role="alert">
   <div class="rxbar-txt" id="boardRxBarTxt"></div>
+</div>
+<!-- Board alerts (production-cycle plan step 9): one chip for each board fact status.board_alerts names: a board
+     that restarted after this session's init of it, the gantry's position stream silent, UDP 6666 not heard.
+     Filled by renderBoardAlerts from BOARD_ALERT_FA by code, never from the server's English. -->
+<div id="boardAlertBar" class="board-alert" style="display:none" role="status" aria-live="polite">
+  <span id="boardAlertChips"></span>
 </div>
 
 <!-- Main Wrap -->
@@ -2105,6 +2115,11 @@ const REFUSAL_CODE_FA = {
   head_reset_not_sent: 'ریست هد انجام نشد: فرمان ریست (101w) از این کامپیوتر به برد هد فرستاده نشد، پس برد هد درخواست ریست را نگرفته است و وضعیت ارتفاع نازل‌ها تغییر نکرد. ارتباط شبکه‌ای این کامپیوتر با برد هد (192.168.2.116) را بررسی کنید؛ آدرس کامپیوتر روی Ethernet 2 باید 192.168.2.106 باشد. بعد دوباره «⌂ ریست هد» را بزنید. علت دقیق در پیغام انگلیسی پایین آمده است.',
   // The same text as REFUSAL_FA's 'Gantry board command not delivered' entry, which the page shows for an
   // answer without its code (scripts/test_page_board_reports.mjs checks that the two agree).
+  // Plan step 9: a board that announced itself again after this session's init of it. Its commands are refused
+  // until its own reset or init succeeds, and nothing is sent (the server's code, and its English text, is kept
+  // in brackets below the Persian).
+  head_rebooted: 'حرکت هد رد شد: برد هد دوباره راه افتاده است و تا ریست هد انجام نشود، بالابرهای Z نازل‌ها به فرمان پاسخ نمی‌دهند. هیچ فرمانی فرستاده نشد. «⌂ ریست هد» یا «⟲ ریست» را بزنید.',
+  gantry_board_restarted: 'فرمان گانتری رد شد: برد گانتری دوباره راه افتاده و پارامترهایش از دست رفته است. اول «🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید. هیچ فرمانی فرستاده نشد.',
   gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
 };
 
@@ -2144,6 +2159,15 @@ const BOARD_RX_PROBLEM_FA = {
   state_unreadable: 'وضعیت شنوندهٔ پورت 6666 خوانده نشد.',
 };
 
+// The board alerts the server lists in status.board_alerts (plan step 9), by code. Each is a fact about a board;
+// none of them stops or refuses anything by itself. A refusal that goes with one is in REFUSAL_CODE_FA.
+const BOARD_ALERT_FA = {
+  head_restarted: 'برد هد دوباره راه افتاده است (خودش را دوباره معرفی کرد). تا ریست هد انجام نشود، حرکت هد و شیرها رد می‌شوند.',
+  gantry_restarted: 'برد گانتری دوباره راه افتاده و پارامترهایش از دست رفته‌اند. تا راه‌اندازی برد گانتری، فیدر، پمپ (روشن)، نوار، کلمپ و ریل رد می‌شوند.',
+  gantry_silent: 'گزارش موقعیت گانتری بیش از ۱ ثانیه نرسیده است؛ موقعیت روی صفحه به‌روز نیست. این خودش هیچ فرمانی را رد نمی‌کند.',
+  port_unbound: 'پورت 6666 شنیده نمی‌شود؛ گزارش بردها نمی‌رسد.',
+};
+
 function boardKindFa(kind) {
   return BOARD_KIND_FA[kind] || (kind ? 'نوع گزارشی که این صفحه نمی‌شناسد: ' + kind + '.' : '');
 }
@@ -2167,6 +2191,29 @@ function boardTimeFa(iso) {
 // The banner and the card, from status boards. Rebuilt only when what they show changes, so a poll
 // never replaces the card under the operator's eyes for nothing.
 let boardRxKey = '';
+// The chips under the banner (plan step 9): one per code in status.board_alerts, the port's own reason for
+// port_unbound. Hidden when the list is empty, or the status has none (an older server). Escaped throughout.
+function renderBoardAlerts(s) {
+  const bar = document.getElementById('boardAlertBar');
+  const chips = document.getElementById('boardAlertChips');
+  if (!bar || !chips) return;
+  const alerts = (s && Array.isArray(s.board_alerts)) ? s.board_alerts : [];
+  if (!alerts.length) {
+    bar.style.display = 'none';
+    chips.innerHTML = '';
+    return;
+  }
+  chips.innerHTML = alerts.map(a => {
+    const code = String((a && a.code) || '');
+    const detail = String((a && a.detail) || '');
+    let fa = BOARD_ALERT_FA[code] || ('نشانهٔ ناشناختهٔ برد: ' + code + '.');
+    if (code === 'port_unbound' && BOARD_RX_PROBLEM_FA[detail]) fa = BOARD_ALERT_FA.port_unbound + ' ' + BOARD_RX_PROBLEM_FA[detail];
+    if (code === 'gantry_silent' && detail) fa += ' (' + detail + ' ms)';
+    return `<span class="board-alert-chip" data-alert="${esc(code)}">⚠ ${esc(fa)}</span>`;
+  }).join(' ');
+  bar.style.display = '';
+}
+
 function renderBoardReports(s) {
   const b = s && s.boards;
   const bar = document.getElementById('boardRxBar');
@@ -2252,6 +2299,9 @@ function renderZLog(d) {
 }
 
 const REFUSAL_FA = [
+  // Plan step 9: a board that restarted after this session's init of it, for an answer without its code.
+  [/^The head board restarted/, () => REFUSAL_CODE_FA.head_rebooted],
+  [/^The gantry board restarted/, () => REFUSAL_CODE_FA.gantry_board_restarted],
   // UDP 6666 not bound (production-cycle plan step 8): also when an answer arrives without its code. Reset that
   // armed the machine first, and the head reset's own button, before the general one.
   [/^Reset armed the machine, then stopped before anything moved/, () => REFUSAL_CODE_FA.board_reports_unbound_armed],
@@ -3506,6 +3556,7 @@ function updateUI(s) {
     }
     renderPowerOnBar(s);
     try { renderBoardReports(s); } catch (e) {}
+    try { renderBoardAlerts(s); } catch (e) {}
     const lt = document.getElementById('lockText');
     if (lt && s) {
       lt.textContent = s.y2_locked

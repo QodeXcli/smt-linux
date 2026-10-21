@@ -1,4 +1,4 @@
-# Offline test of the journal hooks in webui-server.ps1: what the server records about itself,
+﻿# Offline test of the journal hooks in webui-server.ps1: what the server records about itself,
 # and that recording changes nothing it does. Moves nothing: it never loads zmotion.dll and opens
 # no socket except one ping to 127.0.0.1. The controller, the feeder queue, the drives, both UDP
 # links and the HTTP listener are replaced by recorders and fakes.
@@ -88,10 +88,15 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     'Add-FeederStroke', 'Move-NozzleZ', 'Write-CalibFile', 'Read-CalibFile', 'Get-CalibFrame', 'Test-FiniteNumber',
     # production-cycle plan step 5: the stop core, which Enter-SafeState and Invoke-SoftwareStop are
     'Invoke-Stop', 'Add-StopFrame', 'Send-StopFrame', 'Get-MonoMs', 'New-StopRecord', 'Set-StopHalts', 'Send-StopRapid',
-    'Send-StopBoardFrames', 'Stop-HomingSearch'
+    'Send-StopBoardFrames', 'Stop-HomingSearch',
+    # production-cycle plan step 9: the full sync's gantry health, the state file's atomic write and save
+    'Test-GantryHealth', 'Write-JsonAtomic', 'Save-MachineState',
+    # plan step 9: the gantry-board init's window, which its route opens and closes
+    'Start-BoardInit', 'Complete-BoardInit'
 $fnAsts = @($top | Where-Object { $_ -is $F -and $want -contains $_.Name })
 $defs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters'
+$stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $state = ($top | Where-Object { $_ -is $A -and $stateNames -contains $_.Left.VariablePath.UserPath } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loop = $top | Where-Object { $_ -is [System.Management.Automation.Language.WhileStatementAst] } | Select-Object -Last 1
 $refusalAst = $loop.FindAll({ param($n) $n -is $F -and $n.Name -eq 'Send-Refusal' }, $true) | Select-Object -First 1
@@ -805,6 +810,7 @@ function Test-HeadReachable { return $true }
 function Get-HeadBoardProblem { return "" }
 # The gantry board's port check (production-cycle plan step 4) is scripts/test_board_send.ps1's.
 function Test-GantryBoardReachable { return $true }
+function Test-GantryBoardLive { return $true }
 $script:headOk = $true
 function Send-Head-Udp([string]$c) { [void]$script:log.Add("HEAD:$c"); return $script:headOk }
 $script:gantryOk = $true

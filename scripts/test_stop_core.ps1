@@ -62,6 +62,7 @@ $defs = ($top | Where-Object { $_ -is $FuncAst } | ForEach-Object { $_.Extent.Te
 # Every wait the homing helpers time runs on the simulated clock too.
 $defs = $defs.Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-SimWatch)')
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'machineState', 'nozzleLetters', 'stopOrder'
+$stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
 $stateAsts = @($top | Where-Object { $_ -is $AssignAst -and $stateNames -contains $_.Left.VariablePath.UserPath })
 $state = ($stateAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 function Get-Body([string]$path) {

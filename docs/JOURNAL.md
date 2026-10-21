@@ -1354,10 +1354,18 @@ The launch, in order:
    may stay up while the operator starts SMT Studio again; nothing runs after it but the exit,
    so it cannot kill what that later launch started. ⚠ The server killed here gets no disarm: it
    never answered `/api/status`, so this launch opened no page on it.
+   A server that never started at all (`Start-Process` threw, so there is no process to wait on)
+   is `launcher.session_end` {`ended` = `server_not_started`, `ps_pid` null, `error`}, with `msg`
+   `start failed: server_not_started`. There is no wait: the box shows at once, after the same
+   `Stop-Started` and `spool.close` as the others.
 8. The app window. When it closes: `Invoke-DisarmPost` posts `/api/arm?on=0` (5 s, as before);
    `launcher.session_end` {`ended` = `window_closed`, `disarm_post`, `ps_pid`, `server_running`};
    500 ms for the server's journal worker to write the disarm's own records; `Stop-Ours`;
    `spool.close` {`stopped`}.
+   If the browser could not be started, the record is `ended` `ui_not_started` (with `error`) in
+   place of `window_closed`, and the disarm POST and the kill follow as above. ⚠ No box is shown:
+   the operator is not told that the window did not open, and the services are stopped at once.
+   Before this, the same close recorded `window_closed` for a window that had never opened.
 9. No Edge or Chrome found: the page opens in the default browser, nothing waits for it and
    nothing disarms the machine when that tab closes (as before step 8), and the launcher's spool
    ends with `spool.close` {`ui` = `default_browser`, `services_left_running` = true}. ⚠ An armed
@@ -1368,7 +1376,7 @@ The launch, in order:
 | kind | data |
 |---|---|
 | `launcher.start` | `python_found`, `pythonw`, `data_root`, `data_root_problem` (`""`, or why `SMT_DATA_ROOT` was not used), `code_root`, `pids` {`server`, `journal`, `camera`; null for one not started}, `pid` (the launcher's own, which the store keeps as the boot's pid), `journal_error`, `camera_error` (`""` when it started), `rotation` {`moved`, `pruned`, `errors`, `keep`}, `stopped_at_start` [{`pid`, `what`}], `port`, `ui` (the browser's path, or `default_browser`), `ps_version`, `is64`, `spool_error` (`""`, or the last failure to write this spool) |
-| `launcher.session_end` | `ended`: `window_closed` (with `disarm_post`, `ps_pid` and `server_running`; `msg` empty), `port_busy`, `server_exited` or `server_timeout` (with the fields above; `msg` `start failed: <ended>`) |
+| `launcher.session_end` | `ended`: `window_closed` (with `disarm_post`, `ps_pid` and `server_running`; `msg` empty), `ui_not_started` (the same fields, with `error`; `msg` `the window did not open: <error>`), `port_busy`, `server_exited`, `server_timeout` or `server_not_started` (with the fields above; `msg` `start failed: <ended>`) |
 | `spool.close` | `stopped` [{`pid`, `what`}] as `Stop-Ours` returned it at the window's close, or as `Stop-Started` did after a failed start (`[]` for a busy port), or `ui` and `services_left_running` |
 
 `disarm_post` is one of:
@@ -1851,11 +1859,29 @@ from the plan's words.
   the wait for the server, so a start that hangs is still recorded.
 - **`launcher.session_end` carries `ended` and `server_running`** beside the plan's
   `disarm_post` and `ps_pid`. `ps_pid` is null when the server could not be started.
+- **A server that never started, and a browser that never opened, are recorded.** The plan does not
+  say what a launch records when `Start-Process` itself throws. The server's start is now in a `try`
+  with `-ErrorAction Stop`, and a server that did not start is `server_not_started`, recorded before
+  the wait, so its box shows at once. Before this, `$srv` was null, the wait read it as a server
+  still starting, and the box came 40 s later saying the server did not answer. A browser that did
+  not start is `ui_not_started`. Before this, `$uiProc` was null and the close recorded
+  `window_closed` for a window that had never opened. In both cases the close or the failed start
+  goes on as it did: the disarm POST, then the kill, or the kill of what the launch started.
+- **`Stop-Ours` matches the journal service by `\journal_service.py`**, not by the bare file name. The
+  bare name also matched a run of `scripts\test_journal_service.py` from this folder, which a launch
+  would have stopped. The launcher starts the service as `"$root\journal_service.py"`, which still
+  matches. The server and camera service are matched as before.
+- **Open for the owner: the window's close writes `launcher.session_end` before its 500 ms wait and
+  the kill.** The plan gives that order, and `scripts/test_launcher_journal.ps1` checks it. A write
+  that waits on a slow data folder therefore delays the kill by as long as the write takes (the
+  step-8 residuals in `docs/SAFETY-RESIDUALS.md`). Writing the record after the kill would end that
+  delay, but it changes an order the plan states and a check holds, so it is left to the owner.
 - **The rotated logs are named by their last write, in UTC**, not by the launch's time: that is
   when the session that wrote them ended, and two launches in one second cannot collide (a taken
-  name gets `-1`, `-2` ...). Only the six names the plan lists are moved, and only names of
-  exactly the rotated form are ever removed from `logs\old`, so a file someone put there is never
-  touched.
+  name gets `-1`, `-2` ...). Only the six names the plan lists are moved. In `logs\old` only names of exactly the rotated
+  form are ever removed, and only the 30 newest of each base are kept there: a file under any other
+  name is never touched, but a file of the rotated form is taken to be the launcher's own and is
+  pruned, oldest first, once more than 30 exist.
 - **`SMT_DATA_ROOT` is made a full path, once.** The plan says `Join-Path $root 'data'` for the
   default; the launcher builds paths by concatenation, because Windows PowerShell 5.1's
   `Join-Path` throws for a drive that does not exist. It resolves every `SMT_DATA_ROOT` with

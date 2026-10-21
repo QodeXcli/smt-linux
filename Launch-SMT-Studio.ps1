@@ -360,7 +360,14 @@ function Stop-Ours {
         $what = ""
         if ($cl -like "*webui-server.ps1*") { $what = "server" }
         elseif ($cl -like "*camera_service.py*") { $what = "camera" }
-        elseif ($cl -like "*journal_service.py*") { $what = "journal" }
+        # The journal service is matched by its file name with the folder before it, so a run of
+        # scripts\test_journal_service.py from this folder is not one of ours. The launcher always
+        # starts it as "$root\journal_service.py". ⚠ Stop-Ours is a kill without a disarm, and the
+        # standing residuals are unchanged: a single-channel E-stop that needs a person; no external
+        # device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+        # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; and the effect of
+        # 106r on a Z lift is unproven.
+        elseif ($cl -like "*\journal_service.py*") { $what = "journal" }
         if (-not $what) { continue }
         Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
         @{ pid = [int]$p.ProcessId; what = $what }
@@ -417,12 +424,19 @@ if ($pythonFound) {
     } catch { $cameraError = $_.Exception.Message }
 }
 
-# 5) Hardware server, given the same data root for its journal spool.
+# 5) Hardware server, given the same data root for its journal spool. A start that throws (no
+#    32-bit PowerShell, a log that cannot be opened) leaves $srv null and $serverError set. The
+#    wait below would read a null server as one still starting and run its full 40 s, so a null
+#    $srv is recorded as server_not_started before the wait (see there).
 Set-Splash "Starting hardware server..."
-$srv = Start-Process -FilePath $ps32 -ArgumentList ("-NoProfile -ExecutionPolicy Bypass -File `"$root\webui-server.ps1`" -Port $port -NoBrowser -DataRoot " + (ConvertTo-LauncherArg $dataRoot)) `
-    -WorkingDirectory $root -WindowStyle Hidden -PassThru `
-    -RedirectStandardOutput "$logDir\server.log" -RedirectStandardError "$logDir\server.err.log"
-Open-ProcessHandle $srv
+$srv = $null
+$serverError = ""
+try {
+    $srv = Start-Process -FilePath $ps32 -ArgumentList ("-NoProfile -ExecutionPolicy Bypass -File `"$root\webui-server.ps1`" -Port $port -NoBrowser -DataRoot " + (ConvertTo-LauncherArg $dataRoot)) `
+        -WorkingDirectory $root -WindowStyle Hidden -PassThru -ErrorAction Stop `
+        -RedirectStandardOutput "$logDir\server.log" -RedirectStandardError "$logDir\server.err.log"
+    Open-ProcessHandle $srv
+} catch { $serverError = [string]$_.Exception.Message }
 $srvPid = $null
 if ($null -ne $srv) { $srvPid = [int]$srv.Id }
 
@@ -466,6 +480,21 @@ Write-LauncherEvent "launcher.start" @{
 # (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
 # Y2) undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift is
 # unproven.
+# The server never started, so there is no process to wait on: the box shows now, not after 40 s.
+# What this launch started (the camera and journal services, not a server) is stopped the same way.
+# ⚠ A server that never started gets no disarm: it never answered /api/status, so this launch opened
+# no page on it, and the gantry is left as the ZMC was last told. The standing residuals are
+# unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no
+# guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+# undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+if ($null -eq $srv) {
+    $splash.Close()
+    Write-LauncherEvent "launcher.session_end" @{ ended = "server_not_started"; ps_pid = $null; error = $serverError } "start failed: server_not_started"
+    $stopped = @(Stop-Started $started)
+    Write-LauncherEvent "spool.close" @{ stopped = $stopped }
+    Show-Error ("The hardware server could not be started.`n`n" + $serverError)
+    exit 1
+}
 $sw = [Diagnostics.Stopwatch]::StartNew()
 while (-not (Test-Up)) {
     if ($srv.HasExited) {
@@ -497,10 +526,22 @@ $profileDir = Join-Path $env:LOCALAPPDATA "SMT-Studio\browser-profile"
 
 $splash.Close()
 if ($browser) {
-    $uiProc = Start-Process -FilePath $browser -PassThru -ArgumentList @(
-        "--app=http://localhost:$port/index.html", "--user-data-dir=`"$profileDir`"",
-        "--start-maximized", "--no-first-run", "--no-default-browser-check", "--disable-features=Translate")
-    $uiProc.WaitForExit()
+    # A browser that cannot be started leaves $uiProc null. Waiting on it then failed, and the close
+    # went on and wrote window_closed for a window that never opened. It is recorded as
+    # ui_not_started now; the close goes on as it did: the disarm POST, then the kill.
+    # ⚠ No box is shown for it, so the operator is not told the window did not open, and the disarm
+    # and the kill follow at once. The standing residuals are unchanged: a single-channel E-stop
+    # that needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+    # or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+    # acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+    $uiProc = $null
+    $uiError = ""
+    try {
+        $uiProc = Start-Process -FilePath $browser -PassThru -ErrorAction Stop -ArgumentList @(
+            "--app=http://localhost:$port/index.html", "--user-data-dir=`"$profileDir`"",
+            "--start-maximized", "--no-first-run", "--no-default-browser-check", "--disable-features=Translate")
+    } catch { $uiError = [string]$_.Exception.Message }
+    if ($null -ne $uiProc) { $uiProc.WaitForExit() }
     # The window is gone: ask the server to disarm, record what the POST returned, give the
     # server's journal worker 500 ms to write the disarm's record, then stop the services.
     #
@@ -520,7 +561,14 @@ if ($browser) {
     $serverRunning = $false
     try { $serverRunning = ($null -ne $srv) -and (-not $srv.HasExited) } catch { $serverRunning = $false }
     $disarmPost = Invoke-DisarmPost "http://localhost:$port/api/arm?on=0" 5
-    Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning }
+    if ($null -ne $uiProc) {
+        Write-LauncherEvent "launcher.session_end" @{ ended = "window_closed"; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning }
+    }
+    # No window was ever shown (its start threw): the record says so, and the disarm and the kill
+    # above and below run all the same, as they did before this record existed.
+    if ($null -eq $uiProc) {
+        Write-LauncherEvent "launcher.session_end" @{ ended = "ui_not_started"; error = $uiError; disarm_post = $disarmPost; ps_pid = $srvPid; server_running = $serverRunning } ("the window did not open: " + $uiError)
+    }
     Start-Sleep -Milliseconds 500
     $stopped = @(Stop-Ours)
     Write-LauncherEvent "spool.close" @{ stopped = $stopped }

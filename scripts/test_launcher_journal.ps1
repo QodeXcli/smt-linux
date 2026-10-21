@@ -20,8 +20,11 @@
 #       and comes before the wait for the server, with the data root's problem; at the window's
 #       close the disarm POST, then launcher.session_end, then a 500 ms wait, then Stop-Ours,
 #       then spool.close; every way out writes launcher.session_end and spool.close and only
-#       then its message box, with nothing after the box but the exit; a start that fails stops
-#       what it started with Stop-Started, between the two lines, never with Stop-Ours, and says
+#       then its message box, with nothing after the box but the exit; a server that never
+#       started (Start-Process threw) is recorded as server_not_started before the wait, and a
+#       browser that never opened as ui_not_started between the disarm POST and the kill; a start
+#       that fails stops what it started with Stop-Started, between the two lines, never with
+#       Stop-Ours, and says
 #       "start failed: <how>" in msg; each line is written through FileStream(Append,
 #       WriteThrough) and Flush($true) before Dispose; every Write-LauncherEvent names its kind
 #       as a registered constant, none an E-stop kind; the clock is made once, outside any
@@ -129,7 +132,17 @@ foreach ($file in @($launcherPath, $PSCommandPath)) {
 Check ($bad51.Count -eq 0) "(1) no ??, ?., ternary, && or || (nor -AsHashtable, -Parallel, Join-String in the launcher): $($bad51 -join '; ')"
 
 $stopOurs = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Stop-Ours' })
-Check ($stopOurs.Count -eq 1 -and $stopOurs[0].Extent.Text.Contains('"*journal_service.py*"') -and $stopOurs[0].Extent.Text.Contains('"*webui-server.ps1*"') -and $stopOurs[0].Extent.Text.Contains('"*camera_service.py*"') -and $stopOurs[0].Extent.Text.Contains('"*$root*"')) "(1) Stop-Ours stops the journal service as well as the server and the camera service, only from this folder"
+Check ($stopOurs.Count -eq 1 -and $stopOurs[0].Extent.Text.Contains('"*\journal_service.py*"') -and $stopOurs[0].Extent.Text.Contains('"*webui-server.ps1*"') -and $stopOurs[0].Extent.Text.Contains('"*camera_service.py*"') -and $stopOurs[0].Extent.Text.Contains('"*$root*"')) "(1) Stop-Ours stops the journal service as well as the server and the camera service, only from this folder"
+# The journal service's pattern is the file's own name with its folder before it, taken from the
+# source and run against the two command lines that matter: the launcher's own, and a test run of
+# scripts\test_journal_service.py from this folder (which a bare "journal_service.py" would match).
+$jPat = $(if ($src -match '\$cl -like "([^"]*journal_service\.py\*)"') { [string]$Matches[1] } else { "" })
+Check ($jPat -eq '*\journal_service.py*' -and ('"C:\SMT-Studio\journal_service.py" --data-root "C:\SMT Data"' -like $jPat) -and -not ('C:\SMT-Studio\scripts\test_journal_service.py' -like $jPat)) "(8) Stop-Ours matches the journal service by its file name with its folder before it (pattern '$jPat'): the launcher's own service is stopped, a test run of test_journal_service.py from this folder is not"
+# Stop-Started kills through the Process object it was given, whose handle was kept at the start.
+# A Stop-Process, taskkill or a kill by process id there would reach a process that took a reused PID.
+$ssFn = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Stop-Started' })
+$ssText = $(if ($ssFn.Count -eq 1) { $ssFn[0].Extent.Text } else { "" })
+Check ($ssText.Contains('$p.Kill()') -and $ssText -notmatch 'Stop-Process|taskkill|Get-Process|-Id\b|\.Kill\(\$') "(8) Stop-Started kills through its own Process object (`$p.Kill()) and by no process id, so a reused PID cannot be reached"
 
 # The top-level commands in the order they appear (function bodies excluded).
 $cmds = @($ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | Where-Object {
@@ -240,7 +253,7 @@ foreach ($x in $exits) {
     if ($ci -lt 0 -or $si -lt 0 -or $si -gt $ci) { $exitOk = $false }
 }
 $closes = @($kinds | Where-Object { $_ -eq 'spool.close' }).Count
-Check ($exits.Count -eq 3 -and $exitOk -and $closes -eq ($exits.Count + 2)) "(1) every exit (port busy, server stopped, server silent) writes launcher.session_end then spool.close, and so do the two normal ends ($($exits.Count) exits, $closes spool.close)"
+Check ($exits.Count -eq 4 -and $exitOk -and $closes -eq ($exits.Count + 2)) "(1) every exit (port busy, server stopped, server silent, server never started) writes launcher.session_end then spool.close, and so do the two normal ends ($($exits.Count) exits, $closes spool.close)"
 Check ($src -match 'ended = "port_busy"' -and $src -match 'ended = "server_exited"' -and $src -match 'ended = "server_timeout"' -and $src -match 'ended = "window_closed"') "(1) launcher.session_end names how the session ended"
 
 # Each failed start, statement by statement: launcher.session_end (msg "start failed: <how>"),
@@ -274,13 +287,30 @@ foreach ($x in $exits) {
     }
     $failed[$how] = @{ iEnd = $iEnd; iStop = $iStop; iClose = $iClose; iBox = $iBox; iExit = $iExit; count = $stmts.Count; msgOk = $msgOk; ours = $oursHere; stopArg = $stopArg; text = $blk.Extent.Text }
 }
-$pb = $failed['port_busy']; $se = $failed['server_exited']; $st2 = $failed['server_timeout']
+$pb = $failed['port_busy']; $se = $failed['server_exited']; $st2 = $failed['server_timeout']; $sn = $failed['server_not_started']
 Check ($null -ne $pb -and $pb.iEnd -ge 0 -and $pb.iEnd -lt $pb.iClose -and $pb.iClose -lt $pb.iBox -and $pb.iBox -eq $pb.iExit - 1 -and $pb.iExit -eq $pb.count - 1 -and $pb.iStop -lt 0 -and $pb.ours -eq 0) "(1) port busy (nothing started yet): launcher.session_end, spool.close, then the message box, then the exit, and nothing stopped"
-foreach ($pair in @(@('server_exited', $se), @('server_timeout', $st2))) {
+foreach ($pair in @(@('server_exited', $se), @('server_timeout', $st2), @('server_not_started', $sn))) {
     $h = $pair[1]
     Check ($null -ne $h -and $h.iEnd -ge 0 -and $h.iEnd -lt $h.iStop -and $h.iStop -lt $h.iClose -and $h.iClose -lt $h.iBox -and $h.iBox -eq $h.iExit - 1 -and $h.iExit -eq $h.count - 1 -and $h.stopArg -eq '$started' -and $h.ours -eq 0 -and $h.text -match '\$stopped = @\(Stop-Started \$started\)' -and $h.text -match 'Write-LauncherEvent "spool\.close" @\{ stopped = \$stopped \}') "(1) $($pair[0]): launcher.session_end, then Stop-Started `$started (what this launch started, by its process objects; never Stop-Ours), then spool.close with what it stopped, then the message box, then the exit"
 }
-Check ($null -ne $pb -and $pb.msgOk -and $null -ne $se -and $se.msgOk -and $null -ne $st2 -and $st2.msgOk) "(1) a failed start's launcher.session_end says 'start failed: <how>' in msg, so it stands apart from a window that closed"
+Check ($null -ne $pb -and $pb.msgOk -and $null -ne $se -and $se.msgOk -and $null -ne $st2 -and $st2.msgOk -and $null -ne $sn -and $sn.msgOk) "(1) a failed start's launcher.session_end says 'start failed: <how>' in msg, so it stands apart from a window that closed"
+# A server that never started: its Start-Process sits in a try that catches the failure into
+# $serverError (with -ErrorAction Stop, so the failure is one the catch sees), Open-ProcessHandle
+# follows the start inside that try, and the branch that records server_not_started comes after
+# $started and before the stopwatch and the wait, so the wait never reads a null server.
+$srvTryOk = [regex]::IsMatch($src, '(?s)try \{\s*\$srv = Start-Process[^}]*-ErrorAction Stop[^}]*Open-ProcessHandle \$srv\s*\}\s*catch \{\s*\$serverError = ')
+$snAt = $src.IndexOf('if ($null -eq $srv) {')
+$swAt = $src.IndexOf('$sw = [Diagnostics.Stopwatch]::StartNew()')
+Check ($srvTryOk -and $snAt -gt $startedAt -and $snAt -gt 0 -and $snAt -lt $swAt -and $swAt -gt 0 -and $src.Substring($snAt, $swAt - $snAt) -match 'ended = "server_not_started"') "(1) a server that never started is recorded as server_not_started before the wait for it, and the wait never reads a null server"
+# A browser that never opened: its Start-Process is in a try with -ErrorAction Stop, the wait for it
+# is guarded, and the close records ui_not_started between the disarm POST and the kill, while the
+# window_closed record stays for a window that did open. The disarm and the kill still run.
+$uiTryOk = [regex]::IsMatch($src, '(?s)try \{\s*\$uiProc = Start-Process[^}]*-ErrorAction Stop[^}]*\}\s*catch \{\s*\$uiError = ')
+$uiGuardOk = $src.Contains('if ($null -ne $uiProc) { $uiProc.WaitForExit() }') -and [regex]::IsMatch($src, '(?s)if \(\$null -ne \$uiProc\) \{\s*Write-LauncherEvent "launcher\.session_end" @\{ ended = "window_closed"')
+$dAt = $src.IndexOf('Invoke-DisarmPost "http://localhost:$port/api/arm?on=0" 5', $closeAt)
+$uAt = $src.IndexOf('ended = "ui_not_started"', $closeAt)
+$kAt = $src.IndexOf('$stopped = @(Stop-Ours)', $closeAt)
+Check ($uiTryOk -and $uiGuardOk -and $dAt -gt 0 -and $uAt -gt $dAt -and $kAt -gt $uAt) "(1) a browser that never opened is recorded as ui_not_started after the disarm POST and before the kill, and the close still posts the disarm and kills"
 # Stop-Ours is called exactly twice: for the leftovers at the start, and at the window's close.
 $oursCalls = @($cmds | Where-Object { (Get-CmdName $_) -eq 'Stop-Ours' })
 Check ($oursCalls.Count -eq 2 -and $oursCalls[0].Extent.StartOffset -lt $rot[0].Extent.StartOffset -and $oursCalls[1].Extent.StartOffset -gt $closeAt) "(1) Stop-Ours (a command-line match) runs only for the leftovers at the start and after the disarm POST at the window's close ($($oursCalls.Count) calls)"
@@ -326,6 +356,19 @@ foreach ($b in $blocks) {
     $gone = @($residuals | Where-Object { -not $b.text.Contains($_) })
     $lack = @($b.must | Where-Object { -not $b.text.Contains($_) })
     Check ($b.text.Length -gt 0 -and $gone.Count -eq 0 -and $lack.Count -eq 0 -and $b.text.Contains([string][char]0x26A0)) "(1) the comment $($b.name) is a warning note saying what it does not do, with every residual: missing $(@($gone + $lack) -join '; ')"
+}
+
+# The comments the step-8 review added: the journal service's pattern in Stop-Ours, the server that
+# never started, and the browser that never opened. Each is a safety-relevant comment and carries
+# every residual, as the ones above do.
+$reviewBlocks = @(
+    @{ name = "over the journal service's pattern in Stop-Ours"; text = (Get-CommentBlock '# The journal service is matched by its file name' 'elseif ($cl -like "*\journal_service.py*")') },
+    @{ name = "over the server that never started"; text = (Get-CommentBlock '# The server never started, so there is no process' 'if ($null -eq $srv) {') },
+    @{ name = "over the browser that never opened"; text = (Get-CommentBlock '# A browser that cannot be started leaves' 'if ($null -ne $uiProc) { $uiProc.WaitForExit() }') }
+)
+foreach ($b in $reviewBlocks) {
+    $gone = @($residuals | Where-Object { -not $b.text.Contains($_) })
+    Check ($b.text.Length -gt 0 -and $gone.Count -eq 0 -and $b.text.Contains([string][char]0x26A0)) "(1) the comment $($b.name) carries the warning and every residual: missing $(@($gone) -join '; ')"
 }
 
 # Kinds against the store's registry (when a Python is found).

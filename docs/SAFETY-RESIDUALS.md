@@ -2446,7 +2446,7 @@ A plan that fails any check is refused, never clamped, and nothing is sent. Then
 
 **What this is not.** It is not a new safety function, and it does not read or change the stop path or the server's checks. Every command goes through the routes and refusals that were there before. The page adds refusals and adds nothing that bypasses one.
 
-**Tests.** `scripts/test_vcal_page.mjs` (Node 22, no network, 174 checks) runs the VCAL block in a vm with recording stubs for `api`, `serverFetch`, `waitUntilStopped`, `fetch` and the DOM. Among them:
+**Tests.** `scripts/test_vcal_page.mjs` (Node 22, no network, 193 checks; 174 at the first commit, see the review entry below) runs the VCAL block in a vm with recording stubs for `api`, `serverFetch`, `waitUntilStopped`, `fetch` and the DOM. Among them:
 - a move outside the limits at step 17 is refused with no command and no confirm, and the Persian names step 17;
 - `waitUntilStopped` null, a disarm, STOP during a move, STOP between ops, ⏹, an ask cancelled, STOP at an ask, `data.error`, `run_busy`, a lamp refusal, a silent server, a closed session, a camera refusal and the camera service gone each end the run with one cancel and nothing after it;
 - a Z raise, a move and a lamp command each answered with `{}` (a plain-text 500), an answer with an error but no `armed`, a status read that is not the state, and one that says disarmed each end the run with nothing after, and no gantry move follows the failed Z raise;
@@ -2466,3 +2466,28 @@ A plan that fails any check is refused, never clamped, and nothing is sent. Then
 26 mutants of the page (scratchpad `mut-c5-fix/`, each removing or loosening one of the checks above, or one of the guards) are each caught by these tests. `scripts/test_page_stop.mjs` still passes. Both run under `scripts/run_ps_tests.ps1`. Not run in a browser and not run on the machine.
 
 **Not built.** Plan §6's head-board wait for R (`r_ms_per_step`, 0.3) is not a field of this card. No C5 session takes it: `vision_session` has no such parameter, and neither of its C5 plans (the plate, the tip grid) emits an R command. It belongs to the axes kind of commit C6. A field that changed nothing would read as a setting that does.
+
+## 2026-10-20 (0201 plan, commit C5, review) — a move must end where it was sent; the head reset and the all-Z-up join the page's routines; a stale active record and an unconfirmed lamp are refused
+
+**What the review changed**, in `webui/index.html`, and in `vision_session.py` for its docstrings only.
+- **A move must end where it was sent.** After `waitUntilStopped` returns, the page compares the status X and Y with the move's target. A difference of more than 0.01 mm (`VCAL_REACH_TOL_MM`, the tolerance of `vision_session`'s own pose check), or a status without numbers, ends the run with `move_not_reached`, and nothing more is sent. Before this, a status read from before the controller started the move could let the next op run from the old point.
+- **A re-plan may not switch on a lamp the confirm did not list.** It is refused as `unconfirmed_light`, as an unconfirmed Z or R already was. Before this, a re-plan was held to the confirmed Z and R commands and to the envelope, but not to the lamps.
+- **The head reset and the all-Z-up are routines of this page.** `zHomeBoard` (the head reset: the parameters and `101w`, which moves the Z lifts) and `allZUpMaster` (the twelve Z commands behind «▲ همهٔ نازل‌ها بالا») now run through `pageMotion()`, and the all-Z-up button carries `data-motion`. Neither was guarded at the first commit. The page now has 19 routines.
+- **The active record is read again where it matters.** After a finish, an activation and a bridge click, the page asks `/cal/active` afresh instead of sharing a request already in flight. Only the last request issued sets `VCAL.active`, so a slower answer to an older request cannot replace a newer one. Before this, a load that was in flight before a finish could decide which record's matrix the bridge posted.
+- **An ask that waits off the calibration tab says so.** A toast says that the plan waits for «ادامه» or «لغو» on that tab and sends no motion until then. The toast hides after 7 s. The page sets no timeout on an ask.
+- **Tests for paths that already existed.** The |det| ≥ 1 rule of the bridge (sign free, as the server's), the boot that posts no bridge where the gantry configuration is absent, the escaping of the server's refusal text, the R bound (100000 accepted, 100001 refused, through `vcalValidatePlan`), and STOP during a wait op were in the code at the first commit with no test of their effect. They are tested now.
+- **Python docstrings.** `plan_plate` and `plan_tip_grid` now state in full the two residuals they left out: no controller or drive enforces a travel limit, and no software stop is proven to reach a head Z lift (the effect of `106r` on a lift is unproven). `scripts/test_vision_core.py` checks six residual sentences in both docstrings, after whitespace is folded.
+
+**Corrections to the 2026-10-20 (0201 plan, commit C5) entry above.** It counted 17 routines; there are 19, and it listed the head's Z home among the single commands left out, which was wrong: the head reset is a routine. It said a re-plan is held to the confirmed Z and R commands and the envelope; it is held to the lamps too. Its test count was 174; it is 193 (updated in place there, with a note). Its residuals are unchanged.
+
+**⚠ Residuals, as built.** They hold for every move, plan and routine on this page.
+- The E-stop is single-channel and needs a person. There is no external device monitoring (EDM) and no guard interlock. Racking (Y1 against Y2) is undetected.
+- No controller or drive enforces a travel limit. The soft limits are checked in this page and in the PowerShell host only, relative to this session's datum.
+- The vendor boards acknowledge nothing. A Z height and an R angle are what the commands say. No software stop is proven to reach a head Z lift, and the effect of `106r` on a lift is unproven.
+- The reach check reads the controller's reported position, rounded to 1 µm, and nothing measures the gantry a second time. A controller that reported the target while the gantry was elsewhere would pass the check.
+- STOP is still the software stop, and the E-stop is still the only stop known to reach all three controllers. The page does not block the jog or the single commands during a run, and the routine guard orders this page's own loops only.
+- A plan that waits at an ask has no timeout. The page sends no motion while it waits, but the operator's jog still moves the gantry, and the routines and other plans stay refused until «ادامه» or «لغو» is pressed on the calibration tab.
+
+**Not verified.** Nothing was run on the machine or against a camera, and the page was not run in a browser. Windows PowerShell 5.1 was not run. Python 3.8 was only compile-checked, since its OpenCV and NumPy are not installed here.
+
+**Mutants.** Sixteen new mutants of the page, one per fix or guard above (scratchpad `c5-mut/mutate.mjs`), are each caught by `scripts/test_vcal_page.mjs`, and the new test file fails on the page at HEAD. The 26 mutants of the first commit (scratchpad `mut-c5-fix/`) were run again on this page and are each still caught.

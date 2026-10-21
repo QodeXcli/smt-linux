@@ -919,6 +919,24 @@ ca_mv = vc.check_assignment(np.array([0.3, 0.0]), np.array([0.0, 0.0]), np.zeros
 check("extra check_assignment refuses a NaN pose, NaN index errors or a NaN commanded move",
       ca_nan[:2] == (False, "index_ambiguous") and ca_mv[:2] == (False, "index_ambiguous"), "%s %s" % (ca_nan[:2], ca_mv[:2]))
 
+# C5: plan_plate and plan_tip_grid move the gantry and raise nozzles, and plan0201 section 8 says the standing residuals
+# go in their docstrings. Each sentence below must be in both docstrings, after whitespace is folded (the docstrings
+# are wrapped), so a reworded or dropped residual fails here instead of leaving the text unseen.
+import vision_session as vsess  # noqa: E402
+C5_RESIDUAL_SENTENCES = (
+    "The E-stop is single-channel and needs a person",
+    "there is no EDM and no guard interlock",
+    "Y1/Y2 racking is undetected",
+    "no controller or drive enforces a travel limit",
+    "no software stop is proven to reach the head board's Z lifts",
+    "the effect of 106r on a Z lift is unproven",
+)
+c5_missing = {f: [s for s in C5_RESIDUAL_SENTENCES if s not in " ".join(getattr(vsess, f).__doc__.split())]
+              for f in ("plan_plate", "plan_tip_grid")}
+check("C5 plan_plate and plan_tip_grid docstrings state every standing residual in full: the E-stop, no EDM, no guard "
+      "interlock, racking undetected, no controller or drive travel limit, no stop proven to reach a Z lift, and 106r unproven",
+      not any(c5_missing.values()), repr(c5_missing))
+
 print()
 print("%.1f s" % (time.time() - T_START))
 print("FAILED: " + ", ".join(fails) if fails else "all checks passed")

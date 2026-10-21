@@ -416,10 +416,12 @@ def plan_plate(start, pitch_mm, plate_mm, n=5, A_est=None):
 
     WARNING - this plan moves the gantry 30 times by up to +-16 mm; nozzles must be up (the
     session raises any it believes down, and refuses to begin before a head reset has homed
-    them; a nozzle that reset did not home is listed in the envelope as unknown). The E-stop is single-channel and needs a person;
-    there is no EDM and no guard interlock; Y1/Y2 racking is undetected; the soft limits are
-    host-only and relative to this session's datum; the boards acknowledge nothing, so a Z
-    height is a belief."""
+    them; a nozzle that reset did not home is listed in the envelope as unknown). The E-stop is
+    single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is
+    undetected; no controller or drive enforces a travel limit, and the soft limits are host-only
+    and relative to this session's datum; the boards acknowledge nothing, so a Z height is a
+    belief, and no software stop is proven to reach the head board's Z lifts (the effect of 106r
+    on a Z lift is unproven)."""
     sx, sy = float(start[0]), float(start[1])
     p = float(pitch_mm)
     H = plate_half_span(plate_mm)
@@ -496,8 +498,10 @@ def plan_tip_grid(start, J_est, w, h, max_half_mm=2.0, n=5, tip_px=None, tip_r_p
     focus depth hamed set by hand over the bottom camera; R is not commanded, and any other
     nozzle the status believes down is raised first by the session. The E-stop is
     single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is
-    undetected; the soft limits are host-only and relative to this session's datum; the head
-    board acknowledges nothing, so the nozzle's height is a belief."""
+    undetected; no controller or drive enforces a travel limit, and the soft limits are host-only
+    and relative to this session's datum; the head board acknowledges nothing, so the nozzle's
+    height is a belief, and no software stop is proven to reach the head board's Z lifts (the
+    effect of 106r on a Z lift is unproven)."""
     sx, sy = float(start[0]), float(start[1])
     H = tip_grid_half(J_est, w, h, max_half_mm, tip_px, tip_r_px)
     b = TIP_BOOT_MM

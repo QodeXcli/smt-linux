@@ -429,7 +429,7 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
   const missing = REASONS.filter(r => !keys.includes(r));
   report('VISION_FA has an entry for every id in vision_session.REASONS', missing.length === 0, missing.join(', '));
   const pageOnly = ['stop_pressed', 'cancelled', 'declined', 'not_ready', 'server_silent', 'move_timeout', 'disarmed', 'refused', 'bad_plan',
-    'plan_outside_envelope', 'bad_input', 'ask_generic'];
+    'plan_outside_envelope', 'bad_input', 'ask_generic', 'move_not_reached'];
   report('VISION_FA has an entry for every reason the page makes itself', pageOnly.every(r => keys.includes(r)), pageOnly.filter(r => !keys.includes(r)).join(', '));
   const codes = PS_CODES.concat(['run_busy']);
   const codeKeys = h.page('Object.keys(VCAL_CODE_FA)');
@@ -841,6 +841,89 @@ await midRun('STOP between two ops (an answer that came back after it): nothing 
   await midRun('⏹ pressed during a move: the run ends after it, cancel, nothing after', {
     wait: async hh => { if (++n === 2) hh.page('vcalAbortClick()'); return 'default'; },
   }, 'لغو برنامه بعد از این حرکت', h => h.ofKind('wait').length === 2 && plain(h.out('vcalAbortOut')).includes('بعد از حرکتی'));
+}
+{
+  // A move is done when its status says stopped AT the point it was sent to. A status read before the controller
+  // started the move says stopped at the old point: the run ends there, and nothing after it is sent.
+  let n = 0;
+  await midRun('a move whose status reads stopped at the old point: move_not_reached, cancel, nothing after', {
+    wait: async hh => (++n === 2 ? Object.assign(clone(hh.status), { x: hh.status.x - 1 }) : 'default'),
+  }, 'نرسید', h => h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 2 && h.ofKind('api').filter(c => c.path.startsWith('/api/head')).length === 0);
+  // The case in review: the first poll reads stopped at the old point, and the Z lower that follows is never sent.
+  n = 0;
+  await midRun('the first poll reads the old point and a Z lower follows the move: the Z lower is not sent', {
+    plan: number([{ op: 'moveto', x: 101, y: 80 }, { op: 'z', nozzle: 1, mm: 2 }, { op: 'measure', what: 'dots', cam: 'top', frames: 2, pose: 0 }]),
+    wait: async hh => (++n === 1 ? Object.assign(clone(hh.status), { x: hh.status.x - 1 }) : 'default'),
+  }, 'نرسید', h => h.ofKind('api').filter(c => c.path.startsWith('/api/head')).length === 0 && h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 1);
+  n = 0;
+  await midRun('a move whose status has no position: move_not_reached as well, never taken for a reached move', {
+    wait: async hh => { if (++n !== 1) return 'default'; const s = clone(hh.status); delete s.x; delete s.y; return s; },
+  }, 'نرسید', h => h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length === 1);
+  {
+    // Inside the tolerance (10 um; the status rounds to 1 um): a move that ends 4 um from its point is reached.
+    const h = harness({ wait: async hh => Object.assign(clone(hh.status), { x: hh.status.x + 0.004, y: hh.status.y - 0.004 }) });
+    const r = await h.run('vcalPlate()');
+    report('a move that ends 4 um from its point is reached (inside the 10 um tolerance): the run completes', r === true && h.errors.length === 0, `${r} ${plain(h.out(B1)).slice(0, 120)}`);
+  }
+  {
+    // A wait op holds the plan for its whole length and sends nothing while it holds: the gap between the lamp's
+    // command and the move after the wait is measured on the fake clock, and only the session's read comes between.
+    const plan = number([{ op: 'light', cam: 'upper', state: 1 }, { op: 'wait', ms: 1000 }, { op: 'moveto', x: 101, y: 80 },
+      { op: 'measure', what: 'dots', cam: 'top', frames: 2, pose: 1 }]);
+    const at = {};
+    const h = harness({ plan, api: (path, hh) => {
+      if (path.startsWith('/api/camera/light')) at.light = hh.page('Date.now()');
+      if (path.startsWith('/api/moveto')) at.move = hh.page('Date.now()');
+      return 'default';
+    } });
+    const r = await h.run('vcalPlate()');
+    const iL = h.calls.findIndex(c => c.kind === 'api' && c.path.startsWith('/api/camera/light'));
+    const iM = h.calls.findIndex(c => c.kind === 'api' && c.path.startsWith('/api/moveto'));
+    const between = iL >= 0 && iM > iL ? h.calls.slice(iL + 1, iM).map(c => (c.kind === 'cam' ? `cam ${c.method}` : c.kind)) : null;
+    report('a wait op of 1000 ms holds the plan 1000 ms on the fake clock, and only the session\'s read is sent during it',
+      r === true && at.move - at.light >= 1000 && JSON.stringify(between) === JSON.stringify(['cam GET']), `${r}, gap ${at.move - at.light} ms, between ${JSON.stringify(between)}`);
+  }
+  {
+    // STOP during a 2 s wait ends it within one poll (100 ms of fake time), not when the wait would have ended: the run
+    // stops with stop_pressed, one cancel, and no move sent.
+    const plan = number([{ op: 'light', cam: 'upper', state: 1 }, { op: 'wait', ms: 2000 }, { op: 'moveto', x: 101, y: 80 },
+      { op: 'measure', what: 'dots', cam: 'top', frames: 2, pose: 1 }]);
+    const at = {};
+    const h = harness({ plan, api: (path, hh) => { if (path.startsWith('/api/camera/light') && at.light === undefined) at.light = hh.page('Date.now()'); return 'default'; } });
+    const r = await h.run('vcalPlate()', hh => {
+      if (at.light !== undefined && at.stop === undefined && hh.page('Date.now()') - at.light >= 300) { at.stop = hh.page('Date.now()'); hh.page('stopCount++'); }
+    });
+    const end = h.page('Date.now()');
+    const moves = h.ofKind('api').filter(c => c.path.startsWith('/api/moveto')).length;
+    report('STOP during a 2 s wait: the run ends within 150 ms of it, with stop_pressed, one cancel, and no move sent',
+      r === false && at.stop !== undefined && end - at.stop <= 150 && moves === 0 && h.nothingAfterCancel() && h.camCalls(/\/cancel$/).length === 1 && plain(h.out(B1)).includes('STOP'),
+      `${r}, stop at ${at.stop}, end ${end}, moves ${moves}`);
+  }
+  {
+    // A re-plan that switches on a lamp the confirm did not list is refused before any of it runs; one that switches
+    // the confirmed lamp off is inside the envelope.
+    const plan = platePlan(100, 80);
+    const m4 = plan.filter(o => o.op === 'measure')[4].i;
+    const replan = extra => number(plan.slice(0, m4 + 1).concat(extra, plan.slice(m4 + 1).map(o => Object.assign({}, o)))).slice(m4 + 1);
+    await midRun('a re-plan that switches on a lamp the confirm did not list (lower): refused (unconfirmed_light), no lamp command sent', {
+      plan, sample: i => (i === m4 ? { ok: true, replace_remaining: replan([{ op: 'light', cam: 'lower', state: 1 }]) } : null),
+    }, 'unconfirmed_light', h => h.ofKind('api').filter(c => c.path.startsWith('/api/camera/light')).length === 1);
+    const h = harness({ plan, sample: i => (i === m4 ? { ok: true, replace_remaining: replan([{ op: 'light', cam: 'upper', state: 0 }]) } : null) });
+    const r = await h.run('vcalPlate()');
+    report('a re-plan that switches the confirmed upper lamp off is inside the envelope, and the run completes',
+      r === true && h.ofKind('api').filter(c => c.path === '/api/camera/light?cam=upper&state=0').length === 1, `${r} ${h.errors.map(e => e.message).join(' | ')}`);
+  }
+  for (const tab of ['placement', 'calib']) {
+    // An ask step waits for the operator on the calibration tab. Off that tab the page says once that the plan waits.
+    const want = tab !== 'calib';
+    const plan = number([{ op: 'ask', reason: 'tip_not_found', detail: { n: 1 } }, { op: 'light', cam: 'upper', state: 0 }]);
+    const h = harness({ plan });
+    h.page(`currentActiveTab = ${JSON.stringify(tab)}`);
+    const r = await h.run('vcalPlate()', hh => { if (hh.page('VCAL.askResolve !== null')) hh.page('vcalAnswer(false)'); });
+    const notice = h.toasts.some(t => t.includes('منتظر جواب شماست'));
+    report(`an ask with the calibration tab ${want ? 'not open' : 'open'}: ${want ? 'the page says once that the plan waits' : 'no notice, the question is on screen'}; «لغو» cancels, nothing sent`,
+      r === false && notice === want && h.ofKind('api').length === 0 && h.nothingAfterCancel(), `${r}, notice ${notice}, toasts ${h.toasts.length}`);
+  }
 }
 {
   const plan = tipPlan(100, 80);
@@ -1294,7 +1377,8 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   // Every routine of this page that moves the machine by itself goes through pageMotion, so none of
   // them starts beside a plan: nothing reaches the server or the camera service, and a toast says why.
   const ROUTINES = ['motionRepeatTest', 'run4PointRunoutTest', 'goToMarker', 'calibrateTopCam', 'centerOnMark', 'recoverDatumFromMark', 'findFid(0)',
-    'readFiducials()', 'gotoSelected', 'goPark', 'pressReset', 'homeOnSwitches', 'moveToBottomCam', 'autoCenterAi', 'wizBottomCal', 'wizImprint', 'wizNozzleOverBottom(2)'];
+    'readFiducials()', 'gotoSelected', 'goPark', 'pressReset', 'homeOnSwitches', 'moveToBottomCam', 'autoCenterAi', 'wizBottomCal', 'wizImprint', 'wizNozzleOverBottom(2)',
+    'zHomeBoard()', 'allZUpMaster()'];
   const leaked = [];
   for (const call of ROUTINES) {
     const expr = call.includes('(') ? call : call + '()';
@@ -1356,5 +1440,87 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
   report('block 2\'s markup: the half-span field updates the button and the warn-note, whose span is computed', /id="vcalHalf"[^>]*oninput="vcalB2Envelope\(\)"/.test(html)
     && /<span id="vcalB2Env">/.test(html) && /<div class="warn-note">[^<]*<span id="vcalB2Span">/.test(html) && /async function vcalBoot\(\) \{\n\s+vcalB1Envelope\(\);\n\s+vcalB2Envelope\(\);/.test(block));
 }
+{
+  // vcalLoadActive: a caller that arrives while a request is in flight gets that request's answer, and only one
+  // request goes out. A fresh request goes out on its own.
+  let k = 0, release = null;
+  const gate = new Promise(r => { release = r; });
+  const h = harness({ active: async () => { const n = ++k; if (n === 1) await gate; return n === 1 ? activeAnswer([]) : activeAnswer(['top_plate']); } });
+  const p1 = h.page('vcalLoadActive()');
+  const p2 = h.page('vcalLoadActive()');
+  await h.settle();
+  const requestsWhileHeld = k;
+  release();
+  const a1 = await p1, a2 = await p2;
+  report('two overlapping loads share one request, and the second caller gets the first one\'s answer', requestsWhileHeld === 1 && k === 1 && a1 === a2 && a1.top_plate === null,
+    `k ${k}, same ${a1 === a2}`);
+  const a3 = await h.page('vcalLoadActive(true)');
+  report('a fresh load goes to the camera service on its own, and its answer is the one VCAL.active keeps',
+    k === 2 && a3.top_plate !== null && h.page('VCAL.active !== null && VCAL.active.top_plate !== null'), `k ${k}`);
+}
+{
+  // A slower answer to an older request does not replace a newer one: VCAL.active keeps the fresh answer, and the
+  // older caller still receives its own.
+  let k = 0, release = null;
+  const gate = new Promise(r => { release = r; });
+  const h = harness({ active: async () => { const n = ++k; if (n === 1) await gate; return n === 1 ? activeAnswer([]) : activeAnswer(['top_plate']); } });
+  const older = h.page('vcalLoadActive()');
+  await h.settle();
+  const newer = await h.page('vcalLoadActive(true)');
+  release();
+  const olderAnswer = await older;
+  report('a slower answer to an older request does not replace a newer one in VCAL.active',
+    newer.top_plate !== null && olderAnswer.top_plate === null && h.page('VCAL.active !== null && VCAL.active.top_plate !== null'), `k ${k}`);
+}
+{
+  // A load in flight before a run's finish answers without the record that finish stores (held here for 5 s of fake
+  // time). The bridge the finish posts comes from a request made after the finish: the scale posted is the new
+  // record's, not the stale answer's.
+  let kk = 0;
+  const h = harness({
+    active: async hh => { kk++; if (kk === 1) { await hh.page('new Promise(r => setTimeout(r, 5000))'); return activeAnswer([]); } return activeAnswer(hh.activeKinds || []); },
+  });
+  h.page('vcalLoadActive()');
+  const r = await h.run('vcalPlate()');
+  const posted = h.ofKind('server').filter(c => c.path.startsWith('/api/topcam/cal'));
+  report('a load in flight before the finish does not decide the bridge: the scale posted is the new record\'s',
+    r === true && posted.length === 1 && JSON.stringify(posted[0].body) === JSON.stringify(CAM_PREVIEW), `${r}, ${posted.length} posted: ${plain(h.out(B1)).slice(0, 160)}`);
+}
+{
+  // The bridge rule is the server's: |det| at least 1, its sign free (a mirrored camera is allowed), and a missing entry refused.
+  const hm = harness();
+  report('the bridge rule is the server\'s: |det| of the matrix at least 1, sign free (a mirrored camera passes), a missing entry refused',
+    hm.page('vcalMatrixOk({ xx: 17.1, xy: 0.2, yx: -0.2, yy: 17.0 })') === true && hm.page('vcalMatrixOk({ xx: 1, xy: 0, yx: 0, yy: -2 })') === true
+    && hm.page('vcalMatrixOk({ xx: 1, xy: 0, yx: 0, yy: 0.5 })') === false && hm.page('vcalMatrixOk({ xx: 1, xy: 0, yx: 0, yy: -0.99 })') === false
+    && hm.page('vcalMatrixOk({ xx: 1, xy: 0, yx: 0, yy: null })') === false && hm.page('vcalMatrixOk(null)') === false);
+}
+{
+  // An R command of 100000 steps passes the field check; 100001 is refused as r_fields, in either direction.
+  const hv = harness();
+  const check = steps => hv.page(`vcalValidatePlan(${JSON.stringify(number(steps))}, 0, machineState)`);
+  const ok = check([{ op: 'r', nozzle: 1, steps: 100000 }]);
+  const over = check([{ op: 'r', nozzle: 1, steps: 100001 }]);
+  const under = check([{ op: 'r', nozzle: 1, steps: -100001 }]);
+  report('an R command of 100000 steps passes the field check; 100001 either way is refused as r_fields before any confirm',
+    ok === null && over !== null && over.reason === 'bad_plan' && over.detail.why === 'r_fields' && under !== null && under.detail.why === 'r_fields',
+    `${JSON.stringify(ok)} ${JSON.stringify(over)} ${JSON.stringify(under)}`);
+}
+{
+  // A refusal's text from the server is escaped where it is shown.
+  const h = harness({ api: async () => ({ armed: true, error: '<img src=x onerror=alert(1)>', code: 'run_busy' }) });
+  const r = await h.run('vcalPlate()');
+  const out = h.out(B1);
+  report('a refusal\'s text from the server is escaped where it is shown: no tag comes through', r === false && !out.includes('<img') && out.includes('&lt;img src=x onerror=alert(1)&gt;'),
+    out.slice(0, 160));
+}
+{
+  // With no gantry configuration the page cannot tell whether the server has a scale, so it posts none at boot.
+  const pNo = await bootPage(undefined, activeAnswer(['top_plate', 'bottom_map']));
+  report('boot with no gantry configuration: no bridge is posted (the page cannot tell which scales the server has)', bridgePosts(pNo).length === 0,
+    JSON.stringify(bridgePosts(pNo)));
+  pNo.off();
+}
+report('the all-Z-up button carries data-motion and calls allZUpMaster, a routine of this page', /<button data-motion class="btn btn-primary" onclick="allZUpMaster\(\)">/.test(html)
+  && /<button data-motion class="btn" onclick="zHomeBoard\(\)"/.test(html));
 
 done();

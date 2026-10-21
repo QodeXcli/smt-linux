@@ -1490,7 +1490,7 @@
             <button class="chip-step" data-v="20" aria-pressed="false" onclick="setZStep(20)">20 mm</button>
           </div>
           <div class="toolbar">
-            <button class="btn btn-primary" onclick="allZUpMaster()">▲ همهٔ نازل‌ها بالا (یک گام)</button>
+            <button data-motion class="btn btn-primary" onclick="allZUpMaster()">▲ همهٔ نازل‌ها بالا (یک گام)</button>
             <button data-motion class="btn" onclick="zHomeBoard()" title="پارامترها و 101w به برد هد؛ هر نازل روی سنسور خودش Home می‌شود">⌂ ریست هد</button>
             <button class="btn" onclick="zZeroHere()" title="با چشم دیده‌اید که همهٔ نازل‌ها بالا هستند: Z همه صفر ثبت می‌شود">✓ نازل‌ها بالا هستند</button>
           </div>
@@ -2598,7 +2598,8 @@ function renderWizButtons() {
 //      the residuals, and ends «دست روی E-Stop؟». Declined: the session is cancelled, nothing moved;
 //   5. per op: STOP and ⏹ are checked first; before every motion op GET session/<id> (a session
 //      cancelled from another window stops the run before its next move); moveto: api() then
-//      waitUntilStopped; z, r, light: api(); wait: a sleep STOP and ⏹ end; ask: «ادامه» / «لغو»;
+//      waitUntilStopped, which must read the gantry at the point it was sent to; z, r, light: api();
+//      wait: a sleep STOP and ⏹ end; ask: «ادامه» / «لغو»;
 //      measure: a fresh /api/status, then sample. A re-plan (replace_remaining: everything after
 //      the op that measured; insert: ops put right after it, before the rest - no C5 session sends
 //      one yet) is checked like the first plan, and must stay inside the envelope confirmed in 4:
@@ -2606,7 +2607,8 @@ function renderWizButtons() {
 //   6. ANY refusal ends the run - a refusal of any route by this page's server (data.error, run_busy
 //      or any other code, a lamp included), any ok:false of the camera service, a silent server, an
 //      answer that is not the server's state object (a plain-text HTTP 500, 404 or 403, which api()
-//      reads as {}), a STOP, a disarm, a move that does not end, ⏹. The session is cancelled, the reason is shown in
+//      reads as {}), a STOP, a disarm, a move that does not end or does not end at its point, ⏹. The
+//      session is cancelled, the reason is shown in
 //      Persian with the step and the nozzles' Z beliefs, and NOTHING further is sent to the machine:
 //      there is no recovery move, the machine stays where it stopped;
 //   7. finish: the camera service stores the record and activates it when its verdict is ok; this
@@ -2634,7 +2636,8 @@ const VCAL = {
   sessionId: null,      // the camera service's session that plan runs
   abort: false,         // ⏹ pressed: no op after the one in flight
   active: null,         // the last cal/active answer that was ok
-  activeLoading: false,
+  activeLoading: null,  // the cal/active request in flight (a promise), or null: see vcalLoadActive
+  activeSeq: 0,         // the last cal/active request issued: only that one sets VCAL.active
   foreign: null,        // {session_id, kind}: a session another window began (begin answered session_busy)
   askResolve: null,     // the open ask step's answer
   ui: null,             // where the running plan reports: VCAL_UI.plate or VCAL_UI.tipgrid
@@ -2647,6 +2650,7 @@ const VCAL_FINISH_MS = 120000;    // finish: the joint fit, the record and its e
 const VCAL_MOVE_MS = 20000;       // a gantry move must be reported stopped within this
 const VCAL_Z_MS_MIN = 100;        // the page may not shorten the head board's Z wait below this
 const VCAL_ENV_TOL_MM = 0.0001;   // plan coordinates arrive rounded to 0.1 um
+const VCAL_REACH_TOL_MM = 0.01;   // a move has ended where it was sent: vision_session's POSE_TOL_MM, the figure its own pose check uses (the status rounds to 1 um)
 const VCAL_MOTION = ['moveto', 'z', 'r'];
 const VCAL_UI = {
   plate: { out: 'vcalB1Out', canvas: 'vcalB1Canvas', title: 'کالیبراسیون صفحه (مرحله‌ی ۱)' },
@@ -2662,7 +2666,8 @@ const VCAL_RECORD_ID = /^[a-z0-9_]+-[0-9a-f]{16}$/;
 // A routine of this page that moves the machine by itself - a sequence of commands made by a loop
 // of its own (motionRepeatTest's long diagonals, the runout test's turns, goToMarker's centring),
 // or one request the server turns into a sequence (park, reset, homing, the bottom-camera move that
-// also lowers a nozzle) - runs through pageMotion(). It is refused while a plan of this page runs
+// also lowers a nozzle, the head's Z home) and allZUpMaster's loop of twelve Z commands - runs through
+// pageMotion(). It is refused while a plan of this page runs
 // (VCAL.busy), and registered in PAGE_MOTION while it runs, so vcalRun does not begin beside it: a
 // 0201 plan and one of these never command the machine at once, the hazard the runner_active
 // refusal exists for. The runner has its own flags (autoRunning, stepBusy, handStep), checked by
@@ -2696,8 +2701,10 @@ const PAGE_MOTION_FA = {
   wizBottomCal: 'جادوگر نازل: کالیبره‌ی دوربین پایین',
   wizImprint: 'جادوگر نازل: پیدا کردن رد خمیر',
   wizNozzleOverBottom: 'جادوگر نازل: بردن نازل روی دوربین پایین',
+  allZUpMaster: 'بالا بردن همه‌ی نازل‌ها (Z)',
+  zHomeBoard: 'ریست هد (Z)',
 };
-const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار گانتری را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
+const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار ماشین را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
 function pageMotionCodes() { return Array.from(new Set(PAGE_MOTION.values())); }
 // fn as one of this page's motion routines (code: its key in PAGE_MOTION_FA). While a plan of this
 // page runs nothing of it runs and it answers false; otherwise it is registered until it ends,
@@ -2904,6 +2911,7 @@ const VISION_FA = {
     ? '⛔ سرور دستگاه پاسخی داد که وضعیت دستگاه نیست (مثلاً خطای داخلی سرور)، پس معلوم نیست فرمان انجام شد یا نه. برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: پنجره‌ی سرور را ببینید.'
     : '⛔ سرور دستگاه جواب نداد (یا درخواست با STOP قطع شد)، پس معلوم نیست فرمان انجام شد یا نه. برنامه همین‌جا ایستاد. رفع: پنجره‌ی سرور را ببینید.'),
   move_timeout: () => `⛔ گانتری در ${vcalN(VCAL_MOVE_MS / 1000)} ثانیه نایستاد (یا وضعیتش نرسید). برنامه ایستاد و فرمان دیگری نفرستاد. رفع: دستگاه را ببینید؛ اگر هنوز حرکت می‌کند STOP بزنید.`,
+  move_not_reached: d => `⛔ گانتری به نقطه‌ی ${vcalN(d.k)} نرسید: فرمان به X=${vcalN(d.x, 3)} و Y=${vcalN(d.y, 3)} بود، ولی وضعیت X=${vcalNa(d.sx)} و Y=${vcalNa(d.sy)} گفت (تفاوت مجاز ${vcalN(VCAL_REACH_TOL_MM, 2)} mm). برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: دستگاه را ببینید؛ اگر هنوز حرکت می‌کند STOP بزنید. وقتی گانتری سر جایش ایستاد، دوباره از اول بزنید.`,
   disarmed: () => '⛔ دستگاه وسط برنامه از ARM خارج شد. برنامه ایستاد. رفع: علت را ببینید، دوباره ARM کنید و از اول بزنید.',
   refused: d => (d.code && VCAL_CODE_FA[d.code]
     ? VCAL_CODE_FA[d.code] + (d.error ? `\n(${esc(String(d.error))})` : '')
@@ -3124,7 +3132,7 @@ function vcalEnvelope(steps, start, srv, st) {
   return env;
 }
 // A re-plan stays inside what was confirmed: no move further from the (current) start in either axis,
-// and no Z or R command that the confirm did not list.
+// and no Z, R or lamp command that the confirm did not list.
 function vcalCheckEnvelope(steps, from, env) {
   for (let idx = from; idx < steps.length; idx++) {
     const op = steps[idx];
@@ -3137,6 +3145,13 @@ function vcalCheckEnvelope(steps, from, env) {
       return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_z' } };
     } else if (op.op === 'r' && !env.rKeys.has(`${op.nozzle}:${op.steps}`)) {
       return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_r' } };
+    } else if (op.op === 'light' && op.state === 1 && !env.lights.includes(op.cam)) {
+      // A lamp the confirm did not list is refused as an unconfirmed Z or R is: a lamp moves nothing, but the
+      // confirm is what the operator read. ⚠ Residuals, as in the executor's header: the E-stop is single-channel
+      // and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+      // drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing;
+      // 106r's effect on a Z lift is unproven.
+      return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_light' } };
     }
   }
   return null;
@@ -3395,6 +3410,18 @@ async function vcalStep(run, op, j) {
         return { problem: { reason: machineState && machineState.armed === false ? 'disarmed' : 'move_timeout', detail: {} } };
       }
       if (VCAL.view && vcalNum(s.x) !== null && vcalNum(s.y) !== null) { VCAL.view.current = [s.x, s.y]; vcalDraw(run.ui); }
+      // The move has to have ended where it was sent. waitUntilStopped answers with the first status that
+      // says stopped, and that can be a read made before the controller started the move, with the gantry
+      // still at the old point: the next op (a Z lower, a measurement) must not run from there. A position
+      // that is not a number is not a reached one. ⚠ Residuals, for every move: the E-stop is single-channel
+      // and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+      // drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+      // nothing; no software stop is proven to reach the head board's Z lifts (106r's effect on a Z lift is
+      // unproven).
+      const sx = vcalNum(s.x), sy = vcalNum(s.y);
+      if (sx === null || sy === null || Math.abs(sx - op.x) > VCAL_REACH_TOL_MM || Math.abs(sy - op.y) > VCAL_REACH_TOL_MM) {
+        return { problem: { reason: 'move_not_reached', detail: { k: j + 1, x: op.x, y: op.y, sx, sy } } };
+      }
       return null;
     }
     case 'z': return command(`/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}`);
@@ -3437,6 +3464,8 @@ function vcalAsk(run, op) {
       ? VISION_FA[op.reason](detail, 'ask') : VISION_FA.ask_generic(detail, 'ask');
     VCAL.askHtml = `${msg}\n<span class="toolbar"><button class="btn btn-primary" data-motion onclick="vcalAnswer(true)">ادامه</button><button class="btn" onclick="vcalAnswer(false)">لغو</button></span>`;
     vcalRender();
+    // The ask waits for the operator on the calibration tab, and nothing on another tab says so: say it once.
+    if (currentActiveTab !== 'calib') showToast('برنامه‌ی کالیبراسیون منتظر جواب شماست: زبانه‌ی «کالیبراسیون» را باز کنید و «ادامه» یا «لغو» را بزنید. تا آن موقع برنامه هیچ حرکتی نمی‌فرستد.');
   });
 }
 function vcalAnswer(yes) { if (VCAL.askResolve) VCAL.askResolve(yes === true); }
@@ -3516,7 +3545,8 @@ async function vcalFinish(run) {
   VCAL.log.push(vcalZBeliefHtml(vcalZBeliefs()));
   vcalRender();
   logAction(`کالیبراسیون ${run.kind === 'plate' ? 'صفحه' : 'دوربین پایین'}: ذخیره شد (${String(fin.record_id || '')}، ${String((fin.verdict || {}).level || '')}).`);
-  const a = await vcalLoadActive();
+  // A request of its own, after the finish: the answer in flight before it may not show the record it stored.
+  const a = await vcalLoadActive(true);
   if (fin.activated === true) vcalLog(...await vcalApplyBridges(a, [fin.kind]));
   return true;
 }
@@ -3649,18 +3679,30 @@ function vcalRenderSummary(a) {
     vcalSetHtml(VCAL_TILES[kind], html);
   }
 }
-// cal/active: the summary tiles. One request at a time.
-async function vcalLoadActive() {
-  if (VCAL.activeLoading) return VCAL.active;
-  VCAL.activeLoading = true;
-  try {
-    const a = await vc('/cal/active');
-    VCAL.active = a.ok ? a : null;
-    vcalRenderSummary(a);
-    return a;
-  } finally {
-    VCAL.activeLoading = false;
-  }
+// cal/active: the summary tiles, and the record a bridge is posted from. A caller that arrives while a
+// request is in flight gets that request's answer, and only one request goes out. Before this, such a
+// caller was given the previous answer. fresh: a request of its own, made now, for a caller that has just
+// changed what is active (a finish, an activation, a bridge click): an answer already in flight may predate
+// that change, and a bridge posted from it would be another record's scale. Only the last request issued
+// sets VCAL.active, so a slower answer to an older request cannot replace a newer one. Reads only: nothing
+// is sent to the machine from here. ⚠ The residuals hold for the bridges this feeds: the E-stop is
+// single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit (the scale moves the gantry through the server's own
+// routines); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing.
+async function vcalLoadActive(fresh) {
+  if (!fresh && VCAL.activeLoading) return VCAL.activeLoading;
+  const seq = ++VCAL.activeSeq;
+  const job = (async () => {
+    try {
+      const a = await vc('/cal/active');
+      if (seq === VCAL.activeSeq) { VCAL.active = a.ok ? a : null; vcalRenderSummary(a); }
+      return a;
+    } finally {
+      if (VCAL.activeLoading === job) VCAL.activeLoading = null;
+    }
+  })();
+  VCAL.activeLoading = job;
+  return job;
 }
 // Lines added under a block's result: the plate's for top_plate, the tip grid's for bottom_map.
 function vcalAppend(kind, lines) {
@@ -3674,7 +3716,7 @@ async function vcalFinishAftermath(kind, pre) {
   if (!kind) return [];
   const idOf = a => (a && a[kind] && typeof a[kind] === 'object' ? String(a[kind].id || '') : '');
   const before = pre && pre.ok ? idOf(pre) : null;
-  const a = await vcalLoadActive();
+  const a = await vcalLoadActive(true);
   if (!a || !a.ok || before === null) {
     return ['⚠ معلوم نیست سرویس دوربین بعد از این، نتیجه‌ی این اجرا را ذخیره و فعال کرده یا نه: کالیبراسیون فعال خوانده نشد. پیش از «🎯 رفتن دقیق روی نشانگر» و جادوگرها، زبانه‌ی کالیبراسیون را دوباره باز کنید و خلاصه‌ی بالای کارت را ببینید.'];
   }
@@ -3692,7 +3734,7 @@ async function vcalBridgeClick(kind) {
   if (VCAL.busy) { vcalAppend(kind, [VISION_FA.session_busy({ here: true })]); return false; }
   if (PAGE_MOTION.size) { vcalAppend(kind, [VISION_FA.page_motion({ codes: pageMotionCodes() }, 'activate')]); return false; }
   if (!confirm(`مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} از کالیبراسیون فعال به سرور داده شود؟\n«🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
-  const a = await vcalLoadActive();
+  const a = await vcalLoadActive(true);
   vcalAppend(kind, await vcalApplyBridges(a, [kind]));
   return true;
 }
@@ -3707,7 +3749,7 @@ async function vcalActivate(rid, kind) {
   if (!confirm(`این کالیبراسیون مرزی است (⚠). فعالش کنیم؟\nمقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} با آن عوض می‌شود و «🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
   const r = await vcPost(`/cal/activate?id=${encodeURIComponent(rid)}`, {});
   if (!r.ok) { add([visionFa(r)]); return false; }
-  const a = await vcalLoadActive();
+  const a = await vcalLoadActive(true);
   add(['✓ فعال شد.', ...await vcalApplyBridges(a, [kind])]);
   return true;
 }
@@ -4493,8 +4535,15 @@ async function allValves(act) {
   await api(`/api/head/all-valves?action=${act}`);
 }
 
-// Raise every fitted nozzle by the selected step (allowed while Z is unknown: up only).
-async function allZUpMaster() {
+// Raise every fitted nozzle by the selected step (allowed while Z is unknown: up only). Twelve Z commands
+// made by a loop of its own, so it is a routine of this page: it runs through pageMotion() and is refused
+// while a plan runs. ⚠ The residuals hold for every Z command it sends: the E-stop is single-channel and
+// needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+// travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so each nozzle's
+// height afterwards is a belief; no software stop is proven to reach the head board's Z lifts (106r's
+// effect on a Z lift is unproven).
+async function allZUpMaster() { return pageMotion('allZUpMaster', () => allZUpMasterRun()); }
+async function allZUpMasterRun() {
   for (let i = 1; i <= NOZZLE_COUNT; i++) {
     const d = await serverFetch(`/api/head/z?nozzle=${i}&mm=${-zStepMm}`, { method: 'POST' }, jsonOr(() => ({})));
     // The head board not answering refuses every nozzle the same way: say it once and stop.
@@ -4504,8 +4553,15 @@ async function allZUpMaster() {
   updateUI(r);
 }
 
-// The vendor's head reset (parameters + 101w), never 102w, which hangs the head board.
-async function zHomeBoard() {
+// The vendor's head reset (parameters + 101w), never 102w, which hangs the head board. One request that the
+// server runs as a sequence (it waits for the head board's reply), so it is a routine of this page: it runs
+// through pageMotion() and is refused while a plan runs. ⚠ The reset moves the head's Z lifts, and the
+// residuals hold for it: the E-stop is single-channel and needs a person; no external device monitoring (EDM);
+// no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+// vendor boards acknowledge nothing, so each nozzle's height afterwards is a belief; no software stop is proven
+// to reach the head board's Z lifts (106r's effect on a Z lift is unproven).
+async function zHomeBoard() { return pageMotion('zHomeBoard', () => zHomeBoardRun()); }
+async function zHomeBoardRun() {
   const r = await api('/api/head/z-home');
   if (r && !r.error) {
     logAction(r.last || 'ریست هد انجام شد.');

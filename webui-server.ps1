@@ -2523,6 +2523,18 @@ function Disable-Drives($rec = $null) {
     }
 }
 
+# The pause between two of the start's 80 feeder rest frames (gantry.feeder_rest_gap_ms), as whole
+# milliseconds: the number given, rounded and clamped to 0..100. Anything that is not a finite number (a
+# null, a bool, a string that does not parse, NaN, an infinity) gives the default, 50. Pure: no I/O.
+function Get-FeederRestGapMs($value) {
+    $default = 50
+    if ($null -eq $value -or $value -is [bool]) { return $default }
+    $d = 0.0
+    if (-not [double]::TryParse([string]$value, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { return $default }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { return $default }
+    return [int][Math]::Round([Math]::Min(100.0, [Math]::Max(0.0, $d)))
+}
+
 # Server start sends the stop and rest frames (production-cycle plan step 11, the owner's default:
 # RAPIDSTOP, WDOG=0 and every feeder to rest). It is called once, from the top level, after the
 # first connection attempt and before Sync-Hardware-State and the listener, so the server's own
@@ -2536,10 +2548,11 @@ function Disable-Drives($rec = $null) {
 #      block; it was not measured on the machine. The ?WDOG is read before anything here clears WDOG, so
 #      it is the state as found, and server.start records it.
 #   2. always, to the gantry board and never to the ZMC: 01<n>k for n = 1..80, the rest frame of each
-#      feeder, each sent once more when its first send fails (the rule Clear-FeederQueue follows, since
-#      the frame is idempotent). "k" is ASSUMED to be the rest state whichever letter energises a
-#      solenoid: it is the first and last frame of the vendor's stroke k, q, k (docs/udp-protocol.md
-#      10.21), and the owner's stroke video has not been checked. If it shows otherwise, every start
+#      feeder, gantry.feeder_rest_gap_ms apart (50 ms by default; the owner's answer 2026-10-21 was "with
+#      a gap", and 0 is the old back-to-back burst), each sent once more when its first send fails (the
+#      rule Clear-FeederQueue follows, since the frame is idempotent). "k" is ASSUMED to be the rest
+#      state whichever letter energises a solenoid: it is the first and last frame of the vendor's
+#      stroke k, q, k (docs/udp-protocol.md 10.21), and the owner's stroke video has not been checked. If it shows otherwise, every start
 #      energises all 80 feeders and every rest frame here is wrong together. A feeder that was never
 #      energised is assumed to take "k" as a no-op; that is not measured here.
 # The one extra connection attempt before this block, when the ZMC is not connected (Try-ConnectZmc
@@ -2559,8 +2572,10 @@ function Disable-Drives($rec = $null) {
 # The result is kept in $script:startRest, which server.start records as wdog_at_start (the as-found
 # read), wdog_cleared and feeders_rested. Nothing is written to the pipeline: whatever a function prints
 # there is part of its return. Start-up delay: a connected block takes up to about 3.3 s when the ZMC
-# answers none of its three calls (1000 ms each, and the 300 ms wait between two of them), and no HTTP
-# request, the STOP door included, is served until it returns.
+# answers none of its three calls (1000 ms each, and the 300 ms wait between two of them), plus 79 pauses
+# between the feeder frames (nominal: about 4 s at the default 50 ms, at least 7.9 s at the 100 ms
+# ceiling, since Start-Sleep never returns early), and no HTTP request, the STOP door included, is
+# served until it returns. Launch-SMT-Studio.ps1 waits 40 s for the server to answer.
 # ⚠ This is not a safety function, and the standing residuals are unchanged: the E-stop is
 # single-channel and needs a person, and it is the only stop known to reach all three controllers;
 # there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces
@@ -2568,7 +2583,7 @@ function Disable-Drives($rec = $null) {
 # vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
 # the head board's Z lifts (the effect of 106r is unproven).
 function Invoke-StartRestState {
-    $rest = @{ connected = $false; wdog_as_found = ""; rapidstop_rc = $null; wdog_rc = $null; wdog_cleared = $false; feeders_rested = 0; feeders_failed = 0 }
+    $rest = @{ connected = $false; wdog_as_found = ""; rapidstop_rc = $null; wdog_rc = $null; wdog_cleared = $false; feeders_rested = 0; feeders_failed = 0; feeder_gap_ms = 0 }
     $script:startRest = $rest
     if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
         $rest.connected = $true
@@ -2580,16 +2595,23 @@ function Invoke-StartRestState {
         $rest.wdog_rc = $script:zmcLastRc
         $rest.wdog_cleared = ($script:zmcLastRc -eq 0)
     }
-    # The 80 feeders, back to back, as the stop core sends a stop's rest frames. Whether the gantry
-    # board takes 80 datagrams in one burst is not measured here; the bursts docs/udp-protocol.md
-    # records from the vendor are of twelve. A frame whose first send fails is sent once more: the
-    # failure has closed the board's socket, so the second try goes out through a new one, and the
-    # frame is idempotent (the rule Clear-FeederQueue follows for a stop's rest frames).
+    # The 80 feeders, one frame every gantry.feeder_rest_gap_ms (the owner, 2026-10-21: "with a gap"; a
+    # stop's own rest frames, which Clear-FeederQueue sends, are never delayed). Whether the gantry
+    # board takes 80 datagrams in one burst is not measured here: the bursts docs/udp-protocol.md
+    # records from the vendor are of twelve. The vendor's own spacing between the frames of one feeder's
+    # stroke is that feeder's interval (50 ms on 63 of the factory file's 64 lanes, 100 ms on one), and
+    # between other frames to one board it pauses 5 to 58 ms. The gap is not measured either, so a rest
+    # frame the board drops is still not seen, and no pause is taken after the last frame. A frame whose first send fails is sent once
+    # more: the failure has closed the board's socket, so the second try goes out through a new one, and
+    # the frame is idempotent (the rule Clear-FeederQueue follows for a stop's rest frames).
+    $gap = Get-FeederRestGapMs $gantryCfg.feeder_rest_gap_ms
+    $rest.feeder_gap_ms = $gap
     for ($n = 1; $n -le 80; $n++) {
         $frame = "01" + $n + "k"
         $sent = [bool](Send-Gantry-Udp $frame)
         if (-not $sent) { $sent = [bool](Send-Gantry-Udp $frame) }
         if ($sent) { $rest.feeders_rested = $rest.feeders_rested + 1 } else { $rest.feeders_failed = $rest.feeders_failed + 1 }
+        if ($gap -gt 0 -and $n -lt 80) { Start-Sleep -Milliseconds $gap }
     }
 }
 
@@ -2715,6 +2737,16 @@ $gantryCfg = @{
     # is a belief; and no software stop is proven to reach the head board's Z lifts (the effect
     # of 106r is unproven).
     zmc_lost_stops = $true
+    # The pause, in milliseconds, between two of the 80 feeder rest frames a server start sends
+    # (Invoke-StartRestState). The owner answered "with a gap" (2026-10-21) and named no figure. 50 is the
+    # default taken for him: the vendor's own interval between the frames of one feeder's stroke (the
+    # factory feeder file's interval column: 50 ms on 63 of its 64 lanes, 100 ms on one;
+    # smt-migration/src/feeder.rs), which is neither measured on the gantry board nor proof of the
+    # spacing the board needs between datagrams to different feeders. Clamped to 0..100 when loaded: 79
+    # pauses of 100 ms hold the start, and so the STOP door, shut for at least 7.9 s. 0 is the old
+    # back-to-back burst. Only the start block reads it: a stop's rest frames are never delayed. Read
+    # once, when the server starts: edit machine-state.json with the server stopped.
+    feeder_rest_gap_ms = 50
     # Park position: where the vendor's reset left the gantry. Read off this UI by the owner
     # 2026-10-16 with the gantry standing there (matches the vendor's initial stop
     # X 113.33 from the right end, Y 135, within ~10 mm).
@@ -3014,6 +3046,11 @@ if (Test-Path $stateFile) {
             if ($loaded.gantry.following_error_limit_mm) { $gantryCfg.following_error_limit_mm = [double]$loaded.gantry.following_error_limit_mm }
             if ($loaded.gantry.racking_limit_mm) { $gantryCfg.racking_limit_mm = [double]$loaded.gantry.racking_limit_mm }
             if ($loaded.gantry.zmc_lost_stops -is [bool] -and -not $loaded.gantry.zmc_lost_stops) { $gantryCfg.zmc_lost_stops = $false }
+            # A number of any type (Windows PowerShell 5.1 returns a fraction as a decimal, pwsh 7 an integer
+            # past a long as a big integer), clamped to 0..100. A string, an array or a null keeps the
+            # default, and Get-FeederRestGapMs gives the default for a JSON true or a date.
+            $gapLoaded = $loaded.gantry.feeder_rest_gap_ms
+            if ($gapLoaded -is [ValueType]) { $gantryCfg.feeder_rest_gap_ms = Get-FeederRestGapMs $gapLoaded }
             if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
             if ($null -ne $loaded.gantry.park_x_mm -and $null -ne $loaded.gantry.park_y_mm) { $parkFileValue = [ordered]@{ x_mm = [double]$loaded.gantry.park_x_mm; y_mm = [double]$loaded.gantry.park_y_mm } }

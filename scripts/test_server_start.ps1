@@ -3,7 +3,8 @@
 # was killed left its drives enabled and a feeder's solenoid energised, and a fresh start showed DISARMED over both.
 # The start block (Invoke-StartRestState in webui-server.ps1) reads ?WDOG as found, then sends RAPIDSTOP(2), waits
 # 300 ms and sends WDOG=0 to the ZMC when it is connected, then the rest frame 01<n>k of all 80 feeders to the
-# gantry board, whether or not the ZMC is connected. The vacuum and the head board are not touched.
+# gantry board, gantry.feeder_rest_gap_ms apart (the owner's answer 2026-10-21: "with a gap"; 50 ms by default),
+# whether or not the ZMC is connected. The vacuum and the head board are not touched.
 #
 # It parses the server and checks where the block sits (once, after the first connection attempt and before
 # Sync-Hardware-State and $listener.Start()) and what its text sends. Then it RUNS the real block: the real
@@ -38,6 +39,11 @@
 #       not connected; one line each
 #  (12) the comments keep every standing residual and the task-0 residual, and the feeder worker's residual is kept
 #       word for word, with step 11 recorded as narrowing it and not closing it
+#  (13) the pause between the feeder frames: Get-FeederRestGapMs rounds and clamps to 0..100 and falls back to 50 on
+#       anything that is not a finite number, whatever the culture; the frames and the pauses interleave exactly (a
+#       pause between two feeders, none after the last, one per feeder and not per retry); a gap of 0 sends no
+#       pause; the gap is really waited; the config default is 50 and the loader takes a number of any type only;
+#       the helper, the config block and the loader are defined before the start block runs
 #
 # WARNING None of this is a safety function, and a green run proves only that the server's code does what it
 # intends against a stand-in controller and loopback sockets. The vendor boards acknowledge nothing, so
@@ -70,7 +76,7 @@ Check ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and 
 $fnAsts = @{}
 foreach ($f in @($top | Where-Object { $_ -is $tFunc })) { $fnAsts[$f.Name] = $f }
 $startFn = $fnAsts['Invoke-StartRestState']
-$needed = 'Invoke-StartRestState', 'Zmc-Exec', 'Send-Gantry-Udp', 'Write-JournalServerStart', 'Try-ConnectZmc', 'Lock-Gantry'
+$needed = 'Invoke-StartRestState', 'Get-FeederRestGapMs', 'Zmc-Exec', 'Send-Gantry-Udp', 'Write-JournalServerStart', 'Try-ConnectZmc', 'Lock-Gantry'
 $missing = @($needed | Where-Object { $null -eq $fnAsts[$_] })
 Check ($errs.Count -eq 0 -and $missing.Count -eq 0) "the server parses with 0 errors, and defines every function the test runs (missing: $($missing -join ', '))"
 if ($fails -gt 0) { "failures: $fails"; exit 1 }
@@ -100,6 +106,16 @@ if ($startTop -ge 1) { $prevText = $top[$startTop - 1].Extent.Text }
 Check ($prevText -eq 'if (-not $controllerConnected) { [void](Try-ConnectZmc -NoRelink) }' -and $top[$startTop].Extent.Text -eq 'Invoke-StartRestState') "the call comes right after the one connection attempt Sync-Hardware-State would make, which is -NoRelink and guarded by `$controllerConnected"
 Check ($connectTop -ge 0 -and $top[$connectTop].Extent.Text -eq '[void](Try-ConnectZmc)') "the first connection attempt is unchanged: [void](Try-ConnectZmc)"
 Check ($startCalls.Count -eq 1 -and $startFn.Extent.StartOffset -lt $startCalls[0].Extent.StartOffset) "the function is defined before its call"
+# The start block reads gantry.feeder_rest_gap_ms, so it must run after the config block that holds the default and
+# after the loader that reads machine-state.json, and the helper the loader calls must already be defined by then.
+$cfgTop = -1; $loaderTop = -1
+for ($i = 0; $i -lt $top.Count; $i++) {
+    if ($cfgTop -lt 0 -and $top[$i] -is [System.Management.Automation.Language.AssignmentStatementAst] -and $top[$i].Left.Extent.Text -eq '$gantryCfg') { $cfgTop = $i }
+    if ($loaderTop -lt 0 -and $top[$i] -is $tIf -and $top[$i].Clauses[0].Item1.Extent.Text -eq 'Test-Path $stateFile') { $loaderTop = $i }
+}
+Check ($cfgTop -ge 0 -and $loaderTop -ge 0 -and $cfgTop -lt $startTop -and $loaderTop -lt $startTop) "the start block runs after the gantry config block and after the machine-state.json loader, so it reads the gap the file set"
+$gapFnAst = $fnAsts['Get-FeederRestGapMs']
+Check ($null -ne $gapFnAst -and $loaderTop -ge 0 -and $gapFnAst.Extent.StartOffset -lt $top[$loaderTop].Extent.StartOffset -and $gapFnAst.Extent.StartOffset -lt $top[$cfgTop].Extent.StartOffset) "Get-FeederRestGapMs is defined before the loader that calls it runs: a call to a function not yet defined would throw inside the loader's try block and skip the rest of the gantry section"
 
 # ------------------------------------------ 2. the block's text ------------------------------------------
 $zmcCalls = @($startFn.Body.FindAll({ param($n) $n -is $tCmd -and $n.GetCommandName() -eq 'Zmc-Exec' }, $true) | Sort-Object { $_.Extent.StartOffset })
@@ -190,7 +206,7 @@ $zmcHandle = [IntPtr]1
 $GantryIp = "127.0.0.1"; $HeadIp = "127.0.0.1"; $ZmcIp = "127.0.0.1"; $Port = 8080
 $machineStateLoad = "ok"
 $machineState = @{ lock_note = ""; datum_set = $true }
-$gantryCfg = @{ y2_direction_verified = $true; y2_connect_ratio = -1 }
+$gantryCfg = @{ y2_direction_verified = $true; y2_connect_ratio = -1; feeder_rest_gap_ms = 0 }
 $script:zmcCallTimeoutMs = $null
 $script:zmcLastRc = $null
 $script:lastConnectTry = [DateTime]::MinValue
@@ -200,6 +216,10 @@ $script:connectLog = New-Object System.Collections.ArrayList
 $script:headCalls = 0
 $script:gantryFail = @()
 $script:gantryFailOnce = @()
+$script:gantryStamps = New-Object System.Collections.ArrayList
+$script:gapOrder = New-Object System.Collections.ArrayList
+$script:sleepLog = New-Object System.Collections.ArrayList
+$script:skipSleep = $false
 $script:journalSync = $null
 $script:startRest = $null
 
@@ -207,6 +227,7 @@ $script:startRest = $null
 # wrapper below can record each frame the block asks for before the real sender sends it.
 . ([scriptblock]::Create($fnAsts['Zmc-Exec'].Extent.Text))
 . ([scriptblock]::Create($startFn.Extent.Text))
+. ([scriptblock]::Create($fnAsts['Get-FeederRestGapMs'].Extent.Text))
 . ([scriptblock]::Create($fnAsts['Write-JournalServerStart'].Extent.Text))
 . ([scriptblock]::Create(($fnAsts['Send-Gantry-Udp'].Extent.Text -replace '^function Send-Gantry-Udp', 'function Invoke-RealSendGantry')))
 $pingExpr = '(New-Object System.Net.NetworkInformation.Ping).Send($ZmcIp, 300)'
@@ -226,8 +247,24 @@ function Write-JournalZmcConnect([bool]$ok, $rc, [string]$ping) {
     [void]$script:connectLog.Add([pscustomobject]@{ ok = $ok; rc = $rc; ping = $ping })
 }
 function Send-Head-Udp([string]$cmd) { $script:headCalls++; return $true }
+# Start-Sleep, as the block calls it: every wait is recorded (the order of frames and pauses, and the pauses alone),
+# and is really taken unless $script:skipSleep says the run is about the order and not the time.
+# It binds as the real cmdlet does (the first positional argument is SECONDS), so a call that passes a bare number
+# where milliseconds were meant records 1000 times too much and the test fails.
+function Start-Sleep {
+    param([Parameter(Position = 0)][double]$Seconds = 0, [int]$Milliseconds = 0)
+    $total = [int][Math]::Round($Seconds * 1000) + $Milliseconds
+    [void]$script:sleepLog.Add($total)
+    [void]$script:gapOrder.Add("SLEEP:" + $total)
+    # The block waits 300 ms once and at most 100 ms between frames. A longer wait is a unit slip: stop it here
+    # rather than let the test sit through it.
+    if ($total -gt 1000) { throw "Start-Sleep asked for $total ms, which is not a wait this block makes" }
+    if (-not $script:skipSleep) { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds $total }
+}
 function Send-Gantry-Udp([string]$cmd) {
     [void]([ZmcHardware]::Seq.Add("GANTRY:" + $cmd))
+    [void]$script:gapOrder.Add("GANTRY:" + $cmd)
+    [void]$script:gantryStamps.Add([ZmcHardware]::Clock.ElapsedMilliseconds)
     if ($script:gantryFail -contains $cmd) { return $false }
     if ($script:gantryFailOnce -contains $cmd) {
         $script:gantryFailOnce = @($script:gantryFailOnce | Where-Object { $_ -ne $cmd })
@@ -265,6 +302,7 @@ function Reset-Stand([bool]$connected, [hashtable]$rc = @{}, [bool]$throws = $fa
     $zh::ExecRc = 0
     $script:journal.Clear(); $script:zmcErrors.Clear(); $script:connectLog.Clear(); $script:headCalls = 0
     $script:gantryFail = $fail; $script:gantryFailOnce = $failOnce
+    $script:gantryStamps.Clear(); $script:gapOrder.Clear(); $script:sleepLog.Clear()
     $script:startRest = $null
     $script:controllerConnected = $connected
     $null = Read-GantryFrames
@@ -282,6 +320,7 @@ function Invoke-OneStart([bool]$connected, [hashtable]$rc = @{}, [bool]$throws =
         gantry = @($seq | Where-Object { $_.StartsWith("GANTRY:") })
         frames = @(Read-GantryFrames); stamps = @([ZmcHardware]::Stamps.ToArray()); execCalls = [ZmcHardware]::ExecCalls
         head = $script:headCalls; errors = @($script:zmcErrors.ToArray()); rest = $script:startRest
+        order = @($script:gapOrder.ToArray()); sleeps = @($script:sleepLog.ToArray()); gstamps = @($script:gantryStamps.ToArray())
     }
 }
 
@@ -455,6 +494,153 @@ $feederOk = $flat.IndexOf('WARNING Residual, not closed here: a server process k
 $narrowOk = $flat.IndexOf('Step 11 (Invoke-StartRestState) narrows this, and does not close it: at each server start "01<n>k" goes to all 80 feeders', [System.StringComparison]::Ordinal) -ge 0 -and $flat.IndexOf('until the next start, and only if those frames arrive.', [System.StringComparison]::Ordinal) -ge 0
 $caveatOk = $flat.IndexOf('If the owner''s stroke video shows otherwise, every rest', [System.StringComparison]::Ordinal) -ge 0
 Check ($feederOk -and $narrowOk -and $caveatOk) "the feeder worker's residual and its stroke-video caveat are kept word for word, and step 11 is recorded as narrowing it, not closing it, with the k assumption"
+
+# (13) the pause between the feeder frames (gantry.feeder_rest_gap_ms; the owner, 2026-10-21: "with a gap")
+# (13a) Get-FeederRestGapMs: a number is rounded and clamped to 0..100; anything else is the default, 50.
+$gapCases = @(
+    @{ v = $null; e = 50 }, @{ v = $true; e = 50 }, @{ v = $false; e = 50 }, @{ v = ""; e = 50 }, @{ v = "x"; e = 50 },
+    @{ v = [double]::NaN; e = 50 }, @{ v = [double]::PositiveInfinity; e = 50 }, @{ v = [double]::NegativeInfinity; e = 50 },
+    @{ v = [datetime]'2026-10-21'; e = 50 }, @{ v = [timespan]::FromSeconds(3); e = 50 },
+    @{ v = 0; e = 0 }, @{ v = -5; e = 0 }, @{ v = -1e300; e = 0 }, @{ v = 1; e = 1 }, @{ v = 5; e = 5 }, @{ v = 7.4; e = 7 },
+    @{ v = 12.6; e = 13 }, @{ v = 20; e = 20 }, @{ v = [long]50; e = 50 }, @{ v = [decimal]35.2; e = 35 }, @{ v = "35"; e = 35 },
+    @{ v = 100; e = 100 }, @{ v = 101; e = 100 }, @{ v = 250; e = 100 }, @{ v = 1e300; e = 100 }
+)
+$gapBad = @()
+foreach ($c in $gapCases) {
+    $g = Get-FeederRestGapMs $c.v
+    if (-not ($g -is [int] -and $g -eq $c.e)) { $gapBad += ("[" + $c.v + "] gave [" + $g + "], wanted " + $c.e) }
+}
+Check ($gapBad.Count -eq 0) "Get-FeederRestGapMs: 0..100 kept (rounded), below 0 is 0, above 100 is 100, and a null, a bool, a non-number, NaN, an infinity or a date is the default 50 ($($gapCases.Count) cases)"
+if ($gapBad.Count) { "      " + ($gapBad -join "; ") }
+Check (@(Get-FeederRestGapMs 5).Count -eq 1) "Get-FeederRestGapMs returns exactly one value and writes nothing else"
+# The same answers in a culture whose decimal separator is a comma: 12.6 must still be read as 12.6.
+$origCultureGap = [System.Threading.Thread]::CurrentThread.CurrentCulture
+$deBad = @()
+try {
+    [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('de-DE')
+    foreach ($c in $gapCases) {
+        $g = Get-FeederRestGapMs $c.v
+        if (-not ($g -is [int] -and $g -eq $c.e)) { $deBad += ("[" + $c.v + "] gave [" + $g + "], wanted " + $c.e) }
+    }
+} finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $origCultureGap }
+Check ($deBad.Count -eq 0) "Get-FeederRestGapMs gives the same answers in a comma-decimal culture (de-DE): a fraction is read with a point"
+if ($deBad.Count) { "      " + ($deBad -join "; ") }
+
+# (13b) the frames and the pauses interleave: a pause after each feeder but the last, never after a retry, and the
+# 300 ms wait of the ZMC part comes once, before any frame. The order is what is asked; the time is not taken.
+$script:skipSleep = $true
+function New-GapOrder([int]$gap, [string[]]$dup = @()) {
+    $o = @()
+    for ($i = 1; $i -le 80; $i++) {
+        $o += ("GANTRY:01" + $i + "k")
+        if ($dup -contains ("01" + $i + "k")) { $o += ("GANTRY:01" + $i + "k") }
+        if ($gap -gt 0 -and $i -lt 80) { $o += ("SLEEP:" + $gap) }
+    }
+    return $o
+}
+$gantryCfg.feeder_rest_gap_ms = 20
+$g1 = Invoke-OneStart $false
+Check (($g1.order -join "|") -eq ((New-GapOrder 20) -join "|") -and @($g1.sleeps).Count -eq 79) "gap 20, ZMC not connected: 01<n>k, a 20 ms pause, 01<n+1>k ... 79 pauses, and none after the 80th frame"
+Check ([int]$g1.rest.feeder_gap_ms -eq 20 -and [int]$g1.rest.feeders_rested -eq 80) "the gap used is kept in the start record, `$script:startRest (20; it is not journaled), and all 80 frames are counted"
+$g2 = Invoke-OneStart $true
+$expOrder2 = @("SLEEP:300") + (New-GapOrder 20)
+Check (($g2.order -join "|") -eq ($expOrder2 -join "|") -and $g2.seq[0] -eq "ZMC:?WDOG" -and (($g2.zmc -join "|") -eq "ZMC:?WDOG|ZMC:RAPIDSTOP(2)|ZMC:WDOG=0")) "gap 20, ZMC connected: the 300 ms wait comes once and first, then the 80 frames with 79 pauses of 20 ms; the ZMC part is unchanged"
+$g3 = Invoke-OneStart $true @{} $false @("015k", "016k") @("0120k")
+Check (($g3.order -join "|") -eq ((@("SLEEP:300") + (New-GapOrder 20 @("015k", "016k", "0120k"))) -join "|") -and @($g3.sleeps | Where-Object { $_ -eq 20 }).Count -eq 79) "a frame sent again (two that fail twice, one that fails once) is followed by one pause, not one per attempt: still 79 pauses of 20 ms"
+$g4 = Invoke-OneStart $true @{} $true
+Check (($g4.order -join "|") -eq ((@("SLEEP:300") + (New-GapOrder 20)) -join "|") -and $null -eq $g4.threw) "a ZMC that throws on every call changes neither the frames nor the pauses"
+
+$gantryCfg.feeder_rest_gap_ms = 0
+$g5 = Invoke-OneStart $true
+Check (($g5.order -join "|") -eq ((@("SLEEP:300") + (New-GapOrder 0)) -join "|") -and @($g5.sleeps).Count -eq 1) "gap 0: the old back-to-back burst, with no pause between the frames (the 300 ms wait is the only one)"
+$g5b = Invoke-OneStart $false
+Check (@($g5b.sleeps).Count -eq 0 -and [int]$g5b.rest.feeder_gap_ms -eq 0 -and $g5b.frames.Count -eq 80) "gap 0, ZMC not connected: no wait at all, all 80 frames, feeder_gap_ms recorded as 0"
+
+foreach ($case in @(@{ cfg = 1; e = 1 }, @{ cfg = 100; e = 100 }, @{ cfg = 250; e = 100 }, @{ cfg = -4; e = 0 }, @{ cfg = $null; e = 50 }, @{ cfg = "x"; e = 50 })) {
+    $gantryCfg.feeder_rest_gap_ms = $case.cfg
+    $gx = Invoke-OneStart $false
+    $nz = @($gx.sleeps | Where-Object { $_ -ne 0 })
+    $okx = ($gx.frames.Count -eq 80) -and ([int]$gx.rest.feeder_gap_ms -eq $case.e)
+    if ($case.e -gt 0) { $okx = $okx -and ($nz.Count -eq 79) -and (@($nz | Where-Object { $_ -ne $case.e }).Count -eq 0) } else { $okx = $okx -and ($gx.sleeps.Count -eq 0) }
+    Check $okx "the start block clamps what it reads, so even an unclamped setting [$($case.cfg)] waits $($case.e) ms between frames"
+}
+$gantryCfg.Remove('feeder_rest_gap_ms')
+$g6 = Invoke-OneStart $false
+Check ([int]$g6.rest.feeder_gap_ms -eq 50 -and @($g6.sleeps | Where-Object { $_ -eq 50 }).Count -eq 79) "a setting that is absent from the config is the default: 50 ms"
+$gantryCfg.feeder_rest_gap_ms = 0
+$script:skipSleep = $false
+
+# (13c) the pause is really waited: 25 ms between the frames, measured on the loopback sender's stopwatch. Windows'
+# timer ticks about every 15.6 ms and a Sleep may return up to a tick early, so each interval need only reach gap - 16
+# and the mean must reach 80 % of the gap: enough to tell a wait from none, and not a measurement of the board's timing.
+$gantryCfg.feeder_rest_gap_ms = 25
+$tm = Invoke-OneStart $false
+$gaps = @(); for ($i = 1; $i -lt $tm.gstamps.Count; $i++) { $gaps += ($tm.gstamps[$i] - $tm.gstamps[$i - 1]) }
+$shortGaps = @($gaps | Where-Object { $_ -lt 9 })
+$gapStats = $gaps | Measure-Object -Minimum -Maximum -Average
+"INFO gap 25 ms asked, measured between frames: min $($gapStats.Minimum) ms, mean $([Math]::Round($gapStats.Average, 1)) ms, max $($gapStats.Maximum) ms"
+Check ($tm.gstamps.Count -eq 80 -and $gaps.Count -eq 79 -and $shortGaps.Count -eq 0 -and $gapStats.Average -ge 20) "gap 25: 79 intervals between consecutive frames, every one at least 9 ms and the mean at least 20 ms (a wait, with a tolerance for Windows' timer tick), 80 frames in all"
+Check (($tm.frames -join "|") -eq ($feeders -join "|")) "gap 25: the board still receives the same 80 rest frames, in order"
+$gantryCfg.feeder_rest_gap_ms = 0
+
+# (13d) the configuration: the default in the server's own gantry block is 50, and the loader takes a number only.
+$cfgAssign = @($top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$gantryCfg' })
+$loaderIfs = @($ast.FindAll({ param($n) $n -is $tIf -and $n.Clauses[0].Item1.Extent.Text -eq '$loaded.gantry' }, $true))
+Check ($cfgAssign.Count -eq 1 -and $loaderIfs.Count -eq 1) "the server has one gantry default block and one loader for the gantry section of machine-state.json"
+if ($cfgAssign.Count -eq 1 -and $loaderIfs.Count -eq 1) {
+    $cfgText = $cfgAssign[0].Right.Extent.Text
+    $loaderText = $loaderIfs[0].Extent.Text
+    function Get-LoadedGapFrom($loaded) {
+        $gantryCfg = & ([scriptblock]::Create($cfgText))
+        & ([scriptblock]::Create($loaderText))
+        return $gantryCfg.feeder_rest_gap_ms
+    }
+    function Get-LoadedGap([string]$json) { return (Get-LoadedGapFrom (ConvertFrom-Json $json)) }
+    $loadCases = @(
+        @{ j = '{"gantry":{"y2_connect_ratio":-1}}'; e = 50; w = "absent" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":0}}'; e = 0; w = "0" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":5}}'; e = 5; w = "5" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":12.6}}'; e = 13; w = "12.6" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":100}}'; e = 100; w = "100" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":250}}'; e = 100; w = "250" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":-3}}'; e = 0; w = "-3" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":1e300}}'; e = 100; w = "1e300" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":null}}'; e = 50; w = "null" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":true}}'; e = 50; w = "true" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":"35"}}'; e = 50; w = "a string" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":[5]}}'; e = 50; w = "an array" },
+        @{ j = '{"gantry":{"feeder_rest_gap_ms":12345678901234567890}}'; e = 100; w = "an integer past a long" }, @{ j = '{"gantry":{"feeder_rest_gap_ms":-12345678901234567890}}'; e = 0; w = "a negative integer past a long" }
+    )
+    $loadBad = @()
+    foreach ($lc in $loadCases) {
+        $got = Get-LoadedGap $lc.j
+        if (-not ($got -is [int] -and $got -eq $lc.e)) { $loadBad += ($lc.w + " gave [" + $got + "], wanted " + $lc.e) }
+    }
+    # Windows PowerShell 5.1's ConvertFrom-Json hands a fractional number back as a [decimal], and pwsh 7's as a
+    # [double]; an integer is an [int] or a [long]. The loader takes all four, so a JSON file gives the same gap on both.
+    $typed = @(
+        @{ v = [decimal]12.6; e = 13; w = "a decimal" }, @{ v = [decimal]250.5; e = 100; w = "a large decimal" }, @{ v = [decimal]-2.5; e = 0; w = "a negative decimal" },
+        @{ v = [int]7; e = 7; w = "an int" }, @{ v = [long]60; e = 60; w = "a long" }, @{ v = [long]9000000000; e = 100; w = "a long past int" }, @{ v = [double]33.4; e = 33; w = "a double" },
+        @{ v = [datetime]'2026-10-21'; e = 50; w = "a date" }
+    )
+    # pwsh 7 returns a JSON integer past a long as a System.Numerics.BigInteger.
+    $bigType = 'System.Numerics.BigInteger' -as [type]
+    if ($null -ne $bigType) {
+        $typed += @{ v = $bigType::Parse("12345678901234567890"); e = 100; w = "a big integer" }
+        $typed += @{ v = $bigType::Parse("-12345678901234567890"); e = 0; w = "a negative big integer" }
+        $typed += @{ v = $bigType::Parse("42"); e = 42; w = "a small big integer" }
+    }
+    $origCultureLoad = [System.Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        foreach ($cultureName in 'en-US', 'de-DE') {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo($cultureName)
+            foreach ($tc in $typed) {
+                $got = Get-LoadedGapFrom ([pscustomobject]@{ gantry = [pscustomobject]@{ feeder_rest_gap_ms = $tc.v } })
+                if (-not ($got -is [int] -and $got -eq $tc.e)) { $loadBad += ($tc.w + " (" + $cultureName + ") gave [" + $got + "], wanted " + $tc.e) }
+            }
+        }
+    } finally { [System.Threading.Thread]::CurrentThread.CurrentCulture = $origCultureLoad }
+    Check ($loadBad.Count -eq 0) "the loader: absent, null, true, a string or an array keep the default 50; a number of any type (int, long, double, decimal, big integer) is rounded and clamped to 0..100 ($($loadCases.Count + $typed.Count) cases)"
+    if ($loadBad.Count) { "      " + ($loadBad -join "; ") }
+    $defCfg = & ([scriptblock]::Create($cfgText))
+    Check ($defCfg.feeder_rest_gap_ms -is [int] -and $defCfg.feeder_rest_gap_ms -eq 50 -and $defCfg.zmc_lost_stops -eq $true) "the gantry default block carries feeder_rest_gap_ms = 50, and its other defaults are untouched (zmc_lost_stops stays true)"
+}
+
+Check ($comment.Contains('gantry.feeder_rest_gap_ms apart') -and $comment.Contains('0 is the old back-to-back burst') -and $comment.Contains('79 pauses between the feeder frames')) "the block's comment says the frames go gantry.feeder_rest_gap_ms apart, that 0 is the old burst, and what the pauses add to the start-up delay"
 
 $rx.Close()
 "failures: $fails"

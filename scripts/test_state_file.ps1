@@ -1,7 +1,8 @@
 ﻿# Offline test of the state file (production-cycle plan step 9): machine-state.json is written
 # atomically and only when its content changes, and the file written is the one the server reads back.
 #
-# It parses the server and takes the REAL Write-JsonAtomic, Save-MachineState and Test-JournalRate, the
+# It parses the server and takes the REAL Write-JsonAtomic, Save-MachineState, Test-JournalRate and the
+# loader's helper Get-FeederRestGapMs, the
 # REAL state they keep ($script:jsonAtomicBeforeSwap, $script:stateSaved), the REAL configuration the
 # file holds ($cal, $gantryCfg, $homingCfg, $headCfg, $motionCfg), and the REAL loader: the top-level
 # "if (Test-Path $stateFile)" block, run as text against the file written here. Get-MonoMs is a
@@ -52,7 +53,8 @@ $AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
 $FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
 $IfAst = [System.Management.Automation.Language.IfStatementAst]
 
-$wantFns = 'Write-JsonAtomic', 'Save-MachineState', 'Test-JournalRate'
+# Get-FeederRestGapMs is the loader's one helper: it reads gantry.feeder_rest_gap_ms through it.
+$wantFns = 'Write-JsonAtomic', 'Save-MachineState', 'Test-JournalRate', 'Get-FeederRestGapMs'
 $fnAsts = @($top | Where-Object { $_ -is $FuncAst -and $wantFns -contains $_.Name })
 $fnDefs = ($fnAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'script:jsonAtomicBeforeSwap', 'script:stateSaved'
@@ -67,7 +69,19 @@ function Check([bool]$ok, [string]$what) {
     $script:total++
     if ($ok) { "PASS $what" } else { "FAIL $what"; $script:fails++ }
 }
-Check ($errs.Count -eq 0 -and $fnAsts.Count -eq $wantFns.Count -and $stateAsts.Count -ge $stateNames.Count -and $null -ne $loaderIf) "found the server's three writers, their state, its configuration and the state-file loader"
+Check ($errs.Count -eq 0 -and $fnAsts.Count -eq $wantFns.Count -and $stateAsts.Count -ge $stateNames.Count -and $null -ne $loaderIf) "found the server's writers and the loader's helper, their state, its configuration and the state-file loader"
+# The loader calls Get-FeederRestGapMs, so the function must be defined before the loader runs at start-up. The test
+# defines it first for its own purposes; this pins the order in the server itself.
+$gapFnAst = @($fnAsts | Where-Object { $_.Name -eq 'Get-FeederRestGapMs' }) | Select-Object -First 1
+Check ($null -ne $gapFnAst -and $null -ne $loaderIf -and $gapFnAst.Extent.StartOffset -lt $loaderIf.Extent.StartOffset) "Get-FeederRestGapMs is defined before the state-file loader runs"
+# The saver this test replays is a replica of the server's, so pin the one entry the new check relies on: the
+# gantry section that Sync-Hardware-State saves is the live configuration, $gantryCfg, whole.
+$syncAst = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Sync-Hardware-State' }) | Select-Object -First 1
+$gantrySaved = @()
+if ($null -ne $syncAst) {
+    $gantrySaved = @($syncAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.HashtableAst] -and @($n.KeyValuePairs | Where-Object { $_.Item1.Extent.Text -eq 'gantry' -and $_.Item2.Extent.Text -eq '$gantryCfg' }).Count -gt 0 }, $true))
+}
+Check ($gantrySaved.Count -eq 1) "Sync-Hardware-State saves the gantry section as `$gantryCfg, whole, in one place (so the round trip below is of the server's own configuration)"
 if ($fails -gt 0) { exit 1 }
 
 $dir = Join-Path ([System.IO.Path]::GetTempPath()) ("statefile-" + [guid]::NewGuid().ToString("N"))
@@ -124,6 +138,7 @@ $script:jsonAtomicBeforeSwap = $null
 $script:stateSaved = @{ json = $null; mono = $null }
 $cal.pulses_per_mm_x = 123.25
 $gantryCfg.y2_connect_ratio = 77
+$gantryCfg.feeder_rest_gap_ms = 35
 $headCfg.pick_depth_mm = 12.5
 $wrote = Save-MachineState (New-SaveData)
 Check ($wrote -eq $true -and (Test-Path $stateFile)) "the first save writes the file"
@@ -133,9 +148,10 @@ $parsed = $null
 try { $parsed = [System.IO.File]::ReadAllText($stateFile) | ConvertFrom-Json } catch { $parsed = $null }
 Check ($null -ne $parsed -and [double]$parsed.calibration.pulses_per_mm_x -eq 123.25) "the file parses as JSON and holds the calibration"
 Check ($parsed.current_position.PSObject.Properties.Name -contains 'last_saved') "last_saved is in the file (it is written, only left out of the comparison)"
-$cal.pulses_per_mm_x = 1.0; $gantryCfg.y2_connect_ratio = 1; $headCfg.pick_depth_mm = 1.0
+$cal.pulses_per_mm_x = 1.0; $gantryCfg.y2_connect_ratio = 1; $gantryCfg.feeder_rest_gap_ms = 20; $headCfg.pick_depth_mm = 1.0
 $ml = Run-Loader
 Check ($ml -eq 'ok' -and $cal.pulses_per_mm_x -eq 123.25 -and $gantryCfg.y2_connect_ratio -eq 77 -and $headCfg.pick_depth_mm -eq 12.5) "the existing loader reads back what was saved, over values changed after the save"
+Check ($parsed.gantry.feeder_rest_gap_ms -eq 35 -and $gantryCfg.feeder_rest_gap_ms -eq 35 -and $gantryCfg.feeder_rest_gap_ms -is [int]) "the feeder rest gap is written to the file (35) and the loader reads it back as an int, over a different value (20)"
 
 # --- (2) a comma-decimal culture writes points, and reads back the same numbers -----------------------
 Remove-StateFiles

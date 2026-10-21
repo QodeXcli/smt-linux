@@ -3023,11 +3023,21 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
 
 ## 2026-10-21 (step 11) — server start sends RAPIDSTOP(2), WDOG=0 and every feeder's rest frame (owner's default; open for hamed)
 
+**Owner's answer, 2026-10-21 (decision 1 below).** The 80 feeder frames go *with a gap*, not back to back. He named no
+figure. The default taken for him is **50 ms**, set by `gantry.feeder_rest_gap_ms` in `machine-state.json` (a number,
+clamped to 0..100 when loaded; 0 is the old burst). 50 ms is the vendor's own interval between the frames of one feeder's
+stroke: the `间隔时间` column of the factory feeder file is 50 ms on 63 of its 64 configured lanes and 100 ms on one
+(`smt-migration/src/feeder.rs`, column 7 of `fdsj.txt`). It is also inside the 5 to 58 ms the vendor pauses at the other
+sites that pause between frames to one board (`docs/udp-protocol.md`: 5, 8, 38 and 58 ms). Neither figure was measured on
+the gantry board, and a solenoid's interval is not proof of the spacing the board needs between datagrams to different
+feeders. The rest of this entry is the step as first built and is otherwise unchanged.
+
 **What changed.**
 - **A server start sends frames it did not send before.** `Invoke-StartRestState` runs once, from the top level, after the
   first connection attempt and before `Sync-Hardware-State` and the HTTP listener. If the ZMC is connected, it reads
   `?WDOG` as found, sends `RAPIDSTOP(2)`, waits 300 ms, and sends `WDOG=0`. Then it sends `01<n>k` to the gantry board for
-  n = 1..80, whether or not the ZMC is connected, and sends a frame once more when its first send fails. Until now
+  n = 1..80, `gantry.feeder_rest_gap_ms` apart (50 ms by default, no pause after the last), whether or not the ZMC is
+  connected, and sends a frame once more when its first send fails. A stop's own rest frames are never delayed. Until now
   `WDOG=0` was sent only by `Disable-Drives`; `Enable-Drives` sends `WDOG=1`.
 - **One ZMC query more than the plan named.** The plan named `RAPIDSTOP(2)` and `WDOG=0`. The block also reads `?WDOG`
   before them, so that `server.start` records WDOG as found. Without that read, `wdog_at_start` would show the value after
@@ -3047,8 +3057,12 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
   is not sent this block.
 - **Start-up delay.** The block runs before the listener starts, so no HTTP request is served until it returns, the STOP
   door included. A connected block takes up to about 3.3 s when the ZMC answers none of its three calls (1000 ms each, and
-  the 300 ms wait). The extra connection attempt may add a ping of up to 300 ms and, when the ping answers, a
-  `ZMC_OpenEth` call.
+  the 300 ms wait), plus the 79 pauses between the feeder frames. Those are nominal figures: about 4 s at the default
+  50 ms, and at least 7.9 s at the 100 ms ceiling (`Start-Sleep` never returns early, and on Linux overshot by 0.6 to 6 %),
+  which is why the setting is clamped there. The extra connection attempt may add a ping of up to 300 ms and, when the
+  ping answers, a `ZMC_OpenEth` call. In all, about 7.6 s by nominal reckoning at the default and 11.5 s at the ceiling,
+  with the ZMC answering none of its calls. `Launch-SMT-Studio.ps1` waits 40 s for the server to answer. None of this was
+  measured on the machine PC.
 - **The journal.** `server.start` gains `wdog_cleared` (true only when `WDOG=0` returned 0) and `feeders_rested` (frames
   that left this PC, not frames a board received). `wdog_at_start` is now the as-found read when the block ran. The two
   new fields are `false` and `0` when the block did not run. No event kind was added. A nonzero return code from
@@ -3083,8 +3097,11 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
   vendor's stroke `k, q, k` (`docs/udp-protocol.md` 10.21), and the owner's stroke video has not been checked. If `k`
   energises a feeder, every server start energises all 80 feeders, and every rest frame in the server is wrong with it.
   This is the largest unmeasured assumption in the step.
-- **Burst not measured.** Whether the gantry board takes 80 datagrams back to back is not known. The vendor's recorded
-  bursts are twelve (`docs/udp-protocol.md`).
+- **Pacing not measured.** Whether the gantry board takes 80 datagrams 50 ms apart, or back to back (`feeder_rest_gap_ms`
+  0), is not known; the owner asked for a gap and the figure is a default. The vendor's recorded bursts are twelve, its
+  own spacing between the frames of one feeder is 50 ms (100 ms on one lane), and where it pauses elsewhere between
+  frames to one board it pauses 5 to 58 ms (`docs/udp-protocol.md`). Nothing acknowledges a frame, so a frame the board
+  drops at any gap is not seen.
 - **A restart is meant to stop a running machine.** Each server start sends `RAPIDSTOP(2)` and `WDOG=0` when the ZMC is
   connected, and sends the feeders to rest. That is the owner's default. Whether `RAPIDSTOP(2)` halts a move already under
   way is the unmeasured effect above, and a task-0 program is not stopped, so a restart during a run may not stop the
@@ -3100,7 +3117,11 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
   lifts: the effect of 106r is unproven.
 
 ### Decisions for hamed (not taken here)
-1. **Pacing of the 80 feeder frames.** They go back to back, with no pause. Whether the board takes them all is unmeasured.
+1. **Pacing of the 80 feeder frames.** ✓ *Answered 2026-10-21: with a gap.* He gave no figure, so 50 ms (the vendor's own
+   feeder interval) was chosen here and has not been confirmed by him. It is `gantry.feeder_rest_gap_ms`, clamped 0..100.
+   Whether the board takes the frames at that gap is unmeasured. To change it, stop the server and edit the figure in
+   `machine-state.json`'s `gantry` section: the server reads it once at start, and the key appears in the file after the
+   first save that follows this change.
 2. **The 300 ms wait.** It is the stop core's figure, and its reason is not recorded in the code. Keep it, or measure a
    shorter one.
 3. **A ZMC that comes up after the listener starts** is not sent the block. Run the block again on connection, or leave
@@ -3115,18 +3136,30 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
 7. **The date.** This entry is dated 2026-10-21, the day of the work.
 
 ### Tests
-- `scripts/test_server_start.ps1`: 54 of 54 under pwsh 7.4.6 on Linux, failures 0. It checks the block's placement and
+- `scripts/test_server_start.ps1`: 79 of 79 under pwsh 7.4.6 on Linux, failures 0. It checks the block's placement and
   text; the ZMC sequence and its guard; the 300 ms wait; the `?WDOG` read as found; the return codes of `?WDOG`,
   `RAPIDSTOP(2)` and `WDOG=0`; the feeder frames (80 when connected and when not, and a retry for each failed frame); the
   `-NoRelink` attempt, with no relink command before `RAPIDSTOP(2)`, and the default attempt, which does relink (so the
-  check can fail); the console line, run on the block's result; the journal fields; and the residual text.
+  check can fail); the console line, run on the block's result; the journal fields; and the residual text. For the gap
+  (the owner's answer): `Get-FeederRestGapMs` on its inputs, also under a comma-decimal culture; the exact interleaving
+  of frames and pauses, with 79 pauses and none after the last, one pause per feeder and not per retry, and the 300 ms wait
+  once and first; a gap of 0; the gap really waited (25 ms, on a stopwatch, with a tolerance for Windows' timer tick);
+  `Start-Sleep` in the test bound like the real cmdlet, so a seconds-for-milliseconds slip in the server fails; where the
+  helper, the config block, the loader and the start block sit in the file; and the config default and the loader, run
+  from the server's own text, on JSON and typed values (an int, a long, a double, a decimal, a big integer and a date,
+  because Windows PowerShell 5.1 returns a fraction as a decimal and pwsh 7 a huge integer as a big integer).
 - Mutation check: 32 deliberately broken copies of `webui-server.ps1`, each run through the same test. Every copy exits
   non-zero. 31 report a failure count; the one that calls `Disable-Drives` stops with an error, because the test does not
   load that function. The copies cover the call without `-NoRelink`, the relink ignoring `-NoRelink`, a missing `?WDOG`
   read, `WDOG=1`, `wdog_cleared` always true, the return code not cleared, no retry, 79 feeders, a 100 ms wait, a head or
   vacuum frame sent, output written from the block, a relink or a `RAPIDSTOP(2)` missing, ZMC frames when not connected,
   the console line's wording and its branches, the journal reading WDOG after the clear, the journal fields dropped, the
-  residuals softened or dropped, the feeder residual reworded to closed, and the step 11 narrowing line dropped.
+  residuals softened or dropped, the feeder residual reworded to closed, and the step 11 narrowing line dropped. The gap
+  change was checked the same way with copies (no pause, a pause after the last frame or one frame early, a pause per
+  retry, a wrong default or ceiling or floor, NaN or an infinity not caught, a rounding change, a culture-dependent parse,
+  the loader taking only some numeric types or any type or a raw cast, the setting ignored or not clamped at the call, a
+  seconds-for-milliseconds slip, the function defined after the loader, the start block moved above the config or the
+  loader, the gap not recorded, and the comment lines dropped): every copy fails the test.
 - `scripts/test_journal_store.py` and `scripts/test_journal_service.py`: exit 0 under python3 3.13, python3.8 and the
   cv4env Python 3.13.
 - `scripts/run_ps_tests.ps1` (every PowerShell test and every page test, under the suite lock): exit 0, 20 passed and 0

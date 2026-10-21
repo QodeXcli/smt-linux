@@ -890,6 +890,34 @@ check("... rebuilds machine|stops to the same total, and is a no-op the second t
       and js.reclassify(conn) == 0)
 conn.close()
 
+# The head reset's refusal when this PC cannot hear the boards' reports on UDP 6666
+# (webui-server.ps1, Invoke-HeadInit; production-cycle plan step 8). A rule that names it is a
+# classifier change: a row stored before it reads refusal_other until CLASSIFIER_VERSION goes up
+# and reclassify() runs, which is what this checks.
+HEAD_UNHEARD = ("The head reset cannot hear the boards' reports: UDP 6666 is not open on this PC "
+                "(Only one usage of each socket address is normally permitted). "
+                "Close the program that holds the port, then press Reset again.")
+check("the head reset's refusal for a held report port is head_reports_unheard, a refusal and a warning",
+      js.classify_refusal(HEAD_UNHEARD) == "head_reports_unheard"
+      and js.CAUSE_INFO["head_reports_unheard"][:2] == ("refusal", "warning"), js.classify_refusal(HEAD_UNHEARD))
+root = new_root("head-unheard")
+conn = opened(root)
+U = "e" * 32
+spool_file(root, "ps-20261019T060000Z-" + U + ".jsonl",
+           line("ps", U, 1, "server.start", T0, data={"pid": 9}),
+           line("ps", U, 2, "refusal", T0 + 1000, msg=HEAD_UNHEARD, route="/api/head/z-home", req=3))
+drain(conn, root)
+check("... stored as a refusal with that cause and the warning severity",
+      conn.execute("SELECT category, cause, severity FROM event WHERE kind='refusal' AND boot=?", (U,)).fetchone()
+      == ("refusal", "head_reports_unheard", "warning"))
+conn.execute("UPDATE event SET cause='refusal_other', severity='notice' WHERE kind='refusal' AND boot=?", (U,))
+conn.execute("UPDATE meta SET value='5' WHERE key='classifier_version'")
+check("... a row stored under version 5 reads refusal_other, and the version bump re-classifies it",
+      js.reclassify(conn) == 1
+      and conn.execute("SELECT cause, severity FROM event WHERE kind='refusal' AND boot=?", (U,)).fetchone()
+      == ("head_reports_unheard", "warning"))
+conn.close()
+
 # One STOP pressed during a homing cycle: the homing watch's software stop, then the homing
 # route's own safe state for the same press, which the server marks follows_stop. One stop.
 root = new_root("follows-stop")
@@ -953,7 +981,7 @@ conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
 js.reclassify(conn)
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 5)
+      and js.CLASSIFIER_VERSION == 6)
 conn.close()
 
 # ==========================================================================================
@@ -2247,7 +2275,13 @@ check("warning() fills what it is given and leaves the rest visible",
 doc = open(os.path.join(ROOT, "docs", "JOURNAL.md"), encoding="utf-8").read()
 missing = [k for k, *_ in js.EVENT_KINDS if "`" + k + "`" not in doc] + [c for c, *_ in js.CAUSES if "`" + c + "`" not in doc]
 check("docs/JOURNAL.md names every kind and cause", not missing, missing)
-RESIDUALS = ["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
+# The check above passes when a cause's name appears in prose alone (a renamed table row still
+# has the name in a paragraph). This one needs each cause's own row of the cause table, with its
+# kind, severity and title exactly as CAUSES has them, so a row that drifts from the code fails.
+doc_rows = set(line.strip() for line in doc.split("\n") if line.startswith("| `"))
+rows_wrong = [c for c, k, s, t in js.CAUSES if "| `%s` | `%s` | %s | %s |" % (c, k, s, t) not in doc_rows]
+check("docs/JOURNAL.md's cause table has each cause's row exactly as CAUSES states it", not rows_wrong, rows_wrong)
+RESIDUALS =["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
              "Z lifts or rotations"]
 for rel in ("journal_client.py", "journal_store.py", "scripts/test_journal_store.py", "scripts/gen_jalali_fixture.js",
             "scripts/test_event_log.ps1", "docs/JOURNAL.md"):

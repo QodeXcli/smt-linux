@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 5               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 6               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -375,6 +375,7 @@ CAUSES = [
     ("arm_not_taken", "refusal", "warning", "ARM یا ریست نگرفت"),
     ("zmc_down", "refusal", "warning", "کنترلر ZMC وصل نیست"),
     ("head_link", "refusal", "warning", "فرمان به برد هد نرسید"),
+    ("head_reports_unheard", "refusal", "warning", "گزارش‌های برد هد شنیده نمی‌شود، ریست هد شروع نشد"),
     ("lamp_link", "refusal", "warning", "فرمان چراغ دوربین نرسید"),
     ("gantry_not_delivered", "refusal", "warning", "فرمان به برد گانتری نرسید"),
     ("gantry_state", "refusal", "notice", "وضعیت گانتری اجازه نمی‌دهد"),
@@ -408,6 +409,7 @@ REFUSAL_RULES = [
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
     ("zmc_down", r"^ZMC not connected"),
     ("head_link", r"^Head board command not delivered"),
+    ("head_reports_unheard", r"^The head reset cannot hear the boards' reports"),
     ("lamp_link", r"^Camera lamp command not delivered"),
     ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),

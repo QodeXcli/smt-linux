@@ -788,6 +788,9 @@ $texts = @(
     # Production-cycle plan step 6 and 7 (review): the busy and purge refusals and the superseded
     # refusal. Their Persian entries name the STOP button rather than the E-Stop, so the E-Stop
     # assertion does not apply to them (the fifth element is $false).
+    # The head reset's refusal when this PC cannot hear the boards' reports on UDP 6666 (Invoke-HeadInit).
+    # It sends no frame, and its Persian entry names the port and the other program, not the E-Stop.
+    @("The head reset cannot hear the boards' reports: UDP 6666 is not open on this PC (Only one usage of each socket address is normally permitted). Close the program that holds the port, then press Reset again.", 'cannot hear the boards', $false),
     @("Busy: the gantry is parking. Only STOP is served until it finishes.", 'Busy: the gantry is parking', $false),
     @("Busy: the gantry is moving to the bottom camera. Only STOP is served until it finishes.", 'Busy: the gantry is moving to the bottom camera', $false),
     @("Busy: the gantry is purging. Only STOP is served until it finishes.", 'Busy: the gantry is purging', $false),
@@ -804,6 +807,7 @@ Check ($entries.Count -ge 40 -and $wrong.Count -eq 0) "the page shows its own Pe
 foreach ($w in $wrong) { "      not shown right: $w" }
 # The texts the server sets are the ones tried above.
 $srcText = [System.IO.File]::ReadAllText($serverPath)
+Check ($srcText.Contains("The head reset cannot hear the boards' reports: UDP ") -and $srcText.Contains('is not open on this PC (') -and $srcText.Contains('Close the program that holds the port, then press Reset again.')) "the server's head-reset refusal for a held report port has the text the page's REFUSAL_FA keys on"
 Check ($srcText.Contains('"ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving."') -and $srcText.Contains('"ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving."') -and $srcText.Contains('"ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again."') -and $srcText.Contains('"SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), "')) "... and they are the server's own texts"
 
 # =============================== 6. the source ===============================

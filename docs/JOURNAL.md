@@ -216,6 +216,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
 | `zmc_down` | `refusal` | warning | کنترلر ZMC وصل نیست |
 | `head_link` | `refusal` | warning | فرمان به برد هد نرسید |
+| `head_reports_unheard` | `refusal` | warning | گزارش‌های برد هد شنیده نمی‌شود، ریست هد شروع نشد |
 | `lamp_link` | `refusal` | warning | فرمان چراغ دوربین نرسید |
 | `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |
@@ -332,6 +333,17 @@ kept here so that their own text stays as it was:
   enters the safe state, under the conditions above, and that `safe_state` row is the stop.
 - *What the server records*, the `frames_sent` bullet: the order is the stop core's, the board
   frames first and then the ZMC's, and the homing watch's own `RAPIDSTOP(2)` is gone.
+
+The head reset's refusal when this PC cannot hear the boards (production-cycle plan step 8,
+`CLASSIFIER_VERSION` 6). `head_reports_unheard` is the head reset's refusal, given before any frame
+is sent, because the UDP 6666 listener that takes the boards' reports cannot open on this PC
+(another program holds the port). It is a warning, since the operator has to close that program
+before a reset can run. It has a cause of its own rather than `head_link`: no frame to the head
+board was refused, and `head_link` is the group that holds those. Before version 6 this text fell
+to `refusal_other`, and the store's own check (`scripts/test_journal_store.py`) failed on it. The
+cause, its Persian title and its severity are this change's choice and not a decision the owner has
+taken; a change to any of them is one row of `CAUSES` and one rule in `REFUSAL_RULES`, and bumps the
+version again. Rows stored under an earlier version are re-classified at the next start.
 
 ## Where the data lives
 

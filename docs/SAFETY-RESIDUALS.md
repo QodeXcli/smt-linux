@@ -3628,3 +3628,170 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
 - The measurement has not been run against a lift on the machine, so the head board's answer to a timed stroke is unobserved, and its sign convention is unknown.
 - The timing model waits on hamed's measurement and on cycle.json (step 15).
 - Jog, and the datum and home routes: return-code checks and arrival read-back, as in step 12.
+
+## 2026-10-21 (step 15) — feeder positions, pick and place depths, the board surface, tips, packages and the reject station are data the server owns in feeders.json and cycle.json; every depth is commanded, not measured, and the Z timing model can be set from an operator's figure, live (open for hamed)
+
+**What changed.**
+- **Two files the server owns.** `feeders.json` (80 feeder records) and `cycle.json` (Z timing, tips, board touch points, packages, the
+  reject station, the cycle settings) are written only by the `/api/feeder/*` and `/api/cycle/*` routes. Both are gitignored. A file
+  that is unreadable, a version this server does not read, or missing while a `.bak` or a temporary copy is beside it, is refused and
+  never replaced (`Read-DataFile`). Every field is checked before a write; a write is atomic and keeps the previous file as `.bak`.
+  The schema, the routes and the refusal codes are in `docs/CYCLE-DATA.md`.
+- **Feeders.** `/api/feeder/teach` records the feeder's position from the ZMC now (`?DPOS`), with the datum it was taught under. It
+  goes through the Test-GantryReady rule (`Get-GantryReadyProblem`: ARM, the ZMC, the gantry enabled, a datum, a `corner_manual` datum
+  refused while switch homing is available, the axes idle, no unjudged move) and the soft limits. `/api/feeder/depth` records a
+  pick depth from the nozzle's commanded depth, referred to the reference nozzle through its tip delta. It needs no ARM and moves
+  nothing, but it is gated: the feeder must be taught; the gantry must be settled and not off target; the nozzle must be over the
+  pocket within 1.0 mm **by the server's belief** of its place (the gantry counter plus the calibration's top link and offset); the
+  head must not have restarted; the nozzle must not be in, or holding, a Z move; its height must be known, below home and within
+  `z_max_down_mm`; and it must have a tip delta. With no calibration that gives the nozzle's place, no depth is recorded. `/api/feeder/set` sets the pocket angle, interval (10..500 ms, legacy default 50), settle, kind, advance and enabled.
+  `/api/feeder/visit` moves the top camera over a taught pocket through `Start-GantryMoveTo`, with its gates and the step-13 travel
+  allowance. It is the only motion in this step.
+- **The board surface.** `/api/cycle/board-touch` records a touch point: the nozzle's place (G + top_link + offset, from
+  `nozzle-calibration.json`), its commanded depth, the datum and whether the offset is measured. The surface is a least-squares plane
+  through the points, each referred with its nozzle's tip delta; a target is inside the touched area when it is within 3 mm of their
+  convex hull. `/api/cycle/board-clear` removes the points and keeps everything else.
+- **Tips.** `/api/cycle/tip` sets nozzle n's delta from C6's bottom focus (both nozzles calibrated, converted from steps to mm with
+  `z_pulses_per_mm`) or from a touch pair (the same spot within 1 mm). The reference nozzle is zero.
+- **Packages and the reject station.** Five nominal thicknesses (0201 0.23, 0402 0.35, 0603 0.45, 0805 0.6, 1206 0.6 mm) until a
+  measured one is set. `/api/cycle/reject/set-here` records the reject station at the gantry's point under the same gates as a teach;
+  `/api/cycle/reject/drop-depth` sets its drop depth, up to `z_max_down_mm`.
+- **The Z timing model.** `/api/cycle/z-timing/set` writes `base_ms` and `ms_per_mm` as `source: measured` and changes the model that
+  Move-NozzleZ's busy windows use from the next Z move on. The figures are the operator's; this server measured nothing here.
+- **Cycle settings.** `/api/cycle/set` sets the blow time, the pick and place dwells, the hover, the placement press, the pick bite and
+  the console flag. **Blow cannot be switched on**: `blow_enabled` true is refused with `blow_polarity_unproven`.
+- **Start-up.** cycle.json is read once and its Z timing model replaces the built-in one. An unreadable cycle.json keeps the built-in
+  model (`assumed`); an unreadable feeders.json means no feeder is used. Both are journalled as `config.file_unreadable`.
+- **Park, shown and not resolved.** `machine-state.json` gives park X 560, Y 94.2 mm, and the code default is 557.0, 118.1 mm.
+  `/api/cycle/data` shows both and the value in use (the file's, as before). Nothing chooses between them.
+- **The journal.** `journal_store.py`: `CLASSIFIER_VERSION` 12; the new event kind `feeder.taught` (config, info, a Persian title); the
+  cause `cycle_data` (a refusal of this step's own checks), which is the first refusal rule (`^Cycle data refused`). Every write route
+  records `config.changed`; teaching also records `feeder.taught`. `journal_service.py` watches `feeders.json` and `cycle.json`.
+  `docs/JOURNAL.md` has the tables.
+- **The page's refusal texts.** `webui/index.html`'s `REFUSAL_CODE_FA` has one Persian sentence for each of the 43 codes that the step-15
+  section and its routes can answer with (test (24) of `scripts/test_cycle_data.ps1` checks it). Text only: no card, button or form uses
+  them yet (step 16).
+- **`.gitignore`.** `/feeders.json`, `/cycle.json`, `/run-plan.json`, `/run-state.json`, their `.bak` copies and the temporary copies.
+
+**Found while building.** (found by the tests, fixed in this step)
+1. Under PowerShell 7, `ConvertFrom-Json` turns an ISO-8601 text into a `DateTime`, so the server refused its own `cycle.json` and
+   `feeders.json` on read-back ("taught_at is not a text"). Fixed: the times are kept as the `o` text the server wrote (`ConvertTo-CycleStored`),
+   and the text check accepts a `DateTime`. Windows PowerShell 5.1 keeps the text, so the fix is the same on both shells.
+2. An empty JSON object (`"tips": {}`) gives `PSObject.Properties.Name` one `$null` name, which was read as a key `''` and refused a
+   fresh `cycle.json`. Fixed: `Get-CycleKeys` at every key read.
+3. `scripts/test_page_board_reports.mjs` failed on six step-15 codes that the server writes as literals (`calibration_frame`,
+   `calibration_missing`, `calibration_unreadable`, `gantry_position_unread`, `offset_missing`, `top_link_missing`). The check is an existing
+   one and was not changed; the fix is the `REFUSAL_CODE_FA` entries above (extended to 43 codes in review, see below), as step 13 did for its codes.
+4. `scripts/test_journal_store.py` pinned `CLASSIFIER_VERSION` at 11 and a reclassification check expected "11", and `docs/JOURNAL.md`
+   lacked the two new kinds. Both fixed: the pins are 12 and the tables have the rows.
+
+**Found in review, and fixed in this step.**
+1. A package, reject, tip or board-point field with no default was read as 0 when it was absent. Now it is refused, and the sentence names
+   the field (`Test-CycleRequired`).
+2. A field the server does not know was dropped on read, so a hand edit with a misspelt name was lost on the next write without a word.
+   Now it is refused, at file level and in every section.
+3. A key not written as the server writes it (`"03"`, `"02"`) was accepted and renamed. Now it is refused.
+4. A file's `blow.enabled: true` was switched off on read. Now it is refused with its reason, and the operator sets it to false by hand.
+5. A change the reader would not read back is now refused before the save (`readback_refused`). Test (18): a pick depth of 92 mm, from a
+   tip delta of -50 mm, is outside the reader's ±50 mm, and nothing is written.
+6. A feeder depth needed no pocket check and no taught feeder before it was recorded (and an untaught feeder got a record of its own). It
+   now needs the pocket within 1.0 mm by belief, a taught feeder, a settled gantry not off target, a head that has not restarted, and a
+   nozzle that is neither in nor holding a Z move (`Get-NozzleWorkGate`, `Get-GantrySettledProblem`).
+7. The Persian sentences covered 32 codes. The step-15 section and its routes answer with 43. Test (24) reads the codes and checks each one.
+8. Choice words (`touch`, `bottom_focus`, `pneumatic`, `unknown`, `before_pick`, `after_pick`) were not exact in a file. Now they are; the
+   routes still accept them in any case.
+
+**Deviations from the plan.**
+1. A board point carries two fields the plan did not list: `datum_id` (the datum it was touched under) and `offset_measured`.
+2. Bottom focus is converted from focus steps to mm with `z_pulses_per_mm` before it is stored; the plan wrote the difference of steps.
+3. `Get-PickDepth` and `Get-PlaceDepth` are pure functions with tests, and no route calls them yet. The routes that write them are the
+   executor's (later steps). They also take the cycle data and the depth limit as arguments (`Get-PickDepth($feeder, $n, $cycle, $zMax)`,
+   `Get-PlaceDepth($n, $x, $y, $pkg, $cycle, $zMax, $datumId)`), where the plan wrote `Get-PickDepth($f, $n)` and `Get-PlaceDepth($n, $x, $y, $pkg)`,
+   so that the arithmetic is tested on objects, with no file and no machine.
+4. Blow may be stored as off and is refused on. The plan allowed the file to say `enabled: false` only, and did not say what a route
+   does with `true`; it is refused.
+5. The Z timing model from a measurement is typed in by the operator from the step-13 measurement. The server did not measure it.
+6. Every mutating route is a POST. A GET to one is a 404.
+7. The `REFUSAL_CODE_FA` entries are on the page, which the plan puts in step 16. They were required by an existing check (see Found, 3).
+8. The plan's line numbers for the park and the teach gate are stale (the park defaults are at 2717-2718, the gate is `Get-GantryReadyProblem`).
+9. The pocket check (1.0 mm, by belief) is not in the plan. It makes a feeder depth need a calibration with a top link and offsets, so no
+   depth can be recorded before the calibration exists.
+
+**⚠ Residuals as built.**
+- **⚠ Every pick and place depth is a commanded depth, not a measured one.** The head board acknowledges nothing, so a stored depth is
+  the depth this server sent. A feeder's pick depth is recorded at the moment the operator presses record. The server refuses unless the
+  nozzle is within 1.0 mm of the pocket **by its own belief** of the nozzle's place (the gantry counter plus the calibration's top link and
+  offset). That is a tolerance on a belief, **not a sensor**: nothing sees the part, the tip or the pocket, and the check is only as good as
+  the counter, the calibration and the offsets it adds. A nozzle 0.9 mm off the pocket passes.
+- **⚠ The Z timing model written by `/api/cycle/z-timing/set` is the operator's figure, and it is live.** A too-small `ms_per_mm` or
+  `base_ms` lets a nozzle be counted as up sooner than it is, and the travel allowance is only as good as that count. Nothing checks
+  the figure against the step-13 measurement that produced it.
+- **⚠ The board surface and the touched area are a model.** A plane through the touch points, with a target accepted inside their hull
+  plus 3 mm. Nothing checks what lies under a placement, and no executor uses the surface yet.
+- **⚠ The feeder visit moves the gantry.** It is the only motion in this step. It takes the gantry's gates and the step-13 travel
+  allowance, and nothing checks the feeder or the board under the top camera's path beyond those. The soft limits are the host's
+  own: no controller or drive enforces a travel limit, so a soft limit that is wrong is not caught by anything else.
+- **⚠ The reject station is a recorded point with a drop depth.** Nothing checks that a bin is under it.
+- **⚠ Blow is not switchable.** The blow valve's polarity is unproven, so `blow.enabled` stays false and `/api/cycle/set` refuses true.
+- **⚠ The park position is two values, and the file's is in use.** Shown, not resolved. Until the owner decides, a park move goes to
+  560, 94.2 mm, and the code default is 557.0, 118.1 mm.
+- **Teaching reads the gantry and trusts the operator's word for the pocket.** The position is `?DPOS` converted to mm, soft-limit
+  checked, and recorded under the current datum. The top camera centred on the pocket is the operator's judgement.
+- **A datum mismatch is shown, not refused.** Points and feeders taught under another datum are kept and counted. Decision 1.
+- **Nothing reads most of the stored values yet.** `r_timing`, the placement press, the pick bite, the hover, the dwells, the pocket angle,
+  the interval, the settle, kind, advance and enabled are stored and checked, and no executor uses them.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to reach all
+  three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit;
+  the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards acknowledge nothing, so a Z height is a
+  belief. The effect of 106r on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. A datum mismatch: shown and kept (as built), or refused for a placement target and a teach?
+2. Bottom focus: a tip delta from focus needs both nozzles calibrated (as built). Accept a single calibrated nozzle with its reference?
+3. Blow: refused on (as built). Its polarity is the open question (docs/udp-protocol.md §10.30).
+4. Teach: ARM and the Test-GantryReady rule (as built), including the refusal of a `corner_manual` datum while switch homing is available.
+5. A pick depth: no ARM, but gated (as built). Confirm, since the depth is recorded with the nozzle at its height belief and over the pocket by belief.
+6. The two extra point fields, `datum_id` and `offset_measured` (as built).
+7. Every mutating route is a POST (as built).
+8. Teaching writes both `config.changed` and `feeder.taught` (as built).
+9. The park position: which value stands, the file's 560, 94.2 mm or the code default 557.0, 118.1 mm? Shown, not resolved.
+10. The Z timing model from a measurement: written live (as built). Should a change to it wait for a Reset or for ARM, and should the figure come from
+    the server's own measurement of the step-13 strokes rather than typed in?
+11. The pocket tolerance: 1.0 mm by belief (as built, `$cycleReachMm`). Is 1.0 mm the figure, and should a calibration be required first (as built)?
+12. Required fields have no default (as built): a missing package thickness, tip delta, reject position or board-point field is refused.
+13. Unknown and non-canonical keys are refused, not dropped or renamed (as built).
+14. The depth route syncs the hardware state first (as built), as teach and board-touch do.
+
+### Tests
+- `scripts/test_cycle_data.ps1` (new): 208 checks, 0 failures, exit 0, under pwsh 7.4.6 on Linux and the fa-IR culture. It covers the plane
+  fit and hull, a target outside the touched area, the tip arithmetic in both directions, missing inputs as codes, a depth over
+  `z_max_down_mm`, the teach gates, the stored `datum_id`, an interrupted atomic write leaving the old file, a torn file refused and
+  left byte-identical, NaN and infinity refused, the route wiring, the park report, the Z timing model at start-up, the package and
+  reject routes, the board touch pair, the focus refusal, and the journal kinds and rule order. The review added (15) to (24): required
+  fields, unknown and non-canonical keys, the blow switch in a file, case-sensitive choice words, the read-back refusal, the depth gates
+  (head restart, busy window, unconfirmed hold, gantry moving, a pending move, off target across depth, teach, touch and reject), the
+  pocket tolerance, the absolute positions, the defaults and nominal thicknesses, the GET-only views, and the Persian sentence for each code.
+- Mutation check, 14 mutants of the step-15 code (sign of the top link and of the tip, the missing `.bak` seed, the culture of the
+  number format and parse, the interval and 1206 defaults, the visit's Y, the Y scale, the missing `.bak` on write, the rule order, the
+  teach's soft limit, the place margin): each is killed by `test_cycle_data.ps1`, which exits 1 for every one of them. The four that
+  survived the review's first pass (M1 and M6, the top-link X sign; M7, the interval default; M8, the 1206 nominal; M9, the visit's Y; M10,
+  the Y scale) are killed now. M5 stops the script part-way (its checks after the culture parse fail first), and it still exits 1.
+- `scripts/test_page_board_reports.mjs`: 57 PASS, 0 failures, after the `REFUSAL_CODE_FA` entries (Found, 3), and after the sentences the
+  review added for the step-15 codes that had none (test (24) of `test_cycle_data.ps1` checks every one).
+- Full suite `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 under Linux: 25 passed, 0 failed, 0 not run,
+  exit 0 (the baseline was 24; the one added is `test_cycle_data.ps1`). The first run of this step had one failure, the page check in
+  Found, 3; the rerun after the page change passed.
+- `scripts/test_journal_store.py` (276 PASS lines, 0 FAIL) and `scripts/test_journal_service.py` (166 PASS lines, 0 FAIL), each under python3.8
+  (3.8.20), python3 (3.13.16) and the OpenCV environment's interpreter (3.13.16). The store test has the `cycle_data` rule-order and
+  classification checks, and the archive now checks `feeders.json` and `cycle.json` and their `.bak` copies.
+- A diff check: `webui-server.ps1` has no removed line (five hunks, all insertions: 1,486 lines added and none changed), so the 106r comment and every other
+  existing check are unchanged. The added code uses none of the Windows PowerShell 5.1 exclusions (`??`, ternary, `-AsHashtable`,
+  `-Parallel`, `Join-String`, `&&`, `||`).
+
+**Not yet.**
+- Nothing has been run on the machine. The suites use stubs, simulators and loopback.
+- Windows PowerShell 5.1 has not been run; the suites ran under pwsh 7.4.6 on Linux.
+- The page (step 16): no card, button or form calls these routes.
+- The executor and the run plan (later steps): nothing moves a nozzle to a feeder or a board point from these files.
+  `Get-PickDepth` and `Get-PlaceDepth` are unused by any route.
+- Blow on, a measured Z height, racking detection, travel limits enforced by a controller or drive, and the effect of 106r on a Z lift.

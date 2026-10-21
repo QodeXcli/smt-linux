@@ -24,6 +24,10 @@ $jobFile = Join-Path $scriptDir "job.json"
 $prodLogFile = Join-Path $scriptDir "production-log.jsonl"
 $prodCountFile = Join-Path $scriptDir "production-counters.json"
 $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
+# The production-cycle data (plan step 15, docs/CYCLE-DATA.md): feeders.json and cycle.json beside machine-state.json.
+# Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
+$feedersFile = Join-Path $scriptDir "feeders.json"
+$cycleFile = Join-Path $scriptDir "cycle.json"
 
 # ---------------------------------------------------------------------------------------
 # The journal: what this server did, appended line by line to a spool file that
@@ -2994,6 +2998,10 @@ function Get-AxisStatusText($st) {
 }
 
 # How the load went, for the journal's server.start: ok | missing | unreadable: <why>.
+# The park position as the code gives it, kept apart from the machine-state.json value read at load: the park report
+# (Get-ParkReport) shows both and resolves neither (plan step 15). $parkFileValue stays $null unless the file gives one.
+$parkCodeDefault = [ordered]@{ x_mm = [double]$gantryCfg.park_x_mm; y_mm = [double]$gantryCfg.park_y_mm }
+$parkFileValue = $null
 $machineStateLoad = "missing"
 if (Test-Path $stateFile) {
     try {
@@ -3008,6 +3016,7 @@ if (Test-Path $stateFile) {
             if ($loaded.gantry.zmc_lost_stops -is [bool] -and -not $loaded.gantry.zmc_lost_stops) { $gantryCfg.zmc_lost_stops = $false }
             if ($null -ne $loaded.gantry.park_x_mm) { $gantryCfg.park_x_mm = [double]$loaded.gantry.park_x_mm }
             if ($null -ne $loaded.gantry.park_y_mm) { $gantryCfg.park_y_mm = [double]$loaded.gantry.park_y_mm }
+            if ($null -ne $loaded.gantry.park_x_mm -and $null -ne $loaded.gantry.park_y_mm) { $parkFileValue = [ordered]@{ x_mm = [double]$loaded.gantry.park_x_mm; y_mm = [double]$loaded.gantry.park_y_mm } }
             foreach ($k in 'mark_x_mm', 'mark_y_mm', 'cam_xx', 'cam_xy', 'cam_yx', 'cam_yy', 'bcam_xx', 'bcam_xy', 'bcam_yx', 'bcam_yy') {
                 if ($null -ne $loaded.gantry.$k) { $gantryCfg[$k] = [double]$loaded.gantry.$k }
             }
@@ -3329,6 +3338,1395 @@ function Write-CalibFile($data) {
         Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
         return $msg
     }
+}
+
+# ---- Production-cycle data (plan step 15, 2026-10-21): feeders, pick depths, the board surface, tips, packages, the reject station ----
+# The server owns this data, in feeders.json and cycle.json beside machine-state.json. Both are machine data and are gitignored.
+# docs/CYCLE-DATA.md has the schema, the routes and the refusal codes. The conventions every function below uses:
+#  - A depth is millimetres BELOW home, positive down (the head's own convention, /api/head/z-to). It is a COMMANDED depth:
+#    the head board acknowledges nothing, so a stored depth is what this server sent, not where a lift is.
+#  - A tip delta, delta_n, is the depth nozzle n reaches a contact point at, minus the depth the reference nozzle reaches the
+#    same point at: delta_n = D_n - D_ref. A longer tip touches shallower, so its delta is negative. C6's focus depths follow the
+#    same definition: delta_n = (focus_n - focus_ref) / z_pulses_per_mm.
+#  - A depth referred to the reference nozzle (a feeder's pick depth, the board's surface) is the depth the reference nozzle
+#    would reach: ref = D_n - delta_n, and the depth for nozzle n is D_n = ref + delta_n.
+#  - A missing or unusable input is a problem code, never a number. A route's text is read with the invariant culture, and a
+#    NaN, an infinity or a value outside its bound is refused before anything is written.
+# Every pure function returns @{ mm; problem; why }: problem is a code ('' when there is a number), why is the sentence to show.
+# ⚠ Residuals, restated where a function records or works out a depth: the E-stop is single-channel and needs a person, and it
+# is the only stop known to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected;
+# the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head board's Z
+# lifts (the effect of 106r is unproven). Nothing in this section is a safety function, and no depth here is a measurement of
+# a lift. Only the feeder visit moves anything, and it does so through Start-GantryMoveTo, with that function's gates.
+
+# The feeders the machine has (the vendor's 80), the touch points the board surface keeps, and the distance within which two
+# touches count as the same spot. $cycleReachMm is the distance within which a nozzle counts as over a feeder's pocket when its
+# pick depth is recorded: a stated tolerance on the server's own belief of where the nozzle is (the gantry counter, plus the
+# calibration's offsets). It is not a sensor and it sees nothing; it refuses a depth recorded with the nozzle plainly off the pocket.
+$cycleFeederCount = 80
+$cycleBoardMax = 200
+$cycleTouchPairMm = 1.0
+$cycleReachMm = 1.0
+# The file state the server loaded at start-up (its problem text, '' when cycle.json was read). Read by Get-CycleView.
+$script:cycleLoadProblem = ""
+$script:feedersLoadProblem = ""
+
+# The nominal thickness of each package, in mm, until the operator measures it (/api/cycle/package).
+function Get-CyclePackageNominal {
+    return [ordered]@{ '0201' = 0.23; '0402' = 0.35; '0603' = 0.45; '0805' = 0.6; '1206' = 0.6 }
+}
+
+# A feeder record as it is when nothing is known about the feeder yet. Taught fields are null until the operator teaches them.
+function New-FeederRecord {
+    return [ordered]@{
+        x_mm = $null; y_mm = $null; xy_source = $null; datum_source = $null; datum_id = $null; taught_at = $null
+        pocket_angle_deg = 0.0; pocket_angle_source = 'assumed'
+        pick_depth_mm = $null; depth_source = $null; depth_nozzle = $null; depth_delta_mm = $null; depth_at = $null
+        interval_ms = 50; interval_source = 'legacy'
+        tape_settle_ms = 50; tape_settle_source = 'assumed'
+        kind = 'unknown'
+        advance = 'before_pick'; advance_source = 'assumed'
+        enabled = $true
+    }
+}
+
+# cycle.json as it is when the file does not exist yet, and the value every missing field is read as.
+function New-CycleDefaults {
+    $nominal = Get-CyclePackageNominal
+    $pk = [ordered]@{}
+    foreach ($k in $nominal.Keys) { $pk[$k] = [ordered]@{ thickness_mm = [double]$nominal[$k]; source = 'nominal' } }
+    return [ordered]@{
+        version = 1
+        z_timing = [ordered]@{ base_ms = 300.0; ms_per_mm = 100.0; source = 'assumed' }
+        r_timing = [ordered]@{ base_ms = 300.0; ms_per_deg = 3.0; source = 'assumed' }
+        ref_nozzle = 1
+        tips = [ordered]@{}
+        board = [ordered]@{ margin_mm = 3.0; points = @() }
+        packages = $pk
+        place_press_mm = [ordered]@{ mm = 0.0; source = 'assumed' }
+        pick_bite_mm = [ordered]@{ mm = 0.0; source = 'assumed' }
+        hover_mm = [ordered]@{ mm = 5.0; source = 'assumed' }
+        dwell = [ordered]@{ pick_ms = 0; place_ms = 0; source = 'vendor' }
+        blow = [ordered]@{ enabled = $false; ms = 120; source = 'assumed' }
+        reject = $null
+        head_reset_keeps_held = $false
+        console_presence_pause = $true
+        first_run_done = [ordered]@{ air = $false; pick_to_reject = $false; production = $false }
+    }
+}
+
+# --- reading and checking values -----------------------------------------------------------------------------------------
+
+# True when $obj (a parsed JSON object or an ordered dictionary) has the property or key $name.
+function Test-CycleHas($obj, [string]$name) {
+    if ($null -eq $obj) { return $false }
+    if ($obj -is [System.Collections.IDictionary]) { return $obj.Contains($name) }
+    return ($null -ne $obj.PSObject.Properties[$name])
+}
+
+# The value of property or key $name of $obj (null when it is not there).
+function Get-CycleValue($obj, [string]$name) {
+    if (-not (Test-CycleHas $obj $name)) { return $null }
+    if ($obj -is [System.Collections.IDictionary]) { return $obj[$name] }
+    return $obj.PSObject.Properties[$name].Value
+}
+
+# A number a file or a route sent: a JSON number (not text, not a boolean), finite, and within [$min, $max].
+function Test-CycleNumber($v, [double]$min, [double]$max) {
+    if (-not (Test-FiniteNumber $v 1e9)) { return $false }
+    $d = [double]$v
+    return ($d -ge $min -and $d -le $max)
+}
+
+# A whole number a file sent: a number in range with no fraction.
+function Test-CycleInteger($v, [double]$min, [double]$max) {
+    if (-not (Test-CycleNumber $v $min $max)) { return $false }
+    return ([Math]::Floor([double]$v) -eq [double]$v)
+}
+
+# Shows a number in the messages, with the invariant culture (a Persian-locale PC writes 12.5 as 12.5, not 12,5).
+function Format-CycleNum($v) {
+    if ($null -eq $v) { return "none" }
+    return ([double]$v).ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# A text or a time as cycle.json holds it. ConvertFrom-Json turns an ISO-8601 text into a DateTime under PowerShell 7 (and not under
+# 5.1), so a time read back can arrive as a DateTime. It is kept as the "o" text this server wrote (UTC, invariant culture), so the
+# same file reads the same on both shells, and the text checks see text.
+function ConvertTo-CycleStored($v) {
+    if ($v -is [datetime]) { return ([datetime]$v).ToUniversalTime().ToString("o", [System.Globalization.CultureInfo]::InvariantCulture) }
+    return $v
+}
+
+# The key names of a parsed object or an ordered dictionary, as strings. An empty JSON object has none: PSObject.Properties.Name
+# gives one $null for it, which read as a key of '' and refused a fresh cycle.json (its "tips": {}).
+function Get-CycleKeys($obj) {
+    $out = New-Object System.Collections.ArrayList
+    if ($obj -is [System.Collections.IDictionary]) { foreach ($k in $obj.Keys) { [void]$out.Add([string]$k) } }
+    elseif ($null -ne $obj) { foreach ($p in $obj.PSObject.Properties) { [void]$out.Add([string]$p.Name) } }
+    return ,@($out.ToArray())
+}
+
+# Echoes a route's text in a message, bounded and without control characters.
+function Limit-CycleText($t) {
+    $s = ([string]$t) -replace '[\x00-\x1F]', ' '
+    if ($s.Length -gt 24) { $s = $s.Substring(0, 24) + "..." }
+    return $s
+}
+
+# Reads a route's number: finite, within [$min, $max], parsed with the invariant culture. Returns @{ ok; value; why }.
+# Text such as NaN, Infinity or -Infinity parses as a number in .NET, so it is refused here by name.
+function Read-CycleNumber([string]$text, [double]$min, [double]$max, [string]$name) {
+    $r = @{ ok = $false; value = 0.0; why = "" }
+    $t = ([string]$text).Trim()
+    $d = 0.0
+    $parsed = $false
+    if ($t -ne "") { $parsed = [double]::TryParse($t, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) }
+    if (-not $parsed) { $r.why = ($name + " must be a number, not '" + (Limit-CycleText $text) + "'"); return $r }
+    if ([double]::IsNaN($d) -or [double]::IsInfinity($d)) { $r.why = ($name + " must be a finite number, not " + (Format-CycleNum $d)); return $r }
+    if ($d -lt $min -or $d -gt $max) { $r.why = ($name + " must be from " + (Format-CycleNum $min) + " to " + (Format-CycleNum $max) + ", not " + (Format-CycleNum $d)); return $r }
+    $r.ok = $true
+    $r.value = $d
+    return $r
+}
+
+# Reads a route's whole number, the same way.
+function Read-CycleInteger([string]$text, [double]$min, [double]$max, [string]$name) {
+    $r = Read-CycleNumber $text $min $max $name
+    if ($r.ok -and [Math]::Floor($r.value) -ne $r.value) {
+        $r.ok = $false
+        $r.why = ($name + " must be a whole number, not " + (Format-CycleNum $r.value))
+    }
+    return $r
+}
+
+# Reads a route's yes or no: true, false, 1 or 0 (any case). Returns @{ ok; value; why }.
+function Read-CycleBool([string]$text, [string]$name) {
+    $t = ([string]$text).Trim().ToLowerInvariant()
+    if ($t -eq "true" -or $t -eq "1") { return @{ ok = $true; value = $true; why = "" } }
+    if ($t -eq "false" -or $t -eq "0") { return @{ ok = $true; value = $false; why = "" } }
+    return @{ ok = $false; value = $false; why = ($name + " must be true or false, not '" + (Limit-CycleText $text) + "'") }
+}
+
+# A feeder or a nozzle key of a file's map: the whole number in [$min, $max] as an int, or $null.
+function ConvertTo-CycleIndex([string]$key, [int]$min, [int]$max) {
+    $n = 0
+    if (-not [int]::TryParse($key, [System.Globalization.NumberStyles]::Integer, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$n)) { return $null }
+    if ($n -lt $min -or $n -gt $max) { return $null }
+    return $n
+}
+
+# One field of a file's object, when it is there: '' when it is absent (its default applies) or valid, else the sentence.
+# $kind is number, integer, bool, text or object. A null is valid only when $nullable.
+function Test-CycleField($obj, [string]$name, [string]$kind, [double]$min = 0, [double]$max = 0, [bool]$nullable = $false) {
+    if (-not (Test-CycleHas $obj $name)) { return "" }
+    $v = Get-CycleValue $obj $name
+    if ($null -eq $v) { if ($nullable) { return "" }; return ($name + " is null") }
+    $ok = $false
+    if ($kind -eq 'number') { $ok = Test-CycleNumber $v $min $max }
+    elseif ($kind -eq 'integer') { $ok = Test-CycleInteger $v $min $max }
+    elseif ($kind -eq 'bool') { $ok = ($v -is [bool]) }
+    elseif ($kind -eq 'text') { $ok = (($v -is [string]) -or ($v -is [datetime])) }
+    elseif ($kind -eq 'object') { $ok = (($v -is [System.Collections.IDictionary]) -or ($v -is [System.Management.Automation.PSCustomObject])) }
+    if ($ok) { return "" }
+    if ($kind -eq 'number' -or $kind -eq 'integer') { return ($name + " is not a " + $kind + " from " + (Format-CycleNum $min) + " to " + (Format-CycleNum $max)) }
+    return ($name + " is not a " + $kind)
+}
+
+# One field that must be one of a list of words: '' when absent or one of them, else the sentence.
+function Test-CycleChoice($obj, [string]$name, [string[]]$allowed, [bool]$nullable = $false) {
+    if (-not (Test-CycleHas $obj $name)) { return "" }
+    $v = Get-CycleValue $obj $name
+    if ($null -eq $v -and $nullable) { return "" }
+    # Case-sensitive: "Touch" or "Lift" is not one of the words, as the file must say them (-contains would take them).
+    if ($v -is [string] -and ($allowed -ccontains $v)) { return "" }
+    return ($name + " must be one of " + ($allowed -join ", "))
+}
+
+# A key of a file's map (a feeder, a nozzle) must be written as the server writes it: the number with no sign, no leading zero and
+# no space. So "3" and "03" cannot both name feeder 3, and a key that is not the number is refused rather than renamed on write.
+function Test-CycleIndexKey([string]$k, [int]$min, [int]$max, [string]$what) {
+    $n = ConvertTo-CycleIndex $k $min $max
+    if ($null -eq $n) { return ($what + " key '" + $k + "' is not a number from " + $min + " to " + $max) }
+    if ([string]$n -cne $k) { return ($what + " key '" + $k + "' is not written as " + $n + " (no sign, zero or space)") }
+    return ""
+}
+
+# A field the object does not know is refused, not dropped: a hand edit with a misspelt name would otherwise be lost on the next
+# write, without a word. $where is the path the sentence names: "" at the top, "tips.2." beneath it.
+function Test-CycleKnownKeys($obj, [string[]]$known, [string]$where) {
+    foreach ($k in (Get-CycleKeys $obj)) {
+        if ($known -cnotcontains $k) { return ($where + $k + " is not a field this server knows") }
+    }
+    return ""
+}
+
+# The fields that have NO default must be present whenever their object is. A value absent from the file is not zero: a reject, a
+# touch point or a package with no position, depth or thickness is refused, never read as 0.
+function Test-CycleRequired($obj, [string[]]$names, [string]$where) {
+    foreach ($n in $names) { if (-not (Test-CycleHas $obj $n)) { return ($where + $n + " is missing") } }
+    return ""
+}
+
+# What a write would leave on disk, read back by the same checks the reader makes. A change the reader would refuse is refused
+# BEFORE anything is written (readback_refused), so no route can leave a file the server refuses to start from. $leaf is the
+# file's name ('feeders.json' or 'cycle.json'). Returns '' when the file would read back, else the sentence.
+function Get-ReadBackProblem([string]$leaf, $obj) {
+    $why = ""
+    if ($leaf -eq 'feeders.json') { $why = Test-FeedersShape $obj } else { $why = Test-CycleShape $obj }
+    if ($why) { return ("the change would leave " + $leaf + " unreadable (" + $why + ")") }
+    return ""
+}
+
+# --- the two files: read, check, complete, write ----------------------------------------------------------------------------
+
+# Reads one of the cycle data files. Returns @{ exists; data; problem }: data is the parsed object only when it is an object of
+# version 1; problem is the sentence to refuse with, when the file is there and cannot be read, or when it is MISSING while a
+# .bak or a leftover temp file of it is beside it. ⚠ A file that is there and cannot be read is REFUSED and never replaced
+# (Read-CalibFile's rule). A missing file with a copy beside it is refused too, so that the defaults never go over the last good
+# copy. Read as UTF-8 explicitly, as the rest of this server reads its JSON.
+function Read-DataFile([string]$path, [string]$label) {
+    $r = @{ exists = $false; data = $null; problem = "" }
+    if (-not (Test-Path -LiteralPath $path)) {
+        $left = @()
+        if (Test-Path -LiteralPath ($path + ".bak")) { $left += ($label + ".bak") }
+        $leaf = Split-Path -Leaf $path
+        $dir = Split-Path -Parent $path
+        $temps = @()
+        try { $temps = @(Get-ChildItem -LiteralPath $dir -Force -Filter ("." + $leaf + ".*.tmp") -ErrorAction SilentlyContinue) } catch { $temps = @() }
+        if ($temps.Count -gt 0) { $left += ($label + " temporary copy") }
+        if ($left.Count -gt 0) { $r.problem = ($label + " is missing, but " + ($left -join " and ") + " is there - copy it back by hand; the defaults are not written over it") }
+        return $r
+    }
+    $r.exists = $true
+    $text = $null
+    try { $text = [System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) } catch { $text = $null }
+    $d = $null
+    if ($null -ne $text -and $text.Trim() -ne "") { try { $d = $text | ConvertFrom-Json } catch { $d = $null } }
+    if ($d -is [System.Management.Automation.PSCustomObject] -and (Test-FiniteNumber $d.version 1000) -and [double]$d.version -eq 1) {
+        $r.data = $d
+        return $r
+    }
+    if ($d -is [System.Management.Automation.PSCustomObject]) {
+        $r.problem = ($label + " is a version this server does not read - not replaced")
+    } else {
+        $r.problem = ($label + " is unreadable - not replaced")
+    }
+    return $r
+}
+
+# Checks one feeder record's fields. '' when every field present is valid, else the first sentence.
+function Test-FeederRecordShape($rec) {
+    if (-not (($rec -is [System.Collections.IDictionary]) -or ($rec -is [System.Management.Automation.PSCustomObject]))) { return "the record is not an object" }
+    $uk = Test-CycleKnownKeys $rec (Get-CycleKeys (New-FeederRecord)) ""
+    if ($uk) { return $uk }
+    $checks = @(
+        (Test-CycleField $rec 'x_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'y_mm' 'number' -2000 2000 $true),
+        (Test-CycleField $rec 'pick_depth_mm' 'number' -50 50 $true),
+        (Test-CycleField $rec 'depth_delta_mm' 'number' -50 50 $true),
+        (Test-CycleField $rec 'depth_nozzle' 'integer' 1 12 $true),
+        (Test-CycleField $rec 'pocket_angle_deg' 'number' -180 180),
+        (Test-CycleField $rec 'interval_ms' 'integer' 10 500),
+        (Test-CycleField $rec 'tape_settle_ms' 'integer' 0 1000),
+        (Test-CycleField $rec 'enabled' 'bool'),
+        (Test-CycleChoice $rec 'kind' @('pneumatic', 'unknown')),
+        (Test-CycleChoice $rec 'advance' @('before_pick', 'after_pick')),
+        (Test-CycleField $rec 'xy_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'datum_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'datum_id' 'text' 0 0 $true),
+        (Test-CycleField $rec 'taught_at' 'text' 0 0 $true),
+        (Test-CycleField $rec 'depth_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'depth_at' 'text' 0 0 $true),
+        (Test-CycleField $rec 'pocket_angle_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'interval_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'tape_settle_source' 'text' 0 0 $true),
+        (Test-CycleField $rec 'advance_source' 'text' 0 0 $true)
+    )
+    foreach ($c in $checks) { if ($c) { return $c } }
+    return ""
+}
+
+# Checks feeders.json: an object of feeder numbers 1..80, each a record that passes Test-FeederRecordShape.
+function Test-FeedersShape($d) {
+    $uk = Test-CycleKnownKeys $d @('version', 'feeders') ""
+    if ($uk) { return $uk }
+    $f = Get-CycleValue $d 'feeders'
+    if (-not (($f -is [System.Collections.IDictionary]) -or ($f -is [System.Management.Automation.PSCustomObject]))) { return "feeders is not an object" }
+    $names = @()
+    $names = Get-CycleKeys $f
+    foreach ($k in $names) {
+        $why = Test-CycleIndexKey ([string]$k) 1 $cycleFeederCount "feeder"
+        if ($why) { return $why }
+        $why = Test-FeederRecordShape (Get-CycleValue $f ([string]$k))
+        if ($why) { return ("feeder " + $k + ": " + $why) }
+    }
+    return ""
+}
+
+# Checks one board touch point: every field the server writes, present; a finite position, a depth from 0 to 50 mm, a nozzle 1..12,
+# and the texts. Nothing is defaulted: a point with no depth or no nozzle would otherwise read as 0.
+function Test-CycleBoardPointShape($p) {
+    if (-not (($p -is [System.Collections.IDictionary]) -or ($p -is [System.Management.Automation.PSCustomObject]))) { return "the point is not an object" }
+    $pointKeys = @('x_mm', 'y_mm', 'depth_mm', 'nozzle', 'at', 'job', 'datum_id', 'offset_measured')
+    $uk = Test-CycleKnownKeys $p $pointKeys ""
+    if ($uk) { return $uk }
+    $rq = Test-CycleRequired $p $pointKeys ""
+    if ($rq) { return $rq }
+    $checks = @(
+        (Test-CycleField $p 'x_mm' 'number' -2000 2000),
+        (Test-CycleField $p 'y_mm' 'number' -2000 2000),
+        (Test-CycleField $p 'depth_mm' 'number' 0 50),
+        (Test-CycleField $p 'nozzle' 'integer' 1 12),
+        (Test-CycleField $p 'at' 'text'),
+        (Test-CycleField $p 'job' 'text'),
+        (Test-CycleField $p 'datum_id' 'text'),
+        (Test-CycleField $p 'offset_measured' 'bool')
+    )
+    foreach ($c in $checks) { if ($c) { return $c } }
+    return ""
+}
+
+# Checks cycle.json. A section that is absent is read as its default, so only a value that is there and wrong is a problem.
+function Test-CycleShape($d) {
+    $uk0 = Test-CycleKnownKeys $d (Get-CycleKeys (New-CycleDefaults)) ""
+    if ($uk0) { return $uk0 }
+    $sec = @(
+        @('z_timing', @(@('base_ms', 'number', 0, 5000), @('ms_per_mm', 'number', 1, 1000), @('source', 'text'))),
+        @('r_timing', @(@('base_ms', 'number', 0, 5000), @('ms_per_deg', 'number', 0, 100), @('source', 'text'))),
+        @('place_press_mm', @(@('mm', 'number', 0, 5), @('source', 'text'))),
+        @('pick_bite_mm', @(@('mm', 'number', 0, 5), @('source', 'text'))),
+        @('hover_mm', @(@('mm', 'number', 0, 42), @('source', 'text'))),
+        @('dwell', @(@('pick_ms', 'integer', 0, 5000), @('place_ms', 'integer', 0, 5000), @('source', 'text'))),
+        @('blow', @(@('enabled', 'bool'), @('ms', 'integer', 0, 2000), @('source', 'text'))),
+        @('first_run_done', @(@('air', 'bool'), @('pick_to_reject', 'bool'), @('production', 'bool')))
+    )
+    foreach ($s in $sec) {
+        $name = [string]$s[0]
+        if (-not (Test-CycleHas $d $name)) { continue }
+        $v = Get-CycleValue $d $name
+        if (-not (($v -is [System.Collections.IDictionary]) -or ($v -is [System.Management.Automation.PSCustomObject]))) { return ($name + " is not an object") }
+        $ukS = Test-CycleKnownKeys $v (Get-CycleKeys ((New-CycleDefaults)[$name])) ($name + ".")
+        if ($ukS) { return $ukS }
+        foreach ($f in @($s[1])) {
+            $why = $(if ($f.Count -eq 2) { Test-CycleField $v ([string]$f[0]) ([string]$f[1]) } else { Test-CycleField $v ([string]$f[0]) ([string]$f[1]) ([double]$f[2]) ([double]$f[3]) })
+            if ($why) { return ($name + "." + $why) }
+        }
+    }
+    # Blow cannot be on (its polarity is unproven). A file that says so is refused, not switched off on read: the operator sees why.
+    if (Test-CycleHas $d 'blow') {
+        $bl = Get-CycleValue $d 'blow'
+        if ((Test-CycleHas $bl 'enabled') -and ((Get-CycleValue $bl 'enabled') -eq $true)) { return "blow.enabled is true, but blow cannot be switched on: its polarity is unproven - set it to false by hand" }
+    }
+    if (Test-CycleHas $d 'ref_nozzle') { $why = Test-CycleField $d 'ref_nozzle' 'integer' 1 12; if ($why) { return $why } }
+    foreach ($b in @('head_reset_keeps_held', 'console_presence_pause')) { $why = Test-CycleField $d $b 'bool'; if ($why) { return $why } }
+    if (Test-CycleHas $d 'reject') {
+        $rj = Get-CycleValue $d 'reject'
+        if ($null -ne $rj) {
+            if (-not (($rj -is [System.Collections.IDictionary]) -or ($rj -is [System.Management.Automation.PSCustomObject]))) { return "reject is not an object or null" }
+            $ukR = Test-CycleKnownKeys $rj @('x_mm', 'y_mm', 'drop_depth_mm', 'datum_id', 'datum_source', 'at') "reject."
+            if ($ukR) { return $ukR }
+            $rqR = Test-CycleRequired $rj @('x_mm', 'y_mm') "reject."
+            if ($rqR) { return $rqR }
+            $checks = @(
+                (Test-CycleField $rj 'x_mm' 'number' -2000 2000),
+                (Test-CycleField $rj 'y_mm' 'number' -2000 2000),
+                (Test-CycleField $rj 'drop_depth_mm' 'number' 0 42 $true),
+                (Test-CycleField $rj 'datum_id' 'text' 0 0 $true),
+                (Test-CycleField $rj 'datum_source' 'text' 0 0 $true),
+                (Test-CycleField $rj 'at' 'text' 0 0 $true)
+            )
+            foreach ($c in $checks) { if ($c) { return ("reject." + $c) } }
+        }
+    }
+    if (Test-CycleHas $d 'tips') {
+        $tp = Get-CycleValue $d 'tips'
+        if (-not (($tp -is [System.Collections.IDictionary]) -or ($tp -is [System.Management.Automation.PSCustomObject]))) { return "tips is not an object" }
+        $tk = @()
+        $tk = Get-CycleKeys $tp
+        foreach ($k in $tk) {
+            $why = Test-CycleIndexKey ([string]$k) 1 12 "tips"
+            if ($why) { return $why }
+            $t = Get-CycleValue $tp ([string]$k)
+            $ukT = Test-CycleKnownKeys $t @('delta_mm', 'source') ("tips." + $k + ".")
+            if ($ukT) { return $ukT }
+            $why = Test-CycleRequired $t @('delta_mm', 'source') ("tips." + $k + ".")
+            if ($why) { return $why }
+            $why = Test-CycleField $t 'delta_mm' 'number' -50 50
+            if ($why) { return ("tips." + $k + "." + $why) }
+            $why = Test-CycleChoice $t 'source' @('bottom_focus', 'touch')
+            if ($why) { return ("tips." + $k + "." + $why) }
+        }
+    }
+    if (Test-CycleHas $d 'packages') {
+        $pk = Get-CycleValue $d 'packages'
+        if (-not (($pk -is [System.Collections.IDictionary]) -or ($pk -is [System.Management.Automation.PSCustomObject]))) { return "packages is not an object" }
+        $nominal = Get-CyclePackageNominal
+        foreach ($k in (Get-CycleKeys $pk)) {
+            if (-not $nominal.Contains([string]$k)) { return ("package '" + $k + "' is not one of " + (@($nominal.Keys) -join ", ")) }
+            $t = Get-CycleValue $pk ([string]$k)
+            $ukP = Test-CycleKnownKeys $t @('thickness_mm', 'source') ("packages." + $k + ".")
+            if ($ukP) { return $ukP }
+            $why = Test-CycleRequired $t @('thickness_mm', 'source') ("packages." + $k + ".")
+            if ($why) { return $why }
+            $why = Test-CycleField $t 'thickness_mm' 'number' 0.01 5
+            if ($why) { return ("packages." + $k + "." + $why) }
+            $why = Test-CycleField $t 'source' 'text'
+            if ($why) { return ("packages." + $k + "." + $why) }
+        }
+    }
+    if (Test-CycleHas $d 'board') {
+        $bd = Get-CycleValue $d 'board'
+        if (-not (($bd -is [System.Collections.IDictionary]) -or ($bd -is [System.Management.Automation.PSCustomObject]))) { return "board is not an object" }
+        $ukB = Test-CycleKnownKeys $bd @('margin_mm', 'points') "board."
+        if ($ukB) { return $ukB }
+        $why = Test-CycleField $bd 'margin_mm' 'number' 0 50
+        if ($why) { return ("board." + $why) }
+        if (Test-CycleHas $bd 'points') {
+            $pts = Get-CycleValue $bd 'points'
+            if ($null -ne $pts) {
+                $list = @($pts)
+                if ($list.Count -gt $cycleBoardMax) { return ("board.points holds " + $list.Count + ", more than " + $cycleBoardMax) }
+                foreach ($p in $list) {
+                    if ($null -eq $p) { return "board.points has a null point" }
+                    $why = Test-CycleBoardPointShape $p
+                    if ($why) { return ("board.points: " + $why) }
+                }
+            }
+        }
+    }
+    return ""
+}
+
+# A feeder record with every field: the defaults, with the values the file gives.
+function Complete-FeederRecord($rec) {
+    $out = New-FeederRecord
+    foreach ($k in @($out.Keys)) {
+        if (Test-CycleHas $rec $k) { $out[$k] = ConvertTo-CycleStored (Get-CycleValue $rec $k) }
+    }
+    return $out
+}
+
+# feeders.json with every feeder key as its number, in order, and every record complete.
+function Complete-FeedersData($d) {
+    $out = [ordered]@{ version = 1; feeders = [ordered]@{} }
+    $f = Get-CycleValue $d 'feeders'
+    if ($null -eq $f) { return $out }
+    $keys = @()
+    $keys = Get-CycleKeys $f
+    $rows = @()
+    foreach ($k in $keys) { $rows += ,([pscustomobject]@{ n = (ConvertTo-CycleIndex ([string]$k) 1 $cycleFeederCount); k = [string]$k }) }
+    foreach ($row in @($rows | Sort-Object -Property n)) {
+        $out.feeders[[string]$row.n] = Complete-FeederRecord (Get-CycleValue $f $row.k)
+    }
+    return $out
+}
+
+# cycle.json with every field: the defaults, with the values the file gives (a checked file only).
+function Complete-CycleData($d) {
+    $c = New-CycleDefaults
+    if (Test-CycleHas $d 'ref_nozzle') { $c.ref_nozzle = [int](Get-CycleValue $d 'ref_nozzle') }
+    foreach ($b in @('head_reset_keeps_held', 'console_presence_pause')) { if (Test-CycleHas $d $b) { $c[$b] = [bool](Get-CycleValue $d $b) } }
+    foreach ($sec in @('z_timing', 'r_timing', 'place_press_mm', 'pick_bite_mm', 'hover_mm', 'dwell', 'blow', 'first_run_done')) {
+        if (-not (Test-CycleHas $d $sec)) { continue }
+        $v = Get-CycleValue $d $sec
+        foreach ($sk in @($c[$sec].Keys)) { if (Test-CycleHas $v $sk) { $c[$sec][$sk] = Get-CycleValue $v $sk } }
+    }
+    if (Test-CycleHas $d 'reject') {
+        $rj = Get-CycleValue $d 'reject'
+        if ($null -eq $rj) { $c.reject = $null } else {
+            $c.reject = [ordered]@{ x_mm = [double](Get-CycleValue $rj 'x_mm'); y_mm = [double](Get-CycleValue $rj 'y_mm') }
+            $c.reject.drop_depth_mm = $(if (Test-CycleHas $rj 'drop_depth_mm') { Get-CycleValue $rj 'drop_depth_mm' } else { $null })
+            $c.reject.datum_id = $(if (Test-CycleHas $rj 'datum_id') { Get-CycleValue $rj 'datum_id' } else { $null })
+            $c.reject.datum_source = $(if (Test-CycleHas $rj 'datum_source') { Get-CycleValue $rj 'datum_source' } else { $null })
+            $c.reject.at = $(if (Test-CycleHas $rj 'at') { ConvertTo-CycleStored (Get-CycleValue $rj 'at') } else { $null })
+        }
+    }
+    if (Test-CycleHas $d 'tips') {
+        $tp = Get-CycleValue $d 'tips'
+        $c.tips = [ordered]@{}
+        $tk = @()
+        $tk = Get-CycleKeys $tp
+        $rows = @()
+        foreach ($k in $tk) { $rows += ,([pscustomobject]@{ n = (ConvertTo-CycleIndex ([string]$k) 1 12); k = [string]$k }) }
+        foreach ($row in @($rows | Sort-Object -Property n)) {
+            $t = Get-CycleValue $tp $row.k
+            $c.tips[[string]$row.n] = [ordered]@{ delta_mm = [double](Get-CycleValue $t 'delta_mm'); source = [string](Get-CycleValue $t 'source') }
+        }
+    }
+    if (Test-CycleHas $d 'packages') {
+        $pk = Get-CycleValue $d 'packages'
+        foreach ($k in (Get-CycleKeys $pk)) {
+            $t = Get-CycleValue $pk ([string]$k)
+            $c.packages[[string]$k] = [ordered]@{ thickness_mm = [double](Get-CycleValue $t 'thickness_mm'); source = [string](Get-CycleValue $t 'source') }
+        }
+    }
+    if (Test-CycleHas $d 'board') {
+        $bd = Get-CycleValue $d 'board'
+        if (Test-CycleHas $bd 'margin_mm') { $c.board.margin_mm = [double](Get-CycleValue $bd 'margin_mm') }
+        $pts = @()
+        if (Test-CycleHas $bd 'points') {
+            $src = Get-CycleValue $bd 'points'
+            if ($null -ne $src) {
+                foreach ($p in @($src)) {
+                    $pts += ,([ordered]@{
+                        x_mm = [double](Get-CycleValue $p 'x_mm'); y_mm = [double](Get-CycleValue $p 'y_mm')
+                        depth_mm = [double](Get-CycleValue $p 'depth_mm'); nozzle = [int](Get-CycleValue $p 'nozzle')
+                        at = [string](ConvertTo-CycleStored (Get-CycleValue $p 'at')); job = [string](Get-CycleValue $p 'job')
+                        datum_id = $(if (Test-CycleHas $p 'datum_id') { [string](Get-CycleValue $p 'datum_id') } else { "" })
+                        offset_measured = ((Get-CycleValue $p 'offset_measured') -eq $true)
+                    })
+                }
+            }
+        }
+        $c.board.points = $pts
+    }
+    return $c
+}
+
+# feeders.json as the server reads it: data (complete), exists and problem. Nothing is written by reading it.
+function Get-FeedersFileState {
+    $r = Read-DataFile $feedersFile "feeders.json"
+    $out = @{ exists = $r.exists; data = (Complete-FeedersData $null); problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-FeedersShape $r.data
+    if ($why) { $out.problem = ("feeders.json is not read: " + $why + " - not replaced"); return $out }
+    $out.data = Complete-FeedersData $r.data
+    return $out
+}
+
+# cycle.json as the server reads it: data (complete, the defaults when the file is missing), exists and problem.
+function Get-CycleFileState {
+    $r = Read-DataFile $cycleFile "cycle.json"
+    $out = @{ exists = $r.exists; data = (New-CycleDefaults); problem = $r.problem }
+    if ($r.problem -ne "" -or $null -eq $r.data) { return $out }
+    $why = Test-CycleShape $r.data
+    if ($why) { $out.problem = ("cycle.json is not read: " + $why + " - not replaced"); return $out }
+    $out.data = Complete-CycleData $r.data
+    return $out
+}
+
+# Writes one of the cycle files atomically, keeping the previous one as .bak (Write-JsonAtomic: an interrupted write leaves the
+# old file). Returns '' when written, otherwise why not, and the file is then as it was.
+function Save-CycleFile([string]$path, $obj) {
+    try {
+        Write-JsonAtomic $path $obj -Backup
+        return ""
+    } catch {
+        return ("could not write " + (Split-Path -Leaf $path) + ": " + (($_.Exception.Message -replace '\s+', ' ').Trim()))
+    }
+}
+
+# --- answers ---------------------------------------------------------------------------------------------------------
+
+function New-CycleFailure([string]$text, [string]$code) { return @{ ok = $false; text = $text; code = $code; message = "" } }
+function New-CycleSuccess([string]$message) { return @{ ok = $true; text = ""; code = ""; message = $message } }
+# A refusal of this step's own checks. Its text begins "Cycle data refused", which journal_store.REFUSAL_RULES reads as the
+# cycle_data cause, and it says nothing was written: no cycle route writes after a refusal.
+function New-CycleProblem([string]$why, [string]$code) { return (New-CycleFailure ("Cycle data refused: " + $why + ". Nothing was written.") $code) }
+
+# --- the gantry, the nozzles and the calibration, as the cycle routes read them ---------------------------------------
+
+# The gantry's position in mm from the ZMC's DPOS counters now: X = x_sign * DPOS(0) / pulses_per_mm_x, Y = DPOS(1) / pulses_per_mm_y.
+# ⚠ It is a COMMANDED or COUNTED position: the counter the controller keeps, with no encoder behind it, so it is not a measured
+# position of the carriage. Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring
+# (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+# acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-GantryPositionMm {
+    $p0 = Read-ZmcInteger "?DPOS(0)"
+    $p1 = Read-ZmcInteger "?DPOS(1)"
+    if ($null -eq $p0 -or $null -eq $p1) {
+        return @{ ok = $false; text = "ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was written."; code = "gantry_position_unread"; x_mm = 0.0; y_mm = 0.0 }
+    }
+    $x = [double]$cal.x_sign * [double]$p0 / [double]$cal.pulses_per_mm_x
+    $y = [double]$p1 / [double]$cal.pulses_per_mm_y
+    return @{ ok = $true; text = ""; code = ""; x_mm = $x; y_mm = $y }
+}
+
+# A refusal sentence when the gantry point is outside the soft limits, or ''. Refuse, never clamp.
+function Get-CycleSoftLimitProblem([double]$x, [double]$y) {
+    if ($x -lt [double]$cal.x_min_safe_mm -or $x -gt [double]$cal.x_max_safe_mm -or $y -lt [double]$cal.y_min_safe_mm -or $y -gt [double]$cal.y_max_safe_mm) {
+        return ("the gantry point X " + (Format-CycleNum $x) + ", Y " + (Format-CycleNum $y) + " mm is outside the soft limits X " + (Format-CycleNum $cal.x_min_safe_mm) + ".." + (Format-CycleNum $cal.x_max_safe_mm) + ", Y " + (Format-CycleNum $cal.y_min_safe_mm) + ".." + (Format-CycleNum $cal.y_max_safe_mm))
+    }
+    return ""
+}
+
+# Nozzle n's tip position on the board, in gantry coordinates: G + top_link + offset_n (nozzle_1 frame). Returns @{ ok; x; y;
+# offset_measured; code; why }. A file without a top_link, or without this nozzle's offset, gives a code, never a position.
+function Get-NozzleBoardXy([int]$n, [double]$gx, [double]$gy) {
+    $out = @{ ok = $false; x = 0.0; y = 0.0; offset_measured = $false; code = ""; why = "" }
+    $rd = Read-CalibFile
+    if ($rd.problem) { $out.code = "calibration_unreadable"; $out.why = $rd.problem; return $out }
+    $c = $rd.data
+    if ($null -eq $c) { $out.code = "calibration_missing"; $out.why = "there is no nozzle-calibration.json yet, so a nozzle's place on the board is not known"; return $out }
+    if ((Get-CalibFrame $c) -ne "nozzle_1") { $out.code = "calibration_frame"; $out.why = "nozzle-calibration.json is still in the old top-camera frame, so a nozzle's place on the board is not known"; return $out }
+    $tl = $c.top_link
+    if ($null -eq $tl -or -not ((Test-FiniteNumber $tl.x_mm 1000) -and (Test-FiniteNumber $tl.y_mm 1000))) {
+        $out.code = "top_link_missing"; $out.why = "nozzle-calibration.json has no top_link (nozzle 1's place over the top camera), so a nozzle's place on the board is not known"; return $out
+    }
+    $nz = $null
+    if ($c.nozzles) { $nz = $c.nozzles."$n" }
+    if ($null -eq $nz -or -not ((Test-FiniteNumber $nz.offset_x_mm 1000) -and (Test-FiniteNumber $nz.offset_y_mm 1000))) {
+        $out.code = "offset_missing"; $out.why = "nozzle " + $n + " has no offset in nozzle-calibration.json"; return $out
+    }
+    $out.ok = $true
+    $out.x = $gx + [double]$tl.x_mm + [double]$nz.offset_x_mm
+    $out.y = $gy + [double]$tl.y_mm + [double]$nz.offset_y_mm
+    $out.offset_measured = ($nz.calibrated -eq $true)
+    return $out
+}
+
+# Nozzle n's commanded depth in mm below home, from the server's belief, or a problem. A nozzle with no known height has none.
+function Get-NozzleDepthMm([int]$n) {
+    $out = @{ mm = $null; problem = ""; why = "" }
+    if (-not $machineState.z_homed -or ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $n))) {
+        $out.problem = "nozzle_height_unknown"; $out.why = "nozzle " + $n + " has no known height - press Reset first"; return $out
+    }
+    $steps = $machineState.z_heights["z_$n"]
+    if ($null -eq $steps) { $out.problem = "nozzle_height_unknown"; $out.why = "nozzle " + $n + " has no recorded height"; return $out }
+    $out.mm = [Math]::Round([double]$steps / [double]$headCfg.z_pulses_per_mm, 3)
+    return $out
+}
+
+# The gates a nozzle must pass before a height is recorded from it (a feeder's pick depth, a board touch): the head board has not
+# restarted since this session's head reset (its lifts ignore motion until the head reset runs again, so the height is not one the
+# lift can be trusted to hold), and the nozzle is neither inside the busy window of a Z move nor holding an unconfirmed one (its
+# height is then a belief about a move still under way, or one that never left this PC). Returns a refusal (ok false, text, code)
+# or $null. Reads only; sends nothing.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-NozzleWorkGate([int]$n) {
+    if ($machineState.head_needs_reset) { return (New-CycleFailure (Get-HeadRebootedText) "head_rebooted") }
+    $zs = $null
+    if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+    if ($null -eq $zs) { return $null }
+    if ([bool]$zs.unconfirmed -and -not [bool]$zs.superseded) {
+        return (New-CycleProblem ("nozzle " + $n + " has a Z move whose frame did not leave this PC, so its height is held, not known - press Reset first") "nozzle_unconfirmed")
+    }
+    if ($null -ne $zs.busy_until_ms) {
+        $now = 0.0
+        try { $now = [double](Get-MonoMs) } catch { $now = 0.0 }
+        if ($now -lt [double]$zs.busy_until_ms) {
+            return (New-CycleProblem ("nozzle " + $n + " is still moving (its Z move is believed to take " + (Format-CycleNum ([Math]::Ceiling([double]$zs.busy_until_ms - $now))) + " ms more) - wait for it to arrive, then record") "nozzle_busy")
+        }
+    }
+    return $null
+}
+
+# The gantry must be standing still, with no move still awaiting its arrival read-back, before its position is read for a record:
+# a position read while it moves is a point on the way. Returns a refusal or $null. Sends nothing.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the
+# effect of 106r on a Z lift is unproven.
+function Get-GantrySettledProblem {
+    if (-not (Test-AxesIdle)) { return (New-CycleProblem "the gantry is still moving - wait for it to stop, then record" "gantry_moving") }
+    if ($null -ne $script:gantryTarget) { return (New-CycleProblem "a gantry move is still being checked - wait for it to finish, then record" "gantry_moving") }
+    return $null
+}
+
+# --- the pure arithmetic: tips, pick and place depths, the board surface -----------------------------------------------
+
+# Nozzle n's tip delta in mm: 0 for the reference nozzle, the recorded delta otherwise, or the problem tip_unknown.
+function Get-TipDelta([int]$n, $cycle) {
+    $out = @{ mm = $null; problem = ""; why = "" }
+    if ($n -eq [int]$cycle.ref_nozzle) { $out.mm = 0.0; return $out }
+    if (-not $cycle.tips.Contains([string]$n)) { $out.problem = "tip_unknown"; $out.why = "nozzle " + $n + " has no tip delta yet - set its tip first (bottom focus or touch)"; return $out }
+    $out.mm = [double]$cycle.tips[[string]$n].delta_mm
+    return $out
+}
+
+# The depth nozzle n presses to on a feeder's part: the feeder's referred pick depth, plus nozzle n's tip delta, plus the pick
+# bite. Nothing for a feeder with no pick depth, for a nozzle with no tip delta, or for a depth outside 0 .. $zMaxMm (never
+# more than z_max_down_mm). ⚠ A depth from this function is a commanded depth, not a measurement of a lift. Residuals, restated: the
+# E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+# drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+# the effect of 106r on a Z lift is unproven.
+function Get-PickDepth($feeder, [int]$n, $cycle, [double]$zMaxMm) {
+    $out = @{ mm = $null; problem = ""; why = "" }
+    if ($null -eq $feeder -or $null -eq $feeder.pick_depth_mm) { $out.problem = "pick_depth_missing"; $out.why = "this feeder has no pick depth yet - jog a nozzle onto its part and record the depth"; return $out }
+    $tip = Get-TipDelta $n $cycle
+    if ($tip.problem) { $out.problem = $tip.problem; $out.why = $tip.why; return $out }
+    $mm = [double]$feeder.pick_depth_mm + [double]$tip.mm + [double]$cycle.pick_bite_mm.mm
+    if ($mm -gt $zMaxMm) { $out.problem = "depth_over_max"; $out.why = "the pick depth for nozzle " + $n + " is " + (Format-CycleNum ([Math]::Round($mm, 3))) + " mm, deeper than z_max_down_mm " + (Format-CycleNum $zMaxMm); return $out }
+    if ($mm -le 0) { $out.problem = "depth_not_below_home"; $out.why = "the pick depth for nozzle " + $n + " is not below home"; return $out }
+    $out.mm = [Math]::Round($mm, 3)
+    return $out
+}
+
+# The distance from (px, py) to the segment a-b, both points as objects with X and Y.
+function Get-SegmentDistance([double]$px, [double]$py, $a, $b) {
+    $ax = [double]$a.X; $ay = [double]$a.Y; $bx = [double]$b.X; $by = [double]$b.Y
+    $dx = $bx - $ax; $dy = $by - $ay
+    $len2 = $dx * $dx + $dy * $dy
+    $t = 0.0
+    if ($len2 -gt 0) { $t = (($px - $ax) * $dx + ($py - $ay) * $dy) / $len2 }
+    if ($t -lt 0) { $t = 0.0 } elseif ($t -gt 1) { $t = 1.0 }
+    $qx = $ax + $t * $dx
+    $qy = $ay + $t * $dy
+    return [Math]::Sqrt(($px - $qx) * ($px - $qx) + ($py - $qy) * ($py - $qy))
+}
+
+# The z component of (a - o) x (b - o): positive when o, a, b turn counter-clockwise.
+function Get-CrossZ($o, $a, $b) {
+    return ([double]$a.X - [double]$o.X) * ([double]$b.Y - [double]$o.Y) - ([double]$a.Y - [double]$o.Y) * ([double]$b.X - [double]$o.X)
+}
+
+# The convex hull of the points (objects with X and Y), counter-clockwise, by the monotone chain. Collinear points are left out.
+function Get-ConvexHull($pts) {
+    $s = @($pts | Sort-Object -Property X, Y)
+    if ($s.Count -lt 3) { return @($s) }
+    $lower = New-Object System.Collections.ArrayList
+    foreach ($p in $s) {
+        while ($lower.Count -ge 2 -and (Get-CrossZ $lower[$lower.Count - 2] $lower[$lower.Count - 1] $p) -le 0) { $lower.RemoveAt($lower.Count - 1) }
+        [void]$lower.Add($p)
+    }
+    $upper = New-Object System.Collections.ArrayList
+    for ($i = $s.Count - 1; $i -ge 0; $i--) {
+        $p = $s[$i]
+        while ($upper.Count -ge 2 -and (Get-CrossZ $upper[$upper.Count - 2] $upper[$upper.Count - 1] $p) -le 0) { $upper.RemoveAt($upper.Count - 1) }
+        [void]$upper.Add($p)
+    }
+    $hull = New-Object System.Collections.ArrayList
+    for ($i = 0; $i -lt $lower.Count - 1; $i++) { [void]$hull.Add($lower[$i]) }
+    for ($i = 0; $i -lt $upper.Count - 1; $i++) { [void]$hull.Add($upper[$i]) }
+    return @($hull.ToArray())
+}
+
+# The distance from (x, y) to a convex hull: 0 inside it, else the nearest edge. An empty hull is infinitely far.
+function Get-HullDistance([double]$x, [double]$y, $hull) {
+    $h = @($hull)
+    $k = $h.Count
+    if ($k -eq 0) { return [double]::PositiveInfinity }
+    if ($k -eq 1) { return [Math]::Sqrt(([double]$x - [double]$h[0].X) * ([double]$x - [double]$h[0].X) + ([double]$y - [double]$h[0].Y) * ([double]$y - [double]$h[0].Y)) }
+    $inside = $true
+    $best = [double]::PositiveInfinity
+    for ($i = 0; $i -lt $k; $i++) {
+        $a = $h[$i]
+        $b = $h[($i + 1) % $k]
+        $cross = ([double]$b.X - [double]$a.X) * ($y - [double]$a.Y) - ([double]$b.Y - [double]$a.Y) * ($x - [double]$a.X)
+        if ($cross -lt 0) { $inside = $false }
+        $d = Get-SegmentDistance $x $y $a $b
+        if ($d -lt $best) { $best = $d }
+    }
+    if ($inside) { return 0.0 }
+    return $best
+}
+
+# The board surface: a least-squares plane z = a x + b y + c through the touch points, in the reference nozzle's depths. Each
+# point's depth is referred with its nozzle's tip delta (ref = depth - delta). A point whose nozzle has no tip delta is left
+# out and counted. Three usable points that are not collinear are needed. Returns a, b, c, hull (of the usable points), used,
+# untipped (left out for no tip), datum_mismatch (used, but touched under another datum: shown, not refused), problem and why.
+function Get-BoardPlane($cycle, [string]$datumId = "") {
+    $out = @{ a = 0.0; b = 0.0; c = 0.0; hull = @(); used = 0; untipped = 0; datum_mismatch = 0; problem = ""; why = "" }
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($p in @($cycle.board.points)) {
+        $tip = Get-TipDelta ([int]$p.nozzle) $cycle
+        if ($tip.problem) { $out.untipped++; continue }
+        [void]$rows.Add([pscustomobject]@{ X = [double]$p.x_mm; Y = [double]$p.y_mm; Z = ([double]$p.depth_mm - [double]$tip.mm) })
+        if ($datumId -ne "" -and [string]$p.datum_id -ne $datumId) { $out.datum_mismatch++ }
+    }
+    $out.used = $rows.Count
+    if ($rows.Count -lt 3) {
+        $out.problem = "board_points_insufficient"
+        $out.why = "the board surface needs 3 touch points with a known tip; it has " + $rows.Count
+        return $out
+    }
+    $n = [double]$rows.Count
+    $mx = 0.0; $my = 0.0; $mz = 0.0
+    foreach ($r in $rows) { $mx += $r.X; $my += $r.Y; $mz += $r.Z }
+    $mx /= $n; $my /= $n; $mz /= $n
+    $sxx = 0.0; $sxy = 0.0; $syy = 0.0; $sxz = 0.0; $syz = 0.0
+    foreach ($r in $rows) {
+        $dx = $r.X - $mx; $dy = $r.Y - $my; $dz = $r.Z - $mz
+        $sxx += $dx * $dx; $sxy += $dx * $dy; $syy += $dy * $dy; $sxz += $dx * $dz; $syz += $dy * $dz
+    }
+    $det = $sxx * $syy - $sxy * $sxy
+    if ($sxx -le 0 -or $syy -le 0 -or $det -le (1e-6 * $sxx * $syy)) {
+        $out.problem = "board_degenerate"
+        $out.why = "the board touch points lie on one line, so no surface can be fitted through them"
+        return $out
+    }
+    $a = ($sxz * $syy - $sxy * $syz) / $det
+    $b = ($sxx * $syz - $sxy * $sxz) / $det
+    $out.a = $a
+    $out.b = $b
+    $out.c = $mz - $a * $mx - $b * $my
+    $out.hull = Get-ConvexHull $rows.ToArray()
+    return $out
+}
+
+# The depth nozzle n presses to, to place a part of package $pkg at (x, y): the board surface at (x, y), less the part's thickness
+# (the part hangs below the nozzle end), plus the placement press, plus the nozzle's tip delta. Refused, with a code, when a
+# target is outside the touched area (the convex hull of the touch points, plus board.margin_mm), when the package has no
+# thickness, when the tip is unknown, and when the depth is not below home or is deeper than $zMaxMm. Never a number otherwise.
+# ⚠ A depth from this function is a commanded depth, not a measurement of a lift, and the surface it is worked from is a model of
+# the touches, not a survey. Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring
+# (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-PlaceDepth([int]$n, $x, $y, [string]$pkg, $cycle, [double]$zMaxMm, [string]$datumId = "") {
+    $out = @{ mm = $null; problem = ""; why = "" }
+    if (-not ((Test-FiniteNumber $x 1e6) -and (Test-FiniteNumber $y 1e6))) { $out.problem = "target_not_number"; $out.why = "the target X and Y must be finite numbers"; return $out }
+    $tip = Get-TipDelta $n $cycle
+    if ($tip.problem) { $out.problem = $tip.problem; $out.why = $tip.why; return $out }
+    $thick = $null
+    if ($cycle.packages.Contains($pkg)) { $thick = [double]$cycle.packages[$pkg].thickness_mm }
+    if ($null -eq $thick) { $out.problem = "package_unknown"; $out.why = "package " + $pkg + " has no thickness"; return $out }
+    $plane = Get-BoardPlane $cycle $datumId
+    if ($plane.problem) { $out.problem = $plane.problem; $out.why = $plane.why; return $out }
+    $dist = Get-HullDistance ([double]$x) ([double]$y) $plane.hull
+    if ($dist -gt [double]$cycle.board.margin_mm) {
+        $out.problem = "place_outside_touched_area"
+        $out.why = "the target X " + (Format-CycleNum $x) + ", Y " + (Format-CycleNum $y) + " is " + (Format-CycleNum ([Math]::Round($dist, 3))) + " mm outside the area the board was touched in (margin " + (Format-CycleNum $cycle.board.margin_mm) + " mm)"
+        return $out
+    }
+    $surface = $plane.a * [double]$x + $plane.b * [double]$y + $plane.c
+    $mm = $surface - $thick + [double]$cycle.place_press_mm.mm + [double]$tip.mm
+    if ($mm -gt $zMaxMm) { $out.problem = "depth_over_max"; $out.why = "the place depth for nozzle " + $n + " is " + (Format-CycleNum ([Math]::Round($mm, 3))) + " mm, deeper than z_max_down_mm " + (Format-CycleNum $zMaxMm); return $out }
+    if ($mm -le 0) { $out.problem = "depth_not_below_home"; $out.why = "the place depth for nozzle " + $n + " is not below home"; return $out }
+    $out.mm = [Math]::Round($mm, 3)
+    return $out
+}
+
+# The latest pair of board touches, one by nozzle $n and one by the reference nozzle, at the same spot (within
+# $cycleTouchPairMm), or $null. Returns @{ n; ref }: the two points.
+function Get-TouchPair($cycle, [int]$n) {
+    $ref = [int]$cycle.ref_nozzle
+    $pts = @($cycle.board.points)
+    $found = $null
+    for ($i = $pts.Count - 1; $i -ge 0; $i--) {
+        $p = $pts[$i]
+        if ([int]$p.nozzle -ne $n) { continue }
+        for ($j = $pts.Count - 1; $j -ge 0; $j--) {
+            $q = $pts[$j]
+            if ([int]$q.nozzle -ne $ref) { continue }
+            $d = [Math]::Sqrt(([double]$p.x_mm - [double]$q.x_mm) * ([double]$p.x_mm - [double]$q.x_mm) + ([double]$p.y_mm - [double]$q.y_mm) * ([double]$p.y_mm - [double]$q.y_mm))
+            if ($d -le $cycleTouchPairMm) { $found = @{ n = $p; ref = $q }; break }
+        }
+        if ($null -ne $found) { break }
+    }
+    return $found
+}
+
+# Parses a route's package name against the nominal list. '' when it is one of them, else the sentence.
+function Test-CyclePackageName([string]$pkg) {
+    $nominal = Get-CyclePackageNominal
+    if ($nominal.Contains($pkg)) { return "" }
+    return ("package " + (Limit-CycleText $pkg) + " is not one of " + (@($nominal.Keys) -join ", "))
+}
+
+# --- the routes' work: each returns @{ ok; text; code; message }; the route answers with Get-CycleAnswer or the refusal ----
+
+# Feeder n's position is taught from the gantry now (the top camera centred on the pocket is the operator's word). Refused
+# without a datum, on a corner_manual datum while switch homing is available, when disarmed, when the ZMC cannot be asked, and
+# outside the soft limits (Get-GantryReadyProblem, the Test-GantryReady rule), and while a move is judged off target (the
+# Get-GantryOffTargetRefusal rule: the carriage's position is not confirmed). The record carries the datum it was taught under.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. Teaching moves nothing.
+function Invoke-FeederTeach([string]$idText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $fd = [int]$id.value
+    $gate = Get-GantryReadyProblem
+    if ($null -ne $gate) { return (New-CycleFailure ([string]$gate.text) ([string]$gate.code)) }
+    $off = Get-GantryOffTargetRefusal
+    if ($null -ne $off) { return (New-CycleFailure ([string]$off.text) ([string]$off.code)) }
+    $pos = Get-GantryPositionMm
+    if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
+    $sl = Get-CycleSoftLimitProblem $pos.x_mm $pos.y_mm
+    if ($sl) { return (New-CycleProblem ("feeder " + $fd + " is not taught: " + $sl) "outside_soft_limits") }
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    $rec.x_mm = [Math]::Round($pos.x_mm, 3)
+    $rec.y_mm = [Math]::Round($pos.y_mm, 3)
+    $rec.xy_source = "taught_topcam"
+    $rec.datum_source = [string]$machineState.datum_source
+    $rec.datum_id = [string]$machineState.datum_id
+    $rec.taught_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $msg = "Feeder " + $fd + " taught at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm, datum " + $rec.datum_id
+    Write-Journal "config.changed" $msg @{ what = "feeder_position"; section = "feeders"; file = "feeders.json"; feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id } "gantry"
+    Write-Journal "feeder.taught" $msg @{ feeder = $fd; x_mm = $rec.x_mm; y_mm = $rec.y_mm; datum_id = $rec.datum_id; datum_source = $rec.datum_source } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Records a pick depth for feeder n: nozzle k's commanded depth, referred to the reference nozzle through k's tip delta. Refused
+# unless the feeder has a taught position, the gantry is standing still and off no target, the nozzle is over that pocket (within
+# $cycleReachMm of it, by the server's own belief of the nozzle's place: the gantry counter plus the calibration's offsets), the
+# nozzle has a known height, is not in a Z move's busy window or holding an unconfirmed one, and is below home and no deeper than
+# z_max_down_mm, and has a tip delta. Moves nothing; reads the gantry counter, and writes only feeders.json.
+# ⚠ The pocket check is a tolerance on a belief. It is NOT a sensor: nothing sees the part or the tip. The depth recorded is the
+# depth the server had commanded for nozzle k when the operator pressed record. Residuals, restated: the E-stop is single-channel
+# and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the
+# soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is
+# a belief; the effect of 106r on a Z lift is unproven.
+function Invoke-FeederDepth([string]$idText, [string]$nozText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { return (New-CycleProblem $nz.why "nozzle_id") }
+    $fd = [int]$id.value
+    $noz = [int]$nz.value
+    $off = Get-GantryOffTargetRefusal
+    if ($null -ne $off) { return (New-CycleFailure ([string]$off.text) ([string]$off.code)) }
+    $settled = Get-GantrySettledProblem
+    if ($null -ne $settled) { return $settled }
+    $pos = Get-GantryPositionMm
+    if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
+    $wg = Get-NozzleWorkGate $noz
+    if ($null -ne $wg) { return $wg }
+    $h = Get-NozzleDepthMm $noz
+    if ($null -ne $h.problem -and $h.problem -ne "") { return (New-CycleProblem $h.why $h.problem) }
+    $zmax = [double]$headCfg.z_max_down_mm
+    if ($h.mm -le 0) { return (New-CycleProblem ("nozzle " + $noz + " is not below home (its height is " + (Format-CycleNum $h.mm) + " mm) - jog it down onto the part first") "depth_not_below_home") }
+    if ($h.mm -gt $zmax) { return (New-CycleProblem ("nozzle " + $noz + " is " + (Format-CycleNum $h.mm) + " mm down, deeper than z_max_down_mm " + (Format-CycleNum $zmax)) "depth_over_max") }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first, so that the nozzle can be checked over its pocket") "feeder_not_taught") }
+    $xy = Get-NozzleBoardXy $noz $pos.x_mm $pos.y_mm
+    if (-not $xy.ok) { return (New-CycleProblem $xy.why $xy.code) }
+    $reach = [Math]::Sqrt(([double]$xy.x - [double]$rec.x_mm) * ([double]$xy.x - [double]$rec.x_mm) + ([double]$xy.y - [double]$rec.y_mm) * ([double]$xy.y - [double]$rec.y_mm))
+    if ($reach -gt $cycleReachMm) {
+        return (New-CycleProblem ("nozzle " + $noz + " is " + (Format-CycleNum ([Math]::Round($reach, 3))) + " mm from feeder " + $fd + "'s pocket (the tolerance is " + (Format-CycleNum $cycleReachMm) + " mm) - jog it onto the pocket first") "nozzle_not_at_pocket")
+    }
+    $tip = Get-TipDelta $noz $cs.data
+    if ($tip.problem) { return (New-CycleProblem $tip.why $tip.problem) }
+    $ref = [Math]::Round($h.mm - [double]$tip.mm, 3)
+    $rec.pick_depth_mm = $ref
+    $rec.depth_source = "touch"
+    $rec.depth_nozzle = $noz
+    $rec.depth_delta_mm = [double]$tip.mm
+    $rec.depth_at = (Get-Date).ToUniversalTime().ToString("o")
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $msg = "Feeder " + $fd + " pick depth recorded: nozzle " + $noz + " at " + (Format-CycleNum $h.mm) + " mm, referred to the reference nozzle as " + (Format-CycleNum $ref) + " mm"
+    Write-Journal "config.changed" $msg @{ what = "feeder_pick_depth"; section = "feeders"; file = "feeders.json"; feeder = $fd; nozzle = $noz; pick_depth_mm = $ref; depth_delta_mm = [double]$tip.mm } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Sets a feeder's pocket angle, interval, settle, kind, advance and enabled. Each value is optional; every value is checked before
+# anything is written. A feeder with no record yet is given the defaults first.
+function Invoke-FeederSet([string]$idText, $values) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $fd = [int]$id.value
+    $given = @{}
+    foreach ($k in @('angle', 'interval', 'settle', 'kind', 'advance', 'enabled')) {
+        if (Test-CycleHas $values $k) { $t = [string](Get-CycleValue $values $k); if ($t -ne "") { $given[$k] = $t } }
+    }
+    if ($given.Count -eq 0) { return (New-CycleProblem ("nothing to set for feeder " + $fd + " - give an angle, interval, settle, kind, advance or enabled") "request_empty") }
+    $parsed = @{}
+    if ($given.ContainsKey('angle')) { $r = Read-CycleNumber $given.angle -180 180 "pocket angle"; if (-not $r.ok) { return (New-CycleProblem $r.why "feeder_value") }; $parsed.angle = [Math]::Round($r.value, 3) }
+    if ($given.ContainsKey('interval')) { $r = Read-CycleInteger $given.interval 10 500 "interval"; if (-not $r.ok) { return (New-CycleProblem $r.why "feeder_value") }; $parsed.interval = [int]$r.value }
+    if ($given.ContainsKey('settle')) { $r = Read-CycleInteger $given.settle 0 1000 "settle"; if (-not $r.ok) { return (New-CycleProblem $r.why "feeder_value") }; $parsed.settle = [int]$r.value }
+    if ($given.ContainsKey('kind')) { if (@('pneumatic', 'unknown') -notcontains $given.kind.ToLowerInvariant()) { return (New-CycleProblem ("kind must be pneumatic or unknown, not '" + (Limit-CycleText $given.kind) + "'") "feeder_value") }; $parsed.kind = $given.kind.ToLowerInvariant() }
+    if ($given.ContainsKey('advance')) { if (@('before_pick', 'after_pick') -notcontains $given.advance.ToLowerInvariant()) { return (New-CycleProblem ("advance must be before_pick or after_pick, not '" + (Limit-CycleText $given.advance) + "'") "feeder_value") }; $parsed.advance = $given.advance.ToLowerInvariant() }
+    if ($given.ContainsKey('enabled')) { $r = Read-CycleBool $given.enabled "enabled"; if (-not $r.ok) { return (New-CycleProblem $r.why "feeder_value") }; $parsed.enabled = [bool]$r.value }
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $key = [string]$fd
+    $rec = $st.data.feeders[$key]
+    if ($null -eq $rec) { $rec = New-FeederRecord }
+    $changed = @()
+    if ($parsed.ContainsKey('angle')) { $rec.pocket_angle_deg = $parsed.angle; $rec.pocket_angle_source = "operator"; $changed += "pocket_angle_deg" }
+    if ($parsed.ContainsKey('interval')) { $rec.interval_ms = $parsed.interval; $rec.interval_source = "operator"; $changed += "interval_ms" }
+    if ($parsed.ContainsKey('settle')) { $rec.tape_settle_ms = $parsed.settle; $rec.tape_settle_source = "operator"; $changed += "tape_settle_ms" }
+    if ($parsed.ContainsKey('kind')) { $rec.kind = $parsed.kind; $changed += "kind" }
+    if ($parsed.ContainsKey('advance')) { $rec.advance = $parsed.advance; $rec.advance_source = "operator"; $changed += "advance" }
+    if ($parsed.ContainsKey('enabled')) { $rec.enabled = $parsed.enabled; $changed += "enabled" }
+    $st.data.feeders[$key] = $rec
+    $rb = Get-ReadBackProblem "feeders.json" $st.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $feedersFile $st.data
+    if ($why) { return (New-CycleProblem $why "feeders_write") }
+    $msg = "Feeder " + $fd + " set: " + ($changed -join ", ")
+    Write-Journal "config.changed" $msg @{ what = "feeder_settings"; section = "feeders"; file = "feeders.json"; feeder = $fd; changed = $changed } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# The top camera over feeder n's pocket, through Start-GantryMoveTo (its gates, its texts and its arrival read-back). Refused
+# when the feeder has no taught position. The datum it was taught under is shown in the message when it is not the current one.
+# ⚠ This is the ONLY motion in the cycle data. It moves the top camera under the host's own soft limits, which no controller or
+# drive enforces, and it is a move like any other, so the E-stop is the only stop known to reach all three controllers. Residuals,
+# restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; racking
+# (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Invoke-FeederVisit([string]$idText) {
+    $id = Read-CycleInteger $idText 1 $cycleFeederCount "feeder"
+    if (-not $id.ok) { return (New-CycleProblem $id.why "feeder_id") }
+    $fd = [int]$id.value
+    $st = Get-FeedersFileState
+    if ($st.problem) { return (New-CycleProblem $st.problem "feeders_file") }
+    $rec = $st.data.feeders[[string]$fd]
+    if ($null -eq $rec -or $null -eq $rec.x_mm) { return (New-CycleProblem ("feeder " + $fd + " has no taught position yet - teach it first") "feeder_not_taught") }
+    $refusal = Start-GantryMoveTo ([double]$rec.x_mm) ([double]$rec.y_mm) 0
+    if ($null -ne $refusal) { return (New-CycleFailure ([string]$refusal.text) ([string]$refusal.code)) }
+    $note = ""
+    if ([string]$rec.datum_id -ne [string]$machineState.datum_id) { $note = " (taught under datum " + [string]$rec.datum_id + ", the current datum is " + [string]$machineState.datum_id + ")" }
+    return (New-CycleSuccess ("Feeder " + $fd + ": the top camera is moving to the pocket at X " + (Format-CycleNum $rec.x_mm) + ", Y " + (Format-CycleNum $rec.y_mm) + " mm" + $note))
+}
+
+# Records a board touch: nozzle n is down on the board, and its place in gantry coordinates (G + top_link + offset_n) and its
+# commanded depth are kept. The depth is referred with the nozzle's tip delta when the surface is worked out, not here. Refused
+# when the gantry is moving or not ready, the nozzle has no known height or is at home or deeper than z_max_down_mm, the
+# calibration does not give the nozzle's place, or the board is full. Moves nothing.
+# ⚠ The touch is the operator's word that the nozzle is on the board, and its depth is the depth the server had commanded. Residuals,
+# restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+# or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Invoke-BoardTouch([string]$nozText, [string]$job) {
+    $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { return (New-CycleProblem $nz.why "nozzle_id") }
+    $noz = [int]$nz.value
+    $gate = Get-GantryReadyProblem
+    if ($null -ne $gate) { return (New-CycleFailure ([string]$gate.text) ([string]$gate.code)) }
+    $off = Get-GantryOffTargetRefusal
+    if ($null -ne $off) { return (New-CycleFailure ([string]$off.text) ([string]$off.code)) }
+    $pos = Get-GantryPositionMm
+    if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
+    $wg = Get-NozzleWorkGate $noz
+    if ($null -ne $wg) { return $wg }
+    $h = Get-NozzleDepthMm $noz
+    if ($null -ne $h.problem -and $h.problem -ne "") { return (New-CycleProblem $h.why $h.problem) }
+    $zmax = [double]$headCfg.z_max_down_mm
+    if ($h.mm -le 0) { return (New-CycleProblem ("nozzle " + $noz + " is not below home (its height is " + (Format-CycleNum $h.mm) + " mm) - jog it down onto the board first") "depth_not_below_home") }
+    if ($h.mm -gt $zmax) { return (New-CycleProblem ("nozzle " + $noz + " is " + (Format-CycleNum $h.mm) + " mm down, deeper than z_max_down_mm " + (Format-CycleNum $zmax)) "depth_over_max") }
+    $xy = Get-NozzleBoardXy $noz $pos.x_mm $pos.y_mm
+    if (-not $xy.ok) { return (New-CycleProblem $xy.why $xy.code) }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    if (@($cs.data.board.points).Count -ge $cycleBoardMax) { return (New-CycleProblem ("the board holds " + $cycleBoardMax + " touch points - clear it first") "board_full") }
+    $point = [ordered]@{
+        x_mm = [Math]::Round($xy.x, 3); y_mm = [Math]::Round($xy.y, 3); depth_mm = [Math]::Round($h.mm, 3); nozzle = $noz
+        at = (Get-Date).ToUniversalTime().ToString("o"); job = (Limit-CycleText $job); datum_id = [string]$machineState.datum_id
+        offset_measured = [bool]$xy.offset_measured
+    }
+    $cs.data.board.points = @($cs.data.board.points) + @($point)
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Board touch recorded: nozzle " + $noz + " at X " + (Format-CycleNum $point.x_mm) + ", Y " + (Format-CycleNum $point.y_mm) + " mm, depth " + (Format-CycleNum $point.depth_mm) + " mm (" + @($cs.data.board.points).Count + " touch points)"
+    Write-Journal "config.changed" $msg @{ what = "board_touch"; section = "cycle"; file = "cycle.json"; nozzle = $noz; x_mm = $point.x_mm; y_mm = $point.y_mm; depth_mm = $point.depth_mm; points = @($cs.data.board.points).Count } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Clears the board surface's touch points. The tip deltas, packages and reject station are kept.
+function Invoke-BoardClear {
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $n = @($cs.data.board.points).Count
+    $cs.data.board.points = @()
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Board surface cleared: " + $n + " touch points removed"
+    Write-Journal "config.changed" $msg @{ what = "board_clear"; section = "cycle"; file = "cycle.json"; removed = $n } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Sets nozzle n's tip delta, from bottom focus (C6's focus depths, both nozzles measured) or from a touch (the latest pair of
+# board touches of nozzle n and the reference nozzle at the same spot). The reference nozzle's tip is zero by definition. A tip moves
+# every depth computed for that nozzle, so it is a commanded-depth input; it moves nothing itself. ⚠ Residuals, restated: the
+# E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+# drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+# the effect of 106r on a Z lift is unproven.
+function Invoke-TipSet([string]$nozText, [string]$source) {
+    $nz = Read-CycleInteger $nozText 1 ([int]$headCfg.nozzle_count) "nozzle"
+    if (-not $nz.ok) { return (New-CycleProblem $nz.why "nozzle_id") }
+    $noz = [int]$nz.value
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $ref = [int]$cs.data.ref_nozzle
+    if ($noz -eq $ref) { return (New-CycleProblem ("nozzle " + $noz + " is the reference nozzle, so its tip is the zero") "tip_is_reference") }
+    $src = ([string]$source).Trim().ToLowerInvariant()
+    $delta = 0.0
+    if ($src -eq "bottom_focus") {
+        $rd = Read-CalibFile
+        if ($rd.problem) { return (New-CycleProblem $rd.problem "calibration_unreadable") }
+        if ($null -eq $rd.data) { return (New-CycleProblem "there is no nozzle-calibration.json yet, so there is no bottom-camera focus" "tip_focus_not_measured") }
+        if ((Get-CalibFrame $rd.data) -ne "nozzle_1") { return (New-CycleProblem "nozzle-calibration.json is still in the old top-camera frame" "calibration_frame") }
+        $a = $rd.data.nozzles."$noz"
+        $b = $rd.data.nozzles."$ref"
+        foreach ($pair in @(@($a, $noz), @($b, $ref))) {
+            $nzr = $pair[0]
+            if ($null -eq $nzr -or $nzr.calibrated -ne $true -or -not (Test-FiniteNumber $nzr.focus_z_steps 1e6)) {
+                return (New-CycleProblem ("nozzle " + $pair[1] + " has no measured bottom-camera focus (calibrated is not true in nozzle-calibration.json), so its tip cannot be taken from focus") "tip_focus_not_measured")
+            }
+        }
+        $delta = [Math]::Round(([double]$a.focus_z_steps - [double]$b.focus_z_steps) / [double]$headCfg.z_pulses_per_mm, 3)
+    } elseif ($src -eq "touch") {
+        $pair = Get-TouchPair $cs.data $noz
+        if ($null -eq $pair) { return (New-CycleProblem ("no board touch of nozzle " + $noz + " and of the reference nozzle " + $ref + " at the same spot (within " + (Format-CycleNum $cycleTouchPairMm) + " mm) - touch the board with both first") "tip_touch_pair_missing") }
+        $delta = [Math]::Round([double]$pair.n.depth_mm - [double]$pair.ref.depth_mm, 3)
+    } else {
+        return (New-CycleProblem ("the tip source must be bottom_focus or touch, not '" + (Limit-CycleText $source) + "'") "tip_source")
+    }
+    $cs.data.tips[[string]$noz] = [ordered]@{ delta_mm = [double]$delta; source = $src }
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Tip of nozzle " + $noz + " set to " + (Format-CycleNum $delta) + " mm against the reference nozzle " + $ref + " (" + $src + ")"
+    Write-Journal "config.changed" $msg @{ what = "tip"; section = "cycle"; file = "cycle.json"; nozzle = $noz; delta_mm = [double]$delta; source = $src } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Sets a package's measured thickness, in mm, from 0.01 to 5. The thickness is taken off every place depth for that package, so it is
+# a commanded-depth input; it moves nothing. ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external
+# device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+function Invoke-PackageSet([string]$pkgText, [string]$mmText) {
+    $pkg = ([string]$pkgText).Trim()
+    $why = Test-CyclePackageName $pkg
+    if ($why) { return (New-CycleProblem $why "package_unknown") }
+    $r = Read-CycleNumber $mmText 0.01 5 "package thickness"
+    if (-not $r.ok) { return (New-CycleProblem $r.why "package_value") }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $mm = [Math]::Round($r.value, 3)
+    $cs.data.packages[$pkg] = [ordered]@{ thickness_mm = [double]$mm; source = "measured" }
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Package " + $pkg + " thickness set to " + (Format-CycleNum $mm) + " mm (measured)"
+    Write-Journal "config.changed" $msg @{ what = "package_thickness"; section = "cycle"; file = "cycle.json"; package = $pkg; thickness_mm = [double]$mm } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Records the reject station as the TOP-CAMERA point the gantry is at now: the gantry point at which the top camera is over the reject
+# bin, in the same frame as a feeder's position (the reject is a point on the board model's top-camera frame, not a nozzle's place).
+# It is kept with the datum it was recorded under. The drop depth is kept if one was set, and is set by /api/cycle/reject/drop-depth.
+# Refused as a teach is (the Test-GantryReady rule), while a move is judged off target, and outside the soft limits.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven. Nothing checks that a bin is under the point.
+function Invoke-RejectSetHere {
+    $gate = Get-GantryReadyProblem
+    if ($null -ne $gate) { return (New-CycleFailure ([string]$gate.text) ([string]$gate.code)) }
+    $off = Get-GantryOffTargetRefusal
+    if ($null -ne $off) { return (New-CycleFailure ([string]$off.text) ([string]$off.code)) }
+    $pos = Get-GantryPositionMm
+    if (-not $pos.ok) { return (New-CycleFailure ([string]$pos.text) ([string]$pos.code)) }
+    $sl = Get-CycleSoftLimitProblem $pos.x_mm $pos.y_mm
+    if ($sl) { return (New-CycleProblem ("the reject station is not recorded: " + $sl) "outside_soft_limits") }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $drop = $null
+    if ($null -ne $cs.data.reject) { $drop = $cs.data.reject.drop_depth_mm }
+    $cs.data.reject = [ordered]@{
+        x_mm = [Math]::Round($pos.x_mm, 3); y_mm = [Math]::Round($pos.y_mm, 3); drop_depth_mm = $drop
+        datum_id = [string]$machineState.datum_id; datum_source = [string]$machineState.datum_source
+        at = (Get-Date).ToUniversalTime().ToString("o")
+    }
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Reject station set at X " + (Format-CycleNum $cs.data.reject.x_mm) + ", Y " + (Format-CycleNum $cs.data.reject.y_mm) + " mm"
+    if ($null -eq $drop) { $msg += " - its drop depth is not set yet" }
+    Write-Journal "config.changed" $msg @{ what = "reject_station"; section = "cycle"; file = "cycle.json"; x_mm = $cs.data.reject.x_mm; y_mm = $cs.data.reject.y_mm; datum_id = $cs.data.reject.datum_id } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# Sets the reject station's drop depth, in mm below home, from 0.01 to z_max_down_mm. Refused until the station is recorded.
+function Invoke-RejectDropDepth([string]$mmText) {
+    $zmax = [double]$headCfg.z_max_down_mm
+    $r = Read-CycleNumber $mmText 0.01 $zmax "drop depth"
+    if (-not $r.ok) { return (New-CycleProblem $r.why "drop_depth") }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    if ($null -eq $cs.data.reject) { return (New-CycleProblem "there is no reject station yet - record it first" "reject_station_missing") }
+    $mm = [Math]::Round($r.value, 3)
+    $cs.data.reject.drop_depth_mm = [double]$mm
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Reject drop depth set to " + (Format-CycleNum $mm) + " mm"
+    Write-Journal "config.changed" $msg @{ what = "reject_drop_depth"; section = "cycle"; file = "cycle.json"; drop_depth_mm = [double]$mm } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# The Z timing model from a measurement (hamed's decision, as step 13 says): base ms and ms per mm, source 'measured'. Written to
+# cycle.json, and then used by Move-NozzleZ's busy windows and the travel allowance from the next Z move on. ⚠ This changes the
+# model every Z move's busy window is computed from, so a too-small figure lets a nozzle be counted as up sooner than it is.
+# It is the operator's figure, not one this server measured. The head board acknowledges nothing, so the timing is a belief.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven. Nothing checks the
+# figure against the step-13 measurement that produced it.
+function Invoke-ZTimingSet([string]$baseText, [string]$msText) {
+    $b = Read-CycleNumber $baseText 0 5000 "base_ms"
+    if (-not $b.ok) { return (New-CycleProblem $b.why "z_timing_value") }
+    $m = Read-CycleNumber $msText 1 1000 "ms_per_mm"
+    if (-not $m.ok) { return (New-CycleProblem $m.why "z_timing_value") }
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $base = [Math]::Round($b.value, 3)
+    $per = [Math]::Round($m.value, 3)
+    $cs.data.z_timing = [ordered]@{ base_ms = [double]$base; ms_per_mm = [double]$per; source = "measured" }
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $zTimingCfg.base_ms = [double]$base
+    $zTimingCfg.ms_per_mm = [double]$per
+    $zTimingCfg.source = "measured"
+    $msg = "Z timing model set from a measurement: " + (Format-CycleNum $base) + " ms + " + (Format-CycleNum $per) + " ms per mm (measured)"
+    Write-Journal "config.changed" $msg @{ what = "z_timing_model"; section = "cycle"; file = "cycle.json"; base_ms = [double]$base; ms_per_mm = [double]$per; source = "measured" } "head"
+    return (New-CycleSuccess $msg)
+}
+
+# The cycle's settings the page sends: blow time, dwell, hover, place press, pick bite and the console flag. Each is optional and
+# checked before anything is written. Blow cannot be switched on: its polarity is unproven (docs/CYCLE-DATA.md). The hover, press and
+# bite are depths the executor will command, and nothing here moves a lift. ⚠ Residuals, restated: the E-stop is single-channel and
+# needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+# (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is
+# unproven.
+function Invoke-CycleSet($values) {
+    $parsed = [ordered]@{}
+    $changed = @()
+    $cs = Get-CycleFileState
+    if ($cs.problem) { return (New-CycleProblem $cs.problem "cycle_file") }
+    $fields = @(
+        @('blow_enabled', 'bool'), @('blow_ms', 'integer', 0, 2000), @('dwell_pick_ms', 'integer', 0, 5000), @('dwell_place_ms', 'integer', 0, 5000),
+        @('hover_mm', 'number', 0, 42), @('place_press_mm', 'number', 0, 5), @('pick_bite_mm', 'number', 0, 5), @('console_presence_pause', 'bool')
+    )
+    foreach ($f in $fields) {
+        $k = [string]$f[0]
+        if (-not (Test-CycleHas $values $k)) { continue }
+        $t = [string](Get-CycleValue $values $k)
+        if ($t.Trim() -eq "") { continue }
+        if ($f[1] -eq 'bool') {
+            $r = Read-CycleBool $t $k
+            if (-not $r.ok) { return (New-CycleProblem $r.why "cycle_value") }
+            $parsed[$k] = [bool]$r.value
+        } elseif ($f[1] -eq 'integer') {
+            $r = Read-CycleInteger $t ([double]$f[2]) ([double]$f[3]) $k
+            if (-not $r.ok) { return (New-CycleProblem $r.why "cycle_value") }
+            $parsed[$k] = [int]$r.value
+        } else {
+            $r = Read-CycleNumber $t ([double]$f[2]) ([double]$f[3]) $k
+            if (-not $r.ok) { return (New-CycleProblem $r.why "cycle_value") }
+            $parsed[$k] = [Math]::Round($r.value, 3)
+        }
+    }
+    if ($parsed.Count -eq 0) { return (New-CycleProblem "nothing to set - give a blow time, a dwell, a hover, a press, a bite or the console flag" "request_empty") }
+    if ($parsed.Contains('blow_enabled') -and $parsed['blow_enabled']) {
+        return (New-CycleProblem "blow cannot be switched on - the blow valve's polarity is unproven (use Purge)" "blow_polarity_unproven")
+    }
+    if ($parsed.Contains('blow_ms')) { $cs.data.blow.ms = [int]$parsed['blow_ms']; $cs.data.blow.source = "operator"; $changed += "blow_ms" }
+    if ($parsed.Contains('blow_enabled')) { $cs.data.blow.enabled = $false; $changed += "blow_enabled" }
+    if ($parsed.Contains('dwell_pick_ms')) { $cs.data.dwell.pick_ms = [int]$parsed['dwell_pick_ms']; $cs.data.dwell.source = "operator"; $changed += "dwell_pick_ms" }
+    if ($parsed.Contains('dwell_place_ms')) { $cs.data.dwell.place_ms = [int]$parsed['dwell_place_ms']; $cs.data.dwell.source = "operator"; $changed += "dwell_place_ms" }
+    if ($parsed.Contains('hover_mm')) { $cs.data.hover_mm.mm = [double]$parsed['hover_mm']; $cs.data.hover_mm.source = "operator"; $changed += "hover_mm" }
+    if ($parsed.Contains('place_press_mm')) { $cs.data.place_press_mm.mm = [double]$parsed['place_press_mm']; $cs.data.place_press_mm.source = "operator"; $changed += "place_press_mm" }
+    if ($parsed.Contains('pick_bite_mm')) { $cs.data.pick_bite_mm.mm = [double]$parsed['pick_bite_mm']; $cs.data.pick_bite_mm.source = "operator"; $changed += "pick_bite_mm" }
+    if ($parsed.Contains('console_presence_pause')) { $cs.data.console_presence_pause = [bool]$parsed['console_presence_pause']; $changed += "console_presence_pause" }
+    $rb = Get-ReadBackProblem "cycle.json" $cs.data
+    if ($rb) { return (New-CycleProblem $rb "readback_refused") }
+    $why = Save-CycleFile $cycleFile $cs.data
+    if ($why) { return (New-CycleProblem $why "cycle_write") }
+    $msg = "Cycle settings changed: " + ($changed -join ", ")
+    Write-Journal "config.changed" $msg @{ what = "cycle_settings"; section = "cycle"; file = "cycle.json"; changed = $changed } "gantry"
+    return (New-CycleSuccess $msg)
+}
+
+# --- what the pages read -------------------------------------------------------------------------------------------------
+
+# The feeders the file holds, and the state of the file.
+function Get-FeedersView {
+    $st = Get-FeedersFileState
+    $list = [ordered]@{}
+    if ($st.problem -eq "") { foreach ($k in $st.data.feeders.Keys) { $list[$k] = $st.data.feeders[$k] } }
+    return [ordered]@{ feeder_count = $cycleFeederCount; file = "feeders.json"; exists = $st.exists; problem = $st.problem; feeders = $list }
+}
+
+# The park position: the code's default, the PC's machine-state.json value read at load (when it had one), and the value in use.
+# They are shown side by side and nothing here decides between them: the file's value is the one in use, as it always was.
+function Get-ParkReport {
+    $codeDef = [ordered]@{ x_mm = [double]$parkCodeDefault.x_mm; y_mm = [double]$parkCodeDefault.y_mm }
+    $fromFile = $null
+    if ($null -ne $parkFileValue) { $fromFile = [ordered]@{ x_mm = [double]$parkFileValue.x_mm; y_mm = [double]$parkFileValue.y_mm } }
+    $disagrees = $false
+    if ($null -ne $fromFile) { $disagrees = ($fromFile.x_mm -ne $codeDef.x_mm -or $fromFile.y_mm -ne $codeDef.y_mm) }
+    $note = "The park position in use is " + (Format-CycleNum $gantryCfg.park_x_mm) + ", " + (Format-CycleNum $gantryCfg.park_y_mm) + " mm, read from " + $(if ($null -ne $fromFile) { "machine-state.json" } else { "the code default" }) + " at start-up."
+    if ($disagrees) { $note += " The code default (" + (Format-CycleNum $codeDef.x_mm) + ", " + (Format-CycleNum $codeDef.y_mm) + " mm) disagrees with it. Shown, not resolved: the owner decides which one stands." }
+    return [ordered]@{ code_default = $codeDef; machine_state_json = $fromFile; in_use = [ordered]@{ x_mm = [double]$gantryCfg.park_x_mm; y_mm = [double]$gantryCfg.park_y_mm }; disagrees = $disagrees; note = $note }
+}
+
+# The cycle data as the page reads it: cycle.json, the feeders, the datum, the Z timing in use and the park report.
+function Get-CycleView {
+    $cs = Get-CycleFileState
+    $fv = Get-FeedersView
+    $boardCount = @($cs.data.board.points).Count
+    $plane = @{ problem = ""; used = 0; untipped = 0; datum_mismatch = 0 }
+    if ($boardCount -gt 0) { $p = Get-BoardPlane $cs.data ([string]$machineState.datum_id); $plane = @{ problem = $p.problem; used = $p.used; untipped = $p.untipped; datum_mismatch = $p.datum_mismatch; why = $p.why } }
+    return [ordered]@{
+        file = "cycle.json"; exists = $cs.exists; problem = $cs.problem; cycle = $cs.data
+        board = [ordered]@{ points = $boardCount; surface = $plane }
+        feeders = $fv
+        datum_id = [string]$machineState.datum_id; datum_source = [string]$machineState.datum_source
+        z_timing_in_use = [ordered]@{ base_ms = [double]$zTimingCfg.base_ms; ms_per_mm = [double]$zTimingCfg.ms_per_mm; source = [string]$zTimingCfg.source }
+        z_max_down_mm = [double]$headCfg.z_max_down_mm; z_pulses_per_mm = [double]$headCfg.z_pulses_per_mm; nozzle_count = [int]$headCfg.nozzle_count
+        park = (Get-ParkReport)
+        load_problems = [ordered]@{ cycle = [string]$script:cycleLoadProblem; feeders = [string]$script:feedersLoadProblem }
+    }
+}
+
+# The answer to a cycle route that wrote: the cycle view, with the message the change made.
+function Get-CycleAnswer([string]$message) {
+    $v = Get-CycleView
+    $v.success = $true
+    $v.message = $message
+    return $v
+}
+
+# A route's query string as a hashtable of its names and texts: the fields Invoke-FeederSet and Invoke-CycleSet read. The
+# request's NameValueCollection is not a dictionary the Test-CycleHas reader understands, so it is copied here.
+function Get-CycleQueryValues($qs) {
+    $h = @{}
+    if ($null -eq $qs) { return $h }
+    foreach ($k in @($qs.AllKeys)) { if ($null -ne $k) { $h[[string]$k] = [string]$qs[$k] } }
+    return $h
+}
+
+# Start-up: cycle.json is read once, and its Z timing model is the one Move-NozzleZ uses (step 13 says so). A file that cannot be
+# read leaves the built-in model (assumed) in use, says so in the journal, and is not written over. The feeders file is read by
+# each route that needs it, and its start-up state is recorded the same way.
+$script:cycleLoadProblem = ""
+$script:feedersLoadProblem = ""
+$cycleAtStart = Get-CycleFileState
+if ($cycleAtStart.problem -ne "") {
+    $script:cycleLoadProblem = [string]$cycleAtStart.problem
+    Write-Journal "config.file_unreadable" ("cycle.json: " + $cycleAtStart.problem + ". The Z timing model is the built-in one (assumed).") @{ file = "cycle.json"; load = $cycleAtStart.problem }
+} else {
+    $zTimingCfg.base_ms = [double]$cycleAtStart.data.z_timing.base_ms
+    $zTimingCfg.ms_per_mm = [double]$cycleAtStart.data.z_timing.ms_per_mm
+    $zTimingCfg.source = [string]$cycleAtStart.data.z_timing.source
+}
+$feedersAtStart = Get-FeedersFileState
+if ($feedersAtStart.problem -ne "") {
+    $script:feedersLoadProblem = [string]$feedersAtStart.problem
+    Write-Journal "config.file_unreadable" ("feeders.json: " + $feedersAtStart.problem + ". No feeder is used until the file is readable.") @{ file = "feeders.json"; load = $feedersAtStart.problem }
 }
 
 # Shared Live Machine State
@@ -7620,6 +9018,94 @@ while ($listener.IsListening) {
                 $machineState.last = [string]$zr.summary
                 Write-Journal "head.z_timing" ([string]$zr.summary) @{ nozzle = $noz; mm = $zr.mm; home_pulses = $zr.home_pulses; depth_pulses = $zr.depth_pulses; window_ms = $zr.window_ms; down_window_ms = $zr.down.window_ms; up_window_ms = $zr.up.window_ms; source = [string]$zr.timing.source; down_first_after_ms = $zr.down.first_after_ms; down_first_pulses = $zr.down.first_pulses; down_matches = [bool]$zr.down.matches; up_first_after_ms = $zr.up.first_after_ms; up_first_pulses = $zr.up.first_pulses; up_matches = [bool]$zr.up.matches; predicted_ms = $zr.down.predicted_ms; sign_checked = $false; changed_model = $false } "head"
                 Send-Json $machineState
+                continue
+            }
+
+            # ---- Production-cycle data (plan step 15, docs/CYCLE-DATA.md) -----------------------------------------------------
+            # The feeders, the board surface, the tips, the packages, the reject station and the cycle settings are the server's
+            # data, in feeders.json and cycle.json. A route that writes answers Get-CycleAnswer, or refuses with its text and code,
+            # and writes nothing after a refusal. The only route here that moves a motor is /api/feeder/visit, and it moves through
+            # Start-GantryMoveTo with that function's gates. ⚠ Residuals: as the header of the step-15 section.
+            if ($urlPath -eq "/api/feeders" -and $method -eq "GET") { Send-Json (Get-FeedersView); continue }
+            if ($urlPath -eq "/api/cycle/data" -and $method -eq "GET") { Send-Json (Get-CycleView); continue }
+
+            if ($urlPath -eq "/api/feeder/teach" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-FeederTeach ([string]$request.QueryString["id"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/feeder/depth" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-FeederDepth ([string]$request.QueryString["id"]) ([string]$request.QueryString["nozzle"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/feeder/set" -and $method -eq "POST") {
+                $cr = Invoke-FeederSet ([string]$request.QueryString["id"]) (Get-CycleQueryValues $request.QueryString)
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/feeder/visit" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-FeederVisit ([string]$request.QueryString["id"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Sync-Hardware-State
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+
+            if ($urlPath -eq "/api/cycle/board-touch" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-BoardTouch ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["job"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/board-clear" -and $method -eq "POST") {
+                $cr = Invoke-BoardClear
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/tip" -and $method -eq "POST") {
+                $cr = Invoke-TipSet ([string]$request.QueryString["nozzle"]) ([string]$request.QueryString["source"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/package" -and $method -eq "POST") {
+                $cr = Invoke-PackageSet ([string]$request.QueryString["pkg"]) ([string]$request.QueryString["mm"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/reject/set-here" -and $method -eq "POST") {
+                Sync-Hardware-State
+                $cr = Invoke-RejectSetHere
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/reject/drop-depth" -and $method -eq "POST") {
+                $cr = Invoke-RejectDropDepth ([string]$request.QueryString["mm"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/z-timing/set" -and $method -eq "POST") {
+                $cr = Invoke-ZTimingSet ([string]$request.QueryString["base_ms"]) ([string]$request.QueryString["ms_per_mm"])
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
+                continue
+            }
+            if ($urlPath -eq "/api/cycle/set" -and $method -eq "POST") {
+                $cr = Invoke-CycleSet (Get-CycleQueryValues $request.QueryString)
+                if (-not $cr.ok) { Send-Refusal $cr.text $cr.code; continue }
+                Send-Json (Get-CycleAnswer $cr.message)
                 continue
             }
 

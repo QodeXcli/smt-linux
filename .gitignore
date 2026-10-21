@@ -16,3 +16,18 @@ __pycache__/
 # The journal's data root (docs/JOURNAL.md): spool files, smt.db and its backups. Machine data,
 # not source. SMT_DATA_ROOT can move it out of the code folder.
 /data/
+
+# Production-cycle data (plan step 15, docs/CYCLE-DATA.md): the feeders, the cycle settings and the run files, with their
+# .bak copies and the dotted temporary files Write-JsonAtomic writes beside them. Machine data, not source.
+/feeders.json
+/cycle.json
+/run-plan.json
+/run-state.json
+/feeders.json.bak
+/cycle.json.bak
+/run-plan.json.bak
+/run-state.json.bak
+/.feeders.json.*.tmp
+/.cycle.json.*.tmp
+/.run-plan.json.*.tmp
+/.run-state.json.*.tmp

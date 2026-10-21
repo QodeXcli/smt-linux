@@ -2,7 +2,7 @@
 The SMT journal service: the one process that writes smt.db while SMT Studio runs.
 
 Standard library only (C:\\Python314 on the machine PC, python -I in the tests). It reads the
-spool files, the server's production-log.jsonl, four configuration files and the vision-cal
+spool files, the server's production-log.jsonl, six configuration files and the vision-cal
 records into the journal's SQLite database through journal_store.py, and answers the page on
 127.0.0.1:8083. It never talks to the machine, the ZMC or the vendor boards. Nothing in it can
 block or slow the PowerShell server, a separate process that only appends its own spool files,
@@ -155,6 +155,9 @@ ALLOWED_ORIGINS = ("http://localhost:8080", "http://localhost:8085",
 WATCHED = (
     ("machine-state.json", ("calibration", "gantry", "homing", "head", "motion")),
     ("nozzle-calibration.json", None),
+    # Production-cycle plan step 15: the feeders and the cycle data are watched as whole files (config.file_changed).
+    ("feeders.json", None),
+    ("cycle.json", None),
     ("job.json", None),
     ("vision-cal/active.json", None),
 )

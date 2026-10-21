@@ -114,6 +114,7 @@ the page start writing in later steps.
 | `board.stream_silent` | zmc | warning | گزارش موقعیت گانتری بیش از ۱ ثانیه نرسیده است (جریان x,X,Y,s)؛ موقعیت روی صفحه به‌روز نمی‌شود | server: `Update-BoardLiveness`, the gantry's position stream silent for more than 1 s after it was first heard; once per silence *(step 9)* |
 | `board.stream_resumed` | zmc | info | گزارش موقعیت گانتری دوباره رسید | server: `Update-BoardLiveness`, the stream heard again after a `board.stream_silent` *(step 9)* |
 | `config.changed` | config | info | تنظیمی از صفحه عوض شد | server: seven settings routes, `data.what` saying which *(step 6)* |
+| `feeder.taught` | config | info | موقعیت فیدر از گانتری ثبت شد | server: `Invoke-FeederTeach`, after `feeders.json` is written and before the answer; the same teach is also a `config.changed` *(step 15)* |
 | `config.file_changed` | config | info | فایل تنظیمات عوض شد | journal service: config watcher |
 | `config.values_lost` | config | warning | مقادیری از تنظیمات پاک شد | journal service: config watcher |
 | `config.file_unreadable` | config | warning | فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت | server: at start, when `machine-state.json` was not read *(step 5)* |
@@ -233,7 +234,14 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `head_rebooted` | `refusal` | warning | برد هد دوباره راه افتاده؛ تا ریست هد، حرکت آن رد می‌شود |
 | `gantry_board_restarted` | `refusal` | warning | برد گانتری دوباره راه افتاده؛ تا راه‌اندازی برد، فیدر، پمپ، نوار، کلمپ و ریل رد می‌شوند |
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
+| `cycle_data` | `refusal` | notice | داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
+
+The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every refusal of a cycle route begins
+`Cycle data refused: ` and ends `. Nothing was written.`, and `REFUSAL_RULES` takes that prefix first, so no other rule can
+take it: the cause is `cycle_data`. The route's own code is in `docs/CYCLE-DATA.md`. A refusal that a motion gate makes (the
+arm, the datum, the ZMC, the soft limits, a move's own refusal) keeps the text and the cause of that gate, because the route
+passes it through unchanged.
 
 The feeder refusals (production-cycle plan step 3, `CLASSIFIER_VERSION` 3). A feeder outside
 1..80 or an interval outside 10..500 ms is `request_invalid`. `feeders_halted` is a stroke asked
@@ -663,6 +671,7 @@ for a failed stage; it records it and goes on to the stages that can still help:
    the old file keeps its old sidecar. The configuration archive and the mirror copies are
    put in place the same way.
 6. `config-YYYYMMDD.zip` of `machine-state.json`, `nozzle-calibration.json` and `.bak`,
+   `feeders.json` and `.bak`, `cycle.json` and `.bak` (the production-cycle data, step 15),
    `job.json` and `.bak`, `production-log.jsonl`, `production-counters.json`,
    `vision-cal\active.json` and every file in `vision-cal\records\`, with a `MANIFEST` of each
    one's sha256 (`sha256sum -c MANIFEST` checks it). It is read back before it is kept, and is
@@ -780,8 +789,9 @@ a refused command:
 
 ### The config watcher
 
-Every 2 s it looks at four files in the code folder: `machine-state.json`,
-`nozzle-calibration.json`, `job.json` and `vision-cal\active.json`. A file whose
+Every 2 s it looks at six files in the code folder: `machine-state.json`,
+`nozzle-calibration.json`, `feeders.json`, `cycle.json` (step 15: both production-cycle files
+are watched as whole files, like `nozzle-calibration.json`), `job.json` and `vision-cal\active.json`. A file whose
 `(mtime_ns, size)` has not changed is not read again.
 
 - `machine-state.json` is read as UTF-8 with or without a BOM, and only its configuration
@@ -1208,6 +1218,7 @@ served:
 | `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
 | `request.forbidden` | the loop's cross-origin check, after `StatusCode = 403` and before the answer is written, as `Send-Refusal` records; at most one every 10 s *(step 6)* | `Forbidden: cross-origin request` | | `origin`, `fetch_site`, `path`, `method` (each cut to 200 characters), `suppressed` |
 | `config.changed` | seven routes, once the change is applied and before the answer (the next table) *(step 6)* | the route's own message (`machineState.last`) | | `what`, `section`, the new values |
+| `feeder.taught` | `Invoke-FeederTeach`, after `feeders.json` is written and before the answer; the same teach is also a `config.changed` *(step 15)* | `Feeder <n> taught at X <x>, Y <y> mm, datum <id>` | | `feeder`, `x_mm`, `y_mm`, `datum_id`, `datum_source` |
 | `calibration.saved` | `Write-CalibFile`, once the new file is in place, just before it returns `""`; a refused write records nothing *(step 6)* | `nozzle-calibration.json written.` | | `route` (the request that wrote it), `file`, `previous_kept_as` (`""` for a first file, `nozzle-calibration.json.bak`, or `.unreadable`) |
 | `job.saved` | `/api/job/save`, after `job.json` is written and before the answer *(step 6)* | `job.json written: <n> bytes.` | | `file`, `sha256` and `bytes` of exactly the bytes written, `name` (the job's, cut to 200 characters) |
 | `production.counters_reset` | `/api/production/reset-counters`, after the file is written and before the answer *(step 6)* | `Production counters zeroed; production-log.jsonl is kept.` | | `previous` (the counters it replaced, with their `since`), `since` (the new one) |
@@ -1228,6 +1239,17 @@ ZMC answers, so for a change made with the ZMC off, this event is the record):
 | `/api/io/datum-check`, the sensor found on another input | `home_input` | `homing` | `axis`, `x_datum_in` or `y1_datum_in` (the new input), `asked`, `confirmed` = false. The route changes the number and answers with a refusal, so both are recorded, the change first |
 | `/api/io/datum-check`, confirmed | `home_input_confirmed` | `homing` | `axis`, `input`, `x_input_confirmed` or `y1_input_confirmed` = true, `x_home_active_level` or `y1_home_active_level`, `method` |
 | `/api/gantry-board/init` | `gantry_board_parameters` | | `frames_commanded` (the frames, in order), `acknowledged` = false: the board acknowledges nothing and keeps none of it through a power-off |
+| `/api/feeder/teach` | `feeder_position` | `feeders` | `file`, `feeder`, `x_mm`, `y_mm`, `datum_id` *(step 15)* |
+| `/api/feeder/depth` | `feeder_pick_depth` | `feeders` | `file`, `feeder`, `nozzle`, `pick_depth_mm` (referred to the reference nozzle), `depth_delta_mm` *(step 15)* |
+| `/api/feeder/set` | `feeder_settings` | `feeders` | `file`, `feeder`, `changed` (the names set) *(step 15)* |
+| `/api/cycle/board-touch` | `board_touch` | `cycle` | `file`, `nozzle`, `x_mm`, `y_mm`, `depth_mm`, `points` *(step 15)* |
+| `/api/cycle/board-clear` | `board_clear` | `cycle` | `file`, `removed` *(step 15)* |
+| `/api/cycle/tip` | `tip` | `cycle` | `file`, `nozzle`, `delta_mm`, `source` (`bottom_focus` or `touch`) *(step 15)* |
+| `/api/cycle/package` | `package_thickness` | `cycle` | `file`, `package`, `thickness_mm` *(step 15)* |
+| `/api/cycle/reject/set-here` | `reject_station` | `cycle` | `file`, `x_mm`, `y_mm`, `datum_id` *(step 15)* |
+| `/api/cycle/reject/drop-depth` | `reject_drop_depth` | `cycle` | `file`, `drop_depth_mm` *(step 15)* |
+| `/api/cycle/z-timing/set` | `z_timing_model` | `cycle` (the subject is `head`) | `file`, `base_ms`, `ms_per_mm`, `source` = `measured` *(step 15)* |
+| `/api/cycle/set` | `cycle_settings` | `cycle` | `file`, `changed` (the names set) *(step 15)* |
 
 **The rate limit.** The two hooks that can repeat as fast as something else calls them, a ZMC
 command answered with an error and a cross-origin request, go through `Test-JournalRate`: one
@@ -1862,6 +1884,27 @@ Production-cycle plan step 13 names the functions and the refusals; these choice
   sign is reported and not compared). `down_window_ms` and `up_window_ms` are the windows each stroke was timed in: at
   least 3 s, and its predicted time plus 1 s when that is longer. A stroke that timed nothing is written with no
   `first_after_ms`.
+
+### Where the plan was silent (step 15)
+
+Production-cycle plan step 15 names the functions and the routes; these choices are the rest. `CLASSIFIER_VERSION` is 12.
+
+- **One prefix, one rule.** Every refusal of a cycle route is `Cycle data refused: <why>. Nothing was written.`, built by
+  `New-CycleProblem`, and `REFUSAL_RULES` takes that prefix first, as `cycle_data`. The gates' own texts (the arm, the datum,
+  the ZMC, the soft limits, a move's refusal) are not rewritten, so they keep their causes.
+- **A teach is two rows.** It writes `config.changed` (`what` = `feeder_position`, the form every settings change takes) and
+  `feeder.taught`, which is filed under its own kind so a teach can be found without reading each `what`. Every other step-15
+  route writes `config.changed` only.
+- **`section` names the file's part, and `file` the file.** Feeder routes say `feeders`, cycle routes say `cycle`. The Z timing
+  model is the head's, so its row's subject is `head`, as the head's own rows are.
+- **The gantry routes synchronise first.** The teach, the visit, the board touch and the reject station call
+  `Sync-Hardware-State` before their gate, as the move route does, so a refusal is answered from the state the controller
+  reported.
+- **Start-up reads each file once.** An unreadable `cycle.json` leaves the built-in Z timing model (`assumed`) in use and
+  journals `config.file_unreadable` once; an unreadable `feeders.json` journals the same and no feeder is used until it is
+  readable. Neither file is written over.
+- **The watcher reads both files whole** (`feeders.json` and `cycle.json`, both with no sections), so a hand edit is a
+  `config.file_changed`, as `nozzle-calibration.json`'s is.
 
 ## Not yet run on the machine PC
 

@@ -135,7 +135,8 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 11              # bump when a rule below changes: old rows are re-classified
+# Production-cycle plan step 15 (CLASSIFIER_VERSION 12): the cycle_data rule, the first refusal rule.
+CLASSIFIER_VERSION = 12              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -324,6 +325,8 @@ EVENT_KINDS = [
     ("board.stream_resumed", "zmc", "info", "گزارش موقعیت گانتری دوباره رسید"),
     # settings and calibration
     ("config.changed", "config", "info", "تنظیمی از صفحه عوض شد"),
+    # Production-cycle plan step 15: a feeder's position taught from the gantry; the same change is also a config.changed.
+    ("feeder.taught", "config", "info", "موقعیت فیدر از گانتری ثبت شد"),
     ("config.file_changed", "config", "info", "فایل تنظیمات عوض شد"),
     ("config.values_lost", "config", "warning", "مقادیری از تنظیمات پاک شد"),
     ("config.file_unreadable", "config", "warning", "فایل تنظیمات خوانده نشد؛ مقادیر پیش‌فرض برگشت"),
@@ -430,6 +433,8 @@ CAUSES = [
     ("head_rebooted", "refusal", "warning", "برد هد دوباره راه افتاده؛ تا ریست هد، حرکت آن رد می‌شود"),
     ("gantry_board_restarted", "refusal", "warning", "برد گانتری دوباره راه افتاده؛ تا راه‌اندازی برد، فیدر، پمپ، نوار، کلمپ و ریل رد می‌شوند"),
     ("cross_origin", "request.forbidden", "warning", "درخواست از صفحهٔ دیگری آمده بود"),
+    # Production-cycle plan step 15 (CLASSIFIER_VERSION 12): a cycle-data route refused by its own checks; nothing was written.
+    ("cycle_data", "refusal", "notice", "داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -439,6 +444,9 @@ CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
 # fails if one lands in a fallback. Order matters where texts overlap: "No datum set in this
 # session - soft limits would be meaningless" is gantry state, not a soft limit.
 REFUSAL_RULES = [
+    # Production-cycle plan step 15 (CLASSIFIER_VERSION 12): every refusal of the cycle-data routes begins with this text,
+    # so it is the first rule and no later one can take it.
+    ("cycle_data", r"^Cycle data refused"),
     ("busy", r"^Busy:"),
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),
@@ -2722,8 +2730,11 @@ def export_csv(conn, view, filters=None, raw=False):
 
 # The configuration files archived beside every database backup, relative to the code folder.
 # Evidence images (up to 2 GiB) are deliberately excluded: they are not configuration.
+# Production-cycle plan step 15: the feeders and the cycle data (docs/CYCLE-DATA.md) are configuration, and their .bak copies
+# are kept beside them, as nozzle-calibration.json's is.
 CONFIG_FILES = ("machine-state.json", "nozzle-calibration.json", "nozzle-calibration.json.bak", "job.json",
-                "job.json.bak", "production-log.jsonl", "production-counters.json", "vision-cal/active.json")
+                "job.json.bak", "production-log.jsonl", "production-counters.json", "vision-cal/active.json",
+                "feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak")
 CONFIG_RECORDS_DIR = "vision-cal/records"     # every file in it
 
 _DAILY_RE = re.compile(r"^smt-(\d{8})-(\d{6})\.db$")

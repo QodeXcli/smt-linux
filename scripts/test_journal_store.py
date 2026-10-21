@@ -986,10 +986,11 @@ js.reclassify(conn)
 # Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6; step 8's review 2 (the head reset's
 # "NOT done" text under head_link) made it 7; review 3 (the phrase under head_link wherever it stands) made it 8;
 # step 9 (the two board-restart refusals, head_rebooted and gantry_board_restarted) made it 9; production-cycle step 12
-# (zmc_refused, stop_pending and stop_halted, and the move_timeout text) made it 10.
+# (zmc_refused, stop_pending and stop_halted, and the move_timeout text) made it 10; step 15 (the cycle_data rule, the
+# first refusal rule, for the cycle-data routes) made it 12 (step 13 made it 11).
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 11)
+      and js.CLASSIFIER_VERSION == 12)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1069,7 +1070,7 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "11", changed8)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "12", changed8)  # step 15: CLASSIFIER_VERSION 12
 conn.close()
 
 # ==========================================================================================
@@ -1853,7 +1854,9 @@ code = os.path.join(TMP, "backup-code")
 os.makedirs(os.path.join(code, "vision-cal", "records"))
 CONFIG = {"machine-state.json": b'{"park": {"x": 10}}', "nozzle-calibration.json": b'{"nozzles": {}}',
           "job.json": "{\"name\": \"برد آزمایشی\"}".encode("utf-8"), "production-log.jsonl": L1,
-          "vision-cal/active.json": b'{"top": "r2"}', "vision-cal/records/r2.json": b'{"id": "r2"}'}
+          "vision-cal/active.json": b'{"top": "r2"}', "vision-cal/records/r2.json": b'{"id": "r2"}',
+          # Production-cycle plan step 15: the feeders and the cycle data are archived as configuration (CONFIG_FILES).
+          "feeders.json": b'{"version": 1, "feeders": {"3": {"x_mm": 300.0}}}', "cycle.json": b'{"version": 1, "ref_nozzle": 1}'}
 for rel, data in CONFIG.items():
     open(os.path.join(code, *rel.split("/")), "wb").write(data)
 bconn = opened(broot)
@@ -1892,6 +1895,11 @@ with zipfile.ZipFile(zpath) as z:
 check("the configuration archive holds every file there is, each with its sha256 in MANIFEST",
       names == set(CONFIG) | {"MANIFEST"} and members_ok and sidecar(zpath)[0] == sha_of(zpath)
       and "# absent: job.json.bak" in manifest and "# absent: production-counters.json" in manifest, names)
+# Production-cycle plan step 15: the .bak copies of the two new files are archived when they exist, and named when they do not.
+check("... and the feeders and cycle files, with their .bak copies named as absent when there are none",
+      "# absent: feeders.json.bak" in manifest and "# absent: cycle.json.bak" in manifest
+      and {"feeders.json", "cycle.json"} <= names
+      and {"feeders.json", "feeders.json.bak", "cycle.json", "cycle.json.bak"} <= set(js.CONFIG_FILES), sorted(names))
 check("... and leaves evidence images out", not any(n.startswith("evidence") for n in names))
 check("the mirror holds both, each read back and checked",
       b1["mirror"]["ok"] and sorted(os.listdir(usb)) == sorted([b1["file"], b1["file"] + ".sha256", "config-20261019.zip",
@@ -2425,6 +2433,24 @@ check("every metric webui-server.ps1 counts has a Persian title in USAGE_METRICS
       and not [m for m in counted if m not in js.USAGE_METRICS], sorted(counted))
 check("... and send_errors is labelled as frames this PC did not send",
       "فرستاده نشد" in js.USAGE_METRICS["send_errors"][0] and js.USAGE_METRICS["send_errors"][1] == "count")
+
+# Production-cycle plan step 15 (CLASSIFIER_VERSION 12): every refusal of the cycle-data routes is cycle_data, the rule is the first
+# one, and the texts of the gates the cycle routes share with the motion routes keep their own causes.
+check("the cycle_data rule is the first refusal rule", js.REFUSAL_RULES[0][0] == "cycle_data" and js.REFUSAL_RULES[0][1].startswith("^Cycle data refused"))
+cyc_texts = [
+    "Cycle data refused: packages.0402.thickness_mm is missing. Nothing was written.",
+    "Cycle data refused: nozzle 2 is 2 mm from feeder 3's pocket (the tolerance is 1 mm) - jog it onto the pocket first. Nothing was written.",
+    "Cycle data refused: the change would leave feeders.json unreadable (feeder 3: pick_depth_mm is not a number from -50 to 50). Nothing was written.",
+    "Cycle data refused: the board holds 200 touch points - clear it first. Nothing was written.",
+    "Cycle data refused: nozzle 2 is still moving (its Z move is believed to take 800 ms more) - wait for it to arrive, then record. Nothing was written.",
+    "Cycle data refused: the tip source must be bottom_focus or touch, not 'Touch'. Nothing was written.",
+]
+check("every cycle-data refusal text classifies as cycle_data",
+      [js.classify_refusal(t) for t in cyc_texts] == ["cycle_data"] * len(cyc_texts), [js.classify_refusal(t) for t in cyc_texts])
+check("the head's restart and the gantry's off-target text keep their own causes when the cycle routes return them",
+      js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 2026-10-21T10:00:00Z, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.") == "head_rebooted"
+      and js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)") != js.REFUSAL_FALLBACK,
+      [js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)")])
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

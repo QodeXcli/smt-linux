@@ -106,6 +106,7 @@ the page start writing in later steps.
 | `zmc.not_answering` | zmc | warning | کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.program_restarted` | zmc | warning | برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست) | server: ZMC bypass *(step 5)* |
 | `zmc.execute_error` | zmc | warning | کنترلر ZMC فرمانی را با خطا جواب داد | server: `Zmc-Exec`, a non-zero code or a call that throws, at most one per command head every 10 s *(step 6)* |
+| `gantry.move_error` | zmc | warning | ZMC گانتری را بیکار گزارش کرد، ولی شمارنده‌های X و Y روی هدف نیستند | server: `Test-GantryArrived`, once per move, when both axes report idle past the predicted time with a counter off its target *(step 12)* |
 | `board.report` | zmc | info | گزارشی از برد هد یا گانتری رسید | server: `Add-BoardReportRecord` and `Update-BoardReports`, at most one per sender and kind every 10 s; also the listener gaining or losing UDP 6666 and a foreign sender *(production-cycle step 8)* |
 | `board.motion_token` | zmc | warning | بردی درخواست حرکت کرد (KK یا by)؛ سرور هرگز به آن عمل نمی‌کند | server: `Add-BoardReportRecord`, a `KK` or `by` from either board, at most one per board and token every 10 s; `data.acted_on` is always false *(production-cycle step 8)* |
 | `board.restarted` | zmc | warning | برد هد یا گانتری دوباره خودش را معرفی کرد؛ فرمان‌های آن تا ریست یا راه‌اندازی دوباره رد می‌شوند | server: `Register-BoardLinkUp`, a `link_up` from a board outside its init window (and 5 s after the window ends), once that board has been initialised this session; at most one per board every 10 s *(production-cycle step 9)* |
@@ -204,6 +205,9 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `arm_gate` | `refusal` | notice | دستگاه ARM نیست |
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
 | `zmc_down` | `refusal` | warning | کنترلر ZMC وصل نیست |
+| `zmc_refused` | `refusal` | warning | کنترلر ZMC فرمان حرکت را رد کرد |
+| `stop_pending` | `refusal` | notice | یک STOP هنوز اجرا می‌شود؛ فرمان روشن‌کردن یا حرکت فرستاده نشد |
+| `stop_halted` | `refusal` | notice | STOP ماشین را متوقف کرده؛ تا ARM دوباره، فرمان روشن‌کردن یا حرکت فرستاده نمی‌شود |
 | `head_link` | `refusal` | warning | فرمان به برد هد نرسید |
 | `lamp_link` | `refusal` | warning | فرمان چراغ دوربین نرسید |
 | `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
@@ -1196,6 +1200,7 @@ served:
 | `state.write_failed` | `Save-MachineState`, when `Write-JsonAtomic` throws, at most one every 60 s *(step 9)* | `machine-state.json was not written (<error>). The previous file is kept, and the next sync tries again.` | `system` | `error`, `suppressed` |
 | `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load`, `wdog_cleared`, `feeders_rested` *(production-cycle step 11)* |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
+| `gantry.move_error` | `Test-GantryArrived` (the tick's read-back), when both axes report idle, past the predicted time, with X or Y off the target; the move is then not awaited, and nothing is stopped; a later motion is refused until the datum is set again *(step 12)* | `Gantry move ended off target by <n> pulses (X <x>, Y <y> pulses from the target).` | `zmc` | `off_x`, `off_y`, `target_x`, `target_y`, `predicted_ms`, `elapsed_ms` |
 | `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
 | `request.forbidden` | the loop's cross-origin check, after `StatusCode = 403` and before the answer is written, as `Send-Refusal` records; at most one every 10 s *(step 6)* | `Forbidden: cross-origin request` | | `origin`, `fetch_site`, `path`, `method` (each cut to 200 characters), `suppressed` |
 | `config.changed` | seven routes, once the change is applied and before the answer (the next table) *(step 6)* | the route's own message (`machineState.last`) | | `what`, `section`, the new values |
@@ -1227,7 +1232,12 @@ the next event under the key carries the count as `suppressed`; what is still he
 loop ends goes out with `server.stop`. The key table is the main thread's alone and holds at
 most 256 keys; a 257th and later share the key `overflow`, so a controller that rejects many
 different commands cannot grow it. What a ZMC return code means on this controller is not
-verified, so a code is recorded as it came and never acted on.
+verified, so a code is recorded as it came, and it is acted on in one place only: a MOVE whose
+return code is non-zero (or absent) refuses the gantry move and cancels both axes
+(`Invoke-GantryMoveCommand`, production-cycle plan step 12, refusal `zmc_refused`). That is a
+refusal of one move, never an inference about the controller. What an ordinary MOVE answers on
+this controller is the precondition for shipping that path and is not yet verified
+(docs/SAFETY-RESIDUALS.md, 2026-10-21). Every other command's code is recorded and changes nothing.
 
 **Usage counts are COMMANDS sent, never actions confirmed.** The vendor boards acknowledge
 nothing, no vacuum sensor is read and the head board reports no height. The worker sums the
@@ -1797,6 +1807,30 @@ conservative one. `CLASSIFIER_VERSION` is unchanged: no classifier rule was adde
   in refusing the queued requests is recorded and the stop still runs. A failure after the stop has run is recorded, and
   the STOP is marked handled, so no second `safe_state` follows it (decision 6 in `docs/SAFETY-RESIDUALS.md`, 2026-10-20,
   step 10).
+
+### Where the plan was silent (step 12)
+
+Production-cycle plan step 12 names the functions; these choices are the rest. `CLASSIFIER_VERSION` is 10.
+
+- **`stop_pending`, `stop_halted` and `zmc_refused` are refusal causes.** A gantry move, a vacuum or blow opening, a
+  rotation, the purge and a lamp's ON are refused while a STOP is pending (the second door accepted it, the main thread
+  has not carried it out) or while a STOP halts the machine until ARM. Closes are never refused. `zmc_down` also takes
+  `ZMC not answering`, the text of a MOVE, a `?DPOS` read or an `?IDLE` read that got no answer.
+  Third review (2026-10-21): `zmc_refused` also takes `The X|Y profile was not written` and `The Y MOVE was not sent`
+  (the write the ZMC refused), and `zmc_down` takes those two texts when the reason is `ZMC not answering`. `gantry_state`
+  takes `A gantry move is still being checked` (a move the arrival read-back has not judged yet) and
+  `The last gantry move ended off target` (a move that ended off target, until the datum is set again).
+- **`move_timeout` also takes `Gantry move did not arrive within`.** The arrival read-back's stop is the stop core's,
+  with that cause, and the text names the time and the prediction it missed.
+- **`gantry.move_error` is an event, not a stop.** An off-target arrival is recorded once and the move is no longer
+  awaited. Nothing is stopped by it: the controller reports idle, and nothing says the carriage moved. A later motion
+  is refused until the datum is set again (`Get-GantryOffTargetRefusal`), because the position is not confirmed. That
+  gate covers `/api/moveto`, jog, park and the bottom-camera move. The datum-from-mark route and the homing cycle
+  (Reset, `/api/datum/home`) are not gated by it, since they are how the datum is set again.
+- **A vacuum open that a STOP overtakes is journaled as the STOP.** A STOP accepted after the vacuum open's gate and
+  before its frame is answered with the STOP's text, so the row is `stop_pending` or `stop_halted`, not `head_link`.
+  Nothing was sent in either case.
+
 
 ## Not yet run on the machine PC
 

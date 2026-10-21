@@ -113,7 +113,10 @@ function Get-Dpos($a) {
 function Zmc-Exec([string]$cmd) {
     [void]$sim.log.Add($cmd)
     Step-Sim 0.001
-    if ($sim.t -ge $sim.deadAt) { return "" }   # the link has gone: nothing answers, nothing arrives
+    # The return code Zmc-Exec keeps (webui-server.ps1 reads it after BASE, so a refused BASE skips the axis's parameters).
+    # The simulated controller accepts every command with 0. Once the link has gone nothing answers, so there is no code.
+    $script:zmcLastRc = 0
+    if ($sim.t -ge $sim.deadAt) { $script:zmcLastRc = $null; return "" }   # the link has gone: nothing answers, nothing arrives
     $c = $cmd.Trim()
     if ($c -match '^BASE\((\d)\)$') { $sim.base = [int]$matches[1]; return "" }
     if ($c -match '^\?DPOS\((\d)\)$') { return [string](Get-Dpos ([int]$matches[1])) }

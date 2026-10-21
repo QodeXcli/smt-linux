@@ -800,10 +800,30 @@ $exemptAll = @{ '/api/gantry-board/init' = 'the cure: it sends the parameter set
 $exemptHead = @{ '/api/camera/light' = 'a lamp, not a motion' }
 $exemptGantry = @{ '/api/camera/light' = 'a lamp, not a motion'; '/api/calibration/move-to-bottom-cam' = 'its gantry frame is the lamp 10190q; its gantry motion is ZMC (Test-GantryReady)' }
 $routeIfs = @($ast.FindAll({ param($n) $n -is $IfAst -and $n.Clauses[0].Item1.Extent.Text -match '^\$urlPath -eq "' }, $true))
+# Plan step 12: the actuators the routes call (Set-NozzleVacuum, Move-NozzleR, Set-Lamp, Invoke-PurgePulse, ...) are
+# top-level functions, and their gates are inside them. A route's text is therefore its own text PLUS the text of
+# every step-12 actuator it reaches, followed through those actuators only (not through any other function).
+$actuatorNames = 'Set-NozzleVacuum', 'Send-VacuumFrame', 'Move-NozzleR', 'Set-Lamp', 'Invoke-PurgePulse', 'Start-BlowPair', 'End-BlowPair', 'Get-NozzleRGate', 'Get-HeadOutputGate', 'Get-HeadReachableRefusal', 'Get-StopRefusal', 'Start-GantryMoveTo', 'Get-GantryReadyProblem', 'Invoke-GantryMoveCommand'
+$actuatorText = @{}
+foreach ($an in $actuatorNames) { $af = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq $an }) | Select-Object -First 1; if ($null -ne $af) { $actuatorText[$an] = [string]$af.Extent.Text } }
+function Get-RouteReach([string]$text) {
+    $all = $text
+    $done = @{}
+    $todo = New-Object System.Collections.ArrayList
+    [void]$todo.Add($text)
+    while ($todo.Count -gt 0) {
+        $t = [string]$todo[0]; $todo.RemoveAt(0)
+        foreach ($an in $actuatorNames) {
+            if ($done.ContainsKey($an) -or -not $actuatorText.ContainsKey($an)) { continue }
+            if ($t -match ('\b' + [regex]::Escape($an) + '\b')) { $done[$an] = $true; $all += "`n" + $actuatorText[$an]; [void]$todo.Add($actuatorText[$an]) }
+        }
+    }
+    return $all
+}
 $gateBad = @(); $gateChecked = 0
 foreach ($ri in $routeIfs) {
     $rp = [string]([regex]::Match($ri.Clauses[0].Item1.Extent.Text, '"([^"]+)"').Groups[1].Value)
-    $rbody = [string]$ri.Clauses[0].Item2.Extent.Text
+    $rbody = Get-RouteReach ([string]$ri.Clauses[0].Item2.Extent.Text)
     $headSend = ($rbody -match 'Send-Head-Udp|Move-NozzleZ')
     $gantrySend = ($rbody -match 'Send-Gantry-Udp')
     if (-not $headSend -and -not $gantrySend) { continue }

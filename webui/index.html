@@ -2121,6 +2121,11 @@ const REFUSAL_CODE_FA = {
   head_rebooted: 'حرکت هد رد شد: برد هد دوباره راه افتاده است و تا ریست هد انجام نشود، بالابرهای Z نازل‌ها به فرمان پاسخ نمی‌دهند. هیچ فرمانی فرستاده نشد. «⌂ ریست هد» یا «⟲ ریست» را بزنید.',
   gantry_board_restarted: 'فرمان گانتری رد شد: برد گانتری دوباره راه افتاده و پارامترهایش از دست رفته است. اول «🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید. هیچ فرمانی فرستاده نشد.',
   gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
+  // Production-cycle plan step 12: a STOP the second door accepted and the main thread has not carried out yet, and a
+  // machine a STOP has halted until ARM. Each actuator (a valve, a lamp's ON, a rotation, the purge, a gantry move) is
+  // refused with one of these and nothing is sent. A close is never refused.
+  stop_pending: 'یک STOP هنوز در حال اجراست و این فرمان فرستاده نشد. پس از پایان آن، دوباره ARM کنید و فرمان را بدهید.',
+  stop_halted: 'ماشین با STOP متوقف شده است و تا ARM دوباره هیچ خروجی روشن یا حرکتی فرستاده نمی‌شود. این فرمان فرستاده نشد؛ دوباره ARM کنید.',
 };
 
 // Who sent a report: decided by its source address, never by what it says.
@@ -2318,6 +2323,18 @@ const REFUSAL_FA = [
   [/Stopped by the operator during the head reset/, 'ریست هد با دکمهٔ توقف متوقف شد. برای ادامه دوباره «⟲ ریست».'],
   [/AXISSTATUS=\d+/, (msg) => axisAlarmFa(msg)],
   [/Y2 is no longer linked|Y2 link did not take/, 'اتصال نرم‌افزاری Y2 به Y1 برقرار نماند، پس درایوها خاموش شدند.'],
+  // Production-cycle plan step 12, for an answer without its code. The STOP gates come before the ZMC texts.
+  [/^A STOP is being carried out/, () => REFUSAL_CODE_FA.stop_pending],
+  [/^A STOP halted the machine/, () => REFUSAL_CODE_FA.stop_halted],
+  [/^ZMC refused MOVE/, 'کنترلر ZMC فرمان حرکت را با کد برگشتی غیرصفر رد کرد. هر دو محور CANCEL گرفتند، ولی پاسخ CANCEL خوانده نمی‌شود: محور ممکن است پیش از آن حرکت کرده باشد. موقعیت گانتری تأیید نشده است و باید پیش از فرمان بعدی خوانده شود. هدف ثبت نشد. علت دقیق در پیغام انگلیسی پایین آمده است.'],
+  [/^ZMC not answering: the gantry position/, 'کنترلر ZMC موقعیت گانتری (?DPOS) را نخواند. هیچ فرمانی فرستاده نشد. کنترلر و کابل شبکهٔ آن را بررسی کنید.'],
+  [/^ZMC not answering/, 'کنترلر ZMC (192.168.0.11) به فرمان حرکت جواب نداد. هر دو محور CANCEL گرفتند، ولی پاسخ آن خوانده نمی‌شود: محور ممکن است پیش از آن حرکت کرده باشد و موقعیتش تأیید نشده است. هدف ثبت نشد. کنترلر و کابل شبکهٔ آن را بررسی کنید.'],
+  [/^The [XY] profile was not written/, 'تنظیم‌های محور گانتری روی کنترلر ZMC نوشته نشد، پس هیچ حرکتی فرستاده نشد و هدفی ثبت نشد. علت دقیق در پیغام انگلیسی پایین آمده است.'],
+  [/^The Y MOVE was not sent/, 'محور X پیش از این فرمان گرفته بود، ولی حرکت Y فرستاده نشد. هر دو محور CANCEL گرفتند؛ پاسخ CANCEL خوانده نمی‌شود و موقعیت X تأیید نشده است. هدف ثبت نشد. موقعیت گانتری را بخوانید.'],
+  [/^A gantry move is still being checked/, 'حرکت قبلی گانتری هنوز بررسی نشده است: صبر کنید تا به هدف برسد یا زمانش تمام شود. هیچ فرمانی فرستاده نشد.'],
+  [/^The last gantry move ended off target|^Gantry move ended off target by/, 'آخرین حرکت گانتری به هدف نرسید و موقعیت آن تأیید نشده است. تا وقتی مرجع دوباره تنظیم نشود (با «⟲ ریست» یا یکی از دکمه‌های مرجع)، هیچ حرکتی فرستاده نمی‌شود. هیچ فرمانی فرستاده نشد.'],
+  [/^Purge on nozzle \d+ was refused/, 'پاف هوا روی این نازل فرستاده نشد، چون یک توقف (STOP) جلوی آن را گرفت. فرمان خاموش‌کردن مکش پیش از آن فرستاده شده بود.'],
+  [/Gantry move did not arrive within/, 'گانتری تا پایان زمان مجازِ حرکت به هدف نرسید، پس توقف اجرا شد. پیش از حرکت بعدی وضعیت گانتری را بررسی کنید.'],
   // The three ZMC losses the server stops on (production-cycle plan step 5): before /stopped
   // answering/ below, which is the homing route's own text. Nothing the server sends reaches a
   // lost ZMC, so each says so and names the E-stop.

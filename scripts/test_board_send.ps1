@@ -59,6 +59,8 @@ $udpAsts = @($top | Where-Object { $_ -is $AssignAst -and $udpNames -contains $_
 $feederLink = $top | Where-Object { $_ -is $IfAst -and $_.Clauses[0].Item2.Extent.Text -match '\$journalSync\.feeder = \$feederSync' } | Select-Object -First 1
 $feederAsts = @($top | Where-Object { $_ -is $AssignAst -and $_.Extent.Text -match '^\$feeder(Sync|Worker)\b' -and $null -ne $feederLink -and $_.Extent.EndOffset -lt $feederLink.Extent.StartOffset })
 # Plan step 9 adds Test-GantryBoardLive, the gantry board's restart gate, which the same route bodies call.
+# Plan step 12: /api/camera/light calls Set-Lamp, and Set-Lamp's STOP gate. They are loaded as the server has them.
+$lampFns = @($top | Where-Object { $_ -is $FuncAst -and ('Set-Lamp', 'New-ActuatorRefusal', 'Get-StopRefusal', 'Test-ActuatorsHalted', 'Test-StopFlag') -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $loopFns = @($ast.FindAll({ param($n) $n -is $FuncAst -and ('Send-Refusal', 'Test-GantryBoardReachable', 'Test-GantryBoardLive') -contains $n.Name }, $true))
 function Get-Body([string]$p) {
     $n = $ast.FindAll({ param($x) $x -is $IfAst -and $x.Clauses[0].Item1.Extent.Text -eq ('$urlPath -eq "' + $p + '"') }, $true) | Select-Object -First 1
@@ -126,6 +128,7 @@ $defaultHeadPort = $headPort
 $defaultGantryPort = $feederSync.gantryPort
 . ([scriptblock]::Create($realSends))
 . ([scriptblock]::Create($feederFns))
+. ([scriptblock]::Create($lampFns))
 . ([scriptblock]::Create((($loopFns | ForEach-Object { $_.Extent.Text }) -join "`n`n")))
 Check ($defaultHeadPort -eq 2000 -and $defaultGantryPort -eq 1000 -and $null -eq $script:headUdp -and $null -eq $script:gantryUdp) "the boards' ports are 2000 and 1000 unless a test points them elsewhere, and no socket exists before the first frame"
 $feederSync.gantryPort = $gantryBoard.port

@@ -734,6 +734,10 @@ def assigned(pattern, lines_):
 ALL = list(enumerate(SLINES, 1))
 refusals = calls("Send-Refusal")
 safe = calls("Enter-SafeState")
+# Plan step 12: the actuators' refusals are records made by New-ActuatorRefusal, and the route sends their text.
+refusals += calls("New-ActuatorRefusal")
+# The gantry move's stop reason is a variable, assigned where the stop is taken (Stop-GantryMoveLate).
+safe += assigned(r"\$stopReason\s*=\s*", ALL)
 # Messages that reach Send-Refusal through a variable, collected where they are assigned.
 refusals += assigned(r"\breturn\s+", body("Get-NozzleTravelProblem")) + assigned(r"\breturn\s+", body("Move-NozzleZ"))
 refusals += assigned(r"\$r\.problem\s*=\s*", body("Read-CalibFile"))
@@ -834,7 +838,12 @@ sample = {"Machine is DISARMED - arm first": "arm_gate", "ZMC not connected": "z
           "Calibration file unreadable - not replaced; there is no nozzle-calibration.json.bak to go back to": "calib_file",
           "The head reset cannot hear the boards' reports: UDP 1 is not bound on this PC (1). Nothing was sent to the head board.": "board_reports_unbound",
           "Head reset NOT done. The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset. Nothing the head board reported in this wait is taken for that reset's answer.": "head_link",
-          "The head board did not report its reset within 30 s (is 192.168.2.106 on Ethernet 2?). The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset.": "head_link",          "Something nobody wrote yet": "refusal_other"}
+          "The head board did not report its reset within 30 s (is 192.168.2.106 on Ethernet 2?). The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset.": "head_link",          "A gantry move is still being checked - wait for it to finish": "gantry_state",
+          "The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: Gantry move ended off target by 3 pulses (X 3, Y 0 pulses from the target).": "gantry_state",
+          "The X profile was not written: ZMC refused SPEED=10 (rc 3). No MOVE was sent, and no target was recorded.": "zmc_refused",
+          "The Y profile was not written: ZMC not answering: DECEL=5 got no return code. No MOVE was sent, and no target was recorded.": "zmc_down",
+          "The Y MOVE was not sent: ZMC refused BASE(1) (rc 1). Both axes were cancelled, and CANCEL's answer is not read. The X axis may have moved before that CANCEL, so its position was not confirmed. The target was not recorded.": "zmc_refused",
+          "Something nobody wrote yet": "refusal_other"}
 got = {t: js.classify_refusal(t) for t in sample}
 check("the refusal groups are the ones meant, and an unknown text keeps refusal_other", got == sample,
       {t: c for t, c in got.items() if sample[t] != c})
@@ -955,10 +964,11 @@ conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
 js.reclassify(conn)
 # Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6; step 8's review 2 (the head reset's
 # "NOT done" text under head_link) made it 7; review 3 (the phrase under head_link wherever it stands) made it 8;
-# step 9 (the two board-restart refusals, head_rebooted and gantry_board_restarted) made it 9.
+# step 9 (the two board-restart refusals, head_rebooted and gantry_board_restarted) made it 9; production-cycle step 12
+# (zmc_refused, stop_pending and stop_halted, and the move_timeout text) made it 10.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 9)
+      and js.CLASSIFIER_VERSION == 10)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1038,7 +1048,7 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "9", changed8)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "10", changed8)
 conn.close()
 
 # ==========================================================================================

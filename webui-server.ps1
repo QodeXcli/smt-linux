@@ -705,6 +705,12 @@ function Zmc-Exec([string]$cmd) {
     # (production-cycle plan step 11: Invoke-StartRestState reads RAPIDSTOP(2)'s and WDOG=0's). Cleared
     # first on every call, so a call that is not made, or that threw, leaves no code.
     $script:zmcLastRc = $null
+    # The last call as a whole (production-cycle plan step 12): its command, its return code (null when it did not
+    # reach the controller or threw) and its duration in ms, on Get-MonoMs. Written on every call; the answer
+    # returned below is unchanged. Start-GantryMoveTo reads a MOVE's return code from here.
+    $callStart = 0.0
+    try { $callStart = [double](Get-MonoMs) } catch { $callStart = 0.0 }
+    $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = 0.0 }
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
     $timeoutMs = 1000
     if ($null -ne $script:zmcCallTimeoutMs) { $timeoutMs = [int]$script:zmcCallTimeoutMs }
@@ -712,9 +718,15 @@ function Zmc-Exec([string]$cmd) {
         $sb = New-Object System.Text.StringBuilder 1024
         $r = [ZmcHardware]::ZMC_Execute($zmcHandle, $cmd, $timeoutMs, $sb, 1024)
         $script:zmcLastRc = [int]$r
+        $callEnd = $callStart
+        try { $callEnd = [double](Get-MonoMs) } catch { $callEnd = $callStart }
+        $script:zmcLast = @{ cmd = $cmd; rc = [int]$r; ms = [Math]::Max(0.0, $callEnd - $callStart) }
         if ($r -ne 0) { Write-JournalZmcError $cmd $r "" }
         return $sb.ToString().Trim()
     } catch {
+        $callEnd = $callStart
+        try { $callEnd = [double](Get-MonoMs) } catch { $callEnd = $callStart }
+        $script:zmcLast = @{ cmd = $cmd; rc = $null; ms = [Math]::Max(0.0, $callEnd - $callStart) }
         Write-JournalZmcError $cmd $null $_.Exception.Message
         return ""
     }
@@ -2305,12 +2317,70 @@ function Set-GantryProfile([int]$axis, [double]$capMmS = 0) {
 # have braked Y1 at 13,500 mm/s^2 and Y2 at 4,000 - about 88 mm of commanded racking from
 # 1000 mm/s (docs/SAFETY-RESIDUALS.md, 2026-10-18). ⚠ How CONNECT behaves under RAPIDSTOP on
 # this ZMC is unmeasured, and nothing detects racking.
+# Production-cycle plan step 12 (review of 2026-10-21): every write is still sent, as before, except the parameters after a
+# refused BASE (below), and the first write the ZMC refused, or that got no return code, is kept in $script:axisWriteRefusal.
+# The caller that moves an axis
+# (Set-GantryProfileChecked, Set-GantryBaseChecked) reads it and refuses the move. It is kept in a variable and not
+# returned, because the homing sequence calls this as a statement, and its pipeline must not change.
+# ⚠ UNVERIFIED on this controller: that an ordinary BASE or parameter write answers 0. A refused write refuses the move
+# (nothing is sent by that refusal). A FASTDEC or DECEL write that failed leaves the stop's braking at its old value.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; the effect of
+# 106r on a Z lift is unproven.
 function Set-AxisParams([int]$axis, [System.Collections.Specialized.OrderedDictionary]$p) {
     $targets = $(if ($axis -eq 1) { @(2, 1) } else { @($axis) })
     foreach ($t in $targets) {
         Zmc-Exec "BASE($t)" | Out-Null
-        foreach ($k in $p.Keys) { Zmc-Exec ($k + "=" + $p[$k]) | Out-Null }
+        $baseRefused = ($null -eq $script:zmcLastRc -or [int]$script:zmcLastRc -ne 0)
+        Note-ZmcWrite ("BASE($t)")
+        # After a refused BASE the controller has not selected this axis, so a parameter written now would land on whichever
+        # axis it had selected. None is written, and the caller refuses the move (review of 2026-10-21).
+        if ($baseRefused) { return }
+        foreach ($k in $p.Keys) {
+            Zmc-Exec ($k + "=" + $p[$k]) | Out-Null
+            Note-ZmcWrite ($k + "=" + $p[$k])
+        }
     }
+}
+
+# Keeps the first refusal of a ZMC write in $script:axisWriteRefusal: a non-zero return code, or none at all (the call threw,
+# or the controller is not connected). Reads $script:zmcLastRc, which Zmc-Exec set for the call just made. Emits nothing.
+function Note-ZmcWrite([string]$cmd) {
+    if ($null -ne $script:axisWriteRefusal) { return }
+    $rc = $script:zmcLastRc
+    if ($null -eq $rc) { $script:axisWriteRefusal = ("ZMC not answering: " + $cmd + " got no return code"); return }
+    if ([int]$rc -ne 0) { $script:axisWriteRefusal = ("ZMC refused " + $cmd + " (rc " + [int]$rc + ")") }
+}
+
+# Set-GantryProfile for a move that is about to be sent (production-cycle plan step 12). Returns $null when every write the
+# ZMC answered was accepted, else the refusal: no MOVE may follow it. Nothing moves in this call. The profile writes are all
+# made before the first MOVE of a move, so a refusal here sends no MOVE and records no target.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+# is unproven.
+function Set-GantryProfileChecked([int]$axis, [double]$capMmS = 0) {
+    $script:axisWriteRefusal = $null
+    Set-GantryProfile $axis $capMmS
+    $why = $script:axisWriteRefusal
+    $script:axisWriteRefusal = $null
+    if ($null -eq $why) { return $null }
+    $name = $(if ($axis -eq 0) { "X" } else { "Y" })
+    return (New-ActuatorRefusal ("The " + $name + " profile was not written: " + $why + ". No MOVE was sent, and no target was recorded."))
+}
+
+# BASE(axis) for the Y MOVE that follows the X MOVE (Start-GantryMoveTo). Returns $null when the ZMC accepted it, else the
+# reason as text. Nothing moves in this call.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+# is unproven.
+function Set-GantryBaseChecked([int]$axis) {
+    $script:axisWriteRefusal = $null
+    $cmd = "BASE(" + $axis + ")"
+    Zmc-Exec $cmd | Out-Null
+    Note-ZmcWrite $cmd
+    $why = $script:axisWriteRefusal
+    $script:axisWriteRefusal = $null
+    return $why
 }
 
 # Gantry drive configuration. Applied ONLY when the operator arms (never at startup).
@@ -3436,6 +3506,639 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     return ""
 }
 
+# ---- Production-cycle plan step 12: the actuators as top-level functions ------------------------------
+# The gantry moves, the vacuum valves, the R rotations, the blow pairs, the purge and the camera lamps were
+# written inline in their routes, and the return of their sends was thrown away: a vacuum "ON" into a dead
+# port showed as on. Each is a function now. A function answers a refusal record @{ text; code } when it did
+# not do what was asked, and $null when it did. Nothing is clamped, retried or re-aimed here. The routes send
+# a refusal with Send-Refusal (its text and its code), and the in-loop Test-* wrappers keep their texts.
+#
+# What a success means: a frame LEFT this PC (Send-Head-Udp / Send-Gantry-Udp returned true), or the ZMC
+# answered 0 to a MOVE. The vendor boards acknowledge nothing, so a valve, a lamp or a rotation is a command
+# sent, not a state the hardware is known to be in. A gantry move is read back by Test-GantryArrived from the
+# controller's own IDLE and position counters; no encoder is wired, so the carriage's position is a belief.
+#
+# ⚠ Residuals, unchanged, and restated on each function below: the E-stop is single-channel and needs a
+# person, and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft limits
+# live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a
+# Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the effect of 106r
+# on a lift is unproven).
+#
+# ⚠⚠ UNVERIFIED: whether ZMC_Execute answers 0 for an ordinary MOVE on this controller. Nothing in this repo
+# records a MOVE's return code from the live machine (the journal's zmc.execute_error rows were not available
+# when this was written). Start-GantryMoveTo treats any non-zero code, and the absence of one, as a refused
+# move, so if ordinary MOVEs answer non-zero this refuses every move. That is the precondition for shipping
+# this step (docs/SAFETY-RESIDUALS.md, 2026-10-21).
+
+# A refusal record: the text the page shows, and the stable code it is keyed by ('' when the text says it alone).
+# It is a record only: it sends nothing and changes nothing.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function New-ActuatorRefusal([string]$text, [string]$code = "") { return @{ text = $text; code = $code } }
+
+# The ARM gate, first of every output and every motion (Test-Armed's check).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven. A refusal sends nothing.
+function Get-ArmedRefusal {
+    if (-not $machineState.armed) { return (New-ActuatorRefusal "Machine is DISARMED - arm first") }
+    return $null
+}
+
+# True while a STOP holds the machine: the feeder queue's halt (Clear-FeederQueue), the second stop door's
+# (plan step 10) or Invoke-Stop's. Each is cleared only by Invoke-Arm.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Test-ActuatorsHalted {
+    try { if ($null -ne $feederSync -and [bool]$feederSync.halt) { return $true } } catch { }
+    try { if ($null -ne $script:stopSync -and [bool]$script:stopSync.halt) { return $true } } catch { }
+    return $false
+}
+
+# The STOP gate of every output that is switched ON and every motion that starts: a STOP the second door
+# accepted that the main thread has not carried out yet (stop_pending), or a machine that a STOP has halted
+# until it is armed again (stop_halted). Closes always go: a vacuum OFF, a blow's closing frame and a lamp's
+# OFF are never refused here.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven. This gate is a refusal, not a stop: it changes nothing on the machine.
+function Get-StopRefusal {
+    if (Test-StopFlag) { return (New-ActuatorRefusal "A STOP is being carried out - nothing was sent." "stop_pending") }
+    if (Test-ActuatorsHalted) { return (New-ActuatorRefusal "A STOP halted the machine - arm again before anything is switched on or moved. Nothing was sent." "stop_halted") }
+    return $null
+}
+
+# The head board's gate for one head command: the restart refusal (head_rebooted, plan step 9), then the
+# ping check (Get-HeadBoardProblem). Test-HeadReachable's checks, with its texts.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing (a head command that
+# passes this is one that left this PC, not one the board took); the effect of 106r on a Z lift is unproven.
+function Get-HeadReachableRefusal {
+    if ($machineState.head_needs_reset) { return (New-ActuatorRefusal (Get-HeadRebootedText) "head_rebooted") }
+    $why = Get-HeadBoardProblem
+    if ($why) { return (New-ActuatorRefusal ("Head board command not delivered: " + $why + ".")) }
+    return $null
+}
+
+# The gate of every head output that is switched ON and every head motion: ARM, the head board, and no stop.
+# Closes do not pass it. ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard
+# interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge
+# nothing; the effect of 106r on a Z lift is unproven.
+function Get-HeadOutputGate {
+    $r = Get-ArmedRefusal
+    if ($null -ne $r) { return $r }
+    $r = Get-HeadReachableRefusal
+    if ($null -ne $r) { return $r }
+    return (Get-StopRefusal)
+}
+
+# The gate of a nozzle rotation: /api/head/r, /api/nozzle/rotate-deg (a fitted nozzle is required) and
+# /api/nozzle/align-component (an unfitted nozzle is a silent no-op there, as before this step).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Get-NozzleRGate([int]$noz, [bool]$requireFitted) {
+    $r = Get-HeadOutputGate
+    if ($null -ne $r) { return $r }
+    if ($requireFitted -and -not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz))) {
+        return (New-ActuatorRefusal "Nozzle $noz is not fitted")
+    }
+    return $null
+}
+
+# The gantry board's and ZMC's gate of a motion that is not a move to a target (Test-GantryReady's checks, with
+# its texts): the ZMC, the drives, the datum, the corner-datum refusal, and the axes idle. Start-GantryMoveTo
+# runs ARM and the STOP gate before it, so that no ZMC call is made while a STOP is pending.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit (the soft limits live only in this host); racking undetected; the vendor boards
+# acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-GantryReadyProblem {
+    $r = Get-ArmedRefusal
+    if ($null -ne $r) { return $r }
+    if (-not $controllerConnected) { return (New-ActuatorRefusal "ZMC not connected") }
+    if (-not $machineState.gantry_enabled) { return (New-ActuatorRefusal "Gantry drives are not enabled (see the message shown when arming)") }
+    if (-not $machineState.datum_set) { return (New-ActuatorRefusal "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors.") }
+    # ⚠⚠ Once a real homing cycle is available, a hand-pushed corner reference is no
+    # longer good enough to move from. It is repeatable only as far as the end stops
+    # are, and the X stroke it assumes is unmeasured. The owner's point on 2026-10-17
+    # was exactly this: the manual confirmations were a workaround for not knowing
+    # the sensors existed. So this refuses rather than quietly running from the worse
+    # reference, and it names the one press that fixes it.
+    if ($machineState.datum_source -eq "corner_manual" -and (Test-SwitchHomeAvailable)) {
+        return (New-ActuatorRefusal "This datum came from the gantry being pushed into the corner by hand, and this machine can now home on its own sensors. Press Reset once before moving.")
+    }
+    if (-not (Test-AxesIdle)) { return (New-ActuatorRefusal "Axes still moving - wait for the previous move to finish") }
+    # A move the arrival read-back still awaits (Start-GantryMoveTo) has not been judged, and an axis can read idle before its
+    # move has begun (Test-GantryArrived). A second motion now would be judged against the first one's target, so it is
+    # refused until the read-back has judged the first move (review of 2026-10-21).
+    # A STOP that is pending or has halted the machine is named first: it is the reason to wait, not the awaited move.
+    if ($null -ne $script:gantryTarget) {
+        $sr = Get-StopRefusal
+        if ($null -ne $sr) { return $sr }
+        return (New-ActuatorRefusal "A gantry move is still being checked - wait for it to finish")
+    }
+    return $null
+}
+
+# The motion gate after an off-target arrival (production-cycle plan step 12, review of 2026-10-21). Test-GantryArrived has
+# judged a move idle and off its target after the predicted time, so the carriage's position is not confirmed. Every motion
+# that starts a MOVE is refused until Set-Datum sets the datum again (Reset, the datum routes or the mark). It is not part of
+# Get-GantryReadyProblem: the datum-from-mark route uses that check, and it is the way out of this state, not a motion.
+# Nothing is stopped by this refusal: the machine stays armed, and nothing says the carriage moved.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced
+# travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing; the effect of 106r on a Z lift is unproven. Whether an off-target arrival should also stop the machine is an
+# owner decision (docs/SAFETY-RESIDUALS.md, 2026-10-21, step 12, third review).
+function Get-GantryOffTargetRefusal {
+    if ($null -eq $script:gantryOffTarget) { return $null }
+    return (New-ActuatorRefusal ("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: " + [string]$script:gantryOffTarget))
+}
+
+# One integer read from the ZMC (?IDLE, ?DPOS), or $null when the answer is not a whole number (no answer, the call
+# threw, or text that is not a number). A whole number written with a zero fraction ("-150000.0") is read as that whole
+# number, as the server's other position readers accept it; any other fraction is refused, never rounded. Never throws.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Read-ZmcInteger([string]$cmd) {
+    $t = ([string](Zmc-Exec $cmd)).Trim()
+    $m = [regex]::Match($t, '^([+-]?[0-9]+)(\.0+)?$')
+    if (-not $m.Success) { return $null }
+    $v = [long]0
+    if ([long]::TryParse($m.Groups[1].Value, [System.Globalization.NumberStyles]::AllowLeadingSign, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$v)) { return $v }
+    return $null
+}
+
+# The speed and the ramps a gantry axis moves with (Set-GantryProfile's figures, in mm/s and mm/s^2): the
+# speed capped by the caller's cap and by the drive's maximum pulse rate. Pure arithmetic: sends nothing.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-AxisProfileMmS([int]$axis, [double]$capMmS = 0) {
+    $isX = ($axis -eq 0)
+    $ppm = $(if ($isX) { [double]$cal.pulses_per_mm_x } else { [double]$cal.pulses_per_mm_y })
+    $v = $(if ($isX) { [double]$motionCfg.x_speed } else { [double]$motionCfg.y_speed })
+    if ($capMmS -gt 0) { $v = [Math]::Min($v, $capMmS) }
+    $v = [Math]::Min($v, ([double]$motionLimits.max_pps / $ppm))
+    $acc = $(if ($isX) { [double]$motionCfg.x_accel } else { [double]$motionCfg.y_accel })
+    $dec = $(if ($isX) { [double]$motionCfg.x_decel } else { [double]$motionCfg.y_decel })
+    return @{ v = $v; acc = $acc; dec = $dec }
+}
+
+# The time in ms a trapezoidal move of $mm takes at speed $vMmS with ramps $accMmS2 and $decMmS2, or a triangle
+# when the distance is too short to reach the speed. This is the PREDICTION the arrival read-back waits by; it is
+# not a measurement of the drive. Pure arithmetic; sends nothing.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-TrapezoidMs([double]$mm, [double]$vMmS, [double]$accMmS2, [double]$decMmS2) {
+    $d = [Math]::Abs($mm)
+    if ($d -le 0.0 -or $vMmS -le 0.0 -or $accMmS2 -le 0.0 -or $decMmS2 -le 0.0) { return 0.0 }
+    $dAcc = $vMmS * $vMmS / (2.0 * $accMmS2)
+    $dDec = $vMmS * $vMmS / (2.0 * $decMmS2)
+    if (($dAcc + $dDec) -le $d) {
+        $t = $vMmS / $accMmS2 + $vMmS / $decMmS2 + ($d - $dAcc - $dDec) / $vMmS
+    } else {
+        $vp = [Math]::Sqrt(2.0 * $d / (1.0 / $accMmS2 + 1.0 / $decMmS2))
+        $t = $vp / $accMmS2 + $vp / $decMmS2
+    }
+    return (1000.0 * $t)
+}
+
+# One MOVE on one axis, and the return code Zmc-Exec kept for it ($script:zmcLastRc). $null when the ZMC answered
+# 0. Otherwise a refusal: 'ZMC not answering' when no code came back (no answer, or the call threw), or
+# 'ZMC refused MOVE (rc N)'. The caller cancels both axes on a refusal.
+# ⚠ UNVERIFIED on this controller: that an ordinary MOVE answers 0 (see the note above this block).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+# A refused MOVE is not proof that the axis stayed still: the controller may have started it before it answered, and the
+# CANCEL sent after the refusal is the only thing that stops it. The text says so, and says the target was not recorded.
+function Invoke-GantryMoveCommand([int]$axis, [long]$pulses) {
+    Zmc-Exec ("MOVE(" + $pulses + ")") | Out-Null
+    $rc = $script:zmcLastRc
+    $after = " CANCEL was sent to both axes, and its answer is not read. The axis may already have moved before that CANCEL, so its position was not confirmed and must be read back before the next command. The target was not recorded."
+    if ($null -eq $rc) { return (New-ActuatorRefusal ("ZMC not answering: the MOVE on axis $axis got no return code." + $after)) }
+    if ([int]$rc -ne 0) { return (New-ActuatorRefusal ("ZMC refused MOVE (rc " + [int]$rc + ") on axis $axis." + $after)) }
+    return $null
+}
+
+# CANCEL on one axis after a refused MOVE. Its own return code is not read: the refusal is the answer.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Cancel-GantryAxis([int]$axis) {
+    try { Zmc-Exec ("CANCEL(" + $axis + ")") | Out-Null } catch { }
+}
+
+# Moves the gantry to the absolute point (x, y) in mm (production-cycle plan step 12). Returns $null when both
+# MOVEs were accepted by the ZMC and the target is recorded for the arrival read-back, else the refusal.
+# Nothing is clamped: a point outside the soft limits, a non-number, or a move past the nozzle travel check is
+# refused and sends nothing. The targets are absolute: px = round(x_sign * x * pulses_per_mm_x) and
+# py = round(y * pulses_per_mm_y), and each MOVE is the difference from the position the ZMC reports
+# (?DPOS, read fresh here). An axis whose difference rounds to 0 pulses is not moved, as before this step.
+#
+# Order: ARM, the STOP gate, the gantry gate, the off-target gate, finite, soft limits, the position read, the travel check
+# on the real move length (so the travel check is made from the controller's position, not the status poll's copy), then
+# every profile write, checked, and only then the MOVEs. The profile writes all come before the first MOVE, so a write the
+# ZMC refused sends no MOVE and records no target. Y is written first and X last, so that BASE is left on X for the X MOVE;
+# between the two MOVEs there is one checked call, BASE(1). The STOP gate is checked after the profile writes and before the
+# first MOVE, and again before the Y MOVE. A MOVE refused by the ZMC cancels both axes, records no target and returns the refusal.
+#
+# The target is cleared by the arrival read-back (Test-GantryArrived), by a STOP (Invoke-Stop) and by a late move's stop
+# (Stop-GantryMoveLate). A second move is refused while one is awaited (Get-GantryReadyProblem).
+#
+# ⚠ A MOVE that the ZMC accepts is a command: it is read back by Test-GantryArrived, and the carriage is a belief.
+# ⚠ Residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+# controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
+# enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
+function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
+    $r = Get-ArmedRefusal
+    if ($null -ne $r) { return $r }
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return $r }
+    $r = Get-GantryReadyProblem
+    if ($null -ne $r) { return $r }
+    $r = Get-GantryOffTargetRefusal
+    if ($null -ne $r) { return $r }
+    # Not a number is refused by name: NaN passes every comparison below, and its pulse count then threw.
+    if (-not ((Test-FiniteNumber $x 1e6) -and (Test-FiniteNumber $y 1e6))) { return (New-ActuatorRefusal "Target X=$x Y=$y is not a number") }
+    # Refuse, never clamp: a clamped target is a different position than the one asked for.
+    if ($x -lt $cal.x_min_safe_mm -or $x -gt $cal.x_max_safe_mm -or $y -lt $cal.y_min_safe_mm -or $y -gt $cal.y_max_safe_mm) {
+        return (New-ActuatorRefusal ("Target X=$x Y=$y is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm))
+    }
+    $ppmX = [double]$cal.pulses_per_mm_x
+    $ppmY = [double]$cal.pulses_per_mm_y
+    $p0 = Read-ZmcInteger "?DPOS(0)"
+    $p1 = Read-ZmcInteger "?DPOS(1)"
+    if ($null -eq $p0 -or $null -eq $p1) { return (New-ActuatorRefusal "ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was sent.") }
+    $tx = [long][Math]::Round($cal.x_sign * $x * $ppmX)
+    $ty = [long][Math]::Round($y * $ppmY)
+    $dx = $tx - [long]$p0
+    $dy = $ty - [long]$p1
+    $lenMm = [Math]::Max([Math]::Abs($dx) / $ppmX, [Math]::Abs($dy) / $ppmY)
+    $why = Get-NozzleTravelProblem $lenMm
+    if ($why) { return (New-ActuatorRefusal $why) }
+    $vX = Get-AxisProfileMmS 0 $capMmS
+    $vY = Get-AxisProfileMmS 1 $capMmS
+    # Every profile write is a ZMC call, and each is checked before the first MOVE. Y is written first, so BASE is left on X
+    # for the X MOVE. A write the ZMC refused returns its refusal here: no MOVE has been sent, so nothing is cancelled.
+    # (Review of 2026-10-21: the Y profile used to be written after the X MOVE, with its writes unchecked, so a refused BASE(0)
+    # sent the X MOVE to whatever axis BASE had been left on.)
+    if ($dy -ne 0) {
+        $w = Set-GantryProfileChecked 1 $capMmS
+        if ($null -ne $w) { return $w }
+    }
+    if ($dx -ne 0) {
+        $w = Set-GantryProfileChecked 0 $capMmS
+        if ($null -ne $w) { return $w }
+    }
+    # The STOP gate after the profile's writes and before the first MOVE. Those writes are ZMC calls, and a STOP that the second
+    # door accepts while they run must not be followed by a MOVE (review of 2026-10-21: a STOP raised during BASE(0) was
+    # followed by both MOVEs). Nothing has been sent yet, so the refusal cancels nothing.
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return $r }
+    $xStarted = $false
+    if ($dx -ne 0) {
+        $m = Invoke-GantryMoveCommand 0 $dx
+        if ($null -ne $m) { Cancel-GantryAxis 1; Cancel-GantryAxis 0; return $m }
+        $xStarted = $true
+    }
+    if ($dy -ne 0) {
+        if ($xStarted) {
+            # The one call between the two MOVEs: BASE back to Y1, checked. A refusal of it, or a STOP accepted after it, cancels
+            # the X MOVE on both axes, as a refused MOVE does. The Y MOVE is not sent.
+            $bw = Set-GantryBaseChecked 1
+            if ($null -ne $bw) {
+                Cancel-GantryAxis 0; Cancel-GantryAxis 1
+                return (New-ActuatorRefusal ("The Y MOVE was not sent: " + $bw + ". Both axes were cancelled, and CANCEL's answer is not read. The X axis may have moved before that CANCEL, so its position was not confirmed. The target was not recorded."))
+            }
+            $r = Get-StopRefusal
+            if ($null -ne $r) { Cancel-GantryAxis 0; Cancel-GantryAxis 1; return $r }
+        }
+        $m = Invoke-GantryMoveCommand 1 $dy
+        if ($null -ne $m) { Cancel-GantryAxis 0; Cancel-GantryAxis 1; return $m }
+    }
+    $t0 = [double](Get-MonoMs)
+    $predX = 0.0
+    if ($dx -ne 0) { $predX = Get-TrapezoidMs ([Math]::Abs($dx) / $ppmX) $vX.v $vX.acc $vX.dec }
+    $predY = 0.0
+    if ($dy -ne 0) { $predY = Get-TrapezoidMs ([Math]::Abs($dy) / $ppmY) $vY.v $vY.acc $vY.dec }
+    $pred = [Math]::Max($predX, $predY)
+    $script:gantryTarget = @{ px = $tx; py = $ty; t0 = $t0; predictedMs = $pred; deadlineMs = ($t0 + 1000.0 + 2.0 * $pred) }
+    $machineState.last = "Moved to absolute X=$x mm, Y=$y mm"
+    return $null
+}
+
+# Stops a gantry move that did not arrive by its deadline (Test-GantryArrived). The target is forgotten first, so
+# a stop that throws leaves none awaited.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven. The stop is the stop core's, which sends what it can and is not acknowledged.
+function Stop-GantryMoveLate($t, [double]$now) {
+    $script:gantryTarget = $null
+    $stopReason = "Gantry move did not arrive within " + [int]($now - [double]$t.t0) + " ms (predicted " + [int]$t.predictedMs + " ms), so a STOP was carried out"
+    Invoke-Stop $stopReason 'move_timeout' | Out-Null
+    return $stopReason
+}
+
+# Reads back the awaited gantry move (production-cycle plan step 12). Returns:
+#   'moving'  - not arrived yet, and not yet due to be judged;
+#   ''        - arrived: both axes report idle (-1) and both counters are exactly on the target;
+#   a reason  - 'ZMC not answering' (a read failed, before the deadline); 'Gantry move ended off target by N
+#               pulses ...' (both axes idle past the predicted time, off the target: journaled as gantry.move_error,
+#               the move is then not awaited, and every motion is refused until a datum is set again, which is
+#               Get-GantryOffTargetRefusal's; nothing is stopped); or the reason of the STOP taken at the deadline (move_timeout).
+# Arrival is a fact about the controller (its IDLE and counters) and a belief about the carriage: no encoder is
+# wired, so the carriage may be elsewhere than the counters say, and a counter that reads the target is not a
+# measurement of where the nozzles are. The IDLE read is not trusted before the predicted time, because an axis
+# can read idle before its move has begun. Emits nothing to the pipeline.
+# ⚠ Residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+# controllers; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the
+# vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Test-GantryArrived {
+    $t = $script:gantryTarget
+    if ($null -eq $t) { return '' }
+    $now = [double](Get-MonoMs)
+    $i0 = Read-ZmcInteger "?IDLE(0)"
+    $i1 = Read-ZmcInteger "?IDLE(1)"
+    $p0 = Read-ZmcInteger "?DPOS(0)"
+    $p1 = Read-ZmcInteger "?DPOS(1)"
+    $late = ($now -ge [double]$t.deadlineMs)
+    if ($null -eq $i0 -or $null -eq $i1 -or $null -eq $p0 -or $null -eq $p1) {
+        if ($late) { return (Stop-GantryMoveLate $t $now) }
+        return 'ZMC not answering'
+    }
+    $idle = ($i0 -eq -1 -and $i1 -eq -1)
+    $offX = [long]$p0 - [long]$t.px
+    $offY = [long]$p1 - [long]$t.py
+    if ($idle -and $offX -eq 0 -and $offY -eq 0) { $script:gantryTarget = $null; return '' }
+    if ($idle) {
+        if ($now -lt ([double]$t.t0 + [double]$t.predictedMs)) { return 'moving' }
+        $script:gantryTarget = $null
+        $n = [Math]::Max([Math]::Abs($offX), [Math]::Abs($offY))
+        $text = "Gantry move ended off target by $n pulses (X $offX, Y $offY pulses from the target)."
+        Write-Journal "gantry.move_error" $text @{ off_x = $offX; off_y = $offY; target_x = $t.px; target_y = $t.py; predicted_ms = [int]$t.predictedMs; elapsed_ms = [int]($now - [double]$t.t0) } "gantry"
+        # The carriage's position is not confirmed from here on, so every motion is refused until a datum is set again
+        # (Get-GantryOffTargetRefusal). Nothing is stopped: the machine stays armed. The page sees the last line.
+        $script:gantryOffTarget = $text
+        $machineState.last = $text + " Motion is refused until the datum is set again."
+        return $text
+    }
+    if ($late) { return (Stop-GantryMoveLate $t $now) }
+    return 'moving'
+}
+
+# The tick's read-back (Invoke-MachineTick). Records the outcome in $script:gantryLastOutcome. Nothing when no
+# move is awaited. Emits nothing to the pipeline.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Invoke-GantryArrivalCheck {
+    if ($null -eq $script:gantryTarget) { return }
+    $r = [string](Test-GantryArrived)
+    if ($r -eq 'moving') { return }
+    if ($r -eq '') { $script:gantryLastOutcome = 'arrived'; return }
+    $script:gantryLastOutcome = $r
+}
+
+# One vacuum valve's frame and the belief it moves (Bank A: 00<n>k open, 00<n>q close, as /api/head/valve). The belief
+# changes only when the frame left this PC. An OPEN is refused, with nothing sent and no belief changed, while a STOP is
+# pending or the machine is halted; a CLOSE always goes. The journal's count for an open (vacuum_open_cmd) is made by the
+# caller that asked for it (Set-NozzleVacuum, and the all-valves route), so each command is counted once, where it is asked
+# for. Returns whether the frame left (false also for a refused open).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Send-VacuumFrame([int]$noz, [bool]$on) {
+    if ($on -and $null -ne (Get-StopRefusal)) { return $false }
+    $cmd = "00" + $noz + $(if ($on) { "k" } else { "q" })
+    $sent = [bool](Send-Head-Udp $cmd)
+    if ($sent) { $machineState.valves["v_$noz"] = $on }
+    return $sent
+}
+
+# One nozzle's vacuum valve, as /api/head/valve. ON needs the head output gate (ARM, the head board, no STOP);
+# OFF always goes out. A nozzle outside 1..nozzle_count is a silent no-op, as before. Returns $null when the frame
+# left (or none was due), else the refusal. Pick is a vacuum COMMAND: nothing senses the vacuum.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Set-NozzleVacuum([int]$noz, [bool]$on) {
+    if ($on) {
+        $r = Get-HeadOutputGate
+        if ($null -ne $r) { return $r }
+    }
+    if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { return $null }
+    $cmd = "00" + $noz + $(if ($on) { "k" } else { "q" })
+    if (-not (Send-VacuumFrame $noz $on)) {
+        # A STOP accepted after the gate above is the refusal: Send-VacuumFrame refuses an open under it, and the
+        # answer must name the STOP, not a link fault. Nothing was sent in this call, so the text says so.
+        if ($on) {
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { return $sr }
+        }
+        return (New-ActuatorRefusal "Head board command not delivered: the vacuum datagram for nozzle $noz could not be sent.")
+    }
+    if ($on) { [void](Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd") }
+    $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($on) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
+    return $null
+}
+
+# One R rotation: the frame 00<steps><letter> to the head board and the R state it moves. Mode 'step' is /api/head/r:
+# the steps are added to the nozzle's R state, and its degrees by steps / 17.778. Mode 'absolute' is the degree
+# routes: the state is set to $deg, and no frame goes for zero steps. Returns @{ refusal; cmd; letter }; refusal is
+# $null when the frame left or none was due. The state changes only when the frame left.
+# ⚠ 17.778 steps per degree is an ASSUMPTION carried from the rotate-deg route (6400 steps per 360 degrees). It is not
+# measured on this machine.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Move-NozzleR([int]$noz, [int]$steps, [string]$mode = 'step', [double]$deg = 0.0) {
+    if (-not $nozzleLetters.ContainsKey($noz)) { return @{ refusal = (New-ActuatorRefusal "Nozzle $noz is not fitted"); cmd = ""; letter = "" } }
+    $letter = $nozzleLetters[$noz].ToLower()
+    if ($mode -eq 'absolute' -and $steps -eq 0) { return @{ refusal = $null; cmd = ""; letter = $letter } }
+    # A rotation is a motion, so the STOP gate is checked here as well as by its routes (Get-NozzleRGate): a STOP pending or a
+    # halted machine sends no R frame and changes no R state.
+    $stopRefusal = Get-StopRefusal
+    if ($null -ne $stopRefusal) { return @{ refusal = $stopRefusal; cmd = ""; letter = $letter } }
+    $cmd = "00" + $steps + $letter
+    if (-not (Send-Head-Udp $cmd)) {
+        return @{ refusal = (New-ActuatorRefusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent.")); cmd = $cmd; letter = $letter }
+    }
+    if ($mode -eq 'absolute') {
+        $machineState.rotations["r_$noz"] = [Math]::Round($deg, 1)
+    } else {
+        $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 17.778)
+    }
+    $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+    return @{ refusal = $null; cmd = $cmd; letter = $letter }
+}
+
+# A blow pair's opening frame, 00<n+12>k, the vendor's pair verbatim. The nozzle is registered in $script:blowOpen
+# BEFORE the frame leaves, so a STOP from here on sends its closing frame. Returns whether the opening frame left.
+# A STOP pending or a halted machine opens nothing: it is refused before the nozzle is registered. The belief is set to
+# open only when the opening frame left. If the stop core closed this blow while that frame was being sent (it forgets a
+# nozzle only once its closing frame has left), the blow would be open with nothing registered, so the closing frame is
+# sent again and the nozzle stays registered until one has left. The blow's polarity is unproven (no on/off is offered
+# for a blow valve; see /api/head/valve).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function Start-BlowPair([int]$noz) {
+    if ($null -eq $script:blowOpen) { $script:blowOpen = [hashtable]::Synchronized(@{}) }
+    if ($null -ne (Get-StopRefusal)) { return $false }
+    $script:blowOpen[$noz] = $true
+    $opened = [bool](Send-Head-Udp ("00" + ($noz + 12) + "k"))
+    if ($opened) {
+        $machineState.valves["b_$noz"] = $true
+        if (-not $script:blowOpen.Contains($noz)) {
+            $script:blowOpen[$noz] = $true
+            if (Send-Head-Udp ("00" + ($noz + 12) + "q")) {
+                [void]$script:blowOpen.Remove($noz)
+                $machineState.valves["b_$noz"] = $false
+            }
+        }
+    }
+    return $opened
+}
+
+# A blow pair's closing frame, 00<n+12>q. The nozzle is forgotten (removed from $script:blowOpen) only once that frame
+# has left; otherwise it stays registered for the next STOP to close. Returns whether the closing frame left.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven.
+function End-BlowPair([int]$noz) {
+    $closed = [bool](Send-Head-Udp ("00" + ($noz + 12) + "q"))
+    if ($closed) {
+        [void]$script:blowOpen.Remove($noz)
+        $machineState.valves["b_$noz"] = $false
+    } else {
+        $machineState.valves["b_$noz"] = $true
+    }
+    return $closed
+}
+
+# The camera lamps (as /api/camera/light): upper and top on the head board (1025q on, 1025k off), lower and bottom on the
+# gantry board (10190q on, 10190k off), both for 'both'. Each board's port is checked before anything is sent, as
+# before: a board whose port is down refuses the whole request, and the upper lamp is checked first. An ON is refused by
+# a STOP (the gate); an OFF is not. An unknown name sends nothing and is not refused. Returns $null when every frame
+# left, else the refusal (a lamp whose frame did not leave keeps its state).
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on
+# a Z lift is unproven. A lamp is not a safety device.
+function Set-Lamp([string]$cam, [bool]$on) {
+    $wantHead = ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both")
+    $wantGantry = ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")
+    if (-not ($wantHead -or $wantGantry)) { return $null }
+    if ($on) {
+        $r = Get-StopRefusal
+        if ($null -ne $r) { return $r }
+    }
+    $portProblem = ""
+    if ($wantHead) { $portProblem = Get-BoardPortProblem $HeadIp }
+    if (-not $portProblem -and $wantGantry) { $portProblem = Get-BoardPortProblem $GantryIp }
+    if ($portProblem) { return (New-ActuatorRefusal ("Camera lamp command not delivered: " + $portProblem + ".")) }
+    if ($wantHead) {
+        $cmd = $(if ($on) { "1025q" } else { "1025k" })
+        if (-not (Send-Head-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the upper lamp's datagram did not leave this PC.") }
+        $machineState.lights.upper = $on
+    }
+    if ($wantGantry) {
+        $cmd = $(if ($on) { "10190q" } else { "10190k" })
+        if (-not (Send-Gantry-Udp $cmd)) { return (New-ActuatorRefusal "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.") }
+        $machineState.lights.lower = $on
+    }
+    return $null
+}
+
+# The purge pulse (/api/head/purge, production-cycle plan step 6): the vacuum off, a 20 ms gap, then the blow pair open for
+# $msText milliseconds (20..300, default 120) and closed. Gated by the head output gate, then the pulse's own range, then
+# the nozzle range (silent when outside, as before). The vacuum-off frame is sent first and the blow opens only if it left
+# this PC (a refusal otherwise: no blow is sent). The waits are served slices (Wait-SlicesServingStop), so a STOP is
+# answered in the pulse, and the stop core sends the closing frame. A blow whose closing frame did not leave stays
+# registered for the next STOP. Returns $null when the purge ran (or was not due), else the refusal. A STOP that refuses the
+# opening frame after the vacuum-off frame has left returns $null too, with the STOP's text in the last line: the vacuum-off
+# frame was sent, so this is not a refusal of the whole purge, and no blow was registered or sent (review of 2026-10-21).
+# ⚠ A pulse is a belief about the blow valve: the head board acknowledges nothing, and the blow's polarity is unproven.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or
+# drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a
+# Z lift is unproven.
+function Invoke-PurgePulse([int]$noz, [string]$msText) {
+    $r = Get-HeadOutputGate
+    if ($null -ne $r) { return $r }
+    $ms = 120
+    $msOk = $true
+    if ($msText) {
+        $msParsed = 0
+        if ([int]::TryParse($msText, [ref]$msParsed)) { $ms = $msParsed } else { $msOk = $false }
+    }
+    if (-not $msOk -or $ms -lt 20 -or $ms -gt 300) { return (New-ActuatorRefusal "Purge ms must be a whole number from 20 to 300 - nothing was sent.") }
+    if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { return $null }
+    $prevBusy = $script:busyWhat
+    $script:busyWhat = "purging"
+    # Set once the blow's closing has been decided below. A handler that throws before then leaves a blow open, which
+    # the finally closes (production-cycle plan step 7, review).
+    $purgeDecided = $false
+    try {
+        if (-not (Send-VacuumFrame $noz $false)) {
+            $purgeDecided = $true
+            return (New-ActuatorRefusal "Head board command not delivered: the vacuum datagram for nozzle $noz could not be sent, so no blow was sent.")
+        }
+        # The gap before the blow (20 ms, as before), served in slices.
+        $purgeStopped = Wait-SlicesServingStop 20
+        $opened = $false
+        $openRefused = $null
+        if (-not $purgeStopped) {
+            # Registered before the opening frame leaves (Start-BlowPair): a STOP from here on sends this blow's closing frame.
+            $opened = Start-BlowPair $noz
+            # A STOP that the gate refused the opening for (it arrived after the gap's last slice) left nothing registered and
+            # nothing open, so the purge neither waits the blow time nor sends a closing frame, and it names the STOP
+            # (review of 2026-10-21). An opening frame that did not leave for any other reason is handled as before.
+            if (-not $opened) { $openRefused = Get-StopRefusal }
+            if ($null -eq $openRefused) { $purgeStopped = Wait-SlicesServingStop $ms }
+        }
+        if ($null -ne $openRefused) {
+            $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
+            $machineState.last = "Purge on nozzle ${noz} was refused, and no blow was sent: " + $openRefused.text
+        } elseif ($purgeStopped) {
+            # A STOP was served and answered. The stop core sent the closing frame, and forgot the nozzle only if that frame
+            # left this PC; the valve belief follows the registration.
+            $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
+        } else {
+            $closed = End-BlowPair $noz
+            if ($closed) {
+                # Sent, not confirmed: the head board acknowledges nothing.
+                if ($opened) {
+                    $machineState.last = "Purge sent on nozzle $noz ($ms ms pulse); the head board acknowledges nothing."
+                } else {
+                    $machineState.last = "Purge on nozzle ${noz}: its opening frame did not leave this PC; no blow was sent."
+                }
+            } else {
+                $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
+            }
+        }
+        $purgeDecided = $true
+    } finally {
+        # Closes a blow that an exception left open, once, through the stop core's own send. A STOP that closed it has
+        # forgotten it, and a blow whose closing frame did not leave stays registered; neither is sent a second time here.
+        if (-not $purgeDecided) {
+            try {
+                if ($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz) -and (Send-StopFrame $null "head" ("00" + ($noz + 12) + "q"))) {
+                    [void]$script:blowOpen.Remove($noz)
+                    $machineState.valves["b_$noz"] = $false
+                }
+            } catch { }
+        }
+        $script:busyWhat = $prevBusy
+    }
+    return $null
+}
+
 # Set the position counters so the gantry reads (xMm, yMm) where it stands now.
 # X on the wire: xMm = x_sign * DPOS(0) / pulses_per_mm_x. Y: yMm = DPOS(1) / pulses_per_mm_y.
 # $source records HOW this datum was obtained, and it is not decoration: a job may run off
@@ -3451,6 +4154,9 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
     [void](Set-GantryCounters $px $py)
     $machineState.datum_set = $true
     $machineState.datum_source = $source
+    # A datum sets the carriage's position again, so it lifts the refusal of an off-target move (Get-GantryOffTargetRefusal;
+    # production-cycle plan step 12, review of 2026-10-21). Every datum route comes through here.
+    $script:gantryOffTarget = $null
     # A new identity for every datum, even one taken at the same place: a Reset lands within the
     # homing repeatability, not on the same pulse, so a position from before it is not one from
     # after it. Provenance only.
@@ -3571,6 +4277,18 @@ $script:idleWaitOutcome = "idle"
 # production-cycle plan step 10: the second stop door's runspace reads it too, and copies its keys
 # under its lock (Send-StopBoardFrames, and the door's own copy in $stopSentinelWorker).
 $script:blowOpen = [hashtable]::Synchronized(@{})
+# The gantry move the arrival read-back awaits (Start-GantryMoveTo): { px, py, t0, predictedMs, deadlineMs }, or $null.
+# Forgotten by Invoke-Stop (before its first stage), by the read-back once the move has arrived or been judged off target, and
+# by a move that was refused. Its outcome is kept in $script:gantryLastOutcome (production-cycle plan step 12).
+$script:gantryTarget = $null
+$script:gantryLastOutcome = $null
+# The text of the last gantry move that ended off target, or $null. While it is set, every motion that starts a MOVE is
+# refused (Get-GantryOffTargetRefusal) until Set-Datum sets the datum again (production-cycle plan step 12, review of
+# 2026-10-21). Nothing is stopped by it.
+$script:gantryOffTarget = $null
+# The first refusal of a ZMC write in the current profile or base write (Note-ZmcWrite), or $null. Read and cleared by
+# Set-GantryProfileChecked and Set-GantryBaseChecked, which refuse the move.
+$script:axisWriteRefusal = $null
 
 # ---- The second stop door: its state (production-cycle plan step 10) ----------------------------
 # A second way in for a STOP that does not wait for this server's main thread: an HttpListener on
@@ -4499,6 +5217,9 @@ $script:preStop = $null
 # its return value, and its callers' returns are read (Test-EncoderLimits, Test-StopRequested).
 function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '') {
     $rec = $null
+    # Production-cycle plan step 12: a gantry move awaited by the arrival read-back is forgotten first, before any stage
+    # that could throw, so that no later tick judges that move once a stop has been taken.
+    $script:gantryTarget = $null
     # A homing search that failed in this request has already sent stages 0 and 1 and
     # RAPIDSTOP(2) (Stop-HomingSearch): this stop continues its record. Taken once, whatever
     # the request.
@@ -5413,6 +6134,8 @@ function Invoke-MachineTick {
         try { Set-StopDoorStatus } catch { Write-TickFault $_ "stop_door_status" }
         try { Update-HeadPing } catch { Write-TickFault $_ "head_ping" }
         try { Update-BoardLiveness } catch { Write-TickFault $_ "board_liveness" }
+        # Plan step 12: a gantry move that was sent is read back here, and a move past its deadline is a stop.
+        try { Invoke-GantryArrivalCheck } catch { Write-TickFault $_ "gantry_arrival" }
         try { Invoke-Supervision } catch { Write-TickFault $_ "supervision" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
@@ -5535,8 +6258,10 @@ while ($listener.IsListening) {
             }
 
             # Every command that can move something or energise an output passes this gate.
+            # A wrapper over Get-ArmedRefusal (production-cycle plan step 12): the same text, sent here.
             function Test-Armed {
-                if (-not $machineState.armed) { Send-Refusal "Machine is DISARMED - arm first"; return $false }
+                $r = Get-ArmedRefusal
+                if ($null -ne $r) { Send-Refusal $r.text $r.code; return $false }
                 return $true
             }
 
@@ -5551,12 +6276,9 @@ while ($listener.IsListening) {
                 # single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
                 # controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
                 # acknowledge nothing; the effect of 106r on a Z lift is unproven.
-                if ($machineState.head_needs_reset) {
-                    Send-Refusal (Get-HeadRebootedText) "head_rebooted"
-                    return $false
-                }
-                $why = Get-HeadBoardProblem
-                if ($why) { Send-Refusal ("Head board command not delivered: " + $why + "."); return $false }
+                # A wrapper over Get-HeadReachableRefusal (production-cycle plan step 12): the same texts, sent here.
+                $r = Get-HeadReachableRefusal
+                if ($null -ne $r) { Send-Refusal $r.text $r.code; return $false }
                 return $true
             }
 
@@ -5599,22 +6321,10 @@ while ($listener.IsListening) {
             }
 
             # Gantry motion additionally needs the ZMC, a datum, and no motion already in progress.
+            # A wrapper over Get-GantryReadyProblem (production-cycle plan step 12): the same checks and texts, sent here.
             function Test-GantryReady {
-                if (-not (Test-Armed)) { return $false }
-                if (-not $controllerConnected) { Send-Refusal "ZMC not connected"; return $false }
-                if (-not $machineState.gantry_enabled) { Send-Refusal "Gantry drives are not enabled (see the message shown when arming)"; return $false }
-                if (-not $machineState.datum_set) { Send-Refusal "No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors."; return $false }
-                # ⚠⚠ Once a real homing cycle is available, a hand-pushed corner reference is no
-                # longer good enough to move from. It is repeatable only as far as the end stops
-                # are, and the X stroke it assumes is unmeasured. The owner's point on 2026-10-17
-                # was exactly this: the manual confirmations were a workaround for not knowing
-                # the sensors existed. So this refuses rather than quietly running from the worse
-                # reference, and it names the one press that fixes it.
-                if ($machineState.datum_source -eq "corner_manual" -and (Test-SwitchHomeAvailable)) {
-                    Send-Refusal "This datum came from the gantry being pushed into the corner by hand, and this machine can now home on its own sensors. Press Reset once before moving."
-                    return $false
-                }
-                if (-not (Test-AxesIdle)) { Send-Refusal "Axes still moving - wait for the previous move to finish"; return $false }
+                $r = Get-GantryReadyProblem
+                if ($null -ne $r) { Send-Refusal $r.text $r.code; return $false }
                 return $true
             }
 
@@ -5705,6 +6415,10 @@ while ($listener.IsListening) {
                 $mm = [double]($request.QueryString["mm"])
                 if ($axis -ne "x" -and $axis -ne "y") { Send-Refusal "Unknown axis '$axis'"; continue }
                 if (-not (Test-GantryReady)) { continue }
+                # Production-cycle plan step 12, review of 2026-10-21: a jog is a motion, so it is refused after an off-target move
+                # until the datum is set again (Get-GantryOffTargetRefusal). Jog's own MOVE is not otherwise changed here.
+                $offRefusal = Get-GantryOffTargetRefusal
+                if ($null -ne $offRefusal) { Send-Refusal $offRefusal.text $offRefusal.code; continue }
                 $why = Get-NozzleTravelProblem $mm
                 if ($why) { Send-Refusal $why; continue }
                 Sync-Hardware-State
@@ -5774,47 +6488,15 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/moveto") {
                 $reqX = [double]($request.QueryString["x"])
                 $reqY = [double]($request.QueryString["y"])
+                # Production-cycle plan step 12: the checks (ARM, the STOP gate, the gantry's, not-a-number, the soft
+                # limits, the nozzle travel check) and the two MOVEs are Start-GantryMoveTo's, with its texts. A
+                # refused MOVE is refused here and no target is recorded. The arrival is read back by the tick.
+                # Sync-Hardware-State runs before the checks, as at HEAD (review of 2026-10-21): a refusal is answered
+                # from the state the controller reported, and the lost-ZMC stop that a sync runs is run by this request.
                 if (-not (Test-GantryReady)) { continue }
                 Sync-Hardware-State
-
-                # Not a number is refused by name: NaN passes every comparison below, and its pulse
-                # count then threw, so the page got an HTTP 500 it reads as an empty answer.
-                if (-not ((Test-FiniteNumber $reqX 1e6) -and (Test-FiniteNumber $reqY 1e6))) { Send-Refusal "Target X=$reqX Y=$reqY is not a number"; continue }
-                # Refuse, never clamp: a clamped target is a different position than the one asked for.
-                if ($reqX -lt $cal.x_min_safe_mm -or $reqX -gt $cal.x_max_safe_mm -or $reqY -lt $cal.y_min_safe_mm -or $reqY -gt $cal.y_max_safe_mm) {
-                    Send-Refusal ("Target X=$reqX Y=$reqY is outside the soft limits X " + $cal.x_min_safe_mm + ".." + $cal.x_max_safe_mm + ", Y " + $cal.y_min_safe_mm + ".." + $cal.y_max_safe_mm)
-                    continue
-                }
-                $safeX = $reqX
-                $safeY = $reqY
-
-                $currentX = [double]$machineState.x
-                $currentY = [double]$machineState.y
-
-                $deltaX = $safeX - $currentX
-                $deltaY = $safeY - $currentY
-                $why = Get-NozzleTravelProblem ([Math]::Max([Math]::Abs($deltaX), [Math]::Abs($deltaY)))
-                if ($why) { Send-Refusal $why; continue }
-
-                if ($true) {
-                    # An axis is left alone only when its move rounds to 0 pulses. Until 2026-10-18 any
-                    # delta up to 0.01 mm (5 pulses) was dropped, which made every correction smaller
-                    # than 10 um - the size a 0201 needs - silently do nothing.
-                    # ⚠ No controller or drive enforces a travel limit, racking is detected by nothing,
-                    # and the E-stop is single-channel and needs a person - no EDM, no guard interlock.
-                    $pulsesX = $cal.x_sign * [int][Math]::Round($deltaX * $cal.pulses_per_mm_x)
-                    $pulsesY = [int][Math]::Round($deltaY * $cal.pulses_per_mm_y)
-                    if ($pulsesX -ne 0) {
-                        Set-GantryProfile 0
-                        Zmc-Exec "MOVE($pulsesX)"
-                    }
-                    if ($pulsesY -ne 0) {
-                        Set-GantryProfile 1
-                        Zmc-Exec "MOVE($pulsesY)"
-                    }
-                    $machineState.last = "Moved to absolute X=$safeX mm, Y=$safeY mm"
-                }
-            
+                $refusal = Start-GantryMoveTo $reqX $reqY 0
+                if ($null -ne $refusal) { Send-Refusal $refusal.text $refusal.code; continue }
                 Sync-Hardware-State
                 Send-Json $machineState
                 continue
@@ -5823,6 +6505,9 @@ while ($listener.IsListening) {
             # Park (the vendor's reset end position). X first, then Y, each waited for.
             if ($urlPath -eq "/api/park") {
                 if (-not (Test-GantryReady)) { continue }
+                # A park is a motion: refused after an off-target move until the datum is set again (review of 2026-10-21).
+                $offRefusal = Get-GantryOffTargetRefusal
+                if ($null -ne $offRefusal) { Send-Refusal $offRefusal.text $offRefusal.code; continue }
                 Sync-Hardware-State
                 $dx = $gantryCfg.park_x_mm - [double]$machineState.x
                 $dy = $gantryCfg.park_y_mm - [double]$machineState.y
@@ -6499,20 +7184,16 @@ while ($listener.IsListening) {
             # this host could not send is refused and counted nowhere. The E-stop is single-channel
             # and needs a person, and no software stop reaches the head board.
             if ($urlPath -eq "/api/head/r") {
-                if (-not (Test-Armed)) { continue }
-                if (-not (Test-HeadReachable)) { continue }
                 $noz = [int]($request.QueryString["nozzle"])
                 $steps = [int]($request.QueryString["steps"])
-                # Refused, not ignored: an unfitted nozzle used to answer with the state and no
-                # error, which reads as a rotation that happened.
-                if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz))) { Send-Refusal "Nozzle $noz is not fitted"; continue }
-                $letter = $nozzleLetters[$noz].ToLower()
-                $cmd = "00" + $steps + $letter
-                $ok = Send-Head-Udp $cmd
-                if (-not $ok) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-                $machineState.rotations["r_$noz"] = [double]($machineState.rotations["r_$noz"]) + ($steps / 17.778)
-                $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
-                $machineState.last = "Head R: Nozzle $noz ($letter) rotated $steps steps (Cmd: $cmd)"
+                # Production-cycle plan step 12: the gate (ARM, the head board, no STOP, a fitted nozzle) and the R
+                # state are Get-NozzleRGate and Move-NozzleR, with their texts. Refused, not ignored: an unfitted
+                # nozzle used to answer with the state and no error, which reads as a rotation that happened.
+                $g = Get-NozzleRGate $noz $true
+                if ($null -ne $g) { Send-Refusal $g.text $g.code; continue }
+                $m = Move-NozzleR $noz $steps 'step' 0.0
+                if ($null -ne $m.refusal) { Send-Refusal $m.refusal.text $m.refusal.code; continue }
+                $machineState.last = "Head R: Nozzle $noz ($($m.letter)) rotated $steps steps (Cmd: $($m.cmd))"
                 Send-Json $machineState
                 continue
             }
@@ -6522,34 +7203,15 @@ while ($listener.IsListening) {
                 $noz = [int]($request.QueryString["nozzle"])
                 $type = "$($request.QueryString["type"])".ToLower() # "vacuum" or "blow"
                 $state = [int]($request.QueryString["state"])   # 1 = ON, 0 = OFF
-            
-                # Closing a vacuum valve is always allowed; opening one needs the machine armed, and
-                # a head board that answers: an "on" into a dead port used to show as vacuum on.
-                if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-Armed)) { continue }
-                if ($type -eq "vacuum" -and $state -eq 1 -and -not (Test-HeadReachable)) { continue }
-                # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no
-                # on/off is offered for a blow valve - use the purge pulse, which sends the vendor's pair.
+
+                # Blow-off polarity is unproven (CLAUDE.md: the vendor pair is k then q), so no on/off is offered for a
+                # blow valve - use the purge pulse, which sends the vendor's pair. Refused before any other check.
                 if ($type -eq "blow") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
-                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
-                    if ($type -eq "vacuum") {
-                        # Bank A: 00<n>k (on) / 00<n>q (off)
-                        $letter = if ($state -eq 1) { "k" } else { "q" }
-                        $cmd = "00" + $noz + $letter
-                        Send-Head-Udp $cmd
-                        $machineState.valves["v_$noz"] = ($state -eq 1)
-                        $machineState.last = "Vacuum Nozzle ${noz}: " + $(if ($state -eq 1) { "ON (Pick)" } else { "OFF" }) + " (Cmd: $cmd)"
-                        # Counted for the journal: a vacuum-open COMMAND, never a valve seen open (the
-                        # head board acknowledges nothing and no vacuum sensor is read).
-                        if ($state -eq 1) { Add-JournalCount ("nozzle:" + $noz) "vacuum_open_cmd" }
-                    } elseif ($type -eq "blow") {
-                        # Bank B: 00<n+12>k (on) / 00<n+12>q (off)
-                        $valveNum = $noz + 12
-                        $letter = if ($state -eq 1) { "k" } else { "q" }
-                        $cmd = "00" + $valveNum + $letter
-                        Send-Head-Udp $cmd
-                        $machineState.valves["b_$noz"] = ($state -eq 1)
-                        $machineState.last = "Blow-off Nozzle ${noz}: " + $(if ($state -eq 1) { "ON" } else { "OFF" }) + " (Cmd: $cmd)"
-                    }
+                # Closing a vacuum valve is always allowed. Opening one needs ARM, a head board that answers and no STOP,
+                # and Set-NozzleVacuum makes those checks (Get-HeadOutputGate); the frame's own return is checked too.
+                if ($type -eq "vacuum") {
+                    $r = Set-NozzleVacuum $noz ($state -eq 1)
+                    if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
                 }
                 Send-Json $machineState
                 continue
@@ -6558,30 +7220,24 @@ while ($listener.IsListening) {
             # 11. API: All Valves Master Control
             if ($urlPath -eq "/api/head/all-valves") {
                 $act = "$($request.QueryString["action"])".ToLower()
-                if ($act -eq "vacuum_on" -and -not (Test-Armed)) { continue }
-                if ($act -eq "vacuum_on" -and -not (Test-HeadReachable)) { continue }
+                # The blow valves are refused (polarity unproven). The blow_off branch that used to follow this refusal
+                # could never run, and is gone (production-cycle plan step 12).
                 if ($act -eq "blow_off") { Send-Refusal "Blow valve on/off is not offered (polarity unproven) - use Purge"; continue }
-                if ($act -eq "vacuum_off") {
+                if ($act -eq "vacuum_on") {
+                    $r = Get-HeadOutputGate
+                    if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
+                }
+                if ($act -eq "vacuum_on" -or $act -eq "vacuum_off") {
+                    $on = ($act -eq "vacuum_on")
+                    # Every nozzle is sent, as before; a frame that did not leave is named in the refusal.
+                    $missed = @()
                     for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                        Send-Head-Udp ("00" + $n + "q")
-                        $machineState.valves["v_$n"] = $false
+                        if (Send-VacuumFrame $n $on) {
+                            if ($on) { [void](Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd") }
+                        } else { $missed += $n }
                     }
-                    $machineState.last = "All 12 Vacuum Valves CLOSED"
-                } elseif ($act -eq "vacuum_on") {
-                    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                        Send-Head-Udp ("00" + $n + "k")
-                        $machineState.valves["v_$n"] = $true
-                        # A vacuum-open COMMAND per nozzle, as in /api/head/valve.
-                        Add-JournalCount ("nozzle:" + $n) "vacuum_open_cmd"
-                    }
-                    $machineState.last = "All 12 Vacuum Valves OPEN"
-                } elseif ($act -eq "blow_off") {
-                    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
-                        $v = $n + 12
-                        Send-Head-Udp ("00" + $v + "q")
-                        $machineState.valves["b_$n"] = $false
-                    }
-                    $machineState.last = "All 12 Blow Valves CLOSED"
+                    if ($missed.Count -gt 0) { Send-Refusal ("Head board command not delivered: the vacuum datagram for nozzle(s) " + ($missed -join ", ") + " could not be sent."); continue }
+                    if ($on) { $machineState.last = "All 12 Vacuum Valves OPEN" } else { $machineState.last = "All 12 Vacuum Valves CLOSED" }
                 }
                 Send-Json $machineState
                 continue
@@ -6601,79 +7257,11 @@ while ($listener.IsListening) {
             # no EDM, no guard interlock, no controller-enforced travel limit, racking undetected, a Z
             # height is a belief, and no software stop is proven to reach the head board's Z lifts.
             if ($urlPath -eq "/api/head/purge") {
-                if (-not (Test-Armed)) { continue }
-                if (-not (Test-HeadReachable)) { continue }
-                $msText = [string]$request.QueryString["ms"]
-                $ms = 120
-                $msOk = $true
-                if ($msText) {
-                    $msParsed = 0
-                    if ([int]::TryParse($msText, [ref]$msParsed)) { $ms = $msParsed } else { $msOk = $false }
-                }
-                if (-not $msOk -or $ms -lt 20 -or $ms -gt 300) { Send-Refusal "Purge ms must be a whole number from 20 to 300 - nothing was sent."; continue }
                 $noz = [int]($request.QueryString["nozzle"])
-                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count) {
-                    $prevBusy = $script:busyWhat
-                    $script:busyWhat = "purging"
-                    # Set once the blow's closing has been decided below. A handler that throws before then leaves a
-                    # blow open, which the finally closes (production-cycle plan step 7, review).
-                    $purgeDecided = $false
-                    try {
-                        $v = $noz + 12
-                        # Turn off vacuum first
-                        Send-Head-Udp ("00" + $noz + "q") | Out-Null
-                        $machineState.valves["v_$noz"] = $false
-                        # The gap before the blow (20 ms, as before), served in slices.
-                        $purgeStopped = Wait-SlicesServingStop 20
-                        $opened = $false
-                        if (-not $purgeStopped) {
-                            # Registered before the opening frame leaves: a STOP from here on sends this blow's closing frame.
-                            if ($null -eq $script:blowOpen) { $script:blowOpen = @{} }
-                            $script:blowOpen[$noz] = $true
-                            # Open blow. Whether its frame left this PC is kept, so the answer does not say that a
-                            # pulse was sent when none was.
-                            $opened = [bool](Send-Head-Udp ("00" + $v + "k"))
-                            $machineState.valves["b_$noz"] = $true
-                            $purgeStopped = Wait-SlicesServingStop $ms
-                        }
-                        if ($purgeStopped) {
-                            # A STOP was served and answered. The stop core sent the closing frame, and forgot the
-                            # nozzle only if that frame left this PC; the valve belief follows the registration.
-                            $machineState.valves["b_$noz"] = [bool]($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz))
-                        } else {
-                            # Close blow. Forgotten only once its frame has left; otherwise it stays
-                            # registered for the next stop to close.
-                            $closed = [bool](Send-Head-Udp ("00" + $v + "q"))
-                            if ($closed) {
-                                [void]$script:blowOpen.Remove($noz)
-                                $machineState.valves["b_$noz"] = $false
-                                # Sent, not confirmed: the head board acknowledges nothing.
-                                if ($opened) {
-                                    $machineState.last = "Purge sent on nozzle $noz ($ms ms pulse); the head board acknowledges nothing."
-                                } else {
-                                    $machineState.last = "Purge on nozzle ${noz}: its opening frame did not leave this PC; no blow was sent."
-                                }
-                            } else {
-                                $machineState.valves["b_$noz"] = $true
-                                $machineState.last = "Purge on nozzle ${noz}: its closing frame did not leave this PC, so the blow may still be open. It stays registered, and the next STOP sends its closing frame."
-                            }
-                        }
-                        $purgeDecided = $true
-                    } finally {
-                        # Closes a blow that an exception left open, once, through the stop core's own send. A STOP that
-                        # closed it has forgotten it, and a blow whose closing frame did not leave stays registered, as
-                        # the answer says; neither is sent a second time from here.
-                        if (-not $purgeDecided) {
-                            try {
-                                if ($null -ne $script:blowOpen -and $script:blowOpen.Contains($noz) -and (Send-StopFrame $null "head" ("00" + ($noz + 12) + "q"))) {
-                                    [void]$script:blowOpen.Remove($noz)
-                                    $machineState.valves["b_$noz"] = $false
-                                }
-                            } catch { }
-                        }
-                        $script:busyWhat = $prevBusy
-                    }
-                }
+                # Production-cycle plan step 12: the gate, the pulse's range (20..300 ms) and the pulse itself are
+                # Invoke-PurgePulse's, with its texts. The vacuum-off frame goes first, and no blow is opened unless it left.
+                $r = Invoke-PurgePulse $noz ([string]$request.QueryString["ms"])
+                if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
                 Send-Json $machineState
                 continue
             }
@@ -6856,21 +7444,10 @@ while ($listener.IsListening) {
             if ($urlPath -eq "/api/camera/light") {
                 $cam = $request.QueryString["cam"].ToLower()
                 $state = [int]($request.QueryString["state"]) # 1 = ON, 0 = OFF
-                # Unacknowledged UDP: a lamp command into a dead port used to report ON. Say so instead.
-                $portProblem = ""
-                if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") { $portProblem = Get-BoardPortProblem $HeadIp }
-                if (-not $portProblem -and ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")) { $portProblem = Get-BoardPortProblem $GantryIp }
-                if ($portProblem) { Send-Refusal ("Camera lamp command not delivered: " + $portProblem + "."); continue }
-                if ($cam -eq "upper" -or $cam -eq "top" -or $cam -eq "both") {
-                    $cmd = if ($state -eq 1) { "1025q" } else { "1025k" }
-                    Send-Head-Udp $cmd
-                    $machineState.lights.upper = ($state -eq 1)
-                }
-                if ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both") {
-                    $cmd = if ($state -eq 1) { "10190q" } else { "10190k" }
-                    Send-Gantry-Udp $cmd
-                    $machineState.lights.lower = ($state -eq 1)
-                }
+                # Unacknowledged UDP: a lamp command into a dead port used to report ON. Set-Lamp checks each board's
+                # port before anything is sent, and refuses a frame that did not leave (production-cycle plan step 12).
+                $r = Set-Lamp $cam ($state -eq 1)
+                if ($null -ne $r) { Send-Refusal $r.text $r.code; continue }
                 $machineState.last = "Camera LED light ($cam): " + $(if ($state -eq 1) { "ON" } else { "OFF" })
                 Send-Json $machineState
                 continue
@@ -6878,24 +7455,19 @@ while ($listener.IsListening) {
 
             # 20. API: Rotate Nozzle to Absolute Degree (0..360)
             if ($urlPath -eq "/api/nozzle/rotate-deg") {
-                if (-not (Test-Armed)) { continue }
-                if (-not (Test-HeadReachable)) { continue }
                 $noz = [int]($request.QueryString["nozzle"])
                 $targetDeg = [double]($request.QueryString["deg"])
-                if (-not ($noz -ge 1 -and $noz -le $headCfg.nozzle_count)) { Send-Refusal "Nozzle $noz is not fitted"; continue }
-                if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
-                    $currentDeg = [double]($machineState.rotations["r_$noz"])
-                    $deltaDeg = $targetDeg - $currentDeg
-                    # Stepper: 17.778 steps per degree (6400 steps / 360 deg)
-                    $steps = [int][Math]::Round($deltaDeg * 17.778)
-                    if ($steps -ne 0) {
-                        $letter = $nozzleLetters[$noz].ToLower()
-                        $cmd = "00" + $steps + $letter
-                        if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-                        $machineState.rotations["r_$noz"] = [Math]::Round($targetDeg, 1)
-                        $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
-                        $machineState.last = "Nozzle $noz rotated to $targetDeg deg ($steps steps, Cmd: $cmd)"
-                    }
+                # The gate and the rotation are Get-NozzleRGate and Move-NozzleR (production-cycle plan step 12).
+                $g = Get-NozzleRGate $noz $true
+                if ($null -ne $g) { Send-Refusal $g.text $g.code; continue }
+                $currentDeg = [double]($machineState.rotations["r_$noz"])
+                $deltaDeg = $targetDeg - $currentDeg
+                # Stepper: 17.778 steps per degree (6400 steps / 360 deg). An assumption, not measured: see Move-NozzleR.
+                $steps = [int][Math]::Round($deltaDeg * 17.778)
+                if ($steps -ne 0) {
+                    $m = Move-NozzleR $noz $steps 'absolute' $targetDeg
+                    if ($null -ne $m.refusal) { Send-Refusal $m.refusal.text $m.refusal.code; continue }
+                    $machineState.last = "Nozzle $noz rotated to $targetDeg deg ($steps steps, Cmd: $($m.cmd))"
                 }
                 Send-Json $machineState
                 continue
@@ -6903,28 +7475,26 @@ while ($listener.IsListening) {
 
             # 21. API: Match Component Orientation to Nozzle
             if ($urlPath -eq "/api/nozzle/align-component") {
-                if (-not (Test-Armed)) { continue }
-                if (-not (Test-HeadReachable)) { continue }
                 $ref = $request.QueryString["ref"]
                 $compRot = [double]($request.QueryString["comp_rot"])
                 $feederAngle = if ($request.QueryString["feeder_angle"]) { [double]($request.QueryString["feeder_angle"]) } else { 0.0 }
                 $noz = [int]($request.QueryString["nozzle"])
-            
+
                 # Net angle = (Comp - Feeder) % 360
                 $netAngle = ($compRot - $feederAngle) % 360.0
                 if ($netAngle -lt 0) { $netAngle += 360.0 }
-            
+
+                # The gate (ARM, the head board, no STOP). An unfitted nozzle is left alone, as before.
+                $g = Get-NozzleRGate $noz $false
+                if ($null -ne $g) { Send-Refusal $g.text $g.code; continue }
                 # Rotate nozzle
                 if ($noz -ge 1 -and $noz -le $headCfg.nozzle_count -and $nozzleLetters.ContainsKey($noz)) {
                     $currentDeg = [double]($machineState.rotations["r_$noz"])
                     $deltaDeg = $netAngle - $currentDeg
                     $steps = [int][Math]::Round($deltaDeg * 17.778)
                     if ($steps -ne 0) {
-                        $letter = $nozzleLetters[$noz].ToLower()
-                        $cmd = "00" + $steps + $letter
-                        if (-not (Send-Head-Udp $cmd)) { Send-Refusal ("Head board command not delivered: the R datagram for nozzle $noz could not be sent."); continue }
-                        $machineState.rotations["r_$noz"] = [Math]::Round($netAngle, 1)
-                        $machineState.r_steps["r_$noz"] = [int]$machineState.r_steps["r_$noz"] + $steps
+                        $m = Move-NozzleR $noz $steps 'absolute' $netAngle
+                        if ($null -ne $m.refusal) { Send-Refusal $m.refusal.text $m.refusal.code; continue }
                     }
                     $machineState.last = "Aligned Nozzle $noz to Component $ref (Comp: $compRot deg -> Net Nozzle: $netAngle deg)"
                 }
@@ -7252,6 +7822,10 @@ while ($listener.IsListening) {
                 $noz = [int]($request.QueryString["nozzle"])
                 if ($noz -lt 1 -or $noz -gt $headCfg.nozzle_count) { Send-Refusal ("Nozzle must be 1.." + $headCfg.nozzle_count); continue }
                 if (-not (Test-GantryReady)) { continue }
+                # The bottom-camera move is a motion: refused after an off-target move until the datum is set again (review of
+                # 2026-10-21). Its own MOVEs are not otherwise changed here.
+                $offRefusal = Get-GantryOffTargetRefusal
+                if ($null -ne $offRefusal) { Send-Refusal $offRefusal.text $offRefusal.code; continue }
                 Sync-Hardware-State
 
                 $rd = Read-CalibFile

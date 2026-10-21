@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 9               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 10              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -302,6 +302,9 @@ EVENT_KINDS = [
     ("zmc.not_answering", "zmc", "warning", "کنترلر ZMC جواب نداد؛ سرور به گانتری دسترسی ندارد (توقف نیست)"),
     ("zmc.program_restarted", "zmc", "warning", "برنامهٔ کنترلر ZMC از نو شروع شد؛ سرور مرجع را پاک کرد (توقف نیست)"),
     ("zmc.execute_error", "zmc", "warning", "کنترلر ZMC فرمانی را با خطا جواب داد"),
+    # Production-cycle plan step 12: a gantry move the ZMC reports idle for, with its counters off the target. Written by
+    # Test-GantryArrived, once per move; the move is then not awaited. The title is what the server saw.
+    ("gantry.move_error", "zmc", "warning", "ZMC گانتری را بیکار گزارش کرد، ولی شمارنده‌های X و Y روی هدف نیستند"),
     # Production-cycle plan step 8: what the vendor boards SAID on UDP 6666, attributed by source
     # address - never proof that anything moved. board.report is one per sender and kind every 10 s
     # (the rest counted in data.suppressed), and also records the listener gaining or losing the
@@ -391,6 +394,11 @@ CAUSES = [
     ("arm_gate", "refusal", "notice", "دستگاه ARM نیست"),
     ("arm_not_taken", "refusal", "warning", "ARM یا ریست نگرفت"),
     ("zmc_down", "refusal", "warning", "کنترلر ZMC وصل نیست"),
+    # Production-cycle plan step 12: a MOVE the ZMC refused (a non-zero return code), and the two STOP gates the
+    # actuators refuse at (a STOP the second door accepted and not yet carried out; a machine halted by a STOP until ARM).
+    ("zmc_refused", "refusal", "warning", "کنترلر ZMC فرمان حرکت را رد کرد"),
+    ("stop_pending", "refusal", "notice", "یک STOP هنوز اجرا می‌شود؛ فرمان روشن‌کردن یا حرکت فرستاده نشد"),
+    ("stop_halted", "refusal", "notice", "STOP ماشین را متوقف کرده؛ تا ARM دوباره، فرمان روشن‌کردن یا حرکت فرستاده نمی‌شود"),
     ("head_link", "refusal", "warning", "فرمان به برد هد نرسید"),
     ("lamp_link", "refusal", "warning", "فرمان چراغ دوربین نرسید"),
     ("gantry_not_delivered", "refusal", "warning", "فرمان به برد گانتری نرسید"),
@@ -427,7 +435,12 @@ REFUSAL_RULES = [
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
-    ("zmc_down", r"^ZMC not connected"),
+    ("zmc_down", r"^ZMC not connected|^ZMC not answering|^The \S+ (profile was not written|MOVE was not sent): ZMC not answering"),
+    # Production-cycle plan step 12 (CLASSIFIER_VERSION 10): the actuators' STOP gates, and a MOVE or a profile write the
+    # ZMC refused, or that was not sent because it was. Each text starts with its own words, so no earlier rule takes it.
+    ("stop_pending", r"^A STOP is being carried out"),
+    ("stop_halted", r"^A STOP halted the machine"),
+    ("zmc_refused", r"^ZMC refused MOVE|^The \S+ (profile was not written|MOVE was not sent)"),
     # Production-cycle plan step 9 (CLASSIFIER_VERSION 9): a board that restarted after this session's init of it.
     # Each text names its board first, so no earlier rule can take it.
     ("head_rebooted", r"^The head board restarted"),
@@ -453,8 +466,10 @@ REFUSAL_RULES = [
                    r"|there is no nozzle-calibration\.json yet"),
     ("calib_content", r"^(Calibration not saved|Offsets not applied):|^Bottom camera centre not set by the operator"
                       r"|has no offset in nozzle-calibration\.json"),
+    # Production-cycle plan step 12: a gantry move still awaited, and a move that ended off target until the datum is set again.
     ("gantry_state", r"^(Gantry drives are not enabled|No datum set in this session|This datum came from the gantry being pushed"
-                     r"|Axes still moving|Y2 is not linked to Y1|Disarm first)"),
+                     r"|Axes still moving|Y2 is not linked to Y1|Disarm first|A gantry move is still being checked"
+                     r"|The last gantry move ended off target)"),
     ("soft_limit", r"soft limit"),
     ("sensor_check", r"^(axis must be x or y|No ZMC input is named for the|phase must be |Run step 1 for this axis first"
                      r"|No input changed|More than one input changed|Input \S+ changed, not|The \S+ home sensor is on input)"),
@@ -483,7 +498,7 @@ SAFE_STATE_RULES = [
     ("axis_alarm", r"^Axis \S+ alarm \(AXISSTATUS"),
     ("y2_unlinked", r"^Y2 is no longer linked to Y1 \(LINK_AXIS"),
     ("head_reset_stopped", r"^Stopped by the operator during the head reset"),
-    ("move_timeout", r"^Park: \S+ did not arrive within|^Gantry did not reach the bottom camera within"),
+    ("move_timeout", r"^Park: \S+ did not arrive within|^Gantry did not reach the bottom camera within|^Gantry move did not arrive within"),
     ("zmc_lost", r"^ZMC connection lost"),
     ("zmc_not_answering", r"^ZMC stopped answering"),
     ("zmc_restarted", r"^ZMC program restarted"),

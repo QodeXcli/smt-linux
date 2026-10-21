@@ -3139,3 +3139,410 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
   and the value of `WDOG`. Logged here before any claim about the machine.
 - Measurements for decisions 1, 2 and 4, the effect of `RAPIDSTOP(2)` on a running move, and whether `k` is the rest state
   (the owner's stroke video).
+
+## 2026-10-21 (step 12) — gantry moves, vacuum, rotation, blow and lamps are top-level functions that check the ZMC's return code and read back the gantry's arrival; a STOP refuses what switches on or moves (open for hamed)
+
+**What changed.**
+- **A MOVE the ZMC refuses is refused here.** `Start-GantryMoveTo` is top level, and `/api/moveto` calls it. Each axis's
+  MOVE goes through `Invoke-GantryMoveCommand`. A MOVE whose return code is nonzero, or absent, refuses the request
+  (`ZMC refused MOVE (rc N) on axis N` or `ZMC not answering: ...`), and `CANCEL(0)` and `CANCEL(1)` are sent. Before this
+  step the route sent the MOVEs and answered with the new state whatever the ZMC returned.
+- **Arrival is read back.** After both MOVEs are accepted, the target is awaited. `Invoke-GantryArrivalCheck` runs on the
+  main-loop tick and `Test-GantryArrived` judges it. It has arrived when both `?IDLE` read -1 and both `?DPOS` equal the
+  target exactly. It is not judged before the predicted trapezoid time, because an axis can read idle before its move
+  has begun. Idle and off target after the prediction is journaled as `gantry.move_error` and the target is forgotten.
+  Not arrived by the deadline (1000 ms plus twice the predicted time) takes a STOP with cause `move_timeout`.
+- **The position is read fresh.** `?DPOS(0)` and `?DPOS(1)` are read before the targets are computed, so the travel check
+  uses the controller's position and not the status poll's copy. A position that does not read as a number refuses
+  (`ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was sent.`).
+- **A frame that did not leave this PC is refused.** `/api/head/valve` (ON and OFF), `/api/head/all-valves` (names the
+  nozzle whose frame did not leave), `/api/head/r`, `/api/nozzle/rotate-deg`, `/api/nozzle/align-component`,
+  `/api/camera/light` and the purge's vacuum-off frame. The belief each one holds changes only when its frame left, with
+  one exception: a blow valve's belief is set open only when its opening frame left, and a blow whose closing frame did
+  not leave is believed open (the conservative side; it stays registered for the next STOP). HEAD changed the belief and
+  answered success whatever the send did. A purge whose vacuum-off frame did not leave sends no blow.
+- **A STOP refuses what switches on or moves.** `Get-StopRefusal` refuses with code `stop_pending` while a STOP the second
+  door accepted has not been carried out, and with `stop_halted` while the machine is halted by a STOP until ARM. It
+  covers every move, every valve ON, every rotation, a purge, and a lamp ON. A close is never refused: valve OFF, lamp OFF
+  and all-valves OFF still send. The gate is checked where a motion is commanded, not only at the entry of
+  `Start-GantryMoveTo`: after the profile's ZMC writes and before each MOVE, and inside `Move-NozzleR`, `Start-BlowPair` and
+  the vacuum open of `Send-VacuumFrame`. A MOVE the ZMC accepted before a later check refused is cancelled on both axes.
+- **A blow pair a STOP left open is closed by the stop core.** The purge registers the pair in `$script:blowOpen` before
+  its opening frame leaves, and `Invoke-Stop` sends the closing `00<n+12>q` (the second door already did this for the
+  nozzles it holds). A nozzle is forgotten only when its closing frame left this PC.
+- **Purge order.** The vacuum-off frame goes first, and the blow opens only if it left.
+- **Lamps.** `Set-Lamp` changes a lamp's state only when its frame left. Upper and top send `1025q` (on) and `1025k`
+  (off) to the head board. Lower and bottom send `10190q` and `10190k` to the gantry board. Both sends both.
+- **The R rotation.** `Move-NozzleR` keeps 17.778 steps per degree from the rotate route (6400 steps per 360 degrees). It is
+  labelled an assumption, not a measurement.
+- **Journal.** `CLASSIFIER_VERSION` 9 to 10. New refusal causes `zmc_refused`, `stop_pending` and `stop_halted`.
+  `move_timeout` also matches `Gantry move did not arrive within`. New event kind `gantry.move_error` (zmc, warning).
+  A nonzero return code is journaled as `zmc.execute_error`, which exists and is rate-limited per command head.
+- **The page.** `REFUSAL_CODE_FA` has `stop_pending` and `stop_halted`. `REFUSAL_FA` has the new texts.
+- **Not changed.** `/api/jog`, `/api/park`, `/api/datum/home` (its MOVEs to the factory stop position) and
+  `/api/calibration/move-to-bottom-cam` (its MOVEs, and its lamp frame `10190q` to the gantry board) still send their
+  MOVEs and frames inline. They have no STOP gate (`stop_pending` and `stop_halted` do not refuse them), no return-code
+  check and no arrival read-back. `/api/head/z*` is unchanged.
+
+### Deviations from the plan
+- `Start-GantryMoveTo` returns a refusal record `{text, code}`, or `$null`, not a string. The page's stable code
+  (`stop_pending`, `stop_halted`) then reaches the answer. The texts are the ones the plan names.
+- `?DPOS` is read before the travel check. The plan puts the travel check (step 4) before the position read (step 5), but
+  the check needs the real move length, and the move length needs the position.
+- A refused MOVE cancels both axes. The plan cancels the other axis. Cancelling the refused axis too leaves nothing moving
+  whichever MOVE the ZMC refused.
+- The blow frames are the exception to "refused": a blow frame that did not leave is said in the route's last line
+  (`Purge on nozzle N: its opening frame did not leave this PC...` or `...closing frame...`), and the route still answers
+  with the state. The vacuum-off frame is refused.
+- `Set-Lamp` takes `top`, `bottom` and `both` as well as `upper` and `lower`, as HEAD did. The plan named only the two.
+- `Test-GantryReady` is a wrapper around `Get-GantryReadyProblem`, as the plan says. The wrapper also serves `/api/jog` and
+  `/api/park`, which get the same texts. The stop gate is in `Start-GantryMoveTo`, not in the shared check, so jog and park
+  get no new stop refusal (see the residuals).
+- The deadline is 1000 ms plus twice the predicted trapezoid time, as the plan says. The figure is not measured.
+- `/api/moveto` calls `Test-GantryReady` and then `Sync-Hardware-State` before `Start-GantryMoveTo`, as HEAD did (review of
+  2026-10-21, third review: the first version of this step synced after the MOVEs only, so a refusal was answered from a
+  stale status copy and the lost-ZMC stop a sync runs was left to the next tick). The checks still read the position from
+  the controller (`?DPOS`) for the travel check.
+- Jog, park, the homing stop-position move and the bottom-camera move are not routed through `Start-GantryMoveTo`, and this
+  was not done in the review of 2026-10-21 either. None is in the plan's step-12 list, and routing them changes what they
+  do: jog's soft-limit exception for a move back inside the limits, park's 200 and 120 mm/s caps with its own 30 s waits and
+  `Enter-SafeState`, the homing sequence's own stop-position move, and the bottom camera's lowering sequence. That is
+  hamed's decision (decision 2 below), not a fix to make inside this step.
+
+### ⚠ Residuals, as built
+- **Precondition not verified: the MOVE return code.** Whether an ordinary MOVE answers 0 on this ZMC is not known. The
+  journal's `zmc.execute_error` rows were not available when this was written, so nothing in the repository records a
+  live MOVE's return code. If ordinary MOVEs answer nonzero, every `/api/moveto` is refused with `ZMC refused MOVE`, and
+  every refused move is followed by two CANCELs. Whether a MOVE that answered nonzero had already moved an axis is not
+  known, and the CANCELs, whose answers are not read, are the only thing that stops such a move. A refused move is
+  therefore not proof that the axis stayed still. **Before this step ships, read the journal's `zmc.execute_error` rows for `MOVE(` commands. If an ordinary
+  move shows a nonzero rc, stop and revisit the MOVE check.** Not verified on the machine. Until that reading is taken, the
+  gantry-move path (`/api/moveto`, the only caller of `Start-GantryMoveTo` at this commit) is not to be deployed to the
+  machine: this commit is for review, and the review that asked for this entry asked for that too. The
+  check cannot be made offline, and the code was not changed to guess at the answer.
+- **Arrival is a belief about the carriage.** `?IDLE` and `?DPOS` are the controller's counters. No encoder is wired, so a
+  counter that reads the target is not a measurement of where the nozzles are. Racking (Y1 against Y2) is undetected, so
+  an arrival that reads true does not show that both sides arrived where the other did.
+- **The blow belief can read open after a STOP.** The stop core runs on the second door's thread as well, which has no
+  access to the main thread's valve beliefs. After a STOP closes a blow, `machineState.valves["b_n"]` may still read true
+  until the next purge refreshes it from `$script:blowOpen`. The nozzle grid shows it. The belief drives no decision.
+- **Jog, park, the homing stop-position move and the bottom-camera move are outside the new checks.** They keep their inline
+  MOVEs. They are not refused under `stop_pending` or `stop_halted`, and their MOVEs are not return-code checked or arrival
+  read back. A STOP the second door accepts while one of their own ZMC reads runs is followed by their MOVE. The stop core
+  then sends RAPIDSTOP(2) after it, so the MOVE runs until that stop is served, which is the same window the gate narrows
+  for `Start-GantryMoveTo`.
+- **The STOP window, narrowed and not closed.** A STOP the second door accepts while `Start-GantryMoveTo` is between two of
+  its gate checks is no longer followed by its MOVE, because each MOVE is preceded by a check. A STOP accepted in the
+  microseconds between the last check and the send is still followed by that MOVE. The MOVE then runs until the stop core's
+  RAPIDSTOP(2), which the main thread sends when it serves that STOP. Nothing here is a hardware interlock.
+- **A blow frame that did not leave** is said in the route's answer text. It is not a refusal, so the page can show the
+  purge as answered. The closing frame is retried by the next STOP, while the nozzle stays registered.
+- **Feeders and the vacuum at a STOP** are unchanged. The stop core sends no vacuum frame, so a nozzle whose vacuum is ON
+  before a STOP stays ON after it.
+- **The 17.778 steps per degree** is carried over, not measured on this machine.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known
+  to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or
+  drive enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor
+  boards acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the
+  effect of 106r is unproven.
+
+### Decisions for hamed (not taken here)
+1. **The MOVE return code.** Confirm from the journal, before this ships, that an ordinary MOVE answers 0 on this ZMC.
+2. **Jog, park and the bottom-camera move.** Should they go through the same checks (return code, arrival, stop gate)?
+   The plan named only `/api/moveto`.
+3. **A blow frame that did not leave.** Should it be a refusal, as the vacuum-off frame is, rather than a line in the
+   route's answer?
+4. **The blow belief after a STOP.** It needs the main thread to own it, or the pending record to carry it. Not changed here.
+5. **The 17.778 steps per degree**, and the deadline's 1000 ms and factor of two, to be measured on the machine.
+6. **The date.** This entry is dated 2026-10-21, the day of the work.
+
+### Tests
+- `scripts/test_motion_primitives.ps1` (new): 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0 (the second review
+  added four, below). They cover the
+  trapezoid prediction; 200 random targets from an odd start, all landing exactly; rc 3 on X and on Y; a throw; a stall
+  judged only after the prediction; a hang stopped at the deadline, with the boards' frames before RAPIDSTOP(2); NaN, the
+  soft limits and the travel check; stop_pending and stop_halted with no MOVE sent; one value from the arrival check; and,
+  added in the review, a STOP accepted while the profile is written (before the X MOVE, and before the Y MOVE after the X
+  MOVE was sent), a STOP that forgets an awaited move, a ?DPOS that is not a whole number (refused, not read as 0), a
+  zero-fraction ?DPOS (read as its whole number), an unreadable ?IDLE before and after the deadline, and the server's own
+  tick reading an awaited move back (the tick is loaded from the server, with its other steps replaced by no-ops).
+- `scripts/test_head_commands.ps1` (new): 67 golden cases generated from HEAD (`git archive HEAD`) by the test's own
+  `-WriteGolden` mode, all 67 matched (one check; the second review regenerated the table from `git show HEAD:webui-server.ps1`
+  and it matched again), and 27 checks of the new behaviour, the blow pair a STOP leaves open
+  among them (28 checks in all with the golden check), all passed, failures 0. The two rows the review found could never be produced are gone.
+  The golden set covers every route and argument listed in the plan, including an unfitted nozzle, disarmed, the head
+  unreachable, and a ZMC that is not connected. Added in the review: a STOP that closes a blow between its registration and
+  its opening frame (the closing frame is sent again after the opening one), an opening blow whose frame did not leave
+  (belief not set open), a STOP refusing `Start-BlowPair`, `Move-NozzleR` and an open in `Send-VacuumFrame` (closes still
+  go), and `Invoke-Stop` forgetting an awaited move.
+- `scripts/test_board_send.ps1`: its loader takes the lamp and stop-gate functions. 27 checks pass.
+- `scripts/test_event_log.ps1`: its loader takes the vacuum and gate functions. The count floor is unchanged at 5 (`-ge 5`).
+  During this step the vacuum open's count moved into `Send-VacuumFrame`, which would have made the count 4, and the first
+  version of this entry said so. Review put the count back where the command is asked for (`Set-NozzleVacuum` and the
+  all-valves route), so the five count sites are as at HEAD and no check is weaker. Its metric-name checks are unchanged.
+  161 checks pass.
+- `scripts/test_supervision.ps1`: the route-gate check now counts a route as reaching a send when it calls one of the
+  step-12 actuators, which send. The routes no longer send inline, so the old count of 12 was not reachable. The check
+  still requires every gated route to reach a send. 112 checks pass.
+- `scripts/test_calibration_file.ps1`: its loader takes the server's top-level functions, as `test_head_commands.ps1`
+  does. Its Zmc-Exec stand-in answers `?DPOS` from the test's own state and `?IDLE` with -1, and sets the return code a
+  MOVE is judged by. Its `Send-Refusal` takes the code. The test's armed and gantry flags are set, because the gates now
+  read them. No check was removed or loosened. 114 checks pass.
+- `scripts/test_journal_store.py`: the two version checks now expect classifier version 10, the version this step made.
+  It exits 0 under python3 3.13 (271 checks), python3.8 and the cv4env Python 3.13. `scripts/test_journal_service.py`
+  exits 0 under python3 3.13.
+- `scripts/test_page_board_reports.mjs`: the refusal codes now include the `New-ActuatorRefusal "text" "code"` calls, and
+  a check that `stop_pending` and `stop_halted` are among them.
+- `scripts/run_ps_tests.ps1` (every PowerShell test and every page test, under the suite lock): exit 0, 22 passed and
+  0 failed under pwsh 7.4.6 on Linux. The shared lock was held for more than 20 minutes by another process's
+  `test_camera_v2.py` before this run started; this run was queued behind it.
+- Not run: Windows PowerShell 5.1, where the server runs on the machine PC.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 on the machine PC.
+- A live MOVE on the machine, with a hand on the E-stop: the return code of an ordinary MOVE, the arrival read-back, and
+  the deadline. Logged here before any claim about the machine.
+- The jog, park and bottom-camera moves under the same checks (decision 2).
+
+## 2026-10-21 (step 12, review) — the STOP gate is checked before each MOVE, a blow pair survives a STOP between its registration and its opening frame, and a whole-number read is accepted; the MOVE return code is still unverified (open for hamed)
+
+**What changed.**
+- **The STOP gate before each MOVE.** `Start-GantryMoveTo` checks `Get-StopRefusal` after each axis's profile writes and before
+  its MOVE, not only at its entry. A STOP the second door accepts while those ZMC calls run is refused as `stop_pending` before
+  the MOVE. A MOVE the ZMC already accepted is cancelled on both axes when a later check refuses. The review's probe had a STOP
+  raised during `BASE(0)` followed by both MOVEs; that is now a refusal with no MOVE sent.
+- **The blow pair.** `Start-BlowPair` refuses under a STOP before anything is registered. Its belief is set open only when its
+  opening frame left. If the stop core closed the blow between the registration and the opening frame (it forgets a nozzle only
+  once that nozzle's closing frame has left), the opening frame went out after the closing one. The closing frame is now sent
+  again, and the nozzle is neither left registered nor believed open. The review's probe B had the blow open with nothing
+  registered.
+- **Gates inside the actuators.** `Move-NozzleR` refuses under a STOP on its own, as does the vacuum open in `Send-VacuumFrame`.
+  `End-BlowPair` and a vacuum close are not gated: a close is never refused, and the stop core's closing frames depend on that.
+- **A whole-number read.** `Read-ZmcInteger` accepts a whole number with a zero fraction (`-150000.0`), as the server's other
+  position readers do. Any other text or fraction is refused, never rounded. Before this, a decimal answer refused every move
+  with `ZMC not answering`. An unreadable `?DPOS` is still refused by name and never read as 0.
+- **The vacuum count.** A vacuum open is counted where it is asked for, in `Set-NozzleVacuum` and in the all-valves route, as
+  at HEAD. The first version of the step-12 entry moved it into `Send-VacuumFrame` and lowered `test_event_log`'s floor from 5
+  to 4 to pass. Both are reversed: the floor is 5 again, and no check is weaker.
+- **Corrections to the step-12 entry above**, which is not yet committed: the blow belief sentence (now with its exception),
+  the STOP sentence (now with where the gate sits), the "Not changed" list (`/api/datum/home` and the lamp frame `10190q` are
+  named, and no stop gate is said to apply), the deviation on the four routes, the MOVE precondition (the gantry-move path is
+  not to be deployed until the journal is read), the STOP window, the test counts, and the event-log note.
+
+**Residuals, as built (new or restated).**
+- **The MOVE return code is still unverified.** Nothing in this step changes that, and the code was not changed to guess at
+  what an ordinary MOVE answers. Until the journal is read, `/api/moveto` and every other caller of `Start-GantryMoveTo` is not
+  to run on the machine. A nonzero or absent answer refuses the move and cancels both axes. That refusal is not proof that the
+  axis stayed still: a MOVE that answered nonzero may already have moved it before the CANCEL, and the CANCEL's own answer is
+  not read. If the answer is nonzero for ordinary MOVEs, the consequence is that every move is refused and the axis's position
+  must be read back before the next command (a residual, listed in the second review below).
+- **The STOP window is narrowed, not closed.** `Start-GantryMoveTo` now checks before each MOVE. A STOP accepted in the
+  microseconds between the last check and the send is still followed by that MOVE, which runs until the stop core's
+  RAPIDSTOP(2), sent by the main thread when it serves that STOP. The same applies to the routes outside this step (below).
+- **Jog, park, the homing stop-position move and the bottom-camera move** are still inline, with no STOP gate, no return-code
+  check and no arrival read-back (see the step-12 entry's residuals, and decision 2).
+- **`$script:gantryLastOutcome` is read by the tests, not by the page.** The page sees a move that timed out through the SAFE
+  STATE line, which it translates on a self-disarm (`webui/index.html`, `REFUSAL_FA`), and a move error through the journal
+  (`gantry.move_error`). The arrived outcome is not shown anywhere.
+- **The blow belief after a STOP** is unchanged: the stop core runs on the second door's thread, which does not own the valve
+  beliefs. A nozzle that the second door closed can still read open until the next purge refreshes it.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+
+**Review findings not taken as written.**
+- *Change the MOVE success test if ordinary MOVEs answer nonzero.* Not done: it cannot be verified offline, and a guessed success
+  code would be a claim about the machine. The path is held back from the machine instead (above).
+- *Route jog, park, datum/home and the bottom camera through the same gates.* Not done here. See decision 2 and the step-12
+  deviations: the routes differ in ways a reroute would change, and hamed decides.
+- *Gate `End-BlowPair`.* Not done: a close is never refused, and the blow pair a STOP left open depends on it.
+- *Remove the `Gantry move did not arrive within` text from `REFUSAL_FA`.* Not done: the page translates a machine's `last` line
+  on a self-disarm, and a STOP's `SAFE STATE` line is that line.
+- *Remove `$script:gantryLastOutcome`, or show it in the status.* Not done: the tests read it. The page does not need it (above).
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code, as before: confirm from the journal's `zmc.execute_error` rows that an ordinary MOVE answers 0.
+2. Jog, park, datum/home and the bottom-camera move: whether to route them through the STOP gate, the return-code check and the
+   arrival read-back. The one-line STOP gate could be added to each MOVE now; the rest needs the routes' own behaviour decided.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0. Nine checks were added in
+  this review: a STOP accepted during the profile's writes (twice), a STOP that forgets an awaited move, a ?DPOS that is not a
+  whole number, a zero-fraction ?DPOS, an unreadable ?IDLE before and after the deadline, and the server's own tick. Four more
+  were added in the second review (below).
+- `scripts/test_head_commands.ps1`: 28 checks in all, failures 0. The golden check still matches all 67 HEAD cases. Six
+  checks were added: the blow race, the blow belief, the gate in `Start-BlowPair`, the gate in `Move-NozzleR`, the gate in the
+  vacuum open, and `Invoke-Stop` forgetting an awaited move. Two golden rows that could never be produced were removed. Four
+  more were added in the second review (below).
+- `scripts/test_event_log.ps1`: 161 checks pass with the floor restored to 5.
+- `scripts/test_motion_primitives.ps1` loads every top-level function, so the server's own `Invoke-MachineTick` is tested there
+  with its other steps replaced by no-ops. `scripts/test_main_loop_tick.ps1` runs a stand-in tick and does not test the server's.
+- **Mutation check.** 19 mutants were run against `webui-server.ps1` (copies, one change each) and the named test file was run on
+  each. 18 were killed: G, J, Q, S, V, X, Y, AM, AN, AO, AX, AU, AP, AQ, AR, AS, AT and AV. Mutant H (an unreadable ?DPOS read as 0)
+  survived, but it changed only the final `return $null` of `Read-ZmcInteger`, which a non-numeric answer never reaches (it returns
+  early). H was replaced by H2, which returns `[long]0` at that early return, and H2 is killed by test (12). The mutants are
+  scratch files outside the repo and are not kept.
+
+## 2026-10-21 (step 12, second review) — a STOP forgets the awaited move first and refuses a vacuum open as a STOP, not a link fault; the MOVE return code is still unverified, and the evidence for it is weaker than the first review said (open for hamed)
+
+**What changed.**
+- **The awaited move is forgotten first.** `Invoke-Stop` clears `$script:gantryTarget` at its top, before any stage that could
+  throw. The first review had it at stage 3, after `Set-StopHalts`, which is not inside a `try`. A throw there left the awaited
+  move in place, and a later tick could judge that move against a machine a STOP had already halted. Test (19) covers it, and
+  the head test covers the route `/api/moveto`.
+- **A STOP that overtakes a vacuum open is reported as a STOP.** `Send-VacuumFrame` refuses an open under a STOP. Before this
+  change, `Set-NozzleVacuum` answered that refusal with "Head board command not delivered" (`head_link`). When the gate reports
+  a STOP, it now returns the STOP refusal (`stop_pending` or `stop_halted`), and no frame is sent. `docs/JOURNAL.md`'s step-12
+  section says so. A vacuum close is still never refused.
+- **Both lamps stop at the upper frame.** `Set-Lamp` returns on a refused upper frame before the lower frame is sent, and neither
+  lamp's state changes. The order was already this way; it is now tested, not assumed.
+- **Test (17) checks the formula it names.** It compares the deadline with 1000 ms + 2 × the prediction, using the target as it
+  was recorded. The first version read the target after the stop had cleared it, so the formula failed in the full suite. The
+  standalone run that had passed was on an earlier edit of the test. The test keeps a reference to the target before the stop.
+  No check was removed. The test is new in step 12.
+
+**Residuals (new or restated).**
+- **The deadline is judged at main-loop passes, not in real time.** `Invoke-GantryArrivalCheck` runs from `Invoke-MachineTick`,
+  which runs once per pass of the request loop, about every 50 ms while the server is idle (`$script:requestWaitMs`). While a
+  request is being served, no pass runs. A move that passes its deadline during a long request is judged when that request
+  returns, and until then the controller keeps moving. A STOP is not affected: the second stop door serves it.
+- **⚠ The MOVE return code is still unverified, and the evidence for it is weaker than the first review said.** The server reads
+  the controller's answer from `ZMC_Execute` (the `ZmcHardware` declaration in `webui-server.ps1`). Commit `b23fc98`, on
+  `origin/claude/zmc-delta-driver-dry-run-xwmmz9` and not in the history of `cycle-build`, has two things that bear on it, and
+  neither settles it:
+  - its error table maps `0` to "ok". That table is transcribed from a third-party repository (`lejoyke/ZMotionSDK`,
+    `src/ZMotionSDK/ErrorCode.cs`), not from a vendor document, as the table's own comment says;
+  - its `docs/zmc-ffi.md` says a non-zero return from `ZMC_DirectCommand` means "the command may or may not have run". That is a
+    different call from `ZMC_Execute`, and the document does not describe what `ZMC_Execute` returns.
+  The journal's `zmc.execute_error` rows would show what an ordinary MOVE answers on the machine. They live on the machine PC and
+  were not readable from here. Until they are read, `/api/moveto` and every other caller of `Start-GantryMoveTo` is not to run on
+  the machine. A nonzero or absent answer refuses the move and cancels both axes, and the CANCEL's answer is not read. So if
+  ordinary MOVEs answer nonzero, every move is refused, but a refused MOVE may already have moved its axis before the CANCEL
+  reached it. The axis's position must then be read back before the next command; nothing in this step reads it back.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit; the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code. Read the machine journal's `zmc.execute_error` rows: does an ordinary MOVE through `ZMC_Execute` answer
+   0? If it answers anything else, the MOVE check is wrong and must change before any gantry move runs on the machine. The
+   check is not changed here, because a guessed success code would be a claim about the machine.
+2. Jog, park, datum/home and the bottom-camera move, as in the first review: whether they go through the STOP gate, the
+   return-code check and the arrival read-back. They are unchanged.
+3. Whether the arrival deadline should be judged on a timer of its own, not once per pass of the request loop (the first
+   residual above). Not changed here.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0. This review added four:
+  (12) a `?DPOS` of `1001.5` is refused by name, (16) `Zmc-Exec` keeps the command, return code and duration of its last call,
+  (17) the deadline is exact (the formula check above), and (19) `Invoke-Stop` forgets an awaited move before its first stage.
+- `scripts/test_head_commands.ps1`: 28 checks, failures 0, the golden check included. This review added four: a vacuum OPEN whose
+  STOP is accepted after the gate is refused as `stop_pending` with nothing sent; a vacuum CLOSE is sent whatever the STOP state;
+  both lamps with the upper frame not sent (the lower frame is not sent and neither lamp changes); and the static check that the
+  stop door's table holds the blow table by reference (`blowOpen = $script:blowOpen`).
+- Full suite: `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, 22 passed, 0 failed, exit 0 (pwsh 7.4.6 on
+  Linux). The first run of this review failed on test (17); the cause is above, and the rerun passed.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py`: exit 0 under python3 3.13.
+- **Mutation check on the final code.** 18 mutants of `webui-server.ps1` (scratch copies, one change each, from `s12/mutate.py`),
+  each run through the test that names it. 18 killed, 0 survived. The run was made after the test fix above. It replaces the
+  letter-coded run in the first review entry, which was made before that fix.
+- Not run: Windows PowerShell 5.1 on the machine PC, and any live MOVE on the machine (with a hand on the E-stop).
+
+## 2026-10-21 (step 12, third review) — a refused BASE writes no parameter, a move checks its profile, its Y BASE and a STOP before each MOVE, and motion is refused while a move is awaited or after an off-target arrival; the MOVE return code is still unverified (open for hamed)
+
+**What changed.**
+- **A refused BASE writes no parameter.** `Set-AxisParams` sent SPEED, ACCEL, DECEL, FASTDEC and SRAMP after a refused
+  `BASE(n)`, so they landed on whichever axis BASE had been left on. Now the first refusal is kept (`Note-ZmcWrite`) and no
+  parameter is written after it. A call with no return code counts as refused.
+- **A gantry move checks its profile before its first MOVE.** `Start-GantryMoveTo` writes the Y profile and then the X profile
+  through `Set-GantryProfileChecked`. A refused write returns "The X|Y profile was not written ... No MOVE was sent, and no target
+  was recorded." Before this review the Y profile was written after the X MOVE, with its writes unchecked.
+- **The Y MOVE follows a checked BASE and a STOP gate.** `Set-GantryBaseChecked 1` runs between the two MOVEs. A refusal cancels
+  both axes and returns "The Y MOVE was not sent: ...". A STOP accepted after the X MOVE is checked before the Y MOVE, and it
+  cancels both axes. The target is recorded only after both MOVEs are accepted.
+- **A move the read-back still awaits refuses the next motion.** `Get-GantryReadyProblem` refuses while `$script:gantryTarget`
+  is set ("A gantry move is still being checked"). A pending or halted STOP is named first. Before this, an axis that reads idle
+  before its move has begun could be moved over the awaited one.
+- **Motion is refused after an off-target arrival until the datum is set again.** `Test-GantryArrived` sets
+  `$script:gantryOffTarget`. `Get-GantryOffTargetRefusal` refuses `/api/moveto` (through `Start-GantryMoveTo`), jog, park and the
+  bottom-camera move. `Set-Datum` lifts it. Nothing is stopped; see decision 2.
+- **The purge says when a STOP refused its blow.** `Invoke-PurgePulse` returns "Purge on nozzle N was refused, and no blow was
+  sent: ..." when a STOP refused the blow's opening, and makes no second wait for a blow it did not send.
+- **The page says what is not known.** A refused MOVE had been shown as "nothing moved". Nothing established that: the answer to
+  CANCEL is not read. `webui/index.html`'s REFUSAL_FA now says the axis may have moved, and adds full sentences for the profile,
+  Y MOVE, awaited, off-target and purge refusals.
+- **Earlier wording corrected.** This step's main entry described `/api/moveto` as running its checks before the controller
+  sync; the route syncs first, as at HEAD. The MOVE residual in the first and second reviews was corrected: a refused MOVE may
+  already have moved its axis, and the CANCEL that follows is not read.
+- **The journal classifies the new texts.** `journal_store.py`: `zmc_refused` takes the profile and Y MOVE refusals; `zmc_down`
+  takes them when the reason is "ZMC not answering"; `gantry_state` takes the awaited and off-target texts. `CLASSIFIER_VERSION`
+  stays 10: this uncommitted step introduces it (HEAD is 9).
+- **Three test harness fixes, no check removed or weakened.** (a) `test_homing_sim.ps1`'s `Zmc-Exec` stub never set
+  `$script:zmcLastRc`, so every BASE read as refused and the homing axes received no parameters. The stub now sets 0 for an
+  accepted command, and null once the link has gone, as "nothing answers". (b) In `test_calibration_file.ps1`, each `moveto` case
+  after the first starts with `$script:gantryTarget = $null`. The first move is awaited, and its arrival read-back (run by the
+  main loop, which these tests do not run) never clears it. The awaited refusal has its own tests in the head and motion suites.
+  (c) `test_journal_store.py` gains five samples: the awaited and off-target texts, the profile and Y MOVE refusals, and a
+  `zmc_down` profile text.
+
+**Residuals (new or restated).**
+- **⚠ The MOVE return code is still unverified.** A non-zero or absent answer to a MOVE refuses it and cancels both axes, and the
+  CANCEL's answer is not read. Nothing on the machine has yet shown what an ordinary MOVE answers through `ZMC_Execute`.
+  `/api/moveto` and every other caller of `Start-GantryMoveTo` must not run on the machine until the journal's
+  `zmc.execute_error` rows for `MOVE(` are read.
+- **⚠ A refused MOVE may already have moved its axis, and nothing reads the axis back.** After a refused MOVE no target is
+  recorded, nothing awaits the move and no off-target flag is raised. The position is then not confirmed by any read until a
+  later check happens to make one. The same holds after a refused Y MOVE that follows an accepted X MOVE.
+- **A profile written before a refused write stays on the controller.** Only the refused write is reported. The next move writes
+  its own profile again.
+- **`Enable-Drives` and the homing cycle ignore refused writes, as at HEAD.** Their configuration writes do not check return
+  codes. Not changed here.
+- **An off-target arrival stops nothing.** The machine stays armed, and motion is refused until the datum is set again. Reset
+  (the homing cycle), `/api/datum/home` and `/api/datum/from-mark` are not gated by that refusal, since they set the datum again.
+- **Jog, park, datum/home and the bottom-camera move have no STOP gate, return-code check or arrival read-back of their own**,
+  apart from the off-target refusal above. This is the reviewer's list, carried forward.
+- **The arrival deadline is judged once per main-loop pass**, as in the second review. Unchanged.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit; the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. The effect of 106r on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code, as in the second review. Read the machine's `zmc.execute_error` rows for `MOVE(` before any move runs
+   on the machine.
+2. An off-target arrival: keep it as a motion refusal only, or also stop the machine? And should Reset (homing) be refused while
+   the off-target flag is set? As built it is not, because Reset is how the datum is set again.
+3. After a refused MOVE, read the axis back before the next command. Not built here.
+4. Jog, park, datum/home and the bottom-camera move: the STOP gate, the return-code check and the arrival read-back. Still open.
+5. `Enable-Drives` and the homing cycle: whether a refused configuration write should stop the sequence. Not changed here.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 52 PASS lines, failures 0, under pwsh 7.4.6 on Linux. This review adds (20) to (27): a refused
+  BASE(0) with no parameter write; BASE(0) throwing; FASTDEC on Y and DECEL on X refused by name; BASE(1) refused between the two
+  MOVEs, cancelling both axes; soft-limit boundaries (one past refused, the limits accepted and landing exactly); the prediction
+  for unequal ramps; an awaited move refusing a second move; an off-target move refused until `Set-Datum`. Test (10c) adds a STOP
+  at the first BASE(2): no MOVE and no CANCEL.
+- `scripts/test_head_commands.ps1`: 45 PASS lines, failures 0, the golden check included (67 of 67 HEAD cases). This review adds
+  `/api/moveto` refused one past each soft limit (X 661, X 19 Y 200, X 300 Y 501, X 300 Y 19) and accepted at the limits (X 660,
+  X 20); a move with no datum refused before any sync, as at HEAD; an awaited move and an awaited jog refused; an awaited move with
+  a STOP pending named as the STOP; an off-target jog and move refused; the purge at 301 ms refused and 300 ms accepted; and a STOP
+  in the purge's gap, or pending there, refusing the blow with one slice and no blow frame.
+- `scripts/test_calibration_file.ps1`: ALL PASS, 115 PASS lines, after harness fix (b). It failed before that fix, because the
+  awaited refusal stopped the second `moveto` case.
+- `scripts/test_homing_sim.ps1`: 40 PASS lines, failures 0, after harness fix (a). It failed before that fix.
+- Full suite `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`: 22 passed, 0 failed, 0 not run, exit 0 (pwsh
+  7.4.6 on Linux). The first run of this review failed on the two suites in (a) and (b); their cause is above, and the rerun
+  passed. The page tests `test_page_board_reports.mjs` and `test_page_stop.mjs` pass in that run.
+- `scripts/test_journal_store.py` (271 PASS lines) and `scripts/test_journal_service.py` pass under python3 3.13, under the OpenCV
+  4.10 environment's 3.13 interpreter, and under python3.8 (3.8.20). `test_camera_v2.py` and `test_vision_core.py` pass under
+  python3 3.13 and the OpenCV 4.10 environment. Under 3.8.20 here they fail at import (no `cv2` module): an environment gap, not a
+  result.
+- **Mutation check on the code this review added.** 9 mutants of `webui-server.ps1` (scratch copies, one change each, from
+  `s12/mutate3.py`): the parameter skip after a refused BASE, the null-return-code rule, the Y BASE check, the STOP gate before the
+  Y MOVE, the profile refusal, the awaited gate, the off-target gate and its recording, and the purge's refused open. 9 killed,
+  0 survived.
+- Not run: Windows PowerShell 5.1 on the machine PC, and any live MOVE on the machine (with a hand on the E-stop).

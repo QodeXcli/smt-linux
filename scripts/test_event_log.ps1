@@ -1044,6 +1044,9 @@ $script:headOk = $true
 $m4 = @(Move-NozzleZ 13 $down)
 $m5 = @(Move-NozzleZ 4 0)
 Check ($m1.Count -eq 1 -and $m1[0] -eq "" -and $m2.Count -eq 1 -and $m2[0] -eq "" -and $m3.Count -eq 1 -and $m3[0] -eq "" -and $m4.Count -eq 1 -and $m4[0] -eq "Nozzle 13 is not fitted" -and $m5.Count -eq 1 -and $m5[0] -eq "" -and [int]$machineState.z_heights["z_4"] -eq $down) "Move-NozzleZ returns exactly one string and keeps the same heights, as before (down, up, a frame not sent, not fitted, zero)"
+# Plan step 12: the valve and all-valves routes call the top-level actuators and their gates, loaded as the server has them.
+$stepTwelve = @($top | Where-Object { $_ -is $FuncAst -and ('Set-NozzleVacuum', 'Send-VacuumFrame', 'Get-HeadOutputGate', 'Get-ArmedRefusal', 'Get-HeadReachableRefusal', 'Get-StopRefusal', 'Test-ActuatorsHalted', 'Test-StopFlag', 'New-ActuatorRefusal', 'Get-HeadRebootedText') -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+. ([scriptblock]::Create($stepTwelve))
 $vBody = Get-Body "/api/head/valve"; $avBody = Get-Body "/api/head/all-valves"
 $r = Invoke-Route "/api/head/valve" $vBody @{ nozzle = "5"; type = "vacuum"; state = "1" }
 Check ($r.answer -eq $machineState -and $machineState.valves["v_5"] -eq $true -and ($script:log -contains "HEAD:005k")) "/api/head/valve vacuum on: the same frame and answer"
@@ -1190,6 +1193,9 @@ Check ($fwCatch.Count -eq 1 -and $fwCatch[0] -is [System.Management.Automation.L
 $linkAt = $src.IndexOf('$journalSync.feeder = $feederSync')
 Check ($null -ne $feederLink -and $linkAt -gt $src.IndexOf('[void]$feederShell.BeginInvoke()')) "the journal is handed the feeder worker's state after the feeder block"
 $metrics = @([regex]::Matches($src, 'Add-JournalCount \([^)]*\) "([a-z_]+)"') | ForEach-Object { $_.Groups[1].Value })
+# Plan step 12: a vacuum open is counted where it is asked for (Set-NozzleVacuum, and the all-valves route), not in
+# Send-VacuumFrame, which is the one place a vacuum frame is sent. So the count sites are as at HEAD: the two vacuum opens,
+# the Z down, the feeder strokes and the feeder send errors. The floor is unchanged at 5 (review of 2026-10-21).
 Check ($metrics.Count -ge 5 -and @($metrics | Where-Object { $_ -notmatch '_cmd$' -and $_ -ne 'send_errors' }).Count -eq 0) "every count the server makes is a COMMAND (*_cmd) or a frame that could not be sent (send_errors) ($($metrics.Count) calls)"
 $nofold = @('Add-FeederStroke', 'Move-NozzleZ' | Where-Object { $nm = $_; ($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq $nm }).Extent.Text -match 'Write-Journal ' })
 Check ($nofold.Count -eq 0) "a feeder stroke or a Z move is counted, never an event of its own"

@@ -1,4 +1,4 @@
-# Offline test of nozzle-calibration.json in webui-server.ps1: /api/calibration/get, /save,
+﻿# Offline test of nozzle-calibration.json in webui-server.ps1: /api/calibration/get, /save,
 # /apply-offsets, /seed-from-factory, /set-cam-center and /move-to-bottom-cam, the one-time
 # move of an old top-camera-frame file into the nozzle_1 frame, Set-Datum's datum_id, the R
 # bookkeeping of /api/head/r and /api/nozzle/rotate-deg, and the zero-pulse and not-a-number
@@ -14,12 +14,10 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
-$want = 'Get-CalibFrame', 'Test-FiniteNumber', 'Read-CalibFile', 'Convert-CalibToNozzle1Frame', 'Write-CalibFile',
-    'Set-Datum', 'Move-NozzleZ', 'Get-NozzleTravelProblem', 'Get-FactoryOffsetSource',
-    # Set-Datum records datum.set, Write-CalibFile calibration.saved and Move-NozzleZ counts a
-    # Z down; with no $journalSync defined here both return at once.
-    'Write-Journal', 'Add-JournalCount'
-$defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+# Every top-level function of the server is loaded, as scripts/test_head_commands.ps1 does. The step 12 functions the
+# routes call (the arm and STOP gates, Get-NozzleRGate, Start-GantryMoveTo and its reads) are then the server's own,
+# and the stubs below replace only the controller, the links and the clock's waits.
+$defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'nozzleLetters',
     'factoryNozzleOffsetsX', 'factoryNozzleOffsetsY', 'machineState'
 $stateNames += 'script:boardInit', 'script:boardInitGraceMs', 'script:gantrySilentMs', 'script:streamRecorded', 'script:stateSaved', 'script:jsonAtomicBeforeSwap'  # plan step 9: the supervision and state-file state (webui-server.ps1)
@@ -56,7 +54,15 @@ $legacyCopy = Join-Path $dir "nozzle-calibration.top_camera_legacy.json"
 
 # Recorders in place of the controller and the two vendor boards.
 $script:sent = New-Object System.Collections.ArrayList
-function Zmc-Exec([string]$c) { [void]$script:sent.Add($c); return "" }
+# The position reads are answered from the machine's own counters (X = -500 pulses/mm, Y = +500), so a move to the state's
+# position is a zero move, and both axes read idle, as on the machine. Every other command answers 0 and is recorded.
+function Zmc-Exec([string]$c) {
+    $script:zmcLastRc = 0
+    if ($c -eq "?DPOS(0)") { return [string][long][Math]::Round(-1.0 * [double]$machineState.x * 500.0) }
+    if ($c -eq "?DPOS(1)") { return [string][long][Math]::Round([double]$machineState.y * 500.0) }
+    if ($c -like "?IDLE(*") { return "-1" }
+    [void]$script:sent.Add($c); return ""
+}
 # $script:headUdpOk = $false stands for a datagram this host could not send.
 $script:headUdpOk = $true
 function Send-Head-Udp([string]$c) { if (-not $script:headUdpOk) { return $false }; [void]$script:sent.Add("HEAD:$c"); return $true }
@@ -73,11 +79,13 @@ function Get-HeadBoardProblem { return "" }
 function Enter-SafeState([string]$reason) { [void]$script:sent.Add("SAFE:$reason") }
 function Test-GantryReady { return $true }
 function Test-Armed { return $true }
+# The step 12 gates (Get-ArmedRefusal, Get-GantryReadyProblem) read the machine's own flags, not the stubs above.
+$machineState.armed = $true; $machineState.gantry_enabled = $true
 function Test-HeadReachable { return $true }
 
 $script:result = $null
 function Send-Json($o) { $script:result = $o }
-function Send-Refusal([string]$m) { $script:result = @{ error = $m } }
+function Send-Refusal([string]$m, [string]$code = "") { $script:result = @{ error = $m; code = $code } }
 # The handler runs dot-sourced in this function's scope, so the parameters carry names no
 # handler uses: a typed parameter would type-constrain a handler variable of the same name.
 function Invoke-Handler([string]$handlerText, [hashtable]$handlerQuery = @{}, [string]$handlerJson = "") {
@@ -464,13 +472,19 @@ $r = Invoke-Handler $movetoBody @{ x = "100"; y = "100.004" }
 $moves = @($script:sent | Where-Object { $_ -like "MOVE*" })
 Check (-not $r.error -and $moves.Count -eq 1 -and $moves[0] -eq "MOVE(2)") "moveto with a 4 um Y delta issues MOVE(2), and nothing on X"
 $script:sent.Clear()
+# The Y move above is awaited until the arrival read-back (Test-GantryArrived, run by the main loop) judges it. That read-back
+# is not run here, so each case below starts with the previous move settled. The awaited-move refusal has its own tests
+# (scripts/test_head_commands.ps1, scripts/test_motion_primitives.ps1).
+$script:gantryTarget = $null
 $r = Invoke-Handler $movetoBody @{ x = "100.004"; y = "100" }
 $moves = @($script:sent | Where-Object { $_ -like "MOVE*" })
 Check ($moves.Count -eq 1 -and $moves[0] -eq "MOVE(-2)") "moveto with a 4 um X delta issues MOVE(-2) (x_sign -1)"
 $script:sent.Clear()
+$script:gantryTarget = $null
 $r = Invoke-Handler $movetoBody @{ x = "100.0005"; y = "100.0005" }
 Check (-not $r.error -and @($script:sent | Where-Object { $_ -like "MOVE*" }).Count -eq 0) "moveto with a 0.5 um delta issues nothing"
 $script:sent.Clear()
+$script:gantryTarget = $null
 $threw = $false
 try { $r = Invoke-Handler $movetoBody @{ x = "NaN"; y = "100" } } catch { $threw = $true; "  threw: $_" }
 Check (-not $threw -and $r.error -eq "Target X=NaN Y=100 is not a number" -and @($script:sent | Where-Object { $_ -like "MOVE*" }).Count -eq 0) "moveto with x=NaN is refused by name and moves nothing"

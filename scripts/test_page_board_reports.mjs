@@ -62,6 +62,14 @@ for (const l of lines) {
   if (m) refusalCodes.push(m[1]);
 }
 for (const m of server.matchAll(/\bcode\s*=\s*"([a-z][a-z0-9_]*)"/g)) refusalCodes.push(m[1]);
+// Production-cycle step 12: New-ActuatorRefusal "text" "code" carries its code as the second argument, at the end of
+// the call, as Send-Refusal does. A call without a code has none to check.
+for (const l of lines) {
+  const t = l.trim();
+  if (t.startsWith('#') || t.startsWith('function ') || !/\bNew-ActuatorRefusal\s/.test(t)) continue;
+  const m = /"([a-z][a-z0-9_]*)"\s*\)\s*(?:\}.*)?$/.exec(t);
+  if (m) refusalCodes.push(m[1]);
+}
 const codes = uniq(refusalCodes);
 
 // Report kinds: what the decoder assigns, and what Update-BoardReports records for the listener.
@@ -77,6 +85,8 @@ const problemCodes = uniq([...fnBody('Get-BoardRxProblemCode').matchAll(/return\
 
 report('found the server\'s refusal codes, among them board_reports_unbound, board_reports_unbound_armed, head_reset_unbound, gantry_not_delivered, head_rebooted and gantry_board_restarted',
   ['board_reports_unbound', 'board_reports_unbound_armed', 'head_reset_unbound', 'gantry_not_delivered', 'head_rebooted', 'gantry_board_restarted'].every(c => codes.includes(c)), codes.join(', '));
+report('found the step 12 refusal codes stop_pending and stop_halted, carried by New-ActuatorRefusal',
+  ['stop_pending', 'stop_halted'].every(c => codes.includes(c)), codes.join(', '));
 const PLAN_KINDS = ['heartbeat', 'gantry_pos', 'z_pos', 'z_home', 'reset_done', 'link_up', 'limit', 'motion_end',
   'feeder_marker', 'start_request', 'widen_request', 'outputs_request', 'word'];
 report('found every kind the plan names in ConvertFrom-BoardReport, and no other',

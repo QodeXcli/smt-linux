@@ -507,7 +507,7 @@ Check ($r.begin -lt 0 -and $r.safe.Count -eq 0 -and (Test-Nothing $r.out) -and $
 
 # The arm itself, with the Y2 ratio verified and the vendor program running. Enable-Drives sends STOPTASK 0 before the
 # arm's own sync reads the task, so the arm takes and the restart check does not trip. Not covered here: an arm with the
-# ratio unverified, which sends no STOPTASK 0 (an open decision, see SAFETY-RESIDUALS.md 2026-10-20 later).
+# ratio unverified, which sends no STOPTASK 0 (the owner said on 2026-10-21 that the Y1 and Y2 conversion ratios are identical and that he checked it; his check, not a measurement here, and untested; see SAFETY-RESIDUALS.md 2026-10-20 later).
 Reset-Case
 $machineState.armed = $false
 $machineState.gantry_enabled = $false

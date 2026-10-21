@@ -7759,7 +7759,9 @@ function Sync-Hardware-State {
         # choice, 2026-10-20 03:21 UTC). Arm stops the controller's program first (Enable-Drives,
         # STOPTASK 0, which runs only once the Y2 follow ratio is verified), so with the ratio verified
         # a program running while armed started after the arm; with it unverified the arm sends no
-        # STOPTASK 0 and this check reports the vendor program (open, see SAFETY-RESIDUALS.md 2026-10-20
+        # STOPTASK 0 and this check reports the vendor program. The owner said on 2026-10-21 that the Y1 and
+        # Y2 conversion ratios are identical and that he checked it: his check, not a measurement here, and
+        # the flag in machine-state.json is what gates Enable-Drives (see SAFETY-RESIDUALS.md 2026-10-20
         # later). Only task 0 is read. The check runs at each sync, not on a timer, so it is blind during
         # the busy waits. Not while disarmed: the vendor's MAIN.BAS runs from every boot, and with no
         # datum that would be recorded as a restart at every sync. With the flag false only the datum

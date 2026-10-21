@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
 
@@ -1756,6 +1757,332 @@ prmconn.close()
 ro.close()
 conn.close()
 pconn.close()
+
+# ==========================================================================================
+# 16b. Excel (.xlsx) export: a package whose parts parse and whose relationships resolve; the
+# CSV's rows, cell for cell; the note in row 1 and bold, frozen headers; right to left; numbers
+# as number cells; text Excel would read as a formula kept as quoted text, with no formula in any
+# part; the Persian round-trip; the limits; and the same bytes twice. Standard library only.
+# openpyxl, where it is installed, reads the same bytes as an independent check.
+# ==========================================================================================
+XNS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+XREL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+XPKG = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+XCT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+XLSX_PARTS = {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
+              "xl/worksheets/sheet1.xml", "xl/styles.xml", "xl/sharedStrings.xml"}
+NUMBER_RX = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$")    # ASCII only; repr writes 1e-05 too
+
+
+def csv_number(c):
+    """Whether a CSV cell is a number cell: a number the CSV writes raw, except an integer Excel
+    cannot hold exactly, which is text in the workbook, unquoted (see _xlsx_cell)."""
+    if not NUMBER_RX.match(c):
+        return False
+    return "." in c or "e" in c.lower() or abs(int(c)) <= js.XLSX_EXACT_INT
+
+
+def xcol(ref):
+    """'AB12' is column 27, counted from 0."""
+    n = 0
+    for ch in re.match(r"[A-Z]+", ref).group(0):
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def xparts(b):
+    z = zipfile.ZipFile(io.BytesIO(b))
+    return {n: z.read(n) for n in z.namelist()}
+
+
+def xstrings(parts):
+    return ["".join(t.text or "" for t in si.iter(XNS + "t"))
+            for si in ET.fromstring(parts["xl/sharedStrings.xml"]).findall(XNS + "si")]
+
+
+def xsheet(b):
+    """(the row numbers as written, the rows) of the first sheet. A row maps a column index to
+    (kind, text, style): kind 's' for a shared string, 'n' for a number, as the sheet writes it."""
+    p = xparts(b)
+    sst = xstrings(p)
+    nums, rows = [], []
+    for row in ET.fromstring(p["xl/worksheets/sheet1.xml"]).find(XNS + "sheetData").findall(XNS + "row"):
+        nums.append(int(row.get("r")))
+        cells = {}
+        for c in row.findall(XNS + "c"):
+            v = c.find(XNS + "v")
+            style = int(c.get("s", "0"))
+            if c.get("t") == "s":
+                cells[xcol(c.get("r"))] = ("s", sst[int(v.text)], style)
+            else:
+                cells[xcol(c.get("r"))] = ("n", v.text, style)
+        rows.append(cells)
+    return nums, rows
+
+
+def xpane(b):
+    sv = ET.fromstring(xparts(b)["xl/worksheets/sheet1.xml"]).find(XNS + "sheetViews").find(XNS + "sheetView")
+    return sv, sv.find(XNS + "pane")
+
+
+def package_problems(b):
+    """Why b is not a package Excel can take, as a list; empty when it is one."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(b))
+        if z.testzip() is not None:
+            return ["a zip entry fails its CRC"]
+        names = z.namelist()
+        if names[0] != "[Content_Types].xml" or set(names) != XLSX_PARTS or len(names) != len(XLSX_PARTS):
+            return ["parts: %s" % names]
+        p = {n: z.read(n) for n in names}
+    except zipfile.BadZipFile as e:
+        return ["not a zip: %s" % e]
+    try:
+        roots = {n: ET.fromstring(x) for n, x in p.items()}
+    except ET.ParseError as e:
+        return ["a part does not parse: %s" % e]
+    problems = []
+    overrides = {o.get("PartName") for o in roots["[Content_Types].xml"].findall(XCT + "Override")}
+    if overrides != {"/" + n for n in XLSX_PARTS if n.startswith("xl/") and not n.startswith("xl/_rels/")}:
+        problems.append("content type overrides: %s" % sorted(overrides))
+
+    def rels(part):
+        return {r.get("Id"): (r.get("Type").rsplit("/", 1)[1], r.get("Target"))
+                for r in roots[part].findall(XPKG + "Relationship")}
+    if rels("_rels/.rels") != {"rId1": ("officeDocument", "xl/workbook.xml")}:
+        problems.append("package relationships: %s" % rels("_rels/.rels"))
+    wb_rels = rels("xl/_rels/workbook.xml.rels")
+    if wb_rels != {"rId1": ("worksheet", "worksheets/sheet1.xml"), "rId2": ("styles", "styles.xml"),
+                   "rId3": ("sharedStrings", "sharedStrings.xml")}:
+        problems.append("workbook relationships: %s" % wb_rels)
+    sheet = roots["xl/workbook.xml"].find(XNS + "sheets").find(XNS + "sheet")
+    if wb_rels.get(sheet.get(XREL + "id"), ("", ""))[0] != "worksheet":
+        problems.append("the sheet's relationship is missing")
+    return problems
+
+
+def cells_against_csv(grid, crows):
+    """The workbook against the CSV, cell for cell: a list of the differences, empty when there are
+    none. A quoted cell is the CSV's cell less its apostrophe, any other cell is the CSV's text, a
+    number cell is a CSV number and every CSV number is a number cell, and a text is quoted exactly
+    when Excel would read it as a formula: a text the CSV writes raw as a number (an integer beyond
+    15 digits) is text, not a formula, and is not quoted."""
+    nums, xrows = grid
+    bad = []
+    if nums != list(range(1, len(crows) + 1)):
+        bad.append(("row numbers", nums[:4], len(crows)))
+    if len(xrows) != len(crows):
+        bad.append(("row count", len(xrows), len(crows)))
+    for i, (cr, xr) in enumerate(zip(crows, xrows), 1):
+        for j in range(max([len(cr)] + [k + 1 for k in xr])):
+            c = cr[j] if j < len(cr) else ""
+            kind, text, style = xr.get(j, (None, "", 0))
+            quoted = bool(style & 2)
+            if ("'" + text if quoted else text) != c:
+                bad.append(("text", i, j, c[:40], text[:40]))
+            if (kind == "n") != csv_number(c):
+                bad.append(("number", i, j, c[:40]))
+            # the CSV writes a number raw, never with an apostrophe, so a text that it writes raw is not quoted
+            if kind == "s" and (text.startswith(js._FORMULA_START) and not NUMBER_RX.match(c)) != quoted:
+                bad.append(("quote", i, j, text[:40]))
+    return bad
+
+
+def grid_of_openpyxl(ws):
+    """The same grid as xsheet, read by openpyxl."""
+    nums, rows = [], []
+    for r in ws.iter_rows():
+        nums.append(r[0].row)
+        cells = {}
+        for c in r:
+            v = c.value
+            style = 2 if c.quotePrefix else 0
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                cells[c.column - 1] = ("n", "1" if v else "0", style)
+            elif isinstance(v, (int, float)):
+                cells[c.column - 1] = ("n", str(v), style)
+            else:
+                cells[c.column - 1] = ("s", str(v), style)
+        rows.append(cells)
+    return nums, rows
+
+
+ev_ro = js.read_only_connection(qdb)
+pro_ro = js.read_only_connection(os.path.join(proot, "smt.db"))
+prm_ro = js.read_only_connection(os.path.join(prmroot, "smt.db"))
+ev_x = js.export_xlsx(ev_ro, "events")
+ev_crows = csv_rows(js.export_csv(ev_ro, "events"))
+ev_nums, ev_rows = xsheet(ev_x)
+hdr = next(r for r in ev_crows if "UTC" in r)
+check("the workbook is a well-formed package: a zip of seven parts, each parsing, whose relationships and content types resolve",
+      package_problems(ev_x) == [], package_problems(ev_x))
+sv, pane = xpane(ev_x)
+check("the sheet is right to left, with the note and the headers frozen above the rows, and the headers in row 2",
+      sv.get("rightToLeft") == "1" and pane is not None and pane.get("ySplit") == "2" and pane.get("topLeftCell") == "A3"
+      and pane.get("state") == "frozen", (sv.attrib, None if pane is None else pane.attrib))
+check("row 1 is the not-a-safety-function note, and row 2 is the CSV's header, in bold",
+      ev_rows[0] == {0: ("s", js.NOTE_FA, 0)} and ev_nums[:2] == [1, 2]
+      and [ev_rows[1][j][1] for j in range(len(hdr))] == hdr and all(ev_rows[1][j][2] & 1 for j in range(len(hdr))))
+diffs = cells_against_csv((ev_nums, ev_rows), ev_crows)
+check("the workbook has the CSV's rows and cells, one for one (%d rows, %d columns)" % (len(ev_crows), len(hdr)),
+      not diffs, diffs[:5])
+pr_row = ev_rows[next(i for i, r in enumerate(ev_rows) if r.get(hdr.index("پیام سرور")) == ("s", PERSIAN, 0))]
+stop_row = ev_rows[next(i for i, r in enumerate(ev_rows) if r.get(hdr.index("نوع")) == ("s", "stop.software", 0))]
+check("numbers are number cells: X -1.5, Y 451.25, the id and the sequence, and the fault code 902 of a stop",
+      pr_row[hdr.index("X (mm)")] == ("n", "-1.5", 0) and pr_row[hdr.index("Y (mm)")] == ("n", "451.25", 0)
+      and pr_row[hdr.index("شناسه")][0] == "n" and pr_row[hdr.index("شماره")] == ("n", "7", 0)
+      and stop_row[hdr.index("کد خطا")] == ("n", "902", 0))
+xstr = xstrings(xparts(ev_x))
+check("Persian survives the workbook: the note and the note row's text are in sharedStrings unchanged, with their ZWNJ",
+      js.NOTE_FA in xstr and PERSIAN in xstr and any("‌" in s for s in xstr))
+texts = {txt: style for r in ev_rows for (kind, txt, style) in r.values() if kind == "s"}
+no_f = not any(e.tag == XNS + "f" for e in ET.fromstring(xparts(ev_x)["xl/worksheets/sheet1.xml"]).iter())
+check("text Excel would read as a formula is stored as text with quotePrefix, and no part holds a formula",
+      all(texts.get(f, 0) & 2 for f in FORMULAS[:-1]) and not texts.get("plain text", 0) & 2 and no_f,
+      {f: texts.get(f) for f in FORMULAS})
+sx = ET.fromstring(xparts(ev_x)["xl/styles.xml"])
+xfs, fonts = sx.find(XNS + "cellXfs").findall(XNS + "xf"), sx.find(XNS + "fonts").findall(XNS + "font")
+check("the styles: four cell formats, quotePrefix on the two text formats, bold on the two header formats",
+      len(xfs) == 4 and [x.get("quotePrefix") for x in xfs] == [None, None, "1", "1"]
+      and [x.get("fontId") for x in xfs] == ["0", "1", "0", "1"]
+      and fonts[1].find(XNS + "b") is not None and fonts[0].find(XNS + "b") is None)
+check("the same rows give the same bytes, every time, and every part carries the one fixed time (1980-01-01 00:00)",
+      js.export_xlsx(ev_ro, "events") == ev_x
+      and all(i.date_time == (1980, 1, 1, 0, 0, 0) for i in zipfile.ZipFile(io.BytesIO(ev_x)).infolist()))
+xr_split = js.read_export(ev_ro, "events")
+try:
+    js.read_export(ev_ro, "nothing")
+    unknown_view_refused = False
+except ValueError:
+    unknown_view_refused = True
+check("the workbook from read_export and xlsx_of is the one export_xlsx writes, and an unknown view is still a ValueError",
+      js.xlsx_of("events", *xr_split) == ev_x and unknown_view_refused)
+
+views = [("events", ev_ro, {}), ("events", ev_ro, {"cat": "stop"}), ("events", ev_ro, {"kind": "note"}),
+         ("runs", ev_ro, {}), ("usage", ev_ro, {}), ("measurements", ev_ro, {}),
+         ("params", prm_ro, {"file": "nozzle-calibration.json"}),
+         ("production", pro_ro, {"from": "2026-10-19", "to": "2026-10-19", "group": "shift"}),
+         ("production", pro_ro, {"from": "2026-10-19", "to": "2026-10-20", "group": "day", "kind": "route_test"})]
+view_bad = {}
+for view, c, flt in views:
+    bx, bc = js.export_xlsx(c, view, flt), js.export_csv(c, view, flt)
+    crows = csv_rows(bc)
+    hi = next(i for i, r in enumerate(crows) if "UTC" in r)
+    sheet_rows, pane_v = xsheet(bx), xpane(bx)[1]
+    bad = cells_against_csv(sheet_rows, crows) + package_problems(bx)
+    if not all(s & 1 for (_, _, s) in sheet_rows[1][hi].values()) or pane_v.get("ySplit") != str(hi + 1):
+        bad.append(("header", hi))
+    if bad:
+        view_bad["%s %s" % (view, sorted(flt.items()))] = bad[:3]
+check("every view's workbook has its CSV's rows, cell for cell, a bold header under its notes, and is a valid package (%s)"
+      % ", ".join(js.CSV_VIEWS), not view_bad and set(v for v, _, _ in views) == set(js.CSV_VIEWS), view_bad)
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+if openpyxl is None:
+    print("SKIP openpyxl is not installed for this interpreter: the independent read is not run here")
+else:
+    bad_o = {}
+    for view, c, flt in views:
+        bx, bc = js.export_xlsx(c, view, flt), js.export_csv(c, view, flt)
+        crows = csv_rows(bc)
+        hi = next(i for i, r in enumerate(crows) if "UTC" in r)
+        ws = openpyxl.load_workbook(io.BytesIO(bx)).worksheets[0]
+        d = cells_against_csv(grid_of_openpyxl(ws), crows)
+        if d or not ws.sheet_view.rightToLeft or ws.freeze_panes != "A%d" % (hi + 2):
+            bad_o["%s %s" % (view, sorted(flt.items()))] = d[:3] or ws.freeze_panes
+    check("openpyxl, an independent reader, reads every view cell for cell as the CSV, right to left, frozen under its header",
+          not bad_o, bad_o)
+bad = 0
+for view, flt in (("everything", {}), ("events", {"from_ms": "x"})):
+    try:
+        js.export_xlsx(ev_ro, view, flt)
+    except ValueError:
+        bad += 1
+saved_max = js.EXPORT_MAX_ROWS
+js.EXPORT_MAX_ROWS = 3
+try:
+    js.export_xlsx(ev_ro, "events")
+    too_many = False
+except js.TooManyRows:
+    too_many = True
+finally:
+    js.EXPORT_MAX_ROWS = saved_max
+check("an unknown view or filter is a ValueError, and a workbook over EXPORT_MAX_ROWS is refused, never cut",
+      bad == 2 and too_many)
+
+wx_rows = [["=x", "x" * 40_000, "a\rb", "c\x0bd\ud800e", -3, True, None, float("nan"), 0.1, -0.05, 10 ** 20, 7]]
+wx = js.write_xlsx(wx_rows, ["h"] * 12, "title", sheet_name="a:b/c?d\\e[f]")
+wn, wr = xsheet(wx)
+body_w = wr[2]
+check("write_xlsx: a formula-like text is quoted, a long text is cut at the CSV's cut with the ellipsis, a CR survives, and"
+      " XML's illegal characters become U+FFFD",
+      wn == [1, 2, 3] and wr[0] == {0: ("s", "title", 0)} and body_w[0] == ("s", "=x", 2)
+      and len(body_w[1][1]) == js.EXCEL_CELL_CHARS + 1 and body_w[1][1].endswith("…") and body_w[1][2] == 0
+      and body_w[2] == ("s", "a\rb", 0) and body_w[3] == ("s", "c�d�e", 0)
+      and body_w[4] == ("n", "-3", 0) and body_w[5] == ("n", "1", 0) and body_w[8] == ("n", "0.1", 0)
+      and body_w[9] == ("n", "-0.05", 0) and body_w[10] == ("s", "100000000000000000000", 0)
+      and body_w[11] == ("n", "7", 0) and 6 not in body_w and 7 not in body_w,
+      {k: body_w.get(k) for k in range(12)})
+check("write_xlsx: an empty or absent value is no cell, and a text that is empty is no cell either",
+      6 not in body_w and js._xlsx_cell("") is None and js._xlsx_cell(None) is None and js._xlsx_cell(float("inf")) is None)
+ASTRAL = "\U0001F600"
+
+
+def units16(s):
+    """A text's length in UTF-16 code units, which is how Excel counts the characters of a cell."""
+    return len(s.encode("utf-16-le")) // 2
+
+
+astral_sheet = xsheet(js.write_xlsx([[ASTRAL * 40_000, "x" * 31_999 + ASTRAL * 5]], ["h"], "t"))[1][2]
+check("a text Excel counts in UTF-16 units is cut at 32,000 units, never inside a character, and ends in the ellipsis",
+      astral_sheet[0] == ("s", ASTRAL * 16_000 + "…", 0) and units16(astral_sheet[0][1]) == js.EXCEL_CELL_CHARS + 1
+      and astral_sheet[1] == ("s", "x" * 31_999 + "…", 0) and units16(astral_sheet[1][1]) <= js.EXCEL_CELL_CHARS,
+      {k: (units16(v[1]), v[1][-1:]) for k, v in astral_sheet.items()})
+check("... and the CSV cuts the same way; a text of exactly the limit in units is kept whole, one unit over is cut",
+      js.csv_cell(ASTRAL * 40_000) == ASTRAL * 16_000 + "…" and js.csv_cell(ASTRAL * 16_000) == ASTRAL * 16_000
+      and js._excel_cut("x" * 32_000) == "x" * 32_000 and js._excel_cut("x" * 32_001) == "x" * 32_000 + "…")
+par_rows = [[1e-05, 1e+16, -10 ** 20, 10 ** 20, -0.05, True, "=x", "-y", 12]]
+par_csv = [["t"], ["a"] * 9] + [[js.csv_cell(v) for v in row] for row in par_rows]
+par_bad = cells_against_csv(xsheet(js.write_xlsx(par_rows, ["a"] * 9, "t")), par_csv)
+check("the workbook and the CSV agree cell for cell on exponent floats, integers beyond 15 digits (text, unquoted, either"
+      " sign), and formula-like text",
+      not par_bad, par_bad)
+wname = ET.fromstring(xparts(wx)["xl/workbook.xml"]).find(XNS + "sheets").find(XNS + "sheet").get("name")
+check("sheet names: forbidden characters become '-', at most 31 characters, and an empty name gets the default",
+      wname == "a-b-c-d-e-f-" and len(js._sheet_name("ص" * 50)) == 31 and js._sheet_name("'x'") == "x"
+      and js._sheet_name("") == js.XLSX_SHEET_DEFAULT)
+hw = js.write_xlsx([], ["=h1", "plain"], "t")
+check("a header that starts with a formula character is quoted and bold, and an empty sheet is a valid package",
+      xsheet(hw)[1][1] == {0: ("s", "=h1", 3), 1: ("s", "plain", 1)} and package_problems(hw) == []
+      and xpane(hw)[1].get("ySplit") == "2" and xpane(hw)[1].get("topLeftCell") == "A3")
+try:
+    js.write_xlsx([], ["c"] * (js.XLSX_MAX_COLS + 1), "t")
+    too_wide = False
+except ValueError:
+    too_wide = True
+saved_rows = js.XLSX_MAX_ROWS
+js.XLSX_MAX_ROWS = 3
+try:
+    js.write_xlsx([[1], [2], [3]], ["c"], "t")
+    too_long = False
+except ValueError:
+    too_long = True
+finally:
+    js.XLSX_MAX_ROWS = saved_rows
+check("a sheet Excel cannot hold (too many columns, too many rows) is a ValueError", too_wide and too_long)
+big = [[i, "نازل %d" % i, -i / 4, "=x%d" % i] for i in range(5000)]
+bw = js.write_xlsx(big, ["شماره", "نام", "میزان", "فرمول"], js.NOTE_FA, notes=["یادداشت"])
+bn, brows = xsheet(bw)
+check("a sheet of 5,000 rows is written whole and in order, and every formula-like text in it is quoted",
+      bn == list(range(1, 5004)) and len(brows) == 5003 and package_problems(bw) == []
+      and brows[-1] == {0: ("n", "4999", 0), 1: ("s", "نازل 4999", 0), 2: ("n", "-1249.75", 0), 3: ("s", "=x4999", 2)},
+      brows[-1])
+for c in (ev_ro, pro_ro, prm_ro):
+    c.close()
 
 # ==========================================================================================
 # 17. Backups: verified, with the configuration archive, mirrored, recorded; retention

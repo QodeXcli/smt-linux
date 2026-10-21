@@ -1814,6 +1814,8 @@
             <button type="button" class="btn" onclick="journalNoteOpen()">✍ یادداشت</button>
             <a class="btn" id="jCsv" href="http://localhost:8083/api/export.csv?view=events" target="_blank" rel="noopener"
                title="همین فهرست با همین بازه و فیلترها، به صورت فایل CSV که Excel باز می‌کند. در زبانهٔ تازه باز می‌شود.">⬇ خروجی Excel (CSV)</a>
+            <a class="btn" id="jXlsx" href="http://localhost:8083/api/export.csv?view=events&amp;format=xlsx" target="_blank" rel="noopener"
+               title="همین فهرست با همین بازه و فیلترها، به صورت کاربرگ Excel با ستون‌های فارسی و جهت راست‌به‌چپ. ردیف اول همان یادداشت است و ردیف دوم سرستون‌ها. در زبانهٔ تازه باز می‌شود.">⬇ Excel (.xlsx)</a>
             <button type="button" class="btn" onclick="journalReload()">↻ بازخوانی</button>
           </div>
         </div>
@@ -1869,6 +1871,8 @@
           <div class="toolbar">
             <a class="btn" id="jProdCsv" href="http://localhost:8083/api/export.csv?view=production" target="_blank" rel="noopener"
                title="همین جدول با همین بازه و گروه‌بندی، به صورت فایل CSV که Excel باز می‌کند. در زبانهٔ تازه باز می‌شود.">⬇ خروجی Excel (CSV)</a>
+            <a class="btn" id="jProdXlsx" href="http://localhost:8083/api/export.csv?view=production&amp;format=xlsx" target="_blank" rel="noopener"
+               title="همین جدول با همین بازه و گروه‌بندی، به صورت کاربرگ Excel با ستون‌های فارسی و جهت راست‌به‌چپ. یادداشت‌های این گزارش پیش از سرستون‌ها می‌آیند؛ سرستون‌ها پررنگ و ثابت‌اند. در زبانهٔ تازه باز می‌شود.">⬇ Excel (.xlsx)</a>
             <button type="button" class="btn" onclick="journalProdReload()">↻ بازخوانی</button>
           </div>
         </div>
@@ -6540,13 +6544,19 @@ function journalRangeText(w) {
   return w.label ? w.label + '، ' + base : base;
 }
 
+// The two export links of the events view carry the same query: the workbook differs only by format.
 function journalRenderCsvLink() {
-  const a = document.getElementById('jCsv');
-  if (!a) return;
   const p = journalFilterParams();
   const q = new URLSearchParams({ view: 'events' });
   p.forEach((v, k) => q.append(k, v));
-  a.href = JOURNAL + '/api/export.csv?' + q.toString();
+  const a = document.getElementById('jCsv');
+  if (a) a.href = JOURNAL + '/api/export.csv?' + q.toString();
+  const x = document.getElementById('jXlsx');
+  if (x) {
+    const w = new URLSearchParams(q);
+    w.set('format', 'xlsx');
+    x.href = JOURNAL + '/api/export.csv?' + w.toString();
+  }
 }
 
 function journalSetStatus(text) {
@@ -6999,6 +7009,8 @@ async function journalLoadProduction() {
   const q = new URLSearchParams({ from: p.from, to: p.to, group: p.group, kind: p.kind }).toString();
   const csv = document.getElementById('jProdCsv');
   if (csv) csv.href = JOURNAL + '/api/export.csv?view=production&' + q;
+  const xlsx = document.getElementById('jProdXlsx');
+  if (xlsx) xlsx.href = JOURNAL + '/api/export.csv?view=production&format=xlsx&' + q;
   journalSetText('jProdStatus', JOURNAL_VIEW_FA.prod_loading);
   await journalLoadSlot('prod', '/api/production/report?' + q);
   journalRenderProduction();

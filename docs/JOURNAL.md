@@ -7,10 +7,10 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 9**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 11**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
-reading and keeping: the queries, the production report, CSV export, verified backups and
+reading and keeping: the queries, the production report, CSV and Excel (.xlsx) export, verified backups and
 corruption recovery; in the server, the fix the server's recording stands on:
 `Enter-SafeState` prints its lines to the console instead of returning them (*The server's
 SAFE STATE line*); the server's own record: from step 5, `webui-server.ps1` writes its
@@ -27,7 +27,10 @@ how the session ended and what the window-close disarm POST returned (*What the 
 records*); and, from step 9, the page's records hub in tab 9 «🗂️ سوابق» (`webui/index.html`): the
 events view «📒 رویدادها», the backup and health view «💾 پشتیبان و سلامت سوابق», the header chips
 «🛑 N توقف امروز» and «⚠ ثبت سوابق» with their Persian banners, and notes («✍ یادداشت») posted through
-an outbox the page keeps in the browser (*The page: tab 9 and the header*). From step 8 the spools
+an outbox the page keeps in the browser (*The page: tab 9 and the header*). From step 10 the page
+also has the production, maintenance, measurements and settings and calibration views, and the hooks
+that write their records (*Step 10: the four views and the hooks*); from step 11 each view's export
+is also an Excel workbook, the same rows, written without any library (*Excel (.xlsx) export*). From step 8 the spools
 reach `smt.db` while SMT Studio runs, because the launcher starts the service; with SMT Studio
 closed, *Restoring by hand* has the one-liner. The page writes no spool file of its own: from
 step 9 it posts its notes to the service, which writes them into its own spool as `page` events.
@@ -72,7 +75,7 @@ E-stop is recorded as what it is and is never relabelled.
 
 This statement goes in the header of every journal file, and is never softened as the code
 grows. The page shows it in Persian as a fixed note on the events view, and the same text is
-the first line of every CSV export unless `raw=1` is asked for:
+the first line of every CSV export unless `raw=1` is asked for, and row 1 of every Excel workbook:
 
 > این فهرست سابقه است، نه سامانهٔ ایمنی: چیزی را متوقف نمی‌کند، جلوی چیزی را نمی‌گیرد و
 > چیزی را به‌موقع تشخیص نمی‌دهد. تنها توقفی که به هر سه کنترلر می‌رسد کلید E-Stop است؛
@@ -601,9 +604,47 @@ configuration changes), and their filters are the matching query's.
   count since a reset starts at the beginning of the reset's hour (the plan's `v_usage`; hours
   are cut on UTC, so in Tehran at minute 30), and up to an hour of use before the reset is in
   it.
-- A cell longer than Excel keeps (32,767 characters) is cut at 32,000 and ends in `…`.
+- A cell longer than Excel keeps (32,767 characters, counted in UTF-16 code units) is cut at 32,000
+  units and ends in `…`. A character outside the Basic Multilingual Plane, an emoji for one, counts
+  as two units and is never split.
 - An export of more than 100,000 rows is refused (`TooManyRows`, a `ValueError`) and a shorter
   range asked for. A file is never cut short.
+
+## Excel (.xlsx) export
+
+`export_xlsx(conn, view, filters)` returns the same view as an Excel workbook, as bytes. Its rows,
+filters and row limit are `export_csv`'s, and the service serves it from the same route with
+`format=xlsx` (*The API*). It is written with the standard library alone: `write_xlsx` builds a
+zip of seven XML parts, so the machine PC needs neither openpyxl nor Office.
+
+- One sheet, named for its view (رویدادها, اجراها, تولید, نگهداری, اندازه‌گیری‌ها or تنظیمات), and
+  right to left, as the Persian in it is.
+- Row 1 is the not-a-safety-function note, as the CSV's first line is. Each of the view's own notes
+  follows it on a row of its own (the production, runs and usage notes), so the workbook says what
+  the CSV says. The column headers come next, in bold. The notes and the headers stay in view when
+  the sheet is scrolled, since the sheet is frozen below them. For the events view the headers are
+  row 2; for the production view, which has three notes, they are row 4.
+- Numbers are number cells, written as the CSV writes them (`-1.5`, `451.25`, `7`, `1e-05`). A bool
+  is `1` or `0`, as in the CSV. An integer of more than 15 digits, which Excel cannot hold exactly,
+  is text and is never rounded; it is not quoted, whatever its sign, because it is a number and not
+  a formula, and the CSV writes it raw too. An empty value, and a float that is not finite, is no cell.
+- A text cell has the CSV's text, cut at the same 32,000 UTF-16 code units. A text that starts with `=`,
+  `+`, `-`, `@`, TAB or CR (an integer beyond 15 digits excepted, as above) is stored as text and
+  flagged `quotePrefix`, which is what Excel writes
+  when someone types an apostrophe: it shows without the apostrophe, and it is never a formula. No
+  part of the workbook has a formula element.
+- The service reads the rows under its read gate, and writes the workbook after the read has let go
+  of the database (`read_export`, then `xlsx_of`), so a large workbook holds neither the gate nor
+  the connection while it is built.
+- XML cannot carry some control characters. Each is replaced by U+FFFD; a CR is kept as a character
+  reference, so that it survives.
+- Each column is as wide as its widest text, up to 60 characters. A sheet name keeps to Excel's
+  rules: at most 31 characters, none of `: \ / ? * [ ]`.
+- The same rows give the same bytes: every part carries one fixed time.
+
+⚠ Excel itself is not run here (*Not yet run on the machine PC*). The workbook is read back by the
+tests, by openpyxl where it is installed, and by LibreOffice (headless), as *Where the plan was
+silent (step 11)* records.
 
 ## Backups and retention
 
@@ -871,7 +912,7 @@ with the headers only. There is one request per connection (HTTP/1.0).
 | `/api/config/history` | `file`, `path`, `prefix`, `limit` | `config_history` |
 | `/api/config/version` | `file`, `sha256` | the recorded content as a download, `<file stem>-<first 12 of sha256>.json`, for restoring by hand; 404 for a version never recorded |
 | `/api/vcal/history` | `kind`, `limit` | `{activations}` |
-| `/api/export.csv` | `view` (`events`, `runs`, `production`, `usage`, `measurements` or `params`), `raw=1`, and the view's filters | the CSV of *CSV export*, as `text/csv; charset=utf-8` and `attachment; filename="smt-<view>-<utc>Z.csv"` |
+| `/api/export.csv` | `view` (`events`, `runs`, `production`, `usage`, `measurements` or `params`), `format` (`csv` when absent, or `xlsx`; any other value, an empty one included, is a 400), `raw=1` (CSV only: with `format=xlsx` it is a 400), and the view's filters | the CSV of *CSV export*, as `text/csv; charset=utf-8` and `attachment; filename="smt-<view>-<utc>Z.csv"`; with `format=xlsx`, the workbook of *Excel (.xlsx) export*, as `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` and `attachment; filename="smt-<view>-<utc>Z.xlsx"` |
 
 | POST | body | spooled as |
 |---|---|---|
@@ -1006,7 +1047,8 @@ four views and the hooks* below. Opening the tab loads the view last open.
   again, merged in by id; more new rows than a page starts the list again from them. An event
   that arrives late with a time older than the newest page shows after «↻ بازخوانی».
 - **«⬇ خروجی Excel (CSV)»** is a link to `/api/export.csv?view=events` with the same range,
-  chips and search (*CSV export*), opened in a new tab.
+  chips and search (*CSV export*), opened in a new tab. **«⬇ Excel (.xlsx)»** next to it is the same
+  query with `format=xlsx` (*Excel (.xlsx) export*).
 - **«✍ یادداشت»**: a text of 1 to 4000 characters and an optional subject (`nozzle:1`..`12`,
   `feeder:1`..`80`, or a plain name), checked in the page as the service checks them, posted to
   `/api/note` through the outbox with the moment «ثبت یادداشت» was pressed as its `t_ms`. A note
@@ -1121,7 +1163,7 @@ start a run or to save a record.
   days (`JOURNAL_PROD_DAYS`) and can be typed in. Cancelled and open runs are listed apart, each with
   its shift, state, job name and start time. The total row is the report's totals. A note says that
   every run is a route test until a pick-and-place cycle exists. «⬇ خروجی Excel (CSV)» links the
-  same view's export.
+  same view's export, and «⬇ Excel (.xlsx)» the same table as a workbook.
 - **The shift editor** holds up to six shifts (`JOURNAL_SHIFT_SLOTS`): a name of 1 to 20 characters,
   a start as HH:MM, no repeated name and no repeated start. «شیفت‌های پیش‌فرض» fills A 07:00,
   B 15:00 and C 23:00 in the form and saves nothing. «ذخیرهٔ شیفت‌ها» posts `{uid, key: 'shifts',
@@ -1792,8 +1834,10 @@ Implementation choices taken in step 3, each the conservative one.
 - `config_version` returns the recorded content pretty-printed: the sha256 names the file as it
   was read, and its original spacing is not kept.
 - **Exports are refused, never cut.** Over 100,000 rows raises `TooManyRows`; a cell over
-  Excel's limit is cut at 32,000 characters and ends in `…`, so the cut shows. The
-  `production`, `runs` and `usage` exports carry their own notes after the safety note.
+  Excel's limit is cut at 32,000 UTF-16 code units and ends in `…`, so the cut shows (*Where the
+  plan was silent (step 11)*). The
+  `production`, `runs` and `usage` exports carry their own notes after the safety note. The
+  workbook of each view follows the same rules, row limit included.
 - **`backup.done` and `backup.failed` can both be written** for one backup: done when the
   database copy was verified, and failed once per stage that failed (a mirror, the archive).
 - **Retention counts days and months that have a backup**, not calendar age, so a machine left
@@ -2261,6 +2305,66 @@ from the plan's words.
   شد» predates the journal and writes N with `${pts.length}`. The record's verdict uses Persian
   digits. Neither was changed here, and the test checks both as written.
 
+### Where the plan was silent (step 11)
+
+Implementation choices taken in step 11, each the conservative one, and where the code differs
+from the plan's words.
+
+- **`write_xlsx` takes the plan's arguments and two more.** `write_xlsx(rows, columns, title_fa)`
+  is there, with `notes` and `sheet_name` after it. The plan puts the note in row 1 and the headers
+  in row 2, which is what the events view gets, since it has one note. The production, runs and
+  usage views have more notes, which the CSV carries; the workbook carries them too, one row each,
+  above the headers. Leaving them out would take the production view's «تست مسیر» note out of the
+  workbook.
+- **The formula guard is `quotePrefix`, not an apostrophe in the text.** The CSV writes an
+  apostrophe because Excel's CSV reader strips it. In a workbook it would stay visible, so the text
+  is written without it and the cell is flagged `quotePrefix`, which is how Excel stores a typed
+  apostrophe. The rule (which texts, and that they are text) is `_text_cell`'s, which `csv_cell` also
+  uses, so the two cannot drift apart.
+- **The format is a parameter of the existing route.** The plan says "the export endpoint gains
+  `format=xlsx`", so `/api/export.csv` keeps its name, as the page's links and the CSV use it.
+  An unknown `format` is a 400, and `raw=1` with `format=xlsx` is a 400: a workbook keeps its notes,
+  so `raw` is refused rather than quietly ignored.
+- **The sheet names and the headers' bold and frozen panes are not in the plan.** The sheet is named
+  for its view in Persian (رویدادها and so on), its header row is bold, and the rows above the header
+  and the header itself are frozen, so a long export keeps its headers in view. Each column is as
+  wide as its widest text, up to 60 characters. These are the workbook's presentation and carry no
+  data the CSV lacks.
+- **An integer of more than 15 digits is text.** Excel keeps 15 significant digits; a longer integer
+  written as a number would be rounded in the sheet without a sign. None of the journal's integers
+  is that long today, but the rule costs nothing. A negative one is not quoted in the workbook
+  either, since it is a number and not a formula, and the CSV writes it raw; the two files agree.
+- **The cut counts UTF-16 code units, and the CSV's cut changes with it.** Excel's 32,767-character
+  limit is in UTF-16 units, where a character outside the Basic Multilingual Plane (an emoji, some
+  CJK) is two. The cut was counted in Python characters, so a text of 40,000 emoji became a cell of
+  64,001 units that Excel cannot hold in full, in the CSV as well as the workbook. Both outputs now
+  cut at 32,000 units and never split a character. A CSV cell changes only when its text is more
+  than 32,000 units long and has a character outside the Basic Multilingual Plane; every other CSV
+  is as it was.
+- **A bool is `1` or `0`, as in the CSV**, not a Boolean cell, so that the two files read alike.
+- **XML's illegal characters become U+FFFD.** A text from a note or a server message can hold a
+  control character, and one such character in a part makes Excel refuse the whole file. The CSV
+  keeps the character; the workbook cannot.
+- **The test files.** The plan named `scripts/test_journal_store.py` only. Two more files gained
+  checks, because the behaviour they prove is theirs: `scripts/test_journal_service.py` (the
+  endpoint: `format`, the refusals, the zip served with its name and CORS header), and the page
+  test, which is `scripts/test_page_journal.mjs` (the plan's `.js` name is the `.mjs` file that exists;
+  it checks both links, and fetches the workbook from the real service and reads it). The
+  `openpyxl` cross-check runs wherever openpyxl imports (python3 3.13 here), and prints SKIP
+  elsewhere, as the page test does for a missing Python.
+- **No `docs/SAFETY-RESIDUALS.md` entry.** The change alters no behaviour of the machine, the server
+  or a stop, and no safety path. It adds a file format for the same records, which carry the same
+  not-a-safety-function note on row 1.
+- **What was checked outside the suite.** Headless LibreOffice opens a workbook exported from a small
+  journal: the Persian reads right to left, the formula-looking texts stay text and are not
+  evaluated, the numbers are numbers, and the rendered sheet has its headers in bold. openpyxl reads
+  the same file cell for cell as the CSV. **Excel itself has not been run, and this is not verified
+  in Excel.**
+- **Cost at the row limit.** 100,000 rows of 24 columns take about 3.2 s and 9.1 MB in the workbook
+  writer here, against about 0.5 s for the same rows as CSV cells. The read itself is not part of
+  that figure, and holds the database only for the query. Measured on this development machine only,
+  on synthetic rows of that shape, not on the machine PC.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -2450,6 +2554,20 @@ With the machine DISARMED and nobody near it, except where a step says otherwise
    appears in «📏» within a few seconds, with its trips and its maximum. A test stopped by hand
    appears as aborted, with its reason.
 
+### The workbooks on the machine PC (step 11, by hand)
+
+Downloading a workbook writes nothing to the journal, so these steps need no machine state. Excel
+itself has not yet been run on the machine PC, so each step below is still to be done there.
+
+1. «📒 رویدادها»: «⬇ Excel (.xlsx)» downloads a file named `smt-events-<UTC>Z.xlsx`. Open it in
+   Excel. Row 1 is the note in Persian, row 2 the headers in bold, and the sheet reads from the
+   right: the Jalali date is the rightmost column, as in the page.
+2. Write a note with «✍ یادداشت» whose text starts with `=`, such as `=1+1`. Download the workbook
+   again: that cell shows `=1+1` as text, not `2`, and its formula bar shows an apostrophe in front.
+3. «🏭 تولید»: «⬇ Excel (.xlsx)» downloads `smt-production-<UTC>Z.xlsx`. Its first rows are the
+   three notes (the not-a-safety-function note, the production note and the day note), then the
+   headers, then one row per shift and a total row.
+
 ## How to test
 
 Run from the repository root. CI runs the workspace-wide `cargo fmt --all --check`,
@@ -2543,7 +2661,15 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
    `start failed: <how>` as its `msg` and in its search text; `spool.close` closes a session at once with the launcher's pid
    as the boot's; a launcher killed before its close is finished by the next launch and is the
    only unclean one; no launcher session gets a `session.ended_armed` hint, a gap or a bad
-   line; and a reclassification gives the same severities.
+   line; and a reclassification gives the same severities. Step 11 added: every view's workbook
+   (`export_xlsx`) is a package whose seven parts parse and whose relationships and content types
+   resolve, and holds the CSV's rows cell for cell, with the note in row 1 and bold frozen headers
+   under each view's notes; the sheet is right to left; numbers are number cells; text Excel would
+   read as a formula is quoted text, and no part holds a formula; Persian is unchanged in
+   sharedStrings; the styles are as written; the same rows give the same bytes; an unknown view
+   and a workbook over the row limit are refused; `write_xlsx` cuts, replaces and sanitises as
+   stated, refuses a sheet Excel cannot hold, and writes 5,000 rows whole; openpyxl, where it is
+   installed, reads every view cell for cell as the CSV.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -2951,3 +3077,11 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     measurement bodies as the page sends them are stored once each (a retried post is not a
     second row), the kind filter, an unknown kind refused, `run.paused` writing no run row, and
     the route-test report counting a completed run once and listing a cancelled one apart.
+17. Step 11 (run by items 4, 13 and 15): `scripts/test_journal_store.py` section 16b, which item 4
+    describes. `scripts/test_journal_service.py` section 8b: `export.csv?format=xlsx` is a zip served
+    with the workbook's MIME type, an `.xlsx` file name and the CORS expose header, whose first cell
+    is the note and whose sheet is right to left; no `format` is the CSV, and an empty one is a 400; an unknown
+    format, and `raw=1` with `format=xlsx`, are 400 `bad_request`; the events filters and a
+    production range reach the workbook. `scripts/test_page_journal.mjs`: the events and production
+    views carry «⬇ Excel (.xlsx)» with the CSV link's query and `format=xlsx`, and the real service
+    serves the events workbook for the search that the section runs, which is read back.

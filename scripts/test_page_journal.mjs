@@ -28,6 +28,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { webcrypto } from 'node:crypto';
+import { inflateRawSync } from 'node:zlib';
 import vm from 'node:vm';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -51,6 +52,20 @@ async function waitFor(fn, ms, every = 25) {
     if (Date.now() > end) return v;
     await realSleep(every);
   }
+}
+// The parts of a .zip made by Python's zipfile (local headers, deflate or stored), read as text.
+function zipTexts(buf) {
+  const out = {};
+  let off = 0;
+  while (off + 30 <= buf.length && buf.readUInt32LE(off) === 0x04034b50) {
+    const method = buf.readUInt16LE(off + 8), csize = buf.readUInt32LE(off + 18);
+    const nlen = buf.readUInt16LE(off + 26), xlen = buf.readUInt16LE(off + 28);
+    const name = buf.toString('utf8', off + 30, off + 30 + nlen);
+    const data = buf.subarray(off + 30 + nlen + xlen, off + 30 + nlen + xlen + csize);
+    out[name] = (method === 8 ? inflateRawSync(data) : data).toString('utf8');
+    off += 30 + nlen + xlen + csize;
+  }
+  return out;
 }
 
 if (typeof AbortController !== 'function' || typeof fetch !== 'function') {
@@ -522,6 +537,9 @@ function makePage(opts) {
     evView.includes('placeholder="جستجو (فارسی یا انگلیسی)"') && /id="jCsv" href="http:\/\/localhost:8083\/api\/export\.csv\?view=events"/.test(evView)
       && evView.includes('>⬇ خروجی Excel (CSV)</a>') && evView.includes('>✍ یادداشت</button>') && evView.includes('>بیشتر…</button>')
       && evView.includes('maxlength="4000"'));
+  report('the events view also has «⬇ Excel (.xlsx)» to export.csv with format=xlsx, next to the CSV link',
+    /id="jXlsx" href="http:\/\/localhost:8083\/api\/export\.csv\?view=events&amp;format=xlsx"/.test(evView)
+      && evView.includes('>⬇ Excel (.xlsx)</a>') && idInfo.get('jXlsx') && idInfo.get('jXlsx').tag === 'a');
   // The header: the two chips, hidden until the journal says something.
   const badges = markup.slice(markup.indexOf('<div class="badges">'), markup.indexOf('<!-- Right Controls -->'));
   report('the header has «🛑 N توقف امروز» and «⚠ ثبت سوابق», both hidden until there is something to show',
@@ -739,7 +757,7 @@ await P0.boot();
   const sameList = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   // The markup of the views, by its ids and buttons, read the way a browser would.
   const viewIds = {
-    production: ['jProdCsv', 'jProdKinds', 'jProdGroups', 'jProdFrom', 'jProdTo', 'jProdStatus', 'jProdShifts', 'jProdTable', 'jProdOpen', 'jShiftEdit',
+    production: ['jProdCsv', 'jProdXlsx', 'jProdKinds', 'jProdGroups', 'jProdFrom', 'jProdTo', 'jProdStatus', 'jProdShifts', 'jProdTable', 'jProdOpen', 'jShiftEdit',
       'jShiftStatus', 'jShift1Name', 'jShift1Start', 'jShift6Name', 'jShift6Start'],
     maintenance: ['jUsageSince', 'jUsageTable', 'jUsageStatus'],
     measurements: ['jMeasKinds', 'jMeasStatus', 'jMeasTrend', 'jMeasTable'],
@@ -1287,6 +1305,12 @@ const translatedRefusal = (() => {
     href.origin === 'http://localhost:8083' && href.pathname === '/api/export.csv' && href.searchParams.get('view') === 'events'
       && href.searchParams.get('from_ms') === String(DAY_START) && JSON.stringify(href.searchParams.getAll('cat')) === '["stop","refusal"]'
       && !href.searchParams.has('limit'), P.el('jCsv').href);
+  const xhref = new URL(P.el('jXlsx').href);
+  const queryOf = u => [...u.searchParams.entries()].filter(([k]) => k !== 'format').map(([k, v]) => k + '=' + v).join('&');
+  report('«⬇ Excel (.xlsx)» is the CSV link\'s query with format=xlsx, and nothing else',
+    xhref.origin === 'http://localhost:8083' && xhref.pathname === '/api/export.csv' && xhref.searchParams.get('format') === 'xlsx'
+      && queryOf(xhref) === queryOf(href) && JSON.stringify(xhref.searchParams.getAll('cat')) === '["stop","refusal"]',
+    P.el('jXlsx').href);
   const chipsHtml = P.el('jCats').innerHTML;
   report('the pressed chips show as pressed', chipsHtml.includes('data-cat="stop" aria-pressed="true"') && chipsHtml.includes('data-cat="refusal" aria-pressed="true"')
     && chipsHtml.includes('data-cat="note" aria-pressed="false"'));
@@ -1677,6 +1701,15 @@ for (const mode of ['hang', 'down']) {
     csv.origin + csv.pathname === 'http://localhost:8083/api/export.csv' && csv.searchParams.get('view') === 'production'
       && csv.searchParams.get('from') === weekAgo && csv.searchParams.get('to') === today && csv.searchParams.get('kind') === 'route_test'
       && csv.searchParams.get('group') === 'day', P.el('jProdCsv').href);
+  const xlsx = new URL(P.el('jProdXlsx').href);
+  report('«⬇ Excel (.xlsx)» in the production view is the same report with format=xlsx, and nothing else',
+    xlsx.origin + xlsx.pathname === 'http://localhost:8083/api/export.csv' && xlsx.searchParams.get('format') === 'xlsx'
+      && xlsx.searchParams.get('view') === 'production' && [...xlsx.searchParams.keys()].sort().join(',') === [...csv.searchParams.keys(), 'format'].sort().join(',')
+      && [...xlsx.searchParams.entries()].every(([k, v]) => k === 'format' || csv.searchParams.get(k) === v), P.el('jProdXlsx').href);
+  // The production workbook has three notes above its headers, so its title names no row number.
+  const prodXlsxTitle = (/id="jProdXlsx"[^>]*\stitle="([^"]*)"/.exec(markup) || [])[1] || '';
+  report('the production workbook link\'s title names no row number: its notes come first, and the headers follow them',
+    prodXlsxTitle !== '' && !prodXlsxTitle.includes('ردیف') && prodXlsxTitle.includes('سرستون'), prodXlsxTitle);
 
   // A report with a day, a cancelled run and the default shifts.
   const rowOf = over => Object.assign({ day: '2026-10-19', jalali: '1405/07/27', shift: null, start_local: '07:00', start_ms: 0,
@@ -2665,6 +2698,16 @@ if (!py) {
         const csvText = csvBytes.toString('utf8');
         report('the CSV link\'s query is one the real service exports: CSV, with its BOM and the same rows', csv.status === 200 && /text\/csv/.test(csv.headers.get('content-type') || '')
           && csvBytes[0] === 0xEF && csvBytes[1] === 0xBB && csvBytes[2] === 0xBF && csvText.includes('paging 125') && !csvText.includes('paging 99'), `${csv.status} ${csv.headers.get('content-type')}`);
+        const xlsxUrl = new URL(P.el('jXlsx').href);
+        const xl = await fetch(`http://127.0.0.1:${real.port}${xlsxUrl.pathname}${xlsxUrl.search}`, { headers: { Origin: 'http://localhost:8080' } });
+        const xlBytes = Buffer.from(await xl.arrayBuffer());
+        const parts = zipTexts(xlBytes);
+        report('the workbook link\'s query is one the real service exports: an .xlsx zip, right to left, with the same rows as the CSV',
+          xl.status === 200 && xl.headers.get('content-type') === 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+          && /attachment; filename="smt-events-\d{8}-\d{6}Z\.xlsx"/.test(xl.headers.get('content-disposition') || '')
+          && xlBytes[0] === 0x50 && xlBytes[1] === 0x4B && Object.keys(parts).length === 7
+          && (parts['xl/sharedStrings.xml'] || '').includes('paging 125') && !(parts['xl/sharedStrings.xml'] || '').includes('paging 99')
+          && /rightToLeft="1"/.test(parts['xl/worksheets/sheet1.xml'] || ''), `${xl.status} ${xl.headers.get('content-type')} ${Object.keys(parts).join(',')}`);
         P.el('jQ').value = '';
         P.page('journalSearchNow()');
         await waitFor(() => !P.page('jState.loading'), 10000);

@@ -1690,14 +1690,31 @@ def _get_vcal(svc, q):
     return svc.read(lambda c: {"activations": js.vcal_history(c, **_pick(q, ("kind", "limit")))})
 
 
+EXPORT_FORMATS = ("csv", "xlsx")
+
+
 def _get_export(svc, q):
+    """/api/export.csv: the CSV of a view, or with format=xlsx the same rows as an Excel workbook.
+    format is csv when it is absent; any other value, an empty one included, is a 400. raw=1
+    leaves the notes out of the CSV only: a workbook keeps its notes, so raw with xlsx is refused
+    rather than quietly ignored. The workbook is written after the read, so the read-only
+    connection is not held while it is built."""
     view = q.get("view")
     if view not in js.CSV_VIEWS:
         raise ValueError("view must be one of %s" % ", ".join(js.CSV_VIEWS))
+    fmt = q.get("format", "csv")
+    if fmt not in EXPORT_FORMATS:
+        raise ValueError("format must be one of %s" % ", ".join(EXPORT_FORMATS))
     raw = str(q.get("raw", "")).lower() in ("1", "true", "yes")
-    filters = {k: v for k, v in q.items() if k not in ("view", "raw")}
+    if raw and fmt == "xlsx":
+        raise ValueError("raw applies to the CSV only: a workbook keeps its notes")
+    filters = {k: v for k, v in q.items() if k not in ("view", "raw", "format")}
+    stamp = js._utc_stamp(jc.now_ms())
+    if fmt == "xlsx":
+        rows_of_view = svc.read(lambda c: js.read_export(c, view, filters))
+        return Download(js.xlsx_of(view, *rows_of_view), js.XLSX_MIME, "smt-%s-%sZ.xlsx" % (view, stamp))
     body = svc.read(lambda c: js.export_csv(c, view, filters, raw=raw))
-    return Download(body, "text/csv; charset=utf-8", "smt-%s-%sZ.csv" % (view, js._utc_stamp(jc.now_ms())))
+    return Download(body, "text/csv; charset=utf-8", "smt-%s-%sZ.csv" % (view, stamp))
 
 
 GET_ROUTES = {

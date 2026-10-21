@@ -199,6 +199,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `arm_not_taken` | `refusal` | warning | ARM یا ریست نگرفت |
 | `zmc_down` | `refusal` | warning | کنترلر ZMC وصل نیست |
 | `head_link` | `refusal` | warning | فرمان به برد هد نرسید |
+| `head_reports` | `refusal` | warning | گزارش‌های برد هد شنیده نمی‌شود |
 | `lamp_link` | `refusal` | warning | فرمان چراغ دوربین نرسید |
 | `gantry_not_delivered` | `refusal` | warning | فرمان به برد گانتری نرسید |
 | `gantry_state` | `refusal` | notice | وضعیت گانتری اجازه نمی‌دهد |

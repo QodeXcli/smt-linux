@@ -2100,6 +2100,9 @@ const REFUSAL_CODE_FA = {
   board_reports_unbound_armed: 'ریست دستگاه را ARM کرد و درایوهای گانتری روشن شدند، ولی بعد از آن متوقف شد: هیچ چیزی حرکت نکرد و نازل‌ها بالا برده نشدند، چون این سرور گزارش‌های بردها را روی پورت 6666 دیگر نمی‌شنود. دستگاه ARM مانده است؛ اگر نباید بماند، Disarm کنید. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⟲ ریست» را بزنید.',
   // The head reset's own button refused for the same reason.
   head_reset_unbound: 'ریست هد انجام نشد و هیچ فرمانی به برد هد فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها پورت 6666 در دست برنامهٔ دیگری است؛ نرم‌افزار کارخانه را ببندید. علت دقیق در نوار قرمز بالای صفحه و در پیغام انگلیسی پایین آمده است. سرور یک ثانیه پس از آزاد شدن پورت خودش آن را می‌گیرد، و بعد می‌توانید دوباره «⌂ ریست هد» را بزنید.',
+  // The reset's 101w never left this PC (plan step 8, review 3): the head board was not asked, whatever it says in
+  // the wait. Nothing about the nozzles' heights was recorded. It names this PC's link, not the board's silence.
+  head_reset_not_sent: 'ریست هد انجام نشد: فرمان ریست (101w) از این کامپیوتر به برد هد فرستاده نشد، پس برد هد درخواست ریست را نگرفته است و وضعیت ارتفاع نازل‌ها تغییر نکرد. ارتباط شبکه‌ای این کامپیوتر با برد هد (192.168.2.116) را بررسی کنید؛ آدرس کامپیوتر روی Ethernet 2 باید 192.168.2.106 باشد. بعد دوباره «⌂ ریست هد» را بزنید. علت دقیق در پیغام انگلیسی پایین آمده است.',
   // The same text as REFUSAL_FA's 'Gantry board command not delivered' entry, which the page shows for an
   // answer without its code (scripts/test_page_board_reports.mjs checks that the two agree).
   gantry_not_delivered: 'فرمان به برد گانتری (192.168.1.116) نرسید و انجام‌شده هم حساب نشد: پورت شبکهٔ این کامپیوتر که به برد گانتری می‌رود وصل نیست، یا کامپیوتر نتوانست فرمان را بفرستد. برق برد گانتری و کابل شبکه‌اش روی پورت کامپیوتر را چک کنید و بعد دوباره بزنید. اگر بخشی از فرمان رفته باشد، در پیغام انگلیسی پایین آمده است. تا وصل نشود، فیدرها، پمپ وکیوم، نوار نقاله، گیرهٔ برد و عرض ریل فرمان نمی‌گیرند.',
@@ -2253,6 +2256,9 @@ const REFUSAL_FA = [
   // armed the machine first, and the head reset's own button, before the general one.
   [/^Reset armed the machine, then stopped before anything moved/, () => REFUSAL_CODE_FA.board_reports_unbound_armed],
   [/^The head reset cannot hear the boards' reports/, () => REFUSAL_CODE_FA.head_reset_unbound],
+  // A head reset whose 101w did not leave this PC (plan step 8, review 3), for an answer without its code. Placed
+  // before the board-silence text below, which would otherwise match ("did not report its reset").
+  [/The reset command 101w did not leave this PC/, () => REFUSAL_CODE_FA.head_reset_not_sent],
   [/cannot hear the boards' reports/, () => REFUSAL_CODE_FA.board_reports_unbound],
   [/Reset stopped before the gantry moved\. Nozzle down: ([^-]+?) - /, (msg) => `ریست قبل از حرکت گانتری متوقف شد: نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین فرستاده شده بود و ریست هد بالا رفتنش را ندید. با چشم ببینید؛ اگر پایین است با «▲ بالا» بالایش ببرید، اگر بالاست «✓ نازل‌ها بالا هستند» را بزنید. بعد دوباره «⟲ ریست».`],
   [/Nozzle down: ([^-]+?) - raise it/, (msg) => `نازل ${/Nozzle down: ([^-]+?) - /.exec(msg)[1].trim()} پایین است. گانتری با نازل پایین بیشتر از ${(machineState.motion_cfg || {}).travel_jog_mm || 2} میلی‌متر حرکت نمی‌کند، چون نازل از روی فیدر یا برد کشیده می‌شود. اول نازل را بالا ببرید.`],

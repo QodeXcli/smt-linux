@@ -3928,11 +3928,18 @@ each board's newest 64 reports (not the position stream or the heartbeats) with 
 in `recent.gantry` with the gantry's address. The listener refuses the reset the same way while it
 holds 6666 and has stopped reading it (`stalled`); that refusal says the port is bound but not read.
 
-**The Z log** (`GET /api/head/z-log`). Every Z frame `Move-NozzleZ` sent, the head reset's `101w`, and
-every stop's `106r` that left for the head board (stamped when it left, written after the stop's last
-board frame), with the head's `z,<pulses>,s` and `D` (a `word`) reports paired to the newest command
-sent before each **arrived** (the listener's time stamp, not the time the main thread took it in). A
-lift's report after a STOP is therefore paired with the `106r` and timed from it.
+**The Z log** (`GET /api/head/z-log`). Every Z frame `Move-NozzleZ` handed to the network, the head
+reset's `101w` when it was, and every stop's `106r` that was (`Get-ZLogStamp`: each command's time and
+number are read just **before** its frame is sent, so every report the frame causes has a later time and
+a larger `seq`; a frame that did not leave is never logged, and a `101w` that did not leave is said so in
+the reset's result, `ok` false, `code` `head_reset_not_sent`, and it writes no lift state). A Z move whose frame
+did not leave is still answered as sent, and its height is still recorded: that is open for hamed (`docs/SAFETY-RESIDUALS.md`,
+2026-10-20, step 8, review 3). The reset's eight parameter frames and eight nozzle-output frames are each checked, and one that did not
+leave is named in the reset's message; the reset still runs (review 3: refusing it is a decision for hamed). The
+stop's `106r` is written after the stop's last board frame, so it
+delays none of them. The head's `z,<pulses>,s` and `D` (a `word`) reports are paired to the newest command
+whose stamp is earlier than each one's **arrival** (the listener's time stamp, not the time the main thread
+took it in). A lift's report after a STOP is therefore paired with the `106r` and timed from it.
 ⚠ **The pairing is by time only**: `z,<pulses>,s` names no nozzle, so which lift spoke is a guess
 whenever two Z commands are close together. It is a record. Nothing is decided from it, and a report
 is not proof of a height.

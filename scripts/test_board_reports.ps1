@@ -34,7 +34,7 @@
 #        (link-up words), rate-limits board.report per sender and kind, and records no stream.
 #   (11) The Z log: Move-NozzleZ's frames, and the head's z,<pulses>,s and D reports paired with the
 #        newest command before them - by when each report ARRIVED (the listener's time stamp), not by
-#        when the request thread took it in; a stop's head 106r is logged, stamped when it left;
+#        when the request thread took it in; a stop's head 106r is logged, stamped just before it left;
 #        /api/head/z-log and /api/board-reports answer, the latter with each board's newest reports in
 #        the order they arrived.
 #   (12) With no listener at all, nothing throws and the head reset refuses; each other state of the
@@ -45,6 +45,19 @@
 #   (15) Each take is bounded (review of step 8): with both queues full, one Receive-BoardReports
 #        takes at most 256, oldest first by seq across both boards, and the rest in order later; a
 #        head reset behind a backlog still completes, and a STOP during it is served after one batch.
+#   (16) The real cap, 4096 per board: 3000 gantry reports queue with no drop; a second 3000 drop exactly
+#        1904, the oldest first; the head's five reports sent between the floods are kept, in order.
+#   (17) The Z log is stamped BEFORE each frame is sent (plan step 8, review). A stub board answers a Z
+#        move or a 101w at once, and its report must pair with that command, with the larger number. A
+#        101w this PC could not send is not logged; the reset is then not ok, whatever the board is heard
+#        to say, it still waits the time it always did, and the lifts' state is left as it was (17c).
+#        A parameter frame that did not leave is named in the reset's message, and the reset still runs (17e).
+#        A Z move whose frame did not leave is NOT checked here: it is still answered as sent, as before, and
+#        scripts/test_event_log.ps1 locks that. Changing it is a decision for hamed (SAFETY-RESIDUALS.md, 2026-10-20,
+#        step 8, review 3).
+#   (18) A stop's head 106r is stamped before it leaves: a report it causes pairs with it.
+#   (19) Static: Get-ZLogStamp only reads; each stamp is read before its frame is sent, and logged after;
+#        Find-Code matches code and never a comment.
 #
 # WARNING A green run shows the server's code does what it intends on loopback. It does not show that
 # a board sends to this PC, that the vendor's software is closed on the machine, or that a report
@@ -102,12 +115,26 @@ $headCfg.nozzle_count = 8
 $script:frames = New-Object System.Collections.ArrayList
 $script:headSendOk = $true
 $script:onReset = $null
+# $replyTo, when set, names a head frame that the stub board answers AT ONCE: $replyText is sent from the
+# head's address, and the stub returns only once the listener has taken it in, so the report arrives after
+# the frame was handed to the network and before the server's call returns (checks (17) and (18)).
+$script:replyTo = $null
+$script:replyText = ""
+# $headFailCmds names head frames that do not leave this PC (checks (17d) and (17e)); the others go as headSendOk says.
+$script:headFailCmds = @()
 function Send-Head-Udp([string]$cmd) {
     [void]$script:frames.Add("HEAD:" + $cmd)
     if ($cmd -eq '101w' -and $null -ne $script:onReset) { & $script:onReset }
-    return $script:headSendOk
+    $ok = [bool]$script:headSendOk
+    if (@($script:headFailCmds) -ccontains $cmd) { $ok = $false }
+    if ($ok -and $null -ne $script:replyTo -and $cmd -ceq $script:replyTo) {
+        $before = [long]$boardRx.seq
+        Send-From $HeadIp $script:replyText
+        [void](Wait-Until { [long]$boardRx.seq -gt $before } 2000)
+    }
+    return $ok
 }
-# $gantrySlowMs > 0 holds each gantry frame that long, to tell "stamped when the head's frame left"
+# $gantrySlowMs > 0 holds each gantry frame that long, to tell "stamped just before the head's frame left"
 # from "stamped after the gantry's" in (11).
 $script:gantrySlowMs = 0
 function Send-Gantry-Udp([string]$cmd) { [void]$script:frames.Add("GANTRY:" + $cmd); if ($script:gantrySlowMs -gt 0) { [System.Threading.Thread]::Sleep($script:gantrySlowMs) }; return $true }
@@ -582,7 +609,7 @@ $repA = @($cA.reports | Where-Object { $_.text -eq 'z,111,s' }) | Select-Object 
 Check ($queued -and $stillQueued -and $mvA[0] -eq "" -and $mvB[0] -eq "" -and $zt.commands.Count -eq 2 -and $cA.steps -eq 100 -and $cB.steps -eq -50 -and $null -ne $repA -and @($cB.reports).Count -eq 0) "(11) a z,<pulses>,s that arrived after the +100 command and was still queued when the -50 command went out is paired with the +100, and the -50 has none" ("A: " + (($cA.reports | ForEach-Object { $_.text }) -join ',') + "; B: " + (($cB.reports | ForEach-Object { $_.text }) -join ','))
 Check ($null -ne $repA -and [double]$repA.after_ms -ge 0 -and [double]$repA.after_ms -lt 200 -and ([double]$cB.mono_ms - [double]$cA.mono_ms) -ge 200) "(11) ... its after_ms ($(if ($repA) { $repA.after_ms }) ms) is measured from the +100 command and is under the 200 ms before the -50 one"
 
-# A stop's 106r to the head board is in the Z log, stamped when it left and written after every board
+# A stop's 106r to the head board is in the Z log, stamped just before it left and written after every board
 # frame, so a lift's report after a STOP is paired with it, not with the Z move before it (review of step 8).
 Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
@@ -597,7 +624,7 @@ $tS1 = Get-MonoMs
 $script:gantrySlowMs = 0
 $stopZ = @($zLog | Where-Object { $_.cmd -eq '106r' })
 $frameOrder = ($script:frames | Where-Object { $_ -match '106r|101n|102n' }) -join ','
-Check ($stopZ.Count -eq 1 -and $null -eq $stopZ[0].nozzle -and [double]$stopZ[0].mono_ms -ge $tS0 - 1 -and [double]$stopZ[0].mono_ms -le $tS1 - 75 -and $frameOrder -eq 'HEAD:106r,GANTRY:101n,GANTRY:102n,GANTRY:106r') "(11) the stop's head 106r is logged once, stamped when it left ($([Math]::Round([double]$stopZ[0].mono_ms - $tS0, 1)) ms into the stop), before the three slowed gantry frames ($([Math]::Round($tS1 - $tS0, 1)) ms), whose order is unchanged" $frameOrder
+Check ($stopZ.Count -eq 1 -and $null -eq $stopZ[0].nozzle -and [double]$stopZ[0].mono_ms -ge $tS0 - 1 -and [double]$stopZ[0].mono_ms -le $tS1 - 75 -and $frameOrder -eq 'HEAD:106r,GANTRY:101n,GANTRY:102n,GANTRY:106r') "(11) the stop's head 106r is logged once, stamped just before it left ($([Math]::Round([double]$stopZ[0].mono_ms - $tS0, 1)) ms into the stop), before the three slowed gantry frames ($([Math]::Round($tS1 - $tS0, 1)) ms), whose order is unchanged" $frameOrder
 $h0 = N 'head'
 Send-From $HeadIp 'z,333,s'
 [void](Wait-Until { (N 'head') -ge $h0 + 1 })
@@ -743,6 +770,167 @@ $swB.Stop()
 $script:onReset = $null
 Check ($hiC.ok -and $hiC.reset_done -and $hiC.reset_token -ceq 'P' -and @($hiC.homed).Count -eq 8 -and (@($hiC.heard) -join ',') -ceq 'z1,z2,z3,z4,z5,z6,z7,z8,P' -and $swB.Elapsed.TotalSeconds -lt 8) "(15) a head reset whose z1..z8 and P arrive behind 4096 of the gantry's reports still completes ($([Math]::Round($swB.Elapsed.TotalSeconds, 2)) s)" "done=$($hiC.reset_done) homed=$(@($hiC.homed) -join ',') heard=$(@($hiC.heard) -join ',')"
 Drain
+
+# ==========================================================================================
+# (16) The real cap: 4096 per board, and a flood past it
+# ==========================================================================================
+# The defaults, not test caps: 3000 gantry reports queue without a drop; 3000 more drop exactly the 1904 that
+# pass the cap, the oldest first, and the head's five reports sent between the two floods are kept in order.
+Drain
+$boardRx.cap = 4096
+$dG0 = [long]$boardRx.stats.gantry.dropped; $dH0 = [long]$boardRx.stats.head.dropped; $nG0 = N 'gantry'; $nH0 = N 'head'
+for ($i = 0; $i -lt 3000; $i++) { Send-From $GantryIp ("g$i"); if ($i % 50 -eq 49) { [System.Threading.Thread]::Sleep(10) } }
+[void](Wait-Until { (N 'gantry') -ge $nG0 + 3000 } 20000)
+$firstQ = (Peek 'gantry').Count
+$firstDrop = [long]$boardRx.stats.gantry.dropped - $dG0
+for ($k = 1; $k -le 5; $k++) { Send-From $HeadIp ("H$k") }
+[void](Wait-Until { (N 'head') -ge $nH0 + 5 } 5000)
+for ($i = 0; $i -lt 3000; $i++) { Send-From $GantryIp ("G$i"); if ($i % 50 -eq 49) { [System.Threading.Thread]::Sleep(10) } }
+[void](Wait-Until { (N 'gantry') -ge $nG0 + 6000 } 20000)
+$gq16 = Peek 'gantry'
+$hq16 = Peek 'head'
+$dropped16 = [long]$boardRx.stats.gantry.dropped - $dG0
+Check ($firstQ -eq 3000 -and $firstDrop -eq 0) "(16) at the real cap of 4096, 3000 gantry reports queue with none dropped (queued $firstQ, dropped $firstDrop)"
+Check ($gq16.Count -eq 4096 -and $dropped16 -eq 1904 -and $gq16[0].text -ceq 'g1904' -and $gq16[-1].text -ceq 'G2999') "(16) a second 3000 push the queue past 4096: 1904 dropped and counted, the newest 4096 kept, the oldest g1904" ("queued $($gq16.Count), dropped $dropped16, first $($gq16[0].text), last $($gq16[-1].text)")
+Check (([long]$boardRx.stats.head.dropped - $dH0) -eq 0 -and (@($hq16 | ForEach-Object { $_.text }) -join ',') -ceq 'H1,H2,H3,H4,H5') "(16) the head's five reports sent between the floods are kept, in order, and none is dropped: $(@($hq16 | ForEach-Object { $_.text }) -join ',')"
+Drain
+$boardRx.cap = 4096
+
+# ==========================================================================================
+# (17) The Z log is stamped before the frame is sent (plan step 8, review)
+# ==========================================================================================
+# A stub board answers the Z move at once ($script:replyTo): the report reaches the listener before Move-NozzleZ
+# returns. Stamped after the send, the command would be later than its own report and the report would pair
+# with the Z move before it, which is what check (17a) would catch.
+Drain
+$zLog.Clear(); $zLogUnpaired = [long]0
+$machineState.z_homed = $true; $machineState.z_unhomed = @()
+$machineState.z_heights["z_3"] = 500
+[void](Move-NozzleZ 3 -100)
+$zFrame100 = { param([int]$steps) return ("00" + ($steps * $headCfg.z_down_sign) + $nozzleLetters[3].ToUpper()) }
+$script:replyTo = (& $zFrame100 100)
+$script:replyText = 'z,444,s'
+$mvR = @(Move-NozzleZ 3 100)
+$script:replyTo = $null
+Update-BoardReports
+$zr = Get-ZLog
+$cR = $zr.commands[0]; $cPrev = $zr.commands[1]
+$rr = @($cR.reports | Where-Object { $_.text -eq 'z,444,s' })
+Check ($mvR[0] -eq "" -and $zr.commands.Count -eq 2 -and $cR.steps -eq 100 -and $rr.Count -eq 1 -and @($cPrev.reports).Count -eq 0 -and $zr.unpaired -eq 0) "(17a) a report the Z move causes, taken in before Move-NozzleZ returns, pairs with that move, not with the one before it" ("commands=$($zr.commands.Count) newest=$($cR.steps) newest reports=$(@($cR.reports | ForEach-Object { $_.text }) -join ',') previous reports=$(@($cPrev.reports).Count) unpaired=$($zr.unpaired)")
+Check ($rr.Count -eq 1 -and [long]$rr[0].seq -gt [long]$cR.seq -and [double]$rr[0].after_ms -ge 0) "(17a) ... the report's number is above the move's, so it arrived after the frame was sent, and its after_ms is not negative" ("report seq $(if ($rr.Count) { $rr[0].seq }), move seq $($cR.seq), after_ms $(if ($rr.Count) { $rr[0].after_ms })")
+
+# The head reset's 101w: logged once it was handed to the network, stamped before it, so a report it causes pairs with it.
+Drain
+$zLog.Clear(); $zLogUnpaired = [long]0
+$script:replyTo = '101w'
+$script:replyText = 'z,777,s'
+$hiR = Invoke-HeadInit 0.3
+$script:replyTo = $null
+Update-BoardReports
+$zw = Get-ZLog
+$c101 = @($zw.commands | Where-Object { $_.cmd -eq '101w' }) | Select-Object -First 1
+$rep101 = @($c101.reports | Where-Object { $_.text -eq 'z,777,s' }) | Select-Object -First 1
+Check ($null -ne $c101 -and $null -ne $rep101 -and [long]$rep101.seq -gt [long]$c101.seq -and [double]$rep101.after_ms -ge 0) "(17b) a report the 101w causes pairs with the 101w, with a larger number: the reset's 101w is stamped before it leaves" ("101w seq $(if ($c101) { $c101.seq }), report seq $(if ($rep101) { $rep101.seq })")
+
+# The lifts' state as one line, for the checks that a refused command leaves it as it was (review 3).
+function Get-ZState {
+    $zh = @(); foreach ($k in @($machineState.z_heights.Keys | Sort-Object)) { $zh += ("$k=" + $machineState.z_heights[$k]) }
+    return ("homed=" + $machineState.z_homed + " unhomed=" + (@($machineState.z_unhomed) -join ",") + " heights=" + ($zh -join ";"))
+}
+# A 101w this PC could not send: not logged, the wait is kept, and the reset is not ok (however the board is heard).
+# Nothing about the lifts is written by it either (review 3): the state is set before each call and checked after.
+Drain
+$zLog.Clear(); $zLogUnpaired = [long]0
+$script:frames.Clear()
+$machineState.z_homed = $true; $machineState.z_unhomed = @(); $machineState.z_heights["z_1"] = 300
+$zs17n = Get-ZState
+$script:headSendOk = $false
+$sw17 = [System.Diagnostics.Stopwatch]::StartNew()
+$hiN = Invoke-HeadInit 0.4
+$sw17.Stop()
+$script:headSendOk = $true
+$n101 = @($zLog | Where-Object { $_.cmd -eq '101w' }).Count
+Check ($hiN.ok -eq $false -and $hiN.code -eq 'head_reset_not_sent' -and $hiN.msg -like "*The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset.*" -and $n101 -eq 0 -and ($script:frames -contains 'HEAD:101w') -and $sw17.Elapsed.TotalSeconds -ge 0.35) "(17c) a 101w this PC could not send is not logged, the reset is not ok, carries its code and says why, and it waits its time as before ($([Math]::Round($sw17.Elapsed.TotalSeconds, 2)) s)" ("ok=$($hiN.ok) code=$($hiN.code) logged=$n101 msg=$($hiN.msg)")
+Check ((Get-ZState) -eq $zs17n) "(17c) ... and with nothing heard, the lifts' state is left as it was (homed, unhomed and heights)" ("before: $zs17n | after: $(Get-ZState)")
+$machineState.z_homed = $false; $machineState.z_unhomed = @(1..8); $machineState.z_heights["z_1"] = 300
+$zs17u = Get-ZState
+$script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; Send-From $HeadIp 'P' }
+$script:headSendOk = $false
+$hiU = Invoke-HeadInit 3
+$script:headSendOk = $true
+$script:onReset = $null
+Check ($hiU.ok -eq $false -and $hiU.code -eq 'head_reset_not_sent' -and $hiU.reset_done -and @($hiU.homed).Count -eq 8 -and $hiU.msg -like "Head reset NOT done.*did not leave this PC*") "(17c) ... and even when the head's own z1..z8 and P are heard in that wait, the reset is not ok: it was not run" ("ok=$($hiU.ok) done=$($hiU.reset_done) homed=$(@($hiU.homed).Count) msg=$($hiU.msg)")
+Check ((Get-ZState) -eq $zs17u) "(17c) ... and when they are heard, the lifts' state is still as it was: nothing homed, nozzle 1 at 300 steps (a late z1..z8 is no answer to a reset that did not run)" ("before: $zs17u | after: $(Get-ZState)")
+
+# (17e) A parameter frame this PC could not send is named in the reset's message, and the reset still runs as before.
+# (The refusal decision is a behaviour decision not taken here: SAFETY-RESIDUALS.md, 2026-10-20, Deviations.)
+Drain
+$zLog.Clear(); $zLogUnpaired = [long]0
+$script:frames.Clear()
+$script:headFailCmds = @('61100p')
+$script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; Send-From $HeadIp 'P' }
+$hiP = Invoke-HeadInit 3
+$script:onReset = $null
+$script:headFailCmds = @()
+Check ($hiP.ok -eq $true -and $hiP.msg -like "*Frames of the parameter set that did NOT leave this PC: 61100p.*" -and ($script:frames -contains 'HEAD:101w') -and ($script:frames -contains 'HEAD:61100p')) "(17e) a parameter frame this PC could not send is named in the reset's message, and the reset still runs (ok, its 101w sent)" ("ok=$($hiP.ok) msg=$($hiP.msg)")
+Drain
+
+# ==========================================================================================
+# (18) A stop's 106r is stamped before it leaves (plan step 8, review)
+# ==========================================================================================
+Drain
+$zLog.Clear(); $zLogUnpaired = [long]0
+$machineState.z_homed = $true; $machineState.z_unhomed = @()
+$machineState.z_heights["z_3"] = 300
+[void](Move-NozzleZ 3 50)
+$script:replyTo = '106r'
+$script:replyText = 'z,888,s'
+Send-StopBoardFrames (New-StopRecord)
+$script:replyTo = $null
+Update-BoardReports
+$zs18 = Get-ZLog
+$cS = $zs18.commands[0]
+$repS = @($cS.reports | Where-Object { $_.text -eq 'z,888,s' })
+Check ($cS.cmd -eq '106r' -and $repS.Count -eq 1 -and [long]$repS[0].seq -gt [long]$cS.seq -and $zs18.commands[1].cmd -ne '106r' -and @($zs18.commands[1].reports).Count -eq 0) "(18) a head report the stop's 106r causes, taken in before the stop returns, pairs with the 106r, and its number is above the 106r's, not with the Z move before it" ("newest=$($cS.cmd) reports=$(@($cS.reports | ForEach-Object { $_.text }) -join ',') seq 106r $($cS.seq)")
+Drain
+
+# ==========================================================================================
+# (19) Static: each stamp is read before its frame is sent, and the stamp reads nothing else
+# ==========================================================================================
+$zsFn = (@($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Get-ZLogStamp' }) | Select-Object -First 1).Extent.Text
+$mvFn = (@($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Move-NozzleZ' }) | Select-Object -First 1).Extent.Text
+$initFn = (@($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Invoke-HeadInit' }) | Select-Object -First 1).Extent.Text
+$stopFn = (@($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq 'Send-StopBoardFrames' }) | Select-Object -First 1).Extent.Text
+# The function's text with every comment blanked, character for character, so that positions still line up
+# with the text and a comment that names a pattern cannot match it (review 3). Parsed, not guessed at.
+function Get-CodeText([string]$text) {
+    $errs = $null; $toks = $null
+    [void][System.Management.Automation.Language.Parser]::ParseInput($text, [ref]$toks, [ref]$errs)
+    $chars = $text.ToCharArray()
+    foreach ($t in $toks) {
+        if ($t.Kind -eq [System.Management.Automation.Language.TokenKind]::Comment) {
+            for ($i = $t.Extent.StartOffset; $i -lt $t.Extent.EndOffset; $i++) { $chars[$i] = [char]' ' }
+        }
+    }
+    return -join $chars
+}
+# Positions of CODE, not comments: the first match of each pattern in a function's text, or -1.
+function Find-Code([string]$text, [string]$pattern) {
+    $m = [regex]::Match((Get-CodeText $text), $pattern)
+    if ($m.Success) { return $m.Index }
+    return -1
+}
+Check ($zsFn -and (Get-CodeText $zsFn) -notmatch 'Send-|Write-Journal|Add-ZLogCommand|\.Add\(|Set-|Out-|Write-') "(19) Get-ZLogStamp only reads the listener's clock and number; it sends, journals and writes nothing"
+$fcSelf1 = Find-Code '# $zStamp = Get-ZLogStamp' '\$zStamp = Get-ZLogStamp'
+$fcSelf2 = Find-Code '$zStamp = Get-ZLogStamp' '\$zStamp = Get-ZLogStamp'
+Check ($fcSelf1 -eq -1 -and $fcSelf2 -eq 0) "(19) Find-Code finds a pattern in code and never in a comment that names it" "comment=$fcSelf1 code=$fcSelf2"
+$a = Find-Code $mvFn '\$zStamp = Get-ZLogStamp'; $b = Find-Code $mvFn 'Send-Head-Udp \$zFrame'; $c = Find-Code $mvFn 'Add-ZLogCommand \$noz \$steps'
+Check ($a -ge 0 -and $b -gt $a -and $c -gt $b) "(19) Move-NozzleZ reads its stamp before the Z frame is sent, and logs the command after it" "stamp at $a, send at $b, log at $c"
+$a = Find-Code $initFn '\$zStamp101 = Get-ZLogStamp'; $b = Find-Code $initFn '\$sent101w = \[bool\]\(Send-Head-Udp "101w"\)'; $c = Find-Code $initFn 'Add-ZLogCommand \$null \$null \$null "101w" \$zStamp101'
+Check ($a -ge 0 -and $b -gt $a -and $c -gt $b) "(19) Invoke-HeadInit reads the 101w's stamp before the 101w is sent, and logs it only after" "stamp at $a, send at $b, log at $c"
+$a = Find-Code $stopFn '\$headStopAt = Get-ZLogStamp'; $b = Find-Code $stopFn '\$headStop = \[bool\]\(Send-StopFrame \$rec "head" "106r"\)'
+$c = Find-Code $stopFn '(?m)^\s*if \(-not \$headStop\) \{ \$headStopAt = \$null \}'; $d = Find-Code $stopFn 'Add-ZLogCommand \$null \$null \$null "106r" \$headStopAt'
+Check ($a -ge 0 -and $b -gt $a -and $c -gt $b -and $d -gt $c) "(19) the stop reads the 106r's stamp before its head frame is sent, clears it when that frame did not leave, and logs it after the last frame" "stamp at $a, send at $b, clear at $c, log at $d"
 
 # ==========================================================================================
 # (14) The server's own shutdown statements

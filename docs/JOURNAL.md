@@ -319,7 +319,7 @@ kept here so that their own text stays as it was:
 - *What the server records*, the `frames_sent` bullet: the order is the stop core's, the board
   frames first and then the ZMC's, and the homing watch's own `RAPIDSTOP(2)` is gone.
 
-The vendor boards' reports (production-cycle plan step 8, `CLASSIFIER_VERSION` 6). The server
+The vendor boards' reports (production-cycle plan step 8, `CLASSIFIER_VERSION` 6; 7 after review 2; 8 after review 3). The server
 listens on UDP 6666 from start-up, in a runspace of its own, and takes in what the boards report
 at every pass of its main loop. Two kinds and one cause come with it.
 
@@ -353,6 +353,13 @@ at every pass of its main loop. Two kinds and one cause come with it.
   moved …`: the drives are on, and the text says so); all three are this one cause. Its rule comes
   before `nozzle_down`'s, whose `Reset stopped before …` texts are about a nozzle left down, and its
   `Reset armed the machine, then stopped` is not `arm_not_taken`'s `Reset armed the machine but …`.
+- A head reset whose `101w` did not leave this PC is not ok, and its result says so, with the code
+  `head_reset_not_sent` (`Head reset NOT done. The reset command 101w did not leave this PC …`). That text is
+  recorded under `head_link`, the cause a command the head board did not receive already has
+  (`CLASSIFIER_VERSION` 8, production-cycle plan step 8, reviews 2 and 3). A Z move whose frame did not leave
+  is still answered as sent, and its height is still recorded; that is open for hamed (`docs/SAFETY-RESIDUALS.md`, step 8,
+  review 3). A `101w` that did leave is logged in the Z log (`docs/udp-protocol.md` §10.40),
+  not here.
 
 ⚠ A report is what a board **said**, never proof that anything moved: the vendor boards acknowledge
 nothing, a datagram can be lost on the wire unseen, and the attribution is by source address
@@ -370,8 +377,11 @@ own text stays as it was:
   ended it, `""` when neither came), `heard` (every report from the head's address the reset read,
   in the order read, 64 kept), `heard_extra` (how many more), `since_seq` (the listener's datagram
   number the reset started after) and `code` (`board_reports_unbound` when the head reset refused
-  because UDP 6666 was not heard, else empty). Recorded, never acted on: they are there so that the
-  first head reset on the machine says which token answers `101w` (`docs/udp-protocol.md` §10.39).
+  because UDP 6666 was not heard, `head_reset_not_sent` when its `101w` did not leave this PC, else empty).
+  `ok` is false also when the reset's `101w` was not handed to the network; the row's message then begins
+  `Head reset NOT done.` (plan step 8, review). Recorded, never acted on: they are
+  there so that the first head reset on the machine says which token answers `101w`
+  (`docs/udp-protocol.md` §10.39).
 - *What the server records*, **Health**: `/api/status` also carries `boards`, the listener's state
   (`bound`, `problem`, `bind_error`, `dropped`, each board's count, age, rate, last word and
   `restarted_at`, the foreign senders, and the motion tokens with `acted_on` = false).

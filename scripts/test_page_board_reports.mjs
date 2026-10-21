@@ -222,6 +222,21 @@ await settle();
 const toast = String(el('refusalToast').textContent || '');
 report('a refused head reset shows its code\'s Persian in the toast, naming its own button', toast.includes(refusalFa.head_reset_unbound) && toast.includes('«⌂ ریست هد»') && toast.includes(msgUnbound), toast);
 
+// Plan step 8, review 3: a head reset whose 101w did not leave this PC has its own Persian, by code and by text, and
+// that Persian names this PC's link, not a board that was silent (the head board was never asked).
+const notSentMsg = "Head reset NOT done. The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset. Nothing the head board reported in this wait is taken for that reset's answer.";
+const notSentFa = refusalFa.head_reset_not_sent || '';
+report('head_reset_not_sent says the reset did not leave this PC, that the nozzles\' heights are unchanged, and does not blame the board\'s silence',
+  /101w/.test(notSentFa) && /ریست هد انجام نشد/.test(notSentFa) && /تغییر نکرد/.test(notSentFa) && /192\.168\.2\.116/.test(notSentFa) && !/گزارش نکرد/.test(notSentFa), notSentFa);
+report('a 101w that did not leave is given its own Persian by its code, and by its text alone',
+  page(`translateRefusal(${JSON.stringify(notSentMsg)}, 'head_reset_not_sent')`).startsWith(notSentFa)
+  && page(`translateRefusal(${JSON.stringify(notSentMsg)})`).startsWith(notSentFa));
+answers.set('/api/head/z-home', Object.assign({}, statusBase, { error: notSentMsg, code: 'head_reset_not_sent' }));
+await page("api('/api/head/z-home')");
+await settle();
+const toastNotSent = String(el('refusalToast').textContent || '');
+report('a head reset whose 101w did not leave shows that Persian in the toast, with the English in brackets', toastNotSent.includes(notSentFa) && toastNotSent.includes(notSentMsg), toastNotSent);
+
 // ------------------------------------ the banner ------------------------------------
 const HOSTILE = '<img src=x onerror="alert(1)">&\'';
 const bar = el('boardRxBar');

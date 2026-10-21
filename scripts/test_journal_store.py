@@ -833,7 +833,8 @@ sample = {"Machine is DISARMED - arm first": "arm_gate", "ZMC not connected": "z
           "Nozzle down: 3 (5 mm) - raise it before moving the gantry more than 2 mm": "nozzle_down",
           "Calibration file unreadable - not replaced; there is no nozzle-calibration.json.bak to go back to": "calib_file",
           "The head reset cannot hear the boards' reports: UDP 1 is not bound on this PC (1). Nothing was sent to the head board.": "board_reports_unbound",
-          "Something nobody wrote yet": "refusal_other"}
+          "Head reset NOT done. The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset. Nothing the head board reported in this wait is taken for that reset's answer.": "head_link",
+          "The head board did not report its reset within 30 s (is 192.168.2.106 on Ethernet 2?). The reset command 101w did not leave this PC (no reason was given), so the head board was not asked to reset.": "head_link",          "Something nobody wrote yet": "refusal_other"}
 got = {t: js.classify_refusal(t) for t in sample}
 check("the refusal groups are the ones meant, and an unknown text keeps refusal_other", got == sample,
       {t: c for t, c in got.items() if sample[t] != c})
@@ -952,10 +953,11 @@ check("... a zmc.* row after the stop it entered stays a warning, out of v_stop"
 conn.execute("UPDATE event SET cause='other', fault_code=NULL WHERE boot=? AND kind='safe_state'", (K,))
 conn.execute("UPDATE meta SET value='4' WHERE key='classifier_version'")
 js.reclassify(conn)
-# Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6.
+# Version 5 was step 5's; step 8 (the board_reports_unbound rule) made it 6; step 8's review 2 (the head reset's
+# "NOT done" text under head_link) made it 7; review 3 (the phrase under head_link wherever it stands) made it 8.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 6)
+      and js.CLASSIFIER_VERSION == 8)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1035,7 +1037,7 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "6", changed8)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "8", changed8)
 conn.close()
 
 # ==========================================================================================

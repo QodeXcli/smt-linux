@@ -2446,11 +2446,15 @@ reviewed before it was committed, and the faults that review found are fixed her
   `heard` (every report from the head's address it read, in order, 64 kept) and `since_seq`.
   `GET /api/board-reports` carries `recent.head` and `recent.gantry`, each board's newest 64 reports with
   `seq`, `mono_ms`, `utc`, `ip`, `port`, `kind` and `text`, oldest first.
-- **The Z log** (`GET /api/head/z-log`): each Z frame `Move-NozzleZ` sent, the head reset's `101w`, and
-  (*review*) each stop's `106r` that left for the head board, stamped when it left and written after the stop's
-  last board frame so that it delays none of them; the head's `z,<pulses>,s` and `D` reports are paired with the
-  newest command sent before each **arrived**, by the listener's time stamp, so a report taken in later is still
-  paired by when it came, and a lift's report after a STOP is paired with the `106r`. Nothing is decided from it.
+- **The Z log** (`GET /api/head/z-log`): each Z frame `Move-NozzleZ` handed to the network, the head reset's `101w`
+  when it was, and (*review*) each stop's `106r` that was, each stamped with a time and a datagram number read
+  just **before** its frame is sent (`Get-ZLogStamp`; *review 2*, see the 2026-10-20 entry at the end of this file),
+  and a stop's `106r` written after the stop's last board frame so that it delays none of them. A frame that was not
+  handed to the network is not logged. The head's `z,<pulses>,s` and `D` reports are paired with the newest command
+  whose stamp is earlier than each one's **arrival**, by the listener's time stamp, so a report taken in later is
+  still paired by when it came, and a lift's report after a STOP is paired with the `106r`. Nothing is decided from it.
+  (*review 1* stamped each command after its send. A report the frame caused could then sort before its own command,
+  and that is what *review 2* closes.)
 
 ### A safety-relevant change: Reset and the homing route refuse before anything moves while 6666 is not heard
 - `/api/datum/reset` refuses before the arm (nothing is enabled, nothing moves) with `Reset stopped before
@@ -2506,9 +2510,17 @@ continuously. What remains:
 - **The journal's records are rate-limited**: one per sender and kind every 10 s, the rest counted in the next
   record's `suppressed`; the listener's own changes one a second, postponed and never dropped, and a port that
   flaps faster shows as `bind_tries`. The status counts everything.
-- This is not a safety function, and it does not read or change the stop path, except that a stop's `106r` to
-  the head board is now written to the Z log after the stop's last board frame, which delays no frame. The
-  E-stop is still single-channel and needs a person. There is no external device monitoring (EDM), no guard
+- ⚠ **A head reset whose `101w` did not leave this PC still waits its timeout** (30 s here, as before), and then
+  refuses (*review 3*). The wait is kept, because the homing route's sweep and a STOP's wait follow from its length.
+  The refusal comes after the wait, whatever the head is heard to say in it, and the reset writes no lift state
+  (*review 3*). The homing route then goes on to its gantry sweep, as it does after any head reset that did not run
+  or did not report, unless the nozzle-travel check finds a nozzle this server sent down. The code at the homing
+  route says that is deliberate ("as before"). It is recorded here because the sweep does not wait for the head to
+  say it homed, and this entry does not change it.
+- This is not a safety function. The stop path is changed in one way only (*review 2*): a stop's `106r` to the head
+  board is stamped with two reads made just before that frame is sent, and written to the Z log after the stop's
+  last board frame, which delays no frame; a 106r that did not leave is not logged. The E-stop is still
+  single-channel and needs a person. There is no external device monitoring (EDM), no guard
   interlock, and no travel limit enforced by a controller or drive. Racking (Y1 against Y2) is undetected. The
   vendor boards acknowledge nothing. The effect of `106r` on a Z lift is unproven, so no software stop is known to
   reach the head board's Z lifts or rotations.
@@ -2522,13 +2534,14 @@ is listed in `/mnt/project-files/production-cycle/plan-fa.md`. Nothing in this e
 none of it has run under Windows PowerShell 5.1.
 
 ### Tests
-`scripts/test_board_reports.ps1` (rewritten to the plan's list, 90 checks, with the real functions, the real
+`scripts/test_board_reports.ps1` (rewritten to the plan's list, 107 checks, with the real functions, the real
 worker and the real start and stop statements, on loopback with senders bound to 127.0.0.2, 127.0.0.3 and
 127.0.0.9): a parser table for every inbound word in `docs/commands.md`; the bind with no address reuse;
 attribution; the stream and the heartbeats never queued; the real `Invoke-HeadInit` homing 8 nozzles from `z1`…`z8`
 and `P` fired from the head's address, with its `reset_token`, `heard` and `head.reset` row; a `p` from the gantry's
 address not completing it; `KK`, `by` and `bc` causing zero outbound frames; a 3000-datagram flood dropping 2000 at a
-cap of 1000 without evicting the head's five reports; a bind conflict giving `bound=false`, `port_held`, the head
+cap of 1000 without evicting the head's five reports, and at the real cap of 4096 a 3000-report push queued with none
+dropped and a second one dropping 1904 (*review 2*); a bind conflict giving `bound=false`, `port_held`, the head
 reset refused before any frame, `/api/head/z-home` answering `head_reset_unbound`, and the port taken once freed,
 with its `listener_bound` row written although the bind came inside the one-second gate after the failure's row
 (22 ms after it in one run; *review*); the status, the journal rows and their rate limit; the Z log, with a report still queued when a second
@@ -2541,6 +2554,16 @@ arrive behind 4096 of the gantry's reports still completing (*review*); the serv
 Ten mutants of the server were run against it and each failed it: pairing by drain order, a time stamp taken at the
 drain, an unbounded take, the listener's state moved on an unwritten row, the `106r` stamped after the gantry
 frames, no `106r` entry, no `reset_token`, the stalled wording, no `recent`, and no `head_reset_unbound`.
+In review 2 the Z log's stamps and the unsent `101w` gained checks (16), (17a) to (19): a report the Z move causes,
+taken in before `Move-NozzleZ` returns, pairs with that move (17a); a report the `101w` causes pairs with it (17b); a
+`101w` this PC could not send is not logged, the reset is not ok and says why, and it waits its time, even when the
+head's own `z1`…`z8` and `P` are heard in that wait (17c); a head report the stop's `106r` causes pairs with the `106r`
+(18); and each stamp is read before its frame and each record written after it (19). Four mutants were then written as
+copies of the server, kept outside the repository, and each failed at the intended check: the `Move-NozzleZ` stamp read
+after the send (fails 17a twice and 19); the `101w` logged though it did not leave (fails 17c's first check, with
+`logged=1`, and its second, because the mutant's `else`, which gives the reason, is then never reached); the `106r`
+stamp read after the send (fails 18 and 19); and an unsent reset able to come out ok (fails 17c's second check only,
+since the timeout path already returns not ok when nothing is heard).
 `scripts/test_homing_sim.ps1` has six step-8 cases: Reset refused before anything moves; refused before the arm
 while disarmed; the port lost between the route's check and the head reset (no sweep, the datum cleared and
 said so); and (*review*) the port lost after Reset's own arm, at the homing route's check and at the head reset's
@@ -2549,7 +2572,36 @@ machine (not reported as armed by Reset). `scripts/test_page_board_reports.mjs` 
 can answer with has its Persian, the banner's sentence, `esc()` on hostile text, the refusal's code reaching the
 toast, and (*review*) the armed and head-reset Persian, their text fallbacks, and the card's EDM term.
 `scripts/test_journal_store.py` checks the new kinds, the cause and its rule (with the armed and stalled texts),
-and a reclassification from version 5. Not run under Windows PowerShell 5.1. Not tested against a real board.
+and a reclassification from version 5 (to version 7 after review 2, when the head reset's "NOT done" text joined
+`head_link`). Not run under Windows PowerShell 5.1. Not tested against a real board.
+
+### Deviations from the plan
+Where the built step differs from the plan for step 8, and why:
+- **One queue per board, not one.** The plan has a single queue of 4096. The head's and the gantry's reports are queued
+  separately, each 4096 deep, so one board's flood cannot evict the other's reports. Each board's drops are counted on
+  its own.
+- **The bind is retried.** The plan binds once at start. While the port is held the listener tries again every second,
+  so the port is taken within about a second of being freed and the server need not be restarted.
+- **Every board's heartbeat is counted, not only the gantry's.** The plan names the gantry's `t`. Any board's `t` is
+  counted and never queued.
+- **The Z log stamps before the send, and logs two more kinds of command.** The plan records each Z move with its
+  `mono_ms`. Here each record carries a stamp read before the frame is handed to the network (`Get-ZLogStamp`: the
+  listener's clock and its last datagram's number). The head reset's `101w` and each stop's `106r` are logged as well,
+  each only when it was handed to the network. The plan names neither. Nothing is decided from either.
+- **Pairing is by arrival, not by the last command.** The plan pairs each `z,<pulses>,s` and `D` with the last Z command.
+  Here each is paired with the newest command whose stamp is earlier than the report's arrival, by the listener's clock,
+  so a report taken in later is still paired by when it came.
+- **`bc` is a board report, not a motion token.** The plan names `board.motion_token` for `KK` and `by` and
+  `board.report` for the other non-stream kinds. `bc` is one of the latter, and is recorded as such and never acted on.
+- **A take is bounded.** The plan does not limit how much of the queue one read takes. Here one take is at most 256
+  reports, oldest first across both boards, so a STOP waits for at most one batch.
+- **The flood test also runs at the real cap.** The plan's flood check counts drops at the cap. The test runs the flood
+  at a cap of 1000, where 2000 drops are visible, and checks the real cap of 4096 separately (16).
+- **A parameter frame that did not leave is named, not refused.** The reset sends the vendor's eight parameter frames
+  and eight nozzle-output frames before its `101w`, as it always did. A frame that did not leave this PC is now named
+  in the reset's message (`Frames of the parameter set that did NOT leave this PC: …`), and the reset still runs and
+  can come out ok. The plan does not say this. Refusing a reset whose parameters did not all leave, before its `101w`,
+  is a behaviour decision for hamed. It is not taken here (*review 3*, and the entry below).
 
 ### Superseded
 The entry above said the following, which no longer holds:
@@ -2576,3 +2628,98 @@ The entry above said the following, which no longer holds:
   datagrams drops the 7 oldest and keeps the newest 5; nothing listening does not throw; the status.
   `scripts/test_homing_sim.ps1` stubs the listener so the simulation does not bind 6666." Replaced by the tests
   above.
+
+## 2026-10-20 (step 8, review 3) — the Z log's stamps are read before each frame; a 101w that did not leave this PC is refused and writes no lift state; an unsent Z move is still answered as sent (open for hamed)
+
+**What changed.**
+- `Get-ZLogStamp` reads two numbers, the listener's clock and the number of its last datagram, and sends nothing. It is
+  read just before the frame is handed to the network, in each of the three places that log a command: `Move-NozzleZ`
+  (each Z frame), `Invoke-HeadInit` (the head reset's `101w`) and `Send-StopBoardFrames` (the head's `106r`). The record
+  keeps that stamp. Read after the send, as the correction above had it, a report the frame caused could be numbered
+  before its own command and sort ahead of it.
+- A command is logged only when it was handed to the network. The `101w` was logged before this whether or not it left;
+  now it is logged only when it did. The stop's `106r` is logged only when it did, as the correction above also says.
+- **Not changed, and open for hamed: a Z move whose frame did not leave this PC is still answered as sent, and its
+  height is still recorded.** That is the behaviour at HEAD `23e5263`, and `scripts/test_event_log.ps1` (Move-NozzleZ,
+  "a frame not sent") locks it. The Z log records no such move, since its frame did not leave. The comment above the
+  send in `Move-NozzleZ` says a height the board never received is not recorded: that holds for the check before the
+  send, and not for a failure in the send itself. The comment now says so, with a ⚠. See *Decisions for hamed* below.
+- **A head reset whose `101w` did not leave this PC is not ok, and writes no lift state.** Its message is `Head reset
+  NOT done. The reset command 101w did not leave this PC (<reason>), so the head board was not asked to reset. Nothing
+  the head board reported in this wait is taken for that reset's answer.` It is given after the wait whether or not the
+  board is heard to say anything in it, so one cause has one message. The timeout's own message (`The head board did
+  not report its reset within 30 s …`) is for a `101w` that did leave. Before this, a reset in which `z1`…`z8` and `P`
+  were heard came out ok and marked each lift it heard homed, at the top. Its result still shows what was heard, in
+  `homed`, `reset_done` and `heard`, and carries `code` `head_reset_not_sent`.
+- **A parameter frame that did not leave is named, not refused.** Each of the reset's eight parameter frames and eight
+  nozzle-output frames is now checked. One that did not leave is named in the reset's message, and the reset still runs.
+  Whether it should be refused is a behaviour decision for hamed (see *Deviations from the plan* in the correction above).
+- The page shows the reset's refusal in Persian: `REFUSAL_CODE_FA.head_reset_not_sent` for the code, and a text rule
+  for an answer without its code. The Z move's refusal uses the Persian that `Head board command not delivered` already
+  has. Both are shown in the toast, which writes text and not HTML.
+- That message is recorded under `head_link`, the cause a command the head board did not receive already has
+  (`journal_store.py`, `CLASSIFIER_VERSION` 8). The phrase `The reset command 101w did not leave this PC` now matches
+  wherever it stands in a message, and the Z move's refusal shares the existing prefix. A second message for the same
+  cause had been classified `head_state`; the server no longer produces it, and the phrase rule keeps it `head_link` if
+  it ever returns. Without the rule, `scripts/test_journal_store.py` finds an unclassified text and fails, which is
+  what it is for.
+
+**Why.** The review of the correction above found faults in the reset. A reset whose `101w` did not leave came out ok
+and, when the head was heard, marked the lifts it heard homed. A reset that did not run must not look as if it ran, and
+a refused command must not change the state that the travel check and the Z move read. The same review found the
+unsent Z move (below), which is the same kind of fault in the Z move; it is left for hamed, because the fix changes an
+answer that an existing test locks. The rest: the parameter frames' results were discarded; the page had no Persian for
+the reset's refusal; one cause had two messages; and the tests did not check the lifts' state, so they passed on the
+reset fault.
+
+**What did not change, on purpose.**
+- The head reset still waits as long as it did: up to 30 s, and it ends early only once the head's `P` (or `p`) is
+  heard, and then when all eight nozzles have reported `z<n>` or three seconds have passed. The homing route's sweep, and how long a STOP can wait before it, follow from that wait. It is left alone and
+  recorded as a residual below.
+- A stop sends the same frames in the same order. Two in-process reads, which send nothing, come before the head's
+  `106r`, and the Z-log record for it is written after the stop's last board frame.
+
+### Residuals, as built
+- ⚠ **The E-stop is single-channel and needs a person.** Nothing stops this machine automatically except software that
+  may itself have failed.
+- ⚠ **There is no external device monitoring (EDM), no guard interlock, and no travel limit enforced by a controller or
+  a drive.**
+- ⚠ **Racking (Y1 against Y2) is undetected.**
+- ⚠ **The vendor boards acknowledge nothing.** `P` does not prove a move. `z,<pulses>,s` names no nozzle, so the Z log's
+  pairing is a guess whenever two Z commands are close together. Nothing is decided from it.
+- ⚠ **The effect of `106r` on a Z lift is unproven.** No software stop is known to reach the head board's Z lifts or
+  rotations.
+- ⚠ **A head reset whose `101w` did not leave still waits its timeout** (30 s here) and then refuses. The homing route
+  then goes on to its gantry sweep, as it does after any head reset that did not run or did not report, unless the
+  nozzle-travel check finds a nozzle this server sent down. Unchanged here: the timing is the homing route's.
+- ⚠ **A parameter frame that did not leave does not stop the reset.** It is named in the reset's message, and nothing
+  else. Whether the reset should be refused instead is open, for hamed.
+- ⚠ **A Z move whose frame did not leave this PC is still answered as sent, and its height is still recorded.** So a
+  lift the board was never sent for can read as moved, and an unsent up-move can let the travel check pass a gantry
+  move while the nozzle is down. Pre-existing at HEAD `23e5263`. Open for hamed (see *Decisions for hamed* below).
+- ⚠ **Port 6666 is one socket.** While another program holds it, the head reset, `/api/head/z-home`, Reset and the homing
+  route refuse before anything moves.
+- ⚠ **A STOP waits for the batch being taken in**, at most 256 reports.
+- ⚠ **Nothing here has run on the machine or under Windows PowerShell 5.1.**
+
+### Decisions for hamed (not taken here)
+- **A Z move whose frame did not leave this PC.** Today the height is recorded and the call answers `""`. The fix is small:
+  refuse with `Head board command not delivered: the Z frame did not leave this PC (…)` and record nothing. It changes the
+  answer that `scripts/test_event_log.ps1` asserts for "a frame not sent", which locks the current behaviour, so the
+  change needs your decision before that expectation moves. Until then it is a known, pre-existing gap, and the comment
+  above the send in `Move-NozzleZ` says so with a ⚠.
+- **A reset whose parameter frames did not all leave.** The reset still runs and can come out ok, with the frames named
+  in its message. Whether it should be refused before its `101w` is your call.
+
+### Tests
+`scripts/test_board_reports.ps1` has 107 checks, and all pass under pwsh 7 on the build machine. This pass adds two checks
+to (17c), which now also checks the lifts' state before and after both not-sent resets (four checks in all), and (17e),
+which checks that a parameter frame that did not leave is named and the reset still runs. (19) gains a self-check that
+`Find-Code` never matches a comment. Two mutants of the server were run as copies outside the repository, each with one
+fix undone: the state write unguarded (fails both (17c) state checks) and the parameter note dropped (fails (17e)). Each
+failed at the intended check, and the unmutated server passes. The earlier mutants are under *Tests* in the correction
+above. Run on the build machine under pwsh 7, not under Windows PowerShell 5.1: `scripts/run_ps_tests.ps1` passes 16 of 16
+(`test_board_reports.ps1` 107 checks, `test_homing_sim.ps1` 39, `test_stop_during_homing.ps1` 5, `test_page_board_reports.mjs` 44 checks and `test_page_stop.mjs`);
+`scripts/test_journal_store.py` and `scripts/test_journal_service.py` pass on three interpreters. The Python classifier's
+version is 8, from 6 at HEAD: the first pass of this step's review added the `head_link` rule (7), and review 3 added the
+phrase's other position (8).

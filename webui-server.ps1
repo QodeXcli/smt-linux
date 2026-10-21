@@ -1449,7 +1449,9 @@ function Get-BoardRecentReports([string]$board, [int]$n = 64) {
 
 # ---- The Z log (plan step 8): what each lift was told, and what the head board said after it -----
 # Move-NozzleZ adds every Z frame it sent, Invoke-HeadInit its 101w, and the stop core every 106r that
-# left for the head board (Send-StopBoardFrames), as {nozzle, steps, target, cmd, mono_ms}. A
+# left for the head board (Send-StopBoardFrames), as {nozzle, steps, target, cmd, mono_ms, seq}. A
+# command is logged only once its frame was handed to the network, and its stamp (Get-ZLogStamp) is read
+# just before that, so every report it causes has a later time and a larger seq. A
 # z,<pulses>,s or D report from the head address is paired with the newest command sent before it
 # arrived - by time only, because z,<pulses>,s names no nozzle - so a lift's report after a STOP is
 # paired with the 106r, not with the Z move before it. 64 commands are kept, up to 32 reports each
@@ -1471,17 +1473,29 @@ function Get-BoardRxMonoMs {
     return ([System.Diagnostics.Stopwatch]::GetTimestamp() * 1000.0 / [System.Diagnostics.Stopwatch]::Frequency)
 }
 
-# One command in the Z log. $atMono, when given, is when the frame left (Get-BoardRxMonoMs read just
-# after its send); otherwise now. Never throws, and returns nothing.
-function Add-ZLogCommand($nozzle, $steps, $target, [string]$cmd, $atMono = $null) {
+# The stamp a Z-log command carries: the listener's clock and the newest datagram's number, read BEFORE the
+# frame is handed to the network. A report that frame causes arrives after the send, so it has a later
+# clock reading and a larger number than this stamp. Read after the send instead, a report that arrived in
+# between would sort before the command it answers (plan step 8, review). Reads two numbers and sends
+# nothing. Null when the listener's clock cannot be read: the command is then stamped when it is recorded.
+function Get-ZLogStamp {
+    try { return @{ mono = [double](Get-BoardRxMonoMs); seq = [long](Get-BoardRxSeq) } } catch { return $null }
+}
+
+# One command in the Z log, recorded once its frame has been handed to the network: a frame that did not
+# leave is never logged. $stamp is what Get-ZLogStamp read before that send; without one, the command is
+# stamped now. Never throws, and returns nothing.
+function Add-ZLogCommand($nozzle, $steps, $target, [string]$cmd, $stamp = $null) {
     if ($null -eq $script:zLog) { return }
     try {
-        $mono = $atMono
+        $mono = $null; $seq = $null
+        if ($null -ne $stamp) { $mono = $stamp.mono; $seq = $stamp.seq }
         if ($null -eq $mono) { $mono = Get-BoardRxMonoMs }
+        if ($null -eq $seq) { $seq = Get-BoardRxSeq }
         [void]$script:zLog.Add(@{
             nozzle = $nozzle; steps = $steps; target = $target; cmd = $cmd; mono_ms = [Math]::Round([double]$mono, 2)
             utc = [DateTime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", [System.Globalization.CultureInfo]::InvariantCulture)
-            seq = (Get-BoardRxSeq); reports = (New-Object System.Collections.ArrayList); extra = [long]0
+            seq = $seq; reports = (New-Object System.Collections.ArrayList); extra = [long]0
         })
         $max = 64
         if ($script:zLogMax) { $max = [int]$script:zLogMax }
@@ -1518,8 +1532,9 @@ function Get-ZLog {
 
 # Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
 # Returns @{ ok; homed; missing; msg; reset_done; reset_token; heard; heard_extra; since_seq } and,
-# when it refused, code. reset_token is the text that ended the wait as the head's reset_done ("P" or
-# "p"), "" when none came; heard is every head report the reset read, in the order read (64 kept,
+# when it refused, code: board_reports_unbound (UDP 6666 not heard, nothing sent) or head_reset_not_sent (the
+# 101w did not leave this PC; the head board was not asked to reset). reset_token is the text that ended the wait
+# as the head's reset_done ("P" or "p"), "" when none came; heard is every head report the reset read, in the order read (64 kept,
 # heard_extra counts the rest); since_seq is the datagram number it started after. They are there to
 # be read off the result and the head.reset row on the machine (docs/udp-protocol.md section 10.39:
 # which token answers 101w is not established). Nothing is decided from them beyond reset_done.
@@ -1542,10 +1557,27 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     $zf = [Math]::Max(1.0, [Math]::Min(2.0, [double]$motionCfg.z_factor))
     $zHigh = "71" + [int][Math]::Round(300 * $zf) + "p"
     $zAcc = "81" + [int][Math]::Round(100 * $zf) + "p"
-    foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { Send-Head-Udp $f | Out-Null; Start-Sleep -Milliseconds 8 }
-    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { Send-Head-Udp ("00" + $n + "q") | Out-Null; Start-Sleep -Milliseconds 5 }
-    Send-Head-Udp "101w" | Out-Null
-    try { Add-ZLogCommand $null $null $null "101w" } catch { }
+    # Each frame's result is kept. A frame that did not leave this PC is named in the reset's message, and the
+    # reset still runs, as before (plan step 8, review 3). Refusing a reset whose parameters did not all leave is
+    # a behaviour decision not taken here: docs/SAFETY-RESIDUALS.md, 2026-10-20 (step 8, review 3), Deviations.
+    $unsentParams = New-Object System.Collections.ArrayList
+    foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { if (-not (Send-Head-Udp $f)) { [void]$unsentParams.Add($f) }; Start-Sleep -Milliseconds 8 }
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $fq = "00" + $n + "q"; if (-not (Send-Head-Udp $fq)) { [void]$unsentParams.Add($fq) }; Start-Sleep -Milliseconds 5 }
+    $unsentNote = ""
+    if ($unsentParams.Count) { $unsentNote = " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
+    # The reset command. It is logged in the Z log only if it was handed to the network, and the result says
+    # so when it was not. The wait below is unchanged: the homing route's sweep, and how long a STOP can wait
+    # before it, follow from how long this waits (plan step 8, review).
+    $zStamp101 = $null
+    try { $zStamp101 = Get-ZLogStamp } catch { $zStamp101 = $null }
+    $sent101w = [bool](Send-Head-Udp "101w")
+    $notSent101w = ""
+    if ($sent101w) { try { Add-ZLogCommand $null $null $null "101w" $zStamp101 } catch { } }
+    else {
+        $why101 = [string]$script:headUdpError
+        if (-not $why101) { $why101 = "no reason was given" }
+        $notSent101w = " The reset command 101w did not leave this PC (" + $why101 + "), so the head board was not asked to reset."
+    }
     $homed = @{}; $done = $false; $token = ""
     $heard = New-Object System.Collections.ArrayList; $heardExtra = 0
     $w = [System.Diagnostics.Stopwatch]::StartNew(); $iter = 0
@@ -1570,15 +1602,28 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
         if ($done -and ($all -or $w.Elapsed.TotalSeconds -gt 3)) { break }
     }
     $missing = @(); for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if (-not $homed.ContainsKey($n)) { $missing += $n } }
-    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
-    $machineState.z_unhomed = $missing
-    if ($homed.Count -gt 0) { $machineState.z_homed = $true }
+    # The lifts' state is written only by a reset whose 101w left this PC (plan step 8, review 3). A reset that did
+    # not run records nothing about the lifts, whatever the head is heard to report in its wait: a z<n> from an
+    # earlier reset, or a late P, is no answer to this one, and taking it as one would mark every nozzle homed and
+    # at the top while none had moved.
+    if ($sent101w) {
+        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { if ($homed.ContainsKey($n)) { $machineState.z_heights["z_$n"] = 0 } }
+        $machineState.z_unhomed = $missing
+        if ($homed.Count -gt 0) { $machineState.z_homed = $true }
+    }
+    # A reset whose 101w never left this PC was not run, whatever the board is heard to say in this wait: ok is
+    # true only when the command was handed to the network (plan step 8, review). This return comes before the
+    # timeout's, so one cause has one message, whether or not the board said anything in the wait.
+    if (-not $sent101w) {
+        return @{ ok = $false; code = "head_reset_not_sent"; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("Head reset NOT done." + $notSent101w + " Nothing the head board reported in this wait is taken for that reset's answer." + $unsentNote) }
+    }
     if (-not $done -and $homed.Count -eq 0) {
-        return @{ ok = $false; homed = @(); missing = $missing; reset_done = $false; reset_token = ""; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = "The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." }
+        return @{ ok = $false; homed = @(); missing = $missing; reset_done = $false; reset_token = ""; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = ("The head board did not report its reset within $timeoutSec s (is 192.168.2.106 on Ethernet 2?)." + $unsentNote) }
     }
     $msg = "Head reset done: " + $homed.Count + " of " + $headCfg.nozzle_count + " nozzles reached their home sensor."
     if ($missing.Count) { $msg += " NOT homed: nozzle " + ($missing -join ", ") + " - check its home sensor; it may still be down." }
     if (-not $done) { $msg += " The head board did not report the end of its reset (P) within $timeoutSec s." }
+    $msg += $unsentNote
     return @{ ok = $true; homed = @($homed.Keys | Sort-Object); missing = $missing; reset_done = $done; reset_token = $token; heard = @($heard.ToArray()); heard_extra = $heardExtra; since_seq = $since; msg = $msg }
 }
 
@@ -2915,16 +2960,25 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     }
     # Checked here, not only in /api/head/z: on 2026-10-18 the bottom-camera move lowered
     # nozzles 2, 5 and 8 "to 6 mm" with the head board's port down, and the cards showed them
-    # down while they had not moved. A height the board never received is not recorded.
+    # down while they had not moved. A height the board never received is not recorded. That holds for the check
+    # above; it does NOT hold for a frame that fails in the send itself (the ⚠ after the send below).
     $why = Get-HeadBoardProblem
     if ($why) { return ("Head board command not delivered: " + $why + ".") }
     $letter = $nozzleLetters[$noz].ToUpper()
     $zFrame = "00" + ($steps * $headCfg.z_down_sign) + $letter
+    # The Z log's stamp, read before the frame is handed to the network (Get-ZLogStamp).
+    $zStamp = $null
+    try { $zStamp = Get-ZLogStamp } catch { $zStamp = $null }
     $zSent = Send-Head-Udp $zFrame
+    # ⚠ NOT YET TRUE for a frame that did not leave this PC: the height is recorded below and the call still answers
+    # "" (as before this step), so a lift the board was never sent for can read as moved, and an unsent up-move
+    # lets the travel check pass a gantry move while the nozzle is down. Pre-existing at HEAD 23e5263. Changing it
+    # changes the answer that scripts/test_event_log.ps1 locks, which is hamed's decision. Open:
+    # docs/SAFETY-RESIDUALS.md, 2026-10-20 (step 8, review 3), "Decisions for hamed".
     $machineState.z_heights["z_$noz"] = $(if ($known) { $target } else { 0 })
-    # The Z log (plan step 8): the frame that left, for /api/head/z-log to pair the head board's
-    # z,<pulses>,s reports with. A record only; Move-NozzleZ still answers one string.
-    if ($zSent) { try { Add-ZLogCommand $noz $steps $(if ($known) { $target } else { $null }) $zFrame } catch { } }
+    # The Z log (plan step 8): the frame that was handed to the network, for /api/head/z-log to pair the head
+    # board's z,<pulses>,s reports with. A record only; Move-NozzleZ still answers one string.
+    if ($zSent) { try { Add-ZLogCommand $noz $steps $(if ($known) { $target } else { $null }) $zFrame $zStamp } catch { } }
     # Counted for the journal: a Z-down COMMAND that went out, never a move seen (the head
     # board reports no height).
     if ($zSent -and $steps -gt 0) { Add-JournalCount ("nozzle:" + $noz) "z_down_cmd" }
@@ -3828,12 +3882,15 @@ function Send-StopBoardFrames($rec) {
         }
     } catch { }
     $headStop = $false
+    # The Z log's stamp of the head's 106r, read just before that frame is handed to the network, for the
+    # record written after the last frame below (Get-ZLogStamp). Looked up on the function drive, as
+    # Set-StopHalts does: a test that loads the stop alone has no Z log, and a failed command lookup costs
+    # about 10 ms ahead of the gantry's frames. Two reads and no send, so no frame is delayed by them.
     $headStopAt = $null
+    if ($null -ne ${function:Get-ZLogStamp}) { try { $headStopAt = Get-ZLogStamp } catch { $headStopAt = $null } }
     try { $headStop = [bool](Send-StopFrame $rec "head" "106r") } catch { $headStop = $false }
-    # When the 106r left, on the Z log's clock, for the record written after the last frame below.
-    # Looked up on the function drive, as Set-StopHalts does: a test that loads the stop alone has no
-    # Z log, and a failed command lookup costs about 10 ms ahead of the gantry's frames.
-    if ($headStop -and $null -ne ${function:Get-BoardRxMonoMs}) { try { $headStopAt = Get-BoardRxMonoMs } catch { $headStopAt = $null } }
+    # A 106r that did not leave is not logged.
+    if (-not $headStop) { $headStopAt = $null }
     # A blow pair's closing frame: the nozzle stays in $script:blowOpen until one has left.
     try {
         $open = $script:blowOpen
@@ -3851,8 +3908,8 @@ function Send-StopBoardFrames($rec) {
     try { $null = Send-StopFrame $rec "gantry" "101n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "102n" } catch { }
     try { $null = Send-StopFrame $rec "gantry" "106r" } catch { }
-    # The Z log (plan step 8, review): the head's 106r, stamped with when it left but written only
-    # after every board frame, so that it delays none of them. A lift's z,<pulses>,s after a STOP is
+    # The Z log (plan step 8, review): the head's 106r, stamped with a time read just before it was handed to
+    # the network, but written only after every board frame, so that it delays none of them. A lift's z,<pulses>,s after a STOP is
     # then paired with the 106r and timed from it, not from the Z move before it. A record only, and
     # nothing is decided from it: the effect of 106r on a Z lift is unproven. Emits nothing.
     if ($null -ne $headStopAt -and $null -ne ${function:Add-ZLogCommand}) { try { Add-ZLogCommand $null $null $null "106r" $headStopAt } catch { } }

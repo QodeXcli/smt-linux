@@ -135,7 +135,7 @@ MAX_PIECE_MS = 86_400_000            # enabled time between two lines over a day
 T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit error, not a clock
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
-CLASSIFIER_VERSION = 6               # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 8               # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -415,7 +415,11 @@ REFUSAL_RULES = [
     ("arm_gate", r"^Machine is DISARMED"),
     ("arm_not_taken", r"^(Arm did not take|Armed, but the gantry is not live|Reset armed the machine but the gantry is not live)"),
     ("zmc_down", r"^ZMC not connected"),
-    ("head_link", r"^Head board command not delivered"),
+    # Production-cycle plan step 8, review 2: a head reset whose 101w did not leave this PC is a head link
+    # failure, as "Head board command not delivered" is (CLASSIFIER_VERSION 7). Review 3 (CLASSIFIER_VERSION 8):
+    # the phrase is matched wherever it stands, so the same cause is the same cause whatever else the message
+    # says, and whether or not the head board said anything in the reset's wait.
+    ("head_link", r"^Head board command not delivered|^Head reset NOT done\.|The reset command 101w did not leave this PC"),
     ("lamp_link", r"^Camera lamp command not delivered"),
     ("gantry_not_delivered", r"^Gantry board command not delivered"),
     ("removed_endpoint", r"^Plain datum removed"),

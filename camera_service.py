@@ -248,7 +248,20 @@ def _evidence_stats():
 
 
 def _prune_images():
-    """Evict oldest 'ok'-only images until the store is inside its budget.
+    """Evict oldest 'ok'-only images until the store is inside its budget, under _store_lock.
+
+    The lock is the one every writer of an evidence image takes around its image writes and its
+    row (_save_pick_evidence, _save_calibration). Without it a prune could run between a crop's
+    write and its row: the image is then unprotected, and on an over-budget store it is deleted
+    while the row that names it is still to come (C7 review).
+    """
+    with _store_lock:
+        return _prune_images_unlocked()
+
+
+def _prune_images_unlocked():
+    """Evict oldest 'ok'-only images until the store is inside its budget. The caller holds
+    _store_lock (see _prune_images).
 
     An image referenced by ANY record whose outcome is not "ok" is kept, however old.
     Records are never touched: a record whose image has been evicted keeps its hash and
@@ -257,8 +270,12 @@ def _prune_images():
     """
     protected = set()
     for rec in _read_records(limit=1000000):
-        if rec.get("outcome") != "ok" and rec.get("image"):
-            protected.add(rec["image"])
+        if rec.get("outcome") != "ok":
+            # A pick_reject's crops are all of its evidence (C7): the three views, not only the one
+            # named as 'image'.
+            for dg in [rec.get("image")] + list(rec.get("crops") or []):
+                if dg:
+                    protected.add(dg)
     files = []
     for root, _dirs, names in os.walk(EVIDENCE_IMAGES):
         for name in names:
@@ -287,6 +304,63 @@ def _prune_images():
             pass
     return {"removed": removed, "freed_bytes": freed, "remaining_bytes": total,
             "protected": len(protected)}
+
+
+# The part result's numbers that act on the gantry or the nozzle. A reject's answer carries none of them
+# (its evidence row keeps them): camera_service nulls these keys in the answer's result for a non-ok verdict.
+PART_CORRECTION_KEYS = ("correction", "correction_default", "r_steps", "rotate_deg", "rotate_deg_actual",
+                        "gantry_add_mm")
+
+
+def _save_pick_evidence(fin, sid):
+    """Store a part session's verdict as evidence (C7), under _store_lock: the crops and their row
+    are written as one step, so no prune can see the crops before their row names them.
+    Returns (record id, the crops, the row). See _save_pick_evidence_unlocked for the content."""
+    with _store_lock:
+        return _save_pick_evidence_unlocked(fin, sid)
+
+
+def _save_pick_evidence_unlocked(fin, sid):
+    """Store a part session's verdict as evidence (C7): the crop of each of its three views (the
+    clean grayscale frame, cut round the part - never an annotated picture), then one JSONL row
+    per placement check, kind pick_verify when the verdict is ok and pick_reject otherwise. The row
+    names its crops by digest (image is the middle view's; crops all three), carries the run
+    context when the executor is the server (refdes = the run's ref, feeder, board), and the body
+    the record id is the content address of. Its scale is 'gantry_commanded': no scale_verified and
+    no microns_per_pixel go into it. Returns (record id, the crops' digests, the row). The caller
+    holds _store_lock (see _save_pick_evidence)."""
+    _evidence_dirs()
+    body = fin["evidence"]
+    kind = body["kind"]
+    crops = []
+    for view, fr in zip(body["views"], fin["frames"]):
+        box = view["crop"]
+        img = fr["img"]
+        part = img[box["y0"]:box["y0"] + box["h"], box["x0"]:box["x0"] + box["w"]]
+        if part.size == 0:
+            raise RuntimeError("an evidence crop came out empty (view %s)" % view.get("k"))
+        ok, buf = cv2.imencode('.jpg', part, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        if not ok:
+            raise RuntimeError("JPEG encoding of an evidence crop failed")
+        crops.append({"image": _store_image(buf.tobytes()), "w": int(part.shape[1]), "h": int(part.shape[0]),
+                      "bytes": len(buf.tobytes()), "k": view.get("k"), "frame_seq": fr["seq"],
+                      "frame_num": (view.get("frame") or {}).get("frame_num")})
+    run = body.get("run") or {}
+    rid = vcore.record_id(kind, body)
+    now = time.time()
+    row = {"t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)), "cam": "bottom",
+           "kind": kind, "image": crops[1]["image"], "crops": [c["image"] for c in crops],
+           "bytes": sum(c["bytes"] for c in crops), "width": crops[1]["w"], "height": crops[1]["h"],
+           "outcome": body["outcome"], "nozzle": str(body["nozzle"]), "scale_source": "gantry_commanded",
+           "session": sid, "evidence_id": rid, "pick": body}
+    if run:
+        row.update(refdes=run.get("ref"), feeder=run.get("feeder"), board=run.get("board"),
+                   run_uid=run.get("run_uid"), attempt=run.get("attempt"))
+    if body.get("reason"):
+        row["note"] = str(body["reason"])
+    # The caller holds _store_lock (see _save_pick_evidence): not taken again, it is not re-entrant.
+    _append_record(row)
+    return rid, crops, row
 
 
 def capture_evidence(cam_key, kind, meta):
@@ -858,13 +932,20 @@ class CameraWorker(threading.Thread):
 #
 # POST, Origin-checked, JSON body (the calibration sessions - vision_session.py):
 #   /api/v2/session/begin         {kind, params, status, calib} -> {ok, session_id, steps, stage,
-#                                 envelope}; kind plate (B1), tipgrid (B2) or axes (B3);
-#                                 part, part_turns and part_verify answer not_available until C7
+#                                 envelope}; kind plate (B1), tipgrid (B2), axes (B3), or the part
+#                                 kinds (C7): part (a part on the nozzle, executor page or server:
+#                                 disposition evidence), part_turns (the R scale: disposition record,
+#                                 r_cal) and part_verify (the residuals: disposition report)
 #   /api/v2/session/<id>/sample   {i, status} -> the settled fresh frames of step i measured:
 #                                 {ok, live, replace_remaining?, insert?} or {ok false, reason,
 #                                 detail, abort}
 #   /api/v2/session/<id>/finish   fit, verdict, store -> {ok, record_id, result, verdict,
-#                                 activated, images}; an ok verdict is activated at once
+#                                 activated, images}; an ok verdict is activated at once. A part
+#                                 (disposition evidence) answers {ok, verdict, reason, detail, r_steps,
+#                                 gantry_add_mm, rotate_deg_actual, sigma_um, evidence_ids, result}:
+#                                 its verdict is stored as evidence (pick_verify or pick_reject), nothing
+#                                 is activated, and a reject carries no correction numbers. part_verify
+#                                 (disposition report) stores nothing.
 #   /api/v2/session/<id>/cancel   ends the session (and stops nothing that is moving)
 #   /api/v2/cal/activate?id=      makes a warn-level record active; a fail-level one is refused
 # A session PLANS motion and never sends any: the page executes the plan through the PS server
@@ -881,7 +962,7 @@ class CameraWorker(threading.Thread):
 #   409  the frames cannot be used: pixel_format / image_size_changed / camera_changed /
 #        camera_reconnected; session_busy; a plan or a record the session refuses
 #   500  internal_error, which includes a calibration store that exists and cannot be read
-#   501  not_available (a session kind that a later commit brings)
+#   501  not_available (no session kind is pending: LATER_KINDS is empty since C7)
 #   503  camera_stale (no fresh frame), vision_unavailable
 # Every v2 answer carries Cache-Control: no-store - a measurement is about now.
 #
@@ -1176,12 +1257,18 @@ def _settled(cam, n, measure, spread_of, tol, check_identity=True, what=None):
 
 
 def _frames_block(got, spread, elapsed):
-    """Which frames a result came from, and how old the newest one is now."""
+    """Which frames a result came from, and how old the newest one is now. frame_ts gives each
+    frame its own stamps: seq, the camera's frame number, the host time the SDK gave it
+    (nHostTimeStamp, ms) and how old it was when this answer was made (age_ms, from the moment the
+    grab loop published it)."""
     last = got[-1][2]
     return {"frames": len(got), "seq": got[-1][0], "seqs": [g[0] for g in got],
             "frame_num": last.get("frame_num"), "age_ms": _age_ms(last.get("t")),
             "serial": last.get("serial"), "image": {"w": last.get("w"), "h": last.get("h")},
-            "spread_px": round(spread, 4), "elapsed_ms": round(elapsed * 1000.0, 1)}
+            "spread_px": round(spread, 4), "elapsed_ms": round(elapsed * 1000.0, 1),
+            "frame_ts": [{"seq": g[0], "frame_num": (g[2] or {}).get("frame_num"),
+                          "host_ts": (g[2] or {}).get("host_ts"), "age_ms": _age_ms((g[2] or {}).get("t"))}
+                         for g in got]}
 
 
 def _tip_one(img, near, search_px):
@@ -1396,7 +1483,8 @@ class _LiveSession:
 
 _session_lock = threading.Lock()    # guards _session
 _session = None                     # the live session, or None
-_store_lock = threading.Lock()      # serialises writes to the record store and active.json
+_store_lock = threading.Lock()      # serialises writes to the record store, active.json, and the evidence images
+                                    # written before their rows; prune takes it too (C7 review). Not reentrant.
 
 
 def _cal_store():
@@ -1511,6 +1599,7 @@ def _v2_session_begin(qs, data):
         core.session_id = sid
         _session = _LiveSession(sid, core)
     return 200, {"ok": True, "session_id": sid, "kind": core.kind, "record_kind": core.record_kind,
+                 "disposition": core.disposition, "executor": (core.params or {}).get("executor"),
                  "cam": core.cam, "stage": "bootstrap", "steps": core.steps, "next_i": core.next_i,
                  "envelope": core.envelope()}
 
@@ -1591,7 +1680,15 @@ def _v2_session_sample(sid, qs, data):
 
 def _save_calibration(fin, sid):
     """Store a finished session: the evidence frames, the record with its samples sidecar, and -
-    for an ok verdict - activate it. Returns (record id, evidence entries, activated, {kind: id})."""
+    for an ok verdict - activate it. Returns (record id, evidence entries, activated, {kind: id}).
+    Under _store_lock from the first image to the last row, as _save_pick_evidence is (C7 review: a
+    prune between a frame's write and its row would delete a protected-to-be image)."""
+    with _store_lock:
+        return _save_calibration_unlocked(fin, sid)
+
+
+def _save_calibration_unlocked(fin, sid):
+    """The body of _save_calibration. The caller holds _store_lock."""
     rec0 = fin["record"]
     cam = (rec0.get("camera") or {}).get("cam")
     _evidence_dirs()
@@ -1609,24 +1706,25 @@ def _save_calibration(fin, sid):
                        "serial": meta.get("serial"), "w": int(w), "h": int(h), "bytes": len(jpeg)})
     record = dict(rec0, evidence=images)
     record["provenance"] = dict(rec0.get("provenance") or {}, software=SOFTWARE)
-    with _store_lock:
-        store = _cal_store()
-        rid = store.id_of(record, fin["samples"])
-        now = time.time()
-        for im in images:
-            # Written before the record, so no stored image is ever unprotected from pruning.
-            _append_record({"t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
-                            "cam": im["cam"], "kind": "calibration", "image": im["image"], "bytes": im["bytes"],
-                            "width": im["w"], "height": im["h"], "outcome": "calibration",
-                            "note": "%s, %s frame, stop %d" % (rec0.get("kind"), im["which"], im["pose"] + 1),
-                            "cal_record": rid, "session": sid, "frame_seq": im["frame_seq"]})
-        if store.save(record, fin["samples"]) != rid:
-            raise RuntimeError("the record's id changed between naming it and saving it")
-        activated = False
-        if fin["verdict"]["level"] == "ok":
-            store.activate(rid)
-            activated = True
-        active = store.active()
+    # The caller holds _store_lock (see _save_calibration). It is not taken again here: the lock is not
+    # re-entrant, so a second acquire on the same thread waits for itself forever.
+    store = _cal_store()
+    rid = store.id_of(record, fin["samples"])
+    now = time.time()
+    for im in images:
+        # Written before the record, so no stored image is ever unprotected from pruning.
+        _append_record({"t": now, "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                        "cam": im["cam"], "kind": "calibration", "image": im["image"], "bytes": im["bytes"],
+                        "width": im["w"], "height": im["h"], "outcome": "calibration",
+                        "note": "%s, %s frame, stop %d" % (rec0.get("kind"), im["which"], im["pose"] + 1),
+                        "cal_record": rid, "session": sid, "frame_seq": im["frame_seq"]})
+    if store.save(record, fin["samples"]) != rid:
+        raise RuntimeError("the record's id changed between naming it and saving it")
+    activated = False
+    if fin["verdict"]["level"] == "ok":
+        store.activate(rid)
+        activated = True
+    active = store.active()
     return rid, images, activated, active
 
 
@@ -1638,6 +1736,30 @@ def _v2_session_finish(sid, qs, data):
         if live.fin is None:
             live.fin = live.core.finish()
         fin = live.fin
+        if fin.get("disposition") == "evidence":
+            # A part on the nozzle (C7): its verdict is evidence, not a calibration. Nothing is
+            # activated; the answer carries the verdict and the figures the next step needs.
+            rid, crops, _row = _save_pick_evidence(fin, sid)
+            _session_drop(live)
+            res = fin["result"]
+            # Only an ok verdict carries a correction. A reject keeps its computed correction in the
+            # evidence (for the record) but not in this answer, nor in the answer's result: nothing may
+            # act on a number the verdict refused (C7 review: the result used to carry them).
+            applied = fin["verdict"] == "ok"
+            answer_res = res if applied else dict(res, **{k: None for k in PART_CORRECTION_KEYS})
+            return 200, {"ok": True, "session_id": sid, "kind": fin["kind"], "disposition": "evidence",
+                         "verdict": fin["verdict"], "reason": fin["reason"], "detail": fin["detail"],
+                         "r_steps": res.get("r_steps") if applied else None,
+                         "gantry_add_mm": res.get("gantry_add_mm") if applied else None,
+                         "rotate_deg_actual": res.get("rotate_deg_actual") if applied else None,
+                         "sigma_um": res.get("sigma_um"),
+                         "evidence_ids": {"record": rid, "images": [c["image"] for c in crops]},
+                         "result": answer_res}
+        if fin.get("disposition") == "report":
+            # part_verify: the residuals, reported. Nothing is stored and nothing is corrected.
+            _session_drop(live)
+            return 200, {"ok": True, "session_id": sid, "kind": fin["kind"], "disposition": "report",
+                         "verdict": fin["verdict"], "reason": None, "detail": {}, "result": fin["result"]}
         rid, images, activated, active = _save_calibration(fin, sid)
         _session_drop(live)
         level = fin["verdict"]["level"]

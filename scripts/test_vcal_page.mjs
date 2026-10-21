@@ -79,9 +79,13 @@ report('no hard-coded \'http://localhost:8082\' in the VCAL block (CAM is used)'
   const bad = [...block.matchAll(/\bfetch\(([^\n]{0,40})/g)].filter(m => !/^`\$\{CAM\}/.test(m[1])).map(m => m[0]);
   report('every fetch() in the VCAL block goes to `${CAM}/...` (test_page_stop section 9)', bad.length === 0, bad.join(' | '));
 }
-report('the block calls no api() of a route outside the plan\'s four (moveto, z-to, r, light)',
-  [...block.matchAll(/\bapi\(`([^`?]*)/g)].every(m => ['/api/moveto', '/api/head/z-to', '/api/head/r', '/api/camera/light'].includes(m[1]))
-  && /\bapi\(/.test(block), [...block.matchAll(/\bapi\(`([^`?]*)/g)].map(m => m[1]).join(', '));
+// C7: the valve-off command of vcalRelease (no motion) is the one route outside the plan's four, and only that function sends it.
+const relBody = (/^async function vcalRelease\(\)[\s\S]*?^}/m.exec(block) || [''])[0];
+const outsideRelease = block.replace(relBody, '');
+report('the block calls no api() of a route outside the plan\'s four (moveto, z-to, r, light); the valve route only in vcalRelease, vacuum off only',
+  [...outsideRelease.matchAll(/\bapi\(`([^`?]*)/g)].every(m => ['/api/moveto', '/api/head/z-to', '/api/head/r', '/api/camera/light'].includes(m[1]))
+  && /\bapi\(/.test(block) && relBody.includes('api(`/api/head/valve?nozzle=${n}&type=vacuum&state=0`)') && !outsideRelease.includes('/api/head/valve'),
+  [...block.matchAll(/\bapi\(`([^`?]*)/g)].map(m => m[1]).join(', '));
 report('the executor\'s header comment states every standing residual',
   ['single-channel and needs a person', 'external device monitoring (EDM)', 'no guard interlock', 'no controller- or drive-enforced travel limit',
     'racking (Y1 against Y2) is undetected', 'acknowledge nothing', '106r'].every(s => block.includes(s)));
@@ -107,6 +111,15 @@ const b3Lacking = B3_RESIDUAL_FNS.map(name => {
 }).filter(Boolean);
 report('every block-3 comment above a function that moves the machine or writes the nozzle file states every standing residual',
   b3Lacking.length === 0, b3Lacking.join(' | '));
+// C7 (block 4 and R): the same for the four functions that move the machine (plan0201 section 8).
+const C7_RESIDUAL_FNS = ['vcalPart', 'vcalPartRotate', 'vcalPartXY', 'vcalRCheck'];
+const c7Lacking = C7_RESIDUAL_FNS.map(name => {
+  const c = commentAbove(name);
+  if (c === null) return `${name}: no comment`;
+  const miss = RESIDUAL_WORDS_C6.filter(w => !c.includes(w));
+  return miss.length ? `${name}: ${miss.join('/')}` : null;
+}).filter(Boolean);
+report('every block-4 and R comment above a function that moves the machine states every standing residual', c7Lacking.length === 0, c7Lacking.join(' | '));
 
 // What the Python services say the page must word.
 const pyText = readFileSync(join(root, 'vision_session.py'), 'utf8');
@@ -2345,5 +2358,436 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
 }
 report('the all-Z-up button carries data-motion and calls allZUpMaster, a routine of this page', /<button data-motion class="btn btn-primary" onclick="allZUpMaster\(\)">/.test(html)
   && /<button data-motion class="btn" onclick="zHomeBoard\(\)"/.test(html));
+
+// ============ block 4 and block R (C7): a part on the nozzle, as this page runs it, against a stub camera service ============
+// The camera service plans and judges the three part kinds (vision_session.py, camera_service.py). The stub answers them
+// the way they do: a plan per kind, a live answer per measure, a finish by disposition. What is tested here is the page's
+// share: its form, the R-first order of ⟳, what a reject sends, the release, the target from a component, the live lines,
+// the canvas, and the valve call. Persian is compared by vcalN() and by ASCII-safe fragments, never retyped.
+const C7_RID = 'r_cal-0123456789abcdef';
+const C7_IMAGES = ['0123456789abcdef0123', 'fedcba987654321001ab', '00112233445566778899'];
+function c7PartOps(n) {
+  const ops = [{ op: 'light', cam: 'lower', state: 1 }, { op: 'moveto', x: 102, y: 80 }, { op: 'z', nozzle: n, mm: 0.25 }, { op: 'wait', ms: 400 }];
+  for (let k = 0; k < 3; k++) {
+    if (k) ops.push({ op: 'r', nozzle: n, steps: 800 }, { op: 'wait', ms: 540 });
+    ops.push({ op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: n, stage: 'view', k });
+  }
+  return number(ops);
+}
+function c7TurnsOps(n, s) {
+  const ops = [{ op: 'light', cam: 'lower', state: 1 }, { op: 'moveto', x: 102, y: 80 }, { op: 'z', nozzle: n, mm: 0.25 }, { op: 'wait', ms: 400 },
+    { op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: n, stage: 'angle', j: 0, cum: 0 }];
+  for (let j = 1; j <= 7; j++) {
+    ops.push({ op: 'r', nozzle: n, steps: s }, { op: 'wait', ms: 300 + Math.round(0.3 * s) },
+      { op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: n, stage: 'angle', j, cum: j * s });
+  }
+  ops.push({ op: 'r', nozzle: n, steps: -7 * s }, { op: 'wait', ms: 300 + Math.round(0.3 * 7 * s) },
+    { op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: n, stage: 'closure', j: null, cum: 0 });
+  return number(ops);
+}
+function c7VerifyOps(part) {
+  const ops = [];
+  if (part.r_steps) ops.push({ op: 'r', nozzle: part.nozzle, steps: part.r_steps }, { op: 'wait', ms: 300 + Math.round(0.3 * Math.abs(part.r_steps)) });
+  ops.push({ op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: part.nozzle, stage: 'verify_rot' });
+  const [gx, gy] = part.g0, [ax, ay] = part.gantry_add_mm;
+  ops.push({ op: 'moveto', x: round4(gx + ax), y: round4(gy + ay) }, { op: 'wait', ms: 300 },
+    { op: 'measure', what: 'part', cam: 'bottom', frames: 3, nozzle: part.nozzle, stage: 'verify_xy' }, { op: 'moveto', x: round4(gx), y: round4(gy) });
+  return number(ops);
+}
+// vision_session's part answer, as camera_service's finish sends it (disposition evidence). A reject carries no correction
+// (null), unless the test passes top: a server that sent one anyway, which the page must not show.
+function c7Result(o) {
+  return Object.assign({
+    nozzle: 1, pkg: '0201', r_cal_id: null, k_r: -17.81, k_r_assumed: false, s90_steps: 800, scale_source: 'gantry_commanded',
+    r_steps_at_check: 0, rotate_deg_actual: 4.0,
+    theta_meas_deg: 3.2, target_deg: 30, v_mm: [0.0021, -0.0008], len_mm: 0.6, wid_mm: 0.3, centre_px: [640.1, 512.0],
+    J: [[16.0, 0], [0, 16.0]], g0: [102, 80], gantry_add_mm: [0.00018, -0.00009], r_steps: 180,
+    views: [0, 1, 2].map(k => ({ u: 640 + k, v: 512, crop: { x0: 600, y0: 472, w: 80, h: 80 }, frame: { frame_num: 1200 + k, age_ms: 210 } })),
+  }, o || {});
+}
+function c7PartFin(verdict, o, rcal) {
+  const ok = verdict === 'ok';
+  const result = c7Result(Object.assign({ r_cal_id: rcal ? C7_RID : null }, o.result || {}));
+  return Object.assign({
+    ok: true, session_id: 's1', kind: 'part', disposition: 'evidence', verdict,
+    reason: ok ? null : 'off_axis', detail: ok ? {} : { d: 0.3, lim: 0.25 },
+    r_steps: ok ? 180 : null, gantry_add_mm: ok ? [0.00018, -0.00009] : null, rotate_deg_actual: ok ? 4.0 : null, sigma_um: 1.4,
+    evidence_ids: { record: ok ? 'pick_verify-0123456789abcdef' : 'pick_reject-0123456789abcdef', images: C7_IMAGES },
+    result,
+  }, o.top || {});
+}
+function c7TurnsFin(level) {
+  const lv = level || 'ok';
+  return { ok: true, session_id: 's1', kind: 'r_cal', record_id: C7_RID, verdict: { level: lv, checks: [] }, activated: lv === 'ok', active: {},
+    result: { nozzle: 1, pkg: '0201', k_r: -17.81, angle_rms_deg: 0.04, closure_deg: 0.02, backlash_steps: 3, centre_repeat_um: 0.8, n_turns: 8 },
+    images: [], evidence: [] };
+}
+function c7VerifyFin() {
+  return { ok: true, session_id: 's1', kind: 'part_verify', disposition: 'report', verdict: 'report', reason: null, detail: {},
+    result: { nozzle: 1, rotate_residual_deg: 0.21, centre_residual_um: 2.4, xy_residual_um: 3.1 } };
+}
+// The three part kinds for harness(). st.kind, st.ops and st.begins say what was begun. o.rcal: an R record is active from
+// the start; o.verdict: the part check's verdict; o.top: extra fields of its answer; o.failAt(op, st): a sample ends the run;
+// o.finish(kind, h): an override of a finish that returns something other than undefined.
+function c7Stub(o) {
+  o = o || {};
+  const st = { kind: null, ops: null, begins: [], rcal: !!o.rcal, samples: [] };
+  const cfg = {
+    inputs: Object.assign({ vcalANoz: '1', vcalATarget: '30', vcalADmax: '0.25', vcalRSteps: '800' }, o.inputs || {}),
+    calib: o.calib,
+    active: () => Object.assign(activeAnswer([]), { r_cal: st.rcal ? { id: C7_RID, kind: 'r_cal', verified: true, why: null, active: true, verdict: 'ok', result: c7TurnsFin().result } : null }),
+    begin: body => {
+      st.kind = body.kind;
+      st.begins.push(body);
+      st.ops = body.kind === 'part' ? c7PartOps(body.params.nozzle)
+        : body.kind === 'part_turns' ? c7TurnsOps(body.params.nozzle, body.params.steps) : c7VerifyOps(body.params.part);
+      return { ok: true, session_id: 's1', kind: body.kind, cam: 'bottom', stage: 'bootstrap', steps: clone(st.ops),
+        next_i: st.ops.findIndex(x => x.op === 'measure'), envelope: { nozzle_down: null, z_unknown: [], z_known: true } };
+    },
+    sample: i => {
+      const op = st.ops[i];
+      st.samples.push(i);
+      if (o.failAt && o.failAt(op, st)) return { ok: false, reason: 'camera_stale', abort: true, detail: { cam: 'bottom', age: null } };
+      return { ok: true, live: { stage: op.stage, k: op.k, j: op.j, u: 640.2, v: 511.8, theta_img_deg: 12.34 } };
+    },
+    finish: h => {
+      if (o.finish) { const r = o.finish(st.kind, h); if (r !== undefined) return r; }
+      if (st.kind === 'part_turns') { const lv = o.rcalVerdict || 'ok'; if (lv === 'ok') st.rcal = true; return c7TurnsFin(lv); }
+      if (st.kind === 'part') return c7PartFin(o.verdict || 'ok', o, st.rcal);
+      return c7VerifyFin();
+    },
+  };
+  return { cfg, st };
+}
+const C7_KINDS = st => st.begins.map(b => b.kind);
+
+// ---- the form, the nozzle list and the package buttons ----
+{
+  const h = harness({ calib: { offset_frame: 'nozzle_1', nozzles: { 1: { calibrated: true, focus_z_steps: 1200 }, 2: { calibrated: true },
+    3: { calibrated: false, focus_z_steps: 1000 }, 4: { calibrated: true, focus_z_steps: 1100 } } } });
+  h.page('vcalPartRender()');
+  const sel = h.out('vcalANoz');
+  report('block 4: the nozzle list has only the nozzles block 3 calibrated with a focus depth (1 and 4 here)',
+    sel.includes('value="1"') && sel.includes('value="4"') && !sel.includes('value="2"') && !sel.includes('value="3"'), sel.slice(0, 200));
+  h.page("vcalSetPkg('0402')");
+  const dmax = h.page("document.getElementById('vcalADmax').value");
+  h.page("vcalSetPkg('9999')");
+  report('block 4: a package sets its limit from the axis (0402: 0.35 mm) and an unknown package is ignored',
+    h.page('VCAL.partPkg') === '0402' && dmax === '0.35', `${h.page('VCAL.partPkg')} ${dmax}`);
+}
+{
+  // The form is checked here before anything is sent: a target outside ±180, a limit outside 0.01–2 mm, no nozzle.
+  const bad = [{ vcalATarget: '200' }, { vcalADmax: '3' }, { vcalANoz: '' }, { vcalATarget: '' }];
+  const seen = [];
+  for (const inputs of bad) {
+    const c = c7Stub({ inputs });
+    const h = harness(c.cfg);
+    const r = await h.run('vcalPart()');
+    seen.push(r === false && h.calls.length === 0 && c.st.begins.length === 0 && h.out('vcalAOut').length > 0);
+  }
+  report('block 4: a form outside its limits is refused before anything is sent (no begin, no call)', seen.every(Boolean), JSON.stringify(seen));
+}
+{
+  // The R steps must be a whole number from 400 to 1000. A refusal of ⟳ before its R test sends nothing but the active read.
+  const c = c7Stub({ inputs: { vcalRSteps: '300' } });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPartRotate()');
+  const cc = c7Stub({ inputs: { vcalRSteps: '800.5' } });
+  const hc = harness(cc.cfg);
+  const rc = await hc.run('vcalRCheck()');
+  report('block R: a step outside 400–1000 (or not whole) is refused before any move; ⟳ with no verified R scale begins nothing',
+    r === false && c.st.begins.length === 0 && h.ofKind('api').length === 0 && rc === false && cc.st.begins.length === 0 && hc.calls.length === 0,
+    `${r} ${rc} ${h.ofKind('api').length} ${hc.calls.length}`);
+}
+{
+  // A refused begin (the camera service's own refusal) shows its Persian text, and nothing is sent to the machine.
+  for (const b of [{ reason: 'r_cal_missing', detail: { n: 1, why: 'server' } }, { reason: 'part_move_too_large', detail: { why: 'rotation', r_steps: 2000, r_lim: 1700 } }]) {
+    const body = Object.assign({ ok: false }, b);
+    const h = harness({ inputs: { vcalANoz: '1', vcalATarget: '30', vcalADmax: '0.25' }, begin: () => clone(body) });
+    const r = await h.run('vcalPart()');
+    report(`block 4: a begin refused with ${b.reason} shows its Persian text, and nothing is sent to the machine`,
+      r === false && h.out('vcalAOut') === h.page(`visionFa(${JSON.stringify(body)})`) && h.ofKind('api').length === 0 && h.ofKind('wait').length === 0,
+      h.out('vcalAOut').slice(0, 160));
+  }
+}
+// ---- the release, the target from a component, the live line, the canvas ----
+{
+  // 💨 sends one command, the vacuum of the chosen nozzle off, and nothing else.
+  const h = harness({ inputs: { vcalANoz: '1' } });
+  const r = await h.run('vcalRelease()');
+  const apis = h.ofKind('api').map(c => c.path);
+  report('💨: one call, the vacuum of nozzle 1 off, and nothing else is sent (no move, no wait, no camera)',
+    r === true && JSON.stringify(apis) === '["/api/head/valve?nozzle=1&type=vacuum&state=0"]' && h.calls.length === 1, `${r} ${JSON.stringify(h.calls.map(c => c.kind))}`);
+}
+{
+  // A silent server is unknown, never done; a refusal is shown escaped; no nozzle chosen sends nothing.
+  const hs = harness({ inputs: { vcalANoz: '1' }, api: async () => undefined });
+  const rs = await hs.run('vcalRelease()');
+  const hr = harness({ inputs: { vcalANoz: '1' }, api: async () => ({ armed: true, error: '<b>x</b>', code: 'run_busy' }) });
+  const rr = await hr.run('vcalRelease()');
+  const hn = harness({ inputs: { vcalANoz: '' } });
+  const rn = await hn.run('vcalRelease()');
+  report('💨: a silent answer is said to be unknown (false); a refusal is shown escaped; no nozzle sends nothing',
+    rs === false && hs.out('vcalAOut').includes('معلوم نیست') && rr === false && hr.out('vcalAOut').includes('&lt;b&gt;x&lt;/b&gt;') && !hr.out('vcalAOut').includes('<b>')
+    && rn === false && hn.calls.length === 0, `${rs} ${rr} ${rn} ${hs.out('vcalAOut').slice(0, 80)}`);
+}
+{
+  // While a plan of this page runs, 💨 is refused: a part let go in the middle of its moves would drop.
+  const h = harness({ inputs: { vcalANoz: '1' } });
+  h.page('VCAL.busy = true');
+  const r = await h.run('vcalRelease()');
+  report('💨 while a plan of this page runs: refused, and no valve command is sent', r === false && h.calls.length === 0 && h.out('vcalAOut').includes('در حال اجراست'), h.out('vcalAOut').slice(0, 120));
+}
+{
+  // The target from the selected component: the board angle through the flips, plus the fiducial's rotation, wrapped to ±180.
+  const target = (comp, idx, sx, sy, fid) => {
+    const hh = harness();
+    hh.page(`components = ${JSON.stringify(comp)}; selectedIdx = ${idx}; selectedCopy = 0; flipSx = () => ${sx}; flipSy = () => ${sy}; fidFor = () => (${fid})`);
+    const ok = hh.page('vcalTargetFromComponent()');
+    return { ok, value: hh.page("document.getElementById('vcalATarget').value"), out: plain(hh.out('vcalAOut')) };
+  };
+  const a = target([{ ref: 'R1', rot: 30 }], 0, 1, 1, 'null');
+  const b = target([{ ref: 'R1', rot: 30 }], 0, -1, 1, 'null');
+  const c = target([{ ref: 'R1', rot: 30 }], 0, 1, -1, 'null');
+  const d = target([{ ref: 'R1', rot: 30 }], 0, 1, 1, '({ theta_deg: 10 })');
+  const e = target([{ ref: 'R1', rot: 170 }], 0, 1, 1, '({ theta_deg: 20 })');
+  const f = target([{ ref: 'R1', rot: 30 }], -1, 1, 1, 'null');
+  const g = target([{ ref: 'R1', rot: '' }], 0, 1, 1, 'null');
+  report('vcalTargetFromComponent: the board angle through the flips (30, mirrored 150, flipped -30), plus the fiducial (40), wrapped to ±180 (-170)',
+    a.ok && a.value === '30' && b.value === '150' && c.value === '-30' && d.value === '40' && e.value === '-170',
+    JSON.stringify([a, b, c, d, e].map(x => x.value)));
+  report('vcalTargetFromComponent: nothing selected, or no angle: refused, the target left as it was', f.ok === false && g.ok === false && f.value === '' && g.value === ''
+    && f.out.includes('اول قطعه') && g.out.includes('اول قطعه'), `${f.value}|${g.value}`);
+}
+{
+  // The live line of the part kinds: the view number of three, the turn's angle of eight, the closure, the two verify stages.
+  const h = harness();
+  const line = h.page(`vcalLiveFa('part', ${JSON.stringify({ stage: 'view', k: 1, u: 640.2, v: 511.8, theta_img_deg: 12.34 })})`);
+  const turn = h.page(`vcalLiveFa('part_turns', ${JSON.stringify({ stage: 'angle', j: 2 })})`);
+  const clos = h.page(`vcalLiveFa('part_turns', ${JSON.stringify({ stage: 'closure', j: null })})`);
+  const rot = h.page(`vcalLiveFa('part_verify', ${JSON.stringify({ stage: 'verify_rot' })})`);
+  const xy = h.page(`vcalLiveFa('part_verify', ${JSON.stringify({ stage: 'verify_xy' })})`);
+  report('the part live lines: view 2 of 3 with the pixel and the image angle; turn angle 3 of 8; the closure; the two verify stages',
+    line.includes(`نمای ${h.page('vcalN(2)')} از ۳`) && line.includes(h.page('vcalN(640.2, 1)')) && line.includes(h.page('vcalN(12.34, 2, true)'))
+    && turn.includes(`${h.page('vcalN(3)')} از ۸`) && clos.includes('بستن حلقه') && rot.includes('بعد از چرخش اصلاح') && xy.includes('بعد از حرکت گانتری'),
+    [line, turn, clos, rot, xy].join(' | '));
+}
+{
+  // The canvas: drawn from the stored crop, once, in the page's tokens; no tokens, nothing drawn and nothing fetched.
+  const IMAGE_STUB = `Image = function () { var self = this; self.onload = null; Object.defineProperty(self, 'src', {
+    set: function (v) { __imgs.push(v); Promise.resolve().then(function () { if (self.onload) self.onload(); }); }, get: function () { return ''; } }); };`;
+  const draw = async (h, verdict) => {
+    h.page(IMAGE_STUB);
+    h.page('__imgs = []');
+    h.page(`vcalPartDraw(${JSON.stringify(c7Result())}, ${JSON.stringify({ verdict, evidence_ids: { images: C7_IMAGES } })})`);
+    await h.settle();
+    return h.draws.filter(d => d.set === 'strokeStyle').map(d => d.value);
+  };
+  const h1 = harness();
+  const okStyles = await draw(h1, 'ok');
+  report('the canvas: the crop of the middle view, drawn once from this page\'s camera service, in the ok, target (warn) and accent tokens',
+    h1.page('__imgs.length') === 1 && h1.page('__imgs[0]') === `${CAM}/api/evidence/image/${C7_IMAGES[1]}`
+    && h1.draws.some(d => d.call === 'drawImage') && okStyles.includes(TOKENS['--ok']) && okStyles.includes(TOKENS['--warn']) && okStyles.includes(TOKENS['--accent']),
+    JSON.stringify(okStyles));
+  const h2 = harness();
+  const badStyles = await draw(h2, 'reject');
+  report('the canvas outlines a rejected part in the bad token, never the ok one', badStyles.includes(TOKENS['--bad']) && !badStyles.includes(TOKENS['--ok']), JSON.stringify(badStyles));
+  const h3 = harness({ noComputedStyle: true });
+  await draw(h3, 'ok');
+  report('the canvas with no page tokens: nothing drawn and no image fetched', h3.draws.length === 0 && h3.page('__imgs.length') === 0, `${h3.draws.length}`);
+}
+// ---- the part check, ⟳ and ↔ ----
+{
+  // ⟳ with no verified R scale: the R test first, then a fresh part check (which carries the new record), then part_verify.
+  const c = c7Stub({});
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPartRotate()');
+  const order = C7_KINDS(c.st);
+  report('⟳ with no verified R scale begins part_turns, then a fresh part check, then part_verify, in that order',
+    r === true && JSON.stringify(order) === '["part_turns","part","part_verify"]', `${r} ${order.join(',')} ${h.errors.map(e => e.message).join(' | ')}`);
+  report('⟳: the part check begins with the form (nozzle, package, target, limit, executor page), after the R test',
+    JSON.stringify(c.st.begins[1].params) === '{"nozzle":1,"pkg":"0201","target_deg":30,"d_max_mm":0.25,"executor":"page"}', JSON.stringify(c.st.begins[1].params));
+  const pv = c.st.begins[2] && c.st.begins[2].params.part;
+  report('⟳: part_verify gets the part the check measured: its R steps, its gantry add, and the R record it was measured with',
+    !!pv && pv.r_steps === 180 && JSON.stringify(pv.gantry_add_mm) === '[0.00018,-0.00009]' && pv.r_cal_id === C7_RID, JSON.stringify(pv));
+}
+{
+  // A part check that says ok: its correction is shown, and the part is kept for the next turn (lastPart). A factory R figure is named.
+  const c = c7Stub({ rcal: true, result: { k_r_assumed: true } });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPart()');
+  const out = plain(h.out('vcalAOut'));
+  report('an ok part check shows its correction and keeps the part for the next turn; a factory R figure is named as such',
+    r === true && out.includes('اصلاح:') && out.includes('عدد کارخانه') && h.page('VCAL.lastPart.nozzle') === 1 && h.page('VCAL.lastPart.result.r_steps') === 180,
+    out.slice(0, 220));
+}
+{
+  // ⟳ with a verified R scale: no R test; one part check; then part_verify.
+  const c = c7Stub({ rcal: true });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPartRotate()');
+  const order = C7_KINDS(c.st);
+  report('⟳ with a verified R scale begins no R test: one part check, then part_verify', r === true && JSON.stringify(order) === '["part","part_verify"]', `${r} ${order.join(',')}`);
+}
+{
+  // A part check that says reject: no part_verify, no correction shown, and no part kept, even if the answer carried numbers.
+  const c = c7Stub({ rcal: true, verdict: 'reject', top: { r_steps: 180, gantry_add_mm: [0.00018, -0.00009], rotate_deg_actual: 4.0 } });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPartRotate()');
+  const out = plain(h.out('vcalAOut'));
+  report('a reject: ⟳ sends no part_verify and returns false; the page shows the reason and no correction; no part is kept',
+    r === false && JSON.stringify(C7_KINDS(c.st)) === '["part"]' && out.includes('رد شد') && !out.includes('اصلاح:') && !out.includes('گانتری X')
+    && h.page('VCAL.lastPart') === null, out.slice(0, 200));
+}
+{
+  // A part check that a camera refusal ends at view 2: the second turn is not sent, the session is cancelled, nothing after it.
+  const c = c7Stub({ rcal: true, failAt: (op) => op.stage === 'view' && op.k === 1 });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPart()');
+  const turns = h.ofKind('api').filter(x => /^\/api\/head\/r\?/.test(x.path)).length;
+  report('a part check ended by the camera at view 2: one turn sent, not two; the session cancelled; nothing after it; no part kept',
+    r === false && turns === 1 && h.nothingAfterCancel() && h.page('VCAL.lastPart') === null, `${r} turns=${turns}`);
+}
+{
+  // ↔: the XY test needs a turn of this nozzle first; after one, it repeats the gantry move with no rotation.
+  const c = c7Stub({ rcal: true });
+  const h = harness(c.cfg);
+  const early = await h.run('vcalPartXY()');
+  report('↔ before any turn of this nozzle: refused with the reason, nothing sent', early === false && c.st.begins.length === 0 && plain(h.out('vcalAOut')).includes('آزمون XY بعد از یک چرخش'),
+    plain(h.out('vcalAOut')).slice(0, 120));
+  await h.run('vcalPartRotate()');
+  const xy = await h.run('vcalPartXY()');
+  const last = c.st.begins[c.st.begins.length - 1];
+  // C7 review: the angle is the turn's own (4 deg here), not 0: the server predicts the centre from the angle the part is at.
+  report('↔ after a turn: part_verify again, with 0 R steps and the turn\'s own angle (4 deg), and the same gantry add',
+    xy === true && last.kind === 'part_verify' && last.params.part.r_steps === 0 && last.params.part.rotate_deg_actual === 4
+    && JSON.stringify(last.params.part.gantry_add_mm) === '[0.00018,-0.00009]', JSON.stringify(last && last.params.part));
+}
+{
+  // The page's own report of part_verify: the residuals against the page's tolerances, and that nothing was stored.
+  const c = c7Stub({ rcal: true });
+  const h = harness(c.cfg);
+  await h.run('vcalPartRotate()');
+  const out = plain(h.out('vcalAOut'));
+  report('part_verify is a report: the page says so, stores nothing (no calibration or apply call), and keeps the turn for ↔',
+    out.includes('گزارش است') && h.ofKind('server').every(x => !/apply|calibration/.test(x.path)) && h.page('VCAL.lastVerify') !== null,
+    out.slice(0, 200));
+}
+// ---- C7 review: the ⟳ order, the R test that did not activate, the factory figure, the release, the 20 deg ↔, the R note ----
+{
+  // Two ⟳ in a row: the first turn uses its check up, so the second measures the part again before it turns it.
+  const c = c7Stub({ rcal: true });
+  const h = harness(c.cfg);
+  const r1 = await h.run('vcalPartRotate()');
+  const r2 = await h.run('vcalPartRotate()');
+  const order = C7_KINDS(c.st);
+  report('⟳ twice with a verified R scale: the second press measures the part again before it turns it (part, part_verify, part, part_verify)',
+    r1 === true && r2 === true && JSON.stringify(order) === '["part","part_verify","part","part_verify"]', `${r1} ${r2} ${order.join(',')} ${h.errors.map(e => e.message).join(' | ')}`);
+}
+for (const lv of ['warn', 'fail']) {
+  // An R test stored but not activated (a warn or a fail): ⟳ begins only that test, returns false, sends no turn and no
+  // part_verify, says the record did not activate, and keeps no part.
+  const c = c7Stub({ rcalVerdict: lv });
+  const h = harness(c.cfg);
+  const r = await h.run('vcalPartRotate()');
+  const out = plain(h.out('vcalAOut'));
+  report(`an R test that says ${lv} (stored, not active): ⟳ begins only that test, returns false, sends no turn, and says so; no part kept`,
+    r === false && JSON.stringify(C7_KINDS(c.st)) === '["part_turns"]' && out.includes('فعال نشد') && h.page('VCAL.lastPart') === null,
+    `${r} ${C7_KINDS(c.st).join(',')} ${out.slice(0, 120)}`);
+}
+{
+  // A factory-figure check (k_r_assumed, no R measured) then ⟳ with the R test failing to activate: the R test runs first, and
+  // the check is not turned.
+  const c = c7Stub({ result: { k_r_assumed: true }, rcalVerdict: 'warn' });
+  const h = harness(c.cfg);
+  const p = await h.run('vcalPart()');
+  const r = await h.run('vcalPartRotate()');
+  report('a factory-figure check, then ⟳ with a warn R test: the R test begins, nothing is turned, and the check is not used',
+    p === true && r === false && JSON.stringify(C7_KINDS(c.st)) === '["part","part_turns"]' && h.page('VCAL.lastPart') === null,
+    `${p} ${r} ${C7_KINDS(c.st).join(',')}`);
+}
+{
+  // A factory-figure check kept while R is verified: ⟳ still measures again, because that check's R direction is not measured.
+  const c = c7Stub({ rcal: true, result: { k_r_assumed: true } });
+  const h = harness(c.cfg);
+  await h.run('vcalPart()');
+  const r = await h.run('vcalPartRotate()');
+  report('a factory-figure check kept with a verified R: ⟳ measures the part again before it turns it',
+    r === true && JSON.stringify(C7_KINDS(c.st)) === '["part","part","part_verify"]', `${r} ${C7_KINDS(c.st).join(',')}`);
+}
+{
+  // 💨 after a check: the part may be off the nozzle, so the next ⟳ measures it again and turns nothing on the old check.
+  const c = c7Stub({ rcal: true });
+  const h = harness(c.cfg);
+  await h.run('vcalPart()');
+  const rel = await h.run('vcalRelease()');
+  const r = await h.run('vcalPartRotate()');
+  const order = C7_KINDS(c.st);
+  report('💨 after a check: the next ⟳ measures the part again first (part, part, part_verify)',
+    rel === true && r === true && JSON.stringify(order) === '["part","part","part_verify"]', `${rel} ${r} ${order.join(',')}`);
+}
+{
+  // ↔ after a 20 deg turn: the XY test repeats with that turn's own angle (20 deg), no R steps, and the turn's gantry add.
+  const c = c7Stub({ rcal: true, result: { r_steps: 356, rotate_deg_actual: 20 } });
+  const h = harness(c.cfg);
+  await h.run('vcalPartRotate()');
+  const xy = await h.run('vcalPartXY()');
+  const last = c.st.begins[c.st.begins.length - 1];
+  report('↔ after a 20 deg turn: part_verify with 20 deg, 0 R steps and the same gantry add',
+    xy === true && last.kind === 'part_verify' && last.params.part.rotate_deg_actual === 20 && last.params.part.r_steps === 0
+    && JSON.stringify(last.params.part.gantry_add_mm) === '[0.00018,-0.00009]', JSON.stringify(last && last.params.part));
+}
+{
+  // The R note's two figures follow the steps field: the steps, and seven moves of them back. An unreadable field shows a dash.
+  const c = c7Stub({});
+  const h = harness(c.cfg);
+  h.page("document.getElementById('vcalRSteps').value = '500'");
+  h.page('vcalRNoteRender()');
+  const s500 = h.page("document.getElementById('vcalRNoteSteps').textContent");
+  const b500 = h.page("document.getElementById('vcalRNoteBack').textContent");
+  report('block R note at 500 steps: 500, and 3500 back, in Persian digits',
+    s500 === h.page("faNum('500')") && b500 === h.page("faNum('3500')") && s500 !== '500', `${s500} ${b500}`);
+  h.page("document.getElementById('vcalRSteps').value = 'x'");
+  h.page('vcalRNoteRender()');
+  report('block R note with an unreadable step count: a dash in both figures, not a number',
+    h.page("document.getElementById('vcalRNoteSteps').textContent") === '—' && h.page("document.getElementById('vcalRNoteBack').textContent") === '—');
+}
+{
+  // The C7 refusals and reject texts, by their ASCII-safe fragments and the figures from vcalN.
+  const c = c7Stub({});
+  const h = harness(c.cfg);
+  const num = s => plain(h.page(`vcalN(${s})`));
+  const rPose = plain(h.page(`VISION_FA.pose_mismatch({ why: 'r', n: 1, r_now: 5200, r_at_check: 4400 })`));
+  report('pose_mismatch why r: names the R angle now and at the check, and says nothing turned',
+    rPose.includes('چیزی نچرخید') && rPose.includes(num(5200)) && rPose.includes(num(4400)), rPose.slice(0, 160));
+  const rPoseNull = plain(h.page(`VISION_FA.pose_mismatch({ why: 'r', n: 1, r_now: null, r_at_check: 4400 })`));
+  report('pose_mismatch why r with no R angle read: the angle is unknown, not printed as null', rPoseNull.includes('نامعلوم') && !/null/.test(rPoseNull), rPoseNull.slice(0, 160));
+  const turnTxt = plain(h.page(`VISION_FA.r_cal_missing({ n: 1, why: 'turn' })`));
+  const srvTxt = plain(h.page(`VISION_FA.r_cal_missing({ n: 1, why: 'server' })`));
+  report('r_cal_missing why turn: the R record is not active, and nothing moved; why server: the R test has not run',
+    turnTxt.includes('فعال نیست') && turnTxt.includes('هیچ حرکتی') && !turnTxt.includes('آزمون R هنوز')
+    && srvTxt.includes('آزمون R هنوز') && !srvTxt.includes('فعال نیست'), `${turnTxt.slice(0, 80)} | ${srvTxt.slice(0, 80)}`);
+  const inCheck = plain(h.page(`VISION_FA.part_move_too_large({ why: 'rotation', r_steps: 2000, r_lim: 1700, in_check: true })`));
+  const refused = plain(h.page(`VISION_FA.part_move_too_large({ why: 'rotation', r_steps: 2000, r_lim: 1700 })`));
+  report('part_move_too_large in the check: the part is rejected and no correction shown, with the figures',
+    inCheck.includes('پس قطعه رد شد') && !inCheck.includes('هیچ حرکتی شروع نشد') && inCheck.includes(num(2000)) && inCheck.includes(num(1700)), inCheck.slice(0, 160));
+  report('part_move_too_large as a refusal of part_verify: no motion started, and the part is not called rejected',
+    refused.includes('هیچ حرکتی شروع نشد') && !refused.includes('پس قطعه رد شد') && refused.includes(num(2000)), refused.slice(0, 160));
+}
+// ---- the markup of blocks 4 and R ----
+{
+  const a0 = html.indexOf('<div class="sub" id="vcalA">'), r0 = html.indexOf('<div class="sub" id="vcalR">');
+  const adv = html.indexOf('<details class="adv">', r0);
+  const markup = a0 >= 0 && r0 > a0 && adv > r0 ? html.slice(a0, adv) : '';
+  const btns = [...markup.matchAll(/<button\b([^>]*)>/g)].map(m => ({ fn: (/onclick="(\w+)\(/.exec(m[1]) || [])[1], motion: /\sdata-motion(\s|=|$)/.test(' ' + m[1]) }));
+  const runs = ['vcalPart', 'vcalPartRotate', 'vcalPartXY', 'vcalRCheck'];
+  const free = ['vcalRelease', 'vcalTargetFromComponent', 'vcalSetPkg'];
+  report('blocks 4 and R: the four run buttons carry data-motion; 💨, «از قطعه‌ی انتخاب‌شده» and the package buttons do not',
+    markup.length > 0 && runs.every(f => btns.some(b => b.fn === f && b.motion))
+    && free.every(f => btns.some(b => b.fn === f) && btns.filter(b => b.fn === f).every(b => !b.motion)), JSON.stringify(btns));
+  const rNote = /<div class="warn-note">([\s\S]*?)<\/div>/.exec(html.slice(r0));
+  report('block R: its warn-note carries the racking (Y1/Y2), EDM and E-Stop residuals',
+    !!rNote && rNote[1].includes('Y1/Y2') && rNote[1].includes('EDM') && rNote[1].includes('E-Stop'), rNote ? rNote[1].slice(0, 80) : 'no note');
+}
 
 done();

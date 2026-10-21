@@ -34,8 +34,10 @@ camera_service stores it.
 Kinds: plate (B1: the top camera and the gantry scale, over the glass dot plate), tipgrid
 (B2: the bottom camera, mapped with a nozzle tip) and axes (B3, commit C6: each nozzle's rotation
 axis on the bottom camera, its focus depth and its runout, and the offsets they give in the
-nozzle_1 frame - propose_offsets). part, part_turns and part_verify come with commit C7; until
-then open_session refuses them with not_available.
+nozzle_1 frame - propose_offsets), and part, part_turns and part_verify (commit C7): a part on the
+nozzle seen from three R angles, the R scale and its direction from a part, and the rotate-and-
+verify of a correction. A part session's finish writes evidence (pick_verify or pick_reject) rather
+than a calibration record; part_verify reports and stores nothing.
 
 Coordinates follow vision_core (plan0201 section 2). The gantry pose of a stop is the one
 /api/status reports when the page asks for the sample, and every fit uses it relative to the
@@ -99,8 +101,8 @@ REASONS = (
     "no_lattice", "camera_reconnected", "vision_unavailable", "internal_error", "bad_request",
     "bad_json", "not_found", "method_not_allowed",
     # this module, commit C4 (not in section 7 either):
-    #   not_available       a session kind that arrives with a later commit (since C6: part,
-    #                       part_turns and part_verify, C7) (detail.kind, detail.commit)
+    #   not_available       a session kind that arrives with a later commit (detail.kind,
+    #                       detail.commit). Since C7 no kind is refused this way
     #   pose_mismatch       the gantry is not where the plan put it at a measurement (more than
     #                       POSE_TOL_MM off, or the datum changed during the run): a skipped
     #                       move, a jog, a Reset, or a gantry moved between begin and the first
@@ -146,11 +148,25 @@ REASONS = (
     #                       reason and no offset is proposed for it. detail: n, tip_spread_um,
     #                       floor_um, fit (B3); the B2 detail is d, e, n
     "z_scale_unknown",
+    #   (C7, the part kinds - part, part_turns, part_verify)
+    #   r_cal_missing       the part session with executor "server" has no verified active r_cal
+    #                       record: R's signed k_R, which says which way a nozzle turns a part, is
+    #                       not measured, and the factory figure is not allowed to decide it. Run
+    #                       part_turns (the R scale check) first. detail: n, why (server | turn). turn:
+    #                       a part_verify that turns R needs the measured scale the check used (the
+    #                       active record, k_r_assumed false) - the factory figure never turns a part
+    #   part_move_too_large part_verify's gantry move (|gantry_add|, limit PART_VERIFY_MAX_MM) or its
+    #                       rotation (|r_steps|, limit PART_R_STEPS_MAX) is larger than it may be:
+    #                       refused before anything moves. detail: n, why (gantry | rotation), d, lim,
+    #                       r_steps, r_lim. The part check gives the same reason as its VERDICT when its
+    #                       own correction is past these limits (detail.in_check true): a check whose
+    #                       correction part_verify could not carry out is never ok
+    "r_cal_missing", "part_move_too_large",
 )
 
 # What each session kind produces, and the record kinds the store keeps (camera_service.CAL_KINDS).
 CAL_KINDS = ("top_plate", "bottom_map", "nozzle_axes", "r_cal")
-LATER_KINDS = {"part": "C7", "part_turns": "C7", "part_verify": "C7"}
+LATER_KINDS = {}     # kinds answered not_available until their commit landed (none since C7)
 
 # plan0201 section 3, "Settle and freshness": frames that must agree at each measurement.
 SETTLE_FRAMES = {"top": 2, "bottom": 3}
@@ -955,6 +971,7 @@ class Session:
     kind = None             # "plate" | "tipgrid"
     record_kind = None      # what finish() produces: "top_plate" | "bottom_map"
     cam = None              # the camera it measures with
+    disposition = "record"  # what finish() is for: a calibration record (the part kinds say otherwise)
 
     def __init__(self, params, status, calib=None, active=None, now=None):
         if now is None:
@@ -979,7 +996,9 @@ class Session:
         self.size = None            # (w, h) all samples must have
         self.cam_meta = {}
         self.ended = None           # why the session is over: aborted reason, or "finished"
-        self.frames = {}            # "first" / "last": the evidence frames
+        self.frames = {}            # "first" / "last": the evidence frames; a kind keeps more by name
+                                    # (PartSession view_0..view_2, PartTurnsSession angle_j and closure,
+                                    # AxesSession nozzle_<n>), and its _finish reads them from here
         self.steps = _number(self._plan())
         self.next_i = self._next_measure(-1)
         problem = check_plan_limits(self.steps, self.limits, self.start)
@@ -1775,19 +1794,7 @@ class AxesSession(Session):
         return axes_params(p)
 
     def _preconditions(self, status):
-        bm = self.active.get("bottom_map")
-        J = None
-        if isinstance(bm, dict) and bm.get("verified") is not False and isinstance(bm.get("result"), dict):
-            try:
-                J = np.asarray(bm["result"].get("J"), dtype=np.float64).reshape(2, 2)
-                vcore._inv2(J)
-                if not np.isfinite(J).all():
-                    J = None
-            except (ValueError, TypeError):
-                J = None
-        if J is None:
-            why = "unverified" if isinstance(bm, dict) and bm.get("verified") is False else ("unusable" if isinstance(bm, dict) else "none")
-            raise Refusal(409, "no_bottom_map", why=why, id=bm.get("id") if isinstance(bm, dict) else None)
+        bm, J = _bottom_J(self.active)
         self.bmap, self.J = bm, J
         ops, info = plan_axes(status, self.calib, self.params)
         self.plan0, self.info = ops, info
@@ -1914,17 +1921,9 @@ class AxesSession(Session):
 
     # --- one measured stop -------------------------------------------------------------
     def _check_identity(self, i, k):
-        """The frames must come from the camera, at the size, the bottom map was made with: its J
-        is what turns their pixels into mm."""
-        cam = self.bmap.get("camera") if isinstance(self.bmap.get("camera"), dict) else {}
-        im = self.bmap.get("image") if isinstance(self.bmap.get("image"), dict) else {}
-        cw, ch = im.get("w"), im.get("h")
-        if (cw, ch) != tuple(self.size):
-            raise _Abort("image_size_changed", k=k + 1, i=i, cam="bottom", w=self.size[0], h=self.size[1], cw=cw, ch=ch,
-                         record=self.bmap.get("id"))
-        if cam.get("serial") is not None and cam.get("serial") != self.serial:
-            raise _Abort("camera_changed", k=k + 1, i=i, cam="bottom", serial=self.serial, cal_serial=cam.get("serial"),
-                         record=self.bmap.get("id"))
+        """The frames must come from the camera, at the size, the bottom map was made with (see
+        _check_bottom_identity)."""
+        _check_bottom_identity(self.bmap, self.size, self.serial, i, k)
         self.identity_checked = True
 
     def _rest(self, n):
@@ -2108,14 +2107,817 @@ class AxesSession(Session):
         return result
 
 
-_SESSION_KINDS = {"plate": PlateSession, "tipgrid": TipGridSession, "axes": AxesSession}
+# =======================================================================================
+# C7: a part on the nozzle (plan0201 section 6): the 3-view check, part_turns, part_verify
+# =======================================================================================
+
+PART_S90_FALLBACK = 1600        # 90 deg at K_R_DEFAULT (17.778 steps/deg), the factory figure: flagged
+PART_TURN_MOVES = 7             # part_turns: 8 views (the first, then 7 turns), then back by 7 x steps
+PART_TURN_STEPS_DEFAULT = 800   # 45 deg at the factory figure
+PART_TURN_STEPS_RANGE = (400, 1000)   # 22..56 deg a move: each turns the part 10 deg or more, none 90
+PART_STATION_SKIP_MM = 0.05     # the gantry stays where it is when its station is this close
+PART_VERIFY_MAX_MM = 0.4        # part_verify moves the gantry this far at most, out and back
+PART_R_STEPS_MAX = 1700         # part_verify turns the nozzle at most this many steps (about 95 deg)
+PART_R_POSE_TOL_STEPS = 2       # part_verify with a turn: R must still be where the check left it, to this
+PART_CROP_MM = 2.0              # the evidence crop reaches this far from the part's centre, each way
+PART_EXECUTORS = ("page", "server")
+PART_RUN_FIELDS = ("run_uid", "ref", "board", "feeder", "attempt")
+PART_PKG_NAMES = tuple(sorted(vcore.PACKAGES))
+
+PART_RESIDUALS = (
+    "The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) "
+    "and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel "
+    "limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards "
+    "acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is "
+    "known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is "
+    "lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R "
+    "at the last angle sent."
+)
+
+
+def _bottom_J(active):
+    """(record, J) of the active bottom map, when it verifies and its J is usable. Otherwise
+    no_bottom_map (409): pixels cannot be turned into mm, so nothing is measured or moved."""
+    bm = active.get("bottom_map") if isinstance(active, dict) else None
+    J = None
+    if isinstance(bm, dict) and bm.get("verified") is not False and isinstance(bm.get("result"), dict):
+        try:
+            J = np.asarray(bm["result"].get("J"), dtype=np.float64).reshape(2, 2)
+            vcore._inv2(J)
+            if not np.isfinite(J).all():
+                J = None
+        except (ValueError, TypeError):
+            J = None
+    if J is None:
+        why = "unverified" if isinstance(bm, dict) and bm.get("verified") is False else ("unusable" if isinstance(bm, dict) else "none")
+        raise Refusal(409, "no_bottom_map", why=why, id=bm.get("id") if isinstance(bm, dict) else None)
+    return bm, J
+
+
+def _check_bottom_identity(bmap, size, serial, i, k):
+    """The frames must come from the camera, at the size, the bottom map was made with: its J is
+    what turns their pixels into mm. _Abort (the run ends) otherwise."""
+    cam = bmap.get("camera") if isinstance(bmap.get("camera"), dict) else {}
+    im = bmap.get("image") if isinstance(bmap.get("image"), dict) else {}
+    cw, ch = im.get("w"), im.get("h")
+    if (cw, ch) != tuple(size):
+        raise _Abort("image_size_changed", k=k + 1, i=i, cam="bottom", w=size[0], h=size[1], cw=cw, ch=ch,
+                     record=bmap.get("id"))
+    if cam.get("serial") is not None and cam.get("serial") != serial:
+        raise _Abort("camera_changed", k=k + 1, i=i, cam="bottom", serial=serial, cal_serial=cam.get("serial"),
+                     record=bmap.get("id"))
+
+
+def _active_k_r(active):
+    """(signed k_R, record id) of the active r_cal record, when it verifies and carries a finite,
+    non-zero k_r; (None, id or None) otherwise. The figure is measured by part_turns only."""
+    rec = active.get("r_cal") if isinstance(active, dict) else None
+    if not isinstance(rec, dict) or rec.get("verified") is False or not isinstance(rec.get("result"), dict):
+        return None, (rec.get("id") if isinstance(rec, dict) else None)
+    k = _num(rec["result"].get("k_r"))
+    if k is None or k == 0.0:
+        return None, rec.get("id")
+    return k, rec.get("id")
+
+
+def _r_now(status, n):
+    """R's commanded steps for nozzle n in a status (the server's belief: the boards acknowledge
+    nothing), or None when the status does not carry it."""
+    rs = status.get("r_steps") if isinstance(status, dict) else None
+    return _num(rs.get("r_%d" % n)) if isinstance(rs, dict) else None
+
+
+def _verify_move_check(corr):
+    """part_verify's own limits (PART_VERIFY_MAX_MM on the gantry move, PART_R_STEPS_MAX on the
+    turn) applied to a part check's correction (C7 review). Returns (True, None, None), or
+    (False, "part_move_too_large", detail) with in_check true: a correction past them could never be
+    verified, so the check must not call the part ok. |gantry_add| is |v| for a rotation's own
+    coupling, so for 0603 (d_max 0.5 mm) the gantry limit of 0.4 mm is the one that bites."""
+    add = [float(x) for x in np.asarray(corr["gantry_add_mm"], dtype=np.float64).reshape(2)]
+    d = math.hypot(*add)
+    rs = int(corr["r_steps"])
+    if d > PART_VERIFY_MAX_MM or abs(rs) > PART_R_STEPS_MAX:
+        return False, "part_move_too_large", {
+            "why": "gantry" if d > PART_VERIFY_MAX_MM else "rotation", "d": round(d, 4),
+            "lim": PART_VERIFY_MAX_MM, "r_steps": rs, "r_lim": PART_R_STEPS_MAX, "in_check": True}
+    return True, None, None
+
+
+def part_station(calib, n):
+    """Where nozzle n goes over the bottom camera: bottom_camera_center - (seed_n - seed_1), the
+    server's bcc - off_n, from the nozzle-calibration data the page sent. Returns (bcc, station,
+    seed_rel, frame). nozzle_no_offset (409) when the bottom camera centre is missing: the gantry
+    pose for the nozzle would be a guess."""
+    bcc = calib.get("bottom_camera_center") if isinstance(calib, dict) else None
+    x = _num(bcc.get("x_mm")) if isinstance(bcc, dict) else None
+    y = _num(bcc.get("y_mm")) if isinstance(bcc, dict) else None
+    seeds, frame = axes_seeds(calib, [n])          # nozzle_no_offset when an offset is missing
+    if x is None or y is None:
+        raise Refusal(409, "nozzle_no_offset", n=n, frame=frame, why="no_bottom_camera_center")
+    return (x, y), axes_station((x, y), seeds[n]), seeds[n], frame
+
+
+def _part_focus(calib, status, n, T):
+    """Nozzle n's focus, from the nozzle-calibration data: its focus_z_steps, and only when the
+    nozzle is marked calibrated (the server marks it when such a figure is written). The Z to lower
+    it to for a part of thickness T is focus - T, in mm of the status's z scale. Refusals:
+    z_scale_unknown (no scale to convert steps), nozzle_not_measured (no focus or not calibrated),
+    bad_request (a focus above the part's own depth: the part would sit above its focus)."""
+    ppm = _z_ppm(status)
+    if ppm is None:
+        raise Refusal(409, "z_scale_unknown", n=n, why="no_z_cfg")
+    noz = calib.get("nozzles") if isinstance(calib, dict) and isinstance(calib.get("nozzles"), dict) else {}
+    e = noz.get(str(n))
+    fz = _num(e.get("focus_z_steps")) if isinstance(e, dict) else None
+    if fz is None or fz <= 0:
+        raise Refusal(409, "nozzle_not_measured", n=n, why="no_focus")
+    if e.get("calibrated") is not True:
+        raise Refusal(409, "nozzle_not_measured", n=n, why="not_calibrated")
+    focus_mm = fz / ppm
+    z_part = focus_mm - T
+    if z_part < 0.0:
+        raise Refusal(400, "bad_request", param="calib.nozzles.%d.focus_z_steps" % n, value=fz,
+                      why="focus_above_part", T_mm=T, focus_mm=round(focus_mm, 4))
+    return {"focus_z_steps": int(fz), "focus_mm": focus_mm, "z_part_mm": z_part, "z_ppm": ppm}
+
+
+def _part_homed(status, n):
+    """A part on a nozzle whose height nobody knows is refused: no head reset homed the nozzles
+    (z_unknown), or the reset did not see this nozzle reach its home sensor (nozzle_unhomed)."""
+    if not isinstance(status, dict) or status.get("z_homed") is not True:
+        raise Refusal(409, "z_unknown", n=n, why="not_homed")
+    if n in _unhomed(status):
+        raise Refusal(409, "nozzle_unhomed", n=n, why="part_nozzle")
+
+
+def _part_head_ops(status, calib, n, pk, z_ms):
+    """The head of every part plan: the lower lamp; every nozzle the status believes down goes up
+    (and the wait for it); the gantry to nozzle n's station unless it is within PART_STATION_SKIP_MM
+    already; nozzle n down to focus - T; the wait for it. Returns (ops, info).
+    WARNING this moves the gantry and lowers nozzle n to a depth it reaches by belief - the Z
+    height is what was sent. The standing residuals hold: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+    fo = _part_focus(calib, status, n, pk["T"])
+    bcc, station, seed, frame = part_station(calib, n)
+    sx, sy = _status_xy(status)
+    N = fa_num(n)
+    ops = [_op("light", "روشن کردن چراغ پایین تا نوک و قطعه دیده شوند", cam="lower", state=1)]
+    ops += _raise_ops(status, (), z_ms)
+    moved = math.hypot(station[0] - sx, station[1] - sy) > PART_STATION_SKIP_MM
+    if moved:
+        ops.append(_op("moveto", "بردن نازل %s روی دوربین پایین؛ همه‌ی نازل‌ها بالا هستند" % N,
+                       x=round(station[0], 4), y=round(station[1], 4)))
+    ops.append(_op("z", "پایین بردن نازل %s تا فوکوس منهای ضخامت قطعه (%s mm)" % (N, fa_num(fo["z_part_mm"], 3)),
+                   nozzle=n, mm=round(fo["z_part_mm"], 4)))
+    ops.append(_op("wait", "صبر تا نازل %s پایین برود؛ برد هد پایان حرکت را خبر نمی‌دهد" % N,
+                   ms=_wait_ms(fo["z_part_mm"], z_ms)))
+    info = {"nozzle": n, "pkg": pk["name"], "T_mm": pk["T"], "bcc": list(bcc), "station": list(station),
+            "seed_rel_mm": list(seed), "seed_frame": frame, "moved": moved, "start": [sx, sy],
+            "g0": [station[0], station[1]] if moved else [sx, sy],
+            "focus_z_steps": fo["focus_z_steps"], "focus_mm": round(fo["focus_mm"], 4),
+            "z_part_mm": round(fo["z_part_mm"], 4), "z_ppm": fo["z_ppm"]}
+    return ops, info
+
+
+def plan_part(status, calib, p, k_meas=None, r_cal_id=None):
+    """The part session's plan (plan0201 section 6, C7): the 3-view check of a part on nozzle n.
+
+      * the head (_part_head_ops): lamp, every nozzle that is down goes up, the gantry to the
+        station, nozzle n down to focus - T;
+      * view 0 at the nozzle's R angle; R +S90, a wait, view 1; R +S90, a wait, view 2.
+      S90 = round(90 |k_R|) from the active r_cal (k_meas), else PART_S90_FALLBACK, flagged
+      (k_r_assumed). executor "server" with no measured k_R is refused (r_cal_missing): the server
+      cannot be left to assume which way R turns.
+      No ask op: a part that is not seen ends the run with its reason (on_measure_failure).
+
+    Returns (ops, info). WARNING this plan moves the gantry to the bottom camera and lowers
+    nozzle n to focus - T; R turns by 2 x S90 and is NOT turned back, so the nozzle keeps the part
+    at its last angle. The standing residuals hold: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+    n, pk = p["nozzle"], vcore.PACKAGES[p["pkg"]]
+    pk = dict(pk, name=p["pkg"])
+    _part_homed(status, n)
+    if p["executor"] == "server" and k_meas is None:
+        raise Refusal(409, "r_cal_missing", n=n, why="server")
+    if k_meas is None:
+        s90, k_used, assumed = PART_S90_FALLBACK, vcore.K_R_DEFAULT, True
+    else:
+        s90, k_used, assumed = int(round(90.0 * abs(k_meas))), float(k_meas), False
+    ops, info = _part_head_ops(status, calib, n, pk, p["z_ms_per_mm"])
+    N = fa_num(n)
+    for k in range(3):
+        if k:
+            ops.append(_op("r", "چرخش نازل %s به‌اندازه‌ی ۹۰ درجه (%s گام)، بار %s از ۲" % (N, fa_num(s90, 0, True), fa_num(k)),
+                           nozzle=n, steps=s90))
+            ops.append(_op("wait", "صبر تا چرخش نازل %s تمام شود؛ برد هد پایان حرکت را خبر نمی‌دهد" % N,
+                           ms=_r_wait_ms(s90, p["r_ms_per_step"])))
+        ops.append(_op("measure", "عکس قطعه روی نازل %s، زاویه‌ی %s از ۳" % (N, fa_num(k + 1)),
+                       what="part", cam="bottom", frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="view", k=k))
+    info.update(s90_steps=s90, k_r=k_used, k_r_assumed=assumed, k_r_measured=k_meas, r_cal_id=r_cal_id)
+    return _number(_poses(ops, 0)), info
+
+
+def plan_part_turns(status, calib, p):
+    """part_turns' plan (C7): the R scale and its direction from a part held on nozzle n. Its
+    head is plan_part's; then the part at 8 angles - the first view, then 7 turns of `steps` with a
+    view after each - then R back by 7 x steps (net 0) and a closure view. Nothing is raised at the
+    end: the part stays on the nozzle, as after plan_part.
+    WARNING this plan turns R by 7 x steps and back, and moves the gantry to the bottom camera. The
+    standing residuals hold: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+    n, pk = p["nozzle"], dict(vcore.PACKAGES[p["pkg"]], name=p["pkg"])
+    _part_homed(status, n)
+    ops, info = _part_head_ops(status, calib, n, pk, p["z_ms_per_mm"])
+    s = int(p["steps"])
+    N = fa_num(n)
+    ops.append(_op("measure", "نوک و قطعه‌ی نازل %s در زاویه‌ی ۱ از ۸" % N, what="part", cam="bottom",
+                   frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="angle", j=0, cum=0))
+    for j in range(1, PART_TURN_MOVES + 1):
+        ops.append(_op("r", "چرخش نازل %s، %s از ۸ (%s گام)" % (N, fa_num(j + 1), fa_num(s, 0, True)), nozzle=n, steps=s))
+        ops.append(_op("wait", "صبر تا چرخش نازل %s تمام شود؛ برد هد پایان حرکت را خبر نمی‌دهد" % N,
+                       ms=_r_wait_ms(s, p["r_ms_per_step"])))
+        ops.append(_op("measure", "قطعه‌ی نازل %s در زاویه‌ی %s از ۸" % (N, fa_num(j + 1)), what="part", cam="bottom",
+                       frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="angle", j=j, cum=j * s))
+    back = -PART_TURN_MOVES * s
+    ops.append(_op("r", "برگرداندن چرخش نازل %s (%s گام؛ جمع چرخش‌ها صفر)" % (N, fa_num(back)), nozzle=n, steps=back))
+    ops.append(_op("wait", "صبر تا چرخش برگشت نازل %s تمام شود" % N, ms=_r_wait_ms(back, p["r_ms_per_step"])))
+    ops.append(_op("measure", "قطعه‌ی نازل %s پس از برگشت چرخش (بسته‌شدن دور)" % N, what="part", cam="bottom",
+                   frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="closure", j=None, cum=0))
+    info.update(steps=s, turn_moves=PART_TURN_MOVES)
+    return _number(_poses(ops, 0)), info
+
+
+def plan_part_verify(status, part, p):
+    """part_verify's plan (C7): R by the correction (r_steps), a measurement of the angle and the
+    centre; the gantry by gantry_add, a measurement of the centre (|m4 - a| is the XY residual);
+    the gantry back to g0. Report only: nothing is stored and nothing is corrected.
+    The nozzle is not raised. A rotation of 0 steps sends no R datagram at all.
+    WARNING this plan turns R and moves the gantry by up to PART_VERIFY_MAX_MM and back, while the
+    part is on the nozzle at its last Z. The standing residuals hold: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+    n = part["nozzle"]
+    g0, add, rs = part["g0"], part["gantry_add_mm"], int(part["r_steps"])
+    N = fa_num(n)
+    ops = []
+    if rs:
+        ops.append(_op("r", "چرخش نازل %s به‌اندازه‌ی اصلاح (%s گام)" % (N, fa_num(rs, 0, True)), nozzle=n, steps=rs))
+        ops.append(_op("wait", "صبر تا چرخش نازل %s تمام شود؛ برد هد پایان حرکت را خبر نمی‌دهد" % N,
+                       ms=_r_wait_ms(rs, p["r_ms_per_step"])))
+    ops.append(_op("measure", "قطعه‌ی نازل %s بعد از چرخش، پیش از حرکت گانتری" % N, what="part", cam="bottom",
+                   frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="verify_rot"))
+    ops.append(_op("moveto", "حرکت گانتری به‌اندازه‌ی اصلاح (%s، %s mm)" % (fa_num(add[0], 4, True), fa_num(add[1], 4, True)),
+                   x=round(g0[0] + add[0], 4), y=round(g0[1] + add[1], 4)))
+    ops.append(_op("measure", "قطعه‌ی نازل %s بعد از حرکت گانتری: باید روی محور باشد" % N, what="part", cam="bottom",
+                   frames=SETTLE_FRAMES["bottom"], nozzle=n, stage="verify_xy"))
+    ops.append(_op("moveto", "برگشت گانتری به نقطه‌ی قطعه", x=round(g0[0], 4), y=round(g0[1], 4)))
+    return _number(_poses(ops, 0))
+
+
+def part_params(p):
+    """part's params, checked. nozzle 1..12 (required), pkg 0201/0402/0603, target_deg (required,
+    the machine angle the part is to be put at), expected_deg (the pick angle, optional: when given
+    the part's skew from it is what is bounded), d_max_mm and dtheta_max_deg (the package's own
+    limits unless given), executor page (the default) or server, run (required with server:
+    run_uid, ref, board, feeder, attempt), r_ms_per_step (0.3), z_ms_per_mm (100)."""
+    p = p if isinstance(p, dict) else {}
+    out = _part_common(p)
+    pk = vcore.PACKAGES[out["pkg"]]
+    target = _num(p.get("target_deg"))
+    if target is None or not -180.0 <= target <= 180.0:
+        raise Refusal(400, "bad_request", param="params.target_deg", value=p.get("target_deg"), min=-180, max=180)
+    exp = p.get("expected_deg")
+    if exp is not None:
+        exp = _num(exp)
+        if exp is None or not -180.0 <= exp <= 180.0:
+            raise Refusal(400, "bad_request", param="params.expected_deg", value=p.get("expected_deg"))
+    dmax = _param(p, "d_max_mm", float(pk["d_max"]), 0.01, 2.0)
+    dth = _param(p, "dtheta_max_deg", float(pk["dtheta_max"]), 0.0, 90.0)
+    executor = p.get("executor", "page")
+    if executor not in PART_EXECUTORS:
+        raise Refusal(400, "bad_request", param="params.executor", value=executor, allowed=list(PART_EXECUTORS))
+    run = None
+    if executor == "server":
+        raw = p.get("run")
+        if not isinstance(raw, dict):
+            raise Refusal(400, "bad_request", param="params.run", why="server_needs_run_context", fields=list(PART_RUN_FIELDS))
+        run = {}
+        for key in PART_RUN_FIELDS:
+            val = raw.get(key)
+            if key == "attempt":
+                a = _num(val)
+                if a is None or a != int(a) or a < 1:
+                    raise Refusal(400, "bad_request", param="params.run.attempt", value=val)
+                run[key] = int(a)
+            elif isinstance(val, bool) or not isinstance(val, (str, int)) or str(val).strip() == "" or len(str(val)) > 64:
+                raise Refusal(400, "bad_request", param="params.run." + key, value=val)
+            else:
+                run[key] = str(val)
+    out.update(target_deg=float(target), expected_deg=None if exp is None else float(exp), d_max_mm=dmax,
+               dtheta_max_deg=dth, executor=executor, run=run)
+    return out
+
+
+def _part_common(p):
+    """The fields every part kind takes: nozzle, pkg, and the wait speeds."""
+    n = _num(p.get("nozzle"))
+    if n is None or n != int(n) or not 1 <= n <= 12:
+        raise Refusal(400, "bad_request", param="params.nozzle", value=p.get("nozzle"), min=1, max=12)
+    pkg = p.get("pkg", "0201")
+    if not isinstance(pkg, str) or pkg not in vcore.PACKAGES:
+        raise Refusal(400, "bad_request", param="params.pkg", value=pkg, allowed=list(PART_PKG_NAMES))
+    return {"nozzle": int(n), "pkg": pkg,
+            "r_ms_per_step": _param(p, "r_ms_per_step", 0.3, 0.0, 10.0),
+            "z_ms_per_mm": _param(p, "z_ms_per_mm", Z_MS_PER_MM, 0.0, 2000.0)}
+
+
+def part_turns_params(p):
+    """part_turns' params: nozzle and pkg as part; steps (800: 45 deg at the factory figure), kept
+    within PART_TURN_STEPS_RANGE - a move under 10 deg is not seen, a move of 90 deg or more is
+    ambiguous on a two-terminal chip."""
+    p = p if isinstance(p, dict) else {}
+    out = _part_common(p)
+    lo, hi = PART_TURN_STEPS_RANGE
+    out["steps"] = _param(p, "steps", PART_TURN_STEPS_DEFAULT, lo, hi, integer=True)
+    return out
+
+
+def part_verify_params(p):
+    """part_verify's params: part, the finish result of a part session that said ok. Checked here
+    field by field: the gantry move within PART_VERIFY_MAX_MM and the rotation within
+    PART_R_STEPS_MAX - a larger one is refused (part_move_too_large) before anything moves."""
+    p = p if isinstance(p, dict) else {}
+    part = p.get("part")
+    if not isinstance(part, dict):
+        raise Refusal(400, "bad_request", param="params.part", why="no_part_result")
+
+    def bad(why, **det):
+        raise Refusal(400, "bad_request", param="params.part", why=why, **det)
+
+    if part.get("verdict") != "ok":
+        bad("verdict_not_ok", verdict=part.get("verdict"), part_reason=part.get("reason"))
+    n = _num(part.get("nozzle"))
+    if n is None or n != int(n) or not 1 <= n <= 12:
+        bad("nozzle", value=part.get("nozzle"))
+    if not isinstance(part.get("pkg"), str) or part.get("pkg") not in vcore.PACKAGES:
+        bad("pkg", value=part.get("pkg"))
+    for key, cnt in (("g0", 2), ("gantry_add_mm", 2), ("axis_mm", 2), ("v_mm", 2)):
+        val = part.get(key)
+        if not isinstance(val, (list, tuple)) or len(val) != cnt or any(_num(x) is None for x in val):
+            bad("not_numbers", key=key)
+    for key in ("target_deg", "rotate_deg_actual", "theta_meas_deg"):
+        if _num(part.get(key)) is None:
+            bad("not_numbers", key=key)
+    rs = _num(part.get("r_steps"))
+    if rs is None or rs != int(rs):
+        bad("not_numbers", key="r_steps")
+    rs = int(rs)
+    if not isinstance(part.get("bottom_map_id"), str) or not isinstance(part.get("datum_id"), str):
+        bad("ids")
+    if part.get("r_cal_id") is not None and not isinstance(part.get("r_cal_id"), str):
+        bad("ids")
+    r0 = _num(part.get("r_steps_at_check"))
+    if r0 is None or r0 != int(r0):
+        bad("not_numbers", key="r_steps_at_check")
+    add = [float(x) for x in part["gantry_add_mm"]]
+    if math.hypot(*add) > PART_VERIFY_MAX_MM or abs(rs) > PART_R_STEPS_MAX:
+        raise Refusal(409, "part_move_too_large", n=int(n), why="gantry" if math.hypot(*add) > PART_VERIFY_MAX_MM else "rotation",
+                      d=round(math.hypot(*add), 4), lim=PART_VERIFY_MAX_MM, r_steps=rs, r_lim=PART_R_STEPS_MAX)
+    # k_r_assumed, r_cal_id and r_steps_at_check are what the check measured with: a turn is refused
+    # unless they still hold (PartVerifySession._preconditions). Passed through as the check gave them.
+    return {"part": {"nozzle": int(n), "pkg": part["pkg"], "g0": [float(x) for x in part["g0"]],
+                     "gantry_add_mm": add, "axis_mm": [float(x) for x in part["axis_mm"]],
+                     "v_mm": [float(x) for x in part["v_mm"]], "target_deg": float(part["target_deg"]),
+                     "r_steps": rs, "rotate_deg_actual": float(part["rotate_deg_actual"]),
+                     "theta_meas_deg": float(part["theta_meas_deg"]), "bottom_map_id": part["bottom_map_id"],
+                     "datum_id": part["datum_id"], "k_r_assumed": part.get("k_r_assumed"),
+                     "r_cal_id": part.get("r_cal_id"), "r_steps_at_check": int(r0)},
+            "r_ms_per_step": _param(p, "r_ms_per_step", 0.3, 0.0, 10.0),
+            "z_ms_per_mm": _param(p, "z_ms_per_mm", Z_MS_PER_MM, 0.0, 2000.0)}
+
+
+def _average_views(res):
+    """One measurement from a stop's settled frames (each a measure_chip result, all ok): the mean
+    centre, the mean image angle (a mod-180 mean: the angle is doubled, averaged and halved), the
+    mean sizes, the smallest area ratio, the most pairs, the largest sigma. The image is the last
+    frame's, which the record's size is taken from."""
+    def mean(key):
+        vals = [_num(r.get(key)) for r in res]
+        return None if any(v is None for v in vals) else float(np.mean(vals))
+
+    th2 = [math.radians(2.0 * float(r["theta_img_deg"])) for r in res]
+    th = math.degrees(0.5 * math.atan2(float(np.mean(np.sin(th2))), float(np.mean(np.cos(th2))))) % 180.0
+    sig = [_num(r.get("sigma_px")) for r in res]
+    return {"ok": True, "reason": None, "detail": {}, "u": mean("u"), "v": mean("v"), "theta_img_deg": th,
+            "len_mm": mean("len_mm"), "wid_mm": mean("wid_mm"), "sep_mm": mean("sep_mm"),
+            "area_ratio": min(float(r["area_ratio"]) for r in res),
+            "n_pairs": max(int(r["n_pairs"]) for r in res),
+            "sigma_px": None if any(s is None for s in sig) else max(sig),
+            "image": dict(res[-1]["image"]), "frames": len(res)}
+
+
+def _crop_box(u, v, J, W, H):
+    """The evidence crop round a centre (u, v): PART_CROP_MM each way, clipped to the frame.
+    Returns {x0, y0, w, h} in full-resolution pixels."""
+    smax = float(np.linalg.svd(np.asarray(J, dtype=np.float64).reshape(2, 2), compute_uv=False)[0])
+    h = int(math.ceil(PART_CROP_MM * smax))
+    cu, cv = int(round(u)), int(round(v))
+    x0, y0 = max(0, cu - h), max(0, cv - h)
+    x1, y1 = min(W, cu + h + 1), min(H, cv + h + 1)
+    return {"x0": x0, "y0": y0, "w": max(0, x1 - x0), "h": max(0, y1 - y0)}
+
+
+def _part_views_plain(views):
+    """The view measurements a record keeps (no image; the image is the evidence)."""
+    keep = ("u", "v", "theta_img_deg", "sep_mm", "len_mm", "wid_mm", "sigma_px", "frames", "area_ratio", "n_pairs")
+    return [{k: vw.get(k) for k in keep} for vw in views]
+
+
+class _PartSession(Session):
+    """What the three part kinds share: the active bottom map's J (no_bottom_map otherwise), the
+    frames' camera and size checked against that map, the averaged measurement of each stop, the
+    frame kept for the evidence, and the view that R's signed k_R comes from (r_cal)."""
+
+    cam = "bottom"
+    disposition = None      # set by each part kind: "evidence" or "report" (the turns kind records)
+
+    def _preconditions(self, status):
+        self.bmap, self.J = _bottom_J(self.active)
+        self.identity_checked = False
+        self.views = {}          # key -> the stop's averaged measurement
+        self.r_at = {}           # key -> R's commanded steps at that stop (the status's belief)
+        self.k_meas, self.r_cal_id = _active_k_r(self.active)
+
+    def _key(self, op):
+        raise NotImplementedError
+
+    def _near(self, op, c):
+        return c
+
+    def measure_one(self, i, img):
+        H, W = img.shape
+        return vcore.measure_chip(img, self._near(self.steps[i], vcore._centre(W, H)), self.J, self.pkg_name)
+
+    def _accept(self, i, op, frames, g, d, status, settle):
+        k = int(op.get("pose", 0))
+        if not self.identity_checked:
+            _check_bottom_identity(self.bmap, self.size, self.serial, i, k)
+            self.identity_checked = True
+        n = int(op["nozzle"])
+        res = [f[3] for f in frames]
+        avg = _average_views(res)
+        entry = self._sample_entry(i, op, frames, g, d, status, settle)
+        rs = status.get("r_steps") if isinstance(status.get("r_steps"), dict) else {}
+        entry.update(nozzle=n, stage=op.get("stage"), z_steps=_z_steps(status, n), r_steps=_num(rs.get("r_%d" % n)))
+        self.samples.append(entry)
+        key = self._key(op)
+        self.views[key] = avg
+        self.r_at[key] = entry.get("r_steps")
+        seq, img, meta, _r = frames[-1]
+        self.frames[key] = {"which": key, "i": i, "pose": k, "seq": seq, "img": img, "meta": meta}
+        live = {"stage": op.get("stage"), "k": op.get("k"), "nozzle": n, "u": round(avg["u"], 3), "v": round(avg["v"], 3),
+                "theta_img_deg": round(avg["theta_img_deg"], 2), "sep_mm": round(avg["sep_mm"], 4)}
+        out = self._after(i, op, avg, live)
+        out["live"] = live
+        return out
+
+    def _after(self, i, op, avg, live):
+        return {}
+
+    def _view_meta(self, key):
+        fr = self.frames.get(key) or {}
+        meta = fr.get("meta") or {}
+        return {"seq": fr.get("seq"), "frame_num": meta.get("frame_num"), "host_ts": meta.get("host_ts")}
+
+    def _c(self):
+        W, H = self.size
+        return vcore._centre(W, H)
+
+
+class PartSession(_PartSession):
+    """The part on the nozzle, seen from three R angles (plan_part): view 0 at the nozzle's angle,
+    then +S90 twice. finish runs part_from_views (the offset v and the angle at view 2, theta_meas),
+    place_correction with the signed k_R when one is measured (else the factory figure, flagged,
+    with the other figure beside it for comparison), and correction_bounds_ok (the skew from
+    expected_deg when given), then _verify_move_check: an ok verdict is one part_verify can carry
+    out (the same gantry and rotation limits), so a larger correction is a reject, part_move_too_large. The verdict ok or reject goes into a pick_verify or pick_reject
+    evidence record, which camera_service writes; no calibration record is stored, and nothing
+    is activated.
+
+    WARNING the same residuals as plan_part: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+
+    kind, record_kind = "part", None
+    disposition = "evidence"
+
+    def _params(self, p):
+        return part_params(p)
+
+    def _preconditions(self, status):
+        _PartSession._preconditions(self, status)
+        self.plan0, self.info = plan_part(status, self.calib, self.params, self.k_meas, self.r_cal_id)
+        self.s90 = self.info["s90_steps"]
+        self.z_part = self.info["z_part_mm"]
+        self.pkg_name = self.params["pkg"]
+        self.g0 = tuple(self.info["g0"])
+
+    def _plan(self):
+        return [dict(op) for op in self.plan0]
+
+    def _nozzle_down(self):
+        return self.params["nozzle"]
+
+    def _key(self, op):
+        return "view_%d" % int(op["k"])
+
+    def _provenance(self):
+        return {"bottom_map_id": self.bmap.get("id"), "r_cal_id": self.r_cal_id, "k_r": self.info["k_r"],
+                "k_r_assumed": self.info["k_r_assumed"], "s90_steps": self.s90, "station": self.info["station"],
+                "bcc": self.info["bcc"], "focus_z_steps": self.info["focus_z_steps"], "z_part_mm": self.z_part,
+                "T_mm": self.info["T_mm"], "calib_frame": self.info["seed_frame"]}
+
+    def _finish(self):
+        W, H = self.size
+        c = self._c()
+        Ji = vcore._inv2(self.J)
+        n, pkg = self.params["nozzle"], self.pkg_name
+        vws = [self.views["view_%d" % k] for k in range(3)]
+        k_r = self.k_meas
+        pv = vcore.part_from_views(vws, self.J, pkg, k_r=k_r)
+        base = {"kind": "part", "nozzle": n, "pkg": pkg, "target_deg": self.params["target_deg"],
+                "expected_deg": self.params["expected_deg"], "executor": self.params["executor"],
+                "run": self.params["run"], "g0": list(self.g0), "z_part_mm": self.z_part,
+                "focus_z_steps": self.info["focus_z_steps"], "bottom_map_id": self.bmap.get("id"),
+                "r_cal_id": self.r_cal_id, "k_r": self.info["k_r"], "k_r_assumed": self.info["k_r_assumed"],
+                "datum_id": self.datum_id, "scale_source": "gantry_commanded", "J": np.asarray(self.J),
+                "image": {"w": W, "h": H}, "centre_px": c, "s90_steps": self.s90,
+                "views": [dict(_part_views_plain([vws[k]])[0], k=k, frame=self._view_meta("view_%d" % k),
+                               crop=_crop_box(vws[k]["u"], vws[k]["v"], self.J, W, H)) for k in range(3)],
+                "d_max_mm": self.params["d_max_mm"], "dtheta_max_deg": self.params["dtheta_max_deg"],
+                # R's commanded steps where the check left it (view 2, the last stop): a part_verify that
+                # turns R from here must find R still there (PartVerifySession._preconditions).
+                "r_steps_at_check": None if self.r_at.get("view_2") is None else int(self.r_at["view_2"])}
+        if not pv["ok"]:
+            return dict(base, verdict="reject", reason=pv["reason"], detail=pv.get("detail") or {},
+                        sigma_um=pv.get("sigma_um"), rotations_deg=pv.get("rotations_deg"), v_mm=None,
+                        axis_mm=None, theta_meas_deg=None, correction=None, correction_default=None,
+                        r_steps=None, rotate_deg=None, rotate_deg_actual=None, gantry_add_mm=None, bounds=None)
+        v_mm, theta = np.asarray(pv["v_mm"], dtype=np.float64), float(pv["theta_meas_deg"])
+        k_used = vcore.K_R_DEFAULT if k_r is None else k_r
+        corr = vcore.place_correction(v_mm, theta, self.params["target_deg"], k_used)
+        corr_default = None if k_r is None else vcore.place_correction(v_mm, theta, self.params["target_deg"], vcore.K_R_DEFAULT)
+        ok, why, det = vcore.correction_bounds_ok(corr, pv, pkg, self.params["d_max_mm"], self.params["dtheta_max_deg"],
+                                                  expected_deg=self.params["expected_deg"])
+        if ok:
+            # ok must mean verifiable: part_verify refuses a move past these limits, so a correction past
+            # them is a reject here, with the same reason and numbers. The correction stays in the
+            # evidence (for the record); the answer does not carry it (camera_service). A move within the
+            # limits keeps the bounds detail (the skew's basis and figure); only a refusal replaces it.
+            vok, vwhy, vdet = _verify_move_check(corr)
+            if not vok:
+                ok, why, det = vok, vwhy, vdet
+        verdict = "ok" if ok else "reject"
+        bounds = {"ok": bool(ok), "reason": None if ok else why, "detail": _plain(det)}
+        return dict(base, verdict=verdict, reason=None if ok else why, detail={} if ok else _plain(det),
+                    sigma_um=pv["sigma_um"], rotations_deg=pv["rotations_deg"],
+                    v_mm=v_mm, axis_mm=np.asarray(pv["axis_mm"]), theta_meas_deg=theta,
+                    sep_mm=pv["sep_mm"], len_mm=pv["len_mm"], wid_mm=pv["wid_mm"], area_ratio=pv["area_ratio"],
+                    n_pairs=pv["n_pairs"], correction=corr, correction_default=corr_default,
+                    r_steps=corr["r_steps"], rotate_deg=corr["rotate_deg"],
+                    rotate_deg_actual=corr["rotate_deg_actual"], gantry_add_mm=corr["gantry_add_mm"], bounds=bounds)
+
+    def finish(self):
+        if self.ended:
+            raise Refusal(409, "not_found", abort=True, why="session_over", ended=self.ended)
+        if self.next_i is not None:
+            raise Refusal(409, "session_incomplete", done=len(self.samples), total=self.n_measures(),
+                          next_i=self.next_i)
+        try:
+            result = _plain(self._finish())
+        except ValueError as e:
+            self.ended = "fit_failed"
+            raise Refusal(200, "fit_failed", abort=True, error=str(e))
+        self.ended = "finished"
+        t_end = float(self.now())
+        body = part_evidence_body(self.session_id, result, _iso(t_end))
+        frames = [self.frames[k] for k in ("view_0", "view_1", "view_2")]
+        return {"kind": "part", "disposition": "evidence", "verdict": result["verdict"], "reason": result["reason"],
+                "detail": result["detail"], "result": result, "evidence": body, "frames": frames,
+                "samples": {"schema": SCHEMA, "kind": "part", "session_id": self.session_id,
+                            "start": list(self.start), "image": {"w": self.size[0], "h": self.size[1]},
+                            "samples": self.samples}}
+
+
+def part_evidence_body(session_id, result, created_utc):
+    """The pick_verify or pick_reject record's body (the content its id names): the verdict, the
+    three views with their crops (the frame numbers and host times, the crop boxes), the offset,
+    the angle, the correction, the sigma and the bounds it was judged by, the calibration ids the
+    numbers came from, the datum, and scale_source 'gantry_commanded' - the figures are in the
+    gantry's commanded mm through the bottom map's J, not the approximate MICRONS_PER_PIXEL that
+    the older bottom-camera records carry with scale_verified false."""
+    ok = result.get("verdict") == "ok"
+    return {"schema": SCHEMA, "kind": "pick_verify" if ok else "pick_reject", "outcome": "ok" if ok else "reject",
+            "session_id": session_id, "created_utc": created_utc, "reason": result.get("reason"),
+            "detail": result.get("detail") or {}, "nozzle": result["nozzle"], "pkg": result["pkg"],
+            "target_deg": result["target_deg"], "expected_deg": result["expected_deg"],
+            "executor": result["executor"], "run": result["run"],
+            "views": result["views"], "v_mm": result["v_mm"], "axis_mm": result["axis_mm"],
+            "theta_meas_deg": result["theta_meas_deg"], "sigma_um": result["sigma_um"],
+            "rotations_deg": result["rotations_deg"], "sep_mm": result.get("sep_mm"), "len_mm": result.get("len_mm"),
+            "wid_mm": result.get("wid_mm"), "area_ratio": result.get("area_ratio"), "n_pairs": result.get("n_pairs"),
+            "correction": result["correction"], "correction_default": result["correction_default"],
+            "r_steps": result["r_steps"], "rotate_deg": result["rotate_deg"],
+            "rotate_deg_actual": result["rotate_deg_actual"], "gantry_add_mm": result["gantry_add_mm"],
+            "bounds": result["bounds"], "d_max_mm": result["d_max_mm"], "dtheta_max_deg": result["dtheta_max_deg"],
+            "calibration": {"bottom_map": result["bottom_map_id"], "r_cal": result["r_cal_id"]},
+            "k_r": result["k_r"], "k_r_assumed": result["k_r_assumed"], "datum_id": result["datum_id"],
+            "scale_source": "gantry_commanded", "g0": result["g0"], "z_part_mm": result["z_part_mm"],
+            "focus_z_steps": result["focus_z_steps"], "J": result["J"], "image": result["image"],
+            "centre_px": result["centre_px"], "s90_steps": result["s90_steps"]}
+
+
+class PartTurnsSession(Session):
+    """part_turns: the R scale and its direction from a part held on the nozzle (plan_part_turns).
+    finish runs r_scale_from_turns over the 9 views (8 angles, then the closure), the centre's
+    repeatability at the closure against the first view, and stores an r_cal record - activated
+    when its verdict is ok (verdict_for's r_cal rule: angle rms, closure, the scale against the
+    factory figure, r_not_turned).
+
+    WARNING the same residuals as plan_part_turns: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+
+    kind, record_kind, cam = "part_turns", "r_cal", "bottom"
+    disposition = "record"
+
+    def _params(self, p):
+        return part_turns_params(p)
+
+    def _preconditions(self, status):
+        self.bmap, self.J = _bottom_J(self.active)
+        self.identity_checked = False
+        self.views = {}
+        self.plan0, self.info = plan_part_turns(status, self.calib, self.params)
+
+    def _plan(self):
+        return [dict(op) for op in self.plan0]
+
+    def _nozzle_down(self):
+        return self.params["nozzle"]
+
+    def measure_one(self, i, img):
+        H, W = img.shape
+        return vcore.measure_chip(img, vcore._centre(W, H), self.J, self.params["pkg"])
+
+    def _accept(self, i, op, frames, g, d, status, settle):
+        k = int(op.get("pose", 0))
+        if not self.identity_checked:
+            _check_bottom_identity(self.bmap, self.size, self.serial, i, k)
+            self.identity_checked = True
+        n = int(op["nozzle"])
+        avg = _average_views([f[3] for f in frames])
+        entry = self._sample_entry(i, op, frames, g, d, status, settle)
+        rs = status.get("r_steps") if isinstance(status.get("r_steps"), dict) else {}
+        entry.update(nozzle=n, stage=op.get("stage"), j=op.get("j"), cum=op.get("cum"),
+                     r_steps=_num(rs.get("r_%d" % n)))
+        self.samples.append(entry)
+        key = "closure" if op.get("stage") == "closure" else "angle_%d" % int(op["j"])
+        self.views[key] = dict(avg, cum=int(op["cum"]))
+        seq, img, meta, _r = frames[-1]
+        self.frames[key] = {"which": key, "i": i, "pose": k, "seq": seq, "img": img, "meta": meta}
+        live = {"stage": op.get("stage"), "j": op.get("j"), "nozzle": n, "theta_img_deg": round(avg["theta_img_deg"], 2),
+                "u": round(avg["u"], 3), "v": round(avg["v"], 3)}
+        return {"live": live}
+
+    def _finish(self):
+        W, H = self.size
+        c = vcore._centre(W, H)
+        Ji = vcore._inv2(self.J)
+        keys = ["angle_%d" % j for j in range(PART_TURN_MOVES + 1)] + ["closure"]
+        vws = [self.views[k] for k in keys]
+        steps_cum = [float(vw["cum"]) for vw in vws]
+        theta = [vcore.image_angle_to_machine(vw["theta_img_deg"], self.J) for vw in vws]
+        M = [Ji @ (np.array([vw["u"], vw["v"]]) - c) for vw in vws]
+        rs = vcore.r_scale_from_turns(steps_cum, theta)
+        repeat_um = 1000.0 * float(np.hypot(*(M[-1] - M[0])))
+        return dict(rs, nozzle=self.params["nozzle"], pkg=self.params["pkg"], steps=self.params["steps"],
+                    steps_cum=steps_cum, theta_deg=theta, centre_m_mm=M, centre_repeat_um=repeat_um,
+                    centre_repeat_basis="closure_vs_first_view", bottom_map_id=self.bmap.get("id"),
+                    image={"w": W, "h": H}, k_r_assumed=False)
+
+    def _provenance(self):
+        return {"bottom_map_id": self.bmap.get("id"), "calib_frame": self.info["seed_frame"],
+                "station": self.info["station"], "focus_z_steps": self.info["focus_z_steps"],
+                "z_part_mm": self.info["z_part_mm"], "T_mm": self.info["T_mm"]}
+
+
+class PartVerifySession(_PartSession):
+    """part_verify: R by the correction, then the gantry by gantry_add and back (plan_part_verify).
+    Report only: finish gives the residuals - the angle after the turn (against the target), the
+    centre after the turn (against a + R(delta).v), and |m4 - a| after the gantry move, the XY
+    residual - and stores nothing.
+
+    WARNING the same residuals as plan_part_verify: The E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum); the head and gantry boards acknowledge nothing, so every Z height and R angle here is what was SENT, and no software stop is known to reach Z or R (106r's effect on a Z lift is unproven). A part held at Z = focus - T is lowered by a belief about the nozzle's height; a run that ends part-way leaves the nozzle down and R at the last angle sent."""
+
+    kind, record_kind = "part_verify", None
+    disposition = "report"
+
+    def _params(self, p):
+        return part_verify_params(p)
+
+    def _preconditions(self, status):
+        _PartSession._preconditions(self, status)
+        part = self.params["part"]
+        if part["bottom_map_id"] != self.bmap.get("id"):
+            raise Refusal(409, "no_bottom_map", why="changed", id=self.bmap.get("id"), part_id=part["bottom_map_id"])
+        if status.get("datum_id") != part["datum_id"]:
+            raise Refusal(409, "pose_mismatch", why="datum", datum_id=status.get("datum_id"),
+                          datum_at_part=part["datum_id"])
+        sx, sy = _status_xy(status)
+        g0 = part["g0"]
+        if not (abs(sx - g0[0]) <= POSE_TOL_MM and abs(sy - g0[1]) <= POSE_TOL_MM):
+            raise Refusal(409, "pose_mismatch", why="xy", x=sx, y=sy, px=g0[0], py=g0[1], tol_mm=POSE_TOL_MM)
+        if part["r_steps"] != 0:
+            # A turn (the correction) is relative: it lands on whatever angle R is at when it starts. So a
+            # turn needs the scale it was computed with to be the measured, active one (the factory figure
+            # never turns a part), and R to be where the check left it. A 0-step verify (↔) turns nothing.
+            k_act, rid_act = _active_k_r(self.active)
+            if part["k_r_assumed"] is not False or k_act is None or part["r_cal_id"] != rid_act:
+                raise Refusal(409, "r_cal_missing", n=part["nozzle"], why="turn", r_cal_id=part["r_cal_id"], active=rid_act)
+            n = part["nozzle"]
+            r_now = _r_now(status, n)
+            if r_now is None or abs(r_now - part["r_steps_at_check"]) > PART_R_POSE_TOL_STEPS:
+                raise Refusal(409, "pose_mismatch", why="r", n=n, r_now=r_now, r_at_check=part["r_steps_at_check"],
+                              tol_steps=PART_R_POSE_TOL_STEPS)
+        self.plan0 = plan_part_verify(status, part, self.params)
+        self.part = part
+        self.a = np.asarray(part["axis_mm"], dtype=np.float64)
+        self.v = np.asarray(part["v_mm"], dtype=np.float64)
+        self.dphi = float(part["rotate_deg_actual"])
+        self.pkg_name = part["pkg"]
+
+    def _plan(self):
+        return [dict(op) for op in self.plan0]
+
+    def _nozzle_down(self):
+        return self.part["nozzle"]
+
+    def _key(self, op):
+        return op["stage"]
+
+    def _near(self, op, c):
+        if op.get("stage") == "verify_rot":
+            return c + self.J @ (self.a + vcore.rot(self.dphi) @ self.v)
+        return c + self.J @ self.a
+
+    def _after(self, i, op, avg, live):
+        if op.get("stage") != "verify_rot":
+            return {}
+        th = vcore.image_angle_to_machine(avg["theta_img_deg"], self.J)
+        live.update(residual_deg=round(vcore.wrap(th - self.part["target_deg"], 180.0), 3))
+        return {}
+
+    def _finish(self):
+        W, H = self.size
+        c = self._c()
+        Ji = vcore._inv2(self.J)
+        t3, t4 = self.views["verify_rot"], self.views["verify_xy"]
+        M3 = Ji @ (np.array([t3["u"], t3["v"]]) - c)
+        M4 = Ji @ (np.array([t4["u"], t4["v"]]) - c)
+        pred3 = self.a + vcore.rot(self.dphi) @ self.v
+        th3 = vcore.image_angle_to_machine(t3["theta_img_deg"], self.J)
+        th4 = vcore.image_angle_to_machine(t4["theta_img_deg"], self.J)
+        tgt = self.part["target_deg"]
+        return {"kind": "part_verify", "verdict": "report", "reason": None, "detail": {},
+                "nozzle": self.part["nozzle"], "pkg": self.part["pkg"], "target_deg": tgt,
+                "rotate_deg_actual": self.dphi, "r_steps": self.part["r_steps"],
+                "gantry_add_mm": self.part["gantry_add_mm"], "g0": self.part["g0"],
+                "theta_after_rot_deg": th3, "rotate_residual_deg": vcore.wrap(th3 - tgt, 180.0),
+                "centre_after_rot_mm": M3, "centre_pred_mm": pred3,
+                "centre_residual_um": 1000.0 * float(np.hypot(*(M3 - pred3))),
+                "theta_after_move_deg": th4, "theta_residual_after_move_deg": vcore.wrap(th4 - tgt, 180.0),
+                "xy_residual_um": 1000.0 * float(np.hypot(*(M4 - self.a))), "m4_mm": M4, "axis_mm": self.a,
+                "bottom_map_id": self.bmap.get("id"), "datum_id": self.part["datum_id"], "image": {"w": W, "h": H}}
+
+    def finish(self):
+        if self.ended:
+            raise Refusal(409, "not_found", abort=True, why="session_over", ended=self.ended)
+        if self.next_i is not None:
+            raise Refusal(409, "session_incomplete", done=len(self.samples), total=self.n_measures(),
+                          next_i=self.next_i)
+        try:
+            result = _plain(self._finish())
+        except ValueError as e:
+            self.ended = "fit_failed"
+            raise Refusal(200, "fit_failed", abort=True, error=str(e))
+        self.ended = "finished"
+        return {"kind": "part_verify", "disposition": "report", "verdict": "report", "reason": None, "detail": {},
+                "result": result, "evidence": None, "frames": [],
+                "samples": {"schema": SCHEMA, "kind": "part_verify", "session_id": self.session_id,
+                            "samples": self.samples}}
+
+
+_SESSION_KINDS = {"plate": PlateSession, "tipgrid": TipGridSession, "axes": AxesSession,
+                  "part": PartSession, "part_turns": PartTurnsSession, "part_verify": PartVerifySession}
 
 
 def open_session(kind, params, status, calib=None, active=None, now=None):
     """plan0201's Session(kind, params, status, calib, active, now): a new session with its plan,
-    or Refusal - not_available for a kind that arrives later (part, part_turns, part_verify:
-    C7), bad_request, ref_focus_not_set / nozzle_unhomed (tipgrid, axes), no_bottom_map /
-    nozzle_no_offset (axes), z_unknown (plate: no head reset has homed the nozzles), or
+    or Refusal - bad_request, ref_focus_not_set / nozzle_unhomed (tipgrid, axes), no_bottom_map /
+    nozzle_no_offset (axes, part kinds), z_unknown (plate: no head reset has homed the nozzles),
+    nozzle_not_measured / r_cal_missing / part_move_too_large (part kinds), or
     plan_outside_limits when the plan would leave the soft limits (before any step runs).
     active: {kind: record} of the active calibration records that VERIFY; a kind whose active
     record does not verify is {id, verified: False, why} - no result, so nothing is taken from

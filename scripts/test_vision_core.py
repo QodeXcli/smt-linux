@@ -1218,6 +1218,135 @@ c6r_missing = {name: [w for w in C6_R_WORDS if w not in " ".join((obj.__doc__ or
 check("C6 review: plan_axes and AxesSession say where R is left when a run ends part-way: at the last angle it was sent, up to"
       " 7 x steps from zero, with no R return", not any(c6r_missing.values()), repr(c6r_missing))
 
+# ---------------------------------------------------------------------------------------
+# C7: a part on the nozzle (vision_session's part kinds, and correction_bounds_ok's skew bound).
+#     Pure: the plans on plain numbers and the bounds on synthetic parts. The FakeRig sessions,
+#     the service answers and the evidence rows are in test_camera_v2.py.
+# ---------------------------------------------------------------------------------------
+PK7 = vc.PACKAGES["0201"]
+CALIB_C7 = {"offset_frame": "nozzle_1", "bottom_camera_center": {"x_mm": 300.0, "y_mm": 250.0, "set_by_operator": True},
+            "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0, "focus_z_steps": 600, "calibrated": True},
+                        "3": {"offset_x_mm": -30.3, "offset_y_mm": 0.2, "focus_z_steps": 620, "calibrated": True}}}
+RUN7 = {"run_uid": "RUN-C7", "ref": "R12", "board": "2", "feeder": "17", "attempt": 1}
+
+
+def part7(theta, v=(0.05, 0.0), n_pairs=1, L=None, Wd=None):
+    """A part's measured numbers as part_from_views gives them: a 0201 of the package's size."""
+    return {"n_pairs": n_pairs, "len_mm": PK7["L"] if L is None else L, "wid_mm": PK7["W"] if Wd is None else Wd,
+            "area_ratio": 1.0, "v_mm": v, "theta_meas_deg": theta}
+
+
+# The skew bound: with expected_deg the bound is on the part's skew from its pick angle, not on the
+# correction's rotation (a target 90 deg from the pick is an ordinary placement).
+corr90 = vc.place_correction((0.05, 0.0), 12.0, 102.0, -17.81)
+okS, whyS, detS = vc.correction_bounds_ok(corr90, part7(12.0), "0201", expected_deg=12.0)
+check("C7 bounds: a target 90 deg off the pick with the part skewed 0 deg from its pick is ok, on the skew basis",
+      okS and whyS is None and detS.get("basis") == "skew" and abs(detS["a"]) < 1.0, str((okS, whyS, detS)))
+okB, whyB, detB = vc.correction_bounds_ok(corr90, part7(12.0 + PK7["dtheta_max"] + 5.0), "0201", expected_deg=12.0)
+check("C7 bounds: a part skewed beyond dtheta_max from its pick is angle_too_large, with the skew and the limit named",
+      (not okB) and whyB == "angle_too_large" and detB["basis"] == "skew" and abs(detB["a"] - (PK7["dtheta_max"] + 5.0)) < 0.2
+      and detB["lim"] == PK7["dtheta_max"] and detB["expected_deg"] == 12.0, str((okB, whyB, detB)))
+okW, whyW, detW = vc.correction_bounds_ok(corr90, part7(179.0), "0201", expected_deg=-179.0)
+check("C7 bounds: the skew wraps mod 180 (179 deg against -179 deg is 2 deg of skew, ok)",
+      okW and abs(detW["a"] + 2.0) < 1e-9, str((okW, whyW, detW)))
+check("C7 bounds: a NaN pick angle or a NaN measured angle raises non_finite_sample, never passes",
+      raised(vc.correction_bounds_ok, corr90, part7(12.0), "0201", None, None, float("nan")) == "non_finite_sample"
+      and raised(vc.correction_bounds_ok, corr90, part7(float("nan")), "0201", None, None, 12.0) == "non_finite_sample")
+okO, whyO, detO = vc.correction_bounds_ok(corr90, part7(12.0, v=(0.30, 0.0)), "0201", expected_deg=12.0)
+check("C7 bounds: an off-axis part (0.3 mm, limit 0.25) is off_axis whatever its skew", (not okO) and whyO == "off_axis"
+      and detO["lim"] == PK7["d_max"], str((okO, whyO, detO)))
+okL, whyL, detL = vc.correction_bounds_ok({"rotate_deg": 25.0}, part7(12.0), "0201")
+okL2 = vc.correction_bounds_ok({"rotate_deg": 19.0}, part7(12.0), "0201")[0]
+check("C7 bounds: with no expected_deg the old rule stands: the correction's rotation within dtheta_max, and no more",
+      (not okL) and whyL == "angle_too_large" and okL2 and "basis" not in detL, str((okL, whyL, detL)))
+
+# plan_part on plain numbers: the station, the Z, S90, the executor rules, and the refusals before motion.
+PR7 = vsess.part_params({"nozzle": 1, "pkg": "0201", "target_deg": 10.0})
+ops7, info7 = vsess.plan_part(b3_status(z1=0), CALIB_C7, PR7, -17.81, "rc-7")
+zops7 = [op for op in ops7 if op["op"] == "z" and op["nozzle"] == 1]
+check("C7 plan: nozzle 1 goes to focus less T (6.00 - 0.23 = 5.77 mm), after the lamp and before its first measure",
+      abs(zops7[-1]["mm"] - 5.77) < 1e-9 and info7["focus_z_steps"] == 600 and ops7[0]["op"] == "light"
+      and [op["op"] for op in ops7].index("z") < [op["op"] for op in ops7].index("measure"),
+      str([(op["op"], op.get("mm")) for op in ops7[:6]]))
+ops_s, info_s = vsess.plan_part(b3_status(z1=0, x=300.04, y=250.0), CALIB_C7, PR7, -17.81, "rc-7")
+ops_m, info_m = vsess.plan_part(b3_status(z1=0, x=300.10, y=250.0), CALIB_C7, PR7, -17.81, "rc-7")
+check("C7 plan: the gantry stays where it is when its station is within 0.05 mm, and moves when it is not",
+      not any(op["op"] == "moveto" for op in ops_s) and info_s["moved"] is False
+      and any(op["op"] == "moveto" and op["x"] == 300.0 and op["y"] == 250.0 for op in ops_m) and info_m["moved"] is True,
+      str([op for op in ops_m if op["op"] == "moveto"]))
+check("C7 plan: S90 = round(90 x 17.81) = 1603 steps from the measured k_R (not assumed), and the plan says so",
+      [op["steps"] for op in ops7 if op["op"] == "r"] == [1603, 1603] and info7["s90_steps"] == 1603
+      and info7["k_r_assumed"] is False and info7["k_r"] == -17.81,
+      str([op["steps"] for op in ops7 if op["op"] == "r"]))
+opsF, infoF = vsess.plan_part(b3_status(z1=0), CALIB_C7, PR7, None, None)
+check("C7 plan: with no measured k_R the factory 1600 steps are used, flagged k_r_assumed",
+      [op["steps"] for op in opsF if op["op"] == "r"] == [1600, 1600] and infoF["k_r_assumed"] is True
+      and infoF["k_r"] == vc.K_R_DEFAULT, str(infoF))
+PRS = vsess.part_params({"nozzle": 1, "pkg": "0201", "target_deg": 10.0, "executor": "server", "run": RUN7})
+check("C7 plan: the server executor with no measured k_R is refused r_cal_missing, before anything moves",
+      refused(vsess.plan_part, b3_status(z1=0), CALIB_C7, PRS, None, None) == "r_cal_missing")
+check("C7 plan: the server executor with a measured k_R plans, and no part plan holds an ask op (page or server)",
+      refused(vsess.plan_part, b3_status(z1=0), CALIB_C7, PRS, -17.81, "rc-7") is None
+      and not any(op["op"] == "ask" for op in vsess.plan_part(b3_status(z1=0), CALIB_C7, PRS, -17.81, "rc")[0])
+      and not any(op["op"] == "ask" for op in ops7), "")
+st_noz = b3_status(z1=0)
+st_noz.pop("z_cfg")
+check("C7 plan (C6 finding, still blocking): no Z scale -> z_scale_unknown; the part is never lowered by a guessed scale",
+      refused(vsess.plan_part, st_noz, CALIB_C7, PR7, -17.81, "rc-7") == "z_scale_unknown"
+      and refused(vsess.plan_part, dict(b3_status(z1=0), z_cfg={"z_pulses_per_mm": 0.0}), CALIB_C7, PR7, -17.81, "rc") == "z_scale_unknown")
+check("C7 plan: a nozzle with no focus, or not marked calibrated, is nozzle_not_measured",
+      refused(vsess.plan_part, b3_status(z1=0), {"bottom_camera_center": CALIB_C7["bottom_camera_center"],
+              "nozzles": {"1": {"offset_x_mm": 0.0, "offset_y_mm": 0.0, "calibrated": True}}}, PR7, -17.81, "rc") == "nozzle_not_measured"
+      and refused(vsess.plan_part, b3_status(z1=0), dict(CALIB_C7, nozzles={"1": dict(CALIB_C7["nozzles"]["1"], calibrated=False)}),
+                  PR7, -17.81, "rc") == "nozzle_not_measured")
+check("C7 plan: a focus lower than the part's own thickness is refused (bad_request), it would sit above its focus",
+      refused(vsess.plan_part, b3_status(z1=0), dict(CALIB_C7, nozzles={"1": dict(CALIB_C7["nozzles"]["1"], focus_z_steps=10)}),
+              PR7, -17.81, "rc") == "bad_request")
+check("C7 plan: no bottom camera centre is nozzle_no_offset (the station would be a guess); an unhomed head is z_unknown",
+      refused(vsess.plan_part, b3_status(z1=0), {"nozzles": CALIB_C7["nozzles"]}, PR7, -17.81, "rc") == "nozzle_no_offset"
+      and refused(vsess.plan_part, dict(b3_status(z1=0), z_homed=False), CALIB_C7, PR7, -17.81, "rc") == "z_unknown")
+
+# part_turns: 8 angle views and a closure; 7 turns of the steps and one of -5600 back (net 0).
+PT7 = vsess.part_turns_params({"nozzle": 1, "pkg": "0201"})
+opsT, infoT = vsess.plan_part_turns(b3_status(z1=0), CALIB_C7, PT7)
+check("C7 plan: part_turns turns R 7 times by 800 and once by -5600 (net 0), with 9 measures and no ask",
+      [op["steps"] for op in opsT if op["op"] == "r"] == [800] * 7 + [-5600]
+      and sum(op["op"] == "measure" for op in opsT) == 9 and not any(op["op"] == "ask" for op in opsT),
+      str([op["steps"] for op in opsT if op["op"] == "r"]))
+
+# part_verify: the R turn, the gantry out and back; refused before anything moves when too large.
+PVg = {"nozzle": 1, "pkg": "0201", "g0": [300.0, 250.0], "gantry_add_mm": [0.10, -0.06], "axis_mm": [300.1, 249.94],
+       "v_mm": [0.05, 0.0], "target_deg": 10.0, "r_steps": -169, "rotate_deg_actual": 9.49, "theta_meas_deg": 0.5,
+       "bottom_map_id": "bm-7", "datum_id": "d7", "verdict": "ok", "r_steps_at_check": 0}
+pvp = vsess.part_verify_params({"part": PVg})
+opsV = vsess.plan_part_verify(b3_status(z1=577), pvp["part"], pvp)
+kinds = [(op["op"], op.get("stage")) for op in opsV if op["op"] in ("measure", "moveto", "r")]
+check("C7 plan: part_verify turns R by r_steps, measures, moves the gantry by gantry_add to g0 + add, measures, and back to g0",
+      kinds == [("r", None), ("measure", "verify_rot"), ("moveto", None), ("measure", "verify_xy"), ("moveto", None)]
+      and [op for op in opsV if op["op"] == "moveto"][0]["x"] == round(300.0 + 0.10, 4)
+      and [op for op in opsV if op["op"] == "moveto"][-1]["x"] == 300.0 and not any(op["op"] == "ask" for op in opsV),
+      str(kinds))
+PVz = dict(PVg, r_steps=0, rotate_deg_actual=0.0)
+check("C7 plan: a zero rotation sends no R datagram at all", not any(op["op"] == "r" for op in vsess.plan_part_verify(
+      b3_status(z1=577), vsess.part_verify_params({"part": PVz})["part"], vsess.part_verify_params({"part": PVz}))), "")
+check("C7 part_verify bounds: a gantry move over 0.4 mm is part_move_too_large (gantry), before anything moves",
+      refused(vsess.part_verify_params, {"part": dict(PVg, gantry_add_mm=[0.5, 0.0])}) == "part_move_too_large")
+check("C7 part_verify bounds: a rotation over 1700 steps is part_move_too_large (rotation)",
+      refused(vsess.part_verify_params, {"part": dict(PVg, r_steps=-1800)}) == "part_move_too_large")
+check("C7 part_verify bounds: a part whose verdict was not ok is bad_request (verdict_not_ok), not verified",
+      refused(vsess.part_verify_params, {"part": dict(PVg, verdict="reject", reason="off_axis")}) == "bad_request")
+check("C7 part_verify: a part with no r_steps_at_check (the R angle its check measured at) is bad_request, never a guessed 0",
+      refused(vsess.part_verify_params, {"part": {k: v for k, v in PVg.items() if k != "r_steps_at_check"}}) == "bad_request")
+
+# The R scale from the 8-view plan (noise-free): k_R exactly, and its sign from the turns.
+steps8 = [800 * k for k in range(8)] + [0]
+for k8 in (-17.81, 17.778):
+    th8 = [vc.wrap(12.0 + s / k8, 180) for s in steps8]
+    rs8 = vc.r_scale_from_turns(steps8, th8)
+    check("C7 r_scale_from_turns on the 8-view plan: k_R = %+.3f exactly (the sign from the turns), angle rms and closure 0"
+          % k8, rs8["ok"] and abs(rs8["k_r"] - k8) < 1e-4 and rs8["angle_rms_deg"] < 1e-4 and abs(rs8["closure_deg"]) < 1e-4,
+          "k_R %r, rms %r, closure %r" % (rs8.get("k_r"), rs8.get("angle_rms_deg"), rs8.get("closure_deg")))
+
 print()
 print("%.1f s" % (time.time() - T_START))
 print("FAILED: " + ", ".join(fails) if fails else "all checks passed")

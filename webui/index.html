@@ -1077,6 +1077,44 @@
           </div>
         </div>
         <div class="stack">
+          <div class="sub" id="vcalA">
+            <span class="sub-title">۴) بررسی قطعه روی نازل با دوربین پایین</span>
+            <span class="note">قطعه‌ای که نازل برداشته را روی دوربین پایین می‌برد، زاویه‌اش را سه بار می‌سنجد و جای دو سرش را نسبت به محور نازل حساب می‌کند. هیچ مرحله‌ای بدون تأیید شما حرکت نمی‌کند.</span>
+            <div class="row">
+              <label class="field"><span class="fl">نازل</span><select id="vcalANoz" class="fi" style="width:90px"></select><span class="note">فقط نازل‌هایی که در مرحله‌ی ۳ اندازه‌گیری شده‌اند.</span></label>
+              <div class="field"><span class="fl">بسته</span><div class="seg" id="vcalAPkg" role="group" aria-label="بسته"><button class="btn" data-pkg="0201" aria-pressed="true" onclick="vcalSetPkg('0201')">0201</button><button class="btn" data-pkg="0402" aria-pressed="false" onclick="vcalSetPkg('0402')">0402</button><button class="btn" data-pkg="0603" aria-pressed="false" onclick="vcalSetPkg('0603')">0603</button></div><span class="note">برای تشخیص قطعه‌ی ایستاده، دوتایی یا اشتباه.</span></div>
+            </div>
+            <div class="row">
+              <label class="field"><span class="fl">زاویه‌ی هدف روی ماشین (°)</span><input id="vcalATarget" type="number" min="-180" max="180" step="0.5" value="0" class="fi num" style="width:84px"><span class="note">از ‎+X به سمت ‎+Y؛ «از قطعه‌ی انتخاب‌شده» چرخش برد از فیدوشال را هم اضافه می‌کند.</span></label>
+              <label class="field"><span class="fl">حد فاصله از محور (mm)</span><input id="vcalADmax" type="number" min="0.01" max="2" step="0.01" value="0.25" class="fi num" style="width:84px"><span class="note">دورتر از این یعنی قطعه لب برداشته شده و به دورریز می‌رود.</span></label>
+            </div>
+            <div class="toolbar">
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalPart()">📷 بررسی قطعه روی نازل (۳ زاویه)</button>
+              <button data-motion data-vcal-run class="btn" onclick="vcalPartRotate()">⟳ چرخش به اندازه‌ی اصلاح و بررسی دوباره</button>
+              <button data-motion data-vcal-run class="btn" onclick="vcalPartXY()">↔ آزمون XY: برو، ببین، برگرد</button>
+            </div>
+            <div class="toolbar">
+              <button class="btn" onclick="vcalTargetFromComponent()">از قطعه‌ی انتخاب‌شده</button>
+              <button class="btn" onclick="vcalRelease()">💨 رها کردن قطعه (وکیوم خاموش)</button>
+            </div>
+            <span class="note">رها کردن قطعه گانتری و نازل را حرکت نمی‌دهد. اول نازل را با جوگ روی ظرف ضایعات ببرید؛ روی دوربین پایین رها نکنید.</span>
+            <div class="warn-note">⚠ این مرحله گانتری، Z یا چرخش نازل را خودکار حرکت می‌دهد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z و چرخش برسد شناخته نشده است. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
+            <canvas id="vcalACanvas" width="180" height="180" style="width:180px;height:180px;background:#090d13;border:1px solid var(--hair);border-radius:var(--radius-sm)" aria-label="تصویر آخرین بررسی قطعه، با محور نازل، قطعه و زاویه‌ی هدف"></canvas>
+            <div class="stats" id="vcalAStats"></div>
+            <div class="note" id="vcalAOut" style="white-space:pre-line">—</div>
+          </div>
+          <div class="sub" id="vcalR">
+            <span class="sub-title">آزمون مقیاس و جهت R با قطعه</span>
+            <span class="note">نازل را هفت بار به اندازه‌ی «گام هر چرخش» می‌چرخاند و برمی‌گرداند و از هشت زاویه‌ی قطعه، گام بر درجه و جهت R را اندازه می‌گیرد. تا این عدد اندازه‌گیری و فعال نشود، «⟳» قطعه را نمی‌چرخاند.</span>
+            <label class="field"><span class="fl">گام هر چرخش</span><input id="vcalRSteps" type="number" min="400" max="1000" step="10" value="800" class="fi num" style="width:84px" oninput="vcalRNoteRender()"><span class="note">۸۰۰ گام ≈ ۴۵° اگر عدد کارخانه درست باشد.</span></label>
+            <div class="toolbar">
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalRCheck()">🔄 آزمون R و تکرار (هشت زاویه)</button>
+            </div>
+            <div class="warn-note">⚠ این آزمون نازل را هفت بار <span id="vcalRNoteSteps">۸۰۰</span> گام می‌چرخاند و <span id="vcalRNoteBack">۵۶۰۰</span> گام برمی‌گرداند (خالص صفر)؛ گانتری به دوربین پایین می‌رود و نازل پایین می‌ماند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش EDM و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ حد حرکت را هیچ کنترلر یا درایوی اجرا نمی‌کند؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند و فرمان توقفی که به چرخش برسد شناخته نشده است.</div>
+            <div class="note" id="vcalROut" style="white-space:pre-line">—</div>
+          </div>
+        </div>
+        <div class="stack">
           <details class="adv">
             <summary>⚙ زمان انتظار برد هد</summary>
             <div class="adv-body">
@@ -1849,7 +1887,7 @@ function setTab(name) {
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
-  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); }
+  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') loadEvidence();
   if (name === 'runner') { updateProgress(); loadProductionStats(); }
 }
@@ -2664,6 +2702,9 @@ const VCAL = {
   sharpOn: false, sharpTimer: null, sharpBusy: false, checkBusy: false,
   b3Ticks: new Set([1, 3, 4, 6]),   // block 3's ticked nozzles (plan0201 section 6's default)
   offsetsBusy: false,   // «ثبت آفست‌ها در فایل نازل‌ها» in flight: one write at a time
+  partPkg: '0201',      // block 4's package (its seg control)
+  lastPart: null,       // the last part check that said ok: {nozzle, r_cal_id, result} - part_verify's input
+  lastVerify: null,     // the last part_verify that turned the part: {nozzle, part} - the XY test repeats its gantry move
 };
 const VCAL_HTTP_MS = 20000;       // one camera-service request
 const VCAL_FINISH_MS = 120000;    // finish: the joint fit, the record and its evidence images
@@ -2680,9 +2721,12 @@ const VCAL_UI = {
   plate: { out: 'vcalB1Out', canvas: 'vcalB1Canvas', title: 'کالیبراسیون صفحه (مرحله‌ی ۱)' },
   tipgrid: { out: 'vcalB2Out', canvas: 'vcalB2Canvas', title: 'نقشه‌ی دوربین پایین (مرحله‌ی ۲)' },
   axes: { out: 'vcalB3Out', canvas: null, table: 'vcalB3Table', title: 'محور چرخش نازل‌ها و آفست‌ها (مرحله‌ی ۳)' },
+  part: { out: 'vcalAOut', canvas: null, title: 'بررسی قطعه روی نازل (بلوک ۴)' },
+  part_verify: { out: 'vcalAOut', canvas: null, title: 'چرخش و آزمون XY قطعه (بلوک ۴)' },
+  part_turns: { out: 'vcalROut', canvas: null, title: 'آزمون R با قطعه (بلوک R)' },
 };
 // The run kinds in the log lines (logAction).
-const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها' };
+const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها', part: 'قطعه روی نازل', part_turns: 'آزمون R', part_verify: 'چرخش و XY قطعه' };
 const VCAL_BRIDGE = {
   top_plate: { key: 'cam_preview', path: '/api/topcam/cal', cam: 'بالا' },
   bottom_map: { key: 'bcam_preview', path: '/api/topcam/cal?cam=bottom', cam: 'پایین' },
@@ -2904,7 +2948,7 @@ const VISION_FA = {
     // been turned back to net 0 by then, and the nozzle is still down: nothing raises it.
     ? `⛔ نوک نازل ${vcalN(d.n)} در هشت زاویه فقط ${vcalN(d.tip_spread_um, 2)} µm جابه‌جا شد (حد ${vcalN(d.floor_um, 1)} µm) و دایره‌ای نشد. یا R نچرخانده، یا لنگی نازل از حد دیدن کمتر است؛ این دو از هم جدا نمی‌شوند. ${Number(d.n) === 1 ? `نازل ${vcalN(d.n)} مرجع است، پس اجرا ایستاد؛ نازل هنوز پایین است.` : 'این نازل کنار گذاشته می‌شود و اجرا ادامه می‌یابد.'} رفع: اتصال برد هد و نازل را ببینید؛ اگر نازل واقعاً نمی‌چرخد «⟲ ریست» بزنید، بعد دوباره از اول بزنید.`
     : `⛔ نازل ${vcalN(d.n)} نچرخید (تغییر ${vcalN(d.d, 1)}° به‌جای حدود ${vcalN(d.e, 1)}°). برد هد فرمان را نگرفته یا نازل گیر کرده؛ زاویه‌ای که سرور نگه می‌دارد دیگر درست نیست. رفع: اتصال برد هد را ببینید و «⟲ ریست» بزنید.`),
-  views_disagree: d => `⛔ قطعه بین عکس‌ها روی نوک جابه‌جا شد (فاصله‌ی دو سر ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm). رفع: قطعه را دور بیندازید و قطعه‌ی دیگری بردارید.`,
+  views_disagree: d => `⛔ قطعه بین عکس‌ها روی نوک جابه‌جا شد (فاصله‌ی دو سر ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm)` + (vcalNum(d.sigma_um) !== null ? `، انحراف ${vcalN(d.sigma_um, 1)} µm بیشتر از حد ${vcalN(d.lim, 1)} µm` : '') + `. رفع: قطعه را دور بیندازید و قطعه‌ی دیگری بردارید.`,
   terminals_not_found: () => '⛔ قطعه دیده نشد (دو سرِ فلزی پیدا نشد): وکیوم یا برداشت ناموفق، یا قطعه ایستاده است. رفع: قطعه را دور بیندازید و دوباره بردارید.',
   terminal_spacing: d => VISION_FA.size_mismatch(d),
   size_mismatch: d => `⛔ اندازه‌ی قطعه ${vcalN(d.L, 2)}×${vcalN(d.W, 2)} mm است، نه ${vcalN(d.pL, 2)}×${vcalN(d.pW, 2)} (${vcalS(d.pkg)}): ایستاده، دوتایی یا بسته‌ی اشتباه. رفع: قطعه را دور بیندازید؛ اگر بسته اشتباه انتخاب شده آن را درست کنید.`,
@@ -2935,6 +2979,9 @@ const VISION_FA = {
   not_available: d => `⛔ این نوع اندازه‌گیری (${vcalS(d.kind)}) هنوز در سرویس دوربین ساخته نشده. رفع: منتظر نسخه‌ی بعدی بمانید.`,
   pose_mismatch: d => (d.why === 'datum'
     ? `⛔ مرجع دستگاه در توقف ${vcalN(d.k)} با شروع برنامه فرق داشت («⟲ ریست» یا Home دوباره وسط برنامه)، پس همه‌ی جاها جابه‌جا شده‌اند. برنامه ایستاد. رفع: گانتری را دوباره روی نقطه‌ی شروع ببرید و از اول بزنید.`
+    : d.why === 'r'
+      // the R angle a part check left, and the one the turn would start from (part_verify, C7 review)
+      ? `⛔ زاویه‌ی R نازل ${vcalN(d.n)} با جایی که قطعه در آن سنجیده شد فرق دارد (${vcalN(d.r_now)} گام به‌جای ${vcalN(d.r_at_check)} گام). اصلاح نسبت به زاویه‌ی سنجش حساب شده، پس چیزی نچرخید. رفع: «📷 بررسی قطعه» را دوباره بزنید، بعد «⟳».`
     : `⛔ در توقف ${vcalN(d.k)} گانتری جایی نبود که برنامه گذاشته بود (X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)} به‌جای ${vcalN(d.px, 3)}، ${vcalN(d.py, 3)}؛ بیش از ${vcalN(d.tol_mm, 3)} mm): حرکتی رد شده، جا مانده یا کسی جوگ کرده. برنامه همان‌جا ایستاد. رفع: گانتری را روی نقطه‌ی شروع برگردانید و از اول بزنید.`),
   scale_mismatch: d => `⛔ در توقف ${vcalN(d.k)} صفحه ${vcalN(d.scale_x, 3)} و ${vcalN(d.scale_y, 3)} برابرِ حرکت فرمان‌داده‌شده‌ی گانتری جابه‌جا شد (مجاز ${vcalN(d.lo, 2)} تا ${vcalN(d.hi, 2)}): یا گام واردشده (${vcalN(d.pitch_mm, 2)} mm) گام این صفحه نیست، یا pulses/mm گانتری این‌قدر خطا دارد. برنامه ایستاد. رفع: گام را با برگه‌ی صفحه مقایسه کنید؛ اگر درست است، مقیاس گانتری را با خط‌کش بسنجید.`,
   tip_near_edge: d => `⛔ نوک نازل ${vcalN(d.n)} نزدیک لبه‌ی تصویر است (u=${vcalN(d.u, 1)}، v=${vcalN(d.v, 1)} px در تصویر ${vcalN(d.w)}×${vcalN(d.h)})؛ شبکه فقط ±${vcalN(d.half_mm, 3)} mm جا داشت، کمتر از ±${vcalN(d.min_half_mm, 3)} mm لازم. رفع: نوک را با جوگ وسط تصویر بیاورید و دوباره بزنید.`,
@@ -2945,6 +2992,17 @@ const VISION_FA = {
   nozzle_no_offset: d => (d.calib === false
     ? '⛔ فایل کالیبراسیون نازل‌ها به این صفحه نرسیده، پس معلوم نیست گانتری برای هر نازل کجا برود؛ هیچ حرکتی شروع نشد. رفع: زبانه‌ی کالیبراسیون را دوباره باز کنید تا جدول نازل‌ها خوانده شود، بعد دوباره بزنید.'
     : `⛔ نازل ${vcalN(d.n)} در فایل کالیبراسیون نازل‌ها آفست ندارد، پس معلوم نیست گانتری برای آن کجا برود؛ هیچ حرکتی شروع نشد. رفع: آفست این نازل را با جادوگر نازل‌ها اندازه بگیرید (نخست «ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین»، بعد دکمه‌ی «نازل ${vcalN(d.n)}»)، یا تیک این نازل را بردارید. مقدار کارخانه اندازه‌گیری نشده است و برای این کار به کار نمی‌رود.`),
+  r_cal_missing: d => (d && d.why === 'turn'
+    ? '⛔ گام بر درجه‌ی R که این قطعه با آن سنجیده شد، اندازه‌گیری‌شده و فعال نیست (یا با رکورد فعال فرق دارد)، پس اصلاح چرخانده نشد و هیچ حرکتی نشد. رفع: «📷 بررسی قطعه» را با R فعال دوباره بزنید، بعد «⟳».'
+    : '⛔ آزمون R هنوز با قطعه انجام نشده، پس گام بر درجه‌ی R اندازه‌گیری‌شده‌ای نیست. بررسی قطعه‌ی سرور بدون آن شروع نشد و هیچ حرکتی نشد. رفع: «🔄 آزمون R و تکرار» را بزنید، بعد دوباره.'),
+  part_move_too_large: d => {
+    const fig = d.why === 'rotation' ? `${vcalN(d.r_steps)} گام چرخش، حد ${vcalN(d.r_lim)} گام` : `${vcalN(d.d, 3)} mm جابه‌جایی گانتری، حد ${vcalN(d.lim, 2)} mm`;
+    // in_check: the part check's own correction is too large for part_verify, so the verdict is a reject and no
+    // correction is shown. Otherwise it is a refusal of part_verify before anything moved.
+    return d.in_check
+      ? `⛔ اصلاح این قطعه بیش از حدی است که بررسی بعد از چرخش می‌تواند بسنجد: ${fig}. پس قطعه رد شد و اصلاحی نشان داده نمی‌شود. رفع: قطعه را دوباره بردارید؛ اگر تکرار شد، جای نازل یا محور را بسنجید.`
+      : `⛔ اصلاح بیش از حد بزرگ است: ${fig}. هیچ حرکتی شروع نشد. رفع: قطعه را دوباره بررسی کنید؛ اگر تکرار شد، جای نازل یا محور را بسنجید.`;
+  },
   z_scale_unknown: () => '⛔ سرور مقیاس Z (پالس بر میلی‌متر) را نفرستاده، پس عمق‌ها به میلی‌متر معلوم نیستند؛ هیچ حرکتی شروع نشد. رفع: پیکربندی سر را در سرور بررسی کنید که مقیاس Z را بخواند، بعد دوباره بزنید.',
   // this page's own
   stop_pressed: () => '⏹ STOP (یا خروج از ARM) زده شد؛ برنامه همین‌جا ایستاد.',
@@ -3430,6 +3488,7 @@ function vcalOpFa(op, j, n) {
 function vcalLiveFa(kind, live) {
   const l = (live && typeof live === 'object') ? live : {};
   if (kind === 'axes') return vcalAxesLiveFa(l);
+  if (kind === 'part' || kind === 'part_turns' || kind === 'part_verify') return vcalPartLiveFa(kind, l);
   // The ask of TipGridSession.on_measure_failure: the tip was NOT found at this stop.
   if (l.stage === 'ask') {
     return `نوک در توقف ${vcalN(l.pose)} پیدا نشد (پرسش ${vcalN(l.asked)} از ${vcalN(l.max_asks)}).`;
@@ -3534,7 +3593,7 @@ async function vcalRun(kind, params, ui) {
   VCAL.log = []; VCAL.progress = ''; VCAL.askHtml = ''; VCAL.view = null;
   if (ui.table) vcalSetHtml(ui.table, '');
   vcalSetRunning(true);
-  const run = { kind, ui, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null };
+  const run = { kind, ui, params, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null };
   try {
     return await vcalRunPlan(run, params);
   } catch (e) {
@@ -3786,7 +3845,7 @@ async function vcalMeasure(run, op, j) {
   vcalDraw(run.ui);
   return null;
 }
-const VCAL_RECORD_KIND = { plate: 'top_plate', tipgrid: 'bottom_map', axes: 'nozzle_axes' };
+const VCAL_RECORD_KIND = { plate: 'top_plate', tipgrid: 'bottom_map', axes: 'nozzle_axes', part_turns: 'r_cal' };
 async function vcalFinish(run) {
   vcalProgress('برازش و ذخیره‌ی نتیجه (تا دو دقیقه)...');
   // What is active of this kind before the finish. A finish this page gives up on (no answer within
@@ -3802,6 +3861,8 @@ async function vcalFinish(run) {
   }
   VCAL.sessionId = null;   // the camera service closed it with the record
   VCAL.progress = '';
+  if (fin.disposition === 'evidence') return vcalPartFinish(run, fin);
+  if (fin.disposition === 'report') return vcalPartReportFinish(run, fin);
   VCAL.log = vcalResultLines(run.kind, fin);
   VCAL.log.push(vcalZBeliefHtml(vcalZBeliefs()));
   vcalRender();
@@ -3811,6 +3872,339 @@ async function vcalFinish(run) {
   if (fin.activated === true) vcalLog(...await vcalApplyBridges(a, [fin.kind]));
   if (run.kind === 'axes' && fin.kind === 'nozzle_axes') vcalLog(...await vcalAxesAfterFinish(run, fin));
   return true;
+}
+
+// --- Block 4 (a part on the nozzle) and block R (plan0201 section 6, C7) ----------------------------
+// The part kinds run through vcalRun like the others: the same begin, the same envelope, the same one
+// confirm, the same check of every op. What is theirs: the form (the nozzle, the package, the target
+// angle, the limit from the axis); the finish of a part check, which is evidence and not a record (nothing
+// is activated and nothing is written); the report of part_verify (residuals; nothing stored or corrected);
+// and the canvas, drawn from the crop the camera service stored.
+// ⚠ Residuals, for every move these buttons make: the E-stop is single-channel and needs a person; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the
+// soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing, so a Z height and an R angle are beliefs; no software
+// stop is proven to reach the head board's Z lifts (106r's effect is unproven). A part held at focus - T is
+// lowered by a belief about the nozzle's height.
+const VCAL_PART_PKG = { '0201': 0.25, '0402': 0.35, '0603': 0.5 };   // the packages' d_max (vision_core.PACKAGES): the default limit from the axis
+const VCAL_PART_TOL = { rot_deg: 1, centre_um: 10, xy_um: 5 };        // the bounds block 4 shows its residuals against
+const VCAL_PART_CANVAS = 'vcalACanvas';
+// A number typed into a form field, or null: vcalNum takes numbers only, and an input's value is text.
+function vcalInputNum(id) {
+  const el = document.getElementById(id);
+  const raw = el ? String(el.value).trim() : '';
+  if (raw === '') return null;
+  const x = Number(raw);
+  return Number.isFinite(x) ? x : null;
+}
+function vcalTile(label, valHtml) { return `<div class="stat"><span class="fl">${label}</span><b class="fa">${valHtml}</b></div>`; }
+// The nozzles block 4 may check: block 3's file has them calibrated, with a focus depth.
+function vcalPartNozzles() {
+  const noz = calibData && typeof calibData.nozzles === 'object' && calibData.nozzles ? calibData.nozzles : {};
+  return Object.keys(noz).filter(k => /^\d{1,2}$/.test(k) && noz[k] && noz[k].calibrated === true && vcalNum(noz[k].focus_z_steps) !== null)
+    .map(Number).filter(n => n >= 1 && n <= 12).sort((a, b) => a - b);
+}
+// Block 4 and R: the nozzle list (from the file), and the package buttons' state.
+function vcalPartRender() {
+  const sel = document.getElementById('vcalANoz');
+  if (sel) {
+    const keep = Number(sel.value);
+    const list = vcalPartNozzles();
+    sel.innerHTML = list.length ? list.map(n => `<option value="${n}">${faNum(String(n))}</option>`).join('') : '<option value="">—</option>';
+    if (list.includes(keep)) sel.value = String(keep);
+  }
+  for (const b of document.querySelectorAll('#vcalAPkg [data-pkg]')) {
+    b.setAttribute('aria-pressed', b.getAttribute('data-pkg') === VCAL.partPkg ? 'true' : 'false');
+  }
+  vcalRNoteRender();
+}
+// Nozzle n of block 4, or null when none is chosen.
+function vcalANozValue() {
+  const el = document.getElementById('vcalANoz');
+  const n = el ? Number(el.value) : NaN;
+  return Number.isInteger(n) && n >= 1 && n <= 12 ? n : null;
+}
+// The R steps of block R: a whole number from 400 to 1000 (vision_session's PART_TURN_STEPS_RANGE), or null.
+function vcalRStepsValue() {
+  const s = vcalInputNum('vcalRSteps');
+  return s !== null && Number.isInteger(s) && s >= 400 && s <= 1000 ? s : null;
+}
+// The R warn-note's two figures follow the steps field: seven moves of the steps forward, and the same back
+// (net 0). Nothing here is a degree: the steps are what is sent (C7 review: the note said 800 and 5600 whatever
+// the field held).
+function vcalRNoteRender() {
+  const s = vcalRStepsValue();
+  const put = (id, txt) => { const el = document.getElementById(id); if (el) el.textContent = txt; };
+  put('vcalRNoteSteps', s === null ? '—' : faNum(String(s)));
+  put('vcalRNoteBack', s === null ? '—' : faNum(String(7 * s)));
+}
+function vcalSetPkg(p) {
+  if (!Object.prototype.hasOwnProperty.call(VCAL_PART_PKG, p)) return;
+  VCAL.partPkg = p;
+  const d = document.getElementById('vcalADmax');
+  if (d) d.value = String(VCAL_PART_PKG[p]);
+  vcalPartRender();
+}
+// Block 4's form, checked here before anything is sent (the service checks it again: part_params).
+function vcalPartForm() {
+  const n = vcalANozValue();
+  const target = vcalInputNum('vcalATarget');
+  const dmax = vcalInputNum('vcalADmax');
+  let why = null;
+  if (n === null) why = 'نازلی که در مرحله‌ی ۳ اندازه‌گیری شده انتخاب نشده است.';
+  else if (target === null || target < -180 || target > 180) why = 'زاویه‌ی هدف باید بین ‎−۱۸۰ و ‎+۱۸۰ درجه باشد.';
+  else if (dmax === null || dmax < 0.01 || dmax > 2) why = 'حد فاصله از محور باید بین ۰٫۰۱ و ۲ mm باشد.';
+  if (why) { vcalSetHtml(VCAL_UI.part.out, why); return null; }
+  return { nozzle: n, pkg: VCAL.partPkg, target_deg: target, d_max_mm: dmax, executor: 'page' };
+}
+// The id of the R record (r_cal) that is active and verifies, or null. From cal/active's answer.
+function vcalActiveRcal(a) {
+  const r = a && a.ok && a.r_cal && typeof a.r_cal === 'object' && a.r_cal.verified !== false ? a.r_cal : null;
+  return r && typeof r.id === 'string' ? r.id : null;
+}
+// 📷: the part on the nozzle, three views. The gantry to its station, nozzle n to focus - T, R 2 x S90.
+// ⚠ Residuals, for every move this makes: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the boards acknowledge nothing, so Z and R are beliefs; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalPart() {
+  const p = vcalPartForm();
+  return p ? vcalRun('part', p, VCAL_UI.part) : false;
+}
+// The R test's answer when its record is stored but not active (a warn or a fail): ⟳ turns nothing then.
+const VCAL_R_NOT_ACTIVE_FA = '⚠ آزمون R یک رکورد نوشت، ولی فعال نشد (نتیجه‌ی هشدار یا شکست؛ نتیجه‌ی آزمون را در بلوک R بخوانید). پس گام بر درجه‌ی R اندازه‌گیری‌شده‌ای نیست و «⟳» چیزی نچرخاند؛ بعد از آزمون هیچ فرمانی برای قطعه فرستاده نشد. رفع: علت هشدار یا شکست را بخوانید و آزمون R را دوباره بزنید.';
+// ⟳: R turned by the correction, then the residuals (part_verify). A turn needs an active, verified R scale: without
+// one the page measures it first (part_turns). If that record is stored but not active, nothing is turned. A turn is
+// made from a part check that was made with that scale and that no turn has used yet; a turn uses it up, so a second
+// ⟳ measures the part again first (C7 review: a second press turned the part by the correction twice). Each step is
+// its own run, with its own confirm.
+// ⚠ Residuals, for every move this makes: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the boards acknowledge nothing, so Z and R are beliefs; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalPartRotate() {
+  const p = vcalPartForm();
+  if (!p) return false;
+  let a = await vcalLoadActive(true);
+  if (!vcalActiveRcal(a)) {
+    const steps = vcalRStepsValue();
+    if (steps === null) { vcalSetHtml(VCAL_UI.part.out, 'گام R معتبر نیست؛ گامی بین ۴۰۰ و ۱۰۰۰ در بلوک R بگذارید.'); return false; }
+    vcalSetHtml(VCAL_UI.part.out, 'R هنوز با قطعه اندازه‌گیری نشده: اول آزمون R (هشت زاویه و برگشت) انجام می‌شود، بعد قطعه دوباره سنجیده و چرخانده می‌شود.');
+    // A check made before this test measured the part with another scale, or with the factory figure: not used.
+    VCAL.lastPart = null;
+    if (!await vcalRun('part_turns', { nozzle: p.nozzle, pkg: p.pkg, steps }, VCAL_UI.part_turns)) return false;
+    a = await vcalLoadActive(true);
+    // vcalRun answers true for any stored record, and a warn or fail record is stored without being activated.
+    if (!vcalActiveRcal(a)) { vcalSetHtml(VCAL_UI.part.out, VCAL_R_NOT_ACTIVE_FA); return false; }
+  }
+  const rid = vcalActiveRcal(a);
+  const lp = VCAL.lastPart;
+  if (!lp || lp.nozzle !== p.nozzle || (lp.r_cal_id || null) !== rid || lp.result.k_r_assumed !== false) {
+    if (!await vcalRun('part', p, VCAL_UI.part)) return false;
+  }
+  const last = VCAL.lastPart;
+  if (!last || last.nozzle !== p.nozzle) return false;   // the check said reject: its reason is on the page
+  // This turn uses the check up: whatever part_verify then does, the next ⟳ measures the part again first.
+  VCAL.lastPart = null;
+  return vcalRun('part_verify', { part: last.result }, VCAL_UI.part);
+}
+// ↔: the XY test alone, after a turn: the gantry goes out by that turn's gantry_add, measures, and comes back. R is not
+// moved, so the part is where the last turn left it: the angle sent is that turn's (the server predicts the centre from
+// it; sending 0 read a 20 deg turn as 35 um of centre residual, C7 review).
+// ⚠ Residuals, for every move this makes: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the boards acknowledge nothing, so Z and R are beliefs; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalPartXY() {
+  const p = vcalPartForm();
+  if (!p) return false;
+  const last = VCAL.lastVerify;
+  if (!last || last.nozzle !== p.nozzle) {
+    vcalSetHtml(VCAL_UI.part.out, 'آزمون XY بعد از یک چرخش انجام می‌شود: اول «⟳ چرخش به اندازه‌ی اصلاح و بررسی دوباره» را برای همین نازل بزنید.');
+    return false;
+  }
+  return vcalRun('part_verify', { part: Object.assign({}, last.part, { r_steps: 0 }) }, VCAL_UI.part);
+}
+// 🔄: part_turns on the part as it sits: 8 angles, 7 turns of the steps and back, the R scale and its sign.
+// ⚠ Residuals, for every move this makes: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; racking (Y1 against Y2) undetected; no controller- or drive-enforced travel limit; the boards acknowledge nothing, so Z and R are beliefs; no software stop is proven to reach the Z lifts (106r's effect is unproven).
+async function vcalRCheck() {
+  const n = vcalANozValue(), steps = vcalRStepsValue();
+  if (n === null || steps === null) {
+    vcalSetHtml(VCAL_UI.part_turns.out, 'نازل یا گام R معتبر نیست: نازلی که در مرحله‌ی ۳ اندازه‌گیری شده و گامی بین ۴۰۰ و ۱۰۰۰ انتخاب کنید.');
+    return false;
+  }
+  return vcalRun('part_turns', { nozzle: n, pkg: VCAL.partPkg, steps }, VCAL_UI.part_turns);
+}
+// 💨: the vacuum of nozzle n goes off. The one command sent is the valve's; nothing moves. The answer says
+// whether the server took it - a silent answer is said to be unknown, never taken for done. It refuses while
+// a plan of this page runs: a part let go in the middle of that plan's moves would drop onto the machine.
+async function vcalRelease() {
+  const n = vcalANozValue();
+  const out = VCAL_UI.part.out;
+  if (VCAL.busy) { vcalSetHtml(out, 'یک برنامه‌ی کالیبراسیون در حال اجراست؛ وکیوم در میانه‌ی آن خاموش نمی‌شود: ⏹ را بزنید و بعد از پایان برنامه رها کنید.'); return false; }
+  if (n === null) { vcalSetHtml(out, 'نازلی برای رها کردن انتخاب نشده است.'); return false; }
+  // The part may be off the nozzle from here on: no check of it is the part on the nozzle any more, so a ⟳ or ↔ that
+  // follows measures again (C7 review: a check kept across a release was turned after it).
+  VCAL.lastPart = null;
+  VCAL.lastVerify = null;
+  const d = await api(`/api/head/valve?nozzle=${n}&type=vacuum&state=0`);
+  if (d && typeof d === 'object' && d.error) { vcalSetHtml(out, `⛔ وکیوم نازل ${vcalN(n)} خاموش نشد: ${esc(translateRefusal(String(d.error)))}`); return false; }
+  if (!d || typeof d !== 'object' || typeof d.armed !== 'boolean') {
+    vcalSetHtml(out, `⚠ فرمان خاموش‌کردن وکیوم نازل ${vcalN(n)} جواب نداد؛ معلوم نیست گرفته شده یا نه. قطعه را با جوگ ببرید و ببینید.`);
+    return false;
+  }
+  vcalSetHtml(out, `✓ وکیوم نازل ${vcalN(n)} خاموش شد. نازل هنوز همان‌جاست؛ اول آن را با جوگ روی ظرف ضایعات ببرید.`);
+  return true;
+}
+// The target from the selected component: its angle on the board, mapped to the machine through the
+// board's flips (atan2(flipY sin, flipX cos)), plus the fiducial board's rotation when one is read.
+function vcalTargetFromComponent() {
+  const c = (selectedIdx >= 0 && components[selectedIdx]) ? components[selectedIdx] : null;
+  const rot = c && c.rot !== '' && c.rot !== null ? Number(c.rot) : NaN;
+  if (!c || !Number.isFinite(rot)) { vcalSetHtml(VCAL_UI.part.out, 'اول قطعه‌ای را در جدول برد انتخاب کنید.'); return false; }
+  const phi = rot * Math.PI / 180;
+  let deg = Math.atan2(flipSy() * Math.sin(phi), flipSx() * Math.cos(phi)) * 180 / Math.PI;
+  const fid = fidFor(selectedCopy);
+  const th = fid && Number.isFinite(Number(fid.theta_deg)) ? Number(fid.theta_deg) : null;
+  if (th !== null) deg += th;
+  deg = ((deg + 180) % 360 + 360) % 360 - 180;
+  const el = document.getElementById('vcalATarget');
+  if (el) el.value = String(Math.round(deg * 100) / 100);
+  vcalSetHtml(VCAL_UI.part.out, `زاویه‌ی هدف از ${esc(String(c.ref || ''))} گرفته شد: ${vcalN(deg, 2, true)}°. هنوز هیچ حرکتی نشده است.`);
+  return true;
+}
+// The live line of the part kinds, by stage: a view of the part check, a turn's angle, the closure, or the
+// two residual measurements of part_verify.
+function vcalPartLiveFa(kind, l) {
+  const at = `u ${vcalN(l.u, 1)}، v ${vcalN(l.v, 1)} px · زاویه‌ی تصویر ${vcalN(l.theta_img_deg, 2, true)}°`;
+  if (kind === 'part_turns') {
+    if (l.stage === 'closure') return `بستن حلقه: نوک به زاویه‌ی اول برگشت (${at})`;
+    return `زاویه‌ی ${vcalN(vcalNum(l.j) === null ? null : l.j + 1)} از ۸ اندازه‌گیری شد (${at})`;
+  }
+  if (l.stage === 'verify_rot') return `بعد از چرخش اصلاح: ${at}`;
+  if (l.stage === 'verify_xy') return `بعد از حرکت گانتری: ${at}`;
+  return `نمای ${vcalN(vcalNum(l.k) === null ? null : l.k + 1)} از ۳ اندازه‌گیری شد (${at})`;
+}
+// A part check's answer (disposition evidence): the verdict, the figures, the correction when ok (the one
+// the next turn uses), the evidence, the canvas. Nothing is activated and nothing is written: the camera
+// service keeps the verdict as evidence.
+function vcalPartFinish(run, fin) {
+  const r = (fin.result && typeof fin.result === 'object') ? fin.result : {};
+  const ok = fin.verdict === 'ok';
+  const N = vcalN(r.nozzle);
+  VCAL.lastVerify = null;
+  VCAL.lastPart = ok ? { nozzle: vcalNum(r.nozzle), r_cal_id: r.r_cal_id || null, result: r } : null;
+  VCAL.progress = '';
+  const v = Array.isArray(r.v_mm) && r.v_mm.length === 2 ? r.v_mm : null;
+  const dUm = v ? Math.hypot(v[0], v[1]) * 1000 : null;
+  const L = [`${vcalVerdictTag(ok ? 'ok' : 'fail')} ${ok ? `قطعه‌ی نازل ${N} تأیید شد؛ می‌توانید بچرخانید.` : `قطعه‌ی نازل ${N} رد شد؛ هیچ اصلاحی فرستاده نمی‌شود و نشان داده نمی‌شود.`}`];
+  if (!ok) L.push(visionFa({ reason: fin.reason, detail: fin.detail || {} }));
+  L.push(`زاویه‌ی قطعه ${vcalN(r.theta_meas_deg, 2, true)}° · فاصله از محور ${vcalN(dUm, 0)} µm · اندازه ${vcalN(r.len_mm, 2)} × ${vcalN(r.wid_mm, 2)} mm · σ ${vcalN(fin.sigma_um, 1)} µm`);
+  L.push(r.k_r_assumed === true
+    ? `⚠ گام بر درجه‌ی R عدد کارخانه است (${vcalN(r.k_r, 2, true)})؛ هنوز با آزمون R اندازه نشده، پس جهت چرخش قطعی نیست.`
+    : `گام بر درجه‌ی R: ${vcalN(r.k_r, 2, true)} (اندازه‌گیری‌شده)`);
+  if (ok) {
+    const g = Array.isArray(fin.gantry_add_mm) ? fin.gantry_add_mm : null;
+    L.push(`اصلاح: چرخش ${vcalN(fin.rotate_deg_actual, 2, true)}° (${vcalN(fin.r_steps, 0, true)} گام)، گانتری X ${vcalN(g ? g[0] * 1000 : null, 1, true)} µm · Y ${vcalN(g ? g[1] * 1000 : null, 1, true)} µm` +
+      (calibData && calibData.top_link ? '' : ' · پیوند نازل ۱ به دوربین بالا اندازه‌گیری نشده — فقط اصلاح نسبی نشان داده شد'));
+  }
+  const images = fin.evidence_ids && Array.isArray(fin.evidence_ids.images) ? fin.evidence_ids.images : [];
+  const names = ['تصویر نمای ۱', 'تصویر نمای ۲', 'تصویر نمای ۳'];
+  const links = images.map((d, i) => [String(d), i]).filter(([d]) => /^[0-9a-f]{8,128}$/i.test(d)).map(([d, i]) =>
+    `<a href="${CAM}/api/evidence/image/${encodeURIComponent(d)}" target="_blank" rel="noopener">${names[i] || 'تصویر'}</a>`);
+  if (links.length) L.push('شاهد: ' + links.join(' · '));
+  L.push(vcalZBeliefHtml(vcalZBeliefs()));
+  VCAL.log = L;
+  const f = (r.views && r.views[1] && r.views[1].frame) ? r.views[1].frame : {};
+  vcalSetHtml('vcalAStats', [
+    vcalTile('ΔX', `${vcalN(v ? v[0] * 1000 : null, 0, true)} µm`),
+    vcalTile('ΔY', `${vcalN(v ? v[1] * 1000 : null, 0, true)} µm`),
+    vcalTile('تا محور', `${vcalN(dUm, 0)} µm`),
+    vcalTile('زاویه‌ی قطعه', `${vcalN(r.theta_meas_deg, 2, true)}°`),
+    vcalTile('اندازه', `${vcalN(r.len_mm, 2)} × ${vcalN(r.wid_mm, 2)} mm`),
+    vcalTile('σ', `${vcalN(fin.sigma_um, 1)} µm`),
+    vcalTile('فریم', `${vcalN(f.frame_num, 0)}${vcalNum(f.age_ms) !== null ? ` (${vcalN(f.age_ms / 1000, 2)} s پیش)` : ''}`),
+  ].join(''));
+  vcalSetHtml('vcalSumPart', `${vcalVerdictTag(ok ? 'ok' : 'fail')} ${vcalN(dUm, 0)} µm از محور`);
+  vcalPartDraw(r, fin);
+  vcalRender();
+  logAction(`کالیبراسیون ${VCAL_KIND_FA.part}: ${ok ? 'تأیید شد' : 'رد شد'} (نازل ${faNum(String(r.nozzle))}).`);
+  return ok;
+}
+// part_verify's answer (disposition report): the residuals after the turn and the gantry move. Nothing is
+// stored or corrected. A turn that happened is remembered, so «↔» can repeat the XY test on it.
+function vcalPartReportFinish(run, fin) {
+  const r = (fin.result && typeof fin.result === 'object') ? fin.result : {};
+  const part = run.params && run.params.part && typeof run.params.part === 'object' ? run.params.part : {};
+  if (vcalNum(part.r_steps) !== null && part.r_steps !== 0) VCAL.lastVerify = { nozzle: vcalNum(part.nozzle), part };
+  const rot = vcalNum(r.rotate_residual_deg), cen = vcalNum(r.centre_residual_um), xy = vcalNum(r.xy_residual_um);
+  const within = (x, lim) => x !== null && Math.abs(x) <= lim;
+  const ok = within(rot, VCAL_PART_TOL.rot_deg) && within(cen, VCAL_PART_TOL.centre_um) && within(xy, VCAL_PART_TOL.xy_um);
+  VCAL.progress = '';
+  VCAL.log = [
+    `${vcalVerdictTag(ok ? 'ok' : 'warn')} ${ok ? 'بعد از چرخش و حرکت XY، قطعه روی محور و در زاویه‌ی هدف است.' : 'بعد از چرخش یا حرکت XY، یک خطا از حد بیشتر است. هیچ اصلاح خودکاری نشد.'}`,
+    `خطای زاویه ${vcalN(rot, 2, true)}° (حد ${vcalN(VCAL_PART_TOL.rot_deg, 1)}°) · مرکز ${vcalN(cen, 1)} µm از پیش‌بینی (حد ${vcalN(VCAL_PART_TOL.centre_um, 0)} µm) · |m4 − a| ${vcalN(xy, 1)} µm (حد ${vcalN(VCAL_PART_TOL.xy_um, 0)} µm)`,
+    'گزارش است: چیزی ذخیره و اصلاح نشد.',
+    vcalZBeliefHtml(vcalZBeliefs()),
+  ];
+  vcalSetHtml('vcalAStats', [
+    vcalTile('خطای زاویه', `${vcalN(rot, 2, true)}°`),
+    vcalTile('مرکز', `${vcalN(cen, 1)} µm`),
+    vcalTile('|m4 − a|', `${vcalN(xy, 1)} µm`),
+  ].join(''));
+  vcalRender();
+  logAction(`کالیبراسیون ${VCAL_KIND_FA.part_verify}: ${ok ? 'در حد' : 'بیرون از حد'} (گزارش).`);
+  return true;
+}
+// The canvas: the middle view's crop, as the camera service stored it (its evidence image, a JPEG of the
+// crop). The axis is a cross (accent); the part is outlined at its measured angle (ok or bad), its arrow
+// running from the axis; the target is a dashed outline at the axis, at the target angle. Colours are the
+// page's tokens, read through getComputedStyle; without them nothing is drawn. The image comes from this
+// page's camera service (CAM) and only once per check.
+function vcalPartDraw(r, fin) {
+  const cv = document.getElementById(VCAL_PART_CANVAS);
+  const digest = fin && fin.evidence_ids && Array.isArray(fin.evidence_ids.images) ? String(fin.evidence_ids.images[1] || '') : '';
+  const view = Array.isArray(r.views) && r.views[1] ? r.views[1] : null;
+  const crop = view && view.crop ? view.crop : null;
+  if (!cv || !crop || typeof cv.getContext !== 'function' || typeof Image !== 'function' || !/^[0-9a-f]{8,128}$/i.test(digest)) return;
+  const t = vcalTokens();
+  if (!t) return;
+  const J = Array.isArray(r.J) && r.J.length === 2 ? r.J : null;
+  const c0 = Array.isArray(r.centre_px) ? r.centre_px : null;
+  if (!J || !c0 || vcalNum(r.len_mm) === null || vcalNum(r.wid_mm) === null || vcalNum(r.theta_meas_deg) === null) return;
+  const im = new Image();
+  im.onload = () => {
+    const ctx = cv.getContext('2d');
+    if (!ctx || typeof ctx.drawImage !== 'function') return;
+    const W = +cv.width || 180, H = +cv.height || 180;
+    const s = Math.min(W / crop.w, H / crop.h);
+    const ox = (W - crop.w * s) / 2, oy = (H - crop.h * s) / 2;
+    const P = (u, w) => [ox + (u - crop.x0) * s, oy + (w - crop.y0) * s];
+    ctx.clearRect(0, 0, W, H);
+    ctx.drawImage(im, ox, oy, crop.w * s, crop.h * s);
+    const axis = P(c0[0], c0[1]);
+    const pc = P(view.u, view.v);
+    const hl = r.len_mm / 2, hw = r.wid_mm / 2;
+    const outline = (at, deg, colour, dash) => {
+      const c = Math.cos(deg * Math.PI / 180), sn = Math.sin(deg * Math.PI / 180);
+      const pts = [[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]].map(([a, b]) => {
+        const mx = c * a - sn * b, my = sn * a + c * b;
+        return [at[0] + s * (J[0][0] * mx + J[0][1] * my), at[1] + s * (J[1][0] * mx + J[1][1] * my)];
+      });
+      ctx.beginPath();
+      pts.forEach((q, i) => (i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1])));
+      ctx.closePath();
+      ctx.setLineDash(dash);
+      ctx.strokeStyle = colour;
+      ctx.lineWidth = 1.5;
+      ctx.stroke();
+      ctx.setLineDash([]);
+    };
+    if (vcalNum(r.target_deg) !== null) outline(axis, r.target_deg, t.warn, [4, 3]);
+    outline(pc, r.theta_meas_deg, fin.verdict === 'ok' ? t.ok : t.bad, []);
+    ctx.strokeStyle = t.accent;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(axis[0] - 8, axis[1]); ctx.lineTo(axis[0] + 8, axis[1]);
+    ctx.moveTo(axis[0], axis[1] - 8); ctx.lineTo(axis[0], axis[1] + 8);
+    ctx.stroke();
+    ctx.strokeStyle = t.dim;
+    ctx.beginPath();
+    ctx.moveTo(axis[0], axis[1]); ctx.lineTo(pc[0], pc[1]);
+    ctx.stroke();
+  };
+  im.src = `${CAM}/api/evidence/image/${encodeURIComponent(digest)}`;
 }
 
 // --- Results --------------------------------------------------------------------------------------------

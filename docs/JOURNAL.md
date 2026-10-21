@@ -1194,7 +1194,7 @@ served:
 | `board.stream_resumed` | `Update-BoardLiveness`, the stream heard again after a `board.stream_silent` (held back by the same 10 s gate and written at a later pass, never dropped) *(step 9)* | `The gantry board's position stream (x,X,Y,s) is heard again.` | `board:gantry` | `board`, `suppressed` |
 | `server.exception` | the loop's 500 catch, after the 500 answer; also a tick step that throws (route `tick`, at most one a minute per step, *(step 9)*) | the error | | `route`, `method`, `type`, `line` |
 | `state.write_failed` | `Save-MachineState`, when `Write-JsonAtomic` throws, at most one every 60 s *(step 9)* | `machine-state.json was not written (<error>). The previous file is kept, and the next sync tries again.` | `system` | `error`, `suppressed` |
-| `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load` |
+| `server.start` | once the listener is up | `Server started on port <n>.` | | `ps_version`, `clr`, `is64`, `culture`, `tz`, `port`, `pid`, `script_sha256`, `data_root`, `spool`, `zmc_connected`, `wdog_at_start`, `machine_state_load`, `wdog_cleared`, `feeders_rested` *(production-cycle step 11)* |
 | `config.file_unreadable` | with `server.start`, when `machine-state.json` was missing or not read | `machine-state.json: <why>. …` | | `file`, `load` |
 | `zmc.execute_error` | `Zmc-Exec`, after the call, when it returned a non-zero code or threw; at most one every 10 s per command head (the text before `(` or `=`); a command answered with 0 is never recorded *(step 6)* | the command | `zmc` | `rc` (null when the call threw), `head`, `suppressed` (how many under that head were held back since the last one), `error` (when it threw) |
 | `request.forbidden` | the loop's cross-origin check, after `StatusCode = 403` and before the answer is written, as `Send-Refusal` records; at most one every 10 s *(step 6)* | `Forbidden: cross-origin request` | | `origin`, `fetch_site`, `path`, `method` (each cut to 200 characters), `suppressed` |
@@ -1257,8 +1257,18 @@ is never an event of its own.
   then does not answer gives a `zmc.connected` and a `zmc.not_answering` at most every 10 s,
   the connect throttle.
 - **`wdog_at_start` is a read-only `?WDOG` query**, whose syntax is not verified on this
-  controller; it is recorded and never acted on. It is the one thing the server sends that it
-  did not send before step 5.
+  controller; it is recorded and never acted on. It is the one query the server makes at start
+  that it did not make before step 5. *(step 11)* When the start block ran, it is the `?WDOG` that
+  block read BEFORE its stop, so it is the state as found; `WDOG=0` would have cleared it. It is
+  read here only when the block did not run.
+- **`wdog_cleared` and `feeders_rested` (production-cycle step 11)** say what the server sent
+  before its listener started, and nothing else at start is sent. When the ZMC was connected,
+  `?WDOG` (read, as found), `RAPIDSTOP(2)`, a 300 ms wait and `WDOG=0` went to it; `wdog_cleared`
+  is true only when `WDOG=0` returned 0. Then `01<n>k` went to each of the 80 feeders on the gantry
+  board, and a frame whose first send failed was sent once more. `feeders_rested` counts the frames
+  that left this PC (the boards acknowledge nothing, so it is not a count of what they received).
+  Both are `false` and `0` when that block did not run. No vacuum or head frame is sent at start,
+  and the start block never relinks Y2.
 - `frames_sent` lists the commands the stop sent, in the order sent: the ZMC's only while it was
   connected, since `Disable-Drives` sends nothing otherwise; the homing watch's own
   `RAPIDSTOP(2)` first; then `RAPIDSTOP(2)`, `WDOG=0` and, when `Lock-Gantry` found Y2 unlinked

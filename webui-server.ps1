@@ -205,6 +205,10 @@ function Write-JournalZmcConnect([bool]$ok, $rc, [string]$ping) {
 # server.start, once the listener is up: what this process is and what it started from.
 # wdog_at_start is a read-only query (?WDOG, syntax not verified on this controller), RECORDED
 # ONLY and never acted on. Plus config.file_unreadable when machine-state.json was not read.
+# wdog_cleared and feeders_rested (production-cycle plan step 11) say what Invoke-StartRestState
+# sent before the listener started: false and 0 when it did not run. When that block ran, wdog_at_start
+# is the ?WDOG it read BEFORE its stop, so it is the state as found; WDOG=0 would have cleared it. This
+# function reads ?WDOG itself only when the block did not run.
 function Write-JournalServerStart {
     if ($null -eq $journalSync) { return }
     try {
@@ -215,14 +219,18 @@ function Write-JournalServerStart {
             finally { $hasher.Dispose() }
         } catch { $sha = "" }
         $wdog = ""
-        try { $wdog = [string](Zmc-Exec "?WDOG") } catch { $wdog = "" }
+        if ($null -ne $script:startRest) { $wdog = [string]$script:startRest.wdog_as_found }
+        else { try { $wdog = [string](Zmc-Exec "?WDOG") } catch { $wdog = "" } }
         $load = [string]$machineStateLoad
+        $wdogCleared = $false; $feedersRested = 0
+        if ($null -ne $script:startRest) { $wdogCleared = [bool]$script:startRest.wdog_cleared; $feedersRested = [int]$script:startRest.feeders_rested }
         Write-Journal "server.start" ("Server started on port " + $Port + ".") @{
             ps_version = [string]$PSVersionTable.PSVersion; clr = [string][System.Environment]::Version
             is64 = [bool][System.Environment]::Is64BitProcess; culture = [string][System.Globalization.CultureInfo]::CurrentCulture.Name
             tz = [string][System.TimeZoneInfo]::Local.Id; port = $Port; pid = $PID; script_sha256 = $sha
             data_root = [string]$journalSync.dataRoot; spool = [string]$journalSync.path
             zmc_connected = [bool]$controllerConnected; wdog_at_start = $wdog; machine_state_load = $load
+            wdog_cleared = $wdogCleared; feeders_rested = $feedersRested
         }
         if ($load -ne "ok") {
             Write-Journal "config.file_unreadable" ("machine-state.json: " + $load + ". Every value not read from it is the built-in default.") @{ file = "machine-state.json"; load = $load }
@@ -654,7 +662,10 @@ Add-Type -TypeDefinition $csharp
 # single-threaded: called on every UI poll it froze the whole UI. So a connect is only
 # attempted after a fast ping answers, and at most once every 10 s.
 $script:lastConnectTry = [DateTime]::MinValue
-function Try-ConnectZmc {
+# -NoRelink (production-cycle plan step 11): a connection made here does not take Lock-Gantry's Y2 relink.
+# Invoke-StartRestState's extra attempt is made this way, because its RAPIDSTOP(2) and WDOG=0 must come
+# before any relink; Sync-Hardware-State relinks Y2 after them, as it does at any sync.
+function Try-ConnectZmc([switch]$NoRelink) {
     if (([DateTime]::Now - $script:lastConnectTry).TotalSeconds -lt 10) { return $false }
     $script:lastConnectTry = [DateTime]::Now
     try {
@@ -669,8 +680,8 @@ function Try-ConnectZmc {
         # A (re)connection may follow a controller reboot, which zeroes every DPOS: the datum
         # taken before it no longer means anything.
         if ($machineState) { $machineState.datum_set = $false }
-        # At startup Lock-Gantry is not defined yet; the first status sync takes the lock.
-        if (Get-Command Lock-Gantry -ErrorAction SilentlyContinue) { [void](Lock-Gantry) }
+        # At startup Lock-Gantry is not defined yet; the first status sync takes the lock. -NoRelink leaves it to the sync.
+        if (-not $NoRelink -and (Get-Command Lock-Gantry -ErrorAction SilentlyContinue)) { [void](Lock-Gantry) }
         Write-JournalZmcConnect $true $r "Success"
         return $true
     }
@@ -690,12 +701,17 @@ $script:zmcCallTimeoutMs = $null
 # recorded (zmc.execute_error, at most one per command head every 10 s) and changes nothing
 # else; a command answered with 0 is never recorded.
 function Zmc-Exec([string]$cmd) {
+    # The return code of the last Zmc-Exec call, or $null when that call did not reach the controller
+    # (production-cycle plan step 11: Invoke-StartRestState reads RAPIDSTOP(2)'s and WDOG=0's). Cleared
+    # first on every call, so a call that is not made, or that threw, leaves no code.
+    $script:zmcLastRc = $null
     if (-not $controllerConnected -or $zmcHandle -eq [IntPtr]::Zero) { return "" }
     $timeoutMs = 1000
     if ($null -ne $script:zmcCallTimeoutMs) { $timeoutMs = [int]$script:zmcCallTimeoutMs }
     try {
         $sb = New-Object System.Text.StringBuilder 1024
         $r = [ZmcHardware]::ZMC_Execute($zmcHandle, $cmd, $timeoutMs, $sb, 1024)
+        $script:zmcLastRc = [int]$r
         if ($r -ne 0) { Write-JournalZmcError $cmd $r "" }
         return $sb.ToString().Trim()
     } catch {
@@ -2049,6 +2065,11 @@ function Send-Gantry-Udp([string]$cmd) {
 # WARNING Residual, not closed here: a server process killed or frozen between a stroke's "q"
 # and its last "k" still leaves that solenoid energised. Nothing on the gantry board turns it
 # off (production-cycle plan step 11).
+# Step 11 (Invoke-StartRestState) narrows this, and does not close it: at each server start
+# "01<n>k" goes to all 80 feeders, so a solenoid left energised by a killed server stays so only
+# until the next start, and only if those frames arrive. That also assumes "k" is the rest state
+# (see above). The boards acknowledge nothing, and nothing turns off a solenoid that a killed
+# server left energised, while the server runs.
 #
 # ⚠⚠ None of this is a safety function, and the standing residuals are unchanged: the E-stop is
 # single-channel and needs a person; there is no external device monitoring (EDM) and no guard
@@ -2419,6 +2440,76 @@ function Disable-Drives($rec = $null) {
             [void](Lock-Gantry)
             if ($null -ne $rec) { foreach ($f in @($script:journalRelinkSent)) { if ($f) { Add-StopFrame $rec ([string]$f) $null } } }
         }
+    }
+}
+
+# Server start sends the stop and rest frames (production-cycle plan step 11, the owner's default:
+# RAPIDSTOP, WDOG=0 and every feeder to rest). It is called once, from the top level, after the
+# first connection attempt and before Sync-Hardware-State and the listener, so the server's own
+# start-up follows them:
+#   1. only while the ZMC is connected: ?WDOG, read as found, then RAPIDSTOP(2), 300 ms, WDOG=0. The
+#      order and the wait are the stop core's (Disable-Drives), but not its Y2 relink: this block never
+#      relinks, and Sync-Hardware-State relinks Y2 on this same start when the gantry is off and the link
+#      is down, as it does at any sync. Until now WDOG=0 was sent only by Disable-Drives (Enable-Drives
+#      sends WDOG=1). So a server killed while its drives were enabled could leave them enabled behind a
+#      new server that starts DISARMED, unless nothing else cleared WDOG. That is the reasoning for this
+#      block; it was not measured on the machine. The ?WDOG is read before anything here clears WDOG, so
+#      it is the state as found, and server.start records it.
+#   2. always, to the gantry board and never to the ZMC: 01<n>k for n = 1..80, the rest frame of each
+#      feeder, each sent once more when its first send fails (the rule Clear-FeederQueue follows, since
+#      the frame is idempotent). "k" is ASSUMED to be the rest state whichever letter energises a
+#      solenoid: it is the first and last frame of the vendor's stroke k, q, k (docs/udp-protocol.md
+#      10.21), and the owner's stroke video has not been checked. If it shows otherwise, every start
+#      energises all 80 feeders and every rest frame here is wrong together. A feeder that was never
+#      energised is assumed to take "k" as a no-op; that is not measured here.
+# The one extra connection attempt before this block, when the ZMC is not connected (Try-ConnectZmc
+# -NoRelink, at most one every 10 s), may add a ping of up to 300 ms and a ZMC_OpenEth call.
+# NOT sent, on purpose: the vacuum (00<n>q and 00<n>k, 10188q and 10188k, the blow pairs) and the
+# head board's 106r. The owner's default leaves the vacuum alone, because a dropped part is worse
+# than a held one. Nothing here reads a head or a pump back.
+# NOT done, on purpose: this block does not read or stop a program the ZMC runs in task 0. The vendor's
+# MAIN.BAS runs there from every boot, so task 0 running is the normal state before arming. Whether
+# RAPIDSTOP(2) stops such a program is not measured here, and the code elsewhere says it does not
+# (Sync-Hardware-State's restart branch: "neither stops its program (arming does)"). This block must not
+# be read as stopping a program in task 0, and one there may still command motion.
+# WARNING Neither frame is acknowledged. The ZMC answers its commands; the vendor boards acknowledge
+# nothing, so feeders_rested counts the frames that LEFT this PC, not frames a board received.
+# wdog_cleared is WDOG=0's own return code from the ZMC, 0 or not. Whether RAPIDSTOP(2) halts a move
+# the ZMC was already running is not measured here, and no answer here says that a drive switched off.
+# The result is kept in $script:startRest, which server.start records as wdog_at_start (the as-found
+# read), wdog_cleared and feeders_rested. Nothing is written to the pipeline: whatever a function prints
+# there is part of its return. Start-up delay: a connected block takes up to about 3.3 s when the ZMC
+# answers none of its three calls (1000 ms each, and the 300 ms wait between two of them), and no HTTP
+# request, the STOP door included, is served until it returns.
+# ⚠ This is not a safety function, and the standing residuals are unchanged: the E-stop is
+# single-channel and needs a person, and it is the only stop known to reach all three controllers;
+# there is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces
+# a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+function Invoke-StartRestState {
+    $rest = @{ connected = $false; wdog_as_found = ""; rapidstop_rc = $null; wdog_rc = $null; wdog_cleared = $false; feeders_rested = 0; feeders_failed = 0 }
+    $script:startRest = $rest
+    if ($controllerConnected -and $zmcHandle -ne [IntPtr]::Zero) {
+        $rest.connected = $true
+        $rest.wdog_as_found = [string](Zmc-Exec "?WDOG")
+        [void](Zmc-Exec "RAPIDSTOP(2)")
+        $rest.rapidstop_rc = $script:zmcLastRc
+        Start-Sleep -Milliseconds 300
+        [void](Zmc-Exec "WDOG=0")
+        $rest.wdog_rc = $script:zmcLastRc
+        $rest.wdog_cleared = ($script:zmcLastRc -eq 0)
+    }
+    # The 80 feeders, back to back, as the stop core sends a stop's rest frames. Whether the gantry
+    # board takes 80 datagrams in one burst is not measured here; the bursts docs/udp-protocol.md
+    # records from the vendor are of twelve. A frame whose first send fails is sent once more: the
+    # failure has closed the board's socket, so the second try goes out through a new one, and the
+    # frame is idempotent (the rule Clear-FeederQueue follows for a stop's rest frames).
+    for ($n = 1; $n -le 80; $n++) {
+        $frame = "01" + $n + "k"
+        $sent = [bool](Send-Gantry-Udp $frame)
+        if (-not $sent) { $sent = [bool](Send-Gantry-Udp $frame) }
+        if ($sent) { $rest.feeders_rested = $rest.feeders_rested + 1 } else { $rest.feeders_failed = $rest.feeders_failed + 1 }
     }
 }
 
@@ -5172,6 +5263,23 @@ function Sync-Hardware-State {
         # Written only when its content changed, or every 30 s (plan step 9; Save-MachineState).
         [void](Save-MachineState $saveData)
     }
+}
+
+# Server start sends the stop and rest frames (production-cycle plan step 11): see Invoke-StartRestState.
+# When the ZMC is not connected, the connection attempt that Sync-Hardware-State would make first is
+# made here instead, so the block sees its result. -NoRelink: that attempt does not relink Y2, which must
+# not come before the block's RAPIDSTOP(2). Try-ConnectZmc's ten-second throttle makes this a no-op
+# within ten seconds of the attempt above.
+if (-not $controllerConnected) { [void](Try-ConnectZmc -NoRelink) }
+Invoke-StartRestState
+# The one line the operator sees for the block: what was sent and what came back. The boards acknowledge
+# nothing, so the feeder count is of frames that left this PC.
+if ($script:startRest.connected) {
+    $rsText = $(if ($null -eq $script:startRest.rapidstop_rc) { "gave no return code (its call threw; see zmc.execute_error)" } else { "returned " + [int]$script:startRest.rapidstop_rc })
+    $wdText = $(if ($null -eq $script:startRest.wdog_rc) { "gave no return code (its call threw; see zmc.execute_error)" } else { "returned " + [int]$script:startRest.wdog_rc })
+    Write-Output ("  Start: ZMC commands attempted: RAPIDSTOP(2) " + $rsText + "; WDOG=0 " + $wdText + ". Rest frames to the feeders: " + [int]$script:startRest.feeders_rested + " of 80 left this PC; the boards acknowledge nothing.")
+} else {
+    Write-Output ("  Start: the ZMC is not connected, so no command was sent to it. Rest frames to the feeders: " + [int]$script:startRest.feeders_rested + " of 80 left this PC; the boards acknowledge nothing.")
 }
 
 Sync-Hardware-State

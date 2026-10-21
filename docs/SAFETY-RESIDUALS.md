@@ -3020,3 +3020,122 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
 - A press with a hand on the E-stop, with the ZMC and both boards connected, to see the door's frames arrive and the drives
   stop. Logged here before any claim about the machine.
 - Step 12: the actuator routes refuse while a door STOP waits.
+
+## 2026-10-21 (step 11) — server start sends RAPIDSTOP(2), WDOG=0 and every feeder's rest frame (owner's default; open for hamed)
+
+**What changed.**
+- **A server start sends frames it did not send before.** `Invoke-StartRestState` runs once, from the top level, after the
+  first connection attempt and before `Sync-Hardware-State` and the HTTP listener. If the ZMC is connected, it reads
+  `?WDOG` as found, sends `RAPIDSTOP(2)`, waits 300 ms, and sends `WDOG=0`. Then it sends `01<n>k` to the gantry board for
+  n = 1..80, whether or not the ZMC is connected, and sends a frame once more when its first send fails. Until now
+  `WDOG=0` was sent only by `Disable-Drives`; `Enable-Drives` sends `WDOG=1`.
+- **One ZMC query more than the plan named.** The plan named `RAPIDSTOP(2)` and `WDOG=0`. The block also reads `?WDOG`
+  before them, so that `server.start` records WDOG as found. Without that read, `wdog_at_start` would show the value after
+  `WDOG=0` had cleared it, and the state as found, which is the evidence for drives left enabled by a crashed session,
+  would be lost. The read is a query and changes nothing on the controller.
+- **Not sent, on purpose.** The vacuum (`00<n>q`, `00<n>k`, `10188q`, `10188k`, the blow pairs) and the head board's
+  `106r`. The owner's default leaves the vacuum alone, because a dropped part is worse than a held one. Nothing at start
+  reads a head or a pump back.
+- **No Y2 relink at start.** `Disable-Drives` relinks Y2 after `WDOG=0`; the start block does not. A successful connection
+  relinks Y2 by itself once `Lock-Gantry` exists, so the start's one extra connection attempt, made when the ZMC was not
+  connected at the first, is made with `Try-ConnectZmc -NoRelink`. `Sync-Hardware-State` relinks Y2 later on the same
+  start when the gantry is off and the link is down, as it does at any sync. The 300 ms wait is copied from the stop core;
+  the code does not record why it is 300 ms.
+- **A ZMC that is not connected is sent no command.** The block still sends the 80 feeder frames. Before the block, the
+  start makes the connection attempt that `Sync-Hardware-State` would otherwise make first, so the block sees its result.
+  `Try-ConnectZmc` is throttled to one attempt per ten seconds. A ZMC that becomes reachable only after the listener starts
+  is not sent this block.
+- **Start-up delay.** The block runs before the listener starts, so no HTTP request is served until it returns, the STOP
+  door included. A connected block takes up to about 3.3 s when the ZMC answers none of its three calls (1000 ms each, and
+  the 300 ms wait). The extra connection attempt may add a ping of up to 300 ms and, when the ping answers, a
+  `ZMC_OpenEth` call.
+- **The journal.** `server.start` gains `wdog_cleared` (true only when `WDOG=0` returned 0) and `feeders_rested` (frames
+  that left this PC, not frames a board received). `wdog_at_start` is now the as-found read when the block ran. The two
+  new fields are `false` and `0` when the block did not run. No event kind was added. A nonzero return code from
+  `?WDOG`, `RAPIDSTOP(2)` or `WDOG=0` is recorded as `zmc.execute_error`, subject to that kind's ten-second throttle.
+- **The console** prints one `Start:` line saying which ZMC commands were attempted, what each returned, and how many
+  feeder frames left this PC.
+- **The feeder worker's residual is kept word for word.** A line after it says step 11 narrows the window and does not
+  close it, and that this assumes `k` is the rest state. The residual was not softened to make room for that line.
+
+### Deviations from the plan
+- The plan says the step "closes" the server-killed-between-`q`-and-`k` residual. This entry says it **narrows** it. A ⚠
+  residual is not softened by a software change, so the feeder residual stands word for word.
+- The plan named two ZMC calls for the block. It has three: `?WDOG` first, as above.
+- The plan made no second connection attempt. The block needs its result, so the attempt is made, with `-NoRelink`.
+- The plan's test asked for "exactly two calls". It now asks for three, with the read first.
+- The entry's title names what is sent, not that the machine is left stopped, because a program in task 0 is not stopped
+  (see the residuals).
+- The console line is not in the plan. It is one line.
+- Each failed rest frame is sent once more. The repository's rule for a stop's rest frames says so; the plan says nothing
+  about retries.
+
+### ⚠ Residuals, as built
+- **Not a safety function.** Nothing here is acknowledged. The ZMC answers its commands; the vendor boards acknowledge
+  nothing, so `feeders_rested` counts frames that left this PC.
+- **A program in task 0 is not stopped.** The vendor's `MAIN.BAS` runs in task 0 from every boot, so task 0 running is
+  the normal state before arming. This block does not read or stop it. The code elsewhere says that `RAPIDSTOP(2)` and
+  `WDOG=0` do not stop it and that arming does (`Sync-Hardware-State`'s restart branch). So a restart with that program
+  running is not stopped by this block, and nothing at start reads `?*task`.
+- **Effects not measured.** Whether `RAPIDSTOP(2)` halts a move the ZMC is already running is not known. Whether `WDOG=0`
+  removes drive enable is not known. `wdog_cleared` is the return code of `WDOG=0` and nothing more.
+- **The feeders' rest state is assumed.** `k` is treated as the rest state because it is the first and last frame of the
+  vendor's stroke `k, q, k` (`docs/udp-protocol.md` 10.21), and the owner's stroke video has not been checked. If `k`
+  energises a feeder, every server start energises all 80 feeders, and every rest frame in the server is wrong with it.
+  This is the largest unmeasured assumption in the step.
+- **Burst not measured.** Whether the gantry board takes 80 datagrams back to back is not known. The vendor's recorded
+  bursts are twelve (`docs/udp-protocol.md`).
+- **A restart is meant to stop a running machine.** Each server start sends `RAPIDSTOP(2)` and `WDOG=0` when the ZMC is
+  connected, and sends the feeders to rest. That is the owner's default. Whether `RAPIDSTOP(2)` halts a move already under
+  way is the unmeasured effect above, and a task-0 program is not stopped, so a restart during a run may not stop the
+  motion. It is not a safety function.
+- **Feeder residual narrowed, not closed.** A solenoid left energised by a killed server stays energised until the next
+  server start, and only if those frames arrive and `k` is the rest state. Nothing turns off a solenoid that a killed
+  server left energised, while the server runs.
+- **Vacuum.** A server killed during a session leaves the vacuum as it was. This block does not change that.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known
+  to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or
+  drive enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The
+  vendor boards acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z
+  lifts: the effect of 106r is unproven.
+
+### Decisions for hamed (not taken here)
+1. **Pacing of the 80 feeder frames.** They go back to back, with no pause. Whether the board takes them all is unmeasured.
+2. **The 300 ms wait.** It is the stop core's figure, and its reason is not recorded in the code. Keep it, or measure a
+   shorter one.
+3. **A ZMC that comes up after the listener starts** is not sent the block. Run the block again on connection, or leave
+   the start as it is.
+4. **A restart during a run.** It is meant to halt motion (owner's default), but `RAPIDSTOP(2)` is not known to halt a
+   move under way, and a task-0 program is not stopped. The owner should confirm that a restart may stop a running job,
+   and decide whether the start should also stop task 0.
+5. **Reading `?*task` at start.** Not done. It would not stop a program, and task 0 runs at every boot, so it would show
+   running in the normal case. If hamed wants the journal to show a program in task 0 at start, it is a read to add, and
+   the plan's call list would be amended.
+6. **The vacuum at start.** Left alone (owner's default). A drop, or a held part from a crashed session, is still possible.
+7. **The date.** This entry is dated 2026-10-21, the day of the work.
+
+### Tests
+- `scripts/test_server_start.ps1`: 54 of 54 under pwsh 7.4.6 on Linux, failures 0. It checks the block's placement and
+  text; the ZMC sequence and its guard; the 300 ms wait; the `?WDOG` read as found; the return codes of `?WDOG`,
+  `RAPIDSTOP(2)` and `WDOG=0`; the feeder frames (80 when connected and when not, and a retry for each failed frame); the
+  `-NoRelink` attempt, with no relink command before `RAPIDSTOP(2)`, and the default attempt, which does relink (so the
+  check can fail); the console line, run on the block's result; the journal fields; and the residual text.
+- Mutation check: 32 deliberately broken copies of `webui-server.ps1`, each run through the same test. Every copy exits
+  non-zero. 31 report a failure count; the one that calls `Disable-Drives` stops with an error, because the test does not
+  load that function. The copies cover the call without `-NoRelink`, the relink ignoring `-NoRelink`, a missing `?WDOG`
+  read, `WDOG=1`, `wdog_cleared` always true, the return code not cleared, no retry, 79 feeders, a 100 ms wait, a head or
+  vacuum frame sent, output written from the block, a relink or a `RAPIDSTOP(2)` missing, ZMC frames when not connected,
+  the console line's wording and its branches, the journal reading WDOG after the clear, the journal fields dropped, the
+  residuals softened or dropped, the feeder residual reworded to closed, and the step 11 narrowing line dropped.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py`: exit 0 under python3 3.13, python3.8 and the
+  cv4env Python 3.13.
+- `scripts/run_ps_tests.ps1` (every PowerShell test and every page test, under the suite lock): exit 0, 20 passed and 0
+  failed under pwsh 7.4.6 on Linux.
+- Not run: Windows PowerShell 5.1, where the server runs on the machine PC.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 on the machine PC.
+- A start with the ZMC and both boards connected, with a hand on the E-stop, to see the 80 frames arrive, the drives stop,
+  and the value of `WDOG`. Logged here before any claim about the machine.
+- Measurements for decisions 1, 2 and 4, the effect of `RAPIDSTOP(2)` on a running move, and whether `k` is the rest state
+  (the owner's stroke video).

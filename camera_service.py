@@ -811,7 +811,7 @@ class CameraWorker(threading.Thread):
                     _, jpeg_std = cv2.imencode('.jpg', color_img, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
 
                     # --- SUB-MICRON CALIBRATION ZOOM & CIRCLE DETECTION ---
-                    # Crop 400x320 from raw center for 2.5x digital zoom
+                    # Crop 400x320 from raw center, shown at 640x512: a 1.6x magnification (640 / 400).
                     raw_cx, raw_cy = w // 2, h // 2
                     crop_w, crop_h = 400, 320
                     x1 = max(0, raw_cx - crop_w // 2)

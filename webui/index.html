@@ -978,13 +978,13 @@
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
               <button class="btn" onclick="wizPressPoint()">الف) ثبت: نازل ۱ بالای خمیر است</button>
               <span class="note">ب) با دکمه‌های Z در زبانه‌ی هد، نازل ۱ را پایین ببرید تا رد بماند، بعد بالا ببرید.</span>
-              <button class="btn" onclick="wizImprint()">ج) دوربین بالا را روی رد ببر و پیدا کن</button>
+              <button data-motion class="btn" onclick="wizImprint()">ج) دوربین بالا را روی رد ببر و پیدا کن</button>
             </div>
           </div>
           <div><b>۲) دوربین پایین</b>
             <div class="note">نازل ۱ را با جوگ تقریباً روی دوربین پایین ببرید (نوک نازل در تصویر دیده شود).</div>
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:4px">
-              <button class="btn" onclick="wizBottomCal()">الف) کالیبره‌ی دوربین پایین</button>
+              <button data-motion class="btn" onclick="wizBottomCal()">الف) کالیبره‌ی دوربین پایین</button>
               <button data-motion class="btn" onclick="wizNozzleOverBottom(1)">ب) مرکز کردن نازل ۱ و ثبت جای دوربین پایین</button>
             </div>
           </div>
@@ -1122,6 +1122,16 @@
               <label class="field"><span class="fl">انتظار برای هر گام چرخش R (ms)</span><input id="vcalRMsPerStep" type="number" min="0" max="10" step="0.05" value="0.3" class="fi num" style="width:84px"><span class="note">برد هد پایان چرخش را هم خبر نمی‌دهد؛ مرحله‌ی ۳ بعد از هر چرخش ۳۰۰ ms به‌اضافه‌ی این عدد برای هر گام صبر می‌کند (برای ۸۰۰ گام با ۰٫۳ یعنی ۵۴۰ ms) و بعد تصویر باید ثابت شود.</span></label>
             </div>
           </details>
+          <details class="adv" id="vcalHistDet" ontoggle="if (this.open) vcalHistLoad();">
+            <summary>📜 تاریخچه‌ی کالیبراسیون</summary>
+            <div class="adv-body">
+              <span class="note">۵۰۰ رکورد ذخیره‌شده‌ی جدیدتر، جدیدترین اول؛ هیچ‌کدام پاک یا بازنویسی نمی‌شود. «فعال کن» یک رکورد قبلی یا مرزی را دوباره فعال می‌کند و یک بار تأیید می‌خواهد؛ رکورد شکست‌خورده هرگز فعال نمی‌شود. ● رکورد فعال است. «↩» آفست‌های یک رکورد محور نازل‌ها را دوباره در فایل نازل‌ها می‌نویسد؛ فعال کردن آن به‌تنهایی فایل نازل‌ها را عوض نمی‌کند.</span>
+              <div class="toolbar"><button class="btn" onclick="vcalHistLoad()">↻ بارگذاری دوباره</button></div>
+              <div class="note" id="vcalHistStatus" style="white-space:pre-line"></div>
+              <div class="note" id="vcalHistOut" style="white-space:pre-line"></div>
+              <div class="tbl-host"><table id="vcalHistTable"></table></div>
+            </div>
+          </details>
         </div>
       </div>
     </div>
@@ -1145,7 +1155,7 @@
           <img data-stream="calib" class="camera-stream" alt="Calibration Stream" onerror="this.removeAttribute('src'); this.alt='در حال اتصال به استریم کالیبراسیون...';" />
           <div class="camera-overlay">
             <span class="badge" style="background:rgba(0,0,0,0.7);border-color:#a371f7;color:#fff">
-              🔍 زوم دیجیتال 2.5x + رتیکل ۱۰، ۲۵، ۵۰، ۱۰۰ میکرون
+              🔍 بزرگ‌نمایی ۱٫۶× + رتیکل ۱۰، ۲۵، ۵۰، ۱۰۰ میکرون (مقیاس فرضی ۳٫۷۵)
             </span>
             <span class="badge" id="badgeCvStatus" style="background:rgba(0,0,0,0.7);border-color:var(--ok);color:var(--ok)">
               CV: در حال پردازش تصویر
@@ -1188,18 +1198,18 @@
         <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;background:var(--surface-2);padding:10px;border-radius:8px;border:1px solid var(--border)">
           <label style="font-weight:700;font-size:13px;white-space:nowrap" for="calibNozSelect">انتخاب نازل:</label>
           <select id="calibNozSelect" onchange="onCalibNozzleChange()" style="flex:1;min-width:180px;padding:8px;border-radius:6px;background:#090d13;border:1px solid var(--border);color:#fff;font-weight:700">
-            <option value="1">نازل ۱ (A) — 0201/0402 Micro Tip</option>
-            <option value="2">نازل ۲ (B) — 0201/0402 Micro Tip</option>
-            <option value="3">نازل ۳ (C) — 0201/0402 Micro Tip</option>
-            <option value="4">نازل ۴ (D) — 0201/0402 Micro Tip</option>
-            <option value="5">نازل ۵ (E) — 0603/0805 Precision Tip</option>
-            <option value="6">نازل ۶ (F) — 0603/0805 Precision Tip</option>
-            <option value="7">نازل ۷ (G) — 0603/0805 Precision Tip</option>
-            <option value="8">نازل ۸ (H) — 0603/0805 Precision Tip</option>
-            <option value="9">نازل ۹ (I) — SOIC/QFP Multi-Cup</option>
-            <option value="10">نازل ۱۰ (J) — SOIC/QFP Multi-Cup</option>
-            <option value="11">نازل ۱۱ (M) — SOIC/QFP Multi-Cup</option>
-            <option value="12">نازل ۱۲ (N) — SOIC/QFP Multi-Cup</option>
+            <option value="1">نازل ۱ (A)</option>
+            <option value="2">نازل ۲ (B)</option>
+            <option value="3">نازل ۳ (C)</option>
+            <option value="4">نازل ۴ (D)</option>
+            <option value="5">نازل ۵ (E)</option>
+            <option value="6">نازل ۶ (F)</option>
+            <option value="7">نازل ۷ (G)</option>
+            <option value="8">نازل ۸ (H)</option>
+            <option value="9">نازل ۹ (I)</option>
+            <option value="10">نازل ۱۰ (J)</option>
+            <option value="11">نازل ۱۱ (M)</option>
+            <option value="12">نازل ۱۲ (N)</option>
           </select>
           <button data-motion class="btn btn-primary" onclick="moveToBottomCam()" style="padding:8px 14px;white-space:nowrap">
             🎯 حرکت نازل به مرکز دوربین و فوکوس
@@ -1224,7 +1234,7 @@
             <button class="btn btn-tall" onclick="microJog('y', -1)">▲ Y-</button>
             <div class="sp"></div>
             <button class="btn btn-tall" onclick="microJog('x', -1)">◄ X-</button>
-            <button class="btn" onclick="autoCenterAi()" style="background:var(--accent-soft);border-color:var(--accent);color:#fff;font-size:11px" title="تراز خودکار با بینایی ماشین">AI Center</button>
+            <button data-motion class="btn" onclick="autoCenterAi()" style="background:var(--accent-soft);border-color:var(--accent);color:#fff;font-size:11px" title="تراز خودکار با بینایی ماشین">AI Center</button>
             <button class="btn btn-tall" onclick="microJog('x', 1)">X+ ►</button>
             <div class="sp"></div>
             <button class="btn btn-tall" onclick="microJog('y', 1)">▼ Y+</button>
@@ -2705,6 +2715,7 @@ const VCAL = {
   partPkg: '0201',      // block 4's package (its seg control)
   lastPart: null,       // the last part check that said ok: {nozzle, r_cal_id, result} - part_verify's input
   lastVerify: null,     // the last part_verify that turned the part: {nozzle, part} - the XY test repeats its gantry move
+  histSeq: 0,           // the last history load issued: only that one fills the history's table
 };
 const VCAL_HTTP_MS = 20000;       // one camera-service request
 const VCAL_FINISH_MS = 120000;    // finish: the joint fit, the record and its evidence images
@@ -2727,6 +2738,8 @@ const VCAL_UI = {
 };
 // The run kinds in the log lines (logAction).
 const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها', part: 'قطعه روی نازل', part_turns: 'آزمون R', part_verify: 'چرخش و XY قطعه' };
+// The record kinds of the history, in Persian (the summary tiles' names).
+const VCAL_HIST_KIND_FA = { top_plate: 'دوربین بالا و گانتری', bottom_map: 'دوربین پایین', nozzle_axes: 'محور نازل‌ها', r_cal: 'چرخش R' };
 const VCAL_BRIDGE = {
   top_plate: { key: 'cam_preview', path: '/api/topcam/cal', cam: 'بالا' },
   bottom_map: { key: 'bcam_preview', path: '/api/topcam/cal?cam=bottom', cam: 'پایین' },
@@ -2894,6 +2907,7 @@ const VISION_FA = {
     const codes = Array.isArray(d.codes) ? d.codes : [];
     const names = codes.map(c => (Object.prototype.hasOwnProperty.call(PAGE_MOTION_FA, c) ? PAGE_MOTION_FA[c] : vcalS(c)));
     const what = ctx === 'activate' ? 'پس کالیبراسیون فعال نشد و مقیاس دوربین عوض نشد'
+      : ctx === 'bridge' ? 'پس مقیاس پیش‌نمایش به سرور داده نشد'
       : ctx === 'offsets' ? 'پس آفست‌ها در فایل نازل‌ها نوشته نشد' : 'پس برنامه شروع نشد و چیزی فرستاده نشد';
     return `⛔ ${names.length ? names.join('، ') : 'کار دیگری از همین صفحه'} هنوز در جریان است و ماشین را حرکت می‌دهد، ${what}. رفع: صبر کنید تمام شود (یا STOP بزنید)، بعد دوباره.`;
   },
@@ -4213,6 +4227,20 @@ function vcalVerdictTag(level) {
   if (level === 'warn') return '<span class="tag warn">⚠ مرزی</span>';
   return '<span class="tag" style="background:var(--bad-soft);color:var(--bad)">⛔ رد</span>';
 }
+// A stored UTC time (the camera service's created_utc) as the Persian calendar's date and time, on this
+// PC's clock. A browser with no Persian calendar ignores the calendar request and formats the Gregorian
+// date in its own locale style; the catch below is only a defensive fallback for an engine that throws
+// (the Gregorian date in Persian digits). null when the text is not a time at all.
+function vcalDateFa(iso) {
+  const t = Date.parse(String(iso === undefined || iso === null ? '' : iso));
+  if (!isFinite(t)) return null;
+  const d = new Date(t);
+  try {
+    return new Intl.DateTimeFormat('fa-IR-u-ca-persian', { year: 'numeric', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit' }).format(d);
+  } catch (e) {
+    return faNum(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`);
+  }
+}
 // The one-line summary of a record, worded here (vision_session.key_fa's figures).
 function vcalKeyFa(kind, r) {
   if (!r || typeof r !== 'object') return 'نامعلوم';
@@ -4249,7 +4277,8 @@ function vcalResultLines(kind, fin) {
     // decodes &#39; back to ' before the handler is compiled), so only checked values go there: the
     // id matched VCAL_RECORD_ID, and the kind is one of VCAL_BRIDGE's own keys, never the answer's text.
     const kindLit = Object.keys(VCAL_BRIDGE).find(k => k === fin.kind);
-    if (rid && kindLit) L.push(`<span class="toolbar"><button class="btn" onclick="vcalActivate('${esc(rid)}', '${esc(kindLit)}')">فعال کن</button></span>`);
+    // The level is passed as 'warn' (this button exists only for a warn result): vcalActivate refuses a call without one.
+    if (rid && kindLit) L.push(`<span class="toolbar"><button class="btn" onclick="vcalActivate('${esc(rid)}', '${esc(kindLit)}', 'warn')">فعال کن</button></span>`);
   } else L.push(visionFa({ reason: 'fit_residual', detail: Object.assign({ level: 'fail' }, fin.detail || {}) }) + ' این نتیجه هرگز فعال نمی‌شود.');
   const checks = vcalChecksHtml(fin.verdict);
   if (checks) L.push(checks);
@@ -4371,7 +4400,13 @@ async function vcalLoadActive(fresh) {
   const job = (async () => {
     try {
       const a = await vc('/cal/active');
-      if (seq === VCAL.activeSeq) { VCAL.active = a.ok ? a : null; vcalRenderSummary(a); }
+      if (seq === VCAL.activeSeq) {
+        VCAL.active = a.ok ? a : null;
+        vcalRenderSummary(a);
+        // The history shows what is active: it is read again whenever the active record may have changed, but only
+        // while someone has it open (a closed history costs no request).
+        if (vcalHistOpen()) vcalHistLoad();
+      }
       return a;
     } finally {
       if (VCAL.activeLoading === job) VCAL.activeLoading = null;
@@ -4381,10 +4416,16 @@ async function vcalLoadActive(fresh) {
   return job;
 }
 // Lines added under a block's result: the plate's for top_plate, the tip grid's for bottom_map,
-// block 3's for nozzle_axes.
+// block 3's for nozzle_axes, block R's for r_cal.
 function vcalAppend(kind, lines) {
-  const el = document.getElementById(kind === 'bottom_map' ? VCAL_UI.tipgrid.out : kind === 'nozzle_axes' ? VCAL_UI.axes.out : VCAL_UI.plate.out);
+  const ui = kind === 'bottom_map' ? VCAL_UI.tipgrid : kind === 'nozzle_axes' ? VCAL_UI.axes : kind === 'r_cal' ? VCAL_UI.part_turns : VCAL_UI.plate;
+  const el = document.getElementById(ui.out);
   if (el) el.innerHTML = [el.innerHTML, ...lines].filter(Boolean).join('\n');
+}
+// The result of one history action, written in place of the one before it (the history has no block of its own).
+function vcalShowIn(outId, lines) {
+  const el = document.getElementById(outId);
+  if (el) el.innerHTML = lines.filter(Boolean).join('\n');
 }
 // After a finish this page gave up on: did the camera service store and activate a record of this
 // kind all the same? Says so with its id, and leaves the bridge to the operator's click
@@ -4412,29 +4453,89 @@ async function vcalFinishAftermath(kind, pre) {
   return [`⚠ با این حال سرویس دوربین رکورد ${vcalS(now)} را ذخیره و فعال کرد. مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kindLit].cam} به سرور داده نشد، پس «🎯 رفتن دقیق روی نشانگر» و جادوگرها هنوز با مقیاس قبلی حرکت می‌کنند. اگر می‌خواهید از این به بعد با این رکورد حرکت کنند، دکمه‌ی زیر را بزنید.`,
     `<span class="toolbar"><button class="btn" onclick="vcalBridgeClick('${esc(kindLit)}')">دادن مقیاس پیش‌نمایش به سرور</button></span>`];
 }
+// What may not change the active calibration (a scale, a nozzle file) while it runs: the runner's own run or
+// hand step (it reads the scale and the offsets at each move), another plan of this page, or one of its
+// routines. The Persian line that refuses, or null when the change may go on.
+// ⚠ A refusal is not a safety function: it orders only this page's own commands, not another window's. The standing
+// residuals hold for every move the change would be used by: a single-channel E-stop that needs a person; no external
+// device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing; no software stop is proven to reach the head board's Z lifts
+// (106r's effect is unproven).
+function vcalChangeRefusal(ctx) {
+  if (autoRunning || stepBusy || handStep) return visionFa({ reason: 'runner_active', detail: {} });
+  if (VCAL.busy) return VISION_FA.session_busy({ here: true });
+  if (PAGE_MOTION.size) return VISION_FA.page_motion({ codes: pageMotionCodes() }, ctx);
+  return null;
+}
 // The operator's click: the active record's preview matrix of this kind to the server, after a confirm.
+// ⚠ The scale posted here is the one the routines that move the gantry by the camera read at each move, so the
+// standing residuals hold for those moves: a single-channel E-stop that needs a person; no external device monitoring
+// (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+// vendor boards acknowledge nothing; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
 async function vcalBridgeClick(kind) {
   if (!Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind)) return false;
-  if (VCAL.busy) { vcalAppend(kind, [VISION_FA.session_busy({ here: true })]); return false; }
-  if (PAGE_MOTION.size) { vcalAppend(kind, [VISION_FA.page_motion({ codes: pageMotionCodes() }, 'activate')]); return false; }
+  const refused = vcalChangeRefusal('bridge');
+  if (refused) { vcalAppend(kind, [refused]); return false; }
   if (!confirm(`مقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} از کالیبراسیون فعال به سرور داده شود؟\n«🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
   const a = await vcalLoadActive(true);
   vcalAppend(kind, await vcalApplyBridges(a, [kind]));
   return true;
 }
-// A warn-level record, activated by the operator's click.
-async function vcalActivate(rid, kind) {
-  const add = lines => vcalAppend(kind, lines);
-  if (VCAL.busy) { add([VISION_FA.session_busy({ here: true })]); return false; }
-  // A routine of this page moving by the camera scale (goToMarker's centring) reads it at every
-  // step: the scale is not changed under it.
-  if (PAGE_MOTION.size) { add([VISION_FA.page_motion({ codes: pageMotionCodes() }, 'activate')]); return false; }
-  if (!VCAL_RECORD_ID.test(String(rid)) || !Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind)) return false;
-  if (!confirm(`این کالیبراسیون مرزی است (⚠). فعالش کنیم؟\nمقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} با آن عوض می‌شود و «🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`)) return false;
+// The confirm of an activation: what changes, for this kind. lv is 'warn' (⚠, as the result of block 1 or 2
+// says it) or 'ok' (a rollback from the history).
+// ⚠ The confirm names what the activation changes; it is not a safety function. The standing residuals hold for the moves
+// that use what it changes: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+// acknowledge nothing; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+function vcalActivateText(kind, lv) {
+  const head = lv === 'warn' ? 'این کالیبراسیون مرزی است (⚠). فعالش کنیم؟' : 'این کالیبراسیون را فعال کنیم؟';
+  if (Object.prototype.hasOwnProperty.call(VCAL_BRIDGE, kind)) {
+    return `${head}\nمقیاس پیش‌نمایش دوربین ${VCAL_BRIDGE[kind].cam} با آن عوض می‌شود و «🎯 رفتن دقیق روی نشانگر» و جادوگرها از آن به بعد با آن حرکت می‌کنند.`;
+  }
+  if (kind === 'nozzle_axes') return `${head}\nفقط رکورد فعال محور نازل‌ها عوض می‌شود؛ آفست‌های فایل نازل‌ها دست‌نخورده می‌مانند.`;
+  return `${head}\nچرخش R که آزمون قطعه و «⟳» با آن حساب می‌کنند، با این رکورد عوض می‌شود.`;
+}
+// What the page says after an activation, beyond the bridge lines: what did NOT change.
+// ⚠ Its lines describe what the activation leaves for the moves that follow: a single-channel E-stop that needs a
+// person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+// racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height and an R angle are beliefs;
+// no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+function vcalActivateNote(kind) {
+  if (kind === 'nozzle_axes') return ['آفست‌های فایل نازل‌ها دست‌نخورده ماند؛ برای نوشتن آن‌ها «↩ دوباره ثبت در فایل نازل‌ها» را بزنید.'];
+  if (kind === 'r_cal') return ['از این به بعد آزمون قطعه و «⟳» با این چرخش R حساب می‌کنند.'];
+  return [];
+}
+// The record made active by the operator's click. lv: 'warn' (a boundary result: the block's «فعال کن»,
+// as before C8) or 'ok' (an older record, from the history: a rollback). There is no default: a call without
+// lv, or with any other level, is refused here, and a fail record is never made active.
+// outId: the history's own result line; without it, the block of the kind. A record whose kind has a bridge
+// gets its preview matrix posted after it (vcalApplyBridges). The camera service refuses a fail record, and
+// one that does not verify, as well.
+// ⚠ Activation changes what centerOnMark, recover-from-mark and the older wizards move by (the preview scale of
+// top_plate and bottom_map) and the R scale that a part check and ⟳ turn by (r_cal). It moves nothing by itself,
+// and the standing residuals hold for every move those routines make: a single-channel E-stop that needs a
+// person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
+// limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height and an R angle
+// are beliefs; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+async function vcalActivate(rid, kind, lv, outId) {
+  const add = lines => (outId ? vcalShowIn(outId, lines) : vcalAppend(kind, lines));
+  // A routine of this page moving by the camera scale (goToMarker's centring) reads it at every step: the
+  // scale is not changed under it. The runner reads it at each move too.
+  const refused = vcalChangeRefusal('activate');
+  if (refused) { add([refused]); return false; }
+  if (!VCAL_RECORD_ID.test(String(rid)) || !Object.prototype.hasOwnProperty.call(VCAL_HIST_KIND_FA, kind)) {
+    add(['این شناسه‌ی رکورد درست نیست؛ چیزی فعال نشد.']);
+    return false;
+  }
+  if (lv === 'fail') { add(['⛔ این نتیجه شکست خورده است و هرگز فعال نمی‌شود. رفع: کالیبراسیون را دوباره اجرا کنید.']); return false; }
+  if (lv !== 'ok' && lv !== 'warn') { add(['⛔ حکم این رکورد معلوم نیست، پس چیزی فعال نشد. رفع: از تاریخچه، یک رکورد ok یا مرزی را فعال کنید.']); return false; }
+  if (!confirm(vcalActivateText(kind, lv))) return false;
   const r = await vcPost(`/cal/activate?id=${encodeURIComponent(rid)}`, {});
   if (!r.ok) { add([visionFa(r)]); return false; }
   const a = await vcalLoadActive(true);
-  add(['✓ فعال شد.', ...await vcalApplyBridges(a, [kind])]);
+  // The page's job log keeps a record of each activation (a rollback otherwise leaves no trace on this page).
+  logAction(`کالیبراسیون فعال شد: ${VCAL_HIST_KIND_FA[kind]} · رکورد ${rid}${lv === 'warn' ? ' (مرزی)' : ''}`);
+  add(['✓ فعال شد.', ...await vcalApplyBridges(a, [kind]), ...vcalActivateNote(kind)]);
   return true;
 }
 // --- Block 3: the nozzles' axes, and their offsets in nozzle-calibration.json ---------------------------
@@ -4587,10 +4688,12 @@ async function vcalAxesAfterFinish(run, fin) {
 // open loop. A single-channel E-stop that needs a person; no external device monitoring (EDM); no
 // guard interlock; no controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the
 // vendor boards acknowledge nothing; no software stop is proven to reach the Z lifts (106r).
-async function vcalAxesAccept(rid) {
-  const add = lines => vcalAppend('nozzle_axes', lines);
-  if (VCAL.busy) { add([VISION_FA.session_busy({ here: true })]); return false; }
-  if (PAGE_MOTION.size) { add([VISION_FA.page_motion({ codes: pageMotionCodes() }, 'offsets')]); return false; }
+// outId (C8): the history's own result line, from «↩ دوباره ثبت در فایل نازل‌ها» on an older record of
+// either verdict ok or warn; without it, block 3's table line.
+async function vcalAxesAccept(rid, outId) {
+  const add = lines => (outId ? vcalShowIn(outId, lines) : vcalAppend('nozzle_axes', lines));
+  const refused = vcalChangeRefusal('offsets');
+  if (refused) { add([refused]); return false; }
   if (VCAL.offsetsBusy) { add(['نوشتن آفست‌ها در فایل نازل‌ها هنوز تمام نشده است؛ صبر کنید و بعد دوباره بزنید.']); return false; }
   if (!VCAL_RECORD_ID.test(String(rid)) || !String(rid).startsWith('nozzle_axes-')) { add(['این شناسه رکورد محور نازل‌ها نیست؛ چیزی در فایل نازل‌ها نوشته نشد.']); return false; }
   VCAL.offsetsBusy = true;
@@ -4600,6 +4703,11 @@ async function vcalAxesAccept(rid) {
     if (g.verified !== true || !g.record || typeof g.record !== 'object' || g.record.id !== rid) { add([VISION_FA.offsets_unusable({ id: rid, why: 'unverified' })]); return false; }
     const b = vcalOffsetsBody(g.record);
     if (b.bad) { add([VISION_FA.offsets_unusable(Object.assign({ id: rid }, b.bad))]); return false; }
+    // Only a verdict of ok or warn writes offsets here: an allowlist, so a record with no verdict, or a level this page does
+    // not know, is refused like a fail. A fail record is refused with its own line; no confirm is asked for either.
+    const lvl = g.record.verdict && typeof g.record.verdict === 'object' ? g.record.verdict.level : undefined;
+    if (lvl === 'fail') { add(['⛔ این نتیجه شکست خورده است و آفست‌هایش هرگز در فایل نازل‌ها نوشته نمی‌شود. رفع: محور نازل‌ها را دوباره اندازه بگیرید.']); return false; }
+    if (lvl !== 'ok' && lvl !== 'warn') { add(['⛔ حکم این رکورد معلوم نیست، پس آفست‌هایش در فایل نازل‌ها نوشته نشد. رفع: محور نازل‌ها را دوباره اندازه بگیرید.']); return false; }
     const f = (v, nd = 0) => vcalFa(v, nd) || 'نامعلوم';
     const ns = Object.keys(b.body.nozzles).map(Number).sort((x, y) => x - y);
     const fz = ns.filter(n => b.body.nozzles[n].focus_z_steps !== undefined);
@@ -4609,18 +4717,88 @@ async function vcalAxesAccept(rid) {
       `جای دوربین پایین: X=${f(b.body.bottom_camera_center.x_mm, 3)}، Y=${f(b.body.bottom_camera_center.y_mm, 3)} mm (جدول زیر مرحله‌ی ۳ قبل و بعد را نشان می‌دهد).`];
     if (fz.length) L.push(`عمق فوکوس نازل‌های ${fz.map(n => f(n)).join('، ')} هم نوشته می‌شود: از آن به بعد «رفتن روی دوربین پایین» آن‌ها را خودش تا همان عمق پایین می‌برد، بدون این‌که ارتفاعشان اندازه گرفته شود.`);
     if (moved) L.push('⚠ مرجع دستگاه از زمان این اندازه‌گیری عوض شده (Home یا «⟲ ریست» دوباره)؛ جای دوربین پایین با مرجع قبلی اندازه گرفته شده و اگر Home دقیقاً همان‌جا نیفتاده باشد، جابه‌جاست.');
+    if (lvl === 'warn') L.push('⚠ این نتیجه مرزی است (نه ok). آفست‌ها با همین حکم نوشته می‌شوند.');
     if (!confirm(L.join('\n'))) return false;
+    // The activation and the write are two requests. If the record is activated here and the write is then refused, the
+    // record stays active and the nozzle file is unchanged: the line after the refusal says so.
+    let activatedHere = false;
     if (g.active !== true) {
       const act = await vcPost(`/cal/activate?id=${encodeURIComponent(rid)}`, {});
       if (!act.ok) { add([visionFa(act) + ' آفست‌ها در فایل نازل‌ها نوشته نشد.']); return false; }
+      activatedHere = true;
+      logAction(`کالیبراسیون فعال شد: محور نازل‌ها · رکورد ${rid}${lvl === 'warn' ? ' (مرزی)' : ''}`);
     }
     const a = await vcalApplyOffsets(g.record);
     await vcalLoadActive();
-    add(a.lines);
+    add(a.ok || !activatedHere ? a.lines : [...a.lines, 'رکورد فعال شد، ولی فایل نازل‌ها نوشته نشد: رکورد فعال می‌ماند و فایل نازل‌ها دست‌نخورده است.']);
     return a.ok;
   } finally {
     VCAL.offsetsBusy = false;
   }
+}
+
+// --- The history (C8): the stored records, newest first, with «فعال کن» (a rollback) and «↩» ---------------
+// Reads only: nothing is sent to the machine from here. The two actions go through vcalActivate and
+// vcalAxesAccept, which carry the residuals and their own confirms.
+// ⚠ A rollback or a nozzle-file write from an older record changes what later moves use. The standing residuals hold for
+// those moves: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing;
+// no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+function vcalHistOpen() { const d = document.getElementById('vcalHistDet'); return !!d && d.open === true; }
+// The table body of a history answer. Every field the camera service sends is escaped. An action button is made
+// only from a record id that matches VCAL_RECORD_ID, a kind of VCAL_HIST_KIND_FA and a verdict ok or warn, so no
+// text from the answer reaches an onclick unchecked. A fail record gets no button: it is never made active, and its
+// offsets are never written.
+// ⚠ Each button sends one request that changes what later moves use, behind its confirm, and the standing residuals hold
+// for those moves: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock;
+// no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing;
+// no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+function vcalHistHtml(rows) {
+  const body = rows.map(x => {
+    const row = (x && typeof x === 'object') ? x : {};
+    const rid = VCAL_RECORD_ID.test(String(row.id)) ? String(row.id) : null;
+    const kind = Object.prototype.hasOwnProperty.call(VCAL_HIST_KIND_FA, row.kind) ? row.kind : null;
+    const level = row.verdict === 'ok' || row.verdict === 'warn' ? row.verdict : null;
+    const acts = [];
+    if (rid && kind && level && row.active !== true) acts.push(`<button class="btn btn-xs" onclick="vcalActivate('${esc(rid)}', '${esc(kind)}', '${esc(level)}', 'vcalHistOut')">فعال کن</button>`);
+    if (rid && kind === 'nozzle_axes' && level) acts.push(`<button class="btn btn-xs" onclick="vcalAxesAccept('${esc(rid)}', 'vcalHistOut')">↩ دوباره ثبت در فایل نازل‌ها</button>`);
+    if (row.verdict === 'fail') acts.push('<span class="note">هرگز فعال نمی‌شود</span>');
+    const when = vcalDateFa(row.created_utc);
+    // Only the three levels the camera service writes get a tag; any other value (or none) is unknown, not «رد».
+    const verdict = row.verdict === 'ok' || row.verdict === 'warn' || row.verdict === 'fail' ? vcalVerdictTag(row.verdict) : '<span class="tag">نامعلوم</span>';
+    return `<tr><td class="num">${esc(when !== null ? when : (row.created_utc ? String(row.created_utc) : 'نامعلوم'))}</td>` +
+      `<td>${esc(kind ? VCAL_HIST_KIND_FA[kind] : String(row.kind || 'نامعلوم'))}</td>` +
+      `<td>${esc(String(row.key_fa || ''))}</td>` +
+      `<td>${verdict}</td>` +
+      `<td>${row.active === true ? '<span class="tag ok">● فعال</span>' : ''}</td>` +
+      `<td>${acts.join(' ')}</td></tr>`;
+  }).join('');
+  return '<caption style="caption-side:top;text-align:right;color:var(--dim);font-size:11.5px;padding:6px 12px">هر رکورد یک بار نوشته شده و عوض نمی‌شود؛ رکورد فعال را این جدول با ● نشان می‌دهد.</caption>' +
+    '<thead><tr><th>زمان</th><th>نوع</th><th>نتیجه</th><th>حکم</th><th>وضعیت</th><th>عملیات</th></tr></thead>' +
+    `<tbody>${body}</tbody>`;
+}
+// The history, from /api/v2/cal/history (the 500 newest, the most the camera service answers). A later call makes an
+// earlier answer stale, so only the last one fills the table and its status line. The status line is this load's
+// alone: an action's own result (#vcalHistOut) is never written from here, so a refresh cannot erase it.
+// ⚠ Reading the history changes nothing on the machine. The actions it offers change what later moves use, and the
+// standing residuals hold for those moves: a single-channel E-stop that needs a person; no external device monitoring
+// (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor
+// boards acknowledge nothing; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+async function vcalHistLoad() {
+  const seq = ++VCAL.histSeq;
+  const st = document.getElementById('vcalHistStatus'), tbl = document.getElementById('vcalHistTable');
+  if (st) st.textContent = 'در حال خواندن تاریخچه از سرویس دوربین…';
+  const a = await vc('/cal/history?limit=500');
+  if (seq !== VCAL.histSeq) return;
+  if (!a.ok || !Array.isArray(a.rows)) {
+    if (tbl) tbl.innerHTML = '';
+    if (st) st.innerHTML = visionFa(a.ok ? { reason: 'camera_offline', detail: { why: 'not_v2' } } : a);
+    return;
+  }
+  if (tbl) tbl.innerHTML = a.rows.length ? vcalHistHtml(a.rows) : '';
+  if (st) st.textContent = a.rows.length
+    ? `${faNum(String(a.rows.length))} رکورد${a.rows.length >= 500 ? ' (فقط ۵۰۰ تای جدیدتر؛ ممکن است قدیمی‌تری هم باشد)' : ''}.`
+    : 'هنوز هیچ رکوردی ذخیره نشده است.';
 }
 
 // At boot: the summary, and each bridge the server does not have yet (its cam_xx or bcam_xx is null)
@@ -5203,6 +5381,12 @@ async function moveToBottomCamRun() {
 // Through pageMotion (the VCAL block): refused while a 0201 plan of this page runs, and seen by
 // vcalRun while it runs, so the two never command the machine at once.
 async function autoCenterAi() { return pageMotion('autoCenterAi', () => autoCenterAiRun()); }
+// ⚠ This jogs X and Y by the camera service's nozzle-centre offset (dx_um, dy_um), which the service computes at
+// MICRONS_PER_PIXEL = 3.75 µm/px. That scale has never been measured on this machine, so the gantry moves by an assumed-scale
+// offset, and the badge shows the same figures. The standing residuals hold for this move: a single-channel E-stop that
+// needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit;
+// racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; no software stop is proven to reach the head
+// board's Z lifts (106r's effect is unproven).
 async function autoCenterAiRun() {
   try {
     const res = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
@@ -5292,21 +5476,21 @@ function renderCalibTable(data) {
     html += `
       <tr>
         <td><b>نازل ${i}</b></td>
-        <td style="font-weight:700;color:var(--accent)">${lettr}</td>
-        <td style="color:var(--dim)">${n.tip_type || 'Micro Tip'}</td>
+        <td style="font-weight:700;color:var(--accent)">${esc(lettr)}</td>
+        <td style="color:var(--dim)">${esc(n.tip_type && n.tip_type !== 'unknown' ? n.tip_type : 'نامعلوم')}</td>
         <td class="mono">${ox}</td>
         <td class="mono">${oy}</td>
         <td class="mono" style="color:${wob < 15 ? 'var(--ok)' : 'var(--warn)'}">${wob}</td>
-        <td class="mono">${n.wobble_phase_deg || 0}°</td>
-        <td class="mono">${n.focus_z_steps || 600}</td>
+        <td class="mono">${esc(n.wobble_phase_deg || 0)}°</td>
+        <td class="mono">${esc(n.focus_z_steps || 600)}</td>
         <td>
           <span class="tag ${isCert ? 'ok' : 'warn'}">
             ${n.calibrated ? 'تنظیم‌شده توسط اپراتور' : 'اندازه‌گیری نشده'}
           </span>
         </td>
-        <td style="font-size:11px;color:var(--dim)">${n.last_cal || '-'}</td>
+        <td style="font-size:11px;color:var(--dim)">${esc(n.last_cal || '-')}</td>
         <td>
-          <button class="btn btn-xs" onclick="selectNozzleForCalib(${i})">کالیبره</button>
+          <button data-motion class="btn btn-xs" onclick="selectNozzleForCalib(${i})">کالیبره</button>
         </td>
       </tr>`;
   }
@@ -7298,12 +7482,18 @@ async function boot() {
           badge.style.borderColor = 'var(--border)';
           badge.style.color = 'var(--dim)';
         } else if (badge) {
+          // ⚠ The µm figures here are the camera service's offset at MICRONS_PER_PIXEL (3.75 µm/px,
+          // never measured), and they stay so whichever bottom map is active: the service does not
+          // read the map's scale. So the label always names the assumed scale, and never says
+          // "verified" (C8, honesty fix). The figure is written in Persian digits, and the under-15 label is neutral,
+          // not green: a green label reads as a check that passed, and nothing here has been measured.
+          const drFa = faNum(dr).replace('.', '٫');
           if (dr < 15.0) {
-            badge.textContent = 'تایید شده (< 15µm)';
-            badge.style.borderColor = 'var(--ok)';
-            badge.style.color = 'var(--ok)';
+            badge.textContent = 'زیر ۱۵ µm (مقیاس فرضی ۳٫۷۵)';
+            badge.style.borderColor = 'var(--dim)';
+            badge.style.color = 'var(--dim)';
           } else {
-            badge.textContent = `انحراف بالا (${dr}µm)`;
+            badge.textContent = `انحراف بالا (${drFa}µm، مقیاس فرضی ۳٫۷۵)`;
             badge.style.borderColor = 'var(--warn)';
             badge.style.color = 'var(--warn)';
           }

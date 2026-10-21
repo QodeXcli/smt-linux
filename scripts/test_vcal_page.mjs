@@ -103,6 +103,16 @@ const commentAbove = name => {
   for (let j = lines.length - 2; j >= 0 && lines[j].startsWith('//'); j--) out.unshift(lines[j].replace(/^\/\/ ?/, ''));
   return out.length ? out.join(' ').replace(/\s+/g, ' ') : null;      // the // prefixes are not text: a phrase wrapped over two lines is one
 };
+// The same, for a function outside the VCAL block (the whole inline script is searched).
+const commentAboveIn = (src, name) => {
+  const at = src.indexOf(`function ${name}(`);
+  if (at < 0) return null;
+  const lines = src.slice(0, at).split('\n');
+  const out = [];
+  for (let j = lines.length - 2; j >= 0 && lines[j].startsWith('//'); j--) out.unshift(lines[j].replace(/^\/\/ ?/, ''));
+  return out.length ? out.join(' ').replace(/\s+/g, ' ') : null;
+};
+const commentFor = name => (block.indexOf(`function ${name}(`) >= 0 ? commentAbove(name) : commentAboveIn(code, name));
 const b3Lacking = B3_RESIDUAL_FNS.map(name => {
   const c = commentAbove(name);
   if (c === null) return `${name}: no comment`;
@@ -433,6 +443,10 @@ function axesFinish(level, activated, o = {}) {
   return out;
 }
 
+// The text of a markup string as a DOM's textContent reads it (tags dropped, the entities decoded), and the markup of a
+// text as a DOM's innerHTML holds it. The ampersand is decoded last, so &amp;lt; reads as &lt;, not as <.
+const textOf = s => String(s).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+const escText = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 // One vm with the VCAL block and stubs. cfg: status overrides, the plan, and hooks for each kind of
 // call. Every call lands in h.calls in order: {kind: api|server|wait|cam|confirm, ...}.
 function harness(cfg = {}) {
@@ -444,8 +458,15 @@ function harness(cfg = {}) {
   const cam = h.cam = { cancelled: new Set(), began: 0, sid: 's1' };
   const el = id => {
     if (!h.els.has(id)) {
+      // One content per element, as in a DOM: innerHTML is the markup and textContent is its text, and a write through
+      // either one replaces the whole content. A test therefore sees an overwrite the way the browser shows it.
+      let markup = '';
       const e = {
-        id, innerHTML: '', textContent: '', value: '', disabled: false, style: {}, attrs: {}, width: 180, height: 180,
+        id, value: '', disabled: false, style: {}, attrs: {}, width: 180, height: 180,
+        get innerHTML() { return markup; },
+        set innerHTML(v) { markup = v === null || v === undefined ? '' : String(v); },
+        get textContent() { return textOf(markup); },
+        set textContent(v) { markup = escText(v === null || v === undefined ? '' : v); },
         setAttribute(k, v) { this.attrs[k] = String(v); }, getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
         getContext() {
           return new Proxy({}, {
@@ -564,6 +585,8 @@ function harness(cfg = {}) {
       return fin;
     }
     if (p === '/cal/active') return cfg.active ? cfg.active(h) : activeAnswer(h.activeKinds || []);
+    // C8: the history (camera_service._v2_cal_history's answer shape); cfg.history(p, h) may answer anything.
+    if (p.startsWith('/cal/history')) return cfg.history ? cfg.history(p, h) : { ok: true, kind: null, rows: h.historyRows || [] };
     if (p.startsWith('/cal/activate?id=')) {
       const k = cfg.activateKind || 'top_plate', id = decodeURIComponent(p.slice(17));
       h.activeKinds = [k];
@@ -1291,9 +1314,9 @@ await midRun('the camera service gone mid-run: camera_offline, nothing after', {
   const h = harness({ finish: () => finishAnswer('top_plate', 'warn', false) });
   await h.run('vcalPlate()');
   const out = h.out(B1);
-  report('a warn verdict: stored, not activated, no bridge posted, «فعال کن» offered', h.ofKind('server').filter(c => c.path.startsWith('/api/topcam/cal')).length === 0
-    && out.includes(`vcalActivate('${RID_TOP}', 'top_plate')`) && out.includes('tag warn'));
-  await h.run(`vcalActivate('${RID_TOP}', 'top_plate')`);
+  report('a warn verdict: stored, not activated, no bridge posted, «فعال کن» offered with its level', h.ofKind('server').filter(c => c.path.startsWith('/api/topcam/cal')).length === 0
+    && out.includes(`vcalActivate('${RID_TOP}', 'top_plate', 'warn')`) && out.includes('tag warn'));
+  await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'warn')`);
   const act = h.camCalls(/^\/cal\/activate\?id=/);
   const posted = h.ofKind('server').filter(c => c.path.startsWith('/api/topcam/cal'));
   report('«فعال کن»: after a confirm, cal/activate, then the bridge from cal/active', act.length === 1 && act[0].path === `/cal/activate?id=${RID_TOP}` && h.confirms.length === 2
@@ -1363,7 +1386,7 @@ await midRun('the camera service gone mid-run: camera_offline, nothing after', {
   const h2 = harness({ finish: () => finishAnswer('bottom_map', 'warn', false), plan: tipPlan(100, 80), status: { z_heights: Object.assign(baseStatus().z_heights, { z_1: 230 }) },
     envelope: { nozzle_down: { nozzle: 1, z_steps: 230, z_mm: 2.3, set_by: 'hand' }, z_unknown: [] } });
   await h2.run('vcalTipGrid()');
-  report('a warn bottom_map record: «فعال کن» with its id and the literal kind', h2.out(B2).includes(`vcalActivate('${RID_BOT}', 'bottom_map')`));
+  report('a warn bottom_map record: «فعال کن» with its id, the literal kind and the warn level', h2.out(B2).includes(`vcalActivate('${RID_BOT}', 'bottom_map', 'warn')`));
 }
 {
   // A finish this page gives up on (no answer in 120 s) still runs in the camera service, whose cancel
@@ -2007,19 +2030,27 @@ async function bootPage(gantryCfg, camera, boot = {}) {
   const element = name => {
     const store = new Map();
     const kids = new Map();
+    // innerHTML and textContent share one content, as in a DOM: a write through either replaces it (see harness()).
     return new Proxy(function () {}, {
       get(t, p) {
         if (p === Symbol.toPrimitive) return () => '';
         if (p === Symbol.iterator) return function* () {};
         if (typeof p === 'symbol' || p === 'then') return undefined;
+        if (p === 'innerHTML') return store.has('__markup') ? store.get('__markup') : '';
+        if (p === 'textContent' || p === 'innerText') return store.has('__markup') ? textOf(store.get('__markup')) : '';
         if (store.has(p)) return store.get(p);
-        if (p === 'value' || p === 'textContent' || p === 'innerHTML' || p === 'innerText') return '';
+        if (p === 'value') return '';
         if (p === 'checked' || p === 'disabled' || p === 'hidden') return false;
         if (p === 'length') return 0;
         if (!kids.has(p)) kids.set(p, element(`${name}.${String(p)}`));
         return kids.get(p);
       },
-      set(t, p, v) { store.set(p, v); return true; },
+      set(t, p, v) {
+        if (p === 'innerHTML') store.set('__markup', v === null || v === undefined ? '' : String(v));
+        else if (p === 'textContent' || p === 'innerText') store.set('__markup', escText(v === null || v === undefined ? '' : v));
+        else store.set(p, v);
+        return true;
+      },
       apply() { return element(`${name}()`); },
     });
   };
@@ -2036,7 +2067,15 @@ async function bootPage(gantryCfg, camera, boot = {}) {
     requests.push(r);
     if (r.origin === 'localhost:8082') {
       if (r.path === '/api/v2/cal/active' && camera) return { ok: true, status: 200, json: async () => clone(camera) };
-      if (r.path === '/api/vision/nozzle-center') return { ok: true, status: 200, json: async () => ({ detected: false }) };
+      // C8: boot.history (rows, or a function of the request) answers the history; boot.nozzleCenter the badge's poll.
+      if (r.path.startsWith('/api/v2/cal/history') && camera) {
+        const rows = typeof boot.history === 'function' ? boot.history(r) : (boot.history || []);
+        return { ok: true, status: 200, json: async () => ({ ok: true, kind: null, rows: clone(rows) }) };
+      }
+      if (r.path === '/api/vision/nozzle-center') {
+        const nc = boot.nozzleCenter === undefined ? { detected: false } : (typeof boot.nozzleCenter === 'function' ? boot.nozzleCenter(r) : boot.nozzleCenter);
+        return { ok: true, status: 200, json: async () => clone(nc) };
+      }
       throw new TypeError('Failed to fetch');
     }
     // boot.answer(r): a body for this request instead of the state (the calibration file, say).
@@ -2788,6 +2827,453 @@ for (const lv of ['warn', 'fail']) {
   const rNote = /<div class="warn-note">([\s\S]*?)<\/div>/.exec(html.slice(r0));
   report('block R: its warn-note carries the racking (Y1/Y2), EDM and E-Stop residuals',
     !!rNote && rNote[1].includes('Y1/Y2') && rNote[1].includes('EDM') && rNote[1].includes('E-Stop'), rNote ? rNote[1].slice(0, 80) : 'no note');
+}
+
+// =========================== C8 (0201 plan): the history, the rollback, the honesty fixes ===========================
+// Persian text is compared with the ZWNJ marks dropped on both sides, so a page written with or without them matches.
+const txt = s => String(s).replace(/<[^>]*>/g, '').replace(/‌/g, '');
+const nzw = s => String(s).replace(/‌/g, '');
+const has = (s, want) => txt(s).includes(txt(want));
+const histRow = (id, kind, verdict, active, key = 'KEY') => ({ id, kind, verdict, created_utc: '2026-10-20T09:00:00Z', key_fa: key, active });
+// ---- the text: the labels, the motion markers, the card, the docs and the comments ----
+{
+  report('C8: the reticle says 1.6x magnification (640 / 400) and the assumed 3.75 µm/px; the page no longer says 2.5x or زوم دیجیتال',
+    !html.includes('2.5x') && !html.includes('زوم دیجیتال') && nzw(html).includes('بزرگنمایی ۱٫۶× + رتیکل') && nzw(html).includes('(مقیاس فرضی ۳٫۷۵)'));
+  const named = ['Micro Tip', 'Precision Tip', 'Multi-Cup'].filter(s => html.includes(s));
+  report('C8: no tip type the server did not send is named in the page (no Micro Tip, Precision Tip or Multi-Cup)', named.length === 0, named.join(', '));
+  const motionButtons = [
+    ['wizImprint', /<button data-motion class="btn" onclick="wizImprint\(\)">/],
+    ['wizBottomCal', /<button data-motion class="btn" onclick="wizBottomCal\(\)">/],
+    ['AI Center', /<button data-motion class="btn" onclick="autoCenterAi\(\)"/],
+    ['the matrix\'s «کالیبره»', /<button data-motion class="btn btn-xs" onclick="selectNozzleForCalib\(\$\{i\}\)">/],
+  ];
+  report('C8: the four buttons that start a routine of this page (wizImprint, wizBottomCal, AI Center, the matrix\'s «کالیبره») carry data-motion',
+    motionButtons.every(([, re]) => re.test(html)), motionButtons.filter(([, re]) => !re.test(html)).map(([n]) => n).join(', '));
+  report('C8: the nozzle-centre badge names its figures\' scale as assumed (3.75 µm/px) in both of its labels, and «تایید شده» is gone',
+    nzw(html).includes("'زیر ۱۵ µm (مقیاس فرضی ۳٫۷۵)'") && nzw(html).includes('`انحراف بالا (${drFa}µm، مقیاس فرضی ۳٫۷۵)`') && !html.includes('تایید شده (< 15'));
+  report('C8: the badge\'s under-15 label is neutral (var(--dim)), not green, and its high figure is written in Persian digits (faNum)',
+    /زیر ۱۵ µm \(مقیاس فرضی ۳٫۷۵\)';\s*badge\.style\.borderColor = 'var\(--dim\)';\s*badge\.style\.color = 'var\(--dim\)';/.test(html)
+    && /const drFa = faNum\(dr\)\.replace\('\.', '٫'\);/.test(html));
+  // The history card: a closed details inside #vcalCard, read when it is opened, with one button that only reads.
+  const cardAt = html.indexOf('<div class="card" id="vcalCard">');
+  const cardHtml = cardAt >= 0 ? html.slice(cardAt, html.indexOf('<!-- Left: Calibration Live Stream', cardAt)) : '';
+  const hAt = cardHtml.indexOf('<details class="adv" id="vcalHistDet"');
+  const hEnd = hAt >= 0 ? cardHtml.indexOf('</details>', hAt) : -1;
+  const histMarkup = hAt >= 0 && hEnd > hAt ? cardHtml.slice(hAt, hEnd) : '';
+  const histBtns = [...histMarkup.matchAll(/<button\b([^>]*)>/g)].map(m => m[1]);
+  report('C8: the history is a closed details in #vcalCard, read when it is opened (ontoggle), with one button that only reads: no data-motion',
+    histMarkup.length > 0 && /^<details class="adv" id="vcalHistDet" ontoggle="if \(this\.open\) vcalHistLoad\(\);">/.test(histMarkup)
+    && histBtns.length === 1 && histBtns[0].includes('onclick="vcalHistLoad()"') && !histBtns[0].includes('data-motion'), JSON.stringify(histBtns));
+  const doc = readFileSync(join(root, 'docs', 'camera-integration.md'), 'utf8');
+  report('C8 docs: the .tup scales are 16.1, 29.2 and 36.3 µm/px with their rotations; no 0.036 or 0.016 mm/px figure is left',
+    doc.includes('16.1 µm/px for Mark (proper rotation)') && doc.includes('29.2 µm/px for xz (proper rotation)') && doc.includes('36.3 µm/px for xz0 (mirrored, det < 0)')
+    && !/0\.0(16|36) mm\/px/.test(doc) && !doc.includes('≈ 0.036'));
+  const docFlat = doc.replace(/\s+/g, ' ');
+  report('C8 docs: the .tup scales are described as computed from the matrix entries tup.rs asserts, not as checked against them',
+    docFlat.includes('computed from the matrix entries that the tests in `smt-migration/src/tup.rs` assert') && !doc.includes('checked against the values in'));
+  report('C8 docs: the history is described as the 500 newest records (what the camera service answers in one request), not as every record',
+    docFlat.includes('lists the 500 newest records, newest first') && !docFlat.includes('lists every record'));
+  report('C8 docs: the journal is said to have no event for an activation, and the page log is said to record it',
+    docFlat.includes('the journal has no event for an activation') && docFlat.includes('The page\'s job log records each activation'));
+  report('C8 docs: the calibration-records section is there under its heading, before the dependencies',
+    /^## Vision-calibration records, the nozzle frame, and the routine order \(0201 plan, C8\)$/m.test(doc)
+    && doc.indexOf('## Vision-calibration records') < doc.indexOf('## Dependencies / order of work'));
+  report('C8: camera_service.py says the crop is shown at a 1.6x magnification (640 / 400), and no line of it says 2.5x',
+    csText.includes('a 1.6x magnification (640 / 400).') && !csText.includes('2.5x'));
+  // Every block the change adds or edits that moves the machine or changes what a move uses restates the standing
+  // residuals: the activation and bridge paths, the offsets write, the history's actions and loader, the confirm texts,
+  // and AI Center's jog (which moves at the assumed scale).
+  const c8Blocks = ['vcalActivate', 'vcalBridgeClick', 'vcalChangeRefusal', 'vcalActivateText', 'vcalActivateNote',
+    'vcalAxesAccept', 'vcalHistOpen', 'vcalHistHtml', 'vcalHistLoad', 'autoCenterAiRun'];
+  const c8Lacking = c8Blocks.map(name => {
+    const c = commentFor(name);
+    if (c === null) return `${name}: no comment`;
+    const miss = RESIDUAL_WORDS_C6.filter(w => !c.includes(w));
+    return miss.length ? `${name}: ${miss.join('/')}` : null;
+  }).filter(Boolean);
+  report('C8: the comments above the C8 blocks and the activation, offsets, history and AI Center paths state every standing residual', c8Lacking.length === 0, c8Lacking.join(' | '));
+  const aiC = commentFor('autoCenterAiRun') || '';
+  report('C8: AI Center\'s comment says its jog is at the assumed 3.75 µm/px scale, which is not measured on this machine',
+    /3\.75 µm\/px/.test(aiC) && /never been measured/.test(aiC));
+  const SAFE = readFileSync(join(root, 'docs', 'SAFETY-RESIDUALS.md'), 'utf8');
+  const sAt = SAFE.indexOf('## 2026-10-21 (0201 plan, commit C8)');
+  const sRest = sAt >= 0 ? SAFE.slice(sAt + 5) : '';
+  const sNext = sRest.search(/\n## /);
+  const entry8 = sAt >= 0 ? (sNext < 0 ? sRest : sRest.slice(0, sNext)) : '';
+  const entryWords = ['single-channel', 'needs a person', 'EDM', 'guard interlock', 'travel limit', 'racking', 'acknowledge', '106r'];
+  report('C8: SAFETY-RESIDUALS.md has its dated entry for commit C8, with the standing residuals, what was not verified, and the plan\'s no-entry note as a deviation',
+    sAt >= 0 && ['**What changed.**', '**Residuals, as built.**', '**What this is not.**', '**Tests:**', '**Not verified.**'].every(s => entry8.includes(s))
+    && entryWords.every(w => entry8.includes(w)) && entry8.includes('no entry'), entryWords.filter(w => !entry8.includes(w)).join('/'));
+  // What the entry must say about this change's own moves, its limits and its gaps.
+  const entryClaims = ['AI Center', '3.75 µm/px', 'refused after its own activation', 'leaves the record active', 'job log',
+    'no journal event', 'another window of this page', 'the 500 newest', 'owner decision', 'Activation is recorded in the page'];
+  const missingClaims = entryClaims.filter(w => !entry8.includes(w));
+  report('C8: the entry states the AI Center jog at the assumed scale, the partial state, the job-log line, the journal gap and the window limit',
+    missingClaims.length === 0, missingClaims.join(' / '));
+  report('C8: the entry names no local lock path or other machine-local path', !/\/tmp\/|ps-suite\.lock/.test(entry8), (entry8.match(/\/tmp\/\S*/) || [''])[0]);
+  report('C8: the entry\'s bridge deviation says only the runner check is new, and its fail-record deviation says «↩» had no verdict check',
+    entry8.includes('the runner check is new to it') && entry8.includes('«↩» had no verdict check before this commit'));
+}
+// ---- the date of a stored record: Persian, and the Gregorian date in Persian digits where the browser has no Persian calendar ----
+{
+  const h = harness();
+  const d = h.page(`vcalDateFa('2026-10-20T12:00:00Z')`);
+  report('C8: a stored time reads as a Persian date with the month name and the time (۱۴۰۵, مهر)', typeof d === 'string' && d.includes('۱۴۰۵') && has(d, 'مهر') && /[۰-۹]{2}:[۰-۹]{2}/.test(d), String(d));
+  report('C8: vcalDateFa is null for text that is no time, and for nothing', h.page(`vcalDateFa('nope') === null && vcalDateFa(null) === null && vcalDateFa(undefined) === null`));
+  h.page('Intl.DateTimeFormat = function () { throw new RangeError("no persian calendar"); }');
+  const g = new Date(Date.parse('2026-10-20T12:00:00Z'));
+  const pd = s => s.replace(/\d/g, x => '۰۱۲۳۴۵۶۷۸۹'[+x]);
+  const want = pd(`${g.getFullYear()}-${String(g.getMonth() + 1).padStart(2, '0')}-${String(g.getDate()).padStart(2, '0')}`);
+  const got = h.page(`vcalDateFa('2026-10-20T12:00:00Z')`);
+  report('C8: the defensive fallback, where Intl throws, is the Gregorian date in Persian digits (no throw out of vcalDateFa)', got === want, `${got} vs ${want}`);
+}
+// ---- the history's table: every field of an answer is escaped; only a record that may be activated gets «فعال کن» ----
+{
+  const h = harness();
+  const hostile = { id: '<img src=x onerror=alert(1)>', kind: '<script>alert(1)</script>', verdict: '<i>warn</i>', created_utc: '<b onmouseover=alert(1)>', key_fa: '<img src=x>', active: false };
+  const t = h.page(`vcalHistHtml(${JSON.stringify([hostile])})`);
+  report('C8 history: a hostile field of an answer is escaped in every column, and an unknown verdict reads as unknown, not as rejected',
+    !/<(img|script|i|b)[\s>]/.test(t) && t.includes('&lt;img') && t.includes('&lt;script&gt;') && has(t, 'نامعلوم') && !t.includes('⛔') && !t.includes('onclick'), t.slice(-240));
+  const shape = r => {
+    const t = h.page(`vcalHistHtml(${JSON.stringify([r])})`);
+    return { t, act: (t.match(/vcalActivate\(/g) || []).length, axes: (t.match(/vcalAxesAccept\(/g) || []).length, never: has(t, 'هرگز فعال نمی‌شود'), active: t.includes('● فعال') };
+  };
+  const cases = [
+    ['top ok, not active', histRow(RID_TOP, 'top_plate', 'ok', false), { act: 1, axes: 0, never: false, active: false }],
+    ['bottom warn, not active', histRow(RID_BOT, 'bottom_map', 'warn', false), { act: 1, axes: 0, never: false, active: false }],
+    ['top ok, active', histRow(RID_TOP, 'top_plate', 'ok', true), { act: 0, axes: 0, never: false, active: true }],
+    ['top fail', histRow(RID_TOP, 'top_plate', 'fail', false), { act: 0, axes: 0, never: true, active: false }],
+    ['nozzle_axes ok, not active', histRow(RID_AX, 'nozzle_axes', 'ok', false), { act: 1, axes: 1, never: false, active: false }],
+    ['nozzle_axes warn, active', histRow(RID_AX, 'nozzle_axes', 'warn', true), { act: 0, axes: 1, never: false, active: true }],
+    ['nozzle_axes fail', histRow(RID_AX, 'nozzle_axes', 'fail', false), { act: 0, axes: 0, never: true, active: false }],
+    ['r_cal ok', histRow('r_cal-0123456789abcdef', 'r_cal', 'ok', false), { act: 1, axes: 0, never: false, active: false }],
+    ['no verdict', histRow(RID_TOP, 'top_plate', null, false), { act: 0, axes: 0, never: false, active: false, unknown: true }],
+    ['a kind this page does not know', histRow('zz_kind-0123456789abcdef', 'zz_kind', 'ok', false), { act: 0, axes: 0, never: false, active: false }],
+    ['a record id that is not one', histRow('../../x', 'top_plate', 'ok', false), { act: 0, axes: 0, never: false, active: false }],
+  ];
+  const badRows = cases.filter(([, r, want]) => {
+    const s = shape(r);
+    return s.act !== want.act || s.axes !== want.axes || s.never !== want.never || s.active !== want.active || (want.unknown && !has(s.t, 'نامعلوم'));
+  }).map(([name]) => name);
+  report('C8 history: per row, «فعال کن» only for an ok or warn record not active; «↩» for a nozzle_axes ok or warn record; nothing for a fail; ● فعال on the active one',
+    badRows.length === 0, badRows.join(' | '));
+  report('C8 history: «فعال کن» names the record id, its kind and its level, and the history\'s own result line',
+    shape(histRow(RID_BOT, 'bottom_map', 'warn', false)).t.includes(`onclick="vcalActivate('${RID_BOT}', 'bottom_map', 'warn', 'vcalHistOut')"`));
+  report('C8 history: «↩» names the nozzle_axes record and the history\'s own result line',
+    shape(histRow(RID_AX, 'nozzle_axes', 'ok', false)).t.includes(`onclick="vcalAxesAccept('${RID_AX}', 'vcalHistOut')"`));
+}
+// ---- the history's load: the rows, the count, the empty, offline and older-camera answers, and a stale answer ----
+{
+  const rows = [histRow(RID_TOP, 'top_plate', 'ok', true, 'FIRST-KEY'), histRow(RID_BOT, 'bottom_map', 'warn', false, 'SECOND-KEY')];
+  const h = harness({ history: () => ({ ok: true, kind: null, rows }) });
+  await h.run('vcalHistLoad()');
+  const tbl = h.out('vcalHistTable');
+  report('C8 history: one body row per record in the order the camera service sends them, the active one marked, the count in Persian',
+    (tbl.match(/<tr>/g) || []).length === 3 && tbl.includes('<thead>') && tbl.indexOf('FIRST-KEY') < tbl.indexOf('SECOND-KEY') && tbl.includes('● فعال')
+    && has(h.page("document.getElementById('vcalHistStatus').textContent"), '۲ رکورد.') && h.camCalls(/^\/cal\/history\?limit=500$/).length === 1, tbl.slice(0, 200));
+  report('C8 history: the load writes its count to its own status line, and leaves the action result line (vcalHistOut) empty',
+    h.out('vcalHistOut') === '' && has(h.page("document.getElementById('vcalHistStatus').textContent"), '۲ رکورد.'));
+  const dateCell = (tbl.match(/<td class="num">([^<]*)<\/td>/) || [])[1] || '';
+  report('C8 history: each row\'s date cell is the stored time as a Persian date with the month name (۱۴۰۵, مهر)',
+    dateCell.includes('۱۴۰۵') && has(dateCell, 'مهر') && !dateCell.includes('2026'), dateCell);
+  const many = Array.from({ length: 500 }, (_, k) => histRow(`top_plate-${(k + 1).toString(16).padStart(16, '0')}`, 'top_plate', 'ok', false));
+  const h2 = harness({ history: () => ({ ok: true, kind: null, rows: many }) });
+  await h2.run('vcalHistLoad()');
+  report('C8 history: when 500 come back, the count says that only the 500 newest are shown, and that older ones may exist',
+    has(h2.page("document.getElementById('vcalHistStatus').textContent"), '(فقط ۵۰۰ تای جدیدتر؛ ممکن است قدیمی‌تری هم باشد)')
+    && (h2.out('vcalHistTable').match(/<tr>/g) || []).length === 501);
+  const few = Array.from({ length: 499 }, (_, k) => histRow(`top_plate-${(k + 1).toString(16).padStart(16, '0')}`, 'top_plate', 'ok', false));
+  const h2b = harness({ history: () => ({ ok: true, kind: null, rows: few }) });
+  await h2b.run('vcalHistLoad()');
+  report('C8 history: 499 come back: the count is plain, with no note about older records',
+    has(h2b.page("document.getElementById('vcalHistStatus').textContent"), '۴۹۹ رکورد.') && !has(h2b.page("document.getElementById('vcalHistStatus').textContent"), 'قدیمی'));
+  const h3 = harness({ history: () => ({ ok: true, kind: null, rows: [] }) });
+  await h3.run('vcalHistLoad()');
+  report('C8 history: no record yet says so, and the table is left empty',
+    has(h3.page("document.getElementById('vcalHistStatus').textContent"), 'هنوز هیچ رکوردی ذخیره نشده است.') && h3.out('vcalHistTable') === '');
+  const h4 = harness({ offline: true });
+  await h4.run('vcalHistLoad()');
+  report('C8 history: a camera service that does not answer is said so, with no table', has(h4.out('vcalHistStatus'), 'سرویس دوربین جواب نمی‌دهد') && h4.out('vcalHistTable') === '');
+  const h5 = harness({ history: () => ({ hello: 1 }) });
+  await h5.run('vcalHistLoad()');
+  report('C8 history: an older camera service with no /api/v2 answer is said so', has(h5.out('vcalHistStatus'), 'قدیمی است'));
+  let gateOld = null, calls = 0;
+  const hS = harness({ history: () => { calls++; if (calls === 1) return new Promise(res => { gateOld = res; }); return { ok: true, kind: null, rows: [histRow(RID_BOT, 'bottom_map', 'ok', false, 'NEW-KEY')] }; } });
+  hS.page('globalThis.__older = vcalHistLoad()');
+  await hS.run('vcalHistLoad()');
+  gateOld({ ok: true, kind: null, rows: [histRow(RID_TOP, 'top_plate', 'ok', false, 'OLD-KEY')] });
+  await hS.settle();
+  await hS.settle();
+  const tS = hS.out('vcalHistTable');
+  report('C8 history: an answer to an older request does not replace a newer one', tS.includes('NEW-KEY') && !tS.includes('OLD-KEY'), tS.slice(0, 120));
+  // Read again with each read of the active record, but only while the history is open.
+  const hR = harness({ active: () => activeAnswer(['top_plate']), history: () => ({ ok: true, kind: null, rows: [] }) });
+  await hR.run('vcalLoadActive(true)');
+  const closedN = hR.camCalls(/^\/cal\/history/).length;
+  hR.page("document.getElementById('vcalHistDet').open = true");
+  await hR.run('vcalLoadActive(true)');
+  const openN = hR.camCalls(/^\/cal\/history\?limit=500$/).length;
+  report('C8 history: it is read again with each read of the active record, and only while it is open', closedN === 0 && openN === 1, `${closedN} while closed, ${openN} while open`);
+}
+// ---- activation: a boundary record, a rollback from the history, a fail, an id, and each kind's own words ----
+{
+  const RID_R = 'r_cal-0123456789abcdef';
+  const h = harness({ activateKind: 'top_plate' });
+  const r = await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'warn')`);
+  const c = h.confirms[0] || '';
+  const act = h.camCalls(/^\/cal\/activate\?id=/);
+  const posted = h.ofKind('server').filter(x => x.path.startsWith('/api/topcam/cal'));
+  report('C8 activate a boundary top_plate: the confirm says so and what scale changes; one activation; then the scale from cal/active, and the line says so',
+    r === true && h.confirms.length === 1 && has(c, 'این کالیبراسیون مرزی است (⚠). فعالش کنیم؟') && has(c, 'دوربین بالا') && act.length === 1 && act[0].path === `/cal/activate?id=${RID_TOP}`
+    && posted.length === 1 && JSON.stringify(posted[0].body) === JSON.stringify(CAM_PREVIEW) && has(h.out(B1), '✓ فعال شد.'), c.slice(0, 120));
+  const hb = harness({ activateKind: 'bottom_map' });
+  const rb = await hb.run(`vcalActivate('${RID_BOT}', 'bottom_map', 'ok', 'vcalHistOut')`);
+  const cb = hb.confirms[0] || '';
+  const pb = hb.ofKind('server').filter(x => x.path.startsWith('/api/topcam/cal'));
+  report('C8 roll back to an ok bottom_map from the history: no boundary words; its bottom scale posted; the line is the history\'s, not block 2\'s',
+    rb === true && hb.confirms.length === 1 && has(cb, 'این کالیبراسیون را فعال کنیم؟') && !has(cb, 'مرزی') && hb.camCalls(/^\/cal\/activate/).length === 1
+    && pb.length === 1 && pb[0].path === '/api/topcam/cal?cam=bottom' && JSON.stringify(pb[0].body) === JSON.stringify(BCAM_PREVIEW)
+    && has(hb.out('vcalHistOut'), '✓ فعال شد.') && hb.out(B2) === '', cb.slice(0, 120));
+  const hf = harness();
+  const rf = await hf.run(`vcalActivate('${RID_TOP}', 'top_plate', 'fail', 'vcalHistOut')`);
+  report('C8 a fail record is never activated: refused before any confirm or request, in words', rf === false && hf.calls.length === 0 && has(hf.out('vcalHistOut'), 'هرگز فعال نمی‌شود'));
+  const hi = harness();
+  const ri = await hi.run(`vcalActivate('../../x', 'top_plate', 'ok', 'vcalHistOut')`);
+  report('C8 an id that is not a record id: said so, nothing sent', ri === false && hi.calls.length === 0 && has(hi.out('vcalHistOut'), 'این شناسه‌ی رکورد درست نیست؛ چیزی فعال نشد.'));
+  const hx = harness({ activateKind: 'nozzle_axes' });
+  const rx = await hx.run(`vcalActivate('${RID_AX}', 'nozzle_axes', 'ok', 'vcalHistOut')`);
+  const cx = hx.confirms[0] || '';
+  report('C8 activate an ok nozzle_axes record: only its record changes; no scale, no nozzle file; said so',
+    rx === true && hx.confirms.length === 1 && has(cx, 'فقط رکورد فعال محور نازل‌ها عوض می‌شود') && !has(cx, 'مرزی') && hx.ofKind('server').length === 0
+    && axOffsetPosts(hx).length === 0 && hx.camCalls(/^\/cal\/activate\?id=/).length === 1 && has(hx.out('vcalHistOut'), 'آفست‌های فایل نازل‌ها دست‌نخورده ماند'), cx.slice(0, 120));
+  const hr = harness({ activateKind: 'r_cal' });
+  const rr = await hr.run(`vcalActivate('${RID_R}', 'r_cal', 'ok', 'vcalHistOut')`);
+  const cr = hr.confirms[0] || '';
+  report('C8 activate an ok r_cal record: the R scale the part check and ⟳ turn by changes, and the confirm and line say so; no server call',
+    rr === true && has(cr, 'چرخش R که آزمون قطعه و «⟳» با آن حساب می‌کنند') && hr.ofKind('server').length === 0
+    && has(hr.out('vcalHistOut'), 'از این به بعد آزمون قطعه و «⟳» با این چرخش R حساب می‌کنند'), cr.slice(0, 120));
+  const hd = harness({ confirm: false });
+  const rd = await hd.run(`vcalActivate('${RID_TOP}', 'top_plate', 'warn')`);
+  report('C8 a declined activation sends nothing', rd === false && hd.confirms.length === 1 && hd.calls.filter(x => x.kind !== 'confirm').length === 0);
+}
+// ---- refusals: a run, a hand step, a step of a run, a plan of this page, a routine of this page: each refuses all three actions ----
+for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step', 'handStep = true'], ['a step of a run', 'stepBusy = {}'],
+  ['a plan of this page', 'VCAL.busy = true'], ['a routine of this page', 'PAGE_MOTION.set(99, "goPark")']]) {
+  const h = harness({ activateKind: 'nozzle_axes' });
+  h.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };
+  h.page(set);
+  const a = await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'warn', 'vcalHistOut')`);
+  const outA = txt(h.out('vcalHistOut'));
+  const b = await h.run(`vcalBridgeClick('top_plate')`);
+  const outB = txt(h.out(B1));
+  const c = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  const outC = txt(h.out('vcalHistOut'));
+  report(`C8: while ${what} is running, activation, the bridge click and «↩» are each refused with a line of their own, and nothing is sent or confirmed`,
+    a === false && b === false && c === false && h.calls.length === 0 && [outA, outB, outC].every(s => s.length > 10 && !/undefined|NaN|\[object/.test(s)),
+    `${a} ${b} ${c} ${h.calls.length} ${outA.slice(0, 60)}`);
+}
+// ---- «↩» on an older nozzle_axes record: confirmed, activated if it is not active, then its offsets written once ----
+{
+  const rec = () => ({ id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } });
+  const h = harness({ activateKind: 'nozzle_axes' });
+  h.records[RID_AX] = rec();
+  const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  const act = h.camCalls(/^\/cal\/activate\?id=/);
+  const posts = axOffsetPosts(h);
+  const iAct = h.calls.findIndex(x => x.kind === 'cam' && /^\/cal\/activate/.test(x.path));
+  const iPost = h.calls.findIndex(x => x.kind === 'server' && x.path === '/api/calibration/apply-offsets');
+  report('C8 «↩» on an older nozzle_axes record that is not active: one confirm, the record activated, then its offsets written once, with the line',
+    r === true && h.confirms.length === 1 && has(h.confirms[0], RID_AX) && act.length === 1 && posts.length === 1 && iAct >= 0 && iAct < iPost
+    && has(h.out('vcalHistOut'), '✓ آفست نازل‌های'), `${r} ${act.length} ${posts.length}`);
+  const body = posts[0] ? posts[0].body : {};
+  report('C8 «↩» writes the record\'s own proposal: the nozzle_1 frame, its record id, nozzle 1 at 0',
+    body.offset_frame === 'nozzle_1' && body.record_id === RID_AX && body.nozzles && body.nozzles['1'] && body.nozzles['1'].offset_x_mm === 0, JSON.stringify(body).slice(0, 120));
+  const ha = harness({ activateKind: 'nozzle_axes' });
+  ha.records[RID_AX] = rec();
+  ha.activeIds = { nozzle_axes: RID_AX };
+  ha.activeKinds = ['nozzle_axes'];
+  const ra = await ha.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» on the record that is already active: no second activation; the offsets written once', ra === true && ha.camCalls(/^\/cal\/activate/).length === 0 && axOffsetPosts(ha).length === 1);
+  const hf = harness();
+  hf.records[RID_AX] = Object.assign(rec(), { verdict: { level: 'fail', checks: [] } });
+  const rf = await hf.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» on a fail record: refused before the confirm; nothing written, nothing activated',
+    rf === false && hf.confirms.length === 0 && axOffsetPosts(hf).length === 0 && hf.camCalls(/^\/cal\/activate/).length === 0 && has(hf.out('vcalHistOut'), 'هرگز در فایل نازل‌ها نوشته نمی‌شود'));
+}
+
+// ---- a slow history answer must not erase an action's result: each action's line survives the refresh it triggers ----
+{
+  const settleN = async n => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+  const slowHist = rows => async () => { await settleN(40); return { ok: true, kind: null, rows }; };
+  const okAx = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };
+  {
+    const h = harness({ activateKind: 'nozzle_axes', history: slowHist([histRow(RID_AX, 'nozzle_axes', 'ok', true, 'AX-KEY')]) });
+    h.records[RID_AX] = okAx;
+    h.page("document.getElementById('vcalHistDet').open = true");
+    const r = await h.run(`vcalActivate('${RID_AX}', 'nozzle_axes', 'ok', 'vcalHistOut')`);
+    await settleN(200);
+    const out = txt(h.out('vcalHistOut'));
+    report('C8 race: a rollback of a nozzle_axes record from the open history keeps its result line after the refresh', r === true && has(out, 'فعال شد') && has(out, 'آفست‌های فایل نازل‌ها دست‌نخورده ماند'), out.slice(0, 160));
+    report('C8 race: the refresh writes only its own status line, with the count', txt(h.out('vcalHistStatus')).includes('۱ رکورد'), txt(h.out('vcalHistStatus')).slice(0, 80));
+  }
+  {
+    const h = harness({ activateKind: 'nozzle_axes', history: slowHist([histRow(RID_AX, 'nozzle_axes', 'ok', true, 'AX-KEY')]) });
+    h.records[RID_AX] = okAx;
+    h.page("document.getElementById('vcalHistDet').open = true");
+    const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+    await settleN(200);
+    report('C8 race: «↩» with the history open keeps the offsets-written line after the refresh', r === true && has(h.out('vcalHistOut'), 'در فایل نازل‌ها نوشته شد'), txt(h.out('vcalHistOut')).slice(0, 160));
+  }
+  {
+    const h = harness({ activateKind: 'nozzle_axes', history: slowHist([histRow(RID_AX, 'nozzle_axes', 'ok', true, 'AX-KEY')]),
+      server: async path => (path === '/api/calibration/apply-offsets' ? { error: 'Offsets not applied: test refusal' } : 'default') });
+    h.records[RID_AX] = okAx;
+    h.page("document.getElementById('vcalHistDet').open = true");
+    const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+    await settleN(200);
+    report('C8 race: a refused «↩» with the history open still says it was refused', r === false && has(h.out('vcalHistOut'), 'نوشته نشد'), txt(h.out('vcalHistOut')).slice(0, 160));
+  }
+  {
+    const h = harness({ activateKind: 'top_plate', history: slowHist([histRow(RID_TOP, 'top_plate', 'ok', true, 'TOP-KEY')]),
+      server: async path => (path === '/api/topcam/cal' ? { armed: false, error: 'bridge refused' } : 'default') });
+    h.page("document.getElementById('vcalHistDet').open = true");
+    const r = await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'ok', 'vcalHistOut')`);
+    await settleN(200);
+    report('C8 race: a refused bridge after a rollback with the history open is still said', r === true && has(h.out('vcalHistOut'), 'سرور مقیاس پیش‌نمایش دوربین بالا را نپذیرفت'), txt(h.out('vcalHistOut')).slice(0, 200));
+  }
+  {
+    const h = harness({ activateKind: 'top_plate', history: slowHist([histRow(RID_TOP, 'top_plate', 'ok', true, 'TOP-KEY')]),
+      server: async path => (path === '/api/topcam/cal' ? { error: 'no answer' } : 'default') });
+    h.page("document.getElementById('vcalHistDet').open = true");
+    const r = await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'ok', 'vcalHistOut')`);
+    await settleN(200);
+    report('C8 race: a bridge that did not answer after a rollback with the history open is still said, and the rollback itself too',
+      r === true && has(h.out('vcalHistOut'), 'فعال شد') && has(h.out('vcalHistOut'), 'به سرور نرسید'), txt(h.out('vcalHistOut')).slice(0, 200));
+  }
+}
+// ---- «↩» and «ثبت آفست‌ها» write only a record whose verdict is ok or warn: an allowlist, as for activation ----
+{
+  for (const [what, verdict] of [['no verdict', undefined], ['an empty verdict', {}], ['an unknown level', { level: 'bogus', checks: [] }]]) {
+    const h = harness({ activateKind: 'nozzle_axes' });
+    h.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict };
+    const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+    report(`C8 «↩» on a record with ${what}: refused, nothing written, nothing activated, nothing confirmed`,
+      r === false && axOffsetPosts(h).length === 0 && h.camCalls(/^\/cal\/activate/).length === 0 && h.confirms.length === 0 && has(h.out('vcalHistOut'), 'حکم این رکورد معلوم نیست'),
+      `${r} ${axOffsetPosts(h).length} ${h.confirms.length}`);
+  }
+  const hb = harness({ activateKind: 'nozzle_axes' });
+  hb.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: {} };
+  const rb = await hb.run(`vcalAxesAccept('${RID_AX}')`);
+  report('C8 block 3\'s «ثبت آفست‌ها» on a record with an empty verdict: refused the same way, in block 3\'s table', rb === false && axOffsetPosts(hb).length === 0 && has(hb.out('vcalB3Out'), 'حکم این رکورد معلوم نیست'), txt(hb.out('vcalB3Out')).slice(0, 80));
+}
+// ---- activation with no level, or an unknown one, is refused before any confirm or request: the page has no default ----
+{
+  const h = harness({ activateKind: 'top_plate' });
+  const r = await h.run(`vcalActivate('${RID_TOP}', 'top_plate')`);
+  report('C8 activation with no level is refused before any confirm or request, in words', r === false && h.calls.length === 0 && has(h.out(B1), 'حکم این رکورد معلوم نیست'), txt(h.out(B1)).slice(0, 80));
+  const h2 = harness({ activateKind: 'top_plate' });
+  const r2 = await h2.run(`vcalActivate('${RID_TOP}', 'top_plate', 'bogus', 'vcalHistOut')`);
+  report('C8 activation with an unknown level is refused, nothing sent', r2 === false && h2.calls.length === 0 && has(h2.out('vcalHistOut'), 'حکم این رکورد معلوم نیست'));
+}
+// ---- the page's job log keeps each activation: the kind, the record id, and the boundary word for a warn record ----
+{
+  const h = harness({ activateKind: 'top_plate' });
+  await h.run(`vcalActivate('${RID_TOP}', 'top_plate', 'warn')`);
+  report('C8 an activation is written to the job log: the kind, the record id and the boundary word', h.logs.some(s => has(s, 'کالیبراسیون فعال شد') && s.includes(RID_TOP) && has(s, '(مرزی)')), JSON.stringify(h.logs.slice(0, 3)));
+  const h2 = harness({ activateKind: 'bottom_map' });
+  await h2.run(`vcalActivate('${RID_BOT}', 'bottom_map', 'ok', 'vcalHistOut')`);
+  report('C8 a rollback of an ok record is logged, without the boundary word', h2.logs.some(s => has(s, 'کالیبراسیون فعال شد') && s.includes(RID_BOT) && !has(s, '(مرزی)')), JSON.stringify(h2.logs.slice(0, 3)));
+  const h3 = harness({ activateKind: 'nozzle_axes' });
+  h3.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };
+  await h3.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» that activates the record first logs the activation too', h3.logs.some(s => s.includes(RID_AX) && has(s, 'کالیبراسیون فعال شد: محور نازل‌ها')), JSON.stringify(h3.logs.slice(0, 3)));
+}
+// ---- a refused bridge click says the bridge was not given, not that an activation failed ----
+{
+  const h = harness();
+  h.page('PAGE_MOTION.set(99, "goPark")');
+  const r = await h.run(`vcalBridgeClick('top_plate')`);
+  const out = txt(h.out(B1));
+  report('C8 a bridge click refused by a running routine says the bridge was not given, and not that nothing was activated',
+    r === false && h.calls.length === 0 && has(out, 'پس مقیاس پیش‌نمایش به سرور داده نشد') && !has(out, 'کالیبراسیون فعال نشد'), out.slice(0, 160));
+}
+// ---- the partial state: an activation here and then a refused write leaves the record active, and the file unchanged ----
+{
+  const h = harness({ activateKind: 'nozzle_axes', server: async path => (path === '/api/calibration/apply-offsets' ? { error: 'Offsets not applied: test refusal' } : 'default') });
+  h.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'warn', checks: [] } };
+  const r = await h.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  const out = txt(h.out('vcalHistOut'));
+  report('C8 «↩» refused after its own activation says the record stays active and the file is unchanged',
+    r === false && h.camCalls(/^\/cal\/activate/).length === 1 && has(out, 'رکورد فعال شد، ولی فایل نازل‌ها نوشته نشد') && has(out, 'فایل نازل‌ها دست‌نخورده است'), out.slice(0, 200));
+  const hk = harness({ activateKind: 'nozzle_axes', server: async path => (path === '/api/calibration/apply-offsets' ? { error: 'x' } : 'default') });
+  hk.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };
+  hk.activeIds = { nozzle_axes: RID_AX };
+  hk.activeKinds = ['nozzle_axes'];
+  await hk.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» refused on a record that was already active claims no activation', hk.camCalls(/^\/cal\/activate/).length === 0 && !txt(hk.out('vcalHistOut')).includes('رکورد فعال شد، ولی'));
+}
+// ---- the «↩» confirm names a boundary result, and an ok record's confirm does not ----
+{
+  const hw = harness({ activateKind: 'nozzle_axes' });
+  hw.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'warn', checks: [] } };
+  await hw.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» on a warn record: its confirm says the result is boundary (⚠)', hw.confirms.length === 1 && has(hw.confirms[0], 'این نتیجه مرزی است'), (hw.confirms[0] || '').slice(0, 80));
+  const hk = harness({ activateKind: 'nozzle_axes' });
+  hk.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };
+  await hk.run(`vcalAxesAccept('${RID_AX}', 'vcalHistOut')`);
+  report('C8 «↩» on an ok record: its confirm does not call it boundary', hk.confirms.length === 1 && !has(hk.confirms[0], 'مرزی'));
+}
+// ---- the matrix's own fields: a hostile letter, phase, focus depth or last-cal date is escaped, not written as markup ----
+{
+  const pm = await bootPage({ cam_xx: null, bcam_xx: null }, null);
+  pm.page(`renderCalibTable({ nozzles: { 1: { letter: '<i>L</i>', wobble_phase_deg: '<b>p</b>', focus_z_steps: '<u>z</u>', last_cal: '<s>d</s>' } } })`);
+  const tb = String(pm.page("document.getElementById('calibTableBody').innerHTML"));
+  report('C8 matrix: a hostile letter, phase, focus depth and last-cal date are escaped in their cells',
+    tb.includes('&lt;i&gt;L&lt;/i&gt;') && tb.includes('&lt;b&gt;p&lt;/b&gt;') && tb.includes('&lt;u&gt;z&lt;/u&gt;') && tb.includes('&lt;s&gt;d&lt;/s&gt;')
+    && !tb.includes('<i>L</i>') && !tb.includes('<b>p</b>') && !tb.includes('<u>z</u>') && !tb.includes('<s>d</s>'), tb.slice(0, 200));
+  pm.off();
+}
+
+// ---- boot: the badge's wording, the matrix's tip column, and the history read only while it is open ----
+{
+  const badge = async (gantryCfg, camera, nc) => {
+    const p = await bootPage(gantryCfg, camera, { nozzleCenter: nc });
+    p.page("globalThis.event = { target: document.getElementById('tabButton') }");
+    p.page("setTab('calib')");
+    await p.advance(2000);
+    const t = p.page("document.getElementById('calib0201Badge').textContent");
+    const errs = p.errors.length;
+    p.off();
+    return { t: String(t), errs };
+  };
+  const sc = { cam_xx: 50, cam_xy: 0, cam_yx: 0, cam_yy: 50, bcam_xx: 20 };
+  const near = await badge(sc, activeAnswer(['bottom_map']), { detected: true, dx_um: 3, dy_um: 4 });
+  report('C8 badge: a bottom map active and the tip 5 µm off: the label says it is under 15 µm at the assumed 3.75 µm/px, not verified',
+    has(near.t, 'زیر ۱۵ µm (مقیاس فرضی ۳٫۷۵)') && near.errs === 0, JSON.stringify(near));
+  const none = await badge({ cam_xx: null, bcam_xx: null }, activeAnswer([]), { detected: true, dx_um: 3, dy_um: 4 });
+  report('C8 badge: no bottom map: the same label, the same assumed scale', has(none.t, 'زیر ۱۵ µm (مقیاس فرضی ۳٫۷۵)'), JSON.stringify(none));
+  const far = await badge({ cam_xx: null, bcam_xx: null }, activeAnswer([]), { detected: true, dx_um: 15.6, dy_um: 0 });
+  report('C8 badge: 15.6 µm off says so, at the assumed scale, in Persian digits', has(far.t, 'انحراف بالا (۱۵٫۶µm، مقیاس فرضی ۳٫۷۵)'), far.t);
+  const unseen = await badge({ cam_xx: null, bcam_xx: null }, activeAnswer([]), { detected: false, dx_um: 0, dy_um: 0 });
+  report('C8 badge: with no tip in view it says none is seen; 0 / 0 is not called verified', has(unseen.t, 'نوک نازل دیده نمی‌شود') && !has(unseen.t, 'زیر ۱۵'), unseen.t);
+  const pt = await bootPage({ cam_xx: null, bcam_xx: null }, null);
+  pt.page("renderCalibTable({ nozzles: { 1: { tip_type: 'unknown' }, 2: { tip_type: '<b>x</b>' }, 3: {} } })");
+  const tb = String(pt.page("document.getElementById('calibTableBody').innerHTML"));
+  report('C8 matrix: a tip type the server did not give (unknown, or none) reads «نامعلوم»; a string is escaped; no name is invented',
+    (tb.match(/نامعلوم/g) || []).length >= 2 && tb.includes('&lt;b&gt;x&lt;/b&gt;') && !tb.includes('<b>x</b>') && !/Micro Tip|Precision Tip|Multi-Cup/.test(tb));
+  report('C8 matrix: each row\'s «کالیبره» carries data-motion (it starts the move to the bottom camera)',
+    tb.includes('<button data-motion class="btn btn-xs" onclick="selectNozzleForCalib(1)">'));
+  pt.off();
+  const hb = await bootPage({ cam_xx: null, bcam_xx: null }, activeAnswer(['top_plate']), { history: [histRow(RID_TOP, 'top_plate', 'ok', true, 'BOOT-KEY')] });
+  const histReqs = () => hb.requests.filter(r => r.path.startsWith('/api/v2/cal/history')).length;
+  const closedAtBoot = histReqs();
+  hb.page("document.getElementById('vcalHistDet').open = true");
+  hb.page('vcalLoadActive(true)');
+  await hb.settle();
+  const openedN = histReqs();
+  report('C8 history at boot: none is read while it is closed; once it is open, the active record\'s read brings one and the rows',
+    closedAtBoot === 0 && openedN === 1 && String(hb.page("document.getElementById('vcalHistTable').innerHTML")).includes('BOOT-KEY'), `${closedAtBoot} closed, ${openedN} open`);
+  hb.off();
 }
 
 done();

@@ -7,10 +7,10 @@ answer is one SQLite file on the machine PC, written by one stdlib Python proces
 append-only spool files that the server, the launcher and the page write.
 
 The journal is built in the steps of its implementation plan. This document grows with them
-and describes only what exists. **Today that is steps 1 to 7**: the fault catalogue; the core
+and describes only what exists. **Today that is steps 1 to 11**: the fault catalogue; the core
 that every later step builds on, the spool writer (`journal_client.py`) and the store
 (`journal_store.py`), which turns spool files into the database exactly once; the store's
-reading and keeping: the queries, the production report, CSV export, verified backups and
+reading and keeping: the queries, the production report, CSV and Excel (.xlsx) export, verified backups and
 corruption recovery; in the server, the fix the server's recording stands on:
 `Enter-SafeState` prints its lines to the console instead of returning them (*The server's
 SAFE STATE line*); the server's own record: from step 5, `webui-server.ps1` writes its
@@ -20,10 +20,21 @@ its settings and calibration changes, job saves, production-counter resets, ZMC 
 answered with an error, cross-origin refusals and its usage counts (*What the server records*);
 and, from step 7, the journal service (`journal_service.py`), the one process that writes the
 database, with its API on 127.0.0.1:8083, its config watcher, its vision-cal index, its health
-report and its scheduled backups (*The journal service*).
-Nothing starts the service or the store yet, so that spool reaches `smt.db` only when one of
-them is run by hand (*Restoring by hand* has the one-liner), and the launcher and the page write
-no spool yet. Steps 4 to 6 are the ones that change what runs on the machine. Step 4 changed
+report and its scheduled backups (*The journal service*); and, from step 8, the launcher
+(`Launch-SMT-Studio.ps1`), which moves the previous session's logs aside, starts the journal
+service first, gives it and the server the data root, and writes a spool of its own: its start,
+how the session ended and what the window-close disarm POST returned (*What the launcher
+records*); and, from step 9, the page's records hub in tab 9 «🗂️ سوابق» (`webui/index.html`): the
+events view «📒 رویدادها», the backup and health view «💾 پشتیبان و سلامت سوابق», the header chips
+«🛑 N توقف امروز» and «⚠ ثبت سوابق» with their Persian banners, and notes («✍ یادداشت») posted through
+an outbox the page keeps in the browser (*The page: tab 9 and the header*). From step 10 the page
+also has the production, maintenance, measurements and settings and calibration views, and the hooks
+that write their records (*Step 10: the four views and the hooks*); from step 11 each view's export
+is also an Excel workbook, the same rows, written without any library (*Excel (.xlsx) export*). From step 8 the spools
+reach `smt.db` while SMT Studio runs, because the launcher starts the service; with SMT Studio
+closed, *Restoring by hand* has the one-liner. The page writes no spool file of its own: from
+step 9 it posts its notes to the service, which writes them into its own spool as `page` events.
+Steps 4 to 6, step 8 and step 9 are the ones that change what runs on the machine PC. Step 4 changed
 where two lines are printed and, in a path that is dormant while no encoder is wired, what
 `Test-EncoderLimits` returns. Step 5 adds recording only: the stop's actions, their order,
 every refusal and every answer are unchanged, and the one thing the server sends that it did
@@ -31,9 +42,22 @@ not send before is a read-only `?WDOG` query at start, recorded and never acted 
 adds recording only, in the same way: it sends nothing new, and every answer and return value
 is unchanged; beyond recording, the one thing it does that the server did not do before is
 read `production-counters.json` once more when the counters are reset, to record what they
-were. Step 7 changes nothing that runs on the machine. A backup or a rebuild can be run by
-hand from the command line (*The command line*). The launcher's start of the service, the
-page's writes and the other producers arrive in later steps.
+were. Step 7 changes nothing that runs on the machine. Step 8 changes the launcher: it sends
+the machine nothing new (the window-close disarm is the same POST with the same 5 s timeout),
+but it now records what that POST returned and waits 500 ms after it before the kill instead of
+killing at once, it starts a third process (the journal service), and a start that fails now
+stops exactly what that launch started, before its message box (*What the launcher records*).
+(Merged with production-cycle plan step 10 on 2026-10-21: the close also posts a STOP to the server's second stop door first; see
+the merge note in *What the launcher records*.)
+Step 9 changes the page (tab 9, the header, a style block, one line of `setTab` and a section at
+the end of its script), one text in `journal_store.py` (the disk texts name the button that exists),
+and the page's requests to the journal service on `localhost:8083`. Those requests go through the
+page's `serverFetch` into a registry of their own, so STOP and Disarm never abort them, and none of
+them takes one of the six connections STOP needs to the server's port. No button, check or command
+elsewhere on the page changes, nothing it shows disables anything, and nothing it shows is a safety
+function.
+A backup or a rebuild can be run by hand from the command line (*The command line*). The page's
+other writes (runs, measurements, maintenance resets) arrive in step 10.
 
 ## ⚠ A record, not a safety function
 
@@ -53,7 +77,7 @@ E-stop is recorded as what it is and is never relabelled.
 
 This statement goes in the header of every journal file, and is never softened as the code
 grows. The page shows it in Persian as a fixed note on the events view, and the same text is
-the first line of every CSV export unless `raw=1` is asked for:
+the first line of every CSV export unless `raw=1` is asked for, and row 1 of every Excel workbook:
 
 > این فهرست سابقه است، نه سامانهٔ ایمنی: چیزی را متوقف نمی‌کند، جلوی چیزی را نمی‌گیرد و
 > چیزی را به‌موقع تشخیص نمی‌دهد. تنها توقفی که به هر سه کنترلر می‌رسد کلید E-Stop است؛
@@ -62,7 +86,10 @@ the first line of every CSV export unless `raw=1` is asked for:
 > نمی‌رسد. فشردن E-Stop اینجا ثبت نمی‌شود، چون ورودی آن به هیچ کنترلری وصل نشده است.
 
 None of the standing ⚠ notes in this repository change because of the journal: no hardware
-changed. `docs/SAFETY-RESIDUALS.md` is not edited by any journal step.
+changed. `docs/SAFETY-RESIDUALS.md` is not edited by any journal step but step 8, whose entry
+(2026-10-20, journal step 8) records two changes to the launcher's kills: the window-close
+disarm's result is recorded and the kill now follows it by 500 ms, and a start that fails now
+kills only what it started, before its message box. No residual changed and none closed.
 
 ## What is recorded
 
@@ -85,9 +112,10 @@ title that claims a drive off, an axis stopped or a frame sent.
 derived events, `production.record`, `backup.done`, `backup.failed` and `db.recovered` (steps 2
 and 3); the server's kinds, marked *(step 5)* or *(step 6)* below (*What the server records*);
 and, from step 7, the journal service's own `journal.start`, `spool.close`, `config.file_changed`
-and `config.values_lost`. The service also relays what the page posts (`measurement`, `run.*`,
-`note`, `maintenance.action`, `setting.changed`), but the page posts nothing yet. The launcher and
-the page start writing in later steps.
+and `config.values_lost`; and, from step 8, the launcher's `launcher.start`,
+`launcher.session_end` and `spool.close` (*What the launcher records*). The service also relays
+what the page posts (`measurement`, `run.*`, `note`, `maintenance.action`, `setting.changed`). From
+step 9 the page posts `note` («✍ یادداشت»); it starts posting the others in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
@@ -133,10 +161,10 @@ the page start writing in later steps.
 | `server.start` | system | info | سرور شروع به کار کرد | server, once the listener is up *(step 5)* |
 | `server.stop` | system | info | سرور بسته شد | server, when its request loop ends *(step 5)* |
 | `server.exception` | system | warning | خطای داخلی سرور (HTTP 500) | server: the loop's 500 answer *(step 5)* |
-| `launcher.start` | system | info | SMT Studio باز شد | launcher |
-| `launcher.session_end` | system | info | SMT Studio بسته شد | launcher, with the disarm POST's result |
+| `launcher.start` | system | info | SMT Studio باز شد | launcher, once the three processes are started *(step 8)* |
+| `launcher.session_end` | system | info | SMT Studio بسته شد | launcher: the window closed, with the disarm POST's result (`data.disarm_post`), or a start that failed (`data.ended`) *(step 8)* |
 | `journal.start` | system | info | سرویس سوابق شروع به کار کرد | journal service, the first line of its spool (step 7) |
-| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5) |
+| `spool.close` | system | info | فایل صف رویدادها عادی بسته شد | every writer, on a clean close (`journal_client.SpoolWriter.close`; the server's journal worker from step 5; the launcher at every end from step 8) |
 | `alive` | system | info | نشانهٔ زنده بودن (ذخیره نمی‌شود) | server's journal worker, every 60 s *(step 5)* |
 | `log.gap` | system | warning | شکاف ثبت: صف حافظه پر شد و رویدادهایی ثبت نشد | server's journal worker, after its queue dropped events *(step 5)* |
 | `state.write_failed` | system | warning | فایل وضعیت ماشین نوشته نشد؛ فایل قبلی نگه داشته شد و همگام‌سازی بعدی دوباره تلاش می‌کند | server: `Save-MachineState`, when `Write-JsonAtomic` throws; at most one every 60 s, with `data.suppressed` *(step 9)* |
@@ -169,7 +197,13 @@ Adjustments the store makes to a kind's row:
   With the flag false,
   `armed` is left as it was and nothing is sent. They are a loss of control, recorded as what it is; their titles say so, and
   they are not in `v_stop` or the day's stop count.
-- `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`.
+- `launcher.session_end` is a `warning` when `data.disarm_post` is present and not `ok`. A
+  start that failed (`data.ended` `port_busy`, `server_exited` or `server_timeout`) posts no
+  disarm and stays `info`: the launcher opened no window in that session, and it showed the
+  operator the reason in a message box (*What the launcher records*). Its `msg` says
+  `start failed: <how>` (a window that closed has none), so a search finds a failed start apart
+  from a normal close. Making it a warning is a classifier change (a `CLASSIFIER_VERSION` bump),
+  not made in step 8: an open item for the owner (*Where the plan was silent (step 8)*).
 - A kind nobody registered is **kept**, never dropped: it is added to `event_kind` with
   `registered = 0`, severity `notice`, in its prefix's category when that is one (else
   `system`).
@@ -412,10 +446,61 @@ own text stays as it was:
   `board.motion_token:<board>:<token>`, `board.report:foreign` (10 s) and `board.report:listener`
   (1 s), and what they still hold is in `server.stop`'s `suppressed` with the others.
 
+Merge note, 2026-10-21 (the journal track merged into the production-cycle track): one cause for the held report
+port. The journal track had given the head reset's refusal for a held UDP 6666 a cause of its own, `head_reports_unheard`
+(`CLASSIFIER_VERSION` 6, a rule for that one text), and the production-cycle track had already classified the same condition as
+`board_reports_unbound` (above), with a broader rule that also covers Reset, `/api/head/z-home` and the armed variant. One
+name is kept, `board_reports_unbound`. `head_reports_unheard` had not shipped on either side, so no stored row carries it; its
+row is gone from the cause table, its rule from `REFUSAL_RULES` and its title from `CAUSES`, and its checks in
+`scripts/test_journal_store.py` moved to the surviving name with the same inputs and the same expected classification (a refusal
+and a warning). `CLASSIFIER_VERSION` is **13**, above both sides' values (6 and 12), so a database stored under either is
+re-classified at its next start. What the removed paragraph said still holds for `board_reports_unbound` and is kept here: the
+refusal is given before any frame is sent, because the UDP 6666 listener that takes the boards' reports cannot hear them (another
+program holds the port); it is a warning, since the operator has to close that program before a reset can run; and it has a
+cause of its own rather than `head_link`, because no frame to the head board was refused and `head_link` is the group that holds
+those. Before the rule existed this text fell to `refusal_other`, and the store's own check (`scripts/test_journal_store.py`) failed
+on it. The name was settled by the merge; the cause's Persian title and its severity are a choice and not a decision the owner has
+taken, and a change to either is one row of `CAUSES` and bumps the version again. The `CLASSIFIER_VERSION` figures in the headings
+and paragraphs above and below are each step's own, as they were written; 13 is the merged value.
+
+Merge note, 2026-10-21 (the stop count). The journal track's header chip «🛑 N توقف امروز» and the maintenance view's `machine|stops`
+sum `v_stop`, as they were written when one press was one stop. The production-cycle track's second stop door (its plan step 10)
+records a STOP it carries out as a `safe_state` with cause `sentinel_stop`, and the `/api/stop` the page sends beside it as
+another with cause `software_stop`, and the journal merges neither (*Where the production-cycle plan was silent (step 10)*). So
+with both tracks in one tree, a STOP the page sends while the door is listening counts as two stops, in the chip and in
+`machine|stops`. That was checked on two such rows in the store (`v_stop` 2, `machine|stops` 2), not with a real press. The
+statements in this file that one press is one stop hold for the homing watch's rows (`follows_stop`), not for this pair. Merging
+the pair needs a rule for which request a door STOP belongs to, and is open for the owner, as the production-cycle track left it;
+nothing in the merge changes the count.
+
+A third source of the count exists only with both tracks, and is no press at all: **the launcher's close of the window**. Its
+close step now posts a STOP to the second door on every close (before the disarm, whether or not the machine is armed and
+whether or not anything ran, as long as the server is up), and the server writes that STOP as a `safe_state` with cause
+`sentinel_stop`, severity stop. The disarm that follows it is `operator_disarm`, an info row that `v_stop` and `machine|stops`
+leave out, which is why the journal track's own close (the disarm alone) added no stop and an ordinary close of the window now
+adds one, to the chip «🛑 N توقف امروز» and to `machine|stops`. Whether a close with nothing armed should be left out of the count
+is the owner's to decide; the merge does not change the count, and the store does not tell a close from a press by anything but the
+launcher's disarm row that follows it. `scripts/test_journal_store.py` pins all three cases as the state of the record today (the
+window close 1, a press with the door listening 2, a disarm alone 0), so that settling this changes those checks and the rule
+together.
+
+Merge note, 2026-10-21 (the settings view's files). The settings view of the records hub (journal step 10) offers `machine-state.json`
+and `job.json` and no others (`JOURNAL_CONFIG_FILES` in the page; a test pins the two-file list), while the service watches six
+files, among them the production-cycle track's `feeders.json` and `cycle.json` (its step 15). Their changes are therefore journalled
+(`config.changed`, and `feeder.taught` for a teach) and archived, and cannot be picked in the settings view's history. That is what the
+merge produced, not a decision: adding the two files to the selector is a change to the page and to that test, left for the owner.
+
 ## Where the data lives
 
 The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another folder (see
-*Decisions and defaults*). `journal_client.data_root()` resolves it.
+*Decisions and defaults*). `journal_client.data_root()` resolves it. From step 8 the launcher
+resolves it the same way (`Get-DataRoot`), makes it a full path once (a relative
+`SMT_DATA_ROOT` is taken from the code folder, which is the folder the server and the service are
+started in; a drive-relative `D:` or `D:data` is resolved there and then, rather than three ways
+by three processes) and hands the result to both, the server as `-DataRoot` and the journal
+service as `--data-root`, so the three write and read one folder whatever the service's or the
+server's own default would have been. A `SMT_DATA_ROOT` that is not a usable path falls back to
+`<code folder>\data`, and `launcher.start` says why in `data_root_problem`.
 
 | path | what | deleted? |
 |---|---|---|
@@ -429,6 +514,7 @@ The data root is `<code folder>\data\` unless `SMT_DATA_ROOT` names another fold
 | `smt.db.before-rebuild-<utc>`, with `-wal`, `-shm` | the database a `--rebuild` replaced | never by the journal |
 | `journal.lock` | held by the one process that writes `smt.db` | never; the lock, not the file, is what counts |
 | `<code folder>\production-log.jsonl` | the server's own run log, read in place (source `code:production-log.jsonl`) | never by the journal |
+| `<code folder>\logs\old\<base>-<yyyyMMdd-HHmmss>.log` (`-1`, `-2` ... when taken) | a previous session's `server`, `camera` or `journal` log (or its `.err`), moved aside by the launcher before the next start; the time is the log's last write, UTC (step 8) | by the launcher: the 30 newest of each base are kept |
 
 The journal service takes a backup when the newest verified one is older than 20 hours, and
 `/api/backup/now` takes one at once. With SMT Studio closed, `python journal_store.py
@@ -648,9 +734,47 @@ configuration changes), and their filters are the matching query's.
   count since a reset starts at the beginning of the reset's hour (the plan's `v_usage`; hours
   are cut on UTC, so in Tehran at minute 30), and up to an hour of use before the reset is in
   it.
-- A cell longer than Excel keeps (32,767 characters) is cut at 32,000 and ends in `…`.
+- A cell longer than Excel keeps (32,767 characters, counted in UTF-16 code units) is cut at 32,000
+  units and ends in `…`. A character outside the Basic Multilingual Plane, an emoji for one, counts
+  as two units and is never split.
 - An export of more than 100,000 rows is refused (`TooManyRows`, a `ValueError`) and a shorter
   range asked for. A file is never cut short.
+
+## Excel (.xlsx) export
+
+`export_xlsx(conn, view, filters)` returns the same view as an Excel workbook, as bytes. Its rows,
+filters and row limit are `export_csv`'s, and the service serves it from the same route with
+`format=xlsx` (*The API*). It is written with the standard library alone: `write_xlsx` builds a
+zip of seven XML parts, so the machine PC needs neither openpyxl nor Office.
+
+- One sheet, named for its view (رویدادها, اجراها, تولید, نگهداری, اندازه‌گیری‌ها or تنظیمات), and
+  right to left, as the Persian in it is.
+- Row 1 is the not-a-safety-function note, as the CSV's first line is. Each of the view's own notes
+  follows it on a row of its own (the production, runs and usage notes), so the workbook says what
+  the CSV says. The column headers come next, in bold. The notes and the headers stay in view when
+  the sheet is scrolled, since the sheet is frozen below them. For the events view the headers are
+  row 2; for the production view, which has three notes, they are row 4.
+- Numbers are number cells, written as the CSV writes them (`-1.5`, `451.25`, `7`, `1e-05`). A bool
+  is `1` or `0`, as in the CSV. An integer of more than 15 digits, which Excel cannot hold exactly,
+  is text and is never rounded; it is not quoted, whatever its sign, because it is a number and not
+  a formula, and the CSV writes it raw too. An empty value, and a float that is not finite, is no cell.
+- A text cell has the CSV's text, cut at the same 32,000 UTF-16 code units. A text that starts with `=`,
+  `+`, `-`, `@`, TAB or CR (an integer beyond 15 digits excepted, as above) is stored as text and
+  flagged `quotePrefix`, which is what Excel writes
+  when someone types an apostrophe: it shows without the apostrophe, and it is never a formula. No
+  part of the workbook has a formula element.
+- The service reads the rows under its read gate, and writes the workbook after the read has let go
+  of the database (`read_export`, then `xlsx_of`), so a large workbook holds neither the gate nor
+  the connection while it is built.
+- XML cannot carry some control characters. Each is replaced by U+FFFD; a CR is kept as a character
+  reference, so that it survives.
+- Each column is as wide as its widest text, up to 60 characters. A sheet name keeps to Excel's
+  rules: at most 31 characters, none of `: \ / ? * [ ]`.
+- The same rows give the same bytes: every part carries one fixed time.
+
+⚠ Excel itself is not run here (*Not yet run on the machine PC*). The workbook is read back by the
+tests, by openpyxl where it is installed, and by LibreOffice (headless), as *Where the plan was
+silent (step 11)* records.
 
 ## Backups and retention
 
@@ -739,9 +863,19 @@ a separate process that only appends its own spool files. It is a record like th
 journal: it stops nothing, prevents nothing and detects nothing in time, and every residual in
 *A record, not a safety function* stands.
 
-Nothing starts it yet; the launcher will, in a later step. Until the server, the launcher and the
-page write their spools (later steps too), it records its own events, the configuration files
-and the vision-cal records. Run it by hand from the code folder:
+From step 8 the launcher starts it, before the camera service and the server: hidden, under
+`pythonw.exe`, with `--data-root` and `--code-root`, its stdout to `logs\journal.log` and its
+stderr to `logs\journal.err.log`. Nothing waits for it to be ready and nothing depends on it: a
+service that does not run (no `C:\Python314\pythonw.exe`, or `journal.lock` held so that it exits
+3) costs the database's freshness, never the launch, and the spools wait for it; one whose port
+is taken goes on ingesting and tries the port again (below). A service that exits at its start
+says why in one `{"ok": false, "error": ...}` line on stdout, so in `logs\journal.log`: exit 3
+for `journal.lock` held, exit 1 for a data folder it cannot use. A running service writes its
+log lines (a database that did not open among them) to stderr, so to `logs\journal.err.log`. It reads the
+server's and the launcher's spools; with its own events, what the page posts (from step 9, notes,
+which it writes into its own spool), the configuration files and the vision-cal records, that is
+what it records. With SMT
+Studio closed, run it by hand from the code folder:
 
 ```
 python journal_service.py                      the service on 127.0.0.1:8083, until it is stopped
@@ -910,7 +1044,7 @@ with the headers only. There is one request per connection (HTTP/1.0).
 | `/api/config/history` | `file`, `path`, `prefix`, `limit` | `config_history` |
 | `/api/config/version` | `file`, `sha256` | the recorded content as a download, `<file stem>-<first 12 of sha256>.json`, for restoring by hand; 404 for a version never recorded |
 | `/api/vcal/history` | `kind`, `limit` | `{activations}` |
-| `/api/export.csv` | `view` (`events`, `runs`, `production`, `usage`, `measurements` or `params`), `raw=1`, and the view's filters | the CSV of *CSV export*, as `text/csv; charset=utf-8` and `attachment; filename="smt-<view>-<utc>Z.csv"` |
+| `/api/export.csv` | `view` (`events`, `runs`, `production`, `usage`, `measurements` or `params`), `format` (`csv` when absent, or `xlsx`; any other value, an empty one included, is a 400), `raw=1` (CSV only: with `format=xlsx` it is a 400), and the view's filters | the CSV of *CSV export*, as `text/csv; charset=utf-8` and `attachment; filename="smt-<view>-<utc>Z.csv"`; with `format=xlsx`, the workbook of *Excel (.xlsx) export*, as `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet` and `attachment; filename="smt-<view>-<utc>Z.xlsx"` |
 
 | POST | body | spooled as |
 |---|---|---|
@@ -972,8 +1106,8 @@ These are the plan's codes:
 | `db_newer` | `smt.db` was made by a newer version: it is read, never written, and the spools keep everything | بانک سوابق با نسخهٔ جدیدتری ساخته شده و این نسخه آن را تغییر نمی‌دهد؛ رویدادها روی دیسک نگه داشته می‌شوند. رفع: نسخهٔ جدیدتر را نصب کنید. |
 | `db_recovered` | a damaged database was replaced by a verified backup and the spools replayed; shown for 24 hours | بانک سوابق آسیب دیده بود و از پشتیبان {تاریخ} بازسازی شد؛ رویدادهای بعد از آن دوباره از data\spool خوانده شدند. فایل آسیب‌دیده نگه داشته شد: {نام}. |
 | `sqlite_too_old` | Python's SQLite is older than 3.38: no database, the spools keep everything | نسخهٔ SQLite پایتون ({v}) قدیمی است (حداقل 3.38)؛ بانک ساخته نشد و رویدادها روی دیسک می‌مانند. رفع: پایتون را به‌روز کنید. |
-| `disk_low` | less than 2 GB free on the data drive (`SMT_JOURNAL_DISK_LOW_MB`; a threshold set there is written in the text in place of «۲ گیگابایت») | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. |
-| `disk_critical` | less than 500 MB free (`SMT_JOURNAL_DISK_CRITICAL_MB`; a threshold set there is written in the text in place of «۲ گیگابایت»): no backup is taken | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود. |
+| `disk_low` | less than 2 GB free on the data drive (`SMT_JOURNAL_DISK_LOW_MB`; a threshold set there is written in the text in place of «۲ گیگابایت») | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. |
+| `disk_critical` | less than 500 MB free (`SMT_JOURNAL_DISK_CRITICAL_MB`; a threshold set there is written in the text in place of «۲ گیگابایت»): no backup is taken | فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» یا خالی کردن درایو. پشتیبان‌گیری تا آزاد شدن فضا انجام نمی‌شود. |
 | `backup_stale` | no verified backup for more than 48 hours | بیش از ۲ روز است پشتیبان سالمی گرفته نشده ({آخرین}، علت: {خطا}). رفع: «💾 پشتیبان‌گیری الان» را بزنید. |
 | `mirror_missing` | `reason: not_there`, the named second folder is not there; `reason: copy_failed`, the last copy to it failed | پوشهٔ پشتیبان دوم ({مسیر}) در دسترس نیست؛ پشتیبان فقط روی همین دیسک است. رفع: فلش یا درایو دوم را وصل کنید یا مسیر را عوض کنید. |
 | `data_root_risky` | the data folder is UNC, under OneDrive, on a network drive or on a removable drive; `reason` says which | پوشهٔ سوابق روی OneDrive یا شبکه است و بانک ممکن است خراب شود. رفع: SMT_DATA_ROOT را روی یک پوشهٔ محلی مثل C:\SMT-Data بگذارید. |
@@ -993,6 +1127,222 @@ Health also shows these, in the same form:
 | `journal_spool_error` | the journal's own spool refused a write | سرویس سوابق نمی‌تواند در فایل صف خودش در data\spool بنویسد ({علت}). یادداشت‌ها، اندازه‌گیری‌ها و رویدادهای صفحه تا رفع مشکل در صف خود صفحه می‌مانند و دوباره فرستاده می‌شوند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
 | `db_open_failed` | `smt.db` did not open (locked, unreadable); tried again every 5 s | بانک سوابق (data\smt.db) باز نشد ({علت})؛ رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و سرویس هر چند ثانیه دوباره تلاش می‌کند. رفع: اگر برنامهٔ دیگری آن فایل را باز کرده، ببندید؛ اگر ماند، SMT Studio را ببندید و دوباره باز کنید. |
 | `recovery_failed` | a damaged database could not be recovered (tried again after 5 s, 30 s, then every 2 minutes), or was damaged again within 10 minutes of a recovery that succeeded (writing then stops until a restart) | بانک سوابق آسیب دیده بود و بازسازی آن انجام نشد ({علت}). رویدادها روی دیسک (data\spool) نگه داشته می‌شوند و چیزی پاک نشده است. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، پوشهٔ data را برای بررسی بفرستید. |
+
+## The page: tab 9 and the header
+
+From step 9, tab 9 «🗂️ سوابق» of `webui/index.html` is the journal's page, with two chips in the
+header. ⚠ **It is a record, not a safety function.** Nothing on it stops, prevents or detects
+anything in time: a stop row says that software asked for a stop, never that anything stopped,
+and «🛑 N توقف امروز» counts rows. The standing residuals are unchanged: a single-channel E-stop
+that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+nothing; no software stop reaches the head board's Z lifts or rotations, and the effect of `106r`
+on a Z lift is unproven. Pressing the E-stop is not recorded: its input is wired to no controller.
+
+### The records hub
+
+The tab's segmented bar has the plan's seven views: «📒 رویدادها» (the default), «🏭 تولید»،
+«🔧 نگهداری»، «📏 اندازه‌گیری‌ها»، «🎯 تنظیمات و کالیبراسیون»، «📸 عکس قطعه‌ها» and
+«💾 پشتیبان و سلامت سوابق». Step 9 builds the events view and the backup and health view, and moves
+the camera service's evidence grid, unchanged, under «📸 عکس قطعه‌ها», with the `calibration` kind
+and outcome («کالیبراسیون») it lacked. Step 10 builds the other four, described in *Step 10: the
+four views and the hooks* below. Opening the tab loads the view last open.
+
+### «📒 رویدادها»
+
+- The fixed note (`NOTE_FA`) is shown verbatim at the top.
+- **Ranges.** «این شیفت»: the shift now, from the production report's shifts
+  (`/api/production/report`, the defaults until it answers), a shift belonging to the day it
+  started on, so 02:00 is in the night shift begun at 23:00 the day before; «امروز»: from Tehran
+  midnight (the database's offset, `tz.expected_offset_min` of `/api/health`, +210 until it
+  answers); «دیروز»; «۷ روز»: today and the six days before; «بازه…»: two Gregorian days, from the
+  first's Tehran midnight to the end of the last, refused with a sentence when the first is after
+  the last. `from_ms` is inclusive and `to_ms` exclusive, as `/api/events` reads them, and the line
+  under the ranges spells the range out in Jalali dates.
+- **Chips**, one per category, labelled from `/api/kinds` (the page's own copy of
+  `journal_store.CATEGORIES` until it answers). Pressed chips are sent as repeated `cat`; none
+  pressed is every category.
+- **Search** «جستجو (فارسی یا انگلیسی)»: `q`, at most 200 characters, 400 ms after the last key or
+  at Enter.
+- **Rows**, newest first: the Jalali date and the Tehran time to the second, the kind's Persian
+  title from `/api/kinds`, the cause's title and the subject. Stops are red and refusals amber;
+  a warning is marked. A refusal shows `translateRefusal(msg)`'s Persian with the server's own
+  text small underneath (⚠ an entry of `REFUSAL_FA` that reads the live machine state, a jog limit
+  or whether switch homing is available, describes the machine now, not when the row was
+  written; the server's text underneath is what was said then). «جزئیات» shows what was stored
+  for the row, its data included. Every value is escaped.
+- **«۶۰ ثانیهٔ قبل»**, on a stop: every event of the 60 s up to and including it, whatever the
+  chips and the search, oldest first, at most 500 (`from_ms` = t − 60000, `to_ms` = t + 1).
+- **«بیشتر…»**: 100 rows a request, then the page before the last row, keyset on the `next`
+  that `/api/events` answers (`before_t`, `before_id`), so no row is skipped or shown twice.
+- **Refresh** every 5 s while tab 9, this view and the page are all in sight: the newest page
+  again, merged in by id; more new rows than a page starts the list again from them. An event
+  that arrives late with a time older than the newest page shows after «↻ بازخوانی».
+- **«⬇ خروجی Excel (CSV)»** is a link to `/api/export.csv?view=events` with the same range,
+  chips and search (*CSV export*), opened in a new tab. **«⬇ Excel (.xlsx)»** next to it is the same
+  query with `format=xlsx` (*Excel (.xlsx) export*).
+- **«✍ یادداشت»**: a text of 1 to 4000 characters and an optional subject (`nozzle:1`..`12`,
+  `feeder:1`..`80`, or a plain name), checked in the page as the service checks them, posted to
+  `/api/note` through the outbox with the moment «ثبت یادداشت» was pressed as its `t_ms`. A note
+  is never edited or removed.
+- The chip «🛑 N توقف امروز» counts `/api/events/summary`'s `stops` (the rows of `v_stop`, which
+  leave out the `stop.software` requests themselves). The list it opens (the stop chip, today) has
+  both: each `stop.software` request and each `safe_state` row, in one list in time order, not
+  paired with one another. A `safe_state` row is the server's record that it asked for the drives
+  to be switched off, never that they were.
+
+### The header: «🛑 N توقف امروز» and «⚠ ثبت سوابق»
+
+- **«🛑 N توقف امروز»** shows today's `stops` from `/api/events/summary`, 0 included, whenever the
+  summary was read, and hides while it cannot be. Pressing it opens tab 9's events view with the
+  stop chip and «امروز».
+- **«⚠ ثبت سوابق»** shows only while something is wrong with the record, and with the number of
+  warnings: the server's journal block (`spool_error` for `state` `error`, `journal_not_set_up` for `off`, `dropped`
+  while `dropped` is above zero, dated from that session's `log.gap` lines and «نامعلوم» until
+  they account for every drop); `/api/health` not answering (`journal_down`), answering something
+  that is not its report (`health_refused`, with the status and reason), or listing warnings; or
+  this page's own outbox (`outbox_dropped`, `outbox_refused`, `storage_unavailable`). The server's
+  block comes from the status the page already polls every second, so the journal adds no
+  request to the server's port; `/api/health` and the summary are read every 10 s while the page
+  is visible, at once when it becomes visible, and never with two requests in flight.
+- **The banners** under the header: a warning not seen before opens them; «بستن» closes them
+  until another appears; one that clears and comes back opens them again (the closed ones are
+  kept in `localStorage` `smtJournalBannersClosed`). `previous_session_armed`, `spool_error`,
+  `dropped`, `outbox_dropped`, `journal_not_set_up` and `storage_unavailable` have a red edge. **None disables a button,
+  refuses a command or stops anything.**
+- The page holds every Persian text itself, keyed by code, word for word the service's (*Health
+  and its warnings*), and reads the values the service filled into its copy back out against
+  its template; a text that does not match it (a disk threshold set through the environment) is
+  shown as the service sent it, and a code the page has no text for is shown as
+  `warning_unknown`, with the code. The codes only the page raises:
+
+| code | shown when | Persian text |
+|---|---|---|
+| `journal_down` | `/api/health` does not answer (8 s) | سرویس سوابق جواب نمی‌دهد. دستگاه کار می‌کند و سرور رویدادها را روی دیسک (data\spool) نگه می‌دارد؛ با اجرای دوبارهٔ سرویس وارد بانک می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر نشد، وجود C:\Python314 را بررسی کنید. |
+| `health_refused` | `/api/health` answers with something that is not its report | سرویس سوابق جواب داد ولی وضعیت خودش را نفرستاد ({علت})، پس هشدارهایش اینجا دیده نمی‌شوند. دستگاه کار می‌کند و رویدادها روی دیسک (data\spool) نگه داشته می‌شوند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `spool_error` | the server's `journal.state` is `error` | ثبت رویدادها روی دیسک متوقف شده: {علت}. دستگاه کار می‌کند و تا ۲۰٬۰۰۰ رویداد در حافظه نگه داشته می‌شود؛ اگر ادامه پیدا کند رویدادها از دست می‌روند. رفع: روی درایو جا باز کنید یا قفل آنتی‌ویروس روی پوشهٔ data را بردارید. |
+| `journal_not_set_up` | the server's `journal.state` is `off`: the journal never started in this run, so nothing is recorded, stops included | ثبت سوابق در این اجرای SMT Studio راه نیفتاده است، پس رویدادها، از جمله توقف‌ها، ثبت نمی‌شوند. دستگاه کار می‌کند. رفع: SMT Studio را ببندید و دوباره باز کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+| `dropped` | the server's `journal.dropped` is above zero | {n} رویداد ثبت نشد چون صف حافظه پر شد ({از} تا {تا})؛ در فهرست «شکاف ثبت» نشان داده می‌شود. |
+| `outbox_dropped` | the page's outbox passed 500 items and dropped its oldest | {n} رویداد این صفحه (مثل یادداشت) ثبت نشد، چون صف این صفحه از ۵۰۰ مورد پر شد و قدیمی‌ترین‌ها کنار گذاشته شدند. دستگاه کار می‌کند. رفع: سرویس سوابق را دوباره راه بیندازید (SMT Studio را ببندید و دوباره باز کنید) تا صف خالی شود؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید. |
+| `outbox_refused` | the service refused an item for good (a 4xx but 408 and 429) | {n} رویداد این صفحه را سرویس سوابق نپذیرفت و کنار گذاشته شد (آخرین علت: {علت}). دستگاه کار می‌کند. رفع: این پیغام را به سازندهٔ نرم‌افزار بفرستید؛ بعد در «💾 پشتیبان و سلامت سوابق» دکمهٔ «صفر کردن شمارش» را بزنید. |
+| `storage_unavailable` | the browser's `localStorage` cannot be read or written | حافظهٔ مرورگر (localStorage) در دسترس نیست، پس رویدادهای این صفحه که هنوز به سرویس سوابق نرسیده‌اند فقط تا بسته شدن همین صفحه نگه داشته می‌شوند. رفع: صفحه را در پنجرهٔ معمولی مرورگر باز کنید، نه در پنجرهٔ ناشناس، و ذخیرهٔ داده را در تنظیمات مرورگر مجاز کنید. |
+| `warning_unknown` | `/api/health` sends a code the page has no text for | سرویس سوابق هشداری با کد {کد} فرستاد که این صفحه متنش را ندارد. رفع: صفحه را دوباره بارگذاری کنید؛ اگر ماند، این پیغام را به سازندهٔ نرم‌افزار بفرستید. |
+
+### The page's outbox
+
+What the page writes goes through `journalPost`: an outbox in `localStorage` `smtJournalOutbox`,
+`{v: 1, items: [{uid, path, body, queued_ms, tries, last_ms, last_error}], dropped: {cap,
+refused, last_refused}}`, read again before every change so a second tab's items are kept.
+
+- Each item gets a `uid` once (`crypto.randomUUID`, or random text where it is missing) and
+  keeps it and its `t_ms` (when it happened, not when it was accepted) through every retry; a
+  uid already waiting is not queued twice. The service relays a page event as (`page`, uid, 0),
+  so an item posted twice, by a retry or by a second tab, is one row, and the same uid with
+  another body is refused `409 uid_conflict`.
+- It is posted at once, at every load, every 30 s, and after each `/api/health` read that
+  succeeds, oldest first, one pass at a time, each request given up after 8 s. A 200 removes the
+  item. A 4xx other than 408 and 429 is the request's own fault and never better on a retry: the
+  item is set aside and counted (`dropped.refused`, with the last one's reason), and
+  `outbox_refused` shows. A network failure ends the pass; a 5xx keeps the item and moves on to
+  the next, and three 5xx in a row end the pass.
+- At most 500 items: past that the oldest are dropped and counted (`dropped.cap`), and
+  `outbox_dropped` shows. «صفر کردن شمارش» in the health view clears both counts.
+- Without `localStorage` the outbox lives in the page's memory until it closes, and
+  `storage_unavailable` shows. An outbox that is not JSON is kept aside under
+  `smtJournalOutbox.unreadable`, never thrown away.
+- The launcher's app window keeps its profile in `%LOCALAPPDATA%\SMT-Studio\browser-profile`, so
+  what waits when SMT Studio closes is posted at the next start.
+
+### «💾 پشتیبان و سلامت سوابق»
+
+«آخرین پشتیبان سالم»، «پشتیبان دوم»، «فضای آزاد»، «اندازهٔ بانک»، «در صف ورود به بانک» and
+«خطوط خوانده‌نشده» from `/api/health`, the database's state, the server's journal block and the
+outbox; the warnings in force; the outbox and its counts; the backup folder (`<data root>\backup`)
+with what is kept; and «بازگرداندن سوابق با دست», the four steps of *Restoring by hand* in Persian.
+«💾 پشتیبان‌گیری الان» posts `/api/backup/now` straight to the service, not through the outbox (it
+is an action whose answer the operator waits for, not a record), one at a time, given up after
+180 s, and shows the report in Persian: the file, the second copy, and the stages that failed. A
+backup copies files only; it sends the machine nothing and moves nothing.
+
+### The page's requests, and STOP
+
+Every request of the journal's section goes to `JOURNAL = 'http://localhost:8083'` through one function, `journalFetch`, which calls the page's `serverFetch` with the journal's own registry, `journalInflight`, and an 8 s timeout. `serverFetch` is the page's one funnel for requests. `abortServerFetches` (STOP and Disarm) aborts only the server's registry, `inflightFetches`, so STOP never aborts a journal request (the owner's decision, 2026-10-21: STOP does not abort the journal's requests); and the journal's requests never take one of the six connections STOP needs to the server, since a browser opens at most six per host and port. `scripts/test_page_stop.mjs` section 9 is unchanged. The journal section makes no `fetch()` of its own. Section 9b of that test pins `CAM` and `JOURNAL` to their ports, checks that `${JOURNAL}` appears once, in `journalFetch`, and that every request the page made went to localhost 8080, 8082 or 8083. `scripts/test_page_journal.mjs` checks that the journal section calls `serverFetch` once, into `journalInflight`, and that nothing in it touches `inflightFetches`.
+
+### Dates
+
+`faDateTime(t_ms)` is the page's `Intl.DateTimeFormat('fa-IR-u-ca-persian', {timeZone:
+'Asia/Tehran'})` with ASCII digits and a 24-hour clock that never shows 24:00: 2026-10-19T00:07:31Z
+is `1405/07/27 03:37`. A browser without the Persian calendar gets `journal_store.g2j`'s arithmetic
+at the fixed +3:30. Both are tested against `scripts/fixtures/jalali.json`.
+
+### Step 10: the four views and the hooks
+
+Step 10 builds the four views the bar held as placeholders, and the page's hooks that write the
+records they read. ⚠ **A record, not a safety function**, as in step 9: nothing here stops, limits,
+moves or enables anything. The hooks run after the motion, stop or pause they report has already
+acted, and every journal call is asynchronous (the outbox) and wrapped so that it cannot throw into
+the code it records. The standing residuals are unchanged: a single-channel E-stop that needs a
+person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect
+of `106r` on a Z lift is unproven.
+
+Each view reads the service through `journalLoadSlot`. A refusal shows its Persian reason with
+`journalGetProblem`; a service that is down shows `journal_down`. Nothing waits for the service to
+start a run or to save a record.
+
+- **«🏭 تولید».** The runs of one kind, «تولید واقعی» or «تست مسیر» (the route-test default), by
+  production day or by shift, from `/api/production/report`. The range opens on the last seven
+  days (`JOURNAL_PROD_DAYS`) and can be typed in. Cancelled and open runs are listed apart, each with
+  its shift, state, job name and start time. The total row is the report's totals. A note says that
+  every run is a route test until a pick-and-place cycle exists. «⬇ خروجی Excel (CSV)» links the
+  same view's export, and «⬇ Excel (.xlsx)» the same table as a workbook.
+- **The shift editor** holds up to six shifts (`JOURNAL_SHIFT_SLOTS`): a name of 1 to 20 characters,
+  a start as HH:MM, no repeated name and no repeated start. «شیفت‌های پیش‌فرض» fills A 07:00,
+  B 15:00 and C 23:00 in the form and saves nothing. «ذخیرهٔ شیفت‌ها» posts `{uid, key: 'shifts',
+  value}` to `/api/settings` and shows the service's answer in place, so a refusal is shown with
+  its reason and nothing is queued. The report says whether its grouping uses a saved setting or
+  the defaults.
+- **«🔧 نگهداری».** The counters from `/api/usage`: since the last reset, the lifetime total, the
+  last reset, and «صفر کن». The view says that they count commands sent, not actions confirmed.
+  «صفر کن» asks «چه کاری انجام شد؟», refuses an empty answer and one over 2000 characters, and
+  posts a marker `{item, metric, action: 'reset', note}` through the outbox. A reset deletes
+  nothing: the lifetime total stays, and the count since the reset starts again from the marker.
+- **«📏 اندازه‌گیری‌ها».** Repeat tests, wobble tests and homings from `/api/measurements`, newest
+  first, 200 rows, filtered by kind. Failed rows are red and aborted rows amber; each row leads
+  with its own figures and keeps its data under «همهٔ داده». A trend per figure (the repeat test's
+  maximum and mean, the wobble, the homing's seconds) uses done rows only, and the view says that
+  failed and aborted rows are in the table and not in the charts.
+- **«🎯 تنظیمات و کالیبراسیون».** The nozzle-offset history (`nozzle-calibration.json`), the history
+  of `machine-state.json` and `job.json` (a file not on that list is not asked for), each version
+  with «⬇ دانلود این نسخه», which saves the stored text as a JSON file, and the vision-calibration
+  activations from `/api/vcal/history`. The camera calibration table (C8) belongs to
+  `camera_service` and is not repeated here.
+
+**The hooks.**
+
+- `motionRepeatTest` writes one `repeat_test` measurement, in its `finally`, for each test the
+  operator confirmed. A done test carries every round trip's error (rounded to 0.1 µm) and time,
+  the far corner, the home point, the profile, the maximum, mean and noise, the camera scale and
+  the distance. An aborted one has `outcome: 'aborted'` and `data.reason`: `move_refused`,
+  `marker_not_seen`, `not_stopped`, `trip_not_stopped`, `return_not_stopped`,
+  `marker_lost_after_trip`, `stop_before_start`, `stop_during_test` or `exception`. `stop_during_test`
+  is written whenever a STOP or Disarm came before the end, whatever the test was about to report (a
+  marker it could not see, a move the controller refused, a gantry that did not stop). The Persian text the page showed is
+  its `verdict`. The page's own `smtRepeatHist` is still written, as before.
+- `run4PointRunoutTest` writes one `wobble` measurement: done, with the four points by angle and
+  `wobble_um` (the verdict says the camera scale is not verified), or failed, with the points seen
+  and no `wobble_um`. It is aborted when a STOP or Disarm ended the sequence (reason
+  `stop_during_test`: no further rotation and no return to zero follows it) or when a rotation threw
+  (reason `exception`). Its subject is `nozzle:N`.
+- The runner writes `run.start` once its fiducial read has passed, and not when a STOP, Disarm, pause or cancel came during it, and `run.end` with
+  `end_state: 'cancelled'` and `why` one of `stop`, `replaced` or `no_moves`, and `run.paused` only
+  from a run that was going. The production record carries the same `run_uid`. The PowerShell
+  re-serialises that body and keeps the field in `production-log.jsonl`, and the service joins the two by it.
+- `journalMigrateRepeatHist` moves each `smtRepeatHist` entry into the journal once, with uid
+  `repeathist:<when>:<label>` (a hash of the entry when there is no `when`, or when that uid would be
+  over 128 characters), `imported_from: 'smtRepeatHist'`, and `t_ms` from `when`. Without a `when`,
+  the service takes the time the row arrives. The flag `smtRepeatHistJournaled` stops a second move.
+  These rows are the old browser history, not a verified calibration.
 
 ## The command line
 
@@ -1023,15 +1373,20 @@ remain:
 - **Before the line is written.** Events still in a producer's memory: for the server, about one
   20 ms cycle plus serialisation, at a power cut or a kill; for the page, between a click and
   its outbox write. When a queue overflows, the drops are counted and written as `log.gap`.
-- **The server's last events when the launcher closes it.** The launcher, as built, posts its
-  disarm when the window closes and then ends the server with `Stop-Process -Force` at once,
-  without waiting. What the journal worker has not written by then is lost: up to about one
-  cycle, which can include the disarm's own `safe_state`. The request loop never ends, so
-  `spool.close` is not written and every close by the launcher reads as a session that did not
-  end cleanly. The counts are not held back 10 s in that case: the batch that writes the
-  disarm's `safe_state` writes the `counters` line with it. The plan's 500 ms wait after the
-  disarm POST is the launcher's own step and is not built, nor is a close that lets the request
-  loop end.
+- **The server's last events when the launcher closes it.** From step 8 the launcher posts its
+  disarm when the window closes (5 s timeout), records what came back in
+  `launcher.session_end`, waits 500 ms so the server's journal worker can write the disarm's
+  `safe_state`, and then ends the server with `Stop-Process -Force`. What the worker has not
+  written within those 500 ms is still lost (a disk that stalls, a worker retrying a refused
+  write). Before step 8 the kill came at once, and up to about one cycle was lost at every close,
+  which could include the disarm's own `safe_state`. A disarm POST that timed out
+  or failed is followed by the same kill, as before step 8, and the record now says so
+  (`disarm_post` other than `ok` is a warning). The request loop never ends, so the server's
+  `spool.close` is not written and every close by the launcher still reads as a server session
+  that did not end cleanly; so does the journal service's, which `Stop-Ours` kills too (it loses
+  nothing it had written, and reads the launcher's own last lines at its next start). The counts
+  are not held back 10 s in that case: the batch that writes the disarm's `safe_state` writes the
+  `counters` line with it. A close that lets the request loop end is not built.
 - **A STOP is carried out before it is recorded.** A `stop.software` row says that software
   asked for a stop and which frames it sent, never that anything stopped.
 - **The server's queue while its disk refuses.** The worker retries the failed batch every
@@ -1055,10 +1410,10 @@ service calls it by itself. These steps are for choosing a backup yourself:
    to the copy), or run `python journal_store.py --rebuild` to rebuild from scratch, which
    keeps the old file as `smt.db.before-rebuild-<utc>`.
 3. Re-read the spools. `--rebuild` has already done it. After copying a backup, starting the
-   journal service re-reads whatever is newer than the restored copy's cursors. Until the
-   launcher starts it (a later step), run it by hand from the code folder:
-   `python journal_service.py --once` reads everything and exits (`SMT_DATA_ROOT` or
-   `--data-root` names another data folder).
+   journal service re-reads whatever is newer than the restored copy's cursors: starting SMT
+   Studio does that (the launcher starts the service from step 8), or, with SMT Studio still
+   closed, run it by hand from the code folder: `python journal_service.py --once` reads
+   everything and exits (`SMT_DATA_ROOT` or `--data-root` names another data folder).
 
 A configuration file is restored the same way, by hand, with SMT Studio closed: from its
 `config-YYYYMMDD.zip` (`sha256sum -c MANIFEST` checks it) or from the version the journal
@@ -1165,8 +1520,11 @@ refused because the journal cannot write (*Decisions and defaults*).
 **Health.** `/api/status` carries `journal`: `state` (`ok`, `error`, or `off` when the journal
 was not set up), `error` (why, in English), `queued` (waiting, including a batch being retried),
 `dropped`, `written`, `spool` and `boot`. A worker that has not looped for 5 s (a disk hanging
-inside a write), or has not started 10 s after the server did, is an `error`. The page shows
-none of it yet; its banners come with the page's steps.
+inside a write), or has not started 10 s after the server did, is an `error`. From step 9 the
+page reads it from the status it already polls every second and, every 10 s while it is visible,
+shows «⚠ ثبت سوابق» with the `spool_error` banner for an `error`, the `journal_not_set_up` banner for `off`, and the `dropped` banner
+while `dropped` is above zero, dated from the session's `log.gap` lines (*The page: tab 9 and the
+header*).
 
 **The worker's own lines.** `counters` every 10 s when something was counted, and in the batch
 that writes a `stop.software` or a `safe_state`, so the counts up to a stop do not wait for the
@@ -1369,6 +1727,146 @@ corrected or added here.
   anything else is refused busy), and the next pass serves only what a wait left pending. The plan file is
   outside this repository and is not edited here.
 
+## What the launcher records
+
+From journal plan step 8, `Launch-SMT-Studio.ps1` (the "SMT Studio" desktop shortcut) keeps a
+spool of its own, `<data root>\spool\launcher-<yyyymmddThhmmssZ>-<boot>.jsonl`, in the v1
+format: src `launcher`, `boot` a new GUID (32 hex digits) at every launch, `seq` contiguous from
+1. Each line is formed, given its number, and appended by `Write-LauncherEvent`, which opens the
+file per line (`FileMode.Append`, `FileOptions.WriteThrough`, shared for reading), writes it,
+calls `Flush($true)` and closes it. A fragment left by a torn write gets a newline first, so it
+stays a line of its own. The number is spent once the line is formed, so a line that never
+reached the disk shows as a `journal.gap`. A line over 1 MB, or data that cannot be written as
+JSON, is replaced by `{journal_note}` saying why. Times are written in the invariant culture,
+so a Persian-calendar Windows still writes a Gregorian `t`. `mono_ms` is the launcher's own
+`Stopwatch`. Every failure is kept and swallowed: the launch is never refused because of the
+journal and never waits for the journal service. It does wait for each of its own lines to reach
+the disk, which is the point of writing them through: a data folder that is slow to answer (an
+unreachable network share, where Windows waits tens of seconds) delays the launch, and at the
+window's close it delays the kill that follows the disarm POST, by as long as each write takes.
+The spool is set up once the splash shows, so such a delay is one the operator can see.
+
+⚠⚠ Like every part of the journal, this is a **record, not a safety function**. In particular
+the disarm at the window's close is the software's disarm, and `disarm_post` = `ok` means the
+server took the request, never that a drive switched off. The standing residuals are unchanged:
+a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected;
+the vendor boards acknowledge nothing; no software stop reaches the head board's Z lifts or
+rotations, and the effect of 106r on a Z lift is unproven.
+
+The launch, in order:
+
+1. The data root (`Get-DataRoot`: `SMT_DATA_ROOT` made a full path, a relative one taken from
+   the code folder; one that is not a usable path, or none, gives `<code folder>\data`), before
+   anything else; the launcher's spool once the splash shows.
+2. `Stop-Ours` stops what an earlier session left running from this folder: the server
+   (`webui-server.ps1`), the camera service (`camera_service.py`) and, from step 8, the journal
+   service (`journal_service.py`), all by `Stop-Process -Force`, matched by their command lines,
+   so whichever launch started them. What it stopped is recorded as `stopped_at_start`. ⚠ This is
+   a kill without a disarm, as before step 8: SMT Studio started while it is already running
+   kills the running session's server, armed or not, and leaves the gantry as the ZMC was last
+   told.
+3. Port 8080 held by another program: `launcher.session_end` {`ended` = `port_busy`, `port`,
+   `port_owner_pid`, `stopped_at_start`} with `msg` `start failed: port_busy`, `spool.close`,
+   then the message box, exit 1.
+4. `Invoke-LogRotation` moves each non-empty `logs\server.log`, `server.err.log`, `camera.log`,
+   `camera.err.log`, `journal.log` and `journal.err.log` to
+   `logs\old\<base>-<yyyyMMdd-HHmmss>.log`, named by its last write in UTC (that is, when its
+   session ended), with `-1`, `-2` ... when the name is taken, and keeps the 30 newest of each
+   base there, ordered by that name. Before step 8, `Start-Process` redirection overwrote a
+   crashed session's log at the next start. It touches no other file: not an empty log, not a
+   file under any other name in `logs\`, and in `logs\old` only names of exactly that form. What
+   it moved, removed and failed to do is recorded as `rotation`.
+5. The journal service, first (*The journal service*): hidden, `pythonw.exe journal_service.py
+   --data-root <data root> --code-root <code folder>`, stdout to `logs\journal.log`, stderr to
+   `logs\journal.err.log`, with no readiness gate. Then the camera service as before, and then
+   the server, now given `-DataRoot <data root>`. A path with a space, a quote or a trailing
+   backslash is quoted as Windows splits a command line (`ConvertTo-LauncherArg`).
+6. `launcher.start`, once the three are started and before the wait for the server.
+7. The wait for `/api/status` (40 s), as before. The server gone before it answered:
+   `launcher.session_end` {`ended` = `server_exited`, `ps_pid`, `exit_code`}; no answer in 40 s:
+   {`ended` = `server_timeout`, `ps_pid`, `waited_s`}; each with `msg` `start failed: <how>`.
+   Each is followed by `Stop-Started`, which kills exactly the server, camera service and journal
+   service this launch started, through the `Process` objects its own `Start-Process -PassThru`
+   returned, each made to keep its process's handle right after its start (`Open-ProcessHandle`),
+   so never a process another launch started, nor one that took a reused PID; then
+   `spool.close` {`stopped`}, and only then the message box and exit 1. The box is modal and
+   may stay up while the operator starts SMT Studio again; nothing runs after it but the exit,
+   so it cannot kill what that later launch started. ⚠ The server killed here gets no disarm: it
+   never answered `/api/status`, so this launch opened no page on it.
+   A server that never started at all (`Start-Process` threw, so there is no process to wait on)
+   is `launcher.session_end` {`ended` = `server_not_started`, `ps_pid` null, `error`}, with `msg`
+   `start failed: server_not_started`. There is no wait: the box shows at once, after the same
+   `Stop-Started` and `spool.close` as the others.
+8. The app window. When it closes: `Invoke-DisarmPost` posts `/api/arm?on=0` (5 s, as before);
+   `launcher.session_end` {`ended` = `window_closed`, `disarm_post`, `ps_pid`, `server_running`};
+   500 ms for the server's journal worker to write the disarm's own records; `Stop-Ours`;
+   `spool.close` {`stopped`}.
+   If the browser could not be started, the record is `ended` `ui_not_started` (with `error`) in
+   place of `window_closed`, and the disarm POST and the kill follow as above. ⚠ No box is shown:
+   the operator is not told that the window did not open, and the services are stopped at once.
+   Before this, the same close recorded `window_closed` for a window that had never opened.
+9. No Edge or Chrome found: the page opens in the default browser, nothing waits for it and
+   nothing disarms the machine when that tab closes (as before step 8), and the launcher's spool
+   ends with `spool.close` {`ui` = `default_browser`, `services_left_running` = true}. ⚠ An armed
+   machine then stays armed, the ZMC's drive enable (`WDOG=1`) left on, until someone presses
+   STOP or Disarm on a page, or the E-stop; the next launch's `Stop-Ours` kills the services
+   without a disarm.
+
+| kind | data |
+|---|---|
+| `launcher.start` | `python_found`, `pythonw`, `data_root`, `data_root_problem` (`""`, or why `SMT_DATA_ROOT` was not used), `code_root`, `pids` {`server`, `journal`, `camera`; null for one not started}, `pid` (the launcher's own, which the store keeps as the boot's pid), `journal_error`, `camera_error` (`""` when it started), `rotation` {`moved`, `pruned`, `errors`, `keep`}, `stopped_at_start` [{`pid`, `what`}], `port`, `ui` (the browser's path, or `default_browser`), `ps_version`, `is64`, `spool_error` (`""`, or the last failure to write this spool) |
+| `launcher.session_end` | `ended`: `window_closed` (with `disarm_post`, `ps_pid` and `server_running`; `msg` empty), `ui_not_started` (the same fields, with `error`; `msg` `the window did not open: <error>`), `port_busy`, `server_exited`, `server_timeout` or `server_not_started` (with the fields above; `msg` `start failed: <ended>`) |
+| `spool.close` | `stopped` [{`pid`, `what`}] as `Stop-Ours` returned it at the window's close, or as `Stop-Started` did after a failed start (`[]` for a busy port), or `ui` and `services_left_running` |
+
+`disarm_post` is one of:
+
+- `ok`: the server answered the POST with a success status. That is the `/api/arm` route's
+  `Enter-SafeState` "Operator disarmed" (the stop core): the feeders to rest, the vendor boards'
+  stop frames (106r to the head; 101n, 102n and 106r to the gantry), then `RAPIDSTOP(2)` and
+  `WDOG=0` to a ZMC that is connected. A server waiting in a homing, park, bottom-camera or purge
+  wait serves the disarm there as a stop (`stop.software`, `data.via` = `homing_watch_disarm`)
+  and answers it too. Nothing acknowledges any of it.
+- `timeout`: no answer within 5 s (Windows PowerShell 5.1: a `WebException` with status
+  `Timeout`; PowerShell 7: `TaskCanceledException`, with or without a `TimeoutException` inside;
+  the launcher cancels no request itself). The server is then killed regardless, as before step
+  8, so the gantry is left as the ZMC was last told.
+- `error: <message>`: anything else, on one line, at most 300 characters: the server answered
+  with an error status, or it was already gone (connection refused).
+
+`launcher.session_end` is a `warning` when `disarm_post` is there and not `ok`, and `info`
+otherwise (*What is recorded*). The launcher's session ends with `spool.close` at every end, so
+it never counts as an unclean boot; the server's and the journal service's sessions, which
+`Stop-Ours` kills, still do (*What can still be lost*).
+
+What step 8 changed in what the launcher does, beyond recording: the 500 ms wait between the
+disarm POST and the kill (before, the kill came at once); the journal service as a third
+process, started first and stopped with the others; the log rotation; a failed start's stop
+(before, a server that exited while starting stopped nothing and left the camera service
+running, and a server silent for 40 s was followed by the message box and then `Stop-Ours`,
+which, matching by command line, could kill what a later launch had started meanwhile; now both
+run `Stop-Started` on what this launch started, before the box, each started process's handle
+kept from its start by `Open-ProcessHandle`); the spool closed before every failed start's
+message box; the `-DataRoot` argument and a data root that is always a full
+path; and the browser's path is looked up before the wait for the server instead of after it.
+The disarm POST itself, its URL, its 5 s timeout and the `Stop-Ours` kill after it are
+unchanged, and the launcher sends nothing to the machine.
+
+Merge note, 2026-10-21 (journal step 8 merged with production-cycle plan step 10). Two things above were written before the
+launcher also posted a STOP to the server's second stop door, and are not the whole of the close any more: the close's order
+(item 8 above) and "the launcher sends the machine nothing new". At the window's close the launcher now first POSTs
+`http://localhost:<Port+1>/stop` (2 s, no `Origin`, in a `try` of its own: a door it cannot reach does not stop the rest), and
+only then does what item 8 says: `Invoke-DisarmPost` (5 s, also in a `try` of its own at its call site, as
+`scripts/test_stop_sentinel.ps1` reads the launcher's syntax tree for it), `launcher.session_end`, 500 ms, `Stop-Ours`,
+`spool.close`. The launcher records nothing about the door's POST: a door it could not reach leaves no launcher record, and a STOP
+the door accepts is journalled by the server (`safe_state` with cause `sentinel_stop`, and `stop.software` with `data.via` =
+`sentinel`; *Where the production-cycle plan was silent (step 10)*). The disarm POST, its URL, its 5 s timeout and the kill after
+it are as step 8 left them; what changed is that the disarm no longer goes first, and that a door that does not answer costs up
+to 2 s before it. A data folder that is slow to answer still delays neither POST, since the launcher writes nothing between
+the window's exit and the disarm's result. The by-hand smoke test below was written without the door's STOP: its step 5 now also
+finds that STOP's rows in the session's events, ahead of the disarm's own `safe_state`. It has not been run since the merge. The door's STOP at each close also counts as one stop in the
+record, and the disarm that follows does not: see the merge note on the stop count above.
+
 ## Fault codes: `journal_faults.json`
 
 The journal's store seeds its `fault_code` table from `journal_faults.json`, at the repository
@@ -1423,7 +1921,12 @@ These were decided before the code that uses them, so that later steps build to 
   for the server's spool from step 5, where the server's `-DataRoot` parameter overrides both.
   From step 7 the service takes `--data-root`, else `SMT_DATA_ROOT`, else `<code folder>\data\`,
   shows the folder in its health report, and warns `data_root_risky` for a UNC, OneDrive,
-  network or removable one.
+  network or removable one. From step 8 the launcher resolves it once by the same rule, made
+  a full path (a relative `SMT_DATA_ROOT` taken from the code folder; one that is not a usable
+  path falls back to `<code folder>\data\`, and `launcher.start` says why in
+  `data_root_problem`), and passes it to both, so under the shortcut the server's `-DataRoot`
+  and the service's `--data-root` always name the launcher's folder, and `launcher.start`
+  records it as `data_root`.
 - **A journal that cannot write only warns.** *Default, the owner may change it.* When the
   journal or its spool cannot write, the page shows a Persian banner saying why and what clears
   it. No command is refused and no button is disabled. **This deviates from the contract**,
@@ -1431,10 +1934,20 @@ These were decided before the code that uses them, so that later steps build to 
   pending hamed's word. The alternative on offer is to refuse to START the next board (never a
   STOP, a disarm or a jog), and only while events are actually being dropped. In effect in the
   server from step 5: a spool it cannot write is reported in `/api/status` (`journal.state`
-  `error`) and refuses nothing; the banner comes with the page. From step 7 in the service: every
+  `error`) and refuses nothing; from step 9 the page shows it as the `spool_error` banner and
+  disables nothing. From step 7 in the service: every
   failure it meets is a warning in `/api/health`, and it refuses nothing on the machine; it could
   not, since it talks to nothing but its own files. A POST its spool refuses is answered 503
-  `spool_error`, which the page is to keep in its outbox and post again.
+  `spool_error`, which the page is to keep in its outbox and post again. From step 8 in the
+  launcher: a spool it cannot write costs its own record and nothing else, the launch goes on
+  and no message box is shown; the failure is kept, and `launcher.start` carries the last one as
+  `spool_error` when a later line does reach the disk. A journal service that cannot be started
+  (no `pythonw.exe`, or `Start-Process` failing) is recorded in `launcher.start` as
+  `journal_error`. One that starts and then exits at once, because `journal.lock` is held
+  (exit 3) or the data folder cannot be used (exit 1), says so in one `{"ok": false, "error":
+  ...}` line in `logs\journal.log` (its stdout), since nothing waits for it; a running service's
+  own log lines, a database that did not open among them, are in `logs\journal.err.log` (its
+  stderr). Neither stops anything.
 - **Shifts.** *Default, the owner may change it.* A from 07:00, B from 15:00, C from 23:00,
   Tehran time. A shift belongs to the local day it started on, so shift C of 19 October runs
   into the morning of the 20th. In effect from step 3 in `production_report`; the setting
@@ -1503,8 +2016,10 @@ Implementation choices taken in step 3, each the conservative one.
 - `config_version` returns the recorded content pretty-printed: the sha256 names the file as it
   was read, and its original spacing is not kept.
 - **Exports are refused, never cut.** Over 100,000 rows raises `TooManyRows`; a cell over
-  Excel's limit is cut at 32,000 characters and ends in `…`, so the cut shows. The
-  `production`, `runs` and `usage` exports carry their own notes after the safety note.
+  Excel's limit is cut at 32,000 UTF-16 code units and ends in `…`, so the cut shows (*Where the
+  plan was silent (step 11)*). The
+  `production`, `runs` and `usage` exports carry their own notes after the safety note. The
+  workbook of each view follows the same rules, row limit included.
 - **`backup.done` and `backup.failed` can both be written** for one backup: done when the
   database copy was verified, and failed once per stage that failed (a mirror, the archive).
 - **Retention counts days and months that have a backup**, not calendar age, so a machine left
@@ -1753,6 +2268,291 @@ Implementation choices taken in step 7, each the conservative one.
 
 ### Where the plan was silent (step 8)
 
+Implementation choices taken in step 8, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The launcher closes its spool at every end.** The plan names `launcher.start` and
+  `launcher.session_end`; the launcher also writes `spool.close` last, so a launcher session is
+  closed and finished and never counted as an unclean boot, which keeps that count for the
+  sessions that really ended without a close (the server's and the journal service's, which are
+  killed).
+- **A start that fails is recorded too**, as `launcher.session_end` with `data.ended`
+  (`port_busy`, `server_exited`, `server_timeout`), `msg` `start failed: <how>` and no
+  `disarm_post`, so the store keeps it `info` and a search for "start failed" finds it.
+  **Open item for the owner:** a failed start, a server that crashed while starting among them,
+  is shown under the same title as a normal close ("SMT Studio بسته شد") and is `info`. Making
+  it a `warning` needs a classifier change and a `CLASSIFIER_VERSION` bump in `journal_store.py`,
+  which step 8 does not make (its files are the launcher and its test).
+- **A failed start stops only what it started, before its message box.** The plan says nothing
+  of the failed starts. Before step 8, `server_exited` stopped nothing (the camera service was
+  left running) and `server_timeout` showed its message box and then ran `Stop-Ours`. With the
+  journal service started first, `server_exited` must stop something too, or a failed start
+  leaves the service and its `journal.lock` running. But `Stop-Ours` matches every server,
+  camera and journal service whose command line names the code folder, whichever launch started
+  them, and the message box is modal: an operator who starts SMT Studio again while it is up
+  gets a second launch whose services the first one's `Stop-Ours` kills when its box is
+  dismissed, the second launch's server too, possibly armed and with no disarm. So both failed
+  starts now run `Stop-Started`, which kills only the `Process` objects this launch's own
+  `Start-Process -PassThru` returned, and they do it, write `spool.close` and only then show the
+  box. Each start is followed at once by `Open-ProcessHandle`, which reads the object's `.Handle`
+  so that the object keeps it: `Start-Process` with redirected output creates the process itself
+  and hands back `Process.GetProcessById(id)`, an object that holds no handle, so every
+  `.HasExited`, `.ExitCode` or `.Kill()` would open the process again by its id (the known reason
+  `ExitCode` reads `$null` in Windows PowerShell 5.1 unless `.Handle` was read first). With the
+  handle kept, `Kill()` cannot reach a process that later took the id, and `server_exited`'s
+  `exit_code` can be read. A busy
+  port, where nothing has started, closes its spool before its box too, so a launcher killed
+  while its box is up still leaves a closed spool.
+- **`Stop-Ours` stays where the plan puts it**, at the start for the leftovers and at the
+  window's close after the disarm POST, matching by command line as before step 8. ⚠ So starting
+  SMT Studio while it is already running still kills the running session's server, camera and
+  journal service at the second launch's start, with no disarm (as before step 8). That is the
+  launcher's way of taking the port and the ZMC connection back, and it is recorded as
+  `stopped_at_start`; changing it needs the owner's decision.
+- **`launcher.start` carries more than the plan's three fields** (`python_found`,
+  `data_root`, `pids`): the launcher's own `pid` (which the store keeps as the boot's pid), the
+  `journal_error` and `camera_error` of a process that could not be started, the rotation's
+  result, what was stopped at start, the port, the UI, the PowerShell version and bitness, and
+  the spool's last error. It is written after the three starts, so `pids` is filled, and before
+  the wait for the server, so a start that hangs is still recorded.
+- **`launcher.session_end` carries `ended` and `server_running`** beside the plan's
+  `disarm_post` and `ps_pid`. `ps_pid` is null when the server could not be started.
+- **A server that never started, and a browser that never opened, are recorded.** The plan does not
+  say what a launch records when `Start-Process` itself throws. The server's start is now in a `try`
+  with `-ErrorAction Stop`, and a server that did not start is `server_not_started`, recorded before
+  the wait, so its box shows at once. Before this, `$srv` was null, the wait read it as a server
+  still starting, and the box came 40 s later saying the server did not answer. A browser that did
+  not start is `ui_not_started`. Before this, `$uiProc` was null and the close recorded
+  `window_closed` for a window that had never opened. In both cases the close or the failed start
+  goes on as it did: the disarm POST, then the kill, or the kill of what the launch started.
+- **`Stop-Ours` matches the journal service by `\journal_service.py`**, not by the bare file name. The
+  bare name also matched a run of `scripts\test_journal_service.py` from this folder, which a launch
+  would have stopped. The launcher starts the service as `"$root\journal_service.py"`, which still
+  matches. The server and camera service are matched as before.
+- **Open for the owner: the window's close writes `launcher.session_end` before its 500 ms wait and
+  the kill.** The plan gives that order, and `scripts/test_launcher_journal.ps1` checks it. A write
+  that waits on a slow data folder therefore delays the kill by as long as the write takes (the
+  step-8 residuals in `docs/SAFETY-RESIDUALS.md`). Writing the record after the kill would end that
+  delay, but it changes an order the plan states and a check holds, so it is left to the owner.
+- **The rotated logs are named by their last write, in UTC**, not by the launch's time: that is
+  when the session that wrote them ended, and two launches in one second cannot collide (a taken
+  name gets `-1`, `-2` ...). Only the six names the plan lists are moved. In `logs\old` only names of exactly the rotated
+  form are ever removed, and only the 30 newest of each base are kept there: a file under any other
+  name is never touched, but a file of the rotated form is taken to be the launcher's own and is
+  pruned, oldest first, once more than 30 exist.
+- **`SMT_DATA_ROOT` is made a full path, once.** The plan says `Join-Path $root 'data'` for the
+  default; the launcher builds paths by concatenation, because Windows PowerShell 5.1's
+  `Join-Path` throws for a drive that does not exist. It resolves every `SMT_DATA_ROOT` with
+  `GetFullPath(Combine(<code folder>, value))`: a relative value is taken from the code folder,
+  which is the folder the server and the service are started in, and a drive-relative `D:` or
+  `D:data` (which `IsPathRooted` accepts, and which the launcher, the server's concatenation and
+  the service's `os.path.abspath` would otherwise each read their own way) is resolved here, so
+  all three get the same full path. A value `GetFullPath` refuses falls back to
+  `<code folder>\data` rather than being passed on raw, and `launcher.start` records the reason
+  as `data_root_problem`.
+- **The launcher's spool is set up once the splash shows**, not before it: its folder is created
+  synchronously, and a data folder on a slow or unreachable share would otherwise hold the launch
+  with nothing on the screen, inviting a second double-click.
+- **The journal service's stderr goes to `logs\journal.err.log`.** The plan names only
+  `logs\journal.log`; `Start-Process` cannot send both streams to one file. The service's stdout,
+  so `logs\journal.log`, carries its JSON lines: the `listening` line once it listens, or the
+  one `{"ok": false, "error": ...}` line of a start that failed (exit 3 for `journal.lock` held,
+  exit 1 for a data folder it cannot use). Its running log, a database that did not open among
+  it, is on stderr, so in `logs\journal.err.log`.
+- **The disarm result is classified by a function of its own** (`Get-DisarmPostResult`), so the
+  exceptions Windows PowerShell 5.1 and PowerShell 7 raise can be tested without a server: a
+  `TimeoutException`, a `TaskCanceledException` (PowerShell 7's HttpClient timeout; the
+  launcher cancels no request itself) and a `WebException` with status `Timeout` are `timeout`;
+  everything else is `error: <message>`, one line, at most 300 characters.
+- **The plan's premise for the disarm result** was that the POST times out while the server sits
+  in a 30 s park wait. Since production-cycle plan step 6 the homing, park, bottom-camera and
+  purge waits serve a disarm as a stop (`homing_watch_disarm`) and answer it, so a park no longer
+  makes it time out; a request the server is busy with past 5 s still can, and the record shows
+  it either way.
+- **No `NaN` guard.** The server's worker writes a `NaN` or an infinite number as a string,
+  because 5.1's `ConvertTo-Json` writes it bare; the launcher's data holds no floating-point
+  number, so it needs none.
+- **The browser is looked up before the wait for the server** instead of after it, so
+  `launcher.start` can name the UI. The lookup only tests three paths.
+- **The test runs without `DOTNET_SYSTEM_GLOBALIZATION_INVARIANT`**, which the plan's test
+  line sets: the check that `t` stays Gregorian under fa-IR needs the culture data that setting
+  removes.
+- **`Stop-Ours` still kills the journal service** (`Stop-Process -Force`), as the plan says:
+  its session then ends without `spool.close`, and it loses nothing it had written. A clean end
+  for it (Ctrl+Break to its process group) is not built.
+
+### Where the plan was silent (step 9)
+
+Implementation choices taken in step 9, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The test is `scripts/test_page_journal.mjs`**, not the plan's `.js`: `scripts/run_ps_tests.ps1`
+  runs `scripts/test_*.mjs` (and CI with it), and the file is an ES module like
+  `scripts/test_page_stop.mjs`. It runs the page's whole script in node vm contexts rather than
+  extracting single functions, so the functions are tested as they call each other, and its last
+  section runs the page's code against the real `journal_service.py` on 127.0.0.1.
+- **No second `<script>` block.** The plan's "new script block" is a delimited section at the end
+  of the page's one inline script, after `boot();`: `scripts/test_page_stop.mjs` requires exactly
+  one inline script, and a second would also run after the first's errors.
+- **Beyond the three places the plan names** (tab-evidence, the header, the script section):
+  a `<style id="journalStyles">` block of the section's own, with the page's tokens; the
+  evidence tab's button gets `id="tabBtnEvidence"`, so the stop chip can open the tab as a click
+  does (`setTab` reads the click's event); and `setTab`'s one line for tab 9 now calls
+  `journalViewShown()`, which loads the evidence grid in «📸 عکس قطعه‌ها» as that line did before.
+- **`scripts/test_page_stop.mjs`'s section 9 is unchanged.** The journal's requests go through `serverFetch`, into their own registry, so the rule holds for them as for every request, and the journal section makes no `fetch()` of its own. A new section 9b, beside it, pins `CAM` and `JOURNAL` to their ports and checks the origin of every request. A first build widened section 9 to allow `${JOURNAL}` outside `serverFetch`. That changed an existing check, so it was withdrawn; the reasoning is in the SAFETY-RESIDUALS entry of 2026-10-20 (journal step 9).
+- **Warnings beyond the plan's list**, in the same form (why, and what clears it): `health_refused`
+  (an answer that is not the health report, kept apart from `journal_down`, which would say the
+  service does not answer), and the outbox's `outbox_dropped`, `outbox_refused` and
+  `storage_unavailable`, which also show «⚠ ثبت سوابق»; and `warning_unknown` for a code the page
+  has no text for. A server journal block in `state` `off` (the journal never set up) shows
+  `journal_not_set_up`, not `spool_error`: that journal keeps nothing, so the text says events are not recorded.
+- **The page keeps the Persian; the service's filled text is read back.** The service sends each
+  warning with its values in its own copy of the text. The page's table is the authority (one
+  place to fix a word), so it reads the values back out against its template and fills its own;
+  it shows the service's text as sent only when that does not match, which a disk threshold set
+  through the environment does.
+- **The closed banners are remembered** in `localStorage` `smtJournalBannersClosed`, per code
+  (and reason), and forgotten once their source was read without them, so a warning that clears
+  and returns opens the banners again.
+- **The outbox's retry rules the plan leaves open**: 408 and 429 are not permanent; a network
+  failure ends a pass, a single 5xx moves on, three in a row end the pass; the outbox is also
+  flushed after every successful health read, so a service that comes back gets what waits
+  within 10 s rather than 30.
+- **«💾 پشتیبان‌گیری الان» is not posted through the outbox**: it is an action whose answer the
+  operator waits for, not a record to deliver later.
+- **The four views step 10 builds** are present in the bar now, each with a Persian sentence and
+  a button to «📒 رویدادها» with its chip, rather than missing or empty.
+- **The stop chip shows 0** whenever the summary was read, and hides while it cannot be.
+- **The calibration badge in «📸 عکس قطعه‌ها»** is neutral: `evOutcomeBg` gives `ok` green, `calibration` a neutral colour, and any other outcome red, as the grid always had. The first build painted calibration red; the page test checks the badge.
+- **`disk_low` and `disk_critical`** name «🧹 آزادسازی فضا» in «📸 عکس قطعه‌ها», the button that exists. The first build named «پاک‌سازی تصاویر», which no control carries. The store's text changed with the page's, and the page test checks that the label is in the markup.
+- **translateRefusal's coverage**, as the plan's INFO line asks: 76 of the server's 98 literal
+  `Send-Refusal` messages have a Persian translation today (42 of 61 written as one string, 34 of
+  37 built with `+`; the plan counted 61 of 86). The others show the server's English under the
+  cause's Persian title.
+
+### Where the plan was silent (step 10)
+
+Implementation choices taken in step 10, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The test is still `scripts/test_page_journal.mjs`**, as in step 9. Step 10 adds sections 11
+  to 18 and an extension of section 10 against the real service. `scripts/test_journal_store.py`
+  gains section 22: the measurement bodies as the page sends them, the kind filter, `run.paused`
+  writing no run row, and the route-test report's totals.
+- **The run's identity is on `runJ`, not on the clock.** `runJ = {uid, started}` is set only by
+  `journalRunBegin`, after the fiducial read has passed, and cleared by `journalRunClose` and by
+  `finishRun`. The plan put `run_uid` on `newRunClock`. A run whose marks cannot be read starts
+  nothing, so it has no run_uid, no `run.start` and nothing to end.
+- **`run.start` waits for the fiducial read.** A run that the page refuses or cannot start leaves no
+  start row. The plan's new-run branch of `prepareRun` is read as the point where the run is
+  established, which is after the read. A STOP, Disarm, pause or cancel during the read, the last
+  mark's included, leaves no start row either.
+- **`runJ` is cleared before the production POST** in `finishRun`, so nothing after that point can
+  end the run. A completed run therefore gets no `run.end`; the production line ends it.
+- **`run.end` only for an established run.** A stop, a replacement or a zero-move run that never
+  had a `runJ` writes nothing. A replaced run (a new list while a paused one waits) ends as
+  `replaced` with the placements it reached. A zero-move run ends as `no_moves`.
+- **`run.paused` only from a run that was going.** A pause pressed while the run is stopped records
+  nothing, and the run stays open. A resume past the first placement goes on under the same
+  `run_uid`: no new `run.start` and no `run.end`.
+- **A global STOP ends a run's step, not the run.** The STOP button does not call ⏹ لغو. The placement
+  step it lands in fails, and the runner pauses the run, recording `run.paused` with where it stood.
+  The run stays open until ⏹ لغو ends it (`run.end`, `cancelled`, `why: 'stop'`) or «▶ شروع تست مسیر» resumes it under
+  the same `run_uid`.
+- **Pre-confirm refusals are not tests, and are not recorded.** No datum yet, no mark configured
+  and a declined confirmation end before the record exists. A STOP after the confirmation is
+  recorded as `stop_before_start`, aborted, because the operator did confirm the test.
+- **The wobble's exception path is recorded, and the button comes back.** An exception out of
+  `rotateNozDeg` ends the test as `aborted`, reason `exception`, and the button is enabled again. The
+  pre-existing routine had neither: its button stayed disabled until the page was reloaded, and no
+  record was written. The `api()` helper catches its own errors, so this path is not expected to run.
+- **A STOP ends the wobble sequence before its next move.** The routine checks the STOP count before
+  each rotation and before its return to zero, and asks for neither after a STOP. Before this, it went
+  on and turned the nozzle back to zero, and the nozzle is now left where the stop found it. The
+  on-screen line says so.
+- **The shift editor sends directly.** Its answer must show the operator, including a refusal, so
+  the editor posts to `/api/settings` itself and queues through the outbox only when the service
+  cannot be reached or does not answer within 8 s.
+- **A reset needs a note.** The plan asks «چه کاری انجام شد؟» but does not say it must be answered.
+  An empty answer records nothing, and so does a cancelled prompt.
+- **The production view opens on seven days** (`JOURNAL_PROD_DAYS`). The plan gave no default range.
+- **Hours keep one decimal; counts are whole.** A gantry's hours are shown to one decimal place, so
+  1.5 h is not shown as 2 h. A count, or a unit this page does not know, is shown whole.
+- **The migration's uid has a fallback.** An entry with no `when`, or whose uid would be over 128
+  characters (the service's limit), takes a hash of its contents. The flag is set once the rows
+  are in the outbox, so a storage refusal can cause a second move but never a missing row.
+- **A repeat test that succeeds clears its reason.** The record's `reason` is `''` on a done test;
+  before this, a stale default `exception` could be sent with a good result.
+- **The on-screen wobble line keeps its Latin digits.** The line «تست ناموفق: فقط N از ۴ نقطه دیده
+  شد» predates the journal and writes N with `${pts.length}`. The record's verdict uses Persian
+  digits. Neither was changed here, and the test checks both as written.
+
+### Where the plan was silent (step 11)
+
+Implementation choices taken in step 11, each the conservative one, and where the code differs
+from the plan's words.
+
+- **`write_xlsx` takes the plan's arguments and two more.** `write_xlsx(rows, columns, title_fa)`
+  is there, with `notes` and `sheet_name` after it. The plan puts the note in row 1 and the headers
+  in row 2, which is what the events view gets, since it has one note. The production, runs and
+  usage views have more notes, which the CSV carries; the workbook carries them too, one row each,
+  above the headers. Leaving them out would take the production view's «تست مسیر» note out of the
+  workbook.
+- **The formula guard is `quotePrefix`, not an apostrophe in the text.** The CSV writes an
+  apostrophe because Excel's CSV reader strips it. In a workbook it would stay visible, so the text
+  is written without it and the cell is flagged `quotePrefix`, which is how Excel stores a typed
+  apostrophe. The rule (which texts, and that they are text) is `_text_cell`'s, which `csv_cell` also
+  uses, so the two cannot drift apart.
+- **The format is a parameter of the existing route.** The plan says "the export endpoint gains
+  `format=xlsx`", so `/api/export.csv` keeps its name, as the page's links and the CSV use it.
+  An unknown `format` is a 400, and `raw=1` with `format=xlsx` is a 400: a workbook keeps its notes,
+  so `raw` is refused rather than quietly ignored.
+- **The sheet names and the headers' bold and frozen panes are not in the plan.** The sheet is named
+  for its view in Persian (رویدادها and so on), its header row is bold, and the rows above the header
+  and the header itself are frozen, so a long export keeps its headers in view. Each column is as
+  wide as its widest text, up to 60 characters. These are the workbook's presentation and carry no
+  data the CSV lacks.
+- **An integer of more than 15 digits is text.** Excel keeps 15 significant digits; a longer integer
+  written as a number would be rounded in the sheet without a sign. None of the journal's integers
+  is that long today, but the rule costs nothing. A negative one is not quoted in the workbook
+  either, since it is a number and not a formula, and the CSV writes it raw; the two files agree.
+- **The cut counts UTF-16 code units, and the CSV's cut changes with it.** Excel's 32,767-character
+  limit is in UTF-16 units, where a character outside the Basic Multilingual Plane (an emoji, some
+  CJK) is two. The cut was counted in Python characters, so a text of 40,000 emoji became a cell of
+  64,001 units that Excel cannot hold in full, in the CSV as well as the workbook. Both outputs now
+  cut at 32,000 units and never split a character. A CSV cell changes only when its text is more
+  than 32,000 units long and has a character outside the Basic Multilingual Plane; every other CSV
+  is as it was.
+- **A bool is `1` or `0`, as in the CSV**, not a Boolean cell, so that the two files read alike.
+- **XML's illegal characters become U+FFFD.** A text from a note or a server message can hold a
+  control character, and one such character in a part makes Excel refuse the whole file. The CSV
+  keeps the character; the workbook cannot.
+- **The test files.** The plan named `scripts/test_journal_store.py` only. Two more files gained
+  checks, because the behaviour they prove is theirs: `scripts/test_journal_service.py` (the
+  endpoint: `format`, the refusals, the zip served with its name and CORS header), and the page
+  test, which is `scripts/test_page_journal.mjs` (the plan's `.js` name is the `.mjs` file that exists;
+  it checks both links, and fetches the workbook from the real service and reads it). The
+  `openpyxl` cross-check runs wherever openpyxl imports (python3 3.13 here), and prints SKIP
+  elsewhere, as the page test does for a missing Python.
+- **No `docs/SAFETY-RESIDUALS.md` entry.** The change alters no behaviour of the machine, the server
+  or a stop, and no safety path. It adds a file format for the same records, which carry the same
+  not-a-safety-function note on row 1.
+- **What was checked outside the suite.** Headless LibreOffice opens a workbook exported from a small
+  journal: the Persian reads right to left, the formula-looking texts stay text and are not
+  evaluated, the numbers are numbers, and the rendered sheet has its headers in bold. openpyxl reads
+  the same file cell for cell as the CSV. **Excel itself has not been run, and this is not verified
+  in Excel.**
+- **Cost at the row limit.** 100,000 rows of 24 columns take about 3.2 s and 9.1 MB in the workbook
+  writer here, against about 0.5 s for the same rows as CSV cells. The read itself is not part of
+  that figure, and holds the database only for the query. Measured on this development machine only,
+  on synthetic rows of that shape, not on the machine PC.
+
+The sections below are the production-cycle plan's (its steps 8, 9, 10, 12, 13 and 15). The journal plan's own steps 8 to 11
+are above, under "Where the plan was silent (step N)", which other paragraphs of this file refer to by name. The two plans
+number their steps separately, so each section below says in its heading which plan it belongs to.
+
+### Where the production-cycle plan was silent (step 8)
+
 Production-cycle plan step 8 names the two kinds and that they are rate-limited; these choices are
 the rest, each the conservative one.
 
@@ -1778,7 +2578,7 @@ the rest, each the conservative one.
 - **The refusal has its own cause, `board_reports_unbound`**, a warning: a head reset or a Reset refused
   because another program holds the port is something to fix on the PC, not an operator's mistake.
 
-### Where the plan was silent (step 9)
+### Where the production-cycle plan was silent (step 9)
 
 Production-cycle plan step 9 names the restarts, the stream and the state file's atomic write; these
 choices are the rest, each the conservative one. `CLASSIFIER_VERSION` is 9.
@@ -1811,7 +2611,7 @@ choices are the rest, each the conservative one. `CLASSIFIER_VERSION` is 9.
 - **The page shows the restarts and the silence as chips** (`#boardAlertBar`), keyed by code, not by the
   server's English. A code the page does not know shows as unknown, with its text escaped.
 
-### Where the plan was silent (step 10)
+### Where the production-cycle plan was silent (step 10)
 
 Production-cycle plan step 10 names the door, its port and what it sends; these choices are the rest, each the
 conservative one. `CLASSIFIER_VERSION` is unchanged: no classifier rule was added, since `sentinel_stop` already had one.
@@ -1834,7 +2634,7 @@ conservative one. `CLASSIFIER_VERSION` is unchanged: no classifier rule was adde
   the STOP is marked handled, so no second `safe_state` follows it (decision 6 in `docs/SAFETY-RESIDUALS.md`, 2026-10-20,
   step 10).
 
-### Where the plan was silent (step 12)
+### Where the production-cycle plan was silent (step 12)
 
 Production-cycle plan step 12 names the functions; these choices are the rest. `CLASSIFIER_VERSION` is 10.
 
@@ -1857,8 +2657,7 @@ Production-cycle plan step 12 names the functions; these choices are the rest. `
   before its frame is answered with the STOP's text, so the row is `stop_pending` or `stop_halted`, not `head_link`.
   Nothing was sent in either case.
 
-
-### Where the plan was silent (step 13)
+### Where the production-cycle plan was silent (step 13)
 
 Production-cycle plan step 13 names the functions and the refusals; these choices are the rest. `CLASSIFIER_VERSION` is 11.
 
@@ -1885,7 +2684,7 @@ Production-cycle plan step 13 names the functions and the refusals; these choice
   least 3 s, and its predicted time plus 1 s when that is longer. A stroke that timed nothing is written with no
   `first_after_ms`.
 
-### Where the plan was silent (step 15)
+### Where the production-cycle plan was silent (step 15)
 
 Production-cycle plan step 15 names the functions and the routes; these choices are the rest. `CLASSIFIER_VERSION` is 12.
 
@@ -1966,7 +2765,9 @@ machine PC before the journal service relies on them:
   of `machine-state.json` interleaves with the read, is untested; here a torn file is written by
   the test.
 - **The service under `pythonw.exe`**, which has no console: its stdout line and its stderr log
-  go nowhere unless the launcher redirects them (a later step).
+  go nowhere unless the launcher redirects them. From step 8 it does, to `logs\journal.log` and
+  `logs\journal.err.log`; that `pythonw.exe` writes through the redirected handles is untested
+  on the PC (the camera service relies on the same).
 - **Its port on Windows**: `SO_EXCLUSIVEADDRUSE` on 127.0.0.1:8083, and the drive type
   (`GetDriveTypeW`) behind `data_root_risky`. How long Windows keeps 8083 after the service
   stops (Microsoft documents that an exclusive port stays taken while its accepted connections
@@ -1986,8 +2787,126 @@ machine PC before the journal service relies on them:
   Health no longer waits for it (the folder is looked for in a thread of its own), so only how
   late `mirror_missing` appears depends on it.
 - **The real page origin.** The CORS answers are tested with the allowed origins written into
-  the requests; the console's page at `http://localhost:8080`, in the machine PC's browser, has
-  not called the service yet, because the page does not use it before a later step.
+  the requests, and from step 9 `scripts/test_page_journal.mjs` runs the page's own code against
+  the real service with the browser's `Origin: http://localhost:8080` and checks the preflight
+  its JSON POST needs. The page in the machine PC's Edge, in the launcher's app window, has not
+  called the service yet: whether Edge sends the preflight the test expects, keeps the outbox in
+  the launcher's profile (`%LOCALAPPDATA%\SMT-Studio\browser-profile`) across a restart, and
+  shows the Persian calendar (`fa-IR-u-ca-persian`) are checked by hand there (*The page on the
+  machine PC*).
+- **The launcher itself (step 8).** `Launch-SMT-Studio.ps1` runs only on Windows (WinForms,
+  `Get-CimInstance`, `Get-NetTCPConnection`), so its top level has never run here: the test takes
+  its functions out and runs them under PowerShell 7 on Linux. Untested on the PC: the launcher
+  under the shortcut's Windows PowerShell 5.1 (`Invoke-WebRequest -TimeoutSec`'s `WebException`
+  and its message text; `ConvertTo-Json` of `launcher.start`'s nested data, where 5.1 writes an
+  array a function handed back whole as `{"value": [...], "Count": n}`, which is why `Stop-Ours`
+  emits its items one by one and its callers collect them with `@()`); `Get-CimInstance` matching
+  `journal_service.py` by its command line; `Start-Process` with `-RedirectStandardOutput` and
+  `-RedirectStandardError` for `pythonw.exe`; `File.Move` of a log another program (an editor,
+  an antivirus) holds open, which is listed in `rotation.errors` and leaves that log where it
+  is, to be overwritten by the start as before step 8; `Stop-Started`'s `Process.Kill()` and
+  `WaitForExit(2000)` on the object `Start-Process -PassThru` returns with redirected streams
+  (the test kills its own sleepers under PowerShell 7 on Linux; the failed-start branches
+  themselves have never run); that 5.1's `Start-Process` hands back an object without a handle,
+  which `Open-ProcessHandle` is there for, and that `server_exited`'s `exit_code` is then filled
+  (the test shows the effect on an object from `GetProcessById` under PowerShell 7); how long a write-through line takes on the PC's disk; and whether
+  500 ms is enough for the server's worker there. Run
+  `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_launcher_journal.ps1`
+  on the PC first, then the smoke test below.
+
+### The launcher's smoke test on the machine PC (step 8, by hand)
+
+With the E-stop within reach and the gantry clear, as for any start. Nothing here moves an
+axis; the disarm at the close is the same request as before step 8.
+
+1. Close SMT Studio. Note the files in `logs\` and `logs\old\` (none on a first run).
+2. Start SMT Studio from the shortcut. Check: the previous session's non-empty `server.log`,
+   `server.err.log`, `camera.log`, `camera.err.log`, `journal.log` and `journal.err.log` are in
+   `logs\old\` as `<base>-<yyyyMMdd-HHmmss>.log`; new ones are in `logs\`; `logs\journal.log`
+   starts with the `{"listening": "127.0.0.1:8083", ...}` line, not an `{"ok": false, ...}` line
+   (a service that exited at its start: 3 for `journal.lock` held, 1 for a data folder it cannot
+   use), and `journal.err.log` shows no `database did not open` line.
+3. `data\spool\` (or `SMT_DATA_ROOT`'s) holds a new `launcher-<utc>-<boot>.jsonl` whose first
+   line is `launcher.start`, with `data_root` the folder expected, `pids` naming three processes
+   that Task Manager shows (a `powershell.exe` and two `pythonw.exe`), and empty `journal_error`
+   and `spool_error`. A `ps-...` and a `journal-...` spool of the same minute are beside it.
+4. `C:\Python314\python.exe journal_store.py --check-spool data\spool\launcher-<...>.jsonl`
+   exits 0 (the launcher opens the file only for each line, so it can be read at any time).
+5. Close the app window with the machine DISARMED. The launcher's spool ends with
+   `launcher.session_end` {`ended` `window_closed`, `disarm_post` `ok`, `ps_pid` the server's} and
+   `spool.close`, whose `stopped` lists the server, the camera service and the journal service;
+   the three processes are gone; `logs\server.log` shows `SAFE STATE: Operator disarmed`.
+6. Start SMT Studio again and open tab 9 «🗂️ سوابق», «📒 رویدادها» (from step 9; before it,
+   `http://127.0.0.1:8083/api/events` in the PC's browser): the previous session's `launcher.start` and
+   `launcher.session_end` rows are there, titled `SMT Studio باز شد` and `SMT Studio بسته شد`,
+   the latter `info`.
+7. With the machine DISARMED, end the server's `powershell.exe` from Task Manager, then close
+   the window: the session's `launcher.session_end` says `disarm_post` `error: ...` and is a
+   `warning` in `/api/events` at the next start.
+8. Set `SMT_DATA_ROOT` to a folder with a space in its name (for example `C:\SMT Data`), start
+   SMT Studio, and check that the server's, the journal service's and the launcher's spools are all
+   under that folder's `spool\` and none under `<code folder>\data\spool\`. Unset it after.
+9. With 31 or more files of one base in `logs\old\`, a start leaves the 30 newest.
+10. With SMT Studio closed, hold port 8080 with another program (for example, from a command
+    prompt in an empty folder, `C:\Python314\python.exe -m http.server 8080 --bind 127.0.0.1`)
+    and start SMT Studio. While its message box naming the port is still up, the newest
+    `launcher-<utc>-<boot>.jsonl` already ends with `launcher.session_end` {`ended` `port_busy`},
+    `msg` `start failed: port_busy`, and `spool.close`: the spool is closed before the box.
+    Press OK, then stop that program.
+
+### The page on the machine PC (step 9, by hand)
+
+With the machine DISARMED and nobody near it; none of this moves anything.
+
+1. Start SMT Studio and open tab 9 «🗂️ سوابق». «📒 رویدادها» lists today's events with dates
+   like `1405/07/27 11:30:05`. Open one of them with «جزئیات»: the date on the row must be the
+   `jalali` value there (`1405/07/27`, the Tehran day of the event). The page reads the date from
+   the browser's Persian calendar when Edge has one, and from the store's own arithmetic when it
+   does not; the two agree, so a difference is a fault to report, whichever calendar Edge has.
+   «⚠ ثبت سوابق» shows `mirror_missing` until a second backup folder is named (the default).
+2. «✍ یادداشت»: write a note and press «ثبت یادداشت». It shows in the list within about 5 s.
+3. Press STOP with tab 9 open: it stops as before, a STOP row and its safe state appear, and
+   «🛑 N توقف امروز» counts one more.
+4. End `pythonw.exe` (`journal_service.py`) in Task Manager. Within 10 s «⚠ ثبت سوابق» opens the
+   `journal_down` banner, and every other button works as before. Write a note: the health
+   view's «صف همین صفحه» says one item waits. Close and start SMT Studio again: the note is in
+   the list.
+5. «💾 پشتیبان و سلامت سوابق»: «💾 پشتیبان‌گیری الان» says the backup was taken, and the folder
+   shown holds the new `smt-YYYYMMDD-HHMMSS.db` with its `.sha256`.
+6. «⬇ خروجی Excel (CSV)» downloads a file Excel opens with the Persian intact.
+
+### The records views on the machine PC (step 10, by hand)
+
+With the machine DISARMED and nobody near it, except where a step says otherwise.
+
+1. «🏭 تولید»: the route-test runs of today are listed with their job names. Save the shifts A
+   07:00, B 15:00 and C 23:00 with «ذخیرهٔ شیفت‌ها»: the note under the table changes from the
+   default shifts to a saved choice. Save an empty or a repeated shift: the form says why and
+   nothing is sent.
+2. «🔧 نگهداری»: the counters are listed with their lifetime totals. «صفر کن» on one, with no
+   note, changes nothing. With a note, the page says it is queued, and the count «از آخرین صفر
+   کردن» reads 0 after the next reading, while the lifetime total stays as it was.
+3. «📏 اندازه‌گیری‌ها»: after one repeat test (step 5), its row appears with its maximum, mean and
+   noise. Failed and aborted tests are listed in red and amber.
+4. «🎯 تنظیمات و کالیبراسیون»: the nozzle-offset history shows the last change; «⬇ دانلود این نسخه»
+   on a version saves a JSON file with that text.
+5. One repeat test, with a person at the E-stop, as the page's own confirmation asks: its record
+   appears in «📏» within a few seconds, with its trips and its maximum. A test stopped by hand
+   appears as aborted, with its reason.
+
+### The workbooks on the machine PC (step 11, by hand)
+
+Downloading a workbook writes nothing to the journal, so these steps need no machine state. Excel
+itself has not yet been run on the machine PC, so each step below is still to be done there.
+
+1. «📒 رویدادها»: «⬇ Excel (.xlsx)» downloads a file named `smt-events-<UTC>Z.xlsx`. Open it in
+   Excel. Row 1 is the note in Persian, row 2 the headers in bold, and the sheet reads from the
+   right: the Jalali date is the rightmost column, as in the page.
+2. Write a note with «✍ یادداشت» whose text starts with `=`, such as `=1+1`. Download the workbook
+   again: that cell shows `=1+1` as text, not `2`, and its formula bar shows an apostrophe in front.
+3. «🏭 تولید»: «⬇ Excel (.xlsx)» downloads `smt-production-<UTC>Z.xlsx`. Its first rows are the
+   three notes (the not-a-safety-function note, the production note and the day note), then the
+   headers, then one row per shift and a total row.
 
 ## How to test
 
@@ -2067,7 +2986,30 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
    of `v_stop` and `machine|stops`, and a reclassification gives the same; and lines written
    out of order count their enabled time once, with no clock jump or gap. Step 6 added: every
    metric the server counts has a Persian title in `USAGE_METRICS`, and `send_errors`'s says
-   the frames were not sent.
+   the frames were not sent. Step 8 added: every `Write-LauncherEvent` call in
+   `Launch-SMT-Studio.ps1` names its kind as a quoted constant, the kinds are exactly
+   `launcher.start`, `launcher.session_end` and `spool.close`, all registered with a Persian
+   title and none an E-stop kind; the launcher's journal comment and the one over its
+   window-close disarm, and the header of `scripts/test_launcher_journal.ps1`, carry the
+   statement with every residual, and so do the comments over `Stop-Started`, `Stop-Ours`, the
+   failed start and the default-browser branch, each saying what it does not do; each failed
+   start (`port_busy`, `server_exited`, `server_timeout`) says `start failed: <how>` in `msg`
+   and, after its `launcher.session_end`, runs `Stop-Started $started` (none for a busy port),
+   then writes `spool.close`, then shows its message box last, never using `Stop-Ours`; and
+   seven launcher sessions as the launcher writes them are read in: a disarm `ok` is `info`,
+   `timeout` and `error: ...` are warnings, a failed start (no disarm posted) is `info`, with
+   `start failed: <how>` as its `msg` and in its search text; `spool.close` closes a session at once with the launcher's pid
+   as the boot's; a launcher killed before its close is finished by the next launch and is the
+   only unclean one; no launcher session gets a `session.ended_armed` hint, a gap or a bad
+   line; and a reclassification gives the same severities. Step 11 added: every view's workbook
+   (`export_xlsx`) is a package whose seven parts parse and whose relationships and content types
+   resolve, and holds the CSV's rows cell for cell, with the note in row 1 and bold frozen headers
+   under each view's notes; the sheet is right to left; numbers are number cells; text Excel would
+   read as a formula is quoted text, and no part holds a formula; Persian is unchanged in
+   sharedStrings; the styles are as written; the same rows give the same bytes; an unknown view
+   and a workbook over the row limit are refused; `write_xlsx` cuts, replaces and sanitises as
+   stated, refuses a sheet Excel cannot hold, and writes 5,000 rows whole; openpyxl, where it is
+   installed, reads every view cell for cell as the CSV.
 5. `node scripts/gen_jalali_fixture.js --check`: the committed `scripts/fixtures/jalali.json`
    still matches this node's `Intl` (needs a node with full ICU). Without `--check` it
    regenerates the fixture.
@@ -2270,3 +3212,216 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
       409) and none of them is spooled or quarantined;
     - a port taken by another program is listened on within seconds of coming free; on Linux, a
       restart on the same port right after a clean end listens at once.
+14. `pwsh -NoProfile -File scripts/test_launcher_journal.ps1` (step 8; on the PC
+    `%WINDIR%\SysWOW64\WindowsPowerShell\v1.0\powershell.exe -NoProfile -File scripts\test_launcher_journal.ps1`):
+    parses `Launch-SMT-Studio.ps1` and takes its real `Get-DataRoot`, `ConvertTo-LauncherArg`,
+    `Get-MonoMs`, `New-LauncherJournal`, `Write-LauncherEvent`, `Invoke-LogRotation`,
+    `Get-DisarmPostResult`, `Invoke-DisarmPost`, `Stop-Started` and `Open-ProcessHandle` out of
+    it without running its top level (no window; the only processes it starts and stops are its own sleepers), in a
+    temporary folder it removes, with every POST to a loopback port it opens itself. It checks:
+    - the source: it parses, has a UTF-8 BOM and uses nothing Windows PowerShell 5.1 lacks;
+      `Stop-Ours` matches `journal_service.py` as well; the logs are rotated after the leftovers
+      are stopped and before the first process starts; the journal service starts first (hidden,
+      `--data-root`, `--code-root`, `logs\journal.log` and `journal.err.log`) with no readiness
+      gate, then the camera service, then the server with `-DataRoot`; `launcher.start` follows
+      the three starts, before the wait for the server, with `python_found`, `data_root`,
+      `data_root_problem` and `pids`, and `$started` holds the three `Process` objects, each
+      start followed at once by `Open-ProcessHandle` on its object; the
+      launcher's spool is set up once the splash shows and before the first start;
+      `Write-LauncherEvent` opens its file as `FileStream(Append, Write, WriteThrough)`, writes,
+      calls `Flush($true)` in the try body and `Dispose()` in its finally, in that order (a test on
+      Linux cannot see durability, so this source check is the guard); the close is the disarm
+      POST (5 s), `launcher.session_end` with `disarm_post` and `ps_pid`, 500 ms, `Stop-Ours` and
+      `spool.close`, in that order, once; every `exit` is preceded by `launcher.session_end` and
+      `spool.close`; statement by statement, a busy port writes `launcher.session_end`, then
+      `spool.close`, then its message box, then exits, stopping nothing, and `server_exited` and
+      `server_timeout` each write `launcher.session_end`, then run `Stop-Started $started`, then
+      write `spool.close` with what it stopped, then show the box, then exit, with no
+      `Stop-Ours` there; each failed start's `msg` is `start failed: <how>`; `Stop-Ours` is called
+      only for the leftovers and at the close; every kind is a registered constant (through
+      `journal_store.py --dump-kinds`), none an E-stop kind; the clock is one `Stopwatch` read
+      only by `Get-MonoMs`; the comments over the journal, `Stop-Started`, `Stop-Ours`, the
+      failed start, the window-close disarm and the default-browser branch each carry every
+      residual and say what they do not do;
+    - `Get-DataRoot`: `<code folder>/data`, no doubled separator, a blank `SMT_DATA_ROOT`
+      ignored, one honoured and trimmed, a relative one taken from the code folder, a relative
+      and a rooted one with `..` made full paths, a value `GetFullPath` refuses giving
+      `<code folder>/data` with the reason (and raising nothing without a dictionary for it),
+      and the spool written under it and nothing under the code folder;
+    - nine awkward paths (spaces, quotes, trailing backslashes, a drive root, Persian, empty)
+      quoted by `ConvertTo-LauncherArg` reach a real program's argv unchanged;
+    - `Write-LauncherEvent`: a no-op without a journal and nothing on the pipeline; one file
+      `launcher-<utc>-<boot>.jsonl`, UTF-8 without a BOM, LF only; 19 lines with `seq`
+      contiguous; `t` Gregorian under fa-IR and the instant of `t_ms`; `mono_ms` from
+      `Get-MonoMs`, null without a clock; Persian, nested data and a bare value read back in
+      PowerShell and in Python; the lines pass `--check-spool`; a torn fragment stays on its own
+      line; a line over 1 MB and data that is not JSON become a note; a folder that cannot be
+      written raises nothing, keeps the error and spends the number, so `--check-spool` reports
+      the gap;
+    - the store reads 12 such lines with no bad line, gap or clock jump: `ok` is `info`,
+      `timeout` and `error: ...` are warnings, a failed start is `info` with
+      `start failed: server_exited` as its `msg` and in its search text, `spool.close` closes
+      every session and none is unclean;
+    - `Invoke-LogRotation`: the non-empty logs move to `logs\old` named by their last write
+      (UTC), a taken name getting `-1`, with their content, over nothing; an empty log stays; 36
+      old server logs become the 30 newest; every other file in `logs\` and `logs\old` is
+      untouched byte for byte; a second run moves and removes nothing; names of one second order
+      by their suffix; a `logs\old` that cannot be made, and a `logs` that does not exist, raise
+      nothing;
+    - the disarm result: a `TimeoutException`, PowerShell 7's `TaskCanceledException` (with or
+      without a `TimeoutException` inside) and 5.1's `WebException` with status `Timeout` are
+      `timeout`; a 500 is `error: <msg>` on one line, cut to 300 characters; a loopback server
+      that answers 200 gives `ok` for a `POST /api/arm?on=0`, one that answers 500 `error: ...`,
+      one that never answers `timeout` after the time given, and a port nobody listens on
+      `error: ...`;
+    - `Stop-Started`, against sleepers of the running PowerShell whose command lines both name
+      a code folder and `journal_service.py` (so `Stop-Ours` would match both): it kills only the
+      one it is given and lists it as {`pid`, `what`}, leaves the other running, skips a `$null`
+      entry, a process not started and one that has exited, lists nothing twice, and writes
+      nothing else to the pipeline; an object from `GetProcessById` (what 5.1's `Start-Process`
+      hands back) holds no handle until `Open-ProcessHandle` makes it keep one, after which
+      `Stop-Started` kills through it; for a process already gone neither raises and nothing is
+      listed.
+    Run against the launcher before step 8, it fails 34 of its 38 source checks, then says the
+    functions are missing and stops there with `failures: 35`. Each of these mutations of the
+    launcher is caught by at least one check: `WriteThrough` turned to `None` with `Flush($true)`
+    removed; the failed starts stopping nothing; the failed starts back on `Stop-Ours`; the
+    silent server's stop after its message box; `Kill()` removed from `Stop-Started`; an exited
+    process listed; a residual dropped from the default-browser comment; a rooted
+    `SMT_DATA_ROOT` left as given; a failed start's `msg` dropped; the spool set up before the
+    splash; the fallback passing the raw value on; a busy port's box before its `spool.close`;
+    `Open-ProcessHandle` not reading `.Handle`; the server's start not followed by it.
+    From the builder's first round: the 500 ms wait removed, the journal service left out of
+    `Stop-Ours`, `-DataRoot` dropped, a seq not spent on a failed write, rotation keeping
+    everything, no newline guard, a rotated log overwriting another, and a bare
+    `TaskCanceledException` read as an error. An error no check expected (a file a broken
+    launcher did not write) is printed as a `FAIL` line and counted, so the run still ends with
+    its `failures: N` line.
+15. `node scripts/test_page_journal.mjs` (step 9; run by `scripts/run_ps_tests.ps1` with the other
+    page tests): runs the page's whole inline script, `boot()` included, in node vm contexts with
+    fake timers and a fake DOM, against a stand-in for the server on localhost:8080 (every answer
+    a status whose `journal` block a section sets), nothing on localhost:8082, and on
+    localhost:8083 a stub of the journal service or, in its last section, the real
+    `journal_service.py` on 127.0.0.1 with an ephemeral port and a temporary data folder it
+    removes. Python (`SMT_PYTHON`, `C:\Python314\python.exe`, `python3` or `python`) gives the texts
+    to match; without one, those parts print `SKIP`. It checks:
+    - the markup: one inline script that parses; `JOURNAL` next to `CAM`; the seven views in the
+      plan's order and labels, only the events view shown at first; `NOTE_FA` verbatim in the
+      events view; the ranges, the search, the CSV link, «✍ یادداشت» and «بیشتر…»; the two chips
+      hidden at first, and `[hidden]` winning over `.badge`; the banners saying they disable
+      nothing; no `data-motion` and no motion handler in tab 9 or the chips; the photos view
+      holding the evidence grid with `calibration` in both filters; the health view's backup
+      button, folder and four restore steps; the residuals over the chips, the tab and the
+      script section;
+    - the script section: every `${...}` is `esc(...)`, `JOURNAL` or an `...Html` value; no `fetch()` of its own, one `serverFetch` into `journalInflight`, always to `${JOURNAL}`; nothing disabled and no motion, ARM or STOP control touched; no
+      machine address or server port; `setTab` handing tab 9 to `journalViewShown`; `EV_KIND_FA`
+      and `EV_OUTCOME_FA` with «کالیبراسیون»;
+    - `faDateTime`: 2026-10-19T00:07:31Z is `1405/07/27 03:37` (and `03:37:31` with seconds), by
+      Intl and by the arithmetic; Tehran midnight is 00:00 and Nowruz turns the year; every day of
+      `scripts/fixtures/jalali.json` both ways; a value that is no instant is «—»;
+    - the texts: every warning code of `journal_store.py --dump-kinds` has the page's Persian,
+      word for word, as have `journal_service.SERVICE_WARNINGS` and `REFUSAL_FA` (and the page has
+      no refusal the service lacks); every category has a chip, in order; every warning the
+      service fills (with `$&`, brackets and a backslash among the values) reads back to the
+      service's text; `mirror_missing` `unset` shows `mirror_unset`; a changed disk threshold is
+      shown as sent; the page's own codes say what clears them; an unknown code shows
+      `warning_unknown`; the note limits, subject ranges, default shifts and offset match the
+      service's; an `INFO` line counts the server's literal `Send-Refusal` messages
+      `translateRefusal` covers;
+    - the outbox: a note is stored with its uid, text, subject and time, posted at once as JSON
+      to 8083, kept and retried every 30 s with the same body while the service is down, kept on
+      a 503 and removed on the 200 that follows; 400, 404, 409 and 413 drop and count it and show
+      `outbox_refused`, never posted again; 408, 429, 500 and 503 keep it; «صفر کردن شمارش» clears
+      the counts; one uid is one item; three 5xx in a row end a pass and one does not hold the
+      rest back; one flush at a time, a hanging POST given up after 8 s; 510 items keep the 500
+      newest and count 10, in a red banner; a reloaded page posts what waits at once, oldest
+      first, the stored body byte for byte; storage that throws keeps the note in memory, shows
+      `storage_unavailable` and still delivers; an outbox that is not JSON is kept aside; a uid
+      without `crypto`; the form refuses an empty note, one over 4000 characters and a bad
+      subject;
+    - the header: hidden when all is well; the stop chip's count and title; a server journal
+      error opening the banners; «بستن», a new warning reopening them, the chip toggling them, a
+      cleared warning forgotten and reopening when it returns; drops dated from `log.gap`, asked
+      once, and «نامعلوم» without one; `journal_down`, `health_refused`, an unknown code, markup
+      escaped; `/api/health` three times in 30 s while visible, never while hidden, at once when
+      shown again, a hanging one given up after 8 s with never two in flight; the stop chip
+      opening today's stops in one request;
+    - the events view: opening tab 9 loads today once; newest first, today only; Jalali times;
+      titles from `/api/kinds`, a cause's title; stop, refusal and warning classes, «۶۰ ثانیهٔ قبل»
+      only on stops; a refusal's Persian with the server's text under it; markup escaped; the
+      status and range lines; «جزئیات»; the 60 s before a stop, every category, oldest first;
+      chips as repeated `cat`, in the list and the CSV link; an unknown chip ignored; the search
+      debounced and cut to 200; «دیروز», «۷ روز», «این شیفت» (and the night shift at 02:00),
+      «بازه…» with a bad and a good range; «بیشتر…» through 238 rows, each once; the 5 s refresh
+      while in sight, never hidden, on another tab or another view, a hanging request given up
+      with never two in flight, the error shown and cleared; a refused list in Persian; a
+      delivered note refreshing the list 400 ms later; the chips' labels from `/api/kinds`;
+    - the health view: the six figures with their values, the backup folder, the outbox; backup
+      now posted once, straight to the service, with its report, `backup_busy`, a failure's stages
+      and second copy, a second press posting nothing, a 180 s timeout; the photos view loading
+      the camera service's archive; every request to localhost 8080, 8082 or 8083 and none of the
+      journal's to the server's port;
+    - STOP and DISARM with the service hanging (three of its requests in flight, a note among
+      them) and with it down: each is posted to the server on 8080 at the same instant and
+      answered, STOP leaves the journal's requests alone, and the `journal_down` that follows shows
+      its banner and disables neither ARM nor the chips; `previous_session_armed` says it is a hint
+      from the record, not a measurement of drive state, and is urgent;
+    - against the real `journal_service.py`: the page reads its health, kinds and summary;
+      every warning it gives reads back to its text; the preflight for the page's POST from
+      `http://localhost:8080` is answered; a note goes through the outbox and comes back in the
+      list escaped, with its time; the same uid again stays one row; another body under it is
+      refused 409 and an empty one 400, both set aside; a refused GET's reason has Persian;
+      130 notes page through «بیشتر…» each once; the search finds 11; the CSV link's query
+      exports a CSV with its BOM; «۶۰ ثانیهٔ قبل»'s query is answered; «💾 پشتیبان‌گیری الان»
+      takes a verified backup; with the service stopped the page shows `journal_down` and keeps
+      a note, which it delivers at the next 30 s retry once the service is back.
+    Each of these mutations of the page is caught: an unescaped `${ev.msg}`; a flush that does
+    not yield first (the pass that cleared its own lock before it was set, a bug the test found);
+    a cap of 400; 408 and 429 made permanent; one word of `disk_low` changed; the health poll
+    running while hidden; a `.disabled` set on ARM; STOP made to wait for the outbox's flush
+    before its own request.
+16. Step 10 (run by items 4, 13 and 15): `scripts/test_page_journal.mjs` sections 11 to 18, and
+    the step-10 checks of section 10 against the real `journal_service.py`. Section 11, the
+    production view: the shift editor's defaults and its validation, a valid set sent at once
+    with a uid and no `t_ms`, a refusal shown with its reason and nothing queued, a save queued
+    while the service is down, and one that hangs for 8 s queued. Section 12, the maintenance
+    view: the counters and their escaping, «صفر کن» asked, a cancelled, empty and over-long
+    answer each recording nothing, and a reset sent as a marker through the outbox with its item,
+    metric, action and trimmed note. Section 13, the measurements: the table, the failed red and
+    the aborted amber, the trends from done rows, and the escaping. Section 14, the settings: the
+    history of each file, the download of a version, and the vision-calibration activations.
+    Section 15, the one-time move of `smtRepeatHist`: the uid from `when`, stable across reloads,
+    and the flag. Section 16, the repeat test's rig: a confirmed test that runs to the end writes
+    one `repeat_test` record with every trip's error and time; each abort (`move_refused`,
+    `marker_lost_after_trip`, `trip_not_stopped`, `exception`, `stop_before_start`,
+    `marker_not_seen`) writes its own reason; a STOP or Disarm at the first settle, at a settle after
+    a trip, or during a trip writes `stop_during_test`, with no move after it; a test refused before
+    it is confirmed writes none. Section 17, the wobble: four points give a done record with
+    `wobble_um`, two points a failed record without it; a STOP during a camera read, or before a
+    rotation, ends the sequence with no further rotation and no return to zero (`stop_during_test`);
+    an exception is recorded and the button comes back. Section 18, the runner: `run.start` once the
+    marks are read, the production record carrying the same `run_uid`, a cancelled `run.end` for a
+    stop, a paused run's `run.paused`, a resume with no new start, a replaced list's `replaced` end,
+    and `no_moves`; a STOP, pause or cancel during the last fiducial mark's read starts no run, which
+    is checked in `prepareRun`, in `journalRunBegin`, and in the real `readFiducials` (which stops
+    before the next mark); a global STOP during a run is recorded as `run.paused`, and ⏹ لغو then ends
+    it. Each of these mutations of the page is caught: the STOP checks in `readFiducials` (before a
+    mark, and after the last), `prepareRun`'s STOP count and its `runAbort` check, `journalRunBegin`'s
+    guard, the repeat test's `stop_during_test`, the wobble's STOP checks before a rotation and before
+    the return, its exception record and its button, `pauseAutoJob`'s `run.paused` record, the counters'
+    decimals, and the production refresh after a delivery.
+    Section 10 against the real service: the repeat and wobble rows read back, the shifts reach
+    the report as a saved setting, the reset appears as a maintenance event, and the move reaches
+    the service once.
+    `python3 -I scripts/test_journal_store.py`, section 22, on Python 3.8 and 3.13: the
+    measurement bodies as the page sends them are stored once each (a retried post is not a
+    second row), the kind filter, an unknown kind refused, `run.paused` writing no run row, and
+    the route-test report counting a completed run once and listing a cancelled one apart.
+17. Step 11 (run by items 4, 13 and 15): `scripts/test_journal_store.py` section 16b, which item 4
+    describes. `scripts/test_journal_service.py` section 8b: `export.csv?format=xlsx` is a zip served
+    with the workbook's MIME type, an `.xlsx` file name and the CORS expose header, whose first cell
+    is the note and whose sheet is right to left; no `format` is the CSV, and an empty one is a 400; an unknown
+    format, and `raw=1` with `format=xlsx`, are 400 `bad_request`; the events filters and a
+    production range reach the workbook. `scripts/test_page_journal.mjs`: the events and production
+    views carry «⬇ Excel (.xlsx)» with the CSV link's query and `format=xlsx`, and the real service
+    serves the events workbook for the search that the section runs, which is read back.

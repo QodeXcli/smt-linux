@@ -21,8 +21,10 @@ stopped. The previous_session_armed warning they check is a hint from the record
 measurement of drive state.
 """
 import atexit
+import csv
 import hashlib
 import http.client
+import io
 import json
 import os
 import re
@@ -36,6 +38,8 @@ import tempfile
 import threading
 import time
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 sys.path.insert(0, ROOT)
@@ -955,6 +959,62 @@ check("... raw=1 leaves the note out and keeps the BOM", st == 200 and b.startsw
       and js.NOTE_FA not in b.decode("utf-8"), b[:200])
 st, _, _, j = req(port, "GET", "/api/export.csv?view=nothing")
 check("... an unknown view is 400 bad_request", st == 400 and j["reason"] == "bad_request", j)
+
+# 8b. The same export as an Excel workbook: format=xlsx (journal_store.export_xlsx)
+st, hd, b, _ = req(port, "GET", "/api/export.csv?view=events&format=xlsx", origin=ALLOWED)
+check("8b. format=xlsx is the workbook: its MIME type, an .xlsx attachment, the CORS expose header, the note in row 1",
+      st == 200 and hd.get("content-type") == js.XLSX_MIME
+      and re.match(r'^attachment; filename="smt-events-\d{8}-\d{6}Z\.xlsx"$', hd.get("content-disposition", ""))
+      and hd.get("access-control-allow-origin") == ALLOWED
+      and hd.get("access-control-expose-headers") == "Content-Disposition", (st, hd))
+MAIN = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+wb_err = ""
+try:
+    z = zipfile.ZipFile(io.BytesIO(b))
+    sheet = ET.fromstring(z.read("xl/worksheets/sheet1.xml"))
+    sst = ["".join(t.text or "" for t in si.iter(MAIN + "t"))
+           for si in ET.fromstring(z.read("xl/sharedStrings.xml")).findall(MAIN + "si")]
+    first = sheet.find(MAIN + "sheetData").find(MAIN + "row").find(MAIN + "c")
+    wb_ok = (z.testzip() is None and sst[int(first.find(MAIN + "v").text)] == js.NOTE_FA
+             and sheet.find(MAIN + "sheetViews").find(MAIN + "sheetView").get("rightToLeft") == "1")
+except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, IndexError, AttributeError) as e:
+    wb_ok, wb_err = False, repr(e)
+check("... the body is a zip Excel can open: the note is the first cell, and the sheet is right to left",
+      st == 200 and wb_ok, wb_err)
+st, _, _, j = req(port, "GET", "/api/export.csv?view=events&format=")
+check("... an empty format is 400 bad_request: only csv and xlsx are formats, and only an absent one is the CSV",
+      st == 400 and j["reason"] == "bad_request" and "csv, xlsx" in j["error"], j)
+st, hd, b, _ = req(port, "GET", "/api/export.csv?view=events")
+check("... an absent format is the CSV, as before", st == 200 and hd.get("content-type") == "text/csv; charset=utf-8"
+      and b.startswith(b"\xef\xbb\xbf"))
+st, _, _, j = req(port, "GET", "/api/export.csv?view=events&format=pdf")
+check("... an unknown format is 400 bad_request, and the reason names the formats", st == 400 and j["reason"] == "bad_request"
+      and "csv, xlsx" in j["error"], j)
+st, _, _, j = req(port, "GET", "/api/export.csv?view=events&format=xlsx&raw=1")
+check("... raw=1 with format=xlsx is 400 bad_request: a workbook keeps its notes, so raw is refused, not ignored",
+      st == 400 and j["reason"] == "bad_request" and "raw" in j["error"], j)
+st, hd, b, _ = req(port, "GET", "/api/export.csv?view=events&format=xlsx&cat=stop&cat=refusal")
+st_c, _, bc, _ = req(port, "GET", "/api/export.csv?view=events&cat=stop&cat=refusal")
+st_all, _, ball, _ = req(port, "GET", "/api/export.csv?view=events&format=xlsx")
+
+
+def sheet_rows_of(body):
+    """How many rows the first sheet of a workbook has."""
+    sh = ET.fromstring(zipfile.ZipFile(io.BytesIO(body)).read("xl/worksheets/sheet1.xml"))
+    return len(sh.find(MAIN + "sheetData").findall(MAIN + "row"))
+
+
+csv_records = len(list(csv.reader(io.StringIO(bc.decode("utf-8-sig"), newline=""))))
+check("... the workbook takes the events filters, several categories included: as many rows as the CSV of the same query,"
+      " and fewer than the unfiltered workbook",
+      st == 200 and st_c == 200 and st_all == 200 and b.startswith(b"PK\x03\x04")
+      and sheet_rows_of(b) == csv_records and sheet_rows_of(b) < sheet_rows_of(ball),
+      (st, st_c, sheet_rows_of(b), csv_records, sheet_rows_of(ball)))
+st, _, _, j = req(port, "GET", "/api/export.csv?view=production&format=xlsx")
+check("... a production workbook without its range is 400 bad_request, as the CSV is", st == 400 and j["reason"] == "bad_request", j)
+st, hd, b, _ = req(port, "GET", "/api/export.csv?view=production&format=xlsx&from=2026-10-19&to=2026-10-20&group=shift")
+check("... with its range it is a workbook named .xlsx", st == 200 and b.startswith(b"PK\x03\x04")
+      and hd.get("content-disposition", "").endswith('.xlsx"'), (st, hd.get("content-disposition")))
 
 # 9. A second instance exits 3 and writes nothing
 def listing(root):

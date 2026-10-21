@@ -619,8 +619,12 @@ if ($doorTries.Count -eq 1) {
     Check ($dt.Body.Extent.Text -match '\$\(\$port \+ 1\)/stop' -and $dt.Body.Statements.Count -eq 1 -and $dt.CatchClauses.Count -ge 1) 'that try holds one POST to localhost:(port + 1)/stop, and has its own catch, so a failed POST cannot stop the rest'
     $disarmTries = @($lAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] -and $n.Body.Extent.Text -match 'api/arm\?on=0' }, $true))
     Check ($disarmTries.Count -eq 1 -and $dt.Extent.EndOffset -le $disarmTries[0].Extent.StartOffset) 'the door''s POST comes before the disarm, which is in a try of its own'
-    $waits = @($lAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -eq 'WaitForExit' }, $true))
-    Check ($waits.Count -ge 1 -and $waits[0].Extent.EndOffset -le $dt.Extent.StartOffset) 'the door''s POST is in the window-close step, after the browser has exited'
+    # Only the wait on the browser's process counts ($ui in the production-cycle launcher, $uiProc in the merged one). The merged
+    # launcher has another WaitForExit earlier in the file, inside Stop-Ours (the journal track's kill of a service, with a
+    # timeout); taking the first WaitForExit in the file compared the door's POST with that one, so a POST moved above the browser
+    # start still passed. There must be exactly one wait on the browser, and the POST must come after it.
+    $waits = @($lAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and $n.Member.Extent.Text -eq 'WaitForExit' -and $n.Expression.Extent.Text -match '^\$ui(Proc)?$' }, $true))
+    Check ($waits.Count -eq 1 -and $waits[0].Extent.EndOffset -le $dt.Extent.StartOffset) 'the door''s POST is in the window-close step, after the browser has exited'
 }
 
 # ---- 9l. the call sites, in the file's own syntax tree: the tick, Test-StopRequested, the top of the pass, the drain, the status route, shutdown

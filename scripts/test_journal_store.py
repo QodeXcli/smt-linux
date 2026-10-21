@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from datetime import datetime, timedelta, timezone
 
@@ -922,6 +923,46 @@ check("... rebuilds machine|stops to the same total, and is a no-op the second t
       and js.reclassify(conn) == 0)
 conn.close()
 
+# The head reset's refusal when this PC cannot hear the boards' reports on UDP 6666
+# (webui-server.ps1, Invoke-HeadInit; production-cycle plan step 8). A rule that names it is a
+# classifier change: a row stored before it reads refusal_other until CLASSIFIER_VERSION goes up
+# and reclassify() runs, which is what this checks.
+# Merge of the journal and production-cycle tracks: this block was written for the journal track's own cause for the same
+# condition, head_reports_unheard, a rule that covered the head reset's refusal alone. The one name kept is board_reports_unbound
+# (the production-cycle track's, whose rule also covers Reset, /api/head/z-home and the armed variant, and whose texts are tested
+# below under step 8), so the checks here moved to it: the same input, and the same expected classification, a refusal and a
+# warning. Neither name had shipped, so no stored row carries the old one; the block ends with a check that it is gone.
+HEAD_UNHEARD = ("The head reset cannot hear the boards' reports: UDP 6666 is not open on this PC "
+                "(Only one usage of each socket address is normally permitted). "
+                "Close the program that holds the port, then press Reset again.")
+check("the head reset's refusal for a held report port is board_reports_unbound, a refusal and a warning",
+      js.classify_refusal(HEAD_UNHEARD) == "board_reports_unbound"
+      and js.CAUSE_INFO["board_reports_unbound"][:2] == ("refusal", "warning"), js.classify_refusal(HEAD_UNHEARD))
+root = new_root("head-unheard")
+conn = opened(root)
+U = "e" * 32
+spool_file(root, "ps-20261019T060000Z-" + U + ".jsonl",
+           line("ps", U, 1, "server.start", T0, data={"pid": 9}),
+           line("ps", U, 2, "refusal", T0 + 1000, msg=HEAD_UNHEARD, route="/api/head/z-home", req=3))
+drain(conn, root)
+check("... stored as a refusal with that cause and the warning severity",
+      conn.execute("SELECT category, cause, severity FROM event WHERE kind='refusal' AND boot=?", (U,)).fetchone()
+      == ("refusal", "board_reports_unbound", "warning"))
+conn.execute("UPDATE event SET cause='refusal_other', severity='notice' WHERE kind='refusal' AND boot=?", (U,))
+conn.execute("UPDATE meta SET value='5' WHERE key='classifier_version'")
+check("... a row stored under version 5 reads refusal_other, and the version bump re-classifies it",
+      js.reclassify(conn) == 1
+      and conn.execute("SELECT cause, severity FROM event WHERE kind='refusal' AND boot=?", (U,)).fetchone()
+      == ("board_reports_unbound", "warning"))
+# The journal track's name is gone from the store: not a cause, not a rule, and no stored row carries it.
+check("... and the journal track's head_reports_unheard is not a cause or a rule any more (one name, board_reports_unbound)",
+      "head_reports_unheard" not in js.CAUSE_INFO and not [c for c in (r[0] for r in js.REFUSAL_RULES) if c == "head_reports_unheard"]
+      and one(conn, "SELECT COUNT(*) FROM event WHERE cause='head_reports_unheard'") == 0
+      and sum(1 for c, _, _, _ in js.CAUSES if c == "board_reports_unbound") == 1
+      and sum(1 for c, _ in js.REFUSAL_RULES if c == "board_reports_unbound") == 1,
+      [r for r in js.REFUSAL_RULES if "unheard" in r[0]])
+conn.close()
+
 # One STOP pressed during a homing cycle: the homing watch's software stop, then the homing
 # route's own safe state for the same press, which the server marks follows_stop. One stop.
 root = new_root("follows-stop")
@@ -951,6 +992,35 @@ check("... and a reclassification gives the same severities and the same machine
       conn.execute("SELECT seq, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (G,)).fetchall() == rows
       and one(conn, "SELECT total FROM v_usage WHERE item='machine' AND metric='stops'") == 2)
 conn.close()
+
+# Merge of the journal track into the production-cycle track: what a STOP through the second stop door (cause sentinel_stop, route
+# /stop, request 0) does to the stop count. It is pinned as the state of the record TODAY, for two cases the merge makes visible,
+# and it is an open decision for the owner (docs/JOURNAL.md merge note "the stop count", docs/SAFETY-RESIDUALS.md 2026-10-21 merge
+# entry). Whoever settles it changes these expectations together with the rule, in the same commit; until then they say what is true.
+#   (1) The launcher's window close POSTs a STOP to the door and then disarms: the door's STOP is a stop row, the disarm
+#       (operator_disarm, an info row) is none. So an ordinary close of the window counts one stop, armed or not; the journal
+#       track's own close (the disarm alone) counted none. (2) A STOP the page sends while the door listens is the door's carry-out
+#       and /api/stop's own: two stop rows for one press.
+for name, rows_, want in (
+        ("window-close", [("safe_state", "Software STOP", {"cause": "sentinel_stop", "follows_stop": False}, "/stop", 0),
+                          ("stop.software", "Software STOP: stop frames sent, none acknowledged.", {"via": "sentinel", "path": "/stop"}, "/stop", 0),
+                          ("safe_state", "Operator disarmed", {"cause": "operator_disarm", "follows_stop": False}, "/api/arm", 5)], 1),
+        ("press-with-door", [("safe_state", "Software STOP", {"cause": "sentinel_stop", "follows_stop": False}, "/stop", 0),
+                             ("stop.software", "Software STOP: stop frames sent, none acknowledged.", {"via": "sentinel", "path": "/stop"}, "/stop", 0),
+                             ("safe_state", "Software STOP", {"cause": "software_stop", "follows_stop": False}, "/api/stop", 12),
+                             ("stop.software", "Software STOP: stop frames sent, none acknowledged.", {"via": "api/stop", "path": "/api/stop"}, "/api/stop", 12)], 2),
+        ("disarm-only", [("safe_state", "Operator disarmed", {"cause": "operator_disarm", "follows_stop": False}, "/api/arm", 5)], 0)):
+    root = new_root("door-count-" + name)
+    conn = opened(root)
+    G = "g" * 32
+    spool_file(root, "ps-20261019T050000Z-" + G + ".jsonl",
+               *[line("ps", G, i, k_, T0 + i, msg=m_, data=d_, route=route_, req=req_) for i, (k_, m_, d_, route_, req_) in enumerate(rows_, 1)])
+    drain(conn, root)
+    got_v = one(conn, "SELECT COUNT(*) FROM v_stop")
+    got_u = (conn.execute("SELECT total FROM v_usage WHERE item='machine' AND metric='stops'").fetchone() or [0])[0]
+    check("the stop count, " + name + ": v_stop and machine|stops are both " + str(want) + " (open decision: docs/JOURNAL.md, the stop count)",
+          got_v == want and got_u == want, (got_v, got_u))
+    conn.close()
 
 # data.cause (production-cycle plan step 5): the server names its safe state's cause, and the
 # store prefers it to the rules; an absent, unknown, refusal or 'other' cause leaves the rules.
@@ -988,9 +1058,14 @@ js.reclassify(conn)
 # step 9 (the two board-restart refusals, head_rebooted and gantry_board_restarted) made it 9; production-cycle step 12
 # (zmc_refused, stop_pending and stop_halted, and the move_timeout text) made it 10; step 15 (the cycle_data rule, the
 # first refusal rule, for the cycle-data routes) made it 12 (step 13 made it 11).
+# Merging the journal track (whose head_reports_unheard rule had made it 6) into this one removed that rule and its cause, because
+# the same condition is board_reports_unbound, and made it 13: above both sides' values, so a database stored under either
+# re-classifies on its next start.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
-      and js.CLASSIFIER_VERSION == 12)
+      # 13, not 12: see the comment above. The merge of the journal and production-cycle tracks removed the journal track's
+      # head_reports_unheard rule (its version 6), so the version had to end above both sides.
+      and js.CLASSIFIER_VERSION == 13)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1070,7 +1145,8 @@ changed8 = js.reclassify(conn)
 check("... and a reclassification from version 5 applies the new rule to rows stored as refusal_other",
       changed8 >= 3 and conn.execute("SELECT seq, kind, category, cause, severity, subject, fault_code FROM event WHERE boot=? ORDER BY seq",
                                      (R8,)).fetchall() == rows8
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "12", changed8)  # step 15: CLASSIFIER_VERSION 12
+      # "13", not "12": the merge of the journal and production-cycle tracks made CLASSIFIER_VERSION 13 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "13", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -1847,6 +1923,332 @@ conn.close()
 pconn.close()
 
 # ==========================================================================================
+# 16b. Excel (.xlsx) export: a package whose parts parse and whose relationships resolve; the
+# CSV's rows, cell for cell; the note in row 1 and bold, frozen headers; right to left; numbers
+# as number cells; text Excel would read as a formula kept as quoted text, with no formula in any
+# part; the Persian round-trip; the limits; and the same bytes twice. Standard library only.
+# openpyxl, where it is installed, reads the same bytes as an independent check.
+# ==========================================================================================
+XNS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+XREL = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+XPKG = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+XCT = "{http://schemas.openxmlformats.org/package/2006/content-types}"
+XLSX_PARTS = {"[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels",
+              "xl/worksheets/sheet1.xml", "xl/styles.xml", "xl/sharedStrings.xml"}
+NUMBER_RX = re.compile(r"^-?[0-9]+(\.[0-9]+)?([eE][+-]?[0-9]+)?$")    # ASCII only; repr writes 1e-05 too
+
+
+def csv_number(c):
+    """Whether a CSV cell is a number cell: a number the CSV writes raw, except an integer Excel
+    cannot hold exactly, which is text in the workbook, unquoted (see _xlsx_cell)."""
+    if not NUMBER_RX.match(c):
+        return False
+    return "." in c or "e" in c.lower() or abs(int(c)) <= js.XLSX_EXACT_INT
+
+
+def xcol(ref):
+    """'AB12' is column 27, counted from 0."""
+    n = 0
+    for ch in re.match(r"[A-Z]+", ref).group(0):
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def xparts(b):
+    z = zipfile.ZipFile(io.BytesIO(b))
+    return {n: z.read(n) for n in z.namelist()}
+
+
+def xstrings(parts):
+    return ["".join(t.text or "" for t in si.iter(XNS + "t"))
+            for si in ET.fromstring(parts["xl/sharedStrings.xml"]).findall(XNS + "si")]
+
+
+def xsheet(b):
+    """(the row numbers as written, the rows) of the first sheet. A row maps a column index to
+    (kind, text, style): kind 's' for a shared string, 'n' for a number, as the sheet writes it."""
+    p = xparts(b)
+    sst = xstrings(p)
+    nums, rows = [], []
+    for row in ET.fromstring(p["xl/worksheets/sheet1.xml"]).find(XNS + "sheetData").findall(XNS + "row"):
+        nums.append(int(row.get("r")))
+        cells = {}
+        for c in row.findall(XNS + "c"):
+            v = c.find(XNS + "v")
+            style = int(c.get("s", "0"))
+            if c.get("t") == "s":
+                cells[xcol(c.get("r"))] = ("s", sst[int(v.text)], style)
+            else:
+                cells[xcol(c.get("r"))] = ("n", v.text, style)
+        rows.append(cells)
+    return nums, rows
+
+
+def xpane(b):
+    sv = ET.fromstring(xparts(b)["xl/worksheets/sheet1.xml"]).find(XNS + "sheetViews").find(XNS + "sheetView")
+    return sv, sv.find(XNS + "pane")
+
+
+def package_problems(b):
+    """Why b is not a package Excel can take, as a list; empty when it is one."""
+    try:
+        z = zipfile.ZipFile(io.BytesIO(b))
+        if z.testzip() is not None:
+            return ["a zip entry fails its CRC"]
+        names = z.namelist()
+        if names[0] != "[Content_Types].xml" or set(names) != XLSX_PARTS or len(names) != len(XLSX_PARTS):
+            return ["parts: %s" % names]
+        p = {n: z.read(n) for n in names}
+    except zipfile.BadZipFile as e:
+        return ["not a zip: %s" % e]
+    try:
+        roots = {n: ET.fromstring(x) for n, x in p.items()}
+    except ET.ParseError as e:
+        return ["a part does not parse: %s" % e]
+    problems = []
+    overrides = {o.get("PartName") for o in roots["[Content_Types].xml"].findall(XCT + "Override")}
+    if overrides != {"/" + n for n in XLSX_PARTS if n.startswith("xl/") and not n.startswith("xl/_rels/")}:
+        problems.append("content type overrides: %s" % sorted(overrides))
+
+    def rels(part):
+        return {r.get("Id"): (r.get("Type").rsplit("/", 1)[1], r.get("Target"))
+                for r in roots[part].findall(XPKG + "Relationship")}
+    if rels("_rels/.rels") != {"rId1": ("officeDocument", "xl/workbook.xml")}:
+        problems.append("package relationships: %s" % rels("_rels/.rels"))
+    wb_rels = rels("xl/_rels/workbook.xml.rels")
+    if wb_rels != {"rId1": ("worksheet", "worksheets/sheet1.xml"), "rId2": ("styles", "styles.xml"),
+                   "rId3": ("sharedStrings", "sharedStrings.xml")}:
+        problems.append("workbook relationships: %s" % wb_rels)
+    sheet = roots["xl/workbook.xml"].find(XNS + "sheets").find(XNS + "sheet")
+    if wb_rels.get(sheet.get(XREL + "id"), ("", ""))[0] != "worksheet":
+        problems.append("the sheet's relationship is missing")
+    return problems
+
+
+def cells_against_csv(grid, crows):
+    """The workbook against the CSV, cell for cell: a list of the differences, empty when there are
+    none. A quoted cell is the CSV's cell less its apostrophe, any other cell is the CSV's text, a
+    number cell is a CSV number and every CSV number is a number cell, and a text is quoted exactly
+    when Excel would read it as a formula: a text the CSV writes raw as a number (an integer beyond
+    15 digits) is text, not a formula, and is not quoted."""
+    nums, xrows = grid
+    bad = []
+    if nums != list(range(1, len(crows) + 1)):
+        bad.append(("row numbers", nums[:4], len(crows)))
+    if len(xrows) != len(crows):
+        bad.append(("row count", len(xrows), len(crows)))
+    for i, (cr, xr) in enumerate(zip(crows, xrows), 1):
+        for j in range(max([len(cr)] + [k + 1 for k in xr])):
+            c = cr[j] if j < len(cr) else ""
+            kind, text, style = xr.get(j, (None, "", 0))
+            quoted = bool(style & 2)
+            if ("'" + text if quoted else text) != c:
+                bad.append(("text", i, j, c[:40], text[:40]))
+            if (kind == "n") != csv_number(c):
+                bad.append(("number", i, j, c[:40]))
+            # the CSV writes a number raw, never with an apostrophe, so a text that it writes raw is not quoted
+            if kind == "s" and (text.startswith(js._FORMULA_START) and not NUMBER_RX.match(c)) != quoted:
+                bad.append(("quote", i, j, text[:40]))
+    return bad
+
+
+def grid_of_openpyxl(ws):
+    """The same grid as xsheet, read by openpyxl."""
+    nums, rows = [], []
+    for r in ws.iter_rows():
+        nums.append(r[0].row)
+        cells = {}
+        for c in r:
+            v = c.value
+            style = 2 if c.quotePrefix else 0
+            if v is None:
+                continue
+            if isinstance(v, bool):
+                cells[c.column - 1] = ("n", "1" if v else "0", style)
+            elif isinstance(v, (int, float)):
+                cells[c.column - 1] = ("n", str(v), style)
+            else:
+                cells[c.column - 1] = ("s", str(v), style)
+        rows.append(cells)
+    return nums, rows
+
+
+ev_ro = js.read_only_connection(qdb)
+pro_ro = js.read_only_connection(os.path.join(proot, "smt.db"))
+prm_ro = js.read_only_connection(os.path.join(prmroot, "smt.db"))
+ev_x = js.export_xlsx(ev_ro, "events")
+ev_crows = csv_rows(js.export_csv(ev_ro, "events"))
+ev_nums, ev_rows = xsheet(ev_x)
+hdr = next(r for r in ev_crows if "UTC" in r)
+check("the workbook is a well-formed package: a zip of seven parts, each parsing, whose relationships and content types resolve",
+      package_problems(ev_x) == [], package_problems(ev_x))
+sv, pane = xpane(ev_x)
+check("the sheet is right to left, with the note and the headers frozen above the rows, and the headers in row 2",
+      sv.get("rightToLeft") == "1" and pane is not None and pane.get("ySplit") == "2" and pane.get("topLeftCell") == "A3"
+      and pane.get("state") == "frozen", (sv.attrib, None if pane is None else pane.attrib))
+check("row 1 is the not-a-safety-function note, and row 2 is the CSV's header, in bold",
+      ev_rows[0] == {0: ("s", js.NOTE_FA, 0)} and ev_nums[:2] == [1, 2]
+      and [ev_rows[1][j][1] for j in range(len(hdr))] == hdr and all(ev_rows[1][j][2] & 1 for j in range(len(hdr))))
+diffs = cells_against_csv((ev_nums, ev_rows), ev_crows)
+check("the workbook has the CSV's rows and cells, one for one (%d rows, %d columns)" % (len(ev_crows), len(hdr)),
+      not diffs, diffs[:5])
+pr_row = ev_rows[next(i for i, r in enumerate(ev_rows) if r.get(hdr.index("پیام سرور")) == ("s", PERSIAN, 0))]
+stop_row = ev_rows[next(i for i, r in enumerate(ev_rows) if r.get(hdr.index("نوع")) == ("s", "stop.software", 0))]
+check("numbers are number cells: X -1.5, Y 451.25, the id and the sequence, and the fault code 902 of a stop",
+      pr_row[hdr.index("X (mm)")] == ("n", "-1.5", 0) and pr_row[hdr.index("Y (mm)")] == ("n", "451.25", 0)
+      and pr_row[hdr.index("شناسه")][0] == "n" and pr_row[hdr.index("شماره")] == ("n", "7", 0)
+      and stop_row[hdr.index("کد خطا")] == ("n", "902", 0))
+xstr = xstrings(xparts(ev_x))
+check("Persian survives the workbook: the note and the note row's text are in sharedStrings unchanged, with their ZWNJ",
+      js.NOTE_FA in xstr and PERSIAN in xstr and any("‌" in s for s in xstr))
+texts = {txt: style for r in ev_rows for (kind, txt, style) in r.values() if kind == "s"}
+no_f = not any(e.tag == XNS + "f" for e in ET.fromstring(xparts(ev_x)["xl/worksheets/sheet1.xml"]).iter())
+check("text Excel would read as a formula is stored as text with quotePrefix, and no part holds a formula",
+      all(texts.get(f, 0) & 2 for f in FORMULAS[:-1]) and not texts.get("plain text", 0) & 2 and no_f,
+      {f: texts.get(f) for f in FORMULAS})
+sx = ET.fromstring(xparts(ev_x)["xl/styles.xml"])
+xfs, fonts = sx.find(XNS + "cellXfs").findall(XNS + "xf"), sx.find(XNS + "fonts").findall(XNS + "font")
+check("the styles: four cell formats, quotePrefix on the two text formats, bold on the two header formats",
+      len(xfs) == 4 and [x.get("quotePrefix") for x in xfs] == [None, None, "1", "1"]
+      and [x.get("fontId") for x in xfs] == ["0", "1", "0", "1"]
+      and fonts[1].find(XNS + "b") is not None and fonts[0].find(XNS + "b") is None)
+check("the same rows give the same bytes, every time, and every part carries the one fixed time (1980-01-01 00:00)",
+      js.export_xlsx(ev_ro, "events") == ev_x
+      and all(i.date_time == (1980, 1, 1, 0, 0, 0) for i in zipfile.ZipFile(io.BytesIO(ev_x)).infolist()))
+xr_split = js.read_export(ev_ro, "events")
+try:
+    js.read_export(ev_ro, "nothing")
+    unknown_view_refused = False
+except ValueError:
+    unknown_view_refused = True
+check("the workbook from read_export and xlsx_of is the one export_xlsx writes, and an unknown view is still a ValueError",
+      js.xlsx_of("events", *xr_split) == ev_x and unknown_view_refused)
+
+views = [("events", ev_ro, {}), ("events", ev_ro, {"cat": "stop"}), ("events", ev_ro, {"kind": "note"}),
+         ("runs", ev_ro, {}), ("usage", ev_ro, {}), ("measurements", ev_ro, {}),
+         ("params", prm_ro, {"file": "nozzle-calibration.json"}),
+         ("production", pro_ro, {"from": "2026-10-19", "to": "2026-10-19", "group": "shift"}),
+         ("production", pro_ro, {"from": "2026-10-19", "to": "2026-10-20", "group": "day", "kind": "route_test"})]
+view_bad = {}
+for view, c, flt in views:
+    bx, bc = js.export_xlsx(c, view, flt), js.export_csv(c, view, flt)
+    crows = csv_rows(bc)
+    hi = next(i for i, r in enumerate(crows) if "UTC" in r)
+    sheet_rows, pane_v = xsheet(bx), xpane(bx)[1]
+    bad = cells_against_csv(sheet_rows, crows) + package_problems(bx)
+    if not all(s & 1 for (_, _, s) in sheet_rows[1][hi].values()) or pane_v.get("ySplit") != str(hi + 1):
+        bad.append(("header", hi))
+    if bad:
+        view_bad["%s %s" % (view, sorted(flt.items()))] = bad[:3]
+check("every view's workbook has its CSV's rows, cell for cell, a bold header under its notes, and is a valid package (%s)"
+      % ", ".join(js.CSV_VIEWS), not view_bad and set(v for v, _, _ in views) == set(js.CSV_VIEWS), view_bad)
+try:
+    import openpyxl
+except ImportError:
+    openpyxl = None
+if openpyxl is None:
+    print("SKIP openpyxl is not installed for this interpreter: the independent read is not run here")
+else:
+    bad_o = {}
+    for view, c, flt in views:
+        bx, bc = js.export_xlsx(c, view, flt), js.export_csv(c, view, flt)
+        crows = csv_rows(bc)
+        hi = next(i for i, r in enumerate(crows) if "UTC" in r)
+        ws = openpyxl.load_workbook(io.BytesIO(bx)).worksheets[0]
+        d = cells_against_csv(grid_of_openpyxl(ws), crows)
+        if d or not ws.sheet_view.rightToLeft or ws.freeze_panes != "A%d" % (hi + 2):
+            bad_o["%s %s" % (view, sorted(flt.items()))] = d[:3] or ws.freeze_panes
+    check("openpyxl, an independent reader, reads every view cell for cell as the CSV, right to left, frozen under its header",
+          not bad_o, bad_o)
+bad = 0
+for view, flt in (("everything", {}), ("events", {"from_ms": "x"})):
+    try:
+        js.export_xlsx(ev_ro, view, flt)
+    except ValueError:
+        bad += 1
+saved_max = js.EXPORT_MAX_ROWS
+js.EXPORT_MAX_ROWS = 3
+try:
+    js.export_xlsx(ev_ro, "events")
+    too_many = False
+except js.TooManyRows:
+    too_many = True
+finally:
+    js.EXPORT_MAX_ROWS = saved_max
+check("an unknown view or filter is a ValueError, and a workbook over EXPORT_MAX_ROWS is refused, never cut",
+      bad == 2 and too_many)
+
+wx_rows = [["=x", "x" * 40_000, "a\rb", "c\x0bd\ud800e", -3, True, None, float("nan"), 0.1, -0.05, 10 ** 20, 7]]
+wx = js.write_xlsx(wx_rows, ["h"] * 12, "title", sheet_name="a:b/c?d\\e[f]")
+wn, wr = xsheet(wx)
+body_w = wr[2]
+check("write_xlsx: a formula-like text is quoted, a long text is cut at the CSV's cut with the ellipsis, a CR survives, and"
+      " XML's illegal characters become U+FFFD",
+      wn == [1, 2, 3] and wr[0] == {0: ("s", "title", 0)} and body_w[0] == ("s", "=x", 2)
+      and len(body_w[1][1]) == js.EXCEL_CELL_CHARS + 1 and body_w[1][1].endswith("…") and body_w[1][2] == 0
+      and body_w[2] == ("s", "a\rb", 0) and body_w[3] == ("s", "c�d�e", 0)
+      and body_w[4] == ("n", "-3", 0) and body_w[5] == ("n", "1", 0) and body_w[8] == ("n", "0.1", 0)
+      and body_w[9] == ("n", "-0.05", 0) and body_w[10] == ("s", "100000000000000000000", 0)
+      and body_w[11] == ("n", "7", 0) and 6 not in body_w and 7 not in body_w,
+      {k: body_w.get(k) for k in range(12)})
+check("write_xlsx: an empty or absent value is no cell, and a text that is empty is no cell either",
+      6 not in body_w and js._xlsx_cell("") is None and js._xlsx_cell(None) is None and js._xlsx_cell(float("inf")) is None)
+ASTRAL = "\U0001F600"
+
+
+def units16(s):
+    """A text's length in UTF-16 code units, which is how Excel counts the characters of a cell."""
+    return len(s.encode("utf-16-le")) // 2
+
+
+astral_sheet = xsheet(js.write_xlsx([[ASTRAL * 40_000, "x" * 31_999 + ASTRAL * 5]], ["h"], "t"))[1][2]
+check("a text Excel counts in UTF-16 units is cut at 32,000 units, never inside a character, and ends in the ellipsis",
+      astral_sheet[0] == ("s", ASTRAL * 16_000 + "…", 0) and units16(astral_sheet[0][1]) == js.EXCEL_CELL_CHARS + 1
+      and astral_sheet[1] == ("s", "x" * 31_999 + "…", 0) and units16(astral_sheet[1][1]) <= js.EXCEL_CELL_CHARS,
+      {k: (units16(v[1]), v[1][-1:]) for k, v in astral_sheet.items()})
+check("... and the CSV cuts the same way; a text of exactly the limit in units is kept whole, one unit over is cut",
+      js.csv_cell(ASTRAL * 40_000) == ASTRAL * 16_000 + "…" and js.csv_cell(ASTRAL * 16_000) == ASTRAL * 16_000
+      and js._excel_cut("x" * 32_000) == "x" * 32_000 and js._excel_cut("x" * 32_001) == "x" * 32_000 + "…")
+par_rows = [[1e-05, 1e+16, -10 ** 20, 10 ** 20, -0.05, True, "=x", "-y", 12]]
+par_csv = [["t"], ["a"] * 9] + [[js.csv_cell(v) for v in row] for row in par_rows]
+par_bad = cells_against_csv(xsheet(js.write_xlsx(par_rows, ["a"] * 9, "t")), par_csv)
+check("the workbook and the CSV agree cell for cell on exponent floats, integers beyond 15 digits (text, unquoted, either"
+      " sign), and formula-like text",
+      not par_bad, par_bad)
+wname = ET.fromstring(xparts(wx)["xl/workbook.xml"]).find(XNS + "sheets").find(XNS + "sheet").get("name")
+check("sheet names: forbidden characters become '-', at most 31 characters, and an empty name gets the default",
+      wname == "a-b-c-d-e-f-" and len(js._sheet_name("ص" * 50)) == 31 and js._sheet_name("'x'") == "x"
+      and js._sheet_name("") == js.XLSX_SHEET_DEFAULT)
+hw = js.write_xlsx([], ["=h1", "plain"], "t")
+check("a header that starts with a formula character is quoted and bold, and an empty sheet is a valid package",
+      xsheet(hw)[1][1] == {0: ("s", "=h1", 3), 1: ("s", "plain", 1)} and package_problems(hw) == []
+      and xpane(hw)[1].get("ySplit") == "2" and xpane(hw)[1].get("topLeftCell") == "A3")
+try:
+    js.write_xlsx([], ["c"] * (js.XLSX_MAX_COLS + 1), "t")
+    too_wide = False
+except ValueError:
+    too_wide = True
+saved_rows = js.XLSX_MAX_ROWS
+js.XLSX_MAX_ROWS = 3
+try:
+    js.write_xlsx([[1], [2], [3]], ["c"], "t")
+    too_long = False
+except ValueError:
+    too_long = True
+finally:
+    js.XLSX_MAX_ROWS = saved_rows
+check("a sheet Excel cannot hold (too many columns, too many rows) is a ValueError", too_wide and too_long)
+big = [[i, "نازل %d" % i, -i / 4, "=x%d" % i] for i in range(5000)]
+bw = js.write_xlsx(big, ["شماره", "نام", "میزان", "فرمول"], js.NOTE_FA, notes=["یادداشت"])
+bn, brows = xsheet(bw)
+check("a sheet of 5,000 rows is written whole and in order, and every formula-like text in it is quoted",
+      bn == list(range(1, 5004)) and len(brows) == 5003 and package_problems(bw) == []
+      and brows[-1] == {0: ("n", "4999", 0), 1: ("s", "نازل 4999", 0), 2: ("n", "-1249.75", 0), 3: ("s", "=x4999", 2)},
+      brows[-1])
+for c in (ev_ro, pro_ro, prm_ro):
+    c.close()
+
+# ==========================================================================================
 # 17. Backups: verified, with the configuration archive, mirrored, recorded; retention
 # ==========================================================================================
 broot = new_root("backup")
@@ -2371,7 +2773,13 @@ check("warning() fills what it is given and leaves the rest visible",
 doc = open(os.path.join(ROOT, "docs", "JOURNAL.md"), encoding="utf-8").read()
 missing = [k for k, *_ in js.EVENT_KINDS if "`" + k + "`" not in doc] + [c for c, *_ in js.CAUSES if "`" + c + "`" not in doc]
 check("docs/JOURNAL.md names every kind and cause", not missing, missing)
-RESIDUALS = ["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
+# The check above passes when a cause's name appears in prose alone (a renamed table row still
+# has the name in a paragraph). This one needs each cause's own row of the cause table, with its
+# kind, severity and title exactly as CAUSES has them, so a row that drifts from the code fails.
+doc_rows = set(line.strip() for line in doc.split("\n") if line.startswith("| `"))
+rows_wrong = [c for c, k, s, t in js.CAUSES if "| `%s` | `%s` | %s | %s |" % (c, k, s, t) not in doc_rows]
+check("docs/JOURNAL.md's cause table has each cause's row exactly as CAUSES states it", not rows_wrong, rows_wrong)
+RESIDUALS =["single-channel E-stop that needs a person", "EDM", "guard interlock", "travel limit", "racking",
              "Z lifts or rotations"]
 for rel in ("journal_client.py", "journal_store.py", "scripts/test_journal_store.py", "scripts/gen_jalali_fixture.js",
             "scripts/test_event_log.ps1", "docs/JOURNAL.md"):
@@ -2451,6 +2859,266 @@ check("the head's restart and the gantry's off-target text keep their own causes
       js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 2026-10-21T10:00:00Z, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.") == "head_rebooted"
       and js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)") != js.REFUSAL_FALLBACK,
       [js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)")])
+
+# ==========================================================================================
+# 21. What Launch-SMT-Studio.ps1 writes (journal plan step 8): registered kinds only, the
+#     disarm's result, a clean close, and the statement over its journal block
+# ==========================================================================================
+LAUNCHER = open(os.path.join(ROOT, "Launch-SMT-Studio.ps1"), encoding="utf-8-sig").read()
+launched, launched_not_constant = [], []
+for n, text in enumerate(LAUNCHER.splitlines(), 1):
+    if text.lstrip().startswith("#"):
+        continue
+    for m in re.finditer(r"Write-LauncherEvent(?![\w-])", text):
+        if text[:m.start()].rstrip().endswith("function"):
+            continue
+        lit = re.match(r"""\s+(["'])([^"'`$]+)\1""", text[m.end():])
+        if lit:
+            launched.append(lit.group(2))
+        else:
+            launched_not_constant.append("Launch-SMT-Studio.ps1:%d: %s" % (n, text.strip()[:120]))
+check("found the launcher's Write-LauncherEvent calls: launcher.start, launcher.session_end and spool.close",
+      len(launched) >= 5 and set(launched) == {"launcher.start", "launcher.session_end", "spool.close"},
+      (len(launched), sorted(set(launched))))
+check("every Write-LauncherEvent call names its kind as a quoted constant", not launched_not_constant,
+      launched_not_constant)
+unknown = sorted({k for k in launched if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
+check("every kind the launcher writes is in EVENT_KINDS with a Persian title, and none is an E-stop kind",
+      not unknown and not [k for k in launched if re.search(r"(^|\.)e_?stop", k)], unknown)
+LAUNCH_RESIDUALS = RESIDUALS + ["no external device monitoring (EDM)", "the vendor boards acknowledge nothing",
+                                "the effect of 106r on a Z lift is unproven"]
+i, j = LAUNCHER.find("# The launcher's journal:"), LAUNCHER.find("function Get-DataRoot")
+block = re.sub(r"\s*\n#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+gone = [r for r in LAUNCH_RESIDUALS if r not in block]
+check("Launch-SMT-Studio.ps1's journal block states it is a record, not a safety function, with every residual",
+      "RECORD, not a safety function" in block and "no E-stop event kind" in block and not gone, gone)
+i, j = LAUNCHER.find("# The window is gone"), LAUNCHER.find("$serverRunning = $false")
+block = re.sub(r"\s*\n\s*#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+gone = [r for r in LAUNCH_RESIDUALS[:5] + LAUNCH_RESIDUALS[-3:] if r not in block]
+check("the comment over the launcher's window-close disarm says 'ok' is no confirmation, with every residual",
+      "never that a drive switched off" in block and not gone, gone)
+# The other safety-relevant comments: Stop-Started's and Stop-Ours's (each a kill without a
+# disarm), the failed start's, and the default-browser branch's (no disarm at all).
+for start, end, must in (
+        ("# Stop exactly the processes this launch started", "function Stop-Started",
+         ["A kill is not a disarm", "another launch started", "BEFORE the message box"]),
+        ("# Every process started from this folder", "function Stop-Ours",
+         ["A kill is not a disarm", "whichever launch started them"]),
+        ("# A start that fails (the server gone", "$sw = [Diagnostics.Stopwatch]::StartNew()",
+         ["gets no disarm", "only then show the message box", "never a command-line match"]),
+        ("# No app window to wait for", 'Write-LauncherEvent "spool.close" @{ ui = "default_browser"',
+         ["Nothing disarms the machine when that tab closes", "stays armed", "WDOG=1", "STOP or Disarm", "the E-stop"])):
+    i = LAUNCHER.find(start)
+    j = LAUNCHER.find(end, i) if i >= 0 else -1
+    block = re.sub(r"\s*\n\s*#\s*", " ", LAUNCHER[i:j]) if 0 <= i < j else ""
+    gone = [r for r in LAUNCH_RESIDUALS[:5] + LAUNCH_RESIDUALS[-3:] + must if r not in block]
+    check("Launch-SMT-Studio.ps1's comment from %r is a warning note with every residual" % start,
+          block and "\u26a0" in block and not gone, gone)
+# A failed start stops only what this launch started (Stop-Started on $started, never Stop-Ours's
+# command-line match) and closes its spool before its message box, the last thing before exit.
+fails_ = {}
+for m in re.finditer(r'Write-LauncherEvent "launcher\.session_end" @\{ ended = "(port_busy|server_exited|server_timeout)";'
+                     r'[^\n]*\} "start failed: \1"\r?\n(.*?)\r?\n\s*exit 1\r?\n', LAUNCHER, re.S):
+    fails_[m.group(1)] = m.group(2)
+check("each failed start says 'start failed: <how>' in msg (port_busy, server_exited, server_timeout)",
+      sorted(fails_) == ["port_busy", "server_exited", "server_timeout"], sorted(fails_))
+order_ok = []
+for how, rest in sorted(fails_.items()):
+    lines_ = [x.strip() for x in rest.strip().splitlines()]
+    want = (['Write-LauncherEvent "spool.close" @{ stopped = @() }'] if how == "port_busy" else
+            ["$stopped = @(Stop-Started $started)", 'Write-LauncherEvent "spool.close" @{ stopped = $stopped }'])
+    order_ok.append(how if lines_[:-1] == want and lines_[-1].startswith("Show-Error ") and "Stop-Ours" not in rest else
+                    "%s: %r" % (how, lines_))
+check("a failed start: then Stop-Started $started (none for a busy port), spool.close, and the message box last",
+      order_ok == ["port_busy", "server_exited", "server_timeout"], order_ok)
+TEST_PS = open(os.path.join(ROOT, "scripts", "test_launcher_journal.ps1"), encoding="utf-8-sig").read()
+block = re.sub(r"\s*\n#\s*", " ", TEST_PS[:TEST_PS.find("\nparam(")])
+gone = [r for r in LAUNCH_RESIDUALS if r not in block]
+check("scripts/test_launcher_journal.ps1's header states it is a record, not a safety function, with every residual",
+      "RECORD, not a safety function" in block and not gone, gone)
+
+# The launcher's lines as Write-LauncherEvent writes them (scripts/test_launcher_journal.ps1
+# writes them through the real function and checks the same in its section 5).
+root = new_root("launcher")
+LB = ["%032x" % (0x1A0 + n) for n in range(7)]
+
+
+def launch(n, *events, ago=None):
+    """One launcher session: (kind, minutes after T0, data[, msg]) lines, numbered from 1."""
+    lines_ = [line("launcher", LB[n], k + 1, e[0], T0 + n * H + e[1] * 60_000, mono=1000 + e[1] * 60_000, data=e[2],
+                   msg=e[3] if len(e) > 3 else "")
+              for k, e in enumerate(events)]
+    return spool_file(root, "launcher-20261019T%02d0000Z-%s.jsonl" % (5 + n, LB[n]), *lines_, mtime_ago_s=ago)
+
+
+START = {"python_found": True, "pythonw": "C:\\Python314\\pythonw.exe", "data_root": "C:\\SMT-Data", "code_root": "C:\\SMT",
+         "pids": {"server": 4242, "journal": 4243, "camera": None}, "pid": 900, "journal_error": "", "camera_error": "",
+         "rotation": {"moved": ["server-20261019-040000.log"], "pruned": [], "errors": [], "keep": 30},
+         "stopped_at_start": [{"pid": 77, "what": "server"}], "port": 8080, "ui": "C:\\msedge.exe",
+         "ps_version": "5.1.19041.1", "is64": False, "spool_error": ""}
+CLOSE = ("spool.close", 61, {"stopped": [{"pid": 4242, "what": "server"}, {"pid": 4243, "what": "journal"}]})
+launch(0, ("launcher.start", 0, START), ("launcher.session_end", 60, {"ended": "window_closed", "disarm_post": "ok",
+                                                                       "ps_pid": 4242, "server_running": True}), CLOSE)
+launch(1, ("launcher.start", 0, START), ("launcher.session_end", 60, {"ended": "window_closed", "disarm_post": "timeout",
+                                                                       "ps_pid": 4242, "server_running": True}), CLOSE)
+launch(2, ("launcher.start", 0, START), ("launcher.session_end", 60, {
+    "ended": "window_closed", "disarm_post": "error: Connection refused (localhost:8080)", "ps_pid": 4242,
+    "server_running": False}), CLOSE)
+launch(3, ("launcher.start", 0, START), ("launcher.session_end", 1, {"ended": "server_exited", "ps_pid": 4242,
+                                                                      "exit_code": 1}, "start failed: server_exited"),
+       ("spool.close", 2, {"stopped": [{"pid": 4243, "what": "journal"}]}))
+launch(4, ("launcher.session_end", 0, {"ended": "port_busy", "port": 8080, "port_owner_pid": 5, "stopped_at_start": []},
+           "start failed: port_busy"), ("spool.close", 0, {"stopped": []}))
+# A launcher killed before the window closed: no session_end, no spool.close. A later launch
+# (the file after it) finishes it once it has been idle (the file times stand in before any
+# growth is seen).
+launch(5, ("launcher.start", 0, START), ago=600)
+launch(6, ("launcher.start", 0, START), ("spool.close", 0, {"ui": "default_browser", "services_left_running": True}))
+conn = opened(root)
+drain(conn, root)
+sev = dict(conn.execute("SELECT boot, severity FROM event WHERE kind='launcher.session_end'").fetchall())
+check("launcher.session_end: disarm 'ok' is info; 'timeout' and 'error: ...' are warnings; an end with no disarm "
+      "posted (a failed start, a busy port) is info",
+      [sev.get(LB[n]) for n in range(5)] == ["info", "warning", "warning", "info", "info"], sev)
+boots = {b: (c, f, p) for b, c, f, p in conn.execute("SELECT boot, closed, finished, pid FROM boot WHERE src='launcher'")}
+check("spool.close closes a launcher session at once, and boot.pid is the launcher's own pid",
+      all(boots.get(LB[n]) == (1, 1, 900) for n in (0, 1, 2, 3, 6)) and boots.get(LB[4]) == (1, 1, None), boots)
+msgs = dict(conn.execute("SELECT boot, msg FROM event WHERE kind='launcher.session_end'").fetchall())
+check("a failed start keeps 'start failed: <how>' as its msg and in its search text; a window that closed has none",
+      [msgs.get(LB[n]) for n in range(5)] == ["", "", "", "start failed: server_exited", "start failed: port_busy"]
+      and one(conn, "SELECT COUNT(*) FROM event WHERE kind='launcher.session_end' AND search LIKE '%start failed%'") == 2,
+      msgs)
+unclean = [u["boot"] for u in js.events_summary(conn, "2026-10-19")["unclean_boots"]]
+check("a launcher killed before its close is finished by the next launch and counted unclean, the closed ones never",
+      boots.get(LB[5]) == (0, 1, 900) and unclean == [LB[5]], (boots.get(LB[5]), unclean))
+check("... and no launcher session gets a session.ended_armed hint, a gap or a bad line",
+      one(conn, "SELECT COUNT(*) FROM event WHERE src='derived'") == 0 and one(conn, "SELECT COUNT(*) FROM bad_line") == 0)
+check("the launcher's lines are system events with the registered Persian titles",
+      conn.execute("SELECT DISTINCT e.category, k.title_fa FROM event e JOIN event_kind k ON k.kind = e.kind "
+                   "WHERE e.kind = 'launcher.start'").fetchall() == [("system", js.KIND_INFO["launcher.start"][2])]
+      and one(conn, "SELECT registered FROM event_kind WHERE kind='launcher.session_end'") == 1)
+conn.execute("UPDATE event SET severity='info' WHERE kind='launcher.session_end'")
+js.reclassify(conn, force=True)
+check("... and a reclassification gives the disarm's warnings back",
+      dict(conn.execute("SELECT boot, severity FROM event WHERE kind='launcher.session_end'").fetchall()) == sev)
+conn.close()
+
+# ==========================================================================================
+# 22. Step 10's records as the page sends them: measurements, run events, the report totals
+# ==========================================================================================
+# The page posts each record to journal_service, which relays it as (page, uid, 0) with the body
+# as data: a measurement's data is the body minus t_ms, plus t_ms when the page gave one. The
+# lines below are written the same way, so the store's reading of the page's own shapes is tested.
+root = new_root("step10")
+conn = opened(root)
+M0 = T0 + 1_200_000          # 2026-10-19 08:50 local: the page's clock for the records below
+
+
+def page_line(uid, kind, t_ms, data=None, msg="", subj=""):
+    return line("page", uid, 0, kind, t_ms, msg=msg, data=data, subj=subj)
+
+
+def meas_line(body, event_t):
+    data = {k: v for k, v in body.items() if k != "t_ms"}
+    if body.get("t_ms") is not None:
+        data["t_ms"] = body["t_ms"]
+    msg = " ".join(str(body[k]) for k in ("kind", "outcome", "label") if isinstance(body.get(k), str))
+    return page_line(body["uid"], "measurement", event_t, data=data, msg=msg)
+
+
+TRIPS = {"errs": [10, 12, 11, 8, 10.3], "times": [1.2, 1.2, 1.2, 1.2, 1.2], "far": {"x": 290, "y": 10},
+         "home": {"x": 0, "y": 0}, "profile": {"level": 3, "x_speed": 200, "x_accel": 2000, "y_speed": 150,
+                                               "y_accel": 1500, "sramp_ms": 50}, "reason": "", "trips": 5}
+rep_done = {"uid": "rep-done", "kind": "repeat_test", "outcome": "done", "label": "سطح ۳", "t_ms": M0,
+            "verdict": "✅ خوب", "profile_key": "L3", "distance_mm": 210.2, "um_per_px": 1, "noise_um": 0,
+            "cycle_s": 1.2, "max_um": 12, "mean_um": 10.25, "data": TRIPS}
+rep_abort = {"uid": "rep-abort", "kind": "repeat_test", "outcome": "aborted", "label": "سطح ۳", "t_ms": M0 + 1000,
+             "verdict": "بعد از برگشت ۲ نشانگر دیده نشد", "profile_key": "L3", "distance_mm": 210.2, "um_per_px": 1,
+             "noise_um": 0, "data": dict(TRIPS, errs=[10, 12], times=[1.2, 1.2], home=None, reason="marker_lost_after_trip",
+                                         trips=2)}
+wob_done = {"uid": "wb1", "kind": "wobble", "outcome": "done", "label": "نازل ۳", "subject": "nozzle:3", "t_ms": M0 + 2000,
+            "verdict": "لنگی شفت: 14.1 µm (مقیاس دوربین تأیید نشده)", "wobble_um": 14.1,
+            "data": {"points": [{"deg": 0, "dx": 10, "dy": 0}, {"deg": 90, "dx": 0, "dy": 10},
+                                {"deg": 180, "dx": -10, "dy": 0}, {"deg": 270, "dx": 0, "dy": -10}],
+                     "seen": 4, "nozzle": 3, "certified_0201": False, "reason": ""}}
+wob_failed = {"uid": "wb2", "kind": "wobble", "outcome": "failed", "label": "نازل ۴", "subject": "nozzle:4", "t_ms": M0 + 3000,
+              "verdict": "تست ناموفق: فقط ۱ از ۴ نقطه دیده شد",
+              "data": {"points": [{"deg": 0, "dx": 10, "dy": 0}], "seen": 1, "nozzle": 4, "certified_0201": False,
+                       "reason": "points_missing"}}
+MIG_WHEN = "2026-10-18T07:30:00.000Z"
+mig_dated = {"uid": "repeathist:" + MIG_WHEN + ":مهاجرت", "kind": "repeat_test", "outcome": "done", "label": "مهاجرت",
+             "t_ms": ms("2026-10-18T07:30:00"), "verdict": "خوب", "max_um": 11, "mean_um": 8, "noise_um": 1,
+             "imported_from": "smtRepeatHist", "data": dict(TRIPS, errs=[9.5], times=[1.5], trips=1)}
+mig_undated = {"uid": "repeathist:h1f0c", "kind": "repeat_test", "outcome": "done", "label": "بی‌تاریخ", "max_um": 9,
+               "mean_um": 7, "noise_um": 0, "imported_from": "smtRepeatHist", "data": dict(TRIPS, errs=[9], trips=1)}
+spool_file(root, "journal-20261019T050000Z-" + "s" * 32 + ".jsonl",
+           meas_line(rep_done, M0), meas_line(rep_abort, M0 + 1000), meas_line(wob_done, M0 + 2000),
+           meas_line(wob_failed, M0 + 3000), meas_line(mig_dated, M0 + 4000), meas_line(mig_undated, M0 + 4000),
+           meas_line(rep_done, M0),                                        # a retry of the same post
+           page_line("RS", "run.start", M0 + 5000, data={"run_uid": "RS", "kind": "route_test", "job_name": "Board S",
+                                                        "started_ms": M0 + 5000}),
+           page_line("RP", "run.paused", M0 + 5500, data={"run_uid": "RP", "reached": 3}),
+           page_line("RE", "run.end", M0 + 7000, data={"run_uid": "RE", "end_state": "cancelled", "reached": 2,
+                                                      "why": "stop"}))
+rc_rec = {"kind": "route_test", "finished_ms": M0 + 6000, "started_ms": M0 + 5000, "job": "Board R", "job_key": "kr",
+          "boards": 1, "panel": "1x2", "placements": 2, "active_s": 1.5, "fid_s": 0, "motion_s": 1, "dwell_s": 0.5,
+          "moves": 2, "dist_mm": 10.0, "max_move_s": 0.9, "board_s": [1.5], "fiducials": "none", "clean": True,
+          "profile": {"level": 3}, "run_uid": "RC"}
+open(os.path.join(root, "production-log.jsonl"), "wb").write(json.dumps(rc_rec, separators=(",", ":")).encode() + b"\n")
+spool_file(root, "journal-20261019T050000Z-" + "t" * 32 + ".jsonl",
+           page_line("RC", "run.start", M0 + 5000, data={"run_uid": "RC", "kind": "route_test", "job_name": "Board R",
+                                                        "started_ms": M0 + 5000}))
+drain(conn, root)
+
+rows = {r["uid"]: r for r in js.measurements(conn, limit=50)}
+check("the measurements the page sends are stored once each: six rows, the retried post is not a second row",
+      sorted(rows) == sorted(["rep-done", "rep-abort", "wb1", "wb2", mig_dated["uid"], mig_undated["uid"]])
+      and one(conn, "SELECT COUNT(*) FROM measurement") == 6, sorted(rows))
+d = rows.get("rep-done", {})
+check("a repeat test that ran to the end keeps its columns and its trips, read back from data",
+      d.get("kind") == "repeat_test" and d.get("outcome") == "done" and d.get("label") == "سطح ۳" and d.get("t_ms") == M0
+      and d.get("verdict") == "✅ خوب" and d.get("profile_key") == "L3" and d.get("max_um") == 12 and d.get("mean_um") == 10.25
+      and d.get("noise_um") == 0 and d.get("um_per_px") == 1 and d.get("cycle_s") == 1.2 and d.get("distance_mm") == 210.2
+      and d["data"]["data"]["errs"] == [10, 12, 11, 8, 10.3] and d["data"]["data"]["trips"] == 5
+      and d["data"]["data"]["far"] == {"x": 290, "y": 10} and d["data"]["data"]["reason"] == "", d)
+a = rows.get("rep-abort", {})
+check("an aborted repeat test has no maximum and no cycle, and keeps its reason and trips",
+      a.get("outcome") == "aborted" and a.get("max_um") is None and a.get("cycle_s") is None
+      and a["data"]["data"]["reason"] == "marker_lost_after_trip" and a["data"]["data"]["trips"] == 2
+      and a["data"]["data"]["home"] is None and a.get("verdict") == "بعد از برگشت ۲ نشانگر دیده نشد", a)
+w = rows.get("wb1", {})
+check("a wobble test keeps its subject, its wobble and its four points, and says the camera scale is not verified",
+      w.get("kind") == "wobble" and w.get("subject") == "nozzle:3" and w["data"]["wobble_um"] == 14.1
+      and len(w["data"]["data"]["points"]) == 4 and w["data"]["data"]["certified_0201"] is False and w.get("max_um") is None, w)
+wf = rows.get("wb2", {})
+check("a failed wobble test is stored with the points it saw, and no wobble",
+      wf.get("outcome") == "failed" and "wobble_um" not in wf["data"] and wf["data"]["data"]["seen"] == 1
+      and wf["data"]["data"]["reason"] == "points_missing", wf)
+m1 = rows.get(mig_dated["uid"], {})
+m2 = rows.get(mig_undated["uid"], {})
+check("a migrated history row is dated by its when, and one without a when by the time it reached the journal",
+      m1.get("t_ms") == ms("2026-10-18T07:30:00") and m1.get("imported_from") == "smtRepeatHist"
+      and m2.get("t_ms") == M0 + 4000 and m2.get("imported_from") == "smtRepeatHist" and m2.get("outcome") == "done", (m1, m2))
+check("the kind filter: wobble tests newest first, four repeat tests, no homing, and an unknown kind is refused",
+      [r["uid"] for r in js.measurements(conn, kind="wobble")] == ["wb2", "wb1"]
+      and len(js.measurements(conn, kind="repeat_test")) == 4 and js.measurements(conn, kind="homing") == [])
+try:
+    js.measurements(conn, kind="calibration")
+    refused = False
+except ValueError:
+    refused = True
+check("an unknown measurement kind is refused by the store, not read as 'all'", refused)
+check("a run.paused writes no run row: the run is still open, and only its run.start made one",
+      one(conn, "SELECT COUNT(*) FROM run WHERE run_uid = 'RP'") == 0 and one(conn, "SELECT COUNT(*) FROM run WHERE run_uid = 'RS'") == 1)
+check("a run.end cancelled with no run.start is a route test, cancelled, finished at the end's own time, never started",
+      conn.execute("SELECT kind, end_state, finished_ms, started_ms FROM run WHERE run_uid = 'RE'").fetchone()
+      == ("route_test", "cancelled", M0 + 7000, None))
+rep = js.production_report(conn, "2026-10-19", "2026-10-19", group="day", kind="route_test")
+check("the route-test report counts the completed run once, and lists the cancelled and the open runs apart",
+      rep["totals"]["runs"] == 1 and rep["totals"]["placements"] == 2 and rep["totals"]["cancelled"] == 1
+      and rep["totals"]["open"] == 1 and [c["run_uid"] for c in rep["cancelled_runs"]] == ["RE"]
+      and [o["run_uid"] for o in rep["open_runs"]] == ["RS"], rep["totals"])
+conn.close()
 
 shutil.rmtree(TMP, ignore_errors=True)
 print()

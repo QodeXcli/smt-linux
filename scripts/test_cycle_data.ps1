@@ -749,7 +749,11 @@ $ruleAt = $jsText.IndexOf('("cycle_data", r"^Cycle data refused")', [System.Stri
 $firstRuleAt = $jsText.IndexOf('REFUSAL_RULES = [', [System.StringComparison]::Ordinal)
 $busyAt = $jsText.IndexOf('("busy", r"^Busy:")', [System.StringComparison]::Ordinal)
 Check ($ruleAt -gt $firstRuleAt -and $ruleAt -lt $busyAt -and $firstRuleAt -gt 0) "(14) the cycle_data rule is the first refusal rule, ahead of every other"
-Check ($jsText -match 'CLASSIFIER_VERSION = 12\b') "(14) the classifier is at version 12, the version the new rule was added at"
+# Merge of the journal and production-cycle tracks: this step added the cycle_data rule at version 12, and the version is now 13. The
+# journal track had reached 6 with a head_reports_unheard rule that the merge removed in favour of board_reports_unbound, and a
+# merged version must end above both sides' values, so a database stored under either is re-classified. The pin moved from 12 to 13
+# and is as exact as before (scripts/test_journal_store.py pins the same 13).
+Check ($jsText -match 'CLASSIFIER_VERSION = 13\b') "(14) the classifier is at version 13: 12 was where the cycle_data rule was added, and the merge with the journal track made it 13"
 Check ($jvText.Contains('("feeders.json", None)') -and $jvText.Contains('("cycle.json", None)')) "(14) journal_service.py watches feeders.json and cycle.json as whole files"
 
 # =====================================================================================================================

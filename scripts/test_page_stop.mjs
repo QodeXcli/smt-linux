@@ -519,6 +519,34 @@ page("setTab('motion')");
   report('every fetch() to this server is made by serverFetch, so STOP can abort it', !!sf && bad.length === 0, bad.join(' | '));
 }
 
+// ---------- 9b. the journal service (journal plan step 9): one request path, its own port ----------
+// The journal is a separate service on localhost:8083, not this server, and it is not on the stop
+// path: STOP and Disarm never abort its requests. Its requests still go through serverFetch, into
+// their own registry (journalInflight), so the page keeps one funnel for every request it makes.
+// This block is new with the journal and does not change section 9 above, which is unchanged.
+{
+  const jf = /async function journalFetch\([\s\S]*?\n}\n/.exec(code);
+  const addr = '${JOURNAL}';
+  const uses = code.split(addr).length - 1;
+  const at = code.indexOf(addr);
+  report('the journal\'s address appears once, in journalFetch, which sends the request through serverFetch',
+    !!jf && uses === 1 && at > jf.index && at < jf.index + jf[0].length && /serverFetch\(`\$\{JOURNAL\}/.test(jf[0]),
+    `${uses} uses`);
+  const cam = /^const CAM = '([^']*)';$/m.exec(code);
+  const journal = /^const JOURNAL = '([^']*)';$/m.exec(code);
+  report('CAM is localhost:8082 and JOURNAL is localhost:8083, never this server\'s 8080',
+    !!cam && cam[1] === 'http://localhost:8082' && !!journal && journal[1] === 'http://localhost:8083'
+      && page('CAM') === 'http://localhost:8082' && page('JOURNAL') === 'http://localhost:8083',
+    `CAM ${cam && cam[1]}, JOURNAL ${journal && journal[1]}`);
+  // Merge of the journal and production-cycle tracks: the production-cycle track's STOP also posts to the server's second stop
+  // door (plan step 10), on the server's port + 1 (8081, or 8086 after the 8085 fallback). That is the one request to another
+  // port the page may make besides these three, and only as `POST /stop`: anything else to those ports still fails this check.
+  const isDoorStop = r => r.method === 'POST' && r.path === '/stop' && (r.origin === 'localhost:8081' || r.origin === 'localhost:8086');
+  const other = requests.filter(r => r.origin !== 'localhost:8080' && r.origin !== 'localhost:8082' && r.origin !== 'localhost:8083' && !isDoorStop(r));
+  report('every request the page made went to 8080, 8082 or 8083 on localhost, or was a POST /stop to the server\'s own stop door (8081, or 8086 after the 8085 fallback), nowhere else',
+    other.length === 0, other.map(r => `${r.method} ${r.origin}${r.path}`).slice(0, 5).join(', '));
+}
+
 // ------------ 10. a wizard makes no move after a STOP pressed while it waits ------------
 // The camera sees the mark 20 / 15 px off the image centre, so each wizard's next step would be a
 // jog. settleMark and settleWith wait for the gantry to stop and then look twice; a STOP pressed

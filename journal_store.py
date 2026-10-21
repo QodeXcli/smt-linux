@@ -43,8 +43,8 @@ computed from what it describes, so a rebuild finds the same ones.
 Reading it back, keeping it (journal plan sections 7 and 9)
 -----------------------------------------------------------
 The query functions (events_page, events_summary, runs, production_report, usage,
-measurements, config_history, config_version, vcal_history) and export_csv only read, so they
-run on read-only connections. backup_now copies smt.db through SQLite's online backup, keeps
+measurements, config_history, config_version, vcal_history) and export_csv and export_xlsx only
+read, so they run on read-only connections. backup_now copies smt.db through SQLite's online backup, keeps
 the copy only once it is verified, archives the configuration files beside it, mirrors both to
 a second folder when one is named, and prunes to 14 daily and 12 monthly copies. recover keeps
 a damaged smt.db under a new name, restores the newest backup whose sha256 still verifies and
@@ -120,6 +120,7 @@ import time
 import uuid
 import zipfile
 from datetime import datetime, timedelta, timezone
+from xml.sax.saxutils import escape as _xml_escape
 
 APPLICATION_ID = 0x534D544A          # 'SMTJ' in the database header: a foreign file is refused
 SCHEMA_VERSION = 1
@@ -136,7 +137,11 @@ T_MIN_MS = 315_532_800_000           # 1980-01-01Z: a t_ms before this is a unit
 T_MAX_MS = 4_102_444_800_000         # 2100-01-01Z: well inside what Windows can format (year 3000)
 SEARCH_DATA_CHARS = 4000             # how much of an event's data its search text includes
 # Production-cycle plan step 15 (CLASSIFIER_VERSION 12): the cycle_data rule, the first refusal rule.
-CLASSIFIER_VERSION = 12              # bump when a rule below changes: old rows are re-classified
+# Merge of the journal track (version 6, which added a head_reports_unheard rule) with the production-cycle track
+# (version 12): that rule and its cause are removed, because the same condition is board_reports_unbound (a head reset,
+# Reset or /api/head/z-home refused before anything moved, UDP 6666 not heard), so the merged version is 13: it is
+# above both sides' values, and a database stored under either re-classifies on its next start.
+CLASSIFIER_VERSION = 13              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -574,7 +579,7 @@ NOTE_FA = ("این فهرست سابقه است، نه سامانهٔ ایمنی
            "اجباری وجود ندارد، کج‌شدن گانتری تشخیص داده نمی‌شود و توقف نرم‌افزاری به Z و چرخش نازل‌ها "
            "نمی‌رسد. فشردن E-Stop اینجا ثبت نمی‌شود، چون ورودی آن به هیچ کنترلری وصل نشده است.")
 
-_DISK_LOW_FA = ("فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «پاک‌سازی تصاویر» در «📸 عکس قطعه‌ها» "
+_DISK_LOW_FA = ("فضای آزاد درایو {d} کمتر از ۲ گیگابایت است. رفع: «🧹 آزادسازی فضا» در «📸 عکس قطعه‌ها» "
                 "یا خالی کردن درایو.")
 
 WARNINGS = {
@@ -2561,6 +2566,31 @@ class TooManyRows(ValueError):
     """An export over EXPORT_MAX_ROWS: refused, so that no file is silently cut short."""
 
 
+def _excel_cut(s):
+    """s, cut to what Excel keeps in one cell, and says so. Excel counts a cell's characters in
+    UTF-16 code units, where a character outside the Basic Multilingual Plane (an emoji, some CJK)
+    is two, so the count here is in units, and a character is never split. A text within the limit
+    is returned as it is."""
+    if len(s) <= EXCEL_CELL_CHARS // 2:      # two units at most a character: within the limit already
+        return s
+    units = 0
+    for i, ch in enumerate(s):
+        units += 2 if ord(ch) > 0xFFFF else 1
+        if units > EXCEL_CELL_CHARS:
+            return s[:i] + "…"
+    return s
+
+
+def _text_cell(v):
+    """(text, quoted) of a value written as text: a str as it is, anything else as compact JSON.
+    The text is cut to what Excel keeps in a cell (_excel_cut), and says so. quoted says the text
+    starts with = + - @ TAB or CR, which Excel would read as a formula: the CSV writes it with a
+    leading apostrophe, the workbook flags it (quotePrefix). Shared by both outputs, so they cannot
+    disagree about which texts are cut or quoted."""
+    s = _excel_cut(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, separators=(",", ":")))
+    return s, s.startswith(_FORMULA_START)
+
+
 def csv_cell(v):
     """One cell as text. Numbers raw ('-1.5', never "'-1.5"); text starting with = + - @ TAB or
     CR gets a leading apostrophe; text is cut to what Excel keeps in a cell, and says so."""
@@ -2572,12 +2602,8 @@ def csv_cell(v):
         return str(v)
     if isinstance(v, float):
         return repr(v) if math.isfinite(v) else ""
-    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False, separators=(",", ":"))
-    if len(s) > EXCEL_CELL_CHARS:
-        s = s[:EXCEL_CELL_CHARS] + "…"
-    if s.startswith(_FORMULA_START):
-        s = "'" + s
-    return s
+    s, quoted = _text_cell(v)
+    return "'" + s if quoted else s
 
 
 def _three(t_ms, tz):
@@ -2699,6 +2725,17 @@ _EXPORTS = {"events": _export_events, "runs": _export_runs, "production": _expor
             "measurements": _export_measurements, "params": _export_params}
 
 
+def _export_rows(conn, view, filters=None):
+    """(head, rows, notes) of one view: what the CSV and the workbook both write. A view over
+    EXPORT_MAX_ROWS is refused here, for both, so neither can be cut short."""
+    if view not in _EXPORTS:
+        raise ValueError("view must be one of %s" % ", ".join(CSV_VIEWS))
+    head, rows, notes = _EXPORTS[view](conn, dict(filters or {}), _tz(conn))
+    if len(rows) > EXPORT_MAX_ROWS:
+        raise TooManyRows("more than %d rows: choose a shorter range" % EXPORT_MAX_ROWS)
+    return head, rows, notes
+
+
 def export_csv(conn, view, filters=None, raw=False):
     """One view as CSV bytes, oldest row first: UTF-8 with a BOM, CRLF.
 
@@ -2708,11 +2745,7 @@ def export_csv(conn, view, filters=None, raw=False):
     the view's query: events take events_page's; runs from_ms, to_ms, kind; production from,
     to, group, kind; measurements kind, from_ms, to_ms; params file, path. More than
     EXPORT_MAX_ROWS rows raises TooManyRows: a shorter range is asked for, never a cut file."""
-    if view not in _EXPORTS:
-        raise ValueError("view must be one of %s" % ", ".join(CSV_VIEWS))
-    head, rows, notes = _EXPORTS[view](conn, dict(filters or {}), _tz(conn))
-    if len(rows) > EXPORT_MAX_ROWS:
-        raise TooManyRows("more than %d rows: choose a shorter range" % EXPORT_MAX_ROWS)
+    head, rows, notes = _export_rows(conn, view, filters)
     buf = io.StringIO()
     w = csv.writer(buf, lineterminator="\r\n")
     if not raw:
@@ -2722,6 +2755,225 @@ def export_csv(conn, view, filters=None, raw=False):
     for r in rows:
         w.writerow([csv_cell(v) for v in r])
     return b"\xef\xbb\xbf" + buf.getvalue().encode("utf-8")
+
+
+# ==========================================================================================
+# Excel (.xlsx) export: the same rows as the CSV, in one sheet, stdlib only. The workbook is a
+# zip of XML parts written here, so the machine PC needs neither openpyxl nor Office.
+# Row 1 is NOTE_FA, as the CSV's first line is; the view's own notes follow, one row each; then
+# the column headers, bold and frozen with the rows above them; then the rows. The sheet is
+# right to left, like the Persian in it. Every text cell is _text_cell's text and rule: a text
+# starting with = + - @ TAB or CR is stored as text and flagged quotePrefix, which is what Excel
+# writes when someone types an apostrophe. No cell is a formula: no part has an <f> element.
+# read_export is the part that needs the database; xlsx_of writes the workbook from its rows, so
+# the service can write a large workbook after its read has let go of the database.
+# Excel is not run here; the tests read the parts back, and the cross-check with openpyxl and
+# LibreOffice is recorded in docs/JOURNAL.md.
+# This is a record, not a safety path, and row 1 says so (NOTE_FA). The standing residuals are
+# restated for anyone who reads this block as one: a single-channel E-stop that needs a person;
+# no external device monitoring (EDM); no guard interlock; no travel limit enforced by a controller
+# or a drive; racking of Y1 against Y2 undetected; the vendor boards acknowledge nothing; the
+# effect of 106r on a Z lift is unproven.
+# ==========================================================================================
+
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+XLSX_VIEW_FA = {"events": "رویدادها", "runs": "اجراها", "production": "تولید", "usage": "نگهداری",
+                "measurements": "اندازه‌گیری‌ها", "params": "تنظیمات"}
+XLSX_SHEET_DEFAULT = "گزارش"
+XLSX_EXACT_INT = 999_999_999_999_999   # Excel holds 15 significant digits: a longer integer is text
+XLSX_MAX_ROWS = 1_048_576              # Excel's own sheet limits
+XLSX_MAX_COLS = 16_384
+XLSX_MAX_WIDTH = 60                    # in characters: a long text column stops widening here
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")   # not even escaped in XML 1.0
+_SHEET_NAME_BAD = re.compile(r"[:\\/?*\[\]]")
+_XLSX_TIME = (1980, 1, 1, 0, 0, 0)     # the time every part is given: the same rows give the same bytes
+_XML_DECL = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+_MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_R_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_PKG_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_CT_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+_CONTENT_TYPES = (_XML_DECL + '<Types xmlns="%s">'
+                  '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                  '<Default Extension="xml" ContentType="application/xml"/>'
+                  '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+                  'spreadsheetml.sheet.main+xml"/>'
+                  '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-'
+                  'officedocument.spreadsheetml.worksheet+xml"/>'
+                  '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.'
+                  'spreadsheetml.styles+xml"/>'
+                  '<Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-'
+                  'officedocument.spreadsheetml.sharedStrings+xml"/>'
+                  '</Types>') % _CT_NS
+_ROOT_RELS = (_XML_DECL + '<Relationships xmlns="%s">'
+              '<Relationship Id="rId1" Type="%s/officeDocument" Target="xl/workbook.xml"/>'
+              '</Relationships>') % (_PKG_NS, _R_NS)
+_WORKBOOK_RELS = (_XML_DECL + '<Relationships xmlns="%s">'
+                  '<Relationship Id="rId1" Type="%s/worksheet" Target="worksheets/sheet1.xml"/>'
+                  '<Relationship Id="rId2" Type="%s/styles" Target="styles.xml"/>'
+                  '<Relationship Id="rId3" Type="%s/sharedStrings" Target="sharedStrings.xml"/>'
+                  '</Relationships>') % (_PKG_NS, _R_NS, _R_NS, _R_NS)
+_WORKBOOK = (_XML_DECL + '<workbook xmlns="{ns}" xmlns:r="{rns}"><bookViews><workbookView activeTab="0"/></bookViews>'
+             '<sheets><sheet name="{name}" sheetId="1" r:id="rId1"/></sheets></workbook>')
+# cellXfs index, which a cell's s attribute names: 0 plain, 1 bold (the headers), 2 quotePrefix
+# (a text that starts with a formula character), 3 both.
+_STYLES = (_XML_DECL + '<styleSheet xmlns="%s">'
+           '<fonts count="2">'
+           '<font><sz val="11"/><name val="Arial"/><family val="2"/><charset val="178"/></font>'
+           '<font><b/><sz val="11"/><name val="Arial"/><family val="2"/><charset val="178"/></font>'
+           '</fonts>'
+           '<fills count="2"><fill><patternFill patternType="none"/></fill>'
+           '<fill><patternFill patternType="gray125"/></fill></fills>'
+           '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+           '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+           '<cellXfs count="4">'
+           '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+           '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+           '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0" quotePrefix="1"/>'
+           '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1" quotePrefix="1"/>'
+           '</cellXfs>'
+           '<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+           '</styleSheet>') % _MAIN_NS
+_SHEET = (_XML_DECL + '<worksheet xmlns="{ns}" xmlns:r="{rns}">'
+          '<dimension ref="{dim}"/>'
+          '<sheetViews><sheetView tabSelected="1" rightToLeft="1" workbookViewId="0">'
+          '<pane ySplit="{split}" topLeftCell="A{top}" activePane="bottomLeft" state="frozen"/>'
+          '<selection pane="bottomLeft" activeCell="A{top}" sqref="A{top}"/></sheetView></sheetViews>'
+          '<sheetFormatPr defaultRowHeight="15"/>'
+          '<cols>{cols}</cols><sheetData>{rows}</sheetData>'
+          '<pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>'
+          '</worksheet>')
+
+
+def _xlsx_cell(v):
+    """What a value is in the sheet: None for no cell (a None, an empty text, a float that is not
+    finite); ('n', text) for a number, written as export_csv writes it; or ('s', text, quoted)
+    for a text, with _text_cell's text and rule, and XML's illegal characters replaced by U+FFFD.
+    An integer Excel cannot hold exactly is text, so that it is never rounded; it is unquoted, as
+    csv_cell writes it, whatever its sign, so the two outputs agree on it."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        return ("n", "1" if v else "0")
+    if isinstance(v, int):
+        if abs(v) <= XLSX_EXACT_INT:
+            return ("n", str(v))
+        return ("s", str(v), False)
+    if isinstance(v, float):
+        return ("n", repr(v)) if math.isfinite(v) else None
+    s, quoted = _text_cell(v)
+    s = _XML_ILLEGAL.sub("�", s)
+    return ("s", s, quoted) if s else None
+
+
+def _col_letters(c):
+    """0-based column index as a sheet column name: 0 is A, 25 is Z, 26 is AA."""
+    s = ""
+    c += 1
+    while c:
+        c, rem = divmod(c - 1, 26)
+        s = chr(65 + rem) + s
+    return s
+
+
+def _sheet_name(name):
+    """A sheet name Excel accepts: at most 31 characters, none of : \\ / ? * [ ], not starting or
+    ending with an apostrophe. Anything else is replaced, and an empty name is the default."""
+    s = _SHEET_NAME_BAD.sub("-", _XML_ILLEGAL.sub("-", str(name)))[:31].strip("'")
+    return s or XLSX_SHEET_DEFAULT
+
+
+def _xml_text(s):
+    """Text for an element: & < > escaped, and a CR kept as a character reference (an XML parser
+    would read a bare CR as a line end)."""
+    return _xml_escape(s, {"\r": "&#13;"})
+
+
+def write_xlsx(rows, columns, title_fa, notes=(), sheet_name=XLSX_SHEET_DEFAULT):
+    """A workbook of one sheet, as bytes. Row 1 is title_fa, then one row for each of notes, then
+    the column headers in bold, then one row for each of rows. Every value is written as
+    _xlsx_cell says. The sheet is right to left, its header row and everything above it frozen,
+    and each column as wide as its widest text, up to XLSX_MAX_WIDTH. A sheet Excel cannot hold
+    is a ValueError, never a file Excel would have to mend."""
+    lines = [title_fa] + list(notes)
+    columns = list(columns)
+    body = [list(r) for r in rows]
+    ncols = max([1, len(columns)] + [len(r) for r in body])
+    header_row = len(lines) + 1
+    last_row = header_row + len(body)
+    if last_row > XLSX_MAX_ROWS or ncols > XLSX_MAX_COLS:
+        raise ValueError("a sheet holds at most %d rows and %d columns" % (XLSX_MAX_ROWS, XLSX_MAX_COLS))
+    strings, index, refs = [], {}, [0]
+    widths = [0] * ncols
+
+    def row_xml(r, values, bold, widen):
+        parts = []
+        for c, v in enumerate(values):
+            cell = _xlsx_cell(v)
+            if cell is None:
+                continue
+            ref = "%s%d" % (_col_letters(c), r)
+            if cell[0] == "n":
+                text = cell[1]
+                parts.append('<c r="%s"><v>%s</v></c>' % (ref, text))
+            else:
+                _, text, quoted = cell
+                style = (1 if bold else 0) + (2 if quoted else 0)
+                refs[0] += 1
+                i = index.get(text)
+                if i is None:
+                    i = index[text] = len(strings)
+                    strings.append(text)
+                parts.append('<c r="%s" t="s"%s><v>%d</v></c>' % (ref, (' s="%d"' % style) if style else "", i))
+            if widen and len(text) > widths[c]:
+                widths[c] = len(text)
+        return '<row r="%d">%s</row>' % (r, "".join(parts))
+
+    sheet_rows = [row_xml(i, [line], False, False) for i, line in enumerate(lines, 1)]
+    sheet_rows.append(row_xml(header_row, columns, True, True))
+    sheet_rows.extend(row_xml(header_row + k, r, False, True) for k, r in enumerate(body, 1))
+    cols = "".join('<col min="%d" max="%d" width="%.2f" customWidth="1"/>'
+                   % (c, c, min(max(widths[c - 1] + 2, 8.43), XLSX_MAX_WIDTH)) for c in range(1, ncols + 1))
+    name = _sheet_name(sheet_name)
+    sheet = _SHEET.format(ns=_MAIN_NS, rns=_R_NS, dim="A1:%s%d" % (_col_letters(ncols - 1), last_row),
+                          split=header_row, top=header_row + 1, cols=cols, rows="".join(sheet_rows))
+    sst = (_XML_DECL + '<sst xmlns="%s" count="%d" uniqueCount="%d">' % (_MAIN_NS, refs[0], len(strings))
+           + "".join('<si><t xml:space="preserve">%s</t></si>' % _xml_text(s) for s in strings) + "</sst>")
+    parts = [
+        ("[Content_Types].xml", _CONTENT_TYPES),
+        ("_rels/.rels", _ROOT_RELS),
+        ("xl/workbook.xml", _WORKBOOK.format(ns=_MAIN_NS, rns=_R_NS, name=_xml_escape(name, {'"': "&quot;"}))),
+        ("xl/_rels/workbook.xml.rels", _WORKBOOK_RELS),
+        ("xl/worksheets/sheet1.xml", sheet),
+        ("xl/styles.xml", _STYLES),
+        ("xl/sharedStrings.xml", sst),
+    ]
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for part, text in parts:
+            info = zipfile.ZipInfo(part, _XLSX_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            z.writestr(info, text.encode("utf-8"))
+    return buf.getvalue()
+
+
+def read_export(conn, view, filters=None):
+    """The rows of one view as export_csv writes them: (head, rows, notes), with the same filters
+    and the same TooManyRows limit. Only this reads the database, so a caller can hold the
+    read-only connection for it alone and write the workbook afterwards with xlsx_of."""
+    return _export_rows(conn, view, filters)
+
+
+def xlsx_of(view, head, rows, notes):
+    """The workbook of one view, as bytes, from read_export's result: NOTE_FA in row 1, then the
+    view's own notes, one row each, then the headers in bold and the rows, in the view's sheet."""
+    return write_xlsx(rows, head, NOTE_FA, notes=notes, sheet_name=XLSX_VIEW_FA[view])
+
+
+def export_xlsx(conn, view, filters=None):
+    """One view as an .xlsx workbook, as bytes: read_export's rows, written by xlsx_of. raw does
+    not apply: a workbook keeps its notes."""
+    return xlsx_of(view, *read_export(conn, view, filters))
 
 
 # ==========================================================================================

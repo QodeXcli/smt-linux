@@ -781,6 +781,17 @@ if ($start -ge 0 -and $end -gt $start) {
         if ($m.Success) { $entries += ,([pscustomobject]@{ pattern = $m.Groups[1].Value; rx = (New-Object System.Text.RegularExpressions.Regex($m.Groups[1].Value)); text = $m.Groups[3].Value }) }
     }
 }
+# An entry of REFUSAL_FA may be `() => REFUSAL_CODE_FA.<code>` (production-cycle plan step 8 on): its Persian is that code's
+# text in the page's REFUSAL_CODE_FA, read here the same way, line by line.
+$codeText = @{}
+$cStart = $html.IndexOf("const REFUSAL_CODE_FA = {")
+$cEnd = $(if ($cStart -ge 0) { $html.IndexOf("`n};", $cStart) } else { -1 })
+if ($cStart -ge 0 -and $cEnd -gt $cStart) {
+    foreach ($line in $html.Substring($cStart, $cEnd - $cStart).Split("`n")) {
+        $m = [regex]::Match($line, '^\s*([A-Za-z_][A-Za-z0-9_]*):\s*(.*)$')
+        if ($m.Success) { $codeText[$m.Groups[1].Value] = $m.Groups[2].Value }
+    }
+}
 $texts = @(
     @("SAFE STATE: ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving.", 'ZMC connection lost - machine disarmed'),
     @("SAFE STATE: ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving.", 'ZMC stopped answering - machine disarmed'),
@@ -789,6 +800,15 @@ $texts = @(
     # Production-cycle plan step 6 and 7 (review): the busy and purge refusals and the superseded
     # refusal. Their Persian entries name the STOP button rather than the E-Stop, so the E-Stop
     # assertion does not apply to them (the fifth element is $false).
+    # The head reset's refusal when this PC cannot hear the boards' reports on UDP 6666 (Invoke-HeadInit).
+    # It sends no frame, and its Persian entry names the port and the other program, not the E-Stop.
+    # Merge of the journal and production-cycle tracks: the journal track's check expected the page entry whose pattern is
+    # `cannot hear the boards`. The production-cycle track has had three entries for this condition since its plan step 8, ahead of
+    # that one, and the first of them to match this text is `^The head reset cannot hear the boards' reports`, whose Persian is the
+    # code head_reset_unbound's (resolved from REFUSAL_CODE_FA above). So the same text is expected to reach that entry, with
+    # Persian and with no E-Stop required, as before; the server's present wording of the refusal is tried too.
+    @("The head reset cannot hear the boards' reports: UDP 6666 is not open on this PC (Only one usage of each socket address is normally permitted). Close the program that holds the port, then press Reset again.", "^The head reset cannot hear the boards' reports", $false),
+    @("The head reset cannot hear the boards' reports: UDP 6666 is not bound on this PC (Address already in use). Nothing was sent to the head board. Close the vendor's software, or any other program that holds UDP 6666; this server takes the port within a second of it being freed. Then try again.", "^The head reset cannot hear the boards' reports", $false),
     @("Busy: the gantry is parking. Only STOP is served until it finishes.", 'Busy: the gantry is parking', $false),
     @("Busy: the gantry is moving to the bottom camera. Only STOP is served until it finishes.", 'Busy: the gantry is moving to the bottom camera', $false),
     @("Busy: the gantry is purging. Only STOP is served until it finishes.", 'Busy: the gantry is purging', $false),
@@ -799,12 +819,28 @@ $wrong = @()
 foreach ($t in $texts) {
     $needEStop = $(if ($t.Count -gt 2) { [bool]$t[2] } else { $true })
     $first = $entries | Where-Object { $_.rx.IsMatch($t[0]) } | Select-Object -First 1
-    if ($null -eq $first -or $first.pattern -ne $t[1] -or $first.text -notmatch '[؀-ۿ]' -or ($needEStop -and $first.text -notmatch 'E-Stop')) { $wrong += $t[0] }
+    $shown = $(if ($null -ne $first) { [string]$first.text } else { "" })
+    if ($shown -match '^\(\)\s*=>\s*REFUSAL_CODE_FA\.([A-Za-z0-9_]+)\s*\]') { $shown = [string]$codeText[$Matches[1]] }
+    if ($null -eq $first -or $first.pattern -ne $t[1] -or $shown -notmatch '[؀-ۿ]' -or ($needEStop -and $shown -notmatch 'E-Stop')) { $wrong += $t[0] }
 }
 Check ($entries.Count -ge 40 -and $wrong.Count -eq 0) "the page shows its own Persian entry, naming the E-Stop where a stop leaves it in last, for each new text a stop, a busy refusal, a purge refusal or a superseded refusal shows ($($entries.Count) entries read)"
 foreach ($w in $wrong) { "      not shown right: $w" }
+# Merge of the journal and production-cycle tracks: the journal track's REFUSAL_FA entry `cannot hear the boards` is kept, after the
+# production-cycle track's entries for the same condition (the first match wins, so those take every text the server builds). Its
+# removal is the owner's decision, so it is pinned here, and so is its place behind the one whose pattern is `cannot hear the boards'
+# reports`: moved ahead of it, it would change the Persian the page shows for the held report port with no other check failing.
+$iCycleRule = @(0..([Math]::Max($entries.Count, 1) - 1) | Where-Object { $_ -lt $entries.Count -and $entries[$_].pattern -eq "cannot hear the boards' reports" })
+$iJournalRule = @(0..([Math]::Max($entries.Count, 1) - 1) | Where-Object { $_ -lt $entries.Count -and $entries[$_].pattern -eq 'cannot hear the boards' })
+Check ($iCycleRule.Count -eq 1 -and $iJournalRule.Count -eq 1 -and $iJournalRule[0] -gt $iCycleRule[0]) 'the journal track''s page entry for "cannot hear the boards" is kept, and sits after the production-cycle entry for "cannot hear the boards'' reports"'
+$jFirst = $entries | Where-Object { $_.rx.IsMatch("The head reset cannot hear the boards: UDP 6666 could not be opened.") } | Select-Object -First 1
+Check ($null -ne $jFirst -and $jFirst.pattern -eq 'cannot hear the boards' -and $jFirst.text -match '[؀-ۿ]') 'a text that says "cannot hear the boards" without "'' reports" still reaches the journal track''s Persian entry'
 # The texts the server sets are the ones tried above.
 $srcText = [System.IO.File]::ReadAllText($serverPath)
+# Merge of the journal and production-cycle tracks: the journal track's check pinned `UDP `, `is not open on this PC (` and
+# `Close the program that holds the port, then press Reset again.`. The production-cycle track builds the text from
+# Get-BoardRxRefusalParts, so the same three pins are on its wording: the prefix the page's `^The head reset cannot hear the boards' reports`
+# keys on, the state's `is not bound on this PC (`, and the advice that names the other program.
+Check ($srcText.Contains("The head reset cannot hear the boards' reports: ") -and $srcText.Contains('is not bound on this PC (') -and $srcText.Contains("Close the vendor's software, or any other program that holds UDP ")) "the server's head-reset refusal for a held report port has the text the page's REFUSAL_FA keys on"
 Check ($srcText.Contains('"ZMC connection lost - machine disarmed, datum cleared. No stop reached the ZMC: use the E-stop if the gantry is still moving."') -and $srcText.Contains('"ZMC stopped answering - machine disarmed, datum cleared. The stop was sent to the ZMC as well, but it may not have reached it: use the E-stop if the gantry is still moving."') -and $srcText.Contains('"ZMC program restarted (controller reboot?) - machine disarmed, datum cleared. Arm again."') -and $srcText.Contains('"SOFTWARE STOP: stop frames to the vendor boards (106r head; 101n, 102n, 106r gantry), "')) "... and they are the server's own texts"
 
 # =============================== 6. the source ===============================

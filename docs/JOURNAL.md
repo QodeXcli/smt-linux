@@ -972,9 +972,8 @@ The tab's segmented bar has the plan's seven views: «📒 رویدادها» (t
 «🔧 نگهداری»، «📏 اندازه‌گیری‌ها»، «🎯 تنظیمات و کالیبراسیون»، «📸 عکس قطعه‌ها» and
 «💾 پشتیبان و سلامت سوابق». Step 9 builds the events view and the backup and health view, and moves
 the camera service's evidence grid, unchanged, under «📸 عکس قطعه‌ها», with the `calibration` kind
-and outcome («کالیبراسیون») it lacked. The other four say in Persian that their table is not built
-yet and where their records show meanwhile, with a button to the events view and their chip; step
-10 builds them. Opening the tab loads the view last open.
+and outcome («کالیبراسیون») it lacked. Step 10 builds the other four, described in *Step 10: the
+four views and the hooks* below. Opening the tab loads the view last open.
 
 ### «📒 رویدادها»
 
@@ -1101,6 +1100,75 @@ Every request of the journal's section goes to `JOURNAL = 'http://localhost:8083
 'Asia/Tehran'})` with ASCII digits and a 24-hour clock that never shows 24:00: 2026-10-19T00:07:31Z
 is `1405/07/27 03:37`. A browser without the Persian calendar gets `journal_store.g2j`'s arithmetic
 at the fixed +3:30. Both are tested against `scripts/fixtures/jalali.json`.
+
+### Step 10: the four views and the hooks
+
+Step 10 builds the four views the bar held as placeholders, and the page's hooks that write the
+records they read. ⚠ **A record, not a safety function**, as in step 9: nothing here stops, limits,
+moves or enables anything. The hooks run after the motion, stop or pause they report has already
+acted, and every journal call is asynchronous (the outbox) and wrapped so that it cannot throw into
+the code it records. The standing residuals are unchanged: a single-channel E-stop that needs a
+person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect
+of `106r` on a Z lift is unproven.
+
+Each view reads the service through `journalLoadSlot`. A refusal shows its Persian reason with
+`journalGetProblem`; a service that is down shows `journal_down`. Nothing waits for the service to
+start a run or to save a record.
+
+- **«🏭 تولید».** The runs of one kind, «تولید واقعی» or «تست مسیر» (the route-test default), by
+  production day or by shift, from `/api/production/report`. The range opens on the last seven
+  days (`JOURNAL_PROD_DAYS`) and can be typed in. Cancelled and open runs are listed apart, each with
+  its shift, state, job name and start time. The total row is the report's totals. A note says that
+  every run is a route test until a pick-and-place cycle exists. «⬇ خروجی Excel (CSV)» links the
+  same view's export.
+- **The shift editor** holds up to six shifts (`JOURNAL_SHIFT_SLOTS`): a name of 1 to 20 characters,
+  a start as HH:MM, no repeated name and no repeated start. «شیفت‌های پیش‌فرض» fills A 07:00,
+  B 15:00 and C 23:00 in the form and saves nothing. «ذخیرهٔ شیفت‌ها» posts `{uid, key: 'shifts',
+  value}` to `/api/settings` and shows the service's answer in place, so a refusal is shown with
+  its reason and nothing is queued. The report says whether its grouping uses a saved setting or
+  the defaults.
+- **«🔧 نگهداری».** The counters from `/api/usage`: since the last reset, the lifetime total, the
+  last reset, and «صفر کن». The view says that they count commands sent, not actions confirmed.
+  «صفر کن» asks «چه کاری انجام شد؟», refuses an empty answer and one over 2000 characters, and
+  posts a marker `{item, metric, action: 'reset', note}` through the outbox. A reset deletes
+  nothing: the lifetime total stays, and the count since the reset starts again from the marker.
+- **«📏 اندازه‌گیری‌ها».** Repeat tests, wobble tests and homings from `/api/measurements`, newest
+  first, 200 rows, filtered by kind. Failed rows are red and aborted rows amber; each row leads
+  with its own figures and keeps its data under «همهٔ داده». A trend per figure (the repeat test's
+  maximum and mean, the wobble, the homing's seconds) uses done rows only, and the view says that
+  failed and aborted rows are in the table and not in the charts.
+- **«🎯 تنظیمات و کالیبراسیون».** The nozzle-offset history (`nozzle-calibration.json`), the history
+  of `machine-state.json` and `job.json` (a file not on that list is not asked for), each version
+  with «⬇ دانلود این نسخه», which saves the stored text as a JSON file, and the vision-calibration
+  activations from `/api/vcal/history`. The camera calibration table (C8) belongs to
+  `camera_service` and is not repeated here.
+
+**The hooks.**
+
+- `motionRepeatTest` writes one `repeat_test` measurement, in its `finally`, for each test the
+  operator confirmed. A done test carries every round trip's error (rounded to 0.1 µm) and time,
+  the far corner, the home point, the profile, the maximum, mean and noise, the camera scale and
+  the distance. An aborted one has `outcome: 'aborted'` and `data.reason`: `move_refused`,
+  `marker_not_seen`, `not_stopped`, `trip_not_stopped`, `return_not_stopped`,
+  `marker_lost_after_trip`, `stop_before_start`, `stop_during_test` or `exception`. `stop_during_test`
+  is written whenever a STOP or Disarm came before the end, whatever the test was about to report (a
+  marker it could not see, a move the controller refused, a gantry that did not stop). The Persian text the page showed is
+  its `verdict`. The page's own `smtRepeatHist` is still written, as before.
+- `run4PointRunoutTest` writes one `wobble` measurement: done, with the four points by angle and
+  `wobble_um` (the verdict says the camera scale is not verified), or failed, with the points seen
+  and no `wobble_um`. It is aborted when a STOP or Disarm ended the sequence (reason
+  `stop_during_test`: no further rotation and no return to zero follows it) or when a rotation threw
+  (reason `exception`). Its subject is `nozzle:N`.
+- The runner writes `run.start` once its fiducial read has passed, and not when a STOP, Disarm, pause or cancel came during it, and `run.end` with
+  `end_state: 'cancelled'` and `why` one of `stop`, `replaced` or `no_moves`, and `run.paused` only
+  from a run that was going. The production record carries the same `run_uid`. The PowerShell
+  re-serialises that body and keeps the field in `production-log.jsonl`, and the service joins the two by it.
+- `journalMigrateRepeatHist` moves each `smtRepeatHist` entry into the journal once, with uid
+  `repeathist:<when>:<label>` (a hash of the entry when there is no `when`, or when that uid would be
+  over 128 characters), `imported_from: 'smtRepeatHist'`, and `t_ms` from `when`. Without a `when`,
+  the service takes the time the row arrives. The flag `smtRepeatHistJournaled` stops a second move.
+  These rows are the old browser history, not a verified calibration.
 
 ## The command line
 
@@ -2136,6 +2204,63 @@ from the plan's words.
   37 built with `+`; the plan counted 61 of 86). The others show the server's English under the
   cause's Persian title.
 
+### Where the plan was silent (step 10)
+
+Implementation choices taken in step 10, each the conservative one, and where the code differs
+from the plan's words.
+
+- **The test is still `scripts/test_page_journal.mjs`**, as in step 9. Step 10 adds sections 11
+  to 18 and an extension of section 10 against the real service. `scripts/test_journal_store.py`
+  gains section 22: the measurement bodies as the page sends them, the kind filter, `run.paused`
+  writing no run row, and the route-test report's totals.
+- **The run's identity is on `runJ`, not on the clock.** `runJ = {uid, started}` is set only by
+  `journalRunBegin`, after the fiducial read has passed, and cleared by `journalRunClose` and by
+  `finishRun`. The plan put `run_uid` on `newRunClock`. A run whose marks cannot be read starts
+  nothing, so it has no run_uid, no `run.start` and nothing to end.
+- **`run.start` waits for the fiducial read.** A run that the page refuses or cannot start leaves no
+  start row. The plan's new-run branch of `prepareRun` is read as the point where the run is
+  established, which is after the read. A STOP, Disarm, pause or cancel during the read, the last
+  mark's included, leaves no start row either.
+- **`runJ` is cleared before the production POST** in `finishRun`, so nothing after that point can
+  end the run. A completed run therefore gets no `run.end`; the production line ends it.
+- **`run.end` only for an established run.** A stop, a replacement or a zero-move run that never
+  had a `runJ` writes nothing. A replaced run (a new list while a paused one waits) ends as
+  `replaced` with the placements it reached. A zero-move run ends as `no_moves`.
+- **`run.paused` only from a run that was going.** A pause pressed while the run is stopped records
+  nothing, and the run stays open. A resume past the first placement goes on under the same
+  `run_uid`: no new `run.start` and no `run.end`.
+- **A global STOP ends a run's step, not the run.** The STOP button does not call ⏹ لغو. The placement
+  step it lands in fails, and the runner pauses the run, recording `run.paused` with where it stood.
+  The run stays open until ⏹ لغو ends it (`run.end`, `cancelled`, `why: 'stop'`) or «▶ شروع تست مسیر» resumes it under
+  the same `run_uid`.
+- **Pre-confirm refusals are not tests, and are not recorded.** No datum yet, no mark configured
+  and a declined confirmation end before the record exists. A STOP after the confirmation is
+  recorded as `stop_before_start`, aborted, because the operator did confirm the test.
+- **The wobble's exception path is recorded, and the button comes back.** An exception out of
+  `rotateNozDeg` ends the test as `aborted`, reason `exception`, and the button is enabled again. The
+  pre-existing routine had neither: its button stayed disabled until the page was reloaded, and no
+  record was written. The `api()` helper catches its own errors, so this path is not expected to run.
+- **A STOP ends the wobble sequence before its next move.** The routine checks the STOP count before
+  each rotation and before its return to zero, and asks for neither after a STOP. Before this, it went
+  on and turned the nozzle back to zero, and the nozzle is now left where the stop found it. The
+  on-screen line says so.
+- **The shift editor sends directly.** Its answer must show the operator, including a refusal, so
+  the editor posts to `/api/settings` itself and queues through the outbox only when the service
+  cannot be reached or does not answer within 8 s.
+- **A reset needs a note.** The plan asks «چه کاری انجام شد؟» but does not say it must be answered.
+  An empty answer records nothing, and so does a cancelled prompt.
+- **The production view opens on seven days** (`JOURNAL_PROD_DAYS`). The plan gave no default range.
+- **Hours keep one decimal; counts are whole.** A gantry's hours are shown to one decimal place, so
+  1.5 h is not shown as 2 h. A count, or a unit this page does not know, is shown whole.
+- **The migration's uid has a fallback.** An entry with no `when`, or whose uid would be over 128
+  characters (the service's limit), takes a hash of its contents. The flag is set once the rows
+  are in the outbox, so a storage refusal can cause a second move but never a missing row.
+- **A repeat test that succeeds clears its reason.** The record's `reason` is `''` on a done test;
+  before this, a stale default `exception` could be sent with a good result.
+- **The on-screen wobble line keeps its Latin digits.** The line «تست ناموفق: فقط N از ۴ نقطه دیده
+  شد» predates the journal and writes N with `${pts.length}`. The record's verdict uses Persian
+  digits. Neither was changed here, and the test checks both as written.
+
 ## Not yet run on the machine PC
 
 Everything above is tested on Linux. These Windows behaviours are not, and need a run on the
@@ -2305,6 +2430,25 @@ With the machine DISARMED and nobody near it; none of this moves anything.
 5. «💾 پشتیبان و سلامت سوابق»: «💾 پشتیبان‌گیری الان» says the backup was taken, and the folder
    shown holds the new `smt-YYYYMMDD-HHMMSS.db` with its `.sha256`.
 6. «⬇ خروجی Excel (CSV)» downloads a file Excel opens with the Persian intact.
+
+### The records views on the machine PC (step 10, by hand)
+
+With the machine DISARMED and nobody near it, except where a step says otherwise.
+
+1. «🏭 تولید»: the route-test runs of today are listed with their job names. Save the shifts A
+   07:00, B 15:00 and C 23:00 with «ذخیرهٔ شیفت‌ها»: the note under the table changes from the
+   default shifts to a saved choice. Save an empty or a repeated shift: the form says why and
+   nothing is sent.
+2. «🔧 نگهداری»: the counters are listed with their lifetime totals. «صفر کن» on one, with no
+   note, changes nothing. With a note, the page says it is queued, and the count «از آخرین صفر
+   کردن» reads 0 after the next reading, while the lifetime total stays as it was.
+3. «📏 اندازه‌گیری‌ها»: after one repeat test (step 5), its row appears with its maximum, mean and
+   noise. Failed and aborted tests are listed in red and amber.
+4. «🎯 تنظیمات و کالیبراسیون»: the nozzle-offset history shows the last change; «⬇ دانلود این نسخه»
+   on a version saves a JSON file with that text.
+5. One repeat test, with a person at the E-stop, as the page's own confirmation asks: its record
+   appears in «📏» within a few seconds, with its trips and its maximum. A test stopped by hand
+   appears as aborted, with its reason.
 
 ## How to test
 
@@ -2770,3 +2914,40 @@ PowerShell 5.1 (`powershell.exe`) is exercised only on the machine PC.
     a cap of 400; 408 and 429 made permanent; one word of `disk_low` changed; the health poll
     running while hidden; a `.disabled` set on ARM; STOP made to wait for the outbox's flush
     before its own request.
+16. Step 10 (run by items 4, 13 and 15): `scripts/test_page_journal.mjs` sections 11 to 18, and
+    the step-10 checks of section 10 against the real `journal_service.py`. Section 11, the
+    production view: the shift editor's defaults and its validation, a valid set sent at once
+    with a uid and no `t_ms`, a refusal shown with its reason and nothing queued, a save queued
+    while the service is down, and one that hangs for 8 s queued. Section 12, the maintenance
+    view: the counters and their escaping, «صفر کن» asked, a cancelled, empty and over-long
+    answer each recording nothing, and a reset sent as a marker through the outbox with its item,
+    metric, action and trimmed note. Section 13, the measurements: the table, the failed red and
+    the aborted amber, the trends from done rows, and the escaping. Section 14, the settings: the
+    history of each file, the download of a version, and the vision-calibration activations.
+    Section 15, the one-time move of `smtRepeatHist`: the uid from `when`, stable across reloads,
+    and the flag. Section 16, the repeat test's rig: a confirmed test that runs to the end writes
+    one `repeat_test` record with every trip's error and time; each abort (`move_refused`,
+    `marker_lost_after_trip`, `trip_not_stopped`, `exception`, `stop_before_start`,
+    `marker_not_seen`) writes its own reason; a STOP or Disarm at the first settle, at a settle after
+    a trip, or during a trip writes `stop_during_test`, with no move after it; a test refused before
+    it is confirmed writes none. Section 17, the wobble: four points give a done record with
+    `wobble_um`, two points a failed record without it; a STOP during a camera read, or before a
+    rotation, ends the sequence with no further rotation and no return to zero (`stop_during_test`);
+    an exception is recorded and the button comes back. Section 18, the runner: `run.start` once the
+    marks are read, the production record carrying the same `run_uid`, a cancelled `run.end` for a
+    stop, a paused run's `run.paused`, a resume with no new start, a replaced list's `replaced` end,
+    and `no_moves`; a STOP, pause or cancel during the last fiducial mark's read starts no run, which
+    is checked in `prepareRun`, in `journalRunBegin`, and in the real `readFiducials` (which stops
+    before the next mark); a global STOP during a run is recorded as `run.paused`, and ⏹ لغو then ends
+    it. Each of these mutations of the page is caught: the STOP checks in `readFiducials` (before a
+    mark, and after the last), `prepareRun`'s STOP count and its `runAbort` check, `journalRunBegin`'s
+    guard, the repeat test's `stop_during_test`, the wobble's STOP checks before a rotation and before
+    the return, its exception record and its button, `pauseAutoJob`'s `run.paused` record, the counters'
+    decimals, and the production refresh after a delivery.
+    Section 10 against the real service: the repeat and wobble rows read back, the shifts reach
+    the report as a saved setting, the reset appears as a maintenance event, and the move reaches
+    the service once.
+    `python3 -I scripts/test_journal_store.py`, section 22, on Python 3.8 and 3.13: the
+    measurement bodies as the page sends them are stored once each (a retried post is not a
+    second row), the kind filter, an unknown kind refused, `run.paused` writing no run row, and
+    the route-test report counting a completed run once and listing a cancelled one apart.

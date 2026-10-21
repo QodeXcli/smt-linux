@@ -22,7 +22,7 @@
 // limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards
 // acknowledge nothing, so a Z height is a belief; no software stop reaches the head board's Z
 // lifts or rotations, and the effect of 106r on a Z lift is unproven.
-import { readFileSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { readFileSync, mkdtempSync, mkdirSync, rmSync, appendFileSync } from 'node:fs';
 import { spawnSync, spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -121,6 +121,16 @@ if (py) {
     '       "filled": filled, "disk_low_changed": low, "uid_max": jsvc.UID_MAX, "note_max": jsvc.NOTE_MAX_CHARS,',
     '       "subject_ranges": js.SUBJECT_RANGES, "default_shifts": js.DEFAULT_SHIFTS, "tz_offset_min": js.TZ_OFFSET_MIN,',
     '       "allowed_origins": list(jsvc.ALLOWED_ORIGINS)}',
+    // Step 10: the routes the service serves (the page may call no other), and the texts and
+    // lists the views print, which the page must carry word for word.
+    'out.update({"routes": {"GET": sorted(jsvc.GET_ROUTES), "POST": sorted(jsvc.POST_ROUTES)},',
+    '  "run_kind_fa": js.RUN_KIND_FA, "run_status_fa": js.RUN_STATUS_FA,',
+    '  "measurement_kind_fa": js.MEASUREMENT_KIND_FA, "measurement_outcome_fa": js.MEASUREMENT_OUTCOME_FA,',
+    '  "measurement_kinds": list(js.MEASUREMENT_KINDS), "measurement_outcomes": list(js.MEASUREMENT_OUTCOMES),',
+    '  "production_note_fa": js.PRODUCTION_NOTE_FA, "usage_note_fa": js.USAGE_NOTE_FA,',
+    '  "since_reset_note_fa": js.SINCE_RESET_NOTE_FA, "config_files": list(js.CONFIG_FILES),',
+    '  "page_event_kinds": list(jsvc.PAGE_EVENT_KINDS), "setting_keys": list(jsvc.SETTING_KEYS),',
+    '  "uid_max": jsvc.UID_MAX})',
     'sys.stdout.write(json.dumps(out, ensure_ascii=True))',
   ].join('\n');
   const t = spawnSync(py.exe, ['-I', '-c', PY, ROOT], { encoding: 'utf8', env: pyEnv, cwd: ROOT });
@@ -199,6 +209,10 @@ function newJournal() {
     shifts: [{ name: 'A', start: '07:00' }, { name: 'B', start: '15:00' }, { name: 'C', start: '23:00' }], shiftsSource: 'setting',
     postAnswers: [],   // one per POST, in order: a status, {status, body}, 'down' or 'hang'; 200 when empty
     posts: [],
+    // What the step-10 views read. report: the body of /api/production/report (null: shifts and no rows).
+    // usage: the body of /api/usage. measurements: the rows of /api/measurements, newest first, kind-filtered.
+    // config: {file: {changes, versions}} for /api/config/history (a file not listed is a 404). vcal: /api/vcal/history.
+    report: null, usage: null, measurements: [], config: {}, vcal: { activations: [] },
     backup: { status: 200, body: { ok: true, file: 'smt-20261019-080000.db', sha256: 'ab'.repeat(32), bytes: 4096, mirror: null, failures: [], warnings: [] } },
     answer(r) {
       if (J.override) { const a = J.override(r); if (a !== undefined) return a; }
@@ -210,7 +224,20 @@ function newJournal() {
         if (p === '/api/kinds') return { status: 200, body: J.kinds };
         if (p === '/api/events/summary') return { status: 200, body: J.summary };
         if (p === '/api/events') return stubEvents(J.events, r.query);
-        if (p === '/api/production/report') return { status: 200, body: { shifts: J.shifts, shifts_source: J.shiftsSource, rows: [] } };
+        if (p === '/api/production/report') return { status: 200, body: J.report || { shifts: J.shifts, shifts_source: J.shiftsSource, rows: [] } };
+        if (p === '/api/usage') return { status: 200, body: J.usage || { rows: [], note_fa: '', since_reset_note_fa: '' } };
+        if (p === '/api/measurements') {
+          let list = J.measurements.slice().sort((a, b) => b.t_ms - a.t_ms);
+          const kind = r.query.get('kind');
+          if (kind) list = list.filter(m => m.kind === kind);
+          return { status: 200, body: { measurements: list.slice(0, Number(r.query.get('limit') || 200)) } };
+        }
+        if (p === '/api/config/history') {
+          const file = r.query.get('file');
+          const h = Object.prototype.hasOwnProperty.call(J.config, file) ? J.config[file] : null;
+          return h ? { status: 200, body: Object.assign({ file }, h) } : { status: 404, body: { ok: false, reason: 'not_found', error: String(file) } };
+        }
+        if (p === '/api/vcal/history') return { status: 200, body: J.vcal };
         return { status: 404, body: { ok: false, reason: 'not_found', error: p } };
       }
       if (p === '/api/backup/now') return J.backup;
@@ -239,10 +266,13 @@ for (const m of markup.matchAll(/<([a-zA-Z][a-zA-Z0-9]*)\s([^>]*?)>/g)) {
 function segButtons(id, attr) {
   const start = markup.indexOf(`id="${id}"`);
   const end = markup.indexOf('</div>', start);
-  return [...markup.slice(start, end).matchAll(new RegExp(`${attr}="([^"]+)"[^>]*>([^<]*)<`, 'g'))].map(m => ({ value: m[1], label: m[2] }));
+  return [...markup.slice(start, end).matchAll(new RegExp(`${attr}="([^"]*)"[^>]*>([^<]*)<`, 'g'))].map(m => ({ value: m[1], label: m[2] }));
 }
 const VIEW_BUTTONS = segButtons('jViews', 'data-jview');
 const RANGE_BUTTONS = segButtons('jRanges', 'data-range');
+// The segmented bars the page presses, and the attribute that names each button's value.
+const SEG_BARS = { jViews: 'data-jview', jRanges: 'data-range', jProdKinds: 'data-pkind', jProdGroups: 'data-pgroup', jMeasKinds: 'data-mkind' };
+const escapeRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 function makePage(opts) {
   opts = opts || {};
@@ -362,11 +392,20 @@ function makePage(opts) {
     if (i.hidden) preset.hidden = true;
     if (i.href !== undefined) preset.href = i.href;
     const el = element(`#${id}`, preset);
-    if (id === 'jViews' || id === 'jRanges') {
-      const list = (id === 'jViews' ? VIEW_BUTTONS : RANGE_BUTTONS).map(b => {
-        const btn = element(`#${id} [${b.value}]`, { dataset: id === 'jViews' ? { jview: b.value } : { range: b.value }, label: b.label });
+    if (SEG_BARS[id]) {
+      // Each button carries its value as the bar's attribute (and its dataset), with aria-pressed
+      // starting as the markup has it; the bar answers querySelectorAll with its buttons.
+      const attr = SEG_BARS[id];
+      const camel = attr.slice(5).replace(/-(\w)/g, (_, c) => c.toUpperCase());
+      const list = segButtons(id, attr).map(b => {
+        const btn = element(`#${id} [${b.value}]`, { dataset: { [camel]: b.value }, label: b.label });
+        btn.setAttribute(attr, b.value);
         return btn;
       });
+      for (const btn of list) {
+        const m = new RegExp(`${attr}="${escapeRe(btn.getAttribute(attr))}"[^>]*aria-pressed="(\\w+)"`).exec(markup);
+        if (m) btn.setAttribute('aria-pressed', m[1]);
+      }
       el.querySelectorAll = () => list;
       el.__buttons = list;
     }
@@ -434,6 +473,8 @@ function makePage(opts) {
     await P.settle();
   };
   P.j = (pathname, method) => requests.filter(r => r.origin === 'localhost:8083' && r.pathname === pathname && (!method || r.method === method));
+  // The same requests, with each body read as JSON: a request keeps its body as the text the page sent.
+  P.jbody = (pathname, method) => P.j(pathname, method).map(r => { try { return JSON.parse(r.body); } catch (e) { return null; } });
   P.outbox = () => { const raw = storage.get('smtJournalOutbox'); return raw ? JSON.parse(raw) : null; };
   P.warnCodes = () => P.json('jState.warnings.map(w => w.code)');
   P.boot = async () => {
@@ -685,6 +726,72 @@ await P0.boot();
     typeof pageWarn.previous_session_armed === 'string' && pageWarn.previous_session_armed.includes('نه اندازه‌گیری وضعیت درایو')
       && pageWarn.previous_session_armed.includes('DISARM') && P0.json('JOURNAL_URGENT').includes('previous_session_armed'),
     pageWarn.previous_session_armed);
+}
+
+// =========================================================================================
+// 4b. Step 10: the views' texts, lists and markup against journal_store and journal_service
+// =========================================================================================
+{
+  const sameMap = (a, b) => {
+    const ka = Object.keys(a || {}).sort(), kb = Object.keys(b || {}).sort();
+    return ka.length > 0 && ka.join('|') === kb.join('|') && ka.every(k => a[k] === b[k]);
+  };
+  const sameList = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+  // The markup of the views, by its ids and buttons, read the way a browser would.
+  const viewIds = {
+    production: ['jProdCsv', 'jProdKinds', 'jProdGroups', 'jProdFrom', 'jProdTo', 'jProdStatus', 'jProdShifts', 'jProdTable', 'jProdOpen', 'jShiftEdit',
+      'jShiftStatus', 'jShift1Name', 'jShift1Start', 'jShift6Name', 'jShift6Start'],
+    maintenance: ['jUsageSince', 'jUsageTable', 'jUsageStatus'],
+    measurements: ['jMeasKinds', 'jMeasStatus', 'jMeasTrend', 'jMeasTable'],
+    settings: ['jNozzleChanges', 'jNozzleVersions', 'jVcalTable', 'jCfgFile', 'jCfgChanges', 'jCfgVersions'],
+  };
+  const order = ['events', 'production', 'maintenance', 'measurements', 'settings', 'photos', 'health'];
+  const inView = (v, id) => {
+    const start = markup.indexOf(`id="jView-${v}"`);
+    const next = order.slice(order.indexOf(v) + 1).map(w => markup.indexOf(`id="jView-${w}"`)).filter(x => x > start);
+    const end = next.length ? Math.min(...next) : markup.length;
+    const at = markup.indexOf(`id="${id}"`);
+    return at > start && at < end;
+  };
+  const missing = [];
+  for (const [v, ids] of Object.entries(viewIds)) for (const id of ids) if (!inView(v, id)) missing.push(v + '/' + id);
+  report('each step-10 view has its controls in its own panel (ids, the shift editor\'s six rows, the trend and table hosts)', missing.length === 0, missing.join(', '));
+  const bar = (id, attr) => segButtons(id, attr).map(b => b.value).join('|');
+  report('the bars carry their values: kinds production|route_test, groups day|shift, measurement kinds all, then each kind',
+    bar('jProdKinds', 'data-pkind') === 'production|route_test' && bar('jProdGroups', 'data-pgroup') === 'day|shift'
+      && bar('jMeasKinds', 'data-mkind') === '|repeat_test|wobble|homing', `${bar('jProdKinds', 'data-pkind')} / ${bar('jProdGroups', 'data-pgroup')} / ${bar('jMeasKinds', 'data-mkind')}`);
+  const pressed = (id, attr, value) => new RegExp(`${attr}="${escapeRe(value)}" aria-pressed="true"`).test(markup.slice(markup.indexOf(`id="${id}"`), markup.indexOf('</div>', markup.indexOf(`id="${id}"`))));
+  report('the default presses are «تست مسیر», «روز» and «همه» (the view\'s start state)',
+    pressed('jProdKinds', 'data-pkind', 'route_test') && pressed('jProdGroups', 'data-pgroup', 'day') && pressed('jMeasKinds', 'data-mkind', ''));
+  const cfgSel = /<select id="jCfgFile"[\s\S]*?<\/select>/.exec(markup);
+  const cfgOpts = cfgSel ? [...cfgSel[0].matchAll(/<option value="([^"]+)"/g)].map(m => m[1]) : [];
+  report('the settings view picks between the two files the page is allowed to show (JOURNAL_CONFIG_FILES)',
+    sameList(cfgOpts, P0.json('JOURNAL_CONFIG_FILES')) && sameList(cfgOpts, ['machine-state.json', 'job.json']), cfgOpts.join(', '));
+  report('the page sends only the events its service knows: run.start, run.end and run.paused, and the setting key shifts',
+    sameList([...new Set([...sectionCode.matchAll(/kind: '(run\.\w+)'/g)].map(m => m[1]))].sort(), ['run.end', 'run.paused', 'run.start'])
+      && /key: 'shifts'/.test(sectionCode));
+  report('the usage reset needs a note of at most 2000 characters, and the page\'s limit is that', P0.page('JOURNAL_NOTE_MAX') === 2000 && P0.page('JOURNAL_UID_MAX') === 128);
+  report('the event chips that the views link to exist (maintenance, measurement, config)',
+    ['maintenance', 'measurement', 'config'].every(c => P0.json('JOURNAL_CATEGORIES').some(([k]) => k === c)));
+  if (pyTables) {
+    report('JOURNAL_RUN_KIND_FA equals journal_store.RUN_KIND_FA word for word', sameMap(P0.json('JOURNAL_RUN_KIND_FA'), pyTables.run_kind_fa));
+    report('JOURNAL_RUN_STATUS_FA equals journal_store.RUN_STATUS_FA word for word', sameMap(P0.json('JOURNAL_RUN_STATUS_FA'), pyTables.run_status_fa));
+    report('JOURNAL_MEAS_KIND_FA equals journal_store.MEASUREMENT_KIND_FA word for word', sameMap(P0.json('JOURNAL_MEAS_KIND_FA'), pyTables.measurement_kind_fa));
+    report('JOURNAL_MEAS_OUTCOME_FA equals journal_store.MEASUREMENT_OUTCOME_FA word for word', sameMap(P0.json('JOURNAL_MEAS_OUTCOME_FA'), pyTables.measurement_outcome_fa));
+    report('JOURNAL_MEAS_KINDS and the store agree on the measurement kinds', sameList(P0.json('JOURNAL_MEAS_KINDS'), pyTables.measurement_kinds));
+    report('the page\'s uid limit is journal_service.UID_MAX', P0.page('JOURNAL_UID_MAX') === pyTables.uid_max);
+    report('the production view\'s note is journal_store.PRODUCTION_NOTE_FA, word for word, in the markup',
+      markup.includes(pyTables.production_note_fa) && markup.includes('تا وقتی چرخهٔ برداشتن و گذاشتن قطعه ساخته نشده، همهٔ اجراها «تست مسیر» هستند.'));
+    report('the maintenance note is journal_store.USAGE_NOTE_FA, word for word, in the markup', markup.includes(pyTables.usage_note_fa));
+    report('every config file the page can show is one the store keeps', P0.json('JOURNAL_CONFIG_FILES').every(f => pyTables.config_files.includes(f))
+      && pyTables.config_files.includes(P0.page('JOURNAL_NOZZLE_FILE')));
+    report('the page\'s events are the service\'s page-event kinds, and the setting is one the service takes',
+      pyTables.page_event_kinds.every(k => ['run.start', 'run.end', 'run.paused'].includes(k)) && pyTables.setting_keys.includes('shifts'));
+    report('the measurement kinds the page lists are the store\'s, in the store\'s order', sameList(['', ...pyTables.measurement_kinds],
+      segButtons('jMeasKinds', 'data-mkind').map(b => b.value)));
+  } else {
+    skip('step 10 texts and lists against journal_store and journal_service (no Python)');
+  }
 }
 
 // =========================================================================================
@@ -1543,15 +1650,889 @@ for (const mode of ['hang', 'down']) {
   report(`no error from the journal section with the service ${mode}`, P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
 }
 
-// Every request any page made in the sections above went to a known place.
+// =========================================================================================
+// 11. «🏭 تولید»: the report's query, the table, the open lines and the shift editor
+// =========================================================================================
 {
-  const journalPaths = new Set(['/api/health', '/api/kinds', '/api/events', '/api/events/summary', '/api/production/report', '/api/note', '/api/backup/now']);
-  const elsewhere = allRequests.filter(r => !['localhost:8080', 'localhost:8082', 'localhost:8083'].includes(r.origin));
-  report('every request went to localhost (8080, 8082 or 8083), none anywhere else', elsewhere.length === 0, elsewhere.map(r => r.url).slice(0, 3).join(' '));
-  const odd = allRequests.filter(r => r.origin === 'localhost:8083' && !journalPaths.has(r.pathname));
-  report('the journal\'s requests are the service\'s routes only', odd.length === 0, odd.map(r => r.path).slice(0, 3).join(' '));
-  const onServer = allRequests.filter(r => r.origin === 'localhost:8080' && journalPaths.has(r.pathname));
-  report('none of the journal\'s requests went to this page\'s server (STOP\'s six connections stay its own)', onServer.length === 0, onServer.map(r => r.path).slice(0, 3).join(' '));
+  const P = makePage();
+  await P.boot();
+  P.setTab('evidence');
+  await P.settle();
+  const today = P.page('journalDayName(Date.now())');
+  const weekAgo = P.page('journalDayName(Date.now() - 6 * 86400000)');
+  const lastGet = path => P.j(path, 'GET').slice(-1)[0];
+  const repCount = () => P.j('/api/production/report', 'GET').length;
+  P.page("journalSetView('production')");
+  await P.settle();
+  const q = lastGet('/api/production/report').query;
+  report('«🏭 تولید» asks for the last seven Tehran days, by day, of route tests',
+    today === '2026-10-19' && weekAgo === '2026-10-13' && q.get('from') === weekAgo && q.get('to') === today
+      && q.get('group') === 'day' && q.get('kind') === 'route_test', `${weekAgo}..${today} ${q && q.toString()}`);
+  report('...its date boxes hold that range, and the bars show «تست مسیر» and «روز» pressed',
+    P.el('jProdFrom').value === weekAgo && P.el('jProdTo').value === today
+      && JSON.stringify(P.el('jProdKinds').__buttons.map(b => b.getAttribute('aria-pressed'))) === '["false","true"]'
+      && JSON.stringify(P.el('jProdGroups').__buttons.map(b => b.getAttribute('aria-pressed'))) === '["true","false"]');
+  const csv = new URL(P.el('jProdCsv').href);
+  report('the CSV link is the same report, as the service\'s export of that view',
+    csv.origin + csv.pathname === 'http://localhost:8083/api/export.csv' && csv.searchParams.get('view') === 'production'
+      && csv.searchParams.get('from') === weekAgo && csv.searchParams.get('to') === today && csv.searchParams.get('kind') === 'route_test'
+      && csv.searchParams.get('group') === 'day', P.el('jProdCsv').href);
+
+  // A report with a day, a cancelled run and the default shifts.
+  const rowOf = over => Object.assign({ day: '2026-10-19', jalali: '1405/07/27', shift: null, start_local: '07:00', start_ms: 0,
+    runs: 2, boards: 3, placements: 14, active_s: 754.5, avg_board_s: 251.5, clean_runs: 1, cancelled: 1, open: 0 }, over || {});
+  const totals = { runs: 2, boards: 3, placements: 14, active_s: 754.5, avg_board_s: 251.5, clean_runs: 1, cancelled: 1, open: 0 };
+  P.J.report = { group: 'day', kind: 'route_test', from: weekAgo, to: today,
+    shifts: [{ name: 'A', start: '07:00' }, { name: 'B', start: '15:00' }, { name: 'C', start: '23:00' }], shifts_source: 'default',
+    day_starts_at: '07:00', rows: [rowOf()], totals,
+    cancelled_runs: [{ run_uid: 'CX1', job_name: '<img src=x onerror=1>', started_ms: BASE_NOW - 3600000, finished_ms: null, day: today, jalali: '1405/07/27', shift: null }],
+    open_runs: [], note_fa: '' };
+  P.page('journalProdReload()');
+  await P.settle();
+  const tbl = P.el('jProdTable').innerHTML;
+  const trs = (tbl.match(/<tr/g) || []).length;
+  report('the table has ten columns, a row for the day, and the total row', (tbl.match(/<th scope="col">/g) || []).length === 10
+    && trs === 3 && tbl.includes('class="j-total"'), `${trs} rows`);
+  report('its figures are in Persian digits, its work time is the runner\'s clock, and a missing shift shows «—»',
+    tbl.includes(`<td>${P.page('journalNumFa(3)')}</td>`) && tbl.includes(`<td>${P.page('journalDurFa(754.5)')}</td>`)
+      && tbl.includes(`<td>${P.page("faNum('1405/07/27')")}</td>`) && tbl.includes('<td>—</td>'));
+  const open = P.el('jProdOpen').innerHTML;
+  report('a cancelled run is listed apart, with its state, and its job name is escaped',
+    open.includes('&lt;img src=x onerror=1&gt;') && !open.includes('<img') && open.includes(P.page('esc(JOURNAL_RUN_STATUS_FA.cancelled)')), open.slice(0, 160));
+  report('the shifts line says these are the default shifts, not a saved choice',
+    P.el('jProdShifts').textContent.includes(P.page('JOURNAL_VIEW_FA.prod_shifts_default')));
+  report('the shift editor shows the report\'s shifts on first load (A 07:00, B 15:00, C 23:00, the rest empty)',
+    P.el('jShift1Name').value === 'A' && P.el('jShift1Start').value === '07:00' && P.el('jShift3Start').value === '23:00'
+      && P.el('jShift4Name').value === '' && P.el('jShift6Start').value === '');
+
+  P.J.report = Object.assign({}, P.J.report, { group: 'shift', shifts_source: 'setting', rows: [rowOf({ shift: 'A', start_local: '07:00' })] });
+  P.page("journalProdGroup('shift')");
+  await P.settle();
+  report('grouped by shift, a row names its shift and start, and the default note is gone once a setting is kept',
+    P.el('jProdTable').innerHTML.includes(`<td>A · ${P.page("faNum('07:00')")}</td>`)
+      && !P.el('jProdShifts').textContent.includes(P.page('JOURNAL_VIEW_FA.prod_shifts_default'))
+      && lastGet('/api/production/report').query.get('group') === 'shift');
+
+  const n0 = repCount();
+  P.page("journalProdKind('production')");
+  await P.settle();
+  P.page("journalProdKind('bogus')");
+  await P.settle();
+  report('the kind bar takes «تولید واقعی» and «تست مسیر» only: the unknown kind is not asked for',
+    lastGet('/api/production/report').query.get('kind') === 'production' && repCount() === n0 + 1
+      && P.el('jProdKinds').__buttons[0].getAttribute('aria-pressed') === 'true');
+
+  // The range: two boxes, checked before anything is asked.
+  const setRange = (f, t) => { P.el('jProdFrom').value = f; P.el('jProdTo').value = t; };
+  const n1 = repCount();
+  setRange('2026-10-20', '2026-10-19');
+  P.page('journalProdApply()');
+  await P.settle();
+  const bad1 = P.el('jProdStatus').textContent === P.page('JOURNAL_MSG_FA.custom_bad');
+  setRange('19/10/2026', '2026-10-19');
+  P.page('journalProdApply()');
+  await P.settle();
+  const bad2 = P.el('jProdStatus').textContent === P.page('JOURNAL_MSG_FA.custom_bad');
+  report('a range that runs backwards, or is not a date, is refused before it is asked for', bad1 && bad2 && repCount() === n1);
+  P.el('jShift1Name').value = 'تایپ‌شده';
+  setRange('2026-10-01', '2026-10-03');
+  P.page('journalProdApply()');
+  await P.settle();
+  const qr = lastGet('/api/production/report').query;
+  report('a good range is asked for with its dates, and a reload of the range keeps what is typed in the shift editor',
+    qr.get('from') === '2026-10-01' && qr.get('to') === '2026-10-03' && qr.get('kind') === 'production' && qr.get('group') === 'shift'
+      && P.el('jShift1Name').value === 'تایپ‌شده');
+
+  P.J.override = r => (r.pathname === '/api/production/report' ? { status: 400, body: { ok: false, reason: 'bad_request', error: 'from is needed' } } : undefined);
+  P.page('journalProdReload()');
+  await P.settle();
+  report('a refused report says why, in Persian', P.el('jProdTable').innerHTML.includes(P.page('esc(JOURNAL_REFUSAL_FA.bad_request)')));
+  P.J.override = null;
+  P.J.mode = 'down';
+  P.page('journalProdReload()');
+  await P.settle();
+  report('a report the service cannot give says the journal is down', P.el('jProdTable').innerHTML.includes(P.page('esc(JOURNAL_WARN_FA.journal_down)')));
+  P.J.mode = 'up';
+  P.J.report = Object.assign({}, P.J.report, { rows: [], totals: {}, cancelled_runs: [], open_runs: [] });
+  P.page('journalProdReload()');
+  await P.settle();
+  report('a range with no run of the kind says so, and its open lines say none',
+    P.el('jProdTable').innerHTML.includes(P.page("esc(journalFill(JOURNAL_VIEW_FA.prod_empty, { 'نوع': JOURNAL_RUN_KIND_FA[jState.prod.kind] }))"))
+      && P.el('jProdOpen').innerHTML.includes(P.page('esc(JOURNAL_VIEW_FA.prod_open_none)')));
+
+  // The shift editor: what the service would refuse is not sent; what it takes is, at once.
+  const shiftPosts = () => P.j('/api/settings', 'POST').length;
+  const fillShifts = list => {
+    for (let i = 1; i <= 6; i++) {
+      const s = list[i - 1];
+      P.el('jShift' + i + 'Name').value = s ? s.name : '';
+      P.el('jShift' + i + 'Start').value = s ? s.start : '';
+    }
+  };
+  const trySave = async list => { fillShifts(list); P.page('journalShiftsSave()'); await P.settle(); return P.el('jShiftStatus').textContent; };
+  const n2 = shiftPosts();
+  const v1 = await trySave([{ name: '', start: '07:00' }]);
+  const v2 = await trySave([{ name: 'روز', start: '25:00' }]);
+  const v3 = await trySave([{ name: 'ب'.repeat(21), start: '07:00' }]);
+  const v4 = await trySave([{ name: 'روز', start: '07:00' }, { name: 'روز', start: '15:00' }]);
+  const v5 = await trySave([]);
+  report('the shift editor refuses, before it sends, a name or start that is missing, a bad start, a long name, a repeat, or no shift',
+    v1 === P.page("journalFill(JOURNAL_VIEW_FA.shift_bad_pair, { n: faNum(1) })")
+      && v2 === P.page("journalFill(JOURNAL_VIEW_FA.shift_bad_start, { n: faNum(1) })")
+      && v3 === P.page("journalFill(JOURNAL_VIEW_FA.shift_bad_name, { n: faNum(1) })")
+      && v4 === P.page('JOURNAL_VIEW_FA.shift_bad_unique') && v5 === P.page('JOURNAL_VIEW_FA.shift_bad_count') && shiftPosts() === n2,
+    [v1, v2, v3, v4, v5].join(' | '));
+  const g0 = repCount();
+  const n3 = shiftPosts();
+  const ok = await trySave([{ name: 'روز', start: '06:00' }, { name: 'شب', start: '18:00' }]);
+  const sent = P.jbody('/api/settings', 'POST').slice(-1)[0] || {};
+  report('a valid set goes to /api/settings at once, with its uid and no t_ms, and the page says it is saved',
+    shiftPosts() === n3 + 1 && ok === P.page('JOURNAL_VIEW_FA.shift_saved') && sent.key === 'shifts' && typeof sent.uid === 'string'
+      && sent.uid.length > 0 && !('t_ms' in sent)
+      && JSON.stringify(sent.value) === JSON.stringify([{ name: 'روز', start: '06:00' }, { name: 'شب', start: '18:00' }]), JSON.stringify(sent));
+  await P.advance(400);
+  report('...and the production report is read again 400 ms later, to show the new grouping', repCount() === g0 + 1);
+  P.J.postAnswers.push({ status: 400, body: { ok: false, reason: 'bad_request', error: 'shift A: start must be HH:MM, got 25:00' } });
+  const refused = await trySave([{ name: 'روز', start: '06:00' }]);
+  report('a shift the service refuses is shown with its reason, and nothing is queued',
+    refused === P.page("journalFill(JOURNAL_VIEW_FA.shift_refused, { 'علت': journalRefusalText('bad_request') + ' (shift A: start must be HH:MM, got 25:00)' })")
+      && (P.outbox() === null || P.outbox().items.filter(i => i.path === '/api/settings').length === 0), refused);
+  P.J.mode = 'down';
+  const queued = await trySave([{ name: 'روز', start: '06:00' }]);
+  P.J.mode = 'up';
+  const waiting = P.outbox() ? P.outbox().items.filter(i => i.path === '/api/settings') : [];
+  report('while the service is down, the shifts wait in the outbox, with no t_ms, and the page says so',
+    queued === P.page('JOURNAL_VIEW_FA.shift_queued') && waiting.length === 1 && waiting[0].body.key === 'shifts' && !('t_ms' in waiting[0].body), JSON.stringify(waiting));
+  await P.advance(30000);
+  report('...and reach the service once it is back', P.outbox().items.filter(i => i.path === '/api/settings').length === 0
+    && (P.jbody('/api/settings', 'POST').slice(-1)[0] || {}).key === 'shifts');
+  P.J.hangPaths.add('/api/settings');
+  fillShifts([{ name: 'روز', start: '06:00' }]);
+  P.page('journalShiftsSave()');
+  await P.advance(8500);
+  P.J.hangPaths.delete('/api/settings');
+  report('a save the service does not answer within 8 s is queued, not lost',
+    P.el('jShiftStatus').textContent === P.page('JOURNAL_VIEW_FA.shift_queued') && P.outbox().items.filter(i => i.path === '/api/settings').length === 1);
+  P.page('journalShiftsDefaults()');
+  report('the defaults go into the form, and nothing is sent for them',
+    P.el('jShift1Name').value === 'A' && P.el('jShift2Start').value === '15:00' && P.el('jShift3Start').value === '23:00'
+      && P.el('jShift4Name').value === '' && P.el('jShiftStatus').textContent === P.page('JOURNAL_VIEW_FA.shift_defaults'));
+  // An outbox delivery reads again the view on screen, and only that one: the production report is read
+  // again while it is on screen, and not while another view is.
+  P.page("journalSetView('production')");
+  await P.settle();
+  const prodReads = () => P.j('/api/production/report', 'GET').length;
+  const pr0 = prodReads();
+  P.page('journalAfterDelivery()');
+  await P.settle();
+  report('after an outbox delivery the production view reads its report again, while it is on screen', prodReads() === pr0 + 1);
+  P.page("journalSetView('maintenance')");
+  await P.settle();
+  const pr1 = prodReads();
+  P.page('journalAfterDelivery()');
+  await P.settle();
+  report('...and does not read it while another view is on screen', prodReads() === pr1);
+  report('no error from the production view', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+
+// =========================================================================================
+// 12. «🔧 نگهداری»: the counters, and «صفر کن» as a marker with a note
+// =========================================================================================
+{
+  const P = makePage();
+  await P.boot();
+  P.J.usage = {
+    rows: [
+      { item: 'nozzle:3', item_fa: 'نازل ۳', metric: 'z_down_cmd', label_fa: 'فرمان پایین‌بردن Z', unit: 'count', unit_fa: 'بار', since_reset: 4, total: 40, last_reset: { jalali: '1405/07/20', time_local: '10:00' } },
+      { item: 'gantry', item_fa: 'گانتری', metric: 'enabled_h', label_fa: 'زمان <i>روشن</i> بودن', unit: 'h', unit_fa: 'ساعت', since_reset: 1.5, total: 20, last_reset: null },
+    ],
+    since_reset_note_fa: 'یک ساعت پیش از صفر کردن هم در شمارش است.',
+  };
+  P.setTab('evidence');
+  P.page("journalSetView('maintenance')");
+  await P.settle();
+  const u = P.el('jUsageTable').innerHTML;
+  report('«🔧 نگهداری» reads the counters, and shows each with its lifetime total and its count since the last reset',
+    P.j('/api/usage', 'GET').length === 1 && (u.match(/<tr/g) || []).length === 3
+      && u.includes(`<td>${P.page('journalNumFa(1.5, 1) + " ساعت"')}</td>`) && u.includes(`<td>${P.page('journalNumFa(40, 0) + " بار"')}</td>`));
+  // A count is whole, as the page's own comment says: 4 and 40, never ۴٫۰ and ۴۰٫۰ (the hours keep one decimal).
+  report('a count is shown whole, and hours keep one decimal',
+    u.includes(`<td>${P.page('journalNumFa(4, 0) + " بار"')}</td>`) && !u.includes(P.page('journalNumFa(4, 1)')) && !u.includes(P.page('journalNumFa(40, 1)')));
+  report('each row has its «صفر کن», and a counter never reset says «هرگز»',
+    (u.match(/صفر کن<\/button>/g) || []).length === 2 && u.includes('onclick="journalUsageReset(0)"') && u.includes('onclick="journalUsageReset(1)"')
+      && u.includes(P.page('esc(JOURNAL_VIEW_FA.usage_never)')));
+  report('a label from the server is escaped', u.includes('زمان &lt;i&gt;روشن&lt;/i&gt; بودن') && !u.includes('<i>روشن'));
+  report('the note on what a reset is stays under the table', P.el('jUsageSince').textContent === 'یک ساعت پیش از صفر کردن هم در شمارش است.');
+
+  const resets = () => P.j('/api/usage/reset', 'POST').length;
+  let asked = null;
+  P.sandbox.prompt = m => { asked = m; return null; };
+  P.page('journalUsageReset(0)');
+  await P.settle();
+  report('«صفر کن» asks what was done, and a cancelled question records nothing',
+    asked === P.page('JOURNAL_VIEW_FA.reset_ask') && resets() === 0 && P.el('jUsageStatus').textContent === P.page('JOURNAL_VIEW_FA.reset_cancel'));
+  P.sandbox.prompt = () => '   ';
+  P.page('journalUsageReset(0)');
+  await P.settle();
+  report('an empty answer records nothing, and says so', resets() === 0 && P.el('jUsageStatus').textContent === P.page('JOURNAL_VIEW_FA.reset_need'));
+  P.sandbox.prompt = () => 'ن'.repeat(2001);
+  P.page('journalUsageReset(0)');
+  await P.settle();
+  report('an answer over 2000 characters records nothing, and says so', resets() === 0 && P.el('jUsageStatus').textContent === P.page('JOURNAL_VIEW_FA.reset_long'));
+  P.sandbox.prompt = () => '  نازل را تمیز کردم  ';
+  P.page('journalUsageReset(0)');
+  await P.settle();
+  const r1 = P.jbody('/api/usage/reset', 'POST').slice(-1)[0] || {};
+  report('a reset is a marker through the outbox: item, metric, action and the note, trimmed',
+    resets() === 1 && r1.item === 'nozzle:3' && r1.metric === 'z_down_cmd' && r1.action === 'reset'
+      && r1.note === 'نازل را تمیز کردم' && typeof r1.uid === 'string' && typeof r1.t_ms === 'number', JSON.stringify(r1));
+  report('...the page says it is queued, and the outbox is empty once the service has taken it',
+    P.el('jUsageStatus').textContent === P.page('JOURNAL_VIEW_FA.reset_queued') && P.outbox().items.length === 0);
+  const g0 = P.j('/api/usage', 'GET').length;
+  await P.advance(400);
+  report('after the marker is taken, the counters are read again, since the view is on screen', P.j('/api/usage', 'GET').length === g0 + 1);
+  report('no error from the maintenance view', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+
+// =========================================================================================
+// 13. «📏 اندازه‌گیری‌ها»: the table, the trends, the kind bar, escaping
+// =========================================================================================
+{
+  const P = makePage();
+  await P.boot();
+  const mrow = (o, body) => Object.assign({ event_id: 1, t_ms: BASE_NOW - 7200000, local_day: '2026-10-19', jalali: '1405/07/27', time_local: '08:00:00',
+    utc: null, subject: '', verdict: 'خوب', max_um: null, mean_um: null, noise_um: null, um_per_px: 1, cycle_s: null, distance_mm: 210.2,
+    profile_key: 'L3', imported_from: null, label: 'سطح ۳', kind: 'repeat_test', outcome: 'done' }, o, { data: body });
+  const repeatBody = (o) => Object.assign({ kind: 'repeat_test', outcome: 'done', label: 'سطح ۳', verdict: 'خوب', profile_key: 'L3',
+    max_um: 12.5, mean_um: 10, noise_um: 1, um_per_px: 1, cycle_s: 1.2, distance_mm: 210.2,
+    data: { errs: [10, 12, 11, 8, 9], times: [1.2, 1.2, 1.2, 1.2, 1.2], far: { x: 290, y: 10 }, home: { x: 0, y: 0 }, profile: { level: 3 }, reason: '', trips: 5 } }, o || {});
+  const m1 = mrow({ uid: 'm1', t_ms: BASE_NOW - 7200000, max_um: 12.5, mean_um: 10, noise_um: 1, cycle_s: 1.2 }, repeatBody());
+  const m2 = mrow({ uid: 'm2', t_ms: BASE_NOW - 3600000, max_um: 20, mean_um: 15, noise_um: 1, cycle_s: 1.5 },
+    repeatBody({ max_um: 20, mean_um: 15, data: { errs: [20, 15], times: [1.5, 1.5], far: { x: 290, y: 10 }, home: { x: 0, y: 0 }, profile: { level: 3 }, reason: '', trips: 2 } }));
+  const m3 = mrow({ uid: 'm3', t_ms: BASE_NOW - 1800000, outcome: 'aborted', verdict: '<img src=x onerror=alert(1)>', cycle_s: null },
+    repeatBody({ outcome: 'aborted', verdict: '<img src=x onerror=alert(1)>', max_um: undefined, mean_um: undefined, cycle_s: undefined,
+      data: { errs: [10, 12], times: [1.2, 1.2, 1.3], far: { x: 290, y: 10 }, home: { x: 0, y: 0 }, profile: { level: 3 }, reason: 'marker_lost_after_trip', trips: 2 } }));
+  const m4 = mrow({ uid: 'm4', kind: 'wobble', label: 'نازل ۴', subject: 'nozzle:4', outcome: 'failed', t_ms: BASE_NOW - 1200000, verdict: 'تست ناموفق: فقط ۱ از ۴ نقطه دیده شد', um_per_px: null, distance_mm: null, profile_key: null },
+    { kind: 'wobble', outcome: 'failed', label: 'نازل ۴', subject: 'nozzle:4', verdict: 'تست ناموفق: فقط ۱ از ۴ نقطه دیده شد', data: { points: [{ deg: 0, dx: 10, dy: 0 }], seen: 1, nozzle: 4, certified_0201: false, reason: 'points_missing' } });
+  const m5 = mrow({ uid: 'm5', kind: 'wobble', label: 'نازل ۳', subject: 'nozzle:3', outcome: 'done', t_ms: BASE_NOW - 600000, verdict: 'لنگی شفت', um_per_px: null, distance_mm: null, profile_key: null },
+    { kind: 'wobble', outcome: 'done', label: 'نازل ۳', subject: 'nozzle:3', wobble_um: 14.1, verdict: 'لنگی شفت', data: { points: [{ deg: 0, dx: 10, dy: 0 }, { deg: 90, dx: 0, dy: 10 }, { deg: 180, dx: -10, dy: 0 }, { deg: 270, dx: 0, dy: -10 }], seen: 4, nozzle: 3, certified_0201: false, reason: '' } });
+  const m6 = mrow({ uid: 'm6', kind: 'homing', label: 'Home', subject: 'gantry', outcome: 'done', t_ms: BASE_NOW - 300000, cycle_s: 35.2, verdict: null, um_per_px: null, distance_mm: null, profile_key: null, max_um: null, mean_um: null, noise_um: null }, { cycle_s: 35.2 });
+  P.J.measurements = [m1, m2, m3, m4, m5, m6];
+  P.setTab('evidence');
+  P.page("journalSetView('measurements')");
+  await P.settle();
+  const mq = P.j('/api/measurements', 'GET').slice(-1)[0];
+  report('«📏 اندازه‌گیری‌ها» asks for every kind, the newest 200', mq && !mq.query.has('kind') && mq.query.get('limit') === '200', mq && mq.path);
+  const tb = P.el('jMeasTable').innerHTML;
+  report('the table has a row each, the failed one red and the aborted one amber', (tb.match(/<tr/g) || []).length === 7
+    && tb.includes('<tr class="j-bad">') && tb.includes('<tr class="j-warn">'), `${(tb.match(/<tr/g) || []).length} rows`);
+  report('each row leads with its own figures: the repeat test\'s maximum, mean and noise, the wobble\'s µm, the homing\'s seconds',
+    tb.includes(P.page('esc(journalFill(JOURNAL_VIEW_FA.meas_repeat_main, { max: journalNumFa(12.5), mean: journalNumFa(10), noise: journalNumFa(1) }))'))
+      && tb.includes(P.page('esc(journalFill(JOURNAL_VIEW_FA.meas_wobble_main, { w: journalNumFa(14.1, 1) }))'))
+      && tb.includes(P.page('esc(journalFill(JOURNAL_VIEW_FA.meas_homing_main, { s: journalNumFa(35.2, 1) }))')));
+  report('the detail lists every trip\'s error, and a failed row says it failed',
+    tb.includes(P.page("esc(journalFill(JOURNAL_VIEW_FA.meas_trips, { list: [10, 12, 11, 8, 9].map(x => journalNumFa(x)).join('، ') }))"))
+      && tb.includes(P.page('esc(JOURNAL_MEAS_OUTCOME_FA.failed)')) && tb.includes(P.page('esc(JOURNAL_MEAS_OUTCOME_FA.aborted)')));
+  report('a verdict from a test is escaped, not run', tb.includes('&lt;img src=x onerror=alert(1)&gt;') && !tb.includes('<img src=x'));
+  const tr = P.el('jMeasTrend').innerHTML;
+  const figs = (tr.match(/<figure/g) || []).length, pts = (tr.match(/<circle/g) || []).length;
+  report('the trends are drawn from the completed tests only: four figures and six points', figs === 4 && pts === 6, `${figs} figures, ${pts} points`);
+  P.page("journalMeasKind('repeat_test')");
+  await P.settle();
+  const mq2 = P.j('/api/measurements', 'GET').slice(-1)[0];
+  const tr2 = P.el('jMeasTrend').innerHTML;
+  report('a kind chosen filters the table and the trends to that kind, and presses its button',
+    mq2.query.get('kind') === 'repeat_test' && (tr2.match(/<figure/g) || []).length === 2
+      && !tr2.includes(P.page('esc(JOURNAL_VIEW_FA.trend_homing)'))
+      && JSON.stringify(P.el('jMeasKinds').__buttons.map(b => b.getAttribute('aria-pressed'))) === '["false","true","false","false"]'
+      && (P.el('jMeasTable').innerHTML.match(/<tr/g) || []).length === 4);
+  const n5 = P.j('/api/measurements', 'GET').length;
+  P.page("journalMeasKind('bogus')");
+  await P.settle();
+  report('an unknown kind is not asked for', P.j('/api/measurements', 'GET').length === n5);
+  P.J.measurements = [m3];
+  P.page("journalMeasKind('')");
+  await P.settle();
+  report('with no completed test to draw, the trends say so, and the table still lists the aborted one',
+    P.el('jMeasTrend').innerHTML.includes(P.page('esc(JOURNAL_VIEW_FA.meas_trend_none)')) && P.el('jMeasTable').innerHTML.includes('<tr class="j-warn">'));
+  P.J.measurements = [];
+  P.page('journalMeasReload()');
+  await P.settle();
+  report('no measurement at all says so', P.el('jMeasTable').innerHTML.includes(P.page('esc(JOURNAL_VIEW_FA.meas_empty)')));
+  P.J.override = r => (r.pathname === '/api/measurements' ? { status: 400, body: { ok: false, reason: 'bad_request', error: 'kind' } } : undefined);
+  P.page('journalMeasReload()');
+  await P.settle();
+  report('a refused list says why, in Persian', P.el('jMeasTable').innerHTML.includes(P.page('esc(JOURNAL_REFUSAL_FA.bad_request)')));
+  P.J.override = null;
+  report('no error from the measurements view', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+
+// =========================================================================================
+// 14. «🎯 تنظیمات و کالیبراسیون»: the nozzle history, the activations, the file picker
+// =========================================================================================
+{
+  const day = Date.parse('2026-10-18T07:30:00Z');
+  const P = makePage();
+  P.J.config = {
+    'nozzle-calibration.json': {
+      changes: [
+        { jalali: '1405/07/20', time_local: '09:00', path: 'nozzles.3.z_offset', had_old: true, old: 1.5, has_new: true, new: -2 },
+        { jalali: '1405/07/20', time_local: '09:01', path: 'nozzles.4.x_offset', had_old: false, old: null, has_new: true, new: 0.25 },
+      ],
+      versions: [{ sha256: 'ab'.repeat(32), first_ms: day, last_ms: day + 3600000, bytes: 2048, jalali: '1405/07/27', time_local: '03:30' }],
+    },
+    'machine-state.json': { changes: [], versions: [] },
+    'job.json': {
+      changes: [{ jalali: '1405/07/26', time_local: '10:00', path: 'name', had_old: true, old: '<b>', has_new: true, new: 'ok' }],
+      versions: [{ sha256: 'cd'.repeat(32), first_ms: day, last_ms: day, bytes: 5000, jalali: '1405/07/27', time_local: '03:30' }],
+    },
+  };
+  P.J.vcal = { activations: [
+    { jalali: '1405/07/26', time_local: '12:00', kind: 'accept', record_id: 'R-1', previous_id: null, created_utc: '2026-10-17T08:00:00Z', indexed: true, verdict: 'pass', file_sha256: 'ef'.repeat(32), t_ms: day, datum_id: 'D' },
+    { jalali: '1405/07/26', time_local: '13:00', kind: 'accept', record_id: 'R-2', previous_id: 'R-1', created_utc: null, indexed: false, verdict: null, file_sha256: null, t_ms: day, datum_id: null },
+  ] };
+  await P.boot();
+  P.setTab('evidence');
+  P.page("journalSetView('settings')");
+  await P.settle();
+  const hist = file => P.j('/api/config/history', 'GET').filter(r => r.query.get('file') === file);
+  report('«🎯 تنظیمات» reads the nozzle history, the activations and the history of machine-state.json (the first file it offers)',
+    hist('nozzle-calibration.json').length === 1 && hist('machine-state.json').length === 1 && P.j('/api/vcal/history', 'GET').length === 1
+      && hist('machine-state.json')[0].query.get('limit') === '200');
+  const nz = P.el('jNozzleChanges').innerHTML;
+  report('a nozzle change shows its path, the value before and after, and «نبود» where there was none',
+    nz.includes('<span class="j-ltr">nozzles.3.z_offset</span>') && nz.includes('>1.5<') && nz.includes('>-2<')
+      && nz.includes(P.page('esc(JOURNAL_VIEW_FA.cfg_absent)')), nz.slice(0, 200));
+  const nv = P.el('jNozzleVersions').innerHTML;
+  const hrefOf = html => { const m = /<a class="btn btn-xs" href="([^"]+)"/.exec(html); return m ? new URL(m[1].replace(/&amp;/g, '&')) : null; };
+  const link = hrefOf(nv);
+  report('each recorded version has its download link, which gives that content back as the file it was',
+    !!link && link.pathname === '/api/config/version' && link.searchParams.get('file') === 'nozzle-calibration.json'
+      && link.searchParams.get('sha256') === 'ab'.repeat(32) && nv.includes(P.page('esc(JOURNAL_VIEW_FA.cfg_download)')) && /target="_blank"/.test(nv), nv.slice(0, 200));
+  const vc = P.el('jVcalTable').innerHTML;
+  report('an activation the vision-cal index does not know says so, and a missing creation time is «—»',
+    (vc.match(/<tr/g) || []).length === 3 && vc.includes(P.page('esc(JOURNAL_VIEW_FA.vcal_unindexed)')) && vc.includes('<td>—</td>'));
+  const cfgs = P.j('/api/config/history', 'GET').length;
+  P.el('jCfgFile').value = 'job.json';
+  P.page('journalCfgFileChanged()');
+  await P.settle();
+  const cfgNow = P.j('/api/config/history', 'GET').slice(-1)[0];
+  report('the file picker asks for the file it shows, and the history shows its text escaped',
+    cfgNow.query.get('file') === 'job.json' && P.page('jState.cfg.file') === 'job.json' && P.el('jCfgChanges').innerHTML.includes('&quot;&lt;b&gt;&quot;'));
+  const jv = P.el('jCfgVersions').innerHTML;
+  report('a file version is downloaded as a file of that name', hrefOf(jv) && hrefOf(jv).searchParams.get('file') === 'job.json' && hrefOf(jv).searchParams.get('sha256') === 'cd'.repeat(32));
+  P.el('jCfgFile').value = 'nozzle-calibration.json';
+  const cfgBefore = P.j('/api/config/history', 'GET').length;
+  P.page('journalCfgFileChanged()');
+  await P.settle();
+  report('a file the page does not offer is not asked for', P.j('/api/config/history', 'GET').length === cfgBefore && P.page('jState.cfg.file') === 'job.json' && cfgs >= 2);
+  P.el('jCfgFile').value = 'job.json';
+  P.J.config = Object.assign({}, P.J.config);
+  delete P.J.config['nozzle-calibration.json'];
+  P.page('journalSettingsReload()');
+  await P.settle();
+  report('a history the service does not give says why, in its own box', P.el('jNozzleChanges').innerHTML.includes(
+    P.page("esc(journalFill(JOURNAL_VIEW_FA.cfg_failed, { 'علت': journalGetProblem(jState.nozzle.error) }))")));
+  report('no error from the settings view', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+
+// =========================================================================================
+// 15. The one-time move of smtRepeatHist into the journal (the uid comes from 'when', not 't')
+// =========================================================================================
+{
+  const HIST = [
+    { label: 'سطح ۳', t: 12.34, max: 15.2, mean: 9.1, noise: 1.1, when: '2026-10-18T07:30:00.000Z' },
+    { label: 'دلخواه', t: 20, max: 30, mean: 20, noise: 2, when: '2026-10-18T08:00:00.000Z' },
+    { label: 'بی‌تاریخ', t: 5, max: 1, mean: 1, noise: 0 },
+    null,
+    7,
+    { label: 'L'.repeat(150), t: 3, max: 2, mean: 2, noise: 0, when: '2026-10-18T09:00:00.000Z' },
+  ];
+  const storage = new Map([['smtRepeatHist', JSON.stringify(HIST)]]);
+  const P = makePage({ storage });
+  await P.boot();
+  await P.settle();
+  const mig = P.J.posts.filter(p => p.path === '/api/measurements');
+  report('the four usable entries of the history are posted once each (a null and a number are skipped)', mig.length === 4, `${mig.length} posts`);
+  const uidOf = label => (mig.find(p => p.body && p.body.label === label) || {}).body;
+  const a = uidOf('سطح ۳');
+  report('the uid is repeathist:<when>:<label>, so it is the same however the t value was rounded',
+    a && a.uid === 'repeathist:2026-10-18T07:30:00.000Z:سطح ۳' && !a.uid.includes('12.34') && a.t_ms === Date.parse('2026-10-18T07:30:00.000Z'), a && a.uid);
+  const c = uidOf('بی‌تاریخ');
+  report('an entry with no date has a hash uid and no time (t_ms null), and the store takes the event time',
+    c && c.t_ms === null && c.uid === 'repeathist:' + P.page("shortHash(JSON.stringify(JSON.parse(localStorage.getItem('smtRepeatHist'))[2]))"), c && c.uid);
+  const long = mig.find(p => p.body && typeof p.body.label === 'string' && p.body.label.startsWith('LLL'));
+  report('a uid over 128 characters is replaced by a hash of its date and label, so the service takes it',
+    !!long && long.body.uid.length <= 128 && long.body.uid === 'repeathist:' + P.page("shortHash('2026-10-18T09:00:00.000Z|' + 'L'.repeat(150))"),
+    long && long.body.uid.length);
+  const b = mig[0] && mig[0].body;
+  report('each is a done repeat test, with its values, its verdict as migrated, and imported_from smtRepeatHist',
+    !!b && b.kind === 'repeat_test' && b.outcome === 'done' && b.cycle_s === 12.34 && b.max_um === 15.2 && b.mean_um === 9.1 && b.noise_um === 1.1
+      && b.imported_from === 'smtRepeatHist' && b.verdict === P.page('JOURNAL_VIEW_FA.meas_migrated') && JSON.stringify(b.data) === '{"migrated":true}', JSON.stringify(b));
+  report('the flag is set once the rows are queued', storage.get('smtRepeatHistJournaled') === '1');
+  const first = mig.map(p => p.body.uid);
+
+  const P2 = makePage({ storage });
+  await P2.boot();
+  await P2.settle();
+  report('a second load posts nothing: the flag stops the move', P2.j('/api/measurements', 'POST').length === 0);
+
+  storage.delete('smtRepeatHistJournaled');
+  const P3 = makePage({ storage });
+  await P3.boot();
+  await P3.settle();
+  const again = P3.J.posts.filter(p => p.path === '/api/measurements').map(p => p.body.uid);
+  report('without the flag, a load posts the same uids again (the service keeps one row of each)', JSON.stringify(again) === JSON.stringify(first), JSON.stringify(again));
+
+  const P4 = makePage({ storage: new Map([['smtRepeatHist', '{not json']]) });
+  await P4.boot();
+  await P4.settle();
+  report('a history that is not JSON posts nothing, and is not retried', P4.j('/api/measurements', 'POST').length === 0
+    && P4.storage.get('smtRepeatHistJournaled') === '1' && P4.journalErrors().length === 0);
+  const P5 = makePage({ storage: new Map([['smtRepeatHist', '{"a":1}']]) });
+  await P5.boot();
+  await P5.settle();
+  report('a history that is not a list posts nothing', P5.j('/api/measurements', 'POST').length === 0);
+  const P6 = makePage({ storageThrows: true, storage: new Map() });
+  await P6.boot();
+  await P6.settle();
+  report('a browser that refuses its storage: the page still loads, and nothing is posted or raised',
+    P6.j('/api/measurements', 'POST').length === 0 && P6.journalErrors().length === 0, P6.journalErrors().map(String).join(' | '));
+}
+
+// =========================================================================================
+// 16. The repeat test's record: one per confirmed test, with its trips, and the reason it ended
+// =========================================================================================
+const REPEAT_SETUP = `
+  machineState.datum_set = true;
+  machineState.gantry_cfg = { mark_x_mm: 100, mark_y_mm: 100, cam_xx: 1000, cam_yy: 1000, cam_xy: 0, cam_yx: 0 };
+  machineState.limits = { x_min_safe_mm: 0, x_max_safe_mm: 300, y_min_safe_mm: 0, y_max_safe_mm: 200 };
+  machineState.motion_cfg = { level: 3, x_speed: 200, x_accel: 2000, y_speed: 150, y_accel: 1500, sramp_ms: 50 };
+  machineState.lights = { upper: true, lower: false };
+`;
+// The page's motion and vision calls are answered by a rig: each marker reading is the next of
+// `marks` ({dx_px, dy_px} or null); every wait takes 600 ms of the fake clock.
+async function runRepeatScenario(o) {
+  const P = makePage();
+  await P.boot();
+  P.page(REPEAT_SETUP);
+  if (o.lights) P.page(`machineState.lights = ${JSON.stringify(o.lights)}`);
+  if (o.datum === false) P.page('machineState.datum_set = false');
+  if (o.confirm === false) P.sandbox.confirm = () => false;
+  const rig = {
+    marks: (o.marks || []).slice(), waits: 0, marksAsked: 0, moves: [],
+    api: u => {
+      rig.moves.push(u);
+      if (o.apiThrows && o.apiThrows(u)) throw new Error('the camera did not answer');
+      if (u.startsWith('/api/moveto')) return o.moveReply ? o.moveReply(u) : { ok: true };
+      if (u.startsWith('/api/camera/light')) { if (o.onLight) o.onLight(); return {}; }
+      return {};
+    },
+    center: () => (o.center === undefined ? true : o.center),
+    wait: () => { rig.waits++; P.clock.now += 600; return o.wait ? o.wait(rig, P) : { x: 0, y: 0 }; },
+    // o.stopAtMark = n: the n-th marker reading (0 is the first) is taken while STOP is pressed, so it is null
+    // and stopCount has moved, as a real STOP leaves it.
+    mark: () => {
+      const n = rig.marksAsked++;
+      if (o.stopAtMark === n) { P.page('stopCount++'); return null; }
+      return rig.marks.length ? rig.marks.shift() : null;
+    },
+  };
+  P.sandbox.__rig = rig;
+  P.page(`
+    api = async (u) => __rig.api(u);
+    centerOnMark = async () => __rig.center();
+    waitUntilStopped = async (t) => __rig.wait(t);
+    settleMark = async () => __rig.mark();
+    __rep = null;
+    motionRepeatTest().then(() => { __rep = 'returned'; }, e => { __rep = 'threw: ' + (e && e.message); });
+  `);
+  for (let i = 0; i < 300 && P.page('__rep') === null; i++) await P.settle();
+  return { P, rig, outcome: P.page('__rep') };
+}
+const mk = (dx, dy) => ({ dx_px: dx, dy_px: dy, r_px: 0 });
+{
+  // Five round trips, the far corner of the safe area, the errors per trip.
+  const { P, outcome } = await runRepeatScenario({ marks: [mk(0, 0), mk(0, 0), mk(10, 0), mk(12, 0), mk(11, 0), mk(8, 0), mk(10.26, 0)] });
+  const posts = P.j('/api/measurements', 'POST');
+  const b = posts.length === 1 ? P.jbody('/api/measurements', 'POST')[0] : {};
+  report('a confirmed repeat test that runs to the end writes one record: done, with every trip\'s error (rounded to 0.1 µm) and time',
+    outcome === 'returned' && posts.length === 1 && b.kind === 'repeat_test' && b.outcome === 'done' && b.label === 'سطح ۳'
+      && b.t_ms === BASE_NOW && b.profile_key === 'L3' && b.verdict.startsWith('✅')
+      && JSON.stringify(b.data.errs) === '[10,12,11,8,10.3]' && JSON.stringify(b.data.times) === '[1.2,1.2,1.2,1.2,1.2]'
+      && b.data.trips === 5 && b.data.reason === '' && b.data.far.x === 290 && b.data.far.y === 10 && b.data.home.x === 0 && b.data.home.y === 0,
+    JSON.stringify(P.jbody('/api/measurements', 'POST')));
+  report('...its maximum, mean, noise, the camera scale and the distance agree with the errors',
+    Math.abs(b.max_um - 12) < 1e-9 && Math.abs(b.mean_um - 10.252) < 1e-9 && b.noise_um === 0 && b.um_per_px === 1
+      && Math.abs(b.distance_mm - Math.hypot(190, -90)) < 1e-9 && Math.abs(b.cycle_s - 1.2) < 1e-9, JSON.stringify(b));
+  report('...and the page\'s own history gets its entry, and the button is enabled again', P.page('repeatHistory.length') === 1 && P.el('repeatBtn').disabled === false);
+  report('no error from the repeat test', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+{
+  // The marker is lost after the third round trip: aborted, with its reason, the trips so far.
+  const { P } = await runRepeatScenario({ marks: [mk(0, 0), mk(0, 0), mk(10, 0), mk(12, 0), null] });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a test whose marker is lost after a trip is recorded aborted, with the reason and the trips made',
+    b.outcome === 'aborted' && b.data.reason === 'marker_lost_after_trip' && JSON.stringify(b.data.errs) === '[10,12]' && b.data.trips === 2
+      && b.verdict.includes('بعد از برگشت ' + '۳') && !('max_um' in b), JSON.stringify(b));
+}
+{
+  const { P } = await runRepeatScenario({ moveReply: () => ({ error: 'refused' }) });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a move the controller refuses ends the test as move_refused, with no trip',
+    b.outcome === 'aborted' && b.data.reason === 'move_refused' && b.data.errs.length === 0 && b.verdict === 'حرکت رد شد؛ علتش در پیغام قرمز است.', JSON.stringify(b));
+}
+{
+  const { P } = await runRepeatScenario({ marks: [mk(0, 0), mk(0, 0)], wait: rig => (rig.waits === 2 ? null : { x: 0, y: 0 }) });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a trip the gantry does not stop after is recorded as trip_not_stopped, with its place in the text',
+    b.outcome === 'aborted' && b.data.reason === 'trip_not_stopped' && b.verdict.includes('در رفت ' + '۱ متوقف شد'), JSON.stringify(b));
+}
+{
+  const { P, outcome } = await runRepeatScenario({ lights: { upper: false, lower: false }, apiThrows: u => u.startsWith('/api/camera/light') });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('an exception ends the test as exception, recorded aborted, and the error reaches the caller',
+    outcome === 'threw: the camera did not answer' && b.outcome === 'aborted' && b.data.reason === 'exception' && b.verdict === '', `${outcome} ${JSON.stringify(b)}`);
+}
+{
+  // STOP while the light comes on: the test stops before its first move, and records that.
+  const P = makePage();
+  await P.boot();
+  P.page(REPEAT_SETUP);
+  P.page('machineState.lights = { upper: false, lower: false }');
+  const rig = { moves: [], api: u => { rig.moves.push(u); if (u.startsWith('/api/camera/light')) P.page('stopCount++'); return {}; } };
+  P.sandbox.__rig = rig;
+  P.page(`api = async (u) => __rig.api(u); __rep = null; motionRepeatTest().then(() => { __rep = 'returned'; }, e => { __rep = 'threw'; });`);
+  for (let i = 0; i < 100 && P.page('__rep') === null; i++) await P.settle();
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a STOP before the first move is recorded as stop_before_start, and no move was asked for',
+    b.outcome === 'aborted' && b.data.reason === 'stop_before_start' && rig.moves.every(u => !u.startsWith('/api/moveto')), JSON.stringify(b));
+}
+{
+  const { P } = await runRepeatScenario({ center: false });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a marker not seen at the start is recorded as marker_not_seen, with the text the page showed',
+    b.outcome === 'aborted' && b.data.reason === 'marker_not_seen' && b.verdict === P.page('MARK_NOT_SEEN'), JSON.stringify(b));
+}
+{
+  const { P } = await runRepeatScenario({ datum: false });
+  report('a test refused before it is confirmed (no reset yet) records nothing', P.j('/api/measurements', 'POST').length === 0
+    && P.el('repeatInfo').textContent === 'اول «⟲ ریست» را بزنید.');
+}
+{
+  const { P } = await runRepeatScenario({ confirm: false });
+  report('a test the operator does not confirm records nothing', P.j('/api/measurements', 'POST').length === 0);
+}
+{
+  // STOP while the marker is settled before the first trip: the test ends there, as stop_during_test, with
+  // the page's STOP text. The camera advice is not shown, and no trip is asked for.
+  const { P, rig } = await runRepeatScenario({ marks: [], stopAtMark: 0 });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a STOP while the marker is settled ends the test as stop_during_test, not as a marker the camera cannot see',
+    b.outcome === 'aborted' && b.data.reason === 'stop_during_test' && b.verdict === P.page('STOP_DURING_TEST')
+      && P.el('repeatInfo').textContent === P.page('STOP_DURING_TEST') && rig.moves.filter(u => u.startsWith('/api/moveto')).length === 1,
+    JSON.stringify(b));
+}
+{
+  // STOP while the marker is settled after the second round trip: the first trip's error stands, and the
+  // second is not recorded. Five moves in all (the marker, then out and back twice), none after the stop.
+  const { P, rig } = await runRepeatScenario({ marks: [mk(0, 0), mk(0, 0), mk(10, 0)], stopAtMark: 3 });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a STOP at the settle after the second round trip keeps the first trip\'s error and ends as stop_during_test',
+    b.outcome === 'aborted' && b.data.reason === 'stop_during_test' && JSON.stringify(b.data.errs) === '[10]' && b.data.trips === 1
+      && b.verdict === P.page('STOP_DURING_TEST') && rig.moves.filter(u => u.startsWith('/api/moveto')).length === 5, JSON.stringify(b));
+}
+{
+  // STOP while a trip is under way: the trip is not recorded, and the return is not asked for.
+  const { P, rig } = await runRepeatScenario({ marks: [mk(0, 0), mk(0, 0)],
+    wait: (rig, P) => { if (rig.waits === 2) { P.page('stopCount++'); return null; } return { x: 0, y: 0 }; } });
+  const b = P.jbody('/api/measurements', 'POST')[0] || {};
+  report('a STOP while a trip is under way ends the test as stop_during_test, and no return move is asked for',
+    b.outcome === 'aborted' && b.data.reason === 'stop_during_test' && b.data.errs.length === 0 && b.verdict === P.page('STOP_DURING_TEST')
+      && rig.moves.filter(u => u.startsWith('/api/moveto')).length === 2, JSON.stringify(b));
+}
+
+// =========================================================================================
+// 17. The wobble record: the four points, the failed test's points, the camera's unverified scale
+// =========================================================================================
+{
+  // The camera's answers come from a queue; every other request goes to the page's own stand-ins.
+  const cam = { replies: [] };
+  const P = makePage();
+  await P.boot();
+  P.el('calibNozSelect').value = '3';
+  P.sandbox.__cam = async () => ({ json: async () => cam.replies.shift() || { detected: false } });
+  P.page(`
+    rotateNozDeg = async () => {};
+    var __origFetch = fetch;
+    fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
+  `);
+  // Runs the test with these answers; resolves to how it ended.
+  const run = async replies => {
+    cam.replies = replies.slice();
+    P.page('__wob = null; run4PointRunoutTest().then(() => { __wob = "returned"; }, e => { __wob = "threw: " + e; });');
+    for (let i = 0; i < 200 && P.page('__wob') === null; i++) await P.advance(100);
+    return P.page('__wob');
+  };
+  const done = await run([{ detected: true, dx_um: 10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: 10 },
+    { detected: true, dx_um: -10, dy_um: 0 }, { detected: true, dx_um: 0, dy_um: -10 }]);
+  const w = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble');
+  const b = w.length === 1 ? w[0].body : {};
+  report('a wobble test with four points writes one done record: the points by angle, the wobble, the subject and the time',
+    done === 'returned' && w.length === 1 && b.outcome === 'done' && b.wobble_um === 14.1 && b.subject === 'nozzle:3' && b.label === 'نازل ۳'
+      && b.t_ms === BASE_NOW && JSON.stringify(b.data.points.map(p => p.deg)) === '[0,90,180,270]' && b.data.seen === 4
+      && b.data.certified_0201 === false && b.data.reason === '' && b.data.nozzle === 3, JSON.stringify(b));
+  report('...its verdict says the camera scale is not verified, and the page shows the same figure',
+    b.verdict === 'لنگی شفت: ' + P.page('faNum(14.1)') + ' µm (مقیاس دوربین تأیید نشده)' && P.el('wobbleResult').textContent === 'لنگی شفت: 14.1 µm');
+  const f = await run([{ detected: true, dx_um: 10, dy_um: 0 }, { detected: false }, { detected: true, dx_um: -10, dy_um: 0 }, { detected: false }]);
+  const wf = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble').slice(1);
+  const bf = wf.length === 1 ? wf[0].body : {};
+  // The on-screen line is the page's own text from before the journal, and it writes the count with Latin digits
+  // (`${pts.length}`); the record's verdict uses Persian digits. Both are checked as they are written.
+  report('a test with two points seen is recorded failed, with the two points and no wobble',
+    f === 'returned' && wf.length === 1 && bf.outcome === 'failed' && bf.data.points.length === 2 && bf.data.seen === 2 && bf.data.reason === 'points_missing'
+      && bf.verdict === 'تست ناموفق: فقط ۲ از ۴ نقطه دیده شد'
+      && !('wobble_um' in bf) && P.el('wobbleResult').textContent === 'تست ناموفق: فقط 2 از ۴ نقطه دیده شد', JSON.stringify(bf));
+  report('no error from the wobble test', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+{
+  // A STOP after the first point: the sequence ends at its next check, the nozzle is not turned on or back
+  // to zero after the stop, and the record is aborted with the page's own stop text.
+  const P = makePage();
+  await P.boot();
+  P.el('calibNozSelect').value = '3';
+  const cam = { replies: [{ detected: true, dx_um: 10, dy_um: 0 }], calls: 0 };
+  P.sandbox.__cam = async () => { cam.calls++; return { json: async () => cam.replies.shift() || { detected: false } }; };
+  P.sandbox.__rots = [];
+  P.page(`
+    rotateNozDeg = async (noz, deg) => { __rots.push(deg); if (deg === 90) stopCount++; };
+    var __origFetch = fetch;
+    fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
+    __wob = null;
+    run4PointRunoutTest().then(() => { __wob = 'returned'; }, e => { __wob = 'threw: ' + e; });
+  `);
+  for (let i = 0; i < 200 && P.page('__wob') === null; i++) await P.advance(100);
+  await P.settle();
+  const w = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble');
+  const b = w.length === 1 ? w[0].body : {};
+  report('a STOP during the wobble sequence ends it at the next check: no rotation after the stop, no return to zero, and the record is aborted as stop_during_test',
+    P.page('__wob') === 'returned' && JSON.stringify(P.page('__rots')) === '[0,90]' && cam.calls === 1 && w.length === 1 && b.outcome === 'aborted'
+      && b.data.reason === 'stop_during_test' && b.data.points.length === 1 && b.verdict === P.page('WOBBLE_STOPPED')
+      && P.el('wobbleResult').textContent === P.page('WOBBLE_STOPPED') && P.el('btnRunoutTest').disabled === false && !('wobble_um' in b),
+    JSON.stringify(b));
+  report('no error from the stopped wobble test', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+{
+  // A STOP during a camera read: the point that read gave is kept, and the next nozzle is not turned to.
+  const P = makePage();
+  await P.boot();
+  P.el('calibNozSelect').value = '3';
+  const cam = { calls: 0 };
+  P.sandbox.__cam = async () => { cam.calls++; P.page('stopCount++'); return { json: async () => ({ detected: true, dx_um: 10, dy_um: 0 }) }; };
+  P.sandbox.__rots = [];
+  P.page(`
+    rotateNozDeg = async (noz, deg) => { __rots.push(deg); };
+    var __origFetch = fetch;
+    fetch = (u, o) => (String(u).startsWith('http://localhost:8082/') ? __cam(u) : __origFetch(u, o));
+    __wob = null;
+    run4PointRunoutTest().then(() => { __wob = 'returned'; }, e => { __wob = 'threw: ' + e; });
+  `);
+  for (let i = 0; i < 200 && P.page('__wob') === null; i++) await P.advance(100);
+  await P.settle();
+  const w = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble');
+  const b = w.length === 1 ? w[0].body : {};
+  report('a STOP during a camera read ends the sequence before the next nozzle is turned to, and records it as stop_during_test',
+    P.page('__wob') === 'returned' && JSON.stringify(P.page('__rots')) === '[0]' && cam.calls === 1 && w.length === 1
+      && b.outcome === 'aborted' && b.data.reason === 'stop_during_test', JSON.stringify(b));
+}
+{
+  // An exception in the sequence (none is expected: api() catches its own errors): the button is enabled
+  // again, the test is recorded aborted with reason exception, and the error still reaches the caller.
+  const P = makePage();
+  await P.boot();
+  P.el('calibNozSelect').value = '3';
+  P.page(`
+    rotateNozDeg = async () => { throw new Error('the rotation failed'); };
+    __wob = null;
+    run4PointRunoutTest().then(() => { __wob = 'returned'; }, e => { __wob = 'threw: ' + e.message; });
+  `);
+  for (let i = 0; i < 200 && P.page('__wob') === null; i++) await P.advance(100);
+  await P.settle();
+  const w = P.J.posts.filter(p => p.path === '/api/measurements' && p.body.kind === 'wobble');
+  const b = w.length === 1 ? w[0].body : {};
+  report('an exception in the wobble sequence re-enables its button, is recorded aborted as exception, and reaches the caller',
+    P.page('__wob') === 'threw: the rotation failed' && P.el('btnRunoutTest').disabled === false && w.length === 1
+      && b.outcome === 'aborted' && b.data.reason === 'exception' && b.verdict === '', JSON.stringify(b));
+}
+
+// =========================================================================================
+// 18. The runner's records: run.start, run.end and run.paused, and the production record's run_uid
+// =========================================================================================
+{
+  const P = makePage();
+  await P.boot();
+  P.page("jobProblems = () => []; jobName = 'Board A';");
+  const evs = kind => P.J.posts.filter(p => p.path === '/api/page-event' && p.body && p.body.kind === kind);
+  const prodRecs = () => P.requests.filter(r => r.origin === 'localhost:8080' && r.pathname === '/api/production/record');
+  // Every start below is made as startAutoJob and handStepOnce make it: runAbort is cleared before prepareRun.
+  // journalRunBegin refuses to start a run while runAbort is set, so a start made without the reset would be
+  // recorded as nothing, and this section would then fail for the wrong reason.
+
+  const ok1 = await P.page('runAbort = false; prepareRun()');
+  const s1 = evs('run.start');
+  const uid1 = s1.length === 1 ? s1[0].body.data.run_uid : null;
+  report('a run starts its record once its marks are read: run_uid, the job, the panel, the start time and its key',
+    ok1 === true && s1.length === 1 && typeof uid1 === 'string' && uid1.length > 0 && s1[0].body.data.kind === 'route_test'
+      && s1[0].body.data.job_name === 'Board A' && s1[0].body.data.panel === '1x1' && s1[0].body.data.boards_planned === 0
+      && s1[0].body.data.started_ms === s1[0].body.t_ms && s1[0].body.data.job_key === P.page('shortHash(runKey)') && P.page('runJ.uid') === uid1,
+    JSON.stringify(s1.map(p => p.body)));
+
+  P.page('runClock.moves = 2; runClock.activeMs = 5000; runClock.distMm = 40; runClock.motionMs = 3000; runClock.dwellMs = 500; runClock.maxMoveMs = 900;');
+  await P.page('finishRun()');
+  await P.settle();
+  const pr = prodRecs().slice(-1)[0];
+  const prb = pr ? JSON.parse(pr.body) : {};
+  report('the production record of a finished run carries the run_uid of its run.start, and the finished run gets no run.end',
+    !!pr && prb.run_uid === uid1 && prb.kind === 'route_test' && prb.job === 'Board A' && prb.placements === 2
+      && evs('run.end').length === 0 && P.page('runJ') === null, pr ? pr.body.slice(0, 200) : 'no record');
+
+  P.page("jobName = ''");
+  await P.page('runAbort = false; prepareRun()');
+  const s2 = evs('run.start').slice(-1)[0];
+  report('without a job name the run is called by its parts: «۰ قطعه» with no part on the panel', s2.body.data.job_name === P.page("faNum(0) + ' قطعه'"));
+  P.page('stopAutoJob()');
+  P.page('stopAutoJob()');
+  await P.settle();
+  const e1 = evs('run.end');
+  report('a stop ends the run as cancelled, with how far it got and why, and a second stop ends nothing more',
+    e1.length === 1 && e1[0].body.data.run_uid === s2.body.data.run_uid && e1[0].body.data.end_state === 'cancelled'
+      && e1[0].body.data.reached === 0 && e1[0].body.data.why === 'stop' && P.page('runJ') === null, JSON.stringify(e1.map(p => p.body)));
+
+  await P.page('runAbort = false; prepareRun()');
+  await P.settle();   // the page posts in the background: the record is read once it has gone
+  const s3 = evs('run.start').slice(-1)[0];
+  P.page('pauseAutoJob()');
+  report('a pause of a run that was not going records nothing, and the run stays open',
+    evs('run.paused').length === 0 && P.page('runJ') !== null && P.page('runJ.uid') === s3.body.data.run_uid);
+  P.page('autoRunning = true; pauseAutoJob()');
+  await P.settle();
+  const pz = evs('run.paused');
+  report('a pause of a running run is recorded as paused, under the same run_uid, with where it stood',
+    pz.length === 1 && pz[0].body.data.run_uid === s3.body.data.run_uid && pz[0].body.data.reached === 0 && P.page('runJ.uid') === s3.body.data.run_uid);
+  P.page('runList = [{ k: 0, i: 0 }, { k: 0, i: 1 }]; autoIndex = 1; runKey = runStructureKey();');
+  const starts0 = evs('run.start').length, ends0 = evs('run.end').length;
+  await P.page('runAbort = false; prepareRun()');
+  await P.settle();
+  report('resuming past the first placement goes on under the same run_uid: no new run.start and no run.end',
+    evs('run.start').length === starts0 && evs('run.end').length === ends0 && P.page('runJ.uid') === s3.body.data.run_uid);
+  P.page("runKey = 'a list that was replaced'");
+  await P.page('runAbort = false; prepareRun()');
+  await P.settle();
+  const s4 = evs('run.start').slice(-1)[0];
+  const e2 = evs('run.end').slice(-1)[0];
+  report('a new list replaces the paused run: it ends as replaced after one placement, and the new run starts',
+    e2.body.data.why === 'replaced' && e2.body.data.run_uid === s3.body.data.run_uid && e2.body.data.reached === 1
+      && s4.body.data.run_uid !== s3.body.data.run_uid && P.page('runJ.uid') === s4.body.data.run_uid);
+
+  P.page('stopAutoJob()');
+  await P.settle();
+  const endsBefore = evs('run.end').length;
+  P.page('fiducials.marks = [{ x: 1, y: 1 }, null]; readFiducials = async () => false;');
+  const startsBefore = evs('run.start').length;
+  const pr2 = await P.page('runAbort = false; prepareRun()');
+  report('a run whose marks cannot be read starts nothing, so there is nothing to end',
+    pr2 === false && evs('run.start').length === startsBefore && evs('run.end').length === endsBefore && P.page('runJ') === null);
+  P.page('fiducials.marks = [null, null];');
+
+  await P.page('runAbort = false; prepareRun()');
+  await P.settle();
+  const s5 = evs('run.start').slice(-1)[0];
+  P.page('runClock.moves = 0');
+  const recsBefore = prodRecs().length;
+  await P.page('finishRun()');
+  await P.settle();
+  const e3 = evs('run.end').slice(-1)[0];
+  report('a run with no moves ends as no_moves, and gives no production record',
+    e3.body.data.why === 'no_moves' && e3.body.data.run_uid === s5.body.data.run_uid && prodRecs().length === recsBefore && P.page('runJ') === null);
+
+  // A STOP during the LAST mark's read: readFiducials checks runAbort only before each mark, so the read still
+  // returns true. prepareRun must refuse to start the run: there is then no run.start, and nothing to end.
+  P.page("fiducials.marks = [{ x: 1, y: 1 }, null]; readFiducials = async () => { stopAutoJob(); return true; };");
+  const sbStop = evs('run.start').length, ebStop = evs('run.end').length;
+  const prStop = await P.page('runAbort = false; prepareRun()');
+  await P.settle();
+  report('a STOP during the last fiducial read starts no run: prepareRun refuses, with no run.start and nothing to end',
+    prStop === false && evs('run.start').length === sbStop && evs('run.end').length === ebStop && P.page('runJ') === null
+      && P.page('autoRunning') === false, JSON.stringify(evs('run.start').slice(-1).map(p => p.body)));
+  // The second check, inside journalRunBegin: a run already stopped, paused or cancelled starts nothing.
+  P.page('runAbort = true; journalRunBegin(); runAbort = false;');
+  await P.settle();
+  report('journalRunBegin writes no run.start while the run is stopped, paused or cancelled',
+    evs('run.start').length === sbStop && P.page('runJ') === null);
+  // A global STOP (the STOP button, which moves stopCount and not runAbort) during the last read is the same.
+  P.page("fiducials.marks = [{ x: 1, y: 1 }, null]; readFiducials = async () => { stopCount++; return true; };");
+  const prGlobal = await P.page('runAbort = false; prepareRun()');
+  await P.settle();
+  report('a global STOP during the last fiducial read starts no run either',
+    prGlobal === false && evs('run.start').length === sbStop && evs('run.end').length === ebStop && P.page('runJ') === null);
+  report('no error from the runner\'s records', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
+}
+{
+  // A global STOP is not the cancel button. The placement step it lands in fails, and the runner pauses the run,
+  // which stays open: run.paused is recorded, with no run.end. The cancel button (⏹ لغو) then ends it.
+  const P2 = makePage();
+  await P2.boot();
+  P2.page("jobProblems = () => []; jobName = 'Board G';");
+  const ev2 = kind => P2.J.posts.filter(p => p.path === '/api/page-event' && p.body && p.body.kind === kind);
+  await P2.page('runAbort = false; prepareRun()');
+  await P2.settle();
+  const uidG = P2.page('runJ.uid');
+  P2.page("runList = [{ k: 0, i: 0 }, { k: 0, i: 1 }]; autoIndex = 0; autoRunning = true;"
+    + " executePlacementStep = async () => { emergencyStop(); return false; };");
+  await P2.page('runNextStep(++runGen)');
+  await P2.settle();
+  const paused = ev2('run.paused');
+  report('a global STOP during a run is recorded as run.paused, under the run\'s run_uid, with where it stood',
+    paused.length === 1 && paused[0].body.data.run_uid === uidG && paused[0].body.data.reached === 0
+      && P2.requests.some(r => r.pathname === '/api/stop') && P2.page('autoRunning') === false, JSON.stringify(paused.map(p => p.body)));
+  report('...and the run stays open: no run.end, and the run is still the page\'s run', ev2('run.end').length === 0 && P2.page('runJ.uid') === uidG);
+  P2.page('stopAutoJob()');
+  await P2.settle();
+  const ended = ev2('run.end');
+  report('the cancel button ends the paused run as cancelled, why stop, with the same run_uid',
+    ended.length === 1 && ended[0].body.data.run_uid === uidG && ended[0].body.data.end_state === 'cancelled'
+      && ended[0].body.data.why === 'stop' && ended[0].body.data.reached === 0 && P2.page('runJ') === null, JSON.stringify(ended.map(p => p.body)));
+  report('no error from the global STOP during a run', P2.journalErrors().length === 0, P2.journalErrors().map(String).join(' | '));
+}
+{
+  // readFiducials itself, not stubbed: locateMark stands in for the camera and counts the marks it is asked for.
+  // The read with no STOP is the control: the two STOP cases fail only because of the STOP.
+  const P = makePage();
+  await P.boot();
+  P.page(`
+    machineState.datum_set = true;
+    machineState.gantry_cfg = { cam_xx: 1000, cam_yy: 1000, cam_xy: 0, cam_yx: 0, mark_x_mm: 0, mark_y_mm: 0 };
+    machineState.lights = { upper: true, lower: false };
+    boardOrigin = { x: 0, y: 0 };
+    fiducials.marks = [{ x: 10, y: 10 }, { x: 200, y: 150 }];
+    locateMark = async (N, label) => { __locs++; if (__locs === __stopAt) stopCount++; return { x: N.x, y: N.y, d_mm: 0 }; };
+  `);
+  P.page('__locs = 0');
+  P.sandbox.__stopAt = 0;
+  const clean = await P.page('readFiducials({ fromRunner: true })');
+  report('the fiducial read with no STOP reads both marks and keeps its result (the control for the two below)',
+    clean === true && P.page('__locs') === 2 && P.page('fidResult') !== null, `${clean} ${P.page('__locs')}`);
+  P.page('__locs = 0');
+  P.sandbox.__stopAt = 1;
+  const early = await P.page('readFiducials({ fromRunner: true })');
+  report('a STOP during the first mark ends the read before the second mark is moved to, with no result',
+    early === false && P.page('__locs') === 1 && P.page('fidResult') === null, `${early} ${P.page('__locs')}`);
+  P.page('__locs = 0');
+  P.sandbox.__stopAt = 2;
+  const late = await P.page('readFiducials({ fromRunner: true })');
+  report('a STOP during the last mark\'s read leaves no result, and the read returns false',
+    late === false && P.page('__locs') === 2 && P.page('fidResult') === null, `${late} ${P.page('__locs')}`);
+  report('no error from the fiducial reads', P.journalErrors().length === 0, P.journalErrors().map(String).join(' | '));
 }
 
 // =========================================================================================
@@ -1707,6 +2688,96 @@ if (!py) {
           && P.el('jBackupDir').textContent.replace(/\\/g, '/') === (data.replace(/\\/g, '/').replace(/\/+$/, '') + '/backup'), P.el('jBackupDir').textContent);
       }
 
+      // Step 10 against the real service: the records the page writes (a repeat test, an aborted one, a
+      // wobble test, the one-time move of the browser's history, a run and its production line, the
+      // shifts and a reset) are stored under the keys the page sent, and read back the way the page shows them.
+      if (dbOk) {
+        const dv = (path, qs) => direct(path + (qs || '')).then(r => r.json());
+        const at = P.page('Date.now()');
+        P.page(`journalRepeatRecord({ t_ms: ${at - 600000}, label: 'دقت واقعی', far: [290, 10], dist: 210.2, profile: { level: 3 }, profileKey: 'L3', outcome: 'done', reason: '', verdict: 'خوب', errs: [10, 12, 11, 8, 9], times: [1.2, 1.25], home: { x: 0, y: 0 }, umPerPx: 1, noise: 0, cycle: 1.22, max: 12, mean: 10.4 })`);
+        P.page(`journalRepeatRecord({ t_ms: ${at - 500000}, label: 'دقت واقعی ناتمام', far: [290, 10], dist: 210.2, profile: { level: 3 }, profileKey: 'L3', outcome: 'aborted', reason: 'marker_lost_after_trip', verdict: 'بعد از برگشت ۲ نشانگر دیده نشد', errs: [10, 12], times: [1.2, 1.2], home: null, umPerPx: 1, noise: 0, cycle: undefined, max: undefined, mean: undefined })`);
+        P.page(`journalWobbleRecord({ t_ms: ${at - 400000}, label: 'نازل ۳ واقعی', subject: 'nozzle:3', nozzle: 3, points: [{ deg: 0, dx: 10, dy: 0 }, { deg: 90, dx: 0, dy: 10 }, { deg: 180, dx: -10, dy: 0 }, { deg: 270, dx: 0, dy: -10 }], outcome: 'done', wobble: 14.1, reason: '', verdict: 'لنگی شفت' })`);
+        const drained = await waitFor(() => P.outbox() && P.outbox().items.length === 0, 10000);
+        // The service answers a POST once the event is in its spool; its row reaches the table a moment later.
+        const measNow = async () => (await dv('/api/measurements', '?limit=500')).measurements || [];
+        await waitFor(async () => { const m = await measNow(); return ['دقت واقعی', 'دقت واقعی ناتمام', 'نازل ۳ واقعی'].every(l => m.some(x => x.label === l)); }, 15000, 150);
+        const mrows = await measNow();
+        const dRow = mrows.find(m => m.label === 'دقت واقعی');
+        const cRow = mrows.find(m => m.label === 'دقت واقعی ناتمام');
+        const wRow = mrows.find(m => m.label === 'نازل ۳ واقعی');
+        report('the page\'s repeat tests are stored with their trips and maximum, and the aborted one with its reason',
+          !!drained && !!dRow && dRow.kind === 'repeat_test' && dRow.outcome === 'done' && dRow.max_um === 12 && dRow.um_per_px === 1
+            && JSON.stringify(dRow.data.data.errs) === '[10,12,11,8,9]' && dRow.data.data.trips === 5
+            && !!cRow && cRow.outcome === 'aborted' && cRow.data.data.reason === 'marker_lost_after_trip' && cRow.max_um === null,
+          JSON.stringify([dRow && dRow.data, cRow && cRow.data]));
+        report('the page\'s wobble test is stored with its four points and wobble_um, and says the camera scale is not verified',
+          !!wRow && wRow.kind === 'wobble' && wRow.subject === 'nozzle:3' && wRow.data.wobble_um === 14.1
+            && wRow.data.data.points.length === 4 && wRow.data.data.certified_0201 === false, JSON.stringify(wRow && wRow.data));
+        P.page('journalMeasReload()');
+        const shown = await waitFor(() => P.el('jMeasTable').innerHTML.includes('دقت واقعی ناتمام'), 10000, 100);
+        report('«📏 اندازه‌گیری‌ها» shows them from the real service, the aborted one amber', !!shown && P.el('jMeasTable').innerHTML.includes('<tr class="j-warn">'));
+
+        // The runner: a run started and stopped, then a finished run whose production line is appended to
+        // production-log.jsonl as the server appends it. The service joins the two by run_uid.
+        P.page("jobProblems = () => []; jobName = 'تست واقعی مسیر';");
+        const runOk = await P.page('runAbort = false; prepareRun()');
+        const stoppedUid = P.page('runJ.uid');
+        P.page('stopAutoJob()');
+        const stoppedRow = await waitFor(async () => (await dv('/api/runs', '?kind=route_test&limit=500')).runs.find(r => r.run_uid === stoppedUid && r.end_state === 'cancelled'), 10000, 100);
+        report('a run the page starts and stops is kept by the service under its run_uid, as cancelled', runOk === true && !!stoppedRow && stoppedRow.job_name === 'تست واقعی مسیر',
+          JSON.stringify(stoppedRow || null));
+        await P.page('runAbort = false; prepareRun()');
+        const doneUid = P.page('runJ.uid');
+        P.page('runClock.moves = 2; runClock.activeMs = 5000; runClock.distMm = 40; runClock.motionMs = 3000');
+        await P.page('finishRun()');
+        await P.settle();
+        const recReq = P.requests.filter(r => r.origin === 'localhost:8080' && r.pathname === '/api/production/record').slice(-1)[0];
+        appendFileSync(join(codeDir, 'production-log.jsonl'), recReq.body + '\n');
+        const doneRow = await waitFor(async () => (await dv('/api/runs', '?kind=route_test&limit=500')).runs.find(r => r.run_uid === doneUid && r.end_state === 'completed'), 15000, 150);
+        report('the production line the page sends joins its run.start by run_uid: one completed run, with its placements',
+          !!doneRow && doneRow.placements === 2 && doneRow.job_name === 'تست واقعی مسیر', JSON.stringify(doneRow || null));
+        const yday = P.page('journalDayName(Date.now() - 86400000)'), tday = P.page('journalDayName(Date.now())');
+        const rep = await dv('/api/production/report', `?from=${yday}&to=${tday}&group=day&kind=route_test`);
+        report('the production report counts that run once, and lists the stopped one apart',
+          rep.totals.runs === 1 && rep.totals.placements === 2 && (rep.cancelled_runs || []).some(r => r.run_uid === stoppedUid) && (rep.open_runs || []).length === 0,
+          JSON.stringify(rep.totals));
+
+        // The shifts the editor saves, and a reset.
+        P.el('jShift1Name').value = 'روز'; P.el('jShift1Start').value = '06:00';
+        P.el('jShift2Name').value = 'شب'; P.el('jShift2Start').value = '18:00';
+        P.page('journalShiftsSave()');
+        const saved = await waitFor(() => P.el('jShiftStatus').textContent === P.page('JOURNAL_VIEW_FA.shift_saved'), 10000, 100);
+        // The setting is projected a moment after the service's answer: the report is read until it shows.
+        const rep2 = await waitFor(async () => {
+          const r = await dv('/api/production/report', `?from=${yday}&to=${tday}&group=shift&kind=route_test`);
+          return r.shifts_source === 'setting' ? r : null;
+        }, 10000, 150) || { shifts_source: null, shifts: [] };
+        report('the shifts the editor saves reach the real service: the report groups by them, and calls them a saved setting',
+          !!saved && rep2.shifts_source === 'setting' && rep2.shifts.map(s => s.name).join(',') === 'روز,شب', JSON.stringify(rep2.shifts_source));
+        P.page("journalPost('/api/usage/reset', { item: 'nozzle:3', metric: 'z_down_cmd', action: 'reset', note: 'نازل تمیز شد' })");
+        await waitFor(() => P.outbox() && P.outbox().items.length === 0, 10000);
+        // The marker is a maintenance event; it reaches the events list the same way, a moment later.
+        const evs = await waitFor(async () => {
+          const e = await dv('/api/events', '?kind=maintenance.action&limit=50');
+          return (e.events || []).some(x => x.msg === 'نازل تمیز شد') ? e : null;
+        }, 10000, 150) || { events: [] };
+        report('a reset is an event in the record, with its note', (evs.events || []).some(e => e.msg === 'نازل تمیز شد'), JSON.stringify((evs.events || []).slice(0, 1)));
+
+        // The one-time move of the browser's repeat history, and the flag that stops a second move.
+        const P2 = makePage({ now: Date.now(), real, storage: new Map([['smtRepeatHist', JSON.stringify([{ label: 'مهاجرت واقعی', t: 9.5, max: 11, mean: 8, noise: 1, when: '2026-10-18T07:30:00.000Z' }])]]) });
+        await P2.boot();
+        const migRow = await waitFor(async () => (await dv('/api/measurements', '?kind=repeat_test&limit=500')).measurements.find(m => m.label === 'مهاجرت واقعی'), 10000, 100);
+        report('the one-time move of the browser\'s repeat history reaches the real service, dated by its when, with a uid made from it',
+          !!migRow && migRow.imported_from === 'smtRepeatHist' && migRow.t_ms === Date.parse('2026-10-18T07:30:00.000Z')
+            && migRow.uid === 'repeathist:2026-10-18T07:30:00.000Z:مهاجرت واقعی' && migRow.outcome === 'done', JSON.stringify(migRow || null));
+        const P3 = makePage({ now: Date.now(), real, storage: P2.storage });
+        await P3.boot();
+        await P3.settle();
+        report('a second load of the page posts the move nothing more', P3.j('/api/measurements', 'POST').length === 0);
+        report('no error from the step-10 checks against the real service', P.journalErrors().length === 0 && P2.journalErrors().length === 0,
+          P.journalErrors().concat(P2.journalErrors()).map(String).join(' | '));
+      }
+
       // The service stops: the page says so and keeps what it writes; it comes back: delivered.
       await stopService(svc);
       await P.page('journalPollTick(true)');
@@ -1729,6 +2800,32 @@ if (!py) {
     await stopService(svc);
     try { rmSync(tmp, { recursive: true, force: true }); } catch (e) { /* a file still held on Windows */ }
   }
+}
+
+// Every request the page made went where the service says: each request to the journal is a route
+// the service serves, by the method it serves it with. Every other request went to this page's own
+// server or to the camera's, and nothing went to any other address.
+{
+  const FALLBACK = {
+    GET: ['/api/health', '/api/kinds', '/api/events', '/api/events/summary', '/api/runs', '/api/production/report', '/api/usage',
+      '/api/measurements', '/api/config/history', '/api/config/version', '/api/vcal/history', '/api/export.csv'],
+    POST: ['/api/measurements', '/api/page-event', '/api/note', '/api/usage/reset', '/api/settings', '/api/backup/now'],
+  };
+  if (!pyTables) skip('the journal\'s routes are read from journal_service.py (no Python): the fixed list of routes is used');
+  const routes = pyTables ? pyTables.routes : FALLBACK;
+  const elsewhere = allRequests.filter(r => !['localhost:8080', 'localhost:8082', 'localhost:8083'].includes(r.origin));
+  report('every request went to localhost (8080, 8082 or 8083), none anywhere else', elsewhere.length === 0, elsewhere.map(r => r.url).slice(0, 3).join(' '));
+  const odd = allRequests.filter(r => r.origin === 'localhost:8083' && !(routes[r.method] || []).includes(r.pathname));
+  report('the journal\'s requests are the service\'s routes, each with the method the service serves it by', odd.length === 0,
+    odd.map(r => r.method + ' ' + r.path).slice(0, 3).join(' '));
+  const served = new Set([...routes.GET, ...routes.POST]);
+  const onServer = allRequests.filter(r => r.origin === 'localhost:8080' && served.has(r.pathname));
+  report('none of the journal\'s requests went to this page\'s server (STOP\'s six connections stay its own)', onServer.length === 0,
+    onServer.map(r => r.path).slice(0, 3).join(' '));
+  // The paths the journal section names in its code, each one a route of the service.
+  const named = [...new Set([...sectionCode.matchAll(/['"`]\/api\/[A-Za-z0-9_./-]+/g)].map(m => m[0].slice(1)))];
+  const unknown = named.filter(p => !served.has(p));
+  report(`every /api/ path the journal section names (${named.length}) is a route of the service`, named.length >= 10 && unknown.length === 0, unknown.join(', '));
 }
 
 console.log(`failures: ${failures}`);

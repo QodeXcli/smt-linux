@@ -745,6 +745,27 @@
     .j-before-row.j-self { color: var(--bad); font-weight: 600; }
     .j-empty { padding: var(--sp-4); color: var(--dim); font-size: 12.5px; line-height: 1.7; }
     .j-steps { padding-inline-start: 22px; font-size: 12.5px; line-height: 1.9; }
+    /* Step 10: the production, maintenance, measurement and settings tables and their trends. */
+    .j-table-wrap { overflow-x: auto; max-width: 100%; }
+    .j-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    .j-table th, .j-table td { padding: 6px 8px; border-bottom: 1px solid var(--hair); text-align: start; vertical-align: top; }
+    .j-table th { color: var(--dim); font-weight: 600; white-space: nowrap; }
+    .j-table tr.j-total td { font-weight: 700; border-top: 1px solid var(--border); }
+    .j-table .j-ltr { font-family: var(--mono); font-size: 11.5px; direction: ltr; unicode-bidi: isolate; overflow-wrap: anywhere; }
+    .j-table .j-dim { color: var(--dim); font-size: 11.5px; }
+    .j-table .j-bad { color: var(--bad); font-weight: 600; }
+    .j-table .j-warn { color: var(--warn); font-weight: 600; }
+    .j-shift-table input { min-width: 0; width: 100%; }
+    .j-shift-table { max-width: 560px; }
+    .j-trends { display: flex; flex-wrap: wrap; gap: var(--sp-3); }
+    .j-trend { margin: 0; flex: 1 1 260px; max-width: 520px; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); }
+    .j-trend figcaption { font-size: 12.5px; margin-bottom: 4px; }
+    .j-trend small { color: var(--dim); font-size: 11px; }
+    .j-trend svg { width: 100%; height: 120px; display: block; background: var(--surface-1); border-radius: var(--radius-sm); }
+    .j-trend polyline { stroke: var(--accent); stroke-width: 1.5; fill: none; vector-effect: non-scaling-stroke; }
+    .j-trend circle { fill: var(--accent); }
+    .j-run-line { font-size: 12px; line-height: 1.8; }
+    .j-meas-data { margin-top: 4px; }
     @media (max-width: 760px) {
       .j-row, .j-before-row { grid-template-columns: 1fr; }
       .j-acts { justify-content: flex-start; }
@@ -1761,9 +1782,9 @@
 
   <!-- ======================= RECORDS HUB (journal plan step 9) ======================= -->
   <!-- Tab 9 is the records hub: seven views over the journal (journal_service.py on
-       127.0.0.1:8083) and the camera service's image archive. Step 9 builds «📒 رویدادها» and
-       «💾 پشتیبان و سلامت سوابق»; the image archive moved under «📸 عکس قطعه‌ها» unchanged; the
-       other four views come with step 10 and say so.
+       127.0.0.1:8083) and the camera service's image archive. Step 9 built «📒 رویدادها» and
+       «💾 پشتیبان و سلامت سوابق»; the image archive moved under «📸 عکس قطعه‌ها» unchanged; step 10
+       builds «🏭 تولید»، «🔧 نگهداری»، «📏 اندازه‌گیری‌ها» and «🎯 تنظیمات و کالیبراسیون».
        ⚠ The journal is a RECORD, not a safety function: it stops nothing, prevents nothing and
        detects nothing in time, and nothing here disables a button or refuses a command. The
        standing residuals are unchanged: a single-channel E-stop that needs a person; no external
@@ -1838,33 +1859,151 @@
       </div>
     </div>
 
-    <!-- Step 10 builds these four. Until then each says what is recorded and where it shows. -->
+    <!-- «🏭 تولید»: runs by production day or by shift, from the journal (journal plan step 10).
+         Every run the runner makes is a route test today; a production run appears once the
+         pick-place cycle exists. The shift editor posts the setting that the grouping reads. -->
     <div class="j-view" id="jView-production" hidden>
       <div class="card">
-        <div class="card-hd"><h2>🏭 تولید</h2></div>
-        <div class="note">جدول تولید به تفکیک روز و شیفت هنوز ساخته نشده است. هر اجرایی که تا آخر برود همین حالا در سوابق ثبت می‌شود و در «📒 رویدادها» با فیلتر «🏭 اجرا و تولید» دیده می‌شود.</div>
-        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('run')">نمایش اجراها در «📒 رویدادها»</button></div>
+        <div class="card-hd">
+          <h2>🏭 تولید</h2>
+          <div class="toolbar">
+            <a class="btn" id="jProdCsv" href="http://localhost:8083/api/export.csv?view=production" target="_blank" rel="noopener"
+               title="همین جدول با همین بازه و گروه‌بندی، به صورت فایل CSV که Excel باز می‌کند. در زبانهٔ تازه باز می‌شود.">⬇ خروجی Excel (CSV)</a>
+            <button type="button" class="btn" onclick="journalProdReload()">↻ بازخوانی</button>
+          </div>
+        </div>
+        <div class="note">تا وقتی چرخهٔ برداشتن و گذاشتن قطعه ساخته نشده، همهٔ اجراها «تست مسیر» هستند.</div>
+        <div class="toolbar">
+          <span class="group-cap">نوع اجرا:</span>
+          <div class="j-seg" id="jProdKinds" role="group" aria-label="نوع اجرا">
+            <button type="button" data-pkind="production" aria-pressed="false" onclick="journalProdKind('production')">تولید واقعی</button>
+            <button type="button" data-pkind="route_test" aria-pressed="true" onclick="journalProdKind('route_test')">تست مسیر</button>
+          </div>
+          <span class="group-cap">گروه‌بندی:</span>
+          <div class="j-seg" id="jProdGroups" role="group" aria-label="گروه‌بندی">
+            <button type="button" data-pgroup="day" aria-pressed="true" onclick="journalProdGroup('day')">روز</button>
+            <button type="button" data-pgroup="shift" aria-pressed="false" onclick="journalProdGroup('shift')">شیفت</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <label class="fl" for="jProdFrom">از روز</label><input id="jProdFrom" class="fi" type="date">
+          <label class="fl" for="jProdTo">تا روز</label><input id="jProdTo" class="fi" type="date">
+          <button type="button" class="btn btn-sm" onclick="journalProdApply()">نمایش</button>
+          <span class="note" id="jProdStatus" role="status"></span>
+        </div>
+        <div class="note" id="jProdShifts"></div>
+        <div id="jProdTable" class="j-table-wrap"></div>
+        <div class="sub">
+          <b>اجرای لغوشده و ناتمام</b>
+          <div class="note">اجرای لغوشده در جمع اجراها، بردها و زمان کار نیست؛ اجرای ناتمام هم همین‌طور، تا وقتی پایانش ثبت شود.</div>
+          <div id="jProdOpen" class="stack"></div>
+        </div>
+        <details class="adv" id="jShiftEdit">
+          <summary>شیفت‌ها</summary>
+          <div class="adv-body">
+            <div class="note">شیفت‌ها مبنای گروه‌بندی بالا هستند. هر شیفت از ساعت شروعش تا شروع شیفت بعد است، و شیفتی که شب از نیمه‌شب می‌گذرد، به روزی نسبت داده می‌شود که شروع شده است. حداکثر ۶ شیفت، هر کدام با نام و ساعت شروع متفاوت.</div>
+            <table class="j-table j-shift-table">
+              <thead><tr><th scope="col">شیفت</th><th scope="col">نام</th><th scope="col">ساعت شروع (HH:MM)</th></tr></thead>
+              <tbody>
+                <tr><td>۱</td><td><input id="jShift1Name" class="fi" maxlength="20" aria-label="نام شیفت ۱"></td><td><input id="jShift1Start" class="fi num" maxlength="5" placeholder="07:00" aria-label="ساعت شروع شیفت ۱"></td></tr>
+                <tr><td>۲</td><td><input id="jShift2Name" class="fi" maxlength="20" aria-label="نام شیفت ۲"></td><td><input id="jShift2Start" class="fi num" maxlength="5" placeholder="15:00" aria-label="ساعت شروع شیفت ۲"></td></tr>
+                <tr><td>۳</td><td><input id="jShift3Name" class="fi" maxlength="20" aria-label="نام شیفت ۳"></td><td><input id="jShift3Start" class="fi num" maxlength="5" placeholder="23:00" aria-label="ساعت شروع شیفت ۳"></td></tr>
+                <tr><td>۴</td><td><input id="jShift4Name" class="fi" maxlength="20" aria-label="نام شیفت ۴"></td><td><input id="jShift4Start" class="fi num" maxlength="5" aria-label="ساعت شروع شیفت ۴"></td></tr>
+                <tr><td>۵</td><td><input id="jShift5Name" class="fi" maxlength="20" aria-label="نام شیفت ۵"></td><td><input id="jShift5Start" class="fi num" maxlength="5" aria-label="ساعت شروع شیفت ۵"></td></tr>
+                <tr><td>۶</td><td><input id="jShift6Name" class="fi" maxlength="20" aria-label="نام شیفت ۶"></td><td><input id="jShift6Start" class="fi num" maxlength="5" aria-label="ساعت شروع شیفت ۶"></td></tr>
+              </tbody>
+            </table>
+            <div class="toolbar">
+              <button type="button" class="btn btn-primary" onclick="journalShiftsSave()">ذخیرهٔ شیفت‌ها</button>
+              <button type="button" class="btn" onclick="journalShiftsDefaults()">پر کردن با شیفت‌های پیش‌فرض</button>
+              <span class="note" id="jShiftStatus" role="status"></span>
+            </div>
+          </div>
+        </details>
       </div>
     </div>
+    <!-- «🔧 نگهداری»: the usage counters (v_usage). They count commands the server sent, never
+         actions confirmed; a reset is a marker in the record, and nothing is deleted. -->
     <div class="j-view" id="jView-maintenance" hidden>
       <div class="card">
-        <div class="card-hd"><h2>🔧 نگهداری</h2></div>
-        <div class="note">جدول شمارنده‌های نگهداری هنوز ساخته نشده است. سرور همین حالا فرمان‌هایی را که می‌فرستد می‌شمارد و هر ۱۰ ثانیه در سوابق می‌نویسد. این شمارنده‌ها فرمان‌های فرستاده‌شده را می‌شمارند، نه کارهای انجام‌شده را: بردها چیزی را تأیید نمی‌کنند و سنسور وکیوم خوانده نمی‌شود.</div>
-        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('maintenance')">نمایش در «📒 رویدادها»</button></div>
+        <div class="card-hd">
+          <h2>🔧 نگهداری</h2>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="journalUsageReload()">↻ بازخوانی</button>
+            <button type="button" class="btn btn-quiet" onclick="journalShowCategory('maintenance')">نمایش در «📒 رویدادها»</button>
+          </div>
+        </div>
+        <div class="warn-note">این شمارنده‌ها فرمان‌های فرستاده‌شده را می‌شمارند، نه کارهای انجام‌شده را: بردها چیزی را تأیید نمی‌کنند و سنسور وکیوم خوانده نمی‌شود.</div>
+        <div class="note">صفر کردن یک شمارنده فقط یک نشانه در سوابق می‌گذارد: هیچ عددی پاک نمی‌شود، «کل عمر» همان می‌ماند و شمارش «از آخرین صفر کردن» از آن نقطه شروع می‌شود. از شما پرسیده می‌شود چه کاری انجام شد، و آن متن همراه نشانه ثبت می‌شود.</div>
+        <div class="note" id="jUsageSince"></div>
+        <div id="jUsageTable" class="j-table-wrap"></div>
+        <div class="note" id="jUsageStatus" role="status" aria-live="polite"></div>
       </div>
     </div>
+    <!-- «📏 اندازه‌گیری‌ها»: repeat tests, wobble tests and homings as the journal has them, failed
+         and aborted ones included. Read only: nothing here runs a test or moves the machine. -->
     <div class="j-view" id="jView-measurements" hidden>
       <div class="card">
-        <div class="card-hd"><h2>📏 اندازه‌گیری‌ها</h2></div>
-        <div class="note">فهرست اندازه‌گیری‌ها هنوز ساخته نشده است، و تست دقت و تست لنگی شفت هنوز در سوابق ثبت نمی‌شوند: سابقهٔ تست دقت فعلاً فقط در همین مرورگر، در زبانهٔ «🎮 حرکت و سرعت»، نگه داشته می‌شود. Home گانتری همین حالا ثبت می‌شود و در «📒 رویدادها» با فیلتر «⟲ ریست و Home» دیده می‌شود.</div>
-        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('homing')">نمایش Homeها در «📒 رویدادها»</button></div>
+        <div class="card-hd">
+          <h2>📏 اندازه‌گیری‌ها</h2>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="journalMeasReload()">↻ بازخوانی</button>
+            <button type="button" class="btn btn-quiet" onclick="journalShowCategory('measurement')">نمایش در «📒 رویدادها»</button>
+          </div>
+        </div>
+        <div class="note">تست دقت، تست لنگی شفت و Home گانتری در سوابق ثبت می‌شوند، از جمله تست‌های ناموفق و نیمه‌کاره؛ هر تست نیمه‌کاره دلیلش را هم دارد. این فهرست فقط خواندنی است و هیچ تستی را اجرا یا کنترل نمی‌کند.</div>
+        <div class="toolbar">
+          <span class="group-cap">نوع:</span>
+          <div class="j-seg" id="jMeasKinds" role="group" aria-label="نوع اندازه‌گیری">
+            <button type="button" data-mkind="" aria-pressed="true" onclick="journalMeasKind('')">همه</button>
+            <button type="button" data-mkind="repeat_test" aria-pressed="false" onclick="journalMeasKind('repeat_test')">تست دقت</button>
+            <button type="button" data-mkind="wobble" aria-pressed="false" onclick="journalMeasKind('wobble')">تست لنگی شفت ۴ نقطه‌ای</button>
+            <button type="button" data-mkind="homing" aria-pressed="false" onclick="journalMeasKind('homing')">Home گانتری</button>
+          </div>
+        </div>
+        <div class="note" id="jMeasStatus" role="status" aria-live="polite"></div>
+        <div id="jMeasTrend" class="j-trends"></div>
+        <div id="jMeasTable" class="j-table-wrap"></div>
       </div>
     </div>
+    <!-- «🎯 تنظیمات و کالیبراسیون»: what the journal recorded about the nozzle offsets, the vision
+         calibration's activations and the machine's settings. The camera calibration table
+         (C8, on the calibration tab) belongs to camera_service and is not repeated here. -->
     <div class="j-view" id="jView-settings" hidden>
       <div class="card">
-        <div class="card-hd"><h2>🎯 تنظیمات و کالیبراسیون</h2></div>
-        <div class="note">تاریخچهٔ آفست نازل‌ها، کالیبراسیون دوربین‌ها و تنظیمات دستگاه هنوز ساخته نشده است. هر تغییر فایل‌های تنظیمات و کالیبراسیون همین حالا ثبت می‌شود و در «📒 رویدادها» با فیلتر «🛠 تنظیمات و کالیبراسیون» دیده می‌شود.</div>
-        <div class="toolbar"><button type="button" class="btn" onclick="journalShowCategory('config')">نمایش تغییرها در «📒 رویدادها»</button></div>
+        <div class="card-hd">
+          <h2>🎯 تنظیمات و کالیبراسیون</h2>
+          <div class="toolbar">
+            <button type="button" class="btn" onclick="journalSettingsReload()">↻ بازخوانی</button>
+            <button type="button" class="btn btn-quiet" onclick="journalShowCategory('config')">نمایش تغییرها در «📒 رویدادها»</button>
+          </div>
+        </div>
+        <div class="note">هر تغییر فایل‌های تنظیمات و کالیبراسیون در سوابق ثبت شده است و این صفحه از روی همان سوابق نشان می‌دهد. جدول کالیبراسیون دوربین‌ها (C8 در زبانهٔ کالیبراسیون) مال سرویس دوربین است و اینجا تکرار نشده است.</div>
+        <div class="sub">
+          <b>آفست نازل‌ها</b>
+          <div class="note">هر ردیف یک تغییر در فایل nozzle-calibration.json است: مسیر، مقدار پیش از تغییر و مقدار بعد از آن.</div>
+          <div id="jNozzleChanges" class="j-table-wrap"></div>
+          <div class="note">نسخه‌های ثبت‌شدهٔ این فایل. هر نسخه را می‌شود دانلود کرد و دستی برگرداند.</div>
+          <div id="jNozzleVersions" class="stack"></div>
+        </div>
+        <div class="sub">
+          <b>فعال‌سازی کالیبراسیون دوربین</b>
+          <div class="note">هر بار که فایل vision-cal/active.json عوض شده، یک ردیف ثبت شده است. این تاریخچه را خود فایل فعلی نشان نمی‌دهد.</div>
+          <div id="jVcalTable" class="j-table-wrap"></div>
+        </div>
+        <div class="sub">
+          <b>تنظیمات دستگاه</b>
+          <div class="toolbar">
+            <div class="field"><label class="fl" for="jCfgFile">فایل</label>
+              <select id="jCfgFile" class="fi" onchange="journalCfgFileChanged()">
+                <option value="machine-state.json">تنظیمات دستگاه (machine-state.json)</option>
+                <option value="job.json">برنامهٔ برد (job.json)</option>
+              </select></div>
+          </div>
+          <div id="jCfgChanges" class="j-table-wrap"></div>
+          <div class="note">نسخه‌های ثبت‌شدهٔ این فایل. «⬇ دانلود این نسخه» همان متن را به صورت فایل JSON می‌گیرد.</div>
+          <div id="jCfgVersions" class="stack"></div>
+        </div>
       </div>
     </div>
 
@@ -2982,6 +3121,8 @@ function renderRepeatHistory() {
   host.style.display = repeatHistory.length ? '' : 'none';
   tb.innerHTML = repeatHistory.slice(-8).reverse().map(h => `<tr><td>${h.label}</td><td class="mono">${h.t.toFixed(2)} s</td><td class="mono">${h.max.toFixed(0)} µm</td><td class="mono">${h.mean.toFixed(0)} µm</td><td class="mono">${h.noise.toFixed(0)} µm</td></tr>`).join('');
 }
+// The text a repeat test shows when STOP or Disarm ends it. Its record's reason is stop_during_test.
+const STOP_DURING_TEST = 'STOP یا Disarm زده شد؛ تست همین‌جا ایستاد.';
 async function motionRepeatTest() {
   const info = t => { const e = document.getElementById('repeatInfo'); if (e) e.textContent = t; };
   const g = machineState.gantry_cfg || {}, L = machineState.limits || {}, m = machineState.motion_cfg || {};
@@ -2994,50 +3135,74 @@ async function motionRepeatTest() {
   const dist = Math.hypot(far[0] - g.mark_x_mm, far[1] - g.mark_y_mm);
   const label = +m.level ? `سطح ${faNum(+m.level)}` : 'دلخواه';
   if (!confirm(`تست دقت با ${label}: ۵ بار بین نشانگر و X ${far[0].toFixed(0)}، Y ${far[1].toFixed(0)} رفت و برگشت (${dist.toFixed(0)} میلی‌متر).\nهمهٔ نازل‌ها بالا باشند و دست روی E-Stop. ادامه؟`)) return;
+  // The journal's record of this test (step 10): written once, in the finally below, however it ends.
+  // Only a test the operator confirmed has one; a refusal before that is not a test. The record only
+  // reports the test; it moves nothing and stops nothing. ⚠ The standing residuals are unchanged: a
+  // single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+  // interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+  // vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+  const prof = journalProfileNow();
+  const rec = { t_ms: Date.now(), label, far, dist, profile: prof, profileKey: profileKey(prof),
+    outcome: 'aborted', reason: 'exception', verdict: '', errs: [], times: [], home: null,
+    umPerPx: undefined, noise: undefined, cycle: undefined, max: undefined, mean: undefined };
+  // A STOP or Disarm pressed at any point from here on ends the test as stop_during_test, whatever the
+  // test was about to report after it: a marker it could not see, a move the controller refused, a gantry
+  // that did not stop all followed from the stop. The record reports that; it stops nothing. ⚠ The standing
+  // residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring
+  // (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+  // undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+  const stops = stopCount;
+  const abort = (reason, text) => {
+    if (stoppedSince(stops)) { reason = 'stop_during_test'; text = STOP_DURING_TEST; }
+    rec.reason = reason; rec.verdict = text; info(text);
+  };
   const btn = document.getElementById('repeatBtn'); if (btn) btn.disabled = true;
   try {
-    const stops = stopCount;
     if (!(machineState.lights || {}).upper) await api('/api/camera/light?cam=upper&state=1');
-    if (stoppedSince(stops)) return;
+    if (stoppedSince(stops)) { rec.reason = 'stop_before_start'; rec.verdict = 'STOP یا Disarm پیش از شروع زده شد.'; return; }
     info('رفتن روی نشانگر و نشاندن آن وسط تصویر...');
     let r = await api(`/api/moveto?x=${g.mark_x_mm}&y=${g.mark_y_mm}`);
-    if (!r || r.error) { info('حرکت رد شد؛ علتش در پیغام قرمز است.'); return; }
-    if (!await centerOnMark()) { info(MARK_NOT_SEEN); return; }
+    if (!r || r.error) { abort('move_refused', 'حرکت رد شد؛ علتش در پیغام قرمز است.'); return; }
+    if (!await centerOnMark()) { abort('marker_not_seen', MARK_NOT_SEEN); return; }
     const s0 = await waitUntilStopped(5000);
-    if (!s0) { info('گانتری نایستاد یا Disarm شد.'); return; }
+    if (!s0) { abort('not_stopped', 'گانتری نایستاد یا Disarm شد.'); return; }
     const home = { x: s0.x, y: s0.y };
+    rec.home = home;
     const a = await settleMark(), b = await settleMark();
-    if (!a || !b) { info(MARK_NOT_SEEN); return; }
+    if (!a || !b) { abort('marker_not_seen', MARK_NOT_SEEN); return; }
     const ma = markMm(a), mb = markMm(b);
     const base = { x: (ma.x + mb.x) / 2, y: (ma.y + mb.y) / 2 };
     const noise = Math.hypot(ma.x - mb.x, ma.y - mb.y) * 1000;
-    const errs = [], times = [];
+    rec.noise = noise;
+    const errs = rec.errs, times = rec.times;
     for (let i = 1; i <= 5; i++) {
       info(`رفت و برگشت ${faNum(i)} از ۵...`);
       const t0 = performance.now();
       r = await api(`/api/moveto?x=${far[0].toFixed(3)}&y=${far[1].toFixed(3)}`);
-      if (!r || r.error || !await waitUntilStopped(20000, 30)) { info(`در رفت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
+      if (!r || r.error || !await waitUntilStopped(20000, 30)) { abort('trip_not_stopped', `در رفت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
       r = await api(`/api/moveto?x=${home.x.toFixed(3)}&y=${home.y.toFixed(3)}`);
-      if (!r || r.error || !await waitUntilStopped(20000, 30)) { info(`در برگشت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
+      if (!r || r.error || !await waitUntilStopped(20000, 30)) { abort('return_not_stopped', `در برگشت ${faNum(i)} متوقف شد (حرکت رد شد، Disarm شد یا در ۲۰ ثانیه نرسید).`); return; }
       times.push((performance.now() - t0) / 1000);
       const mk = await settleMark();
-      if (!mk) { info(`بعد از برگشت ${faNum(i)} نشانگر دیده نشد؛ یعنی گانتری بیش از نیمی از تصویر جابه‌جا شده است. یک سطح پایین بیاورید و ریست کنید.`); return; }
+      if (!mk) { abort('marker_lost_after_trip', `بعد از برگشت ${faNum(i)} نشانگر دیده نشد؛ یعنی گانتری بیش از نیمی از تصویر جابه‌جا شده است. یک سطح پایین بیاورید و ریست کنید.`); return; }
       const e = markMm(mk);
       errs.push(Math.hypot(e.x - base.x, e.y - base.y) * 1000);
     }
     const max = Math.max(...errs), mean = errs.reduce((x, y) => x + y, 0) / errs.length;
     const t = times.reduce((x, y) => x + y, 0) / times.length;
     const umPerPx = 1000 / Math.hypot(g.cam_xx, g.cam_xy);
+    rec.umPerPx = umPerPx;
     const floor = Math.max(noise * 2, umPerPx / 2);
     const verdict = max <= Math.max(20, floor) ? '✅ خوب: خطای برگشت در حد دقت اندازه‌گیری است.'
       : max <= 50 ? '🟡 قابل قبول برای قطعه‌های 0603 و بزرگ‌تر؛ برای 0402 و 0201 یک سطح پایین‌تر را هم امتحان کنید.'
       : '⚠ زیاد: یک سطح پایین بیاورید. اگر در سطح ۱ هم زیاد است، ایراد از سرعت نیست.';
     info(`${label}: هر رفت و برگشت ${t.toFixed(2)} ثانیه (${(2 * dist).toFixed(0)} میلی‌متر، با تأخیر شبکه).\n` +
       `خطای برگشت: بیشترین ${max.toFixed(0)} µm، میانگین ${mean.toFixed(0)} µm. نویز خود اندازه‌گیری ${noise.toFixed(0)} µm؛ هر پیکسل دوربین حدود ${umPerPx.toFixed(0)} µm.\n` + verdict);
+    rec.outcome = 'done'; rec.reason = ''; rec.max = max; rec.mean = mean; rec.cycle = t; rec.verdict = verdict;
     repeatHistory.push({ label, t, max, mean, noise, when: new Date().toISOString() });
     try { localStorage.setItem('smtRepeatHist', JSON.stringify(repeatHistory.slice(-20))); } catch (e) {}
     renderRepeatHistory();
-  } finally { if (btn) btn.disabled = false; }
+  } finally { if (btn) btn.disabled = false; journalRepeatRecord(rec); }
 }
 
 // A real homing cycle on the controller. Refuses, with the reason, until the home switches
@@ -3155,47 +3320,79 @@ async function autoCenterAi() {
   } catch(e) { console.warn(e); }
 }
 
+// ⚠ A STOP or Disarm ends the wobble sequence: after it no further nozzle rotation, camera read or return to
+// zero is asked for, and the test is recorded aborted (reason stop_during_test). The sequence is the page's own,
+// not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+// (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+const WOBBLE_STOPPED = 'تست لنگی با STOP یا Disarm متوقف شد؛ لنگی محاسبه نشد.';
 async function run4PointRunoutTest() {
   const noz = parseInt(document.getElementById('calibNozSelect').value, 10) || 1;
   const btn = document.getElementById('btnRunoutTest');
   btn.disabled = true;
   btn.textContent = 'در حال اجرای تست چرخش ۴ جهته...';
-  
+
   const angles = [0, 90, 180, 270];
   const pts = [];
-  for (let a of angles) {
-    await rotateNozDeg(noz, a);
-    await new Promise(r => setTimeout(r, 600));
-    try {
-      const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
-      if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
-    } catch(e) {}
-  }
-  await rotateNozDeg(noz, 0);
-  btn.disabled = false;
-  btn.textContent = '🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی';
-  
-  if (pts.length < 4) {
-    document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد`;
-    logAction(`تست لنگی نازل ${noz} ناموفق بود (${pts.length}/4 نقطه) - چیزی ذخیره نشد.`);
-    return;
-  }
-  let wobble_um = null;
-  {
-    const xs = pts.map(p => p.dx);
-    const ys = pts.map(p => p.dy);
-    const spanX = Math.max(...xs) - Math.min(...xs);
-    const spanY = Math.max(...ys) - Math.min(...ys);
-    wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
-  }
-  document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
-  logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده)`);
-  
-  if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
-    calibData.nozzles[noz].wobble_um = wobble_um;
-    // Not "certified": MICRONS_PER_PIXEL in camera_service.py is an unverified approximation.
-    calibData.nozzles[noz].certified_0201 = false;
-    renderCalibTable(calibData);
+  const wobT = Date.now();   // the wobble record's time: when the test started
+  const base = { t_ms: wobT, label: 'نازل ' + faNum(noz), subject: 'nozzle:' + noz, nozzle: noz, points: pts };
+  const stops = stopCount;
+  // The journal's record (step 10): written once, in the finally below, however the test ends. The record
+  // reports the test and moves nothing. A test that ends in an exception is recorded aborted, reason exception.
+  let rec = null;
+  try {
+    for (let a of angles) {
+      if (stoppedSince(stops)) break;
+      await rotateNozDeg(noz, a);
+      await new Promise(r => setTimeout(r, 600));
+      if (stoppedSince(stops)) break;
+      try {
+        const r = await (await fetch('http://localhost:8082/api/vision/nozzle-center')).json();
+        if (r.detected) pts.push({ deg: a, dx: r.dx_um, dy: r.dy_um });
+      } catch(e) {}
+    }
+    if (stoppedSince(stops)) {
+      rec = Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'stop_during_test', verdict: WOBBLE_STOPPED });
+      document.getElementById('wobbleResult').textContent = WOBBLE_STOPPED;
+      logAction(`تست لنگی نازل ${noz} با STOP متوقف شد؛ نازل به صفر برنگشت و لنگی محاسبه نشد.`);
+      return;
+    }
+    await rotateNozDeg(noz, 0);
+
+    if (pts.length < 4) {
+      document.getElementById('wobbleResult').textContent = `تست ناموفق: فقط ${pts.length} از ۴ نقطه دیده شد`;
+      logAction(`تست لنگی نازل ${noz} ناموفق بود (${pts.length}/4 نقطه) - چیزی ذخیره نشد.`);
+      // The journal keeps the failed test too, with the points that were seen. ⚠ Standing residuals, unchanged:
+      // a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no
+      // controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+      // acknowledge nothing; the effect of 106r on a Z lift is unproven.
+      rec = Object.assign({}, base, { outcome: 'failed', wobble: undefined, reason: 'points_missing',
+        verdict: 'تست ناموفق: فقط ' + faNum(pts.length) + ' از ۴ نقطه دیده شد' });
+      return;
+    }
+    let wobble_um = null;
+    {
+      const xs = pts.map(p => p.dx);
+      const ys = pts.map(p => p.dy);
+      const spanX = Math.max(...xs) - Math.min(...xs);
+      const spanY = Math.max(...ys) - Math.min(...ys);
+      wobble_um = Math.round((Math.sqrt(spanX*spanX + spanY*spanY) / 2.0) * 10) / 10;
+    }
+    rec = Object.assign({}, base, { outcome: 'done', wobble: wobble_um, reason: '',
+      verdict: 'لنگی شفت: ' + faNum(wobble_um) + ' µm (مقیاس دوربین تأیید نشده)' });
+    document.getElementById('wobbleResult').textContent = `لنگی شفت: ${wobble_um} µm`;
+    logAction(`تست لنگی نازل ${noz} با موفقیت انجام شد: لنگی شعاعی = ${wobble_um} µm (مقیاس دوربین تأیید نشده)`);
+
+    if (calibData && calibData.nozzles && calibData.nozzles[noz]) {
+      calibData.nozzles[noz].wobble_um = wobble_um;
+      // Not "certified": MICRONS_PER_PIXEL in camera_service.py is an unverified approximation.
+      calibData.nozzles[noz].certified_0201 = false;
+      renderCalibTable(calibData);
+    }
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🔄 اجرای تست خودکار ۴ جهته و محاسبه لنگی';
+    journalWobbleRecord(rec || Object.assign({}, base, { outcome: 'aborted', wobble: undefined, reason: 'exception', verdict: '' }));
   }
 }
 
@@ -4456,6 +4653,11 @@ async function readFiducials(opts = {}) {
     if (stoppedSince(stops)) return false;
     const got = {};
     for (const [k, m] of plan) {
+      // A STOP or Disarm ends the read before the next mark is moved to: no camera move is asked for after it.
+      // ⚠ The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device
+      // monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
+      // Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+      if (stoppedSince(stops)) { fidInfo('خواندن مارک‌ها با STOP یا Disarm متوقف شد.'); return false; }
       if (fromRunner && runAbort) { fidInfo('خواندن مارک‌ها با مکث یا لغو متوقف شد.'); return false; }
       const f = fiducials.marks[m], N = nominalMachine(f.x, f.y, k), label = `${copyTag(k)}M${m + 1}`;
       fidInfo(`خواندن ${label}...`);
@@ -4468,6 +4670,8 @@ async function readFiducials(opts = {}) {
       }
       got[`${k}:${m}`] = { N, P: { x: r.x, y: r.y }, d_mm: r.d_mm };
     }
+    // The last mark has no check of its own in the loop: a STOP during its read is caught here, before a result is kept.
+    if (stoppedSince(stops)) { fidInfo('خواندن مارک‌ها با STOP یا Disarm متوقف شد.'); return false; }
     const groups = (fiducials.mode === 'each' && copyCount() > 1)
       ? placedCopies().map(k => ({ key: k, pts: plan.filter(([kk]) => kk === k) }))
       : [{ key: '*', pts: plan }];
@@ -4729,6 +4933,9 @@ let runAbort = false;   // set by pause and stop, so a fiducial read in progress
 // flight at once. Every start, pause and stop bumps runGen, and a loop from an earlier start
 // ends when it sees that; a restart first waits for the step still in flight.
 let runGen = 0;
+// The run's record in the journal (step 10): {uid, started} from its run.start until its end. Set
+// and cleared only by journalRunBegin, journalRunClose and finishRun; see the records section.
+let runJ = null;
 let stepBusy = null;
 // A press of "next part" runs to the end before another is taken: a second press while the
 // first is still moving is ignored, not queued, so a double click is one move.
@@ -4788,23 +4995,35 @@ async function prepareRun() {
   }
   const unverified = components.filter(c => !c.skip && !c.verified).length;
   if (unverified && !confirm(`${unverified} قطعه موقعیت تأییدشده ندارد. تست مسیر برای دیدن همین‌ها مفید است. ادامه؟`)) return false;
+  // A paused run that this list replaces ends here, recorded as cancelled, before its numbers go.
+  journalRunClose('replaced', autoIndex);
   runList = buildRunList(); runKey = key; autoIndex = 0;
   runClock = newRunClock(); clockResume();
   updateProgress();
   if (fidDefined()) {
     setRunnerBadge('خواندن مارک‌های برد...', 'var(--accent)');
     const t0 = performance.now();
+    const stopsAtRead = stopCount;
     const read = await readFiducials({ fromRunner: true });
     if (runClock) runClock.fidMs += performance.now() - t0;
-    if (!read) {
+    // A STOP, pause or cancel during the read ends it with no run. readFiducials checks each mark before it is
+    // moved to, but the last mark's read has no check after it, so it is checked here before the run is recorded
+    // as started (journal step 10). The standing residuals are unchanged: a single-channel E-stop that needs a
+    // person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel
+    // limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a
+    // Z lift is unproven.
+    const stopped = runAbort || stoppedSince(stopsAtRead);
+    if (!read || stopped) {
       // No run started, so there is no time to keep: the next start reads the marks again.
       clockPause(); runClock = null; renderRunClock();
-      if (!runAbort) logAction('اجرا بدون خواندن مارک‌ها شروع نمی‌شود؛ علتش در خط بالاست. برای اجرای بدون اصلاح، مارک‌ها را در کارت «مارک‌های برد» پاک کنید.');
+      if (!stopped) logAction('اجرا بدون خواندن مارک‌ها شروع نمی‌شود؛ علتش در خط بالاست. برای اجرای بدون اصلاح، مارک‌ها را در کارت «مارک‌های برد» پاک کنید.');
       return false;
     }
   } else {
     logAction('مارک برد تعریف نشده: موقعیت‌ها فقط از مبدأ برد حساب می‌شوند و چرخش یا جابه‌جایی برد روی ریل اصلاح نمی‌شود.');
   }
+  // The run is established now (the marks are read, or there were none): its run.start.
+  journalRunBegin();
   return true;
 }
 
@@ -4829,16 +5048,29 @@ async function startAutoJob() {
   runNextStep(++runGen);
 }
 
+// ⚠ The journal's run record (journal step 10) is written after the pause, and it pauses nothing.
+// The standing residuals are unchanged: a single-channel E-stop that needs a person; no external
+// device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking
+// (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+// is unproven.
 function pauseAutoJob() {
+  const wasRunning = autoRunning, reached = autoIndex;   // only a run that was going is recorded as paused
   runAbort = true;
   autoRunning = false;
   runGen++;
   clockPause();
   setRunnerBadge('مکث شده', 'var(--warn)');
   logAction("عملیات به حالت مکث رفت.");
+  if (wasRunning) journalRunPaused(reached);
 }
 
+// ⚠ STOP is not a safety function, and the journal's run record (journal step 10) is written after
+// it, once the stop above has acted; the record stops nothing. The standing residuals are unchanged:
+// a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the
+// vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 function stopAutoJob() {
+  const reached = autoIndex;   // how far the run got, read before it is reset below
   runAbort = true;
   autoRunning = false;
   runGen++;
@@ -4848,6 +5080,7 @@ function stopAutoJob() {
   setRunnerBadge('متوقف شد', 'var(--bad)');
   updateProgress();
   logAction("عملیات لغو گردید.");
+  journalRunClose('stop', reached);   // the run's end, as cancelled (journal step 10)
 }
 
 async function stepAutoJob() {
@@ -5038,15 +5271,18 @@ async function finishRun() {
   clockLap(null);
   clockPause();
   const rc = runClock;
-  if (!rc || !rc.moves) { logAction('✅ تست مسیر تمام شد.'); return; }
+  if (!rc || !rc.moves) { journalRunClose('no_moves', autoIndex); logAction('✅ تست مسیر تمام شد.'); return; }
   const m = machineState.motion_cfg || {};
   if (profileKey({ level: +m.level || 0, x_speed: m.x_speed, x_accel: m.x_accel, y_speed: m.y_speed, y_accel: m.y_accel, sramp_ms: m.sramp_ms }) !== profileKey(rc.profile)) rc.clean = false;
   const boards = new Set(runList.map(st => st.k)).size;
+  // This run is over: its run_uid goes into the production record, and nothing after this may end it.
+  const runUid = runJ ? runJ.uid : null;
+  runJ = null;
   const r3 = v => Math.round(v) / 1000;
   const rec = {
     kind: 'route_test',
     finished_ms: Date.now(), started_ms: rc.startedMs,
-    job: jobName || `${faNum(components.filter(c => !c.skip).length)} قطعه`, job_key: shortHash(runKey),
+    job: runJobLabel(), job_key: shortHash(runKey),
     boards, panel: `${panel.cols}x${panel.rows}`, placements: rc.moves,
     active_s: r3(rc.activeMs), fid_s: r3(rc.fidMs), motion_s: r3(rc.motionMs), dwell_s: r3(rc.dwellMs),
     moves: rc.moves, dist_mm: Math.round(rc.distMm * 10) / 10, max_move_s: r3(rc.maxMoveMs),
@@ -5055,6 +5291,7 @@ async function finishRun() {
     clean: rc.clean,
     profile: rc.profile,
   };
+  if (runUid) rec.run_uid = runUid;   // joins this record to the run.start the journal holds
   const perBoard = boards > 1 ? ` · هر برد به‌طور میانگین ${fmtDur(rc.activeMs / boards)}` : '';
   logAction(`✅ تست مسیر تمام شد: ${faNum(boards)} برد، ${faNum(rc.moves)} جای قطعه در ${fmtDur(rc.activeMs)}${perBoard}. ` +
     `حرکت ${fmtDur(rc.motionMs)}، مکث روی قطعه ${fmtDur(rc.dwellMs)}` + (rc.fidMs ? `، خواندن مارک ${fmtDur(rc.fidMs)}` : '') +
@@ -5244,7 +5481,7 @@ boot();
 //     own outbox lost or could not keep something. Both are read every 10 s while the page is
 //     visible. A new warning opens the banners under the header; «بستن» closes them until another
 //     one appears.
-// What the page writes (a note now; run and measurement events from step 10) goes through
+// What the page writes (notes, runs, measurements, the shifts and usage resets) goes through
 // journalPost: an outbox in localStorage ('smtJournalOutbox', at most 500 items, the oldest dropped
 // and counted), each item with a uid minted once, posted on load and every 30 s until the service
 // answers 200, or a permanent 4xx, after which it is set aside and counted. The service relays a page
@@ -5297,6 +5534,80 @@ const JOURNAL_RANGES = ['shift', 'today', 'yesterday', '7d', 'custom'];
 const JOURNAL_DEFAULT_SHIFTS = [{ name: 'A', start: '07:00' }, { name: 'B', start: '15:00' }, { name: 'C', start: '23:00' }];
 const JOURNAL_SUBJECT_RANGES = { nozzle: [1, 12], feeder: [1, 80] };   // journal_store.SUBJECT_RANGES
 const JOURNAL_NO_T_MS = ['/api/settings', '/api/backup/now'];          // POSTs that take no t_ms
+// Step 10. The first three tables are journal_store's own texts (scripts/test_page_journal.mjs
+// compares them word for word); the rest are this page's.
+const JOURNAL_RUN_KIND = 'route_test';          // the kind the runner records: no pick-place cycle exists yet
+const JOURNAL_RUN_KIND_FA = { production: 'تولید واقعی', route_test: 'تست مسیر' };          // RUN_KIND_FA
+const JOURNAL_RUN_STATUS_FA = { completed: 'تمام‌شده', cancelled: 'لغوشده', open: 'ناتمام' };   // RUN_STATUS_FA
+const JOURNAL_MEAS_KINDS = ['repeat_test', 'wobble', 'homing'];
+const JOURNAL_MEAS_KIND_FA = { repeat_test: 'تست دقت', wobble: 'تست لنگی شفت ۴ نقطه‌ای', homing: 'Home گانتری' };   // MEASUREMENT_KIND_FA
+const JOURNAL_MEAS_OUTCOME_FA = { done: 'انجام شد', aborted: 'نیمه‌کاره متوقف شد', failed: 'ناموفق' };   // MEASUREMENT_OUTCOME_FA
+const JOURNAL_CONFIG_FILES = ['machine-state.json', 'job.json'];   // the files the settings view can pick
+const JOURNAL_NOZZLE_FILE = 'nozzle-calibration.json';
+const JOURNAL_SHIFT_SLOTS = 6;           // journal_store.parse_shifts: one to six shifts
+const JOURNAL_SHIFT_NAME_MAX = 20;
+const JOURNAL_UID_MAX = 128;             // journal_service.UID_MAX
+const JOURNAL_NOTE_MAX = 2000;           // journal_service.post_usage_reset's note limit
+const JOURNAL_PROD_DAYS = 7;             // the production view's range when the page opens: the last seven days
+const JOURNAL_LIST_LIMIT = 200;
+const JOURNAL_REPEAT_MIGRATED_KEY = 'smtRepeatHistJournaled';   // '1' once smtRepeatHist has been journaled
+const JOURNAL_VIEW_FA = {
+  prod_loading: 'در حال خواندن تولید…',
+  prod_empty: 'در این بازه هیچ اجرای «{نوع}» ثبت نشده است.',
+  prod_shifts: 'شیفت‌های این گزارش: {شیفت}.',
+  prod_shifts_default: 'این‌ها شیفت‌های پیش‌فرض‌اند؛ هنوز شیفتی ذخیره نشده است.',
+  prod_open_none: 'اجرای لغوشده یا ناتمامی در این بازه نیست.',
+  prod_total: 'جمع',
+  shift_bad_count: 'شیفت‌ها باید بین ۱ تا ۶ باشند.',
+  shift_bad_pair: 'شیفت {n}: نام و ساعت شروع هر دو لازم‌اند، یا هر دو خالی بمانند.',
+  shift_bad_name: 'شیفت {n}: نام باید متنی از ۱ تا ۲۰ نویسه باشد.',
+  shift_bad_start: 'شیفت {n}: ساعت شروع باید به شکل HH:MM باشد، مثلاً 07:00.',
+  shift_bad_unique: 'نام شیفت‌ها و ساعت شروعشان باید هرکدام جدا باشد.',
+  shift_saving: 'در حال ذخیرهٔ شیفت‌ها…',
+  shift_saved: 'شیفت‌ها ذخیره شد. گروه‌بندی شیفتی از این به بعد با این ساعت‌ها حساب می‌شود، برای اجراهای قبلی هم.',
+  shift_queued: 'ذخیرهٔ شیفت‌ها به سرویس سوابق نرسید؛ در صف این صفحه می‌ماند و به محض رسیدن سرویس فرستاده می‌شود.',
+  shift_refused: 'سرویس سوابق شیفت‌ها را نپذیرفت و چیزی عوض نشد: {علت}',
+  shift_defaults: 'شیفت‌های پیش‌فرض در فرم گذاشته شد؛ برای ذخیره «ذخیرهٔ شیفت‌ها» را بزنید.',
+  usage_loading: 'در حال خواندن شمارنده‌ها…',
+  usage_empty: 'هنوز شمارنده‌ای ثبت نشده است.',
+  usage_never: 'هرگز',
+  reset_ask: 'چه کاری انجام شد؟',
+  reset_need: 'برای صفر کردن باید بنویسید چه کاری انجام شد. چیزی ثبت نشد.',
+  reset_long: 'متن بیشتر از ۲۰۰۰ نویسه است؛ کوتاه‌ترش کنید. چیزی ثبت نشد.',
+  reset_cancel: 'صفر کردن لغو شد؛ چیزی ثبت نشد.',
+  reset_queued: 'نشانهٔ صفر کردن در صف ثبت شد و به محض پذیرفته شدن، شمارش «از آخرین صفر کردن» از همان‌جا حساب می‌شود. هیچ عددی پاک نشده است.',
+  meas_loading: 'در حال خواندن اندازه‌گیری‌ها…',
+  meas_empty: 'هنوز اندازه‌گیری‌ای از این نوع ثبت نشده است.',
+  meas_trend_none: 'برای نمودار این نوع عددی ثبت نشده است.',
+  meas_trend_note: 'هر نقطه یک اندازه‌گیری کامل است. تست‌های نیمه‌کاره و ناموفق در نمودار نیستند، ولی در جدول هستند.',
+  trend_range: 'از {کمترین} تا {بیشترین}، از {n} اندازه‌گیری',
+  trend_repeat_max: 'بیشترین خطای برگشت (µm)',
+  trend_repeat_mean: 'میانگین خطای برگشت (µm)',
+  trend_wobble: 'لنگی شفت ۴ نقطه‌ای (µm)',
+  trend_homing: 'زمان هر Home (ثانیه)',
+  meas_repeat_main: 'بیشترین {max} µm، میانگین {mean} µm، نویز {noise} µm',
+  meas_wobble_main: 'لنگی {w} µm',
+  meas_homing_main: '{s} ثانیه',
+  meas_trips: 'خطای هر رفت و برگشت (µm): {list}',
+  meas_times: 'زمان هر رفت و برگشت (ثانیه): {list}',
+  meas_points: 'نقطه‌ها (زاویه، و dx و dy به µm): {list}',
+  meas_profile: 'سرعت: {p} · هر پیکسل حدود {px} µm',
+  meas_data: 'همهٔ داده',
+  meas_migrated: 'از سابقهٔ همین مرورگر، پیش از آنکه اندازه‌گیری‌ها در سوابق ثبت شوند.',
+  cfg_failed: 'این تاریخچه خوانده نشد: {علت}',
+  cfg_none: 'تغییری در این فایل ثبت نشده است.',
+  cfg_versions_none: 'نسخه‌ای از این فایل ثبت نشده است.',
+  cfg_absent: 'نبود',
+  cfg_download: '⬇ دانلود این نسخه',
+  cfg_version: 'نسخه {sha} · از {از} تا {تا} · {حجم}',
+  vcal_none: 'هنوز فعال‌سازی‌ای ثبت نشده است.',
+  vcal_unindexed: 'این رکورد در فهرست کالیبراسیون پیدا نشد.',
+  // The run and shift labels the record and the views build from parts (the same text as before).
+  run_shift: 'شیفت {n}',
+  run_started: ' · شروع {t}',
+  run_parts: '{n} قطعه',
+  shift_item: '{name} از {start}',
+};
 
 // The events view's chips, in the journal's order (journal_store.CATEGORIES). /api/kinds answers
 // the same list; this one is used until it has.
@@ -5447,6 +5758,13 @@ const jState = {
   tzMin: JOURNAL_TZ_MIN, shifts: null, shiftsSource: '', shiftsAt: 0,
   dropSpan: null, outboxMem: null, storageOk: true,
   bannersOpen: false, warnings: [], backupBusy: false, timers: [],
+  // Step 10. Each read keeps {data, error, busy, gen}; a read that a newer one overtakes changes nothing.
+  prod: { kind: JOURNAL_RUN_KIND, group: 'day', from: '', to: '', shiftsShown: false, data: null, error: null, busy: false, gen: 0 },
+  usage: { rows: [], data: null, error: null, busy: false, gen: 0 },
+  meas: { kind: '', data: null, error: null, busy: false, gen: 0 },
+  nozzle: { data: null, error: null, busy: false, gen: 0 },
+  vcal: { data: null, error: null, busy: false, gen: 0 },
+  cfg: { file: JOURNAL_CONFIG_FILES[0], data: null, error: null, busy: false, gen: 0 },
 };
 
 // ------------------------------------------- dates -------------------------------------------
@@ -5797,7 +6115,7 @@ function journalFlush() {
       journalRenderOutboxInfo();
       journalEvaluate();
       // The service ingests within 250 ms: show what was just accepted.
-      if (delivered && journalEventsVisible()) setTimeout(() => { journalRefreshTick(); }, 400);
+      if (delivered) setTimeout(() => { journalAfterDelivery(); }, 400);
     }
     return delivered;
   })();
@@ -6068,6 +6386,14 @@ function journalViewShown() {
   } else if (jState.view === 'health') {
     journalRenderHealth();
     journalPollTick(true);
+  } else if (jState.view === 'production') {
+    journalLoadProduction();
+  } else if (jState.view === 'maintenance') {
+    journalLoadUsage();
+  } else if (jState.view === 'measurements') {
+    journalLoadMeasurements();
+  } else if (jState.view === 'settings') {
+    journalLoadSettings();
   }
 }
 
@@ -6570,13 +6896,625 @@ async function journalBackupNow() {
   }
 }
 
-// --------------------------------------------- start ---------------------------------------------
+// ------------------------- records views: production, maintenance, measurements, settings (step 10) -------------------------
+// Four views read the journal's GET routes through journalGet and show what the journal recorded;
+// none of them measures anything or checks the machine. Two things are written from them: the shift
+// editor (POST /api/settings, sent at once so a refusal can be shown there) and the usage reset (a
+// marker through the outbox, never a deletion). The runner and the two tests post their records from
+// the hooks further down this section.
+
+// One read for a records view into jState[slot] = {data, error}. A read that a newer one has
+// overtaken changes nothing, so the answers may arrive in any order.
+async function journalLoadSlot(slot, path) {
+  const s = jState[slot];
+  const gen = (s.gen || 0) + 1;
+  s.gen = gen;
+  s.busy = true;
+  const r = await journalGet(path);
+  if (gen !== s.gen) return false;
+  s.busy = false;
+  s.data = r.ok ? r.body : null;
+  s.error = r.ok ? null : r;
+  return true;
+}
+
+function journalSetText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text || '';
+}
+// Presses the one button of a segmented bar whose attribute attr equals value, and releases the rest.
+function journalSegPress(barId, attr, value) {
+  const bar = document.getElementById(barId);
+  if (!bar || !bar.querySelectorAll) return;
+  bar.querySelectorAll('[' + attr + ']').forEach(b => b.setAttribute('aria-pressed', String(b.getAttribute(attr) === value)));
+}
+// A value for a table cell, escaped; a missing value reads «—».
+function journalCell(v) {
+  return esc(v === null || v === undefined || v === '' ? '—' : String(v));
+}
+// A number in Persian digits with the given decimals; «—» when it is not a number.
+function journalNumFa(v, digits) {
+  if (v === null || v === undefined || v === '') return '—';
+  const n = Number(v);
+  return Number.isFinite(n) ? faNum(n.toFixed(digits || 0)) : '—';
+}
+// A duration in seconds, shown as the runner shows one (1:23, or 1:02:03).
+function journalDurFa(seconds) {
+  if (seconds === null || seconds === undefined || seconds === '') return '—';
+  return faNum(fmtDur(Number(seconds) * 1000));
+}
+// heads: the column titles. rows: [{cellsHtml: [cells already built by journalCell or esc], cls}].
+function journalTableHtml(heads, rows) {
+  const headHtml = heads.map(h => `<th scope="col">${esc(h)}</th>`).join('');
+  const bodyHtml = rows.map(r => {
+    const clsAttrHtml = r.cls ? ` class="${esc(r.cls)}"` : '';
+    const cellsHtml = r.cellsHtml.map(cHtml => `<td>${cHtml}</td>`).join('');
+    return `<tr${clsAttrHtml}>${cellsHtml}</tr>`;
+  }).join('');
+  return `<table class="j-table"><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table>`;
+}
+
+// ----------------------------------------------- «🏭 تولید» -----------------------------------------------
+// The range is Tehran days, from and to inclusive. Opened, it covers the last JOURNAL_PROD_DAYS days.
+function journalProdDefaults() {
+  const p = jState.prod;
+  if (!p.to) p.to = journalDayName(Date.now());
+  if (!p.from) p.from = journalDayName(Date.now() - (JOURNAL_PROD_DAYS - 1) * JOURNAL_DAY_MS);
+}
+function journalProdKind(kind) {
+  if (!JOURNAL_RUN_KIND_FA[kind]) return;
+  jState.prod.kind = kind;
+  journalLoadProduction();
+}
+function journalProdGroup(group) {
+  if (group !== 'day' && group !== 'shift') return;
+  jState.prod.group = group;
+  journalLoadProduction();
+}
+// «نمایش»: the range the two date boxes hold, checked before it is asked for.
+function journalProdApply() {
+  const f = String((document.getElementById('jProdFrom') || {}).value || '');
+  const t = String((document.getElementById('jProdTo') || {}).value || '');
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(f) || !/^\d{4}-\d{2}-\d{2}$/.test(t) || f > t) {
+    journalSetText('jProdStatus', JOURNAL_MSG_FA.custom_bad);
+    return;
+  }
+  jState.prod.from = f;
+  jState.prod.to = t;
+  journalLoadProduction();
+}
+// ↻: the shift editor shows the saved shifts again, not what was typed into it.
+function journalProdReload() {
+  jState.prod.shiftsShown = false;
+  journalLoadProduction();
+}
+async function journalLoadProduction() {
+  const p = jState.prod;
+  journalProdDefaults();
+  const fromEl = document.getElementById('jProdFrom'), toEl = document.getElementById('jProdTo');
+  if (fromEl && !fromEl.value) fromEl.value = p.from;
+  if (toEl && !toEl.value) toEl.value = p.to;
+  journalSegPress('jProdKinds', 'data-pkind', p.kind);
+  journalSegPress('jProdGroups', 'data-pgroup', p.group);
+  const q = new URLSearchParams({ from: p.from, to: p.to, group: p.group, kind: p.kind }).toString();
+  const csv = document.getElementById('jProdCsv');
+  if (csv) csv.href = JOURNAL + '/api/export.csv?view=production&' + q;
+  journalSetText('jProdStatus', JOURNAL_VIEW_FA.prod_loading);
+  await journalLoadSlot('prod', '/api/production/report?' + q);
+  journalRenderProduction();
+}
+function journalRenderProduction() {
+  const p = jState.prod;
+  const host = document.getElementById('jProdTable');
+  if (p.error) {
+    journalSetText('jProdStatus', '');
+    if (host) host.innerHTML = `<div class="j-empty">${esc(journalGetProblem(p.error))}</div>`;
+    return;
+  }
+  const rep = p.data;
+  if (!rep) return;
+  journalSetText('jProdStatus', '');
+  const shifts = Array.isArray(rep.shifts) ? rep.shifts : [];
+  const shiftList = shifts.map(s => journalFill(JOURNAL_VIEW_FA.shift_item, { name: String(s.name), start: faNum(String(s.start)) })).join('، ');
+  const usingDefault = String(rep.shifts_source || '').indexOf('default') === 0;
+  journalSetText('jProdShifts', journalFill(JOURNAL_VIEW_FA.prod_shifts, { 'شیفت': shiftList }) + (usingDefault ? ' ' + JOURNAL_VIEW_FA.prod_shifts_default : ''));
+  if (!p.shiftsShown) { journalShiftsFill(shifts); p.shiftsShown = true; }
+  const rows = Array.isArray(rep.rows) ? rep.rows : [];
+  const tot = rep.totals || {};
+  const heads = ['تاریخ', 'شیفت', 'تعداد اجرا', 'برد', 'جای قطعه', 'زمان کار', 'میانگین هر برد', 'اجرای بی‌وقفه', 'لغوشده', 'ناتمام'];
+  const cellsOf = r => [
+    journalCell(faNum(r.jalali || '')),
+    journalCell(r.shift ? r.shift + ' · ' + faNum(String(r.start_local || '')) : null),
+    journalCell(journalNumFa(r.runs)),
+    journalCell(journalNumFa(r.boards)),
+    journalCell(journalNumFa(r.placements)),
+    journalCell(journalDurFa(r.active_s)),
+    journalCell(journalDurFa(r.avg_board_s)),
+    journalCell(journalNumFa(r.clean_runs)),
+    journalCell(journalNumFa(r.cancelled)),
+    journalCell(journalNumFa(r.open)),
+  ];
+  const totRow = { cls: 'j-total', cellsHtml: [
+    journalCell(JOURNAL_VIEW_FA.prod_total), journalCell(null),
+    journalCell(journalNumFa(tot.runs)), journalCell(journalNumFa(tot.boards)), journalCell(journalNumFa(tot.placements)),
+    journalCell(journalDurFa(tot.active_s)), journalCell(journalDurFa(tot.avg_board_s)),
+    journalCell(journalNumFa(tot.clean_runs)), journalCell(journalNumFa(tot.cancelled)), journalCell(journalNumFa(tot.open)),
+  ] };
+  if (host) {
+    if (rows.length) {
+      host.innerHTML = journalTableHtml(heads, rows.map(r => ({ cellsHtml: cellsOf(r) })).concat([totRow]));
+    } else {
+      const emptyText = journalFill(JOURNAL_VIEW_FA.prod_empty, { 'نوع': JOURNAL_RUN_KIND_FA[p.kind] || p.kind });
+      host.innerHTML = `<div class="j-empty">${esc(emptyText)}</div>`;
+    }
+  }
+  const openEl = document.getElementById('jProdOpen');
+  const lines = (rep.cancelled_runs || []).map(r => journalRunLineHtml(r, 'cancelled'))
+    .concat((rep.open_runs || []).map(r => journalRunLineHtml(r, 'open')));
+  const linesHtml = lines.map(lineHtml => `<div class="j-run-line">${lineHtml}</div>`).join('');
+  if (openEl) openEl.innerHTML = lines.length ? linesHtml : `<div class="note">${esc(JOURNAL_VIEW_FA.prod_open_none)}</div>`;
+}
+// One cancelled or open run, as a line of text: its day, shift, state, job and start.
+function journalRunLineHtml(r, st) {
+  const when = r.started_ms === null || r.started_ms === undefined ? '—' : faDateTime(r.started_ms);
+  return esc(faNum(r.jalali || '') + ' · ' + (r.shift ? journalFill(JOURNAL_VIEW_FA.run_shift, { n: r.shift }) : '—') + ' · ' + JOURNAL_RUN_STATUS_FA[st] +
+    ' · ' + (r.job_name || '—') + journalFill(JOURNAL_VIEW_FA.run_started, { t: when }));
+}
+// The six rows of the shift editor, filled from a list of {name, start}, or emptied.
+function journalShiftsFill(list) {
+  for (let i = 1; i <= JOURNAL_SHIFT_SLOTS; i++) {
+    const s = Array.isArray(list) ? list[i - 1] : null;
+    const n = document.getElementById('jShift' + i + 'Name'), t = document.getElementById('jShift' + i + 'Start');
+    if (n) n.value = s ? String(s.name) : '';
+    if (t) t.value = s ? String(s.start) : '';
+  }
+}
+// The shifts the form holds: {shifts} or {error} with the reason in Persian. Empty rows are left out.
+function journalShiftsFromForm() {
+  const out = [];
+  for (let i = 1; i <= JOURNAL_SHIFT_SLOTS; i++) {
+    const name = String((document.getElementById('jShift' + i + 'Name') || {}).value || '').trim();
+    const start = journalAscii(String((document.getElementById('jShift' + i + 'Start') || {}).value || '')).trim();
+    if (!name && !start) continue;
+    if (!name || !start) return { error: journalFill(JOURNAL_VIEW_FA.shift_bad_pair, { n: faNum(i) }) };
+    if (name.length > JOURNAL_SHIFT_NAME_MAX) return { error: journalFill(JOURNAL_VIEW_FA.shift_bad_name, { n: faNum(i) }) };
+    if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start)) return { error: journalFill(JOURNAL_VIEW_FA.shift_bad_start, { n: faNum(i) }) };
+    out.push({ name, start });
+  }
+  if (out.length < 1 || out.length > JOURNAL_SHIFT_SLOTS) return { error: JOURNAL_VIEW_FA.shift_bad_count };
+  if (new Set(out.map(s => s.name)).size !== out.length || new Set(out.map(s => s.start)).size !== out.length) {
+    return { error: JOURNAL_VIEW_FA.shift_bad_unique };
+  }
+  return { shifts: out };
+}
+// «ذخیرهٔ شیفت‌ها»: POST /api/settings at once, so the service's answer, and a refusal, show here.
+// When the service cannot be reached the setting waits in the outbox, like the other records.
+async function journalShiftsSave() {
+  const f = journalShiftsFromForm();
+  if (f.error) { journalSetText('jShiftStatus', f.error); return; }
+  journalSetText('jShiftStatus', JOURNAL_VIEW_FA.shift_saving);
+  let res = null;
+  try {
+    res = await journalFetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: journalUid(), key: 'shifts', value: f.shifts }) });
+  } catch (e) {
+    res = null;
+  }
+  if (!res) {
+    journalPost('/api/settings', { key: 'shifts', value: f.shifts });
+    journalSetText('jShiftStatus', JOURNAL_VIEW_FA.shift_queued);
+    return;
+  }
+  const b = res.body && typeof res.body === 'object' ? res.body : {};
+  if (res.ok && b.ok !== false) {
+    jState.prod.shiftsShown = true;
+    jState.shiftsAt = 0;   // «این شیفت» reads the shifts again
+    journalSetText('jShiftStatus', JOURNAL_VIEW_FA.shift_saved);
+    // The setting is projected a moment after the answer: the service ingests within 250 ms.
+    setTimeout(() => { journalLoadProduction(); }, 400);
+    return;
+  }
+  const why = journalRefusalText(b.reason) + (b.error ? ' (' + String(b.error) + ')' : '');
+  journalSetText('jShiftStatus', journalFill(JOURNAL_VIEW_FA.shift_refused, { 'علت': why }));
+}
+// «شیفت‌های پیش‌فرض»: the defaults go into the form; nothing is saved until «ذخیرهٔ شیفت‌ها».
+function journalShiftsDefaults() {
+  journalShiftsFill(JOURNAL_DEFAULT_SHIFTS);
+  journalSetText('jShiftStatus', JOURNAL_VIEW_FA.shift_defaults);
+}
+
+// ----------------------------------------------- «🔧 نگهداری» -----------------------------------------------
+function journalUsageReload() { journalLoadUsage(); }
+async function journalLoadUsage() {
+  journalSetText('jUsageStatus', JOURNAL_VIEW_FA.usage_loading);
+  await journalLoadSlot('usage', '/api/usage');
+  journalRenderUsage();
+}
+function journalRenderUsage() {
+  const u = jState.usage;
+  const host = document.getElementById('jUsageTable');
+  if (u.error) {
+    journalSetText('jUsageStatus', '');
+    if (host) host.innerHTML = `<div class="j-empty">${esc(journalGetProblem(u.error))}</div>`;
+    return;
+  }
+  if (!u.data) return;
+  const rows = Array.isArray(u.data.rows) ? u.data.rows : [];
+  u.rows = rows;   // journalUsageReset takes its row by index
+  journalSetText('jUsageStatus', '');
+  journalSetText('jUsageSince', String(u.data.since_reset_note_fa || ''));
+  if (!host) return;
+  if (!rows.length) { host.innerHTML = `<div class="j-empty">${esc(JOURNAL_VIEW_FA.usage_empty)}</div>`; return; }
+  const heads = ['شمارنده', 'مورد', 'از آخرین صفر کردن', 'کل عمر', 'آخرین صفر کردن', ''];
+  host.innerHTML = journalTableHtml(heads, rows.map((r, i) => {
+    const unit = r.unit_fa ? ' ' + r.unit_fa : '';
+    const last = r.last_reset ? faNum(r.last_reset.jalali || '') + ' ' + (r.last_reset.time_local || '') : JOURNAL_VIEW_FA.usage_never;
+    const buttonHtml = `<button type="button" class="btn btn-xs" onclick="journalUsageReset(${esc(String(i))})">صفر کن</button>`;
+    return { cellsHtml: [
+      journalCell(r.label_fa),
+      journalCell(r.item_fa),
+      // Gantry hours keep one decimal (1.5 h is not 2 h); a count, or a unit this page does not know, is whole.
+      journalCell(journalNumFa(r.since_reset, r.unit === 'h' ? 1 : 0) + unit),
+      journalCell(journalNumFa(r.total, r.unit === 'h' ? 1 : 0) + unit),
+      journalCell(last),
+      buttonHtml,
+    ] };
+  }));
+}
+// «صفر کن»: asks what was done, then posts a marker through the outbox. Nothing is deleted: the
+// lifetime total stays, and the count since the reset starts again from the marker.
+function journalUsageReset(i) {
+  const row = jState.usage.rows[Number(i)];
+  if (!row) return;
+  const ans = prompt(JOURNAL_VIEW_FA.reset_ask);
+  if (ans === null || ans === undefined) { journalSetText('jUsageStatus', JOURNAL_VIEW_FA.reset_cancel); return; }
+  const note = String(ans).trim();
+  if (!note) { journalSetText('jUsageStatus', JOURNAL_VIEW_FA.reset_need); return; }
+  if (note.length > JOURNAL_NOTE_MAX) { journalSetText('jUsageStatus', JOURNAL_VIEW_FA.reset_long); return; }
+  journalPost('/api/usage/reset', { item: row.item, metric: row.metric, action: 'reset', note });
+  journalSetText('jUsageStatus', JOURNAL_VIEW_FA.reset_queued);
+}
+
+// ------------------------------------------- «📏 اندازه‌گیری‌ها» -------------------------------------------
+function journalMeasReload() { journalLoadMeasurements(); }
+function journalMeasKind(kind) {
+  if (kind !== '' && JOURNAL_MEAS_KINDS.indexOf(kind) < 0) return;
+  jState.meas.kind = kind;
+  journalLoadMeasurements();
+}
+async function journalLoadMeasurements() {
+  const m = jState.meas;
+  journalSegPress('jMeasKinds', 'data-mkind', m.kind);
+  journalSetText('jMeasStatus', JOURNAL_VIEW_FA.meas_loading);
+  const q = new URLSearchParams({ limit: String(JOURNAL_LIST_LIMIT) });
+  if (m.kind) q.set('kind', m.kind);
+  await journalLoadSlot('meas', '/api/measurements?' + q.toString());
+  journalRenderMeasurements();
+}
+function journalRenderMeasurements() {
+  const m = jState.meas;
+  const host = document.getElementById('jMeasTable');
+  const trend = document.getElementById('jMeasTrend');
+  if (m.error) {
+    journalSetText('jMeasStatus', '');
+    if (trend) trend.innerHTML = '';
+    if (host) host.innerHTML = `<div class="j-empty">${esc(journalGetProblem(m.error))}</div>`;
+    return;
+  }
+  if (!m.data) return;
+  const list = Array.isArray(m.data.measurements) ? m.data.measurements : [];
+  journalSetText('jMeasStatus', '');
+  if (trend) trend.innerHTML = list.length ? journalTrendsHtml(list, m.kind) : '';
+  if (!host) return;
+  if (!list.length) { host.innerHTML = `<div class="j-empty">${esc(JOURNAL_VIEW_FA.meas_empty)}</div>`; return; }
+  const heads = ['زمان', 'نوع', 'نتیجه', 'برچسب', 'عدد', 'جزئیات'];
+  host.innerHTML = journalTableHtml(heads, list.map(r => {
+    const detailHtml = journalMeasDetailHtml(r);
+    return {
+      cls: r.outcome === 'failed' ? 'j-bad' : (r.outcome === 'aborted' ? 'j-warn' : ''),
+      cellsHtml: [
+        journalCell(faNum(r.jalali || '') + ' ' + (r.time_local || '')),
+        journalCell(JOURNAL_MEAS_KIND_FA[r.kind] || r.kind),
+        journalCell(JOURNAL_MEAS_OUTCOME_FA[r.outcome] || r.outcome),
+        journalCell(r.label || r.subject || null),
+        journalCell(journalMeasMainText(r)),
+        detailHtml,
+      ],
+    };
+  }));
+}
+// The figure a row leads with: its own kind's numbers, in Persian digits.
+function journalMeasMainText(r) {
+  const d = r.data && typeof r.data === 'object' ? r.data : {};
+  if (r.kind === 'repeat_test') {
+    if (r.max_um === null || r.max_um === undefined) return '—';
+    return journalFill(JOURNAL_VIEW_FA.meas_repeat_main, { max: journalNumFa(r.max_um), mean: journalNumFa(r.mean_um), noise: journalNumFa(r.noise_um) });
+  }
+  if (r.kind === 'wobble') {
+    if (d.wobble_um === null || d.wobble_um === undefined) return '—';
+    return journalFill(JOURNAL_VIEW_FA.meas_wobble_main, { w: journalNumFa(d.wobble_um, 1) });
+  }
+  if (r.cycle_s === null || r.cycle_s === undefined) return '—';
+  return journalFill(JOURNAL_VIEW_FA.meas_homing_main, { s: journalNumFa(r.cycle_s, 1) });
+}
+// The details of a row: its verdict, every trip's error and time, the points of a wobble, the
+// profile, and the whole record as the journal kept it.
+function journalMeasDetailHtml(r) {
+  const d = r.data && typeof r.data === 'object' ? r.data : {};
+  const inner = d.data && typeof d.data === 'object' ? d.data : {};
+  const lines = [];
+  if (r.verdict) lines.push(String(r.verdict));
+  if (Array.isArray(inner.errs) && inner.errs.length) lines.push(journalFill(JOURNAL_VIEW_FA.meas_trips, { list: inner.errs.map(x => journalNumFa(x)).join('، ') }));
+  if (Array.isArray(inner.times) && inner.times.length) lines.push(journalFill(JOURNAL_VIEW_FA.meas_times, { list: inner.times.map(x => journalNumFa(x, 2)).join('، ') }));
+  if (Array.isArray(inner.points) && inner.points.length) {
+    lines.push(journalFill(JOURNAL_VIEW_FA.meas_points, { list: inner.points.map(p => journalNumFa(p.deg) + ': ' + journalNumFa(p.dx, 1) + '، ' + journalNumFa(p.dy, 1)).join('؛ ') }));
+  }
+  if (r.um_per_px !== null && r.um_per_px !== undefined) lines.push(journalFill(JOURNAL_VIEW_FA.meas_profile, { p: r.profile_key || '—', px: journalNumFa(r.um_per_px) }));
+  const linesHtml = lines.map(l => `<div>${esc(l)}</div>`).join('');
+  return `<div class="j-meas-data">${linesHtml}<details><summary>${esc(JOURNAL_VIEW_FA.meas_data)}</summary>` +
+    `<pre>${esc(JSON.stringify(r.data, null, 2))}</pre></details></div>`;
+}
+// The trends: the done measurements of each kind, by time. When one kind is chosen, only its trends.
+function journalTrendsHtml(list, kind) {
+  const done = list.filter(r => r.outcome === 'done' && Number.isFinite(Number(r.t_ms)));
+  const specs = [
+    { kind: 'repeat_test', title: JOURNAL_VIEW_FA.trend_repeat_max, value: r => r.max_um },
+    { kind: 'repeat_test', title: JOURNAL_VIEW_FA.trend_repeat_mean, value: r => r.mean_um },
+    { kind: 'wobble', title: JOURNAL_VIEW_FA.trend_wobble, value: r => (r.data ? r.data.wobble_um : null) },
+    { kind: 'homing', title: JOURNAL_VIEW_FA.trend_homing, value: r => r.cycle_s },
+  ];
+  const figs = [];
+  for (const s of specs) {
+    if (kind && s.kind !== kind) continue;
+    const pts = done.filter(r => r.kind === s.kind).map(r => {
+      const raw = s.value(r);
+      const v = raw === null || raw === undefined || raw === '' ? NaN : Number(raw);
+      return { t: Number(r.t_ms), v, r };
+    }).filter(p => Number.isFinite(p.v)).sort((a, b) => a.t - b.t);
+    if (pts.length) figs.push(journalTrendHtml(s.title, pts));
+  }
+  if (!figs.length) return `<div class="note">${esc(JOURNAL_VIEW_FA.meas_trend_none)}</div>`;
+  const figsHtml = figs.join('');
+  return figsHtml + `<div class="note">${esc(JOURNAL_VIEW_FA.meas_trend_note)}</div>`;
+}
+// One trend: a line through the points, a dot each with its time and value in a tooltip.
+function journalTrendHtml(title, pts) {
+  const W = 300, H = 120, PAD = 12;
+  const t0 = Math.min(...pts.map(p => p.t)), t1 = Math.max(...pts.map(p => p.t));
+  const v0 = Math.min(...pts.map(p => p.v)), v1 = Math.max(...pts.map(p => p.v));
+  const xOf = t => (t1 === t0 ? W / 2 : PAD + ((t - t0) / (t1 - t0)) * (W - 2 * PAD));
+  const yOf = v => (v1 === v0 ? H / 2 : H - PAD - ((v - v0) / (v1 - v0)) * (H - 2 * PAD));
+  const xy = pts.map(p => [xOf(p.t), yOf(p.v)]);
+  const lineText = xy.map(c => c[0].toFixed(1) + ',' + c[1].toFixed(1)).join(' ');
+  const dotsHtml = pts.map((p, i) => `<circle cx="${esc(xy[i][0].toFixed(1))}" cy="${esc(xy[i][1].toFixed(1))}" r="3">` +
+    `<title>${esc(faDateTime(p.t) + ': ' + journalNumFa(p.v, 1))}</title></circle>`).join('');
+  const rangeText = journalFill(JOURNAL_VIEW_FA.trend_range, { 'کمترین': journalNumFa(v0, 1), 'بیشترین': journalNumFa(v1, 1), n: faNum(pts.length) });
+  return `<figure class="j-trend"><figcaption>${esc(title)}</figcaption>` +
+    `<svg viewBox="0 0 ${esc(W)} ${esc(H)}" role="img" aria-label="${esc(title)}"><polyline points="${esc(lineText)}"></polyline>${dotsHtml}</svg>` +
+    `<small>${esc(rangeText)}</small></figure>`;
+}
+
+// ------------------------------------------- «🎯 تنظیمات و کالیبراسیون» -------------------------------------------
+function journalSettingsReload() { journalLoadSettings(); }
+// The file the settings view's history is about: one of JOURNAL_CONFIG_FILES.
+function journalCfgFileChanged() {
+  const el = document.getElementById('jCfgFile');
+  const f = String((el && el.value) || '');
+  if (JOURNAL_CONFIG_FILES.indexOf(f) < 0) return;
+  jState.cfg.file = f;
+  journalLoadSettings();
+}
+async function journalLoadSettings() {
+  const sel = document.getElementById('jCfgFile');
+  if (sel && sel.value !== jState.cfg.file) sel.value = jState.cfg.file;
+  const lim = String(JOURNAL_LIST_LIMIT);
+  await Promise.all([
+    journalLoadSlot('nozzle', '/api/config/history?' + new URLSearchParams({ file: JOURNAL_NOZZLE_FILE, limit: lim }).toString()),
+    journalLoadSlot('vcal', '/api/vcal/history?' + new URLSearchParams({ limit: lim }).toString()),
+    journalLoadSlot('cfg', '/api/config/history?' + new URLSearchParams({ file: jState.cfg.file, limit: lim }).toString()),
+  ]);
+  journalRenderSettings();
+}
+function journalRenderSettings() {
+  journalRenderHistory(jState.nozzle, 'jNozzleChanges', 'jNozzleVersions', JOURNAL_NOZZLE_FILE);
+  journalRenderHistory(jState.cfg, 'jCfgChanges', 'jCfgVersions', jState.cfg.file);
+  journalRenderVcal();
+}
+// The changes of one file (param_change rows) and its recorded contents, each with its download.
+function journalRenderHistory(s, changesId, versionsId, file) {
+  const changesEl = document.getElementById(changesId), versionsEl = document.getElementById(versionsId);
+  if (s.error) {
+    if (changesEl) changesEl.innerHTML = `<div class="j-empty">${esc(journalFill(JOURNAL_VIEW_FA.cfg_failed, { 'علت': journalGetProblem(s.error) }))}</div>`;
+    if (versionsEl) versionsEl.innerHTML = '';
+    return;
+  }
+  if (!s.data) return;
+  const changes = Array.isArray(s.data.changes) ? s.data.changes : [];
+  const versions = Array.isArray(s.data.versions) ? s.data.versions : [];
+  if (changesEl) {
+    changesEl.innerHTML = changes.length
+      ? journalTableHtml(['زمان', 'مسیر', 'قبل', 'بعد'], changes.map(c => ({ cellsHtml: [
+        journalCell(faNum(c.jalali || '') + ' ' + (c.time_local || '')),
+        `<span class="j-ltr">${esc(c.path)}</span>`,
+        journalValueHtml(c.had_old, c.old),
+        journalValueHtml(c.has_new, c.new),
+      ] })))
+      : `<div class="note">${esc(JOURNAL_VIEW_FA.cfg_none)}</div>`;
+  }
+  if (versionsEl) {
+    versionsEl.innerHTML = versions.length
+      ? versions.map(v => {
+        const rowHtml = journalVersionHtml(v, file);
+        return `<div class="j-run-line">${rowHtml}</div>`;
+      }).join('')
+      : `<div class="note">${esc(JOURNAL_VIEW_FA.cfg_versions_none)}</div>`;
+  }
+}
+// A value as JSON, or «نبود» when the file had none at that path.
+function journalValueHtml(had, v) {
+  const text = had ? JSON.stringify(v) : JOURNAL_VIEW_FA.cfg_absent;
+  return `<span class="j-ltr">${esc(text === undefined ? 'null' : text)}</span>`;
+}
+// One recorded content of a configuration file, with the link that gives it back as a file.
+function journalVersionHtml(v, file) {
+  const href = JOURNAL + '/api/config/version?' + new URLSearchParams({ file: String(file), sha256: String(v.sha256 || '') }).toString();
+  const text = journalFill(JOURNAL_VIEW_FA.cfg_version, { sha: String(v.sha256 || '').slice(0, 12), 'از': faDateTime(v.first_ms), 'تا': faDateTime(v.last_ms), 'حجم': journalSizeFa(v.bytes) });
+  return `<span>${esc(text)}</span> <a class="btn btn-xs" href="${esc(href)}" target="_blank" rel="noopener">${esc(JOURNAL_VIEW_FA.cfg_download)}</a>`;
+}
+function journalRenderVcal() {
+  const v = jState.vcal;
+  const host = document.getElementById('jVcalTable');
+  if (!host) return;
+  if (v.error) { host.innerHTML = `<div class="j-empty">${esc(journalGetProblem(v.error))}</div>`; return; }
+  if (!v.data) return;
+  const acts = Array.isArray(v.data.activations) ? v.data.activations : [];
+  if (!acts.length) { host.innerHTML = `<div class="note">${esc(JOURNAL_VIEW_FA.vcal_none)}</div>`; return; }
+  host.innerHTML = journalTableHtml(['زمان', 'کار', 'رکورد', 'رکورد پیشین', 'ساخته‌شده (UTC)', 'نتیجه', 'کد فایل'], acts.map(a => ({ cellsHtml: [
+    journalCell(faNum(a.jalali || '') + ' ' + (a.time_local || '')),
+    journalCell(a.kind),
+    `<span class="j-ltr">${esc(a.record_id || '—')}</span>`,
+    `<span class="j-ltr">${esc(a.previous_id || '—')}</span>`,
+    journalCell(a.created_utc),
+    journalCell(a.indexed ? (a.verdict || null) : JOURNAL_VIEW_FA.vcal_unindexed),
+    `<span class="j-ltr">${esc(a.file_sha256 ? String(a.file_sha256).slice(0, 12) : '—')}</span>`,
+  ] })));
+}
+
+// ------------------------------------------- after the outbox delivers -------------------------------------------
+function journalViewVisible(v) {
+  return currentActiveTab === 'evidence' && jState.view === v && !document.hidden;
+}
+// The outbox delivered something (the service ingests within 250 ms): the view on screen reads
+// again what it shows.
+function journalAfterDelivery() {
+  if (journalEventsVisible()) journalRefreshTick();
+  if (journalViewVisible('production')) journalLoadProduction();
+  if (journalViewVisible('maintenance')) journalLoadUsage();
+  if (journalViewVisible('measurements')) journalLoadMeasurements();
+  if (journalViewVisible('settings')) journalLoadSettings();
+}
+
+// --------------------------------- the runner's and the tests' records (step 10) ---------------------------------
+// ⚠ These records say what the software was asked to do and what the machine reported back. A run.end
+// «cancelled» does not mean the gantry stopped, and nothing here stops, pauses or times anything: each
+// hook runs after the page's own stop or pause and ignores its own failure. The standing residuals are
+// unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell
+// host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a
+// belief; no software stop reaches the head board's Z lifts or rotations, and the effect of 106r on a Z
+// lift is unproven.
+
+// The job's name as the production record and the run.start both carry it.
+function runJobLabel() {
+  return jobName || journalFill(JOURNAL_VIEW_FA.run_parts, { n: faNum(components.filter(c => !c.skip).length) });
+}
+// The run is established (its fiducial read has passed): its run.start. runJ (declared with the
+// runner) holds its run_uid from here until the run ends, and is set only here, so a stop during the
+// fiducial read has no run to end. A run already stopped, paused or cancelled (runAbort) starts nothing:
+// prepareRun checks that too, and this is the second check.
+function journalRunBegin() {
+  if (runAbort) return;
+  try {
+    const started = Date.now();
+    const uid = journalUid();
+    runJ = { uid, started };
+    const boards = new Set(runList.map(st => st.k)).size;
+    journalPost('/api/page-event', { uid: journalUid(), kind: 'run.start', t_ms: started, data: {
+      run_uid: uid, kind: JOURNAL_RUN_KIND, job_name: runJobLabel(), job_key: shortHash(runKey),
+      panel: String(panel.cols) + 'x' + String(panel.rows), boards_planned: boards, started_ms: started } });
+  } catch (e) {
+    runJ = null;
+  }
+}
+// The run ends before its last board: a stop, or a new list that replaces a paused run. Its end is
+// recorded as cancelled, with how far it had got.
+function journalRunClose(why, reached) {
+  const r = runJ;
+  runJ = null;
+  if (!r) return;
+  try {
+    journalPost('/api/page-event', { uid: journalUid(), kind: 'run.end', data: {
+      run_uid: r.uid, end_state: 'cancelled', reached: Number(reached) || 0, why: String(why) } });
+  } catch (e) {}
+}
+// A pause of a run that was going: where it stood. The run stays open, and a resume goes on under
+// the same run_uid.
+function journalRunPaused(reached) {
+  if (!runJ) return;
+  try {
+    journalPost('/api/page-event', { uid: journalUid(), kind: 'run.paused', data: { run_uid: runJ.uid, reached: Number(reached) || 0 } });
+  } catch (e) {}
+}
+// The motion's profile now, as the production record keeps it.
+function journalProfileNow() {
+  const m = machineState.motion_cfg || {};
+  return { level: +m.level || 0, x_speed: m.x_speed, x_accel: m.x_accel, y_speed: m.y_speed, y_accel: m.y_accel, sramp_ms: m.sramp_ms };
+}
+// The repeat test's record, written once however it ended: done, with every trip's error and time,
+// or aborted, with the reason the page showed. Nothing is written before the operator confirms.
+function journalRepeatRecord(rec) {
+  try {
+    journalPost('/api/measurements', {
+      kind: 'repeat_test', outcome: rec.outcome, label: rec.label, t_ms: rec.t_ms, verdict: rec.verdict,
+      profile_key: rec.profileKey, distance_mm: rec.dist, um_per_px: rec.umPerPx, noise_um: rec.noise,
+      cycle_s: rec.cycle, max_um: rec.max, mean_um: rec.mean,
+      data: {
+        errs: rec.errs.map(x => Math.round(x * 10) / 10), times: rec.times.map(x => Math.round(x * 100) / 100),
+        far: { x: rec.far[0], y: rec.far[1] }, home: rec.home || null, profile: rec.profile, reason: rec.reason, trips: rec.errs.length,
+      },
+    });
+  } catch (e) {}
+}
+// The wobble test's record: done with its four points and wobble, or failed with the points seen.
+// The camera's scale is not verified, so the record says so.
+function journalWobbleRecord(rec) {
+  try {
+    journalPost('/api/measurements', {
+      kind: 'wobble', outcome: rec.outcome, label: rec.label, subject: rec.subject, t_ms: rec.t_ms, verdict: rec.verdict,
+      wobble_um: rec.wobble,
+      data: { points: rec.points.map(p => ({ deg: p.deg, dx: p.dx, dy: p.dy })), seen: rec.points.length, nozzle: rec.nozzle,
+        certified_0201: false, reason: rec.reason },
+    });
+  } catch (e) {}
+}
+// The one-time move of the repeat tests this browser kept in smtRepeatHist (before step 10) into the
+// journal. The uid is 'repeathist:' + when + ':' + label, so a second run posts the same rows and the
+// service keeps one of each; the flag stops a second run altogether. It is set once the rows are queued.
+function journalMigrateRepeatHist() {
+  try {
+    if (localStorage.getItem(JOURNAL_REPEAT_MIGRATED_KEY) === '1') return;
+    let list = [];
+    try {
+      const v = JSON.parse(localStorage.getItem('smtRepeatHist') || '[]');
+      list = Array.isArray(v) ? v : [];
+    } catch (e) {
+      list = [];
+    }
+    for (const h of list) {
+      if (!h || typeof h !== 'object') continue;
+      const label = String(h.label || '');
+      const when = typeof h.when === 'string' ? h.when : '';
+      let uid = when ? 'repeathist:' + when + ':' + label : 'repeathist:' + shortHash(JSON.stringify(h));
+      if (uid.length > JOURNAL_UID_MAX) uid = 'repeathist:' + shortHash(when + '|' + label);
+      const t = when ? Date.parse(when) : NaN;
+      journalPost('/api/measurements', {
+        uid, kind: 'repeat_test', outcome: 'done', label, t_ms: Number.isFinite(t) ? t : null,
+        verdict: JOURNAL_VIEW_FA.meas_migrated, cycle_s: Number(h.t), max_um: Number(h.max), mean_um: Number(h.mean),
+        noise_um: Number(h.noise), imported_from: 'smtRepeatHist', data: { migrated: true },
+      });
+    }
+    localStorage.setItem(JOURNAL_REPEAT_MIGRATED_KEY, '1');
+  } catch (e) {}
+}
+
+// ------------------------------------------------- start -------------------------------------------------
 // Runs once, at the end of the page's script: the outbox goes at once and every 30 s, the header's
 // readings every 10 s and the events view every 5 s, each skipping its turn while the page is
 // hidden or its last request is unanswered. Nothing here waits for the journal service.
 function journalBoot() {
   journalRenderCats();
   journalRenderRanges();
+  journalMigrateRepeatHist();
   journalFlush();
   journalPollTick();
   jState.timers.push(setInterval(() => { journalFlush(); }, JOURNAL_OUTBOX_RETRY_MS));

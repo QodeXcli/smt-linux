@@ -2487,6 +2487,123 @@ check("... and a reclassification gives the disarm's warnings back",
       dict(conn.execute("SELECT boot, severity FROM event WHERE kind='launcher.session_end'").fetchall()) == sev)
 conn.close()
 
+# ==========================================================================================
+# 22. Step 10's records as the page sends them: measurements, run events, the report totals
+# ==========================================================================================
+# The page posts each record to journal_service, which relays it as (page, uid, 0) with the body
+# as data: a measurement's data is the body minus t_ms, plus t_ms when the page gave one. The
+# lines below are written the same way, so the store's reading of the page's own shapes is tested.
+root = new_root("step10")
+conn = opened(root)
+M0 = T0 + 1_200_000          # 2026-10-19 08:50 local: the page's clock for the records below
+
+
+def page_line(uid, kind, t_ms, data=None, msg="", subj=""):
+    return line("page", uid, 0, kind, t_ms, msg=msg, data=data, subj=subj)
+
+
+def meas_line(body, event_t):
+    data = {k: v for k, v in body.items() if k != "t_ms"}
+    if body.get("t_ms") is not None:
+        data["t_ms"] = body["t_ms"]
+    msg = " ".join(str(body[k]) for k in ("kind", "outcome", "label") if isinstance(body.get(k), str))
+    return page_line(body["uid"], "measurement", event_t, data=data, msg=msg)
+
+
+TRIPS = {"errs": [10, 12, 11, 8, 10.3], "times": [1.2, 1.2, 1.2, 1.2, 1.2], "far": {"x": 290, "y": 10},
+         "home": {"x": 0, "y": 0}, "profile": {"level": 3, "x_speed": 200, "x_accel": 2000, "y_speed": 150,
+                                               "y_accel": 1500, "sramp_ms": 50}, "reason": "", "trips": 5}
+rep_done = {"uid": "rep-done", "kind": "repeat_test", "outcome": "done", "label": "سطح ۳", "t_ms": M0,
+            "verdict": "✅ خوب", "profile_key": "L3", "distance_mm": 210.2, "um_per_px": 1, "noise_um": 0,
+            "cycle_s": 1.2, "max_um": 12, "mean_um": 10.25, "data": TRIPS}
+rep_abort = {"uid": "rep-abort", "kind": "repeat_test", "outcome": "aborted", "label": "سطح ۳", "t_ms": M0 + 1000,
+             "verdict": "بعد از برگشت ۲ نشانگر دیده نشد", "profile_key": "L3", "distance_mm": 210.2, "um_per_px": 1,
+             "noise_um": 0, "data": dict(TRIPS, errs=[10, 12], times=[1.2, 1.2], home=None, reason="marker_lost_after_trip",
+                                         trips=2)}
+wob_done = {"uid": "wb1", "kind": "wobble", "outcome": "done", "label": "نازل ۳", "subject": "nozzle:3", "t_ms": M0 + 2000,
+            "verdict": "لنگی شفت: 14.1 µm (مقیاس دوربین تأیید نشده)", "wobble_um": 14.1,
+            "data": {"points": [{"deg": 0, "dx": 10, "dy": 0}, {"deg": 90, "dx": 0, "dy": 10},
+                                {"deg": 180, "dx": -10, "dy": 0}, {"deg": 270, "dx": 0, "dy": -10}],
+                     "seen": 4, "nozzle": 3, "certified_0201": False, "reason": ""}}
+wob_failed = {"uid": "wb2", "kind": "wobble", "outcome": "failed", "label": "نازل ۴", "subject": "nozzle:4", "t_ms": M0 + 3000,
+              "verdict": "تست ناموفق: فقط ۱ از ۴ نقطه دیده شد",
+              "data": {"points": [{"deg": 0, "dx": 10, "dy": 0}], "seen": 1, "nozzle": 4, "certified_0201": False,
+                       "reason": "points_missing"}}
+MIG_WHEN = "2026-10-18T07:30:00.000Z"
+mig_dated = {"uid": "repeathist:" + MIG_WHEN + ":مهاجرت", "kind": "repeat_test", "outcome": "done", "label": "مهاجرت",
+             "t_ms": ms("2026-10-18T07:30:00"), "verdict": "خوب", "max_um": 11, "mean_um": 8, "noise_um": 1,
+             "imported_from": "smtRepeatHist", "data": dict(TRIPS, errs=[9.5], times=[1.5], trips=1)}
+mig_undated = {"uid": "repeathist:h1f0c", "kind": "repeat_test", "outcome": "done", "label": "بی‌تاریخ", "max_um": 9,
+               "mean_um": 7, "noise_um": 0, "imported_from": "smtRepeatHist", "data": dict(TRIPS, errs=[9], trips=1)}
+spool_file(root, "journal-20261019T050000Z-" + "s" * 32 + ".jsonl",
+           meas_line(rep_done, M0), meas_line(rep_abort, M0 + 1000), meas_line(wob_done, M0 + 2000),
+           meas_line(wob_failed, M0 + 3000), meas_line(mig_dated, M0 + 4000), meas_line(mig_undated, M0 + 4000),
+           meas_line(rep_done, M0),                                        # a retry of the same post
+           page_line("RS", "run.start", M0 + 5000, data={"run_uid": "RS", "kind": "route_test", "job_name": "Board S",
+                                                        "started_ms": M0 + 5000}),
+           page_line("RP", "run.paused", M0 + 5500, data={"run_uid": "RP", "reached": 3}),
+           page_line("RE", "run.end", M0 + 7000, data={"run_uid": "RE", "end_state": "cancelled", "reached": 2,
+                                                      "why": "stop"}))
+rc_rec = {"kind": "route_test", "finished_ms": M0 + 6000, "started_ms": M0 + 5000, "job": "Board R", "job_key": "kr",
+          "boards": 1, "panel": "1x2", "placements": 2, "active_s": 1.5, "fid_s": 0, "motion_s": 1, "dwell_s": 0.5,
+          "moves": 2, "dist_mm": 10.0, "max_move_s": 0.9, "board_s": [1.5], "fiducials": "none", "clean": True,
+          "profile": {"level": 3}, "run_uid": "RC"}
+open(os.path.join(root, "production-log.jsonl"), "wb").write(json.dumps(rc_rec, separators=(",", ":")).encode() + b"\n")
+spool_file(root, "journal-20261019T050000Z-" + "t" * 32 + ".jsonl",
+           page_line("RC", "run.start", M0 + 5000, data={"run_uid": "RC", "kind": "route_test", "job_name": "Board R",
+                                                        "started_ms": M0 + 5000}))
+drain(conn, root)
+
+rows = {r["uid"]: r for r in js.measurements(conn, limit=50)}
+check("the measurements the page sends are stored once each: six rows, the retried post is not a second row",
+      sorted(rows) == sorted(["rep-done", "rep-abort", "wb1", "wb2", mig_dated["uid"], mig_undated["uid"]])
+      and one(conn, "SELECT COUNT(*) FROM measurement") == 6, sorted(rows))
+d = rows.get("rep-done", {})
+check("a repeat test that ran to the end keeps its columns and its trips, read back from data",
+      d.get("kind") == "repeat_test" and d.get("outcome") == "done" and d.get("label") == "سطح ۳" and d.get("t_ms") == M0
+      and d.get("verdict") == "✅ خوب" and d.get("profile_key") == "L3" and d.get("max_um") == 12 and d.get("mean_um") == 10.25
+      and d.get("noise_um") == 0 and d.get("um_per_px") == 1 and d.get("cycle_s") == 1.2 and d.get("distance_mm") == 210.2
+      and d["data"]["data"]["errs"] == [10, 12, 11, 8, 10.3] and d["data"]["data"]["trips"] == 5
+      and d["data"]["data"]["far"] == {"x": 290, "y": 10} and d["data"]["data"]["reason"] == "", d)
+a = rows.get("rep-abort", {})
+check("an aborted repeat test has no maximum and no cycle, and keeps its reason and trips",
+      a.get("outcome") == "aborted" and a.get("max_um") is None and a.get("cycle_s") is None
+      and a["data"]["data"]["reason"] == "marker_lost_after_trip" and a["data"]["data"]["trips"] == 2
+      and a["data"]["data"]["home"] is None and a.get("verdict") == "بعد از برگشت ۲ نشانگر دیده نشد", a)
+w = rows.get("wb1", {})
+check("a wobble test keeps its subject, its wobble and its four points, and says the camera scale is not verified",
+      w.get("kind") == "wobble" and w.get("subject") == "nozzle:3" and w["data"]["wobble_um"] == 14.1
+      and len(w["data"]["data"]["points"]) == 4 and w["data"]["data"]["certified_0201"] is False and w.get("max_um") is None, w)
+wf = rows.get("wb2", {})
+check("a failed wobble test is stored with the points it saw, and no wobble",
+      wf.get("outcome") == "failed" and "wobble_um" not in wf["data"] and wf["data"]["data"]["seen"] == 1
+      and wf["data"]["data"]["reason"] == "points_missing", wf)
+m1 = rows.get(mig_dated["uid"], {})
+m2 = rows.get(mig_undated["uid"], {})
+check("a migrated history row is dated by its when, and one without a when by the time it reached the journal",
+      m1.get("t_ms") == ms("2026-10-18T07:30:00") and m1.get("imported_from") == "smtRepeatHist"
+      and m2.get("t_ms") == M0 + 4000 and m2.get("imported_from") == "smtRepeatHist" and m2.get("outcome") == "done", (m1, m2))
+check("the kind filter: wobble tests newest first, four repeat tests, no homing, and an unknown kind is refused",
+      [r["uid"] for r in js.measurements(conn, kind="wobble")] == ["wb2", "wb1"]
+      and len(js.measurements(conn, kind="repeat_test")) == 4 and js.measurements(conn, kind="homing") == [])
+try:
+    js.measurements(conn, kind="calibration")
+    refused = False
+except ValueError:
+    refused = True
+check("an unknown measurement kind is refused by the store, not read as 'all'", refused)
+check("a run.paused writes no run row: the run is still open, and only its run.start made one",
+      one(conn, "SELECT COUNT(*) FROM run WHERE run_uid = 'RP'") == 0 and one(conn, "SELECT COUNT(*) FROM run WHERE run_uid = 'RS'") == 1)
+check("a run.end cancelled with no run.start is a route test, cancelled, finished at the end's own time, never started",
+      conn.execute("SELECT kind, end_state, finished_ms, started_ms FROM run WHERE run_uid = 'RE'").fetchone()
+      == ("route_test", "cancelled", M0 + 7000, None))
+rep = js.production_report(conn, "2026-10-19", "2026-10-19", group="day", kind="route_test")
+check("the route-test report counts the completed run once, and lists the cancelled and the open runs apart",
+      rep["totals"]["runs"] == 1 and rep["totals"]["placements"] == 2 and rep["totals"]["cancelled"] == 1
+      and rep["totals"]["open"] == 1 and [c["run_uid"] for c in rep["cancelled_runs"]] == ["RE"]
+      and [o["run_uid"] for o in rep["open_runs"]] == ["RS"], rep["totals"])
+conn.close()
+
 shutil.rmtree(TMP, ignore_errors=True)
 print()
 print("%d FAILED" % len(fails) if fails else "all passed")

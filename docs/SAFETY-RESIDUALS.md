@@ -2895,3 +2895,128 @@ routines that must not emit is extended with `Invoke-Supervision`, `Update-Board
   stubbed. `Invoke-HeadPingNow`'s real datagram is stubbed. Sync's ping of 127.0.0.1 is real. Nothing ran under Windows
   PowerShell 5.1 or on the machine PC, so `scripts/run_ps_tests.ps1` has not been run there, and the `Flush(bool)` path is
   unverified on .NET Framework.
+
+## 2026-10-20 (step 10) — a STOP has a second door, on Port+1, that answers from a thread of its own and does not wait for the main thread (open for hamed)
+
+**What changed.**
+- **A second door for STOP.** The server listens on `localhost:(Port+1)` (8081, or 8086 after the 8085 fallback) in a
+  runspace of its own (`$stopSentinelWorker`, started by the top-level statements, never by a function). It serves
+  `POST /stop` and nothing else. An `Origin` other than `http://localhost:Port` or `http://127.0.0.1:Port` is answered 403
+  and sends nothing, and so is a `Sec-Fetch-Site` other than `same-origin`, `same-site` or `none`. One difference from the
+  main server's check (`Test-IsForbiddenRequest`): `same-site` is accepted here, as the plan specifies, where the main
+  server refuses it. That is harmless because a browser sends its page's `Origin` with a POST, and a page on another
+  localhost port has an `Origin` the origin check refuses. An accepted POST halts the feeder queue and sends `01<n>k` for
+  each queued feeder, `106r` to the head board, the closing frame `00<n+12>q` of each open blow pair, and `101n`, `102n`,
+  `106r` to the gantry board, each on a socket of the door's own. It then answers 202, and the answer says how many of those
+  frames did not leave this PC. It never calls `zmotion.dll` and never touches `$machineState`.
+- **The main thread carries the rest of the stop out.** `Invoke-SentinelStopIfRequested` runs the stop core under cause
+  `sentinel_stop`, so the stop core's board frames go again after the main thread's last command, and `RAPIDSTOP(2)` and
+  `WDOG=0` follow. It is called at the top of each pass of the main loop, before each queued request is served, in each tick,
+  and in `Test-StopRequested`. `Test-StopRequested` is what the production waits that check for a STOP are built on:
+  `Wait-IdleServingStop` (the park, the bottom-camera move, the move to the stop position and the homing searches),
+  `Wait-SlicesServingStop` (the purge's gap and blow time) and the head reset's loop. `Wait-AxesIdle` has no production caller;
+  the test drives it.
+- **Failures in the carry-out are recorded and do not stop the stop.** A queued state-changing request is refused first, as
+  one queued behind a STOP is (`Remove-QueuedBySentinelStop`). A failure there is recorded as `server.exception` with route
+  `/stop`, and the stop still runs. A failure that escapes the stop after its frames and its ZMC calls is recorded the same
+  way, and the STOP is marked handled. It is not retried (decision 6).
+- **The page sends the door a STOP beside `/api/stop`.** `emergencyStop` aborts the page's own requests, then POSTs
+  `stop_port/stop` (`no-cors`, `keepalive`, sent as a stop, so it is never aborted) and `/api/stop` together. When the
+  status says the door is not listening, only `/api/stop` goes, and the job log says so in Persian.
+- **The launcher's window-close step posts to the door** before its disarm, in a try of its own, so a failed POST cannot
+  skip the disarm.
+- **`/api/status` reports** `stop_port`, `sentinel_ok`, `sentinel_code`, `sentinel_refused` and `sentinel_refused_dropped`
+  (refusals the door could not keep for the tick). It reads only and makes no ZMC call.
+- **The journal** records the door's carry-out as `safe_state` with cause `sentinel_stop` (a cause the journal already had),
+  and as `stop.software` with `data.via` = `sentinel`, the door's frames first in `frames_sent`. Each refused POST is
+  `request.forbidden` with path `/stop`, at the rate limit of the other cross-origin refusals. The door keeps 64 refusals
+  for the tick and counts the rest.
+
+### ⚠ Residuals, as built
+- **Not a safety function.** The door sends the same frames the stop core sends, none of them is acknowledged, and the door
+  reaches the ZMC only through the main thread, a little later. On the test's clock, over four runs of the final test, the
+  first board frame of a warm door's STOP arrived 7 to 9 ms after the POST; in `Wait-AxesIdle`, RAPIDSTOP(2) followed the
+  POST by 57 to 59 ms, and the wait ended 360 to 362 ms after it (the 300 ms `WDOG=0` wait is inside that). One run of the
+  same wait before the review gave 22.5 ms, the phase of its 50 ms poll deciding where the figure falls.
+- **The window is not one poll.** Board frames and the 202 leave at once. `RAPIDSTOP(2)` and `WDOG=0` wait for the request
+  the main thread is serving, and the door is looked at again only when that request reaches a check: a wait's poll (every
+  10 ms in `Wait-IdleServingStop` and `Wait-SlicesServingStop`, every 50 ms in `Wait-AxesIdle`), a queue check between
+  requests, or the head reset's loop. Between checks a handler runs its own sequence, and two cases have no check between
+  their steps at all. (1) `Invoke-HeadInit` sends eight parameter frames (8 ms apart), twelve nozzle frames (5 ms apart) and
+  then `101w`, and only after those (about 125 ms of sleeps) checks for a STOP. A door STOP that lands there is followed on
+  the wire by those frames and the reset command, and the main thread's stop frames come after them. (2) A handler that
+  makes several ZMC calls with no check between them, each up to its 1000 ms timeout. The homing route's write-back of its
+  saved parameters (`Invoke-GantryHome`) is the case `Stop-HomingSearch` times at about 16 s when the ZMC has stopped
+  answering. Until step 12 refuses actuator commands while `requested > handled`, an actuator command served in these windows
+  still runs.
+- **Any process on this PC that can reach localhost can stop the machine through Port+1.** That is accepted, because a stop
+  is the harmless direction. It is a new entry point with no authentication. The origin and site checks stop a web page in
+  another tab; they do not stop a local program.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+- **If Port+1 is held by another program, the door is off and STOP goes by the main port only.** The door reports
+  `port_held` and tries again once a second. The page warns when it sends a STOP without a door.
+- **A press runs the full stop twice.** Both runs sent real frames. See decision 3.
+
+### Decisions for hamed (not taken here)
+1. **The date.** This entry is dated 2026-10-20 as the step's brief asks, though it was written on 2026-10-21, after the
+   step 9 entry. Change it if the date should be the day of the work.
+2. **The door's stop carries no fault 902.** `VIA_902` reads `api/stop` and `homing_watch_stop` only, so the press's own
+   `/api/stop` carries it. If only the door's STOP were served, the journal would show no 902 for that press.
+3. **A press runs the full stop twice, and the journal has two safe states.** The page's press sends the door a STOP and
+   `/api/stop`. The door's carry-out runs the stop core under `sentinel_stop`, and the queued `/api/stop` then runs it again
+   under `software_stop`: `RAPIDSTOP(2)`, the 300 ms `WDOG=0` wait, the Y2 relink (unless `WDOG=0` was slow), and both sets
+   of board frames all run twice. Measured with a ZMC stub that answers at once, the door's carry-out took 302 to 303 ms and
+   `/api/stop`'s own full stop took 305 to 308 ms, and `RAPIDSTOP(2)` was sent twice. The journal records both and merges
+   neither, because merging needs a rule for which request a door STOP belongs to. Answering a `/api/stop` that arrives with a
+   door STOP from the carry-out, with no second ZMC sequence, would save about 300 ms. That is hamed's call, not taken here.
+4. **The launcher's POST to Port+1** is kept with the disarm. Drop it and the close step is what it was before.
+5. **`not_started` when the door's senders do not load**, not a new code, so the page's existing table covers it.
+6. **A carry-out whose bookkeeping throws is not retried.** The STOP is marked handled once the stop has been attempted, and
+   the failure is journaled as `server.exception` with route `/stop`. A retry would repeat the board frames and the
+   `safe_state` record every 50 ms until the throw stopped. The other policy is to retry until the stop completes: if the
+   throw came before `RAPIDSTOP(2)`, that retry is the only way this STOP reaches the ZMC, at the cost of repeated frames
+   and records for as long as the throw lasts. Hamed to choose.
+
+### Found by the tests, and fixed
+- The first STOP a door sends in a process costs about 67 ms (the runtime's first-call costs on its runspace), against
+  the 50 ms bound. The test now sends a warm-up STOP first, which the main thread carries out before the measured one.
+  A cold door is not in the bound.
+- A local named `$code` in the door's bind-code helper matched the scan in `test_page_board_reports.mjs`, which takes
+  `code = "..."` for a refusal code. The local is now `$problem`, and the door's `senders_missing` became `not_started`.
+- PowerShell wraps a failed `HttpListener.Start` in a `MethodInvocationException`, so `port_held` was not recognised.
+  The helper now looks inside the wrapper and matches "conflicts with an existing registration" as well as the codes.
+- In review, the carry-out's four call sites had no test that ran them. The test now runs `Test-StopRequested` with a door
+  STOP served in it, `Wait-SlicesServingStop` (the purge's wait) and `Wait-GantryServingStop` (the park's wait) against the
+  real door, and checks the tick, the top of the pass and the drain against the file's syntax tree.
+- In review, the queue refusal ran before the stop's `try`, so a throw there kept the STOP from running. It now runs inside
+  the try, and a throw there is recorded while the stop still runs.
+- In review, the door's head port was the literal 2000 in its table. It is now the server's `$headPort`, which
+  `Send-Head-Udp` reads.
+- In review, the comment said the site check was the main server's. It is not: same-site is accepted here. The comment now
+  says so, and the origin edge cases are tested.
+- In review, the residual named `Wait-AxesIdle` as a production wait. It has no caller. The production waits are listed above.
+- In review, the 202 body said the frames had been sent when a send had failed. It now says how many did not leave this PC.
+- In review, the launcher's door POST had no automated check. It now has one, against the launcher's syntax tree.
+
+### Tests
+- `scripts/test_stop_sentinel.ps1`: 107 of 107 under pwsh 7.4.6 on Linux, four runs of the final file. The door, the real
+  board senders, the readers and the main thread's waits run for real; the ZMC and the journal are stubs.
+- The same file run against deliberately broken copies of the server and the launcher. Each copy fails it: the door's
+  carry-out removed from `Test-StopRequested`, from the tick, from the drain and from the top of the pass; the origin
+  check made a substring match; the head port made a literal; `port_denied` reported as `port_held`; `sentinel_ok` forced
+  true for an unbound door; the queue refusal left unprotected; a bookkeeping failure not journaled; the 202 answer always
+  saying the frames were sent; the cap of 64 refusals raised to 65; the launcher's POST moved after the disarm; the
+  launcher's POST without a try of its own.
+- `scripts/test_page_stop.mjs`: 64 of 64 under node 22. The page's behaviour is unchanged here; only a comment was narrowed.
+- Not run: Windows PowerShell 5.1 x86 on the machine PC, where the runspaces, `BeginGetContext`/`WaitOne` and port 8081 are
+  exercised. The bounds above are for pwsh 7.4.6 on Linux and say nothing about 5.1 on Windows.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 x86 on the machine PC.
+- A press with a hand on the E-stop, with the ZMC and both boards connected, to see the door's frames arrive and the drives
+  stop. Logged here before any claim about the machine.
+- Step 12: the actuator routes refuse while a door STOP waits.

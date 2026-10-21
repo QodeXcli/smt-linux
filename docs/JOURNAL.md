@@ -91,7 +91,7 @@ the page start writing in later steps.
 
 | kind | category | severity | Persian title | written by |
 |---|---|---|---|---|
-| `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, and the homing watch (`data.via`) *(step 5)* |
+| `stop.software` | stop | stop | درخواست توقف نرم‌افزاری (STOP) | server: `/api/stop`, the homing watch (`data.via`) *(step 5)*, and the second stop door on Port+1 (`data.via` = `sentinel`) *(step 10)* |
 | `safe_state` | stop | stop | حالت امن: سرور خاموش کردن درایوهای گانتری را خواست (فرستاده شدن یا انجام شدنش تأیید نمی‌شود) | server: `Enter-SafeState` *(step 5)* |
 | `refusal` | refusal | notice | فرمان رد شد | server: `Send-Refusal`, and the busy answer during homing (`data.during`) *(step 5)* |
 | `request.forbidden` | refusal | warning | درخواستی از صفحهٔ دیگر رد شد | server: the cross-origin check, at most one every 10 s *(step 6)* |
@@ -251,9 +251,10 @@ or `other` cause (`Enter-SafeState`'s default) leaves the reason to `SAFE_STATE_
 stored before this step keep the cause they had. 203 follows the cause, so it is attached to a
 `following_error` named in `data.cause` exactly as to one read from the reason. `zmc_lost`,
 `zmc_not_answering` and `zmc_restarted` are the three ZMC losses, below. `cycle_fault`,
-`board_restarted`, `console_lost`, `sentinel_stop` and `server_error` are named for the later
-steps' callers (the cycle, a vendor board seen restarting, the operator's page gone quiet, the
-second stop door, an exception mid-run); the server passes none of them yet. None of the eight
+`board_restarted`, `console_lost` and `server_error` are named for the later steps' callers (a vendor
+board seen restarting, the operator's page gone quiet, an exception mid-run); the server passes none of
+them yet. `sentinel_stop` is passed since step 10, by the second stop door's carry-out of a STOP taken on
+Port+1 (`data.via` = `sentinel` on `stop.software`). None of the eight
 carries a fault code, and 102 is still never attached.
 
 `safe_state` also carries `data.frames`: what the stop sent, in the order sent, each as
@@ -1177,7 +1178,7 @@ served:
 | `refusal` | `Send-Refusal`, before its answer goes out, so a refusal whose answer fails is still recorded | the refusal text | | |
 | `refusal` | `Test-StopRequested`, the busy answer while homing, and during `/api/head/z-home`'s head reset, which the same watch serves; a status poll is not recorded | `Busy: the gantry is homing. …` (in both) | | `during` = `homing` or `head_reset`, `path` |
 | `safe_state` | the end of `Enter-SafeState`, after its actions and assignments | the reason | `machine` | `feeders_cancelled`, `zmc_connected`, `follows_stop` (true when the same request already took a software stop: the homing route entering the safe state again for that STOP) |
-| `stop.software` | the end of `Invoke-SoftwareStop`, after `safe_state` | `Software STOP: stop frames sent, none acknowledged.` | `machine` | `via` (`api/stop`, `homing_watch_stop`, `homing_watch_disarm`), `path`, `frames_sent`, `not_reached` = `head Z lifts and rotations`, `zmc_connected`, `shown` (what the page was told) |
+| `stop.software` | the end of `Invoke-SoftwareStop`, after `safe_state` | `Software STOP: stop frames sent, none acknowledged.` | `machine` | `via` (`api/stop`, `homing_watch_stop`, `homing_watch_disarm`, and `sentinel` for the second stop door, step 10), `path`, `frames_sent`, `not_reached` = `head Z lifts and rotations`, `zmc_connected`, `shown` (what the page was told) |
 | `zmc.connected` | `Try-ConnectZmc`, on success, after the connect's own actions | `Connected to the ZMC at <ip>.` | `zmc` | `ip` |
 | `zmc.connect_failed` | `Try-ConnectZmc`: the first failure at start or after a success; the retries every 10 s are not recorded | `No connection to the ZMC at <ip> (ping: …). …` | `zmc` | `ip`, `rc` (null when the ping failed), `ping` |
 | `zmc.connection_lost`, `zmc.not_answering`, `zmc.program_restarted` | the three bypasses in `Sync-Hardware-State`, each once per transition | with the default flag and the machine armed or the gantry enabled, the stop (its `safe_state` row is the stop, cause `zmc_lost`, `zmc_not_answering` or `zmc_restarted`); with the flag false, only the server's own flags are cleared and nothing is sent | `zmc` | `armed_left`, `gantry_was_enabled`, `shown`; `ping` for `not_answering` |
@@ -1763,6 +1764,29 @@ choices are the rest, each the conservative one. `CLASSIFIER_VERSION` is 9.
   whole rather than half of the new one.
 - **The page shows the restarts and the silence as chips** (`#boardAlertBar`), keyed by code, not by the
   server's English. A code the page does not know shows as unknown, with its text escaped.
+
+### Where the plan was silent (step 10)
+
+Production-cycle plan step 10 names the door, its port and what it sends; these choices are the rest, each the
+conservative one. `CLASSIFIER_VERSION` is unchanged: no classifier rule was added, since `sentinel_stop` already had one.
+
+- **The door's codes are the board listener's.** `port_held`, `port_denied` and `bind_failed` are the listener's
+  problem codes, so the page's existing table covers them. A door whose senders did not load says `not_started`, with
+  the reason in `bindError`. A failed bind is tried again once a second until the server stops.
+- **The door's stop is recorded as a stop of its own**: `safe_state` with cause `sentinel_stop`, and `stop.software`
+  with `data.via` = `sentinel`, whose `frames_sent` start with the door's frames (the continued record that
+  `Stop-HomingSearch` also hands on). It carries no fault 902: `VIA_902` reads `api/stop` and `homing_watch_stop` only.
+  The press's own `/api/stop` carries 902, so an operator's press is counted once (decision 2 in
+  `docs/SAFETY-RESIDUALS.md`, 2026-10-20, step 10).
+- **A press runs the full stop twice, so it leaves two `safe_state` rows**: `sentinel_stop` (the door's carry-out) and
+  `software_stop` (the `/api/stop` the page also sends). The journal does not merge them, because that needs a rule for
+  which request a door STOP belongs to (decision 3 in the same entry).
+- **A refused POST is `request.forbidden`** with `data.path` = `/stop`, at the same rate limit (`forbidden`, 10 s) as
+  the other cross-origin refusals. The door keeps at most 64 refusals between two ticks and counts the rest.
+- **A carry-out that throws is recorded as `server.exception`, with `data.route` = `/stop`, and is not retried.** A failure
+  in refusing the queued requests is recorded and the stop still runs. A failure after the stop has run is recorded, and
+  the STOP is marked handled, so no second `safe_state` follows it (decision 6 in `docs/SAFETY-RESIDUALS.md`, 2026-10-20,
+  step 10).
 
 ## Not yet run on the machine PC
 

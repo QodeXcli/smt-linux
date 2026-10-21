@@ -3075,9 +3075,37 @@ async function setDatumCorner() {
 
 // STOP and Disarm first abort this page's own requests still in flight, so that theirs is not
 // queued in the browser behind them (see "STOP never waits behind this page's own requests").
+//
+// The address of the server's second stop door (production-cycle plan step 10), from the last answer the page had,
+// or null when the door is not listening or the server has not said where it listens yet.
+function stopDoorUrl() {
+  const port = Number(machineState.stop_port);
+  if (machineState.sentinel_ok !== true || !Number.isInteger(port) || port <= 0) return null;
+  return `http://localhost:${port}/stop`;
+}
+
+// STOP goes two ways at once. To the second stop door, on the server's Port+1: its board frames and its answer do not
+// wait for the server's main thread, which carries out the rest of the stop; a request the main thread is already
+// serving can still delay that (docs/SAFETY-RESIDUALS.md, 2026-10-20). And to /api/stop on the main port, which runs its
+// own full stop when it is served, so one press runs the stop twice (decision 3 in the same entry). The door's answer is
+// not read: a no-cors request has an opaque answer, and the main port's says what happened. If the door is not
+// listening, only /api/stop goes, and the page says so.
+// ⚠ Not a safety function. The door sends the same stop frames as /api/stop, and the standing residuals are unchanged:
+// the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there
+// is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; Y1/Y2
+// racking is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is
+// proven to reach the head board's Z lifts (the effect of 106r is unproven).
 async function emergencyStop() {
   window.__expectDisarm = true;
   abortServerFetches();
+  const door = stopDoorUrl();
+  if (door) {
+    // Sent as a stop (serverFetch's stop = true): not registered, so no later press aborts it. Not awaited, and its
+    // answer is not read: a no-cors answer is opaque, and the main port's answer is the page's.
+    serverFetch(door, { method: 'POST', mode: 'no-cors', keepalive: true }, () => null, true).catch(() => {});
+  } else {
+    logAction("⚠️ درِ دوم توقف فعال نیست؛ STOP فقط از راه اصلی سرور فرستاده می‌شود.");
+  }
   await api(`/api/stop`, true);
 }
 

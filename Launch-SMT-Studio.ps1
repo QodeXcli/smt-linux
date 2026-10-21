@@ -102,7 +102,15 @@ if ($browser) {
         "--app=http://localhost:$port/index.html", "--user-data-dir=`"$profileDir`"",
         "--start-maximized", "--no-first-run", "--no-default-browser-check", "--disable-features=Translate")
     $ui.WaitForExit()
-    # The window is gone: disarm (stops the ZMC axes and removes drive enable), then stop services.
+    # The window is gone: a STOP through the server's second stop door on Port+1 first (production-cycle plan step 10:
+    # it does not wait for the server's main thread), then disarm (stops the ZMC axes and removes drive enable), then
+    # stop services. A launcher that cannot reach the door still disarms. The launcher sends no Origin, and the door
+    # accepts a request without one. WARNING: not a safety function. The standing residuals are unchanged: the E-stop
+    # is single-channel, needs a person, and is the only stop known to reach all three controllers; there is no EDM,
+    # no guard interlock, no controller-enforced travel limit, Y1/Y2 racking is undetected, the vendor boards
+    # acknowledge nothing, and no software stop is proven to reach the head board's Z lifts (the effect of 106r on a
+    # Z lift is unproven).
+    try { Invoke-WebRequest -UseBasicParsing -Method Post "http://localhost:$($port + 1)/stop" -TimeoutSec 2 | Out-Null } catch {}
     try { Invoke-WebRequest -UseBasicParsing -Method Post "http://localhost:$port/api/arm?on=0" -TimeoutSec 5 | Out-Null } catch {}
     Stop-Ours
 } else {

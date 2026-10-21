@@ -1,6 +1,8 @@
 // Offline test that the page's STOP and Disarm never wait in the browser behind the page's own
 // requests (webui/index.html: serverFetch, abortServerFetches, the 1 s status poll,
-// waitUntilStopped, emergencyStop, toggleArm). Moves nothing and opens no socket.
+// waitUntilStopped, emergencyStop, toggleArm). Section 12 checks the second stop door on Port+1
+// (stopDoorUrl, and the door's POST that emergencyStop sends beside /api/stop; production-cycle
+// plan step 10). Moves nothing and opens no socket.
 //
 //   node scripts/test_page_stop.mjs [path/to/index.html]
 //
@@ -106,8 +108,13 @@ const server = {
   busy: false,       // takes every request and answers none, as while it waits in /api/park
   held: [],
   bodyHeld: new Set(),   // paths whose answer sends its headers and holds its body
-  state: { armed: true, gantry_enabled: true, moving: false, x: 10, y: 20, server_started: 'boot-1', last: '' },
+  state: { armed: true, gantry_enabled: true, moving: false, x: 10, y: 20, server_started: 'boot-1', last: '',
+    // The second stop door (production-cycle plan step 10): where the server says it listens, and whether it does.
+    stop_port: 8081, sentinel_ok: true },
 };
+// The origins of the second stop door that listen at the moment (Port+1). A request to a door that does not listen is
+// refused, as a connection to a closed port is; a request to a door that listens is answered 202, at once.
+const doors = { up: new Set(['localhost:8081']) };
 const camera = { answer: null, hang: false };   // what localhost:8082 answers with (null: nothing
                                                // listens there); hang: it takes and never answers
 const label = r => `${r.method} ${r.path}`;
@@ -130,6 +137,12 @@ function pump(pool) {
       const body = Object.assign({}, camera.answer);
       finish(r, 'answered');
       r.resolve({ ok: true, status: 200, json: async () => body });
+      continue;
+    }
+    if (r.origin === 'localhost:8081' || r.origin === 'localhost:8086') {
+      // The second stop door: its own connection pool, so a STOP sent there never waits behind the main port's six.
+      if (doors.up.has(r.origin)) { finish(r, 'answered'); r.resolve({ ok: true, status: 202, type: 'opaque' }); }
+      else { finish(r, 'failed'); r.reject(new TypeError('Failed to fetch')); }
       continue;
     }
     if (r.origin !== 'localhost:8080') { finish(r, 'failed'); r.reject(new TypeError('Failed to fetch')); continue; }
@@ -169,7 +182,8 @@ function fakeFetch(url, opts) {
   url = String(url);
   opts = opts || {};
   const m = /^https?:\/\/([^/]+)(.*)$/.exec(url);
-  const r = { method: (opts.method || 'GET').toUpperCase(), path: m ? m[2] : url, origin: m ? m[1] : 'localhost:8080', state: 'queued', madeAt: clock.now, sentAt: null };
+  const r = { method: (opts.method || 'GET').toUpperCase(), path: m ? m[2] : url, origin: m ? m[1] : 'localhost:8080', state: 'queued', madeAt: clock.now, sentAt: null,
+    mode: opts.mode || 'cors', keepalive: opts.keepalive === true };
   requests.push(r);
   return new Promise((resolvePromise, rejectPromise) => {
     r.resolve = resolvePromise;
@@ -600,6 +614,84 @@ for (const fn of ['settleMark()', 'settleWith(bottomMark)']) {
   const nc = since(n11, r => r.origin === 'localhost:8082' && r.path === '/api/vision/nozzle-center');
   report('10 s of a camera service that never answers: the nozzle-centre poll sent one request', nc.length === 1,
     `${nc.length} sent, ${nc.filter(r => r.state === 'queued').length} queued in the browser`);
+}
+
+// ------- 12. the second stop door: a STOP goes to Port+1 as well, and does not wait for the main port -------
+// The server answers a STOP on Port+1 (production-cycle plan step 10) from a thread of its own. emergencyStop sends that
+// door a no-cors POST beside /api/stop. Checked: the door's request leaves at the press, while the main port's six
+// connections are taken and its STOP queues behind them, and the door's aborts nothing; the door's address is the last
+// status's (8086 after the 8085 fallback); a page whose status says the door is not listening sends /api/stop alone and
+// says so in the job log; and a door that refuses the connection neither holds back the main STOP nor throws in the page.
+{
+  Object.assign(server.state, { armed: true, gantry_enabled: true, moving: false });
+  page('machineState.armed = true');
+  await advance(1000);
+  report('setup: the page has the door from the last status (8081, listening)', page('machineState.stop_port') === 8081 && page('machineState.sentinel_ok') === true,
+    `${page('machineState.stop_port')}, ${page('machineState.sentinel_ok')}`);
+  server.busy = true;
+  page("api('/api/park'); globalThis.__w12 = 'pending'; waitUntilStopped(30000).then(s => { globalThis.__w12 = s; })");
+  await settle();
+  await advance(1000);
+  page("api('/api/jog?axis=x&mm=1'); api('/api/jog?axis=x&mm=1'); api('/api/jog?axis=x&mm=1'); api('/api/jog?axis=y&mm=1')");
+  await settle();
+  const main12 = poolOf('localhost:8080');
+  report('setup: six connections in use and one jog queued in the browser', main12.active.size === 6 && main12.queue.length === 1,
+    `${main12.active.size} active, ${main12.queue.length} queued`);
+  const n12 = requests.length;
+  page('emergencyStop()');
+  await settle();
+  const fresh12 = requests.slice(n12);
+  const door12 = fresh12.filter(r => r.origin === 'localhost:8081' && r.path === '/stop');
+  const stop12 = fresh12.filter(r => r.origin === 'localhost:8080' && r.path === '/api/stop');
+  const describe = rs => rs.map(r => `${r.method} ${r.origin}${r.path} ${r.state} sent=${r.sentAt} ${r.mode} keepalive=${r.keepalive}`).join('; ') || 'none';
+  report('STOP: one POST to the door on Port+1, sent at the press, no-cors, keepalive', door12.length === 1 && door12[0].method === 'POST' &&
+    door12[0].sentAt === clock.now && door12[0].mode === 'no-cors' && door12[0].keepalive === true, describe(door12));
+  report('STOP: /api/stop goes at the press as well, once the aborts have freed a connection', stop12.length === 1 && stop12[0].sentAt === clock.now, describe(stop12));
+  const abortedMain = requests.filter(r => r.origin === 'localhost:8080' && r.path !== '/api/stop' && (r.state === 'queued' || r.state === 'sent'));
+  report('STOP: every page request on the main port is aborted, the door\'s POST is not one of them', abortedMain.length === 0,
+    abortedMain.map(label).join(', '));
+  report('STOP: the door\'s request is answered, not aborted', door12.length === 1 && door12[0].state === 'answered', door12.length ? door12[0].state : 'none');
+  server.busy = false;
+  release();
+  await advance(1000);
+  // The door's address follows the status: after the 8085 fallback it is 8086.
+  doors.up.add('localhost:8086');
+  Object.assign(server.state, { stop_port: 8086, sentinel_ok: true });
+  await advance(1000);
+  const n12b = requests.length;
+  page('emergencyStop()');
+  await settle();
+  const fresh12b = requests.slice(n12b);
+  report('STOP after the 8085 fallback: the door is on 8086, and 8081 is not asked', fresh12b.some(r => r.origin === 'localhost:8086' && r.path === '/stop') &&
+    !fresh12b.some(r => r.origin === 'localhost:8081'), describe(fresh12b));
+  // No door: the status says it does not listen. Only /api/stop goes, and the job log says so.
+  Object.assign(server.state, { sentinel_ok: false, stop_port: 8081 });
+  await advance(1000);
+  page('globalThis.__logged12 = []; globalThis.__logAction12 = logAction; logAction = function (m) { globalThis.__logged12.push(String(m)); return globalThis.__logAction12(m); };');
+  const n12c = requests.length;
+  page('emergencyStop()');
+  await settle();
+  const fresh12c = requests.slice(n12c);
+  report('STOP with no door: no request to any door, /api/stop sent', !fresh12c.some(r => r.origin === 'localhost:8081' || r.origin === 'localhost:8086') &&
+    fresh12c.some(r => r.path === '/api/stop'), describe(fresh12c));
+  report('STOP with no door: the job log says in Persian that the second door is not active', page('globalThis.__logged12.some(m => m.includes("فعال نیست"))') === true,
+    String(page('globalThis.__logged12.join(" | ")')));
+  page('logAction = globalThis.__logAction12');
+  // A door the status says listens, which refuses the connection: its POST fails, the main STOP still goes and is
+  // answered, and the page throws nothing.
+  Object.assign(server.state, { sentinel_ok: true, stop_port: 8081 });
+  doors.up.delete('localhost:8081');
+  await advance(1000);
+  const n12d = requests.length;
+  const errs12d = pageErrors.length;
+  page('emergencyStop()');
+  await settle();
+  const fresh12d = requests.slice(n12d);
+  const doorD = fresh12d.filter(r => r.origin === 'localhost:8081' && r.path === '/stop');
+  report('STOP with the door refusing the connection: its POST fails, and /api/stop still goes and is answered',
+    doorD.length === 1 && doorD[0].state === 'failed' && fresh12d.some(r => r.path === '/api/stop' && r.state === 'answered'), describe(fresh12d));
+  report('STOP with the door refusing the connection: the page throws nothing', pageErrors.length === errs12d && page('machineState.armed') === false,
+    `${pageErrors.length - errs12d} new page errors`);
 }
 
 if (pageErrors.length) console.log('    page errors (not failures): ' + pageErrors.map(e => (e && e.message) || String(e)).join(' | '));

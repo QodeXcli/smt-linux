@@ -2430,6 +2430,8 @@ function Invoke-Arm {
     # Arming is what releases the feeders a stop halted (Clear-FeederQueue): the operator's
     # authorisation, never something a stop or a timer undoes on its own.
     if ($null -ne $feederSync) { $feederSync.halt = $false }
+    # The second stop door's halt lasts as long as the feeders' does: until the operator arms (plan step 10).
+    if ($null -ne $script:stopSync) { $script:stopSync.halt = $false }
     $machineState.armed = $true
     $machineState.armed_by = "Operator at machine"
     if (-not $controllerConnected) {
@@ -2471,9 +2473,15 @@ function Test-AxesIdle {
     return $true
 }
 
+# Returns $true once both axes are idle, $false when the time runs out or a STOP from the second stop door
+# (production-cycle plan step 10) was carried out here, which ends the wait within one poll. The standing
+# residuals are those of the stop core (Invoke-Stop): the E-stop is single-channel and needs a person, and it is
+# the only stop known to reach all three controllers; no EDM; no guard interlock; no controller-enforced travel
+# limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
 function Wait-AxesIdle([int]$timeoutMs) {
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt $timeoutMs) {
+        if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $false }
         if (Test-AxesIdle) { return $true }
         Start-Sleep -Milliseconds 50
     }
@@ -3468,8 +3476,87 @@ $script:busyWhat = "homing"
 $script:idleWaitOutcome = "idle"
 # The nozzles whose blow pair this server has opened and not yet closed: nozzle -> $true. The
 # stop core sends each one's closing frame, 00<n+12>q, and removes it once that frame has left
-# (Send-StopBoardFrames). The purge sets it before its opening frame leaves.
-$script:blowOpen = @{}
+# (Send-StopBoardFrames). The purge sets it before its opening frame leaves. Synchronized since
+# production-cycle plan step 10: the second stop door's runspace reads it too, and copies its keys
+# under its lock (Send-StopBoardFrames, and the door's own copy in $stopSentinelWorker).
+$script:blowOpen = [hashtable]::Synchronized(@{})
+
+# ---- The second stop door: its state (production-cycle plan step 10) ----------------------------
+# A second way in for a STOP that does not wait for this server's main thread: an HttpListener on
+# Port+1 (8081, or 8086 after the 8085 fallback), in a runspace of its own ($stopSentinelWorker,
+# started by the top-level statements below the main listener). On a POST /stop from an allowed
+# origin it halts the feeder queue and sends the queued feeders' rest frames, 106r to the head
+# board, the closing frame of every open blow pair, and 101n, 102n and 106r to the gantry board,
+# each on a socket of its own, and then answers 202. It never calls zmotion.dll, never touches
+# $machineState and never reaches the ZMC. The main thread carries the rest of the stop out
+# (Invoke-SentinelStopIfRequested): the stop core again, so that the last frame on each link is a
+# stop frame, and then RAPIDSTOP(2) and WDOG=0 on the ZMC.
+#
+# ⚠⚠ This is NOT a safety function. It sends the same frames as the stop core does, none of them is
+# acknowledged, and it reaches the ZMC only through the main thread, a little later. Any process on
+# this PC that can reach localhost can stop the machine through it: that is accepted, because a stop
+# is the harmless direction. The standing residuals are unchanged: the E-stop is single-channel and
+# needs a person, and it is the only stop known to reach all three controllers; there is no external
+# device monitoring (EDM); no guard interlock; no controller or drive enforces a travel limit (the
+# soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head
+# board's Z lifts (the effect of 106r is unproven). Until production-cycle plan step 12 the actuator
+# routes do not refuse while a STOP from this door waits for the main thread, so a command served in
+# that interval still runs.
+#
+# The state both threads share. Every field either thread writes is written under $stopSync.lock,
+# except the listener's own status (bound, bindCode, bindError, boundUtc, bindTries), which only the
+# runspace writes and the main thread reads:
+#   requested, handled: STOPs the door has accepted, and how many the main thread has carried out.
+#     requested > handled (Test-StopFlag) is a STOP the main thread has not yet served.
+#   pending: the frames the door has sent since the main thread last took them, in a record shaped
+#     like the stop core's (t0, frames, cancelled, req), so the journal's stop.software lists them.
+#   refusals, refused: POSTs refused for their origin or site, counted and kept for the journal
+#     (at most 64 kept between two ticks, and the rest counted in refusedDropped).
+#   blowOpen: the open blow pairs, shared with the purge. The door sends each one's closing frame and
+#     leaves it registered. A pair the door forgot after its frame left would be lost if the purge
+#     opened it again just after: the stop would then never close that blow. The main thread's own
+#     stop sends the closing frame again and forgets the nozzle once it has left.
+#   halt, at, source: informational. halt is set by every stop and cleared by Invoke-Arm, as the feeders' halt is, but
+#     the feeder worker reads $feederSync.halt, which the door sets too. at and source are the last accepted STOP's time
+#     and origin. Nothing reads them yet; the journal's record of the STOP is the pending record above.
+$stopSync = [hashtable]::Synchronized(@{
+    lock = New-Object System.Object
+    run = $true
+    bound = $false
+    bindError = ""
+    bindCode = ""
+    bindTries = [long]0
+    boundUtc = ""
+    # The port the door listens on (Port+1, set below once the main listener's port is known) and the
+    # main server's port, whose origins it accepts.
+    port = 0
+    mainPort = 0
+    # Send-Head-Udp's and Send-Gantry-Udp's destinations, as the stop core's: the server's own $headPort (Send-Head-Udp
+    # reads that variable, and a test that points it at loopback is followed here; a literal would not be) and $GantryIp.
+    # The gantry port is $feederSync.gantryPort, which both threads read.
+    headIp = [string]$HeadIp
+    headPort = [int]$headPort
+    gantryIp = [string]$GantryIp
+    feeder = $feederSync
+    clock = $monoClock
+    blowOpen = $script:blowOpen
+    requested = [long]0
+    handled = [long]0
+    halt = $false
+    at = $null
+    source = ""
+    pending = $null
+    refused = [long]0
+    # Refusals that were not kept, because 64 were already waiting for the tick. Reported as sentinel_refused_dropped.
+    refusedDropped = [long]0
+    refusals = (New-Object System.Collections.ArrayList)
+    # The text of Send-Head-Udp and Send-Gantry-Udp, which the door's runspace defines for itself (below).
+    senderText = ""
+})
+# The text of the two board senders, handed to the door's runspace. A failure leaves it empty, and the
+# door then does not listen rather than accept a STOP it cannot send.
+$stopSync.senderText = $(try { "function Send-Head-Udp {`n" + ${function:Send-Head-Udp}.ToString() + "`n}`nfunction Send-Gantry-Udp {`n" + ${function:Send-Gantry-Udp}.ToString() + "`n}" } catch { "" })
 
 function Write-JsonTo($resp, $obj) {
     $resp.AddHeader("Cache-Control", "no-store, max-age=0")
@@ -3489,10 +3576,13 @@ function Write-JsonTo($resp, $obj) {
 # §10.21, and its limit-alarm stop, smt_link::udp SOFT_STOP_BOTH_BOARDS), then the ZMC. 106r is
 # read from context, not from a capture, so it is sent alongside the jog stops, never instead of
 # them. Vacuum is left as it is, so held parts are not dropped onto the board.
-function Invoke-SoftwareStop([string]$via = "", [string]$path = "") {
+# $cause is the safe state's cause for the journal (production-cycle plan step 10): 'software_stop' for every STOP
+# the page's button sends, and 'sentinel_stop' for a STOP the second stop door took (Invoke-SentinelStopIfRequested).
+# It changes nothing the stop does.
+function Invoke-SoftwareStop([string]$via = "", [string]$path = "", [string]$cause = 'software_stop') {
     $stopVia = $(if ($via) { $via } else { ([string]$script:journalRoute).TrimStart("/") })
     $script:lastStop = $null
-    Invoke-Stop "Software STOP" "software_stop" $stopVia
+    Invoke-Stop "Software STOP" $cause $stopVia
     $machineState.homing_active = $false
     $frames = @(); $notSent = @(); $zmcSent = $false
     if ($null -ne $script:lastStop) {
@@ -3708,6 +3798,15 @@ function Get-ReadyRequests([int]$waitMs) {
 # and the state-changing requests that arrived before it are refused as superseded. A request the main loop
 # took earlier and has not served yet is answered here, in its turn: it was waiting before this wait began.
 function Test-StopRequested {
+    # The second stop door first (production-cycle plan step 10): a STOP it accepted is carried out here, and the wait
+    # ends with $true, so the caller answers the request it is waiting for. Looked up on the function drive, so that a
+    # test which loads only some functions still runs this one. ⚠ Not a safety function. The standing residuals: the
+    # E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; there
+    # is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the
+    # soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing,
+    # so a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (the effect of 106r is
+    # unproven).
+    if ($null -ne ${function:Invoke-SentinelStopIfRequested} -and (Invoke-SentinelStopIfRequested)) { return $true }
     # A listener failure in the take is the listener's, not the waiting request's: it is recorded as route
     # listener with request number 0, as the drain's and the tick's are, and the wait goes on. While the
     # listener keeps failing no STOP can be taken; each check records the failure again, and the wait ends at
@@ -4247,7 +4346,12 @@ function Send-StopBoardFrames($rec) {
     try {
         $open = $script:blowOpen
         if ($null -ne $open) {
-            $nozzles = @($(if ($open -is [System.Collections.IDictionary]) { $open.Keys } else { $open }))
+            # The keys are copied under the table's lock: the second stop door's runspace reads this table too
+            # (production-cycle plan step 10).
+            $nozzles = @()
+            [System.Threading.Monitor]::Enter($open.SyncRoot)
+            try { $nozzles = @($(if ($open -is [System.Collections.IDictionary]) { $open.Keys } else { $open })) }
+            finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
             foreach ($n in $nozzles) {
                 $k = 0
                 if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
@@ -4380,6 +4484,390 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
 # stated above. Its console lines are Invoke-Stop's, and go where they went.
 function Enter-SafeState([string]$reason, [string]$cause = 'other') {
     Invoke-Stop $reason $cause
+}
+
+# ---- The second stop door: the listener's runspace and the main thread's side (production-cycle plan step 10) ----
+# The door's loop, in its own runspace. Started by the top-level statements below the main listener, never by a
+# function. It takes what it needs from its parameter $s (the $stopSync table) and defines its own copies of the two
+# board senders (senderText), so every board frame leaves through Send-Head-Udp or Send-Gantry-Udp, on sockets of this
+# runspace's own. It never touches $machineState, zmotion.dll or the ZMC, and it writes the feeder queue only under that
+# queue's lock (the feeder worker's rule). A bind that fails is tried again once a second until $s.run is cleared.
+#
+# ⚠⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only
+# stop known to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+$stopSentinelWorker = {
+    param($s)
+    $HeadIp = [string]$s.headIp
+    $GantryIp = [string]$s.gantryIp
+    $feederSync = $s.feeder
+    $script:headPort = [int]$s.headPort
+    $script:headUdp = $null
+    $script:gantryUdp = $null
+    $script:headUdpError = ""
+    $script:gantryUdpError = ""
+    # The frames the current request's STOP sent, and how many of them did not leave this PC (Invoke-SentinelRequest's answer).
+    $script:doorFrameCount = 0
+    $script:doorNotSentCount = 0
+    $sendersLoaded = $false
+    try {
+        if ([string]$s.senderText) { . ([scriptblock]::Create([string]$s.senderText)); $sendersLoaded = $true }
+    } catch { $sendersLoaded = $false }
+    if (-not $sendersLoaded) {
+        $s.bound = $false
+        $s.bindCode = "not_started"
+        $s.bindError = "the second stop door's board senders did not load, so it does not listen"
+        return
+    }
+
+    # One board frame, through Send-Head-Udp or Send-Gantry-Udp, and once more when the first try failed, as the stop
+    # core's Send-StopFrame does. Returns whether it left this PC.
+    function Send-SentinelFrame([string]$board, [string]$cmd) {
+        $ok = $false
+        foreach ($try in 1, 2) {
+            try {
+                if ($board -eq "head") { $ok = [bool](Send-Head-Udp $cmd) } else { $ok = [bool](Send-Gantry-Udp $cmd) }
+            } catch { $ok = $false }
+            if ($ok) { break }
+        }
+        return $ok
+    }
+    # One entry in the record of the frames this door sent: the frame and its board, when (ms since the record's t0,
+    # on the server's clock) and whether it left this PC. The shape of the stop core's entries (Add-StopFrame).
+    function Add-SentinelFrame($rec, [string]$f, [bool]$ok) {
+        $ms = [Math]::Round([double]$s.clock.Elapsed.TotalMilliseconds - [double]$rec.t0, 2)
+        [void]$rec.frames.Add([ordered]@{ f = $f; ms = $ms; ok = $ok })
+        $script:doorFrameCount = [int]$script:doorFrameCount + 1
+        if (-not $ok) { $script:doorNotSentCount = [int]$script:doorNotSentCount + 1 }
+    }
+    function Limit-SentinelText([string]$t) {
+        if ($t.Length -gt 200) { return $t.Substring(0, 200) }
+        return $t
+    }
+    # A STOP the door accepts. Under the state's lock: the request is counted, the feeder queue is halted and cleared, and
+    # every feeder that had a queued frame gets its rest frame, as Clear-FeederQueue does; then the frames go in the stop
+    # core's order (the feeders, 106r to the head board, the closing frame of every open blow pair, then 101n, 102n and
+    # 106r to the gantry board). The lock is held while they go, so the main thread never takes the record half written.
+    function Invoke-SentinelDoor([string]$source) {
+        $t0 = [double]$s.clock.Elapsed.TotalMilliseconds
+        [System.Threading.Monitor]::Enter($s.lock)
+        try {
+            $s.requested = [long]$s.requested + 1
+            $s.at = $t0
+            $s.source = $source
+            if ($null -eq $s.pending) {
+                $s.pending = @{ t0 = $t0; frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
+            }
+            $rec = $s.pending
+            $s.halt = $true
+            $queue = $feederSync.queue
+            $fds = New-Object System.Collections.ArrayList
+            [System.Threading.Monitor]::Enter($queue.SyncRoot)
+            try {
+                $feederSync.halt = $true
+                foreach ($e in $queue) { if (-not $fds.Contains([int]$e.feeder)) { [void]$fds.Add([int]$e.feeder) } }
+                $queue.Clear()
+            } finally { [System.Threading.Monitor]::Exit($queue.SyncRoot) }
+            foreach ($fd in $fds) {
+                [void]$rec.cancelled.Add($fd)
+                $f = "01" + $fd + "k"
+                $ok = Send-SentinelFrame "gantry" $f
+                Add-SentinelFrame $rec ($f + " gantry") $ok
+            }
+            $ok = Send-SentinelFrame "head" "106r"
+            Add-SentinelFrame $rec "106r head" $ok
+            $open = $s.blowOpen
+            $nozzles = @()
+            if ($null -ne $open) {
+                [System.Threading.Monitor]::Enter($open.SyncRoot)
+                try { $nozzles = @($open.Keys) } finally { [System.Threading.Monitor]::Exit($open.SyncRoot) }
+            }
+            foreach ($n in $nozzles) {
+                $k = 0
+                if (-not [int]::TryParse([string]$n, [ref]$k) -or $k -lt 1 -or $k -gt 12) { continue }
+                $f = "00" + ($k + 12) + "q"
+                $ok = Send-SentinelFrame "head" $f
+                Add-SentinelFrame $rec ($f + " head") $ok
+            }
+            foreach ($f in "101n", "102n", "106r") {
+                $ok = Send-SentinelFrame "gantry" $f
+                Add-SentinelFrame $rec ($f + " gantry") $ok
+            }
+        } finally {
+            [System.Threading.Monitor]::Exit($s.lock)
+        }
+    }
+    # A POST the door refuses for its origin or site: counted, and kept for the journal (at most 64 between two ticks).
+    function Add-SentinelRefusal($req, [string]$origin, [string]$site) {
+        [System.Threading.Monitor]::Enter($s.lock)
+        try {
+            $s.refused = [long]$s.refused + 1
+            [void]$s.refusals.Add(@{ origin = (Limit-SentinelText $origin); fetch_site = (Limit-SentinelText $site); path = (Limit-SentinelText ([string]$req.Url.AbsolutePath)); method = (Limit-SentinelText ([string]$req.HttpMethod)) })
+            while ($s.refusals.Count -gt 64) { $s.refusals.RemoveAt(0); $s.refusedDropped = [long]$s.refusedDropped + 1 }
+        } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    }
+    function Send-SentinelAnswer($resp, [int]$code, [string]$text, [string]$allow) {
+        try {
+            $resp.StatusCode = $code
+            $resp.AddHeader("Cache-Control", "no-store, max-age=0")
+            if ($allow) { $resp.AddHeader("Allow", $allow) }
+            $resp.ContentType = "text/plain; charset=utf-8"
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($text)
+            $resp.ContentLength64 = $bytes.Length
+            $resp.OutputStream.Write($bytes, 0, $bytes.Length)
+        } catch { }
+        try { $resp.Close() } catch { }
+    }
+    # One request. The origin check is the main server's (Test-IsForbiddenRequest): an Origin other than this server's two
+    # is refused with 403 and nothing is sent. The site check is that test's too, with one difference: same-site is
+    # accepted here, as plan step 10 specifies, where Test-IsForbiddenRequest refuses it. That is harmless because a
+    # browser sends its page's Origin with a POST, and a page on another localhost port is same-site with an Origin the
+    # origin check above refuses. A request with no Origin (the launcher's, or a program's) is accepted, as the plan
+    # specifies. Then POST /stop only.
+    # ⚠ Not a safety function. Any local process can reach this door, and that is accepted, because a stop is the harmless
+    # direction; the origin and site checks do not stop a local program. The standing residuals are unchanged: the E-stop
+    # is single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no
+    # external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit; racking
+    # (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop
+    # is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+    function Invoke-SentinelRequest($ctx) {
+        $req = $ctx.Request
+        $resp = $ctx.Response
+        $origin = [string]$req.Headers["Origin"]
+        $site = [string]$req.Headers["Sec-Fetch-Site"]
+        $allowed = @(("http://localhost:" + [int]$s.mainPort), ("http://127.0.0.1:" + [int]$s.mainPort))
+        $badOrigin = ($origin -ne "" -and ($allowed -notcontains $origin))
+        $badSite = ($site -ne "" -and $site -ne "same-origin" -and $site -ne "same-site" -and $site -ne "none")
+        if ($badOrigin -or $badSite) {
+            Add-SentinelRefusal $req $origin $site
+            Send-SentinelAnswer $resp 403 "Forbidden: cross-origin request" ""
+            return
+        }
+        if ([string]$req.Url.AbsolutePath -ne "/stop") { Send-SentinelAnswer $resp 404 "Not Found" ""; return }
+        if ([string]$req.HttpMethod -ne "POST") { Send-SentinelAnswer $resp 405 "Method Not Allowed: POST /stop only" "POST"; return }
+        $source = "no Origin header"
+        if ($origin -ne "") { $source = Limit-SentinelText $origin }
+        $script:doorFrameCount = 0
+        $script:doorNotSentCount = 0
+        Invoke-SentinelDoor $source
+        # The answer says how many of the frames left this PC: a frame whose send failed is not reported as sent.
+        $total = [int]$script:doorFrameCount
+        $notLeft = [int]$script:doorNotSentCount
+        $answer = "STOP accepted by the second stop door: its $total frames left this PC, and the server carries the stop out."
+        if ($notLeft -gt 0) { $answer = "STOP accepted by the second stop door: $notLeft of its $total frames did not leave this PC, and the server carries the stop out." }
+        Send-SentinelAnswer $resp 202 $answer ""
+    }
+    # What a failed bind says, as the page's code: another program holds the port, Windows refused it, or anything else.
+    # The same codes as the board listener's (Get-BoardRxProblemCode), so the page has one Persian table for both.
+    # PowerShell wraps the failed call's exception (MethodInvocationException), so the HttpListenerException is looked for
+    # inside it. A prefix another listener holds fails with "conflicts with an existing registration" on Windows and on
+    # Linux alike.
+    function Get-SentinelBindCode($err) {
+        $problem = "bind_failed"
+        $inner = $err
+        try { if ($null -ne $inner.InnerException) { $inner = $inner.InnerException } } catch { }
+        $ec = 0
+        try { if ($inner -is [System.Net.HttpListenerException]) { $ec = [int]$inner.ErrorCode } } catch { }
+        $m = [string]$err.Message
+        if ((@(32, 98, 183, 10048) -contains $ec) -or $m -match 'in use|already exists|sharing violation|Only one usage|conflicts with an existing registration') { $problem = "port_held" }
+        elseif ((@(5, 13, 10013) -contains $ec) -or $m -match 'Access is denied|access denied') { $problem = "port_denied" }
+        return $problem
+    }
+    function Wait-SentinelMs([int]$ms) {
+        $waited = 0
+        while ($s.run -and $waited -lt $ms) { Start-Sleep -Milliseconds 50; $waited += 50 }
+    }
+
+    $port = [int]$s.port
+    $ls = $null
+    $pending = $null
+    while ($s.run) {
+        if ($null -eq $ls) {
+            $candidate = $null
+            try {
+                $candidate = New-Object System.Net.HttpListener
+                $candidate.Prefixes.Add("http://localhost:" + $port + "/")
+                $candidate.Start()
+                $ls = $candidate
+                $s.bindError = ""
+                $s.bindCode = ""
+                $s.boundUtc = [DateTime]::UtcNow.ToString("o")
+                $s.bound = $true
+            } catch {
+                try { if ($null -ne $candidate) { $candidate.Close() } } catch { }
+                $s.bound = $false
+                $s.bindCode = Get-SentinelBindCode $_.Exception
+                $s.bindError = ([string]$_.Exception.Message -replace '\s+', ' ').Trim()
+                $s.bindTries = [long]$s.bindTries + 1
+                Wait-SentinelMs 1000
+                continue
+            }
+        }
+        try {
+            if ($null -eq $pending) { $pending = $ls.BeginGetContext($null, $null) }
+            if (-not $pending.AsyncWaitHandle.WaitOne(50)) { continue }
+            $ctx = $ls.EndGetContext($pending)
+            $pending = $null
+            try { Invoke-SentinelRequest $ctx } catch { try { $ctx.Response.Close() } catch { } }
+        } catch {
+            # The listener itself failed: it is closed, and bound again after a second.
+            $pending = $null
+            try { $ls.Close() } catch { }
+            $ls = $null
+            $s.bound = $false
+            $s.bindCode = "bind_failed"
+            $s.bindError = ([string]$_.Exception.Message -replace '\s+', ' ').Trim()
+            Wait-SentinelMs 1000
+        }
+    }
+    try { if ($null -ne $ls) { $ls.Close() } } catch { }
+    $s.bound = $false
+    try { if ($null -ne $script:headUdp) { $script:headUdp.Close() } } catch { }
+    try { if ($null -ne $script:gantryUdp) { $script:gantryUdp.Close() } } catch { }
+}
+
+# Test-StopFlag: whether the second stop door has accepted a STOP that the main thread has not carried out yet
+# (requested > handled). Read under the door's lock. Returns exactly $true or $false, and $false when the door was
+# never made. Does no I/O.
+function Test-StopFlag {
+    $s = $script:stopSync
+    if ($null -eq $s -or $null -eq $s.lock) { return $false }
+    [System.Threading.Monitor]::Enter($s.lock)
+    try { return ([long]$s.requested -gt [long]$s.handled) }
+    finally { [System.Threading.Monitor]::Exit($s.lock) }
+}
+
+# The queued requests a STOP from the second stop door refuses: the state-changing ones (not a STOP and not read-only),
+# as Add-WaitingRequest refuses them when a STOP queues behind them. Each gets Send-SupersededRequest's answer, and
+# nothing is run. Returns nothing.
+function Remove-QueuedBySentinelStop {
+    if ($null -eq $script:readyRest) { return }
+    for ($i = $script:readyRest.Count - 1; $i -ge 0; $i--) {
+        $waiting = $script:readyRest[$i]
+        if (-not (Test-IsStopRequest $waiting) -and -not (Test-IsReadOnlyRequest $waiting)) {
+            $script:readyRest.RemoveAt($i)
+            # The refusal is taken off the queue before its answer is sent, so one answer that fails cannot leave the
+            # request queued behind the STOP (Send-SupersededRequest's own writes are in try blocks as well).
+            try { Send-SupersededRequest $waiting } catch { }
+        }
+    }
+}
+
+# Carries out a STOP the second stop door accepted (production-cycle plan step 10), and returns $true, or returns $false
+# when there is none. The door's frames are already out. Its record of them (the pending frames, and the feeders it
+# cancelled) is handed to the stop core as a continued record, through $script:preStop as Stop-HomingSearch does, so the
+# journal's stop.software lists the door's frames before the stop core's own. Then the stop core runs under the cause
+# sentinel_stop: it re-sends the board frames after the main thread's last command, so the last datagram on each link is
+# a stop frame, and RAPIDSTOP(2) and WDOG=0 follow on the ZMC. The queued state-changing requests are refused first
+# (Remove-QueuedBySentinelStop). Returns exactly $true or $false and nothing else.
+#
+# Failures (production-cycle plan step 10, review of 2026-10-20). A STOP the door accepted is never refused, and never
+# left unserved, because of a failure in this function's own steps. (1) The queued state-changing requests are refused
+# first; a failure there is recorded as server.exception with route /stop, and the stop still runs. (2) The stop core's
+# stages are each in their own try, so a throw that escapes Invoke-SoftwareStop comes after its board frames and its
+# ZMC calls. It is recorded the same way, and the STOP is marked handled all the same: it is not retried, because a
+# retry would repeat the board frames, the safe_state record and the console lines every 50 ms. The journal is then the
+# only record that this stop ended with an exception.
+# ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only
+# stop known to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+# undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach
+# the head board's Z lifts (the effect of 106r is unproven).
+function Invoke-SentinelStopIfRequested {
+    if (-not (Test-StopFlag)) { return $false }
+    $s = $script:stopSync
+    $upTo = [long]0
+    $rec = $null
+    [System.Threading.Monitor]::Enter($s.lock)
+    try {
+        $upTo = [long]$s.requested
+        $rec = $s.pending
+        $s.pending = $null
+    } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    if ($null -eq $rec) {
+        $rec = @{ t0 = [double](Get-MonoMs); frames = (New-Object System.Collections.ArrayList); cancelled = (New-Object System.Collections.ArrayList); relink_skipped = $false; req = $null }
+    }
+    $rec.req = $script:journalReq
+    $script:preStop = $rec
+    try {
+        try { Remove-QueuedBySentinelStop }
+        catch {
+            $queueError = $_
+            try { Write-JournalException $queueError "/stop" "" } catch { }
+        }
+        $null = Invoke-SoftwareStop 'sentinel' '/stop' 'sentinel_stop'
+    } catch {
+        $stopError = $_
+        try { Write-JournalException $stopError "/stop" "" } catch { }
+    } finally {
+        $script:preStop = $null
+        [System.Threading.Monitor]::Enter($s.lock)
+        try { if ($upTo -gt [long]$s.handled) { $s.handled = $upTo } }
+        finally { [System.Threading.Monitor]::Exit($s.lock) }
+    }
+    return $true
+}
+
+# Invoke-SentinelStopIfRequested between requests: at the top of a pass, and before each queued request is served. Its
+# journal record carries the path /stop and request number 0, as the tick's and the listener's do. Returns nothing and
+# never throws.
+function Invoke-SentinelStopOutside {
+    if (-not (Test-StopFlag)) { return }
+    $savedRoute = [string]$script:journalRoute
+    $savedReq = $script:journalReq
+    try {
+        $script:journalRoute = "/stop"
+        $script:journalReq = [long]0
+        $null = Invoke-SentinelStopIfRequested
+    } catch {
+        $stopError = $_
+        try { Write-JournalException $stopError "/stop" "" } catch { }
+    } finally {
+        $script:journalRoute = $savedRoute
+        $script:journalReq = $savedReq
+    }
+}
+
+# The refusals the second stop door kept since the last tick, written to the journal as request.forbidden: the same
+# record and rate limit as a cross-origin request to this server, with the path /stop. Runs on the tick. Returns nothing.
+function Write-StopSentinelRefusals {
+    $s = $script:stopSync
+    if ($null -eq $s -or $null -eq $s.lock) { return }
+    $batch = @()
+    [System.Threading.Monitor]::Enter($s.lock)
+    try {
+        if ($s.refusals.Count -gt 0) { $batch = @($s.refusals.ToArray()); $s.refusals.Clear() }
+    } finally { [System.Threading.Monitor]::Exit($s.lock) }
+    foreach ($r in $batch) {
+        $o = [string]$r.origin
+        $site = [string]$r.fetch_site
+        $p = [string]$r.path
+        $m = [string]$r.method
+        Write-JournalOutsideRequest "/stop" { Write-JournalForbidden $o $site $p $m }
+    }
+}
+
+# The second door's status for /api/status: stop_port (the port it listens on, or would listen on), sentinel_ok (whether it
+# is listening now), sentinel_code (why it is not, when it is not), sentinel_refused (POSTs it refused) and
+# sentinel_refused_dropped (refusals not kept for the journal, because 64 were waiting for the tick). Reads only.
+function Set-StopDoorStatus {
+    if ($null -eq $machineState) { return }
+    $s = $script:stopSync
+    if ($null -eq $s) {
+        $machineState.stop_port = 0
+        $machineState.sentinel_ok = $false
+        $machineState.sentinel_code = "not_started"
+        $machineState.sentinel_refused = 0
+        $machineState.sentinel_refused_dropped = 0
+        return
+    }
+    $machineState.stop_port = [int]$s.port
+    $machineState.sentinel_ok = [bool]$s.bound
+    $machineState.sentinel_code = [string]$s.bindCode
+    $machineState.sentinel_refused = [long]$s.refused
+    $machineState.sentinel_refused_dropped = [long]$s.refusedDropped
 }
 
 # ---- Atomic JSON writes and the state file (production-cycle plan step 9) -----------------------
@@ -4703,6 +5191,33 @@ try {
     $listener.Start()
 }
 
+# The second stop door (production-cycle plan step 10): on Port+1 (8081, or 8086 after the 8085 fallback), in a runspace
+# of its own, started here at top level and never by a function. Its state is $stopSync; /api/status reports it
+# (Set-StopDoorStatus). A bind that fails is reported on the console and to the page, and STOP then goes by the main
+# port only. ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is
+# the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no
+# controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; and no software stop is proven to reach the head board's Z lifts (106r is unproven).
+$stopSync.port = [int]$Port + 1
+$stopSync.mainPort = [int]$Port
+$stopSentinelShell = $null
+$stopSentinelRunspace = $null
+$stopSentinelHandle = $null
+try {
+    $stopSentinelRunspace = [runspacefactory]::CreateRunspace()
+    $stopSentinelRunspace.Open()
+    $stopSentinelShell = [powershell]::Create()
+    $stopSentinelShell.Runspace = $stopSentinelRunspace
+    [void]$stopSentinelShell.AddScript($stopSentinelWorker).AddArgument($stopSync)
+    $stopSentinelHandle = $stopSentinelShell.BeginInvoke()
+} catch {
+    $stopSync.bound = $false
+    $stopSync.bindCode = "not_started"
+    $stopSync.bindError = "the second stop door did not start: " + $_.Exception.Message
+}
+# Its bind is given up to half a second to report, as the board listener's is below, so this line says what happened.
+for ($sdWait = 0; $sdWait -lt 50 -and -not $stopSync.bound -and -not $stopSync.bindCode; $sdWait++) { Start-Sleep -Milliseconds 10 }
+if ($stopSync.bound) { Write-Output "  Stop door: listening on http://localhost:$($stopSync.port)/stop (a STOP that does not wait for the main thread)" } else { Write-Output "  Stop door: NOT listening on $($stopSync.port) ($($stopSync.bindCode): $($stopSync.bindError)). STOP goes by the main port only." }
 Write-Output "SERVER_STARTED: $prefix"
 Write-Output "  ZMC Controller: $ZmcIp (connected: $controllerConnected, drives NOT enabled until operator arms)"
 Write-Output "  Gantry/Feeder Controller: ${GantryIp}:1000"
@@ -4783,6 +5298,11 @@ function Invoke-MachineTick {
         } catch { try { Write-JournalException $_ "tick" "" } catch {} }
         # Plan step 9: each step in its own block, so that one that throws does not stop the others. None of
         # them waits; the ZMC calls inside Invoke-Supervision take milliseconds.
+        # Plan step 10: a STOP the second stop door accepted is carried out here if the loop has not yet; the door's
+        # refusals are written to the journal; and the door's status is copied for the next status answer.
+        try { Invoke-SentinelStopOutside } catch { Write-TickFault $_ "sentinel_stop" }
+        try { Write-StopSentinelRefusals } catch { Write-TickFault $_ "sentinel_refusals" }
+        try { Set-StopDoorStatus } catch { Write-TickFault $_ "stop_door_status" }
         try { Update-HeadPing } catch { Write-TickFault $_ "head_ping" }
         try { Update-BoardLiveness } catch { Write-TickFault $_ "board_liveness" }
         try { Invoke-Supervision } catch { Write-TickFault $_ "supervision" }
@@ -4811,6 +5331,9 @@ while ($listener.IsListening) {
     # waiting and serve them in the order Get-ReadyRequests left them, STOP first. The tick runs
     # once after them, so it runs about every 50 ms while the server is idle.
     $script:journalRoute = ""
+    # The second stop door (production-cycle plan step 10): a STOP it accepted is carried out at the top of the pass,
+    # before this pass waits for a request. Never throws (Invoke-SentinelStopOutside).
+    Invoke-SentinelStopOutside
     try {
         Get-ReadyRequests $script:requestWaitMs
     } catch {
@@ -4827,6 +5350,11 @@ while ($listener.IsListening) {
     # Requests are served one at a time. Test-QueuedRequest takes in what the listener has received first, so a
     # STOP that has arrived is queued ahead of the requests it supersedes.
     while (Test-QueuedRequest) {
+        # Before each queued request is served, a STOP the second stop door accepted is carried out first (plan step 10).
+        # That refuses the queued state-changing requests, so the queue is looked at again before it is read.
+        Invoke-SentinelStopOutside
+        # A STOP the door carried out may have refused everything queued: then the check of the queue ends the batch.
+        if ($script:readyRest.Count -eq 0) { continue }
         $context = $script:readyRest[0]
         $script:readyRest.RemoveAt(0)
         try {
@@ -4997,6 +5525,8 @@ while ($listener.IsListening) {
                 $machineState.snapshot_age_ms = [int][Math]::Max(0, [double](Get-MonoMs) - [double]$script:lastFullSyncMs)
                 # The journal's health, for the page. A status poll itself is never recorded.
                 $machineState.journal = Get-JournalStatus
+                # The second stop door's port, whether it is listening, and its refusals (plan step 10). No I/O.
+                Set-StopDoorStatus
                 Send-Json $machineState
                 continue
             }
@@ -6817,6 +7347,13 @@ $boardRx.run = $false
 try { if ($null -ne $boardRxHandle) { [void]$boardRxHandle.AsyncWaitHandle.WaitOne(1000) } } catch {}
 try { if ($null -ne $boardRxShell) { $boardRxShell.Dispose() } } catch {}
 try { if ($null -ne $boardRxRunspace) { $boardRxRunspace.Close() } } catch {}
+# The second stop door (production-cycle plan step 10): its loop ends within one 50 ms poll, which closes its listener and
+# its two board sockets, and the runspace is waited for at most 1 s, as the board listener's is above.
+$stopSync.run = $false
+try { if ($null -ne $stopSentinelHandle) { [void]$stopSentinelHandle.AsyncWaitHandle.WaitOne(1000) } } catch {}
+try { if ($null -ne $stopSentinelShell) { $stopSentinelShell.Dispose() } } catch {}
+try { if ($null -ne $stopSentinelRunspace) { $stopSentinelRunspace.Close() } } catch {}
+$stopSync.bound = $false
 # The two board sockets, last used by the request loop above.
 try { if ($null -ne $script:headUdp) { $script:headUdp.Close() } } catch {}
 try { if ($null -ne $script:gantryUdp) { $script:gantryUdp.Close() } } catch {}

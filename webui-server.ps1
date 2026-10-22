@@ -35,6 +35,10 @@ $calibFile = Join-Path $scriptDir "nozzle-calibration.json"
 # Machine data, gitignored, and never written over an unreadable copy (Read-DataFile).
 $feedersFile = Join-Path $scriptDir "feeders.json"
 $cycleFile = Join-Path $scriptDir "cycle.json"
+# The run executor's files (plan step 18, docs/CYCLE.md): the plan a run was started with, and its checkpoint. Written atomically
+# (Write-JsonAtomic, with a .bak) and only by a run; a server that starts reads run-state.json (Initialize-RunState) and starts nothing.
+$runPlanFile = Join-Path $scriptDir "run-plan.json"
+$runStateFile = Join-Path $scriptDir "run-state.json"
 
 # ---------------------------------------------------------------------------------------
 # The journal: what this server did, appended line by line to a spool file that
@@ -1428,6 +1432,13 @@ function Add-BoardReportRecord($rec) {
     # device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
     # against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
     if ($k -eq 'link_up') { try { Register-BoardLinkUp $rec } catch { } }
+    # Plan step 18: a limit token from the gantry board (x+, x-, y+, y-) is COUNTED, for the run executor to see (Get-RunWatchProblem:
+    # a limit reported during a run is a fault). The record below is unchanged. The count is never reset; a run compares it with the
+    # figure it read at its start.
+    if ($k -eq 'limit' -and $b -eq 'gantry') {
+        $script:boardLimitTokens = [long]$script:boardLimitTokens + 1
+        $script:boardLimitLast = $t
+    }
     $held = [long]0
     if ($k -eq 'start_request' -or $k -eq 'widen_request') {
         if (Test-JournalRate ("board.motion_token:" + $b + ":" + $t) 10 ([ref]$held)) {
@@ -4863,6 +4874,10 @@ $machineState = [hashtable]::Synchronized(@{
     gantry_travel_since_clear_mm = 0.0
     z_belief = $null
     z_timing_last = $null
+    # Plan step 18: the run executor's status block (Get-RunStatus: {uid, mode, state, why, total, done, current, beliefs, warnings,
+    # ms_per_part, ...}), copied here by Update-RunBlock and refreshed by the status answer. $null when there has been no run. Never
+    # written to a file; run-state.json is the checkpoint.
+    run = $null
     lights = @{ upper = $false; lower = $false }
     # Plan step 8: the listener on UDP 6666 and what each board last said, filled at every pass of
     # the main loop by Update-BoardReports. What a board SAID, never proof that anything moved.
@@ -5190,6 +5205,16 @@ function Move-NozzleZ([int]$noz, [int]$steps) {
     # here, not only in the routes: the bottom-camera route and the measurement's strokes call this function directly.
     $zRefusal = Get-NozzleZMoveRefusal $steps
     if ($null -ne $zRefusal) { return [string]$zRefusal.text }
+    # Plan step 18 (the STOP sweep of scripts/test_cycle_sweeps.ps1, 2026-10-22): the gate above reads the ZMC for a Z DOWN
+    # (Test-AxesIdle: two ?IDLE reads, up to a second each when the ZMC does not answer), and the second stop door runs on its own
+    # thread, so a STOP it accepted during those reads has already sent the head board its 106r by the time this function reaches the
+    # send - and the Z frame followed it. The STOP gate is asked again, last, as Start-GantryMoveTo asks it again before its first MOVE.
+    # Only the instant between this check and the send is left open, and only the E-stop closes that.
+    # ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+    # no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect
+    # of 106r on a Z lift is unproven, and a lift already moving when a STOP comes is not stopped by this gate.
+    $zLate = Get-StopRefusal
+    if ($null -ne $zLate) { return [string]$zLate.text }
     $letter = $nozzleLetters[$noz].ToUpper()
     $zFrame = "00" + ($steps * $headCfg.z_down_sign) + $letter
     # The Z log's stamp, read before the frame is handed to the network (Get-ZLogStamp).
@@ -6134,8 +6159,17 @@ $script:readyRest = New-Object System.Collections.ArrayList
 # makes the tick run about every 50 ms while the server is idle.
 $script:readyMax = 32
 $script:requestWaitMs = 50
-# Whether a production run holds the machine. Nothing in this build sets it.
+# Whether a run holds the machine (running, pausing or paused). Set by the executor in cycle.ps1 (Start-Run, and cleared by
+# Stop-ActiveRun, Complete-Run and Abandon-Run); nothing in this build calls Start-Run (the run routes are step 19).
 $script:runActive = $false
+# The run (plan step 18): the executor's state, or $null when there has been no run. $script:runOpHook is the tests' seam: a
+# scriptblock called after each op that completed (scripts/test_cycle_sim.ps1). Nothing in the server sets it.
+$script:run = $null
+$script:runOpHook = $null
+# Limit tokens (x+, x-, y+, y-) the gantry board has reported since the server started, and the last one: counted by
+# Add-BoardReportRecord, read by the executor's watch (Get-RunWatchProblem). A count, not a state: nothing here clears it.
+$script:boardLimitTokens = [long]0
+$script:boardLimitLast = ""
 $script:busyWhat = "homing"
 # How the last Wait-IdleServingStop ended: 'idle', 'stopped' (a STOP was served and answered, so
 # the caller ends its request) or 'timeout' (Stop-HomingSearch has been sent; the caller enters
@@ -7148,6 +7182,12 @@ function Invoke-Stop([string]$reason, [string]$cause = 'other', [string]$via = '
         $machineState.datum_set = $false
         $machineState.last = "SAFE STATE: $reason"
     } catch { }
+    # Plan step 18: the run block the answer to this STOP carries (/api/stop and a disarm send $machineState as it stands) is refreshed
+    # now that the run has been marked stopped (Stop-ActiveRun, stage 0), so the page is not told 'running' by the very answer to the
+    # STOP that stopped it. Memory only; looked up on the function drive, as stage 0 looks up Stop-ActiveRun; a test that loads the stop
+    # alone has no run. ⚠ Not a safety function: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no
+    # controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; 106r's effect is unproven.
+    try { if ($null -ne ${function:Update-RunBlock}) { Update-RunBlock } } catch { }
     if ($cancelled.Count -gt 0) {
         try { [Console]::Out.WriteLine("Stop cancelled queued feeder strokes: " + ($cancelled -join ", ")) } catch { }
     }
@@ -7637,6 +7677,27 @@ function Write-JsonAtomic([string]$path, $obj, [switch]$Backup) {
     }
 }
 
+# Keeps the bytes of a data file the server could not read under a name of their own, once, and returns the full path of that copy
+# ("" when there is no file or it could not be copied). The name is <file>.unreadable-<the first 12 hex digits of the bytes' sha256>, so
+# the same bytes are kept once however often the server starts, and a later write over the file (a checkpoint, an abandon) cannot take
+# the evidence with it: <file>.bak holds one generation only. Reads the file and writes one new file beside it; never overwrites a copy;
+# never throws; defining it does no I/O. Used by Initialize-RunState (cycle.ps1) for an unreadable run-state.json (plan step 18).
+function Save-UnreadableDataCopy([string]$path) {
+    $hasher = $null
+    try {
+        if ($path -eq "" -or -not (Test-Path -LiteralPath $path)) { return "" }
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        $hex = ([System.BitConverter]::ToString($hasher.ComputeHash([System.IO.File]::ReadAllBytes($path)))).Replace("-", "").ToLowerInvariant()
+        $dest = $path + ".unreadable-" + $hex.Substring(0, 12)
+        if (-not (Test-Path -LiteralPath $dest)) { Copy-Item -LiteralPath $path -Destination $dest -ErrorAction Stop }
+        return $dest
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $hasher) { $hasher.Dispose() }
+    }
+}
+
 # What the last write of machine-state.json held (without last_saved, which changes at every sync) and
 # when it was written, on Get-MonoMs's clock.
 $script:stateSaved = @{ json = $null; mono = $null }
@@ -7957,13 +8018,17 @@ Write-Output "Safe Boundaries Enforced:"
 Write-Output ("  X: " + $cal.x_min_safe_mm + " .. " + $cal.x_max_safe_mm + " mm (relative to the datum set this session)")
 Write-Output ("  Y: " + $cal.y_min_safe_mm + " .. " + $cal.y_max_safe_mm + " mm (relative to the datum set this session)")
 Write-JournalServerStart
+# Plan step 18: the run executor's checkpoint is read once, here. A run that was running, pausing or paused when the last server
+# went down is loaded as 'interrupted' and written back so; nothing is resumed, started or sent (Initialize-RunState sends nothing,
+# and no run is started by a server that starts). Guarded: cycle.ps1 may not be there.
+if ($null -ne ${function:Initialize-RunState}) { Initialize-RunState }
 
 # ---- Supervision without the page (production-cycle plan step 9) -----------------------------------
 # Invoke-Supervision runs from Invoke-MachineTick, at every pass of the main loop, and never waits on
 # anything but a ZMC call (about a millisecond each; a call that does not answer takes 1000 ms, and the
 # Try-ConnectZmc it may make is throttled to one every 10 s).
 #   - While the ZMC is connected and the gantry is enabled: Test-GantryHealth every 250 ms (every 100 ms while
-#     a run is active, see Test-RunActive, which nothing sets in this build). An axis alarm or a lost Y2 link
+#     a run is active, see Test-RunActive, which only the executor's Start-Run sets). An axis alarm or a lost Y2 link
 #     stops the machine whether or not a page is open. A LINK_AXIS(2) that gets no answer goes to the full
 #     sync instead, which finds the ZMC not answering in the same way as before.
 #   - While armed, with a datum set, or with the gantry enabled: Sync-Hardware-State once a second. That is the
@@ -8035,6 +8100,11 @@ function Invoke-MachineTick {
         # Plan step 12: a gantry move that was sent is read back here, and a move past its deadline is a stop.
         try { Invoke-GantryArrivalCheck } catch { Write-TickFault $_ "gantry_arrival" }
         try { Invoke-Supervision } catch { Write-TickFault $_ "supervision" }
+        # Plan step 18: the run executor's step, after the arrival read-back and the supervision (so a gantry move that arrived, an
+        # alarm or a lost ZMC is seen before the next op). Looked up on the function drive, as Set-StopHalts looks up Stop-ActiveRun:
+        # cycle.ps1 may not be there, and a failed command lookup would cost about 10 ms. Step-Run catches its own exceptions (a fault
+        # is a stop), never sleeps and never waits on an axis; with no run it returns at once. Nothing starts a run here.
+        try { if ($null -ne ${function:Step-Run}) { Step-Run } } catch { Write-TickFault $_ "run_step" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
     } finally {
@@ -8052,7 +8122,8 @@ function Write-TickFault($err, [string]$where) {
     } catch { }
 }
 
-# Whether a production run holds the machine. Nothing in this build sets $script:runActive.
+# Whether a run holds the machine. Only the executor (cycle.ps1: Start-Run sets it; Stop-ActiveRun, Complete-Run and Abandon-Run clear
+# it) sets $script:runActive, and nothing in this build calls Start-Run but the tests (the run routes are plan step 19).
 function Test-RunActive { return ([bool]$script:runActive) }
 
 while ($listener.IsListening) {
@@ -8237,7 +8308,11 @@ while ($listener.IsListening) {
                 # limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r
                 # on a Z lift is unproven.
                 $nowS = [double](Get-MonoMs)
-                if ($null -eq $script:lastFullSyncMs -or ($nowS - [double]$script:lastFullSyncMs) -ge 1000.0) { Sync-Hardware-State }
+                # Plan step 18: while a run holds the machine a poll never refreshes a snapshot that exists, so a status poll makes no ZMC
+                # call in the middle of the executor's ops (the tick's supervision takes the full sync once a second, and
+                # snapshot_age_ms below says how old the answer is). Before the first sync has ever been taken it still runs, as it did.
+                # The run block below is built from memory (Get-RunStatus). No safety function: the tick, not this poll, stops the machine.
+                if (($null -eq $script:lastFullSyncMs) -or (($nowS - [double]$script:lastFullSyncMs) -ge 1000.0 -and -not (Test-RunActive))) { Sync-Hardware-State }
                 $machineState.snapshot_age_ms = [int][Math]::Max(0, [double](Get-MonoMs) - [double]$script:lastFullSyncMs)
                 # The journal's health, for the page. A status poll itself is never recorded.
                 $machineState.journal = Get-JournalStatus
@@ -8247,6 +8322,9 @@ while ($listener.IsListening) {
                 # its window, whether it is believed down, and the timing model's source ('assumed' until hamed measures). The
                 # label says what the height is: a belief from what was commanded, not a reading. No I/O.
                 $machineState.z_belief = Get-ZBeliefStatus
+                # Plan step 18: the run block (memory only; $null when there has been no run since the server started).
+                $machineState.run = $null
+                if ($null -ne ${function:Get-RunStatus}) { $machineState.run = Get-RunStatus }
                 Send-Json $machineState
                 continue
             }
@@ -10106,8 +10184,9 @@ while ($listener.IsListening) {
         } catch {
             $journalError = $_
             # Plan step 7: a request that failed while a run is active leaves a machine nobody has checked, so it is
-            # stopped as a cycle fault, before the 500 answer goes out (the plan's order). No run exists in this build,
-            # so it is not reached.
+            # stopped as a cycle fault, before the 500 answer goes out (the plan's order). A run exists only after
+            # Start-Run (plan step 18), which nothing in this build calls until the run routes (step 19), so on a server
+            # that has not been given a run this is not reached.
             if (Test-RunActive) { try { [void](Invoke-Stop ("server error in " + [string]$script:journalRoute) 'cycle_fault') } catch {} }
             try {
                 $response.StatusCode = 500

@@ -25,10 +25,12 @@ consistent. It is not a plan known to put a part where it should go.**
 | the card | `webui/index.html`, `#rplCard` (Runner tab) | one button, «بررسی برنامهٔ اجرا». No start button and no `data-motion` button |
 | the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
 
-**There is no way to start a run from this step.** The executor (the tick-stepped cycle), `Start-Run`, `run-plan.json`
-and `run-state.json` are steps 18 to 22. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
-(`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`) and holds the validator now and the executor later. It has
-top-level functions only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does no I/O.
+**There is no way to start a run from a route, the page or the server itself.** Step 18 added the executor (below) and `Start-Run`,
+which the tests call against the machine simulator and nothing else does: the run routes are step 19, the other modes steps 20 and
+21. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1` (`. (Join-Path $scriptDir 'cycle.ps1')`, behind a
+`Test-Path`) and holds the validator and, below the `# === RUN EXECUTOR BEGIN` marker, the executor. It has top-level functions
+only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does no I/O. A server that starts
+reads `run-state.json` once (a run that was going is loaded as `interrupted`) and starts nothing.
 
 ## The plan, schema v1
 
@@ -225,7 +227,7 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | code | args | raised when |
 |---|---|---|
 | `plan_invalid` | `why` | the shape check failed. Nothing else is checked |
-| `run_active` | | a run is active (nothing can make one until step 18) |
+| `run_active` | | a run is active (`Test-RunActive`: one `Start-Run` started; no route calls it until step 19) |
 | `homing_active` | | a homing cycle is running |
 | `gantry_not_ready` | `why`, `gate` | a STOP pending or holding the machine, or the gantry gate (not armed, ZMC not connected, drives not enabled, no datum, axes moving, a move still being judged), or an off-target arrival not cleared |
 | `head_unreachable` | `why` | the head board's port is not bound, or the tick has not heard its ping within 5 s |
@@ -311,6 +313,157 @@ refused as `run_plan_body` ("the body is not JSON"), not misread.
 - `scripts/lib/load_server.ps1` is the loader both new PowerShell tests share. The tests that extract `webui-server.ps1`
   keep working unchanged.
 
+## The executor (plan step 18)
+
+`cycle.ps1`, below the `# === RUN EXECUTOR BEGIN` marker. A run is `Start-Run` (checks the plan again with the executor's facts,
+the preflight, writes `run-plan.json` and `run-state.json` atomically, sets `$machineState.run`, sends NOTHING) and then `Step-Run`,
+which `Invoke-MachineTick` calls at its end, after the arrival read-back and the supervision, and which runs ops until one is
+waiting, 5 ms of the tick have passed or 8 ops have run. It never sleeps and never waits on an axis: every wait is a deadline
+(the gantry's arrival read-back, a Z move's busy window, an R turn's busy window) asked again on the next tick. **Only mode `air` is
+built**; `pick_to_reject` and `production` are refused by `Start-Run` with `run_mode_unavailable` until steps 20 and 21.
+
+⚠ Residuals, as above, and they are the point of the first run: the E-stop is single-channel and needs a person; no EDM; no guard
+interlock; no controller or drive enforces a travel limit; racking is undetected; the vendor boards acknowledge nothing, so a Z height
+and an R angle are beliefs and `cycle.place` means the commands were sent; the effect of `106r` on a Z lift is unproven, so a stopped
+run may leave a nozzle down. **The first real run happens only with hamed present and a hand on the E-stop.**
+
+### The air ops of a placement
+
+| op | what it does |
+|---|---|
+| `move` (pick), `wait_gantry` | `Start-GantryMoveTo` to `G = X - top_link - off_n` of the feeder's pick point, then the tick's arrival read-back |
+| `z_down`, `wait_z`, `z_up`, `wait_z` | `Move-NozzleZ` to the pick depth less the bite less `hover_mm` (so the tip stops at hover above where it would pick), the model's busy window, back to 0, the window again. Skipped when no air is left under hover (`air_no_clearance`, a warning) or the depth is unknown (`air_depth_unknown`) |
+| `boundary` | a pause is honoured here (the head is over the feeder, every nozzle up) |
+| `r_turn` | `Move-NozzleR` by the part's angle from the pocket's (17.778 steps per degree, assumed), as the move to the place point starts |
+| `move` (place), `wait_gantry` | to the place point; the op also waits for the R window |
+| `z_down`, `wait_z`, `z_up`, `wait_z` | to the place depth less the press less hover, and back |
+| `r_back`, `record`, `boundary` | the R turn undone (net R zero: R has no home and reports nothing), the placement counted (`cycle.place`), and a pause honoured (`pause_each` or a request; none after the last placement) |
+
+A placement is 15 ops, 17 with an R turn. Every position and depth is a row of the check's own answer (`keep_all_positions`): the
+executor computes none a second time. **No vacuum is switched, no feeder is stroked, the pump is not touched, no blow is sent**, and
+the cycle never sends `10185q`, `10186k`, `10187q`, `101r`, `10188k` or `1025q`, nor `102w`. Every frame and every ZMC command is a
+server primitive's (`Start-GantryMoveTo`, `Move-NozzleZ`, `Move-NozzleR`), with its own gates.
+
+### The preflight and the watch
+
+The preflight runs at the start, at a resume and before each batch (`Get-RunPreflightProblem`): armed, drives enabled, a datum, no STOP
+pending or holding, the head board not restarted and heard in the last 5 s (the tick's ping, never a ping of its own), every plan
+nozzle homed, believed up and past its busy window, the ZMC answering, no gantry move awaited or off target and both axes idle, and the
+gantry board's position stream not silent. Before every op the watch (`Get-RunWatchProblem`, memory only) looks for what a run must
+not lose behind its back: a flag a stop clears, a datum of another frame, a head board that restarted, a stream gone silent, a limit
+token the GANTRY board reported since the run started (`x+ x- y+ y-`; a head board's word of the same name is not counted), a move
+judged off target, and **an R turn the run did not make** (`r_changed`).
+
+R is open loop: it has no home and reports nothing, and the run works in RELATIVE steps on the assumption that a plan nozzle stands
+where it stood at the start, plus what the run turned and has not yet turned back (`r_open`). The server counts every R step it sends
+(`$machineState.r_steps`, kept by `Move-NozzleR`, which every R route goes through); the run reads that count for each plan nozzle at
+its start (`r_base`) and stops with `r_changed` if the count is ever not `r_base + r_open`. A nozzle outside the plan is not the run's
+business. Each `r_turn` / `r_back` op also passes the same gate as the manual R routes (`Get-NozzleRGate`: armed, the head board
+reachable, no STOP, nozzle fitted) before it sends, so a head board that stopped answering since the preflight is sent no R frame and
+no turn is recorded.
+
+**Nothing is forgiven at a resume.** The baseline of the limit count (`limit0`) is the figure read at the START and a resume never moves
+it: a limit report means an axis reached an end switch, no controller or drive enforces a travel limit, and after one the ZMC's counted
+position and the datum are not to be trusted, while the resume issues an absolute move from those counters. A limit token reported
+while the run is paused refuses the resume (`limit_token`); so does an R turn made by hand while it is paused (`r_changed`). The
+operator puts the machine back (the nozzle's R, a fresh datum after a stop) or abandons the run.
+
+### Faults and stopping
+
+A fault is `Invoke-Stop` with the cause `cycle_fault` and the code in the reason (`Cycle fault <code>: <text>`); the run is
+`stopped`, its `why.code` is the fault's code, and the machine is disarmed with its datum forgotten like after any stop. The codes
+(`Get-RunFaultCodes`): `not_armed`, `gantry_not_enabled`, `datum_lost`, `datum_changed`, `axes_not_idle`, `gantry_busy`,
+`nozzle_not_up`, `nozzle_unhomed`, `zmc_silent`, `head_unreachable`, `head_rebooted`, `gantry_board_silent`,
+`gantry_board_restarted`, `op_refused`, `zmc_move_refused`, `zmc_not_answering`, `gantry_off_target`, `gantry_unconfirmed`,
+`frame_not_sent`, `limit_token`, `r_changed`, `step_exception`; refusals of `Start-Run`/`Resume-Run`: `run_active`,
+`run_check_failed`, `run_check_stopped`, `run_mode_unavailable`, `run_not_active`, `run_not_resumable`, `run_files_unavailable`,
+`run_state_unreadable`, `stop_pending`, `stop_halted`. A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
+stop's cause as the run's code (`software_stop`, `sentinel_stop`, `axis_alarm`, `zmc_lost`, `zmc_not_answering`, `zmc_restarted`).
+
+The stop core's stage 0 calls `Stop-ActiveRun`, which only marks the run `stopped` in memory, ahead of the first board frame; the
+file and the `run.end` event follow on the next tick (`Complete-RunEnd`). The stop core's LAST stage refreshes the run block in
+`$machineState` (`Update-RunBlock`), so the answer to the STOP (`/api/stop` and the disarm send `$machineState` as it stands) says
+`stopped` and not `running`. A `Start-Run` that arrives before that tick writes the previous run's pending end out first (its
+`run.end` and its final checkpoint), so a new run cannot take the old one's record with it. A refusal by a primitive while a STOP is being carried out
+is that STOP, not a fault: the op is held for at most 2 s. **A run stopped after its last op that sends anything may complete in the
+very step the STOP was raised in** (only the final boundary is left, which sends nothing); the stop core then carries the stop out
+with no run to stop, and the run is `completed` with every placement done.
+
+Resuming a `stopped` or `interrupted` run (which must first undo `r_open` and, in the pick modes, decide where a held part goes) is
+step 21's. This step resumes a run that was **paused**, and nothing else (`run_not_resumable`).
+
+### Pause and resume
+
+`Request-Pause` is honoured at the next boundary that is not the last: nozzles up and settled, the gantry idle, no feeder stroke
+queued, no blow open. The WDOG and the datum are kept, so a resume does not re-home. Manual routes are not gated by this step (step
+19 adds the busy allowlist), which is why the watch compares the R count and the limit count at a resume. `Resume-Run` runs the
+preflight and the watch again; the next op is an absolute move issued fresh from
+wherever the gantry stands, so **a resume repeats no move** (the swept test requires the commands of a paused-and-resumed run to be,
+text for text, those of a run that never paused). `pause_each` pauses after every placement but the last. Time spent paused is not
+counted in `ms_per_part`.
+
+### Files, status and events
+
+- `run-plan.json` (the plan and its sha256) and `run-state.json` (the checkpoint: state, `why`, `done`, `done_idx`, the batch, `ops_issued`,
+  `current`, **`r_open`** - the R steps turned and not yet turned back -, timers, warnings), both written atomically with a `.bak`. A
+  run that cannot write them does not start. A failed checkpoint write during a run is journalled once a minute (`state.write_failed`)
+  and never stops the run.
+- The status block `{uid, mode, state, why {code, msg}, total, done, batch, current {ref, nozzle, feeder, op}, beliefs, warnings,
+  ms_per_part, r_open, pause_each, pause_requested, ops_issued}` is built from memory with no ZMC call, and is in `/api/status`.
+  While a run holds the machine a status poll no longer takes the full hardware sync (the tick's supervision does, once a second).
+- Events: `run.start`, `run.paused`, `run.resumed`, `run.end` (`completed`, `cancelled`, `stopped` or `interrupted`) and
+  `cycle.place`; none per tick. See `docs/JOURNAL.md`.
+- A restart: `Initialize-RunState` loads a run that was running, pausing or paused as `interrupted` (`server_restarted`), writes that
+  back once and sends nothing; a run that had ended is loaded as it ended.
+- A `run-state.json` that is there and cannot be read is loaded as an interrupted run of no identity (`state_unreadable`) and is NOT
+  overwritten at load. Its bytes are also kept, once, under a name of their own (`run-state.json.unreadable-<first 12 hex digits of
+  their sha256>`, by `Save-UnreadableDataCopy` in the server), because the file is rewritten later and `.bak` holds one generation
+  only; the load is journalled (`config.file_unreadable`). No run starts until the operator has looked at the nozzles and abandoned that
+  placeholder (`run_state_unreadable`); abandoning it writes no `run.end` (the store refuses one without a `run_uid`); and the next
+  run carries the warning `r_unknown`, because whether a nozzle was left turned is not known.
+- The executor's own warnings (in the status block's `warnings`, after the plan check's): `air_no_clearance` (a depth with no air under
+  hover, skipped), `air_hover_low` (`hover_mm` under 1.0 mm: a nozzle that would stop that close to the surface on a belief of its
+  height), `r_not_returned` (the previous run left a nozzle turned) and `r_unknown` (above).
+- The two files are written plan first, then state. A state file that cannot be written after the plan was leaves `run-plan.json`
+  beside the PREVIOUS run's checkpoint; both carry the run's uid and the plan's sha256, so a reader can see they do not pair, and the
+  run is refused (`run_files_unavailable`). The other order could leave a checkpoint that says `running` for a run that never started.
+
+### The simulator and its tests
+
+`scripts/sim/machine_sim.ps1` swaps the server's I/O functions for a model of the three controllers and the world and WATCHES THE
+PHYSICAL STATE, never the server's belief: drag, a crash into the board, a nozzle lower than hover in air mode, a Z move while the gantry
+moves, a command after a stop, a solenoid left on, an end-stop, Y2 moving alone, and the forbidden frames. It is the AUTHOR'S model,
+built from the same reading of the documents as the server: a green run says the executor does what it is written to do against that
+model, and measures nothing about the machine. The real server functions, the real tick, the real stop core and the second door's own
+functions run on the model's clock; no socket is opened and no address contacted.
+
+- `pwsh scripts/test_cycle_sim.ps1`: the files (the executor names no sender, no socket, no sleep and none of the forbidden frames;
+  the simulator is UTF-8 with a BOM and LF and its C# is C# 5); each monitor shown to fire; a full 2 x 6 run (also with the head's
+  `z,<p>,s` reports on) completing with no drag, no crash, nothing closer than hover, 8 ops at most per tick, net R zero; the per-tick bound proven on thirty synthetic ops that finish at once
+  (8 per tick, and 2 per tick when each op costs 3 ms of the 5 ms budget, which the real plan's waits never reach); each of 18
+  faults at three places in a run; the negative tests (a Z model faster than the lift IS caught by the drag monitor, a wrong nozzle
+  offset IS caught); a datagram lost; a restarted gantry board; the status block making no ZMC call; a restart mid-run; the refusals
+  and the preflight's code for each condition; pause, resume and abandon; a STOP or a lost ZMC while paused.
+- `pwsh scripts/test_cycle_sweeps.ps1`: a STOP at every point of a 32-op run, by the second door after EACH op (with `106r` ignored
+  by the lifts and with it freezing them), by the operator's route between ticks (every second tick; `-Stride 1` takes every one), and
+  by the second door raised INSIDE a primitive (after a spread of ZMC calls and after head datagrams). Each must end the run `stopped` (or, at the very end,
+  `completed`), the board frames before the ZMC's `RAPIDSTOP(2)`, nothing after the stop, every feeder at rest, a consistent
+  checkpoint. How many left a nozzle down is printed, not asserted: it is the residual.
+- `pwsh scripts/test_cycle_pause.ps1`: a pause requested after each of the 32 ops, honoured at the next boundary, then resumed; and
+  `pause_each` over five parts.
+- `pwsh scripts/test_cycle_faultk.ps1`: each of 13 faults injected after every fourth op (`-Stride 1`: every op; about three minutes,
+  too long for the runner's 300 s on a slow shell).
+- `pwsh scripts/test_cycle_guards.ps1`: what the files above did not pin, each as the exact thing it protects. `Test-RunSettled`
+  branch by branch; the 22 head datagrams of a four-part run in order (every R frame with its sign and scale, every Z frame, with a
+  pick bite and a place press set: the allowance cancels); a STOP-class refusal held for 2 s and then a fault; the 2 s bound on an
+  unconfirmed arrival; the preflight between batches; every state a restart can find; a head board's limit word not counted and a count
+  read before the start not held against the run; `r_changed` during a run and at a resume, a nozzle outside the plan, and the R
+  baseline; the R gate; the run block in the STOP's answer (the extracted `/api/stop` and `/api/arm?on=0` routes); the pending end
+  written out by `Start-Run`; the unreadable checkpoint end to end; the hover warning; the state file that cannot be written; and that
+  the server calls `Initialize-RunState` before its request loop. The sweeps fail (they do not skip) when a STOP is lost before the
+  last placement's record, or when an inside-a-primitive point is never reached.
+- All five also run under the `fa-IR` culture. **Not verified: Windows PowerShell 5.1, and anything on the machine.**
+
 ## Deviations from the plan text, and why
 
 - **More codes than the plan lists.** Problems `plan_invalid`, `cycle_unreadable`, `feeders_unreadable`, `feeder_disabled`,
@@ -337,13 +490,39 @@ refused as `run_plan_body` ("the body is not JSON"), not misread.
   and without a nozzle's tip delta. The page's package-name guess is conservative. `fiducial_old_datum` can still warn when both
   datums came from the home switches, because the plan records only a datum id; its fix text says so, and no field was added.
 
+### Step 18, and why
+
+- **A STOP found a race that was already there.** The sweep that raises the second door inside a primitive found a Z frame sent
+  AFTER a STOP the door accepted while `Move-NozzleZ`'s gate was reading `?IDLE` from the ZMC. `Move-NozzleZ` now asks
+  `Get-StopRefusal` once more, last, before it builds the frame. The instant between that check and the send is still open, and so is
+  an in-flight MOVE or datagram: only the E-stop closes those. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-10-22).
+- **Refusals are classified by what they name**, not by the primitive's first word: a ZMC that has stopped answering shows up as the
+  gantry gates' own words ("Gantry moving", "Axes still moving"), so those are `zmc_not_answering` when the link is down or the last
+  call got no return code; a datagram that did not leave this PC is `frame_not_sent`, and a head board that does not answer the ping
+  is `head_unreachable`.
+- **`run.end` `stopped` and `interrupted` are events only.** The store's run table has no value for them (its CHECK allows `completed` and
+  `cancelled`); a stopped run stays open there until it is abandoned.
+- **Resume does not "re-issue the current absolute target".** A pause is only honoured at a boundary, where the gantry has arrived, so the
+  next op is the next absolute move, issued from where the gantry stands; nothing is repeated, and a test requires exactly that.
+- **The tests are five files, not one**, so that each stays inside the runner's 300 s limit.
+- **A faulted run can end `completed`** when the fault arrives with the next tick and only the final boundary is left (a head board's
+  report, a limit token); it is seen on the next tick, with no run left to stop.
+- **Pause is honoured only at the three boundaries of a placement pair that are not the last**; a request after the last one lets the
+  run complete.
+- **Review round 4 (2026-10-22) changed four things from the builder's first version.** (1) A resume used to take the limit count it
+  found as the new baseline and journal `limit_tokens_during_pause`; it forgives nothing now (above). (2) R turns of the run passed
+  only `Move-NozzleR`'s STOP gate; they pass the manual routes' gate, and an R turn made by anything else is `r_changed`. (3) The
+  answer to a STOP carried the run as `running`; the stop core refreshes the block last. (4) An unreadable checkpoint was overwritten
+  by the next run's first checkpoint, and the evidence with it; it is kept under a name of its own and blocks the next run until it is
+  abandoned. Also: `Start-Run` writes a pending end out first, and `air_hover_low` is a warning.
+
 ## Not built
 
-- The executor, `Start-Run`, `Step-Run`, pause and resume, `run-plan.json` and `run-state.json`, the journal events
-  `run.*` and `cycle.place` (steps 18 and after). Nothing here starts a run.
-- A liveness check of the gantry board and the preflight (step 18). The check cannot say whether the vendor gantry board
-  is answering: it acknowledges nothing. What it reads is what the SERVER heard (a second announcement, a position stream gone
-  quiet); a board never heard this session is not flagged.
+- The run routes, the busy allowlist, the console-presence pause and the page's production card (step 19). Nothing in this build
+  starts a run; step 18's executor is exercised by `scripts/test_cycle_sim.ps1` and its siblings on the machine simulator only.
+- A liveness check of the gantry board that is more than the server's hearing of it. The check cannot say whether the vendor gantry
+  board is answering: it acknowledges nothing. What it reads is what the SERVER heard (a second announcement, a position stream gone
+  quiet); a board never heard this session is not flagged. Step 18's preflight and watch use exactly that.
 - Polling inside the JSON parse, the file reads and the ZMC calls. A STOP waits for each of those (a ZMC that hangs holds the
   gate for up to two seconds).
 - A datum id on the board origin: only the fiducials carry one, so a board origin taught under another datum is not

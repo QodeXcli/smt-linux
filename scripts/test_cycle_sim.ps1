@@ -1,0 +1,875 @@
+﻿# Offline test of the cycle executor (production-cycle plan step 18, 2026-10-22), on the machine simulator.
+#
+# The executor (cycle.ps1, below the RUN EXECUTOR BEGIN marker) is stepped by the server's tick and moves the machine through the
+# server's own primitives (Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR) in AIR mode: the head goes to a feeder, lowers a nozzle to hover
+# above where it would pick, goes to the place point, lowers to hover above where it would place, and turns R by the part's angle and back.
+# Nothing is picked: no vacuum, no feeder stroke, no pump. This test runs it against scripts/sim/machine_sim.ps1, which models the three
+# controllers and the world and WATCHES THE PHYSICAL STATE (not the server's belief): the real server functions, the real tick
+# (Invoke-MachineTick), the real stop core (Invoke-Stop) and the real second stop door's functions run on the model's clock, and every ZMC
+# call, board datagram and board report goes to the model. No socket is opened, no address is contacted, and nothing is slept for.
+#
+#   (0)  the files: the executor's code (below the marker) names no sender, no socket, no sleep and none of the frames the cycle never
+#        sends, calls only four things that reach hardware, and every safety-relevant comment block restates the standing residuals;
+#        the simulator is UTF-8 with a BOM and LF and its C# is C# 5;
+#   (1)  the monitors FIRE: each one is shown to catch the thing it watches (a monitor that cannot fire proves nothing);
+#   (2)  the machine comes up in the simulator the way the operator brings it up;
+#   (3)  a full air run of 2 boards x 6 parts completes with no drag, no crash and nothing closer to the board than hover, never sleeps,
+#        never runs more than 8 ops in a tick, sends no vacuum, no feeder stroke, no pump and none of the forbidden frames, and leaves the net
+#        R of every nozzle at zero; the same with the head's z,<p>,s reports on; the journal and the checkpoint say what happened;
+#   (4)  every fault is injected at three places in a run (before the first op, before a pick descent, before the place move of a part whose
+#        R is turned) and ends 'stopped' with its code, the board frames BEFORE the ZMC's RAPIDSTOP(2), nothing sent after the stop, every
+#        feeder at rest, and a checkpoint that agrees with the physical R;
+#   (5)  negative tests: a Z model faster than the lift IS caught by the drag monitor, and a wrong nozzle offset IS caught at the pocket;
+#   (6)  what the executor cannot see: a datagram lost on the way, and a gantry board that restarted in air mode;
+#   (7)  the status block makes no ZMC call during a run;
+#   (8)  a restart mid-run loads the run as 'interrupted' and sends nothing;
+#   (9)  the refusals of Start-Run, the preflight's code for each condition, and the pause / resume / abandon API;
+#  (10)  a STOP or a lost ZMC while paused ends the run stopped; nothing resumes by itself.
+#
+# The STOP-at-every-op sweeps and the pause-at-every-op sweeps are in scripts/test_cycle_sweeps.ps1 (same simulator, a file of their own so
+# that each stays inside the runner's time limit); the guards of the review rounds (exact frames, holds and bounds, restart states, limit
+# and R counts, the run block in a STOP's answer, the unreadable checkpoint) are in scripts/test_cycle_guards.ps1.
+#
+# WARNING This is the AUTHOR'S MODEL of the machine, built from the same reading of the documents as the server. A green run says the
+# executor does what it is written to do against that model; it measures nothing about the real machine. The standing residuals are
+# unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit (the soft limits live only in the server); racking (Y1 against Y2) is undetected on the
+# machine; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs; and the effect of 106r on a Z lift is
+# unproven. Not verified here: Windows PowerShell 5.1, and anything on the machine. The first real run happens only with hamed present and
+# a hand on the E-stop.
+#
+#   pwsh -NoProfile -File scripts/test_cycle_sim.ps1
+#   (on the machine PC: powershell.exe -NoProfile -File scripts\test_cycle_sim.ps1 - it opens no socket and contacts no address)
+param([string]$Root = (Join-Path $PSScriptRoot ".."))
+$ErrorActionPreference = 'Stop'
+# The operator's culture: no number the executor formats or parses may depend on it.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fa-IR')
+[System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo('fa-IR')
+
+$fails = 0
+$total = 0
+function Check([bool]$ok, [string]$what) {
+    $script:total++
+    if ($ok) { "PASS $what" } else { "FAIL $what"; $script:fails++ }
+}
+# A check that lists what was wrong when it fails.
+function Get-SinceMark([int]$mark) { return ([MachineSim]::Timeline.Count - $mark) }
+function Check-Clean($problems, [string]$what) {
+    $list = @($problems | Where-Object { $null -ne $_ -and [string]$_ -ne "" })
+    if ($list.Count -eq 0) { Check $true $what } else { Check $false ($what + " - " + ($list -join " | ")) }
+}
+
+. (Join-Path $PSScriptRoot 'lib/load_server.ps1')
+$srv = Open-ServerSource -Root $Root
+# Board addresses that are not on this network (TEST-NET-1) and the ZMC's loopback: nothing is ever contacted, the simulator replaces every sender.
+$HeadIp = "192.0.2.2"; $GantryIp = "192.0.2.1"; $ZmcIp = "127.0.0.1"; $controllerConnected = $true
+. ([scriptblock]::Create((Get-ServerFunctionText $srv)))
+$simDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cyclesim-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $simDir | Out-Null
+. (Join-Path $PSScriptRoot 'sim/machine_sim.ps1')
+
+# =====================================================================================================================
+# (0) The files
+# =====================================================================================================================
+$cyclePath = Join-Path $Root "cycle.ps1"
+$simPath = Join-Path $PSScriptRoot "sim/machine_sim.ps1"
+$cycleText = [System.IO.File]::ReadAllText((Resolve-Path -LiteralPath $cyclePath).Path, [System.Text.Encoding]::UTF8)
+$marker = "# === RUN EXECUTOR BEGIN"
+$mi = $cycleText.IndexOf($marker)
+Check ($mi -gt 0 -and $cycleText.IndexOf($marker, $mi + 1) -lt 0) "(0) cycle.ps1 has the executor marker once"
+$execText = $cycleText.Substring($mi)
+$tokens = $null; $perr = $null
+$execAst = [System.Management.Automation.Language.Parser]::ParseInput($execText, [ref]$tokens, [ref]$perr)
+Check (@($perr).Count -eq 0) "(0) the executor's code parses clean"
+$simBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $simPath).Path)
+$cycleBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $cyclePath).Path)
+Check ($simBytes.Length -gt 3 -and $simBytes[0] -eq 0xEF -and $simBytes[1] -eq 0xBB -and $simBytes[2] -eq 0xBF) "(0) machine_sim.ps1 is UTF-8 with a BOM"
+Check (-not ($simBytes -contains 13)) "(0) machine_sim.ps1 has LF line ends"
+Check (-not ($cycleBytes -contains 13)) "(0) cycle.ps1 has LF line ends"
+$simNonAscii = 0
+for ($i = 3; $i -lt $simBytes.Length; $i++) { if ($simBytes[$i] -gt 127) { $simNonAscii++ } }
+Check ($simNonAscii -eq 0) "(0) machine_sim.ps1 is plain ASCII after its BOM (Windows PowerShell 5.1 reads a BOM file as UTF-8)"
+$simErr = $null; $simTok = $null
+$simAst = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path -LiteralPath $simPath).Path, [ref]$simTok, [ref]$simErr)
+Check (@($simErr).Count -eq 0) "(0) machine_sim.ps1 parses clean"
+
+# The model's C# must compile as C# 5 (Windows PowerShell 5.1's compiler): no C# 6 and later constructs.
+$cs = [string]$script:MachineSimSource
+# Strings and comments are taken out first: a regular expression inside a string literal is not a C# construct.
+$csCode = [regex]::Replace($cs, '"(?:[^"\\\r\n]|\\.)*"', '""')
+$csCode = [regex]::Replace($csCode, '//[^\r\n]*', '')
+$csRules = @(
+    @{ re = '\?\.'; what = 'the null-conditional operator (?.)' }
+    @{ re = '\$"'; what = 'an interpolated string ($"")' }
+    @{ re = 'nameof\s*\('; what = 'nameof' }
+    @{ re = '\)\s*=>\s*[^{\s]'; what = 'an expression-bodied member or lambda body without braces after a parameter list' }
+    @{ re = '\{\s*get;\s*(set;)?\s*\}\s*='; what = 'an auto-property initializer' }
+    @{ re = '\bis\s+[A-Za-z_][A-Za-z0-9_<>]*\s+[a-z_][A-Za-z0-9_]*\s*[)&|]'; what = 'a pattern-matching "is Type name"' }
+    @{ re = '\bthrow\s+[^;]*\?\?'; what = 'a throw expression' }
+    @{ re = '\?\['; what = 'the null-conditional index (?[])' }
+    @{ re = '\bdefault\s*\)'; what = 'a bare default literal' }
+    @{ re = '\bvar\s*\('; what = 'a deconstruction' }
+)
+foreach ($rule in $csRules) { Check (-not [regex]::IsMatch($csCode, $rule.re)) ("(0) the model's C# uses no " + $rule.what) }
+$outDecl = @($csCode -split "`n" | Where-Object { $_ -match '\bout\s+(var|int|long|double|float|string|bool|char)\s+\w+' -and $_ -notmatch '\b(static|public|private|protected|internal)\b' })
+Check ($outDecl.Count -eq 0) "(0) the model's C# declares no out variable in a call (only in method signatures)"
+Check ($cs.Contains('using System;')) "(0) the model's C# is a plain compilation unit (using System)"
+
+# What the executor may call. Its commands, from the AST (comments are not code).
+$cmdNames = @{}
+foreach ($c in $execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+    $nm = $c.GetCommandName()
+    if ($null -ne $nm) { $cmdNames[$nm] = $true }
+}
+$hardware = @('Start-GantryMoveTo', 'Move-NozzleZ', 'Move-NozzleR', 'Invoke-Stop')
+$denied = @('Send-Head-Udp', 'Send-Gantry-Udp', 'Send-VacuumFrame', 'Send-SentinelFrame', 'Send-StopFrame', 'Zmc-Exec', 'Start-Sleep', 'Invoke-Arm', 'Invoke-HeadInit', 'Set-Datum',
+            'Disable-Drives', 'Enter-SafeState', 'Invoke-SoftwareStop', 'Set-NozzleVacuum', 'Start-BlowPair', 'End-BlowPair', 'Add-FeederStroke', 'Add-CycleFeederStroke',
+            'Invoke-WebRequest', 'Invoke-RestMethod', 'Test-Connection', 'Set-Content', 'Add-Content', 'Out-File', 'Remove-Item', 'Invoke-Expression', 'Start-Process',
+            'Invoke-GantryMoveCommand', 'Cancel-GantryAxis', 'Set-GantryProfileChecked', 'Move-GantryAxis')
+$hit = @()
+foreach ($d in $denied) { if ($cmdNames.ContainsKey($d)) { $hit += $d } }
+Check ($hit.Count -eq 0) ("(0) the executor calls no sender, sleep, stop-core internal, vacuum, feeder or file command: " + ($hit -join ", "))
+$sendLike = @($cmdNames.Keys | Where-Object { $_ -like 'Send-*' -or $_ -like 'Zmc-*' -or $_ -like '*Udp*' })
+Check ($sendLike.Count -eq 0) ("(0) the executor calls nothing named Send-*, Zmc-* or *Udp*: " + ($sendLike -join ", "))
+# Nothing in this build starts or steers a run: the server, its routes and its start-up code never call the executor's entry points (the
+# run routes are plan step 19), and the page has no run route to call.
+$srvErr = $null; $srvTok = $null
+$srvAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'webui-server.ps1'), [ref]$srvTok, [ref]$srvErr)
+$entryPoints = @('Start-Run', 'Resume-Run', 'Request-Pause', 'Abandon-Run')
+$srvCalls = @($srvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $null -ne $_ -and $entryPoints -contains $_ })
+Check ($srvCalls.Count -eq 0) ("(0) webui-server.ps1 never calls Start-Run, Resume-Run, Request-Pause or Abandon-Run: no route, no start-up code and no tick starts or steers a run (" + ($srvCalls -join ", ") + ")")
+$srvRaw = [System.IO.File]::ReadAllText((Join-Path $Root 'webui-server.ps1'))
+$pageRaw = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '../webui/index.html'))
+Check (-not [regex]::IsMatch($srvRaw, '/api/run/(start|pause|resume|abandon|status)') -and -not [regex]::IsMatch($pageRaw, '/api/run/(start|pause|resume|abandon|status)')) "(0) neither the server nor the page has a run route yet (only /api/run/check): step 19 adds them"
+$reach = @($hardware | Where-Object { $cmdNames.ContainsKey($_) })
+Check ($reach.Count -eq 4) ("(0) the executor reaches hardware only through Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR and Invoke-Stop (found " + ($reach -join ", ") + ")")
+$types = @($execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.TypeExpressionAst] }, $true) | ForEach-Object { $_.TypeName.FullName })
+$netTypes = @($types | Where-Object { $_ -match 'Net\.|Socket|Ping|IO\.Ports' })
+Check ($netTypes.Count -eq 0) ("(0) the executor names no network, socket or serial type: " + ($netTypes -join ", "))
+$strings = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -or $_.Kind -eq 'StringExpandable' } | ForEach-Object { [string]$_.Value })
+$forbiddenFrames = @('10185q', '10186k', '10187q', '101r', '10188k', '1025q', '102w')
+$badStr = @($strings | Where-Object { $forbiddenFrames -contains $_.Trim() -or $_ -match '^(00|01|10)[0-9-]+[A-Za-z]$' })
+Check ($badStr.Count -eq 0) ("(0) no string of the executor's code is a board frame: " + ($badStr -join ", "))
+# The forbidden frames are named where the header says they are never sent, and in no line of code.
+$codeLines = @($execText -split "`n" | Where-Object { $_.TrimStart() -notmatch '^#' })
+$frameInCode = @($codeLines | Where-Object { $line = $_; @($forbiddenFrames | Where-Object { $line -match [regex]::Escape($_) }).Count -gt 0 })
+Check ($frameInCode.Count -eq 0) "(0) none of the frames the cycle never sends appears in a line of the executor's code"
+Check ($execText -match '10185q' -and $execText -match '1025q' -and $execText -match '102w') "(0) the executor's header names the frames the cycle never sends"
+
+# Every safety-relevant comment block restates the standing residuals (CLAUDE.md: a warning is never softened or dropped).
+function Get-LeadingComment([string]$text, [string]$fn) {
+    $m = [regex]::Match($text, '(?m)^function ' + [regex]::Escape($fn) + '\b')
+    if (-not $m.Success) { return $null }
+    $lines = $text.Substring(0, $m.Index).Split("`n")
+    $keep = New-Object System.Collections.ArrayList
+    for ($i = $lines.Count - 2; $i -ge 0; $i--) {
+        if ($lines[$i].TrimStart().StartsWith('#')) { [void]$keep.Insert(0, $lines[$i]) } else { break }
+    }
+    return [regex]::Replace(($keep -join "`n"), '\s*\n\s*#\s*', ' ')
+}
+$headerComment = [regex]::Replace($execText.Substring(0, $execText.IndexOf('function Get-RunExecLimits')), '\s*\n#\s*', ' ')
+$residualRules = @(
+    @{ re = 'single-channel'; what = 'the single-channel E-stop that needs a person' }
+    @{ re = '\bEDM\b|external device monitoring'; what = 'no external device monitoring (EDM)' }
+    @{ re = 'guard interlock'; what = 'no guard interlock' }
+    @{ re = 'travel limit'; what = 'no controller- or drive-enforced travel limit' }
+    @{ re = '[Rr]acking'; what = 'racking undetected' }
+    @{ re = 'acknowledge'; what = 'the vendor boards acknowledge nothing' }
+    @{ re = '106r'; what = 'the effect of 106r on a Z lift is unproven' }
+)
+foreach ($rule in $residualRules) { Check ($headerComment -match $rule.re) ("(0) the executor's header restates " + $rule.what) }
+foreach ($fn in @('Get-RunPreflightProblem', 'Get-RunWatchProblem', 'Invoke-RunOp', 'Stop-ActiveRun', 'Start-Run', 'Resume-Run')) {
+    $blk = Get-LeadingComment $execText $fn
+    $missing = @()
+    if ($null -eq $blk) { $missing = @('the function') }
+    else { foreach ($rule in $residualRules) { if ($blk -notmatch $rule.re) { $missing += $rule.what } } }
+    Check ($missing.Count -eq 0) ("(0) the comment block of " + $fn + " restates the standing residuals" + $(if ($missing.Count -gt 0) { " - missing: " + ($missing -join "; ") } else { "" }))
+}
+$simAll = [System.Text.Encoding]::UTF8.GetString($simBytes, 3, $simBytes.Length - 3)
+$simHeader = [regex]::Replace($simAll.Substring(0, $simAll.IndexOf('$script:MachineSimSource')), '\s*\n#\s*', ' ')
+foreach ($rule in $residualRules) { Check ($simHeader -match $rule.re) ("(0) the simulator's header restates " + $rule.what) }
+
+# The codes the executor can raise are the codes it lists, and nothing else (the page's table and the journal are keyed by them).
+$codes = Get-RunFaultCodes
+$raised = @{}
+foreach ($m in [regex]::Matches($execText, "Stop-RunFault\s+\`$r\s+'([a-z_]+)'")) { $raised[$m.Groups[1].Value] = $true }
+foreach ($m in [regex]::Matches($execText, "\`$fc\s*=\s*'([a-z_]+)'")) { $raised[$m.Groups[1].Value] = $true }
+foreach ($m in [regex]::Matches($execText, "New-RunRefusal\s+\(?'([a-z_]+)'")) { $raised[$m.Groups[1].Value] = $true }
+$unlisted = @($raised.Keys | Where-Object { @($codes.faults) -cnotcontains $_ -and @($codes.refusals) -cnotcontains $_ -and $_ -cne 'abandoned' })
+Check ($unlisted.Count -eq 0) ("(0) every code the executor raises is in Get-RunFaultCodes: " + ($unlisted -join ", "))
+Check ((@($codes.faults) | Sort-Object -Unique).Count -eq @($codes.faults).Count -and (@($codes.refusals) | Sort-Object -Unique).Count -eq @($codes.refusals).Count) "(0) the code lists have no duplicates"
+Check (@($codes.faults | Where-Object { $codes.refusals -contains $_ }).Count -eq 0) "(0) no code is both a fault and a refusal"
+$declaredNever = @($codes.faults | Where-Object { -not $raised.ContainsKey($_) -and $execText -notmatch ("'" + $_ + "'") })
+Check ($declaredNever.Count -eq 0) ("(0) every listed fault code appears in the executor's code: " + ($declaredNever -join ", "))
+Check (-not (@($codes.faults) -contains 'program_mismatch')) "(0) the fault list holds no code nothing raises (program_mismatch was removed)"
+
+# =====================================================================================================================
+# (1) The monitors FIRE
+# =====================================================================================================================
+$cfgBoardX = 160.0; $cfgBoardY = 150.0
+Reset-SimWorld
+$null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(-5000)"
+Advance-Sim 2000
+Check ([MachineSim]::ViolationCount('move_drives_off') -eq 0) "(1) a MOVE with the drives on is not a violation"
+
+Reset-SimWorld
+[MachineSim]::Wdog = $false
+$null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(-5000)"
+Check ([MachineSim]::ViolationCount('move_drives_off') -eq 1) "(1) the monitor sees a MOVE with the drives off (WDOG=0)"
+
+Reset-SimWorld
+$null = Zmc-Exec "BASE(1)"; $null = Zmc-Exec "MOVE(900000)"
+Advance-Sim 12000
+Check ([MachineSim]::ViolationCount('end_stop') -ge 1) "(1) the monitor sees the gantry driven past the end of the machine"
+
+Reset-SimWorld
+$null = Zmc-Exec "BASE(2)"; $null = Zmc-Exec "MOVE(20000)"
+Check ([MachineSim]::ViolationCount('y2_moved_alone') -ge 1) "(1) the monitor sees a MOVE on Y2 while it follows Y1"
+
+# A nozzle that goes down over the bed, away from every pocket.
+Reset-SimWorld
+$null = [MachineSim]::HeadSend("00-1500A")
+Advance-Sim 3000
+Check ([MachineSim]::ViolationCount('descent_off_target') -ge 1) "(1) the monitor sees a nozzle go below clear away from a pocket and a place point"
+Check ([MachineSim]::ViolationCount('crash') -ge 1) "(1) the monitor sees a nozzle deeper than the bed under it"
+
+# A nozzle down while the gantry moves.
+Reset-SimWorld
+$null = [MachineSim]::HeadSend("00-1500A")
+Advance-Sim 3000
+$null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(-20000)"
+Advance-Sim 500
+Check ([MachineSim]::ViolationCount('drag') -ge 1) "(1) the monitor sees a nozzle dragged across the bed (down while the gantry moves)"
+
+# A Z-down datagram while the gantry moves.
+Reset-SimWorld
+$null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(-150000)"
+Advance-Sim 100
+Check ([MachineSim]::GantryMoving()) "(1) fixture: the gantry is still moving 100 ms into a 300 mm move"
+$null = [MachineSim]::HeadSend("00-500A")
+Check ([MachineSim]::ViolationCount('z_down_moving') -ge 1) "(1) the monitor sees a Z-down datagram reach the head board while the gantry moves"
+
+# Closer to a surface than hover: over the board plane, 7 mm below home where the surface is at about 10.4 mm (hover 5 mm).
+Reset-SimWorld
+$null = Start-GantryMoveTo 160.0 150.0
+$ok = Invoke-SimUntil { $null -eq $script:gantryTarget } 200
+Check $ok "(1) the gantry arrives over the board (fixture)"
+$null = [MachineSim]::HeadSend("00-800A")
+Advance-Sim 3000
+Check ([MachineSim]::ViolationCount('below_hover') -ge 1 -and [MachineSim]::ViolationCount('crash') -eq 0) "(1) the monitor sees a nozzle closer to the board than hover (and no crash)"
+
+# A frame after the stop.
+Reset-SimWorld
+$null = [MachineSim]::HeadSend("106r")
+$null = [MachineSim]::HeadSend("00500a")
+$null = [MachineSim]::GantrySend("10188q")
+$null = [MachineSim]::GantrySend("0105q")
+$null = [MachineSim]::HeadSend("0011k")
+Check ([MachineSim]::ViolationCount('after_stop') -ge 4) "(1) the monitor sees an R frame, a pump switch, a feeder pulse and a valve opened after a stop frame"
+Reset-SimWorld
+$null = Zmc-Exec "RAPIDSTOP(2)"
+$null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(-1000)"
+Check ([MachineSim]::ViolationCount('after_stop') -ge 1) "(1) the monitor sees a MOVE after a stop"
+
+# The frames the cycle never sends.
+Reset-SimWorld
+foreach ($f in $forbiddenFrames) { $null = [MachineSim]::HeadSend($f) }
+foreach ($f in $forbiddenFrames) { $null = [MachineSim]::GantrySend($f) }
+Check ([MachineSim]::Forbidden.Count -eq 14) "(1) the monitor sees each of the seven forbidden frames on each board"
+
+# A feeder left energised, and the physical R.
+Reset-SimWorld
+$null = [MachineSim]::GantrySend("0103q")
+Check (@([MachineSim]::LeftOn()).Count -eq 1) "(1) a feeder energised and not released is seen"
+$null = [MachineSim]::GantrySend("0103k")
+Check (@([MachineSim]::LeftOn()).Count -eq 0) "(1) a feeder released is not"
+Reset-SimWorld
+$null = [MachineSim]::HeadSend("001778a")
+Check ((Get-SimNetR) -eq 1778) "(1) the model counts the R steps a lift was turned by"
+
+# The second door's frames reach the model through the senders, and the stop core's go first.
+Reset-SimWorld
+$mark = [MachineSim]::Mark()
+Invoke-SimDoorStop 'self-test'
+$f = Get-SimStopFrames $mark
+Check ($f.head106 -ge 0 -and $f.gantry101n -ge 0 -and $f.gantry102n -ge 0 -and $f.gantry106 -ge 0) "(1) the second stop door's frames reach both boards in the model"
+Check ($f.rapid -lt 0) "(1) the second door itself sends nothing to the ZMC (the main thread's stop core does)"
+Invoke-SimTicks 2
+$f = Get-SimStopFrames $mark
+Check ($f.rapid -gt $f.head106 -and $f.rapid -gt $f.gantry106) "(1) the main thread's stop then sends RAPIDSTOP(2) after the door's board frames"
+
+# =====================================================================================================================
+# (2) The machine comes up
+# =====================================================================================================================
+Reset-SimWorld
+Check ([bool]$machineState.armed -and [bool]$machineState.gantry_enabled -and [bool]$machineState.datum_set) "(2) the simulated machine is armed, enabled and has a datum"
+Check ([MachineSim]::Wdog -and [MachineSim]::Link) "(2) the drives are enabled in the model and Y2 follows Y1"
+Check ([bool]$machineState.z_homed -and @($machineState.z_unhomed).Count -eq 0) "(2) every nozzle is homed after the head reset"
+Check ([double](Get-MonoMs) -gt 100000.0 -and $script:simTicks -ge 20) "(2) the clock is the model's and the warm-up ticked"
+Check ((Get-SimViolations).Count -eq 0 -and $script:simFaults.Count -eq 0 -and $script:simJournal.Count -eq 0) "(2) the bring-up left no violation, no fault and no journal line in the scenario's record"
+$pre = Get-RunPreflightProblem @(1, 2, 3, 4) $false
+Check ($null -eq $pre) "(2) the preflight finds nothing wrong with the idle simulated machine"
+
+# =====================================================================================================================
+# (3) A full air run
+# =====================================================================================================================
+function Get-Hex64([string]$path) { return (Get-RunFileSha256 $path) }
+
+Reset-SimWorld
+$plan = New-SimPlan 2 6 4 $false 'air' 'off'
+$mark = [MachineSim]::Mark()
+$res = Start-SimRun $plan
+Check ($res.ok -and [string]$script:run.state -ceq 'running' -and [int]$script:run.total -eq 12) "(3) Start-Run starts a 2 x 6 air run: 12 placements"
+Check ((Get-SinceMark $mark) -eq 0) "(3) Start-Run sends nothing: the first op is issued by the next tick"
+Check ((Test-RunActive) -and [bool]$script:runActive) "(3) the server's busy flag is set"
+Check ($null -ne $machineState.run -and [string]$machineState.run.state -ceq 'running') "(3) the machine state carries the run block"
+$sleeps0 = $script:simSleeps
+$opsMax = 0
+$ticksRun = 0
+$sw = [System.Diagnostics.Stopwatch]::StartNew()
+while ($ticksRun -lt 3000 -and (Test-RunStateActive ([string]$script:run.state))) {
+    $before = [int]$script:run.op_seq
+    Invoke-SimTick
+    $ticksRun++
+    $d = [int]$script:run.op_seq - $before
+    if ($d -gt $opsMax) { $opsMax = $d }
+}
+Invoke-SimTicks 2
+"note: the 2 x 6 run took $ticksRun ticks, $([int]($sw.ElapsedMilliseconds)) ms of wall time, $([int]([MachineSim]::Now - 100000.0)) ms on the model's clock"
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 12) "(3) the 2 x 6 air run completes: 12 of 12"
+Check ($script:simFaults.Count -eq 0) ("(3) the run raised no tick fault and no exception: " + ($script:simFaults -join " | "))
+Check ((Get-SimViolations).Count -eq 0) ("(3) the monitors saw nothing: no drag, no crash, nothing below hover, no frame after a stop: " + ((Get-SimViolations) -join " | "))
+Check ([MachineSim]::MinAirMm -ge ([MachineSim]::HoverMm - [MachineSim]::HoverSlackMm) -and [MachineSim]::MinAirMm -le ([MachineSim]::HoverMm + 0.5)) ("(3) the nozzles came down to hover and no closer (the least air under a tip was " + [Math]::Round([MachineSim]::MinAirMm, 2) + " mm, hover is " + [MachineSim]::HoverMm + " mm)")
+Check ($opsMax -le 8 -and $opsMax -ge 1) "(3) no tick ran more than 8 ops ($opsMax)"
+Check ($script:simSleeps -eq $sleeps0) "(3) the run never slept (the executor waits on deadlines, a completed run makes no Start-Sleep)"
+Check ((Get-SimNetR) -eq 0) "(3) every nozzle ends with zero net R: what the run turned it turned back"
+Check ([MachineSim]::VacuumOpens -eq 0 -and [MachineSim]::BlowOpens -eq 0 -and [MachineSim]::ValveFrames -eq 0) "(3) no valve frame of any kind was sent (no vacuum, no blow)"
+$qs = 0; for ($i = 1; $i -le 80; $i++) { $qs += [int][MachineSim]::FeederQs[$i] + [int][MachineSim]::Strokes[$i] }
+Check ($qs -eq 0 -and @([MachineSim]::LeftOn()).Count -eq 0) "(3) no feeder was energised and none is left on"
+Check ([MachineSim]::PumpFrames -eq 0) "(3) the pump was not switched"
+Check ([MachineSim]::Forbidden.Count -eq 0) ("(3) none of 10185q, 10186k, 10187q, 101r, 10188k, 1025q or 102w was sent: " + ([MachineSim]::Forbidden -join ", "))
+Check ([MachineSim]::GantryFrames -eq 0) "(3) the gantry board received no datagram at all in air mode"
+Check ([MachineSim]::ZDownCmds -eq 24 -and [MachineSim]::ZUpCmds -ge 24) ("(3) 24 Z-down commands (a pick and a place for each of 12 parts), ups " + [MachineSim]::ZUpCmds + " (the head reset's are counted)")
+$rowsWithR = 0
+foreach ($k in $script:run.rows.Keys) { if ($null -ne $script:run.rows[$k].r_delta_deg -and [Math]::Abs([double]$script:run.rows[$k].r_delta_deg) -gt 0.0001) { $rowsWithR++ } }
+Check ($rowsWithR -gt 0 -and [MachineSim]::RCmds -eq (2 * $rowsWithR)) ("(3) R was turned and turned back for each of the $rowsWithR parts that need it: " + [MachineSim]::RCmds + " R datagrams")
+Check ([MachineSim]::StopMismatches.Count -eq 0) "(3) the run made no stop"
+Check ([bool]$machineState.armed -and [bool]$machineState.gantry_enabled -and [bool]$machineState.datum_set -and [MachineSim]::Wdog) "(3) the machine is still armed, enabled and homed after the run: the operator disarms"
+Check (-not (Test-RunActive)) "(3) the busy flag is clear after the run"
+$sr = Get-RunStatus
+Check ([string]$sr.state -ceq 'completed' -and [int]$sr.done -eq 12 -and [int]$sr.total -eq 12 -and $null -ne $sr.ms_per_part -and [int]$sr.ms_per_part -gt 0) "(3) the status block says completed, 12 of 12, with a time per part"
+Check ([string]$sr.beliefs.z_height -ceq 'timed_model' -and [string]$sr.beliefs.r_angle -ceq 'open_loop' -and [string]$sr.beliefs.vacuum -ceq 'not_switched' -and [string]$sr.beliefs.feeders -ceq 'not_stroked' -and [string]$sr.beliefs.part_check -ceq 'off') "(3) the status block labels what is a belief: Z timed, R open loop, no vacuum, no feeder stroke, part check off"
+$starts = @(Get-SimJournal 'run.start')
+$ends = @(Get-SimJournal 'run.end')
+$places = @(Get-SimJournal 'cycle.place')
+Check ($starts.Count -eq 1 -and $ends.Count -eq 1 -and $places.Count -eq 12) "(3) the journal holds one run.start, 12 cycle.place and one run.end"
+Check (@($script:simJournal | Where-Object { $_.kind -notin @('run.start', 'cycle.place', 'run.end') }).Count -eq 0) "(3) nothing else was journaled during the run: no per-tick events"
+Check ([string]$starts[0].data.mode -ceq 'air' -and [string]$starts[0].data.kind -ceq 'route_test' -and [int]$starts[0].data.placements -eq 12 -and [int]$starts[0].data.batches -eq 4) "(3) run.start names the mode, the kind (route_test), 12 placements and 4 batches"
+Check ([string]$starts[0].data.plan_sha256 -match '^[0-9a-f]{64}$' -and [string]$starts[0].data.plan_sha256 -ceq [string]$script:run.plan_sha256) "(3) run.start carries the plan's sha256"
+Check ([string]$starts[0].data.files.feeders_sha256 -ceq (Get-Hex64 $script:feedersFile) -and [string]$starts[0].data.files.cycle_sha256 -ceq (Get-Hex64 $script:cycleFile) -and [string]$starts[0].data.files.calibration_sha256 -ceq (Get-Hex64 $script:calibFile) -and ([string]$starts[0].data.files.cycle_sha256).Length -eq 64) "(3) run.start carries the sha256 of feeders.json, cycle.json and nozzle-calibration.json"
+Check ([string]$starts[0].data.settings.part_check -ceq 'off' -and [int]$starts[0].data.settings.batch -eq 4 -and -not [bool]$starts[0].data.settings.pause_each) "(3) run.start carries the settings, the part check off among them"
+Check ([string]$starts[0].data.datum_id -ceq 'D1') "(3) run.start names the datum it ran in"
+Check ([string]$ends[0].data.end_state -ceq 'completed' -and [int]$ends[0].data.done -eq 12 -and [int]$ends[0].data.total -eq 12 -and [int]$ends[0].data.move_ms -gt 0 -and [int]$ends[0].data.z_ms -gt 0 -and [int]$ends[0].data.r_ms -gt 0 -and @($ends[0].data.r_open).Count -eq 0) "(3) run.end says completed 12 of 12 with the move, Z and R timers and nothing left turned"
+Check (@($places | Where-Object { [bool]$_.data.picked }).Count -eq 0 -and @($places | ForEach-Object { [int]$_.data.idx } | Sort-Object -Unique).Count -eq 12) "(3) each of the 12 cycle.place events is a different placement and none says a part was picked"
+$st = Read-SimRunState
+Check ($null -ne $st -and [string]$st.state -ceq 'completed' -and [int]$st.done -eq 12 -and [int]$st.total -eq 12 -and [string]$st.plan_sha256 -ceq [string]$script:run.plan_sha256 -and [int]$st.version -eq 1) "(3) run-state.json says completed 12 of 12 with the plan's hash"
+$rp = $null
+try { $rp = [System.IO.File]::ReadAllText($script:runPlanFile, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { $rp = $null }
+Check ($null -ne $rp -and [string]$rp.run_uid -ceq [string]$plan.run_uid -and @($rp.plan.placements).Count -eq 12) "(3) run-plan.json holds the plan that ran"
+Check (-not (Test-Path -LiteralPath ($script:runStateFile + ".tmp")) -and (Test-Path -LiteralPath ($script:runStateFile + ".bak"))) "(3) run-state.json was written atomically (no leftover temp file, the previous one kept as .bak)"
+
+# The same plan again, from the same world: the model is deterministic.
+$timeline1 = [MachineSim]::Timeline.Count
+Reset-SimWorld
+$null = Start-SimRun $plan
+$null = Wait-SimRunEnd 3000
+Check ([MachineSim]::Timeline.Count -eq $timeline1 -and [string]$script:run.state -ceq 'completed') "(3) the same plan in a fresh world gives the same number of commands (the model is deterministic)"
+
+# With the head's z,<p>,s reports on: the listener queue fills with them and the run is undisturbed.
+Reset-SimWorld @{ zReports = $true }
+$null = Start-SimRun (New-SimPlan 1 3 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+$headReports = [long]$script:boardRx.stats['head'].n
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 3 -and $headReports -gt 3 -and (Get-SimViolations).Count -eq 0 -and $script:simFaults.Count -eq 0) "(3) with the head board's z,<p>,s reports on, a run completes undisturbed ($headReports head reports heard)"
+
+# A plan of one board with a batch of one: every placement is its own batch (the preflight runs between them).
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 4 1 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 4 -and [int]$script:run.batch_count -eq 4 -and (Get-SimViolations).Count -eq 0) "(3) four batches of one part complete (the preflight runs before each batch)"
+# Part 0 needs no R turn: its 15 ops are the minimum, and a part with R is 17.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([int]$script:run.op_seq -eq 32) ("(3) a 1 x 2 plan (one part without R, one with) takes 15 + 17 = 32 ops (took " + [int]$script:run.op_seq + ")")
+
+# The per-tick bound, proven on ops that finish at once. A real plan cannot show it: its waits end each tick's work long before eight ops
+# have been issued. So the run's first batch is replaced by thirty boundary ops that pause nothing, and the tick steps them: no more
+# than max_ops_per_step (8) per tick, and no more than step_budget_ms (5 ms of the model's clock, advanced 3 ms by the test's seam after
+# each op) per tick. The ops send nothing. The mutation "max_ops_per_step = 1000" is what this catches.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$synthOps = New-Object System.Collections.ArrayList
+for ($i = 0; $i -lt 30; $i++) { [void]$synthOps.Add(@{ k = 'boundary'; n = 0; ref = 'S'; feeder = 0; label = 'synthetic'; each = $false; last = $false }) }
+$script:run.ops = $synthOps
+$script:run.op_i = 0
+$script:run.op_seq = 0
+$mark = [MachineSim]::Mark()
+Invoke-SimTick
+Check ([int]$script:run.op_seq -eq 8 -and [int]$script:run.op_i -eq 8) ("(3) one tick issues at most 8 ops when each finishes at once (issued " + [int]$script:run.op_seq + ")")
+Invoke-SimTick
+Check ([int]$script:run.op_seq -eq 16) ("(3) the next tick issues 8 more (op " + [int]$script:run.op_seq + ")")
+$script:runOpHook = { param($r, $op) Advance-Sim 3.0 }
+Invoke-SimTick
+$script:runOpHook = $null
+Check ([int]$script:run.op_seq -eq 18) ("(3) with 3 ms spent per op, one tick stops at the 5 ms budget after 2 ops (op " + [int]$script:run.op_seq + ")")
+Check ((Get-SinceMark $mark) -eq 0 -and [string]$script:run.state -ceq 'running') "(3) the synthetic ops sent nothing and the run is still running"
+
+# =====================================================================================================================
+# (4) Faults, each injected at three places in a run
+# =====================================================================================================================
+$script:hookFired = 0
+$script:hookKind = ""; $script:hookRef = ""; $script:hookLabel = ""; $script:hookAct = $null
+# Arms the executor's test seam: $act runs once, after the op that makes the NEXT op the given kind (of the given placement and phase).
+function Set-HookBeforeOp([string]$kind, [string]$ref, [string]$label, [scriptblock]$act) {
+    $script:hookKind = $kind; $script:hookRef = $ref; $script:hookLabel = $label; $script:hookAct = $act; $script:hookFired = 0
+    $script:runOpHook = {
+        param($r, $op)
+        if ($script:hookFired -gt 0) { return }
+        if ([int]$r.op_i -ge $r.ops.Count) { return }
+        $next = $r.ops[[int]$r.op_i]
+        if ([string]$next.k -ceq $script:hookKind -and ($script:hookRef -eq "" -or [string]$next.ref -ceq $script:hookRef) -and ($script:hookLabel -eq "" -or [string]$next.label -ceq $script:hookLabel)) {
+            $script:hookFired = 1
+            & $script:hookAct $r $next
+        }
+    }
+}
+
+$faults = @(
+    @{ name = 'ZMC lost'; code = 'zmc_not_answering'; cause = @('zmc_not_answering', 'cycle_fault'); zmc = $false; act = { [MachineSim]::DeadAtMs = [MachineSim]::Now } }
+    @{ name = 'ZMC calls throw'; code = 'zmc_not_answering'; cause = @('zmc_not_answering', 'cycle_fault'); zmc = $false; act = { [MachineSim]::DeadMode = 1; [MachineSim]::DeadAtMs = [MachineSim]::Now } }
+    @{ name = 'MOVE refused (rc 4)'; code = 'zmc_move_refused'; cause = 'cycle_fault'; act = { [MachineSim]::RefusePrefix = 'MOVE('; [MachineSim]::RefuseRc = 4 } }
+    @{ name = 'axis alarm'; code = 'axis_alarm'; cause = 'axis_alarm'; act = { [MachineSim]::AlarmAtMs = [MachineSim]::Now; [MachineSim]::AlarmAxis = 1 } }
+    @{ name = 'dropped pulses'; code = 'gantry_off_target'; cause = 'cycle_fault'; act = { [MachineSim]::ShortNext = 2000.0 } }
+    @{ name = 'stalled axis'; code = 'move_timeout'; cause = 'move_timeout'; act = { [MachineSim]::Hang = $true } }
+    @{ name = 'head board restart'; code = 'head_rebooted'; cause = 'cycle_fault'; warm = 6000; act = { [MachineSim]::RebootHead(); Sync-SimReports } }
+    @{ name = 'position stream silent'; code = 'gantry_board_silent'; cause = 'cycle_fault'; positions = @('start', 'pick'); act = { $script:simStreamOn = $false } }
+    @{ name = 'throwing step'; code = 'step_exception'; cause = 'cycle_fault'; positions = @('pick', 'place'); act = { throw "injected failure" } }
+    @{ name = 'armed cleared'; code = 'not_armed'; cause = 'cycle_fault'; act = { $script:machineState.armed = $false } }
+    @{ name = 'gantry_enabled cleared'; code = 'gantry_not_enabled'; cause = 'cycle_fault'; act = { $script:machineState.gantry_enabled = $false } }
+    @{ name = 'datum forgotten'; code = 'datum_lost'; cause = 'cycle_fault'; act = { $script:machineState.datum_set = $false } }
+    @{ name = 'a datum of another source (set by hand at the corner)'; code = 'datum_changed'; cause = 'cycle_fault'; act = { Set-Datum 301.0 200.0 'corner_manual' } }
+    @{ name = 'limit token y+'; code = 'limit_token'; cause = 'cycle_fault'; act = { Send-SimBoardWord 'gantry' 'y+' } }
+    @{ name = 'Z datagram does not leave'; code = 'frame_not_sent'; cause = 'cycle_fault'; positions = @('start', 'pick'); act = { [MachineSim]::HeadSendFails = 1 } }
+    @{ name = 'head board link down'; code = 'frame_not_sent'; cause = 'cycle_fault'; head = $false; positions = @('start', 'pick'); act = { [MachineSim]::HeadLinkDown = $true } }
+    @{ name = 'head board stops answering ping'; code = 'head_unreachable'; cause = 'cycle_fault'; positions = @('start', 'pick'); act = { Set-SimHeadPing $false } }
+    @{ name = 'ZMC program restarted'; code = 'zmc_restarted'; cause = 'zmc_restarted'; act = { [MachineSim]::ProgramRunning = $true } }
+)
+$positions = @(
+    @{ id = 'start'; text = 'before the first op' }
+    @{ id = 'pick'; text = 'before the pick descent of the first part' }
+    @{ id = 'place'; text = 'before the place move of the second part (its R is turned)' }
+)
+$leftDown = @()
+foreach ($f in $faults) {
+    foreach ($pos in $positions) {
+        if ($f.ContainsKey('positions') -and @($f.positions) -notcontains $pos.id) { continue }
+        $o = @{}
+        if ($f.ContainsKey('warm')) { $o.warmMs = $f.warm }
+        Reset-SimWorld $o
+        $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+        $script:runOpHook = $null
+        if ($pos.id -eq 'start') { & $f.act }
+        elseif ($pos.id -eq 'pick') { Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' $f.act }
+        else { Set-HookBeforeOp 'move' 'R1-2' 'move_place' $f.act }
+        $ended = Wait-SimRunEnd 1500
+        $label = "(4) " + $f.name + " " + $pos.text
+        $fired = ($pos.id -eq 'start') -or ($script:hookFired -gt 0)
+        Check ($fired -and $ended -and [string]$script:run.state -ceq 'stopped') ($label + ": the run ends 'stopped' (state " + [string]$script:run.state + ")")
+        Check ([string]$script:run.why.code -ceq [string]$f.code) ($label + ": the code is " + $f.code + " (was " + [string]$script:run.why.code + ")")
+        $lastCause = ""
+        if ($null -ne $script:lastStop) { $lastCause = [string]$script:lastStop.cause }
+        Check (@($f.cause) -ccontains $lastCause) ($label + ": the stop's cause is " + (@($f.cause) -join " or ") + " (was " + $lastCause + ")")
+        $zmcAns = $true; if ($f.ContainsKey('zmc')) { $zmcAns = [bool]$f.zmc }
+        $headAns = $true; if ($f.ContainsKey('head')) { $headAns = [bool]$f.head }
+        Check-Clean (Get-SimStopProblems $zmcAns $headAns) ($label + ": boards before RAPIDSTOP(2), nothing after the stop, feeders at rest, checkpoint agrees with the physical R")
+        Advance-Sim 3000
+        $leftDown += [int][MachineSim]::NozzlesBelow(0.5)
+    }
+}
+"note: after the 4-series stops (106r ignored by the lifts in the model) the number of nozzles physically left down was: " + (($leftDown | Group-Object | Sort-Object Name | ForEach-Object { $_.Count.ToString() + " stops with " + $_.Name }) -join ", ")
+
+# A dead ZMC cannot be told to stop: the attempt is made and the machine is disarmed anyway, and the model shows the residual.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { [MachineSim]::DeadAtMs = [MachineSim]::Now }
+$null = Wait-SimRunEnd 1500
+Check ([MachineSim]::Wdog) "(4) a ZMC that is dead when the stop is sent keeps its drives enabled in the model: the software stop did not reach it (the E-stop is the only stop that does)"
+Check (-not [bool]$machineState.armed -and -not [bool]$machineState.gantry_enabled -and -not [bool]$machineState.datum_set) "(4) the server nevertheless disarms, forgets the datum and clears its drive flag"
+
+# Y1 and Y2 brake on the same figures when the stop comes mid-move (the ZMC's RAPIDSTOP ends the Y2 follow link).
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'wait_gantry' 'R1-2' 'move_place' { Invoke-SimDoorStop 'mid-move' }
+$null = Wait-SimRunEnd 1500
+Check ([MachineSim]::StopMismatches.Count -eq 0 -and [MachineSim]::MaxRackMm -le 0.01) ("(4) a stop in the middle of a move brakes Y1 and Y2 on the same figures: the racking the stop itself could cause is " + [Math]::Round([MachineSim]::MaxRackMm, 3) + " mm")
+Check-Clean (Get-SimStopProblems) "(4) a second-door STOP in the middle of a move is consistent"
+
+# =====================================================================================================================
+# (5) Negative tests: the monitors catch an executor that is wrong
+# =====================================================================================================================
+# The server's timing model believes the lift comes UP in 100 ms + 20 ms/mm. The true lift comes down fast (it reaches the bottom within the
+# model's time) and goes up 6 times slower than the model believes, so when the model says "up" the nozzle is still below clear and the
+# gantry is told to move.
+Reset-SimWorld @{ upFactor = 6.0 }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([MachineSim]::ViolationCount('drag') -ge 1) ("(5) a Z model faster than the true lift IS caught by the drag monitor: " + [MachineSim]::ViolationCount('drag') + " drag violation(s)")
+Check ([string]$script:run.state -ceq 'completed') "(5) and the executor did not notice: it only knows its model (the head board reports no height)"
+Reset-SimWorld @{ trueZ = @(600.0, 120.0) }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ((Get-SimViolations).Count -eq 0 -and [string]$script:run.state -ceq 'completed') ("(5) a lift slower than the model in BOTH directions is harmless in air mode (the nozzle is raised from where it got to, and never reaches the hover depth: the least air under a tip was " + [Math]::Round([MachineSim]::MinAirMm, 1) + " mm): " + ((Get-SimViolations) -join " | "))
+Reset-SimWorld @{ trueZ = @(60.0, 12.0) }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ((Get-SimViolations).Count -eq 0 -and [string]$script:run.state -ceq 'completed') "(5) a lift FASTER than the model is safe: the same plan completes with nothing recorded"
+# The calibrated offset of nozzle 2 is 2 mm short of the true one: the nozzle comes down 2 mm beside the pocket.
+Reset-SimWorld @{ trueOffErr = @{ 2 = @(2.0, 0.0) } }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([MachineSim]::ViolationCount('descent_off_target') -ge 1) "(5) a nozzle offset that is wrong by 2 mm IS caught: the nozzle goes below clear beside the pocket"
+Reset-SimWorld @{ trueOffErr = @{ 2 = @(0.3, -0.2) } }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 3000
+Check ([MachineSim]::ViolationCount('descent_off_target') -eq 0) "(5) an offset error inside the monitor's 0.5 mm tolerance is not a violation"
+
+# =====================================================================================================================
+# (6) What the executor cannot see
+# =====================================================================================================================
+# A datagram lost on the way (UDP, no acknowledgement): the first Z-down frame of the run never arrives, and the run completes.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+[MachineSim]::HeadLossAt = [MachineSim]::HeadSeq + 1
+$null = Wait-SimRunEnd 3000
+$lostN = 0
+foreach ($e in [MachineSim]::Timeline) { if ($e.Link -eq 'head' -and $e.Left -and -not $e.Delivered) { $lostN++ } }
+Check ($lostN -eq 1 -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(6) RESIDUAL: a head datagram lost on the way is invisible to the executor: the run completed 2 of 2 although the first descent never reached the board"
+Check ([MachineSim]::ZMaxSeen[1] -lt [MachineSim]::ClearMm) "(6) the lost datagram is the first pick's descent: nozzle 1 never went below clear in the model (only its place descent above the board happened)"
+
+# A new datum from the home switches is the same physical frame (each Set-Datum makes a new id, the rule of the feeder card's confirm): not a fault.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { $script:machineState.datum_id = 'D9'; $script:machineState.datum_source = 'switch_home' }
+$null = Wait-SimRunEnd 3000
+Check ([string]$script:run.state -ceq 'completed' -and (Get-SimViolations).Count -eq 0) "(6) a new datum from the home switches (a new id, the same physical frame) is not a fault: the run completes"
+
+# The gantry board restarting is not a fault in air mode (nothing of the gantry board's is used): the run goes on.
+Reset-SimWorld @{ warmMs = 6000 }
+# The gantry board's init (the ok-handshake push) ran in this session, 6 s ago, so a link-up word now is outside its window.
+$script:boardInit['gantry'] = @{ started = $true; startMs = ([double](Get-MonoMs) - 6000.0); endMs = ([double](Get-MonoMs) - 5900.0); before = $null }
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'z_down' 'R1-1' 'z_pick' { Send-SimBoardWord 'gantry' 'ok' }
+$null = Wait-SimRunEnd 3000
+Check ([bool]$machineState.gantry_board_restarted) "(6) the gantry board's link-up word outside its init window is noticed (gantry_board_restarted)"
+Check ([string]$script:run.state -ceq 'completed') "(6) in air mode a restarted gantry board does not stop the run (the pick modes will)"
+
+# =====================================================================================================================
+# (7) Status during a run makes no ZMC call
+# =====================================================================================================================
+$ifst = $srv.server.top | ForEach-Object { $_.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath -eq "/api/status"' }, $true) } | Select-Object -First 1
+Check ($null -ne $ifst) "(7) the /api/status route is found in the server"
+$statusBody = $ifst.Clauses[0].Item2.Extent.Text
+$statusBody = $statusBody.Substring(1, $statusBody.Length - 2)
+$script:statusJson = $null
+function Send-Json($obj) { $script:statusJson = ($obj | ConvertTo-Json -Depth 5) }
+$statusFn = [scriptblock]::Create("`$urlPath = '/api/status'`nforeach (`$once in 1) {`n" + $statusBody + "`n}")
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 2 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Check ([string]$script:run.state -ceq 'running') "(7) the run is under way when the status is polled"
+$callsBefore = [MachineSim]::ZmcCalls
+$polls = 0
+for ($i = 0; $i -lt 12; $i++) {
+    $script:lastFullSyncMs = [double](Get-MonoMs) - 5000.0
+    & $statusFn
+    $polls++
+}
+Check ([MachineSim]::ZmcCalls -eq $callsBefore) ("(7) $polls status polls during a run made no ZMC call (snapshot older than 1 s each time)")
+$j = $script:statusJson | ConvertFrom-Json
+Check ([string]$j.run.state -ceq 'running' -and [int]$j.run.total -eq 12 -and $null -ne $j.run.why -and [string]$j.run.mode -ceq 'air' -and $null -ne $j.run.current -and $null -ne $j.run.beliefs -and $null -ne $j.snapshot_age_ms) "(7) the answer carries the run block: state, mode, why, total, done, current, beliefs, warnings"
+Check ([string]$j.run.uid -ceq [string]$script:run.uid -and [int]$j.run.done -ge 0 -and [string]$j.run.beliefs.z_height -ceq 'timed_model') "(7) the run block survives the answer's depth: its uid and its beliefs are readable"
+$null = Wait-SimRunEnd 3000
+$callsBefore = [MachineSim]::ZmcCalls
+$script:lastFullSyncMs = [double](Get-MonoMs) - 5000.0
+& $statusFn
+Check ([MachineSim]::ZmcCalls -gt $callsBefore) "(7) control: with no run active the same poll does take the full sync (it does call the ZMC), so the counter works"
+
+# =====================================================================================================================
+# (8) A restart mid-run
+# =====================================================================================================================
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'move' 'R1-2' 'move_place' { }
+$ok = Invoke-SimUntil { $script:hookFired -gt 0 } 400
+Check $ok "(8) the run reached the second part (fixture)"
+Invoke-SimTicks 1
+$uid = [string]$script:run.uid
+$fileBefore = Read-SimRunState
+Check ([string]$fileBefore.state -ceq 'running' -and @($fileBefore.r_open.PSObject.Properties).Count -eq 1) "(8) the checkpoint says running with one nozzle's R turned (r_open)"
+# The server process dies and starts again: no run in memory, the same files, the same journal recorder.
+$script:run = $null; $script:runActive = $false; $script:runOpHook = $null
+$script:simJournal.Clear()
+$mark = [MachineSim]::Mark()
+Initialize-RunState
+Check ($null -ne $script:run -and [string]$script:run.state -ceq 'interrupted' -and [string]$script:run.uid -ceq $uid) "(8) the restarted server loads the run as 'interrupted' with its uid"
+Check ([string]$script:run.why.code -ceq 'server_restarted') "(8) the code is server_restarted"
+Check ((Get-SinceMark $mark) -eq 0) "(8) loading the checkpoint sends nothing to any controller"
+Check (-not (Test-RunActive)) "(8) an interrupted run does not hold the machine"
+$ends = @(Get-SimJournal 'run.end')
+Check ($ends.Count -eq 1 -and [string]$ends[0].data.end_state -ceq 'interrupted' -and @($ends[0].data.r_open).Count -eq 1) "(8) run.end is journaled once as interrupted, with the nozzle that was left turned"
+$fileAfter = Read-SimRunState
+Check ([string]$fileAfter.state -ceq 'interrupted' -and [string]$fileAfter.why.code -ceq 'server_restarted') "(8) the checkpoint is written back as interrupted"
+Invoke-SimTicks 20
+Check ((Get-SinceMark $mark) -eq 0) "(8) 20 ticks after the restart still send nothing: an interrupted run is not resumed, and nothing starts by itself"
+$rs = Resume-Run
+Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(8) Resume-Run refuses an interrupted run (run_not_resumable): undoing r_open and the held part is step 21's"
+# A second load of the same file does not journal the end again.
+$script:simJournal.Clear()
+$script:run = $null
+Initialize-RunState
+Check ([string]$script:run.state -ceq 'interrupted' -and (Get-SimJournal 'run.end').Count -eq 0) "(8) a second restart loads the interrupted run and does not journal its end a second time"
+# And a new run can be started once the operator has reset and armed again; the nozzle the old run left turned is a warning.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'move' 'R1-2' 'move_place' { Invoke-SimDoorStop 'for r_open' }
+$null = Wait-SimRunEnd 1500
+Check (@($script:run.r_open.Keys).Count -eq 1 -and [int]$script:run.r_open[2] -ne 0) "(8) fixture: the stopped run left nozzle 2 turned"
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check ($res.ok -eq $false -and [string]$res.code -ceq 'run_check_failed') "(8) a new run is refused while the machine is disarmed after the stop (the plan check says so)"
+$hi = Invoke-HeadInit 30
+$null = Invoke-Arm
+Set-Datum 300.0 200.0 'switch_home'
+$machineState.datum_id = 'D1'
+Invoke-SimTicks 20
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check ($res.ok) ("(8) after a head reset, ARM and a datum a new run starts: " + [string]$res.code + " " + [string]$res.text)
+$wc = @($res.status.warnings | ForEach-Object { [string]$_.code })
+Check ($wc -contains 'r_not_returned') "(8) and the new run carries the warning r_not_returned: the old run left R turned, and R has no home to read"
+
+# A checkpoint that cannot be read is loaded as an interrupted run of unknown uid and is not overwritten.
+Reset-SimWorld
+Write-SimText $script:runStateFile "{ this is not json"
+$bad = [System.IO.File]::ReadAllText($script:runStateFile)
+$script:run = $null
+Initialize-RunState
+Check ([string]$script:run.state -ceq 'interrupted' -and [string]$script:run.why.code -ceq 'state_unreadable') "(8) an unreadable checkpoint is loaded as interrupted (state_unreadable)"
+Check ([System.IO.File]::ReadAllText($script:runStateFile) -ceq $bad) "(8) and the unreadable file is left as it was"
+$script:run = $null
+
+# =====================================================================================================================
+# (9) Refusals, the preflight, and the pause / resume / abandon API
+# =====================================================================================================================
+# A run is already in progress.
+Reset-SimWorld
+$p1 = New-SimPlan 1 2 4 $false 'air' 'off'
+$null = Start-SimRun $p1
+$mark = [MachineSim]::Mark()
+$again = Start-Run (ConvertTo-SimPlanObject $p1)
+Check (-not $again.ok -and [string]$again.code -ceq 'run_active') "(9) Start-Run while a run holds the machine is refused: run_active"
+Check ([string]$script:run.state -ceq 'running' -and (Get-SinceMark $mark) -eq 0) "(9) and the run in progress is untouched"
+
+# The modes this build does not run.
+foreach ($mode in @('pick_to_reject', 'production')) {
+    Reset-SimWorld
+    $mark = [MachineSim]::Mark()
+    $res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false $mode 'off'))
+    Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable' -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) "(9) mode $mode is refused with run_mode_unavailable: nothing sent, no run, no file"
+}
+
+# A plan the check refuses (a feeder nothing was taught for).
+Reset-SimWorld
+$bad = New-SimPlan 1 2 4 $false 'air' 'off'
+$bad.placements[0].feeder = 9
+$mark = [MachineSim]::Mark()
+$res = Start-Run (ConvertTo-SimPlanObject $bad)
+Check (-not $res.ok -and [string]$res.code -ceq 'run_check_failed' -and @($res.check.problems).Count -gt 0 -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) "(9) a plan the check refuses is run_check_failed with its problem list: nothing sent, no run, no file"
+
+# The files cannot be written: the run is not started and nothing is sent.
+Reset-SimWorld
+$script:runPlanFile = Join-Path (Join-Path $simDir "no-such-folder") "run-plan.json"
+$mark = [MachineSim]::Mark()
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check (-not $res.ok -and [string]$res.code -ceq 'run_files_unavailable' -and $null -eq $script:run -and -not (Test-RunActive) -and (Get-SinceMark $mark) -eq 0) "(9) a run that cannot write run-plan.json is not started (run_files_unavailable): no run, no busy flag, nothing sent"
+
+# A STOP polled during the check.
+Reset-SimWorld
+$mark = [MachineSim]::Mark()
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off')) { return $true }
+Check (-not $res.ok -and [string]$res.code -ceq 'run_check_stopped' -and $null -eq $script:run) "(9) a STOP carried out while the plan is checked refuses the start (run_check_stopped)"
+Check (@((Get-RunFaultCodes).refusals) -ccontains 'run_check_stopped') "(9) and run_check_stopped is a listed refusal"
+
+# The two preflight refusals Start-Run reaches itself (the plan check refuses the others first).
+Reset-SimWorld
+$machineState.z_heights['z_1'] = 1500
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check (-not $res.ok -and [string]$res.code -ceq 'nozzle_not_up' -and $null -eq $script:run) "(9) a nozzle believed down refuses the start (nozzle_not_up)"
+Reset-SimWorld
+$machineState.gantry_stream_silent = $true
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check (-not $res.ok -and [string]$res.code -ceq 'gantry_board_silent' -and $null -eq $script:run) "(9) a silent gantry position stream refuses the start (gantry_board_silent)"
+
+# The preflight, condition by condition (Get-RunPreflightProblem).
+function Test-Preflight([string]$name, [string]$expect, [scriptblock]$set, [bool]$pickMode = $false) {
+    Reset-SimWorld
+    & $set
+    $pf = Get-RunPreflightProblem @(1, 2) $pickMode
+    $got = ""
+    if ($null -ne $pf) { $got = [string]$pf.code }
+    Check ($got -ceq $expect) ("(9) preflight: " + $name + " -> " + $(if ($expect -eq "") { "no problem" } else { $expect }) + $(if ($got -cne $expect) { " (was '" + $got + "')" } else { "" }))
+}
+Test-Preflight 'a clean machine' '' { }
+Test-Preflight 'not armed' 'not_armed' { $script:machineState.armed = $false }
+Test-Preflight 'drives not enabled' 'gantry_not_enabled' { $script:machineState.gantry_enabled = $false }
+Test-Preflight 'no datum' 'datum_lost' { $script:machineState.datum_set = $false }
+Test-Preflight 'a STOP the door accepted and the main thread has not carried out' 'stop_pending' { Invoke-SimDoorStop 'preflight' }
+Test-Preflight 'a machine a STOP halted' 'stop_halted' { $script:stopSync.halt = $true }
+Test-Preflight 'the head board announced itself again' 'head_rebooted' { $script:machineState.head_needs_reset = $true }
+Test-Preflight 'the head board does not answer the tick ping' 'head_unreachable' { Set-SimHeadPing $false; $script:headPing.seenMs = (Get-MonoMs) - 60000.0 }
+Test-Preflight 'a nozzle with no known height' 'nozzle_unhomed' { $script:machineState.z_unhomed = @(2) }
+Test-Preflight 'no nozzle homed since the head reset' 'nozzle_unhomed' { $script:machineState.z_homed = $false }
+Test-Preflight 'a nozzle believed down' 'nozzle_not_up' { $script:machineState.z_heights['z_2'] = 1500 }
+Test-Preflight 'a nozzle still inside its busy window' 'nozzle_not_up' { $script:machineState.z_state['z_1'] = @{ busy_until_ms = ((Get-MonoMs) + 500.0); left = $true } }
+Test-Preflight 'the ZMC not connected' 'zmc_silent' { $script:controllerConnected = $false }
+Test-Preflight 'the ZMC gave no return code on its last call' 'zmc_silent' { $script:zmcLast = @{ rc = $null } }
+Test-Preflight 'a gantry move still awaited' 'gantry_busy' { $script:gantryTarget = @{ px = 1; py = 1; t0 = 0.0; predictedMs = 1.0; deadlineMs = 99.0 } }
+Test-Preflight 'a gantry move that ended off target' 'gantry_off_target' { $script:gantryOffTarget = "ended off target" }
+Test-Preflight 'a gantry axis moving' 'axes_not_idle' { $null = Zmc-Exec "BASE(0)"; $null = Zmc-Exec "MOVE(50000)" }
+Test-Preflight 'the gantry board position stream silent' 'gantry_board_silent' { $script:machineState.gantry_stream_silent = $true }
+Test-Preflight 'a restarted gantry board (air mode)' '' { $script:machineState.gantry_board_restarted = $true }
+Test-Preflight 'a restarted gantry board (a pick mode)' 'gantry_board_restarted' { $script:machineState.gantry_board_restarted = $true } $true
+Test-Preflight 'a never-heard gantry board is not flagged' '' { $script:machineState.gantry_stream_silent = $false }
+
+# The pause / resume / abandon API with no run.
+Reset-SimWorld
+$script:run = $null
+Check ([string](Request-Pause).code -ceq 'run_not_active' -and [string](Resume-Run).code -ceq 'run_not_active' -and [string](Abandon-Run).code -ceq 'run_not_active') "(9) with no run, Request-Pause, Resume-Run and Abandon-Run refuse with run_not_active"
+Check ($null -eq (Get-RunStatus) -and $null -eq $machineState.run) "(9) with no run there is no status block"
+
+# A pause is requested, honoured at a boundary, and withdrawn or resumed; abandon needs a paused run.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Invoke-SimTicks 3
+$pa = Abandon-Run
+Check (-not $pa.ok -and [string]$pa.code -ceq 'run_not_active' -and [string]$script:run.state -ceq 'running') "(9) a running run cannot be abandoned: pause or stop it first"
+$rq = Request-Pause 'operator'
+Check ($rq.ok -and ([string]$script:run.state -ceq 'pausing' -or [string]$script:run.state -ceq 'running') -and [bool]$script:run.pause_req) "(9) Request-Pause is accepted and recorded; the pause waits for a boundary"
+$wd = Resume-Run
+Check ($wd.ok -and [string]$script:run.state -ceq 'running' -and -not [bool]$script:run.pause_req) "(9) Resume-Run on a run that is only pausing withdraws the pause"
+$null = Request-Pause 'operator'
+$ok = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Check $ok "(9) a requested pause is honoured at the next boundary: the run is 'paused'"
+Check ((Get-SimJournal 'run.paused').Count -eq 1 -and [string](Get-SimJournal 'run.paused')[0].data.reason -ceq 'operator') "(9) run.paused is journaled once with its reason"
+Check ([bool]$machineState.armed -and [bool]$machineState.gantry_enabled -and [bool]$machineState.datum_set -and [MachineSim]::Wdog) "(9) a pause keeps the arm, the drives and the datum (no re-homing on resume)"
+$again = Request-Pause
+Check ($again.ok -and [string]$script:run.state -ceq 'paused') "(9) a pause requested while paused changes nothing"
+Check ((Test-RunActive) -and [bool]$script:runActive) "(9) a paused run still holds the machine (busy flag set)"
+$mark = [MachineSim]::Mark()
+Invoke-SimTicks 40
+Check ((Get-SinceMark $mark) -eq 0) "(9) 40 ticks while paused send nothing to any controller"
+Check ([int](Get-RunStatus).ops_issued -eq [int]$script:run.op_seq) "(9) the status block counts the ops issued"
+$pa = Abandon-Run
+Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled' -and [string]$script:run.why.code -ceq 'abandoned' -and -not (Test-RunActive)) "(9) a paused run is abandoned: 'cancelled', the busy flag clear"
+$ends = @(Get-SimJournal 'run.end')
+Check ($ends.Count -eq 1 -and [string]$ends[0].data.end_state -ceq 'cancelled') "(9) run.end is journaled once as cancelled"
+Check ([string](Read-SimRunState).state -ceq 'cancelled') "(9) the checkpoint says cancelled"
+$rs = Resume-Run
+Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(9) a cancelled run cannot be resumed (run_not_resumable)"
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Check ([string]$script:run.state -ceq 'running') "(9) a new run can be started once the old one has ended"
+$null = Wait-SimRunEnd 1500
+Check ([string]$script:run.state -ceq 'completed') "(9) and it completes"
+
+# Resume is refused when the machine is not as the run left it; it sends nothing and the run stays paused.
+foreach ($case in @(
+        @{ name = 'the head board restarted'; code = 'head_rebooted'; set = { $script:machineState.head_needs_reset = $true } }
+        @{ name = 'the drives were disabled'; code = 'gantry_not_enabled'; set = { $script:machineState.gantry_enabled = $false } }
+        @{ name = 'a datum of another source was set'; code = 'datum_changed'; set = { Set-Datum 301.0 200.0 'corner_manual' } }
+        @{ name = 'the gantry position stream went silent'; code = 'gantry_board_silent'; set = { $script:machineState.gantry_stream_silent = $true } }
+        @{ name = 'a nozzle is believed down'; code = 'nozzle_not_up'; set = { $script:machineState.z_heights['z_1'] = 1500 } }
+    )) {
+    Reset-SimWorld
+    $null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+    $null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+    & $case.set
+    $mark = [MachineSim]::Mark()
+    $rs = Resume-Run
+    Check (-not $rs.ok -and [string]$rs.code -ceq $case.code -and [string]$script:run.state -ceq 'paused' -and (Get-SinceMark $mark) -eq 0) ("(9) Resume-Run is refused when " + $case.name + " (" + $case.code + "): the run stays paused, nothing is sent")
+}
+# A limit token the gantry board reports while the run is PAUSED is not forgiven by the resume: the run's baseline is the count read at its
+# start, and a report of an end switch means the ZMC's counted position and the datum are no longer to be trusted. The resume is refused
+# (limit_token), sends nothing, and the run stays paused; the operator abandons it.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Send-SimBoardWord 'gantry' 'y+'
+Invoke-SimTicks 2
+$mark = [MachineSim]::Mark()
+$rs = Resume-Run
+Check (-not $rs.ok -and [string]$rs.code -ceq 'limit_token' -and [string]$script:run.state -ceq 'paused' -and (Get-SinceMark $mark) -eq 0) "(9) a limit token reported while paused refuses the resume (limit_token): the run stays paused, nothing is sent"
+Check (@(Get-SimJournal 'run.resumed').Count -eq 0) "(9) and no run.resumed is journaled"
+Invoke-SimTicks 20
+Check ([string]$script:run.state -ceq 'paused' -and (Get-SinceMark $mark) -eq 0) "(9) 20 more ticks: still paused, still nothing sent (a refused resume is not retried by itself)"
+$pa = Abandon-Run
+Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled') "(9) the operator abandons that run: cancelled"
+# A limit token that was already counted BEFORE the run started is not held against it (the baseline is read at the start).
+Reset-SimWorld
+Send-SimBoardWord 'gantry' 'x-'
+Invoke-SimTicks 2
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+$rs = Resume-Run
+Check ($rs.ok -and [string]$script:run.state -ceq 'running') "(9) a limit token counted before the run started does not refuse its resume"
+$null = Wait-SimRunEnd 1500
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(9) and the run then finishes"
+
+# =====================================================================================================================
+# (10) A stop while paused
+# =====================================================================================================================
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Invoke-SimDoorStop 'while paused'
+$null = Wait-SimRunEnd 200
+Check ([string]$script:run.state -ceq 'stopped' -and (Get-SimStopProblems).Count -eq 0) ("(10) a second-door STOP while paused ends the run stopped: " + ((Get-SimStopProblems) -join " | "))
+$rs = Resume-Run
+Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(10) a stopped run cannot be resumed (run_not_resumable)"
+$mark = [MachineSim]::Mark()
+Invoke-SimTicks 20
+Check ((Get-SinceMark $mark) -eq 0) "(10) nothing resumes by itself after a stop"
+$pa = Abandon-Run
+$ends = @(Get-SimJournal 'run.end')
+Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled' -and $ends.Count -eq 2 -and [string]$ends[0].data.end_state -ceq 'stopped' -and [string]$ends[1].data.end_state -ceq 'cancelled') "(10) a stopped run can be abandoned: cancelled, after the stop's own run.end"
+
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+Check ([string]$script:run.state -ceq 'stopped' -and (Get-SimStopProblems).Count -eq 0) ("(10) the operator's STOP while paused ends the run stopped: " + ((Get-SimStopProblems) -join " | "))
+
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+[MachineSim]::DeadAtMs = [MachineSim]::Now
+$null = Wait-SimRunEnd 200
+Check ([string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'zmc_not_answering') "(10) a ZMC lost while paused stops the run (the tick supervises a paused run too): zmc_not_answering"
+Check-Clean (Get-SimStopProblems $false) "(10) and that stop sent the board frames before the RAPIDSTOP(2) it attempted"
+
+# =====================================================================================================================
+# Clean up, and the verdict
+# =====================================================================================================================
+Remove-Item -LiteralPath $simDir -Recurse -Force -ErrorAction SilentlyContinue
+"checks: $total"
+"failures: $fails"
+if ($fails -gt 0) { exit 1 }

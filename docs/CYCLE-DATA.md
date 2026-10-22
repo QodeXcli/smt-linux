@@ -132,14 +132,14 @@ record yet is read as the record below with every taught field `null`.
 | section | fields | default | notes |
 |---|---|---|---|
 | `z_timing` | `base_ms` 0..5000, `ms_per_mm` 1..1000, `source` | 300, 100, `assumed` | the Z timing model. Loaded at start-up into `$zTimingCfg`; `/api/cycle/z-timing/set` writes `source: measured` and changes the model live from the next Z move |
-| `r_timing` | `base_ms` 0..5000, `ms_per_deg` 0..100, `source` | 300, 3.0, `assumed` | kept, **not used yet** (no rotation move reads it) |
+| `r_timing` | `base_ms` 0..5000, `ms_per_deg` 0..100, `source` | 300, 3.0, `assumed` | read by the air executor (plan step 18) for the busy window of an R turn, `base_ms + ms_per_deg * abs(deg)`, which a nozzle is not lowered and a placement not counted inside. Assumed, not measured |
 | `ref_nozzle` | integer 1..12 | 1 | the reference nozzle. Its tip delta is 0 by definition |
 | `tips` | `{ "<n>": { delta_mm -50..50, source: bottom_focus or touch } }` | `{}` | the tip deltas (see the conventions). A nozzle with no entry has no tip delta |
 | `board` | `margin_mm` 0..50, `points` (at most 200) | 3, `[]` | the board's touch points. See below |
 | `packages` | `{ "0201"..."1206": { thickness_mm 0.01..5, source } }` | 0201 0.23, 0402 0.35, 0603 0.45, 0805 0.6, 1206 0.6, all `nominal` | the package thicknesses. Only these five names are accepted |
-| `place_press_mm` | `mm` 0..5, `source` | 0, `assumed` | the press into the board after the part touches (not yet read by any executor) |
-| `pick_bite_mm` | `mm` 0..5, `source` | 0, `assumed` | how far below the referred pick depth the nozzle presses onto the part (not yet read by any executor) |
-| `hover_mm` | `mm` 0..42, `source` | 5, `assumed` | the hover height (not yet read by any executor) |
+| `place_press_mm` | `mm` 0..5, `source` | 0, `assumed` | the press into the board after the part touches (read by the air executor only, to work out where it stops above the place depth) |
+| `pick_bite_mm` | `mm` 0..5, `source` | 0, `assumed` | how far below the referred pick depth the nozzle presses onto the part (read by the air executor only, to work out where it stops above the pick depth) |
+| `hover_mm` | `mm` 0..42, `source` | 5, `assumed` | the hover height: in air mode (plan step 18) a tip stops this far above where it would pick or place. The only mode this build runs. Under 1.0 mm the run carries the warning `air_hover_low` |
 | `dwell` | `pick_ms`, `place_ms` 0..5000 integers, `source` | 0, 0, `vendor` | the vendor has no settle between a vacuum opening and the Z move (docs/udp-protocol.md §10.35), so the dwell is 0 by the vendor's own behaviour |
 | `blow` | `enabled` bool, `ms` 0..2000 integer, `source` | false, 120, `assumed` | `enabled` cannot be set to true (see Decisions). `ms` is stored |
 | `reject` | `null`, or `{ x_mm, y_mm, drop_depth_mm, datum_id, datum_source, at }` | null | the reject station (抛料位置). `drop_depth_mm` is null until set |
@@ -420,7 +420,7 @@ function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
   `/api/feeder/visit` moves anything, and it moves the top camera.
 - `Get-PickDepth` and `Get-PlaceDepth` are unused by any route. They are the arithmetic a future executor will use, and
   are tested by `scripts/test_cycle_data.ps1`.
-- The values read by no code yet: `r_timing`, `place_press_mm`, `pick_bite_mm`, `hover_mm`, `dwell`, `pocket_angle_deg`,
+- The values read by no code yet (`r_timing`, `place_press_mm`, `pick_bite_mm` and `hover_mm` are read by the air executor since plan step 18): `dwell`, `pocket_angle_deg`,
   `interval_ms`, `tape_settle_ms`, `kind`, `advance`, `enabled`, `head_reset_keeps_held`, `console_presence_pause` and
   `first_run_done`. They are stored and checked, and that is all.
 - Blow on: refused until its polarity is proven.

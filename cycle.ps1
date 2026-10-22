@@ -875,6 +875,10 @@ function Test-RunPlanAgainst($plan, $facts) {
         positions_shown = $shown
         omitted = $omitted
     }
+    # The executor (step 18, below the RUN EXECUTOR marker) asks for EVERY computed position, not the first max_positions of them, by
+    # setting keep_all_positions in the facts it hands over. The rows are the very ones above, so what a run commands is what this check
+    # computed and showed, from one derivation and not two. A caller that does not ask (the route) gets the answer it always got.
+    if ($facts -is [System.Collections.IDictionary] -and $facts.Contains('keep_all_positions') -and [bool]$facts['keep_all_positions']) { $summary['positions_all'] = @($positions.ToArray()) }
     return [ordered]@{
         kind = 'run_plan_check'
         ok = ($rep.problems.Count -eq 0)
@@ -939,4 +943,1098 @@ function ConvertFrom-RunPlanText([string]$text) {
     $r.ok = $true
     $r.plan = $d
     return $r
+}
+
+# === RUN EXECUTOR BEGIN ======================================================================================================
+# Everything above this line is the run-plan VALIDATOR (step 17): it reads, computes and sends nothing, and scripts/test_run_plan.ps1
+# holds that part to it. Everything below is the cycle EXECUTOR (production-cycle plan step 18, 2026-10-22): the one place in this file
+# that makes the machine move, and it does so only through the server's own primitives (Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR),
+# each of which does its own gate, its own travel check and its own frame - this code builds no datagram and calls no board sender, the
+# ZMC or a socket itself. It is not run by anything but the tick (Invoke-MachineTick calls Step-Run once a pass), and it is STARTED by
+# nothing in this build: Start-Run has no route yet (step 19), and no test starts a run except against the machine simulator
+# (scripts/sim/machine_sim.ps1). A server that is started never starts a run, and one that is restarted mid-run does not resume it: it
+# loads run-state.json as 'interrupted' (Initialize-RunState) and moves nothing.
+#
+# WHAT IT IS. A state machine, stepped by the server's ~50 ms tick. Every wait is a deadline checked on a later tick - the arrival of a
+# gantry move (the tick's own read-back, Invoke-GantryArrivalCheck, leaves $script:gantryTarget null and $script:gantryLastOutcome
+# 'arrived'), the busy window of a Z move (the server's timing model, $machineState.z_state), the busy window of an R turn - so a step
+# never sleeps and never waits on an axis. A step runs ops until one is waiting, or 5 ms of the tick have passed, or 8 ops have run. What
+# a step cannot bound is a primitive's own ZMC calls: Start-GantryMoveTo makes about thirty (profile writes, two position reads, two
+# MOVEs) and a Z down makes two, about a millisecond each when the ZMC answers and 1000 ms each when it does not. STOP does not wait for
+# them in the way that matters: the second stop door (Port+1) sends its board frames on its own thread whatever this thread is doing.
+# "Never sleeps" is a claim about THIS file's text, and it is no more than that: a checkpoint write (Save-RunState, at every r_turn,
+# r_back, record and pause) goes through Write-JsonAtomic, which opens the file WriteThrough, flushes it to the disk (Flush($true)) and,
+# on an IOException (a file an antivirus or a share holds), sleeps 50 ms and tries again up to three times - all on the tick's thread.
+# A slow or locked disk therefore delays the next op, and the tick's own supervision, by the length of an fsync and at worst by about
+# 150 ms; the r_turn checkpoint sits between the R datagram and the move to the place point. The simulator stubs the sleep and writes
+# to a temporary folder on a quiet disk, so the tests cannot show it. The second stop door has its own thread, so a STOP is not
+# delayed by it.
+#
+# AIR MODE ONLY. This step builds mode 'air': for each placement the head goes to the feeder's pick point, lowers the nozzle to HOVER above
+# the depth it would pick at and raises it, turns R by the part's angle relative to the pocket's while it travels to the part's place
+# point, lowers to HOVER above the depth it would place at and raises, and turns R back, and nothing is picked: NO vacuum is switched
+# and NO feeder stroke is made, in this mode or by any function of this section. 'pick_to_reject' and 'production' are refused by
+# Start-Run (run_mode_unavailable) until steps 20 and 21 build their ops. Nothing here switches the pump, and nothing here sends a
+# blow. The cycle NEVER sends 10185q, 10186k, 10187q, 101r, 10188k or 1025q (the vendor's cycle-start frames, the pump's on/off pair and a
+# camera lamp), and never 102w, which hangs the head board; the vendor's cycle is not replayed. The hover height is cycle.json's hover_mm.
+#
+# THE GEOMETRY IS THE VALIDATOR'S. Every gantry point and depth is a row of the check's own answer (summary.positions_all, asked for with
+# keep_all_positions): the executor computes none of them a second time, so what a run commands is what Test-RunPlanAgainst computed and
+# the page was shown. A nozzle's tip is at G + top_link + off_n, so a pick or a place is a move to G = X - top_link - off_n (nozzle_1 frame).
+# The air depths are the validator's pick and place depths less the pick bite or place press it adds, less hover_mm; a depth that leaves no
+# air under hover_mm is not descended to, and a depth the plan could not work out (air_depth_unknown) is not descended to either.
+#
+# WHAT IS A BELIEF. The head board reports no height: a Z move is a COMMAND and a timed model ($machineState.z_state, busy_until_ms), so
+# 'the nozzle is up' means 'it was told to go up and the model's time has passed'. R is open loop (17.778 steps per degree, assumed; it
+# has no home and reports nothing), so a turn is a command and the run turns every nozzle back by the steps it turned it, leaving the
+# net R of a placement at zero; the steps not yet turned back are the checkpoint's r_open. Arrival is the ZMC's idle flag plus its
+# counters on target - there is no encoder - so it says where the controller thinks the axes are, and nothing about the carriage.
+#
+# STOPPING. A stop is the server's one stop core (Invoke-Stop): its stage 0 calls Stop-ActiveRun, which only marks the run stopped in memory
+# (no file, no journal, no ZMC call - it comes ahead of the first board frame), and nothing new is issued after that. The file and the
+# journal follow on the next tick (Complete-RunEnd). The run block the answer to the STOP carries ($machineState.run) is refreshed at the
+# end of the stop core (Invoke-Stop's last stage calls Update-RunBlock, memory only), so the operator's STOP is answered with a run that
+# says 'stopped'. A refusal by a primitive while a STOP is being carried out is that STOP, not a fault.
+# A fault of the executor's own (a refusal, an off-target arrival, a ZMC return code, a flag lost behind the run's back, a board that
+# restarted, a position stream gone silent, a limit token, a plan nozzle's R turned by anything but the run, any exception in a step) is
+# Invoke-Stop with the cause cycle_fault and the fault's code. The machine is disarmed and its datum forgotten by every stop, so a stopped run does not resume itself, and a restart
+# loads it as 'interrupted'. Resuming a STOPPED or INTERRUPTED run (it must first undo r_open, and in the pick modes decide where a held
+# part goes) is step 21's; this step resumes a run that was PAUSED, and nothing else.
+#
+# PAUSE. Honoured at the next boundary - after a placement's pick or place, with every plan nozzle up and past its busy window, the gantry
+# idle and unawaited, no feeder stroke queued and no blow open. The WDOG and the datum are kept, so a resume does not re-home; manual
+# routes are not gated by this step (step 19 adds the busy allowlist). Resume runs the preflight and the watch again, and the next op is
+# an absolute move, which is issued fresh from wherever the gantry stands. A manual route may therefore have changed the machine while
+# the run was paused, and a resume refuses what it can see: a nozzle no longer up, a datum of another frame, a board that restarted,
+# a LIMIT the gantry board reported at any time since the run started (limit_token: after a limit, the ZMC's counters and the datum are
+# no longer to be trusted, and no controller or drive enforces a limit), and a plan nozzle whose R is not where the run left it
+# (r_changed: R is open loop and the run works in relative steps, so a nozzle turned by hand would be placed at the wrong angle). The
+# run then stays paused: the operator puts the machine back, or abandons the run and starts another.
+#
+# DECISIONS OF hamed THAT BIND HERE. Production may run with the part check off. A ZMC lost while armed stops and disarms
+# (gantry.zmc_lost_stops), and so does a restart of the ZMC's program. STOP does not abort the journal's requests. Nothing here starts at
+# server start. One Invoke-Stop reaches all three controllers' links, and the second door never waits behind the main loop.
+#
+# ⚠ Residuals, restated, as every safety-relevant block of this server restates them: the E-stop is single-channel and needs a person,
+# and it is the only stop known to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no
+# controller or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor
+# boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs; and no software stop is proven to reach the head board's
+# Z lifts (the effect of 106r is unproven). Nothing in this section is a safety function, and a stopped nozzle may be left down.
+
+# The executor's bounds. step_budget_ms and max_ops_per_step bound one call of Step-Run (a primitive's own ZMC calls are not bounded by
+# them); r_steps_per_deg is the server's assumption for an R turn (Move-NozzleR, /api/nozzle/rotate-deg); hover_floor_mm is the hover
+# height under which an 'air' visit is a touch (air_hover_low, a warning); hold_ms is how long an op is held back by a STOP being
+# carried out before the run is faulted for it.
+function Get-RunExecLimits {
+    return @{ step_budget_ms = 5.0; max_ops_per_step = 8; r_steps_per_deg = 17.778; hover_floor_mm = 1.0; hold_ms = 2000.0 }
+}
+
+# The modes this build runs (steps 20 and 21 add the others).
+function Get-RunModesBuilt { return @('air') }
+
+# Every state a run can be in. running, pausing and paused hold the machine; stopped, completed, cancelled and interrupted do not.
+function Get-RunStates { return @('running', 'pausing', 'paused', 'stopped', 'completed', 'cancelled', 'interrupted') }
+
+# True while the run holds the machine.
+function Test-RunStateActive([string]$state) {
+    return (($state -ceq 'running') -or ($state -ceq 'pausing') -or ($state -ceq 'paused'))
+}
+
+# Every code the executor puts in a run's why (a fault it stopped the machine for) or in a refusal of Start-Run or Resume-Run. A stop
+# that something else carried out (an operator STOP, the supervision's alarm stop, a ZMC lost) has the stop's own cause as its code.
+function Get-RunFaultCodes {
+    return [ordered]@{
+        faults = @(
+            'not_armed', 'gantry_not_enabled', 'datum_lost', 'datum_changed', 'axes_not_idle', 'gantry_busy', 'nozzle_not_up', 'nozzle_unhomed',
+            'zmc_silent', 'head_unreachable', 'head_rebooted', 'gantry_board_silent', 'gantry_board_restarted',
+            'op_refused', 'zmc_move_refused', 'zmc_not_answering', 'gantry_off_target', 'gantry_unconfirmed', 'frame_not_sent',
+            'limit_token', 'r_changed', 'step_exception'
+        )
+        refusals = @(
+            'run_active', 'run_check_failed', 'run_check_stopped', 'run_mode_unavailable', 'run_not_active', 'run_not_resumable', 'run_files_unavailable',
+            'run_state_unreadable', 'stop_pending', 'stop_halted'
+        )
+    }
+}
+
+# --- small helpers ---------------------------------------------------------------------------------------------------------------
+
+# The sha256 of a file's bytes as 64 lower-case hex digits, or '' when the file is not there or cannot be read. Reads only.
+function Get-RunFileSha256([string]$path) {
+    if ($path -eq "") { return "" }
+    $hasher = $null
+    try {
+        if (-not (Test-Path -LiteralPath $path)) { return "" }
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        return ([System.BitConverter]::ToString($hasher.ComputeHash([System.IO.File]::ReadAllBytes($path)))).Replace("-", "").ToLowerInvariant()
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $hasher) { $hasher.Dispose() }
+    }
+}
+
+# The wall clock as epoch milliseconds (the journal's started_ms), and as an ISO-8601 text with the invariant culture.
+function Get-RunWallMs {
+    return [long]([DateTime]::UtcNow - (New-Object System.DateTime 1970, 1, 1, 0, 0, 0, ([System.DateTimeKind]::Utc))).TotalMilliseconds
+}
+function Get-RunWallIso {
+    return [DateTime]::UtcNow.ToString("o", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# A number for a message, with the invariant culture.
+function Format-RunNum($v) {
+    if ($null -eq $v) { return "none" }
+    return ([double]$v).ToString("0.###", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
+# --- the record, the checkpoint file and the status block --------------------------------------------------------------------
+
+# The checkpoint run-state.json holds, as a shallow record (Write-JsonAtomic writes it with a depth of 5). done counts the placements
+# that were completed and recorded; r_open is each nozzle's R steps turned and not yet turned back; current is where the run was.
+function New-RunStateRecord($r) {
+    $cur = [ordered]@{ ref = ""; nozzle = 0; feeder = 0; op = "" }
+    if ($null -ne $r.current) { $cur = [ordered]@{ ref = [string]$r.current.ref; nozzle = [int]$r.current.nozzle; feeder = [int]$r.current.feeder; op = [string]$r.current.op } }
+    $open = [ordered]@{}
+    foreach ($k in @($r.r_open.Keys | Sort-Object { [int]$_ })) { $open[[string]$k] = [int]$r.r_open[$k] }
+    $codes = @()
+    foreach ($w in @($r.warnings)) { $codes += [string]$w.code }
+    return [ordered]@{
+        version = 1
+        uid = [string]$r.uid
+        mode = [string]$r.mode
+        state = [string]$r.state
+        why = [ordered]@{ code = [string]$r.why.code; msg = [string]$r.why.msg }
+        total = [int]$r.total
+        done = [int]$r.done
+        done_idx = $r.done_idx
+        batch = [int]$r.batch_i + 1
+        batches = [int]$r.batch_count
+        ops_issued = [int]$r.op_seq
+        current = $cur
+        r_open = $open
+        pause_each = [bool]$r.pause_each
+        part_check = [string]$r.part_check
+        plan_sha256 = [string]$r.plan_sha256
+        plan_file = "run-plan.json"
+        datum_id = [string]$r.datum_id
+        started_ms = [long]$r.started_wall_ms
+        updated_at = (Get-RunWallIso)
+        timers = [ordered]@{ move_ms = [int][Math]::Round([double]$r.timers.move_ms); z_ms = [int][Math]::Round([double]$r.timers.z_ms); r_ms = [int][Math]::Round([double]$r.timers.r_ms) }
+        warnings = @($codes)
+    }
+}
+
+# Writes run-state.json atomically (keeping the previous one as .bak). Returns whether it was written. A failure is recorded once a
+# minute (state.write_failed) and never stops a run: the file is the record of what the run did, not what moves the machine.
+function Save-RunState($r) {
+    $path = ""
+    if ($null -ne $runStateFile) { $path = [string]$runStateFile }
+    if ($path -eq "") { return $false }
+    try {
+        Write-JsonAtomic $path (New-RunStateRecord $r) -Backup
+        return $true
+    } catch {
+        $msg = (($_.Exception.Message -replace '\s+', ' ').Trim())
+        $held = [long]0
+        try {
+            if (Test-JournalRate "run.state_write_failed" 60 ([ref]$held)) {
+                Write-Journal "state.write_failed" ("run-state.json was not written (" + $msg + "). The previous file is kept, and the run goes on.") @{ file = "run-state.json"; error = $msg; suppressed = $held } "system"
+            }
+        } catch { }
+        return $false
+    }
+}
+
+# The status block (/api/status and /api/run/status): memory only, no ZMC call, no file. $null when there has been no run. The beliefs
+# are stable words and numbers the page words in Persian; the warnings are the plan check's own.
+function Get-RunStatus {
+    $r = $script:run
+    if ($null -eq $r) { return $null }
+    $now = [double](Get-MonoMs)
+    $active = 0.0
+    if ($null -ne $r.started_ms) {
+        $end = $now
+        if ($null -ne $r.ended_ms) { $end = [double]$r.ended_ms }
+        $active = [Math]::Max(0.0, $end - [double]$r.started_ms - [double]$r.paused_total_ms)
+        if ($null -ne $r.paused_since_ms -and [string]$r.state -ceq 'paused') { $active = [Math]::Max(0.0, $active - ($now - [double]$r.paused_since_ms)) }
+    }
+    $perPart = $null
+    if ([int]$r.done -gt 0) { $perPart = [int][Math]::Round($active / [double]$r.done) }
+    $cur = [ordered]@{ ref = ""; nozzle = 0; feeder = 0; op = "" }
+    if ($null -ne $r.current) { $cur = [ordered]@{ ref = [string]$r.current.ref; nozzle = [int]$r.current.nozzle; feeder = [int]$r.current.feeder; op = [string]$r.current.op } }
+    $open = [ordered]@{}
+    foreach ($k in @($r.r_open.Keys | Sort-Object { [int]$_ })) { $open[[string]$k] = [int]$r.r_open[$k] }
+    $warn = @()
+    foreach ($w in @($r.warnings)) { $warn += ,([ordered]@{ code = [string]$w.code; args = $w.args }) }
+    $beliefs = [ordered]@{}
+    if ($null -ne $r.beliefs) { foreach ($k in @($r.beliefs.Keys)) { $beliefs[[string]$k] = $r.beliefs[$k] } }
+    return [ordered]@{
+        uid = [string]$r.uid
+        mode = [string]$r.mode
+        state = [string]$r.state
+        why = [ordered]@{ code = [string]$r.why.code; msg = [string]$r.why.msg }
+        total = [int]$r.total
+        done = [int]$r.done
+        batch = [ordered]@{ k = ([int]$r.batch_i + 1); n = [int]$r.batch_count }
+        current = $cur
+        beliefs = $beliefs
+        warnings = @($warn)
+        ms_per_part = $perPart
+        r_open = $open
+        pause_each = [bool]$r.pause_each
+        pause_requested = [bool]$r.pause_req
+        ops_issued = [int]$r.op_seq
+    }
+}
+
+# Copies the status block into $machineState.run, for the answers that send the whole state. Never throws.
+function Update-RunBlock {
+    try { if ($null -ne $machineState) { $machineState.run = Get-RunStatus } } catch { }
+}
+
+# --- the preflight and the watch ---------------------------------------------------------------------------------------------
+
+# Why the machine may not start or resume a run now, or $null. Read at the start, at a resume and before each batch, from memory
+# except for the gantry's idle flags (two ZMC reads). @{ code; text }. $nozzles are the plan's nozzles. Sends nothing.
+#   armed, gantry enabled, a datum; no STOP pending or holding; the head board not restarted and heard in the last 5 s (the tick's ping,
+#   never a ping of its own); every plan nozzle homed, believed up and past its busy window; the ZMC answering (the last call got a return
+#   code); no gantry move awaited or judged off target, and both axes idle; the gantry board's position stream not silent (a board never
+#   heard is not flagged), and in a pick mode the gantry board not restarted.
+# ⚠ A nozzle that is 'believed up' is up by the server's timing model, and the head board reports no height. Residuals as in the
+# header: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit;
+# racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
+    if (-not [bool]$machineState.armed) { return @{ code = 'not_armed'; text = "The machine is not armed" } }
+    if (-not [bool]$machineState.gantry_enabled) { return @{ code = 'gantry_not_enabled'; text = "The gantry drives are not enabled" } }
+    if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "No datum is set, so no gantry position can be trusted" } }
+    $sr = Get-StopRefusal
+    if ($null -ne $sr) { return @{ code = [string]$sr.code; text = [string]$sr.text } }
+    if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again after the last head reset, so its lifts are not where they were believed to be" } }
+    $hp = [string](Get-RunPlanHeadProblem)
+    if ($hp -ne "") { return @{ code = 'head_unreachable'; text = $hp } }
+    $unhomed = @()
+    if (-not [bool]$machineState.z_homed) { $unhomed = @($nozzles) }
+    else { foreach ($n in @($nozzles)) { if (@($machineState.z_unhomed) -contains [int]$n) { $unhomed += [int]$n } } }
+    if ($unhomed.Count -gt 0) { return @{ code = 'nozzle_unhomed'; text = ("Nozzle " + ((@($unhomed | Sort-Object -Unique)) -join ", ") + " has no known height: it has not been homed since the last head reset") } }
+    $now = [double](Get-MonoMs)
+    $down = @()
+    foreach ($n in @($nozzles)) { if (Test-NozzleBelievedDown ([int]$n) $now) { $down += [int]$n } }
+    if ($down.Count -gt 0) { return @{ code = 'nozzle_not_up'; text = ("Nozzle " + ((@($down | Sort-Object -Unique)) -join ", ") + " is believed down or still moving") } }
+    if (-not $controllerConnected) { return @{ code = 'zmc_silent'; text = "The ZMC is not connected" } }
+    $zl = $script:zmcLast
+    if ($null -ne $zl -and $null -eq $zl.rc) { return @{ code = 'zmc_silent'; text = "The ZMC's last call got no return code" } }
+    if ($null -ne $script:gantryTarget) { return @{ code = 'gantry_busy'; text = "A gantry move is still being checked" } }
+    if ($null -ne $script:gantryOffTarget) { return @{ code = 'gantry_off_target'; text = ("The last gantry move ended off target: " + [string]$script:gantryOffTarget) } }
+    if (-not (Test-AxesIdle)) { return @{ code = 'axes_not_idle'; text = "The gantry axes are not idle" } }
+    if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream has gone silent" } }
+    if ($pickMode -and [bool]$machineState.gantry_board_restarted) { return @{ code = 'gantry_board_restarted'; text = "The gantry board announced itself again after this session's init, so its parameter set is gone" } }
+    return $null
+}
+
+# What a running run must see on every step, from memory only (no ZMC call): the flags a stop clears, a head or gantry board that
+# restarted, the position stream gone silent, a limit token, a datum of another frame, a gantry move judged off target, and a plan
+# nozzle whose R is not where the run left it. $null when all is as it was at the start. @{ code; text }. Resume-Run asks it too, and
+# NOTHING is forgiven there: a limit token the gantry board reported while the run was paused still counts (limit0 is the figure read
+# at the START and is never moved), and so does an R turn made by hand while it was paused (r_changed).
+#   r_changed - R is open loop (no home, no report) and the run works in RELATIVE steps on the assumption that a plan nozzle stands
+#               where it stood at the start, plus what this run turned and has not yet turned back (r_open). The server's own count of
+#               the R steps it has sent (Move-NozzleR keeps $machineState.r_steps, and every R route goes through it) is compared with
+#               that figure; any other R command, from a manual route, would put the next part at the wrong angle with nothing to say so.
+# ⚠ A limit report or a hand-turned nozzle is read from what the SERVER heard and sent: the vendor boards acknowledge nothing. Residuals,
+# unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit;
+# racking undetected; the effect of 106r on a Z lift is unproven.
+function Get-RunWatchProblem($r) {
+    if (-not [bool]$machineState.armed) { return @{ code = 'not_armed'; text = "The machine was disarmed during the run" } }
+    if (-not [bool]$machineState.gantry_enabled) { return @{ code = 'gantry_not_enabled'; text = "The gantry drives were disabled during the run" } }
+    if (-not [bool]$machineState.datum_set) { return @{ code = 'datum_lost'; text = "The datum was forgotten during the run" } }
+    if (Test-RunOtherDatum ([string]$r.datum_id) ([string]$r.datum_source) ([string]$machineState.datum_id) ([string]$machineState.datum_source)) {
+        return @{ code = 'datum_changed'; text = "A different datum was set during the run, so its positions are in another frame" }
+    }
+    if ([bool]$machineState.head_needs_reset) { return @{ code = 'head_rebooted'; text = "The head board announced itself again during the run" } }
+    if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream went silent during the run" } }
+    if ([bool]$r.pick_mode -and [bool]$machineState.gantry_board_restarted) { return @{ code = 'gantry_board_restarted'; text = "The gantry board announced itself again during the run" } }
+    $lt = [long]0
+    if ($null -ne $script:boardLimitTokens) { $lt = [long]$script:boardLimitTokens }
+    if ($lt -gt [long]$r.limit0) { return @{ code = 'limit_token'; text = ("The gantry board reported a limit (" + [string]$script:boardLimitLast + ") since the run started") } }
+    if ($null -ne $script:gantryOffTarget) { return @{ code = 'gantry_off_target'; text = [string]$script:gantryOffTarget } }
+    foreach ($nz in @($r.nozzles)) {
+        $n = [int]$nz
+        $have = 0
+        if ($null -ne $machineState.r_steps -and $machineState.r_steps.ContainsKey("r_$n")) { $have = [int]$machineState.r_steps["r_$n"] }
+        $want = 0
+        if ($null -ne $r.r_base -and $r.r_base.ContainsKey($n)) { $want = [int]$r.r_base[$n] }
+        if ($null -ne $r.r_open -and $r.r_open.ContainsKey($n)) { $want += [int]$r.r_open[$n] }
+        if ($have -ne $want) {
+            return @{ code = 'r_changed'; text = ("Nozzle " + $n + "'s R has been turned by something other than the run: the server has sent " + $have + " steps to it in all, the run left it at " + $want) }
+        }
+    }
+    return $null
+}
+
+# True when nothing of the run's is moving or pending: every plan nozzle up and past its busy window, no R turn still inside its busy
+# window, no gantry move awaited, no feeder stroke queued and no blow open. The condition of a pause. Memory only.
+function Test-RunSettled($r) {
+    $now = [double](Get-MonoMs)
+    foreach ($n in @($r.nozzles)) {
+        if (Test-NozzleBelievedDown ([int]$n) $now) { return $false }
+        if ($r.r_busy.ContainsKey([int]$n) -and $now -lt [double]$r.r_busy[[int]$n]) { return $false }
+    }
+    if ($null -ne $script:gantryTarget) { return $false }
+    $queued = 0
+    try {
+        if ($null -ne $feederSync -and $null -ne $feederSync.queue) {
+            [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
+            try { $queued = [int]$feederSync.queue.Count } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+        }
+    } catch { $queued = 0 }
+    if ($queued -gt 0) { return $false }
+    if ($null -ne $script:blowOpen -and $script:blowOpen.Count -gt 0) { return $false }
+    return $true
+}
+
+# --- the run object and its ops ------------------------------------------------------------------------------------------------
+
+# The sha256 of a text (UTF-8) as 64 lower-case hex digits, or '' when it cannot be hashed. Reads nothing else.
+function Get-RunTextSha256([string]$text) {
+    $hasher = $null
+    try {
+        $hasher = [System.Security.Cryptography.SHA256]::Create()
+        return ([System.BitConverter]::ToString($hasher.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($text)))).Replace("-", "").ToLowerInvariant()
+    } catch {
+        return ""
+    } finally {
+        if ($null -ne $hasher) { $hasher.Dispose() }
+    }
+}
+
+# The warnings the EXECUTOR adds to a run's own (the plan check's are Get-RunPlanCodes, which the page test pins):
+#   air_no_clearance - a visit whose depth leaves no air under hover_mm (the nozzle is not lowered there);
+#   air_hover_low    - hover_mm is under hover_floor_mm (1 mm): an 'air' visit then stops at the pick or place surface, or within a
+#                      millimetre of it, and a Z height is a timed belief - 'air' would be a touch (hover_mm is allowed down to 0);
+#   r_not_returned   - the run before this one left R turned (its checkpoint's r_open was not empty), and R has no home to read;
+#   r_unknown        - the checkpoint of the run before this one could not be read (state_unreadable), so whether a nozzle was left
+#                      turned is not known, and R has no home to read.
+function Get-RunExecWarningCodes { return @('air_no_clearance', 'air_hover_low', 'r_not_returned', 'r_unknown') }
+
+# The depth in mm below home an AIR visit lowers the nozzle to, or why it is not lowered. $depth is the validator's pick or place
+# depth for the row (the depth the nozzle would press to, with the pick bite or the place press in it), $allowance is that bite or
+# press, and $hover is cycle.json's hover_mm. The air depth is the depth less the allowance (the surface the part would be touched at)
+# less the hover, so the nozzle stops hover_mm ABOVE the surface and not at it. Returns @{ mm; skip } with skip '' (lower to mm),
+# 'unknown' (the plan could not work the depth out: air_depth_unknown) or 'no_clearance' (the result is not below home). Pure.
+function Get-RunAirDepth($depth, [double]$allowance, [double]$hover) {
+    if ($null -eq $depth) { return @{ mm = $null; skip = 'unknown' } }
+    $mm = [double]$depth - $allowance - $hover
+    if ($mm -le 0.0) { return @{ mm = $null; skip = 'no_clearance' } }
+    return @{ mm = [Math]::Round($mm, 3); skip = '' }
+}
+
+# The rows the check computed, by placement number. positions_all is asked for by Start-Run (keep_all_positions).
+function New-RunRows($check) {
+    $rows = @{}
+    foreach ($p in @($check.summary.positions_all)) {
+        if ($null -eq $p) { continue }
+        $rows[[int]$p.idx] = $p
+    }
+    return $rows
+}
+
+# One op: the placement's identity (idx, n, ref, feeder, row) with the op's kind, its label (the stable word the status shows as
+# current.op) and its own fields.
+function New-RunOp($base, [string]$kind, [string]$label, $extra) {
+    $op = @{}
+    foreach ($key in @($base.Keys)) { $op[$key] = $base[$key] }
+    $op.k = $kind
+    $op.label = $label
+    if ($null -ne $extra) { foreach ($key in @($extra.Keys)) { $op[$key] = $extra[$key] } }
+    return $op
+}
+
+# The ops of one batch, placement after placement (docs/CYCLE.md, "The air ops"). For a placement:
+#   move_pick, wait_gantry                     - to the feeder's pick point for this nozzle, and the arrival read-back
+#   z_down, wait_z, z_up, wait_z               - lower to hover over the pick depth, raise (skipped when there is no air under hover)
+#   boundary                                   - a pause is honoured here (the head is over the feeder, every nozzle up)
+#   r_turn                                     - turn R by the part's angle from the pocket's, as the move to the place point starts
+#   move_place, wait_gantry (and R's window)   - to the place point
+#   z_down, wait_z, z_up, wait_z               - lower to hover over the place depth, raise
+#   r_back, record, boundary                   - turn R back (net R zero), count the placement, and honour pause_each / a pause
+# The ops send nothing here: they are data, run by Invoke-RunOp. Returns the list as one object (the comma).
+function New-RunBatchOps($r, $idxs) {
+    $lim = Get-RunExecLimits
+    $ops = New-Object System.Collections.ArrayList
+    foreach ($ixv in @($idxs)) {
+        $ix = [int]$ixv
+        $row = $r.rows[$ix]
+        $n = [int]$row.nozzle
+        $base = @{ idx = $ix; n = $n; ref = [string]$row.ref; feeder = [int]$row.feeder; row = $row }
+        $pa = Get-RunAirDepth $row.pick_depth_mm ([double]$r.bite_mm) ([double]$r.hover_mm)
+        $qa = Get-RunAirDepth $row.place_depth_mm ([double]$r.press_mm) ([double]$r.hover_mm)
+        $steps = 0
+        if ($null -ne $row.r_delta_deg) { $steps = [int][Math]::Round([double]$row.r_delta_deg * [double]$lim.r_steps_per_deg) }
+        [void]$ops.Add((New-RunOp $base 'move' 'move_pick' @{ x = [double]$row.pick_x; y = [double]$row.pick_y; first = $true }))
+        [void]$ops.Add((New-RunOp $base 'wait_gantry' 'move_pick' @{ r_wait = $false }))
+        if ($pa.skip -ceq '') {
+            [void]$ops.Add((New-RunOp $base 'z_down' 'z_pick' @{ mm = [double]$pa.mm }))
+            [void]$ops.Add((New-RunOp $base 'wait_z' 'z_pick' @{}))
+            [void]$ops.Add((New-RunOp $base 'z_up' 'z_pick' @{}))
+            [void]$ops.Add((New-RunOp $base 'wait_z' 'z_pick' @{}))
+        }
+        [void]$ops.Add((New-RunOp $base 'boundary' 'z_pick' @{ each = $false; last = $false }))
+        if ($steps -ne 0) { [void]$ops.Add((New-RunOp $base 'r_turn' 'move_place' @{ steps = $steps; deg = [double]$row.r_delta_deg })) }
+        [void]$ops.Add((New-RunOp $base 'move' 'move_place' @{ x = [double]$row.place_x; y = [double]$row.place_y; first = $false }))
+        [void]$ops.Add((New-RunOp $base 'wait_gantry' 'move_place' @{ r_wait = ($steps -ne 0) }))
+        if ($qa.skip -ceq '') {
+            [void]$ops.Add((New-RunOp $base 'z_down' 'z_place' @{ mm = [double]$qa.mm }))
+            [void]$ops.Add((New-RunOp $base 'wait_z' 'z_place' @{}))
+            [void]$ops.Add((New-RunOp $base 'z_up' 'z_place' @{}))
+            [void]$ops.Add((New-RunOp $base 'wait_z' 'z_place' @{}))
+        }
+        if ($steps -ne 0) { [void]$ops.Add((New-RunOp $base 'r_back' 'r_back' @{})) }
+        [void]$ops.Add((New-RunOp $base 'record' 'record' @{}))
+        [void]$ops.Add((New-RunOp $base 'boundary' 'record' @{ each = $true; last = ($ix -eq [int]$r.last_idx) }))
+    }
+    return ,$ops
+}
+
+# Called when the ops of the current batch are used up: the next batch, after the preflight, or the end of the run. Returns
+# 'ops' (new ops are in place), 'completed' or 'fault' (the preflight refused: the machine was stopped).
+function Move-RunToNextBatch($r) {
+    $r.batch_i = [int]$r.batch_i + 1
+    if ([int]$r.batch_i -ge [int]$r.batch_count) {
+        Complete-Run $r
+        return 'completed'
+    }
+    $pf = Get-RunPreflightProblem $r.nozzles ([bool]$r.pick_mode)
+    if ($null -ne $pf) {
+        Stop-RunFault $r ([string]$pf.code) ([string]$pf.text)
+        return 'fault'
+    }
+    $r.ops = New-RunBatchOps $r @($r.batch_idx[[int]$r.batch_i])
+    $r.op_i = 0
+    return 'ops'
+}
+
+# --- faults and refusals -----------------------------------------------------------------------------------------------------
+
+# A fault of the executor's own: Invoke-Stop with the cause cycle_fault, the code in the reason ("Cycle fault <code>: <text>"). The
+# fault is put on the run first, so that Stop-ActiveRun (the stop core's stage 0) takes it as the run's why. Emits nothing to the
+# pipeline (it calls the stop core). A run that is not active is left as it is.
+function Stop-RunFault($r, [string]$code, [string]$text) {
+    if ($null -eq $r -or -not (Test-RunStateActive ([string]$r.state))) { return }
+    $r.fault = @{ code = $code; msg = $text }
+    try { Invoke-Stop ("Cycle fault " + $code + ": " + $text) 'cycle_fault' | Out-Null } catch { }
+    # The stop core's stage 0 ends the run. If it did not get that far (the core threw first), the run is ended here.
+    if (Test-RunStateActive ([string]$r.state)) { try { [void](Stop-ActiveRun 'cycle_fault') } catch { } }
+}
+
+# What to do about a refusal by a primitive (Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR). $refusal is the record (text, code)
+# or the text. A refusal by the STOP gates while a STOP is being carried out is that STOP and not a fault: the op is held (retried
+# on the next step) for at most 2 s, and a run that is still active after that faults as op_refused. Any other refusal is a fault
+# with the code its text names: zmc_move_refused (a MOVE or a profile write the ZMC refused), zmc_not_answering (a ZMC that does not
+# answer, or whose idle flags could not be read), head_rebooted, frame_not_sent (a datagram that did not leave this PC), head_unreachable
+# (the head board does not answer the ping), else op_refused. Returns 'wait', 'fault' or 'stopped'.
+function Resolve-RunRefusal($r, $refusal) {
+    if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+    $text = ""
+    $code = ""
+    if ($refusal -is [string]) { $text = [string]$refusal }
+    elseif ($null -ne $refusal) { $text = [string]$refusal.text; $code = [string]$refusal.code }
+    $now = [double](Get-MonoMs)
+    $stopClass = (($code -ceq 'stop_pending') -or ($code -ceq 'stop_halted') -or ($null -ne (Get-StopRefusal)))
+    if ($stopClass) {
+        if ($null -eq $r.hold_since_ms) { $r.hold_since_ms = $now; return 'wait' }
+        $lim = Get-RunExecLimits
+        if (($now - [double]$r.hold_since_ms) -le [double]$lim.hold_ms) { return 'wait' }
+        Stop-RunFault $r 'op_refused' $text
+        return 'fault'
+    }
+    $fc = 'op_refused'
+    # A ZMC that stopped answering shows up as the gantry gates' own words ("Gantry moving", "Axes still moving": the idle flags could not
+    # be read), so those words name the ZMC when the link is down or the ZMC's last call got no return code or a non-zero one.
+    $zmcSilent = ((-not [bool]$controllerConnected) -or ($null -ne $script:zmcLast -and ($null -eq $script:zmcLast.rc -or [int]$script:zmcLast.rc -ne 0)))
+    if ($text -like 'ZMC refused*' -or $text -like 'The * profile was not written*' -or $text -like 'The Y MOVE was not sent*') { $fc = 'zmc_move_refused' }
+    elseif ($text -like 'ZMC not answering*' -or $text -like 'ZMC not connected*') { $fc = 'zmc_not_answering' }
+    elseif ($zmcSilent -and ($text -like 'Gantry moving*' -or $text -like 'Axes still moving*')) { $fc = 'zmc_not_answering' }
+    elseif ([bool]$machineState.head_needs_reset) { $fc = 'head_rebooted' }
+    elseif ($text -like 'Head board command not delivered: the * datagram * could not be sent*') { $fc = 'frame_not_sent' }
+    elseif ($text -like 'Head board command not delivered*') { $fc = 'head_unreachable' }
+    Stop-RunFault $r $fc $text
+    return 'fault'
+}
+
+# --- one op ----------------------------------------------------------------------------------------------------------------------
+
+# Runs one op. Returns
+#   'done'    - the op is complete (a move was issued, a wait is over, a count was made): the caller goes on to the next;
+#   'wait'    - the op is waiting on a deadline or on the tick's read-back: the caller returns, and the op is asked again on the next tick;
+#   'paused'  - a boundary honoured a pause: the run is paused and the caller goes on from the next op on resume;
+#   'fault'   - the op faulted: the machine was stopped (Invoke-Stop);
+#   'stopped' - the run was ended by a stop while the op ran.
+# It sends nothing itself: every frame and every ZMC command is the server's primitive's (Start-GantryMoveTo, Move-NozzleZ,
+# Move-NozzleR), which do their own gates. A Z or R command whose datagram did not leave this PC is a fault (frame_not_sent):
+# Move-NozzleZ answers "" even then.
+# ⚠ Residuals, as in the header of this section: the E-stop is single-channel and needs a person; no external device monitoring (EDM);
+# no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+# nothing, so a Z height and an R angle are beliefs; the effect of 106r on a Z lift is unproven.
+function Invoke-RunOp($r, $op) {
+    $now = [double](Get-MonoMs)
+    $k = [string]$op.k
+    $n = [int]$op.n
+    $r.current = @{ ref = [string]$op.ref; nozzle = $n; feeder = [int]$op.feeder; op = [string]$op.label }
+
+    if ($k -ceq 'move') {
+        if ([bool]$op.first) { $r.place_start_ms = $now }
+        $script:gantryLastOutcome = $null
+        $srAll = @(Start-GantryMoveTo ([double]$op.x) ([double]$op.y))
+        $sr = $null
+        if ($srAll.Count -gt 0) { $sr = $srAll[$srAll.Count - 1] }
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if ($null -ne $sr) { return (Resolve-RunRefusal $r $sr) }
+        $r.tmark_move = $now
+        return 'done'
+    }
+
+    if ($k -ceq 'wait_gantry') {
+        $t = $script:gantryTarget
+        if ($null -ne $t) {
+            # The tick's read-back judges the move and stops the machine at its own deadline; this bound is for a read-back that cannot.
+            if ($now -gt ([double]$t.deadlineMs + 2000.0)) {
+                Stop-RunFault $r 'gantry_unconfirmed' "the gantry's arrival was not confirmed in time"
+                return 'fault'
+            }
+            return 'wait'
+        }
+        $o = [string]$script:gantryLastOutcome
+        if ($o -ceq 'arrived') {
+            if ([bool]$op.r_wait -and $r.r_busy.ContainsKey($n) -and $now -lt [double]$r.r_busy[$n]) { return 'wait' }
+            $r.timers.move_ms = [double]$r.timers.move_ms + ($now - [double]$r.tmark_move)
+            return 'done'
+        }
+        if ($null -ne $script:gantryOffTarget) {
+            Stop-RunFault $r 'gantry_off_target' ([string]$script:gantryOffTarget)
+            return 'fault'
+        }
+        Stop-RunFault $r 'gantry_unconfirmed' ("the gantry move was not confirmed (" + $o + ")")
+        return 'fault'
+    }
+
+    if ($k -ceq 'z_down' -or $k -ceq 'z_up') {
+        # A nozzle is not lowered while its R turn is still inside its busy window.
+        if ($k -ceq 'z_down' -and $r.r_busy.ContainsKey($n) -and $now -lt [double]$r.r_busy[$n]) { return 'wait' }
+        $cur = [int]$machineState.z_heights["z_$n"]
+        $steps = 0
+        if ($k -ceq 'z_down') { $steps = [int][Math]::Round([double]$op.mm * [double]$r.z_ppm) - $cur }
+        else { $steps = -$cur }
+        if (($k -ceq 'z_down' -and $steps -le 0) -or ($k -ceq 'z_up' -and $steps -ge 0)) { return 'done' }
+        $why = [string](Move-NozzleZ $n $steps)
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if ($why -ne "") { return (Resolve-RunRefusal $r $why) }
+        $zs = $null
+        if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+        if ($null -eq $zs -or -not [bool]$zs.left) {
+            Stop-RunFault $r 'frame_not_sent' ("the Z frame for nozzle " + $n + " did not leave this PC")
+            return 'fault'
+        }
+        $r.tmark_z = $now
+        return 'done'
+    }
+
+    if ($k -ceq 'wait_z') {
+        $zs = $null
+        if ($null -ne $machineState.z_state) { $zs = $machineState.z_state["z_$n"] }
+        if ($null -ne $zs -and $null -ne $zs.busy_until_ms -and $now -lt [double]$zs.busy_until_ms) { return 'wait' }
+        if ($null -ne $r.tmark_z) { $r.timers.z_ms = [double]$r.timers.z_ms + ($now - [double]$r.tmark_z); $r.tmark_z = $null }
+        return 'done'
+    }
+
+    if ($k -ceq 'r_turn' -or $k -ceq 'r_back') {
+        $steps = 0
+        $deg = 0.0
+        if ($k -ceq 'r_turn') { $steps = [int]$op.steps; $deg = [double]$op.deg }
+        else {
+            if ($r.r_open.ContainsKey($n)) { $steps = -[int]$r.r_open[$n] }
+            $lim = Get-RunExecLimits
+            $deg = [double]$steps / [double]$lim.r_steps_per_deg
+        }
+        if ($steps -eq 0) { return 'done' }
+        # The same gate the manual R routes pass (Get-NozzleRGate: armed, the head board restarted or not answering, a STOP, a nozzle that
+        # is not fitted), asked here and not left to Move-NozzleR, which carries the STOP gate alone. The belief below (r_open, the busy
+        # window, machineState.r_steps) must change only when the datagram was ALLOWED to leave: a head board that stopped answering
+        # between the batch's preflight and this op would otherwise be sent an R frame into the void and recorded as turned.
+        $rg = Get-NozzleRGate $n $true
+        if ($null -ne $rg) { return (Resolve-RunRefusal $r $rg) }
+        $mv = Move-NozzleR $n $steps 'step'
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if ($null -ne $mv.refusal) { return (Resolve-RunRefusal $r $mv.refusal) }
+        if ($k -ceq 'r_turn') { $r.r_open[$n] = [int]$steps }
+        else { [void]$r.r_open.Remove($n) }
+        $busy = [double]$r.r_base_ms + [double]$r.r_ms_per_deg * [Math]::Abs($deg)
+        $r.r_busy[$n] = $now + $busy
+        $r.timers.r_ms = [double]$r.timers.r_ms + $busy
+        # The checkpoint says which nozzles are turned and not yet turned back (r_open), so it is written as soon as that changes.
+        [void](Save-RunState $r)
+        return 'done'
+    }
+
+    if ($k -ceq 'record') {
+        # A placement is counted when its R is back: until then the nozzle's angle is still moving.
+        if ($r.r_busy.ContainsKey($n) -and $now -lt [double]$r.r_busy[$n]) { return 'wait' }
+        $r.done = [int]$r.done + 1
+        $r.done_idx = [int]$op.idx
+        $ms = 0
+        if ($null -ne $r.place_start_ms) { $ms = [int][Math]::Round($now - [double]$r.place_start_ms) }
+        [void](Save-RunState $r)
+        Write-Journal "cycle.place" ("Placement " + [string]$op.ref + " (nozzle " + $n + ", feeder " + [int]$op.feeder + ") of run " + [string]$r.uid + " finished in " + [string]$r.mode + " mode: its commands were sent, " + [int]$r.done + " of " + [int]$r.total + ".") @{
+            run_uid = [string]$r.uid; idx = [int]$op.idx; ref = [string]$op.ref; board_k = [int]$op.row.board_k; nozzle = $n; feeder = [int]$op.feeder
+            mode = [string]$r.mode; done = [int]$r.done; total = [int]$r.total; ms = $ms; picked = $false
+        } ("nozzle:" + $n)
+        Update-RunBlock
+        return 'done'
+    }
+
+    if ($k -ceq 'boundary') {
+        $want = [bool]$r.pause_req
+        if ([bool]$op.each -and [bool]$r.pause_each) { $want = $true }
+        # After the last placement there is nothing left to pause before.
+        if ([bool]$op.last) { $want = $false }
+        if (-not $want) { return 'done' }
+        if ([string]$r.state -ceq 'running') { $r.state = 'pausing' }
+        if (-not (Test-RunSettled $r)) { return 'wait' }
+        $reason = 'each'
+        if ([bool]$r.pause_req) { $reason = [string]$r.pause_reason }
+        $r.state = 'paused'
+        $r.pause_req = $false
+        $r.paused_since_ms = $now
+        [void](Save-RunState $r)
+        Write-Journal "run.paused" ("Run " + [string]$r.uid + " paused after " + [int]$r.done + " of " + [int]$r.total + " placements (" + $reason + "). The datum and the drives are kept.") @{
+            run_uid = [string]$r.uid; done = [int]$r.done; total = [int]$r.total; reason = $reason; mode = [string]$r.mode
+        } "machine"
+        Update-RunBlock
+        return 'paused'
+    }
+
+    Stop-RunFault $r 'step_exception' ("unknown op " + $k)
+    return 'fault'
+}
+
+# --- ending a run -----------------------------------------------------------------------------------------------------------------
+
+# Writes what a run that has ended leaves: run-state.json and the run.end event. Called from the tick (Step-Run) and never from the
+# stop core's stage 0. The event's end_state is completed, cancelled, stopped or interrupted; the store projects completed and
+# cancelled into its run table and keeps the other two as events (docs/JOURNAL.md). Emits nothing.
+function Complete-RunEnd($r, [string]$endState) {
+    if ($endState -ceq 'stopped' -and [string]$r.why.msg -eq "") {
+        $ls = $script:lastStop
+        if ($null -ne $ls -and [string]$ls.cause -ceq [string]$r.stop_cause) { $r.why.msg = [string]$ls.reason }
+    }
+    [void](Save-RunState $r)
+    $st = Get-RunStatus
+    $ms = $null
+    if ($null -ne $st) { $ms = $st.ms_per_part }
+    $text = "Run " + [string]$r.uid + " " + $endState + " after " + [int]$r.done + " of " + [int]$r.total + " placements"
+    if ([string]$r.why.code -ne "") { $text += " (" + [string]$r.why.code + ")" }
+    $open = @()
+    foreach ($key in @($r.r_open.Keys | Sort-Object { [int]$_ })) { $open += ([string]$key + ":" + [string]$r.r_open[$key]) }
+    # A run of no uid is the placeholder for a checkpoint that could not be read (Initialize-RunState): it never started, so no run.end is
+    # written for it (the store refuses a run.end without a run_uid). The unreadable file was journalled as config.file_unreadable at load.
+    if ([string]$r.uid -eq "") { Update-RunBlock; return }
+    Write-Journal "run.end" ($text + ".") @{
+        run_uid = [string]$r.uid; end_state = $endState; mode = [string]$r.mode; why_code = [string]$r.why.code; why_msg = [string]$r.why.msg
+        done = [int]$r.done; total = [int]$r.total; started_ms = [long]$r.started_wall_ms; ms_per_part = $ms
+        move_ms = [int][Math]::Round([double]$r.timers.move_ms); z_ms = [int][Math]::Round([double]$r.timers.z_ms); r_ms = [int][Math]::Round([double]$r.timers.r_ms)
+        r_open = @($open)
+    } "machine"
+    Update-RunBlock
+}
+
+# The last batch is done: the run is completed. Nothing is sent. The drives and the datum are kept (the operator disarms).
+function Complete-Run($r) {
+    $r.state = 'completed'
+    $r.why = @{ code = ""; msg = "" }
+    $r.ended_ms = [double](Get-MonoMs)
+    $r.current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
+    $script:runActive = $false
+    Complete-RunEnd $r 'completed'
+}
+
+# The stop core's stage 0 for a run (called by Set-StopHalts from Invoke-Stop, ahead of every board frame): MEMORY ONLY. A run that
+# holds the machine becomes 'stopped', with the fault the executor put on it (Stop-RunFault) or else the stop's own cause as its code,
+# and nothing new is issued after this. No file is written, no journal line, no ZMC call and no board frame: the file and the event
+# follow on the next tick (Step-Run, Complete-RunEnd). $machineState.run is NOT refreshed here (the stage is kept as short as it is);
+# Invoke-Stop's last stage does it (Update-RunBlock), before the answer to the STOP is built. A run that is not active is left as it
+# is. Returns whether a run was stopped.
+# ⚠ Residuals, as in the header of this section: the E-stop is single-channel and needs a person, and it is the only stop known to
+# reach all three controllers; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the
+# vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven - a stopped run may leave a nozzle down.
+function Stop-ActiveRun([string]$cause = 'other') {
+    $r = $script:run
+    if ($null -eq $r) { return $false }
+    if (-not (Test-RunStateActive ([string]$r.state))) { return $false }
+    $code = $cause
+    $msg = ""
+    if ($null -ne $r.fault) { $code = [string]$r.fault.code; $msg = [string]$r.fault.msg }
+    $r.state = 'stopped'
+    $r.why = @{ code = $code; msg = $msg }
+    $r.stop_cause = $cause
+    $r.ended_ms = [double](Get-MonoMs)
+    $r.pause_req = $false
+    $r.end_pending = 'stopped'
+    $script:runActive = $false
+    return $true
+}
+
+# --- the tick's step ---------------------------------------------------------------------------------------------------------------
+
+# One step of the executor, called by Invoke-MachineTick after the arrival read-back and the supervision. Runs ops until one is
+# waiting, 5 ms of the tick have passed or 8 ops have run (Get-RunExecLimits); never sleeps and never waits on an axis. Before each
+# op it looks at what the run must not lose behind its back (Get-RunWatchProblem). Any exception is a fault (step_exception).
+# A run a stop ended is written out here (Complete-RunEnd), once. Emits nothing to the pipeline.
+function Step-Run {
+    $r = $script:run
+    if ($null -eq $r) { return }
+    try {
+        if ($null -ne $r.end_pending) {
+            $kind = [string]$r.end_pending
+            $r.end_pending = $null
+            Complete-RunEnd $r $kind
+            return
+        }
+        if (-not (Test-RunStateActive ([string]$r.state)) -or [string]$r.state -ceq 'paused') { return }
+        $lim = Get-RunExecLimits
+        $t0 = [double](Get-MonoMs)
+        $issued = 0
+        while ($true) {
+            $st = [string]$r.state
+            if (-not (Test-RunStateActive $st) -or $st -ceq 'paused') { return }
+            $w = Get-RunWatchProblem $r
+            if ($null -ne $w) {
+                Stop-RunFault $r ([string]$w.code) ([string]$w.text)
+                return
+            }
+            if ([int]$r.op_i -ge $r.ops.Count) {
+                $nbAll = @(Move-RunToNextBatch $r)
+                $nb = ""
+                if ($nbAll.Count -gt 0) { $nb = [string]$nbAll[$nbAll.Count - 1] }
+                if ($nb -cne 'ops') { return }
+                continue
+            }
+            $op = $r.ops[[int]$r.op_i]
+            # The last thing the op wrote to the pipeline is its answer; a primitive that wrote something else cannot change it.
+            $resAll = @(Invoke-RunOp $r $op)
+            $res = ""
+            if ($resAll.Count -gt 0) { $res = [string]$resAll[$resAll.Count - 1] }
+            if ($res -ceq 'done' -or $res -ceq 'paused') {
+                $r.op_i = [int]$r.op_i + 1
+                $r.op_seq = [int]$r.op_seq + 1
+                $r.hold_since_ms = $null
+                # The tests' seam: called after an op that completed, with the run and the op, before the next is looked at.
+                if ($null -ne $script:runOpHook) { [void](& $script:runOpHook $r $op) }
+                if ($res -ceq 'paused') { return }
+                $issued++
+                if ($issued -ge [int]$lim.max_ops_per_step) { return }
+                if (([double](Get-MonoMs) - $t0) -ge [double]$lim.step_budget_ms) { return }
+                continue
+            }
+            return
+        }
+    } catch {
+        $msg = (($_.Exception.Message -replace '\s+', ' ').Trim())
+        try { Stop-RunFault $r 'step_exception' $msg } catch { }
+    }
+}
+
+# --- starting, pausing, resuming, abandoning ------------------------------------------------------------------------------------
+
+# A refusal of Start-Run, Request-Pause, Resume-Run or Abandon-Run: @{ ok = $false; code; text; check }. Pure.
+function New-RunRefusal([string]$code, [string]$text, $check = $null) {
+    return @{ ok = $false; code = $code; text = $text; check = $check; status = (Get-RunStatus) }
+}
+
+# Starts a run of $plan, in a mode this build runs ('air'). It sends NO BOARD FRAME and moves nothing - the first op is issued by the
+# next tick - but it is not silent towards the ZMC: the preflight reads its two idle flags (Test-AxesIdle: two ?IDLE queries, up to a
+# second each when the ZMC does not answer) on the calling thread. It checks the plan again (Test-RunPlanAgainst with the executor's
+# facts: every computed position kept), then the preflight (Get-RunPreflightProblem), writes run-plan.json and run-state.json
+# atomically and sets $machineState.run. A refusal changes nothing on the machine. Nothing in this build calls it: there is no run
+# route yet (step 19), and a server that starts never starts a run.
+# A previous run that a STOP ended and the tick has not yet written out (end_pending) is written out FIRST, as Abandon-Run does, so that
+# its run.end and its final checkpoint are not lost to the new run; and a previous run whose checkpoint could not be read at start-up
+# (state_unreadable) must be abandoned first (run_state_unreadable): whether a nozzle was left turned is then unknown, and the next run
+# says so (r_unknown). The two files are written plan first: a state file that failed to write after a plan that did leaves a harmless
+# plan beside the previous run's checkpoint, and both carry the plan's sha256 and the run's uid, so a reader can see they do not pair; the
+# other order could leave a checkpoint that says 'running' for a run that never started.
+# $stopPoll is the server's stop poll (a scriptblock or $null), handed to the check. Returns @{ ok; code; text; check; status }.
+# ⚠ Residuals, as in the header of this section: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no
+# controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z
+# lift is unproven. The first run of a mode is made with a hand on the E-stop.
+function Start-Run($plan, $stopPoll = $null) {
+    if (Test-RunActive) { return (New-RunRefusal 'run_active' "A run is already in progress") }
+    $old = $script:run
+    if ($null -ne $old -and $null -ne $old.end_pending) {
+        $was = [string]$old.end_pending
+        $old.end_pending = $null
+        Complete-RunEnd $old $was
+    }
+    if ($null -ne $old -and [bool]$old.unreadable -and [string]$old.state -cne 'cancelled') {
+        return (New-RunRefusal 'run_state_unreadable' "run-state.json could not be read when the server started, so whether a nozzle was left turned is not known. Look at the nozzles and abandon that run before starting another")
+    }
+    $mode = ""
+    try { if (Test-RunObject $plan) { $mode = [string](Get-CycleValue $plan 'mode') } } catch { $mode = "" }
+    if ((@(Get-RunPlanModes) -ccontains $mode) -and (@(Get-RunModesBuilt) -cnotcontains $mode)) {
+        return (New-RunRefusal 'run_mode_unavailable' ("Mode " + $mode + " is not built yet: this build runs air mode only"))
+    }
+    $facts = Get-RunPlanFacts
+    $facts.stop_poll = $stopPoll
+    $facts.keep_all_positions = $true
+    $chk = Test-RunPlanAgainst $plan $facts
+    if ([bool]$chk.stopped) { return (New-RunRefusal 'run_check_stopped' "A STOP was carried out while the plan was checked") }
+    if (-not [bool]$chk.ok) { return (New-RunRefusal 'run_check_failed' "The plan has problems: it was not started" $chk) }
+    $rows = New-RunRows $chk
+    foreach ($p in @($plan.placements)) {
+        $row = $rows[[int]$p.idx]
+        if ($null -eq $row -or $null -eq $row.pick_x -or $null -eq $row.pick_y -or $null -eq $row.place_x -or $null -eq $row.place_y) {
+            return (New-RunRefusal 'run_check_failed' ("The check computed no complete position for placement " + [int]$p.idx) $chk)
+        }
+    }
+    $nozzles = @($chk.summary.nozzles | ForEach-Object { [int]$_ })
+    $pf = Get-RunPreflightProblem $nozzles $false
+    if ($null -ne $pf) { return (New-RunRefusal ([string]$pf.code) ([string]$pf.text) $chk) }
+
+    $cycle = $facts.cycle.data
+    $uid = [string]$plan.run_uid
+    $planText = [string]($plan | ConvertTo-Json -Depth 5 -Compress)
+    $planSha = Get-RunTextSha256 $planText
+    $batchIdx = New-Object System.Collections.ArrayList
+    foreach ($b in @($plan.batches)) { [void]$batchIdx.Add(@($b | ForEach-Object { [int]$_ })) }
+    $lastBatch = @($batchIdx[$batchIdx.Count - 1])
+    $lastIdx = [int]$lastBatch[$lastBatch.Count - 1]
+    $lim0 = [long]0
+    if ($null -ne $script:boardLimitTokens) { $lim0 = [long]$script:boardLimitTokens }
+
+    # The warnings of the run: the check's own, then the executor's.
+    $warnings = New-Object System.Collections.ArrayList
+    foreach ($w in @($chk.warnings)) { [void]$warnings.Add(@{ code = [string]$w.code; args = $w.args }) }
+    $noClear = @{ pick = 0; place = 0 }
+    foreach ($p in @($plan.placements)) {
+        $row = $rows[[int]$p.idx]
+        $pa = Get-RunAirDepth $row.pick_depth_mm ([double]$cycle.pick_bite_mm.mm) ([double]$cycle.hover_mm.mm)
+        $qa = Get-RunAirDepth $row.place_depth_mm ([double]$cycle.place_press_mm.mm) ([double]$cycle.hover_mm.mm)
+        if ($pa.skip -ceq 'no_clearance') { $noClear.pick = [int]$noClear.pick + 1 }
+        if ($qa.skip -ceq 'no_clearance') { $noClear.place = [int]$noClear.place + 1 }
+    }
+    if ([int]$noClear.pick -gt 0 -or [int]$noClear.place -gt 0) {
+        [void]$warnings.Add(@{ code = 'air_no_clearance'; args = @{ pick = [int]$noClear.pick; place = [int]$noClear.place; hover_mm = [double]$cycle.hover_mm.mm } })
+    }
+    $limX = Get-RunExecLimits
+    if ([double]$cycle.hover_mm.mm -lt [double]$limX.hover_floor_mm) {
+        [void]$warnings.Add(@{ code = 'air_hover_low'; args = @{ hover_mm = [double]$cycle.hover_mm.mm; floor_mm = [double]$limX.hover_floor_mm } })
+    }
+    $prev = $old
+    if ($null -ne $prev -and $null -ne $prev.r_open -and $prev.r_open.Count -gt 0) {
+        $left = @($prev.r_open.Keys | Sort-Object { [int]$_ })
+        [void]$warnings.Add(@{ code = 'r_not_returned'; args = @{ nozzles = ($left -join ", "); run_uid = [string]$prev.uid } })
+    }
+    if ($null -ne $prev -and [bool]$prev.unreadable) {
+        [void]$warnings.Add(@{ code = 'r_unknown'; args = @{ copy = [string]$prev.unreadable_copy } })
+    }
+
+    $beliefs = [ordered]@{
+        z_height = 'timed_model'; z_timing_source = [string]$facts.z_timing_source
+        r_angle = 'open_loop'; r_timing_source = [string]$cycle.r_timing.source
+        arrival = 'zmc_counters'; vacuum = 'not_switched'; feeders = 'not_stroked'
+        part_check = [string]$plan.settings.part_check
+    }
+
+    # R is open loop: the server's count of the steps it has sent each plan nozzle, now, is the run's zero (Get-RunWatchProblem).
+    $rBase = @{}
+    foreach ($nz in $nozzles) {
+        $have = 0
+        if ($null -ne $machineState.r_steps -and $machineState.r_steps.ContainsKey("r_$nz")) { $have = [int]$machineState.r_steps["r_$nz"] }
+        $rBase[[int]$nz] = $have
+    }
+    $now = [double](Get-MonoMs)
+    $r = @{
+        uid = $uid; mode = [string]$plan.mode; state = 'running'; why = @{ code = ""; msg = "" }; fault = $null; stop_cause = ""
+        plan_sha256 = $planSha; datum_id = [string]$facts.datum_id; datum_source = [string]$facts.datum_source
+        total = @($plan.placements).Count; done = 0; done_idx = $null
+        rows = $rows; batch_idx = @($batchIdx.ToArray()); batch_i = -1; batch_count = $batchIdx.Count; last_idx = $lastIdx
+        nozzles = $nozzles; pick_mode = $false
+        ops = (New-Object System.Collections.ArrayList); op_i = 0; op_seq = 0
+        current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
+        r_open = @{}; r_busy = @{}; r_base = $rBase
+        pause_each = [bool]$plan.settings.pause_each; pause_req = $false; pause_reason = 'operator'; part_check = [string]$plan.settings.part_check
+        started_ms = $now; started_wall_ms = (Get-RunWallMs); ended_ms = $null; paused_total_ms = 0.0; paused_since_ms = $null
+        timers = @{ move_ms = 0.0; z_ms = 0.0; r_ms = 0.0 }
+        warnings = @($warnings.ToArray()); beliefs = $beliefs
+        limit0 = $lim0; end_pending = $null; hold_since_ms = $null
+        hover_mm = [double]$cycle.hover_mm.mm; bite_mm = [double]$cycle.pick_bite_mm.mm; press_mm = [double]$cycle.place_press_mm.mm
+        r_base_ms = [double]$cycle.r_timing.base_ms; r_ms_per_deg = [double]$cycle.r_timing.ms_per_deg; z_ppm = [double]$headCfg.z_pulses_per_mm
+        tmark_move = $null; tmark_z = $null; place_start_ms = $null
+    }
+
+    # The files, before anything is set: a run that cannot write its plan and its checkpoint does not start.
+    $planOk = $false
+    try {
+        $path = ""
+        if ($null -ne $runPlanFile) { $path = [string]$runPlanFile }
+        if ($path -ne "") {
+            Write-JsonAtomic $path ([ordered]@{ version = 1; run_uid = $uid; plan_sha256 = $planSha; saved_at = (Get-RunWallIso); plan = $plan }) -Backup
+            $planOk = $true
+        }
+    } catch { $planOk = $false }
+    if (-not $planOk -or -not (Save-RunState $r)) {
+        return (New-RunRefusal 'run_files_unavailable' "run-plan.json or run-state.json could not be written, so the run was not started. Nothing was sent")
+    }
+    $script:run = $r
+    $script:runActive = $true
+    $kind = 'route_test'
+    if ([string]$plan.mode -ceq 'production') { $kind = 'production' }
+    $codes = @()
+    foreach ($w in @($r.warnings)) { $codes += [string]$w.code }
+    Write-Journal "run.start" ("Run " + $uid + " started in " + [string]$plan.mode + " mode: " + $r.total + " placements in " + $r.batch_count + " batches.") @{
+        run_uid = $uid; kind = $kind; mode = [string]$plan.mode; job_name = [string]$plan.job.name; job_sha256 = [string]$plan.job.sha256
+        plan_sha256 = $planSha; started_ms = [long]$r.started_wall_ms; placements = [int]$r.total; batches = [int]$r.batch_count
+        settings = @{ batch = [int]$plan.settings.batch; pause_each = [bool]$plan.settings.pause_each; part_check = [string]$plan.settings.part_check }
+        datum_id = [string]$r.datum_id; datum_source = [string]$r.datum_source
+        files = @{ feeders_sha256 = (Get-RunFileSha256 ([string]$feedersFile)); cycle_sha256 = (Get-RunFileSha256 ([string]$cycleFile)); calibration_sha256 = (Get-RunFileSha256 ([string]$calibFile)) }
+        warnings = @($codes)
+    } "machine"
+    Update-RunBlock
+    return @{ ok = $true; code = ""; text = ""; check = $chk; status = (Get-RunStatus) }
+}
+
+# Asks for a pause: honoured at the next boundary (after a placement's pick, and after its place), not at once. A run that is running
+# becomes 'pausing'; one that is pausing or paused is left as it is. Sends nothing. Returns @{ ok; code; text; status }.
+function Request-Pause([string]$reason = 'operator') {
+    $r = $script:run
+    if ($null -eq $r -or -not (Test-RunStateActive ([string]$r.state))) { return (New-RunRefusal 'run_not_active' "There is no run to pause") }
+    if ([string]$r.state -ceq 'paused') { return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) } }
+    $r.pause_req = $true
+    $r.pause_reason = $reason
+    if ([string]$r.state -ceq 'running') { $r.state = 'pausing' }
+    Update-RunBlock
+    return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
+}
+
+# Resumes a PAUSED run: the preflight again (Get-RunPreflightProblem) and the watch (Get-RunWatchProblem: a datum of another frame, a
+# board that restarted, a LIMIT the gantry board reported since the run started - including while it was paused -, and a plan nozzle
+# whose R was turned by anything but the run), then the next op. A run that is only 'pausing' goes back to running (the pause is
+# withdrawn). A run a stop ended, or one the server restarted under, is not resumed in this build (step 21 undoes r_open and decides
+# where a held part goes): run_not_resumable. A refusal leaves the run paused and sends nothing; the operator puts the machine back, or
+# abandons the run. The next op is an absolute move, issued from wherever the gantry stands, so a resume repeats no move.
+# Nothing is forgiven: the baseline of the limit count (limit0) is the figure read at the START and is never moved by a resume, because
+# a limit report means an axis reached an end switch, no controller or drive enforces a travel limit, and after one the ZMC's counted
+# position and the datum are not to be trusted - while the resume issues an absolute move from those counters.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced
+# travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Resume-Run {
+    $r = $script:run
+    if ($null -eq $r) { return (New-RunRefusal 'run_not_active' "There is no run to resume") }
+    $st = [string]$r.state
+    if ($st -ceq 'running') { return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) } }
+    if ($st -ceq 'pausing') {
+        $r.pause_req = $false
+        $r.state = 'running'
+        Update-RunBlock
+        return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
+    }
+    if ($st -cne 'paused') { return (New-RunRefusal 'run_not_resumable' "Only a paused run can be resumed in this build") }
+    $pf = Get-RunPreflightProblem $r.nozzles ([bool]$r.pick_mode)
+    if ($null -ne $pf) { return (New-RunRefusal ([string]$pf.code) ([string]$pf.text)) }
+    $w = Get-RunWatchProblem $r
+    if ($null -ne $w) { return (New-RunRefusal ([string]$w.code) ([string]$w.text)) }
+    $now = [double](Get-MonoMs)
+    if ($null -ne $r.paused_since_ms) { $r.paused_total_ms = [double]$r.paused_total_ms + ($now - [double]$r.paused_since_ms) }
+    $r.paused_since_ms = $null
+    $r.state = 'running'
+    $r.pause_req = $false
+    [void](Save-RunState $r)
+    Write-Journal "run.resumed" ("Run " + [string]$r.uid + " resumed after " + [int]$r.done + " of " + [int]$r.total + " placements.") @{
+        run_uid = [string]$r.uid; done = [int]$r.done; total = [int]$r.total; mode = [string]$r.mode
+    } "machine"
+    Update-RunBlock
+    return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
+}
+
+# Ends a run the operator does not mean to finish: a paused run, or one a stop or a restart ended. It is 'cancelled', which is the
+# state the store's run table has for it (a stopped run is otherwise left open there). Sends nothing and moves nothing; nozzles
+# turned and not turned back stay in r_open. Returns @{ ok; code; text; status }.
+function Abandon-Run {
+    $r = $script:run
+    if ($null -eq $r) { return (New-RunRefusal 'run_not_active' "There is no run to abandon") }
+    $st = [string]$r.state
+    if ($st -cne 'paused' -and $st -cne 'stopped' -and $st -cne 'interrupted') { return (New-RunRefusal 'run_not_active' "Only a paused, stopped or interrupted run can be abandoned") }
+    # A stop's own end (the event the next tick would have written) is written first, so that the run has both ends in the journal.
+    if ($null -ne $r.end_pending) {
+        $was = [string]$r.end_pending
+        $r.end_pending = $null
+        Complete-RunEnd $r $was
+    }
+    $r.state = 'cancelled'
+    $r.why = @{ code = 'abandoned'; msg = "The operator abandoned the run" }
+    $r.ended_ms = [double](Get-MonoMs)
+    $r.pause_req = $false
+    $r.end_pending = $null
+    $script:runActive = $false
+    Complete-RunEnd $r 'cancelled'
+    return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
+}
+
+# --- after a restart ----------------------------------------------------------------------------------------------------------------
+
+# Loads run-state.json at server start. It STARTS NOTHING and sends nothing: a run that was running, pausing or paused when the server
+# went down is loaded as 'interrupted' (its checkpoint is written back so, once, and run.end is recorded as an event) and is not
+# resumed - the gantry may not be where it was, the datum is gone, and R may be turned (r_open). A run that had ended is loaded as it
+# ended, for the status. A file that is there and cannot be read is loaded as an interrupted run of no uid (state_unreadable,
+# `unreadable`), and it is NOT overwritten at load: its bytes are also kept under a name of their own (Save-UnreadableDataCopy:
+# run-state.json.unreadable-<12 hex of its sha256>, once), because the file is rewritten later - by the abandon the operator must make
+# before another run can start (run_state_unreadable), and by every checkpoint of that run - and run-state.json.bak holds one
+# generation only. Whether a nozzle was left turned is then UNKNOWN, and the next run says so (r_unknown). It is journalled as
+# config.file_unreadable. Never throws.
+function Initialize-RunState {
+    try {
+        $path = ""
+        if ($null -ne $runStateFile) { $path = [string]$runStateFile }
+        if ($path -eq "" -or -not (Test-Path -LiteralPath $path)) { return }
+        $rd = Read-DataFile $path "run-state.json"
+        if ($rd.problem -ne "" -or $null -eq $rd.data) {
+            $kept = ""
+            if ($null -ne ${function:Save-UnreadableDataCopy}) { $kept = [string](Save-UnreadableDataCopy $path) }
+            $script:run = @{
+                unreadable = $true; unreadable_copy = $kept
+                uid = ""; mode = ""; state = 'interrupted'; why = @{ code = 'state_unreadable'; msg = [string]$rd.problem }; total = 0; done = 0; done_idx = $null
+                batch_i = -1; batch_count = 0; op_seq = 0; current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }; r_open = @{}; pause_each = $false; pause_req = $false
+                part_check = "off"; plan_sha256 = ""; datum_id = ""; started_wall_ms = 0; started_ms = $null; ended_ms = $null; paused_total_ms = 0.0; paused_since_ms = $null
+                timers = @{ move_ms = 0.0; z_ms = 0.0; r_ms = 0.0 }; warnings = @(); beliefs = [ordered]@{}; nozzles = @(); r_busy = @{}
+            }
+            try {
+                Write-Journal "config.file_unreadable" ("run-state.json: " + [string]$rd.problem + ". A run of unknown identity is loaded as interrupted, whether a nozzle was left turned is not known, and no run starts until it is abandoned." + $(if ($kept -ne "") { " Its bytes are kept as " + (Split-Path -Leaf $kept) + "." } else { " Its bytes could not be copied aside." })) @{ file = "run-state.json"; load = [string]$rd.problem; copy = $(if ($kept -ne "") { Split-Path -Leaf $kept } else { "" }) }
+            } catch { }
+            return
+        }
+        $d = $rd.data
+        $open = @{}
+        if ($null -ne $d.r_open) { foreach ($pp in $d.r_open.PSObject.Properties) { $open[[int]$pp.Name] = [int]$pp.Value } }
+        $warn = @()
+        foreach ($c in @($d.warnings)) { if ($null -ne $c) { $warn += ,@{ code = [string]$c; args = $null } } }
+        $cur = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
+        if ($null -ne $d.current) { $cur = @{ ref = [string]$d.current.ref; nozzle = [int]$d.current.nozzle; feeder = [int]$d.current.feeder; op = [string]$d.current.op } }
+        $tm = @{ move_ms = 0.0; z_ms = 0.0; r_ms = 0.0 }
+        if ($null -ne $d.timers) { $tm = @{ move_ms = [double]$d.timers.move_ms; z_ms = [double]$d.timers.z_ms; r_ms = [double]$d.timers.r_ms } }
+        $was = [string]$d.state
+        $r = @{
+            uid = [string]$d.uid; mode = [string]$d.mode; state = $was; why = @{ code = [string]$d.why.code; msg = [string]$d.why.msg }
+            total = [int]$d.total; done = [int]$d.done; done_idx = $d.done_idx; batch_i = ([int]$d.batch - 1); batch_count = [int]$d.batches; op_seq = [int]$d.ops_issued
+            current = $cur; r_open = $open; pause_each = [bool]$d.pause_each; pause_req = $false; part_check = [string]$d.part_check
+            plan_sha256 = [string]$d.plan_sha256; datum_id = [string]$d.datum_id; started_wall_ms = [long]$d.started_ms; started_ms = $null; ended_ms = $null
+            paused_total_ms = 0.0; paused_since_ms = $null; timers = $tm; warnings = @($warn); beliefs = [ordered]@{}; nozzles = @(); r_busy = @{}
+        }
+        $script:run = $r
+        if (Test-RunStateActive $was) {
+            $r.state = 'interrupted'
+            $r.why = @{ code = 'server_restarted'; msg = ("The server restarted while the run was " + $was + ". Nothing was resumed: the gantry, the datum and R are not as they were.") }
+            Complete-RunEnd $r 'interrupted'
+        }
+    } catch {
+        try { $script:run = $null } catch { }
+    }
 }

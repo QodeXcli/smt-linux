@@ -150,7 +150,12 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the run_plan cause and its rule, for the four refusals of POST /api/run/check
 # (run_plan_unavailable, run_plan_body, run_plan_failed, run_plan_stopped). Their texts began "Run plan " and fell to refusal_other, which
 # the store's own check forbids (scripts/test_journal_store.py reads every Send-Refusal literal of the server).
-CLASSIFIER_VERSION = 15              # bump when a rule below changes: old rows are re-classified
+# Production-cycle plan step 18 (CLASSIFIER_VERSION 16): the cycle executor's events. run.resumed and cycle.place are registered
+# kinds (category run, info), and a run.end may say 'stopped' or 'interrupted' besides 'completed' and 'cancelled': those two are
+# stored as events and project no row, because the run table's end_state has no value for them (a stopped run stays open there until
+# it is abandoned, and the abandon is a run.end 'cancelled'). No cause is new: a stop the executor takes is cycle_fault, whose rule
+# (^Cycle fault) the stop's reason already begins with.
+CLASSIFIER_VERSION = 16              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -350,6 +355,11 @@ EVENT_KINDS = [
     # runs and production
     ("run.start", "run", "info", "اجرا شروع شد"),
     ("run.paused", "run", "info", "اجرا مکث کرد"),
+    # Production-cycle plan step 18: the cycle executor (cycle.ps1) writes run.start, run.paused and run.end itself, and these two.
+    # cycle.place says the commands of one placement were SENT; the vendor boards acknowledge nothing, so it says nothing of what the
+    # machine did, and in air mode no part is picked.
+    ("run.resumed", "run", "info", "اجرا از مکث ادامه یافت"),
+    ("cycle.place", "run", "info", "نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود)"),
     ("run.end", "run", "info", "پایان اجرا"),
     ("production.record", "run", "info", "اجرا تمام و ثبت شد"),
     ("production.counters_reset", "run", "notice", "شمارنده‌های تولید صفر شد"),
@@ -579,6 +589,10 @@ MEASUREMENT_KINDS = ("repeat_test", "wobble", "homing")
 MEASUREMENT_OUTCOMES = ("done", "aborted", "failed")
 MAINTENANCE_ACTIONS = ("reset", "service", "replace", "clean", "inspect")
 RUN_END_STATES = ("completed", "cancelled")
+# Production-cycle plan step 18: a run.end event may also say that a STOP ended the run ('stopped') or that a server restart found it
+# running ('interrupted'). The run table's end_state has no value for either (its CHECK allows the two above), so those two are events
+# only: the run row stays open until the run is abandoned, which is a run.end 'cancelled'.
+RUN_END_EVENT_STATES = RUN_END_STATES + ("stopped", "interrupted")
 # A nozzle or feeder number outside the machine is a bad line, not a new subject.
 SUBJECT_RANGES = {"nozzle": (1, 12), "feeder": (1, 80)}
 
@@ -1302,8 +1316,10 @@ def _validate_data(kind, d):
     elif kind in ("run.start", "run.end"):
         _need_str(d, "run_uid", kind)
         _check_time(d, "started_ms", kind + " data")
-        if kind == "run.end" and d.get("end_state") not in RUN_END_STATES:
-            raise BadLine("run.end end_state must be one of %s" % ", ".join(RUN_END_STATES))
+        if kind == "run.end" and d.get("end_state") not in RUN_END_EVENT_STATES:
+            raise BadLine("run.end end_state must be one of %s" % ", ".join(RUN_END_EVENT_STATES))
+    elif kind in ("run.resumed", "cycle.place"):
+        _need_str(d, "run_uid", kind)
 
 
 def parse_line(raw):
@@ -1622,7 +1638,7 @@ def _project(cur, env, eid, cause, source_off, ctx):
                     (d["key"], json.dumps(d["value"], ensure_ascii=False, allow_nan=False), eid))
     elif kind == "config.file_changed":
         _project_config(cur, d, eid, t)
-    elif kind in ("run.start", "run.end"):
+    elif kind == "run.start" or (kind == "run.end" and d.get("end_state") in RUN_END_STATES):
         _project_run_page(cur, env, eid, ctx)
     elif kind == "production.record":
         _project_production(cur, env, eid, source_off, ctx)

@@ -149,9 +149,11 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `calibration.saved` | config | info | کالیبراسیون نازل ذخیره شد | server: `Write-CalibFile` *(step 6)* |
 | `job.saved` | config | info | برنامهٔ برد ذخیره شد | server: `/api/job/save` *(step 6)* |
 | `setting.changed` | config | info | تنظیم سوابق عوض شد | page, through the journal service (`/api/settings`) |
-| `run.start` | run | info | اجرا شروع شد | page, through the journal service (`/api/page-event`) |
-| `run.paused` | run | info | اجرا مکث کرد | page, through the journal service |
-| `run.end` | run | info | پایان اجرا | page, through the journal service |
+| `run.start` | run | info | اجرا شروع شد | page, through the journal service (`/api/page-event`); and the server's cycle executor, `Start-Run` in `cycle.ps1`, with the plan's sha256, the mode, the settings and the sha256 of `feeders.json`, `cycle.json` and `nozzle-calibration.json` *(production-cycle step 18)* |
+| `run.paused` | run | info | اجرا مکث کرد | page, through the journal service; and the executor, at a placement boundary: `data.reason` is `operator` or `each` *(step 18)* |
+| `run.resumed` | run | info | اجرا از مکث ادامه یافت | server: the executor's `Resume-Run`, after the preflight and the watch (a limit token reported at any time since the run started, paused or not, a datum of another frame, a board that restarted or an R turn made by anything but the run refuses the resume instead: nothing is forgiven) *(step 18)* |
+| `cycle.place` | run | info | نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود) | server: the executor, once per placement, at its `record` op; subject `nozzle:N`; `data` has the run, the placement's `idx` and `ref`, the feeder, the mode, `done` of `total`, `ms` and `picked` (false in air mode) *(step 18)* |
+| `run.end` | run | info | پایان اجرا | page, through the journal service; and the executor, for `completed`, `cancelled`, `stopped` and `interrupted` *(step 18)* |
 | `production.record` | run | info | اجرا تمام و ثبت شد | the server's `production-log.jsonl`, read by the store (this step) |
 | `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server: `/api/production/reset-counters`, with the counters it replaced *(step 6)* |
 | `measurement` | measurement | info | اندازه‌گیری | page, through the journal service (`/api/measurements`) |
@@ -287,6 +289,36 @@ ahead of every rule that matches a word anywhere in a text, so the exception's o
 cannot give it another cause: the cause is `run_plan`. Until the rule existed these four texts fell to `refusal_other`, which the store's own
 check (`scripts/test_journal_store.py`, which reads every `Send-Refusal` literal of the server) forbids. A plan that FAILS the check is not
 a refusal: it is an answer (HTTP 200, `ok: false`) and writes no refusal row. The route's own code is in `docs/CYCLE.md`.
+
+The cycle executor's events (production-cycle plan step 18, `CLASSIFIER_VERSION` 16). `cycle.ps1` writes five kinds of its own, all in
+the category `run` and all `info`: `run.start` (when `Start-Run` has written `run-plan.json` and `run-state.json`), `run.paused` (at a
+placement boundary), `run.resumed` (`Resume-Run`), `cycle.place` (once per placement, at its `record` op) and `run.end`. They are the
+same kinds the page's runner posts, written by the server instead; the `run_uid` is the plan's. No event is written per tick and none
+per op.
+- `run.end` says `completed`, `cancelled`, `stopped` or `interrupted`. The store's `run` table holds only the first two
+  (`end_state` CHECK), so a `stopped` or an `interrupted` end is an event and projects no row: a stopped run stays open in the run
+  table until it is abandoned, and the abandon is a `run.end` with `cancelled`. `RUN_END_EVENT_STATES` lists the four; a fifth
+  state, or a `run.end` with no `run_uid`, is a bad line. `run.resumed` and `cycle.place` need `data.run_uid` as well.
+- `cycle.place` means the placement's commands were SENT. The vendor boards acknowledge nothing, so it says nothing of what the
+  machine did, and in air mode (the only mode this build runs) no part is picked and no feeder is stroked: `data.picked` is false.
+  Its title says so. A count of `cycle.place` events is a count of placements the executor issued, not of parts on a board.
+- No cause is new. A stop the executor takes is `Invoke-Stop` with the cause `cycle_fault` and a reason that begins
+  `Cycle fault <code>: `, the code being the run's `why` (`zmc_move_refused`, `gantry_off_target`, `head_rebooted`, `step_exception`
+  and the rest of `docs/CYCLE.md`); the existing `cycle_fault` row and its rule `^Cycle fault` classify it. A STOP that is not the
+  executor's (the button, the second door, a lost ZMC) keeps its own cause, and the run's `why.code` is then that cause. The version
+  moved from 15 to 16 because the registry grew (two kinds, one validator rule), so a database stored under 15 is re-classified at
+  its next start; no stored row changes cause.
+- Not journalled: the executor's refusals to start (`Start-Run` answers them to its caller and writes nothing), the ops, the
+  waits, the faults' texts beyond the stop's own `safe_state` row, and anything per tick.
+- Two kinds that already existed are written by the executor's files: `config.file_unreadable` when `run-state.json` is there at the
+  server's start and cannot be read (`data.file`, `data.load`, and from step 18 `data.copy`, the name of the copy of its bytes kept
+  beside it, `run-state.json.unreadable-<first 12 hex digits of the sha256>`; the run of unknown identity that is loaded in its place
+  writes no `run.end`, because the store refuses one without a `run_uid`), and `state.write_failed` when a checkpoint cannot be
+  written (at most one a minute; it never stops a run).
+⚠ A record, not a safety function. The executor's events stop nothing and detect nothing in time. The standing residuals are unchanged: the
+E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
+enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift
+is unproven.
 
 The feeder refusals (production-cycle plan step 3, `CLASSIFIER_VERSION` 3). A feeder outside
 1..80 or an interval outside 10..500 ms is `request_invalid`. `feeders_halted` is a stroke asked
@@ -1073,7 +1105,7 @@ with the headers only. There is one request per connection (HTTP/1.0).
 | POST | body | spooled as |
 |---|---|---|
 | `/api/measurements` | `{uid, kind, outcome, t_ms?, ...}`: kind `repeat_test`, `wobble` or `homing`; outcome `done`, `aborted` or `failed` | `measurement`, with the body as its data |
-| `/api/page-event` | `{uid, kind, data, t_ms?}`, kind `run.start`, `run.end` or `run.paused` | that kind. `run.start` and `run.end` need `data.run_uid`, and `run.end` an `end_state` (`completed` or `cancelled`). No other kind is accepted: the page cannot post an arm or a stop |
+| `/api/page-event` | `{uid, kind, data, t_ms?}`, kind `run.start`, `run.end` or `run.paused` | that kind. `run.start` and `run.end` need `data.run_uid`, and `run.end` an `end_state` (`completed` or `cancelled` from the page; the store also accepts `stopped` and `interrupted`, which only the server's executor writes, see *The cycle executor's events*). No other kind is accepted: the page cannot post an arm or a stop |
 | `/api/note` | `{uid, text, subject?, t_ms?}`: text of 1 to 4000 characters, a subject like `nozzle:3` or `feeder:17` | `note` |
 | `/api/usage/reset` | `{uid, item, metric, action, note?}`, action `reset` by default | `maintenance.action`: a reset marker, never a zeroing |
 | `/api/settings` | `{key, value, uid?}`, key `shifts` or `backup_mirror_dir` | `setting.changed`. Shifts must parse (one to six `{name, start}`). `backup_mirror_dir` is an absolute folder, or null for none |
@@ -2002,7 +2034,8 @@ Implementation choices taken in step 2, each the conservative one. Each can chan
   twice.
 - An event with empty `data` stores NULL; an unknown kind gets severity `notice`; a production
   line with neither `finished_ms` nor `started_ms` goes to `bad_line`.
-- `run.paused` is stored as an event only: the `run` table has no column for it. A `run.end`
+- `run.paused`, `run.resumed` and `cycle.place` are stored as events only: the `run` table has no column for them (and, from
+  production-cycle step 18, neither has it a value for a `run.end` that says `stopped` or `interrupted`). A `run.end`
   that arrives before its `run.start` (an outbox retry) makes a row the start then completes:
   the start's kind and day replace the end's guesses, so the order does not matter.
 - Three Persian health texts beyond the plan's banner list, in the same form (why, and what

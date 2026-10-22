@@ -98,15 +98,24 @@ for ($i = 0; $i -lt $srv.server.top.Count; $i++) { if ($srv.server.top[$i].Exten
 Check ($scriptDirIdx -ge 0 -and $dotIdx -gt $scriptDirIdx) "(0) ... after `$scriptDir is set"
 
 # cycle.ps1 names no command that sends, moves, stops or writes: the validator reads and computes.
-$cycleAst = [System.Management.Automation.Language.Parser]::ParseInput($srv.cycle.text, [ref]$null, [ref]$null)
+# Plan step 18 added the cycle EXECUTOR to the same file, below one marker line, and the executor moves the machine (through the
+# server's primitives) and writes its files; so this rule is kept for the VALIDATOR, the part of the file above the marker, and
+# scripts/test_cycle_sim.ps1 holds the executor to its own rules (no sender, no socket, no sleep, no frame the cycle never sends).
+$execMarker = '# === RUN EXECUTOR BEGIN'
+$markerAt = $srv.cycle.text.IndexOf($execMarker, [System.StringComparison]::Ordinal)
+Check ($markerAt -gt 0 -and $srv.cycle.text.IndexOf($execMarker, $markerAt + 1, [System.StringComparison]::Ordinal) -lt 0) "(0) cycle.ps1 has the RUN EXECUTOR marker once, below the validator"
+$validatorText = $srv.cycle.text
+if ($markerAt -gt 0) { $validatorText = $srv.cycle.text.Substring(0, $markerAt) }
+$cycleAst = [System.Management.Automation.Language.Parser]::ParseInput($validatorText, [ref]$null, [ref]$null)
 $cmdNames = @($cycleAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ } | Sort-Object -Unique)
 $forbidden = @('Send-Head-Udp', 'Send-Gantry-Udp', 'Zmc-Exec', 'Read-ZmcInteger', 'Start-GantryMoveTo', 'Move-NozzleZ', 'Move-NozzleR', 'Invoke-Stop', 'Enter-SafeState',
     'Write-JsonAtomic', 'Save-CycleFile', 'Write-CalibFile', 'Set-Content', 'Add-Content', 'Out-File', 'Remove-Item', 'New-Item', 'Copy-Item', 'Move-Item',
     'Invoke-HeadPingNow', 'Start-HeadPing', 'Update-HeadPing', 'Start-Process', 'Invoke-WebRequest', 'Invoke-RestMethod', 'Start-Sleep', 'Start-Job',
     'Write-Journal', 'Set-Datum', 'Invoke-Arm', 'Set-NozzleVacuum', 'Add-FeederStroke', 'Clear-FeederQueue', 'Sync-Hardware-State')
 $usedForbidden = @($cmdNames | Where-Object { $forbidden -contains $_ })
-Check ($usedForbidden.Count -eq 0) ("(0) cycle.ps1 names no command that sends, moves, stops, sleeps or writes (found: " + ($usedForbidden -join ", ") + ")")
-Check (-not [regex]::IsMatch($srv.cycle.text, 'System\.Net\.Sockets|UdpClient|NetworkInformation\.Ping|\[System\.IO\.File\]::(Write|Append|Delete|Move|Copy)')) "(0) cycle.ps1 opens no socket, no ping and writes no file"
+Check ($usedForbidden.Count -eq 0) ("(0) the validator part of cycle.ps1 names no command that sends, moves, stops, sleeps or writes (found: " + ($usedForbidden -join ", ") + ")")
+Check (-not [regex]::IsMatch($validatorText, 'System\.Net\.Sockets|UdpClient|NetworkInformation\.Ping|\[System\.IO\.File\]::(Write|Append|Delete|Move|Copy)')) "(0) the validator part of cycle.ps1 opens no socket, no ping and writes no file"
+Check (-not [regex]::IsMatch($srv.cycle.text, 'System\.Net\.Sockets|UdpClient|NetworkInformation\.Ping|\[System\.IO\.File\]::(Write|Append|Delete|Move|Copy)')) "(0) cycle.ps1 as a whole opens no socket, no ping and writes no file"
 # A server route that calls the validator is behind a Get-Command guard.
 $callSites = @([regex]::Matches($srv.server.text, 'Test-RunPlan\b'))
 Check ($callSites.Count -ge 2 -and $srv.server.text -match 'Get-Command Test-RunPlan -ErrorAction SilentlyContinue') "(0) the server calls Test-RunPlan only behind a Get-Command guard"

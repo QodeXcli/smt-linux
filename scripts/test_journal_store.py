@@ -1073,7 +1073,8 @@ js.reclassify(conn)
 # that rule and its cause too and made it 14: above both sides' values (13 and 5), so a database stored under either re-classifies
 # on its next start. The pin below moved from 13 to 14 and is as exact as before.
 # Production-cycle plan step 17 (the run_plan cause and its rule, for the four refusals of POST /api/run/check) made it 15: the pin
-# moved from 14 to 15 and is as exact as before.
+# moved from 14 to 15 and is as exact as before. Step 18 (the cycle executor's events: run.resumed, cycle.place, and a run.end that
+# may say stopped or interrupted) made it 16: the pin moved from 15 to 16 and is as exact as before.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
       # 13, not 12: see the comment above. The merge of the journal and production-cycle tracks removed the journal track's
@@ -1081,7 +1082,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # 14, not 13: the merge of the 0201 track then removed that track's head_reports rule (a third name for the same
       # condition, on its version 5) and the version had to end above both sides again (13 and 5).
       # 15, not 14: plan step 17 added the run_plan rule (a changed rule is a bump: old rows are re-classified).
-      and js.CLASSIFIER_VERSION == 15)
+      # 16, not 15: plan step 18 registered run.resumed and cycle.place and let a run.end say stopped or interrupted (no rule
+      # changed: a stop the executor takes is cycle_fault, whose rule already existed; the version is bumped with the registry).
+      and js.CLASSIFIER_VERSION == 16)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1164,7 +1167,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "13", not "12": the merge of the journal and production-cycle tracks made CLASSIFIER_VERSION 13 (see above)
       # "14", not "13": the merge of the 0201 track made it 14 (see above)
       # "15", not "14": production-cycle plan step 17 added the run_plan rule and made it 15 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "15", changed8)
+      # "16", not "15": production-cycle plan step 18 registered the executor's kinds and made it 16 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "16", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -2870,6 +2874,39 @@ block = re.sub(r"\s*\n#\s*", " ", SERVER[i:j]) if 0 <= i < j else ""
 gone = [r for r in RESIDUALS if r not in block]
 check("webui-server.ps1's journal block states it is a record, not a safety function, with every residual",
       "RECORD, not a safety function" in block and "no E-stop event kind" in block and not gone, gone)
+# Production-cycle plan step 18: what cycle.ps1's executor writes. Its Write-Journal calls name registered kinds as quoted constants
+# (the executor is below the RUN EXECUTOR BEGIN marker), none of them is an E-stop kind, and the only cause it gives the stop core is
+# one the store knows, whose rule the stop's reason ("Cycle fault <code>: ...") matches.
+CYCLE_PS1 = open(os.path.join(ROOT, "cycle.ps1"), encoding="utf-8-sig").read()
+EXEC_AT = CYCLE_PS1.find("# === RUN EXECUTOR BEGIN")
+EXEC = CYCLE_PS1[EXEC_AT:] if EXEC_AT >= 0 else ""
+cyc_written, cyc_not_constant, cyc_stops = [], [], []
+for n, text in enumerate(EXEC.splitlines(), 1):
+    if text.lstrip().startswith("#"):
+        continue
+    for m in re.finditer(r"Write-Journal(?![\w-])", text):
+        lit = re.match(r"""\s+(["'])([^"'`$]+)\1""", text[m.end():])
+        if lit:
+            cyc_written.append(lit.group(2))
+        else:
+            cyc_not_constant.append("cycle.ps1 (executor) line %d: %s" % (n, text.strip()[:120]))
+    for m in re.finditer(r"Invoke-Stop\s+\(\"([^\"]*)\"[^)]*\)\s+'([a-z_]+)'", text):
+        cyc_stops.append((m.group(1), m.group(2)))
+check("found the executor and its Write-Journal calls", EXEC_AT >= 0 and len(cyc_written) >= 6,
+      (EXEC_AT, sorted(set(cyc_written))))
+check("... each names its kind as a quoted constant", not cyc_not_constant, cyc_not_constant)
+check("... the executor writes run.start, run.paused, run.resumed, run.end and cycle.place (and state.write_failed and config.file_unreadable), and nothing else",
+      set(cyc_written) == {"run.start", "run.paused", "run.resumed", "run.end", "cycle.place", "state.write_failed", "config.file_unreadable"}, sorted(set(cyc_written)))
+unknown = sorted({k for k in cyc_written if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
+check("every kind the executor writes is in EVENT_KINDS with a Persian title", not unknown, unknown)
+check("... all of them in the category run (state.write_failed is the system's, config.file_unreadable the config's), and none is an E-stop kind",
+      all(js.KIND_INFO[k][0] == "run" for k in cyc_written if k not in ("state.write_failed", "config.file_unreadable"))
+      and not [k for k in cyc_written if re.search(r"(^|\.)e_?stop", k)])
+check("the executor gives the stop core exactly one cause, cycle_fault, which the store knows as a safe-state cause",
+      cyc_stops and {c for _, c in cyc_stops} == {"cycle_fault"} and "cycle_fault" in js.SAFE_STATE_CAUSES, cyc_stops)
+check("... and the reason it gives begins 'Cycle fault ', which the store's own rule reads as cycle_fault as well",
+      js.classify_safe_state("Cycle fault zmc_move_refused: ZMC refused the move") == "cycle_fault"
+      and js.classify_safe_state("Cycle fault step_exception: x", {"cause": "cycle_fault"}) == "cycle_fault")
 # Step 6: every metric the server counts has a row title, and send_errors says the frames were
 # NOT sent, so it cannot be read as a count of strokes.
 counted = set(re.findall(r'Add-JournalCount \([^)]*\) "([a-z_]+)"', SERVER)) | set(re.findall(r'"\|([a-z_]+)"', SERVER))
@@ -3180,6 +3217,70 @@ check("the route-test report counts the completed run once, and lists the cancel
       rep["totals"]["runs"] == 1 and rep["totals"]["placements"] == 2 and rep["totals"]["cancelled"] == 1
       and rep["totals"]["open"] == 1 and [c["run_uid"] for c in rep["cancelled_runs"]] == ["RE"]
       and [o["run_uid"] for o in rep["open_runs"]] == ["RS"], rep["totals"])
+conn.close()
+
+# ==========================================================================================
+# 23. The cycle executor's events (production-cycle plan step 18, CLASSIFIER_VERSION 16)
+# ==========================================================================================
+# The executor writes run.start, run.paused, run.resumed, run.end and cycle.place. A run.end says completed, cancelled, stopped or
+# interrupted; the run table has no value for the last two, so those are events only and the run stays open (a stop is not an end the
+# table can hold). cycle.place says the commands of a placement were SENT; it carries a nozzle subject.
+root = new_root("step18")
+conn = opened(root)
+E0 = T0 + 2_400_000
+UID = "b3a9f1c2-5d4e-4f7a-9c1b-0e2d3f4a5b6c"
+spool_file(root, "journal-20261019T060000Z-" + "u" * 32 + ".jsonl",
+           page_line(UID, "run.start", E0, data={"run_uid": UID, "kind": "route_test", "job_name": "panel.csv", "started_ms": E0}),
+           line("ps", "e" * 32, 1, "cycle.place", E0 + 1000, msg="Placement R1-1 finished", subj="nozzle:3",
+                data={"run_uid": UID, "idx": 0, "ref": "R1-1", "nozzle": 3, "feeder": 3, "mode": "air", "done": 1, "total": 2,
+                      "ms": 900, "picked": False}),
+           line("ps", "e" * 32, 2, "run.paused", E0 + 2000, msg="Run paused", subj="machine",
+                data={"run_uid": UID, "done": 1, "total": 2, "reason": "operator", "mode": "air"}),
+           line("ps", "e" * 32, 3, "run.resumed", E0 + 3000, msg="Run resumed", subj="machine",
+                data={"run_uid": UID, "done": 1, "total": 2, "mode": "air"}),
+           line("ps", "e" * 32, 4, "run.end", E0 + 4000, msg="Run stopped", subj="machine",
+                data={"run_uid": UID, "end_state": "stopped", "why_code": "zmc_not_answering", "done": 1, "total": 2,
+                      "started_ms": E0, "ms_per_part": 1500, "r_open": []}),
+           line("ps", "e" * 32, 5, "run.end", E0 + 5000, msg="Run interrupted", subj="machine",
+                data={"run_uid": "other-run", "end_state": "interrupted", "why_code": "server_restarted", "done": 0, "total": 2,
+                      "started_ms": E0}))
+st = drain(conn, root)
+kinds18 = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT kind, category, severity FROM event WHERE kind IN "
+                                                    "('cycle.place','run.paused','run.resumed','run.end')").fetchall()}
+check("the executor's events are stored whole: no bad line, the run.start and five events of the executor",
+      st.get("bad_lines", 0) == 0 and one(conn, "SELECT COUNT(*) FROM event WHERE kind IN ('run.start','run.paused','run.resumed','run.end','cycle.place')") == 6,
+      (st, kinds18))
+check("... run.resumed and cycle.place are registered as run, info; a nozzle subject is kept on cycle.place",
+      kinds18.get("run.resumed") == ("run", "info") and kinds18.get("cycle.place") == ("run", "info")
+      and one(conn, "SELECT subject FROM event WHERE kind='cycle.place'") == "nozzle:3")
+check("... a run.end 'stopped' or 'interrupted' is an event and projects no run row: the stopped run stays open, the other has none",
+      one(conn, "SELECT COUNT(*) FROM event WHERE kind='run.end'") == 2
+      and conn.execute("SELECT run_uid, end_state FROM run ORDER BY run_uid").fetchall() == [(UID, None)])
+spool_file(root, "journal-20261019T060000Z-" + "v" * 32 + ".jsonl",
+           line("ps", "f" * 32, 1, "run.end", E0 + 6000, msg="Run cancelled", subj="machine",
+                data={"run_uid": UID, "end_state": "cancelled", "why_code": "abandoned", "done": 1, "total": 2, "started_ms": E0}))
+drain(conn, root)
+check("... and the abandon that follows (a run.end 'cancelled') closes the same run",
+      conn.execute("SELECT run_uid, end_state FROM run").fetchall() == [(UID, "cancelled")])
+# An unreadable run-state.json is journalled at the server's start as config.file_unreadable, with the name of the copy of its bytes the
+# server kept beside it; the run of unknown identity loaded in its place writes no run.end (the store refuses one without a run_uid).
+spool_file(root, "journal-20261019T060000Z-" + "w" * 32 + ".jsonl",
+           line("ps", "h" * 32, 1, "config.file_unreadable", E0 + 7000, msg="run-state.json: unreadable", subj="",
+                data={"file": "run-state.json", "load": "unreadable", "copy": "run-state.json.unreadable-0123456789ab"}))
+st = drain(conn, root)
+fu = conn.execute("SELECT category, severity, data FROM event WHERE kind='config.file_unreadable'").fetchall()
+check("a config.file_unreadable for run-state.json is stored whole, with the name of the kept copy",
+      st.get("bad_lines", 0) == 0 and len(fu) == 1 and fu[0][0] == "config" and json.loads(fu[0][2]).get("copy") == "run-state.json.unreadable-0123456789ab", (st, fu))
+for what, kind, data in (("a run.end with an end_state of its own", "run.end", {"run_uid": UID, "end_state": "vanished"}),
+                         ("a run.end with no run_uid", "run.end", {"end_state": "stopped"}),
+                         ("a run.resumed with no run_uid", "run.resumed", {"done": 1}),
+                         ("a cycle.place with no run_uid", "cycle.place", {"idx": 0})):
+    try:
+        js.parse_line(line("ps", "g" * 32, 1, kind, E0, data=data).rstrip(b"\n"))
+        refused = False
+    except js.BadLine:
+        refused = True
+    check("%s is a bad line, not an event" % what, refused)
 conn.close()
 
 shutil.rmtree(TMP, ignore_errors=True)

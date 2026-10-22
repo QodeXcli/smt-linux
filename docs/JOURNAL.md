@@ -150,7 +150,7 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `job.saved` | config | info | برنامهٔ برد ذخیره شد | server: `/api/job/save` *(step 6)* |
 | `setting.changed` | config | info | تنظیم سوابق عوض شد | page, through the journal service (`/api/settings`) |
 | `run.start` | run | info | اجرا شروع شد | page, through the journal service (`/api/page-event`); and the server's cycle executor, `Start-Run` in `cycle.ps1`, with the plan's sha256, the mode, the settings and the sha256 of `feeders.json`, `cycle.json` and `nozzle-calibration.json` *(production-cycle step 18)* |
-| `run.paused` | run | info | اجرا مکث کرد | page, through the journal service; and the executor, at a placement boundary: `data.reason` is `operator` or `each` *(step 18)* |
+| `run.paused` | run | info | اجرا مکث کرد | page, through the journal service; and the executor, at a placement boundary: `data.reason` is `operator`, `each` or, from step 19, `console_lost` (the console was not heard for 10 s while the run was running: a pause, nothing is stopped) *(steps 18 and 19)* |
 | `run.resumed` | run | info | اجرا از مکث ادامه یافت | server: the executor's `Resume-Run`, after the preflight and the watch (a limit token reported at any time since the run started, paused or not, a datum of another frame, a board that restarted or an R turn made by anything but the run refuses the resume instead: nothing is forgiven) *(step 18)* |
 | `cycle.place` | run | info | نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود) | server: the executor, once per placement, at its `record` op; subject `nozzle:N`; `data` has the run, the placement's `idx` and `ref`, the feeder, the mode, `done` of `total`, `ms` and `picked` (false in air mode) *(step 18)* |
 | `run.end` | run | info | پایان اجرا | page, through the journal service; and the executor, for `completed`, `cancelled`, `stopped` and `interrupted` *(step 18)* |
@@ -272,6 +272,8 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
 | `cycle_data` | `refusal` | notice | داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است |
 | `run_plan` | `refusal` | notice | بررسی برنامهٔ اجرا انجام نشد (برنامه خوانده نشد، سرور بررسی را نداشت، بررسی با خطا تمام شد، یا STOP آن را قطع کرد) |
+| `run_busy` | `refusal` | notice | درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP) |
+| `run_refused` | `refusal` | notice | اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا) |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
 
 The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every refusal of a cycle route begins
@@ -308,6 +310,26 @@ per op.
   executor's (the button, the second door, a lost ZMC) keeps its own cause, and the run's `why.code` is then that cause. The version
   moved from 15 to 16 because the registry grew (two kinds, one validator rule), so a database stored under 15 is re-classified at
   its next start; no stored row changes cause.
+
+The busy allowlist and the run routes (production-cycle plan step 19, `CLASSIFIER_VERSION` 17). Two refusal causes are new, and both are
+notices: nothing was started, moved or sent.
+
+- `run_busy`: while a run is RUNNING or PAUSING, the server answers every `/api` request that is not on the allowlist with
+  `Busy: a run is in progress - pause or stop it first` (code `run_busy`) before the route runs. That text begins `Busy:` like the
+  homing watch's `Busy: the gantry is homing. Only STOP is served until it finishes.`, which keeps the cause `busy`, so the `run_busy` rule
+  (`^Busy: a run is in progress`) stands BEFORE the `busy` rule in `REFUSAL_RULES`. While the run is paused the allowlist lets everything
+  through again and no such row is written.
+- `run_refused`: `POST /api/run/start`, `/pause`, `/resume` and `/abandon` refuse with `Run refused: <why>` (the executor's own text, which can
+  hold any words at all: the rule `^Run refused:` is anchored, and stands before every rule that matches a word anywhere in a text). The
+  route's own code (`run_check_failed`, `run_mode_unavailable`, `run_active`, `run_not_active`, `run_not_resumable`, `not_armed`, ...) is
+  in `docs/CYCLE.md`. A start refused for its BODY (`Run plan refused: ...`) keeps `run_plan`.
+- No safe-state cause is new. A console that is not heard for 10 s PAUSES the run (`run.paused`, `data.reason` `console_lost`, and the run's
+  `why.code` `console_lost` until it is resumed); it is not a stop and writes no `safe_state` row. The existing safe-state cause
+  `console_lost` stays reserved, as before, for a stop. A STOP during a run is the stop core's, with the cause of whoever asked
+  (`software_stop`, `sentinel_stop` for the second door, `operator_disarm` for a disarm, which is also what the launcher's window-close
+  does), and the run's `why.code` is that cause.
+- The version moved from 16 to 17 because two rules and two causes were added, so a database stored under 16 is re-classified at its next
+  start: a stored `Busy: a run is in progress ...` row, which version 16 read as `busy`, becomes `run_busy`.
 - Not journalled: the executor's refusals to start (`Start-Run` answers them to its caller and writes nothing), the ops, the
   waits, the faults' texts beyond the stop's own `safe_state` row, and anything per tick.
 - Two kinds that already existed are written by the executor's files: `config.file_unreadable` when `run-state.json` is there at the

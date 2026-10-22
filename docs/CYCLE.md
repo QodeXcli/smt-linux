@@ -23,14 +23,20 @@ consistent. It is not a plan known to put a part where it should go.**
 | the validator | `cycle.ps1`, `Test-RunPlan` | checks a plan against the machine's facts and data, computes every gantry position |
 | the route | `webui-server.ps1`, `POST /api/run/check` | reads a plan, answers the check. Starts nothing, writes no file, moves nothing |
 | the card | `webui/index.html`, `#rplCard` (Runner tab) | one button, «بررسی برنامهٔ اجرا». No start button and no `data-motion` button |
+| the run routes | `webui-server.ps1` (step 19) | `POST /api/run/start`, `/pause`, `/resume`, `/abandon` and `GET /api/run/status`; start is the ONLY call of `Start-Run` in the server |
+| the busy allowlist | `webui-server.ps1`, `Get-RunBusyRefusal` (step 19) | while a run is running or pausing, every `/api` request not on the list is answered `run_busy` before its route runs |
+| the console-presence pause | `cycle.ps1`, `Update-RunPresence` (step 19) | a running run whose console has not been heard for 10 s is paused (`console_lost`), not stopped |
+| the production card | `webui/index.html`, `#prdCard` (Runner tab, between `// === RUN BEGIN ===` and `// === RUN END ===`) (step 19) | start, pause, resume, end this run and the progress; a STOP button beside them |
 | the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
 
-**There is no way to start a run from a route, the page or the server itself.** Step 18 added the executor (below) and `Start-Run`,
-which the tests call against the machine simulator and nothing else does: the run routes are step 19, the other modes steps 20 and
-21. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1` (`. (Join-Path $scriptDir 'cycle.ps1')`, behind a
-`Test-Path`) and holds the validator and, below the `# === RUN EXECUTOR BEGIN` marker, the executor. It has top-level functions
-only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does no I/O. A server that starts
-reads `run-state.json` once (a run that was going is loaded as `interrupted`) and starts nothing.
+**A run is started by one route and nothing else.** Step 18 added the executor (below) and `Start-Run`; step 19 added the run routes, so
+`POST /api/run/start` is now the one call of `Start-Run` in the server (a test fails if there is a second), and **nothing starts a run by
+itself: not the server's start, not the tick, not a restart, not a status poll.** The other modes are steps 20 and 21 (`pick_to_reject` and
+`production` answer `run_mode_unavailable`). `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
+(`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`) and holds the validator and, below the `# === RUN EXECUTOR BEGIN` marker,
+the executor. It has top-level functions only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does
+no I/O. A server that starts reads `run-state.json` once (a run that was going is loaded as `interrupted`) and starts nothing. **The
+first real run is made only with hamed present and a hand on the E-stop.**
 
 ## The plan, schema v1
 
@@ -227,7 +233,7 @@ is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per 
 | code | args | raised when |
 |---|---|---|
 | `plan_invalid` | `why` | the shape check failed. Nothing else is checked |
-| `run_active` | | a run is active (`Test-RunActive`: one `Start-Run` started; no route calls it until step 19) |
+| `run_active` | | a run is active (`Test-RunActive`: a `Start-Run` started one and it is not over; only `POST /api/run/start` calls it) |
 | `homing_active` | | a homing cycle is running |
 | `gantry_not_ready` | `why`, `gate` | a STOP pending or holding the machine, or the gantry gate (not armed, ZMC not connected, drives not enabled, no datum, axes moving, a move still being judged), or an off-target arrival not cleared |
 | `head_unreachable` | `why` | the head board's port is not bound, or the tick has not heard its ping within 5 s |
@@ -377,7 +383,7 @@ A fault is `Invoke-Stop` with the cause `cycle_fault` and the code in the reason
 `gantry_board_restarted`, `op_refused`, `zmc_move_refused`, `zmc_not_answering`, `gantry_off_target`, `gantry_unconfirmed`,
 `frame_not_sent`, `limit_token`, `r_changed`, `step_exception`; refusals of `Start-Run`/`Resume-Run`: `run_active`,
 `run_check_failed`, `run_check_stopped`, `run_mode_unavailable`, `run_not_active`, `run_not_resumable`, `run_files_unavailable`,
-`run_state_unreadable`, `stop_pending`, `stop_halted`. A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
+`run_state_unreadable`, `run_files_changed` (a resume only: see "Pause and resume"), `stop_pending`, `stop_halted`. A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
 stop's cause as the run's code (`software_stop`, `sentinel_stop`, `axis_alarm`, `zmc_lost`, `zmc_not_answering`, `zmc_restarted`).
 
 The stop core's stage 0 calls `Stop-ActiveRun`, which only marks the run `stopped` in memory, ahead of the first board frame; the
@@ -395,12 +401,22 @@ step 21's. This step resumes a run that was **paused**, and nothing else (`run_n
 ### Pause and resume
 
 `Request-Pause` is honoured at the next boundary that is not the last: nozzles up and settled, the gantry idle, no feeder stroke
-queued, no blow open. The WDOG and the datum are kept, so a resume does not re-home. Manual routes are not gated by this step (step
-19 adds the busy allowlist), which is why the watch compares the R count and the limit count at a resume. `Resume-Run` runs the
+queued, no blow open. The WDOG and the datum are kept, so a resume does not re-home. While the run is running or pausing the busy allowlist (step 19, below) keeps the manual routes out; while it is
+**paused** they are all allowed again, which is why the watch compares the R count and the limit count at a resume, and why a resume also
+compares the three data files with the run's start (below). `Resume-Run` runs the
 preflight and the watch again; the next op is an absolute move issued fresh from
 wherever the gantry stands, so **a resume repeats no move** (the swept test requires the commands of a paused-and-resumed run to be,
 text for text, those of a run that never paused). `pause_each` pauses after every placement but the last. Time spent paused is not
 counted in `ms_per_part`.
+
+**A resume refuses a changed data file** (`Get-RunFilesProblem`, review of step 19; `run_files_changed`). The run keeps, in memory, every
+position, depth and setting it computed at its start, so a `feeders.json`, `cycle.json` or `nozzle-calibration.json` edited while the run was
+paused (everything is allowed then: a feeder taught, a nozzle offset changed) would be ignored by the resumed run without a word, and the
+operator would believe the new value was in use. `Start-Run` takes the sha256 of the three files (`files0`, also in `run.start`) and a resume
+compares them: a file that differs, or that cannot be read now, refuses the resume and names the file. Nothing is forgiven, as with the limit
+count and the R count; the way on is to put the file back, or to end the run and start another from the new data. It is asked by the resume
+only (it reads three files; the tick's watch does not). A run with no record of its files (none made by this build) is not judged. The
+one write the run itself makes to `cycle.json`, `first_run_done` at the end of a completed run, comes after the last resume.
 
 ### Files, status and events
 
@@ -408,8 +424,12 @@ counted in `ms_per_part`.
   `current`, **`r_open`** - the R steps turned and not yet turned back -, timers, warnings), both written atomically with a `.bak`. A
   run that cannot write them does not start. A failed checkpoint write during a run is journalled once a minute (`state.write_failed`)
   and never stops the run.
-- The status block `{uid, mode, state, why {code, msg}, total, done, batch, current {ref, nozzle, feeder, op}, beliefs, warnings,
-  ms_per_part, r_open, pause_each, pause_requested, ops_issued}` is built from memory with no ZMC call, and is in `/api/status`.
+- The status block `{uid, mode, state, why {code, msg}, total, done, batch {k, n}, board {k, n}, current {ref, nozzle, feeder, op}, beliefs,
+  warnings, ms_per_part, r_open, pause_each, pause_requested, pause_reason, paused_for, presence {enabled, limit_ms, silent_ms},
+  ops_issued}` is built from memory with no ZMC call, and is in `/api/status`. `pause_requested` is true only while the run is running or
+  pausing (a finished run has no pause pending, and `Complete-Run` clears the request); `pause_reason` is the default again once a pause is over;
+  `presence.silent_ms` is worked out only while the run is running (null otherwise), and the page does not draw it. `/api/run/status` carries the same
+  block and, beside it, `modes_built`, the modes this build starts (`Get-RunModesBuilt`: `air`), so the page can grey out the others before it moves anything.
   While a run holds the machine a status poll no longer takes the full hardware sync (the tick's supervision does, once a second).
 - Events: `run.start`, `run.paused`, `run.resumed`, `run.end` (`completed`, `cancelled`, `stopped` or `interrupted`) and
   `cycle.place`; none per tick. See `docs/JOURNAL.md`.
@@ -428,7 +448,7 @@ counted in `ms_per_part`.
   beside the PREVIOUS run's checkpoint; both carry the run's uid and the plan's sha256, so a reader can see they do not pair, and the
   run is refused (`run_files_unavailable`). The other order could leave a checkpoint that says `running` for a run that never started.
 
-### The simulator and its tests
+### The simulator and its tests (steps 18 and 19)
 
 `scripts/sim/machine_sim.ps1` swaps the server's I/O functions for a model of the three controllers and the world and WATCHES THE
 PHYSICAL STATE, never the server's belief: drag, a crash into the board, a nozzle lower than hover in air mode, a Z move while the gantry
@@ -443,7 +463,12 @@ functions run on the model's clock; no socket is opened and no address contacted
   (8 per tick, and 2 per tick when each op costs 3 ms of the 5 ms budget, which the real plan's waits never reach); each of 18
   faults at three places in a run; the negative tests (a Z model faster than the lift IS caught by the drag monitor, a wrong nozzle
   offset IS caught); a datagram lost; a restarted gantry board; the status block making no ZMC call; a restart mid-run; the refusals
-  and the preflight's code for each condition; pause, resume and abandon; a STOP or a lost ZMC while paused.
+  and the preflight's code for each condition; pause, resume and abandon; a STOP or a lost ZMC while paused; and (step 19)
+  the console's presence branch by branch (section 11: a pause asked for at 10 s of silence and not before, honoured at a boundary with nothing
+  stopped, not asked again, re-armed by a resume, kept off by a poll every 7.5 s, off with the setting, an operator's pause keeping its reason).
+  Every other run in these files has the model's console looking (`$script:simConsoleOn`: each tick stamps the console time, as the page's
+  250 ms poll does), because a run of 24 s of model time would otherwise be paused by the presence check; the test of section 3 requires that
+  its 24 s run was never paused. A completed run now records `first_run_done` in `cycle.json`, which the test pins as the only change it makes there.
 - `pwsh scripts/test_cycle_sweeps.ps1`: a STOP at every point of a 32-op run, by the second door after EACH op (with `106r` ignored
   by the lifts and with it freezing them), by the operator's route between ticks (every second tick; `-Stride 1` takes every one), and
   by the second door raised INSIDE a primitive (after a spread of ZMC calls and after head datagrams). Each must end the run `stopped` (or, at the very end,
@@ -462,7 +487,126 @@ functions run on the model's clock; no socket is opened and no address contacted
   written out by `Start-Run`; the unreadable checkpoint end to end; the hover warning; the state file that cannot be written; and that
   the server calls `Initialize-RunState` before its request loop. The sweeps fail (they do not skip) when a STOP is lost before the
   last placement's record, or when an inside-a-primitive point is never reached.
-- All five also run under the `fa-IR` culture. **Not verified: Windows PowerShell 5.1, and anything on the machine.**
+- `pwsh scripts/test_cycle_http.ps1` (step 19): the server's REAL main request loop on a real `HttpListener` on a private loopback port
+  (18771), with the real route handlers, stop core, second-door functions and executor on the simulator's clock, and a client in a runspace
+  of its own: nothing starts by itself; start, pause, resume and the end over HTTP; the busy allowlist while running, pausing and paused
+  (40 refused routes, the reads that are answered, no frame sent by a refused one, the same jog allowed once paused); a STOP under a
+  poll every 30 ms, with the board frames and the ZMC's `RAPIDSTOP(2)` within 100 ms of wall time (this computer talking to a model);
+  the second stop door and a disarm each ending the run through the one stop core; the console-presence pause (no poll for 10 s of the
+  model's clock pauses it, nothing is stopped, a poll every 7.5 s never does, and with the setting off the status says so); bad plans.
+  168 checks (the review of step 19 added three scenarios): `origin` (a request to `/API/...` or `/Api/...` from another origin, from a
+  cross-site fetch or as an OPTIONS is answered 403 `Forbidden: cross-origin request` and does nothing: it starts no run, pauses none and does not
+  count as the console being there, while the same request from this origin is served, and while a run runs the other origin's pause, resume,
+  abandon and second start each leave it running); `stoppoll` (a plan check that a STOP ended is `run_plan_stopped`, a start whose check a STOP
+  ended is `run_check_stopped`, with nothing started or sent; the start passes the same poll as the check; `/api/run/status` names `modes_built`:
+  the poll is a stub that answers what the client sets, so what is tested is that the routes ask it and obey it, not a real second-door STOP
+  during a delayed ZMC read) and `calread` (`/api/calibration/get` while the run is running or pausing answers the nozzle-1 frame and writes
+  no file, and rewrites it, with its `.bak` and legacy copy, once the run is paused). The oversized-body refusal is `scripts/test_run_plan.ps1`'s. Each part was shown to fail when the code it
+  guards is removed (the busy gate, the presence limit, the stop core's call of `Stop-ActiveRun`, and for the three added scenarios the
+  case-insensitive prefix test, the STOP poll's call and the write-free read).
+- `pwsh scripts/test_run_busy_allowlist.ps1` (84 checks, review of step 19): the busy allowlist and the three places that decide whether a
+  path is under `/api` (`Test-IsApiPath`: the busy gate, the origin check and the read-only test of the request queue), without a listener.
+  The server's source is parsed, every `$urlPath` route is found by the parser, and a route that is on neither the refused matrix nor the
+  read list fails the test, so a route added later cannot be forgotten; every `/api` route is run through the gate while running and
+  pausing in three spellings of its letters (`/api/..`, `/API/..`, `/Api/..`) and in every other state; the prefix test in the invariant,
+  fa-IR and tr-TR cultures, with the look-alikes (`/apix`, `/ap`, `/api` without the slash); and no `/api` path is compared with a
+  case-sensitive prefix or operator anywhere in the server. Six mutants of the server were each caught: `Test-IsApiPath` with a
+  case-sensitive `StartsWith`; the origin check testing `StartsWith("/api/")` itself; the allowlist's `/api/run/` prefix case-sensitive;
+  `/api/jog` added to the read list; the gate asked on POST only; and a `switch -Wildcard ($urlPath)` added (a use of the path that is on no list the test reads, so the test fails until someone decides it).
+- `node scripts/test_run_page.mjs` (step 19): the production card on the page's own code in a stand-in DOM; see "Step 19" below.
+- The five executor files also run under the `fa-IR` culture. **Not verified: Windows PowerShell 5.1, and anything on the machine.**
+
+## The run routes, the busy allowlist, the console presence and the production card (plan step 19)
+
+Four things, and none of them is a safety function.
+
+**The routes** (`webui-server.ps1`, after `/api/run/check`):
+
+| route | does | refusals (code) |
+|---|---|---|
+| `POST /api/run/start` | the plan as the body (the JSON `/api/run/check` takes), then `Start-Run`: the plan is checked again with the executor's facts, the preflight runs, the two files are written, the run is set. **Sends nothing**: the first op is the next tick's. The answer is the machine block with `run` (the status block) and `check` (the plan check's brief) | a body that is not a plan: `run_plan_body`; `cycle.ps1` missing: `run_plan_unavailable`; every `Start-Run` refusal under its own code (`run_check_failed`, `not_armed`, `datum_lost`, `run_mode_unavailable`, ...), carrying `run` and `check` with the plan check's WHOLE list of problems and warnings, so the page can show every one and not the first |
+| `POST /api/run/pause` | a pause at the next boundary (`Request-Pause 'operator'`). Sends nothing, stops nothing | `run_not_active` |
+| `POST /api/run/resume` | a paused run through the preflight and the watch (`Resume-Run`); on a run that is only `pausing` it withdraws the pause | `run_not_active`, `run_not_resumable`, the preflight's own codes, `limit_token`, `r_changed`, `run_files_changed` |
+| `POST /api/run/abandon` | ends a paused, stopped or interrupted run. Moves nothing | `run_not_active`, `run_not_resumable` |
+| `GET /api/run/status` | the run block, from memory (no ZMC call, no file read), and the modes this build starts: `{ kind: 'run_status', run, modes_built }` (`modes_built` is `['air']`). `/api/status` carries the run block as `run` | none |
+
+There is **no run route that stops.** A stop is one thing, `Invoke-Stop`, reached by `/api/stop`, by the second stop door (`Port+1`, which never
+waits behind the main loop) and by `/api/arm?on=0`; its stage 0 ends the run (`Stop-ActiveRun`) ahead of the first board frame, and the run's
+`why.code` is that stop's cause (`software_stop`, `sentinel_stop`, `operator_disarm`). **`POST /api/run/start` is the one call of `Start-Run` in
+the server**; the server's start, its tick and a restart start nothing (a test fails if there is a second call). A route that throws while a
+run holds the machine is a `cycle_fault` stop (the request loop's catch, since plan step 7; with the run routes it can now be reached): a run
+is not left going behind an error nobody sees. A refusal is HTTP 200 with `error` and
+`code`, like every refusal of this server, and the text is English (`Run refused: <text>`); the page keys its Persian by the code.
+
+**The busy allowlist** (`Get-RunBusyRefusal`, called in the main loop right after the origin check and before any route). While a run is
+`running` or `pausing`, every request under `/api` that is not on the list is answered `run_busy` ("Busy: a run is in progress - pause or stop it
+first") and does nothing. The list: `/api/stop`; `/api/arm` unless it arms (`on=1`; a disarm is a stop and is never held back); `/api/status`;
+everything under `/api/run/`; and the read-only reads `/api/job/load`, `/api/production/stats`, `/api/calibration/get`, `/api/feeders`,
+`/api/cycle/data`, `/api/head/z-log` and `/api/machine`. Anything not under `/api` (the page, its files) is let through. The test is by path and by
+nothing else, ignoring case, and the verb does not matter (the page POSTs some of the read-only routes, which answer the same to either). **The routes
+ignore the case of a path, so every test of "is this under `/api`" does too** (`Test-IsApiPath`, an ordinal-ignore-case prefix test, used by the busy gate,
+the origin check and the request queue's read-only test): a PowerShell `-eq` on strings is case-insensitive and `String.StartsWith(string)` is not,
+and the origin check used the second, so an upper-case `/API/RUN/START` from another origin once skipped it (it predates step 19; the review found it,
+and `scripts/test_run_busy_allowlist.ps1` fails on any case-sensitive prefix test of an `/api` path). **A path
+under `/api` that is on no list is refused**, so a route added later is refused during a run until someone decides it may run. While the run is
+**paused** everything is allowed again (the jog, the feeders, the valves), and the resume looks at what changed (`limit_token`, `r_changed`,
+`datum_changed`, `nozzle_not_up`) and the three data files' hashes (`run_files_changed`). The vision calibration (C5's `VCAL`) executor meets `run_busy`
+like any refusal and aborts cleanly. The refusal is journalled as the cause `run_busy`, not `refusal_other`.
+
+Two of the allowed reads were made to keep to "read-only" while a run steps (review of step 19). `/api/calibration/get` re-expressed an old-frame
+calibration file in the nozzle-1 frame and wrote it (with a `.bak` and a legacy copy), and seeded a missing file; while a run is `running` or `pausing`
+it now answers the same and writes nothing (the file is left as it was; the next read after the run, or while it is paused, writes it). And
+`/api/run/check`, which is under `/api/run/` and so allowed, is refused at its first line while a run holds the machine (`run_active`); its
+facts no longer ask the ZMC for the gantry's idle flags in that state (`Get-RunPlanFacts` while `Test-RunBusy`), so a check pressed in the middle of
+a run cannot hold the tick, and with it the next step boundary and the presence check, behind a ZMC that does not answer. **The check keeps every
+condition it had** (an existing test requires that the check still be served during a run, and the gantry gate is not a check this state could
+answer); it merely does not read the ZMC.
+
+**The console presence** (hamed's decision; `Update-RunPresence`, called by the tick). Default on, `console_lost_ms` = 10000. The server stamps
+the time of the newest `/api/status` or `/api/run/status` request **when it is queued** (`$script:consolePollMs`, `Add-WaitingRequest`), so a
+page that asked and is waiting behind a slow request still counts as present. **The stamp is the request, not the person**: any caller that
+polls those two routes counts (a second tab, a script, `curl`, a monitoring page left open on another computer), so the presence is a liveness
+hint that a console is being served, not proof that an operator is at the machine. The page says so in its presence line and no longer draws
+the silent time (`silent_ms` stays in the status). A request from another origin is refused before it is queued and never counts. When a RUNNING run has heard nothing for 10 s (counted from the
+newest of that stamp, the run's start and its last resume, on the model clock `Get-MonoMs`), the run is paused with the code `console_lost`:
+honoured at the next boundary like any pause, nothing stopped, the drives and the datum kept, `paused_for: 'console_lost'` in the status. A
+resume starts the 10 s again, and the page asks «اجرا چون صفحه خبر نداده بود مکث کرده است. ادامه بدهید؟» before it sends it. The setting is
+`cycle.json` `console_presence_pause`; a run reads it at its start and keeps it (`presence.enabled`), and when it is off the status says so and
+the card says so in words, so it is **never off silently**. **It is not a safety function:** that nobody is looking at the page says nothing about
+the machine, and a page that is looking can be wrong. The launcher's window-close is a STOP (the second door), then a disarm POST, and a
+disarm is a stop (`Invoke-Stop`), so closing the window ends the run as `sentinel_stop` or `operator_disarm`.
+
+**The production card** (`#prdCard` on the runner tab; its code is between `// === RUN BEGIN ===` and `// === RUN END ===`).
+
+- The modes «حرکت هوایی (بدون برداشتن)», «برداشتن و دور ریختن» and «تولید»; the batch size (default 1); «بعد از هر قطعه مکث» (default on). This
+  build runs only the first. The page reads the modes the server runs (`GET /api/run/status`, `modes_built`; `prdReadModes`, at boot and when the
+  runner tab opens) and greys out the others with a note; the server still refuses them with `run_mode_unavailable` at the start.
+- The press: `jobProblems()` (nothing is sent if the job is incomplete) -> **the modes read** (a GET; a mode the server does not run is refused
+  here, in the words of `run_mode_unavailable`, and a read that fails or is not that shape refuses the start, **failing closed**: the page does not
+  guess) -> `readFiducials()` when the job has board marks (this moves the gantry and the camera, so nothing is moved for a mode that cannot start) -> `buildRunPlan` ->
+  `POST /api/run/check` -> the server's problems in Persian, each with a jump to the card that fixes it -> one `confirm()` that lists the
+  warnings -> on the FIRST run of a mode (`cycle.json` `first_run_done`, read from `/api/cycle/data`; a read that fails asks) a second one,
+  «اولین اجرای این حالت: دست روی E-Stop؟» -> `POST /api/run/start` with the same plan. The second confirm is a confirm, not a block. A STOP or a
+  disarm pressed on the way cancels the start, and a declined confirm sends nothing.
+- `first_run_done` is written by the server when a run of that mode **completes** (`Set-RunFirstDone`; `config.changed` in the journal), so a
+  stopped or abandoned first run leaves the page asking again.
+- «مکث», «ادامه», «پایان این اجرا» (a confirm) and the page's existing STOP (`emergencyStop`: the second door and `/api/stop`; the card has no stop
+  of its own).
+- The progress is drawn from `status.run`: the state and why in words, the part, the batch, the current op, the warnings, the beliefs (Z is a
+  timed model that nothing reports, R has no feedback, the part check is off), the presence line and the residual note, which is always visible.
+  A console-lost pause that is still `pausing` is worded as what it is: «اجرا بعد از قطعهٔ جاری می‌ایستد و تا آن موقع ماشین هنوز حرکت می‌کند. چیزی متوقف نشده است» (the machine is still moving until the boundary; nothing is stopped).
+  While the run is `running` or `pausing` the page polls `/api/status` every 250 ms **also when the tab is hidden**; the 250 ms poll and the page's
+  1 s poll share one in-flight guard, so two are never in flight together and a slow server is not asked for more than it answered.
+- The page's own routine moves (`startAutoJob`, `stepAutoJob`, the browser's route test, `vcalRun` and the calibration changes) are refused on the
+  page while the server's run holds the machine (running, pausing or paused), and the start is refused while one of them is going. Nothing is sent
+  in either case.
+
+⚠ **Residuals, as above and unchanged by this step.** The E-stop is single-channel and needs a person; there is no external device monitoring
+(EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is
+undetected; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs; no software stop is proven to reach the head
+board's Z lifts, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down. The busy gate keeps THIS server from
+adding commands to a machine a run is commanding; it does not keep another program, the vendor's, from doing it. **The first real run of each mode
+happens only with hamed present and a hand on the E-stop.**
 
 ## Deviations from the plan text, and why
 
@@ -516,10 +660,48 @@ functions run on the model's clock; no socket is opened and no address contacted
   by the next run's first checkpoint, and the evidence with it; it is kept under a name of its own and blocks the next run until it is
   abandoned. Also: `Start-Run` writes a pending end out first, and `air_hover_low` is a warning.
 
+### Step 19, and why
+
+- **The presence clock is the model clock and the stamp is taken when a request is queued, not when it is served.** A page that is waiting
+  behind a 2 s ZMC call is still looking. A poll of `/api/run/status` counts as well as `/api/status`, by any verb. Only a RUNNING run is paused
+  for it (a pausing run is already pausing, and a paused one is not moving).
+- **The busy allowlist is default-deny under `/api` and is decided by path only**, ignoring case and the verb, and `/api/arm` is let through unless
+  it arms. The plan lists `/api/arm?on=0`; an arm during a run would command the drives under a run that checked them.
+- **The refusals carry more than the plan says.** `Send-Refusal` takes a code and extra fields, and a start refused by the check carries the whole
+  list (`check`), because the page has to show every problem, and a start refused for another reason carries the status block (`run`).
+  Two causes were added to the journal's classifier for the new refusals (`run_busy`, `run_refused`), and the version moved to 17.
+- **`first_run_done` is set when a run completes**, which the plan does not say. A first run that stops leaves the page asking for a hand on the
+  E-stop at the next start, the safe direction. It is the executor that writes `cycle.json`, with a read-back check, and a file that cannot be
+  read or written is left as it is.
+- **The page offers all three modes**, as the plan says, and the server refuses two at the start. (First build: the operator was asked the confirms
+  first and then told the mode was not built. Review: the page reads `modes_built` and greys the two out, and the start refuses before the marks are
+  read; see below.)
+- **The page's routine moves are refused during a server run**, not only the server's routes: the busy gate cannot stop the browser from
+  starting a loop that would send a request every second; the guard stops it at the source (`prdRunHeld`), and `scripts/test_vcal_page.mjs` and
+  `scripts/test_run_page.mjs` call each routine they list with the run held and require that nothing is sent (a routine they do not list is not
+  covered).
+- **Review of 2026-10-22 (step 19) changed these things from the builder's first version.**
+  (1) The origin check, the read-only test of the request queue and the busy gate decided "is this under `/api`" with a case-sensitive
+  `StartsWith`, while the routes ignore case: `Test-IsApiPath` now decides it in all three (the origin check's was an old bug; with the old prefix test, an upper-case
+  `/API/RUN/START` from another origin started a run in the HTTP test). (2) A resume compares the three data files with the run's start (`run_files_changed`).
+  (3) `/api/calibration/get` writes nothing while a run runs, and the plan check reads no ZMC flag in that state. (4) `pause_requested` is
+  true only for a running or pausing run, a completed run clears it, and a pause that is over resets `pause_reason`. (5) The page reads
+  `modes_built` and refuses a start for a mode the server does not run, or when it cannot tell, before it moves the gantry for the marks (the
+  first build read the marks first); a `pausing` console-lost run is worded as one still moving. (6) The presence is worded as what it is, a
+  liveness hint (above), and the page no longer draws the silent time. (7) `Set-RunFirstDone` records why `cycle.json` could not be written
+  (once a minute) and refuses to replace a file it cannot read. **Not done, and why:** `/api/run/check` is not refused while busy; an existing
+  test requires that it be served, and its facts now make no ZMC read, which is what made it a hazard (a refusal would also be a weaker
+  check, not a stronger one). A presence token that only the page holds was not built either: the plan's presence is a poll, and a token
+  would be a second thing to keep honest; the wording says what it is.
+- **The test of the loop is a test of the real loop.** `scripts/test_cycle_http.ps1` extracts the last `while ($listener.IsListening)` statement of
+  `webui-server.ps1` and runs it on a real listener with a client in a runspace, so a change to the order of the loop's checks fails it; the
+  ZMC and the boards are the simulator's.
+
 ## Not built
 
-- The run routes, the busy allowlist, the console-presence pause and the page's production card (step 19). Nothing in this build
-  starts a run; step 18's executor is exercised by `scripts/test_cycle_sim.ps1` and its siblings on the machine simulator only.
+- The other two modes (steps 20 and 21): `pick_to_reject` and `production` answer `run_mode_unavailable` at the start, and the page greys
+  them out. Resuming a stopped or interrupted run is step 21's. Step 19's routes start the air mode, which has been run on the machine
+  simulator only: no run has ever been made on the machine, and **the first one is made only with hamed present and a hand on the E-stop.**
 - A liveness check of the gantry board that is more than the server's hearing of it. The check cannot say whether the vendor gantry
   board is answering: it acknowledges nothing. What it reads is what the SERVER heard (a second announcement, a position stream gone
   quiet); a board never heard this session is not flagged. Step 18's preflight and watch use exactly that.
@@ -529,4 +711,8 @@ functions run on the model's clock; no socket is opened and no address contacted
   flagged.
 - The part check (step 22). The page sends `part_check: off`.
 - Anything measured on the machine. Nothing here was run on the machine, in Windows PowerShell 5.1, or in a real browser,
-  and the Persian wording has not been read by a native reader.
+  and the Persian wording has not been read by a native reader. The HTTP test runs on pwsh 7 on Linux with a model of the three
+  controllers; the page test runs in a stand-in DOM. How long a poll or a STOP takes on the real machine, and whether a real
+  `HttpListener` on Windows PowerShell 5.1 orders its queue as the loop assumes, is not measured.
+- A pause that waits for a boundary is not a quick one: a long placement (a slow R turn, a long gantry move) is finished first.
+  «مکث» is not a stop; STOP is.

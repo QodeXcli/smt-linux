@@ -144,8 +144,8 @@ record yet is read as the record below with every taught field `null`.
 | `blow` | `enabled` bool, `ms` 0..2000 integer, `source` | false, 120, `assumed` | `enabled` cannot be set to true (see Decisions). `ms` is stored |
 | `reject` | `null`, or `{ x_mm, y_mm, drop_depth_mm, datum_id, datum_source, at }` | null | the reject station (抛料位置). `drop_depth_mm` is null until set |
 | `head_reset_keeps_held` | bool | false | a later step's switch; stored, not read yet |
-| `console_presence_pause` | bool | true | the console's presence pause; stored, not read yet |
-| `first_run_done` | `air`, `pick_to_reject`, `production` bools | all false | a later step's record of the first-run checks; stored, not written yet |
+| `console_presence_pause` | bool | true | the console's presence pause (plan step 19): a RUNNING run with no `/api/status` or `/api/run/status` request (from any caller: a liveness hint, not proof that a person is looking) for 10 s of the server's clock pauses (`console_lost`); read at the start of each run and kept with it. `/api/cycle/set` can turn it off, and a run started with it off says so in its status (`presence.enabled`). Not a safety function |
+| `first_run_done` | `air`, `pick_to_reject`, `production` bools | all false | written by the server (plan step 19) when a run of that mode COMPLETES, so the page stops asking «دست روی E-Stop؟» at the start of that mode; a run that was stopped or abandoned leaves it as it was. The page reads it (`/api/cycle/data`) and asks again when it cannot. No route sets it |
 
 A board touch point:
 
@@ -420,9 +420,9 @@ function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
   `/api/feeder/visit` moves anything, and it moves the top camera.
 - `Get-PickDepth` and `Get-PlaceDepth` are unused by any route. They are the arithmetic a future executor will use, and
   are tested by `scripts/test_cycle_data.ps1`.
-- The values read by no code yet (`r_timing`, `place_press_mm`, `pick_bite_mm` and `hover_mm` are read by the air executor since plan step 18): `dwell`, `pocket_angle_deg`,
-  `interval_ms`, `tape_settle_ms`, `kind`, `advance`, `enabled`, `head_reset_keeps_held`, `console_presence_pause` and
-  `first_run_done`. They are stored and checked, and that is all.
+- The values read by no code yet (`r_timing`, `place_press_mm`, `pick_bite_mm` and `hover_mm` are read by the air executor since plan step 18;
+  `console_presence_pause` and `first_run_done` are read, and `first_run_done` written, since plan step 19): `dwell`, `pocket_angle_deg`,
+  `interval_ms`, `tape_settle_ms`, `kind`, `advance`, `enabled` and `head_reset_keeps_held`. They are stored and checked, and that is all.
 - Blow on: refused until its polarity is proven.
 - Measurement of the Z height. The depths are commanded. The lift reports its position back (docs/udp-protocol.md §10.19),
   and that measurement has not been made.

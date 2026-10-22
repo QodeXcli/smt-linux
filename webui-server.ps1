@@ -6160,8 +6160,12 @@ $script:readyRest = New-Object System.Collections.ArrayList
 $script:readyMax = 32
 $script:requestWaitMs = 50
 # Whether a run holds the machine (running, pausing or paused). Set by the executor in cycle.ps1 (Start-Run, and cleared by
-# Stop-ActiveRun, Complete-Run and Abandon-Run); nothing in this build calls Start-Run (the run routes are step 19).
+# Stop-ActiveRun, Complete-Run and Abandon-Run); Start-Run is called by POST /api/run/start and by nothing else (plan step 19).
 $script:runActive = $false
+# The monotonic time of the newest /api/status (or /api/run/status) request that reached the server, stamped when the request is QUEUED
+# (Add-WaitingRequest), so a poll waiting behind a long handler still counts as the console being there. $null until the first. Read by
+# the executor's console-presence check (Update-RunPresence, cycle.ps1), which pauses a running run when it is 10 s old.
+$script:consolePollMs = $null
 # The run (plan step 18): the executor's state, or $null when there has been no run. $script:runOpHook is the tests' seam: a
 # scriptblock called after each op that completed (scripts/test_cycle_sim.ps1). Nothing in the server sets it.
 $script:run = $null
@@ -6342,22 +6346,47 @@ function Test-IsStopRequest($ctx) {
     return (($path -eq "/api/stop") -or ($path -eq "/api/arm" -and $ctx.Request.QueryString["on"] -ne "1"))
 }
 
+# Whether a path is under /api/. The test ignores case, because every route below compares its path with -eq, which does: a request for
+# /API/run/start reaches the same handler as /api/run/start, so a check that took only the lower-case spelling for an API request would
+# let the upper-case one past it (the cross-origin check, the read-only test, the busy allowlist). Ordinal, so no culture can change what
+# a letter is. Pure: reads the string only. Returns $true or $false, nothing else.
+# ⚠ Not a safety function: it names which requests the origin check and the queue's STOP rules apply to. The standing residuals are
+# unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
+# drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift
+# is unproven.
+function Test-IsApiPath([string]$path) {
+    if ([string]::IsNullOrEmpty($path)) { return $false }
+    return $path.StartsWith("/api/", [System.StringComparison]::OrdinalIgnoreCase)
+}
+
 # Whether a request changes nothing when it is served: a GET of a page (anything outside /api/), and a
-# status poll. A state-changing request that arrived before a STOP is refused; these are not.
+# status poll (the machine's, and the run's: GET /api/run/status, plan step 19). A state-changing request that arrived before a STOP is
+# refused; these are not. A path under /api/ is recognised whatever the case of its letters (Test-IsApiPath), so /API/jog is not
+# mistaken for a page.
 function Test-IsReadOnlyRequest($ctx) {
     if ([string]$ctx.Request.HttpMethod -ne "GET") { return $false }
     $path = [string]$ctx.Request.Url.AbsolutePath
-    return ((-not $path.StartsWith("/api/")) -or ($path -eq "/api/status"))
+    return ((-not (Test-IsApiPath $path)) -or ($path -eq "/api/status") -or ($path -eq "/api/run/status"))
+}
+
+# Whether a request is the console looking at the machine: a poll of /api/status or of /api/run/status, by any method (the page
+# POSTs some of its refreshes). The server stamps the time of the newest one when it is queued (Add-WaitingRequest), and the executor
+# pauses a running run when the stamp is 10 s old (Update-RunPresence, cycle.ps1: the console-presence pause, plan step 19).
+# Reads nothing but the request's path. Returns $true or $false, nothing else.
+function Test-IsConsolePoll($ctx) {
+    $path = [string]$ctx.Request.Url.AbsolutePath
+    return (($path -eq "/api/status") -or ($path -eq "/api/run/status"))
 }
 
 # Whether a request is refused for coming from another site: an /api/ request from an origin other than this
 # server's, one a browser marks as cross-site, and every OPTIONS. The same test as the drain's (Main loop,
 # "Same-origin only"), applied when a request is queued, so that a foreign request is answered before it can
-# wait behind others.
+# wait behind others. The /api/ prefix is recognised whatever the case of its letters (Test-IsApiPath): the routes ignore case, so a
+# check that did not would let /API/run/start past the origin test and into the same handler (review of plan step 19, 2026-10-22).
 function Test-IsForbiddenRequest($ctx) {
     $request = $ctx.Request
     $path = [string]$request.Url.AbsolutePath
-    if (-not $path.StartsWith("/api/")) { return $false }
+    if (-not (Test-IsApiPath $path)) { return $false }
     $headers = $request.Headers
     if ($null -eq $headers) { return $false }
     $origin = $headers["Origin"]
@@ -6432,6 +6461,10 @@ function Write-JournalOutsideRequest([string]$path, [scriptblock]$record) {
 function Add-WaitingRequest($ctx) {
     if ($null -eq $script:readyRest) { $script:readyRest = New-Object System.Collections.ArrayList }
     if (Test-IsForbiddenRequest $ctx) { Send-ForbiddenRequest $ctx; return }
+    # The console-presence stamp (plan step 19): a status poll that reaches the server counts as the console being there from the moment
+    # it is queued, not the moment it is served, so a poll waiting behind a long handler is not mistaken for silence. A cross-origin
+    # request was answered above and counts for nothing. Memory only.
+    if (Test-IsConsolePoll $ctx) { $script:consolePollMs = [double](Get-MonoMs) }
     if (-not (Test-IsStopRequest $ctx)) { [void]$script:readyRest.Add($ctx); return }
     for ($i = $script:readyRest.Count - 1; $i -ge 0; $i--) {
         $waiting = $script:readyRest[$i]
@@ -8104,6 +8137,10 @@ function Invoke-MachineTick {
         # alarm or a lost ZMC is seen before the next op). Looked up on the function drive, as Set-StopHalts looks up Stop-ActiveRun:
         # cycle.ps1 may not be there, and a failed command lookup would cost about 10 ms. Step-Run catches its own exceptions (a fault
         # is a stop), never sleeps and never waits on an axis; with no run it returns at once. Nothing starts a run here.
+        # Plan step 19: the console-presence check comes first, so a console that went quiet pauses the run before the next op is
+        # issued (Update-RunPresence: a PAUSE, honoured at the next boundary; it sends nothing and stops nothing). Looked up on the
+        # function drive, as Step-Run is, and in a block of its own: one that throws does not keep the step back.
+        try { if ($null -ne ${function:Update-RunPresence}) { [void](Update-RunPresence) } } catch { Write-TickFault $_ "run_presence" }
         try { if ($null -ne ${function:Step-Run}) { Step-Run } } catch { Write-TickFault $_ "run_step" }
     } catch {
         try { Write-JournalException $_ "tick" "" } catch {}
@@ -8123,8 +8160,41 @@ function Write-TickFault($err, [string]$where) {
 }
 
 # Whether a run holds the machine. Only the executor (cycle.ps1: Start-Run sets it; Stop-ActiveRun, Complete-Run and Abandon-Run clear
-# it) sets $script:runActive, and nothing in this build calls Start-Run but the tests (the run routes are plan step 19).
+# it) sets $script:runActive, and Start-Run is called by POST /api/run/start and the tests that run against the simulator.
 function Test-RunActive { return ([bool]$script:runActive) }
+
+# Whether a run is RUNNING or PAUSING, the two states in which the busy allowlist applies (plan step 19). A PAUSED run holds the machine
+# (Test-RunActive) but is idle, and everything is allowed while it is paused: the operator may jog, teach or move to put things right
+# (a resume then refuses what it can see changed). Read from the run's own state, in memory; $false without a run, or without cycle.ps1.
+function Test-RunBusy {
+    $r = $script:run
+    if ($null -eq $r) { return $false }
+    $s = [string]$r.state
+    return (($s -ceq 'running') -or ($s -ceq 'pausing'))
+}
+
+# The busy allowlist (plan step 19): the refusal a request gets while a run is running or pausing, or $null when it is let through.
+# Let through: everything that is not under /api; /api/stop; /api/arm unless it arms (on=1), which is a disarm and so a stop;
+# /api/status; every /api/run/ route; and the read-only reads - the job, the production statistics, the nozzle calibration, the feeders,
+# the cycle data, the Z log and the machine. Every other /api route is refused with the code run_busy and does nothing. The test is by
+# PATH and by nothing else, ignoring case as the routes' own comparisons do, so a request cannot reach a route by the way it spells it,
+# and the verb does not matter: the page POSTs some of the read-only routes, which answer the same to either. A path that is under
+# /api and on no list is refused: a route added later is refused during a run until someone decides it may run.
+# Pure: it reads the run's state and the two strings, and answers @{ text; code } or $null.
+# ⚠ A refusal here is not a safety function and stops nothing: it keeps this server from adding commands to a machine a run is already
+# commanding. The standing residuals are unchanged: the E-stop is single-channel and needs a person; no external device monitoring
+# (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
+# acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Get-RunBusyRefusal([string]$path, [string]$on = "") {
+    if (-not (Test-RunBusy)) { return $null }
+    $cmp = [System.StringComparison]::OrdinalIgnoreCase
+    if (-not $path.StartsWith("/api", $cmp)) { return $null }
+    if ($path -eq "/api/stop" -or $path -eq "/api/status" -or $path.StartsWith("/api/run/", $cmp)) { return $null }
+    if ($path -eq "/api/arm" -and $on -ne "1") { return $null }
+    $readOnly = @("/api/job/load", "/api/production/stats", "/api/calibration/get", "/api/feeders", "/api/cycle/data", "/api/head/z-log", "/api/machine")
+    if ($readOnly -contains $path) { return $null }
+    return @{ text = "Busy: a run is in progress - pause or stop it first"; code = "run_busy" }
+}
 
 while ($listener.IsListening) {
     # One pass: wait up to $script:requestWaitMs for a request, then take every request that is
@@ -8179,9 +8249,9 @@ while ($listener.IsListening) {
             $response.AddHeader("Cache-Control", "no-store, max-age=0")
 
             # Helper to return JSON
-            function Send-Json($obj) {
+            function Send-Json($obj, [int]$depth = 5) {
                 $response.ContentType = "application/json; charset=utf-8"
-                $json = $obj | ConvertTo-Json -Depth 5
+                $json = $obj | ConvertTo-Json -Depth $depth
                 $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
                 $response.ContentLength64 = $bytes.Length
                 $response.OutputStream.Write($bytes, 0, $bytes.Length)
@@ -8191,16 +8261,20 @@ while ($listener.IsListening) {
             # Refuse an action with a message the UI shows, and the current state. $code, when given,
             # is the refusal's stable code, answered as "code" beside the English text; the journal
             # derives the same cause from that text (journal_store.REFUSAL_RULES).
-            function Send-Refusal([string]$msg, [string]$code = "") {
+            # $extra, when given, is a hashtable whose keys are answered beside them (a refused run plan answers its problem list,
+            # plan step 19); it can never replace the error text or the code.
+            function Send-Refusal([string]$msg, [string]$code = "", $extra = $null) {
                 $machineState.last = "REFUSED: $msg"
                 $obj = @{}
                 foreach ($k in $machineState.Keys) { $obj[$k] = $machineState[$k] }
+                if ($null -ne $extra) { foreach ($k in $extra.Keys) { $obj[$k] = $extra[$k] } }
                 $obj.error = $msg
                 if ($code) { $obj.code = $code }
                 # Recorded before the answer goes out, so a refusal whose answer fails (the page
                 # went away) is still recorded, followed by the server.exception of that failure.
                 Write-Journal "refusal" $msg
-                Send-Json $obj
+                # Deeper than the default when the answer carries a plan check's problem list (its arguments nest further).
+                if ($null -ne $extra) { Send-Json $obj 8 } else { Send-Json $obj }
             }
 
             # Also checked when a request is queued (Add-WaitingRequest), so a foreign request is answered there, before it
@@ -8208,7 +8282,9 @@ while ($listener.IsListening) {
             # Same-origin only. No CORS headers are sent, and any /api/ request that a browser
             # marks as coming from another site is rejected, so a web page open in another tab
             # cannot arm or move the machine.
-            if ($urlPath.StartsWith("/api/")) {
+            # The prefix is recognised whatever the case of its letters (Test-IsApiPath), because the routes below ignore case: /API/run/start
+            # reaches the start route, so it must meet the origin test too.
+            if (Test-IsApiPath $urlPath) {
                 $origin = $request.Headers["Origin"]
                 $fetchSite = $request.Headers["Sec-Fetch-Site"]
                 $allowedOrigins = @("http://localhost:$Port", "http://127.0.0.1:$Port")
@@ -8224,6 +8300,19 @@ while ($listener.IsListening) {
                     $response.Close()
                     continue
                 }
+            }
+
+            # The busy allowlist (production-cycle plan step 19): while a run is running or pausing, a request outside the list is
+            # answered run_busy and does nothing (Get-RunBusyRefusal). It sits after the origin check and before every route, so no
+            # route has to remember it; /api/stop, a disarm, the status and the run routes are let through. A paused run allows all.
+            # ⚠ Not a safety function: it keeps this server from adding commands to a machine a run is already commanding. Residuals,
+            # unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+            # no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+            # nothing; the effect of 106r on a Z lift is unproven.
+            $busyRefusal = Get-RunBusyRefusal $urlPath ([string]$request.QueryString["on"])
+            if ($null -ne $busyRefusal) {
+                Send-Refusal $busyRefusal.text $busyRefusal.code
+                continue
             }
 
             # Every command that can move something or energise an output passes this gate.
@@ -9341,6 +9430,111 @@ while ($listener.IsListening) {
                 continue
             }
 
+            # ---- A run: started, paused, resumed, abandoned (production-cycle plan step 19, docs/CYCLE.md) --------------------------
+            # POST /api/run/start takes a run plan (the JSON /api/run/check takes) and STARTS it through Start-Run (cycle.ps1), which
+            # checks it again with the executor's facts, runs the preflight, writes run-plan.json and run-state.json and sets the run.
+            # THIS IS THE ONLY CALL OF Start-Run IN THE SERVER and nothing calls it by itself: not the server's start, not the tick, not a
+            # restart (Initialize-RunState loads an old run as 'interrupted' and starts nothing). Start-Run sends no board frame; the
+            # first op is issued by the next tick. A plan or a preflight that fails is a REFUSAL (code run_plan_body for a body that is
+            # not a plan; the executor's own code otherwise: run_check_failed, not_armed, datum_lost, ...) and carries "check", the plan
+            # check's full list of problems and warnings, so the page can say what to fix. Nothing about the machine is changed by a
+            # refusal. Only the modes this build runs start (air); the others answer run_mode_unavailable.
+            # POST /api/run/pause asks for a pause at the next boundary (after a placement's pick, after its place): it sends nothing and
+            # stops nothing. POST /api/run/resume resumes a PAUSED run through the preflight and the watch (Resume-Run) or withdraws a
+            # pause that has not happened yet. POST /api/run/abandon ends a paused, stopped or interrupted run (it moves nothing).
+            # GET /api/run/status answers the run block from memory (Get-RunStatus: no ZMC call, no file read), which /api/status carries too.
+            # STOP is /api/stop (and the sentinel door); there is no run route that stops: a stop is one thing, Invoke-Stop.
+            # $script:busyWhat names a start or a resume while it works, because both read the ZMC's idle flags on this thread (up to a
+            # second each when the ZMC does not answer). The route-level busy allowlist (Get-RunBusyRefusal) has already run.
+            # ⚠ Not a safety function, and nothing here makes a run safe. Residuals, unchanged: the E-stop is single-channel and needs a
+            # person (nothing stops this machine automatically except software that may itself have failed); no external device
+            # monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this host);
+            # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on
+            # a Z lift is unproven. The first real run of a mode is made with hamed present and a hand on the E-stop.
+            if ($urlPath -eq "/api/run/start" -and $method -eq "POST") {
+                if (-not (Get-Command Start-Run -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run plan refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was started." "run_plan_unavailable"
+                    continue
+                }
+                $rsLimits = Get-RunPlanLimits
+                $rsBody = Read-RunPlanBody $request.InputStream ([int]$rsLimits.max_body_bytes)
+                if (-not $rsBody.ok) { Send-Refusal ("Run plan refused: " + $rsBody.why + ". Nothing was started.") "run_plan_body"; continue }
+                $rsParsed = ConvertFrom-RunPlanText ([string]$rsBody.text)
+                if (-not $rsParsed.ok) { Send-Refusal ("Run plan refused: " + $rsParsed.why + ". Nothing was started.") "run_plan_body"; continue }
+                $rsPrevBusy = $script:busyWhat
+                $script:busyWhat = 'starting a run'
+                $rsRes = $null
+                try {
+                    $rsRes = Start-Run $rsParsed.plan ${function:Test-RunPlanStopPoll}
+                } finally {
+                    $script:busyWhat = $rsPrevBusy
+                }
+                if (-not [bool]$rsRes.ok) {
+                    Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status; check = (Get-RunCheckBrief $rsRes.check) }
+                    continue
+                }
+                $rsOut = @{}
+                foreach ($k in $machineState.Keys) { $rsOut[$k] = $machineState[$k] }
+                $rsOut.run = $rsRes.status
+                $rsOut.check = Get-RunCheckBrief $rsRes.check
+                $machineState.last = "Run started: " + [string]$rsRes.status.uid + " (" + [string]$rsRes.status.mode + ", " + [int]$rsRes.status.total + " placements)"
+                $rsOut.last = $machineState.last
+                Send-Json $rsOut 8
+                continue
+            }
+
+            if ($urlPath -eq "/api/run/pause" -and $method -eq "POST") {
+                if (-not (Get-Command Request-Pause -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was changed." "run_plan_unavailable"
+                    continue
+                }
+                $rsRes = Request-Pause 'operator'
+                if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
+                Send-Json $machineState
+                continue
+            }
+
+            if ($urlPath -eq "/api/run/resume" -and $method -eq "POST") {
+                if (-not (Get-Command Resume-Run -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was changed." "run_plan_unavailable"
+                    continue
+                }
+                $rsPrevBusy = $script:busyWhat
+                $script:busyWhat = 'resuming a run'
+                $rsRes = $null
+                try {
+                    $rsRes = Resume-Run
+                } finally {
+                    $script:busyWhat = $rsPrevBusy
+                }
+                if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
+                Send-Json $machineState
+                continue
+            }
+
+            if ($urlPath -eq "/api/run/abandon" -and $method -eq "POST") {
+                if (-not (Get-Command Abandon-Run -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was changed." "run_plan_unavailable"
+                    continue
+                }
+                $rsRes = Abandon-Run
+                if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
+                Send-Json $machineState
+                continue
+            }
+
+            if ($urlPath -eq "/api/run/status" -and $method -eq "GET") {
+                $rsStatus = $null
+                if ($null -ne ${function:Get-RunStatus}) { $rsStatus = Get-RunStatus }
+                # modes_built: the modes this build starts (cycle.ps1: Get-RunModesBuilt), so the page can say a mode is not built BEFORE it
+                # moves the camera to read the board's marks for a run the start would then refuse (review of plan step 19). A static list;
+                # an empty one when cycle.ps1 is not loaded.
+                $rsModes = @()
+                if ($null -ne ${function:Get-RunModesBuilt}) { $rsModes = @(Get-RunModesBuilt) }
+                Send-Json ([ordered]@{ kind = 'run_status'; run = $rsStatus; modes_built = $rsModes })
+                continue
+            }
+
             # 9. API: Head R-Rotation (Nozzle 1..12)
             # A relative step count. The tracked angle moves by steps / 17.778 degrees, the factory
             # figure /api/nozzle/rotate-deg also uses (6400 steps per turn, NOT measured); until
@@ -9754,12 +9948,18 @@ while ($listener.IsListening) {
             # one either. A file still in the old top-camera frame is re-expressed in the nozzle_1
             # frame here, once, and the old file is kept as nozzle-calibration.top_camera_legacy.json
             # (Convert-CalibToNozzle1Frame, Write-CalibFile).
+            # Plan step 19 (review): this read is on the busy allowlist, so while a run is running or pausing it must change no file the run
+            # reads: the answer is the same, the re-expression and the seeds are made in the answer only, and the file is left as it is
+            # (the next read after the run, or while it is paused, writes them). A run's resume compares the calibration file's hash
+            # with the one it started on (run_files_changed), so a write behind it would be seen, but it is better not to make one.
             if ($urlPath -eq "/api/calibration/get") {
+                $calRunBusy = [bool](Test-RunBusy)
                 $rd = Read-CalibFile
                 if ($rd.problem) { Send-Refusal $rd.problem; continue }
                 $data = $rd.data
                 if ($data -and (Convert-CalibToNozzle1Frame $data)) {
-                    $why = Write-CalibFile $data
+                    $why = ""
+                    if ($calRunBusy) { $why = "a run is in progress, so the file was not rewritten" } else { $why = Write-CalibFile $data }
                     $tl = $data.top_link
                     if ($why) {
                         $machineState.last = "Nozzle calibration re-expressed relative to nozzle 1 for this read only - " + $why
@@ -9800,7 +10000,7 @@ while ($listener.IsListening) {
                         nozzles = $nozzlesObj
                         last_updated = (Get-Date).ToString("o")
                     }
-                    [void](Write-CalibFile $data)
+                    if (-not $calRunBusy) { [void](Write-CalibFile $data) }
                 }
                 Send-Json $data
                 continue
@@ -10185,8 +10385,12 @@ while ($listener.IsListening) {
             $journalError = $_
             # Plan step 7: a request that failed while a run is active leaves a machine nobody has checked, so it is
             # stopped as a cycle fault, before the 500 answer goes out (the plan's order). A run exists only after
-            # Start-Run (plan step 18), which nothing in this build calls until the run routes (step 19), so on a server
-            # that has not been given a run this is not reached.
+            # Start-Run, which only POST /api/run/start calls (plan step 19), so on a server that has not been given a run
+            # this is not reached. That includes a throw inside a run route itself (a start that threw after it had set the
+            # run, a pause or a resume): the run is stopped, and the page is told by the 500 and by the status.
+            # ⚠ Not a safety function. Residuals, unchanged: the E-stop is single-channel and needs a person; no external
+            # device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
+            # Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
             if (Test-RunActive) { try { [void](Invoke-Stop ("server error in " + [string]$script:journalRoute) 'cycle_fault') } catch {} }
             try {
                 $response.StatusCode = 500

@@ -155,7 +155,13 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # stored as events and project no row, because the run table's end_state has no value for them (a stopped run stays open there until
 # it is abandoned, and the abandon is a run.end 'cancelled'). No cause is new: a stop the executor takes is cycle_fault, whose rule
 # (^Cycle fault) the stop's reason already begins with.
-CLASSIFIER_VERSION = 16              # bump when a rule below changes: old rows are re-classified
+# Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the run routes and the busy allowlist. Two refusal causes and their rules:
+# run_busy, for a request the allowlist refused while a run held the machine ("Busy: a run is in progress - pause or stop it first"),
+# which stands BEFORE the old busy rule (^Busy:, the homing watch's "Busy: the gantry is homing ...") because both begin "Busy:"; and
+# run_refused, for a start, pause, resume or abandon the executor refused ("Run refused: <why>"). A start refused for its body ("Run
+# plan refused: ...") keeps run_plan. A console that was not heard pauses the run (run.paused with data.reason console_lost) and is
+# not a safe state: the console_lost safe-state cause stays reserved, as before, for a stop (hamed decided it is a pause).
+CLASSIFIER_VERSION = 17              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -461,6 +467,9 @@ CAUSES = [
     ("cycle_data", "refusal", "notice", "داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است"),
     # Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the run-plan check was refused or did not finish; nothing was started or moved.
     ("run_plan", "refusal", "notice", "بررسی برنامهٔ اجرا انجام نشد (برنامه خوانده نشد، سرور بررسی را نداشت، بررسی با خطا تمام شد، یا STOP آن را قطع کرد)"),
+    # Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the busy allowlist and the run routes. Nothing was started, moved or sent.
+    ("run_busy", "refusal", "notice", "درخواست رد شد: یک اجرا ماشین را در دست دارد (اول مکث یا STOP)"),
+    ("run_refused", "refusal", "notice", "اجرا شروع یا ادامه نیافت، یا مکث و پایان آن پذیرفته نشد (برنامه، آمادگی دستگاه یا وضعیت اجرا)"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -477,6 +486,10 @@ REFUSAL_RULES = [
     # rule stands second, after cycle_data and before every rule that matches a word anywhere in a text (a check that failed
     # carries the exception's own words, which no other rule may take).
     ("run_plan", r"^Run plan (refused|check (unavailable|failed|stopped)):"),
+    # Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the busy allowlist's text begins "Busy:" like the homing watch's, so its rule
+    # stands before busy; "Run refused:" is the run routes' own prefix (start, pause, resume, abandon), and nothing else begins with it.
+    ("run_busy", r"^Busy: a run is in progress"),
+    ("run_refused", r"^Run refused:"),
     ("busy", r"^Busy:"),
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),

@@ -452,8 +452,14 @@ function Get-RunPlanFacts {
     if (Get-Command Test-RunActive -ErrorAction SilentlyContinue) { $f.run_active = [bool](Test-RunActive) }
     $f.homing_active = [bool]$machineState.homing_active
     # A STOP pending or holding the machine is named first, then the gate every gantry motion passes, then an off-target move.
+    # While a run is RUNNING or PAUSING the gate is not asked: it reads the ZMC's idle flags on this thread (up to a second each when the
+    # ZMC does not answer), which would hold the tick - and with it the next step boundary and the console-presence check - behind a
+    # plan check the page asked for in the middle of a run. Such a check is refused at its first line anyway (run_active), and its answer
+    # says so. A start is never in this state (Start-Run refuses a held run first), so no start skips the gate (review of plan step 19).
+    $runStepping = $false
+    if (Get-Command Test-RunBusy -ErrorAction SilentlyContinue) { $runStepping = [bool](Test-RunBusy) }
     $g = Get-StopRefusal
-    if ($null -eq $g) { $g = Get-GantryReadyProblem }
+    if ($null -eq $g -and -not $runStepping) { $g = Get-GantryReadyProblem }
     if ($null -eq $g) { $g = Get-GantryOffTargetRefusal }
     $f.gantry_problem = $g
     $f.head_rebooted = [bool]$machineState.head_needs_reset
@@ -951,9 +957,11 @@ function ConvertFrom-RunPlanText([string]$text) {
 # that makes the machine move, and it does so only through the server's own primitives (Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR),
 # each of which does its own gate, its own travel check and its own frame - this code builds no datagram and calls no board sender, the
 # ZMC or a socket itself. It is not run by anything but the tick (Invoke-MachineTick calls Step-Run once a pass), and it is STARTED by
-# nothing in this build: Start-Run has no route yet (step 19), and no test starts a run except against the machine simulator
-# (scripts/sim/machine_sim.ps1). A server that is started never starts a run, and one that is restarted mid-run does not resume it: it
-# loads run-state.json as 'interrupted' (Initialize-RunState) and moves nothing.
+# one thing only: POST /api/run/start (production-cycle plan step 19, 2026-10-22), which an operator's press on the page's production
+# card sends, with the plan as its body. No test starts a run except against the machine simulator (scripts/sim/machine_sim.ps1). A
+# server that is started never starts a run, and one that is restarted mid-run does not resume it: it loads run-state.json as
+# 'interrupted' (Initialize-RunState) and moves nothing. The routes that steer a run (start, pause, resume, abandon, status) are the
+# server's; this file knows nothing of HTTP.
 #
 # WHAT IT IS. A state machine, stepped by the server's ~50 ms tick. Every wait is a deadline checked on a later tick - the arrival of a
 # gantry move (the tick's own read-back, Invoke-GantryArrivalCheck, leaves $script:gantryTarget null and $script:gantryLastOutcome
@@ -1002,14 +1010,27 @@ function ConvertFrom-RunPlanText([string]$text) {
 # part goes) is step 21's; this step resumes a run that was PAUSED, and nothing else.
 #
 # PAUSE. Honoured at the next boundary - after a placement's pick or place, with every plan nozzle up and past its busy window, the gantry
-# idle and unawaited, no feeder stroke queued and no blow open. The WDOG and the datum are kept, so a resume does not re-home; manual
-# routes are not gated by this step (step 19 adds the busy allowlist). Resume runs the preflight and the watch again, and the next op is
+# idle and unawaited, no feeder stroke queued and no blow open. The WDOG and the datum are kept, so a resume does not re-home. While a run
+# is running or pausing, the server's busy allowlist (webui-server.ps1: Get-RunBusyRefusal, step 19) refuses every manual route but a STOP,
+# a disarm, the status and run routes and the read-only reads, with the code run_busy; while it is PAUSED everything is allowed. Resume
+# runs the preflight and the watch again, and the next op is
 # an absolute move, which is issued fresh from wherever the gantry stands. A manual route may therefore have changed the machine while
 # the run was paused, and a resume refuses what it can see: a nozzle no longer up, a datum of another frame, a board that restarted,
 # a LIMIT the gantry board reported at any time since the run started (limit_token: after a limit, the ZMC's counters and the datum are
 # no longer to be trusted, and no controller or drive enforces a limit), and a plan nozzle whose R is not where the run left it
 # (r_changed: R is open loop and the run works in relative steps, so a nozzle turned by hand would be placed at the wrong angle). The
 # run then stays paused: the operator puts the machine back, or abandons the run and starts another.
+#
+# CONSOLE PRESENCE (hamed's decision, default on: cycle.json console_presence_pause). While a run is RUNNING, the console must be heard:
+# the server stamps every /api/status (and /api/run/status) request when it is queued ($script:consolePollMs, Add-WaitingRequest), and
+# the tick asks Update-RunPresence, which pauses the run with the code console_lost when the newest of that stamp, the run's start and
+# its last resume is 10 s old (console_lost_ms). It is a PAUSE, not a stop: nothing is stopped, the drives and the datum are kept, it is
+# honoured at the next boundary like any pause, and the operator resumes it. The setting can be switched off on the page, and when it is
+# off the status block says so (presence.enabled false) and the page says so in words next to the run - it is never off silently. A browser
+# throttles a page's timers when its tab is hidden for long (Chrome's intensive throttling after five minutes), so a hidden tab can look
+# absent and pause the run: that is the safe direction, and the page polls even when hidden during a run. This is NOT a safety function:
+# the console being heard says nothing about the machine. The launcher's window-close is a STOP (the second door), then a disarm
+# (/api/arm?on=0), and a disarm is a stop (Invoke-Stop, whose stage 0 ends the run).
 #
 # DECISIONS OF hamed THAT BIND HERE. Production may run with the part check off. A ZMC lost while armed stops and disarms
 # (gantry.zmc_lost_stops), and so does a restart of the ZMC's program. STOP does not abort the journal's requests. Nothing here starts at
@@ -1024,9 +1045,10 @@ function ConvertFrom-RunPlanText([string]$text) {
 # The executor's bounds. step_budget_ms and max_ops_per_step bound one call of Step-Run (a primitive's own ZMC calls are not bounded by
 # them); r_steps_per_deg is the server's assumption for an R turn (Move-NozzleR, /api/nozzle/rotate-deg); hover_floor_mm is the hover
 # height under which an 'air' visit is a touch (air_hover_low, a warning); hold_ms is how long an op is held back by a STOP being
-# carried out before the run is faulted for it.
+# carried out before the run is faulted for it; console_lost_ms is how long the console may go unheard while a run is running before
+# the run is paused (hamed's decision: 10 s).
 function Get-RunExecLimits {
-    return @{ step_budget_ms = 5.0; max_ops_per_step = 8; r_steps_per_deg = 17.778; hover_floor_mm = 1.0; hold_ms = 2000.0 }
+    return @{ step_budget_ms = 5.0; max_ops_per_step = 8; r_steps_per_deg = 17.778; hover_floor_mm = 1.0; hold_ms = 2000.0; console_lost_ms = 10000.0 }
 }
 
 # The modes this build runs (steps 20 and 21 add the others).
@@ -1042,6 +1064,7 @@ function Test-RunStateActive([string]$state) {
 
 # Every code the executor puts in a run's why (a fault it stopped the machine for) or in a refusal of Start-Run or Resume-Run. A stop
 # that something else carried out (an operator STOP, the supervision's alarm stop, a ZMC lost) has the stop's own cause as its code.
+# A run PAUSED because the console was not heard has the code console_lost as its why until it is resumed (step 19).
 function Get-RunFaultCodes {
     return [ordered]@{
         faults = @(
@@ -1052,8 +1075,10 @@ function Get-RunFaultCodes {
         )
         refusals = @(
             'run_active', 'run_check_failed', 'run_check_stopped', 'run_mode_unavailable', 'run_not_active', 'run_not_resumable', 'run_files_unavailable',
-            'run_state_unreadable', 'stop_pending', 'stop_halted'
+            'run_state_unreadable', 'run_files_changed', 'stop_pending', 'stop_halted'
         )
+        # The reasons a run is PAUSED for besides the operator's own press (and the placement boundary's 'each'): the console was not heard.
+        pauses = @('console_lost')
     }
 }
 
@@ -1169,6 +1194,22 @@ function Get-RunStatus {
     foreach ($w in @($r.warnings)) { $warn += ,([ordered]@{ code = [string]$w.code; args = $w.args }) }
     $beliefs = [ordered]@{}
     if ($null -ne $r.beliefs) { foreach ($k in @($r.beliefs.Keys)) { $beliefs[[string]$k] = $r.beliefs[$k] } }
+    # The console-presence pause (step 19): whether it is on for this run, the limit, and how long the console has been silent. The
+    # silent time is only worked out while the run is running, because only then does it matter; null otherwise.
+    $silent = $null
+    if ([string]$r.state -ceq 'running' -and [bool]$r.presence) {
+        $silent = [int][Math]::Max(0.0, $now - (Get-RunPresenceRef $r))
+    }
+    $lim = Get-RunExecLimits
+    # The board the run is on (1-based) of the boards it will do, for the page's «board k of N»: from the op being worked (its row's board_k)
+    # and the count made at the start. Null where this server did not start the run (a checkpoint loaded after a restart has neither).
+    $boardK = $null
+    if ($null -ne $r.current -and [string]$r.current.ref -ne "" -and $null -ne $r.current.board_k) { $boardK = [int]$r.current.board_k + 1 }
+    # Why a PAUSED run paused (each = the plan's pause after each part, operator, console_lost); empty in any other state.
+    $pausedFor = ""
+    if ([string]$r.state -ceq 'paused' -and $null -ne $r.paused_for) { $pausedFor = [string]$r.paused_for }
+    $boardN = $null
+    if ($null -ne $r.board_n -and [int]$r.board_n -gt 0) { $boardN = [int]$r.board_n }
     return [ordered]@{
         uid = [string]$r.uid
         mode = [string]$r.mode
@@ -1177,15 +1218,52 @@ function Get-RunStatus {
         total = [int]$r.total
         done = [int]$r.done
         batch = [ordered]@{ k = ([int]$r.batch_i + 1); n = [int]$r.batch_count }
+        board = [ordered]@{ k = $boardK; n = $boardN }
         current = $cur
         beliefs = $beliefs
         warnings = @($warn)
         ms_per_part = $perPart
         r_open = $open
         pause_each = [bool]$r.pause_each
-        pause_requested = [bool]$r.pause_req
+        pause_requested = ([bool]$r.pause_req -and (([string]$r.state -ceq 'running') -or ([string]$r.state -ceq 'pausing')))
+        pause_reason = [string]$r.pause_reason
+        paused_for = $pausedFor
+        presence = [ordered]@{ enabled = [bool]$r.presence; limit_ms = [int]$lim.console_lost_ms; silent_ms = $silent }
         ops_issued = [int]$r.op_seq
     }
+}
+
+# --- the console's presence (step 19) ------------------------------------------------------------------------------------------
+
+# The newest time the console counts as heard for this run, on the monotonic clock: the later of the server's newest stamp of a
+# status poll ($script:consolePollMs, set when the request is queued) and the run's own reference (its start, and its last resume).
+function Get-RunPresenceRef($r) {
+    $ref = 0.0
+    if ($null -ne $r.presence_from_ms) { $ref = [double]$r.presence_from_ms }
+    if ($null -ne $script:consolePollMs -and [double]$script:consolePollMs -gt $ref) { $ref = [double]$script:consolePollMs }
+    return $ref
+}
+
+# The tick's presence check (Invoke-MachineTick, ahead of Step-Run): a run that is RUNNING, whose console-presence setting is on, and
+# whose console has not been heard for console_lost_ms (10 s) is asked to pause, with the reason console_lost. A pause, not a stop:
+# it is honoured at the next boundary, nothing is sent, and the operator resumes it. A run that is already pausing or paused is left
+# as it is, so the request is made once per silence (a resume re-arms the reference). Sends nothing and moves nothing; a throw is the
+# tick's, which records it and goes on. Returns whether a pause was requested.
+# ⚠ Not a safety function: that the console is heard says nothing about the machine, and that it is not heard stops nothing. The
+# standing residuals are unchanged: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three
+# controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1
+# against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Update-RunPresence {
+    $r = $script:run
+    if ($null -eq $r) { return $false }
+    if ([string]$r.state -cne 'running') { return $false }
+    if (-not [bool]$r.presence) { return $false }
+    $lim = Get-RunExecLimits
+    $silent = [double](Get-MonoMs) - (Get-RunPresenceRef $r)
+    if ($silent -lt [double]$lim.console_lost_ms) { return $false }
+    $r.console_silent_ms = [int][Math]::Round($silent)
+    $res = Request-Pause 'console_lost'
+    return [bool]$res.ok
 }
 
 # Copies the status block into $machineState.run, for the answers that send the whole state. Never throws.
@@ -1270,6 +1348,31 @@ function Get-RunWatchProblem($r) {
         }
     }
     return $null
+}
+
+# Whether the data the run was computed from is still the data on disk: feeders.json, cycle.json and nozzle-calibration.json, by sha256,
+# against the figures taken when the run started ($r.files0). Asked by Resume-Run ONLY (it reads three files, so the tick's per-step
+# watch does not ask it). The run keeps, in memory, every position, depth and setting it computed at its start, so a file edited while the
+# run was paused (everything is allowed then) would be ignored by the resumed run without a word, and the operator would believe the new
+# value was in use. So a resume REFUSES with run_files_changed, naming the files: nothing is forgiven, as with the limit count and the R
+# count. The way on is to put the file back, or to abandon the run and start another from the new data. A file that cannot be read now
+# hashes as '' and counts as changed (the safe direction). A run with no record of its files (none made by this build) is not judged.
+# Reads the three files; sends nothing, writes nothing. @{ code; text } or $null.
+# ⚠ Not a safety function; the residuals are unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no
+# controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is
+# unproven.
+function Get-RunFilesProblem($r) {
+    if ($null -eq $r -or $null -eq $r.files0) { return $null }
+    $now = [ordered]@{
+        'feeders.json' = [string](Get-RunFileSha256 ([string]$feedersFile))
+        'cycle.json' = [string](Get-RunFileSha256 ([string]$cycleFile))
+        'nozzle-calibration.json' = [string](Get-RunFileSha256 ([string]$calibFile))
+    }
+    $was = @{ 'feeders.json' = [string]$r.files0.feeders; 'cycle.json' = [string]$r.files0.cycle; 'nozzle-calibration.json' = [string]$r.files0.calibration }
+    $changed = @()
+    foreach ($name in @($now.Keys)) { if ([string]$now[$name] -cne [string]$was[$name]) { $changed += [string]$name } }
+    if ($changed.Count -eq 0) { return $null }
+    return @{ code = 'run_files_changed'; text = ("The data this run was computed from has changed since it started (" + ($changed -join ", ") + "), and a run keeps the positions and settings it computed at its start. Put the file back, or abandon the run and start another from the new data") }
 }
 
 # True when nothing of the run's is moving or pending: every plan nozzle up and past its busy window, no R turn still inside its busy
@@ -1480,7 +1583,7 @@ function Invoke-RunOp($r, $op) {
     $now = [double](Get-MonoMs)
     $k = [string]$op.k
     $n = [int]$op.n
-    $r.current = @{ ref = [string]$op.ref; nozzle = $n; feeder = [int]$op.feeder; op = [string]$op.label }
+    $r.current = @{ ref = [string]$op.ref; nozzle = $n; feeder = [int]$op.feeder; op = [string]$op.label; board_k = [int]$op.row.board_k }
 
     if ($k -ceq 'move') {
         if ([bool]$op.first) { $r.place_start_ms = $now }
@@ -1605,10 +1708,12 @@ function Invoke-RunOp($r, $op) {
         $r.state = 'paused'
         $r.pause_req = $false
         $r.paused_since_ms = $now
+        $r.paused_for = $reason
         [void](Save-RunState $r)
-        Write-Journal "run.paused" ("Run " + [string]$r.uid + " paused after " + [int]$r.done + " of " + [int]$r.total + " placements (" + $reason + "). The datum and the drives are kept.") @{
-            run_uid = [string]$r.uid; done = [int]$r.done; total = [int]$r.total; reason = $reason; mode = [string]$r.mode
-        } "machine"
+        $pd = @{ run_uid = [string]$r.uid; done = [int]$r.done; total = [int]$r.total; reason = $reason; mode = [string]$r.mode }
+        # A pause for the console not being heard says for how long it had not been (step 19).
+        if ($reason -ceq 'console_lost' -and $null -ne $r.console_silent_ms) { $pd.silent_ms = [int]$r.console_silent_ms }
+        Write-Journal "run.paused" ("Run " + [string]$r.uid + " paused after " + [int]$r.done + " of " + [int]$r.total + " placements (" + $reason + "). The datum and the drives are kept.") $pd "machine"
         Update-RunBlock
         return 'paused'
     }
@@ -1647,14 +1752,52 @@ function Complete-RunEnd($r, [string]$endState) {
     Update-RunBlock
 }
 
+# Records in cycle.json (first_run_done) that a run of $mode went through to its end, so the page stops asking for a hand on the E-stop
+# at the start of that mode (it asks once per mode, and a confirm, not a block: docs/CYCLE.md). Written only when a run COMPLETES: a first
+# run that was stopped or abandoned leaves the flag as it was, so the next one asks again. A cycle.json that cannot be read or written
+# is left as it is (the server never replaces a file it cannot read): the flag then stays false and the page asks again, which is the
+# safe direction; the reason (an unreadable file, a change that would not read back, a failed write) is recorded once a minute
+# (state.write_failed), and the run is completed all the same. Touches nothing but that file and the journal; sends nothing. Returns
+# whether the flag is now true in the file.
+function Set-RunFirstDone([string]$mode) {
+    if ($mode -cne 'air' -and $mode -cne 'pick_to_reject' -and $mode -cne 'production') { return $false }
+    $cs = $null
+    try {
+        $cs = Get-CycleFileState
+        # A file that cannot be read is not replaced (the server never writes over a file it cannot read): the flag stays false, the page
+        # asks again, and the reason is recorded the way a failed write is (once a minute), so that the question is not unexplained.
+        if ([string]$cs.problem -ne "") { throw ("cycle.json is not readable: " + [string]$cs.problem) }
+        if ([bool]$cs.data.first_run_done[$mode]) { return $true }
+        $cs.data.first_run_done[$mode] = $true
+        $rb = Get-ReadBackProblem "cycle.json" $cs.data
+        if ($rb) { throw ("the file would not read back: " + $rb) }
+        $why = Save-CycleFile $cycleFile $cs.data
+        if ($why) { throw $why }
+        Write-Journal "config.changed" ("The first " + $mode + " run went through to its end: cycle.json first_run_done." + $mode + " is now true.") @{ what = "first_run_done"; section = "cycle"; file = "cycle.json"; mode = $mode } "gantry"
+        return $true
+    } catch {
+        $msg = (($_.Exception.Message -replace '\s+', ' ').Trim())
+        $held = [long]0
+        try {
+            if (Test-JournalRate "run.first_done_write_failed" 60 ([ref]$held)) {
+                Write-Journal "state.write_failed" ("cycle.json was not written (" + $msg + "), so the first " + $mode + " run is not recorded and the page will ask for a hand on the E-stop again.") @{ file = "cycle.json"; error = $msg; suppressed = $held } "system"
+            }
+        } catch { }
+        return $false
+    }
+}
+
 # The last batch is done: the run is completed. Nothing is sent. The drives and the datum are kept (the operator disarms).
 function Complete-Run($r) {
     $r.state = 'completed'
     $r.why = @{ code = ""; msg = "" }
+    # A pause asked for and not yet taken when the last placement ended is moot: a finished run has no pause pending (the status says so).
+    $r.pause_req = $false
     $r.ended_ms = [double](Get-MonoMs)
     $r.current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
     $script:runActive = $false
     Complete-RunEnd $r 'completed'
+    [void](Set-RunFirstDone ([string]$r.mode))
 }
 
 # The stop core's stage 0 for a run (called by Set-StopHalts from Invoke-Stop, ahead of every board frame): MEMORY ONLY. A run that
@@ -1745,6 +1888,16 @@ function Step-Run {
 
 # --- starting, pausing, resuming, abandoning ------------------------------------------------------------------------------------
 
+# The plan check's answer as a run route sends it: the problems, the warnings and the summary, without summary.positions_all (every
+# position the check computed, kept for the executor and too long to send; the page was shown the sample in summary.positions). A
+# check that is $null stays $null. Pure.
+function Get-RunCheckBrief($chk) {
+    if ($null -eq $chk) { return $null }
+    $sum = [ordered]@{}
+    if ($null -ne $chk.summary) { foreach ($k in @($chk.summary.Keys)) { if ([string]$k -cne 'positions_all') { $sum[[string]$k] = $chk.summary[$k] } } }
+    return [ordered]@{ kind = 'run_plan_check'; ok = [bool]$chk.ok; stopped = [bool]$chk.stopped; problems = @($chk.problems); warnings = @($chk.warnings); summary = $sum }
+}
+
 # A refusal of Start-Run, Request-Pause, Resume-Run or Abandon-Run: @{ ok = $false; code; text; check }. Pure.
 function New-RunRefusal([string]$code, [string]$text, $check = $null) {
     return @{ ok = $false; code = $code; text = $text; check = $check; status = (Get-RunStatus) }
@@ -1754,8 +1907,7 @@ function New-RunRefusal([string]$code, [string]$text, $check = $null) {
 # next tick - but it is not silent towards the ZMC: the preflight reads its two idle flags (Test-AxesIdle: two ?IDLE queries, up to a
 # second each when the ZMC does not answer) on the calling thread. It checks the plan again (Test-RunPlanAgainst with the executor's
 # facts: every computed position kept), then the preflight (Get-RunPreflightProblem), writes run-plan.json and run-state.json
-# atomically and sets $machineState.run. A refusal changes nothing on the machine. Nothing in this build calls it: there is no run
-# route yet (step 19), and a server that starts never starts a run.
+# atomically and sets $machineState.run. A refusal changes nothing on the machine. A server that starts never starts a run.
 # A previous run that a STOP ended and the tick has not yet written out (end_pending) is written out FIRST, as Abandon-Run does, so that
 # its run.end and its final checkpoint are not lost to the new run; and a previous run whose checkpoint could not be read at start-up
 # (state_unreadable) must be abandoned first (run_state_unreadable): whether a nozzle was left turned is then unknown, and the next run
@@ -1766,6 +1918,7 @@ function New-RunRefusal([string]$code, [string]$text, $check = $null) {
 # ⚠ Residuals, as in the header of this section: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no
 # controller- or drive-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z
 # lift is unproven. The first run of a mode is made with a hand on the E-stop.
+# Nothing but the route POST /api/run/start (webui-server.ps1, step 19) calls it, and the tests that run against the simulator.
 function Start-Run($plan, $stopPoll = $null) {
     if (Test-RunActive) { return (New-RunRefusal 'run_active' "A run is already in progress") }
     $old = $script:run
@@ -1851,11 +2004,17 @@ function Start-Run($plan, $stopPoll = $null) {
         if ($null -ne $machineState.r_steps -and $machineState.r_steps.ContainsKey("r_$nz")) { $have = [int]$machineState.r_steps["r_$nz"] }
         $rBase[[int]$nz] = $have
     }
+    # The three data files the plan was computed from, as they stand now (sha256; '' for a file that is not there): a resume compares them
+    # (Get-RunFilesProblem), because the rows of the run keep the positions computed from them and a file edited while the run was paused
+    # would otherwise be ignored without a word. The same figures go into the run.start event.
+    $files0 = @{ feeders = (Get-RunFileSha256 ([string]$feedersFile)); cycle = (Get-RunFileSha256 ([string]$cycleFile)); calibration = (Get-RunFileSha256 ([string]$calibFile)) }
     $now = [double](Get-MonoMs)
     $r = @{
+        files0 = $files0
         uid = $uid; mode = [string]$plan.mode; state = 'running'; why = @{ code = ""; msg = "" }; fault = $null; stop_cause = ""
         plan_sha256 = $planSha; datum_id = [string]$facts.datum_id; datum_source = [string]$facts.datum_source
         total = @($plan.placements).Count; done = 0; done_idx = $null
+        board_n = @(@($rows.Values) | ForEach-Object { [int]$_.board_k } | Sort-Object -Unique).Count
         rows = $rows; batch_idx = @($batchIdx.ToArray()); batch_i = -1; batch_count = $batchIdx.Count; last_idx = $lastIdx
         nozzles = $nozzles; pick_mode = $false
         ops = (New-Object System.Collections.ArrayList); op_i = 0; op_seq = 0
@@ -1866,6 +2025,7 @@ function Start-Run($plan, $stopPoll = $null) {
         timers = @{ move_ms = 0.0; z_ms = 0.0; r_ms = 0.0 }
         warnings = @($warnings.ToArray()); beliefs = $beliefs
         limit0 = $lim0; end_pending = $null; hold_since_ms = $null
+        presence = [bool]$cycle.console_presence_pause; presence_from_ms = $now; console_silent_ms = $null
         hover_mm = [double]$cycle.hover_mm.mm; bite_mm = [double]$cycle.pick_bite_mm.mm; press_mm = [double]$cycle.place_press_mm.mm
         r_base_ms = [double]$cycle.r_timing.base_ms; r_ms_per_deg = [double]$cycle.r_timing.ms_per_deg; z_ppm = [double]$headCfg.z_pulses_per_mm
         tmark_move = $null; tmark_z = $null; place_start_ms = $null
@@ -1893,13 +2053,23 @@ function Start-Run($plan, $stopPoll = $null) {
     Write-Journal "run.start" ("Run " + $uid + " started in " + [string]$plan.mode + " mode: " + $r.total + " placements in " + $r.batch_count + " batches.") @{
         run_uid = $uid; kind = $kind; mode = [string]$plan.mode; job_name = [string]$plan.job.name; job_sha256 = [string]$plan.job.sha256
         plan_sha256 = $planSha; started_ms = [long]$r.started_wall_ms; placements = [int]$r.total; batches = [int]$r.batch_count
-        settings = @{ batch = [int]$plan.settings.batch; pause_each = [bool]$plan.settings.pause_each; part_check = [string]$plan.settings.part_check }
+        settings = @{ batch = [int]$plan.settings.batch; pause_each = [bool]$plan.settings.pause_each; part_check = [string]$plan.settings.part_check; console_presence_pause = [bool]$r.presence }
         datum_id = [string]$r.datum_id; datum_source = [string]$r.datum_source
-        files = @{ feeders_sha256 = (Get-RunFileSha256 ([string]$feedersFile)); cycle_sha256 = (Get-RunFileSha256 ([string]$cycleFile)); calibration_sha256 = (Get-RunFileSha256 ([string]$calibFile)) }
+        files = @{ feeders_sha256 = [string]$files0.feeders; cycle_sha256 = [string]$files0.cycle; calibration_sha256 = [string]$files0.calibration }
         warnings = @($codes)
     } "machine"
     Update-RunBlock
     return @{ ok = $true; code = ""; text = ""; check = $chk; status = (Get-RunStatus) }
+}
+
+# A resume (or a pause withdrawn) ends a pause for the console not being heard: its why is cleared, and the run's presence reference
+# is the moment of the resume, so the console has the full 10 s to be heard again before the run is paused a second time. Memory only.
+function Clear-RunPauseWhy($r) {
+    if ([string]$r.why.code -ceq 'console_lost') { $r.why = @{ code = ""; msg = "" } }
+    # The reason of a pause that is over is the default again (a status must not say a running run has a console_lost pause behind it).
+    $r.pause_reason = 'operator'
+    $r.console_silent_ms = $null
+    $r.presence_from_ms = [double](Get-MonoMs)
 }
 
 # Asks for a pause: honoured at the next boundary (after a placement's pick, and after its place), not at once. A run that is running
@@ -1908,8 +2078,16 @@ function Request-Pause([string]$reason = 'operator') {
     $r = $script:run
     if ($null -eq $r -or -not (Test-RunStateActive ([string]$r.state))) { return (New-RunRefusal 'run_not_active' "There is no run to pause") }
     if ([string]$r.state -ceq 'paused') { return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) } }
+    # A pause already asked for because the console was not heard keeps its reason: the operator's press adds nothing to it.
+    if ([string]$r.state -ceq 'pausing' -and [string]$r.pause_reason -ceq 'console_lost') { return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) } }
     $r.pause_req = $true
     $r.pause_reason = $reason
+    # A pause for the console not being heard is the run's why while it lasts (cleared by a resume): the page words it by its code.
+    if ($reason -ceq 'console_lost') {
+        $silentS = 0
+        if ($null -ne $r.console_silent_ms) { $silentS = [int][Math]::Round([double]$r.console_silent_ms / 1000.0) }
+        $r.why = @{ code = 'console_lost'; msg = ("The console was not heard for " + $silentS + " s (a status poll is expected at least every " + [int]((Get-RunExecLimits).console_lost_ms / 1000.0) + " s while a run is running), so the run is paused. Nothing was stopped.") }
+    }
     if ([string]$r.state -ceq 'running') { $r.state = 'pausing' }
     Update-RunBlock
     return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
@@ -1934,6 +2112,7 @@ function Resume-Run {
     if ($st -ceq 'pausing') {
         $r.pause_req = $false
         $r.state = 'running'
+        Clear-RunPauseWhy $r
         Update-RunBlock
         return @{ ok = $true; code = ""; text = ""; status = (Get-RunStatus) }
     }
@@ -1942,11 +2121,14 @@ function Resume-Run {
     if ($null -ne $pf) { return (New-RunRefusal ([string]$pf.code) ([string]$pf.text)) }
     $w = Get-RunWatchProblem $r
     if ($null -ne $w) { return (New-RunRefusal ([string]$w.code) ([string]$w.text)) }
+    $fp = Get-RunFilesProblem $r
+    if ($null -ne $fp) { return (New-RunRefusal ([string]$fp.code) ([string]$fp.text)) }
     $now = [double](Get-MonoMs)
     if ($null -ne $r.paused_since_ms) { $r.paused_total_ms = [double]$r.paused_total_ms + ($now - [double]$r.paused_since_ms) }
     $r.paused_since_ms = $null
     $r.state = 'running'
     $r.pause_req = $false
+    Clear-RunPauseWhy $r
     [void](Save-RunState $r)
     Write-Journal "run.resumed" ("Run " + [string]$r.uid + " resumed after " + [int]$r.done + " of " + [int]$r.total + " placements.") @{
         run_uid = [string]$r.uid; done = [int]$r.done; total = [int]$r.total; mode = [string]$r.mode

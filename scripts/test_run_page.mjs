@@ -78,6 +78,11 @@ const rpl0 = code.indexOf('// === RPL BEGIN ===');
 const rpl1 = code.indexOf('// === RPL END ===');
 const rplBlock = code.slice(rpl0, rpl1);
 report('the RPL script block is found', rpl0 >= 0 && rpl1 > rpl0);
+// The run block (production-cycle plan step 19): the page's side of the server's run, after the RPL block.
+const run0 = code.indexOf('// === RUN BEGIN ===');
+const run1 = code.indexOf('// === RUN END ===');
+const runBlock = code.slice(run0, run1);
+report('the RUN script block is found, once, after the RPL block', run0 > rpl1 && run1 > run0 && code.split('// === RUN BEGIN ===').length === 2 && code.split('// === RUN END ===').length === 2);
 
 // ============================== 1. the codes, and the page\'s Persian for them ==============================
 // Get-RunPlanCodes: the two lists, read out of the function's text.
@@ -126,6 +131,8 @@ async function bootPage() {
   const toasts = [];
   const byId = new Map();
   const status = baseStatus();
+  // What GET /api/run/status answers unless a rule says otherwise: no run, and the one mode this build runs (air).
+  const runStatus = { kind: 'run_status', run: null, modes_built: ['air'] };
   function makeElement(name, preset) {
     const store = new Map(Object.entries(preset || {}));
     const kids = new Map();
@@ -186,6 +193,7 @@ async function bootPage() {
     let out;
     if (i >= 0) { const rule = rules[i]; if (rule.once) rules.splice(i, 1); out = rule.reply(r); }
     else if (r.origin !== 'localhost:8080') out = { throws: true };
+    else if (r.path === '/api/run/status' && r.method === 'GET') out = { body: runStatus };
     else out = { body: status };
     return deliver(out, opts);
   };
@@ -227,7 +235,7 @@ async function bootPage() {
   await settle();
   await advance(50);
   const h = {
-    requests, errors, rules, clock, settle, advance, document,
+    requests, errors, rules, clock, settle, advance, document, runStatus,
     page: expr => vm.runInContext(expr, ctx),
     call: (name, ...a) => vm.runInContext(name, ctx)(...a),
     release: () => held.splice(0).forEach(f => f()),
@@ -250,6 +258,9 @@ async function fresh() {
   // The stand-in DOM does not read the markup's own values, so the card's defaults (batch 1, pause after each) are set as the browser would.
   h.el('rplBatch').value = '1';
   h.el('rplPause').checked = true;
+  h.el('prdMode').value = 'air';
+  h.el('prdBatch').value = '1';
+  h.el('prdPauseEach').checked = true;
   return h;
 }
 
@@ -597,10 +608,12 @@ report('no element id of the card has the name of a global function or variable 
 const blockNames = [...rplBlock.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:const|let)\s+([A-Za-z_$][\w$]*)/gm)].map(m => m[1] || m[2]);
 report('the block defines its names with the prefix rpl/RPL, or RUN_FA, buildRunPlan and runSha256 (the plan\'s names), and nothing else',
   blockNames.length > 20 && blockNames.every(n => /^(rpl|RPL)/.test(n) || ['RUN_FA', 'buildRunPlan', 'runSha256'].includes(n)), blockNames.filter(n => !/^(rpl|RPL)/.test(n) && !['RUN_FA', 'buildRunPlan', 'runSha256'].includes(n)).join(', '));
-const outside = (code.slice(0, rpl0) + code.slice(rpl1)).replace(/\/\/ === RPL (BEGIN|END) ===/g, '').match(/\brpl[A-Za-z]*|\bRPL[A-Za-z_]*|\bRUN_FA\b|\bbuildRunPlan\b|\brunSha256\b/g) || [];
-report('every rpl/RPL name used outside the block is defined in it',
+// A name of the RPL block, as it is spelled: rpl*, RPL*, RUN_FA, buildRunPlan, runSha256 (a css class such as rpl-warn is not one).
+const RPL_NAME_RE = /\brpl[A-Za-z]*(?![-\w])|\bRPL[A-Za-z_]*|\bRUN_FA\b|\bbuildRunPlan\b|\brunSha256\b/g;
+const outside = (code.slice(0, rpl0) + code.slice(rpl1, run0) + code.slice(run1)).replace(/\/\/ === (RPL|RUN) (BEGIN|END) ===/g, '').match(RPL_NAME_RE) || [];
+report('every rpl/RPL name used outside the RPL block and the RUN block is defined in the RPL block',
   uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).length === 0, uniq(outside.filter(n => !blockNames.includes(n) && !allIds.includes(n))).join(', '));
-report('... and the only name of the block that code outside it uses is rplRenderJobLine (refreshPlacement draws the job line); the tables of codes are entries, not calls',
+report('... and the only name of the block that code outside both blocks uses is rplRenderJobLine (refreshPlacement draws the job line); the tables of codes are entries, not calls',
   uniq(outside.filter(n => blockNames.includes(n))).join(',') === 'rplRenderJobLine', uniq(outside).join(', '));
 report('refreshPlacement draws the job line', /function refreshPlacement\(\) \{[\s\S]*?rplRenderJobLine\(\);[\s\S]*?\n\}/.test(code));
 
@@ -975,5 +988,720 @@ report('the card\'s style block holds no hard-coded colour (every colour is a to
 // the block\'s header says what STOP does to a check, truthfully
 report('the block\'s header says the server ends the check itself on a STOP (run_plan_stopped) and that the page\'s abort only ends the page\'s wait', /Test-RunPlanStopPoll/.test(blockComment) && /run_plan_stopped/.test(blockComment) && /that does not end the server/.test(blockComment));
 
+// ============================== 5. the run block: start, pause, resume, end and the progress (production-cycle plan step 19) ==============================
+// The page's side of the SERVER's run. Everything here is the page against a simulated server on loopback names; nothing moves a machine.
+const prdCardStart = html.indexOf('<div class="card" id="prdCard">');
+const prdCardEnd = html.indexOf('<!-- ======================= RUN PLAN CHECK', prdCardStart);
+const prdCardHtml = html.slice(prdCardStart, prdCardEnd);
+const prdCardNoComments = prdCardHtml.replace(/<!--[\s\S]*?-->/g, '');
+const noComments = t => t.replace(/(^|\s)\/\/[^\n]*/g, '$1');
+const prdCode = noComments(runBlock);
+const prdBlockNames = [...runBlock.matchAll(/^(?:async\s+)?function\s+([A-Za-z_$][\w$]*)|^(?:const|let)\s+([A-Za-z_$][\w$]*)/gm)].map(m => m[1] || m[2]);
+
+report('the production card is found in the runner tab, ahead of the run-plan check card', prdCardStart > 0 && prdCardEnd > prdCardStart
+  && html.indexOf('id="tab-runner"') < prdCardStart && html.indexOf('id="tab-evidence"') > prdCardEnd);
+report('the RUN block defines its names with the prefix prd/PRD and nothing else, and none twice',
+  prdBlockNames.length > 40 && prdBlockNames.every(n => /^(prd|PRD)/.test(n)) && new Set(prdBlockNames).size === prdBlockNames.length,
+  prdBlockNames.filter(n => !/^(prd|PRD)/.test(n)).join(', '));
+{
+  const used = uniq(prdCode.match(RPL_NAME_RE) || []).sort();
+  const want = ['RPL', 'RPL_WAIT_FA', 'RUN_FA', 'buildRunPlan', 'rplArr', 'rplFill', 'rplFindingHtml', 'rplParseInt'].sort();
+  report('the RUN block uses these names of the RPL block and no others (buildRunPlan, RUN_FA, rplFindingHtml, rplFill, rplParseInt, rplArr, RPL, RPL_WAIT_FA), and each is defined there',
+    JSON.stringify(used) === JSON.stringify(want) && used.every(n => blockNames.includes(n)), used.join(', '));
+  const outPrd = uniq((noComments(code.slice(0, run0) + code.slice(run1)).match(/\bprd[A-Za-z]*|\bPRD[A-Za-z_]*/g) || [])).sort();
+  report('the rest of the page uses only prdOnStatus (updateUI), prdPollStatus (the boot poll), prdReadModes (boot, and the runner tab opening: one GET), prdRender (boot), prdRunHeld (the 0201 plans, the route test), prdStart (its pageMotion name) and PRD_ROUTE_REFUSED_FA',
+    JSON.stringify(outPrd) === JSON.stringify(['PRD_ROUTE_REFUSED_FA', 'prdOnStatus', 'prdPollStatus', 'prdReadModes', 'prdRender', 'prdRunHeld', 'prdStart']), outPrd.join(', '));
+  report('... every name it uses is defined in the RUN block (the one exception, prdStart as a name in PAGE_MOTION_FA, is the wrapper\'s own name)',
+    outPrd.filter(n => n !== 'prdStart').every(n => prdBlockNames.includes(n)) && prdBlockNames.includes('prdStart'));
+}
+
+// ---- routes: what the block names, and that the server has each ----
+{
+  const paths = uniq([...prdCode.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1])).sort();
+  report('the block names exactly these routes: /api/status, /api/cycle/data and /api/run/{status,check,start,pause,resume,abandon}',
+    JSON.stringify(paths) === JSON.stringify(['/api/cycle/data', '/api/run/abandon', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/start', '/api/run/status', '/api/status']), paths.join(', '));
+  // (/api/status answers any verb; /api/run/check checks its verb inside the route)
+  const need = [['/api/run/start', 'POST'], ['/api/run/pause', 'POST'], ['/api/run/resume', 'POST'], ['/api/run/abandon', 'POST'], ['/api/run/check', null], ['/api/run/status', 'GET'], ['/api/status', null], ['/api/cycle/data', 'GET']];
+  const missing = need.filter(([p, m]) => !server.includes(m ? `$urlPath -eq "${p}" -and $method -eq "${m}"` : `if ($urlPath -eq "${p}"`));
+  report('webui-server.ps1 has each of those routes with the verb the page uses', missing.length === 0, missing.map(x => x.join(' ')).join(', '));
+  const startNames = [...noComments(code).matchAll(/['"`]\/api\/run\/start['"`]/g)].length;
+  report('the page names the start route in exactly one place (PRD_START_PATH), reached only through serverFetch in prdStartRun',
+    startNames === 1 && (prdCode.match(/\bPRD_START_PATH\b/g) || []).length === 2 && /serverFetch\(PRD_START_PATH, \{ method: 'POST'/.test(prdCode));
+  const startRunBody = (/^async function prdStartRun\(\)[\s\S]*?^}/m.exec(runBlock) || [''])[0];
+  report('... PRD_START_PATH is read inside prdStartRun alone, prdStartRun is called once (by prdStart) and prdStart only through pageMotion',
+    (startRunBody.match(/PRD_START_PATH/g) || []).length === 1 && (prdCode.match(/PRD_START_PATH/g) || []).length === 2
+    && (noComments(code).match(/\bprdStartRun\(/g) || []).length === 2 && /async function prdStart\(\) \{ return pageMotion\('prdStart', \(\) => prdStartRun\(\)\); \}/.test(runBlock));
+  report('... prdStart is named in PAGE_MOTION_FA in Persian (a plan of the 0201 card refuses it, and it refuses to begin beside one)', /prdStart: '[^']*[؀-ۿ][^']*'/.test(code.slice(code.indexOf('const PAGE_MOTION_FA'), code.indexOf('const PAGE_MOTION_FA') + 4000)));
+  report('every serverFetch of the block names its route by a constant, and the block uses no bare fetch(), no storage, no document.write and no eval',
+    !/\bfetch\(/.test(prdCode.replace(/serverFetch\(/g, '')) && !/localStorage|sessionStorage|document\.write|insertAdjacentHTML|outerHTML|\beval\(|new Function/.test(prdCode)
+    && [...prdCode.matchAll(/serverFetch\(([^,)]+)/g)].every(m => /^(PRD_ROUTES\.\w+|PRD_START_PATH)$/.test(m[1])), [...prdCode.matchAll(/serverFetch\(([^,)]+)/g)].map(m => m[1]).join(', '));
+  report('... pause, resume and abandon go through api() (a refusal shows in Persian under its code), by their constants, and nothing else uses api()',
+    JSON.stringify([...prdCode.matchAll(/(?<![A-Za-z])api\(([^)]*)\)/g)].map(m => m[1])) === JSON.stringify(['PRD_ROUTES.pause', 'PRD_ROUTES.resume', 'PRD_ROUTES.abandon']));
+  report('... the one timer is the poll\'s (setInterval in prdSyncTimer), held only while the run is running or pausing, and the block writes markup in one place (prdPut)',
+    (prdCode.match(/\bset(Interval|Timeout)\b/g) || []).length === 1 && /PRD\.timer = setInterval\(prdPollStatus, PRD_POLL_MS\)/.test(prdCode) && /const PRD_POLL_MS = 250;/.test(prdCode) && (prdCode.match(/\.innerHTML\s*=/g) || []).length === 1 && /e\.innerHTML = html;/.test(prdCode));
+}
+
+// ---- the card's markup ----
+{
+  const ids = [...prdCardNoComments.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  report('the card has the ids the block writes to (prdMode, prdBatch, prdPauseEach, the four buttons and STOP, prdBadge, prdBeliefs, prdPresence, prdOut, prdProblems, prdProgress, prdWarn)',
+    ['prdCard', 'prdBadge', 'prdWarn', 'prdMode', 'prdBatch', 'prdPauseEach', 'prdBeliefs', 'prdPresence', 'prdStartBtn', 'prdPauseBtn', 'prdResumeBtn', 'prdAbandonBtn', 'prdStopBtn', 'prdOut', 'prdProblems', 'prdProgress'].every(i => ids.includes(i)), ids.join(','));
+  const usedIds = uniq([...prdCode.matchAll(/getElementById\('([^']+)'\)|\b(?:prdSetDisabled|prdPut)\('([^']+)'|val\('([^']+)'\)/g)].map(m => m[1] || m[2] || m[3]));
+  report('... and every id the block reads or writes is in the card', usedIds.length >= 10 && usedIds.every(i => ids.includes(i)), usedIds.filter(i => !ids.includes(i)).join(', '));
+  report('the options are the three modes, air first and selected, batch 1, «after each part» ticked; the modes are worded as the plan words them',
+    JSON.stringify([...prdCardNoComments.matchAll(/<option value="([^"]+)"( selected)?>([^<]*)</g)].map(m => m[1] + (m[2] ? '*' : '') + ':' + m[3])) === JSON.stringify(['air*:حرکت هوایی (بدون برداشتن)', 'pick_to_reject:برداشتن و دور ریختن', 'production:تولید'])
+    && /id="prdBatch"[^>]*value="1"/.test(prdCardNoComments) && /id="prdPauseEach" checked/.test(prdCardNoComments) && /بعد از هر قطعه مکث/.test(prdCardNoComments));
+  const btns = [...prdCardNoComments.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].map(m => ({ attrs: m[1], text: m[2], id: (/id="([^"]+)"/.exec(m[1]) || [])[1], on: (/onclick="([^"]+)"/.exec(m[1]) || [])[1], motion: /\bdata-motion\b/.test(m[1]) }));
+  const byId = Object.fromEntries(btns.map(b => [b.id, b]));
+  report('the buttons are «شروع اجرا» (prdStart, data-motion), «مکث» (prdPause), «ادامه» (prdResume, data-motion), «پایان این اجرا» (prdAbandon) and STOP (emergencyStop), and no other',
+    btns.length === 5 && byId.prdStartBtn.on === 'prdStart()' && byId.prdStartBtn.motion && byId.prdPauseBtn.on === 'prdPause()' && !byId.prdPauseBtn.motion
+    && byId.prdResumeBtn.on === 'prdResume()' && byId.prdResumeBtn.motion && byId.prdAbandonBtn.on === 'prdAbandon()' && !byId.prdAbandonBtn.motion
+    && byId.prdStopBtn.on === 'emergencyStop()' && !byId.prdStopBtn.motion
+    && /مکث/.test(byId.prdPauseBtn.text) && /ادامه/.test(byId.prdResumeBtn.text) && byId.prdAbandonBtn.text === 'پایان این اجرا' && /شروع اجرا/.test(byId.prdStartBtn.text) && /STOP/.test(byId.prdStopBtn.text),
+    btns.map(b => `${b.id}:${b.on}`).join(' '));
+  report('the controls call prdOptionChanged on change, and no button of the card calls api() or fetch() inline',
+    /id="prdMode"[^>]*onchange="prdOptionChanged\(\)"/.test(prdCardNoComments) && /id="prdBatch"[^>]*oninput="prdOptionChanged\(\)"/.test(prdCardNoComments) && /id="prdPauseEach"[^>]*onchange="prdOptionChanged\(\)"/.test(prdCardNoComments)
+    && btns.every(b => /^(prd[A-Z]\w*|emergencyStop)\(\)$/.test(b.on)));
+  const cardMarkup = prdCardNoComments;
+  const surplusP = t => (cardMarkup.match(new RegExp('</' + t + '>', 'g')) || []).length - (cardMarkup.match(new RegExp('<' + t + '(\\s|>)', 'g')) || []).length;
+  report('the card\'s markup closes every span, button, label, select and div it opens, with the card\'s own div closed', ['span', 'button', 'label', 'select', 'div'].every(t => surplusP(t) === 0), ['span', 'button', 'label', 'select', 'div'].map(t => t + surplusP(t)).join(' '));
+  const warnP = /id="prdWarn">([^<]*)</.exec(prdCardNoComments);
+  report('the warning at the top of the card is always visible (a plain div with no hidden attribute, no display:none) and says each residual in Persian and that nothing here is a safety function',
+    !!warnP && RESIDUALS_FA.every(re => re.test(warnP[1])) && /عملکرد ایمنی ندارد/.test(warnP[1]) && !/id="prdWarn"[^>]*(hidden|style=)/.test(prdCardNoComments)
+    && !/#prdCard #prdWarn[^{]*\{[^}]*display\s*:\s*none/.test(html) && !/\.warn-note\s*\{[^}]*display\s*:\s*none/.test(html), warnP ? RESIDUALS_FA.filter(re => !re.test(warnP[1])).join(' ') : 'no warning');
+  report('the block\'s header comment restates every standing residual and says that the first real run of a mode is made with hamed present and a hand on the E-stop',
+    RESIDUALS_EN.every(re => re.test(flat(runBlock.slice(0, runBlock.indexOf('const PRD_START_PATH'))))) && /needs a person/.test(flat(runBlock.slice(0, runBlock.indexOf('const PRD_START_PATH')))) && /hamed present/.test(flat(runBlock.slice(0, runBlock.indexOf('const PRD_START_PATH')))),
+    RESIDUALS_EN.filter(re => !re.test(flat(runBlock.slice(0, runBlock.indexOf('const PRD_START_PATH'))))).join(' '));
+  const prdStyle = (/<style id="prdStyles">([\s\S]*?)<\/style>/.exec(html) || [])[1] || '';
+  const prdVars = uniq([...prdStyle.matchAll(/var\((--[a-z0-9-]+)/g)].map(m => m[1]));
+  const prdSel = [...prdStyle.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/(?:^|\})\s*([^{}@\s][^{}]*)\{/g)].map(m => m[1].trim()).flatMap(s => s.split(',').map(x => x.trim()));
+  report('the card\'s style block uses only tokens the page defines, holds no hard-coded colour, and every rule is scoped to #prdCard',
+    prdStyle.length > 100 && prdVars.every(v => definedVars.has(v)) && !/#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(/.test(prdStyle.replace(/\/\*[\s\S]*?\*\//g, '')) && prdSel.length > 3 && prdSel.every(s => s.startsWith('#prdCard')),
+    prdVars.filter(v => !definedVars.has(v)).concat(prdSel.filter(s => !s.startsWith('#prdCard'))).join(' | '));
+}
+for (const [what, srcText] of [['the run routes of webui-server.ps1', server.slice(server.indexOf('# ---- A run: started, paused, resumed, abandoned') , server.indexOf('# 9. API: Head R-Rotation'))],
+  ['the busy allowlist of webui-server.ps1', server.slice(server.indexOf('# The busy allowlist (plan step 19)'), server.indexOf('function Get-RunBusyRefusal') + 200)]]) {
+  const fl = flat(srcText);
+  report(`${what} restate the residuals`, srcText.length > 500 && RESIDUALS_EN.every(re => re.test(fl)) && /person/.test(fl), RESIDUALS_EN.filter(re => !re.test(fl)).join(' '));
+}
+
+// ---- the tables: the jump for each problem, the Persian for each code ----
+{
+  const h = await fresh();
+  const jumpTo = clone(h.page('PRD_JUMP_TO')), jumpCode = clone(h.page('PRD_JUMP_CODE'));
+  report(`every one of the ${problemCodes.length} problem codes of the plan check has a jump entry (a key of PRD_JUMP_TO, or null where no other card fixes it), and no entry is for a code the server lacks`,
+    problemCodes.every(c => Object.prototype.hasOwnProperty.call(jumpCode, c) && (jumpCode[c] === null || Object.prototype.hasOwnProperty.call(jumpTo, jumpCode[c]))) && Object.keys(jumpCode).every(c => problemCodes.includes(c)),
+    problemCodes.filter(c => !(c in jumpCode)).concat(Object.keys(jumpCode).filter(c => !problemCodes.includes(c))).join(', '));
+  const missingTarget = [];
+  for (const [k, t] of Object.entries(jumpTo)) {
+    if (!new RegExp(`class="tab-btn[^"]*"[^>]*onclick="setTab\\('${t.tab}'\\)"|onclick="setTab\\('${t.tab}'\\)"[^>]*class="tab-btn`).test(html) && !html.includes(`onclick="setTab('${t.tab}')"`)) missingTarget.push(k + ':tab ' + t.tab);
+    if (!allIds.includes(t.id)) missingTarget.push(k + ':id ' + t.id);
+    if (!PERSIAN.test(t.fa)) missingTarget.push(k + ':fa');
+  }
+  report('every jump goes to a tab button that exists and an element id that exists, and says in Persian where', missingTarget.length === 0, missingTarget.join(', '));
+  report('... the card that fixes each kind of problem is the one the plan names: feeders, tips, board, packages, reject on the feeders tab, the top link on the calibration card, the job on the placement tab',
+    jumpTo[jumpCode.feeder_not_taught].tab === 'feeders' && jumpTo[jumpCode.nozzle_tip_unknown].id === 'fdhTipsBlock' && jumpTo[jumpCode.board_not_touched].id === 'fdhBoardBlock'
+    && jumpTo[jumpCode.package_thickness_unknown].id === 'fdhPackagesBlock' && jumpTo[jumpCode.reject_not_taught].id === 'fdhRejectBlock' && jumpTo[jumpCode.top_link_missing].id === 'vcalCard' && jumpTo[jumpCode.nozzle_not_fitted].tab === 'placement');
+  // the jump itself: presses the tab's button (setTab reads the click's event), then scrolls to the element
+  const clicks = [], scrolls = [];
+  h.document.querySelector = sel => ({ click() { clicks.push(sel); } });
+  h.el('fdhTipsBlock').scrollIntoView = o => { scrolls.push('fdhTipsBlock'); };
+  const r = h.page("prdJump('tips')");
+  report('prdJump presses the tab\'s own button and scrolls to the element', r === true && clicks.length === 1 && clicks[0] === `.tab-btn[onclick="setTab('feeders')"]` && scrolls.length === 1, JSON.stringify(clicks));
+  report('... and a key the table does not have does nothing', h.page("prdJump('nope')") === false && h.page("prdJump('constructor')") === false && clicks.length === 1);
+  // Persian for every code
+  const stopCauses = uniq([...server.matchAll(/Enter-SafeState\b[^\n]*?\s"([a-z][a-z0-9_]*)"(?=\s*(?:;|\}|$))/gm)].map(m => m[1])
+    .concat([...server.matchAll(/Invoke-Stop\b[^\n]*?\s'([a-z][a-z0-9_]*)'(?=\s*(?:\||\)|;|\}|$))/gm)].map(m => m[1]), ['software_stop', 'sentinel_stop', 'cycle_fault', 'other']));
+  report('the stop causes found in webui-server.ps1 include the ones the plan lists (racking, zmc_lost, zmc_restarted, operator_disarm, move_timeout, homing_failed, software_stop, sentinel_stop, cycle_fault)',
+    ['racking', 'zmc_lost', 'zmc_restarted', 'operator_disarm', 'move_timeout', 'homing_failed', 'software_stop', 'sentinel_stop', 'cycle_fault', 'axis_alarm', 'following_error', 'y2_unlinked', 'zmc_not_answering', 'head_reset_stopped'].every(c => stopCauses.includes(c)), stopCauses.join(', '));
+  const exec0 = cycle.indexOf('function Get-RunExecLimits');
+  const execPart = cycle.slice(exec0);
+  const warnCodes = uniq([...execPart.matchAll(/\$warnings\.Add\(@\{ code = '([a-z0-9_]+)'/g)].map(m => m[1]));
+  const execCodes = uniq([...execPart.matchAll(/\bcode\s*=\s*'([a-z0-9_]+)'/g)].map(m => m[1])).filter(c => !warnCodes.includes(c));
+  const routeCodes2 = uniq([...server.slice(server.indexOf('# ---- A run: started, paused, resumed, abandoned'), server.indexOf('# 9. API: Head R-Rotation')).matchAll(/"(run_[a-z_]+)"/g)].map(m => m[1]).concat(['run_busy']));
+  const unknownFa = c => h.page(`prdWhyFa(${JSON.stringify(c)}, 'stopped', '')`);
+  const noWords = stopCauses.concat(execCodes).filter(c => { const t = unknownFa(c); return typeof t !== 'string' || !PERSIAN.test(t) || /کد ناشناخته/.test(t); });
+  report(`every stop cause (${stopCauses.length}) and every code the executor sets (${execCodes.length}) has Persian words on the card, not the unknown-code line`, noWords.length === 0 && execCodes.length >= 20, noWords.join(', '));
+  // A code that is only ever put on a run as its WHY (it is not a refusal) is worded by prdWhyFa, checked above.
+  const whyOnly = uniq([...execPart.matchAll(/\bwhy = @\{ code = '([a-z0-9_]+)'/g)].map(m => m[1]));
+  const refusalCodes = execCodes.filter(c => !whyOnly.includes(c));
+  const noRefusal = refusalCodes.concat(routeCodes2).filter(c => !refusalKeys.has(c));
+  report(`every code a start, pause, resume or abandon can be refused with (${refusalCodes.length + routeCodes2.length}) is in REFUSAL_CODE_FA, so the toast names it in Persian`, noRefusal.length === 0 && whyOnly.length >= 4, noRefusal.join(', '));
+  // The lists the executor itself publishes (Get-RunFaultCodes): the page's words are checked against THOSE, not only against a scan of the
+  // source, so a code added to the list without Persian fails here, and a code the executor sets that is not on its list fails too.
+  const gfc0 = cycle.indexOf('function Get-RunFaultCodes');
+  const gfc = cycle.slice(gfc0, cycle.indexOf('\n}\n', gfc0));
+  const listOf = name => { const m = gfc.match(new RegExp(`\\b${name}\\s*=\\s*@\\(([^)]*)\\)`)); return m ? uniq([...m[1].matchAll(/'([a-z0-9_]+)'/g)].map(x => x[1])) : []; };
+  const listed = { faults: listOf('faults'), refusals: listOf('refusals'), pauses: listOf('pauses') };
+  report(`Get-RunFaultCodes is found in cycle.ps1 with its three lists (${listed.faults.length} faults, ${listed.refusals.length} refusals, ${listed.pauses.length} pauses)`, listed.faults.length >= 20 && listed.refusals.length >= 8 && listed.pauses.includes('console_lost'), JSON.stringify(listed));
+  const noFaultWords = listed.faults.concat(listed.pauses).filter(c => { const t = unknownFa(c); return typeof t !== 'string' || !PERSIAN.test(t) || /کد ناشناخته/.test(t); });
+  report('every fault and every pause reason on the executor\'s own list has Persian words on the card (prdWhyFa), not the unknown-code line', noFaultWords.length === 0, noFaultWords.join(', '));
+  const noRefusalWords = listed.refusals.filter(c => !refusalKeys.has(c));
+  report('every refusal on the executor\'s own list is in REFUSAL_CODE_FA, so the toast names it in Persian', noRefusalWords.length === 0, noRefusalWords.join(', '));
+  // Three codes are put on a run as the reason it ENDED without being a fault or a refusal: the operator's abandon, and the two a restart
+  // gives an old run (Initialize-RunState). They are named here, so that a new one is a decision (it fails until it is listed and worded).
+  const endReasons = ['abandoned', 'server_restarted', 'state_unreadable'];
+  const noEndWords = endReasons.filter(c => { const t = unknownFa(c); return typeof t !== 'string' || !PERSIAN.test(t) || /کد ناشناخته/.test(t); });
+  report('the three end reasons (abandoned, server_restarted, state_unreadable) have Persian words on the card', noEndWords.length === 0, noEndWords.join(', '));
+  const onList = new Set(listed.faults.concat(listed.refusals, listed.pauses, warnCodes, endReasons));
+  const stray = execCodes.filter(c => !onList.has(c) && !stopCauses.includes(c));
+  report('every code the executor sets is on its own list (Get-RunFaultCodes), is one of the three end reasons or is a stop cause of the stop core, so the list the page is checked against is complete', stray.length === 0, stray.join(', '));
+  const warnMissing = warnCodes.filter(c => !Object.prototype.hasOwnProperty.call(clone(h.page('PRD_WARN_FA')), c));
+  report(`every warning the executor adds (${warnCodes.join(', ')}) has Persian words (PRD_WARN_FA), and its tokens are the arguments the executor sends`,
+    warnCodes.length === 4 && warnMissing.length === 0 && warnCodes.every(c => {
+      const t = h.page(`PRD_WARN_FA.${c}`); const args = uniq([...execPart.matchAll(new RegExp(`code = '${c}'; args = @\\{([^}]*)\\}`, 'g'))].flatMap(m => [...m[1].matchAll(/(\w+)\s*=/g)].map(x => x[1])));
+      return PERSIAN.test(t.what) && PERSIAN.test(t.fix) && [...(t.what + t.fix).matchAll(/\{([^}]*)\}/g)].every(m => args.includes(m[1]));
+    }), warnMissing.join(', '));
+  const cl = h.page("prdWhyFa('console_lost', 'paused', '')");
+  report('console_lost has its own sentence while paused (nothing was stopped) and another once the run is stopped', PERSIAN.test(cl) && /مکث/.test(cl) && /متوقف نشد/.test(cl) && /متوقف شد/.test(h.page("prdWhyFa('console_lost', 'stopped', '')")));
+  report('an unknown code is shown as it came, with the words that the page does not know it', /کد ناشناخته از سرور: zzz_new/.test(h.page("prdWhyFa('zzz_new', 'stopped', '')")));
+  h.off();
+}
+
+// ---- the booted page ----
+const RUN_UID = 'b3a9f1c2-5d4e-4f7a-9c1b-0e2d3f4a5b6c';
+const runView = over => Object.assign({
+  uid: RUN_UID, mode: 'air', state: 'running', why: { code: '', msg: '' }, total: 8, done: 3, batch: { k: 4, n: 8 }, board: { k: 1, n: 2 },
+  current: { ref: 'C1', nozzle: 3, feeder: 5, op: 'z_pick' },
+  beliefs: { z_height: 'timed_model', z_timing_source: 'assumed', r_angle: 'open_loop', r_timing_source: 'assumed', arrival: 'zmc_counters', vacuum: 'not_switched', feeders: 'not_stroked', part_check: 'off' },
+  warnings: [], ms_per_part: 4200, r_open: {}, pause_each: true, pause_requested: false, pause_reason: 'operator', paused_for: '',
+  presence: { enabled: true, limit_ms: 10000, silent_ms: 300 }, ops_issued: 12,
+}, over || {});
+const withRun = run => Object.assign(baseStatus(), { run });
+const setConfirm = (h, answers, hook) => h.page(`globalThis.__confirms = []; globalThis.__ans = ${JSON.stringify(answers)}; globalThis.__hook = null; confirm = t => { __confirms.push(String(t)); if (__hook) __hook(__confirms.length - 1); const i = __confirms.length - 1; return i < __ans.length ? __ans[i] : true; };`);
+const confirmsOf = h => clone(h.page('__confirms'));
+// The requests under /api/run/ that DO something or ask the server to check something. GET /api/run/status is a read (the card asks which modes
+// the server runs, at boot, when the runner tab opens and when a start begins), counted apart.
+const isModeRead = r => r.method === 'GET' && r.path === '/api/run/status';
+const runReqs = (h, from) => h.requests.slice(from || 0).filter(r => r.path.startsWith('/api/run/') && !isModeRead(r));
+const modeReads = (h, from) => h.requests.slice(from || 0).filter(isModeRead);
+// A start rig: the job, the card's options, and a server that answers the check, the cycle data and the start.
+function prdRig(h, o) {
+  o = Object.assign({ firstDone: false, mode: 'air', batch: '2', pauseEach: true, check: null, start: null, cycleData: null }, o || {});
+  setJob(h, o.job || jobSpec);
+  h.el('prdMode').value = o.mode; h.el('prdBatch').value = o.batch; h.el('prdPauseEach').checked = o.pauseEach;
+  const seen = { plan: null, startBody: null, startHeaders: null, order: [] };
+  h.rules.push({ match: r => r.path === '/api/run/check', reply: r => { seen.order.push('check'); seen.plan = JSON.parse(r.body); return o.check ? o.check(seen.plan, r) : { body: answerFor(seen.plan) }; } });
+  h.rules.push({ match: r => r.path === '/api/cycle/data', reply: () => { seen.order.push('cycle'); return o.cycleData ? o.cycleData() : { body: { cycle: { first_run_done: { air: o.firstDone, pick_to_reject: false, production: false } } } }; } });
+  h.rules.push({ match: r => r.path === '/api/run/start', reply: r => {
+    seen.order.push('start'); seen.startBody = r.body; seen.startHeaders = r.headers;
+    const plan = JSON.parse(r.body);
+    return o.start ? o.start(plan, r) : { body: Object.assign(withRun(runView({ uid: plan.run_uid, mode: plan.mode, total: plan.placements.length, done: 0, current: { ref: '', nozzle: 0, feeder: 0, op: '' }, batch: { k: 1, n: plan.batches.length }, board: { k: null, n: 1 } })), { check: { ok: true, problems: [], warnings: [] } }) };
+  } });
+  return seen;
+}
+
+// nothing starts by itself
+{
+  const h = await fresh();
+  await h.advance(5000);
+  report('the booted page sends no /api/run request in 5 s but ONE GET of /api/run/status (the modes the server runs): nothing starts, checks, pauses, resumes or abandons by itself', runReqs(h).length === 0 && modeReads(h).length === 1 && h.requests.filter(r => r.method !== 'GET' && r.path.startsWith('/api/run/')).length === 0 && h.errors.length === 0, runReqs(h).map(r => r.path).join(', ') + h.errors.map(e => e && e.message).join('|'));
+  report('... and the card knows the modes from it: air only, said on the card', JSON.stringify(h.page('PRD.modes')) === JSON.stringify(['air']) && /فقط این نوع‌ها را اجرا می‌کند/.test(h.text('prdModes')) && h.text('prdModes').includes('حرکت هوایی (بدون برداشتن)') && !h.text('prdModes').includes('تولید'), h.text('prdModes'));
+  report('... it polls /api/status at the page\'s 1 s while no run is held (prdPollStatus), one at a time', h.requests.filter(r => r.path === '/api/status').length >= 3 && h.page('PRD.timer') === null && h.page('PRD.view') === null);
+  report('... the buttons: Start enabled, «مکث» «ادامه» «پایان این اجرا» disabled, and the badge says that no run is in progress',
+    h.el('prdStartBtn').disabled === false && h.el('prdPauseBtn').disabled === true && h.el('prdResumeBtn').disabled === true && h.el('prdAbandonBtn').disabled === true && /اجرایی در جریان نیست/.test(h.text('prdBadge')));
+  report('... the belief line is on the card before any run, and says the part check is off and the Z height is a timed, unreported belief', /بررسی قطعه: خاموش/.test(h.text('prdBeliefs')) && /Z بر اساس زمان/.test(h.text('prdBeliefs')) && /گزارش نشده/.test(h.text('prdBeliefs')), h.text('prdBeliefs'));
+  report('... and the presence line says the run pauses if nothing is heard for 10 s (not stops, not safety), that any status request counts, and that it does not show a person is watching',
+    /۱۰ ثانیه/.test(h.text('prdPresence')) && /مکث/.test(h.text('prdPresence')) && /ایمنی نیست/.test(h.text('prdPresence')) && /هر درخواست وضعیت/.test(h.text('prdPresence')) && /نه اینکه کسی ماشین را می‌بیند/.test(h.text('prdPresence')), h.text('prdPresence'));
+  h.off();
+}
+
+// the whole press: jobProblems, (marks), plan, check, cycle data, one confirm that lists the warnings, the first-run confirm, one start
+{
+  const h = await fresh();
+  const seen = prdRig(h, { check: plan => ({ body: answerFor(plan, { warnings: [{ code: 'part_check_off', args: {} }, { code: 'k_r_assumed', args: { steps_per_deg: 17.778 } }] }) }) });
+  setConfirm(h, [true, true]);
+  const before = h.requests.length;
+  const res = await h.page('prdStart()');
+  await h.settle();
+  const rr = runReqs(h, before);
+  const cs = confirmsOf(h);
+  report('one press: a check, the cycle data (first-run record), then ONE POST to /api/run/start, in that order and nothing else under /api/run',
+    res === true && JSON.stringify(seen.order) === JSON.stringify(['check', 'cycle', 'start']) && rr.map(r => r.method + ' ' + r.path).join(',') === 'POST /api/run/check,POST /api/run/start', `${res} ${seen.order.join(',')} ${rr.map(r => r.path).join(',')}`);
+  report('... the start carries the SAME plan the check was given (byte for byte), as JSON',
+    !!seen.startBody && seen.startBody === rr[0].body && seen.startHeaders['Content-Type'] === 'application/json' && JSON.parse(seen.startBody).run_uid === seen.plan.run_uid);
+  report('... the plan is the one buildRunPlan gives for the card\'s options (mode air, batch 2 read from the box, pause after each part, part check off)',
+    seen.plan.mode === 'air' && seen.plan.settings.batch === 2 && seen.plan.settings.pause_each === true && seen.plan.settings.part_check === 'off' && seen.plan.placements.length === 3);
+  report('... two confirms (the mode has not yet gone through to its end): the first lists the mode, the counts and BOTH warnings in Persian, the second is the hand on the E-stop',
+    cs.length === 2 && cs[0].includes('حرکت هوایی (بدون برداشتن)') && cs[0].includes('۳ قطعه') && /بررسی قطعه/.test(cs[0]) && /۱۷٫۷۷۸/.test(cs[0]) && cs[0].includes('هشدارها') && !/undefined|NaN|\[object|<b>|<bdi>/.test(cs[0])
+    && cs[1] === h.page('PRD_FIRST_FA') && cs[1] === 'اولین اجرای این حالت: دست روی E-Stop؟', cs.map(c => c.slice(0, 60)).join(' || '));
+  report('... the run is shown: the badge, the progress (board, placement, batch), the line that it started, and the log', h.page('PRD.view.state') === 'running' && h.page('PRD.last.uid') === seen.plan.run_uid && /اجرا شروع شد/.test(h.text('prdOut')) && /در حال اجرا/.test(h.text('prdBadge')) && h.markup('prdProgress').includes('prd-facts'), h.text('prdOut'));
+  report('... Start is disabled while the run is held, «مکث» is enabled, the 250 ms poll is on', h.el('prdStartBtn').disabled === true && h.el('prdPauseBtn').disabled === false && h.page('PRD.timer') !== null);
+  const again = await h.page('prdStart()');
+  report('a second press while the run is held sends nothing and says that a run is active on the server', again === false && runReqs(h, before).length === 2 && h.text('prdOut') === h.page('PRD_ACTIVE_FA'), h.text('prdOut'));
+  report('no unexpected error, no toast', h.errors.length === 0 && h.toastList().length === 0, h.errors.map(e => e && e.message).join(' | '));
+  h.off();
+}
+
+// the first-run confirm is a confirm, not a block, and only until the mode has gone through to its end
+{
+  const h = await fresh();
+  const seen = prdRig(h, { firstDone: true });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  report('a mode whose first run went through (cycle.json first_run_done) asks once: no E-stop confirm', res === true && confirmsOf(h).length === 1 && !confirmsOf(h).includes(h.page('PRD_FIRST_FA')) && seen.order.includes('start'));
+  h.off();
+  const h2 = await fresh();
+  h2.runStatus.modes_built = ['air', 'pick_to_reject'];   // (a server that runs the mode; this build's does not)
+  const seen2 = prdRig(h2, { firstDone: true, mode: 'pick_to_reject' });
+  setConfirm(h2, [true, true]);
+  const r2 = await h2.page('prdStart()');
+  report('... it is per mode: air done does not excuse pick_to_reject', r2 === true && confirmsOf(h2).length === 2 && confirmsOf(h2)[1] === h2.page('PRD_FIRST_FA') && seen2.plan.mode === 'pick_to_reject');
+  h2.off();
+  const h3 = await fresh();
+  const seen3 = prdRig(h3, { cycleData: () => ({ throws: true }) });
+  setConfirm(h3, [true, true]);
+  const r3 = await h3.page('prdStart()');
+  report('... a cycle record that cannot be read counts as not done: it asks', r3 === true && confirmsOf(h3).length === 2 && confirmsOf(h3)[1] === h3.page('PRD_FIRST_FA'));
+  h3.off();
+  const h4 = await fresh();
+  const seen4 = prdRig(h4, { cycleData: () => ({ body: { error: 'x' } }) });
+  setConfirm(h4, [true, true]);
+  const r4 = await h4.page('prdStart()');
+  report('... and so does an answer without the record', r4 === true && confirmsOf(h4).length === 2);
+  h4.off();
+}
+
+// a declined confirm sends nothing to start
+for (const [what, answers, want] of [['the first confirm is declined', [false], 1], ['the E-stop confirm is declined', [true, false], 2]]) {
+  const h = await fresh();
+  const seen = prdRig(h);
+  setConfirm(h, answers);
+  const res = await h.page('prdStart()');
+  report(`${what}: nothing is started, ${want} confirm(s) asked, and the card says that nothing went to the server`,
+    res === false && !seen.order.includes('start') && confirmsOf(h).length === want && /چیزی به سرور فرستاده نشد/.test(h.text('prdOut')) && h.page('PRD.busy') === false && h.el('prdStartBtn').disabled === false, h.text('prdOut'));
+  h.off();
+}
+
+// problems of the job: nothing is sent, the card lists them and jumps to the placement tab
+{
+  const h = await fresh();
+  setJob(h, { components: [comp('R1', 'C0402', 10, 5, 0, null, 1), comp('R2', 'C0402', 20, 5, 0, 3, null)] });
+  const before = h.requests.length;
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  report('a job with parts that have no feeder or nozzle: nothing at all is sent (no check, no cycle read, no confirm), and the card lists the problem in Persian with a jump to the placement tab',
+    res === false && h.requests.length === before && confirmsOf(h).length === 0 && /فیدر یا نازل/.test(h.markup('prdProblems')) && /data-jump="placement"/.test(h.markup('prdProblems')) && /onclick="prdJump\('placement'\)"/.test(h.markup('prdProblems'))
+    && /چیزی به سرور فرستاده نشد/.test(h.text('prdOut')), h.text('prdOut'));
+  setJob(h, { components: jobSpec.components, origin: null });
+  await h.page('prdStart()');
+  report('... also with no board origin', /مبدأ برد/.test(h.markup('prdProblems')) && h.requests.length === before);
+  report('... the button is back, nothing is held', h.page('PRD.busy') === false && h.el('prdStartBtn').disabled === false && /شروع اجرا/.test(h.text('prdStartBtn')));
+  h.off();
+}
+
+// marks: read first when defined, then the plan is built from the read; a failed read sends nothing
+{
+  const marks = { mode: 'panel', tol_mm: 0.3, marks: [{ x: 0, y: 0, ref: 'M1' }, { x: 50, y: 0, ref: 'M2' }] };
+  const h = await fresh();
+  const seen = prdRig(h, { job: { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks }, batch: '4' });
+  const t = mkTransform(h, [{ x: 100, y: 120 }, { x: 150, y: 120 }], 0.5, 0.12, -0.08);
+  h.page(`globalThis.__order = []; readFiducials = async () => { __order.push('marks'); fidResult = { mode: 'panel', at: 'x', datum_id: 'D1', per: { '*': ${JSON.stringify(t)} } }; return true; }`);
+  h.rules.push({ match: r => r.path === '/api/run/status', reply: () => { h.page("__order.push('modes')"); return { body: h.runStatus }; } });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  report('with board marks defined the page asks the server which modes it runs FIRST (one GET), then reads them (readFiducials: that moves the gantry), then builds the plan from the read, then asks the server',
+    res === true && h.page('__order.join(",")') === 'modes,marks' && seen.plan.fiducials.source === 'panel' && seen.plan.fiducials.datum_id === 'D1' && seen.order[0] === 'check', `${res} ${h.page('__order.join(",")')} ${seen.order.join(',')}`);
+  h.off();
+  const h2 = await fresh();
+  const seen2 = prdRig(h2, { job: { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks }, batch: '4' });
+  h2.page('readFiducials = async () => false');
+  const b2 = h2.requests.length;
+  setConfirm(h2, [true, true]);
+  const r2 = await h2.page('prdStart()');
+  report('... a read that fails sends nothing more: no check, no start (the one GET of the modes is all that went), and the card says that the marks were not read', r2 === false && h2.requests.length - b2 === 1 && modeReads(h2, b2).length === 1 && runReqs(h2, b2).length === 0 && confirmsOf(h2).length === 0 && /مارک‌های برد خوانده نشد/.test(h2.text('prdOut')), h2.text('prdOut'));
+  h2.off();
+  const h3 = await fresh();
+  prdRig(h3, { job: { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks }, batch: '4' });
+  h3.page('readFiducials = async () => { abortServerFetches(); return true; }');
+  const b3 = h3.requests.length;
+  const r3 = await h3.page('prdStart()');
+  report('... a STOP during the read ends the start before the check', r3 === false && h3.requests.length - b3 === 1 && modeReads(h3, b3).length === 1 && runReqs(h3, b3).length === 0 && /STOP/.test(h3.text('prdOut')), h3.text('prdOut'));
+  h3.off();
+}
+
+// the modes the server runs: read at boot and when a start begins, greyed out on the card, asked for BEFORE the marks are read (a GET: nothing moves)
+{
+  const mkOptions = () => ['air', 'pick_to_reject', 'production'].map(v => ({ value: v, disabled: false }));
+  const h = await fresh();
+  h.el('prdMode').options = mkOptions();
+  const dis = () => h.el('prdMode').options.map(o => o.disabled);
+  h.page('PRD.modes = null; prdRender()');
+  report('before the server has said which modes it runs nothing is greyed out, and the card says it has not been read (the start asks first)', JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /هنوز از سرور خوانده نشده/.test(h.text('prdModes')) && /اول از سرور می‌پرسد/.test(h.text('prdModes')), h.text('prdModes'));
+  const r0 = await h.page('prdReadModes()');
+  report('after the read the modes the server does not run are greyed out (air stays; pick_to_reject and production are disabled) and the card names the one it runs', JSON.stringify(r0) === JSON.stringify(['air']) && JSON.stringify(dis()) === JSON.stringify([false, true, true]) && /حرکت هوایی/.test(h.text('prdModes')), JSON.stringify(dis()));
+  h.runStatus.modes_built = ['air', 'pick_to_reject', 'production'];
+  await h.page('prdReadModes()');
+  report('... a server that runs all three disables none', JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /تولید/.test(h.text('prdModes')));
+  h.runStatus.modes_built = [];
+  await h.page('prdReadModes()');
+  report('... a server that runs none disables all three and says so', JSON.stringify(dis()) === JSON.stringify([true, true, true]) && /هیچ نوع/.test(h.text('prdModes')));
+  report('opening the runner tab asks again (setTab reads the modes), and so does the boot; the read is one GET and never rejects',
+    /if \(name === 'runner'\) \{[^}]*prdReadModes\(\);/.test(code) && /\n  prdReadModes\(\);/.test(code) && /async function prdReadModes\(\) \{\s*try \{[\s\S]*?\} catch \(e\) \{[^}]*\}\s*return null;\s*\}/.test(runBlock));
+  h.off();
+}
+{
+  const marks = { mode: 'panel', tol_mm: 0.3, marks: [{ x: 0, y: 0, ref: 'M1' }, { x: 50, y: 0, ref: 'M2' }] };
+  const job = { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks };
+  // a mode the server does not run: refused before the marks are read, before anything is checked, with one GET sent and nothing moved
+  const h = await fresh();
+  const seen = prdRig(h, { job, mode: 'pick_to_reject', batch: '4' });
+  h.page("globalThis.__order = []; readFiducials = async () => { __order.push('marks'); return true; }");
+  setConfirm(h, [true, true]);
+  const b = h.requests.length;
+  const res = await h.page('prdStart()');
+  report('a mode the server does not run (pick_to_reject on a server that runs air) is refused BEFORE the marks are read: no readFiducials, no check, no cycle read, no confirm, no start - only the one GET of the modes went out',
+    res === false && h.page('__order.length') === 0 && seen.order.length === 0 && h.requests.length - b === 1 && modeReads(h, b).length === 1 && confirmsOf(h).length === 0 && h.page('PRD.busy') === false && h.el('prdStartBtn').disabled === false, `${res} ${h.requests.slice(b).map(r => r.path).join(',')}`);
+  report('... the card says it in Persian by the server\'s own code (run_mode_unavailable: nothing moved), and logs it', h.text('prdOut') === h.page('REFUSAL_CODE_FA.run_mode_unavailable') && /چیزی حرکت نکرد/.test(h.text('prdOut')) && /سرور این نوع اجرا را ندارد/.test(h.text('jobLogBox') || h.text('prdOut')), h.text('prdOut'));
+  h.off();
+  // a server that cannot say which modes it runs is not guessed at: the start does not go on, whatever an earlier read said
+  const bad = [['the read throws', { throws: true }], ['the answer is not JSON', { garbage: true }], ['the answer is the machine state (an older server)', { body: baseStatus() }],
+    ['no modes_built', { body: { kind: 'run_status', run: null } }], ['modes_built is not a list', { body: { kind: 'run_status', run: null, modes_built: 'air' } }],
+    ['modes_built holds a number', { body: { kind: 'run_status', run: null, modes_built: [1] } }], ['another kind of answer', { body: { kind: 'machine', modes_built: ['air'] } }]];
+  for (const [what, out] of bad) {
+    const g = await fresh();
+    const sg = prdRig(g, { job, mode: 'air', batch: '4' });
+    g.page("globalThis.__order = []; readFiducials = async () => { __order.push('marks'); return true; }");
+    g.rules.unshift({ match: r => r.path === '/api/run/status', reply: () => out });
+    setConfirm(g, [true, true]);
+    const bg = g.requests.length;
+    const rg = await g.page('prdStart()');
+    report(`${what}: the start does not go on - no marks read, no check, no confirm, no start, one GET only - and the card says the modes could not be read`,
+      rg === false && g.page('__order.length') === 0 && sg.order.length === 0 && g.requests.length - bg === 1 && confirmsOf(g).length === 0 && /از سرور خوانده نشد که کدام نوع اجرا را دارد/.test(g.text('prdOut')) && g.page('PRD.busy') === false, `${rg} ${g.requests.slice(bg).map(r => r.path).join(',')} ${g.text('prdOut')}`);
+    g.off();
+  }
+  // a STOP or Disarm during the read ends the press
+  const h2 = await fresh();
+  const seen2 = prdRig(h2, { job, mode: 'air', batch: '4' });
+  h2.page("globalThis.__order = []; readFiducials = async () => { __order.push('marks'); return true; }");
+  h2.rules.unshift({ match: r => r.path === '/api/run/status', once: true, reply: () => { h2.page('abortServerFetches()'); return { body: h2.runStatus }; } });
+  setConfirm(h2, [true, true]);
+  const b2 = h2.requests.length;
+  const r2 = await h2.page('prdStart()');
+  report('a STOP during the read of the modes ends the press with the STOP\'s own sentence: nothing read, checked or started', r2 === false && h2.page('__order.length') === 0 && seen2.order.length === 0 && h2.requests.length - b2 === 1 && /STOP یا Disarm/.test(h2.text('prdOut')), h2.text('prdOut'));
+  h2.off();
+}
+
+// problems found by the server: listed in Persian with the jump of each code, escaped
+{
+  const h = await fresh();
+  const seen = prdRig(h, { check: plan => ({ body: answerFor(plan, { ok: false, problems: [
+    { code: 'feeder_not_taught', args: { feeder: HOSTILE, ref: HOSTILE } }, { code: 'nozzle_tip_unknown', args: { nozzle: 2 } }, { code: 'plan_invalid', args: {} }, { code: 'zzz_new_code', args: { x: HOSTILE } }] }) }) });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  const m = h.markup('prdProblems');
+  report('a plan the server refuses: no confirm, no start, the problems listed in Persian by code, each with the jump of its code (feeder to the feeders block, tip to the tips block, none for plan_invalid)',
+    res === false && !seen.order.includes('start') && confirmsOf(h).length === 0 && /data-code="feeder_not_taught"/.test(m) && /data-jump="feedersBlock"/.test(m) && /data-jump="tips"/.test(m)
+    && (m.match(/prd-jump/g) || []).length === 2 && /مشکل جلوی آن را می‌گیرد/.test(h.text('prdOut')), `${res} ${m.slice(0, 200)}`);
+  report('... an unknown code is shown as an unknown code, and a hostile string in an argument is escaped everywhere', /کد ناشناخته از سرور/.test(m) && !m.includes('<img') && !m.includes('<script') && m.includes('&lt;img') && tagsOf(m).every(t => new Set([...ALLOWED_TAGS, 'button']).has(t)), tagsOf(m).join(','));
+  h.off();
+}
+
+// a refusal of the start itself: Persian by code, the check's problems drawn, nothing marked started
+{
+  const h = await fresh();
+  const seen = prdRig(h, { start: (plan) => ({ body: Object.assign(baseStatus(), { error: 'Run refused: The machine is not armed', code: 'not_armed', run: null, check: { ok: false, problems: [{ code: 'feeder_disabled', args: { feeder: 3 } }], warnings: [] } }) }) });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  report('a start the server refuses (not_armed): false, the toast and the card say it in Persian by its code, the check\'s problems are drawn with their jumps, and the run is not shown as started',
+    res === false && h.toastList().length === 1 && PERSIAN.test(h.toastList()[0]) && h.text('prdOut') === h.toastList()[0] && h.page('PRD.view') === null && /data-jump="feedersBlock"/.test(h.markup('prdProblems')) && h.page('PRD.last') === null, `${h.toastList()[0]}`);
+  h.off();
+  const h2 = await fresh();
+  prdRig(h2, { start: () => ({ body: Object.assign(baseStatus(), { error: 'Busy: a run is in progress - pause or stop it first', code: 'run_busy' }) }) });
+  setConfirm(h2, [true, true]);
+  await h2.page('prdStart()');
+  report('... run_busy is worded by its code', /اجرای چرخه در جریان است/.test(h2.toastList()[0] || ''), h2.toastList()[0]);
+  h2.off();
+  const h3 = await fresh();
+  prdRig(h3, { start: () => ({ throws: true }) });
+  setConfirm(h3, [true, true]);
+  const b3 = h3.requests.length;
+  const r3 = await h3.page('prdStart()');
+  await h3.settle();
+  report('... an answer that never arrives: it says the run may have started, asks the status at once, and tells the operator to keep STOP ready', r3 === false && /ممکن است اجرا شروع شده باشد/.test(h3.text('prdOut')) && /STOP/.test(h3.text('prdOut'))
+    && h3.requests.slice(b3).some(r => r.path === '/api/status'), h3.text('prdOut'));
+  h3.off();
+  const h4 = await fresh();
+  prdRig(h4, { start: () => ({ body: Object.assign(withRun(runView({ uid: 'someone-elses-run' })), {}) }) });
+  setConfirm(h4, [true, true]);
+  const r4 = await h4.page('prdStart()');
+  report('... an answer for a run that is not this plan\'s is not taken as started', r4 === false && h4.page('PRD.last') === null && /خوانده نشد یا جواب این اجرا نبود/.test(h4.text('prdOut')), h4.text('prdOut'));
+  h4.off();
+  const h5 = await fresh();
+  prdRig(h5, { check: () => ({ body: { error: 'Run plan check failed: x. Nothing was started.', code: 'run_plan_failed' } }) });
+  setConfirm(h5, [true, true]);
+  const r5 = await h5.page('prdStart()');
+  report('... and a check the server refuses (run_plan_failed) ends the press before any confirm', r5 === false && confirmsOf(h5).length === 0 && !h5.requests.some(r => r.path === '/api/run/start') && h5.toastList().length === 1);
+  h5.off();
+  const h6 = await fresh();
+  prdRig(h6, { check: plan => ({ body: Object.assign(answerFor(plan), { stopped: true }) }) });
+  setConfirm(h6, [true, true]);
+  const r6 = await h6.page('prdStart()');
+  report('... and a check the server dropped for a STOP (stopped:true) sends no start', r6 === false && !h6.requests.some(r => r.path === '/api/run/start') && confirmsOf(h6).length === 0);
+  h6.off();
+}
+
+// STOP on the way cancels the start
+{
+  const h = await fresh();
+  const seen = prdRig(h, { check: plan => ({ hold: true, body: answerFor(plan) }) });
+  setConfirm(h, [true, true]);
+  const p = h.page('prdStart()');
+  await h.settle();
+  h.page('abortServerFetches()');
+  const res = await p;
+  report('a STOP while the server checks the plan ends the press: no confirm, no start, and the card says that the check was cut by STOP', res === false && !seen.order.includes('start') && confirmsOf(h).length === 0 && /STOP یا Disarm/.test(h.text('prdOut')), h.text('prdOut'));
+  h.off();
+  const h2 = await fresh();
+  const seen2 = prdRig(h2);
+  setConfirm(h2, [true, true]);
+  h2.page('__hook = i => { if (i === 1) abortServerFetches(); }');
+  const r2 = await h2.page('prdStart()');
+  report('a STOP pressed while the last confirm is open (the page holds it open) sends no start', r2 === false && !seen2.order.includes('start') && /STOP یا Disarm/.test(h2.text('prdOut')), h2.text('prdOut'));
+  h2.off();
+  const h3 = await fresh();
+  const seen3 = prdRig(h3, { firstDone: true });
+  setConfirm(h3, [true]);
+  h3.page('__hook = i => { if (i === 0) abortServerFetches(); }');
+  const r3 = await h3.page('prdStart()');
+  report('... also with only one confirm (the first run of the mode done)', r3 === false && !seen3.order.includes('start'));
+  h3.off();
+}
+
+// one press at a time
+{
+  const h = await fresh();
+  const seen = prdRig(h, { check: plan => ({ hold: true, body: answerFor(plan) }) });
+  setConfirm(h, [true, true]);
+  const p1 = h.page('prdStart()');
+  await h.settle();
+  const r2 = await h.page('prdStart()');
+  report('a second press while the first is in flight does nothing: false, one check only, and the card says to wait', r2 === false && seen.order.filter(x => x === 'check').length === 1 && h.text('prdOut') === h.page('PRD_WAIT_FA') && h.el('prdStartBtn').disabled === true && /آماده‌سازی/.test(h.text('prdStartBtn')), h.text('prdOut'));
+  h.release();
+  await p1;
+  h.off();
+}
+
+// the route test and the server's run do not run together
+{
+  const h = await fresh();
+  const seen = prdRig(h);
+  h.page('autoRunning = true');
+  setConfirm(h, [true, true]);
+  const b = h.requests.length;
+  const r = await h.page('prdStart()');
+  report('with the browser route test running, the run is not started: false, nothing sent, a toast, and the card says why', r === false && h.requests.length === b && h.toastList().length === 1 && /تست مسیر/.test(h.text('prdOut')) && confirmsOf(h).length === 0);
+  h.page('autoRunning = false; stepBusy = Promise.resolve()');
+  const r2 = await h.page('prdStart()');
+  report('... also while a step of it is in flight', r2 === false && h.requests.length === b);
+  h.page('stepBusy = null');
+  h.off();
+  const h2 = await fresh();
+  h2.page('components.push({ ref: "R1", x: 10, y: 10, rot: 0, pkg: "0603", status: "pending" })');
+  h2.page(`globalThis.__entered = []; { const f = prepareRun; prepareRun = (...a) => { __entered.push('prepareRun'); return f(...a); } } { const f = handStepOnce; handStepOnce = (...a) => { __entered.push('handStepOnce'); return f(...a); } }`);
+  for (const st of ['running', 'pausing', 'paused']) {
+    h2.page('__toasts.length = 0; __entered.length = 0');
+    h2.page(`updateUI(${JSON.stringify(withRun(runView({ state: st })))})`);
+    const b2 = h2.requests.length;
+    await h2.page('startAutoJob()');
+    await h2.page('stepAutoJob()');
+    await h2.settle();
+    report(`the route test is refused while the server's run is ${st}: its toast says so, neither the runner nor a hand step is entered, nothing is sent`,
+      h2.page('autoRunning') === false && h2.page('__entered.length') === 0 && h2.toastList().filter(t => t === h2.page('PRD_ROUTE_REFUSED_FA')).length === 2 && h2.requests.slice(b2).filter(r => r.path.startsWith('/api/') && r.path !== '/api/status').length === 0,
+      `${h2.page('JSON.stringify(__entered)')} ${h2.toastList().length} toasts`);
+  }
+  h2.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'completed' })))})`);
+  h2.page('__toasts.length = 0');
+  await h2.page('stepAutoJob()');
+  await h2.settle();
+  report('positive control: once the run is over (completed) the route test\'s hand step is entered again', h2.page('__entered.includes("handStepOnce")') && h2.toastList().every(t => t !== h2.page('PRD_ROUTE_REFUSED_FA')), h2.page('JSON.stringify(__entered)'));
+  h2.page('stopAutoJob()');
+  h2.off();
+}
+
+// the poll: 250 ms while running or pausing (also hidden), 1 s otherwise, one in flight at a time
+{
+  const h = await fresh();
+  let cur = null, holdIt = false;
+  h.rules.push({ match: r => r.path === '/api/status', reply: () => ({ hold: holdIt, body: cur === null ? baseStatus() : withRun(cur) }) });
+  const nStatus = () => h.requests.filter(r => r.path === '/api/status').length;
+  cur = runView({ state: 'running' });
+  await h.advance(1100);
+  report('a status answer that carries a running run starts the 250 ms poll and shows the run', h.page('PRD.timer') !== null && h.page('PRD.view.state') === 'running' && /در حال اجرا/.test(h.text('prdBadge')));
+  let n0 = nStatus();
+  await h.advance(2000);
+  const fast = nStatus() - n0;
+  // 8 from the card's 250 ms timer, and the page's own 1 s timer (shared guard, same function) still ticks beside it: 2 more.
+  report('... which sends 8 status requests in 2 s (10 with the page\'s own 1 s tick, which shares the guard and goes on)', fast >= 8 && fast <= 10, String(fast));
+  h.document.hidden = true;
+  n0 = nStatus();
+  await h.advance(2000);
+  const hidden = nStatus() - n0;
+  report('... also when the tab is hidden: the poll goes on while the run is running', hidden >= 8 && hidden <= 10, String(hidden));
+  cur = runView({ state: 'pausing', pause_requested: true });
+  await h.advance(400);
+  n0 = nStatus();
+  await h.advance(2000);
+  report('... and while it is pausing (hidden)', h.page('PRD.view.state') === 'pausing' && nStatus() - n0 >= 7, `${nStatus() - n0}`);
+  cur = runView({ state: 'paused', paused_for: 'operator' });
+  await h.advance(400);
+  n0 = nStatus();
+  await h.advance(3000);
+  report('a paused run is polled no faster than the page\'s 1 s, and not at all while the tab is hidden', h.page('PRD.view.state') === 'paused' && h.page('PRD.timer') === null && nStatus() === n0, `${nStatus() - n0} while hidden`);
+  h.document.hidden = false;
+  n0 = nStatus();
+  await h.advance(3000);
+  const slow = nStatus() - n0;
+  report('... and at 1 s when the tab is visible', slow >= 2 && slow <= 4, String(slow));
+  cur = null;
+  h.page(`updateUI(${JSON.stringify(Object.assign(baseStatus(), { run: runView({ state: 'completed' }) }))})`);
+  await h.advance(1500);
+  report('a completed run stops the fast poll and is shown as completed', h.page('PRD.timer') === null && /تمام شد/.test(h.text('prdBadge')) && h.el('prdStartBtn').disabled === false);
+  // one in flight at a time
+  cur = runView({ state: 'running' });
+  holdIt = true;
+  h.page(`updateUI(${JSON.stringify(withRun(cur))})`);
+  await h.settle();
+  n0 = nStatus();
+  await h.advance(3000);
+  report('polls never overlap: with the answer held, 3 s of timers (250 ms and 1 s) send exactly one request', nStatus() - n0 === 1 && h.page('PRD.pollBusy') === true, String(nStatus() - n0));
+  holdIt = false;
+  h.release();
+  await h.settle();
+  n0 = nStatus();
+  await h.advance(1000);
+  report('... and once it is answered the poll goes on', h.page('PRD.pollBusy') === false && nStatus() - n0 >= 3);
+  report('no error was thrown', h.errors.length === 0, h.errors.map(e => e && e.message).join(' | '));
+  h.off();
+}
+{
+  // a hidden tab with no run is not polled by the card's poll; a status that has no run block changes nothing; a run:null clears the card
+  const h = await fresh();
+  h.document.hidden = true;
+  const n0 = h.requests.filter(r => r.path === '/api/status').length;
+  await h.advance(3000);
+  report('a hidden tab with no run held sends no status request', h.requests.filter(r => r.path === '/api/status').length === n0);
+  h.document.hidden = false;
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused', paused_for: 'each' })))})`);
+  h.page(`updateUI(${JSON.stringify(baseStatus())})`);
+  report('an answer that has no run key (a refusal, another route\'s state) leaves the run on the card as it was', h.page('PRD.view.state') === 'paused' && /مکث/.test(h.text('prdBadge')));
+  h.page(`updateUI(${JSON.stringify(Object.assign(baseStatus(), { run: null }))})`);
+  report('an answer with run:null (no run) clears it', h.page('PRD.view') === null && /اجرایی در جریان نیست/.test(h.text('prdBadge')) && h.markup('prdProgress') === '');
+  h.off();
+}
+
+// the progress: board, placement, current op, seconds per part, beliefs, escaped
+{
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'running', done: 3, total: 8, board: { k: 2, n: 3 }, batch: { k: 4, n: 8 }, current: { ref: 'C1', nozzle: 3, feeder: 5, op: 'z_pick' }, ms_per_part: 4200 })))})`);
+  const m = h.markup('prdProgress'), t = textOf(m);
+  report('the progress shows board 2 of 3, placement 4 of 8 (3 done), batch 4 of 8, the current op in Persian with the reference, and the seconds per part',
+    /برد[^]*۲ از ۳/.test(t) && /قطعه[^]*۴ از ۸/.test(t) && /دسته[^]*۴ از ۸/.test(t) && t.includes('نازل در فیدر پایین و بالا می‌رود') && t.includes('C1') && /۴٫۲ ثانیه/.test(t) && !/undefined|NaN|\[object/.test(t), t.slice(0, 300));
+  report('... a progress bar at 38 % (3 of 8) with its aria values', /aria-valuenow="38"/.test(m) && /width:38%/.test(m));
+  report('... the beliefs are stated: Z from a timed model that nothing reports, the Z source assumed, R without feedback, arrival from the ZMC counters, no vacuum, feeders not stroked, part check off',
+    t.includes('Z بر اساس زمان فرضی، گزارش نشده') && t.includes('R بدون بازخورد') && t.includes('شمارندهٔ ZMC') && t.includes('وکیوم روشن نمی‌شود') && t.includes('فیدرها حرکت نمی‌کنند') && t.includes('بررسی قطعه: خاموش'), t.slice(-300));
+  report('... the presence line says it is on, with the 10 s limit, that any status request counts and that it is a sign the page is alive and not that a person watches; it shows NO count of seconds since the last news (the page\'s own poll would always make it look fresh), even when the server sends one',
+    /حضور اپراتور روشن است/.test(h.text('prdPresence')) && /۱۰ ثانیه/.test(h.text('prdPresence')) && /هر درخواست وضعیت/.test(h.text('prdPresence')) && /نشانهٔ زنده بودن/.test(h.text('prdPresence')) && /نه اینکه کسی ماشین را می‌بیند/.test(h.text('prdPresence'))
+    && !/پیش|آخرین خبر/.test(h.text('prdPresence')), h.text('prdPresence'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'running', presence: { enabled: false, limit_ms: 10000, silent_ms: null } })))})`);
+  report('presence OFF is said in words (never silent about it): the run goes on if the page is closed; where the setting is', /خاموش است/.test(h.text('prdPresence')) && /ادامه می‌دهد/.test(h.text('prdPresence')) && /console_presence_pause/.test(h.text('prdPresence')) && /rpl-warn/.test(h.cls('prdPresence')), h.text('prdPresence'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'stopped', why: { code: 'racking', msg: HOSTILE }, current: { ref: HOSTILE, nozzle: 1, feeder: 1, op: HOSTILE }, r_open: { 2: 80, 3: 0 },
+    warnings: [{ code: 'air_hover_low', args: { hover_mm: HOSTILE, floor_mm: 1 } }, { code: 'r_unknown', args: { copy: HOSTILE } }, { code: 'zzz_new', args: { x: HOSTILE } }],
+    beliefs: { z_height: HOSTILE, r_angle: HOSTILE, arrival: HOSTILE, vacuum: HOSTILE, feeders: HOSTILE, part_check: HOSTILE }, presence: { enabled: true, limit_ms: 10000, silent_ms: null } })))})`);
+  const m2 = h.markup('prdProgress'), t2 = textOf(m2);
+  report('a stopped run: its state, the reason in Persian by code (racking), the nozzle that may still be down, and R left turned on nozzle 2 (80 steps), none on 3',
+    /متوقف شد/.test(t2) && t2.includes('کج‌شدن Y1 نسبت به Y2') && t2.includes('نازل ممکن است پایین مانده باشد') && /نازل‌هایی که R‌شان چرخیده[^]*۲/.test(t2) && /۸۰ گام/.test(t2) && !/۳ \(/.test(t2), t2.slice(0, 400));
+  report('... a hostile string in the reason, the reference, the op, the warning arguments and the beliefs is escaped: no tag survives, and the unknown op and warning are shown as they came',
+    !/<img|<script/.test(m2) && m2.includes('&lt;img') && tagsOf(m2).every(t => ALLOWED_TAGS.has(t) || t === 'ul' || t === 'li'), tagsOf(m2).join(','));
+  report('... the buttons for a stopped run: «پایان این اجرا» enabled, «مکث» and «ادامه» not, Start not (the run is still held)', h.el('prdAbandonBtn').disabled === false && h.el('prdPauseBtn').disabled === true && h.el('prdResumeBtn').disabled === true && h.el('prdStartBtn').disabled === false);
+  for (const [st, want] of [['running', { pause: false, resume: true, abandon: true, start: true }], ['pausing', { pause: true, resume: false, abandon: true, start: true }], ['paused', { pause: true, resume: false, abandon: false, start: true }],
+    ['interrupted', { pause: true, resume: true, abandon: false, start: false }], ['cancelled', { pause: true, resume: true, abandon: true, start: false }], ['completed', { pause: true, resume: true, abandon: true, start: false }]]) {
+    h.page(`updateUI(${JSON.stringify(withRun(runView({ state: st })))})`);
+    const got = { pause: h.el('prdPauseBtn').disabled, resume: h.el('prdResumeBtn').disabled, abandon: h.el('prdAbandonBtn').disabled, start: h.el('prdStartBtn').disabled };
+    report(`buttons for a run that is ${st}: disabled = ${JSON.stringify(want)}`, JSON.stringify(got) === JSON.stringify(want), JSON.stringify(got));
+  }
+  h.off();
+}
+{
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused', paused_for: 'each', why: { code: '', msg: '' } })))})`);
+  const t1 = textOf(h.markup('prdProgress'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused', paused_for: 'operator' })))})`);
+  const t2 = textOf(h.markup('prdProgress'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused', paused_for: 'console_lost', why: { code: 'console_lost', msg: 'The console was not heard for 10 s' } })))})`);
+  const t3 = textOf(h.markup('prdProgress'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'pausing', pause_requested: true, pause_reason: 'console_lost', why: { code: 'console_lost', msg: 'The console was not heard for 10 s' } })))})`);
+  const t4 = textOf(h.markup('prdProgress'));
+  report('a pause the console\'s silence asked for is only ASKED FOR while the run is pausing: the machine is still moving until the boundary, and the line says so (and says STOP is the way to stop at once); once paused it says the run paused and nothing was stopped',
+    t4.includes('مکث خواسته شد') && t4.includes('بعد از قطعهٔ جاری می‌ایستد') && t4.includes('هنوز حرکت می‌کند') && t4.includes('STOP') && !t4.includes('پس اجرا مکث کرد') && !t4.includes('سر جایشان‌اند')
+    && t3.includes('پس اجرا مکث کرد') && t3.includes('سر جایشان‌اند'), `${t4.slice(0, 200)} | ${t3.slice(0, 120)}`);
+  report('why a run is paused is said: after each part (the box), at the operator\'s request, and because the console was not heard (nothing stopped, drives and datum kept, resume on purpose)',
+    t1.includes('طبق گزینهٔ «بعد از هر قطعه مکث»') && t2.includes('مکث به درخواست شما') && t3.includes('ده ثانیه از این صفحه هیچ خبری به سرور نرسید') && t3.includes('چیزی متوقف نشد'), `${t1.slice(0, 120)} | ${t2.slice(0, 120)} | ${t3.slice(0, 160)}`);
+  h.off();
+}
+
+// pause, resume, end
+{
+  const h = await fresh();
+  let cur = runView({ state: 'running' });
+  const sent = [];
+  for (const [p, st] of [['pause', 'pausing'], ['resume', 'running'], ['abandon', 'cancelled']]) {
+    h.rules.push({ match: r => r.path === '/api/run/' + p, reply: r => { sent.push(r.method + ' ' + p); cur = runView({ state: st }); return { body: withRun(cur) }; } });
+  }
+  setConfirm(h, [true]);
+  h.page(`updateUI(${JSON.stringify(withRun(cur))})`);
+  const b = h.requests.length;
+  await h.page('prdPause()');
+  report('«مکث» is one POST to /api/run/pause, and the card then shows pausing', JSON.stringify(sent) === JSON.stringify(['POST pause']) && h.page('PRD.view.state') === 'pausing' && /مکث/.test(h.text('prdOut')) && confirmsOf(h).length === 0);
+  await h.page('prdResume()');
+  report('«ادامه» is one POST to /api/run/resume (no confirm when the pause was the operator\'s or the plan\'s)', sent.join() === 'POST pause,POST resume' && confirmsOf(h).length === 0 && h.page('PRD.view.state') === 'running');
+  await h.page('prdAbandon()');
+  report('«پایان این اجرا» asks first, then one POST to /api/run/abandon', sent.join() === 'POST pause,POST resume,POST abandon' && confirmsOf(h).length === 1 && /پایان داده شود/.test(confirmsOf(h)[0]) && /چیزی حرکت نمی‌کند/.test(confirmsOf(h)[0]) && h.page('PRD.view.state') === 'cancelled');
+  setConfirm(h, [false]);
+  const n = sent.length;
+  const r = await h.page('prdAbandon()');
+  report('... a declined end sends nothing', r === null && sent.length === n && /فرستاده نشد/.test(h.text('prdOut')));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused', paused_for: 'console_lost', why: { code: 'console_lost', msg: 'x' } })))})`);
+  setConfirm(h, [false]);
+  const n2 = sent.length;
+  const r2 = await h.page('prdResume()');
+  report('«ادامه» on a run paused because the console was not heard asks first (the machine moves, hand on the E-stop); declined, it sends nothing',
+    r2 === null && sent.length === n2 && confirmsOf(h).length === 1 && /E-Stop/.test(confirmsOf(h)[0]) && /ادامه فرستاده نشد/.test(h.text('prdOut')));
+  setConfirm(h, [true]);
+  await h.page('prdResume()');
+  report('... confirmed, it is sent', sent.length === n2 + 1 && sent[sent.length - 1] === 'POST resume' && confirmsOf(h).length === 1);
+  report('none of the three buttons sends STOP, /api/stop or /api/arm, and none is a motion call of the page', !h.requests.slice(b).some(r => r.path === '/api/stop' || r.path === '/api/arm'));
+  // a refusal shows in Persian under its code, and the card keeps what the server last said
+  const h2 = await fresh();
+  h2.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused' })))})`);
+  h2.rules.push({ match: r => r.path === '/api/run/resume', reply: () => ({ body: Object.assign(baseStatus(), { error: 'Run refused: The datum was forgotten during the run', code: 'datum_lost' }) }) });
+  await h2.page('prdResume()');
+  report('a resume the server refuses (datum_lost) is a toast in Persian by its code, the card does not say it was sent, and the run stays paused', h2.toastList().length === 1 && PERSIAN.test(h2.toastList()[0]) && !/ادامه فرستاده شد/.test(h2.text('prdOut')) && h2.page('PRD.view.state') === 'paused', h2.toastList()[0]);
+  h2.off();
+  h.off();
+}
+
+// a resume refused because the files the run was computed from changed: Persian by its code, the run stays paused
+{
+  const h = await fresh();
+  const fa = h.page('REFUSAL_CODE_FA.run_files_changed');
+  report('run_files_changed is worded in Persian: the data the run was computed from changed, a run keeps what it computed at its start, nothing moved, and the way out (put the file back, or end the run and start again)',
+    PERSIAN.test(fa) && /عوض شده/.test(fa) && /چیزی حرکت نکرد/.test(fa) && /پایان این اجرا/.test(fa) && /برگردانید/.test(fa), fa);
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'paused' })))})`);
+  h.rules.push({ match: r => r.path === '/api/run/resume', reply: () => ({ body: Object.assign(baseStatus(), { error: 'Run refused: The data this run was computed from has changed since it started (feeders.json)', code: 'run_files_changed', run: runView({ state: 'paused' }) }) }) });
+  await h.page('prdResume()');
+  report('a resume the server refuses for it is a toast with that sentence (and the English text of the server under it), the card does not say it was sent, and the run stays paused', h.toastList().length === 1 && h.toastList()[0].startsWith(fa) && /feeders\.json/.test(h.toastList()[0]) && !/ادامه فرستاده شد/.test(h.text('prdOut')) && h.page('PRD.view.state') === 'paused', h.toastList()[0]);
+  h.off();
+}
+
+// STOP is the page's own STOP: the card has no stop route of its own
+{
+  const h = await fresh();
+  const stopFn = (/^async function emergencyStop\(\)[\s\S]*?^}/m.exec(code) || [''])[0];
+  report('the card\'s STOP calls emergencyStop, which aborts the page\'s waits first (abortServerFetches) and posts /api/stop and the second door', /abortServerFetches\(\)/.test(stopFn) && /\/api\/stop/.test(stopFn), stopFn.slice(0, 100));
+  h.off();
+}
+
 for (const h of pages) h.off();
+
 done();

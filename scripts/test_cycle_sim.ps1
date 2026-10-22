@@ -24,7 +24,11 @@
 #   (7)  the status block makes no ZMC call during a run;
 #   (8)  a restart mid-run loads the run as 'interrupted' and sends nothing;
 #   (9)  the refusals of Start-Run, the preflight's code for each condition, and the pause / resume / abandon API;
-#  (10)  a STOP or a lost ZMC while paused ends the run stopped; nothing resumes by itself.
+#  (10)  a STOP or a lost ZMC while paused ends the run stopped; nothing resumes by itself;
+#  (11)  the console's presence branch by branch (plan step 19);
+#  (12)  the review of step 19: the first-run record on every ending and when it cannot be written, the console_lost branches of Resume-Run
+#        and Request-Pause, the resume's check of the three data files (run_files_changed), a finished run's pause request, and the plan
+#        check that asks the ZMC nothing while a run steps.
 #
 # The STOP-at-every-op sweeps and the pause-at-every-op sweeps are in scripts/test_cycle_sweeps.ps1 (same simulator, a file of their own so
 # that each stays inside the runner's time limit); the guards of the review rounds (exact frames, holds and bounds, restart states, limit
@@ -131,16 +135,43 @@ foreach ($d in $denied) { if ($cmdNames.ContainsKey($d)) { $hit += $d } }
 Check ($hit.Count -eq 0) ("(0) the executor calls no sender, sleep, stop-core internal, vacuum, feeder or file command: " + ($hit -join ", "))
 $sendLike = @($cmdNames.Keys | Where-Object { $_ -like 'Send-*' -or $_ -like 'Zmc-*' -or $_ -like '*Udp*' })
 Check ($sendLike.Count -eq 0) ("(0) the executor calls nothing named Send-*, Zmc-* or *Udp*: " + ($sendLike -join ", "))
-# Nothing in this build starts or steers a run: the server, its routes and its start-up code never call the executor's entry points (the
-# run routes are plan step 19), and the page has no run route to call.
+# Nothing starts or steers a run by itself: the server calls the executor's four entry points only from the four POST run routes of plan
+# step 19, each from its own route and once (no start-up code, no tick, no helper function and no other route does), and the page's
+# only reference to the start route is the production card's. A run starts only when a person presses Start (step 19's page test).
 $srvErr = $null; $srvTok = $null
 $srvAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Root 'webui-server.ps1'), [ref]$srvTok, [ref]$srvErr)
 $entryPoints = @('Start-Run', 'Resume-Run', 'Request-Pause', 'Abandon-Run')
-$srvCalls = @($srvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $null -ne $_ -and $entryPoints -contains $_ })
-Check ($srvCalls.Count -eq 0) ("(0) webui-server.ps1 never calls Start-Run, Resume-Run, Request-Pause or Abandon-Run: no route, no start-up code and no tick starts or steers a run (" + ($srvCalls -join ", ") + ")")
+$entryRoute = @{ 'Start-Run' = '/api/run/start'; 'Request-Pause' = '/api/run/pause'; 'Resume-Run' = '/api/run/resume'; 'Abandon-Run' = '/api/run/abandon' }
+$srvCallAsts = @($srvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and $null -ne $n.GetCommandName() -and $entryPoints -contains $n.GetCommandName() }, $true))
+$strayCalls = @()
+$callCount = @{}
+foreach ($ca in $srvCallAsts) {
+    $nm = $ca.GetCommandName()
+    $callCount[$nm] = 1 + [int]$callCount[$nm]
+    $inRoute = $false
+    $up = $ca.Parent
+    while ($null -ne $up) {
+        if ($up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { break }
+        if ($up -is [System.Management.Automation.Language.IfStatementAst]) {
+            foreach ($cl in $up.Clauses) {
+                $condText = $cl.Item1.Extent.Text
+                $body = $cl.Item2.Extent
+                if ($condText.Contains('"' + $entryRoute[$nm] + '"') -and $condText.Contains('"POST"') -and $body.StartOffset -le $ca.Extent.StartOffset -and $ca.Extent.EndOffset -le $body.EndOffset) { $inRoute = $true }
+            }
+        }
+        $up = $up.Parent
+    }
+    if (-not $inRoute) { $strayCalls += $nm }
+}
+Check ($strayCalls.Count -eq 0) ("(0) webui-server.ps1 calls Start-Run, Request-Pause, Resume-Run and Abandon-Run only from their own POST routes: no start-up code, no tick and no other route starts or steers a run (stray: " + ($strayCalls -join ", ") + ")")
+$onceEach = $true
+foreach ($e in $entryPoints) { if ([int]$callCount[$e] -ne 1) { $onceEach = $false } }
+Check $onceEach ("(0) each of the four entry points is called exactly once in webui-server.ps1 (" + (($entryPoints | ForEach-Object { $_ + "=" + [int]$callCount[$_] }) -join ", ") + ")")
 $srvRaw = [System.IO.File]::ReadAllText((Join-Path $Root 'webui-server.ps1'))
 $pageRaw = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot '../webui/index.html'))
-Check (-not [regex]::IsMatch($srvRaw, '/api/run/(start|pause|resume|abandon|status)') -and -not [regex]::IsMatch($pageRaw, '/api/run/(start|pause|resume|abandon|status)')) "(0) neither the server nor the page has a run route yet (only /api/run/check): step 19 adds them"
+$routeDefs = @('start', 'pause', 'resume', 'abandon') | ForEach-Object { ([regex]::Matches($srvRaw, [regex]::Escape('$urlPath -eq "/api/run/' + $_ + '" -and $method -eq "POST"'))).Count }
+Check ((@($routeDefs | Where-Object { $_ -eq 1 }).Count -eq 4) -and ([regex]::Matches($srvRaw, [regex]::Escape('$urlPath -eq "/api/run/status" -and $method -eq "GET"'))).Count -eq 1) "(0) the server defines each run route (start, pause, resume, abandon as POST; status as GET) exactly once"
+Check (([regex]::Matches($pageRaw, [regex]::Escape("'/api/run/start'"))).Count -eq 1) "(0) the page names the start route in exactly one place (the production card's constant)"
 $reach = @($hardware | Where-Object { $cmdNames.ContainsKey($_) })
 Check ($reach.Count -eq 4) ("(0) the executor reaches hardware only through Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR and Invoke-Stop (found " + ($reach -join ", ") + ")")
 $types = @($execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.TypeExpressionAst] }, $true) | ForEach-Object { $_.TypeName.FullName })
@@ -318,6 +349,9 @@ function Get-Hex64([string]$path) { return (Get-RunFileSha256 $path) }
 Reset-SimWorld
 $plan = New-SimPlan 2 6 4 $false 'air' 'off'
 $mark = [MachineSim]::Mark()
+# cycle.json as it is before the run: a COMPLETED run records first_run_done in it (plan step 19), so the file's hash at the start is not the one at the end.
+$cycleShaBefore = Get-Hex64 $script:cycleFile
+$cycleBefore = [string](Get-Content -LiteralPath $script:cycleFile -Raw -Encoding UTF8)
 $res = Start-SimRun $plan
 Check ($res.ok -and [string]$script:run.state -ceq 'running' -and [int]$script:run.total -eq 12) "(3) Start-Run starts a 2 x 6 air run: 12 placements"
 Check ((Get-SinceMark $mark) -eq 0) "(3) Start-Run sends nothing: the first op is issued by the next tick"
@@ -338,6 +372,7 @@ Invoke-SimTicks 2
 "note: the 2 x 6 run took $ticksRun ticks, $([int]($sw.ElapsedMilliseconds)) ms of wall time, $([int]([MachineSim]::Now - 100000.0)) ms on the model's clock"
 Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 12) "(3) the 2 x 6 air run completes: 12 of 12"
 Check ($script:simFaults.Count -eq 0) ("(3) the run raised no tick fault and no exception: " + ($script:simFaults -join " | "))
+Check ($ticksRun -gt 200 -and @(Get-SimJournal 'run.paused').Count -eq 0 -and [string]$script:run.why.code -ceq "") "(3) the run took more than 10 s of model time and was never paused: the model's console polls on every tick ($ticksRun ticks of 50 ms), as the page does every 250 ms (plan step 19)"
 Check ((Get-SimViolations).Count -eq 0) ("(3) the monitors saw nothing: no drag, no crash, nothing below hover, no frame after a stop: " + ((Get-SimViolations) -join " | "))
 Check ([MachineSim]::MinAirMm -ge ([MachineSim]::HoverMm - [MachineSim]::HoverSlackMm) -and [MachineSim]::MinAirMm -le ([MachineSim]::HoverMm + 0.5)) ("(3) the nozzles came down to hover and no closer (the least air under a tip was " + [Math]::Round([MachineSim]::MinAirMm, 2) + " mm, hover is " + [MachineSim]::HoverMm + " mm)")
 Check ($opsMax -le 8 -and $opsMax -ge 1) "(3) no tick ran more than 8 ops ($opsMax)"
@@ -363,11 +398,48 @@ $starts = @(Get-SimJournal 'run.start')
 $ends = @(Get-SimJournal 'run.end')
 $places = @(Get-SimJournal 'cycle.place')
 Check ($starts.Count -eq 1 -and $ends.Count -eq 1 -and $places.Count -eq 12) "(3) the journal holds one run.start, 12 cycle.place and one run.end"
-Check (@($script:simJournal | Where-Object { $_.kind -notin @('run.start', 'cycle.place', 'run.end') }).Count -eq 0) "(3) nothing else was journaled during the run: no per-tick events"
+$others = @($script:simJournal | Where-Object { $_.kind -notin @('run.start', 'cycle.place', 'run.end') })
+Check ($others.Count -eq 1 -and [string]$others[0].kind -ceq 'config.changed' -and [string]$others[0].data.what -ceq 'first_run_done' -and [string]$others[0].data.mode -ceq 'air') "(3) nothing else was journaled during the run: no per-tick events, and one config.changed that says the first air run is recorded (plan step 19)"
 Check ([string]$starts[0].data.mode -ceq 'air' -and [string]$starts[0].data.kind -ceq 'route_test' -and [int]$starts[0].data.placements -eq 12 -and [int]$starts[0].data.batches -eq 4) "(3) run.start names the mode, the kind (route_test), 12 placements and 4 batches"
 Check ([string]$starts[0].data.plan_sha256 -match '^[0-9a-f]{64}$' -and [string]$starts[0].data.plan_sha256 -ceq [string]$script:run.plan_sha256) "(3) run.start carries the plan's sha256"
-Check ([string]$starts[0].data.files.feeders_sha256 -ceq (Get-Hex64 $script:feedersFile) -and [string]$starts[0].data.files.cycle_sha256 -ceq (Get-Hex64 $script:cycleFile) -and [string]$starts[0].data.files.calibration_sha256 -ceq (Get-Hex64 $script:calibFile) -and ([string]$starts[0].data.files.cycle_sha256).Length -eq 64) "(3) run.start carries the sha256 of feeders.json, cycle.json and nozzle-calibration.json"
+Check ([string]$starts[0].data.files.feeders_sha256 -ceq (Get-Hex64 $script:feedersFile) -and [string]$starts[0].data.files.cycle_sha256 -ceq $cycleShaBefore -and [string]$starts[0].data.files.calibration_sha256 -ceq (Get-Hex64 $script:calibFile) -and ([string]$starts[0].data.files.cycle_sha256).Length -eq 64) "(3) run.start carries the sha256 of feeders.json, cycle.json and nozzle-calibration.json"
 Check ([string]$starts[0].data.settings.part_check -ceq 'off' -and [int]$starts[0].data.settings.batch -eq 4 -and -not [bool]$starts[0].data.settings.pause_each) "(3) run.start carries the settings, the part check off among them"
+$cycleAfter = $null
+try { $cycleAfter = (Get-Content -LiteralPath $script:cycleFile -Raw -Encoding UTF8) | ConvertFrom-Json } catch { $cycleAfter = $null }
+Check ($null -ne $cycleAfter -and $cycleAfter.first_run_done.air -eq $true -and $cycleAfter.first_run_done.pick_to_reject -eq $false -and $cycleAfter.first_run_done.production -eq $false -and (Get-Hex64 $script:cycleFile) -cne $cycleShaBefore) "(3) the completed run recorded first_run_done.air in cycle.json (the other two modes still false), which is why the file's hash moved (plan step 19)"
+$cycleWas = $cycleBefore | ConvertFrom-Json
+if ($null -ne $cycleAfter) { $cycleAfter.first_run_done.air = $false }
+# Compared as data, not as text: the server writes 3.0 where the simulator wrote 3, and the order of the keys is not a change.
+function Get-JsonDiff($a, $b, [string]$path) {
+    if ($null -eq $a -and $null -eq $b) { return "" }
+    if ($null -eq $a -or $null -eq $b) { return ($path + ": one side is null") }
+    $aObj = $a -is [System.Management.Automation.PSCustomObject]
+    $bObj = $b -is [System.Management.Automation.PSCustomObject]
+    if ($aObj -or $bObj) {
+        if (-not ($aObj -and $bObj)) { return ($path + ": object against a value") }
+        $an = @($a.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+        $bn = @($b.PSObject.Properties | ForEach-Object { $_.Name } | Sort-Object)
+        if (($an -join "|") -cne ($bn -join "|")) { return ($path + ": the keys differ (" + ($an -join ",") + " against " + ($bn -join ",") + ")") }
+        foreach ($n in $an) { $d = Get-JsonDiff $a.$n $b.$n ($path + "." + $n); if ($d -ne "") { return $d } }
+        return ""
+    }
+    if (($a -is [System.Array]) -or ($b -is [System.Array])) {
+        $aa = @($a); $ba = @($b)
+        if ($aa.Count -ne $ba.Count) { return ($path + ": " + $aa.Count + " items against " + $ba.Count) }
+        for ($k = 0; $k -lt $aa.Count; $k++) { $d = Get-JsonDiff $aa[$k] $ba[$k] ($path + "[" + $k + "]"); if ($d -ne "") { return $d } }
+        return ""
+    }
+    $numeric = @([int], [long], [double], [decimal])
+    if ($numeric -contains $a.GetType() -and $numeric -contains $b.GetType()) {
+        if ([Math]::Abs([double]$a - [double]$b) -lt 1e-9) { return "" }
+        return ($path + ": " + $a + " against " + $b)
+    }
+    if ([string]$a -ceq [string]$b) { return "" }
+    return ($path + ": '" + $a + "' against '" + $b + "'")
+}
+$jsonDiff = "no cycle.json after the run"
+if ($null -ne $cycleAfter) { $jsonDiff = Get-JsonDiff $cycleAfter $cycleWas "cycle" }
+Check ($jsonDiff -eq "") ("(3) and that is the only change the run made to cycle.json: with that flag put back, the file is what it was before the run" + $(if ($jsonDiff -eq "") { "" } else { " (" + $jsonDiff + ")" }))
 Check ([string]$starts[0].data.datum_id -ceq 'D1') "(3) run.start names the datum it ran in"
 Check ([string]$ends[0].data.end_state -ceq 'completed' -and [int]$ends[0].data.done -eq 12 -and [int]$ends[0].data.total -eq 12 -and [int]$ends[0].data.move_ms -gt 0 -and [int]$ends[0].data.z_ms -gt 0 -and [int]$ends[0].data.r_ms -gt 0 -and @($ends[0].data.r_open).Count -eq 0) "(3) run.end says completed 12 of 12 with the move, Z and R timers and nothing left turned"
 Check (@($places | Where-Object { [bool]$_.data.picked }).Count -eq 0 -and @($places | ForEach-Object { [int]$_.data.idx } | Sort-Object -Unique).Count -eq 12) "(3) each of the 12 cycle.place events is a different placement and none says a part was picked"
@@ -865,6 +937,346 @@ $null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
 $null = Wait-SimRunEnd 200
 Check ([string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'zmc_not_answering') "(10) a ZMC lost while paused stops the run (the tick supervises a paused run too): zmc_not_answering"
 Check-Clean (Get-SimStopProblems $false) "(10) and that stop sent the board frames before the RAPIDSTOP(2) it attempted"
+
+# =====================================================================================================================
+# (11) The console's presence (plan step 19), branch by branch on the model's clock. scripts/test_cycle_http.ps1 pins the same pause over
+# the real request loop; this pins Update-RunPresence itself. Every other section of this file runs with the model's console looking
+# ($script:simConsoleOn, which stamps the server's console time on every tick); here it is silenced.
+# =====================================================================================================================
+Reset-SimWorld
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+$st = Get-RunStatus
+Check ([bool]$script:run.presence -and [bool]$st.presence.enabled -and [int]$st.presence.limit_ms -eq 10000) "(11) a run starts with the presence pause on and the limit at 10000 ms (cycle.json console_presence_pause defaults to true)"
+$null = Invoke-SimUntil { [int](Get-RunStatus).presence.silent_ms -ge 9400 } 400
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'running' -and -not [bool]$st.pause_requested -and [int]$st.presence.silent_ms -ge 9400 -and [int]$st.presence.silent_ms -lt 10000) ("(11) after 9.4 s of silence the run is still running and no pause is asked for (silent " + [int]$st.presence.silent_ms + " ms)")
+$null = Invoke-SimUntil { [bool]$script:run.pause_req } 40
+$sil = [int]$script:run.console_silent_ms
+Check ([bool]$script:run.pause_req -and [string]$script:run.pause_reason -ceq 'console_lost' -and $sil -ge 10000 -and $sil -lt 10100) ("(11) the pause is asked for at 10 s of silence and not before: console_lost after " + $sil + " ms")
+Check ([string]$script:run.state -ceq 'pausing' -and [string]$script:run.why.code -ceq 'console_lost' -and [string](Get-RunStatus).pause_reason -ceq 'console_lost') "(11) the run is pausing with the why console_lost (it is a pause: not stopped, not faulted)"
+Check (-not (Update-RunPresence)) "(11) a run that is already pausing is not asked again"
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 600
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'paused' -and [string]$st.paused_for -ceq 'console_lost' -and [string]$st.why.code -ceq 'console_lost' -and $null -eq $st.presence.silent_ms) "(11) it is honoured at the next boundary: paused, paused_for console_lost, no silence figure while paused"
+Check ([bool]$machineState.armed -and [bool]$machineState.gantry_enabled -and [bool]$machineState.datum_set -and [MachineSim]::Wdog -and [MachineSim]::StopMismatches.Count -eq 0 -and (Get-SimViolations).Count -eq 0) "(11) nothing was stopped: still armed, enabled and homed, the WDOG on, no stop frame, no monitor fired"
+$pausedEv = @(Get-SimJournal 'run.paused')
+Check ($pausedEv.Count -eq 1 -and [string]$pausedEv[0].data.reason -ceq 'console_lost' -and [int]$pausedEv[0].data.silent_ms -ge 10000) "(11) run.paused says console_lost and for how long the console was silent"
+$doneP = [int]$script:run.done
+$mark = [MachineSim]::Mark()
+Invoke-SimTicks 100
+Check ((Get-SinceMark $mark) -eq 0 -and [string]$script:run.state -ceq 'paused' -and [int]$script:run.done -eq $doneP -and -not (Update-RunPresence)) "(11) paused for the console, nothing is sent or moved in the next 5 s and nothing asks again"
+$rs = Resume-Run
+Check ($rs.ok -and [string]$script:run.state -ceq 'running' -and [string]$script:run.why.code -ceq "" -and [string](Get-RunStatus).paused_for -ceq "") "(11) a resume goes back to running and clears the why"
+$null = Invoke-SimUntil { [int](Get-RunStatus).presence.silent_ms -ge 9400 } 400
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'running' -and -not [bool]$st.pause_requested -and [int]$st.presence.silent_ms -ge 9400 -and [int]$st.presence.silent_ms -lt 10000) ("(11) the resume re-armed the silence: 9.4 s later it is not paused again (silent " + [int]$st.presence.silent_ms + " ms)")
+$null = Invoke-SimUntil { [bool]$script:run.pause_req } 40
+$sil2 = [int]$script:run.console_silent_ms
+Check ([bool]$script:run.pause_req -and $sil2 -ge 10000 -and $sil2 -lt 10100) ("(11) and 10 s after the resume it is paused again (" + $sil2 + " ms)")
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+Check ([string]$script:run.state -ceq 'stopped' -and (Get-SimStopProblems).Count -eq 0) ("(11) a STOP still ends a run that is pausing for the console: " + ((Get-SimStopProblems) -join " | "))
+
+# A status poll that reaches the server keeps the run going, however long it takes.
+Reset-SimWorld
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+for ($i = 0; $i -lt 5; $i++) {
+    $script:consolePollMs = [double][MachineSim]::Now
+    Invoke-SimTicks 150
+}
+Check ([string]$script:run.state -ceq 'running' -and -not [bool]$script:run.pause_req -and [int]$script:run.done -gt 0 -and @(Get-SimJournal 'run.paused').Count -eq 0) ("(11) a poll every 7.5 s for 37.5 s of model time keeps the run going without a pause (" + [int]$script:run.done + " of 24 placed, state " + [string]$script:run.state + ")")
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+
+# The setting off: the run never pauses for it, and the status says so.
+Reset-SimWorld @{ cycleEdit = { param($c) $c.console_presence_pause = $false } }
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+Invoke-SimTicks 400
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'running' -and -not [bool]$st.presence.enabled -and $null -eq $st.presence.silent_ms -and -not [bool]$st.pause_requested -and (Update-RunPresence) -eq $false) "(11) with console_presence_pause off, 20 s of silence pause nothing, and the status says the pause is off (never silently)"
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+
+# An operator's pause keeps its own reason: the console's silence does not rewrite it.
+Reset-SimWorld
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+$null = Request-Pause 'operator'
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 600
+Invoke-SimTicks 400
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'paused' -and [string]$st.paused_for -ceq 'operator' -and [string]$st.why.code -cne 'console_lost') "(11) a run the operator paused stays paused for the operator through 20 s of silence"
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+$script:simConsoleOn = $true
+
+# =====================================================================================================================
+# (12) The review of plan step 19 (2026-10-22): what the first-run record does on every kind of ending and when it cannot be written, the
+# console_lost branches of Resume-Run and Request-Pause, the resume's check of the data files, a finished run's pause request, and the
+# plan check that makes no ZMC read while a run steps. Each part below was run against a mutant of the code it guards (docs/CYCLE.md).
+# =====================================================================================================================
+function Get-FirstDoneEvents { return @(Get-SimJournal 'config.changed' | Where-Object { [string]$_.data.what -ceq 'first_run_done' }) }
+function Get-FirstDoneFlags {
+    try { return ((Get-Content -LiteralPath $script:cycleFile -Raw -Encoding UTF8) | ConvertFrom-Json).first_run_done } catch { return $null }
+}
+# The first-run record is as it was: cycle.json byte for byte, every mode still false, nothing journaled about it.
+function Test-FirstDoneUntouched([string]$name, [string]$shaBefore) {
+    $fl = Get-FirstDoneFlags
+    $flagsOk = ($null -ne $fl -and $fl.air -eq $false -and $fl.pick_to_reject -eq $false -and $fl.production -eq $false)
+    Check ($flagsOk -and (Get-Hex64 $script:cycleFile) -ceq $shaBefore -and (Get-FirstDoneEvents).Count -eq 0 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) ("(12) " + $name + ": cycle.json is byte for byte as it was, first_run_done is false for every mode, and nothing was journaled about it")
+}
+
+# --- the first-run record is written by a run that COMPLETES, and by nothing else
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'production' 'off'))
+Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable') "(12) fixture: a start refused for its mode"
+Test-FirstDoneUntouched "a start refused for its mode (run_mode_unavailable)" $sha0
+$bad = New-SimPlan 1 2 4 $false 'air' 'off'
+$bad.placements[0].feeder = 9
+$res = Start-Run (ConvertTo-SimPlanObject $bad)
+Check (-not $res.ok -and [string]$res.code -ceq 'run_check_failed') "(12) fixture: a start refused by the plan check"
+Test-FirstDoneUntouched "a start refused by the plan check (run_check_failed)" $sha0
+$machineState.armed = $false
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off'))
+Check (-not $res.ok) "(12) fixture: a start refused for a machine that is not armed"
+Test-FirstDoneUntouched "a start refused for the machine's state" $sha0
+
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Test-FirstDoneUntouched "a run that has only STARTED (the start records nothing)" $sha0
+Invoke-SimTicks 30
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped') "(12) fixture: the operator's STOP ended the run stopped"
+Test-FirstDoneUntouched "a run the operator STOPPED" $sha0
+
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Invoke-SimDoorStop 'first-run record'
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped') "(12) fixture: the second door's STOP ended the run stopped"
+Test-FirstDoneUntouched "a run the second stop door STOPPED" $sha0
+
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$null = Start-SimRun (New-SimPlan 1 6 4 $false 'air' 'off')
+Invoke-SimTicks 30
+Send-SimBoardWord 'gantry' 'y+'
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'limit_token') "(12) fixture: a limit report faulted the run (limit_token), which stopped it"
+Test-FirstDoneUntouched "a run a FAULT stopped" $sha0
+
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Test-FirstDoneUntouched "a run that is PAUSED" $sha0
+$pa = Abandon-Run
+Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled') "(12) fixture: the paused run was abandoned"
+Test-FirstDoneUntouched "a run the operator ABANDONED (cancelled)" $sha0
+
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$null = Start-SimRun (New-SimPlan 1 4 4 $false 'air' 'off')
+Invoke-SimTicks 40
+$script:run = $null; $script:runActive = $false; $script:runOpHook = $null
+Initialize-RunState
+Check ($null -ne $script:run -and [string]$script:run.state -ceq 'interrupted') "(12) fixture: a restart mid-run loaded the run as interrupted"
+Test-FirstDoneUntouched "a run a server restart INTERRUPTED" $sha0
+
+# A second completed run of a mode that is already recorded writes nothing: not cycle.json, not its .bak, not a journal line.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 1500
+Check ([string]$script:run.state -ceq 'completed' -and (Get-FirstDoneEvents).Count -eq 1) "(12) fixture: the first completed air run recorded first_run_done.air once"
+$shaCyc1 = Get-Hex64 $script:cycleFile
+$shaBak1 = Get-Hex64 ($script:cycleFile + ".bak")
+Check ($shaBak1.Length -eq 64 -and $shaCyc1.Length -eq 64 -and $shaBak1 -cne $shaCyc1) "(12) fixture: the first record left cycle.json and, beside it, the previous file as cycle.json.bak"
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+$null = Wait-SimRunEnd 1500
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(12) fixture: a second air run completed"
+Check ((Get-Hex64 $script:cycleFile) -ceq $shaCyc1 -and (Get-Hex64 ($script:cycleFile + ".bak")) -ceq $shaBak1 -and (Get-FirstDoneEvents).Count -eq 1 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) "(12) a second completed run of a mode already recorded writes nothing: cycle.json and its .bak are byte for byte as they were, and no second config.changed"
+
+# --- a run that completes when the record cannot be made: it completes, the file is left as it is, and the reason is journaled once a minute
+$script:journalClockMs = [pscustomobject]@{ ElapsedMilliseconds = [long]0 }
+function Start-FirstDoneRun { $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off'); return (Wait-SimRunEnd 1500) }
+function Get-WriteFailed { return @(Get-SimJournal 'state.write_failed' | Where-Object { [string]$_.data.file -ceq 'cycle.json' }) }
+
+$script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Write-SimText $script:cycleFile "{ this is not json"
+$garbage = Get-Hex64 $script:cycleFile
+$null = Wait-SimRunEnd 1500
+$wf = @(Get-WriteFailed)
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and (Get-Hex64 $script:cycleFile) -ceq $garbage -and (Get-FirstDoneEvents).Count -eq 0) "(12) cycle.json made unreadable during the run: the run completes, the file is left exactly as it is (it is never replaced), and nothing is recorded as done"
+Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*not readable*' -and [string]$wf[0].msg -like '*first air run is not recorded*') "(12) ... and the reason is journaled (state.write_failed): the file is not readable, so the first air run is not recorded"
+
+$script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
+$origReadBack = ${function:Get-ReadBackProblem}
+function Get-ReadBackProblem([string]$leaf, $obj) { return "forced: the record would not read back" }
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$ended = Start-FirstDoneRun
+Set-Item -Path Function:\Get-ReadBackProblem -Value $origReadBack
+$wf = @(Get-WriteFailed)
+Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and (Get-FirstDoneEvents).Count -eq 0) "(12) a record that would not read back (the check the server makes before it writes): the run completes and cycle.json is not touched"
+Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*would not read back*') "(12) ... and the reason is journaled once (state.write_failed)"
+
+$script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
+$origSave = ${function:Save-CycleFile}
+function Save-CycleFile([string]$path, $obj) { return "could not write cycle.json: forced (the disk is full)" }
+Reset-SimWorld
+$sha0 = Get-Hex64 $script:cycleFile
+$ended = Start-FirstDoneRun
+$wf = @(Get-WriteFailed)
+Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and (Get-FirstDoneEvents).Count -eq 0) "(12) a write that fails: the run completes and cycle.json is not touched"
+Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*forced*' -and [long]$wf[0].data.suppressed -eq 0 -and [string]$wf[0].subj -ceq 'system') "(12) ... and the failure is journaled once, in the system category (state.write_failed)"
+$ended = Start-FirstDoneRun
+Check ($ended -and [string]$script:run.state -ceq 'completed' -and @(Get-WriteFailed).Count -eq 1) "(12) a second failing completion within a minute is not journaled again"
+$script:journalClockMs.ElapsedMilliseconds = [long]61000
+$ended = Start-FirstDoneRun
+$wf = @(Get-WriteFailed)
+Check ($ended -and $wf.Count -eq 2 -and [long]$wf[1].data.suppressed -eq 1) "(12) a failure a minute later is journaled again, with the one held back counted"
+Set-Item -Path Function:\Save-CycleFile -Value $origSave
+$ended = Start-FirstDoneRun
+$fl = Get-FirstDoneFlags
+Check ($ended -and $fl.air -eq $true -and (Get-FirstDoneEvents).Count -eq 1) "(12) once the file can be written again, the next completed run records it"
+$script:journalSync = $null
+
+# --- the console_lost branches of Request-Pause and Resume-Run
+# (b) The operator presses pause while the run is already pausing for the console: the press adds nothing, and the pause that happens is
+# the console's (paused_for console_lost), with its why.
+Reset-SimWorld
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+$null = Invoke-SimUntil { [bool]$script:run.pause_req } 400
+Check ([string]$script:run.state -ceq 'pausing' -and [string]$script:run.pause_reason -ceq 'console_lost' -and [string]$script:run.why.code -ceq 'console_lost') "(12) fixture: the run is pausing for the console (console_lost)"
+$rq = Request-Pause 'operator'
+Check ($rq.ok -and [string]$script:run.state -ceq 'pausing' -and [string]$script:run.pause_reason -ceq 'console_lost' -and [string]$script:run.why.code -ceq 'console_lost') "(12) the operator's pause while the run is pausing for the console keeps the console_lost reason and why (the press adds nothing to it)"
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 600
+$st = Get-RunStatus
+Check ([string]$st.state -ceq 'paused' -and [string]$st.paused_for -ceq 'console_lost' -and [string]$st.why.code -ceq 'console_lost') "(12) ... and the pause that happens is the console's: paused_for console_lost, not operator"
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+
+# (a) A pause for the console that is withdrawn (Resume-Run on a run that is only pausing): the console_lost why and reason are cleared and
+# the 10 s start again from the moment of the withdrawal.
+Reset-SimWorld
+$script:simConsoleOn = $false
+$null = Start-SimRun (New-SimPlan 1 24 4 $false 'air' 'off')
+$null = Invoke-SimUntil { [bool]$script:run.pause_req } 400
+Check ([string]$script:run.state -ceq 'pausing' -and [string]$script:run.why.code -ceq 'console_lost') "(12) fixture: the run is pausing for the console again"
+$wd = Resume-Run
+$st = Get-RunStatus
+Check ($wd.ok -and [string]$script:run.state -ceq 'running' -and -not [bool]$script:run.pause_req -and [string]$st.why.code -ceq '' -and [string]$st.pause_reason -ceq 'operator' -and -not [bool]$st.pause_requested -and $null -eq $script:run.console_silent_ms) "(12) a withdrawn pause for the console: running again, and the console_lost why, the reason and the silence figure are gone"
+Check ([int]$st.presence.silent_ms -lt 1000) ("(12) ... and the silence counts from the withdrawal, not from the run's start (" + [int]$st.presence.silent_ms + " ms)")
+Invoke-SimTicks 2
+Check ([string]$script:run.state -ceq 'running' -and -not [bool]$script:run.pause_req) "(12) ... so the run is not paused again at once"
+$null = Invoke-SimUntil { [int](Get-RunStatus).presence.silent_ms -ge 9400 } 400
+Check ([string]$script:run.state -ceq 'running' -and -not [bool]$script:run.pause_req) "(12) ... and 9.4 s after the withdrawal it is still running"
+$null = Invoke-SimUntil { [bool]$script:run.pause_req } 40
+Check ([bool]$script:run.pause_req -and [string]$script:run.pause_reason -ceq 'console_lost' -and [string]$script:run.why.code -ceq 'console_lost') "(12) ... and 10 s after it the silence pauses the run for the console again"
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
+$script:simConsoleOn = $true
+
+# --- a finished run has no pause pending
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
+Set-HookBeforeOp 'move' 'R1-2' 'move_place' { $null = Request-Pause 'operator' }
+$null = Wait-SimRunEnd 1500
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(12) fixture: a pause asked for during the LAST placement is not honoured (there is nothing left to pause before), and the run completes"
+$st = Get-RunStatus
+Check (-not [bool]$script:run.pause_req -and -not [bool]$st.pause_requested) "(12) a completed run has no pause pending: pause_req is cleared and the status says pause_requested false"
+foreach ($endState in @('completed', 'stopped', 'cancelled', 'interrupted', 'paused')) {
+    $script:run.state = $endState
+    $script:run.pause_req = $true
+    $s = Get-RunStatus
+    Check (-not [bool]$s.pause_requested) ("(12) the status reports pause_requested false for a run in state " + $endState + " even if the flag were left set (it is reported only while running or pausing)")
+}
+foreach ($live in @('running', 'pausing')) {
+    $script:run.state = $live
+    $script:run.pause_req = $true
+    Check ([bool](Get-RunStatus).pause_requested) ("(12) ... and true while the run is " + $live)
+}
+$script:run.state = 'completed'; $script:run.pause_req = $false
+
+# --- the resume checks the data the run was computed from
+function Test-ResumeFilesCase([string]$name, [string]$path, [scriptblock]$edit) {
+    Reset-SimWorld
+    $null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+    $null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+    $orig = [System.IO.File]::ReadAllBytes($path)
+    & $edit
+    $mark = [MachineSim]::Mark()
+    $rs = Resume-Run
+    $leaf = Split-Path -Leaf $path
+    Check (-not $rs.ok -and [string]$rs.code -ceq 'run_files_changed' -and [string]$rs.text -like ("*" + $leaf + "*") -and [string]$script:run.state -ceq 'paused' -and (Get-SinceMark $mark) -eq 0 -and @(Get-SimJournal 'run.resumed').Count -eq 0) ("(12) " + $name + " while the run is paused: the resume is refused (run_files_changed), names " + $leaf + ", the run stays paused, nothing is sent, no run.resumed is journaled")
+    Invoke-SimTicks 20
+    Check ([string]$script:run.state -ceq 'paused' -and (Get-SinceMark $mark) -eq 0) ("(12) ... " + $name + ": 20 ticks later it is still paused and nothing was sent (a refused resume is not retried by itself)")
+    [System.IO.File]::WriteAllBytes($path, $orig)
+    $rs2 = Resume-Run
+    Check ($rs2.ok -and [string]$script:run.state -ceq 'running') ("(12) ... " + $name + ": with the file put back byte for byte the resume goes through")
+    $null = Wait-SimRunEnd 1500
+    Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) ("(12) ... " + $name + ": and the run completes")
+}
+Test-ResumeFilesCase "feeders.json edited" $script:feedersFile { Write-SimText $script:feedersFile ([System.IO.File]::ReadAllText($script:feedersFile) + "`n") }
+Test-ResumeFilesCase "cycle.json edited" $script:cycleFile { Write-SimText $script:cycleFile ([System.IO.File]::ReadAllText($script:cycleFile) + "`n") }
+Test-ResumeFilesCase "nozzle-calibration.json edited" $script:calibFile { Write-SimText $script:calibFile ([System.IO.File]::ReadAllText($script:calibFile) + "`n") }
+Test-ResumeFilesCase "feeders.json deleted" $script:feedersFile { Remove-Item -LiteralPath $script:feedersFile -Force }
+
+# A value edited through the data (not a stray byte): feeder 3's X moved by half a millimetre.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+$fj = [System.IO.File]::ReadAllText($script:feedersFile) | ConvertFrom-Json
+$fj.feeders.'3'.x_mm = [double]$fj.feeders.'3'.x_mm + 0.5
+Write-SimText $script:feedersFile ($fj | ConvertTo-Json -Depth 8)
+$rs = Resume-Run
+Check (-not $rs.ok -and [string]$rs.code -ceq 'run_files_changed' -and [string]$rs.text -like '*feeders.json*' -and [string]$rs.text -notlike '*cycle.json*' -and [string]$rs.text -notlike '*nozzle-calibration.json*') "(12) a feeder's X taught again while the run is paused is refused at the resume, and only feeders.json is named"
+$pa = Abandon-Run
+Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled') "(12) ... and the way on is to abandon the run (cancelled)"
+Check (@((Get-RunFaultCodes).refusals) -ccontains 'run_files_changed') "(12) run_files_changed is a listed refusal"
+# And with nothing edited, a pause and resume go through as before.
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+$rs = Resume-Run
+Check ($rs.ok -and [string]$script:run.state -ceq 'running') "(12) with no file touched, a paused run resumes (the file check does not refuse a run that was left alone)"
+$null = Wait-SimRunEnd 1500
+
+# --- the plan check asks the ZMC nothing while a run steps
+Reset-SimWorld
+$q0 = [MachineSim]::ZmcQueries
+$f0 = Get-RunPlanFacts
+Check ([MachineSim]::ZmcQueries -gt $q0 -and $null -eq $f0.gantry_problem) "(12) fixture: on an idle machine the facts for a plan check read the ZMC's idle flags (the gate)"
+$null = Start-SimRun (New-SimPlan 1 12 4 $false 'air' 'off')
+Invoke-SimTicks 5
+Check ((Test-RunBusy) -and [string]$script:run.state -ceq 'running') "(12) fixture: a run is running"
+$q0 = [MachineSim]::ZmcQueries
+$f1 = Get-RunPlanFacts
+Check ([MachineSim]::ZmcQueries -eq $q0 -and [bool]$f1.run_active) "(12) while a run is RUNNING the facts for a plan check make no ZMC query (the main thread is not held behind a ZMC read), and say a run is active"
+$ck = Test-RunPlanAgainst (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'air' 'off')) $f1
+Check (-not [bool]$ck.ok -and (@($ck.problems | ForEach-Object { [string]$_.code }) -contains 'run_active')) "(12) ... and a plan check made then answers run_active"
+$null = Request-Pause 'operator'
+Check ([string]$script:run.state -ceq 'pausing' -or [string]$script:run.state -ceq 'running') "(12) fixture: a pause is asked for"
+$q0 = [MachineSim]::ZmcQueries
+$null = Get-RunPlanFacts
+Check ([MachineSim]::ZmcQueries -eq $q0) "(12) ... and while it is PAUSING the facts make no ZMC query either"
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+$q0 = [MachineSim]::ZmcQueries
+$null = Get-RunPlanFacts
+Check ((-not (Test-RunBusy)) -and [MachineSim]::ZmcQueries -gt $q0) "(12) while the run is PAUSED (idle: nothing is stepping) the facts read the gate again"
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 200
 
 # =====================================================================================================================
 # Clean up, and the verdict

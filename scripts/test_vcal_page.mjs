@@ -612,6 +612,9 @@ ${escSrc}
 ${faNumSrc}
 ${camFaSrc}
 let autoRunning = false, stepBusy = null, handStep = null, stopCount = 0;
+// A run the SERVER holds (production-cycle plan step 19): the page's prdRunHeld() reads its own status view; here a flag stands in for it.
+let prdServerRun = false;
+function prdRunHeld() { return prdServerRun; }
 const stoppedSince = since => stopCount !== since;
 let machineState = {};
 let calibData = { offset_frame: 'nozzle_1', nozzles: {} };
@@ -1015,6 +1018,20 @@ for (const [what, cfg, reason, look] of [
   h.page('stepBusy = null; handStep = Promise.resolve()');
   await h.run('vcalPlate()');
   report('a hand step in flight (handStep): runner_active too', h.cam.began === 0);
+}
+{
+  // Production-cycle plan step 19: a run the SERVER holds (running, pausing or paused) is the runner too. The plan is refused before it
+  // begins, so that nothing is begun on the camera service for a plan whose every motion the server would answer with run_busy.
+  const h = harness();
+  h.page('prdServerRun = true');
+  await h.run('vcalPlate()');
+  report('a run the server holds: runner_active, and no begin is sent', h.cam.began === 0 && h.calls.length === 0 && plain(h.out(B1)).includes('اجرای خودکار'),
+    plain(h.out(B1)).slice(0, 120));
+  await h.run('vcalTipGrid()');
+  report('... the tip grid too', h.cam.began === 0 && h.calls.length === 0 && plain(h.out(B2)).includes('اجرای خودکار'));
+  h.page('prdServerRun = false');
+  await h.run('vcalPlate()');
+  report('positive control: the server run over, the plate plan begins again', h.cam.began === 1, `${h.cam.began} begins`);
 }
 {
   const h = harness();
@@ -2205,7 +2222,9 @@ const bridgePosts = p => p.requests.filter(r => r.method === 'POST' && r.path.st
     'zHomeBoard()', 'allZUpMaster()',
     // Added by the merge with the production-cycle track: its Z timing measurement (a Z lift down and up, run by the server as a
     // sequence) is a routine of this page in the same sense as the head reset, so it goes through pageMotion too.
-    'zTimingMeasure()'];
+    'zTimingMeasure()',
+    // Added by production-cycle plan step 19: the production card's start (a self-moving routine of this page, run by the server).
+    'prdStart()'];
   const leaked = [];
   for (const call of ROUTINES) {
     const expr = call.includes('(') ? call : call + '()';
@@ -3070,6 +3089,7 @@ const histRow = (id, kind, verdict, active, key = 'KEY') => ({ id, kind, verdict
 }
 // ---- refusals: a run, a hand step, a step of a run, a plan of this page, a routine of this page: each refuses all three actions ----
 for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step', 'handStep = true'], ['a step of a run', 'stepBusy = {}'],
+  ['a run the server holds', 'prdServerRun = true'],
   ['a plan of this page', 'VCAL.busy = true'], ['a routine of this page', 'PAGE_MOTION.set(99, "goPark")']]) {
   const h = harness({ activateKind: 'nozzle_axes' });
   h.records[RID_AX] = { id: RID_AX, kind: 'nozzle_axes', result: axesResult(), verdict: { level: 'ok', checks: [] } };

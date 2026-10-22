@@ -758,6 +758,12 @@ if ($null -eq $script:SimSrv) { throw "machine_sim.ps1 needs the server source: 
 $script:simJournal = New-Object System.Collections.ArrayList
 $script:simFaults = New-Object System.Collections.ArrayList
 $script:simStreamOn = $true
+# Whether the model's CONSOLE is looking: a page that polls /api/status all the time a run goes (the real page does, every 250 ms). While it is
+# $true every tick stamps the server's console-presence time ($script:consolePollMs, which Add-WaitingRequest stamps for a real status poll),
+# so a run on the model is not paused by the console-presence check (plan step 19, 10 s of silence) for taking longer than 10 s of model
+# time, which the long runs of these tests do. A test of the presence pause itself sets it to $false (scripts/test_cycle_http.ps1 does not use
+# this tick and drives the real request loop, so it has its own console).
+$script:simConsoleOn = $true
 $script:simHeadPingOk = $true
 $script:simConnectTries = 0
 $script:simTicks = 0
@@ -1078,6 +1084,7 @@ function Invoke-SimTick {
     if ($script:simStreamOn) { Add-SimBoardReport 'gantry' ([MachineSim]::StreamText()) ([MachineSim]::Now) }
     if ($null -ne $script:boardRx) { $script:boardRx.beat = [double][MachineSim]::Now }
     $script:simTicks++
+    if ($script:simConsoleOn) { $script:consolePollMs = [double][MachineSim]::Now }
     Invoke-MachineTick
 }
 function Invoke-SimTicks([int]$n) { for ($i = 0; $i -lt $n; $i++) { Invoke-SimTick } }
@@ -1099,6 +1106,7 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     [MachineSim]::Now = 100000.0
     $script:simJournal.Clear(); $script:simFaults.Clear()
     $script:simStreamOn = $true; $script:simHeadPingOk = $true; $script:simConnectTries = 0; $script:simTicks = 0
+    $script:simConsoleOn = $true; $script:consolePollMs = $null
     $script:simHeadHook = $null; $script:simGantryHook = $null; $script:simHeadDoneHook = $null; $script:simGantryDoneHook = $null
 
     # --- addresses, ports and the server's configuration, afresh (a scenario must not inherit another's edits)

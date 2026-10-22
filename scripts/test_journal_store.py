@@ -1084,7 +1084,8 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # 15, not 14: plan step 17 added the run_plan rule (a changed rule is a bump: old rows are re-classified).
       # 16, not 15: plan step 18 registered run.resumed and cycle.place and let a run.end say stopped or interrupted (no rule
       # changed: a stop the executor takes is cycle_fault, whose rule already existed; the version is bumped with the registry).
-      and js.CLASSIFIER_VERSION == 16)
+      # 17, not 16: plan step 19 added the run_busy and run_refused rules (the busy allowlist and the run routes).
+      and js.CLASSIFIER_VERSION == 17)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1168,7 +1169,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "14", not "13": the merge of the 0201 track made it 14 (see above)
       # "15", not "14": production-cycle plan step 17 added the run_plan rule and made it 15 (see above)
       # "16", not "15": production-cycle plan step 18 registered the executor's kinds and made it 16 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "16", changed8)
+      # "17", not "16": production-cycle plan step 19 added the run_busy and run_refused rules and made it 17 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "17", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -2895,12 +2897,12 @@ for n, text in enumerate(EXEC.splitlines(), 1):
 check("found the executor and its Write-Journal calls", EXEC_AT >= 0 and len(cyc_written) >= 6,
       (EXEC_AT, sorted(set(cyc_written))))
 check("... each names its kind as a quoted constant", not cyc_not_constant, cyc_not_constant)
-check("... the executor writes run.start, run.paused, run.resumed, run.end and cycle.place (and state.write_failed and config.file_unreadable), and nothing else",
-      set(cyc_written) == {"run.start", "run.paused", "run.resumed", "run.end", "cycle.place", "state.write_failed", "config.file_unreadable"}, sorted(set(cyc_written)))
+check("... the executor writes run.start, run.paused, run.resumed, run.end and cycle.place (and state.write_failed, config.file_unreadable, and config.changed for the first-run record of plan step 19), and nothing else",
+      set(cyc_written) == {"run.start", "run.paused", "run.resumed", "run.end", "cycle.place", "state.write_failed", "config.file_unreadable", "config.changed"}, sorted(set(cyc_written)))
 unknown = sorted({k for k in cyc_written if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
 check("every kind the executor writes is in EVENT_KINDS with a Persian title", not unknown, unknown)
-check("... all of them in the category run (state.write_failed is the system's, config.file_unreadable the config's), and none is an E-stop kind",
-      all(js.KIND_INFO[k][0] == "run" for k in cyc_written if k not in ("state.write_failed", "config.file_unreadable"))
+check("... all of them in the category run (state.write_failed is the system's, config.file_unreadable and config.changed the config's), and none is an E-stop kind",
+      all(js.KIND_INFO[k][0] == "run" for k in cyc_written if k not in ("state.write_failed", "config.file_unreadable", "config.changed"))
       and not [k for k in cyc_written if re.search(r"(^|\.)e_?stop", k)])
 check("the executor gives the stop core exactly one cause, cycle_fault, which the store knows as a safe-state cause",
       cyc_stops and {c for _, c in cyc_stops} == {"cycle_fault"} and "cycle_fault" in js.SAFE_STATE_CAUSES, cyc_stops)
@@ -2954,6 +2956,37 @@ check("... and the words the server's route refuses with are those: each of its 
       sorted(set(rp_lits)) == ["Run plan check failed:", "Run plan check stopped:", "Run plan check unavailable:", "Run plan refused:"]
       and all(any(re.match(r, lit) for _c, r in js.REFUSAL_RULES if _c == "run_plan") for lit in rp_lits),
       sorted(set(rp_lits)))
+# Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the busy allowlist and the run routes. The allowlist's text begins "Busy:" like the
+# homing watch's, so its rule stands BEFORE busy and the homing watch's text keeps busy; the run routes' own prefix is "Run refused:".
+_names = [c for c, _r in js.REFUSAL_RULES]
+check("the run_busy rule stands before the busy rule (both texts begin 'Busy:'), and run_refused before it too",
+      _names.index("run_busy") < _names.index("busy") and _names.index("run_refused") < _names.index("busy"), _names[:8])
+check("run_busy and run_refused are registered causes: refusals, notices, with Persian titles",
+      all(js.CAUSE_INFO.get(c, (None, None, ""))[:2] == ("refusal", "notice") and any("؀" <= ch <= "ۿ" for ch in js.CAUSE_INFO[c][2])
+          for c in ("run_busy", "run_refused")))
+check("the allowlist's text is run_busy and the homing watch's text is still busy",
+      js.classify_refusal("Busy: a run is in progress - pause or stop it first") == "run_busy"
+      and js.classify_refusal("Busy: the gantry is homing. Only STOP is served until it finishes.") == "busy"
+      and js.classify_refusal("Busy: the gantry is a run is in progress. Only STOP is served until it finishes.") == "busy")
+rr_texts = [
+    "Run refused: There is no run to pause",
+    "Run refused: The plan has problems: it was not started",
+    "Run refused: Mode production is not built yet: this build runs air mode only",
+    "Run refused: The machine is not armed",
+    "Run refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was changed.",
+    # the executor's own words can hold any other rule's words: the rule is anchored, so none of them takes the text
+    "Run refused: Nozzle 3 is believed down or still moving. Busy: a run is in progress. Calibration file unreadable",
+]
+check("every text a run route refuses with classifies as run_refused",
+      [js.classify_refusal(t) for t in rr_texts] == ["run_refused"] * len(rr_texts), [js.classify_refusal(t) for t in rr_texts])
+check("a start refused for its body keeps run_plan (Run plan refused: ...), not run_refused",
+      js.classify_refusal("Run plan refused: the body is not JSON. Nothing was started.") == "run_plan"
+      and js.classify_refusal("Run plan refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was started.") == "run_plan")
+_busy_lits = re.findall(r'text = "(Busy: a run is in progress[^"]*)"', SERVER)
+_rr_lits = re.findall(r'Send-Refusal \("(Run refused:) " \+', SERVER) + re.findall(r'Send-Refusal "(Run refused:[^"]*)"', SERVER)
+check("the words the server refuses with are the ones the rules take: the allowlist's text, and 'Run refused:' in the start, pause, resume and abandon routes",
+      len(_busy_lits) == 1 and js.classify_refusal(_busy_lits[0]) == "run_busy" and len(_rr_lits) >= 7
+      and all(js.classify_refusal(t if t.endswith(".") or len(t) > 12 else t + " x") == "run_refused" for t in _rr_lits), (_busy_lits, _rr_lits))
 check("the head's restart and the gantry's off-target text keep their own causes when the cycle routes return them",
       js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 2026-10-21T10:00:00Z, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.") == "head_rebooted"
       and js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)") != js.REFUSAL_FALLBACK,

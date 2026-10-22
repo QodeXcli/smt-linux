@@ -46,6 +46,9 @@ $want = 'Enter-SafeState', 'Test-EncoderLimits', 'Invoke-SoftwareStop', 'Test-St
     # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
     'Take-OneCompletedRequest', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest',
     'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest', 'Write-JournalForbidden',
+    # production-cycle plan step 19: Add-WaitingRequest stamps the console-presence time of a status poll through it (Get-MonoMs is above),
+    # and the origin and read-only tests recognise an /api/ path whatever its case through Test-IsApiPath (review of step 19)
+    'Test-IsConsolePoll', 'Test-IsApiPath',
     # production-cycle plan step 9: Sync-Hardware-State runs the gantry's health through this (Y2 link, limits, AXISSTATUS),
     # and writes the state file through Save-MachineState, which writes it with Write-JsonAtomic and rate-limits its
     # journal line with Test-JournalRate (none of which prints)

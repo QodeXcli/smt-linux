@@ -81,6 +81,9 @@ $want = 'Write-Journal', 'Add-JournalCount', 'Get-JournalStatus', 'Write-Journal
     # production-cycle plan step 7 (review): Test-StopRequested takes its requests through these
     'Take-OneCompletedRequest', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest',
     'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest',
+    # production-cycle plan step 19: Add-WaitingRequest stamps the console-presence time of a status poll through it (Get-MonoMs is below),
+    # and the origin and read-only tests recognise an /api/ path whatever its case through Test-IsApiPath (review of step 19)
+    'Test-IsConsolePoll', 'Test-IsApiPath',
     # production-cycle plan step 7: the request loop's 500 catch asks it whether a run is active
     'Test-RunActive',
     # step 6
@@ -891,7 +894,9 @@ Check ($z.Count -eq 1 -and $z[0] -eq "" -and [ZmcHardware]::ExecCalls -eq $calls
 $script:controllerConnected = $true
 
 # --- the cross-origin check, from the loop ---
-$originIf = $loop.FindAll({ param($n) $n -is $IfAst -and $n.Clauses[0].Item1.Extent.Text -eq '$urlPath.StartsWith("/api/")' }, $true) | Select-Object -First 1
+# The loop's origin check decides "is this an API request" with Test-IsApiPath (review of plan step 19: it was a case-sensitive StartsWith, which
+# let an upper-case /API/... request from another origin past the check). A loop that went back to the old test is not found here, and the next check fails.
+$originIf = $loop.FindAll({ param($n) $n -is $IfAst -and $n.Clauses[0].Item1.Extent.Text -eq 'Test-IsApiPath $urlPath' }, $true) | Select-Object -First 1
 function Invoke-OriginCheck([string]$path, [string]$verb, [hashtable]$headers) {
     $script:journalRoute = $path
     $urlPath = $path; $method = $verb

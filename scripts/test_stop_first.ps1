@@ -24,6 +24,9 @@ $top = $ast.EndBlock.Statements
 # Get-ReadyRequests queues through these (production-cycle plan step 7, review): each STOP-first rule,
 # refusal and listener take that the batch uses.
 $fnNames = 'Test-IsStopRequest', 'Get-ReadyRequests', 'Add-WaitingRequest', 'Test-IsReadOnlyRequest', 'Test-IsForbiddenRequest', 'Send-ForbiddenRequest', 'Send-SupersededRequest', 'Write-JournalOutsideRequest'
+# Plan step 19: Add-WaitingRequest stamps the console-presence time of a status poll, through these two; the origin and read-only tests
+# recognise an /api/ path whatever its case through Test-IsApiPath (review of step 19)
+$fnNames += 'Test-IsConsolePoll', 'Get-MonoMs', 'Test-IsApiPath'
 $matched = @($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $fnNames -contains $_.Name })
 $defs = ($matched | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'pendingCtx', 'readyRest', 'readyMax'

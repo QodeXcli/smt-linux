@@ -842,6 +842,33 @@
       #rplCard .rpl-facts { grid-template-columns: 1fr; }
     }
   </style>
+  <style id="prdStyles">
+    /* =================================================================================
+       Production run card (production-cycle plan step 19). Its own block, on the page's tokens;
+       every rule is scoped to #prdCard, so no other card's look changes. The finding classes
+       (rpl-*) are the run-plan card's, repeated here under this card's own id.
+       ================================================================================= */
+    #prdCard .rpl-out { white-space: pre-line; min-height: 1.5em; }
+    #prdCard .rpl-ok { color: var(--ok); }
+    #prdCard .rpl-bad { color: var(--bad); }
+    #prdCard .rpl-warn { color: var(--warn); }
+    #prdCard .rpl-check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; }
+    #prdCard .rpl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+    #prdCard .rpl-list li { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 4px; color: inherit; }
+    #prdCard .rpl-list li.rpl-bad { border-inline-start: 3px solid var(--bad); }
+    #prdCard .rpl-list li.rpl-warn { border-inline-start: 3px solid var(--warn); }
+    #prdCard .rpl-fix { color: var(--dim); font-size: 12.5px; }
+    #prdCard .prd-verdict { font-weight: 700; font-size: 14px; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--hair); background: var(--bg); }
+    #prdCard .prd-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: var(--sp-3); }
+    #prdCard .prd-fact { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #prdCard .prd-fact b { font-size: 13.5px; font-weight: 700; }
+    #prdCard .prd-jump { align-self: flex-start; }
+    #prdCard .fi.num { direction: ltr; text-align: left; }
+    #prdCard[aria-busy="true"] #prdStartBtn { opacity: .6; cursor: progress; }
+    @media (max-width: 760px) {
+      #prdCard .prd-facts { grid-template-columns: 1fr 1fr; }
+    }
+  </style>
 </head>
 <body>
 
@@ -2103,6 +2130,52 @@
       </div>
     </div>
 
+  <!-- ======================= PRODUCTION RUN (production-cycle plan step 19) =======================
+         The SERVER runs the cycle (cycle.ps1); this card only sends it a plan, shows its progress and sends «مکث», «ادامه»,
+         «پایان این اجرا». Start builds the plan from the job (jobProblems, the board marks when defined, buildRunPlan), has the
+         server check it (POST /api/run/check) and only then, after the operator's confirm, POST /api/run/start. Nothing starts
+         by itself: not when the page opens, not when the job changes, not when the server restarts. The script is between the
+         RUN markers.
+         ⚠ None of this is a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a
+         person (nothing stops this machine automatically except software that may itself have failed); no external device
+         monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in
+         the PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+         no software stop is proven to reach the head board's Z lifts (106r's effect is unproven). The first real run of a
+         mode is made with hamed present and a hand on the E-stop. -->
+    <div class="card" id="prdCard">
+      <div class="card-hd">
+        <h2>اجرای چرخه روی سرور</h2>
+        <span class="badge" id="prdBadge">اجرایی در جریان نیست</span>
+      </div>
+      <div class="warn-note" id="prdWarn">⚠ این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.</div>
+      <div class="note">سرور خودش چرخه را اجرا می‌کند و صفحه فقط برنامه را می‌فرستد و پیشرفت را نشان می‌دهد. این ساخت فقط «حرکت هوایی» را اجرا می‌کند: نازل بدون قطعه، بدون وکیوم و بدون فیدر روی جای برداشتن و گذاشتن می‌رود و تا بالای سطح پایین می‌آید. دو حالت دیگر را سرور هنوز نمی‌پذیرد: صفحه از سرور می‌پرسد کدام نوع اجرا را دارد و آن‌هایی را که ندارد خاکستری می‌کند، و پیش از خواندن مارک‌ها و پیش از هر حرکتی دوباره می‌پرسد؛ اگر جواب نرسد، شروع رد می‌شود. هر چیز دیگری که ماشین را حرکت می‌دهد (جوگ، فیدر، شیر) تا وقتی اجرا در جریان است رد می‌شود؛ روی «مکث» همه‌چیز آزاد است.</div>
+      <div class="row">
+        <label class="field"><span class="fl">نوع اجرا</span>
+          <select id="prdMode" class="fi" onchange="prdOptionChanged()">
+            <option value="air" selected>حرکت هوایی (بدون برداشتن)</option>
+            <option value="pick_to_reject">برداشتن و دور ریختن</option>
+            <option value="production">تولید</option>
+          </select>
+        </label>
+        <label class="field"><span class="fl">اندازهٔ دسته (۱ تا ۱۲)</span><input id="prdBatch" class="fi num" type="text" inputmode="numeric" dir="ltr" autocomplete="off" value="1" style="width:70px" oninput="prdOptionChanged()"></label>
+        <label class="rpl-check"><input type="checkbox" id="prdPauseEach" checked onchange="prdOptionChanged()"> بعد از هر قطعه مکث</label>
+      </div>
+      <div class="note" id="prdModes">نوع‌هایی که این سرور اجرا می‌کند هنوز از سرور خوانده نشده است.</div>
+      <div class="note">اگر اندازهٔ دسته بیشتر از ۱ باشد، مکث بعد از هر دسته است، چون نازل‌های یک دسته با هم برداشته و گذاشته می‌شوند.</div>
+      <div class="note" id="prdBeliefs">بررسی قطعه: خاموش. Z بر اساس زمان فرضی، گزارش نشده.</div>
+      <div class="note" id="prdPresence">حضور اپراتور: سرور هر درخواست وضعیت را، از این صفحه یا از هر صفحه و ابزار دیگر، نشانهٔ زنده بودن حساب می‌کند. اگر ۱۰ ثانیه هیچ نرسد، اجرا مکث می‌کند (متوقف نمی‌شود، و ایمنی نیست). این فقط نشان می‌دهد صفحه‌ای باز است و جواب می‌دهد، نه اینکه کسی ماشین را می‌بیند. وضعیت این پایش برای هر اجرا پس از شروع همین‌جا نوشته می‌شود.</div>
+      <div class="toolbar">
+        <button data-motion class="btn btn-go" id="prdStartBtn" onclick="prdStart()">▶ شروع اجرا</button>
+        <button class="btn btn-warn" id="prdPauseBtn" onclick="prdPause()" disabled>⏸ مکث</button>
+        <button data-motion class="btn btn-primary" id="prdResumeBtn" onclick="prdResume()" disabled>▶ ادامه</button>
+        <button class="btn" id="prdAbandonBtn" onclick="prdAbandon()" disabled>پایان این اجرا</button>
+        <button class="btn btn-danger" id="prdStopBtn" onclick="emergencyStop()">🛑 STOP</button>
+      </div>
+      <div class="note rpl-out" id="prdOut" role="status" aria-live="polite"></div>
+      <div id="prdProblems"></div>
+      <div id="prdProgress"></div>
+    </div>
+
   <!-- ======================= RUN PLAN CHECK (production-cycle plan step 17) =======================
          The page builds a run plan from the job it holds and asks the SERVER to check it (POST /api/run/check): the server
          works out every gantry position and answers a list of problems and warnings, which this card shows in Persian under
@@ -2556,7 +2629,7 @@ function setTab(name) {
   if (name === 'alignment') drawProtractor();
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
-  if (name === 'runner') { updateProgress(); loadProductionStats(); }
+  if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
   if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
 }
 
@@ -2956,9 +3029,37 @@ const REFUSAL_CODE_FA = {
   gantry_moving: 'گانتری هنوز در حرکت است یا یک حرکت آن هنوز بررسی می‌شود؛ صبر کنید تا متوقف شود و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
   // Production-cycle plan step 17: the run-plan check (POST /api/run/check). Each of these checked nothing and moved nothing.
   run_plan_body: 'برنامهٔ اجرا خوانده نشد (خالی، بزرگ‌تر از حد مجاز، یا JSON درست نبود)، پس چیزی بررسی نشد و هیچ چیز حرکت نکرد. صفحه را دوباره باز کنید (Ctrl+F5) و بررسی را تکرار کنید.',
-  run_plan_unavailable: 'این سرور بررسی برنامهٔ اجرا را ندارد (فایل cycle.ps1 کنار webui-server.ps1 نیست یا بار نشد)، پس چیزی بررسی نشد و هیچ چیز حرکت نکرد. فایل را کنار سرور بگذارید و سرور را دوباره راه بیندازید.',
+  run_plan_unavailable: 'این سرور بررسی و اجرای برنامهٔ اجرا را ندارد (فایل cycle.ps1 کنار webui-server.ps1 نیست یا بار نشد)، پس چیزی بررسی یا شروع نشد و هیچ چیز حرکت نکرد. فایل را کنار سرور بگذارید و سرور را دوباره راه بیندازید.',
   run_plan_failed: 'بررسی برنامهٔ اجرا در سرور با خطا تمام شد و چیزی بررسی نشد؛ هیچ چیز شروع نشد و حرکت نکرد. متن انگلیسی خطا در پیغام پایین آمده است.',
   run_plan_stopped: 'بررسی برنامهٔ اجرا با دکمهٔ توقف قطع شد: سرور توقف را اجرا کرد و بررسی را نیمه‌کاره رها کرد، پس هیچ جوابی دربارهٔ برنامه نداریم. چیزی شروع نشد و این بررسی چیزی را حرکت نمی‌داد. دوباره بررسی کنید.',
+  // Production-cycle plan step 19: the run routes (POST /api/run/start, pause, resume, abandon) and the busy allowlist. A refusal sends
+  // nothing and changes nothing; the sentences that also describe a run's fault ("stopped") say so, because the same code is a refusal
+  // when a run is started or resumed and a reason when a running one is stopped. The executor's other fault codes are in PRD_WHY_FA.
+  run_busy: 'سرور این فرمان را نپذیرفت، چون یک اجرای چرخه در جریان است (در حال اجرا یا در حال رفتن به مکث). هیچ فرمانی فرستاده نشد و چیزی تغییر نکرد. اول «مکث» را بزنید و صبر کنید اجرا بایستد (بعد همه‌چیز آزاد است)، یا STOP بزنید.',
+  run_active: 'یک اجرا هم‌اکنون روی سرور فعال است، پس اجرای دیگری شروع نشد. اول آن را تمام کنید («پایان این اجرا» روی مکث یا بعد از توقف) یا STOP بزنید.',
+  run_check_failed: 'سرور برنامه را موقع شروع دوباره بررسی کرد و مشکل پیدا کرد؛ اجرا شروع نشد و چیزی حرکت نکرد. فهرست مشکل‌ها با راه رفعشان زیر کارت اجرا آمده است.',
+  run_check_stopped: 'یک STOP موقع بررسی برنامه اجرا شد، پس اجرا شروع نشد و چیزی حرکت نکرد.',
+  run_mode_unavailable: 'سرور این نوع اجرا را هنوز ندارد (این ساخت فقط «حرکت هوایی» را اجرا می‌کند)؛ اجرا شروع نشد و چیزی حرکت نکرد.',
+  run_files_unavailable: 'سرور نتوانست فایل‌های اجرا (run-plan.json و run-state.json) را بنویسد، پس اجرا شروع نشد و چیزی فرستاده نشد. پوشهٔ سرور را بررسی کنید.',
+  run_state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد و معلوم نیست نازلی چرخیده مانده یا نه. اجرای تازه شروع نشد. نازل‌ها را با چشم ببینید و «پایان این اجرا» را بزنید، بعد دوباره شروع کنید.',
+  run_not_active: 'اجرایی نیست که این کار را بپذیرد (مکث فقط برای اجرای در جریان، ادامه فقط برای اجرای روی مکث، و پایان فقط برای اجرای روی مکث یا متوقف‌شده). چیزی تغییر نکرد.',
+  run_files_changed: 'داده‌هایی که این اجرا از روی آن‌ها حساب شد (فایل فیدرها، تنظیمات چرخه یا کالیبراسیون نازل‌ها) از زمان شروع اجرا عوض شده، و اجرا همان موقعیت‌ها و تنظیم‌های لحظهٔ شروعش را نگه می‌دارد؛ پس ادامه داده نشد و چیزی حرکت نکرد. فایل را به حالت قبل برگردانید، یا «پایان این اجرا» را بزنید و از اول با داده‌های جدید شروع کنید.',
+  run_not_resumable: 'فقط اجرایی که روی مکث است ادامه پیدا می‌کند؛ اجرایی که با STOP یا خطا متوقف شد یا سرور برایش دوباره راه افتاد در این ساخت ادامه پیدا نمی‌کند. «پایان این اجرا» را بزنید و در صورت لزوم از اول شروع کنید.',
+  // The preflight and the watch (a start, a resume, and a running run that loses one of them): each is a condition of the machine.
+  not_armed: 'دستگاه ARM نیست. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ARM رفته باشد اجرا متوقف شده است. اول ARM کنید.',
+  gantry_not_enabled: 'درایوهای گانتری روشن نیستند. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا خاموش شده باشند اجرا متوقف شده است. ARM کنید و «⟲ ریست» بزنید.',
+  datum_lost: 'مرجع (Home) گانتری معلوم نیست، پس هیچ نقطه‌ای قابل اعتماد نیست. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا گم شده باشد اجرا متوقف شده است. «⟲ ریست» بزنید.',
+  datum_changed: 'مرجع گانتری عوض شده و نقطه‌های این اجرا در قاب دیگری حساب شده‌اند. اجرا ادامه پیدا نمی‌کند یا متوقف شده است. اجرا را پایان دهید و برنامه را دوباره بسازید.',
+  nozzle_not_up: 'یکی از نازل‌های برنامه بالا نیست (یا هنوز در حال حرکت است). اجرا شروع یا ادامه پیدا نمی‌کند. نازل‌ها را بالا ببرید و صبر کنید بایستند.',
+  nozzle_unhomed: 'ارتفاع یکی از نازل‌های برنامه معلوم نیست، چون از آخرین ریست هد Home نشده. اجرا شروع یا ادامه پیدا نمی‌کند. «⌂ ریست هد» را بزنید.',
+  zmc_silent: 'کنترلر ZMC جواب نمی‌دهد. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ساکت شده باشد اجرا متوقف شده است. برق و کابل ZMC (192.168.0.11) را ببینید.',
+  head_unreachable: 'برد هد جواب نمی‌دهد. اجرا شروع یا ادامه پیدا نمی‌کند. برق و کابل شبکهٔ برد هد (192.168.2.116) را ببینید و چند ثانیه صبر کنید.',
+  gantry_busy: 'یک حرکت گانتری هنوز در حال بررسی است. اجرا شروع یا ادامه پیدا نمی‌کند؛ چند ثانیه صبر کنید.',
+  gantry_off_target: 'آخرین حرکت گانتری به نقطه‌اش نرسید (خارج از دقت ماند). اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا پیش آمده باشد اجرا متوقف شده است. گانتری را با چشم ببینید و مرجع را دوباره بگیرید.',
+  axes_not_idle: 'محورهای گانتری هنوز در حال حرکت‌اند. اجرا شروع یا ادامه پیدا نمی‌کند؛ صبر کنید بایستند. اگر نمی‌ایستند و چیزی هم حرکت نمی‌کند، شاید ZMC جواب نمی‌دهد.',
+  gantry_board_silent: 'برد گانتری مدتی گزارش موقعیت نفرستاده است. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ساکت شده باشد اجرا متوقف شده است. برق و کابل برد گانتری (192.168.1.116) را ببینید.',
+  limit_token: 'برد گانتری گزارش داد یک محور به کلید حد رسیده است. اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا گزارش رسیده باشد اجرا متوقف شده است. شمارندهٔ ZMC و مرجع بعد از حد قابل اعتماد نیستند: گانتری را با چشم ببینید و «⟲ ریست» بزنید.',
+  r_changed: 'چرخش R یکی از نازل‌های برنامه را چیزی غیر از خود اجرا تغییر داده است (R بازخورد ندارد). اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا پیش آمده باشد اجرا متوقف شده است. نازل‌ها را با چشم ببینید.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -3805,6 +3906,7 @@ const PAGE_MOTION_FA = {
   zHomeBoard: 'ریست هد (Z)',
   zTimingMeasure: 'اندازه‌گیری زمان Z',
   fdhVisit: '«برو ببین» (بردن دوربین بالا روی جیب فیدر)',
+  prdStart: 'شروع اجرای چرخه روی سرور (خواندن مارک‌ها، بررسی و فرستادن برنامه)',
 };
 const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار ماشین را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
 function pageMotionCodes() { return Array.from(new Set(PAGE_MOTION.values())); }
@@ -3920,7 +4022,7 @@ const VISION_FA = {
     : d.why === 'request_in_progress'
       ? '⛔ سرویس دوربین هنوز درخواست قبلیِ همین برنامه را انجام می‌دهد؛ برنامه برای اطمینان ایستاد. رفع: چند ثانیه صبر کنید و از اول بزنید.'
       : '⛔ برنامه‌ی دیگری در سرویس دوربین باز است (پنجره‌ی دیگر، یا صفحه‌ای که وسط کار بسته شد). رفع: صبر کنید تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» را بزنید تا آن برنامه لغو شود، بعد دوباره بزنید.'),
-  runner_active: () => '⛔ اجرای خودکار (یا یک قدم دستی آن) در جریان است. رفع: اول آن را متوقف یا تمام کنید.',
+  runner_active: () => '⛔ اجرای خودکار (یا یک قدم دستی آن، یا یک اجرای چرخه روی سرور) در جریان است. رفع: اول آن را متوقف یا تمام کنید.',
   page_motion: (d, ctx) => {
     const codes = Array.isArray(d.codes) ? d.codes : [];
     const names = codes.map(c => (Object.prototype.hasOwnProperty.call(PAGE_MOTION_FA, c) ? PAGE_MOTION_FA[c] : vcalS(c)));
@@ -4632,6 +4734,10 @@ function vcalDraw(ui) {
 // PowerShell host); Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so a Z height is
 // a belief; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
 async function vcalRun(kind, params, ui) {
+  // A run the SERVER holds (running, pausing or paused: production-cycle plan step 19) is the runner too. While it is running the server
+  // answers every motion of this plan with run_busy (which the plan's executor ends on, in Persian), but the plan is refused before it
+  // begins, so that nothing is begun on the camera service for a plan that cannot move the machine.
+  if (prdRunHeld()) { vcalReport(ui, [visionFa({ reason: 'runner_active', detail: {} })]); return false; }
   if (autoRunning || stepBusy || handStep) { vcalReport(ui, [visionFa({ reason: 'runner_active', detail: {} })]); return false; }
   if (PAGE_MOTION.size) { vcalReport(ui, [visionFa({ reason: 'page_motion', detail: { codes: pageMotionCodes() } })]); return false; }
   if (VCAL.busy) { vcalReport(ui, [visionFa({ reason: 'session_busy', detail: { here: true } })]); return false; }
@@ -5497,6 +5603,7 @@ async function vcalFinishAftermath(kind, pre) {
 // undetected; the vendor boards acknowledge nothing; no software stop is proven to reach the head board's Z lifts
 // (106r's effect is unproven).
 function vcalChangeRefusal(ctx) {
+  if (prdRunHeld()) return visionFa({ reason: 'runner_active', detail: {} });
   if (autoRunning || stepBusy || handStep) return visionFa({ reason: 'runner_active', detail: {} });
   if (VCAL.busy) return VISION_FA.session_busy({ here: true });
   if (PAGE_MOTION.size) return VISION_FA.page_motion({ codes: pageMotionCodes() }, ctx);
@@ -8444,6 +8551,551 @@ async function rplCheck() {
 function rplOptionChanged() { rplRenderJobLine(); }
 // === RPL END ===
 
+// === RUN BEGIN ===
+// ================ The server's run: start, pause, resume, end, and its progress (production-cycle plan step 19) ================
+//
+// The SERVER runs the cycle (cycle.ps1: a run of ops stepped by its tick). This block is the page's side of it: the card «اجرای چرخه
+// روی سرور» builds a run plan from the job (jobProblems, the board marks when defined, buildRunPlan), has the server check it
+// (POST /api/run/check), and only after the operator's confirm sends the SAME plan to POST /api/run/start. Then it shows the run's
+// progress from the status block (status.run: /api/status carries it) and sends «مکث», «ادامه» and «پایان این اجرا»
+// (/api/run/pause, /api/run/resume, /api/run/abandon). STOP is the page's existing STOP (emergencyStop: the second stop door and
+// /api/stop); there is no run route that stops, and the card's STOP button is that same emergencyStop, not a stop of its own.
+//
+// NOTHING STARTS BY ITSELF. The one place this page names the start route is prdStartRun, reached only from the button and only through
+// pageMotion (so a 0201 calibration plan of this page and a run never command the machine together). Opening the page, a changed job,
+// a reloaded page and a restarted server start nothing. A press asks (a confirm that lists the plan's warnings; the FIRST run of each
+// mode asks once more «اولین اجرای این حالت: دست روی E-Stop؟» - a confirm, not a block), and a STOP pressed on the way cancels the start.
+//
+// The poll: while the server's run is RUNNING or PAUSING the page polls /api/status every 250 ms, also when the tab is hidden, and the
+// server pauses the run if it hears nothing for 10 s (console presence: not a safety function, it only says nobody is looking). The
+// 250 ms poll and the page's 1 s poll share ONE in-flight guard (PRD.pollBusy), so two polls are never in flight together and a slow
+// server is never asked for more than it has answered. A run that is paused, or none, is polled at the page's normal 1 s, and not
+// while the tab is hidden.
+//
+// What the card says it does not know is kept on the card: the Z height is a belief from a timed model (reported by nothing), R has no
+// feedback, the arrival is the ZMC's counter, the part check is off, and the stop warning stays in front of the operator at all times.
+//
+// ⚠ None of this is a safety function. A confirm, a disabled button and a Persian sentence stop nothing. The standing residuals are
+// unchanged: the E-stop is single-channel and needs a person (nothing stops this machine automatically except software that may itself
+// have failed); no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits
+// live only in the PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a
+// belief; no software stop is proven to reach the head board's Z lifts (the effect of 106r on a Z lift is unproven). The first real run
+// of a mode is made with hamed present and a hand on the E-stop.
+//
+// It uses this much of the run-plan block above and nothing else of it: buildRunPlan, RUN_FA, rplFindingHtml, rplFill, rplParseInt,
+// rplArr, RPL (its busy flag), RPL_WAIT_FA (scripts/test_run_page.mjs pins the list). Every string that came from the server or the job
+// is escaped where it is drawn (esc, rplFill); the Persian is this page's own, keyed by the server's codes.
+const PRD_START_PATH = '/api/run/start';
+const PRD_ROUTES = { status: '/api/status', runStatus: '/api/run/status', check: '/api/run/check', pause: '/api/run/pause', resume: '/api/run/resume', abandon: '/api/run/abandon', cycle: '/api/cycle/data' };
+const PRD_POLL_MS = 250;
+const PRD = {
+  view: null,        // the run block of the last answer that carried one (status.run), or null: none since the server started
+  busy: false,       // the start (marks, plan, check, confirm, start) is in flight
+  timer: null,       // the 250 ms poll's timer, held only while the run is running or pausing
+  pollBusy: false,   // a status poll is in flight (shared by the 1 s poll and the 250 ms poll)
+  html: '',          // what #prdProgress shows now
+  last: null,        // { at, uid, mode } of the last start the server accepted
+  modes: null,       // the run modes the server's executor runs (GET /api/run/status: modes_built), or null: not read yet / not an answer of that shape
+};
+const PRD_RESIDUALS_FA = 'این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.';
+const PRD_PRESENCE_FA = 'حضور اپراتور: سرور هر درخواست وضعیت را، از این صفحه یا از هر صفحه و ابزار دیگر، نشانهٔ زنده بودن حساب می‌کند. اگر ۱۰ ثانیه هیچ نرسد، اجرا مکث می‌کند (متوقف نمی‌شود، و ایمنی نیست). این فقط نشان می‌دهد صفحه‌ای باز است و جواب می‌دهد، نه اینکه کسی ماشین را می‌بیند. وضعیت این پایش برای هر اجرا پس از شروع همین‌جا نوشته می‌شود.';
+const PRD_FIRST_FA = 'اولین اجرای این حالت: دست روی E-Stop؟';
+const PRD_WAIT_FA = 'شروع قبلی هنوز تمام نشده است؛ صبر کنید.';
+const PRD_ACTIVE_FA = 'یک اجرا هم‌اکنون روی سرور فعال است؛ اجرای دیگری شروع نشد. اول آن را تمام کنید («پایان این اجرا») یا STOP بزنید.';
+const PRD_ROUTE_TEST_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ اجرای سرور شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
+const PRD_ROUTE_REFUSED_FA = 'یک اجرای چرخه روی سرور فعال است (در جریان یا روی مکث)؛ تست مسیر مرورگر شروع نشد. اول اجرای سرور را تمام یا متوقف کنید. هیچ فرمانی فرستاده نشد.';
+const PRD_MODES_FA = { air: 'حرکت هوایی (بدون برداشتن)', pick_to_reject: 'برداشتن و دور ریختن', production: 'تولید' };
+const PRD_STATE_FA = { running: 'در حال اجرا', pausing: 'در حال رفتن به مکث', paused: 'مکث', stopped: 'متوقف شد', completed: 'تمام شد', cancelled: 'پایان داده شد', interrupted: 'قطع شد' };
+const PRD_STATE_NOTE_FA = {
+  running: 'اجرا در جریان است. برای ایستادن مکث بزنید (بعد از قطعهٔ جاری می‌ایستد) یا STOP.',
+  pausing: 'مکث خواسته شده و اجرا بعد از قطعهٔ جاری می‌ایستد؛ تا آن موقع باز هم همه‌چیز غیر از مکث و STOP رد می‌شود. «ادامه» مکث را پس می‌گیرد.',
+  paused: 'اجرا روی مکث است و مرجع و درایوها سر جایشان‌اند. تا ادامه ندهید چیزی تکان نمی‌خورد، و در این حالت جوگ و بقیهٔ دکمه‌ها آزادند. اگر ماشین را جابه‌جا کنید، «ادامه» پیش از حرکت دوباره بررسی می‌کند و اگر مرجع عوض شده باشد رد می‌کند.',
+  stopped: 'اجرا با STOP یا خطا متوقف شد و در این ساخت ادامه پیدا نمی‌کند. ⚠ نازل ممکن است پایین مانده باشد (اثر 106r روی Z ثابت نشده): با چشم ببینید. بعد «پایان این اجرا» را بزنید و در صورت لزوم از اول شروع کنید.',
+  completed: 'همهٔ قطعه‌های برنامه تمام شد؛ درایوها و مرجع سر جایشان‌اند و Disarm با شماست.',
+  cancelled: 'این اجرا را شما پایان دادید. نازل‌هایی که R‌شان چرخیده بود همان‌طور مانده‌اند (فهرستشان پایین می‌آید).',
+  interrupted: 'سرور وسط اجرا دوباره راه افتاد و اجرا قطع شد. گانتری، مرجع و زاویهٔ R مثل قبل نیستند و اجرا ادامه پیدا نمی‌کند. «پایان این اجرا» را بزنید.',
+};
+// The op the status names (cycle.ps1: current.op), in words.
+const PRD_OP_FA = {
+  move_pick: 'گانتری به فیدر می‌رود',
+  z_pick: 'نازل در فیدر پایین و بالا می‌رود (هوایی، بدون قطعه)',
+  move_place: 'گانتری به جای قطعه روی برد می‌رود',
+  z_place: 'نازل روی برد پایین و بالا می‌رود (هوایی، بدون قطعه)',
+  r_back: 'چرخش R برمی‌گردد',
+  record: 'قطعه ثبت می‌شود',
+};
+// Why a run paused or ended (status.why.code), where REFUSAL_CODE_FA (the refusals' table) has no sentence of its own for the code.
+const PRD_WHY_FA = {
+  abandoned: 'شما این اجرا را پایان دادید.',
+  server_restarted: 'سرور وسط اجرا دوباره راه افتاد؛ گانتری، مرجع و زاویهٔ R مثل قبل نیستند.',
+  state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.',
+  op_refused: 'سرور یکی از فرمان‌های اجرا را رد کرد، و اجرا متوقف شد.',
+  zmc_move_refused: 'کنترلر ZMC فرمان حرکت گانتری را رد کرد، و اجرا متوقف شد.',
+  zmc_not_answering: 'کنترلر ZMC جواب نداد، و اجرا متوقف شد.',
+  gantry_unconfirmed: 'رسیدن گانتری تأیید نشد (شمارندهٔ ZMC به موقع نایستاد)، و اجرا متوقف شد.',
+  frame_not_sent: 'فرمان Z یا R از این کامپیوتر به برد هد فرستاده نشد، و اجرا متوقف شد. ارتفاع نازل را با چشم ببینید.',
+  step_exception: 'یک خطای برنامه در سرور وسط اجرا پیش آمد، و اجرا متوقف شد.',
+  software_stop: 'STOP زده شد (دکمه یا درِ دوم توقف).',
+  operator_disarm: 'دستگاه Disarm شد.',
+  axis_alarm: 'یک محور آلارم داد.',
+  following_error: 'خطای دنبال‌کردن یک محور از حد گذشت.',
+  racking: 'کج‌شدن Y1 نسبت به Y2 گزارش شد.',
+  y2_unlinked: 'قفل Y2 به Y1 باز شد.',
+  head_reset_stopped: 'ریست هد وسط کار متوقف شد.',
+  move_timeout: 'یک حرکت به موقع تمام نشد.',
+  homing_failed: 'Home شکست خورد.',
+  zmc_lost: 'اتصال به کنترلر ZMC قطع شد.',
+  zmc_restarted: 'برنامهٔ کنترلر ZMC دوباره راه افتاد.',
+  cycle_fault: 'یک خطای سرور وسط اجرا پیش آمد.',
+  board_restarted: 'یکی از بردهای هد یا گانتری دوباره راه افتاد.',
+  sentinel_stop: 'STOP از درِ دوم توقف رسید.',
+  server_error: 'سرور خطای داخلی داد.',
+  other: 'اجرا متوقف شد (علت دسته‌بندی‌نشده).',
+};
+// The executor's own warnings (cycle.ps1: Get-RunExecWarningCodes), in words; the plan check's are RUN_FA's.
+const PRD_WARN_FA = {
+  air_no_clearance: { what: 'در {pick} برداشتن و {place} گذاشتن، پس از کم کردن ارتفاع مکث ({hover_mm} میلی‌متر) جایی برای پایین آمدن نمانده؛ نازل آن‌جا پایین نمی‌آید و فقط به آن نقطه می‌رود.', fix: 'ارتفاع مکث (hover_mm) را در تنظیمات چرخه کمتر کنید، یا عمق برداشتن و گذاشتن را درست کنید.' },
+  air_hover_low: { what: 'ارتفاع مکث {hover_mm} میلی‌متر است و از {floor_mm} میلی‌متر کمتر؛ حرکت «هوایی» در عمل به سطح می‌رسد یا نزدیک آن می‌ایستد (ارتفاع Z یک باور زمانی است).', fix: 'برای اجرای هوایی واقعی ارتفاع مکث را بیشتر کنید.' },
+  r_not_returned: { what: 'اجرای قبلی ({run_uid}) R نازل {nozzles} را چرخیده رها کرد و R خانه ندارد که بخوانیم.', fix: 'نازل‌ها را با چشم ببینید؛ این اجرا فرض می‌کند هر نازل همان‌جاست که سرور می‌گوید.' },
+  r_unknown: { what: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.', fix: 'نازل‌ها را با چشم ببینید.' },
+};
+// Where a problem sends the operator: the tab and the element that fixes it. Every code of the run-plan check's problem list is here
+// (null: nothing on another card fixes it), and scripts/test_run_page.mjs checks that each tab button and each element exists.
+const PRD_JUMP_TO = {
+  placement: { tab: 'placement', id: 'tab-placement', fa: 'برگهٔ «برد و چیدمان»' },
+  calib: { tab: 'calib', id: 'vcalCard', fa: 'کارت کالیبراسیون ۰۲۰۱' },
+  feedersBlock: { tab: 'feeders', id: 'fdhFeedersBlock', fa: 'کارت «فیدرها و ارتفاع‌ها»، بخش فیدرها' },
+  tips: { tab: 'feeders', id: 'fdhTipsBlock', fa: 'کارت «فیدرها و ارتفاع‌ها»، بخش نوک نازل‌ها' },
+  board: { tab: 'feeders', id: 'fdhBoardBlock', fa: 'کارت «فیدرها و ارتفاع‌ها»، بخش سطح تخته' },
+  packages: { tab: 'feeders', id: 'fdhPackagesBlock', fa: 'کارت «فیدرها و ارتفاع‌ها»، بخش ضخامت بسته‌ها' },
+  reject: { tab: 'feeders', id: 'fdhRejectBlock', fa: 'کارت «فیدرها و ارتفاع‌ها»، بخش محل دورریز' },
+  head: { tab: 'heads', id: 'tab-heads', fa: 'برگهٔ «هد و نازل‌ها»' },
+  motion: { tab: 'motion', id: 'tab-motion', fa: 'برگهٔ «حرکت و سرعت»' },
+  gantryBoard: { tab: 'feeders', id: 'btnGantryInit', fa: 'دکمهٔ راه‌اندازی برد گانتری' },
+  runner: { tab: 'runner', id: 'prdCard', fa: 'کارت اجرا' },
+};
+const PRD_JUMP_CODE = {
+  plan_invalid: null, run_active: 'runner', homing_active: 'motion', gantry_not_ready: 'motion', head_unreachable: 'head', head_rebooted: 'head',
+  gantry_board_restarted: 'gantryBoard', gantry_board_silent: 'gantryBoard', nozzle_not_fitted: 'placement', nozzle_unhomed: 'head',
+  calib_unreadable: 'calib', calib_frame: 'calib', top_link_missing: 'calib', offset_missing: 'calib', nozzle_tip_unknown: 'tips',
+  cycle_unreadable: 'feedersBlock', feeders_unreadable: 'feedersBlock', feeder_not_taught: 'feedersBlock', feeder_disabled: 'feedersBlock',
+  feeder_kind_unknown: 'feedersBlock', feeder_depth_unknown: 'feedersBlock', board_not_touched: 'board', place_outside_touched_area: 'board',
+  package_thickness_unknown: 'packages', depth_over_max: 'board', depth_not_below_home: 'board', target_outside_limits: 'placement',
+  reject_not_taught: 'reject', batch_invalid: 'runner', bottom_side_part: 'placement', part_check_unavailable: 'runner',
+};
+
+// --- small helpers ----------------------------------------------------------------------------------------------------------
+const prdInt = v => (typeof v === 'number' && Number.isInteger(v) && v >= 0) ? v : 0;
+const prdOf = (a, b) => (Number.isInteger(a) && Number.isInteger(b) && b > 0) ? `${esc(faNum(a))} از ${esc(faNum(b))}` : '—';
+function prdSecFa(ms) { return (typeof ms === 'number' && isFinite(ms)) ? esc(faNum((ms / 1000).toFixed(1)).replace('.', '٫')) + ' ثانیه' : '—'; }
+// The text of a piece of this card's markup, for a confirm(): tags out, the five entities back.
+function prdPlain(html) {
+  return String(html).replace(/<[^>]*>/g, '').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+function prdPut(id, html) { const e = document.getElementById(id); if (e) e.innerHTML = html; }
+// One line of status above the result: cls is ok, warn or bad.
+function prdSay(text, cls) {
+  const e = document.getElementById('prdOut');
+  if (!e) return;
+  e.textContent = text;
+  e.className = 'note rpl-out' + (cls ? ' rpl-' + cls : '');
+}
+function prdSetDisabled(id, off) { const e = document.getElementById(id); if (e) e.disabled = !!off; }
+// The run block says the machine is held by a run (running, pausing or paused). The browser route test, the 0201 plans and the start of
+// another run all ask this; it is the run the SERVER holds, as the last answer said.
+function prdRunHeld() { const v = PRD.view; return !!v && (v.state === 'running' || v.state === 'pausing' || v.state === 'paused'); }
+// The run is moving the machine now (running, or pausing until its boundary): the page polls at 250 ms, also when hidden.
+function prdRunLive() { const v = PRD.view; return !!v && (v.state === 'running' || v.state === 'pausing'); }
+
+// --- the poll ---------------------------------------------------------------------------------------------------------------
+// One status poll. The page's 1 s timer (boot) and the card's 250 ms timer both call this, so there is never more than one in flight.
+// A hidden tab is skipped unless the server's run is running or pausing. Never rejects; answers whether a poll went out and came back.
+async function prdPollStatus() {
+  if ((document.hidden && !prdRunLive()) || PRD.pollBusy) return false;
+  PRD.pollBusy = true;
+  try {
+    const s = await serverFetch(PRD_ROUTES.status);
+    updateUI(s);
+    return true;
+  } catch (e) {
+    return false;
+  } finally {
+    PRD.pollBusy = false;
+  }
+}
+function prdSyncTimer() {
+  if (prdRunLive()) {
+    if (PRD.timer === null) PRD.timer = setInterval(prdPollStatus, PRD_POLL_MS);
+  } else if (PRD.timer !== null) {
+    clearInterval(PRD.timer);
+    PRD.timer = null;
+  }
+}
+// Called by updateUI with every answer that is the machine's state: the run block it carries, or null when there is none. An answer
+// that carries no such key says nothing about the run and changes nothing.
+function prdOnStatus(run) {
+  if (run === undefined) return;
+  PRD.view = (run && typeof run === 'object') ? run : null;
+  prdSyncTimer();
+  prdRender();
+}
+
+// --- words for the run --------------------------------------------------------------------------------------------------------
+// Why a run paused or ended, in Persian: its own table, then the refusals' (a fault and a refusal share many codes), then the code.
+function prdWhyFa(code, state, pausedFor) {
+  const c = String(code || '');
+  if (c === 'console_lost') return state === 'stopped' ? 'صفحهٔ کنترل از دست رفت و ماشین متوقف شد.' : state === 'pausing' ? PRD_CONSOLE_LOST_PAUSING_FA : PRD_CONSOLE_LOST_FA;
+  if (c === '' && state === 'paused') {
+    return pausedFor === 'each' ? 'مکث بعد از قطعه، طبق گزینهٔ «بعد از هر قطعه مکث». برای قطعهٔ بعد «ادامه» را بزنید.'
+      : pausedFor === 'operator' ? 'مکث به درخواست شما.' : '';
+  }
+  if (Object.prototype.hasOwnProperty.call(PRD_WHY_FA, c)) return PRD_WHY_FA[c];
+  if (Object.prototype.hasOwnProperty.call(REFUSAL_CODE_FA, c)) return REFUSAL_CODE_FA[c];
+  return c ? `کد ناشناخته از سرور: ${c}. جملهٔ فارسی این صفحه آن را نمی‌شناسد؛ متن انگلیسی سرور را بخوانید.` : '';
+}
+// A pause the page did not ask for is only ASKED FOR until the boundary: while the state is pausing the machine is still moving.
+const PRD_CONSOLE_LOST_PAUSING_FA = 'ده ثانیه از این صفحه هیچ خبری به سرور نرسید، پس مکث خواسته شد: اجرا بعد از قطعهٔ جاری می‌ایستد و تا آن موقع ماشین هنوز حرکت می‌کند. چیزی متوقف نشده است؛ برای ایستادن فوری STOP بزنید.';
+const PRD_CONSOLE_LOST_FA = 'ده ثانیه از این صفحه هیچ خبری به سرور نرسید، پس اجرا مکث کرد. چیزی متوقف نشد: درایوها و مرجع سر جایشان‌اند. اگر صفحه را می‌بینید و ماشین زیر نظر شماست، «ادامه» را بزنید.';
+// The beliefs the run works on (status.run.beliefs), each as the page's words; one this table does not know is shown as it came.
+function prdBeliefLines(b) {
+  const x = (b && typeof b === 'object') ? b : {};
+  const src = s => (s === 'assumed' ? 'فرضی' : s === 'measured' ? 'اندازه‌گیری‌شده' : String(s === undefined ? 'نامعلوم' : s));
+  const lines = [];
+  lines.push(x.z_height === 'timed_model' ? `Z بر اساس زمان ${src(x.z_timing_source)}، گزارش نشده` : `Z: ${String(x.z_height === undefined ? 'نامعلوم' : x.z_height)}`);
+  lines.push(x.r_angle === 'open_loop' ? `R بدون بازخورد (حلقه باز)، زمان چرخش ${src(x.r_timing_source)}` : `R: ${String(x.r_angle === undefined ? 'نامعلوم' : x.r_angle)}`);
+  lines.push(x.arrival === 'zmc_counters' ? 'رسیدن گانتری از شمارندهٔ ZMC خوانده می‌شود' : `رسیدن گانتری: ${String(x.arrival === undefined ? 'نامعلوم' : x.arrival)}`);
+  lines.push(x.vacuum === 'not_switched' ? 'وکیوم روشن نمی‌شود' : `وکیوم: ${String(x.vacuum === undefined ? 'نامعلوم' : x.vacuum)}`);
+  lines.push(x.feeders === 'not_stroked' ? 'فیدرها حرکت نمی‌کنند' : `فیدرها: ${String(x.feeders === undefined ? 'نامعلوم' : x.feeders)}`);
+  lines.push(x.part_check === 'off' ? 'بررسی قطعه: خاموش' : `بررسی قطعه: ${String(x.part_check === undefined ? 'نامعلوم' : x.part_check)}`);
+  return lines;
+}
+// The belief line before a run: what the page knows without one (it builds the plan with the part check off; the Z model's source is
+// the server's, from the last status).
+function prdPreBelief() {
+  const zb = (machineState && machineState.z_belief) || {};
+  const src = zb.timing_source === 'measured' ? 'اندازه‌گیری‌شده' : zb.timing_source === 'assumed' ? 'فرضی' : 'نامعلوم';
+  return `بررسی قطعه: خاموش. Z بر اساس زمان ${src}، گزارش نشده.`;
+}
+// The run modes the server's executor runs, read from GET /api/run/status (modes_built). Answers the list, or null when the read failed or
+// the answer is not that shape (an old server, a hung one): a start that cannot tell which modes the server runs does not go on. Never
+// rejects. A STOP or Disarm cancels it like any wait (serverFetch). It sends nothing but this GET, and moves nothing.
+async function prdReadModes() {
+  try {
+    const d = await serverFetch(PRD_ROUTES.runStatus, {}, jsonOr(() => null));
+    if (d && typeof d === 'object' && d.kind === 'run_status' && Array.isArray(d.modes_built) && d.modes_built.every(m => typeof m === 'string')) {
+      PRD.modes = d.modes_built.slice();
+      prdRender();
+      return PRD.modes.slice();
+    }
+  } catch (e) { /* not read: null */ }
+  return null;
+}
+// The presence line (status.run.presence): on with its limit, or OFF in words. Never silent about it being off.
+function prdPresenceHtml(v) {
+  const p = v && (v.state === 'running' || v.state === 'pausing' || v.state === 'paused') && v.presence && typeof v.presence === 'object' ? v.presence : null;
+  if (!p) return null;
+  const limit = Number.isFinite(p.limit_ms) ? Math.round(p.limit_ms / 1000) : 10;
+  if (p.enabled !== true) {
+    return { text: 'حضور اپراتور برای این اجرا خاموش است: اگر این صفحه بسته شود یا خبر ندهد، اجرا ادامه می‌دهد و نمی‌ایستد. (تنظیمش در cycle.json است: console_presence_pause.)', cls: 'warn' };
+  }
+  // Said as what it is: the server counts ANY status poll (this page's, another tab's, a script's), so it shows that something polls and the
+  // server hears it, never that a person is watching the machine. No count of seconds since the last poll is shown: this page's own poll
+  // would always make it look fresh.
+  return { text: `حضور اپراتور روشن است: سرور هر درخواست وضعیت را، از این صفحه یا از هر صفحه و ابزار دیگر، نشانهٔ زنده بودن حساب می‌کند. اگر ${faNum(limit)} ثانیه هیچ نرسد، اجرا مکث می‌کند (متوقف نمی‌شود، و ایمنی نیست). این فقط نشان می‌دهد صفحه‌ای باز است و جواب می‌دهد، نه اینکه کسی ماشین را می‌بیند.`, cls: '' };
+}
+
+// --- the render -------------------------------------------------------------------------------------------------------------
+const prdFact = (label, valueHtml) => `<div class="prd-fact"><span class="fl">${esc(label)}</span><b>${valueHtml}</b></div>`;
+function prdWarningHtml(w) {
+  const code = (w && typeof w.code === 'string') ? w.code : '';
+  if (Object.prototype.hasOwnProperty.call(PRD_WARN_FA, code)) {
+    const t = PRD_WARN_FA[code];
+    return `<li class="rpl-warn" data-code="${esc(code)}"><b>${rplFill(t.what, w.args)}</b><span class="rpl-fix">${esc(t.fix)}</span></li>`;
+  }
+  return rplFindingHtml(w, 'warn');
+}
+function prdProgressHtml(v) {
+  const st = String(v.state || '');
+  const total = prdInt(v.total), done = prdInt(v.done);
+  const pct = total > 0 ? Math.max(0, Math.min(100, Math.round(done * 100 / total))) : 0;
+  const placing = st === 'completed' ? done : Math.min(done + 1, total);
+  const bd = (v.board && typeof v.board === 'object') ? v.board : {};
+  const bt = (v.batch && typeof v.batch === 'object') ? v.batch : {};
+  const cur = (v.current && typeof v.current === 'object') ? v.current : {};
+  const op = String(cur.op || '');
+  let h = '';
+  h += `<div class="prd-verdict ${st === 'completed' ? 'rpl-ok' : (st === 'stopped' || st === 'interrupted') ? 'rpl-bad' : ''}">${esc(PRD_STATE_FA[st] || st || 'نامعلوم')} — ${esc(PRD_MODES_FA[v.mode] || String(v.mode || ''))}</div>`;
+  h += `<div class="note">${esc(Object.prototype.hasOwnProperty.call(PRD_STATE_NOTE_FA, st) ? PRD_STATE_NOTE_FA[st] : '')}</div>`;
+  const why = prdWhyFa(v.why && v.why.code, st, v.paused_for);
+  if (why) {
+    const en = (v.why && typeof v.why.msg === 'string' && v.why.msg) ? ` <span class="note">(${esc(v.why.msg)})</span>` : '';
+    h += `<div class="note ${st === 'stopped' || st === 'interrupted' ? 'rpl-bad' : 'rpl-warn'}" data-why="${esc(v.why && v.why.code)}">${esc(why)}${en}</div>`;
+  }
+  const facts = [];
+  facts.push(prdFact('برد', prdOf(bd.k, bd.n)));
+  facts.push(prdFact('قطعه', total > 0 ? prdOf(placing, total) : '—'));
+  facts.push(prdFact('دسته', prdOf(bt.k, bt.n)));
+  facts.push(prdFact('کار فعلی', op ? `${esc(PRD_OP_FA[op] || op)}${cur.ref ? ` — <bdi>${esc(cur.ref)}</bdi>` : ''}` : '—'));
+  facts.push(prdFact('زمان هر قطعه', v.ms_per_part === null || v.ms_per_part === undefined ? '—' : prdSecFa(v.ms_per_part)));
+  h += `<div class="prd-facts">${facts.join('')}</div>`;
+  h += `<div class="pbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div style="width:${pct}%"></div></div>`;
+  const ro = (v.r_open && typeof v.r_open === 'object') ? Object.keys(v.r_open).filter(k => Number(v.r_open[k]) !== 0) : [];
+  if (ro.length) h += `<div class="warn-note">نازل‌هایی که R‌شان چرخیده و برنگشته است: ${ro.map(k => `<bdi>${esc(faNum(k))}</bdi> (${esc(faNum(v.r_open[k]))} گام)`).join('، ')}. R بازخورد ندارد؛ با چشم ببینید.</div>`;
+  const warns = rplArr(v.warnings);
+  if (warns.length) h += `<div class="sub"><span class="sub-title">هشدارهای این اجرا: جلوی اجرا را نگرفتند</span><ul class="rpl-list">${warns.map(prdWarningHtml).join('')}</ul></div>`;
+  h += `<div class="sub"><span class="sub-title">آنچه اجرا فرض می‌کند و نمی‌داند</span><ul class="rpl-list">${prdBeliefLines(v.beliefs).map(l => `<li class="rpl-warn"><b>${esc(l)}</b></li>`).join('')}</ul></div>`;
+  return h;
+}
+function prdBusyUi() {
+  const card = document.getElementById('prdCard');
+  if (card) card.setAttribute('aria-busy', PRD.busy ? 'true' : 'false');
+  const b = document.getElementById('prdStartBtn');
+  if (b) b.textContent = PRD.busy ? '… در حال آماده‌سازی' : '▶ شروع اجرا';
+  prdRender();
+}
+function prdRender() {
+  const v = PRD.view;
+  const st = v ? String(v.state || '') : '';
+  const badge = document.getElementById('prdBadge');
+  if (badge) badge.textContent = v ? (PRD_STATE_FA[st] || st) : 'اجرایی در جریان نیست';
+  prdSetDisabled('prdStartBtn', PRD.busy || prdRunHeld());
+  prdSetDisabled('prdPauseBtn', st !== 'running');
+  prdSetDisabled('prdResumeBtn', st !== 'paused' && st !== 'pausing');
+  prdSetDisabled('prdAbandonBtn', st !== 'paused' && st !== 'stopped' && st !== 'interrupted');
+  const bel = document.getElementById('prdBeliefs');
+  if (bel) bel.textContent = prdPreBelief();
+  const pr = prdPresenceHtml(v);
+  const pe = document.getElementById('prdPresence');
+  if (pe) { pe.textContent = pr ? pr.text : PRD_PRESENCE_FA; pe.className = 'note' + (pr && pr.cls ? ' rpl-' + pr.cls : ''); }
+  // The modes the server does not run are greyed out once the server has said which it runs; until then none is, and the start asks first.
+  const sel = document.getElementById('prdMode');
+  if (sel && sel.options) {
+    for (const o of Array.from(sel.options)) o.disabled = PRD.modes !== null && !PRD.modes.includes(o.value);
+  }
+  const mn = document.getElementById('prdModes');
+  if (mn) {
+    mn.textContent = PRD.modes === null ? 'نوع‌هایی که این سرور اجرا می‌کند هنوز از سرور خوانده نشده است؛ شروع اجرا اول از سرور می‌پرسد.'
+      : PRD.modes.length ? `این سرور فقط این نوع‌ها را اجرا می‌کند: ${PRD.modes.map(m => PRD_MODES_FA[m] || m).join('، ')}.` : 'این سرور هیچ نوع اجرایی ندارد.';
+  }
+  const html = v ? prdProgressHtml(v) : '';
+  if (html !== PRD.html) { PRD.html = html; prdPut('prdProgress', html); }
+}
+// The options as the boxes show them. A batch size that is not a whole number is passed on as NaN, so that buildRunPlan names it.
+function prdOptions() {
+  const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
+  const pause = document.getElementById('prdPauseEach');
+  const size = rplParseInt(val('prdBatch'));
+  return { mode: val('prdMode'), batch: size === null ? NaN : size, pause_each: pause ? !!pause.checked : true };
+}
+function prdOptionChanged() { prdRender(); }
+
+// --- problems and the jump to the card that fixes them ---------------------------------------------------------------------
+function prdJumpBtn(key) {
+  if (!key || !Object.prototype.hasOwnProperty.call(PRD_JUMP_TO, key)) return '';
+  return `<button type="button" class="btn btn-xs prd-jump" data-jump="${esc(key)}" onclick="prdJump('${esc(key)}')">برو به ${esc(PRD_JUMP_TO[key].fa)}</button>`;
+}
+// Opens the tab and scrolls to the element that fixes a problem. The tab's own button is pressed, so setTab sees the click it expects.
+function prdJump(key) {
+  if (!Object.prototype.hasOwnProperty.call(PRD_JUMP_TO, key)) return false;
+  const t = PRD_JUMP_TO[key];
+  const btn = document.querySelector(`.tab-btn[onclick="setTab('${t.tab}')"]`);
+  if (btn && typeof btn.click === 'function') btn.click();
+  const el = document.getElementById(t.id);
+  if (el && typeof el.scrollIntoView === 'function') el.scrollIntoView({ block: 'start' });
+  return true;
+}
+// The problems of the JOB (this page's own sentences, no code): every one jumps to the placement tab.
+function prdJobProblemsHtml(list) {
+  return `<ul class="rpl-list">${list.map(p => `<li class="rpl-bad"><b>${esc(p)}</b>${prdJumpBtn('placement')}</li>`).join('')}</ul>`;
+}
+// The server's problems of the plan: its Persian by code (rplFindingHtml), each with the jump for its code.
+function prdServerProblemsHtml(problems) {
+  const items = rplArr(problems).map(f => {
+    const code = (f && typeof f.code === 'string') ? f.code : '';
+    const key = Object.prototype.hasOwnProperty.call(PRD_JUMP_CODE, code) ? PRD_JUMP_CODE[code] : null;
+    return rplFindingHtml(f, 'bad').replace(/<\/li>$/, prdJumpBtn(key) + '</li>');
+  });
+  return `<ul class="rpl-list">${items.join('')}</ul>`;
+}
+function prdShowRefusal(d) {
+  const fa = translateRefusal(d.error, d.code);
+  prdSay(fa, 'bad');
+  showToast(fa);
+  logAction('⚠️ خطا: ' + d.error);
+  const chk = d.check && typeof d.check === 'object' ? d.check : null;
+  if (chk && rplArr(chk.problems).length) prdPut('prdProblems', prdServerProblemsHtml(chk.problems));
+  if (typeof d.armed === 'boolean') { try { updateUI(d); } catch (e) {} }   // a refusal answers the machine state
+}
+
+// --- start ------------------------------------------------------------------------------------------------------------------
+async function prdStart() { return pageMotion('prdStart', () => prdStartRun()); }
+// The text of the one confirm: what will run, and the plan's warnings in words.
+function prdConfirmText(plan, d) {
+  const warns = rplArr(d.warnings);
+  const lines = [`اجرای «${PRD_MODES_FA[plan.mode] || plan.mode}» روی سرور شروع شود؟`,
+    `${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته` + (plan.skipped.length ? `؛ ${faNum(plan.skipped.length)} قطعهٔ لایهٔ پایین کنار گذاشته می‌شود` : '') + '.'];
+  if (warns.length) {
+    lines.push('', 'هشدارها (جلوی اجرا را نمی‌گیرند):');
+    for (const w of warns) {
+      const code = (w && typeof w.code === 'string') ? w.code : '';
+      const t = Object.prototype.hasOwnProperty.call(RUN_FA, code) ? RUN_FA[code] : (Object.prototype.hasOwnProperty.call(PRD_WARN_FA, code) ? PRD_WARN_FA[code] : null);
+      lines.push('• ' + (t ? prdPlain(rplFill(t.what, w.args)) : code));
+    }
+  } else {
+    lines.push('', 'هشداری نیست.');
+  }
+  lines.push('', 'ماشین خودش حرکت می‌کند. STOP همیشه بالای صفحه است.');
+  return lines.join('\n');
+}
+// Whether cycle.json says the first run of this mode went through to its end. A read that fails says false: asking again is the safe way.
+async function prdReadFirstDone(mode) {
+  try {
+    const d = await serverFetch(PRD_ROUTES.cycle, {}, jsonOr(() => null));
+    const f = d && d.cycle && d.cycle.first_run_done;
+    return !!(f && f[mode] === true);
+  } catch (e) {
+    return false;
+  }
+}
+// The press. Returns true when the server accepted the run, false otherwise (every false says why on the card, and sends nothing
+// further). The order is the plan's, with one read added in front of the first move: jobProblems, the server's list of modes (prdReadModes:
+// a GET), the marks when defined, buildRunPlan, the server's check, the confirm(s), the start.
+// A STOP or Disarm during any wait cancels the start (stoppedSince), and a confirm that is declined sends nothing.
+async function prdStartRun() {
+  if (PRD.busy) { prdSay(PRD_WAIT_FA, 'warn'); return false; }
+  if (prdRunHeld()) { prdSay(PRD_ACTIVE_FA, 'bad'); return false; }
+  if (RPL.busy) { prdSay(RPL_WAIT_FA, 'warn'); return false; }
+  if (autoRunning || stepBusy || handStep) { prdSay(PRD_ROUTE_TEST_FA, 'bad'); showToast(PRD_ROUTE_TEST_FA); return false; }
+  PRD.busy = true;
+  prdBusyUi();
+  const stops0 = stopCount;
+  prdPut('prdProblems', '');
+  try {
+    prdSay('در حال آماده‌سازی...', '');
+    const probs = jobProblems();
+    if (probs.length) {
+      prdSay('اجرا شروع نشد: کار کامل نیست، و چیزی به سرور فرستاده نشد.', 'bad');
+      prdPut('prdProblems', prdJobProblemsHtml(probs));
+      logAction('⚠️ اجرای سرور شروع نشد: ' + probs.join(' | '));
+      return false;
+    }
+    // Before the marks are read (that moves the gantry and the camera): does the server run this mode at all? A server that cannot say
+    // is not guessed at, and a mode it does not run is refused here, with nothing moved and nothing sent but one GET.
+    prdSay('در حال پرسیدن از سرور که این نوع اجرا را دارد...', '');
+    const modes = await prdReadModes();
+    if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
+    if (modes === null) {
+      prdSay('اجرا شروع نشد: از سرور خوانده نشد که کدام نوع اجرا را دارد. چیزی حرکت نکرد و چیزی جز یک خواندن به سرور فرستاده نشد؛ دوباره بزنید.', 'bad');
+      return false;
+    }
+    if (!modes.includes(prdOptions().mode)) {
+      prdSay(REFUSAL_CODE_FA.run_mode_unavailable, 'bad');
+      logAction('⚠️ اجرای سرور شروع نشد: سرور این نوع اجرا را ندارد (' + prdOptions().mode + '). چیزی حرکت نکرد.');
+      return false;
+    }
+    if (fidDefined()) {
+      prdSay('در حال خواندن مارک‌های برد...', '');
+      const read = await readFiducials();
+      if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
+      if (!read) {
+        prdSay('اجرا شروع نشد: مارک‌های برد خوانده نشد (علتش در لاگ بالاست)، و چیزی به سرور فرستاده نشد. برای اجرای بدون اصلاح، مارک‌ها را در کارت «مارک‌های برد» پاک کنید.', 'bad');
+        return false;
+      }
+    }
+    const built = buildRunPlan(prdOptions());
+    if (!built.ok) {
+      prdSay('برنامهٔ اجرا از این کار ساخته نشد و چیزی به سرور فرستاده نشد:', 'bad');
+      prdPut('prdProblems', prdJobProblemsHtml(built.problems));
+      return false;
+    }
+    const plan = built.plan;
+    prdSay(`در حال بررسی ${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته توسط سرور...`, '');
+    let d = null;
+    try {
+      d = await serverFetch(PRD_ROUTES.check, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(plan) }, jsonOr(() => null));
+    } catch (e) {
+      prdSay(e && e.name === 'AbortError' ? 'بررسی با STOP یا Disarm قطع شد. اجرا شروع نشد و چیزی حرکت نکرد.' : 'جواب سرور به بررسی نرسید (قطع شبکه یا زمان). اجرا شروع نشد و چیزی حرکت نکرد؛ دوباره بزنید.', 'bad');
+      return false;
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') { prdShowRefusal(d); return false; }
+    if (!d || typeof d !== 'object' || d.kind !== 'run_plan_check' || typeof d.ok !== 'boolean' || !Array.isArray(rplArr(d.problems))) {
+      prdSay('جواب سرور به بررسی خوانده نشد یا جواب این بررسی نبود؛ چیزی دربارهٔ برنامه نمی‌دانیم و اجرا شروع نشد. نسخهٔ سرور را با این صفحه بررسی کنید.', 'bad');
+      return false;
+    }
+    if (d.stopped === true) { prdSay('سرور بررسی را به‌خاطر توقف رها کرد و جوابی دربارهٔ برنامه نداد. اجرا شروع نشد؛ دوباره بزنید.', 'bad'); return false; }
+    const problems = rplArr(d.problems);
+    if (d.ok !== true || problems.length) {
+      prdSay(`اجرا شروع نشد: ${faNum(problems.length)} مشکل جلوی آن را می‌گیرد. هر کدام را در کارت مربوطش درست کنید و دوباره بزنید.`, 'bad');
+      prdPut('prdProblems', prdServerProblemsHtml(problems));
+      logAction(`اجرای سرور (${PRD_MODES_FA[plan.mode]}): بررسی رد شد، ${problems.length} مشکل. چیزی حرکت نکرد.`);
+      return false;
+    }
+    const firstDone = await prdReadFirstDone(plan.mode);
+    if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
+    if (!confirm(prdConfirmText(plan, d))) { prdSay('اجرا شروع نشد: تأیید نکردید. چیزی به سرور فرستاده نشد.', 'warn'); return false; }
+    if (!firstDone && !confirm(PRD_FIRST_FA)) { prdSay('اجرا شروع نشد: دست روی E-Stop نبود. چیزی به سرور فرستاده نشد.', 'warn'); return false; }
+    if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
+    prdSay('در حال فرستادن برنامه به سرور...', '');
+    let r = null;
+    try {
+      r = await serverFetch(PRD_START_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(plan) }, jsonOr(() => null));
+    } catch (e) {
+      // The server may have started the run before the wait was cut: the status says, so it is asked for at once.
+      prdSay(e && e.name === 'AbortError'
+        ? 'انتظار برای جواب شروع با STOP یا Disarm قطع شد. ممکن است سرور اجرا را شروع کرده باشد؛ وضعیت همین کارت را ببینید.'
+        : 'جواب سرور به شروع نرسید (قطع شبکه یا زمان). ممکن است اجرا شروع شده باشد؛ وضعیت همین کارت را ببینید و STOP را آماده نگه دارید.', 'bad');
+      prdPollStatus();
+      return false;
+    }
+    if (r && typeof r === 'object' && typeof r.error === 'string') { prdShowRefusal(r); return false; }
+    const run = r && typeof r === 'object' ? r.run : null;
+    if (!run || typeof run !== 'object' || run.uid !== plan.run_uid) {
+      prdSay('جواب سرور به شروع خوانده نشد یا جواب این اجرا نبود؛ معلوم نیست اجرا شروع شده یا نه. وضعیت همین کارت را ببینید و STOP را آماده نگه دارید.', 'bad');
+      prdPollStatus();
+      return false;
+    }
+    try { updateUI(r); } catch (e) {}
+    PRD.last = { at: new Date().toLocaleTimeString(), uid: run.uid, mode: plan.mode };
+    prdPut('prdProblems', '');
+    prdSay(`اجرا شروع شد (${PRD_MODES_FA[plan.mode]}، ساعت ${PRD.last.at}). از این لحظه تا مکث یا پایان، جز مکث و STOP هر فرمان دیگری رد می‌شود.`, 'ok');
+    logAction(`اجرای سرور شروع شد: ${PRD_MODES_FA[plan.mode]}، ${plan.placements.length} قطعه در ${plan.batches.length} دسته (${run.uid}).`);
+    return true;
+  } finally {
+    PRD.busy = false;
+    prdBusyUi();
+  }
+}
+
+// --- pause, resume, end -----------------------------------------------------------------------------------------------------
+// Each is one POST through api(), which shows a refusal in Persian under its code and hands the answer to updateUI (the run block in it
+// is what the card draws). None of them stops anything: a pause is honoured at the next boundary, and a resume goes through the server's
+// own preflight again.
+async function prdPause() {
+  const d = await api(PRD_ROUTES.pause);
+  if (d && !d.error) prdSay('مکث خواسته شد: اجرا بعد از قطعهٔ جاری می‌ایستد. برای ایستادن فوری STOP بزنید.', 'ok');
+  return d;
+}
+async function prdResume() {
+  const v = PRD.view;
+  if (v && v.state === 'paused' && v.paused_for === 'console_lost' && !confirm('اجرا چون صفحه خبر نداده بود مکث کرده است. ادامه بدهید؟ ماشین حرکت می‌کند؛ دست روی E-Stop.')) {
+    prdSay('ادامه فرستاده نشد.', 'warn');
+    return null;
+  }
+  const d = await api(PRD_ROUTES.resume);
+  if (d && !d.error) prdSay('ادامه فرستاده شد.', 'ok');
+  return d;
+}
+async function prdAbandon() {
+  if (!confirm('این اجرا پایان داده شود؟ چیزی حرکت نمی‌کند و نازل‌هایی که R‌شان چرخیده همان‌طور می‌مانند. اجرای پایان‌یافته ادامه پیدا نمی‌کند.')) {
+    prdSay('پایان اجرا فرستاده نشد.', 'warn');
+    return null;
+  }
+  const d = await api(PRD_ROUTES.abandon);
+  if (d && !d.error) prdSay('اجرا پایان داده شد.', 'ok');
+  return d;
+}
+// === RUN END ===
+
 
 // --- UI Updates ---
 // --- Z as a labelled belief, and the Z timing measurement (production-cycle plan step 13) ----------------------------
@@ -8575,6 +9227,8 @@ function updateUI(s) {
   if (!s.armed) window.__expectDisarm = false;
   machineState = s;
   try { renderJobSteps(); } catch (e) {}
+  // The run block of the answer (production-cycle plan step 19): the production card draws it, and the poll rate follows it.
+  try { prdOnStatus(s.run); } catch (e) {}
   // A restarted server may have different code and state: never keep driving it from a stale page.
   if (s.server_started) {
     if (window.__serverStarted && window.__serverStarted !== s.server_started) { location.reload(); return; }
@@ -9834,6 +10488,10 @@ async function startAutoJob() {
     return;
   }
   if (autoRunning) return;
+  // A run the SERVER holds (production-cycle plan step 19) and this route test never command the machine together. While it is
+  // running the server refuses this test's moves anyway (run_busy); on pause it would allow them, so the test is refused here for
+  // as long as the run is held. Nothing is sent.
+  if (prdRunHeld()) { showToast(PRD_ROUTE_REFUSED_FA); return; }
   // A calibration plan of the 0201 card moves the gantry on its own; two loops commanding at once
   // is exactly what its runner_active check refuses from the other side. ⚠ Not a safety function:
   // a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
@@ -9894,6 +10552,7 @@ function stopAutoJob() {
 
 async function stepAutoJob() {
   if (autoRunning || handStep) return;   // a running job moves on by itself
+  if (prdRunHeld()) { showToast(PRD_ROUTE_REFUSED_FA); return; }   // the server's run holds the machine (plan step 19)
   if (VCAL.busy) { showToast('برنامه‌ی کالیبراسیون 0201 در حال اجراست؛ اول تمام یا لغو شود.'); return; }
   if (components.length === 0) { alert("لطفا ابتدا قطعات را از فایل یا به‌صورت دستی وارد کنید."); return; }
   const p = handStepOnce();
@@ -10193,28 +10852,22 @@ async function boot() {
   drawProtractor();
   updateProgress();
   loadProductionStats();
+  prdRender();   // the production card's buttons and lines, before the first status says whether a run is held (plan step 19)
 
   try {
     const s = await serverFetch('/api/status');
     updateUI(s);
   } catch (e) {}
+  prdReadModes();   // which run modes the server runs (a GET; never rejects), so the card can grey out the others (plan step 19)
 
   // Periodic status poll. A tick is skipped while the last poll is still unanswered: a server
   // busy in a long route would otherwise collect one more request per second until the
   // browser's six connections are full and STOP waits behind them (see "STOP never waits behind
-  // this page's own requests"). STOP aborts the one in flight.
-  let statusPollBusy = false;
-  setInterval(async () => {
-    if (document.hidden || statusPollBusy) return;
-    statusPollBusy = true;
-    try {
-      const s = await serverFetch('/api/status');
-      updateUI(s);
-    } catch (e) {
-    } finally {
-      statusPollBusy = false;
-    }
-  }, 1000);
+  // this page's own requests"). STOP aborts the one in flight. The poll is prdPollStatus, which
+  // the production card's 250 ms poll shares with this one (one guard for both), and which skips
+  // a hidden tab EXCEPT while the server's run is running or pausing (plan step 19: the server
+  // pauses a run that hears nothing for 10 s).
+  setInterval(prdPollStatus, 1000);
 
   // Periodic CV Nozzle Center poll for 0201 Calibration Studio. Like the status poll it skips a
   // tick while its last request is unanswered: a camera service that hangs would otherwise

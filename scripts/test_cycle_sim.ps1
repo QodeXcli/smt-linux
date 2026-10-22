@@ -3,13 +3,18 @@
 # The executor (cycle.ps1, below the RUN EXECUTOR BEGIN marker) is stepped by the server's tick and moves the machine through the
 # server's own primitives (Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR) in AIR mode: the head goes to a feeder, lowers a nozzle to hover
 # above where it would pick, goes to the place point, lowers to hover above where it would place, and turns R by the part's angle and back.
-# Nothing is picked: no vacuum, no feeder stroke, no pump. This test runs it against scripts/sim/machine_sim.ps1, which models the three
+# Nothing is picked: no vacuum, no feeder stroke, no pump. (Plan step 20's pick_to_reject mode - feeder strokes, vacuum, a part picked and
+# dropped at the reject station - is tested in scripts/test_cycle_pick.ps1 and scripts/test_cycle_pick_sweeps.ps1 on the same simulator; the
+# air-mode checks below are unchanged by it, and (0) pins where in the executor each of its new hardware calls may be made.)
+# This test runs it against scripts/sim/machine_sim.ps1, which models the three
 # controllers and the world and WATCHES THE PHYSICAL STATE (not the server's belief): the real server functions, the real tick
 # (Invoke-MachineTick), the real stop core (Invoke-Stop) and the real second stop door's functions run on the model's clock, and every ZMC
 # call, board datagram and board report goes to the model. No socket is opened, no address is contacted, and nothing is slept for.
 #
 #   (0)  the files: the executor's code (below the marker) names no sender, no socket, no sleep and none of the frames the cycle never
-#        sends, calls only four things that reach hardware, and every safety-relevant comment block restates the standing residuals;
+#        sends, reaches hardware only through nine server primitives (the gantry move, Z, R, the stop, the vacuum, the two ends of the blow
+#        pair, the feeder stroke and the lower lamp - plan step 20 added the last five), each called from exactly the places pinned in (0),
+#        and every safety-relevant comment block restates the standing residuals;
 #        the simulator is UTF-8 with a BOM and LF and its C# is C# 5;
 #   (1)  the monitors FIRE: each one is shown to catch the thing it watches (a monitor that cannot fire proves nothing);
 #   (2)  the machine comes up in the simulator the way the operator brings it up;
@@ -121,20 +126,63 @@ Check ($cs.Contains('using System;')) "(0) the model's C# is a plain compilation
 
 # What the executor may call. Its commands, from the AST (comments are not code).
 $cmdNames = @{}
+# Every call of the executor's code, with the function it is made in and its text (plan step 20 pins the call sites of the new hardware
+# calls below: where a call is made is part of what makes it safe, not only that it is made).
+$allCalls = @()
 foreach ($c in $execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
     $nm = $c.GetCommandName()
-    if ($null -ne $nm) { $cmdNames[$nm] = $true }
+    if ($null -ne $nm) {
+        $cmdNames[$nm] = $true
+        $inFn = ''
+        $up = $c.Parent
+        while ($null -ne $up) {
+            if ($up -is [System.Management.Automation.Language.FunctionDefinitionAst]) { $inFn = [string]$up.Name; break }
+            $up = $up.Parent
+        }
+        $allCalls += ,@{ name = [string]$nm; fn = $inFn; text = ([regex]::Replace([string]$c.Extent.Text, '\s+', ' ')) }
+    }
 }
-$hardware = @('Start-GantryMoveTo', 'Move-NozzleZ', 'Move-NozzleR', 'Invoke-Stop')
+function Get-CallSitesOf([string]$name) { return @($allCalls | Where-Object { $_.name -ceq $name }) }
+# The server primitives the executor reaches the machine through. Plan step 20 added five to the four of step 18: the vacuum, the two ends
+# of the blow pair, the feeder stroke and the lower lamp. Each is called from the places pinned below and from no other, and nothing else
+# the executor calls reaches a board or the ZMC (the denied list and the Send-*/Zmc-*/Udp rule below).
+$hardware = @('Start-GantryMoveTo', 'Move-NozzleZ', 'Move-NozzleR', 'Invoke-Stop', 'Set-NozzleVacuum', 'Start-BlowPair', 'End-BlowPair', 'Add-FeederStroke', 'Set-Lamp')
 $denied = @('Send-Head-Udp', 'Send-Gantry-Udp', 'Send-VacuumFrame', 'Send-SentinelFrame', 'Send-StopFrame', 'Zmc-Exec', 'Start-Sleep', 'Invoke-Arm', 'Invoke-HeadInit', 'Set-Datum',
-            'Disable-Drives', 'Enter-SafeState', 'Invoke-SoftwareStop', 'Set-NozzleVacuum', 'Start-BlowPair', 'End-BlowPair', 'Add-FeederStroke', 'Add-CycleFeederStroke',
+            'Disable-Drives', 'Enter-SafeState', 'Invoke-SoftwareStop', 'Clear-FeederQueue',
             'Invoke-WebRequest', 'Invoke-RestMethod', 'Test-Connection', 'Set-Content', 'Add-Content', 'Out-File', 'Remove-Item', 'Invoke-Expression', 'Start-Process',
             'Invoke-GantryMoveCommand', 'Cancel-GantryAxis', 'Set-GantryProfileChecked', 'Move-GantryAxis')
 $hit = @()
 foreach ($d in $denied) { if ($cmdNames.ContainsKey($d)) { $hit += $d } }
-Check ($hit.Count -eq 0) ("(0) the executor calls no sender, sleep, stop-core internal, vacuum, feeder or file command: " + ($hit -join ", "))
+Check ($hit.Count -eq 0) ("(0) the executor calls no sender, sleep, stop-core internal or file command, and no frame sender of its own: " + ($hit -join ", "))
 $sendLike = @($cmdNames.Keys | Where-Object { $_ -like 'Send-*' -or $_ -like 'Zmc-*' -or $_ -like '*Udp*' })
 Check ($sendLike.Count -eq 0) ("(0) the executor calls nothing named Send-*, Zmc-* or *Udp*: " + ($sendLike -join ", "))
+$pumpLike = @($cmdNames.Keys | Where-Object { $_ -match 'Pump' })
+Check ($pumpLike.Count -eq 0) ("(0) the executor calls nothing that names the pump (the cycle never switches it): " + ($pumpLike -join ", "))
+# The call sites, exactly. A site is 'function | the call as written': a new call, a moved call and a call with other arguments each fail.
+function Test-CallSites([string]$what, [string]$name, $expected) {
+    $got = @(Get-CallSitesOf $name | ForEach-Object { $_.fn + ' | ' + $_.text })
+    $want = @($expected)
+    $ok = ($got.Count -eq $want.Count) -and (@($want | Where-Object { $got -ccontains $_ }).Count -eq $want.Count)
+    Check $ok ("(0) " + $what + " (found: " + ($got -join ' ; ') + ")")
+}
+function Test-CallFunctions([string]$what, [string]$name, $expectedFns) {
+    $got = @(Get-CallSitesOf $name | ForEach-Object { $_.fn })
+    $want = @($expectedFns)
+    $ok = ($got.Count -eq $want.Count) -and (@($want | Where-Object { $got -ccontains $_ }).Count -eq $want.Count)
+    Check $ok ("(0) " + $what + " (found in: " + ($got -join ', ') + ")")
+}
+Test-CallFunctions "Start-GantryMoveTo is called once, from Invoke-RunOp" 'Start-GantryMoveTo' @('Invoke-RunOp')
+Test-CallFunctions "Move-NozzleZ is called once, from Invoke-RunOp" 'Move-NozzleZ' @('Invoke-RunOp')
+Test-CallFunctions "Move-NozzleR is called once, from Invoke-RunOp" 'Move-NozzleR' @('Invoke-RunOp')
+Test-CallFunctions "Invoke-Stop is called once, from Stop-RunFault (the only way the executor stops the machine)" 'Invoke-Stop' @('Stop-RunFault')
+Test-CallSites "Set-NozzleVacuum is called twice and only in Invoke-RunOp: on for the pick (vacuum_on), off at the drop (vacuum_off)" 'Set-NozzleVacuum' @('Invoke-RunOp | Set-NozzleVacuum $n $true', 'Invoke-RunOp | Set-NozzleVacuum $n $false')
+Test-CallSites "Start-BlowPair is called once, only in Invoke-RunOp (blow_on)" 'Start-BlowPair' @('Invoke-RunOp | Start-BlowPair $n')
+Test-CallSites "End-BlowPair is called once, only in Invoke-RunOp (blow_off)" 'End-BlowPair' @('Invoke-RunOp | End-BlowPair $n')
+Test-CallSites "Add-FeederStroke is called once, only in Add-CycleFeederStroke (the guarded stroke)" 'Add-FeederStroke' @('Add-CycleFeederStroke | Add-FeederStroke $fd $intervalMs')
+Test-CallSites "Add-CycleFeederStroke is called once, only in Invoke-RunOp (the feed op)" 'Add-CycleFeederStroke' @('Invoke-RunOp | Add-CycleFeederStroke $r ([int]$op.feeder) ([int]$op.interval_ms)')
+Test-CallSites "Set-Lamp is called once, only in Set-RunLowerLampOff and only to switch the lower lamp OFF" 'Set-Lamp' @("Set-RunLowerLampOff | Set-Lamp 'lower' `$false")
+Test-CallSites "Set-RunLowerLampOff is called once, only in Complete-Run (a run that completed)" 'Set-RunLowerLampOff' @('Complete-Run | Set-RunLowerLampOff $r')
+Test-CallFunctions "Test-FeederAtRest (the one fact of a stroke) is read once, in Invoke-RunOp (waitfeed)" 'Test-FeederAtRest' @('Invoke-RunOp')
 # Nothing starts or steers a run by itself: the server calls the executor's four entry points only from the four POST run routes of plan
 # step 19, each from its own route and once (no start-up code, no tick, no helper function and no other route does), and the page's
 # only reference to the start route is the production card's. A run starts only when a person presses Start (step 19's page test).
@@ -173,12 +221,41 @@ $routeDefs = @('start', 'pause', 'resume', 'abandon') | ForEach-Object { ([regex
 Check ((@($routeDefs | Where-Object { $_ -eq 1 }).Count -eq 4) -and ([regex]::Matches($srvRaw, [regex]::Escape('$urlPath -eq "/api/run/status" -and $method -eq "GET"'))).Count -eq 1) "(0) the server defines each run route (start, pause, resume, abandon as POST; status as GET) exactly once"
 Check (([regex]::Matches($pageRaw, [regex]::Escape("'/api/run/start'"))).Count -eq 1) "(0) the page names the start route in exactly one place (the production card's constant)"
 $reach = @($hardware | Where-Object { $cmdNames.ContainsKey($_) })
-Check ($reach.Count -eq 4) ("(0) the executor reaches hardware only through Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR and Invoke-Stop (found " + ($reach -join ", ") + ")")
+Check ($reach.Count -eq 9) ("(0) the executor reaches hardware through exactly nine server primitives: Start-GantryMoveTo, Move-NozzleZ, Move-NozzleR, Invoke-Stop (plan step 18) and Set-NozzleVacuum, Start-BlowPair, End-BlowPair, Add-FeederStroke, Set-Lamp (plan step 20) (found " + ($reach -join ", ") + ")")
+# ... and nothing else the executor calls can reach a board or the ZMC, however indirectly: the server's call graph is worked out from its
+# own source (a function reaches a sender when its body calls Send-Head-Udp, Send-Gantry-Udp or Zmc-Exec, or calls a function that does),
+# and the executor's calls into it that reach a sender are exactly the nine and one reader (Test-AxesIdle asks the ZMC where the axes are;
+# it moves nothing). A tenth would have to be named here by a person who has read it.
+$srvCalls = @{}
+foreach ($f in $srvAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) {
+    $set = @{}
+    foreach ($c in $f.Body.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true)) {
+        $cn = $c.GetCommandName()
+        if ($null -ne $cn) { $set[[string]$cn] = $true }
+    }
+    $srvCalls[[string]$f.Name] = $set
+}
+$canSend = @{ 'Send-Head-Udp' = $true; 'Send-Gantry-Udp' = $true; 'Zmc-Exec' = $true }
+$grew = $true
+while ($grew) {
+    $grew = $false
+    foreach ($fnName in @($srvCalls.Keys)) {
+        if ($canSend.ContainsKey($fnName)) { continue }
+        foreach ($cn in @($srvCalls[$fnName].Keys)) {
+            if ($canSend.ContainsKey($cn)) { $canSend[$fnName] = $true; $grew = $true; break }
+        }
+    }
+}
+$execOwn = @{}
+foreach ($f in $execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $false)) { $execOwn[[string]$f.Name] = $true }
+$reachesSenders = @($cmdNames.Keys | Where-Object { -not $execOwn.ContainsKey($_) -and $canSend.ContainsKey($_) } | Sort-Object)
+$expectedReach = @($hardware + @('Test-AxesIdle') | Sort-Object)
+Check (($reachesSenders -join ',') -ceq ($expectedReach -join ',')) ("(0) the server functions the executor calls that can reach a board or the ZMC are the nine and Test-AxesIdle, and no others (found: " + ($reachesSenders -join ", ") + ")")
 $types = @($execAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.TypeExpressionAst] }, $true) | ForEach-Object { $_.TypeName.FullName })
 $netTypes = @($types | Where-Object { $_ -match 'Net\.|Socket|Ping|IO\.Ports' })
 Check ($netTypes.Count -eq 0) ("(0) the executor names no network, socket or serial type: " + ($netTypes -join ", "))
 $strings = @($tokens | Where-Object { $_.Kind -eq 'StringLiteral' -or $_.Kind -eq 'StringExpandable' } | ForEach-Object { [string]$_.Value })
-$forbiddenFrames = @('10185q', '10186k', '10187q', '101r', '10188k', '1025q', '102w')
+$forbiddenFrames = @('10185q', '10186k', '10187q', '101r', '10188k', '10188q', '1025q', '102w')
 $badStr = @($strings | Where-Object { $forbiddenFrames -contains $_.Trim() -or $_ -match '^(00|01|10)[0-9-]+[A-Za-z]$' })
 Check ($badStr.Count -eq 0) ("(0) no string of the executor's code is a board frame: " + ($badStr -join ", "))
 # The forbidden frames are named where the header says they are never sent, and in no line of code.
@@ -209,7 +286,7 @@ $residualRules = @(
     @{ re = '106r'; what = 'the effect of 106r on a Z lift is unproven' }
 )
 foreach ($rule in $residualRules) { Check ($headerComment -match $rule.re) ("(0) the executor's header restates " + $rule.what) }
-foreach ($fn in @('Get-RunPreflightProblem', 'Get-RunWatchProblem', 'Invoke-RunOp', 'Stop-ActiveRun', 'Start-Run', 'Resume-Run')) {
+foreach ($fn in @('Get-RunPreflightProblem', 'Get-RunWatchProblem', 'Invoke-RunOp', 'Stop-ActiveRun', 'Start-Run', 'Resume-Run', 'New-RunPickBatchOps', 'Add-CycleFeederStroke', 'Set-RunLowerLampOff')) {
     $blk = Get-LeadingComment $execText $fn
     $missing = @()
     if ($null -eq $blk) { $missing = @('the function') }
@@ -751,13 +828,26 @@ $again = Start-Run (ConvertTo-SimPlanObject $p1)
 Check (-not $again.ok -and [string]$again.code -ceq 'run_active') "(9) Start-Run while a run holds the machine is refused: run_active"
 Check ([string]$script:run.state -ceq 'running' -and (Get-SinceMark $mark) -eq 0) "(9) and the run in progress is untouched"
 
-# The modes this build does not run.
-foreach ($mode in @('pick_to_reject', 'production')) {
+# The mode this build does not run. Plan step 20 built pick_to_reject, so this list lost it (it was 'pick_to_reject', 'production'); production
+# stays refused until step 21 gives it its place ops, and the build still names exactly the two modes it runs.
+foreach ($mode in @('production')) {
     Reset-SimWorld
     $mark = [MachineSim]::Mark()
     $res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false $mode 'off'))
     Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable' -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) "(9) mode $mode is refused with run_mode_unavailable: nothing sent, no run, no file"
 }
+Check ((@(Get-RunModesBuilt) -join ',') -ceq 'air,pick_to_reject') "(9) the build runs exactly air and pick_to_reject (plan step 20 added the second; production is step 21)"
+# pick_to_reject is no longer refused for its mode (it was, with run_mode_unavailable, until step 20): in this world (the reject station and
+# the pick data taught) it starts, and Start-Run, as always, sends nothing - the first op is the next tick's. The pick run is tested in
+# test_cycle_pick.ps1; here the operator's STOP ends this one at once, and nothing is left running for the next part.
+Reset-SimWorld
+$mark = [MachineSim]::Mark()
+$res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'pick_to_reject' 'off'))
+Check ($res.ok -and [string]$res.code -cne 'run_mode_unavailable' -and $null -ne $script:run -and [string]$script:run.state -ceq 'running' -and [string]$script:run.mode -ceq 'pick_to_reject' -and (Get-SinceMark $mark) -eq 0) ("(9) pick_to_reject is accepted (ok=" + [string]$res.ok + " code=" + [string]$res.code + "): the run is running and Start-Run sent nothing")
+Invoke-SimOperatorStop
+$null = Wait-SimRunEnd 300
+Check ([string]$script:run.state -ceq 'stopped') "(9) ... and the operator's STOP ended it stopped before it moved"
+$script:run = $null
 
 # A plan the check refuses (a feeder nothing was taught for).
 Reset-SimWorld

@@ -2148,7 +2148,7 @@
         <span class="badge" id="prdBadge">اجرایی در جریان نیست</span>
       </div>
       <div class="warn-note" id="prdWarn">⚠ این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.</div>
-      <div class="note">سرور خودش چرخه را اجرا می‌کند و صفحه فقط برنامه را می‌فرستد و پیشرفت را نشان می‌دهد. این ساخت فقط «حرکت هوایی» را اجرا می‌کند: نازل بدون قطعه، بدون وکیوم و بدون فیدر روی جای برداشتن و گذاشتن می‌رود و تا بالای سطح پایین می‌آید. دو حالت دیگر را سرور هنوز نمی‌پذیرد: صفحه از سرور می‌پرسد کدام نوع اجرا را دارد و آن‌هایی را که ندارد خاکستری می‌کند، و پیش از خواندن مارک‌ها و پیش از هر حرکتی دوباره می‌پرسد؛ اگر جواب نرسد، شروع رد می‌شود. هر چیز دیگری که ماشین را حرکت می‌دهد (جوگ، فیدر، شیر) تا وقتی اجرا در جریان است رد می‌شود؛ روی «مکث» همه‌چیز آزاد است.</div>
+      <div class="note">سرور خودش چرخه را اجرا می‌کند و صفحه فقط برنامه را می‌فرستد و پیشرفت را نشان می‌دهد. این ساخت دو حالت را اجرا می‌کند. «حرکت هوایی»: نازل بدون قطعه، بدون وکیوم و بدون فیدر روی جای برداشتن و گذاشتن می‌رود و تا بالای سطح پایین می‌آید. «برداشتن و دور ریختن»: فیدر ضربه می‌زند، وکیوم نازل باز می‌شود، نازل قطعه را از فیدر برمی‌دارد و در محل دورریز رها می‌کند؛ هیچ قطعه‌ای روی برد گذاشته نمی‌شود، پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند (پیش از اجرا خودتان روشنش کنید) و دمیدن هوا (فوت) فرستاده نمی‌شود. حالت «تولید» را سرور هنوز نمی‌پذیرد: صفحه از سرور می‌پرسد کدام نوع اجرا را دارد و آن‌هایی را که ندارد خاکستری می‌کند، و پیش از خواندن مارک‌ها و پیش از هر حرکتی دوباره می‌پرسد؛ اگر جواب نرسد، شروع رد می‌شود. هر چیز دیگری که ماشین را حرکت می‌دهد (جوگ، فیدر، شیر) تا وقتی اجرا در جریان است رد می‌شود؛ روی «مکث» همه‌چیز آزاد است.</div>
       <div class="row">
         <label class="field"><span class="fl">نوع اجرا</span>
           <select id="prdMode" class="fi" onchange="prdOptionChanged()">
@@ -3039,7 +3039,7 @@ const REFUSAL_CODE_FA = {
   run_active: 'یک اجرا هم‌اکنون روی سرور فعال است، پس اجرای دیگری شروع نشد. اول آن را تمام کنید («پایان این اجرا» روی مکث یا بعد از توقف) یا STOP بزنید.',
   run_check_failed: 'سرور برنامه را موقع شروع دوباره بررسی کرد و مشکل پیدا کرد؛ اجرا شروع نشد و چیزی حرکت نکرد. فهرست مشکل‌ها با راه رفعشان زیر کارت اجرا آمده است.',
   run_check_stopped: 'یک STOP موقع بررسی برنامه اجرا شد، پس اجرا شروع نشد و چیزی حرکت نکرد.',
-  run_mode_unavailable: 'سرور این نوع اجرا را هنوز ندارد (این ساخت فقط «حرکت هوایی» را اجرا می‌کند)؛ اجرا شروع نشد و چیزی حرکت نکرد.',
+  run_mode_unavailable: 'سرور این نوع اجرا را هنوز ندارد (این ساخت فقط «حرکت هوایی» و «برداشتن و دور ریختن» را اجرا می‌کند و «تولید» را نه)؛ اجرا شروع نشد و چیزی حرکت نکرد.',
   run_files_unavailable: 'سرور نتوانست فایل‌های اجرا (run-plan.json و run-state.json) را بنویسد، پس اجرا شروع نشد و چیزی فرستاده نشد. پوشهٔ سرور را بررسی کنید.',
   run_state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد و معلوم نیست نازلی چرخیده مانده یا نه. اجرای تازه شروع نشد. نازل‌ها را با چشم ببینید و «پایان این اجرا» را بزنید، بعد دوباره شروع کنید.',
   run_not_active: 'اجرایی نیست که این کار را بپذیرد (مکث فقط برای اجرای در جریان، ادامه فقط برای اجرای روی مکث، و پایان فقط برای اجرای روی مکث یا متوقف‌شده). چیزی تغییر نکرد.',
@@ -3060,6 +3060,11 @@ const REFUSAL_CODE_FA = {
   gantry_board_silent: 'برد گانتری مدتی گزارش موقعیت نفرستاده است. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ساکت شده باشد اجرا متوقف شده است. برق و کابل برد گانتری (192.168.1.116) را ببینید.',
   limit_token: 'برد گانتری گزارش داد یک محور به کلید حد رسیده است. اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا گزارش رسیده باشد اجرا متوقف شده است. شمارندهٔ ZMC و مرجع بعد از حد قابل اعتماد نیستند: گانتری را با چشم ببینید و «⟲ ریست» بزنید.',
   r_changed: 'چرخش R یکی از نازل‌های برنامه را چیزی غیر از خود اجرا تغییر داده است (R بازخورد ندارد). اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا پیش آمده باشد اجرا متوقف شده است. نازل‌ها را با چشم ببینید.',
+  // The pick modes (plan step 20): a feeder stroke still queued at a preflight, and a held part whose vacuum something else closed.
+  feeder_busy: 'هنگام بررسی پیش از اجرا (شروع، ادامه یا دستهٔ بعدی) هنوز یک ضربهٔ فیدر در صف سرور بود، یعنی فیدری هم‌اکنون ضربه می‌خورد؛ تا آن ضربه تمام نشود نازلی پایین نمی‌رود. اجرا شروع یا ادامه پیدا نمی‌کند؛ چند ثانیه صبر کنید و دوباره بزنید. اگر اجرا وسط کار با این کد متوقف شده باشد، فیدرها و نازل‌ها را با چشم ببینید.',
+  vacuum_changed: 'وکیوم نازلی که اجرا روی آن قطعه‌ای را نگه داشته بود دیگر باز دانسته نمی‌شود: چیزی غیر از خود اجرا آن را بسته است، پس معلوم نیست قطعه هنوز روی نازل هست (برد دریافت فرمان را تأیید نمی‌کند و حسگری قطعه را نمی‌بیند). اجرا ادامه پیدا نمی‌کند، و اگر وسط اجرا پیش آمده باشد اجرا متوقف شده است. نازل‌ها را با چشم ببینید.',
+  // A pick run does not start over a part the machine may still hold (plan step 20 review): nothing was sent, nothing was changed.
+  nozzle_holds_part: 'ممکن است یکی از نازل‌ها هنوز قطعه‌ای نگه داشته باشد: یا اجرای قبلی آن را روی نازل رها کرده (توقف وکیوم را نمی‌بندد، پس قطعه روی نازل می‌ماند) یا وکیوم یکی از نازل‌های این برنامه باز دانسته می‌شود. اجرای برداشتن شروع نشد و چیزی فرستاده نشد. قطعه‌ها را با دست بردارید، بعد وکیوم را ببندید («همهٔ وکیوم‌ها خاموش» یا «ریست هد») و دوباره شروع کنید.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -8600,6 +8605,7 @@ const PRD = {
 const PRD_RESIDUALS_FA = 'این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.';
 const PRD_PRESENCE_FA = 'حضور اپراتور: سرور هر درخواست وضعیت را، از این صفحه یا از هر صفحه و ابزار دیگر، نشانهٔ زنده بودن حساب می‌کند. اگر ۱۰ ثانیه هیچ نرسد، اجرا مکث می‌کند (متوقف نمی‌شود، و ایمنی نیست). این فقط نشان می‌دهد صفحه‌ای باز است و جواب می‌دهد، نه اینکه کسی ماشین را می‌بیند. وضعیت این پایش برای هر اجرا پس از شروع همین‌جا نوشته می‌شود.';
 const PRD_FIRST_FA = 'اولین اجرای این حالت: دست روی E-Stop؟';
+const PRD_PICK_CONFIRM_FA = 'در این حالت ماشین فیدرها را ضربه می‌زند، وکیوم نازل‌ها را باز و بسته می‌کند و قطعه‌ها را از فیدر برمی‌دارد و در محل دورریز رها می‌کند؛ هیچ قطعه‌ای روی برد نمی‌رود. پمپ وکیوم را این برنامه روشن نمی‌کند، پس پیش از شروع خودتان روشنش کنید.';
 const PRD_WAIT_FA = 'شروع قبلی هنوز تمام نشده است؛ صبر کنید.';
 const PRD_ACTIVE_FA = 'یک اجرا هم‌اکنون روی سرور فعال است؛ اجرای دیگری شروع نشد. اول آن را تمام کنید («پایان این اجرا») یا STOP بزنید.';
 const PRD_ROUTE_TEST_FA = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ اجرای سرور شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
@@ -8623,13 +8629,33 @@ const PRD_OP_FA = {
   z_place: 'نازل روی برد پایین و بالا می‌رود (هوایی، بدون قطعه)',
   r_back: 'چرخش R برمی‌گردد',
   record: 'قطعه ثبت می‌شود',
+  // The ops only a pick run has (plan step 20; z_pick above is the air words, PRD_OP_PICK_FA has the pick run's).
+  feed: 'ضربهٔ فیدر فرستاده می‌شود',
+  wait_feeder: 'منتظر می‌مانیم تا فیدر ضربه‌اش را تمام کند و نوار آرام بگیرد',
+  vacuum_on: 'وکیوم نازل باز می‌شود (باور: برد تأیید نمی‌کند)',
+  move_reject: 'گانتری به محل دورریز می‌رود',
+  z_reject: 'نازل در محل دورریز پایین و بالا می‌رود',
+  vacuum_off: 'وکیوم نازل بسته می‌شود و قطعه رها می‌شود (باور: برد تأیید نمی‌کند)',
+  blow: 'دمیدن هوا (فوت) برای جدا کردن قطعه',
 };
+// The same op in a pick run: the nozzle really goes down onto the part, which the air run's words say it does not.
+const PRD_OP_PICK_FA = {
+  z_pick: 'نازل در فیدر پایین می‌رود، قطعه را برمی‌دارد و بالا می‌آید (قطعه فرضی است: چیزی آن را نمی‌بیند)',
+};
+function prdOpFa(op, mode) {
+  const o = String(op || '');
+  if (mode !== undefined && mode !== null && String(mode) !== 'air' && Object.prototype.hasOwnProperty.call(PRD_OP_PICK_FA, o)) return PRD_OP_PICK_FA[o];
+  return Object.prototype.hasOwnProperty.call(PRD_OP_FA, o) ? PRD_OP_FA[o] : o;
+}
 // Why a run paused or ended (status.why.code), where REFUSAL_CODE_FA (the refusals' table) has no sentence of its own for the code.
 const PRD_WHY_FA = {
   abandoned: 'شما این اجرا را پایان دادید.',
   server_restarted: 'سرور وسط اجرا دوباره راه افتاد؛ گانتری، مرجع و زاویهٔ R مثل قبل نیستند.',
   state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.',
   op_refused: 'سرور یکی از فرمان‌های اجرا را رد کرد، و اجرا متوقف شد.',
+  feeder_nozzle_down: 'اجرا ضربهٔ فیدر خواست در حالی که یک نازل پایین فرض می‌شد و ممکن بود داخل فیدر باشد. هیچ ضربه‌ای فرستاده نشد و اجرا متوقف شد؛ ارتفاع نازل‌ها را با چشم ببینید.',
+  feeder_not_at_rest: 'ضربهٔ یک فیدر در زمان مجاز تمام نشد یا هنوز در صف بود، پس معلوم نیست فیدر سر جای استراحتش و نوار آرام است. نازل پایین نیامد و اجرا متوقف شد؛ فیدر را با چشم ببینید.',
+  gantry_unreachable: 'این کامپیوتر روی شبکهٔ برد گانتری درگاه زنده‌ای ندارد، و بسته‌ای که به آن شبکه برود بی‌خطا گم می‌شود. فرمان فیدر فرستاده نشد و اجرا متوقف شد؛ کابل و آدرس این کامپیوتر را ببینید.',
   zmc_move_refused: 'کنترلر ZMC فرمان حرکت گانتری را رد کرد، و اجرا متوقف شد.',
   zmc_not_answering: 'کنترلر ZMC جواب نداد، و اجرا متوقف شد.',
   gantry_unconfirmed: 'رسیدن گانتری تأیید نشد (شمارندهٔ ZMC به موقع نایستاد)، و اجرا متوقف شد.',
@@ -8658,6 +8684,8 @@ const PRD_WARN_FA = {
   air_hover_low: { what: 'ارتفاع مکث {hover_mm} میلی‌متر است و از {floor_mm} میلی‌متر کمتر؛ حرکت «هوایی» در عمل به سطح می‌رسد یا نزدیک آن می‌ایستد (ارتفاع Z یک باور زمانی است).', fix: 'برای اجرای هوایی واقعی ارتفاع مکث را بیشتر کنید.' },
   r_not_returned: { what: 'اجرای قبلی ({run_uid}) R نازل {nozzles} را چرخیده رها کرد و R خانه ندارد که بخوانیم.', fix: 'نازل‌ها را با چشم ببینید؛ این اجرا فرض می‌کند هر نازل همان‌جاست که سرور می‌گوید.' },
   r_unknown: { what: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.', fix: 'نازل‌ها را با چشم ببینید.' },
+  advance_after_pick: { what: 'فیدرهای {feeders} نوار را بعد از برداشتن جلو می‌برند، پس اجرا پیش از اولین برداشتن از آن‌ها ضربه نمی‌زند: قطعه‌ای که اول برداشته می‌شود همان است که نوار از قبل جلوی نازل گذاشته، و چیزی نیست که ببیند آن‌جا قطعه‌ای هست.', fix: 'اگر مطمئن نیستید قطعه جلوی نازل است، پیش از اجرا یک بار آن فیدرها را از کارت «فیدرها و ارتفاع‌ها» دستی جلو ببرید.' },
+  previous_run_held: { what: 'اجرای قبلی ({run_uid}) روی نازل {nozzles} قطعه‌ای نگه داشته بود و وکیوم آن نازل‌ها بعد از آن بسته شده (با دست یا با ریست هد)، پس قطعه همان‌جا که هد ایستاده بود رها شده است.', fix: 'ماشین، فیدرها و برد را با چشم ببینید و قطعهٔ رهاشده را بردارید.' },
 };
 // Where a problem sends the operator: the tab and the element that fixes it. Every code of the run-plan check's problem list is here
 // (null: nothing on another card fixes it), and scripts/test_run_page.mjs checks that each tab button and each element exists.
@@ -8764,8 +8792,12 @@ function prdBeliefLines(b) {
   lines.push(x.z_height === 'timed_model' ? `Z بر اساس زمان ${src(x.z_timing_source)}، گزارش نشده` : `Z: ${String(x.z_height === undefined ? 'نامعلوم' : x.z_height)}`);
   lines.push(x.r_angle === 'open_loop' ? `R بدون بازخورد (حلقه باز)، زمان چرخش ${src(x.r_timing_source)}` : `R: ${String(x.r_angle === undefined ? 'نامعلوم' : x.r_angle)}`);
   lines.push(x.arrival === 'zmc_counters' ? 'رسیدن گانتری از شمارندهٔ ZMC خوانده می‌شود' : `رسیدن گانتری: ${String(x.arrival === undefined ? 'نامعلوم' : x.arrival)}`);
-  lines.push(x.vacuum === 'not_switched' ? 'وکیوم روشن نمی‌شود' : `وکیوم: ${String(x.vacuum === undefined ? 'نامعلوم' : x.vacuum)}`);
-  lines.push(x.feeders === 'not_stroked' ? 'فیدرها حرکت نمی‌کنند' : `فیدرها: ${String(x.feeders === undefined ? 'نامعلوم' : x.feeders)}`);
+  lines.push(x.vacuum === 'not_switched' ? 'وکیوم روشن نمی‌شود'
+    : x.vacuum === 'commanded' ? 'وکیوم فرمان داده می‌شود (باز و بسته)، ولی برد دریافت فرمان را تأیید نمی‌کند و هیچ حسگری قطعه را نمی‌بیند؛ پمپ را این برنامه روشن یا خاموش نمی‌کند'
+    : `وکیوم: ${String(x.vacuum === undefined ? 'نامعلوم' : x.vacuum)}`);
+  lines.push(x.feeders === 'not_stroked' ? 'فیدرها حرکت نمی‌کنند'
+    : x.feeders === 'commanded' ? 'فیدرها ضربه می‌خورند، ولی آمدن قطعه و آرام‌گرفتن نوار دیده نمی‌شود؛ تنها واقعیت این است که آخرین فرمان ضربه از این کامپیوتر رفته و زمان آرام‌گرفتن از آن لحظه حساب می‌شود'
+    : `فیدرها: ${String(x.feeders === undefined ? 'نامعلوم' : x.feeders)}`);
   lines.push(x.part_check === 'off' ? 'بررسی قطعه: خاموش' : `بررسی قطعه: ${String(x.part_check === undefined ? 'نامعلوم' : x.part_check)}`);
   return lines;
 }
@@ -8814,6 +8846,21 @@ function prdWarningHtml(w) {
   }
   return rplFindingHtml(w, 'warn');
 }
+// The nozzles a part is believed to be held on (status.run.held, a pick run: the vacuum was told to open and has not been told to close),
+// named, with what a STOP did to them. A STOP closes no vacuum: it leaves each valve as it was told to be, so that a held part is not dropped
+// onto the machine; no board confirms the valve or the part, so this is a belief. Empty when the run holds nothing.
+const PRD_HELD_STATE_FA = { picking: 'در حال برداشتن', held: 'برداشته‌شده' };
+function prdHeldHtml(v) {
+  const list = rplArr(v && v.held).filter(h => h && typeof h === 'object' && h.nozzle !== undefined && h.nozzle !== null);
+  if (!list.length) return '';
+  const st = String(v.state || '');
+  const items = list.map(h => `نازل <bdi>${esc(faNum(h.nozzle))}</bdi> (قطعهٔ <bdi>${esc(h.ref)}</bdi>، فیدر <bdi>${esc(faNum(h.feeder))}</bdi>، ${esc(Object.prototype.hasOwnProperty.call(PRD_HELD_STATE_FA, h.state) ? PRD_HELD_STATE_FA[h.state] : String(h.state))})`).join('، ');
+  const tail = (st === 'stopped' || st === 'interrupted' || st === 'cancelled')
+    ? 'STOP یا خطا وکیوم را نمی‌بندد: وکیوم این نازل‌ها همان‌طور که بود مانده است تا قطعه‌ها نیفتند، و پمپ وکیوم را هم این برنامه خاموش نمی‌کند. نازل‌ها و قطعه‌ها را با چشم ببینید.'
+    : st === 'paused' ? 'اجرا روی مکث است: وکیوم این نازل‌ها باز مانده و قطعه‌ها نیفتاده‌اند.'
+    : 'وکیوم این نازل‌ها باز است تا قطعه‌ها در محل دورریز رها شوند. این یک باور است: برد دریافت فرمان را تأیید نمی‌کند و حسگری قطعه را نمی‌بیند.';
+  return `<div class="warn-note" data-held="${esc(list.length)}">قطعه روی این نازل‌ها فرض می‌شود: ${items}. ${esc(tail)}</div>`;
+}
 function prdProgressHtml(v) {
   const st = String(v.state || '');
   const total = prdInt(v.total), done = prdInt(v.done);
@@ -8835,12 +8882,13 @@ function prdProgressHtml(v) {
   facts.push(prdFact('برد', prdOf(bd.k, bd.n)));
   facts.push(prdFact('قطعه', total > 0 ? prdOf(placing, total) : '—'));
   facts.push(prdFact('دسته', prdOf(bt.k, bt.n)));
-  facts.push(prdFact('کار فعلی', op ? `${esc(PRD_OP_FA[op] || op)}${cur.ref ? ` — <bdi>${esc(cur.ref)}</bdi>` : ''}` : '—'));
+  facts.push(prdFact('کار فعلی', op ? `${esc(prdOpFa(op, v.mode))}${cur.ref ? ` — <bdi>${esc(cur.ref)}</bdi>` : ''}` : '—'));
   facts.push(prdFact('زمان هر قطعه', v.ms_per_part === null || v.ms_per_part === undefined ? '—' : prdSecFa(v.ms_per_part)));
   h += `<div class="prd-facts">${facts.join('')}</div>`;
   h += `<div class="pbar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><div style="width:${pct}%"></div></div>`;
   const ro = (v.r_open && typeof v.r_open === 'object') ? Object.keys(v.r_open).filter(k => Number(v.r_open[k]) !== 0) : [];
   if (ro.length) h += `<div class="warn-note">نازل‌هایی که R‌شان چرخیده و برنگشته است: ${ro.map(k => `<bdi>${esc(faNum(k))}</bdi> (${esc(faNum(v.r_open[k]))} گام)`).join('، ')}. R بازخورد ندارد؛ با چشم ببینید.</div>`;
+  h += prdHeldHtml(v);
   const warns = rplArr(v.warnings);
   if (warns.length) h += `<div class="sub"><span class="sub-title">هشدارهای این اجرا: جلوی اجرا را نگرفتند</span><ul class="rpl-list">${warns.map(prdWarningHtml).join('')}</ul></div>`;
   h += `<div class="sub"><span class="sub-title">آنچه اجرا فرض می‌کند و نمی‌داند</span><ul class="rpl-list">${prdBeliefLines(v.beliefs).map(l => `<li class="rpl-warn"><b>${esc(l)}</b></li>`).join('')}</ul></div>`;
@@ -8934,6 +8982,7 @@ function prdConfirmText(plan, d) {
   const warns = rplArr(d.warnings);
   const lines = [`اجرای «${PRD_MODES_FA[plan.mode] || plan.mode}» روی سرور شروع شود؟`,
     `${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته` + (plan.skipped.length ? `؛ ${faNum(plan.skipped.length)} قطعهٔ لایهٔ پایین کنار گذاشته می‌شود` : '') + '.'];
+  if (plan.mode === 'pick_to_reject') lines.push('', PRD_PICK_CONFIRM_FA);
   if (warns.length) {
     lines.push('', 'هشدارها (جلوی اجرا را نمی‌گیرند):');
     for (const w of warns) {

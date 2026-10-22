@@ -1893,6 +1893,8 @@ function Update-BoardLiveness($now = $null) {
 # which token answers 101w is not established). Nothing is decided from them beyond reset_done.
 # Plan step 9: this reset is also the cure for a restarted head (Complete-BoardInit clears head_needs_reset when it
 # returns ok). Its init window is closed on every exit, a throw included (the finally at the end of this function).
+# Plan step 20 review (2026-10-22): the 00<n>q it sends to every nozzle CLOSES every vacuum valve, so it also drops a part held on a
+# nozzle where the head stands, and the server's belief of each valve ($machineState.valves) now follows each frame that left.
 # ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring
 # (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this
 # host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so ok and P are what the head
@@ -1930,7 +1932,17 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
     try {
         $unsentParams = New-Object System.Collections.ArrayList
         foreach ($f in @("50100.00p", "61100p", "6210p", $zHigh, "72100p", $zAcc, "8210p", "91300p")) { if (Send-Head-Udp $f) { $headSent = $true } else { [void]$unsentParams.Add($f) }; Start-Sleep -Milliseconds 8 }
-        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) { $fq = "00" + $n + "q"; if (Send-Head-Udp $fq) { $headSent = $true } else { [void]$unsentParams.Add($fq) }; Start-Sleep -Milliseconds 5 }
+        # Each 00<n>q is a vacuum-OFF frame, so the belief of that valve follows the frame that left (as Send-VacuumFrame does): a run that held a
+        # part on a nozzle and was paused would otherwise still believe the valve open after this reset let the part go (plan step 20 review:
+        # the executor's vacuum_changed watch and the pick-mode start check read that belief). A frame that did not leave changes nothing.
+        for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+            $fq = "00" + $n + "q"
+            if (Send-Head-Udp $fq) {
+                $headSent = $true
+                if ($null -ne $machineState -and $null -ne $machineState.valves) { $machineState.valves["v_$n"] = $false }
+            } else { [void]$unsentParams.Add($fq) }
+            Start-Sleep -Milliseconds 5
+        }
         $unsentNote = ""
         if ($unsentParams.Count) { $unsentNote = " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
         # The reset command. It is logged in the Z log only if it was handed to the network, and the result says
@@ -9438,7 +9450,8 @@ while ($listener.IsListening) {
             # first op is issued by the next tick. A plan or a preflight that fails is a REFUSAL (code run_plan_body for a body that is
             # not a plan; the executor's own code otherwise: run_check_failed, not_armed, datum_lost, ...) and carries "check", the plan
             # check's full list of problems and warnings, so the page can say what to fix. Nothing about the machine is changed by a
-            # refusal. Only the modes this build runs start (air); the others answer run_mode_unavailable.
+            # refusal. Only the modes this build runs start (air and, since plan step 20, pick_to_reject: a part is picked and dropped at
+            # the reject station); the other (production) answers run_mode_unavailable.
             # POST /api/run/pause asks for a pause at the next boundary (after a placement's pick, after its place): it sends nothing and
             # stops nothing. POST /api/run/resume resumes a PAUSED run through the preflight and the watch (Resume-Run) or withdraws a
             # pause that has not happened yet. POST /api/run/abandon ends a paused, stopped or interrupted run (it moves nothing).

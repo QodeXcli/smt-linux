@@ -13,14 +13,22 @@
 #     rotations counted in steps, 24 valves, the parameter frames, 101w answered by z1..zN and P, and 106r that is ignored by the
 #     lifts or freezes them (a switch, because its effect is unproven);
 #   - the gantry board (192.168.1.116:1000): the 80 feeders, the pump, the stop frames. It acknowledges nothing;
-#   - the world: the feeders' pockets, the board's surface (a plane), and the real nozzle offsets and tip deltas.
+#   - the world: the feeders' pockets, the board's surface (a plane), and the real nozzle offsets and tip deltas;
+#   - the parts (plan step 20, opt-in: Reset-SimWorld @{ pick = $true }): a feeder's stroke presents a part at its pocket, a nozzle whose vacuum
+#     is open (with the pump running, which the operator started: the cycle never switches it) and whose tip reaches the part's depth picks it,
+#     and a part let go over the reject bin is in the bin (anywhere else it is lost). The feeder WORKER does not run in the model: its queue is
+#     served by Invoke-SimFeederPass, a copy of the worker's own loop body on the model's clock (Add-FeederStroke and Test-FeederAtRest are the
+#     server's own text with [datetime]::UtcNow patched to the model's clock), called every 5 ms step.
 #
 # THE MONITORS watch the PHYSICAL state and never what the server believes, and every violation is recorded with its time:
 #   end_stop (the gantry outside the machine), drag (a nozzle below clear while the gantry moves), descent_off_target (a nozzle
 #   goes below clear away from a pocket or a place point), crash (a nozzle deeper than the surface), below_hover (an air
 #   visit closer to the surface than hover), z_down_moving (a Z-down frame while the gantry moves), after_stop (a MOVE, a Z or R
 #   frame, a valve opened, a feeder energised or the pump switched on after the first stop frame), move_drives_off, y2_moved_alone,
-#   and the frames the cycle must never send (10185q, 10186k, 10187q, 101r, 10188k, 1025q, 102w).
+#   and the frames the cycle must never send (10185q, 10186k, 10187q, 101r, 10188k, 1025q, 102w); with the parts model also
+#   stroke_under_nozzle (a feeder energised while a nozzle is physically down in its pocket), nozzle_in_stroking_feeder (a nozzle goes down in a
+#   pocket whose feeder is energised or has frames queued), descent_before_settle (a Z-down frame for a nozzle over a feeder before its stroke's
+#   last frame plus the tape settle time) and part_dropped_off_bin (a held part let go anywhere but over the bin).
 #
 # NOTHING here opens a socket, pings an address or touches the network: the server's board senders, its reports' listener, its
 # ping and its ZMC connection are replaced by calls into the C# model. The server's clock is the model's (Get-MonoMs, Start-Sleep
@@ -217,6 +225,26 @@ public static class MachineSim {
     public static int GantrySendFails = 0;
     public static List<string> Forbidden = new List<string>();
 
+    // ---------------------------------------------------------------- the parts (plan step 20; opt-in: PartModel)
+    public static bool PartModel = false;            // parts on the tape and in the nozzles are modelled
+    public static double PickReachMm = 0.3;          // a nozzle picks a presented part when its tip is within this of the part's depth
+    public static double BinRadiusMm = 8.0;          // a part let go within this of a bin's centre is in the bin
+    public static List<SimPoint> Bins = new List<SimPoint>();
+    public static bool[] Presented = new bool[81];   // a part sits at the feeder's pick pocket
+    public static double[] FeederRestAt = new double[81];   // the model time the feeder was last released after being energised (-1e9: never)
+    public static double[] FeederSettle = new double[81];   // each feeder's tape settle time the monitor holds a descent to (ms)
+    public static bool[] StrokeBusy = new bool[81];  // frames of a stroke are still queued (set by the feeder worker's stand-in)
+    public static bool[] Holding = new bool[13];     // a part is on the nozzle (physical truth)
+    public static int[] HeldFrom = new int[13];
+    public static int Picked = 0;
+    public static int InBin = 0;
+    public static int Lost = 0;
+    public static int Skipped = 0;                   // a stroke completed while a part was already presented (the older part was advanced past)
+    public static int QFrames = 0;                   // 01<n>q frames that reached the board
+    public static int QFramesMoving = 0;             // ... of them while the gantry was moving
+    public static int KFramesMoving = 0;             // 01<n>k frames that ended a stroke while the gantry was moving
+    public static Action OnStep = null;              // called every 5 ms step of the model, before the monitors look (the feeder worker's stand-in)
+
     // ---------------------------------------------------------------- stops seen
     public static bool StopSeen = false;
     public static double StopAt = -1.0;
@@ -244,6 +272,9 @@ public static class MachineSim {
         HeadSeq = 0; HeadLossAt = 0; HeadFrames = 0; HeadSendFails = 0; HeadLinkDown = false; ZReports = false; ZDownCmds = 0; ZUpCmds = 0; RCmds = 0; MinAirMm = 1e9;
         for (int f = 0; f < 81; f++) { FeederState[f] = 0; Strokes[f] = 0; FeederQs[f] = 0; }
         Pump = false; PumpFrames = 0; GantryFrames = 0; GantryLinkDown = false; GantrySendFails = 0;
+        PartModel = false; Bins.Clear(); OnStep = null; Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0;
+        for (int f2 = 0; f2 < 81; f2++) { Presented[f2] = false; FeederRestAt[f2] = -1e9; FeederSettle[f2] = 0.0; StrokeBusy[f2] = false; }
+        for (int n2 = 0; n2 < 13; n2++) { Holding[n2] = false; HeldFrom[n2] = 0; }
         StopSeen = false; StopAt = -1.0; StopWhat = "";
         prevInit = false;
     }
@@ -256,6 +287,7 @@ public static class MachineSim {
         Forbidden.Clear(); StopMismatches.Clear(); MaxRackMm = 0.0;
         for (int f = 0; f < 81; f++) { FeederQs[f] = 0; Strokes[f] = 0; }
         for (int n = 0; n < 13; n++) { ZMaxSeen[n] = 0.0; }
+        Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0;
     }
 
     public static void AddFeeder(int no, double x, double y, double depth) {
@@ -263,6 +295,9 @@ public static class MachineSim {
     }
     public static void AddTarget(double x, double y) {
         SimPoint p = new SimPoint(); p.No = 0; p.X = x; p.Y = y; p.Depth = 0.0; Targets.Add(p);
+    }
+    public static void AddBin(double x, double y) {
+        SimPoint p = new SimPoint(); p.No = 0; p.X = x; p.Y = y; p.Depth = 0.0; Bins.Add(p);
     }
 
     // ---------------------------------------------------------------- logs
@@ -323,6 +358,7 @@ public static class MachineSim {
             double step = left > 5.0 ? 5.0 : left;
             Now += step;
             left -= step;
+            if (OnStep != null) OnStep();
             Physics();
         }
     }
@@ -451,6 +487,42 @@ public static class MachineSim {
     public static double TipX(int n) { return GantryXmm() + TopLinkX + TrueOffX[n]; }
     public static double TipY(int n) { return GantryYmm() + TopLinkY + TrueOffY[n]; }
 
+    // The feeder whose pick pocket the point (tx, ty) is in, or 0.
+    public static int FeederAt(double tx, double ty) {
+        for (int i = 0; i < Feeders.Count; i++) {
+            SimPoint f = Feeders[i];
+            double dx = tx - f.X, dy = ty - f.Y;
+            if (dx * dx + dy * dy <= PocketRadiusMm * PocketRadiusMm) return f.No;
+        }
+        return 0;
+    }
+    // Whether a nozzle is physically down (below clear) in feeder f's pocket now.
+    public static bool NozzleInFeeder(int f) {
+        for (int n = 1; n <= NozzleCount; n++) {
+            if (MissingZ[n]) continue;
+            if (TrueZ(n) > ClearMm && FeederAt(TipX(n), TipY(n)) == f) return true;
+        }
+        return false;
+    }
+    public static bool NearBin(double tx, double ty) {
+        for (int i = 0; i < Bins.Count; i++) {
+            double dx = tx - Bins[i].X, dy = ty - Bins[i].Y;
+            if (dx * dx + dy * dy <= BinRadiusMm * BinRadiusMm) return true;
+        }
+        return false;
+    }
+    // A held part is let go (the vacuum closed): into the bin when the nozzle is over one, else lost.
+    private static void ReleasePart(int n) {
+        if (!Holding[n]) return;
+        Holding[n] = false;
+        double tx = TipX(n), ty = TipY(n);
+        if (NearBin(tx, ty)) InBin++;
+        else {
+            Lost++;
+            Violate("part_dropped_off_bin", "n" + n + "|" + Lost, "nozzle " + n + " let go of its part at X " + tx.ToString("0.0", CultureInfo.InvariantCulture) + ", Y " + ty.ToString("0.0", CultureInfo.InvariantCulture) + ", which is not over a bin");
+        }
+    }
+
     private static double NearestTargetMm(double tx, double ty) {
         double best = 1e18;
         for (int i = 0; i < Feeders.Count; i++) { double dx = tx - Feeders[i].X, dy = ty - Feeders[i].Y; double d = Math.Sqrt(dx * dx + dy * dy); if (d < best) best = d; }
@@ -499,10 +571,18 @@ public static class MachineSim {
                 if (miss > LateralTolMm) Violate("descent_off_target", "n" + n + "|m" + MoveSerial, "nozzle " + n + " goes below clear " + miss.ToString("0.00", CultureInfo.InvariantCulture) + " mm from the nearest pocket or place point (tip " + tx.ToString("0.00", CultureInfo.InvariantCulture) + ", " + ty.ToString("0.00", CultureInfo.InvariantCulture) + ")");
             }
             below[n] = nowBelow;
+            if (PartModel && nowBelow) {
+                int fIn = FeederAt(tx, ty);
+                if (fIn > 0 && (FeederState[fIn] == 1 || StrokeBusy[fIn])) Violate("nozzle_in_stroking_feeder", "n" + n + "|f" + fIn + "|m" + MoveSerial, "nozzle " + n + " is down in feeder " + fIn + "'s pocket while that feeder is energised or has frames queued");
+            }
             if (z > 0.5) {
                 double contact = Contact(n, tx, ty);
                 double air = contact - z;
                 if (air < MinAirMm) MinAirMm = air;
+                if (PartModel && !Holding[n] && Valve[n] && Pump) {
+                    int fp = FeederAt(tx, ty);
+                    if (fp > 0 && Presented[fp] && z >= contact - PickReachMm) { Holding[n] = true; HeldFrom[n] = fp; Presented[fp] = false; Picked++; }
+                }
                 if (z > contact + CrashSlackMm) Violate("crash", "n" + n + "|" + (int)Math.Round(z * 10), "nozzle " + n + " is " + z.ToString("0.00", CultureInfo.InvariantCulture) + " mm down where the surface is at " + contact.ToString("0.00", CultureInfo.InvariantCulture) + " mm");
                 else if (CheckHover && z > contact - HoverMm + HoverSlackMm) Violate("below_hover", "n" + n + "|" + (int)Math.Round(z * 10), "nozzle " + n + " is " + z.ToString("0.00", CultureInfo.InvariantCulture) + " mm down, closer to the surface (" + contact.ToString("0.00", CultureInfo.InvariantCulture) + " mm) than hover " + HoverMm.ToString("0.0", CultureInfo.InvariantCulture) + " mm");
             }
@@ -674,7 +754,10 @@ public static class MachineSim {
                 AfterStop("valve " + vn + " open");
                 Valve[vn] = true;
                 if (vn <= 12) VacuumOpens++; else BlowOpens++;
-            } else Valve[vn] = false;
+            } else {
+                Valve[vn] = false;
+                if (vn <= 12 && PartModel) ReleasePart(vn);
+            }
             return;
         }
         int noz = NozzleOfLetter(letter);
@@ -697,6 +780,10 @@ public static class MachineSim {
         if (downMm > 0.0) {
             ZDownCmds++;
             if (GantryMoving()) Violate("z_down_moving", "n" + n + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board while the gantry was moving");
+            if (PartModel) {
+                int fz = FeederAt(TipX(n), TipY(n));
+                if (fz > 0 && (FeederState[fz] == 1 || StrokeBusy[fz] || Now - FeederRestAt[fz] < FeederSettle[fz])) Violate("descent_before_settle", "n" + n + "|f" + fz + "|m" + MoveSerial, "a Z-down frame for nozzle " + n + " reached the head board over feeder " + fz + " " + (Now - FeederRestAt[fz]).ToString("0", CultureInfo.InvariantCulture) + " ms after its stroke ended (settle " + FeederSettle[fz].ToString("0", CultureInfo.InvariantCulture) + " ms), or while it is energised or has frames queued");
+            }
         } else ZUpCmds++;
         ZFrom[n] = cur; ZTo[n] = tgt; ZT0[n] = Now;
         ZDur[n] = (TrueBaseMs[n] + TrueMsPerMm[n] * Math.Abs(tgt - cur)) * (downMm > 0.0 ? 1.0 : UpFactor);
@@ -724,8 +811,21 @@ public static class MachineSim {
         if (m.Success) {
             int f = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
             if (f < 1 || f > 80) return true;
-            if (m.Groups[2].Value == "q") { AfterStop("feeder " + f + " 01" + f + "q"); FeederQs[f]++; FeederState[f] = 1; }
-            else { if (FeederState[f] == 1) Strokes[f]++; FeederState[f] = 0; }
+            if (m.Groups[2].Value == "q") {
+                AfterStop("feeder " + f + " 01" + f + "q");
+                if (PartModel && NozzleInFeeder(f)) Violate("stroke_under_nozzle", "f" + f + "|t" + (int)Now, "feeder " + f + " was energised while a nozzle is physically down in its pocket");
+                FeederQs[f]++; FeederState[f] = 1;
+                QFrames++;
+                if (GantryMoving()) QFramesMoving++;
+            } else {
+                if (FeederState[f] == 1) {
+                    Strokes[f]++;
+                    FeederRestAt[f] = Now;
+                    if (GantryMoving()) KFramesMoving++;
+                    if (PartModel) { if (Presented[f]) Skipped++; Presented[f] = true; }
+                }
+                FeederState[f] = 0;
+            }
         }
         return true;
     }
@@ -810,7 +910,12 @@ function Send-Gantry-Udp([string]$cmd) {
 }
 
 # Nothing here pings, binds, connects or reads a file the test did not write.
-function Get-BoardPortProblem([string]$ip) { return "" }
+# ... except what a scenario sets in $script:simPortProblems (an address -> the problem text), for the one port the cycle's feeder stroke asks about.
+$script:simPortProblems = @{}
+function Get-BoardPortProblem([string]$ip) {
+    if ($null -ne $script:simPortProblems -and $script:simPortProblems.ContainsKey([string]$ip)) { return [string]$script:simPortProblems[[string]$ip] }
+    return ""
+}
 function Test-SwitchHomeAvailable { return $false }
 function Get-ZLogStamp { return $null }
 function Add-ZLogCommand { }
@@ -854,6 +959,75 @@ function Invoke-HeadPingNow {
     return [string]$script:headPing.status
 }
 function Start-HeadPing { throw "the simulator never pings" }
+
+# =====================================================================================================================
+# The feeder worker's stand-in (plan step 20). The server's worker ($feederWorker in webui-server.ps1) runs in a runspace of its own on the
+# wall clock and its own socket; neither exists here. This is ONE PASS of its loop body, on the model's clock, with the datagram handed to
+# the model's gantry board: the same rule for which frame is due (a stroke's last "k" waits for its "q" to have gone, and then for the
+# interval), the same oldest-first order, the same failure handling (a frame that cannot be sent marks its stroke failed and counts a send
+# error), and the same rule for the rest stamp (the final "k" of a stroke whose frames all left, with no later frame queued for the feeder).
+# Called every 5 ms step of the model ([MachineSim]::OnStep, installed by Reset-SimWorld @{ pick = $true }) and by nothing else, so it is
+# atomic with respect to a STOP, as the real worker is (a stop takes the queue's lock). It also tells the model which feeders have frames
+# queued (StrokeBusy). This is the author's copy of the worker, not the worker: test_feeder_stop.ps1 and test_event_log.ps1 run the
+# real one, and scripts/test_cycle_pick.ps1 checks this copy against the same cases.
+# =====================================================================================================================
+
+$script:simBusyFeeders = @{}
+# A scenario's hook ($script:simStepHook, a scriptblock) is called at the top of every pass, i.e. every 5 ms step of the model and BETWEEN two
+# passes of the worker, which is where a STOP can land on the real worker too (it holds the queue's lock while it takes a frame). The hook is
+# not re-entered while it runs (a stop sleeps, and a sleep steps the model).
+$script:simInStepHook = $false
+function Invoke-SimFeederPass {
+    if ($null -ne $script:simStepHook -and -not $script:simInStepHook) {
+        $script:simInStepHook = $true
+        try { & $script:simStepHook } finally { $script:simInStepHook = $false }
+    }
+    $sync = $script:feederSync
+    if ($null -eq $sync -or $null -eq $sync.queue) { return }
+    # The feeders with frames queued, for the model's monitors.
+    if ($script:simBusyFeeders.Count -gt 0 -or $sync.queue.Count -gt 0) {
+        foreach ($k in @($script:simBusyFeeders.Keys)) { [MachineSim]::StrokeBusy[[int]$k] = $false }
+        $script:simBusyFeeders = @{}
+        foreach ($e in @($sync.queue)) { [MachineSim]::StrokeBusy[[int]$e.feeder] = $true; $script:simBusyFeeders[[int]$e.feeder] = $true }
+    }
+    if ($sync.queue.Count -eq 0) { return }
+    $now = Get-SimUtcNow
+    [System.Threading.Monitor]::Enter($sync.queue.SyncRoot)
+    try {
+        if (-not $sync.halt) {
+            $due = @()
+            for ($i = $sync.queue.Count - 1; $i -ge 0; $i--) {
+                $e = $sync.queue[$i]
+                $ready = $e.due -le $now
+                if ($ready -and $e.last -and $null -ne $e.stroke) {
+                    $ready = $null -ne $e.stroke.qAt -and $now -ge $e.stroke.qAt.AddMilliseconds($e.stroke.gap)
+                }
+                if ($ready) {
+                    $due += ,$e
+                    $sync.queue.RemoveAt($i)
+                }
+            }
+            for ($a = 1; $a -lt $due.Count; $a++) {
+                $x = $due[$a]; $b = $a - 1
+                while ($b -ge 0 -and $due[$b].due -gt $x.due) { $due[$b + 1] = $due[$b]; $b-- }
+                $due[$b + 1] = $x
+            }
+            for ($j = 0; $j -lt $due.Count; $j++) {
+                $f = $due[$j]
+                $sent = [bool][MachineSim]::GantrySend([string]$f.cmd)
+                if (-not $sent) { try { $sync.sendErrors[[int]$f.feeder] = [long]$sync.sendErrors[[int]$f.feeder] + 1 } catch { } }
+                if ($null -eq $f.stroke) { continue }
+                if (-not $sent) { $f.stroke.failed = $true }
+                if (-not $f.last) { $f.stroke.qAt = (Get-SimUtcNow); continue }
+                if ($f.stroke.failed -or $null -eq $sync.restAt) { continue }
+                $more = $false
+                for ($m = $j + 1; $m -lt $due.Count; $m++) { if ($due[$m].feeder -eq $f.feeder) { $more = $true } }
+                foreach ($e in $sync.queue) { if ($e.feeder -eq $f.feeder) { $more = $true } }
+                if (-not $more) { $sync.restAt[[int]$f.feeder] = (Get-SimUtcNow).Ticks }
+            }
+        }
+    } finally { [System.Threading.Monitor]::Exit($sync.queue.SyncRoot) }
+}
 
 # =====================================================================================================================
 # The listener's side: what a board says reaches $boardRx as it does in the server's listener (the same decoder, the same
@@ -921,6 +1095,15 @@ function Send-SimBoardWord([string]$board, [string]$text) {
 # =====================================================================================================================
 
 . ([scriptblock]::Create((Get-ServerFunctionText $script:SimSrv @('Invoke-HeadInit')).Replace('[System.Diagnostics.Stopwatch]::StartNew()', '(New-SimWatch)')))
+
+# The feeder worker's clock is the UTC wall clock (the stroke's due times, its rest stamp): in the model it is the model's, so that a stroke's
+# frames fall when the model says and Test-FeederAtRest measures on the same clock. Add-FeederStroke and Test-FeederAtRest are the server's own
+# text with [datetime]::UtcNow replaced; the worker itself does not run (Invoke-SimFeederPass below is its loop body on this clock).
+$script:simUtcBase = New-Object DateTime 2026, 10, 22, 9, 0, 0, ([System.DateTimeKind]::Utc)
+function Get-SimUtcNow { return $script:simUtcBase.AddMilliseconds([MachineSim]::Now - 100000.0) }
+$script:simFeederText = Get-ServerFunctionText $script:SimSrv @('Add-FeederStroke', 'Test-FeederAtRest')
+if (([regex]::Matches($script:simFeederText, [regex]::Escape('[datetime]::UtcNow'))).Count -ne 2) { throw "Add-FeederStroke and Test-FeederAtRest no longer read [datetime]::UtcNow twice: the simulator's clock patch must be looked at" }
+. ([scriptblock]::Create($script:simFeederText.Replace('[datetime]::UtcNow', '(Get-SimUtcNow)')))
 
 $script:simDoorNames = @('Send-SentinelFrame', 'Add-SentinelFrame', 'Limit-SentinelText', 'Invoke-SentinelDoor')
 $script:simDoorAssign = $script:SimSrv.server.top | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and $_.Left.VariablePath -and $_.Left.VariablePath.UserPath -eq 'stopSentinelWorker' } | Select-Object -First 1
@@ -1108,6 +1291,7 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     $script:simStreamOn = $true; $script:simHeadPingOk = $true; $script:simConnectTries = 0; $script:simTicks = 0
     $script:simConsoleOn = $true; $script:consolePollMs = $null
     $script:simHeadHook = $null; $script:simGantryHook = $null; $script:simHeadDoneHook = $null; $script:simGantryDoneHook = $null
+    $script:simStepHook = $null; $script:simInStepHook = $false; $script:simPortProblems = @{}
 
     # --- addresses, ports and the server's configuration, afresh (a scenario must not inherit another's edits)
     $script:HeadIp = "192.0.2.2"; $script:GantryIp = "192.0.2.1"; $script:ZmcIp = "127.0.0.1"; $script:Port = 8080; $script:headPort = 2000
@@ -1148,6 +1332,8 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     $cycle = New-SimCycle $zBase $zPer
     $feeders = New-SimFeeders
     if ($o.ContainsKey('cycleEdit')) { & $o.cycleEdit $cycle }
+    if ($o.ContainsKey('feederEdit')) { & $o.feederEdit $feeders }
+    $pick = ($o.ContainsKey('pick') -and [bool]$o.pick)
     Write-SimText $script:calibFile (ConvertTo-SimJson $calib)
     Write-SimText $script:feedersFile (ConvertTo-SimJson $feeders)
     Write-SimText $script:cycleFile (ConvertTo-SimJson $cycle)
@@ -1191,6 +1377,22 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     }
     # The board's surface: the plane through the four touched points (a perfect plane, by construction).
     [MachineSim]::PlaneA = 0.002; [MachineSim]::PlaneB = 0.001; [MachineSim]::PlaneC = 10.0 - 0.2 - 0.1
+    # The parts (plan step 20, opt-in). A pick-mode run goes to the depth itself, so the hover monitor is off (it is the air mode's); the pump
+    # is running (the operator started it: the cycle never switches it, so the model's PumpFrames stays zero); the reject station is a bin and
+    # a place the nozzles may go down at; a feeder presents a part after each stroke, and the feeders named in $o.presented already have one.
+    [MachineSim]::CheckHover = (-not $pick)
+    $script:simBusyFeeders = @{}
+    if ($pick) {
+        [MachineSim]::PartModel = $true
+        [MachineSim]::Pump = $true
+        if ($null -ne $cycle.reject) {
+            [MachineSim]::AddBin([double]$cycle.reject.x_mm, [double]$cycle.reject.y_mm)
+            [MachineSim]::AddTarget([double]$cycle.reject.x_mm, [double]$cycle.reject.y_mm)
+        }
+        foreach ($key in @($feeders.feeders.Keys)) { [MachineSim]::FeederSettle[[int]$key] = [double]$feeders.feeders[$key].tape_settle_ms }
+        if ($o.ContainsKey('presented')) { foreach ($pf in @($o.presented)) { [MachineSim]::Presented[[int]$pf] = $true } }
+        [MachineSim]::OnStep = [Action]{ Invoke-SimFeederPass }
+    }
 
     # --- the server's runtime state
     $script:feederSync = [hashtable]::Synchronized(@{})
@@ -1278,6 +1480,14 @@ function Reset-SimWorld([hashtable]$o = @{}) {
 # The journal records of a kind (the recorder's), in order.
 function Get-SimJournal([string]$kind) { return @($script:simJournal | Where-Object { $_.kind -eq $kind }) }
 
+# The parts' truth (plan step 20): how many were picked, how many are in the bin, how many were lost, how many a stroke advanced past, and
+# the nozzles a part is physically held on.
+function Get-SimParts {
+    $held = @()
+    for ($n = 1; $n -le 12; $n++) { if ([MachineSim]::Holding[$n]) { $held += $n } }
+    return @{ picked = [int][MachineSim]::Picked; in_bin = [int][MachineSim]::InBin; lost = [int][MachineSim]::Lost; skipped = [int][MachineSim]::Skipped; held = @($held) }
+}
+
 # What the monitors saw, as lines, optionally of one kind.
 function Get-SimViolations([string]$kind = "") {
     $out = @()
@@ -1348,7 +1558,12 @@ function Read-SimRunState {
 # $completedOk is $true for a STOP raised after the last op that sends anything (only the last boundary is left, and it sends nothing): the run
 # then ends 'completed' with every placement done, in the same step the stop was raised in, and the stop core carries the stop out on the next
 # tick with no run to stop. Everything else on the list holds; the run's own end is then required to be completed, once, in both the event and the file.
-function Get-SimStopProblems([bool]$zmcAnswers = $true, [bool]$headAnswers = $true, [bool]$completedOk = $false) {
+# $pickMode is $true for a pick_to_reject run (plan step 20): valves may have been opened and feeders energised, so those two air-mode checks are
+# replaced by these, judged on the PHYSICAL state: every blow valve is closed (the stop core closes an open blow pair) and none was opened unless
+# $blowExpected; no feeder is left energised and nothing is left queued for the feeder worker; the nozzles the run names as held are exactly the
+# nozzles whose vacuum valve is open (the stop does not close a vacuum: a held part is not dropped), the checkpoint names the same nozzles, and
+# no part is held physically on a nozzle the run does not name; and no valve was opened, and no feeder energised, after the stop (the monitors).
+function Get-SimStopProblems([bool]$zmcAnswers = $true, [bool]$headAnswers = $true, [bool]$completedOk = $false, [bool]$pickMode = $false, [bool]$blowExpected = $false) {
     $p = New-Object System.Collections.ArrayList
     $r = $script:run
     if ($null -eq $r) { [void]$p.Add("there is no run"); return @($p.ToArray()) }
@@ -1369,12 +1584,30 @@ function Get-SimStopProblems([bool]$zmcAnswers = $true, [bool]$headAnswers = $tr
     if ([int]$f.rapid -lt 0) { [void]$p.Add("no RAPIDSTOP(2) was sent to the ZMC") }
     if ([int]$f.wdog0 -lt 0) { [void]$p.Add("no WDOG=0 was sent to the ZMC") }
     foreach ($v in (Get-SimViolations)) { [void]$p.Add("monitor: " + $v) }
-    if ([MachineSim]::VacuumOpens -ne 0 -or [MachineSim]::BlowOpens -ne 0) { [void]$p.Add("a valve was opened (" + [MachineSim]::VacuumOpens + " vacuum, " + [MachineSim]::BlowOpens + " blow)") }
+    if (-not $pickMode -and ([MachineSim]::VacuumOpens -ne 0 -or [MachineSim]::BlowOpens -ne 0)) { [void]$p.Add("a valve was opened (" + [MachineSim]::VacuumOpens + " vacuum, " + [MachineSim]::BlowOpens + " blow)") }
     $energised = @([MachineSim]::LeftOn())
     if ($energised.Count -gt 0) { [void]$p.Add("left energised: " + ($energised -join ", ")) }
     $q = 0
     for ($i = 1; $i -le 80; $i++) { $q += [int][MachineSim]::FeederQs[$i] }
-    if ($q -ne 0) { [void]$p.Add("a feeder was energised " + $q + " times in air mode") }
+    if (-not $pickMode -and $q -ne 0) { [void]$p.Add("a feeder was energised " + $q + " times in air mode") }
+    if ($pickMode) {
+        if (-not $blowExpected -and [MachineSim]::BlowOpens -ne 0) { [void]$p.Add("a blow valve was opened (" + [MachineSim]::BlowOpens + ") in a run with no blow") }
+        for ($v = 13; $v -le 24; $v++) { if ([MachineSim]::Valve[$v]) { [void]$p.Add("blow valve " + $v + " is still open after the stop") } }
+        if ($null -ne $script:feederSync -and $script:feederSync.queue.Count -gt 0) { [void]$p.Add([string]$script:feederSync.queue.Count + " feeder frames are still queued after the stop") }
+        $believed = @(Get-RunHeldList $r | ForEach-Object { [int]$_.nozzle })
+        $open = @()
+        for ($n = 1; $n -le 12; $n++) { if ([MachineSim]::Valve[$n]) { $open += $n } }
+        if ((($believed | Sort-Object) -join ",") -ne (($open | Sort-Object) -join ",")) { [void]$p.Add("the run names nozzles [" + ($believed -join ",") + "] as held, and the vacuum valves open are [" + ($open -join ",") + "]") }
+        for ($n = 1; $n -le 12; $n++) { if ([MachineSim]::Holding[$n] -and $believed -notcontains $n) { [void]$p.Add("a part is held on nozzle " + $n + " and the run does not name it") } }
+        # What the run said AT ITS END (the run.end event, written by the stop itself) must name the same nozzles as the model's open vacuum
+        # valves: a nozzle registered as holding only after its vacuum frame had left, with a STOP arriving between the two, is named by the
+        # run in memory a moment later and missing from the record the stop wrote.
+        $endEvents = @(Get-SimJournal 'run.end')
+        if ($endEvents.Count -gt 0) {
+            $evHeld = @(@($endEvents[$endEvents.Count - 1].data.held) | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_ })
+            if ((($evHeld | Sort-Object) -join ",") -ne (($open | Sort-Object) -join ",")) { [void]$p.Add("the run.end event names nozzles [" + ($evHeld -join ",") + "] as held, and the vacuum valves open are [" + ($open -join ",") + "]") }
+        }
+    }
     if ([MachineSim]::PumpFrames -ne 0) { [void]$p.Add("the pump was switched") }
     if ([MachineSim]::Forbidden.Count -gt 0) { [void]$p.Add("frames the cycle never sends: " + ([MachineSim]::Forbidden -join ", ")) }
     if ([MachineSim]::GantryMoving()) { [void]$p.Add("the gantry is still moving after the stop") }
@@ -1391,6 +1624,11 @@ function Get-SimStopProblems([bool]$zmcAnswers = $true, [bool]$headAnswers = $tr
     else {
         if ([string]$file.state -cne $wantEnd) { [void]$p.Add("run-state.json says '" + [string]$file.state + "'") }
         if ([int]$file.done -ne [int]$r.done) { [void]$p.Add("run-state.json says done = " + [int]$file.done + ", the run " + [int]$r.done) }
+        if ($pickMode) {
+            $fileHeld = @(@($file.held) | Where-Object { $null -ne $_ } | ForEach-Object { [int]$_.nozzle })
+            $runHeld = @(Get-RunHeldList $r | ForEach-Object { [int]$_.nozzle })
+            if ((($fileHeld | Sort-Object) -join ",") -ne (($runHeld | Sort-Object) -join ",")) { [void]$p.Add("run-state.json names [" + ($fileHeld -join ",") + "] as held, the run [" + ($runHeld -join ",") + "]") }
+        }
         $open = @{}
         if ($null -ne $file.r_open) { foreach ($pp in $file.r_open.PSObject.Properties) { $open[[int]$pp.Name] = [long]$pp.Value } }
         for ($n = 1; $n -le 12; $n++) {

@@ -152,8 +152,8 @@ step 9 the page posts `note` («✍ یادداشت»); it starts posting the oth
 | `run.start` | run | info | اجرا شروع شد | page, through the journal service (`/api/page-event`); and the server's cycle executor, `Start-Run` in `cycle.ps1`, with the plan's sha256, the mode, the settings and the sha256 of `feeders.json`, `cycle.json` and `nozzle-calibration.json` *(production-cycle step 18)* |
 | `run.paused` | run | info | اجرا مکث کرد | page, through the journal service; and the executor, at a placement boundary: `data.reason` is `operator`, `each` or, from step 19, `console_lost` (the console was not heard for 10 s while the run was running: a pause, nothing is stopped) *(steps 18 and 19)* |
 | `run.resumed` | run | info | اجرا از مکث ادامه یافت | server: the executor's `Resume-Run`, after the preflight and the watch (a limit token reported at any time since the run started, paused or not, a datum of another frame, a board that restarted or an R turn made by anything but the run refuses the resume instead: nothing is forgiven) *(step 18)* |
-| `cycle.place` | run | info | نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود) | server: the executor, once per placement, at its `record` op; subject `nozzle:N`; `data` has the run, the placement's `idx` and `ref`, the feeder, the mode, `done` of `total`, `ms` and `picked` (false in air mode) *(step 18)* |
-| `run.end` | run | info | پایان اجرا | page, through the journal service; and the executor, for `completed`, `cancelled`, `stopped` and `interrupted` *(step 18)* |
+| `cycle.place` | run | info | نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود) | server: the executor, once per placement, at its `record` op; subject `nozzle:N`; `data` has the run, the placement's `idx` and `ref`, the feeder, the mode, `done` of `total`, `ms` and `picked` (false in air mode; true in `pick_to_reject`, where it says the pick and the drop at the reject station were COMMANDED, and `outcome` is then `test_reject`: nothing senses a part) *(step 18)* |
+| `run.end` | run | info | پایان اجرا | page, through the journal service; and the executor, for `completed`, `cancelled`, `stopped` and `interrupted` *(step 18)*; its `data` also names `held` (the nozzles a pick-mode run still believes hold a part: a STOP leaves the vacuum as it was) and `lamp_off` (`sent`, `refused` or `skipped_stop` for a completed pick-mode run, which switches the lower lamp off, or does not when a STOP has been accepted and not yet carried out; empty otherwise) *(step 20)* |
 | `production.record` | run | info | اجرا تمام و ثبت شد | the server's `production-log.jsonl`, read by the store (this step) |
 | `production.counters_reset` | run | notice | شمارنده‌های تولید صفر شد | server: `/api/production/reset-counters`, with the counters it replaced *(step 6)* |
 | `measurement` | measurement | info | اندازه‌گیری | page, through the journal service (`/api/measurements`) |
@@ -302,8 +302,14 @@ per op.
   table until it is abandoned, and the abandon is a `run.end` with `cancelled`. `RUN_END_EVENT_STATES` lists the four; a fifth
   state, or a `run.end` with no `run_uid`, is a bad line. `run.resumed` and `cycle.place` need `data.run_uid` as well.
 - `cycle.place` means the placement's commands were SENT. The vendor boards acknowledge nothing, so it says nothing of what the
-  machine did, and in air mode (the only mode this build runs) no part is picked and no feeder is stroked: `data.picked` is false.
-  Its title says so. A count of `cycle.place` events is a count of placements the executor issued, not of parts on a board.
+  machine did, and in air mode no part is picked and no feeder is stroked: `data.picked` is false. In `pick_to_reject` (step 20) the
+  feeder was stroked, the vacuum opened and the part carried to the reject station and let go: `data.picked` is true and
+  `data.outcome` is `test_reject`, and that still says only that those commands were sent - no sensor reads a part. Its title says so.
+  A count of `cycle.place` events is a count of placements the executor issued, not of parts on a board or in the bin.
+- Step 20 adds no kind and no cause (`CLASSIFIER_VERSION` stays 17). `run.end` carries two more data fields: `held`, the nozzle numbers a
+  pick-mode run still believes hold a part (a STOP closes no vacuum, so a stopped pick run can end with a non-empty list; the text of the
+  event names them too), and `lamp_off`, `sent`, `refused` or `skipped_stop` for a pick-mode run that completed (it switches the lower camera lamp off,
+  `10190k` to the gantry board, unless a STOP has been accepted and not yet carried out: then nothing is sent, `skipped_stop`) and empty for every other run.
 - No cause is new. A stop the executor takes is `Invoke-Stop` with the cause `cycle_fault` and a reason that begins
   `Cycle fault <code>: `, the code being the run's `why` (`zmc_move_refused`, `gantry_off_target`, `head_rebooted`, `step_exception`
   and the rest of `docs/CYCLE.md`); the existing `cycle_fault` row and its rule `^Cycle fault` classify it. A STOP that is not the

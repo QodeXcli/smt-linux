@@ -138,11 +138,11 @@ record yet is read as the record below with every taught field `null`.
 | `board` | `margin_mm` 0..50, `points` (at most 200) | 3, `[]` | the board's touch points. See below |
 | `packages` | `{ "0201"..."1206": { thickness_mm 0.01..5, source } }` | 0201 0.23, 0402 0.35, 0603 0.45, 0805 0.6, 1206 0.6, all `nominal` | the package thicknesses. Only these five names are accepted |
 | `place_press_mm` | `mm` 0..5, `source` | 0, `assumed` | the press into the board after the part touches (read by the air executor only, to work out where it stops above the place depth) |
-| `pick_bite_mm` | `mm` 0..5, `source` | 0, `assumed` | how far below the referred pick depth the nozzle presses onto the part (read by the air executor only, to work out where it stops above the pick depth) |
-| `hover_mm` | `mm` 0..42, `source` | 5, `assumed` | the hover height: in air mode (plan step 18) a tip stops this far above where it would pick or place. The only mode this build runs. Under 1.0 mm the run carries the warning `air_hover_low` |
-| `dwell` | `pick_ms`, `place_ms` 0..5000 integers, `source` | 0, 0, `vendor` | the vendor has no settle between a vacuum opening and the Z move (docs/udp-protocol.md §10.35), so the dwell is 0 by the vendor's own behaviour |
-| `blow` | `enabled` bool, `ms` 0..2000 integer, `source` | false, 120, `assumed` | `enabled` cannot be set to true (see Decisions). `ms` is stored |
-| `reject` | `null`, or `{ x_mm, y_mm, drop_depth_mm, datum_id, datum_source, at }` | null | the reject station (抛料位置). `drop_depth_mm` is null until set |
+| `pick_bite_mm` | `mm` 0..5, `source` | 0, `assumed` | how far below the referred pick depth the nozzle presses onto the part (read by the executor: in air mode to work out where it stops above the pick depth, and since plan step 20 in `pick_to_reject` as part of the depth it lowers to) |
+| `hover_mm` | `mm` 0..42, `source` | 5, `assumed` | the hover height: in air mode (plan step 18) a tip stops this far above where it would pick or place. Read in air mode only (a pick mode lowers to the depth). Under 1.0 mm the run carries the warning `air_hover_low` |
+| `dwell` | `pick_ms`, `place_ms` 0..5000 integers, `source` | 0, 0, `vendor` | the vendor has no settle between a vacuum opening and the Z move (docs/udp-protocol.md §10.35), so the dwell is 0 by the vendor's own behaviour. Since plan step 20 `pick_ms` is read by `pick_to_reject` (a pause between the nozzle reaching the pick depth and going back up: no op when it is 0); `place_ms` is not read yet |
+| `blow` | `enabled` bool, `ms` 0..2000 integer, `source` | false, 120, `assumed` | `enabled` cannot be set to true (see Decisions). `ms` is stored; a pick run would use it as the host-side gap of a blow pair if `enabled` could be true, and it never sends the board's copy (`10<t>Q`) |
+| `reject` | `null`, or `{ x_mm, y_mm, drop_depth_mm, datum_id, datum_source, at }` | null | the reject station (抛料位置). `drop_depth_mm` is null until set. Since plan step 20 `pick_to_reject` drives to it and lowers to the drop depth as taught; without it a pick run is refused (`reject_not_taught`) |
 | `head_reset_keeps_held` | bool | false | a later step's switch; stored, not read yet |
 | `console_presence_pause` | bool | true | the console's presence pause (plan step 19): a RUNNING run with no `/api/status` or `/api/run/status` request (from any caller: a liveness hint, not proof that a person is looking) for 10 s of the server's clock pauses (`console_lost`); read at the start of each run and kept with it. `/api/cycle/set` can turn it off, and a run started with it off says so in its status (`presence.enabled`). Not a safety function |
 | `first_run_done` | `air`, `pick_to_reject`, `production` bools | all false | written by the server (plan step 19) when a run of that mode COMPLETES, so the page stops asking «دست روی E-Stop؟» at the start of that mode; a run that was stopped or abandoned leaves it as it was. The page reads it (`/api/cycle/data`) and asks again when it cannot. No route sets it |
@@ -421,8 +421,9 @@ function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
 - `Get-PickDepth` and `Get-PlaceDepth` are unused by any route. They are the arithmetic a future executor will use, and
   are tested by `scripts/test_cycle_data.ps1`.
 - The values read by no code yet (`r_timing`, `place_press_mm`, `pick_bite_mm` and `hover_mm` are read by the air executor since plan step 18;
-  `console_presence_pause` and `first_run_done` are read, and `first_run_done` written, since plan step 19): `dwell`, `pocket_angle_deg`,
-  `interval_ms`, `tape_settle_ms`, `kind`, `advance`, `enabled` and `head_reset_keeps_held`. They are stored and checked, and that is all.
+  `console_presence_pause` and `first_run_done` are read, and `first_run_done` written, since plan step 19; the plan check reads
+  `pocket_angle_deg` and a feeder's `kind` and `enabled` since step 17; and the pick modes read `dwell.pick_ms` and each plan feeder's
+  `interval_ms`, `tape_settle_ms` and `advance` since step 20): `dwell.place_ms` and `head_reset_keeps_held`. They are stored and checked, and that is all.
 - Blow on: refused until its polarity is proven.
 - Measurement of the Z height. The depths are commanded. The lift reports its position back (docs/udp-protocol.md §10.19),
   and that measurement has not been made.

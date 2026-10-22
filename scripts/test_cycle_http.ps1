@@ -679,7 +679,7 @@ function Test-RunPlanStopPoll { $sync.stopPollCalls = [int]$sync.stopPollCalls +
 $scn = @{ name = 'stoppoll'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; stopPollAnswer = $false; stopPollCalls = 0 }; client = @'
 $nothing = { (RunBlock) -eq $null -and [int]$sync.tl -eq [int]$sync.tl0 }
 $rs = Call 'GET' '/api/run/status'
-Rec '(8) GET /api/run/status names the modes this build runs (modes_built): exactly air, and the run is null' ($rs.code -eq 200 -and $rs.json.kind -eq 'run_status' -and (@($rs.json.modes_built) -join ',') -ceq 'air' -and $null -eq $rs.json.run) (Describe $rs)
+Rec '(8) GET /api/run/status names the modes this build runs (modes_built): exactly air and pick_to_reject (plan step 20 added the second; production is step 21), and the run is null' ($rs.code -eq 200 -and $rs.json.kind -eq 'run_status' -and (@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject' -and $null -eq $rs.json.run) (Describe $rs)
 $sync.stopPollAnswer = $true
 $n0 = [int]$sync.stopPollCalls
 $ck = Call 'POST' '/api/run/check' $sync.plan
@@ -693,7 +693,7 @@ $ka = Start-Storm 250
 $s = Call 'POST' '/api/run/start' $sync.plan
 Rec '(8) with no STOP the same start is accepted, and the stop poll was asked on the way' ($s.code -eq 200 -and $null -eq $s.json.error -and $s.json.run.state -eq 'running' -and [int]$sync.stopPollCalls -gt $n0) ((Describe $s) + " asked " + ([int]$sync.stopPollCalls - $n0))
 $rs = Call 'GET' '/api/run/status'
-Rec '(8) ... and /api/run/status still names the modes, now with the run' ((@($rs.json.modes_built) -join ',') -ceq 'air' -and $rs.json.run.state -eq 'running') (Describe $rs)
+Rec '(8) ... and /api/run/status still names the modes, now with the run' ((@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject' -and $rs.json.run.state -eq 'running') (Describe $rs)
 $sync.stopSentAt = NowMs
 $st = Call 'POST' '/api/stop'
 WaitFor { [string]$sync.runState -eq 'stopped' } 15000 | Out-Null

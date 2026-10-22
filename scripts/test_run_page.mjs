@@ -131,8 +131,9 @@ async function bootPage() {
   const toasts = [];
   const byId = new Map();
   const status = baseStatus();
-  // What GET /api/run/status answers unless a rule says otherwise: no run, and the one mode this build runs (air).
-  const runStatus = { kind: 'run_status', run: null, modes_built: ['air'] };
+  // What GET /api/run/status answers unless a rule says otherwise: no run, and the two modes this build runs (air, and since plan step 20
+  // pick_to_reject; production is step 21).
+  const runStatus = { kind: 'run_status', run: null, modes_built: ['air', 'pick_to_reject'] };
   function makeElement(name, preset) {
     const store = new Map(Object.entries(preset || {}));
     const kids = new Map();
@@ -1148,10 +1149,17 @@ for (const [what, srcText] of [['the run routes of webui-server.ps1', server.sli
   report('every code the executor sets is on its own list (Get-RunFaultCodes), is one of the three end reasons or is a stop cause of the stop core, so the list the page is checked against is complete', stray.length === 0, stray.join(', '));
   const warnMissing = warnCodes.filter(c => !Object.prototype.hasOwnProperty.call(clone(h.page('PRD_WARN_FA')), c));
   report(`every warning the executor adds (${warnCodes.join(', ')}) has Persian words (PRD_WARN_FA), and its tokens are the arguments the executor sends`,
-    warnCodes.length === 4 && warnMissing.length === 0 && warnCodes.every(c => {
+    warnCodes.length === 6 && warnCodes.includes('advance_after_pick') && warnCodes.includes('previous_run_held') && warnMissing.length === 0 && warnCodes.every(c => {
       const t = h.page(`PRD_WARN_FA.${c}`); const args = uniq([...execPart.matchAll(new RegExp(`code = '${c}'; args = @\\{([^}]*)\\}`, 'g'))].flatMap(m => [...m[1].matchAll(/(\w+)\s*=/g)].map(x => x[1])));
       return PERSIAN.test(t.what) && PERSIAN.test(t.fix) && [...(t.what + t.fix).matchAll(/\{([^}]*)\}/g)].every(m => args.includes(m[1]));
     }), warnMissing.join(', '));
+  // Every op the executor builds has words on the card: the label is what the status shows as current.op (plan step 20 added feed,
+  // wait_feeder, vacuum_on, move_reject, z_reject, vacuum_off and blow to the six of the air run). An op shown as its raw label is a bug.
+  const opLabels = uniq([...execPart.matchAll(/New-RunOp \$base '[a-z_]+' '([a-z_]+)'/g)].map(m => m[1]));
+  const opNoWords = opLabels.filter(l => { const t = h.page(`prdOpFa(${JSON.stringify(l)}, 'pick_to_reject')`); const a = h.page(`prdOpFa(${JSON.stringify(l)}, 'air')`); return typeof t !== 'string' || typeof a !== 'string' || !PERSIAN.test(t) || !PERSIAN.test(a) || t === l || a === l; });
+  report(`every op label the executor builds (${opLabels.join(', ')}) has Persian words on the card, in an air run and in a pick run`, opLabels.length >= 13 && ['feed', 'wait_feeder', 'vacuum_on', 'move_reject', 'z_reject', 'vacuum_off', 'blow'].every(l => opLabels.includes(l)) && opNoWords.length === 0, opNoWords.join(', '));
+  report('the pick run says what z_pick does in its own words (the nozzle takes the part, a belief), the air run keeps the air words (no part), and an op the page does not know is shown as it came',
+    /قطعه را برمی‌دارد/.test(h.page("prdOpFa('z_pick', 'pick_to_reject')")) && /قطعه فرضی/.test(h.page("prdOpFa('z_pick', 'pick_to_reject')")) && h.page("prdOpFa('z_pick', 'air')").includes('هوایی، بدون قطعه') && h.page("prdOpFa('zzz_op', 'pick_to_reject')") === 'zzz_op' && h.page("prdOpFa('constructor', 'air')") === 'constructor');
   const cl = h.page("prdWhyFa('console_lost', 'paused', '')");
   report('console_lost has its own sentence while paused (nothing was stopped) and another once the run is stopped', PERSIAN.test(cl) && /مکث/.test(cl) && /متوقف نشد/.test(cl) && /متوقف شد/.test(h.page("prdWhyFa('console_lost', 'stopped', '')")));
   report('an unknown code is shown as it came, with the words that the page does not know it', /کد ناشناخته از سرور: zzz_new/.test(h.page("prdWhyFa('zzz_new', 'stopped', '')")));
@@ -1196,7 +1204,7 @@ function prdRig(h, o) {
   const h = await fresh();
   await h.advance(5000);
   report('the booted page sends no /api/run request in 5 s but ONE GET of /api/run/status (the modes the server runs): nothing starts, checks, pauses, resumes or abandons by itself', runReqs(h).length === 0 && modeReads(h).length === 1 && h.requests.filter(r => r.method !== 'GET' && r.path.startsWith('/api/run/')).length === 0 && h.errors.length === 0, runReqs(h).map(r => r.path).join(', ') + h.errors.map(e => e && e.message).join('|'));
-  report('... and the card knows the modes from it: air only, said on the card', JSON.stringify(h.page('PRD.modes')) === JSON.stringify(['air']) && /فقط این نوع‌ها را اجرا می‌کند/.test(h.text('prdModes')) && h.text('prdModes').includes('حرکت هوایی (بدون برداشتن)') && !h.text('prdModes').includes('تولید'), h.text('prdModes'));
+  report('... and the card knows the modes from it: air and pick_to_reject, said on the card, and not production', JSON.stringify(h.page('PRD.modes')) === JSON.stringify(['air', 'pick_to_reject']) && /فقط این نوع‌ها را اجرا می‌کند/.test(h.text('prdModes')) && h.text('prdModes').includes('حرکت هوایی (بدون برداشتن)') && h.text('prdModes').includes('برداشتن و دور ریختن') && !h.text('prdModes').includes('تولید'), h.text('prdModes'));
   report('... it polls /api/status at the page\'s 1 s while no run is held (prdPollStatus), one at a time', h.requests.filter(r => r.path === '/api/status').length >= 3 && h.page('PRD.timer') === null && h.page('PRD.view') === null);
   report('... the buttons: Start enabled, «مکث» «ادامه» «پایان این اجرا» disabled, and the badge says that no run is in progress',
     h.el('prdStartBtn').disabled === false && h.el('prdPauseBtn').disabled === true && h.el('prdResumeBtn').disabled === true && h.el('prdAbandonBtn').disabled === true && /اجرایی در جریان نیست/.test(h.text('prdBadge')));
@@ -1242,7 +1250,7 @@ function prdRig(h, o) {
   report('a mode whose first run went through (cycle.json first_run_done) asks once: no E-stop confirm', res === true && confirmsOf(h).length === 1 && !confirmsOf(h).includes(h.page('PRD_FIRST_FA')) && seen.order.includes('start'));
   h.off();
   const h2 = await fresh();
-  h2.runStatus.modes_built = ['air', 'pick_to_reject'];   // (a server that runs the mode; this build's does not)
+  // (the harness's server answers what this build's does: it runs pick_to_reject)
   const seen2 = prdRig(h2, { firstDone: true, mode: 'pick_to_reject' });
   setConfirm(h2, [true, true]);
   const r2 = await h2.page('prdStart()');
@@ -1329,7 +1337,10 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
   h.page('PRD.modes = null; prdRender()');
   report('before the server has said which modes it runs nothing is greyed out, and the card says it has not been read (the start asks first)', JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /هنوز از سرور خوانده نشده/.test(h.text('prdModes')) && /اول از سرور می‌پرسد/.test(h.text('prdModes')), h.text('prdModes'));
   const r0 = await h.page('prdReadModes()');
-  report('after the read the modes the server does not run are greyed out (air stays; pick_to_reject and production are disabled) and the card names the one it runs', JSON.stringify(r0) === JSON.stringify(['air']) && JSON.stringify(dis()) === JSON.stringify([false, true, true]) && /حرکت هوایی/.test(h.text('prdModes')), JSON.stringify(dis()));
+  report('after the read the modes the server does not run are greyed out (air and pick_to_reject stay; production is disabled) and the card names the two it runs', JSON.stringify(r0) === JSON.stringify(['air', 'pick_to_reject']) && JSON.stringify(dis()) === JSON.stringify([false, false, true]) && /حرکت هوایی/.test(h.text('prdModes')) && /برداشتن و دور ریختن/.test(h.text('prdModes')) && !/تولید/.test(h.text('prdModes')), JSON.stringify(dis()));
+  h.runStatus.modes_built = ['air'];
+  const r1 = await h.page('prdReadModes()');
+  report('... a server that runs air only (an older build) greys out pick_to_reject and production, and the card names the one it runs', JSON.stringify(r1) === JSON.stringify(['air']) && JSON.stringify(dis()) === JSON.stringify([false, true, true]) && /حرکت هوایی/.test(h.text('prdModes')) && !/برداشتن و دور ریختن/.test(h.text('prdModes')), JSON.stringify(dis()));
   h.runStatus.modes_built = ['air', 'pick_to_reject', 'production'];
   await h.page('prdReadModes()');
   report('... a server that runs all three disables none', JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /تولید/.test(h.text('prdModes')));
@@ -1343,17 +1354,21 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
 {
   const marks = { mode: 'panel', tol_mm: 0.3, marks: [{ x: 0, y: 0, ref: 'M1' }, { x: 50, y: 0, ref: 'M2' }] };
   const job = { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks };
-  // a mode the server does not run: refused before the marks are read, before anything is checked, with one GET sent and nothing moved
-  const h = await fresh();
-  const seen = prdRig(h, { job, mode: 'pick_to_reject', batch: '4' });
-  h.page("globalThis.__order = []; readFiducials = async () => { __order.push('marks'); return true; }");
-  setConfirm(h, [true, true]);
-  const b = h.requests.length;
-  const res = await h.page('prdStart()');
-  report('a mode the server does not run (pick_to_reject on a server that runs air) is refused BEFORE the marks are read: no readFiducials, no check, no cycle read, no confirm, no start - only the one GET of the modes went out',
-    res === false && h.page('__order.length') === 0 && seen.order.length === 0 && h.requests.length - b === 1 && modeReads(h, b).length === 1 && confirmsOf(h).length === 0 && h.page('PRD.busy') === false && h.el('prdStartBtn').disabled === false, `${res} ${h.requests.slice(b).map(r => r.path).join(',')}`);
-  report('... the card says it in Persian by the server\'s own code (run_mode_unavailable: nothing moved), and logs it', h.text('prdOut') === h.page('REFUSAL_CODE_FA.run_mode_unavailable') && /چیزی حرکت نکرد/.test(h.text('prdOut')) && /سرور این نوع اجرا را ندارد/.test(h.text('jobLogBox') || h.text('prdOut')), h.text('prdOut'));
-  h.off();
+  // a mode the server does not run: refused before the marks are read, before anything is checked, with one GET sent and nothing moved.
+  // production on this build's server (air and pick_to_reject), and pick_to_reject on a server that runs air only (an older build).
+  for (const [modeName, modesBuilt, say] of [['production', null, 'production on a server that runs air and pick_to_reject'], ['pick_to_reject', ['air'], 'pick_to_reject on a server that runs air only']]) {
+    const h = await fresh();
+    if (modesBuilt) h.runStatus.modes_built = modesBuilt;
+    const seen = prdRig(h, { job, mode: modeName, batch: '4' });
+    h.page("globalThis.__order = []; readFiducials = async () => { __order.push('marks'); return true; }");
+    setConfirm(h, [true, true]);
+    const b = h.requests.length;
+    const res = await h.page('prdStart()');
+    report(`a mode the server does not run (${say}) is refused BEFORE the marks are read: no readFiducials, no check, no cycle read, no confirm, no start - only the one GET of the modes went out`,
+      res === false && h.page('__order.length') === 0 && seen.order.length === 0 && h.requests.length - b === 1 && modeReads(h, b).length === 1 && confirmsOf(h).length === 0 && h.page('PRD.busy') === false && h.el('prdStartBtn').disabled === false, `${res} ${h.requests.slice(b).map(r => r.path).join(',')}`);
+    report('... the card says it in Persian by the server\'s own code (run_mode_unavailable: nothing moved), and logs it', h.text('prdOut') === h.page('REFUSAL_CODE_FA.run_mode_unavailable') && /چیزی حرکت نکرد/.test(h.text('prdOut')) && /سرور این نوع اجرا را ندارد/.test(h.text('jobLogBox') || h.text('prdOut')), h.text('prdOut'));
+    h.off();
+  }
   // a server that cannot say which modes it runs is not guessed at: the start does not go on, whatever an earlier read said
   const bad = [['the read throws', { throws: true }], ['the answer is not JSON', { garbage: true }], ['the answer is the machine state (an older server)', { body: baseStatus() }],
     ['no modes_built', { body: { kind: 'run_status', run: null } }], ['modes_built is not a list', { body: { kind: 'run_status', run: null, modes_built: 'air' } }],
@@ -1638,6 +1653,84 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
   report('why a run is paused is said: after each part (the box), at the operator\'s request, and because the console was not heard (nothing stopped, drives and datum kept, resume on purpose)',
     t1.includes('طبق گزینهٔ «بعد از هر قطعه مکث»') && t2.includes('مکث به درخواست شما') && t3.includes('ده ثانیه از این صفحه هیچ خبری به سرور نرسید') && t3.includes('چیزی متوقف نشد'), `${t1.slice(0, 120)} | ${t2.slice(0, 120)} | ${t3.slice(0, 160)}`);
   h.off();
+}
+
+// a pick run (plan step 20): the nozzles a part is believed to be held on, the beliefs of a run that commands the vacuum and the feeders, the op words
+{
+  const pickView = over => runView(Object.assign({ mode: 'pick_to_reject', beliefs: { z_height: 'timed_model', z_timing_source: 'assumed', r_angle: 'open_loop', r_timing_source: 'assumed', arrival: 'zmc_counters', vacuum: 'commanded', feeders: 'commanded', part_check: 'off' } }, over || {}));
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'running', current: { ref: 'C1', nozzle: 3, feeder: 5, op: 'z_pick' }, held: [{ nozzle: 3, ref: 'C1', feeder: 5, state: 'picking' }, { nozzle: 1, ref: 'R7', feeder: 2, state: 'held' }] })))})`);
+  const m = h.markup('prdProgress'), t = textOf(m);
+  report('a pick run is named (برداشتن و دور ریختن) and its current op is the pick words, not the air words ("no part")',
+    t.includes('برداشتن و دور ریختن') && t.includes('قطعه را برمی‌دارد') && !t.includes('هوایی، بدون قطعه'), t.slice(0, 200));
+  report('the nozzles a part is believed to be held on are NAMED with their part and feeder and the state of the pick (picking, held), and the line says it is a belief: the board confirms nothing and nothing sees the part',
+    /data-held="2"/.test(m) && t.includes('قطعه روی این نازل‌ها فرض می‌شود') && /نازل ۳ \(قطعهٔ C1، فیدر ۵، در حال برداشتن\)/.test(t) && /نازل ۱ \(قطعهٔ R7، فیدر ۲، برداشته‌شده\)/.test(t) && t.includes('این یک باور است') && t.includes('حسگری قطعه را نمی‌بیند'), t.slice(0, 500));
+  report('... the beliefs of a pick run are stated in words: the vacuum is commanded and unconfirmed and the pump is not the run\'s, the feeders are stroked and nothing sees a part come or the tape settle, the last command leaving this PC is the one fact',
+    t.includes('وکیوم فرمان داده می‌شود') && t.includes('پمپ را این برنامه روشن یا خاموش نمی‌کند') && t.includes('فیدرها ضربه می‌خورند') && t.includes('آخرین فرمان ضربه از این کامپیوتر رفته') && !t.includes('وکیوم روشن نمی‌شود') && !t.includes('فیدرها حرکت نمی‌کنند'), t.slice(-500));
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'paused', paused_for: 'operator', held: [{ nozzle: 3, ref: 'C1', feeder: 5, state: 'held' }] })))})`);
+  const tp = textOf(h.markup('prdProgress'));
+  report('a PAUSED pick run says the vacuum of the held nozzle stays open and the part has not fallen', tp.includes('نازل ۳') && tp.includes('وکیوم این نازل‌ها باز مانده و قطعه‌ها نیفتاده‌اند') && !tp.includes('STOP یا خطا وکیوم را نمی‌بندد'), tp.slice(0, 300));
+  for (const st of ['stopped', 'interrupted', 'cancelled']) {
+    h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: st, why: { code: st === 'stopped' ? 'software_stop' : '', msg: '' }, held: [{ nozzle: 3, ref: 'C1', feeder: 5, state: 'held' }] })))})`);
+    const ts = textOf(h.markup('prdProgress'));
+    report(`a ${st} pick run NAMES the held nozzle and says what a STOP did: the vacuum was not closed (the part is not dropped), the pump is not switched by the program, look at the nozzles and the parts`,
+      /نازل ۳ \(قطعهٔ C1، فیدر ۵/.test(ts) && ts.includes('STOP یا خطا وکیوم را نمی‌بندد') && ts.includes('همان‌طور که بود مانده است') && ts.includes('پمپ وکیوم را هم این برنامه خاموش نمی‌کند') && ts.includes('با چشم ببینید'), ts.slice(0, 400));
+  }
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'stopped', why: { code: 'software_stop', msg: '' }, held: [] })))})`);
+  const t0 = h.markup('prdProgress');
+  report('a pick run that holds nothing shows no held line at all', !/data-held/.test(t0) && !textOf(t0).includes('قطعه روی این نازل‌ها فرض می‌شود'));
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'stopped', why: { code: 'software_stop', msg: '' }, held: [{ nozzle: 2, ref: HOSTILE, feeder: HOSTILE, state: HOSTILE }, { nozzle: HOSTILE, ref: 'x', feeder: 1, state: 'held' }] })))})`);
+  const mh = h.markup('prdProgress');
+  report('a hostile string in the held list (reference, feeder, state, nozzle) is escaped: no tag survives, an unknown state is shown as it came', !/<img|<script/.test(mh) && mh.includes('&lt;img') && tagsOf(mh).every(x => ALLOWED_TAGS.has(x) || x === 'ul' || x === 'li'), tagsOf(mh).join(','));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ state: 'stopped', why: { code: 'software_stop', msg: '' } })))})`);
+  report('an air run (no held key at all) shows no held line, and says what it said before (no vacuum, feeders not stroked)', !/data-held/.test(h.markup('prdProgress')) && textOf(h.markup('prdProgress')).includes('وکیوم روشن نمی‌شود') && textOf(h.markup('prdProgress')).includes('فیدرها حرکت نمی‌کنند'));
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'running', held: 'not a list' })))})`);
+  report('a held that is not a list shows nothing and throws nothing', !/data-held/.test(h.markup('prdProgress')) && h.errors.length === 0, h.errors.map(e => e && e.message).join('|'));
+  // the executor's warning for a pick run, in the progress
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'running', warnings: [{ code: 'advance_after_pick', args: { feeders: '3, 7', count: 2 } }] })))})`);
+  const tw = textOf(h.markup('prdProgress'));
+  report('the executor\'s advance_after_pick warning is worded: the feeders named, no stroke before their first pick, nothing sees a part', (tw.includes('فیدرهای ۳, ۷') || tw.includes('3, 7')) && tw.includes('پیش از اولین برداشتن') && tw.includes('چیزی نیست که ببیند') && tw.includes('دستی جلو ببرید') && !/undefined|NaN|\[object/.test(tw), tw.slice(0, 400));
+  // the warning for a part the previous run left held whose vacuum has been closed since (step 20 review)
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'running', warnings: [{ code: 'previous_run_held', args: { nozzles: '1, 4', run_uid: 'RUN-<b>x</b>' } }] })))})`);
+  const tph = h.markup('prdProgress');
+  const tphText = textOf(tph);
+  const namesNozzles = tphText.includes('روی نازل 1, 4') || tphText.includes('روی نازل ۱, ۴');
+  report('the executor\'s previous_run_held warning is worded: the nozzles and the earlier run named, the vacuum closed since, the part let go where the head stood, look at the machine; the run uid is escaped',
+    namesNozzles && tphText.includes('وکیوم آن نازل‌ها بعد از آن بسته شده') && tphText.includes('همان‌جا که هد ایستاده بود رها شده است') && tphText.includes('با چشم ببینید') && tph.includes('RUN-&lt;b&gt;x&lt;/b&gt;') && !/<b>x<\/b>/.test(tph), tphText);
+  h.off();
+  // the card's own words name both modes and the pump
+  const hc = await fresh();
+  const card = prdCardNoComments;
+  report('the card\'s note names both modes this build runs, says the pump is never switched by the program and that no blow is sent, and says production is not accepted',
+    card.includes('این ساخت دو حالت را اجرا می‌کند') && card.includes('«برداشتن و دور ریختن»') && card.includes('پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند') && card.includes('دمیدن هوا (فوت) فرستاده نمی‌شود') && card.includes('حالت «تولید» را سرور هنوز نمی‌پذیرد') && !card.includes('این ساخت فقط «حرکت هوایی» را اجرا می‌کند'));
+  const nh = hc.page('REFUSAL_CODE_FA.nozzle_holds_part');
+  report('the refusal of a pick start over a part still held says the part stays on the nozzle after a STOP, that nothing was sent, and the two ways to close the vacuum by name (the all-vacuums-off button and the head reset)',
+    typeof nh === 'string' && nh.includes('توقف وکیوم را نمی‌بندد') && nh.includes('چیزی فرستاده نشد') && nh.includes('«همهٔ وکیوم‌ها خاموش»') && nh.includes('«ریست هد»') && nh.includes('با دست بردارید'));
+  report('the refusal of an unbuilt mode names the two modes this build runs', hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('«حرکت هوایی» و «برداشتن و دور ریختن»') && hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('چیزی حرکت نکرد'));
+  hc.off();
+}
+// the confirm of a pick run says what it will do and that the pump is the operator's
+{
+  const h = await fresh();
+  const seen = prdRig(h, { mode: 'pick_to_reject' });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  const cs = confirmsOf(h);
+  report('the confirm of a FIRST pick_to_reject start names the mode, says the feeders are stroked, the vacuum is opened and the parts are dropped at the reject station, and that the pump is NOT switched by the program (the operator starts it); the second is the hand on the E-stop (an air run that went through does not excuse it)',
+    res === true && cs.length === 2 && cs[0].includes('برداشتن و دور ریختن') && cs[0].includes(h.page('PRD_PICK_CONFIRM_FA')) && /پمپ وکیوم را این برنامه روشن نمی‌کند/.test(cs[0]) && /محل دورریز/.test(cs[0]) && cs[1] === h.page('PRD_FIRST_FA') && seen.plan.mode === 'pick_to_reject', cs.map(c => c.slice(0, 200)).join(' || '));
+  h.off();
+  const hd = await fresh();
+  prdRig(hd, { mode: 'pick_to_reject', cycleData: () => ({ body: { cycle: { first_run_done: { air: false, pick_to_reject: true, production: false } } } }) });
+  setConfirm(hd, [true, true]);
+  const resd = await hd.page('prdStart()');
+  report('... once a pick_to_reject run has gone through to its end, one confirm is asked (the pick words stay in it)', resd === true && confirmsOf(hd).length === 1 && confirmsOf(hd)[0].includes(hd.page('PRD_PICK_CONFIRM_FA')));
+  hd.off();
+  const ha = await fresh();
+  prdRig(ha, { firstDone: true, mode: 'air' });
+  setConfirm(ha, [true, true]);
+  await ha.page('prdStart()');
+  report('the confirm of an air start does not carry the pick words', confirmsOf(ha).length === 1 && !confirmsOf(ha)[0].includes(ha.page('PRD_PICK_CONFIRM_FA')));
+  ha.off();
 }
 
 // pause, resume, end

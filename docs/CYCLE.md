@@ -31,8 +31,8 @@ consistent. It is not a plan known to put a part where it should go.**
 
 **A run is started by one route and nothing else.** Step 18 added the executor (below) and `Start-Run`; step 19 added the run routes, so
 `POST /api/run/start` is now the one call of `Start-Run` in the server (a test fails if there is a second), and **nothing starts a run by
-itself: not the server's start, not the tick, not a restart, not a status poll.** The other modes are steps 20 and 21 (`pick_to_reject` and
-`production` answer `run_mode_unavailable`). `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
+itself: not the server's start, not the tick, not a restart, not a status poll.** `pick_to_reject` was built by step 20 (below); the last
+mode, `production`, is step 21's and answers `run_mode_unavailable`. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
 (`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`) and holds the validator and, below the `# === RUN EXECUTOR BEGIN` marker,
 the executor. It has top-level functions only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does
 no I/O. A server that starts reads `run-state.json` once (a run that was going is loaded as `interrupted`) and starts nothing. **The
@@ -325,8 +325,8 @@ refused as `run_plan_body` ("the body is not JSON"), not misread.
 the preflight, writes `run-plan.json` and `run-state.json` atomically, sets `$machineState.run`, sends NOTHING) and then `Step-Run`,
 which `Invoke-MachineTick` calls at its end, after the arrival read-back and the supervision, and which runs ops until one is
 waiting, 5 ms of the tick have passed or 8 ops have run. It never sleeps and never waits on an axis: every wait is a deadline
-(the gantry's arrival read-back, a Z move's busy window, an R turn's busy window) asked again on the next tick. **Only mode `air` is
-built**; `pick_to_reject` and `production` are refused by `Start-Run` with `run_mode_unavailable` until steps 20 and 21.
+(the gantry's arrival read-back, a Z move's busy window, an R turn's busy window) asked again on the next tick. **Modes `air` (step 18)
+and `pick_to_reject` (step 20) are built**; `production` is refused by `Start-Run` with `run_mode_unavailable` until step 21.
 
 ⚠ Residuals, as above, and they are the point of the first run: the E-stop is single-channel and needs a person; no EDM; no guard
 interlock; no controller or drive enforces a travel limit; racking is undetected; the vendor boards acknowledge nothing, so a Z height
@@ -349,6 +349,89 @@ A placement is 15 ops, 17 with an R turn. Every position and depth is a row of t
 executor computes none a second time. **No vacuum is switched, no feeder is stroked, the pump is not touched, no blow is sent**, and
 the cycle never sends `10185q`, `10186k`, `10187q`, `101r`, `10188k` or `1025q`, nor `102w`. Every frame and every ZMC command is a
 server primitive's (`Start-GantryMoveTo`, `Move-NozzleZ`, `Move-NozzleR`), with its own gates.
+
+### The pick_to_reject ops of a placement (plan step 20)
+
+`pick_to_reject` is the first mode that touches a feeder, a vacuum valve and a part. The head goes to the feeder, takes a part, carries
+it to the reject station (抛料位置) and lets it go there: it tests the whole pick half of the cycle, with no part ever going on a board. One nozzle
+at a time (a batch of 4 is four such placements one after the other, and at most one nozzle holds a part at any moment). R is not turned and
+no place point is visited. The ops, in order (`New-RunPickBatchOps`):
+
+| op | what it does |
+|---|---|
+| `feed` (`advance: before_pick`, the default) | `Add-CycleFeederStroke`: the feeder's stroke (the server's own `01<n>k`, `01<n>q`, `01<n>k`, queued by `Add-FeederStroke`; the first frame leaves at once, the other two are the feeder worker's), asked for as the gantry LEAVES for the feeder, with every nozzle believed up |
+| `move` (pick), `wait_gantry` | to the feeder's pick point for this nozzle (`G = X - top_link - off_n`), and the arrival read-back. The stroke falls while the gantry travels |
+| `waitfeed` | until `Test-FeederAtRest` says the feeder has been at rest for `tape_settle_ms`, **measured from the moment the stroke's last frame left this PC** (the feeder worker's `restAt`), never a computed time. Bounded: the stroke's own two gaps plus `feeder_grace_ms` (2 s) after it was asked for, then the fault `feeder_not_at_rest` with the nozzle still up |
+| `vacuum_on` | `Set-NozzleVacuum n $true`, **before the Z move and with no settle** (the vendor opens a vacuum and moves Z at once: `docs/udp-protocol.md` section 10.35). The nozzle is registered as holding BEFORE the frame leaves, so a STOP between the two cannot lose the part |
+| `z_down`, `wait_z`, `dwell`, `z_up`, `wait_z` | to the pick depth (the validator's: the feeder's depth plus the nozzle's tip delta plus the pick bite), the pick dwell (`dwell.pick_ms`, 0 as the vendor has it, so no op), and up. A `z_down` waits (at most `feeder_queue_wait_ms`, 3 s, then `feeder_not_at_rest`) while any stroke is still queued |
+| `hold` | the placement is `held`: a BELIEF (the vacuum was told to open and has not been told to close; nothing senses a part) |
+| `boundary` | a pause is honoured here: every nozzle up, a part held, the vacuum left open through the pause |
+| `move` (reject) | the gantry is told to leave for the reject station for this nozzle (`R - top_link - off_n`) |
+| `feed` (`advance: after_pick`) | the stroke, asked for right after the move to the reject station was issued (step 20 review: it used to come before the boundary, with the head still stopped over the feeder), with the nozzle up and a part held, so the tape advances behind a head that has been told to go. **Margin, not clearance:** the overlap rule's gate (every nozzle up) is what holds, no distance between the nozzle and the pocket is measured, and the first milliseconds of the move are still over the feeder. Open item in `docs/SAFETY-RESIDUALS.md` (2026-10-22, step 20 review) |
+| `wait_gantry` | the arrival read-back at the reject station |
+| `z_down`, `wait_z` | to the drop depth **as taught** (the nozzle's tip delta is not added: the validator refuses a drop whose depth, with or without the delta, exceeds `z_max`) |
+| `vacuum_off`, [`blow_on`, `wait_blow`, `blow_off`] | the part is let go (`Set-NozzleVacuum n $false`, held back while a STOP is pending, below); a blow pair ONLY when `cycle.json` has `blow.enabled` (the server refuses to read that as true until the blow valve's polarity is proven, so nothing can switch it on today), in the vendor's order |
+| `z_up`, `wait_z` | up (waits for an open blow's close) |
+| `record`, `boundary` | the placement is counted (`cycle.place`, `picked: true`, `outcome: test_reject`) and a pause is honoured; `record` faults (`step_exception`) if the nozzle still holds a part |
+
+**The overlap rule (production-cycle plan step 3) at run time.** A feeder stroke and a nozzle inside a feeder must never coincide, and the
+run holds both halves of it: (1) `Add-CycleFeederStroke` refuses to ask for a stroke while ANY nozzle is believed down (the model's `ClearMm`
+of 10 mm, the same as `z_travel_clear_mm`; the fault `feeder_nozzle_down`, nothing sent); (2) a `z_down` waits while a stroke is queued and
+the server's own `Move-NozzleZ` refuses a Z down under one; (3) `waitfeed` holds every descent back until the feeder has been at rest for
+its settle time. A batch's preflight, which runs before the batch's first op as well as between batches, refuses a nozzle that is not up
+(`nozzle_not_up`), a stroke still queued (`feeder_busy`) and a gantry board that restarted (`gantry_board_restarted`), all before any
+`feed` op. A stroke is not asked for if this PC has no live port on the gantry board's subnet (`gantry_unreachable`: a datagram to a
+subnet with no live port is lost without an error). The simulator watches the PHYSICAL state for it, not the server's belief: a stroke
+started while a nozzle was inside the feeder, a nozzle that went into a stroking feeder, and a descent before the settle has run out.
+
+**A STOP.** A STOP leaves the vacuum as it was told to be: the stop core closes no vacuum valve, so a nozzle that holds a part keeps holding
+it, and the status, the checkpoint and `run.end` NAME the held nozzles (`held`); the page says so in words. The executor adds one thing: a
+`vacuum_off` is held back (nothing sent) while a STOP is pending, so a part is not let go between the door accepting the stop and the tick
+carrying it out (found by the sweep: it dropped a held part at the reject station). The server's own `Send-VacuumFrame` refuses an OPEN under a
+stop and lets a CLOSE go, which is why this is the executor's decision. A stop mid-stroke leaves the feeder at rest: the stop core sends the
+rest frame `01<n>k` to every feeder with queued frames and halts the worker (the vendor's `k` is the rest state for now, hamed 2026-10-21), and
+`restAt` is not set for a cut stroke. A stop mid-blow closes the pair (the stop core's own blow closing). The stop core does not update the
+`valves` belief of a closed blow (it was so before this step; recorded in `docs/SAFETY-RESIDUALS.md`).
+
+**Start checks** are the plan check's, now in force for this mode (`reject_not_taught`, `feeder_depth_unknown`, `feeder_kind_unknown`,
+`gantry_board_restarted`, `gantry_board_silent`, ...), plus the warning `pump_not_commanded` that `Test-RunPlan` already raises: **the pump is
+never switched by the cycle** (the operator starts it before the run; the vendor's own two buttons send `10188q` and `10188k` for the same thing, so its polarity
+is unproven), and **no blow is sent by default**. The run's own warning `advance_after_pick` is raised when a feeder of the plan advances
+after its pick: the run does not stroke it before its first pick, so the first part is the one the tape already presents, which nothing sees.
+
+**A pick start does not go ahead over a part the machine may still hold** (step 20 review; the refusal `nozzle_holds_part`, nothing sent, no file
+and no run touched). A STOP closes no vacuum, so a run a STOP ended (or a restart interrupted, or an operator abandoned while paused) can leave a part on
+a nozzle with its vacuum open, and a new run would press that part into a feeder pocket or let it go where it does not expect it. `Start-Run` asks
+`Get-RunPickStartView` for three lists, from the previous run's `held` list, the plan's nozzles and **the server's belief of each valve**
+(`$machineState.valves`, which `Send-VacuumFrame` moves when a frame left this PC): `held_open` (a nozzle the previous run held whose vacuum is still believed
+open), `plan_open` (a nozzle of this plan whose vacuum is believed open that the previous run does not name: opened by hand, or left open) and `released`
+(a nozzle the previous run held whose vacuum has been closed since). A non-empty `held_open` or `plan_open` refuses the start; the words name the
+nozzles, the previous run and why (a STOP closes no vacuum). **The two ways out are the two ways to close the vacuum:** the page's vacuum buttons (the
+per-nozzle valve, or all vacuums off) and a head reset (`Invoke-HeadInit` sends `00<n>q` to every nozzle, and its belief now follows each frame that
+left, as `Send-VacuumFrame`'s does: before the review a paused run was resumable over a part that a head reset had let go). Either way the part is let go
+where the head stood, so a start that goes ahead over a `released` nozzle carries the warning `previous_run_held` (`args: nozzles, run_uid`) and the page
+says to look at the machine. **A restart carries the belief:** `Initialize-RunState` believes the vacuum of each nozzle the checkpoint names as held
+OPEN again (in memory; nothing is sent or read), because the head board keeps its outputs when this PC restarts and the server's own belief starts at
+'closed'. An AIR start is not refused (it sends no vacuum frame), and it replaces the previous run's held record; the valve belief it leaves behind still
+stops a pick start over the same nozzle (`plan_open`). A vacuum open on a nozzle the plan does not use is not this plan's concern.
+
+**The end of a run.** A pick-mode run that COMPLETES switches the lower camera lamp off (`Set-Lamp 'lower' $false`, `10190k` to the gantry board;
+`Set-RunLowerLampOff`, the only caller of `Set-Lamp`, called only from `Complete-Run`); `run.end` says `lamp_off: sent`, `refused` or `skipped_stop`. An OFF is never
+refused by the STOP gate itself, so the executor asks the gate first (step 20 review): a STOP the second door has accepted and the tick has not yet carried out
+(the run completed in that same step) means the OFF would follow the stop's own frames, so nothing is sent and `lamp_off` is `skipped_stop` (the lamp stays as it
+was, on). A refusal (no live port on the gantry board's subnet, or the datagram did not leave) is `refused` and does not fail the run (a lamp is not a safety device),
+a stopped run sends nothing after its stop, and an air run sends no gantry-board frame at all. `lamp_off` is in the `run.end` event only: the checkpoint and the status do not carry it. A run that completes has dropped every part, so it ends with no nozzle holding one.
+
+**What is a belief, in this mode.** A vacuum is a command; `held` means the vacuum was told to open and has not been told to close (and with
+no pump command there may be no vacuum at all). A feeder ADVANCED is a belief; the one fact is the moment the stroke's last frame left this PC.
+A Z height is a belief, and the drop depth is the depth as taught, not a measured one. The status labels these (`beliefs.vacuum:
+commanded`, `beliefs.feeders: commanded`; an air run keeps `not_switched` / `not_stroked`).
+
+⚠ Residuals, unchanged and the point of the first pick run: the E-stop is single-channel and needs a person (and it is the only stop known to
+reach all three controllers); no external device monitoring (EDM); no guard interlock; no controller or drive enforces a travel limit; racking
+(Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a feeder stroke, a vacuum, a held part and a Z height are beliefs; and the
+effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down, over a feeder, holding a part. **The first real pick run
+happens only with hamed present and a hand on the E-stop, with the pump started by him.**
 
 ### The preflight and the watch
 
@@ -381,9 +464,11 @@ A fault is `Invoke-Stop` with the cause `cycle_fault` and the code in the reason
 (`Get-RunFaultCodes`): `not_armed`, `gantry_not_enabled`, `datum_lost`, `datum_changed`, `axes_not_idle`, `gantry_busy`,
 `nozzle_not_up`, `nozzle_unhomed`, `zmc_silent`, `head_unreachable`, `head_rebooted`, `gantry_board_silent`,
 `gantry_board_restarted`, `op_refused`, `zmc_move_refused`, `zmc_not_answering`, `gantry_off_target`, `gantry_unconfirmed`,
-`frame_not_sent`, `limit_token`, `r_changed`, `step_exception`; refusals of `Start-Run`/`Resume-Run`: `run_active`,
+`frame_not_sent`, `limit_token`, `r_changed`, `step_exception`, and the five of the pick modes (step 20: `feeder_busy`, `feeder_nozzle_down`,
+`feeder_not_at_rest`, `gantry_unreachable`, `vacuum_changed`, below); refusals of `Start-Run`/`Resume-Run`: `run_active`,
 `run_check_failed`, `run_check_stopped`, `run_mode_unavailable`, `run_not_active`, `run_not_resumable`, `run_files_unavailable`,
-`run_state_unreadable`, `run_files_changed` (a resume only: see "Pause and resume"), `stop_pending`, `stop_halted`. A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
+`run_state_unreadable`, `run_files_changed` (a resume only: see "Pause and resume"), `stop_pending`, `stop_halted`, and, of `Start-Run` alone in a pick mode
+(step 20 review), `nozzle_holds_part` (above). A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
 stop's cause as the run's code (`software_stop`, `sentinel_stop`, `axis_alarm`, `zmc_lost`, `zmc_not_answering`, `zmc_restarted`).
 
 The stop core's stage 0 calls `Stop-ActiveRun`, which only marks the run `stopped` in memory, ahead of the first board frame; the
@@ -426,15 +511,17 @@ one write the run itself makes to `cycle.json`, `first_run_done` at the end of a
   and never stops the run.
 - The status block `{uid, mode, state, why {code, msg}, total, done, batch {k, n}, board {k, n}, current {ref, nozzle, feeder, op}, beliefs,
   warnings, ms_per_part, r_open, pause_each, pause_requested, pause_reason, paused_for, presence {enabled, limit_ms, silent_ms},
-  ops_issued}` is built from memory with no ZMC call, and is in `/api/status`. `pause_requested` is true only while the run is running or
+  ops_issued, held}` is built from memory with no ZMC call, and is in `/api/status`. `held` (step 20) is the list of nozzles the run believes a part is
+  on, each `{nozzle, ref, feeder, state}` with `state` `picking` (the vacuum was told to open, the nozzle is not yet back up) or `held`; empty in air mode. `pause_requested` is true only while the run is running or
   pausing (a finished run has no pause pending, and `Complete-Run` clears the request); `pause_reason` is the default again once a pause is over;
   `presence.silent_ms` is worked out only while the run is running (null otherwise), and the page does not draw it. `/api/run/status` carries the same
-  block and, beside it, `modes_built`, the modes this build starts (`Get-RunModesBuilt`: `air`), so the page can grey out the others before it moves anything.
+  block and, beside it, `modes_built`, the modes this build starts (`Get-RunModesBuilt`: `air` and `pick_to_reject`), so the page can grey out the others before it moves anything.
   While a run holds the machine a status poll no longer takes the full hardware sync (the tick's supervision does, once a second).
 - Events: `run.start`, `run.paused`, `run.resumed`, `run.end` (`completed`, `cancelled`, `stopped` or `interrupted`) and
   `cycle.place`; none per tick. See `docs/JOURNAL.md`.
 - A restart: `Initialize-RunState` loads a run that was running, pausing or paused as `interrupted` (`server_restarted`), writes that
-  back once and sends nothing; a run that had ended is loaded as it ended.
+  back once and sends nothing; a run that had ended is loaded as it ended. Its checkpoint's `held` nozzles are loaded back, and the vacuum of each is
+  believed OPEN again (step 20 review; in memory, nothing sent), so a pick start is refused over them until their vacuum has been closed.
 - A `run-state.json` that is there and cannot be read is loaded as an interrupted run of no identity (`state_unreadable`) and is NOT
   overwritten at load. Its bytes are also kept, once, under a name of their own (`run-state.json.unreadable-<first 12 hex digits of
   their sha256>`, by `Save-UnreadableDataCopy` in the server), because the file is rewritten later and `.bak` holds one generation
@@ -443,21 +530,34 @@ one write the run itself makes to `cycle.json`, `first_run_done` at the end of a
   run carries the warning `r_unknown`, because whether a nozzle was left turned is not known.
 - The executor's own warnings (in the status block's `warnings`, after the plan check's): `air_no_clearance` (a depth with no air under
   hover, skipped), `air_hover_low` (`hover_mm` under 1.0 mm: a nozzle that would stop that close to the surface on a belief of its
-  height), `r_not_returned` (the previous run left a nozzle turned) and `r_unknown` (above).
+  height), `r_not_returned` (the previous run left a nozzle turned), `r_unknown` (above) and, in a pick mode (step 20),
+  `advance_after_pick` (a feeder of the plan advances AFTER its pick, so the run does not stroke it before its first pick: the first
+  part is whatever the tape already presents, and nothing sees a part) and `previous_run_held` (the run before this one left a part held on a
+  nozzle whose vacuum has been closed since, by hand or by a head reset: the part was let go where the head stood; see "A pick start does not go ahead
+  over a part the machine may still hold").
 - The two files are written plan first, then state. A state file that cannot be written after the plan was leaves `run-plan.json`
   beside the PREVIOUS run's checkpoint; both carry the run's uid and the plan's sha256, so a reader can see they do not pair, and the
   run is refused (`run_files_unavailable`). The other order could leave a checkpoint that says `running` for a run that never started.
 
-### The simulator and its tests (steps 18 and 19)
+### The simulator and its tests (steps 18, 19 and 20)
 
 `scripts/sim/machine_sim.ps1` swaps the server's I/O functions for a model of the three controllers and the world and WATCHES THE
 PHYSICAL STATE, never the server's belief: drag, a crash into the board, a nozzle lower than hover in air mode, a Z move while the gantry
-moves, a command after a stop, a solenoid left on, an end-stop, Y2 moving alone, and the forbidden frames. It is the AUTHOR'S model,
+moves, a command after a stop, a solenoid left on, an end-stop, Y2 moving alone, and the forbidden frames. Step 20 gave it PARTS (a feeder
+presents one after a stroke; a nozzle with its vacuum open and its tip at the part's depth takes it; a part let go over the bin is in the bin and
+anywhere else is lost) and four more monitors of the physical state: a stroke started while a nozzle was inside the feeder, a nozzle that went
+into a stroking feeder, a descent before the stroke's settle had run out, and a part dropped off the bin. The feeder worker is emulated by a copy of
+its own loop body (`Invoke-SimFeederPass`) on the model's clock; `scripts/test_feeder_stop.ps1` and `scripts/test_event_log.ps1` run the real
+worker. It is the AUTHOR'S model,
 built from the same reading of the documents as the server: a green run says the executor does what it is written to do against that
 model, and measures nothing about the machine. The real server functions, the real tick, the real stop core and the second door's own
 functions run on the model's clock; no socket is opened and no address contacted.
 
-- `pwsh scripts/test_cycle_sim.ps1`: the files (the executor names no sender, no socket, no sleep and none of the forbidden frames;
+- `pwsh scripts/test_cycle_sim.ps1`: the files (the executor names no sender, no socket, no sleep, no pump and none of the forbidden frames;
+  from step 20 it reaches hardware through exactly nine server primitives, each from the call sites the test pins - `Set-NozzleVacuum` twice
+  and only in `Invoke-RunOp`, the blow pair once each there, `Add-FeederStroke` only in `Add-CycleFeederStroke`, which is called only in
+  `Invoke-RunOp`, `Set-Lamp` only in `Set-RunLowerLampOff` with `'lower' $false`, which is called only in `Complete-Run` - and a reading of the
+  server's own call graph agrees: the server functions the executor calls that can reach a board or the ZMC are the nine and `Test-AxesIdle`;
   the simulator is UTF-8 with a BOM and LF and its C# is C# 5); each monitor shown to fire; a full 2 x 6 run (also with the head's
   `z,<p>,s` reports on) completing with no drag, no crash, nothing closer than hover, 8 ops at most per tick, net R zero; the per-tick bound proven on thirty synthetic ops that finish at once
   (8 per tick, and 2 per tick when each op costs 3 ms of the 5 ms budget, which the real plan's waits never reach); each of 18
@@ -487,6 +587,31 @@ functions run on the model's clock; no socket is opened and no address contacted
   written out by `Start-Run`; the unreadable checkpoint end to end; the hover warning; the state file that cannot be written; and that
   the server calls `Initialize-RunState` before its request loop. The sweeps fail (they do not skip) when a STOP is lost before the
   last placement's record, or when an inside-a-primitive point is never reached.
+- `pwsh scripts/test_cycle_pick.ps1` (step 20, 283 checks, about 40 s): the op list of a placement exactly (before-pick and after-pick feeders, a dwell, a
+  blow); a full 4-part `pick_to_reject` run in which every picked part ends in the bin (the model's truth) and no feeder is left in `q`, the
+  stroke frames fall while the gantry travels and never while a nozzle is believed or physically inside the feeder, no descent comes before the
+  stroke's last frame plus the settle (asserted at the frame the head board is sent), the vacuum opens before Z with nothing between, the depth is
+  the feeder's depth plus the tip delta plus the bite (measured on the model's lift), the drop is at the taught depth with the vacuum closed
+  there, R is never turned, the pump is never switched, no forbidden frame is sent, the lamp is switched off once at the end, and the journal and
+  the checkpoint agree; longer intervals, a dwell; the after-pick feeder and a tape with no part on it; the blow (injected through the plan's
+  facts, because `blow.enabled` is refused on read); the overlap rule at run time and a feeder worker that does not send; the starts that are
+  refused; air mode unchanged (no vacuum, feeder or lamp frame; a pick op meeting an air run faults it with nothing sent); a pause with a part
+  held, a resume, and `vacuum_changed`; a record op that meets a nozzle believed to hold a part (it faults and counts nothing); an exception
+  in the send path after a vacuum frame left (the nozzle is already named held, in the run, the checkpoint and the `run.end` event); a STOP in the
+  middle of a stroke (after its first frame, its `q`, its last `k`) and of a blow. The review round added: the held ledger at every point it changes
+  (`picking`, `held`, gone), in the run and in the checkpoint file, with the server's valve belief and the model's valve beside it; `Get-RunPickStartView`
+  unit by unit; the start refused over a part left by an abandoned run, by a STOP, by a restart (`Initialize-RunState`) and over a plan nozzle opened by
+  hand, each with nothing sent and no file touched, and the two ways out; an air start not refused; a head reset while a run is paused with a part held
+  (the belief moves, the resume is refused `vacuum_changed`, and a `00<n>q` that did not leave changes nothing); the air guard over all nine pick op kinds
+  and the list of them against the ops a pick run builds; `pause_each` pausing exactly twice in a run of three and never with a part held;
+  `Test-RunSettled` reading the feeder queue; the pause's own 3 s bound; the lamp `refused` and `skipped_stop`; and a vacuum or blow frame that does not
+  leave this PC (`001k`, `001q`, `0013k`, `0013q`).
+- `pwsh scripts/test_cycle_pick_sweeps.ps1` (step 20, 110 checks, about 100 s): a STOP at every point of a 40-op pick run: the second door
+  after every op with `106r` ignored and with it freezing the lifts, the operator's route between ticks (`-Stride`), inside the ZMC's calls, after
+  every head and gantry datagram (the feeder worker's included). Each must end the run stopped (or completed at its very end) with the board
+  frames before `RAPIDSTOP(2)`, nothing after the stop, every feeder at rest and every blow valve closed, a consistent checkpoint, **the held
+  nozzles exactly those the dry run's ops say** (worked out from the ops, not from the executor) agreeing with the model's valves, no part lost,
+  and no vacuum-closing frame and no lower-lamp frame after the first stop frame. How many left a nozzle down or a part on a nozzle is printed, not asserted: it is the residual.
 - `pwsh scripts/test_cycle_http.ps1` (step 19): the server's REAL main request loop on a real `HttpListener` on a private loopback port
   (18771), with the real route handlers, stop core, second-door functions and executor on the simulator's clock, and a client in a runspace
   of its own: nothing starts by itself; start, pause, resume and the end over HTTP; the busy allowlist while running, pausing and paused
@@ -697,11 +822,56 @@ happens only with hamed present and a hand on the E-stop.**
   `webui-server.ps1` and runs it on a real listener with a client in a runspace, so a change to the order of the loop's checks fails it; the
   ZMC and the boards are the simulator's.
 
+### Step 20, and why
+
+- **One nozzle at a time.** The plan's ops are per placement and the vendor's pick is a burst of up to twelve frames; this build picks, carries and
+  drops one part per placement, so at most one nozzle holds a part and the overlap rule has one nozzle to reason about. The batch size still groups
+  the pause (a pause is honoured after a placement; batches are the page's grouping and the preflight's unit). A faster pick (several nozzles per
+  feeder visit, the vendor's burst) is a decision for after the first real pick run, not something to inherit.
+- **The tests are two new files, not additions to `scripts/test_cycle_sim.ps1`**, which already takes several minutes of the runner's 300 s:
+  `scripts/test_cycle_pick.ps1` (functional, about 30 s) and `scripts/test_cycle_pick_sweeps.ps1` (the STOP sweep, about 100 s). `scripts/test_cycle_sim.ps1`
+  was reshaped where it was false by design (below). Every test the plan lists is in the two files, and the plan's "STOP at every k" is the second.
+- **Checks reshaped, none weakened.** `scripts/test_cycle_sim.ps1` said the executor calls no vacuum, blow, feeder or lamp function and reaches
+  hardware through exactly four primitives; that is false by design now. It says instead that it reaches hardware through exactly nine, that each
+  is called from the call sites it names and no other, that nothing it calls names the pump, and that a reading of the server's call graph
+  finds the nine and `Test-AxesIdle` and nothing else (all stricter than the denied list they replace, which named five functions). The residual
+  comment list grew by three functions, and `10188q` joined the frames the executor's code may not contain. The "modes this build does not run" test
+  lost `pick_to_reject` and gained a test that it starts; `scripts/test_cycle_http.ps1` and `scripts/test_run_page.mjs` expect `modes_built` to be
+  `air,pick_to_reject`; the page test pinned four executor warnings and now pins six (`advance_after_pick`, and the review's `previous_run_held`).
+- **`vacuum_off` is held back while a STOP is pending.** Not in the plan; found by the sweep: between the instant the second door accepts a STOP and the
+  tick that carries it out, a `vacuum_off` op could run and drop a held part at the reject station. The plan says a stop leaves the vacuum as it is;
+  the server's `Send-VacuumFrame` refuses an OPEN under a stop but lets a CLOSE go (a stop must be able to close things), so the executor decides it.
+- **The drop depth is the depth as taught.** The tip delta is not added (the plan says "the drop depth"); the plan check refuses a station whose
+  depth exceeds `z_max` with or without the delta.
+- **`advance_after_pick` is a new warning.** A feeder of the plan whose `advance` is `after_pick` is not stroked before its first pick, so the first
+  part is the one the tape already presents; the run cannot see it and says so.
+- **A pick start is refused over a part the machine may still hold, and a head reset moves the vacuum belief (step 20 review).** Not in the plan. The plan
+  says a stop leaves the vacuum as it is and leaves the part held; nothing said what the NEXT run does about it. It would have gone on to press that part
+  into a pocket. The refusal `nozzle_holds_part` and its two ways out are above; the head reset's belief was a bug of the vacuum bookkeeping that the refusal
+  and the resume's watch both read. Belief only: the board is never asked.
+- **The after-pick stroke follows the move to the reject station (step 20 review).** It used to be asked for with the head still stopped over the feeder.
+  Margin, not clearance: no distance is measured.
+- **The lamp is switched off only by a run that completed, and only in a pick mode.** The plan says "at the end of a run"; an air run sends no
+  gantry-board frame (its frames list is pinned by the tests), and a run a stop ended sends nothing after the stop.
+- **The blow cannot be enabled, so it is not run.** The blow valve's polarity is unproven; the server refuses to read `blow.enabled: true`. The blow
+  ops are built and tested (through the plan's facts, which is the only way in) and never reachable from a file or a route. The cycle sends no
+  `10<t>Q`: the blow time is the host-side gap of the pair only, and the board's copy of it is not set.
+- **The stop core does not update the `valves` belief of a blow pair it closes** (pre-existing; `webui-server.ps1` is not touched here). The test
+  prints it as a note and does not assert it. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-10-22, plan step 20).
+
 ## Not built
 
-- The other two modes (steps 20 and 21): `pick_to_reject` and `production` answer `run_mode_unavailable` at the start, and the page greys
-  them out. Resuming a stopped or interrupted run is step 21's. Step 19's routes start the air mode, which has been run on the machine
-  simulator only: no run has ever been made on the machine, and **the first one is made only with hamed present and a hand on the E-stop.**
+- The last mode (step 21): `production` answers `run_mode_unavailable` at the start, and the page greys it out. Resuming a stopped or
+  interrupted run, and deciding where a held part goes after a stop, is step 21's. The routes start the air and `pick_to_reject` modes, which have
+  been run on the machine simulator only: no run has ever been made on the machine, and **the first one is made only with hamed present and a hand
+  on the E-stop, and with the vacuum pump started by him (the cycle never switches it).**
+- The blow in a run: unreachable (the polarity is unproven), tested only through the plan's facts. The board's copy of the blow time (`10<t>Q`) is
+  never sent by a run.
+- A way to say «the nozzles are empty» that is not closing the vacuum (step 21's button). Until then a part is let go by closing its vacuum, and the
+  warning `previous_run_held` is the only record that it was. A checkpoint that cannot be read says nothing about held parts (`state_unreadable`
+  loads as a run with no held list), and a vacuum closed by hand is a part let go wherever the head stood.
+- Anything that senses a pick: a part, a vacuum, a feeder that advanced. `held` and `picked` say what was COMMANDED. A run that picks a part
+  nothing can see is a run that may carry nothing to the reject station, and says `test_reject` all the same.
 - A liveness check of the gantry board that is more than the server's hearing of it. The check cannot say whether the vendor gantry
   board is answering: it acknowledges nothing. What it reads is what the SERVER heard (a second announcement, a position stream gone
   quiet); a board never heard this session is not flagged. Step 18's preflight and watch use exactly that.

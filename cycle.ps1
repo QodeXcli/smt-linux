@@ -978,13 +978,38 @@ function ConvertFrom-RunPlanText([string]$text) {
 # to a temporary folder on a quiet disk, so the tests cannot show it. The second stop door has its own thread, so a STOP is not
 # delayed by it.
 #
-# AIR MODE ONLY. This step builds mode 'air': for each placement the head goes to the feeder's pick point, lowers the nozzle to HOVER above
-# the depth it would pick at and raises it, turns R by the part's angle relative to the pocket's while it travels to the part's place
-# point, lowers to HOVER above the depth it would place at and raises, and turns R back, and nothing is picked: NO vacuum is switched
-# and NO feeder stroke is made, in this mode or by any function of this section. 'pick_to_reject' and 'production' are refused by
-# Start-Run (run_mode_unavailable) until steps 20 and 21 build their ops. Nothing here switches the pump, and nothing here sends a
-# blow. The cycle NEVER sends 10185q, 10186k, 10187q, 101r, 10188k or 1025q (the vendor's cycle-start frames, the pump's on/off pair and a
-# camera lamp), and never 102w, which hangs the head board; the vendor's cycle is not replayed. The hover height is cycle.json's hover_mm.
+# TWO MODES, AIR (step 18) AND PICK_TO_REJECT (step 20, 2026-10-22).
+#
+# AIR MODE: for each placement the head goes to the feeder's pick point, lowers the nozzle to HOVER above the depth it would pick at and
+# raises it, turns R by the part's angle relative to the pocket's while it travels to the part's place point, lowers to HOVER above the
+# depth it would place at and raises, and turns R back, and nothing is picked: in AIR mode NO vacuum is switched, NO feeder stroke is
+# made and NO frame of any kind goes to the gantry board, by no op of that mode and by no function it reaches (the pick ops below refuse
+# to run in an air run: step_exception). The hover height is cycle.json's hover_mm.
+#
+# PICK_TO_REJECT MODE: for each placement the head picks the part and carries it to the reject station and drops it there, and never goes
+# to the board (a part is not placed: this is the test of the pick half of the cycle). In order: the feeder is stroked as the gantry
+# LEAVES for it (feeders.json advance 'before_pick'; a feeder whose advance is 'after_pick' is stroked once the part is picked, its nozzle is
+# up and the gantry has been told to leave for the reject station), the head goes to the pick point, waits until the feeder has been at rest for its tape_settle_ms - measured from the
+# moment the stroke's last frame LEFT this PC (Test-FeederAtRest), never a computed time -, opens the nozzle's vacuum (no settle: the
+# vendor opens a vacuum and moves Z at once, docs/udp-protocol.md section 10.35), lowers the nozzle to the pick depth (the validator's:
+# the feeder's depth plus the nozzle's tip delta plus the pick bite), raises it, and the placement is 'held' (a belief: nothing senses a
+# vacuum). Then the head goes to the reject station (the nozzle's own gantry point, R - top_link - off_n), lowers to the drop depth as
+# taught, closes the vacuum, sends a blow pair ONLY if cycle.json's blow.enabled (which the server refuses to read as true until the blow
+# valve's polarity is proven, so no file and no route can switch it on), raises, and counts the placement with the outcome 'test_reject'.
+# R is not turned in this mode. 'production' is refused by Start-Run (run_mode_unavailable) until step 21 builds its place ops.
+# The pump is NEVER switched by the cycle (the pump_not_commanded warning says so: the operator starts it, and no part is held without
+# it), and no blow is sent by default. The vacuum is switched by Invoke-RunOp's vacuum_on and vacuum_off ops and by nothing else; a feeder
+# stroke only by Add-CycleFeederStroke (which Invoke-RunOp's feed op calls and which is the one caller of Add-FeederStroke), a blow pair
+# only by Invoke-RunOp's blow_on and blow_off ops, and the lower camera lamp (OFF only) only by Complete-Run, at the end of a pick-mode
+# run that completed; scripts/test_cycle_sim.ps1 pins those call sites.
+# The cycle NEVER sends 10185q, 10186k, 10187q, 101r, 10188k or 1025q (the vendor's cycle-start frames, the pump's on/off pair and a
+# camera lamp), and never 102w, which hangs the head board; the vendor's cycle is not replayed.
+#
+# THE OVERLAP RULE AT RUN TIME (production-cycle plan step 3). No feeder is stroked while a nozzle is believed down (Add-CycleFeederStroke
+# refuses: the fault feeder_nozzle_down, with nothing sent), no nozzle is lowered while a stroke is queued (the z_down op waits for the
+# queue to drain, and Move-NozzleZ refuses a Z down under one), and no descent begins before the feeder has been at rest for its settle
+# time (waitfeed). A stroke is the server's own k, q, k to the gantry board, queued by Add-FeederStroke; its first frame leaves at once
+# and the other two are sent by the feeder worker, so the stroke falls while the gantry travels.
 #
 # THE GEOMETRY IS THE VALIDATOR'S. Every gantry point and depth is a row of the check's own answer (summary.positions_all, asked for with
 # keep_all_positions): the executor computes none of them a second time, so what a run commands is what Test-RunPlanAgainst computed and
@@ -997,6 +1022,10 @@ function ConvertFrom-RunPlanText([string]$text) {
 # has no home and reports nothing), so a turn is a command and the run turns every nozzle back by the steps it turned it, leaving the
 # net R of a placement at zero; the steps not yet turned back are the checkpoint's r_open. Arrival is the ZMC's idle flag plus its
 # counters on target - there is no encoder - so it says where the controller thinks the axes are, and nothing about the carriage.
+# A VACUUM is a command too, and so is a part HELD: the head board acknowledges nothing and no sensor reads the vacuum, so 'held' (the
+# run's held list, in the status and the checkpoint) means 'the nozzle's vacuum was told to open, and has not been told to close since' -
+# a part may or may not be on the nozzle, and with no pump command there may be no vacuum at all. A FEEDER ADVANCED is a belief; the one
+# fact is the moment its last frame left this PC (the feeder worker's restAt), which is what waitfeed measures from.
 #
 # STOPPING. A stop is the server's one stop core (Invoke-Stop): its stage 0 calls Stop-ActiveRun, which only marks the run stopped in memory
 # (no file, no journal, no ZMC call - it comes ahead of the first board frame), and nothing new is issued after that. The file and the
@@ -1008,9 +1037,14 @@ function ConvertFrom-RunPlanText([string]$text) {
 # Invoke-Stop with the cause cycle_fault and the fault's code. The machine is disarmed and its datum forgotten by every stop, so a stopped run does not resume itself, and a restart
 # loads it as 'interrupted'. Resuming a STOPPED or INTERRUPTED run (it must first undo r_open, and in the pick modes decide where a held
 # part goes) is step 21's; this step resumes a run that was PAUSED, and nothing else.
+# A STOP DOES NOT DROP A HELD PART. The stop core halts the feeders and sends their rest frames, closes a blow pair that is open (the vendor's
+# closing frame), and sends the board stop frames; it does NOT close a vacuum valve, so a nozzle that holds a part keeps holding it and
+# the status, the checkpoint and run.end name the held nozzles (held), and the page says so in words. The vacuum is left as it was told
+# to be, and a nozzle may be left down as well (the effect of 106r on a Z lift is unproven). Step 21 owns what happens to those parts.
 #
 # PAUSE. Honoured at the next boundary - after a placement's pick or place, with every plan nozzle up and past its busy window, the gantry
-# idle and unawaited, no feeder stroke queued and no blow open. The WDOG and the datum are kept, so a resume does not re-home. While a run
+# idle and unawaited, no feeder stroke queued and no blow open; a nozzle that holds a part keeps its vacuum open through the pause (held).
+# The WDOG and the datum are kept, so a resume does not re-home. While a run
 # is running or pausing, the server's busy allowlist (webui-server.ps1: Get-RunBusyRefusal, step 19) refuses every manual route but a STOP,
 # a disarm, the status and run routes and the read-only reads, with the code run_busy; while it is PAUSED everything is allowed. Resume
 # runs the preflight and the watch again, and the next op is
@@ -1018,8 +1052,9 @@ function ConvertFrom-RunPlanText([string]$text) {
 # the run was paused, and a resume refuses what it can see: a nozzle no longer up, a datum of another frame, a board that restarted,
 # a LIMIT the gantry board reported at any time since the run started (limit_token: after a limit, the ZMC's counters and the datum are
 # no longer to be trusted, and no controller or drive enforces a limit), and a plan nozzle whose R is not where the run left it
-# (r_changed: R is open loop and the run works in relative steps, so a nozzle turned by hand would be placed at the wrong angle). The
-# run then stays paused: the operator puts the machine back, or abandons the run and starts another.
+# (r_changed: R is open loop and the run works in relative steps, so a nozzle turned by hand would be placed at the wrong angle), and in a
+# pick mode a held nozzle whose vacuum is no longer believed open (vacuum_changed: something other than the run closed it, so the run's
+# held list is no longer true). The run then stays paused: the operator puts the machine back, or abandons the run and starts another.
 #
 # CONSOLE PRESENCE (hamed's decision, default on: cycle.json console_presence_pause). While a run is RUNNING, the console must be heard:
 # the server stamps every /api/status (and /api/run/status) request when it is queued ($script:consolePollMs, Add-WaitingRequest), and
@@ -1046,13 +1081,18 @@ function ConvertFrom-RunPlanText([string]$text) {
 # them); r_steps_per_deg is the server's assumption for an R turn (Move-NozzleR, /api/nozzle/rotate-deg); hover_floor_mm is the hover
 # height under which an 'air' visit is a touch (air_hover_low, a warning); hold_ms is how long an op is held back by a STOP being
 # carried out before the run is faulted for it; console_lost_ms is how long the console may go unheard while a run is running before
-# the run is paused (hamed's decision: 10 s).
+# the run is paused (hamed's decision: 10 s); feeder_grace_ms is how long beyond its own two intervals a feeder stroke may take to finish
+# (the worker's last frame leaving this PC) before the run is faulted for it (feeder_not_at_rest), and feeder_queue_wait_ms is how long a
+# Z down waits for a stroke that is still queued (step 20).
 function Get-RunExecLimits {
-    return @{ step_budget_ms = 5.0; max_ops_per_step = 8; r_steps_per_deg = 17.778; hover_floor_mm = 1.0; hold_ms = 2000.0; console_lost_ms = 10000.0 }
+    return @{ step_budget_ms = 5.0; max_ops_per_step = 8; r_steps_per_deg = 17.778; hover_floor_mm = 1.0; hold_ms = 2000.0; console_lost_ms = 10000.0; feeder_grace_ms = 2000.0; feeder_queue_wait_ms = 3000.0 }
 }
 
-# The modes this build runs (steps 20 and 21 add the others).
-function Get-RunModesBuilt { return @('air') }
+# The modes this build runs (step 21 adds production). Air (step 18) and pick_to_reject (step 20).
+function Get-RunModesBuilt { return @('air', 'pick_to_reject') }
+
+# The op kinds only a pick mode runs (step 20): an air run that meets one is faulted (step_exception) before it sends anything.
+function Get-RunPickOpKinds { return @('feed', 'waitfeed', 'vacuum_on', 'vacuum_off', 'hold', 'dwell', 'blow_on', 'wait_blow', 'blow_off') }
 
 # Every state a run can be in. running, pausing and paused hold the machine; stopped, completed, cancelled and interrupted do not.
 function Get-RunStates { return @('running', 'pausing', 'paused', 'stopped', 'completed', 'cancelled', 'interrupted') }
@@ -1065,17 +1105,25 @@ function Test-RunStateActive([string]$state) {
 # Every code the executor puts in a run's why (a fault it stopped the machine for) or in a refusal of Start-Run or Resume-Run. A stop
 # that something else carried out (an operator STOP, the supervision's alarm stop, a ZMC lost) has the stop's own cause as its code.
 # A run PAUSED because the console was not heard has the code console_lost as its why until it is resumed (step 19).
+# The codes the pick modes add (step 20): feeder_busy (a feeder stroke is still queued at a preflight: at the start, a resume or a batch),
+# feeder_nozzle_down (a stroke was asked for while a nozzle is believed down: the overlap rule; nothing was sent), feeder_not_at_rest (a
+# stroke did not finish, or its frames were still queued, within its two intervals plus feeder_grace_ms, or a Z down waited longer than
+# feeder_queue_wait_ms for the queue), gantry_unreachable (this PC has no live port on the gantry board's network when a stroke was asked
+# for; nothing was sent) and vacuum_changed (a nozzle the run holds a part on no longer has its vacuum believed open: something other
+# than the run closed it). nozzle_holds_part is a REFUSAL of Start-Run alone (step 20 review): a pick-mode start is refused while a nozzle
+# the previous run left holding a part, or a nozzle of the plan, has its vacuum believed open (Get-RunPickStartView).
 function Get-RunFaultCodes {
     return [ordered]@{
         faults = @(
             'not_armed', 'gantry_not_enabled', 'datum_lost', 'datum_changed', 'axes_not_idle', 'gantry_busy', 'nozzle_not_up', 'nozzle_unhomed',
             'zmc_silent', 'head_unreachable', 'head_rebooted', 'gantry_board_silent', 'gantry_board_restarted',
             'op_refused', 'zmc_move_refused', 'zmc_not_answering', 'gantry_off_target', 'gantry_unconfirmed', 'frame_not_sent',
-            'limit_token', 'r_changed', 'step_exception'
+            'limit_token', 'r_changed', 'step_exception',
+            'feeder_busy', 'feeder_nozzle_down', 'feeder_not_at_rest', 'gantry_unreachable', 'vacuum_changed'
         )
         refusals = @(
             'run_active', 'run_check_failed', 'run_check_stopped', 'run_mode_unavailable', 'run_not_active', 'run_not_resumable', 'run_files_unavailable',
-            'run_state_unreadable', 'run_files_changed', 'stop_pending', 'stop_halted'
+            'run_state_unreadable', 'run_files_changed', 'stop_pending', 'stop_halted', 'nozzle_holds_part'
         )
         # The reasons a run is PAUSED for besides the operator's own press (and the placement boundary's 'each'): the console was not heard.
         pauses = @('console_lost')
@@ -1115,8 +1163,60 @@ function Format-RunNum($v) {
 
 # --- the record, the checkpoint file and the status block --------------------------------------------------------------------
 
+# The nozzles a pick-mode run holds a part on, as records sorted by nozzle: nozzle, ref, feeder and state ('picking': the vacuum was told to
+# open and the pick has not finished; 'held': the pick finished, the nozzle was raised). A BELIEF: the vacuum is a command, nothing senses
+# it, and a part may or may not be on the nozzle. A run with no held list (an air run, a checkpoint of an older build) has none. Pure.
+function Get-RunHeldList($r) {
+    $out = @()
+    if ($null -eq $r -or $null -eq $r.held) { return @($out) }
+    foreach ($k in @($r.held.Keys | Sort-Object { [int]$_ })) {
+        $h = $r.held[$k]
+        $out += ,([ordered]@{ nozzle = [int]$k; ref = [string]$h.ref; feeder = [int]$h.feeder; state = [string]$h.state })
+    }
+    return @($out)
+}
+
+# Whether the server BELIEVES nozzle $n's vacuum valve is open: $machineState.valves["v_<n>"], which Send-VacuumFrame moves when a frame left this
+# PC, Invoke-HeadInit moves when its 00<n>q left (plan step 20 review) and Initialize-RunState sets for a checkpoint's held nozzles. A belief
+# of a command, never a reading: the head board acknowledges nothing and no sensor reads the vacuum. $false when there is nothing to read.
+# Null-safe, memory only, sends nothing.
+# ⚠ Residuals, restated: the single-channel E-stop needs a person and is the only stop known to reach all three controllers; there is no EDM and
+# no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing,
+# so whether a part is on a nozzle is a belief, and the effect of 106r on a Z lift is unproven. This reads a belief; it is not a safety function.
+function Test-RunVacuumBelievedOpen([int]$n) {
+    try {
+        if ($null -ne $machineState -and $null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n")) { return [bool]$machineState.valves["v_$n"] }
+    } catch { }
+    return $false
+}
+
+# What a pick-mode START has to know about parts the machine may still hold (plan step 20, review). The vacuum is a command and the stop core
+# closes no vacuum valve, so a run a STOP ended (or a restart interrupted) can leave a nozzle holding a part with its vacuum open, and the
+# previous run's held list says which. Three lists, sorted, from $old (the previous run, or $null) and $nozzles (the plan's nozzles):
+#   held_open - a nozzle on the previous run's held list whose vacuum is still believed open: the part may be on it;
+#   plan_open - a plan nozzle whose vacuum is believed open that the previous run does not name (opened by hand, or left open): the same doubt;
+#   released  - a nozzle on the previous run's held list whose vacuum has been closed since (by hand, or by a head reset: both send 00<n>q
+#               and move the belief): the part was let go where the head stood, and the start goes ahead with a warning that says so.
+# Pure apart from reading the valve belief; sends nothing.
+# ⚠ Residuals, restated: the single-channel E-stop needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit;
+# racking undetected; the vendor boards acknowledge nothing, so none of these three lists is a reading of a part or a vacuum, only of what this
+# server sent, and the effect of 106r on a Z lift is unproven. A refusal built on them stops no motion and is not a safety function.
+function Get-RunPickStartView($old, $nozzles) {
+    $heldOpen = @()
+    $released = @()
+    $planOpen = @()
+    foreach ($h in @(Get-RunHeldList $old)) {
+        if (Test-RunVacuumBelievedOpen ([int]$h.nozzle)) { $heldOpen += [int]$h.nozzle } else { $released += [int]$h.nozzle }
+    }
+    foreach ($nz in @($nozzles)) {
+        if ((Test-RunVacuumBelievedOpen ([int]$nz)) -and ($heldOpen -notcontains [int]$nz)) { $planOpen += [int]$nz }
+    }
+    return @{ held_open = @($heldOpen | Sort-Object -Unique); plan_open = @($planOpen | Sort-Object -Unique); released = @($released | Sort-Object -Unique) }
+}
+
 # The checkpoint run-state.json holds, as a shallow record (Write-JsonAtomic writes it with a depth of 5). done counts the placements
-# that were completed and recorded; r_open is each nozzle's R steps turned and not yet turned back; current is where the run was.
+# that were completed and recorded; r_open is each nozzle's R steps turned and not yet turned back; held is each nozzle a part is believed
+# to be held on (pick modes: its vacuum was told to open and has not been told to close); current is where the run was.
 function New-RunStateRecord($r) {
     $cur = [ordered]@{ ref = ""; nozzle = 0; feeder = 0; op = "" }
     if ($null -ne $r.current) { $cur = [ordered]@{ ref = [string]$r.current.ref; nozzle = [int]$r.current.nozzle; feeder = [int]$r.current.feeder; op = [string]$r.current.op } }
@@ -1138,6 +1238,7 @@ function New-RunStateRecord($r) {
         ops_issued = [int]$r.op_seq
         current = $cur
         r_open = $open
+        held = @(Get-RunHeldList $r)
         pause_each = [bool]$r.pause_each
         part_check = [string]$r.part_check
         plan_sha256 = [string]$r.plan_sha256
@@ -1224,6 +1325,7 @@ function Get-RunStatus {
         warnings = @($warn)
         ms_per_part = $perPart
         r_open = $open
+        held = @(Get-RunHeldList $r)
         pause_each = [bool]$r.pause_each
         pause_requested = ([bool]$r.pause_req -and (([string]$r.state -ceq 'running') -or ([string]$r.state -ceq 'pausing')))
         pause_reason = [string]$r.pause_reason
@@ -1278,7 +1380,7 @@ function Update-RunBlock {
 #   armed, gantry enabled, a datum; no STOP pending or holding; the head board not restarted and heard in the last 5 s (the tick's ping,
 #   never a ping of its own); every plan nozzle homed, believed up and past its busy window; the ZMC answering (the last call got a return
 #   code); no gantry move awaited or judged off target, and both axes idle; the gantry board's position stream not silent (a board never
-#   heard is not flagged), and in a pick mode the gantry board not restarted.
+#   heard is not flagged), and in a pick mode the gantry board not restarted and no feeder stroke queued (feeder_busy).
 # ⚠ A nozzle that is 'believed up' is up by the server's timing model, and the head board reports no height. Residuals as in the
 # header: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit;
 # racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
@@ -1299,6 +1401,9 @@ function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
     $down = @()
     foreach ($n in @($nozzles)) { if (Test-NozzleBelievedDown ([int]$n) $now) { $down += [int]$n } }
     if ($down.Count -gt 0) { return @{ code = 'nozzle_not_up'; text = ("Nozzle " + ((@($down | Sort-Object -Unique)) -join ", ") + " is believed down or still moving") } }
+    # A pick mode strokes feeders, and a stroke is refused while ANY nozzle is believed down (the overlap rule: Add-CycleFeederStroke), the
+    # plan's or not, so a nozzle outside the plan that is down would fault the run at its first stroke. It is refused here, before anything moves.
+    if ($pickMode -and (Test-AnyNozzleBelievedDown $now)) { return @{ code = 'nozzle_not_up'; text = ("A feeder stroke is refused while any nozzle is down, and " + ((@(Get-BelievedDownNozzles $now)) -join ", ") + " is believed down or still moving") } }
     if (-not $controllerConnected) { return @{ code = 'zmc_silent'; text = "The ZMC is not connected" } }
     $zl = $script:zmcLast
     if ($null -ne $zl -and $null -eq $zl.rc) { return @{ code = 'zmc_silent'; text = "The ZMC's last call got no return code" } }
@@ -1307,6 +1412,9 @@ function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
     if (-not (Test-AxesIdle)) { return @{ code = 'axes_not_idle'; text = "The gantry axes are not idle" } }
     if ([bool]$machineState.gantry_stream_silent) { return @{ code = 'gantry_board_silent'; text = "The gantry board's position stream has gone silent" } }
     if ($pickMode -and [bool]$machineState.gantry_board_restarted) { return @{ code = 'gantry_board_restarted'; text = "The gantry board announced itself again after this session's init, so its parameter set is gone" } }
+    # A feeder stroke still queued would be pulsing a feeder under a nozzle that is about to go down (the overlap rule), and the run's own
+    # placements leave none queued at a batch boundary (the drop's Z down waits for the queue to drain), so a stroke here is not the run's.
+    if ($pickMode -and (Get-RunFeederQueued 0) -gt 0) { return @{ code = 'feeder_busy'; text = "A feeder stroke is still queued, so a feeder is being pulsed" } }
     return $null
 }
 
@@ -1315,6 +1423,8 @@ function Get-RunPreflightProblem($nozzles, [bool]$pickMode) {
 # nozzle whose R is not where the run left it. $null when all is as it was at the start. @{ code; text }. Resume-Run asks it too, and
 # NOTHING is forgiven there: a limit token the gantry board reported while the run was paused still counts (limit0 is the figure read
 # at the START and is never moved), and so does an R turn made by hand while it was paused (r_changed).
+#   vacuum_changed - (pick modes) a nozzle the run holds a part on has its vacuum valve believed closed: the run opened it and has not
+#               closed it, so only something else (a manual route, while the run was paused) can have.
 #   r_changed - R is open loop (no home, no report) and the run works in RELATIVE steps on the assumption that a plan nozzle stands
 #               where it stood at the start, plus what this run turned and has not yet turned back (r_open). The server's own count of
 #               the R steps it has sent (Move-NozzleR keeps $machineState.r_steps, and every R route goes through it) is compared with
@@ -1336,6 +1446,15 @@ function Get-RunWatchProblem($r) {
     if ($null -ne $script:boardLimitTokens) { $lt = [long]$script:boardLimitTokens }
     if ($lt -gt [long]$r.limit0) { return @{ code = 'limit_token'; text = ("The gantry board reported a limit (" + [string]$script:boardLimitLast + ") since the run started") } }
     if ($null -ne $script:gantryOffTarget) { return @{ code = 'gantry_off_target'; text = [string]$script:gantryOffTarget } }
+    # A nozzle the run holds a part on keeps its vacuum open (a stop and a pause leave it so). If the server's belief says that valve was
+    # closed by something other than the run (a manual route while the run was paused), the run's held list is no longer true.
+    if ([bool]$r.pick_mode -and $null -ne $r.held) {
+        foreach ($hn in @($r.held.Keys | Sort-Object { [int]$_ })) {
+            $vopen = $false
+            if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$hn")) { $vopen = [bool]$machineState.valves["v_$hn"] }
+            if (-not $vopen) { return @{ code = 'vacuum_changed'; text = ("Nozzle " + [int]$hn + "'s vacuum is no longer believed open, although the run holds a part on it: something other than the run closed it") } }
+        }
+    }
     foreach ($nz in @($r.nozzles)) {
         $n = [int]$nz
         $have = 0
@@ -1384,16 +1503,27 @@ function Test-RunSettled($r) {
         if ($r.r_busy.ContainsKey([int]$n) -and $now -lt [double]$r.r_busy[[int]$n]) { return $false }
     }
     if ($null -ne $script:gantryTarget) { return $false }
+    if ((Get-RunFeederQueued 0) -gt 0) { return $false }
+    if ($null -ne $script:blowOpen -and $script:blowOpen.Count -gt 0) { return $false }
+    return $true
+}
+
+# How many feeder frames are queued, for feeder $fd or (0) for all of them. A stroke's three frames are one at the board and two here:
+# the first goes out when the stroke is asked for, the other two wait in the feeder worker's queue, so a count of 0 means the worker has
+# sent the stroke's last frame (or nothing was queued). Read under the queue's own lock, as the server's Z-down gate reads it. Memory only;
+# null-safe, and 0 when the queue cannot be read.
+function Get-RunFeederQueued([int]$fd = 0) {
     $queued = 0
     try {
         if ($null -ne $feederSync -and $null -ne $feederSync.queue) {
             [System.Threading.Monitor]::Enter($feederSync.queue.SyncRoot)
-            try { $queued = [int]$feederSync.queue.Count } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
+            try {
+                if ($fd -le 0) { $queued = [int]$feederSync.queue.Count }
+                else { foreach ($e in $feederSync.queue) { if ([int]$e.feeder -eq $fd) { $queued++ } } }
+            } finally { [System.Threading.Monitor]::Exit($feederSync.queue.SyncRoot) }
         }
     } catch { $queued = 0 }
-    if ($queued -gt 0) { return $false }
-    if ($null -ne $script:blowOpen -and $script:blowOpen.Count -gt 0) { return $false }
-    return $true
+    return $queued
 }
 
 # --- the run object and its ops ------------------------------------------------------------------------------------------------
@@ -1417,8 +1547,14 @@ function Get-RunTextSha256([string]$text) {
 #                      millimetre of it, and a Z height is a timed belief - 'air' would be a touch (hover_mm is allowed down to 0);
 #   r_not_returned   - the run before this one left R turned (its checkpoint's r_open was not empty), and R has no home to read;
 #   r_unknown        - the checkpoint of the run before this one could not be read (state_unreadable), so whether a nozzle was left
-#                      turned is not known, and R has no home to read.
-function Get-RunExecWarningCodes { return @('air_no_clearance', 'air_hover_low', 'r_not_returned', 'r_unknown') }
+#                      turned is not known, and R has no home to read;
+#   advance_after_pick - (pick modes, step 20) a feeder of the plan advances AFTER its pick (feeders.json advance 'after_pick'), so the run
+#                      does not stroke it before its first pick: the part it picks first is the one the tape already presents, which the run
+#                      cannot see (nothing senses a part). A feeder that was never advanced since the tape was loaded has nothing there;
+#   previous_run_held - (pick modes, step 20 review) the run before this one left a part held on a nozzle (a STOP closes no vacuum), and that
+#                      nozzle's vacuum has been closed since, by hand or by a head reset, so the part was let go wherever the head stood.
+#                      The start is not refused (nothing is believed held any more) and the operator is told to look.
+function Get-RunExecWarningCodes { return @('air_no_clearance', 'air_hover_low', 'r_not_returned', 'r_unknown', 'advance_after_pick', 'previous_run_held') }
 
 # The depth in mm below home an AIR visit lowers the nozzle to, or why it is not lowered. $depth is the validator's pick or place
 # depth for the row (the depth the nozzle would press to, with the pick bite or the place press in it), $allowance is that bite or
@@ -1462,7 +1598,9 @@ function New-RunOp($base, [string]$kind, [string]$label, $extra) {
 #   z_down, wait_z, z_up, wait_z               - lower to hover over the place depth, raise
 #   r_back, record, boundary                   - turn R back (net R zero), count the placement, and honour pause_each / a pause
 # The ops send nothing here: they are data, run by Invoke-RunOp. Returns the list as one object (the comma).
+# A pick-mode run (step 20) gets New-RunPickBatchOps's list instead, which is not this one with a vacuum added: it has no place point.
 function New-RunBatchOps($r, $idxs) {
+    if ([bool]$r.pick_mode) { return ,(New-RunPickBatchOps $r $idxs) }
     $lim = Get-RunExecLimits
     $ops = New-Object System.Collections.ArrayList
     foreach ($ixv in @($idxs)) {
@@ -1493,6 +1631,77 @@ function New-RunBatchOps($r, $idxs) {
             [void]$ops.Add((New-RunOp $base 'wait_z' 'z_place' @{}))
         }
         if ($steps -ne 0) { [void]$ops.Add((New-RunOp $base 'r_back' 'r_back' @{})) }
+        [void]$ops.Add((New-RunOp $base 'record' 'record' @{}))
+        [void]$ops.Add((New-RunOp $base 'boundary' 'record' @{ each = $true; last = ($ix -eq [int]$r.last_idx) }))
+    }
+    return ,$ops
+}
+
+# The ops of one batch of a pick_to_reject run (step 20), placement after placement, one nozzle at a time. For a placement:
+#   feed                                       - (advance 'before_pick') the feeder's stroke, asked for as the gantry LEAVES for it, with every
+#                                                nozzle believed up (Add-CycleFeederStroke); the stroke then falls while the gantry travels
+#   move_pick, wait_gantry                     - to the feeder's pick point for this nozzle, and the arrival read-back
+#   waitfeed                                   - until the feeder has been at rest for its tape_settle_ms, measured from the moment the stroke's
+#                                                last frame LEFT this PC (Test-FeederAtRest); never a computed time
+#   vacuum_on                                  - the nozzle's vacuum, before the Z move and with no settle (the vendor's own order, section 10.35)
+#   z_down, wait_z, [dwell], z_up, wait_z      - to the pick depth (the validator's: feeder depth + tip delta + pick bite), the pick dwell (cycle.json
+#                                                dwell.pick_ms, 0 as the vendor has it: no op then), and up
+#   hold                                       - the placement is 'held': a BELIEF (the vacuum was told to open; nothing senses a part)
+#   boundary                                   - a pause is honoured here (every nozzle up, a part held, no stroke queued)
+#   move_reject                                - the gantry is told to go to the reject station for this nozzle (R - top_link - off_n)
+#   feed                                       - (advance 'after_pick') the feeder's stroke, asked for once the gantry has been told to leave
+#   wait_gantry                                - the arrival read-back
+#   z_down, wait_z                             - to the drop depth as taught (the z_down op waits for any stroke still queued)
+#   vacuum_off, [blow_on, wait_blow, blow_off] - the part is let go; a blow pair ONLY when cycle.json's blow.enabled, in the vendor's order
+#   z_up, wait_z                               - up (the Z waits for the blow)
+#   record, boundary                           - the placement is counted with the outcome 'test_reject', and pause_each / a request is honoured
+# R is not turned and no place point is visited. The ops send nothing here: they are data, run by Invoke-RunOp. Returns the list as one object.
+# ⚠ This order is the machine's safety order for a pick, and none of it is sensed: a stroke is commanded and the one fact is when its last
+# frame left this PC; a vacuum is a command and 'held' a belief; a Z height is a belief. Residuals, unchanged: the E-stop is single-channel and
+# needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against
+# Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function New-RunPickBatchOps($r, $idxs) {
+    $ops = New-Object System.Collections.ArrayList
+    foreach ($ixv in @($idxs)) {
+        $ix = [int]$ixv
+        $row = $r.rows[$ix]
+        $n = [int]$row.nozzle
+        $fd = [int]$row.feeder
+        $base = @{ idx = $ix; n = $n; ref = [string]$row.ref; feeder = $fd; row = $row }
+        $fc = $r.feeder_cfg[$fd]
+        $rg = $r.reject_g[$n]
+        $before = ([string]$fc.advance -cne 'after_pick')
+        $stroke = @{ interval_ms = [int]$fc.interval_ms }
+        if ($before) { [void]$ops.Add((New-RunOp $base 'feed' 'feed' $stroke)) }
+        [void]$ops.Add((New-RunOp $base 'move' 'move_pick' @{ x = [double]$row.pick_x; y = [double]$row.pick_y; first = $true }))
+        [void]$ops.Add((New-RunOp $base 'wait_gantry' 'move_pick' @{ r_wait = $false }))
+        $expect = 'maybe'
+        if ($before) { $expect = 'stroked' }
+        [void]$ops.Add((New-RunOp $base 'waitfeed' 'wait_feeder' @{ settle_ms = [int]$fc.settle_ms; interval_ms = [int]$fc.interval_ms; expect = $expect }))
+        [void]$ops.Add((New-RunOp $base 'vacuum_on' 'vacuum_on' @{}))
+        [void]$ops.Add((New-RunOp $base 'z_down' 'z_pick' @{ mm = [double]$row.pick_depth_mm }))
+        [void]$ops.Add((New-RunOp $base 'wait_z' 'z_pick' @{}))
+        if ([int]$r.dwell_pick_ms -gt 0) { [void]$ops.Add((New-RunOp $base 'dwell' 'z_pick' @{ ms = [int]$r.dwell_pick_ms })) }
+        [void]$ops.Add((New-RunOp $base 'z_up' 'z_pick' @{}))
+        [void]$ops.Add((New-RunOp $base 'wait_z' 'z_pick' @{}))
+        [void]$ops.Add((New-RunOp $base 'hold' 'z_pick' @{}))
+        [void]$ops.Add((New-RunOp $base 'boundary' 'z_pick' @{ each = $false; last = $false }))
+        [void]$ops.Add((New-RunOp $base 'move' 'move_reject' @{ x = [double]$rg.x; y = [double]$rg.y; first = $false }))
+        # An after-pick stroke is asked for once the gantry has been told to LEAVE the feeder (step 20 review): the stroke's first frame is the
+        # rest state and its q follows one interval later, so the nozzle that was just raised is already travelling away when the tape
+        # advances. That is margin, not clearance: nothing here measures how far the head has moved, and 'believed up' is the timing model's.
+        if (-not $before) { [void]$ops.Add((New-RunOp $base 'feed' 'feed' $stroke)) }
+        [void]$ops.Add((New-RunOp $base 'wait_gantry' 'move_reject' @{ r_wait = $false }))
+        [void]$ops.Add((New-RunOp $base 'z_down' 'z_reject' @{ mm = [double]$r.drop_mm }))
+        [void]$ops.Add((New-RunOp $base 'wait_z' 'z_reject' @{}))
+        [void]$ops.Add((New-RunOp $base 'vacuum_off' 'vacuum_off' @{}))
+        if ([bool]$r.blow_enabled) {
+            [void]$ops.Add((New-RunOp $base 'blow_on' 'blow' @{ ms = [int]$r.blow_ms }))
+            [void]$ops.Add((New-RunOp $base 'wait_blow' 'blow' @{}))
+            [void]$ops.Add((New-RunOp $base 'blow_off' 'blow' @{}))
+        }
+        [void]$ops.Add((New-RunOp $base 'z_up' 'z_reject' @{}))
+        [void]$ops.Add((New-RunOp $base 'wait_z' 'z_reject' @{}))
         [void]$ops.Add((New-RunOp $base 'record' 'record' @{}))
         [void]$ops.Add((New-RunOp $base 'boundary' 'record' @{ each = $true; last = ($ix -eq [int]$r.last_idx) }))
     }
@@ -1565,6 +1774,54 @@ function Resolve-RunRefusal($r, $refusal) {
     return 'fault'
 }
 
+# --- the feeder stroke -----------------------------------------------------------------------------------------------------------
+
+# The ONE place a run strokes a feeder, and the one caller of the server's Add-FeederStroke (a test pins that). It is the overlap rule at
+# run time (production-cycle plan step 3): a feeder is not pulsed while a nozzle may be inside it, so a stroke is refused - the run is
+# FAULTED, feeder_nozzle_down, with nothing sent - while ANY nozzle is believed down (Get-NozzleDownBoardRefusal, the gate the manual
+# /api/feeder/advance route passes too), the plan's or not. In order: the range of what is sent (feeder 1..80, interval 10..500 ms, as the
+# route); a STOP being carried out (that STOP, not a fault: the op is held, Resolve-RunRefusal); the overlap rule; this PC's network port on
+# the gantry board's subnet (gantry_unreachable: a datagram to a subnet with no live port is lost without an error); then Add-FeederStroke
+# itself, whose first frame (01<n>k) leaves at once and whose other two are the feeder worker's, so the stroke falls while the gantry
+# travels. A frame that could not be sent is frame_not_sent. The gantry board having announced itself again (gantry_board_restarted) is
+# the watch's, asked before every op. On success the run notes when it asked (strokes, for waitfeed's bound), and the answer is 'done'.
+# Returns 'done', 'wait', 'fault' or 'stopped'. Emits nothing else.
+# ⚠ A stroke is COMMANDED, never seen to advance the tape: the gantry board acknowledges nothing, and the one fact is the moment the last
+# frame left this PC (Test-FeederAtRest). Residuals, unchanged: the E-stop is single-channel and needs a person; no external device
+# monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor
+# boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+function Add-CycleFeederStroke($r, [int]$fd, [int]$intervalMs) {
+    if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+    if ($fd -lt 1 -or $fd -gt 80 -or $intervalMs -lt 10 -or $intervalMs -gt 500) {
+        Stop-RunFault $r 'op_refused' ("a feeder stroke for feeder " + $fd + " with an interval of " + $intervalMs + " ms is outside what the server sends (feeder 1 to 80, interval 10 to 500 ms). Nothing was sent")
+        return 'fault'
+    }
+    $sr = Get-StopRefusal
+    if ($null -ne $sr) { return (Resolve-RunRefusal $r $sr) }
+    $nd = Get-NozzleDownBoardRefusal
+    if ($null -ne $nd) {
+        Stop-RunFault $r 'feeder_nozzle_down' ("A stroke of feeder " + $fd + " was asked for while a nozzle may be inside a feeder: " + [string]$nd.text)
+        return 'fault'
+    }
+    $pp = Get-BoardPortProblem $GantryIp
+    if ($pp) {
+        Stop-RunFault $r 'gantry_unreachable' ("Gantry board command not delivered: " + [string]$pp + ". Nothing was sent.")
+        return 'fault'
+    }
+    $now = [double](Get-MonoMs)
+    $queued = [bool](Add-FeederStroke $fd $intervalMs)
+    if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+    if (-not $queued) {
+        $sr2 = Get-StopRefusal
+        if ($null -ne $sr2) { return (Resolve-RunRefusal $r $sr2) }
+        Stop-RunFault $r 'frame_not_sent' ("this PC could not send 01" + $fd + "k (" + [string]$script:gantryUdpError + "), so the stroke was not queued")
+        return 'fault'
+    }
+    $r.strokes[$fd] = @{ at_ms = $now; gap_ms = $intervalMs }
+    $r.stroke_count = [int]$r.stroke_count + 1
+    return 'done'
+}
+
 # --- one op ----------------------------------------------------------------------------------------------------------------------
 
 # Runs one op. Returns
@@ -1574,8 +1831,15 @@ function Resolve-RunRefusal($r, $refusal) {
 #   'fault'   - the op faulted: the machine was stopped (Invoke-Stop);
 #   'stopped' - the run was ended by a stop while the op ran.
 # It sends nothing itself: every frame and every ZMC command is the server's primitive's (Start-GantryMoveTo, Move-NozzleZ,
-# Move-NozzleR), which do their own gates. A Z or R command whose datagram did not leave this PC is a fault (frame_not_sent):
-# Move-NozzleZ answers "" even then.
+# Move-NozzleR, and in a pick mode Add-CycleFeederStroke, Set-NozzleVacuum, Start-BlowPair and End-BlowPair), which do their own gates. A Z
+# or R command whose datagram did not leave this PC is a fault (frame_not_sent): Move-NozzleZ answers "" even then.
+# The pick ops (Get-RunPickOpKinds) are run only by a pick-mode run: an air run that meets one is faulted (step_exception) first, with
+# nothing sent, so air mode sends no vacuum frame and no feeder frame whatever its op list holds.
+#   vacuum_on  - the nozzle's vacuum, BEFORE the Z move and with no settle. The nozzle is entered in the run's held list ('picking') before
+#                the frame leaves, so that a stop landing anywhere after it names the nozzle; a refusal takes it out again.
+#   hold       - the placement is 'held': the pick finished and the nozzle was raised. A belief; nothing here reads a vacuum.
+#   vacuum_off - the part is let go; the nozzle leaves the held list when its valve is believed closed (the frame left). Held (nothing sent)
+#                while a STOP is pending, so that a stop leaves the vacuum as it was told to be.
 # ⚠ Residuals, as in the header of this section: the E-stop is single-channel and needs a person; no external device monitoring (EDM);
 # no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
 # nothing, so a Z height and an R angle are beliefs; the effect of 106r on a Z lift is unproven.
@@ -1584,6 +1848,10 @@ function Invoke-RunOp($r, $op) {
     $k = [string]$op.k
     $n = [int]$op.n
     $r.current = @{ ref = [string]$op.ref; nozzle = $n; feeder = [int]$op.feeder; op = [string]$op.label; board_k = [int]$op.row.board_k }
+    if (-not [bool]$r.pick_mode -and (@(Get-RunPickOpKinds) -ccontains $k)) {
+        Stop-RunFault $r 'step_exception' ("op " + $k + " is a pick op and this is a " + [string]$r.mode + " run: nothing was sent")
+        return 'fault'
+    }
 
     if ($k -ceq 'move') {
         if ([bool]$op.first) { $r.place_start_ms = $now }
@@ -1624,6 +1892,19 @@ function Invoke-RunOp($r, $op) {
     if ($k -ceq 'z_down' -or $k -ceq 'z_up') {
         # A nozzle is not lowered while its R turn is still inside its busy window.
         if ($k -ceq 'z_down' -and $r.r_busy.ContainsKey($n) -and $now -lt [double]$r.r_busy[$n]) { return 'wait' }
+        # The overlap rule's other half (step 3): no nozzle goes down while a feeder stroke has frames queued, because the pulsed feeder
+        # can take the nozzle with it. Move-NozzleZ refuses it (z_down_feeder_stroke); this op waits for the queue to drain instead, for at
+        # most feeder_queue_wait_ms, and a stroke that is still there after that is a fault (feeder_not_at_rest): the feeder worker is not
+        # sending, and the nozzle stays up.
+        if ($k -ceq 'z_down' -and [bool]$r.pick_mode -and (Get-RunFeederQueued 0) -gt 0) {
+            if ($null -eq $op.queue_since_ms) { $op.queue_since_ms = $now }
+            $qlim = Get-RunExecLimits
+            if (($now - [double]$op.queue_since_ms) -gt [double]$qlim.feeder_queue_wait_ms) {
+                Stop-RunFault $r 'feeder_not_at_rest' ("a feeder stroke was still queued " + [int]$qlim.feeder_queue_wait_ms + " ms after nozzle " + $n + " was to go down, so it stays up")
+                return 'fault'
+            }
+            return 'wait'
+        }
         $cur = [int]$machineState.z_heights["z_$n"]
         $steps = 0
         if ($k -ceq 'z_down') { $steps = [int][Math]::Round([double]$op.mm * [double]$r.z_ppm) - $cur }
@@ -1679,18 +1960,157 @@ function Invoke-RunOp($r, $op) {
         return 'done'
     }
 
+    if ($k -ceq 'feed') {
+        return (Add-CycleFeederStroke $r ([int]$op.feeder) ([int]$op.interval_ms))
+    }
+
+    if ($k -ceq 'waitfeed') {
+        # The feeder must have been at rest for its settle time before a nozzle goes down on it. The only fact is the moment the stroke's
+        # last frame LEFT this PC (the feeder worker's restAt, read by Test-FeederAtRest): ms since then, or $null while the stroke is
+        # queued or under way, after a stroke a stop cut short or one with a frame that could not be sent, and for a feeder not stroked
+        # since the server started. A stroke the run asked for that is not finished within its two intervals plus feeder_grace_ms is a fault
+        # (feeder_not_at_rest): the nozzle stays up. A feeder the run has not stroked (advance 'after_pick', its first part) has nothing to
+        # wait for unless something is queued on it.
+        $fd = [int]$op.feeder
+        $lim = Get-RunExecLimits
+        $at = Test-FeederAtRest $fd
+        $sk = $null
+        if ($null -ne $r.strokes -and $r.strokes.ContainsKey($fd)) { $sk = $r.strokes[$fd] }
+        if ($null -ne $at) {
+            if ([double]$at -ge [double]$op.settle_ms) { return 'done' }
+            return 'wait'
+        }
+        if ($null -eq $sk) {
+            if ([string]$op.expect -ceq 'stroked') {
+                Stop-RunFault $r 'step_exception' ("feeder " + $fd + " was to be stroked before this pick and no stroke was asked for: nothing was sent")
+                return 'fault'
+            }
+            if ((Get-RunFeederQueued $fd) -gt 0) { return 'wait' }
+            return 'done'
+        }
+        if ($now -gt ([double]$sk.at_ms + 2.0 * [double]$sk.gap_ms + [double]$lim.feeder_grace_ms)) {
+            Stop-RunFault $r 'feeder_not_at_rest' ("feeder " + $fd + "'s stroke did not finish within its two intervals (" + [int]$sk.gap_ms + " ms each) plus " + [int]$lim.feeder_grace_ms + " ms: its last frame is not known to have left this PC, so nozzle " + $n + " stays up")
+            return 'fault'
+        }
+        return 'wait'
+    }
+
+    if ($k -ceq 'vacuum_on') {
+        # Entered in the held list BEFORE the frame leaves: a stop or an exception after it must find the nozzle named. A refusal (nothing
+        # was sent) takes it out again, so the watch does not read a closed valve as something else having closed it.
+        $r.held[$n] = @{ ref = [string]$op.ref; feeder = [int]$op.feeder; state = 'picking' }
+        $why = Set-NozzleVacuum $n $true
+        $open = $false
+        if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n")) { $open = [bool]$machineState.valves["v_$n"] }
+        if (-not $open) { [void]$r.held.Remove($n) }
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if ($null -ne $why) { return (Resolve-RunRefusal $r $why) }
+        if (-not $open) {
+            Stop-RunFault $r 'frame_not_sent' ("the vacuum for nozzle " + $n + " was not sent")
+            return 'fault'
+        }
+        [void](Save-RunState $r)
+        Update-RunBlock
+        return 'done'
+    }
+
+    if ($k -ceq 'dwell') {
+        if ($null -eq $op.until_ms) { $op.until_ms = $now + [double]$op.ms }
+        if ($now -lt [double]$op.until_ms) { return 'wait' }
+        return 'done'
+    }
+
+    if ($k -ceq 'hold') {
+        # The pick finished and the nozzle is up: the part is HELD, as far as the run can tell. No vacuum is read; the vacuum valve was
+        # told to open and has not been told to close.
+        $r.held[$n] = @{ ref = [string]$op.ref; feeder = [int]$op.feeder; state = 'held' }
+        [void](Save-RunState $r)
+        Update-RunBlock
+        return 'done'
+    }
+
+    if ($k -ceq 'vacuum_off') {
+        # A part is not let go after a STOP has been accepted: the server's close is never refused by the STOP gate, but a stop LEAVES the vacuum as
+        # it was told to be (plan step 20: held parts are not dropped), and an op that runs between the door accepting a stop and the tick carrying
+        # it out must not be the one that lets go. The op is held, and the stop that is pending ends the run with the nozzle still named as held.
+        $srOff = Get-StopRefusal
+        if ($null -ne $srOff) { return (Resolve-RunRefusal $r $srOff) }
+        $why = Set-NozzleVacuum $n $false
+        $open = $true
+        if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n")) { $open = [bool]$machineState.valves["v_$n"] }
+        # The belief follows the valve: a frame that left closed it, and the part is then let go as far as the run can tell.
+        if (-not $open) { [void]$r.held.Remove($n) }
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if ($null -ne $why) { return (Resolve-RunRefusal $r $why) }
+        if ($open) {
+            Stop-RunFault $r 'frame_not_sent' ("the vacuum-off frame for nozzle " + $n + " was not sent")
+            return 'fault'
+        }
+        [void](Save-RunState $r)
+        Update-RunBlock
+        return 'done'
+    }
+
+    if ($k -ceq 'blow_on') {
+        # Only a plan with cycle.json blow.enabled gets these ops, and the server refuses to read that as true until the blow valve's
+        # polarity is proven. The pair is the vendor's verbatim (00<n+12>k, then 00<n+12>q), registered before the opening frame leaves so
+        # that a stop closes it.
+        $opened = [bool](Start-BlowPair $n)
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        if (-not $opened) {
+            $sr = Get-StopRefusal
+            if ($null -ne $sr) { return (Resolve-RunRefusal $r $sr) }
+            Stop-RunFault $r 'frame_not_sent' ("the blow frame for nozzle " + $n + " did not leave this PC")
+            return 'fault'
+        }
+        $r.blow_until_ms = $now + [double]$op.ms
+        return 'done'
+    }
+
+    if ($k -ceq 'wait_blow') {
+        if ($null -ne $r.blow_until_ms -and $now -lt [double]$r.blow_until_ms) { return 'wait' }
+        return 'done'
+    }
+
+    if ($k -ceq 'blow_off') {
+        $closed = [bool](End-BlowPair $n)
+        if (-not (Test-RunStateActive ([string]$r.state))) { return 'stopped' }
+        $r.blow_until_ms = $null
+        if (-not $closed) {
+            # The closing frame did not leave: the nozzle stays registered in the server's open-blow list, and the stop this fault makes
+            # sends its closing frame again.
+            Stop-RunFault $r 'frame_not_sent' ("the closing frame of nozzle " + $n + "'s blow did not leave this PC")
+            return 'fault'
+        }
+        return 'done'
+    }
+
     if ($k -ceq 'record') {
         # A placement is counted when its R is back: until then the nozzle's angle is still moving.
         if ($r.r_busy.ContainsKey($n) -and $now -lt [double]$r.r_busy[$n]) { return 'wait' }
+        # A pick-mode placement is counted only when its nozzle no longer holds a part (the vacuum-off frame left).
+        if ([bool]$r.pick_mode -and $null -ne $r.held -and $r.held.ContainsKey($n)) {
+            Stop-RunFault $r 'step_exception' ("placement " + [string]$op.ref + " was to be counted while nozzle " + $n + " still holds a part")
+            return 'fault'
+        }
         $r.done = [int]$r.done + 1
         $r.done_idx = [int]$op.idx
         $ms = 0
         if ($null -ne $r.place_start_ms) { $ms = [int][Math]::Round($now - [double]$r.place_start_ms) }
         [void](Save-RunState $r)
-        Write-Journal "cycle.place" ("Placement " + [string]$op.ref + " (nozzle " + $n + ", feeder " + [int]$op.feeder + ") of run " + [string]$r.uid + " finished in " + [string]$r.mode + " mode: its commands were sent, " + [int]$r.done + " of " + [int]$r.total + ".") @{
+        $what = "its commands were sent"
+        $pd = @{
             run_uid = [string]$r.uid; idx = [int]$op.idx; ref = [string]$op.ref; board_k = [int]$op.row.board_k; nozzle = $n; feeder = [int]$op.feeder
             mode = [string]$r.mode; done = [int]$r.done; total = [int]$r.total; ms = $ms; picked = $false
-        } ("nozzle:" + $n)
+        }
+        # A pick-mode placement was picked, carried to the reject station and let go there: the commands for that were sent, and nothing
+        # senses a part, so 'picked' says the pick was COMMANDED. The outcome is the test mode's own.
+        if ([bool]$r.pick_mode) {
+            $pd.picked = $true
+            $pd.outcome = 'test_reject'
+            $what = "its pick and its drop at the reject station were commanded, and nothing senses a part"
+        }
+        Write-Journal "cycle.place" ("Placement " + [string]$op.ref + " (nozzle " + $n + ", feeder " + [int]$op.feeder + ") of run " + [string]$r.uid + " finished in " + [string]$r.mode + " mode: " + $what + ", " + [int]$r.done + " of " + [int]$r.total + ".") $pd ("nozzle:" + $n)
         Update-RunBlock
         return 'done'
     }
@@ -1702,7 +2122,18 @@ function Invoke-RunOp($r, $op) {
         if ([bool]$op.last) { $want = $false }
         if (-not $want) { return 'done' }
         if ([string]$r.state -ceq 'running') { $r.state = 'pausing' }
-        if (-not (Test-RunSettled $r)) { return 'wait' }
+        if (-not (Test-RunSettled $r)) {
+            # A feeder stroke that never finishes (the worker is not sending) would hold a pause for ever; it is bounded as a Z down's wait is.
+            if ([bool]$r.pick_mode -and (Get-RunFeederQueued 0) -gt 0) {
+                if ($null -eq $op.queue_since_ms) { $op.queue_since_ms = $now }
+                $blim = Get-RunExecLimits
+                if (($now - [double]$op.queue_since_ms) -gt [double]$blim.feeder_queue_wait_ms) {
+                    Stop-RunFault $r 'feeder_not_at_rest' ("a feeder stroke was still queued " + [int]$blim.feeder_queue_wait_ms + " ms after the run was to pause")
+                    return 'fault'
+                }
+            }
+            return 'wait'
+        }
         $reason = 'each'
         if ([bool]$r.pause_req) { $reason = [string]$r.pause_reason }
         $r.state = 'paused'
@@ -1740,6 +2171,11 @@ function Complete-RunEnd($r, [string]$endState) {
     if ([string]$r.why.code -ne "") { $text += " (" + [string]$r.why.code + ")" }
     $open = @()
     foreach ($key in @($r.r_open.Keys | Sort-Object { [int]$_ })) { $open += ([string]$key + ":" + [string]$r.r_open[$key]) }
+    # The nozzles the run still holds a part on (a BELIEF: a vacuum is a command, and the vacuum is left as it was told to be when a run
+    # stops, so a stopped pick-mode run may end with a nozzle holding a part): named in the text and in the event's held.
+    $heldNoz = @()
+    foreach ($h in @(Get-RunHeldList $r)) { $heldNoz += [int]$h.nozzle }
+    if ($heldNoz.Count -gt 0) { $text += "; nozzle " + ($heldNoz -join ", ") + " is believed to still hold a part (the vacuum was left as it was told to be)" }
     # A run of no uid is the placeholder for a checkpoint that could not be read (Initialize-RunState): it never started, so no run.end is
     # written for it (the store refuses a run.end without a run_uid). The unreadable file was journalled as config.file_unreadable at load.
     if ([string]$r.uid -eq "") { Update-RunBlock; return }
@@ -1747,7 +2183,7 @@ function Complete-RunEnd($r, [string]$endState) {
         run_uid = [string]$r.uid; end_state = $endState; mode = [string]$r.mode; why_code = [string]$r.why.code; why_msg = [string]$r.why.msg
         done = [int]$r.done; total = [int]$r.total; started_ms = [long]$r.started_wall_ms; ms_per_part = $ms
         move_ms = [int][Math]::Round([double]$r.timers.move_ms); z_ms = [int][Math]::Round([double]$r.timers.z_ms); r_ms = [int][Math]::Round([double]$r.timers.r_ms)
-        r_open = @($open)
+        r_open = @($open); held = @($heldNoz); lamp_off = [string]$r.lamp_off
     } "machine"
     Update-RunBlock
 }
@@ -1787,7 +2223,30 @@ function Set-RunFirstDone([string]$mode) {
     }
 }
 
-# The last batch is done: the run is completed. Nothing is sent. The drives and the datum are kept (the operator disarms).
+# The lower camera lamp OFF (10190k to the gantry board, Set-Lamp 'lower'), the one frame a run sends when it ends, and only a pick-mode run
+# that COMPLETED sends it (plan step 20: the lamp is switched off at the end of a run; an air run sends no gantry-board frame, and a run a
+# stop ended sends nothing after the stop). The STOP gate never refuses an OFF, so the gate is asked here: a STOP that the second door has
+# accepted and the tick has not yet carried out (or a machine a STOP has halted) means this frame would follow that STOP's own frames, so
+# nothing is sent and the run's lamp_off is 'skipped_stop' (step 20 review; the lamp stays as it was, which is on). Otherwise a refusal (this
+# PC has no live port on the gantry board's subnet, or the datagram did not leave) is kept as the run's lamp_off ('refused') and does not
+# fail the run: a lamp is not a safety device. Called by Complete-Run alone. The lamp is the only thing it switches; the pump is not touched.
+# ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so 'sent' means
+# the frame left this PC; the effect of 106r on a Z lift is unproven.
+function Set-RunLowerLampOff($r) {
+    $r.lamp_off = 'refused'
+    try {
+        if ($null -ne (Get-StopRefusal)) { $r.lamp_off = 'skipped_stop'; return }
+        $resAll = @(Set-Lamp 'lower' $false)
+        $res = $null
+        if ($resAll.Count -gt 0) { $res = $resAll[$resAll.Count - 1] }
+        if ($null -eq $res) { $r.lamp_off = 'sent' }
+    } catch { $r.lamp_off = 'refused' }
+}
+
+# The last batch is done: the run is completed. The drives and the datum are kept (the operator disarms). Nothing is sent, except that a
+# pick-mode run switches the lower camera lamp OFF (Set-RunLowerLampOff). A pick-mode run ends with no part held: the drop of every
+# placement closed its vacuum.
 function Complete-Run($r) {
     $r.state = 'completed'
     $r.why = @{ code = ""; msg = "" }
@@ -1796,6 +2255,7 @@ function Complete-Run($r) {
     $r.ended_ms = [double](Get-MonoMs)
     $r.current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
     $script:runActive = $false
+    if ([bool]$r.pick_mode) { Set-RunLowerLampOff $r }
     Complete-RunEnd $r 'completed'
     [void](Set-RunFirstDone ([string]$r.mode))
 }
@@ -1903,8 +2363,8 @@ function New-RunRefusal([string]$code, [string]$text, $check = $null) {
     return @{ ok = $false; code = $code; text = $text; check = $check; status = (Get-RunStatus) }
 }
 
-# Starts a run of $plan, in a mode this build runs ('air'). It sends NO BOARD FRAME and moves nothing - the first op is issued by the
-# next tick - but it is not silent towards the ZMC: the preflight reads its two idle flags (Test-AxesIdle: two ?IDLE queries, up to a
+# Starts a run of $plan, in a mode this build runs ('air' and 'pick_to_reject'; 'production' is step 21's). It sends NO BOARD FRAME and
+# moves nothing - the first op is issued by the next tick - but it is not silent towards the ZMC: the preflight reads its two idle flags (Test-AxesIdle: two ?IDLE queries, up to a
 # second each when the ZMC does not answer) on the calling thread. It checks the plan again (Test-RunPlanAgainst with the executor's
 # facts: every computed position kept), then the preflight (Get-RunPreflightProblem), writes run-plan.json and run-state.json
 # atomically and sets $machineState.run. A refusal changes nothing on the machine. A server that starts never starts a run.
@@ -1933,7 +2393,7 @@ function Start-Run($plan, $stopPoll = $null) {
     $mode = ""
     try { if (Test-RunObject $plan) { $mode = [string](Get-CycleValue $plan 'mode') } } catch { $mode = "" }
     if ((@(Get-RunPlanModes) -ccontains $mode) -and (@(Get-RunModesBuilt) -cnotcontains $mode)) {
-        return (New-RunRefusal 'run_mode_unavailable' ("Mode " + $mode + " is not built yet: this build runs air mode only"))
+        return (New-RunRefusal 'run_mode_unavailable' ("Mode " + $mode + " is not built yet: this build runs " + ((@(Get-RunModesBuilt)) -join " and ") + " only"))
     }
     $facts = Get-RunPlanFacts
     $facts.stop_poll = $stopPoll
@@ -1942,14 +2402,45 @@ function Start-Run($plan, $stopPoll = $null) {
     if ([bool]$chk.stopped) { return (New-RunRefusal 'run_check_stopped' "A STOP was carried out while the plan was checked") }
     if (-not [bool]$chk.ok) { return (New-RunRefusal 'run_check_failed' "The plan has problems: it was not started" $chk) }
     $rows = New-RunRows $chk
+    # A pick mode (step 20) picks, and a pick_to_reject run goes to the reject station and not to the board: its rows have a pick point and
+    # a pick depth, and the check's reject_gantry has a point for every nozzle it uses; the other modes need a place point.
+    $pickMode = ($mode -cne 'air')
+    $toReject = ($mode -ceq 'pick_to_reject')
+    $rejectG = @{}
+    foreach ($rg in @($chk.summary.reject_gantry)) { if ($null -ne $rg) { $rejectG[[int]$rg.nozzle] = @{ x = [double]$rg.x_mm; y = [double]$rg.y_mm } } }
     foreach ($p in @($plan.placements)) {
         $row = $rows[[int]$p.idx]
-        if ($null -eq $row -or $null -eq $row.pick_x -or $null -eq $row.pick_y -or $null -eq $row.place_x -or $null -eq $row.place_y) {
+        $complete = ($null -ne $row -and $null -ne $row.pick_x -and $null -ne $row.pick_y)
+        if ($complete -and -not $toReject) { $complete = ($null -ne $row.place_x -and $null -ne $row.place_y) }
+        if ($complete -and $pickMode) { $complete = ($null -ne $row.pick_depth_mm) }
+        if ($complete -and $toReject) { $complete = ($rejectG.ContainsKey([int]$row.nozzle) -and $null -ne $chk.summary.reject -and $null -ne $chk.summary.reject.drop_depth_mm) }
+        if (-not $complete) {
             return (New-RunRefusal 'run_check_failed' ("The check computed no complete position for placement " + [int]$p.idx) $chk)
         }
     }
     $nozzles = @($chk.summary.nozzles | ForEach-Object { [int]$_ })
-    $pf = Get-RunPreflightProblem $nozzles $false
+    # A pick mode does not start over a part the machine may still hold (step 20 review). A STOP closes no vacuum valve, so the run before this
+    # one may have left a part on a nozzle with its vacuum open (its held list, in memory or loaded from its checkpoint), and a plan nozzle whose
+    # vacuum is believed open may hold one that someone put there; a new run would press that part into a feeder pocket, or let it go where
+    # the run does not expect it, and its own held list and the journal would know nothing of it. The belief of the valve is what settles it:
+    # the operator takes the parts off by hand and closes the vacuum (the page's vacuum buttons, or a head reset), which moves the belief.
+    # Nothing was sent, and nothing about the machine or the old run is changed by this refusal.
+    $startView = $null
+    if ($pickMode) {
+        $startView = Get-RunPickStartView $old $nozzles
+        if ($startView.held_open.Count -gt 0 -or $startView.plan_open.Count -gt 0) {
+            $holdText = "A pick run does not start while a nozzle may still hold a part."
+            if ($startView.held_open.Count -gt 0) {
+                $holdText += " Nozzle " + ($startView.held_open -join ", ") + " was left holding a part by run " + [string]$old.uid + " (a STOP closes no vacuum, so the part stays on the nozzle) and its vacuum is still believed open."
+            }
+            if ($startView.plan_open.Count -gt 0) {
+                $holdText += " The vacuum of nozzle " + ($startView.plan_open -join ", ") + " of this plan is believed open, so a part may be on it."
+            }
+            $holdText += " Take the parts off by hand, then close the vacuum (the page's vacuum buttons, or a head reset: both send 00<n>q) and start again. Nothing was sent."
+            return (New-RunRefusal 'nozzle_holds_part' $holdText $chk)
+        }
+    }
+    $pf = Get-RunPreflightProblem $nozzles $pickMode
     if ($null -ne $pf) { return (New-RunRefusal ([string]$pf.code) ([string]$pf.text) $chk) }
 
     $cycle = $facts.cycle.data
@@ -1966,20 +2457,41 @@ function Start-Run($plan, $stopPoll = $null) {
     # The warnings of the run: the check's own, then the executor's.
     $warnings = New-Object System.Collections.ArrayList
     foreach ($w in @($chk.warnings)) { [void]$warnings.Add(@{ code = [string]$w.code; args = $w.args }) }
-    $noClear = @{ pick = 0; place = 0 }
-    foreach ($p in @($plan.placements)) {
-        $row = $rows[[int]$p.idx]
-        $pa = Get-RunAirDepth $row.pick_depth_mm ([double]$cycle.pick_bite_mm.mm) ([double]$cycle.hover_mm.mm)
-        $qa = Get-RunAirDepth $row.place_depth_mm ([double]$cycle.place_press_mm.mm) ([double]$cycle.hover_mm.mm)
-        if ($pa.skip -ceq 'no_clearance') { $noClear.pick = [int]$noClear.pick + 1 }
-        if ($qa.skip -ceq 'no_clearance') { $noClear.place = [int]$noClear.place + 1 }
+    # The two air warnings are about the hover height, which only an air run uses: a pick mode goes to the depth itself.
+    if (-not $pickMode) {
+        $noClear = @{ pick = 0; place = 0 }
+        foreach ($p in @($plan.placements)) {
+            $row = $rows[[int]$p.idx]
+            $pa = Get-RunAirDepth $row.pick_depth_mm ([double]$cycle.pick_bite_mm.mm) ([double]$cycle.hover_mm.mm)
+            $qa = Get-RunAirDepth $row.place_depth_mm ([double]$cycle.place_press_mm.mm) ([double]$cycle.hover_mm.mm)
+            if ($pa.skip -ceq 'no_clearance') { $noClear.pick = [int]$noClear.pick + 1 }
+            if ($qa.skip -ceq 'no_clearance') { $noClear.place = [int]$noClear.place + 1 }
+        }
+        if ([int]$noClear.pick -gt 0 -or [int]$noClear.place -gt 0) {
+            [void]$warnings.Add(@{ code = 'air_no_clearance'; args = @{ pick = [int]$noClear.pick; place = [int]$noClear.place; hover_mm = [double]$cycle.hover_mm.mm } })
+        }
+        $limX = Get-RunExecLimits
+        if ([double]$cycle.hover_mm.mm -lt [double]$limX.hover_floor_mm) {
+            [void]$warnings.Add(@{ code = 'air_hover_low'; args = @{ hover_mm = [double]$cycle.hover_mm.mm; floor_mm = [double]$limX.hover_floor_mm } })
+        }
     }
-    if ([int]$noClear.pick -gt 0 -or [int]$noClear.place -gt 0) {
-        [void]$warnings.Add(@{ code = 'air_no_clearance'; args = @{ pick = [int]$noClear.pick; place = [int]$noClear.place; hover_mm = [double]$cycle.hover_mm.mm } })
-    }
-    $limX = Get-RunExecLimits
-    if ([double]$cycle.hover_mm.mm -lt [double]$limX.hover_floor_mm) {
-        [void]$warnings.Add(@{ code = 'air_hover_low'; args = @{ hover_mm = [double]$cycle.hover_mm.mm; floor_mm = [double]$limX.hover_floor_mm } })
+    # The feeders of a pick mode (step 20): what the run reads of each one's settings, kept with the run so that a file edited while the run
+    # is paused is not read half way (a resume refuses it: run_files_changed). A feeder that advances after its pick is not stroked before
+    # its first pick, which the run cannot check (advance_after_pick).
+    $feederCfg = @{}
+    $afterPick = @()
+    if ($pickMode) {
+        foreach ($fdv in @($chk.summary.feeders)) {
+            $fdn = [int]$fdv
+            $frec = $null
+            if ($facts.feeders.data.feeders.Contains([string]$fdn)) { $frec = $facts.feeders.data.feeders[[string]$fdn] }
+            $adv = 'before_pick'
+            if ($null -ne $frec -and [string]$frec.advance -ceq 'after_pick') { $adv = 'after_pick'; $afterPick += $fdn }
+            $feederCfg[$fdn] = @{ advance = $adv; interval_ms = [int]$frec.interval_ms; settle_ms = [int]$frec.tape_settle_ms }
+        }
+        if ($afterPick.Count -gt 0) {
+            [void]$warnings.Add(@{ code = 'advance_after_pick'; args = @{ feeders = (Format-RunList $afterPick); count = $afterPick.Count } })
+        }
     }
     $prev = $old
     if ($null -ne $prev -and $null -ne $prev.r_open -and $prev.r_open.Count -gt 0) {
@@ -1989,6 +2501,10 @@ function Start-Run($plan, $stopPoll = $null) {
     if ($null -ne $prev -and [bool]$prev.unreadable) {
         [void]$warnings.Add(@{ code = 'r_unknown'; args = @{ copy = [string]$prev.unreadable_copy } })
     }
+    # A part the previous run left held whose vacuum has been closed since (by hand or by a head reset) was let go where the head stood.
+    if ($null -ne $startView -and $startView.released.Count -gt 0) {
+        [void]$warnings.Add(@{ code = 'previous_run_held'; args = @{ nozzles = ($startView.released -join ", "); run_uid = [string]$prev.uid } })
+    }
 
     $beliefs = [ordered]@{
         z_height = 'timed_model'; z_timing_source = [string]$facts.z_timing_source
@@ -1996,6 +2512,9 @@ function Start-Run($plan, $stopPoll = $null) {
         arrival = 'zmc_counters'; vacuum = 'not_switched'; feeders = 'not_stroked'
         part_check = [string]$plan.settings.part_check
     }
+    # A pick mode switches the vacuum and strokes the feeders, and both are COMMANDS: nothing senses a vacuum or a part, and a stroke is not
+    # seen to advance the tape.
+    if ($pickMode) { $beliefs.vacuum = 'commanded'; $beliefs.feeders = 'commanded' }
 
     # R is open loop: the server's count of the steps it has sent each plan nozzle, now, is the run's zero (Get-RunWatchProblem).
     $rBase = @{}
@@ -2016,7 +2535,10 @@ function Start-Run($plan, $stopPoll = $null) {
         total = @($plan.placements).Count; done = 0; done_idx = $null
         board_n = @(@($rows.Values) | ForEach-Object { [int]$_.board_k } | Sort-Object -Unique).Count
         rows = $rows; batch_idx = @($batchIdx.ToArray()); batch_i = -1; batch_count = $batchIdx.Count; last_idx = $lastIdx
-        nozzles = $nozzles; pick_mode = $false
+        nozzles = $nozzles; pick_mode = $pickMode
+        held = @{}; strokes = @{}; stroke_count = 0; feeder_cfg = $feederCfg; reject_g = $rejectG; lamp_off = ""; blow_until_ms = $null
+        drop_mm = $(if ($toReject) { [double]$chk.summary.reject.drop_depth_mm } else { $null })
+        blow_enabled = [bool]$cycle.blow.enabled; blow_ms = [int]$cycle.blow.ms; dwell_pick_ms = [int]$cycle.dwell.pick_ms
         ops = (New-Object System.Collections.ArrayList); op_i = 0; op_seq = 0
         current = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
         r_open = @{}; r_busy = @{}; r_base = $rBase
@@ -2196,6 +2718,21 @@ function Initialize-RunState {
         $d = $rd.data
         $open = @{}
         if ($null -ne $d.r_open) { foreach ($pp in $d.r_open.PSObject.Properties) { $open[[int]$pp.Name] = [int]$pp.Value } }
+        # The nozzles the run held a part on when the server went down (a checkpoint of an older build has none). Whether any is still held
+        # is not known after a restart: the vacuum is a belief the restart has lost, so the status says what the checkpoint recorded and a
+        # pick-mode start is refused over those nozzles (nozzle_holds_part) until their vacuum has been closed.
+        $heldLoaded = @{}
+        foreach ($hh in @($d.held)) {
+            if ($null -eq $hh -or $null -eq $hh.nozzle) { continue }
+            $heldLoaded[[int]$hh.nozzle] = @{ ref = [string]$hh.ref; feeder = [int]$hh.feeder; state = [string]$hh.state }
+            # The head board keeps its outputs when this PC restarts, so a vacuum the checkpoint says was told to open, and was not told to close
+            # since, is believed OPEN again: the server's own belief of each valve starts at 'closed' and would otherwise let a pick run start
+            # over a part that the restart made the server forget (Get-RunPickStartView reads it). A belief, set in memory: nothing is sent and
+            # nothing is read from the board. A head reset or a vacuum-off (00<n>q) moves it back. ⚠ Residuals, restated: single-channel E-stop that
+            # needs a person; no EDM; no guard interlock; no controller- or drive-enforced travel limit; racking undetected; the vendor boards
+            # acknowledge nothing, so this is not a reading of a part, and the effect of 106r on a Z lift is unproven.
+            try { if ($null -ne $machineState -and $null -ne $machineState.valves -and [int]$hh.nozzle -ge 1) { $machineState.valves["v_" + [int]$hh.nozzle] = $true } } catch { }
+        }
         $warn = @()
         foreach ($c in @($d.warnings)) { if ($null -ne $c) { $warn += ,@{ code = [string]$c; args = $null } } }
         $cur = @{ ref = ""; nozzle = 0; feeder = 0; op = "" }
@@ -2206,7 +2743,7 @@ function Initialize-RunState {
         $r = @{
             uid = [string]$d.uid; mode = [string]$d.mode; state = $was; why = @{ code = [string]$d.why.code; msg = [string]$d.why.msg }
             total = [int]$d.total; done = [int]$d.done; done_idx = $d.done_idx; batch_i = ([int]$d.batch - 1); batch_count = [int]$d.batches; op_seq = [int]$d.ops_issued
-            current = $cur; r_open = $open; pause_each = [bool]$d.pause_each; pause_req = $false; part_check = [string]$d.part_check
+            current = $cur; r_open = $open; held = $heldLoaded; pause_each = [bool]$d.pause_each; pause_req = $false; part_check = [string]$d.part_check
             plan_sha256 = [string]$d.plan_sha256; datum_id = [string]$d.datum_id; started_wall_ms = [long]$d.started_ms; started_ms = $null; ended_ms = $null
             paused_total_ms = 0.0; paused_since_ms = $null; timers = $tm; warnings = @($warn); beliefs = [ordered]@{}; nozzles = @(); r_busy = @{}
         }

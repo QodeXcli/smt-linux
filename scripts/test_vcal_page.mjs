@@ -615,6 +615,10 @@ let autoRunning = false, stepBusy = null, handStep = null, stopCount = 0;
 // A run the SERVER holds (production-cycle plan step 19): the page's prdRunHeld() reads its own status view; here a flag stands in for it.
 let prdServerRun = false;
 function prdRunHeld() { return prdServerRun; }
+// The question the page asks before a command lets a part go that the server's run holds on a nozzle (plan step 21 review: prdValveHeldConfirm in the
+// RUN block, which this test does not load). Here it records what it was asked and answers what the test sets; the real one is in test_run_page.mjs.
+let prdHeldAsk = [], prdHeldAnswer = true;
+async function prdValveHeldConfirm(n, kind) { prdHeldAsk.push([n, kind]); return prdHeldAnswer; }
 const stoppedSince = since => stopCount !== since;
 let machineState = {};
 let calibData = { offset_frame: 'nozzle_1', nozzles: {} };
@@ -2607,6 +2611,18 @@ const C7_KINDS = st => st.begins.map(b => b.kind);
   h.page('VCAL.busy = true');
   const r = await h.run('vcalRelease()');
   report('💨 while a plan of this page runs: refused, and no valve command is sent', r === false && h.calls.length === 0 && h.out('vcalAOut').includes('در حال اجراست'), h.out('vcalAOut').slice(0, 120));
+}
+{
+  // 💨 asks the held-part confirm for its nozzle first (plan step 21 review): a refused confirm sends no valve command and says the vacuum was not closed.
+  const hk = harness({ inputs: { vcalANoz: '1' } });
+  hk.page('prdHeldAnswer = false');
+  const rk = await hk.run('vcalRelease()');
+  const hy = harness({ inputs: { vcalANoz: '1' } });
+  const ry = await hy.run('vcalRelease()');
+  const askK = hk.page('JSON.stringify(prdHeldAsk)'), askY = hy.page('JSON.stringify(prdHeldAsk)');
+  report('💨 asks the held-part confirm for its nozzle (vacuum_off) before it sends; a refused confirm sends no valve command and says the vacuum was not closed',
+    rk === false && hk.ofKind('api').length === 0 && hk.calls.length === 0 && hk.out('vcalAOut').includes('بسته نشد') && askK === '[[1,"vacuum_off"]]'
+    && ry === true && askY === '[[1,"vacuum_off"]]' && hy.ofKind('api').length === 1, `${rk} ${ry} ${askK} ${askY} ${hk.out('vcalAOut').slice(0, 100)}`);
 }
 {
   // The target from the selected component: the board angle through the flips, plus the fiducial's rotation, wrapped to ±180.

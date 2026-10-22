@@ -781,13 +781,19 @@ $fileAfter = Read-SimRunState
 Check ([string]$fileAfter.state -ceq 'interrupted' -and [string]$fileAfter.why.code -ceq 'server_restarted') "(8) the checkpoint is written back as interrupted"
 Invoke-SimTicks 20
 Check ((Get-SinceMark $mark) -eq 0) "(8) 20 ticks after the restart still send nothing: an interrupted run is not resumed, and nothing starts by itself"
-$rs = Resume-Run
-Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(8) Resume-Run refuses an interrupted run (run_not_resumable): undoing r_open and the held part is step 21's"
+Check ([bool](Get-RunStatus).resumable) "(8) the interrupted run is resumable (step 21: its checkpoint keeps the placement ledger, and air is a mode this build runs)"
 # A second load of the same file does not journal the end again.
 $script:simJournal.Clear()
 $script:run = $null
 Initialize-RunState
 Check ([string]$script:run.state -ceq 'interrupted' -and (Get-SimJournal 'run.end').Count -eq 0) "(8) a second restart loads the interrupted run and does not journal its end a second time"
+# Step 21: the stop recovery takes an interrupted run up again. The simulator's machine is still armed and has its datum (a server restart does not
+# change that), so the preflight passes: the R turn the run left is undone first, then the placements the ledger does not count are done.
+$mark = [MachineSim]::Mark()
+$rs = Resume-Run
+$endRs = $false
+if ($rs.ok) { $endRs = Wait-SimRunEnd 3000 }
+Check ($rs.ok -and $endRs -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and @($script:run.r_open.Keys).Count -eq 0 -and (Get-SinceMark $mark) -gt 0) "(8) Resume-Run takes the interrupted run up again: the R turn is undone first and the run completes 2 of 2 with no nozzle left turned (what was left undone is step 21's)"
 # And a new run can be started once the operator has reset and armed again; the nozzle the old run left turned is a warning.
 Reset-SimWorld
 $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
@@ -828,15 +834,20 @@ $again = Start-Run (ConvertTo-SimPlanObject $p1)
 Check (-not $again.ok -and [string]$again.code -ceq 'run_active') "(9) Start-Run while a run holds the machine is refused: run_active"
 Check ([string]$script:run.state -ceq 'running' -and (Get-SinceMark $mark) -eq 0) "(9) and the run in progress is untouched"
 
-# The mode this build does not run. Plan step 20 built pick_to_reject, so this list lost it (it was 'pick_to_reject', 'production'); production
-# stays refused until step 21 gives it its place ops, and the build still names exactly the two modes it runs.
+# A mode the plan validator knows and this build does not run is refused with run_mode_unavailable, whatever the plan. Plan step 20 built
+# pick_to_reject and plan step 21 built production, so every mode the validator knows is built now and the refusal has nothing left to refuse in
+# the real build: the mechanism is pinned by hiding production from the build's list for these checks (the list the page reads as modes_built),
+# then the real list is restored and asserted - three modes, nothing hidden.
+$script:realModesBuilt = ${function:Get-RunModesBuilt}
+function Get-RunModesBuilt { return @('air', 'pick_to_reject') }
 foreach ($mode in @('production')) {
     Reset-SimWorld
     $mark = [MachineSim]::Mark()
     $res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false $mode 'off'))
-    Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable' -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) "(9) mode $mode is refused with run_mode_unavailable: nothing sent, no run, no file"
+    Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable' -and $null -eq $script:run -and (Get-SinceMark $mark) -eq 0 -and -not (Test-Path -LiteralPath $script:runStateFile)) "(9) a mode the build does not run ($mode, hidden from the list for this check) is refused with run_mode_unavailable: nothing sent, no run, no file"
 }
-Check ((@(Get-RunModesBuilt) -join ',') -ceq 'air,pick_to_reject') "(9) the build runs exactly air and pick_to_reject (plan step 20 added the second; production is step 21)"
+Set-Item -Path function:Get-RunModesBuilt -Value $script:realModesBuilt
+Check ((@(Get-RunModesBuilt) -join ',') -ceq 'air,pick_to_reject,production') "(9) the build runs exactly air, pick_to_reject and production (plan step 20 added the second, step 21 the third)"
 # pick_to_reject is no longer refused for its mode (it was, with run_mode_unavailable, until step 20): in this world (the reject station and
 # the pick data taught) it starts, and Start-Run, as always, sends nothing - the first op is the next tick's. The pick run is tested in
 # test_cycle_pick.ps1; here the operator's STOP ends this one at once, and nothing is left running for the next part.
@@ -1004,14 +1015,27 @@ $null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
 Invoke-SimDoorStop 'while paused'
 $null = Wait-SimRunEnd 200
 Check ([string]$script:run.state -ceq 'stopped' -and (Get-SimStopProblems).Count -eq 0) ("(10) a second-door STOP while paused ends the run stopped: " + ((Get-SimStopProblems) -join " | "))
+$markR = [MachineSim]::Mark()
 $rs = Resume-Run
-Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(10) a stopped run cannot be resumed (run_not_resumable)"
+Check (-not $rs.ok -and [string]$rs.code -ceq 'run_check_failed' -and [string]$rs.text -match 'not resumed' -and (@($rs.check.problems | ForEach-Object { [string]$_.code }) -contains 'gantry_not_ready') -and (Get-SinceMark $markR) -eq 0 -and [string]$script:run.state -ceq 'stopped') "(10) a stopped run is resumable in principle (step 21), but a stop disarms: Resume-Run is refused by the plan's own check (run_check_failed, gantry_not_ready, 'the run was not resumed'), sends nothing and leaves the run stopped"
 $mark = [MachineSim]::Mark()
 Invoke-SimTicks 20
 Check ((Get-SinceMark $mark) -eq 0) "(10) nothing resumes by itself after a stop"
 $pa = Abandon-Run
 $ends = @(Get-SimJournal 'run.end')
 Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled' -and $ends.Count -eq 2 -and [string]$ends[0].data.end_state -ceq 'stopped' -and [string]$ends[1].data.end_state -ceq 'cancelled') "(10) a stopped run can be abandoned: cancelled, after the stop's own run.end"
+
+# Step 21: the same stop, then the vendor's reset (arm, head reset, datum), and the run is taken up again and finishes (an air run: no part, nothing to carry).
+Reset-SimWorld
+$null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
+$null = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
+Invoke-SimDoorStop 'while paused'
+$null = Wait-SimRunEnd 200
+$null = Invoke-SimReset
+$rs = Resume-Run
+$endRs = $false
+if ($rs.ok) { $endRs = Wait-SimRunEnd 3000 }
+Check ($rs.ok -and $endRs -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and (Get-SimViolations).Count -eq 0) "(10) after the reset a run stopped while paused is taken up again and completes 2 of 2 (step 21)"
 
 Reset-SimWorld
 $null = Start-SimRun (New-SimPlan 1 2 4 $true 'air' 'off')
@@ -1122,7 +1146,11 @@ function Test-FirstDoneUntouched([string]$name, [string]$shaBefore) {
 # --- the first-run record is written by a run that COMPLETES, and by nothing else
 Reset-SimWorld
 $sha0 = Get-Hex64 $script:cycleFile
+# Production is built (plan step 21), so a start refused for its mode is made by hiding a mode from the build's list for the fixture (see (9)).
+$script:realModesBuilt = ${function:Get-RunModesBuilt}
+function Get-RunModesBuilt { return @('air', 'pick_to_reject') }
 $res = Start-Run (ConvertTo-SimPlanObject (New-SimPlan 1 2 4 $false 'production' 'off'))
+Set-Item -Path function:Get-RunModesBuilt -Value $script:realModesBuilt
 Check (-not $res.ok -and [string]$res.code -ceq 'run_mode_unavailable') "(12) fixture: a start refused for its mode"
 Test-FirstDoneUntouched "a start refused for its mode (run_mode_unavailable)" $sha0
 $bad = New-SimPlan 1 2 4 $false 'air' 'off'

@@ -2148,7 +2148,7 @@
         <span class="badge" id="prdBadge">اجرایی در جریان نیست</span>
       </div>
       <div class="warn-note" id="prdWarn">⚠ این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.</div>
-      <div class="note">سرور خودش چرخه را اجرا می‌کند و صفحه فقط برنامه را می‌فرستد و پیشرفت را نشان می‌دهد. این ساخت دو حالت را اجرا می‌کند. «حرکت هوایی»: نازل بدون قطعه، بدون وکیوم و بدون فیدر روی جای برداشتن و گذاشتن می‌رود و تا بالای سطح پایین می‌آید. «برداشتن و دور ریختن»: فیدر ضربه می‌زند، وکیوم نازل باز می‌شود، نازل قطعه را از فیدر برمی‌دارد و در محل دورریز رها می‌کند؛ هیچ قطعه‌ای روی برد گذاشته نمی‌شود، پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند (پیش از اجرا خودتان روشنش کنید) و دمیدن هوا (فوت) فرستاده نمی‌شود. حالت «تولید» را سرور هنوز نمی‌پذیرد: صفحه از سرور می‌پرسد کدام نوع اجرا را دارد و آن‌هایی را که ندارد خاکستری می‌کند، و پیش از خواندن مارک‌ها و پیش از هر حرکتی دوباره می‌پرسد؛ اگر جواب نرسد، شروع رد می‌شود. هر چیز دیگری که ماشین را حرکت می‌دهد (جوگ، فیدر، شیر) تا وقتی اجرا در جریان است رد می‌شود؛ روی «مکث» همه‌چیز آزاد است.</div>
+      <div class="note">سرور خودش چرخه را اجرا می‌کند و صفحه فقط برنامه را می‌فرستد و پیشرفت را نشان می‌دهد. این ساخت سه حالت را اجرا می‌کند. «حرکت هوایی»: نازل بدون قطعه، بدون وکیوم و بدون فیدر روی جای برداشتن و گذاشتن می‌رود و تا بالای سطح پایین می‌آید. «برداشتن و دور ریختن»: فیدر ضربه می‌زند، وکیوم نازل باز می‌شود، نازل قطعه را از فیدر برمی‌دارد و در محل دورریز رها می‌کند؛ هیچ قطعه‌ای روی برد گذاشته نمی‌شود، پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند (پیش از اجرا خودتان روشنش کنید) و دمیدن هوا (فوت) فرستاده نمی‌شود. «تولید»: همان برداشتن، و بعد نازل قطعه را با زاویه‌اش روی برد می‌برد، تا عمق گذاشتن پایین می‌آید، وکیوم را می‌بندد و بالا می‌آید؛ قطعه واقعاً روی برد می‌رود. بررسی قطعه خاموش است، پس هر قطعه «گذاشته‌شده، بررسی‌نشده» ثبت می‌شود و هیچ حسگری نمی‌داند قطعه ماند. اگر اجرا با STOP یا خطا بایستد و بعد ریست بزنید، «ادامه» همان اجرا را ادامه می‌دهد: قطعه‌ای که گذاشته‌شده ثبت است دوباره گذاشته نمی‌شود و قطعه‌ای که روی نازل مانده به محل دورریز می‌رود؛ اگر قطعه‌ها را با دست برداشتید «نازل‌ها خالی‌اند» را بزنید. صفحه از سرور می‌پرسد کدام نوع اجرا را دارد و آن‌هایی را که ندارد خاکستری می‌کند، و پیش از خواندن مارک‌ها و پیش از هر حرکتی دوباره می‌پرسد؛ اگر جواب نرسد، شروع رد می‌شود. هر چیز دیگری که ماشین را حرکت می‌دهد (جوگ، فیدر، شیر) تا وقتی اجرا در جریان است رد می‌شود؛ روی «مکث» همه‌چیز آزاد است.</div>
       <div class="row">
         <label class="field"><span class="fl">نوع اجرا</span>
           <select id="prdMode" class="fi" onchange="prdOptionChanged()">
@@ -2168,6 +2168,7 @@
         <button data-motion class="btn btn-go" id="prdStartBtn" onclick="prdStart()">▶ شروع اجرا</button>
         <button class="btn btn-warn" id="prdPauseBtn" onclick="prdPause()" disabled>⏸ مکث</button>
         <button data-motion class="btn btn-primary" id="prdResumeBtn" onclick="prdResume()" disabled>▶ ادامه</button>
+        <button class="btn" id="prdEmptyBtn" onclick="prdNozzlesEmpty()" disabled>نازل‌ها خالی‌اند</button>
         <button class="btn" id="prdAbandonBtn" onclick="prdAbandon()" disabled>پایان این اجرا</button>
         <button class="btn btn-danger" id="prdStopBtn" onclick="emergencyStop()">🛑 STOP</button>
       </div>
@@ -2718,6 +2719,8 @@ function renderPowerOnBar(st) {
 // vcalRun while it runs, so the two never command the machine at once.
 async function pressReset() { return pageMotion('pressReset', () => pressResetRun()); }
 async function pressResetRun() {
+  // A held part: the reset's 00<n>q lets it go where the head stands (plan step 21). Asked before anything is sent; the press then goes on or is dropped.
+  if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   if ((!machineState.armed || !machineState.gantry_enabled)
       && !confirm("ریست: درایوهای X و Y روشن می‌شوند، هد ریست می‌شود و همهٔ نازل‌ها روی سنسور خود بالا می‌روند، گانتری به سنسورهای گوشهٔ راست-عقب می‌رود و بعد روی نقطهٔ Home می‌ایستد.\nدست روی E-Stop باشد. ادامه؟")) return;
   const r = await api('/api/datum/reset');
@@ -3037,14 +3040,17 @@ const REFUSAL_CODE_FA = {
   // when a run is started or resumed and a reason when a running one is stopped. The executor's other fault codes are in PRD_WHY_FA.
   run_busy: 'سرور این فرمان را نپذیرفت، چون یک اجرای چرخه در جریان است (در حال اجرا یا در حال رفتن به مکث). هیچ فرمانی فرستاده نشد و چیزی تغییر نکرد. اول «مکث» را بزنید و صبر کنید اجرا بایستد (بعد همه‌چیز آزاد است)، یا STOP بزنید.',
   run_active: 'یک اجرا هم‌اکنون روی سرور فعال است، پس اجرای دیگری شروع نشد. اول آن را تمام کنید («پایان این اجرا» روی مکث یا بعد از توقف) یا STOP بزنید.',
-  run_check_failed: 'سرور برنامه را موقع شروع دوباره بررسی کرد و مشکل پیدا کرد؛ اجرا شروع نشد و چیزی حرکت نکرد. فهرست مشکل‌ها با راه رفعشان زیر کارت اجرا آمده است.',
+  run_check_failed: 'سرور برنامه را موقع شروع (یا ادامه) دوباره بررسی کرد و مشکل پیدا کرد؛ اجرا شروع یا ادامه پیدا نکرد و چیزی حرکت نکرد. فهرست مشکل‌ها با راه رفعشان زیر کارت اجرا آمده است. بعد از STOP اول «⟲ ریست» بزنید: STOP ARM، درایوها و مرجع را برمی‌دارد.',
   run_check_stopped: 'یک STOP موقع بررسی برنامه اجرا شد، پس اجرا شروع نشد و چیزی حرکت نکرد.',
-  run_mode_unavailable: 'سرور این نوع اجرا را هنوز ندارد (این ساخت فقط «حرکت هوایی» و «برداشتن و دور ریختن» را اجرا می‌کند و «تولید» را نه)؛ اجرا شروع نشد و چیزی حرکت نکرد.',
+  run_mode_unavailable: 'سرور این نوع اجرا را ندارد (نوع‌هایی که اجرا می‌کند در همین کارت نوشته شده است)؛ اجرا شروع نشد و چیزی حرکت نکرد.',
   run_files_unavailable: 'سرور نتوانست فایل‌های اجرا (run-plan.json و run-state.json) را بنویسد، پس اجرا شروع نشد و چیزی فرستاده نشد. پوشهٔ سرور را بررسی کنید.',
   run_state_unreadable: 'فایل وضعیت اجرای قبلی خوانده نشد و معلوم نیست نازلی چرخیده مانده یا نه. اجرای تازه شروع نشد. نازل‌ها را با چشم ببینید و «پایان این اجرا» را بزنید، بعد دوباره شروع کنید.',
   run_not_active: 'اجرایی نیست که این کار را بپذیرد (مکث فقط برای اجرای در جریان، ادامه فقط برای اجرای روی مکث، و پایان فقط برای اجرای روی مکث یا متوقف‌شده). چیزی تغییر نکرد.',
   run_files_changed: 'داده‌هایی که این اجرا از روی آن‌ها حساب شد (فایل فیدرها، تنظیمات چرخه یا کالیبراسیون نازل‌ها) از زمان شروع اجرا عوض شده، و اجرا همان موقعیت‌ها و تنظیم‌های لحظهٔ شروعش را نگه می‌دارد؛ پس ادامه داده نشد و چیزی حرکت نکرد. فایل را به حالت قبل برگردانید، یا «پایان این اجرا» را بزنید و از اول با داده‌های جدید شروع کنید.',
-  run_not_resumable: 'فقط اجرایی که روی مکث است ادامه پیدا می‌کند؛ اجرایی که با STOP یا خطا متوقف شد یا سرور برایش دوباره راه افتاد در این ساخت ادامه پیدا نمی‌کند. «پایان این اجرا» را بزنید و در صورت لزوم از اول شروع کنید.',
+  run_not_resumable: 'این کار برای این اجرا ممکن نیست. ادامه فقط برای اجرایی است که روی مکث است، یا با STOP، خطا یا راه افتادن دوبارهٔ سرور متوقف شده و فایل وضعیتش ثبت قطعه‌ها را نگه می‌دارد؛ اجرای در جریان، تمام‌شده یا پایان‌یافته، و اجرایی که ثبت قطعه‌هایش خوانده نمی‌شود ادامه پیدا نمی‌کند. «نازل‌ها خالی‌اند» هم فقط برای اجرای متوقف‌شده است (اجرای در جریان یا روی مکث هنوز قطعه‌اش را انتظار دارد). چیزی حرکت نکرد و چیزی فرستاده نشد. اگر لازم است «پایان این اجرا» را بزنید و از اول شروع کنید.',
+  // The stop recovery (plan step 21): what a resume needs beyond the preflight. Each sent nothing and moved nothing.
+  run_plan_unreadable: 'برنامه‌ای که این اجرا با آن شروع شد (فایل run-plan.json) خوانده نشد یا برنامهٔ اجرای دیگری است، و ادامه فقط با همان برنامه ممکن است؛ پس ادامه داده نشد و چیزی حرکت نکرد. «پایان این اجرا» را بزنید و از اول شروع کنید.',
+  held_no_reject: 'روی یکی از نازل‌ها هنوز قطعه‌ای فرض می‌شود و محل دورریز آموزش داده نشده، پس اجرا نمی‌تواند قطعه را ببرد و رها کند؛ ادامه داده نشد، چیزی حرکت نکرد و چیزی فرستاده نشد. یا محل دورریز را در کارت «فیدرها و ارتفاع‌ها» یاد بدهید، یا قطعه‌ها را با دست از نازل‌ها بردارید و «نازل‌ها خالی‌اند» را بزنید.',
   // The preflight and the watch (a start, a resume, and a running run that loses one of them): each is a condition of the machine.
   not_armed: 'دستگاه ARM نیست. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا ARM رفته باشد اجرا متوقف شده است. اول ARM کنید.',
   gantry_not_enabled: 'درایوهای گانتری روشن نیستند. اجرا شروع یا ادامه پیدا نمی‌کند، و اگر وسط اجرا خاموش شده باشند اجرا متوقف شده است. ARM کنید و «⟲ ریست» بزنید.',
@@ -5194,6 +5200,8 @@ async function vcalRelease() {
   const out = VCAL_UI.part.out;
   if (VCAL.busy) { vcalSetHtml(out, 'یک برنامه‌ی کالیبراسیون در حال اجراست؛ وکیوم در میانه‌ی آن خاموش نمی‌شود: ⏹ را بزنید و بعد از پایان برنامه رها کنید.'); return false; }
   if (n === null) { vcalSetHtml(out, 'نازلی برای رها کردن انتخاب نشده است.'); return false; }
+  // A nozzle the server's run holds a part on (plan step 21): the same question the Reset asks, because this press lets that part go too.
+  if (!(await prdValveHeldConfirm(n, 'vacuum_off'))) { vcalSetHtml(out, `وکیوم نازل ${vcalN(n)} بسته نشد: اجرای سرور روی این نازل قطعه فرض می‌کند و تأیید نکردید.`); return false; }
   // The part may be off the nozzle from here on: no check of it is the part on the nozzle any more, so a ⟳ or ↔ that
   // follows measures again (C7 review: a check kept across a release was turned after it).
   VCAL.lastPart = null;
@@ -6851,17 +6859,23 @@ async function zeroAllRotations() {
   }
 }
 
+// A press that closes a nozzle's vacuum, or opens its blow, lets go of a part the server's run may be holding on it: it asks first, as the Reset does
+// (prdValveHeldConfirm, plan step 21 review). Opening the vacuum, or closing the blow, lets nothing go and is never asked.
 async function toggleNozValve(noz, type) {
   const curr = machineState.valves && machineState.valves[`${type==='vacuum'?'v':'b'}_${noz}`];
   const state = curr ? 0 : 1;
+  const lets = (type === 'vacuum' && state === 0) || (type !== 'vacuum' && state === 1);
+  if (lets && !(await prdValveHeldConfirm(noz, type === 'vacuum' ? 'vacuum_off' : 'blow'))) { logAction('فرمان شیر نازل ' + noz + ' فرستاده نشد: روی این نازل قطعه فرض می‌شد و تأیید نکردید.'); return; }
   await api(`/api/head/valve?nozzle=${noz}&type=${type}&state=${state}`);
 }
 
 async function purgeNozzle(noz) {
+  if (!(await prdValveHeldConfirm(noz, 'purge'))) { logAction('پرج نازل ' + noz + ' فرستاده نشد: روی این نازل قطعه فرض می‌شد و تأیید نکردید.'); return; }
   await api(`/api/head/purge?nozzle=${noz}&ms=120`);
 }
 
 async function allValves(act) {
+  if (act === 'vacuum_off' && !(await prdResetHeldConfirm('vacuum_off'))) { logAction('بستن وکیوم‌ها فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   await api(`/api/head/all-valves?action=${act}`);
 }
 
@@ -6892,6 +6906,7 @@ async function allZUpMasterRun() {
 // to reach the head board's Z lifts (106r's effect on a Z lift is unproven).
 async function zHomeBoard() { return pageMotion('zHomeBoard', () => zHomeBoardRun()); }
 async function zHomeBoardRun() {
+  if (!(await prdResetHeldConfirm('reset'))) { logAction('ریست هد فرستاده نشد: روی نازل‌ها قطعه فرض می‌شد و تأیید نکردید.'); return; }
   const r = await api('/api/head/z-home');
   if (r && !r.error) {
     logAction(r.last || 'ریست هد انجام شد.');
@@ -8591,7 +8606,7 @@ function rplOptionChanged() { rplRenderJobLine(); }
 // rplArr, RPL (its busy flag), RPL_WAIT_FA (scripts/test_run_page.mjs pins the list). Every string that came from the server or the job
 // is escaped where it is drawn (esc, rplFill); the Persian is this page's own, keyed by the server's codes.
 const PRD_START_PATH = '/api/run/start';
-const PRD_ROUTES = { status: '/api/status', runStatus: '/api/run/status', check: '/api/run/check', pause: '/api/run/pause', resume: '/api/run/resume', abandon: '/api/run/abandon', cycle: '/api/cycle/data' };
+const PRD_ROUTES = { status: '/api/status', runStatus: '/api/run/status', check: '/api/run/check', pause: '/api/run/pause', resume: '/api/run/resume', abandon: '/api/run/abandon', nozzlesEmpty: '/api/run/nozzles-empty', cycle: '/api/cycle/data' };
 const PRD_POLL_MS = 250;
 const PRD = {
   view: null,        // the run block of the last answer that carried one (status.run), or null: none since the server started
@@ -8602,6 +8617,25 @@ const PRD = {
   last: null,        // { at, uid, mode } of the last start the server accepted
   modes: null,       // the run modes the server's executor runs (GET /api/run/status: modes_built), or null: not read yet / not an answer of that shape
 };
+// Words for the production run and its stop recovery (plan step 21). The part counts are beliefs: nothing on the machine senses a part, so
+// «گذاشته‌شده» is only the fact that the vacuum-off frame left this PC at the place depth.
+const PRD_PROD_CONFIRM_FA = 'در این حالت ماشین فیدرها را ضربه می‌زند، قطعه‌ها را برمی‌دارد، روی برد می‌برد و با بستن وکیوم روی عمق گذاشتن می‌گذارد؛ قطعه واقعاً روی برد می‌رود. بررسی قطعه خاموش است: هر قطعه «گذاشته‌شده، بررسی‌نشده» ثبت می‌شود، یعنی فقط فرمان بستن وکیوم رفته و هیچ حسگری نمی‌داند قطعه روی برد ماند. پمپ وکیوم را این برنامه روشن نمی‌کند، پس پیش از شروع خودتان روشنش کنید. اگر اجرا با STOP بایستد، قطعه‌ای که گذاشته‌شده ثبت است دوباره گذاشته نمی‌شود و قطعه‌ای که روی نازل مانده به محل دورریز می‌رود.';
+const PRD_PROD_NOTE_FA = '⚠ در حالت تولید «گذاشته‌شده» فقط یعنی فرمان بستن وکیوم روی عمق گذاشتن از این کامپیوتر رفت. هیچ‌چیز نمی‌داند قطعه روی برد ماند، کج افتاد یا همچنان به نازل چسبیده بود؛ بررسی قطعه خاموش است (گام ۲۲)، پس هر قطعه «بررسی‌نشده» است. برد را با چشم ببینید.';
+// What each outcome of a part the recovery settled means, by the server's code (status.run.released[].outcome).
+const PRD_RELEASED_FA = {
+  rejected: 'به محل دورریز برده و رها شد؛ برای جای آن قطعهٔ تازه برداشته می‌شود.',
+  lost: 'وکیومش بسته شد و قطعه همان‌جا که هد ایستاده بود افتاد؛ جایش معلوم نیست و برای جای آن قطعهٔ تازه برداشته می‌شود. ماشین را با چشم ببینید.',
+  removed: 'شما با دست برداشتید (حرف شماست: چیزی بررسی نشد)؛ برای جای آن قطعهٔ تازه برداشته می‌شود.',
+  placed_unverified: 'وکیومش وقتی بسته شد که نازل روی نقطهٔ گذاشتن بود، پس ممکن است روی برد افتاده باشد. «گذاشته‌شده و بررسی‌نشده» حساب شد و دوباره گذاشته نمی‌شود؛ پد را با چشم ببینید.',
+};
+const PRD_COUNT_FA = [['placed', 'گذاشته‌شده'], ['unchecked', 'از آن‌ها بررسی‌نشده'], ['rejected', 'به دورریز برده‌شده'], ['lost', 'افتاده (گم‌شده)'], ['removed', 'با دست برداشته‌شده'], ['uncertain', 'نامطمئن (ممکن است روی برد باشد)']];
+// The three places a press can let go of a held part (plan step 21): the vendor's Reset and head reset send 00<n>q to every nozzle, and «همهٔ وکیوم‌ها خاموش»
+// closes them all. Each asks first, with a confirm and not a block: the operator may have the part in hand. {n} is the nozzle list.
+const PRD_RESET_HELD_FA = 'نازل‌های {n} قطعه نگه داشته‌اند. ریست هد خلأ را قطع می‌کند و قطعه همان‌جا می‌افتد. اول E-Stop را بزنید و قطعه‌ها را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.';
+const PRD_RESET_KEEPS_FA = 'نازل‌های {n} قطعه نگه داشته‌اند. طبق تنظیم head_reset_keeps_held در cycle.json، ریست هد وکیوم این نازل‌ها را باز می‌گذارد و فقط بقیهٔ کارش را می‌کند، پس قطعه روی نازل می‌ماند تا «ادامه» آن را به محل دورریز ببرد. ⚠ هنوز دیده نشده که ریست لیفت‌ها را وقتی وکیوم باز است درست Home کند؛ دست روی E-Stop.';
+const PRD_RESET_ASK_FA = 'با این حال ریست انجام شود؟';
+const PRD_VACOFF_HELD_FA = 'نازل‌های {n} قطعه نگه داشته‌اند. بستن وکیوم همهٔ نازل‌ها قطعه را همان‌جا رها می‌کند و می‌افتد. اول E-Stop را بزنید و قطعه‌ها را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.';
+const PRD_VACOFF_ASK_FA = 'با این حال وکیوم‌ها بسته شود؟';
 const PRD_RESIDUALS_FA = 'این کارت چرخه را حرکت می‌دهد و عملکرد ایمنی ندارد. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در نرم‌افزار سرور است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z یک باور است؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است، یعنی نازل ممکن است بعد از توقف پایین بماند. اولین اجرای واقعی هر حالت فقط با حضور خودتان و دست روی E-Stop.';
 const PRD_PRESENCE_FA = 'حضور اپراتور: سرور هر درخواست وضعیت را، از این صفحه یا از هر صفحه و ابزار دیگر، نشانهٔ زنده بودن حساب می‌کند. اگر ۱۰ ثانیه هیچ نرسد، اجرا مکث می‌کند (متوقف نمی‌شود، و ایمنی نیست). این فقط نشان می‌دهد صفحه‌ای باز است و جواب می‌دهد، نه اینکه کسی ماشین را می‌بیند. وضعیت این پایش برای هر اجرا پس از شروع همین‌جا نوشته می‌شود.';
 const PRD_FIRST_FA = 'اولین اجرای این حالت: دست روی E-Stop؟';
@@ -8616,10 +8650,15 @@ const PRD_STATE_NOTE_FA = {
   running: 'اجرا در جریان است. برای ایستادن مکث بزنید (بعد از قطعهٔ جاری می‌ایستد) یا STOP.',
   pausing: 'مکث خواسته شده و اجرا بعد از قطعهٔ جاری می‌ایستد؛ تا آن موقع باز هم همه‌چیز غیر از مکث و STOP رد می‌شود. «ادامه» مکث را پس می‌گیرد.',
   paused: 'اجرا روی مکث است و مرجع و درایوها سر جایشان‌اند. تا ادامه ندهید چیزی تکان نمی‌خورد، و در این حالت جوگ و بقیهٔ دکمه‌ها آزادند. اگر ماشین را جابه‌جا کنید، «ادامه» پیش از حرکت دوباره بررسی می‌کند و اگر مرجع عوض شده باشد رد می‌کند.',
-  stopped: 'اجرا با STOP یا خطا متوقف شد و در این ساخت ادامه پیدا نمی‌کند. ⚠ نازل ممکن است پایین مانده باشد (اثر 106r روی Z ثابت نشده): با چشم ببینید. بعد «پایان این اجرا» را بزنید و در صورت لزوم از اول شروع کنید.',
+  stopped: 'اجرا با STOP یا خطا متوقف شد و ادامه پیدا نمی‌کند (نوعش در این ساخت نیست یا فایل وضعیتش ثبت قطعه‌ها را ندارد). ⚠ نازل ممکن است پایین مانده باشد (اثر 106r روی Z ثابت نشده): با چشم ببینید. بعد «پایان این اجرا» را بزنید و در صورت لزوم از اول شروع کنید.',
   completed: 'همهٔ قطعه‌های برنامه تمام شد؛ درایوها و مرجع سر جایشان‌اند و Disarm با شماست.',
   cancelled: 'این اجرا را شما پایان دادید. نازل‌هایی که R‌شان چرخیده بود همان‌طور مانده‌اند (فهرستشان پایین می‌آید).',
-  interrupted: 'سرور وسط اجرا دوباره راه افتاد و اجرا قطع شد. گانتری، مرجع و زاویهٔ R مثل قبل نیستند و اجرا ادامه پیدا نمی‌کند. «پایان این اجرا» را بزنید.',
+  interrupted: 'سرور وسط اجرا دوباره راه افتاد و اجرا قطع شد. گانتری، مرجع و زاویهٔ R مثل قبل نیستند، و ثبت قطعه‌های این اجرا خوانده نشد یا نوعش در این ساخت نیست، پس ادامه پیدا نمی‌کند. «پایان این اجرا» را بزنید.',
+};
+// The same two states when the run CAN be taken up again (status.run.resumable: its checkpoint keeps the placement ledger, plan step 21).
+const PRD_RESUME_NOTE_FA = {
+  stopped: 'اجرا با STOP یا خطا متوقف شد. قطعه‌ای که گذاشته‌شده ثبت است دوباره گذاشته نمی‌شود و بقیه مانده‌اند. ⚠ نازل ممکن است پایین مانده باشد (اثر 106r روی Z ثابت نشده)، و STOP وکیوم را نمی‌بندد، پس ممکن است روی نازلی قطعه مانده باشد: با چشم ببینید. برای ادامه اول «⟲ ریست» (ARM، ریست هد و مرجع) و بعد «ادامه» را بزنید؛ اجرا اول R نازل‌ها را برمی‌گرداند و قطعه‌های روی نازل را به محل دورریز می‌برد و رها می‌کند، بعد برای جای آن‌ها قطعهٔ تازه برمی‌دارد. اگر خودتان قطعه‌ها را با دست از نازل‌ها برداشتید، پیش از ریست «نازل‌ها خالی‌اند» را بزنید. یا «پایان این اجرا».',
+  interrupted: 'سرور وسط اجرا دوباره راه افتاد. گانتری، مرجع و زاویهٔ R مثل قبل نیستند، ولی ثبت قطعه‌ها خوانده شد: قطعه‌ای که گذاشته‌شده ثبت است دوباره گذاشته نمی‌شود. ⚠ نازل‌ها و قطعه‌های روی آن‌ها را با چشم ببینید (وکیوم با راه افتادن سرور بسته نشده). برای ادامه اول «⟲ ریست» و بعد «ادامه» را بزنید؛ اجرا اول R را برمی‌گرداند و قطعه‌های روی نازل را به محل دورریز می‌برد و بعد قطعهٔ تازه برمی‌دارد. اگر قطعه‌ها را با دست برداشتید «نازل‌ها خالی‌اند» را بزنید. یا «پایان این اجرا».',
 };
 // The op the status names (cycle.ps1: current.op), in words.
 const PRD_OP_FA = {
@@ -8642,8 +8681,16 @@ const PRD_OP_FA = {
 const PRD_OP_PICK_FA = {
   z_pick: 'نازل در فیدر پایین می‌رود، قطعه را برمی‌دارد و بالا می‌آید (قطعه فرضی است: چیزی آن را نمی‌بیند)',
 };
+// And in a production run (plan step 21): the place half is real. vacuum_off is worded to be true of both of its uses in a production run (the
+// part for a placement is let go on the board; after a stop a part that was still on a nozzle is carried to the reject station and let go there).
+const PRD_OP_PRODUCTION_FA = {
+  move_place: 'گانتری به جای قطعه روی برد می‌رود و R تا زاویهٔ قطعه می‌چرخد',
+  z_place: 'نازل روی برد تا عمق گذاشتن پایین می‌رود، قطعه را می‌گذارد و بالا می‌آید (قطعه فرضی است: چیزی آن را نمی‌بیند)',
+  vacuum_off: 'وکیوم نازل بسته می‌شود و قطعه رها می‌شود: روی برد (قطعهٔ برنامه) یا در محل دورریز (قطعه‌ای که بعد از توقف روی نازل مانده بود). باور: برد دریافت فرمان را تأیید نمی‌کند و بررسی قطعه خاموش است',
+};
 function prdOpFa(op, mode) {
   const o = String(op || '');
+  if (mode !== undefined && mode !== null && String(mode) === 'production' && Object.prototype.hasOwnProperty.call(PRD_OP_PRODUCTION_FA, o)) return PRD_OP_PRODUCTION_FA[o];
   if (mode !== undefined && mode !== null && String(mode) !== 'air' && Object.prototype.hasOwnProperty.call(PRD_OP_PICK_FA, o)) return PRD_OP_PICK_FA[o];
   return Object.prototype.hasOwnProperty.call(PRD_OP_FA, o) ? PRD_OP_FA[o] : o;
 }
@@ -8661,6 +8708,8 @@ const PRD_WHY_FA = {
   gantry_unconfirmed: 'رسیدن گانتری تأیید نشد (شمارندهٔ ZMC به موقع نایستاد)، و اجرا متوقف شد.',
   frame_not_sent: 'فرمان Z یا R از این کامپیوتر به برد هد فرستاده نشد، و اجرا متوقف شد. ارتفاع نازل را با چشم ببینید.',
   step_exception: 'یک خطای برنامه در سرور وسط اجرا پیش آمد، و اجرا متوقف شد.',
+  // plan step 21 review: the file that remembers the run could not be written BEFORE a command that cannot be taken back, so the command was not sent.
+  checkpoint_not_written: 'فایل وضعیت اجرا (run-state.json) نوشته نشد (دیسک پر، فایل قفل یا آنتی‌ویروس)، پس سرور فرمانی را که بعد از ارسال پس گرفتنی نیست نفرستاد: رفتن گانتری به نقطهٔ گذاشتن، پایین رفتن نازل روی برد، یا بستن وکیوم روی پد. اجرا متوقف شد و قطعه هنوز روی نازل فرض می‌شود. نازل‌ها و برد را با چشم ببینید، مشکل فایل را برطرف کنید، ریست کنید و «ادامه» را بزنید.',
   software_stop: 'STOP زده شد (دکمه یا درِ دوم توقف).',
   operator_disarm: 'دستگاه Disarm شد.',
   axis_alarm: 'یک محور آلارم داد.',
@@ -8685,7 +8734,12 @@ const PRD_WARN_FA = {
   r_not_returned: { what: 'اجرای قبلی ({run_uid}) R نازل {nozzles} را چرخیده رها کرد و R خانه ندارد که بخوانیم.', fix: 'نازل‌ها را با چشم ببینید؛ این اجرا فرض می‌کند هر نازل همان‌جاست که سرور می‌گوید.' },
   r_unknown: { what: 'فایل وضعیت اجرای قبلی خوانده نشد، پس معلوم نیست نازلی چرخیده مانده یا نه.', fix: 'نازل‌ها را با چشم ببینید.' },
   advance_after_pick: { what: 'فیدرهای {feeders} نوار را بعد از برداشتن جلو می‌برند، پس اجرا پیش از اولین برداشتن از آن‌ها ضربه نمی‌زند: قطعه‌ای که اول برداشته می‌شود همان است که نوار از قبل جلوی نازل گذاشته، و چیزی نیست که ببیند آن‌جا قطعه‌ای هست.', fix: 'اگر مطمئن نیستید قطعه جلوی نازل است، پیش از اجرا یک بار آن فیدرها را از کارت «فیدرها و ارتفاع‌ها» دستی جلو ببرید.' },
+  // plan step 21: what a stop recovery tells the operator it is going to do (the figures are the run's own: the part counts are beliefs).
+  resumed_after_stop: { what: 'این اجرا بعد از توقف ادامه پیدا کرده است: {placed} قطعه گذاشته‌شده ثبت است و دوباره گذاشته نمی‌شود، و {pending} قطعه مانده است. نازل‌هایی که اول قطعه‌شان را به محل دورریز می‌برند (خالی یعنی هیچ): {carry}. نازل‌هایی که R‌شان اول برمی‌گردد (خالی یعنی هیچ): {turned}. تا این‌جا {lost} قطعه افتاده و گم شده و {uncertain} قطعه نامطمئن است (ممکن است روی برد باشد).', fix: 'ماشین و برد را با چشم ببینید: قطعه‌ای که بعد از توقف افتاده یا روی برد کج مانده را فقط شما می‌بینید، و «گذاشته‌شده» فقط یعنی فرمان بستن وکیوم رفته (بررسی قطعه خاموش است).' },
   previous_run_held: { what: 'اجرای قبلی ({run_uid}) روی نازل {nozzles} قطعه‌ای نگه داشته بود و وکیوم آن نازل‌ها بعد از آن بسته شده (با دست یا با ریست هد)، پس قطعه همان‌جا که هد ایستاده بود رها شده است.', fix: 'ماشین، فیدرها و برد را با چشم ببینید و قطعهٔ رهاشده را بردارید.' },
+  // plan step 21 review: a fresh start over a stopped production run that could still be resumed. The new run has no ledger of the old one (its record
+  // file was replaced by this run's), so every pad the old run filled is empty as far as this run knows.
+  previous_run_resumable: { what: 'اجرای قبلی ({run_uid}) تولید بود، ناتمام ایستاده بود و {placed} از {total} قطعه‌اش گذاشته‌شده ثبت بود؛ هنوز می‌شد آن را با «ادامه» از همان‌جا پی گرفت. این اجرای تازه از اول شروع شد و دفتر آن را ندارد (فایل وضعیت اجرا با این اجرا جایگزین شد)، پس اگر همان برد روی دستگاه است، روی پدهای پرشده دوباره قطعه می‌گذارد و دیگر نمی‌شود اجرای قبلی را ادامه داد.', fix: 'اگر همان برد است، همین حالا STOP بزنید و با چشم ببینید کدام پدها پرند؛ اگر بردی تازه گذاشته‌اید، این هشدار را نادیده بگیرید.' },
 };
 // Where a problem sends the operator: the tab and the element that fixes it. Every code of the run-plan check's problem list is here
 // (null: nothing on another card fixes it), and scripts/test_run_page.mjs checks that each tab button and each element exists.
@@ -8763,9 +8817,78 @@ function prdSyncTimer() {
 // that carries no such key says nothing about the run and changes nothing.
 function prdOnStatus(run) {
   if (run === undefined) return;
+  const prev = PRD.view;
   PRD.view = (run && typeof run === 'object') ? run : null;
   prdSyncTimer();
   prdRender();
+  // A run the SERVER finished wrote its own production record at its end (cycle.ps1: Write-RunProductionRecord, through the same writer as the route
+  // below). The page posts NOTHING for a server run - /api/production/record is the browser's route test's - it only re-reads the counters.
+  const now = PRD.view;
+  if (now && prev && now.state === 'completed' && prev.state !== 'completed' && prev.uid === now.uid && typeof loadProductionStats === 'function') {
+    try { Promise.resolve(loadProductionStats()).catch(() => {}); } catch (e) { /* the counters are re-read at the next load */ }
+  }
+}
+// The nozzles the run block says a part is held on, ascending. openOnly: only those whose vacuum is believed open (an entry whose vacuum is
+// believed closed no longer holds anything: something let the part go, and the recovery settles it).
+function prdHeldNozzles(v, openOnly) {
+  const out = [];
+  for (const h of rplArr(v && v.held)) {
+    if (!h || typeof h !== 'object') continue;
+    const n = Number(h.nozzle);
+    if (!Number.isInteger(n) || n < 1) continue;
+    if (openOnly && h.vacuum_open === false) continue;
+    if (!out.includes(n)) out.push(n);
+  }
+  return out.sort((a, b) => a - b);
+}
+const prdNozzlesFa = list => list.map(n => faNum(n)).join('، ');
+// The confirm before a press that lets go of a held part (kind 'reset': the vendor's Reset and the head reset, which send 00<n>q to every nozzle; kind
+// 'vacuum_off': all vacuums off). No held part, no question (true). A confirm and not a block. For a reset the page reads cycle.json first: when
+// head_reset_keeps_held is true and the run is stopped, interrupted or paused, the server leaves those vacuums open, and saying the part falls would be
+// false (a read that fails says the cautious thing: the part falls). Sends nothing but that one read; never rejects.
+// ⚠ Not a safety function: a confirm stops nothing. The standing residuals are unchanged (single-channel E-stop that needs a person, no EDM, no guard
+// interlock, no controller- or drive-enforced travel limit, racking undetected, the vendor boards acknowledge nothing, the effect of 106r unproven).
+async function prdResetHeldConfirm(kind) {
+  const v = PRD.view;
+  const held = prdHeldNozzles(v, true);
+  if (!held.length) return true;
+  let keeps = false;
+  if (kind === 'reset' && (v.state === 'stopped' || v.state === 'interrupted' || v.state === 'paused')) {
+    try {
+      const d = await serverFetch(PRD_ROUTES.cycle, {}, jsonOr(() => null));
+      keeps = !!(d && d.cycle && d.cycle.head_reset_keeps_held === true);
+    } catch (e) { keeps = false; }
+  }
+  const text = keeps ? PRD_RESET_KEEPS_FA : (kind === 'reset' ? PRD_RESET_HELD_FA : PRD_VACOFF_HELD_FA);
+  return confirm(text.replace('{n}', prdNozzlesFa(held)) + '\n\n' + (kind === 'reset' ? PRD_RESET_ASK_FA : PRD_VACOFF_ASK_FA));
+}
+// The same question for the buttons that act on ONE nozzle and so can let go of its part: the vacuum valve's toggle when it closes the vacuum
+// ('vacuum_off'), the blow valve's toggle when it opens the blow ('blow'), the nozzle's purge ('purge'), and the calibration card's release
+// ('vacuum_off'). The question is asked only when the server's run says THAT nozzle holds a part with its vacuum believed open; any other
+// press goes through untouched (true). A confirm and not a block: the operator may have the part in hand. Sends nothing; never rejects.
+// ⚠ Not a safety function: a confirm stops nothing. The standing residuals are unchanged (single-channel E-stop that needs a person, no EDM, no guard
+// interlock, no controller- or drive-enforced travel limit, racking undetected, the vendor boards acknowledge nothing, the effect of 106r unproven).
+const PRD_VALVE_WHAT_FA = { vacuum_off: 'بستن وکیوم این نازل', blow: 'باز کردن شیر دمیدن (فوت) این نازل', purge: 'دمیدن هوای پاک‌کردن (پرج) این نازل' };
+const PRD_VALVE_ASK_FA = { vacuum_off: 'با این حال وکیوم این نازل بسته شود؟', blow: 'با این حال هوا دمیده شود؟', purge: 'با این حال پرج انجام شود؟' };
+const PRD_VALVE_HELD_FA = 'اجرای سرور می‌گوید نازل {n} قطعه نگه داشته است. {what} قطعه را همان‌جا رها می‌کند یا می‌دمد و می‌افتد. اول E-Stop را بزنید و قطعه را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.';
+async function prdValveHeldConfirm(noz, kind) {
+  const n = Number(noz);
+  if (!Number.isInteger(n)) return true;
+  if (!prdHeldNozzles(PRD.view, true).includes(n)) return true;
+  const k = Object.prototype.hasOwnProperty.call(PRD_VALVE_WHAT_FA, kind) ? kind : 'vacuum_off';
+  return confirm(PRD_VALVE_HELD_FA.replace('{n}', faNum(n)).replace('{what}', PRD_VALVE_WHAT_FA[k]) + '\n\n' + PRD_VALVE_ASK_FA[k]);
+}
+// The question before a FRESH start when the server still holds a stopped or interrupted production run that has placed parts and could be resumed:
+// the new run replaces its record (run-state.json), so it can no longer be taken up and the new one knows nothing of the pads it filled. A confirm
+// and not a block (the board may be a new one). No such run, no question (true).
+const PRD_START_OVER_FA = 'اجرای قبلی تولید ({done} از {total} قطعه گذاشته‌شده) ناتمام ایستاده است و هنوز می‌شود با «ادامه» پی گرفته شود. شروع اجرای تازه فایل وضعیت آن را جایگزین می‌کند: دیگر نمی‌شود آن را ادامه داد، و اجرای تازه نمی‌داند کدام پدها پر شده‌اند، پس اگر همان برد روی دستگاه است روی قطعه‌های گذاشته‌شده دوباره قطعه می‌گذارد.\n\nبا این حال اجرای تازه شروع شود؟';
+function prdStartOverConfirm() {
+  const v = PRD.view;
+  if (!v || typeof v !== 'object') return true;
+  if (v.mode !== 'production' || (v.state !== 'stopped' && v.state !== 'interrupted') || v.resumable !== true) return true;
+  const done = prdInt(v.done);
+  if (done < 1) return true;
+  return confirm(PRD_START_OVER_FA.replace('{done}', faNum(done)).replace('{total}', faNum(prdInt(v.total))));
 }
 
 // --- words for the run --------------------------------------------------------------------------------------------------------
@@ -8856,10 +8979,26 @@ function prdHeldHtml(v) {
   const st = String(v.state || '');
   const items = list.map(h => `نازل <bdi>${esc(faNum(h.nozzle))}</bdi> (قطعهٔ <bdi>${esc(h.ref)}</bdi>، فیدر <bdi>${esc(faNum(h.feeder))}</bdi>، ${esc(Object.prototype.hasOwnProperty.call(PRD_HELD_STATE_FA, h.state) ? PRD_HELD_STATE_FA[h.state] : String(h.state))})`).join('، ');
   const tail = (st === 'stopped' || st === 'interrupted' || st === 'cancelled')
-    ? 'STOP یا خطا وکیوم را نمی‌بندد: وکیوم این نازل‌ها همان‌طور که بود مانده است تا قطعه‌ها نیفتند، و پمپ وکیوم را هم این برنامه خاموش نمی‌کند. نازل‌ها و قطعه‌ها را با چشم ببینید.'
+    ? 'STOP یا خطا وکیوم را نمی‌بندد: وکیوم این نازل‌ها همان‌طور که بود مانده است تا قطعه‌ها نیفتند، و پمپ وکیوم را هم این برنامه خاموش نمی‌کند. نازل‌ها و قطعه‌ها را با چشم ببینید. ریست هد وکیوم را می‌بندد و قطعه همان‌جا می‌افتد؛ اگر قطعه‌ها را با دست برداشتید پیش از آن «نازل‌ها خالی‌اند» را بزنید.'
     : st === 'paused' ? 'اجرا روی مکث است: وکیوم این نازل‌ها باز مانده و قطعه‌ها نیفتاده‌اند.'
     : 'وکیوم این نازل‌ها باز است تا قطعه‌ها در محل دورریز رها شوند. این یک باور است: برد دریافت فرمان را تأیید نمی‌کند و حسگری قطعه را نمی‌بیند.';
   return `<div class="warn-note" data-held="${esc(list.length)}">قطعه روی این نازل‌ها فرض می‌شود: ${items}. ${esc(tail)}</div>`;
+}
+// The part counts of a production run, as facts. All six are shown, zeros too: a zero is information (no part fell, none was carried away).
+function prdCountsHtml(v) {
+  if (!v || v.mode !== 'production' || !v.counts || typeof v.counts !== 'object') return '';
+  return `<div class="prd-facts" data-counts="1">${PRD_COUNT_FA.map(([k, label]) => prdFact(label, esc(faNum(prdInt(v.counts[k]))))).join('')}</div>`;
+}
+// The parts a stop recovery settled, newest last (status.run.released), each in words by its outcome; an outcome this table does not know is shown as it came.
+function prdReleasedHtml(v) {
+  const list = rplArr(v && v.released).filter(e => e && typeof e === 'object');
+  if (!list.length) return '';
+  const items = list.map(e => {
+    const known = Object.prototype.hasOwnProperty.call(PRD_RELEASED_FA, e.outcome);
+    const cls = (e.outcome === 'placed_unverified' || e.outcome === 'lost') ? 'rpl-warn' : '';
+    return `<li class="${cls}" data-outcome="${esc(e.outcome)}"><b>نازل <bdi>${esc(faNum(e.nozzle))}</bdi>، قطعهٔ <bdi>${esc(e.ref)}</bdi>، فیدر <bdi>${esc(faNum(e.feeder))}</bdi></b> ${esc(known ? PRD_RELEASED_FA[e.outcome] : String(e.outcome))}</li>`;
+  }).join('');
+  return `<div class="sub"><span class="sub-title">قطعه‌هایی که بعد از توقف حساب شدند</span><ul class="rpl-list">${items}</ul></div>`;
 }
 function prdProgressHtml(v) {
   const st = String(v.state || '');
@@ -8872,7 +9011,8 @@ function prdProgressHtml(v) {
   const op = String(cur.op || '');
   let h = '';
   h += `<div class="prd-verdict ${st === 'completed' ? 'rpl-ok' : (st === 'stopped' || st === 'interrupted') ? 'rpl-bad' : ''}">${esc(PRD_STATE_FA[st] || st || 'نامعلوم')} — ${esc(PRD_MODES_FA[v.mode] || String(v.mode || ''))}</div>`;
-  h += `<div class="note">${esc(Object.prototype.hasOwnProperty.call(PRD_STATE_NOTE_FA, st) ? PRD_STATE_NOTE_FA[st] : '')}</div>`;
+  const noteTable = ((st === 'stopped' || st === 'interrupted') && v.resumable === true) ? PRD_RESUME_NOTE_FA : PRD_STATE_NOTE_FA;
+  h += `<div class="note">${esc(Object.prototype.hasOwnProperty.call(noteTable, st) ? noteTable[st] : '')}</div>`;
   const why = prdWhyFa(v.why && v.why.code, st, v.paused_for);
   if (why) {
     const en = (v.why && typeof v.why.msg === 'string' && v.why.msg) ? ` <span class="note">(${esc(v.why.msg)})</span>` : '';
@@ -8889,6 +9029,9 @@ function prdProgressHtml(v) {
   const ro = (v.r_open && typeof v.r_open === 'object') ? Object.keys(v.r_open).filter(k => Number(v.r_open[k]) !== 0) : [];
   if (ro.length) h += `<div class="warn-note">نازل‌هایی که R‌شان چرخیده و برنگشته است: ${ro.map(k => `<bdi>${esc(faNum(k))}</bdi> (${esc(faNum(v.r_open[k]))} گام)`).join('، ')}. R بازخورد ندارد؛ با چشم ببینید.</div>`;
   h += prdHeldHtml(v);
+  h += prdCountsHtml(v);
+  if (v.mode === 'production') h += `<div class="warn-note" data-production="1">${esc(PRD_PROD_NOTE_FA)}</div>`;
+  h += prdReleasedHtml(v);
   const warns = rplArr(v.warnings);
   if (warns.length) h += `<div class="sub"><span class="sub-title">هشدارهای این اجرا: جلوی اجرا را نگرفتند</span><ul class="rpl-list">${warns.map(prdWarningHtml).join('')}</ul></div>`;
   h += `<div class="sub"><span class="sub-title">آنچه اجرا فرض می‌کند و نمی‌داند</span><ul class="rpl-list">${prdBeliefLines(v.beliefs).map(l => `<li class="rpl-warn"><b>${esc(l)}</b></li>`).join('')}</ul></div>`;
@@ -8908,7 +9051,9 @@ function prdRender() {
   if (badge) badge.textContent = v ? (PRD_STATE_FA[st] || st) : 'اجرایی در جریان نیست';
   prdSetDisabled('prdStartBtn', PRD.busy || prdRunHeld());
   prdSetDisabled('prdPauseBtn', st !== 'running');
-  prdSetDisabled('prdResumeBtn', st !== 'paused' && st !== 'pausing');
+  const canRecover = !!v && (st === 'stopped' || st === 'interrupted') && v.resumable === true;
+  prdSetDisabled('prdResumeBtn', st !== 'paused' && st !== 'pausing' && !canRecover);
+  prdSetDisabled('prdEmptyBtn', !canRecover || !prdHeldNozzles(v, false).length);
   prdSetDisabled('prdAbandonBtn', st !== 'paused' && st !== 'stopped' && st !== 'interrupted');
   const bel = document.getElementById('prdBeliefs');
   if (bel) bel.textContent = prdPreBelief();
@@ -8983,6 +9128,7 @@ function prdConfirmText(plan, d) {
   const lines = [`اجرای «${PRD_MODES_FA[plan.mode] || plan.mode}» روی سرور شروع شود؟`,
     `${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته` + (plan.skipped.length ? `؛ ${faNum(plan.skipped.length)} قطعهٔ لایهٔ پایین کنار گذاشته می‌شود` : '') + '.'];
   if (plan.mode === 'pick_to_reject') lines.push('', PRD_PICK_CONFIRM_FA);
+  if (plan.mode === 'production') lines.push('', PRD_PROD_CONFIRM_FA);
   if (warns.length) {
     lines.push('', 'هشدارها (جلوی اجرا را نمی‌گیرند):');
     for (const w of warns) {
@@ -9082,6 +9228,7 @@ async function prdStartRun() {
     const firstDone = await prdReadFirstDone(plan.mode);
     if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
     if (!confirm(prdConfirmText(plan, d))) { prdSay('اجرا شروع نشد: تأیید نکردید. چیزی به سرور فرستاده نشد.', 'warn'); return false; }
+    if (!prdStartOverConfirm()) { prdSay('اجرا شروع نشد: اجرای قبلی ناتمام مانده و تأیید نکردید که با شروع تازه جایگزین شود. چیزی به سرور فرستاده نشد؛ برای ادامهٔ آن «ادامه» را بزنید.', 'warn'); return false; }
     if (!firstDone && !confirm(PRD_FIRST_FA)) { prdSay('اجرا شروع نشد: دست روی E-Stop نبود. چیزی به سرور فرستاده نشد.', 'warn'); return false; }
     if (stoppedSince(stops0)) { prdSay('STOP یا Disarm زده شد؛ اجرا شروع نشد و چیزی به سرور فرستاده نشد.', 'bad'); return false; }
     prdSay('در حال فرستادن برنامه به سرور...', '');
@@ -9124,14 +9271,49 @@ async function prdPause() {
   if (d && !d.error) prdSay('مکث خواسته شد: اجرا بعد از قطعهٔ جاری می‌ایستد. برای ایستادن فوری STOP بزنید.', 'ok');
   return d;
 }
+// The confirm before a stop recovery (plan step 21): what it will do, in the run's own figures. The part counts are beliefs.
+function prdRecoverConfirmText(v) {
+  const done = prdInt(v.done), total = prdInt(v.total);
+  const held = prdHeldNozzles(v, false);
+  const turned = Object.keys((v.r_open && typeof v.r_open === 'object') ? v.r_open : {}).filter(k => Number(v.r_open[k]) !== 0).map(Number).filter(Number.isInteger).sort((a, b) => a - b);
+  const c = (v.counts && typeof v.counts === 'object') ? v.counts : {};
+  const lines = ['این اجرا از جایی که ایستاد ادامه پیدا کند؟',
+    `${faNum(done)} قطعه از ${faNum(total)} گذاشته‌شده ثبت است و دوباره گذاشته نمی‌شود.` + (prdInt(c.uncertain) > 0 ? ` ${faNum(prdInt(c.uncertain))} قطعه‌شان نامطمئن است (وقتی وکیومش بسته شد نازل روی نقطهٔ گذاشتن بود).` : '')];
+  if (turned.length) lines.push(`R نازل‌های ${prdNozzlesFa(turned)} اول برمی‌گردد.`);
+  lines.push(held.length ? `قطعهٔ روی نازل‌های ${prdNozzlesFa(held)} اول به محل دورریز برده و رها می‌شود، و برای جای آن‌ها قطعهٔ تازه برداشته می‌شود.` : 'قطعه‌ای روی نازلی فرض نمی‌شود.');
+  lines.push('', 'پیش از این باید ریست زده باشید (ARM، ریست هد و مرجع)؛ سرور شرط‌های شروع را دوباره بررسی می‌کند و اگر یکی نبود چیزی حرکت نمی‌کند. ماشین حرکت می‌کند؛ دست روی E-Stop.');
+  return lines.join('\n');
+}
 async function prdResume() {
   const v = PRD.view;
   if (v && v.state === 'paused' && v.paused_for === 'console_lost' && !confirm('اجرا چون صفحه خبر نداده بود مکث کرده است. ادامه بدهید؟ ماشین حرکت می‌کند؛ دست روی E-Stop.')) {
     prdSay('ادامه فرستاده نشد.', 'warn');
     return null;
   }
+  if (v && (v.state === 'stopped' || v.state === 'interrupted') && v.resumable === true && !confirm(prdRecoverConfirmText(v))) {
+    prdSay('ادامه فرستاده نشد.', 'warn');
+    return null;
+  }
+  prdPut('prdProblems', '');
   const d = await api(PRD_ROUTES.resume);
-  if (d && !d.error) prdSay('ادامه فرستاده شد.', 'ok');
+  if (d && !d.error) prdSay(v && (v.state === 'stopped' || v.state === 'interrupted') ? 'ادامه فرستاده شد: اجرا اول R را برمی‌گرداند و قطعه‌های روی نازل را به محل دورریز می‌برد.' : 'ادامه فرستاده شد.', 'ok');
+  // A refusal over the plan's own check lists the problems under the card, as a refused start does.
+  if (d && d.error && d.check && typeof d.check === 'object' && rplArr(d.check.problems).length) prdPut('prdProblems', prdServerProblemsHtml(d.check.problems));
+  return d;
+}
+// «نازل‌ها خالی‌اند»: the operator says the parts a stopped or interrupted run held were taken off the nozzles by hand. It RECORDS that and sends NOTHING
+// (the vacuum is closed by the reset); no sensor reads a nozzle, so it is the operator's word. The server settles each held nozzle as 'removed' and its
+// placement goes back to pending - except a placement whose vacuum-off was already on its way, which nobody can settle and which counts as placed.
+async function prdNozzlesEmpty() {
+  const v = PRD.view;
+  const held = prdHeldNozzles(v, false);
+  if (!v || v.resumable !== true || !held.length) { prdSay('اجرایی با قطعهٔ روی نازل که متوقف شده باشد نیست؛ چیزی فرستاده نشد.', 'warn'); return null; }
+  if (!confirm(`همهٔ قطعه‌هایی که روی نازل‌های ${prdNozzlesFa(held)} بودند را با دست برداشته‌اید؟\nاین فقط حرف شماست: هیچ حسگری نازل را نمی‌بیند و ماشین چیزی را بررسی نمی‌کند. اجرا آن قطعه‌ها را «با دست برداشته‌شده» ثبت می‌کند و برای جایشان قطعهٔ تازه برمی‌دارد؛ قطعه‌ای که وکیومش داشت بسته می‌شد «گذاشته‌شده، بررسی‌نشده» حساب می‌شود و دوباره گذاشته نمی‌شود. چیزی فرستاده نمی‌شود و وکیوم بسته نمی‌شود؛ ریست هد آن را می‌بندد.`)) {
+    prdSay('«نازل‌ها خالی‌اند» فرستاده نشد.', 'warn');
+    return null;
+  }
+  const d = await api(PRD_ROUTES.nozzlesEmpty);
+  if (d && !d.error) prdSay('ثبت شد: قطعه‌های روی نازل‌ها با دست برداشته‌شده حساب شدند. چیزی به ماشین فرستاده نشد؛ اول «⟲ ریست» و بعد «ادامه» را بزنید.', 'ok');
   return d;
 }
 async function prdAbandon() {
@@ -10782,9 +10964,10 @@ function profileLabel(p) {
 function profileKey(p) { return p ? (+p.level ? `L${p.level}` : `C${p.x_speed}/${p.x_accel}/${p.y_speed}/${p.y_accel}/${p.sramp_ms}`) : '-'; }
 
 // The run reached its last placement: stop the clock, say what the board took, record it.
-// ⚠ Every run is recorded as a ROUTE TEST: the runner takes the camera to each part and picks
-// and places nothing, so it may never add to the production counter. kind 'production' is
-// for the pick-place cycle, which does not exist yet.
+// ⚠ Every run THIS PAGE records is a ROUTE TEST: this runner (the browser's) takes the camera to each
+// part and picks and places nothing, so it may never add to the production counter. kind 'production'
+// belongs to the SERVER's production run (plan step 21), which writes its own record when it completes
+// (Add-ProductionRecord in the server, the same file this POST feeds) and which this page never posts.
 async function finishRun() {
   clockLap(null);
   clockPause();

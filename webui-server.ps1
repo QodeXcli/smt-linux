@@ -1883,6 +1883,31 @@ function Update-BoardLiveness($now = $null) {
     $machineState.board_alerts = @($alerts.ToArray())
 }
 
+# The nozzles whose vacuum a head reset leaves OPEN (plan step 21): none unless cycle.json head_reset_keeps_held is true and a run that a
+# stop or a restart ended (or that is paused) holds a part on the nozzle with its vacuum believed open. Reads cycle.json and memory;
+# sends nothing; never throws and answers an empty list when anything cannot be read (the default behaviour: every nozzle is closed).
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+# controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a nozzle
+# believed to hold a part may hold none; the effect of 106r on a Z lift is unproven.
+function Get-HeadResetKeptNozzles {
+    $kept = @()
+    try {
+        if ($null -eq (Get-Command Get-CycleFileState -ErrorAction SilentlyContinue)) { return @() }
+        $cs = Get-CycleFileState
+        if ($null -eq $cs -or [string]$cs.problem -ne "" -or $null -eq $cs.data) { return @() }
+        if (-not [bool](Get-CycleValue $cs.data 'head_reset_keeps_held')) { return @() }
+        $r = $script:run
+        if ($null -eq $r -or $null -eq $r.held) { return @() }
+        $st = [string]$r.state
+        if ($st -cne 'stopped' -and $st -cne 'interrupted' -and $st -cne 'paused') { return @() }
+        foreach ($k in @($r.held.Keys | Sort-Object { [int]$_ })) {
+            $n = [int]$k
+            if ($null -ne $machineState -and $null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n") -and [bool]$machineState.valves["v_$n"]) { $kept += $n }
+        }
+    } catch { return @() }
+    return @($kept)
+}
+
 # Parameters, the vendor reset's nozzle outputs, 101w, then wait for z1..zN and P.
 # Returns @{ ok; homed; missing; msg; reset_done; reset_token; heard; heard_extra; since_seq } and,
 # when it refused, code: board_reports_unbound (UDP 6666 not heard, nothing sent) or head_reset_not_sent (the
@@ -1895,6 +1920,8 @@ function Update-BoardLiveness($now = $null) {
 # returns ok). Its init window is closed on every exit, a throw included (the finally at the end of this function).
 # Plan step 20 review (2026-10-22): the 00<n>q it sends to every nozzle CLOSES every vacuum valve, so it also drops a part held on a
 # nozzle where the head stands, and the server's belief of each valve ($machineState.valves) now follows each frame that left.
+# Plan step 21 (2026-10-22): a run that a stop or a restart ended is told which parts a reset let go (Resolve-RunAfterHeadReset), and
+# cycle.json head_reset_keeps_held = true makes the reset skip 00<n>q for the nozzles such a run holds a part on (Get-HeadResetKeptNozzles).
 # ⚠ Residuals, unchanged: the E-stop is single-channel and needs a person; there is no external device monitoring
 # (EDM) and no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in this
 # host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so ok and P are what the head
@@ -1935,16 +1962,26 @@ function Invoke-HeadInit([double]$timeoutSec = 30) {
         # Each 00<n>q is a vacuum-OFF frame, so the belief of that valve follows the frame that left (as Send-VacuumFrame does): a run that held a
         # part on a nozzle and was paused would otherwise still believe the valve open after this reset let the part go (plan step 20 review:
         # the executor's vacuum_changed watch and the pick-mode start check read that belief). A frame that did not leave changes nothing.
+        # Plan step 21: when cycle.json head_reset_keeps_held is true (hamed's switch, false until he has seen 101w home the lifts with these
+        # frames left out), a nozzle a stopped, interrupted or paused run holds a part on, with its vacuum believed open, is NOT sent 00<n>q: the
+        # part stays held, and the resumed run carries it to the reject station. Every other nozzle is sent it as always. With the switch false
+        # (the default) every nozzle is sent it and a held part FALLS where the head stands: the run (a stopped or interrupted one) is told at
+        # once, so that its held list is true (Resolve-RunAfterHeadReset). The page's Reset warns before this is done.
+        $keptOpen = @()
+        if ($null -ne (Get-Command Get-HeadResetKeptNozzles -ErrorAction SilentlyContinue)) { $keptOpen = @(Get-HeadResetKeptNozzles) }
         for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+            if ($keptOpen -contains $n) { continue }
             $fq = "00" + $n + "q"
             if (Send-Head-Udp $fq) {
                 $headSent = $true
                 if ($null -ne $machineState -and $null -ne $machineState.valves) { $machineState.valves["v_$n"] = $false }
+                if ($null -ne (Get-Command Resolve-RunAfterHeadReset -ErrorAction SilentlyContinue)) { [void](Resolve-RunAfterHeadReset $n) }
             } else { [void]$unsentParams.Add($fq) }
             Start-Sleep -Milliseconds 5
         }
         $unsentNote = ""
-        if ($unsentParams.Count) { $unsentNote = " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
+        if ($keptOpen.Count) { $unsentNote += " The vacuum of nozzle " + ($keptOpen -join ", ") + " was left OPEN (cycle.json head_reset_keeps_held): a run holds a part there." }
+        if ($unsentParams.Count) { $unsentNote += " Frames of the parameter set that did NOT leave this PC: " + (@($unsentParams.ToArray()) -join ", ") + ". The head board was not sent them, so its reset may have run without them." }
         # The reset command. It is logged in the Z log only if it was handed to the network, and the result says
         # so when it was not. The wait below is unchanged: the homing route's sweep, and how long a STOP can wait
         # before it, follow from how long this waits (plan step 8, review).
@@ -4942,6 +4979,40 @@ function Get-ProductionCounters {
     return $c
 }
 
+# Appends ONE finished run to production-log.jsonl and adds it to the counters (plan step 21: the one writer). The route
+# /api/production/record calls it with the record the page built (a parsed JSON object), and the cycle executor calls it with its own
+# record when a run completes (cycle.ps1: Write-RunProductionRecord). kind 'production' is real production and anything else is a route test
+# (an air run, a pick-to-reject run, the page's camera runner): a record that says anything but 'production' is never counted as production,
+# so the board counter never counts a board that was not placed. The file format is unchanged: one compact JSON line per record. Returns
+# @{ ok; error; counters }; a record with no boards or no placements, and a file that cannot be written, answer ok = $false with the reason
+# and change no counter. Tolerates unset file paths (a test of another part of the server): it then writes nothing and says so.
+# Touches only production-log.jsonl and production-counters.json. Sends nothing.
+function Add-ProductionRecord($rec) {
+    $res = @{ ok = $false; error = ""; counters = $null }
+    try {
+        if ($null -eq $rec) { $res.error = "Production record is empty"; return $res }
+        $kind = "route_test"
+        if ([string]$rec.kind -eq "production") { $kind = "production" }
+        $boards = 0; $placements = 0
+        try { $boards = [int]$rec.boards; $placements = [int]$rec.placements } catch { $boards = 0; $placements = 0 }
+        if ($boards -lt 1 -or $placements -lt 1) { $res.error = "Production record has no boards or placements"; return $res }
+        if ([string]$prodLogFile -eq "" -or [string]$prodCountFile -eq "") { $res.error = "No production log file is set"; return $res }
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::AppendAllText($prodLogFile, ($rec | ConvertTo-Json -Compress -Depth 6) + "`n", $utf8)
+        $c = Get-ProductionCounters
+        $c[$kind].boards += $boards
+        $c[$kind].panels += 1
+        $c[$kind].placements += $placements
+        [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), $utf8)
+        $res.ok = $true
+        $res.counters = $c
+        return $res
+    } catch {
+        $res.error = "Production record was not written: " + (($_.Exception.Message -replace '\s+', ' ').Trim())
+        return $res
+    }
+}
+
 # ---- Production-cycle plan step 13: Z as a labelled belief, and the command-trust holes closed ------------------
 # A nozzle's height is what this server COMMANDED. The head board's z,<pulses>,s reports arrive on their own
 # schedule and are not read back into the belief. Each Z move also records when it was sent and how long it is
@@ -6069,6 +6140,11 @@ function Set-Datum([double]$xMm, [double]$yMm, [string]$source = "corner_manual"
     # after it. Provenance only.
     $machineState.datum_id = [guid]::NewGuid().ToString("N").Substring(0, 12)
     $machineState.datum_at = (Get-Date).ToUniversalTime().ToString("o")
+    # How many limit reports the gantry board had made when this datum was set (step 21 review): a stop recovery forgives the reports made before
+    # the datum of its Reset, which re-homed the gantry, and none after it. Memory only.
+    $dlt = [long]0
+    if ($null -ne $script:boardLimitTokens) { $dlt = [long]$script:boardLimitTokens }
+    $script:datumLimitTokens = $dlt
     Write-Journal "datum.set" $source @{ source = $source; id = $machineState.datum_id; x_mm = $xMm; y_mm = $yMm } "gantry"
 }
 
@@ -6185,6 +6261,8 @@ $script:runOpHook = $null
 # Limit tokens (x+, x-, y+, y-) the gantry board has reported since the server started, and the last one: counted by
 # Add-BoardReportRecord, read by the executor's watch (Get-RunWatchProblem). A count, not a state: nothing here clears it.
 $script:boardLimitTokens = [long]0
+# The count above at the moment the current datum was set (Set-Datum): a stop recovery's baseline for the limit watch. Memory only.
+$script:datumLimitTokens = [long]0
 $script:boardLimitLast = ""
 $script:busyWhat = "homing"
 # How the last Wait-IdleServingStop ended: 'idle', 'stopped' (a STOP was served and answered, so
@@ -9450,11 +9528,13 @@ while ($listener.IsListening) {
             # first op is issued by the next tick. A plan or a preflight that fails is a REFUSAL (code run_plan_body for a body that is
             # not a plan; the executor's own code otherwise: run_check_failed, not_armed, datum_lost, ...) and carries "check", the plan
             # check's full list of problems and warnings, so the page can say what to fix. Nothing about the machine is changed by a
-            # refusal. Only the modes this build runs start (air and, since plan step 20, pick_to_reject: a part is picked and dropped at
-            # the reject station); the other (production) answers run_mode_unavailable.
+            # refusal. Only the modes this build runs start (air, since plan step 20 pick_to_reject: a part is picked and dropped at
+            # the reject station, and since step 21 production: a part is picked and placed, the part check off).
             # POST /api/run/pause asks for a pause at the next boundary (after a placement's pick, after its place): it sends nothing and
             # stops nothing. POST /api/run/resume resumes a PAUSED run through the preflight and the watch (Resume-Run) or withdraws a
-            # pause that has not happened yet. POST /api/run/abandon ends a paused, stopped or interrupted run (it moves nothing).
+            # pause that has not happened yet, and (plan step 21) takes up a STOPPED or INTERRUPTED run through the stop recovery
+            # (Resume-StoppedRun: no placement dropped, none repeated, held parts carried to the reject station first).
+            # POST /api/run/abandon ends a paused, stopped or interrupted run (it moves nothing).
             # GET /api/run/status answers the run block from memory (Get-RunStatus: no ZMC call, no file read), which /api/status carries too.
             # STOP is /api/stop (and the sentinel door); there is no run route that stops: a stop is one thing, Invoke-Stop.
             # $script:busyWhat names a start or a resume while it works, because both read the ZMC's idle flags on this thread (up to a
@@ -9520,7 +9600,14 @@ while ($listener.IsListening) {
                 } finally {
                     $script:busyWhat = $rsPrevBusy
                 }
-                if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
+                # A refusal over the plan's own check (run_check_failed, held_no_reject) carries the check's brief, as a start's does, so the page can list
+                # the problems; any other refusal has none.
+                if (-not [bool]$rsRes.ok) {
+                    $rsExtra = @{ run = $rsRes.status }
+                    if ($null -ne $rsRes.check) { $rsExtra.check = (Get-RunCheckBrief $rsRes.check) }
+                    Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) $rsExtra
+                    continue
+                }
                 Send-Json $machineState
                 continue
             }
@@ -9531,6 +9618,21 @@ while ($listener.IsListening) {
                     continue
                 }
                 $rsRes = Abandon-Run
+                if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
+                Send-Json $machineState
+                continue
+            }
+
+            # POST /api/run/nozzles-empty (plan step 21): the operator says the parts a stopped or interrupted run held were taken off the
+            # nozzles by hand (the page's «نازل‌ها خالی‌اند»). The run's held list is settled as 'removed' and those placements go back to
+            # pending. It RECORDS and SENDS NOTHING: no vacuum is closed here (a head reset does that), and a run that is running or paused
+            # refuses it. It is the operator's word; no sensor reads a nozzle.
+            if ($urlPath -eq "/api/run/nozzles-empty" -and $method -eq "POST") {
+                if (-not (Get-Command Set-RunNozzlesEmpty -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run refused: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was changed." "run_plan_unavailable"
+                    continue
+                }
+                $rsRes = Set-RunNozzlesEmpty
                 if (-not [bool]$rsRes.ok) { Send-Refusal ("Run refused: " + [string]$rsRes.text) ([string]$rsRes.code) @{ run = $rsRes.status }; continue }
                 Send-Json $machineState
                 continue
@@ -9910,17 +10012,9 @@ while ($listener.IsListening) {
                 $jsonBody = $reader.ReadToEnd()
                 $rec = $null
                 try { $rec = $jsonBody | ConvertFrom-Json } catch { Send-Refusal "Production record is not valid JSON"; continue }
-                $kind = if ($rec.kind -eq "production") { "production" } else { "route_test" }
-                $boards = [int]$rec.boards; $placements = [int]$rec.placements
-                if ($boards -lt 1 -or $placements -lt 1) { Send-Refusal "Production record has no boards or placements"; continue }
-                $utf8 = New-Object System.Text.UTF8Encoding($false)
-                [System.IO.File]::AppendAllText($prodLogFile, ($rec | ConvertTo-Json -Compress -Depth 6) + "`n", $utf8)
-                $c = Get-ProductionCounters
-                $c[$kind].boards += $boards
-                $c[$kind].panels += 1
-                $c[$kind].placements += $placements
-                [System.IO.File]::WriteAllText($prodCountFile, ($c | ConvertTo-Json -Depth 4), $utf8)
-                Send-Json @{ success = $true; counters = $c }
+                $prRes = Add-ProductionRecord $rec
+                if (-not $prRes.ok) { Send-Refusal ([string]$prRes.error); continue }
+                Send-Json @{ success = $true; counters = $prRes.counters }
                 continue
             }
             if ($urlPath -eq "/api/production/stats") {

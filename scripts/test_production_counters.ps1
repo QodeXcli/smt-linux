@@ -4,6 +4,11 @@
 # It parses the server, takes its REAL counter functions and the REAL handler bodies, and runs
 # them against a temporary folder with a fake request body.
 #
+# Production-cycle plan step 21: the route's work is Add-ProductionRecord, one function that also takes the record the cycle executor writes
+# when a production run completes (cycle.ps1: Write-RunProductionRecord). Every check below therefore goes THROUGH it, and the last block
+# calls it directly the way the executor does and asserts what a run's record changes: a 'production' record counts as production, a
+# 'route_test' record (an air run, a pick-to-reject run) never does.
+#
 # From journal plan step 6 it also checks what the reset records: production.counters_reset,
 # carrying the counters it replaced, caught by a stub Write-Journal. The journal is a RECORD, not
 # a safety function: it stops nothing, prevents nothing and detects nothing in time. The
@@ -18,7 +23,7 @@ $ErrorActionPreference = 'Stop'
 $tokens = $null; $errs = $null
 $ast = [System.Management.Automation.Language.Parser]::ParseFile($Server, [ref]$tokens, [ref]$errs)
 $top = $ast.EndBlock.Statements
-$want = 'New-ProductionCounters', 'Get-ProductionCounters'
+$want = 'New-ProductionCounters', 'Get-ProductionCounters', 'Add-ProductionRecord'
 $defs = ($top | Where-Object { $_ -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $want -contains $_.Name } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 function Get-Body([string]$path) {
     $if = $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.IfStatementAst] -and $n.Clauses[0].Item1.Extent.Text -like "`$urlPath -eq `"$path`"*" }, $true) | Select-Object -First 1
@@ -90,6 +95,27 @@ Check ($ev.Count -eq 1 -and $ev[0].data.previous.production.boards -eq 0 -and $e
 $r = Invoke-Body $statsBody ""
 Check (@($r.recent).Count -eq 3) "reset keeps the history"
 Check (($r.counters.since -as [string]) -match 'UTC$') "the reset time reads back as text"
+
+# --- plan step 21: the function itself, as the cycle executor calls it ---
+$r = Invoke-Body $resetBody ""
+$script:journal.Clear()
+$res = Add-ProductionRecord ([pscustomobject]@{ kind = 'production'; mode = 'production'; run_uid = 'u-1'; boards = 3; placements = 24; unchecked = 24; rejected = 1; lost = 0 })
+Check ($res.ok -and $res.counters.production.boards -eq 3 -and $res.counters.production.panels -eq 1 -and $res.counters.production.placements -eq 24 -and $res.counters.route_test.boards -eq 0) "Add-ProductionRecord: a production record of the executor counts as production, one panel"
+$res = Add-ProductionRecord ([pscustomobject]@{ kind = 'route_test'; mode = 'pick_to_reject'; run_uid = 'u-2'; boards = 1; placements = 4 })
+Check ($res.ok -and $res.counters.production.boards -eq 3 -and $res.counters.route_test.boards -eq 1 -and $res.counters.route_test.placements -eq 4) "Add-ProductionRecord: a pick-to-reject run's record is a route test and never adds to production"
+$res = Add-ProductionRecord ([pscustomobject]@{ kind = 'production'; boards = 1; placements = 0 })
+Check (-not $res.ok -and [string]$res.error -match 'no boards or placements') "Add-ProductionRecord: a record with no placements is refused with the reason, and no counter moves"
+$res = Add-ProductionRecord $null
+Check (-not $res.ok -and [string]$res.error -ne "") "Add-ProductionRecord: no record is refused"
+$lines = @(Get-Content $prodLogFile -Encoding UTF8 | Where-Object { $_.Trim() })
+$last = $lines[$lines.Count - 1] | ConvertFrom-Json
+Check ($last.run_uid -eq 'u-2' -and $last.mode -eq 'pick_to_reject') "Add-ProductionRecord: the log is one compact JSON line per record, the executor's fields kept (run_uid, mode)"
+$bak = $prodLogFile
+$prodLogFile = ""
+$res = Add-ProductionRecord ([pscustomobject]@{ kind = 'production'; boards = 1; placements = 2 })
+$prodLogFile = $bak
+Check (-not $res.ok -and [string]$res.error -match 'No production log file') "Add-ProductionRecord: with no log file set it writes nothing and says so"
+Check ($script:journal.Count -eq 0) "Add-ProductionRecord writes no journal event of its own (the store reads production-log.jsonl)"
 
 Remove-Item -Recurse -Force $dir
 if ($fails) { "$fails FAILED"; exit 1 } else { "ALL PASS" }

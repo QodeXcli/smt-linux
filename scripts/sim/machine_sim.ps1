@@ -90,6 +90,21 @@ public class SimPoint {
     public double Depth;
 }
 
+// A part that was let go over the board (plan step 21: opt-in, BoardModel): where its nozzle's tip was, how far above the surface it was let go
+// (DropMm: 0 or less is on the surface, more is a fall), the angle it lies at, and where it came from. Dropped says it fell farther than a placement may.
+public class SimBoardPart {
+    public int Nozzle;
+    public int Feeder;
+    public double X;
+    public double Y;
+    public double Z;
+    public double Angle;
+    public double Thick;
+    public double DropMm;
+    public bool Dropped;
+    public double At;
+}
+
 // The machine: the ZMC (X, Y1, Y2), the head board (12 lifts, 12 rotations, 24 valves), the gantry board (80 feeders, the pump), the
 // world they work in (pockets, the board surface), and monitors that watch the PHYSICAL state - never what the server believes.
 // None of it touches a socket or an address: the server's I/O functions are replaced by calls into this class.
@@ -245,6 +260,24 @@ public static class MachineSim {
     public static int KFramesMoving = 0;             // 01<n>k frames that ended a stroke while the gantry was moving
     public static Action OnStep = null;              // called every 5 ms step of the model, before the monitors look (the feeder worker's stand-in)
 
+    // ---------------------------------------------------------------- the board and its parts (plan step 21; opt-in: BoardModel, with PartModel)
+    // A part let go over the board stays on it (BoardParts), at the angle it was picked at plus what its nozzle was turned since, at the height the
+    // nozzle's tip let it go: on the surface (0 or less above it) is a placement, higher than PlaceHighTolMm is a fall (Dropped, and a monitor), and a
+    // nozzle pressed deeper than the part's own thickness plus the press the executor was told, plus PressSlackMm, crushes the part (a monitor).
+    public static bool BoardModel = false;
+    public static double RStepsPerDeg = 17.778;
+    public static double PressMm = 0.0;
+    public static double PressSlackMm = 0.06;
+    public static double PlaceHighTolMm = 0.3;
+    public static double[] FeederThick = new double[81];    // the true thickness of the part a feeder presents (mm)
+    public static double[] FeederAngle = new double[81];    // the angle the part lies at in the pocket (degrees)
+    public static bool[] EmptyFeeder = new bool[81];        // a stroke presents nothing: the tape is empty
+    public static double[] HeldThick = new double[13];
+    public static double[] HeldAngle0 = new double[13];
+    public static long[] HeldR0 = new long[13];
+    public static List<SimBoardPart> BoardParts = new List<SimBoardPart>();
+    public static int HandRemoved = 0;               // parts an operator took off a nozzle by hand
+
     // ---------------------------------------------------------------- stops seen
     public static bool StopSeen = false;
     public static double StopAt = -1.0;
@@ -274,7 +307,9 @@ public static class MachineSim {
         Pump = false; PumpFrames = 0; GantryFrames = 0; GantryLinkDown = false; GantrySendFails = 0;
         PartModel = false; Bins.Clear(); OnStep = null; Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0;
         for (int f2 = 0; f2 < 81; f2++) { Presented[f2] = false; FeederRestAt[f2] = -1e9; FeederSettle[f2] = 0.0; StrokeBusy[f2] = false; }
-        for (int n2 = 0; n2 < 13; n2++) { Holding[n2] = false; HeldFrom[n2] = 0; }
+        for (int n2 = 0; n2 < 13; n2++) { Holding[n2] = false; HeldFrom[n2] = 0; HeldThick[n2] = 0.0; HeldAngle0[n2] = 0.0; HeldR0[n2] = 0; }
+        BoardModel = false; PressMm = 0.0; BoardParts.Clear(); HandRemoved = 0;
+        for (int f3 = 0; f3 < 81; f3++) { FeederThick[f3] = 0.0; FeederAngle[f3] = 0.0; EmptyFeeder[f3] = false; }
         StopSeen = false; StopAt = -1.0; StopWhat = "";
         prevInit = false;
     }
@@ -287,7 +322,7 @@ public static class MachineSim {
         Forbidden.Clear(); StopMismatches.Clear(); MaxRackMm = 0.0;
         for (int f = 0; f < 81; f++) { FeederQs[f] = 0; Strokes[f] = 0; }
         for (int n = 0; n < 13; n++) { ZMaxSeen[n] = 0.0; }
-        Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0;
+        Picked = 0; InBin = 0; Lost = 0; Skipped = 0; QFrames = 0; QFramesMoving = 0; KFramesMoving = 0; HandRemoved = 0;
     }
 
     public static void AddFeeder(int no, double x, double y, double depth) {
@@ -511,12 +546,44 @@ public static class MachineSim {
         }
         return false;
     }
-    // A held part is let go (the vacuum closed): into the bin when the nozzle is over one, else lost.
+    public static bool OverBoard(double tx, double ty) {
+        return tx >= BoardX0 && tx <= BoardX1 && ty >= BoardY0 && ty <= BoardY1;
+    }
+    // An operator takes a part off a nozzle by hand (the vacuum is not touched): it is neither in the bin nor on the board nor lost.
+    public static bool RemoveByHand(int n) {
+        if (!Holding[n]) return false;
+        Holding[n] = false;
+        HandRemoved++;
+        return true;
+    }
+    // The vendor's reset homes the gantry; the model has no homing run, so it puts the gantry at the point the datum will name (counts follow).
+    public static void PlaceGantry(double xMm, double yMm) {
+        active[0] = false; active[1] = false; active[2] = false;
+        Pos[0] = XSign * xMm * PpmX;
+        Pos[1] = yMm * PpmY;
+        Pos[2] = -Pos[1];
+        Link = false;
+        prevInit = false;
+    }
+    // A held part is let go (the vacuum closed): into the bin when the nozzle is over one, on the board when it is over the board and the board is
+    // modelled (where it lies depends on how high the nozzle was), else lost.
     private static void ReleasePart(int n) {
         if (!Holding[n]) return;
         Holding[n] = false;
         double tx = TipX(n), ty = TipY(n);
         if (NearBin(tx, ty)) InBin++;
+        else if (BoardModel && OverBoard(tx, ty)) {
+            double z = TrueZ(n);
+            double touch = Contact(n, tx, ty) - HeldThick[n];
+            SimBoardPart bp = new SimBoardPart();
+            bp.Nozzle = n; bp.Feeder = HeldFrom[n]; bp.X = tx; bp.Y = ty; bp.Z = z; bp.Thick = HeldThick[n];
+            bp.DropMm = touch - z;
+            bp.Angle = HeldAngle0[n] + (double)(RSteps[n] - HeldR0[n]) / RStepsPerDeg;
+            bp.Dropped = bp.DropMm > PlaceHighTolMm;
+            bp.At = Now;
+            BoardParts.Add(bp);
+            if (bp.Dropped) Violate("part_dropped_high", "n" + n + "|" + BoardParts.Count, "nozzle " + n + " let go of its part " + bp.DropMm.ToString("0.00", CultureInfo.InvariantCulture) + " mm above the board (more than " + PlaceHighTolMm.ToString("0.00", CultureInfo.InvariantCulture) + " mm) at X " + tx.ToString("0.0", CultureInfo.InvariantCulture) + ", Y " + ty.ToString("0.0", CultureInfo.InvariantCulture));
+        }
         else {
             Lost++;
             Violate("part_dropped_off_bin", "n" + n + "|" + Lost, "nozzle " + n + " let go of its part at X " + tx.ToString("0.0", CultureInfo.InvariantCulture) + ", Y " + ty.ToString("0.0", CultureInfo.InvariantCulture) + ", which is not over a bin");
@@ -581,7 +648,11 @@ public static class MachineSim {
                 if (air < MinAirMm) MinAirMm = air;
                 if (PartModel && !Holding[n] && Valve[n] && Pump) {
                     int fp = FeederAt(tx, ty);
-                    if (fp > 0 && Presented[fp] && z >= contact - PickReachMm) { Holding[n] = true; HeldFrom[n] = fp; Presented[fp] = false; Picked++; }
+                    if (fp > 0 && Presented[fp] && z >= contact - PickReachMm) { Holding[n] = true; HeldFrom[n] = fp; Presented[fp] = false; Picked++; HeldThick[n] = FeederThick[fp]; HeldAngle0[n] = FeederAngle[fp]; HeldR0[n] = RSteps[n]; }
+                }
+                if (BoardModel && Holding[n] && z > 0.5 && OverBoard(tx, ty)) {
+                    double touchZ = contact - HeldThick[n];
+                    if (z > touchZ + PressMm + PressSlackMm) Violate("part_crush", "n" + n + "|" + (int)Math.Round(z * 10), "nozzle " + n + " is " + z.ToString("0.00", CultureInfo.InvariantCulture) + " mm down on a part whose underside meets the board at " + touchZ.ToString("0.00", CultureInfo.InvariantCulture) + " mm (press " + PressMm.ToString("0.00", CultureInfo.InvariantCulture) + " mm)");
                 }
                 if (z > contact + CrashSlackMm) Violate("crash", "n" + n + "|" + (int)Math.Round(z * 10), "nozzle " + n + " is " + z.ToString("0.00", CultureInfo.InvariantCulture) + " mm down where the surface is at " + contact.ToString("0.00", CultureInfo.InvariantCulture) + " mm");
                 else if (CheckHover && z > contact - HoverMm + HoverSlackMm) Violate("below_hover", "n" + n + "|" + (int)Math.Round(z * 10), "nozzle " + n + " is " + z.ToString("0.00", CultureInfo.InvariantCulture) + " mm down, closer to the surface (" + contact.ToString("0.00", CultureInfo.InvariantCulture) + " mm) than hover " + HoverMm.ToString("0.0", CultureInfo.InvariantCulture) + " mm");
@@ -822,7 +893,7 @@ public static class MachineSim {
                     Strokes[f]++;
                     FeederRestAt[f] = Now;
                     if (GantryMoving()) KFramesMoving++;
-                    if (PartModel) { if (Presented[f]) Skipped++; Presented[f] = true; }
+                    if (PartModel && !EmptyFeeder[f]) { if (Presented[f]) Skipped++; Presented[f] = true; }
                 }
                 FeederState[f] = 0;
             }
@@ -1208,6 +1279,8 @@ function New-SimFeeders {
 # One run plan of $Boards boards of $Parts parts. Part j of a board takes nozzle (j mod 4) + 1 and the feeder 3, 3, 5, 7, 3, 3, ... and goes
 # to x = 110 + 10 j + 100 k, y = 120 + 6 (j mod 3), with the angle 0, 90, -90, 180 (the pockets' angles are 0, 0, 90, 0, so part 0 needs no R
 # turn and part 1 turns R by 90 degrees). A batch is at most $Batch parts of one board, with distinct nozzles.
+# The package of each feeder in New-SimPlan's plans (the part a feeder presents is of this package, whose thickness the board model uses).
+$script:simFeederPkg = @{ 3 = '0402'; 5 = '0603'; 7 = '0805' }
 function New-SimPlan([int]$Boards = 1, [int]$Parts = 2, [int]$Batch = 4, [bool]$PauseEach = $false, [string]$Mode = 'air', [string]$PartCheck = 'off') {
     $feederOf = @(3, 3, 5, 7)
     $pkgOf = @{ 3 = '0402'; 5 = '0603'; 7 = '0805' }
@@ -1325,15 +1398,30 @@ function Reset-SimWorld([hashtable]$o = @{}) {
     $script:runPlanFile = Join-Path $script:simDir "run-plan.json"
     $script:runStateFile = Join-Path $script:simDir "run-state.json"
     $script:stateFile = Join-Path $script:simDir "machine-state.json"
-    foreach ($p in @($script:calibFile, $script:feedersFile, $script:cycleFile, $script:runPlanFile, $script:runStateFile)) {
+    # The production record a completed run writes (plan step 21: Add-ProductionRecord) goes to the model's own folder.
+    $script:prodLogFile = Join-Path $script:simDir "production-log.jsonl"
+    $script:prodCountFile = Join-Path $script:simDir "production-counters.json"
+    foreach ($p in @($script:calibFile, $script:feedersFile, $script:cycleFile, $script:runPlanFile, $script:runStateFile, $script:prodLogFile, $script:prodCountFile)) {
         foreach ($x in @($p, ($p + ".bak"))) { if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }
     }
     $calib = New-SimCalib
     $cycle = New-SimCycle $zBase $zPer
     $feeders = New-SimFeeders
+    # A PRODUCTION world (plan step 21: @{ production = $true }) is a pick world with the board modelled. The board is touched deeper than the
+    # air worlds' (boardDepthShift, 12 mm unless the scenario says), so that a nozzle at a place depth is below the travel clear height and the
+    # drag monitor means something there; the press is 0.1 mm and the pick bite 0.2 mm (the defaults are 0, which would hide both).
+    $production = ($o.ContainsKey('production') -and [bool]$o.production)
+    $shift = 0.0
+    if ($production) { $shift = 12.0 }
+    if ($o.ContainsKey('boardDepthShift')) { $shift = [double]$o.boardDepthShift }
+    if ($shift -ne 0.0) { foreach ($bp in @($cycle.board.points)) { $bp.depth_mm = [double]$bp.depth_mm + $shift } }
+    if ($production) {
+        $cycle.place_press_mm = [ordered]@{ mm = 0.1; source = 'operator' }
+        $cycle.pick_bite_mm = [ordered]@{ mm = 0.2; source = 'operator' }
+    }
     if ($o.ContainsKey('cycleEdit')) { & $o.cycleEdit $cycle }
     if ($o.ContainsKey('feederEdit')) { & $o.feederEdit $feeders }
-    $pick = ($o.ContainsKey('pick') -and [bool]$o.pick)
+    $pick = (($o.ContainsKey('pick') -and [bool]$o.pick) -or $production)
     Write-SimText $script:calibFile (ConvertTo-SimJson $calib)
     Write-SimText $script:feedersFile (ConvertTo-SimJson $feeders)
     Write-SimText $script:cycleFile (ConvertTo-SimJson $cycle)
@@ -1376,7 +1464,7 @@ function Reset-SimWorld([hashtable]$o = @{}) {
         [MachineSim]::AddFeeder([int]$key, [double]$fd.x_mm, [double]$fd.y_mm, [double]$fd.pick_depth_mm)
     }
     # The board's surface: the plane through the four touched points (a perfect plane, by construction).
-    [MachineSim]::PlaneA = 0.002; [MachineSim]::PlaneB = 0.001; [MachineSim]::PlaneC = 10.0 - 0.2 - 0.1
+    [MachineSim]::PlaneA = 0.002; [MachineSim]::PlaneB = 0.001; [MachineSim]::PlaneC = 10.0 - 0.2 - 0.1 + $shift
     # The parts (plan step 20, opt-in). A pick-mode run goes to the depth itself, so the hover monitor is off (it is the air mode's); the pump
     # is running (the operator started it: the cycle never switches it, so the model's PumpFrames stays zero); the reject station is a bin and
     # a place the nozzles may go down at; a feeder presents a part after each stroke, and the feeders named in $o.presented already have one.
@@ -1393,6 +1481,24 @@ function Reset-SimWorld([hashtable]$o = @{}) {
         if ($o.ContainsKey('presented')) { foreach ($pf in @($o.presented)) { [MachineSim]::Presented[[int]$pf] = $true } }
         [MachineSim]::OnStep = [Action]{ Invoke-SimFeederPass }
     }
+    # The board's parts (plan step 21): what each feeder presents (its package's TRUE thickness, which a scenario may make differ from the
+    # calibrated one with $o.thickErr = @{ '0402' = -0.3 }, and the angle it lies at in the pocket), whether the tape is empty, and the press.
+    if ($production -or ($o.ContainsKey('board') -and [bool]$o.board)) {
+        [MachineSim]::BoardModel = $true
+        [MachineSim]::RStepsPerDeg = [double](Get-RunExecLimits).r_steps_per_deg
+        [MachineSim]::PressMm = [double]$cycle.place_press_mm.mm
+        foreach ($key in @($feeders.feeders.Keys)) {
+            $fk = [int]$key
+            $pkg = ""
+            if ($script:simFeederPkg.ContainsKey($fk)) { $pkg = [string]$script:simFeederPkg[$fk] }
+            $thick = 0.0
+            if ($pkg -ne "" -and $cycle.packages.Contains($pkg)) { $thick = [double]$cycle.packages[$pkg].thickness_mm }
+            if ($pkg -ne "" -and $o.ContainsKey('thickErr') -and $o.thickErr.ContainsKey($pkg)) { $thick += [double]$o.thickErr[$pkg] }
+            [MachineSim]::FeederThick[$fk] = $thick
+            [MachineSim]::FeederAngle[$fk] = [double]$feeders.feeders[$key].pocket_angle_deg
+        }
+    }
+    if ($o.ContainsKey('emptyFeeders')) { foreach ($ef in @($o.emptyFeeders)) { [MachineSim]::EmptyFeeder[[int]$ef] = $true } }
 
     # --- the server's runtime state
     $script:feederSync = [hashtable]::Synchronized(@{})
@@ -1485,7 +1591,79 @@ function Get-SimJournal([string]$kind) { return @($script:simJournal | Where-Obj
 function Get-SimParts {
     $held = @()
     for ($n = 1; $n -le 12; $n++) { if ([MachineSim]::Holding[$n]) { $held += $n } }
-    return @{ picked = [int][MachineSim]::Picked; in_bin = [int][MachineSim]::InBin; lost = [int][MachineSim]::Lost; skipped = [int][MachineSim]::Skipped; held = @($held) }
+    $loose = 0
+    foreach ($bp in [MachineSim]::BoardParts) { if ($bp.Dropped) { $loose++ } }
+    return @{ picked = [int][MachineSim]::Picked; in_bin = [int][MachineSim]::InBin; lost = [int][MachineSim]::Lost; skipped = [int][MachineSim]::Skipped; held = @($held)
+              on_board = [int][MachineSim]::BoardParts.Count; loose = $loose; removed = [int][MachineSim]::HandRemoved }
+}
+
+# The parts on the board (plan step 21), as records: nozzle, feeder, x, y (where the nozzle's tip let go), z (the nozzle's depth then), drop_mm
+# (how far above the surface the part was let go: 0 or less is on it), angle (degrees, as it lies), dropped (it fell farther than a placement may).
+function Get-SimBoardParts {
+    $out = @()
+    foreach ($bp in [MachineSim]::BoardParts) {
+        $out += ,@{ nozzle = [int]$bp.Nozzle; feeder = [int]$bp.Feeder; x = [double]$bp.X; y = [double]$bp.Y; z = [double]$bp.Z; drop_mm = [double]$bp.DropMm; angle = [double]$bp.Angle; thick = [double]$bp.Thick; dropped = [bool]$bp.Dropped; at = [double]$bp.At }
+    }
+    return @($out)
+}
+
+# The angle between two angles in degrees, folded into 0 .. 180.
+function Get-SimAngleGap([double]$a, [double]$b) {
+    $d = [Math]::Abs((($a - $b) % 360.0))
+    if ($d -gt 180.0) { $d = 360.0 - $d }
+    return $d
+}
+
+# How the parts on the board stand against the plan's targets (plan step 21): for each placement of the plan, the board parts within $radiusMm of
+# its target (x_mm, y_mm of the plan, board-frame = machine frame in the model), and the parts that are near no target at all (strays).
+# Returns @{ per = @(@{ idx; ref; feeder; rot_deg; parts = @(the parts near it); err = (the nearest one's error vector, or $null) }); strays = @(...) }.
+function Get-SimBoardAgainstPlan($plan, [double]$radiusMm = 1.0) {
+    $board = @(Get-SimBoardParts)
+    $per = @()
+    $near = @{}
+    foreach ($p in @($plan.placements)) {
+        $mine = @()
+        $best = $null
+        for ($i = 0; $i -lt $board.Count; $i++) {
+            $dx = [double]$board[$i].x - [double]$p.x_mm; $dy = [double]$board[$i].y - [double]$p.y_mm
+            $d = [Math]::Sqrt($dx * $dx + $dy * $dy)
+            if ($d -le $radiusMm) {
+                $mine += ,$board[$i]
+                $near[$i] = $true
+                if ($null -eq $best -or $d -lt $best.d) { $best = @{ d = $d; dx = $dx; dy = $dy } }
+            }
+        }
+        $per += ,@{ idx = [int]$p.idx; ref = [string]$p.ref; feeder = [int]$p.feeder; rot_deg = [double]$p.rot_deg; nozzle = [int]$p.nozzle; parts = @($mine); err = $best }
+    }
+    $strays = @()
+    for ($i = 0; $i -lt $board.Count; $i++) { if (-not $near.ContainsKey($i)) { $strays += ,$board[$i] } }
+    return @{ per = @($per); strays = @($strays) }
+}
+
+# An operator takes the part off nozzle $n by hand (plan step 21): the model's part is neither on the board nor in the bin nor lost. The vacuum
+# is not touched (the operator does not close it; the head reset does). Returns whether a part was there.
+function Invoke-SimHandRemove([int]$n) { return [bool][MachineSim]::RemoveByHand($n) }
+
+# What the operator does after a stop, as the vendor's Reset does it (/api/datum/reset): arm when the gantry is not live, the datum cleared, the head
+# reset (101w homes the lifts; the 00<n>q frames close the vacuum of every nozzle unless cycle.json head_reset_keeps_held keeps the held ones), the
+# gantry homed (the model has no homing run: it puts the gantry at the point the datum names), and the datum from the switches. The model's own
+# record of the stop is cleared first, so what the machine does from here is not read as moving after the stop. Returns the head reset's answer.
+function Invoke-SimReset([double]$timeoutSec = 30) {
+    [MachineSim]::ClearStop()
+    # The listener is alive and the head board answers its ping: the model's time may have jumped while the operator took the parts off, and
+    # the head reset refuses a listener that has not run for 3 s.
+    if ($null -ne $script:boardRx) { $script:boardRx.beat = [double][MachineSim]::Now }
+    Set-SimHeadPing $true
+    if (-not [bool]$script:machineState.armed -or -not [bool]$script:machineState.gantry_enabled) { Invoke-Arm }
+    $script:machineState.datum_set = $false
+    $hi = Invoke-HeadInit $timeoutSec
+    if (-not $hi.ok) { throw ("the simulator's reset: the head reset failed: " + [string]$hi.msg) }
+    [MachineSim]::PlaceGantry(300.0, 200.0)
+    # A NEW datum id, as every Set-Datum makes in the real server (a Reset lands within the homing repeatability, not on the same pulse): the
+    # run's datum was taken from the home switches and so is this one, which the recovery treats as the same frame (Test-RunOtherDatum).
+    Set-Datum 300.0 200.0 'switch_home'
+    Invoke-SimTicks 20
+    return $hi
 }
 
 # What the monitors saw, as lines, optionally of one kind.
@@ -1507,6 +1685,8 @@ function Get-SimNetR {
 # Starts a run of a plan (New-SimPlan's output) the way a route would: through the JSON text and the server's parser, then Start-Run.
 # Throws when the run is refused. Returns Start-Run's answer.
 function Start-SimRun($plan) {
+    # A production run lets go at the place points (plan step 21): the model's monitors take them as places a nozzle may go down at.
+    if ([string]$plan.mode -ceq 'production') { foreach ($pp in @($plan.placements)) { [MachineSim]::AddTarget([double]$pp.x_mm, [double]$pp.y_mm) } }
     $res = Start-Run (ConvertTo-SimPlanObject $plan)
     if (-not $res.ok) { throw ("Start-Run refused the plan: " + [string]$res.code + " - " + [string]$res.text) }
     return $res

@@ -131,9 +131,9 @@ async function bootPage() {
   const toasts = [];
   const byId = new Map();
   const status = baseStatus();
-  // What GET /api/run/status answers unless a rule says otherwise: no run, and the two modes this build runs (air, and since plan step 20
-  // pick_to_reject; production is step 21).
-  const runStatus = { kind: 'run_status', run: null, modes_built: ['air', 'pick_to_reject'] };
+  // What GET /api/run/status answers unless a rule says otherwise: no run, and the three modes this build runs (air, since plan step 20
+  // pick_to_reject, and since plan step 21 production).
+  const runStatus = { kind: 'run_status', run: null, modes_built: ['air', 'pick_to_reject', 'production'] };
   function makeElement(name, preset) {
     const store = new Map(Object.entries(preset || {}));
     const kids = new Map();
@@ -1010,8 +1010,8 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
   report('the RUN block uses these names of the RPL block and no others (buildRunPlan, RUN_FA, rplFindingHtml, rplFill, rplParseInt, rplArr, RPL, RPL_WAIT_FA), and each is defined there',
     JSON.stringify(used) === JSON.stringify(want) && used.every(n => blockNames.includes(n)), used.join(', '));
   const outPrd = uniq((noComments(code.slice(0, run0) + code.slice(run1)).match(/\bprd[A-Za-z]*|\bPRD[A-Za-z_]*/g) || [])).sort();
-  report('the rest of the page uses only prdOnStatus (updateUI), prdPollStatus (the boot poll), prdReadModes (boot, and the runner tab opening: one GET), prdRender (boot), prdRunHeld (the 0201 plans, the route test), prdStart (its pageMotion name) and PRD_ROUTE_REFUSED_FA',
-    JSON.stringify(outPrd) === JSON.stringify(['PRD_ROUTE_REFUSED_FA', 'prdOnStatus', 'prdPollStatus', 'prdReadModes', 'prdRender', 'prdRunHeld', 'prdStart']), outPrd.join(', '));
+  report('the rest of the page uses only prdOnStatus (updateUI), prdPollStatus (the boot poll), prdReadModes (boot, and the runner tab opening: one GET), prdRender (boot), prdResetHeldConfirm (the vendor Reset, the head reset and «همهٔ وکیوم‌ها خاموش»: the confirm before a held part is let go, plan step 21), prdRunHeld (the 0201 plans, the route test), prdStart (its pageMotion name), prdValveHeldConfirm (the per-nozzle valve buttons, the purge and the calibration release: the same confirm, plan step 21 review) and PRD_ROUTE_REFUSED_FA',
+    JSON.stringify(outPrd) === JSON.stringify(['PRD_ROUTE_REFUSED_FA', 'prdOnStatus', 'prdPollStatus', 'prdReadModes', 'prdRender', 'prdResetHeldConfirm', 'prdRunHeld', 'prdStart', 'prdValveHeldConfirm']), outPrd.join(', '));
   report('... every name it uses is defined in the RUN block (the one exception, prdStart as a name in PAGE_MOTION_FA, is the wrapper\'s own name)',
     outPrd.filter(n => n !== 'prdStart').every(n => prdBlockNames.includes(n)) && prdBlockNames.includes('prdStart'));
 }
@@ -1019,10 +1019,10 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
 // ---- routes: what the block names, and that the server has each ----
 {
   const paths = uniq([...prdCode.matchAll(/['"`](\/api\/[a-z\/-]+)/g)].map(m => m[1])).sort();
-  report('the block names exactly these routes: /api/status, /api/cycle/data and /api/run/{status,check,start,pause,resume,abandon}',
-    JSON.stringify(paths) === JSON.stringify(['/api/cycle/data', '/api/run/abandon', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/start', '/api/run/status', '/api/status']), paths.join(', '));
+  report('the block names exactly these routes: /api/status, /api/cycle/data and /api/run/{status,check,start,pause,resume,abandon,nozzles-empty}',
+    JSON.stringify(paths) === JSON.stringify(['/api/cycle/data', '/api/run/abandon', '/api/run/check', '/api/run/nozzles-empty', '/api/run/pause', '/api/run/resume', '/api/run/start', '/api/run/status', '/api/status']), paths.join(', '));
   // (/api/status answers any verb; /api/run/check checks its verb inside the route)
-  const need = [['/api/run/start', 'POST'], ['/api/run/pause', 'POST'], ['/api/run/resume', 'POST'], ['/api/run/abandon', 'POST'], ['/api/run/check', null], ['/api/run/status', 'GET'], ['/api/status', null], ['/api/cycle/data', 'GET']];
+  const need = [['/api/run/start', 'POST'], ['/api/run/pause', 'POST'], ['/api/run/resume', 'POST'], ['/api/run/abandon', 'POST'], ['/api/run/nozzles-empty', 'POST'], ['/api/run/check', null], ['/api/run/status', 'GET'], ['/api/status', null], ['/api/cycle/data', 'GET']];
   const missing = need.filter(([p, m]) => !server.includes(m ? `$urlPath -eq "${p}" -and $method -eq "${m}"` : `if ($urlPath -eq "${p}"`));
   report('webui-server.ps1 has each of those routes with the verb the page uses', missing.length === 0, missing.map(x => x.join(' ')).join(', '));
   const startNames = [...noComments(code).matchAll(/['"`]\/api\/run\/start['"`]/g)].length;
@@ -1036,8 +1036,8 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
   report('every serverFetch of the block names its route by a constant, and the block uses no bare fetch(), no storage, no document.write and no eval',
     !/\bfetch\(/.test(prdCode.replace(/serverFetch\(/g, '')) && !/localStorage|sessionStorage|document\.write|insertAdjacentHTML|outerHTML|\beval\(|new Function/.test(prdCode)
     && [...prdCode.matchAll(/serverFetch\(([^,)]+)/g)].every(m => /^(PRD_ROUTES\.\w+|PRD_START_PATH)$/.test(m[1])), [...prdCode.matchAll(/serverFetch\(([^,)]+)/g)].map(m => m[1]).join(', '));
-  report('... pause, resume and abandon go through api() (a refusal shows in Persian under its code), by their constants, and nothing else uses api()',
-    JSON.stringify([...prdCode.matchAll(/(?<![A-Za-z])api\(([^)]*)\)/g)].map(m => m[1])) === JSON.stringify(['PRD_ROUTES.pause', 'PRD_ROUTES.resume', 'PRD_ROUTES.abandon']));
+  report('... pause, resume, nozzles-empty and abandon go through api() (a refusal shows in Persian under its code), by their constants, and nothing else uses api()',
+    JSON.stringify([...prdCode.matchAll(/(?<![A-Za-z])api\(([^)]*)\)/g)].map(m => m[1])) === JSON.stringify(['PRD_ROUTES.pause', 'PRD_ROUTES.resume', 'PRD_ROUTES.nozzlesEmpty', 'PRD_ROUTES.abandon']));
   report('... the one timer is the poll\'s (setInterval in prdSyncTimer), held only while the run is running or pausing, and the block writes markup in one place (prdPut)',
     (prdCode.match(/\bset(Interval|Timeout)\b/g) || []).length === 1 && /PRD\.timer = setInterval\(prdPollStatus, PRD_POLL_MS\)/.test(prdCode) && /const PRD_POLL_MS = 250;/.test(prdCode) && (prdCode.match(/\.innerHTML\s*=/g) || []).length === 1 && /e\.innerHTML = html;/.test(prdCode));
 }
@@ -1045,8 +1045,8 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
 // ---- the card's markup ----
 {
   const ids = [...prdCardNoComments.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
-  report('the card has the ids the block writes to (prdMode, prdBatch, prdPauseEach, the four buttons and STOP, prdBadge, prdBeliefs, prdPresence, prdOut, prdProblems, prdProgress, prdWarn)',
-    ['prdCard', 'prdBadge', 'prdWarn', 'prdMode', 'prdBatch', 'prdPauseEach', 'prdBeliefs', 'prdPresence', 'prdStartBtn', 'prdPauseBtn', 'prdResumeBtn', 'prdAbandonBtn', 'prdStopBtn', 'prdOut', 'prdProblems', 'prdProgress'].every(i => ids.includes(i)), ids.join(','));
+  report('the card has the ids the block writes to (prdMode, prdBatch, prdPauseEach, the five buttons and STOP, prdBadge, prdBeliefs, prdPresence, prdOut, prdProblems, prdProgress, prdWarn)',
+    ['prdCard', 'prdBadge', 'prdWarn', 'prdMode', 'prdBatch', 'prdPauseEach', 'prdBeliefs', 'prdPresence', 'prdStartBtn', 'prdPauseBtn', 'prdResumeBtn', 'prdEmptyBtn', 'prdAbandonBtn', 'prdStopBtn', 'prdOut', 'prdProblems', 'prdProgress'].every(i => ids.includes(i)), ids.join(','));
   const usedIds = uniq([...prdCode.matchAll(/getElementById\('([^']+)'\)|\b(?:prdSetDisabled|prdPut)\('([^']+)'|val\('([^']+)'\)/g)].map(m => m[1] || m[2] || m[3]));
   report('... and every id the block reads or writes is in the card', usedIds.length >= 10 && usedIds.every(i => ids.includes(i)), usedIds.filter(i => !ids.includes(i)).join(', '));
   report('the options are the three modes, air first and selected, batch 1, «after each part» ticked; the modes are worded as the plan words them',
@@ -1054,9 +1054,10 @@ report('the RUN block defines its names with the prefix prd/PRD and nothing else
     && /id="prdBatch"[^>]*value="1"/.test(prdCardNoComments) && /id="prdPauseEach" checked/.test(prdCardNoComments) && /بعد از هر قطعه مکث/.test(prdCardNoComments));
   const btns = [...prdCardNoComments.matchAll(/<button\b([^>]*)>([^<]*)<\/button>/g)].map(m => ({ attrs: m[1], text: m[2], id: (/id="([^"]+)"/.exec(m[1]) || [])[1], on: (/onclick="([^"]+)"/.exec(m[1]) || [])[1], motion: /\bdata-motion\b/.test(m[1]) }));
   const byId = Object.fromEntries(btns.map(b => [b.id, b]));
-  report('the buttons are «شروع اجرا» (prdStart, data-motion), «مکث» (prdPause), «ادامه» (prdResume, data-motion), «پایان این اجرا» (prdAbandon) and STOP (emergencyStop), and no other',
-    btns.length === 5 && byId.prdStartBtn.on === 'prdStart()' && byId.prdStartBtn.motion && byId.prdPauseBtn.on === 'prdPause()' && !byId.prdPauseBtn.motion
-    && byId.prdResumeBtn.on === 'prdResume()' && byId.prdResumeBtn.motion && byId.prdAbandonBtn.on === 'prdAbandon()' && !byId.prdAbandonBtn.motion
+  report('the buttons are «شروع اجرا» (prdStart, data-motion), «مکث» (prdPause), «ادامه» (prdResume, data-motion), «نازل‌ها خالی‌اند» (prdNozzlesEmpty: it sends nothing to the machine, so no data-motion), «پایان این اجرا» (prdAbandon) and STOP (emergencyStop), and no other',
+    btns.length === 6 && byId.prdStartBtn.on === 'prdStart()' && byId.prdStartBtn.motion && byId.prdPauseBtn.on === 'prdPause()' && !byId.prdPauseBtn.motion
+    && byId.prdResumeBtn.on === 'prdResume()' && byId.prdResumeBtn.motion && byId.prdEmptyBtn.on === 'prdNozzlesEmpty()' && !byId.prdEmptyBtn.motion && byId.prdEmptyBtn.text === 'نازل‌ها خالی‌اند'
+    && byId.prdAbandonBtn.on === 'prdAbandon()' && !byId.prdAbandonBtn.motion
     && byId.prdStopBtn.on === 'emergencyStop()' && !byId.prdStopBtn.motion
     && /مکث/.test(byId.prdPauseBtn.text) && /ادامه/.test(byId.prdResumeBtn.text) && byId.prdAbandonBtn.text === 'پایان این اجرا' && /شروع اجرا/.test(byId.prdStartBtn.text) && /STOP/.test(byId.prdStopBtn.text),
     btns.map(b => `${b.id}:${b.on}`).join(' '));
@@ -1149,7 +1150,7 @@ for (const [what, srcText] of [['the run routes of webui-server.ps1', server.sli
   report('every code the executor sets is on its own list (Get-RunFaultCodes), is one of the three end reasons or is a stop cause of the stop core, so the list the page is checked against is complete', stray.length === 0, stray.join(', '));
   const warnMissing = warnCodes.filter(c => !Object.prototype.hasOwnProperty.call(clone(h.page('PRD_WARN_FA')), c));
   report(`every warning the executor adds (${warnCodes.join(', ')}) has Persian words (PRD_WARN_FA), and its tokens are the arguments the executor sends`,
-    warnCodes.length === 6 && warnCodes.includes('advance_after_pick') && warnCodes.includes('previous_run_held') && warnMissing.length === 0 && warnCodes.every(c => {
+    warnCodes.length === 8 && warnCodes.includes('advance_after_pick') && warnCodes.includes('previous_run_held') && warnCodes.includes('previous_run_resumable') && warnCodes.includes('resumed_after_stop') && warnMissing.length === 0 && warnCodes.every(c => {
       const t = h.page(`PRD_WARN_FA.${c}`); const args = uniq([...execPart.matchAll(new RegExp(`code = '${c}'; args = @\\{([^}]*)\\}`, 'g'))].flatMap(m => [...m[1].matchAll(/(\w+)\s*=/g)].map(x => x[1])));
       return PERSIAN.test(t.what) && PERSIAN.test(t.fix) && [...(t.what + t.fix).matchAll(/\{([^}]*)\}/g)].every(m => args.includes(m[1]));
     }), warnMissing.join(', '));
@@ -1204,7 +1205,7 @@ function prdRig(h, o) {
   const h = await fresh();
   await h.advance(5000);
   report('the booted page sends no /api/run request in 5 s but ONE GET of /api/run/status (the modes the server runs): nothing starts, checks, pauses, resumes or abandons by itself', runReqs(h).length === 0 && modeReads(h).length === 1 && h.requests.filter(r => r.method !== 'GET' && r.path.startsWith('/api/run/')).length === 0 && h.errors.length === 0, runReqs(h).map(r => r.path).join(', ') + h.errors.map(e => e && e.message).join('|'));
-  report('... and the card knows the modes from it: air and pick_to_reject, said on the card, and not production', JSON.stringify(h.page('PRD.modes')) === JSON.stringify(['air', 'pick_to_reject']) && /فقط این نوع‌ها را اجرا می‌کند/.test(h.text('prdModes')) && h.text('prdModes').includes('حرکت هوایی (بدون برداشتن)') && h.text('prdModes').includes('برداشتن و دور ریختن') && !h.text('prdModes').includes('تولید'), h.text('prdModes'));
+  report('... and the card knows the modes from it: air, pick_to_reject and production (plan step 21), all three said on the card', JSON.stringify(h.page('PRD.modes')) === JSON.stringify(['air', 'pick_to_reject', 'production']) && /فقط این نوع‌ها را اجرا می‌کند/.test(h.text('prdModes')) && h.text('prdModes').includes('حرکت هوایی (بدون برداشتن)') && h.text('prdModes').includes('برداشتن و دور ریختن') && h.text('prdModes').includes('تولید'), h.text('prdModes'));
   report('... it polls /api/status at the page\'s 1 s while no run is held (prdPollStatus), one at a time', h.requests.filter(r => r.path === '/api/status').length >= 3 && h.page('PRD.timer') === null && h.page('PRD.view') === null);
   report('... the buttons: Start enabled, «مکث» «ادامه» «پایان این اجرا» disabled, and the badge says that no run is in progress',
     h.el('prdStartBtn').disabled === false && h.el('prdPauseBtn').disabled === true && h.el('prdResumeBtn').disabled === true && h.el('prdAbandonBtn').disabled === true && /اجرایی در جریان نیست/.test(h.text('prdBadge')));
@@ -1337,7 +1338,10 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
   h.page('PRD.modes = null; prdRender()');
   report('before the server has said which modes it runs nothing is greyed out, and the card says it has not been read (the start asks first)', JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /هنوز از سرور خوانده نشده/.test(h.text('prdModes')) && /اول از سرور می‌پرسد/.test(h.text('prdModes')), h.text('prdModes'));
   const r0 = await h.page('prdReadModes()');
-  report('after the read the modes the server does not run are greyed out (air and pick_to_reject stay; production is disabled) and the card names the two it runs', JSON.stringify(r0) === JSON.stringify(['air', 'pick_to_reject']) && JSON.stringify(dis()) === JSON.stringify([false, false, true]) && /حرکت هوایی/.test(h.text('prdModes')) && /برداشتن و دور ریختن/.test(h.text('prdModes')) && !/تولید/.test(h.text('prdModes')), JSON.stringify(dis()));
+  report('after the read of this build\'s server (air, pick_to_reject, production) none is greyed out and the card names the three it runs', JSON.stringify(r0) === JSON.stringify(['air', 'pick_to_reject', 'production']) && JSON.stringify(dis()) === JSON.stringify([false, false, false]) && /حرکت هوایی/.test(h.text('prdModes')) && /برداشتن و دور ریختن/.test(h.text('prdModes')) && /تولید/.test(h.text('prdModes')), JSON.stringify(dis()));
+  h.runStatus.modes_built = ['air', 'pick_to_reject'];
+  const r0b = await h.page('prdReadModes()');
+  report('... a server of plan step 20 (air and pick_to_reject: production is not built there) greys out production and the card names the two it runs', JSON.stringify(r0b) === JSON.stringify(['air', 'pick_to_reject']) && JSON.stringify(dis()) === JSON.stringify([false, false, true]) && /حرکت هوایی/.test(h.text('prdModes')) && /برداشتن و دور ریختن/.test(h.text('prdModes')) && !/تولید/.test(h.text('prdModes')), JSON.stringify(dis()));
   h.runStatus.modes_built = ['air'];
   const r1 = await h.page('prdReadModes()');
   report('... a server that runs air only (an older build) greys out pick_to_reject and production, and the card names the one it runs', JSON.stringify(r1) === JSON.stringify(['air']) && JSON.stringify(dis()) === JSON.stringify([false, true, true]) && /حرکت هوایی/.test(h.text('prdModes')) && !/برداشتن و دور ریختن/.test(h.text('prdModes')), JSON.stringify(dis()));
@@ -1355,8 +1359,8 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
   const marks = { mode: 'panel', tol_mm: 0.3, marks: [{ x: 0, y: 0, ref: 'M1' }, { x: 50, y: 0, ref: 'M2' }] };
   const job = { components: FIX_COMPONENTS, panel: FIX_PANEL, fiducials: marks };
   // a mode the server does not run: refused before the marks are read, before anything is checked, with one GET sent and nothing moved.
-  // production on this build's server (air and pick_to_reject), and pick_to_reject on a server that runs air only (an older build).
-  for (const [modeName, modesBuilt, say] of [['production', null, 'production on a server that runs air and pick_to_reject'], ['pick_to_reject', ['air'], 'pick_to_reject on a server that runs air only']]) {
+  // production on a server of plan step 20 (air and pick_to_reject), and pick_to_reject on a server that runs air only (an older build).
+  for (const [modeName, modesBuilt, say] of [['production', ['air', 'pick_to_reject'], 'production on a server that runs air and pick_to_reject'], ['pick_to_reject', ['air'], 'pick_to_reject on a server that runs air only']]) {
     const h = await fresh();
     if (modesBuilt) h.runStatus.modes_built = modesBuilt;
     const seen = prdRig(h, { job, mode: modeName, batch: '4' });
@@ -1697,18 +1701,391 @@ for (const [what, answers, want] of [['the first confirm is declined', [false], 
   const namesNozzles = tphText.includes('روی نازل 1, 4') || tphText.includes('روی نازل ۱, ۴');
   report('the executor\'s previous_run_held warning is worded: the nozzles and the earlier run named, the vacuum closed since, the part let go where the head stood, look at the machine; the run uid is escaped',
     namesNozzles && tphText.includes('وکیوم آن نازل‌ها بعد از آن بسته شده') && tphText.includes('همان‌جا که هد ایستاده بود رها شده است') && tphText.includes('با چشم ببینید') && tph.includes('RUN-&lt;b&gt;x&lt;/b&gt;') && !/<b>x<\/b>/.test(tph), tphText);
+  // the warning for a fresh start over a stopped production run that placed parts and could still be resumed (step 21 review)
+  h.page(`updateUI(${JSON.stringify(withRun(pickView({ state: 'running', mode: 'production', warnings: [{ code: 'previous_run_resumable', args: { run_uid: 'RUN-<b>y</b>', placed: 3, total: 8 } }] })))})`);
+  const tpr = h.markup('prdProgress');
+  const tprText = textOf(tpr);
+  report('the executor\'s previous_run_resumable warning is worded: the earlier run named, its placed and total counts, that it could still be resumed, that this run starts from the beginning without its record and may put a part on a filled pad; the run uid is escaped and no token is left over',
+    tprText.includes('اجرای قبلی') && tprText.includes('RUN-<b>y</b>') && (tprText.includes('۳ از ۸') || tprText.includes('3 از 8')) && tprText.includes('«ادامه»') && tprText.includes('پدهای پرشده دوباره قطعه می‌گذارد') && tpr.includes('RUN-&lt;b&gt;y&lt;/b&gt;') && !/<b>y<\/b>/.test(tpr) && !/\{[a-z_]+\}|undefined|NaN|\[object/.test(tprText), tprText);
   h.off();
   // the card's own words name both modes and the pump
   const hc = await fresh();
   const card = prdCardNoComments;
-  report('the card\'s note names both modes this build runs, says the pump is never switched by the program and that no blow is sent, and says production is not accepted',
-    card.includes('این ساخت دو حالت را اجرا می‌کند') && card.includes('«برداشتن و دور ریختن»') && card.includes('پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند') && card.includes('دمیدن هوا (فوت) فرستاده نمی‌شود') && card.includes('حالت «تولید» را سرور هنوز نمی‌پذیرد') && !card.includes('این ساخت فقط «حرکت هوایی» را اجرا می‌کند'));
+  report('the card\'s note names the three modes this build runs, says the pump is never switched by the program and that no blow is sent, says production puts the part on the board with the part check off (every part «گذاشته‌شده، بررسی‌نشده»), and says what a stop recovery does (the placed part is not placed again, a part still on a nozzle goes to the reject station, «نازل‌ها خالی‌اند»)',
+    card.includes('این ساخت سه حالت را اجرا می‌کند') && card.includes('«برداشتن و دور ریختن»') && card.includes('«تولید»') && card.includes('پمپ وکیوم را این برنامه هرگز روشن یا خاموش نمی‌کند') && card.includes('دمیدن هوا (فوت) فرستاده نمی‌شود') && card.includes('قطعه واقعاً روی برد می‌رود') && card.includes('«گذاشته‌شده، بررسی‌نشده»') && card.includes('دوباره گذاشته نمی‌شود') && card.includes('به محل دورریز می‌رود') && card.includes('«نازل‌ها خالی‌اند»') && !card.includes('را سرور هنوز نمی‌پذیرد') && !card.includes('این ساخت دو حالت را اجرا می‌کند'));
   const nh = hc.page('REFUSAL_CODE_FA.nozzle_holds_part');
   report('the refusal of a pick start over a part still held says the part stays on the nozzle after a STOP, that nothing was sent, and the two ways to close the vacuum by name (the all-vacuums-off button and the head reset)',
     typeof nh === 'string' && nh.includes('توقف وکیوم را نمی‌بندد') && nh.includes('چیزی فرستاده نشد') && nh.includes('«همهٔ وکیوم‌ها خاموش»') && nh.includes('«ریست هد»') && nh.includes('با دست بردارید'));
-  report('the refusal of an unbuilt mode names the two modes this build runs', hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('«حرکت هوایی» و «برداشتن و دور ریختن»') && hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('چیزی حرکت نکرد'));
+  report('the refusal of a mode the server does not run says that, points at the card\'s own list of the modes the server runs (read from it), and says nothing moved', hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('سرور این نوع اجرا را ندارد') && hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('در همین کارت نوشته شده است') && hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('چیزی حرکت نکرد') && !hc.page('REFUSAL_CODE_FA.run_mode_unavailable').includes('را نه'));
   hc.off();
 }
+// ============================== 5b. a production run and its stop recovery (plan step 21) ==============================
+// The page's side of: the place half of the cycle (words, counts), the part counts and the parts a recovery settled, the buttons of a stopped run that can be
+// taken up again, the confirm before «ادامه» and before «نازل‌ها خالی‌اند», and the confirm before each press that lets go of a held part (the vendor's Reset, the
+// head reset and all-vacuums-off). Nothing here is a safety function: a confirm stops nothing, and every count is a belief (no sensor reads a part).
+{
+  const prodView = over => runView(Object.assign({
+    mode: 'production', beliefs: { z_height: 'timed_model', z_timing_source: 'assumed', r_angle: 'open_loop', r_timing_source: 'assumed', arrival: 'zmc_counters', vacuum: 'commanded', feeders: 'commanded', part_check: 'off' },
+    counts: { placed: 3, unchecked: 3, rejected: 1, lost: 0, removed: 0, uncertain: 0 }, released: [], held: [], resumable: false,
+  }, over || {}));
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'running', current: { ref: 'C1', nozzle: 3, feeder: 5, op: 'z_place' } })))})`);
+  const m = h.markup('prdProgress'), t = textOf(m);
+  report('a production run is named (تولید), says that «گذاشته‌شده» is only the vacuum-off command and that every part is unchecked (the part check is off), and shows the six counts, zeros too, in Persian digits',
+    t.includes('تولید') && /data-production="1"/.test(m) && t.includes('فقط یعنی فرمان بستن وکیوم روی عمق گذاشتن از این کامپیوتر رفت') && t.includes('بررسی‌نشده') && /data-counts="1"/.test(m)
+    && ['گذاشته‌شده', 'از آن‌ها بررسی‌نشده', 'به دورریز برده‌شده', 'افتاده (گم‌شده)', 'با دست برداشته‌شده', 'نامطمئن (ممکن است روی برد باشد)'].every(l => t.includes(l)) && (m.match(/prd-fact"/g) || []).length === 11, t.slice(0, 400));
+  const facts = [...m.matchAll(/<span class="fl">([^<]*)<\/span><b>([^<]*)<\/b>/g)].map(x => x[1] + '=' + x[2]);
+  report('... the counts carry the server\'s own figures (3 placed, 3 unchecked, 1 rejected, none lost, none removed, none uncertain)', ['گذاشته‌شده=۳', 'از آن‌ها بررسی‌نشده=۳', 'به دورریز برده‌شده=۱', 'افتاده (گم‌شده)=۰', 'با دست برداشته‌شده=۰', 'نامطمئن (ممکن است روی برد باشد)=۰'].every(x => facts.includes(x)), facts.join(' | '));
+  report('... the place Z is worded for a production run (down to the place depth, the part is a belief), not as the air run\'s (no part), and vacuum_off covers both of its uses (on the board, or at the reject station after a stop)',
+    h.page("prdOpFa('z_place', 'production')").includes('تا عمق گذاشتن پایین می‌رود') && h.page("prdOpFa('z_place', 'production')").includes('قطعه فرضی است') && !h.page("prdOpFa('z_place', 'production')").includes('هوایی')
+    && h.page("prdOpFa('z_place', 'air')").includes('هوایی، بدون قطعه') && h.page("prdOpFa('z_place', 'pick_to_reject')").includes('هوایی، بدون قطعه')
+    && h.page("prdOpFa('vacuum_off', 'production')").includes('روی برد') && h.page("prdOpFa('vacuum_off', 'production')").includes('در محل دورریز') && h.page("prdOpFa('vacuum_off', 'production')").includes('بررسی قطعه خاموش است')
+    && h.page("prdOpFa('vacuum_off', 'pick_to_reject')") !== h.page("prdOpFa('vacuum_off', 'production')") && h.page("prdOpFa('move_place', 'production')").includes('R تا زاویهٔ قطعه می‌چرخد')
+    && h.page("prdOpFa('z_pick', 'production')") === h.page("prdOpFa('z_pick', 'pick_to_reject')"));
+  report('... the progress line says what the current op is, in the production words', textOf(h.markup('prdProgress')).includes('نازل روی برد تا عمق گذاشتن پایین می‌رود'));
+  h.page(`updateUI(${JSON.stringify(withRun(runView({ mode: 'pick_to_reject', state: 'running', counts: { placed: 3, unchecked: 3, rejected: 0, lost: 0, removed: 0, uncertain: 0 } })))})`);
+  report('a run of another mode shows no part counts and no production note (its «record» counts a test pass, not a part placed on a board)', !/data-counts|data-production/.test(h.markup('prdProgress')));
+
+  // the parts a recovery settled
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'running', released: [
+    { nozzle: 1, ref: 'C1', feeder: 3, idx: 0, how: 'carry', outcome: 'rejected' },
+    { nozzle: 2, ref: 'C2', feeder: 3, idx: 1, how: 'reset', outcome: 'lost' },
+    { nozzle: 4, ref: 'C4', feeder: 6, idx: 3, how: 'hand', outcome: 'removed' },
+    { nozzle: 5, ref: 'C5', feeder: 7, idx: 4, how: 'reset', outcome: 'placed_unverified' },
+    { nozzle: 6, ref: HOSTILE, feeder: HOSTILE, idx: 5, how: 'reset', outcome: HOSTILE },
+  ] })))})`);
+  const mr = h.markup('prdProgress'), tr = textOf(mr);
+  report('the parts a recovery settled are listed with their nozzle, part and feeder and what became of each: carried to the reject station, fell where the head stood (look at the machine), taken off by hand (the operator\'s word), and may be on the board (placed and unverified, never placed again)',
+    tr.includes('قطعه‌هایی که بعد از توقف حساب شدند') && /نازل ۱، قطعهٔ C1، فیدر ۳ به محل دورریز برده و رها شد/.test(tr) && /نازل ۲، قطعهٔ C2، فیدر ۳ وکیومش بسته شد و قطعه همان‌جا که هد ایستاده بود افتاد/.test(tr) && tr.includes('ماشین را با چشم ببینید')
+    && /نازل ۴، قطعهٔ C4، فیدر ۶ شما با دست برداشتید \(حرف شماست: چیزی بررسی نشد\)/.test(tr) && /نازل ۵، قطعهٔ C5، فیدر ۷ وکیومش وقتی بسته شد که نازل روی نقطهٔ گذاشتن بود/.test(tr) && tr.includes('دوباره گذاشته نمی‌شود'), tr.slice(0, 600));
+  report('... the two outcomes that may have put a part where nobody sees it (lost, placed_unverified) are marked as warnings, and a hostile string (reference, feeder, an outcome the page does not know) is escaped, the unknown outcome shown as it came',
+    /data-outcome="lost"/.test(mr) && /class="rpl-warn" data-outcome="placed_unverified"/.test(mr) && /class="rpl-warn" data-outcome="lost"/.test(mr) && !/<img|<script/.test(mr) && mr.includes('&lt;img') && tagsOf(mr).every(x => ALLOWED_TAGS.has(x) || x === 'ul' || x === 'li'), tagsOf(mr).join(','));
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'running', released: 'not a list', counts: 'not an object' })))})`);
+  report('a released that is not a list, and counts that are not an object, show nothing and throw nothing', !/data-outcome|data-counts/.test(h.markup('prdProgress')) && h.errors.length === 0, h.errors.map(e => e && e.message).join('|'));
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'completed', released: [{ nozzle: 1, ref: 'C1', feeder: 3, idx: 0, how: 'carry', outcome: 'rejected' }] })))})`);
+  report('a finished run keeps the list of what the recovery settled', /data-outcome="rejected"/.test(h.markup('prdProgress')));
+
+  // the state notes, and the buttons of a stopped run
+  const btnState = () => ({ resume: h.el('prdResumeBtn').disabled, empty: h.el('prdEmptyBtn').disabled, abandon: h.el('prdAbandonBtn').disabled, start: h.el('prdStartBtn').disabled, pause: h.el('prdPauseBtn').disabled });
+  const heldView = [{ nozzle: 3, ref: 'C1', feeder: 5, idx: 0, state: 'held', at: 'carry', vacuum_open: true }];
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: true, held: heldView })))})`);
+  const bs = btnState(), ts = textOf(h.markup('prdProgress'));
+  report('a STOPPED production run that can be taken up again (resumable) enables «ادامه», «نازل‌ها خالی‌اند» (a part is held) and «پایان این اجرا», and Start is free', bs.resume === false && bs.empty === false && bs.abandon === false && bs.start === false && bs.pause === true, JSON.stringify(bs));
+  report('... and its note says what a recovery does: the placed part is not placed again, a part on a nozzle goes to the reject station and another is picked, reset first (a stop disarms), «نازل‌ها خالی‌اند» if the parts were taken off by hand, a nozzle may be down and a part may be held (106r unproven)',
+    ts.includes('دوباره گذاشته نمی‌شود') && ts.includes('به محل دورریز می‌برد') && ts.includes('قطعهٔ تازه برمی‌دارد') && ts.includes('اول «⟲ ریست»') && ts.includes('«نازل‌ها خالی‌اند»') && ts.includes('اثر 106r روی Z ثابت نشده') && ts.includes('STOP وکیوم را نمی‌بندد') && !ts.includes('ادامه پیدا نمی‌کند'), ts.slice(0, 500));
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: true, held: [] })))})`);
+  report('... with no part held «نازل‌ها خالی‌اند» stays disabled (there is nothing to say) and «ادامه» stays enabled', btnState().empty === true && btnState().resume === false);
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: false, held: heldView })))})`);
+  const tn = textOf(h.markup('prdProgress'));
+  report('a stopped run that cannot be resumed (resumable false: an older checkpoint, a mode this build lacks) keeps «ادامه» and «نازل‌ها خالی‌اند» disabled and says it does not continue; «پایان این اجرا» is the way on',
+    btnState().resume === true && btnState().empty === true && btnState().abandon === false && tn.includes('ادامه پیدا نمی‌کند') && !tn.includes('اول «⟲ ریست»'), tn.slice(0, 300));
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'interrupted', why: { code: 'server_restarted', msg: '' }, resumable: true, held: heldView })))})`);
+  report('an INTERRUPTED run (the server restarted) that can be taken up again enables the same buttons, and its note says the datum and R are not as they were and that the vacuum was not closed by the restart',
+    btnState().resume === false && btnState().empty === false && textOf(h.markup('prdProgress')).includes('ثبت قطعه‌ها خوانده شد') && textOf(h.markup('prdProgress')).includes('وکیوم با راه افتادن سرور بسته نشده'));
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'running', resumable: false, held: heldView })))})`);
+  report('a run that is running disables «ادامه» and «نازل‌ها خالی‌اند»; a paused run enables «ادامه» and not «نازل‌ها خالی‌اند» (a paused run still expects its part)', btnState().resume === true && btnState().empty === true);
+  h.page(`updateUI(${JSON.stringify(withRun(prodView({ state: 'paused', paused_for: 'operator', resumable: false, held: heldView })))})`);
+  report('... (paused)', btnState().resume === false && btnState().empty === true);
+  h.page('updateUI(' + JSON.stringify(baseStatus()) + ')');
+  h.off();
+}
+{
+  // «ادامه» of a stopped run: a confirm that says what the recovery will do, in the run's own figures; a refusal; the one POST
+  const stoppedView = over => runView(Object.assign({ mode: 'production', state: 'stopped', why: { code: 'software_stop', msg: '' }, total: 8, done: 3, resumable: true,
+    counts: { placed: 3, unchecked: 3, rejected: 0, lost: 1, removed: 0, uncertain: 2 }, r_open: { 3: 1600, 5: 0 }, released: [],
+    held: [{ nozzle: 3, ref: 'C1', feeder: 5, idx: 0, state: 'held', at: 'carry', vacuum_open: true }, { nozzle: 1, ref: 'C9', feeder: 2, idx: 4, state: 'picking', at: 'feeder', vacuum_open: true }] }, over || {}));
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(stoppedView()))})`);
+  setConfirm(h, [false]);
+  let before = h.requests.length;
+  const r1 = await h.page('prdResume()');
+  const c1 = confirmsOf(h);
+  report('«ادامه» of a stopped run asks first (a confirm, with the figures: 3 of 8 placed and not placed again, 2 uncertain, R of nozzle 3 turned back first, the parts on nozzles 1 and 3 carried to the reject station and others picked, reset first, hand on the E-stop); declined, nothing is sent',
+    r1 === null && c1.length === 1 && c1[0].includes('۳ قطعه از ۸') && c1[0].includes('دوباره گذاشته نمی‌شود') && c1[0].includes('۲ قطعه‌شان نامطمئن است') && c1[0].includes('R نازل‌های ۳ اول برمی‌گردد') && c1[0].includes('قطعهٔ روی نازل‌های ۱، ۳ اول به محل دورریز برده و رها می‌شود')
+    && c1[0].includes('ریست زده باشید') && c1[0].includes('دست روی E-Stop') && !/undefined|NaN|\[object/.test(c1[0]) && h.requests.length === before && /ادامه فرستاده نشد/.test(h.text('prdOut')), c1.join(' || ').slice(0, 400));
+  setConfirm(h, [true]);
+  before = h.requests.length;
+  h.rules.push({ match: r => r.path === '/api/run/resume', once: true, reply: () => ({ body: withRun(stoppedView({ state: 'running', why: { code: '', msg: '' } })) }) });
+  await h.page('prdResume()');
+  await h.settle();
+  const rs = runReqs(h, before);
+  report('... accepted, it is ONE POST to /api/run/resume and the card says the run goes on by turning R back and carrying the parts to the reject station', rs.length === 1 && rs[0].method === 'POST' && rs[0].path === '/api/run/resume' && /اجرا اول R را برمی‌گرداند/.test(h.text('prdOut')) && h.page('PRD.view.state') === 'running', rs.map(r => r.path).join(','));
+  // a refusal over the plan's own check lists the problems under the card
+  h.page(`updateUI(${JSON.stringify(withRun(stoppedView()))})`);
+  setConfirm(h, [true]);
+  h.rules.push({ match: r => r.path === '/api/run/resume', once: true, reply: () => ({ body: { error: 'Run refused: The plan has problems: the run was not resumed', code: 'run_check_failed', run: stoppedView(), check: { kind: 'run_plan_check', ok: false, problems: [{ code: 'gantry_not_ready', args: {} }], warnings: [] } } }) });
+  await h.page('prdResume()');
+  await h.settle();
+  const pr = h.markup('prdProblems');
+  report('a resume the plan\'s own check refuses (a stop disarmed the machine) lists the problem under the card, in Persian, and toasts the refusal by its code', /gantry_not_ready|rpl-bad/.test(pr) && PERSIAN.test(textOf(pr)) && h.toastList().some(x => x.startsWith(h.page('REFUSAL_CODE_FA.run_check_failed'))), pr.slice(0, 200) + ' | ' + h.toastList().join('|').slice(0, 100));
+  // a paused run's resume keeps its old behaviour: no recovery confirm
+  h.page(`updateUI(${JSON.stringify(withRun(stoppedView({ state: 'paused', paused_for: 'operator', resumable: false })))})`);
+  setConfirm(h, [true]);
+  await h.page('prdResume()');
+  report('«ادامه» of a PAUSED run asks no recovery question (a pause is not a stop)', confirmsOf(h).length === 0);
+  h.off();
+}
+{
+  // «نازل‌ها خالی‌اند»
+  const view = over => runView(Object.assign({ mode: 'production', state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: true, counts: { placed: 0, unchecked: 0, rejected: 0, lost: 0, removed: 0, uncertain: 0 }, released: [],
+    held: [{ nozzle: 2, ref: 'C1', feeder: 5, idx: 0, state: 'held', at: 'carry', vacuum_open: true }, { nozzle: 4, ref: 'C2', feeder: 5, idx: 1, state: 'held', at: 'place', vacuum_open: true }] }, over || {}));
+  const h = await fresh();
+  h.page(`updateUI(${JSON.stringify(withRun(view()))})`);
+  setConfirm(h, [false]);
+  let before = h.requests.length;
+  const r0 = await h.page('prdNozzlesEmpty()');
+  const c0 = confirmsOf(h);
+  report('«نازل‌ها خالی‌اند» asks first and names the nozzles: it is the operator\'s word (no sensor sees a nozzle), the parts are recorded as removed and replaced by new ones, a part whose vacuum-off was on its way counts as placed and unverified, nothing is sent and no vacuum is closed (the reset closes it); declined, nothing is posted',
+    r0 === null && c0.length === 1 && c0[0].includes('نازل‌های ۲، ۴') && c0[0].includes('این فقط حرف شماست') && c0[0].includes('هیچ حسگری نازل را نمی‌بیند') && c0[0].includes('با دست برداشته‌شده') && c0[0].includes('گذاشته‌شده، بررسی‌نشده') && c0[0].includes('وکیوم بسته نمی‌شود') && c0[0].includes('ریست هد آن را می‌بندد')
+    && h.requests.length === before && /فرستاده نشد/.test(h.text('prdOut')), c0.join('||').slice(0, 300));
+  setConfirm(h, [true]);
+  before = h.requests.length;
+  h.rules.push({ match: r => r.path === '/api/run/nozzles-empty', once: true, reply: () => ({ body: withRun(view({ held: [], counts: { placed: 0, unchecked: 0, rejected: 0, lost: 0, removed: 2, uncertain: 0 }, released: [{ nozzle: 2, ref: 'C1', feeder: 5, idx: 0, how: 'hand', outcome: 'removed' }, { nozzle: 4, ref: 'C2', feeder: 5, idx: 1, how: 'hand', outcome: 'removed' }] })) }) });
+  await h.page('prdNozzlesEmpty()');
+  await h.settle();
+  const rq = h.requests.slice(before).filter(r => r.path.startsWith('/api/') && r.path !== '/api/status');
+  report('... accepted, it is ONE POST to /api/run/nozzles-empty and nothing else (no vacuum route, no valve, no motion), the card says nothing was sent to the machine and to reset then resume, and the answer is drawn: 2 removed, the list of what became of them, the button off again',
+    rq.length === 1 && rq[0].method === 'POST' && rq[0].path === '/api/run/nozzles-empty' && /چیزی به ماشین فرستاده نشد/.test(h.text('prdOut')) && /با دست برداشته‌شده=۲/.test(textOf(h.markup('prdProgress')).replace(/\s/g, '').length ? [...h.markup('prdProgress').matchAll(/<span class="fl">([^<]*)<\/span><b>([^<]*)<\/b>/g)].map(x => x[1] + '=' + x[2]).join('|') : '') && h.el('prdEmptyBtn').disabled === true && (h.markup('prdProgress').match(/data-outcome="removed"/g) || []).length === 2, rq.map(r => r.path).join(','));
+  // nothing to say
+  h.page(`updateUI(${JSON.stringify(withRun(view({ held: [] })))})`);
+  setConfirm(h, [true]);
+  before = h.requests.length;
+  const r2 = await h.page('prdNozzlesEmpty()');
+  report('with no part held, or a run that cannot be resumed, the button sends nothing and does not even ask', r2 === null && confirmsOf(h).length === 0 && h.requests.length === before && /چیزی فرستاده نشد/.test(h.text('prdOut')));
+  h.page(`updateUI(${JSON.stringify(withRun(view({ resumable: false })))})`);
+  const r3 = await h.page('prdNozzlesEmpty()');
+  report('... (not resumable)', r3 === null && confirmsOf(h).length === 0 && h.requests.length === before);
+  h.page(`updateUI(${JSON.stringify(withRun(view({ state: 'running', resumable: false })))})`);
+  const r4 = await h.page('prdNozzlesEmpty()');
+  report('... (a run that is running)', r4 === null && confirmsOf(h).length === 0 && h.requests.length === before);
+  h.off();
+}
+{
+  // the three presses that let go of a held part: the vendor's Reset, the head reset and all-vacuums-off
+  const heldRun = over => runView(Object.assign({ mode: 'production', state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: true, counts: { placed: 1, unchecked: 1, rejected: 0, lost: 0, removed: 0, uncertain: 0 }, released: [],
+    held: [{ nozzle: 3, ref: 'C1', feeder: 5, idx: 0, state: 'held', at: 'carry', vacuum_open: true }, { nozzle: 1, ref: 'C2', feeder: 5, idx: 1, state: 'held', at: 'carry', vacuum_open: true }, { nozzle: 6, ref: 'C3', feeder: 5, idx: 2, state: 'held', at: 'carry', vacuum_open: false }] }, over || {}));
+  const cycleRule = (h, keeps) => h.rules.push({ match: r => r.path === '/api/cycle/data', reply: () => ({ body: { cycle: { head_reset_keeps_held: keeps, first_run_done: {} } } }) });
+  const PLAN_TEXT = 'نازل‌های ۱، ۳ قطعه نگه داشته‌اند. ریست هد خلأ را قطع می‌کند و قطعه همان‌جا می‌افتد. اول E-Stop را بزنید و قطعه‌ها را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.';
+  // Reset, head_reset_keeps_held false (the default)
+  {
+    const h = await fresh();
+    cycleRule(h, false);
+    h.page(`updateUI(${JSON.stringify(withRun(heldRun()))})`);
+    setConfirm(h, [false]);
+    let before = h.requests.length;
+    await h.page('pressReset()');
+    const c = confirmsOf(h);
+    report('the vendor Reset with parts held (nozzles 1 and 3; nozzle 6\'s vacuum is believed closed already) shows the plan\'s Persian confirm (a confirm, not a block), with the nozzles in Persian digits and in order, and declined it sends no reset',
+      c.length === 1 && c[0].startsWith(PLAN_TEXT) && c[0].includes('با این حال ریست انجام شود؟') && !c[0].includes('۶') && h.requests.slice(before).filter(r => r.path === '/api/datum/reset').length === 0 && h.posts(before).length === 0, c.join('||').slice(0, 300));
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page('pressReset()');
+    report('... confirmed, the reset goes out (ONE POST to /api/datum/reset); the question is asked ahead of the one for a machine that is not armed, and that one is not asked when the machine is armed', confirmsOf(h).length === 1 && h.requests.slice(before).filter(r => r.path === '/api/datum/reset' && r.method === 'POST').length === 1);
+    // the head reset button: the same question
+    setConfirm(h, [false]);
+    before = h.requests.length;
+    await h.page('zHomeBoard()');
+    report('the head reset («ریست هد») asks the same question, and declined sends nothing', confirmsOf(h).length === 1 && confirmsOf(h)[0].startsWith(PLAN_TEXT) && h.requests.slice(before).filter(r => r.path === '/api/head/z-home').length === 0);
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page('zHomeBoard()');
+    report('... and confirmed, goes out', h.requests.slice(before).filter(r => r.path === '/api/head/z-home' && r.method === 'POST').length === 1);
+    // all vacuums off
+    setConfirm(h, [false]);
+    before = h.requests.length;
+    await h.page("allValves('vacuum_off')");
+    const cv = confirmsOf(h);
+    report('«همهٔ وکیوم‌ها خاموش» asks too (it lets every held part go where the head stands) and declined sends nothing; «همهٔ وکیوم‌ها روشن» asks nothing',
+      cv.length === 1 && cv[0].includes('نازل‌های ۱، ۳ قطعه نگه داشته‌اند') && cv[0].includes('بستن وکیوم همهٔ نازل‌ها') && cv[0].includes('با این حال وکیوم‌ها بسته شود؟') && h.requests.slice(before).filter(r => r.path === '/api/head/all-valves').length === 0);
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page("allValves('vacuum_off')");
+    await h.page("allValves('vacuum_on')");
+    const av = h.requests.slice(before).filter(r => r.path === '/api/head/all-valves');
+    report('... confirmed, the off press goes out; the on press goes out with no question', av.length === 2 && av[0].query.action === 'vacuum_off' && av[1].query.action === 'vacuum_on' && confirmsOf(h).length === 1);
+    h.off();
+  }
+  // head_reset_keeps_held true: the reset leaves those vacuums open, and the confirm says so instead of saying the part falls
+  {
+    const h = await fresh();
+    cycleRule(h, true);
+    h.page(`updateUI(${JSON.stringify(withRun(heldRun()))})`);
+    setConfirm(h, [false]);
+    const before = h.requests.length;
+    await h.page('pressReset()');
+    const c = confirmsOf(h);
+    report('with cycle.json head_reset_keeps_held = true and the run stopped, the Reset confirm says the reset LEAVES the vacuum of those nozzles open (so the part stays, to be carried to the reject station by «ادامه») and that 101w homing the lifts that way has not been seen - it does not say the part falls',
+      c.length === 1 && c[0].includes('head_reset_keeps_held') && c[0].includes('نازل‌های ۱، ۳') && c[0].includes('وکیوم این نازل‌ها را باز می‌گذارد') && c[0].includes('هنوز دیده نشده') && !c[0].includes('قطعه همان‌جا می‌افتد') && h.requests.slice(before).filter(r => r.path === '/api/datum/reset').length === 0, c.join('||').slice(0, 300));
+    // ... but a run that was abandoned is not kept by the server, so the page does not claim it is
+    h.page(`updateUI(${JSON.stringify(withRun(heldRun({ state: 'cancelled', resumable: false })))})`);
+    setConfirm(h, [false]);
+    await h.page('pressReset()');
+    report('... and for an abandoned (cancelled) run, which the server does not keep, the plan\'s own text is shown', confirmsOf(h).length === 1 && confirmsOf(h)[0].startsWith(PLAN_TEXT));
+    // all-vacuums-off never keeps
+    h.page(`updateUI(${JSON.stringify(withRun(heldRun()))})`);
+    setConfirm(h, [false]);
+    await h.page("allValves('vacuum_off')");
+    report('... all-vacuums-off closes them whatever the flag says, so its question stays', confirmsOf(h).length === 1 && confirmsOf(h)[0].includes('بستن وکیوم همهٔ نازل‌ها'));
+    h.off();
+  }
+  // no part held: no question and no extra request
+  {
+    const h = await fresh();
+    cycleRule(h, false);
+    for (const [what, run] of [['no run at all', null], ['a run that holds nothing', heldRun({ held: [] })], ['a run whose only held part has its vacuum believed closed', heldRun({ held: [{ nozzle: 6, ref: 'C3', feeder: 5, idx: 2, state: 'held', at: 'carry', vacuum_open: false }] })], ['an air run', runView({ held: undefined })]]) {
+      h.page(`updateUI(${JSON.stringify(run === null ? baseStatus() : withRun(run))})`);
+      setConfirm(h, [true]);
+      const before = h.requests.length;
+      await h.page('pressReset()');
+      const rq = h.requests.slice(before).filter(r => r.path !== '/api/status');
+      report(`the Reset with ${what} asks nothing extra: no held-part confirm and no read of cycle.json, one POST to /api/datum/reset`, confirmsOf(h).length === 0 && rq.length === 1 && rq[0].path === '/api/datum/reset', rq.map(r => r.path).join(','));
+    }
+    h.off();
+  }
+  // the per-nozzle valve buttons, the purge and the calibration's release (plan step 21 review): the same question as the Reset, only for a nozzle the run
+  // holds a part on with its vacuum believed open, and only for a press that lets the part go (closing a vacuum, opening a blow, a purge)
+  {
+    const h = await fresh();
+    h.page(`updateUI(${JSON.stringify(withRun(heldRun()))})`);
+    const setValves = v => h.page(`machineState.valves = ${JSON.stringify(v)}`);
+    const valveReqs = from => h.requests.slice(from).filter(r => r.path === '/api/head/valve');
+    setValves({ v_3: true, v_2: true, v_6: true, v_1: false });
+    setConfirm(h, [false]);
+    let before = h.requests.length;
+    await h.page("toggleNozValve(3, 'vacuum')");
+    const cv3 = confirmsOf(h);
+    report('closing the vacuum of nozzle 3, which the run holds a part on, asks (nozzle 3 in Persian digits, what the press does, the question) and declined sends nothing',
+      cv3.length === 1 && cv3[0].includes('نازل ۳ قطعه نگه داشته است') && cv3[0].includes('بستن وکیوم این نازل') && cv3[0].includes('با این حال وکیوم این نازل بسته شود؟') && valveReqs(before).length === 0, cv3.join('||').slice(0, 300));
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page("toggleNozValve(3, 'vacuum')");
+    const vq = valveReqs(before);
+    report('... confirmed, the close goes out (ONE request: nozzle 3, vacuum, state 0)', confirmsOf(h).length === 1 && vq.length === 1 && vq[0].query.nozzle === '3' && vq[0].query.type === 'vacuum' && vq[0].query.state === '0', JSON.stringify(vq.map(r => r.query)));
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page("toggleNozValve(2, 'vacuum')");
+    await h.page("toggleNozValve(6, 'vacuum')");
+    report('a nozzle the run holds nothing on (2), and one whose held part has its vacuum believed closed already (6), close with no question', confirmsOf(h).length === 0 && valveReqs(before).length === 2, JSON.stringify(valveReqs(before).map(r => r.query)));
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page("toggleNozValve(1, 'vacuum')");
+    report('OPENING the vacuum of a held nozzle lets nothing go: no question (nozzle 1 is believed closed, so the press opens it)', confirmsOf(h).length === 0 && valveReqs(before).length === 1 && valveReqs(before)[0].query.state === '1');
+    // a blow: opening it blows the part off, closing it lets nothing go
+    setValves({ b_3: false });
+    setConfirm(h, [false]);
+    before = h.requests.length;
+    await h.page("toggleNozValve(3, 'blow')");
+    report('opening the blow valve of a held nozzle asks («باز کردن شیر دمیدن») and declined sends nothing', confirmsOf(h).length === 1 && confirmsOf(h)[0].includes('باز کردن شیر دمیدن') && confirmsOf(h)[0].includes('با این حال هوا دمیده شود؟') && valveReqs(before).length === 0);
+    setValves({ b_3: true });
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page("toggleNozValve(3, 'blow')");
+    report('... closing a blow valve asks nothing', confirmsOf(h).length === 0 && valveReqs(before).length === 1 && valveReqs(before)[0].query.state === '0');
+    // the purge
+    setConfirm(h, [false]);
+    before = h.requests.length;
+    await h.page('purgeNozzle(1)');
+    report('the purge of a held nozzle asks («دمیدن هوای پاک‌کردن (پرج)») and declined sends nothing; the purge of another nozzle asks nothing',
+      confirmsOf(h).length === 1 && confirmsOf(h)[0].includes('دمیدن هوای پاک‌کردن (پرج)') && confirmsOf(h)[0].includes('با این حال پرج انجام شود؟') && h.requests.slice(before).filter(r => r.path === '/api/head/purge').length === 0);
+    setConfirm(h, [true]);
+    before = h.requests.length;
+    await h.page('purgeNozzle(5)');
+    report('... the purge of nozzle 5 (holds nothing) goes out with no question', confirmsOf(h).length === 0 && h.requests.slice(before).filter(r => r.path === '/api/head/purge').length === 1);
+    // the calibration's release of a part
+    h.page('vcalANozValue = () => 3');
+    setConfirm(h, [false]);
+    before = h.requests.length;
+    const rl = await h.page('vcalRelease()');
+    report('the calibration card\'s release of nozzle 3 asks too, and declined closes nothing (false, no valve request)', rl === false && confirmsOf(h).length === 1 && confirmsOf(h)[0].includes('بستن وکیوم این نازل') && valveReqs(before).length === 0, String(rl));
+    // no run view, an air run, a run that is running (its view has no held list): nothing is asked
+    for (const [what, run] of [['no run at all', null], ['an air run', runView({ held: undefined })]]) {
+      h.page(`updateUI(${JSON.stringify(run === null ? baseStatus() : withRun(run))})`);
+      setConfirm(h, [true]);
+      before = h.requests.length;
+      await h.page("toggleNozValve(3, 'vacuum')");
+      report(`with ${what} the close of nozzle 3 goes out with no question`, confirmsOf(h).length === 0 && valveReqs(before).length === 1);
+    }
+    h.off();
+  }
+  // a fresh start over a stopped production run that placed parts and could be resumed asks first (the new run replaces the record of the old one)
+  {
+    const cycleDone = () => ({ body: { cycle: { first_run_done: { air: true, pick_to_reject: true, production: true } } } });
+    const stoppedView = over => runView(Object.assign({ mode: 'production', state: 'stopped', why: { code: 'software_stop', msg: '' }, resumable: true, total: 8, done: 3, held: [], counts: { placed: 3, unchecked: 3, rejected: 0, lost: 0, removed: 0, uncertain: 0 }, released: [] }, over || {}));
+    {
+      const h = await fresh();
+      const seen = prdRig(h, { mode: 'production', cycleData: cycleDone });
+      h.page(`updateUI(${JSON.stringify(withRun(stoppedView()))})`);
+      setConfirm(h, [true, false]);
+      const res = await h.page('prdStart()');
+      const cs = confirmsOf(h);
+      report('a start over a STOPPED production run with 3 of 8 placed that can be resumed asks a second question that names both figures, says the new run replaces the old one\'s record and points to «ادامه»; declined, nothing is started (no /api/run/start) and the card says nothing went to the server',
+        res === false && cs.length === 2 && cs[1].includes('۳ از ۸') && cs[1].includes('«ادامه»') && !seen.order.includes('start') && /چیزی به سرور فرستاده نشد/.test(h.text('prdOut')) && /اجرای قبلی ناتمام مانده/.test(h.text('prdOut')), cs.map(c => c.slice(0, 100)).join(' || '));
+      h.off();
+    }
+    {
+      const h = await fresh();
+      const seen = prdRig(h, { mode: 'production', cycleData: cycleDone });
+      h.page(`updateUI(${JSON.stringify(withRun(stoppedView({ state: 'interrupted', why: { code: 'server_restarted', msg: '' } })))})`);
+      setConfirm(h, [true, true]);
+      const res = await h.page('prdStart()');
+      report('... an INTERRUPTED one asks the same; confirmed, the run is started (one /api/run/start)', res === true && confirmsOf(h).length === 2 && seen.order.filter(o => o === 'start').length === 1);
+      h.off();
+    }
+    for (const [what, run] of [['nothing placed yet (0 of 8)', stoppedView({ done: 0, counts: { placed: 0, unchecked: 0, rejected: 0, lost: 0, removed: 0, uncertain: 0 } })], ['a run that cannot be resumed', stoppedView({ resumable: false })], ['an air run', stoppedView({ mode: 'air' })], ['a completed run', stoppedView({ state: 'completed' })], ['an abandoned run', stoppedView({ state: 'cancelled', resumable: false })]]) {
+      const h = await fresh();
+      const seen = prdRig(h, { mode: 'production', cycleData: cycleDone });
+      h.page(`updateUI(${JSON.stringify(withRun(run))})`);
+      setConfirm(h, [true]);
+      const res = await h.page('prdStart()');
+      report(`a start over ${what} asks only the one question and goes out`, res === true && confirmsOf(h).length === 1 && seen.order.includes('start'), String(confirmsOf(h).length));
+      h.off();
+    }
+  }
+  // the page's own code for the question holds no inline HTML and goes through confirm() with a text
+  report('prdResetHeldConfirm is a confirm (not a block) and reads cycle.json only for a reset, only with a part held: its code holds one serverFetch of PRD_ROUTES.cycle and no api()',
+    (/async function prdResetHeldConfirm[\s\S]*?^}/m.exec(runBlock) || [''])[0].match(/serverFetch\(PRD_ROUTES\.cycle/g).length === 1 && !/\bapi\(/.test((/async function prdResetHeldConfirm[\s\S]*?^}/m.exec(runBlock) || [''])[0]) && /return confirm\(/.test((/async function prdResetHeldConfirm[\s\S]*?^}/m.exec(runBlock) || [''])[0]));
+}
+{
+  // a run the server finished wrote its own production record: the page re-reads the counters, and posts NOTHING to /api/production/record
+  const h = await fresh();
+  const doneView = over => runView(Object.assign({ mode: 'production', state: 'running', counts: { placed: 7, unchecked: 7, rejected: 0, lost: 0, removed: 0, uncertain: 0 } }, over || {}));
+  h.rules.push({ match: r => r.path === '/api/production/stats', reply: () => ({ body: { counters: { production: { boards: 1, placements: 8 }, route_test: {} }, recent: [] } }) });
+  h.page(`updateUI(${JSON.stringify(withRun(doneView()))})`);
+  let before = h.requests.length;
+  h.page(`updateUI(${JSON.stringify(withRun(doneView({ state: 'completed', done: 8, total: 8, counts: { placed: 8, unchecked: 8, rejected: 0, lost: 0, removed: 0, uncertain: 0 } })))})`);
+  await h.settle();
+  let rq = h.requests.slice(before);
+  report('when a run that was running turns completed the page re-reads the production counters (ONE POST to /api/production/stats) and posts nothing to /api/production/record: the server wrote the record itself', rq.filter(r => r.path === '/api/production/stats').length === 1 && rq.filter(r => r.path === '/api/production/record').length === 0, rq.map(r => r.path).join(','));
+  before = h.requests.length;
+  h.page(`updateUI(${JSON.stringify(withRun(doneView({ state: 'completed', done: 8, total: 8 })))})`);
+  await h.settle();
+  report('... a second status of the same finished run re-reads nothing', h.requests.slice(before).filter(r => r.path === '/api/production/stats').length === 0);
+  const h2 = await fresh();
+  const bootReads = h2.requests.filter(r => r.path === '/api/production/stats').length;
+  h2.page(`updateUI(${JSON.stringify(withRun(doneView({ state: 'completed' })))})`);
+  await h2.settle();
+  report('a page that opens on an already finished run does not re-read them on that account (the boot has read them: ' + bootReads + ')', h2.requests.filter(r => r.path === '/api/production/stats').length === bootReads);
+  report('the RUN block names /api/production/record nowhere in its code (only the browser\'s own route test posts a record), so the page posts nothing for a server run', !/\/api\/production\/record/.test(noComments(runBlock)) && !/\/api\/production\/record/.test(noComments(prdCode)));
+  h.off(); h2.off();
+}
+// the confirm of a production start says what it does (the part goes on the board), that the part check is off, the pump is the operator's, and what a stop does
+{
+  const h = await fresh();
+  const seen = prdRig(h, { mode: 'production', firstDone: true });
+  setConfirm(h, [true, true]);
+  const res = await h.page('prdStart()');
+  const cs = confirmsOf(h);
+  report('the confirm of a production start names the mode, says the part goes on the board, that the part check is off (every part is «گذاشته‌شده، بررسی‌نشده»), that the pump is the operator\'s, and what a STOP does to what was placed and to what is on a nozzle; the first production run then asks for the hand on the E-stop; the plan sent is a production plan with the part check off',
+    res === true && cs.length === 2 && cs[1] === h.page('PRD_FIRST_FA') && cs[0].includes('اجرای «تولید»') && cs[0].includes('قطعه واقعاً روی برد می‌رود') && cs[0].includes('بررسی قطعه خاموش است') && cs[0].includes('«گذاشته‌شده، بررسی‌نشده»') && cs[0].includes('پمپ وکیوم را این برنامه روشن نمی‌کند') && cs[0].includes('دوباره گذاشته نمی‌شود') && cs[0].includes('به محل دورریز می‌رود')
+    && seen.plan.mode === 'production' && seen.plan.settings.part_check === 'off', cs.map(c => c.slice(0, 80)).join(' || '));
+  const h2 = await fresh();
+  prdRig(h2, { mode: 'air', firstDone: true });
+  setConfirm(h2, [true, true]);
+  await h2.page('prdStart()');
+  report('... an air start\'s confirm carries none of the production words', !confirmsOf(h2)[0].includes('قطعه واقعاً روی برد می‌رود') && !confirmsOf(h2)[0].includes('بررسی قطعه خاموش است'));
+  h.off(); h2.off();
+}
+
 // the confirm of a pick run says what it will do and that the pump is the operator's
 {
   const h = await fresh();

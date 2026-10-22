@@ -105,7 +105,7 @@ foreach ($u in $uses) {
 $routeSet = @($routes | Sort-Object -Unique)
 Check ($routeSet.Count -ge 60) ("(0) the parser finds the server's /api routes: " + $routeSet.Count + " distinct paths in " + $routes.Count + " comparisons")
 Check ($routes.Count -eq $routeSet.Count) "(0) every route is compared in one place only (a path compared twice would be two handlers)"
-foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance')) {
+foreach ($must in @('/api/stop', '/api/status', '/api/arm', '/api/jog', '/api/moveto', '/api/run/start', '/api/run/check', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status', '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine', '/api/head/valve', '/api/pump', '/api/feeder/advance')) {
     Check ($routeSet -contains $must) ("(0) the parser found the route " + $must)
 }
 Check ($unknown.Count -eq 0) ("(0) every use of the request path other than a route comparison is one this test has read: an assignment, a call that takes it whole (Test-IsApiPath, Get-RunBusyRefusal, Write-JournalForbidden), the static-file branch, the not-found text" + $(if ($unknown.Count -gt 0) { " - NOT READ: " + (($unknown | Select-Object -Unique) -join " | ") } else { "" }))
@@ -178,7 +178,11 @@ if ($gateCalls.Count -eq 1) {
 }
 
 # ---- (3) the matrix -------------------------------------------------------------------------------------------------------------------
-$allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/status',
+# Plan step 21 added /api/run/nozzles-empty: it is under /api/run/, so the gate lets it through like the other run routes, and the DECISION recorded here is that
+# this is right: Set-RunNozzlesEmpty refuses a running, pausing or paused run itself (run_not_resumable, nothing settled, nothing sent; scripts/test_cycle_place.ps1
+# section 9b), and for a stopped or interrupted run (no gate then) it only records the operator's word. A refusal by the gate would have said "Busy", which is no
+# truer than the handler's own refusal.
+$allowed = @('/api/stop', '/api/status', '/api/run/check', '/api/run/start', '/api/run/pause', '/api/run/resume', '/api/run/abandon', '/api/run/nozzles-empty', '/api/run/status',
     '/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
 $reads = @('/api/job/load', '/api/production/stats', '/api/calibration/get', '/api/feeders', '/api/cycle/data', '/api/head/z-log', '/api/machine')
 Check ($reads.Count -eq 7) "(3) the reads on the allowlist are seven: the job, the production statistics, the nozzle calibration, the feeders, the cycle data, the Z log, the machine"

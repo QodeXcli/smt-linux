@@ -27,12 +27,15 @@ consistent. It is not a plan known to put a part where it should go.**
 | the busy allowlist | `webui-server.ps1`, `Get-RunBusyRefusal` (step 19) | while a run is running or pausing, every `/api` request not on the list is answered `run_busy` before its route runs |
 | the console-presence pause | `cycle.ps1`, `Update-RunPresence` (step 19) | a running run whose console has not been heard for 10 s is paused (`console_lost`), not stopped |
 | the production card | `webui/index.html`, `#prdCard` (Runner tab, between `// === RUN BEGIN ===` and `// === RUN END ===`) (step 19) | start, pause, resume, end this run and the progress; a STOP button beside them |
+| the placement ledger and the stop recovery | `cycle.ps1`, `Resume-StoppedRun`, `Set-RunNozzlesEmpty`, `Resolve-RunHeldReleased` (step 21) | what a production run placed, held and let go is kept in the checkpoint; a stopped or interrupted run is taken up again by `POST /api/run/resume` and carries every held part to the reject station first, so no part is placed twice and none is dropped from the books |
+| the production record | `cycle.ps1`, `Write-RunProductionRecord`, and the server's `Add-ProductionRecord` (step 21) | a run that completes adds one record to `production-log.jsonl` (kind `production`, or `route_test` for air and `pick_to_reject`); the page posts nothing for a server run |
 | the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
 
 **A run is started by one route and nothing else.** Step 18 added the executor (below) and `Start-Run`; step 19 added the run routes, so
 `POST /api/run/start` is now the one call of `Start-Run` in the server (a test fails if there is a second), and **nothing starts a run by
-itself: not the server's start, not the tick, not a restart, not a status poll.** `pick_to_reject` was built by step 20 (below); the last
-mode, `production`, is step 21's and answers `run_mode_unavailable`. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
+itself: not the server's start, not the tick, not a restart, not a status poll.** `pick_to_reject` was built by step 20 (below) and the last
+mode, `production`, by step 21 (below), so the server now starts all three modes of the plan (`Get-RunModesBuilt`: `air`, `pick_to_reject`, `production`),
+with the part check **off**: a production run records its placements as unchecked. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
 (`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`) and holds the validator and, below the `# === RUN EXECUTOR BEGIN` marker,
 the executor. It has top-level functions only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does
 no I/O. A server that starts reads `run-state.json` once (a run that was going is loaded as `interrupted`) and starts nothing. **The
@@ -325,8 +328,9 @@ refused as `run_plan_body` ("the body is not JSON"), not misread.
 the preflight, writes `run-plan.json` and `run-state.json` atomically, sets `$machineState.run`, sends NOTHING) and then `Step-Run`,
 which `Invoke-MachineTick` calls at its end, after the arrival read-back and the supervision, and which runs ops until one is
 waiting, 5 ms of the tick have passed or 8 ops have run. It never sleeps and never waits on an axis: every wait is a deadline
-(the gantry's arrival read-back, a Z move's busy window, an R turn's busy window) asked again on the next tick. **Modes `air` (step 18)
-and `pick_to_reject` (step 20) are built**; `production` is refused by `Start-Run` with `run_mode_unavailable` until step 21.
+(the gantry's arrival read-back, a Z move's busy window, an R turn's busy window) asked again on the next tick. **Modes `air` (step 18),
+`pick_to_reject` (step 20) and `production` (step 21) are built**; a mode this build does not run is still refused by `Start-Run` with `run_mode_unavailable`
+(the plan's schema knows no mode outside the three, so the refusal is reached only by a test that narrows `Get-RunModesBuilt`).
 
 ⚠ Residuals, as above, and they are the point of the first run: the E-stop is single-channel and needs a person; no EDM; no guard
 interlock; no controller or drive enforces a travel limit; racking is undetected; the vendor boards acknowledge nothing, so a Z height
@@ -433,6 +437,41 @@ reach all three controllers); no external device monitoring (EDM); no guard inte
 effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down, over a feeder, holding a part. **The first real pick run
 happens only with hamed present and a hand on the E-stop, with the pump started by him.**
 
+### The production ops of a placement (plan step 21)
+
+`production` is `pick_to_reject`'s pick half (the same ops, up to and including its `boundary`) followed by the **board** instead of the
+reject station (`New-RunPickBatchOps`, the `$production` branch). One nozzle at a time, as in step 20. After the pick's boundary:
+
+| op | what it does |
+|---|---|
+| `r_turn` (only when the part's angle differs from the pocket's) | `Move-NozzleR` by `r_delta_deg` (17.778 steps per degree, assumed), as the move to the place point starts |
+| `move` (place), `wait_gantry` | to `T - top_link - off_n` (`T` the placement's machine point, nozzle-1 frame; the check's `place_x`/`place_y`), the arrival read-back, and R's busy window. An `after_pick` feeder is stroked once the gantry has been told to leave, as in `pick_to_reject`. **The nozzle's held entry goes to `at: to_place` and the checkpoint is written BEFORE the move leaves, and to `at: place` (again checkpointed first) when the arrival read-back has seen the carriage there, before the nozzle is sent down** (plan step 21 review: a part let go after the carriage was sent to the pad, with no Z frame yet, may lie on the pad, and a recovery must not pick a second part for it) |
+| `z_down`, `wait_z` | to the place depth (the check's `place_depth_mm`: the board plane at `T`, less the package thickness, plus `place_press_mm` and the nozzle's tip delta). **The held entry is marked `at: place` and the checkpoint written before the frame leaves** (a no-op after the arrival marker, kept for a path with no read-back). A write that fails sends nothing: the entry is put back, the run faults `checkpoint_not_written` |
+| `vacuum_off` | `Set-NozzleVacuum n $false` (`00<n>q`), held back while a STOP is pending. The checkpoint says `releasing` for the placement **before** the frame leaves (a checkpoint that cannot be written sends no frame: the ledger goes back to `held` and the run faults `checkpoint_not_written`) and `placed` once it has; the placement is counted and `cycle.place` is written in the same step (`Complete-RunPlace`). There is no `record` op in this mode |
+| `blow_on`, `wait_blow`, `blow_off` | only when `blow.enabled`, which the server refuses to read as true until the blow valve's polarity is proven: not reachable today |
+| `dwell` (`dwell.place_ms`, 0 as the vendor has it: no op then), `z_up`, `wait_z` | up |
+| `r_back`, `boundary` | R turned back (net R zero), then `pause_each` / a pause request is honoured (none after the last placement) |
+
+A placement is 19 ops, 21 with an R turn. **The part check is off** (it is step 22's): the plan's `part_check: on` is still refused
+(`part_check_unavailable`), a production run's placements are recorded `placed_unchecked`, and the status, the journal and the record say
+"unchecked" and never "placed" without it. Nothing on this machine senses a vacuum, a part or its angle, so **`placed` means the vacuum was told to
+close at the place depth**, not that a part is on the board. The vendor puts no settle between opening a vacuum and moving Z, and none between closing
+it and lifting; both dwells are 0 and stay the vendor's.
+
+**The start checks of a production run are the plan check's, live:** the board has been touched (`board_not_touched`: at least three touch points
+with a known tip, not on one line), every target is inside the touched area (`place_outside_touched_area`), the package thickness of every part is
+known (`package_thickness_unknown`; a `nominal` one is only a warning, `thickness_nominal`), the depth is below home and not past `z_max`
+(`depth_not_below_home`, `depth_over_max`) and every gantry point is inside the soft limits (`target_outside_limits`). **A production start does not
+need the reject station** (a plan with the part check off has no use for it); a stop **recovery** that finds a part still held does
+(`held_no_reject`, below). A production start is also refused over a part the machine may still hold (`nozzle_holds_part`), exactly like
+`pick_to_reject`. **The pump is never switched by the cycle and no blow is sent by default.**
+
+⚠ Residuals, unchanged and the point of the first production run: the E-stop is single-channel and needs a person; no external device monitoring
+(EDM); no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge
+nothing, so a Z height, an R angle, a vacuum and a part on the board are beliefs; and the effect of `106r` on a Z lift is unproven, so a stopped run
+may leave a nozzle down on the board with a part on it. **The first real production run happens only with hamed present and a hand on the E-stop,
+with the pump started by him.**
+
 ### The preflight and the watch
 
 The preflight runs at the start, at a resume and before each batch (`Get-RunPreflightProblem`): armed, drives enabled, a datum, no STOP
@@ -457,6 +496,14 @@ position and the datum are not to be trusted, while the resume issues an absolut
 while the run is paused refuses the resume (`limit_token`); so does an R turn made by hand while it is paused (`r_changed`). The
 operator puts the machine back (the nozzle's R, a fresh datum after a stop) or abandons the run.
 
+**The same holds for the recovery of a stopped run (plan step 21 review).** `Start-RunCore` on a recovery carries the old run's baselines:
+`r_base` is the old run's (the count of R steps the run started from, in the same session) or, after a restart, `have - open` (what the machine's
+count is now, less the turns the checkpoint says the run left open); `limit0` is the smaller of the old baseline and the datum's own count of limit
+reports (`datumLimitTokens`: a limit report before the datum just taken is forgiven, because the datum is itself a fresh homing, and one after it is not).
+`Get-RunWatchProblem` runs on the new run **before** the prelude, so an R turned by hand between the stop and the resume, or a limit report after the
+reset, refuses the recovery (`r_changed`, `limit_token`) with nothing sent. ⚠ After a server RESTART the run cannot see a nozzle turned by hand while
+the server was down (the count restarts at zero); the operator is asked to look.
+
 ### Faults and stopping
 
 A fault is `Invoke-Stop` with the cause `cycle_fault` and the code in the reason (`Cycle fault <code>: <text>`); the run is
@@ -464,11 +511,12 @@ A fault is `Invoke-Stop` with the cause `cycle_fault` and the code in the reason
 (`Get-RunFaultCodes`): `not_armed`, `gantry_not_enabled`, `datum_lost`, `datum_changed`, `axes_not_idle`, `gantry_busy`,
 `nozzle_not_up`, `nozzle_unhomed`, `zmc_silent`, `head_unreachable`, `head_rebooted`, `gantry_board_silent`,
 `gantry_board_restarted`, `op_refused`, `zmc_move_refused`, `zmc_not_answering`, `gantry_off_target`, `gantry_unconfirmed`,
-`frame_not_sent`, `limit_token`, `r_changed`, `step_exception`, and the five of the pick modes (step 20: `feeder_busy`, `feeder_nozzle_down`,
+`frame_not_sent`, `limit_token`, `r_changed`, `step_exception`, `checkpoint_not_written` (step 21 review: a production op that writes the checkpoint ahead of its command could not write it, so it sent nothing), and the five of the pick modes (step 20: `feeder_busy`, `feeder_nozzle_down`,
 `feeder_not_at_rest`, `gantry_unreachable`, `vacuum_changed`, below); refusals of `Start-Run`/`Resume-Run`: `run_active`,
 `run_check_failed`, `run_check_stopped`, `run_mode_unavailable`, `run_not_active`, `run_not_resumable`, `run_files_unavailable`,
-`run_state_unreadable`, `run_files_changed` (a resume only: see "Pause and resume"), `stop_pending`, `stop_halted`, and, of `Start-Run` alone in a pick mode
-(step 20 review), `nozzle_holds_part` (above). A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
+`run_state_unreadable`, `run_files_changed` (a resume only: see "Pause and resume"), `run_plan_unreadable` and `held_no_reject` (a stop recovery only, step 21:
+see "The placement ledger and the stop recovery"), `stop_pending`, `stop_halted`, and, in a pick mode (step 20 review; a recovery too, for a nozzle that is not its
+own), `nozzle_holds_part` (above). A stop something else carries out (the button, the second door, the supervision's alarm stop, a ZMC lost) has that
 stop's cause as the run's code (`software_stop`, `sentinel_stop`, `axis_alarm`, `zmc_lost`, `zmc_not_answering`, `zmc_restarted`).
 
 The stop core's stage 0 calls `Stop-ActiveRun`, which only marks the run `stopped` in memory, ahead of the first board frame; the
@@ -480,8 +528,9 @@ is that STOP, not a fault: the op is held for at most 2 s. **A run stopped after
 very step the STOP was raised in** (only the final boundary is left, which sends nothing); the stop core then carries the stop out
 with no run to stop, and the run is `completed` with every placement done.
 
-Resuming a `stopped` or `interrupted` run (which must first undo `r_open` and, in the pick modes, decide where a held part goes) is
-step 21's. This step resumes a run that was **paused**, and nothing else (`run_not_resumable`).
+Resuming a `stopped` or `interrupted` run, which must first undo `r_open` and decide where a held part goes, is step 21's and is described
+below ("The placement ledger and the stop recovery"); `Resume-Run` sends such a run to `Resume-StoppedRun`. A run that is not paused, stopped or
+interrupted, and a stopped run of a checkpoint that does not keep the placement ledger, is refused `run_not_resumable`.
 
 ### Pause and resume
 
@@ -503,6 +552,121 @@ count and the R count; the way on is to put the file back, or to end the run and
 only (it reads three files; the tick's watch does not). A run with no record of its files (none made by this build) is not judged. The
 one write the run itself makes to `cycle.json`, `first_run_done` at the end of a completed run, comes after the last resume.
 
+### The placement ledger and the stop recovery (plan step 21)
+
+A stop leaves the vacuum as it was told to be and the machine disarmed with its datum forgotten, so a stopped production run has parts on nozzles, a
+nozzle that may still be down, an R that may be turned, and a list of placements of which some were done. What it must not do next is **place a part
+twice or forget a part it placed or dropped.** The run keeps a **ledger** for that (`$r.pl`, by placement number), written to `run-state.json`
+atomically on every change:
+
+| state | meaning | written |
+|---|---|---|
+| absent | pending: nothing irreversible was commanded for it | |
+| `held` | a part was picked for it (the vacuum was told to open; a belief). Rebuilt on load from the held list | at `vacuum_on` |
+| `releasing` | the vacuum-off frame is about to be sent | **before** the frame leaves, so a server that dies between the frame and the next write cannot forget it may have let go |
+| `placed` | the vacuum-off frame left this PC at the place depth: the part is believed on the board, **unverified**, and the placement is **never repeated** | in the step the frame leaves (`Complete-RunPlace`: ledger, checkpoint, `cycle.place`) |
+
+`Get-RunPendingIdx` treats anything that is not `placed` as pending, so a placement that was only `held` is picked again by a recovery. The checkpoint keeps
+`placed` and `releasing` as ranges of placement numbers, the held list (each nozzle with `idx`, `at` and `state`), `attempts` (how many parts were picked for
+each placement), `counts` (`rejected`, `lost`, `removed`, `uncertain`) and the newest 24 `released` parts, each with `how` (`carry`, `reset`, `closed`,
+`hand`, `unknown`) and `outcome` (`rejected`, `lost`, `removed`, `placed_unverified`). The version stays 1; a checkpoint of an older build has no
+ledger and is **not resumable** (`run_not_resumable`: what it placed cannot be told).
+
+**Taking a stopped run up again.** The operator brings the machine back the vendor's way (ARM, the head reset that homes the lifts, the datum from the
+home switches) and presses «ادامه». `POST /api/run/resume` on a `stopped` or `interrupted` run is `Resume-StoppedRun`, in this order, and a refusal at
+any step sends nothing:
+
+1. the run must be resumable (`Test-RunResumable`) and its `run-plan.json` must read back and pair with the checkpoint (`run_plan_unreadable`);
+2. the three data files must be the ones the run started from (`run_files_changed`);
+3. a placement that was `releasing` when the server died is counted placed and **unverified** (`cycle.place`, `outcome: placed_unverified`; a frame that
+   left in this session is already `placed`), and a held part whose vacuum is no longer believed open (a head reset let it go, or someone closed it) is
+   settled by `Resolve-RunHeldReleased`: **`lost`** (the part fell where the head stood; its placement goes back to pending) or, when the nozzle was told to
+   go down at the place point or its vacuum-off was already on its way, **`placed_unverified`** (the part may be on the board, and a second part on the
+   same pad is worse than a gap the operator can see, so it is counted placed and never repeated);
+4. `Start-RunCore` checks the plan again over the same facts as a start, with the reject station required when a part is still held (`held_no_reject`),
+   refuses a plan nozzle whose vacuum is open and that is not the run's own (`nozzle_holds_part`), and runs the preflight and the watch;
+5. the run is `running` again (`run.resumed` in the journal, with the counts and `recovered: true`) and its first ops are the **prelude**
+   (`New-RunPreludeOps`): undo the R turns the stopped run left (`r_open`), then, for each nozzle still holding a part (vacuum believed open), carry it to the
+   reject station (move, `z_down` to the drop depth, `vacuum_off`, `z_up`). `Complete-RunCarry` then puts the placement back to pending, counts the part
+   **rejected** and writes `cycle.reject`. **A held part is never placed by a recovery:** it was picked under a stop, nothing says it is still where it was
+   held and the part check is step 22's, so it is thrown away and another is picked.
+
+**The plan check runs before the preflight, so a resume straight after a stop is refused** (`run_check_failed`, listing `gantry_not_ready`: a stop disarms
+and forgets the datum). The refusal says "the run was not resumed", carries the check's brief (the route sends `check` as a refused start does, so the page lists
+the problems) and leaves the run `stopped`. The reset first, then the resume.
+
+**«نازل‌ها خالی‌اند»** (`POST /api/run/nozzles-empty`, `Set-RunNozzlesEmpty`): the operator took the parts off the nozzles by hand. Each held nozzle is settled
+as `removed` (its placement goes back to pending, `cycle.reject` with `how: hand`), except a placement that was `releasing`, which nobody can settle and which
+is counted `placed_unverified`. It **records the operator's word and sends nothing**: it closes no vacuum (the head reset does), and it is refused
+(`run_not_resumable`) unless the run is stopped or interrupted, because a running, pausing or paused run expects its part. The busy gate lets the route
+through with the rest of `/api/run/` (`scripts/test_run_busy_allowlist.ps1` records that decision), so it is the handler that does the refusing; a test
+runs it against a running, a pausing and a paused run. No sensor reads a nozzle.
+
+**The head reset and a held part.** The vendor's reset sends `00<n>q` to every nozzle, which closes every vacuum, so **a part held on a nozzle falls where the
+head stands.** `Invoke-HeadInit` follows each `00<n>q` that left with the valve belief and tells a stopped or interrupted run (`Resolve-RunAfterHeadReset`), so its
+held list is true; a paused run is left alone (its watch refuses its resume with `vacuum_changed`). `cycle.json` `head_reset_keeps_held` (false by default; **hamed's
+switch, to be turned on only after he has seen `101w` home the lifts with those frames left out**) makes `Invoke-HeadInit` skip `00<n>q` for the nozzles a
+stopped, interrupted or paused run holds a part on (`Get-HeadResetKeptNozzles`); every other nozzle is still sent it, and the resumed run carries those parts
+to the reject station. The page warns before it lets either happen (below). With the switch off, which is how the machine is, a held part falls; with it on, a
+part stays on a nozzle that a head is homing around, and whether the vendor's reset is still complete without those frames is not established.
+
+**What the status tells.** `counts`, `released` and `resumable` (above); `warnings` carries `resumed_after_stop` on a recovery with `{placed, pending, carry, turned,
+lost, uncertain}`, and `previous_run_resumable` (`{run_uid, placed, total}`) on a FRESH start over a stopped or interrupted production run that placed parts
+and could still be resumed: the new run's ledger is empty, so it will place on pads that are already filled if the board is the same one (the start is **not**
+refused, a new board after a stopped one is the normal way on; the page asks a confirm first, below). Every figure is a belief: nothing senses a part.
+
+**A part placed by a stop's reset is judged by where the carriage was told to be.** `Resolve-RunHeldReleased` settles a held part whose vacuum a head reset
+closed, from the entry's `at`: `place` (the carriage was seen to arrive, or the nozzle was told to go down) or a placement already `releasing` is counted
+`placed_unverified` (never repeated); `to_place` is judged by `Test-RunLegReached` from the leg's timing (kept in memory: when the move was sent and how long
+the model says it takes, `Test-GantryArrived`'s model) with a margin of `leg_margin_ms` (150 ms, `Get-RunExecLimits`) on the early side, so a stop within the
+margin of the predicted arrival is read as "may be over the pad". A stop before that is `lost` (the carriage was between the feeder and the pad) and the
+placement is picked again. **A run loaded from a checkpoint after a restart has no leg timing and answers "may be over the pad"**: the ZMC finishes a move
+whether or not this server is alive. Every error here is in the direction that leaves a gap the operator can see rather than two parts on one pad.
+A Z-down that is later refused leaves the `place` marker in place (it is not reverted): the part may be over the pad all the same.
+
+⚠ **Residuals, restated for the recovery:** the E-stop is single-channel and needs a person (and it is the only stop known to reach all three controllers, so a
+recovery after a software stop is the operator's decision and not the machine's); no external device monitoring (EDM); no guard interlock; no controller or
+drive enforces a travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so the ledger is a record of what was COMMANDED and every part count is
+a belief; and the effect of `106r` on a Z lift is unproven, so a stopped run may have left a nozzle down on the board, holding a part or having just let one go. A recovery
+that carries a part is a gantry move with a nozzle that was never seen to rise. **The first real recovery happens only with hamed present and a hand on the E-stop.**
+
+### The production record (plan step 21)
+
+The server's own `Add-ProductionRecord` (extracted from `POST /api/production/record`, **same file format**: `production-log.jsonl` and the counters; the
+route calls it) is the one writer. A run that **completes** appends one record through `Write-RunProductionRecord` (from `Complete-Run`):
+
+- **kind `production`** for a production run, with `run_uid`, `mode`, `boards`, `placements`, `part_check`, **`unchecked`** (every placement while the part
+  check is off), `rejected`, `lost`, `removed`, `uncertain`, `active_s`, `motion_s`, `fiducials`, the profile, and `clean: false` for a run that was resumed (its
+  duration and speed are not comparable);
+- **kind `route_test`** for `air` and `pick_to_reject`, so a run that placed nothing never adds to the production counter;
+- the `run.start` event carries `kind` and `mode`, and the store reads `kind` from it;
+- **the page posts nothing for a server run** (it still posts for its own browser routine); a stopped or abandoned run writes no record, and a record that could not
+  be written is reported once a minute as `state.write_failed` and does not fail the run.
+
+### The page's words and buttons for a held part (plan step 21)
+
+All in `webui/index.html`, between `// === RUN BEGIN ===` and `// === RUN END ===`, with the Persian in tables keyed by the server's codes (a node test fails
+when a code lacks a Persian entry). None of it is a safety function: a confirm stops nothing.
+
+- **«تولید»** is enabled when the server lists `production` in `modes_built`. Its start confirm says what the mode does and that a placement is unchecked
+  (`PRD_PROD_CONFIRM_FA`), and the card's note says «گذاشته‌شده» only means the vacuum was told to close at the place depth (`PRD_PROD_NOTE_FA`). The first-run
+  confirm «دست روی E-Stop؟» applies to this mode as to the others.
+- **Reset, the head reset and «همهٔ وکیوم‌ها خاموش»** each ask a confirm **when the run block says a part is held** with its vacuum open (`prdResetHeldConfirm`): «نازل‌های {n}
+  قطعه نگه داشته‌اند. ریست هد خلأ را قطع می‌کند و قطعه همان‌جا می‌افتد. اول E-Stop را بزنید و قطعه‌ها را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.» A confirm, **not a
+  block**. For a reset the page first reads `cycle.json` (`/api/cycle/data`), and when `head_reset_keeps_held` is true and the run is stopped, interrupted or paused it
+  says the vacuum is left open instead (`PRD_RESET_KEEPS_FA`); a read that fails says the cautious thing, that the part falls.
+- **«ادامه»** on a stopped or interrupted run (`resumable`) asks a confirm in the run's own figures (`prdRecoverConfirmText`: how many placements are placed and are not repeated, how many are
+  uncertain, which R turns come back first, which nozzles' parts are carried to the reject station) and tells the operator to reset first.
+- **«نازل‌ها خالی‌اند»** (`#prdEmptyBtn`) asks a confirm that says it is the operator's word and sends nothing.
+- **The per-nozzle valve buttons (the vacuum's close and the blow's open), the purge and the vacuum calibration's release** each send one command that can let a held
+  part go, and each asks the same held-part confirm (`prdValveHeldConfirm`) when the run block says the nozzle holds a part. Opening a vacuum, or closing a blow, lets
+  nothing go and is never asked. A confirm, not a block.
+- **A fresh start («شروع») over a stopped or interrupted production run that placed parts** asks a confirm after the start confirm (`prdStartOverConfirm`): the new run
+  replaces the old run's checkpoint, so the old one can no longer be resumed and the new one does not know which pads are filled. A confirm, not a block (the board may
+  be a new one); with no such run there is no question.
+- The progress shows the counts (`prdCountsHtml`: placed, of them unchecked, rejected, lost, removed, uncertain) and the newest released parts (`prdReleasedHtml`), the held nozzles with
+  where each is (`at`), and the recovery's own ops in words (`PRD_OP_PRODUCTION_FA`). A production run's refusals are keyed by code like the others.
+
 ### Files, status and events
 
 - `run-plan.json` (the plan and its sha256) and `run-state.json` (the checkpoint: state, `why`, `done`, `done_idx`, the batch, `ops_issued`,
@@ -511,14 +675,18 @@ one write the run itself makes to `cycle.json`, `first_run_done` at the end of a
   and never stops the run.
 - The status block `{uid, mode, state, why {code, msg}, total, done, batch {k, n}, board {k, n}, current {ref, nozzle, feeder, op}, beliefs,
   warnings, ms_per_part, r_open, pause_each, pause_requested, pause_reason, paused_for, presence {enabled, limit_ms, silent_ms},
-  ops_issued, held}` is built from memory with no ZMC call, and is in `/api/status`. `held` (step 20) is the list of nozzles the run believes a part is
-  on, each `{nozzle, ref, feeder, state}` with `state` `picking` (the vacuum was told to open, the nozzle is not yet back up) or `held`; empty in air mode. `pause_requested` is true only while the run is running or
+  ops_issued, held, counts, released, resumable}` is built from memory with no ZMC call, and is in `/api/status`. `held` (step 20) is the list of nozzles the run believes a part is
+  on, each `{nozzle, ref, feeder, state}` with `state` `picking` (the vacuum was told to open, the nozzle is not yet back up) or `held`; empty in air mode. Step 21 adds to each
+  `idx` (the placement it was picked for, or -1), `at` (`feeder`, `carry`, `to_place` or `place`: where the nozzle was told to be last, `to_place` from the moment the gantry is sent to the place point until the carriage is seen to arrive there) and `vacuum_open` (the server's belief of the valve);
+  `counts` `{placed, unchecked, rejected, lost, removed, uncertain}`; `released` (the newest 24 parts the run is done with without having placed them, each
+  `{nozzle, ref, feeder, idx, how, outcome}`); and `resumable` (whether `Resume-Run` would take the run up: stopped or interrupted, a mode this build runs, a checkpoint with the ledger). `pause_requested` is true only while the run is running or
   pausing (a finished run has no pause pending, and `Complete-Run` clears the request); `pause_reason` is the default again once a pause is over;
   `presence.silent_ms` is worked out only while the run is running (null otherwise), and the page does not draw it. `/api/run/status` carries the same
-  block and, beside it, `modes_built`, the modes this build starts (`Get-RunModesBuilt`: `air` and `pick_to_reject`), so the page can grey out the others before it moves anything.
+  block and, beside it, `modes_built`, the modes this build starts (`Get-RunModesBuilt`: `air`, `pick_to_reject` and, since step 21, `production`), so the page can grey out any other before it moves anything.
   While a run holds the machine a status poll no longer takes the full hardware sync (the tick's supervision does, once a second).
-- Events: `run.start`, `run.paused`, `run.resumed`, `run.end` (`completed`, `cancelled`, `stopped` or `interrupted`) and
-  `cycle.place`; none per tick. See `docs/JOURNAL.md`.
+- Events: `run.start` (its data carries `kind`, `production` or `route_test`, and `mode`, since step 21), `run.paused`, `run.resumed`, `run.end` (`completed`,
+  `cancelled`, `stopped` or `interrupted`), `cycle.place` and, since step 21, `cycle.reject` (a held part carried to the reject station, or let go and counted
+  lost or removed); none per tick. See `docs/JOURNAL.md`.
 - A restart: `Initialize-RunState` loads a run that was running, pausing or paused as `interrupted` (`server_restarted`), writes that
   back once and sends nothing; a run that had ended is loaded as it ended. Its checkpoint's `held` nozzles are loaded back, and the vacuum of each is
   believed OPEN again (step 20 review; in memory, nothing sent), so a pick start is refused over them until their vacuum has been closed.
@@ -539,7 +707,7 @@ one write the run itself makes to `cycle.json`, `first_run_done` at the end of a
   beside the PREVIOUS run's checkpoint; both carry the run's uid and the plan's sha256, so a reader can see they do not pair, and the
   run is refused (`run_files_unavailable`). The other order could leave a checkpoint that says `running` for a run that never started.
 
-### The simulator and its tests (steps 18, 19 and 20)
+### The simulator and its tests (steps 18, 19, 20 and 21)
 
 `scripts/sim/machine_sim.ps1` swaps the server's I/O functions for a model of the three controllers and the world and WATCHES THE
 PHYSICAL STATE, never the server's belief: drag, a crash into the board, a nozzle lower than hover in air mode, a Z move while the gantry
@@ -612,6 +780,51 @@ functions run on the model's clock; no socket is opened and no address contacted
   frames before `RAPIDSTOP(2)`, nothing after the stop, every feeder at rest and every blow valve closed, a consistent checkpoint, **the held
   nozzles exactly those the dry run's ops say** (worked out from the ops, not from the executor) agreeing with the model's valves, no part lost,
   and no vacuum-closing frame and no lower-lamp frame after the first stop frame. How many left a nozzle down or a part on a nozzle is printed, not asserted: it is the residual.
+- Step 21 gave the simulator a **board** (`scripts/sim/machine_sim.ps1`): a part let go over it lies where the nozzle's tip was, at the angle R left it at, and the
+  model keeps each part's true position; a nozzle pressed deeper than the part's thickness plus the press crushes it (`part_crush`) and one that lets go too high
+  drops it (`part_dropped_high`). The model's TRUE nozzle offsets can differ from the calibrated ones, which is how the test of a placement error equal to the
+  offset error is made. `Get-SimStopProblems` judges a stopped production run on the model's physical state, and `Invoke-SimDoorStop`, `Invoke-SimOperatorStop`,
+  `Invoke-SimReset` (the vendor's reset: ARM, the head reset, the datum) and `Invoke-SimHandRemove` (the operator's hand taking a part off a nozzle) stand in for the
+  operator. `scripts/lib/place_sweep.ps1` is the shared loader of the two sweep files: the dry run, the recovery A / B / C, and the end-state judge.
+- `pwsh scripts/test_cycle_place.ps1` (step 21, 154 checks): the ops of a placement exactly (with and without an R turn, a place dwell, a blow, an after-pick
+  feeder), each place depth worked out from the model's own surface; the starts that are refused (part check on, the board not touched, a target outside the
+  touched area, a package thickness nobody knows), nothing sent; **a full production run of 2 boards of 4 parts in which every part lies on the board within
+  0.01 mm of its target and 0.03 degrees of its angle** (no drag, no crash, no crush; the frames of every nozzle are vacuum on, down, up, down, vacuum off, up; R is back
+  at zero, no blow, no pump, none of the forbidden frames; the journal, the checkpoint, the status, the production log and the counters agree); **true offsets that
+  differ from the calibrated ones, where the placement error equals the offset error** and the run records the placement `placed_unchecked` all the same (only the part
+  check, step 22, can see it); the monitors firing when a part is thicker or thinner than the cycle file says; an empty tape; the blow and the dwell; the ledger in the
+  checkpoint (`held` at feeder, carry and place; `releasing` written before the vacuum-off frame leaves and `placed` after it); **a head reset with a part held, where
+  `head_reset_keeps_held = false` sends `00<n>q` to every nozzle and `true` skips the held ones (asserted on the wire)**; the recovery one scenario at a time (the refusals,
+  a restart, a checkpoint of a run killed while it was letting go, the carry's books settled the moment its vacuum-off completes); the records (an air run and a
+  `pick_to_reject` run are `route_test`, a stopped run writes none, a resumed and completed one writes one that is not `clean`); and the pause paths. The review
+  round added (9f) **a server restart and the three data files** (the hashes come back from the checkpoint, `files0`; `feeders.json`, `cycle.json` and
+  `nozzle-calibration.json` each edited while the server was down and the recovery is refused as `run_files_changed`, naming the file, with nothing sent) and
+  (12) **the place leg and what a recovery carries over**: `Test-RunLegReached` as a rule (no leg, not issued, inside and outside the margin), the checkpoint
+  following the carriage (`to_place` on disk before the first MOVE of the leg leaves, `place` once the arrival was seen and before the nozzle goes down), an R
+  turned by hand while the run stood (refused `r_changed`, accepted once turned back), a limit reported before the Reset (forgiven) and after it (refused
+  `limit_token`), a fresh start over a stopped run (`previous_run_held` only for a stopped or interrupted run, `previous_run_resumable` when it placed parts,
+  neither after a completed or abandoned run) and a `releasing` placement with a nozzle held (back to `held` in a session where the valve is still open;
+  counted placed and unverified exactly once when the vacuum was closed by hand). **Every one of the plan's listed tests for this step is in this file or the
+  three below.**
+- `pwsh scripts/test_cycle_place_sweeps.ps1` (step 21, 45 checks): one production run (1 board, 2 parts, 40 ops) with a STOP by the second door after **every** op k = 0..39
+  (and before the first), then the operator's reset and a resume, variant A (`head_reset_keeps_held` true: the reset leaves the held parts, the recovery carries them to
+  the reject station). Judged on the model's board and not on the run's own claims (`scripts/lib/place_sweep.ps1`): the run completes 2 of 2, every target has exactly
+  ONE part on its pad, **nothing placed twice and nothing lost**, **the held list equals the model's open vacuum valves**, R is back at zero, and the journal, the
+  checkpoint and the production record agree. How many stops left a nozzle physically down and how many left a part on a nozzle is printed, not asserted: it is the
+  residual.
+- `pwsh scripts/test_cycle_place_sweeps_released.ps1` (step 21 review, 52 checks): the two variants in which the RESET LETS THE PARTS GO, at **every** stop point after which a
+  part is held (no sampling; they live in a file of their own so each file stays inside the runner's 300 s): B (the operator takes the parts off the nozzles by hand and
+  presses «نازل‌ها خالی‌اند»; the reset closes every vacuum) and C (nobody touches the nozzles and the reset lets the parts fall). In C a part let go with the carriage at or
+  near the place point is counted **placed and unverified** and never picked again, whether it lies seated on the pad (the nozzle was down) or dropped on or beside it (the
+  nozzle was still up: `part_dropped_high` is allowed up to lost + uncertain); a part let go on the way is lost and picked again. **No pad ever holds two parts.**
+- `pwsh scripts/test_cycle_place_stops.ps1` (step 21, 89 checks): the same truth after a STOP raised where an op boundary is not: the operator's route between ticks, the second
+  door inside a primitive (after each kind of head datagram, among them the vacuum-off frame of a place, after the feeder's gantry datagrams and after a spread of ZMC calls),
+  **a server restart between the stop and the reset** (the checkpoint is all there is), and **a stop of the recovered run** (a second stop, a second reset and a second
+  recovery); and, since the review, section (7), **the place leg and the checkpoint**: a stop while the carriage is on its way (a part let go before it can be at the pad
+  is lost; one let go inside the 150 ms margin of the predicted arrival is placed and unverified, on legs made long enough and on the model's fast legs alike), the carriage
+  seen to arrive with the nozzle still up (the part falls on or beside the pad and is never picked for again), a stop in the wait for R, a restart that forgets the leg's
+  timing, and a `run-state.json` that cannot be written before the move to the place point, before the nozzle goes down there or before the vacuum-off frame (the run
+  faults `checkpoint_not_written` with the command NOT sent, the ledger back at `held`).
 - `pwsh scripts/test_cycle_http.ps1` (step 19): the server's REAL main request loop on a real `HttpListener` on a private loopback port
   (18771), with the real route handlers, stop core, second-door functions and executor on the simulator's clock, and a client in a runspace
   of its own: nothing starts by itself; start, pause, resume and the end over HTTP; the busy allowlist while running, pausing and paused
@@ -629,7 +842,7 @@ functions run on the model's clock; no socket is opened and no address contacted
   no file, and rewrites it, with its `.bak` and legacy copy, once the run is paused). The oversized-body refusal is `scripts/test_run_plan.ps1`'s. Each part was shown to fail when the code it
   guards is removed (the busy gate, the presence limit, the stop core's call of `Stop-ActiveRun`, and for the three added scenarios the
   case-insensitive prefix test, the STOP poll's call and the write-free read).
-- `pwsh scripts/test_run_busy_allowlist.ps1` (84 checks, review of step 19): the busy allowlist and the three places that decide whether a
+- `pwsh scripts/test_run_busy_allowlist.ps1` (84 checks at the review of step 19, 86 since step 21 listed `/api/run/nozzles-empty` as allowed): the busy allowlist and the three places that decide whether a
   path is under `/api` (`Test-IsApiPath`: the busy gate, the origin check and the read-only test of the request queue), without a listener.
   The server's source is parsed, every `$urlPath` route is found by the parser, and a route that is on neither the refused matrix nor the
   read list fails the test, so a route added later cannot be forgotten; every `/api` route is run through the gate while running and
@@ -651,9 +864,10 @@ Four things, and none of them is a safety function.
 |---|---|---|
 | `POST /api/run/start` | the plan as the body (the JSON `/api/run/check` takes), then `Start-Run`: the plan is checked again with the executor's facts, the preflight runs, the two files are written, the run is set. **Sends nothing**: the first op is the next tick's. The answer is the machine block with `run` (the status block) and `check` (the plan check's brief) | a body that is not a plan: `run_plan_body`; `cycle.ps1` missing: `run_plan_unavailable`; every `Start-Run` refusal under its own code (`run_check_failed`, `not_armed`, `datum_lost`, `run_mode_unavailable`, ...), carrying `run` and `check` with the plan check's WHOLE list of problems and warnings, so the page can show every one and not the first |
 | `POST /api/run/pause` | a pause at the next boundary (`Request-Pause 'operator'`). Sends nothing, stops nothing | `run_not_active` |
-| `POST /api/run/resume` | a paused run through the preflight and the watch (`Resume-Run`); on a run that is only `pausing` it withdraws the pause | `run_not_active`, `run_not_resumable`, the preflight's own codes, `limit_token`, `r_changed`, `run_files_changed` |
+| `POST /api/run/resume` | a paused run through the preflight and the watch (`Resume-Run`); on a run that is only `pausing` it withdraws the pause. **Since step 21 a `stopped` or `interrupted` run too** (`Resume-StoppedRun`: the stop recovery, "The placement ledger and the stop recovery") | `run_not_active`, `run_not_resumable`, the preflight's own codes, `limit_token`, `r_changed`, `run_files_changed`; for a recovery also `run_plan_unreadable`, `run_check_failed` (carrying `check`), `held_no_reject`, `nozzle_holds_part`, `vacuum_changed` |
+| `POST /api/run/nozzles-empty` | step 21: the operator says the parts a stopped or interrupted run held were taken off by hand. Records it, **sends nothing** | `run_not_resumable` (a running or paused run expects its part) |
 | `POST /api/run/abandon` | ends a paused, stopped or interrupted run. Moves nothing | `run_not_active`, `run_not_resumable` |
-| `GET /api/run/status` | the run block, from memory (no ZMC call, no file read), and the modes this build starts: `{ kind: 'run_status', run, modes_built }` (`modes_built` is `['air']`). `/api/status` carries the run block as `run` | none |
+| `GET /api/run/status` | the run block, from memory (no ZMC call, no file read), and the modes this build starts: `{ kind: 'run_status', run, modes_built }` (`modes_built` is `['air', 'pick_to_reject', 'production']` since step 21). `/api/status` carries the run block as `run` | none |
 
 There is **no run route that stops.** A stop is one thing, `Invoke-Stop`, reached by `/api/stop`, by the second stop door (`Port+1`, which never
 waits behind the main loop) and by `/api/arm?on=0`; its stage 0 ends the run (`Stop-ActiveRun`) ahead of the first board frame, and the run's
@@ -703,8 +917,8 @@ disarm is a stop (`Invoke-Stop`), so closing the window ends the run as `sentine
 
 **The production card** (`#prdCard` on the runner tab; its code is between `// === RUN BEGIN ===` and `// === RUN END ===`).
 
-- The modes «حرکت هوایی (بدون برداشتن)», «برداشتن و دور ریختن» and «تولید»; the batch size (default 1); «بعد از هر قطعه مکث» (default on). This
-  build runs only the first. The page reads the modes the server runs (`GET /api/run/status`, `modes_built`; `prdReadModes`, at boot and when the
+- The modes «حرکت هوایی (بدون برداشتن)», «برداشتن و دور ریختن» and «تولید»; the batch size (default 1); «بعد از هر قطعه مکث» (default on). (Step 19 built the first; steps 20 and 21 built the other two, so all three
+  are enabled now.) The page reads the modes the server runs (`GET /api/run/status`, `modes_built`; `prdReadModes`, at boot and when the
   runner tab opens) and greys out the others with a note; the server still refuses them with `run_mode_unavailable` at the start.
 - The press: `jobProblems()` (nothing is sent if the job is incomplete) -> **the modes read** (a GET; a mode the server does not run is refused
   here, in the words of `run_mode_unavailable`, and a read that fails or is not that shape refuses the start, **failing closed**: the page does not
@@ -859,17 +1073,52 @@ happens only with hamed present and a hand on the E-stop.**
 - **The stop core does not update the `valves` belief of a blow pair it closes** (pre-existing; `webui-server.ps1` is not touched here). The test
   prints it as a note and does not assert it. Recorded in `docs/SAFETY-RESIDUALS.md` (2026-10-22, plan step 20).
 
+### Step 21, and why
+
+- **The placement is counted when its vacuum-off leaves, not after R is back.** The plan lists `cycle.place` after the R turn is undone. There is no `record`
+  op in a production run: `vacuum_off` writes the ledger, the checkpoint and `cycle.place` in the step the frame leaves, so that nothing can fall between a part being
+  let go and the books knowing it. (A stop in the next three ops, `z_up`, `wait_z`, `r_back`, then finds the placement placed and the nozzle off the held list, which is true.)
+- **A fourth ledger state, `releasing`, written BEFORE the vacuum-off frame.** The plan has pending, held and placed. A server that dies after the frame left and
+  before the next checkpoint would forget a part it may have let go, and the recovery would place a second one on the same pad. So the checkpoint says `releasing` first; after a
+  restart a `releasing` placement is counted placed and **unverified** (`outcome: placed_unverified`), never repeated, because the other error is the one nobody sees.
+- **A recovery never places a held part; it carries it to the reject station and picks another** (the plan's rule, and the reason it is the safe one). A stop before the
+  vacuum-off returns the placement to pending; the held part was picked under a stop, nothing says it is still on the nozzle, and the part check that could say so is
+  step 22's. Carrying it away rather than finishing its placement is right whatever the part's true state. It costs one part per held nozzle.
+- **The reject station is required only by a recovery that holds a part** (`held_no_reject`, and the page's «نازل‌ها خالی‌اند» is the way out), not by a production start.
+- **The resume of a stopped run is refused by the plan check before the preflight does** (`run_check_failed`, `gantry_not_ready`), not by `not_armed`. A stop disarms and
+  forgets the datum, the plan check reads those facts, and the check runs first. Tests that expected `not_armed` were reshaped to this; the refusal carries the check's brief
+  (a `check` field, new on the resume route) and says "the run was not resumed" rather than "it was not started".
+- **`head_reset_keeps_held` also applies to a PAUSED run's held parts**, not only a stopped one's. The run's watch refuses that resume (`vacuum_changed`) if a vacuum was closed.
+- **The page asks about a held part before the head reset and «همهٔ وکیوم‌ها خاموش» too**, not only before Reset: all three send `00<n>q`. It reads `cycle.json` for the keeps-held switch
+  instead of the status block carrying it (the block stays what the run knows). The confirms are confirms, not blocks, as the plan says. The per-nozzle valve buttons (vacuum close, blow
+  open), the purge and the vacuum calibration's release had none in the first version of this step and ask the same confirm since its review (`prdValveHeldConfirm`).
+- **The simulator tests are four files and a shared library, not one**, so that each stays inside the runner's 300 s: `scripts/test_cycle_place.ps1` (functional), `scripts/test_cycle_place_sweeps.ps1`
+  (the stop after every op, recovery A), `scripts/test_cycle_place_sweeps_released.ps1` (recoveries B and C at every stop point after which a part is held) and `scripts/test_cycle_place_stops.ps1`
+  (the stop inside a primitive, the restart, the second stop, the place leg and the unwritable checkpoint), with `scripts/lib/place_sweep.ps1`. The stops file takes every stop point that
+  follows an op that holds a part or lets one go and every (2n)-th of the others at the default `-Stride 3`; `-Stride 1` takes all.
+- **Review of step 21 (2026-10-22): the held part's position is `to_place` from the moment the carriage is sent to the pad.** A part let go after that, with no Z frame yet, may lie on the pad,
+  and picking a second part for it is the error the books must not make. The marker is written ahead of the move, judged by the move's own timing with a 150 ms margin (`leg_margin_ms`),
+  read as "may be over the pad" when there is no timing (a restart); a recovery carries the stopped run's R zeros and limit baseline so a turn by hand or a limit report still refuses it;
+  a checkpoint that cannot be written ahead of a place command sends nothing and faults the run (`checkpoint_not_written`); and a fresh start over a resumable production run is warned
+  (`previous_run_resumable`) and asked on the page, not refused.
+- **Checks reshaped, none weakened.** Tests that pinned "production is not built" (`modes_built` is `air,pick_to_reject`, `run_mode_unavailable` for production, a stopped run is
+  `run_not_resumable`, the page greys «تولید» out, the executor's warning list) were reshaped to the built state, each stricter than before: the resume refusals name their code and
+  their problem list, the sweep asserts the whole recovery. One mutant, `Complete-RunCarry` leaving a placement `held`, is observable only in memory and is caught by a check in
+  `scripts/test_cycle_place.ps1` that reads the run's books at the instant the carry's vacuum-off completes.
+- **New journal kind `cycle.reject`** (`docs/JOURNAL.md`); `run.start` carries `kind` and `mode`; `CLASSIFIER_VERSION` is 18 (the registry grew; no classifier rule changed, no stored row changes cause).
+
 ## Not built
 
-- The last mode (step 21): `production` answers `run_mode_unavailable` at the start, and the page greys it out. Resuming a stopped or
-  interrupted run, and deciding where a held part goes after a stop, is step 21's. The routes start the air and `pick_to_reject` modes, which have
-  been run on the machine simulator only: no run has ever been made on the machine, and **the first one is made only with hamed present and a hand
-  on the E-stop, and with the vacuum pump started by him (the cycle never switches it).**
+- The part check (step 22). A production run places with it off and says so: every placement is `placed_unchecked`, and nothing on the machine can tell a part on the pad from none.
+  **Production has been run on the machine simulator only: no run has ever been made on the machine, and the first one is made only with hamed present and a hand on the
+  E-stop, with the vacuum pump started by him (the cycle never switches it).** Nothing here was verified in Windows PowerShell 5.1 or in a real browser, and the Persian wording has not
+  been read by a native reader.
+- Anything that senses a held part, a nozzle's height or an R angle: `held` is what was commanded. A recovery carries a part to the reject station that may not be there, and counts it
+  rejected all the same.
+- Whether the vendor's reset (`101w`) is complete with `00<n>q` left out (`head_reset_keeps_held`): hamed's to observe before he turns the switch on. And whether a stop raises a nozzle
+  that is down (`106r`): unproven, so a recovery may move the gantry with a nozzle that was never seen to rise.
 - The blow in a run: unreachable (the polarity is unproven), tested only through the plan's facts. The board's copy of the blow time (`10<t>Q`) is
   never sent by a run.
-- A way to say «the nozzles are empty» that is not closing the vacuum (step 21's button). Until then a part is let go by closing its vacuum, and the
-  warning `previous_run_held` is the only record that it was. A checkpoint that cannot be read says nothing about held parts (`state_unreadable`
-  loads as a run with no held list), and a vacuum closed by hand is a part let go wherever the head stood.
 - Anything that senses a pick: a part, a vacuum, a feeder that advanced. `held` and `picked` say what was COMMANDED. A run that picks a part
   nothing can see is a run that may carry nothing to the reject station, and says `test_reject` all the same.
 - A liveness check of the gantry board that is more than the server's hearing of it. The check cannot say whether the vendor gantry
@@ -879,7 +1128,6 @@ happens only with hamed present and a hand on the E-stop.**
   gate for up to two seconds).
 - A datum id on the board origin: only the fiducials carry one, so a board origin taught under another datum is not
   flagged.
-- The part check (step 22). The page sends `part_check: off`.
 - Anything measured on the machine. Nothing here was run on the machine, in Windows PowerShell 5.1, or in a real browser,
   and the Persian wording has not been read by a native reader. The HTTP test runs on pwsh 7 on Linux with a model of the three
   controllers; the page test runs in a stand-in DOM. How long a poll or a STOP takes on the real machine, and whether a real

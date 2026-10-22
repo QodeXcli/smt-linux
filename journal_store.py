@@ -155,13 +155,20 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # stored as events and project no row, because the run table's end_state has no value for them (a stopped run stays open there until
 # it is abandoned, and the abandon is a run.end 'cancelled'). No cause is new: a stop the executor takes is cycle_fault, whose rule
 # (^Cycle fault) the stop's reason already begins with.
+# Production-cycle plan step 21 (CLASSIFIER_VERSION 18, bumped with the registry as at step 18: a database stored under 17 is re-classified at its
+# next start; no stored row changes cause): one new registered kind, cycle.reject (category run, info), written when a stop
+# recovery carries a part that was still on a nozzle to the reject station (outcome 'rejected'), or settles one a head reset let go (outcome 'lost')
+# or the operator took off by hand (outcome 'removed'); a part counted placed but unverified is a cycle.place (outcome 'placed_unverified'), not a cycle.reject; run.resumed also says a recovery (data.recovered, data.from) and
+# cycle.place also says a part placed in production mode (data.part_check, data.outcome 'placed_unchecked'). No cause and no rule is new: the
+# three new Send-Refusal texts of the recovery begin "Run refused: " as the run routes' do. A run.start carries data.kind ('production' for a
+# production run, else 'route_test'), which the store already reads (the run table's kind).
 # Production-cycle plan step 19 (CLASSIFIER_VERSION 17): the run routes and the busy allowlist. Two refusal causes and their rules:
 # run_busy, for a request the allowlist refused while a run held the machine ("Busy: a run is in progress - pause or stop it first"),
 # which stands BEFORE the old busy rule (^Busy:, the homing watch's "Busy: the gantry is homing ...") because both begin "Busy:"; and
 # run_refused, for a start, pause, resume or abandon the executor refused ("Run refused: <why>"). A start refused for its body ("Run
 # plan refused: ...") keeps run_plan. A console that was not heard pauses the run (run.paused with data.reason console_lost) and is
 # not a safe state: the console_lost safe-state cause stays reserved, as before, for a stop (hamed decided it is a pause).
-CLASSIFIER_VERSION = 17              # bump when a rule below changes: old rows are re-classified
+CLASSIFIER_VERSION = 18              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -364,8 +371,11 @@ EVENT_KINDS = [
     # Production-cycle plan step 18: the cycle executor (cycle.ps1) writes run.start, run.paused and run.end itself, and these two.
     # cycle.place says the commands of one placement were SENT; the vendor boards acknowledge nothing, so it says nothing of what the
     # machine did, and in air mode no part is picked.
-    ("run.resumed", "run", "info", "اجرا از مکث ادامه یافت"),
-    ("cycle.place", "run", "info", "نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود و در حالت هوایی قطعه‌ای برداشته نمی‌شود)"),
+    # Production-cycle plan step 21: run.resumed is also a recovery after a STOP or a server restart (data.recovered), cycle.place is also a part
+    # in production mode (its vacuum was told to close at the place depth), and cycle.reject is a part a recovery carried to the reject station.
+    ("run.resumed", "run", "info", "اجرا ادامه یافت (از مکث، یا بعد از توقف یا راه افتادن دوبارهٔ سرور)"),
+    ("cycle.place", "run", "info", "نوبت چیدن یک قطعه در چرخهٔ خودکار پایان یافت (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود: در حالت هوایی قطعه‌ای برداشته نمی‌شود و در حالت تولید «گذاشته‌شده» فقط یعنی فرمان بستن وکیوم روی عمق گذاشتن رفت)"),
+    ("cycle.reject", "run", "info", "قطعه‌ای که بعد از توقف روی نازل مانده بود به محل دورریز برده و رها شد (فقط فرمان‌هایش داده شد؛ نتیجه تأیید نمی‌شود)"),
     ("run.end", "run", "info", "پایان اجرا"),
     ("production.record", "run", "info", "اجرا تمام و ثبت شد"),
     ("production.counters_reset", "run", "notice", "شمارنده‌های تولید صفر شد"),
@@ -1331,7 +1341,7 @@ def _validate_data(kind, d):
         _check_time(d, "started_ms", kind + " data")
         if kind == "run.end" and d.get("end_state") not in RUN_END_EVENT_STATES:
             raise BadLine("run.end end_state must be one of %s" % ", ".join(RUN_END_EVENT_STATES))
-    elif kind in ("run.resumed", "cycle.place"):
+    elif kind in ("run.resumed", "cycle.place", "cycle.reject"):
         _need_str(d, "run_uid", kind)
 
 

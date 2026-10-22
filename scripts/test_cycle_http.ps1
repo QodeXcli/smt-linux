@@ -511,7 +511,7 @@ Rec '(4) the status says the run is stopped with the cause operator_disarm' ($b.
 $d2 = Call 'POST' '/api/arm?on=0'
 Rec '(4) a second disarm with no run held is answered the same way (a stop is never refused)' ($d2.code -eq 200 -and $null -eq $d2.json.error -and $d2.json.armed -eq $false) (Describe $d2)
 $r = Call 'POST' '/api/run/resume'
-Rec '(4) a stopped run is not resumed in this build (run_not_resumable), and nothing is sent by the attempt' ($r.json.code -eq 'run_not_resumable') (Describe $r)
+Rec '(4) a stopped run is resumable in principle (step 21) but a disarm stops everything and forgets the datum, so the resume is refused by the plan check itself (run_check_failed, with gantry_not_ready listed and the text saying the run was not resumed), the run stays stopped, and nothing is sent by the attempt' ([string]$r.json.code -eq 'run_check_failed' -and [string]$r.json.error -match 'not resumed' -and (@($r.json.check.problems | ForEach-Object { [string]$_.code }) -contains 'gantry_not_ready') -and [string]$r.json.run.state -eq 'stopped') (Describe $r)
 $kst = Stop-Storm $ka
 Rec '(4) the keepalive polls were all answered' ([int]$kst.fail -eq 0 -and [int]$kst.ok -ge 3) ("ok $($kst.ok) fail $($kst.fail)")
 '@ }
@@ -589,7 +589,7 @@ Check-Stopped 'presence_off' 'software_stop'
 $planBad = New-SimPlan 1 4 4 $false 'air' 'off'
 $planBad.placements[0].nozzle = 12
 $planBad.placements[1].feeder = 79
-$scn = @{ name = 'badplans'; world = @{}; limitS = 90; data = @{ plan = (Get-PlanText 1 4 4 $false); planBad = (ConvertTo-SimJson $planBad); planProd = (ConvertTo-SimJson (New-SimPlan 1 2 4 $false 'production' 'off')); uid = $uidOf }; client = @'
+$scn = @{ name = 'badplans'; world = @{}; limitS = 90; data = @{ plan = (Get-PlanText 1 4 4 $false); planBad = (ConvertTo-SimJson $planBad); planProd = (ConvertTo-SimJson (New-SimPlan 1 2 4 $false 'production' 'on')); uid = $uidOf }; client = @'
 $nothing = { (RunBlock) -eq $null -and [int]$sync.tl -eq [int]$sync.tl0 }
 $r = Call 'POST' '/api/run/start' 'this is not a plan'
 Rec '(6) a body that is not JSON is refused (run_plan_body) with the reason in the text, and nothing is started or sent' ($r.code -eq 200 -and $r.json.code -eq 'run_plan_body' -and $r.json.error -like 'Run plan refused:*' -and (& $nothing)) (Describe $r)
@@ -602,7 +602,7 @@ $r = Call 'POST' '/api/run/start' $sync.planBad
 $np = @($r.json.check.problems).Count
 Rec ('(6) a plan the check refuses (nozzle 12 has no calibration, feeder 79 is not taught) is refused with run_check_failed and the FULL problem list (' + $np + ' problems, each with a code) - the same list the check gives') ($r.code -eq 200 -and $r.json.code -eq 'run_check_failed' -and $r.json.error -like 'Run refused:*' -and $np -ge 2 -and $np -eq @($chk.json.problems).Count -and @(@($r.json.check.problems) | Where-Object { [string]::IsNullOrEmpty([string]$_.code) }).Count -eq 0 -and $null -eq $r.json.run -and (& $nothing)) ((Describe $r) + " check problems " + $np + " vs " + @($chk.json.problems).Count)
 $r = Call 'POST' '/api/run/start' $sync.planProd
-Rec '(6) a mode this build does not run (production) is refused with run_mode_unavailable, and nothing is started or sent' ($r.json.code -eq 'run_mode_unavailable' -and $r.json.error -like 'Run refused:*' -and (& $nothing)) (Describe $r)
+Rec '(6) a production plan with the part check ON is refused with run_check_failed whose problem list says part_check_unavailable (production is built, plan step 21, but the part check is plan step 22: a plan that asks for it cannot be run), and nothing is started or sent' ($r.json.code -eq 'run_check_failed' -and $r.json.error -like 'Run refused:*' -and (@($r.json.check.problems | ForEach-Object { [string]$_.code }) -contains 'part_check_unavailable') -and $null -eq $r.json.run -and (& $nothing)) ((Describe $r) + " problems=[" + (@($r.json.check.problems | ForEach-Object { [string]$_.code }) -join ',') + "]")
 $r1 = Call 'POST' '/api/run/pause'
 $r2 = Call 'POST' '/api/run/resume'
 $r3 = Call 'POST' '/api/run/abandon'
@@ -679,7 +679,7 @@ function Test-RunPlanStopPoll { $sync.stopPollCalls = [int]$sync.stopPollCalls +
 $scn = @{ name = 'stoppoll'; world = @{}; limitS = 120; data = @{ plan = (Get-PlanText 1 12 4 $false); uid = $uidOf; stopPollAnswer = $false; stopPollCalls = 0 }; client = @'
 $nothing = { (RunBlock) -eq $null -and [int]$sync.tl -eq [int]$sync.tl0 }
 $rs = Call 'GET' '/api/run/status'
-Rec '(8) GET /api/run/status names the modes this build runs (modes_built): exactly air and pick_to_reject (plan step 20 added the second; production is step 21), and the run is null' ($rs.code -eq 200 -and $rs.json.kind -eq 'run_status' -and (@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject' -and $null -eq $rs.json.run) (Describe $rs)
+Rec '(8) GET /api/run/status names the modes this build runs (modes_built): air, pick_to_reject and production (plan step 20 added the second, step 21 the third), and the run is null' ($rs.code -eq 200 -and $rs.json.kind -eq 'run_status' -and (@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject,production' -and $null -eq $rs.json.run) (Describe $rs)
 $sync.stopPollAnswer = $true
 $n0 = [int]$sync.stopPollCalls
 $ck = Call 'POST' '/api/run/check' $sync.plan
@@ -693,7 +693,7 @@ $ka = Start-Storm 250
 $s = Call 'POST' '/api/run/start' $sync.plan
 Rec '(8) with no STOP the same start is accepted, and the stop poll was asked on the way' ($s.code -eq 200 -and $null -eq $s.json.error -and $s.json.run.state -eq 'running' -and [int]$sync.stopPollCalls -gt $n0) ((Describe $s) + " asked " + ([int]$sync.stopPollCalls - $n0))
 $rs = Call 'GET' '/api/run/status'
-Rec '(8) ... and /api/run/status still names the modes, now with the run' ((@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject' -and $rs.json.run.state -eq 'running') (Describe $rs)
+Rec '(8) ... and /api/run/status still names the modes, now with the run' ((@($rs.json.modes_built) -join ',') -ceq 'air,pick_to_reject,production' -and $rs.json.run.state -eq 'running') (Describe $rs)
 $sync.stopSentAt = NowMs
 $st = Call 'POST' '/api/stop'
 WaitFor { [string]$sync.runState -eq 'stopped' } 15000 | Out-Null

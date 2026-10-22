@@ -1085,7 +1085,9 @@ check("... and a reclassification from version 4 applies data.cause to rows alre
       # 16, not 15: plan step 18 registered run.resumed and cycle.place and let a run.end say stopped or interrupted (no rule
       # changed: a stop the executor takes is cycle_fault, whose rule already existed; the version is bumped with the registry).
       # 17, not 16: plan step 19 added the run_busy and run_refused rules (the busy allowlist and the run routes).
-      and js.CLASSIFIER_VERSION == 17)
+      # 18, not 17: plan step 21 registered cycle.reject and gave run.resumed and cycle.place new titles (no rule changed; the version is
+      # bumped with the registry, as at step 18, so a database stored under 17 is re-classified at its next start).
+      and js.CLASSIFIER_VERSION == 18)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1170,7 +1172,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
       # "15", not "14": production-cycle plan step 17 added the run_plan rule and made it 15 (see above)
       # "16", not "15": production-cycle plan step 18 registered the executor's kinds and made it 16 (see above)
       # "17", not "16": production-cycle plan step 19 added the run_busy and run_refused rules and made it 17 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "17", changed8)
+      # "18", not "17": production-cycle plan step 21 registered cycle.reject and made it 18 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "18", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -2897,8 +2900,8 @@ for n, text in enumerate(EXEC.splitlines(), 1):
 check("found the executor and its Write-Journal calls", EXEC_AT >= 0 and len(cyc_written) >= 6,
       (EXEC_AT, sorted(set(cyc_written))))
 check("... each names its kind as a quoted constant", not cyc_not_constant, cyc_not_constant)
-check("... the executor writes run.start, run.paused, run.resumed, run.end and cycle.place (and state.write_failed, config.file_unreadable, and config.changed for the first-run record of plan step 19), and nothing else",
-      set(cyc_written) == {"run.start", "run.paused", "run.resumed", "run.end", "cycle.place", "state.write_failed", "config.file_unreadable", "config.changed"}, sorted(set(cyc_written)))
+check("... the executor writes run.start, run.paused, run.resumed, run.end, cycle.place and (plan step 21) cycle.reject (and state.write_failed, config.file_unreadable, and config.changed for the first-run record of plan step 19), and nothing else",
+      set(cyc_written) == {"run.start", "run.paused", "run.resumed", "run.end", "cycle.place", "cycle.reject", "state.write_failed", "config.file_unreadable", "config.changed"}, sorted(set(cyc_written)))
 unknown = sorted({k for k in cyc_written if k not in js.KIND_INFO or not js.KIND_INFO[k][2].strip()})
 check("every kind the executor writes is in EVENT_KINDS with a Persian title", not unknown, unknown)
 check("... all of them in the category run (state.write_failed is the system's, config.file_unreadable and config.changed the config's), and none is an E-stop kind",

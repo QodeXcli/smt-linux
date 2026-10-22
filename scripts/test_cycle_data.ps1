@@ -756,7 +756,9 @@ Check ($ruleAt -gt $firstRuleAt -and $ruleAt -lt $busyAt -and $firstRuleAt -gt 0
 # Merge of the 0201 track: its head_reports rule (version 5 on that track, a third name for the same condition) was removed in favour
 # of board_reports_unbound too, and the version had to end above both sides' values again (13 and 5), so it is 14. The pin moved from
 # 13 to 14 and is as exact as before (scripts/test_journal_store.py pins the same 14).
-Check ($jsText -match 'CLASSIFIER_VERSION = 14\b') "(14) the classifier is at version 14: 12 was where the cycle_data rule was added, the merge with the journal track made it 13, and the merge with the 0201 track made it 14"
+# Production-cycle plan step 17 added the run_plan rule (the four refusals of POST /api/run/check) and made it 15. The pin moved from 14 to 15 and is
+# as exact as before (scripts/test_journal_store.py pins the same 15).
+Check ($jsText -match 'CLASSIFIER_VERSION = 15\b') "(14) the classifier is at version 15: 12 was where the cycle_data rule was added, the merge with the journal track made it 13, the merge with the 0201 track made it 14, and step 17's run_plan rule made it 15"
 Check ($jvText.Contains('("feeders.json", None)') -and $jvText.Contains('("cycle.json", None)')) "(14) journal_service.py watches feeders.json and cycle.json as whole files"
 
 # =====================================================================================================================

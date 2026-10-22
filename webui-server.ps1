@@ -12,6 +12,13 @@
 $ErrorActionPreference = "Continue"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+# The production cycle's code (plan step 17, 2026-10-22): the run-plan validator now, the executor in later steps. Top-level
+# functions only, so loading it does no I/O; the server calls them behind Get-Command guards. A server started without the file
+# (it is not copied beside this one) still runs, and POST /api/run/check says why it cannot check a plan (run_plan_unavailable).
+# ⚠ Nothing in it is a safety function. The standing residuals are unchanged: the E-stop is single-channel and needs a person;
+# no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+# undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+if (Test-Path -LiteralPath (Join-Path $scriptDir 'cycle.ps1')) { . (Join-Path $scriptDir 'cycle.ps1') }
 $webuiDir = Join-Path $scriptDir "smt-linux-claude-pick-and-place-software-yl6sia\webui"
 if (-not (Test-Path $webuiDir)) {
     $webuiDir = Join-Path $scriptDir "webui"
@@ -4202,7 +4209,19 @@ function Get-BoardPlane($cycle, [string]$datumId = "") {
 # the touches, not a survey. Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring
 # (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards
 # acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+# Step 17 split it in two so that a run plan, which works out the depth of every placement against ONE board surface, fits the
+# surface once and not once per placement: this function fits it (Get-BoardPlane, after the checks that come before it, as it
+# always did) and Get-PlaceDepthOnPlane does the rest. Same arguments, same answers, same order of refusals.
 function Get-PlaceDepth([int]$n, $x, $y, [string]$pkg, $cycle, [double]$zMaxMm, [string]$datumId = "") {
+    return (Get-PlaceDepthOnPlane $n $x $y $pkg $cycle $zMaxMm $null $datumId)
+}
+
+# Get-PlaceDepth with the board surface given: $plane is a Get-BoardPlane result (fitted once by the caller), or $null, in which
+# case it is fitted here, at the point Get-PlaceDepth always fitted it. Pure arithmetic: it moves nothing.
+# ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+# no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z
+# height is a belief; the effect of 106r on a Z lift is unproven.
+function Get-PlaceDepthOnPlane([int]$n, $x, $y, [string]$pkg, $cycle, [double]$zMaxMm, $plane = $null, [string]$datumId = "") {
     $out = @{ mm = $null; problem = ""; why = "" }
     if (-not ((Test-FiniteNumber $x 1e6) -and (Test-FiniteNumber $y 1e6))) { $out.problem = "target_not_number"; $out.why = "the target X and Y must be finite numbers"; return $out }
     $tip = Get-TipDelta $n $cycle
@@ -4210,7 +4229,7 @@ function Get-PlaceDepth([int]$n, $x, $y, [string]$pkg, $cycle, [double]$zMaxMm, 
     $thick = $null
     if ($cycle.packages.Contains($pkg)) { $thick = [double]$cycle.packages[$pkg].thickness_mm }
     if ($null -eq $thick) { $out.problem = "package_unknown"; $out.why = "package " + $pkg + " has no thickness"; return $out }
-    $plane = Get-BoardPlane $cycle $datumId
+    if ($null -eq $plane) { $plane = Get-BoardPlane $cycle $datumId }
     if ($plane.problem) { $out.problem = $plane.problem; $out.why = $plane.why; return $out }
     $dist = Get-HullDistance ([double]$x) ([double]$y) $plane.hull
     if ($dist -gt [double]$cycle.board.margin_mm) {
@@ -6513,6 +6532,32 @@ function Test-StopRequested {
         Write-Journal "refusal" "Busy: the gantry is $busyFor. Only STOP is served until it finishes." @{ during = $(if ([string]$script:journalRoute -eq "/api/head/z-home") { "head_reset" } else { $busyFor }); path = [string]$path }
     }
     return $isStop
+}
+
+# The stop poll the run-plan check hands to Test-RunPlan (production-cycle plan step 17, review of 2026-10-22). It is
+# Test-StopRequested with its answer reduced to one boolean: $true when a STOP was carried out (by either stop door), $false
+# otherwise. Test-StopRequested serves the second stop door first, takes what the listener holds, carries out a STOP at once,
+# and answers every other waiting request as busy with $script:busyWhat (a status poll is answered with the state), so a
+# STOP sent during a long check is served at the next poll rather than after the check. Nothing here may emit to the
+# pipeline: the stop path under Test-StopRequested (Invoke-SoftwareStop, Invoke-Stop) writes things, so every output is
+# captured and only the last boolean counts. A throw is not a stop: it is recorded as the listener's and the check goes on.
+# The poll cannot interrupt the work between two polls (the JSON parse, the file reads, the two ZMC ?IDLE reads of up to
+# 1000 ms each), so the latency of a STOP is bounded by the longest of those, not by zero (docs/CYCLE.md, docs/SAFETY-RESIDUALS.md).
+# ⚠ Not a safety function. The standing residuals: the E-stop is single-channel and needs a person, and it is the only stop
+# known to reach all three controllers; there is no external device monitoring (EDM) and no guard interlock; no controller
+# or drive enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
+# vendor boards acknowledge nothing, so a Z height is a belief; and no software stop is proven to reach the head board's Z
+# lifts (the effect of 106r is unproven).
+function Test-RunPlanStopPoll {
+    $taken = @()
+    try { $taken = @(Test-StopRequested) } catch {
+        $pollError = $_
+        try { Write-JournalOutsideRequest "listener" { Write-JournalException $pollError "" "" } } catch { }
+        return $false
+    }
+    if ($taken.Count -eq 0) { return $false }
+    $last = $taken[$taken.Count - 1]
+    return (($last -is [bool]) -and $last)
 }
 
 # Wait for both gantry axes to stop, serving STOP meanwhile. Returns "" when idle, otherwise
@@ -9161,6 +9206,60 @@ while ($listener.IsListening) {
                 if (-not $hi.ok) { Send-Refusal $hi.msg ([string]$hi.code); continue }
                 $machineState.last = $hi.msg
                 Send-Json $machineState
+                continue
+            }
+
+            # ---- A run plan: checked, never started (production-cycle plan step 17, docs/CYCLE.md) ------------------------------
+            # POST /api/run/check takes a run plan as JSON (the page builds it: buildRunPlan), checks it against the machine's
+            # facts and data, and answers { ok, stopped, problems, warnings, summary } with every gantry position the server works
+            # out (G = X - top_link - off_n; Test-RunPlan in cycle.ps1). It starts no run, writes no file, sends no datagram to a
+            # board and issues no ZMC command that moves or changes anything: it READS the ZMC's ?IDLE (twice, the gantry gate) and
+            # the state the tick last kept (up to a second old, the head board's ping answer among it). It does NOT call
+            # Sync-Hardware-State (review of 2026-10-22): a sync can carry out the lost-ZMC stop and clear the homing flag, which is
+            # a change of machine state that a check must not make; the tick (Invoke-Supervision) and /api/status keep the state fresh.
+            # A plan that fails is an ANSWER (HTTP 200, ok false), never a refusal; a body that is not a plan at all is refused.
+            # A STOP sent during the check is served at the next poll (Test-RunPlanStopPoll: one before anything is read, one every 50
+            # placements while the shape check reads them, one after it, one every 50 placements while the check works through them,
+            # and one before the batches check), the check ends, and the route refuses with
+            # run_plan_stopped. $script:busyWhat names the check while it runs, so a request refused meanwhile says what holds the
+            # thread. The poll cannot interrupt the JSON parse, the file reads or a ZMC read (up to 1000 ms each if the ZMC hangs).
+            # Nothing here moves or switches anything, and nothing in it is a safety function: a plan that passes is one whose
+            # inputs are consistent, not one known to place a part where it should.
+            # ⚠ Residuals, restated: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard
+            # interlock; no controller- or drive-enforced travel limit (the soft limits checked here live only in this host);
+            # racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; the effect of 106r on a Z lift is unproven.
+            if ($urlPath -eq "/api/run/check" -and $method -eq "POST") {
+                if (-not (Get-Command Test-RunPlan -ErrorAction SilentlyContinue)) {
+                    Send-Refusal "Run plan check unavailable: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was checked." "run_plan_unavailable"
+                    continue
+                }
+                $rpLimits = Get-RunPlanLimits
+                $rpBody = Read-RunPlanBody $request.InputStream ([int]$rpLimits.max_body_bytes)
+                if (-not $rpBody.ok) { Send-Refusal ("Run plan refused: " + $rpBody.why + ". Nothing was checked.") "run_plan_body"; continue }
+                $rpParsed = ConvertFrom-RunPlanText ([string]$rpBody.text)
+                if (-not $rpParsed.ok) { Send-Refusal ("Run plan refused: " + $rpParsed.why + ". Nothing was checked.") "run_plan_body"; continue }
+                $rpCheck = $null
+                $rpError = $null
+                $rpPrevBusy = $script:busyWhat
+                $script:busyWhat = 'checking a run plan (nothing moves)'
+                try {
+                    $rpCheck = Test-RunPlan $rpParsed.plan ${function:Test-RunPlanStopPoll}
+                } catch {
+                    $rpError = $_
+                } finally {
+                    $script:busyWhat = $rpPrevBusy
+                }
+                if ($null -ne $rpError) {
+                    $rpWhy = (($rpError.Exception.Message -replace '\s+', ' ').Trim())
+                    try { Write-JournalException $rpError "/api/run/check" "POST" } catch { }
+                    Send-Refusal ("Run plan check failed: " + $rpWhy + ". Nothing was started.") "run_plan_failed"
+                    continue
+                }
+                if ($null -ne $rpCheck -and $rpCheck.stopped -eq $true) {
+                    Send-Refusal "Run plan check stopped: a STOP was carried out while the plan was being checked. Nothing was checked, and nothing was started." "run_plan_stopped"
+                    continue
+                }
+                Send-Json $rpCheck
                 continue
             }
 

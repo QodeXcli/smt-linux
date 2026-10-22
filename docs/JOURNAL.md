@@ -269,6 +269,7 @@ stop with and fails if one lands in a fallback. A text nobody anticipated keeps 
 | `gantry_board_restarted` | `refusal` | warning | برد گانتری دوباره راه افتاده؛ تا راه‌اندازی برد، فیدر، پمپ، نوار، کلمپ و ریل رد می‌شوند |
 | `cross_origin` | `request.forbidden` | warning | درخواست از صفحهٔ دیگری آمده بود |
 | `cycle_data` | `refusal` | notice | داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است |
+| `run_plan` | `refusal` | notice | بررسی برنامهٔ اجرا انجام نشد (برنامه خوانده نشد، سرور بررسی را نداشت، بررسی با خطا تمام شد، یا STOP آن را قطع کرد) |
 | `refusal_other` | `refusal` | notice | علت دسته‌بندی‌نشده |
 
 The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every refusal of a cycle route begins
@@ -276,6 +277,16 @@ The cycle data (production-cycle plan step 15, `CLASSIFIER_VERSION` 12). Every r
 take it: the cause is `cycle_data`. The route's own code is in `docs/CYCLE-DATA.md`. A refusal that a motion gate makes (the
 arm, the datum, the ZMC, the soft limits, a move's own refusal) keeps the text and the cause of that gate, because the route
 passes it through unchanged.
+
+The run-plan check (production-cycle plan step 17, `CLASSIFIER_VERSION` 15). `POST /api/run/check` refuses in four ways and each text
+begins `Run plan `: `Run plan refused: <why>. Nothing was checked.` (`run_plan_body`: no body, too large, not JSON, or not an object),
+`Run plan check unavailable: cycle.ps1 is not loaded ...` (`run_plan_unavailable`), `Run plan check failed: <the exception>. Nothing was
+started.` (`run_plan_failed`) and `Run plan check stopped: a STOP was carried out while the plan was being checked ...`
+(`run_plan_stopped`). `REFUSAL_RULES` takes `^Run plan (refused|check (unavailable|failed|stopped)):` second, right after `cycle_data` and
+ahead of every rule that matches a word anywhere in a text, so the exception's own words in a failed check (which can be any words at all)
+cannot give it another cause: the cause is `run_plan`. Until the rule existed these four texts fell to `refusal_other`, which the store's own
+check (`scripts/test_journal_store.py`, which reads every `Send-Refusal` literal of the server) forbids. A plan that FAILS the check is not
+a refusal: it is an answer (HTTP 200, `ok: false`) and writes no refusal row. The route's own code is in `docs/CYCLE.md`.
 
 The feeder refusals (production-cycle plan step 3, `CLASSIFIER_VERSION` 3). A feeder outside
 1..80 or an interval outside 10..500 ms is `request_invalid`. `feeders_halted` is a stroke asked

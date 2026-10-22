@@ -1072,13 +1072,16 @@ js.reclassify(conn)
 # Merging the 0201 track (version 5, whose head_reports rule was a third name for that same condition) into the merged app removed
 # that rule and its cause too and made it 14: above both sides' values (13 and 5), so a database stored under either re-classifies
 # on its next start. The pin below moved from 13 to 14 and is as exact as before.
+# Production-cycle plan step 17 (the run_plan cause and its rule, for the four refusals of POST /api/run/check) made it 15: the pin
+# moved from 14 to 15 and is as exact as before.
 check("... and a reclassification from version 4 applies data.cause to rows already stored",
       conn.execute("SELECT seq, category, cause, severity, fault_code FROM event WHERE boot=? ORDER BY seq", (K,)).fetchall() == rows
       # 13, not 12: see the comment above. The merge of the journal and production-cycle tracks removed the journal track's
       # head_reports_unheard rule (its version 6), so the version had to end above both sides.
       # 14, not 13: the merge of the 0201 track then removed that track's head_reports rule (a third name for the same
       # condition, on its version 5) and the version had to end above both sides again (13 and 5).
-      and js.CLASSIFIER_VERSION == 14)
+      # 15, not 14: plan step 17 added the run_plan rule (a changed rule is a bump: old rows are re-classified).
+      and js.CLASSIFIER_VERSION == 15)
 conn.close()
 
 # Production-cycle plan step 8 (CLASSIFIER_VERSION 6): what the vendor boards said on UDP 6666.
@@ -1160,7 +1163,8 @@ check("... and a reclassification from version 5 applies the new rule to rows st
                                      (R8,)).fetchall() == rows8
       # "13", not "12": the merge of the journal and production-cycle tracks made CLASSIFIER_VERSION 13 (see above)
       # "14", not "13": the merge of the 0201 track made it 14 (see above)
-      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "14", changed8)
+      # "15", not "14": production-cycle plan step 17 added the run_plan rule and made it 15 (see above)
+      and one(conn, "SELECT value FROM meta WHERE key='classifier_version'") == "15", changed8)
 conn.close()
 
 # ==========================================================================================
@@ -2888,6 +2892,31 @@ cyc_texts = [
 ]
 check("every cycle-data refusal text classifies as cycle_data",
       [js.classify_refusal(t) for t in cyc_texts] == ["cycle_data"] * len(cyc_texts), [js.classify_refusal(t) for t in cyc_texts])
+# Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the four refusals of POST /api/run/check are run_plan. The rule stands second (after
+# cycle_data, before every rule that matches a word anywhere in a text), so a check that failed with an exception's own words, which can
+# hold any word at all, is still run_plan.
+check("the run_plan rule is the second refusal rule, right after cycle_data",
+      js.REFUSAL_RULES[1][0] == "run_plan" and js.REFUSAL_RULES[1][1].startswith("^Run plan "), js.REFUSAL_RULES[1])
+check("run_plan is a registered cause: a refusal, a notice, with a Persian title",
+      js.CAUSE_INFO.get("run_plan", (None, None, ""))[:2] == ("refusal", "notice") and any("؀" <= ch <= "ۿ" for ch in js.CAUSE_INFO["run_plan"][2]))
+rp_texts = [
+    "Run plan refused: the body is empty: POST the run plan as JSON. Nothing was checked.",
+    "Run plan refused: the body is larger than 4194304 bytes. Nothing was checked.",
+    "Run plan refused: the body is not JSON. Nothing was checked.",
+    "Run plan check unavailable: cycle.ps1 is not loaded (it belongs beside webui-server.ps1). Nothing was checked.",
+    "Run plan check failed: Cannot index into a null array. Nothing was started.",
+    "Run plan check stopped: a STOP was carried out while the plan was being checked. Nothing was checked, and nothing was started.",
+    # an exception's own words can hold any other rule's words: the rule is anchored, so none of them takes the text
+    "Run plan check failed: the soft limit of the Busy: Axes still moving home sensor was not read. Nothing was started.",
+    "Run plan check failed: Calibration file unreadable: Gantry drives are not enabled. Nothing was started.",
+]
+check("every run-plan refusal text classifies as run_plan",
+      [js.classify_refusal(t) for t in rp_texts] == ["run_plan"] * len(rp_texts), [js.classify_refusal(t) for t in rp_texts])
+rp_lits = re.findall(r'Send-Refusal \("(Run plan [a-z ]+:)', SERVER) + re.findall(r'Send-Refusal "(Run plan [a-z ]+:)', SERVER)
+check("... and the words the server's route refuses with are those: each of its four opening phrases matches the rule",
+      sorted(set(rp_lits)) == ["Run plan check failed:", "Run plan check stopped:", "Run plan check unavailable:", "Run plan refused:"]
+      and all(any(re.match(r, lit) for _c, r in js.REFUSAL_RULES if _c == "run_plan") for lit in rp_lits),
+      sorted(set(rp_lits)))
 check("the head's restart and the gantry's off-target text keep their own causes when the cycle routes return them",
       js.classify_refusal("The head board restarted (it announced itself on UDP 6666 at 2026-10-21T10:00:00Z, after this session's head reset), and its lifts ignore motion until the head reset has run again. Press Reset first. Nothing was sent.") == "head_rebooted"
       and js.classify_refusal("The last gantry move ended off target, so its position is not confirmed. Set the datum again (Reset, or a datum route) before any motion. Nothing was sent. Last move: X 300.0, Y 50.0 (test)") != js.REFUSAL_FALLBACK,

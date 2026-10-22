@@ -1,0 +1,353 @@
+# The production cycle: the run plan, its check and the gantry positions
+
+Plan step 17 ("A run plan: the page builds it, the server validates it and computes every gantry position, nothing
+moves"). This document is the plan's schema (v1), the arithmetic, the route and its refusal codes, every finding the
+check can make, and what is not built, as `cycle.ps1`, `webui-server.ps1` and `webui/index.html` have them. The data the
+check reads (feeders, depths, the board surface, tips, packages, the reject station) is `docs/CYCLE-DATA.md`. Where this
+file and the code disagree, the code is what runs and this file should be corrected.
+
+⚠ Residuals, restated here because the numbers in this document decide where a nozzle will be sent: the E-stop is
+single-channel and needs a person to press it, and it is the only stop known to reach all three controllers (the gantry
+board, the head board and the ZMC); there is no external device monitoring (EDM); there is no guard interlock; no
+controller or drive enforces a travel limit, so the soft limits this check compares against live only in this host;
+racking of Y1 against Y2 is undetected; the vendor boards acknowledge nothing, so every Z height is a belief and a depth
+worked out here is a depth that WOULD be commanded, never one that was reached; and the effect of `106r` on a Z lift is
+unproven. **Nothing in this document is a safety function, and a plan that passes the check is a plan whose inputs are
+consistent. It is not a plan known to put a part where it should go.**
+
+## What exists after this step, and what does not
+
+| piece | where | does |
+|---|---|---|
+| the plan builder | `webui/index.html`, `buildRunPlan` (between `// === RPL BEGIN ===` and `// === RPL END ===`) | turns the job the page already holds into a plan, in the browser, and sends nothing |
+| the validator | `cycle.ps1`, `Test-RunPlan` | checks a plan against the machine's facts and data, computes every gantry position |
+| the route | `webui-server.ps1`, `POST /api/run/check` | reads a plan, answers the check. Starts nothing, writes no file, moves nothing |
+| the card | `webui/index.html`, `#rplCard` (Runner tab) | one button, «بررسی برنامهٔ اجرا». No start button and no `data-motion` button |
+| the shared test loader | `scripts/lib/load_server.ps1` | AST-extracts the top-level functions and named state of `webui-server.ps1` and `cycle.ps1` for new tests |
+
+**There is no way to start a run from this step.** The executor (the tick-stepped cycle), `Start-Run`, `run-plan.json`
+and `run-state.json` are steps 18 to 22. `cycle.ps1` is dot-sourced by the server beside `webui-server.ps1`
+(`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`) and holds the validator now and the executor later. It has
+top-level functions only, is saved as UTF-8 with a byte-order mark and LF line ends, and defining its functions does no I/O.
+
+## The plan, schema v1
+
+The page builds it, the server reads it as JSON. Every object has its known keys and **no others**: a plan with a field
+the server does not know is refused as `plan_invalid`, not ignored. In particular **a plan can never carry a gantry
+position**; the server works every one out.
+
+```json
+{
+  "v": 1,
+  "run_uid": "b3a9f1c2-5d4e-4f7a-9c1b-0e2d3f4a5b6c",
+  "job": { "name": "panel.csv", "sha256": "<64 lower-case hex digits>" },
+  "mode": "air | pick_to_reject | production",
+  "settings": { "batch": 4, "pause_each": true, "part_check": "off" },
+  "fiducials": { "dx": 0.12, "dy": -0.08, "theta_deg": 0.5, "datum_id": "D1", "source": "none | panel | each" },
+  "placements": [
+    { "idx": 0, "board_k": 0, "ref": "R1", "pkg": "0402", "side": "top", "feeder": 3, "nozzle": 1,
+      "x_mm": 110.077, "y_mm": 124.789, "rot_deg": 0.5 }
+  ],
+  "batches": [[0, 1, 2, 3], [4, 5, 6, 7]],
+  "skipped": [{ "board_k": 0, "ref": "U1", "side": "bottom" }]
+}
+```
+
+| field | rule |
+|---|---|
+| `v` | the number 1 |
+| `run_uid` | 8 to 64 characters of letters, digits, `.`, `_`, `:` and `-`, starting with a letter or digit (the page mints a UUID) |
+| `job.name` | text, 0 to 200 characters, no control character |
+| `job.sha256` | 64 lower-case hexadecimal digits: the SHA-256 of the page's canonical job text (below) |
+| `mode` | `air`, `pick_to_reject` or `production`, written exactly so |
+| `settings.batch` | a whole number 1 to 12. Required: the server never defaults it |
+| `settings.pause_each` | `true` or `false` |
+| `settings.part_check` | `off` or `on`. The page always sends `off`. `on` is accepted by the shape and refused by the check (`part_check_unavailable`) until step 22 builds the check |
+| `fiducials` | a **record** of what the board read found (below); the placements already carry the correction. All five fields are required. `dx`, `dy` in -1000..1000, `theta_deg` in -180..180, `datum_id` text or `null`. With `source: none`, `dx`, `dy` and `theta_deg` must be 0 |
+| `placements` | 1 to 5000 objects, `idx` strictly increasing (the job's order), `board_k` 0 to 999, `ref` and `pkg` text of 1 to 64 characters, `side` `top` or `bottom`, `feeder` a whole number 1 to 80, `nozzle` 1 to 12, `x_mm` and `y_mm` in -10000..10000, `rot_deg` in -360..360. The same `ref` on the same `board_k` twice is refused |
+| `batches` | at most as many lists as there are placements, each at most 12 whole numbers |
+| `skipped` | optional (an extension, see Deviations): up to 5000 `{ board_k, ref, side }` for the parts the page left out |
+
+A number must be a JSON number: not a string, not a boolean, not NaN or infinity. A missing field is never read as 0.
+Under PowerShell a list of one placement parses as the element and an empty list as nothing; the reader takes the list
+as the plan wrote it (`Get-RunField`), and `test_run_plan.ps1` has a one-placement plan to prove it.
+
+### `x_mm`, `y_mm`: the top-camera machine point of the part centre
+
+This is where the **top camera** has to be centred for the part's centre to be under it: the board origin plus the
+part's board point, mirrored by the board flips, plus the panel offset of its copy, then corrected by the fiducial read
+of that copy (`boardToMachine` with the `fidResult`). It is not a gantry position. `rot_deg` is the part's angle on the
+machine, in (-180, 180]: its angle on the board mapped through the flips (`atan2(flipY sin, flipX cos)`), plus the
+rotation `rigidFrom` found for its copy. That adds the theta the fiducial read says must be added. A board 1 degree off
+gives every angle 1 degree more, and the part's point is the rotated and shifted one.
+
+### What the page does (`buildRunPlan`)
+
+- Starts from the job as the page holds it, board by board (the panel's copies, skipped ones left out) and in the job's
+  order within each board: the order of the CSV.
+- `pkg` is a guess only when the guess is unambiguous, because the server holds thickness per package **name** and a wrong
+  name is worse than an unknown one (a part set down with another package's thickness). A name that is exactly one of
+  `0201`, `0402`, `0603`, `0805`, `1206` is that size. KiCad's metric suffix (`1608Metric`) is not a size and is ignored, so
+  `Resistor_SMD:R_0603_1608Metric` is `0603` and `R0402` is `0402`; `R_01005_0402Metric` (imperial 01005, which is not a
+  0402) finds none and is passed as written. An IPC-7351 name (letters, four digits that are a **metric** body size, `X`, a
+  height: `CAPC1608X55N`) is passed as written. A name that holds two different sizes (`R_0402_0603`) is passed as written
+  rather than resolved by taking the first. Anything passed as written, cut to 64 characters, gets `package_thickness_unknown`
+  from the server in production, whose fix text tells the operator to write the thickness under that name.
+- A part on the bottom side is **left out** of `placements` and listed in `skipped`. This machine places on the top side
+  only. A bottom-side part that does arrive in `placements` is `bottom_side_part`.
+- **Batches** are formed greedily in that order: a batch ends at `settings.batch` placements, at a nozzle it already
+  holds (a head carries one part per nozzle), or at the end of a board. The page never carries a part across a board; the
+  server does not require that (see Deviations). Batch size 1 puts every placement in its own batch.
+- `settings.part_check` is `off`, `pause_each` is true unless the operator turned it off, and `batch` is what the
+  operator typed. Nothing is replaced by a default: a batch size that is not a whole number from 1 to 12 stops the page,
+  and nothing is sent.
+- The page builds a plan only when the job is whole: a board origin, a feeder and a nozzle on every top-side part, a
+  package name, no duplicate names, a panel pitch where there are several copies, and a fiducial result that
+  `fidProblems()` accepts. Otherwise it lists the reasons in Persian and **sends nothing**.
+- `job.sha256` is the SHA-256 (computed in the page, in plain JavaScript, over the UTF-8 bytes) of the **canonical job
+  text**: `JSON.stringify({ v, origin, flip: [flipX, flipY], panel: [cols, rows, pitch_x, pitch_y, skip], components })`
+  where each component is `[ref, pkg, x, y, rot, side, skip, feeder, nozzle]`. It moves with every change to the job that
+  changes a placement, and not with the `run_uid`.
+- The card keeps one answer, and only while it is an answer about what the page would now send. The job, the fiducial read and the three
+  options (mode, batch size, pause box) make up the key it was drawn for (`rplStateKey`); a change after the answer clears it and
+  says so, so a pass beside a changed job cannot be read as a pass for the new one. The machine's own state is not part of the key: the
+  answer carries its time and the server checks the machine again at every press.
+- `fiducials` records the marks' midpoint shift (`dx`, `dy`), the rotation, the datum under which the marks were read, and
+  whether one read served the panel (`panel`) or each board was read (`each`). For `each` it records the board with the
+  largest shift. With no read it is `none`, all zero, datum empty.
+
+## The arithmetic: `G = X - top_link - off_n`
+
+`nozzle-calibration.json`, in the `nozzle_1` frame (`Get-CalibFrame`), holds `top_link` (nozzle 1's axis minus the top
+camera's centre ray) and each nozzle's `offset_x_mm`, `offset_y_mm` (nozzle n minus nozzle 1; nozzle 1's are 0). A nozzle
+tip is at `G + top_link + off_n`, so the gantry point that puts nozzle `n`'s tip over the top-camera point `X` is
+
+```
+G = X - top_link - off_n          (rounded to 3 decimals, a micrometre)
+```
+
+| move | `X` |
+|---|---|
+| pick | the feeder's taught top-camera point (`feeders.json`) |
+| place | the plan's `x_mm`, `y_mm` |
+| reject | the reject station (`cycle.json`, `reject`) |
+
+Worked example, the base fixture of `scripts/test_run_plan.ps1` (`top_link` (12.5, -3.25); nozzle 4's offset (66.1, 0.15);
+feeder 7 taught at (240, 40)): the pick for nozzle 4 is `G = (240 - 12.5 - 66.1, 40 + 3.25 - 0.15) = (161.4, 43.1)`. A
+place point of (119.989, 134.876) is `G = (119.989 - 78.6, 134.876 + 3.1) = (41.389, 137.976)`.
+
+**Soft limits** are the server's own, `X 20..660`, `Y 20..500` (`$cal.x_min_safe_mm` and the others), inclusive and compared
+on the value **rounded to 3 decimals**, as `Start-GantryMoveTo` compares them. ⚠ They are a rule in this host only. No
+controller and no drive enforces a travel limit, and a plan inside them is not a plan inside the machine's travel.
+
+**Depths** are the ones `docs/CYCLE-DATA.md` defines (millimetres below home, positive down, commanded not measured). The
+pick depth is `Get-PickDepth`, the place depth `Get-PlaceDepthOnPlane`: the board surface is fitted **once for the whole
+plan** (`Get-BoardPlane`) and each place is read on it (`Get-PlaceDepth` is now a wrapper over the same function for a
+single target). The plan's `rot_deg` less the feeder's pocket angle, the shorter way round and in (-180, 180], is
+`r_delta_deg`. R has no home and no report, so the cycle will turn it back by the same amount after each place.
+
+## The route
+
+`POST /api/run/check`, body: the plan as JSON (at most 4 MiB, UTF-8, a leading byte-order mark is dropped).
+
+| answer | when |
+|---|---|
+| 200, `{ kind: "run_plan_check", ok, stopped, problems, warnings, summary }` | a body that is a plan object, **whether it passes or not**. A plan that fails is an answer (`ok: false`), never a refusal. `stopped` is always `false` in an answer the route sends |
+| refusal `run_plan_body` | no body, a body over 4 MiB, a body that is not JSON, or JSON that is not an object. A JSON list is refused by its first character (`[`), because pwsh 7 unrolls a one-element list into the object and Windows PowerShell 5.1 does not: the same body gets the same answer on both |
+| refusal `run_plan_unavailable` | `cycle.ps1` was not loaded (it belongs beside `webui-server.ps1`) |
+| refusal `run_plan_failed` | the check threw; the exception is journalled and nothing was started |
+| refusal `run_plan_stopped` | a STOP was carried out while the plan was being checked (below). Nothing was checked, there is no verdict, and the journal files it as `run_plan` |
+
+The route **starts no run, writes no file, sends no datagram to a board and issues no motion**. It reads: the three data
+files; the server's own variables; the head board's ping answer **as the tick last heard it** (it never pings: a stale or
+missing answer is itself `head_unreachable`); and, through the gantry gate (`Get-GantryReadyProblem`), the axes' idle
+state with two read-only `?IDLE(n)` queries to the ZMC, the same ones every motion gate makes (`Test-AxesIdle`).
+
+**It does not call `Sync-Hardware-State`** (review of 2026-10-22). A sync can carry out the lost-ZMC stop (`Enter-SafeState`)
+and clears the homing flag, which is a change of machine state that a check that "only reads" must not make. The state a
+check reads is therefore what the tick (`Invoke-Supervision`, once a second while the machine is live) and `/api/status` last
+left, up to a second old; a ZMC lost while armed is reported as `gantry_not_ready` by the check and handled by the tick, not by
+the check. `homing_active` is read as the server holds it.
+
+**STOP during a check.** The check runs on the server's one main thread, the same thread that carries out `RAPIDSTOP(2)` and
+`WDOG=0`. The second stop door sends its board frames on its own thread whatever this thread is doing, but the rest of a stop
+(the ZMC, the record) would wait for a long check. So the route hands the validator a stop poll (`Test-RunPlanStopPoll`:
+`Test-StopRequested` reduced to one boolean, the question every long wait of the server asks). The validator asks it before it
+reads anything, once for every 50 placements while the shape check reads them, once after the shape check, once for every 50
+placements while it works through them, and once before the batches check: `3 + 2 * floor(N / 50)` asks for a plan that passes
+(`Get-RunPlanLimits().poll_every`). `$script:busyWhat` names the check meanwhile (`checking a run plan (nothing moves)`, restored
+in a `finally`, a throw included), so a request refused while the check runs says what holds the thread, and `Test-StopRequested`
+serves a STOP at once, answers the other waiting requests as busy and a status poll with the state. A STOP that was carried out
+ends the check with `stopped: true`, the route refuses with `run_plan_stopped`, and no verdict is sent. A poll that throws is
+not a stop (the failure is journalled and the check goes on: it reads and writes nothing). **What a poll cannot interrupt:** the
+JSON parse of the body, a file read, and a ZMC call, which takes up to 1000 ms when the ZMC does not answer (the gantry gate asks
+two). The page's STOP and Disarm also abort the page's own wait through `serverFetch` (the page then says the check was cut and
+that nothing moved); that does not end the server's side, the stop poll does. The page keeps at most one check in flight.
+
+### The answer
+
+```
+{ kind: "run_plan_check", ok: <no problem>, stopped: false,
+  problems: [ { code, args: { ... } } ], warnings: [ { code, args } ],
+  summary: { mode, placements, batches, boards, nozzles[], feeders[], skipped, bottom_side,
+             top_link{x_mm,y_mm}, ref_nozzle, offsets[{nozzle,x_mm,y_mm,measured}],
+             reject{x_mm,y_mm,drop_depth_mm}, reject_gantry[{nozzle,x_mm,y_mm}],
+             limits{x_min,x_max,y_min,y_max}, z_max_mm, datum_id,
+             positions[ { idx, ref, board_k, nozzle, feeder, pick_x, pick_y, place_x, place_y,
+                          pick_depth_mm, place_depth_mm, r_delta_deg } ],
+             positions_total, positions_shown, omitted{ code: n } } }
+```
+
+A position the check could not work out is `null`, never 0. The answer carries at most **25 findings of one code** (the rest
+are counted in `summary.omitted`) and at most **500 positions** (`positions_shown` says how many; `positions_total` how many
+there are). The page only draws what the server computed. (An answer a STOP ended has `stopped: true`, no finding and an empty
+summary; the route never sends it, it refuses with `run_plan_stopped` instead.)
+
+## Modes
+
+| mode | goes to | what applies |
+|---|---|---|
+| `air` | pick point, then place point, no part (the first run on a machine) | the machine, nozzles, calibration, taught feeders, soft limits of pick and place, batches. A depth that cannot be worked out is a **warning** (`air_depth_unknown`): the nozzle does not go down there |
+| `pick_to_reject` | pick point, then the reject station | the above, with the reject station and the feeders' kind and pick depth |
+| `production` | pick point, then place point | everything: also the board surface, the touched area, the package thickness |
+
+The page offers `air` first so the first run is the one without a part.
+
+## Findings
+
+Every code is stable. The server text is English; the page's `RUN_FA` table is keyed by code and holds the Persian
+«what failed» and «what clears it» for each of the 44 codes, and `scripts/test_run_page.mjs` fails when a code of
+`Get-RunPlanCodes` has no entry, when an entry names a `{token}` the server does not send as that code's argument, or when an entry
+is not a full Persian sentence. `scripts/test_run_plan.ps1` has one fixture per code in which that code alone fails.
+
+### Problems (they block a run)
+
+| code | args | raised when |
+|---|---|---|
+| `plan_invalid` | `why` | the shape check failed. Nothing else is checked |
+| `run_active` | | a run is active (nothing can make one until step 18) |
+| `homing_active` | | a homing cycle is running |
+| `gantry_not_ready` | `why`, `gate` | a STOP pending or holding the machine, or the gantry gate (not armed, ZMC not connected, drives not enabled, no datum, axes moving, a move still being judged), or an off-target arrival not cleared |
+| `head_unreachable` | `why` | the head board's port is not bound, or the tick has not heard its ping within 5 s |
+| `head_rebooted` | | `head_needs_reset`: the head restarted and its Z state is unknown |
+| `gantry_board_restarted` | `at` | (pick modes) the gantry board (feeders, vacuum pump) announced itself again after this session's init of it, so the parameter set its handshake pushes is gone. Not in `air`: nothing is sent to that board |
+| `gantry_board_silent` | `age_ms` | (pick modes) the gantry board's position stream, heard earlier this session, has been quiet for over a second. **A new blocking decision of this review** (the step-9 chip only showed it); it is what the server HEARD, not an acknowledgement, and a board never heard this session is not flagged. Whether it should block is hamed's to confirm (docs/SAFETY-RESIDUALS.md, 2026-10-22) |
+| `nozzle_not_fitted` | `nozzle` | the nozzle is above the fitted count or has no letter |
+| `nozzle_unhomed` | `nozzle` | Z is not homed, or this nozzle is in `z_unhomed` |
+| `calib_unreadable` | `why` | `nozzle-calibration.json` is missing or unreadable |
+| `calib_frame` | `frame` | the calibration is not in the `nozzle_1` frame |
+| `top_link_missing` | | the calibration has no `top_link` (the repository copy has none; the C6 card measures it) |
+| `offset_missing` | `nozzle` | a plan nozzle has no offset in the calibration |
+| `nozzle_tip_unknown` | `nozzle`, `ref_nozzle` | a nozzle other than the reference has no tip delta |
+| `cycle_unreadable` | `why` | `cycle.json` is unreadable |
+| `feeders_unreadable` | `why` | `feeders.json` is unreadable |
+| `feeder_not_taught` | `feeder` | the feeder has no taught place |
+| `feeder_disabled` | `feeder` | the feeder is switched off |
+| `feeder_kind_unknown` | `feeder` | (pick modes) the feeder's kind is not `pneumatic` |
+| `feeder_depth_unknown` | `feeder` | (pick modes) no pick depth can be worked out |
+| `board_not_touched` | `reason`, `used`, `untipped`, `why` | (production) the board surface cannot be fitted: too few usable touch points, or collinear |
+| `place_outside_touched_area` | `idx`, `ref`, `why` | (production) the place is farther than the margin from the touched area |
+| `package_thickness_unknown` | `pkg`, `ref` | (production) the package has no thickness |
+| `depth_over_max` | `where`, `feeder` or `idx`, `ref`, `nozzle`, `why` | a pick, place or reject depth is deeper than `z_max_down_mm`. For the reject drop (the depth does not say which nozzle it is referred to) the check refuses if **either** reading goes past the limit: as taught, or plus a nozzle's tip delta that makes it deeper (`reject|n`, `nozzle` and `why` naming the delta) |
+| `depth_not_below_home` | the same | a depth is not below home |
+| `target_outside_limits` | `where`, `feeder` or `idx`, `ref`, `nozzle`, `x_mm`, `y_mm` | a gantry point (pick, place or reject) is outside the soft limits |
+| `reject_not_taught` | `missing` (`station`, `drop_depth`) | (pick_to_reject, or the part check on) the reject station or its drop depth is missing |
+| `batch_invalid` | `batch`, `why` | a batch is empty or too big, repeats a nozzle, names a placement not in the plan, a placement is in two batches or none, or the order is not the placements' |
+| `bottom_side_part` | `idx`, `ref`, `board_k` | a placement is on the bottom side |
+| `part_check_unavailable` | | `settings.part_check` is `on`: the part check is not built (step 22) |
+
+### Warnings (they never block)
+
+| code | args | raised when |
+|---|---|---|
+| `offsets_factory` | `nozzles`, `count` | a nozzle other than 1 has an offset that was not measured |
+| `k_r_assumed` | `steps_per_deg` | R turns somewhere (not in `pick_to_reject`): the 17.778 steps per degree is the factory figure, not measured |
+| `z_timing_assumed` | `base_ms`, `ms_per_mm` | the Z timing model is the assumed one |
+| `r_timing_assumed` | `base_ms`, `ms_per_deg` | (R turns) the R timing is the assumed one |
+| `tape_settle_assumed` | `feeders`, `count` | (pick modes) a feeder's tape settle time is assumed |
+| `interval_legacy` | `feeders`, `count` | (pick modes) a feeder's interval is the legacy figure |
+| `pump_not_commanded` | | (pick modes) the cycle never switches the pump; the pump's state contradicts itself between two vendor buttons |
+| `fiducial_old_datum` | `fiducial_datum`, `datum` | the marks were read under another datum than the one in force |
+| `no_fiducials` | | no board read: the placements are the nominal ones |
+| `part_check_off` | | (production) the part check is off |
+| `taught_old_datum` | `what` (`feeder`, `reject`, `board`), `feeders`?, `count` | a record was taught under another datum (two datums that both came from the home switches are the same frame and are not flagged) |
+| `air_depth_unknown` | `where`, `feeders`? or `reason`, `count` | (air) a pick or place depth cannot be worked out |
+| `thickness_nominal` | `packages`, `count` | (production) a package's thickness is the nominal one, not measured |
+
+## Limits
+
+`Get-RunPlanLimits`: 5000 placements, 5000 skipped, 12 per batch, a 4 MiB body, 25 findings per code, 500 positions in the
+answer, 200 characters for the job name, 64 for other text, and 50 placements between two asks of the stop poll.
+
+Measured (pwsh 7 on Linux in the build sandbox, under load; `test_run_plan.ps1` sections 14 and 16 print them as `info:` lines):
+1500 placements: JSON parse 8 to 12 ms, shape check about 1.1 to 1.5 s, the whole check about 2.1 s, 63 polls, the longest gap
+between two polls 179 ms. 5000 placements, the largest plan accepted: JSON parse 28 ms, shape check 3.9 to 5.4 s, the whole check
+about 6.5 s, 203 polls, the longest gap 281 ms. Before the shape check polled (the first build), the longest gap for 5000
+placements was 3.4 s, the shape check itself. So a STOP waits for the work between two polls (tens to a few hundred milliseconds
+here) plus whatever it cannot interrupt, never for the whole check. **Windows PowerShell 5.1, the machine PC's shell, is
+unmeasured**; it is generally slower than pwsh 7 at this kind of loop, so these figures are a floor, not a promise. Not verified: Windows PowerShell 5.1's `ConvertFrom-Json` is believed to refuse
+a text over about 2 MB (its serializer's own limit); a plan within the limits above is well under that, and a larger body would be
+refused as `run_plan_body` ("the body is not JSON"), not misread.
+
+## Tests
+
+- `pwsh scripts/test_run_plan.ps1`: one fixture per problem code in which that code alone fails; one per warning; a complete
+  plan that passes; every computed position against a hand-checked `G = X - top_link - off_n`; the soft limits at their
+  edges and on the rounded value, at both ends of both axes, for a pick, a place and a reject, for two nozzles (96 cases:
+  exactly on the limit and 0.4 um over are accepted, 0.6 um and 5 mm over are refused); the one-placement and two-placement
+  plans; the route (nothing sent, nothing written, no `Sync-Hardware-State` or stop in its text, a ZMC lost while armed leaving
+  the machine as it was, refusals by name, `busyWhat` named and restored, a STOP served at a poll giving `run_plan_stopped`); the
+  stop poll (what counts as a stop, the poll counts for 6, 1500 and 5000 placements, a STOP at the first, a middle and the last
+  poll); that the check never pings the head board; the whole file under the `fa-IR` culture; a plan of 1500 placements; and
+  section 15, the plan the page builds, read through the server's own parser and validator.
+- `node scripts/test_run_page.mjs`: `RUN_FA` against the code lists of `cycle.ps1`; the SHA-256 against known vectors and
+  against node's own for every length 0 to 200; `buildRunPlan` (CSV order, a 1 degree board giving a 1 degree angle change
+  and the rotated XY, batch 1, the flips, bottom-side parts left out and listed); the fixture
+  `scripts/fixtures/run_plan_page.json` against what the page builds (`--write-fixture` rewrites it after a change of the
+  plan, and the diff is reviewed); the package-name rule; the card (one POST per press, nothing at boot, every answer kind,
+  escaping, STOP and `run_plan_stopped`, a stale answer cleared when the job or an option changes).
+- The fixture is the contract between the two languages: the node test fails if the file is not what the page builds, and
+  the PowerShell test fails if the file is not a plan the server accepts and checks.
+- `scripts/lib/load_server.ps1` is the loader both new PowerShell tests share. The tests that extract `webui-server.ps1`
+  keep working unchanged.
+
+## Deviations from the plan text, and why
+
+- **More codes than the plan lists.** Problems `plan_invalid`, `cycle_unreadable`, `feeders_unreadable`, `feeder_disabled`,
+  `depth_not_below_home`, `part_check_unavailable`; warnings `taught_old_datum`, `air_depth_unknown`, `thickness_nominal`.
+  Each guards a case the listed codes did not cover (an unreadable file would otherwise have been reported as a missing
+  feeder; a disabled feeder is one the cycle will not advance; a plan that asks for the part check must not look like a
+  plan that has it). Route refusals `run_plan_body`, `run_plan_unavailable` and `run_plan_failed` likewise.
+- **`skipped`** is an optional plan field (the plan text has the page "list" the bottom-side parts without saying where).
+- **Mode applicability.** `feeder_kind_unknown` and `feeder_depth_unknown` only in the modes that pick; `k_r_assumed` only
+  when R turns. In `air`, an unknown depth is `air_depth_unknown`.
+- **Batches may cross boards on the server**, while the page keeps them within a board.
+- **`Get-PlaceDepth` is a wrapper** over the new `Get-PlaceDepthOnPlane`, so the board surface is fitted once per plan
+  instead of once per placement.
+- **Positions are capped at 500** in the answer, findings at 25 per code, so the answer's size is bounded.
+- **`part_check: on` is accepted by the shape** and flagged by the check, so a plan from a later page keeps its meaning.
+- **"Sends nothing"** means no datagram to a board and no motion. The gantry gate reads `?IDLE(0)` and `?IDLE(1)` from the ZMC (a
+  query that moves nothing), as every motion gate does. A test replaces that call; none talks to a machine address.
+- **`job.sha256`** is defined here as the SHA-256 of the page's canonical job text, since the plan names the field and not
+  its content.
+- **`fiducials`** is a record; the correction is already in the placements.
+- **Review of 2026-10-22.** `Sync-Hardware-State` is out of the route (above). The check polls for a STOP. Two problems were added
+  for the gantry board (`gantry_board_restarted`, `gantry_board_silent`), both in the modes that pick only. References are
+  compared exactly (`R1` and `r1` on one board are two parts), the same way on both shells. A reject drop depth is checked with
+  and without a nozzle's tip delta. The page's package-name guess is conservative. `fiducial_old_datum` can still warn when both
+  datums came from the home switches, because the plan records only a datum id; its fix text says so, and no field was added.
+
+## Not built
+
+- The executor, `Start-Run`, `Step-Run`, pause and resume, `run-plan.json` and `run-state.json`, the journal events
+  `run.*` and `cycle.place` (steps 18 and after). Nothing here starts a run.
+- A liveness check of the gantry board and the preflight (step 18). The check cannot say whether the vendor gantry board
+  is answering: it acknowledges nothing. What it reads is what the SERVER heard (a second announcement, a position stream gone
+  quiet); a board never heard this session is not flagged.
+- Polling inside the JSON parse, the file reads and the ZMC calls. A STOP waits for each of those (a ZMC that hangs holds the
+  gate for up to two seconds).
+- A datum id on the board origin: only the fiducials carry one, so a board origin taught under another datum is not
+  flagged.
+- The part check (step 22). The page sends `part_check: off`.
+- Anything measured on the machine. Nothing here was run on the machine, in Windows PowerShell 5.1, or in a real browser,
+  and the Persian wording has not been read by a native reader.

@@ -816,6 +816,32 @@
       #fdhCard .fdh-facts { grid-template-columns: 1fr; }
     }
   </style>
+  <style id="rplStyles">
+    /* =================================================================================
+       Run plan check card (production-cycle plan step 17). Its own block, on the page's tokens;
+       every rule is scoped to #rplCard, so no other card's look changes.
+       ================================================================================= */
+    #rplCard .rpl-out { white-space: pre-line; min-height: 1.5em; }
+    #rplCard .rpl-ok { color: var(--ok); }
+    #rplCard .rpl-bad { color: var(--bad); }
+    #rplCard .rpl-warn { color: var(--warn); }
+    #rplCard .rpl-verdict { font-weight: 700; font-size: 14px; padding: var(--sp-2) var(--sp-3); border-radius: var(--radius-sm); border: 1px solid var(--hair); background: var(--bg); }
+    #rplCard .rpl-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--sp-2); }
+    #rplCard .rpl-list li { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 4px; color: inherit; }
+    #rplCard .rpl-list li.rpl-bad { border-inline-start: 3px solid var(--bad); }
+    #rplCard .rpl-list li.rpl-warn { border-inline-start: 3px solid var(--warn); }
+    #rplCard .rpl-fix { color: var(--dim); font-size: 12.5px; }
+    #rplCard .rpl-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--sp-3); }
+    #rplCard .rpl-fact { background: var(--bg); border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #rplCard .rpl-fact b { font-size: 13.5px; font-weight: 700; }
+    #rplCard .rpl-check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; }
+    #rplCard td, #rplCard th { vertical-align: middle; }
+    #rplCard .fi.num { direction: ltr; text-align: left; }
+    #rplCard[aria-busy="true"] button { opacity: .6; cursor: progress; }
+    @media (max-width: 760px) {
+      #rplCard .rpl-facts { grid-template-columns: 1fr; }
+    }
+  </style>
 </head>
 <body>
 
@@ -2077,6 +2103,43 @@
       </div>
     </div>
 
+  <!-- ======================= RUN PLAN CHECK (production-cycle plan step 17) =======================
+         The page builds a run plan from the job it holds and asks the SERVER to check it (POST /api/run/check): the server
+         works out every gantry position and answers a list of problems and warnings, which this card shows in Persian under
+         their codes. The script is between the RPL markers. The card has NO start button and NO data-motion button: it sends
+         one request when its button is pressed, and nothing moves.
+         ⚠ None of this is a safety function. A plan that passes is a plan whose inputs are consistent. The standing residuals
+         are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock;
+         no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking
+         undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach
+         the head board's Z lifts (106r's effect is unproven). -->
+    <div class="card" id="rplCard">
+      <div class="card-hd">
+        <h2>بررسی برنامهٔ اجرا</h2>
+        <span class="badge" id="rplBadge">فقط بررسی، بدون حرکت</span>
+      </div>
+      <div class="warn-note" id="rplWarn">⚠ این بررسی عملکرد ایمنی ندارد و هیچ‌چیز را اندازه نمی‌گیرد؛ گذشتن آن فقط یعنی ورودی‌ها با هم سازگارند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است. اولین اجرای واقعی فقط با حضور خودتان و دست روی E-Stop.</div>
+      <div class="note">صفحه از کاری که بارگذاری کرده‌اید یک برنامهٔ اجرا می‌سازد (هر قطعه با نقطهٔ مرکزش روی ماشین، زاویه، فیدر و نازل، دسته‌بندی‌شده به ترتیب فایل) و سرور آن را بررسی می‌کند: نقطه‌های گانتری را سرور از کالیبراسیون خودش حساب می‌کند و هر مشکل را با علتش برمی‌گرداند. چیزی حرکت نمی‌کند و دکمهٔ شروع هم این‌جا نیست.</div>
+      <div class="row">
+        <label class="field"><span class="fl">نوع اجرا</span>
+          <select id="rplMode" class="fi" onchange="rplOptionChanged()">
+            <option value="air" selected>هوا: بدون قطعه و بدون وکیوم</option>
+            <option value="pick_to_reject">برداشتن و انداختن در ضایعات</option>
+            <option value="production">تولید: برداشتن و گذاشتن روی برد</option>
+          </select>
+        </label>
+        <label class="field"><span class="fl">اندازهٔ دسته (۱ تا ۱۲)</span><input id="rplBatch" class="fi num" type="text" inputmode="numeric" dir="ltr" autocomplete="off" value="1" style="width:70px" oninput="rplOptionChanged()"></label>
+        <label class="rpl-check"><input type="checkbox" id="rplPause" checked onchange="rplOptionChanged()"> مکث پس از هر دسته</label>
+      </div>
+      <div class="note">بررسی قطعه (بینایی): خاموش. هنوز ساخته نشده و در گام ۲۲ می‌آید؛ تا آن موقع قطعه‌ای که برداشته نشده هم گذاشته‌شده ثبت می‌شود، با برچسب «بررسی‌نشده».</div>
+      <div class="note" id="rplJobLine">—</div>
+      <div class="toolbar">
+        <button class="btn btn-primary" id="rplCheckBtn" onclick="rplCheck()">🔍 بررسی برنامهٔ اجرا (چیزی حرکت نمی‌کند)</button>
+      </div>
+      <div class="note rpl-out" id="rplOut" role="status" aria-live="polite"></div>
+      <div id="rplResult"></div>
+    </div>
+
   <!-- Production counter and real speed figures, one record per finished board. -->
     <div class="card" id="prodCard">
       <div class="card-hd">
@@ -2891,6 +2954,11 @@ const REFUSAL_CODE_FA = {
   nozzle_unconfirmed: 'ارتفاع این نازل معلوم نیست، چون فرمان حرکت Z آن از این کامپیوتر فرستاده نشد و ارتفاعش نگه داشته شده است. اول ریست را بزنید. چیزی نوشته نشد.',
   nozzle_not_at_pocket: 'نازل روی جیب فیدر نیست (بیش از حد مجاز ۱ میلی‌متر دور است)؛ اول آن را روی جیب ببرید و بعد ثبت کنید. چیزی نوشته نشد.',
   gantry_moving: 'گانتری هنوز در حرکت است یا یک حرکت آن هنوز بررسی می‌شود؛ صبر کنید تا متوقف شود و بعد ثبت کنید. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.',
+  // Production-cycle plan step 17: the run-plan check (POST /api/run/check). Each of these checked nothing and moved nothing.
+  run_plan_body: 'برنامهٔ اجرا خوانده نشد (خالی، بزرگ‌تر از حد مجاز، یا JSON درست نبود)، پس چیزی بررسی نشد و هیچ چیز حرکت نکرد. صفحه را دوباره باز کنید (Ctrl+F5) و بررسی را تکرار کنید.',
+  run_plan_unavailable: 'این سرور بررسی برنامهٔ اجرا را ندارد (فایل cycle.ps1 کنار webui-server.ps1 نیست یا بار نشد)، پس چیزی بررسی نشد و هیچ چیز حرکت نکرد. فایل را کنار سرور بگذارید و سرور را دوباره راه بیندازید.',
+  run_plan_failed: 'بررسی برنامهٔ اجرا در سرور با خطا تمام شد و چیزی بررسی نشد؛ هیچ چیز شروع نشد و حرکت نکرد. متن انگلیسی خطا در پیغام پایین آمده است.',
+  run_plan_stopped: 'بررسی برنامهٔ اجرا با دکمهٔ توقف قطع شد: سرور توقف را اجرا کرد و بررسی را نیمه‌کاره رها کرد، پس هیچ جوابی دربارهٔ برنامه نداریم. چیزی شروع نشد و این بررسی چیزی را حرکت نمی‌داد. دوباره بررسی کنید.',
 };
 
 // The nozzle list a server refusal names, as Persian (plan step 13): "3 (raise not sent, last height 33 mm)" and "3 (moving, 0 mm)"
@@ -3167,6 +3235,8 @@ const REFUSAL_FA = [
   [/Busy: the gantry is parking/, 'گانتری در حال رفتن به نقطهٔ پارک است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
   [/Busy: the gantry is moving to the bottom camera/, 'گانتری در حال رفتن زیر دوربین پایین است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
   [/Busy: the gantry is purging/, 'پاف هوای یک نازل در حال انجام است. تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
+  // Production-cycle plan step 17: the run-plan check holds the server's thread while it runs (it moves nothing); a STOP is served at its next poll.
+  [/Busy: the gantry is checking a run plan/, 'سرور در حال بررسی یک برنامهٔ اجرا است (چیزی حرکت نمی‌کند). تا تمام شود فقط دکمهٔ توقف کار می‌کند.'],
   [/Purge ms must be/, 'مدت پاف هوا باید عددی صحیح از ۲۰ تا ۳۰۰ میلی‌ثانیه باشد؛ هیچ فرمانی فرستاده نشد.'],
   // Production-cycle plan step 7 (review): a request that arrived before a STOP is refused and not run.
   [/Superseded by a STOP/, 'این فرمان اجرا نشد: دستور توقف بعد از آن رسید و آخرین دستور اپراتور توقف بود، پس هیچ کاری انجام نشد.'],
@@ -4037,6 +4107,13 @@ const VCAL_CODE_FA = {
   board_reports_unbound: '⛔ سرور فرمان را نپذیرفت: این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود و هیچ فرمانی فرستاده نشد. بیشتر وقت‌ها برنامه‌ی دیگری (نرم‌افزار کارخانه) این پورت را گرفته است. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: آن برنامه را ببندید، چند ثانیه صبر کنید، «⟲ ریست» را بزنید و برنامه را از اول اجرا کنید.',
   board_reports_unbound_armed: '⛔ ریست دستگاه را ARM کرد و درایوهای گانتری روشن شدند، ولی بعد از آن متوقف شد چون این سرور گزارش‌های بردها را روی پورت 6666 دیگر نمی‌شنود: هیچ چیزی حرکت نکرد و نازل‌ها بالا برده نشدند. دستگاه ARM مانده است؛ اگر نباید بماند، Disarm کنید. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: برنامه‌ای را که پورت 6666 را گرفته ببندید، بعد «⟲ ریست» را دوباره بزنید و برنامه را از اول اجرا کنید.',
   head_reset_unbound: '⛔ ریست هد انجام نشد و هیچ فرمانی به برد هد فرستاده نشد، چون این سرور گزارش‌های بردها را روی پورت 6666 نمی‌شنود. بیشتر وقت‌ها برنامه‌ی دیگری (نرم‌افزار کارخانه) این پورت را گرفته است. برنامه‌ی کالیبراسیون همین‌جا ایستاد و فرمان دیگری نفرستاد. رفع: آن برنامه را ببندید، چند ثانیه صبر کنید، «⌂ ریست هد» را بزنید و برنامه را از اول اجرا کنید.',
+  // Production-cycle plan step 17: the run-plan check's own refusals (POST /api/run/check). This card never calls that route; the entries
+  // are here because scripts/test_vcal_page.mjs wants Persian in this table for every code the server refuses with. The longer
+  // wording is in REFUSAL_CODE_FA, which the run-plan card shows.
+  run_plan_body: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
+  run_plan_unavailable: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
+  run_plan_failed: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
+  run_plan_stopped: '⛔ بررسی برنامهٔ اجرا در سرور انجام نشد. این به برنامهٔ کالیبراسیون ربطی ندارد و هیچ فرمانی فرستاده نشد.',
 };
 // The checks of a verdict (vision_session._CHECKS and verdict_for), by id: [Persian name, remedy].
 const VCAL_CHECK_FA = {
@@ -7841,6 +7918,533 @@ async function fdhSettingsSave() {
 }
 // === FDH END ===
 
+// === RPL BEGIN ===
+// ================ Run plan: the page builds it, the server checks it, nothing moves (production-cycle plan step 17) ================
+//
+// A run plan (docs/CYCLE.md, schema v1) is what this page already knows about the job, written down once for the server: every
+// part to place in the job's own order, the TOP-CAMERA machine point of its centre (the board origin, the flips, the panel offset
+// and the fiducial correction all applied, by the same boardToMachine the runner uses), the angle the part must have on the
+// machine, its feeder and nozzle, and the batches. buildRunPlan makes it; rplCheck sends it to POST /api/run/check and shows the
+// answer. The plan never carries a gantry position: the SERVER works every one out (G = X - top_link - off_n, from the calibration
+// it holds) and every check is the server's. This page parses a number so that a typo is not sent, and decides nothing else.
+//
+// What it does: ONE request, a POST to /api/run/check, when the button is pressed. It starts no run, moves nothing, writes no file
+// and sends no datagram to a board; the server's answer is a list of problems (each blocks a run) and warnings (each is an
+// accuracy item) with, per finding, what failed and what clears it, in Persian, from RUN_FA below. The card has no start button and
+// no data-motion button on purpose: the executor is the next steps' work.
+//
+// ⚠ None of this is a safety function. A plan that passes is a plan whose INPUTS are consistent; it is not a plan that is known to
+// place a part where it should, and it proves nothing about a lift. The standing residuals are unchanged: the E-stop is
+// single-channel and needs a person (nothing stops this machine automatically except software that may itself have failed); no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in
+// the PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no
+// software stop is proven to reach the head board's Z lifts (the effect of 106r on a Z lift is unproven).
+//
+// At most one check is in flight (RPL.busy: a second press is refused, not queued). STOP and Disarm abort this PAGE's wait for the
+// answer like any request of the page (serverFetch), and the card then says so; that does not end the server's side of the check. The
+// server ends it itself: it polls for a STOP while it checks (Test-RunPlanStopPoll) and refuses with run_plan_stopped, which the card
+// shows as «بررسی با توقف قطع شد»; the check moves nothing either way. An answer is kept only while the job and the options are the ones
+// it was drawn for (rplStateKey); a change clears it. Every string that came from the server, or from the job, is escaped where it is drawn (rplFill, esc); the Persian text
+// is this page's own, keyed by the server's codes, and a code this table does not know is shown as the code with the server's
+// own words and nothing hidden (scripts/test_run_page.mjs fails when a code of cycle.ps1 has no entry here).
+const RPL_V = 1;
+const RPL_CHECK_PATH = '/api/run/check';
+const RPL_MAX_BATCH = 12;
+const RPL_MAX_ROWS = 40;                  // rows of the computed positions the card draws (the server sends up to 500)
+const RPL_MODES = {
+  air: 'هوا: بدون قطعه و بدون وکیوم',
+  pick_to_reject: 'برداشتن و انداختن در ضایعات',
+  production: 'تولید: برداشتن و گذاشتن روی برد',
+};
+const RPL_PKG_NAMES = ['0201', '0402', '0603', '0805', '1206'];
+const RPL_WAIT_FA = 'بررسی قبلی هنوز جواب نگرفته است؛ صبر کنید.';
+const RPL_BTN_FA = '🔍 بررسی برنامهٔ اجرا (چیزی حرکت نمی‌کند)';
+const RPL = {
+  busy: false,       // a check is in flight
+  last: null,        // { at, name, sha, mode, ok } of the last check that was answered, or null
+  html: '',          // what #rplResult shows now
+  key: null,         // rplStateKey() of the plan that answer was for; null while no answer is shown
+};
+const RPL_RESIDUALS_FA = 'این بررسی عملکرد ایمنی ندارد و هیچ‌چیز را اندازه نمی‌گیرد؛ گذشتن آن فقط یعنی ورودی‌ها با هم سازگارند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است. اولین اجرای واقعی فقط با حضور خودتان و دست روی E-Stop.';
+
+// Words the server puts in an argument, in Persian.
+const RPL_WHERE_FA = { pick: 'برداشتن', place: 'گذاشتن', reject: 'انداختن در ضایعات' };
+const RPL_MISSING_FA = { station: 'جای ایستگاه ضایعات', drop_depth: 'عمق انداختن در ضایعات' };
+const RPL_WHAT_FA = { feeder: 'جای فیدر', reject: 'جای ایستگاه ضایعات', board: 'نقطه‌های لمس سطح برد' };
+const RPL_REASON_FA = {
+  insufficient: 'نقطهٔ لمس کافی نیست', collinear: 'نقطه‌های لمس روی یک خط‌اند', datum_mismatch: 'نقطه‌ها با مرجع دیگری ثبت شده‌اند',
+  board_points_insufficient: 'نقطهٔ لمس کافی نیست', board_degenerate: 'نقطه‌های لمس روی یک خط‌اند',
+  place_outside_touched_area: 'نقطه بیرون از ناحیهٔ لمس‌شده است', package_unknown: 'ضخامت بسته معلوم نیست',
+};
+
+// The Persian sentences, keyed by the server's code (cycle.ps1, Get-RunPlanCodes). what: what failed; fix: what clears it. The
+// {name} tokens are the finding's arguments, escaped when drawn. A server text in an argument (why) is English and is shown as the
+// server wrote it.
+const RUN_FA = {
+  // --- problems: each blocks a run ---
+  plan_invalid: { what: 'سرور برنامهٔ اجرایی را که این صفحه ساخت نپذیرفت: {why}', fix: 'این خطای خود صفحه یا ناهمخوانی نسخهٔ صفحه با سرور است، نه مشکل ماشین. صفحه را با Ctrl+F5 دوباره باز کنید و بررسی را تکرار کنید؛ اگر ماند، متن انگلیسی سرور را برای پشتیبانی بفرستید.' },
+  run_active: { what: 'یک اجرا هم‌اکنون فعال است.', fix: 'اول اجرای فعال را تا آخر ببرید یا با ⏹ لغو کنید، بعد دوباره بررسی کنید.' },
+  homing_active: { what: 'ماشین در حال Home کردن است.', fix: 'صبر کنید تا Home تمام شود و بعد دوباره بررسی کنید.' },
+  gantry_not_ready: { what: 'گانتری آمادهٔ اجرا نیست: {why}', fix: 'همان چیزی را که سرور گفته درست کنید (ARM کردن، روشن کردن درایوها، Home کردن، یا صبر تا ایستادن گانتری) و دوباره بررسی کنید. اگر سرور می‌گوید گانتری هنوز در حال حرکت است ولی چیزی حرکت نمی‌کند، شاید ZMC جواب نمی‌دهد: این بررسی «ایستاده است؟» را از ZMC می‌پرسد و جواب نیامدن را «در حال حرکت» می‌خواند. برق و کابل ZMC (192.168.0.11) را ببینید.' },
+  head_unreachable: { what: 'برد هد جواب نمی‌دهد: {why}', fix: 'برق و کابل شبکهٔ برد هد (192.168.2.116) را ببینید و چند ثانیه صبر کنید؛ سرور هر ۲ ثانیه آن را می‌پرسد. بعد دوباره بررسی کنید.' },
+  head_rebooted: { what: 'برد هد از آخرین ریست دوباره راه افتاده است، پس ارتفاع نازل‌ها معلوم نیست.', fix: '«⌂ ریست هد» را بزنید تا Z همهٔ نازل‌ها دوباره Home شود، و بعد بررسی کنید.' },
+  gantry_board_restarted: { what: 'برد گانتری (فیدرها و پمپ وکیوم) بعد از راه‌اندازی این نشست دوباره خودش را معرفی کرده است (ساعت {at}) و پارامترهایش از دست رفته است.', fix: '«🔌 راه‌اندازی برد گانتری (ارسال پارامترها)» را بزنید و بعد بررسی کنید. این فقط در حالت‌هایی که قطعه برمی‌دارند مشکل است؛ حالت هوا به آن نیازی ندارد.' },
+  gantry_board_silent: { what: 'برد گانتری (فیدرها و پمپ وکیوم) {age_ms} میلی‌ثانیه است که گزارش موقعیتش را نفرستاده، با اینکه پیش‌تر در همین نشست فرستاده بود.', fix: 'برق و کابل شبکهٔ برد گانتری (192.168.1.116) را ببینید و چند ثانیه صبر کنید؛ بعد دوباره بررسی کنید. این فقط یعنی «سرور چیزی نشنید»: بردها دریافت فرمان را تأیید نمی‌کنند. این پیام برای حالت هوا نمی‌آید.' },
+  nozzle_not_fitted: { what: 'نازل {nozzle} روی این دستگاه نصب نیست.', fix: 'در جدول قطعات برای قطعه‌هایی که نازل {nozzle} دارند یکی از نازل‌های نصب‌شده را بگذارید.' },
+  nozzle_unhomed: { what: 'ارتفاع نازل {nozzle} معلوم نیست، چون از آخرین ریست هد Home نشده.', fix: '«⌂ ریست هد» را بزنید تا Z همهٔ نازل‌ها Home شود و بعد دوباره بررسی کنید.' },
+  calib_unreadable: { what: 'فایل کالیبراسیون نازل‌ها خوانده نشد: {why}', fix: 'بدون nozzle-calibration.json جای نوک نازل‌ها روی برد معلوم نیست و سرور آن را خودش جایگزین نمی‌کند. اگر فایل خراب است و کنارش nozzle-calibration.json.bak هست، آن را به نام اصلی برگردانید؛ اگر فایل اصلاً نیست، کالیبراسیون را از کارت ۰۲۰۱ دوباره بگیرید.' },
+  calib_frame: { what: 'آفست‌های نازل‌ها در قاب «{frame}» ذخیره شده‌اند، نه قاب نازل ۱.', fix: 'آفست‌ها را با کارت کالیبراسیون ۰۲۰۱ دوباره بگیرید تا در قاب نازل ۱ ذخیره شوند.' },
+  top_link_missing: { what: 'فاصلهٔ نازل ۱ تا مرکز دوربین بالا هنوز اندازه‌گیری نشده.', fix: 'مرحلهٔ C6 کارت کالیبراسیون ۰۲۰۱ (پیوند نازل ۱ به دوربین بالا) را انجام دهید. بدون آن هیچ نقطه‌ای را نمی‌شود به جای گانتری تبدیل کرد.' },
+  offset_missing: { what: 'آفست نازل {nozzle} نسبت به نازل ۱ اندازه‌گیری نشده.', fix: 'آفست نازل {nozzle} را در کارت کالیبراسیون ۰۲۰۱ بگیرید.' },
+  nozzle_tip_unknown: { what: 'اختلاف طول نوک نازل {nozzle} با نازل مرجع {ref_nozzle} معلوم نیست.', fix: 'در کارت «فیدرها و ارتفاع‌ها»، بخش نوک نازل‌ها، نوک نازل {nozzle} را با لمس یا فوکوس ثبت کنید.' },
+  cycle_unreadable: { what: 'فایل داده‌های چرخه (cycle.json) خوانده نشد: {why}', fix: 'سرور این فایل را خودش عوض نمی‌کند. فایل را در پوشهٔ برنامه ببینید و خرابی‌اش را درست کنید یا کنار بگذارید، بعد سرور را دوباره راه بیندازید.' },
+  feeders_unreadable: { what: 'فایل فیدرها (feeders.json) خوانده نشد: {why}', fix: 'سرور این فایل را خودش عوض نمی‌کند. فایل را در پوشهٔ برنامه ببینید و خرابی‌اش را درست کنید یا کنار بگذارید، بعد سرور را دوباره راه بیندازید.' },
+  feeder_not_taught: { what: 'جای فیدر {feeder} ثبت نشده.', fix: 'دوربین بالا را روی جیب قطعهٔ فیدر {feeder} ببرید و «ثبت جای فیدر» را بزنید.' },
+  feeder_disabled: { what: 'فیدر {feeder} غیرفعال است.', fix: 'در کارت «فیدرها و ارتفاع‌ها» فیدر {feeder} را فعال کنید، یا قطعه‌ها را به فیدر دیگری بدهید.' },
+  feeder_kind_unknown: { what: 'نوع فیدر {feeder} معلوم نیست؛ فقط فیدر پنوماتیک شناخته شده است.', fix: 'در کارت «فیدرها و ارتفاع‌ها» نوع فیدر {feeder} را «پنوماتیک» بگذارید و ذخیره کنید.' },
+  feeder_depth_unknown: { what: 'عمق برداشت فیدر {feeder} ثبت نشده.', fix: 'نازل را روی جیب فیدر {feeder} ببرید، با ▼ پایین بیاورید تا به قطعه برسد و «ثبت عمق برداشت» را بزنید.' },
+  board_not_touched: { what: 'سطح برد معلوم نیست: {why}', fix: 'در کارت «فیدرها و ارتفاع‌ها» دست‌کم سه نقطهٔ غیرهم‌خط از برد را با نازل لمس و ثبت کنید، تا سطح برد ساخته شود.' },
+  place_outside_touched_area: { what: 'جای قطعهٔ {ref} بیرون از ناحیه‌ای است که برد در آن لمس شده است: {why}', fix: 'نقطه‌های لمس را طوری ثبت کنید که جای همهٔ قطعه‌ها داخل آن‌ها بیفتد، مثلاً گوشه‌های ناحیهٔ قطعه‌ها.' },
+  package_thickness_unknown: { what: 'ضخامت بستهٔ «{pkg}» (قطعهٔ {ref}) معلوم نیست، پس عمق گذاشتن حساب نمی‌شود.', fix: 'در کارت «فیدرها و ارتفاع‌ها»، بخش بسته‌ها، ضخامت این بسته را با همین نام بنویسید. صفحه نام فوت‌پرینت را فقط وقتی به یکی از ۰۲۰۱، ۰۴۰۲، ۰۶۰۳، ۰۸۰۵ یا ۱۲۰۶ کوتاه می‌کند که دقیقاً یکی از آن‌ها در نام باشد (پسوند Metric در نام‌های KiCad حساب نمی‌شود)؛ نام‌های IPC مثل CAPC1608X55N و نام‌هایی که دو اندازه دارند همان‌طور که در فایل است فرستاده می‌شوند، چون حدس زدن اندازه ضخامت اشتباه می‌دهد. نام بسته را در جدول قطعات اصلاح کنید یا ضخامتش را با همان نام بنویسید.' },
+  depth_over_max: { what: 'عمق {where} ({who}) از حد پایین رفتن Z بیشتر است: {why}', fix: 'عمق ثبت‌شده یا ضخامت بسته یا نوک نازل اشتباه است و باید درست شود؛ چیزی پایین‌تر از حد Z فرستاده نمی‌شود.' },
+  depth_not_below_home: { what: 'عمق {where} ({who}) پایین‌تر از خانه (Home) نیست: {why}', fix: 'عمق ثبت‌شده یا سطح برد یا نوک نازل اشتباه است و باید درست شود؛ نازل بالاتر از خانه نمی‌رود.' },
+  target_outside_limits: { what: 'نقطهٔ گانتری برای {where} ({who}) با نازل {nozzle} (X {x_mm}، Y {y_mm} میلی‌متر) بیرون از محدودهٔ ایمن است.', fix: 'جای فیدر، جای قطعه یا ایستگاه ضایعات را جابه‌جا کنید، یا قطعه را به نازل دیگری بدهید. این حد فقط در همین نرم‌افزار است و هیچ کنترلر یا درایوی آن را اجرا نمی‌کند.' },
+  reject_not_taught: { what: '{missing} ثبت نشده است.', fix: 'در کارت «فیدرها و ارتفاع‌ها»، بخش ایستگاه ضایعات، جای آن را با نازل روی ظرف ضایعات و عمق انداختن را ثبت کنید.' },
+  batch_invalid: { what: 'دستهٔ {batch} درست نیست: {why}', fix: 'صفحه را دوباره بسازید و بررسی را تکرار کنید؛ اگر ماند، اندازهٔ دسته را ۱ بگذارید.' },
+  bottom_side_part: { what: 'قطعهٔ {ref} (برد {board_k}) روی لایهٔ پایین است و این دستگاه فعلاً فقط روی لایهٔ بالا می‌گذارد.', fix: 'قطعه‌های لایهٔ پایین را خود صفحه کنار می‌گذارد؛ این پیام یعنی یکی به برنامه رسیده است. صفحه را دوباره بسازید.' },
+  part_check_unavailable: { what: 'بررسی قطعه (بینایی) هنوز ساخته نشده است.', fix: 'بررسی قطعه را خاموش بگذارید. این قابلیت در گام ۲۲ ساخته می‌شود.' },
+  // --- warnings: never block ---
+  offsets_factory: { what: 'آفست نازل‌های {nozzles} عدد کارخانه است و اندازه‌گیری نشده.', fix: 'با کارت کالیبراسیون ۰۲۰۱ اندازه بگیرید؛ تا آن موقع قطعه‌های این نازل‌ها به اندازهٔ خطای آفست جابه‌جا می‌نشینند.' },
+  k_r_assumed: { what: 'گام بر درجهٔ R عدد کارخانه است ({steps_per_deg}) و اندازه‌گیری نشده؛ جهت و اندازهٔ چرخش قطعی نیست.', fix: 'با آزمون R در کارت کالیبراسیون ۰۲۰۱ اندازه بگیرید.' },
+  z_timing_assumed: { what: 'زمان‌بندی Z فرضی است ({base_ms} میلی‌ثانیه ثابت و {ms_per_mm} میلی‌ثانیه برای هر میلی‌متر).', fix: 'زمان واقعی بالا و پایین رفتن را در «مدل زمان Z» کارت فیدرها اندازه بگیرید و ثبت کنید.' },
+  r_timing_assumed: { what: 'زمان‌بندی چرخش R فرضی است ({base_ms} میلی‌ثانیه ثابت و {ms_per_deg} میلی‌ثانیه برای هر درجه).', fix: 'تا اندازه‌گیری نشود، مکث‌های چرخش حدسی‌اند؛ نتیجه را با چشم ببینید.' },
+  tape_settle_assumed: { what: 'زمان آرام‌گرفتن نوار فیدرهای {feeders} فرضی است.', fix: 'در کارت «فیدرها و ارتفاع‌ها» برای هر فیدر زمان واقعی را بنویسید.' },
+  interval_legacy: { what: 'فاصلهٔ ضربهٔ فیدرهای {feeders} همان عدد نرم‌افزار قدیمی است.', fix: 'اگر نوار فیدر درست جلو می‌رود، همین را نگه دارید؛ وگرنه در کارت فیدرها عوضش کنید.' },
+  pump_not_commanded: { what: 'روشن و خاموش شدن پمپ وکیوم را این برنامه فرمان نمی‌دهد.', fix: 'پمپ وکیوم را خودتان پیش از اجرا روشن کنید.' },
+  fiducial_old_datum: { what: 'مارک‌های برد در مرجع «{fiducial_datum}» خوانده شده‌اند و مرجع گانتری حالا «{datum}» است.', fix: 'اگر بین این دو ریست زده‌اید، مارک‌ها را دوباره بخوانید و برنامه را دوباره بسازید. ممکن است هشدار بی‌جا باشد: اگر هر دو مرجع از سنسورهای Home گرفته شده‌اند، Home هر بار همان نقطه را می‌دهد و مارک‌ها هنوز درست‌اند، ولی سرور فقط شناسهٔ مرجع را مقایسه می‌کند و نمی‌داند.' },
+  no_fiducials: { what: 'مارک برد خوانده نشده؛ جای قطعه‌ها فقط از مبدأ برد حساب شده و چرخش یا جابه‌جایی برد روی ریل اصلاح نمی‌شود.', fix: 'اگر برد روی ریل کج یا جابه‌جا شده، مارک‌ها را بخوانید و برنامه را دوباره بسازید.' },
+  part_check_off: { what: 'بررسی قطعه خاموش است؛ قطعه‌ای که برداشته نشده هم گذاشته‌شده ثبت می‌شود، با برچسب «بررسی‌نشده».', fix: 'قطعه‌ها را در طول اجرا با چشم ببینید، یا بررسی قطعه را بعد از ساخته شدنش روشن کنید.' },
+  taught_old_datum: { what: '{what} با مرجعی غیر از مرجع گانتری حالا ثبت شده است ({count} مورد).', fix: 'اگر بعد از ثبتش ریست زده‌اید و آن دو مرجع هر دو از سنسورهای Home نبوده‌اند، دوباره ثبتش کنید. در کارت «فیدرها و ارتفاع‌ها» همان مورد با برچسب «با مرجع دیگری ثبت شده» دیده می‌شود.' },
+  air_depth_unknown: { what: 'در حالت هوا عمق {where} برای {count} مورد معلوم نیست.', fix: 'این فقط هشدار است و جلوی اجرای هوا را نمی‌گیرد. برای اجرای واقعی، عمق برداشت فیدرها، سطح برد و ضخامت بسته‌ها را در کارت «فیدرها و ارتفاع‌ها» ثبت کنید.' },
+  thickness_nominal: { what: 'ضخامت بسته‌های {packages} عدد اسمی است و اندازه‌گیری نشده.', fix: 'ضخامت را با کولیس اندازه بگیرید و در کارت «فیدرها و ارتفاع‌ها» بنویسید.' },
+};
+
+// --- Numbers and text ------------------------------------------------------------------------------------------------------
+const rplNum = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+// A number as people read it: Persian digits, '٫' as the decimal point, up to three decimals, a minus kept in front. null for a non-number.
+function rplFa(v) {
+  const x = rplNum(v);
+  if (x === null) return null;
+  const t = String(Number(Math.abs(x).toFixed(3)));
+  const s = faNum(t).replace('.', '٫');
+  return (x < 0 && Number(t) !== 0) ? '−' + s : s;
+}
+const rplArr = v => Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []);   // PowerShell writes a one-element array as the element
+// The text of one argument of a finding. A key the table knows is worded; a number is shown with Persian digits; a text as it is.
+function rplArg(k, v) {
+  if (v === null || v === undefined || v === '') return 'نامعلوم';
+  if (k === 'where') return Object.prototype.hasOwnProperty.call(RPL_WHERE_FA, v) ? RPL_WHERE_FA[v] : String(v);
+  if (k === 'missing') return Object.prototype.hasOwnProperty.call(RPL_MISSING_FA, v) ? RPL_MISSING_FA[v] : String(v);
+  if (k === 'what') return Object.prototype.hasOwnProperty.call(RPL_WHAT_FA, v) ? RPL_WHAT_FA[v] : String(v);
+  if (k === 'reason') return Object.prototype.hasOwnProperty.call(RPL_REASON_FA, v) ? RPL_REASON_FA[v] : String(v);
+  if (k === 'board_k') { const n = rplNum(v); return n === null ? String(v) : faNum(n + 1); }   // the page counts boards from 1
+  if (typeof v === 'number') { const s = rplFa(v); return s === null ? 'نامعلوم' : s; }
+  if (k === 'feeders' || k === 'nozzles') return faNum(String(v));
+  return String(v);
+}
+// A Persian sentence with its {name} tokens filled from args. The sentence is escaped as a whole, and each argument is escaped
+// again where it is put in, inside <bdi> so that an English server text or a number does not reorder the sentence around it.
+// A token with no argument reads «نامعلوم». A {name} that is not a plain word is left as it is.
+function rplFill(tpl, args) {
+  const a = (args && typeof args === 'object') ? args : {};
+  return esc(tpl).replace(/\{([a-z_0-9]+)\}/g, (m, k) => `<bdi>${esc(k === 'who' ? rplWho(a) : rplArg(k, a[k]))}</bdi>`);
+}
+// {who}: the one token that is not a server argument. It names what a finding is about from the arguments the server did send:
+// a place finding names the part (ref), a pick finding the feeder, a reject finding the station. Nothing the server did not say is added.
+function rplWho(a) {
+  if (a.where === 'place' && a.ref !== undefined && a.ref !== null && a.ref !== '') return 'قطعهٔ ' + String(a.ref);
+  if (a.where === 'pick' && a.feeder !== undefined && a.feeder !== null && a.feeder !== '') return 'فیدر ' + faNum(String(a.feeder));
+  if (a.where === 'reject') return 'ایستگاه ضایعات' + ((a.nozzle !== undefined && a.nozzle !== null && a.nozzle !== '') ? '، نازل ' + faNum(String(a.nozzle)) : '');
+  return 'نامعلوم';
+}
+// A number in a table cell, '—' when the answer has none.
+function rplCell(v, unit) { const s = rplFa(v); return s === null ? '—' : `<span class="num">${esc(s)}</span>` + (unit ? ' ' + esc(unit) : ''); }
+// Persian and Arabic digits to ASCII, so that a typed «۱۲» is read as 12.
+function rplDigits(t) { return String(t).replace(/[۰-۹]/g, d => String(d.charCodeAt(0) - 0x06f0)).replace(/[٠-٩]/g, d => String(d.charCodeAt(0) - 0x0660)); }
+// A whole number typed into a box, or null: digits only (a typo is never taken for a default).
+function rplParseInt(t) {
+  const s = rplDigits(String(t === undefined || t === null ? '' : t)).trim();
+  return /^[0-9]{1,6}$/.test(s) ? Number(s) : null;
+}
+
+// --- SHA-256 ----------------------------------------------------------------------------------------------------------------
+// job.sha256 of the plan is the SHA-256 of the job text (rplJobText). crypto.subtle is not used: it is missing on a page served
+// over plain http from another machine, and this page is. The round constants are the first 32 bits of the fractional parts of the
+// cube roots (K) and square roots (H0) of the first 64 and 8 primes, which is how FIPS 180-4 defines them; the node test checks
+// the result against known vectors and against node's own crypto on text of every length near a block boundary.
+const RPL_SHA = { k: null, h: null };
+function rplUtf8Bytes(s) {
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    let c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length) {
+      const d = s.charCodeAt(i + 1);
+      if (d >= 0xdc00 && d <= 0xdfff) { c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00); i++; }
+    }
+    if (c >= 0xd800 && c <= 0xdfff) c = 0xfffd;   // a lone surrogate, as TextEncoder reads it
+    if (c < 0x80) out.push(c);
+    else if (c < 0x800) out.push(0xc0 | (c >> 6), 0x80 | (c & 63));
+    else if (c < 0x10000) out.push(0xe0 | (c >> 12), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+    else out.push(0xf0 | (c >> 18), 0x80 | ((c >> 12) & 63), 0x80 | ((c >> 6) & 63), 0x80 | (c & 63));
+  }
+  return out;
+}
+function rplShaConsts() {
+  if (RPL_SHA.k) return RPL_SHA;
+  const primes = [];
+  for (let n = 2; primes.length < 64; n++) if (primes.every(p => n % p !== 0)) primes.push(n);
+  const frac = x => Math.floor((x - Math.floor(x)) * 4294967296);
+  RPL_SHA.k = primes.map(p => frac(Math.cbrt(p)));
+  RPL_SHA.h = primes.slice(0, 8).map(p => frac(Math.sqrt(p)));
+  return RPL_SHA;
+}
+function runSha256(text) {
+  const { k, h } = rplShaConsts();
+  const bytes = rplUtf8Bytes(String(text === undefined || text === null ? '' : text));
+  const bits = bytes.length * 8;
+  bytes.push(0x80);
+  while (bytes.length % 64 !== 56) bytes.push(0);
+  const hi = Math.floor(bits / 4294967296), lo = bits >>> 0;
+  bytes.push((hi >>> 24) & 255, (hi >>> 16) & 255, (hi >>> 8) & 255, hi & 255, (lo >>> 24) & 255, (lo >>> 16) & 255, (lo >>> 8) & 255, lo & 255);
+  const H = h.slice();
+  const w = new Array(64);
+  for (let o = 0; o < bytes.length; o += 64) {
+    for (let t = 0; t < 16; t++) w[t] = ((bytes[o + 4 * t] << 24) | (bytes[o + 4 * t + 1] << 16) | (bytes[o + 4 * t + 2] << 8) | bytes[o + 4 * t + 3]) | 0;
+    for (let t = 16; t < 64; t++) {
+      const x = w[t - 15], y = w[t - 2];
+      const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+      const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+      w[t] = (w[t - 16] + s0 + w[t - 7] + s1) | 0;
+    }
+    let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], hh = H[7];
+    for (let t = 0; t < 64; t++) {
+      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (hh + S1 + ch + k[t] + w[t]) | 0;
+      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) | 0;
+      hh = g; g = f; f = e; e = (d + t1) | 0; d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    H[0] = (H[0] + a) | 0; H[1] = (H[1] + b) | 0; H[2] = (H[2] + c) | 0; H[3] = (H[3] + d) | 0;
+    H[4] = (H[4] + e) | 0; H[5] = (H[5] + f) | 0; H[6] = (H[6] + g) | 0; H[7] = (H[7] + hh) | 0;
+  }
+  return H.map(x => (x >>> 0).toString(16).padStart(8, '0')).join('');
+}
+
+// --- Building the plan -----------------------------------------------------------------------------------------------------
+// Rounded to 3 decimals (a micrometre), and never -0.
+function rplR3(v) { const r = Math.round(Number(v) * 1000) / 1000; return r === 0 ? 0 : r; }
+// The angle a part must have on the MACHINE: its angle on the board mapped through the board's flips (atan2(flipY sin, flipX cos),
+// the same mapping the 0201 card uses for its target), plus the rotation of the board that the fiducial read found for copy k, in
+// (-180, 180]. A board 1 degree off gives every angle 1 degree more.
+function rplMachineAngle(rot, k) {
+  const phi = Number(rot) * Math.PI / 180;
+  let deg = Math.atan2(flipSy() * Math.sin(phi), flipSx() * Math.cos(phi)) * 180 / Math.PI;
+  const t = fidFor(k);
+  const th = t && Number.isFinite(Number(t.theta_deg)) ? Number(t.theta_deg) : 0;
+  deg += th;
+  deg = deg % 360;
+  if (deg > 180) deg -= 360; else if (deg <= -180) deg += 360;
+  return rplR3(deg);
+}
+// The package name the server looks up. The server holds thickness per package NAME, and a wrong name is worse than an unknown one (a
+// part set down with another package's thickness), so this guesses only when the guess is unambiguous (review of 2026-10-22):
+//   - a name that IS one of the five nominal sizes (0201 0402 0603 0805 1206) is that size;
+//   - an IPC-7351 name (CAPC1608X55N: letters, four digits that are a METRIC body size, X, a height) is passed as written;
+//   - KiCad's metric suffix (C_0603_1608Metric) is not a size and is ignored; the imperial size in front of it is the size, and
+//     R_01005_0402Metric (imperial 01005, which is NOT a 0402) finds none and is passed as written;
+//   - exactly one distinct nominal size in the rest of the name is that size ("R0402", "C_0603_1608Metric", "0805 (2012)");
+//   - two different sizes ("R_0402_0603"), or none, pass the name as the CSV wrote it, and the server says it has no thickness for it.
+function rplPackageName(raw) {
+  const s = String(raw === undefined || raw === null ? '' : raw).trim();
+  if (RPL_PKG_NAMES.indexOf(s) >= 0) return s;
+  if (/^[A-Za-z]{2,8}[0-9]{4}X[0-9]/.test(s)) return s.slice(0, 64);
+  const rest = s.replace(/[0-9]{4}Metric/gi, ' ');
+  const re = /(?:^|[^0-9])(0201|0402|0603|0805|1206)(?![0-9])/g;
+  const found = [];
+  let m;
+  while ((m = re.exec(rest)) !== null) if (found.indexOf(m[1]) < 0) found.push(m[1]);
+  return found.length === 1 ? found[0] : s.slice(0, 64);
+}
+// What the job is, as text: everything the plan is built from. Its SHA-256 is plan.job.sha256.
+function rplJobText() {
+  const comp = (Array.isArray(components) ? components : []).map(c => [String(c.ref), String(c.pkg), Number(c.x) || 0, Number(c.y) || 0, Number(c.rot) || 0,
+    c.side === 'bottom' ? 'bottom' : 'top', c.skip ? 1 : 0, c.feeder ? Number(c.feeder) : 0, c.nozzle ? Number(c.nozzle) : 0]);
+  return JSON.stringify({ v: RPL_V, origin: boardOrigin ? [boardOrigin.x, boardOrigin.y] : null, flip: [flipSx(), flipSy()],
+    panel: [panel.cols, panel.rows, panel.pitch_x, panel.pitch_y, panel.skip.slice()], components: comp });
+}
+// The fiducials as the plan records them: what the read found (the marks' midpoint shift and the rotation), where, and under which
+// gantry datum. It is a RECORD for the server's warnings; the placements already carry the correction. For a read of every board,
+// the board with the largest shift.
+function rplFiducials() {
+  if (!fidResult) return { dx: 0, dy: 0, theta_deg: 0, datum_id: '', source: 'none' };
+  const ts = Object.values(fidResult.per || {});
+  let t = ts[0] || null;
+  for (const x of ts) if (t && Number(x.shift) > Number(t.shift)) t = x;
+  if (!t) return { dx: 0, dy: 0, theta_deg: 0, datum_id: '', source: 'none' };
+  return { dx: rplR3(t.px - t.nx), dy: rplR3(t.py - t.ny), theta_deg: rplR3(t.theta_deg || 0), datum_id: String(fidResult.datum_id || ''),
+    source: fidResult.mode === 'each' ? 'each' : 'panel' };
+}
+// The plan, from the job as the page holds it. opts: { mode, batch, pause_each, run_uid, name }. Pure: it reads the page's job and
+// writes nothing. Returns { ok, problems, plan, skipped }; problems are Persian sentences about the JOB (nothing is sent while there
+// are any), and the server's own checks come back from the check.
+// Board by board, in the job's order. A part on the bottom side is left out and listed in plan.skipped. Batches are formed greedily
+// in that order: a batch ends at the batch size, at a nozzle it already holds, or at the end of a board, so a head never holds two
+// parts on one nozzle and never carries a part from one board to the next.
+function buildRunPlan(opts) {
+  const o = opts || {};
+  const problems = [];
+  const mode = Object.prototype.hasOwnProperty.call(RPL_MODES, o.mode) ? o.mode : null;
+  if (mode === null) problems.push('نوع اجرا انتخاب نشده است.');
+  const size = o.batch === undefined ? 1 : o.batch;
+  if (!Number.isInteger(size) || size < 1 || size > RPL_MAX_BATCH) problems.push(`اندازهٔ دسته باید عدد صحیح از ۱ تا ${faNum(RPL_MAX_BATCH)} باشد.`);
+  if (!boardOrigin) problems.push('مبدأ برد ثبت نشده است.');
+  const list = Array.isArray(components) ? components : [];
+  const active = list.filter(c => c && !c.skip);
+  const top = active.filter(c => c.side !== 'bottom');
+  if (!top.length) problems.push(active.length ? 'همهٔ قطعه‌ها روی لایهٔ پایین‌اند و این دستگاه فقط روی لایهٔ بالا می‌گذارد.' : 'هیچ قطعه‌ای برای نصب وجود ندارد.');
+  const noAssign = top.filter(c => {
+    const f = Number(c.feeder), n = Number(c.nozzle);
+    return !(Number.isInteger(f) && f >= 1 && f <= 80 && Number.isInteger(n) && n >= 1 && n <= NOZZLE_COUNT);
+  }).map(c => c.ref);
+  if (noAssign.length) problems.push(`${faNum(noAssign.length)} قطعه فیدر یا نازل درست ندارد: ${noAssign.slice(0, 8).join(', ')}${noAssign.length > 8 ? ' …' : ''}`);
+  const noPkg = top.filter(c => String(c.pkg === undefined || c.pkg === null ? '' : c.pkg).trim() === '').map(c => c.ref);
+  if (noPkg.length) problems.push(`${faNum(noPkg.length)} قطعه نام بسته ندارد: ${noPkg.slice(0, 8).join(', ')}${noPkg.length > 8 ? ' …' : ''}`);
+  const seen = {};
+  top.forEach(c => { seen[c.ref] = (seen[c.ref] || 0) + 1; });
+  const dups = Object.keys(seen).filter(k => seen[k] > 1);
+  if (dups.length) problems.push(`نام تکراری: ${dups.slice(0, 8).join(', ')}`);
+  if (panel.cols > 1 && !panel.pitch_x) problems.push('پنل چند ستون دارد ولی گام X صفر است، پس همهٔ بردها روی هم می‌افتند.');
+  if (panel.rows > 1 && !panel.pitch_y) problems.push('پنل چند ردیف دارد ولی گام Y صفر است، پس همهٔ بردها روی هم می‌افتند.');
+  const copies = placedCopies();
+  if (!copies.length) problems.push('همهٔ بردهای پنل کنار گذاشته شده‌اند.');
+  fidProblems().forEach(p => problems.push(p));
+  if (problems.length) return { ok: false, problems, plan: null, skipped: [] };
+
+  const placements = [];
+  const skipped = [];
+  copies.forEach(k => list.forEach(c => {
+    if (!c || c.skip) return;
+    if (c.side === 'bottom') { skipped.push({ board_k: k, ref: String(c.ref), side: 'bottom' }); return; }
+    const p = boardToMachine(c, k);
+    placements.push({
+      idx: placements.length, board_k: k, ref: String(c.ref), pkg: rplPackageName(c.pkg), side: 'top',
+      feeder: Number(c.feeder), nozzle: Number(c.nozzle), x_mm: rplR3(p.x), y_mm: rplR3(p.y), rot_deg: rplMachineAngle(c.rot, k),
+    });
+  }));
+  const batches = [];
+  let cur = [], held = new Set(), board = null;
+  placements.forEach(p => {
+    if (cur.length && (p.board_k !== board || cur.length >= size || held.has(p.nozzle))) { batches.push(cur); cur = []; held = new Set(); }
+    cur.push(p.idx); held.add(p.nozzle); board = p.board_k;
+  });
+  if (cur.length) batches.push(cur);
+  const plan = {
+    v: RPL_V,
+    run_uid: String(o.run_uid || journalUid()),
+    job: { name: String(o.name === undefined ? (typeof jobName === 'string' ? jobName : '') : o.name).slice(0, 200), sha256: runSha256(rplJobText()) },
+    mode,
+    settings: { batch: size, pause_each: o.pause_each === undefined ? true : !!o.pause_each, part_check: 'off' },
+    fiducials: rplFiducials(),
+    placements,
+    batches,
+    skipped,
+  };
+  return { ok: true, problems: [], plan, skipped };
+}
+
+// --- The card --------------------------------------------------------------------------------------------------------------
+function rplPut(id, html) {
+  const host = document.getElementById(id);
+  if (!host) return false;
+  host.innerHTML = html;
+  return true;
+}
+// One line of status above the result: cls is ok, warn or bad.
+function rplSay(text, cls) {
+  const out = document.getElementById('rplOut');
+  if (!out) return;
+  out.textContent = text;
+  out.className = 'note rpl-out' + (cls ? ' rpl-' + cls : '');
+}
+function rplBusyUi() {
+  const card = document.getElementById('rplCard');
+  if (card) card.setAttribute('aria-busy', RPL.busy ? 'true' : 'false');
+  const b = document.getElementById('rplCheckBtn');
+  if (b) b.textContent = RPL.busy ? '… در حال بررسی' : RPL_BTN_FA;
+}
+// The options as the boxes show them. A batch size that is not a whole number is passed on as NaN, so that buildRunPlan names it.
+function rplOptions() {
+  const val = id => { const e = document.getElementById(id); return e ? e.value : ''; };
+  const pause = document.getElementById('rplPause');
+  const size = rplParseInt(val('rplBatch'));
+  return { mode: val('rplMode'), batch: size === null ? NaN : size, pause_each: pause ? !!pause.checked : true };
+}
+// What the job holds now, in a line: how many parts, which boards, which side.
+function rplJobSummary() {
+  const list = (Array.isArray(components) ? components : []).filter(c => c && !c.skip);
+  const bottom = list.filter(c => c.side === 'bottom').length;
+  return list.length
+    ? `کار فعلی: ${faNum(list.length - bottom)} قطعهٔ لایهٔ بالا روی ${faNum(placedCopies().length)} برد` + (bottom ? `؛ ${faNum(bottom)} قطعهٔ لایهٔ پایین کنار گذاشته می‌شود` : '') + '.'
+    : 'کاری بارگذاری نشده است.';
+}
+// What the last answer was an answer ABOUT: the job text, the fiducial read and the three options. The card keeps one answer; when the
+// job, the fiducials or an option change after it was drawn, the answer is for a plan that is no longer the one the page would send,
+// and a stale pass beside a changed job reads as a pass for the new one, so it is cleared (rplClearIfStale). The machine's own state is
+// not part of the key: the answer carries its time, and the server checks the machine again at every press.
+function rplStateKey() {
+  let fid = 'null';
+  try { fid = JSON.stringify(typeof fidResult === 'undefined' ? null : fidResult); } catch (e) { fid = 'unreadable'; }
+  const o = rplOptions();
+  return rplJobText() + '#' + fid + '#' + JSON.stringify([o.mode, Number.isNaN(o.batch) ? 'nan' : o.batch, !!o.pause_each]);
+}
+// Clears the shown answer when the key it was drawn for is no longer the page's. Returns true when it cleared one. Never throws.
+function rplClearIfStale() {
+  if (RPL.busy || RPL.key === null || RPL.key === undefined) return false;
+  let now = null;
+  try { now = rplStateKey(); } catch (e) { now = null; }
+  if (now === RPL.key) return false;
+  RPL.key = null;
+  RPL.html = '';
+  RPL.last = null;
+  rplPut('rplResult', '');
+  rplSay('کار یا گزینه‌ها بعد از آخرین بررسی عوض شد، پس جواب قبلی پاک شد. دوباره بررسی کنید.', 'warn');
+  return true;
+}
+function rplRenderJobLine() {
+  const e = document.getElementById('rplJobLine');
+  if (e) e.textContent = rplJobSummary();
+  rplClearIfStale();
+}
+
+// One finding: what failed, what clears it. A code this table does not know is shown with its code and its arguments, escaped.
+function rplFindingHtml(f, kind) {
+  const code = (f && typeof f.code === 'string') ? f.code : '';
+  const args = (f && f.args && typeof f.args === 'object') ? f.args : {};
+  const known = Object.prototype.hasOwnProperty.call(RUN_FA, code) ? RUN_FA[code] : null;
+  const what = known ? rplFill(known.what, args) : `کد ناشناخته از سرور: <bdi>${esc(code || '؟')}</bdi>. جملهٔ فارسی این صفحه آن را نمی‌شناسد؛ نسخهٔ صفحه با سرور هم‌خوان نیست.`;
+  const fix = known ? rplFill(known.fix, args) : esc('آنچه سرور فرستاد: ' + JSON.stringify(args));
+  return `<li class="rpl-${kind}" data-code="${esc(code)}"><b>${what}</b><span class="rpl-fix">${fix}</span></li>`;
+}
+// The computed positions: one row per placement, the first RPL_MAX_ROWS of them. Every number is the server's; the page works none out.
+function rplPositionsHtml(s) {
+  const pos = rplArr(s.positions);
+  if (!pos.length) return '';
+  const shown = pos.slice(0, RPL_MAX_ROWS);
+  const total = rplNum(s.positions_total) !== null ? s.positions_total : pos.length;
+  const rows = shown.map(p => {
+    const q = p && typeof p === 'object' ? p : {};
+    return `<tr><td>${esc(String(q.ref === undefined ? '' : q.ref))}</td><td>${rplCell(rplNum(q.board_k) === null ? null : q.board_k + 1)}</td><td>${rplCell(q.nozzle)}</td><td>${rplCell(q.feeder)}</td>` +
+      `<td>${rplCell(q.pick_x)} ، ${rplCell(q.pick_y)}</td><td>${q.place_x === undefined ? '—' : rplCell(q.place_x) + ' ، ' + rplCell(q.place_y)}</td>` +
+      `<td>${rplCell(q.pick_depth_mm)}</td><td>${rplCell(q.place_depth_mm)}</td><td>${rplCell(q.r_delta_deg, '°')}</td></tr>`;
+  }).join('');
+  return `<details class="adv"><summary>نقطه‌های گانتری که سرور حساب کرد (${esc(faNum(shown.length))} از ${esc(faNum(total))})</summary><div class="adv-body"><div class="tbl-host"><table>` +
+    '<thead><tr><th>قطعه</th><th>برد</th><th>نازل</th><th>فیدر</th><th>گانتری برای برداشتن (X ، Y)</th><th>گانتری برای گذاشتن (X ، Y)</th><th>عمق برداشتن</th><th>عمق گذاشتن</th><th>چرخش R</th></tr></thead>' +
+    `<tbody>${rows}</tbody></table></div><div class="note">همهٔ عددها را سرور حساب کرده است: نقطهٔ گانتری = نقطهٔ قطعه − پیوند نازل ۱ به دوربین بالا − آفست نازل. عمق‌ها میلی‌متر زیر خانه‌اند و فرمان‌داده‌شده‌اند، نه اندازه‌گیری‌شده.</div></div></details>`;
+}
+// The whole answer: the verdict, the problems, the warnings, what the plan holds, the positions.
+function rplRender(d, plan) {
+  const problems = rplArr(d.problems), warnings = rplArr(d.warnings);
+  const s = (d.summary && typeof d.summary === 'object') ? d.summary : {};
+  const ok = d.ok === true && problems.length === 0;
+  const om = (s.omitted && typeof s.omitted === 'object') ? s.omitted : {};
+  const omitted = Object.keys(om).reduce((a, k) => a + (rplNum(om[k]) || 0), 0);
+  let h = ok
+    ? `<div class="rpl-verdict rpl-ok">✅ بررسی گذشت: ورودی‌ها با هم سازگارند${warnings.length ? ` و ${esc(faNum(warnings.length))} هشدار دارد` : ''}.</div>`
+    : `<div class="rpl-verdict rpl-bad">⛔ بررسی رد شد: ${esc(faNum(problems.length))} مشکل جلوی اجرا را می‌گیرد.</div>`;
+  h += '<div class="note">این بررسی چیزی را حرکت نداد، چیزی نفرستاد و چیزی را اندازه نگرفت. گذشتنش یعنی ورودی‌ها با هم سازگارند، نه اینکه قطعه همان‌جا می‌نشیند که باید.</div>';
+  if (problems.length) h += `<div class="sub"><span class="sub-title">مشکل‌ها: جلوی اجرا را می‌گیرند</span><ul class="rpl-list">${problems.map(f => rplFindingHtml(f, 'bad')).join('')}</ul></div>`;
+  if (warnings.length) h += `<div class="sub"><span class="sub-title">هشدارها: جلوی اجرا را نمی‌گیرند</span><ul class="rpl-list">${warnings.map(f => rplFindingHtml(f, 'warn')).join('')}</ul></div>`;
+  if (omitted > 0) h += `<div class="note rpl-warn">${esc(faNum(omitted))} مورد دیگر از همین نوع‌ها نشان داده نشد، چون فهرست هر نوع کوتاه می‌شود؛ با درست شدن این‌ها بقیه نشان داده می‌شوند.</div>`;
+  const nums = a => rplArr(a).map(x => faNum(String(x))).join('، ');
+  const facts = [];
+  facts.push(`<div class="rpl-fact"><span class="fl">نوع اجرا</span><b>${esc(Object.prototype.hasOwnProperty.call(RPL_MODES, s.mode) ? RPL_MODES[s.mode] : String(s.mode === undefined ? 'نامعلوم' : s.mode))}</b></div>`);
+  facts.push(`<div class="rpl-fact"><span class="fl">قطعه ، دسته ، برد</span><b>${rplCell(s.placements)} ، ${rplCell(s.batches)} ، ${rplCell(s.boards)}</b></div>`);
+  facts.push(`<div class="rpl-fact"><span class="fl">نازل‌ها</span><b>${esc(nums(s.nozzles) || '—')}</b></div>`);
+  facts.push(`<div class="rpl-fact"><span class="fl">فیدرها</span><b>${esc(nums(s.feeders) || '—')}</b></div>`);
+  if ((rplNum(s.skipped) || 0) > 0 || (rplNum(s.bottom_side) || 0) > 0) facts.push(`<div class="rpl-fact"><span class="fl">کنار گذاشته‌شده (لایهٔ پایین)</span><b>${rplCell(s.skipped)}</b></div>`);
+  if (s.top_link && typeof s.top_link === 'object') facts.push(`<div class="rpl-fact"><span class="fl">پیوند نازل ۱ به دوربین بالا (X ، Y)</span><b>${rplCell(s.top_link.x_mm)} ، ${rplCell(s.top_link.y_mm)} mm</b></div>`);
+  facts.push(`<div class="rpl-fact"><span class="fl">مرجع گانتری حالا</span><b><bdi>${esc(s.datum_id === undefined || s.datum_id === '' ? 'نامعلوم' : String(s.datum_id))}</bdi></b></div>`);
+  h += `<div class="rpl-facts">${facts.join('')}</div>`;
+  h += rplPositionsHtml(s);
+  return h;
+}
+// The answer was not an answer of this check, or none came: the card says what it does not know and sends nothing again.
+function rplUnknown(text) { rplSay(text, 'bad'); rplPut('rplResult', ''); logAction('بررسی برنامهٔ اجرا: ' + text); }
+// Press: build the plan from the job, POST it once to /api/run/check, show the answer. Never rejects. Returns the answer or null.
+async function rplCheck() {
+  if (RPL.busy) { rplSay(RPL_WAIT_FA, 'warn'); return null; }
+  rplRenderJobLine();
+  const built = buildRunPlan(rplOptions());
+  if (!built.ok) {
+    rplSay('برنامهٔ اجرا از این کار ساخته نشد و چیزی به سرور فرستاده نشد:', 'bad');
+    rplPut('rplResult', `<ul class="rpl-list">${built.problems.map(p => `<li class="rpl-bad"><b>${esc(p)}</b></li>`).join('')}</ul>`);
+    return null;
+  }
+  const plan = built.plan;
+  const keyAtPress = rplStateKey();   // the job as it was when this plan was built; a change during the wait leaves the answer stale at once
+  RPL.key = null;
+  RPL.busy = true;
+  rplBusyUi();
+  rplSay(`در حال بررسی ${faNum(plan.placements.length)} قطعه در ${faNum(plan.batches.length)} دسته...`, '');
+  try {
+    let d = null;
+    try {
+      d = await serverFetch(RPL_CHECK_PATH, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(plan) }, jsonOr(() => null));
+    } catch (e) {
+      rplUnknown(e && e.name === 'AbortError'
+        ? 'بررسی با STOP یا Disarm قطع شد. چیزی حرکت نکرد و جوابی نیامد.'
+        : 'جواب سرور نرسید (قطع شبکه یا زمان). چیزی حرکت نکرد؛ بررسی را دوباره بزنید.');
+      return null;
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      const fa = translateRefusal(d.error, d.code);
+      rplSay(fa, 'bad');
+      rplPut('rplResult', '');
+      showToast(fa);
+      logAction('⚠️ خطا: ' + d.error);
+      if (typeof d.armed === 'boolean') { try { updateUI(d); } catch (e) {} }   // a refusal answers the machine state
+      return null;
+    }
+    if (!d || typeof d !== 'object' || d.kind !== 'run_plan_check' || !Array.isArray(rplArr(d.problems)) || typeof d.ok !== 'boolean') {
+      rplUnknown('جواب سرور خوانده نشد یا جواب این بررسی نبود؛ چیزی درباره‌ی برنامه نمی‌دانیم. نسخهٔ سرور را با این صفحه بررسی کنید.');
+      return null;
+    }
+    if (d.stopped === true) {
+      rplUnknown('سرور بررسی را به‌خاطر توقف نیمه‌کاره رها کرد و جوابی دربارهٔ برنامه نداد. چیزی شروع نشد؛ دوباره بررسی کنید.');
+      return null;
+    }
+    const html = rplRender(d, plan);
+    RPL.html = html;
+    RPL.key = keyAtPress;
+    RPL.last = { at: new Date().toLocaleTimeString(), name: plan.job.name, sha: plan.job.sha256, mode: plan.mode, ok: d.ok === true };
+    rplPut('rplResult', html);
+    const sh = RPL.last.sha.slice(0, 8);
+    rplSay(`جواب سرور ساعت ${RPL.last.at} برای کار «${plan.job.name || 'بی‌نام'}» (امضا ${sh}): ` + (d.ok === true ? 'گذشت.' : `رد شد، ${faNum(rplArr(d.problems).length)} مشکل.`), d.ok === true ? 'ok' : 'bad');
+    logAction(`بررسی برنامهٔ اجرا (${RPL_MODES[plan.mode]}): ` + (d.ok === true ? 'گذشت' : `رد شد، ${rplArr(d.problems).length} مشکل`) + `، ${rplArr(d.warnings).length} هشدار. چیزی حرکت نکرد.`);
+    return d;
+  } finally {
+    RPL.busy = false;
+    rplBusyUi();
+    rplClearIfStale();
+  }
+}
+// The controls' handler: a changed option makes the shown answer stale (rplClearIfStale), and the job line is redrawn.
+function rplOptionChanged() { rplRenderJobLine(); }
+// === RPL END ===
+
+
 // --- UI Updates ---
 // --- Z as a labelled belief, and the Z timing measurement (production-cycle plan step 13) ----------------------------
 // The heights shown are what this server COMMANDED (z_belief): the head board reports no height, so nothing here reads a
@@ -8222,6 +8826,7 @@ function refreshPlacement() {
   renderFidCard();
   document.getElementById('originText').textContent = boardOrigin
     ? `X=${boardOrigin.x.toFixed(2)}  Y=${boardOrigin.y.toFixed(2)} mm` : 'ثبت نشده';
+  rplRenderJobLine();
 }
 
 function drawPCB() {
@@ -8882,7 +9487,9 @@ async function readFiducialsRun(opts = {}) {
       }
       per[key] = t;
     }
-    fidResult = { mode: groups[0].key === '*' ? 'panel' : 'each', at: new Date().toISOString(), per };
+    // datum_id: the gantry datum in force when the marks were read (every Set-Datum, a Reset included, makes a new one). The run plan
+    // (step 17) records it, so the server can say that the marks were read under another datum than the one in force.
+    fidResult = { mode: groups[0].key === '*' ? 'panel' : 'each', at: new Date().toISOString(), datum_id: String(machineState.datum_id || ''), per };
     const ts = Object.values(per);
     const maxShift = Math.max(...ts.map(t => t.shift)), maxTh = Math.max(...ts.map(t => Math.abs(t.theta_deg)));
     const errs = ts.filter(t => t.dist_err !== null).map(t => Math.abs(t.dist_err) * 1000);

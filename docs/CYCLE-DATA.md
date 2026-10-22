@@ -3,7 +3,8 @@
 Plan step 15 ("Feeder positions, pick depths, the board surface, tips, packages and the reject station are data the
 server owns"). This document is the schema, the routes and the refusal codes as `webui-server.ps1` builds them. The
 code's section header (`# ---- Production-cycle data`) carries the same conventions; where the two disagree, the code
-is what runs and this file is what should be corrected.
+is what runs and this file is what should be corrected. The run plan that reads this data, and the check that computes
+every gantry position from it (step 17), are `docs/CYCLE.md`.
 
 ⚠ Residuals, restated here because every route in this document touches a moving machine or a file that decides where
 it moves: the E-stop is single-channel and needs a person to press it, and it is the only stop known to reach all three

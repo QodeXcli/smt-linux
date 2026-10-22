@@ -147,7 +147,10 @@ SEARCH_DATA_CHARS = 4000             # how much of an event's data its search te
 # in docs/JOURNAL.md are removed too, because board_reports_unbound's rule already matches that text and the condition keeps
 # one name. The merged version is 14, above both sides' values (13 and 5), so a database stored under either re-classifies on
 # its next start. Nothing else of the 0201 track's journal side is lost: it added that one cause and nothing else.
-CLASSIFIER_VERSION = 14              # bump when a rule below changes: old rows are re-classified
+# Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the run_plan cause and its rule, for the four refusals of POST /api/run/check
+# (run_plan_unavailable, run_plan_body, run_plan_failed, run_plan_stopped). Their texts began "Run plan " and fell to refusal_other, which
+# the store's own check forbids (scripts/test_journal_store.py reads every Send-Refusal literal of the server).
+CLASSIFIER_VERSION = 15              # bump when a rule below changes: old rows are re-classified
 
 SPOOL_DIR = "spool"
 DB_FILE = "smt.db"
@@ -446,6 +449,8 @@ CAUSES = [
     ("cross_origin", "request.forbidden", "warning", "درخواست از صفحهٔ دیگری آمده بود"),
     # Production-cycle plan step 15 (CLASSIFIER_VERSION 12): a cycle-data route refused by its own checks; nothing was written.
     ("cycle_data", "refusal", "notice", "داده‌های چرخهٔ تولید (فیدر، ته‌نشانی، تخته، نوک، بسته) نامعتبر یا خوانده‌نشدنی است"),
+    # Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the run-plan check was refused or did not finish; nothing was started or moved.
+    ("run_plan", "refusal", "notice", "بررسی برنامهٔ اجرا انجام نشد (برنامه خوانده نشد، سرور بررسی را نداشت، بررسی با خطا تمام شد، یا STOP آن را قطع کرد)"),
     ("refusal_other", "refusal", "notice", "علت دسته‌بندی‌نشده"),
 ]
 CAUSE_INFO = {c: (k, s, t) for c, k, s, t in CAUSES}
@@ -458,6 +463,10 @@ REFUSAL_RULES = [
     # Production-cycle plan step 15 (CLASSIFIER_VERSION 12): every refusal of the cycle-data routes begins with this text,
     # so it is the first rule and no later one can take it.
     ("cycle_data", r"^Cycle data refused"),
+    # Production-cycle plan step 17 (CLASSIFIER_VERSION 15): the four refusals of POST /api/run/check begin with these words, so the
+    # rule stands second, after cycle_data and before every rule that matches a word anywhere in a text (a check that failed
+    # carries the exception's own words, which no other rule may take).
+    ("run_plan", r"^Run plan (refused|check (unavailable|failed|stopped)):"),
     ("busy", r"^Busy:"),
     ("feeders_halted", r"^Feeder stroke refused: the feeders are halted"),
     ("arm_gate", r"^Machine is DISARMED"),

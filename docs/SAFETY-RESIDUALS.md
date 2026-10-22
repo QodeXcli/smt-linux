@@ -4332,3 +4332,197 @@ Block R's warn-note names racking (Y1/Y2), EDM and the E-Stop, as block 4's does
 **Tests.** `scripts/run_ps_tests.ps1` on the merged tree under pwsh 7.4.6 on Linux with node 22.22.0: 28 passed, 0 failed, 0 not run (the 27 of the previous merge and `scripts/test_vcal_page.mjs`). `scripts/test_vcal_page.mjs` has 433 checks, all pass; `scripts/test_page_journal.mjs` 383, `scripts/test_page_stop.mjs` 67, `scripts/test_page_board_reports.mjs` 57, `scripts/test_page_z_timing.mjs` 39. Python, every test in every interpreter that can import it (the three interpreters of this environment: `python3` 3.13.16 with OpenCV 5.0.0, the camera environment's 3.13.16 with OpenCV 4.10.0, and Python 3.8.20 with OpenCV 4.8.1 and NumPy 1.24.4 through `PYTHONPATH`): `test_vision_core` (155 checks), `test_camera_v2` (253), `test_journal_service` (175) and `test_evidence_archive` (18) pass on all three, `test_journal_store` (340 checks on the first, 339 on the other two, where the openpyxl cross-check is skipped). Three of those 340 are the checks of `docs/JOURNAL.md`'s cause table in the direction the docs checks did not go before (no row for a cause `CAUSES` lacks, no cause with two rows, one row for the held-port condition and none for `head_reports_unheard` or `head_reports`); a mutant that puts the `head_reports` row back into the table, run on a copy outside the tree, fails two of them. The first run of the merged tree had one failure, from the merge: `scripts/test_vcal_page.mjs` found the card's table without Persian for the five codes (item 4), and the merge was fixed, not the test. Two mutants of the page, each run on a copy outside the tree, are each caught: `zTimingMeasure` without its `pageMotion()` guard (the routines check names it), and the card's fallback without the code (the new check names it). Structure checks on the merged tree: no top-level name, element id, CSS selector, object key, poller or `setInterval` twice in the page (an AST pass); 261 functions and 67 routes in `webui-server.ps1`, none twice; 56 event kinds and 50 causes in `journal_store.py`, none twice.
 
 **Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, every test used loopback or stubs. No browser has run the merged page, so the calibration card beside the journal's chips and banners and the production-cycle track's board bars is checked by the page tests' structure, not by eye. The card's plans were not run against the merged server (above). The Persian wording of the five codes and of the Z timing routine's name was not reviewed by a Persian reader.
+
+## 2026-10-21 (step 16) — the page teaches feeders, pick depths, the board surface, tips, packages and the reject bin; four controls on it move the machine (a gantry visit and the nozzle's ▲ ▼ ▲▲); every depth it shows is commanded, not measured (open for hamed)
+
+**What changed.** `webui/index.html` only (no server file, no Python file). `webui-server.ps1` is untouched: the card calls the routes of step 15
+and two that already existed.
+- **The card.** «فیدرها و ارتفاع‌ها» (`#fdhCard`) at the end of the feeders tab, with its own `<style id="fdhStyles">` (every rule under `#fdhCard`,
+  on the page's design tokens) and its own script between `// === FDH BEGIN ===` and `// === FDH END ===` (every name `fdh`/`FDH`). Sections:
+  the feeder list (the feeders the job takes parts from, every feeder with a record, and ones added by number, each with chips: place taught or
+  not, depth known or not, kind, disabled, taught under another datum); one feeder (teach the place, record the pick depth, the six settings, visit);
+  the working nozzle and the Z step; the board's touch points and surface; the tip of each nozzle; the five package thicknesses; the reject bin and its
+  drop depth; the Z timing model; the heights and pauses. The routes it calls are in `docs/CYCLE-DATA.md` ("The page (step 16)"). Every check
+  stays the server's; the card parses a typed number (Persian and Arabic digits are read, a comma is refused) and sends nothing else it has
+  checked.
+- **What moves, exactly four controls.** «برو ببین» (`POST /api/feeder/visit`, a gantry move through `Start-GantryMoveTo` and its gates and the
+  step-13 travel allowance) and the working nozzle's ▲ (up), ▼ (down) and ▲▲ (up to home). ▲ and ▼ are `jogNozZ` and ▲▲ is `nozToTop`, the Heads tab's own
+  functions, so they take the server's Z rules (ARM, the STOP gate, the busy window, `z_max_down_mm`) and the page's `api()` handling unchanged. All four carry
+  `data-motion` (the page's rule that a control that moves the machine says so), and nothing else on the card does. «برو ببین» is a routine of the page under
+  `pageMotion('fdhVisit', ...)`, with its name in `PAGE_MOTION_FA`, so it is refused while a 0201 plan runs and while the job runner moves the camera. ▼ is
+  refused during a 0201 plan too (`VCAL.busy`); ▲ and ▲▲ are not held back by the card at all (corrected 2026-10-22, see the step 16 review entry: the
+  first version refused all three). After a visit the card waits for `/api/status` to say the gantry is idle **and** its counter is on the point sent (30 s at most, a STOP or a
+  Disarm ends the wait; corrected 2026-10-22: the first version waited for the first idle read alone, which the server documents can come before a move has
+  begun) and shows the gantry counter beside the point it sent. It does not say that the camera is over the pocket, and it does not say that the gantry arrived.
+- **The Z step is one page-wide value.** The Heads tab's `#zStepChips` gained a 0.05 mm chip, and `setZStep` marks that row and the card's row (1, 0.1,
+  0.05 mm) together. The card's ▼ **refuses** any other step (the Heads tab still offers 0.5, 5 and 10 mm) with a sentence that says so, and sends nothing; its ▲
+  goes with whatever the step is (corrected 2026-10-22: the first version refused ▲ too). The Heads tab's own behaviour is the same as before except the extra chip.
+- **Refusals in Persian.** A refusal that has a code is shown as the sentence for its code in `REFUSAL_CODE_FA` (no entry was added: the 43 of step 15 and the
+  codes of steps 12 and 13 were there), with the server's English under it. A gate that answers with no code (the gantry and nozzle gates of steps 12 and 13,
+  the profile and travel refusals) is translated by its text through `REFUSAL_FA`, as the rest of the page is; one rule was added, for the gate text
+  that refuses a `corner_manual` datum. A refusal changes nothing on the card and starts no re-read.
+- **When the card reads.** `GET /api/cycle/data` when the tab opens, on «خواندن دوباره از سرور», and after a write whose outcome the card cannot tell (a
+  non-JSON answer, a state with no error, a lost request, one that a STOP aborted); it says that it does not know whether the file was written, and
+  reads. A write that succeeds answers with the view. There is no read at boot and no poller. One request of the card is in flight at a time (corrected 2026-10-22: the first version said so and did not enforce it;
+  a second press is now refused with a sentence while one is unanswered, and «خواندن دوباره» too), and a read overtaken by a newer one is dropped. A typed value that was not saved stays in its field when the section is drawn again, unless the value stored
+  under it changed.
+- **Not changed.** The 0201 card, the journal's views, the server's gates, the stop path and every existing check. `webui/index.html` has one removed line
+  (the old one-line `setZStep`, replaced by the version above) and the rest of the diff is additions.
+
+**Why it touches safety.** The card makes two ways to move the machine easier to reach: a gantry visit to a taught pocket, and a nozzle jog that goes toward
+the board in 1, 0.1 or 0.05 mm steps, used on purpose to teach a depth by eye. Neither is new in the server (the visit route is step 15's and the Z routes are step
+13's, with their gates), and the card adds no gate of its own beyond the plan guard and the step check above. It also writes the depths and the board surface
+that a later executor will move by. A wrong depth taught here is a nozzle that a later step drives into a part or a board, so the way each depth is described
+matters as much as the control.
+
+**Deviations from the plan.**
+1. **Forms the plan did not list.** The card also has the Z timing figures with a confirm (the plan lists the source, assumed or measured), the cycle-settings
+   form (hover, press, bite, dwells, blow time, console pause: stored and checked by step 15 and read by nothing yet), a drop-depth field for the reject
+   bin (the plan lists it as «a drop depth»), adding a feeder by number, and a nozzle selector. All of them call step-15 routes and none moves anything.
+2. **Tips from C6 focus are a button, and the card reads no focus.** «از فوکوس دوربین پایین» calls the tip route with `source=bottom_focus`; the server answers
+   `tip_focus_not_measured` until both nozzles have a bottom focus measured. The page does not show that data or compute from it. The touch source works the
+   same way as the server defines it.
+3. **One `REFUSAL_FA` rule** (the corner-datum gate text), which the plan did not list. No `REFUSAL_CODE_FA` entry was added: the codes already had sentences, and the new test
+   now checks that each one does.
+4. **The visit waits for the status instead of answering at once** (30 s). The plan names the button; the wait and the counter readout are the card's addition, so that
+   the card does not say «sent» and leave the operator to guess when the move is over. It is a wait on a snapshot of `/api/status` that can be up to 1 s old (step 9). It ends
+   on a status that says idle with the counter on the point sent (corrected 2026-10-22; the first version ended on the first idle read), and without a verdict on a STOP, a
+   Disarm, a disarmed machine or the time, with a sentence that says what the last status read.
+5. **The downward jog is limited to three steps** on the card (corrected 2026-10-22: the first version limited ▲ too), and the Heads tab got the 0.05 mm chip, to make the plan's «1, 0.1 or 0.05 mm» true on both tabs.
+6. **No change to the server or to any Python file.** The plan's list for this step names the page only.
+
+**⚠ Residuals as built.**
+- **⚠ The depths the card shows are commanded, not measured.** The head board acknowledges nothing, so the figure beside a nozzle is what this server sent, and
+  the card says so in its own warning and beside the Z readout. Nothing sees the tip, the part, the pocket or the board, so a nozzle can be lower or higher than
+  the figure and the card cannot tell. The operator watches the tip from the side.
+- **⚠ «برو ببین» reads the counter, not the camera.** It claims no arrival: it shows the counter beside the point it sent, and says that the status read idle with the counter
+  on the point (to within 0.01 mm; the status rounds to 1 µm and 0.01 mm is a margin, not a measured following error), which is a statement about the controller's counter and nothing else. The soft limits it is checked against live
+  only in the PowerShell host; no controller or drive enforces a travel limit, and the feeder or board under the top camera's path is checked by nothing.
+- **⚠ The Z jog is open loop and the stop that reaches it is unproven.** ▲ ▼ ▲▲ take the server's Z rules, which count a nozzle as down by a model (step 13), not by
+  a sensor. The effect of `106r` on a Z lift is unproven, so a STOP may not stop a Z move that has begun.
+- **⚠ The guard against a plan orders this page's own routines only.** Another window of this page, the job runner on the server and anything outside the browser are
+  not seen by it. The card's guard is the same as the one of the 0201 merge, and has the same limit.
+- **⚠ The board surface and the tip deltas are still a model**, as in step 15: a plane through points the operator touched, tips referred to a reference nozzle.
+  The card shows the verdict of the server's fit (none yet, too few, collinear, built from n points) and points left out, but nothing checks what lies under a placement.
+- **⚠ The Z timing figures typed on the card are the operator's, and they are live.** The server cannot check them against the step-13 measurement that produced them
+  (step 15's residual, now one button away). The card asks first.
+- **⚠ Blow cannot be switched on, here or by the server.** The card has no blow switch.
+- **The card's limits are hints, and the server's are the checks.** (Rewritten 2026-10-22: the number boxes are now text boxes, see the step 16 review entry; the first version drew
+  `<input type=number>` with `min`/`max`.) The boxes carry the ranges the server accepts today in their `title` (the interval 10..500 ms, the Z timing figures, a package thickness up to 5 mm
+  and so on). They only tell the operator; the card sends what was typed once it has parsed it as a number, and a value outside the range is refused by the server, with a sentence. If the
+  server's range changes, the hints go out of step and show as a refusal, not as a wrong write. The checks the card makes of its own are that a typed number is a number (a refused box sends nothing
+  and says which one) and that a package name put into a handler is 1 to 12 letters or digits.
+- **The page is not a safety function.** Its wording is the stronger reminder, not a protection: the card's warning, the Persian sentence under every refusal and the
+  `data-motion` mark on the four controls tell the operator what is true, and stop nothing.
+- **The standing residuals are unchanged and hold for every move the card makes**: a single-channel E-stop that needs a person, and the only stop known to reach all
+  three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+  PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+  no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. Keep the Z timing form and the cycle-settings form on this card (as built), or take them off until an executor reads them? They only store and check.
+2. The 30 s the card waits after «برو ببین» for the gantry to stop (as built): longer, shorter, or no wait?
+3. The 0.05 mm chip on the Heads tab and the Z step as one value across both tabs (as built), or a separate step for the card?
+4. The card's ▼ refuses a Z step of 0.5, 5 or 10 mm (as built; its ▲ goes with any step since 2026-10-22). Should ▼ jog by those, with a confirm, or never?
+5. Tips from focus: a button that the server refuses until C6 has measured (as built), or hide it until then?
+
+**Tests.**
+- `scripts/test_teach_page.mjs` (new; 265 checks when written, 328 after the review of 2026-10-22 (see the entry at the end of this log), 0 failures, about 0.5 s): the page's one inline script runs in node's `vm` with a stand-in DOM, a fake clock and a
+  simulated server on loopback names; nothing leaves the process. It checks that each button calls its route with the right method, path and query (13 routes, no
+  other); that the card sends only the fields that changed; that a refusal changes nothing; that a lost, garbled or aborted answer is followed by a read and by
+  a sentence saying so; that STOP and Disarm end the visit's wait; that values from the files render escaped (hostile feeder, job, package and source names) and the
+  markup is balanced; that every refusal code the step-15 section and its routes write (55 codes, found by scanning the server source, including those written
+  through variables such as `$cr.code`, `$gate.code` and `New-CycleProblem`) has a Persian sentence of its own in `REFUSAL_CODE_FA`, and the gates without a code
+  translate by text; that the four motion controls, and only they, carry `data-motion`; that the visit goes through `pageMotion` and the jog is refused during a plan; that no
+  timer, storage, poller or boot request is in the block; that no id, name or selector clashes with the rest of the page; that the card's warning restates the
+  residuals; that the page names no machine address and only loopback origins; and `node --check` of the page's inline script.
+- Mutation check, two scripted passes (36 and 64 mutants, some in both), each mutant run on a copy outside the tree: removed `esc()` at six sites, `data-motion` removed
+  from controls and added to one that does not move, a Persian entry removed or emptied, a route path or query changed, the visit claiming arrival, an interval or a
+  boot read added, the jog's step check, the plan guard, the `pageMotion` wrapper and the single-request check removed, a draft restore removed, a typed value sent
+  when unchanged, the EDM and racking words dropped from the Persian warnings, a blow switch added, a server code written with no Persian. Every one is caught except
+  one that is not a fault (an unescaped `<option>` built from the card's own constants). Earlier passes had survivors (the draft restore, the package-name check, drafts kept across feeders
+  with equal stored values, the runner guard, the `updateUI` hook); each was a hole in the test and not in the page, and the test was strengthened for each.
+- Existing suites with the change: `scripts/test_page_board_reports.mjs` 57 PASS, `scripts/test_page_z_timing.mjs` 39, `scripts/test_page_stop.mjs` 67,
+  `scripts/test_page_journal.mjs` 383, `scripts/test_vcal_page.mjs` 433 (it also checks that every code given to `pageMotion` has a Persian name and that every way in is the wrapped shape; `fdhVisit` meets both), `scripts/test_cycle_data.ps1`
+  208 checks; all with 0 failures.
+- Full `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 on Linux with node: 29 passed, 0 failed, 0 not run, exit 0 (the 28 of the previous merge
+  and `scripts/test_teach_page.mjs`, which the runner finds by its name). The first run of this step's final tree had no failure. No Python file was touched, so the Python suites were not rerun.
+
+**Not yet.**
+- Nothing has run on the machine: no datagram or request went to any machine address, and every test used loopback or stubs. A real visit, a real jog and a real
+  taught depth have not been done.
+- No browser has run the card. The tests use a stand-in DOM, so the layout, the Persian text direction and the look at phone width are not seen.
+- Windows PowerShell 5.1 has not run anything here (the suites ran under pwsh 7.4.6 on Linux); the page has no PowerShell part.
+- The Persian wording of the card was not reviewed by a Persian reader.
+- The executor does not exist: no code moves a nozzle to a taught feeder, depth or board point; `Get-PickDepth` and `Get-PlaceDepth` are still read by no route.
+- The C6 focus data is not shown or used by the card; tips from focus wait for the server to hold both nozzles' bottom focus.
+- Blow on, a measured Z height, racking detection, travel limits enforced by a controller or drive, and the effect of `106r` on a Z lift.
+
+## 2026-10-22 (step 16, review) — «برو ببین» no longer says the gantry stopped on the first idle read; ▼ waits while a visit is pending; ▲ and ▲▲ are never held back by the card; a lost visit answer is treated as a move that may be under way; numbers are typed in text boxes; the server's Z-down gate is blind to a gantry move that has not begun (open for hamed)
+
+**What changed.** `webui/index.html` (the card's block only), `scripts/test_teach_page.mjs` and `docs/CYCLE-DATA.md`. `webui-server.ps1` is untouched, deliberately (the two server follow-ups
+below are for hamed). Two reviewers read step 16 through the safety lens; every finding was checked against the server code before it was changed.
+
+**Found in review, and fixed on the page.**
+1. **⚠ The visit's success sentence rested on a read the server says it does not trust.** The first version ended «برو ببین» on the first `/api/status` that read `moving === false`.
+   `Test-GantryArrived` does not trust an idle read before the predicted time ("an axis can read idle before its move has begun"), and the status is a snapshot up to 1 s old
+   (`snapshot_age_ms`), so the first idle read can be the one from before the move. The card now ends the wait only on a status that is idle **and** has the gantry counter on the point
+   sent (within 0.01 mm; x/y in the status are rounded to 1 µm), and on every other end (the 30 s, a STOP, a Disarm, a disarmed machine) it gives no verdict and says what the last status
+   read: moving, idle but away from the point (with the difference), or nothing. It still does not say the gantry arrived or that the camera is over the pocket; it says what the counter read.
+2. **⚠ ▼ could be sent after a visit's request and before the move had begun.** `Get-NozzleZDownRefusal` reads `Test-AxesIdle` alone; while the axes read idle it passes. A visit is now
+   PENDING from just before its request is sent until its wait ends, whatever the answer was, and the card's ▼ is refused meanwhile, with a sentence and a toast. It is also refused while
+   another request of the card is unanswered. (A second layer only: the Heads tab's own ▼ has no such guard, and the server's gate is the first layer. See the first open item below.)
+3. **⚠ ▲ and ▲▲ were held back by the card, and must not be.** The first version refused all three Z buttons during a 0201 plan, while a request was unanswered, for an odd Z step, and so
+   on. A nozzle that cannot be lifted is the dangerous case, and the Heads tab's own ▲ (`jogNozZ`) and ▲▲ (`nozToTop`) have no such guard. The card now holds back **▼ only**; ▲ goes with
+   any step and ▲▲ goes always, as the Heads tab's do, and the server's gates (armed, head reachable, STOP, busy window) still apply to both. This relaxes a guard of the first, uncommitted
+   version of this step and no committed check; it is listed for hamed below because it is a choice about which way the card errs.
+4. **⚠ A visit whose answer is lost or not understood.** The first version said "not sent" or an unclear sentence and stopped. A lost answer (the network, the browser, a STOP that aborted the
+   request) or a non-JSON one does not say the datagram was not sent. The card now says it is not known whether the move was sent, that the gantry may be moving, to watch it and to press STOP or
+   the E-stop if it must not move; it reads the files, stays pending and waits all the same, and its closing sentence says the answer was lost.
+5. **A typed number the browser cannot read was taken for an empty box.** A browser's `<input type=number>` gives `value === ''` for text it cannot read, which the card read as "leave this
+   field out" (the rest of the form is saved). The card now draws its numbers as text boxes (`inputmode="decimal"`, `dir="ltr"`, the server's range in the box's `title`), parses what was
+   typed itself (Persian and Arabic digits are read, a comma is refused), and refuses the save naming the box. The check for `validity.badInput` stays as a second door.
+6. **The Z readout.** The nozzle's height is shown from `z_heights` first (the figure the server last commanded), then from the busy window's own record, and says commanded, not measured.
+7. **A record taught under another datum.** Every Set-Datum makes a new `datum_id` and the id is never cleared, but two datums that both came from the limit switches are one physical frame.
+   A visit to a feeder whose record carries another datum is asked about first, naming both, unless both are from the switches; a change of the datum in force while a feeder is open redraws the
+   chips. Nothing is blocked: the confirm is the page's, the server's own checks stay the server's.
+8. **Smaller.** One request of the card at a time is now enforced (a write while a read or another write is unanswered, and «خواندن دوباره» during a write, are refused with a sentence; the first
+   version said so and did not do it); a write's answer is never replaced by an older read; the Z timing confirm shows the figures in use now and calls a lower figure out with a ⚠; the comments
+   above `fdhJog`, `fdhZTop` and the visit restate the standing residuals (and a test fails if the comment block directly above any of the three lacks one of the residuals: the single-channel E-stop that needs a person, EDM, the guard interlock, the travel limit, racking, the boards that acknowledge nothing, `106r`); the static 1 mm chip starts pressed, and both chip rows are
+   marked on open; the feeder-number box is a text box with the numeric keypad.
+
+**⚠ Open on the server, not built here (for hamed).** Both are recorded in `docs/CYCLE-DATA.md` ("Open for the server").
+- **`/api/status` has no flag for a gantry move awaiting its read-back.** `Start-GantryMoveTo` sets `$script:gantryTarget`; the status carries `moving` (`-not Test-AxesIdle`) only, which can read idle before
+  a move has begun. A `gantry_move_pending` field would let the page wait on the server's own judgement and end early on an off-target arrival. The page works around it with the counter.
+- **⚠ `Get-NozzleZDownRefusal` does not refuse while `$script:gantryTarget` is set.** `Get-GantryReadyProblem` uses it to refuse a second gantry move; the Z-down gate does not. A Z-down sent (from the
+  Heads tab, or from anything else that calls the route) between a gantry move's request and the first non-idle read is not refused by the server, and a nozzle goes down while the gantry is about to move.
+  One line in the server and a test would close it; it changes step 13's gate, so it is not done in a page step. The card's ▼ guard is a second layer over it and the Heads tab has no layer at all.
+
+**Decisions for hamed (not taken here).**
+1. The server's Z-down gate refusing while a gantry move is awaited (second open item above): yes, and in which step? It is the first layer; the card's guard is not.
+2. `gantry_move_pending` in `/api/status` (first open item): yes or no.
+3. ▲ and ▲▲ on the card are never held back (as built now, matching the Heads tab), or held back during a 0201 plan as the first version did? The cost of holding them back is a nozzle that cannot be lifted from this card while a plan runs.
+4. Decision 4 of the step 16 entry above is narrowed: the card's ▼ refuses a Z step of 0.5, 5 and 10 mm; its ▲ does not.
+
+**Behaviour changes on the page, as a list.** Stricter: ▼ refused while a visit is pending, while a request of the card is unanswered, and (as before) during a 0201 plan and for an odd step; a visit under another datum asks first;
+a refused number box stops the save. Looser: ▲ and ▲▲ are not held back by the card (above). Different: the visit's wait ends on idle and the counter on the point, not on the first idle; the numbers are text boxes.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or
+drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief and a
+depth the card shows is the depth the server commanded; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. «برو ببین» and the nozzle's ▲ ▼ ▲▲ move the machine
+under those conditions. A pending flag, a counter on the point and a refused ▼ are the page being careful about what it knows; none is a safety function. The counter on the point is not the camera over the pocket: a belt that slipped, a
+motor that lost steps and a datum that is not the frame the feeder was taught in all leave the counter reading right.
+
+**Tests.** `scripts/test_teach_page.mjs` now has 328 checks (265 before the review), 0 failures, about 0.5 s. New or rewritten: sections 4b and 7 (the visit), and 7b to 7g. The harness gained a number-box stand-in (a text it cannot read gives
+`value === ''` with `validity.badInput`), a scripted status sequence (`world.script`) that advances only on `/api/status` reads, and `h.plant()` for typing into a box. They check: a scripted gantry that reads idle with the old counters, idle for good
+away from the point, idle with the counter on the point but moving, moving for good, and idle on the point, each with the sentence and the pending flag it should give; the poll count (so a first idle is not enough); STOP, Disarm and a disarmed machine ending the wait with no verdict;
+`waitUntilStopped` with its default arguments unchanged for the Heads tab's callers; ▼ refused while a visit is pending and sent after, ▲ and ▲▲ sent while a visit is pending, during a plan, with an unanswered request and at an odd step; a lost and an unreadable visit answer
+(pending, "may be moving", waits, reads the files); the number boxes (a text the browser cannot read refuses the save and names the box; a comma is refused; Persian digits are read); the datum confirm (other datum asks and a refusal sends nothing; two switch_home
+datums do not ask; a datum change redraws); one request at a time; the Z timing confirm text; the three residual comment blocks and the panel's warning. Mutation check on a copy outside the tree: 27 mutants of the page, every one caught (the wait ending on the first idle,
+on the point without idle, no ▼ guard, the pending flag set after the answer, a lost visit not waited for, number boxes back to `type="number"`, the badInput door removed, the datum confirm removed or always asked, a write allowed during a read, ▲ held back, the step check on ▲,
+a residual comment block without a word of the residuals, the STOP count not passed, a success sentence that claims arrival, `settled` ignored). One survivor of the first pass (the wait ending on the point without idle) was a hole in the test; a test was added for it and the mutant is now caught.
+Existing suites with the change: `scripts/test_page_board_reports.mjs` 57, `scripts/test_page_z_timing.mjs` 39, `scripts/test_page_stop.mjs` 67, `scripts/test_page_journal.mjs` 383, `scripts/test_vcal_page.mjs` 433, all 0 failures. Full `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 on Linux with node: 29 passed, 0 failed, 0 not run, exit 0. No Python file was touched, so the Python suites were not rerun.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, every test used loopback or stubs. No browser has run the card: text boxes with `inputmode` and the
+Persian wording are checked by a stand-in DOM, not by eye or on a phone. The scripted gantry is the test's idea of what the status does around a move; the real status, the real counter and how long a real move reads as idle before it begins have not been measured. The 0.01 mm tolerance is a margin over the status's own rounding
+(1 µm), not a measured following error. The server's Z-down gate was read, not exercised, in the situation of the second open item. The Persian wording of the new sentences was not reviewed by a Persian reader.

@@ -791,6 +791,31 @@
       .j-search { min-width: 0; width: 100%; }
     }
   </style>
+  <style id="fdhStyles">
+    /* =================================================================================
+       Feeders and heights card (production-cycle plan step 16). Its own block, on the page's tokens;
+       every rule is scoped to #fdhCard, so no other card's look changes.
+       ================================================================================= */
+    #fdhCard .fdh-out { white-space: pre-line; min-height: 1.5em; }
+    #fdhCard .fdh-ok { color: var(--ok); }
+    #fdhCard .fdh-bad { color: var(--bad); }
+    #fdhCard .fdh-warn { color: var(--warn); }
+    #fdhCard .fdh-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: var(--sp-3); }
+    #fdhCard .fdh-fact { background: #090d13; border: 1px solid var(--hair); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: flex; flex-direction: column; gap: 2px; }
+    #fdhCard .fdh-fact b { font-size: 13.5px; font-weight: 700; }
+    #fdhCard .fdh-chips { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
+    #fdhCard .fdh-panel { border: 1px solid var(--border); border-radius: var(--radius-md); background: var(--surface); padding: var(--sp-4); display: flex; flex-direction: column; gap: var(--sp-3); }
+    #fdhCard tr.fdh-sel { background: rgba(56, 139, 253, 0.15); }
+    #fdhCard tr.fdh-job td:first-child { border-inline-start: 3px solid var(--accent); }
+    #fdhCard td, #fdhCard th { vertical-align: middle; }
+    #fdhCard .fi.num { direction: ltr; text-align: left; }
+    #fdhCard .fdh-pending { color: var(--warn); }
+    #fdhCard .fdh-check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; }
+    #fdhCard[aria-busy="true"] button { opacity: .6; cursor: progress; }
+    @media (max-width: 760px) {
+      #fdhCard .fdh-facts { grid-template-columns: 1fr; }
+    }
+  </style>
 </head>
 <body>
 
@@ -1704,6 +1729,7 @@
         <div class="group">
           <span class="group-cap">ارتفاع Z · گام هر فشار</span>
           <div class="chips" id="zStepChips">
+            <button class="chip-step" data-v="0.05" aria-pressed="false" onclick="setZStep(0.05)">0.05 mm</button>
             <button class="chip-step" data-v="0.1" aria-pressed="false" onclick="setZStep(0.1)">0.1 mm</button>
             <button class="chip-step" data-v="0.5" aria-pressed="false" onclick="setZStep(0.5)">0.5 mm</button>
             <button class="chip-step" data-v="1" aria-pressed="true" onclick="setZStep(1)">1 mm</button>
@@ -1904,6 +1930,106 @@
             </div>
           </div>
         </div>
+      </div>
+    </div>
+
+    <!-- ======================= FEEDERS AND HEIGHTS (production-cycle plan step 16) =======================
+         What this page teaches the server's two data files, feeders.json and cycle.json (docs/CYCLE-DATA.md): where each
+         feeder's pocket is, how deep a nozzle goes to its part, where the board's surface is (touch points), each nozzle's
+         tip against the reference nozzle, each package's thickness, the reject bin and the Z timing model. The page only
+         asks: every check is the server's, and a refusal is shown in Persian under its code. The script is between the
+         FDH markers. Nothing here reads on its own: the card reads when the tab opens and after its own writes.
+         Only «برو ببین» (a gantry move) and the nozzle's ▲ ▼ move anything, and they carry data-motion.
+         ⚠ None of this is a safety function. The standing residuals hold for every move it makes: a single-channel E-stop
+         that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced
+         travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor boards
+         acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the head board's Z lifts
+         (106r's effect is unproven). -->
+    <div class="card" id="fdhCard">
+      <div class="card-hd">
+        <h2>فیدرها و ارتفاع‌ها</h2>
+        <span class="badge" id="fdhBadge">هنوز خوانده نشده</span>
+      </div>
+      <div class="warn-note" id="fdhWarn">⚠ این کارت عملکرد ایمنی ندارد و چیزی را اندازه نمی‌گیرد: هر عمق همان چیزی است که این سرور به نازل فرمان داده، نه جایی که نوک نازل ایستاده؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، و هیچ سنسوری نمی‌بیند که نازل روی قطعه یا برد است. فقط «برو ببین» و دکمه‌های نازل (بالا، پایین، بالا تا خانه) چیزی را حرکت می‌دهند. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ و فرمان توقفی که به Z نازل‌ها برسد (106r) اثرش ثابت نشده است. دست روی E-Stop.</div>
+      <div class="note" id="fdhFiles"></div>
+      <div class="stats" id="fdhSummary"></div>
+      <div class="toolbar">
+        <button class="btn btn-sm" id="fdhReloadBtn" onclick="fdhReload()">↻ خواندن دوباره از سرور</button>
+        <span class="note" id="fdhReadAt">هنوز از سرور خوانده نشده است.</span>
+      </div>
+      <div class="note fdh-out" id="fdhOut" role="status" aria-live="polite"></div>
+
+      <div class="sub" id="fdhNozBlock">
+        <span class="sub-title">نازل کاری و گام Z</span>
+        <span class="note">ثبت عمق برداشت و نقطهٔ سطح برد با همین نازل انجام می‌شود. XY را با جوگ زبانهٔ «حرکت» روی جیب یا نقطهٔ برد ببرید، بعد نازل را با ▼ پایین بیاورید. گام این کارت فقط ۱، ۰٫۱ یا ۰٫۰۵ میلی‌متر است تا نوک نازل به قطعه نکوبد؛ گام Z در زبانهٔ «هد و نازل‌ها» هم همین است.</span>
+        <div class="row">
+          <label class="field"><span class="fl">نازل</span><select id="fdhNozzle" class="fi num" onchange="fdhPickNozzle(this.value)"></select></label>
+          <div class="field"><span class="fl">گام Z</span>
+            <div class="chips" id="fdhZChips">
+              <button class="chip-step" data-v="1" aria-pressed="true" onclick="setZStep(1)">1 mm</button>
+              <button class="chip-step" data-v="0.1" aria-pressed="false" onclick="setZStep(0.1)">0.1 mm</button>
+              <button class="chip-step" data-v="0.05" aria-pressed="false" onclick="setZStep(0.05)">0.05 mm</button>
+            </div>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button data-motion class="btn" id="fdhZUpBtn" onclick="fdhJog(-1)">▲ بالا</button>
+          <button data-motion class="btn btn-primary" id="fdhZDownBtn" onclick="fdhJog(1)">▼ پایین</button>
+          <button data-motion class="btn" id="fdhZTopBtn" onclick="fdhZTop()" title="همان فرمان «بالا تا خانه» زبانهٔ هد: نازل تا صفر Z بالا می‌رود">▲▲ بالا تا خانه</button>
+        </div>
+        <div class="note" id="fdhZRead">—</div>
+        <div class="note" id="fdhXyRead">—</div>
+        <div class="warn-note">⚠ ▲ و ▼ نازل را بدون هیچ سنسوری حرکت می‌دهند و بردها رسیدنش را تأیید نمی‌کنند: ارتفاعی که این‌جا می‌بینید فرمان‌داده‌شده است، نه اندازه‌گیری، و نوک نازل را با چشم از کنار ببینید. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ اثر فرمان توقف (106r) روی Z ثابت نشده است. دست روی E-Stop.</div>
+      </div>
+
+      <div class="sub" id="fdhFeedersBlock">
+        <span class="sub-title">فیدرها: جای جیب، عمق برداشت و تنظیم‌ها</span>
+        <span class="note">فهرست، فیدرهایی را دارد که کار فعلی از آن‌ها برمی‌دارد و هر فیدری که چیزی برایش ثبت شده است. فیدر دیگری را با شماره اضافه کنید.</span>
+        <div class="row">
+          <label class="field"><span class="fl">افزودن فیدر به فهرست (۱ تا ۸۰)</span><input id="fdhAddNo" class="fi num" type="text" inputmode="numeric" dir="ltr" autocomplete="off" style="width:96px"></label>
+          <button class="btn btn-sm" onclick="fdhAdd()">افزودن</button>
+        </div>
+        <div id="fdhFeederList"></div>
+        <div id="fdhDetail"></div>
+      </div>
+
+      <div class="sub" id="fdhBoardBlock">
+        <span class="sub-title">سطح برد: نقطه‌های لمس</span>
+        <span class="note">نازل کاری را روی چند جای برد (دست‌کم سه جا که روی یک خط نباشند) بگذارید و هر بار «ثبت نقطهٔ سطح برد» را بزنید. جای نازل روی برد از شمارندهٔ گانتری و فایل کالیبراسیون نازل‌ها حساب می‌شود و عمق همان است که به نازل فرمان داده شده؛ هیچ سنسوری لمس را نمی‌بیند.</span>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="fdhBoardTouchBtn" onclick="fdhBoardTouch()">ثبت نقطهٔ سطح برد</button>
+          <button class="btn btn-warn" id="fdhBoardClearBtn" onclick="fdhBoardClear()">پاک کردن همهٔ نقطه‌ها</button>
+        </div>
+        <div id="fdhBoard"></div>
+      </div>
+
+      <div class="sub" id="fdhTipsBlock">
+        <span class="sub-title">اختلاف نوک هر نازل با نازل مرجع</span>
+        <span class="note">اختلاف نوک = عمقی که این نازل به یک نقطه می‌رسد منهای عمقی که نازل مرجع به همان نقطه می‌رسد؛ نوک بلندتر زودتر می‌رسد، پس اختلافش منفی است. از فوکوس دوربین پایین (کالیبراسیون 0201، بلوک ۳) یا از لمس همان نقطه با هر دو نازل گرفته می‌شود.</span>
+        <div id="fdhTips"></div>
+      </div>
+
+      <div class="sub" id="fdhPackagesBlock">
+        <span class="sub-title">ضخامت بسته‌ها</span>
+        <span class="note">ضخامت هر بسته از عمق گذاشتن کم می‌شود. تا اندازه نگرفته‌اید عدد اسمی است؛ اندازه‌ای که می‌دهید «اندازه‌گیری‌شده» ثبت می‌شود و سرور نمی‌تواند درستی‌اش را بسنجد.</span>
+        <div id="fdhPackages"></div>
+      </div>
+
+      <div class="sub" id="fdhRejectBlock">
+        <span class="sub-title">محل دورریز</span>
+        <span class="note">دوربین بالا را (با جوگ زبانهٔ «حرکت») وسط ظرف دورریز ببرید و «ثبت محل دورریز» را بزنید؛ این دکمه گانتری را حرکت نمی‌دهد و چیزی نمی‌بیند که ظرفی همان‌جاست. عمق رها کردن، عمقی است زیر خانه (mm) که نازل هنگام رها کردن قطعهٔ ردشده می‌رسد.</span>
+        <div id="fdhReject"></div>
+      </div>
+
+      <div class="sub" id="fdhZTimingBlock">
+        <span class="sub-title">مدل زمان Z: فرضی یا اندازه‌گیری‌شده</span>
+        <div id="fdhZTiming"></div>
+      </div>
+
+      <div class="sub" id="fdhSettingsBlock">
+        <span class="sub-title">ارتفاع‌های حرکت و مکث‌ها</span>
+        <span class="note">این عددها فقط ذخیره و بررسی می‌شوند؛ اجراکنندهٔ چرخه هنوز ساخته نشده و هیچ کدی آن‌ها را به کار نمی‌برد.</span>
+        <div id="fdhSettings"></div>
       </div>
     </div>
   </div>
@@ -2368,6 +2494,7 @@ function setTab(name) {
   if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
   if (name === 'runner') { updateProgress(); loadProductionStats(); }
+  if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
 }
 
 // ======================= Power-on: one press, and it is required =======================
@@ -3054,6 +3181,9 @@ const REFUSAL_FA = [
   [/Gantry drives are not enabled/, 'درایوهای گانتری روشن نیستند. یک بار Disarm و دوباره ARM کنید و پیغام پایین صفحه را ببینید.'],
   [/ZMC not connected/, 'کنترلر ZMC وصل نیست (192.168.0.11). روشن بودن و کابل آن را چک کنید.'],
   [/Axes still moving/, 'گانتری هنوز در حال حرکت است - صبر کنید تا حرکت قبلی تمام شود.'],
+  // Production-cycle plan step 16: the datum the feeder, board and reject routes (and a visit) refuse on when it was taken by hand
+  // in the corner and the machine can now home on its own sensors. The server sends this text without a code (Get-GantryReadyProblem).
+  [/^This datum came from the gantry being pushed into the corner by hand/, 'مرجع فعلی با هل‌دادن دستی گانتری به گوشه گرفته شده، ولی این دستگاه حالا می‌تواند روی سنسورهای خودش Home کند، پس تا یک بار «⟲ ریست» نزنید جای فیدر، نقطهٔ برد و محل دورریز ثبت نمی‌شود و «برو ببین» حرکت نمی‌کند. هیچ فرمانی فرستاده نشد و چیزی نوشته نشد.'],
   [/Calibration file unreadable - not replaced; the previous copy/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً با عددهای کارخانه جایگزین نشد. نسخه‌ی قبلی nozzle-calibration.json.bak است؛ آن را به‌جای فایل خراب بگذارید.'],
   [/Calibration file unreadable/, 'فایل کالیبراسیون نازل‌ها خوانده نمی‌شود و عمداً جایگزین نشد. نسخه‌ی پشتیبانی هم کنارش نیست؛ فایل را از پشتیبان خودتان برگردانید.'],
   [/Calibration file missing - not seeded/, 'فایل کالیبراسیون نازل‌ها نیست ولی نسخه‌ی پشتیبانش هست (نامش در پیغام انگلیسی پایین است)، پس عددهای کارخانه رویش نوشته نشد. آن نسخه را به نام nozzle-calibration.json برگردانید.'],
@@ -3604,6 +3734,7 @@ const PAGE_MOTION_FA = {
   allZUpMaster: 'بالا بردن همه‌ی نازل‌ها (Z)',
   zHomeBoard: 'ریست هد (Z)',
   zTimingMeasure: 'اندازه‌گیری زمان Z',
+  fdhVisit: '«برو ببین» (بردن دوربین بالا روی جیب فیدر)',
 };
 const VCAL_RUNNING_FA = '⛔ برنامه‌ی کالیبراسیون 0201 در حال اجراست و این کار ماشین را هم حرکت می‌دهد، پس شروع نشد. رفع: صبر کنید برنامه تمام شود، یا «⏹ لغو برنامه بعد از این حرکت» یا STOP را بزنید، بعد دوباره.';
 function pageMotionCodes() { return Array.from(new Set(PAGE_MOTION.values())); }
@@ -6505,7 +6636,8 @@ async function jogNozZ(noz, dir) {
   await api(`/api/head/z?nozzle=${noz}&mm=${dir * zStepMm}`);
 }
 
-function setZStep(mm) { zStepMm = mm; markChips('#zStepChips [data-v]', mm); }
+// The Z step is one value for the whole page: the Heads tab's chips and the feeders card's (production-cycle plan step 16) both show it.
+function setZStep(mm) { zStepMm = mm; markChips('#zStepChips [data-v]', mm); markChips('#fdhZChips [data-v]', mm); try { fdhRenderLive(machineState); } catch (e) {} }
 
 // Hide nozzles that are not fitted from every static nozzle selector.
 function trimNozzleSelects() {
@@ -6743,6 +6875,972 @@ async function adjustRailWidth(sign) {
   await api(`/api/rail?delta_mm=${d}`);
 }
 
+// === FDH BEGIN ===
+// ================ Feeders and heights: what this page teaches the server (production-cycle plan step 16) ================
+//
+// The server owns feeders.json and cycle.json (docs/CYCLE-DATA.md): each feeder's pocket and pick depth, the board's touch
+// points, the tips, the packages, the reject station and the Z timing model. This card reads them (GET /api/cycle/data: when the
+// tab opens, on its reload button, and after a write whose outcome it cannot tell; no request at boot and no timer of its own) and
+// asks the server to change them (POST /api/feeder/* and /api/cycle/*). Every check is the server's: this page parses a number so
+// that a typo is not sent, and nothing more. It never works a number out, never decides that a nozzle is over a pocket or on a
+// board, and never repairs a value the server refused. A refusal is shown in Persian under its code (REFUSAL_CODE_FA, then
+// REFUSAL_FA by its text) with the server's English text under it, and nothing is changed here until the server's answer says it was.
+// The one place this card repeats a request is after «برو ببین»: it asks /api/status every 150 ms, for at most 30 s, through the
+// page's waitUntilStopped (see the visit routine below).
+//
+// What it moves, and only these: «برو ببین» (a gantry move through /api/feeder/visit) and the nozzle's ▲ ▼ and ▲▲ (the page's own
+// Z routes, by jogNozZ and nozToTop). Each carries data-motion. The feeder's «ثبت جای فیدر», «ثبت عمق برداشت», the board touch,
+// the tips, the packages, the reject station, the Z timing model and the settings move nothing: they write a file.
+//
+// What it does not say: that a nozzle is on a part, that the gantry arrived, or where a Z lift is. A depth here is the depth the
+// server COMMANDED; the head board acknowledges nothing and no sensor sees a nozzle touch. After a visit the card says what the
+// status reads (the gantry idle, and the counter on the point sent, or not) and draws no conclusion from it. A status that says
+// «idle» is NOT taken as the end of the move on its own: the server documents that an axis can read idle before its move has
+// begun (Test-GantryArrived) and /api/status is served from a snapshot up to 1 s old, so the wait ends only on a status that says
+// idle AND has the counter on the point sent. The Z timing figures are the operator's (the server writes them as «measured» and
+// cannot check them).
+//
+// ⚠ None of this is a safety function. The standing residuals hold for every move this card makes: the E-stop is single-channel
+// and needs a person (nothing stops this machine automatically except software that may itself have failed); no external device
+// monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no
+// software stop is proven to reach the head board's Z lifts (106r's effect on a Z lift is unproven).
+//
+// At most one write of this card is in flight at a time (FDH.busy), and a write is not started while a read is (FDH.loading); the
+// reload button is refused while a write is in flight. Reads may overlap only when the operator presses reload: the newer read wins
+// (FDH.seq, which a write's answer also advances), so a late older answer never replaces a newer view. STOP and Disarm abort a
+// request like any request of the page (serverFetch); a write whose answer was lost, aborted or unreadable may nonetheless have
+// been made, so the card reads the files again and shows what they say. A section is drawn again only when what it shows has
+// changed (FDH.html), and a value the operator typed and has not saved is kept across that (FDH.draft) unless the stored value
+// changed under it. The number boxes are text boxes (inputmode decimal): a number box of the browser gives '' for text it cannot
+// read, which looks exactly like an empty box, so a typo (a comma, Persian digits under an English browser) would be dropped
+// without a word; here fdhParse sees what was typed.
+const FDH_Z_STEPS = [1, 0.1, 0.05];      // the only steps this card jogs by (the chips of #fdhZChips)
+const FDH_VISIT_MS = 30000;              // after a visit, the gantry must be read stopped within this
+const FDH_REACH_TOL_MM = 0.01;           // the status rounds to 1 um: the counter and the target are shown equal within this
+const FDH_PKG_NAME = /^[0-9A-Za-z]{1,12}$/;   // a package name is put into a handler only when it is this
+const FDH_WAIT_FA = 'درخواست قبلیِ این کارت هنوز جواب نگرفته است؛ صبر کنید.';
+const FDH = {
+  view: null,        // the last cycle view that was read or that a write answered with, or null
+  loading: null,     // the read in flight (a promise), or null: see fdhLoad
+  seq: 0,            // the last read issued: only that one fills FDH.view
+  busy: false,       // a request of this card is in flight
+  visiting: false,   // a visit is pending: from the moment its request is sent until the wait ends (▼ is refused meanwhile)
+  liveDatum: null,   // the datum { id, source, set } of the last status that carried one (a Reset while the tab stays open changes it)
+  sel: null,         // the feeder whose details are shown
+  extra: new Set(),  // feeders the operator added to the list by number
+  nozzle: 1,         // the working nozzle
+  html: {},          // what each host element shows now, so that an unchanged section is not drawn again
+  orig: {},          // the stored value each drawn field shows (as text)
+  draft: {},         // fields the operator has typed into and not saved: id -> { value, orig }
+  live: '',          // the live readouts as last drawn
+  jobKey: '',        // the job's feeders as last drawn
+  readAt: '',        // when the view was read (a clock text)
+};
+const FDH_RESIDUALS_FA = 'E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار است؛ کج شدن Y1 نسبت به Y2 را چیزی تشخیص نمی‌دهد؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند؛ و اثر فرمان توقف (106r) روی Z ثابت نشده است. دست روی E-Stop.';
+// The words the server writes in a source field, and the datum sources, in Persian. A word not here is shown as the server sent it.
+const FDH_SRC_FA = {
+  assumed: 'فرضی، اندازه‌گیری نشده', legacy: 'از نرم‌افزار قدیمی', operator: 'از شما', touch: 'از لمس نازل', taught_topcam: 'با دوربین بالا',
+  nominal: 'اسمی، اندازه‌گیری نشده', measured: 'اندازه‌گیری‌شده', vendor: 'مثل نرم‌افزار کارخانه', bottom_focus: 'از فوکوس دوربین پایین',
+};
+const FDH_DATUM_FA = { switch_home: 'Home روی سنسورها', mark: 'علامت مرجع', corner_manual: 'گوشهٔ دستی' };
+// The feeder record as the server reads a feeder with no record (New-FeederRecord): what the fields show for a feeder with none.
+const FDH_DEFAULT_REC = Object.freeze({
+  x_mm: null, y_mm: null, pick_depth_mm: null, pocket_angle_deg: 0, pocket_angle_source: 'assumed', interval_ms: 50, interval_source: 'legacy',
+  tape_settle_ms: 50, tape_settle_source: 'assumed', kind: 'unknown', advance: 'before_pick', advance_source: 'assumed', enabled: true,
+});
+// The feeder's settings, in the order of the form: the field's id, the route's name for it, its kind and where its value and source are.
+const FDH_FEEDER_FIELDS = [
+  { id: 'fdhFAngle', key: 'angle', label: 'زاویهٔ جیب (درجه)', kind: 'num', min: -180, max: 180, step: 0.1, get: r => r.pocket_angle_deg, src: r => r.pocket_angle_source },
+  { id: 'fdhFInterval', key: 'interval', label: 'فاصلهٔ ضربه (ms)', kind: 'int', min: 10, max: 500, step: 1, get: r => r.interval_ms, src: r => r.interval_source },
+  { id: 'fdhFSettle', key: 'settle', label: 'زمان آرام‌گرفتن نوار (ms)', kind: 'int', min: 0, max: 1000, step: 1, get: r => r.tape_settle_ms, src: r => r.tape_settle_source },
+  { id: 'fdhFKind', key: 'kind', label: 'نوع فیدر', kind: 'text', options: [['unknown', 'نامعلوم'], ['pneumatic', 'پنوماتیک']], get: r => r.kind, src: () => null },
+  { id: 'fdhFAdvance', key: 'advance', label: 'جلو رفتن نوار', kind: 'text', options: [['before_pick', 'پیش از برداشت'], ['after_pick', 'پس از برداشت']], get: r => r.advance, src: r => r.advance_source },
+  { id: 'fdhFEnabled', key: 'enabled', label: 'فیدر فعال است', kind: 'bool', get: r => r.enabled !== false, src: () => null },
+];
+// The cycle settings (POST /api/cycle/set). Blow cannot be switched on (its polarity is unproven), so only its time is here.
+const FDH_SETTING_FIELDS = [
+  { id: 'fdhSHover', key: 'hover_mm', label: 'ارتفاع شناور (mm)', kind: 'num', min: 0, max: 42, step: 0.1, get: c => (c.hover_mm || {}).mm, src: c => (c.hover_mm || {}).source },
+  { id: 'fdhSPress', key: 'place_press_mm', label: 'فشار گذاشتن روی برد (mm)', kind: 'num', min: 0, max: 5, step: 0.05, get: c => (c.place_press_mm || {}).mm, src: c => (c.place_press_mm || {}).source },
+  { id: 'fdhSBite', key: 'pick_bite_mm', label: 'فشار برداشتن روی قطعه (mm)', kind: 'num', min: 0, max: 5, step: 0.05, get: c => (c.pick_bite_mm || {}).mm, src: c => (c.pick_bite_mm || {}).source },
+  { id: 'fdhSDwellPick', key: 'dwell_pick_ms', label: 'مکث پس از وکیوم برداشتن (ms)', kind: 'int', min: 0, max: 5000, step: 10, get: c => (c.dwell || {}).pick_ms, src: c => (c.dwell || {}).source },
+  { id: 'fdhSDwellPlace', key: 'dwell_place_ms', label: 'مکث پس از گذاشتن (ms)', kind: 'int', min: 0, max: 5000, step: 10, get: c => (c.dwell || {}).place_ms, src: c => (c.dwell || {}).source },
+  { id: 'fdhSBlow', key: 'blow_ms', label: 'زمان دمیدن (ms)', kind: 'int', min: 0, max: 2000, step: 10, get: c => (c.blow || {}).ms, src: c => (c.blow || {}).source },
+  { id: 'fdhSConsole', key: 'console_presence_pause', label: 'مکث وقتی کنسول اپراتور حاضر نیست', kind: 'bool', get: c => c.console_presence_pause !== false, src: () => null },
+];
+
+// --- Numbers and text -----------------------------------------------------------------------------------------------------
+const fdhNum = v => (typeof v === 'number' && isFinite(v)) ? v : null;
+// v as text for people: Persian digits, '٫' as the decimal point, up to three decimals with no trailing zeros, a minus kept in front.
+function fdhFa(v) {
+  const x = fdhNum(v);
+  if (x === null) return null;
+  const t = String(Number(Math.abs(x).toFixed(3)));
+  const s = faNum(t).replace('.', '٫');
+  return (x < 0 && Number(t) !== 0) ? '‎−' + s : s;
+}
+// HTML: a number in .num with its unit, or «نامعلوم». The text twin (for textContent and confirm) is fdhT.
+function fdhN(v, unit) { const s = fdhFa(v); return s === null ? 'نامعلوم' : `<span class="num">${esc(s)}</span>` + (unit ? ' ' + esc(unit) : ''); }
+function fdhT(v, unit) { const s = fdhFa(v); return s === null ? 'نامعلوم' : s + (unit ? ' ' + unit : ''); }
+// A number as an input shows it: ASCII digits, up to three decimals, '' when there is none.
+const fdhRaw = v => { const x = fdhNum(v); return x === null ? '' : String(Number(x.toFixed(3))); };
+// HTML: a string from an answer, escaped, or «نامعلوم».
+const fdhS = v => (v === null || v === undefined || v === '') ? 'نامعلوم' : esc(String(v));
+const fdhTag = (text, cls) => `<span class="tag ${cls}">${esc(text)}</span>`;
+const fdhArr = v => Array.isArray(v) ? v : (v && typeof v === 'object' ? [v] : []);   // PowerShell writes a one-element array as the element
+// A source word in Persian (text, not HTML).
+function fdhSrc(s) {
+  if (s === null || s === undefined || s === '') return 'نامعلوم';
+  return Object.prototype.hasOwnProperty.call(FDH_SRC_FA, s) ? FDH_SRC_FA[s] : 'منبع ناشناخته: ' + String(s);
+}
+function fdhDatumFa(s) {
+  if (s === null || s === undefined || s === '') return 'نامعلوم';
+  return Object.prototype.hasOwnProperty.call(FDH_DATUM_FA, s) ? FDH_DATUM_FA[s] : String(s);
+}
+// The gantry datum in force now: the last status's when it carried one (every Set-Datum, a Reset included, makes a new datum_id, and
+// the view was read at one moment), else the view's. { id, source }, both text, '' when unknown.
+function fdhDatum() {
+  const l = FDH.liveDatum;
+  const v = FDH.view || {};
+  return { id: String((l && l.id) || v.datum_id || ''), source: String((l && l.id ? l.source : v.datum_source) || ''), set: !(l && l.set === false) };
+}
+// True when a record made under the datum `id` is not from the datum in force: the ids differ.
+function fdhOtherDatum(id) { return String(id || '') !== fdhDatum().id; }
+// Whether «برو ببین» must ask first: the record was made under another datum than the one in force, and the two did not both come
+// from the home switches (those are the same physical frame, repeatable, though each Set-Datum makes a new id). With no datum in
+// force (the status says datum_set false: the server keeps the old id) the server refuses the move, so nothing is asked.
+function fdhVisitNeedsConfirm(r) {
+  const now = fdhDatum();
+  if (!r || now.id === '' || !now.set || String(r.datum_id || '') === now.id) return false;
+  return !(String(r.datum_source || '') === 'switch_home' && now.source === 'switch_home');
+}
+// HTML: a UTC time written by the server ("2026-10-21T08:15:30.1234567Z") as date and minutes, or its text.
+function fdhWhen(t) {
+  if (typeof t !== 'string' || !t) return 'نامعلوم';
+  const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})/.exec(t);
+  return m ? `<span class="num">${esc(m[1] + ' ' + m[2])}</span> UTC` : `<span class="num">${esc(t.slice(0, 40))}</span>`;
+}
+// A number the operator typed: Persian and Arabic digits, '٫' and '−' read as the digit, the point and the minus they are. A comma is
+// NOT a decimal point (1,500 would be read as 1.5 by a locale, as 1500 by another): it is refused. Returns the text to send (ASCII,
+// plain decimal), or null when it is not a plain number.
+function fdhParse(text) {
+  let t = String(text === null || text === undefined ? '' : text).trim();
+  t = t.replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/٫/g, '.').replace(/[−–]/g, '-');
+  return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(t) ? t : null;
+}
+
+// --- What is on the page: the view, and the sections drawn from it ---------------------------------------------------------
+// True when d is the cycle view (GET /api/cycle/data and the answer of every writing route): not a machine state, not a refusal.
+function fdhIsView(d) {
+  return !!d && typeof d === 'object' && !Array.isArray(d) && d.file === 'cycle.json'
+    && !!d.cycle && typeof d.cycle === 'object' && !!d.feeders && typeof d.feeders === 'object' && !!d.board && typeof d.board === 'object';
+}
+function fdhMax() { const n = FDH.view && FDH.view.feeders && FDH.view.feeders.feeder_count; return (Number.isInteger(n) && n >= 1 && n <= 200) ? n : 80; }
+function fdhNozzleCount() { const n = FDH.view && FDH.view.nozzle_count; return (Number.isInteger(n) && n >= 1 && n <= 12) ? n : (NOZZLE_COUNT || 8); }
+function fdhFeederMap() { const f = FDH.view && FDH.view.feeders && FDH.view.feeders.feeders; return (f && typeof f === 'object') ? f : {}; }
+function fdhRec(n) { const r = fdhFeederMap()[String(n)]; return (r && typeof r === 'object') ? r : null; }
+const fdhTaught = r => !!r && fdhNum(r.x_mm) !== null && fdhNum(r.y_mm) !== null;
+function fdhKeyNo(k) { return (/^[1-9]\d{0,2}$/.test(k) && Number(k) <= fdhMax()) ? Number(k) : null; }
+function fdhCycle() { return (FDH.view && FDH.view.cycle) || {}; }
+// The feeders the job takes parts from, and how many parts each: from the job list of the Placement tab.
+function fdhJobFeeders() {
+  const m = new Map();
+  (Array.isArray(components) ? components : []).forEach(c => {
+    if (!c || c.skip) return;
+    const f = Number(c.feeder);
+    if (Number.isInteger(f) && f >= 1 && f <= fdhMax()) m.set(f, (m.get(f) || 0) + 1);
+  });
+  return m;
+}
+// The feeders the list shows: the job's, every feeder with a record, the ones added by number, and the selected one.
+function fdhRows() {
+  const set = new Set(fdhJobFeeders().keys());
+  let skipped = 0;
+  for (const k of Object.keys(fdhFeederMap())) { const n = fdhKeyNo(k); if (n === null) skipped++; else set.add(n); }
+  FDH.extra.forEach(n => set.add(n));
+  if (FDH.sel !== null) set.add(FDH.sel);
+  return { list: [...set].sort((a, b) => a - b), skipped };
+}
+
+// Draws html into the element id, unless it already shows exactly that. A value typed and not saved is put back after a draw.
+function fdhPut(id, html) {
+  if (FDH.html[id] === html) return false;
+  const host = document.getElementById(id);
+  if (!host) return false;
+  host.innerHTML = html;
+  FDH.html[id] = html;
+  fdhRestoreDrafts();
+  return true;
+}
+// The fields drawn by the helpers below remember the stored value they show (FDH.orig), and oninput remembers what was typed.
+function fdhDirty(el) {
+  if (!el || !el.id) return;
+  const value = el.type === 'checkbox' ? String(!!el.checked) : String(el.value);
+  if (value === FDH.orig[el.id]) delete FDH.draft[el.id];
+  else FDH.draft[el.id] = { value, orig: FDH.orig[el.id] };
+}
+function fdhRestoreDrafts() {
+  for (const id of Object.keys(FDH.draft)) {
+    const d = FDH.draft[id];
+    if (FDH.orig[id] !== d.orig) { delete FDH.draft[id]; continue; }   // the stored value changed under it: the stored value wins
+    const el = document.getElementById(id);
+    if (!el) continue;
+    if (el.type === 'checkbox') el.checked = d.value === 'true'; else el.value = d.value;
+  }
+}
+function fdhClearDrafts(prefix) { for (const k of Object.keys(FDH.draft)) if (k.startsWith(prefix)) delete FDH.draft[k]; }
+// A number box. It is a TEXT box with the decimal keypad (inputmode), not type="number": a number box gives '' for text it cannot read
+// (a comma, Persian digits under an English browser), and '' is what an empty box gives too, so a typo would vanish without a word.
+// opt.min / opt.max / opt.width: the range the server accepts today is shown as a hint in the title and decides nothing.
+function fdhNumInput(id, orig, opt) {
+  const v = fdhRaw(orig);
+  FDH.orig[id] = v;
+  const o = opt || {};
+  const hint = (fdhNum(o.min) !== null && fdhNum(o.max) !== null) ? ` title="${esc('حدود پذیرفته‌شدهٔ سرور تا امروز: ' + fdhT(o.min) + ' تا ' + fdhT(o.max) + '؛ تصمیم با سرور است.')}"` : '';
+  const width = fdhNum(o.width) !== null ? ` style="width:${esc(String(o.width))}px"` : '';
+  return `<input id="${id}" class="fi num" type="text" inputmode="decimal" dir="ltr" autocomplete="off"${width}${hint} value="${esc(v)}" data-orig="${esc(v)}" oninput="fdhDirty(this)">`;
+}
+function fdhSelectInput(id, orig, options) {
+  FDH.orig[id] = String(orig);
+  // A stored word that is not one of the choices is kept as a choice of its own, so that saving does not change it unasked.
+  const known = options.some(o => o[0] === orig);
+  const opts = (known ? '' : `<option value="${esc(orig)}" selected>${esc(orig)}</option>`) +
+    options.map(([val, label]) => `<option value="${esc(val)}"${val === orig ? ' selected' : ''}>${esc(label)}</option>`).join('');
+  return `<select id="${id}" class="fi" data-orig="${esc(String(orig))}" onchange="fdhDirty(this)">${opts}</select>`;
+}
+function fdhCheckInput(id, orig, label) {
+  FDH.orig[id] = String(!!orig);
+  return `<label class="fdh-check"><input id="${id}" type="checkbox"${orig ? ' checked' : ''} data-orig="${esc(String(!!orig))}" onchange="fdhDirty(this)"> ${esc(label)}</label>`;
+}
+// One form field from a FDH_*_FIELDS row, with its source under it.
+function fdhFieldHtml(f, base) {
+  const cur = f.get(base);
+  let input;
+  if (f.kind === 'bool') return `<div class="field">${fdhCheckInput(f.id, cur, f.label)}</div>`;
+  if (f.kind === 'text') input = fdhSelectInput(f.id, String(cur), f.options);
+  else input = fdhNumInput(f.id, cur, { min: f.min, max: f.max, width: 104 });
+  const s = f.src(base);
+  return `<label class="field"><span class="fl">${esc(f.label)}</span>${input}` + (s === null ? '' : `<span class="note">${esc(fdhSrc(s))}</span>`) + '</label>';
+}
+
+function fdhChips(rec) {
+  const out = [];
+  const taught = fdhTaught(rec);
+  out.push(taught ? fdhTag('جایش ثبت شده', 'ok') : fdhTag('جایش ثبت نشده', 'warn'));
+  out.push(rec && fdhNum(rec.pick_depth_mm) !== null ? fdhTag('عمق معلوم', 'ok') : fdhTag('عمق نامعلوم', 'warn'));
+  const kind = rec ? rec.kind : 'unknown';
+  out.push(kind === 'pneumatic' ? fdhTag('پنوماتیک', 'ok') : (kind === 'unknown' || kind === undefined ? fdhTag('نوع نامعلوم', 'warn') : fdhTag('نوع ناشناخته: ' + String(kind), 'warn')));
+  if (rec && rec.enabled === false) out.push(fdhTag('غیرفعال', 'dim'));
+  if (taught && fdhOtherDatum(rec.datum_id)) out.push(fdhTag('با مرجع دیگری ثبت شده', 'warn'));
+  return out.join(' ');
+}
+
+function fdhRenderSummary() {
+  const v = FDH.view;
+  const badge = document.getElementById('fdhBadge');
+  if (!v) {
+    if (badge) badge.textContent = 'هنوز خوانده نشده';
+    fdhPut('fdhSummary', '');
+    fdhPut('fdhFiles', '');
+    return;
+  }
+  const job = fdhJobFeeders();
+  let jobKnown = 0;
+  job.forEach((n, f) => { const r = fdhRec(f); if (fdhTaught(r) && fdhNum(r.pick_depth_mm) !== null) jobKnown++; });
+  const taught = Object.keys(fdhFeederMap()).filter(k => fdhKeyNo(k) !== null && fdhTaught(fdhRec(k))).length;
+  const c = fdhCycle();
+  const pts = fdhArr(c.board && c.board.points).length;
+  const tips = Object.keys(c.tips && typeof c.tips === 'object' ? c.tips : {}).length;
+  const tile = (label, value) => `<div class="stat"><span class="fl">${esc(label)}</span><b class="fa">${value}</b></div>`;
+  const ref = Number.isInteger(c.ref_nozzle) ? c.ref_nozzle : 1;
+  const zSrc = v.z_timing_in_use && v.z_timing_in_use.source;
+  const problems = [v.problem, v.feeders && v.feeders.problem].filter(p => typeof p === 'string' && p !== '');
+  if (badge) badge.textContent = problems.length ? 'فایلی خوانده نمی‌شود' : 'خوانده شد';
+  fdhPut('fdhSummary',
+    tile('فیدرهای کار فعلی', job.size ? fdhN(job.size) : '—') +
+    tile('از آن‌ها جا و عمق معلوم', job.size ? fdhN(jobKnown) + ' از ' + fdhN(job.size) : '—') +
+    tile('همهٔ فیدرهای دارای جا', fdhN(taught)) +
+    tile('نقطه‌های سطح برد', fdhN(pts)) +
+    tile('نازل‌های دارای اختلاف نوک', fdhN(tips + 1) + ' از ' + fdhN(fdhNozzleCount()) + ' (با مرجع ' + faNum(ref) + ')') +
+    tile('محل دورریز', c.reject && typeof c.reject === 'object' ? 'ثبت شده' : 'ثبت نشده') +
+    tile('مدل زمان Z', esc(fdhSrc(zSrc))) +
+    tile('مرجع گانتری', fdhDatum().id ? '<span class="num">' + esc(fdhDatum().id) + '</span>' : 'ندارد'));
+  // The two files' states. A file the server cannot read is never replaced by it, so the lists below show the defaults then.
+  let notes = '';
+  if (v.problem) notes += `<div class="fdh-bad">فایل چرخه (cycle.json) خوانده نمی‌شود و این سرور آن را جایگزین نمی‌کند، پس هر چه در کارت می‌بینید مقدار اولیه است نه محتوای فایل، و هیچ نوشتنی در آن قبول نمی‌شود: <span class="num">${esc(v.problem)}</span></div>`;
+  if (v.feeders && v.feeders.problem) notes += `<div class="fdh-bad">فایل فیدرها (feeders.json) خوانده نمی‌شود و جایگزین نمی‌شود: فهرست خالی یعنی فایل خوانده نشد، نه اینکه فیدری ثبت نشده باشد. <span class="num">${esc(v.feeders.problem)}</span></div>`;
+  const lp = v.load_problems || {};
+  if (lp.cycle) notes += `<div class="fdh-warn">هنگام روشن شدن سرور فایل چرخه خوانده نشد و مدل زمان Z داخلی (فرضی) به کار رفت: <span class="num">${esc(lp.cycle)}</span></div>`;
+  if (lp.feeders) notes += `<div class="fdh-warn">هنگام روشن شدن سرور فایل فیدرها خوانده نشد: <span class="num">${esc(lp.feeders)}</span></div>`;
+  if (v.exists === false && !v.problem) notes += '<div>فایل چرخه (cycle.json) هنوز ساخته نشده است؛ مقدارهای اولیه نشان داده می‌شود و با اولین ثبت فایل ساخته می‌شود.</div>';
+  if (v.feeders && v.feeders.exists === false && !v.feeders.problem) notes += '<div>فایل فیدرها (feeders.json) هنوز ساخته نشده است؛ با اولین ثبت ساخته می‌شود.</div>';
+  fdhPut('fdhFiles', notes);
+}
+
+function fdhRenderFeeders() {
+  if (!FDH.view) { fdhPut('fdhFeederList', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const job = fdhJobFeeders();
+  FDH.jobKey = [...job.entries()].sort((a, b) => a[0] - b[0]).map(e => e[0] + ':' + e[1]).join(',');
+  const { list, skipped } = fdhRows();
+  const rows = list.map(n => {
+    const r = fdhRec(n);
+    const parts = job.get(n);
+    const sel = FDH.sel === n;
+    return `<tr class="${sel ? 'fdh-sel' : ''}${parts ? ' fdh-job' : ''}"><td>F<span class="num">${n}</span></td><td><div class="fdh-chips">${fdhChips(r)}</div></td>` +
+      `<td>${r && fdhTaught(r) ? fdhN(r.x_mm) : '—'}</td><td>${r && fdhTaught(r) ? fdhN(r.y_mm) : '—'}</td>` +
+      `<td>${r && fdhNum(r.pick_depth_mm) !== null ? fdhN(r.pick_depth_mm) : '—'}</td>` +
+      `<td>${parts ? fdhN(parts) + ' قطعه' : '—'}</td>` +
+      `<td><button class="btn btn-xs" aria-pressed="${sel}" onclick="fdhSelect(${n})">${sel ? 'انتخاب‌شده' : 'انتخاب'}</button></td></tr>`;
+  }).join('');
+  const more = skipped ? `<div class="note fdh-warn">${esc(faNum(skipped))} رکورد در فایل فیدرها شمارهٔ نامعتبر دارد و نشان داده نمی‌شود.</div>` : '';
+  const empty = '<div class="note">هنوز فیدری در فهرست نیست: کار فعلی فیدری ندارد و چیزی برای فیدری ثبت نشده است. شمارهٔ فیدر را بالا اضافه کنید.</div>';
+  fdhPut('fdhFeederList', (list.length ? '<div class="tbl-host"><table><thead><tr><th>فیدر</th><th>وضعیت</th><th>X (mm)</th><th>Y (mm)</th><th>عمق برداشت (mm)</th><th>در کار فعلی</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>' : empty) + more);
+}
+
+function fdhRenderDetail() {
+  if (!FDH.view) { fdhPut('fdhDetail', ''); return; }
+  const f = FDH.sel;
+  if (f === null) { fdhPut('fdhDetail', '<div class="note">یک فیدر را از فهرست انتخاب کنید تا جای جیب، عمق برداشت و تنظیم‌هایش دیده و ثبت شود.</div>'); return; }
+  const rec = fdhRec(f);
+  const d = Object.assign({}, FDH_DEFAULT_REC, rec || {});
+  const c = fdhCycle();
+  const ref = Number.isInteger(c.ref_nozzle) ? c.ref_nozzle : 1;
+  const taught = fdhTaught(rec);
+  const parts = fdhJobFeeders().get(f);
+  const pos = taught
+    ? `<b>X ${fdhN(rec.x_mm)} · Y ${fdhN(rec.y_mm)} mm</b><span class="note">${esc(fdhSrc(rec.xy_source))} · مرجع <span class="num">${fdhS(rec.datum_id)}</span> (${esc(fdhDatumFa(rec.datum_source))}) · ${fdhWhen(rec.taught_at)}</span>`
+    : '<b class="fdh-pending">ثبت نشده</b><span class="note">دوربین بالا را وسط جیب ببرید و «ثبت جای فیدر» را بزنید.</span>';
+  const hasDepth = rec && fdhNum(rec.pick_depth_mm) !== null;
+  const depth = hasDepth
+    ? `<b>${fdhN(rec.pick_depth_mm)} mm</b><span class="note">برای نازل مرجع ${esc(faNum(ref))}، زیر خانه؛ ثبت‌شده با نازل ${fdhN(rec.depth_nozzle)} با اختلاف نوک ${fdhN(rec.depth_delta_mm)} mm · ${esc(fdhSrc(rec.depth_source))} · ${fdhWhen(rec.depth_at)}</span>`
+    : '<b class="fdh-pending">نامعلوم</b><span class="note">نازل کاری را روی قطعهٔ همین فیدر پایین بیاورید و «ثبت عمق برداشت» را بزنید.</span>';
+  const fields = FDH_FEEDER_FIELDS.map(x => fdhFieldHtml(x, d)).join('');
+  fdhPut('fdhDetail',
+    `<div class="fdh-panel"><span class="sub-title">فیدر F<span class="num">${f}</span> ${parts ? '· ' + fdhN(parts) + ' قطعهٔ کار فعلی از آن برداشته می‌شود' : '· کار فعلی از آن برنمی‌دارد'}</span>` +
+    `<div class="fdh-chips">${fdhChips(rec)}</div>` +
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">جای فیدر (مرکز دوربین بالا، مختصات گانتری)</span>${pos}</div>` +
+    `<div class="fdh-fact"><span class="fl">عمق برداشت (فرمان‌داده‌شده، نه اندازه‌گیری)</span>${depth}</div></div>` +
+    '<div class="toolbar"><button class="btn btn-primary" onclick="fdhTeach()">ثبت جای فیدر</button>' +
+    '<button class="btn btn-primary" onclick="fdhDepth()">ثبت عمق برداشت</button>' +
+    '<button data-motion class="btn" onclick="fdhVisit()">برو ببین</button></div>' +
+    '<div class="note">«ثبت جای فیدر» فقط شمارندهٔ فعلی گانتری را از کنترلر می‌خواند و برای این فیدر می‌نویسد؛ چیزی را حرکت نمی‌دهد. «ثبت عمق برداشت» عمقی را می‌نویسد که الان به نازل کاری فرمان داده شده، با اختلاف نوک آن نسبت به نازل مرجع؛ سرور فقط بررسی می‌کند که نازل، به حساب خودش، نزدیک‌تر از یک میلی‌متر به جیب باشد و نمی‌بیند که نوک روی قطعه است. «برو ببین» دوربین بالا را روی جیب ثبت‌شده می‌برد.</div>' +
+    '<div class="warn-note">⚠ «برو ببین» گانتری را حرکت می‌دهد، با همان بررسی‌های هر حرکت دیگر گانتری، و رسیدنش را فقط شمارندهٔ کنترلر نشان می‌دهد. ' + esc(FDH_RESIDUALS_FA) + '</div>' +
+    `<div class="row">${fields}</div>` +
+    '<div class="toolbar"><button class="btn" onclick="fdhFeederSave()">ذخیرهٔ تنظیم‌های فیدر</button></div>' +
+    '<div class="note">این شش مقدار فقط ذخیره می‌شوند؛ هنوز هیچ کدی آن‌ها را به کار نمی‌برد. فقط مقدارهایی ثبت می‌شوند که تغییر داده باشید، تا منبع بقیه (فرضی یا قدیمی) به ناحق «از شما» نشود.</div></div>');
+}
+
+function fdhRenderBoard() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhBoard', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const c = fdhCycle();
+  const pts = fdhArr(c.board && c.board.points);
+  const sf = (v.board && v.board.surface) || {};
+  const used = fdhNum(sf.used) !== null ? sf.used : 0;
+  let verdict;
+  if (!pts.length) verdict = 'هنوز نقطه‌ای ثبت نشده است.';
+  else if (!sf.problem) verdict = 'سطح ساخته می‌شود، از ' + faNum(used) + ' نقطه.';
+  else if (sf.problem === 'board_points_insufficient') verdict = 'سطح ساخته نمی‌شود: دست‌کم سه نقطهٔ لمس با نوک معلوم لازم است و ' + faNum(used) + ' نقطه دارد.';
+  else if (sf.problem === 'board_degenerate') verdict = 'سطح ساخته نمی‌شود: نقطه‌های لمس روی یک خط‌اند. از جای دیگری از برد هم لمس کنید.';
+  else verdict = 'سطح ساخته نمی‌شود (کد ' + String(sf.problem) + ').';
+  let extra = '';
+  if (fdhNum(sf.untipped) > 0) extra += `<div class="note fdh-warn">${esc(faNum(sf.untipped))} نقطه کنار گذاشته شد، چون نوک نازلشان معلوم نیست؛ اختلاف نوک آن نازل‌ها را بگیرید.</div>`;
+  if (fdhNum(sf.datum_mismatch) > 0) extra += `<div class="note fdh-warn">${esc(faNum(sf.datum_mismatch))} نقطه با مرجع گانتری دیگری گرفته شده و با این حال در سطح به کار رفته است؛ نشان داده می‌شود، رد نمی‌شود.</div>`;
+  const rows = pts.map((p, i) => {
+    const same = !fdhOtherDatum(p.datum_id);
+    return `<tr><td><span class="num">${i + 1}</span></td><td>${fdhN(p.nozzle)}</td><td>${fdhN(p.x_mm)}</td><td>${fdhN(p.y_mm)}</td><td>${fdhN(p.depth_mm)}</td>` +
+      `<td>${p.job ? '<span class="num">' + esc(p.job) + '</span>' : '—'}</td><td>${same ? '' : fdhTag('مرجع دیگر', 'warn') + ' '}<span class="num">${fdhS(p.datum_id)}</span></td>` +
+      `<td>${fdhWhen(p.at)}</td><td>${p.offset_measured === true ? fdhTag('آفست اندازه‌گیری‌شده', 'ok') : fdhTag('آفست اندازه‌گیری نشده', 'warn')}</td></tr>`;
+  }).join('');
+  fdhPut('fdhBoard',
+    '<div class="fdh-facts">' +
+    `<div class="fdh-fact"><span class="fl">نقطه‌های لمس</span><b>${fdhN(pts.length)} از ${fdhN(200)}</b></div>` +
+    `<div class="fdh-fact"><span class="fl">سطح برد</span><b class="fa">${esc(verdict)}</b></div>` +
+    `<div class="fdh-fact"><span class="fl">حاشیهٔ بیرون از ناحیهٔ لمس‌شده</span><b>${fdhN(c.board && c.board.margin_mm, 'mm')}</b></div></div>` + extra +
+    (pts.length ? '<div class="tbl-host"><table><thead><tr><th>#</th><th>نازل</th><th>X (mm)</th><th>Y (mm)</th><th>عمق (mm)</th><th>کار</th><th>مرجع</th><th>زمان</th><th>آفست نازل</th></tr></thead><tbody>' + rows + '</tbody></table></div>' : ''));
+}
+
+function fdhRenderTips() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhTips', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const c = fdhCycle();
+  const ref = Number.isInteger(c.ref_nozzle) ? c.ref_nozzle : 1;
+  const tips = (c.tips && typeof c.tips === 'object') ? c.tips : {};
+  let rows = '';
+  for (let n = 1; n <= fdhNozzleCount(); n++) {
+    const t = tips[String(n)];
+    if (n === ref) {
+      rows += `<tr><td><span class="num">${n}</span></td><td>${fdhTag('نازل مرجع', 'ok')} ${fdhN(0)} mm</td><td>صفر به تعریف</td><td></td></tr>`;
+      continue;
+    }
+    const has = t && typeof t === 'object' && fdhNum(t.delta_mm) !== null;
+    rows += `<tr><td><span class="num">${n}</span></td><td>${has ? fdhN(t.delta_mm) + ' mm' : fdhTag('ثبت نشده', 'warn')}</td><td>${has ? esc(fdhSrc(t.source)) : '—'}</td>` +
+      `<td><button class="btn btn-xs" onclick="fdhTip(${n},'bottom_focus')">از فوکوس دوربین پایین</button> <button class="btn btn-xs" onclick="fdhTip(${n},'touch')">از لمس برد</button></td></tr>`;
+  }
+  fdhPut('fdhTips', '<div class="tbl-host"><table><thead><tr><th>نازل</th><th>اختلاف نوک</th><th>منبع</th><th>گرفتن</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
+    '<div class="note">«از لمس برد» به دو نقطهٔ لمس نیاز دارد: همین نازل و نازل مرجع، هر دو در یک جای برد (تا یک میلی‌متر). «از فوکوس دوربین پایین» به فوکوس اندازه‌گیری‌شدهٔ هر دو نازل نیاز دارد. این دکمه‌ها چیزی را حرکت نمی‌دهند.</div>');
+}
+
+function fdhRenderPackages() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhPackages', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const pk = (fdhCycle().packages && typeof fdhCycle().packages === 'object') ? fdhCycle().packages : {};
+  const names = Object.keys(pk).filter(k => FDH_PKG_NAME.test(k));
+  const rows = names.map(name => {
+    const p = pk[name] || {};
+    const srcTag = p.source === 'measured' ? fdhTag('اندازه‌گیری‌شده', 'ok') : (p.source === 'nominal' ? fdhTag('اسمی', 'warn') : fdhTag(fdhSrc(p.source), 'dim'));
+    return `<tr><td><span class="num">${esc(name)}</span></td><td>${fdhN(p.thickness_mm)} mm</td><td>${srcTag}</td>` +
+      `<td>${fdhNumInput('fdhPkg_' + name, p.thickness_mm, { min: 0.01, max: 5, width: 96 })}</td>` +
+      `<td><button class="btn btn-xs" onclick="fdhPackageSet('${name}')">ثبت اندازهٔ من</button></td></tr>`;
+  }).join('');
+  fdhPut('fdhPackages', '<div class="tbl-host"><table><thead><tr><th>بسته</th><th>ضخامت فعلی</th><th>منبع</th><th>ضخامت اندازه‌گیری‌شده (mm)</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>');
+}
+
+function fdhRenderReject() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhReject', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const c = fdhCycle();
+  const rj = (c.reject && typeof c.reject === 'object') ? c.reject : null;
+  const drop = rj ? rj.drop_depth_mm : null;
+  const pos = rj
+    ? `<b>X ${fdhN(rj.x_mm)} · Y ${fdhN(rj.y_mm)} mm</b><span class="note">مرجع <span class="num">${fdhS(rj.datum_id)}</span> (${esc(fdhDatumFa(rj.datum_source))}) · ${fdhWhen(rj.at)}` +
+      (fdhOtherDatum(rj.datum_id) ? ' ' + fdhTag('با مرجع دیگری ثبت شده', 'warn') : '') + '</span>'
+    : '<b class="fdh-pending">ثبت نشده</b><span class="note">تا ثبت نشود قطعه‌ای را نمی‌شود دور ریخت.</span>';
+  const dropHtml = fdhNum(drop) !== null ? `<b>${fdhN(drop)} mm</b><span class="note">زیر خانه (فرمان‌داده‌شده)</span>` : '<b class="fdh-pending">ثبت نشده</b>';
+  const max = fdhNum(v.z_max_down_mm) !== null ? v.z_max_down_mm : 42;
+  fdhPut('fdhReject',
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">مرکز ظرف دورریز (دوربین بالا، مختصات گانتری)</span>${pos}</div>` +
+    `<div class="fdh-fact"><span class="fl">عمق رها کردن</span>${dropHtml}</div></div>` +
+    '<div class="toolbar"><button class="btn btn-primary" onclick="fdhRejectSet()">ثبت محل دورریز</button></div>' +
+    '<div class="row"><label class="field"><span class="fl">عمق رها کردن (mm زیر خانه)</span>' + fdhNumInput('fdhDrop', drop, { min: 0.01, max: max, width: 104 }) + '</label>' +
+    '<button class="btn" onclick="fdhDropDepth()">ثبت عمق رها کردن</button></div>' +
+    '<div class="note">عمق رها کردن فقط بعد از ثبت محل دورریز پذیرفته می‌شود. هیچ‌چیز نمی‌بیند که ظرفی زیر آن نقطه هست.</div>');
+}
+
+function fdhRenderZTiming() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhZTiming', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const z = v.z_timing_in_use || {};
+  const measured = z.source === 'measured';
+  const srcTag = measured ? fdhTag('اندازه‌گیری‌شده (به گفتهٔ شما)', 'ok') : (z.source === 'assumed' ? fdhTag('فرضی، اندازه‌گیری نشده', 'warn') : fdhTag(fdhSrc(z.source), 'dim'));
+  fdhPut('fdhZTiming',
+    `<div class="fdh-facts"><div class="fdh-fact"><span class="fl">زمان ثابت هر حرکت Z</span><b>${fdhN(z.base_ms, 'ms')}</b></div>` +
+    `<div class="fdh-fact"><span class="fl">زمان به‌ازای هر میلی‌متر</span><b>${fdhN(z.ms_per_mm, 'ms')}</b></div>` +
+    `<div class="fdh-fact"><span class="fl">منبع مدل در حال استفاده</span><div class="fdh-chips">${srcTag}</div></div></div>` +
+    '<div class="note">سرور از این مدل حساب می‌کند هر نازل کی «رسیده» است، و بر همان پایه اجازهٔ حرکت گانتری و ثبت عمق را می‌دهد؛ چون بردها هیچ حرکتی را تأیید نمی‌کنند، خودِ مدل یک باور است. عددی کمتر از واقعیت نازلی را زودتر از وقتش بالا حساب می‌کند. «اندازه‌گیری زمان Z» در زبانهٔ «هد و نازل‌ها» عددی را ذخیره نمی‌کند؛ اینجا عددهایی را می‌گذارید که خودتان از آن نتیجه گرفته‌اید، و سرور آن‌ها را «اندازه‌گیری‌شده» می‌نویسد بدون اینکه بتواند درستی‌شان را بسنجد.</div>' +
+    '<div class="row"><label class="field"><span class="fl">زمان ثابت (ms)</span>' + fdhNumInput('fdhZBase', z.base_ms, { min: 0, max: 5000, width: 104 }) + '</label>' +
+    '<label class="field"><span class="fl">ms به‌ازای هر میلی‌متر</span>' + fdhNumInput('fdhZPer', z.ms_per_mm, { min: 1, max: 1000, width: 104 }) + '</label>' +
+    '<button class="btn btn-warn" onclick="fdhZTimingSet()">ثبت عددهای اندازه‌گیری‌شده</button></div>');
+}
+
+function fdhRenderSettings() {
+  const v = FDH.view;
+  if (!v) { fdhPut('fdhSettings', '<div class="note">هنوز از سرور خوانده نشده است.</div>'); return; }
+  const c = fdhCycle();
+  const fields = FDH_SETTING_FIELDS.map(x => fdhFieldHtml(x, c)).join('');
+  fdhPut('fdhSettings',
+    `<div class="row">${fields}</div>` +
+    '<div class="note">دمیدن (blow) خاموش است و روشن نمی‌شود، چون جهت شیر دمنده هنوز ثابت نشده؛ فقط زمانش ذخیره می‌شود. فقط مقدارهایی که تغییر داده باشید ثبت می‌شوند.</div>' +
+    '<div class="toolbar"><button class="btn" onclick="fdhSettingsSave()">ذخیرهٔ ارتفاع‌ها و مکث‌ها</button></div>');
+}
+
+function fdhRenderNozzle() {
+  const sel = document.getElementById('fdhNozzle');
+  if (!sel) return;
+  const n = fdhNozzleCount();
+  if (FDH.nozzle > n || FDH.nozzle < 1) FDH.nozzle = 1;
+  let html = '';
+  for (let i = 1; i <= n; i++) html += `<option value="${i}"${i === FDH.nozzle ? ' selected' : ''}>${i}</option>`;
+  if (fdhPut('fdhNozzle', html)) sel.value = String(FDH.nozzle);
+}
+
+// Everything the view shows. Each section is drawn only if its text changed.
+function fdhRender() {
+  fdhRenderSummary();
+  fdhRenderNozzle();
+  fdhRenderFeeders();
+  fdhRenderDetail();
+  fdhRenderBoard();
+  fdhRenderTips();
+  fdhRenderPackages();
+  fdhRenderReject();
+  fdhRenderZTiming();
+  fdhRenderSettings();
+}
+
+// The readouts that follow the machine's status (updateUI, once a second while the page polls) and the Z step. They touch no field the
+// operator can type into. s is a machine state, or anything (null, a refusal's state) the page does not know yet.
+function fdhRenderLive(s, force) {
+  if (!document.getElementById('fdhZRead')) return;
+  s = (s && typeof s === 'object') ? s : {};
+  const n = FDH.nozzle;
+  const ppm = fdhNum((s.z_cfg || {}).z_pulses_per_mm) || 100;
+  const unhomed = (Array.isArray(s.z_unhomed) ? s.z_unhomed : (fdhNum(s.z_unhomed) !== null ? [s.z_unhomed] : [])).map(Number);
+  const bz = fdhArr((s.z_belief || {}).nozzles).find(r => r && Number(r.nozzle) === n);
+  let z;
+  if (s.z_homed !== true || unhomed.includes(n)) z = `ارتفاع نازل ${faNum(n)} معلوم نیست، چون Home نشده است. اول «⟲ ریست» یا «⌂ ریست هد» را بزنید.`;
+  else {
+    // The height is z_heights', which every machine state carries fresh (the answer of a Z jog included). z_belief is attached to the
+    // state only by /api/status, so in the answer of a jog it is the PREVIOUS status's: it gives the height only when z_heights has none,
+    // and its busy time and held flag are said to be as of the last status.
+    const fresh = fdhNum((s.z_heights || {})['z_' + n]);
+    const steps = fresh !== null ? fresh : (bz ? bz.cmd_steps : null);
+    const mm = fdhNum(steps) === null ? null : steps / ppm;
+    z = mm === null ? `ارتفاع نازل ${faNum(n)} در وضعیت نیست.` : `نازل ${faNum(n)}: ${fdhT(mm, 'mm')} زیر خانه؛ این همان چیزی است که به نازل فرمان داده شده، نه اندازه‌گیری.`;
+    if (bz && fdhNum(bz.busy_ms_left) > 0) z += ` در آخرین وضعیت هنوز در حرکت بود (حدود ${fdhT(bz.busy_ms_left, 'ms')}).`;
+    if (bz && bz.held) z += ' فرمان بالا بردنش به برد نرسیده است (آخرین وضعیت).';
+  }
+  const xy = (fdhNum(s.x) !== null && fdhNum(s.y) !== null)
+    ? `شمارندهٔ گانتری در آخرین وضعیت: X ${fdhT(s.x)}، Y ${fdhT(s.y)} mm. «ثبت جای فیدر» و «ثبت نقطهٔ سطح برد» خودشان دوباره از کنترلر می‌خوانند.`
+    : 'شمارندهٔ گانتری در وضعیت نیست.';
+  const step = FDH_Z_STEPS.includes(zStepMm)
+    ? `${fdhT(zStepMm, 'mm')}`
+    : null;
+  const stepNote = step === null ? `گام Z الان ${fdhT(zStepMm, 'mm')} است؛ برای ▲ و ▼ این کارت یکی از ۱، ۰٫۱ یا ۰٫۰۵ را بزنید.` : '';
+  const job = [...fdhJobFeeders().entries()].sort((a, b) => a[0] - b[0]).map(e => e[0] + ':' + e[1]).join(',');
+  const key = [n, zStepMm, z, xy, stepNote].join('|');
+  if (force || key !== FDH.live) {
+    FDH.live = key;
+    const set = (id, text) => { const e = document.getElementById(id); if (e) e.textContent = text; };
+    set('fdhZRead', z + (stepNote ? ' ' + stepNote : ''));
+    set('fdhXyRead', xy);
+    set('fdhZUpBtn', '▲ بالا' + (step ? ' ' + step : ''));
+    set('fdhZDownBtn', '▼ پایین' + (step ? ' ' + step : ''));
+  }
+  // A new datum (every Set-Datum makes one: a Reset, a datum route, the mark) changes which records the chips call «taught under
+  // another datum», and it must not wait for the next read of the files.
+  const dNow = (s.datum_id !== undefined && s.datum_id !== null && String(s.datum_id) !== '') ? { id: String(s.datum_id), source: String(s.datum_source || ''), set: s.datum_set !== false } : null;
+  const dChanged = !!dNow && (!FDH.liveDatum || FDH.liveDatum.id !== dNow.id || FDH.liveDatum.source !== dNow.source);
+  if (dNow) FDH.liveDatum = dNow;
+  if (FDH.view && dChanged) { fdhRenderSummary(); fdhRenderFeeders(); fdhRenderDetail(); fdhRenderBoard(); fdhRenderReject(); }
+  // A job that changed its feeders (the Placement tab) changes the list.
+  else if (FDH.view && currentActiveTab === 'feeders' && job !== FDH.jobKey) { fdhRenderFeeders(); fdhRenderSummary(); fdhRenderDetail(); }
+}
+
+// --- Reading and writing ----------------------------------------------------------------------------------------------------
+function fdhSay(text, kind) {
+  FDH.out = String(text);
+  const el = document.getElementById('fdhOut');
+  if (!el) return;
+  el.textContent = FDH.out;
+  el.className = 'note fdh-out' + (kind ? ' fdh-' + kind : '');
+}
+function fdhBusyUi() {
+  const card = document.getElementById('fdhCard');
+  if (card) card.setAttribute('aria-busy', String(FDH.busy));
+}
+// The tab opened.
+function fdhShown() {
+  // The Z step is one value for the page: mark it on both rows, whatever the Heads tab set before this tab opened.
+  markChips('#zStepChips [data-v]', zStepMm);
+  markChips('#fdhZChips [data-v]', zStepMm);
+  fdhRenderNozzle();
+  fdhRenderLive(machineState, true);
+  fdhRender();
+  fdhLoad();
+}
+// The reload button. Refused while a write is in flight: a read issued then could be answered before the write and put an older
+// view on the page than the write's own answer.
+function fdhReload() {
+  if (FDH.busy) { fdhSay(FDH_WAIT_FA, 'warn'); return Promise.resolve(null); }
+  return fdhLoad(true);
+}
+// GET /api/cycle/data. One read in flight: a second call gets the same promise (a repeated tab switch asks nothing more).
+// STOP and Disarm abort it; the card then says so. Never rejects.
+function fdhLoad(force) {
+  if (FDH.loading && !force) return FDH.loading;
+  const seq = ++FDH.seq;
+  const p = (async () => {
+    try {
+      const d = await serverFetch('/api/cycle/data', { method: 'GET' }, jsonOr(() => null));
+      if (seq !== FDH.seq) return FDH.view;
+      if (!fdhIsView(d)) {
+        fdhSay('جواب سرور برای «داده‌های چرخه» خوانده نشد (چیزی که برگشت از داده‌های چرخه نیست)؛ مقدارهای نشان‌داده‌شده همان است که پیش‌تر خوانده شده بود و ممکن است کهنه باشد. نسخهٔ سرور را با این صفحه بررسی کنید.', 'bad');
+        return null;
+      }
+      FDH.view = d;
+      FDH.readAt = new Date().toLocaleTimeString();
+      const at = document.getElementById('fdhReadAt');
+      if (at) at.textContent = 'آخرین خواندن از سرور: ' + FDH.readAt;
+      fdhRender();
+      return d;
+    } catch (e) {
+      if (seq === FDH.seq) fdhSay('خواندن داده‌های چرخه از سرور انجام نشد (توقف، قطع شبکه یا زمان). مقدارهای نشان‌داده‌شده ممکن است کهنه باشند؛ «خواندن دوباره از سرور» را بزنید.', 'bad');
+      return null;
+    } finally {
+      if (FDH.loading === p) FDH.loading = null;
+    }
+  })();
+  FDH.loading = p;
+  return p;
+}
+
+// One request that writes, and what its answer means: a refusal (the machine state plus error and code) is shown in Persian under its
+// code and nothing changes here; the cycle view with success is taken as the new truth and describe(view) says what was done; an
+// answer that is neither, or none at all, leaves the card unsure whether the write was made, so the files are read again.
+// texts, when given, replaces the sentences for a lost answer and for one not understood (texts.lost, texts.unknown, texts.log): a
+// request that may have MOVED something (the visit) says so there, and says what to do, instead of speaking of files.
+// Not started while a write or a read of the card is in flight. Returns { ok, why, code, error, view }.
+async function fdhCall(path, describe, texts) {
+  if (FDH.busy || FDH.loading) { fdhSay(FDH_WAIT_FA, 'warn'); return { ok: false, why: 'busy' }; }
+  const tx = texts || {};
+  FDH.busy = true;
+  fdhBusyUi();
+  try {
+    let d = null;
+    try {
+      d = await serverFetch(path, { method: 'POST' }, jsonOr(() => null));
+    } catch (e) {
+      fdhSay(tx.lost || 'جواب سرور نرسید (توقف، قطع شبکه یا زمان). ممکن است درخواست انجام شده باشد؛ فایل‌ها دوباره خوانده می‌شوند و همان را نشان می‌دهند.', 'bad');
+      logAction(tx.log || 'فیدرها و ارتفاع‌ها: جواب سرور نرسید؛ فایل‌ها دوباره خوانده می‌شوند.');
+      await fdhLoad(true);
+      return { ok: false, why: 'lost' };
+    }
+    if (d && typeof d === 'object' && typeof d.error === 'string') {
+      const fa = translateRefusal(d.error, d.code);
+      fdhSay(fa, 'bad');
+      showToast(fa);
+      logAction('⚠️ خطا: ' + d.error);
+      if (typeof d.armed === 'boolean') { try { updateUI(d); } catch (e) {} }   // a refusal answers the machine state
+      return { ok: false, why: 'refused', code: d.code || '', error: d.error };
+    }
+    if (d && typeof d === 'object' && d.success === true && fdhIsView(d)) {
+      FDH.seq++;   // a read issued before this answer is older than it, and must not replace it when it comes
+      FDH.view = d;
+      FDH.readAt = new Date().toLocaleTimeString();
+      const at = document.getElementById('fdhReadAt');
+      if (at) at.textContent = 'آخرین پاسخ سرور: ' + FDH.readAt;
+      fdhRender();
+      let fa = 'انجام شد.';
+      try { fa = describe(d); } catch (e) { fa = 'انجام شد.'; }
+      fdhSay(fa + (typeof d.message === 'string' && d.message ? '\n(' + d.message + ')' : ''), 'ok');
+      logAction('فیدرها و ارتفاع‌ها: ' + fa);
+      return { ok: true, view: d };
+    }
+    fdhSay(tx.unknown || 'جواب سرور خوانده نشد یا از نوع انتظار نبود؛ نمی‌دانیم درخواست انجام شده یا نه. فایل‌ها دوباره خوانده می‌شوند و همان را نشان می‌دهند.', 'bad');
+    logAction(tx.log || 'فیدرها و ارتفاع‌ها: جواب سرور خوانده نشد؛ فایل‌ها دوباره خوانده می‌شوند.');
+    await fdhLoad(true);
+    return { ok: false, why: 'garbage' };
+  } finally {
+    FDH.busy = false;
+    fdhBusyUi();
+  }
+}
+
+// --- The list ------------------------------------------------------------------------------------------------------------------
+function fdhSelect(n) {
+  n = Number(n);
+  if (!Number.isInteger(n) || n < 1 || n > fdhMax()) return false;
+  if (FDH.sel !== n) { fdhClearDrafts('fdhF'); FDH.sel = n; }
+  fdhRenderFeeders();
+  fdhRenderDetail();
+  return true;
+}
+function fdhAdd() {
+  const el = document.getElementById('fdhAddNo');
+  const t = fdhParse(el ? el.value : '');
+  const n = t === null ? NaN : Number(t);
+  if (!Number.isInteger(n) || n < 1 || n > fdhMax()) { fdhSay(`شمارهٔ فیدر باید عدد صحیح از ۱ تا ${faNum(fdhMax())} باشد.`, 'warn'); return false; }
+  FDH.extra.add(n);
+  if (el) el.value = '';
+  return fdhSelect(n);
+}
+function fdhPickNozzle(v) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > fdhNozzleCount()) return;
+  FDH.nozzle = n;
+  fdhRenderLive(machineState, true);
+}
+function fdhNeedFeeder() {
+  if (FDH.sel === null) { fdhSay('اول یک فیدر را از فهرست انتخاب کنید.', 'warn'); return null; }
+  return FDH.sel;
+}
+
+// --- The nozzle: the page's own Z routes ----------------------------------------------------------------------------------------
+// ▲ ▼ by the Z step, through jogNozZ (the Heads tab's route, /api/head/z). dir > 0 is DOWN, toward a part or a board; dir < 0 is UP.
+// Only DOWN is held back by this card, and only by the page's own knowledge: while a 0201 plan runs, while a request of this card is
+// unanswered, while a «برو ببین» is pending (its request sent and the wait not over: the gantry may be moving, or about to, and the
+// status may still read idle before a move has begun), and unless the Z step is one of this card's three (1, 0.1, 0.05 mm). UP is
+// the safe direction and is never held back here: it goes whenever the Heads tab's own ▲ would. The server's gates (armed, head
+// reachable, STOP, gantry moving) apply as they do for the Heads tab; its Z-down gate reads the axes' idle flag alone, so this
+// guard is a second layer and not the first (docs/SAFETY-RESIDUALS.md, 2026-10-22, step 16 review).
+// ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) is
+// undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+async function fdhJog(dir) {
+  if (dir > 0) {
+    if (VCAL.busy) { showToast(VCAL_RUNNING_FA); fdhSay(VCAL_RUNNING_FA, 'bad'); return false; }
+    if (FDH.visiting) {
+      const t = '«برو ببین» هنوز تمام نشده است (فرمانش فرستاده شده و گانتری ممکن است در حرکت باشد یا هنوز شروع نکرده باشد)، پس ▼ فرستاده نشد. صبر کنید گانتری روی نقطه ایستاده را ببینید، یا ▲ را بزنید. هیچ فرمانی فرستاده نشد.';
+      fdhSay(t, 'warn');
+      showToast(t);
+      return false;
+    }
+    if (FDH.busy || FDH.loading) { fdhSay(FDH_WAIT_FA, 'warn'); return false; }
+    if (!FDH_Z_STEPS.includes(zStepMm)) {
+      const t = `گام Z الان ${fdhT(zStepMm, 'mm')} است؛ برای ▼ این کارت یکی از ۱، ۰٫۱ یا ۰٫۰۵ میلی‌متر را بزنید. هیچ فرمانی فرستاده نشد.`;
+      fdhSay(t, 'warn');
+      showToast(t);
+      return false;
+    }
+  }
+  await jogNozZ(FDH.nozzle, dir);
+  return true;
+}
+// ▲▲: the nozzle up to home, through nozToTop (/api/head/z-to?mm=0). UP is never held back by this card (see fdhJog).
+// ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) is
+// undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+async function fdhZTop() {
+  await nozToTop(FDH.nozzle);
+  return true;
+}
+
+// --- The feeder -----------------------------------------------------------------------------------------------------------------
+async function fdhTeach() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const rec = fdhRec(f);
+  if (fdhTaught(rec) && !confirm(`جای فیدر ${faNum(f)} قبلاً ثبت شده است (X ${fdhT(rec.x_mm)}، Y ${fdhT(rec.y_mm)} mm). با جای فعلی گانتری جایگزین شود؟`)) {
+    fdhSay('جای فیدر تغییر نکرد.', 'warn');
+    return false;
+  }
+  const r = await fdhCall(`/api/feeder/teach?id=${f}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    return `جای فیدر ${faNum(f)} ثبت شد: X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm (مختصات گانتری، مرجع ${v.datum_id || 'نامعلوم'}).`;
+  });
+  return r.ok;
+}
+async function fdhDepth() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const n = FDH.nozzle;
+  const rec = fdhRec(f);
+  if (rec && fdhNum(rec.pick_depth_mm) !== null && !confirm(`فیدر ${faNum(f)} عمق برداشت ${fdhT(rec.pick_depth_mm)} mm دارد. با عمقی که الان به نازل ${faNum(n)} فرمان داده شده جایگزین شود؟`)) {
+    fdhSay('عمق برداشت تغییر نکرد.', 'warn');
+    return false;
+  }
+  const r = await fdhCall(`/api/feeder/depth?id=${f}&nozzle=${n}`, v => {
+    const x = (v.feeders.feeders || {})[String(f)] || {};
+    return `عمق برداشت فیدر ${faNum(f)} ثبت شد: ${fdhT(x.pick_depth_mm)} mm زیر خانه برای نازل مرجع (از نازل ${faNum(n)} با اختلاف نوک ${fdhT(x.depth_delta_mm)} mm). این عمق فرمان‌داده‌شده است، نه اندازه‌گیری.`;
+  });
+  return r.ok;
+}
+// Reads the form's fields against what is stored and builds the query of the changed ones. A field that is not a plain number stops
+// the whole save with a sentence (nothing is sent); an empty number field is left out, as the server leaves it out. A field the
+// browser itself reports as unreadable (validity.badInput: a number box shows '' for text it cannot read, so '' alone would be taken
+// for empty) is not a plain number either. The card draws text boxes, where that cannot happen; this is the second door.
+function fdhCollect(fields, base) {
+  const q = [];
+  const changed = [];
+  for (const f of fields) {
+    const el = document.getElementById(f.id);
+    if (!el) continue;
+    const cur = f.get(base);
+    if (f.kind === 'bool') {
+      const now = !!el.checked;
+      if (now !== !!cur) { q.push(`${f.key}=${now}`); changed.push(f.label); }
+      continue;
+    }
+    if (f.kind === 'text') {
+      const now = String(el.value);
+      if (now !== String(cur)) { q.push(`${f.key}=${encodeURIComponent(now)}`); changed.push(f.label); }
+      continue;
+    }
+    const raw = String(el.value === undefined || el.value === null ? '' : el.value).trim();
+    if (raw === '' && el.validity && el.validity.badInput === true) {
+      return { ok: false, why: `متنی که برای «${f.label}» نوشته‌اید عدد نیست و مرورگر آن را نمی‌خواند (اعشار را با نقطه یا «٫» بنویسید، ویرگول قبول نیست). هیچ فرمانی فرستاده نشد.` };
+    }
+    if (raw === '') continue;
+    const t = fdhParse(raw);
+    const x = t === null ? NaN : Number(t);
+    if (!isFinite(x) || (f.kind === 'int' && !Number.isInteger(x))) {
+      return { ok: false, why: `«${raw}» برای «${f.label}» ${f.kind === 'int' ? 'عدد صحیح' : 'عدد'} نیست (اعشار را با نقطه یا «٫» بنویسید، ویرگول قبول نیست). هیچ فرمانی فرستاده نشد.` };
+    }
+    if (x !== Number(fdhRaw(cur))) { q.push(`${f.key}=${encodeURIComponent(t)}`); changed.push(f.label); }
+  }
+  return { ok: true, query: q, changed };
+}
+async function fdhFeederSave() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  const col = fdhCollect(FDH_FEEDER_FIELDS, Object.assign({}, FDH_DEFAULT_REC, fdhRec(f) || {}));
+  if (!col.ok) { fdhSay(col.why, 'warn'); return false; }
+  if (!col.query.length) { fdhSay('هیچ تنظیمی از مقدار ذخیره‌شده فرق ندارد؛ چیزی فرستاده نشد.', 'warn'); return false; }
+  const r = await fdhCall(`/api/feeder/set?id=${f}&${col.query.join('&')}`, () => `تنظیم‌های فیدر ${faNum(f)} ذخیره شد: ${col.changed.join('، ')}.`);
+  return r.ok;
+}
+// «برو ببین»: a gantry move, so a routine of this page in the 0201 card's sense (PAGE_MOTION): refused while a plan of that card runs,
+// and the page's own runner is not interrupted by it. It asks for the move, then waits for a status that says the gantry is idle AND
+// has the counter on the point sent (never for the first idle alone: the server documents that an axis can read idle before its move
+// has begun, Test-GantryArrived, and the status is a snapshot up to 1 s old), for at most FDH_VISIT_MS. It is PENDING from the moment
+// the request is sent until the wait ends, whatever the answer was, and ▼ is refused meanwhile (fdhJog). An answer that is lost or not
+// understood leaves it pending too: the move may have been sent, and the card says the gantry may be moving. A record made under
+// another datum is asked about before anything is sent. Nothing here says the gantry ARRIVED or that the camera is over the pocket: it
+// says what the status read.
+// ⚠ Residuals: the E-stop is single-channel and needs a person, and it is the only stop known to reach all three controllers; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+// PowerShell host); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the
+// effect of 106r on a Z lift is unproven. A visit is a gantry move like any other and rests on all of them.
+async function fdhVisit() { return pageMotion('fdhVisit', () => fdhVisitRun()); }
+// True when the status s has the gantry counter on the point (tx, ty), to within the rounding of the status (FDH_REACH_TOL_MM).
+function fdhOnPoint(s, tx, ty) {
+  const sx = fdhNum(s && s.x), sy = fdhNum(s && s.y), px = fdhNum(tx), py = fdhNum(ty);
+  return sx !== null && sy !== null && px !== null && py !== null && Math.abs(sx - px) <= FDH_REACH_TOL_MM && Math.abs(sy - py) <= FDH_REACH_TOL_MM;
+}
+async function fdhVisitRun() {
+  const f = fdhNeedFeeder();
+  if (f === null) return false;
+  if (autoRunning || stepBusy || handStep) {
+    const t = 'تست مسیر (دکمهٔ «شروع تست مسیر») در حال اجراست و دوربین را خودش جابه‌جا می‌کند؛ «برو ببین» شروع نشد. اول آن را متوقف کنید. هیچ فرمانی فرستاده نشد.';
+    fdhSay(t, 'bad');
+    showToast(t);
+    return false;
+  }
+  if (FDH.visiting) { fdhSay('حرکت قبلیِ «برو ببین» هنوز تمام نشده است؛ صبر کنید.', 'warn'); return false; }
+  const before = fdhRec(f);
+  if (fdhVisitNeedsConfirm(before)) {
+    const now = fdhDatum();
+    const ask = `فیدر ${faNum(f)} با مرجع «${before.datum_id || 'نامعلوم'}» (${fdhDatumFa(before.datum_source)}) ثبت شده، ولی مرجع گانتری الان «${now.id}» (${fdhDatumFa(now.source)}) است. ` +
+      'مختصاتی که در مرجع دیگری ثبت شده ممکن است جای دیگری از دستگاه باشد، و گانتری را همان‌جا می‌برد. ادامه؟ دست روی E-Stop باشد.';
+    if (!confirm(ask)) { fdhSay('«برو ببین» فرستاده نشد.', 'warn'); return false; }
+  }
+  const stops0 = stopCount;
+  FDH.visiting = true;
+  try {
+    const mayMove = 'ممکن است گانتری در حال حرکت باشد: به آن نگاه کنید، و اگر نباید حرکت کند STOP یا E-Stop را بزنید. ▼ تا پایان انتظار فرستاده نمی‌شود.';
+    const r = await fdhCall(`/api/feeder/visit?id=${f}`, v => {
+      const x = (v.feeders.feeders || {})[String(f)] || {};
+      return `فرمان رفتن دوربین بالا روی جیب فیدر ${faNum(f)} (X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm) فرستاده شد. گانتری در راه است.`;
+    }, {
+      lost: `جواب سرور به «برو ببین» نیامد (توقف، قطع شبکه یا زمان). معلوم نیست فرمان حرکت فرستاده شده یا نه. ${mayMove}`,
+      unknown: `جواب سرور به «برو ببین» خوانده نشد یا از نوع انتظار نبود. معلوم نیست فرمان حرکت فرستاده شده یا نه. ${mayMove}`,
+      log: 'فیدرها و ارتفاع‌ها: جواب «برو ببین» معلوم نشد؛ گانتری ممکن است در حرکت باشد.',
+    });
+    // A refusal (the server sent nothing) or a request not started (another of the card's is unanswered): nothing to wait for.
+    if (!r.ok && r.why !== 'lost' && r.why !== 'garbage') return false;
+    const unsure = r.ok ? '' : 'جواب سرور به «برو ببین» نیامد یا خوانده نشد، پس معلوم نیست فرمان فرستاده شده بود. ';
+    const rec = fdhRec(f) || before;
+    const tx = rec ? rec.x_mm : null;
+    const ty = rec ? rec.y_mm : null;
+    let last = null;
+    const st = await waitUntilStopped(FDH_VISIT_MS, 150, { since: stops0, settled: s => { last = s; return s.moving === false && fdhOnPoint(s, tx, ty); } });
+    const pt = `نقطه X ${fdhT(tx)}، Y ${fdhT(ty)} mm`;
+    if (!st) {
+      const cause = stoppedSince(stops0) ? 'STOP یا Disarm زده شد'
+        : (machineState && machineState.armed === false ? 'دستگاه دیگر Arm نیست' : `زمان ${fdhT(FDH_VISIT_MS / 1000, 'ثانیه')} تمام شد`);
+      let seen;
+      if (!last) seen = 'هیچ وضعیتی خوانده نشد.';
+      else {
+        const ctr = `شمارنده X ${fdhT(last.x)}، Y ${fdhT(last.y)} mm`;
+        if (last.moving === true) seen = `آخرین وضعیتی که خوانده شد، گانتری را در حرکت نشان می‌داد (${ctr}؛ ${pt}).`;
+        else if (last.moving === false) {
+          const dx = fdhNum(last.x) !== null && fdhNum(tx) !== null ? last.x - tx : null;
+          const dy = fdhNum(last.y) !== null && fdhNum(ty) !== null ? last.y - ty : null;
+          seen = `آخرین وضعیتی که خوانده شد، گانتری را ایستاده اما دور از نقطه نشان می‌داد: ${ctr}؛ ${pt}` +
+            (dx !== null && dy !== null ? ` (تفاوت X ${fdhT(dx)}، Y ${fdhT(dy)} mm)` : '') + '. ممکن است حرکت هرگز شروع نشده یا جای دیگری تمام شده باشد.';
+        } else seen = `آخرین وضعیتی که خوانده شد، حرکت گانتری را نمی‌گفت (${ctr}؛ ${pt}).`;
+      }
+      fdhSay(`${unsure}ایستادن گانتری روی نقطهٔ فرمان‌داده‌شده دیده نشد (${cause}). ${seen} جای گانتری را از وضعیت و تصویر دوربین ببینید؛ اگر نباید حرکت کند STOP یا E-Stop را بزنید.`, 'warn');
+      return false;
+    }
+    fdhSay(`${unsure}وضعیت می‌گوید گانتری ایستاده و شمارندهٔ کنترلر روی نقطهٔ فرمان‌داده‌شده است: شمارنده X ${fdhT(st.x)}، Y ${fdhT(st.y)} mm؛ ${pt} (تفاوت کمتر از ${fdhT(FDH_REACH_TOL_MM, 'mm')}). ` +
+      'این فقط خواندن شمارنده است؛ مرکز جیب را در تصویر دوربین بالا ببینید.', unsure ? 'warn' : 'ok');
+    return true;
+  } finally {
+    FDH.visiting = false;
+  }
+}
+
+// --- The board ------------------------------------------------------------------------------------------------------------------
+async function fdhBoardTouch() {
+  const n = FDH.nozzle;
+  const job = String(typeof jobName === 'string' ? jobName : '').trim();
+  const r = await fdhCall(`/api/cycle/board-touch?nozzle=${n}` + (job ? `&job=${encodeURIComponent(job)}` : ''), v => {
+    const pts = fdhArr(v.cycle.board && v.cycle.board.points);
+    const p = pts[pts.length - 1] || {};
+    return `نقطهٔ ${faNum(pts.length)} سطح برد ثبت شد: نازل ${faNum(n)} در X ${fdhT(p.x_mm)}، Y ${fdhT(p.y_mm)} mm با عمق فرمان‌داده‌شدهٔ ${fdhT(p.depth_mm)} mm.`;
+  });
+  return r.ok;
+}
+async function fdhBoardClear() {
+  const count = fdhArr(fdhCycle().board && fdhCycle().board.points).length;
+  if (!confirm(`همهٔ ${faNum(count)} نقطهٔ لمس سطح برد پاک شود؟ اختلاف نوک‌ها، ضخامت بسته‌ها و محل دورریز می‌مانند.`)) { fdhSay('نقطه‌های سطح برد پاک نشد.', 'warn'); return false; }
+  const r = await fdhCall('/api/cycle/board-clear', () => 'همهٔ نقطه‌های سطح برد پاک شد.');
+  return r.ok;
+}
+
+// --- Tips, packages, reject, Z timing, settings -----------------------------------------------------------------------------------
+async function fdhTip(n, source) {
+  n = Number(n);
+  if (source !== 'bottom_focus' && source !== 'touch') return false;
+  const had = ((fdhCycle().tips || {})[String(n)] || {}).delta_mm;
+  if (fdhNum(had) !== null && !confirm(`نازل ${faNum(n)} اختلاف نوک ${fdhT(had)} mm دارد. دوباره گرفته شود؟ همهٔ عمق‌های این نازل با مقدار تازه حساب می‌شود.`)) { fdhSay('اختلاف نوک تغییر نکرد.', 'warn'); return false; }
+  const r = await fdhCall(`/api/cycle/tip?nozzle=${n}&source=${source}`, v => {
+    const t = ((v.cycle.tips || {})[String(n)]) || {};
+    return `اختلاف نوک نازل ${faNum(n)} با نازل مرجع ثبت شد: ${fdhT(t.delta_mm)} mm (${fdhSrc(t.source)}).`;
+  });
+  return r.ok;
+}
+async function fdhPackageSet(name) {
+  if (!FDH_PKG_NAME.test(String(name))) return false;
+  const el = document.getElementById('fdhPkg_' + name);
+  const t = fdhParse(el ? el.value : '');
+  if (t === null) { fdhSay(`ضخامت بستهٔ ${name} را به‌صورت عدد بنویسید (اعشار با نقطه یا «٫»). هیچ فرمانی فرستاده نشد.`, 'warn'); return false; }
+  const r = await fdhCall(`/api/cycle/package?pkg=${encodeURIComponent(name)}&mm=${encodeURIComponent(t)}`, v => {
+    const p = ((v.cycle.packages || {})[name]) || {};
+    return `ضخامت بستهٔ ${name} ثبت شد: ${fdhT(p.thickness_mm)} mm (${fdhSrc(p.source)}).`;
+  });
+  return r.ok;
+}
+async function fdhRejectSet() {
+  const rj = fdhCycle().reject;
+  if (rj && typeof rj === 'object' && !confirm(`محل دورریز قبلاً ثبت شده است (X ${fdhT(rj.x_mm)}، Y ${fdhT(rj.y_mm)} mm). با جای فعلی گانتری جایگزین شود؟`)) { fdhSay('محل دورریز تغییر نکرد.', 'warn'); return false; }
+  const r = await fdhCall('/api/cycle/reject/set-here', v => {
+    const x = (v.cycle.reject) || {};
+    return `محل دورریز ثبت شد: X ${fdhT(x.x_mm)}، Y ${fdhT(x.y_mm)} mm (مختصات دوربین بالا).` + (fdhNum(x.drop_depth_mm) === null ? ' عمق رها کردنش هنوز ثبت نشده است.' : '');
+  });
+  return r.ok;
+}
+async function fdhDropDepth() {
+  const el = document.getElementById('fdhDrop');
+  const t = fdhParse(el ? el.value : '');
+  if (t === null) { fdhSay('عمق رها کردن را به‌صورت عدد بنویسید (اعشار با نقطه یا «٫»). هیچ فرمانی فرستاده نشد.', 'warn'); return false; }
+  const r = await fdhCall(`/api/cycle/reject/drop-depth?mm=${encodeURIComponent(t)}`, v => `عمق رها کردن ثبت شد: ${fdhT((v.cycle.reject || {}).drop_depth_mm)} mm زیر خانه (فرمان‌داده‌شده).`);
+  return r.ok;
+}
+async function fdhZTimingSet() {
+  const a = fdhParse((document.getElementById('fdhZBase') || {}).value);
+  const b = fdhParse((document.getElementById('fdhZPer') || {}).value);
+  if (a === null || b === null) { fdhSay('هر دو عدد مدل زمان Z را به‌صورت عدد بنویسید (اعشار با نقطه یا «٫»). هیچ فرمانی فرستاده نشد.', 'warn'); return false; }
+  // The figures in use now are shown beside the new ones, and a LOWER figure is called out: it counts a nozzle up sooner, so the
+  // gantry-travel gate and the Z-down gate open sooner on a belief. (10 typed for 100 reads as an ordinary confirm otherwise.)
+  const inUse = (FDH.view && FDH.view.z_timing_in_use) || {};
+  const curBase = fdhNum(inUse.base_ms), curPer = fdhNum(inUse.ms_per_mm);
+  const lower = (curBase !== null && Number(a) < curBase) || (curPer !== null && Number(b) < curPer);
+  const nowText = (curBase !== null && curPer !== null)
+    ? `الان در حال استفاده: ${fdhT(curBase, 'ms')} ثابت و ${fdhT(curPer, 'ms')} برای هر میلی‌متر (${fdhSrc(inUse.source)}).\n`
+    : 'عددهای در حال استفاده در کارت معلوم نیست.\n';
+  const lowerText = lower ? '⚠ دست‌کم یکی از عددهای تازه کمتر از عدد در حال استفاده است: نازل‌ها زودتر بالا حساب می‌شوند و اجازهٔ حرکت گانتری و پایین رفتن Z زودتر داده می‌شود. اگر عدد را غلط نزده‌اید («۱۰» به جای «۱۰۰»)، لغو کنید.\n' : '';
+  if (!confirm(`${nowText}${lowerText}مدل زمان Z با این عددها ثبت شود؟ ${fdhT(Number(a), 'ms')} ثابت و ${fdhT(Number(b), 'ms')} برای هر میلی‌متر. از حرکت Z بعدی، زمان «رسیدن» هر نازل و اجازهٔ حرکت گانتری از روی آن حساب می‌شود؛ عددی کمتر از واقعیت نازل را زودتر از وقتش بالا حساب می‌کند. سرور درستی این عددها را نمی‌سنجد و بردها هم حرکت را تأیید نمی‌کنند.`)) {
+    fdhSay('مدل زمان Z تغییر نکرد.', 'warn');
+    return false;
+  }
+  const r = await fdhCall(`/api/cycle/z-timing/set?base_ms=${encodeURIComponent(a)}&ms_per_mm=${encodeURIComponent(b)}`, v => {
+    const z = v.z_timing_in_use || {};
+    return `مدل زمان Z با عددهای شما ثبت شد: ${fdhT(z.base_ms)} ms + ${fdhT(z.ms_per_mm)} ms برای هر میلی‌متر (${fdhSrc(z.source)}).`;
+  });
+  return r.ok;
+}
+async function fdhSettingsSave() {
+  const col = fdhCollect(FDH_SETTING_FIELDS, fdhCycle());
+  if (!col.ok) { fdhSay(col.why, 'warn'); return false; }
+  if (!col.query.length) { fdhSay('هیچ تنظیمی از مقدار ذخیره‌شده فرق ندارد؛ چیزی فرستاده نشد.', 'warn'); return false; }
+  const r = await fdhCall(`/api/cycle/set?${col.query.join('&')}`, () => `ذخیره شد: ${col.changed.join('، ')}.`);
+  return r.ok;
+}
+// === FDH END ===
+
 // --- UI Updates ---
 // --- Z as a labelled belief, and the Z timing measurement (production-cycle plan step 13) ----------------------------
 // The heights shown are what this server COMMANDED (z_belief): the head board reports no height, so nothing here reads a
@@ -6852,6 +7950,7 @@ function updateUI(s) {
     renderPowerOnBar(s);
     try { renderBoardReports(s); } catch (e) {}
     try { renderBoardAlerts(s); } catch (e) {}
+    try { fdhRenderLive(s); } catch (e) {}   // the feeders card's live readouts only (production-cycle plan step 16)
     const lt = document.getElementById('lockText');
     if (lt && s) {
       lt.textContent = s.y2_locked
@@ -7429,9 +8528,15 @@ async function moveCameraTo(m, label, everyMs = 150) {
 // Its status requests are registered, so STOP can abort them, an answer whose body is still
 // arriving included. A STOP or Disarm pressed during the wait ends it with null, as a disarm
 // seen in the status does.
-async function waitUntilStopped(timeoutMs, everyMs = 150) {
+// It answers with the FIRST status that says the gantry is not moving, and that can be a read made before the controller started the
+// move (the server documents it: an axis can read idle before its move has begun, and the status is a snapshot up to 1 s old). A
+// caller that needs the move to have ended passes opts.settled(s), which then decides instead of `moving === false` (it is called
+// with each status of an armed machine, and must itself require what it needs), and may pass opts.since, the stopCount from before
+// it sent the move, so that a STOP pressed while the request was in flight ends the wait too. Without opts nothing changes.
+async function waitUntilStopped(timeoutMs, everyMs = 150, opts = null) {
   const t0 = Date.now();
-  const stops = stopCount;
+  const stops = (opts && typeof opts.since === 'number') ? opts.since : stopCount;
+  const settled = (opts && typeof opts.settled === 'function') ? opts.settled : null;
   while (Date.now() - t0 < timeoutMs) {
     await new Promise(r => setTimeout(r, everyMs));
     if (stoppedSince(stops)) return null;
@@ -7439,7 +8544,7 @@ async function waitUntilStopped(timeoutMs, everyMs = 150) {
       const s = await serverFetch('/api/status', { method: 'POST' });
       updateUI(s);
       if (!s.armed) return null;
-      if (s.moving === false) return s;
+      if (settled ? settled(s) : s.moving === false) return s;
     } catch (e) {
       if (stoppedSince(stops)) return null;
     }

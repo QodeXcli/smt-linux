@@ -188,9 +188,13 @@ Booleans are read as `true`, `false`, `1` or `0` in any case. Numbers are read w
 
 Every refusal of this step's own checks begins `Cycle data refused: ` and ends `. Nothing was written.`, so the journal
 classifies it as the `cycle_data` cause (`journal_store.REFUSAL_RULES`, the first rule). Each code below has a Persian
-sentence in `REFUSAL_CODE_FA` (`webui/index.html`), added in step 15 as text only. `scripts/test_page_board_reports.mjs`
-checks the codes that are written as literals in the server; the cycle routes pass most of theirs through a variable, so
-that check does not see them, and `scripts/test_cycle_data.ps1` (test (24)) checks the step-15 codes instead. A refusal from an existing gate
+sentence in `REFUSAL_CODE_FA` (`webui/index.html`), added in step 15 as text only and used by the page's card in step 16.
+`scripts/test_page_board_reports.mjs` checks the codes that are written as literals in the server; the cycle routes pass
+most of theirs through a variable, so that check does not see them. `scripts/test_cycle_data.ps1` (test (24)) and, from
+step 16, `scripts/test_teach_page.mjs` check the step-15 codes instead: the second reads the step-15 section and the
+routes for every place a code is written (`New-CycleProblem` / `New-CycleFailure`'s code argument, `code = "..."` and
+`problem = "..."` in a helper's result, the STOP gates' codes), requires a Persian sentence for each in `REFUSAL_CODE_FA`
+(a sentence of its own, not shared), and runs `translateRefusal` on each. A refusal from an existing gate
 (the ARM, the STOP, the ZMC, the datum, the axes, the soft limits of a move) carries the gate's own text and code and is
 classified by the gate's rule. A gate code is blank for most of the ARM, connection, datum and motion-busy gates;
 `stop_pending` and `stop_halted` come from the STOP gates.
@@ -244,6 +248,15 @@ route yet. Neither `Get-PickDepth` nor `Get-PlaceDepth` is called by any route i
 
 Every code in both lists has a Persian sentence in `REFUSAL_CODE_FA`. `scripts/test_cycle_data.ps1` (test (24)) reads the
 codes the step-15 section and its routes can answer with, and fails if one has no sentence there.
+
+**The gates that carry no code.** `Get-ArmedRefusal`, `Get-GantryReadyProblem`, `Get-GantryOffTargetRefusal`,
+`Start-GantryMoveTo` (and what it calls: the nozzle travel check, the profile writes, `Invoke-GantryMoveCommand`) answer
+with a text and an empty code, so the page can only translate them by their text (`REFUSAL_FA`). The teach, depth, touch,
+reject and visit routes meet those gates, so the card relies on the text rules. Step 16 found one gate text with no rule
+(`This datum came from the gantry being pushed into the corner by hand ...`, the refusal of `Get-GantryReadyProblem` when
+the datum came from `corner_manual` and the machine can now home on its own sensors) and added it, as text only: the
+server is unchanged. `scripts/test_teach_page.mjs` runs eighteen samples of these texts through `translateRefusal`, and
+checks that the fixed words each sample is built from are still in the server's gate function.
 
 ## Journal
 
@@ -305,10 +318,103 @@ tests.
     controller's latest report.
 17. **`offset_measured` is recorded and shown, and changes nothing** (see Conventions).
 
-## Not built in step 15
+## The page (step 16)
 
-- The page (step 16): nothing in `webui/` calls these routes yet. The step-15 codes have their Persian sentences in
-  `REFUSAL_CODE_FA` (see Refusal codes); no card, button or form exists for them.
+The card «فیدرها و ارتفاع‌ها» (`#fdhCard`, at the end of the feeders tab of `webui/index.html`; its script is between
+`// === FDH BEGIN ===` and `// === FDH END ===`, every name in it prefixed `fdh`/`FDH`) teaches these two files. It is the
+only caller of the routes above. Every check stays the server's: the page parses a typed number so that a typo is not sent
+(Persian and Arabic digits, `٫` and `−` are read; a comma is refused, not read as a point) and does nothing else to it. The
+number boxes are **text boxes** with the decimal keypad (`inputmode`), not `type="number"`: a number box of a browser gives an
+empty value for text it cannot read, which looks exactly like an empty box, so a comma or Persian digits under an English
+browser would be dropped from a save without a word. A number box that did reach the card with `validity.badInput` is refused
+with a sentence all the same. The ranges the server accepts today are shown as a hint in each box's title; they decide nothing.
+
+| section of the card | what it shows | what it sends |
+|---|---|---|
+| feeders | the feeders the job uses (from the placement list) plus every feeder with a record plus ones added by number; per feeder chips: place taught or not, depth known or not, kind, disabled, taught under another datum | none |
+| one feeder (selected) | its place and its source and datum, its depth (commanded, for the reference nozzle, with the nozzle and tip delta it was taken with), the six settings with the source of each | «ثبت جای فیدر» `POST /api/feeder/teach?id=`; «ثبت عمق برداشت» `POST /api/feeder/depth?id=&nozzle=` (the working nozzle); «ذخیرهٔ تنظیم‌های فیدر» `POST /api/feeder/set?id=` with only the fields that changed; «برو ببین» `POST /api/feeder/visit?id=` (asks first when the record was made under another datum than the one in force, unless both came from the home switches) |
+| nozzle and Z step | the working nozzle, the Z step (1, 0.1 or 0.05 mm), the commanded height of that nozzle, the last gantry counter | ▲ ▼ through the Heads tab's `jogNozZ` (`/api/head/z`), ▲▲ through `nozToTop` (`/api/head/z-to`) |
+| board surface | the touch points, the verdict of `board.surface` (none yet / too few / collinear / built from n points), points left out for a missing tip, points under another datum | «ثبت نقطهٔ سطح برد» `POST /api/cycle/board-touch?nozzle=[&job=]`; «پاک کردن همهٔ نقطه‌ها» `POST /api/cycle/board-clear` (asks first) |
+| tips | per nozzle its delta and source; the reference nozzle as zero by definition | «از فوکوس دوربین پایین» / «از لمس برد» `POST /api/cycle/tip?nozzle=&source=` (asks before replacing a tip) |
+| packages | the five thicknesses with «اسمی» until measured | «ثبت اندازهٔ من» `POST /api/cycle/package?pkg=&mm=` |
+| reject bin | the place, the drop depth | «ثبت محل دورریز» `POST /api/cycle/reject/set-here`; «ثبت عمق رها کردن» `POST /api/cycle/reject/drop-depth?mm=` |
+| Z timing model | assumed or measured (the operator's), the two figures | «ثبت عددهای اندازه‌گیری‌شده» `POST /api/cycle/z-timing/set?base_ms=&ms_per_mm=` (asks first, showing the figures in use beside the new ones and calling out a figure that is lower: nozzles then count as up sooner and the gantry-travel and Z-down gates open sooner) |
+| heights and pauses | hover, press, bite, the two dwells, the blow time, the console pause | «ذخیرهٔ ارتفاع‌ها و مکث‌ها» `POST /api/cycle/set?` with only the settings that changed. Blow cannot be switched on from the card |
+
+- **Reads.** `GET /api/cycle/data` once when the tab opens, on «خواندن دوباره از سرور», and after a write whose outcome is
+  unclear (below); a write that succeeds answers with the view, so it needs no read. No read at boot and no timer of the card's
+  own. The one place the card repeats a request is the wait after «برو ببین» (below): `/api/status` every 150 ms for at most
+  30 s, through the page's `waitUntilStopped`.
+- **One request at a time.** At most one write of the card is in flight (`FDH.busy`), and a write is not started while a read
+  is (`FDH.loading`); the reload button is refused while a write is in flight. Two reads can overlap only when the operator
+  presses reload during one: the newer read wins (`FDH.seq`), and a write's answer advances `FDH.seq` too, so a read issued
+  before it can never replace its view. ▼ waits for the same requests (below).
+- **A write's answer** is taken one of three ways. A refusal (the machine state plus `error`/`code`) is shown as the Persian of
+  its code (or of its text, for a gate without a code) with the server's English under it, and also in the page's toast; the
+  view is not changed and nothing is read again. The cycle view with `success: true` replaces the view. Anything else (an
+  answer that is not JSON, a state with no error, a lost request, one STOP aborted) leaves the card not knowing whether the
+  file was written, so it says so and reads the files again.
+- **Typed values** that were not saved stay in their fields when a section is drawn again, unless the stored value under them
+  changed (then the stored value is shown). A feeder's drafts are dropped when another feeder is selected.
+- **The datum in force** is the last status's (`datum_id`, `datum_source`, `datum_set`), not the one the view was read under:
+  every `Set-Datum` makes a new id, so after a Reset with the tab open the chips «با مرجع دیگری ثبت شده» move at once, with no
+  request. Two datums that both came from the home switches are the same physical frame and are not asked about before a visit;
+  with `datum_set` false the card asks nothing, because the server refuses the move.
+- **The Z readout** takes the height from `z_heights` (every machine state carries it fresh, a Z jog's answer included). The
+  `z_belief` block is attached to the state by `/api/status` only, so in the answer of a jog it is the previous status's: it
+  gives the height only when `z_heights` has none, and its busy time and held flag are said to be as of the last status.
+- **What moves**: «برو ببین» (a gantry move through the server's `Start-GantryMoveTo` and its gates; a routine of the page in
+  the sense of `pageMotion`, so it is refused while a 0201 plan runs and while the job runner moves the camera) and the
+  nozzle's ▲ ▼ ▲▲. Those four carry `data-motion`; nothing else does.
+- **The wait after a visit.** The card does **not** take the first status that says the gantry is idle for the end of the move:
+  the server documents that an axis can read idle before its move has begun (`Test-GantryArrived`), and `/api/status` is
+  answered from a snapshot up to 1 s old, so the first idle can be a read from before the move. The wait ends only on a status
+  that says idle **and** has the gantry counter on the point sent (to within 0.01 mm, the rounding of the status), and then the
+  card says what the status reads («وضعیت می‌گوید گانتری ایستاده و شمارندهٔ کنترلر روی نقطهٔ فرمان‌داده‌شده است»), never that
+  the gantry arrived or that the camera is over the pocket. After 30 s, or on a STOP or Disarm, it says that the stop on the
+  point was not seen and what the last status read (still moving; idle away from the point, with the difference; none).
+  `waitUntilStopped` got an optional third argument for this (`{ settled, since }`); called as before, it is unchanged.
+- **Pending.** A visit is pending from the moment its request is sent until its wait ends, whatever the answer was. **▼ is
+  refused while one is pending** (and while any request of the card is unanswered, during a 0201 plan, and at a Z step the card
+  does not offer); **▲ and ▲▲ are never held back by the card**, only by the server's own rules, as on the Heads tab. The
+  server's Z-down gate reads the axes' idle flag alone and does not look at a gantry move still awaiting its read-back, so the
+  page's guard is a second layer, not the first (see "Open for the server").
+- **A visit whose answer is lost** (the network, the browser, a STOP that aborted the request) **or not understood** says that
+  it is not known whether the move was sent, that the gantry may be moving, to watch it and to press STOP or the E-stop if it
+  must not move; it reads the files, stays pending and waits all the same, and its last sentence says that the answer was lost.
+- **What the card does not say**: that a nozzle is on a part or a board, that the gantry arrived, or where a Z lift is. A depth
+  is the depth the server commanded.
+- **Persian**: plain sentences on the page's design tokens (`<style id="fdhStyles">`, every rule under `#fdhCard`). The step-15
+  codes are in `REFUSAL_CODE_FA`, and `REFUSAL_FA` gained the rule for the corner-datum gate text (see Refusal codes).
+
+⚠ Residuals, as at the head of this document and unchanged by the page: the E-stop is single-channel and needs a person; there
+is no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft limits
+live only in the PowerShell host); racking of Y1 against Y2 is undetected; the vendor boards acknowledge nothing, so a Z height
+the card shows is a belief; the effect of 106r on a Z lift is unproven. «برو ببین» and the nozzle's ▲ ▼ ▲▲ move the machine under
+those conditions, which is why they carry `data-motion` and sit beside a warning that says so. Nothing in the card is a safety
+function. Logged in `docs/SAFETY-RESIDUALS.md` (2026-10-21, step 16).
+
+`scripts/test_teach_page.mjs` is the card's test (see Tests).
+
+## Open for the server (found in the step 16 review, outside that step's files)
+
+- **`/api/status` has no flag for a gantry move still awaiting its read-back.** `Start-GantryMoveTo` sets `$script:gantryTarget`
+  and the tick clears it when the move is judged; the status carries only `moving` (`-not Test-AxesIdle`), which can read idle
+  before a move has begun. The page works around it by requiring the counter on the point as well; a `gantry_move_pending` flag
+  in the status would let it wait on the server's own judgement, and end early on an off-target arrival.
+- **`Get-NozzleZDownRefusal` reads `Test-AxesIdle` alone.** It does not refuse while `$script:gantryTarget` is set, which
+  `Get-GantryReadyProblem` does use to refuse a second gantry move. A Z-down sent between a gantry move's request and the
+  first non-idle read is not refused by the server (from the Heads tab either). The card's ▼ guard is a second layer over
+  this; the first would be one line in the server and a test. Not done in step 16: it changes step 13's gate and is for
+  hamed to decide (`docs/SAFETY-RESIDUALS.md`, 2026-10-22, step 16 review).
+
+## Not built in step 15 (and not by step 16)
+
+- Anything run on the machine, against the real server or in a real browser. Step 16 adds a page and changes nothing on the
+  server (one Persian rule and one card in `webui/index.html`, one test, and this document); the card has run only in a vm with
+  a stand-in DOM and a simulated server, and the PowerShell 5.1 server side of these routes is as step 15 left it.
+- The tip «از فوکوس دوربین پایین» needs a C6 bottom-focus measurement of both nozzles; the card always offers the button, and
+  the server refuses (`tip_focus_not_measured`) until the measurement exists. The card takes no focus value of its own.
 - The executor and the run plan (later steps): nothing moves a nozzle to a feeder or a board point from these files. Only
   `/api/feeder/visit` moves anything, and it moves the top camera.
 - `Get-PickDepth` and `Get-PlaceDepth` are unused by any route. They are the arithmetic a future executor will use, and
@@ -323,6 +429,19 @@ tests.
   above stand.
 
 ## Tests
+
+`scripts/test_teach_page.mjs` (step 16, `node scripts/test_teach_page.mjs [page] [server]`, under the same lock) runs the page's
+one inline script in a node vm against a stand-in DOM, a fake clock and a simulated server on loopback names. It checks that
+every step-15 code (including those written through variables) and the code-less gate texts have Persian; that the card's
+markup, ids, routes, timers and `data-motion` are as designed; that nothing is read at boot and nothing polls; that each button
+sends its route with the query the server reads and nothing else; that refusals, lost, aborted and unreadable answers are
+handled and one request is in flight at a time; that typed values survive a re-draw; that every string from the server is
+escaped wherever it is drawn; that a visit ends its wait only on idle with the counter on the point (a scripted gantry that
+reads idle with the old counters, idle for good away from the point, moving for good, a STOP, a Disarm, a lost, unreadable or
+aborted answer), claims no arrival and holds ▼ back while pending (and only ▼); that a record made under another datum is
+asked about first; that the number boxes are text boxes (the stand-in models a browser's number box, which gives an empty value
+for text it cannot read); and the Z timing question, the Z step chips and the comment blocks of the motion routines. It sends
+nothing to a machine address. Not covered: a real browser, the real server, the machine.
 
 `scripts/test_cycle_data.ps1` (run under `flock /tmp/claude-0/ps-suite.lock`) covers the plane fit and the hull, the
 outside-the-touched-area refusal, the tip arithmetic in both directions, missing inputs as codes, the depth over

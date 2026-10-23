@@ -100,6 +100,20 @@ and normally zero, and the negative values (−15, −27) in that position are i
 缺料 (out of material); column 14 is 飞达规格, the **feeder pitch in mm** (4 mm on every
 lane here).
 
+Fixed in the Rust parsers on 2026-10-19: `smt_migration::feeder::FeederSlot` and
+`smt_job::feeder_map::FeederAssignment` read columns 5, 6, 7 and 14 as `angle_comp_deg`,
+`pick_height_legacy_mm`, `interval_ms` and `feeder_pitch_mm`, an empty cell is `None`, and
+`smt_planner` turns the nozzle to the compensation at the pick. They used to be `z_mm` (or
+`z_offset_mm`), `pick_angle_deg`, `pitch` and `group` (or `trailing`), so the planner turned
+the nozzle to the pick height, in degrees, at every pick. Which way a positive compensation
+turns the nozzle is unmeasured, so a non-zero one leaves the plan not production-ready
+(`AngleCompensationSignUnmeasured`), and a lane whose compensation is empty has its
+placements skipped (`AngleCompensationMissing`) rather than picked at whatever rotation the
+last placement left.
+`smt_contract::migration`'s legacy snapshot still carries the report's labels
+(`FeederSlotCalibration::pick_angle` holds the `-15` / `-27` heights); nothing reads it to
+move anything.
+
 ### 2.4 DECODED — the nozzle table is height + offsets + a mask
 
 `main interface → suction` headers: 吸嘴号 | 吸嘴规格 | **放料高度** | **X轴偏移** |
@@ -239,7 +253,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | **repair / right now** — immediate re-run of a slice | **partial** | `Selection::Slice` covers the selection; the *immediacy* is a supervisor concern |
 | `run sum 40 slices` — slice-wise execution | **modelled** | `Selection::Slice`, 1-based and inclusive as the vendor numbers them |
 | **PCB track adjustment**: current width 77, pcb breadth 156, enter/ward/adjust/exit/clamp, reset/stop/pump | partial | `smt_link::udp::encode_rail` has the command shape only |
-| Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | partial | Studio teaches points; no incline/offset solve |
+| Two fiducials: theoretical (board) XY + mechanical (machine) XY, `mark1 go` / `mark2 go`, read/revise, **incline** + offset X/Y, **redraw** | **have** (Studio, 2026-10-18) | the placement tab reads both marks with the top camera and applies rotation + offset to every position, for the whole panel or per board; the distance between the two marks is checked against the file and a mismatch above 0.3 mm is refused, not applied. Scale is reported, not applied |
 | MARK size MK1X/Y, MK2X/Y (search window) | missing | |
 | `no mark` / `no element` / `compile` / `delete` toggles | missing | |
 | current / sum counters | partial | |
@@ -251,7 +265,7 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | 80-lane table with X/Y, angle compensation, pick height, interval time | **have** | `smt-migration` parses all of it |
 | 连打 (continuous fire) per lane | missing | |
 | 缺料 (out-of-material) flag per lane | **modelled** | `smt_job::material` — the flag and the count are kept apart, and a pre-job check names the placement each lane runs dry at |
-| 飞达规格 (feeder pitch, mm) per lane | partial | parsed as an opaque trailing field |
+| 飞达规格 (feeder pitch, mm) per lane | partial | parsed as `feeder_pitch_mm`, carried verbatim; nothing uses it yet |
 | Per-lane 打开 (open/advance), 校正 (correct), 模板 (template) | missing | |
 | **Vision feeder calibration**: 抓拍飞达图片 → 设置模板中心点 → 擦除不需要的特征 → 创建飞达模板 → 匹配飞达测试, with 范围X 110 / 范围Y 100 | **missing** | this is how lane coordinates stay accurate |
 | 单个飞达校正 / 自动飞达校正 (single / **all-lanes automatic**) | **missing** | |
@@ -262,8 +276,8 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | establish/test **mark1**, **mark2**, and **origin** | **modelled** | `smt_planner::fiducial` computes the board transform from the marks: two give rotation + translation, one gives translation only and *says so*, none is a named identity a job can refuse to run on |
-| 自动寻找中心 (auto centre finding) | missing | needs the live camera |
-| GO MARK1 / GO MARK2 | partial | |
+| 自动寻找中心 (auto centre finding) | partial | the camera service finds the round mark nearest the image centre and the page moves until it is under the cross; no search window yet |
+| GO MARK1 / GO MARK2 | **have** (Studio) | `برو و پیدا کن` per mark |
 | **paster exposure** / **examine exposure** (20000 µs each), mark-camera exposure | missing | two exposure profiles for two jobs |
 | LED ON / camera ON | partial | Studio has light toggles |
 | photograph / amplifier / erasure / eraser size | missing | template authoring |
@@ -277,8 +291,8 @@ Status key: **have** = the rewrite does this · **partial** = modelled but incom
 | capability | status | note |
 |---|---|---|
 | Per-position list with X/Y | **have** | |
-| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); the panel array still takes rows/cols/step by hand |
-| Per-position 不贴 (skip a bad board) | partial | parsed; Studio skips by click, and had the flag inverted |
+| **Teach 4 corners** (left bottom / lower right / top left / top right) + dir-x × dir-y counts → **generate** the grid | **modelled** | `smt_job::tray::TrayCorners` (for trays); Studio's panel takes columns × rows and a pitch typed or taken from the camera on the next board's zero |
+| Per-position 不贴 (skip a bad board) | **have** (Studio) | one click per board in the panel grid; the run skips it |
 | 修改原点 per position | missing | |
 | sum (40 = 8 × 5) | **have** | |
 | save / to lead | missing | |

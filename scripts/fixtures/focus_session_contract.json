@@ -1,0 +1,154 @@
+{
+  "schema": "focus_session_contract/1",
+  "about": "The wire contract between the camera service (vision_session.FocusSession, camera_service routes) and the page (webui/index.html, kind focus) for the nozzle-tip autofocus. EXAMPLES, not golden files: scripts/test_camera_v2.py checks that what the real service answers has exactly these key sets and types; scripts/test_vcal_page.mjs feeds these examples to the real page code. A builder may ADD keys; renaming or removing one is a contract change and must be reported. Every depth is mm below home (+ is deeper), as the commanded belief of the head board, which acknowledges nothing; a score is the dimensionless V of vision_core.focus_stats, meaningful only relative to the other scores of the same run.",
+  "scenario": {
+    "nozzle": 1,
+    "z_ref_mm": 6.0,
+    "z_pulses_per_mm": 100.0,
+    "window_rel_mm": [-2.0, 0.5],
+    "window_abs_mm": [4.0, 6.5],
+    "step_mm": 0.25,
+    "other_nozzles_down": [2, 3],
+    "peak_example_mm": 5.24
+  },
+  "params": {
+    "defaults": {"nozzle": 1, "window_mm": [-2.0, 0.5], "z_ms_per_mm": 100.0},
+    "ranges": {
+      "nozzle": [1, 12],
+      "window_mm": {"lo": [-2.0, -0.5], "hi": [0.25, 1.0], "decision": "lo is bounded by vision_session.AXES_WINDOW_UP_MAX_MM and hi by AXES_WINDOW_DOWN_MAX_MM: the existing decisions about how far a nozzle may go above and below the operator's hand-set depth. Nobody has measured how far below the focus the tip meets the bottom camera's window."},
+      "z_ms_per_mm": [0.0, 2000.0]
+    },
+    "refusals_at_begin": [
+      {"reason": "bad_request", "status": 400, "when": "a param outside its range, a status without limits or x/y"},
+      {"reason": "z_scale_unknown", "status": 409, "when": "status.z_cfg.z_pulses_per_mm missing: depths in mm would be a guess"},
+      {"reason": "ref_focus_not_set", "status": 409, "when": "no head reset has homed the nozzles, or the chosen nozzle is not down (z = 0): its hand-set depth is the reference"},
+      {"reason": "nozzle_unhomed", "status": 409, "when": "the chosen nozzle is one the last head reset did not home"},
+      {"reason": "focus_window_too_short", "status": 409, "when": "less than two steps (0.5 mm) of room above the hand-set depth that stays below home, or the window (its bottom cut at status.z_cfg.z_max_down_mm when given) spans fewer than two steps, or the hand-set depth is itself past that limit"},
+      {"reason": "plan_outside_limits", "status": 409, "when": "Session's own soft-limit check (vacuous here: the plan has no gantry move)"}
+    ]
+  },
+  "begin": {
+    "request": {"kind": "focus", "params": {"nozzle": 1, "window_mm": [-2.0, 0.5]}, "status": "<the /api/status subset the page sends for every kind; for a focus begin its z_cfg also carries z_max_down_mm>", "calib": null},
+    "response_example": {
+      "ok": true, "session_id": "0123456789abcdef", "kind": "focus", "record_kind": null, "disposition": "report", "executor": null,
+      "cam": "bottom", "stage": "bootstrap", "next_i": 0,
+      "steps": [
+        {"op": "light", "cam": "lower", "state": 1, "why_fa": "<fa>", "i": 0},
+        {"op": "z", "nozzle": 2, "mm": 0.0, "why_fa": "<fa>", "i": 1},
+        {"op": "z", "nozzle": 3, "mm": 0.0, "why_fa": "<fa>", "i": 2},
+        {"op": "wait", "ms": 900, "why_fa": "<fa>", "i": 3},
+        {"op": "z", "nozzle": 1, "mm": 4.0, "why_fa": "<fa: the first move is UP, to the top of the window>", "i": 4},
+        {"op": "wait", "ms": 500, "why_fa": "<fa>", "i": 5},
+        {"op": "measure", "what": "focus", "cam": "bottom", "frames": 3, "nozzle": 1, "stage": "scan", "z_mm": 4.0, "pose": 0, "why_fa": "<fa>", "i": 6}
+      ],
+      "envelope": {
+        "moves": 0, "measures": 1, "half_x_mm": 0.0, "half_y_mm": 0.0,
+        "z": [{"nozzle": 2, "mm": 0.0}, {"nozzle": 3, "mm": 0.0}, {"nozzle": 1, "mm": 4.0}],
+        "r": [], "nozzle_down": 1, "z_known": true, "z_unknown": [],
+        "z_max": [{"nozzle": 1, "mm": 6.5}],
+        "focus": {
+          "nozzle": 1, "z_ref_mm": 6.0, "z_ref_steps": 600, "window_rel_mm": [-2.0, 0.5], "window_abs_mm": [4.0, 6.5],
+          "step_mm": 0.25, "max_depths": 11, "max_z_moves": 13, "raised": [2, 3],
+          "left_at": "the best depth on success; the hand-set depth (z_ref_mm) when the scan or its verify rejects the result; but wherever the last sent move left it - possibly below the hand-set depth - if the run ends in the middle (a depth that does not settle, a stale camera, a gantry that moved, a refused or unanswered command, STOP, cancel); a second run takes that depth as its own hand-set depth",
+          "z_max_mm": null, "bottom_clamped": false
+        }
+      }
+    },
+    "rules": [
+      "The first Z op of the chosen nozzle is UP (4.0 < 6.0). Every other nozzle that the status believes down is raised first (vision_session._raise_ops with keep=(nozzle,)) and waited for.",
+      "No moveto op, ever: the gantry is where the operator put it, and Session.check_pose holds the run to that pose.",
+      "window_abs_mm[0] = max(z_ref + lo, one step); [1] = z_ref + hi, cut at z_max_mm (the host's deepest Z, status.z_cfg.z_max_down_mm, when the status carries it; bottom_clamped says so); the top is never below one step (never the home position), the bottom never deeper than z_ref + 1.0. A hand-set depth past z_max_mm is focus_window_too_short.",
+      "max_depths = 1 + floor((bottom - top) / step); max_z_moves = max_depths (the first move up and each deeper depth) + 1 (the move back to the estimate) + 1 (the restore after a failure; a success does not use it)."
+    ]
+  },
+  "sample": {
+    "request": {"i": "<op index>", "status": "<fresh /api/status subset>"},
+    "live_example": {
+      "stage": "scan", "nozzle": 1, "z_mm": 5.25, "rel_mm": -0.75, "score": 0.000395, "sigma": 0.0000012, "mean": 118.4, "sat": 0.0,
+      "depth_k": 6, "depth_max": 11, "best_mm": 5.25, "falls": 0, "spread": 0.004, "tol": 0.03, "pose": 1, "poses": 1, "done": false
+    },
+    "live_required_keys": ["stage", "nozzle", "z_mm", "score", "sigma", "mean", "sat", "depth_k", "depth_max", "best_mm", "falls"],
+    "live_on_failure": {"failed": "<the reason id of the fail verdict>", "failed_detail": "<the same object as finish.detail will carry: the check that blocked and its numbers, so the page can say them even if the restore that follows is refused>"},
+    "replace_remaining_examples": {
+      "scan_move": [
+        {"op": "z", "nozzle": 1, "mm": 5.5, "why_fa": "<fa>"},
+        {"op": "wait", "ms": 325, "why_fa": "<fa>"},
+        {"op": "measure", "what": "focus", "cam": "bottom", "frames": 3, "nozzle": 1, "stage": "scan", "z_mm": 5.5, "why_fa": "<fa>"}
+      ],
+      "scan_done_go_to_estimate": [
+        {"op": "z", "nozzle": 1, "mm": 5.24, "why_fa": "<fa: back UP from the deepest depth to the estimate>"},
+        {"op": "wait", "ms": 351, "why_fa": "<fa>"},
+        {"op": "measure", "what": "focus", "cam": "bottom", "frames": 3, "nozzle": 1, "stage": "verify", "z_mm": 5.24, "why_fa": "<fa>"}
+      ],
+      "scan_failed_or_verify_failed_restore": [
+        {"op": "z", "nozzle": 1, "mm": 6.0, "why_fa": "<fa: back to the depth the operator set>"},
+        {"op": "wait", "ms": 375, "why_fa": "<fa>"}
+      ]
+    },
+    "rules": [
+      "Every op of a replace_remaining is z, wait or measure (what focus) of the chosen nozzle; no moveto, no r, no light, no z for another nozzle.",
+      "Every z mm of a re-plan lies in [window_abs_mm[0], window_abs_mm[1]] and is a multiple of 1 / z_pulses_per_mm; the estimate is never deeper than the deepest depth already scanned; a scan z is exactly one step deeper than the previous scan z.",
+      "After a failed scan the only continuation is the restore (z to z_ref_mm and its wait): no measure op remains, so next_i becomes null and the page goes to finish.",
+      "A sample whose frames do not settle, or are dark, is the existing refusal path (not_settled with what focus, camera_stale, focus_dark ...): the run ends there and the nozzle stays where the last sent move left it; the page says where."
+    ],
+    "settle": "The frames of one depth settle when focus_spread(scores) <= focus_settle_tol(sigma, score): at least vision_core's FOCUS_SETTLE_REL 0.03, more far from focus where the score is small against its noise. not_settled detail: {cam, t, spread, tol, what: 'focus'}."
+  },
+  "finish": {
+    "response_ok_example": {
+      "ok": true, "session_id": "0123456789abcdef", "kind": "focus", "disposition": "report", "verdict": "ok", "reason": null, "detail": {},
+      "result": {
+        "kind": "focus", "nozzle": 1, "z_ref_mm": 6.0, "z_ref_steps": 600, "z_ppm": 100.0,
+        "window_rel_mm": [-2.0, 0.5], "window_abs_mm": [4.0, 6.5], "step_mm": 0.25,
+        "depths_mm": [4.0, 4.25, 4.5, 4.75, 5.0, 5.25, 5.5, 5.75],
+        "scores": [0.00003, 0.000045, 0.00008, 0.00016, 0.00031, 0.000395, 0.0003, 0.00015],
+        "sigmas": [0.0000012, 0.0000012, 0.0000012, 0.0000012, 0.0000012, 0.0000012, 0.0000012, 0.0000012],
+        "means": [118.1, 118.3, 118.2, 118.5, 118.4, 118.4, 118.2, 118.3],
+        "sats": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        "stopped": "fell", "best_mm": 5.25, "peak_mm": 5.24, "peak_steps": 524, "method": "inv2",
+        "verify": {"depth_mm": 5.24, "score": 0.000393, "need": 0.000352, "ok": true},
+        "mean_drift_rel": 0.001, "mean_jitter_rel": 0.003, "reason": null,
+        "left_at_mm": 5.24, "left_at_basis": "commanded",
+        "moves": 10, "deepest_mm": 5.75, "max_depth_allowed_mm": 6.5, "raised": [2, 3],
+        "roi": [256, 204, 1024, 819], "image": {"w": 1280, "h": 1024},
+        "params": {"nozzle": 1, "window_mm": [-2.0, 0.5], "z_ms_per_mm": 100.0}
+      }
+    },
+    "response_fail_example": {
+      "ok": true, "session_id": "0123456789abcdef", "kind": "focus", "disposition": "report", "verdict": "fail",
+      "reason": "focus_peak_above_window",
+      "detail": {"nozzle": 1, "direction": "up", "z_ref_mm": 6.0, "left_at_mm": 6.0, "window_abs_mm": [4.0, 6.5], "best_mm": 4.0},
+      "result": "<the same keys as the ok example; peak_mm, peak_steps, method and verify are null; left_at_mm is z_ref_mm>"
+    },
+    "verdict_values": ["ok", "fail"],
+    "fail_reasons": [
+      "focus_dark", "focus_no_signal", "focus_flat", "focus_peak_above_window", "focus_peak_below_window",
+      "focus_low_prominence", "focus_saturated", "focus_exposure_unstable", "focus_verify_failed"
+    ],
+    "direction_hint": "detail.direction is 'up' for focus_peak_above_window, 'down' for focus_peak_below_window, else null. A HINT: observed once in a simulation of the pre-repo study (a few of the below-window cases came out labelled above-window; that study is not kept in this repository and no test here reproduces the count). Nothing moves on it.",
+    "left_at": {
+      "ok": "the estimate (peak_mm), commanded; the page leaves the nozzle there. Blocks 2 and 3 use NOZZLE 1's depth only, so this is their hand-set depth only when the focused nozzle is nozzle 1",
+      "fail": "z_ref_mm: the session ends with the restore move (a verdict of the scan or of its verify). A run that ends in the middle sends no restore",
+      "aborted_or_stopped": "not in a finish response: the page's own end-of-run text states the last sent move"
+    }
+  },
+  "focus_route": {
+    "request": "GET /api/v2/focus?cam=bottom&frames=3",
+    "response_example": {
+      "ok": true, "cam": "bottom", "score": 0.000395, "sigma": 0.0000012, "mean": 118.4, "sat": 0.0, "sig_n": 1.9,
+      "roi": [256, 204, 1024, 819], "frames": 3, "spread": 0.004, "tol": 0.03, "resolved": true, "settled": true,
+      "seq": 1234, "seqs": [1232, 1233, 1234], "frame_num": 1234, "age_ms": 40.0, "serial": "<camera serial>", "image": {"w": 1280, "h": 1024}, "elapsed_ms": 410.0
+    },
+    "rules": [
+      "No tip detection, no bottom map, no settle loop that can refuse: a reading that is not settled still comes back, with settled false, so a hand-focusing operator sees a number.",
+      "A frame too dark to score answers ok false, reason focus_dark, detail {cam, mean, min}; the usual camera refusals (camera_stale, pixel_format, ...) are unchanged.",
+      "score is the median of the frames' V.",
+      "resolved is true when the score is above zero and at least noise_k (4) times its own sigma. Where it is false the score is a number that means nothing, and settled is null there (never true): the tolerance is infinite for a score of 0 or less, so 'spread <= tol' would read true of noise."
+    ]
+  },
+  "page_must_have_text_for": {
+    "begin_refusals": ["z_scale_unknown", "ref_focus_not_set", "nozzle_unhomed", "focus_window_too_short"],
+    "fail_reasons": "see finish.fail_reasons",
+    "mid_run": ["not_settled (what focus)", "focus_dark", "camera_stale", "pose_mismatch", "stop_pressed", "cancelled"],
+    "each_text_names": "the check that blocked, what the numbers were, what clears it, and where the nozzle is left (a belief, never a reading)"
+  }
+}

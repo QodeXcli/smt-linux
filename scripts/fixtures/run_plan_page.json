@@ -1,0 +1,145 @@
+{
+  "v": 1,
+  "run_uid": "b3a9f1c2-5d4e-4f7a-9c1b-0e2d3f4a5b6c",
+  "job": {
+    "name": "panel.csv",
+    "sha256": "732c1a7c5019ba98566f04dba994391a806d0158d01f00170d0063f2da3e3e6a"
+  },
+  "mode": "production",
+  "settings": {
+    "batch": 4,
+    "pause_each": true,
+    "part_check": "off"
+  },
+  "fiducials": {
+    "dx": 0.12,
+    "dy": -0.08,
+    "theta_deg": 0.5,
+    "datum_id": "D1",
+    "source": "panel"
+  },
+  "placements": [
+    {
+      "idx": 0,
+      "board_k": 0,
+      "ref": "R1",
+      "pkg": "0402",
+      "side": "top",
+      "feeder": 3,
+      "nozzle": 1,
+      "x_mm": 110.077,
+      "y_mm": 124.789,
+      "rot_deg": 0.5
+    },
+    {
+      "idx": 1,
+      "board_k": 0,
+      "ref": "R2",
+      "pkg": "0402",
+      "side": "top",
+      "feeder": 3,
+      "nozzle": 2,
+      "x_mm": 120.077,
+      "y_mm": 124.876,
+      "rot_deg": 90.5
+    },
+    {
+      "idx": 2,
+      "board_k": 0,
+      "ref": "C1",
+      "pkg": "0603",
+      "side": "top",
+      "feeder": 5,
+      "nozzle": 3,
+      "x_mm": 109.99,
+      "y_mm": 134.789,
+      "rot_deg": -89.5
+    },
+    {
+      "idx": 3,
+      "board_k": 0,
+      "ref": "C2",
+      "pkg": "0805",
+      "side": "top",
+      "feeder": 7,
+      "nozzle": 4,
+      "x_mm": 119.989,
+      "y_mm": 134.876,
+      "rot_deg": -179.5
+    },
+    {
+      "idx": 4,
+      "board_k": 1,
+      "ref": "R1",
+      "pkg": "0402",
+      "side": "top",
+      "feeder": 3,
+      "nozzle": 1,
+      "x_mm": 170.075,
+      "y_mm": 125.313,
+      "rot_deg": 0.5
+    },
+    {
+      "idx": 5,
+      "board_k": 1,
+      "ref": "R2",
+      "pkg": "0402",
+      "side": "top",
+      "feeder": 3,
+      "nozzle": 2,
+      "x_mm": 180.074,
+      "y_mm": 125.4,
+      "rot_deg": 90.5
+    },
+    {
+      "idx": 6,
+      "board_k": 1,
+      "ref": "C1",
+      "pkg": "0603",
+      "side": "top",
+      "feeder": 5,
+      "nozzle": 3,
+      "x_mm": 169.987,
+      "y_mm": 135.312,
+      "rot_deg": -89.5
+    },
+    {
+      "idx": 7,
+      "board_k": 1,
+      "ref": "C2",
+      "pkg": "0805",
+      "side": "top",
+      "feeder": 7,
+      "nozzle": 4,
+      "x_mm": 179.987,
+      "y_mm": 135.399,
+      "rot_deg": -179.5
+    }
+  ],
+  "batches": [
+    [
+      0,
+      1,
+      2,
+      3
+    ],
+    [
+      4,
+      5,
+      6,
+      7
+    ]
+  ],
+  "skipped": [
+    {
+      "board_k": 0,
+      "ref": "U1",
+      "side": "bottom"
+    },
+    {
+      "board_k": 1,
+      "ref": "U1",
+      "side": "bottom"
+    }
+  ]
+}

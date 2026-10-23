@@ -1,0 +1,982 @@
+﻿# Offline test of the production-cycle data (plan step 15, 2026-10-21): the feeders, the pick and place depths, the board
+# surface, the tips, the packages, the reject station and the cycle settings are the server's data, in feeders.json and
+# cycle.json. docs/CYCLE-DATA.md has the schema, the routes and the refusal codes.
+#
+# It parses the server and takes the REAL functions of this step (the section between its header and "# Shared Live Machine
+# State"), the REAL motion gate (Get-GantryReadyProblem, with its arm, datum and corner rules), the REAL atomic writer
+# (Write-JsonAtomic, with its test seam), the REAL calibration reader (Read-CalibFile), the REAL state the server starts from
+# ($cal, $gantryCfg, $headCfg, $zTimingCfg, $machineState and the park values), the REAL machine-state loader and the REAL start-up
+# block, and the REAL request routes of this step, run as text inside a loop that answers once. The hardware is simulated:
+# Read-ZmcInteger answers from $script:dpos0 and $script:dpos1, Start-GantryMoveTo records its targets and returns the refusal
+# the test sets, Sync-Hardware-State counts, and Write-Journal, Send-Json and Send-Refusal record. Every file is in a temp folder
+# of this test's own.
+#
+#   (1)  plane fit: a least-squares plane through touch points, two of them tipped, is recovered exactly, and the hull is right;
+#   (2)  a target outside the touched area (hull plus board.margin_mm) is refused, and one inside the margin is not;
+#   (3)  tip arithmetic in both directions: a longer tip (negative delta) touches shallower and a shorter tip deeper, for a
+#        feeder's pick depth, a place depth, a recorded pick depth, and a tip from bottom focus or from a touch pair;
+#   (4)  missing inputs give a problem code and no number, in every function that returns a depth;
+#   (5)  a depth over z_max_down_mm is refused, and a depth not below home is refused;
+#   (6)  teach is refused without a datum, while disarmed, on a corner_manual datum while switch homing is available, when the
+#        ZMC cannot be asked, and outside the soft limits; each refusal writes nothing; the record written carries datum_id;
+#   (7)  an interrupted atomic write leaves the old file byte for byte with no temp file left; a file held by another program is
+#        tried again; a successful write keeps the previous file as .bak; a file held for good is reported and left as it was;
+#   (8)  a torn file, or one of a version this server does not read, is refused and left byte-identical; a missing file with a
+#        .bak beside it is refused and not replaced with the defaults; a calibration that cannot be read refuses the board;
+#   (9)  NaN, Infinity, -Infinity, a number too large for a double, text and a bare word are refused by name, before any write;
+#  (10)  everything holds under the fa-IR culture: numbers are read and written with a point, never a comma;
+#  (11)  the park report shows the code default and the machine-state.json value side by side, and resolves neither;
+#  (12)  the Z timing model is read from cycle.json at start-up, and an unreadable cycle.json leaves the built-in model in use;
+#  (13)  the routes are wired to their work: each answers the cycle view on success and the refusal with its code on failure,
+#        and a wrong method falls through with no answer;
+#  (14)  the journal knows the kinds and the cause this step writes, and the cause's rule is the first refusal rule;
+#  (15)  a field with no default is required: a package, reject, tip or board point missing one is refused, not read as zero;
+#  (16)  a field the server does not know is refused, not dropped; so is a key not written as the server writes it ('02', '03');
+#        a hand-edited blow.enabled true is refused on read;
+#  (17)  the choice words are case-sensitive ('Touch' and 'Pneumatic' are refused);
+#  (18)  a write whose result the reader would refuse is refused before anything is written (readback_refused);
+#  (19)  a depth is gated: the head's restart, the busy window of a Z move, an unconfirmed Z hold, a gantry still moving, a move
+#        awaiting its read-back, and a move judged off target (the depth, teach, board touch and reject station each refuse);
+#  (20)  a depth is recorded only with the nozzle within the 1 mm pocket tolerance, by the server's own belief of its place;
+#  (21)  the absolute positions are checked as sums (G + top_link + offset), the visit goes to the pocket's own Y, and the X and Y
+#        scales are read separately;
+#  (22)  the defaults and the nominal package thicknesses are asserted as values;
+#  (23)  the two views (GET /api/feeders, GET /api/cycle/data) fall through for any other method;
+#  (24)  every refusal code the step-15 section and its routes can answer with has a Persian sentence in REFUSAL_CODE_FA.
+#
+# WARNING None of this is a safety function, and it adds none. Teaching moves nothing; a pick or place depth is a commanded depth,
+# not a measurement of a lift; the Z timing model a route sets is the operator's figure, not one this server measured; and the
+# only motion here is the feeder visit, which goes through Start-GantryMoveTo. The standing residuals are unchanged: the E-stop is
+# single-channel and needs a person, and it is the only stop known to reach all three controllers; there is no external device
+# monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft limits live only in the
+# server); racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is a belief; and no software
+# stop is proven to reach the head board's Z lifts (the effect of 106r is unproven).
+#
+#   pwsh -NoProfile -File scripts/test_cycle_data.ps1
+#   (on the machine PC: powershell.exe -NoProfile -File scripts\test_cycle_data.ps1)
+param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
+$ErrorActionPreference = 'Stop'
+# The operator's culture: the numbers this step reads and writes must not depend on it.
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('fa-IR')
+[System.Threading.Thread]::CurrentThread.CurrentUICulture = [System.Globalization.CultureInfo]::GetCultureInfo('fa-IR')
+
+$fails = 0
+$total = 0
+function Check([bool]$ok, [string]$what) {
+    $script:total++
+    if ($ok) { "PASS $what" } else { "FAIL $what"; $script:fails++ }
+}
+
+$serverPath = (Resolve-Path $Server).Path
+$src = [System.IO.File]::ReadAllText($serverPath, [System.Text.Encoding]::UTF8)
+$tokens = $null; $errs = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errs)
+Check ($errs.Count -eq 0) "the server parses"
+$top = @($ast.EndBlock.Statements)
+$FuncAst = [System.Management.Automation.Language.FunctionDefinitionAst]
+$AssignAst = [System.Management.Automation.Language.AssignmentStatementAst]
+$IfAst = [System.Management.Automation.Language.IfStatementAst]
+
+# --- what is taken from the server ----------------------------------------------------------------------------------------
+
+$secOpen = "# ---- Production-cycle data (plan step 15, 2026-10-21)"
+$secClose = "`n# Shared Live Machine State`n"
+$i0 = $src.IndexOf($secOpen, [System.StringComparison]::Ordinal)
+$i1 = $src.IndexOf($secClose, [System.StringComparison]::Ordinal)
+Check ($i0 -ge 0 -and $i1 -gt $i0) "the step-15 section sits between its header and the live machine state"
+$sTok = $null; $sErr = $null
+$secAst = [System.Management.Automation.Language.Parser]::ParseInput($src.Substring($i0, $i1 - $i0), [ref]$sTok, [ref]$sErr)
+Check ($sErr.Count -eq 0) "the step-15 section parses"
+$secStmts = @($secAst.EndBlock.Statements)
+$secFnText = (@($secStmts | Where-Object { $_ -is $FuncAst }) | ForEach-Object { $_.Extent.Text }) -join "`n`n"
+$secRest = @($secStmts | Where-Object { -not ($_ -is $FuncAst) })
+# The constants come before the start-up block, which begins at $cycleAtStart. Found by name, not by position, so that a constant
+# added to the section does not move the split.
+$startIdx = -1
+for ($q = 0; $q -lt $secRest.Count; $q++) { if ($secRest[$q].Extent.Text -like '*$cycleAtStart = Get-CycleFileState*') { $startIdx = $q; break } }
+Check ($startIdx -ge 5) "the section's constants come before its start-up block, which begins at cycleAtStart"
+$constText = (@($secRest[0..($startIdx - 1)]) | ForEach-Object { $_.Extent.Text }) -join "`n"
+$startText = (@($secRest[$startIdx..($secRest.Count - 1)]) | ForEach-Object { $_.Extent.Text }) -join "`n"
+
+function Get-TopFunctionText([string[]]$names) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($n in $names) {
+        $hit = @($top | Where-Object { $_ -is $FuncAst -and $_.Name -eq $n })
+        if ($hit.Count -ne 1) { throw ("function " + $n + " is found " + $hit.Count + " times at the top level") }
+        [void]$out.Add($hit[0].Extent.Text)
+    }
+    return ($out -join "`n`n")
+}
+$serverFnText = Get-TopFunctionText @('Test-FiniteNumber', 'Get-CalibFrame', 'Read-CalibFile', 'Write-JsonAtomic', 'New-ActuatorRefusal', 'Get-ArmedRefusal', 'Get-GantryReadyProblem', 'Get-GantryOffTargetRefusal', 'Get-HeadRebootedText')
+
+function Get-TopAssignText([string[]]$names) {
+    $out = New-Object System.Collections.ArrayList
+    foreach ($n in $names) {
+        $hit = @($top | Where-Object { $_ -is $AssignAst -and $_.Left.VariablePath -and $_.Left.VariablePath.UserPath -eq $n })
+        if ($hit.Count -ne 1) { throw ("variable " + $n + " is assigned " + $hit.Count + " times at the top level") }
+        [void]$out.Add($hit[0].Extent.Text)
+    }
+    return ($out -join "`n")
+}
+$serverVarText = Get-TopAssignText @('cal', 'gantryCfg', 'headCfg', 'zTimingCfg', 'machineState', 'machineStateLoad', 'parkCodeDefault', 'parkFileValue')
+
+$loaderIf = @($top | Where-Object { $_ -is $IfAst -and $_.Clauses[0].Item1.Extent.Text -eq 'Test-Path $stateFile' })
+if ($loaderIf.Count -ne 1) { throw "the machine-state loader is not found once at the top level" }
+$loaderText = [string]$loaderIf[0].Extent.Text
+
+$rtOpen = "# ---- Production-cycle data (plan step 15, docs/CYCLE-DATA.md)"
+$rtClose = "            # Z home: the vendor's head reset (parameters + 101w, Invoke-HeadInit)."
+$r0 = $src.IndexOf($rtOpen, [System.StringComparison]::Ordinal)
+$r1 = $src.IndexOf($rtClose, [System.StringComparison]::Ordinal)
+Check ($r0 -gt 0 -and $r1 -gt $r0) "the step-15 routes sit between their header and the Z home route"
+# The routes are one block that answers once: 'continue' inside the do leaves it, and a route that does not match falls through.
+$routeBlock = [scriptblock]::Create("do {`n" + $src.Substring($r0, $r1 - $r0) + "`n} while (`$false)")
+
+# --- the simulated hardware, the journal and the answers -------------------------------------------------------------------
+
+$dir = Join-Path ([System.IO.Path]::GetTempPath()) ("cycledata-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $dir | Out-Null
+$scriptDir = $dir
+$calibFile = Join-Path $dir "nozzle-calibration.json"
+$feedersFile = Join-Path $dir "feeders.json"
+$cycleFile = Join-Path $dir "cycle.json"
+$stateFile = Join-Path $dir "machine-state.json"
+$script:jlog = New-Object System.Collections.ArrayList
+$script:moveCalls = New-Object System.Collections.ArrayList
+$script:dpos0 = 0
+$script:dpos1 = 0
+$script:controllerConnected = $true
+$script:switchHome = $false
+$script:moveRefusal = $null
+$script:syncs = 0
+$script:sent = $null; $script:sentCount = 0
+$script:refusal = $null; $script:refusalCount = 0
+$script:seamHits = 0
+$script:jsonAtomicBeforeSwap = $null
+$script:gantryTarget = $null
+$script:gantryOffTarget = $null
+
+function Read-ZmcInteger([string]$cmd) {
+    if ($cmd -eq '?DPOS(0)') { return $script:dpos0 }
+    if ($cmd -eq '?DPOS(1)') { return $script:dpos1 }
+    return $null
+}
+# The simulated clock the nozzle busy window reads (the server's Get-MonoMs is not extracted: this test puts its own in its place).
+$script:nowMs = 0.0
+$script:axesIdle = $true
+function Get-MonoMs { return [double]$script:nowMs }
+function Test-AxesIdle { return ($script:axesIdle -ne $false) }
+function Test-SwitchHomeAvailable { return [bool]$script:switchHome }
+function Get-StopRefusal { return $null }
+function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
+    [void]$script:moveCalls.Add(@{ x = $x; y = $y })
+    return $script:moveRefusal
+}
+function Sync-Hardware-State { $script:syncs++ }
+function Write-Journal([string]$kind, [string]$msg = "", $data = $null, [string]$subj = "") {
+    [void]$script:jlog.Add(@{ kind = $kind; msg = $msg; data = $data; subj = $subj })
+}
+function Send-Json($obj) { $script:sent = $obj; $script:sentCount++ }
+function Send-Refusal([string]$msg, [string]$code = "") { $script:refusal = @{ text = $msg; code = $code }; $script:refusalCount++ }
+
+# The real functions and state, then the section's own functions and constants, then its start-up block (run where a test wants it).
+. ([scriptblock]::Create(@($serverFnText, $serverVarText, $secFnText, $constText) -join "`n`n"))
+
+function Invoke-CycleRoute([string]$path, [string]$verb, [hashtable]$query = @{}) {
+    $script:sent = $null; $script:refusal = $null
+    $urlPath = $path
+    $method = $verb
+    $request = [pscustomobject]@{ QueryString = (New-Qs $query) }
+    . $routeBlock
+}
+function New-Qs([hashtable]$h) {
+    $c = New-Object System.Collections.Specialized.NameValueCollection
+    foreach ($k in $h.Keys) { $c.Add([string]$k, [string]$h[$k]) }
+    return ,$c
+}
+
+function Write-TestText([string]$path, [string]$text) {
+    [System.IO.File]::WriteAllText($path, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+function Read-TestBytes([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return [System.IO.File]::ReadAllBytes($path)
+}
+function Same-Bytes($a, $b) {
+    if ($null -eq $a -or $null -eq $b) { return ($null -eq $a -and $null -eq $b) }
+    if ($a.Length -ne $b.Length) { return $false }
+    for ($i = 0; $i -lt $a.Length; $i++) { if ($a[$i] -ne $b[$i]) { return $false } }
+    return $true
+}
+function Count-Tmp { return @(Get-ChildItem -LiteralPath $dir -Force -Filter ".*.tmp" -ErrorAction SilentlyContinue).Count }
+function Read-Json([string]$path) {
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return ([System.IO.File]::ReadAllText($path, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
+}
+function New-TestPoint([double]$x, [double]$y, [double]$d, [int]$n) {
+    return [ordered]@{ x_mm = $x; y_mm = $y; depth_mm = $d; nozzle = $n; at = "t"; job = "J"; datum_id = "d1"; offset_measured = $true }
+}
+function Set-Gantry([double]$x, [double]$y) {
+    $script:dpos0 = [long][Math]::Round($x * [double]$cal.pulses_per_mm_x * [double]$cal.x_sign)
+    $script:dpos1 = [long][Math]::Round($y * [double]$cal.pulses_per_mm_y)
+}
+function Set-Nozzle([int]$n, $mm) {
+    $machineState.z_heights["z_$n"] = [int][Math]::Round([double]$mm * [double]$headCfg.z_pulses_per_mm)
+}
+function Set-CalibFixture([bool]$nozzle2Calibrated = $true) {
+    $o = [ordered]@{
+        version = 1; offset_frame = 'nozzle_1'
+        top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }
+        nozzles = [ordered]@{
+            '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true; focus_z_steps = 1000 }
+            '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2.0; calibrated = $nozzle2Calibrated; focus_z_steps = 1030 }
+        }
+    }
+    Write-TestText $calibFile ($o | ConvertTo-Json -Depth 6)
+}
+function Reset-Fixture {
+    foreach ($p in @($calibFile, $feedersFile, $cycleFile, $stateFile)) {
+        foreach ($x in @($p, ($p + ".bak"))) { if (Test-Path -LiteralPath $x) { Remove-Item -LiteralPath $x -Force } }
+    }
+    foreach ($t in @(Get-ChildItem -LiteralPath $dir -Force -Filter ".*.tmp" -ErrorAction SilentlyContinue)) { Remove-Item -LiteralPath $t.FullName -Force }
+    $script:jlog.Clear(); $script:moveCalls.Clear(); $script:moveRefusal = $null
+    $script:sent = $null; $script:sentCount = 0; $script:refusal = $null; $script:refusalCount = 0
+    $script:syncs = 0; $script:switchHome = $false; $script:jsonAtomicBeforeSwap = $null; $script:seamHits = 0
+    $script:gantryTarget = $null; $script:gantryOffTarget = $null; $script:controllerConnected = $true
+    $script:nowMs = 0.0; $script:axesIdle = $true
+    $machineState.head_needs_reset = $false; $machineState.head_restarted_at = $null
+    $machineState.z_state = @{}
+    $machineState.armed = $true; $machineState.gantry_enabled = $true; $machineState.datum_set = $true
+    $machineState.datum_source = "mark"; $machineState.datum_id = "d0000000001"
+    $machineState.z_homed = $true; $machineState.z_unhomed = @()
+    $machineState.z_heights = @{}
+    for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 0 }
+    $zTimingCfg.base_ms = 300.0; $zTimingCfg.ms_per_mm = 100.0; $zTimingCfg.source = 'assumed'
+    $gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1
+    Set-Gantry 300.0 50.0
+    Set-CalibFixture
+}
+
+# =====================================================================================================================
+# (1)-(5): the arithmetic, on objects, with no file
+# =====================================================================================================================
+$cyc = New-CycleDefaults
+$cyc.board.points = @(
+    (New-TestPoint 0 0 10.0 1), (New-TestPoint 100 0 12.0 1), (New-TestPoint 0 100 11.0 1), (New-TestPoint 100 100 13.0 1),
+    (New-TestPoint 50 50 11.5 1), (New-TestPoint 25 25 10.25 2), (New-TestPoint 75 75 12.65 3)
+)
+$cyc.tips['2'] = [ordered]@{ delta_mm = -0.5; source = 'touch' }
+$cyc.tips['3'] = [ordered]@{ delta_mm = 0.4; source = 'touch' }
+
+$pl = Get-BoardPlane $cyc "d1"
+Check ($pl.problem -eq "" -and $pl.used -eq 7 -and [Math]::Abs($pl.a - 0.02) -lt 1e-9 -and [Math]::Abs($pl.b - 0.01) -lt 1e-9 -and [Math]::Abs($pl.c - 10.0) -lt 1e-9) "(1) the plane through 7 touch points, two of them tipped (delta -0.5 and +0.4), is recovered exactly: a 0.02, b 0.01, c 10"
+Check (@($pl.hull).Count -eq 4) "(1) the hull of the touched points is the four corners of the square"
+Check ((Get-HullDistance 50 50 $pl.hull) -eq 0) "(1) a point inside the hull is at distance 0"
+Check ([Math]::Abs((Get-HullDistance 103 50 $pl.hull) - 3.0) -lt 1e-9) "(1) a point 3 mm past an edge is 3 mm from the hull"
+$pdPlain = Get-BoardPlane $cyc "other-datum"
+Check ($pdPlain.datum_mismatch -eq 7 -and $pdPlain.problem -eq "") "(1) a surface built under another datum is shown (datum_mismatch counted), not refused"
+
+$p1 = Get-PlaceDepth 1 50 50 "0402" $cyc 42 "d1"
+Check ($p1.problem -eq "" -and [Math]::Abs($p1.mm - 11.15) -lt 1e-9) "(3) a place on the reference nozzle at (50, 50): surface 11.5 less the 0402 thickness 0.35 is 11.15"
+$p2 = Get-PlaceDepth 2 50 50 "0402" $cyc 42 "d1"
+Check ($p2.problem -eq "" -and [Math]::Abs($p2.mm - 10.65) -lt 1e-9) "(3) nozzle 2, a longer tip (delta -0.5), places 0.5 mm shallower: 10.65"
+$p3 = Get-PlaceDepth 3 50 50 "0402" $cyc 42 "d1"
+Check ($p3.problem -eq "" -and [Math]::Abs($p3.mm - 11.55) -lt 1e-9) "(3) nozzle 3, a shorter tip (delta +0.4), places 0.4 mm deeper: 11.55"
+$po = Get-PlaceDepth 1 300 300 "0402" $cyc 42 "d1"
+Check ($po.problem -eq "place_outside_touched_area" -and $null -eq $po.mm) "(2) a target at (300, 300) is outside the touched area and gives place_outside_touched_area, with no number"
+$pm = Get-PlaceDepth 1 102 50 "0402" $cyc 42 "d1"
+Check ($pm.problem -eq "" -and [Math]::Abs($pm.mm - 12.19) -lt 1e-9) "(2) a target 2 mm past the edge is inside the 3 mm margin: 12.19"
+
+$fd = New-FeederRecord
+$fd.pick_depth_mm = 20.0
+$k1 = Get-PickDepth $fd 1 $cyc 42
+$k2 = Get-PickDepth $fd 2 $cyc 42
+$k3 = Get-PickDepth $fd 3 $cyc 42
+Check ($k1.problem -eq "" -and [Math]::Abs($k1.mm - 20.0) -lt 1e-9) "(3) a pick on the reference nozzle at a referred 20.0 is 20.0"
+Check ($k2.problem -eq "" -and [Math]::Abs($k2.mm - 19.5) -lt 1e-9) "(3) nozzle 2 (delta -0.5) picks at 19.5: the referred depth plus its delta"
+Check ($k3.problem -eq "" -and [Math]::Abs($k3.mm - 20.4) -lt 1e-9) "(3) nozzle 3 (delta +0.4) picks at 20.4: the other direction"
+$cyc.pick_bite_mm.mm = 1.5
+$kb = Get-PickDepth $fd 1 $cyc 42
+Check ($kb.problem -eq "" -and [Math]::Abs($kb.mm - 21.5) -lt 1e-9) "(3) the pick bite is added: 20.0 + 1.5 = 21.5"
+$cyc.pick_bite_mm.mm = 0.0
+
+# (4) missing inputs
+$fnone = New-FeederRecord
+$m1 = Get-PickDepth $fnone 1 $cyc 42
+Check ($m1.problem -eq "pick_depth_missing" -and $null -eq $m1.mm) "(4) a feeder with no pick depth gives pick_depth_missing, and no number"
+$m2 = Get-PickDepth $fd 4 $cyc 42
+Check ($m2.problem -eq "tip_unknown" -and $null -eq $m2.mm) "(4) a nozzle with no tip delta gives tip_unknown, and no number"
+$m3 = Get-PlaceDepth 4 50 50 "0402" $cyc 42 "d1"
+Check ($m3.problem -eq "tip_unknown" -and $null -eq $m3.mm) "(4) a place by a nozzle with no tip delta gives tip_unknown"
+$m4 = Get-PlaceDepth 1 50 50 "0999" $cyc 42 "d1"
+Check ($m4.problem -eq "package_unknown" -and $null -eq $m4.mm) "(4) a package with no thickness gives package_unknown"
+$m5 = Get-PlaceDepth 1 ([double]::NaN) 50 "0402" $cyc 42 "d1"
+Check ($m5.problem -eq "target_not_number" -and $null -eq $m5.mm) "(4) a NaN target gives target_not_number, and no number"
+$m6 = Get-PlaceDepth 1 ([double]::PositiveInfinity) 50 "0402" $cyc 42 "d1"
+Check ($m6.problem -eq "target_not_number" -and $null -eq $m6.mm) "(4) an infinite target gives target_not_number, and no number"
+$two = New-CycleDefaults
+$two.board.points = @((New-TestPoint 0 0 10.0 1), (New-TestPoint 100 0 12.0 1))
+$m7 = Get-BoardPlane $two ""
+Check ($m7.problem -eq "board_points_insufficient" -and $m7.used -eq 2) "(4) a board surface from 2 points gives board_points_insufficient"
+$col = New-CycleDefaults
+$col.board.points = @((New-TestPoint 0 0 10.0 1), (New-TestPoint 50 50 11.0 1), (New-TestPoint 100 100 12.0 1))
+$m8 = Get-BoardPlane $col ""
+Check ($m8.problem -eq "board_degenerate") "(4) three touch points on one line give board_degenerate, not a plane"
+$untip = New-CycleDefaults
+$untip.board.points = @((New-TestPoint 0 0 10.0 1), (New-TestPoint 100 0 12.0 1), (New-TestPoint 0 100 11.0 1), (New-TestPoint 40 40 9.0 4))
+$m9 = Get-BoardPlane $untip ""
+Check ($m9.problem -eq "" -and $m9.used -eq 3 -and $m9.untipped -eq 1) "(4) a touch by a nozzle with no tip delta is left out and counted, and the plane is fitted from the rest"
+Check ((Get-TipDelta 1 $cyc).mm -eq 0.0 -and (Get-TipDelta 9 $cyc).problem -eq "tip_unknown") "(3) the reference nozzle's tip is zero by definition; an unknown nozzle's tip is tip_unknown"
+
+# (5) limits
+$hi = New-FeederRecord; $hi.pick_depth_mm = 41.9
+$lim1 = Get-PickDepth $hi 1 $cyc 42
+$cyc.pick_bite_mm.mm = 2.0
+$lim2 = Get-PickDepth $hi 1 $cyc 42
+$cyc.pick_bite_mm.mm = 0.0
+Check ($lim2.problem -eq "depth_over_max" -and $null -eq $lim2.mm) "(5) a pick depth of 43.9 is refused as deeper than z_max_down_mm 42, with no number"
+Check ($lim1.problem -eq "" -and [Math]::Abs($lim1.mm - 41.9) -lt 1e-9) "(5) a pick depth of 41.9 is inside the limit"
+$lo = New-FeederRecord; $lo.pick_depth_mm = -1.0
+$lim3 = Get-PickDepth $lo 1 $cyc 42
+Check ($lim3.problem -eq "depth_not_below_home" -and $null -eq $lim3.mm) "(5) a depth above home is refused as not below home"
+$lim4 = Get-PlaceDepth 1 50 50 "0402" $cyc 5
+Check ($lim4.problem -eq "depth_over_max" -and $null -eq $lim4.mm) "(5) a place deeper than the given limit is refused with depth_over_max"
+
+# The tip, both sources, in the same sign: a touch pair and the bottom-focus difference.
+Reset-Fixture
+Set-Gantry 300.0 50.0
+Set-Nozzle 1 10.0
+$bt1 = Invoke-BoardTouch "1" "J1"
+Check ($bt1.ok) "(3) a board touch with nozzle 1 at 10.0 mm, over (300, 50), is recorded"
+Set-Gantry 298.5 52.0
+Set-Nozzle 2 9.7
+$bt2 = Invoke-BoardTouch "2" "J1"
+Check ($bt2.ok -and $bt2.message -like "Board touch recorded: nozzle 2*") "(3) nozzle 2 touches the same spot 9.7 mm down, over (298.5, 52): the tip is at the nozzle 1 spot"
+$tt = Invoke-TipSet "2" "touch"
+Check ($tt.ok -and [Math]::Abs(([double](Read-Json $cycleFile).tips.'2'.delta_mm) + 0.3) -lt 1e-9) "(3) a tip from a touch pair: nozzle 2 at 9.7 against nozzle 1 at 10.0 is delta -0.3, a longer tip"
+$tfocus = Invoke-TipSet "2" "bottom_focus"
+Check ($tfocus.ok -and [Math]::Abs(([double](Read-Json $cycleFile).tips.'2'.delta_mm) - 0.3) -lt 1e-9) "(3) a tip from bottom focus: (1030 - 1000) steps at 100 steps/mm is +0.3, a shorter tip"
+Check ((Read-Json $cycleFile).tips.'2'.source -eq "bottom_focus") "(3) the tip's source is recorded as bottom_focus"
+Set-CalibFixture $false
+$tnc = Invoke-TipSet "2" "bottom_focus"
+Check (-not $tnc.ok -and $tnc.code -eq "tip_focus_not_measured") "(3) a bottom focus that is not calibrated true is refused, and the factory focus is not imported"
+$tref = Invoke-TipSet "1" "touch"
+Check (-not $tref.ok -and $tref.code -eq "tip_is_reference") "(3) the reference nozzle's tip cannot be set: it is the zero"
+$tsrc = Invoke-TipSet "2" "guess"
+Check (-not $tsrc.ok -and $tsrc.code -eq "tip_source") "(3) a tip source other than bottom_focus or touch is refused"
+Reset-Fixture
+$noPair = Invoke-TipSet "3" "touch"
+Check (-not $noPair.ok -and $noPair.code -eq "tip_touch_pair_missing") "(3) a touch tip with no touch pair at the same spot is refused, and says which pair"
+
+# =====================================================================================================================
+# (6): teach and its gates, with the real motion gate
+# =====================================================================================================================
+Reset-Fixture
+$machineState.datum_set = $false
+$g1 = Invoke-FeederTeach "3"
+Check (-not $g1.ok -and $g1.text -like "No datum set*" -and -not (Test-Path -LiteralPath $feedersFile)) "(6) teach without a datum is refused, its text names the datum, and nothing is written"
+Reset-Fixture
+$machineState.armed = $false
+$g2 = Invoke-FeederTeach "3"
+Check (-not $g2.ok -and $g2.text -like "Machine is DISARMED*" -and -not (Test-Path -LiteralPath $feedersFile)) "(6) teach while disarmed is refused, and nothing is written"
+Reset-Fixture
+$machineState.datum_source = "corner_manual"
+$script:switchHome = $true
+$g3 = Invoke-FeederTeach "3"
+Check (-not $g3.ok -and $g3.text -like "This datum came from the gantry being pushed*" -and -not (Test-Path -LiteralPath $feedersFile)) "(6) teach on a corner_manual datum while switch homing is available is refused, and says to press Reset"
+Reset-Fixture
+$machineState.datum_source = "corner_manual"
+$script:switchHome = $false
+$g4 = Invoke-FeederTeach "3"
+Check ($g4.ok) "(6) a corner_manual datum with no switch homing available may teach"
+Reset-Fixture
+$script:dpos0 = $null
+$g5 = Invoke-FeederTeach "3"
+Check (-not $g5.ok -and $g5.code -eq "gantry_position_unread" -and -not (Test-Path -LiteralPath $feedersFile)) "(6) a ZMC that does not answer the position read refuses the teach, with gantry_position_unread, and writes nothing"
+Reset-Fixture
+Set-Gantry ([double]$cal.x_max_safe_mm + 50.0) 50.0
+$g6 = Invoke-FeederTeach "3"
+Check (-not $g6.ok -and $g6.code -eq "outside_soft_limits" -and -not (Test-Path -LiteralPath $feedersFile)) "(6) a position outside the soft limits is refused, not clamped, and nothing is written"
+Reset-Fixture
+$g7 = Invoke-FeederTeach "3"
+Check ($g7.ok -and $g7.message -like "Feeder 3 taught at X 300*") "(6) teach at a legal point succeeds and says where"
+$fj = Read-Json $feedersFile
+Check ([Math]::Abs([double]$fj.feeders.'3'.x_mm - 300.0) -lt 0.001 -and [Math]::Abs([double]$fj.feeders.'3'.y_mm - 50.0) -lt 0.001) "(6) the record holds the position the ZMC reported: X 300, Y 50"
+Check ($fj.feeders.'3'.datum_id -eq "d0000000001" -and $fj.feeders.'3'.xy_source -eq "taught_topcam") "(6) the stored record carries the datum_id it was taught under, and its source"
+Check (@($script:jlog | Where-Object { $_.kind -eq "config.changed" -and $_.data.what -eq "feeder_position" }).Count -eq 1 -and @($script:jlog | Where-Object { $_.kind -eq "feeder.taught" }).Count -eq 1) "(6) the teach journals config.changed and feeder.taught, once each"
+$vis = Invoke-FeederVisit "3"
+Check ($vis.ok -and $script:moveCalls.Count -eq 1 -and [Math]::Abs([double]$script:moveCalls[0].x - 300.0) -lt 0.001) "(13) a visit to a taught feeder asks Start-GantryMoveTo for its point, and no other move"
+$visNo = Invoke-FeederVisit "4"
+Check (-not $visNo.ok -and $visNo.code -eq "feeder_not_taught") "(6) a visit to a feeder with no taught position is refused: feeder_not_taught"
+$script:moveRefusal = @{ text = "Target refused by the soft limits"; code = "soft_limit" }
+$visRef = Invoke-FeederVisit "3"
+$script:moveRefusal = $null
+Check (-not $visRef.ok -and $visRef.code -eq "soft_limit") "(6) a move refused by Start-GantryMoveTo passes its text and code through"
+
+# =====================================================================================================================
+# (6)-(8) feeder depths, the board, the tips, the reject station, the packages: through the files
+# =====================================================================================================================
+Reset-Fixture
+Set-Nozzle 1 0
+$dh = Invoke-FeederDepth "3" "1"
+Check (-not $dh.ok -and $dh.code -eq "depth_not_below_home") "(5) a nozzle at home is not a pick depth: depth_not_below_home"
+# Feeder 3 taught at (300, 50). Nozzle 2's place is G + top_link (10, 5) + its offset (1.5, -2), so the gantry at (288.5, 47) puts
+# nozzle 2 over the pocket at (300, 50).
+Set-Gantry 300.0 50.0
+$tf0 = Invoke-FeederTeach "3"
+Check ($tf0.ok) "(6) feeder 3 is taught at (300, 50), for the pocket checks of the depth tests"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 19.5
+$dt = Invoke-FeederDepth "3" "2"
+Check (-not $dt.ok -and $dt.code -eq "tip_unknown" -and $null -eq (Read-Json $feedersFile).feeders.'3'.pick_depth_mm) "(4) a pick depth needs the nozzle's tip first: tip_unknown, and nothing is written"
+Set-Nozzle 2 43.0
+$dz = Invoke-FeederDepth "3" "2"
+Check (-not $dz.ok -and $dz.code -eq "depth_over_max") "(5) a nozzle 43 mm down is deeper than z_max_down_mm 42: depth_over_max"
+$machineState.z_homed = $false
+$dn = Invoke-FeederDepth "3" "2"
+$machineState.z_homed = $true
+Check (-not $dn.ok -and $dn.code -eq "nozzle_height_unknown") "(4) a nozzle with no known height gives nozzle_height_unknown, and no number"
+Reset-Fixture
+Set-Gantry 300.0 50.0
+Set-Nozzle 1 10.0
+$bt1b = Invoke-BoardTouch "1" "J1"
+Set-Gantry 298.5 52.0
+Set-Nozzle 2 9.7
+$bt2b = Invoke-BoardTouch "2" "J1"
+$tb = Invoke-TipSet "2" "touch"
+Check ($tb.ok) "(3) the tip for nozzle 2 is set from its touch pair (-0.3)"
+Set-Gantry 300.0 50.0
+$tf1 = Invoke-FeederTeach "3"
+Check ($tf1.ok) "(6) feeder 3 is taught at (300, 50) again, after the board touches"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 19.5
+$dok = Invoke-FeederDepth "3" "2"
+$rec3 = (Read-Json $feedersFile).feeders.'3'
+Check ($dok.ok -and [Math]::Abs([double]$rec3.pick_depth_mm - 19.8) -lt 1e-9 -and [Math]::Abs([double]$rec3.depth_delta_mm + 0.3) -lt 1e-9) "(3) a pick depth recorded by nozzle 2 at 19.5 is referred to the reference nozzle: 19.5 - (-0.3) = 19.8, and the delta is kept"
+Check ($rec3.depth_source -eq "touch" -and [int]$rec3.depth_nozzle -eq 2) "(3) the recorded depth names its source and its nozzle"
+$pkFromRec = Get-PickDepth (Complete-FeederRecord $rec3) 2 (Complete-CycleData (Read-Json $cycleFile)) 42
+Check ($pkFromRec.problem -eq "" -and [Math]::Abs($pkFromRec.mm - 19.5) -lt 1e-9) "(3) read back, nozzle 2's pick depth on that feeder is 19.8 + (-0.3) = 19.5, the same depth it was recorded at"
+
+$bf = Invoke-BoardTouch "2" "J2"
+Check ($bf.ok -and @((Read-Json $cycleFile).board.points).Count -ge 1) "(8) a board touch is written to cycle.json"
+Reset-Fixture
+Set-Nozzle 2 0
+$bh = Invoke-BoardTouch "2" "J1"
+Check (-not $bh.ok -and $bh.code -eq "depth_not_below_home") "(5) a board touch by a nozzle at home is refused"
+Reset-Fixture
+$full = New-CycleDefaults
+for ($i = 0; $i -lt 200; $i++) { $full.board.points += ,(New-TestPoint 1 1 5.0 1) }
+[void](Save-CycleFile $cycleFile $full)
+Set-Nozzle 1 5.0
+$bfull = Invoke-BoardTouch "1" "J1"
+Check (-not $bfull.ok -and $bfull.code -eq "board_full") "(5) a board of 200 touch points refuses another touch: board_full"
+$bclr = Invoke-BoardClear
+Check ($bclr.ok -and @((Read-Json $cycleFile).board.points).Count -eq 0) "(8) the board surface clears, and the tips, packages and reject station are kept"
+
+$pk1 = Invoke-PackageSet "0402" "0.4"
+Check ($pk1.ok -and [Math]::Abs([double](Read-Json $cycleFile).packages.'0402'.thickness_mm - 0.4) -lt 1e-9 -and (Read-Json $cycleFile).packages.'0402'.source -eq "measured") "(8) a package's thickness is set, and its source is measured"
+$pk2 = Invoke-PackageSet "0999" "0.4"
+Check (-not $pk2.ok -and $pk2.code -eq "package_unknown") "(4) a package that is not one of the five is refused"
+$pk3 = Invoke-PackageSet "0603" "0"
+Check (-not $pk3.ok -and $pk3.code -eq "package_value") "(9) a package thickness of 0 is refused, the minimum being 0.01"
+$rj0 = Invoke-RejectDropDepth "5"
+Check (-not $rj0.ok -and $rj0.code -eq "reject_station_missing") "(8) a drop depth with no reject station recorded is refused"
+Set-Gantry 400.0 60.0
+$rj1 = Invoke-RejectSetHere
+Check ($rj1.ok -and (Read-Json $cycleFile).reject.datum_id -eq "d0000000001") "(8) the reject station is recorded at the gantry point, under its datum"
+$rj2 = Invoke-RejectDropDepth "5"
+Check ($rj2.ok -and [Math]::Abs([double](Read-Json $cycleFile).reject.drop_depth_mm - 5.0) -lt 1e-9) "(8) the drop depth is set once the station is recorded"
+$rj3 = Invoke-RejectSetHere
+Check ($rj3.ok -and [Math]::Abs([double](Read-Json $cycleFile).reject.drop_depth_mm - 5.0) -lt 1e-9) "(8) recording the station again keeps its drop depth"
+$rj4 = Invoke-RejectDropDepth "50"
+Check (-not $rj4.ok -and $rj4.code -eq "drop_depth") "(5) a drop depth deeper than z_max_down_mm is refused"
+$script:switchHome = $false
+$machineState.datum_set = $false
+$rj5 = Invoke-RejectSetHere
+Check (-not $rj5.ok -and $rj5.text -like "No datum set*") "(6) the reject station is recorded only through the same gate as a teach"
+$machineState.datum_set = $true
+
+Reset-Fixture
+$zt = Invoke-ZTimingSet "350" "120"
+Check ($zt.ok -and $zTimingCfg.base_ms -eq 350.0 -and $zTimingCfg.ms_per_mm -eq 120.0 -and $zTimingCfg.source -eq "measured") "(13) a measured Z timing model is written and used by the Z moves from now on"
+Check ((Read-Json $cycleFile).z_timing.source -eq "measured") "(13) cycle.json says the Z timing came from a measurement"
+$zt2 = Invoke-ZTimingSet "NaN" "120"
+Check (-not $zt2.ok -and $zt2.code -eq "z_timing_value" -and $zTimingCfg.base_ms -eq 350.0) "(9) a NaN Z base is refused, and the model in use is unchanged"
+
+# =====================================================================================================================
+# (7)-(9): atomic writes, torn files, held files, NaN and Infinity
+# =====================================================================================================================
+Reset-Fixture
+$cd = New-CycleDefaults
+$cd.board.margin_mm = 4.0
+$w1 = Save-CycleFile $cycleFile $cd
+Check ($w1 -eq "" -and (Test-Path -LiteralPath $cycleFile)) "(7) the first write creates cycle.json"
+$before = Read-TestBytes $cycleFile
+$cd.board.margin_mm = 5.0
+$script:jsonAtomicBeforeSwap = { param($t, $f) throw "simulated power cut between the temp write and the swap" }
+$w2 = Save-CycleFile $cycleFile $cd
+$script:jsonAtomicBeforeSwap = $null
+Check ($w2 -ne "") "(7) an interrupted write is reported, not swallowed"
+Check (Same-Bytes $before (Read-TestBytes $cycleFile)) "(7) an interrupted write leaves cycle.json byte for byte as it was"
+Check ((Count-Tmp) -eq 0 -and -not (Test-Path -LiteralPath ($cycleFile + ".bak"))) "(7) no temp file and no .bak is left by an interrupted write"
+$script:seamHits = 0
+$script:jsonAtomicBeforeSwap = { param($t, $f) if ($script:seamHits -lt 2) { $script:seamHits++; throw (New-Object System.IO.IOException "held by another program") } }
+$w3 = Save-CycleFile $cycleFile $cd
+$script:jsonAtomicBeforeSwap = $null
+Check ($w3 -eq "" -and $script:seamHits -eq 2 -and (Read-Json $cycleFile).board.margin_mm -eq 5) "(7) a file held by another program for two tries is written on the third"
+$prev = Read-TestBytes $cycleFile
+$cd.board.margin_mm = 6.0
+$w4 = Save-CycleFile $cycleFile $cd
+Check ($w4 -eq "" -and (Same-Bytes $prev (Read-TestBytes ($cycleFile + ".bak")))) "(7) a successful write keeps the previous cycle.json as .bak"
+$script:seamHits = 0
+$script:jsonAtomicBeforeSwap = { param($t, $f) $script:seamHits++; throw (New-Object System.IO.IOException "held for good") }
+$before2 = Read-TestBytes $cycleFile
+$w5 = Save-CycleFile $cycleFile $cd
+$script:jsonAtomicBeforeSwap = $null
+Check ($w5 -ne "" -and $script:seamHits -eq 4 -and (Same-Bytes $before2 (Read-TestBytes $cycleFile)) -and (Count-Tmp) -eq 0) "(7) a file that stays held is tried four times, reported, and left byte for byte, with no temp file"
+
+Reset-Fixture
+Write-TestText $cycleFile '{"version": 1, "board": {"points": ['
+$torn = Read-TestBytes $cycleFile
+$tcs = Get-CycleFileState
+Check ($tcs.problem -like "cycle.json is unreadable*") "(8) a torn cycle.json is read as unreadable, not as the defaults"
+$tw1 = Invoke-CycleSet @{ hover_mm = "8" }
+Check (-not $tw1.ok -and $tw1.code -eq "cycle_file" -and (Same-Bytes $torn (Read-TestBytes $cycleFile))) "(8) a settings write over a torn cycle.json refuses, and the file is byte-identical"
+Set-Nozzle 1 10.0
+$tw2 = Invoke-BoardTouch "1" "J1"
+Check (-not $tw2.ok -and $tw2.code -eq "cycle_file" -and (Same-Bytes $torn (Read-TestBytes $cycleFile))) "(8) a board touch over a torn cycle.json refuses, and the file is byte-identical"
+Write-TestText $cycleFile '{"version": 2}'
+$vfile = Get-CycleFileState
+Check ($vfile.problem -like "cycle.json is a version this server does not read*") "(8) a cycle.json of a version this server does not read is refused"
+
+Reset-Fixture
+Write-TestText $feedersFile '[1, 2'
+$tornF = Read-TestBytes $feedersFile
+$tfe = Invoke-FeederSet "3" @{ interval = "40" }
+Check (-not $tfe.ok -and $tfe.code -eq "feeders_file" -and (Same-Bytes $tornF (Read-TestBytes $feedersFile))) "(8) a torn feeders.json refuses a feeder write, and the file is left as it was"
+Reset-Fixture
+Write-TestText ($cycleFile + ".bak") '{"version": 1}'
+$mb = Get-CycleFileState
+Check ($mb.problem -like "cycle.json is missing, but cycle.json.bak*") "(8) a missing cycle.json with a .bak beside it is refused, not seeded"
+$mbw = Invoke-CycleSet @{ hover_mm = "8" }
+Check (-not $mbw.ok -and -not (Test-Path -LiteralPath $cycleFile)) "(8) a settings write then refuses, and the defaults are not written over the .bak"
+Reset-Fixture
+Write-TestText $calibFile '{ not json'
+Set-Nozzle 1 10.0
+$cbt = Invoke-BoardTouch "1" "J1"
+Set-CalibFixture
+Check (-not $cbt.ok -and $cbt.code -eq "calibration_unreadable") "(8) a torn nozzle-calibration.json refuses a board touch, with calibration_unreadable"
+Reset-Fixture
+Write-TestText $cycleFile '{"version": 1, "packages": {"0402": {"thickness_mm": "0.4", "source": "measured"}}}'
+$pkt = Invoke-PackageSet "0603" "0.45"
+Check (-not $pkt.ok -and $pkt.code -eq "cycle_file") "(8) a package thickness written as text is a file that is not read, and the write refuses"
+
+$nanCases = @("NaN", "Infinity", "-Infinity", "1e400", "abc", "", "-0.0x")
+$nanRefused = 0
+foreach ($c in $nanCases) { $rr = Read-CycleNumber $c -1000 1000 "x"; if (-not $rr.ok) { $nanRefused++ } }
+Check ($nanRefused -eq $nanCases.Count) "(9) NaN, Infinity, -Infinity, a number too large for a double, text, an empty field and a stray word are refused by name"
+Check ((Read-CycleNumber "12.5" 0 100 "x").ok -and [Math]::Abs((Read-CycleNumber " 7 " 0 100 "x").value - 7) -lt 1e-9) "(9) a finite number with spaces around it is read"
+Check (-not (Read-CycleNumber "12,5" 0 100 "x").ok) "(10) a comma is not a decimal point: 12,5 is refused"
+Check ((Read-CycleBool "TRUE" "x").value -eq $true -and -not (Read-CycleBool "yes" "x").ok) "(9) a yes or no is true, false, 1 or 0 in any case, and nothing else"
+Reset-Fixture
+$zn = Invoke-ZTimingSet "Infinity" "120"
+Check (-not $zn.ok -and $zn.code -eq "z_timing_value" -and -not (Test-Path -LiteralPath $cycleFile)) "(9) Infinity as a Z base is refused, and nothing is written"
+$pn = Invoke-PackageSet "0402" "Infinity"
+Check (-not $pn.ok -and $pn.code -eq "package_value") "(9) an infinite package thickness is refused"
+$cn = Invoke-CycleSet @{ hover_mm = "NaN" }
+Check (-not $cn.ok -and $cn.code -eq "cycle_value") "(9) a NaN hover is refused"
+$fn = Invoke-FeederSet "3" @{ angle = "NaN" }
+Check (-not $fn.ok -and $fn.code -eq "feeder_value") "(9) a NaN pocket angle is refused"
+$fr = Invoke-FeederSet "3" @{ interval = "5" }
+Check (-not $fr.ok -and $fr.code -eq "feeder_value") "(9) an interval of 5 ms is below its range of 10 to 500, and is refused"
+$fe = Invoke-FeederSet "3" @{ enabled = "maybe" }
+Check (-not $fe.ok -and $fe.code -eq "feeder_value") "(9) enabled must be true or false"
+$fk = Invoke-FeederSet "3" @{ kind = "weird" }
+Check (-not $fk.ok -and $fk.code -eq "feeder_value") "(9) a feeder kind that is not pneumatic or unknown is refused"
+$fnone2 = Invoke-FeederSet "3" @{}
+Check (-not $fnone2.ok -and $fnone2.code -eq "request_empty") "(9) a settings write with nothing to set is refused: request_empty"
+$fok = Invoke-FeederSet "3" @{ angle = "15"; interval = "40"; settle = "60"; kind = "Pneumatic"; advance = "after_pick"; enabled = "false" }
+$fset = (Read-Json $feedersFile).feeders.'3'
+Check ($fok.ok -and [Math]::Abs([double]$fset.pocket_angle_deg - 15) -lt 1e-9 -and [int]$fset.interval_ms -eq 40 -and [int]$fset.tape_settle_ms -eq 60 -and $fset.kind -eq "pneumatic" -and $fset.advance -eq "after_pick" -and $fset.enabled -eq $false) "(6) a feeder's settings are set, each within its range, and the kind is kept in lower case"
+
+Reset-Fixture
+$cz = Invoke-CycleSet @{ blow_enabled = "true" }
+Check (-not $cz.ok -and $cz.code -eq "blow_polarity_unproven" -and -not (Test-Path -LiteralPath $cycleFile)) "(9) the blow valve cannot be switched on, while its polarity is unproven"
+$cz2 = Invoke-CycleSet @{ hover_mm = "50" }
+Check (-not $cz2.ok -and $cz2.code -eq "cycle_value") "(5) a hover deeper than 42 mm is refused"
+$cz3 = Invoke-CycleSet @{ hover_mm = "8"; console_presence_pause = "false" }
+$cz3d = Read-Json $cycleFile
+Check ($cz3.ok -and [Math]::Abs([double]$cz3d.hover_mm.mm - 8) -lt 1e-9 -and $cz3d.console_presence_pause -eq $false -and $cz3d.blow.enabled -eq $false) "(9) a hover and the console flag are set; blow stays off"
+
+# =====================================================================================================================
+# fa-IR: the numbers are read and written with a point
+# =====================================================================================================================
+Check ([System.Threading.Thread]::CurrentThread.CurrentCulture.Name -eq "fa-IR") "(10) the test runs under the fa-IR culture"
+Check ((Format-CycleNum 12.5) -eq "12.5") "(10) a number is shown with a point under fa-IR: 12.5"
+Reset-Fixture
+$fa1 = Invoke-PackageSet "0402" "0.4"
+$faText = [System.IO.File]::ReadAllText($cycleFile, [System.Text.Encoding]::UTF8)
+Check ($fa1.ok -and $faText -notmatch '0,4' -and $fa1.message -eq "Package 0402 thickness set to 0.4 mm (measured)") "(10) a package thickness is written with a point and shown with one, under fa-IR"
+$fa2 = Invoke-CycleSet @{ hover_mm = "7.5" }
+Check ($fa2.ok -and [Math]::Abs([double](Read-Json $cycleFile).hover_mm.mm - 7.5) -lt 1e-9) "(10) a hover of 7.5 is read and kept as 7.5"
+
+# =====================================================================================================================
+# (11): the park report, from the real loader and the real code default
+# =====================================================================================================================
+Reset-Fixture
+Write-TestText $stateFile (ConvertTo-Json @{ gantry = @{ park_x_mm = 560.0; park_y_mm = 94.2 } })
+$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+. ([scriptblock]::Create($loaderText))
+$pr = Get-ParkReport
+Check ($pr.code_default.x_mm -eq 557.0 -and $pr.code_default.y_mm -eq 118.1) "(11) the code default is the value the server starts from, 557.0 and 118.1"
+Check ($pr.machine_state_json.x_mm -eq 560.0 -and $pr.machine_state_json.y_mm -eq 94.2) "(11) the machine-state.json value is shown beside it: 560 and 94.2"
+Check ($pr.disagrees -eq $true -and $pr.note -like "*Shown, not resolved*") "(11) a disagreement is shown and says it is not resolved"
+Check ($pr.in_use.x_mm -eq 560.0) "(11) the file's value is the one in use, as it always was, and the report says which"
+Reset-Fixture
+Write-TestText $stateFile (ConvertTo-Json @{ head = @{ nozzle_count = 8 } })
+$gantryCfg.park_x_mm = 557.0; $gantryCfg.park_y_mm = 118.1; $script:parkFileValue = $null
+. ([scriptblock]::Create($loaderText))
+$pr2 = Get-ParkReport
+Check ($null -eq $pr2.machine_state_json -and $pr2.disagrees -eq $false -and $pr2.in_use.x_mm -eq 557.0) "(11) with no park in machine-state.json the report shows the code default alone, and no disagreement"
+
+# =====================================================================================================================
+# (12): the Z timing model from cycle.json at start-up, and an unreadable one
+# =====================================================================================================================
+Reset-Fixture
+$cdz = New-CycleDefaults
+$cdz.z_timing = [ordered]@{ base_ms = 350.0; ms_per_mm = 120.0; source = 'measured' }
+[void](Save-CycleFile $cycleFile $cdz)
+$zTimingCfg.base_ms = 300.0; $zTimingCfg.ms_per_mm = 100.0; $zTimingCfg.source = 'assumed'
+. ([scriptblock]::Create($startText))
+Check ($zTimingCfg.base_ms -eq 350.0 -and $zTimingCfg.ms_per_mm -eq 120.0 -and $zTimingCfg.source -eq "measured") "(12) at start-up the Z timing model is read from cycle.json"
+Check ($script:cycleLoadProblem -eq "") "(12) a readable cycle.json starts with no load problem"
+Reset-Fixture
+Write-TestText $cycleFile '{ torn'
+$tornStart = Read-TestBytes $cycleFile
+$zTimingCfg.base_ms = 300.0; $zTimingCfg.ms_per_mm = 100.0; $zTimingCfg.source = 'assumed'
+$script:jlog.Clear()
+. ([scriptblock]::Create($startText))
+Check ($zTimingCfg.base_ms -eq 300.0 -and $zTimingCfg.source -eq "assumed" -and $script:cycleLoadProblem -like "cycle.json is unreadable*") "(12) an unreadable cycle.json leaves the built-in model in use, and says so"
+Check (@($script:jlog | Where-Object { $_.kind -eq "config.file_unreadable" -and $_.data.file -eq "cycle.json" }).Count -eq 1) "(12) the start-up journals config.file_unreadable for cycle.json, once"
+Check (Same-Bytes $tornStart (Read-TestBytes $cycleFile)) "(12) the unreadable cycle.json is not written over at start-up"
+Reset-Fixture
+Write-TestText $feedersFile '{"version": 1, "feeders": 5}'
+$script:jlog.Clear()
+. ([scriptblock]::Create($startText))
+Check ($script:feedersLoadProblem -like "feeders.json is not read*" -and @($script:jlog | Where-Object { $_.kind -eq "config.file_unreadable" -and $_.data.file -eq "feeders.json" }).Count -eq 1) "(12) a feeders.json that is not read is journalled at start-up, and no feeder is used"
+$script:feedersLoadProblem = ""
+
+# =====================================================================================================================
+# (13): the routes, through the same route text the server runs
+# =====================================================================================================================
+Reset-Fixture
+Invoke-CycleRoute "/api/feeders" "GET" @{}
+Check ($null -ne $script:sent -and $script:sent.feeder_count -eq 80) "(13) GET /api/feeders answers the feeder view, with the 80 feeders the machine has"
+Invoke-CycleRoute "/api/cycle/data" "GET" @{}
+Check ($null -ne $script:sent -and $script:sent.park.code_default.x_mm -eq 557.0 -and $script:sent.z_max_down_mm -eq 42.0) "(13) GET /api/cycle/data answers the cycle view, with the park report and the limits in use"
+Invoke-CycleRoute "/api/feeder/teach" "GET" @{ id = "3" }
+Check ($null -eq $script:sent -and $null -eq $script:refusal) "(13) a route called with the wrong method falls through with no answer, to the server's 404"
+Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "3" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and $script:sent.message -like "Feeder 3 taught*" -and $script:syncs -ge 1) "(13) POST /api/feeder/teach answers the cycle view with its message, and synchronises the hardware first"
+Invoke-CycleRoute "/api/feeder/teach" "POST" @{ id = "abc" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_id") "(13) a feeder id that is not a number is refused, with its code"
+$syncBefore = $script:syncs
+Invoke-CycleRoute "/api/feeder/teach" "POST" @{}
+Check ($null -ne $script:refusal -and $script:refusal.text -like "*feeder must be a number*") "(13) a teach with no id is refused, and the text says what is wrong"
+$script:syncs = $syncBefore
+Invoke-CycleRoute "/api/feeder/visit" "POST" @{ id = "3" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and $script:moveCalls.Count -ge 1) "(13) POST /api/feeder/visit answers success and goes through Start-GantryMoveTo"
+Invoke-CycleRoute "/api/feeder/visit" "POST" @{ id = "4" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_not_taught") "(13) a visit to an untaught feeder answers the refusal with its code"
+Invoke-CycleRoute "/api/feeder/set" "POST" @{ id = "3"; interval = "5" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "feeder_value") "(13) POST /api/feeder/set refuses an interval out of range, with its code"
+Invoke-CycleRoute "/api/feeder/set" "POST" @{ id = "3"; interval = "40"; kind = "pneumatic"; advance = "after_pick" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true) "(13) POST /api/feeder/set answers success"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 19.5
+Invoke-CycleRoute "/api/feeder/depth" "POST" @{ id = "3"; nozzle = "2" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "tip_unknown") "(13) POST /api/feeder/depth refuses a nozzle with no tip, with tip_unknown"
+Set-Gantry 300.0 50.0
+Set-Nozzle 1 10.0
+Invoke-CycleRoute "/api/cycle/board-touch" "POST" @{ nozzle = "1"; job = "J1" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and $script:sent.board.points -eq 1) "(13) POST /api/cycle/board-touch records the touch and answers the board count"
+Set-Gantry 298.5 52.0
+Set-Nozzle 2 9.7
+Invoke-CycleRoute "/api/cycle/board-touch" "POST" @{ nozzle = "2"; job = "J1" }
+Check ($null -ne $script:sent -and $script:sent.board.points -eq 2) "(13) a second touch by nozzle 2 at the same spot is recorded"
+Invoke-CycleRoute "/api/cycle/tip" "POST" @{ nozzle = "2"; source = "touch" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and [Math]::Abs([double]$script:sent.cycle.tips.'2'.delta_mm + 0.3) -lt 1e-9) "(13) POST /api/cycle/tip sets nozzle 2 from its touch pair, to -0.3"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 19.5
+Invoke-CycleRoute "/api/feeder/depth" "POST" @{ id = "3"; nozzle = "2" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and [Math]::Abs([double]$script:sent.feeders.feeders.'3'.pick_depth_mm - 19.8) -lt 1e-9) "(13) POST /api/feeder/depth records the referred pick depth 19.8, and the answer carries the feeder"
+Invoke-CycleRoute "/api/cycle/board-clear" "POST" @{}
+Check ($null -ne $script:sent -and $script:sent.success -eq $true -and $script:sent.board.points -eq 0) "(13) POST /api/cycle/board-clear empties the surface and answers it"
+Invoke-CycleRoute "/api/cycle/package" "POST" @{ pkg = "0402"; mm = "0.4" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true) "(13) POST /api/cycle/package sets a package thickness"
+Invoke-CycleRoute "/api/cycle/package" "POST" @{ pkg = "0999"; mm = "0.4" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "package_unknown") "(13) an unknown package is refused, with its code"
+Invoke-CycleRoute "/api/cycle/reject/drop-depth" "POST" @{ mm = "5" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "reject_station_missing") "(13) a drop depth with no station is refused, with its code"
+Set-Gantry 400.0 60.0
+Invoke-CycleRoute "/api/cycle/reject/set-here" "POST" @{}
+Check ($null -ne $script:sent -and $script:sent.success -eq $true) "(13) POST /api/cycle/reject/set-here records the station"
+Invoke-CycleRoute "/api/cycle/reject/drop-depth" "POST" @{ mm = "5" }
+Invoke-CycleRoute "/api/cycle/reject/set-here" "POST" @{}
+Check ($null -ne $script:sent -and [Math]::Abs([double]$script:sent.cycle.reject.drop_depth_mm - 5.0) -lt 1e-9) "(13) recording the station again keeps the drop depth"
+Invoke-CycleRoute "/api/cycle/z-timing/set" "POST" @{ base_ms = "350"; ms_per_mm = "120" }
+Check ($null -ne $script:sent -and $zTimingCfg.base_ms -eq 350.0) "(13) POST /api/cycle/z-timing/set sets the model in use"
+Invoke-CycleRoute "/api/cycle/z-timing/set" "POST" @{ base_ms = "NaN"; ms_per_mm = "120" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "z_timing_value") "(13) a NaN Z base is refused by the route, with its code"
+Invoke-CycleRoute "/api/cycle/set" "POST" @{ blow_enabled = "true" }
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "blow_polarity_unproven") "(13) POST /api/cycle/set refuses to switch blow on"
+Invoke-CycleRoute "/api/cycle/set" "POST" @{ hover_mm = "8"; console_presence_pause = "false" }
+Check ($null -ne $script:sent -and $script:sent.success -eq $true) "(13) POST /api/cycle/set answers success for a hover and the console flag"
+Invoke-CycleRoute "/api/cycle/set" "POST" @{}
+Check ($null -ne $script:refusal -and $script:refusal.code -eq "request_empty") "(13) a settings write with nothing in it is refused: request_empty"
+
+$jlogKinds = @($script:jlog | ForEach-Object { $_.kind } | Sort-Object -Unique)
+Check ($jlogKinds -contains "config.changed" -and $jlogKinds -contains "feeder.taught") "(14) the routes journal config.changed and feeder.taught"
+
+# =====================================================================================================================
+# (14): the journal names the kinds and the cause this step writes, and the cause's rule is the first refusal rule
+# =====================================================================================================================
+$jsText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "../journal_store.py"), [System.Text.Encoding]::UTF8)
+$jvText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "../journal_service.py"), [System.Text.Encoding]::UTF8)
+Check ($jsText.Contains('("feeder.taught", "config", "info",')) "(14) journal_store.py registers the feeder.taught kind"
+Check ($jsText.Contains('("cycle_data", "refusal", "notice",')) "(14) journal_store.py registers the cycle_data cause"
+$ruleAt = $jsText.IndexOf('("cycle_data", r"^Cycle data refused")', [System.StringComparison]::Ordinal)
+$firstRuleAt = $jsText.IndexOf('REFUSAL_RULES = [', [System.StringComparison]::Ordinal)
+$busyAt = $jsText.IndexOf('("busy", r"^Busy:")', [System.StringComparison]::Ordinal)
+Check ($ruleAt -gt $firstRuleAt -and $ruleAt -lt $busyAt -and $firstRuleAt -gt 0) "(14) the cycle_data rule is the first refusal rule, ahead of every other"
+# Merge of the journal and production-cycle tracks: this step added the cycle_data rule at version 12, and the version is now 13. The
+# journal track had reached 6 with a head_reports_unheard rule that the merge removed in favour of board_reports_unbound, and a
+# merged version must end above both sides' values, so a database stored under either is re-classified. The pin moved from 12 to 13
+# and is as exact as before (scripts/test_journal_store.py pins the same 13).
+# Merge of the 0201 track: its head_reports rule (version 5 on that track, a third name for the same condition) was removed in favour
+# of board_reports_unbound too, and the version had to end above both sides' values again (13 and 5), so it is 14. The pin moved from
+# 13 to 14 and is as exact as before (scripts/test_journal_store.py pins the same 14).
+# Production-cycle plan step 17 added the run_plan rule (the four refusals of POST /api/run/check) and made it 15. The pin moved from 14 to 15 and is
+# as exact as before (scripts/test_journal_store.py pins the same 15).
+# Production-cycle plan step 21 registered cycle.reject and gave run.resumed and cycle.place new titles, and made it 18 (the version is bumped with the
+# registry, as at step 18). The pin moved from 17 to 18 and is as exact as before (scripts/test_journal_store.py pins the same 18).
+Check ($jsText -match 'CLASSIFIER_VERSION = 18\b') "(14) the classifier is at version 18: 12 was where the cycle_data rule was added, the merge with the journal track made it 13, the merge with the 0201 track made it 14, step 17's run_plan rule made it 15, step 18's executor kinds (run.resumed, cycle.place, a run.end that may say stopped or interrupted) made it 16, and step 19's run_busy and run_refused rules made it 17, and step 21's cycle.reject kind (with the new titles of run.resumed and cycle.place) made it 18"
+Check ($jvText.Contains('("feeders.json", None)') -and $jvText.Contains('("cycle.json", None)')) "(14) journal_service.py watches feeders.json and cycle.json as whole files"
+
+# =====================================================================================================================
+# (15)-(24): the review of 2026-10-21. A field with no default is required; an unknown field, a key not written as the server
+# writes it, a blow switch in a file, a choice word in the wrong case, a write that would not read back, the gates of a depth or a
+# touch, the pocket tolerance, the absolute positions, the defaults, the GET-only routes and every refusal code's Persian sentence.
+# =====================================================================================================================
+$reqCases = @(
+    @{ name = "a package with no thickness"; text = '{"version": 1, "packages": {"0402": {"source": "measured"}}}'; why = "packages.0402.thickness_mm is missing" },
+    @{ name = "a package with no source"; text = '{"version": 1, "packages": {"0402": {"thickness_mm": 0.4}}}'; why = "packages.0402.source is missing" },
+    @{ name = "a reject with no y"; text = '{"version": 1, "reject": {"x_mm": 400, "drop_depth_mm": 5}}'; why = "reject.y_mm is missing" },
+    @{ name = "a board point with no depth"; text = '{"version": 1, "board": {"points": [{"x_mm": 1, "y_mm": 2, "nozzle": 1, "at": "t", "job": "J", "datum_id": "d", "offset_measured": true}]}}'; why = "board.points: depth_mm is missing" },
+    @{ name = "a board point with no nozzle"; text = '{"version": 1, "board": {"points": [{"x_mm": 1, "y_mm": 2, "depth_mm": 5, "at": "t", "job": "J", "datum_id": "d", "offset_measured": true}]}}'; why = "board.points: nozzle is missing" },
+    @{ name = "a tip with no source"; text = '{"version": 1, "tips": {"2": {"delta_mm": -0.3}}}'; why = "tips.2.source is missing" },
+    @{ name = "a tip with no delta"; text = '{"version": 1, "tips": {"2": {"source": "touch"}}}'; why = "tips.2.delta_mm is missing" }
+)
+foreach ($rc in $reqCases) {
+    Reset-Fixture
+    Write-TestText $cycleFile $rc.text
+    $rcState = Get-CycleFileState
+    $rcBefore = Read-TestBytes $cycleFile
+    $rcW = Invoke-CycleSet @{ hover_mm = "8" }
+    Check ($rcState.problem -like ("cycle.json is not read: " + $rc.why + "*") -and -not $rcW.ok -and $rcW.code -eq "cycle_file" -and (Same-Bytes $rcBefore (Read-TestBytes $cycleFile))) ("(15) " + $rc.name + " is refused (" + $rc.why + "), and a write over it leaves the file byte for byte")
+}
+
+$unknownCases = @(
+    @{ name = "a misspelt section"; kind = "cycle"; text = '{"version": 1, "hover_mn": {"mm": 5, "source": "assumed"}}'; why = "hover_mn is not a field this server knows" },
+    @{ name = "an extra field in a section"; kind = "cycle"; text = '{"version": 1, "hover_mm": {"mm": 5, "source": "assumed", "x": 1}}'; why = "hover_mm.x is not a field this server knows" },
+    @{ name = "an extra field of a reject"; kind = "cycle"; text = '{"version": 1, "reject": {"x_mm": 1, "y_mm": 2, "colour": "red"}}'; why = "reject.colour is not a field this server knows" },
+    @{ name = "an extra field of a tip"; kind = "cycle"; text = '{"version": 1, "tips": {"2": {"delta_mm": 0.1, "source": "touch", "note": "x"}}}'; why = "tips.2.note is not a field this server knows" },
+    @{ name = "an extra field of the board"; kind = "cycle"; text = '{"version": 1, "board": {"margin_mm": 3, "points": [], "shape": "x"}}'; why = "board.shape is not a field this server knows" },
+    @{ name = "a tip key written with a zero"; kind = "cycle"; text = '{"version": 1, "tips": {"02": {"delta_mm": 0.1, "source": "touch"}}}'; why = "tips key '02' is not written as 2" },
+    @{ name = "two feeder keys that both name feeder 3"; kind = "feeders"; text = '{"version": 1, "feeders": {"3": {"interval_ms": 40}, "03": {"interval_ms": 40}}}'; why = "feeder key '03' is not written as 3" },
+    @{ name = "an extra field of a feeder"; kind = "feeders"; text = '{"version": 1, "feeders": {"3": {"colour": "red"}}}'; why = "feeder 3: colour is not a field this server knows" },
+    @{ name = "an extra top-level field of feeders.json"; kind = "feeders"; text = '{"version": 1, "feeders": {}, "extra": 1}'; why = "extra is not a field this server knows" }
+)
+foreach ($uc in $unknownCases) {
+    Reset-Fixture
+    if ($uc.kind -eq "cycle") {
+        Write-TestText $cycleFile $uc.text
+        $ucState = Get-CycleFileState
+        $ucBefore = Read-TestBytes $cycleFile
+        $ucW = Invoke-CycleSet @{ hover_mm = "8" }
+        Check ($ucState.problem -like ("cycle.json is not read: " + $uc.why + "*") -and $ucW.code -eq "cycle_file" -and (Same-Bytes $ucBefore (Read-TestBytes $cycleFile))) ("(15) " + $uc.name + " is refused, not dropped: " + $uc.why)
+    } else {
+        Write-TestText $feedersFile $uc.text
+        $ucState = Get-FeedersFileState
+        $ucBefore = Read-TestBytes $feedersFile
+        $ucW = Invoke-FeederSet "3" @{ interval = "40" }
+        Check ($ucState.problem -like ("feeders.json is not read: " + $uc.why + "*") -and $ucW.code -eq "feeders_file" -and (Same-Bytes $ucBefore (Read-TestBytes $feedersFile))) ("(15) " + $uc.name + " is refused, not dropped: " + $uc.why)
+    }
+}
+
+Reset-Fixture
+Write-TestText $cycleFile '{"version": 1, "blow": {"enabled": true, "ms": 120, "source": "assumed"}}'
+$blowState = Get-CycleFileState
+$blowBefore = Read-TestBytes $cycleFile
+$blowW = Invoke-CycleSet @{ hover_mm = "8" }
+Check ($blowState.problem -like "cycle.json is not read: blow.enabled is true, but blow cannot be switched on*" -and $blowW.code -eq "cycle_file" -and (Same-Bytes $blowBefore (Read-TestBytes $cycleFile))) "(16) a hand-edited blow.enabled true is refused on read, and a write over it leaves the file as it was"
+Reset-Fixture
+Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": 0.1, "source": "Touch"}}}'
+$chState = Get-CycleFileState
+Check ($chState.problem -like "cycle.json is not read: tips.2.source must be one of bottom_focus, touch*") "(17) a tip source written 'Touch' is refused: the choice words are case-sensitive"
+Reset-Fixture
+Write-TestText $feedersFile '{"version": 1, "feeders": {"3": {"kind": "Pneumatic"}}}'
+$chF = Get-FeedersFileState
+Check ($chF.problem -like "feeders.json is not read: feeder 3: kind must be one of pneumatic, unknown*") "(17) a feeder kind written 'Pneumatic' is refused: the choice words are case-sensitive"
+
+# (18) The read-back: a change the reader would refuse is refused BEFORE anything is written.
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": -50, "source": "touch"}}}'
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 42.0
+$rbFeedersBefore = Read-TestBytes $feedersFile
+$rbDepth = Invoke-FeederDepth "3" "2"
+Check (-not $rbDepth.ok -and $rbDepth.code -eq "readback_refused" -and $rbDepth.text -like "Cycle data refused: the change would leave feeders.json unreadable (feeder 3: pick_depth_mm is not a number from -50 to 50)*" -and (Same-Bytes $rbFeedersBefore (Read-TestBytes $feedersFile))) "(18) a pick depth of 92 mm (42 less a tip of -50) would not read back: it is refused as readback_refused, and feeders.json is byte for byte as it was"
+Reset-Fixture
+$cfRb = [ordered]@{ version = 1; offset_frame = 'nozzle_1'; top_link = [ordered]@{ x_mm = 10.0; y_mm = 5.0 }; nozzles = [ordered]@{ '1' = [ordered]@{ offset_x_mm = 0.0; offset_y_mm = 0.0; calibrated = $true; focus_z_steps = 1000 }; '2' = [ordered]@{ offset_x_mm = 1.5; offset_y_mm = -2.0; calibrated = $true; focus_z_steps = 7000 } } }
+Write-TestText $calibFile ($cfRb | ConvertTo-Json -Depth 6)
+$tfb = Invoke-TipSet "2" "bottom_focus"
+Check (-not $tfb.ok -and $tfb.code -eq "readback_refused" -and -not (Test-Path -LiteralPath $cycleFile)) "(18) a bottom-focus tip of 60 mm ((7000 - 1000) steps at 100 per mm) is refused before anything is written: its delta would be outside -50..50"
+
+# (19) The gates of a depth: the head's restart, the busy window, an unconfirmed Z move, a gantry still moving, a move awaiting its
+# read-back, and a move judged off target. Each refuses, and writes nothing.
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": -0.3, "source": "touch"}}}'
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 19.5
+$gBase = Invoke-FeederDepth "3" "2"
+Check ($gBase.ok -and [Math]::Abs([double](Read-Json $feedersFile).feeders.'3'.pick_depth_mm - 19.8) -lt 1e-9) "(19) the baseline: nozzle 2 over the pocket, with its tip, records 19.8"
+$gateBefore = Read-TestBytes $feedersFile
+$machineState.head_needs_reset = $true; $machineState.head_restarted_at = "2026-10-21T10:00:00Z"
+$gHead = Invoke-FeederDepth "3" "2"
+$machineState.head_needs_reset = $false; $machineState.head_restarted_at = $null
+Check (-not $gHead.ok -and $gHead.code -eq "head_rebooted" -and $gHead.text -like "The head board restarted*" -and (Same-Bytes $gateBefore (Read-TestBytes $feedersFile))) "(19) after the head board restarts, a pick depth is refused as head_rebooted, with the head's own text, and nothing is written"
+$machineState.z_state["z_2"] = @{ busy_until_ms = 1000.0; unconfirmed = $false; superseded = $false; from_steps = 0 }
+$script:nowMs = 500.0
+$gBusy = Invoke-FeederDepth "3" "2"
+Check (-not $gBusy.ok -and $gBusy.code -eq "nozzle_busy" -and (Same-Bytes $gateBefore (Read-TestBytes $feedersFile))) "(19) 500 ms into a 1000 ms Z move of nozzle 2, a pick depth is refused as nozzle_busy, and nothing is written"
+$script:nowMs = 1500.0
+$gDone = Invoke-FeederDepth "3" "2"
+Check ($gDone.ok) "(19) once the busy window has passed (1500 ms), the same depth records"
+$gateBefore = Read-TestBytes $feedersFile
+$machineState.z_state["z_2"] = @{ busy_until_ms = $null; unconfirmed = $true; superseded = $false }
+$gUnc = Invoke-FeederDepth "3" "2"
+Check (-not $gUnc.ok -and $gUnc.code -eq "nozzle_unconfirmed" -and (Same-Bytes $gateBefore (Read-TestBytes $feedersFile))) "(19) a nozzle holding an unconfirmed Z move (its frame never left this PC) is refused as nozzle_unconfirmed"
+$machineState.z_state["z_2"] = @{ busy_until_ms = $null; unconfirmed = $true; superseded = $true }
+$gSup = Invoke-FeederDepth "3" "2"
+Check ($gSup.ok) "(19) a superseded hold no longer refuses the nozzle"
+$machineState.z_state = @{}
+$gateBefore = Read-TestBytes $feedersFile
+$script:axesIdle = $false
+$gMove = Invoke-FeederDepth "3" "2"
+$script:axesIdle = $true
+Check (-not $gMove.ok -and $gMove.code -eq "gantry_moving" -and (Same-Bytes $gateBefore (Read-TestBytes $feedersFile))) "(19) a pick depth read while the gantry is still moving is refused as gantry_moving"
+$script:gantryTarget = @{ x = 288.5; y = 47.0 }
+$gPend = Invoke-FeederDepth "3" "2"
+$script:gantryTarget = $null
+Check (-not $gPend.ok -and $gPend.code -eq "gantry_moving") "(19) a move still awaiting its arrival read-back refuses a pick depth as gantry_moving"
+$cycleBeforeOff = Read-TestBytes $cycleFile
+$script:gantryOffTarget = "X 300.0, Y 50.0 (test)"
+$gOffD = Invoke-FeederDepth "3" "2"
+$gOffT = Invoke-FeederTeach "3"
+$gOffB = Invoke-BoardTouch "2" "J1"
+$gOffR = Invoke-RejectSetHere
+$script:gantryOffTarget = $null
+Check ($gOffD.text -like "The last gantry move ended off target*" -and $gOffT.text -like "The last gantry move ended off target*" -and $gOffB.text -like "The last gantry move ended off target*" -and $gOffR.text -like "The last gantry move ended off target*") "(19) with a move judged off target, a depth, a teach, a board touch and a reject station are each refused, with the off-target text"
+Check ((Same-Bytes $gateBefore (Read-TestBytes $feedersFile)) -and (Same-Bytes $cycleBeforeOff (Read-TestBytes $cycleFile))) "(19) and those refusals write nothing: feeders.json and cycle.json are as they were"
+Check ($gOffD.ok -eq $false -and $gOffT.ok -eq $false -and $gOffB.ok -eq $false -and $gOffR.ok -eq $false) "(19) the four refusals are refusals, not successes"
+$script:nowMs = 0.0
+
+# (20) The pocket tolerance: a depth is recorded only with the nozzle over the pocket, within $cycleReachMm of it.
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+Write-TestText $cycleFile '{"version": 1, "tips": {"2": {"delta_mm": -0.3, "source": "touch"}}}'
+Set-Nozzle 2 19.5
+Set-Gantry 286.5 47.0
+$pkFar = Invoke-FeederDepth "3" "2"
+Check (-not $pkFar.ok -and $pkFar.code -eq "nozzle_not_at_pocket" -and $pkFar.text -like "Cycle data refused: nozzle 2 is 2 mm from feeder 3's pocket*" -and $null -eq (Get-FeedersFileState).data.feeders['3'].pick_depth_mm) "(20) nozzle 2 2 mm from the pocket (its place X 298, the pocket X 300) is refused as nozzle_not_at_pocket, and nothing is written"
+Set-Gantry 288.1 47.0
+$pkNear = Invoke-FeederDepth "3" "2"
+Check ($pkNear.ok -and [Math]::Abs([double](Read-Json $feedersFile).feeders.'3'.pick_depth_mm - 19.8) -lt 1e-9) "(20) nozzle 2 0.4 mm from the pocket is inside the 1 mm tolerance, and records 19.8"
+$pkUntaught = Invoke-FeederDepth "4" "2"
+Check ($pkUntaught.code -eq "feeder_not_taught" -and $null -eq (Get-FeedersFileState).data.feeders['4']) "(20) a depth for an untaught feeder is refused as feeder_not_taught, and no record is made for it"
+
+# (21) The absolute positions: the sums are checked as numbers, not only as differences, and the visit's Y and the two scales.
+Reset-Fixture
+Set-Gantry 300.0 50.0
+Set-Nozzle 1 10.0
+$abs1 = Invoke-BoardTouch "1" "J1"
+$p1abs = @((Read-Json $cycleFile).board.points)[0]
+Check ($abs1.ok -and [Math]::Abs([double]$p1abs.x_mm - 310.0) -lt 1e-9 -and [Math]::Abs([double]$p1abs.y_mm - 55.0) -lt 1e-9) "(21) nozzle 1's touch at gantry (300, 50) is recorded at X 310, Y 55: G + top_link (10, 5) + its zero offset"
+Set-Gantry 288.5 47.0
+Set-Nozzle 2 9.7
+$abs2 = Invoke-BoardTouch "2" "J1"
+$p2abs = @((Read-Json $cycleFile).board.points)[1]
+Check ($abs2.ok -and [Math]::Abs([double]$p2abs.x_mm - 300.0) -lt 1e-9 -and [Math]::Abs([double]$p2abs.y_mm - 50.0) -lt 1e-9 -and $p2abs.offset_measured -eq $true) "(21) nozzle 2's touch at gantry (288.5, 47) is recorded at X 300, Y 50: the top_link and its offset are both in the sum, and the offset is measured"
+$nbx = Get-NozzleBoardXy 2 288.1 47.0
+Check ($nbx.ok -and [Math]::Abs($nbx.x - 299.6) -lt 1e-9 -and [Math]::Abs($nbx.y - 50.0) -lt 1e-9) "(21) nozzle 2's place at gantry (288.1, 47) is X 299.6, Y 50"
+Reset-Fixture
+Set-Gantry 300.0 50.0
+[void](Invoke-FeederTeach "3")
+$script:moveCalls.Clear()
+$vY = Invoke-FeederVisit "3"
+Check ($vY.ok -and $script:moveCalls.Count -eq 1 -and [Math]::Abs([double]$script:moveCalls[0].y - 50.0) -lt 1e-9 -and [Math]::Abs([double]$script:moveCalls[0].x - 300.0) -lt 1e-9) "(21) the visit asks Start-GantryMoveTo for X 300 and Y 50, the pocket's own point"
+Reset-Fixture
+$oldPpx = $cal.pulses_per_mm_x; $oldPpy = $cal.pulses_per_mm_y
+$cal.pulses_per_mm_x = 400.0; $cal.pulses_per_mm_y = 800.0
+Set-Gantry 300.0 50.0
+$uScale = Invoke-FeederTeach "3"
+$cal.pulses_per_mm_x = $oldPpx; $cal.pulses_per_mm_y = $oldPpy
+$uRec = (Read-Json $feedersFile).feeders.'3'
+Check ($uScale.ok -and [Math]::Abs([double]$uRec.x_mm - 300.0) -lt 0.001 -and [Math]::Abs([double]$uRec.y_mm - 50.0) -lt 0.001) "(21) with unequal scales (X 400, Y 800 pulses per mm) the teach reads X 300 and Y 50: Y is read with its own scale"
+
+# (22) The defaults and the nominal thicknesses, asserted as values.
+$dfr = New-FeederRecord
+Check ($dfr.interval_ms -eq 50 -and $dfr.interval_source -eq 'legacy' -and $dfr.tape_settle_ms -eq 50 -and $dfr.tape_settle_source -eq 'assumed' -and $dfr.pocket_angle_deg -eq 0 -and $dfr.kind -eq 'unknown' -and $dfr.advance -eq 'before_pick' -and $dfr.enabled -eq $true -and $null -eq $dfr.x_mm -and $null -eq $dfr.pick_depth_mm) "(22) a new feeder record: interval 50 ms (legacy), settle 50 ms, pocket 0 degrees, kind unknown, advance before_pick, enabled, nothing taught"
+$dfc = New-CycleDefaults
+Check ($dfc.z_timing.base_ms -eq 300 -and $dfc.z_timing.ms_per_mm -eq 100 -and $dfc.z_timing.source -eq 'assumed' -and $dfc.hover_mm.mm -eq 5 -and $dfc.blow.enabled -eq $false -and $dfc.blow.ms -eq 120 -and $dfc.dwell.pick_ms -eq 0 -and $dfc.ref_nozzle -eq 1 -and $dfc.board.margin_mm -eq 3) "(22) the cycle defaults: Z timing 300 + 100 per mm (assumed), hover 5, blow off at 120 ms, dwell 0, reference nozzle 1, margin 3"
+$nomin = Get-CyclePackageNominal
+Check ($nomin['0201'] -eq 0.23 -and $nomin['0402'] -eq 0.35 -and $nomin['0603'] -eq 0.45 -and $nomin['0805'] -eq 0.6 -and $nomin['1206'] -eq 0.6 -and @($nomin.Keys).Count -eq 5) "(22) the five nominal thicknesses: 0201 0.23, 0402 0.35, 0603 0.45, 0805 0.6, 1206 0.6 mm"
+
+# (23) The two views are GET routes: a POST to either falls through.
+Reset-Fixture
+Invoke-CycleRoute "/api/feeders" "POST" @{}
+Check ($null -eq $script:sent -and $null -eq $script:refusal) "(23) POST /api/feeders falls through: the feeder view is a GET"
+Invoke-CycleRoute "/api/cycle/data" "POST" @{}
+Check ($null -eq $script:sent -and $null -eq $script:refusal) "(23) POST /api/cycle/data falls through: the cycle view is a GET"
+
+# (24) Every refusal code the step-15 section and its routes can answer with has a Persian sentence in the page's REFUSAL_CODE_FA.
+$pageText = [System.IO.File]::ReadAllText((Join-Path $PSScriptRoot "../webui/index.html"), [System.Text.Encoding]::UTF8)
+$faOpen = $pageText.IndexOf("const REFUSAL_CODE_FA = {", [System.StringComparison]::Ordinal)
+$faClose = $pageText.IndexOf("`n};", $faOpen, [System.StringComparison]::Ordinal)
+Check ($faOpen -gt 0 -and $faClose -gt $faOpen) "(24) the page's REFUSAL_CODE_FA table is found"
+$faBlock = $pageText.Substring($faOpen, $faClose - $faOpen)
+$faKeys = @([regex]::Matches($faBlock, '(?m)^  ([a-z][a-z0-9_]*):') | ForEach-Object { $_.Groups[1].Value })
+$stepScan = $src.Substring($i0, $i1 - $i0) + "`n" + $src.Substring($r0, $r1 - $r0)
+$stepCodes = New-Object System.Collections.ArrayList
+foreach ($m in [regex]::Matches($stepScan, '(?m)^.*New-Cycle(?:Problem|Failure)\b.*"([a-z][a-z0-9_]*)"\)')) { [void]$stepCodes.Add($m.Groups[1].Value) }
+foreach ($m in [regex]::Matches($stepScan, '\b(?:problem|code)\s*=\s*"([a-z][a-z0-9_]*)"')) { [void]$stepCodes.Add($m.Groups[1].Value) }
+$stepCodes = @($stepCodes | Sort-Object -Unique)
+$noFa = @($stepCodes | Where-Object { $faKeys -notcontains $_ })
+Check ($stepCodes.Count -ge 40 -and $noFa.Count -eq 0) ("(24) every refusal code of the step-15 section and routes has a Persian entry (" + $stepCodes.Count + " codes; without one: " + ($noFa -join ", ") + ")")
+$mustScan = @('pick_depth_missing', 'board_points_insufficient', 'board_degenerate', 'place_outside_touched_area', 'target_not_number', 'readback_refused', 'nozzle_busy', 'nozzle_unconfirmed', 'nozzle_not_at_pocket', 'gantry_moving', 'head_rebooted')
+$notScanned = @($mustScan | Where-Object { $stepCodes -notcontains $_ })
+Check ($notScanned.Count -eq 0) ("(24) the scan finds the codes the pure functions and the new gates answer with (not found: " + ($notScanned -join ", ") + ")")
+
+# =====================================================================================================================
+# Clean up, and the verdict
+# =====================================================================================================================
+Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+"checks: $total"
+"failures: $fails"
+if ($fails -gt 0) { exit 1 }

@@ -261,6 +261,76 @@ pub struct VisionRecord {
     pub model: Identifier,
 }
 
+/// Why a camera frame was kept.
+///
+/// A closed set, so a review screen can group by it rather than parse free text, and so
+/// "nobody said what this picture is of" is impossible to express.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ImageKind {
+    /// The part on the nozzle, upward camera — the shot a Juki or an ASM keeps for every
+    /// pick, and the one an operator goes back to when a part was refused.
+    PickVerify,
+    /// The same shot for a part vision refused.
+    PickReject,
+    /// A board fiducial, downward camera.
+    BoardFiducial,
+    /// The board under the nozzle before release, downward camera.
+    PrePlace,
+    /// The same spot after release.
+    ///
+    /// ⚠ This machine has no post-placement inspection fitted, so a record carrying this
+    /// kind means a camera was pointed at the spot afterwards — **not** that the
+    /// placement was inspected or judged.
+    PostPlace,
+    /// A bare nozzle, upward camera: tip inspection or calibration.
+    NozzleCheck,
+    /// An operator pressed the button.
+    Manual,
+}
+
+/// The scale a pixel measurement was converted with, and whether anyone verified it.
+///
+/// Carried rather than applied, because a micron figure computed from an unverified
+/// scale is a number in an unverified unit. Keeping the scale inside the record is what
+/// lets a later, measured run be told apart from an earlier, guessed one instead of the
+/// two being silently averaged together.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PixelScale {
+    /// Microns per pixel at the imaging plane.
+    pub microns_per_pixel: f64,
+    /// ⚠ `false` on this machine today: the bottom camera's scale is an approximation
+    /// nobody has measured against a target.
+    pub verified: bool,
+}
+
+/// One archived camera frame, referenced by the hash of its own bytes.
+///
+/// The record names the image by [`ContentHash`]; the bytes live in a content-addressed
+/// store outside this crate (Axiom A0/A8 — this crate performs no I/O and computes no
+/// hashes). That indirection is the point: an image cannot be quietly substituted for
+/// another one without the record ceasing to match, which is the difference between a
+/// picture filed next to a placement and a picture that *is* evidence of it.
+///
+/// ⚠ An archived frame proves what the camera saw. It proves nothing about where the
+/// part ended up — see [`ImageKind::PostPlace`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlacementImage {
+    /// What the frame is of.
+    pub kind: ImageKind,
+    /// The hash of the stored bytes, which is also its name in the store.
+    pub image: ContentHash,
+    /// Frame width, pixels.
+    pub width_px: u32,
+    /// Frame height, pixels.
+    pub height_px: u32,
+    /// When the frame was grabbed.
+    pub captured_at: TimePoint,
+    /// The scale any pixel measurement from this frame was converted with. `None` for a
+    /// frame nothing was measured from — which is honest, where a default scale would
+    /// imply a measurement that was never made.
+    pub scale: Option<PixelScale>,
+}
+
 /// A positional correction in machine coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Correction {
@@ -409,6 +479,17 @@ pub struct PlacementProvenanceRecord {
     pub outcome: PlacementOutcome,
     /// The residual error and where the number came from.
     pub result_error: ResultError,
+    /// The camera frames kept for this placement, referenced by content hash.
+    ///
+    /// Empty is a legitimate state and means no frame was archived — a machine running
+    /// without image retention, or a placement with no vision step. It never means the
+    /// image was lost: a frame that was captured and could not be stored is an
+    /// [`FaultCode::EvidenceWriteFailure`], not an empty list.
+    ///
+    /// `#[serde(default)]` so records written before image retention existed still read
+    /// back, rather than the archive becoming unreadable at the version boundary.
+    #[serde(default)]
+    pub images: Vec<PlacementImage>,
 }
 
 /// Ways a record can fail its integrity check.
@@ -446,6 +527,26 @@ pub enum EvidenceDefect {
     NegativeSigma,
     /// The attempt counter is zero; attempts start at 1.
     ZeroAttempt,
+    /// An archived image carries the all-zero hash, which names nothing.
+    UnhashedImage {
+        /// Which frame.
+        kind: ImageKind,
+    },
+    /// The same bytes are claimed as two different frames of one placement.
+    DuplicateImage {
+        /// The hash claimed twice.
+        image: ContentHash,
+    },
+    /// An image with a zero dimension: there is no such frame.
+    EmptyImage {
+        /// Which frame.
+        kind: ImageKind,
+    },
+    /// A pixel scale that is not a positive, finite number of microns per pixel.
+    NonFinitePixelScale {
+        /// Which frame.
+        kind: ImageKind,
+    },
 }
 
 /// Which identity hash was missing.
@@ -515,6 +616,27 @@ impl PlacementProvenanceRecord {
             }
             (None, None) => {}
             _ => return Err(EvidenceDefect::CorrectionVisionMismatch),
+        }
+
+        // --- archived images ------------------------------------------------
+        // Checked before the outcome so a record whose evidence is unusable is reported
+        // as that, rather than as whatever else is also wrong with it.
+        let mut seen_images = BTreeSet::new();
+        for img in &self.images {
+            if img.image.is_zero() {
+                return Err(EvidenceDefect::UnhashedImage { kind: img.kind });
+            }
+            if !seen_images.insert(img.image) {
+                return Err(EvidenceDefect::DuplicateImage { image: img.image });
+            }
+            if img.width_px == 0 || img.height_px == 0 {
+                return Err(EvidenceDefect::EmptyImage { kind: img.kind });
+            }
+            if let Some(scale) = img.scale {
+                if !scale.microns_per_pixel.is_finite() || scale.microns_per_pixel <= 0.0 {
+                    return Err(EvidenceDefect::NonFinitePixelScale { kind: img.kind });
+                }
+            }
         }
 
         // --- outcome vs. faults --------------------------------------------
@@ -641,6 +763,15 @@ mod tests {
                 theta_deg: Some(0.05),
                 source: ErrorSource::EstimatedFromPrePlaceVision,
             },
+            images: vec![PlacementImage {
+                kind: ImageKind::PickVerify,
+                image: hash(9),
+                width_px: 1280,
+                height_px: 1024,
+                captured_at: TimePoint::from_nanos(5_000_000_000),
+                // ⚠ The bottom camera's scale is an approximation on this machine.
+                scale: Some(PixelScale { microns_per_pixel: 3.75, verified: false }),
+            }],
         }
     }
 
@@ -814,5 +945,109 @@ mod tests {
         r.active_faults.insert(FaultCode::FrameCorrupt);
         assert_eq!(r.validate(), Ok(()), "it is still a valid, reconstructable record");
         assert!(!r.is_clean_placement(), "but it must not be counted as a clean placement");
+    }
+
+    #[test]
+    fn a_placement_with_no_archived_image_is_a_valid_record() {
+        // Image retention is a machine setting, not a requirement of the record. Empty
+        // means "nothing was kept", and it must never be confused with "it was lost" -
+        // a frame that could not be stored is EvidenceWriteFailure instead.
+        let mut r = record();
+        r.images.clear();
+        assert_eq!(r.validate(), Ok(()));
+    }
+
+    #[test]
+    fn an_image_named_by_the_all_zero_hash_names_nothing() {
+        let mut r = record();
+        if let Some(img) = r.images.first_mut() {
+            img.image = ContentHash([0u8; 32]);
+        }
+        assert_eq!(
+            r.validate(),
+            Err(EvidenceDefect::UnhashedImage { kind: ImageKind::PickVerify })
+        );
+    }
+
+    #[test]
+    fn the_same_bytes_cannot_be_two_different_frames_of_one_placement() {
+        let mut r = record();
+        let first = r.images.first().expect("the fixture archives one frame").clone();
+        r.images.push(PlacementImage { kind: ImageKind::PrePlace, ..first });
+        assert_eq!(r.validate(), Err(EvidenceDefect::DuplicateImage { image: hash(9) }));
+    }
+
+    #[test]
+    fn two_different_frames_of_one_placement_are_fine() {
+        let mut r = record();
+        let first = r.images.first().expect("the fixture archives one frame").clone();
+        r.images.push(PlacementImage { kind: ImageKind::PrePlace, image: hash(10), ..first });
+        assert_eq!(r.validate(), Ok(()));
+    }
+
+    #[test]
+    fn a_frame_with_no_pixels_in_it_is_refused() {
+        let mut r = record();
+        if let Some(img) = r.images.first_mut() {
+            img.height_px = 0;
+        }
+        assert_eq!(r.validate(), Err(EvidenceDefect::EmptyImage { kind: ImageKind::PickVerify }));
+    }
+
+    #[test]
+    fn a_pixel_scale_that_is_not_a_scale_is_refused() {
+        for bad in [0.0, -3.75, f64::NAN, f64::INFINITY] {
+            let mut r = record();
+            if let Some(img) = r.images.first_mut() {
+                img.scale = Some(PixelScale { microns_per_pixel: bad, verified: false });
+            }
+            assert_eq!(
+                r.validate(),
+                Err(EvidenceDefect::NonFinitePixelScale { kind: ImageKind::PickVerify }),
+                "{bad} is not a scale"
+            );
+        }
+    }
+
+    #[test]
+    fn a_frame_nothing_was_measured_from_carries_no_scale_rather_than_a_default() {
+        // ⚠ A default scale on an unmeasured frame would imply a measurement nobody made.
+        let mut r = record();
+        if let Some(img) = r.images.first_mut() {
+            img.kind = ImageKind::Manual;
+            img.scale = None;
+        }
+        assert_eq!(r.validate(), Ok(()));
+    }
+
+    #[test]
+    fn the_scale_a_measurement_used_travels_with_the_record() {
+        // So a later, verified run can be told apart from this one instead of the two
+        // being averaged together.
+        let r = record();
+        let scale = r
+            .images
+            .first()
+            .expect("the fixture archives one frame")
+            .scale
+            .expect("the pick shot was measured from");
+        assert!(!scale.verified, "⚠ nobody has measured this machine's pixel scale");
+        assert!((scale.microns_per_pixel - 3.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_record_written_before_image_retention_existed_still_reads_back() {
+        // The archive must not become unreadable at a version boundary.
+        let r = record();
+        let mut value: serde_json::Value = serde_json::to_value(&r).expect("record serialises");
+        value.as_object_mut().expect("object").remove("images");
+        // Back through text rather than from_value: ContentHash deserialises from a
+        // borrowed string, which a Value cannot provide. Text is also what the archive
+        // on disk actually holds, so this is the path a real old record takes.
+        let older = value.to_string();
+        let back: PlacementProvenanceRecord =
+            serde_json::from_str(&older).expect("an older record still deserialises");
+        assert!(back.images.is_empty());
+        assert_eq!(back.validate(), Ok(()));
     }
 }

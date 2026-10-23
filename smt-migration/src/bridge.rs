@@ -39,13 +39,18 @@ fn mm(value: f64, legacy_field: &str) -> Result<PhysicalParameter<f64>, Paramete
 }
 
 /// One feeder slot's pick position as typed, migrated parameters.
+///
+/// Only X and Y are migrated, and they stay in the legacy negative frame (100 pulses/mm)
+/// they were read in: never to be used unconverted. The slot's 取料高度 pick height is in
+/// the old Z frame and its 角度补偿 compensation has an unmeasured sign, so neither is
+/// turned into a typed parameter here (see [`crate::feeder`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MigratedFeeder {
     /// Slot index as a structural (non-physical) parameter.
     pub slot: StructuralParameter,
-    /// Pick X.
+    /// Pick X, legacy frame.
     pub x: PhysicalParameter<f64>,
-    /// Pick Y.
+    /// Pick Y, legacy frame.
     pub y: PhysicalParameter<f64>,
 }
 
@@ -107,10 +112,10 @@ mod tests {
             package: None,
             x_mm: -534.04,
             y_mm: -405.19,
-            z_mm: 0.0,
-            pick_angle_deg: -15.0,
-            pitch: 50.0,
-            group: Some(12),
+            angle_comp_deg: Some(0.0),
+            pick_height_legacy_mm: Some(-15.0),
+            interval_ms: Some(50.0),
+            feeder_pitch_mm: Some(12),
         }
     }
 

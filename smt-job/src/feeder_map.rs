@@ -9,9 +9,31 @@
 //!
 //! ```text
 //! 16,0201/R4K7,0201,-334.89,-403.73,0,-25,50,False,False,运行,打开,校正,模板,4,
-//! │  └part──┘   └pkg┘ └x────┘ └y────┘ z θpick pitch                         └ col14
-//! index
+//! │  │         │    │       │       │ │   │                                  └ 14 飞达规格 (pitch)
+//! │  │         │    │       │       │ │   └ 7 间隔时间 interval, ms
+//! │  │         │    │       │       │ └ 6 取料高度 pick height, old Z frame
+//! │  │         │    │       │       └ 5 角度补偿 angle compensation, degrees
+//! │  │         │    │       └ Y, legacy frame
+//! │  │         │    └ X, legacy frame
+//! │  │         └ package
+//! │  └ package/part
+//! └ index
 //! ```
+//!
+//! The names are the vendor feeder grid's headers (`docs/VENDOR-APP-FEATURES.md` §2.3).
+//! Columns 5 and 6 were once read as a Z offset and a pick angle, which handed the
+//! planner a Z height to turn the nozzle by.
+//!
+//! ⚠ X, Y and the pick height are in the vendor's frames, not the live one: X/Y in the
+//! legacy negative frame at 100 pulses/mm, like every coordinate in the job file, and the
+//! height in the old Z frame. No conversion to this host's frames has been measured. A
+//! pick sequence or plan built from these numbers is in the legacy frame too and is never
+//! to be commanded unconverted, and the height is never a live depth. Nothing here is a
+//! safety function, and the standing residuals are unchanged: a single-channel E-stop
+//! that needs a person; no external device monitoring; no guard interlock; no
+//! controller- or drive-enforced travel limit (the soft limits live only in the host);
+//! racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z
+//! height is a belief; no software stop is proven to reach the head board's Z lifts.
 
 use std::collections::BTreeMap;
 
@@ -29,21 +51,28 @@ pub struct FeederAssignment {
     /// The package/footprint of the loaded part (column 1 before `/`, or column 2),
     /// e.g. `0201`. `None` for an empty slot.
     pub package: Option<String>,
-    /// Pick X, machine millimetres.
+    /// Pick X, millimetres in the legacy negative frame. Never to be commanded
+    /// unconverted.
     pub x_mm: f64,
-    /// Pick Y, machine millimetres.
+    /// Pick Y, millimetres in the legacy negative frame. Never to be commanded
+    /// unconverted.
     pub y_mm: f64,
-    /// Column 5. Uniformly `0` in the data — a Z offset from the nozzle baseline, per
-    /// [`smt_migration::feeder`], not an absolute height.
-    pub z_offset_mm: f64,
-    /// Pick rotation, degrees (column 6). Negative in the real data (`-20..=-25`).
-    pub pick_angle_deg: f64,
-    /// Tape pitch (column 7), in the file's own units — the migration plan's open
-    /// question, carried verbatim.
-    pub pitch: f64,
-    /// The trailing column 14 value (`4`, `12`, …). Candidate: tape width or nozzle
-    /// class. **Unconfirmed**, kept verbatim.
-    pub trailing: Option<i64>,
+    /// Column 5, 角度补偿: the lane's angle compensation, degrees, signed. `0` on every
+    /// lane of the real job file. The planner turns the nozzle to it before the pick;
+    /// which way a positive value turns the nozzle on this machine is unmeasured, so a
+    /// non-zero one leaves the plan not production-ready, and an empty one skips the
+    /// lane's placements.
+    pub angle_comp_deg: Option<f64>,
+    /// Column 6, 取料高度: the height the vendor software picked at, millimetres in its
+    /// own Z frame (`-20` to `-27` in the real job file). ⚠ Never a live depth.
+    pub pick_height_legacy_mm: Option<f64>,
+    /// Column 7, 间隔时间: milliseconds the vendor sleeps between the frames of this
+    /// lane's advance (`docs/udp-protocol.md` §10.21-§10.22).
+    pub interval_ms: Option<f64>,
+    /// Column 14, 飞达规格: the feeder pitch, millimetres (`4` on 78 of the real job
+    /// file's 80 lanes, `12` and `16` on the others). Carried verbatim; nothing uses it
+    /// yet.
+    pub feeder_pitch_mm: Option<i64>,
 }
 
 impl FeederAssignment {
@@ -92,10 +121,10 @@ impl FeederTable {
                 package,
                 x_mm,
                 y_mm: f.f64(4)?,
-                z_offset_mm: f.f64_opt(5)?.unwrap_or(0.0),
-                pick_angle_deg: f.f64_opt(6)?.unwrap_or(0.0),
-                pitch: f.f64_opt(7)?.unwrap_or(0.0),
-                trailing: f.i64_opt(14)?,
+                angle_comp_deg: f.f64_opt(5)?,
+                pick_height_legacy_mm: f.f64_opt(6)?,
+                interval_ms: f.f64_opt(7)?,
+                feeder_pitch_mm: f.i64_opt(14)?,
             };
             let pos = table.slots.len();
             table.by_index.insert(assignment.index, pos);
@@ -152,8 +181,22 @@ mod tests {
         assert_eq!(loaded.part.as_deref(), Some("R4K7"));
         assert_eq!(loaded.package.as_deref(), Some("0201"));
         assert_eq!(loaded.x_mm, -334.89);
-        assert_eq!(loaded.pick_angle_deg, -25.0);
-        assert_eq!(loaded.trailing, Some(4));
+        assert_eq!(loaded.angle_comp_deg, Some(0.0), "column 5 is 角度补偿");
+        assert_eq!(loaded.pick_height_legacy_mm, Some(-25.0), "column 6 is 取料高度");
+        assert_eq!(loaded.interval_ms, Some(50.0), "column 7 is 间隔时间");
+        assert_eq!(loaded.feeder_pitch_mm, Some(4), "column 14 is 飞达规格");
+    }
+
+    #[test]
+    fn an_empty_cell_is_none_never_zero() {
+        let text = "===***飞达坐标数据***===\r\n\
+            14,,,-365.88,-403.18,,,,False,False,运行,打开,校正,模板,,\r\n";
+        let table = FeederTable::parse_section(&section(text)).expect("parses");
+        let slot = table.get(14).expect("slot 14 present");
+        assert_eq!(slot.angle_comp_deg, None);
+        assert_eq!(slot.pick_height_legacy_mm, None);
+        assert_eq!(slot.interval_ms, None);
+        assert_eq!(slot.feeder_pitch_mm, None);
     }
 
     #[test]

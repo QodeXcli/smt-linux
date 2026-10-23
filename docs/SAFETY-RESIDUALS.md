@@ -1264,3 +1264,3628 @@ no longer on the machine.
 `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
 monitoring, no guard interlock, and an E-stop that needs a person. The Delta `-L` has `STO`
 hardware, but nothing wires it, so it adds no safety function here.
+
+## 2026-10-17 — a homing cycle and a camera datum recovery, both for a position the machine does not hold
+
+Owner's report: **"when the machine is turned on, the controller cannot find the gantry
+position."** That is not a fault — it is the as-built machine, and the reason is recorded
+across `HARDWARE-FINDINGS.md` §10.3, §12.3 and §16.3 without ever having been written down
+in one place. This entry precedes the code and `HARDWARE-FINDINGS.md` §17, per the standing
+rule in `CLAUDE.md`.
+
+### Why the position is unknown at power-on
+
+1. The drives take a pulse train (PT mode) and the motors are **17-bit incremental**
+   (`ECMA-C20604RS`). Nothing in the chain holds an absolute position through a power cycle.
+2. The only position anyone has is the `ZMC`'s own `DPOS` pulse count, and it is **0 at every
+   power-on**, wherever the gantry is standing.
+3. ⚠⚠ The machine's X / Y home and limit switches **exist**, and they are wired to the **vendor
+   gantry board**, not to the `ZMC` (§12.3 item 3). The vendor's `XY轴回零` button sent `101g`
+   to that board and *the board* homed the gantry. Motion moved to the `ZMC`; the switches did
+   not follow. **The `ZMC` has no home signal at all.**
+4. `autorun.bas` contains no homing of any kind — no `DATUM`, no `DATUM_IN`.
+
+So the owner's report and the 2026-09-12 report that "the gantry used to stop at the
+beginning and now does not" are the same fact seen twice.
+
+### What this change adds, and what it does not
+
+- `/api/datum/home` — a real homing cycle: `DATUM()` per axis against a home switch, bounded
+  in travel and in time. ⚠⚠ It **refuses today**, naming the missing switches, because
+  `homing.method` is `"none"` and no `ZMC` input is mapped. It is the shape of the fix, ready
+  for the rewire; it is not a fix that has run.
+- `/api/datum/recover-from-mark` — the datum recovered from the fixed reference mark by the
+  top camera **with no motion at all**, for the case where the machine was parked over the
+  mark and nothing moved it by hand. ⚠ It carries the hand-pushed corner reference forward
+  across a power cycle. It is **not** a homing cycle and not independent of that first
+  manual reference.
+- Neither path says anything about **Y1 against Y2**. The homing cycle moves both Y sides
+  together on one switch: it homes the gantry, it does **not** square it, and nothing
+  compares the two sides.
+
+### Residuals this does not retire, and one it sharpens
+
+- ⚠⚠ **A homing search on this machine is an unbounded move with a hand on the E-stop.**
+  Nothing in the controller enforces a travel limit, the drives' own limits are off, and
+  the E-stop is single channel and **needs a person**. The travel bound and the timeout in
+  `Invoke-AxisDatum` are **software**, in the same host that would be at fault. The first
+  home with couplings closed is done with a hand on the button.
+- ⚠ The `DATUM()` mode numbers and the completion check (`DPOS = 0` after a found switch)
+  are **not verified on this unit**; the RTSys help is the source for the mode table and no
+  value is asserted here as measured.
+- ⚠ `500 pulses/mm` is still not verified with a ruler, so every millimetre figure a homed
+  position produces is in an unverified unit.
+- ⚠ Racking stays **undetected** on every path described here.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+---
+
+## 2026-10-17 (second entry) — the feeder stroke stops blocking the server, and a stop now cancels it
+
+**Not a hardware change.** A change to a safety-relevant code path, logged here first per the
+standing rule in `CLAUDE.md`, because it alters *when a stop is served* and introduces a
+command that can be in flight while the machine is being stopped.
+
+### What was wrong
+
+`webui-server.ps1` served `/api/feeder/advance` by sending `01<n>k`, sleeping the feeder
+row's `间隔时间`, sending `01<n>q`, sleeping again, and sending `01<n>k`. Those two
+`Start-Sleep` calls ran on the **one thread that also owns `$listener.GetContext()`**.
+
+⚠⚠ So **`/api/stop` could not be served while a feeder was advancing.** A stop pressed
+mid-stroke waited out both sleeps before a single stop frame left the host. With the
+default 80 ms interval that is 160 ms of a dead stop button; with a feeder row's own
+interval it is whatever that row holds. Nobody had noticed because nothing in this
+software runs a placement cycle yet — but the manual feeder buttons are live today.
+
+### What changed
+
+The three frames are timestamped and handed to a worker runspace; the handler returns at
+once. The practical gain the owner asked for is that the gantry may travel across the
+stroke instead of waiting for it — the boards are `UDP` and **acknowledge nothing**, so
+nothing about the link ever required the host to stand still. The safety gain is that the
+stop button is answerable at every instant.
+
+`smt_planner::overlap` is the scheduling model behind it: it decides when a stroke must
+*start* so that it has *finished* as the nozzle arrives, under one rule — **a feeder is
+never stroked while a nozzle is inside it**. `OverlapPlan::violations` re-checks the
+finished schedule against that rule rather than trusting how it was built.
+
+### The residual this change creates, and how it is answered
+
+⚠⚠ **Separating the frames in time means a stop can land between them.** A dropped queue
+alone is not enough: the `01<n>q` may already have gone out, leaving a solenoid energised
+*after* the machine was told to stop. `Enter-SafeState` therefore calls `Clear-FeederQueue`
+**before** it disables the drives, and that function sends the off frame for every feeder
+that appears in the queue, whether or not its on frame was sent. This is the one rule the
+split owes; it is stated in the code at both ends.
+
+### Residuals this does not retire
+
+- ⚠ **The boards never acknowledge, so nobody can know a stroke completed.** Serial
+  execution hid that behind a wait that happened to be long enough. Overlapping removes the
+  accidental margin: the nozzle now arrives at the instant the last datagram goes out. The
+  tape's settle time after that datagram is **not measured on this machine**;
+  `FeederAdvance::settle_s` carries it and defaults to zero, which reproduces the vendor's
+  own assumption and is an assumption, not a measurement.
+- ⚠ A solenoid now fires while the gantry is moving. No new motion — the moves are the ones
+  the program already held — but an operator can no longer tell "advancing a feeder" from
+  "travelling" by watching.
+- ⚠ The off frame sent on cancellation goes out over the same unacknowledged link as
+  everything else. It is the best this software can do and it is not a guarantee.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external
+device monitoring, no guard interlock, and an E-stop that needs a person — which remains
+the only stop that reaches all three controllers.
+
+---
+
+## 2026-10-17 (third entry) — the hand-pushed corner reference retires itself, and Reset becomes the one press
+
+**Not a hardware change.** A change to a safety-relevant code path, logged here first per the
+standing rule in `CLAUDE.md`, because it changes **when motion is refused** and makes a
+single button command an unbounded move.
+
+### What the owner asked, and why it is right
+
+*"Before, when we did not know the sensors existed, we added manual settings — select and
+confirm that the gantry is exactly at the rear-right. Now that the sensors are confirmed and
+work automatically, make this part automatic: every time the machine is switched off and on,
+press reset once first, then the work starts."* (owner, 2026-10-17)
+
+The hand-pushed corner reference was always a workaround. It is repeatable only as far as the
+mechanical end stops are, the X stroke it assumes is **unmeasured**, and it needs a person to
+have pushed the gantry correctly and then told the truth about it.
+
+### What changed
+
+- A datum now records **how it was obtained**: `switch_home`, `mark`, or `corner_manual`.
+  Nothing downstream had any way to tell them apart before, so the worst reference and the
+  best one were the same fact to every gate in the server.
+- ⚠⚠ **`Test-GantryReady` now refuses to move from a `corner_manual` datum once a real
+  homing cycle is available**, and names the one press that fixes it. Refusing rather than
+  quietly running from the worse reference is the point: a silent fallback is how an operator
+  comes to believe the machine homed itself when it did not.
+- `/api/datum/reset` is the single press after a power-on. It homes on the switches **or
+  refuses** — it never falls back.
+- A banner above every tab states what the machine currently knows about its own position,
+  and stays up until a datum exists. A notice inside one tab is a notice the operator can be
+  looking away from.
+
+### ⚠⚠ Why a sensor must prove itself before homing turns on
+
+Homing is not switched on by a setting anybody can type. `/api/io/datum-check` takes a
+baseline of every input, the operator triggers that one sensor on the machine, and the server
+samples again. Confirmation is granted **only if exactly one input changed and it is the one
+named for that axis**; two inputs changing is refused as proving nothing, and the wrong input
+changing reports which input the sensor is actually on.
+
+The reason is the hazard, not tidiness: **a homing search on this machine is an unbounded
+move.** No controller and no drive enforces a travel limit (`P2-15 = P2-16 = P2-17 = 0`, and
+the `ZMC`'s inputs define none), so the only bound is the software travel-and-time limit in
+`Invoke-AxisDatum`, in the same host that would be at fault. If the configured input is the
+wrong one, the search never sees its switch and runs to the end stop. A number somebody typed
+into a file is not evidence for that; a number the controller was **seen** to change is.
+
+When both axes confirm, the server sets `homing.method = "switch"` itself and the corner
+reference demotes. That config write is triggered by the operator's own two-step check on the
+machine, and it switches on a **refusal**, not a motion.
+
+### ⚠ What is deliberately NOT automatic
+
+**The homing cycle does not start by itself at boot.** It would be easy to add and it must not
+be: an unbounded move with nobody standing at the machine is the one thing this project must
+not ship. The software's job here is to make the press *required and sufficient*, not to
+replace the person. The first homing cycle after this lands is run with a hand on the E-stop.
+
+### Residuals this does not retire
+
+- ⚠⚠ Homing moves Y1 and Y2 together on **one** switch. It homes the gantry; it does **not**
+  square it, and **racking stays undetected** — there is no sensor on the left Y side and
+  nothing compares the two.
+- ⚠ There is no second sensor at either opposite end, so neither axis has a travel limit the
+  hardware enforces, homed or not.
+- ⚠ `500 pulses/mm` is still unverified with a ruler, so a homed position is a number in an
+  unverified unit, and `x_at_home_mm` / `y_at_home_mm` are still `0.0` placeholders until the
+  owner's measurement from the mechanical end to where each sensor fires arrives.
+- ⚠ The `DATUM()` mode numbers are still unverified on this unit.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 — the home sensors are on the ZMC, and Reset becomes a complete homing cycle
+
+**A hardware change, and a change to a motion path.** The owner wired both home sensors to the
+`ZMC` on 2026-10-18 — X (upper `EE-SX672`) on `IN0`, Y (lower) on `IN1`, the two reed travel
+limits on `IN2` / `IN3` (`docs/HARDWARE-FINDINGS.md` §17.8f) — and reports the wiring exact
+and the sensors tested. Logged here first, per `CLAUDE.md`, because it is what lets the
+server's header note *"Homing is NOT implemented"* be rewritten, and because Reset now drives
+both axes and the head without a further confirmation.
+
+### What the owner asked
+
+*"It doesn't matter where the gantry is: when we press home, it first goes and finds the rear
+sensors, goes slower, then comes forward and stops on home."* (owner, 2026-10-18)
+
+### What changed, in the order Reset now runs
+
+1. **Every nozzle up first** (`102w`, as the vendor's own reset did). The search sweeps the
+   gantry across the work area; a nozzle left down would hit what is there.
+2. **X, then Y, each to its sensor fast, then creeping off it** (`DATUM()`), Y with Y2
+   following Y1.
+3. The corner is named in the frame this server has always used (rear-right = X at full
+   stroke, Y 0), and the gantry **moves out to the factory stop position** (X 113.33 mm left,
+   Y 135 mm forward, from `贴片机运行参数.txt`) and stops.
+
+### ⚠⚠ Four defects found in the homing path before it ever ran
+
+None of these had reached the machine — Reset was locked until the sensor check — and each
+would have on the first press:
+
+- **Both searches would have run the wrong way.** The modes were a typed `3`, commented as
+  the negative search. ZMotion's own example describes `datum(3)` as searching **forward**.
+  Both homes are in the negative controller direction (X because `x_sign = -1`, Y because the
+  rear is `Y−`), so both axes would have driven **away** from their sensors into the far end
+  stops, under a travel bound longer than either stroke. The mode is now **derived** from
+  which end the sensor is at; mode 4 for the reverse search is an inference from the same
+  pattern, which is why a **wrong-way guard** now stops any search that moves more than
+  3 mm the other way.
+- **The search would have looked for the wrong level.** The `ZMC` takes an origin input as
+  active when **OFF**; an `EE-SX672` in dark-ON mode pulls its input **ON** when the flag is
+  in the slot. `DATUM()` would have read "at home" everywhere except at home. The sensor check
+  now records the level each input reads while blocked, and the search inverts the input for
+  its own duration only.
+- **X would have been homed into the wrong frame.** `x_at_home_mm = 0.0` put X = 0 at the
+  right-hand end; the soft-limit rule lets a jog run "inward" toward 20 mm, which from there is
+  `X+` — physically **into** the right-hand end stop. Replaced by a gap from the end stop in
+  the corner frame.
+- **Defaults could not be changed.** The server saves the whole homing block on every sync
+  and loaded every field back, so the old `IN10` / `IN11`, mode 3 and speeds already in
+  `machine-state.json` would have silently replaced the new code. Input numbers and polarity
+  now load only once the sensor check has confirmed them; modes and speeds do not load.
+
+### What else changed
+
+- ⚠⚠ **STOP now works during homing.** This server answers one request at a time and a
+  search holds it for up to a minute per axis; the page's STOP did nothing meanwhile. During a
+  homing cycle the next request is now taken asynchronously: STOP or disarm is carried out at
+  once, a status poll is answered, anything else is refused as busy.
+- ⚠⚠ **Whether Y2 follows a redefinition of Y1 is measured, not assumed.** `DATUM()` zeroes Y1
+  when it finds the switch. If this controller's `CONNECT` took that as motion, Y2 would be
+  driven by the whole search distance with Y1 standing still. At every arm, before the drives
+  come on (`WDOG=0`), Y1's counters are moved 100 pulses (0.2 mm) and back while Y2's commanded
+  position is watched. If Y2 followed, Y homing is **refused**. The probe's own worst case is
+  Y2 moving 0.2 mm and back, and only if `WDOG=0` does not hold the pulses. Counters are also
+  no longer written with the link in place.
+- A search that **starts on its sensor** first moves off it — inward, at most 30 mm, until
+  the input clears — rather than trusting `DATUM()` with that case, which is not documented in
+  this repo; the wrong guess pushes the axis into its own end stop.
+- The sensor check is **one press**: the page polls the inputs while the operator holds a
+  finger in each slot in turn. It is the same proof — exactly one input changed, and it was the
+  named one — plus the polarity.
+
+### Residuals this does not retire
+
+- ⚠⚠ **Racking stays undetected.** Y1 and Y2 home on one switch; nothing compares them.
+- ⚠⚠ **No travel limit is enforced by any controller or drive.** The reed switches on `IN2` /
+  `IN3` are wired and **read by nothing**; `NoControllerSideTravelLimit` stands.
+- ⚠ Each home sensor sits at the mechanical extreme (owner), so the room to stop past it is
+  unmeasured and may be none. The search runs at 20 mm/s with explicit deceleration for that
+  reason; `SPEED` / `CREEP` are not validated on this unit.
+- ⚠ The Y-link probe tests a counter write, not `DATUM()` itself. It is the closest thing
+  measurable with the drives off; the first Y home is still watched with a hand on the E-stop.
+- ⚠ The head board acknowledges nothing: "nozzles up" is the vendor's `102w` and a fixed
+  3 s wait, not a confirmation.
+- ⚠ `500 pulses/mm` is unverified with a ruler, so the stop position and every homed
+  coordinate are in an unverified unit; the X/Y pairing of the factory stop figures is open
+  (`docs/HARDWARE-FINDINGS.md` §17.8e).
+- ⚠ Park and the absolute move still hold the server while they run, and STOP is not served
+  during them.
+- The homing cycle still does **not** start by itself at boot (2026-10-17, third entry).
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (second entry) — the home search moves from `DATUM()` to a search this host drives and watches; Reset arms first
+
+**A change to a motion path, logged first per `CLAUDE.md`.** Owner, after confirming both
+sensors with the new check: *"the sensors are confirmed but it won't arm … one button: it
+arms, I press reset, it goes to the right corner, the sensor confirms the position, it goes
+onto home and stops."*
+
+### Why `DATUM()` is replaced
+
+The first entry today made `DATUM()` usable by stacking three things on top of it, each
+answering a controller behaviour this repo **cannot confirm**: which way mode 4 searches (a
+wrong-way guard), which input level `DATUM()` takes as "home" (`INVERT_IN` from the recorded
+polarity), and whether Y2 follows `DATUM()`'s own zeroing of Y1 (a probe at every arm that
+writes Y1's counters with the link in place, and refuses Y homing unless it measured "no").
+The probe is in the arm path, and arming is what stopped working on the machine. Whatever the
+exact cause, a search that needs three inferred behaviours and a probe in the arm path is the
+wrong design.
+
+The search is now **driven and watched by this host**, with plain moves:
+
+1. `MOVE` toward the sensor at 20 mm/s, the input read in a tight loop; the moment it reads
+   blocked, `CANCEL` (decelerating). Overshoot ≈ one poll × 20 mm/s + deceleration ≈ 0.2 mm.
+2. `MOVE` back out at 2 mm/s, the input read the same way; the position where it reads clear
+   is home, known to about one poll × 2 mm/s ≈ 0.01 mm.
+
+It depends on **none** of the three: the direction comes from `x_sign` (confirmed on the
+machine 2026-10-16) and the end each sensor is at; the level from the sensor check; and no
+linked axis is ever redefined — the counters are written only with the Y2 link out, once at
+the end (`Set-Datum`). The search writes no counter at all.
+
+⚠⚠ **The arm probe is removed, by the owner's decision (2026-10-18, 04:23 UTC).** On the new
+path it had no consumer, and it was the only place left in the server that wrote Y1's counters
+with Y2 linked. Because removing it removes a safety check, it was put to the owner as a
+question first rather than done; he chose to remove it. Removed with it: the homing blocker
+and the Reset refusal that rested on its result.
+
+What still holds the hazard it measured: the only remaining write to the gantry counters is
+`Set-GantryCounters`, which cancels the Y2 link before writing and relinks after, and the
+offline simulator counts every write to Y1's counters while Y2 is linked and fails the run if
+any homing path makes one. ⚠ Whether this controller's `CONNECT` moves Y2 on a redefinition
+of Y1 is now **not measured anywhere** — so any future code that writes `DPOS`/`MPOS` on axis 1
+must go through `Set-GantryCounters`, never directly.
+
+### What else changed
+
+- **Reset arms the gantry itself** if it is not armed, with the same arm sequence as the ARM
+  button, then homes. The page asks once before it energises the drives.
+
+### Residuals
+
+- ⚠ The edge is found by host polling, so its precision depends on the LAN round trip to the
+  `ZMC`; a stalled link stalls the stop. The search still has its travel and time bounds, STOP
+  is served during it, and the hand on the E-stop is still required.
+- ⚠ A wrong `x_sign` or a wrong `x_home_dir` / `y_home_dir` would send an axis away from its
+  sensor until the travel bound — the same exposure every jog already has to `x_sign`.
+- Everything listed under today's first entry still stands: racking undetected, no
+  controller- or drive-enforced travel limit (the reeds are read by nothing), the home sensor
+  at the mechanical extreme, `102w` unacknowledged, `500 pulses/mm` unverified.
+
+`SafetyResidual::AS_BUILT` is **unchanged**.
+
+### Later the same morning — a disarm now says why
+
+The owner, after the probe came out: *"it still won't arm."* The page had **never shown** why
+the machine disarmed itself: an axis alarm in `Sync-Hardware-State` calls `Enter-SafeState`,
+whose reason went into a field (`last`) the page does not display, so the ARM button simply
+stayed off. Now a failed arm comes back as a refusal the page shows, an automatic disarm is
+shown when the next status poll sees it, and an axis alarm names its `AXISSTATUS` bits in words
+(`Get-AxisStatusText`, Persian on the page).
+
+⚠ The alarm mask's comment was **one bit off** from ZMotion's `AXISSTATUS` table (four of its
+bits confirmed against ZMotion's own worked examples). By the table the mask is remote-axis
+link error (4), remote drive error (8), **forward** hardware limit (16), HOLD input (128),
+following error limit (256) and **forward** soft limit (512). Its value is unchanged. ⚠ It
+does **not** include the reverse hardware limit (32) or the reverse soft limit (1024) — a gap,
+recorded here and not closed blind while the machine cannot arm; no input is configured as a
+hardware limit today (`FWD_IN`/`REV_IN` are not set by this server or `autorun.bas`).
+## 2026-10-18 (later) — MAIN.BAS limit inputs blocked X, and the alarm mask was one bit off
+
+The first Reset on the machine armed and immediately stopped: `SAFE STATE: Axis 0 alarm
+(AXISSTATUS=48)`. Read off the controller: `FWD_IN(0) = REV_IN(0) = 0` and `FWD_IN(1) = 2`,
+left by `MAIN.BAS` (another machine's program, autorun at every ZMC boot). `IN0` is now the
+X home sensor and `IN2` the X reed limit, so X showed both hard limits at once (16 + 32) and
+could not move at all, and Y1 had the X reed as its forward limit.
+
+### What changed
+- Arming clears `FWD_IN`, `REV_IN` and `DATUM_IN` on axes 0, 1 and 2. No input is a
+  controller-side limit or origin on this machine; the home search reads its sensors itself.
+- `$axisAlarmMask` is corrected against the RTSys help table: 4 comms, 8 remote drive error,
+  16 / 32 forward / reverse hard limit, 256 following error, 512 / 1024 soft limits. It had
+  treated 128 (the HOLD input) as an alarm and missed 32 and 1024.
+
+### ⚠ Residuals unchanged
+- ⚠⚠ With the limit inputs cleared, **no input stops an axis in the controller**. The reed
+  limits on `IN2` / `IN3` are read by nothing until they are configured as limits on purpose
+  (`NoControllerSideTravelLimit` stands for both axes).
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (fourth) — the home search runs 2.5× faster; the stop past the sensor is measured, not assumed
+
+The first Reset on the machine homed both axes and stopped on the factory stop position
+(owner, 05:03 UTC: *"it came exactly here and stopped"*), and the owner asked for it faster:
+*"the reset is very slow, can you make it faster, the sensors work accurately"*.
+
+The sensors' accuracy is not what limits the search speed. The home is the point where the
+input clears on the **creep** out (2 mm/s, unchanged), so precision does not depend on the
+fast approach at all. What the fast approach decides is how far the axis **slides past the
+point where its sensor fires** before it stops — and each sensor sits at its axis's mechanical
+extreme with an unmeasured margin (§17 of `docs/HARDWARE-FINDINGS.md`). So the change keeps
+that slide about where it was rather than letting it grow with speed:
+
+- `search_speed` 20 → **50 mm/s** (10000 → 25000 pulses/s at 500 pulses/mm).
+- During the search only, `SRAMP` = 0 and `DECEL` = 2,500,000 pulses/s² (5000 mm/s²), both put
+  back afterwards with `SPEED` / `ACCEL` / `DECEL`. The arm sequence sets `SRAMP = 50`; an
+  S-curve stretches every stop by about `v × SRAMP / 2` (0.5 mm from 20 mm/s if `CANCEL` honours
+  it — not confirmed for this controller), so dropping it for the search is most of the margin.
+- The fast approach now cancels **before** it reads the position (it used to read, then cancel:
+  one extra LAN round trip of travel), and checks `IDLE` every fourth poll instead of every poll.
+- Estimated slide past the firing point: ≈ 0.3 mm of link latency + ≈ 0.25 mm of deceleration
+  ≈ **0.5 mm**, against ≈ 0.3–0.8 mm for the 20 mm/s search that already ran on this machine.
+  ⚠ An estimate. **Measured now on every Reset**: the stop position minus the edge, per axis,
+  is reported in the result line ("past the sensor: X … mm, Y … mm"), so the first fast Reset
+  says what it actually did.
+- The move out to the stop position uses the jog speeds (X 500, Y 200 mm/s) instead of 200 /
+  120 mm/s. It is an ordinary move with a known endpoint inside the stroke.
+
+### ⚠ Residuals unchanged
+- ⚠⚠ The margin past each sensor is still **unmeasured**. If it is smaller than the slide, the
+  axis touches its end stop at a few mm/s. Run the first fast Reset with a hand on the E-stop,
+  and read the "past the sensor" figures it reports.
+- ⚠⚠ Nothing in the controller stops an axis on any input (see the previous entry): the search
+  is bounded by this host's polling, travel bound and timeouts, and a stalled link stalls it.
+- ⚠ Correction to the previous entry: `$axisAlarmMask` still **includes** 128 (HOLD). The line
+  "it had treated 128 as an alarm" describes the old value; the corrected value keeps it.
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.
+
+## 2026-10-18 (fifth) — X and Y search together; the search speed stays at 50 mm/s
+
+Owner, 05:52 UTC: *"the reset is still very slow, double it."* The first Reset at 50 mm/s had
+just measured how far each axis ran past its sensor before stopping: **X 1.51 mm, Y 1.54 mm**
+— three times the 0.5 mm estimated in the fourth entry. Doubling the search speed would put
+that near **3 mm** (latency and any S-curve both scale with speed) into a margin nobody has
+measured, at the end of travel where the owner says the sensor sits. And it would barely
+shorten the Reset: the 2 mm/s creep that finds the edge has to come back over the longer
+slide. So the speed is **not** raised, and the time is taken out elsewhere:
+
+- **X and Y run their fast approaches at the same time** (`Invoke-GantryHome`). The two
+  sensors are independent — X's is fixed on the beam and sees the head, Y's is fixed at the rear
+  and sees the gantry (`docs/HARDWARE-FINDINGS.md` §17.8c) — so neither search needs the other
+  axis anywhere. The creeps still run one axis at a time, so each edge is watched on its own
+  and is as precise as before.
+- BASE is pointed at the axis still searching *between* looks, not after a hit, so the axis
+  that meets its sensor first from the stop position (X) is cancelled one round trip sooner
+  than before; Y, when it meets its sensor second, likewise.
+- The move out to the stop position runs X and Y together (both ends inside the soft limits,
+  so the line between them is too), and the idle polls during homing wait 10 ms, not 50.
+- Each Reset now also reports how long it took and **how many ms each sensor read took**
+  during the search. That separates the two candidate causes of the 1.5 mm: link latency
+  (≈ 10 ms per read would explain it) or an S-curve still applied to the stop (`SRAMP`; a
+  fast read would point there).
+- In the offline simulator, from the stop position: 9.5 s → 6.9 s. On the machine expect
+  roughly 13 s → 9–10 s; the fixed 3 s nozzle-up wait and the two creeps are what is left.
+
+Also in this change: a lift, rotation or Z home sent to a head board that does not answer ping
+is **refused**, where before it was sent into nothing and recorded as made. Reset still sends
+its nozzle-up command when the head board does not answer, but no longer records the nozzles
+as raised, and says to look.
+
+### ⚠ Residuals
+- ⚠⚠ **New with this change: a link lost mid-search now leaves TWO axes running toward their
+  end stops instead of one.** Nothing in the controller stops an axis on any input; the
+  search is bounded by this host's polling, so a stalled link stalls both stops. The offline
+  simulator shows exactly this (Y reaches its end stop in the "controller stops answering"
+  case). Hand on the E-stop during a Reset.
+- ⚠⚠ The margin past each sensor is still **unmeasured**; the measured slide is 1.5 mm.
+- `SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+  monitoring, no guard interlock, and an E-stop that needs a person. Racking is not detected.
+
+## 2026-10-18 (later) — 102w hangs the head board; Reset and Z home no longer send it
+
+Watched on the machine (head-board ping every 0.2 s against every server message): the head
+board answered continuously through vacuum and Z commands, then stopped answering the network
+at 01:09:53, the moment Z home (`102w`) was pressed, and stayed silent with its cable link up
+until its power was cycled at 01:12 (it answered 5 s later). The earlier report "after two
+commands it disconnects" is the same thing: Reset's first step was `102w`.
+
+The likeliest reason, not proven: `102w` homes **twelve** Z axes and only **eight** are fitted
+(`docs/head-geometry.md`), so the board waits for sensors 9-12 and stops servicing its network.
+
+### What changed
+- `/api/head/z-home` refuses and says why; the button is labelled disabled.
+- Reset no longer raises the nozzles. ⚠⚠ Nothing raises them before the gantry sweep now: the
+  operator must see every nozzle up before pressing Reset, and the result says so.
+- The simulator asserts Reset never sends `102w`.
+
+### ⚠ Open
+- Z has no homing at all on this machine now; "nozzles are at the top (Z zero)" is the
+  operator's word. A per-nozzle home, or `102w` with nozzles 9-12 masked, is not known.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — the head board needs its parameters and 101w after power-on
+
+Measured on the machine, raw UDP with the board's reports captured on UDP 6666:
+- The head board reports to **192.168.2.106** (the factory PC; it ARPs for it). With that
+  address added to Ethernet 2 (and 192.168.1.106 to Ethernet, for the gantry board) its reports
+  arrive: `z,<pulses>,s`, `D`, `z1`..`z8`, `P`.
+- Without anything else, after power-on the board does **one** move and then ignores motion.
+- The eight `:2000` frames of the vendor's 保存设置 from this machine's run-parameter file
+  (`50100.00p 61100p 6210p 71300p 72100p 81100p 8210p 91300p`, not the moving 51/52/53p),
+  then the vendor reset's `001q`..`008q` and **`101w`**: every nozzle homed on its sensor
+  (`z1 z3 z4 z5 z6 z7 z8`, then `P`), and nozzle 4 went down/up three times and rotated three
+  times. Z scale confirmed: 1000 steps = 10 mm.
+
+### What changed
+- Reset and the Z home button run this head reset (`Invoke-HeadInit`) and wait for `zN` / `P`.
+  A nozzle that does not report home is named and may only move up.
+- `z_max_down_mm` 15 -> 42 (owner: the feeder pick is 39 mm down).
+  ⚠ Until the next commit it was **not in effect**: `machine-state.json` (rewritten with the
+  head settings on every sync) still held 15 and was read back over the code at start. The saved
+  value is no longer read back, so 42 mm is the limit after the next server start.
+
+### ⚠ Open
+- ⚠ **Nozzle 2 did not report home** (`z2` missing): its sensor, cable or mechanics need a look.
+- The parameter frames are written to the head board's non-volatile memory at every reset.
+- `102w` is still never sent.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — gantry speed becomes a chosen level; a nozzle left down stops long gantry moves
+
+The owner (12:24): *"raise the pick speed and the machine's acceleration, I want maximum
+performance"*, and *"about 33 mm down the nozzle reaches the feeder"*.
+
+### What changed
+- Every gantry move (jog, absolute move, park, the end of Reset, the bottom camera) now takes its
+  speed, acceleration, deceleration and S-curve from one profile (`$motionCfg`,
+  `Set-GantryProfile`), instead of figures copied into each handler.
+- **Level 1 is the default and is exactly what every move sent before** (X 500 mm/s and
+  3000 mm/s², Y 200 mm/s and 1000 mm/s², FASTDEC X 6000 / Y 4000 mm/s², SRAMP 50 ms; the
+  homing simulator checks the controller commands byte for byte). Park and the bottom camera
+  keep their own lower caps. Levels 2-5 go up to X 1000 mm/s and 16000 mm/s², Y 1000 mm/s and
+  9000 mm/s²; a faster level reaches the controller only when the owner picks it on the page,
+  and only with the next move. Speed is capped at the ZMC's 500 kpps, and at its own
+  `MAX_SPEED` when arming reads a lower one.
+- The page measures what a level costs: centre on the top-camera marker, five round trips to
+  the far corner of the safe area, the marker's return error each time, and the camera's own
+  noise beside it. That is the **return** error, not absolute accuracy.
+- The head board's Z high speed (`71p`) and Z acceleration (`81p`) can be multiplied ×1.25,
+  ×1.5 or ×2, sent at the next head reset. Default ×1 (the vendor's 300 / 100, unit unknown).
+- **New check:** a gantry move longer than 2 mm is refused while any nozzle was last sent more
+  than 10 mm down, and Reset stops before the gantry moves if such a nozzle was not seen home in
+  the head reset. Before this, nothing stopped the gantry with a nozzle in a feeder. 10 mm is
+  inferred, not measured (the pick plane is ~33 mm down; bottom-camera focus is ~6 mm).
+- The default pick depth is the owner's 33 mm until one is taught.
+
+### ⚠ Residuals, and what a faster level adds to them
+- ⚠ **Nothing on the machine supervises speed.** No controller or drive enforces a travel
+  limit. The Delta drives' alarm outputs reach nothing (HARDWARE-FINDINGS §16.2, DB15 pin 7 not
+  wired), so a drive that trips on a hard acceleration goes servo-off while the ZMC keeps
+  counting; if that is one Y side, the gantry racks and **nothing detects it**.
+- ⚠ The nozzle check knows only what this server **commanded**. The head board reports no
+  height, and Z is an open-loop stepper: a stalled nozzle that did not come up is recorded as up.
+  A faster Z makes that stall more likely, which is why its factor stays ×1 until raised by hand.
+- ⚠ From a higher speed the gantry runs further before it stops, and the E-stop is
+  single-channel and needs a person.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-18 (later) — a software stop could rack the gantry after a speed-level change; Y1 and Y2 now carry identical braking
+
+Found by the 2026-10-18 gap audit, in code this project added the same day (the speed levels
+above).
+
+### What was wrong
+- Y2 follows Y1 through `CONNECT`. Every software stop (STOP, disarm, an axis alarm, a home search
+  that times out or loses the controller) is `RAPIDSTOP(2)`, and the server's own comment records
+  that `RAPIDSTOP` ends the `CONNECT`. From then on each Y side brakes on **its own**
+  `FASTDEC`/`DECEL`/`SRAMP`.
+- Arming wrote those to both Y axes. After that, `Set-GantryProfile 1` (every Y move) and the home
+  search wrote **Y1 only**. Before the speed levels that did not matter, because every move sent
+  the same figures arming had written. Since the levels it did: arm at level 1, pick level 5, and
+  a stop from 1000 mm/s brakes Y1 at 13,500 mm/s² and Y2 at 4,000 mm/s², which is 37 mm against
+  125 mm of stopping distance, **about 88 mm of commanded racking** (level 3: about 21 mm). During
+  the home search Y1 also ran with `SRAMP=0` and `DECEL` 5000 mm/s² while Y2 kept the arm-time
+  values.
+- Nothing reads `DPOS(2)` after a stop, and the next datum writes `DPOS(2) = -DPOS(1)`, so the
+  counters would have agreed while the beam stayed twisted.
+
+### What changed
+- Every write of `SPEED`, `ACCEL`, `DECEL`, `FASTDEC` or `SRAMP` to Y1 now goes to Y2 first, with
+  the same value (`Set-AxisParams`), in the profile and in the home search, and the search saves
+  and restores Y2's figures alongside Y1's. Y1 and Y2 therefore brake alike from any stop.
+- The homing simulator now models these parameters per axis and fails any `RAPIDSTOP` that finds
+  the two linked Y axes with different braking parameters. It fails on the old code for a level
+  change followed by a stop, and for a STOP pressed during the home search.
+
+### ⚠ Residuals
+- ⚠ **How `CONNECT` behaves under `RAPIDSTOP` on this ZMC has not been measured.** If each side
+  brakes on its own parameters, identical parameters make them brake alike. If the slave instead
+  stops dead, the racking is set by the master's stopping distance and this change does not cover
+  it. Settling it needs one low-speed stop at the machine (50 mm/s or less) reading `DPOS(1)` and
+  `DPOS(2)`, with the owner's hand on the E-stop. Holding the link through the stop (stopping Y
+  with `CANCEL` on the master, or an `AXIS_MODE` that keeps the link) is the fuller fix and is
+  not written until that test says which is needed.
+- ⚠ Nothing compares `DPOS(2)` with `DPOS(1)` after a stop, and **racking is still undetected**:
+  the drives' encoder outputs reach nothing, and a Y drive that trips servo-off is invisible.
+- ⚠ Until this change is on the machine, a stop at any speed level other than the one the machine
+  was armed at decelerates the two Y sides differently.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person.
+
+## 2026-10-19 — a stop could still leave a feeder solenoid on; the feeders now stay halted until the next arm
+
+**Not a hardware change.** A change to a safety-relevant code path (production-cycle plan step
+3), logged here because it corrects what the 2026-10-17 (second entry) promised and changes
+what a stop leaves behind.
+
+### What was wrong
+- The 2026-10-17 entry made one rule of the feeder worker: a stop sends the off frame `01<n>k`
+  for every feeder in the queue, so nothing is left energised. The rule was kept in letter and
+  broken by a race. The worker took its due frames under the queue lock and **sent them after
+  letting it go**; a stop whose `Clear-FeederQueue` ran in that gap sent its `k` first and the
+  worker's `01<n>q` after it. Re-run on loopback, 11 of 200 stops ended with a feeder's last
+  frame `q`: a solenoid energised after the machine was told to stop, until something else
+  sent that feeder a `k`.
+
+### What changed
+- The worker takes **and sends** its due frames while holding the queue lock, so a frame it
+  has taken is on the wire before the stop's `k`, never after it. Under the lock it does nothing
+  else: its one socket is made outside it and kept (a new one only after a send that failed),
+  and its frames are ordered by a plain loop.
+- A stop now sets a halt under that lock. While it is set the worker sends nothing and no new
+  stroke is queued or started (`/api/feeder/advance` refuses). Only arming releases it: after any
+  stop the feeders stay still until the operator arms again.
+- A stroke's last `k` never leaves sooner than the interval after its `q` did, even when the
+  `q` went late, as the vendor's own `Sleep` between them promised.
+- `/api/feeder/advance` refuses a feeder outside 1..80 (until now answered as if done) and an
+  interval outside 10..500 ms.
+- `scripts/test_feeder_stop.ps1` runs the real worker against 400 stops around the moment a
+  `q` falls due: none ends on `q`. On the old code 5 to 30 of 400 did.
+
+### ⚠ Residuals
+- ⚠ **A server process killed or frozen between a stroke's `q` and its last `k` still leaves
+  that solenoid energised.** Nothing on the gantry board turns it off (production-cycle plan step
+  11).
+- ⚠ `k` is the rest state only because it is the first and the last frame of the vendor's own
+  stroke (`docs/udp-protocol.md` §10.21). If the owner's stroke video shows otherwise, every rest
+  frame this software sends is wrong together.
+- ⚠ The gantry board acknowledges nothing. "At rest" is when the last `k` **left this PC**, not
+  when the board took it and not when the tape settled, which is not measured on this machine.
+- ⚠ Ordering is kept on this PC's side only; two frames sent over the one unacknowledged link
+  are assumed to arrive in the order sent.
+- ⚠ **A stop waits for the worker's queue lock** before its own frames go, and that lock now
+  covers the worker's sends too, and any pause (a garbage collection) that lands inside them. Measured on
+  loopback in PowerShell 7 at a random instant with 1 to 6 strokes in flight: a median of
+  0.01 ms, 99 in 100 under 2.3 ms, the worst 8.7 ms; with garbage collections forced alongside,
+  99 in 100 under 8.4 ms and the worst 41 ms. **Not measured in Windows PowerShell 5.1 x86 on the
+  machine PC**, where it must be before anything leans on it.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
+enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
+proven to reach the head board's Z lifts.
+
+## 2026-10-19 (later) — every stop sends the vendor boards' stop frames first, and a lost ZMC disarms the machine
+
+**Not a hardware change.** A change to a safety-relevant code path (production-cycle plan step
+5), logged here because it changes what every stop sends and in what order.
+
+### What was wrong
+- Only the STOP button (and a STOP or disarm taken during homing) sent the vendor boards their
+  stop frames, and only after the whole ZMC sequence: about 412 ms after the press with a ZMC
+  answering in 1 ms, about 7.3 s with one whose every call runs to its 1000 ms timeout. The homing
+  watch sent a `RAPIDSTOP(2)` of its own ahead of that.
+- A disarm, an axis alarm, Y2 found unlinked, a following error or racking, a move timeout and a
+  failed homing step sent the vendor boards no stop frame: no `106r` to the head board, no jog
+  stop to the gantry board (only the queued feeders' rest frames).
+- When the ZMC was lost (not connected, not answering, or its own program running again), the
+  server cleared its own flags and left the machine **armed**: the head, the feeders and the
+  conveyor stayed live, and nothing was sent anywhere.
+
+### What changed
+- Every stop goes through one function, `Invoke-Stop`, with each stage in its own `try`: the
+  feeders halt and every queued feeder gets `01<n>k`, `106r` goes to the head board, the closing
+  frame of any blow pair the server left open, then `101n`, `102n` and `106r` to the gantry
+  board; **then** the ZMC (`RAPIDSTOP(2)`, 300 ms, `WDOG=0`, the Y2 relink) while it is
+  connected; then the machine is disarmed. Simulated: `RAPIDSTOP(2)` gone 1.3 ms after the stop
+  began with a 1 ms ZMC; with a 1000 ms one, every board frame by 0.3 ms and the thread released
+  after 2.3 s (the relink is left to the next sync when `WDOG=0` took 500 ms or more). A board
+  stop frame whose send fails is sent once more, through a new socket.
+- A homing search's own failure (a sensor it can no longer read, a fast approach that runs out
+  with the other axis still moving, a search, creep or settle that runs out of time) sends the
+  board frames and `RAPIDSTOP(2)` when it is found, in the same order, where it used to send
+  `RAPIDSTOP(2)` alone and leave the board frames to the safe state that followed: one ZMC call
+  later after a timeout, about 16 s later when the ZMC had stopped answering, because the search
+  first wrote its saved axis parameters back one 1000 ms timeout at a time. That write-back is
+  now given up at its first call taking 500 ms or more; every move sets its own profile, and
+  arming sets all three axes'.
+- The order is one constant, `$stopOrder = 'boards_first'`, a default taken for the owner that he
+  may change (`'zmc_first'` puts `RAPIDSTOP(2)` first, at the cost of holding the board frames for
+  one ZMC call).
+- `gantry.zmc_lost_stops` (default true, a default the owner may change): the ZMC's connection
+  lost, the ZMC not answering, or its program running again, while the machine is armed or the
+  gantry enabled, enters the safe state (the restart check while the datum is set, or while armed with this flag
+  true, from 2026-10-20). Since 2026-10-20 that includes a machine armed with the
+  gantry off whose connection is found lost: arming without a ZMC is allowed, and the next sync
+  disarms it (the 2026-10-20 entry below). A ZMC that has stopped answering is still sent
+  `RAPIDSTOP(2)` and `WDOG=0` after the board frames, about 2.3 s of the request thread when it is
+  really gone. False keeps the behaviour before this change.
+- `scripts/test_stop_core.ps1` runs every caller against a simulated clock and checks the order,
+  the timing, a ZMC that is not connected, a head send that throws, and a homing search that
+  loses its ZMC or runs out of time.
+
+### ⚠ Residuals
+- ⚠ **`106r` now goes out on every safe state, and its effect is unproven.** No software stop is
+  known to reach a head Z lift: after a stop a lift may finish its commanded move. What a stop is
+  known to reach is still the ZMC (while it answers) and the feeder queue.
+- ⚠ **A lost ZMC is never reached by its stop**, and one that has stopped answering is sent a
+  `RAPIDSTOP(2)` and a `WDOG=0` it may never receive. The boards get their frames and the server
+  disarms, but a move the ZMC was running goes on until it ends or until the E-stop.
+- ⚠ **A machine armed with the gantry off is not stopped when the ZMC's connection is found
+  lost**: the head, the feeders and the conveyor stay armed, as they were armed without it.
+  **Qualified 2026-10-20 (the entry at the end of this file):** under the default
+  `gantry.zmc_lost_stops` true that no longer holds, because the machine is now stopped and
+  disarmed and its vendor boards get their stop frames. With the flag false it still holds as
+  written. It stays open until the change is confirmed on the machine (test 5 of
+  `device-tests-batches-2-3-fa.md` in the shared project folder, outside this repository).
+- ⚠ Nothing any stop sends is acknowledged: a board frame "sent" left this PC, nothing more. The
+  stop runs on the request thread, so it waits for the request being served, and a frozen server
+  sends nothing.
+- ⚠ The board frames now leave before `RAPIDSTOP(2)` instead of after it, so the ZMC's own stop
+  waits for them: their own time (about 0.3 ms on a simulated clock with stub sends) **plus any
+  wait for the feeder worker's queue lock**, which a stop takes first. That wait is the one
+  measured in the 2026-10-19 entry above, with PowerShell 7 in a sandbox, and it is **not
+  measured in Windows PowerShell 5.1 x86 on the machine PC**. It is not a ZMC timeout.
+
+`SafetyResidual::AS_BUILT` is **unchanged**: single-channel safety wiring, no external device
+monitoring, no guard interlock, and an E-stop that needs a person. No controller or drive
+enforces a travel limit, racking is undetected, a Z height is a belief, and no software stop is
+proven to reach the head board's Z lifts.
+
+## 2026-10-19 (step 6) — STOP is served while the gantry parks or goes to the bottom camera
+
+### What was wrong
+- `/api/park` waited for each axis with `Wait-AxesIdle` (up to 30 s per axis) and
+  `/api/calibration/move-to-bottom-cam` waited up to 20 s, holding the server's one thread. A STOP
+  sent during either was not read until the axes arrived or the wait ran out, and the page's status
+  polls queued behind it.
+
+### What changed
+- Both waits are `Wait-GantryServingStop`, which is `Wait-IdleServingStop` with the busy word set to
+  `parking` or `moving to the bottom camera`. A STOP or disarm is served through `Test-StopRequested`
+  during the wait, at once, by the stop core as every other STOP is. The request that was waiting
+  then ends with the stop's state: `/api/park` does not move the next axis, and the bottom-camera
+  move does not lower a nozzle or turn on its light.
+- A status poll is answered during the wait. Any other request is refused with
+  `Busy: the gantry is parking. Only STOP is served until it finishes.` (or `moving to the bottom
+  camera`), and the page translates it.
+- A timeout still enters the safe state with cause `move_timeout`, as before. The wait does not send
+  the board frames itself on a timeout (`$stopOnTimeout` is false here), so the timeout is one stop
+  with one record, as it was.
+- The poll interval of these two waits is 10 ms (it was 50 ms in `Wait-AxesIdle`), so the ZMC is
+  asked `?IDLE` five times as often during a park or a bottom-camera move. No other ZMC traffic is
+  added.
+- The absolute move (`/api/moveto`) does not wait, and is not changed.
+
+### What this does not change
+- A STOP's answer still follows the stop core's own wait: `Disable-Drives` sleeps 300 ms after
+  `RAPIDSTOP(2)` before `WDOG=0`, and the answer is written after the stop. The board frames and
+  `RAPIDSTOP(2)` are sent first. ⚠ **Corrected in the 2026-10-19 (review) entry below:** this entry
+  said "within a few milliseconds of the stop's start", and that was not measured. What is tested is a
+  limit of 200 ms on a simulated clock. `scripts/test_stop_during_waits.ps1` takes the first board frame
+  and `RAPIDSTOP(2)` from the press in park X, park Y and the bottom-camera move. Its last run measured
+  51.6 to 81.1 ms for the first board frame (116.7 ms with the ZMC silent on `?IDLE`) and 52.0 to 97.8 ms
+  for `RAPIDSTOP(2)`. That is a simulator with stub sends under PowerShell 7 in a sandbox, not the machine.
+  The STOP answer was 423 ms after the press in park X, so it comes some hundreds of milliseconds after
+  the press, not within 200 ms. The timing
+  constant is not changed here; this is an owner decision if the answer is to come sooner.
+  The 2026-10-19 review adds order checks: in each STOP case the board stop frames go before `RAPIDSTOP(2)`, and
+  `RAPIDSTOP(2)` goes before `WDOG=0` (by position in the sent list), with one `Start-Sleep` of 300 ms between the
+  two sends, read from the stop core's source. The 200 ms and 1.5 s limits are asserted in the simulator, and the
+  device test list that measures them is written (in the shared project folder, outside this repository) but has not been run, so they are not yet measured on the machine. The first-board-frame limit
+  went over 200 ms in some runs on this host: at 214.5 ms in one run of the HEAD test on a copy of the 65efa7c server,
+  and at 871.8 and 950.2 ms in two more runs there (scratchpad logs `run_waits_head_on_65.txt`, `rep65_3.txt`,
+  `headtests_test_stop_during_waits_on_65.txt`); and at 243.8 and 202.9 ms on a copy of the repaired tree in two of
+  three back-to-back runs (scratchpad logs `ab-logs/final.1.log`, `ab-logs/final.2.log`). No scratchpad log names a
+  cause, so none is stated here. Of the runs above, only the 202.9 ms run has a recorded overlap: another run's output
+  (scratchpad `probe_tick.log`) was written inside its window. The logs do not record what else ran during the others,
+  so this entry does not call them serial or non-serial. They were not reproduced by the serial run of 2026-10-20
+  (scratchpad `serial2026-10-20_waits.log`: 41.8 ms for the same check, and no first board frame above 117 ms), by a run
+  made alone for this repair (scratchpad `fix_waits_run.txt`: 42.5 ms for the same check), or by the verifier's three
+  reruns (scratchpad `flake_waits_1.txt` to `flake_waits_3.txt`: 42.8 to 43.2 ms for the same check).
+- A park or bottom-camera move stopped by a STOP does not raise the nozzles. The stop does not raise
+  Z (its design: `docs/SAFETY-RESIDUALS.md`, 2026-10-19 entries of production-cycle step 5).
+
+### ⚠ Residuals
+- ⚠ **A STOP taken during a park or a bottom-camera move is recorded with `via` = `homing_watch_stop`**.
+  The name belongs to the watch, not the work; the journal's fault-902 rule reads it (`VIA_902`,
+  `journal_store.py`), so the record is still an operator STOP. ⚠ **Corrected in the 2026-10-19 (review)
+  entry below:** this bullet also put a disarm under 902. A disarm taken in the same wait is recorded with
+  `via` = `homing_watch_disarm`, which that rule does not read. It is a `stop.software` without fault 902,
+  with cause `software_stop`, as a homing watch's disarm already was (step 5). Whether it should carry 902
+  is an owner decision, awaiting confirmation.
+- ⚠ **`106r` is still unproven.** The STOP sends `106r` to the head board like every stop, and no
+  software stop is known to reach a head Z lift: a nozzle moving down at the moment of the STOP may
+  finish its move.
+- ⚠ **Nothing a stop sends is acknowledged**: a board frame "sent" left this PC, nothing more.
+- ⚠ A single-channel E-stop, which needs a person, remains the only stop known to reach all three
+  controllers. There is no external device monitoring (EDM), no guard interlock, no controller- or
+  drive-enforced travel limit (the soft limits live only in this host), racking (Y1 against Y2) is
+  undetected, and a Z height is a belief.
+
+## 2026-10-19 (step 6, second entry) — the purge is bounded, and a STOP during it closes its blow
+
+### What was wrong
+- `/api/head/purge` took its time from the query without a bound (`[int]`, so 5000 held the thread
+  for 5 s, and a non-number threw). Its two sleeps could not be interrupted.
+- A purge opens a blow valve (`00<n+12>k`) and no stop knew about it, so a STOP during the pulse
+  left that blow open. The only closing frame was the purge's own, after its sleep.
+
+### What changed
+- The pulse must be a whole number of milliseconds from 20 to 300. Anything else is refused with
+  `Purge ms must be a whole number from 20 to 300 - nothing was sent.` before any frame is sent.
+  The page sends 120 and 150 ms.
+- The two sleeps (the 20 ms gap before the blow, and the pulse itself) are served in 10 ms slices,
+  each calling `Test-StopRequested`, so a STOP is answered during the pulse. The busy word is
+  `purging`.
+- The blow is registered in `$script:blowOpen` before its opening frame leaves. A STOP during the
+  pulse sends its closing frame `00<n+12>q` through the stop core (`Send-StopBoardFrames`), and the
+  stop forgets the blow only when that frame has left. The purge forgets its blow only when its own
+  closing frame has left; if it did not, the blow stays registered for the next STOP, and the
+  answer says so.
+- The vacuum-off frame and the 20 ms gap are unchanged, and no settle delay is added to any pick or
+  place.
+
+### ⚠ Residuals
+- ⚠ **A purge is a belief about the blow valve.** The head board acknowledges nothing, and the blow's
+  polarity is unproven (`/api/head/valve` does not offer an on/off for it). A closing frame that
+  left this PC is not a closed valve.
+- ⚠ **The closing frame of a STOP is sent to the head board with the stop's other frames, and the
+  stop says it was sent, not that it arrived.** If it did not leave this PC the blow stays
+  registered, and the stop's record lists it as not sent.
+- ⚠ **`106r` is still unproven** and no software stop is known to reach a head Z lift, as in the
+  entry above. A purge turns the vacuum of its own nozzle off before the pulse, as it did before
+  this change, so a purge on a nozzle that holds a part drops the part; a STOP does not turn any
+  vacuum off.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is
+  no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+  travel limit; racking (Y1 against Y2) is undetected; a Z height is a belief.
+
+## 2026-10-19 (step 7) — the request loop takes every waiting request, serves STOP first, and ticks between passes
+
+### What was wrong
+- The request loop took one request at a time (`GetContext`). A STOP that had arrived behind other
+  requests was served after them, in arrival order, and the loop had no periodic work of its own:
+  it ran only when a request arrived.
+
+### What changed
+- Each pass waits up to 50 ms for a request, then takes every request that has already arrived (up
+  to 32). A STOP or a disarm is placed first, the rest keep their arrival order, and the loop serves
+  them in that order (`Get-ReadyRequests`).
+- `Test-StopRequested` takes a request that the pass has taken but not yet served before it takes
+  one from the listener. A request that queued behind a long handler is therefore refused as busy
+  by that handler's wait, as it was before this change, and is not run after the handler.
+- `Invoke-MachineTick` runs once per pass, after the requests and never inside one. It is empty in
+  this build. A failure in it is recorded and the loop goes on.
+- A request that throws is answered 500. If a run is active, it is also stopped as a cycle fault.
+  No run is active in this build (`Test-RunActive` is false), so that stop is not reached.
+- A failure taking a request from the listener is recorded, and the pass sleeps 50 ms before it
+  tries again.
+
+### What this does not change
+- The stop core is unchanged: its frames, `RAPIDSTOP(2)` and the 300 ms wait before `WDOG=0` are as
+  they were, so a STOP's answer comes after that wait, as in the entry above.
+- A STOP that arrives after a pass has taken its batch is served by the next pass, or by a wait that
+  is running. ⚠ **Corrected in the 2026-10-19 (review) entry below:** the next pass starts only after
+  the requests the batch took are served, so a handler that does not watch for STOP delays it, and a
+  wait takes one request from the listener per check, so a STOP behind a backlog in the listener is
+  read after those ahead of it. A pass takes at most 32 requests.
+- Supervision is not in this step. The tick is empty until production-cycle plan step 9.
+
+### ⚠ Residuals
+- ⚠ **A handler that does not watch for STOP still holds the server's one thread until it returns.**
+  Requests queued behind it are answered only after it, or refused busy by a wait that watches.
+  The STOP is served first only among the requests taken together.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is
+  no external device monitoring (EDM) and no guard interlock; no controller or drive enforces a
+  travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; a Z
+  height is a belief; and no software stop is known to reach a head Z lift (the effect of `106r` is
+  unproven).
+
+## 2026-10-19 (review of steps 6 and 7) — a request queued before a STOP is refused, not run; the waits check for STOP first
+
+A review of production-cycle steps 6 and 7 (commits `fd6f037` and `57c5677`) found the faults below.
+They are fixed in the commit "Review fixes for production-cycle steps 6 and 7". Neither commit is
+rewritten: this entry, the commit body and the corrections above carry the change.
+
+### What was wrong
+- **A request that arrived before a STOP could run after the STOP was answered.** `Get-ReadyRequests`
+  moved every STOP-class request (`/api/stop`, and `/api/arm` unless `on=1`) ahead of its batch. An
+  arm, a datum reset, a feeder stroke or a jog queued before the STOP was therefore served after it:
+  `[ARM, STOP]` could end with the machine armed and the drives enabled, and `[RESET, STOP]` could
+  start the gantry homing after the STOP. The commit's tests did not catch it, because
+  `test_stop_during_waits.ps1` replaced `Test-Armed` with a function that returns true.
+- **The waits polled the ZMC before they read the queue.** Each `Wait-IdleServingStop` poll (`?IDLE`,
+  up to 1000 ms) ran before the STOP check. With a ZMC that is connected but silent, a STOP was read
+  one or two seconds late, and the board frames went out that late. A queued request was also served
+  before the listener was read, so a STOP behind 10 or 30 status polls waited for each of them.
+- **A STOP that arrived as the axes were seen idle** was not seen before the next move: the park's
+  Y leg, and the bottom camera's light and nozzle Z move.
+- **A purge whose opening frame did not leave** still said `Purge completed`. **A purge that threw**
+  while its blow was open left the blow open until the next STOP.
+- **A foreign request was handled differently in a wait and in the drain.** A wait served a
+  cross-origin `/api/stop`, which the drain refused with 403. A disarm in a wait was recorded as a
+  stop, where the drain records `operator_disarm`.
+- **Documents and comments said more than was built.** The journal text said a disarm through
+  `homing_watch_disarm` carries fault 902; only `homing_watch_stop` does (`journal_store.py`,
+  `VIA_902`). "Within a few milliseconds" was not measured. The comment "a stop is never refused and
+  never waits on anything" was false: the answer follows the 300 ms WDOG wait. The purge comments said
+  the stop "closed" the blow, where a frame was only sent. The step 7 entry's "by the next pass, or by
+  a wait that is running" was true only while the queue was empty.
+- **The 500 was sent before the cycle-fault stop**, where plan step 7 puts the stop first. No run is
+  active in this build, so the branch is not reached.
+- **Smaller points.** The 50 ms sleep ran before the requests already taken were served. The tick and
+  the listener's failures carried the previous request's number. The clamp and the gantry-board init
+  had no stated bound. The park and camera waits returned "Stopped by the operator during homing", which
+  the journal files as a homing failure.
+
+### What changed
+- **Refused, not run: superseded or busy.** A state-changing request queued before a STOP or a disarm is
+  refused, and nothing it asks for runs. Which refusal it gets depends on where the STOP is when the request
+  is taken. If the STOP is taken while the request is still in the queue (the drain takes both from the
+  listener in one batch, for example), the request is answered `Superseded by a STOP that arrived after it -
+  nothing was done.` (`Add-WaitingRequest`). If a wait takes the request while the STOP is still in the
+  listener, the request is answered `Busy: the gantry is <what>. Only STOP is served until it finishes.`: a
+  wait takes one listener request per check, so the STOP is taken at the next check and served there. Both
+  refusals are recorded as a `refusal`; the superseded text has cause `refusal_other`, because no rule names
+  it. The superseding rule does not refuse a read-only request (a GET outside `/api/`, and `/api/status`): it
+  stays queued. A STOP or disarm goes ahead of the queued requests, behind the STOPs already queued.
+- **The listener is read first.** Before the queue is checked, the listener's completed request is
+  taken. The drain takes every request that has completed, up to 32 queued, before each request it serves
+  (`Test-QueuedRequest`); each wait check takes one (`Test-StopRequested`, which also serves the STOP). A STOP that has arrived is
+  therefore queued ahead of the requests it supersedes, and is served on the first check after it arrives.
+- **The waits check for STOP first.** `Wait-IdleServingStop` checks the queue before each `?IDLE` poll,
+  and again after an idle answer, before its caller moves. The poll gets 100 ms, not 1000 ms
+  (`$script:zmcCallTimeoutMs`), so one silent poll holds the thread for 100 ms.
+- **The moves after a wait check again.** The park checks before its Y leg. The bottom camera checks
+  before its light and before its nozzle Z move. Each answers a STOP as the stop core does, and ends the
+  request.
+- **The purge reports what it sent.** `Purge sent on nozzle N (ms pulse); the head board acknowledges
+  nothing.` when the opening frame left. `Purge on nozzle N: its opening frame did not leave this PC; no
+  blow was sent.` when it did not. Neither says the pulse completed. Its `finally` sends the closing frame
+  `00<n+12>q` while the blow is still registered, so a throw does not leave the blow open. A STOP that
+  closed the blow has forgotten it, so the closing frame is not sent twice.
+- **A foreign request is refused when it is taken.** A cross-origin request, a `Sec-Fetch-Site` other than
+  `same-origin` or `none`, and every OPTIONS get 403 in the drain and in a wait alike. Decision (b) below.
+- **The 500 follows the cycle-fault stop** (plan step 7's order), when a run is active.
+- **The tick and the listener record their own identity**: route `tick`, or `listener`, and request number
+  0, restored afterwards. The pass sleeps 50 ms only when the queue is empty.
+- **A listener failure in a wait's take is the listener's.** `Test-StopRequested` guarded its take with no
+  `try`, so a failure there was raised into the park, bottom-camera move or purge that was waiting, and was
+  recorded under that request's route. It is now caught as the drain's and the tick's failures are: recorded
+  as route `listener`, request number 0, and the wait goes on to its next check and its own timeout.
+  `scripts/test_stop_during_waits.ps1` injects one failure during a park and checks the record and that the
+  park ends `Parked at`.
+- **The clamp and the gantry-board init state their bounds** in their comments: one 60 ms sleep, and at
+  most 14 frames 8 ms apart.
+- **The homing text is used only by the homing waits.** A park, a camera move or a purge gets
+  `The operator's STOP ended the wait for <what>.`
+- **Plan wording.** The plan says a request that `Test-StopRequested` takes inside a handler is returned
+  by the next `Get-ReadyRequests`. It is not built that way: the wait answers what it takes (a STOP is
+  served, a status poll is answered, anything else is refused busy). The next pass serves only what a wait
+  left pending. The plan file is outside this repository and is not edited here.
+- **Tests.** `scripts/test_stop_order.ps1` is new. It runs the real loop over a real listener with the real
+  `Test-Armed`: `[ARM, STOP]`, `[RESET, STOP]`, `[ARM, feeder advance, STOP]`, `[ARM, DISARM]`, a STOP behind
+  a long handler with ten polls queued, `[slow status, jog, STOP]`, and a jog with no STOP. Six of its
+  checks fail on `57c5677`. `scripts/test_stop_during_waits.ps1` now times park Y and the bottom camera as
+  well as park X, asserts that no Y move follows an X STOP, checks that the blow is registered when its
+  opening frame leaves, and tests a ZMC that is silent on `?IDLE` with the wait's 100 ms poll. It also checks
+  a cross-origin STOP and a cross-site request during a park (403, nothing sent), a STOP between the park's
+  legs, between the bottom camera's move and its light, and between the light and the nozzle's Z move, a STOP
+  in the idle poll with no Y leg, and the listener failure above, in every check for a whole park and for a whole
+  bottom-camera move, each of which must run out its own limit (30 s and 20 s) and enter the safe state. Those two
+  cases add about 51 s to each run of the test (the park 30.3 to 30.5 s, the move 20.3 to 20.7 s, in the runs that
+  printed their durations). Only the lower bound of each limit is asserted; neither case asserts an upper bound.
+  `scripts/test_main_loop_tick.ps1` checks the call order: the cycle-fault stop is entered before the 500 answer is
+  started, by the stub's own flag; and a slow status poll's watch served no STOP, because the STOP queued with it
+  is served first. The stop's `safe_state` record is written inside the real `Invoke-Stop`, which that
+  file replaces, so the record is not checked there. `scripts/test_stop_core.ps1` checks that record (once per stop,
+  with the caller's cause) for the other causes, such as `move_timeout`; no test runs the `cycle_fault` cause.
+  `scripts/test_stop_core.ps1` pins the three busy
+  texts and the purge's refusal text in the page's table.
+
+### Decisions taken in the review, awaiting the owner's confirmation
+- **(a) A disarm taken in a wait is a software stop.** A disarm (`/api/arm` with `on` not `1`) taken by a
+  park, a bottom-camera move, a purge or a homing wait is recorded as `stop.software` with `via` =
+  `homing_watch_disarm` and cause `software_stop`, with no fault 902. The drain records the same disarm as
+  `operator_disarm`, which is not a stop. The two differ in the stop count, depending on whether a wait was
+  running. This keeps the homing watch's rule from step 5 for every wait. The owner may prefer the drain's
+  rule for all disarms, which would also change the homing watch's records.
+- **(b) A foreign STOP is refused in a wait, as in the drain.** A foreign STOP during a wait used to stop the
+  machine, and now it is refused with 403 and not carried out. The operator's own STOP is unaffected. If the
+  owner wants every foreign STOP to stop the machine, the rule changes here and the journal records such a
+  STOP as coming from another origin.
+
+### ⚠ Residuals
+- ⚠ **A wait takes one request from the listener per check.** A STOP that arrives behind a backlog in the
+  listener is read after the requests ahead of it, one per check (every 10 ms, or per wait poll). This code
+  does not bound that time. In the simulator, where the ZMC answers at once, a check came about every 10.9 to 12.7 ms
+  (measured: the every-check park case wrote one record per check, 2397 to 2779 of them in 30 s, over 27 runs;
+  see the journal paragraph below). The real ZMC's answer time is not measured. When a silent ZMC holds each poll to
+  its 100 ms timeout, a check comes about every 110 ms (by that arithmetic, not measured).
+- ⚠ **The queue holds at most 32 requests** (`readyMax`). The drain reads nothing more from the listener while
+  the queue is full, so a STOP behind more than 32 requests is read when the queue has room.
+- ⚠ **A handler that does not watch for STOP still holds the server's one thread until it returns.** A STOP
+  that arrives during it, and the requests queued behind it, are served after it. A STOP is served first only
+  among the requests taken together, and during a wait as described above.
+- ⚠ **No check of the axes is race-free.** A STOP that arrives after a wait's last check and before its caller's
+  move is seen after that move's first frame. The park's Y leg and the bottom camera's light and nozzle Z are
+  checked once more before they are sent, but a window remains between a check and a frame.
+- ⚠ **The 300 ms WDOG wait and the 200 ms owner question are unchanged, and are reported here, not decided.**
+  `Disable-Drives` sleeps 300 ms after `RAPIDSTOP(2)` before `WDOG=0`, so a STOP's answer follows that wait.
+  Whether the answer should come sooner is the owner's question.
+- ⚠ **A purge is a belief about the blow valve.** The head board acknowledges nothing, and the blow's polarity
+  is unproven.
+- ⚠ **`106r` is still unproven**, and no software stop is known to reach a head Z lift.
+- ⚠ **Nothing a stop sends is acknowledged.** A frame "sent" left this PC, nothing more.
+- ⚠ **While the listener keeps failing, a wait cannot take a STOP.** A failed take is recorded at each check
+  (about every 10 ms) and the wait goes on. No STOP can be read until the listener recovers. The park and the
+  bottom-camera move end at their own 30 s and 20 s timeouts, which enter the safe state; the purge ends after
+  its own pulse. This is a new way for a STOP to be late, and it is not bounded here. A STOP already in the queue
+  is not affected: `Test-StopRequested` serves the head of the queue after a failed take, one request per check, so a
+  queued STOP is served when it reaches the head, and a STOP is queued ahead of the requests it supersedes. Any other
+  queued request is refused busy, or answered if it is a status poll.
+  **The journal volume is not bounded either.** Each failed take queues one `server.exception` record (route
+  `listener`, request number 0) with no `Test-JournalRate` gate, so there is one record per check. A check comes at
+  least every 10 ms, so a 30 s wait writes at most about 3000 of them, and about 270 when each ZMC poll runs to its
+  100 ms timeout. Once the journal queue holds 20 000 records, a `server.exception` is dropped and counted in a
+  `log.gap` line instead. `scripts/test_stop_during_waits.ps1` checks one record per failed check over four checks.
+  Over 27 runs of the repaired file on 2026-10-19 and 2026-10-20: the 26 logs of the scratchpad's `runs`, `final-logs`
+  and `ab-logs` directories and of `final_waits_run1.log` to `final_waits_run3.log`, the verifier's `verify_runner.txt`,
+  `flake_waits_1.txt` to `flake_waits_3.txt` and `v_flake_waits_1.txt` to `v_flake_waits_3.txt`, the serial run
+  `serial2026-10-20_waits.log`, and the run made alone for this repair, `fix_waits_run.txt`. One of them is a run against
+  a mutated server (`runs/waits_mutant_a2.txt`). Over those runs the every-check park case wrote 2397 to 2779 such
+  records, and the every-check bottom-camera move wrote 1693 to 1857, one per failed check. The durations, 30.3 to 30.5 s
+  and 20.3 to 20.7 s, are from the 14 runs that printed them. Each count is below the 3000 bound above.
+  The standing residuals are unchanged: the E-stop is single-channel and needs a person; no EDM; no guard interlock; no controller-enforced travel limit; racking undetected; the vendor boards acknowledge nothing; the effect of 106r on a head Z lift unproven.
+- ⚠ **The 200 ms and 1.5 s limits are asserted in the simulator, and the device test list is written but has not been run.**
+  `scripts/test_stop_during_waits.ps1` asserts them on the simulated clock, which is a stopwatch in that test and reads
+  the real clock, with stub sends under PowerShell 7 in a sandbox. They are not yet measured on the machine, because the
+  device test list that measures them is `device-tests-batches-2-3-fa.md` in the shared project folder, outside this repository; it has not been run.
+- ⚠ **A delay that changes no frame or order is caught only by the first-frame limit.** Mutant M7, a 400 ms sleep before
+  the bottom camera's check before the light, changes no frame and no order, so the order checks pass. On a scratch copy
+  it failed on the restored 200 ms limit: its first board stop frame was 402.5 ms after the press and RAPIDSTOP(2) 402.8 ms
+  (scratchpad log `mut_M7.txt`, 2026-10-20), and in an earlier run 403.2 ms and 403.5 ms (scratchpad `mut_M7_run.txt`); the
+  mutant's three lines are in `mut_M7_new.txt`, and both runs' summaries read `failures: 2`. An earlier reading of 402.3 ms,
+  taken before the limits were restored, is not kept: its log was overwritten.
+- ⚠ The standing residuals are unchanged: the E-stop is single-channel and needs a person; there is no external
+  device monitoring (EDM) and no guard interlock; no controller or drive enforces a travel limit (the soft
+  limits live only in this host); racking (Y1 against Y2) is undetected; a Z height is a belief.
+
+## 2026-10-20 — ARM without a ZMC stops at the next sync (owner decision: card "ARM هم توقف کند" of 2026-10-19, 13:51, time zone not recorded)
+
+**What changed.** When `gantry.zmc_lost_stops` is true (the default), `Sync-Hardware-State` treats a lost ZMC
+connection as a stop while the machine is armed, not only while the gantry is enabled. Arming without a ZMC is
+still allowed (`Invoke-Arm`). With the default, an armed machine whose ZMC is absent is stopped and disarmed at
+the next sync: the feeders go to rest and halt, both vendor boards get their stop frames, and the journal records
+a `safe_state` with cause `zmc_lost` followed by `zmc.connection_lost` with `gantry_was_enabled` false. The ARM
+endpoint runs the same sync right after arming, so with the default an ARM with the ZMC down does not take, and
+its reply is `Arm did not take. SAFE STATE: ZMC connection lost ...`. Only the connection-lost branch changed on this decision; the not-answering branch already used "armed or gantry enabled". The restart branch's gate changed later the same day, see the entry below.
+
+**With the flag false** (`gantry.zmc_lost_stops` set to `false` in `machine-state.json`, which the owner may do),
+none of this happens: the machine stays armed with the gantry off, nothing is sent, and the ARM reply is
+`Armed, but the gantry is not live. Gantry NOT enabled: ZMC not connected.` That is the behaviour before this entry.
+
+**Why.** The owner decided that, under the default, a machine must not stay armed with no ZMC in the path. Before
+this change a head-only test with the ZMC unplugged could stay armed indefinitely.
+
+**Consequence under the default.** Head-only tests with the ZMC unplugged cannot stay armed: the machine is
+disarmed at the next sync, and must be armed again each time. On the ARM button the page shows the SAFE STATE line,
+not the arm's own message. The journal records both the safe state and the connection loss.
+
+**What this is not.** It is not a new safety function. The stop still does not reach the ZMC, so a move the ZMC was
+running goes on until it ends or until the E-stop, which needs a person. The E-stop is still the only stop known to
+reach all three controllers. Single-channel E-stop, no EDM, no guard interlock, no enforced travel limit, racking
+undetected, and the vendor boards' silence all stand as recorded above. No software stop is known to reach a head Z
+lift, and the effect of 106r on a lift is unproven: after a stop a lift may finish its commanded move.
+
+**The warning it qualifies.** The ⚠ in the 2026-10-19 (later) entry, "a machine armed with the gantry off is not
+stopped when the ZMC's connection is found lost", is kept word for word and qualified in place. Under the default
+it no longer holds; with the flag false it still does. It is not deleted: the rule in this file, and in `CLAUDE.md`,
+lets a ⚠ change on a confirmed hardware fact, and this is a software change. It stays open until the change is
+confirmed on the machine.
+
+**Tests.** `scripts/test_stop_core.ps1`: (a) the case "armed with the gantry off, connection lost", which asserted
+that the machine stays armed, now asserts the stop, the disarm, one `safe_state`, and `gantry_was_enabled` false;
+(b) a second sync, with the machine disarmed and the ZMC still lost, writes no board frame or ZMC command to the log
+and records nothing; (c) with the flag false, an armed machine with the gantry off whose connection is lost stays
+armed, with nothing sent and nothing recorded. The simulator's `Try-ConnectZmc` is a stub, so its own sends and its journal rows
+(`zmc.connect_failed`) are not seen. The transition rows of a real loss are not seen either: the not-answering
+path that sets the connection flag writes `zmc.not_answering`, and cases (a) and (c) set the state by hand and
+skip it. These run in CI (the ps-tests job) and have not run on Windows PowerShell 5.1. Device tests 5 and 5b in
+`device-tests-batches-2-3-fa.md` (the shared project folder, outside this repository) are written to measure the
+default and the flag-false behaviour on the machine; they have not been run.
+
+## 2026-10-20 (later) — the restart check also watches an armed machine with no datum (owner's choice: card "فقط مسلح", 2026-10-20 03:21 UTC)
+
+**What changed.** The restart branch of `Sync-Hardware-State` tests `?*task` for `Task:0 Running` when the datum is set, as before, and now also while the machine is armed with `gantry.zmc_lost_stops` true (the default). Before, an armed machine with no datum was not checked. A program found running while armed enters the safe state with cause `zmc_restarted`: stop frames to both vendor boards, `RAPIDSTOP(2)` and `WDOG=0` to the ZMC, the machine disarmed, then the `safe_state` row and `zmc.program_restarted`.
+
+**Why the gate is an OR and was not removed.** The vendor's `MAIN.BAS` runs in task 0 from every ZMC boot, so `Task:0 Running` is the normal state before arming. With no datum, a disarmed machine would record a restart at every sync. The check therefore watches a machine that is armed, or one that has a datum; a disarmed machine with no datum is not watched.
+
+**Why a program running while armed is a restart.** `Enable-Drives` runs `STOPTASK 0` at arm, but only when the Y2 follow ratio is verified (`gantry.y2_direction_verified`, true in `machine-state.json`). After a successful arm, task 0 running means the program started after the arm.
+
+**With the flag false**, the check still runs only with a datum, as before. An armed machine with no datum is not stopped, nothing is recorded at any sync, and it stays armed.
+
+**Not yet seen on the machine.**
+- The arm's own sync reads `?*task` after `STOPTASK 0`. If the controller has not stopped task 0 by that read, an arm would fail on its first sync with `SAFE STATE: ZMC program restarted`. Part A of device test 5c (`device-tests-batches-2-3-fa.md`, shared project folder) measures this.
+- With the Y2 ratio not verified, `Enable-Drives` does not run, the vendor program keeps running, and an armed machine is stopped at the next sync with the restart text. That text then reads as a controller reboot when it may not be. This machine's configuration has the ratio verified, so the case is not expected, but it is untested. The ARM reply in that case reads `Arm did not take. SAFE STATE: ZMC program restarted (controller reboot?)`, which is not what happened. Asked of the owner on a decision card on 2026-10-20: send `STOPTASK 0` on every connected arm, keep this, or limit the armed term to a verified ratio. **Answered 2026-10-21: the owner says the Y1 and Y2 conversion ratios are identical and that he checked it (his check, on the quantity he named, not a measurement by this project). That takes away the premise of the question, an unverified Y2 ratio, and the behaviour is unchanged.** `gantry.y2_direction_verified` in `machine-state.json` (the follow ratio and its sign, a separate figure that this answer does not name) is still what gates `Enable-Drives`, and the case returns if the flag is ever false.
+- The restart check runs when the server syncs: at start, on each `/api/status` poll (the page polls about once a second while it is open), and inside request handlers. It does not run during the busy waits (park, bottom camera, homing), which answer `/api/status` without a sync, so a restart that starts during one of those waits is seen only after it. This is the same for the datum case; the armed case inherits it.
+- Only task 0 is watched, and only for `Task:0 Running`. A program started in another task, from RTSys, or from an autorun outside this server is not seen by this check.
+- `Enable-Drives` does not read the reply to `STOPTASK 0`. A STOPTASK that did not take would show as the restart text on the arm's own sync. The ZMC error is journaled by `Write-JournalZmcError`, not acted on.
+
+**What this is not.** It is not a new safety function. The restart branch sends `RAPIDSTOP(2)` and `WDOG=0` to the ZMC while it is still marked connected. Whether they halt a move the ZMC was already running has not been measured, so such a move may go on until it ends or until the E-stop. Single-channel E-stop, no EDM, no guard interlock, no enforced travel limit, racking undetected, the vendor boards' silence, and the effect of 106r on a Z lift are all unchanged.
+
+**Tests.** `scripts/test_stop_core.ps1` has seven cases for this change, with the drives on or off, the datum set or not, and the flag true or false. An armed machine with no datum and the program running stops with cause `zmc_restarted`, is disarmed, and records one `zmc.program_restarted` after its `safe_state`; the same with the gantry off. A datum-only case, disarmed with the gantry off, stops nothing and records one row with `safe_state` false. A second sync with the program still running and the machine disarmed sends and records nothing. With the flag false, armed with no datum, two syncs send and record nothing and the machine stays armed. Disarmed with no datum and the program running, as at every boot, two syncs send and record nothing. The simulator now models `STOPTASK 0` as stopping task 0. One case runs an arm (`Invoke-Arm`, then a sync) with the Y2 ratio verified and the vendor program running: `STOPTASK 0` is sent once, the arm takes, and nothing trips. Removing that `STOPTASK 0` from `Enable-Drives` makes this case fail. The armed-with-no-datum case fails against the pre-change `webui-server.ps1`. The existing restart cases use the datum and are unchanged, as are those in `scripts/test_event_log.ps1`. The full runner (`scripts/run_ps_tests.ps1`) passed under pwsh 7.4.6 in the working sandbox: 14 passed, 0 failed, both before and after the review fixes. Not run under Windows PowerShell 5.1; CI's ps-tests job runs the same runner. Not tested: an arm with the Y2 ratio unverified (the owner's 2026-10-21 answer says the ratio is checked, and the case stays untested).
+
+## 2026-10-20 (later still) — the vendor boards' reports are listened to from start-up (production-cycle plan step 8)
+
+**What changed.** The UDP listener on port 6666 (`Start-ReportListener`) now opens when the server starts, not on the first head reset. Each datagram is drained into a bounded queue (500 entries) at every pass of the main loop (`Invoke-MachineTick`) and whenever a reader asks (`Read-HeadReport`). Each report keeps the board it came from, decided by its source address against `$HeadIp` and `$GantryIp`; any other source is `other`. `GET /api/board-reports` shows the listener, the bind reason, the counts and the newest report per source. A head reset (`Invoke-HeadInit`) tries to open the listener first, and refuses at once, before any frame is sent, while the port is held. The listener sends nothing.
+
+**Why.** The head reset waited up to 30 s for `z<n>` and `P` on a port it opened only then, so a report sent between resets was lost. Plan step 8 needs every report kept.
+
+**Residuals, as built.**
+- Port 6666 is one socket. While the vendor's own software holds it, the listener cannot open and a head reset refuses, naming the port. Nothing else changes.
+- Reports are drained at each pass of the main loop and by the head reset's own wait. They are not drained during the other busy waits (homing, park, the bottom-camera move, purge). A burst larger than the OS buffer during such a wait is dropped by the OS, and this server cannot see it.
+- The head reset discards reports queued before it, as before.
+- A report is what a board said. The boards acknowledge nothing. `P` does not prove a move, and a `z<n>` does not prove a lift is at its home sensor beyond what the board sent.
+- Which board sends the small `p` is not yet measured on the machine.
+- A full queue drops its oldest report and counts it (`dropped`). The count is shown, but nothing acts on it.
+- This is not a safety function, and it does not read or change the stop path. The E-stop is still single-channel and needs a person. There is no external device monitoring, no guard interlock, and no travel limit enforced by a controller or drive. Racking (Y1 against Y2) is undetected. The effect of 106r on a Z lift is unproven.
+
+**Tests.** `scripts/test_board_reports.ps1` has 14 checks: classification; open, a held port and reopen; a held-port head reset refuses before any frame; in-order delivery; gantry and other sources kept apart; a cap of 5 with 12 datagrams drops the 7 oldest and keeps the newest 5; nothing listening does not throw; the status. `scripts/test_homing_sim.ps1` stubs the listener so the simulation does not bind 6666. Not run on Windows PowerShell 5.1. Not tested against a real board: the on-machine check is listed in `/mnt/project-files/production-cycle/plan-fa.md` (the vendor's software closed, then one head reset).
+
+## 2026-10-20 (step 8, correction) — the boards' reports are taken on a thread of their own, and Reset and the head reset refuse before anything moves while UDP 6666 is not heard
+
+The first version of production-cycle plan step 8 (commit `7e377e2`, the entry above) is corrected by the
+commit that adds this entry. That commit is not rewritten, and the entry above is kept exactly as it was
+published: this entry, the commit body and the code carry the change. What the entry above says and no
+longer holds is quoted word for word under *Superseded* at the end of this one. The correction was itself
+reviewed before it was committed, and the faults that review found are fixed here too (marked *review*).
+
+### What was wrong in the first version
+- ⚠ **Reset swept the gantry after a head reset that could not hear the boards.** While UDP 6666 was held by
+  another program, the head reset refused before `101w`, as intended, but the Reset homing cycle then went on
+  to sweep the gantry across the work area with no `101w` sent, so no nozzle was raised by that reset. Only a
+  nozzle this server itself had sent down stopped the sweep (`Get-NozzleTravelProblem`). A server running
+  `7e377e2` still behaves so.
+- **A `p` from the gantry board completed a head reset**, and a `P` left over from an earlier reset could too:
+  the head reset drained up to 200 waiting reports and then took `P` or `p` from any sender.
+- **Reports were taken off the socket only by the main thread**, so during the busy waits (homing, park, the
+  bottom-camera move, purge) they waited in the OS buffer, which drops a burst larger than itself unseen.
+
+### What changed
+- **The listener.** The server listens on UDP 6666 from start-up, in a runspace of its own
+  (`$boardRxWorker`), started by top-level statements like the feeder worker and stopped at shutdown. It binds
+  once with `ExclusiveAddressUse` and no address reuse, a 50 ms receive timeout and a 1 MB receive buffer, and
+  while the bind fails it tries again every second. It takes every datagram as it arrives, whatever the main
+  thread is doing, and keeps each as `{seq, mono_ms, utc, ip, port, text}`. The board is decided by source
+  address only: `$HeadIp` is the head, `$GantryIp` the gantry, anything else is foreign (counted, never used).
+  Each text is decoded by `ConvertFrom-BoardReport`, a pure function. The gantry's position stream and both
+  boards' heartbeats are counted and never queued; every other report goes into its board's own queue, 4096
+  deep, oldest dropped first and counted. The listener sends nothing.
+- **The main thread takes the reports in, a bounded batch at a time** (*review*). `Update-BoardReports`, from
+  `Invoke-MachineTick` at every pass of the main loop, and `Read-HeadReport`, in the head reset's wait, each
+  take at most 256 reports (`$boardRxTakeMax`), oldest first by seq across both boards, and leave the rest
+  queued. The correction as first written took both queues whole: 2 x 4096 reports cost the request thread
+  0.9 s in the review's run, and while it works nothing serves a STOP (the main loop takes waiting requests only
+  between passes, and the head reset checks for a STOP only between two reads). Now one take costs a STOP at
+  most one batch, and the head reset, finding nothing new while reports are still queued, takes the next batch
+  at once instead of sleeping, after its STOP check.
+- **The status and the journal.** `Update-BoardReports` fills `$machineState.boards` for `/api/status` and
+  records `board.report` and `board.motion_token`, at most one per sender and kind every 10 s. The listener
+  gaining or losing the port is recorded at most once a second, and (*review*) a change that meets that gate is
+  kept and written when it opens: the correction as first written dropped it, so a bind that followed a failure
+  within a second (the listener retries every second, so the usual case) left "not bound" as the journal's last
+  word on a bound port.
+- **What arrived after a `101w` can be read off the PC** (*review*: the documents said so before the code did).
+  The head reset's result and its `head.reset` row carry `reset_token` (`P`, `p`, or `""`: which ended it),
+  `heard` (every report from the head's address it read, in order, 64 kept) and `since_seq`.
+  `GET /api/board-reports` carries `recent.head` and `recent.gantry`, each board's newest 64 reports with
+  `seq`, `mono_ms`, `utc`, `ip`, `port`, `kind` and `text`, oldest first.
+- **The Z log** (`GET /api/head/z-log`): each Z frame `Move-NozzleZ` handed to the network, the head reset's `101w`
+  when it was, and (*review*) each stop's `106r` that was, each stamped with a time and a datagram number read
+  just **before** its frame is sent (`Get-ZLogStamp`; *review 2*, see the 2026-10-20 entry at the end of this file),
+  and a stop's `106r` written after the stop's last board frame so that it delays none of them. A frame that was not
+  handed to the network is not logged. The head's `z,<pulses>,s` and `D` reports are paired with the newest command
+  whose stamp is earlier than each one's **arrival**, by the listener's time stamp, so a report taken in later is
+  still paired by when it came, and a lift's report after a STOP is paired with the `106r`. Nothing is decided from it.
+  (*review 1* stamped each command after its send. A report the frame caused could then sort before its own command,
+  and that is what *review 2* closes.)
+
+### A safety-relevant change: Reset and the homing route refuse before anything moves while 6666 is not heard
+- `/api/datum/reset` refuses before the arm (nothing is enabled, nothing moves) with `Reset stopped before
+  anything moved, and the nozzles were not raised: …` and code `board_reports_unbound`.
+- `/api/datum/home` refuses before the datum is cleared, with the same text and code.
+- If the listener loses the port between that check and the head reset, the head reset refuses before any
+  frame, and the homing route then refuses too, with no sweep. The datum has been cleared by then, and the text
+  says so; nothing has moved, and a completed Reset sets it again.
+- (*review*) **When Reset armed the machine in the same request** and only then found the port lost (at the
+  homing route's check or at the head reset's), the drives are enabled by then: the refusal says `Reset armed
+  the machine, then stopped before anything moved, …` and that the machine stays armed with the gantry drives
+  enabled, with code `board_reports_unbound_armed`, where the correction as first written said, in English and
+  in Persian, that nothing had been sent. The machine is left armed, as after any other Reset that stops after
+  its arm; the operator disarms it.
+- (*review*) `/api/head/z-home` answers code `head_reset_unbound`, whose Persian names the head reset's own
+  button (`⌂ ریست هد`), where it named Reset's.
+- (*review*) A listener that holds the port and has stopped looping (`stalled`) refuses the same way, and its
+  refusal says the port is bound but not read, not that it is not bound.
+
+⚠ This removes one way to sweep the gantry with the nozzles where they were. It is not a safety function: it
+depends on this server's software running correctly, and it does not change what stops the machine.
+
+### What replaces the first version's main-thread residual
+The first version took the reports off the socket only from the main thread, so during the busy waits a burst
+larger than the OS buffer was dropped by the OS unseen. The listener's own thread now takes them off the socket
+continuously. What remains:
+- ⚠ **A burst larger than the 1 MB receive buffer, arriving while the listener's thread is not running** (the PC
+  starved of CPU, or the runspace stuck), is still dropped by the operating system, and this server cannot see it.
+  A listener that has not looped for 2 s is reported (`problem_code` `stalled`) and refuses the head reset and Reset.
+- ⚠ **Each board's queue holds 4096 reports.** Past that the oldest is dropped and counted per board (`dropped`, in
+  the status and on the page). Nothing acts on the count. One board's flood cannot evict the other's reports.
+- ⚠ **A STOP waits for the batch being taken in.** One take is at most 256 reports. In one run of
+  `scripts/test_board_reports.ps1` under pwsh 7 on the build machine, the first take of a full 2 x 4096 backlog
+  took 15 ms and the slowest of its 32 takes 74 ms. Windows PowerShell 5.1 x86 on the machine PC is expected to
+  be slower and has not been measured.
+
+### Residuals, as built
+- ⚠ **Port 6666 is one socket.** While the vendor's own software (or any other program) holds it, this server
+  hears no report: the head reset, `/api/head/z-home`, Reset and the homing route refuse before any frame and
+  before anything moves (except Reset's own arm, above, when the port is lost after it), the page shows a red
+  banner, and the journal records `listener_unbound`. The server takes the port within about a second of it
+  being freed.
+- ⚠ **Attribution is by source address, and nothing authenticates it.** A device on a board's subnet that sends
+  from that board's address is taken for that board. A foreign sender is counted and recorded, never used.
+- ⚠ **A report is what a board said.** The boards acknowledge nothing. `P` does not prove a move, a `z<n>` does not
+  prove a lift is at its home sensor beyond what the board sent, and `z,<pulses>,s` names no nozzle, so the Z log's
+  pairing is a guess whenever two Z commands are close together. Nothing is decided from the Z log.
+- ⚠ **Which token answers `101w` is not established** (`docs/udp-protocol.md` §10.39). The server accepts `P` or `p`
+  from the head as the end of the reset because the plan names both. Which board sends the small `p` is not yet
+  measured on the machine; `reset_token`, `heard` and `recent` are there to measure it.
+- **`KK`, `by` and `bc` are recorded and never acted on.** The vendor's software starts a placement cycle on `KK`
+  and widens the rails on `by`; this server does neither, so a board's request does nothing here.
+- **The journal's records are rate-limited**: one per sender and kind every 10 s, the rest counted in the next
+  record's `suppressed`; the listener's own changes one a second, postponed and never dropped, and a port that
+  flaps faster shows as `bind_tries`. The status counts everything.
+- ⚠ **A head reset whose `101w` did not leave this PC still waits its timeout** (30 s here, as before), and then
+  refuses (*review 3*). The wait is kept, because the homing route's sweep and a STOP's wait follow from its length.
+  The refusal comes after the wait, whatever the head is heard to say in it, and the reset writes no lift state
+  (*review 3*). The homing route then goes on to its gantry sweep, as it does after any head reset that did not run
+  or did not report, unless the nozzle-travel check finds a nozzle this server sent down. The code at the homing
+  route says that is deliberate ("as before"). It is recorded here because the sweep does not wait for the head to
+  say it homed, and this entry does not change it.
+- This is not a safety function. The stop path is changed in one way only (*review 2*): a stop's `106r` to the head
+  board is stamped with two reads made just before that frame is sent, and written to the Z log after the stop's
+  last board frame, which delays no frame; a 106r that did not leave is not logged. The E-stop is still
+  single-channel and needs a person. There is no external device monitoring (EDM), no guard
+  interlock, and no travel limit enforced by a controller or drive. Racking (Y1 against Y2) is undetected. The
+  vendor boards acknowledge nothing. The effect of `106r` on a Z lift is unproven, so no software stop is known to
+  reach the head board's Z lifts or rotations.
+
+### Not yet seen on the machine
+hamed runs one head reset on the machine, with a hand on the E-stop, after this lands and before anything else:
+the vendor's software closed first, so 6666 is free; then the head reset's result (and its `head.reset` row:
+`reset_token`, `heard`), `GET /api/board-reports` (`recent.head`, `recent.gantry`) and `GET /api/head/z-log` (the
+`101w` and its `seq`) show what arrived after `101w`, in what order, and from which address. The on-machine check
+is listed in `/mnt/project-files/production-cycle/plan-fa.md`. Nothing in this entry has run on the machine, and
+none of it has run under Windows PowerShell 5.1.
+
+### Tests
+`scripts/test_board_reports.ps1` (rewritten to the plan's list, 107 checks, with the real functions, the real
+worker and the real start and stop statements, on loopback with senders bound to 127.0.0.2, 127.0.0.3 and
+127.0.0.9): a parser table for every inbound word in `docs/commands.md`; the bind with no address reuse;
+attribution; the stream and the heartbeats never queued; the real `Invoke-HeadInit` homing 8 nozzles from `z1`…`z8`
+and `P` fired from the head's address, with its `reset_token`, `heard` and `head.reset` row; a `p` from the gantry's
+address not completing it; `KK`, `by` and `bc` causing zero outbound frames; a 3000-datagram flood dropping 2000 at a
+cap of 1000 without evicting the head's five reports, and at the real cap of 4096 a 3000-report push queued with none
+dropped and a second one dropping 1904 (*review 2*); a bind conflict giving `bound=false`, `port_held`, the head
+reset refused before any frame, `/api/head/z-home` answering `head_reset_unbound`, and the port taken once freed,
+with its `listener_bound` row written although the bind came inside the one-second gate after the failure's row
+(22 ms after it in one run; *review*); the status, the journal rows and their rate limit; the Z log, with a report still queued when a second
+Z command went out paired with the first by its arrival time (*review*), a stop's `106r` logged once, stamped before
+three slowed gantry frames and written after them, and a report after it paired with it (*review*);
+`recent.head` and `recent.gantry` (*review*); no listener at all, and a stalled one, whose refusal says the port is
+bound but not read (*review*); with both queues full, one take of 256, oldest first across both boards, the whole
+backlog in 32 takes in order, a STOP during a head reset served after one take, and a head reset whose replies
+arrive behind 4096 of the gantry's reports still completing (*review*); the server's shutdown freeing the port.
+Ten mutants of the server were run against it and each failed it: pairing by drain order, a time stamp taken at the
+drain, an unbounded take, the listener's state moved on an unwritten row, the `106r` stamped after the gantry
+frames, no `106r` entry, no `reset_token`, the stalled wording, no `recent`, and no `head_reset_unbound`.
+In review 2 the Z log's stamps and the unsent `101w` gained checks (16), (17a) to (19): a report the Z move causes,
+taken in before `Move-NozzleZ` returns, pairs with that move (17a); a report the `101w` causes pairs with it (17b); a
+`101w` this PC could not send is not logged, the reset is not ok and says why, and it waits its time, even when the
+head's own `z1`…`z8` and `P` are heard in that wait (17c); a head report the stop's `106r` causes pairs with the `106r`
+(18); and each stamp is read before its frame and each record written after it (19). Four mutants were then written as
+copies of the server, kept outside the repository, and each failed at the intended check: the `Move-NozzleZ` stamp read
+after the send (fails 17a twice and 19); the `101w` logged though it did not leave (fails 17c's first check, with
+`logged=1`, and its second, because the mutant's `else`, which gives the reason, is then never reached); the `106r`
+stamp read after the send (fails 18 and 19); and an unsent reset able to come out ok (fails 17c's second check only,
+since the timeout path already returns not ok when nothing is heard).
+`scripts/test_homing_sim.ps1` has six step-8 cases: Reset refused before anything moves; refused before the arm
+while disarmed; the port lost between the route's check and the head reset (no sweep, the datum cleared and
+said so); and (*review*) the port lost after Reset's own arm, at the homing route's check and at the head reset's
+(refused as armed, `board_reports_unbound_armed`, the machine left armed, nothing moved), and on an already armed
+machine (not reported as armed by Reset). `scripts/test_page_board_reports.mjs` checks that every code the server
+can answer with has its Persian, the banner's sentence, `esc()` on hostile text, the refusal's code reaching the
+toast, and (*review*) the armed and head-reset Persian, their text fallbacks, and the card's EDM term.
+`scripts/test_journal_store.py` checks the new kinds, the cause and its rule (with the armed and stalled texts),
+and a reclassification from version 5 (to version 7 after review 2, when the head reset's "NOT done" text joined
+`head_link`). Not run under Windows PowerShell 5.1. Not tested against a real board.
+
+### Deviations from the plan
+Where the built step differs from the plan for step 8, and why:
+- **One queue per board, not one.** The plan has a single queue of 4096. The head's and the gantry's reports are queued
+  separately, each 4096 deep, so one board's flood cannot evict the other's reports. Each board's drops are counted on
+  its own.
+- **The bind is retried.** The plan binds once at start. While the port is held the listener tries again every second,
+  so the port is taken within about a second of being freed and the server need not be restarted.
+- **Every board's heartbeat is counted, not only the gantry's.** The plan names the gantry's `t`. Any board's `t` is
+  counted and never queued.
+- **The Z log stamps before the send, and logs two more kinds of command.** The plan records each Z move with its
+  `mono_ms`. Here each record carries a stamp read before the frame is handed to the network (`Get-ZLogStamp`: the
+  listener's clock and its last datagram's number). The head reset's `101w` and each stop's `106r` are logged as well,
+  each only when it was handed to the network. The plan names neither. Nothing is decided from either.
+- **Pairing is by arrival, not by the last command.** The plan pairs each `z,<pulses>,s` and `D` with the last Z command.
+  Here each is paired with the newest command whose stamp is earlier than the report's arrival, by the listener's clock,
+  so a report taken in later is still paired by when it came.
+- **`bc` is a board report, not a motion token.** The plan names `board.motion_token` for `KK` and `by` and
+  `board.report` for the other non-stream kinds. `bc` is one of the latter, and is recorded as such and never acted on.
+- **A take is bounded.** The plan does not limit how much of the queue one read takes. Here one take is at most 256
+  reports, oldest first across both boards, so a STOP waits for at most one batch.
+- **The flood test also runs at the real cap.** The plan's flood check counts drops at the cap. The test runs the flood
+  at a cap of 1000, where 2000 drops are visible, and checks the real cap of 4096 separately (16).
+- **A parameter frame that did not leave is named, not refused.** The reset sends the vendor's eight parameter frames
+  and eight nozzle-output frames before its `101w`, as it always did. A frame that did not leave this PC is now named
+  in the reset's message (`Frames of the parameter set that did NOT leave this PC: …`), and the reset still runs and
+  can come out ok. The plan does not say this. Refusing a reset whose parameters did not all leave, before its `101w`,
+  is a behaviour decision for hamed. It is not taken here (*review 3*, and the entry below).
+
+### Superseded
+The entry above said the following, which no longer holds:
+- "The UDP listener on port 6666 (`Start-ReportListener`) now opens when the server starts, not on the first head
+  reset. Each datagram is drained into a bounded queue (500 entries) at every pass of the main loop
+  (`Invoke-MachineTick`) and whenever a reader asks (`Read-HeadReport`)." `Start-ReportListener` is gone; the
+  listener is the runspace above, the queues are one per board, 4096 deep, and the main thread takes them in 256 at
+  a time.
+- "any other source is `other`." It is `foreign` now.
+- "A head reset (`Invoke-HeadInit`) tries to open the listener first, and refuses at once, before any frame is
+  sent, while the port is held." It no longer opens anything: it refuses at once, before any frame, while the
+  listener does not hold the port or has stopped reading it.
+- "Port 6666 is one socket. While the vendor's own software holds it, the listener cannot open and a head reset
+  refuses, naming the port. Nothing else changes." `/api/head/z-home`, Reset and the homing route now refuse too,
+  before anything moves (above).
+- "Reports are drained at each pass of the main loop and by the head reset's own wait. They are not drained during
+  the other busy waits (homing, park, the bottom-camera move, purge). A burst larger than the OS buffer during such a
+  wait is dropped by the OS, and this server cannot see it." Replaced by the listener's own thread; what remains is
+  stated above.
+- "The head reset discards reports queued before it, as before." It no longer discards them: it counts only what
+  arrives after its start, and the earlier reports stay in the status, the journal and the head's record.
+- "`scripts/test_board_reports.ps1` has 14 checks: classification; open, a held port and reopen; a held-port head
+  reset refuses before any frame; in-order delivery; gantry and other sources kept apart; a cap of 5 with 12
+  datagrams drops the 7 oldest and keeps the newest 5; nothing listening does not throw; the status.
+  `scripts/test_homing_sim.ps1` stubs the listener so the simulation does not bind 6666." Replaced by the tests
+  above.
+
+## 2026-10-20 (step 8, review 3) — the Z log's stamps are read before each frame; a 101w that did not leave this PC is refused and writes no lift state; an unsent Z move is still answered as sent (open for hamed)
+
+**What changed.**
+- `Get-ZLogStamp` reads two numbers, the listener's clock and the number of its last datagram, and sends nothing. It is
+  read just before the frame is handed to the network, in each of the three places that log a command: `Move-NozzleZ`
+  (each Z frame), `Invoke-HeadInit` (the head reset's `101w`) and `Send-StopBoardFrames` (the head's `106r`). The record
+  keeps that stamp. Read after the send, as the correction above had it, a report the frame caused could be numbered
+  before its own command and sort ahead of it.
+- A command is logged only when it was handed to the network. The `101w` was logged before this whether or not it left;
+  now it is logged only when it did. The stop's `106r` is logged only when it did, as the correction above also says.
+- **Not changed, and open for hamed: a Z move whose frame did not leave this PC is still answered as sent, and its
+  height is still recorded.** That is the behaviour at HEAD `23e5263`, and `scripts/test_event_log.ps1` (Move-NozzleZ,
+  "a frame not sent") locks it. The Z log records no such move, since its frame did not leave. The comment above the
+  send in `Move-NozzleZ` says a height the board never received is not recorded: that holds for the check before the
+  send, and not for a failure in the send itself. The comment now says so, with a ⚠. See *Decisions for hamed* below.
+- **A head reset whose `101w` did not leave this PC is not ok, and writes no lift state.** Its message is `Head reset
+  NOT done. The reset command 101w did not leave this PC (<reason>), so the head board was not asked to reset. Nothing
+  the head board reported in this wait is taken for that reset's answer.` It is given after the wait whether or not the
+  board is heard to say anything in it, so one cause has one message. The timeout's own message (`The head board did
+  not report its reset within 30 s …`) is for a `101w` that did leave. Before this, a reset in which `z1`…`z8` and `P`
+  were heard came out ok and marked each lift it heard homed, at the top. Its result still shows what was heard, in
+  `homed`, `reset_done` and `heard`, and carries `code` `head_reset_not_sent`.
+- **A parameter frame that did not leave is named, not refused.** Each of the reset's eight parameter frames and eight
+  nozzle-output frames is now checked. One that did not leave is named in the reset's message, and the reset still runs.
+  Whether it should be refused is a behaviour decision for hamed (see *Deviations from the plan* in the correction above).
+- The page shows the reset's refusal in Persian: `REFUSAL_CODE_FA.head_reset_not_sent` for the code, and a text rule
+  for an answer without its code. The Z move's refusal uses the Persian that `Head board command not delivered` already
+  has. Both are shown in the toast, which writes text and not HTML.
+- That message is recorded under `head_link`, the cause a command the head board did not receive already has
+  (`journal_store.py`, `CLASSIFIER_VERSION` 8). The phrase `The reset command 101w did not leave this PC` now matches
+  wherever it stands in a message, and the Z move's refusal shares the existing prefix. A second message for the same
+  cause had been classified `head_state`; the server no longer produces it, and the phrase rule keeps it `head_link` if
+  it ever returns. Without the rule, `scripts/test_journal_store.py` finds an unclassified text and fails, which is
+  what it is for.
+
+**Why.** The review of the correction above found faults in the reset. A reset whose `101w` did not leave came out ok
+and, when the head was heard, marked the lifts it heard homed. A reset that did not run must not look as if it ran, and
+a refused command must not change the state that the travel check and the Z move read. The same review found the
+unsent Z move (below), which is the same kind of fault in the Z move; it is left for hamed, because the fix changes an
+answer that an existing test locks. The rest: the parameter frames' results were discarded; the page had no Persian for
+the reset's refusal; one cause had two messages; and the tests did not check the lifts' state, so they passed on the
+reset fault.
+
+**What did not change, on purpose.**
+- The head reset still waits as long as it did: up to 30 s, and it ends early only once the head's `P` (or `p`) is
+  heard, and then when all eight nozzles have reported `z<n>` or three seconds have passed. The homing route's sweep, and how long a STOP can wait before it, follow from that wait. It is left alone and
+  recorded as a residual below.
+- A stop sends the same frames in the same order. Two in-process reads, which send nothing, come before the head's
+  `106r`, and the Z-log record for it is written after the stop's last board frame.
+
+### Residuals, as built
+- ⚠ **The E-stop is single-channel and needs a person.** Nothing stops this machine automatically except software that
+  may itself have failed.
+- ⚠ **There is no external device monitoring (EDM), no guard interlock, and no travel limit enforced by a controller or
+  a drive.**
+- ⚠ **Racking (Y1 against Y2) is undetected.**
+- ⚠ **The vendor boards acknowledge nothing.** `P` does not prove a move. `z,<pulses>,s` names no nozzle, so the Z log's
+  pairing is a guess whenever two Z commands are close together. Nothing is decided from it.
+- ⚠ **The effect of `106r` on a Z lift is unproven.** No software stop is known to reach the head board's Z lifts or
+  rotations.
+- ⚠ **A head reset whose `101w` did not leave still waits its timeout** (30 s here) and then refuses. The homing route
+  then goes on to its gantry sweep, as it does after any head reset that did not run or did not report, unless the
+  nozzle-travel check finds a nozzle this server sent down. Unchanged here: the timing is the homing route's.
+- ⚠ **A parameter frame that did not leave does not stop the reset.** It is named in the reset's message, and nothing
+  else. Whether the reset should be refused instead is open, for hamed.
+- ⚠ **A Z move whose frame did not leave this PC is still answered as sent, and its height is still recorded.** So a
+  lift the board was never sent for can read as moved, and an unsent up-move can let the travel check pass a gantry
+  move while the nozzle is down. Pre-existing at HEAD `23e5263`. Open for hamed (see *Decisions for hamed* below).
+- ⚠ **Port 6666 is one socket.** While another program holds it, the head reset, `/api/head/z-home`, Reset and the homing
+  route refuse before anything moves.
+- ⚠ **A STOP waits for the batch being taken in**, at most 256 reports.
+- ⚠ **Nothing here has run on the machine or under Windows PowerShell 5.1.**
+
+### Decisions for hamed (not taken here)
+- **A Z move whose frame did not leave this PC.** Today the height is recorded and the call answers `""`. The fix is small:
+  refuse with `Head board command not delivered: the Z frame did not leave this PC (…)` and record nothing. It changes the
+  answer that `scripts/test_event_log.ps1` asserts for "a frame not sent", which locks the current behaviour, so the
+  change needs your decision before that expectation moves. Until then it is a known, pre-existing gap, and the comment
+  above the send in `Move-NozzleZ` says so with a ⚠.
+- **A reset whose parameter frames did not all leave.** The reset still runs and can come out ok, with the frames named
+  in its message. Whether it should be refused before its `101w` is your call.
+
+### Tests
+`scripts/test_board_reports.ps1` has 107 checks, and all pass under pwsh 7 on the build machine. This pass adds two checks
+to (17c), which now also checks the lifts' state before and after both not-sent resets (four checks in all), and (17e),
+which checks that a parameter frame that did not leave is named and the reset still runs. (19) gains a self-check that
+`Find-Code` never matches a comment. Two mutants of the server were run as copies outside the repository, each with one
+fix undone: the state write unguarded (fails both (17c) state checks) and the parameter note dropped (fails (17e)). Each
+failed at the intended check, and the unmutated server passes. The earlier mutants are under *Tests* in the correction
+above. Run on the build machine under pwsh 7, not under Windows PowerShell 5.1: `scripts/run_ps_tests.ps1` passes 16 of 16
+(`test_board_reports.ps1` 107 checks, `test_homing_sim.ps1` 39, `test_stop_during_homing.ps1` 5, `test_page_board_reports.mjs` 44 checks and `test_page_stop.mjs`);
+`scripts/test_journal_store.py` and `scripts/test_journal_service.py` pass on three interpreters. The Python classifier's
+version is 8, from 6 at HEAD: the first pass of this step's review added the `head_link` rule (7), and review 3 added the
+phrase's other position (8).
+
+## 2026-10-20 (journal step 8) — the launcher records the window-close disarm, waits 500 ms before the kill, starts the journal service, and a failed start stops only what it started
+
+**What changed.** `Launch-SMT-Studio.ps1`, the launcher behind the "SMT Studio" shortcut, now keeps a journal spool of its own (`<data root>\spool\launcher-<utc>-<boot>.jsonl`). When the app window closes it still posts `/api/arm?on=0` with the same 5 s timeout, and now records what came back as `launcher.session_end` `disarm_post`: `ok`, `timeout` or `error: <message>`. It then waits 500 ms, so the server's journal worker can write the disarm's own `safe_state`, before `Stop-Ours` kills the server, the camera service and the journal service. Before this change the kill followed the POST at once and its result was thrown away. The launcher also starts `journal_service.py` first, hidden, with no readiness gate; passes the data root to the server (`-DataRoot`) and to the service; and moves the previous session's logs to `logs\old` (the 30 newest per log kept) before anything starts. A start that fails (port busy, server exited, server silent for 40 s) is recorded with how it ended (`msg` `start failed: <how>`), and its spool is closed before its message box shows. When the server exits while starting, or does not answer within 40 s, the launcher now stops exactly the processes this launch started (`Stop-Started`: `Kill()` on the `Process` objects its own `Start-Process -PassThru` returned, each made to keep its process's handle right after its start, so a reused PID cannot be reached) and does it before the message box. Before this change a server that exited stopped nothing, and a silent server's start showed its message box and then ran `Stop-Ours`, which kills every server, camera and journal service whose command line names the code folder: if the operator started SMT Studio again while that box was up, dismissing it killed the second launch's server, possibly armed, with no disarm. The launcher sends nothing new to the machine: the window-close disarm POST, its URL, its timeout and the `Stop-Ours` kill after it are unchanged.
+
+**Why it touches safety.** The window-close disarm is the only stop the launcher asks for, and the time between that stop and the kill is now 500 ms longer. A failed start now kills only what that start launched, and does it before its message box, so it can no longer kill a server that a later launch started while the box was up. Nothing else in the stop path changed: the server's `Enter-SafeState` sends what it sent before, in the same order.
+
+**Residuals, as built.**
+- ⚠ `disarm_post` = `ok` means the server took the request and answered it. It is not a confirmation that any drive switched off, that an axis stopped, or that a vendor board acted on its stop frame. Nothing acknowledges any of it.
+- ⚠ A POST that times out (the server busy past 5 s) or fails (the server already gone) is followed by the kill all the same, as before. The gantry is then left as the ZMC was last told. The record now shows it (`launcher.session_end` becomes a warning), and the next session's `previous_session_armed` banner may recall it; both are a hint from the record, not a measurement, and neither stops anything.
+- ⚠ Since production-cycle step 6 the homing, park, bottom-camera and purge waits serve a disarm as a stop and answer it, so the plan's case of a POST timing out in a 30 s park wait should no longer occur (not measured on the machine); a request the server is busy with for more than 5 s outside those waits still makes the POST time out.
+- ⚠ Without Edge or Chrome the page opens in the default browser and nothing disarms the machine when that tab closes, as before this change. An armed machine stays armed, the ZMC's drive enable (`WDOG=1`) left on, until someone presses STOP or Disarm on a page, or the E-stop. The services stay up until the next launch's `Stop-Ours` kills them, without a disarm.
+- ⚠ A server killed by a failed start (`Stop-Started`) gets no disarm. It never answered `/api/status`, so that launch opened no page on it, and the gantry is left as the ZMC was last told.
+- ⚠ `Stop-Ours` still matches by command line at the start and at the window's close, as the plan says and as before this change. Starting SMT Studio while it is already running therefore still kills the running session's server, camera and journal service at the second launch's start, armed or not, with no disarm, and leaves the gantry as the ZMC was last told. It is recorded as `stopped_at_start`. Changing it is the owner's decision.
+- ⚠ The 500 ms wait is a fixed wait for the record. It does not wait for the drives, the ZMC or a board.
+- ⚠ A journal service that cannot start or cannot write costs the record only. The launch goes on and nothing is refused (the standing "only warns" default).
+- ⚠ The launcher writes each of its own lines through to the disk before it goes on. A data folder that is slow to answer (an unreachable network share) therefore delays the launch, and at the window's close it delays the `Stop-Ours` kill that follows the disarm POST. It does not delay the disarm POST itself, which goes first.
+- The journal, the launcher's spool included, is a record and not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; no software stop reaches the head board's Z lifts or rotations, and the effect of 106r on a Z lift is unproven. The E-stop input is mapped to no controller, so pressing it cannot be recorded, and there is no E-stop event kind.
+
+**Tests.** `scripts/test_launcher_journal.ps1` (99 checks) takes the launcher's real functions out of its source and runs them under PowerShell 7 on Linux. From the source it checks the order at the window's close: the disarm POST (5 s), `launcher.session_end` with `disarm_post` and `ps_pid`, 500 ms, `Stop-Ours`, `spool.close`, each once. It checks each failed start statement by statement: `launcher.session_end` with `msg` `start failed: <how>`, then `Stop-Started $started` (none for a busy port, and `Stop-Ours` never), then `spool.close`, then the message box, then the exit. It checks that `Stop-Ours` runs only for the leftovers and at the close, that each line is written through `FileStream(Append, WriteThrough)` and `Flush($true)`, that the logs rotate before the first start, and that the journal service starts first with no readiness gate. It checks that the comments over the journal, `Stop-Started`, `Stop-Ours`, the failed start, the close and the default-browser branch each carry every residual. `Stop-Started` is run against two sleepers whose command lines both name the folder and `journal_service.py`: it kills only the one it is given, also through an object looked up by id once `Open-ProcessHandle` has made it keep its handle. Against loopback listeners of its own, a 200 answer gives `ok`, a 500 gives `error: ...`, a listener that never answers gives `timeout` after about the time given, and a closed port gives `error: ...`. The exceptions Windows PowerShell 5.1 and PowerShell 7 raise for a timeout are classified from constructed instances. `scripts/test_journal_store.py` section 21 checks that the store keeps an `ok` disarm `info` and a `timeout` or `error` disarm a `warning`, and repeats the failed-start order and comment checks. Twenty-two mutations of the launcher are each caught, among them the failed starts stopping nothing, the failed starts back on `Stop-Ours`, the stop after the message box, `WriteThrough` and `Flush($true)` removed, a residual dropped from the default-browser comment, and the 500 ms wait removed. The full runner (`scripts/run_ps_tests.ps1`) passed. Against the launcher before this change, the new test fails 34 of its 38 source checks and stops. Not run under Windows PowerShell 5.1 and not run on the machine PC: the launcher's top level needs Windows, and the failed-start branches have never run. The manual smoke test is listed in `docs/JOURNAL.md` ("The launcher's smoke test on the machine PC"), and none of its steps moves an axis.
+
+## 2026-10-20 (journal step 8, review) — a server that never starts ends the launch at once and is recorded, a browser that never opens is recorded, and the journal's stop pattern names the service's file
+
+**What changed.** `Launch-SMT-Studio.ps1`, on the launcher's own paths, in three places. (1) A server whose `Start-Process` throws is no longer waited on. Its start sits in a `try` with `-ErrorAction Stop`, and a server that did not start is recorded as `launcher.session_end` `server_not_started` (`msg` `start failed: server_not_started`). Then the camera and journal services this launch started are stopped by `Stop-Started`, the spool is closed, and the message box shows, all at once. Before this, the null server read as one still starting, so the launcher waited the full 40 s, ran `Stop-Started`, and showed a box saying the server did not answer. The processes stopped are the same; the time is not. (2) A browser whose `Start-Process` throws is recorded as `launcher.session_end` `ended` `ui_not_started` (with `error`), in place of `window_closed`. The disarm POST and the `Stop-Ours` kill run as they did. Before this, the close went on the same way and recorded a window that had never opened. (3) `Stop-Ours` matches the journal service by `\journal_service.py`, not by the bare `journal_service.py`. A launch from this folder no longer stops a run of `scripts\test_journal_service.py`. The service the launcher starts, `"$root\journal_service.py"`, still matches; the server and camera service are matched as before.
+
+**Why it touches safety.** Change (1) moves the stop of what a failed start launched from 40 s after the server fails to 0 s after. Change (3) narrows, by one file name, the set of processes a launch stops at its start and at the window's close. Change (2) changes the record only. The window-close disarm POST, its URL and its timeout are unchanged, and the launcher sends nothing new to the machine.
+
+**Residuals, as built.**
+- ⚠ A browser that does not start shows no box. The launcher posts the disarm and stops the services at once, and the operator is not told that the window did not open. That is what the launcher did before this change, and the record now says so (`ui_not_started`). Whether it should show a box, or keep the services up, is the owner's decision.
+- ⚠ A server that never started gets no disarm. It never answered `/api/status`, so this launch opened no page on it, and the gantry is left as the ZMC was last told.
+- ⚠ At the window's close the launcher's `launcher.session_end` is written before the 500 ms wait and the `Stop-Ours` kill, as the plan orders. A data folder that is slow to answer delays the kill by as long as that write takes, as the step-8 entry above records. This change does not alter that order; it is an open item for the owner (`docs/JOURNAL.md`, "Where the plan was silent (step 8)").
+- ⚠ `Stop-Ours` still matches by command line at the start and at the window's close, as the plan says and as before. Starting SMT Studio while it is already running still kills the running session's server, camera service and journal service, armed or not, with no disarm, and the gantry is left as the ZMC was last told. Unchanged; changing it is the owner's decision.
+- The journal, the launcher's spool included, is a record and not a safety function: it stops nothing, prevents nothing and detects nothing in time. The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing; no software stop reaches the head board's Z lifts or rotations, and the effect of 106r on a Z lift is unproven. The E-stop input is mapped to no controller, so pressing it cannot be recorded, and there is no E-stop event kind.
+
+**Tests.** `scripts/test_launcher_journal.ps1` runs 107 checks (99 before), under PowerShell 7 on Linux, against the launcher's own functions and its source. The new checks are: the server's start is in a `try` with `-ErrorAction Stop`, and `Open-ProcessHandle` follows it inside that `try`; the `server_not_started` branch comes after `$started` and before the stopwatch and the wait, and is a failed start (its record, `Stop-Started $started`, `spool.close`, the box, the exit); the browser's start is in a `try` with `-ErrorAction Stop`, its wait is guarded, and `ui_not_started` is written after the disarm POST and before the kill; `Stop-Ours` matches `*\journal_service.py*` and matches the launcher's own command line but not a run of `test_journal_service.py`; and `Stop-Started` kills through `$p.Kill()` and by no process id. The exit count goes from 3 to 4 for the new branch, and the failed-start pairs take it in; no existing check was removed. Four mutants of the launcher were each caught by the check written for them: `Stop-Process` in place of `$p.Kill()`, the bare `journal_service.py` pattern, the `server_not_started` branch disabled, and the `window_closed` guard removed. Not run under Windows PowerShell 5.1 and not run on the machine PC: the failed-start branches and the browser branch have not run there.
+
+## 2026-10-20 (journal step 9) — the page shows the record: tab 9 becomes the records hub, the header gets a stop count and a journal-trouble chip, and the journal's requests stay off STOP's registry
+
+**What changed.** `webui/index.html`, and one text in `journal_store.py`.
+
+- Tab 9 «🗂️ سوابق» is the records hub, with seven views. «📒 رویدادها» shows the journal's events by range, category and search, with the CSV link, «✍ یادداشت» and «بیشتر…». «📸 عکس قطعه‌ها» is the evidence grid that was the whole tab, moved unchanged except for a `calibration` option in its two filters and the badge's colour: calibration is neutral, `ok` is green and every other outcome red, as before. «💾 پشتیبان و سلامت سوابق» shows the journal's health, «💾 پشتیبان‌گیری الان», the backup folder and the restore steps. The four views step 10 fills (production, maintenance, measurements, settings) are placeholders.
+- The header gets two chips. «🛑 N توقف امروز» is the day's stops in Tehran time, read from `/api/events/summary`, which sums `v_stop` and so leaves `stop.software` out; it opens the events view on today's stops. «⚠ ثبت سوابق» shows only while the record has a problem, and opens banners that each say why they show and what clears them.
+- The banner codes are the store's and the service's, word for word, plus the page's own: `journal_down`, `health_refused`, `journal_not_set_up`, `spool_error` and `dropped` (from the server's `journal` block in `/api/status`), and `outbox_dropped`, `outbox_refused`, `storage_unavailable` and `warning_unknown`. None of them disables a button.
+- The server's journal state `off` (the journal never started in this run, so nothing is recorded, stops included) has its own urgent banner, `journal_not_set_up`. The first build showed it as `spool_error`, whose text promises up to 20,000 events kept in memory, which `off` does not do. `error` keeps `spool_error`.
+- `disk_low` and `disk_critical` name «🧹 آزادسازی فضا» in «📸 عکس قطعه‌ها», the button that exists. The first build named «پاک‌سازی تصاویر», which no control carries. This changes a text the store already had. No classifier row changes, and `CLASSIFIER_VERSION` stays 6.
+- Notes wait in this browser's `localStorage` (`smtJournalOutbox`, at most 500) until the service takes them. Each is posted with a uid, so a repeated post of the same note is one row in the service.
+
+**Requests, and STOP.** Every request the page makes to the journal goes through `journalFetch`, which calls the page's `serverFetch` with the journal's own registry, `journalInflight`, and an 8 s timeout. `serverFetch`'s default registry, `inflightFetches`, `abortServerFetches`, and the order in which STOP and Disarm act are all unchanged. So STOP and Disarm never abort a journal request, and a journal request never takes one of the six connections STOP needs to the server. Who sends what:
+
+- `GET /api/health` and `GET /api/events/summary`: every 10 s while the page is visible, one at a time, and at once when the page is shown again or «↻» is pressed.
+- `GET /api/kinds`, `GET /api/events` and `GET /api/production/report`: when a view asks.
+- `POST /api/note`: the operator's submit, and the outbox's retries of a queued note (on load, every 30 s, after a good health read, and by «ارسال دوباره الان»).
+- `POST /api/backup/now`: the operator's press only.
+
+**A choice for review.** `scripts/test_page_stop.mjs` section 9 is unchanged. A first build widened it to allow the journal's `fetch()` outside `serverFetch`. That changed an existing check, so it was withdrawn. The journal's requests now pass through `serverFetch` instead, so the rule holds for them as it does for every request, and STOP still aborts only the server's requests. The other route, STOP aborting the journal's requests too, changes what STOP aborts. **Decided 2026-10-21, by hamed, asked in the gantry thread: no.** STOP and Disarm do not abort the journal's requests, as built. Nothing here changes; the question is closed, and the test that pins it (`scripts/test_page_journal.mjs`: the journal section touches no `inflightFetches`) stays.
+
+**A name not changed here.** The head reset's refusal for a held UDP 6666 stays `head_reports_unheard` (classifier version 6), as committed. The production-cycle branch calls the same condition `board_reports_unbound`. The two are one condition under two names. A merge has to pick one and reconcile the two `CLASSIFIER_VERSION` numbers. That is hamed's decision, and this step changes neither name.
+
+**Residuals, as built.**
+
+- ⚠ The journal is a record and not a safety function: it stops nothing, prevents nothing and detects nothing in time. Nothing on the page is gated on it, and nothing here reads the drives.
+- ⚠ «⚠ ثبت سوابق» and the stop count come from the record and the server's journal block. A banner that is absent, or wrong, is not a measurement of the machine. `journal_not_set_up` means the record holds nothing from this run; it does not mean the machine is unsafe.
+- ⚠ The events view shows the fixed note «این فهرست سابقه است، نه سامانهٔ ایمنی…» verbatim. The E-stop is the only stop known to reach all three controllers; it is single-channel and a person must press it; and a press is not recorded, because its input reaches no controller.
+- ⚠ The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the head board's Z lifts (106r's effect is unproven).
+- ⚠ STOP does not wait for a journal request, and a slow journal costs the record, not a stop. `/api/backup/now` can take up to 180 s on the service; nothing on the machine's control path waits for it.
+- ⚠ A note that is not yet taken by the service stays in this browser. A browser's storage can be cleared, and a note held only there is lost. The page's `storage_unavailable` banner says so when storage cannot be used.
+
+**Tests.** `scripts/test_page_journal.mjs` runs 233 checks: the page's inline script, `boot()` included, in node vm contexts with fake timers and a fake DOM, against a stand-in for the server on localhost:8080, nothing on localhost:8082, a stub of the journal on localhost:8083 and, in its last section, the real `journal_service.py` on 127.0.0.1. New in this step: the stale-reload guard, «بیشتر…» showing a repeated row once, a forced poll with a health request already in flight, the journal section's one request path (`serverFetch` into `journalInflight`, no `fetch()` of its own), the `off` banner and the 0 stop count, the disk label in the markup, and the badge colours. Each guard was mutated and each mutant fails a check: the stale-reload guard, the paging dedupe, the poll guard, the `off` mapping, the badge colour, the zero stop count, and the journal's registry set to the server's. `scripts/test_page_stop.mjs` runs 56 checks. Section 9 is unchanged; new section 9b checks that `JOURNAL` appears once, in `journalFetch`, that `CAM` and `JOURNAL` are pinned to 8082 and 8083, and that every request the page made went to localhost 8080, 8082 or 8083. `scripts/test_journal_store.py` (286 checks) and `scripts/test_journal_service.py` (166 checks) pass on Python 3.13, Python 3.8 and the camera environment (OpenCV 4.10). `scripts/run_ps_tests.ps1` under pwsh 7 on Linux passes 17 of 17. No `.ps1` file changed, so Windows PowerShell 5.1 is not involved.
+
+**Not verified.** No browser has run this page: layout, Persian rendering, the 760 px media query and Edge's behaviour are unverified. The by-hand check on the machine PC is listed in `docs/JOURNAL.md`. Nothing has run on the machine.
+
+## 2026-10-20 (0201 plan, commit C5) — the calibration tab runs the camera service's plans: the page moves the gantry, Z and the lamps after one confirm
+
+**What changed.** The calibration tab has a new card, `#vcalCard` in `webui/index.html`, with two blocks that move the machine: block 1 (the glass plate under the top camera) and block 2 (the bottom camera's map, with nozzle 1's tip over it). Each run button asks the camera service (`/api/v2/session/begin`) for a plan, and the page then executes that plan itself through the server routes that already existed: `/api/moveto`, `/api/head/z-to`, `/api/head/r` and `/api/camera/light`. `webui-server.ps1` is not changed and no route was added. Before the plan is shown, the page:
+- refuses while the runner, a runner step, a hand step, another plan of this page or one of this page's own motion routines (below) is busy, and while the machine is not armed, the gantry is not enabled or there is no datum;
+- checks every move against the soft limits that `/api/status` reports, with an exact copy of `vision_session.check_plan_limits` (19 shared fixtures, also run live against the Python);
+- checks the fields of every op and their numbering.
+
+A plan that fails any check is refused, never clamped, and nothing is sent. Then one confirm states the number of moves, the largest span from the start, every Z and R command, the nozzles whose height is unknown or kept down on purpose, the lamps, the number of measurements, the speed level and the residuals. It ends «دست روی E-Stop؟». After that confirm the whole plan runs without another question unless the plan itself has an ask step. Each move waits for `waitUntilStopped` (20 s) before anything else. Before each motion op the page asks the camera service whether the session is still open (`GET /session/<id>`), so a session cancelled from another window ends the run before its next move.
+
+**A re-plan is held to what was confirmed.** A measurement may answer with `replace_remaining` or `insert`. Before any of it runs, the new rest of the plan is checked against the soft limits, the field rules and the confirmed envelope: no move further from the start than the confirmed span (0.1 µm tolerance), and no Z or R command the confirm did not list. A re-plan that fails any of these ends the run. `insert` is defined here as ops placed right after the measurement; one sent without a renumbered rest is refused (numbering). No session sends `insert` yet.
+
+**The envelope follows the start only when the camera service moved it.** At an ask step the operator may jog to find the tip, and the next measurement carries `rejog`. The confirmed envelope is moved to a new start only when the camera service answers that measurement with `live.start_moved` (it took the gantry's position as the run's new start, `TipGridSession._accept`), and only when that new start is the position this page sent with the sample, within 0.1 µm. A `start_moved` to anywhere else, one without its target, or one on a measurement that was not a rejog ends the run (`bad_plan`, `start_moved`). A rejog measurement that fails again (a second ask) leaves the start where it was, as the session does, and the rest is held to the envelope of that start.
+
+**How a run ends part-way.** All of the following end the run the same way: STOP, ⏹, any refusal from this page's server whatever its code (`run_busy` included), a server that does not answer, a server that answers with something that is not its state object (a plain-text HTTP 500, 404 or 403, which the page's `api()` reads as `{}`: a Z raise that fails that way is not taken as done and no gantry move follows it), a status read before a measurement that is not the server's state or says the machine is disarmed, a move that is not seen to stop within 20 s, a disarm, a refusal or timeout from the camera service, or a session no longer open. The session is cancelled and nothing more is sent: no further command, no recovery move, and no Z raise. A nozzle left down stays down. The last line names the step and lists the nozzles the commands say may be down (with the height, labelled as from the commands only) and those whose height is unknown. A lamp refusal also ends the run. Plan §6 had a lamp refusal shown and the run continued; this follows the rule that any refusal is an abort.
+
+**A finish the page gives up on is reported as stopped, and may still be stored.** The finish (the joint fit and the record) is given two minutes. If it does not answer in that time, or the camera service is gone, the run ends as above, but the camera service's cancel does not wait for a finish already under way, so the record may still be stored and, for an `ok` verdict, activated. The page reads `/cal/active` before the finish and again after it gives up. If a new record of that kind became active, the page names it and says that the server was not given its scale, and offers a button («دادن مقیاس پیش‌نمایش به سرور»). Only that click, after a confirm, posts the scale. If nothing new is active yet, or the page cannot tell, it says so and asks the operator to re-open the tab and read the summary before `goToMarker` and the wizards.
+
+**⏹ stops nothing that moves.** `#vcalAbort` asks the run to end after the op in flight, or cancels another window's session after a confirm. A move already commanded runs to its end. STOP is still the software stop, and the E-stop is still the only stop known to reach all three controllers.
+
+**The camera bridges are new writers of motion-relevant settings.**
+- When a record is stored with an `ok` verdict, the camera service activates it, and the page then posts that record's preview matrix to `/api/topcam/cal` (`cam_*`) or `/api/topcam/cal?cam=bottom` (`bcam_*`) without a further confirm.
+- `cam_*` is what `centerOnMark` and the server's `/api/datum/recover-from-mark` move by. The second of these sets the datum from it. `bcam_*` is what the older nozzle wizard's bottom-camera centring moves by.
+- A `warn` record is activated, and its matrix posted, only after «فعال کن» and a confirm. A `fail` record is never activated.
+- After a finish the page gave up on, a record the camera service activated anyway is posted only by the operator's click on «دادن مقیاس پیش‌نمایش به سرور» and a confirm (above).
+- «فعال کن» and that button are refused while a plan runs and while one of this page's motion routines runs: `goToMarker` centres by the camera scale at every step, and the scale is not changed under it.
+- A bridge answered with something that is not the server's state is reported as not given. The page never says a scale was given unless the server answered with its state.
+- At page load a matrix is posted only where the server has none (`cam_xx` or `bcam_xx` null), so the page never overwrites a scale at boot.
+- The server still refuses a matrix with |det| < 1, and the page applies the same rule first.
+
+**Other guards added with it.**
+- The form will not send a Z wait under 100 ms per mm.
+- The runner (`startAutoJob`, `stepAutoJob`) and the older wizards (`wizReady`) refuse while a plan runs.
+- The nozzle-centre poll sends nothing while a plan runs, so the camera service is not asked for two things at once.
+- The sharpness monitor of block 2 only looks. It sends nothing to the machine and pauses during a run.
+- Block 2's run button and warn-note state the half-span from the form (default ±2 mm), not a fixed figure.
+- This page's own routines that move the machine by themselves now run through `pageMotion()`. There are 17: the repeatability test, the 4-way runout test, `goToMarker`, `calibrateTopCam`, `centerOnMark`, `recoverDatumFromMark`, `findFid`, `readFiducials`, the move to the selected part, park, reset, homing on the switches, the move to the bottom camera, the AI nozzle-centre correction, and the three nozzle-wizard moves (`wizBottomCal`, `wizImprint`, `wizNozzleOverBottom`). Each is refused while a plan runs (it answers false, with a toast and a log line, and sends nothing). While one runs, a plan is refused before `begin` (`page_motion`, naming it). A routine that does not end keeps plans refused until it does or the page is reloaded.
+- The operator's single commands are left out on purpose: the jog, the micro-jog, a typed move, the move to the board origin, the Z, R, valve, lamp and feeder buttons, and the head's Z home. The ask step needs the jog, and each of these is one command the operator makes himself.
+
+**⚠ Residuals, as built.**
+- The page does not block the jog buttons or the operator's other single motion commands during a run (listed above), because the ask step needs the jog. A move made from them is not seen until the next measurement, where the session refuses a gantry more than 10 µm from the plan's pose (`pose_mismatch`). The moves of the plan in between are still made.
+- The guard between a plan and this page's 17 motion routines orders this page only. Another window, another page and anything outside the browser are not seen by it.
+- The soft limits and the envelope are checked in this page and in the PowerShell host only. They are relative to this session's datum. No controller or drive enforces a travel limit.
+- The vendor boards acknowledge nothing. A Z height and an R angle are what the commands say, not a measurement. No software stop is known to reach a head Z lift, and the effect of `106r` on a lift is unproven: after a stop, a lift may finish its commanded move, and block 2 leaves nozzle 1 down until the operator raises it.
+- The E-stop is single-channel and needs a person. There is no external device monitoring (EDM) and no guard interlock. Racking (Y1 against Y2) is undetected.
+- Moves are made at the speed level the server has. The first run of each block should be at level 1 with a hand on the E-stop. The card's warn-notes and the confirm say so.
+
+**What this is not.** It is not a new safety function, and it does not read or change the stop path or the server's checks. Every command goes through the routes and refusals that were there before. The page adds refusals and adds nothing that bypasses one.
+
+**Tests.** `scripts/test_vcal_page.mjs` (Node 22, no network, 193 checks; 174 at the first commit, see the review entry below) runs the VCAL block in a vm with recording stubs for `api`, `serverFetch`, `waitUntilStopped`, `fetch` and the DOM. Among them:
+- a move outside the limits at step 17 is refused with no command and no confirm, and the Persian names step 17;
+- `waitUntilStopped` null, a disarm, STOP during a move, STOP between ops, ⏹, an ask cancelled, STOP at an ask, `data.error`, `run_busy`, a lamp refusal, a silent server, a closed session, a camera refusal and the camera service gone each end the run with one cancel and nothing after it;
+- a Z raise, a move and a lamp command each answered with `{}` (a plain-text 500), an answer with an error but no `armed`, a status read that is not the state, and one that says disarmed each end the run with nothing after, and no gantry move follows the failed Z raise;
+- re-plans over the limits, over the confirmed span, with an unconfirmed Z or R, and an insert over the limits or without renumbering are each refused before any of them runs;
+- the tip-grid run is driven by a simulator of `TipGridSession` (the ask, the jog, `start_moved` and the re-plan from the new start): the rest runs within the confirmed ±2 mm of the new start; two asks with a jog before each complete; a `start_moved` to another position, without its target, or on a measurement that was not a rejog each end the run;
+- the runner, a hand step and a second plan are refused before `begin`; not armed, gantry not enabled and no datum are each refused before `begin`, the last two with the line naming them; the confirm names the nozzles of unknown height; a negative Z depth is refused before the confirm;
+- the runner and a hand step refuse during a run with their toast and never enter `prepareRun` or `handStepOnce` (with a positive control that they do when no plan runs);
+- each of the 17 routines refuses during a run and sends nothing; in the booted page a plan clicked during a park is refused, naming the park; «فعال کن» and the bridge button refuse beside a routine; every routine code has a Persian name, and nothing in the page calls a routine's body except through `pageMotion()`;
+- a finish that times out: a record activated meanwhile is named and no scale is posted until the operator's click and confirm; nothing new active, or `/cal/active` unreadable, are each said;
+- a bridge answered with something that is not the server's state says so;
+- block 2's button and warn-note follow the half-span field;
+- the bridges post at activation, after «فعال کن», and at boot only where the server's scale is null;
+- the poll, the runner and the wizards are guarded during a run;
+- every button that leads to `vcalRun` carries `data-motion` and sits beside a `.warn-note` that states every residual;
+- `VISION_FA` covers every reason in `vision_session.REASONS`, and a hostile string in any detail field comes out escaped in every message.
+
+26 mutants of the page (scratchpad `mut-c5-fix/`, each removing or loosening one of the checks above, or one of the guards) are each caught by these tests. `scripts/test_page_stop.mjs` still passes. Both run under `scripts/run_ps_tests.ps1`. Not run in a browser and not run on the machine.
+
+**Not built.** Plan §6's head-board wait for R (`r_ms_per_step`, 0.3) is not a field of this card. No C5 session takes it: `vision_session` has no such parameter, and neither of its C5 plans (the plate, the tip grid) emits an R command. It belongs to the axes kind of commit C6. A field that changed nothing would read as a setting that does.
+
+## 2026-10-20 (0201 plan, commit C5, review) — a move must end where it was sent; the head reset and the all-Z-up join the page's routines; a stale active record and an unconfirmed lamp are refused
+
+**What the review changed**, in `webui/index.html`, and in `vision_session.py` for its docstrings only.
+- **A move must end where it was sent.** After `waitUntilStopped` returns, the page compares the status X and Y with the move's target. A difference of more than 0.01 mm (`VCAL_REACH_TOL_MM`, the tolerance of `vision_session`'s own pose check), or a status without numbers, ends the run with `move_not_reached`, and nothing more is sent. Before this, a status read from before the controller started the move could let the next op run from the old point.
+- **A re-plan may not switch on a lamp the confirm did not list.** It is refused as `unconfirmed_light`, as an unconfirmed Z or R already was. Before this, a re-plan was held to the confirmed Z and R commands and to the envelope, but not to the lamps.
+- **The head reset and the all-Z-up are routines of this page.** `zHomeBoard` (the head reset: the parameters and `101w`, which moves the Z lifts) and `allZUpMaster` (the twelve Z commands behind «▲ همهٔ نازل‌ها بالا») now run through `pageMotion()`, and the all-Z-up button carries `data-motion`. Neither was guarded at the first commit. The page now has 19 routines.
+- **The active record is read again where it matters.** After a finish, an activation and a bridge click, the page asks `/cal/active` afresh instead of sharing a request already in flight. Only the last request issued sets `VCAL.active`, so a slower answer to an older request cannot replace a newer one. Before this, a load that was in flight before a finish could decide which record's matrix the bridge posted.
+- **An ask that waits off the calibration tab says so.** A toast says that the plan waits for «ادامه» or «لغو» on that tab and sends no motion until then. The toast hides after 7 s. The page sets no timeout on an ask.
+- **Tests for paths that already existed.** The |det| ≥ 1 rule of the bridge (sign free, as the server's), the boot that posts no bridge where the gantry configuration is absent, the escaping of the server's refusal text, the R bound (100000 accepted, 100001 refused, through `vcalValidatePlan`), and STOP during a wait op were in the code at the first commit with no test of their effect. They are tested now.
+- **Python docstrings.** `plan_plate` and `plan_tip_grid` now state in full the two residuals they left out: no controller or drive enforces a travel limit, and no software stop is proven to reach a head Z lift (the effect of `106r` on a lift is unproven). `scripts/test_vision_core.py` checks six residual sentences in both docstrings, after whitespace is folded.
+
+**Corrections to the 2026-10-20 (0201 plan, commit C5) entry above.** It counted 17 routines; there are 19, and it listed the head's Z home among the single commands left out, which was wrong: the head reset is a routine. It said a re-plan is held to the confirmed Z and R commands and the envelope; it is held to the lamps too. Its test count was 174; it is 193 (updated in place there, with a note). Its residuals are unchanged.
+
+**⚠ Residuals, as built.** They hold for every move, plan and routine on this page.
+- The E-stop is single-channel and needs a person. There is no external device monitoring (EDM) and no guard interlock. Racking (Y1 against Y2) is undetected.
+- No controller or drive enforces a travel limit. The soft limits are checked in this page and in the PowerShell host only, relative to this session's datum.
+- The vendor boards acknowledge nothing. A Z height and an R angle are what the commands say. No software stop is proven to reach a head Z lift, and the effect of `106r` on a lift is unproven.
+- The reach check reads the controller's reported position, rounded to 1 µm, and nothing measures the gantry a second time. A controller that reported the target while the gantry was elsewhere would pass the check.
+- STOP is still the software stop, and the E-stop is still the only stop known to reach all three controllers. The page does not block the jog or the single commands during a run, and the routine guard orders this page's own loops only.
+- A plan that waits at an ask has no timeout. The page sends no motion while it waits, but the operator's jog still moves the gantry, and the routines and other plans stay refused until «ادامه» or «لغو» is pressed on the calibration tab.
+
+**Not verified.** Nothing was run on the machine or against a camera, and the page was not run in a browser. Windows PowerShell 5.1 was not run. Python 3.8 was only compile-checked, since its OpenCV and NumPy are not installed here.
+
+**Mutants.** Sixteen new mutants of the page, one per fix or guard above (scratchpad `c5-mut/mutate.mjs`), are each caught by `scripts/test_vcal_page.mjs`, and the new test file fails on the page at HEAD. The 26 mutants of the first commit (scratchpad `mut-c5-fix/`) were run again on this page and are each still caught.
+
+## 2026-10-20 (0201 plan, commit C6) — block 3 lowers each nozzle in turn over the bottom camera, turns it, and writes the offsets it finds to the nozzle file
+
+**What changed.** The camera service has a third session kind, `axes` (`vision_session.plan_axes` and `AxesSession`), and the calibration card has block 3, `#vcalB3` in `webui/index.html`. The page runs it like blocks 1 and 2: one plan from `/api/v2/session/begin`, one confirm, then the server routes that already existed (`/api/moveto`, `/api/head/z-to`, `/api/head/r`, `/api/camera/light`). The one thing it does that blocks 1 and 2 do not is to **write**: an `ok` result goes into `nozzle-calibration.json` through `/api/calibration/apply-offsets` (section 23b of `webui-server.ps1`, unchanged). The plan:
+- turns the lower lamp on. Every nozzle the status believes down is raised first and waited for, except nozzle 1 when it is in the run.
+- measures nozzle 1 first, where the gantry stands and at the depth the operator set by hand (`z_ref`, its commanded Z). It is refused (`ref_focus_not_set`) when no head reset has homed the nozzles, when nozzle 1 is not down, or when it is too shallow for the sweep. It is also refused (`nozzle_unhomed`, `reference`) when nozzle 1 is one the last reset did not home.
+- puts every other nozzle at `G − (seed_n − seed_1)`. The seeds are the offsets in the nozzle file the page sends. A nozzle with no offset there is refused (`nozzle_no_offset`), so no station is guessed. `G` is the start until nozzle 1's axis (`g_1*`) is measured. After that the later stations follow `g_1*`, but only by up to 2.0 mm per axis. The page asks for 2.0 mm and refuses a session that answers with any other figure.
+- runs the same sequence for each nozzle:
+  1. the gantry move, made with every nozzle up;
+  2. Z down to `z_ref`;
+  3. a measurement that finds the tip;
+  4. a focus sweep from `z_ref − 1.0` to `z_ref + 0.5` mm in 0.25 mm steps. It never goes deeper than `z_ref` plus the window, and a window over 1.0 mm is refused;
+  5. Z to the sharpest depth, never deeper than the sweep went;
+  6. eight views of the tip, with R turned 7 × +800 steps between them;
+  7. R turned −5600 (net 0) and a closure view;
+  8. Z to 0.
+- waits, before every gantry move, until every nozzle is up and for 300 ms + `z_ms_per_mm` per mm after the raise. Plan §5.1 asked for this only before moves longer than 2 mm.
+- skips a listed nozzle that the last reset did not home. It is never lowered.
+- raises a nozzle whose sharpest view is at either end of the sweep, sets it aside (`focus_not_found`) and goes on with the next one.
+- ends the run (`z_not_moved`) on a sweep whose sharpness hardly changes, because the head board did not move Z.
+- asks when a tip is not in the image where expected. The operator jogs it into view and presses «ادامه». A tip lost later in the run ends the run.
+
+**What the page checks before anything runs, and again on every re-plan.** It applies the checks of blocks 1 and 2: the soft limits, the fields, `GET /session/<id>` before each motion op, and every way a run ends. Block 3 adds its own twins of what `plan_axes` promises:
+- at every gantry move every nozzle is up, judged from the heights the status reports and the commands since (`down_at_move`);
+- the waits since the last raise cover 300 ms + 100 ms per mm, the least the form allows (`raise_not_waited`);
+- every nozzle's R commands add up to 0 (`r_net`);
+- the session uses the 2.0 mm that the page asked for (`recentre_mm`).
+
+A re-plan has two further limits:
+- a gantry stop must be within 2.0 mm per axis of a stop the confirm listed;
+- a Z that the confirm did not list must lie between 0 and the deepest depth the confirm sent **that** nozzle to, which is where the sweep's focus goes.
+
+R commands stay exact. Each failure ends the run before any of the new plan is sent.
+
+**The writer.** For an `ok` verdict the camera service activates the record. The page then writes it without a further confirm, as the one confirm said it would:
+1. It reads the record back from `GET /api/v2/cal/record/<id>`. It uses the record only if it still hashes to its id and is the record that was asked for.
+2. It checks the proposal field by field (`vcalOffsetsBody`): the `nozzle_1` frame, nozzle 1 at exactly 0, 0, finite numbers within 1000 mm, nozzles 1..12, and a whole, non-negative `focus_z_steps`.
+3. It POSTs `{record_id, offset_frame: "nozzle_1", datum_id, bottom_camera_center: g_1*, nozzles: {n: offset, focus_z_steps, wobble_um, wobble_phase_deg}}` to `/api/calibration/apply-offsets`, once.
+4. It reads the file back (`loadCalibrationData`).
+
+A `warn` result is written only after «ثبت آفست‌ها در فایل نازل‌ها» and a confirm. That confirm names the nozzles, the centre, the focus consequence and a datum that changed since. The click then activates the record and writes it. The click is refused:
+- while a plan runs;
+- while one of this page's motion routines runs (move-to-bottom-cam reads these offsets);
+- while another write is in flight.
+
+A `fail` result is never written. A run without nozzle 1 writes nothing (`reference_nozzle_missing`). A refused write, an answer that is not the server's, or a record the camera service could not be asked for writes nothing, says so, and offers the same button again. A record that no longer verifies, or whose proposal fails a check, writes nothing, and no button is offered for it.
+
+**What a write changes on the machine.**
+- `bottom_camera_center` becomes `g_1*`. Move-to-bottom-cam aims every nozzle from it.
+- Each nozzle written with `focus_z_steps` becomes `calibrated`. From then on, **move-to-bottom-cam lowers it to that depth on its own**. Before, only nozzles marked calibrated by hand were lowered, so after a B3 run more nozzles are.
+- The old wizard (step 1 imprint → `top_link`; step 2b and the hand «ذخیره» for nozzle 1 → the centre; nozzle n → centre − its position) was already in this frame (e19cbcf) and is unchanged. It is now tested.
+
+**⚠ Residuals, as built.**
+- **A nozzle is lowered before its tip is seen.** Each later nozzle goes down to `z_ref` at a station computed from the nozzle file's offsets. If that offset is far wrong, it goes down beside the bottom camera, onto whatever is there. Nothing checks the seed before the Z-down. The confirm and the warn-note say so.
+- **The jog at an ask is made with that nozzle down** at nozzle 1's hand-set depth. Nothing sees the jog. The E-stop is the only stop.
+- **The page's down-at-move and raise-wait checks are on beliefs.** The head board acknowledges nothing. A raise that was sent counts as done after its wait. A nozzle the last reset did not home counts as unknown, not as down: the confirm names it, and nothing can raise it.
+- **R is commanded with no feedback.** "Net 0" is a sum of commands. A lost step leaves the nozzle's angle off without any sign.
+- **A run that ends part-way leaves the nozzle being measured down.** That covers `z_not_moved`, a tip lost, STOP, ⏹, a refusal or the camera service gone. There is no recovery raise, as in blocks 1 and 2.
+- **A run that ends part-way leaves R where it was last sent.** R is left at the last angle sent, up to 7 × 800 steps from zero. No R return is sent, and nothing moves R back. The return to net zero (−7 × steps) is sent after the eighth view and before the closure view, so a run that ends before it has R at its last angle, and the run's end is not a return to the start.
+- **The Z depths are in mm of a scale nobody has measured.** Every depth in B3 (`z_ref`, the sweep, the focus) is in mm from `z_pulses_per_mm` of the status. Without that value the plan is refused (`z_scale_unknown`), and the plate and tip-grid raises, which had assumed 100 pulses/mm, are refused the same way. The server always sends the value: when the head configuration does not hold it, `webui-server.ps1` uses **100.0** (line 1714, read at line 1866). That number is read from the configuration and checked by nothing - it is the open Z-lift scale item in the project brief - so a wrong scale puts each depth at some other height than its number says.
+- **The turn floor is a decision.** A tip counts as turned only when its views describe a circle and move at least `AXES_TURN_FLOOR_UM` = 3 µm (`_turned`). The camera's tip-centre noise is measured nowhere on this machine. In a scratch run on the rig's bottom-camera geometry (200 trials of 8 views of a still tip, not committed) the spread was 0.34 µm median and 0.53 µm at most. So a real runout under 3 µm reads as not turned, exactly as a dead R does. Nobody has chosen the floor against the real camera.
+- **The automatic write makes later motion automatic.** After it, move-to-bottom-cam lowers the written nozzles to the measured focus by itself, open loop: Z is a belief, and no software stop is known to reach a Z lift. The new `bottom_camera_center` is relative to this session's datum. A later Home that does not land in exactly the same place shifts it for every nozzle. The warn click's confirm says when the datum has changed. The automatic write is made in the same session, so it does not.
+- The thresholds behind the skips and aborts are decisions, not measurements: a flat sweep is under 5 % change, a settled sharpness is within 3 %, the window is at most 1.0 mm and the stations may follow by at most 2.0 mm.
+- As for blocks 1 and 2, and for every move here:
+  - the E-stop is single-channel and needs a person;
+  - there is no external device monitoring (EDM) and no guard interlock;
+  - no controller or drive enforces a travel limit, and the soft limits are host-only and relative to this session's datum;
+  - racking (Y1 against Y2) is undetected;
+  - the vendor boards acknowledge nothing;
+  - the effect of `106r` on a Z lift is unproven.
+
+**What this is not.** It is not a new safety function. It changes nothing in the stop path, in the server's checks or in `apply-offsets`. It adds a writer of the nozzle file and the refusals listed above.
+
+**Tests.**
+- `scripts/test_vision_core.py` (pure): `plan_axes` covers the lamp and raise first, Z up and waited for before every move, net R 0, every nozzle up at the end, no Z deeper than `z_ref` + the window, the sweep, the skip of an unhomed nozzle, the run without nozzle 1, the stations from the seeds, and the refusals. Also tested: `nozzle_axis` through a mirrored map, and `propose_offsets` (nozzle_1 frame, a skipped nozzle, no nozzle 1). The docstrings of `plan_axes`, `axes_nozzle_ops`, `AxesSession` (and its `on_measure_failure`, the jog) and `propose_offsets` each name every standing residual, checked word by word.
+- `scripts/test_camera_v2.py` (FakeRig, real HTTP on loopback): B3 end to end. It covers:
+  - the axes, runouts and foci recovered;
+  - the proposal equal to the truth in the nozzle_1 frame;
+  - every nozzle up before every move, net R 0 and nothing deeper than the window, on the rig;
+  - the ask with a jog;
+  - `focus_not_found`, the run without nozzle 1, `z_not_moved` on a rig that ignores Z, and the refusals before begin.
+- `scripts/test_vcal_page.mjs` (311 checks, after the review entry below) runs the page against a twin of `AxesSession`. Each comment above the block-3 functions that move the machine or write the nozzle file (`vcalEnvelope`, `vcalCheckEnvelope`, `vcalAxesMoveCheck`, `vcalAxesAfterFinish`, `vcalAxesWrite`, `vcalApplyOffsets`, `vcalAxesAccept`) is checked for every standing residual. The twin's plan, re-planned tail, followed stations, `axes_params` and `propose_offsets` are checked op for op against this checkout's Python when an interpreter is at hand. The checks include:
+  - an `ok` verdict POSTs apply-offsets exactly once, after the record is read back, with `offset_frame` `nozzle_1`, nozzle 1 at 0, 0 and the centre `g_1*`, then reads the file back;
+  - a `warn` verdict POSTs nothing until the click. A declined confirm posts nothing. The click activates and then writes once;
+  - a fail, a run without nozzle 1, an unactivated ok, an unverified or mismatched record, and a proposal with nozzle 1 off 0 each write nothing. A refused or silent write offers the retry;
+  - 20 malformed proposals are refused by `vcalOffsetsBody`;
+  - for the commands the page actually sent: at every gantry move every nozzle was up and waited for, each nozzle went down only at its station, and R was turned only at focus, net 0;
+  - a plan or re-plan with a nozzle down at a move, a raise not waited for, turns that do not sum to 0, a focus deeper than the sweep, a Z for a nozzle never confirmed, stations followed by 2.5 mm, or another `recentre_mm` is refused, with nothing of it sent;
+  - `z_not_moved` and «لغو» at the ask each end the run, naming the nozzle that may be down;
+  - the old wizard and the hand calibration write in the nozzle_1 frame (imprint → `top_link` only; nozzle 1 → the centre, its own offset left at 0, 0).
+- An earlier count of seven page mutants in this entry was not re-verified on 2026-10-20 and is not relied on; the page faults actually planted and caught are in the next bullet. None of this was run in a browser or on the machine.
+- **Predates the review entry below, and not repeated.** The next bullet was run before the review changed `plan_axes`, `AxesSession`, `nozzle_axis`, `_expected_px` and the page's writer. It says nothing about the code as it now stands.
+- Checked again on 2026-10-20 against scratch copies, never the worktree: five planted faults in `plan_axes` (no Z raised before a move, a sweep one step past the window, the sign of d_n flipped, an unhomed nozzle not skipped, R not netting 0), four in the page's writer (a warn written without the click, an ok written twice, a click written without its confirm, nozzle 1 not required at 0, 0) and two in `AxesSession` (`z_not_moved` and `focus_not_found` disabled) were each caught by the suite that covers it.
+- `scripts/test_calibration_file.ps1` checks that the comments above `/api/calibration/apply-offsets` and `/api/calibration/move-to-bottom-cam` name the standing residuals; a `106r` dropped from either one fails it.
+
+**Not built.** The canvas of blocks 1 and 2 has no counterpart in block 3. Its stops are a handful of stations, and the table of old and new values is what the operator reads.
+
+## 2026-10-20 (0201 plan, commit C6, review) — no Z depth is planned at an assumed 100 pulses/mm; a tip that does not turn is not measured as centred; R's residual is stated
+
+**What changed.**
+- **The Z scale is never assumed in the planners.** `plan_axes`, `_raise_ops` and the tip grid refuse with `z_scale_unknown` (409) when the status has no positive `z_cfg.z_pulses_per_mm` (missing, zero, negative, a string, a boolean, not finite). Before, they used `or 100.0`: `_raise_ops` (committed at C5) raised before every plate and tip-grid move on that guess, and `TipGridSession` (C5) converted its Z with it. Nothing is sent when refused. A plan with every nozzle up needs no scale, so no run is refused for lacking one when nothing is down.
+- **A tip is turned only when it is seen to turn.** `nozzle_axis` reports `tip_spread_um`, the largest distance of a view from the mean of the views. `_turned` needs a circle (fit `circle`, not `mean`) and a spread of at least `AXES_TURN_FLOOR_UM` = 3 µm. Otherwise nozzle 1 ends the run (`r_not_turned`, an abort), with R back at net 0 and nozzle 1 left down, and the gantry is not sent to any other station. Any other nozzle is skipped with `r_not_turned`, its planned Z-up still runs, and it gets no offset. The verdict then has an `r_turned_<n>` check for each such nozzle, which fails, so the run is `fail` and the page writes nothing from it. `propose_offsets` leaves out a nozzle whose fit is `mean`, and proposes nothing when nozzle 1's fit is `mean`. A still tip therefore never writes a runout of 0 µm with an axis at the tip.
+- **The later stations' expected pixel.** `AxesSession._expected_px` moves the first measured tip's pixel by J for the gantry's move from that tip's own G (the G of its station plus its seed relative to nozzle 1). It was wrong when the reference was not nozzle 1: a run of nozzles 3 and 4 looked J × their seed difference away from where the tip was. It changes where a tip is searched and when the ask step is raised; it moves nothing.
+- **The page.** `vcalAxesAccept` names a record id that is not a nozzle_axes record instead of returning without a word, and refuses a second press while one write is in flight (`VCAL.offsetsBusy`, cleared in `finally`). The B3 finish summary names the nozzles whose R did not turn. `VISION_FA.r_not_turned` says for block 3 whether nozzle 1 stopped the run or the nozzle is set aside. The `nozzle_no_offset` remedy points at the nozzle wizard (nozzle 1 centred and the camera's place recorded, then the nozzle), and says the factory value is not measured and not used.
+- **The wording of R's residual** in `plan_axes`, `AxesSession` and the B3 warn-note: a run that ends part-way leaves R at the last angle sent, with no R return.
+
+**Residuals, as built.**
+- **The Z scale is the server's default when the file omits it**, 100.0 (`webui-server.ps1` line 1714). The planners refuse only when the status does not carry a positive value; this server always carries one. Every B3, plate and tip-grid depth stays in mm of a scale this project has not measured.
+- **The turn floor is a decision, not a measurement** (see the C6 entry above). A real runout under 3 µm, and a dead R, read the same way and are both set aside or ended.
+- **R is left where the run stopped.** Its last angle is kept on any part-way end, and nothing moves it back. A nozzle the run leaves down stays down until the operator raises it.
+- **The later stations still come from the nozzle file's seeds.** A seed far wrong puts a nozzle down beside the bottom camera before its tip is seen (C6 entry). Nothing here checks the seed.
+- As for every move here:
+  - the E-stop is single-channel and needs a person;
+  - there is no external device monitoring (EDM) and no guard interlock;
+  - no controller or drive enforces a travel limit, and the soft limits are host-only and relative to this session's datum;
+  - racking (Y1 against Y2) is undetected;
+  - the vendor boards acknowledge nothing, so every Z height and R angle is what was sent;
+  - the effect of `106r` on a Z lift is unproven.
+
+**What this is not.** It is not a new safety function. The stop path, the server's checks and `apply-offsets` are unchanged. The Z-scale refusal and the turn check refuse some runs earlier than before, and they do not stop a machine that is already moving.
+
+**Tests** (all pass under python3 3.13 and OpenCV 4.10, the page under node, and the full `scripts/run_ps_tests.ps1` under pwsh 7):
+- `scripts/test_vision_core.py`, 130 checks: the Z-scale refusals (seven bad values, and a scale of 250 per mm giving 2.4 mm); `_raise_ops` with and without a scale; the `_turned` truth table, the 3 µm boundary included; a still tip (fit `mean`, spread 0) and an 18 µm runout (spread 18 µm); `propose_offsets` leaving out a mean nozzle and proposing nothing for a mean nozzle 1; `_expected_px` with a reference that is not nozzle 1; the words on R's residual in the docstrings of `plan_axes` and `AxesSession`.
+- `scripts/test_camera_v2.py`, 196 checks, on the FakeRig over HTTP: `beyond_limit`, where the shift equals the rig's truth and nozzle 3 is still found; `r_not_turned` on nozzle 1 (nothing stored, R at net 0, nozzle 1 down, no move to nozzle 3); `r_not_turned` on nozzle 3 (skipped, verdict `fail` on `r_turned_3`, nothing activated); `not_settled` on a swinging sharpness, with the page's cancel ending the session; `_sharp_spread`; the tip-radius guard; begin refused with `z_scale_unknown` for axes, the tip grid and the plate.
+- `scripts/test_vcal_page.mjs`, 311 checks: the two-press guard (one confirm, one POST, the flag clear after either path); the refused id line; the B3 table and summary for a nozzle set aside on `r_not_turned`; `VISION_FA.z_scale_unknown`, `r_not_turned` (block 3 for nozzle 1 and for another nozzle, and the old text without block 3's fields) and `nozzle_no_offset`.
+- `scripts/test_calibration_file.ps1`: the comments above `apply-offsets` and `move-to-bottom-cam` still name every standing residual (checked, not changed).
+- The full PowerShell and page suite: 16 suites, all pass.
+
+**Not verified.** Nothing ran in a browser or on the machine. The 3 µm floor and the Z scale are not measured against the real camera or the head. Windows PowerShell 5.1 was not run. The mutant results in the C6 entry above predate this review and are not claimed for this code.
+
+## 2026-10-21 (step 9) — supervision runs from the main-loop tick, /api/status is answered from a snapshot, the state file is written atomically, and a board that restarts or a gantry stream that goes silent is refused or shown (open for hamed)
+
+**What changed.**
+- **Supervision runs from the main-loop tick, not from a page request.** `Invoke-MachineTick` runs four steps, each in
+  its own `try`: `Update-BoardReports`, `Update-HeadPing`, `Update-BoardLiveness` and `Invoke-Supervision`. A step that
+  throws is recorded as a `server.exception` with route `tick` (`Write-TickFault`), at most once a minute per step (rate
+  key `tick.fault:<step>`), and the others still run. None of the four waits.
+- **`Invoke-Supervision` checks the gantry while it is live** (armed, a datum set, or the gantry enabled). While the
+  gantry is enabled and the ZMC connected, it runs `Test-GantryHealth` every 250 ms and `Sync-Hardware-State` at least
+  once a second. `Test-GantryHealth` is the health check moved out of the sync: Y2 still linked (`LINK_AXIS(2)`),
+  `Test-EncoderLimits`, and `AXISSTATUS` of axes 0 to 2 against `$axisAlarmMask`. A failure goes through
+  `Enter-SafeState`, which stops the machine and disarms it. A `LINK_AXIS(2)` that gets no answer goes to the full
+  sync instead, so the existing `zmc_not_answering` path runs unchanged.
+- **With a datum set and the machine disarmed, the full sync runs too.** It sends no board frame. Its only ZMC writes
+  are the Y2 relink that `Lock-Gantry` sends when the link is down, which the status poll sent at HEAD (decision 1).
+- **`/api/status` is answered from the snapshot.** The route runs the full sync first only when the last full sync is
+  1 s old or older. Otherwise it answers the state that sync left, with `snapshot_age_ms` saying how old that is. A
+  fresh snapshot costs no ZMC call and writes no file. The page can therefore show a state up to 1 s old; the tick, not
+  the poll, is what stops the machine.
+- **The state file is written atomically.** `Write-JsonAtomic` writes a temp file beside `machine-state.json` (UTF-8
+  with a byte-order mark). The temp file is opened `WriteThrough` and flushed; where the runtime has
+  `FileStream.Flush(bool)`, it is also flushed to disk, and that overload is looked for at run time rather than assumed.
+  The file is then replaced with `File.Replace` (keeping the previous one as `machine-state.json.bak` when asked), or
+  moved into place when there is none. A swap that meets an `IOException` is tried again, four times in all, 50 ms apart.
+  `Save-MachineState` writes only when the content has changed or 30 s have passed. A failed write is journalled as
+  `state.write_failed` (at most once a minute), the previous file stays, and the next sync tries again. A leftover temp
+  file is not read.
+- **Board restarts.** A `link_up` from the head or the gantry board, outside that board's init window (from its first
+  frame to its last, and 5 s after the last), sets `head_needs_reset` or `gantry_board_restarted`. This applies once that
+  board has been initialised this session. The window opens in `Invoke-HeadInit` before its first parameter frame, and
+  in the gantry-board init route. A `link_up` that arrived before the start of the init that last succeeded for that
+  board is not a restart (decision 9). A head reset counts as succeeded when `Invoke-HeadInit` returns ok: at least one
+  nozzle reported home, or the head's `P` came (decision 8).
+- **Refusals, nothing sent.** While `head_needs_reset` is set, the head commands refuse with `head_rebooted`, before the
+  ping check. The bottom-camera route refuses the same way for a calibrated nozzle, before its first gantry move, and
+  `Move-NozzleZ` refuses any move of one or more steps, for every caller. While `gantry_board_restarted` is set, the feeder advance, conveyor, clamp,
+  rail and pump ON refuse with `gantry_board_restarted`. The pump OFF, both init routes and every stop are not refused.
+  The head reset and the gantry-board init are the cure, so they are not gated.
+- **Liveness facts shown.** `Update-BoardLiveness` sets `gantry_stream_silent` when the gantry's position stream
+  (`x,X,Y,s`) has been silent for more than 1 s since it was first heard. It builds `board_alerts` for the page:
+  `port_unbound` (UDP 6666 not bound), `gantry_silent`, `head_restarted` and `gantry_restarted`. A silence is not a
+  refusal: the gantry's position on the page stops updating, and nothing else changes.
+- **The head ping is kept by the tick.** `Update-HeadPing` sends one asynchronous ping to the head every 2 s and reads it
+  at a later pass. A success is trusted for 5 s after it was sent. A ping not finished 5 s after it was sent counts as
+  "no answer". `Get-HeadBoardProblem` uses that answer, and pings synchronously only when no answer was read in the last
+  2.5 s.
+- **Journal.** `board.restarted` (at most one per board every 10 s), `board.stream_silent` and `board.stream_resumed`
+  (one per change, the change held until it is written), and `state.write_failed`. `CLASSIFIER_VERSION` is 9.
+  `docs/JOURNAL.md` names each of them, and a tick step that throws is a `server.exception` with route `tick`.
+
+**Why.** A board that restarts loses its parameter set (`docs/udp-protocol.md` §10.37, the ok-handshake push), and until
+now nothing said so. A stop for an axis alarm or a lost Y2 link waited for the page to poll. `/api/status` cost nine ZMC
+round trips on every poll, and the state file was rewritten in place. This step moves the supervision to the tick,
+answers the status poll from a snapshot at most a second old, writes the state file so that an interrupted write leaves
+the previous file, and refuses the commands that a restarted board would ignore.
+
+**What did not change, on purpose.**
+- hamed's ZMC decisions stand as committed. Losing the ZMC while armed still stops and disarms at the next sync, under
+  `gantry.zmc_lost_stops` (default true, commit 41ec6e6). The ZMC program restart is watched while armed or with a datum
+  (commit fdeb9dc). The plan's text said only `Try-ConnectZmc` while disarmed; keeping fdeb9dc needed the full sync with
+  a datum set. See *Decisions for hamed*, 1 and 6.
+- The stop core sends the same frames in the same order.
+- The state loader reads the same fields as before. `armed` and `gantry_enabled` are not read from the file.
+- Nothing about the E-stop, the vendor boards' protocol or the Z log changed.
+
+### Residuals, as built
+- ⚠ **The E-stop is single-channel and needs a person.** Nothing stops this machine automatically except software that may
+  itself have failed. The supervision added here is software too.
+- ⚠ **There is no external device monitoring (EDM), no guard interlock, and no travel limit enforced by a controller or a
+  drive.** The soft limits live only in this host.
+- ⚠ **Racking (Y1 against Y2) is undetected.** `LINK_AXIS(2)` shows the Y2 link is still in place. It does not show that
+  the two motors are in step.
+- ⚠ **The vendor boards acknowledge nothing.** `ok`, `OK`, `P` and `p` do not prove a move or a parameter set.
+- ⚠ **Whether a board repeats `ok` or `OK` after connect is not established.** `docs/udp-protocol.md` §10.38 says they
+  arrive unprompted at connect. It does not say whether a board repeats them later. This step reads a repeat outside an
+  init window as a restart. If the boards do repeat them, each repeat refuses the gantry or head motion until the init or
+  the reset succeeds: the machine stops being able to move, and does not move blind. The tests cannot settle this. It
+  needs one listen on the machine, with nothing sent.
+- ⚠ **A restart is detected only when the board announces itself on UDP 6666.** A board that restarts without a `link_up`
+  is not detected.
+- ⚠ **Supervision runs between requests, not during a busy wait.** Homing, park, the bottom-camera move and the purge do
+  not return to the main loop, so no supervision pass runs until they end. `scripts/test_supervision.ps1` confirms from
+  the code that the homing cycle does not run the tick. This is as it was before this step, when the status poll was the
+  only supervision and was not answered during these waits either.
+- ⚠ **Reachability of the head is a ping.** A ping that left this PC and came back says the board's network stack
+  answers. It says nothing about its lifts, and it is trusted for 5 s after the last answer, as before.
+- ⚠ **The effect of `106r` on a Z lift is unproven.** No software stop is known to reach the head board's Z lifts or
+  rotations.
+- ⚠ **The state file's swap can be refused by a reader that holds the file.** `journal_service.py` opens
+  `machine-state.json` with `open(path, "rb")`, which on Windows does not share delete. A `File.Replace` that meets that
+  hold fails with a sharing violation. The server tries four times, 50 ms apart; past that the previous file stays and
+  `state.write_failed` is journalled. Whether this happens on the machine PC is not measured. The reader's own handling
+  of a held file (count it, read again at the next tick) is unchanged. Letting the reader share delete is a separate
+  change, not made here.
+- ⚠ **Neither write-through path is verified on the machine PC.** Where the runtime has `FileStream.Flush(bool)`, the
+  temp file is flushed to disk; where it has not, only `WriteThrough` applies. Which of the two Windows PowerShell 5.1
+  (.NET Framework) has is not established, and the probe is not run there.
+- ⚠ **Nothing here has run on the machine or under Windows PowerShell 5.1.**
+
+### Decisions for hamed (not taken here)
+1. **The datum keeps the full sync while disarmed.** The plan said only `Try-ConnectZmc` while disarmed. Keeping `fdeb9dc`
+   (the ZMC restart is watched while armed or with a datum) needs the full sync whenever a datum is set. That is the
+   deviation from the plan's text, and it is kept. The sync sends no board frame in that case (see What changed).
+2. **The pump OFF is never refused**, and nor are the init routes or the stops. A refusal on the stop's direction would be
+   a stop that can be refused.
+3. **The 5 s grace after an init window** (`boardInitGraceMs`) is a number chosen here. It is not in the plan or the
+   vendor's software. A board that announces itself late could be read as a restart, or a real restart missed inside the
+   grace. Check it on the machine.
+4. **A restart flag is set whether or not its journal row is written.** Rows are rate-limited to one per board per 10 s,
+   and the held count goes in the next row. The flag is what refuses commands, so it is not rate-limited.
+5. **`Test-RunActive` is never set.** The 100 ms cadence it selects for a production run is therefore not in use: the
+   health check runs every 250 ms during a run too. Set the flag when the run is built, or remove the branch.
+6. **`Sync-Hardware-State` still calls `Try-ConnectZmc` while armed**, when the ZMC is gone and `zmc_lost_stops` is false.
+   The plan said this call is never made while armed. It was made at HEAD on every status poll, so it is not new. What is
+   new is that the tick now reaches it, at most once every 10 s (the throttle), including while armed, and it can hold the
+   tick for the 300 ms ping and `ZMC_OpenEth`'s wait. It is kept: for a machine that `zmc_lost_stops` false leaves armed,
+   it is the only way back to the ZMC. Not decided here.
+7. **The `ok`/`OK` repeat question** (above). Until one listen settles it, the restart rule stands as written.
+8. **A head reset with homing reports and no `P` is complete.** `Invoke-HeadInit` returns ok when at least one nozzle
+   reported home or the head's `P` came. `docs/udp-protocol.md` §10.38 calls `P` the end of a reset, so this is a reading
+   of it, not a fact. A reset that homed and was not followed by a `P` clears `head_needs_reset`. A reset with neither
+   leaves the flag set. Whether the head sends `P` after every reset is not established; check it on the machine.
+9. **A `link_up` that arrived before the init that cured a board is not a restart.** When an init or reset returns ok, its
+   start time is recorded for that board, and a board report whose arrival time (`mono_ms`) is earlier than that is
+   ignored. A report that arrives after the cure is judged as before. The rule stops an announcement made before a
+   successful reset from flagging the board again afterwards. The judgment is on arrival, not on when the report was read.
+
+### Found by the tests, and fixed
+Two faults in the server, found by `scripts/test_state_file.ps1` and fixed before this entry:
+- `Write-JsonAtomic` passed `$null` to `File.Replace` as the backup path. PowerShell passes `$null` to a .NET string as
+  `""`, and the replace threw. Its only caller passes `-Backup`, so the running server's state writes were not affected.
+  A later caller without `-Backup` would have been. It now passes a real null,
+  `[System.Management.Automation.Language.NullString]::Value` (section 4).
+- `Save-MachineState` compared JSON built in a hashtable's enumeration order, which can change with how the table was
+  filled. An unchanged state could compare unequal and be written again, and the test observed a write caused by a
+  change to `last_saved` alone. The keys are now inserted in sorted order (section 5). The test first passed on the broken
+  version, by luck of the hash order, so it now adds 30 keys and checks eight seeded orders.
+
+The harness `scripts/test_safe_state_output.ps1` failed on the new helpers that `Sync-Hardware-State` now calls. Its list of
+functions to load is updated (`Test-GantryHealth`, `Save-MachineState`, `Write-JsonAtomic`, `Test-JournalRate`). Its list of
+routines that must not emit is extended with `Invoke-Supervision`, `Update-BoardLiveness`, `Update-HeadPing` and
+`Invoke-MachineTick`, which reach `Enter-SafeState` through `Test-GantryHealth`. The server is unchanged by those edits.
+
+### Found in review, and fixed
+- The bottom-camera route (`/api/calibration/move-to-bottom-cam`) sent a Z move for a calibrated nozzle without the head
+  gate, so a head flagged `head_needs_reset` could be moved. It now refuses with `head_rebooted` before its first gantry
+  move, and `Move-NozzleZ` refuses any move of one or more steps, for every caller.
+- An exception inside `Invoke-HeadInit` left its init window open, so a head `OK` that arrived later could be read as no
+  restart. A `finally` now closes the window on every exit, a throw included.
+- A `link_up` that arrived before the start of the init that cured the board was judged as a restart. It is now ignored
+  (decision 9).
+- `Write-JsonAtomic` opened its temp file without `WriteThrough` and did not retry a swap that met a held file. It now
+  does both, and probes for `Flush(bool)` at run time.
+
+### Tests
+- `scripts/test_supervision.ps1`: 112 of 112 under pwsh 7.4.6.
+- `scripts/test_state_file.ps1`: 42 of 42 under pwsh 7.4.6.
+- Mutants of the server, each with one fix undone, were run from scratch copies passed as `-Server`; the repository file
+  was not changed. Each was caught: the `Move-NozzleZ` gate (`test_supervision.ps1`, 1 check failed), the bottom-camera
+  gate (4), the `finally` that closes the init window (4), the cured-before-init check (1), `WriteThrough` (1 in
+  `test_state_file.ps1`) and the swap retry (3 in `test_state_file.ps1`).
+- `scripts/test_safe_state_output.ps1`: all pass.
+- `scripts/run_ps_tests.ps1` under pwsh 7.4.6, under `flock`: 18 of 18 passed, 0 failed. That includes
+  `test_page_board_reports.mjs` and `test_page_stop.mjs`.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py` pass on python3 (3.13.16), on the `cv4env`
+  interpreter and on python3.8. The reclassify check pins `CLASSIFIER_VERSION` to 9.
+- Not exercised: `Invoke-HeadInit` runs under stubs in tests 17 to 19 (a throw, a cured board, a reset with no `P`), and
+  its window pairing is also checked statically (section 16). The real `Try-ConnectZmc` throttle (10 s, wall clock) is
+  stubbed. `Invoke-HeadPingNow`'s real datagram is stubbed. Sync's ping of 127.0.0.1 is real. Nothing ran under Windows
+  PowerShell 5.1 or on the machine PC, so `scripts/run_ps_tests.ps1` has not been run there, and the `Flush(bool)` path is
+  unverified on .NET Framework.
+
+## 2026-10-20 (step 10) — a STOP has a second door, on Port+1, that answers from a thread of its own and does not wait for the main thread (open for hamed)
+
+**What changed.**
+- **A second door for STOP.** The server listens on `localhost:(Port+1)` (8081, or 8086 after the 8085 fallback) in a
+  runspace of its own (`$stopSentinelWorker`, started by the top-level statements, never by a function). It serves
+  `POST /stop` and nothing else. An `Origin` other than `http://localhost:Port` or `http://127.0.0.1:Port` is answered 403
+  and sends nothing, and so is a `Sec-Fetch-Site` other than `same-origin`, `same-site` or `none`. One difference from the
+  main server's check (`Test-IsForbiddenRequest`): `same-site` is accepted here, as the plan specifies, where the main
+  server refuses it. That is harmless because a browser sends its page's `Origin` with a POST, and a page on another
+  localhost port has an `Origin` the origin check refuses. An accepted POST halts the feeder queue and sends `01<n>k` for
+  each queued feeder, `106r` to the head board, the closing frame `00<n+12>q` of each open blow pair, and `101n`, `102n`,
+  `106r` to the gantry board, each on a socket of the door's own. It then answers 202, and the answer says how many of those
+  frames did not leave this PC. It never calls `zmotion.dll` and never touches `$machineState`.
+- **The main thread carries the rest of the stop out.** `Invoke-SentinelStopIfRequested` runs the stop core under cause
+  `sentinel_stop`, so the stop core's board frames go again after the main thread's last command, and `RAPIDSTOP(2)` and
+  `WDOG=0` follow. It is called at the top of each pass of the main loop, before each queued request is served, in each tick,
+  and in `Test-StopRequested`. `Test-StopRequested` is what the production waits that check for a STOP are built on:
+  `Wait-IdleServingStop` (the park, the bottom-camera move, the move to the stop position and the homing searches),
+  `Wait-SlicesServingStop` (the purge's gap and blow time) and the head reset's loop. `Wait-AxesIdle` has no production caller;
+  the test drives it.
+- **Failures in the carry-out are recorded and do not stop the stop.** A queued state-changing request is refused first, as
+  one queued behind a STOP is (`Remove-QueuedBySentinelStop`). A failure there is recorded as `server.exception` with route
+  `/stop`, and the stop still runs. A failure that escapes the stop after its frames and its ZMC calls is recorded the same
+  way, and the STOP is marked handled. It is not retried (decision 6).
+- **The page sends the door a STOP beside `/api/stop`.** `emergencyStop` aborts the page's own requests, then POSTs
+  `stop_port/stop` (`no-cors`, `keepalive`, sent as a stop, so it is never aborted) and `/api/stop` together. When the
+  status says the door is not listening, only `/api/stop` goes, and the job log says so in Persian.
+- **The launcher's window-close step posts to the door** before its disarm, in a try of its own, so a failed POST cannot
+  skip the disarm.
+- **`/api/status` reports** `stop_port`, `sentinel_ok`, `sentinel_code`, `sentinel_refused` and `sentinel_refused_dropped`
+  (refusals the door could not keep for the tick). It reads only and makes no ZMC call.
+- **The journal** records the door's carry-out as `safe_state` with cause `sentinel_stop` (a cause the journal already had),
+  and as `stop.software` with `data.via` = `sentinel`, the door's frames first in `frames_sent`. Each refused POST is
+  `request.forbidden` with path `/stop`, at the rate limit of the other cross-origin refusals. The door keeps 64 refusals
+  for the tick and counts the rest.
+
+### ⚠ Residuals, as built
+- **Not a safety function.** The door sends the same frames the stop core sends, none of them is acknowledged, and the door
+  reaches the ZMC only through the main thread, a little later. On the test's clock, over four runs of the final test, the
+  first board frame of a warm door's STOP arrived 7 to 9 ms after the POST; in `Wait-AxesIdle`, RAPIDSTOP(2) followed the
+  POST by 57 to 59 ms, and the wait ended 360 to 362 ms after it (the 300 ms `WDOG=0` wait is inside that). One run of the
+  same wait before the review gave 22.5 ms, the phase of its 50 ms poll deciding where the figure falls.
+- **The window is not one poll.** Board frames and the 202 leave at once. `RAPIDSTOP(2)` and `WDOG=0` wait for the request
+  the main thread is serving, and the door is looked at again only when that request reaches a check: a wait's poll (every
+  10 ms in `Wait-IdleServingStop` and `Wait-SlicesServingStop`, every 50 ms in `Wait-AxesIdle`), a queue check between
+  requests, or the head reset's loop. Between checks a handler runs its own sequence, and two cases have no check between
+  their steps at all. (1) `Invoke-HeadInit` sends eight parameter frames (8 ms apart), twelve nozzle frames (5 ms apart) and
+  then `101w`, and only after those (about 125 ms of sleeps) checks for a STOP. A door STOP that lands there is followed on
+  the wire by those frames and the reset command, and the main thread's stop frames come after them. (2) A handler that
+  makes several ZMC calls with no check between them, each up to its 1000 ms timeout. The homing route's write-back of its
+  saved parameters (`Invoke-GantryHome`) is the case `Stop-HomingSearch` times at about 16 s when the ZMC has stopped
+  answering. Until step 12 refuses actuator commands while `requested > handled`, an actuator command served in these windows
+  still runs.
+- **Any process on this PC that can reach localhost can stop the machine through Port+1.** That is accepted, because a stop
+  is the harmless direction. It is a new entry point with no authentication. The origin and site checks stop a web page in
+  another tab; they do not stop a local program.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+- **If Port+1 is held by another program, the door is off and STOP goes by the main port only.** The door reports
+  `port_held` and tries again once a second. The page warns when it sends a STOP without a door.
+- **A press runs the full stop twice.** Both runs sent real frames. See decision 3.
+
+### Decisions for hamed (not taken here)
+1. **The date.** This entry is dated 2026-10-20 as the step's brief asks, though it was written on 2026-10-21, after the
+   step 9 entry. Change it if the date should be the day of the work.
+2. **The door's stop carries no fault 902.** `VIA_902` reads `api/stop` and `homing_watch_stop` only, so the press's own
+   `/api/stop` carries it. If only the door's STOP were served, the journal would show no 902 for that press.
+3. **A press runs the full stop twice, and the journal has two safe states.** The page's press sends the door a STOP and
+   `/api/stop`. The door's carry-out runs the stop core under `sentinel_stop`, and the queued `/api/stop` then runs it again
+   under `software_stop`: `RAPIDSTOP(2)`, the 300 ms `WDOG=0` wait, the Y2 relink (unless `WDOG=0` was slow), and both sets
+   of board frames all run twice. Measured with a ZMC stub that answers at once, the door's carry-out took 302 to 303 ms and
+   `/api/stop`'s own full stop took 305 to 308 ms, and `RAPIDSTOP(2)` was sent twice. The journal records both and merges
+   neither, because merging needs a rule for which request a door STOP belongs to. Answering a `/api/stop` that arrives with a
+   door STOP from the carry-out, with no second ZMC sequence, would save about 300 ms. That is hamed's call, not taken here.
+4. **The launcher's POST to Port+1** is kept with the disarm. Drop it and the close step is what it was before.
+5. **`not_started` when the door's senders do not load**, not a new code, so the page's existing table covers it.
+6. **A carry-out whose bookkeeping throws is not retried.** The STOP is marked handled once the stop has been attempted, and
+   the failure is journaled as `server.exception` with route `/stop`. A retry would repeat the board frames and the
+   `safe_state` record every 50 ms until the throw stopped. The other policy is to retry until the stop completes: if the
+   throw came before `RAPIDSTOP(2)`, that retry is the only way this STOP reaches the ZMC, at the cost of repeated frames
+   and records for as long as the throw lasts. Hamed to choose.
+
+### Found by the tests, and fixed
+- The first STOP a door sends in a process costs about 67 ms (the runtime's first-call costs on its runspace), against
+  the 50 ms bound. The test now sends a warm-up STOP first, which the main thread carries out before the measured one.
+  A cold door is not in the bound.
+- A local named `$code` in the door's bind-code helper matched the scan in `test_page_board_reports.mjs`, which takes
+  `code = "..."` for a refusal code. The local is now `$problem`, and the door's `senders_missing` became `not_started`.
+- PowerShell wraps a failed `HttpListener.Start` in a `MethodInvocationException`, so `port_held` was not recognised.
+  The helper now looks inside the wrapper and matches "conflicts with an existing registration" as well as the codes.
+- In review, the carry-out's four call sites had no test that ran them. The test now runs `Test-StopRequested` with a door
+  STOP served in it, `Wait-SlicesServingStop` (the purge's wait) and `Wait-GantryServingStop` (the park's wait) against the
+  real door, and checks the tick, the top of the pass and the drain against the file's syntax tree.
+- In review, the queue refusal ran before the stop's `try`, so a throw there kept the STOP from running. It now runs inside
+  the try, and a throw there is recorded while the stop still runs.
+- In review, the door's head port was the literal 2000 in its table. It is now the server's `$headPort`, which
+  `Send-Head-Udp` reads.
+- In review, the comment said the site check was the main server's. It is not: same-site is accepted here. The comment now
+  says so, and the origin edge cases are tested.
+- In review, the residual named `Wait-AxesIdle` as a production wait. It has no caller. The production waits are listed above.
+- In review, the 202 body said the frames had been sent when a send had failed. It now says how many did not leave this PC.
+- In review, the launcher's door POST had no automated check. It now has one, against the launcher's syntax tree.
+
+### Tests
+- `scripts/test_stop_sentinel.ps1`: 107 of 107 under pwsh 7.4.6 on Linux, four runs of the final file. The door, the real
+  board senders, the readers and the main thread's waits run for real; the ZMC and the journal are stubs.
+- The same file run against deliberately broken copies of the server and the launcher. Each copy fails it: the door's
+  carry-out removed from `Test-StopRequested`, from the tick, from the drain and from the top of the pass; the origin
+  check made a substring match; the head port made a literal; `port_denied` reported as `port_held`; `sentinel_ok` forced
+  true for an unbound door; the queue refusal left unprotected; a bookkeeping failure not journaled; the 202 answer always
+  saying the frames were sent; the cap of 64 refusals raised to 65; the launcher's POST moved after the disarm; the
+  launcher's POST without a try of its own.
+- `scripts/test_page_stop.mjs`: 64 of 64 under node 22. The page's behaviour is unchanged here; only a comment was narrowed.
+- Not run: Windows PowerShell 5.1 x86 on the machine PC, where the runspaces, `BeginGetContext`/`WaitOne` and port 8081 are
+  exercised. The bounds above are for pwsh 7.4.6 on Linux and say nothing about 5.1 on Windows.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 x86 on the machine PC.
+- A press with a hand on the E-stop, with the ZMC and both boards connected, to see the door's frames arrive and the drives
+  stop. Logged here before any claim about the machine.
+- Step 12: the actuator routes refuse while a door STOP waits.
+
+## 2026-10-21 (step 11) — server start sends RAPIDSTOP(2), WDOG=0 and every feeder's rest frame (owner's default; open for hamed)
+
+**Owner's answer, 2026-10-21 (decision 1 below).** The 80 feeder frames go *with a gap*, not back to back. He named no
+figure. The default taken for him is **50 ms**, set by `gantry.feeder_rest_gap_ms` in `machine-state.json` (a number,
+clamped to 0..100 when loaded; 0 is the old burst). 50 ms is the vendor's own interval between the frames of one feeder's
+stroke: the `间隔时间` column of the factory feeder file is 50 ms on 63 of its 64 configured lanes and 100 ms on one
+(`smt-migration/src/feeder.rs`, column 7 of `fdsj.txt`). It is also inside the 5 to 58 ms the vendor pauses at the other
+sites that pause between frames to one board (`docs/udp-protocol.md`: 5, 8, 38 and 58 ms). Neither figure was measured on
+the gantry board, and a solenoid's interval is not proof of the spacing the board needs between datagrams to different
+feeders. The rest of this entry is the step as first built and is otherwise unchanged.
+
+**What changed.**
+- **A server start sends frames it did not send before.** `Invoke-StartRestState` runs once, from the top level, after the
+  first connection attempt and before `Sync-Hardware-State` and the HTTP listener. If the ZMC is connected, it reads
+  `?WDOG` as found, sends `RAPIDSTOP(2)`, waits 300 ms, and sends `WDOG=0`. Then it sends `01<n>k` to the gantry board for
+  n = 1..80, `gantry.feeder_rest_gap_ms` apart (50 ms by default, no pause after the last), whether or not the ZMC is
+  connected, and sends a frame once more when its first send fails. A stop's own rest frames are never delayed. Until now
+  `WDOG=0` was sent only by `Disable-Drives`; `Enable-Drives` sends `WDOG=1`.
+- **One ZMC query more than the plan named.** The plan named `RAPIDSTOP(2)` and `WDOG=0`. The block also reads `?WDOG`
+  before them, so that `server.start` records WDOG as found. Without that read, `wdog_at_start` would show the value after
+  `WDOG=0` had cleared it, and the state as found, which is the evidence for drives left enabled by a crashed session,
+  would be lost. The read is a query and changes nothing on the controller.
+- **Not sent, on purpose.** The vacuum (`00<n>q`, `00<n>k`, `10188q`, `10188k`, the blow pairs) and the head board's
+  `106r`. The owner's default leaves the vacuum alone, because a dropped part is worse than a held one. Nothing at start
+  reads a head or a pump back.
+- **No Y2 relink at start.** `Disable-Drives` relinks Y2 after `WDOG=0`; the start block does not. A successful connection
+  relinks Y2 by itself once `Lock-Gantry` exists, so the start's one extra connection attempt, made when the ZMC was not
+  connected at the first, is made with `Try-ConnectZmc -NoRelink`. `Sync-Hardware-State` relinks Y2 later on the same
+  start when the gantry is off and the link is down, as it does at any sync. The 300 ms wait is copied from the stop core;
+  the code does not record why it is 300 ms.
+- **A ZMC that is not connected is sent no command.** The block still sends the 80 feeder frames. Before the block, the
+  start makes the connection attempt that `Sync-Hardware-State` would otherwise make first, so the block sees its result.
+  `Try-ConnectZmc` is throttled to one attempt per ten seconds. A ZMC that becomes reachable only after the listener starts
+  is not sent this block.
+- **Start-up delay.** The block runs before the listener starts, so no HTTP request is served until it returns, the STOP
+  door included. A connected block takes up to about 3.3 s when the ZMC answers none of its three calls (1000 ms each, and
+  the 300 ms wait), plus the 79 pauses between the feeder frames. Those are nominal figures: about 4 s at the default
+  50 ms, and at least 7.9 s at the 100 ms ceiling (`Start-Sleep` never returns early, and on Linux overshot by 0.6 to 6 %),
+  which is why the setting is clamped there. The extra connection attempt may add a ping of up to 300 ms and, when the
+  ping answers, a `ZMC_OpenEth` call. In all, about 7.6 s by nominal reckoning at the default and 11.5 s at the ceiling,
+  with the ZMC answering none of its calls. `Launch-SMT-Studio.ps1` waits 40 s for the server to answer. None of this was
+  measured on the machine PC.
+- **The journal.** `server.start` gains `wdog_cleared` (true only when `WDOG=0` returned 0) and `feeders_rested` (frames
+  that left this PC, not frames a board received). `wdog_at_start` is now the as-found read when the block ran. The two
+  new fields are `false` and `0` when the block did not run. No event kind was added. A nonzero return code from
+  `?WDOG`, `RAPIDSTOP(2)` or `WDOG=0` is recorded as `zmc.execute_error`, subject to that kind's ten-second throttle.
+- **The console** prints one `Start:` line saying which ZMC commands were attempted, what each returned, and how many
+  feeder frames left this PC.
+- **The feeder worker's residual is kept word for word.** A line after it says step 11 narrows the window and does not
+  close it, and that this assumes `k` is the rest state. The residual was not softened to make room for that line.
+
+### Deviations from the plan
+- The plan says the step "closes" the server-killed-between-`q`-and-`k` residual. This entry says it **narrows** it. A ⚠
+  residual is not softened by a software change, so the feeder residual stands word for word.
+- The plan named two ZMC calls for the block. It has three: `?WDOG` first, as above.
+- The plan made no second connection attempt. The block needs its result, so the attempt is made, with `-NoRelink`.
+- The plan's test asked for "exactly two calls". It now asks for three, with the read first.
+- The entry's title names what is sent, not that the machine is left stopped, because a program in task 0 is not stopped
+  (see the residuals).
+- The console line is not in the plan. It is one line.
+- Each failed rest frame is sent once more. The repository's rule for a stop's rest frames says so; the plan says nothing
+  about retries.
+
+### ⚠ Residuals, as built
+- **Not a safety function.** Nothing here is acknowledged. The ZMC answers its commands; the vendor boards acknowledge
+  nothing, so `feeders_rested` counts frames that left this PC.
+- **A program in task 0 is not stopped.** The vendor's `MAIN.BAS` runs in task 0 from every boot, so task 0 running is
+  the normal state before arming. This block does not read or stop it. The code elsewhere says that `RAPIDSTOP(2)` and
+  `WDOG=0` do not stop it and that arming does (`Sync-Hardware-State`'s restart branch). So a restart with that program
+  running is not stopped by this block, and nothing at start reads `?*task`.
+- **Effects not measured.** Whether `RAPIDSTOP(2)` halts a move the ZMC is already running is not known. Whether `WDOG=0`
+  removes drive enable is not known. `wdog_cleared` is the return code of `WDOG=0` and nothing more.
+- **The feeders' rest state is assumed.** `k` is treated as the rest state because it is the first and last frame of the
+  vendor's stroke `k, q, k` (`docs/udp-protocol.md` 10.21), and the owner's stroke video has not been checked. If `k`
+  energises a feeder, every server start energises all 80 feeders, and every rest frame in the server is wrong with it.
+  This is the largest unmeasured assumption in the step.
+- **Pacing not measured.** Whether the gantry board takes 80 datagrams 50 ms apart, or back to back (`feeder_rest_gap_ms`
+  0), is not known; the owner asked for a gap and the figure is a default. The vendor's recorded bursts are twelve, its
+  own spacing between the frames of one feeder is 50 ms (100 ms on one lane), and where it pauses elsewhere between
+  frames to one board it pauses 5 to 58 ms (`docs/udp-protocol.md`). Nothing acknowledges a frame, so a frame the board
+  drops at any gap is not seen.
+- **A restart is meant to stop a running machine.** Each server start sends `RAPIDSTOP(2)` and `WDOG=0` when the ZMC is
+  connected, and sends the feeders to rest. That is the owner's default. Whether `RAPIDSTOP(2)` halts a move already under
+  way is the unmeasured effect above, and a task-0 program is not stopped, so a restart during a run may not stop the
+  motion. It is not a safety function.
+- **Feeder residual narrowed, not closed.** A solenoid left energised by a killed server stays energised until the next
+  server start, and only if those frames arrive and `k` is the rest state. Nothing turns off a solenoid that a killed
+  server left energised, while the server runs.
+- **Vacuum.** A server killed during a session leaves the vacuum as it was. This block does not change that.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known
+  to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or
+  drive enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The
+  vendor boards acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z
+  lifts: the effect of 106r is unproven.
+
+### Decisions for hamed (not taken here)
+1. **Pacing of the 80 feeder frames.** ✓ *Answered 2026-10-21: with a gap.* He gave no figure, so 50 ms (the vendor's own
+   feeder interval) was chosen here and has not been confirmed by him. It is `gantry.feeder_rest_gap_ms`, clamped 0..100.
+   Whether the board takes the frames at that gap is unmeasured. To change it, stop the server and edit the figure in
+   `machine-state.json`'s `gantry` section: the server reads it once at start, and the key appears in the file after the
+   first save that follows this change.
+2. **The 300 ms wait.** It is the stop core's figure, and its reason is not recorded in the code. Keep it, or measure a
+   shorter one.
+3. **A ZMC that comes up after the listener starts** is not sent the block. Run the block again on connection, or leave
+   the start as it is.
+4. **A restart during a run.** It is meant to halt motion (owner's default), but `RAPIDSTOP(2)` is not known to halt a
+   move under way, and a task-0 program is not stopped. The owner should confirm that a restart may stop a running job,
+   and decide whether the start should also stop task 0.
+5. **Reading `?*task` at start.** Not done. It would not stop a program, and task 0 runs at every boot, so it would show
+   running in the normal case. If hamed wants the journal to show a program in task 0 at start, it is a read to add, and
+   the plan's call list would be amended.
+6. **The vacuum at start.** Left alone (owner's default). A drop, or a held part from a crashed session, is still possible.
+7. **The date.** This entry is dated 2026-10-21, the day of the work.
+
+### Tests
+- `scripts/test_server_start.ps1`: 79 of 79 under pwsh 7.4.6 on Linux, failures 0. It checks the block's placement and
+  text; the ZMC sequence and its guard; the 300 ms wait; the `?WDOG` read as found; the return codes of `?WDOG`,
+  `RAPIDSTOP(2)` and `WDOG=0`; the feeder frames (80 when connected and when not, and a retry for each failed frame); the
+  `-NoRelink` attempt, with no relink command before `RAPIDSTOP(2)`, and the default attempt, which does relink (so the
+  check can fail); the console line, run on the block's result; the journal fields; and the residual text. For the gap
+  (the owner's answer): `Get-FeederRestGapMs` on its inputs, also under a comma-decimal culture; the exact interleaving
+  of frames and pauses, with 79 pauses and none after the last, one pause per feeder and not per retry, and the 300 ms wait
+  once and first; a gap of 0; the gap really waited (25 ms, on a stopwatch, with a tolerance for Windows' timer tick);
+  `Start-Sleep` in the test bound like the real cmdlet, so a seconds-for-milliseconds slip in the server fails; where the
+  helper, the config block, the loader and the start block sit in the file; and the config default and the loader, run
+  from the server's own text, on JSON and typed values (an int, a long, a double, a decimal, a big integer and a date,
+  because Windows PowerShell 5.1 returns a fraction as a decimal and pwsh 7 a huge integer as a big integer).
+- Mutation check: 32 deliberately broken copies of `webui-server.ps1`, each run through the same test. Every copy exits
+  non-zero. 31 report a failure count; the one that calls `Disable-Drives` stops with an error, because the test does not
+  load that function. The copies cover the call without `-NoRelink`, the relink ignoring `-NoRelink`, a missing `?WDOG`
+  read, `WDOG=1`, `wdog_cleared` always true, the return code not cleared, no retry, 79 feeders, a 100 ms wait, a head or
+  vacuum frame sent, output written from the block, a relink or a `RAPIDSTOP(2)` missing, ZMC frames when not connected,
+  the console line's wording and its branches, the journal reading WDOG after the clear, the journal fields dropped, the
+  residuals softened or dropped, the feeder residual reworded to closed, and the step 11 narrowing line dropped. The gap
+  change was checked the same way with copies (no pause, a pause after the last frame or one frame early, a pause per
+  retry, a wrong default or ceiling or floor, NaN or an infinity not caught, a rounding change, a culture-dependent parse,
+  the loader taking only some numeric types or any type or a raw cast, the setting ignored or not clamped at the call, a
+  seconds-for-milliseconds slip, the function defined after the loader, the start block moved above the config or the
+  loader, the gap not recorded, and the comment lines dropped): every copy fails the test.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py`: exit 0 under python3 3.13, python3.8 and the
+  cv4env Python 3.13.
+- `scripts/run_ps_tests.ps1` (every PowerShell test and every page test, under the suite lock): exit 0, 20 passed and 0
+  failed under pwsh 7.4.6 on Linux.
+- Not run: Windows PowerShell 5.1, where the server runs on the machine PC.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 on the machine PC.
+- A start with the ZMC and both boards connected, with a hand on the E-stop, to see the 80 frames arrive, the drives stop,
+  and the value of `WDOG`. Logged here before any claim about the machine.
+- Measurements for decisions 1, 2 and 4, the effect of `RAPIDSTOP(2)` on a running move, and whether `k` is the rest state
+  (the owner's stroke video).
+
+## 2026-10-21 (step 12) — gantry moves, vacuum, rotation, blow and lamps are top-level functions that check the ZMC's return code and read back the gantry's arrival; a STOP refuses what switches on or moves (open for hamed)
+
+**What changed.**
+- **A MOVE the ZMC refuses is refused here.** `Start-GantryMoveTo` is top level, and `/api/moveto` calls it. Each axis's
+  MOVE goes through `Invoke-GantryMoveCommand`. A MOVE whose return code is nonzero, or absent, refuses the request
+  (`ZMC refused MOVE (rc N) on axis N` or `ZMC not answering: ...`), and `CANCEL(0)` and `CANCEL(1)` are sent. Before this
+  step the route sent the MOVEs and answered with the new state whatever the ZMC returned.
+- **Arrival is read back.** After both MOVEs are accepted, the target is awaited. `Invoke-GantryArrivalCheck` runs on the
+  main-loop tick and `Test-GantryArrived` judges it. It has arrived when both `?IDLE` read -1 and both `?DPOS` equal the
+  target exactly. It is not judged before the predicted trapezoid time, because an axis can read idle before its move
+  has begun. Idle and off target after the prediction is journaled as `gantry.move_error` and the target is forgotten.
+  Not arrived by the deadline (1000 ms plus twice the predicted time) takes a STOP with cause `move_timeout`.
+- **The position is read fresh.** `?DPOS(0)` and `?DPOS(1)` are read before the targets are computed, so the travel check
+  uses the controller's position and not the status poll's copy. A position that does not read as a number refuses
+  (`ZMC not answering: the gantry position (?DPOS) could not be read. Nothing was sent.`).
+- **A frame that did not leave this PC is refused.** `/api/head/valve` (ON and OFF), `/api/head/all-valves` (names the
+  nozzle whose frame did not leave), `/api/head/r`, `/api/nozzle/rotate-deg`, `/api/nozzle/align-component`,
+  `/api/camera/light` and the purge's vacuum-off frame. The belief each one holds changes only when its frame left, with
+  one exception: a blow valve's belief is set open only when its opening frame left, and a blow whose closing frame did
+  not leave is believed open (the conservative side; it stays registered for the next STOP). HEAD changed the belief and
+  answered success whatever the send did. A purge whose vacuum-off frame did not leave sends no blow.
+- **A STOP refuses what switches on or moves.** `Get-StopRefusal` refuses with code `stop_pending` while a STOP the second
+  door accepted has not been carried out, and with `stop_halted` while the machine is halted by a STOP until ARM. It
+  covers every move, every valve ON, every rotation, a purge, and a lamp ON. A close is never refused: valve OFF, lamp OFF
+  and all-valves OFF still send. The gate is checked where a motion is commanded, not only at the entry of
+  `Start-GantryMoveTo`: after the profile's ZMC writes and before each MOVE, and inside `Move-NozzleR`, `Start-BlowPair` and
+  the vacuum open of `Send-VacuumFrame`. A MOVE the ZMC accepted before a later check refused is cancelled on both axes.
+- **A blow pair a STOP left open is closed by the stop core.** The purge registers the pair in `$script:blowOpen` before
+  its opening frame leaves, and `Invoke-Stop` sends the closing `00<n+12>q` (the second door already did this for the
+  nozzles it holds). A nozzle is forgotten only when its closing frame left this PC.
+- **Purge order.** The vacuum-off frame goes first, and the blow opens only if it left.
+- **Lamps.** `Set-Lamp` changes a lamp's state only when its frame left. Upper and top send `1025q` (on) and `1025k`
+  (off) to the head board. Lower and bottom send `10190q` and `10190k` to the gantry board. Both sends both.
+- **The R rotation.** `Move-NozzleR` keeps 17.778 steps per degree from the rotate route (6400 steps per 360 degrees). It is
+  labelled an assumption, not a measurement.
+- **Journal.** `CLASSIFIER_VERSION` 9 to 10. New refusal causes `zmc_refused`, `stop_pending` and `stop_halted`.
+  `move_timeout` also matches `Gantry move did not arrive within`. New event kind `gantry.move_error` (zmc, warning).
+  A nonzero return code is journaled as `zmc.execute_error`, which exists and is rate-limited per command head.
+- **The page.** `REFUSAL_CODE_FA` has `stop_pending` and `stop_halted`. `REFUSAL_FA` has the new texts.
+- **Not changed.** `/api/jog`, `/api/park`, `/api/datum/home` (its MOVEs to the factory stop position) and
+  `/api/calibration/move-to-bottom-cam` (its MOVEs, and its lamp frame `10190q` to the gantry board) still send their
+  MOVEs and frames inline. They have no STOP gate (`stop_pending` and `stop_halted` do not refuse them), no return-code
+  check and no arrival read-back. `/api/head/z*` is unchanged.
+
+### Deviations from the plan
+- `Start-GantryMoveTo` returns a refusal record `{text, code}`, or `$null`, not a string. The page's stable code
+  (`stop_pending`, `stop_halted`) then reaches the answer. The texts are the ones the plan names.
+- `?DPOS` is read before the travel check. The plan puts the travel check (step 4) before the position read (step 5), but
+  the check needs the real move length, and the move length needs the position.
+- A refused MOVE cancels both axes. The plan cancels the other axis. Cancelling the refused axis too leaves nothing moving
+  whichever MOVE the ZMC refused.
+- The blow frames are the exception to "refused": a blow frame that did not leave is said in the route's last line
+  (`Purge on nozzle N: its opening frame did not leave this PC...` or `...closing frame...`), and the route still answers
+  with the state. The vacuum-off frame is refused.
+- `Set-Lamp` takes `top`, `bottom` and `both` as well as `upper` and `lower`, as HEAD did. The plan named only the two.
+- `Test-GantryReady` is a wrapper around `Get-GantryReadyProblem`, as the plan says. The wrapper also serves `/api/jog` and
+  `/api/park`, which get the same texts. The stop gate is in `Start-GantryMoveTo`, not in the shared check, so jog and park
+  get no new stop refusal (see the residuals).
+- The deadline is 1000 ms plus twice the predicted trapezoid time, as the plan says. The figure is not measured.
+- `/api/moveto` calls `Test-GantryReady` and then `Sync-Hardware-State` before `Start-GantryMoveTo`, as HEAD did (review of
+  2026-10-21, third review: the first version of this step synced after the MOVEs only, so a refusal was answered from a
+  stale status copy and the lost-ZMC stop a sync runs was left to the next tick). The checks still read the position from
+  the controller (`?DPOS`) for the travel check.
+- Jog, park, the homing stop-position move and the bottom-camera move are not routed through `Start-GantryMoveTo`, and this
+  was not done in the review of 2026-10-21 either. None is in the plan's step-12 list, and routing them changes what they
+  do: jog's soft-limit exception for a move back inside the limits, park's 200 and 120 mm/s caps with its own 30 s waits and
+  `Enter-SafeState`, the homing sequence's own stop-position move, and the bottom camera's lowering sequence. That is
+  hamed's decision (decision 2 below), not a fix to make inside this step.
+
+### ⚠ Residuals, as built
+- **Precondition not verified: the MOVE return code.** Whether an ordinary MOVE answers 0 on this ZMC is not known. The
+  journal's `zmc.execute_error` rows were not available when this was written, so nothing in the repository records a
+  live MOVE's return code. If ordinary MOVEs answer nonzero, every `/api/moveto` is refused with `ZMC refused MOVE`, and
+  every refused move is followed by two CANCELs. Whether a MOVE that answered nonzero had already moved an axis is not
+  known, and the CANCELs, whose answers are not read, are the only thing that stops such a move. A refused move is
+  therefore not proof that the axis stayed still. **Before this step ships, read the journal's `zmc.execute_error` rows for `MOVE(` commands. If an ordinary
+  move shows a nonzero rc, stop and revisit the MOVE check.** Not verified on the machine. Until that reading is taken, the
+  gantry-move path (`/api/moveto`, the only caller of `Start-GantryMoveTo` at this commit) is not to be deployed to the
+  machine: this commit is for review, and the review that asked for this entry asked for that too. The
+  check cannot be made offline, and the code was not changed to guess at the answer.
+- **Arrival is a belief about the carriage.** `?IDLE` and `?DPOS` are the controller's counters. No encoder is wired, so a
+  counter that reads the target is not a measurement of where the nozzles are. Racking (Y1 against Y2) is undetected, so
+  an arrival that reads true does not show that both sides arrived where the other did.
+- **The blow belief can read open after a STOP.** The stop core runs on the second door's thread as well, which has no
+  access to the main thread's valve beliefs. After a STOP closes a blow, `machineState.valves["b_n"]` may still read true
+  until the next purge refreshes it from `$script:blowOpen`. The nozzle grid shows it. The belief drives no decision.
+- **Jog, park, the homing stop-position move and the bottom-camera move are outside the new checks.** They keep their inline
+  MOVEs. They are not refused under `stop_pending` or `stop_halted`, and their MOVEs are not return-code checked or arrival
+  read back. A STOP the second door accepts while one of their own ZMC reads runs is followed by their MOVE. The stop core
+  then sends RAPIDSTOP(2) after it, so the MOVE runs until that stop is served, which is the same window the gate narrows
+  for `Start-GantryMoveTo`.
+- **The STOP window, narrowed and not closed.** A STOP the second door accepts while `Start-GantryMoveTo` is between two of
+  its gate checks is no longer followed by its MOVE, because each MOVE is preceded by a check. A STOP accepted in the
+  microseconds between the last check and the send is still followed by that MOVE. The MOVE then runs until the stop core's
+  RAPIDSTOP(2), which the main thread sends when it serves that STOP. Nothing here is a hardware interlock.
+- **A blow frame that did not leave** is said in the route's answer text. It is not a refusal, so the page can show the
+  purge as answered. The closing frame is retried by the next STOP, while the nozzle stays registered.
+- **Feeders and the vacuum at a STOP** are unchanged. The stop core sends no vacuum frame, so a nozzle whose vacuum is ON
+  before a STOP stays ON after it.
+- **The 17.778 steps per degree** is carried over, not measured on this machine.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known
+  to reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or
+  drive enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor
+  boards acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the
+  effect of 106r is unproven.
+
+### Decisions for hamed (not taken here)
+1. **The MOVE return code.** Confirm from the journal, before this ships, that an ordinary MOVE answers 0 on this ZMC.
+2. **Jog, park and the bottom-camera move.** Should they go through the same checks (return code, arrival, stop gate)?
+   The plan named only `/api/moveto`.
+3. **A blow frame that did not leave.** Should it be a refusal, as the vacuum-off frame is, rather than a line in the
+   route's answer?
+4. **The blow belief after a STOP.** It needs the main thread to own it, or the pending record to carry it. Not changed here.
+5. **The 17.778 steps per degree**, and the deadline's 1000 ms and factor of two, to be measured on the machine.
+6. **The date.** This entry is dated 2026-10-21, the day of the work.
+
+### Tests
+- `scripts/test_motion_primitives.ps1` (new): 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0 (the second review
+  added four, below). They cover the
+  trapezoid prediction; 200 random targets from an odd start, all landing exactly; rc 3 on X and on Y; a throw; a stall
+  judged only after the prediction; a hang stopped at the deadline, with the boards' frames before RAPIDSTOP(2); NaN, the
+  soft limits and the travel check; stop_pending and stop_halted with no MOVE sent; one value from the arrival check; and,
+  added in the review, a STOP accepted while the profile is written (before the X MOVE, and before the Y MOVE after the X
+  MOVE was sent), a STOP that forgets an awaited move, a ?DPOS that is not a whole number (refused, not read as 0), a
+  zero-fraction ?DPOS (read as its whole number), an unreadable ?IDLE before and after the deadline, and the server's own
+  tick reading an awaited move back (the tick is loaded from the server, with its other steps replaced by no-ops).
+- `scripts/test_head_commands.ps1` (new): 67 golden cases generated from HEAD (`git archive HEAD`) by the test's own
+  `-WriteGolden` mode, all 67 matched (one check; the second review regenerated the table from `git show HEAD:webui-server.ps1`
+  and it matched again), and 27 checks of the new behaviour, the blow pair a STOP leaves open
+  among them (28 checks in all with the golden check), all passed, failures 0. The two rows the review found could never be produced are gone.
+  The golden set covers every route and argument listed in the plan, including an unfitted nozzle, disarmed, the head
+  unreachable, and a ZMC that is not connected. Added in the review: a STOP that closes a blow between its registration and
+  its opening frame (the closing frame is sent again after the opening one), an opening blow whose frame did not leave
+  (belief not set open), a STOP refusing `Start-BlowPair`, `Move-NozzleR` and an open in `Send-VacuumFrame` (closes still
+  go), and `Invoke-Stop` forgetting an awaited move.
+- `scripts/test_board_send.ps1`: its loader takes the lamp and stop-gate functions. 27 checks pass.
+- `scripts/test_event_log.ps1`: its loader takes the vacuum and gate functions. The count floor is unchanged at 5 (`-ge 5`).
+  During this step the vacuum open's count moved into `Send-VacuumFrame`, which would have made the count 4, and the first
+  version of this entry said so. Review put the count back where the command is asked for (`Set-NozzleVacuum` and the
+  all-valves route), so the five count sites are as at HEAD and no check is weaker. Its metric-name checks are unchanged.
+  161 checks pass.
+- `scripts/test_supervision.ps1`: the route-gate check now counts a route as reaching a send when it calls one of the
+  step-12 actuators, which send. The routes no longer send inline, so the old count of 12 was not reachable. The check
+  still requires every gated route to reach a send. 112 checks pass.
+- `scripts/test_calibration_file.ps1`: its loader takes the server's top-level functions, as `test_head_commands.ps1`
+  does. Its Zmc-Exec stand-in answers `?DPOS` from the test's own state and `?IDLE` with -1, and sets the return code a
+  MOVE is judged by. Its `Send-Refusal` takes the code. The test's armed and gantry flags are set, because the gates now
+  read them. No check was removed or loosened. 114 checks pass.
+- `scripts/test_journal_store.py`: the two version checks now expect classifier version 10, the version this step made.
+  It exits 0 under python3 3.13 (271 checks), python3.8 and the cv4env Python 3.13. `scripts/test_journal_service.py`
+  exits 0 under python3 3.13.
+- `scripts/test_page_board_reports.mjs`: the refusal codes now include the `New-ActuatorRefusal "text" "code"` calls, and
+  a check that `stop_pending` and `stop_halted` are among them.
+- `scripts/run_ps_tests.ps1` (every PowerShell test and every page test, under the suite lock): exit 0, 22 passed and
+  0 failed under pwsh 7.4.6 on Linux. The shared lock was held for more than 20 minutes by another process's
+  `test_camera_v2.py` before this run started; this run was queued behind it.
+- Not run: Windows PowerShell 5.1, where the server runs on the machine PC.
+
+### Not yet
+- `scripts/run_ps_tests.ps1` under Windows PowerShell 5.1 on the machine PC.
+- A live MOVE on the machine, with a hand on the E-stop: the return code of an ordinary MOVE, the arrival read-back, and
+  the deadline. Logged here before any claim about the machine.
+- The jog, park and bottom-camera moves under the same checks (decision 2).
+
+## 2026-10-21 (step 12, review) — the STOP gate is checked before each MOVE, a blow pair survives a STOP between its registration and its opening frame, and a whole-number read is accepted; the MOVE return code is still unverified (open for hamed)
+
+**What changed.**
+- **The STOP gate before each MOVE.** `Start-GantryMoveTo` checks `Get-StopRefusal` after each axis's profile writes and before
+  its MOVE, not only at its entry. A STOP the second door accepts while those ZMC calls run is refused as `stop_pending` before
+  the MOVE. A MOVE the ZMC already accepted is cancelled on both axes when a later check refuses. The review's probe had a STOP
+  raised during `BASE(0)` followed by both MOVEs; that is now a refusal with no MOVE sent.
+- **The blow pair.** `Start-BlowPair` refuses under a STOP before anything is registered. Its belief is set open only when its
+  opening frame left. If the stop core closed the blow between the registration and the opening frame (it forgets a nozzle only
+  once that nozzle's closing frame has left), the opening frame went out after the closing one. The closing frame is now sent
+  again, and the nozzle is neither left registered nor believed open. The review's probe B had the blow open with nothing
+  registered.
+- **Gates inside the actuators.** `Move-NozzleR` refuses under a STOP on its own, as does the vacuum open in `Send-VacuumFrame`.
+  `End-BlowPair` and a vacuum close are not gated: a close is never refused, and the stop core's closing frames depend on that.
+- **A whole-number read.** `Read-ZmcInteger` accepts a whole number with a zero fraction (`-150000.0`), as the server's other
+  position readers do. Any other text or fraction is refused, never rounded. Before this, a decimal answer refused every move
+  with `ZMC not answering`. An unreadable `?DPOS` is still refused by name and never read as 0.
+- **The vacuum count.** A vacuum open is counted where it is asked for, in `Set-NozzleVacuum` and in the all-valves route, as
+  at HEAD. The first version of the step-12 entry moved it into `Send-VacuumFrame` and lowered `test_event_log`'s floor from 5
+  to 4 to pass. Both are reversed: the floor is 5 again, and no check is weaker.
+- **Corrections to the step-12 entry above**, which is not yet committed: the blow belief sentence (now with its exception),
+  the STOP sentence (now with where the gate sits), the "Not changed" list (`/api/datum/home` and the lamp frame `10190q` are
+  named, and no stop gate is said to apply), the deviation on the four routes, the MOVE precondition (the gantry-move path is
+  not to be deployed until the journal is read), the STOP window, the test counts, and the event-log note.
+
+**Residuals, as built (new or restated).**
+- **The MOVE return code is still unverified.** Nothing in this step changes that, and the code was not changed to guess at
+  what an ordinary MOVE answers. Until the journal is read, `/api/moveto` and every other caller of `Start-GantryMoveTo` is not
+  to run on the machine. A nonzero or absent answer refuses the move and cancels both axes. That refusal is not proof that the
+  axis stayed still: a MOVE that answered nonzero may already have moved it before the CANCEL, and the CANCEL's own answer is
+  not read. If the answer is nonzero for ordinary MOVEs, the consequence is that every move is refused and the axis's position
+  must be read back before the next command (a residual, listed in the second review below).
+- **The STOP window is narrowed, not closed.** `Start-GantryMoveTo` now checks before each MOVE. A STOP accepted in the
+  microseconds between the last check and the send is still followed by that MOVE, which runs until the stop core's
+  RAPIDSTOP(2), sent by the main thread when it serves that STOP. The same applies to the routes outside this step (below).
+- **Jog, park, the homing stop-position move and the bottom-camera move** are still inline, with no STOP gate, no return-code
+  check and no arrival read-back (see the step-12 entry's residuals, and decision 2).
+- **`$script:gantryLastOutcome` is read by the tests, not by the page.** The page sees a move that timed out through the SAFE
+  STATE line, which it translates on a self-disarm (`webui/index.html`, `REFUSAL_FA`), and a move error through the journal
+  (`gantry.move_error`). The arrived outcome is not shown anywhere.
+- **The blow belief after a STOP** is unchanged: the stop core runs on the second door's thread, which does not own the valve
+  beliefs. A nozzle that the second door closed can still read open until the next purge refreshes it.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit (the soft limits live only in this host). Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+
+**Review findings not taken as written.**
+- *Change the MOVE success test if ordinary MOVEs answer nonzero.* Not done: it cannot be verified offline, and a guessed success
+  code would be a claim about the machine. The path is held back from the machine instead (above).
+- *Route jog, park, datum/home and the bottom camera through the same gates.* Not done here. See decision 2 and the step-12
+  deviations: the routes differ in ways a reroute would change, and hamed decides.
+- *Gate `End-BlowPair`.* Not done: a close is never refused, and the blow pair a STOP left open depends on it.
+- *Remove the `Gantry move did not arrive within` text from `REFUSAL_FA`.* Not done: the page translates a machine's `last` line
+  on a self-disarm, and a STOP's `SAFE STATE` line is that line.
+- *Remove `$script:gantryLastOutcome`, or show it in the status.* Not done: the tests read it. The page does not need it (above).
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code, as before: confirm from the journal's `zmc.execute_error` rows that an ordinary MOVE answers 0.
+2. Jog, park, datum/home and the bottom-camera move: whether to route them through the STOP gate, the return-code check and the
+   arrival read-back. The one-line STOP gate could be added to each MOVE now; the rest needs the routes' own behaviour decided.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0. Nine checks were added in
+  this review: a STOP accepted during the profile's writes (twice), a STOP that forgets an awaited move, a ?DPOS that is not a
+  whole number, a zero-fraction ?DPOS, an unreadable ?IDLE before and after the deadline, and the server's own tick. Four more
+  were added in the second review (below).
+- `scripts/test_head_commands.ps1`: 28 checks in all, failures 0. The golden check still matches all 67 HEAD cases. Six
+  checks were added: the blow race, the blow belief, the gate in `Start-BlowPair`, the gate in `Move-NozzleR`, the gate in the
+  vacuum open, and `Invoke-Stop` forgetting an awaited move. Two golden rows that could never be produced were removed. Four
+  more were added in the second review (below).
+- `scripts/test_event_log.ps1`: 161 checks pass with the floor restored to 5.
+- `scripts/test_motion_primitives.ps1` loads every top-level function, so the server's own `Invoke-MachineTick` is tested there
+  with its other steps replaced by no-ops. `scripts/test_main_loop_tick.ps1` runs a stand-in tick and does not test the server's.
+- **Mutation check.** 19 mutants were run against `webui-server.ps1` (copies, one change each) and the named test file was run on
+  each. 18 were killed: G, J, Q, S, V, X, Y, AM, AN, AO, AX, AU, AP, AQ, AR, AS, AT and AV. Mutant H (an unreadable ?DPOS read as 0)
+  survived, but it changed only the final `return $null` of `Read-ZmcInteger`, which a non-numeric answer never reaches (it returns
+  early). H was replaced by H2, which returns `[long]0` at that early return, and H2 is killed by test (12). The mutants are
+  scratch files outside the repo and are not kept.
+
+## 2026-10-21 (step 12, second review) — a STOP forgets the awaited move first and refuses a vacuum open as a STOP, not a link fault; the MOVE return code is still unverified, and the evidence for it is weaker than the first review said (open for hamed)
+
+**What changed.**
+- **The awaited move is forgotten first.** `Invoke-Stop` clears `$script:gantryTarget` at its top, before any stage that could
+  throw. The first review had it at stage 3, after `Set-StopHalts`, which is not inside a `try`. A throw there left the awaited
+  move in place, and a later tick could judge that move against a machine a STOP had already halted. Test (19) covers it, and
+  the head test covers the route `/api/moveto`.
+- **A STOP that overtakes a vacuum open is reported as a STOP.** `Send-VacuumFrame` refuses an open under a STOP. Before this
+  change, `Set-NozzleVacuum` answered that refusal with "Head board command not delivered" (`head_link`). When the gate reports
+  a STOP, it now returns the STOP refusal (`stop_pending` or `stop_halted`), and no frame is sent. `docs/JOURNAL.md`'s step-12
+  section says so. A vacuum close is still never refused.
+- **Both lamps stop at the upper frame.** `Set-Lamp` returns on a refused upper frame before the lower frame is sent, and neither
+  lamp's state changes. The order was already this way; it is now tested, not assumed.
+- **Test (17) checks the formula it names.** It compares the deadline with 1000 ms + 2 × the prediction, using the target as it
+  was recorded. The first version read the target after the stop had cleared it, so the formula failed in the full suite. The
+  standalone run that had passed was on an earlier edit of the test. The test keeps a reference to the target before the stop.
+  No check was removed. The test is new in step 12.
+
+**Residuals (new or restated).**
+- **The deadline is judged at main-loop passes, not in real time.** `Invoke-GantryArrivalCheck` runs from `Invoke-MachineTick`,
+  which runs once per pass of the request loop, about every 50 ms while the server is idle (`$script:requestWaitMs`). While a
+  request is being served, no pass runs. A move that passes its deadline during a long request is judged when that request
+  returns, and until then the controller keeps moving. A STOP is not affected: the second stop door serves it.
+- **⚠ The MOVE return code is still unverified, and the evidence for it is weaker than the first review said.** The server reads
+  the controller's answer from `ZMC_Execute` (the `ZmcHardware` declaration in `webui-server.ps1`). Commit `b23fc98`, on
+  `origin/claude/zmc-delta-driver-dry-run-xwmmz9` and not in the history of `cycle-build`, has two things that bear on it, and
+  neither settles it:
+  - its error table maps `0` to "ok". That table is transcribed from a third-party repository (`lejoyke/ZMotionSDK`,
+    `src/ZMotionSDK/ErrorCode.cs`), not from a vendor document, as the table's own comment says;
+  - its `docs/zmc-ffi.md` says a non-zero return from `ZMC_DirectCommand` means "the command may or may not have run". That is a
+    different call from `ZMC_Execute`, and the document does not describe what `ZMC_Execute` returns.
+  The journal's `zmc.execute_error` rows would show what an ordinary MOVE answers on the machine. They live on the machine PC and
+  were not readable from here. Until they are read, `/api/moveto` and every other caller of `Start-GantryMoveTo` is not to run on
+  the machine. A nonzero or absent answer refuses the move and cancels both axes, and the CANCEL's answer is not read. So if
+  ordinary MOVEs answer nonzero, every move is refused, but a refused MOVE may already have moved its axis before the CANCEL
+  reached it. The axis's position must then be read back before the next command; nothing in this step reads it back.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit; the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. No software stop is proven to reach the head board's Z lifts: the effect of
+  106r is unproven.
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code. Read the machine journal's `zmc.execute_error` rows: does an ordinary MOVE through `ZMC_Execute` answer
+   0? If it answers anything else, the MOVE check is wrong and must change before any gantry move runs on the machine. The
+   check is not changed here, because a guessed success code would be a claim about the machine.
+2. Jog, park, datum/home and the bottom-camera move, as in the first review: whether they go through the STOP gate, the
+   return-code check and the arrival read-back. They are unchanged.
+3. Whether the arrival deadline should be judged on a timer of its own, not once per pass of the request loop (the first
+   residual above). Not changed here.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 35 of 35 checks pass under pwsh 7.4.6 on Linux, failures 0. This review added four:
+  (12) a `?DPOS` of `1001.5` is refused by name, (16) `Zmc-Exec` keeps the command, return code and duration of its last call,
+  (17) the deadline is exact (the formula check above), and (19) `Invoke-Stop` forgets an awaited move before its first stage.
+- `scripts/test_head_commands.ps1`: 28 checks, failures 0, the golden check included. This review added four: a vacuum OPEN whose
+  STOP is accepted after the gate is refused as `stop_pending` with nothing sent; a vacuum CLOSE is sent whatever the STOP state;
+  both lamps with the upper frame not sent (the lower frame is not sent and neither lamp changes); and the static check that the
+  stop door's table holds the blow table by reference (`blowOpen = $script:blowOpen`).
+- Full suite: `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, 22 passed, 0 failed, exit 0 (pwsh 7.4.6 on
+  Linux). The first run of this review failed on test (17); the cause is above, and the rerun passed.
+- `scripts/test_journal_store.py` and `scripts/test_journal_service.py`: exit 0 under python3 3.13.
+- **Mutation check on the final code.** 18 mutants of `webui-server.ps1` (scratch copies, one change each, from `s12/mutate.py`),
+  each run through the test that names it. 18 killed, 0 survived. The run was made after the test fix above. It replaces the
+  letter-coded run in the first review entry, which was made before that fix.
+- Not run: Windows PowerShell 5.1 on the machine PC, and any live MOVE on the machine (with a hand on the E-stop).
+
+## 2026-10-21 (step 12, third review) — a refused BASE writes no parameter, a move checks its profile, its Y BASE and a STOP before each MOVE, and motion is refused while a move is awaited or after an off-target arrival; the MOVE return code is still unverified (open for hamed)
+
+**What changed.**
+- **A refused BASE writes no parameter.** `Set-AxisParams` sent SPEED, ACCEL, DECEL, FASTDEC and SRAMP after a refused
+  `BASE(n)`, so they landed on whichever axis BASE had been left on. Now the first refusal is kept (`Note-ZmcWrite`) and no
+  parameter is written after it. A call with no return code counts as refused.
+- **A gantry move checks its profile before its first MOVE.** `Start-GantryMoveTo` writes the Y profile and then the X profile
+  through `Set-GantryProfileChecked`. A refused write returns "The X|Y profile was not written ... No MOVE was sent, and no target
+  was recorded." Before this review the Y profile was written after the X MOVE, with its writes unchecked.
+- **The Y MOVE follows a checked BASE and a STOP gate.** `Set-GantryBaseChecked 1` runs between the two MOVEs. A refusal cancels
+  both axes and returns "The Y MOVE was not sent: ...". A STOP accepted after the X MOVE is checked before the Y MOVE, and it
+  cancels both axes. The target is recorded only after both MOVEs are accepted.
+- **A move the read-back still awaits refuses the next motion.** `Get-GantryReadyProblem` refuses while `$script:gantryTarget`
+  is set ("A gantry move is still being checked"). A pending or halted STOP is named first. Before this, an axis that reads idle
+  before its move has begun could be moved over the awaited one.
+- **Motion is refused after an off-target arrival until the datum is set again.** `Test-GantryArrived` sets
+  `$script:gantryOffTarget`. `Get-GantryOffTargetRefusal` refuses `/api/moveto` (through `Start-GantryMoveTo`), jog, park and the
+  bottom-camera move. `Set-Datum` lifts it. Nothing is stopped; see decision 2.
+- **The purge says when a STOP refused its blow.** `Invoke-PurgePulse` returns "Purge on nozzle N was refused, and no blow was
+  sent: ..." when a STOP refused the blow's opening, and makes no second wait for a blow it did not send.
+- **The page says what is not known.** A refused MOVE had been shown as "nothing moved". Nothing established that: the answer to
+  CANCEL is not read. `webui/index.html`'s REFUSAL_FA now says the axis may have moved, and adds full sentences for the profile,
+  Y MOVE, awaited, off-target and purge refusals.
+- **Earlier wording corrected.** This step's main entry described `/api/moveto` as running its checks before the controller
+  sync; the route syncs first, as at HEAD. The MOVE residual in the first and second reviews was corrected: a refused MOVE may
+  already have moved its axis, and the CANCEL that follows is not read.
+- **The journal classifies the new texts.** `journal_store.py`: `zmc_refused` takes the profile and Y MOVE refusals; `zmc_down`
+  takes them when the reason is "ZMC not answering"; `gantry_state` takes the awaited and off-target texts. `CLASSIFIER_VERSION`
+  stays 10: this uncommitted step introduces it (HEAD is 9).
+- **Three test harness fixes, no check removed or weakened.** (a) `test_homing_sim.ps1`'s `Zmc-Exec` stub never set
+  `$script:zmcLastRc`, so every BASE read as refused and the homing axes received no parameters. The stub now sets 0 for an
+  accepted command, and null once the link has gone, as "nothing answers". (b) In `test_calibration_file.ps1`, each `moveto` case
+  after the first starts with `$script:gantryTarget = $null`. The first move is awaited, and its arrival read-back (run by the
+  main loop, which these tests do not run) never clears it. The awaited refusal has its own tests in the head and motion suites.
+  (c) `test_journal_store.py` gains five samples: the awaited and off-target texts, the profile and Y MOVE refusals, and a
+  `zmc_down` profile text.
+
+**Residuals (new or restated).**
+- **⚠ The MOVE return code is still unverified.** A non-zero or absent answer to a MOVE refuses it and cancels both axes, and the
+  CANCEL's answer is not read. Nothing on the machine has yet shown what an ordinary MOVE answers through `ZMC_Execute`.
+  `/api/moveto` and every other caller of `Start-GantryMoveTo` must not run on the machine until the journal's
+  `zmc.execute_error` rows for `MOVE(` are read.
+- **⚠ A refused MOVE may already have moved its axis, and nothing reads the axis back.** After a refused MOVE no target is
+  recorded, nothing awaits the move and no off-target flag is raised. The position is then not confirmed by any read until a
+  later check happens to make one. The same holds after a refused Y MOVE that follows an accepted X MOVE.
+- **A profile written before a refused write stays on the controller.** Only the refused write is reported. The next move writes
+  its own profile again.
+- **`Enable-Drives` and the homing cycle ignore refused writes, as at HEAD.** Their configuration writes do not check return
+  codes. Not changed here.
+- **An off-target arrival stops nothing.** The machine stays armed, and motion is refused until the datum is set again. Reset
+  (the homing cycle), `/api/datum/home` and `/api/datum/from-mark` are not gated by that refusal, since they set the datum again.
+- **Jog, park, datum/home and the bottom-camera move have no STOP gate, return-code check or arrival read-back of their own**,
+  apart from the off-target refusal above. This is the reviewer's list, carried forward.
+- **The arrival deadline is judged once per main-loop pass**, as in the second review. Unchanged.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to
+  reach all three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive
+  enforces a travel limit; the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards
+  acknowledge nothing, so a Z height is a belief. The effect of 106r on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. The MOVE return code, as in the second review. Read the machine's `zmc.execute_error` rows for `MOVE(` before any move runs
+   on the machine.
+2. An off-target arrival: keep it as a motion refusal only, or also stop the machine? And should Reset (homing) be refused while
+   the off-target flag is set? As built it is not, because Reset is how the datum is set again.
+3. After a refused MOVE, read the axis back before the next command. Not built here.
+4. Jog, park, datum/home and the bottom-camera move: the STOP gate, the return-code check and the arrival read-back. Still open.
+5. `Enable-Drives` and the homing cycle: whether a refused configuration write should stop the sequence. Not changed here.
+
+### Tests
+- `scripts/test_motion_primitives.ps1`: 52 PASS lines, failures 0, under pwsh 7.4.6 on Linux. This review adds (20) to (27): a refused
+  BASE(0) with no parameter write; BASE(0) throwing; FASTDEC on Y and DECEL on X refused by name; BASE(1) refused between the two
+  MOVEs, cancelling both axes; soft-limit boundaries (one past refused, the limits accepted and landing exactly); the prediction
+  for unequal ramps; an awaited move refusing a second move; an off-target move refused until `Set-Datum`. Test (10c) adds a STOP
+  at the first BASE(2): no MOVE and no CANCEL.
+- `scripts/test_head_commands.ps1`: 45 PASS lines, failures 0, the golden check included (67 of 67 HEAD cases). This review adds
+  `/api/moveto` refused one past each soft limit (X 661, X 19 Y 200, X 300 Y 501, X 300 Y 19) and accepted at the limits (X 660,
+  X 20); a move with no datum refused before any sync, as at HEAD; an awaited move and an awaited jog refused; an awaited move with
+  a STOP pending named as the STOP; an off-target jog and move refused; the purge at 301 ms refused and 300 ms accepted; and a STOP
+  in the purge's gap, or pending there, refusing the blow with one slice and no blow frame.
+- `scripts/test_calibration_file.ps1`: ALL PASS, 115 PASS lines, after harness fix (b). It failed before that fix, because the
+  awaited refusal stopped the second `moveto` case.
+- `scripts/test_homing_sim.ps1`: 40 PASS lines, failures 0, after harness fix (a). It failed before that fix.
+- Full suite `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`: 22 passed, 0 failed, 0 not run, exit 0 (pwsh
+  7.4.6 on Linux). The first run of this review failed on the two suites in (a) and (b); their cause is above, and the rerun
+  passed. The page tests `test_page_board_reports.mjs` and `test_page_stop.mjs` pass in that run.
+- `scripts/test_journal_store.py` (271 PASS lines) and `scripts/test_journal_service.py` pass under python3 3.13, under the OpenCV
+  4.10 environment's 3.13 interpreter, and under python3.8 (3.8.20). `test_camera_v2.py` and `test_vision_core.py` pass under
+  python3 3.13 and the OpenCV 4.10 environment. Under 3.8.20 here they fail at import (no `cv2` module): an environment gap, not a
+  result.
+- **Mutation check on the code this review added.** 9 mutants of `webui-server.ps1` (scratch copies, one change each, from
+  `s12/mutate3.py`): the parameter skip after a refused BASE, the null-return-code rule, the Y BASE check, the STOP gate before the
+  Y MOVE, the profile refusal, the awaited gate, the off-target gate and its recording, and the purge's refused open. 9 killed,
+  0 survived.
+- Not run: Windows PowerShell 5.1 on the machine PC, and any live MOVE on the machine (with a hand on the E-stop).
+
+## 2026-10-21 (step 13) — Z is a labelled belief: a nozzle counts as down while it is commanded below clear, inside its busy window, or held by an unconfirmed move; a Z move waits for a STOP to be carried out and for ARM, a Z DOWN also waits for the gantry and the feeders; the feeders, conveyor, clamp and rail wait while a nozzle is down; the 2 mm allowance is a total; a timing measurement exists. The timing model is assumed and Z stays open loop (open for hamed)
+
+**What changed.**
+- **Z is a labelled belief.** `Set-NozzleZBelief` records each Z move in `z_state`: the commanded steps, the time it was sent, `busy_until_ms = now + base_ms + ms_per_mm × |mm|` (`$zTimingCfg`: base 300 ms, 100 ms/mm, `source 'assumed'`, `window_ms` 3000, `margin_ms` 1000), the steps it started from, whether its frame left this PC, and its unconfirmed hold (below). Nothing has measured these figures. `/api/status` carries `z_belief` (`Get-ZBeliefStatus`): the server's label `Z: timed belief (assumed)`, which the page shows in Persian with this English in its title; each nozzle's commanded height, busy time left, believed-down flag, whether its last frame left, and whether it is held; and the gantry travel since a nozzle went down.
+- **A nozzle is believed down** while its commanded height is above `z_travel_clear_mm`, or while an unconfirmed move holds it, or inside the busy window of a move that started below clear (`Test-NozzleBelievedDown`). A move whose start is unknown counts as having started below clear.
+- **An unconfirmed move holds the nozzle.** A move whose frame did not leave this PC holds the nozzle at the height it was at before that move (`unconfirmed`, `held_from_steps`). The hold is not a time window. Only the operator's zero (`/api/head/z-zero-here`) or a head reset that homes the nozzle (`Invoke-HeadInit`) supersedes it. A later move that leaves this PC does not lift it: the earliest unconfirmed height is kept. The unconfirmed move's busy window is kept too, so a zero at once after it does not shorten it.
+- **The 2 mm allowance is a total since a nozzle went below clear.** `gantry_travel_since_clear_mm` adds the length of each gantry move made while a nozzle is down: every move through `Start-GantryMoveTo`, the jog (`/api/jog`, its own distance), the park route and the bottom-camera route. The length is the straight-line (Euclidean) distance between the move's two ends, a lower bound on the path (see residuals). The total starts again when every nozzle is believed up.
+- **A Z move waits for a STOP to be carried out, and for ARM.** `Get-NozzleZMoveRefusal` runs `Get-StopRefusal` first, in both directions: `stop_pending` while a STOP the second door accepted has not been carried out, and `stop_halted` while the machine is halted until ARM. It is checked in `Move-NozzleZ` (so the bottom-camera route and the measurement's strokes have it too), in `/api/head/z` and in `/api/head/z-to`. A Z UP is refused under a STOP as well (decision 8).
+- **A Z DOWN waits for the gantry and for the feeders.** `Get-NozzleZDownRefusal`: `z_down_no_gantry_state` when the ZMC is not connected, `z_down_gantry_moving` while `Test-AxesIdle` is false, and `z_down_feeder_stroke` while the feeder queue holds frames, read under its lock. A Z UP is never refused by these two rules. The feeder worker takes a frame off the queue and sends it under the same lock, so the count is exact about what is still to go; the gate ends when a stroke's last frame has left this PC.
+- **The feeders, the conveyor, the clamp and the rail wait while a nozzle is down.** `Get-NozzleDownBoardRefusal` (code `nozzle_down_board`) runs in `/api/feeder/advance`, `/api/conveyor`, `/api/clamp` and `/api/rail`. It names each nozzle believed down with its reason, and says nothing was sent. The moves through `Start-GantryMoveTo` (`/api/moveto`, `/api/park`) are refused by the travel check, which names the nozzle the same way, with no code.
+- **A timing measurement.** `GET /api/head/z-timing?nozzle=N&mm=D` (`Get-ZTimingRefusal`, `Invoke-ZTimingStroke`, `Invoke-ZTimingMeasure`): one stroke down to depth D, one back up to the height the nozzle had. Each stroke has its own window, the longer of `window_ms` and its predicted time plus `margin_ms` (the predicted time, `base_ms + ms_per_mm × mm`, is longer than 3000 ms from 27 mm). For each stroke it collects the head board's reports after the command and says whether the first `z,<pulses>,s` has the commanded SIZE. The sign is reported as sent and not compared, because its convention is not in this repository. It changes no model value: `head.z_timing` records `changed_model: false` and `sign_checked: false`. Refusals, each with a code: nozzle not fitted or not homed; depth outside 0 to `z_max_down_mm`, or not below the nozzle's height now; UDP 6666 not heard; a STOP pending or halted; the gantry moving or unreadable. A STOP served during the down stroke, or a STOP refusing the up stroke, ends the measurement with no up stroke, and the answer is the state. Any other refusal of the up stroke says the nozzle was left at depth.
+- **The page.** Card `zTimingCard`: the belief box, a nozzle select, a depth field and the button «اندازه‌گیری زمان Z», a `data-motion` control. `REFUSAL_CODE_FA` carries the ten step-13 codes (`z_down_feeder_stroke` included), and `REFUSAL_FA` carries text fallbacks for answers with no code. The card says Z stays open loop and that the heights are what this server commanded.
+- **The journal.** `journal_store.py`: `CLASSIFIER_VERSION` is 11 (it was 10 at step 12). New event kind `head.z_timing`; causes `z_timing` (a refused or half-way measurement) and `z_down_wait` (a Z DOWN waiting for a feeder stroke). `gantry_state` and `nozzle_down` (which takes the board gate's text) take the step-13 texts. `docs/JOURNAL.md` has the tables.
+
+**Found in review, and fixed.** (review of this step, 2026-10-21)
+1. Blocking: an unsent Z UP left the nozzle believed up once its busy window ended, so a gantry move could go through with the nozzle still at its height. Fixed by the unconfirmed hold. A second look found the first fix was undone by any later sent move, which replaced the record: an unsent Z UP from 33 mm and then a sent 1 mm Z DOWN read as 1 mm. Fixed: a later sent move keeps the earliest unconfirmed height (`held_from_steps`).
+2. Blocking: no STOP gate on Z moves. Fixed: `Get-NozzleZMoveRefusal` (STOP first, in both directions, then the Z-DOWN gate) in `Move-NozzleZ`, `/api/head/z`, `/api/head/z-to` and the measurement's strokes.
+3. Should-fix: the fixed 3000 ms window was shorter than the predicted move for depths over 27 mm (300 + 100 × mm > 3000), so an up stroke could start while the down move was still believed busy. Fixed: window = max(3000, predicted + 1000 ms), per stroke.
+4. Should-fix: the head's report sign was compared, though its convention is not in this repository. Fixed: the size is compared; the sign is reported and not checked, and the summary and the page say so.
+5. Should-fix: a Z DOWN was not refused while a feeder stroke's frames were still queued, although the planner's overlap rule (`smt-planner/src/overlap.rs`) is symmetric. Fixed: `z_down_feeder_stroke`.
+6. Should-fix: the travel count used max(|dx|, |dy|), which counts a 2 mm diagonal (2.83 mm of straight line) as 2 mm. Fixed: the Euclidean length (decision 4 of the first draft, taken in review). The comment on `Get-GantryMoveLengthMm` said the carriage travels that line; the code issues separate X and Y MOVEs, so the comment now says the length is a lower bound.
+7. Should-fix: a STOP that refused the measurement's up stroke was reported as a stroke stopped half-way. Fixed: a STOP code ends the measurement as stopped; any other refusal says the nozzle was left at depth.
+8. Should-fix: the page showed the belief label, the stroke texts and the held reason in English. Fixed: Persian, keyed by code, with the server's text kept in a title or in brackets.
+9. Nits: the route's `$zmm` spacing restored; the step-12 "covers every move" sentence is scoped below rather than rewritten.
+10. Harness: a feeder halt left by an earlier STOP case refused Z moves in a later `test_homing_sim` case; it is cleared there as Invoke-Arm clears it. `test_event_log` lists `Set-NozzleZBeliefSuperseded` and the STOP-gate functions.
+
+**Deviations from the plan.**
+1. The Z DOWN gate also sits on `/api/head/z` and `/api/head/z-to`, so the refusal carries its code before the move is sent. The plan named Move-NozzleZ alone; Move-NozzleZ refuses too.
+2. A Z DOWN is refused when the ZMC is not connected (`z_down_no_gantry_state`), because `Test-AxesIdle` cannot read the gantry with no ZMC.
+3. The measurement's depth must reach below the nozzle's height now (`z_timing_depth`, second text). The plan gave only "mm ≤ z_max_down_mm".
+4. A STOP during a measurement ends it with no up stroke, and the answer is the state, as the park and the bottom-camera routes answer a STOP. The plan does not say what a STOP does to a measurement.
+5. A Z UP is refused under a STOP and under `stop_halted`. The plan gave the gantry and feeder rules only; this is a decision (decision 8).
+6. The travel total lives in `$machineState`, so `/api/status` and the page read it with the other belief fields.
+
+**⚠ Residuals as built.**
+- **⚠ Z stays open loop, and the heights are commanded, not measured.** The head board reports no height. A stalled or lost lift is still recorded as moved, and in timed mode nothing detects it. The measurement shows what the board says about each stroke, not where the lift is.
+- **⚠ The timing model is assumed.** Base 300 ms and 100 ms/mm are not measured. The busy windows, and so the protection the travel total gives, are only as good as those figures. The label reads `timed belief (assumed)` until a measured model exists (hamed; cycle.json, step 15).
+- **⚠ The measurement lowers a nozzle on the machine, wherever the gantry stands.** It is refused while the gantry moves, but nothing checks what lies under the nozzle: a feeder, the board or the rail. The depth can be up to `z_max_down_mm` (42 mm). Run it with the nozzle over clear ground and a hand on the E-stop. The E-stop is single-channel and needs a person.
+- **⚠ A STOP during the down stroke leaves the nozzle down.** The measurement ends with no up stroke, and nothing raises the nozzle. The belief keeps it down, so the feeders, conveyor, clamp and rail stay refused. A Z UP is refused under `stop_halted` until ARM, so the nozzle is raised by a person after the machine is armed again (decision 7).
+- **⚠ A nozzle of unknown height is believed up, unless an unconfirmed move holds it.** A nozzle not homed, or one that did not reach its home sensor at the last head reset, is believed up by the travel check, as before this step. An unconfirmed move from an unknown height holds it down until the operator's zero or a home. Open decision 2.
+- **⚠ A Z frame that did not leave this PC still moves the recorded height.** Pre-existing (step 8, review 3). The hold makes an unsent Z UP count as down, which errs towards refusing; an unsent Z DOWN is recorded as down. Open decision 6.
+- **⚠ The travel count is a lower bound on the path.** X and Y are commanded by separate single-axis MOVEs on their own profiles, and the ZMC is not asked to interpolate them, so the nozzle can travel further than the straight line the count uses. A 2 mm by 2 mm move is counted as 2.83 mm, and its path may be longer. Decision 4.
+- **⚠ The feeder gate ends when a stroke's last frame has left this PC, not when the feeder has finished moving.** No completion is reported for a feeder stroke. No duration is invented.
+- **⚠ The conveyor, the clamp and the rail are not seen by the Z-DOWN gate while they move.** `nozzle_down_board` checks the belief when the command is sent. No completion is reported for them. Decision 11.
+- **⚠ Pump ON, the conveyor, the clamp, the rail and feeder advance are not refused by the STOP gate while a STOP is pending.** Those routes check ARM (`Test-Armed`), and for the feeders the halt inside `Add-FeederStroke`. A carried-out STOP disarms the machine, so they are refused from then on. Between the second door accepting a STOP and the main thread carrying it out, they are not refused. Pump ON is not in step 12's list of gated outputs either. Not changed in this step: adding `Get-StopRefusal` to those routes is a behaviour change (decision 13).
+- **⚠ `Test-AxesIdle` reads axes 0 and 1 only.** Axis 2 (Y2) is not read, because while it follows axis 1 its CONNECT is itself a running move. A Y2 move on its own is not seen by the Z-DOWN gate. Decision 12.
+- **⚠ A head report that arrives after its own stroke's window is taken by the next stroke,** if it arrives after that next stroke's command. The test documents this as a limit. Decision 5.
+- **Step 12's "covers every move" is scoped here, not rewritten.** It covered the ZMC gantry moves through `Start-GantryMoveTo`, valve ON, rotation, the purge and lamp ON. It did not cover Z lifts, which step 13 now gates. It did not cover the conveyor, clamp, rail or pump either (the residual above).
+- **Jog (`/api/jog`) sends its MOVE without a return-code check,** as at step 12. Step 13 did not change it.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit. Racking (Y1 against Y2) is undetected. The vendor boards acknowledge nothing, so a Z height is a belief. The effect of 106r on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. The timing model: keep 300 ms and 100 ms/mm as the belief until a measured figure exists, and where that figure is kept (cycle.json, step 15).
+2. A nozzle of unknown height: believed up as built unless an unconfirmed move holds it; or believed down until homed.
+3. Whether the measurement may run over a feeder or the board: a position check before the stroke, or an operator rule.
+4. The travel measure: the straight line (as built, taken in review), or a path length (|dx| + |dy|), which is the stricter bound for separate X and Y MOVEs.
+5. The late-report rule: a report after its window is dropped, not counted against the next stroke.
+6. Whether `z_heights` should stay unchanged when a Z frame did not leave (step 8, review 3, still open).
+7. After a STOP during the down stroke: raise the nozzle automatically, or leave it to a person after ARM (as built).
+8. A Z UP refused under a STOP and under `stop_halted` (as built; taken in review, not in the plan): a raise after a STOP waits for ARM. Confirm, or allow a raise under a STOP.
+9. A sent move does not lift an unconfirmed hold; only the operator's zero or a home does (as built, conservative). Confirm, or give the belief a physical check.
+10. The feeder gate ends when the last frame has left this PC (as built). The alternative is a completion report that the boards do not send.
+11. The conveyor, clamp and rail while a Z DOWN waits: a completion report, a timed model (none exists), or refusing them while a Z move is pending.
+12. Axis 2 in `Test-AxesIdle`: read Y2 when it is not following axis 1 (as built: not read).
+13. Pump ON, conveyor, clamp, rail and feeder advance under a STOP that is pending: add `Get-StopRefusal` to those routes (not done here; a behaviour change). Found in this review, not by a reviewer.
+
+### Tests
+- `scripts/test_interlocks.ps1` (new, table-driven, simulated head): 93 PASS, 0 failures. It runs the server's real route bodies (taken from `webui-server.ps1` by AST), a simulated head board that answers each Z frame after a set delay on a simulated clock, a simulated ZMC, and the fa-IR culture. It covers the STOP gate in both directions on the Z routes and the measurement, the Z-DOWN gate (gantry, no ZMC, feeder queue), the unconfirmed hold (not lifted by a sent move, lifted by the zero), the cumulative allowance, the busy windows, the board gates, the measurement's refusals and its timing (within 5 ms of the simulated delay), a head that reports the opposite sign, the Euclidean length, and the page-side codes and label. `Test-StopRequested` is stubbed so a STOP can be served at a simulated time; the server's own STOP path is covered by `test_head_commands.ps1` and the stop tests.
+- `scripts/test_page_z_timing.mjs` (new): 39 PASS, 0 failures. It runs the page's inline script in a vm: the belief card (Persian label with the English in its title, rows, the held reason, escaping), the nozzle select, the measurement's request and timeline, the ten step-13 codes, the text-only fallbacks, and the toasts.
+- `scripts/test_page_board_reports.mjs`: 57 PASS. `scripts/test_page_stop.mjs`: 64 PASS.
+- `scripts/test_journal_store.py`: 272 PASS lines under python3.8 (3.8.20), python3 (3.13.16) and the cv4env interpreter. `scripts/test_journal_service.py`: 166 PASS lines under the same three. The `CLASSIFIER_VERSION` pins are 11.
+- PowerShell suites, on pwsh 7.4.6 under Linux: `test_event_log.ps1` 161 PASS; `test_head_commands.ps1` 44; `test_motion_primitives.ps1` 51; `test_homing_sim.ps1` 39; `test_calibration_file.ps1` 114; `test_board_send.ps1` 27; `test_feeder_stop.ps1` 21; `test_board_reports.ps1` 107.
+- Full suite `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 under Linux, one run: 24 passed,
+  0 failed, 0 not run (215 s). The runner covers the PowerShell and page tests; the Python suites above are run separately.
+
+**Not yet.**
+- Nothing has been run on the machine. The suites use simulators, stubs and loopback.
+- Windows PowerShell 5.1 has not been run; the suites ran under pwsh 7.4.6 on Linux.
+- The measurement has not been run against a lift on the machine, so the head board's answer to a timed stroke is unobserved, and its sign convention is unknown.
+- The timing model waits on hamed's measurement and on cycle.json (step 15).
+- Jog, and the datum and home routes: return-code checks and arrival read-back, as in step 12.
+
+## 2026-10-21 (step 15) — feeder positions, pick and place depths, the board surface, tips, packages and the reject station are data the server owns in feeders.json and cycle.json; every depth is commanded, not measured, and the Z timing model can be set from an operator's figure, live (open for hamed)
+
+**What changed.**
+- **Two files the server owns.** `feeders.json` (80 feeder records) and `cycle.json` (Z timing, tips, board touch points, packages, the
+  reject station, the cycle settings) are written only by the `/api/feeder/*` and `/api/cycle/*` routes. Both are gitignored. A file
+  that is unreadable, a version this server does not read, or missing while a `.bak` or a temporary copy is beside it, is refused and
+  never replaced (`Read-DataFile`). Every field is checked before a write; a write is atomic and keeps the previous file as `.bak`.
+  The schema, the routes and the refusal codes are in `docs/CYCLE-DATA.md`.
+- **Feeders.** `/api/feeder/teach` records the feeder's position from the ZMC now (`?DPOS`), with the datum it was taught under. It
+  goes through the Test-GantryReady rule (`Get-GantryReadyProblem`: ARM, the ZMC, the gantry enabled, a datum, a `corner_manual` datum
+  refused while switch homing is available, the axes idle, no unjudged move) and the soft limits. `/api/feeder/depth` records a
+  pick depth from the nozzle's commanded depth, referred to the reference nozzle through its tip delta. It needs no ARM and moves
+  nothing, but it is gated: the feeder must be taught; the gantry must be settled and not off target; the nozzle must be over the
+  pocket within 1.0 mm **by the server's belief** of its place (the gantry counter plus the calibration's top link and offset); the
+  head must not have restarted; the nozzle must not be in, or holding, a Z move; its height must be known, below home and within
+  `z_max_down_mm`; and it must have a tip delta. With no calibration that gives the nozzle's place, no depth is recorded. `/api/feeder/set` sets the pocket angle, interval (10..500 ms, legacy default 50), settle, kind, advance and enabled.
+  `/api/feeder/visit` moves the top camera over a taught pocket through `Start-GantryMoveTo`, with its gates and the step-13 travel
+  allowance. It is the only motion in this step.
+- **The board surface.** `/api/cycle/board-touch` records a touch point: the nozzle's place (G + top_link + offset, from
+  `nozzle-calibration.json`), its commanded depth, the datum and whether the offset is measured. The surface is a least-squares plane
+  through the points, each referred with its nozzle's tip delta; a target is inside the touched area when it is within 3 mm of their
+  convex hull. `/api/cycle/board-clear` removes the points and keeps everything else.
+- **Tips.** `/api/cycle/tip` sets nozzle n's delta from C6's bottom focus (both nozzles calibrated, converted from steps to mm with
+  `z_pulses_per_mm`) or from a touch pair (the same spot within 1 mm). The reference nozzle is zero.
+- **Packages and the reject station.** Five nominal thicknesses (0201 0.23, 0402 0.35, 0603 0.45, 0805 0.6, 1206 0.6 mm) until a
+  measured one is set. `/api/cycle/reject/set-here` records the reject station at the gantry's point under the same gates as a teach;
+  `/api/cycle/reject/drop-depth` sets its drop depth, up to `z_max_down_mm`.
+- **The Z timing model.** `/api/cycle/z-timing/set` writes `base_ms` and `ms_per_mm` as `source: measured` and changes the model that
+  Move-NozzleZ's busy windows use from the next Z move on. The figures are the operator's; this server measured nothing here.
+- **Cycle settings.** `/api/cycle/set` sets the blow time, the pick and place dwells, the hover, the placement press, the pick bite and
+  the console flag. **Blow cannot be switched on**: `blow_enabled` true is refused with `blow_polarity_unproven`.
+- **Start-up.** cycle.json is read once and its Z timing model replaces the built-in one. An unreadable cycle.json keeps the built-in
+  model (`assumed`); an unreadable feeders.json means no feeder is used. Both are journalled as `config.file_unreadable`.
+- **Park, shown and not resolved.** `machine-state.json` gives park X 560, Y 94.2 mm, and the code default is 557.0, 118.1 mm.
+  `/api/cycle/data` shows both and the value in use (the file's, as before). Nothing chooses between them.
+- **The journal.** `journal_store.py`: `CLASSIFIER_VERSION` 12; the new event kind `feeder.taught` (config, info, a Persian title); the
+  cause `cycle_data` (a refusal of this step's own checks), which is the first refusal rule (`^Cycle data refused`). Every write route
+  records `config.changed`; teaching also records `feeder.taught`. `journal_service.py` watches `feeders.json` and `cycle.json`.
+  `docs/JOURNAL.md` has the tables.
+- **The page's refusal texts.** `webui/index.html`'s `REFUSAL_CODE_FA` has one Persian sentence for each of the 43 codes that the step-15
+  section and its routes can answer with (test (24) of `scripts/test_cycle_data.ps1` checks it). Text only: no card, button or form uses
+  them yet (step 16).
+- **`.gitignore`.** `/feeders.json`, `/cycle.json`, `/run-plan.json`, `/run-state.json`, their `.bak` copies and the temporary copies.
+
+**Found while building.** (found by the tests, fixed in this step)
+1. Under PowerShell 7, `ConvertFrom-Json` turns an ISO-8601 text into a `DateTime`, so the server refused its own `cycle.json` and
+   `feeders.json` on read-back ("taught_at is not a text"). Fixed: the times are kept as the `o` text the server wrote (`ConvertTo-CycleStored`),
+   and the text check accepts a `DateTime`. Windows PowerShell 5.1 keeps the text, so the fix is the same on both shells.
+2. An empty JSON object (`"tips": {}`) gives `PSObject.Properties.Name` one `$null` name, which was read as a key `''` and refused a
+   fresh `cycle.json`. Fixed: `Get-CycleKeys` at every key read.
+3. `scripts/test_page_board_reports.mjs` failed on six step-15 codes that the server writes as literals (`calibration_frame`,
+   `calibration_missing`, `calibration_unreadable`, `gantry_position_unread`, `offset_missing`, `top_link_missing`). The check is an existing
+   one and was not changed; the fix is the `REFUSAL_CODE_FA` entries above (extended to 43 codes in review, see below), as step 13 did for its codes.
+4. `scripts/test_journal_store.py` pinned `CLASSIFIER_VERSION` at 11 and a reclassification check expected "11", and `docs/JOURNAL.md`
+   lacked the two new kinds. Both fixed: the pins are 12 and the tables have the rows.
+
+**Found in review, and fixed in this step.**
+1. A package, reject, tip or board-point field with no default was read as 0 when it was absent. Now it is refused, and the sentence names
+   the field (`Test-CycleRequired`).
+2. A field the server does not know was dropped on read, so a hand edit with a misspelt name was lost on the next write without a word.
+   Now it is refused, at file level and in every section.
+3. A key not written as the server writes it (`"03"`, `"02"`) was accepted and renamed. Now it is refused.
+4. A file's `blow.enabled: true` was switched off on read. Now it is refused with its reason, and the operator sets it to false by hand.
+5. A change the reader would not read back is now refused before the save (`readback_refused`). Test (18): a pick depth of 92 mm, from a
+   tip delta of -50 mm, is outside the reader's ±50 mm, and nothing is written.
+6. A feeder depth needed no pocket check and no taught feeder before it was recorded (and an untaught feeder got a record of its own). It
+   now needs the pocket within 1.0 mm by belief, a taught feeder, a settled gantry not off target, a head that has not restarted, and a
+   nozzle that is neither in nor holding a Z move (`Get-NozzleWorkGate`, `Get-GantrySettledProblem`).
+7. The Persian sentences covered 32 codes. The step-15 section and its routes answer with 43. Test (24) reads the codes and checks each one.
+8. Choice words (`touch`, `bottom_focus`, `pneumatic`, `unknown`, `before_pick`, `after_pick`) were not exact in a file. Now they are; the
+   routes still accept them in any case.
+
+**Deviations from the plan.**
+1. A board point carries two fields the plan did not list: `datum_id` (the datum it was touched under) and `offset_measured`.
+2. Bottom focus is converted from focus steps to mm with `z_pulses_per_mm` before it is stored; the plan wrote the difference of steps.
+3. `Get-PickDepth` and `Get-PlaceDepth` are pure functions with tests, and no route calls them yet. The routes that write them are the
+   executor's (later steps). They also take the cycle data and the depth limit as arguments (`Get-PickDepth($feeder, $n, $cycle, $zMax)`,
+   `Get-PlaceDepth($n, $x, $y, $pkg, $cycle, $zMax, $datumId)`), where the plan wrote `Get-PickDepth($f, $n)` and `Get-PlaceDepth($n, $x, $y, $pkg)`,
+   so that the arithmetic is tested on objects, with no file and no machine.
+4. Blow may be stored as off and is refused on. The plan allowed the file to say `enabled: false` only, and did not say what a route
+   does with `true`; it is refused.
+5. The Z timing model from a measurement is typed in by the operator from the step-13 measurement. The server did not measure it.
+6. Every mutating route is a POST. A GET to one is a 404.
+7. The `REFUSAL_CODE_FA` entries are on the page, which the plan puts in step 16. They were required by an existing check (see Found, 3).
+8. The plan's line numbers for the park and the teach gate are stale (the park defaults are at 2717-2718, the gate is `Get-GantryReadyProblem`).
+9. The pocket check (1.0 mm, by belief) is not in the plan. It makes a feeder depth need a calibration with a top link and offsets, so no
+   depth can be recorded before the calibration exists.
+
+**⚠ Residuals as built.**
+- **⚠ Every pick and place depth is a commanded depth, not a measured one.** The head board acknowledges nothing, so a stored depth is
+  the depth this server sent. A feeder's pick depth is recorded at the moment the operator presses record. The server refuses unless the
+  nozzle is within 1.0 mm of the pocket **by its own belief** of the nozzle's place (the gantry counter plus the calibration's top link and
+  offset). That is a tolerance on a belief, **not a sensor**: nothing sees the part, the tip or the pocket, and the check is only as good as
+  the counter, the calibration and the offsets it adds. A nozzle 0.9 mm off the pocket passes.
+- **⚠ The Z timing model written by `/api/cycle/z-timing/set` is the operator's figure, and it is live.** A too-small `ms_per_mm` or
+  `base_ms` lets a nozzle be counted as up sooner than it is, and the travel allowance is only as good as that count. Nothing checks
+  the figure against the step-13 measurement that produced it.
+- **⚠ The board surface and the touched area are a model.** A plane through the touch points, with a target accepted inside their hull
+  plus 3 mm. Nothing checks what lies under a placement, and no executor uses the surface yet.
+- **⚠ The feeder visit moves the gantry.** It is the only motion in this step. It takes the gantry's gates and the step-13 travel
+  allowance, and nothing checks the feeder or the board under the top camera's path beyond those. The soft limits are the host's
+  own: no controller or drive enforces a travel limit, so a soft limit that is wrong is not caught by anything else.
+- **⚠ The reject station is a recorded point with a drop depth.** Nothing checks that a bin is under it.
+- **⚠ Blow is not switchable.** The blow valve's polarity is unproven, so `blow.enabled` stays false and `/api/cycle/set` refuses true.
+- **⚠ The park position is two values, and the file's is in use.** Shown, not resolved. Until the owner decides, a park move goes to
+  560, 94.2 mm, and the code default is 557.0, 118.1 mm.
+- **Teaching reads the gantry and trusts the operator's word for the pocket.** The position is `?DPOS` converted to mm, soft-limit
+  checked, and recorded under the current datum. The top camera centred on the pocket is the operator's judgement.
+- **A datum mismatch is shown, not refused.** Points and feeders taught under another datum are kept and counted. Decision 1.
+- **Nothing reads most of the stored values yet.** `r_timing`, the placement press, the pick bite, the hover, the dwells, the pocket angle,
+  the interval, the settle, kind, advance and enabled are stored and checked, and no executor uses them.
+- **The standing residuals are unchanged.** The E-stop is single-channel and needs a person, and it is the only stop known to reach all
+  three controllers. There is no external device monitoring (EDM) and no guard interlock. No controller or drive enforces a travel limit;
+  the soft limits live only in this host. Racking (Y1 against Y2) is undetected. The vendor boards acknowledge nothing, so a Z height is a
+  belief. The effect of 106r on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. A datum mismatch: shown and kept (as built), or refused for a placement target and a teach?
+2. Bottom focus: a tip delta from focus needs both nozzles calibrated (as built). Accept a single calibrated nozzle with its reference?
+3. Blow: refused on (as built). Its polarity is the open question (docs/udp-protocol.md §10.30).
+4. Teach: ARM and the Test-GantryReady rule (as built), including the refusal of a `corner_manual` datum while switch homing is available.
+5. A pick depth: no ARM, but gated (as built). Confirm, since the depth is recorded with the nozzle at its height belief and over the pocket by belief.
+6. The two extra point fields, `datum_id` and `offset_measured` (as built).
+7. Every mutating route is a POST (as built).
+8. Teaching writes both `config.changed` and `feeder.taught` (as built).
+9. The park position: which value stands, the file's 560, 94.2 mm or the code default 557.0, 118.1 mm? Shown, not resolved.
+10. The Z timing model from a measurement: written live (as built). Should a change to it wait for a Reset or for ARM, and should the figure come from
+    the server's own measurement of the step-13 strokes rather than typed in?
+11. The pocket tolerance: 1.0 mm by belief (as built, `$cycleReachMm`). Is 1.0 mm the figure, and should a calibration be required first (as built)?
+12. Required fields have no default (as built): a missing package thickness, tip delta, reject position or board-point field is refused.
+13. Unknown and non-canonical keys are refused, not dropped or renamed (as built).
+14. The depth route syncs the hardware state first (as built), as teach and board-touch do.
+
+### Tests
+- `scripts/test_cycle_data.ps1` (new): 208 checks, 0 failures, exit 0, under pwsh 7.4.6 on Linux and the fa-IR culture. It covers the plane
+  fit and hull, a target outside the touched area, the tip arithmetic in both directions, missing inputs as codes, a depth over
+  `z_max_down_mm`, the teach gates, the stored `datum_id`, an interrupted atomic write leaving the old file, a torn file refused and
+  left byte-identical, NaN and infinity refused, the route wiring, the park report, the Z timing model at start-up, the package and
+  reject routes, the board touch pair, the focus refusal, and the journal kinds and rule order. The review added (15) to (24): required
+  fields, unknown and non-canonical keys, the blow switch in a file, case-sensitive choice words, the read-back refusal, the depth gates
+  (head restart, busy window, unconfirmed hold, gantry moving, a pending move, off target across depth, teach, touch and reject), the
+  pocket tolerance, the absolute positions, the defaults and nominal thicknesses, the GET-only views, and the Persian sentence for each code.
+- Mutation check, 14 mutants of the step-15 code (sign of the top link and of the tip, the missing `.bak` seed, the culture of the
+  number format and parse, the interval and 1206 defaults, the visit's Y, the Y scale, the missing `.bak` on write, the rule order, the
+  teach's soft limit, the place margin): each is killed by `test_cycle_data.ps1`, which exits 1 for every one of them. The four that
+  survived the review's first pass (M1 and M6, the top-link X sign; M7, the interval default; M8, the 1206 nominal; M9, the visit's Y; M10,
+  the Y scale) are killed now. M5 stops the script part-way (its checks after the culture parse fail first), and it still exits 1.
+- `scripts/test_page_board_reports.mjs`: 57 PASS, 0 failures, after the `REFUSAL_CODE_FA` entries (Found, 3), and after the sentences the
+  review added for the step-15 codes that had none (test (24) of `test_cycle_data.ps1` checks every one).
+- Full suite `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 under Linux: 25 passed, 0 failed, 0 not run,
+  exit 0 (the baseline was 24; the one added is `test_cycle_data.ps1`). The first run of this step had one failure, the page check in
+  Found, 3; the rerun after the page change passed.
+- `scripts/test_journal_store.py` (276 PASS lines, 0 FAIL) and `scripts/test_journal_service.py` (166 PASS lines, 0 FAIL), each under python3.8
+  (3.8.20), python3 (3.13.16) and the OpenCV environment's interpreter (3.13.16). The store test has the `cycle_data` rule-order and
+  classification checks, and the archive now checks `feeders.json` and `cycle.json` and their `.bak` copies.
+- A diff check: `webui-server.ps1` has no removed line (five hunks, all insertions: 1,486 lines added and none changed), so the 106r comment and every other
+  existing check are unchanged. The added code uses none of the Windows PowerShell 5.1 exclusions (`??`, ternary, `-AsHashtable`,
+  `-Parallel`, `Join-String`, `&&`, `||`).
+
+**Not yet.**
+- Nothing has been run on the machine. The suites use stubs, simulators and loopback.
+- Windows PowerShell 5.1 has not been run; the suites ran under pwsh 7.4.6 on Linux.
+- The page (step 16): no card, button or form calls these routes.
+- The executor and the run plan (later steps): nothing moves a nozzle to a feeder or a board point from these files.
+  `Get-PickDepth` and `Get-PlaceDepth` are unused by any route.
+- Blow on, a measured Z height, racking detection, travel limits enforced by a controller or drive, and the effect of 106r on a Z lift.
+
+## 2026-10-21 (journal step 10) — the page's last four records views; the runner, the repeat test and the wobble test write records; a STOP now ends the fiducial read, the runner's start and the wobble sequence before their next move; the browser's old repeat history is moved into the journal once
+
+**What changed.** Tab 9 gets its remaining four views: «🏭 تولید» (the production report by day or shift, with a shift editor that posts the `shifts` setting), «🔧 نگهداری» (the usage counters, with «صفر کن» as a marker that deletes nothing), «📏 اندازه‌گیری‌ها» (repeat tests, wobble tests and homings, failed and aborted ones included) and «🎯 تنظیمات و کالیبراسیون» (the history of the nozzle offsets, the machine-state and job files, and the vision-calibration activations). The page's hooks now write records as well. The runner writes `run.start` once its fiducial read has passed, `run.end` as cancelled for a stop, a replaced paused list or a run with no moves, and `run.paused` from a run that was going, and the production record carries the same `run_uid`. `motionRepeatTest` writes one `repeat_test` record for each test the operator confirmed, done or aborted with its reason. `run4PointRunoutTest` writes one `wobble` record, done, failed or aborted. A one-time move copies the browser's `smtRepeatHist` into the journal. A STOP, Disarm, pause or cancel during a fiducial read now ends the read before its next mark, and starts no run; a STOP during a wobble sequence ends it before its next rotation (see below). No `journal_store.py`, `journal_service.py` or PowerShell file changed. The files changed are `webui/index.html`, `scripts/test_page_journal.mjs`, `scripts/test_journal_store.py` and the two docs.
+
+**Why it is safety-relevant.** The STOP path (`stopAutoJob`), the pause path (`pauseAutoJob`), the repeat test's motion routine (`motionRepeatTest`) and the wobble routine (`run4PointRunoutTest`) now call the journal. The calls were added after the action they report, not in front of it: each one posts to the outbox, which is asynchronous, and each is wrapped so that a throw cannot reach the code it records. The journal's requests are the only new requests, and each is made after the action it reports. The stop, pause and cancel routines themselves (`stopAutoJob`, `pauseAutoJob`, `emergencyStop`, `abortServerFetches`) are unchanged. What did change is where the page reads a STOP. In each place below the change only ever asks for less motion after a STOP:
+
+- **The fiducial read** (`readFiducials`) checks the STOP count before each mark it would move to, and once more after the last mark, which had no check of its own. Before, a STOP during a read did not stop the next mark's camera move (the page asked for it; whether the controller would have refused it is not checked here), and a STOP during the last mark's read did not stop that read's result from being kept.
+- **The runner's start** (`prepareRun`) starts no run and no manual step when a STOP, pause or cancel came during the read, and `journalRunBegin` refuses the same way. Before, a run or a manual step whose last mark was read during a STOP went on to its placement move.
+- **The wobble sequence** (`run4PointRunoutTest`) checks the STOP count before each rotation and before its return to zero. After a STOP it asks for no further rotation and no return to zero. Before, it went on with its rotations and turned the nozzle back to zero after the stop.
+- **The repeat test** (`motionRepeatTest`) moves as before. Its `abort(reason, text)` now records any end that follows a STOP or Disarm as `stop_during_test`, whatever the test was about to report, so a stop is not recorded as a marker the camera cannot see.
+- **The wobble's exception path** (an exception out of `rotateNozDeg`) now re-enables its button and records the test as aborted with reason `exception`. Before, the button stayed disabled until the page was reloaded, and nothing was recorded.
+
+⚠ **The record is not a safety function**: a journal outage costs the record, not the stop.
+
+**Requests, and STOP.** Every journal request still goes through `journalFetch`, into `journalInflight`, so STOP and Disarm never abort one, as in the 2026-10-20 entry. The requests this step adds are: `POST /api/page-event` (`run.start`, `run.end`, `run.paused`); `POST /api/measurements` (repeat and wobble tests, and the migration); `POST /api/usage/reset` (through the outbox); `POST /api/settings` for the shifts (sent at once, and queued only when the service cannot be reached or does not answer within 8 s); and `GET` of the production report, the usage counters, the measurements, the configuration history and the vision-calibration history, when their views are opened or refreshed. The production record's body gains a `run_uid` field. The PowerShell server re-serialises the body (`ConvertFrom-Json`, then `ConvertTo-Json`) and keeps the field in `production-log.jsonl`, and the journal's reader keys the run by it (`_project_production` in `journal_store.py`), so the page's `run.start` and that line are one run. `scripts/test_journal_store.py` section 11 checks it.
+
+**Residuals, as built.**
+
+- ⚠ The records say what the page asked for and what it saw. A `run.end` with `end_state: 'cancelled'` says a stop was requested, not that the gantry stopped. A `stop_before_start` says a STOP was seen before the first move, not what the gantry did after it.
+- ⚠ The repeat-test and wobble figures are the page's measurements, not a certified calibration. The wobble's camera scale is not verified: its verdict says so, and its record carries `certified_0201: false`. The migrated `smtRepeatHist` rows are the old browser history, and are marked as such.
+- ⚠ The usage counters count commands sent, not actions confirmed (the view says so). A «صفر کن» marker is not evidence that a nozzle was cleaned or a part was changed; nothing is deleted, and the lifetime total stays.
+- ⚠ The E-stop is still not recorded: its input reaches no controller, so a press is not in the journal, and the records above never show whether the E-stop was pressed.
+- ⚠ The standing residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the head board's Z lifts, and the effect of `106r` on a Z lift is unproven.
+- ⚠ After a STOP during the wobble test the nozzle is left at the angle the sequence stopped at: the page no longer turns it back to zero. The on-screen line and the log say so. Check the nozzle before the next move.
+
+**Tests.** `scripts/test_page_journal.mjs`: 378 checks pass. Its new sections 11 to 18 and its section 10 extension against the real `journal_service.py` cover the four views, the shift editor, the reset marker, the repeat and wobble records for every end they can reach, the runner's start, end and pause records with one `run_uid`, and the migration. Against the real service the repeat and wobble rows read back, the shifts reach the production report as a saved setting, the reset appears as a maintenance event, and the migration reaches the service once. `scripts/test_journal_store.py`: 297 checks pass on Python 3.13, Python 3.8 and the camera environment's Python; its new section 22 stores the measurement bodies as the page sends them, once each, and checks the kind filter, the refusal of an unknown kind, that `run.paused` writes no run row, and that the route-test report counts a completed run once and lists a cancelled one apart. `scripts/test_journal_service.py`: 166 checks pass on the same three interpreters. `scripts/run_ps_tests.ps1` under pwsh 7 on Linux passes 17 of 17. No `.ps1` file changed.
+
+**Not verified.** No browser has run the page: layout, Persian rendering and Edge's behaviour are not checked. Windows PowerShell 5.1 has not run anything here. Nothing has run on the machine, and no datagram or request went to any machine address: every test used loopback or stubs.
+
+## 2026-10-21 (merge of the journal track into the production-cycle track) — the window's close posts a STOP to the second door before the journal's disarm, the held report port has one cause, a STOP through the door counts as two stops in the record, and each close of the window counts as one
+
+**What changed.** `track-journal` (journal steps 8 to 11: the launcher's journal, the records hub and views on the page, the Excel export) was merged into the branch holding production-cycle steps 8 to 15 and the step-11 pacing. The merge writes no new behaviour for the machine. Where both sides touched one thing, this is how both survive:
+
+1. **The window's close.** Journal step 8 (2026-10-20, above) wrote it as: the disarm POST (5 s), `launcher.session_end`, 500 ms, the kill. Production-cycle step 10 (2026-10-20, above) wrote it as: a POST to the server's second stop door on Port+1, the disarm POST, the kill. Merged: the door POST (2 s, no `Origin`, in a `try` of its own), the disarm POST (5 s, in a `try` of its own at its call site, its result recorded as `disarm_post`), `launcher.session_end`, 500 ms, the kill. The launcher records nothing about the door's POST.
+2. **One cause and one classifier version for the held report port.** The journal step 9 entry (above, "A name not changed here") left two names for one condition, `head_reports_unheard` (journal, `CLASSIFIER_VERSION` 6) and `board_reports_unbound` (production-cycle, version 12), as an open item. The merge keeps `board_reports_unbound`, the broader rule (it also covers Reset, `/api/head/z-home` and the armed variant). `head_reports_unheard` is removed from `CAUSES`, from `REFUSAL_RULES` and from `docs/JOURNAL.md`; its checks in `scripts/test_journal_store.py` moved to the surviving name with the same inputs and the same expected classification (a refusal and a warning), and a check that the old name is gone was added. Neither name had shipped, so no stored row carries the old one. `CLASSIFIER_VERSION` is 13, above both sides' values, so a database stored under either is re-classified at its next start.
+3. **The page's second Persian entry for the same refusal.** The journal track's `REFUSAL_FA` rule `/cannot hear the boards/` stays in the page, after the three production-cycle rules for the same condition, which take every text the server sends for it. It is therefore not reached by any text the server builds, and is kept as written rather than removed. Removing it is a decision for the owner.
+4. **The stop count** (the double count and the count at each close of the window, in the residuals below).
+
+**Statements in the entries above that the merge makes incomplete.** They stay as written and are corrected here. Journal step 8, "Why it touches safety": "The window-close disarm is the only stop the launcher asks for" is now the second of two (the door's STOP comes first). The same entry's "The launcher sends nothing new to the machine: the window-close disarm POST, its URL, its timeout and the `Stop-Ours` kill after it are unchanged" holds for those four, and the launcher now also posts to the server's own door on localhost, which makes the server send its stop frames. Its "It does not delay the disarm POST itself, which goes first": the door's POST goes first now, up to 2 s; the launcher's own writes still delay neither POST, because it writes nothing between the window's exit and the disarm's result. Journal step 9, "A name not changed here" and "`CLASSIFIER_VERSION` stays 6": settled as item 2 says, and 13 is the merged version.
+
+**Why it touches safety.** The window's close is the one place the launcher stops anything. With the merge it asks for two stops, a door STOP and then the disarm, in that order, each in a `try` of its own, so neither can skip the other, the record or the kill. The disarm goes up to 2 s later than journal step 8 sent it (not measured), and the 500 ms wait for the record still follows it. The page's STOP, the server's stop core, the second door and every stop frame are exactly as the production-cycle track built them; the merge changes none of them.
+
+**Residuals, as built.**
+- ⚠ A launcher that cannot reach the door still disarms, and nothing in the launcher's record says whether the door was reached: a POST that fails or times out is swallowed. A STOP the door accepts is journalled by the server (`safe_state` with cause `sentinel_stop`), so its absence there is the only trace.
+- ⚠ From the window's exit to the kill, worst case: 2 s for the door, 5 s for the disarm, 500 ms for the record, plus the launcher's writes after the POSTs. Not measured on the machine.
+- ⚠ `disarm_post` = `ok` still means only that the server took the request and answered it, and the door's answer is not read at all. Nothing acknowledges any stop frame: no drive, axis or vendor board confirms it.
+- ⚠ A STOP the page sends while the second door is listening is recorded as two stops: the door's carry-out (`sentinel_stop`) and the `/api/stop` beside it (`software_stop`), and the journal merges neither (production-cycle step 10, decision 3). With the journal track's header chip «🛑 N توقف امروز» and the maintenance view's `machine|stops`, both sum `v_stop`, a press counts twice in each. Checked on two such rows in the store (`v_stop` 2, `machine|stops` 2), not with a real press. The count is a record, not a measurement of how often the operator pressed STOP; nothing is gated on it. Merging the pair is open for the owner, as the production-cycle track left it.
+- ⚠ **Every ordinary close of the launcher's window now counts as one stop**, and no press is involved. The close step posts a STOP to the second door on every close, whether or not the machine is armed and whether or not anything ran (as long as the server is up), and the server records that as a `safe_state` with cause `sentinel_stop`, severity stop. The disarm that follows is `operator_disarm`, an info row the count leaves out, which is why the journal track's own close (the disarm alone) added none. So the chip «🛑 N توقف امروز» and `machine|stops` rise by one at each close of the window, and a day's stop count reads higher than the number of times anyone pressed STOP or anything faulted. Whether a close with nothing armed should be left out of the count is for the owner to decide: nothing in the merge changes the count and nothing in the store tells a close from a press except the disarm row that follows it. The three cases (a window close 1, a press with the door listening 2, a disarm alone 0) are pinned in `scripts/test_journal_store.py` as the state of the record today, and were checked on rows in the store, not with a real close.
+- ⚠ **A decision for the owner, not taken by the merge: the page test's port list.** `scripts/test_page_stop.mjs` section 9b used to allow the page to talk to 8080, 8082 and 8083 only; it now also allows `POST /stop` to the door's port (8081, or 8086 after the 8085 fallback), because the production-cycle track's page sends its STOP there too. That widens an existing pin by one method and path on one more port, with the loopback host and nothing else, and a mutant that adds a query string to the door's URL still fails it. Whether the pin should instead name the pair (the page's port and that port plus one) is the owner's to say.
+- ⚠ **The settings view's file list.** The records hub's settings view offers `machine-state.json` and `job.json` only (`JOURNAL_CONFIG_FILES`, pinned by a test), while the service also watches the production-cycle track's `feeders.json` and `cycle.json`. Their changes are journalled and archived and cannot be picked in that view. That is what the merge produced and not a decision; adding them is a change to the page and to that test, left for the owner.
+- ⚠ The journal's requests still never abort on STOP or Disarm (decided 2026-10-21, above), and the page's STOP still goes to the door and to `/api/stop` together. `scripts/test_page_stop.mjs` section 9b allows exactly `POST /stop` to the door's port (8081, or 8086 after the 8085 fallback) and nothing else beyond 8080, 8082 and 8083.
+- ⚠ The journal is a record and not a safety function: it stops nothing, prevents nothing and detects nothing in time. The standing residuals are unchanged: a single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. The E-stop input is mapped to no controller, so pressing it cannot be recorded, and there is no E-stop event kind.
+
+**Tests.** `scripts/run_ps_tests.ps1` on the merged tree under pwsh 7.4.6 on Linux with node 22: 27 passed, 0 failed, 0 not run. `scripts/test_journal_store.py` passes on Python 3.13 (333 checks), on the camera environment's 3.13 and on Python 3.8 (332 each, the openpyxl cross-check skipped there); `scripts/test_journal_service.py` (175), `scripts/test_evidence_archive.py` (18), `scripts/test_vision_core.py` (101) and `scripts/test_camera_v2.py` (172) pass on every interpreter that can import their modules (the 3.8 interpreter here has no OpenCV, so the last two did not run on it). The first full run of the merged tree had three failures, all from the merge, and each was fixed as follows:
+- `scripts/test_stop_sentinel.ps1` reads the launcher's syntax tree and wanted the disarm POST in a `try` of its own after the door's. The journal track had moved the POST into a function, so the call site is now inside a `try` and that check passes unchanged. **A second check in the same section 9k was weakened by the merge and is made strict again** (found by the review of the merge): "the door's POST is in the window-close step, after the browser has exited" took the first `WaitForExit` in the file, and the journal track had added one earlier in the file, inside `Stop-Ours`, so a door POST moved above the browser's start still passed. It now takes only the wait on the browser's process (`$ui` or `$uiProc`), requires exactly one, and requires the POST after it. A launcher with the door POST moved above the browser's start fails it (107 checks, 106 pass), and the real launcher passes.
+- `scripts/test_cycle_data.ps1` pinned `CLASSIFIER_VERSION = 12`; it is pinned to 13, as exactly, with a comment saying why.
+- `scripts/test_page_stop.mjs` pinned that the page talks only to 8080, 8082 and 8083; it now also allows `POST /stop` to the door and nothing else. A mutant that adds a query string to the door's URL fails it.
+Two of the journal track's checks in `scripts/test_stop_core.ps1` could not hold as written: they pinned the old wording of the head reset's held-port refusal (`UDP … is not open on this PC (…)`) and the journal track's own page rule as the first to match it. They are moved to the production-cycle wording and its first-matching page rule, which are the ones the server and the page now have: the same text is still required to reach a Persian entry, with no E-Stop required, and the server's own text is still pinned in three places. The Persian is now resolved through `REFUSAL_CODE_FA`. Two mutants (the code's Persian replaced by English; the journal's generic rule moved ahead of the specific one) each fail the check. `scripts/test_journal_store.py` has the version pins at 13 and the migrated checks for the removed name, and three new checks for the stop count above. `scripts/test_stop_core.ps1` has two new checks that pin the journal track's page entry `cannot hear the boards` as kept and behind the production-cycle entries for the same condition (a mutant that moves it ahead fails them and the older check).
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and the launcher's top level needs Windows and has not run since the merge. Nothing has run on the machine, and no datagram or request went to any machine address: every test used loopback or stubs. No browser has run the merged page, so the header with the journal's chips and banners beside the production-cycle track's board bars is checked by the page tests' structure, not by eye. Excel itself has not been run on the workbooks. A real STOP press has not been counted in the record. The entries of this log are kept in the order each track wrote them, none reordered or changed: the journal track's four entries were placed among the production-cycle entries by date, after the production-cycle entries of the same date. The production-cycle track's own order has its step 9 (2026-10-21) before its step 10 (2026-10-20), as it was written, and the merge leaves that as it was.
+
+## 2026-10-21 (0201 plan, commit C7) — a part on the nozzle is checked from three views, its R scale is measured before it turns, and the verdict is kept as evidence
+
+**What changed.** The camera service has three more session kinds in `vision_session.py`: `part`, `part_turns` and `part_verify` (`PartSession`, `PartTurnsSession`, `PartVerifySession`). The calibration card has two blocks: block 4, `#vcalA`, for a part on the nozzle, and block R, `#vcalR`, for the R test, in `webui/index.html`. The page runs them as it runs blocks 1 to 3: one plan from `/api/v2/session/begin`, one confirm, then the existing routes (`/api/moveto`, `/api/head/z-to`, `/api/head/r`, `/api/camera/light`). The one new command is the vacuum-off of 💨, `/api/head/valve?nozzle=n&type=vacuum&state=0`, which moves nothing. The plans:
+- **part** (📷, disposition `evidence`). The lower lamp goes on. Every nozzle the status believes down goes up and is waited for. The gantry goes to the bottom-camera station, `bcc − off_n`, unless it is already within 0.05 mm of it. Nozzle n goes to focus − T for its package. Then three views, with R turned +S90 between them, where S90 = round(90·|k_R|) from the active R record. With no R record it is 1600 steps, flagged `k_r_assumed`. The finish runs `part_from_views`, then `place_correction` with the signed k_R, then `correction_bounds_ok` against the expected angle. The verdict is stored as evidence (`pick_verify` or `pick_reject`) with the three crops, v, θ, the correction, σ, the checks, the calibration ids `{bottom_map, r_cal}`, the datum id and `scale_source: gantry_commanded`. Nothing is activated. A reject carries no correction in the answer.
+- **part_turns** (🔄, disposition `record`). The part at eight angles: one view, then seven turns of the chosen steps (400 to 1000, a whole number) with a view after each, then −7 steps back (net 0), then a closure view. `r_scale_from_turns` gives the R record (`r_cal`: signed k_R, angle rms, closure, backlash) and the centre repeatability. The record activates itself when its verdict is ok, as blocks 1 to 3 do.
+- **part_verify** (⟳ and ↔, disposition `report`). R is turned by the correction (`r_steps`), then an angle and a centre are measured, the gantry moves by `gantry_add` and back, and a centre is measured for |m4 − a|. The gantry move is bounded at 0.4 mm (`PART_VERIFY_MAX_MM`) and R at 1700 steps (`PART_R_STEPS_MAX`). It stores nothing and corrects nothing.
+
+The `page` executor is the one the card uses. The `server` executor is refused without a measured k_R (`r_cal_missing`), so the server never has to assume which way R turns. None of the three plans has an ask step: a part that is not seen ends the run with its reason. ⟳ runs part_turns first when no R record is active, then checks the part again with that record, so a correction made with the factory figure is never the one turned. ↔ repeats only the XY test after a turn, with 0 R steps and no rotation. 💨 is refused while a plan of this page is running, because a part let go in the middle of a plan's moves would drop onto the machine.
+
+`camera_service._prune_images` now keeps the image and the crops of every non-ok row, so a reject's evidence is not pruned along with a shared image.
+
+**The residuals, for every move these make** (the same words as block 3's warn-notes):
+- the E-stop is single-channel and needs a person: nothing stops this machine automatically except software that may itself have failed;
+- no external device monitoring (EDM);
+- no guard interlock;
+- racking (Y1 against Y2) is undetected;
+- no controller or drive enforces a travel limit: the soft limits live only in the PowerShell host, relative to this session's datum;
+- the head and gantry boards acknowledge nothing, so every Z height and R angle is what was sent, and no software stop is proven to reach the head board's Z lifts (`106r`'s effect on a Z lift is unproven);
+- a part held at focus − T is lowered by a belief about the nozzle's height. A run that ends part-way leaves the nozzle down and R at its last angle sent, and nothing raises it.
+
+Block R's warn-note names racking (Y1/Y2), EDM and the E-Stop, as block 4's does. The page test checks that every comment above the four functions that move the machine (`vcalPart`, `vcalPartRotate`, `vcalPartXY`, `vcalRCheck`) states every residual word.
+
+**What this is not.** It is not a safety function, and it applies no correction. There is no pick-and-place cycle yet, so nothing reads a `pick_verify` row, and there is no apply-to-placement button. The R record it may activate is a calibration write, automatic when its verdict is ok. The 1600-step fallback is a flagged guess, not a measurement. A part check that the camera ends part-way writes no evidence row, since a verdict exists only when the finish is reached. The 5 µm and 1° recovery bounds in the tests are the FakeRig's, not the camera's.
+
+**Tests:**
+- `scripts/test_vision_core.py`, 154 checks: under python3 3.13 and under Python 3.8 with OpenCV 4.8.1, both pass. The C7 checks cover the `correction_bounds_ok` skew against `expected_deg`, the `plan_part` refusals, the part_turns and part_verify plans and their bounds, and `r_scale_from_turns` for eight views with either sign of k_R.
+- `scripts/test_camera_v2.py`, 237 checks, on OpenCV 4.10, on the FakeRig over HTTP: a part held at a set offset is recovered to within 5 µm in v and 1° in θ; part_verify leaves the XY residual under 5 µm; part_turns recovers k_R with its sign to within 0.5%; a dropped second R datagram gives `r_not_turned` (a `pick_reject` row, its crops kept); a part that slides 0.1 mm between views gives `views_disagree`; an off-axis part at 0.3 mm gives `off_axis`, no correction, and a reject; a tombstone or an empty nozzle gives `terminals_not_found`; no bottom map gives `no_bottom_map`; the server executor without an R record gives `r_cal_missing`; the evidence pruning keeps every crop of a reject.
+- `scripts/test_vcal_page.mjs`, 339 checks, under node against stubs: ⟳ with no verified R begins part_turns, then a fresh part check, then part_verify, in that order, and with a verified R begins no test; a reject sends no part_verify and shows no correction, even when the answer carries numbers; ↔ is refused before a turn and afterwards repeats the XY move with 0 steps and no rotation; 💨 sends one valve command and is refused while a plan runs; a silent answer to 💨 is said to be unknown; the target from a component is 30 (mirrored 150, flipped −30, fiducial 40, wrapped to −170); the part's live lines; the canvas is drawn from the stored crop in the page's own tokens and not at all without them. Three mutants of the page (the R-first branch removed, a reject showing its correction, the release guard removed) each fail the new checks.
+- `scripts/test_evidence_archive.py`, 18 checks, under OpenCV 4.10 and Python 3.8.
+- The full `scripts/run_ps_tests.ps1` under pwsh 7: 16 suites, all pass (the page suites included, `test_vcal_page.mjs` among them).
+
+**Not verified.** Nothing ran in a browser or on the machine. The page has not been clicked through, and the part figures come from the FakeRig and from stubs. The 1600-step fallback is unmeasured. Windows PowerShell 5.1 was not run; pwsh 7 was. The placement line («جای‌گذاری») of plan0201 section 6 is not built, because there is no pick-and-place cycle to put it in.
+
+## 2026-10-21 (0201 plan, commit C7, review) — a correction part_verify cannot take is a reject; ⟳ never turns a part twice or on a check that did not measure a verified R; ↔ repeats the turn's own angle
+
+**What changed.** This supersedes two sentences of the C7 entry above: its ↔ line («0 R steps and no rotation») is wrong, since ↔ now sends the turn's own angle with 0 R steps; and its tests counts are replaced by the counts below.
+- **A correction part_verify cannot take is a reject.** `PartSession._finish` runs `_verify_move_check` after `correction_bounds_ok`. A gantry add over `PART_VERIFY_MAX_MM` (0.4 mm) or R steps over `PART_R_STEPS_MAX` (1700) gives a reject with `part_move_too_large` and `in_check: true`. Before, a check could say ok for a correction that part_verify then refused, so the operator saw a pass with no move that could follow it.
+- **An ok check keeps its bounds detail.** The move check returns no detail for a move inside its limits, and that empty result replaced the skew's detail (its basis and figure) in the answer's `bounds`. Only a refusal replaces the detail now.
+- **A turn is taken only at the R angle the check measured.** The part check records the R angle it was seen at (`r_steps_at_check`, from view 2). `PartVerifySession` refuses a turn (`r_steps` other than 0) with `pose_mismatch`, `why: r`, when R now differs from that angle by more than `PART_R_POSE_TOL_STEPS` (2), or when R cannot be read. A 0-step verify (↔) turns nothing, so it is not checked for this. `part_verify_params` requires `r_steps_at_check` as an integer and refuses a part without it (`bad_request`); it never guesses 0.
+- **A turn needs a measured, active R record of its own.** `r_cal_missing` with `why: turn` covers a check made with the factory figure (`k_r_assumed`), a check whose `r_cal_id` is not the active record, and a turn with no active record.
+- **A reject carries no correction in its answer.** `camera_service` nulls the correction keys (`PART_CORRECTION_KEYS`) in the answer to a non-ok part session. The evidence row keeps them, so the record shows what the check computed.
+- **Evidence writes share one lock.** `_save_pick_evidence`, `_save_calibration` and `_prune_images` each hold `_store_lock` for the whole write. A prune waits for a writer and cannot delete a crop that is being written. The uncommitted C7 code took the lock twice on one thread: the outer call, then the body it called, which took it again. `_store_lock` is not re-entrant, so the first calibration finish or part check would have waited for itself forever. The calibration probe hung there, and the inner acquires are removed; the two bodies now say the caller holds the lock. Found by running the probe, not by reading the code.
+- **The manual capture is not under the lock.** `capture_evidence` (the evidence button, not a session) predates C7 and still writes its image and row without `_store_lock`. This review does not change it, so the claim above is about the session writers and the prune only.
+- **The page's ⟳ turns a part once per check.** A turn clears the check it used (`VCAL.lastPart`), so a second ⟳ measures the part again before it turns it. A check made with the factory figure is never turned. A record that is stored but not activated (a warn or a fail of the R test) stops ⟳ with `VCAL_R_NOT_ACTIVE_FA`, and no turn is sent. 💨 clears the last check and the last turn, because the part may be off the nozzle.
+- **↔ repeats the turn's own angle.** It sends the `rotate_deg_actual` of the last turn with 0 R steps. The page sent 0 before, and the review's 20 deg case read that as 35 µm of centre residual.
+- **The R note follows the steps field.** Block R's warn-note shows the steps and seven times them back (`vcalRNoteRender`); it had fixed figures.
+- **Three refusals have their own text.** `pose_mismatch` with `why: r` says the R angle now and at the check, and that nothing turned. `r_cal_missing` with `why: turn` says the record is not active. `part_move_too_large` with `in_check` says the part was rejected and no correction is shown; without it, the text says no motion started.
+
+**The residuals, for every move these make** (the same words as C7's):
+- the E-stop is single-channel and needs a person: nothing stops this machine automatically except software that may itself have failed;
+- no external device monitoring (EDM);
+- no guard interlock;
+- racking (Y1 against Y2) is undetected;
+- no controller or drive enforces a travel limit: the soft limits live only in the PowerShell host, relative to this session's datum;
+- the head and gantry boards acknowledge nothing, so every Z height and R angle is what was sent, and no software stop is proven to reach the head board's Z lifts (`106r`'s effect on a Z lift is unproven);
+- a part held at focus − T is lowered by a belief about the nozzle's height, and a run that ends part-way leaves the nozzle down and R at its last angle sent.
+
+**What this is not.** It is not a safety function and it moves nothing new. The new refusals stop a turn that would have followed a check that did not measure it; they do not stop a machine that is already moving. The rotation bound of 1700 steps binds only where |k_R| is above about 18.9 steps per degree (1700 ÷ 90). At the stub's −17.81, a 90 deg correction is 1603 steps, under it.
+
+**Findings not taken.** The review's example of a 100 deg correction cannot occur at a symmetry of 180: the correction's rotation is taken in (−90, 90]. The rotation bound is kept as written; no test was changed to fit that example.
+
+**Tests:**
+- `scripts/test_vision_core.py`, 155 checks: under python3 3.13, and under Python 3.8 with OpenCV 4.8.1, both pass. The new check is `part_verify_params` refusing a part with no `r_steps_at_check`; the part_verify fixture now carries the field the check always sends.
+- `scripts/test_camera_v2.py`, 253 checks, on OpenCV 4.10, on the FakeRig over HTTP. The C7 review probes: a reject's answer with no correction keys while its evidence row keeps them; a 0.45 mm correction refused `part_move_too_large` in the check, and a 0.35 mm one that passes into part_verify; `_verify_move_check`'s cases; `part_verify` refusing 1755 R steps; a turn refused `pose_mismatch` (`why: r`) after R moved 5000 steps, and a 0-step verify accepted at that angle; a turn refused `r_cal_missing` (`why: turn`) with `k_r_assumed` true or a foreign `r_cal_id`; a part check and a plate both writing their crops under `_store_lock`, and a prune that waits while a writer holds it. The calibration probe that checks the lock runs a plain plate: it had a mid-run knock, which ends the run before any frame is stored.
+- `scripts/test_evidence_archive.py`, 18 checks, under OpenCV 4.10 and under Python 3.8 with OpenCV 4.8.1.
+- `scripts/test_vcal_page.mjs`, 353 checks, under node against stubs. New: ⟳ twice measures the part again before the second turn; an R test that says warn or fail (stored, not active) stops ⟳ with its text and sends no turn; a factory-figure check is not turned, with or without a verified R; 💨 then ⟳ measures again; ↔ after a 20 deg turn sends 20 deg and 0 R steps; the R note at 500 steps reads 500 and 3500, and a dash for an unreadable field; the three refusal texts and their figures. The ↔ check from C7 now expects the turn's own angle (4 deg in its stub). That expectation encoded the old behaviour and is changed, not loosened.
+- The full `scripts/run_ps_tests.ps1` under pwsh 7: 16 suites, 16 passed, 0 failed (the page suites included).
+
+**Not verified.** Nothing ran in a browser or on the machine, and the page was not clicked through. The part figures come from the FakeRig and from stubs. The 1600-step fallback is unmeasured. Windows PowerShell 5.1 was not run; pwsh 7 was. The pwsh run started before the last edit to `vision_session.py` (the bounds detail above); the PowerShell and page suites do not load that file, and the Python suites were re-run after it. The optional mutation checks were not run.
+
+## 2026-10-21 (0201 plan, commit C8) — the calibration history lists the 500 newest records; it can roll one back or write an older nozzle file again; the page stops calling unmeasured figures verified
+
+**What changed.** The plan said no entry was needed for C8. One is written, because a rollback and a nozzle-file write from an older record change what later moves do.
+- **The history.** `#vcalHistDet` in the calibration card lists the stored records from `/api/v2/cal/history?limit=500`, newest first. 500 is the most one answer carries, so the page shows the 500 newest; an older record is not on the page, and the count says so when 500 come back. Each row has the time on the Persian calendar, the kind, the key figures, the verdict and the active record (●). It is read when it is opened, and again with each read of the active record while it is open. Every field of an answer is escaped. The load writes only its own status line (`#vcalHistStatus`); an action's result has its own line (`#vcalHistOut`), so a refresh cannot erase what an action said. A stale answer does not replace a newer one. A camera service that does not answer, or is older than `/api/v2`, is said so.
+- **Rollback.** «فعال کن» on an ok or warn record that is not active asks one confirm; the text names what changes, and a warn record is named as boundary (⚠). It calls `/cal/activate` for that id; then, for top_plate and bottom_map, the preview scale of the now-active record is posted (`/api/topcam/cal`, `?cam=bottom`). The activation is written to the page's job log with its kind, its record id and, for a warn record, the boundary word. A fail record has no button, and `vcalActivate` refuses one without sending anything. A call with no level, or with a level other than ok or warn, is refused too: the page has no default. The camera service refuses a fail record as well (409, `fit_residual`), and any level other than ok or warn.
+- **Writing an older nozzle file again.** «↩ دوباره ثبت در فایل نازل‌ها» on an ok or warn `nozzle_axes` record calls `vcalAxesAccept`: one confirm (for a warn record it says the result is boundary); an activation if the record is not active, which is logged; then the record's own proposal to `/api/calibration/apply-offsets`, whose success `vcalApplyOffsets` logs as before. Block 3's «ثبت آفست‌ها در فایل نازل‌ها» takes the same path. Only a verdict of ok or warn writes offsets: the page refuses a fail record, a record with no verdict and a record with any other level before the confirm, and nothing is sent. Before this commit the page checked only for fail; the camera service's refusal to activate was the other guard.
+  - If the record is activated here and the write is then refused, the record stays active and the nozzle file is unchanged. The page says so on the line after the refusal.
+  - Activating a `nozzle_axes` record by «فعال کن» does not change the nozzle file. Only «↩» does.
+  - A nozzle whose focus depth is written is lowered to that depth by a later «رفتن روی دوربین پایین», without its height being measured. The confirm says so. The new offsets change where later moves go.
+- **data-motion on four routines** that start a routine of this page: `wizImprint()`, `wizBottomCal()`, `autoCenterAi()` (AI Center), and the matrix's «کالیبره», which runs `selectNozzleForCalib` and so `moveToBottomCam()`. None carried the marker before.
+- **Refusals.** `vcalChangeRefusal` is checked before activation, before the bridge click and before the offsets write. While the runner (`autoRunning`, `stepBusy`, `handStep`) runs, while a plan of this page runs (`VCAL.busy`), or while a routine of this page is registered in `PAGE_MOTION`, each action is refused with a line and nothing is sent. The bridge click had its busy and routine checks before; the runner check is new to it, and its refusal says that the bridge was not given.
+- **Honesty labels.** The reticle says 1.6× magnification (640 ÷ 400, the crop size) and an assumed 3.75 µm/px; it said 2.5× and «زوم دیجیتال». The nozzle-centre badge says «مقیاس فرضی ۳٫۷۵» on both its labels and no longer says «تایید شده (< 15µm)»; its under-15 label is neutral rather than green, and its figure is written in Persian digits. The matrix's tip column reads «نامعلوم» where it had a fallback tip name that the server does not send (`Micro Tip`); a tip type the server does send is shown as sent. The matrix's letter, wobble phase, focus depth and last-cal date are escaped.
+- **Comments.** Each block that this change adds or edits, and that moves the machine or changes what a move uses, restates the standing residuals: the activation, bridge and offsets paths, the history's render, load and actions, the two confirm texts, and AI Center.
+- **`docs/camera-integration.md`.** The `.tup` scales are 16.1 µm/px for Mark (proper rotation), 29.2 µm/px for xz (proper rotation) and 36.3 µm/px for xz0 (mirrored, det < 0). The doc had xz and xz0 together at ≈ 0.036 mm/px. Mark's and xz0's figures are computed from the matrix entries that the tests in `smt-migration/src/tup.rs` assert; xz's is the plan's figure, since `xz.tup` is not in this repository. The doc now describes the history as the 500 newest records, and the journal as having no event for an activation.
+- **`camera_service.py`.** A comment only: the crop is a 1.6× magnification (640 ÷ 400), not 2.5×.
+
+**Residuals, as built.** These hold for every move the activations and writes above are used by, and for the figures the badge and AI Center use:
+- the E-stop is single-channel and needs a person: nothing stops this machine automatically except software that may itself have failed;
+- no external device monitoring (EDM);
+- no guard interlock;
+- racking (Y1 against Y2) is undetected;
+- no controller and no drive enforces a travel limit: the soft limits live only in the PowerShell host, relative to this session's datum;
+- the head and gantry boards acknowledge nothing, so every Z height and R angle is what was sent; no software stop is proven to reach the head board's Z lifts (`106r`'s effect on a Z lift is unproven);
+- a nozzle lowered by a written focus depth is lowered by a belief about its height;
+- the µm figures are at 3.75 µm/px, which this machine has not measured. The badge's figures are the same whichever bottom map is active. AI Center jogs the gantry by the same offset, so that move is at the assumed scale. The move was already there before C8; C8 adds its data-motion marker and its comment, and changes no number;
+- a «↩» whose write is refused after its own activation leaves the record active while the nozzle file is unchanged (above). Activation is recorded in the page's job log only: no journal event records it, so a rollback is not in the journal.
+
+**What this is not.** No new routine moves the machine. The refusals stop an action that would change a scale or a nozzle file while a move is under way from this page. They do not see another window of this page, the server's own routines, or a machine that is already moving, and they are not a safety function. From the moment of activation, a rollback changes the scale that `centerOnMark`, recover-from-mark and the older wizards move by, and the R scale that ⟳ turns by; «↩» changes the offsets that «رفتن روی دوربین پایین» uses. Each is an operator's click behind a confirm. Neither is a safety function.
+
+**Deviations from the plan.** (1) The plan's badge rule, "unless a bottom_map is active", would have claimed a measurement, because the service computes the figure at 3.75 µm/px whatever map is active. The label always names the assumed scale. (2) The reticle rings are still computed at 3.75 µm/px; the reticle's text says so. (3) The matrix's fallback tip name is replaced by «نامعلوم», which the plan did not list. (4) The history's «فعال کن» and «↩» carry no data-motion, following the C6 convention for buttons that only change a record. They are gated by the refusals above and by the confirm. (5) A record whose verdict is not ok or warn is refused on the page for «فعال کن» and «↩», not only by the camera service; «↩» had no verdict check before this commit. (6) The 29.2 µm/px for xz is the plan's figure, not one read from a file in this repository. (7) The plan said every stored record is listed; the page lists the 500 newest, the most one answer carries. (8) The plan named no journal event for an activation; none was added. That is an owner decision. (9) The plan said no entry was needed for C8 (see the first line).
+
+**Tests:**
+- `scripts/test_vcal_page.mjs`: 432 checks, all pass under node against stubs (353 before C8, 79 added). They cover the text and markup (the four markers, the history card and its one button, the labels, the docs, the comments of the blocks listed above, this entry), the Persian date in each row and its fallback, the history's escaping and buttons per row, the load and its stale-answer guard, the refresh only while open, each activation and its confirm, the job-log line, the refusal of each action under each kind of running work, «↩» with an inactive, an active, a fail, an empty and an unknown-level record, the partial state, the race between a slow history answer and each action's result line, and boot (the badge's labels, the matrix's cells, the history read at boot).
+- The test's DOM stub now gives `innerHTML` and `textContent` one shared content, as a DOM does. Before, they were separate fields, so a write through one never replaced the other and an overwrite could not be seen. The boot stub is the same.
+- Thirteen deliberate breaks, each made in a scratch copy and not in the repository, were each caught by at least one new check: the history status written to the action line; the offsets allowlist removed; a default level of warn; the activation not logged; the AI Center comment's scale statement removed; the history read at 50 rows; the matrix letter unescaped; the under-15 badge green again; the bridge click given the activation context; the partial-state line removed; the boundary line removed from the offsets confirm; the history date column raw; a block button without its level.
+- `scripts/test_page_stop.mjs`: 53 checks, all pass.
+- Python, under the shared lock, each run exit 0 with no FAIL line. `python3` 3.13.16 with OpenCV 5.0.0: `test_vision_core` (155 checks), `test_camera_v2` (253), `test_evidence_archive` (18), `test_journal_service` (166), `test_journal_store` (263). The same 3.13.16 in the `cv4env` venv with OpenCV 4.10.0: `test_vision_core` (155), `test_camera_v2` (253), `test_evidence_archive` (18). Python 3.8.20: `test_evidence_archive` (18). `test_vision_core` and `test_camera_v2` did not run under 3.8, because `import cv2` fails there and no OpenCV build for that interpreter is available in this environment. That is a gap in what was run, not a pass.
+- The full `scripts/run_ps_tests.ps1` under pwsh 7.4.6, run under a shared lock with the other worktrees: 16 of 16 test files passed, 0 failed, 0 not run (the suite runs `scripts/test_vcal_page.mjs` and `scripts/test_page_stop.mjs` too). Windows PowerShell 5.1 was not run.
+
+**Not verified.** Nothing ran in a browser or on the machine, and the page was not clicked through: the race and the partial state were checked against node stubs of the camera service and the server. The Persian calendar text was checked under node's ICU only. `xz.tup` is not in this repository. The 3.75 µm/px is not measured on this machine. The history shows at most 500 rows. No journal event records an activation.
+
+## 2026-10-21 (merge of the 0201 track into the merged app) — the calibration card's commands now meet the production-cycle track's STOP gates and Z rules, the Z timing measurement joins the page's guarded routines, the held report port keeps one cause (a third name removed), and the 0201 entries sit among the others by date
+
+**What changed.** `track-0201` (the 0201 accuracy plan's commits C5 to C8: the calibration card that runs the camera service's plans, block 3's nozzle axes, the on-nozzle part check, the calibration history and rollback, and one journal commit) was merged into the branch that already held the production-cycle track (steps 8 to 15, with the step-11 pacing) and the journal track. The merge writes one new behaviour for the machine, an extra refusal (item 5). Where both sides touched one thing, this is how both survive:
+
+1. **Three places in `webui/index.html` were written by both sides.** `setTab` keeps the 0201 line that loads the card's active record and draws block 3 and the part check, and the journal's `journalViewShown()` for the records hub. The repeat test (`motionRepeatTest`), the wobble test (`run4PointRunoutTest`) and, without a conflict, the fiducial read (`readFiducials`) keep the journal track's whole body, with its STOP checks (a STOP or Disarm ends each before its next move) and its record, and are reached through the 0201 track's `pageMotion()` wrappers: a plan of the card refuses them while it runs. That refusal comes before the body, so it leaves no measurement record: it is not a test. The bodies are byte-identical to the journal track's (the merged `*Run` functions differ from its functions by the name line only).
+2. **`REFUSAL_FA`.** The 0201 track's reworded "Z position unknown" entry and the added "press Reset" entry sit with the production-cycle and journal entries. No entry of any side was removed by the merge: the one entry of the 0201 file's table that the merged table does not hold as it was, `Nozzle down … raise it`, is a base entry that the production-cycle track itself reworded.
+3. **One cause for the held report port, and it had a third name.** The recorded decision settled `head_reports_unheard` (journal) against `board_reports_unbound` (production-cycle). The 0201 track's commit "The journal classifies the head reset's refusal when the boards' reports cannot be heard" had added a third name for the same condition, `head_reports` (a refusal, a warning, a rule on "The head reset cannot hear the boards' reports", a row in `docs/JOURNAL.md`), without a version bump. The merge keeps `board_reports_unbound` only: `head_reports` is removed from `CAUSES`, `REFUSAL_RULES` and the cause table; `board_reports_unbound`'s rule already matches that text, and `scripts/test_journal_store.py` already held that exact input expecting that classification, so no check was dropped, and checks were added that the third name is gone: from the store (`CAUSE_INFO`, the rules, the stored rows) and from the cause table of `docs/JOURNAL.md`, whose checks until then went from the code to the docs only, so a stale row there would have passed; they now also require every row of that table to be a cause `CAUSES` has, and the held-port condition to have exactly one row (`board_reports_unbound`). It had not shipped, so no stored row carries it. `CLASSIFIER_VERSION` is **14**, above both sides' values (13 and 5), so a database stored under either is re-classified at its next start. The two pins moved from 13 to 14 in `scripts/test_journal_store.py` and the one in `scripts/test_cycle_data.ps1`, each with a comment, as exact as before.
+4. **Persian for the card's refusals.** The card's `VCAL_CODE_FA` had Persian for `run_busy` and `gantry_not_delivered`; the production-cycle server refuses with five more codes through `Send-Refusal` (`head_rebooted`, `gantry_board_restarted`, `board_reports_unbound`, `board_reports_unbound_armed`, `head_reset_unbound`), which `scripts/test_vcal_page.mjs` requires the table to word. They are worded in the card's own form (the plan stopped where it was and sent nothing more, then the remedy). The wording is this merge's, not the owner's. The card's fallback for a code it does not word now passes the code to `translateRefusal(msg, code)`, so a Z, rotation, lamp or move refusal that carries a production-cycle code (`stop_pending`, `stop_halted`, `z_down_*`, `nozzle_down_board`, …) is worded by the page's `REFUSAL_CODE_FA` and not left in English. Both are pinned by tests, each with a mutant.
+5. **The Z timing measurement joins `pageMotion()`.** `zTimingMeasure` (production-cycle step 13: one request that the server runs as a sequence, a Z lift down, the head board's reports, then up) is a routine that moves the machine by itself, in the sense of the 0201 card's own rule, and neither track knew of the other: the card's guard was written without it, and it was written without the guard. It is now `zTimingMeasure` → `pageMotion('zTimingMeasure', …)` → `zTimingMeasureRun`, with a Persian name in `PAGE_MOTION_FA`, so it is refused while a plan runs and a plan is refused while it runs. The page now has 20 such routines. Only refusals were added. It is a decision for the owner (below).
+6. **The log.** Both sides appended to the end of this file, so every entry from both sides is kept whole. The 0201 track's seven entries sit among the others by date, after the entries already there of the same date: the four dated 2026-10-20 before the production-cycle track's "2026-10-21 (step 9)", and the three dated 2026-10-21 at the end. Each side's own order is as it was written (the production-cycle track's step 9 dated 2026-10-21 still comes before its step 10 dated 2026-10-20).
+
+**Statements in the entries above that the merge makes incomplete or false.** They stay as written and are corrected here.
+- 2026-10-20 (0201, C5): "`webui-server.ps1` is not changed" and "Every command goes through the routes and refusals that were there before." The 0201 track's routes are the same four (`/api/moveto`, `/api/head/z-to`, `/api/head/r`, `/api/camera/light`), but the server they now reach is the production-cycle track's: each of them also refuses while a STOP is being carried out (`stop_pending`) and while a STOP has halted the machine until ARM (`stop_halted`); a Z DOWN also refuses while the gantry is moving or its state is not read, and while a feeder stroke is running (`z_down_gantry_moving`, `z_down_no_gantry_state`, `z_down_feeder_stroke`); and a gantry move longer than `travel_jog_mm` refuses while a nozzle is believed down (that rule was there at the base; step 13 widened what counts as down). The card already ends its run on any refusal whatever its code, and sends nothing more; what the merge adds is that these refusals now exist, and that the card words them (item 4).
+- 2026-10-20 (0201, C5, review): "It counted 17 routines; there are 19": the page has 20 self-moving routines (item 5). "Python 3.8 was only compile-checked" and, in C8, "`test_vision_core` and `test_camera_v2` did not run under 3.8": they ran here under 3.8.20 with OpenCV 4.8.1 and NumPy 1.24.4 taken from a package cache through `PYTHONPATH` (nothing was installed).
+- 2026-10-21 (0201, C8): "Activation is recorded in the page's job log only: no journal event records it, so a rollback is not in the journal", and the same sentence in `docs/camera-integration.md`. It did not hold on the 0201 branch either, because the journal service already watched `vision-cal/active.json` at the base: while that service runs, each activation or rollback is recorded as a `config.file_changed` event and a `vcal_activation` row (the records hub's settings view lists them, `/api/vcal/history`), and a «↩» write to `nozzle-calibration.json` is a recorded file change in the same way. It is the service's watcher that sees it: with the service stopped nothing records it, and the journal has no event for the operator's confirm. A dated note under the sentence in `docs/camera-integration.md` says so.
+- 2026-10-21 (merge of the journal track into the production-cycle track), item 2 and its tests paragraph: "`CLASSIFIER_VERSION` is 13", "it is pinned to 13" (`scripts/test_cycle_data.ps1`) and "`scripts/test_journal_store.py` has the version pins at 13". After this merge the version is 14 and the three pins are at 14 (item 3), each with a comment saying why; 13 was the value of that merge and not any more. The rest of that item holds: one cause, `board_reports_unbound`.
+- The test counts in the 0201 entries (for example 432 for `scripts/test_vcal_page.mjs`) are the 0201 branch's; the merged tree has 433. The counts in the entry of the previous merge (for example 333 for `scripts/test_journal_store.py`) are that merge's and are not the merged tree's either.
+
+**Why it touches safety.** The card moves the gantry, the Z lifts, the nozzle rotation and the camera lamps from a plan, and the production-cycle track built the server-side gates that those commands now pass through. The two were built apart, so the merge is where the card's commands first meet the gates, and where a guard that orders this page's own routines meets a routine it had not seen (item 5).
+
+**⚠ Residuals, as built.**
+- ⚠ **The card's plans have not been run against the merged server.** The page's code was run against stubs and the server's gates against the server's tests; they meet only in what is written above and in what follows, read from the code and not run.
+- The card is stricter than the server on the Z lifts it uses: it refuses a plan that moves the gantry with any nozzle it believes down, and it waits at least 300 ms plus 100 ms per mm after a raise (`VCAL_WAIT_BASE_MS`, `VCAL_Z_MS_MIN`), which is exactly the server's assumed Z timing model (`z_timing`, source `assumed`). If a `measured` model with longer times is set later, the server's busy window grows beyond the card's fixed minimum wait. The server counts a nozzle inside that window as down only for a move that started deeper than `z_travel_clear_mm` (10 mm), and the card's depths are a few mm, so the card is not expected to be refused on that account; that rests on the depths and not on a check, and it has not run.
+- ⚠ A routine's guard against a plan orders this page's own loops only. Another window of this page, the runner on the server and anything outside the browser are not seen by it. A routine of this page that is added later has to be put under `pageMotion()` by hand: nothing finds it. This merge found `zTimingMeasure` by comparing the two sides' new functions, not by a check, and `scripts/test_vcal_page.mjs` lists the 20 routines by name.
+- ⚠ **The card decides that a move has ended from `/api/status`, and since production-cycle step 9 that is a snapshot up to 1 s old.** The card's `waitUntilStopped` takes the first status that says `moving === false`, and then requires X and Y within `VCAL_REACH_TOL_MM` (0.01 mm) of the target, or it ends the plan with `move_not_reached`. The server answers `/api/status` from the state its last full sync left while that is under 1000 ms old, and `/api/moveto` syncs once after the `MOVE` is sent; `Test-GantryArrived`'s own comment says an axis can read idle before its move has begun. So a snapshot taken before the move began can say `moving: false` at the old position (the plan then stops with `move_not_reached`, safely and without a move wrongly counted as done), and one that says `moving: true` can make each short move wait up to about 1 s. Read from the code, not run: a 30-move plan may stop early or be slow on the machine, and is to be checked on the first plan, with a hand on the E-stop. No code is changed for it unless that run shows it.
+- ⚠ A refusal by the guard happens before the routine's body, so a repeat test, wobble test or fiducial read that is refused during a plan leaves no record in the journal, as a test that was never started would not.
+- ⚠ The journal records an activation of a calibration record through its file watcher, and only while the journal service runs. It is a record and not a safety function: it stops nothing, prevents nothing and detects nothing in time.
+- ⚠ The standing residuals are unchanged and hold for every move either side makes: a single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height and an R angle are what was sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven.
+
+**Decisions for hamed (not taken by the merge).**
+1. Keep or remove the guard on `zTimingMeasure` (item 5). It adds a refusal during a plan and nothing else; removing it restores the unguarded state of both tracks apart.
+2. The Persian of the five codes in `VCAL_CODE_FA` and the fallback's passing of the code (item 4) are this merge's wording and choice.
+3. The third cause name was removed under the recorded decision's rule (one name, `board_reports_unbound`), and the version made 14 by the same rule (item 3).
+4. The 0201 entries sit by date after the entries already there of the same date (item 6).
+
+**Tests.** `scripts/run_ps_tests.ps1` on the merged tree under pwsh 7.4.6 on Linux with node 22.22.0: 28 passed, 0 failed, 0 not run (the 27 of the previous merge and `scripts/test_vcal_page.mjs`). `scripts/test_vcal_page.mjs` has 433 checks, all pass; `scripts/test_page_journal.mjs` 383, `scripts/test_page_stop.mjs` 67, `scripts/test_page_board_reports.mjs` 57, `scripts/test_page_z_timing.mjs` 39. Python, every test in every interpreter that can import it (the three interpreters of this environment: `python3` 3.13.16 with OpenCV 5.0.0, the camera environment's 3.13.16 with OpenCV 4.10.0, and Python 3.8.20 with OpenCV 4.8.1 and NumPy 1.24.4 through `PYTHONPATH`): `test_vision_core` (155 checks), `test_camera_v2` (253), `test_journal_service` (175) and `test_evidence_archive` (18) pass on all three, `test_journal_store` (340 checks on the first, 339 on the other two, where the openpyxl cross-check is skipped). Three of those 340 are the checks of `docs/JOURNAL.md`'s cause table in the direction the docs checks did not go before (no row for a cause `CAUSES` lacks, no cause with two rows, one row for the held-port condition and none for `head_reports_unheard` or `head_reports`); a mutant that puts the `head_reports` row back into the table, run on a copy outside the tree, fails two of them. The first run of the merged tree had one failure, from the merge: `scripts/test_vcal_page.mjs` found the card's table without Persian for the five codes (item 4), and the merge was fixed, not the test. Two mutants of the page, each run on a copy outside the tree, are each caught: `zTimingMeasure` without its `pageMotion()` guard (the routines check names it), and the card's fallback without the code (the new check names it). Structure checks on the merged tree: no top-level name, element id, CSS selector, object key, poller or `setInterval` twice in the page (an AST pass); 261 functions and 67 routes in `webui-server.ps1`, none twice; 56 event kinds and 50 causes in `journal_store.py`, none twice.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, every test used loopback or stubs. No browser has run the merged page, so the calibration card beside the journal's chips and banners and the production-cycle track's board bars is checked by the page tests' structure, not by eye. The card's plans were not run against the merged server (above). The Persian wording of the five codes and of the Z timing routine's name was not reviewed by a Persian reader.
+
+## 2026-10-21 (step 16) — the page teaches feeders, pick depths, the board surface, tips, packages and the reject bin; four controls on it move the machine (a gantry visit and the nozzle's ▲ ▼ ▲▲); every depth it shows is commanded, not measured (open for hamed)
+
+**What changed.** `webui/index.html` only (no server file, no Python file). `webui-server.ps1` is untouched: the card calls the routes of step 15
+and two that already existed.
+- **The card.** «فیدرها و ارتفاع‌ها» (`#fdhCard`) at the end of the feeders tab, with its own `<style id="fdhStyles">` (every rule under `#fdhCard`,
+  on the page's design tokens) and its own script between `// === FDH BEGIN ===` and `// === FDH END ===` (every name `fdh`/`FDH`). Sections:
+  the feeder list (the feeders the job takes parts from, every feeder with a record, and ones added by number, each with chips: place taught or
+  not, depth known or not, kind, disabled, taught under another datum); one feeder (teach the place, record the pick depth, the six settings, visit);
+  the working nozzle and the Z step; the board's touch points and surface; the tip of each nozzle; the five package thicknesses; the reject bin and its
+  drop depth; the Z timing model; the heights and pauses. The routes it calls are in `docs/CYCLE-DATA.md` ("The page (step 16)"). Every check
+  stays the server's; the card parses a typed number (Persian and Arabic digits are read, a comma is refused) and sends nothing else it has
+  checked.
+- **What moves, exactly four controls.** «برو ببین» (`POST /api/feeder/visit`, a gantry move through `Start-GantryMoveTo` and its gates and the
+  step-13 travel allowance) and the working nozzle's ▲ (up), ▼ (down) and ▲▲ (up to home). ▲ and ▼ are `jogNozZ` and ▲▲ is `nozToTop`, the Heads tab's own
+  functions, so they take the server's Z rules (ARM, the STOP gate, the busy window, `z_max_down_mm`) and the page's `api()` handling unchanged. All four carry
+  `data-motion` (the page's rule that a control that moves the machine says so), and nothing else on the card does. «برو ببین» is a routine of the page under
+  `pageMotion('fdhVisit', ...)`, with its name in `PAGE_MOTION_FA`, so it is refused while a 0201 plan runs and while the job runner moves the camera. ▼ is
+  refused during a 0201 plan too (`VCAL.busy`); ▲ and ▲▲ are not held back by the card at all (corrected 2026-10-22, see the step 16 review entry: the
+  first version refused all three). After a visit the card waits for `/api/status` to say the gantry is idle **and** its counter is on the point sent (30 s at most, a STOP or a
+  Disarm ends the wait; corrected 2026-10-22: the first version waited for the first idle read alone, which the server documents can come before a move has
+  begun) and shows the gantry counter beside the point it sent. It does not say that the camera is over the pocket, and it does not say that the gantry arrived.
+- **The Z step is one page-wide value.** The Heads tab's `#zStepChips` gained a 0.05 mm chip, and `setZStep` marks that row and the card's row (1, 0.1,
+  0.05 mm) together. The card's ▼ **refuses** any other step (the Heads tab still offers 0.5, 5 and 10 mm) with a sentence that says so, and sends nothing; its ▲
+  goes with whatever the step is (corrected 2026-10-22: the first version refused ▲ too). The Heads tab's own behaviour is the same as before except the extra chip.
+- **Refusals in Persian.** A refusal that has a code is shown as the sentence for its code in `REFUSAL_CODE_FA` (no entry was added: the 43 of step 15 and the
+  codes of steps 12 and 13 were there), with the server's English under it. A gate that answers with no code (the gantry and nozzle gates of steps 12 and 13,
+  the profile and travel refusals) is translated by its text through `REFUSAL_FA`, as the rest of the page is; one rule was added, for the gate text
+  that refuses a `corner_manual` datum. A refusal changes nothing on the card and starts no re-read.
+- **When the card reads.** `GET /api/cycle/data` when the tab opens, on «خواندن دوباره از سرور», and after a write whose outcome the card cannot tell (a
+  non-JSON answer, a state with no error, a lost request, one that a STOP aborted); it says that it does not know whether the file was written, and
+  reads. A write that succeeds answers with the view. There is no read at boot and no poller. One request of the card is in flight at a time (corrected 2026-10-22: the first version said so and did not enforce it;
+  a second press is now refused with a sentence while one is unanswered, and «خواندن دوباره» too), and a read overtaken by a newer one is dropped. A typed value that was not saved stays in its field when the section is drawn again, unless the value stored
+  under it changed.
+- **Not changed.** The 0201 card, the journal's views, the server's gates, the stop path and every existing check. `webui/index.html` has one removed line
+  (the old one-line `setZStep`, replaced by the version above) and the rest of the diff is additions.
+
+**Why it touches safety.** The card makes two ways to move the machine easier to reach: a gantry visit to a taught pocket, and a nozzle jog that goes toward
+the board in 1, 0.1 or 0.05 mm steps, used on purpose to teach a depth by eye. Neither is new in the server (the visit route is step 15's and the Z routes are step
+13's, with their gates), and the card adds no gate of its own beyond the plan guard and the step check above. It also writes the depths and the board surface
+that a later executor will move by. A wrong depth taught here is a nozzle that a later step drives into a part or a board, so the way each depth is described
+matters as much as the control.
+
+**Deviations from the plan.**
+1. **Forms the plan did not list.** The card also has the Z timing figures with a confirm (the plan lists the source, assumed or measured), the cycle-settings
+   form (hover, press, bite, dwells, blow time, console pause: stored and checked by step 15 and read by nothing yet), a drop-depth field for the reject
+   bin (the plan lists it as «a drop depth»), adding a feeder by number, and a nozzle selector. All of them call step-15 routes and none moves anything.
+2. **Tips from C6 focus are a button, and the card reads no focus.** «از فوکوس دوربین پایین» calls the tip route with `source=bottom_focus`; the server answers
+   `tip_focus_not_measured` until both nozzles have a bottom focus measured. The page does not show that data or compute from it. The touch source works the
+   same way as the server defines it.
+3. **One `REFUSAL_FA` rule** (the corner-datum gate text), which the plan did not list. No `REFUSAL_CODE_FA` entry was added: the codes already had sentences, and the new test
+   now checks that each one does.
+4. **The visit waits for the status instead of answering at once** (30 s). The plan names the button; the wait and the counter readout are the card's addition, so that
+   the card does not say «sent» and leave the operator to guess when the move is over. It is a wait on a snapshot of `/api/status` that can be up to 1 s old (step 9). It ends
+   on a status that says idle with the counter on the point sent (corrected 2026-10-22; the first version ended on the first idle read), and without a verdict on a STOP, a
+   Disarm, a disarmed machine or the time, with a sentence that says what the last status read.
+5. **The downward jog is limited to three steps** on the card (corrected 2026-10-22: the first version limited ▲ too), and the Heads tab got the 0.05 mm chip, to make the plan's «1, 0.1 or 0.05 mm» true on both tabs.
+6. **No change to the server or to any Python file.** The plan's list for this step names the page only.
+
+**⚠ Residuals as built.**
+- **⚠ The depths the card shows are commanded, not measured.** The head board acknowledges nothing, so the figure beside a nozzle is what this server sent, and
+  the card says so in its own warning and beside the Z readout. Nothing sees the tip, the part, the pocket or the board, so a nozzle can be lower or higher than
+  the figure and the card cannot tell. The operator watches the tip from the side.
+- **⚠ «برو ببین» reads the counter, not the camera.** It claims no arrival: it shows the counter beside the point it sent, and says that the status read idle with the counter
+  on the point (to within 0.01 mm; the status rounds to 1 µm and 0.01 mm is a margin, not a measured following error), which is a statement about the controller's counter and nothing else. The soft limits it is checked against live
+  only in the PowerShell host; no controller or drive enforces a travel limit, and the feeder or board under the top camera's path is checked by nothing.
+- **⚠ The Z jog is open loop and the stop that reaches it is unproven.** ▲ ▼ ▲▲ take the server's Z rules, which count a nozzle as down by a model (step 13), not by
+  a sensor. The effect of `106r` on a Z lift is unproven, so a STOP may not stop a Z move that has begun.
+- **⚠ The guard against a plan orders this page's own routines only.** Another window of this page, the job runner on the server and anything outside the browser are
+  not seen by it. The card's guard is the same as the one of the 0201 merge, and has the same limit.
+- **⚠ The board surface and the tip deltas are still a model**, as in step 15: a plane through points the operator touched, tips referred to a reference nozzle.
+  The card shows the verdict of the server's fit (none yet, too few, collinear, built from n points) and points left out, but nothing checks what lies under a placement.
+- **⚠ The Z timing figures typed on the card are the operator's, and they are live.** The server cannot check them against the step-13 measurement that produced them
+  (step 15's residual, now one button away). The card asks first.
+- **⚠ Blow cannot be switched on, here or by the server.** The card has no blow switch.
+- **The card's limits are hints, and the server's are the checks.** (Rewritten 2026-10-22: the number boxes are now text boxes, see the step 16 review entry; the first version drew
+  `<input type=number>` with `min`/`max`.) The boxes carry the ranges the server accepts today in their `title` (the interval 10..500 ms, the Z timing figures, a package thickness up to 5 mm
+  and so on). They only tell the operator; the card sends what was typed once it has parsed it as a number, and a value outside the range is refused by the server, with a sentence. If the
+  server's range changes, the hints go out of step and show as a refusal, not as a wrong write. The checks the card makes of its own are that a typed number is a number (a refused box sends nothing
+  and says which one) and that a package name put into a handler is 1 to 12 letters or digits.
+- **The page is not a safety function.** Its wording is the stronger reminder, not a protection: the card's warning, the Persian sentence under every refusal and the
+  `data-motion` mark on the four controls tell the operator what is true, and stop nothing.
+- **The standing residuals are unchanged and hold for every move the card makes**: a single-channel E-stop that needs a person, and the only stop known to reach all
+  three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+  PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief;
+  no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven.
+
+**Decisions for hamed (not taken here).**
+1. Keep the Z timing form and the cycle-settings form on this card (as built), or take them off until an executor reads them? They only store and check.
+2. The 30 s the card waits after «برو ببین» for the gantry to stop (as built): longer, shorter, or no wait?
+3. The 0.05 mm chip on the Heads tab and the Z step as one value across both tabs (as built), or a separate step for the card?
+4. The card's ▼ refuses a Z step of 0.5, 5 or 10 mm (as built; its ▲ goes with any step since 2026-10-22). Should ▼ jog by those, with a confirm, or never?
+5. Tips from focus: a button that the server refuses until C6 has measured (as built), or hide it until then?
+
+**Tests.**
+- `scripts/test_teach_page.mjs` (new; 265 checks when written, 328 after the review of 2026-10-22 (see the entry at the end of this log), 0 failures, about 0.5 s): the page's one inline script runs in node's `vm` with a stand-in DOM, a fake clock and a
+  simulated server on loopback names; nothing leaves the process. It checks that each button calls its route with the right method, path and query (13 routes, no
+  other); that the card sends only the fields that changed; that a refusal changes nothing; that a lost, garbled or aborted answer is followed by a read and by
+  a sentence saying so; that STOP and Disarm end the visit's wait; that values from the files render escaped (hostile feeder, job, package and source names) and the
+  markup is balanced; that every refusal code the step-15 section and its routes write (55 codes, found by scanning the server source, including those written
+  through variables such as `$cr.code`, `$gate.code` and `New-CycleProblem`) has a Persian sentence of its own in `REFUSAL_CODE_FA`, and the gates without a code
+  translate by text; that the four motion controls, and only they, carry `data-motion`; that the visit goes through `pageMotion` and the jog is refused during a plan; that no
+  timer, storage, poller or boot request is in the block; that no id, name or selector clashes with the rest of the page; that the card's warning restates the
+  residuals; that the page names no machine address and only loopback origins; and `node --check` of the page's inline script.
+- Mutation check, two scripted passes (36 and 64 mutants, some in both), each mutant run on a copy outside the tree: removed `esc()` at six sites, `data-motion` removed
+  from controls and added to one that does not move, a Persian entry removed or emptied, a route path or query changed, the visit claiming arrival, an interval or a
+  boot read added, the jog's step check, the plan guard, the `pageMotion` wrapper and the single-request check removed, a draft restore removed, a typed value sent
+  when unchanged, the EDM and racking words dropped from the Persian warnings, a blow switch added, a server code written with no Persian. Every one is caught except
+  one that is not a fault (an unescaped `<option>` built from the card's own constants). Earlier passes had survivors (the draft restore, the package-name check, drafts kept across feeders
+  with equal stored values, the runner guard, the `updateUI` hook); each was a hole in the test and not in the page, and the test was strengthened for each.
+- Existing suites with the change: `scripts/test_page_board_reports.mjs` 57 PASS, `scripts/test_page_z_timing.mjs` 39, `scripts/test_page_stop.mjs` 67,
+  `scripts/test_page_journal.mjs` 383, `scripts/test_vcal_page.mjs` 433 (it also checks that every code given to `pageMotion` has a Persian name and that every way in is the wrapped shape; `fdhVisit` meets both), `scripts/test_cycle_data.ps1`
+  208 checks; all with 0 failures.
+- Full `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 on Linux with node: 29 passed, 0 failed, 0 not run, exit 0 (the 28 of the previous merge
+  and `scripts/test_teach_page.mjs`, which the runner finds by its name). The first run of this step's final tree had no failure. No Python file was touched, so the Python suites were not rerun.
+
+**Not yet.**
+- Nothing has run on the machine: no datagram or request went to any machine address, and every test used loopback or stubs. A real visit, a real jog and a real
+  taught depth have not been done.
+- No browser has run the card. The tests use a stand-in DOM, so the layout, the Persian text direction and the look at phone width are not seen.
+- Windows PowerShell 5.1 has not run anything here (the suites ran under pwsh 7.4.6 on Linux); the page has no PowerShell part.
+- The Persian wording of the card was not reviewed by a Persian reader.
+- The executor does not exist: no code moves a nozzle to a taught feeder, depth or board point; `Get-PickDepth` and `Get-PlaceDepth` are still read by no route.
+- The C6 focus data is not shown or used by the card; tips from focus wait for the server to hold both nozzles' bottom focus.
+- Blow on, a measured Z height, racking detection, travel limits enforced by a controller or drive, and the effect of `106r` on a Z lift.
+
+## 2026-10-22 (step 16, review) — «برو ببین» no longer says the gantry stopped on the first idle read; ▼ waits while a visit is pending; ▲ and ▲▲ are never held back by the card; a lost visit answer is treated as a move that may be under way; numbers are typed in text boxes; the server's Z-down gate is blind to a gantry move that has not begun (open for hamed)
+
+**What changed.** `webui/index.html` (the card's block only), `scripts/test_teach_page.mjs` and `docs/CYCLE-DATA.md`. `webui-server.ps1` is untouched, deliberately (the two server follow-ups
+below are for hamed). Two reviewers read step 16 through the safety lens; every finding was checked against the server code before it was changed.
+
+**Found in review, and fixed on the page.**
+1. **⚠ The visit's success sentence rested on a read the server says it does not trust.** The first version ended «برو ببین» on the first `/api/status` that read `moving === false`.
+   `Test-GantryArrived` does not trust an idle read before the predicted time ("an axis can read idle before its move has begun"), and the status is a snapshot up to 1 s old
+   (`snapshot_age_ms`), so the first idle read can be the one from before the move. The card now ends the wait only on a status that is idle **and** has the gantry counter on the point
+   sent (within 0.01 mm; x/y in the status are rounded to 1 µm), and on every other end (the 30 s, a STOP, a Disarm, a disarmed machine) it gives no verdict and says what the last status
+   read: moving, idle but away from the point (with the difference), or nothing. It still does not say the gantry arrived or that the camera is over the pocket; it says what the counter read.
+2. **⚠ ▼ could be sent after a visit's request and before the move had begun.** `Get-NozzleZDownRefusal` reads `Test-AxesIdle` alone; while the axes read idle it passes. A visit is now
+   PENDING from just before its request is sent until its wait ends, whatever the answer was, and the card's ▼ is refused meanwhile, with a sentence and a toast. It is also refused while
+   another request of the card is unanswered. (A second layer only: the Heads tab's own ▼ has no such guard, and the server's gate is the first layer. See the first open item below.)
+3. **⚠ ▲ and ▲▲ were held back by the card, and must not be.** The first version refused all three Z buttons during a 0201 plan, while a request was unanswered, for an odd Z step, and so
+   on. A nozzle that cannot be lifted is the dangerous case, and the Heads tab's own ▲ (`jogNozZ`) and ▲▲ (`nozToTop`) have no such guard. The card now holds back **▼ only**; ▲ goes with
+   any step and ▲▲ goes always, as the Heads tab's do, and the server's gates (armed, head reachable, STOP, busy window) still apply to both. This relaxes a guard of the first, uncommitted
+   version of this step and no committed check; it is listed for hamed below because it is a choice about which way the card errs.
+4. **⚠ A visit whose answer is lost or not understood.** The first version said "not sent" or an unclear sentence and stopped. A lost answer (the network, the browser, a STOP that aborted the
+   request) or a non-JSON one does not say the datagram was not sent. The card now says it is not known whether the move was sent, that the gantry may be moving, to watch it and to press STOP or
+   the E-stop if it must not move; it reads the files, stays pending and waits all the same, and its closing sentence says the answer was lost.
+5. **A typed number the browser cannot read was taken for an empty box.** A browser's `<input type=number>` gives `value === ''` for text it cannot read, which the card read as "leave this
+   field out" (the rest of the form is saved). The card now draws its numbers as text boxes (`inputmode="decimal"`, `dir="ltr"`, the server's range in the box's `title`), parses what was
+   typed itself (Persian and Arabic digits are read, a comma is refused), and refuses the save naming the box. The check for `validity.badInput` stays as a second door.
+6. **The Z readout.** The nozzle's height is shown from `z_heights` first (the figure the server last commanded), then from the busy window's own record, and says commanded, not measured.
+7. **A record taught under another datum.** Every Set-Datum makes a new `datum_id` and the id is never cleared, but two datums that both came from the limit switches are one physical frame.
+   A visit to a feeder whose record carries another datum is asked about first, naming both, unless both are from the switches; a change of the datum in force while a feeder is open redraws the
+   chips. Nothing is blocked: the confirm is the page's, the server's own checks stay the server's.
+8. **Smaller.** One request of the card at a time is now enforced (a write while a read or another write is unanswered, and «خواندن دوباره» during a write, are refused with a sentence; the first
+   version said so and did not do it); a write's answer is never replaced by an older read; the Z timing confirm shows the figures in use now and calls a lower figure out with a ⚠; the comments
+   above `fdhJog`, `fdhZTop` and the visit restate the standing residuals (and a test fails if the comment block directly above any of the three lacks one of the residuals: the single-channel E-stop that needs a person, EDM, the guard interlock, the travel limit, racking, the boards that acknowledge nothing, `106r`); the static 1 mm chip starts pressed, and both chip rows are
+   marked on open; the feeder-number box is a text box with the numeric keypad.
+
+**⚠ Open on the server, not built here (for hamed).** Both are recorded in `docs/CYCLE-DATA.md` ("Open for the server").
+- **`/api/status` has no flag for a gantry move awaiting its read-back.** `Start-GantryMoveTo` sets `$script:gantryTarget`; the status carries `moving` (`-not Test-AxesIdle`) only, which can read idle before
+  a move has begun. A `gantry_move_pending` field would let the page wait on the server's own judgement and end early on an off-target arrival. The page works around it with the counter.
+- **⚠ `Get-NozzleZDownRefusal` does not refuse while `$script:gantryTarget` is set.** `Get-GantryReadyProblem` uses it to refuse a second gantry move; the Z-down gate does not. A Z-down sent (from the
+  Heads tab, or from anything else that calls the route) between a gantry move's request and the first non-idle read is not refused by the server, and a nozzle goes down while the gantry is about to move.
+  One line in the server and a test would close it; it changes step 13's gate, so it is not done in a page step. The card's ▼ guard is a second layer over it and the Heads tab has no layer at all.
+
+**Decisions for hamed (not taken here).**
+1. The server's Z-down gate refusing while a gantry move is awaited (second open item above): yes, and in which step? It is the first layer; the card's guard is not.
+2. `gantry_move_pending` in `/api/status` (first open item): yes or no.
+3. ▲ and ▲▲ on the card are never held back (as built now, matching the Heads tab), or held back during a 0201 plan as the first version did? The cost of holding them back is a nozzle that cannot be lifted from this card while a plan runs.
+4. Decision 4 of the step 16 entry above is narrowed: the card's ▼ refuses a Z step of 0.5, 5 and 10 mm; its ▲ does not.
+
+**Behaviour changes on the page, as a list.** Stricter: ▼ refused while a visit is pending, while a request of the card is unanswered, and (as before) during a 0201 plan and for an odd step; a visit under another datum asks first;
+a refused number box stops the save. Looser: ▲ and ▲▲ are not held back by the card (above). Different: the visit's wait ends on idle and the counter on the point, not on the first idle; the numbers are text boxes.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or
+drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief and a
+depth the card shows is the depth the server commanded; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. «برو ببین» and the nozzle's ▲ ▼ ▲▲ move the machine
+under those conditions. A pending flag, a counter on the point and a refused ▼ are the page being careful about what it knows; none is a safety function. The counter on the point is not the camera over the pocket: a belt that slipped, a
+motor that lost steps and a datum that is not the frame the feeder was taught in all leave the counter reading right.
+
+**Tests.** `scripts/test_teach_page.mjs` now has 328 checks (265 before the review), 0 failures, about 0.5 s. New or rewritten: sections 4b and 7 (the visit), and 7b to 7g. The harness gained a number-box stand-in (a text it cannot read gives
+`value === ''` with `validity.badInput`), a scripted status sequence (`world.script`) that advances only on `/api/status` reads, and `h.plant()` for typing into a box. They check: a scripted gantry that reads idle with the old counters, idle for good
+away from the point, idle with the counter on the point but moving, moving for good, and idle on the point, each with the sentence and the pending flag it should give; the poll count (so a first idle is not enough); STOP, Disarm and a disarmed machine ending the wait with no verdict;
+`waitUntilStopped` with its default arguments unchanged for the Heads tab's callers; ▼ refused while a visit is pending and sent after, ▲ and ▲▲ sent while a visit is pending, during a plan, with an unanswered request and at an odd step; a lost and an unreadable visit answer
+(pending, "may be moving", waits, reads the files); the number boxes (a text the browser cannot read refuses the save and names the box; a comma is refused; Persian digits are read); the datum confirm (other datum asks and a refusal sends nothing; two switch_home
+datums do not ask; a datum change redraws); one request at a time; the Z timing confirm text; the three residual comment blocks and the panel's warning. Mutation check on a copy outside the tree: 27 mutants of the page, every one caught (the wait ending on the first idle,
+on the point without idle, no ▼ guard, the pending flag set after the answer, a lost visit not waited for, number boxes back to `type="number"`, the badInput door removed, the datum confirm removed or always asked, a write allowed during a read, ▲ held back, the step check on ▲,
+a residual comment block without a word of the residuals, the STOP count not passed, a success sentence that claims arrival, `settled` ignored). One survivor of the first pass (the wait ending on the point without idle) was a hole in the test; a test was added for it and the mutant is now caught.
+Existing suites with the change: `scripts/test_page_board_reports.mjs` 57, `scripts/test_page_z_timing.mjs` 39, `scripts/test_page_stop.mjs` 67, `scripts/test_page_journal.mjs` 383, `scripts/test_vcal_page.mjs` 433, all 0 failures. Full `scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 on Linux with node: 29 passed, 0 failed, 0 not run, exit 0. No Python file was touched, so the Python suites were not rerun.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, every test used loopback or stubs. No browser has run the card: text boxes with `inputmode` and the
+Persian wording are checked by a stand-in DOM, not by eye or on a phone. The scripted gantry is the test's idea of what the status does around a move; the real status, the real counter and how long a real move reads as idle before it begins have not been measured. The 0.01 mm tolerance is a margin over the status's own rounding
+(1 µm), not a measured following error. The server's Z-down gate was read, not exercised, in the situation of the second open item. The Persian wording of the new sentences was not reviewed by a Persian reader.
+
+## 2026-10-22 (step 17) — a run plan is built by the page and checked by the server, which works out every gantry position and moves nothing; the soft limits it compares against live only in this host; a passing check says the inputs are consistent, not that a part will land where it should (open for hamed)
+
+**What changed.** A new file, `cycle.ps1`, beside `webui-server.ps1`; one new route, `POST /api/run/check`; a card on the Runner tab; two shared test files. Detail in `docs/CYCLE.md`.
+- **`cycle.ps1`** is dot-sourced by the server (`. (Join-Path $scriptDir 'cycle.ps1')`, behind a `Test-Path`). Defining its functions does no I/O. It holds the validator now and the executor in steps 18 to 22: `Test-RunPlan` (the facts it
+  reads, then the pure `Test-RunPlanAgainst`), with 31 problem codes and 13 warning codes (the first build had 29; the review of the same day added two, see the entry below).
+- **`POST /api/run/check`.** The page's plan in, `{ ok, problems, warnings, summary }` out. The summary holds every gantry position the server worked out: `G = X - top_link - off_n` for each pick, place and reject, from `nozzle-calibration.json` in the
+  `nozzle_1` frame. **It starts no run, writes no file, sends no datagram to a board and issues no motion.** It reads: the three data files, the server's own variables, the head board's ping answer as the tick last heard it (it never pings; a stale answer is
+  `head_unreachable`), and, through the gantry gate, two read-only `?IDLE(n)` queries to the ZMC. A plan that fails is an answer (HTTP 200, `ok: false`); a body that is not a plan is refused (`run_plan_body`). There is no way to start a run from this step.
+- **The card** «بررسی برنامهٔ اجرا» (`#rplCard`, Runner tab). One button, no `data-motion`, no start button. It builds the plan from the job the page holds (`buildRunPlan`: board by board in the job's order, the fiducial correction in each placement's point and
+  angle, bottom-side parts left out and listed, batches of distinct nozzles up to the batch size), POSTs it once through `serverFetch` (so STOP and Disarm abort it), and draws the server's answer in Persian by code (`RUN_FA`, 44 codes after the review, each with «what failed»
+  and «what clears it»). The page works out no gantry position.
+- **`Get-PlaceDepth`** is now a wrapper over the new `Get-PlaceDepthOnPlane`, so a plan's board surface is fitted once instead of once per placement. Its behaviour is the same (the step 15 tests are unchanged and pass).
+- **Not changed.** Every route, every gate, the stop path, the Heads and feeder cards. `webui-server.ps1` gained the dot-source and the route; `webui/index.html` gained the block, the card, three refusal codes in `REFUSAL_CODE_FA` and `VCAL_CODE_FA`, and
+  `datum_id` in the fiducial result.
+
+**Why it touches safety.** The check puts a number on where a nozzle would be sent, and the executor of steps 18 to 22 will read the same functions. Four things the reader must not take from a green card:
+- **A pass is consistency, not safety.** The check cannot see the board, the feeder, the nozzle or the carriage. It says the plan names feeders that are taught, nozzles that are fitted and homed, offsets that exist, and points inside the soft limits. It does not say
+  the part will land on its pad. The card says so in the line under every verdict, and the verdict for a pass is worded «ورودی‌ها با هم سازگارند», not «ایمن».
+- **The soft limits are a rule of this host.** `target_outside_limits` compares each gantry point with X 20..660 and Y 20..500, inclusive, on the value rounded to a micrometre. No controller and no drive enforces a travel limit, so a plan inside them is a plan inside
+  the host's idea of the travel, relative to this session's datum. Nothing detects racking of Y1 against Y2 on a move the plan describes.
+- **Every depth is commanded, not measured.** The head board acknowledges nothing; a pick or place depth in the answer is a depth that would be sent. `depth_over_max` compares it with `z_max_down_mm`, which is also a number in the host.
+- **The head board's reachability is the tick's last ping.** A check made within five seconds of the head dropping out can pass `head_unreachable`. The executor's preflight (step 18) has to ask again at the moment of the run; the check does not stand in for it. The gantry
+  board has no liveness check here at all: it acknowledges nothing. (After the review the check reads what the SERVER heard of it, a second announcement or a position stream gone quiet, in the modes that pick; see the entry below. That is still not an acknowledgement.)
+
+**Open items, and decisions for hamed (not taken here).**
+1. **A batch may cross from one board of a panel to the next on the server.** The page never builds such a batch (a batch ends at the end of a board), and the server's check allows it because the executor does not care which board a part is for. If a head must never carry a
+   part from one board to the next (the board is clamped and unclamped between them), the check should refuse it: yes or no?
+2. **The board origin carries no datum id.** The fiducial record, the feeders, the reject station and the board's touch points are compared with the datum in force (`fiducial_old_datum`, `taught_old_datum`); the board origin the page holds is not, so an origin taught
+   under another datum is not flagged. A datum id on the origin is a change to the page's origin record. Yes or no, and in which step?
+3. **`air_depth_unknown` is a warning in air mode.** In air mode the nozzle does not go down at the pick or the place, so a depth that cannot be worked out is a warning. The air-mode ops of step 18 hover a few millimetres above that depth; the executor cannot hover relative to a depth it
+   does not have, and must decide what to do (refuse the placement, or hover from home). It is recorded here so that step 18 does not inherit the warning as if it were a pass.
+4. **`part_check: on` is accepted by the shape and refused by the check** (`part_check_unavailable`) until step 22 builds the check. Production with the check off is a warning (`part_check_off`), as hamed decided; it is not a problem.
+5. **`pump_not_commanded`** is a warning on every plan that picks: the cycle never switches the pump (hamed's decision), and the pump's state contradicts itself between two vendor buttons. The operator has to have the pump on by hand before a pick run.
+
+**Behaviour changes, as a list.** Stricter: none (no existing route is touched). Looser: none. Different: the server loads one more file at start; one more route exists (read-only); `Get-PlaceDepth` is a wrapper. New refusals of the route, none of which starts or stops
+anything: `run_plan_body`, `run_plan_unavailable`, `run_plan_failed`.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the
+PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief and a depth in the answer is the depth that would be commanded; no software stop is proven to reach the head board's Z lifts or rotations,
+and the effect of `106r` on a Z lift is unproven. The first real run happens only with hamed present and a hand on the E-stop. This step moves nothing, and nothing in it is a safety function.
+
+**Tests.** `scripts/test_run_plan.ps1` (585 checks after the review, 0 failures, fa-IR culture; the first build had 355): one fixture per problem code in which that code alone fails, one per warning, a complete plan per mode, every computed position against a hand-checked `G = X - top_link - off_n`, the soft limits at their
+edges and on the rounded value, the route (nothing sent, nothing written, each refusal by name, the head board's ping never asked), a one-placement plan, a plan of 1500 placements, and the plan the page builds (`scripts/fixtures/run_plan_page.json`) through the server's own parser and
+validator. `scripts/test_run_page.mjs` (194 checks after the review, 0 failures; the first build had 171): `RUN_FA` against the code lists of `cycle.ps1`, the SHA-256 against known vectors and node's crypto, `buildRunPlan` (the order, the theta of a board 1 degree off, the flips, batches, bottom-side parts), the fixture,
+and the booted card (one POST per press, nothing at boot, every kind of answer, escaping of everything that came from the server or the job, one at a time, STOP). Mutation checks on copies outside the tree: 38 mutants (20 of `cycle.ps1` and the route, 18 of the page) and every one is caught by a named check: the offset added instead of subtracted, `top_link` left out of Y, the limit made exclusive, no bottom-side problem, unknown plan keys accepted, no `part_check_unavailable`, the head always reachable, a repeated nozzle allowed in a batch, a position rounded to 2 decimals, the one-element list read through a function return (the bug the first version had), no `nozzle_unhomed`, the reject point without the nozzle's offset, no cap per code, the angle not taken the short way, `no_fiducials` inverted, the pick taken from the place point, the sha unchecked, no pump warning, no `plan_invalid`, the oversize body refused with another code; on the page: the theta not added, no nozzle rule in a batch, a bottom part kept, an argument or a sentence unescaped, a bare `fetch`, no busy guard, `pause_each` defaulting to false, `ok` taken as truthy, a job refused by the page sent anyway, a `data-motion` on the button, a code without its Persian entry, `part_check` sent as `on`, rounding to 2 decimals, a timer or a second route in the block, a wrong rotate in the SHA-256, the card's warning without EDM. Three things showed up in the first pass and were fixed: a mutant that survived (the oversize body refused with another code, a hole in the test, now covered through the route); a mutant that did not reproduce the bug it named (the one-element list, redone through a function return as the first version had it, and caught); and one caught only by the page throwing, which crashed the test instead of reporting (a press that throws is now a failure with a name). Two page mutants were equivalent or matched eleven places and were replaced. Existing suites with the change: `scripts/test_cycle_data.ps1` 208, `scripts/test_teach_page.mjs` 328, `scripts/test_page_board_reports.mjs` 57, `scripts/test_page_z_timing.mjs` 39, `scripts/test_page_stop.mjs` 67, `scripts/test_page_journal.mjs` 383, `scripts/test_vcal_page.mjs` 433, `scripts/test_server_start.ps1` and `scripts/test_main_loop_tick.ps1`, all 0 failures. Full
+`scripts/run_ps_tests.ps1` under `flock /tmp/claude-0/ps-suite.lock`, pwsh 7.4.6 on Linux with node: 31 passed, 0 failed, 0 not run, exit 0 (29 before this step plus the two new tests). (The review of the same day touched `journal_store.py`; the entry below says which Python suites it reran.)
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, the ZMC's `?IDLE` was a stub in every test, and the head board's ping answer was a variable. No browser has run the card: the page runs in a
+vm against a stand-in DOM. The Persian wording of the 44 findings and the card was not reviewed by a Persian reader. The pure-JavaScript SHA-256 is checked against known vectors and node's own, not against a browser's. Whether the real status gate, the real calibration files and the real
+feeders file of this machine give a plan that passes is not known: the fixtures are the tests' own idea of a taught machine.
+
+## 2026-10-22 (step 17, review) — the run-plan check no longer syncs the machine, a STOP during a check is served at the next poll, and two gantry-board problems now block a pick run (open for hamed: whether a quiet board should block)
+
+Two independent reviews of the step 17 build found the following. Each finding was checked against the code first; the ones that were real are fixed below, and the ones that were not are listed under "Not changed". The step 17 entry above is corrected in place where the review made a number or a sentence in it false (the code counts, the test counts, and "no Python file was touched").
+
+**What changed, and why it touches safety.**
+1. **The check no longer calls `Sync-Hardware-State`.** The first build ran one sync before the check, so that the answer was made from fresh state. A sync can carry out the lost-ZMC stop (`Enter-SafeState`) and clears the homing flag, which means a request that was described as "reads only" could stop an armed machine and change `homing_active`. It was also never needed: the tick (`Invoke-Supervision`, once a second while the machine is live) and `/api/status` keep the state. The check now reads state that is up to a second old. A ZMC that is lost while the machine is armed is reported by the check as `gantry_not_ready` and is handled by the tick, as it always was; the check does nothing about it. A test runs the route with a ZMC lost while armed and shows that no stop and no safe state is entered, no sync is made, and the machine state is exactly as it was; a structural test shows the route's own text names no sync, no safe state, no stop and no sender. The route comment, `cycle.ps1`'s header and `docs/CYCLE.md` were corrected: they had said the route "reads only" while calling a function that can stop the machine.
+2. **A STOP during a check is served at the next poll, not after the check.** The check runs on the server's one main thread, the thread that carries out `RAPIDSTOP(2)` and `WDOG=0`. The second stop door (`Port + 1`) sends its board frames on its own thread whatever the main thread is doing, and that is unchanged, but a main-door STOP and the rest of the stop (the ZMC, the stop record) waited for the check to end. `Test-RunPlan` now takes a stop poll, a scriptblock; the server hands it `Test-RunPlanStopPoll`, which is `Test-StopRequested` reduced to one boolean (the question every long wait of the server asks, which also serves the second door, answers waiting requests as busy and a status poll with the state). The validator asks before it reads anything, once for every 50 placements while it reads them (the shape check) and again while it works through them, once after the shape check, and once before the batches check. A STOP that was carried out ends the check; the route refuses with the new code `run_plan_stopped`, sends no verdict, and the journal files it under a new cause `run_plan` (`CLASSIFIER_VERSION` 15; `docs/JOURNAL.md`). `$script:busyWhat` names the check meanwhile (`checking a run plan (nothing moves)`), restored in a `finally`, a throw included, so a request refused during the check says what holds the thread; the page words it in Persian. A poll that throws is not a stop: it is journalled and the check goes on, because the check reads and writes nothing. A request that is waiting while the check polls is answered as busy (a status poll is answered with the state), as it is during a homing wait; that is `Test-StopRequested`'s existing behaviour and is not changed.
+   **What a poll cannot interrupt:** the JSON parse of the body, a file read, and a ZMC call (the gantry gate asks `?IDLE` twice, up to 1000 ms each when the ZMC hangs). **Measured here** (pwsh 7 on Linux, in the build sandbox, under load): 1500 placements gave a JSON parse of 8 to 12 ms, a shape check of 1.1 to 1.5 s, a whole check of about 2.1 s, and the longest gap between two polls 179 ms; 5000 placements (the largest accepted) gave 28 ms, 3.9 to 5.4 s, about 6.5 s, and a longest gap of 281 ms. Before the shape check polled, the longest gap for 5000 placements was 3.4 s, the shape check itself. **Windows PowerShell 5.1, the machine PC's shell, was not measured**; it is generally slower at this kind of loop, so these numbers are a floor. So a STOP now waits for the longest of: the work between two polls (tens to a few hundred milliseconds here), a ZMC call, a file read, the parse. It does not wait for the whole check.
+3. **Two new blocking problems for the gantry board, in the modes that pick** (`pick_to_reject`, `production`; not `air`, which sends that board nothing): `gantry_board_restarted` (the board announced itself again after this session's init of it, so the parameter set its handshake pushes is gone; the server already refuses the feeder, pump, conveyor, clamp and rail routes on it, and a run plan that would use them now says so before it starts) and `gantry_board_silent` (its position stream, heard earlier this session, has been quiet for over a second). **The second is a decision, and it is hamed's.** Step 9 made a quiet stream a page chip only, with nothing refused on it, on purpose; blocking a pick run on it is stricter than that. It is what the SERVER heard, never an acknowledgement (the board acknowledges nothing), a board never heard this session is not flagged, and a stream can also go quiet when the board is fine and a cable or the listener is not. Blocking is the safer default for a run that picks from 80 feeders the host cannot see, but it can stop a good run: should it block, warn, or stay a chip?
+4. **The reject drop depth is checked with and without a nozzle's tip delta.** The first build compared the taught depth with `z_max_down_mm` only, while a pick or place depth adds the nozzle's tip delta, and the drop depth does not say which nozzle it is referred to. A reject depth is now refused if EITHER reading goes past the limit (`depth_over_max`, `where: reject`, naming the nozzle and the delta). Stricter. Depths are still commanded, never measured.
+5. **The page's package-name guess is conservative.** It took the first of five sizes found in a footprint name, so `R_01005_0402Metric` (imperial 01005, which is not a 0402) became `0402` and a part would have been set down with another package's thickness. A name is now mapped to a size only when exactly one nominal size is in it after KiCad's metric suffix is removed; an IPC-7351 name (`CAPC1608X55N`) and a name with two sizes are passed as written, and the server answers `package_thickness_unknown` (more often than before). This one is about a wrong Z depth, so it is stricter on purpose.
+6. **References are compared exactly** (`R1` and `r1` on one board are two parts, as a CSV can hold both), so the same plan gets the same answer in pwsh 7 and Windows PowerShell 5.1, whose hashtables are otherwise case-insensitive. **A JSON list as the body is refused by its first character**, because pwsh 7 unrolls a one-element list into the object and Windows PowerShell 5.1 does not.
+7. **On the page:** a check's answer is cleared when the job, the fiducial read or an option changes after it (a stale pass beside a changed job read as a pass for the new one); a `{who}` token names the part, feeder or station in the three findings that did not say which; the fix text of `gantry_not_ready` now says that a ZMC that does not answer is read as "axes moving", `calib_unreadable` says what to restore, `fiducial_old_datum` says it can warn when both datums came from the home switches, and `package_thickness_unknown` says how names are guessed; the card's colours are the page's tokens; and the block's header no longer says that STOP aborts the check (it aborts the page's wait; the server ends its side itself).
+
+**Behaviour changes, as a list.** Stricter: two blocking problems in the pick modes (`gantry_board_restarted`, `gantry_board_silent`); the reject depth with the tip delta; package names passed as written more often; exact reference comparison; a JSON list refused. Looser: the check no longer carries out the lost-ZMC stop that a sync can run, and no longer clears the homing flag (the tick still does the first; nothing else cleared the second, and `homing_active` is now reported as the server holds it). Different: a STOP during a check is served at the next poll and the check refuses with `run_plan_stopped`; the route names itself in `busyWhat` while it runs; one new journal cause, `run_plan`; one new route refusal; the answer carries `stopped` (always `false` in one the route sends).
+
+**Open items, and decisions for hamed (not taken here).**
+1. **Should a quiet gantry board block a pick run (`gantry_board_silent`), warn, or stay a chip?** Written as a blocking problem for the reasons in item 3; one line of `cycle.ps1` and one of the page's table change it.
+2. **`fiducial_old_datum` can over-warn.** The plan records only a datum id, so two datums that both came from the home switches (the same physical frame) still warn after a second Home. The fix text says so. A field for the datum's source would remove it, and would change the plan's schema; not done.
+3. **Polling inside the parse, the file reads and the ZMC calls** is not built. The largest uninterruptible stretch left is a hung ZMC (two `?IDLE` reads, up to 1000 ms each, in the gantry gate). If that is too long for a STOP to wait, the gate's reads need the shorter timeout the homing waits use; that is a change to the gate, which other routes share, so it is not made here.
+
+**Fixes the reviews suggested and this review did not take.** Lowering `max_placements` to a size that validates in well under a second (the polls reach the same end without refusing a large panel). Reading `homing_active` before the sync and passing it in (the sync is removed instead, so the flag is the server's own and the code is no longer dead). Taking the package from "an explicit package field of the job's component" (the page's component record has only `pkg`, the footprint name, and `val`, the value; there is no other field to take it from), so the guess was made conservative instead. A `HashSet[string]` for the references (an ordinal `Hashtable` does the same and keeps the key built the same way as before).
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height is a belief, a depth in the answer is one that would be commanded, and "heard" is not "acknowledged"; and no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. A STOP that arrives during a check is served at the next poll, not instantly, and the second stop door is the only part that does not wait for this thread. This step moves nothing, and nothing in it is a safety function.
+
+**Tests.** `scripts/test_run_plan.ps1` 585 checks, 0 failures, fa-IR culture: the stop poll (what counts as a stop; the real `Test-RunPlanStopPoll` returns exactly one boolean however noisy the stop path is, and a throw is not a stop; the poll count is `3 + 2 * floor(N / 50)` for 6, 1500 and 5000 placements; a STOP at the first, a middle and the last poll of both loops ends the check with no verdict and no further poll); the route (no sync, a ZMC lost while armed leaves the machine as it was, `busyWhat` named and restored, a throw included, `run_plan_stopped`); the gantry-board problems in the pick modes and not in `air`; the reject depth with the tip delta; exact references; the JSON-list bodies; and the soft limits at both ends of both axes for a pick, a place and a reject, for nozzles 1 and 4, exactly on the limit, 0.4 um over (accepted, it rounds to the limit), 0.6 um over and 5 mm over (refused): 96 cases. `scripts/test_run_page.mjs` 194 checks, 0 failures: the package-name rule, the stale-answer clearing (a job, a part moved, the mode, the batch size, the pause box, a fiducial read, and a change while the check is in flight), `run_plan_stopped`, the busy text, `{who}`, no hard-coded colour in the card. `scripts/test_journal_store.py` and `scripts/test_cycle_data.ps1` pin `CLASSIFIER_VERSION` 15 and the new cause. Mutation checks on copies outside the tree, each caught by a named check: the sync put back in the route, the stop poll's output not captured, the `busyWhat` restore removed, the shape check's poll removed, the stale-answer clearing disabled, the `{who}` token removed. Python: `test_journal_store.py`, `test_journal_service.py` and `test_evidence_archive.py` on python3 (3.13), python3.8 and the cv4env interpreter, all passing. The whole of `scripts/run_ps_tests.ps1` (every `scripts/test_*.ps1` and `scripts/test_*.mjs`, one process each, under the repository's lock so no two suites share the CPU), pwsh 7 on Linux with node: 31 passed, 0 failed, 0 not run, exit 0. The vision tests `test_vision_core.py` and `test_camera_v2.py` pass on the cv4env interpreter. None of this is the machine: Windows PowerShell 5.1 (32-bit) has not run any of it.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here (its speed at the loops above, the behaviour of its `ConvertFrom-Json` and its hashtables are assumed from its documentation), and nothing has run on the machine: no datagram or request went to any machine address, the ZMC's `?IDLE` and `Test-StopRequested` were stubs, and the second stop door was not exercised. A STOP delivered to a real server during a real check has not been tried. No browser has run the card. The Persian wording of the new sentences was not reviewed by a Persian reader. The stop latency numbers above are from one Linux sandbox under load.
+
+
+## 2026-10-22 (step 18) — the server has a cycle executor, stepped by the tick, that can move the machine through air-mode placements; nothing in this build can start it; a STOP that arrived while a Z move's gate was reading the ZMC no longer lets the Z frame follow it; the machine simulator that tests all of it is the author's model, not the machine (open for hamed)
+
+The production-cycle plan's step 18. This is the first code in the repository that can issue a sequence of moves with no operator pressing a button for each one. **It cannot be started by anything in this build**: there is no run route (step 19), the page has no start control, a server that starts reads the checkpoint and starts nothing, and `scripts/test_cycle_sim.ps1` asserts that `webui-server.ps1` never calls `Start-Run`, `Resume-Run`, `Request-Pause` or `Abandon-Run`. The first real run happens only with hamed present and a hand on the E-stop.
+
+**What changed, and why it touches safety.**
+1. **The executor** (`cycle.ps1`, below `# === RUN EXECUTOR BEGIN`; `docs/CYCLE.md`, "The executor"). `Start-Run` checks the plan again with the executor's facts, runs the preflight, writes `run-plan.json` and `run-state.json` atomically and sends nothing. `Step-Run`, called at the end of `Invoke-MachineTick`, issues ops through the server's own primitives only (`Start-GantryMoveTo`, `Move-NozzleZ`, `Move-NozzleR`, and `Invoke-Stop` for a fault; a test asserts that these four are the only things the executor's code reaches hardware through). Every wait is a deadline asked again on the next tick: it never sleeps and never waits on an axis, and runs at most 8 ops or 5 ms per tick. **Air mode only**: for each placement the head goes to the feeder's pick point, lowers the nozzle to `hover_mm` above where it would pick (the validator's depth less the bite less hover) and raises it, turns R by the part's angle while it travels to the place point, lowers to hover above where it would place and raises, and turns R back. **No vacuum is switched, no feeder is stroked, the pump is not touched, no blow is sent**, and none of `10185q`, `10186k`, `10187q`, `101r`, `10188k`, `1025q`, `102w` is ever sent. `pick_to_reject` and `production` are refused (`run_mode_unavailable`).
+2. **A fault is a stop.** A refusal by a primitive, an off-target arrival, a ZMC return code, a flag lost behind the run's back (armed, drives, datum, a datum of another frame), a head board that announced itself again, a position stream gone silent, a limit token, or any exception in a step is `Invoke-Stop` with the cause `cycle_fault`; the stop core's stage 0 (`Stop-ActiveRun`) only marks the run `stopped` in memory ahead of the first board frame. Nothing resumes a stopped or interrupted run in this build (step 21). A server restart loads a run that was going as `interrupted` and sends nothing.
+3. **`Move-NozzleZ` asks the STOP gate once more, last.** The executor's STOP sweep (`scripts/test_cycle_sweeps.ps1`, the second door raised inside a primitive) found a defect that was already there: the Z DOWN gate reads `?IDLE` twice from the ZMC (up to a second each when it does not answer) while the second stop door runs on its own thread, so a STOP accepted during those reads had already sent the head board its `106r` when the function reached its send, and **the Z frame followed the STOP**. `Move-NozzleZ` now calls `Get-StopRefusal` again immediately before it builds the frame. This is stricter and only stricter; it applies to every caller (the Z routes, the bottom-camera route, the timing measurement). **What it does not close:** the instant between that check and the send, a MOVE or datagram already in flight when the door is raised, and a lift already moving. Only the E-stop closes those.
+4. **A status poll no longer takes the full hardware sync while a run holds the machine** (`-and -not (Test-RunActive)` on the poll's one-second sync). The tick's supervision takes it once a second, so a lost ZMC is still found and still stops the machine; the poll just does not make ZMC calls in the middle of the executor's ops, and `snapshot_age_ms` says how old its answer is. Before the first sync has ever been taken the poll still runs it. No run can exist in this build, so nothing changes today.
+5. **Limit tokens are counted.** `Add-BoardReportRecord` counts the gantry board's `x+ x- y+ y-` tokens (a count that is never reset); a run that sees the count rise stops (`limit_token`). The record it already wrote is unchanged.
+6. **The journal** (`journal_store.py`, `docs/JOURNAL.md`, `CLASSIFIER_VERSION` 15 to 16): two registered kinds (`run.resumed`, `cycle.place`), and a `run.end` may say `stopped` or `interrupted`, which the store keeps as events and projects into no run row (a stopped run stays open there until it is abandoned). No cause is new: the executor's stop is `cycle_fault`. `cycle.place` means the placement's commands were SENT; its title says it is not confirmed.
+7. **The machine simulator** (`scripts/sim/machine_sim.ps1`) and four tests that run the executor against it. See Tests.
+
+**What a stop leaves, in numbers (the model's, printed and not asserted).** In the 32-op two-part run, a STOP by the second door after each op left a nozzle physically down five seconds later in 8 of 32 cases with `106r` ignored by the lifts and 8 of 32 with it freezing them where they are; the operator's STOP between ticks left one down in 12 of 35 cases (ignored) and 18 (freezing). The effect of `106r` on a Z lift is **unproven**; a stopped run may leave a nozzle down over the board, and the E-stop is the only stop known to reach all three controllers. Nothing in the executor raises a nozzle after a stop.
+
+**Open items, and decisions for hamed (not taken here).**
+1. **Should a software stop raise the nozzles?** After `106r` (whose effect is unproven) the stop core could send explicit Z-up frames. That is new motion on a stop, with its own failure modes (a Z frame after a STOP is exactly what item 3 above prevents), so it is not done. Until it is decided, a stopped run may leave a nozzle down.
+2. **The first run's numbers are assumptions.** `hover_mm` 5, `pick_bite_mm` 0 and `place_press_mm` 0 are `assumed` defaults in `cycle.json`; the Z timing model is `assumed` (300 ms + 100 ms per mm) until hamed measures it; R is open loop at an assumed 17.778 steps per degree and is turned back by the steps it was turned, so its net is zero only if the lift obeyed. Check `hover_mm` against the board and the tallest part before the first run.
+3. **Manual routes are not gated while a run holds the machine.** A jog, a Z move or a feeder stroke from the page during a run would be served. The busy allowlist is step 19's and must exist before any route can call `Start-Run`.
+4. **A fault that arrives with the next tick is not seen by a run that ends in the same step.** A board's report (a head board that announced itself again, a limit token) is processed at the next tick; if only the final boundary (which sends nothing) is left, the run completes in the step the fault was injected in. The fault is seen on the next tick, with no run left to stop. The fault sweep requires this exactly.
+5. **A STOP raised in that last step completes the run instead of stopping it.** The same step: `completed` with every placement done, then the stop core carries the stop out with no run to stop.
+6. **`air_depth_unknown`** (step 17's open item 3): the executor does not descend where a depth could not be worked out.
+7. **Resuming a stopped or interrupted run** (undoing `r_open`, deciding where a held part goes) is step 21's. Only a paused run resumes.
+
+**Behaviour changes, as a list.** Stricter: `Move-NozzleZ` refuses a Z move when a STOP became pending after its gates passed. Looser: none. Different: the status poll does not take the full sync while a run holds the machine (no run can exist yet); the server reads `run-state.json` at start (and writes it back once as `interrupted` if a run was going); limit tokens are counted; `$machineState.run` and `/api/status` carry the run block (null when there has been no run); `Test-RunActive` can now be true (only the executor sets it); the journal registers two kinds and accepts two more end states.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. The executor is not a safety function and adds none.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture in each file). The simulator test (`scripts/test_cycle_sim.ps1`) has 423 checks; the stop sweeps (`scripts/test_cycle_sweeps.ps1`, stride 2) 99; the pause, resume and abandon test (`scripts/test_cycle_pause.ps1`) 45; the fault test (`scripts/test_cycle_faultk.ps1`) 119; the new guards test (`scripts/test_cycle_guards.ps1`) 116; the run-plan validator test 587; the cycle-data test 208; the run page test 194. The full `scripts/run_ps_tests.ps1` run is 36 files passed, 0 failed, 0 not run. The journal store test (`scripts/test_journal_store.py`) passes on three interpreters (python 3.13 with 360 checks, python 3.8 with 359, and the project's other interpreter with 359). **What the new tests pin.** The guards test runs the executor against the simulator and compares the head board's datagrams for a four-part air run with the exact list the plan implies (twenty-two frames, from `00-1500A` and `001500A` to `00-3200d`, every Z frame and every R frame with its sign and its scale of 17.778 steps per degree, in order). It also pins: the STOP-class refusal is held for `hold_ms` (2 s) and then faults, neither at once nor never; the executor's own bound on an arrival nobody judged is 2 s past the move's deadline; the preflight is asked again between batches; a restart loads a running, pausing or paused run as interrupted and sends nothing; only the gantry board's limit words are counted; a resume is refused after a limit report at any time since the start; an R turn the run did not make is `r_changed` (a fault, or a refused resume); an R op passes the manual routes' gate, so a head board that stopped answering since the preflight is sent no R frame and no turn is recorded; the answer to a STOP carries a stopped run; a previous run's pending end is written out by `Start-Run`; an unreadable checkpoint is kept under a hash name, journalled, blocks the next run until abandoned, writes no `run.end`, and marks the next run `r_unknown`. The sweeps now fail, instead of skipping, when a STOP is lost (the run completes at a tick at or before the STOP's tick) and when the door never fires at a point inside the run. **Mutation check.** 30 mutants of `cycle.ps1` and `webui-server.ps1` (the quiet-machine branches, the R scale and sign, the STOP hold made zero, never, or ten times longer, the unconfirmed-arrival bound, the batch preflight, the restart state test, counting the head board's limit words, the limit baseline and the resume forgiving it, the air allowance, the start-up load, the run-block refresh, the `r_changed` test, the R gate, the pending-end flush, the unreadable copy, block, journal, uid-less end and `r_unknown`, the hover floor comparison) were each applied to a copy and run against the guards test, and each one made it fail; two mutants of the sweeps (a lost STOP let through; a door that never fires let through) make the sweeps fail too. The reviewer's 14 surviving mutants are killed by the new tests as well. A mutant of this kind shows the test would notice that one change; it is not a proof that the executor is right.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here (its speed on the sweeps, which the runner stops after 300 s, is unknown), and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the model, and nothing in the build can start a run. The simulator is the author's reading of the same documents the server was written from; a green run says the executor does what it is written to do against that model, and measures nothing about the real machine, the real vendor firmware, the real lifts (whether `106r` stops or ignores them, and how long a lift really takes) or the real board.
+
+## 2026-10-22 (step 18, review round 4) — a resume no longer forgives a limit report, an R turn the run did not make is a fault or a refused resume, the executor's R ops pass the manual routes' gate, the answer to a STOP says the run is stopped, and an unreadable checkpoint is kept and blocks the next run; one narrowed check is recorded for hamed to confirm
+
+Round 4's review of the step 18 executor (`cycle.ps1`, below `# === RUN EXECUTOR BEGIN`) found six real defects and a set of untested guards. Nothing in this build can start a run, and nothing here changes that: there is still no run route, a server that starts still reads the checkpoint and starts nothing, and `scripts/test_cycle_sim.ps1` still asserts that `webui-server.ps1` never calls `Start-Run`, `Resume-Run`, `Request-Pause` or `Abandon-Run`. The first real run happens only with hamed present and a hand on the E-stop.
+
+**What changed, and why it touches safety.**
+1. **A resume forgives nothing.** The first version of `Resume-Run` took the limit count it found as the run's new baseline and journalled `limit_tokens_during_pause`, so a limit the gantry board reported while the run was paused was counted and then forgiven. A limit report means an axis reached an end switch, no controller or drive enforces a travel limit, and after one the ZMC's counted position and the datum are not to be trusted - while the resume issues an absolute move from those counters. The baseline (`limit0`) is now the figure read at the START and is never moved: a limit reported at any time since the start refuses the resume (`limit_token`), the run stays paused and nothing is sent. `run.resumed` no longer carries `limit_tokens_during_pause`. Stricter.
+2. **R is open loop, and the run assumed nobody else turned it.** The run works in relative steps (`r_open`) on the assumption that a plan nozzle stands where it stood at the start. Nothing checked it, and manual routes are not gated while a run holds the machine (step 19 adds the busy allowlist), so a hand-made R turn during a run or while it was paused would put the next part at the wrong angle with nothing to say so. The watch now compares the server's count of the R steps it has sent each plan nozzle (`$machineState.r_steps`, kept by `Move-NozzleR`, which every R route goes through) with the count the run read at its start plus what the run has turned and not turned back; a difference stops the run (`r_changed`) or refuses the resume. **What it cannot see:** it reads what the SERVER sent. A nozzle turned by hand at the machine, an R frame from another PC, or a lift that did not obey is invisible, because R has no encoder and the vendor board acknowledges nothing. Stricter.
+3. **The executor's R ops pass the manual routes' gate.** `r_turn` and `r_back` called `Move-NozzleR`, which carries the STOP gate alone, so a head board that stopped answering between the batch's preflight and the op was sent an R datagram into the void, and the run recorded the nozzle as turned (`r_open`, the busy window, `r_steps`). They now ask `Get-NozzleRGate` first (armed, the head board reachable, no STOP, nozzle fitted); a refusal is classified like any other (`head_unreachable`, `head_rebooted`, a held STOP), and the belief changes only when the datagram was allowed to leave. Stricter.
+4. **The answer to a STOP said the run was still running.** `/api/stop` and the disarm send `$machineState` as it stands, and the run block in it was refreshed only by the next tick. The stop core's last stage (stage 3, after every board frame and `RAPIDSTOP(2)`) now refreshes the block (`Update-RunBlock`, memory only), so the page is not told `running` by the answer to the STOP that stopped the run. It adds nothing to the stop's frames or their order. Different, not stricter.
+5. **An unreadable checkpoint was overwritten, and the evidence with it.** A `run-state.json` that could not be read at start was loaded as an interrupted run of no identity and left alone at load - and then overwritten by the next run's first checkpoint, taking with it the only record of which nozzles an earlier run may have left turned (`.bak` holds one generation). Now its bytes are kept once under a name of their own (`run-state.json.unreadable-<12 hex digits of the sha256>`, written by `Save-UnreadableDataCopy` in the server, never overwriting a copy, never throwing), the load is journalled (`config.file_unreadable`, with the copy's name), no run starts until the operator has looked at the nozzles and abandoned the placeholder (`run_state_unreadable`), abandoning it writes no `run.end` (the store refuses one without a `run_uid`), and the next run carries the warning `r_unknown`. Stricter.
+6. **`Start-Run` writes the previous run's pending end out first.** A run a STOP ended has its `run.end` and final checkpoint written by the NEXT TICK; a `Start-Run` that came first replaced the run in memory and lost both. It now flushes the pending end (as `Abandon-Run` does) before anything else. Different.
+7. **`air_hover_low`** (a warning): `hover_mm` under 1.0 mm. The air depth is the validator's depth less the allowance less the hover, and the depth is a belief of where the nozzle is; a hover that small leaves the nozzle at the board's surface on a belief.
+8. **Tests that did not test.** The STOP-at-every-tick sweep skipped any run that ended `completed` (so a lost STOP passed); it now fails unless the run had already recorded its last placement, and the sweeps fail instead of skipping when the door never fires at a point inside the run. 14 of the reviewer's mutants of the executor had survived the tests; `scripts/test_cycle_guards.ps1` is written to kill them (see Tests).
+
+**One check was narrowed, and is recorded here for hamed to confirm (not a decision taken for him).** `scripts/test_run_plan.ps1` asserted that `cycle.ps1` names no command that sends, moves, stops, sleeps or writes, and opens no socket and writes no file. Step 18 put the executor, which does move the machine (through four server primitives) and does write its two files, into the same file, so the builder re-scoped the rule to the VALIDATOR part (above the marker, which the test now asserts occurs exactly once). The same regex over the whole file - no socket, no ping, no `[System.IO.File]` write, delete, move or copy - is kept for all of `cycle.ps1` and passes, and `scripts/test_cycle_sim.ps1` (0) holds the executor to its own list (no sender, no socket, no sleep, no frame the cycle never sends, exactly four hardware commands). What the narrowing gives up: the executor may name `Write-Journal`, `Write-JsonAtomic` and `Invoke-Stop`, which the validator may not. That is the point of the executor, but it is a narrowed check, and the rule's owner is hamed.
+
+**Open items, and decisions for hamed.** None new. Items 1 to 7 of the step 18 entry above stand unchanged (should a software stop raise the nozzles; the first run's numbers are assumptions; manual routes are not gated while a run holds the machine - which is why the watch now looks at the R count and the limit count; a fault that arrives with the next tick is not seen by a run that ends in the same step; a STOP raised in that last step completes the run; `air_depth_unknown`; resuming a stopped or interrupted run is step 21's).
+
+**Behaviour changes, as a list.** Stricter: a resume is refused after any limit report since the start and after any R turn the run did not make; an R op passes the manual routes' gate; a run is refused while an unreadable checkpoint is unabandoned. Looser: none. Different: the run block is refreshed by the stop core's last stage; `Start-Run` writes a pending end out; an unreadable checkpoint's bytes are copied beside it; new codes: `r_changed` (a fault, and a refusal of a resume), `run_state_unreadable` (a refusal of `Start-Run`) and the warnings `air_hover_low` and `r_unknown`; `run.resumed` has no `limit_tokens_during_pause`; `config.file_unreadable` can carry `data.copy`.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs, `cycle.place` means commands sent, and `r_changed` reads what the server sent and nothing of the nozzle; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven. None of the changes above is a safety function, and none adds one.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture in each file). The simulator test (`scripts/test_cycle_sim.ps1`) has 423 checks; the stop sweeps (`scripts/test_cycle_sweeps.ps1`, stride 2) 99; the pause, resume and abandon test (`scripts/test_cycle_pause.ps1`) 45; the fault test (`scripts/test_cycle_faultk.ps1`) 119; the new guards test (`scripts/test_cycle_guards.ps1`) 116; the run-plan validator test 587; the cycle-data test 208; the run page test 194; and the full `scripts/run_ps_tests.ps1` run is 36 files passed, 0 failed, 0 not run. The journal store test (`scripts/test_journal_store.py`) passes on three interpreters (python 3.13 with 360 checks, python 3.8 with 359, and the project's cv4env interpreter with 359). **What the new tests pin.** The guards test sends a run through the simulator and compares the head board's datagrams with the exact list the plan implies (twenty-two frames for the two-placement plan: `00-1500A`, `001500A`, `00-469A`, `00469A`, `00-1465B`, ... `00-3200d`, in that order); it holds the STOP-class refusal for `hold_ms` and no longer, bounds the ops per step, refuses an R op the manual routes' gate would refuse, refuses a resume after a limit report or an R turn the run did not make, keeps an unreadable checkpoint's bytes under the hash name and blocks the next run, and checks that the answer to a STOP carries a stopped run. The sweeps now fail (not skip) when a STOP is lost, that is, when the run completes at a tick at or before the STOP's tick, and when the door never fires at a point inside the run. **Mutation check.** 31 mutants of `cycle.ps1` and `webui-server.ps1` (a baseline removed, a gate dropped, a hold shortened, a limit baseline moved on resume, a frame order swapped) were each run against the tests and all 31 are caught; 2 mutants of the sweeps (a lost STOP let through; a door that never fires let through) are caught too. The 14 mutants the reviewer found surviving are among those killed.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and nothing in the build can start a run. The simulator is the author's reading of the same documents the server was written from. The guards test pins what the executor does against that model (the exact datagrams, the holds and bounds, the refusals); it says nothing of the real lifts, the real R scale (17.778 steps per degree is assumed, and R is open loop), the real vendor firmware, or whether `106r` stops a lift.
+
+## 2026-10-22 (step 19) — the machine can now be started on a run by one route and one button; while it runs every command but STOP, a disarm, a pause and the reads is refused; a console that goes quiet for 10 s pauses the run; the first real run is still hamed's, with a hand on the E-stop (open for hamed)
+
+The production-cycle plan's step 19. **This is the step that makes the executor reachable.** Step 18 built it and nothing in the build could start it; from this step `POST /api/run/start` (one call of `Start-Run` in the server, asserted by a test) and the card «اجرای چرخه روی سرور» on the runner tab can. Nothing starts a run by itself: not the server's start, not the tick, not a restart, not a status poll, not a page that opens. The only mode that starts is `air` (no vacuum, no feeder stroke, no pump, no blow, the nozzle stopping at hover above where it would pick or place); `pick_to_reject` and `production` answer `run_mode_unavailable`. **The first real run of each mode happens only with hamed present and a hand on the E-stop**, and nothing in the build has ever run on the machine.
+
+**What changed, and why it touches safety.**
+1. **The run routes** (`webui-server.ps1`): `POST /api/run/start` (the plan as the body; a refusal carries the plan check's whole list), `/api/run/pause`, `/api/run/resume`, `/api/run/abandon`, `GET /api/run/status`. There is no run route that stops: a stop stays `Invoke-Stop`, reached by `/api/stop`, by the second stop door (`Port+1`, which never waits behind the main loop) and by `/api/arm?on=0` (so the launcher's window-close, a STOP and then a disarm, ends a run); its stage 0 marks the run `stopped` ahead of the first board frame, and the run's `why.code` is the stop's cause (`software_stop`, `sentinel_stop`, `operator_disarm`). A route that throws while a run holds the machine is a `cycle_fault` stop (the request loop's catch, written in plan step 7 and unreachable until now).
+2. **The busy allowlist** (`Get-RunBusyRefusal`): closes step 18's open item 3. While a run is `running` or `pausing`, every request under `/api` that is not on the list is answered `run_busy` and does nothing; the list is `/api/stop`, `/api/arm` unless it arms, `/api/status`, `/api/run/*` and seven read-only reads. It is decided by path only, ignoring case and the verb, and a path on no list is refused, so a route added later is refused during a run until someone decides. **While the run is paused everything is allowed again** (hamed's plan), which is why the resume's watch compares the R count, the limit count, the datum and the nozzles' heights. Held back is only this server's own commands: a second program talking to the boards or the ZMC, or the vendor's software, is not stopped by it, and neither is the E-stop's absence.
+3. **The console presence** (hamed's decision: default on, 10 s): a RUNNING run that has not heard `/api/status` (or `/api/run/status`) for 10 s of the server's clock is paused with the code `console_lost`. It is a **pause, not a stop**: it is honoured at the next boundary (a long placement is finished first), the drives and the datum are kept, and nothing is raised or lowered. The stamp is taken when a request is queued. The setting is `cycle.json` `console_presence_pause`; a run reads it at its start and the status and the card say when it is off, so it is never off silently. **It is not a safety function**: a page that polls says nothing about the machine or the person, a page that hangs with its timer alive still counts as present, a browser may throttle a hidden tab's timers (a false pause, in the safe direction), and a quiet console that is in fact looking at the machine pauses it too.
+4. **The page card** (`webui/index.html`): the three modes, the batch (default 1), «بعد از هر قطعه مکث» (default on), then `jobProblems()`, the board marks, `buildRunPlan`, the server's check with its problems in Persian and a jump to the card that fixes each, one confirm that lists the warnings, and on the first run of a mode a second one, «اولین اجرای این حالت: دست روی E-Stop؟» - **a confirm, not a block**: a person can press OK without a hand on the E-stop, and nothing here knows. `first_run_done` in `cycle.json` is written by the server when a run of that mode completes; a stopped or abandoned first run leaves the page asking again. While a run is running or pausing the page polls every 250 ms, also in a hidden tab. The page's own self-moving routines (the 0201 plans, the browser route test) are refused on the page while a server run holds the machine, and the start is refused while one is going. The card carries the residuals in front of the operator at all times.
+5. **The journal** (`journal_store.py`, `docs/JOURNAL.md`, `CLASSIFIER_VERSION` 16 to 17): two causes, `run_busy` and `run_refused`, for the new refusals (they would otherwise be classed as `refusal_other` or as the generic busy refusal), `config.changed` for the `first_run_done` write, and `console_lost` as a pause reason in `run.paused`.
+
+**Open items, and decisions for hamed (not taken here).**
+1. **Pause at a boundary is not a quick stop.** A pause (the operator's, or the console's) is honoured at the next boundary, and the run keeps moving until then. The only things that stop motion at once are the E-stop (the only stop known to reach all three controllers) and a software STOP, which sends the ZMC its `RAPIDSTOP(2)` and each board its stop datagrams; the boards acknowledge nothing, so what a STOP did to a lift is a belief.
+2. **The 10 s is hamed's figure.** A page that closes or loses its network stops being heard after 10 s, then the run pauses at its next boundary. Whether 10 s is right for the speed of a placement is not measured (about 2 s of model time per placed part in the simulator, which measures nothing about the machine).
+3. **Paused means everything is allowed**, including a jog, a Z move, a feeder stroke and a valve. The resume refuses what it can see changed (`limit_token`, `r_changed`, `datum_changed`, `nozzle_not_up`); it cannot see a nozzle's R moved and moved back, a vacuum left on, or a part dropped.
+4. **Step 18's open items 1, 2 and 4 to 7 stand unchanged** (should a software stop raise the nozzles; the first run's numbers are assumptions; a fault that arrives with the next tick; a STOP in the last step completes the run; `air_depth_unknown`; resuming a stopped run is step 21's). Item 3 is closed by the allowlist above, with the exceptions in item 3 here.
+5. **The two modes the page offers and the server refuses.** (First version: the operator was asked the confirms first, then told the mode was not built. Corrected 2026-10-22, see the review entry at the end of this log: the page reads which modes the server runs and greys the others out, and a start for a mode the server does not run, or for which the server cannot be asked, is refused before the board marks are read and before any confirm.)
+
+**Behaviour changes, as a list.** Stricter: during a running or pausing run, every `/api` request not on the list is refused (`run_busy`); an arm during a run is refused; the page refuses its own routines while the server's run holds the machine. Looser: none (no check, interlock or test was removed or weakened). Different: a run can now be started by `POST /api/run/start`; a quiet console pauses a running run; the run block is in `/api/status` and `/api/run/status`; `Send-Refusal` takes a code and extra fields; `cycle.json` `first_run_done` is written by the server.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down. Nothing in this step is a safety function, and none adds one: the busy gate, the presence pause, the confirms and the disabled buttons stop nothing.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). The new `scripts/test_cycle_http.ps1` runs the server's REAL main request loop on a real `HttpListener` on a private loopback port with the real route handlers, stop core, second-door functions and executor, on the simulator's clock, with a client in a runspace of its own (130 checks when written, 168 after the review entry at the end of this log): nothing starts by itself; a start, a pause, a resume and the end over HTTP; the busy allowlist while running, pausing and paused (40 refused routes with no frame sent by any, the reads that are answered, the same jog refused while running and allowed once paused); a STOP under a poll storm of one status request every 30 ms, with the head board's `106r`, the gantry board's stop and the ZMC's `RAPIDSTOP(2)` within 100 ms of this computer's clock; the second stop door and a disarm each ending the run through the one stop core; the console-presence pause (no poll for 10 s of model time pauses it and nothing is stopped; a poll every 7.5 s never does; with the setting off the status says so; a resume starts the 10 s again); and bad plans (not JSON, an empty body, a plan the check refuses with the check's whole list, a mode not built, a pause or resume or abandon with no run, a disarmed start) with no file written. The simulator test (`scripts/test_cycle_sim.ps1`, 444 checks when written, 520 after the review) gains section 11, the presence check branch by branch on the model's clock (a pause asked for at 10 s of silence and not before, honoured at a boundary with nothing stopped, not asked twice, re-armed by a resume, kept off by a poll every 7.5 s, off with the setting and said to be off, an operator's pause keeping its own reason), and pins that a completed run's only change to `cycle.json` is `first_run_done`; the model's console polls on every tick in every other run, because the presence check would otherwise pause any run of more than 10 s of model time. **Existing tests were changed for this step, and the first version of this entry said four and was wrong (corrected 2026-10-22, see the review entry at the end of this log); none was loosened, and each change is listed.** `scripts/test_cycle_data.ps1`: the classifier pin moved from 16 to 17. `scripts/test_journal_store.py`: the same pin in two places, and the list of kinds the executor writes gained `config.changed` (the first-run record), with the category check excusing it as the config's. `scripts/test_event_log.ps1`, `scripts/test_safe_state_output.ps1` and `scripts/test_stop_first.ps1`, which extract the request queue's functions: the lists gained `Test-IsConsolePoll` and `Get-MonoMs` (and, after the review, `Test-IsApiPath`), because `Add-WaitingRequest` now calls them. `scripts/test_cycle_sim.ps1`: five checks that were true of step 18 and false of step 19 by design were replaced by their step-19 form (section 0: "the server never calls `Start-Run`, `Resume-Run`, `Request-Pause` or `Abandon-Run`" is now "each is called in its own route and nowhere else, `Start-Run` once", and "neither the server nor the page has a run route" is now "the server defines each run route exactly once and the page names the start route once"; section 3: "nothing else was journaled" now allows exactly one `config.changed` that says the first air run is recorded, and the `run.start` hash of `cycle.json` is compared with the file as it was before the run, since a completed run records `first_run_done` in it; and a new check pins that the run's only change to `cycle.json` is that flag). `scripts/test_vcal_page.mjs`: a stand-in for the page's `prdRunHeld()`, a block that requires the vision calibration's plate and tip-grid routines to refuse, and send nothing to the camera service, while a server run holds the machine, and `prdStart()` in the list of routines that must refuse. `scripts/test_run_page.mjs` (a step 17 file): two checks of which names of the run-plan block code outside it uses now leave the new run block out of the "outside" set, and are as strict as before for the rest of the page. `scripts/sim/machine_sim.ps1` gained `$script:simConsoleOn`. The run page test (`scripts/test_run_page.mjs`, 315 checks when written, 334 after the review) covers the card, every refusal in Persian under its code against the executor's own code lists, the start order and the two confirms, the 250 ms poll with its in-flight guard, and the page's refusals during a run; `scripts/test_vcal_page.mjs` and the journal store test cover the VCAL executor's clean abort on `run_busy` and the new causes. **Mutation check.** Removing the busy gate, the presence limit and the stop core's call of `Stop-ActiveRun`, and removing page guards, were each run against the tests and each is caught.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and no test starts a run except against the model. The 100 ms bound on the STOP is this computer talking to a model; the real loop's latency on Windows, with a real ZMC call in front of it, is not measured. The Persian wording has not been read by a native reader.
+
+## 2026-10-22 (step 19, review) — a request to an upper-case `/API/...` path no longer slips past the origin check, a resume refuses a data file changed while the run was paused, two allowed reads stop touching the machine's files and the ZMC while a run steps, the page asks which modes the server runs before it moves anything, and the presence is worded as a liveness hint (open for hamed: whether only the page's own poll should count as the console, and whether the plan check should be refused while a run runs)
+
+The review of production-cycle plan step 19 (two reviewers, one reading for safety and one for tests). Every finding was checked against the code and the real ones are fixed; the two that were not taken as asked are said below. **None of the changes adds a safety function**, and no check, interlock or test was removed or loosened.
+
+**What changed, and why it touches safety.**
+1. **The `/api` prefix was tested case-sensitively in three places while the routes ignore case.** The server's routes compare a path with `-eq`, which ignores case, so `/API/run/start` reached the start handler; the origin check (`Test-IsForbiddenRequest`) tested `StartsWith("/api/")`, which does not. A request to `/API/RUN/START` from another origin skipped the cross-origin refusal; with the old prefix test, one **started a run** in the HTTP test. That hole in the origin check predates step 19 (any upper-case `/API/...` route skipped it), and step 19 made it matter. The same case-sensitive prefix was in the busy gate's `/api/run/` allowance and the request queue's read-only test. `Test-IsApiPath` (an ordinal-ignore-case prefix test, null-safe, no I/O) now decides it in all three, and a test fails on any case-sensitive prefix test of an `/api` path in the server. ⚠ This closes a gap in a check that stops **a page on another site** from driving the machine; it does not make the page's own origin trustworthy, and a program on this computer sets any header it likes.
+2. **A resume refuses a data file changed while the run was paused** (`run_files_changed`). While a run is paused everything is allowed (hamed's plan), including teaching a feeder or changing a nozzle's offset; the run keeps every position, depth and setting it computed at its start and would carry on with the old figures while the operator believed the new ones were in use. `Start-Run` now records the sha256 of `feeders.json`, `cycle.json` and `nozzle-calibration.json`, and a resume compares them: a file that differs, or cannot be read, refuses the resume and names the file. The way on is to put the file back or to end the run. It is checked at a resume only (it reads three files); a run with no record of its files is not judged. The Persian text is on the page under the same code, and the executor's code list holds it, so the node test that requires a Persian entry for every code covers it.
+3. **Two reads on the busy allowlist now keep to "read-only" while a run steps.** `/api/calibration/get` used to re-express an old-frame calibration file and write it (with a `.bak` and a legacy copy), and seed a missing file, in the middle of a run; while a run is running or pausing it answers the same and writes nothing, and the next read after the run, or while paused, writes it. `/api/run/check` (allowed under `/api/run/`) asked the ZMC for the gantry's idle flags on the one thread that steps the run, up to a second each when the ZMC does not answer, so a check pressed in the middle of a run could hold the next step boundary and the presence check; while a run steps its facts make no ZMC read. ⚠ **`/api/run/check` was not refused while busy**, as one reviewer asked: an existing test requires it to be served, refusing it would not make it a check this state could answer, and the part that was a hazard (the ZMC read) is gone. It keeps every condition it had.
+4. **The page asks which modes the server runs before it moves anything** (`GET /api/run/status`, which now carries `modes_built`). The first version read the board marks first, which moves the gantry and the camera, and only then learned from the server that `pick_to_reject` and `production` are not built. Now: `jobProblems()`, then the modes read, then the marks. A mode the server does not run is refused with the words of `run_mode_unavailable`; a read that fails or is not that shape **refuses the start (fails closed)** rather than guessing. The two modes are greyed out on the card with a note. The start's order is otherwise the plan's.
+5. **Wording that was wrong or incomplete.** A console-lost pause that is still `pausing` said the run had paused; it now says the run stops after the current part and **is still moving until then, and nothing has been stopped** (the STOP button is the fast way). The presence line no longer draws `silent_ms`, and the presence is described as what it is: the server stamps any request to `/api/status` or `/api/run/status` when it is queued, so **a second tab, a script or a monitoring page keeps a run "present"**; it is a liveness hint that a console is being served, not proof that a person is at the machine. A request from another origin is refused before it is queued and never counts.
+6. **Status and bookkeeping.** `pause_requested` is true only for a running or pausing run (a finished run no longer reports a pause pending), `Complete-Run` clears the request, a pause that is over resets `pause_reason`, and `Set-RunFirstDone` refuses to replace a `cycle.json` it cannot read and says why (once a minute, as a failed write is). The status block is still built from memory.
+
+**Open for hamed (decisions not taken here).**
+1. **Should any caller's poll count as the console?** As built a poll from any source keeps a run present. A token that only the production card holds would make the presence about that card, and is one more thing to keep honest. Not built; the wording says what it is.
+2. **Should `/api/run/check` be refused while a run runs?** As built it is served (it answers `run_active` at its first line), makes no ZMC read, and an existing test requires that it be served. Refusing it is a one-line change in the allowlist and a changed test.
+3. Step 19's items 1 to 4 and step 18's open items stand unchanged.
+
+**Behaviour changes, as a list.** Stricter: a request to an upper-case or mixed-case `/api` path from another origin is refused like the lower-case one (it was not); the busy gate and the read-only test treat every case of `/api` alike; a resume is refused when `feeders.json`, `cycle.json` or `nozzle-calibration.json` differs from the run's start (`run_files_changed`); the page refuses a start for a mode the server does not run, or when it cannot ask, before it reads the board marks. Looser: none. Different: `/api/calibration/get` writes no file while a run steps; the plan check makes no ZMC read while a run steps; `GET /api/run/status` carries `modes_built`; `pause_requested` and `pause_reason` as above; the page's presence and pausing wording; `cycle.json`'s `first_run_done` is not written when the file cannot be read.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle and a vacuum are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down. The origin check, the busy gate, the files check, the presence pause and the greyed-out buttons stop nothing, and none of them is a safety function.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). New: `scripts/test_run_busy_allowlist.ps1` (84 checks, no listener): the server's source is parsed, every `$urlPath` route is found by the parser and must be on the refused matrix or the read list (a route added later fails until someone decides it), 73 routes are run through the gate while running and pausing in three spellings and in every other state, the prefix test is run in the invariant, fa-IR and tr-TR cultures with look-alikes, and the queue, origin and stamp functions are run with a fake request. `scripts/test_cycle_http.ps1` grew from 130 to 168 checks (scenarios `origin`, `stoppoll` and `calread`); `scripts/test_cycle_sim.ps1` from 444 to 520 (section 12: the first-run record on every kind of ending and when it cannot be made, the console-lost branches of the pause and the resume, a finished run's pause request, the resume's check of the three data files, and the plan check's no-ZMC-read while a run steps); `scripts/test_run_page.mjs` from 315 to 334 (the modes read and its fail-closed branches, the order of the start's reads, the greyed-out options, the pausing wording, the `run_files_changed` text). The full `scripts/run_ps_tests.ps1` run is 38 files passed, 0 failed, 0 not run; the journal store, journal service and evidence archive tests pass on python 3.13, the project's cv4env interpreter and python 3.8 (the camera and vision tests on the two interpreters that have cv2). **Mutation check.** Six mutants of the server for the allowlist test (a case-sensitive `Test-IsApiPath`, the origin check back on `StartsWith("/api/")`, the `/api/run/` allowance case-sensitive, `/api/jog` on the read list, the gate asked on POST only, a new use of `$urlPath` on no list), three for the HTTP scenarios and five for the page were each caught. **Existing tests changed in this round:** the function lists of `test_event_log.ps1`, `test_safe_state_output.ps1` and `test_stop_first.ps1` gained `Test-IsApiPath`; `test_event_log.ps1` finds the main loop's origin check by its text, which is now `Test-IsApiPath $urlPath` where it was `$urlPath.StartsWith("/api/")` (still an exact match, so a loop that went back to the old test is not found and the check fails; the file failed after the origin check was changed until its finder followed it); and, in the first version of step 19's own page test, the checks that counted the requests of a start with board marks now expect the one added GET (the modes read) before the marks, because the order of the start changed. Nothing else was changed, and the full list of what step 19 changed in files that existed before it is in the step 19 entry above (corrected).
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and no test starts a run except against the model. The `stoppoll` scenario stubs the stop poll, so a real second-door STOP arriving during a delayed ZMC read inside a plan check is not exercised. The cross-origin tests use headers a test sets; a real browser's `Origin` and `Sec-Fetch-Site` were not seen. The 100 ms bounds are this computer talking to a model. The Persian wording has not been read by a native reader.
+
+## 2026-10-22 (step 20) — the cycle executor now commands feeder strokes, vacuum valves and a Z move onto a feeder, and a second mode, `pick_to_reject`, can be started by the same route and button; a STOP leaves a held part held; a completed pick run switches the lower lamp off; every one of these is a command, never a fact (open for hamed)
+
+The production-cycle plan's step 20, "Picks: feeder strokes, vacuum, and the pick-to-reject mode". Steps 18 and 19 built the executor and made it reachable for `air`, the mode that sends no vacuum and no feeder frame and stops the nozzle at hover. **This step lets the executor do the things air mode never did**: ask a feeder for a stroke, open and close a nozzle's vacuum valve, put a nozzle down onto a feeder, carry a part, and let it go over the reject station. `POST /api/run/start` and the card now start `pick_to_reject` as well as `air`; `production` still answers `run_mode_unavailable` (step 21). Nothing starts a run by itself: not the server's start, not the tick, not a restart, not a status poll, not a page that opens. **The first real run of the mode happens only with hamed present, a hand on the E-stop, and the vacuum pump started by him** (the cycle never switches the pump), and nothing in this build has ever run on the machine.
+
+**What changed, and why it touches safety.**
+1. **The executor reaches the hardware through nine primitives, where it reached four.** Step 18 allowed `Start-GantryMoveTo`, `Move-NozzleZ`, `Move-NozzleR` and `Invoke-Stop` (through `Stop-RunFault`) and had a test that named five functions it must never call. Step 20 adds `Set-NozzleVacuum`, `Start-BlowPair`, `End-BlowPair`, `Add-FeederStroke` and `Set-Lamp`. Each is called from one place (the vacuum twice, `Invoke-RunOp` for on and for off; the stroke only inside `Add-CycleFeederStroke`, which only `Invoke-RunOp` calls; the lamp only inside `Set-RunLowerLampOff`, which only `Complete-Run` calls), and a test pins each call site by its text. A second test reads the server's call graph and requires that the executor's reach into `Send-Head-Udp`, `Send-Gantry-Udp` and `Zmc-Exec` is exactly these nine and `Test-AxesIdle`. ⚠ **The old check was a list of five forbidden names; the new one is a list of nine allowed names and the sites they may be called from, so a tenth reach, or a known one from a new place, fails a test.** The pump is not among them and the test fails on any pump frame name, including `10188q`.
+2. **The overlap rule, which keeps a feeder stroke and a nozzle apart, now runs for real, and every half of it rests on a belief.** A feeder stroke (`01<n>k`, `01<n>q`, `01<n>k`) is asked for as the gantry leaves for the feeder, and `Add-CycleFeederStroke` refuses (`feeder_nozzle_down`, nothing sent) while any nozzle is **believed** down (the same gate and the same inferred clearance, `z_travel_clear_mm` 10 mm, as the manual routes). A `z_down` waits while a stroke is queued, then faults `feeder_not_at_rest` after `feeder_queue_wait_ms` (3 s). `waitfeed` holds the descent back until the feeder has been at rest for its taught `tape_settle_ms`, measured from **the moment the stroke's last frame left this PC** (the feeder worker's `restAt`), and faults `feeder_not_at_rest` after the stroke's own two gaps plus `feeder_grace_ms` (2 s). The batch preflight, which now runs before the first op of every batch, refuses a nozzle not up (`nozzle_not_up`), a stroke still queued (`feeder_busy`) and a gantry board that restarted (`gantry_board_restarted`). ⚠ **The one fact in all of this is when a datagram left this computer.** That a feeder moved, that it finished, that a nozzle is up, that a lift obeyed a `Z` frame: the vendor boards acknowledge nothing, so each is a belief. **A lost or ignored Z-up datagram leaves a nozzle physically down while the server believes it up, and the next stroke is then asked for with a nozzle inside the feeder; no check in this build can see it.** The simulator's monitors watch the PHYSICAL state, which is how the tests find the cases; the machine has no such monitor. The 2 s and the 3 s are this build's figures, not measured, and `tape_settle_ms` is as taught.
+3. **A STOP leaves the vacuum as it is, so a part stays on its nozzle.** The stop core closes no vacuum valve and never did; for an air run that was nothing, and for a pick run it means a nozzle that holds a part keeps holding it. The status, the checkpoint and `run.end` name the held nozzles (`held`), and the page says so in plain words in the stop wording. The executor adds one decision: **a `vacuum_off` op is held back (nothing sent) while a STOP is pending**, because the STOP sweep found that in the instant between the second door accepting a stop and the tick that carries it out, a `vacuum_off` could drop a held part at the reject station. The server's own `Send-VacuumFrame` refuses an OPEN under a stop and lets a CLOSE through (a stop must be able to close things), which is why this is the executor's decision. ⚠ **Whether the E-stop cuts the vacuum pump, and what a held part does when it does, is recorded nowhere in this repo.** A part that falls when the vacuum goes is a part dropped wherever the nozzle was.
+4. **A stop mid-stroke leaves the feeder at rest, a stop mid-blow closes the pair, and neither is a proof.** The stop core sends the rest frame `01<n>k` to every feeder with queued frames and halts the worker (`k` is the feeder's rest state **for now**, hamed 2026-10-21), and does not set `restAt` for a cut stroke. It closes an open blow pair. ⚠ **The stop core does not update the server's `machineState.valves` belief for a blow it closes** (`b_<n>` stays true): it sends the closing frame and forgets the nozzle, and the belief is stale afterwards. That is **older than this step** (`webui-server.ps1` is not changed here beyond two comment lines); the new test prints it as a note and does not assert it, so it is on the record and not hidden. It matters only if a blow is ever enabled, which nothing here can do (item 6).
+5. **The lower lamp is switched off at the end of a completed pick run** (`10190k` to the gantry board, `Set-Lamp 'lower' $false`, from `Complete-Run` only, in a pick mode only). The plan says "at the end of a run"; an air run sends no gantry-board frame (its list of frames is pinned by the tests) and a run a stop ended sends nothing after its stop, so the lamp is switched off by **a run that completes**. An OFF is never refused by the STOP gate, a refused or lost OFF does not fail the run (a lamp is not a safety device) and `run.end` says `lamp_off: sent` or `refused` (the review round entry below adds `skipped_stop`, for a run that completes under a pending STOP). A stopped run, a faulted run and an abandoned run leave the lamp as it was.
+6. **The blow cannot be reached.** `cycle.json` `blow.enabled` is refused on read while the blow valve's polarity is unproven (the vendor's pair is `k` then `q`, backwards for a puff under `q` = on; `docs/udp-protocol.md` section 10.30). The blow ops (`blow_on`, `wait_blow`, `blow_off`) are built, and the test that a stop mid-blow closes the valve reaches them only by wrapping `Get-RunPlanFacts`, which no route or file can do. **No run of any mode sends a blow, and none sends `10<t>Q`**: the blow time is the host-side gap of the pair only, and the board's copy of it is never set by a run, so the host and the board still disagree by whatever the board holds.
+7. **The pump is never switched.** The plan check's `pump_not_commanded` warning applies to this mode and is shown with the confirm. The vendor's own two buttons send `10188q` and `10188k` for the same thing, so its polarity is unproven too, and the executor's code may not contain either frame. ⚠ A run that opens a vacuum valve with the pump not started picks nothing and reports `held` and `test_reject` all the same, because nothing senses a part.
+8. **One nozzle at a time.** The plan's ops are per placement and the vendor's pick is a burst of up to twelve frames. This build picks, carries and drops one part per placement, so at most one nozzle holds a part and the overlap rule has one nozzle to reason about. It is slower than the vendor's burst and a decision for after the first real pick run, not an inheritance. R is never turned, and no place point is visited: the head goes to the feeder and then to the reject station, and a part never goes near a board.
+9. **The drop depth is the depth as taught.** The tip delta is not added at the reject station, the plan check refuses a station whose depth exceeds `z_max` with or without the delta, and the pick depth is the feeder's depth plus the nozzle's tip delta plus the pick bite. ⚠ A reject depth the operator taught is a commanded Z, not a measured one, and a nozzle that is physically lower than its belief goes lower than that.
+10. **`advance_after_pick` is a new warning.** A feeder whose `feeders.json` `advance` is `after_pick` is not stroked before its first pick, so the first part is the one the tape already presents, which nothing sees. The page lists the feeders and the confirm carries the warning.
+11. **The page** (`webui/index.html`) enables the second mode when `modes_built` says the server runs it, shows the held nozzles and the beliefs (`vacuum: commanded`, `feeders: commanded`) for a pick run, says what a stop leaves, adds to the start's confirm a paragraph for this mode (the machine strokes feeders, opens and closes vacuum valves, takes parts and lets them go at the reject station, no part goes to a board, and **the program does not start the pump, so the operator starts it first**), asks the first run of the mode the same second confirm as air (a hand on the E-stop), and carries the new fault, refusal and warning codes in Persian under their codes. **A confirm is a question to a person, not a block, and nothing in the page knows whether the pump is on or a hand is on the E-stop.**
+
+**Open items, and decisions for hamed (not taken here).**
+1. **Whether the E-stop cuts the vacuum pump, and what a held part does then.** Not recorded. A STOP leaves the vacuum valves as they were, so with the pump running a held part stays on its nozzle at whatever height the lift was at.
+2. **Whether a software STOP should drop a held part, or raise a nozzle.** As built it does neither (it raises nothing, as step 18 decided, and closes no vacuum); the effect of `106r` on a Z lift is still unproven, and the STOP sweep prints what it would do under two models of that board (below). Dropping a part where a nozzle stopped is the other bad outcome.
+3. **The pump's polarity and the blow's polarity**, which keep the cycle from switching the pump and keep the blow out of reach. Each is one measurement or one line of the vendor's IL.
+4. **The overlap rule's bounds.** `feeder_grace_ms` 2000 and `feeder_queue_wait_ms` 3000 are this build's figures; a real feeder's stroke time and a real worker's latency are not measured.
+5. **Whether `vacuum_off` held under a pending STOP is the right call** (item 3 above), and whether a held part should be reported as a fault rather than a status line. It is a status line and a `held` field today.
+6. **Steps 18 and 19's open items stand unchanged**, and this step does not touch resuming a stopped run or deciding where a held part goes after a stop, which is step 21's.
+
+**Behaviour changes, as a list.** Stricter: the executor's reach into the hardware is a pinned list of nine primitives and their call sites, checked by two tests, where it was a list of five forbidden names; a batch's preflight runs before its first op; `pick_to_reject` refuses to start without a taught reject station, a known feeder depth and a known feeder kind (the plan check's problems `reject_not_taught`, `feeder_depth_unknown` and `feeder_kind_unknown`, carried by the refusal `run_check_failed`); a `vacuum_off` is held back under a pending STOP; a stroke is refused while a nozzle is believed down; a descent waits for the settle. Looser: none. No check, interlock or test was removed or weakened. Different: `modes_built` is `air,pick_to_reject`; a pick run commands feeder strokes, vacuum, Z onto a feeder and a lamp OFF at its end; the checkpoint, the status and `run.end` carry `held`, and `run.end` alone carries `lamp_off` (**corrected in the review round entry below**: this sentence first said the checkpoint and the status carry `lamp_off` too, and they do not); the executor has five new fault codes (`feeder_busy`, `feeder_nozzle_down`, `feeder_not_at_rest`, `gantry_unreachable`, `vacuum_changed`) and one new warning (`advance_after_pick`); the limits gain `feeder_grace_ms` and `feeder_queue_wait_ms`. No new journal kind or cause (`CLASSIFIER_VERSION` stays 17).
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle, a vacuum, a held part and a feeder stroke are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down, over a feeder, holding a part. **A stop that fans out to three controllers over three links is not modelled as one event by anything but the stop core, and the vacuum, the feeder and the lamp are on two of the three.** Nothing in this step is a safety function, and none adds one: the overlap rule, the settle wait, the held-under-stop rule, the confirms and the page's wording stop nothing the E-stop does not.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). New: `scripts/test_cycle_pick.ps1` (192 checks; 283 after the review round entry below) and `scripts/test_cycle_pick_sweeps.ps1` (110 checks), written as two files because `scripts/test_cycle_sim.ps1` already takes most of the runner's 300 s per file. Every test the plan lists is in them: stroke frames fall while the gantry travels and never while a nozzle is believed or physically inside the feeder (the simulator's monitors read the physical state); no descent before `restAt` plus the settle; a stop mid-stroke leaves the feeder at rest; a stop mid-blow closes the valve; a pick-to-reject run ends with every picked part in the bin (the simulator's part model, not the executor's belief) and no feeder in `q`; an untaught reject refuses the start (`run_check_failed`, whose problem list names `reject_not_taught`, as every plan-check problem does since step 19); air mode still sends no vacuum or feeder frame; and a STOP by the second door after every one of the 40 ops of a two-nozzle run (and before the first), then by the operator's route at 32 tick points, then inside a ZMC call and after a head or a gantry datagram, each checked for what the model's feeders, nozzles and parts were left doing. Further checks: the preflight's three refusals (`nozzle_not_up`, `feeder_busy`, `gantry_board_restarted`) before any `feed` op and a gantry board that announces itself in the middle of a run; every new fault code reached (`feeder_nozzle_down` with the next stroke refused and nothing sent, `feeder_not_at_rest` both when a stroke's last frame never leaves and when the queue is not drained, `gantry_unreachable`, `vacuum_changed` both on a resume and on a running run); an out-of-range feeder or interval refused as `op_refused` with nothing sent; the order of the ops and of the frames of a placement, the vacuum before the Z with no settle, and the pick dwell; a record op that meets a nozzle believed to hold a part (it faults and counts nothing); an exception in the send path after a vacuum frame left (the nozzle is already named held, in the run, in the checkpoint and in the `run.end` event); a pause with a part held (nothing sent, the vacuum neither closed nor refreshed, a resume that carries on, and a resume refused when the vacuum was closed by hand in the pause); a pick op meeting an air run (it faults before it sends anything); the lamp OFF once, last, at the end of a completed run and none after a stop; the frames a pick run may never contain (the vendor's cycle-start frames, `102w`, the pump's two, a blow when it is not enabled, `10<t>Q`); and that the monitors fire on deliberately wrong behaviour (a stroke asked for past the gate, a descent before the tape settled), so a monitor that never fires cannot pass for one that never needed to. **What the sweep printed** (the model's lifts, which are the author's guess at the board): with `106r` ignored by the lifts, 10 of the 40 STOPs left a nozzle physically down and 20 left a part on a nozzle; with `106r` freezing the lifts, 10 and 18; by the operator's route, 10 and 23 (ignored) and 8 and 8 (freezing); inside a ZMC call, 1 down and 6 held; after a head datagram, 6 and 6; after a gantry datagram, 0 down. **That is what a pick run's STOP does in a model, and the model is not the machine.** `scripts/test_cycle_sim.ps1` (539 checks, from 520) was reshaped where it was true of step 19 and false of step 20 by design: the denied-functions check became the nine-primitives check with call sites and the call-graph check (stricter, as above), the "modes this build does not run" test lost `pick_to_reject` and gained a test that it starts, sends nothing in the default world and is ended by an operator STOP, the residual-comment list grew by three functions, and `10188q` joined the forbidden frames. `scripts/test_cycle_http.ps1` (168 checks, unchanged in number) expects `modes_built` to be `air,pick_to_reject` in two places. `scripts/test_run_page.mjs` (356 checks, from 334; 358 after the review round entry below) has a `modes_built` fixture that includes the second mode, pins five executor warnings where it pinned four, and gains the pick-run block (held nozzles, beliefs, the stop wording, escaping, the card's note, the first pick run's two confirms, the `run_mode_unavailable` wording, a Persian entry for every new code). `scripts/sim/machine_sim.ps1` gained the parts model, a copy of the feeder worker's loop, four monitors on the physical state (`stroke_under_nozzle`, `nozzle_in_stroking_feeder`, `descent_before_settle`, `part_dropped_off_bin`) and the stop-problem counters. The full `scripts/run_ps_tests.ps1` run is 40 files passed, 0 failed, 0 not run (the runner now finds the two new files by itself); the journal store, journal service and evidence archive tests pass on python 3.13, the project's cv4env interpreter and python 3.8, and the camera and vision tests on the cv4env interpreter. **Mutation check.** Ten mutants of `cycle.ps1` were each run against the new tests and each is caught: the stroke gate removed, the settle ignored, the `waitfeed` skipped, the queue wait removed, the vacuum opened after the Z move, the lamp switched off in an air run, an after-pick stroke asked for with the nozzle down and the gate gone, the placement counted with a nozzle still holding a part, the `vacuum_off` not held under a pending STOP (caught by the sweep: it drops a held part at the reject station), and the nozzle entered in the held list after its vacuum frame instead of before (caught by the send-path exception check, which exists because the first version of the suite did NOT catch it: the stop core only marks a run stopped and the tick writes the end record, so a STOP between the frame and the entry is not visible in any record; the check on the `run.end` event against the model's open valves was added to the stop-problem list at the same time). Two of the mutants survived the first version of the tests (the held-entry order and the record's held check); both are now caught, and the tests were extended for them, not the mutants dropped.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and no test starts a run except against the model. The simulator's feeder worker is a copy of the server's loop, not the loop; its lifts, its vacuum and its parts are the author's model, so what it says about a stop's effect on a nozzle or a part is a model's answer. No feeder, nozzle or part was ever seen to move, and the vendor boards' behaviour on `01<n>k`, `00<n>q`, `106r` and `10190k` is as read from the vendor's code and one earlier live session, not measured for this build. The Persian wording has not been read by a native reader.
+
+## 2026-10-22 (step 20, review round) — a pick start is now refused over a part the machine may still hold, a head reset now moves the vacuum belief, a run does not switch the lamp under a pending STOP, and an after-pick stroke follows the move to the reject station; every one of these is a belief about a part, and none of it is a sensor (open for hamed)
+
+Two independent reviews of the step 20 build above found real defects in how it treats a part it believes is on a nozzle. This entry records what was found, what was changed, what was refused, and what is still open. **Nothing here adds a safety function.** The vacuum is a command, the vendor boards acknowledge nothing, no sensor reads a vacuum or a part, and the new refusal reads the server's own *belief* of each valve: it is only as good as that belief. Nothing in this round has run on the machine.
+
+**What the review found, and what changed.**
+1. **A head reset let a held part go and the server did not know.** `Invoke-HeadInit` sends `00<n>q` to every nozzle as part of the vendor's parameter set, and each of those is a vacuum-OFF frame, but it did not move the server's belief of the valve (`$machineState.valves["v_<n>"]`) the way `Send-VacuumFrame` does. A run paused with a part held could therefore be reset and then resumed: the watch (`vacuum_changed`) read a belief that still said "open", and the run carried on over a part that had been let go where the head stood. Now the belief follows each `00<n>q` that left this PC, and a frame that did not leave changes nothing (the reset's message already names the frames that did not leave). ⚠ This moves a belief with a command; nothing reads the valve, and the part has fallen wherever the head was. It agrees with `cycle.json`'s `head_reset_keeps_held`, which is `false`, stored and not read.
+2. **A pick run could start over a part the previous run left held.** A STOP closes no vacuum (item 3 of the step 20 entry), so after a STOP, an abandoned pause or a restart a nozzle can still hold a part with its vacuum open, and the next run's first pick would press that part into a feeder pocket or let it go somewhere it does not expect, while its own held list and the journal knew nothing of it. **`Start-Run` now refuses a pick-mode start (`nozzle_holds_part`, nothing sent, no file and no run touched)** when a nozzle the previous run named as held still has its vacuum believed open, or a nozzle of the plan has its vacuum believed open for any other reason (opened by hand). The operator takes the parts off by hand and closes the vacuum, by the page's vacuum buttons or by a head reset; either moves the belief, and the start then goes ahead carrying the warning **`previous_run_held`** (the nozzles, the earlier run), because a part that was let go by closing its vacuum fell where the head stood. Air starts are not refused, and a vacuum open on a nozzle the plan does not use is not this plan's concern.
+3. **A restart forgot the belief.** The server's own belief of each valve starts at "closed", and the head board keeps its outputs when this PC restarts, so a checkpoint that named a held nozzle was loaded back with a belief that let the new check pass. `Initialize-RunState` now believes the vacuum of each nozzle the checkpoint names as held to be OPEN again: in memory only, nothing is sent and nothing is read from the board. ⚠ Whether the head board really keeps its outputs across a restart of this PC is as read from the vendor's design, not measured.
+4. **The lamp OFF followed a STOP.** `Set-Lamp` never refuses an OFF, so a run that completed in the same step in which the second door had accepted a STOP (every placement done, the tick not yet carrying the stop out) switched the lamp off **after** the stop's own frames. `Set-RunLowerLampOff` now asks the STOP gate first: a pending or halted STOP means nothing is sent and the run's `lamp_off` is `skipped_stop` (the lamp stays as it was). A refused or lost OFF is still `refused` and still does not fail the run. The sweeps now fail on any lamp frame after the first stop frame.
+5. **An after-pick stroke was asked for with the head still stopped over the feeder.** It now follows the move to the reject station: the order is `hold`, `boundary`, `move` (reject), `feed`, `wait_gantry`. ⚠ **This is margin, not clearance.** The nozzle is believed up (a belief: no Z frame is acknowledged), the gantry has been told to go, and the stroke's first frame is the feeder's rest state with the `q` one interval later; **no distance between the nozzle and the pocket is measured or checked anywhere**, and the first milliseconds of the move are still over the feeder.
+6. **Corrections to the step 20 entry above.** Its list of behaviour changes said `run.end`, the checkpoint and the status carry `held` and `lamp_off`. The checkpoint and the status carry `held`; `lamp_off` is carried by the `run.end` event only, and takes the values `sent`, `refused` and (new) `skipped_stop`. Corrected there and in `docs/CYCLE.md` and `docs/JOURNAL.md`. The old text was an overstatement, not a safety note, and no warning was softened.
+
+**Refused or not built, with the reason.** (a) *A reverse check in the run's watch* (a plan nozzle whose valve is believed open that the run does not name as held would fault the run): not asked for, it adds a fault mode on a belief, and the start refusal already covers the way such a nozzle gets there. (b) *A "the nozzles are empty" action and button* that clears the held record without sending a vacuum frame: the plan gives that button to step 21, and closing the vacuum is a way out that needs no new route. (c) *Refusing an air start over a held part*: an air run sends no vacuum frame and moves no part by command; see open item 3.
+
+**Open items, and decisions for hamed (not taken here).**
+1. **An unreadable checkpoint says nothing about held parts.** `state_unreadable` loads a run with no held list and no belief, so a pick start is not refused over a part that run may have left. Only the existing `r_unknown` warning and the operator's abandon stand between that and a pick start.
+2. **A part let go by closing its vacuum is only warned about.** `previous_run_held` is the whole record; nothing checks that the head's position when the part fell is clear of it, and nothing senses it.
+3. **An air start replaces the previous run's held record.** Its checkpoint overwrites the old one, so after a restart that part is no longer named, and the valve belief restarts at "closed": a pick start is then not refused over it. Before a restart the valve belief still stops a pick start over the same nozzle (`plan_open`). Refusing an air start too is a one-line change if hamed wants it.
+4. **No clearance distance is measured for an after-pick stroke** (item 5 above). The `feeder_nozzle_down` gate and the timing model are what hold.
+5. **The refusal reads the server's belief of each valve.** A vacuum opened by anything that does not go through this server (the vendor's own software, a hand on the board) is not seen, and a head board that was reset or power-cycled while the server believed a vacuum open is believed open still.
+6. **Steps 18, 19 and 20's open items stand unchanged**, including whether the E-stop cuts the vacuum pump and what a held part then does, whether a software STOP should drop a held part or raise a nozzle, and the unproven effect of `106r` on a Z lift.
+
+**Behaviour changes, as a list.** Stricter: a pick-mode start is refused over a part the previous run left held and over a plan nozzle whose vacuum is believed open (`nozzle_holds_part`); a paused run is no longer resumable after a head reset let its part go (`vacuum_changed`, as before, now reachable); the lamp OFF is not sent under a pending STOP. Looser: none. Different: a new refusal (`nozzle_holds_part`), a new executor warning (`previous_run_held`), a new `lamp_off` value (`skipped_stop`), the after-pick stroke's place in the op order, and a restart believing the vacuum of a checkpoint's held nozzle open. **No check, interlock or test was removed or weakened:** one expectation was changed on purpose, the op order of the after-pick feeder in `scripts/test_cycle_pick.ps1` section 1, and the sweeps gained a check.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle, a vacuum, a held part and a feeder stroke are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down, over a feeder, holding a part. **A stop that fans out to three controllers over three links is not modelled as one event by anything but the stop core.** The new refusal stops no motion and is not a safety function: it is a check on a belief that a person must still act on.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). `scripts/test_cycle_pick.ps1` grew from 192 to 283 checks: the held ledger traced through a run (a nozzle is `picking` once its vacuum frame has left and `held` once the pick is done, and gone once the vacuum is told to close, each in the run, the checkpoint, the server's belief and the model's valve); `Get-RunPickStartView` on its own, with and without a valve table; a start refused over a part the previous run left held (nothing sent, the run, plan, checkpoint and data files byte-identical, an air start not refused, a plan nozzle opened by hand refused and a nozzle outside the plan not); an operator STOP followed by a re-arm with no head reset (refused), then the vacuum closed by hand and the start accepted with `previous_run_held`; a restart simulated through `Initialize-RunState` (loaded as interrupted, the belief open again, nothing sent, the start refused, then accepted after the vacuum is closed); a head reset with a paused held run (the belief moves, the resume is refused `vacuum_changed`, an abandon then a start carries `previous_run_held`, and a `001q` that did not leave changes nothing); `pause_each` on three parts pauses exactly twice, each time with an empty held list; the settled check with a stroke queued; the boundary's bounded wait (`feeder_not_at_rest`, "after the run was to pause"); the lamp OFF refused (`lamp_off: refused`, the run still completes) and skipped under a STOP at the last record (`skipped_stop`); a vacuum or blow frame that does not leave this PC at four sites (`001k`, `001q`, `0013k`, `0013q`); and the nine pick op kinds as an exact list with the air guard run over each of them. `scripts/test_cycle_pick_sweeps.ps1` (110 checks, unchanged in number) now fails on any lamp frame (`10190k` or `10190q`) after the first stop frame. `scripts/test_run_page.mjs` is 358 checks (from 356): a Persian entry for `nozzle_holds_part` and `previous_run_held` found by scanning the executor's own code lists, six executor warnings pinned where five were, the warning rendered with its nozzles, and the refusal's wording. `scripts/test_cycle_sim.ps1` (539 checks) and `scripts/test_cycle_http.ps1` (168) are unchanged in number. The full `scripts/run_ps_tests.ps1` run is 40 files passed, 0 failed, 0 not run; the journal store, journal service and evidence archive tests pass on python 3.13, the project's cv4env interpreter and python 3.8. **Existing expectation changed on purpose:** the op order of the after-pick feeder in `scripts/test_cycle_pick.ps1` (section 1 and the order check in section 4), which the builder's first version of that file pinned in the old position; nothing was loosened and the sweeps gained a check. **Mutation check.** Twenty-five mutants were each run against the new tests on a copy of the tree and each is caught by the section written for it: the head reset leaving the belief alone; the belief never read; a plan nozzle with an open valve not counted; a held nozzle's open valve ignored; a restart not carrying the belief; the warning never raised; an air start refused as well; the lamp OFF sent under a pending STOP (caught by the pick test and by the sweeps); a refused OFF recorded as sent; the old after-pick order; a nozzle recorded as held straight away; the hold op and the vacuum op not writing the checkpoint; `pause_each` taken after the pick; the settled check ignoring the queue; the boundary never giving up; `dwell` and `blow_off` dropped from the pick op kinds; a vacuum-on that did not leave still leaving the nozzle held, and a vacuum-off that did not leave still dropping it; a blow pair registered before its opening frame left, and forgotten although its closing frame did not leave; the Persian entries for the new refusal and the new warning removed.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and no test starts a run except against the model. That the head board keeps its outputs when this PC restarts, that a closed vacuum lets a part go, and what the lamp does are as read from the vendor's code and one earlier live session, not measured for this build. The Persian wording of the new refusal and warning has not been read by a native reader.
+
+## 2026-10-22 (step 21) — the machine can now place parts on a board, with the part check off, and a stopped run can be taken up again; a recovery moves the gantry after a stop and carries a held part to the reject station; a head reset can leave a held part's vacuum open if hamed turns a switch on; every part count is a belief, and a placement is "placed, unchecked" (open for hamed)
+
+The production-cycle plan's step 21, "Places and production with the part check off, and a stop recovery that neither drops nor repeats a part". Steps 18 to 20 built the executor for `air` and `pick_to_reject`. **This step lets it put a part on a board**: a third mode, `production`, that picks a part from a feeder, turns R, carries it to the placement's point, lowers the nozzle to the place depth, closes the vacuum there and goes back up; and **a way to take a stopped or interrupted run up again**, which moves the gantry after a stop. `POST /api/run/start` and the card now start all three modes (`modes_built`: `air`, `pick_to_reject`, `production`). Nothing starts a run by itself: not the server's start, not the tick, not a restart, not a status poll, not a page that opens. **The first real production run, and the first real recovery, happen only with hamed present and a hand on the E-stop, with the pump started by him (the cycle never switches it)**, and nothing in this build has ever run on the machine. hamed's decision (2026-10-21) that production may run with the part check off stands: **the part check is not built (it is step 22's), and the plan's `part_check: on` is still refused.**
+
+**What changed, and why it touches safety.**
+1. **A nozzle with a part on it is now pressed onto a board, for the first time.** The place depth is the check's (the board plane fitted through the touch points at the part's point, less the package thickness, plus `place_press_mm` and the nozzle's tip delta) and it is **commanded, never measured**: the head board reports no height and acknowledges nothing. A lift that is physically lower than the server believes crushes the part and loads the board and the nozzle; a lift that is higher lets the part go from a height and it lands off its pad. Package thicknesses are `nominal` unless somebody measured them (`thickness_nominal` is a warning, not a block), and `place_press_mm` is `assumed` 0. The simulator crushes a part and drops one from height (`part_crush`, `part_dropped_high`) and the tests show those monitors fire; **the machine has no such monitor.** The start refuses what the data cannot support (`board_not_touched`, `place_outside_touched_area`, `package_thickness_unknown`, `depth_over_max`, `target_outside_limits`), and that is a check of inputs, not of the board.
+2. **`placed` means the vacuum was told to close at the place depth, and nothing more.** No sensor reads a vacuum, a part or its angle, and the vendor boards acknowledge nothing. Every placement of a production run is recorded `placed_unchecked` (`cycle.place`, `part_check: off`); the status, the journal and the production record say "unchecked" and never "placed" without it. ⚠ **A run on an empty tape, with the pump off, or with a part that stayed on the nozzle, reports every placement all the same.** The production counter now counts parts nobody verified: the record carries `unchecked`, so a reader can tell them apart from a run whose parts a camera looked at (step 22), and an air or `pick_to_reject` run is `route_test` and never adds to the production counter.
+3. **The placement ledger, and a fourth state written before the frame.** Each placement is pending, `held`, `releasing` or `placed`; the checkpoint (`run-state.json`, atomic, on every change) keeps it. `releasing` is written **before** the vacuum-off frame leaves, so a server that dies between the frame and the next write cannot forget that it may have let a part go; after a restart a `releasing` placement is counted placed and **unverified**, and is never repeated. The plan names three states; the fourth is the author's, added so that the error the books can make is the visible one (a gap) and not the invisible one (two parts on one pad). A placement counted by the vacuum-off frame is counted in that step, not after R is back (there is no `record` op in a production run).
+4. **A stopped run can be resumed, and the resume moves the machine.** `Resume-Run` on a `stopped` or `interrupted` run is `Resume-StoppedRun`. A stop disarms and forgets the datum, so the operator brings the machine back the vendor's way first (ARM, the head reset, the datum); a resume straight after a stop is refused by the plan check (`run_check_failed`, `gantry_not_ready`) with nothing sent. The recovery refuses a changed data file (`run_files_changed`), an unreadable plan (`run_plan_unreadable`), a datum of another frame, a board that restarted, a limit report and an R turned by hand, and a plan nozzle that holds a part the run does not own (`nozzle_holds_part`); with a part still held it needs the reject station (`held_no_reject`). Then it runs a **prelude** before the first pick: it turns back every R the stopped run left turned (`r_open`), then, for each nozzle still holding a part, moves the gantry to the reject station, lowers the nozzle to the drop depth, closes the vacuum, raises it. **A held part is never placed by a recovery**: it was picked under a stop, nothing says it is still on the nozzle, and the part check is step 22's, so it is thrown away (counted `rejected`) and its placement goes back to pending. ⚠ **That prelude is a gantry move and a Z move with a nozzle that may physically still be down** (the effect of `106r` on a Z lift is unproven), and the preflight's "every plan nozzle believed up" is a belief. The simulator's sweep stops a run after every one of its 40 ops and recovers each time; the machine has not.
+5. **A head reset lets a held part fall, by default, and the page now says so.** The vendor's reset sends `00<n>q` to every nozzle, which closes every vacuum: a part held on a nozzle falls where the head stands. The run is told at once (`Resolve-RunAfterHeadReset`): a part let go while the nozzle was told to be at the place point, or whose vacuum-off was already on its way, is counted **`placed_unverified`** (it may be on the board; a second part on the same pad is the worse error, so it is never repeated), any other is **`lost`** and its placement goes back to pending. The page asks a confirm before Reset, before the head reset and before «همهٔ وکیوم‌ها خاموش» when a part is held with its vacuum open: «نازل‌های {n} قطعه نگه داشته‌اند. ریست هد خلأ را قطع می‌کند و قطعه همان‌جا می‌افتد. اول E-Stop را بزنید و قطعه‌ها را با دست بردارید، بعد «نازل‌ها خالی‌اند» را بزنید.» **It is a confirm, not a block, and it stops nothing**; the per-nozzle valve buttons and the vacuum calibration's release send one command that can let a held part go too, and **had no such confirm in the first version of this step; the review round below gave them the same one** (the former open item 6).
+6. **`cycle.json` `head_reset_keeps_held` is now read. It is false, and stays false until hamed turns it on.** When true, the head reset leaves out `00<n>q` for the nozzles a stopped, interrupted or paused run holds a part on (vacuum believed open) and sends it to the rest, and the resumed run carries those parts to the reject station. ⚠ **Nobody has observed whether the vendor's `101w` homes the lifts correctly with those frames left out**, nor what a part held on an open vacuum does while a head homes; the vendor's reset path has no timeout anywhere, and whether the board reports a completed reset at all is still open (`docs/udp-protocol.md` sections 10.30c and 10.38). No route sets the switch; it is changed by editing `cycle.json`. The page reads the switch and says the vacuum is left open when it is on (and the cautious thing, that the part falls, when it cannot read it).
+7. **«نازل‌ها خالی‌اند» (`POST /api/run/nozzles-empty`) is the operator's word.** It settles every held nozzle of a stopped or interrupted run as `removed` (the placement goes back to pending), except a placement that was `releasing`, which nobody can settle and which counts placed and unverified. It **sends nothing and closes no vacuum** (the head reset does), it is refused on a running or paused run, and no sensor reads a nozzle: if the operator is wrong, a part is on a nozzle, or on the board, that the books say is gone.
+8. **A recovery after a software stop is not a recovery after an E-stop's cut.** A software stop reaches the controllers over three independent links and only the E-stop is known to reach all three; the recovery assumes the machine is where the stop left it, and it checks that by beliefs (the datum, the counters, the held list). After an E-stop the operator re-arms and homes, and the same recovery then runs; whether the head board's lifts, the vacuum pump and a held part survive that is as unrecorded as it was.
+
+**Open items, and decisions for hamed (not taken here).**
+1. **`head_reset_keeps_held`.** Whether to turn it on, after he has seen `101w` home the lifts with the `00<n>q` frames left out; what a held part does while the head homes with its vacuum open. Today a held part falls where the head stands.
+2. **Whether a software STOP should drop a held part, or raise a nozzle.** As built it does neither (step 20 item 2 stands), so a stop in the middle of a place can leave a nozzle down on a board with a part in its vacuum. The sweeps print how many stops did that in the model (below); the effect of `106r` on a Z lift is unproven.
+3. **The place depth's inputs are nominal.** A `nominal` thickness, an `assumed` press and a tip delta nobody measured against this board are what the nozzle goes down to; hamed's first run should be with the board at a known height and a part at a known thickness.
+4. **Whether a recovery should be refused after an E-stop**, or after any stop with a nozzle believed down at the place point. As built it is allowed whenever the checks pass; it is not a safety function and the operator decides.
+5. **An `uncertain` placement is counted placed.** A part let go by a head reset at the place point, or whose vacuum-off was in flight when the server died, may be on its pad or on the floor; the books say placed and unverified and the page says how many. The other choice (place another) risks a second part on one pad. It is a decision hamed may want the other way round.
+6. ~~The per-nozzle valve buttons and the vacuum calibration's release have no held-part confirm.~~ **Closed in the review round (entry below):** the vacuum's close, the blow's open, the purge and the calibration's release each ask the held-part confirm when the run says the nozzle holds a part. A confirm, not a block.
+7. **Steps 18 to 20's open items stand unchanged**, including whether the E-stop cuts the vacuum pump and what a held part then does, the blow's and the pump's polarity (the cycle sends neither), and the overlap rule's bounds.
+
+**Behaviour changes, as a list.** Stricter: a resume of a stopped run is refused by the plan check unless the machine has been brought back (`gantry_not_ready`); a recovery refuses a changed data file, an unreadable plan, a nozzle it does not own and a held part with no reject station; a production start is refused over a part the machine may still hold, like `pick_to_reject`; the page asks a confirm before a reset or an all-vacuums-off over a held part. Looser: none. Different: a third mode is startable; a stopped or interrupted run is resumable (before: `run_not_resumable`) and the resume moves the gantry; a new route, `POST /api/run/nozzles-empty`, is let through the busy gate with the rest of `/api/run/` (its handler refuses a running, pausing or paused run and sends nothing, which a test runs; the allowlist test records the decision); `head_reset_keeps_held` is read (default false: the behaviour is unchanged until it is turned on); a head reset tells a stopped run what it let go; the refusal of a resume carries the plan check's brief; `run.start` carries `kind` and `mode`; a run that completes writes one record to the production log (`production` or `route_test`); one new journal kind (`cycle.reject`), one new refusal family (`held_no_reject`, `run_plan_unreadable`) and one new warning (`resumed_after_stop`); `CLASSIFIER_VERSION` is 18 (the registry grew: `cycle.reject`, and the wording of `run.resumed` and `cycle.place`; no classifier rule changed and no stored row changes cause). **No check, interlock or test was removed or weakened**: the tests that pinned "production is not built" were reshaped to the built state, each stricter (the refusals name their code and their problem list).
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers, so nothing stops this machine automatically except software that may itself have failed; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle, a vacuum, a held part, a feeder stroke and a part on a board are beliefs and `cycle.place` means commands sent; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down on a board, holding a part or having just let one go. **A stop that fans out to three controllers over three links is not modelled as one event by anything but the stop core, and the vacuum, the feeder and the lamp are on two of the three.** Nothing in this step is a safety function, and none adds one: the ledger, the recovery's refusals, the confirms and the counts stop nothing the E-stop does not.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). New: `scripts/test_cycle_place.ps1` (154 checks), `scripts/test_cycle_place_sweeps.ps1` (45), `scripts/test_cycle_place_sweeps_released.ps1` (52) and `scripts/test_cycle_place_stops.ps1` (89), with the shared `scripts/lib/place_sweep.ps1`; every test the plan lists is in them (the counts are those after the review round, entry below). **A full production run places every part within 0.01 mm of its target and 0.03 degrees of its angle on the model's board** when the true offsets equal the calibrated ones, with no drag, no crash and no crush; **with true offsets that differ from the calibrated ones the placement error equals the offset error** (and the run still records the placement unchecked); **a STOP after every one of the 40 ops of a two-part run, then the operator's reset and the resume, ends with the run complete 2 of 2, exactly one part on each pad, nothing placed twice, and the held list equal to the model's open vacuum valves**, in three variants (the reset leaves the held parts, at every op; the operator takes them off and presses «نازل‌ها خالی‌اند»; nobody touches the nozzles and the reset lets them fall, each at every stop point after which a part is held). **"Nothing lost" holds for the first two. In the third a part let go with the carriage at or near the place point is counted placed and UNVERIFIED and is never picked again, and the model shows it either seated on the pad (the nozzle was down) or DROPPED on or beside it (the nozzle was still up): that is a dropped part the books call unverified, not a seated one, and the first version of this paragraph said "nothing lost" of all three variants, which an exhaustive run (`-Stride 1`) showed false.** The same truth holds after a stop by the operator's route between ticks, a stop raised inside a primitive (after each kind of head datagram, the vacuum-off frame of a place among them, after gantry datagrams and after ZMC calls), a **server restart** between the stop and the reset, and a **second stop of the recovered run**; **a head reset with a part held sends `00<n>q` to every nozzle with `head_reset_keeps_held` false and skips the held nozzles with it true** (asserted on the wire); the ledger in the checkpoint (`releasing` before the frame, `placed` after it); the records (a stopped run writes none; a resumed one that completes is not `clean`); and `test_production_counters` still passes through the extracted `Add-ProductionRecord` (20 checks). **What the sweeps print** (the model's lifts and parts, which are the author's guess, not the machine): of the 40 stops of the stop-after-every-op sweep, 10 left a nozzle physically below the surface-clear height and 21 left a part on a nozzle 3 s later; of the 46 stop-and-recover scenarios of the second sweep file (23 stop points after which a part is held, each with the reset letting the parts go, by hand and untouched), 16 and 42; of the 57 stops of the stops file (the operator's route, inside a primitive, a restart, a second stop, the place leg), 14 and 37. **That is what a production run's STOP does in a model, and the model is not the machine: a stop raises no nozzle and closes no vacuum.** `scripts/test_cycle_sim.ps1` (541 checks), `scripts/test_cycle_http.ps1` (168) and `scripts/test_run_page.mjs` (423 after the review round) were reshaped where they were true of step 20 and false of step 21 by design (the refusal of a resume after a disarm is now `run_check_failed` with `gantry_not_ready` in the problem list; `modes_built` includes `production`; the page's «تولید» is enabled and its confirm, the held-part confirms and the recovery buttons are pinned, each Persian entry found by scanning the code lists) and gained the recovery block. `scripts/sim/machine_sim.ps1` gained a board with parts that lie where a nozzle's tip let them go, a crush and a drop-from-height monitor, true offsets that can differ from the calibrated ones, and the helpers of the operator's reset and of a hand taking a part off a nozzle. **Mutation check.** Two mutants of `cycle.ps1` that the first version of the tests did not distinguish were each run and are now caught: a part let go anywhere counted `placed_unverified` (the 2C sweep fails with a part missing from its pad), and `Complete-RunCarry` leaving the placement `held` (an effect only visible in the run's own books, which the check in `scripts/test_cycle_place.ps1` section 11 reads the instant the carry's vacuum-off completes). The full `scripts/run_ps_tests.ps1` run is 43 files passed, 0 failed, 0 not run (44 after the review round below, which added a file; the runner finds new files by itself; one HTTP-test timing bound, the door's RAPIDSTOP within 100 ms of wall time, read 105.9 ms in one run and 39.2 ms in the next, and was not loosened); the journal store, journal service and evidence archive tests pass on python 3.13, the project's cv4env interpreter and python 3.8, and the camera and vision tests on the cv4env interpreter and python 3.13 (python 3.8 has no `cv2`).
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator, and no test starts a run except against the model. The simulator's board, parts, lifts and vacuum are the author's model: what a sweep says about a stop's effect on a nozzle, a part or a pad is a model's answer. No part was ever seen to be placed, and the vendor boards' behaviour on `00<n>q` with a held part, on `101w` with those frames left out, on `106r` and on a vacuum closed at a place depth is as read from the vendor's code and one earlier live session, not measured for this build. The Persian wording has not been read by a native reader.
+
+
+## 2026-10-22 (step 21, review) — a held part counts as "may be over the pad" from the moment the carriage is sent there, a recovery keeps the run's own R and limit baselines so a turn by hand or a limit report still refuses it, a checkpoint that cannot be written ahead of a place command stops the run with the command unsent, the per-nozzle valve buttons ask the held-part confirm, and a fresh start over a resumable run is warned and asked (open for hamed)
+
+A review of the step-21 entry above (two lenses, one blocking finding, three should-fix findings on the code and three on the tests, and nits) was checked against the code, and every blocking and should-fix finding was real. Nothing in this round adds a safety function; **every change below makes the books err in the direction that leaves a gap an operator can see rather than two parts on one pad, or refuses a recovery the first version let through.** The first real production run, and the first real recovery, still happen only with hamed present and a hand on the E-stop, with the pump started by him; nothing in this build has run on the machine.
+
+**What was wrong, and what changed.**
+1. **Blocking: a part could be dropped on a pad and then placed a second time.** The first version marked a held part `at: place` only when the place `z_down` op ran. A STOP accepted after the carriage was sent to the pad, or after it arrived and while R was still settling, left the entry at `carry`; a reset that closed the vacuum then let the part fall on the pad, the recovery read it as `lost` (let go on the way), put the placement back to pending, and a second part was picked for the same pad. **Now the entry goes to `to_place` and the checkpoint is written BEFORE the move to the place point leaves, and to `place` when the arrival read-back has seen the carriage there (again before the nozzle is sent down).** A part let go from `place`, or from `to_place` when the move had had time to finish, is counted `placed_unverified` and never repeated. `to_place` is judged by the move's own timing in memory (when it was sent, how long the model says it takes) with a margin of `leg_margin_ms` = 150 ms on the early side: the stop's time is taken before the stop core cancels the move and the carriage does not stop on the spot. A stop before that is `lost` (the carriage was between the feeder and the pad) and the placement is picked again. **After a server restart there is no timing and a `to_place` part is read as "may be over the pad"**: the ZMC finishes a move whether or not this server is alive. A `z_down` that is refused leaves the `place` marker as it is (see "rejected" below).
+2. **Should fix: a recovery forgave an R turned by hand and a limit report.** `Start-RunCore` on a recovery rebuilt `r_base` and `limit0` from the machine as it stood at the resume, so `r_changed` and `limit_token` could never fire for anything that had happened since the stop. **Now the recovery carries the stopped run's own baselines** (its R zeros, in the same session; after a restart, the count now less the turns the checkpoint says were left open) **and takes the smaller of the old limit baseline and the count at the current datum** (a Reset re-homes, and homing itself can raise a limit report, so what was reported before the datum is forgiven and what was reported after it is not), and **`Get-RunWatchProblem` runs before anything is installed and before the prelude moves anything**. ⚠ After a restart the server's R count starts at zero, so **an R turned by hand while the server was down cannot be seen**; that is the same open-loop residual as at a start and the operator is asked to look.
+3. **Should fix: a write-ahead that could not be written was ignored.** The `releasing` ledger state before a vacuum-off frame, and the `to_place` / `place` markers before a move or a Z-down, wrote the checkpoint and went on to send the command whether or not the write reached disk. **Now a write that fails puts the state back, sends nothing, and faults the run `checkpoint_not_written`** (a new fault code, with a Persian entry). The command is never ahead of its record. The write is `Write-JsonAtomic`, so a failure leaves the previous file as it was.
+4. **Nit: `Resolve-RunReleasing` counted a nozzle twice.** For a `releasing` placement whose nozzle was still held with its vacuum closed by hand it counted the placement here and again in the recovery's held-list pass (uncertain 2, two `cycle.place`). **Now it hands that nozzle to `Resolve-RunHeldReleased`, once;** in a session where the valve is still believed open the placement goes back to `held` and the checkpoint is saved.
+5. **Nit: `previous_run_held` was raised again after the operator had dealt with it.** `Get-RunPickStartView` folded the released outcomes of a COMPLETED run into the next start's warnings. **Now only a stopped or interrupted run's are folded.**
+6. **Nit: a fresh start over a resumable production run was silent.** The new run's ledger is empty and replaces `run-state.json`, so on the same board it places on filled pads and the old run can no longer be resumed. **Now the start carries a warning `previous_run_resumable` ({run_uid, placed, total}), and the page asks a confirm after the start confirm** (a confirm, not a block: the board may be a new one; a refusal with an override was the other choice and is hamed's to ask for).
+7. **Nit: the per-nozzle valve buttons and the calibration's release had no held-part confirm** (the former open item 6). **Now the vacuum's close, the blow's open, the purge and the calibration's release ask the same confirm as Reset when the run block says the nozzle holds a part.** A confirm stops nothing; it is the operator's word that the part may fall.
+8. **Journal registry.** `CLASSIFIER_VERSION` is 18 (was 17), with the pins in `scripts/test_journal_store.py` and `scripts/test_cycle_data.ps1`; no classifier rule changed. A stale comment at `finishRun` in the page was corrected.
+9. **Tests (three findings):** the sweep's oracle disagreed with the executor about a part that falls over the pad with the nozzle still up (the executor counts it placed and unverified, the oracle expected it lost); `-Stride 1` failed two checks (2C, ops 13 and 33). The oracle now treats a placed-unverified placement whose part lies dropped on or beside its pad as covered (`part_dropped_high` is allowed up to lost + uncertain), variants B and C are sampled at EVERY stop point after which a part is held (in a file of their own so each stays inside the runner's 300 s), and the recovery of a server restart is tested against an edited data file (`run_files_changed`) for all three files.
+
+**Rejected, with the reason.** *Reverting `at` to `carry` when `Move-NozzleZ` is refused* (the finding's optional suggestion): a refused Z-down leaves the nozzle up with the carriage over the pad; if a reset then lets the part go it falls from height onto or beside the pad, and `lost` would put the placement back to pending and pick a second part for it. Counting it placed and unverified costs a gap the operator can see; the other costs two parts on a pad. The sweep prints and the test pins which side stands (a dropped part counted unverified). *A refusal of a fresh start over a resumable run:* kept as a warning and a page confirm, not a block, because starting a new board after a stopped one is the ordinary way on; hamed may want the refusal.
+
+**Open items, and decisions for hamed (not taken here).**
+1. **The leg margin (`leg_margin_ms`, 150 ms) and the leg timing are the author's model of how long a move takes.** The real carriage may be faster or slower; the margin errs toward "may be over the pad". Nobody has timed a real move against the server's prediction.
+2. **After a restart every part let go on the way to the pad is read as "may be over the pad".** That is deliberate (the ZMC finishes its move), and it means a restart can turn a part that really fell between the feeder and the pad into a gap on the board that the books call placed and unverified.
+3. **A fresh start over a resumable run: warn, or refuse unless confirmed on the server?** As built the page asks and the server warns; a script that posts to `/api/run/start` is not asked.
+4. **Steps 18 to 20's and step 21's other open items stand unchanged** (the entry above: `head_reset_keeps_held`, what a software STOP does to a nozzle, the place depth's nominal inputs, whether a recovery should be refused after an E-stop, whether an uncertain placement is counted placed).
+
+**Behaviour changes, as a list.** Stricter: a recovery refuses an R turned by hand and a limit report since the datum (`r_changed`, `limit_token`) with nothing sent; a production op whose checkpoint cannot be written ahead of the command sends nothing and faults the run (`checkpoint_not_written`); a part held over the pad before the nozzle goes down is no longer re-picked after a reset; the valve buttons, the purge and the calibration release ask a confirm over a held part; a fresh start over a resumable production run warns and asks. Looser: none; **no check, interlock or test was removed or weakened** (the oracle of the sweep was corrected toward the executor's safer reading, and its sampling widened). Different: a held entry has a fourth position, `to_place`; the held part's marker is written one op earlier than in the first version of this step; one new fault code and one new warning code; `CLASSIFIER_VERSION` 18.
+
+**⚠ Residuals, unchanged and restated.** A single-channel E-stop that needs a person, and the only stop known to reach all three controllers, so nothing stops this machine automatically except software that may itself have failed; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the soft limits live only in the PowerShell host, relative to this session's datum); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so a Z height, an R angle, a vacuum, a held part, a carriage position and a part on a board are beliefs, and `to_place`, `place` and `placed` are commands sent and not facts; no software stop is proven to reach the head board's Z lifts or rotations, and the effect of `106r` on a Z lift is unproven, so a stopped run may leave a nozzle down on a board, holding a part or having just let one go. **Nothing in this round is a safety function:** the markers, the baselines, the write-ahead and the confirms refuse or warn; none of them stops a machine the E-stop does not.
+
+**Tests** (pwsh 7.4.6 on Linux, every run serialised by a lock, fa-IR culture). `scripts/test_cycle_place.ps1` is 154 checks (from 130; new sections (9f) and (12)), `scripts/test_cycle_place_stops.ps1` 89 (from 51; new section (7), the place leg and the checkpoint), `scripts/test_cycle_place_sweeps.ps1` 45 (recovery A after every op, as before) and the new `scripts/test_cycle_place_sweeps_released.ps1` 52 (recoveries B and C at every stop point after which a part is held; the first sweep file sampled them at critical points or every sixth op, which skipped every `wait_gantry` and hid the two failures the review found with `-Stride 1`); `scripts/test_run_page.mjs` is 423 checks (from 404: the Persian entries for `checkpoint_not_written` and `previous_run_resumable` found by scanning the code lists, the held-part confirm on the valve buttons, the purge and the calibration release, the start-over confirm); the pins of `CLASSIFIER_VERSION` in `scripts/test_journal_store.py` and `scripts/test_cycle_data.ps1` are 18. **What the new tests check, each against the model's board and the checkpoint on disk:** a part let go while the carriage is on its way is lost when the leg is long enough and placed-unverified inside the 150 ms margin (and on the model's fast legs); the carriage seen to arrive with the nozzle still up, the part falls on or beside the pad and no second part is picked for it; a stop in the wait for R; `to_place` on disk before the first MOVE of the leg leaves and `place` before the nozzle goes down; a restart forgets the leg's timing and reads "may be over the pad"; an R turned by hand between stop and resume refused `r_changed` and accepted once turned back; a limit reported before the Reset forgiven and one after it refused `limit_token`; a checkpoint write that fails before the move, before the Z-down, before the vacuum-off frame: the run faults `checkpoint_not_written`, no such frame is sent (counted on the wire), the ledger stays `held`; a restart plus an edited `feeders.json`, `cycle.json` or `nozzle-calibration.json`: the recovery is refused `run_files_changed`, naming the file, with nothing sent; `previous_run_held` only for a stopped or interrupted run, `previous_run_resumable` when it placed parts; a `releasing` placement counted once. **Mutation check.** Fourteen mutants of `cycle.ps1` were each run against the new tests on a copy of the tree: the arrival marker removed (run against two test files); the result of the `to_place` write-ahead ignored; the result of the `place` write-ahead ignored; the result of the `releasing` write-ahead ignored; the leg margin set to 0; the R zeros re-baselined at a recovery; the limit baseline not taken from the datum; the limit baseline set to 0; the released outcomes of a completed run folded into the next start; `previous_run_resumable` never raised; `files0` not loaded after a restart; and `Resolve-RunReleasing` counting a nozzle itself as well as the held-list pass (the pre-fix double count). **Thirteen are caught. One survives, and it is observably equivalent:** disabling only the delegation to `Resolve-RunHeldReleased` in `Resolve-RunReleasing` leaves the in-session branch, which puts the placement back to `held` and lets the held-list pass count it once, so the books come out the same; the variant that removes both branches (the pre-fix double count) is caught by three checks. The full `scripts/run_ps_tests.ps1` run is 44 files passed, 0 failed, 0 not run (the first run of this round was 43 passed and 1 failed: `scripts/test_vcal_page.mjs` loads only the calibration block, which now calls `prdValveHeldConfirm` from the RUN block, so its stand-in page gained a recording stand-in for it and one check that the release asks the confirm and sends nothing when it is refused; the second run was clean; no timing bound was loosened). The journal store, journal service, evidence archive, camera and vision suites pass on python 3.13, the project's cv4env interpreter and python 3.8 where they can import (python 3.8 has no `cv2`); `scripts/test_cycle_place_stops.ps1 -Stride 1` (every stop point, 135 checks, 156 s) passes too, which the default run does not take.
+
+**Not verified.** Windows PowerShell 5.1 has not run anything here, no real browser has loaded the page, and nothing has run on the machine: no datagram or request went to any machine address, every ZMC call and board datagram went to the simulator. The simulator's lifts, board, parts and move timing are the author's model: what the sweeps say about a stop's effect on a nozzle, a part or a pad, and whether a stop within the leg margin is "over the pad", is a model's answer. The vendor boards' behaviour on `00<n>q` with a held part, on `101w` with those frames left out, on `106r` and on a vacuum closed at a place depth is as read from the vendor's code and one earlier live session, not measured for this build. The Persian wording of the new entries (the checkpoint fault, the resumable-run warning, the valve and start-over confirms) has not been read by a native reader.
+
+## 2026-10-23 — nozzle-tip autofocus: a new Z-moving routine (session kind `focus`) moves ONE nozzle through a short bounded window about the depth the operator set by hand, scores every depth without finding the tip, and leaves the nozzle at the sharpest depth; every depth is a command, no focus depth is measured, and nothing in it was ever run on the machine (open for hamed)
+
+Written BEFORE the code, as the standing rule asks, from the design of this work (a design note and a study of simulated frames that are not kept in this repository) of the owner's request of 2026-10-23: the calibration card's tip search reported «نوک نازل نامعلوم ... پیدا نشد» and «تصویر ... ثابت نشد», and he asked for an automatic focus that picks the depth at which the nozzle tip is best seen. The camera has no focus motor; the only thing that changes how sharply the bottom camera sees a tip is the nozzle's own Z (the object distance). So **autofocus here is a Z move.** This entry says what that adds, what it does not claim and what the tests are meant to cover; the tail of the entry is rewritten with the real test figures when the work is done (marked below), and nothing above the marker is softened by that.
+
+**What is added.**
+1. **A new Z-moving routine.** The camera service gets a fourth planned session kind, `focus` (`vision_session.plan_focus` and `FocusSession`), with `disposition = "report"`: it stores nothing, writes no calibration file, and `nozzle-calibration.json` is not read for a depth and not written. The page (block «۲-الف») executes its ops one at a time through the PowerShell server's existing routes (`light`, `z`, `wait`), after one confirm dialog that states the envelope below; the service never sends a datagram. The plan has no `moveto` and no `r`: **the gantry does not move and no nozzle turns**, so it needs no bottom map, no J, no offset, no part, no feeder and no cycle, and `Session.check_pose` holds the gantry to the pose it was begun at.
+2. **The Z envelope (all of it is a DECISION, none of it a measurement).** Depths are mm below home (+ deeper), **as commanded**. The window is given relative to the depth the operator set by hand over the bottom camera (`z_ref`, the commanded Z of the chosen nozzle): `[lo, hi]` with `lo` in `[-AXES_WINDOW_UP_MAX_MM, -0.25]` and `hi` in `[0.25, AXES_WINDOW_DOWN_MAX_MM]` (2.0 mm above, 1.0 mm below, the existing B3 decisions, reused, not relaxed); the default window is `[-2.0, +0.5]`. The top of the scan is `max(z_ref + lo, one step)` (never the home position), the bottom is `z_ref + hi` (**never deeper than `z_ref` + 1.0 mm**), the step is 0.25 mm (`AXES_SWEEP_STEP_MM`), and every z is a multiple of 1/`z_pulses_per_mm`. The plan is refused (`z_scale_unknown`) when the head's pulses-per-mm is unknown; it is not planned at an assumed 100.
+3. **The order of moves.** The lower lamp is turned on. Every other nozzle the status believes down is **raised first and waited for** (`_raise_ops(status, keep=(nozzle,))`). The **first move of the chosen nozzle is UP**, to the top of the window. The score is taken at the top, then the nozzle descends in single steps, **monotonically**, and the descent **stops after two consecutive falls of the score or at the bottom, whichever comes first**. The estimate (a parabola through the three samples around the largest) is **never deeper than the deepest depth already scanned**, and the nozzle goes to it by **one move UP**. `max_depths = 1 + floor((bottom - top) / step)` and `max_z_moves = max_depths + 2` (the first move up, each deeper depth, the move back to the estimate, and the restore after a failure); the session **aborts with `focus_move_budget`** if the running plan would ever exceed it, which is a guard against a bug in this code and is tested with a hostile rig. For the default window and a nozzle set at 6.0 mm that is 11 depths and 13 moves, from 4.0 mm to 6.5 mm. No other nozzle moves during the scan. Every wait after a Z move is `_wait_ms` (300 ms + 100 ms per mm moved at the configured `z_ms_per_mm`), never shorter, and the sample is taken only after it.
+4. **Where the nozzle is left.** On success: at the estimate, commanded, and the page leaves it there (so B2 and B3 take it as the hand-set depth: that is a new way for the depth they use to be set, by this routine rather than by a hand, and it is still a belief). On any failure of the scan or of the verify step: the **restore move to `z_ref`**, the depth the operator set. On a stop, a cancel, a camera refusal or a pose mismatch in the middle: **wherever the last SENT move left it**, which the page's text states as a belief, and which can be as deep as the bottom of the window (up to `z_ref` + 1.0 mm); nothing can be sent from the service to bring it back, and the effect of `106r` on a lift is unproven.
+5. **A detection-free score and a live route.** The score (`vision_core.focus_stats`, a structure-function difference of two lags over the central 60 % of the raw frame divided by mean squared) needs no tip detection, so it works where the detector does not. `GET /api/v2/focus` returns it for the monitor «پایش تیزی» so the operator can focus **by hand** when no tip is detected. That route sends nothing and moves nothing.
+
+**What it does NOT claim.**
+- **No measured focus depth.** The depth it finds is the depth at which a number computed from camera frames peaks (the study behind the number used simulated frames only), and a Z height is a belief on this machine. Whether the peak of the score is the tip's face or another plane in the picture (a ring, the nozzle body) is not known: a simulated second plane in focus nearer the top of the window than the tip face produced a wrong peak in 12 to 33 of 51 alignments and the verify step does not catch it (stated in `docs/camera-integration.md`, section «فوکوس خودکار نوک نازل»). **Read the curve; do not trust the peak.**
+- **No measured depth of field of this lens, and no measured distance between the focus depth and the bottom camera's window.** The existing decision (`AXES_WINDOW_DOWN_MAX_MM = 1.0`) is carried forward as it stands; this routine does not make it a measurement.
+- **No safety function.** Nothing here limits, detects or stops a Z move. The window is a rule that THIS code obeys and that the page's validator checks again before it sends an op; it is not enforced by the head board, the drive or any controller.
+- **The standing residuals hold for every Z move this routine sends, stated and not softened:** the E-stop is single-channel and needs a person; there is no external device monitoring (EDM) and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the soft limits are host-only, relative to this session's datum, and this routine does not even use them for Z); the head and gantry boards acknowledge nothing, so every Z height here is what was SENT, and no software stop is known to reach a Z lift (the effect of `106r` on a Z lift is unproven). **A nozzle this routine leaves down stays down until somebody raises it.**
+- **No retry that hides a refusal.** A depth whose frames do not settle (`not_settled`, `what: "focus"`), a dark frame, a stale camera, a gantry that is not where it was begun: the run ends there, and the nozzle is where the last sent move left it. The Persian text says which check blocked, the numbers, what clears it, and where the nozzle is, as a belief.
+- **`detail.direction` ('up' / 'down') on a peak-outside-the-window failure is a hint** (simulated: 6 of 60 below-window cases came out labelled above-window). **Nothing moves on it.**
+- **`focus_exposure_unstable` is a DECISION:** the mean of the picture may change by at most 15 % over the depths of one scan. The study simulated ±10 % between frames; nothing larger was simulated and the real drift of this camera is unknown.
+
+**What the tests are meant to cover** (the real figures are in «As built» below). The metric and the scan rule as a port of the reference with its mutants (`scripts/test_focus_metric.py --mutants`); the planner and the session on a simulated rig (`scripts/test_camera_v2.py`, a rig whose Z has a known focus depth and a known defocus width): the peak found within 0.05 mm of the rig's truth for three defocus widths and for a peak in the top and bottom third of the window; **every fail reason; the restore after every failure; the descent monotone and stopped after two falls; the first move UP; no `moveto` and no `r` ever planned; the other nozzles raised first; `max_z_moves` never exceeded, also under a hostile rig;** the refusals at begin; the live route; the verdict passed through the finish; and the wire contract (`scripts/fixtures/focus_session_contract.json`) in both directions. The page's checks of the same envelope, and the replay of the service's real answers through the real page against a model of the server's Z guards, are in `scripts/test_vcal_page.mjs` (see «As built», item 8). Every docstring that plans or decides a Z move is checked for the standing residuals, word by word.
+
+**Not verified (the part that is true whatever the tests say).** No frame of the real machine was ever seen: every number about the score, the noise, the fall rule and the peak error is from a synthetic scene rendered for the study. No datagram or request went to any machine address; the rig is the author's model. Exposure behaviour, the lens's depth of field, backlash in the lift, the lift's real travel for a commanded step and the reading (b) of the owner's second photo (the small bright ring is the tip and the large dark disc a defocused body) cannot be excluded. **The first real run is hamed's: speed level 1, a hand on the E-stop, and the curve read before the peak is believed.**
+
+**As built (the same day, when the Python side was finished; nothing above is softened by this).**
+1. **What was built is what the list above says.** `vision_session.focus_params`, `focus_envelope`, `focus_move_ops`, `plan_focus` and `FocusSession` (session kind `focus`, `disposition = "report"`); `vision_core.focus_stats`, `focus_depth`, `FocusScan` and the rules around them; `camera_service` `GET /api/v2/focus` and a noise-aware settle for `what: "focus"`. The plan holds only `light`, `z`, `wait` and `measure` ops of the chosen nozzle (and the raises of the others): no `moveto` and no `r`. Every re-plan goes through `FocusSession._checked` before it is returned (a whole number of Z steps, inside the window, one step below the last sent depth for a scan step, one move up for the estimate, the hand-set depth for a restore, and never more than `max_z_moves` z ops of the nozzle); a violation aborts the run with `focus_move_budget`, the nozzle where the last move left it.
+2. **The tests, as run on 2026-10-23 (by hand: the Python suites are not in CI).** `scripts/test_focus_metric.py --mutants` 19 tests and 25 mutants, all caught; `scripts/test_camera_v2.py` 321 checks (258 before, 63 added in its new section 9); `scripts/test_vision_core.py` 156 checks (155 before; the one added reads the residual words in the docstrings, below); `scripts/test_tip_select.py` 32 (unchanged); `node scripts/test_vcal_page.mjs` 876 checks (441 before). All the Python ones pass under Python 3.13.16 with OpenCV 5.0.0 **and** with OpenCV 4.10.0, and the page test passes under Node 22; the three Python suites that do not import numpy or OpenCV (`test_evidence_archive.py`, `test_journal_service.py`, `test_journal_store.py`) also pass under Python 3.8.20, which has no numpy or OpenCV and so can run nothing else here. Each changed `.py` parses with `ast.parse(..., feature_version=(3, 8))`: that is a syntax check, **not** a run on a 3.8 interpreter. No existing check was changed or loosened; every edit to the existing test files is an addition.
+3. **Do the new tests fail when the code they guard is wrong?** 80 hand-made one-line defects (each in a copy of the repository, never in the tree) were run against them: the move budget never checked, a scan step that may skip a depth or go below the window, another nozzle's op or a `moveto` let through, a restore to any depth, an estimate deeper than the deepest depth scanned or above the top, no raise of the other nozzles, a first move DOWN, the Z scale assumed to be 100, a waiting time that does not grow with the distance, the wait before the move, the verify that always passes, no restore after a failure, a dark picture scored, a session left alive after its report, and so on. **78 were caught by a check that names the defect; 2 survived and are accounted for** (one is equivalent: the tip detector's settle-cause helper returns nothing for a focus result, so attaching it changes no answer; the other is a deliberate control, an extra alias for a route, that no check should notice). The full list is in the build report of this work, not in the tree.
+4. **The residual words are checked, not just written.** `scripts/test_vision_core.py` reads the docstring of each of the sixteen functions that plan, bound, word, decide or end a Z move of this routine (`focus_params`, `focus_envelope`, `focus_move_ops`, `plan_focus`, `FocusSession`, `_checked`, `_scan_ops`, `_estimate_ops`, `_restore_ops`, `_accept`, `_after_depth`, `_after_verify`, `_fail`, `FocusScan`, `first_z`, `feed`) and fails if any lacks one of the six standing sentences (the single-channel E-stop that needs a person; no EDM and no guard interlock; racking undetected; no controller or drive travel limit; no stop proven to reach a Z lift; the effect of `106r` on a Z lift unproven) or one of the eight words (single-channel, needs a person, EDM, guard interlock, racking, travel limit, acknowledge, 106r). Eight mutants that remove one of them from one of these docstrings are each caught, by the name of the function they were taken out of. The survey made for that census found five of the sixteen with no docstring at all, and `FocusScan` without the «no software stop is proven» sentence; they have them now.
+5. **One decision made while building (open for hamed).** `GET /api/v2/focus` is **not** held to a calibration record's camera or image size (it reads its frames with the identity check off, as every session does). With the check on, an active bottom map whose camera or size no longer matches made the monitor answer `camera_changed` / `image_size_changed`, and the monitor is the tool meant to work when nothing is calibrated. The cost is that the number it shows is not tied to any record; it is a number for a person to read, and nothing stores or acts on it. The tip route, which does need the record, still refuses, and a test pins both.
+6. **What the tests are, exactly.** A rig (`scripts/vision_synth.py` `FakeRig`) that the author wrote: a bright ring with a known focus depth and a known blur per mm, rendered with the author's noise. The service is driven in-process through `v2_dispatch` (the test file opens no socket by its own rule), so the HTTP layer is not exercised by these tests. The wire contract is compared with `scripts/fixtures/focus_session_contract.json` in both directions, except for the keys the service adds (listed in the test, additions only) and two keys of the fail answer that the service fills where the fixture says null (`result.reason`, and `result.verify` on `focus_verify_failed` only).
+7. **Still not verified, because it needs the machine.** Any frame of the real bottom camera and the real lens's depth of field; the distance from the focus depth to the camera's window (the 1.0 mm decision is carried forward, not measured); exposure behaviour while the nozzle moves; backlash and the real travel of a Z lift for a commanded step; whether the peak is the tip's face or another plane; reading (b) of the owner's second photo; what a stop does to a Z lift (`106r`); and how the page behaves with the live service over HTTP and in a browser (see item 8 for what was run). **The residuals listed above are exactly as they were: this work adds a routine that moves a nozzle and fixes none of them.**
+8. **The page and the service were reconciled and the fit is proven by test (integration, same day).** `scripts/fixtures/focus_service_answers.json` keeps the real answers of the camera service to the requests the page sends, recorded from the simulated rig (`scripts/test_camera_v2.py` fails when it is out of date; `FOCUS_REGEN_WIRE=1` rewrites it), and `scripts/test_vcal_page.mjs` replays them through the real page code. It checks that every op the Python plan emits is one the page executes with exactly its fields; that every reason code the service answers (19) has Persian text; that every field the page reads from the envelope, the live lines and the finish is in the real answers; and that the page's defaults are the params the runs were made with. The same replay runs against a model of the PowerShell server's guards, taken from `webui-server.ps1` (read only, not run by these tests): **every Z DOWN, the restore after a failure included, is refused unless the ZMC is connected, the gantry is idle and no feeder stroke is queued; a STOP refuses a Z in both directions and the lamp ON; an unhomed nozzle is refused in either direction; no Z outside 0 to 42 mm; the timing model is 300 ms + 100 ms per mm and `assumed`.** Findings: none of the recorded plans is refused by that model, and the plan's waits are not shorter than the model's. What the server **would** refuse, and what follows: under a STOP the lamp's ON is the first command and nothing is sent; a deeper step or **the restore to the hand-set depth (a move down, because the scan's top is above it)** is refused when the ZMC is lost, the gantry moves or a feeder stroke is queued, and then **the nozzle stays at the last depth sent, up to 1.0 mm below the hand-set one, and the page says so**. This is a proof between two pieces of this repository's code: the answers are from the author's rig, the server model is the author's reading of the server, no browser loaded the page, and no datagram or request went to any machine address. 37 hand-made defects were run against the page's new checks (in a copy of the tree, never in it): 36 were caught by a check of the replay, the contract or the server model; **1 survived the new checks** (the verify figure of `focus_verify_failed` read from `score` where the page reads `got` first; on the real answers `got` and `verify.score` are one number, so the new checks cannot tell, and the older synthetic case that gives the detail alone does catch it). Making the first run of these tests honest also found that they threw instead of failing when a focus run ended early, which hid every later check; they now fail by name. The standing residuals are exactly as they were: this reconciliation proves two pieces of code fit and adds no safety function.
+
+**Review round (the same day, after an adversarial review of this commit; the account of what was wrong was written before the fixes, as the standing rule asks, and the figures of item 9 were filled in when the round was done).** Four reviewers (Z safety 5 findings, optics 7, page 18, test quality 9) read the commit and each of the 39 was re-run by a second reader: 34 stood and 5 did not (item 8). All 34 are answered; three of them (Z safety F4 and F5, page F14) by a stated decision, a disclosure or a corrected wording rather than a change of behaviour, and two of the answers leave a larger fix open for hamed (items 1 and 2). Nothing in this round adds a safety function and none of the residuals above changes; what changed is what the operator is told before and after the run, one bound that was missing in the software, and two checks that were looser than the thing they guard. **Everything below is simulated: no frame of the real machine, no datagram to any machine address, no browser.**
+
+1. **What the dialog promised was wrong for the most likely real failure (found major, fixed in the texts).** The confirm, the block's warn-note and the service's `left_at` text said that on a failure the nozzle returns to the depth the operator set, and named only STOP and cancel as the case where it stays. That is true for a verdict of the scan (flat, peak outside the window, low prominence, clipped, exposure, failed verify) and **not** for the ends in the middle of the run: a depth whose frames do not settle (`not_settled`, the owner's own photo-1 error), a stale camera, a gantry that is no longer where the run began, a refused or unanswered command, a lost service. Those send **no restore**; the nozzle stays at the last depth SENT, which can be as deep as the bottom of the window (hand-set depth + 0.5 mm at the defaults, never more than + 1.0 mm in the API), and the end text said so only afterwards. The three texts now separate the two cases, say that the nozzle may then be lower than the depth the operator set, and say that **a second run takes the depth the first one left as its own hand-set depth** (the reviewer repeated it on the real service: three runs that each ended `not_settled` at the last depth moved the third window 1.5 mm below the original depth). The page also keeps, in memory only, where the last run left a nozzle and says so in the next confirm. **Not done, and left open for hamed:** a restore sent by the page after a mid-run end. It would send a Z move after a camera or pose failure, and when the nozzle is above the hand-set depth it is a move DOWN, which the server refuses while the ZMC is lost, the gantry is moving or a feeder stroke is queued; it is a decision about the direction of a move, not a fix.
+2. **A lost first UP datagram (found minor, disclosed).** The window and the 1.0 mm cap are on what is SENT. The server turns each absolute depth into a step count relative to its own belief, the boards acknowledge nothing, and the first move (up to 2.0 mm at the defaults) is the largest. If that one datagram is lost, every real depth is that much deeper than every belief: the real nozzle can reach hand-set depth + 2.5 mm while the dialog said «never more than 1.0 mm», and a run that ends in the restore leaves the nozzle 2.0 mm deeper than the page says. The confirm now states the size of the first move and this consequence, and the word «never» is gone. **Not built, open for hamed:** comparing the head's own position report with the commanded height after the first UP, before descending (the lift reports its position, `docs/udp-protocol.md` §10.19; nothing reads it for a decision).
+3. **A scene that gives no signal still runs the whole window (found minor, a decision, disclosed).** A flat, clipped or exposure-drifting scene is judged only after the last depth, so such a run descends 11 depths and sends 12 moves (2.5 mm of travel at the defaults) before the restore. **Decision: no early stop.** A picture clipped far from focus is normal and does not mean the tip will clip at focus, so stopping on it early would refuse runs that would have found the tip. The bound is the window and the move budget, both unchanged; the confirm now says that a bad scene still runs the whole window.
+4. **A bound that existed only in the PowerShell host (found minor, fixed).** `focus_envelope` clamped the bottom to the hand-set depth + `hi` and never to the machine's deepest allowed depth (`z_max_down_mm`, 42 mm in the checked configuration), so for a hand-set depth above about 41.5 mm the confirm showed a bottom the server would refuse and the run ended in a generic refusal in the middle of the scan. The page now sends `z_max_down_mm` with the status of a focus begin; the service clamps the bottom to it (and refuses `focus_window_too_short` when less than two steps are left), the confirm states the clamped bottom, and the page checks it again. **That is the same host-only bound as before** (Move-NozzleZ still refuses a step past it; no controller or drive does).
+5. **Two checks that were looser than what they guard (found minor, fixed).** The page did not forbid further scan steps after the estimate had been verified: a service that re-planned a deeper step after the verify (the real service cannot) was accepted up to the bottom and the move budget; the order scan, then at most one estimate and verify, then restore, is now enforced by the page (`focus_after_verify`). And the service's own whole-step check rejected a legitimate move at a Z scale whose 1/scale does not fit in six decimals (33.3, 128, 640 per mm; not 100), ending the run in the middle with no restore; its tolerance is now the rounding error the plan itself can introduce.
+6. **Z scales that are not a multiple of 4 pulses per mm** make the page refuse the whole feature before any motion (its step of 0.25 mm is then not a whole number of steps); the shipped 100 pulses per mm is unaffected. Stated in `docs/camera-integration.md`.
+7. **The rest of the round is wording, display and tests, no Z path:** a failed run showed two ⛔ marks, the progress line's total grew with every depth, the previous run's tip line stayed under a new verdict, the sharpness monitor kept a stale line and maximum, two shared texts spoke of a gantry in a run that moves none, the confirm named a gantry speed for a run that moves no gantry and did not name the Z wait that governs its waits, an «ok» whose own figures contradict it is now refused by the page (`focus_ok_inconsistent`), the exposure statistic counted frame-to-frame jitter as drift, and the live monitor called a score below its own noise «settled». Each has a test that fails without the fix.
+8. **Rejected as stated by the second readers, with the reason on record:** a comparison of the reported Z with the commanded Z cannot detect a lift that did not move, because the status Z IS the commanded belief (the server records it even when the frame never left); the `focus_no_signal` / `focus_flat` mapping already gives different reasons and different texts; a quantised step is already what the plan, the clamp and the dialog carry (the page refuses a scale where it differs); `t11_settle_rule` is a test in `scripts/test_focus_metric.py`; and a stage whitelist in the page's re-validation is redundant with the check in front of it.
+9. **How the fixes were proven, and the figures (all simulated).** Every fix has a test that fails without it: each was run against a defect made on purpose, in a copy of the tree and never in it. Page: 42 defects, 40 caught at once; 2 survived (the host's depth limit being forwarded with the begin of every kind instead of a focus begin only; the wording of `focus_window_too_short` for a window the host's limit cuts to less than two steps) until a test was added for each, and all 42 are caught now. Service and core, against `scripts/test_camera_v2.py`: 20 defects, 19 caught at once; the 20th (rounding the host's depth limit to the step above it instead of below, so that the bottom could be one step deeper than the limit the host enforces) **survived** until a boundary test was added, and is caught now. The residual-docstring check (`scripts/test_vision_core.py`) no longer relies on a list kept by hand: it finds, by `ast`, every function that builds a Z op or decides a Z move and every public method of the scan, and 6 defects of that discovery (a stripped docstring, a function left out of the list, a new function that builds a Z op, a new function that calls the planner, a new public method of the scan, a dropped residual sentence) are all caught. `scripts/test_focus_metric.py --mutants` has 39 mutants (25 before), each caught by every test named for it: its runner used to pass when any one named test failed, which hid that the `n_fall` default was pinned only by a constant. Counts, run under Python 3.13.16 with OpenCV 5.0.0 and again with 4.10.0 (all pass): `test_camera_v2.py` 340 checks (321 before this round), `test_vision_core.py` 159 (156), `test_focus_metric.py` 22 tests (19), `test_vcal_page.mjs` 948 (876), `test_tip_select.py` 32, `test_page_journal.mjs` 383, `test_run_page.mjs` 423, `test_teach_page.mjs` 328 and the other page and journal suites unchanged. Each changed `.py` parses as Python 3.8 and the journal tests pass on it (that interpreter has neither numpy nor OpenCV, so nothing else ran on it). **Not verified:** everything above is the author's simulated rig and a Node harness with a fake `fetch`; no browser loaded the page; the PowerShell host was not run (`webui-server.ps1` is untouched by this round); no frame of the real camera was scored and no datagram or request went to a machine address. **The standing residuals are exactly as they were: the single-channel E-stop that needs a person; no external device monitoring; no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; boards that acknowledge nothing, so every Z depth is a belief; and the unproven effect of `106r` on a Z lift. This round fixes none of them and adds no safety function.**
+10. **What the entry above says that this round corrects (left as written, corrected here).** (a) The `focus_exposure_unstable` bullet describes the first statistic (the mean of the picture may differ by at most 15 % between depths, taken as the largest minus the smallest); that range counted frame-to-frame flicker as drift, and the check is now the **trend** of the means (a fitted line, first depth to last, at most 15 % of the average) and, separately, their **jitter** round that line (at most 50 %); both limits are decisions and the real lamp's flicker is unknown. (b) The «6 of 60» figure in the `detail.direction` bullet was observed once in a simulation whose script is not kept in this repository; no test reproduces the count. (c) Item 4 of «What is added» says the nozzle is restored on a failure of the scan or of the verify step, which is exact; it is **not** restored on the ends in the middle of a run, and until this round the dialog did not say how likely those are (item 1). (d) «The bottom is `z_ref` + `hi`» is now also cut at the host's deepest Z when the status carries it (item 4); that limit is still a rule of the PowerShell host and of this code, not of a controller or drive.

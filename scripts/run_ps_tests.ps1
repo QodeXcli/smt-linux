@@ -83,9 +83,9 @@ $psTests = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'test_*.ps1' -File
 $jsTests = @(Get-ChildItem -LiteralPath $PSScriptRoot -Filter 'test_*.mjs' -File | Where-Object { $_.Extension -eq '.mjs' } | Sort-Object Name)
 $results = New-Object System.Collections.ArrayList
 
-function Add-Result([string]$verdict, [string]$label, [string]$note) {
+function Add-Result([string]$verdict, [string]$label, [string]$note, [string[]]$details = @()) {
     $line = $verdict.PadRight(8) + $label + "  (" + $note + ")"
-    [void]$results.Add(@{ verdict = $verdict; line = $line })
+    [void]$results.Add(@{ verdict = $verdict; label = $label; line = $line; details = $details })
     $line
 }
 
@@ -127,6 +127,8 @@ function Invoke-TestFile([string]$label, [string]$exe, [string[]]$argv) {
         return
     }
     $failLines = 0
+    $failNamed = New-Object System.Collections.ArrayList
+    $afterFail = $false
     $timedOut = $false
     $exitedAt = $null
     try {
@@ -137,7 +139,9 @@ function Invoke-TestFile([string]$label, [string]$exe, [string[]]$argv) {
             if ($ready) {
                 $line = $pending.Result
                 if ($null -eq $line) { break }   # its output has ended
-                if ($line -cmatch '^FAIL\b') { $failLines++ }
+                if ($line -cmatch '^FAIL\b') { $failLines++; [void]$failNamed.Add("    $line"); $afterFail = $true }
+                elseif ($afterFail -and $line -cmatch '^\s') { [void]$failNamed.Add("    $line"); $afterFail = $false }
+                else { $afterFail = $false }
                 "    $line"
                 $pending = $p.StandardOutput.ReadLineAsync()
             } elseif ($sw.Elapsed.TotalSeconds -ge $TimeoutSec) {
@@ -158,9 +162,9 @@ function Invoke-TestFile([string]$label, [string]$exe, [string[]]$argv) {
             [void]$p.WaitForExit(5000)
         }
         $secs = $sw.Elapsed.TotalSeconds.ToString("0.0", $inv) + " s"
-        if ($timedOut) { Add-Result "FAIL" $label ("still running after $TimeoutSec s, stopped") }
-        elseif ($p.ExitCode -ne 0) { Add-Result "FAIL" $label ("exit " + $p.ExitCode + ", " + $secs) }
-        elseif ($failLines -gt 0) { Add-Result "FAIL" $label ("exit 0, but it printed " + $failLines + " FAIL line(s), " + $secs) }
+        if ($timedOut) { Add-Result "FAIL" $label ("still running after $TimeoutSec s, stopped") @($failNamed) }
+        elseif ($p.ExitCode -ne 0) { Add-Result "FAIL" $label ("exit " + $p.ExitCode + ", " + $secs) @($failNamed) }
+        elseif ($failLines -gt 0) { Add-Result "FAIL" $label ("exit 0, but it printed " + $failLines + " FAIL line(s), " + $secs) @($failNamed) }
         else { Add-Result "PASS" $label $secs }
     } finally {
         $p.Dispose()
@@ -190,6 +194,15 @@ foreach ($t in $jsTests) {
 ""
 "==== summary"
 foreach ($r in $results) { $r.line }
+# The checks each failing test named, again, after the verdicts. A CI log keeps only its last lines, and a
+# test's own output sits earlier in the log, so without this the end of the log shows that a test failed but not which check.
+foreach ($r in $results) {
+    if ($r.verdict -ne "FAIL" -or $r.details.Count -eq 0) { continue }
+    "    checks that failed in " + $r.label + ":"
+    $shown = [Math]::Min($r.details.Count, 40)
+    for ($k = 0; $k -lt $shown; $k++) { $r.details[$k] }
+    if ($r.details.Count -gt $shown) { "    ... and " + ($r.details.Count - $shown) + " more" }
+}
 $passed = @($results | Where-Object { $_.verdict -eq "PASS" }).Count
 $failed = @($results | Where-Object { $_.verdict -eq "FAIL" }).Count
 $notRun = @($results | Where-Object { $_.verdict -eq "NOT RUN" }).Count

@@ -551,6 +551,15 @@ Check ($subjBad.Count -eq 0) "(10) every record names its board as subject (boar
 # ==========================================================================================
 # (11) The Z log
 # ==========================================================================================
+# Section (10)'s simulated head 'OK' is a restart when it arrives more than 5 s after the head's init window
+# (Register-BoardLinkUp, boardInitGraceMs). Whether it does depends on how long the sections before it took: this
+# section passed on a quick run and failed under CPU starvation (2026-10-23: its checks were refused with "The head
+# board restarted"). This section tests the Z log, not the restart rule (test_supervision.ps1 tests that), so it starts
+# from a cured head: a real head reset answered as in (5). The frames and log entries that reset writes are cleared below.
+$script:frames.Clear()
+$script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; Send-From $HeadIp 'P' }
+$hiCure = Invoke-HeadInit 10
+Check ($hiCure.ok -and $hiCure.reset_done -and -not $machineState.head_needs_reset) "(11) the head is cured by a real head reset before the Z moves: ok, reset_done, restart flag clear" ("ok=$($hiCure.ok) done=$($hiCure.reset_done) restart=$($machineState.head_needs_reset) msg=$($hiCure.msg)")
 Drain
 $zLog.Clear(); $zLogUnpaired = [long]0
 $machineState.z_homed = $true; $machineState.z_unhomed = @(); $machineState.z_heights["z_3"] = 0

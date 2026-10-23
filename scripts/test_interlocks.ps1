@@ -21,6 +21,8 @@
 # against these stand-ins. The E-stop is single-channel and needs a person; there is no external device monitoring (EDM)
 # and no guard interlock; no controller or drive enforces a travel limit; racking (Y1 against Y2) is undetected; the head
 # board's answers are what it said, not where the lift is; and the effect of 106r on a Z lift is unproven.
+# Plan step 22 (the raise before a manual move): a head reset (101w) is answered with z<n> home reports and P only when a case says so
+# (Set-ResetAnswer); otherwise it gets no answer and times out, as a head that does not reset does.
 param([string]$Server = (Join-Path $PSScriptRoot "../webui-server.ps1"))
 $ErrorActionPreference = 'Stop'
 # Plan step 13: the tests run under the fa-IR culture, as the server does on the machine's Persian-language PC. Numbers that
@@ -39,6 +41,9 @@ $IfAst = [System.Management.Automation.Language.IfStatementAst]
 # Every top-level function of the server (its definitions do no I/O when defined), and the configuration it reads.
 $defs = ($top | Where-Object { $_ -is $FuncAst } | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 $stateNames = 'cal', 'gantryCfg', 'homingCfg', 'headCfg', 'motionCfg', 'motionLevels', 'motionLimits', 'axisAlarmMask', 'nozzleLetters', 'stopOrder', 'zTimingCfg'
+# Plan step 22: the head reset's init windows (Start-BoardInit, Complete-BoardInit), which Invoke-HeadInit writes. Top-level script-scope
+# state of the server: its VariablePath.UserPath keeps the scope, so the names carry it.
+$stateNames += 'script:boardInit', 'script:boardCuredMs'
 $stateAsts = @($top | Where-Object { $_ -is $AssignAst -and $stateNames -contains $_.Left.VariablePath.UserPath })
 $state = ($stateAsts | ForEach-Object { $_.Extent.Text }) -join "`n`n"
 # The request loop's nested wrappers the routes call (each sends its own refusal, with its code).
@@ -216,6 +221,16 @@ function Send-Gantry-Udp([string]$cmd) {
 function Send-Head-Udp([string]$cmd) {
     [void]$script:boardLog.Add("HEAD:" + $cmd)
     if ($script:headFail -contains $cmd) { return $false }
+    # Plan step 22: a head reset (101w) is answered only when the case sets the answer (Set-ResetAnswer): a z<n> home report for each
+    # nozzle it names, then P, all after headDelayMs. Unset, the reset gets no answer and waits out its timeout.
+    if ($cmd -eq '101w' -and $null -ne $script:resetHomes) {
+        foreach ($hn in @($script:resetHomes)) { [void]$script:pending.Add(@{ due = ([double]$script:simNow + [double]$script:headDelayMs); text = ('z' + [string]$hn) }) }
+        if ($script:resetEndP) { [void]$script:pending.Add(@{ due = ([double]$script:simNow + [double]$script:headDelayMs); text = 'P' }) }
+        # stopAfterResetFrame: a STOP the second door accepts as the reset's 101w leaves. Invoke-HeadInit's own wait does not see it
+        # (it asks Test-StopRequested), so the reset completes, and the STOP is seen only after it (Get-StopRefusal, the raise's step f).
+        if ($script:stopAfterResetFrame) { $stopSync.requested = [long]1 }
+        return $true
+    }
     $m = [regex]::Match($cmd, '^00(-?[0-9]+)([A-N])$')
     if (-not $m.Success) { return $true }
     if ($script:zFail) { return $false }
@@ -242,7 +257,9 @@ function Receive-BoardReports([int]$max = 0) {
     foreach ($p in @($script:pending.ToArray())) {
         if ([double]$p.due -le $now) {
             $script:simSeq = [long]$script:simSeq + 1
-            [void]$script:boardHeadRing.Add(@{ seq = [long]$script:simSeq; mono_ms = [double]$p.due; board = 'head'; kind = 'z_pos'; text = ('z,' + [string]$p.pulses + ',s'); pulses = [long]$p.pulses; utc = ''; ip = $HeadIp; port = 2000 })
+            # A pending item with text is a head report of its own (a reset's z<n> or P); one without is a Z stroke's height in pulses.
+            $isText = $p.ContainsKey('text')
+            [void]$script:boardHeadRing.Add(@{ seq = [long]$script:simSeq; mono_ms = [double]$p.due; board = 'head'; kind = $(if ($isText) { 'report' } else { 'z_pos' }); text = $(if ($isText) { [string]$p.text } else { 'z,' + [string]$p.pulses + ',s' }); pulses = $(if ($isText) { [long]0 } else { [long]$p.pulses }); utc = ''; ip = $HeadIp; port = 2000 })
             $taken++
         } else { [void]$keep.Add($p) }
     }
@@ -251,6 +268,30 @@ function Receive-BoardReports([int]$max = 0) {
 }
 # A STOP served at the simulated time $script:stopAtMs (the server's own STOP path is covered by the stop tests).
 function Test-StopRequested { return ($script:stopAtMs -ge 0 -and [double]$script:simNow -ge [double]$script:stopAtMs) }
+# The listener as a head reset reads it (plan step 22): bound, unless a case sets rxCode, which gives the same stalled answer the real listener
+# gives. Receive-BoardReports above is its stand-in; this replaces the real Get-BoardRxProblem, which reads a listener this harness never starts.
+function Get-BoardRxProblem { if ([string]$script:rxCode -ne '') { return ('the listener ' + [string]$script:rxCode) }; return '' }
+# A head reset's answer for the next case (plan step 22): 'all' (a z<n> home report for every nozzle, then P), 'all_but_3' (none for nozzle 3,
+# then P), or 'silent' (nothing: the reset waits out its timeout and answers not ok). The answers arrive headDelayMs after the 101w.
+function Set-ResetAnswer([string]$mode) {
+    $nc = [int]$headCfg.nozzle_count
+    switch ($mode) {
+        'all' { $script:resetHomes = @(1..$nc); $script:resetEndP = $true }
+        'all_but_3' { $script:resetHomes = @(1..$nc | Where-Object { $_ -ne 3 }); $script:resetEndP = $true }
+        'silent' { $script:resetHomes = $null; $script:resetEndP = $false }
+        default { throw "unknown reset answer $mode" }
+    }
+}
+# What the head sent in this case, by kind: the parameter frames, the vacuum-off frames (00<n>q) and 101w. Frames that did not leave are counted too.
+function Get-ResetFrameCounts {
+    $log = @($script:boardLog.ToArray())
+    return @{
+        params = @($log | Where-Object { $_ -cmatch '^HEAD:[0-9.]+p$' }).Count
+        vacuum = @($log | Where-Object { $_ -cmatch '^HEAD:00[0-9]+q$' }).Count
+        w101 = @($log | Where-Object { $_ -ceq 'HEAD:101w' }).Count
+        head = $log.Count
+    }
+}
 
 function New-CaseMachine {
     $z = @{}
@@ -269,7 +310,7 @@ function Set-CaseStart {
     $script:boardHeadRing = New-Object System.Collections.ArrayList
     $script:simSeq = [long]0
     $script:headDelayMs = 250.0; $script:pulseSkew = 0; $script:zFail = $false; $script:stopAtMs = -1.0; $script:rxCode = ""
-    $script:reportSign = 1; $script:stopAfterZFrame = $false
+    $script:reportSign = 1; $script:stopAfterZFrame = $false; $script:stopAfterResetFrame = $false
     $script:busySeen = @()
     $script:boardLog.Clear(); $script:journal.Clear(); $script:counts.Clear(); $script:answers.Clear()
     # The gantry's read-back state is per case too (a move awaited by one case is not awaited by the next).
@@ -284,6 +325,8 @@ function Set-CaseStart {
     $script:controllerConnected = $true
     $script:answer = $null
     $script:busyWhat = 'homing'
+    # Plan step 22: the head reset's answers, per case (Set-ResetAnswer). None unless a case sets them: the reset waits out its timeout.
+    $script:resetHomes = $null; $script:resetEndP = $false; $script:boardHeadReadSeq = [long]0
 }
 # One route as the request loop runs it: the body in a foreach, so its `continue` ends it, with the request's query.
 function Invoke-Case([string]$path, [hashtable]$query) {
@@ -336,7 +379,6 @@ $gateRows = @(
     @{ name = 'clamp with a nozzle at 33 mm'; setup = 'nozzle3Down'; path = '/api/clamp'; query = @{}; code = 'nozzle_down_board'; text = 'Nozzle down: 3 (33 mm)' },
     @{ name = 'rail with a nozzle at 33 mm'; setup = 'nozzle3Down'; path = '/api/rail'; query = @{ delta_mm = '1' }; code = 'nozzle_down_board'; text = 'Nozzle down: 3 (33 mm)' },
     @{ name = 'feeder advance with a nozzle whose raise was not sent'; setup = 'nozzle3Held'; path = '/api/feeder/advance'; query = @{ id = '5' }; code = 'nozzle_down_board'; text = 'Nozzle down: 3 (raise not sent, last height 33 mm)' },
-    @{ name = 'move to (/api/moveto) with a nozzle at 33 mm'; setup = 'nozzle3Down'; path = '/api/moveto'; query = @{ x = '300'; y = '250' }; code = ''; text = 'Nozzle down: 3 (33 mm)' },
     @{ name = 'park with a nozzle at 33 mm'; setup = 'nozzle3Down'; path = '/api/park'; query = @{}; code = ''; text = 'Nozzle down: 3 (33 mm)' },
     @{ name = 'Z down under a STOP being carried out (/api/head/z)'; setup = 'stopPending'; path = '/api/head/z'; query = @{ nozzle = '2'; mm = '5' }; code = 'stop_pending'; text = 'A STOP is being carried out' },
     @{ name = 'Z down under a STOP being carried out (/api/head/z-to)'; setup = 'stopPending'; path = '/api/head/z-to'; query = @{ nozzle = '2'; mm = '5' }; code = 'stop_pending'; text = 'A STOP is being carried out' },
@@ -417,17 +459,22 @@ $zUp5 = Move-NozzleZ 2 (-500)
 Check ($zUp5 -eq "" -and -not (Test-NozzleBelievedDown 2 0.0) -and (Get-NozzleTravelProblem 50.0) -eq "") "a Z up from 5 mm (above clear) opens no busy window: the gantry is not held"
 
 # The 2 mm allowance is a total since a nozzle went below clear: ten 2 mm jogs with a nozzle at 33 mm.
+# Plan step 22 (owner's decision, 2026-10-23) changes the route's answer once the allowance is used up: the jog first runs a head reset
+# that raises the nozzle. The head answers no reset here (the case default), so each of the next nine is refused by that reset
+# (raise_head_reset_failed) and no MOVE leaves: the gantry still moves once. The allowance itself is checked at the function level below.
+# (Changed with plan step 22: the first version of this loop expected the travel text of Get-NozzleTravelProblem from the route.)
 Set-CaseStart
 $script:machineState.z_heights["z_3"] = 3300; $script:simZ["z_3"] = 3300
 $jogOk = 0; $jogRefused = 0; $jogOther = 0; $jogMoves = 0
 for ($k = 1; $k -le 10; $k++) {
     Invoke-Case '/api/jog' @{ axis = 'x'; mm = '2' }
     $e = Get-AnswerError
-    if ($e -eq '') { $jogOk++ } elseif ($e -like 'Nozzle down: 3 (33 mm)*more than 2 mm in total*already moved*') { $jogRefused++ } else { $jogOther++ }
+    if ($e -eq '') { $jogOk++ } elseif ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and $e -like 'Nozzle down: 3 (33 mm)*') { $jogRefused++ } else { $jogOther++ }
     $jogMoves += @(Get-Moves).Count
     Set-SimTime ($script:simNow + 2000.0)
 }
-Check ($jogOk -eq 1 -and $jogRefused -eq 9 -and $jogOther -eq 0 -and $jogMoves -eq 1) "ten 2 mm jogs with a nozzle at 33 mm: the first runs, and the next nine are refused once 2 mm in total has moved"
+Check ($jogOk -eq 1 -and $jogRefused -eq 9 -and $jogOther -eq 0 -and $jogMoves -eq 1) "ten 2 mm jogs with a nozzle at 33 mm and a head that does not answer its reset: the first runs, the next nine are refused by the raise, and only one MOVE leaves"
+Check ((Get-NozzleTravelProblem 2.0) -like 'Nozzle down: 3 (33 mm)*more than 2 mm in total*already moved*') "... and the 2 mm allowance itself still refuses the next 2 mm at the function level (Get-NozzleTravelProblem, unchanged)"
 Set-CaseStart
 $jogOk = 0; $jogMoves = 0
 for ($k = 1; $k -le 10; $k++) {
@@ -620,6 +667,107 @@ Check ([Math]::Abs($diag - 2.8284271) -lt 0.0001 -and [Math]::Abs((Get-GantryMov
 Set-CaseStart
 $script:machineState.z_heights["z_3"] = 3300; $script:simZ["z_3"] = 3300
 Check ((Get-NozzleTravelProblem $diag) -like 'Nozzle down: 3 (33 mm)*' -and (Get-NozzleTravelProblem 2.0) -eq "") "with a nozzle down, a 2 mm diagonal (2.83 mm of travel) is refused, and a 2 mm straight move is allowed"
+
+# ------------------------------- raise before a move (plan step 22, owner's decision of 2026-10-23) -------------------------------
+# A manual jog or move that a nozzle believed down blocks runs a head reset first, which raises it (Invoke-RaiseNozzlesForMove). The
+# cases: (a) the reset raises it and the move runs; (b, b2) a vacuum believed on, so the reset is not run; (c, c2) a reset that does not
+# complete; (d) a nozzle still believed down after the reset; (e, e2) /api/moveto; (f) the cycle's call, without the switch; (g, g2) a STOP;
+# (h) nothing down, so no reset at all.
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $script:answers.Count -eq 1 -and $c.params -eq 8 -and $c.vacuum -eq $headCfg.nozzle_count -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(a) jog 10 mm with nozzle 3 at 33 mm and no vacuum believed on: the head reset runs (8 parameter frames, 00<n>q for every nozzle, 101w), nozzle 3 is raised, the answer is not a refusal, and the MOVE is sent"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+$script:machineState.valves['v_3'] = $true
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*vacuum of nozzle 3*' -and $c.w101 -eq 0 -and $c.vacuum -eq 0 -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b) ... with the vacuum of nozzle 3 believed on: refused raise_would_drop_part, and no 101w, no 00<n>q and no MOVE leave"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+$script:machineState.valves['v_5'] = $true
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like '*vacuum of nozzle 5*' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b2) ... with the vacuum of nozzle 5 (not the one down) believed on: refused the same way, since the reset would switch that vacuum off too"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'silent'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*did not complete*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(c) the head reset does not complete (no nozzle reports home, no P): refused raise_head_reset_failed, and no MOVE leaves"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all'
+$script:headFail = @('101w')
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like '*101w did not leave this PC*' -and @(Get-Moves).Count -eq 0) "(c2) the head reset's 101w does not leave this PC: refused raise_head_reset_failed with the reset's own reason, and no MOVE leaves"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all_but_3'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_still_down' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm). The head reset ran but did not raise it*' -and $c.w101 -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 3300 -and @(Get-Moves).Count -eq 0) "(d) the reset completes but reports no home for nozzle 3: refused raise_still_down, nozzle 3 is still believed down at 33 mm, and no MOVE leaves"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all'
+Invoke-Case '/api/moveto' @{ x = '300'; y = '250' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $c.params -eq 8 -and $c.vacuum -eq $headCfg.nozzle_count -and $c.w101 -eq 1 -and @(Get-Moves).Count -ge 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(e) /api/moveto with nozzle 3 at 33 mm: the same raise runs (the reset's frames and 101w leave), nozzle 3 is raised, and the move is then sent"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'silent'
+Invoke-Case '/api/moveto' @{ x = '300'; y = '250' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(e2) /api/moveto with nozzle 3 at 33 mm and a reset that does not complete: refused raise_head_reset_failed, and no MOVE leaves (the reset's frames are the decision, so this row replaces the one that expected no frame at all)"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all'
+$why = Start-GantryMoveTo 300.0 250.0 0
+$c = Get-ResetFrameCounts
+Check ($null -ne $why -and [string]$why.text -eq 'Nozzle down: 3 (33 mm) - raise it before moving the gantry more than 2 mm' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(f) Start-GantryMoveTo without the switch (the cycle's call) with nozzle 3 at 33 mm: refused with the travel text, and no 101w and no frame leave"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Use-Setup 'stopPending'
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'stop_pending' -and $c.head -eq 0 -and @(Get-Frames 'GANTRY:').Count -eq 0 -and @(Get-Moves).Count -eq 0) "(g) a STOP being carried out, nozzle 3 down: the jog is refused stop_pending before any frame, and no 101w leaves"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Use-Setup 'stopHalted'
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'stop_halted' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(g2) the machine halted by a STOP, nozzle 3 down: the jog is refused stop_halted before any frame, and no 101w leaves"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+Set-ResetAnswer 'all'
+$script:stopAfterResetFrame = $true
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerCode) -eq 'stop_pending' -and (Get-AnswerError) -like 'A STOP arrived during the head reset*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(f2) a STOP accepted as the reset's 101w leaves: the reset completes (its frames and 101w have left), and the move is refused stop_pending with no MOVE"
+
+Set-CaseStart
+Set-ResetAnswer 'all'
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$c = Get-ResetFrameCounts
+Check ((Get-AnswerError) -eq '' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 1) "(h) a jog of 10 mm with every nozzle up runs as before: no head reset, and one MOVE"
 
 # Every new refusal's code is in the server, and has a Persian sentence in the page's code table (REFUSAL_CODE_FA).
 $newCodes = 'z_down_gantry_moving', 'z_down_no_gantry_state', 'z_down_feeder_stroke', 'nozzle_down_board', 'z_timing_nozzle', 'z_timing_not_homed', 'z_timing_depth', 'z_timing_not_heard', 'z_timing_gantry_busy', 'z_timing_not_sent'

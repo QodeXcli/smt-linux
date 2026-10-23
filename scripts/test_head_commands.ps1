@@ -389,7 +389,6 @@ $golden = @{
   'move to here' = @{ p = '/api/moveto'; q = @{ x = '300'; y = '200' }; s = 'armed' };
   'move nan' = @{ p = '/api/moveto'; q = @{ x = 'NaN'; y = '200' }; s = 'armed' };
   'move outside the limits' = @{ p = '/api/moveto'; q = @{ x = '5'; y = '200' }; s = 'armed' };
-  'move with nozzle 2 down' = @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'travel' };
   'move disarmed' = @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'disarmed' };
   'move without a datum' = @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'nodatum' };
   'move with the gantry not enabled' = @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'nogantry' };
@@ -462,7 +461,6 @@ move outside the limits	frames=|moves=|answers=1|error=Target X=5 Y=200 is outsi
 move to 100 200	frames=|moves=MOVE(100000)|answers=1|error=|code=|last=Moved to absolute X=100 mm, Y=200 mm|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
 move to here	frames=|moves=|answers=1|error=|code=|last=Moved to absolute X=300 mm, Y=200 mm|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
 move while moving	frames=|moves=|answers=1|error=Axes still moving - wait for the previous move to finish|code=|last=REFUSED: Axes still moving - wait for the previous move to finish|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
-move with nozzle 2 down	frames=|moves=|answers=1|error=Nozzle down: 2 (90 mm) - raise it before moving the gantry more than 2 mm|code=|last=REFUSED: Nozzle down: 2 (90 mm) - raise it before moving the gantry more than 2 mm|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
 move with the gantry not enabled	frames=|moves=|answers=1|error=Gantry drives are not enabled (see the message shown when arming)|code=|last=REFUSED: Gantry drives are not enabled (see the message shown when arming)|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
 move with the ZMC not connected	frames=|moves=|answers=1|error=ZMC not connected|code=|last=REFUSED: ZMC not connected|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
 move without a datum	frames=|moves=|answers=1|error=No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors.|code=|last=REFUSED: No datum set in this session - soft limits would be meaningless. Press Reset: it homes the gantry on its own sensors.|valves=v_1=False;v_2=False;v_3=False;v_4=False;v_5=False|rot=r_2=0;r_3=0;r_4=0|rsteps=r_2=0;r_3=0;r_4=0|lights=upper=False;lower=False|blow=|slices=|counts=|x=300|y=200
@@ -542,6 +540,13 @@ Run-New $newCases[10]
 Check ($script:answers[0].code -eq 'stop_pending' -and @([ZmcHardware]::Log.ToArray() | Where-Object { $_ -like 'MOVE(*' }).Count -eq 0) "NEW a move with a STOP pending: refused as stop_pending, no MOVE sent"
 Run-New $newCases[11]
 Check ($script:answers[0].error -like "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.*" -and $script:machineState.lights.lower -eq $false) "NEW a lamp whose frame did not leave is refused, and its state is not changed"
+
+# Plan step 22 (owner's decision, 2026-10-23): a move that a nozzle believed down blocks runs a head reset first. HEAD refused this move
+# with the travel text and sent nothing. The route now runs the reset, which in this harness refuses before any frame because the
+# listener is not bound (board_reports_unbound), so the move is refused raise_head_reset_failed and nothing leaves. The reset answered,
+# with its frames, is covered by test_interlocks.ps1 (cases a to e2).
+Run-New @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'travel' }
+Check (@($script:boardLog | Where-Object { $_ -like 'HEAD:*' }).Count -eq 0 -and $script:answers[0].code -eq 'raise_head_reset_failed' -and @([ZmcHardware]::Log.ToArray() | Where-Object { $_ -like 'MOVE(*' }).Count -eq 0) "NEW a move with nozzle 2 down: the head reset runs first, and with the listener not bound it refuses before any frame: refused raise_head_reset_failed, no head frame and no MOVE leave"
 
 # A blow frame that did not leave this PC is said in the route's last line. HEAD answered "Purge sent" whatever the
 # frames did, so these are NEW behaviour and are not in the golden table. The closing frame is still sent after a

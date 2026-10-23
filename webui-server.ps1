@@ -5125,6 +5125,56 @@ function Get-NozzleTravelProblem([double]$moveMm) {
     return $text
 }
 
+# A gantry move that Get-NozzleTravelProblem refuses (a nozzle believed down beyond the travel allowance) runs after a head reset has
+# raised that nozzle. Owner's decision, 2026-10-23: before a move that a nozzle believed down blocks, the head reset runs first. Called
+# only by the manual routes (/api/jog, and /api/moveto through Start-GantryMoveTo's switch), never by the cycle, a feeder visit or the
+# bottom camera, which keep refusing as before. Returns $null when the move may proceed, else a refusal (New-ActuatorRefusal). In order:
+#   a. no nozzle believed down now: $null, nothing sent;
+#   b. a STOP pending or halting the machine, or the machine disarmed: that refusal, nothing sent;
+#   c. a vacuum believed ON on any nozzle: raise_would_drop_part, nothing sent. The head reset switches off every vacuum frame it sends,
+#      so a part held there would fall;
+#   d. Invoke-HeadInit (30 s): raise_head_reset_failed when it did not complete (not heard, not sent, not ok, or stopped);
+#   e. a nozzle still believed down after the reset (its home sensor did not report it): raise_still_down;
+#   f. a STOP accepted during the reset: its own code (stop_pending or stop_halted), with the reset's send named in the text;
+#   g. $null: the caller's own checks and its MOVE follow.
+# Every refusal says whether anything was sent. The gantry is not moved here, and it is not checked idle again after the reset: the
+# reset's wait starts no gantry command.
+# ⚠ Residuals: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock; no controller-
+# or drive-enforced travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the vendor boards
+# acknowledge nothing. The vacuum this rule protects is the server's BELIEF (machineState.valves): a part on a nozzle whose valve the
+# server believes off is not protected, and a nozzle is raised only as far as its home sensor reports it. The effect of 106r on a Z
+# lift is unproven.
+function Invoke-RaiseNozzlesForMove {
+    $now = [double](Get-MonoMs)
+    $down = @(Get-BelievedDownNozzles $now)
+    if ($down.Count -eq 0) { return $null }
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return $r }
+    $r = Get-ArmedRefusal
+    if ($null -ne $r) { return $r }
+    $downText = $down -join ", "
+    $on = @()
+    for ($n = 1; $n -le $headCfg.nozzle_count; $n++) {
+        if ($null -ne $machineState.valves -and $machineState.valves.ContainsKey("v_$n") -and [bool]$machineState.valves["v_$n"]) { $on += $n }
+    }
+    if ($on.Count -gt 0) {
+        return (New-ActuatorRefusal ("Nozzle down: " + $downText + ". Raising it needs a head reset, and that reset switches off the vacuum of nozzle " + ($on -join ", ") + ", so a part held there would fall. Nothing was sent: release the part first, then move.") "raise_would_drop_part")
+    }
+    $hi = Invoke-HeadInit 30
+    Write-JournalHeadReset $hi "move_raise"
+    if ([string]$hi.code -eq "board_reports_unbound" -or -not [bool]$hi.ok) {
+        return (New-ActuatorRefusal ("Nozzle down: " + $downText + ". The head reset that would raise it did not complete, so the gantry did not move. " + [string]$hi.msg) "raise_head_reset_failed")
+    }
+    $machineState.last = "Head reset ran before the move, to raise the nozzle that was believed down."
+    $left = @(Get-BelievedDownNozzles ([double](Get-MonoMs)))
+    if ($left.Count -gt 0) {
+        return (New-ActuatorRefusal ("Nozzle down: " + ($left -join ", ") + ". The head reset ran but did not raise it, so the gantry did not move. " + [string]$hi.msg) "raise_still_down")
+    }
+    $r = Get-StopRefusal
+    if ($null -ne $r) { return (New-ActuatorRefusal ("A STOP arrived during the head reset that was to raise the nozzle. The head reset was sent before it, and the gantry did not move. " + [string]$hi.msg) ([string]$r.code)) }
+    return $null
+}
+
 # Records the Z move Move-NozzleZ has just commanded: the commanded height, when it was sent, and the busy window it
 # is believed to hold. The window is set whether or not the frame left this PC, because z_heights is set in that case
 # too (the open decision at Move-NozzleZ): the travel check then errs on the side of refusing. left says whether the
@@ -5730,7 +5780,9 @@ function Cancel-GantryAxis([int]$axis) {
 # controllers; there is no external device monitoring (EDM) and no guard interlock; no controller or drive
 # enforces a travel limit (the soft limits live only in this host); racking (Y1 against Y2) is undetected; the
 # vendor boards acknowledge nothing; and the effect of 106r on a Z lift is unproven.
-function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
+# With $raiseFirst (plan step 22: /api/moveto only), a travel refusal first runs Invoke-RaiseNozzlesForMove, and the move goes on when that
+# clears every nozzle. Without it (the cycle's call, a feeder visit, the bottom camera) the travel refusal stands, as before.
+function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0, [bool]$raiseFirst = $false) {
     $r = Get-ArmedRefusal
     if ($null -ne $r) { return $r }
     $r = Get-StopRefusal
@@ -5757,6 +5809,7 @@ function Start-GantryMoveTo([double]$x, [double]$y, [double]$capMmS = 0) {
     # The travel of this move, in mm, along the straight line between the two positions (Get-GantryMoveLengthMm).
     $lenMm = Get-GantryMoveLengthMm ([Math]::Abs($dx) / $ppmX) ([Math]::Abs($dy) / $ppmY)
     $why = Get-NozzleTravelProblem $lenMm
+    if ($why -and $raiseFirst) { $rr = Invoke-RaiseNozzlesForMove; if ($null -ne $rr) { return $rr }; $why = Get-NozzleTravelProblem $lenMm }
     if ($why) { return (New-ActuatorRefusal $why) }
     $vX = Get-AxisProfileMmS 0 $capMmS
     $vY = Get-AxisProfileMmS 1 $capMmS
@@ -8579,7 +8632,14 @@ while ($listener.IsListening) {
                 $offRefusal = Get-GantryOffTargetRefusal
                 if ($null -ne $offRefusal) { Send-Refusal $offRefusal.text $offRefusal.code; continue }
                 $why = Get-NozzleTravelProblem $mm
-                if ($why) { Send-Refusal $why; continue }
+                if ($why) {
+                    # Plan step 22 (owner, 2026-10-23): a nozzle believed down beyond the allowance is raised by a head reset first, when
+                    # that reset can run (Invoke-RaiseNozzlesForMove). Its refusal is the answer; otherwise the allowance is checked again.
+                    $raised = Invoke-RaiseNozzlesForMove
+                    if ($null -ne $raised) { Send-Refusal $raised.text $raised.code; continue }
+                    $why = Get-NozzleTravelProblem $mm
+                    if ($why) { Send-Refusal $why; continue }
+                }
                 Sync-Hardware-State
 
                 $currentX = [double]$machineState.x
@@ -8656,7 +8716,8 @@ while ($listener.IsListening) {
                 # from the state the controller reported, and the lost-ZMC stop that a sync runs is run by this request.
                 if (-not (Test-GantryReady)) { continue }
                 Sync-Hardware-State
-                $refusal = Start-GantryMoveTo $reqX $reqY 0
+                # Plan step 22: the switch lets a nozzle believed down be raised by a head reset first (Invoke-RaiseNozzlesForMove).
+                $refusal = Start-GantryMoveTo $reqX $reqY 0 $true
                 if ($null -ne $refusal) { Send-Refusal $refusal.text $refusal.code; continue }
                 Sync-Hardware-State
                 Send-Json $machineState

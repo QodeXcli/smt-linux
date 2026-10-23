@@ -235,10 +235,10 @@ function Get-FinalProblems([string]$variant, $res, $plan) {
     if (($ixs -join ',') -cne '0,1') { [void]$p.Add("cycle.place was written for placements [" + ($ixs -join ',') + "], not once each for [0,1]") }
     $rj = @(Get-Journal 'cycle.reject')
     if ($rj.Count -ne $claims) { [void]$p.Add("cycle.reject was written " + $rj.Count + " times for " + $claims + " parts rejected, lost or removed") }
-    if ((Get-Journal 'run.start').Count -ne 1) { [void]$p.Add("run.start was written " + (Get-Journal 'run.start').Count + " times: a recovery continues the run") }
+    if (@(Get-Journal 'run.start').Count -ne 1) { [void]$p.Add("run.start was written " + @(Get-Journal 'run.start').Count + " times: a recovery continues the run") }
     $ends = @(Get-Journal 'run.end')
     if ($ends.Count -lt 2 -or [string]$ends[$ends.Count - 1].data.end_state -cne 'completed') { [void]$p.Add("the last run.end is not 'completed' (" + (@($ends | ForEach-Object { [string]$_.data.end_state }) -join ',') + ")") }
-    if ((Get-Journal 'run.resumed').Count -ne [int]$res.resumes) { [void]$p.Add("run.resumed was written " + (Get-Journal 'run.resumed').Count + " times for " + [int]$res.resumes + " recoveries") }
+    if (@(Get-Journal 'run.resumed').Count -ne [int]$res.resumes) { [void]$p.Add("run.resumed was written " + @(Get-Journal 'run.resumed').Count + " times for " + [int]$res.resumes + " recoveries") }
     # The checkpoint and the production record.
     $f = Read-SimRunState
     if ($null -eq $f) { [void]$p.Add("run-state.json is not there") }

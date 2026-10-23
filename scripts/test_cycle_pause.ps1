@@ -108,8 +108,8 @@ function Get-ResumedRunProblems([int]$mark, $refTexts, [long]$ref0, [long]$ref1,
     $places = @(Get-SimJournal 'cycle.place')
     $idxs = @($places | ForEach-Object { [int]$_.data.idx } | Sort-Object -Unique)
     if ($places.Count -ne $parts -or $idxs.Count -ne $parts) { [void]$p.Add("cycle.place was written " + $places.Count + " times for " + $idxs.Count + " distinct placements, not " + $parts) }
-    if ((Get-SimJournal 'run.paused').Count -ne $pauses) { [void]$p.Add("run.paused was written " + (Get-SimJournal 'run.paused').Count + " times, not " + $pauses) }
-    if ((Get-SimJournal 'run.resumed').Count -ne $pauses) { [void]$p.Add("run.resumed was written " + (Get-SimJournal 'run.resumed').Count + " times, not " + $pauses) }
+    if (@(Get-SimJournal 'run.paused').Count -ne $pauses) { [void]$p.Add("run.paused was written " + @(Get-SimJournal 'run.paused').Count + " times, not " + $pauses) }
+    if (@(Get-SimJournal 'run.resumed').Count -ne $pauses) { [void]$p.Add("run.resumed was written " + @(Get-SimJournal 'run.resumed').Count + " times, not " + $pauses) }
     $ends = @(Get-SimJournal 'run.end')
     if ($ends.Count -ne 1 -or [string]$ends[0].data.end_state -cne 'completed') { [void]$p.Add("run.end was written " + $ends.Count + " times") }
     if ((Get-SimNetR) -ne 0) { [void]$p.Add("the net R is " + (Get-SimNetR) + " steps, not 0") }
@@ -194,7 +194,7 @@ $null = Wait-SimRunEnd 3000
 $plainTexts = @([MachineSim]::Texts("", $mark5, -1))
 $plain0 = [MachineSim]::Dpos(0); $plain1 = [MachineSim]::Dpos(1)
 Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 5) "(4) the reference run of one board of five parts in batches of two completes ($($plainTexts.Count) commands)"
-Check ((Get-SimJournal 'run.paused').Count -eq 0) "(4) without pause_each it never pauses"
+Check (@(Get-SimJournal 'run.paused').Count -eq 0) "(4) without pause_each it never pauses"
 
 Reset-SimWorld
 $mark5 = [MachineSim]::Mark()

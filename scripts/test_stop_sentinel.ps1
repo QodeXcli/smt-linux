@@ -438,12 +438,12 @@ $code9a = Send-DoorStop
 Check ($code9a -eq 202 -and [long]$stopSync.requested -eq ($requested9a + 1)) 'the door accepts the STOP that Test-StopRequested is to carry out' "status $code9a"
 $served9a = Test-StopRequested
 Check ($served9a -eq $true) 'Test-StopRequested returns true when the door has accepted a STOP' "returned $served9a"
-Check ((Get-SafeStates 'sentinel_stop').Count -eq 1) 'Test-StopRequested carries that STOP out once: one safe_state with cause sentinel_stop' ("$((Get-SafeStates 'sentinel_stop').Count) records")
+Check (@(Get-SafeStates 'sentinel_stop').Count -eq 1) 'Test-StopRequested carries that STOP out once: one safe_state with cause sentinel_stop' ("$(@(Get-SafeStates 'sentinel_stop').Count) records")
 Check (($script:superseded -contains '/api/jog') -and $script:readyRest.Count -eq 0) 'the jog queued behind the STOP is refused as superseded, and the queue is empty'
 Check ((Test-StopFlag) -eq $false -and [long]$stopSync.handled -eq ($handled9a + 1)) 'the STOP is handled once, and the flag is down'
 $script:journal.Clear()
 $again9a = Test-StopRequested
-Check ($again9a -eq $false -and (Get-SafeStates '').Count -eq 0) 'with no STOP accepted, Test-StopRequested returns false and carries nothing out' "returned $again9a, $((Get-SafeStates '').Count) safe_state records"
+Check ($again9a -eq $false -and @(Get-SafeStates '').Count -eq 0) 'with no STOP accepted, Test-StopRequested returns false and carries nothing out' "returned $again9a, $(@(Get-SafeStates '').Count) safe_state records"
 
 # ---- 9b. Wait-SlicesServingStop (the purge's gap and blow time) serves a door STOP that arrives during its wait
 $script:journal.Clear(); $script:zmcLog.Clear(); $script:rapidAt = $null; $script:axisIdle = $false; $script:superseded.Clear()
@@ -472,7 +472,7 @@ Stop-DoorPoster $p9c
 Check ($text9c -eq "The operator's STOP ended the wait for park X." -and $script:idleWaitOutcome -eq 'stopped') 'Wait-GantryServingStop (the park''s wait) ends on a door STOP, with outcome stopped' "text '$text9c', outcome $($script:idleWaitOutcome)"
 Check (($t9c1 - $t9c0) -lt 4000) 'that wait ends well before its 5 s timeout' ("{0:N0} ms" -f ($t9c1 - $t9c0))
 Check ($script:busyWhat -eq 'homing') 'the busy text the wait set is put back afterwards'
-Check ((Get-SafeStates 'sentinel_stop').Count -eq 1) 'that STOP is carried out once, as one sentinel_stop safe_state'
+Check (@(Get-SafeStates 'sentinel_stop').Count -eq 1) 'that STOP is carried out once, as one sentinel_stop safe_state'
 
 # ---- 9d. the answer's count: every frame sent says so; a door whose head board address does not parse says how many did not leave
 $t9d = Send-Door "http://localhost:$mainPort" 'same-origin'

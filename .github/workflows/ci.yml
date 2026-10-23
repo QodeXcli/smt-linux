@@ -80,8 +80,10 @@ jobs:
     name: ps-tests — PowerShell and page tests (pwsh 7, node)
     runs-on: ubuntu-latest
     # The runner stops any one test after 300 s and goes on; this bounds the runner itself, so
-    # nothing that hangs can hold a runner for six hours.
-    timeout-minutes: 20
+    # nothing that hangs can hold a runner for six hours. The whole suite ran 15 to 20 minutes on
+    # a hosted runner at 44 files and grows with every file added: one pull_request run was
+    # cancelled at the old 20-minute bound while the push run of the same commit passed in 15.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

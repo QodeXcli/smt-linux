@@ -357,7 +357,7 @@ Tick-For 300
 $polls0 = $script:httpPolls
 $t0 = [double]$script:now
 $script:axisStatus[1] = "4"
-$hit = Tick-Until { (Journal-Of 'safe_state').Count -gt 0 } 1000
+$hit = Tick-Until { @(Journal-Of 'safe_state').Count -gt 0 } 1000
 $frames = @(Board-Frames $t0)
 $firstFrame = $(if ($frames.Count -gt 0) { [double]$frames[0].t } else { [double]::NaN })
 Check ($hit -and @(Causes).Count -eq 1 -and (Causes)[0] -eq 'axis_alarm') "an AXISSTATUS alarm on axis 1 is a stop with cause axis_alarm, found by the tick"
@@ -372,7 +372,7 @@ Tick-For 300
 $t0 = [double]$script:now
 $script:zmcMs = 1000.0
 $script:zmcDead = $true
-$hit = Tick-Until { (Journal-Of 'safe_state').Count -gt 0 } 10000
+$hit = Tick-Until { @(Journal-Of 'safe_state').Count -gt 0 } 10000
 $firstBoardIdx = -1; $rapidIdx = -1
 for ($i = 0; $i -lt $script:log.Count; $i++) {
     $e = [string]$script:log[$i].e
@@ -381,7 +381,7 @@ for ($i = 0; $i -lt $script:log.Count; $i++) {
     if ($rapidIdx -lt 0 -and $e -eq "ZMC:RAPIDSTOP(2)") { $rapidIdx = $i }
 }
 Check ($hit -and (Causes).Count -eq 1 -and (Causes)[0] -eq 'zmc_not_answering') "a ZMC that stops answering is a stop with cause zmc_not_answering"
-Check ((Journal-Of 'zmc.not_answering').Count -eq 1) "the zmc.not_answering row is written once"
+Check (@(Journal-Of 'zmc.not_answering').Count -eq 1) "the zmc.not_answering row is written once"
 Check ($firstBoardIdx -ge 0 -and ($rapidIdx -lt 0 -or $firstBoardIdx -lt $rapidIdx)) "the board frames leave before the ZMC is sent RAPIDSTOP(2)"
 Check (-not $script:controllerConnected -and -not $machineState.armed) "the ZMC is marked not connected and the machine is disarmed"
 
@@ -447,7 +447,7 @@ Check ($machineState.head_needs_reset -eq $true) "a head OK 5.5 s after the wind
 Reset-Case
 Add-BoardReportRecord (New-LinkUp 'gantry' 'ok')
 Add-BoardReportRecord (New-LinkUp 'head' 'OK')
-Check (-not $machineState.head_needs_reset -and -not $machineState.gantry_board_restarted -and (Journal-Of 'board.restarted').Count -eq 0) "no board is a restart before this session has initialised it"
+Check (-not $machineState.head_needs_reset -and -not $machineState.gantry_board_restarted -and @(Journal-Of 'board.restarted').Count -eq 0) "no board is a restart before this session has initialised it"
 
 Reset-Case
 $machineState.head_needs_reset = $true; $machineState.head_restarted_at = "earlier"
@@ -519,19 +519,19 @@ $script:now += 1000
 Update-BoardLiveness
 $sa = @($machineState.board_alerts | Where-Object { $_.code -eq 'gantry_silent' })
 Check ($machineState.gantry_stream_silent -eq $true -and $sa.Count -eq 1 -and [string]$sa[0].detail -eq '1500') "the stream silent for more than 1 s is gantry_silent, with its age"
-Check ((Journal-Of 'board.stream_silent').Count -eq 1) "board.stream_silent is recorded once"
+Check (@(Journal-Of 'board.stream_silent').Count -eq 1) "board.stream_silent is recorded once"
 $script:now += 100
 Update-BoardLiveness
-Check ((Journal-Of 'board.stream_silent').Count -eq 1) "the silence is not recorded again while it lasts"
+Check (@(Journal-Of 'board.stream_silent').Count -eq 1) "the silence is not recorded again while it lasts"
 $script:now += 100
 Set-GantryPos ([double]$script:now)
 Update-BoardLiveness
 Check (-not $machineState.gantry_stream_silent -and @($machineState.board_alerts | Where-Object { $_.code -eq 'gantry_silent' }).Count -eq 0) "heard again: the alert is gone at once"
-Check ((Journal-Of 'board.stream_resumed').Count -eq 0) "board.stream_resumed is held back by the 10 s gate, not dropped"
+Check (@(Journal-Of 'board.stream_resumed').Count -eq 0) "board.stream_resumed is held back by the 10 s gate, not dropped"
 $script:now += 10000
 Set-GantryPos ([double]$script:now)
 Update-BoardLiveness
-Check ((Journal-Of 'board.stream_resumed').Count -eq 1) "the held-back board.stream_resumed is written at a later pass"
+Check (@(Journal-Of 'board.stream_resumed').Count -eq 1) "the held-back board.stream_resumed is written at a later pass"
 
 # --- 9. The listener alert (port_unbound) ------------------------------------------------------------
 Reset-Case
@@ -629,7 +629,7 @@ Reset-Case
 $script:lastFullSyncMs = [double]$script:now
 $t0 = [double]$script:now
 $script:controllerConnected = $false
-$hit = Tick-Until { (Journal-Of 'safe_state').Count -gt 0 } 2000
+$hit = Tick-Until { @(Journal-Of 'safe_state').Count -gt 0 } 2000
 Check ($hit -and (Causes).Count -eq 1 -and (Causes)[0] -eq 'zmc_lost') "a ZMC lost while armed is a stop with cause zmc_lost, at the next sync"
 Check (($script:now - $t0) -le 1100) "...and the next sync is within a second"
 Check (-not $machineState.armed -and -not $machineState.datum_set -and -not $machineState.gantry_enabled) "the machine is disarmed, the datum cleared and the gantry disabled"
@@ -651,14 +651,14 @@ Reset-Case
 $machineState.armed = $false; $machineState.gantry_enabled = $false; $machineState.datum_set = $true
 $script:task = "Task:0 Running"
 $null = Sync-Hardware-State
-Check ((Journal-Of 'zmc.program_restarted').Count -eq 1 -and -not $machineState.datum_set) "with the datum set and disarmed, a running ZMC program is watched: a restart, and the datum is cleared"
+Check (@(Journal-Of 'zmc.program_restarted').Count -eq 1 -and -not $machineState.datum_set) "with the datum set and disarmed, a running ZMC program is watched: a restart, and the datum is cleared"
 Check ((Causes).Count -eq 0) "...and with the gantry off nothing is stopped by it"
 
 Reset-Case
 $machineState.armed = $false; $machineState.gantry_enabled = $false; $machineState.datum_set = $false
 $script:task = "Task:0 Running"
 $null = Sync-Hardware-State
-Check ((Journal-Of 'zmc.program_restarted').Count -eq 0) "with neither the datum nor armed, the program is not watched (the vendor's MAIN.BAS runs at every boot)"
+Check (@(Journal-Of 'zmc.program_restarted').Count -eq 0) "with neither the datum nor armed, the program is not watched (the vendor's MAIN.BAS runs at every boot)"
 
 Reset-Case
 $script:task = "Task:0 Running"
@@ -787,7 +787,7 @@ Check ((Board-Frames $t0).Count -eq 0 -and @(Zmc-Calls $t0 | Where-Object { $_.e
 Reset-Case
 $script:axisStatus[1] = "4"
 $emitted = @(Invoke-MachineTick)
-Check ($emitted.Count -eq 0 -and (Journal-Of 'safe_state').Count -ge 1) "a tick that stops the machine on an axis alarm emits nothing to the pipeline"
+Check ($emitted.Count -eq 0 -and @(Journal-Of 'safe_state').Count -ge 1) "a tick that stops the machine on an axis alarm emits nothing to the pipeline"
 Reset-Case
 $emittedS = @(Invoke-Supervision)
 Check ($emittedS.Count -eq 0) "Invoke-Supervision emits nothing to the pipeline"

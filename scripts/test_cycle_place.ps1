@@ -376,7 +376,7 @@ Check ([MachineSim]::BlowOpens -eq 0 -and @(Get-SimEvents 'head' '^00(1[3-9]|2[0
 Check ([MachineSim]::PumpFrames -eq 0 -and [MachineSim]::Forbidden.Count -eq 0) "(2) the pump was never switched and none of the vendor's cycle-start frames was sent"
 Check ((Get-SimValvesOpen).Count -eq 0 -and [MachineSim]::NozzlesBelow(0.5) -eq 0 -and @([MachineSim]::LeftOn()).Count -eq 0) "(2) at the end every vacuum valve is closed, every lift is up and no feeder is left energised"
 # The journal.
-$places2 = Get-Journal 'cycle.place'
+$places2 = @(Get-Journal 'cycle.place')
 $why = @()
 if ($places2.Count -ne 8) { $why += ("cycle.place was written " + $places2.Count + " times, not 8") }
 $byIdx = @{}
@@ -399,8 +399,8 @@ for ($i = 0; $i -lt 8; $i++) {
     if ([int]$d.r_steps -ne $steps) { $why += ("placement " + $i + " r_steps " + $d.r_steps + ", not " + $steps) }
 }
 Check-Clean $why "(2) cycle.place is written once per placement, with run_uid, board_k, ref, attempt 1, nozzle, feeder, the pick and place gantry points (T - top_link - off_n), the Z in mm, the R steps open, part_check 'off' and the outcome 'placed_unchecked'"
-Check ((Get-Journal 'cycle.reject').Count -eq 0 -and (Get-Journal 'run.start').Count -eq 1 -and [string](Get-Journal 'run.start')[0].data.kind -ceq 'production' -and [string](Get-Journal 'run.start')[0].data.mode -ceq 'production' -and [int](Get-Journal 'run.start')[0].data.placements -eq 8 -and [int](Get-Journal 'run.start')[0].data.batches -eq 2) "(2) run.start names the mode and the kind (production), 8 placements and 2 batches; no part was rejected"
-$ends2 = Get-Journal 'run.end'
+Check (@(Get-Journal 'cycle.reject').Count -eq 0 -and @(Get-Journal 'run.start').Count -eq 1 -and [string](Get-Journal 'run.start')[0].data.kind -ceq 'production' -and [string](Get-Journal 'run.start')[0].data.mode -ceq 'production' -and [int](Get-Journal 'run.start')[0].data.placements -eq 8 -and [int](Get-Journal 'run.start')[0].data.batches -eq 2) "(2) run.start names the mode and the kind (production), 8 placements and 2 batches; no part was rejected"
+$ends2 = @(Get-Journal 'run.end')
 Check ($ends2.Count -eq 1 -and [string]$ends2[0].data.end_state -ceq 'completed' -and [int]$ends2[0].data.done -eq 8 -and @($ends2[0].data.held).Count -eq 0 -and @($ends2[0].data.r_open).Count -eq 0) "(2) run.end says completed, 8 of 8, nothing held and no R left turned"
 # The checkpoint and the status.
 $f2 = Read-SimRunState
@@ -726,7 +726,7 @@ $x10 = Resume-Run
 Check ([bool]$x7.ok -and [bool]$x8.ok -and [bool]$x9.ok -and $endR -and [string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and -not [bool]$x10.ok -and [string]$x10.code -ceq 'run_not_resumable') "(9) with every refusal cured it resumes and completes 2 of 2 (a second Resume while it runs answers ok and sends nothing more); and a COMPLETED run cannot be resumed (run_not_resumable)"
 $rsm = @(Get-Journal 'run.resumed')
 Check ($rsm.Count -eq 1 -and [bool]$rsm[0].data.recovered -and [string]$rsm[0].data.from -ceq 'stopped' -and (@($rsm[0].data.carry) -join ',') -ceq '1' -and [int]$rsm[0].data.done -eq 0 -and [int]$rsm[0].data.total -eq 2) "(9) run.resumed is written ONCE (recovered, from stopped, carrying nozzle 1, 0 of 2 placed), and the refusals before it wrote none"
-Check ((Get-Journal 'run.start').Count -eq 1 -and (Get-Journal 'run.end').Count -eq 2 -and @(Get-Journal 'run.end' | ForEach-Object { [string]$_.data.end_state }) -join ',' -ceq 'stopped,completed') "(9) the run has one run.start and two run.end (stopped, then completed) under the same run_uid: a recovery continues the run, it does not start another"
+Check (@(Get-Journal 'run.start').Count -eq 1 -and @(Get-Journal 'run.end').Count -eq 2 -and @(Get-Journal 'run.end' | ForEach-Object { [string]$_.data.end_state }) -join ',' -ceq 'stopped,completed') "(9) the run has one run.start and two run.end (stopped, then completed) under the same run_uid: a recovery continues the run, it does not start another"
 Check ((Get-WarningCodes) -contains 'resumed_after_stop') "(9) the resumed run carries the resumed_after_stop warning (the page words it: what is placed, what is pending, what is carried)"
 
 # --- (9b) the running run is not told its nozzles are empty; a stopped one is, and the part is a recorded fact ---

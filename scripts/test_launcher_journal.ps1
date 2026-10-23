@@ -444,7 +444,7 @@ if ($python) {
     $p = [System.Diagnostics.Process]::Start($psi)
     $outText = $p.StandardOutput.ReadToEnd()
     $p.WaitForExit()
-    $argsOut = @($outText | ConvertFrom-Json)
+    $argsOut = @((ConvertFrom-Json $outText) | ForEach-Object { $_ })   # 5.1 hands the array over as one object
     $same = ($argsOut.Count -eq $argsIn.Count)
     for ($i = 0; $same -and $i -lt $argsIn.Count; $i++) { if ([string]$argsOut[$i] -cne $argsIn[$i]) { $same = $false } }
     Check $same "(3) quoted by ConvertTo-LauncherArg, $($argsIn.Count) paths (spaces, quotes, trailing backslashes, a drive root, Persian, empty) reach a program's argv unchanged: $outText"
@@ -669,7 +669,8 @@ $r = @(Invoke-LogRotation $logs 30)
 $after = Get-Tree $logs
 Check ($r.Count -eq 1 -and $r[0] -is [hashtable]) "(6) Invoke-LogRotation returns one result and writes nothing else to the pipeline"
 $r = $r[0]
-$movedSet = (@($r.moved) | Sort-Object) -join ','
+$movedNames = [string[]]@($r.moved); [System.Array]::Sort($movedNames, [System.StringComparer]::Ordinal)   # culture-independent
+$movedSet = $movedNames -join ','
 Check ($movedSet -eq 'camera-20261019-090000-1.log,camera.err-20261019-090000.log,journal-20261019-080500.log,server-20261019-080000.log' -and @($r.errors).Count -eq 0) "(6) the non-empty logs move to logs\old named by their last write (UTC), a taken name getting -1: $movedSet"
 Check (-not [System.IO.File]::Exists($logs + $sep + "server.log") -and [System.IO.File]::ReadAllText($old + $sep + "server-20261019-080000.log") -eq "server session S1" -and [System.IO.File]::ReadAllText($old + $sep + "camera-20261019-090000-1.log") -eq "camera session" -and [System.IO.File]::ReadAllText($old + $sep + "camera-20261019-090000.log") -eq "an earlier camera log of the same second") "(6) a moved log keeps its content, and the file already under its name is not overwritten"
 Check ($after.ContainsKey($sep + "server.err.log") -and $after[$sep + "server.err.log"] -eq $before[$sep + "server.err.log"]) "(6) an empty log is left where it is, untouched"

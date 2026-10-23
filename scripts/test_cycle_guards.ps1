@@ -247,7 +247,7 @@ $script:pfFired = $false
 $script:runOpHook = { param($r, $op) if (-not $script:pfFired -and [int]$r.batch_i -eq 0 -and [int]$r.op_i -ge $r.ops.Count) { $script:pfFired = $true; $script:machineState.z_homed = $false } }
 $null = Wait-SimRunEnd 3000
 $script:runOpHook = $null
-Check ($script:pfFired -and [string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'nozzle_unhomed' -and [int]$script:run.done -eq 4 -and (Get-SimJournal 'cycle.place').Count -eq 4) ("(3) a nozzle that is no longer homed between the batches stops the run as nozzle_unhomed with four placements done (state " + [string]$script:run.state + ", code " + [string]$script:run.why.code + ", done " + [int]$script:run.done + ")")
+Check ($script:pfFired -and [string]$script:run.state -ceq 'stopped' -and [string]$script:run.why.code -ceq 'nozzle_unhomed' -and [int]$script:run.done -eq 4 -and @(Get-SimJournal 'cycle.place').Count -eq 4) ("(3) a nozzle that is no longer homed between the batches stops the run as nozzle_unhomed with four placements done (state " + [string]$script:run.state + ", code " + [string]$script:run.why.code + ", done " + [int]$script:run.done + ")")
 Check-Clean (Get-SimStopProblems) "(3) and that stop is consistent: boards before RAPIDSTOP(2), nothing after, feeders at rest, checkpoint agrees"
 
 # =====================================================================================================================
@@ -283,7 +283,7 @@ foreach ($was in @('completed', 'stopped', 'cancelled', 'interrupted')) {
     $script:run = $null; $script:runActive = $false; $script:runOpHook = $null
     $script:simJournal.Clear()
     Initialize-RunState
-    Check ([string]$script:run.state -ceq $was -and (Get-SimJournal 'run.end').Count -eq 0 -and -not (Test-RunActive)) ("(4) a checkpoint that says '" + $was + "' is loaded as it ended: no run.end again, the machine is not held")
+    Check ([string]$script:run.state -ceq $was -and @(Get-SimJournal 'run.end').Count -eq 0 -and -not (Test-RunActive)) ("(4) a checkpoint that says '" + $was + "' is loaded as it ended: no run.end again, the machine is not held")
 }
 
 # =====================================================================================================================
@@ -450,7 +450,7 @@ $null = Start-SimRun (New-Plan2)
 Invoke-SimTicks 8
 $uidOld = [string]$script:run.uid
 $null = Invoke-SoftwareStop
-Check ([string]$script:run.state -ceq 'stopped' -and $null -ne $script:run.end_pending -and (Get-SimJournal 'run.end').Count -eq 0) "(8) fixture: a stopped run whose end is still pending (no tick since the stop)"
+Check ([string]$script:run.state -ceq 'stopped' -and $null -ne $script:run.end_pending -and @(Get-SimJournal 'run.end').Count -eq 0) "(8) fixture: a stopped run whose end is still pending (no tick since the stop)"
 $mark = [MachineSim]::Mark()
 $res = Start-Run (ConvertTo-SimPlanObject (New-Plan2))
 $ends = @(Get-SimJournal 'run.end')
@@ -458,7 +458,7 @@ Check (-not $res.ok -and [string]$res.code -ceq 'run_check_failed' -and (Get-Sin
 Check ($ends.Count -eq 1 -and [string]$ends[0].data.end_state -ceq 'stopped' -and [string]$ends[0].data.run_uid -ceq $uidOld -and $null -eq $script:run.end_pending) "(8) and the old run's end was written out first: run.end once, stopped, and nothing pending"
 Check ([string](Read-SimRunState).state -ceq 'stopped' -and [string](Read-SimRunState).uid -ceq $uidOld) "(8) and the checkpoint says stopped"
 Invoke-SimTicks 10
-Check ((Get-SimJournal 'run.end').Count -eq 1) "(8) ten ticks later there is still exactly one run.end"
+Check (@(Get-SimJournal 'run.end').Count -eq 1) "(8) ten ticks later there is still exactly one run.end"
 # The same, with the machine brought back up, so that the new run starts and replaces the old one in memory.
 Reset-SimWorld
 $null = Start-SimRun (New-Plan2)
@@ -494,7 +494,7 @@ Check ((Test-Path -LiteralPath $copyPath) -and (@([System.IO.File]::ReadAllBytes
 Check ([string]$script:run.unreadable_copy -ceq $copyPath) "(8) and the run records where"
 $fu = @(Get-SimJournal 'config.file_unreadable')
 Check ($fu.Count -eq 1 -and [string]$fu[0].data.file -ceq 'run-state.json' -and [string]$fu[0].data.copy -ceq $copyLeaf) "(8) config.file_unreadable is journaled once, naming the file and the copy"
-Check (([System.IO.File]::ReadAllText($script:runStateFile)) -ceq $garbage -and (Get-SimJournal 'run.end').Count -eq 0) "(8) the unreadable file is left as it was, and no run.end is written for a run of no identity"
+Check (([System.IO.File]::ReadAllText($script:runStateFile)) -ceq $garbage -and @(Get-SimJournal 'run.end').Count -eq 0) "(8) the unreadable file is left as it was, and no run.end is written for a run of no identity"
 $mark = [MachineSim]::Mark()
 $res = Start-Run (ConvertTo-SimPlanObject (New-Plan2))
 Check (-not $res.ok -and [string]$res.code -ceq 'run_state_unreadable' -and (Get-SinceMark $mark) -eq 0 -and ([System.IO.File]::ReadAllText($script:runStateFile)) -ceq $garbage -and [bool]$script:run.unreadable) "(8) no run starts while that checkpoint is unread (run_state_unreadable): nothing sent, the file untouched"
@@ -503,7 +503,7 @@ $rs = Resume-Run
 Check (-not $rs.ok -and [string]$rs.code -ceq 'run_not_resumable') "(8) the placeholder cannot be resumed"
 $pa = Abandon-Run
 Check ($pa.ok -and [string]$script:run.state -ceq 'cancelled' -and -not (Test-RunActive)) "(8) the operator abandons it: cancelled"
-Check ((Get-SimJournal 'run.end').Count -eq 0) "(8) and still no run.end is written for a run that never had an identity"
+Check (@(Get-SimJournal 'run.end').Count -eq 0) "(8) and still no run.end is written for a run that never had an identity"
 $sNow = Read-SimRunState
 Check ($null -ne $sNow -and [string]$sNow.state -ceq 'cancelled') "(8) the checkpoint file is now a readable file that says cancelled"
 Check ((@([System.IO.File]::ReadAllBytes($copyPath)) -join ',') -ceq ($garbageBytes -join ',')) "(8) and the evidence is still whole under its own name"

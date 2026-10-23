@@ -786,7 +786,7 @@ Check ([bool](Get-RunStatus).resumable) "(8) the interrupted run is resumable (s
 $script:simJournal.Clear()
 $script:run = $null
 Initialize-RunState
-Check ([string]$script:run.state -ceq 'interrupted' -and (Get-SimJournal 'run.end').Count -eq 0) "(8) a second restart loads the interrupted run and does not journal its end a second time"
+Check ([string]$script:run.state -ceq 'interrupted' -and @(Get-SimJournal 'run.end').Count -eq 0) "(8) a second restart loads the interrupted run and does not journal its end a second time"
 # Step 21: the stop recovery takes an interrupted run up again. The simulator's machine is still armed and has its datum (a server restart does not
 # change that), so the preflight passes: the R turn the run left is undone first, then the placements the ledger does not count are done.
 $mark = [MachineSim]::Mark()
@@ -942,7 +942,7 @@ Check ($wd.ok -and [string]$script:run.state -ceq 'running' -and -not [bool]$scr
 $null = Request-Pause 'operator'
 $ok = Invoke-SimUntil { [string]$script:run.state -ceq 'paused' } 800
 Check $ok "(9) a requested pause is honoured at the next boundary: the run is 'paused'"
-Check ((Get-SimJournal 'run.paused').Count -eq 1 -and [string](Get-SimJournal 'run.paused')[0].data.reason -ceq 'operator') "(9) run.paused is journaled once with its reason"
+Check (@(Get-SimJournal 'run.paused').Count -eq 1 -and [string](Get-SimJournal 'run.paused')[0].data.reason -ceq 'operator') "(9) run.paused is journaled once with its reason"
 Check ([bool]$machineState.armed -and [bool]$machineState.gantry_enabled -and [bool]$machineState.datum_set -and [MachineSim]::Wdog) "(9) a pause keeps the arm, the drives and the datum (no re-homing on resume)"
 $again = Request-Pause
 Check ($again.ok -and [string]$script:run.state -ceq 'paused') "(9) a pause requested while paused changes nothing"
@@ -1140,7 +1140,7 @@ function Get-FirstDoneFlags {
 function Test-FirstDoneUntouched([string]$name, [string]$shaBefore) {
     $fl = Get-FirstDoneFlags
     $flagsOk = ($null -ne $fl -and $fl.air -eq $false -and $fl.pick_to_reject -eq $false -and $fl.production -eq $false)
-    Check ($flagsOk -and (Get-Hex64 $script:cycleFile) -ceq $shaBefore -and (Get-FirstDoneEvents).Count -eq 0 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) ("(12) " + $name + ": cycle.json is byte for byte as it was, first_run_done is false for every mode, and nothing was journaled about it")
+    Check ($flagsOk -and (Get-Hex64 $script:cycleFile) -ceq $shaBefore -and @(Get-FirstDoneEvents).Count -eq 0 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) ("(12) " + $name + ": cycle.json is byte for byte as it was, first_run_done is false for every mode, and nothing was journaled about it")
 }
 
 # --- the first-run record is written by a run that COMPLETES, and by nothing else
@@ -1213,14 +1213,14 @@ Test-FirstDoneUntouched "a run a server restart INTERRUPTED" $sha0
 Reset-SimWorld
 $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
 $null = Wait-SimRunEnd 1500
-Check ([string]$script:run.state -ceq 'completed' -and (Get-FirstDoneEvents).Count -eq 1) "(12) fixture: the first completed air run recorded first_run_done.air once"
+Check ([string]$script:run.state -ceq 'completed' -and @(Get-FirstDoneEvents).Count -eq 1) "(12) fixture: the first completed air run recorded first_run_done.air once"
 $shaCyc1 = Get-Hex64 $script:cycleFile
 $shaBak1 = Get-Hex64 ($script:cycleFile + ".bak")
 Check ($shaBak1.Length -eq 64 -and $shaCyc1.Length -eq 64 -and $shaBak1 -cne $shaCyc1) "(12) fixture: the first record left cycle.json and, beside it, the previous file as cycle.json.bak"
 $null = Start-SimRun (New-SimPlan 1 2 4 $false 'air' 'off')
 $null = Wait-SimRunEnd 1500
 Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2) "(12) fixture: a second air run completed"
-Check ((Get-Hex64 $script:cycleFile) -ceq $shaCyc1 -and (Get-Hex64 ($script:cycleFile + ".bak")) -ceq $shaBak1 -and (Get-FirstDoneEvents).Count -eq 1 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) "(12) a second completed run of a mode already recorded writes nothing: cycle.json and its .bak are byte for byte as they were, and no second config.changed"
+Check ((Get-Hex64 $script:cycleFile) -ceq $shaCyc1 -and (Get-Hex64 ($script:cycleFile + ".bak")) -ceq $shaBak1 -and @(Get-FirstDoneEvents).Count -eq 1 -and @(Get-SimJournal 'state.write_failed').Count -eq 0) "(12) a second completed run of a mode already recorded writes nothing: cycle.json and its .bak are byte for byte as they were, and no second config.changed"
 
 # --- a run that completes when the record cannot be made: it completes, the file is left as it is, and the reason is journaled once a minute
 $script:journalClockMs = [pscustomobject]@{ ElapsedMilliseconds = [long]0 }
@@ -1234,7 +1234,7 @@ Write-SimText $script:cycleFile "{ this is not json"
 $garbage = Get-Hex64 $script:cycleFile
 $null = Wait-SimRunEnd 1500
 $wf = @(Get-WriteFailed)
-Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and (Get-Hex64 $script:cycleFile) -ceq $garbage -and (Get-FirstDoneEvents).Count -eq 0) "(12) cycle.json made unreadable during the run: the run completes, the file is left exactly as it is (it is never replaced), and nothing is recorded as done"
+Check ([string]$script:run.state -ceq 'completed' -and [int]$script:run.done -eq 2 -and (Get-Hex64 $script:cycleFile) -ceq $garbage -and @(Get-FirstDoneEvents).Count -eq 0) "(12) cycle.json made unreadable during the run: the run completes, the file is left exactly as it is (it is never replaced), and nothing is recorded as done"
 Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*not readable*' -and [string]$wf[0].msg -like '*first air run is not recorded*') "(12) ... and the reason is journaled (state.write_failed): the file is not readable, so the first air run is not recorded"
 
 $script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
@@ -1245,7 +1245,7 @@ $sha0 = Get-Hex64 $script:cycleFile
 $ended = Start-FirstDoneRun
 Set-Item -Path Function:\Get-ReadBackProblem -Value $origReadBack
 $wf = @(Get-WriteFailed)
-Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and (Get-FirstDoneEvents).Count -eq 0) "(12) a record that would not read back (the check the server makes before it writes): the run completes and cycle.json is not touched"
+Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and @(Get-FirstDoneEvents).Count -eq 0) "(12) a record that would not read back (the check the server makes before it writes): the run completes and cycle.json is not touched"
 Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*would not read back*') "(12) ... and the reason is journaled once (state.write_failed)"
 
 $script:journalSync = @{ rate = @{}; clock = $script:journalClockMs }
@@ -1255,7 +1255,7 @@ Reset-SimWorld
 $sha0 = Get-Hex64 $script:cycleFile
 $ended = Start-FirstDoneRun
 $wf = @(Get-WriteFailed)
-Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and (Get-FirstDoneEvents).Count -eq 0) "(12) a write that fails: the run completes and cycle.json is not touched"
+Check ($ended -and [string]$script:run.state -ceq 'completed' -and (Get-Hex64 $script:cycleFile) -ceq $sha0 -and @(Get-FirstDoneEvents).Count -eq 0) "(12) a write that fails: the run completes and cycle.json is not touched"
 Check ($wf.Count -eq 1 -and [string]$wf[0].data.error -like '*forced*' -and [long]$wf[0].data.suppressed -eq 0 -and [string]$wf[0].subj -ceq 'system') "(12) ... and the failure is journaled once, in the system category (state.write_failed)"
 $ended = Start-FirstDoneRun
 Check ($ended -and [string]$script:run.state -ceq 'completed' -and @(Get-WriteFailed).Count -eq 1) "(12) a second failing completion within a minute is not journaled again"
@@ -1266,7 +1266,7 @@ Check ($ended -and $wf.Count -eq 2 -and [long]$wf[1].data.suppressed -eq 1) "(12
 Set-Item -Path Function:\Save-CycleFile -Value $origSave
 $ended = Start-FirstDoneRun
 $fl = Get-FirstDoneFlags
-Check ($ended -and $fl.air -eq $true -and (Get-FirstDoneEvents).Count -eq 1) "(12) once the file can be written again, the next completed run records it"
+Check ($ended -and $fl.air -eq $true -and @(Get-FirstDoneEvents).Count -eq 1) "(12) once the file can be written again, the next completed run records it"
 $script:journalSync = $null
 
 # --- the console_lost branches of Request-Pause and Resume-Run

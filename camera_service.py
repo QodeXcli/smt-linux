@@ -65,6 +65,45 @@ GANTRY_PORT = 1000
 # Optical scale: Approx 3.75 microns per pixel on Bottom Camera optics
 MICRONS_PER_PIXEL = 3.75
 
+# The Studio's live overlay (CameraWorker.grab_frames, bottom camera) finds the tip with a FIXED threshold of 45 grey
+# levels: it fires only on a tip darker than that against a bright field (simulated: never on a face at 65 DN below a
+# 215 DN field, never on a lit tip on a dark one). Its answer, offset, also drives autoCenterAi's X/Y jog and the
+# wobble test's reading, so the detector is NOT replaced here. What is added is DISPLAY ONLY: every TIP_SEEN_EVERY-th
+# frame the same crop is also given to vision_core.detect_tip_why, and what it says (found, or the WHY code) is shown
+# beside the legacy answer, so "SEARCHING NOZZLE TIP..." no longer reads as "the tip is not there" when it is.
+# A decision, not a measurement: nothing reads tip_seen to move anything.
+# WARNING Not a safety function. The standing residuals are unchanged: a single-channel E-stop that needs a person;
+# no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; Y1/Y2
+# racking undetected; the vendor boards acknowledge nothing, so a Z height is a belief; the effect of 106r on a Z lift
+# is unproven.
+TIP_SEEN_EVERY = 6
+
+
+def _tip_seen(crop):
+    """What vision_core.detect_tip_why says about the live crop, as plain numbers for the Studio: {"found": True,
+    "r_px", "dx_px", "dy_px" (from the crop's centre), "soft"} or {"found": False, "why": code}; None where vision_core
+    is not importable or the call raised. Display only."""
+    if vcore is None:
+        return None
+    try:
+        t, why = vcore.detect_tip_why(crop)
+    except Exception:
+        return None
+    if t is None:
+        return {"found": False, "why": why.get("code")}
+    h, w = crop.shape[:2]
+    return {"found": True, "r_px": round(float(t["r_px"]), 1), "dx_px": round(float(t["u"]) - (w - 1) / 2.0, 1),
+            "dy_px": round(float(t["v"]) - (h - 1) / 2.0, 1), "soft": bool(t.get("soft"))}
+
+
+def _tip_hint(seen):
+    """The overlay's second line when the legacy check found nothing (cv2.putText: ASCII only)."""
+    if seen and seen.get("found"):
+        return "Tip IS in view (r %d px); this live check sees only tips < 45 DN" % int(round(seen["r_px"]))
+    if seen and seen.get("why"):
+        return "No tip found: %s" % seen["why"]
+    return "Turn on Lower Red LED & Lower Nozzle Z"
+
 # Shared state
 camera_state = {
     "top": {
@@ -83,7 +122,7 @@ camera_state = {
         "model": "MV-CU013-A0UM", 
         "light": False,
         "serial": None,
-        "offset": {"detected": False, "dx_um": 0.0, "dy_um": 0.0, "radius_um": 0.0},
+        "offset": {"detected": False, "dx_um": 0.0, "dy_um": 0.0, "radius_um": 0.0, "tip_seen": None},
         "offset_t": None    # time.monotonic() of the frame `offset` was measured on
     }
 }
@@ -747,6 +786,7 @@ class CameraWorker(threading.Thread):
 
         fps_count = 0
         last_time = time.time()
+        tip_tick, tip_seen = 0, None
 
         while self.running:
             if cam_settings[self.cam_key]["dirty"]:
@@ -860,6 +900,11 @@ class CameraWorker(threading.Thread):
                             cv2.circle(calib_color, (bx, by), 3, (0, 255, 255), -1)
                             cv2.line(calib_color, (ccx, ccy), (bx, by), (255, 100, 0), 1)
 
+                    # DISPLAY ONLY (see TIP_SEEN_EVERY): what the core detector sees in this crop.
+                    if tip_tick % TIP_SEEN_EVERY == 0:
+                        tip_seen = _tip_seen(crop_img)
+                    tip_tick += 1
+
                     # Micron Concentric Rings: 10um, 25um, 50um, 100um, 200um
                     zoom_scale = ccw / crop_w
                     px_per_um = 1.0 / (MICRONS_PER_PIXEL / zoom_scale)
@@ -886,7 +931,7 @@ class CameraWorker(threading.Thread):
                         cv2.putText(calib_color, f"Tip Radius: {r_um:.0f} um | {msg}", (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
                     else:
                         cv2.putText(calib_color, "SEARCHING NOZZLE TIP...", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 180, 255), 2)
-                        cv2.putText(calib_color, "Turn on Lower Red LED & Lower Nozzle Z", (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
+                        cv2.putText(calib_color, _tip_hint(tip_seen), (20, 50), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (150, 150, 150), 1)
 
                     _, jpeg_calib = cv2.imencode('.jpg', calib_color, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
 
@@ -898,7 +943,8 @@ class CameraWorker(threading.Thread):
                             "detected": detected,
                             "dx_um": dx_um,
                             "dy_um": dy_um,
-                            "radius_um": r_um
+                            "radius_um": r_um,
+                            "tip_seen": tip_seen      # display only: nothing reads it to move anything
                         }
                         camera_state["bottom"]["offset_t"] = time.monotonic()
 
@@ -1252,6 +1298,10 @@ def _settled(cam, n, measure, spread_of, tol, check_identity=True, what=None):
             return got, res, float(spread), elapsed
         if elapsed >= SETTLE_TIMEOUT_S:
             extra = {"what": what} if what else {}
+            if what != "sharpness":
+                # What the last attempt's frames were, so a reader can tell a tip that moved from a detector that
+                # changed its mind (cause: candidate | soft_edge | moving; frames: u, v, r_px, ... of each).
+                extra.update(vcore.settle_cause(res) or {})
             raise _V2Refusal(200, "not_settled", cam=cam, t=round(elapsed, 2),
                              spread=round(spread, 3) if math.isfinite(spread) else None, tol=tol, **extra)
 
@@ -1272,9 +1322,13 @@ def _frames_block(got, spread, elapsed):
 
 
 def _tip_one(img, near, search_px):
-    t = vcore.detect_tip(img, near, search_px)
+    t, why = vcore.detect_tip_why(img, near, search_px)
     if t is None:
-        return {"ok": False, "reason": "tip_not_found", "detail": {}}
+        # why: the code detect_tip_why gives (saturated, flat, touches_edge, no_circle, no_edge, not_round,
+        # contrast, ambiguous) and the numbers that code carries, among them cands: what the detector saw.
+        detail = {"why": why["code"]}
+        detail.update((k, v) for k, v in why.items() if k != "code")
+        return {"ok": False, "reason": "tip_not_found", "detail": detail}
     return dict(t, ok=True)
 
 

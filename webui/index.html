@@ -4022,9 +4022,35 @@ const VISION_FA = {
     ' رفع: SMT Studio را دوباره باز کنید. تا جواب ندهد هیچ اندازه‌گیری و هیچ حرکتِ این بخش شروع نمی‌شود.',
   camera_stale: d => `⛔ تصویر تازه از دوربین ${vcalCam(d.cam)} نرسید (${vcalNum(d.age) === null ? 'از شروع سرویس هنوز هیچ تصویری نرسیده' : 'آخرین تصویر ' + VCAL_SEC(d.age) + ' پیش'}). روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد. رفع: کابل دوربین و پنجره‌ی camera_service را ببینید؛ با رسیدن تصویر تازه خودش رفع می‌شود.`,
   // A sharpness (block 3's focus sweep) settles by its spread as a fraction of the mean, not in px.
-  not_settled: d => (d.what === 'sharpness'
-    ? `⛔ تیزی نوک بعد از ${VCAL_SEC(d.t)} ثابت نشد (اختلاف فریم‌ها ${vcalNum(d.spread) === null ? 'نامعلوم' : vcalN(d.spread * 100, 1) + '٪'} از میانگین، حد ${vcalNum(d.tol) === null ? 'نامعلوم' : vcalN(d.tol * 100, 1) + '٪'}): نازل هنوز بالا یا پایین می‌رود، یا نور تغییر می‌کند. رفع: «انتظار برای هر میلی‌متر بالا رفتن Z» را بیشتر کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`
-    : `⛔ تصویر بعد از ${VCAL_SEC(d.t)} ثابت نشد (جابه‌جایی بین فریم‌ها: ${vcalNum(d.spread) === null ? 'نامعلوم، چون فریم‌ها به هم نخواندند' : vcalN(d.spread, 2) + ' px'}). رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`),
+  // A tip's not_settled carries cause (candidate | soft_edge | moving | undecided) and frames (vision_core.settle_cause):
+  // a spread that is the detector changing its mind, or an edge too soft to centre, is not a vibration.
+  not_settled: d => {
+    if (d.what === 'sharpness') {
+      return `⛔ تیزی نوک بعد از ${VCAL_SEC(d.t)} ثابت نشد (اختلاف فریم‌ها ${vcalNum(d.spread) === null ? 'نامعلوم' : vcalN(d.spread * 100, 1) + '٪'} از میانگین، حد ${vcalNum(d.tol) === null ? 'نامعلوم' : vcalN(d.tol * 100, 1) + '٪'}): نازل هنوز بالا یا پایین می‌رود، یا نور تغییر می‌کند. رفع: «انتظار برای هر میلی‌متر بالا رفتن Z» را بیشتر کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`;
+    }
+    const head = `⛔ تصویر بعد از ${VCAL_SEC(d.t)} ثابت نشد (جابه‌جایی بین فریم‌ها: ${vcalNum(d.spread) === null ? 'نامعلوم، چون فریم‌ها به هم نخواندند' : vcalN(d.spread, 2) + ' px'}).`;
+    const fr = Array.isArray(d.frames) ? d.frames.filter(f => f && typeof f === 'object') : [];
+    const rs = fr.map(f => vcalNum(f.r_px)).filter(x => x !== null);
+    const ws = fr.map(f => vcalNum(f.edge_w_px)).filter(x => x !== null);
+    const focusFix = 'نازل را با دکمه‌های Z تا جایی تنظیم کنید که لبه‌ی نوک تیز شود (از کنار نگاه کنید)، چراغ پایین را ببینید، با «🔍 نوک دیده می‌شود؟» دوباره بررسی کنید و بعد بزنید.';
+    if (d.cause === 'candidate') {
+      return `${head} این لرزش نیست: نرم‌افزار در فریم‌های پشت‌سرهم چیزهای متفاوتی را «نوک» گرفت` +
+        (rs.length > 1 ? ` (شعاع دایره‌ها از ${vcalN(Math.min(...rs), 1)} تا ${vcalN(Math.max(...rs), 1)} px)` : '') +
+        `، یعنی نوکِ تیز و گرد دیده نمی‌شود: بیرون از فوکوس است، یا حلقه یا لکه‌ای دور آن با نوک اشتباه می‌شود. رفع: ${focusFix} سرعت را عوض نکنید.`;
+    }
+    if (d.cause === 'soft_edge') {
+      return `${head} علت لرزش نیست: لبه‌ی نوک نرم است` + (ws.length ? ` (پهنای لبه ${vcalN(ws.reduce((a, b) => a + b, 0) / ws.length, 1)} px)` : '') +
+        '، یعنی نوک بیرون از فوکوس است و نویز تصویر به‌تنهایی مرکز را از حد جابه‌جا می‌کند؛ روی لبه‌ی نرم لرزش را نمی‌شود جدا کرد. ' +
+        `رفع: ${focusFix} اگر با لبه‌ی تیز هم ثابت نشد، آن‌وقت چیزی روی دستگاه می‌لرزد.`;
+    }
+    if (d.cause === 'moving') {
+      return `${head} همان دایره‌ی نوک با لبه‌ی تیز در فریم‌ها جابه‌جا می‌شود: نوک یا دوربین حرکت می‌کند. رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`;
+    }
+    if (d.cause === 'undecided') {
+      return `${head} همان دایره در همه‌ی فریم‌ها دیده شد، ولی لبه‌اش کمی نرم است و از روی تصویر معلوم نیست علتش نویز است یا حرکتی کوچک. رفع: اول ${focusFix} اگر با لبه‌ی تیز هم تکرار شد، سرعت را سطح ۱ کنید و دنبال چیزی بگردید که می‌لرزد.`;
+    }
+    return `${head} رفع: سرعت را سطح ۱ کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`;
+  },
   pixel_format: d => `⛔ فرمت تصویر دوربین ${vcalCam(d.cam)} Mono8 نیست (${vcalS(d.fmt)}). رفع: در برنامه‌ی MVS فرمت را Mono8 کنید.`,
   image_size_changed: d => `⛔ اندازه‌ی تصویر (${vcalN(d.w)}×${vcalN(d.h)}) با کالیبراسیون (${vcalN(d.cw)}×${vcalN(d.ch)}) نمی‌خواند؛ ROI یا binning عوض شده. رفع: تنظیم دوربین را برگردانید یا کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
   camera_changed: d => `⛔ سریال دوربین ${vcalCam(d.cam)} (${vcalS(d.serial)}) با کالیبراسیون (${vcalS(d.cal_serial)}) نمی‌خواند؛ دوربین یا کابل عوض شده. رفع: کالیبراسیون همین دوربین را دوباره اجرا کنید.`,
@@ -4074,10 +4100,24 @@ const VISION_FA = {
       : '⛔ نازل ۱ هنوز روی دوربین پایین تا فوکوس پایین نیامده. رفع: نازل ۱ را با جوگ روی دوربین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید)، بعد دوباره بزنید.'),
   tip_not_found: (d, ctx) => {
     if (ctx === 'ask') return `نوک نازل ${vcalN(d.n)} در تصویر دوربین پایین نیست. نازل را با جوگ در تصویر بیاورید و «ادامه» را بزنید (یا «لغو»).`;
+    // d.why is vision_core.detect_tip_why's code (and measure_tip / _tip_one pass it on): which check found nothing.
     const why = d.why === 'did_not_follow' ? ` تصویر نوک با حرکت گانتری جابه‌جا نشد (${vcalN(d.moved_px, 1)} px): نازل پایین نیست، گانتری حرکت نکرد یا چیز دیگری دیده می‌شود.`
       : d.why === 'radius' ? ` اندازه‌ی دایره‌ی پیداشده (${vcalN(d.r_px, 1)} px) با نوک توقف اول (${vcalN(d.r0_px, 1)} px) نمی‌خواند.`
-        : d.why === 'contrast' ? ' دایره‌ای که دیده شد از نویز تصویر بیرون نمی‌زند.' : '';
-    return `⛔ نوک نازل ${vcalN(d.n)}${vcalNum(d.k) !== null ? ` در توقف ${vcalN(d.k)}` : ''} در تصویر دوربین پایین پیدا نشد.${why} رفع: نوک را وسط تصویر بیاورید، چراغ پایین را روشن کنید، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.`;
+        : d.why === 'contrast' ? ' دایره‌ای که دیده شد از نویز تصویر بیرون نمی‌زند.'
+          : d.why === 'saturated' ? ` تصویر اشباع است (${vcalN(vcalPct(d.sat_frac), 0)}٪ از پیکسل‌ها سفید کامل): نور آن‌قدر زیاد است که لبه‌ای نمانده.`
+            : d.why === 'flat' ? ` تصویر تقریباً یکنواخت است (دامنه‌ی روشنایی ${vcalN(d.range_dn, 0)} از ۲۵۵): چیزی در دید نیست یا چراغ پایین خاموش است.`
+              : d.why === 'touches_edge' ? ' چیزی که دیده شد به لبه‌ی تصویر (یا پنجره‌ی جستجو) می‌خورد و بریده است.'
+                : d.why === 'no_circle' ? ' هیچ شکل گردی به اندازه‌ی نوک دیده نشد.'
+                  : d.why === 'no_edge' ? ' شکل‌های گرد هست ولی لبه‌ی قابل‌اندازه‌گیری ندارند: بیش از حد نرم‌اند (بیرون از فوکوس) یا پله‌ی روشنایی ندارند.'
+                    : d.why === 'not_round' ? ' شکل‌های گرد دیده شد ولی لبه‌ی هیچ‌کدام دایره‌ی درست نیست' +
+                      (d.best && vcalNum(d.best.rel) !== null ? ` (بهترینش ${vcalN(d.best.rel * 100, 1)}٪ شعاع انحراف دارد، حد ۳٪)` : '') + ': حلقه، لکه یا لبه‌ی نرم؛ نوکِ تیز دیده نمی‌شود.'
+                      : d.why === 'ambiguous' ? ` دو دایره‌ی واضح تو در تو دیده شد (شعاع ${vcalN(d.r_in, 1)} و ${vcalN(d.r_out, 1)} px) و معلوم نیست کدام نوک است.`
+                        : '';
+    const fix = d.why === 'saturated' ? 'رفع: نور چراغ پایین را کم کنید (یا نوردهی/بهره‌ی دوربین را در MVS پایین بیاورید)، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.'
+      : d.why === 'no_edge' || d.why === 'not_round' ? 'رفع: نازل را با دکمه‌های Z تا جایی تنظیم کنید که لبه‌ی نوک تیز شود (از کنار نگاه کنید)، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.'
+        : d.why === 'ambiguous' ? 'رفع: حلقه یا لکه‌ی بزرگ دور نوک (روی شیشه یا لنز، یا انعکاس چراغ) را پاک کنید و نوک را تیزتر کنید، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.'
+          : 'رفع: نوک را وسط تصویر بیاورید، چراغ پایین را روشن کنید، با «🔍 نوک دیده می‌شود؟» ببینید و دوباره بزنید.';
+    return `⛔ نوک نازل ${vcalN(d.n)}${vcalNum(d.k) !== null ? ` در توقف ${vcalN(d.k)}` : ''} در تصویر دوربین پایین پیدا نشد.${why} ${fix}`;
   },
   focus_not_found: d => `⚠ نوک نازل ${vcalN(d.n)} بین ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm تیز نشد و این نازل کنار گذاشته شد. رفع: عمقش را با دکمه‌های Z پیدا کنید (از کنار نگاه کنید) و مرحله‌ی ۳ را برای آن دوباره بزنید.`,
   z_not_moved: d => `⛔ تصویر با تغییر عمق نازل ${vcalN(d.n)} عوض نشد: برد هد فرمان Z را انجام نداد؟ برنامه ایستاد. رفع: برق و کابل برد هد را ببینید و «⟲ ریست» بزنید؛ ارتفاعی که صفحه نشان می‌دهد فقط فرمان است.`,
@@ -6124,6 +6164,27 @@ async function vcalSharpTick() {
       : visionFa(r, 'check'));
   } finally {
     VCAL.sharpBusy = false;
+  }
+}
+// The Studio's "CV:" badge when the live check (a fixed threshold of 45 grey levels, camera_service's overlay) found no tip. The service
+// also gives tip_seen - what vision_core's detector says about the same crop, DISPLAY ONLY - so the badge can say that the tip IS in view
+// but too bright for that check, or why none is seen. Plain text (textContent), not HTML. Nothing here moves the machine; autoCenterAi's
+// jog still follows the live check's own offset, never tip_seen.
+function vcalCvBadgeFa(res) {
+  const t = (res && typeof res === 'object' && res.tip_seen && typeof res.tip_seen === 'object') ? res.tip_seen : null;
+  if (!t) return 'CV: در جستجوی دایره نوک نازل...';
+  if (t.found === true) {
+    const r = vcalNum(t.r_px);
+    return `CV: نوک در تصویر هست${r === null ? '' : ` (شعاع ${faNum(String(Math.round(r)))} px)`}، ولی این پایش زنده فقط نوک تیره‌تر از ۴۵ را می‌بیند؛ برای دیدنش «🔍 نوک دیده می‌شود؟» را بزنید`;
+  }
+  switch (t.why) {
+    case 'saturated': return 'CV: تصویر اشباع است (نور زیاد)؛ نور رسیده به دوربین را کم کنید';
+    case 'flat': return 'CV: تصویر یکنواخت است؛ نوکی در دید نیست یا چراغ پایین خاموش است';
+    case 'touches_edge': return 'CV: نوک به لبه‌ی تصویر می‌خورد؛ آن را وسط بیاورید';
+    case 'no_circle': return 'CV: هیچ شکل گردی به اندازه‌ی نوک دیده نمی‌شود';
+    case 'no_edge': case 'not_round': case 'contrast': case 'ambiguous':
+      return 'CV: نوک تیز و گرد دیده نمی‌شود (بیرون از فوکوس، یا حلقه‌ای دور آن)';
+    default: return 'CV: در جستجوی دایره نوک نازل...';
   }
 }
 // ⏹: ends this page's plan after the op in flight (it stops nothing that is moving), or - with no plan
@@ -11151,7 +11212,7 @@ async function boot() {
 
         const cvBadge = document.getElementById('badgeCvStatus');
         if (cvBadge) {
-          cvBadge.textContent = res.detected ? 'CV: نوک نازل شناسایی شد' : 'CV: در جستجوی دایره نوک نازل...';
+          cvBadge.textContent = res.detected ? 'CV: نوک نازل شناسایی شد' : vcalCvBadgeFa(res);
           cvBadge.style.color = res.detected ? 'var(--ok)' : 'var(--warn)';
         }
       } catch(e) {

@@ -627,6 +627,20 @@ dt = time.time() - t
 check("a tip jumping 0.5 px between frames -> not_settled after 2.5 s of retries (status 200, ok false)",
       lambda: st == 200 and rn["reason"] == "not_settled" and 2.5 <= dt < 4.5 and rn["detail"]["t"] >= 2.5
       and 0.4 < rn["detail"]["spread"] < 0.6, lambda: "%.2f s, %s" % (dt, json.dumps(rn)[:200]))
+check("... and says what moved: the same sharp circle in every frame -> cause moving, three frames listed, the radius steady",
+      lambda: rn["detail"].get("cause") == "moving" and len(rn["detail"]["frames"]) == 3 and rn["detail"]["dr_rel"] < 0.02
+      and all(abs(f["r_px"] - rn["detail"]["frames"][0]["r_px"]) < 0.5 for f in rn["detail"]["frames"]), lambda: json.dumps(rn)[:400])
+# The detector changing its mind is not a vibration: frames that alternate between a disc and a smaller one beside it.
+cm_odd = TIP_MM + np.linalg.solve(J_B, np.array([5.0, 0.0]))
+odd_frame = vs.render_scene(BW, BH, J_B, TIP_REF, vs.tip_shapes(cm_odd, od=0.20, bore=0.06, level=180.0), bg=30.0, noise=3.0, blur=0.8, seed=15)
+dev_bot.frames = [BOTTOM_FRAMES[0], odd_frame]
+wait_frames("bottom", 3)
+st, rcn = get("/api/v2/tip", near="%.2f,%.2f" % tuple(TIP_TRUTH), search_px=40)
+check("frames that alternate between two different circles -> not_settled with cause candidate, the radii of the frames in the answer"
+      " (the old text called this a vibration)",
+      lambda: st == 200 and rcn["reason"] == "not_settled" and rcn["detail"].get("cause") == "candidate" and rcn["detail"]["dr_rel"] > 0.3
+      and len(rcn["detail"]["frames"]) == 3 and len({round(f["r_px"]) for f in rcn["detail"]["frames"]}) >= 2,
+      lambda: json.dumps(rcn)[:500])
 dev_bot.frames = BOTTOM_FRAMES
 
 # --- camera_stale ----------------------------------------------------------------------
@@ -655,6 +669,24 @@ nc = cs.nozzle_center_payload()
 check("nozzle-center carries age_ms and online, beside its old fields",
       lambda: nc["age_ms"] is not None and nc["age_ms"] < 500 and nc["online"] is True
       and {"detected", "dx_um", "dy_um", "radius_um"} <= set(nc), lambda: json.dumps(nc))
+# The live overlay's own check (fixed threshold 45) does not see the fake camera's lit tip on a dark field; the core detector, given
+# the same crop, does - and says so beside it, DISPLAY ONLY (tip_seen). The legacy answer, which autoCenterAi jogs by, is untouched.
+tw = time.time()
+while (nc.get("tip_seen") is None) and time.time() - tw < 3.0:
+    time.sleep(0.1)
+    nc = cs.nozzle_center_payload()
+check("nozzle-center: the legacy overlay still reports no tip (a lit tip on a dark field is beyond its threshold of 45), offset 0 / 0,"
+      " and tip_seen says the core detector DOES see it, with a radius and a centre offset in crop px",
+      lambda: nc["detected"] is False and nc["dx_um"] == 0.0 and nc["dy_um"] == 0.0 and nc["radius_um"] == 0.0
+      and nc["tip_seen"]["found"] is True and 5.0 < nc["tip_seen"]["r_px"] < 120.0
+      and abs(nc["tip_seen"]["dx_px"]) < 100.0 and abs(nc["tip_seen"]["dy_px"]) < 100.0, lambda: json.dumps(nc))
+crop_empty = np.full((320, 400), 40, np.uint8)
+ts_empty = cs._tip_seen(crop_empty)
+check("_tip_seen on a crop with nothing in it says why (flat); on a saturated crop, saturated; the overlay's second line says so, ASCII only",
+      lambda: ts_empty == {"found": False, "why": "flat"} and cs._tip_seen(np.full((320, 400), 255, np.uint8)) == {"found": False, "why": "saturated"}
+      and cs._tip_hint(ts_empty) == "No tip found: flat" and cs._tip_hint({"found": True, "r_px": 58.7}).startswith("Tip IS in view (r 59 px)")
+      and cs._tip_hint(None) == "Turn on Lower Red LED & Lower Nozzle Z" and all(ord(c) < 128 for c in cs._tip_hint(ts_empty) + cs._tip_hint({"found": True, "r_px": 3})),
+      lambda: json.dumps(ts_empty))
 
 # --- the publish hook cannot take the preview down --------------------------------------
 def broken_publish(img, meta):
@@ -2123,11 +2155,16 @@ shutil.rmtree(st_mm.root, ignore_errors=True)
 
 empty = vs.render_scene(BW, BH, J_B, TIP_REF, [], bg=30.0, noise=2.0, blur=0.8, ss=2, seed=5)
 m_empty, m_tip = vsess.measure_tip(empty), vsess.measure_tip(BOTTOM_FRAMES[0])
-check("measure_tip: a frame with no tip is tip_not_found (contrast), though detect_tip alone fits a circle to its noise;"
-      " a real tip passes with tens of noise sigmas",
-      lambda: cs.vcore.detect_tip(empty) is not None and m_empty["ok"] is False
-      and m_empty["detail"]["why"] == "contrast" and m_tip["ok"] and m_tip["contrast"] > 20 * m_tip["noise"],
+check("measure_tip: a frame with no tip is tip_not_found (why flat: nothing in the window could pass the contrast gate), and detect_tip"
+      " itself no longer fits a circle to its noise - it applies the gate to every candidate; a real tip passes with tens of noise sigmas",
+      lambda: cs.vcore.detect_tip(empty) is None and m_empty["ok"] is False
+      and m_empty["detail"]["why"] == "flat" and m_empty["detail"]["n"] == 1 and "cands" not in m_empty["detail"]
+      and m_tip["ok"] and m_tip["contrast"] > 20 * m_tip["noise"],
       lambda: "%s / %s" % (json.dumps(m_empty), m_tip.get("contrast")))
+t_one = cs._tip_one(empty, None, None)
+check("_tip_one: a frame with no tip says why (the monitor's and the tip check's frame path), not an empty detail",
+      lambda: t_one["ok"] is False and t_one["reason"] == "tip_not_found" and t_one["detail"]["why"] == "flat"
+      and cs._tip_one(BOTTOM_FRAMES[0], None, None)["ok"] is True, lambda: json.dumps(t_one)[:200])
 
 IOF = [(None, "nozzle_1"), ({}, "nozzle_1"), ({"offset_frame": "nozzle_1"}, "nozzle_1"),
        ({"offset_frame": "top_camera_legacy"}, "top_camera_legacy"), ({"offset_frame": ""}, "nozzle_1"),

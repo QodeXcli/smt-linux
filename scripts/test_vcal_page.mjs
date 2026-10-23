@@ -712,7 +712,9 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
     'w', 'h', 'cw', 'ch', 'min', 'max', 'e', 'a', 'b', 'L', 'W', 'pL', 'pW', 'lim', 'value', 'limit', 'unit', 'check', 'level', 'session_id', 'field',
     'scale_x', 'scale_y', 'pitch_mm', 'u', 'v', 'half_mm', 'min_half_mm', 'px', 'py', 'tol_mm', 'done', 'total', 'rms_um', 'lim_um', 'off_plate', 'dx', 'dy', 'hx', 'hy', 'code',
     // block 3's details
-    'what', 'tol', 'z_mm', 'r_px', 'r0_px', 'moved_px', 'rel', 'got', 'want', 'waited', 'owed', 'net', 'slack', 'nozzles', 'frame', 'calib', 'nozzle', 'stage'];
+    'what', 'tol', 'z_mm', 'r_px', 'r0_px', 'moved_px', 'rel', 'got', 'want', 'waited', 'owed', 'net', 'slack', 'nozzles', 'frame', 'calib', 'nozzle', 'stage',
+    // detect_tip_why's codes and settle_cause (vision_core)
+    'cause', 'frames', 'best', 'sat_frac', 'range_dn', 'r_in', 'r_out', 'edge_w_px', 'dr_rel', 'soft_rel'];
   const hostile = Object.fromEntries(fields.map(f => [f, evil]));
   const leaks = [];
   for (const k of keys) for (const ctx of [undefined, 'ask', 'mid']) {
@@ -739,6 +741,45 @@ const plain = s => String(s).replace(/<[^>]*>/g, '');
   })());
   report('the tip_not_found ask text asks for «ادامه»; its abort text does not', plain(h.page('VISION_FA.tip_not_found({ n: 1 }, "ask")')).includes('«ادامه»')
     && !plain(h.page('VISION_FA.tip_not_found({ n: 1, k: 4, why: "did_not_follow", moved_px: 0.3 })')).includes('«ادامه»'));
+  // detect_tip_why's codes (vision_core) and settle_cause's causes: the words say which check found nothing, or why the frames
+  // disagree, with the figures the service gave, and the remedy fits the cause. A spread that is the detector changing its mind
+  // must not be called a vibration.
+  report('tip_not_found: each why code of detect_tip_why is worded with its own figures, and saturated / unfocused / ambiguous have their own remedy', (() => {
+    const t = (d) => plain(h.page(`VISION_FA.tip_not_found(${JSON.stringify(Object.assign({ n: 1 }, d))})`));
+    const generic = 'نوک را وسط تصویر بیاورید، چراغ پایین را روشن کنید';
+    const sat = t({ why: 'saturated', sat_frac: 0.83 }), flat = t({ why: 'flat', range_dn: 10 }), edge = t({ why: 'touches_edge' });
+    const noc = t({ why: 'no_circle' }), noe = t({ why: 'no_edge' }), nr = t({ why: 'not_round', best: { rel: 0.081 } });
+    const amb = t({ why: 'ambiguous', r_in: 59, r_out: 161.1 }), con = t({ why: 'contrast' }), none = t({});
+    return sat.includes('اشباع') && sat.includes('۸۳٪') && !sat.includes(generic) && sat.includes('نور چراغ پایین را کم کنید')
+      && flat.includes('یکنواخت') && flat.includes('۱۰') && flat.includes(generic) && edge.includes('بریده') && noc.includes('شکل گردی')
+      && noe.includes('لبه') && noe.includes('Z') && !noe.includes(generic) && nr.includes('۸٫۱٪') && nr.includes('حد ۳٪') && nr.includes('Z') && !nr.includes(generic)
+      && amb.includes('۵۹٫۰') && amb.includes('۱۶۱٫۱') && amb.includes('معلوم نیست کدام نوک') && !amb.includes(generic)
+      && con.includes('نویز') && none.includes(generic) && !none.includes('اشباع');
+  })());
+  report('not_settled: candidate says it is not vibration and names the radii; soft_edge says the edge is soft; moving keeps the vibration advice; no cause keeps the old text', (() => {
+    const t = (d) => plain(h.page(`VISION_FA.not_settled(${JSON.stringify(Object.assign({ t: 2.6, spread: 14.8, tol: 0.15 }, d))})`));
+    const cand = t({ cause: 'candidate', frames: [{ r_px: 19.2 }, { r_px: 125.4 }, { r_px: 125.9 }] });
+    const soft = t({ cause: 'soft_edge', spread: 0.4, frames: [{ edge_w_px: 20 }, { edge_w_px: 21 }, { edge_w_px: 22 }] });
+    const mov = t({ cause: 'moving', spread: 0.6 }), und = t({ cause: 'undecided', spread: 0.2 }), old = t({});
+    const shake = 'چیزی روی دستگاه می‌لرزد';
+    return cand.includes('۱۴٫۸۰ px') && cand.includes('این لرزش نیست') && cand.includes('۱۹٫۲') && cand.includes('۱۲۵٫۹') && !cand.includes(shake) && cand.includes('Z')
+      && soft.includes('لبه‌ی نوک نرم است') && soft.includes('۲۱٫۰') && soft.includes('اگر با لبه‌ی تیز هم ثابت نشد') && soft.includes('Z')
+      && mov.includes('لبه‌ی تیز') && mov.includes(shake) && mov.includes('سطح ۱') && !mov.includes('این لرزش نیست')
+      && und.includes('نویز است یا حرکتی کوچک') && und.includes('Z')
+      && old.includes(shake) && old.includes('سطح ۱') && !old.includes('این لرزش نیست');
+  })());
+  // The Studio's CV badge: with the live check blind (threshold 45), tip_seen says why - or that the tip IS in view.
+  report('vcalCvBadgeFa: no tip_seen keeps the old words; a tip in view says so with its radius and that this check sees only dark tips; each why code has its own words', (() => {
+    const b = (o) => h.page(`vcalCvBadgeFa(${JSON.stringify(o)})`);
+    const old = 'CV: در جستجوی دایره نوک نازل...';
+    return b({}) === old && b(null) === old && b({ tip_seen: null }) === old && b({ tip_seen: 'x' }) === old
+      && b({ tip_seen: { found: true, r_px: 58.7 } }).includes('شعاع ۵۹ px') && b({ tip_seen: { found: true, r_px: 58.7 } }).includes('فقط نوک تیره‌تر از ۴۵')
+      && b({ tip_seen: { found: true } }).includes('نوک در تصویر هست') && !b({ tip_seen: { found: true } }).includes('شعاع')
+      && b({ tip_seen: { found: false, why: 'saturated' } }).includes('اشباع') && b({ tip_seen: { found: false, why: 'flat' } }).includes('یکنواخت')
+      && b({ tip_seen: { found: false, why: 'touches_edge' } }).includes('لبه') && b({ tip_seen: { found: false, why: 'no_circle' } }).includes('شکل گردی')
+      && ['no_edge', 'not_round', 'contrast', 'ambiguous'].every(w => b({ tip_seen: { found: false, why: w } }).includes('بیرون از فوکوس'))
+      && b({ tip_seen: { found: false, why: '<img src=x>' } }) === old && !b({ tip_seen: { found: true, r_px: '<b>' } }).includes('<b>');
+  })());
   report('a refusal with code run_busy is worded by its code; one without, by translateRefusal', (() => {
     const a = h.page('VISION_FA.refused({ error: "Production run in progress", code: "run_busy" })');
     const b = h.page('VISION_FA.refused({ error: "Target X=1 Y=2 is outside the soft limits" })');

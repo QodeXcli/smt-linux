@@ -907,45 +907,31 @@ def measure_dots_later(img, pitch_px, polarity):
             "n_outliers": det["n_outliers"]}
 
 
-# A tip must stand out of the image: detect_tip alone fits a "tip" to sensor noise on a frame
-# with none in it (measured: r 4.6 px, sharpness 4.7 on an empty 1280x1024 frame, noise 2 DN).
-TIP_MIN_CONTRAST_SIGMA = 8.0    # metal against background, in noise sigmas ...
-TIP_MIN_CONTRAST_DN = 10.0      # ... and in grey levels, for a frame with almost no noise
-
-
-def tip_contrast(img, u, v, r):
-    """(contrast, noise sigma) in grey levels around a circle detect_tip found: the median of the
-    metal just inside the edge (0.75-0.92 r: a ring's metal, not its bore) against the median of
-    the background just outside (1.25-1.6 r), whose MAD gives the noise. (None, None) when a band
-    has fewer than 8 pixels in the frame."""
-    H, W = img.shape
-    R = 1.6 * r + 2.0
-    x0, x1 = max(0, int(math.floor(u - R))), min(W, int(math.ceil(u + R)) + 1)
-    y0, y1 = max(0, int(math.floor(v - R))), min(H, int(math.ceil(v + R)) + 1)
-    if x1 <= x0 or y1 <= y0:
-        return None, None
-    sub = np.asarray(img[y0:y1, x0:x1], dtype=np.float64)
-    yy, xx = np.mgrid[y0:y1, x0:x1]
-    d = np.hypot(xx - u, yy - v) / r
-    inner, outer = sub[(d >= 0.75) & (d <= 0.92)], sub[(d >= 1.25) & (d <= 1.6)]
-    if inner.size < 8 or outer.size < 8:
-        return None, None
-    m_out = float(np.median(outer))
-    return abs(float(np.median(inner)) - m_out), 1.4826 * float(np.median(np.abs(outer - m_out)))
+# A tip must stand out of the image: detect_tip alone used to fit a "tip" to sensor noise on a frame
+# with none in it (measured: r 4.6 px, sharpness 4.7 on an empty 1280x1024 frame, noise 2 DN). The gate
+# lives in vision_core now, where detect_tip applies it to every candidate BEFORE the hole rule; these names
+# stay so that a caller and a test that read them here keep reading the same numbers.
+TIP_MIN_CONTRAST_SIGMA = vcore.TIP_MIN_CONTRAST_SIGMA    # metal against background, in noise sigmas ...
+TIP_MIN_CONTRAST_DN = vcore.TIP_MIN_CONTRAST_DN          # ... and in grey levels, for a frame with almost no noise
+tip_contrast = vcore.tip_contrast
 
 
 def measure_tip(img, near=None, search_px=None, nozzle=1):
-    """One nozzle tip, sub-pixel (vision_core.detect_tip), or tip_not_found - also for a circle
-    that does not stand out of the noise (TIP_MIN_CONTRAST_*: detail why "contrast")."""
+    """One nozzle tip, sub-pixel (vision_core.detect_tip_why), or tip_not_found with detail why = the code
+    detect_tip_why gives (saturated, flat, touches_edge, no_circle, no_edge, not_round, contrast, ambiguous; for
+    contrast also contrast, noise, min - the figures this function always reported - and for the others the
+    numbers that code carries, among them cands: what was seen)."""
     try:
-        t = vcore.detect_tip(img, near, search_px)
+        t, why = vcore.detect_tip_why(img, near, search_px)
     except ValueError:
-        t = None
+        t, why = None, {"code": "bad_near"}
     if t is None:
-        return {"ok": False, "reason": "tip_not_found", "detail": {"n": int(nozzle)}}
+        detail = {"n": int(nozzle), "why": why["code"]}
+        detail.update((k, v) for k, v in why.items() if k != "code")
+        return {"ok": False, "reason": "tip_not_found", "detail": detail}
     c, sigma = tip_contrast(img, t["u"], t["v"], t["r_px"])
     lim = None if sigma is None else max(TIP_MIN_CONTRAST_DN, TIP_MIN_CONTRAST_SIGMA * sigma)
-    if c is None or not c >= lim:
+    if c is None or not c >= lim:       # detect_tip_why has qualified it by the same figures; kept as a backstop
         return {"ok": False, "reason": "tip_not_found",
                 "detail": {"n": int(nozzle), "why": "contrast", "contrast": None if c is None else round(c, 1),
                            "noise": None if sigma is None else round(sigma, 2), "min": None if lim is None else round(lim, 1)}}

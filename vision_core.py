@@ -991,18 +991,147 @@ def _tip_edges(gf, cx, cy, r0, bright, n_rays=180, step=0.25, tip_level=None):
     return np.column_stack([cx + ct * rr, cy + st * rr])[good]
 
 
-def detect_tip(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
-    """The nozzle tip seen from below, sub-pixel.
+# A nozzle tip is a closed, ROUND edge with a STEP across it. detect_tip keeps a coarse candidate only when
+# the circle fitted to its edge points is round - the rms of those points about the circle, as a fraction of its
+# radius, at most TIP_ROUND_REL (never under TIP_ROUND_FLOOR_PX: a small tip's own pixelisation is a few tenths
+# of a px) - and the grey level just inside the circle differs from the one just outside by the contrast gate
+# below. WHY: the coarse stage keeps every circle-like Otsu component, and the old rule then dismissed a
+# candidate lying inside another one's box as "a hole". A big soft ring or arc round the tip (a feature at
+# another depth, a lamp reflection) is such a component; it dismissed the tip and was fitted instead, with edge
+# points taken half from the tip and half from the ring, and the circle moved 15-60 px from frame to frame.
+# The numbers are SIMULATED (scripts/ of the diag-A study), a DECISION and not a measurement of this machine:
+# over 265 true-tip fits roundness was at most 0.021 of the radius at blur sigma 0.8-14 px, and over 180
+# ring-like fits at least 0.020 (median 0.081). Only a qualified candidate may swallow another, only a
+# qualified one may win, and two qualified circles of ONE polarity, one inside the other, are ambiguous: the
+# answer is "ambiguous", not a guess.
+# WARNING detect_tip is image analysis and moves nothing, but sessions that plan Z moves and decide depths (B2, B3's focus
+# sweep) read what it finds, and a wrong or missing tip changes what they do. It is not a safety function. The standing
+# residuals are unchanged: a single-channel E-stop that needs a person; no external device monitoring (EDM); no guard
+# interlock; no controller- or drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge
+# nothing, so a Z height is a belief; the effect of 106r on a Z lift is unproven.
+TIP_ROUND_REL = 0.03
+TIP_ROUND_FLOOR_PX = 0.5
+TIP_MAX_FITS = 8                 # coarse candidates fitted per call, best prior first
+TIP_MIN_CONTRAST_SIGMA = 8.0     # metal against background, in noise sigmas ...
+TIP_MIN_CONTRAST_DN = 10.0       # ... and in grey levels, for a frame with almost no noise
+TIP_FLAT_DN = 10.0               # a window whose blurred grey range is below this (or 8 noise sigmas) has no structure at all
+TIP_SAT_FRAC = 0.5               # a window that is more than half at the sensor's ceiling has no edges left
+TIP_SOFT_REL = 0.2               # an edge wider than this fraction of the radius (and than the floor below) is out of focus
+TIP_SOFT_MIN_PX = 8.0            # ... never under this many px: a sharp edge of a small tip is already a fifth of its radius
+TIP_SHARP_MIN_PX = 4.0           # an edge narrower than this is sharp whatever the radius (a sharp edge is 2-3 px)
 
-    Coarse: Otsu in both polarities; the most circle-like component (bounding-box aspect <= 1.3;
-    NO fill test, so a ring with a dark bore passes) with a radius in r_px_range, not touching
-    the search window. A candidate lying inside another's box is a hole (the bore), not a tip.
-    Fine: 180 radial rays with bilinear sampling, the gradient peak on each with parabolic
-    refinement and then the half-level crossing beside it (_tip_edges), a circle fit with
-    3-sigma rejection; twice, the second time from the first fit's centre.
 
-    Returns {u, v, r_px, edge_rms_px, polarity, sharpness} or None; a non-finite near_px raises
-    ValueError("non_finite_sample").
+def tip_contrast(img, u, v, r):
+    """(contrast, noise sigma) in grey levels around a circle detect_tip found: the median of the
+    metal just inside the edge (0.75-0.92 r: a ring's metal, not its bore) against the median of
+    the background just outside (1.25-1.6 r), whose MAD gives the noise. (None, None) when a band
+    has fewer than 8 pixels in the frame."""
+    H, W = img.shape
+    R = 1.6 * r + 2.0
+    x0, x1 = max(0, int(math.floor(u - R))), min(W, int(math.ceil(u + R)) + 1)
+    y0, y1 = max(0, int(math.floor(v - R))), min(H, int(math.ceil(v + R)) + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None, None
+    sub = np.asarray(img[y0:y1, x0:x1], dtype=np.float64)
+    yy, xx = np.mgrid[y0:y1, x0:x1]
+    d = np.hypot(xx - u, yy - v) / r
+    inner, outer = sub[(d >= 0.75) & (d <= 0.92)], sub[(d >= 1.25) & (d <= 1.6)]
+    if inner.size < 8 or outer.size < 8:
+        return None, None
+    m_out = float(np.median(outer))
+    return abs(float(np.median(inner)) - m_out), 1.4826 * float(np.median(np.abs(outer - m_out)))
+
+
+def _fit_tip(g, c, rmin, rmax):
+    """The fine stage for ONE coarse candidate c: 180 radial rays (_tip_edges) and a circle fit (fit_circle),
+    twice, the second time from the first fit's centre. Returns {cx, cy, r, rms, n_edge} in g's pixels, or
+    None (too few usable rays, a degenerate fit, a radius far outside r_px_range)."""
+    H, W = g.shape
+    pad = int(math.ceil(2.0 * c["r"])) + 10
+    ox, oy = max(0, int(c["cx"]) - pad), max(0, int(c["cy"]) - pad)
+    gf = g[oy:min(H, int(c["cy"]) + pad + 1), ox:min(W, int(c["cx"]) + pad + 1)].astype(np.float64)
+    bright = c["pol"] == "bright"
+    cx, cy, r = c["cx"] - ox, c["cy"] - oy, c["r"]
+    rms, n_edge = None, 0
+    for _ in range(2):
+        pts = _tip_edges(gf, cx, cy, r, bright, tip_level=c["level"])
+        if pts is None:
+            return None
+        try:
+            (cx, cy), r, rms = fit_circle(pts)
+        except ValueError:
+            return None
+        n_edge = len(pts)
+    cx, cy = cx + ox, cy + oy
+    if not (math.isfinite(cx) and math.isfinite(cy)) or r < rmin * 0.5 or r > rmax * 1.5:
+        return None
+    return {"cx": float(cx), "cy": float(cy), "r": float(r), "rms": float(rms), "n_edge": int(n_edge)}
+
+
+def _edge_width(g, cx, cy, r, step=0.5, n_rays=90):
+    """The 10-90 % width (px) of a tip's edge: the mean radial profile over n_rays rays about the fitted circle,
+    from 0.4 r to 1.6 r, between its inner and its outer plateau. A sharp edge reads 2-3 px; an edge blurred by
+    sigma px would be 2.56 sigma, and this reads 0.8-0.9 of that (simulated: 2.05 px at sigma 0.8, 4.4 at 2,
+    10.7 at 5, 29.7 at 14 - a profile that never reaches its plateaus within 0.4-1.6 r under-reads). It is an
+    ORDER measure for "soft or not", not a calibrated blur. None when the profile holds no clean step."""
+    radii = np.arange(max(1.0, 0.4 * r), 1.6 * r, step)
+    n = len(radii)
+    if n < 12:
+        return None
+    th = np.arange(n_rays) * (2.0 * math.pi / n_rays)
+    P = _bilinear(g.astype(np.float64), cx + np.cos(th)[:, None] * radii[None, :],
+                  cy + np.sin(th)[:, None] * radii[None, :]).mean(axis=0)
+    m = max(2, n // 8)
+    a, b = float(np.median(P[:m])), float(np.median(P[-m:]))
+    if abs(b - a) < 4.0:
+        return None
+    q = (P - a) / (b - a)
+    k = int(np.argmax(np.abs(np.gradient(q))))
+    lo = k
+    while lo > 0 and q[lo] > 0.1:
+        lo -= 1
+    hi = k
+    while hi < n - 1 and q[hi] < 0.9:
+        hi += 1
+    if q[lo] > 0.1 or q[hi] < 0.9:
+        return None
+    r10 = radii[lo] + step * (0.1 - q[lo]) / max(q[lo + 1] - q[lo], 1e-9)
+    r90 = radii[hi - 1] + step * (0.9 - q[hi - 1]) / max(q[hi] - q[hi - 1], 1e-9)
+    w = float(r90 - r10)
+    return w if w > 0.0 else None
+
+
+def _box_in(b, a):
+    """True when box a lies inside box b (equal boxes: only the larger radius contains)."""
+    return (b["box"][0] <= a["box"][0] and b["box"][1] <= a["box"][1] and b["box"][2] >= a["box"][2]
+            and b["box"][3] >= a["box"][3] and (b["box"] != a["box"] or b["r"] > a["r"]))
+
+
+def detect_tip_why(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
+    """The nozzle tip seen from below, sub-pixel, and WHY not when it is not found: (tip, why).
+
+    tip is detect_tip's dict or None; why is {"code": ..., ...} of plain numbers, machine readable. code:
+      ok            found. n_cands, n_ok (candidates that qualified), edge_w_px (10-90 % width of the edge,
+                    None without a clean step), soft (that width >= max(TIP_SOFT_REL * r_px, TIP_SOFT_MIN_PX): out of focus)
+      saturated     no circle, and more than TIP_SAT_FRAC of the window is at 253 or above
+      flat          no tip, and the blurred window's grey range is under TIP_FLAT_DN (or 8 noise sigmas): nothing in
+                    it could pass the contrast gate - no tip in view, or the lamp is off
+      touches_edge  no circle, and what there is of one touches the edge of the window or of the frame
+      no_circle     no circle-like component of a plausible size
+      no_edge       components exist but no usable edge on any of them (too soft, or no step)
+      not_round     components exist but the edge of none is round (a ring, an arc, a blob); best = the roundest
+      contrast      a round edge exists but no step across it: contrast, noise, min as measure_tip reports them
+      ambiguous     two qualified circles of one polarity, one inside the other (a tip and a ring round it):
+                    r_in, r_out. Which is the tip is not decided here.
+    cands lists what was fitted (pol, box, r, rel, contrast, ok) so a reader can see what the detector saw.
+
+    Coarse: Otsu in both polarities; circle-like components (bounding-box aspect <= 1.3; NO fill test, so a ring
+    with a dark bore passes) with a radius in r_px_range, not touching the search window. Fine: each of the best
+    TIP_MAX_FITS by prior (round, near `near_px`) is fitted - 180 radial rays with bilinear sampling, the gradient
+    peak on each, parabolic refinement, then the half-level crossing beside it (_tip_edges), a circle fit with
+    3-sigma rejection, twice - and QUALIFIES when its edge is round (TIP_ROUND_REL) and has a step across it
+    (tip_contrast against TIP_MIN_CONTRAST_*). Of the qualified, a candidate lying inside another's box is a
+    hole (the bore), not a tip. A non-finite near_px raises ValueError("non_finite_sample").
     """
     g = _as_u8(gray)
     H, W = g.shape
@@ -1017,10 +1146,11 @@ def detect_tip(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
     sub = g[ya:yb, xa:xb]
     sh, sw = sub.shape
     if sh < 8 or sw < 8:
-        return None
+        return None, {"code": "no_circle", "n_cands": 0, "w": int(sw), "h": int(sh)}
     blur = cv2.GaussianBlur(sub, (5, 5), 0)
     rmin, rmax = float(r_px_range[0]), float(r_px_range[1])
     cands = []
+    n_border = 0
     for pol in ("bright", "dark"):
         flag = cv2.THRESH_BINARY if pol == "bright" else cv2.THRESH_BINARY_INV
         _, th = cv2.threshold(blur, 0, 255, flag | cv2.THRESH_OTSU)
@@ -1029,6 +1159,8 @@ def detect_tip(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
             bx, by = int(st[k, cv2.CC_STAT_LEFT]), int(st[k, cv2.CC_STAT_TOP])
             bw, bh = int(st[k, cv2.CC_STAT_WIDTH]), int(st[k, cv2.CC_STAT_HEIGHT])
             if bx <= 0 or by <= 0 or bx + bw >= sw or by + bh >= sh:
+                if int(st[k, cv2.CC_STAT_AREA]) >= 30:
+                    n_border += 1
                 continue
             r_eq = (bw + bh) / 4.0
             if r_eq < rmin or r_eq > rmax:
@@ -1041,44 +1173,82 @@ def detect_tip(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
             level = float(np.median(sub[by:by + bh, bx:bx + bw][lab[by:by + bh, bx:bx + bw] == k]))
             cands.append({"pol": pol, "box": (bx, by, bx + bw, by + bh), "r": r_eq, "asp": asp, "level": level,
                           "cx": xa + bx + (bw - 1) / 2.0, "cy": ya + by + (bh - 1) / 2.0})
-    outer = []
-    for a in cands:
-        inside = False
-        for b in cands:
-            if b is a:
-                continue
-            if (b["box"][0] <= a["box"][0] and b["box"][1] <= a["box"][1] and b["box"][2] >= a["box"][2]
-                    and b["box"][3] >= a["box"][3] and (b["box"] != a["box"] or b["r"] > a["r"])):
-                inside = True
-                break
-        if not inside:
-            outer.append(a)
-    if not outer:
-        return None
+    why = {"code": "no_circle", "n_cands": len(cands), "n_border": n_border}
+
+    def no_structure():
+        """saturated | flat when the window itself explains the failure (and the numbers), else None. flat: the blurred
+        window's grey range (its 0.005-99.995 % span, so a hot pixel or two do not count and a 7 px tip still does) is
+        under the contrast gate's own limit - nothing in it could pass that gate."""
+        sat = float((sub >= 253).mean())
+        lo_g, hi_g = (float(t) for t in np.percentile(blur, (0.005, 99.995)))
+        why.update(sat_frac=round(sat, 3), range_dn=round(hi_g - lo_g, 1))
+        if sat >= TIP_SAT_FRAC:
+            return "saturated"
+        return "flat" if hi_g - lo_g < max(TIP_FLAT_DN, TIP_MIN_CONTRAST_SIGMA * _noise_sigma(sub)) else None
+
+    if not cands:
+        why["code"] = no_structure() or ("touches_edge" if n_border else "no_circle")
+        return None, why
     scale = float(search_px) if search_px is not None else float(max(W, H))
-    best = min(outer, key=lambda t: abs(t["asp"] - 1.0) + 0.5 * math.hypot(t["cx"] - near[0], t["cy"] - near[1]) / scale)
-    # Only the window the rays can reach goes to float64 (twice the coarse radius plus a margin),
-    # not the whole frame: 10 MB per call on the bottom camera's frame, 50 MB on the top one's.
-    pad = int(math.ceil(2.0 * best["r"])) + 10
-    ox, oy = max(0, int(best["cx"]) - pad), max(0, int(best["cy"]) - pad)
-    gf = g[oy:min(H, int(best["cy"]) + pad + 1), ox:min(W, int(best["cx"]) + pad + 1)].astype(np.float64)
-    bright = best["pol"] == "bright"
-    cx, cy, r = best["cx"] - ox, best["cy"] - oy, best["r"]
-    rms = None
-    for _ in range(2):
-        pts = _tip_edges(gf, cx, cy, r, bright, tip_level=best["level"])
-        if pts is None:
-            return None
-        try:
-            (cx, cy), r, rms = fit_circle(pts)
-        except ValueError:
-            return None
-    cx, cy = cx + ox, cy + oy
-    if not (math.isfinite(cx) and math.isfinite(cy)) or r < rmin * 0.5 or r > rmax * 1.5:
-        return None
+
+    def prior(t):
+        return abs(t["asp"] - 1.0) + 0.5 * math.hypot(t["cx"] - near[0], t["cy"] - near[1]) / scale
+
+    ok, seen, worst = [], [], {}
+    for c in sorted(cands, key=prior)[:TIP_MAX_FITS]:
+        f = _fit_tip(g, c, rmin, rmax)
+        if f is None:
+            continue
+        rel = f["rms"] / f["r"]
+        con, noise = tip_contrast(g, f["cx"], f["cy"], f["r"])
+        lim = None if noise is None else max(TIP_MIN_CONTRAST_DN, TIP_MIN_CONTRAST_SIGMA * noise)
+        rnd = f["rms"] <= max(TIP_ROUND_FLOOR_PX, TIP_ROUND_REL * f["r"])
+        step = con is not None and lim is not None and con >= lim
+        seen.append({"pol": c["pol"], "box": list(c["box"]), "r": round(f["r"], 1), "rel": round(rel, 3),
+                     "contrast": None if con is None else round(con, 1), "ok": bool(rnd and step)})
+        if rnd and step:
+            ok.append((c, f))
+        elif rnd:
+            worst["contrast"] = {"contrast": None if con is None else round(con, 1),
+                                 "noise": None if noise is None else round(noise, 2), "min": None if lim is None else round(lim, 1)}
+    why["cands"] = seen
+    if not ok:
+        # Lamp off, a washed-out field or a pure-noise frame fill the coarse stage with specks: the window's own
+        # grey range says so before any fit's roundness does (and the specks are not worth listing).
+        why["code"] = no_structure() or ("no_edge" if not seen else "contrast" if "contrast" in worst else "not_round")
+        if why["code"] in ("flat", "saturated"):
+            del why["cands"]
+        if why["code"] == "contrast":
+            why.update(worst["contrast"])
+        elif why["code"] == "not_round":
+            why["best"] = min(seen, key=lambda t: t["rel"])
+        return None, why
+    outer = [(a, fa) for a, fa in ok if not any(b is not a and _box_in(b, a) for b, _ in ok)]
+    c, f = min(outer, key=lambda t: prior(t[0]))
+    for n, fn in ok:
+        # A qualified circle of the winner's own polarity inside it, with no qualified circle of the other polarity
+        # between them, is a second reading (a tip inside a ring), not a hole: refuse to choose.
+        if n is c or not _box_in(c, n) or n["pol"] != c["pol"]:
+            continue
+        if any(m is not n and m is not c and _box_in(c, m) and _box_in(m, n) and m["pol"] != c["pol"] for m, _ in ok):
+            continue
+        why.update(code="ambiguous", r_in=round(fn["r"], 1), r_out=round(f["r"], 1))
+        return None, why
+    cx, cy, r = f["cx"], f["cy"], f["r"]
     pad = int(math.ceil(r)) + 4
-    return {"u": float(cx), "v": float(cy), "r_px": float(r), "edge_rms_px": float(rms),
-            "polarity": best["pol"], "sharpness": sharpness(g, (cx - pad, cy - pad, cx + pad + 1, cy + pad + 1))}
+    w = _edge_width(g, cx, cy, r)
+    tip = {"u": cx, "v": cy, "r_px": r, "edge_rms_px": f["rms"], "polarity": c["pol"],
+           "sharpness": sharpness(g, (cx - pad, cy - pad, cx + pad + 1, cy + pad + 1)),
+           "n_edge": f["n_edge"], "edge_w_px": w, "soft": bool(w is not None and w >= max(TIP_SOFT_REL * r, TIP_SOFT_MIN_PX))}
+    why.update(code="ok", n_ok=len(ok), edge_w_px=None if w is None else round(w, 2), soft=tip["soft"])
+    return tip, why
+
+
+def detect_tip(gray, near_px=None, search_px=None, r_px_range=(3, 300)):
+    """The nozzle tip seen from below, sub-pixel: detect_tip_why's first answer. Returns {u, v, r_px,
+    edge_rms_px, polarity, sharpness, n_edge, edge_w_px, soft} or None; a non-finite near_px raises
+    ValueError("non_finite_sample"). Callers that must say WHY a frame has no tip use detect_tip_why."""
+    return detect_tip_why(gray, near_px, search_px, r_px_range)[0]
 
 
 def fit_tip_grid(g_list, px_list):
@@ -1680,6 +1850,55 @@ def settle(values, tol):
     mean = V.mean(axis=0)
     mean = float(mean[0]) if mean.size == 1 else mean
     return mean, spread, spread <= float(tol)
+
+
+# settle_cause: tip results of one attempt whose circles differ in radius by more than this fraction of it
+# (or in polarity) came from different candidates, not from one tip that moved. A DECISION; simulated tips
+# of one scene varied by under 0.03 between frames at blur sigma up to 14 px, a tip against its bore by 0.7.
+TIP_FLIP_DR = 0.1
+# One thing seen steadily whose edge is sharp (narrower than max(TIP_SHARP_REL * r, TIP_SHARP_MIN_PX)) is not moved
+# past the settle tolerance by sensor noise alone: a spread then is a movement. A DECISION; in the simulation
+# (noise 2 DN, 3 frames, +-0.05 px of jitter, r 59 px) 0 of 40 triples at an edge 0.04 r wide and 0 of 40 at 0.11 r
+# were unsettled with nothing moving, 12 of 40 at 0.18 r and 34 of 40 at 0.28 r.
+TIP_SHARP_REL = 0.5 * TIP_SOFT_REL
+
+
+def settle_cause(res):
+    """Why tip results that should agree do not, from the results alone: None when they are not tip results
+    (no u, v and r_px), else {"cause", "dr_rel", "soft_rel", "frames"}.
+      candidate  the circles differ in radius by more than TIP_FLIP_DR, or in polarity, or one fit is not round:
+                 the detector took different things for the tip in different frames. Nothing vibrates.
+      soft_edge  one thing, steadily, but its edge is wider than detect_tip_why's `soft` bound: out of focus, so
+                 sensor noise alone moves the centre by more than the settle tolerance. Whether anything ALSO
+                 moves cannot be told on such an edge; focus first.
+      moving     one thing, a sharp edge, and still a spread: the tip (or the camera) moved between the frames.
+      undecided  one thing, an edge between the two (or none measurable): noise alone may account for it.
+    soft_rel: the mean edge width over the mean radius. frames: u, v, r_px, edge_rms_px, polarity and edge_w_px
+    of each result, in order."""
+    if not res or any(not isinstance(r, dict) or "u" not in r or "v" not in r or "r_px" not in r for r in res):
+        return None
+    rs = [float(r["r_px"]) for r in res]
+    rmean = sum(rs) / len(rs)
+    d_r = (max(rs) - min(rs)) / rmean if rmean > 0 else float("inf")
+    pols = {r.get("polarity") for r in res}
+    not_round = any(float(r.get("edge_rms_px", 0.0)) > max(TIP_ROUND_FLOOR_PX, TIP_ROUND_REL * float(r["r_px"])) for r in res)
+    widths = [float(r["edge_w_px"]) for r in res if r.get("edge_w_px") is not None]
+    w = sum(widths) / len(widths) if widths else None
+    if d_r > TIP_FLIP_DR or len(pols) > 1 or not_round:
+        cause = "candidate"
+    elif w is None:
+        cause = "undecided"
+    elif w >= max(TIP_SOFT_REL * rmean, TIP_SOFT_MIN_PX):
+        cause = "soft_edge"
+    elif w < max(TIP_SHARP_REL * rmean, TIP_SHARP_MIN_PX):
+        cause = "moving"
+    else:
+        cause = "undecided"
+    return {"cause": cause, "dr_rel": round(d_r, 3),
+            "soft_rel": None if w is None or rmean <= 0 else round(w / rmean, 3),
+            "frames": [{"u": round(float(r["u"]), 2), "v": round(float(r["v"]), 2), "r_px": round(float(r["r_px"]), 2),
+                        "edge_rms_px": round(float(r.get("edge_rms_px", 0.0)), 3), "polarity": r.get("polarity"),
+                        "edge_w_px": None if r.get("edge_w_px") is None else round(float(r["edge_w_px"]), 2)} for r in res]}
 
 
 def _plain(o):

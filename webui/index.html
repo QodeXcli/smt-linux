@@ -1237,6 +1237,9 @@
          The camera service (camera_service.py, vision_session.py) PLANS each run and measures; this
          page executes the plan (vcalRun, in the script between the VCAL markers) through this
          server, one op at a time, after one confirm that states the whole envelope.
+         Block 2-a (the automatic focus of one nozzle's tip) moves one Z lift, and only that one, up
+         to 2 mm above and down to 0.5 mm below the depth the operator set by hand, a step at a time;
+         it is a report (nothing is stored) and every depth in it is a commanded belief.
          ⚠ None of this is a safety function. The standing residuals hold for every move a plan
          makes: a single-channel E-stop that needs a person; no external device monitoring (EDM);
          no guard interlock; no controller- or drive-enforced travel limit (the soft limits live
@@ -1279,12 +1282,34 @@
             <div class="warn-note">⚠ مرحله‌ی ۱ گانتری را حدود ۳۰ بار تا یک‌سوم اندازه‌ی صفحه (حداکثر ±۱۶ mm) از نقطه‌ی شروع حرکت می‌دهد؛ نازل‌ها بالا می‌مانند و نازلی که طبق فرمان‌ها پایین است، پیش از اولین حرکت بالا برده می‌شود. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است. بار اول با سرعت سطح ۱ و دست روی E-Stop.</div>
             <div class="note" id="vcalB1Out" style="white-space:pre-line">—</div>
           </div>
+          <!-- Block 2-a: the automatic focus of one nozzle's tip (kind 'focus'). It runs BEFORE block 2 and needs none of what block 2
+               makes: no bottom map, no offset, no gantry move, no part. It moves one nozzle's Z only, through a window around the
+               depth the operator set by hand, and leaves it at the sharpest depth. The numbers behind it are SIMULATED: no frame of
+               this machine has been scored. ⚠ The standing residuals hold: a single-channel E-stop that needs a person; no external
+               device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+               undetected; the vendor boards acknowledge nothing, so every Z height is a belief, commanded and never measured; no
+               software stop is proven to reach the head board's Z lifts (106r's effect on a Z lift is unproven). -->
+          <div class="sub" id="vcalFocusBlock">
+            <span class="sub-title">۲-الف) فوکوس خودکار نوک نازل</span>
+            <span class="note">نازل را با جوگ روی دوربین پایین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تقریباً دیده شود. این برنامه فقط Z همان یک نازل را کمی بالا و پایین می‌برد و با دوربین پایین تیزترین عمق را پیدا می‌کند، بی‌آن‌که نوک را پیدا کند؛ نازل را همان‌جا می‌گذارد و بعد خودش «🔍 نوک دیده می‌شود؟» را می‌زند. گانتری و R حرکت نمی‌کنند و نقشه‌ی دوربین پایین لازم نیست. برای دیدن زنده‌ی امتیاز با بالا و پایین کردن Z، دکمه‌ی «پایش تیزی» در کادر ۲ (پایین‌تر) است.</span>
+            <div class="row">
+              <label class="field"><span class="fl">نازل</span><select id="vcalFocusNoz" class="fi" style="width:90px" onchange="vcalFocusRender()"><option value="1" selected>۱</option></select><span class="note" id="vcalFocusNozNote">نازلی که با دست روی دوربین پایین گذاشته‌اید؛ عمقی که برایش تنظیم کرده‌اید مرجع بازه است.</span></label>
+            </div>
+            <div class="toolbar">
+              <button data-motion data-vcal-run class="btn btn-primary" onclick="vcalFocus()">فوکوس خودکار نوک (<span id="vcalFocusEnv">تا ۲ mm بالاتر و ۰٫۵ mm پایین‌تر از عمق شما</span>)</button>
+            </div>
+            <div class="warn-note">⚠ فوکوس خودکار گانتری و R را حرکت نمی‌دهد و از Z ها فقط Z یک نازل را می‌برد: اول به بالا (تا ۲ mm بالاتر از عمقی که خودتان تنظیم کرده‌اید، ولی نه بالاتر از ۰٫۲۵ mm زیر خانه)، بعد گام‌به‌گام ۰٫۲۵ mm پایین‌تر، حداکثر ۰٫۵ mm پایین‌تر از عمق شما و در هیچ فرمانی بیش از ۱ mm پایین‌تر از آن (و هرگز از حداکثر عمق Z سرور هم بیشتر)؛ بعد از دو افت پشت‌سرهم امتیاز یا در ته بازه می‌ایستد و یک بار به بالا تا تیزترین عمق برمی‌گردد. این حدها تصمیم‌اند، نه اندازه‌گیری: هیچ‌کس اندازه نگرفته که نوک چقدر زیر عمق فوکوس به پنجره‌ی دوربین پایین می‌رسد. نازل‌های دیگری که طبق فرمان‌ها پایین‌اند اول بالا برده می‌شوند. اگر همه‌ی عمق‌ها اسکن شود و فوکوس پیدا نشود، نازل به عمق خودتان برمی‌گردد؛ ولی اگر وسط کار چیزی رد شود (فریم‌های یک عمق به هم نخواندند، تصویر تازه نرسید، گانتری جایش را عوض کرد، فرمانی رد شد یا بی‌جواب ماند، سرویس دوربین قطع شد) یا STOP یا لغو بزنید، فرمان بازگرداندن فرستاده نمی‌شود و نازل همان‌جایی می‌ماند که آخرین فرمان فرستاده‌شده گذاشت، تا ۰٫۵ mm پایین‌تر از عمق شما؛ اجرای بعدی همان‌جا را «عمق شما» می‌گیرد. بردها دریافت فرمان را تأیید نمی‌کنند: اگر همان فرمان اولِ بالا (تا ۲ mm) به برد نرسد، همه‌ی عمق‌های واقعی تا همان‌قدر پایین‌تر از عددها می‌شوند، یعنی تا ۲٫۵ mm پایین‌تر از عمق شما. E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردهای هد و گانتری دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است. بار اول با سرعت سطح ۱ و دست روی E-Stop؛ منحنی را بخوانید و فقط به عدد قله اعتماد نکنید.</div>
+            <div class="stats" id="vcalFocusStats"></div>
+            <div id="vcalFocusCurve"></div>
+            <div class="note" id="vcalFocusOut" style="white-space:pre-line">—</div>
+            <div class="note" id="vcalFocusTipOut" style="white-space:pre-line"></div>
+          </div>
           <div class="sub" id="vcalB2">
             <span class="sub-title">۲) نقشه‌ی دوربین پایین با نوک نازل ۱</span>
             <span class="note">نازل ۱ را با جوگ روی دوربین پایین ببرید و با دکمه‌های Z (زبانه‌ی «هد و نازل‌ها») تا جایی پایین بیاورید که نوکش تیز دیده شود؛ از کنار نگاه کنید. این برنامه نازل را پایین نمی‌برد و R را نمی‌چرخاند.</span>
             <div class="row">
               <label class="field"><span class="fl">نیم‌دامنه‌ی شبکه (mm)</span><input id="vcalHalf" type="number" min="0.1" max="5" step="0.1" value="2" class="fi num" style="width:70px" oninput="vcalB2Envelope()"><span class="note">بیشترین جابه‌جایی نوک از نقطه‌ی شروع؛ اگر میدان دید کوچک باشد خودکار کمتر می‌شود.</span></label>
-              <div class="field"><span class="fl">پایش تیزی</span><button class="btn tgl" id="vcalSharpLive" aria-pressed="false" onclick="vcalSharpToggle()">پایش تیزی: خاموش</button><span class="note">هر ۰٫۷ ثانیه تیزی نوک را نشان می‌دهد تا عمق فوکوس را با دکمه‌های Z پیدا کنید.</span></div>
+              <div class="field"><span class="fl">پایش تیزی</span><button class="btn tgl" id="vcalSharpLive" aria-pressed="false" onclick="vcalSharpToggle()">پایش تیزی: خاموش</button><span class="note">تقریباً هر ثانیه امتیاز تیزی تصویر دوربین پایین را با بیشترین مقدار این پایش نشان می‌دهد، بدون نیاز به دیده شدن نوک؛ نازل را با دکمه‌های Z آرام بالا و پایین ببرید تا عدد به بیشترین برسد. خاموش و روشن کردن پایش بیشترین مقدار را از نو شروع می‌کند. امتیاز در ۱۰۰۰۰ ضرب شده و فقط نسبت به خودش معنی دارد.</span></div>
             </div>
             <div class="note" id="vcalSharpOut"></div>
             <div class="toolbar">
@@ -2628,7 +2653,8 @@ function setTab(name) {
   if (name === 'motion') drawRadar();
   if (name === 'placement') drawPCB();
   if (name === 'alignment') drawProtractor();
-  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalPartRender(); }
+  if (name === 'calib') { loadCalibrationData(); if (!VCAL.busy) vcalLoadActive(); vcalB3Render(); vcalFocusRender(); vcalPartRender(); }
+  if (name !== 'calib') vcalSharpReset();
   if (name === 'evidence') journalViewShown();   // the records hub's current view (journal step 9)
   if (name === 'runner') { updateProgress(); loadProductionStats(); prdReadModes(); }
   if (name === 'feeders') fdhShown();   // the feeders and heights card (production-cycle plan step 16): reads on opening, no poller
@@ -3835,6 +3861,8 @@ const VCAL = {
   log: [], progress: '', askHtml: '',
   view: null,           // the canvas picture: {sx, sy, h, planned, measured, current, failed}
   sharpOn: false, sharpTimer: null, sharpBusy: false, checkBusy: false,
+  sharpMax: null,       // the monitor's running maximum of the focus score since it was switched on (a score is only comparable within one session)
+  focusLeft: null,      // {nozzle, z, zRef}: the last automatic focus ended in the middle and left the nozzle at z (a belief), not at the depth the operator set; in memory only
   b3Ticks: new Set([1, 3, 4, 6]),   // block 3's ticked nozzles (plan0201 section 6's default)
   offsetsBusy: false,   // «ثبت آفست‌ها در فایل نازل‌ها» in flight: one write at a time
   partPkg: '0201',      // block 4's package (its seg control)
@@ -3853,6 +3881,22 @@ const VCAL_MOTION = ['moveto', 'z', 'r'];
 const VCAL_AXES_STEPS = 800;          // R steps per turn: 7 turns and back by 7 x 800 (net 0)
 const VCAL_AXES_RECENTRE_MM = 2.0;    // how far, per axis, the later stations may follow nozzle 1's measured axis
 const VCAL_WAIT_BASE_MS = 300;        // vision_session.WAIT_BASE_MS: the fixed part of every Z wait
+// Block 2-a (kind 'focus': the automatic focus of one nozzle's tip). The page asks for, confirms and re-checks these; a session that
+// answers otherwise is refused. They are the existing decisions of block 3 (vision_session.AXES_WINDOW_UP_MAX_MM, AXES_WINDOW_DOWN_MAX_MM,
+// AXES_SWEEP_STEP_MM), not measurements: nobody has measured how far below the focus depth the tip meets the bottom camera's window.
+// ⚠ They bound a command; they do not make it safe: a single-channel E-stop that needs a person; no external device monitoring (EDM);
+// no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+// nothing, so every depth is a belief; the effect of 106r on a Z lift is unproven.
+const VCAL_FOCUS_WINDOW_MM = [-2.0, 0.5];   // the window relative to the depth the operator set by hand (+ is deeper): up to 2.0 mm above, 0.5 mm below
+const VCAL_FOCUS_UP_MAX_MM = 2.0;           // the highest the window may reach above that depth (vision_session.AXES_WINDOW_UP_MAX_MM)
+const VCAL_FOCUS_DOWN_MAX_MM = 1.0;         // the deepest it may reach below it (AXES_WINDOW_DOWN_MAX_MM)
+const VCAL_FOCUS_STEP_MM = 0.25;            // one depth to the next (AXES_SWEEP_STEP_MM)
+const VCAL_FOCUS_MIN_ROOM_MM = 0.5;         // two steps of room above the depth that stay below home, or the window is too short
+const VCAL_FOCUS_FRAMES = 3;                // fresh frames per depth: the score of a depth is their median
+const VCAL_SHARP_FRAMES = 3;                // the monitor's frames per look (GET /api/v2/focus)
+// The limits vision_core judges a scan by, restated for the texts only (the judging is the camera service's; scripts/test_vcal_page.mjs
+// compares them with vision_core.py). Decisions of vision_core, not measurements.
+const VCAL_FOCUS_LIM = { prom_rel: 1.15, prom_k: 8, flat_k: 10, sat_max: 0.995, drift_max: 0.15, jitter_max: 0.5, mean_min: 8 };
 const VCAL_UI = {
   plate: { out: 'vcalB1Out', canvas: 'vcalB1Canvas', title: 'کالیبراسیون صفحه (مرحله‌ی ۱)' },
   tipgrid: { out: 'vcalB2Out', canvas: 'vcalB2Canvas', title: 'نقشه‌ی دوربین پایین (مرحله‌ی ۲)' },
@@ -3860,9 +3904,11 @@ const VCAL_UI = {
   part: { out: 'vcalAOut', canvas: null, title: 'بررسی قطعه روی نازل (بلوک ۴)' },
   part_verify: { out: 'vcalAOut', canvas: null, title: 'چرخش و آزمون XY قطعه (بلوک ۴)' },
   part_turns: { out: 'vcalROut', canvas: null, title: 'آزمون R با قطعه (بلوک R)' },
+  focus: { out: 'vcalFocusOut', canvas: null, table: 'vcalFocusStats', curve: 'vcalFocusCurve', title: 'فوکوس خودکار نوک نازل (مرحله‌ی ۲-الف)' },
+  focus_tip: { out: 'vcalFocusTipOut', canvas: null },   // the tip check that follows a successful focus
 };
 // The run kinds in the log lines (logAction).
-const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها', part: 'قطعه روی نازل', part_turns: 'آزمون R', part_verify: 'چرخش و XY قطعه' };
+const VCAL_KIND_FA = { plate: 'صفحه', tipgrid: 'دوربین پایین', axes: 'محور نازل‌ها', part: 'قطعه روی نازل', part_turns: 'آزمون R', part_verify: 'چرخش و XY قطعه', focus: 'فوکوس نوک' };
 // The record kinds of the history, in Persian (the summary tiles' names).
 const VCAL_HIST_KIND_FA = { top_plate: 'دوربین بالا و گانتری', bottom_map: 'دوربین پایین', nozzle_axes: 'محور نازل‌ها', r_cal: 'چرخش R' };
 const VCAL_BRIDGE = {
@@ -3984,10 +4030,12 @@ function vcalN(v, nd = 0, signed = false) {
   return s === null ? 'نامعلوم' : `<span class="num">${esc(s)}</span>`;
 }
 // HTML: a value from an answer, escaped, or «نامعلوم».
-function vcalS(v) { return (v === null || v === undefined || v === '') ? 'نامعلوم' : esc(String(v)); }
+// An object, an array or a number that is not finite is not a value to print («[object Object]», «Infinity»): it reads «نامعلوم» too.
+function vcalS(v) { return (v === null || v === undefined || v === '' || typeof v === 'object' || (typeof v === 'number' && !Number.isFinite(v))) ? 'نامعلوم' : esc(String(v)); }
 function vcalCam(c) {
   const m = { top: CAM_FA.top, upper: CAM_FA.top, bottom: CAM_FA.bottom, lower: CAM_FA.bottom };
-  return m[c] || vcalS(c);
+  // Only the machine's two cameras have names; anything else an answer carries is not a camera and is not printed.
+  return (typeof c === 'string' && Object.prototype.hasOwnProperty.call(m, c)) ? m[c] : 'نامعلوم';
 }
 const vcalPct = v => (vcalNum(v) === null ? null : 100 * v);
 // A bound as written: no decimals for a whole number, else as many as it has (up to three).
@@ -4013,6 +4061,70 @@ function vcalRound(x, nd) {
 // d: the answer's detail (any field may be missing or null: «نامعلوم»); ctx: 'ask' for an ask step,
 // 'mid' for a re-plan during the run, 'check' for a 🔍 check that moves nothing.
 const VCAL_SEC = v => (vcalNum(v) === null ? 'نامعلوم' : `${vcalN(v, 1)} ثانیه`);
+// --- The words of block 2-a (the automatic focus of one nozzle's tip) ------------------------------------------
+// A score is the dimensionless V of vision_core.focus_stats: it means something only against the other scores of the same run, so it is
+// shown multiplied by 10000 and never against a fixed number. A depth is mm below home as a COMMANDED belief (the head board acknowledges
+// nothing). Every figure below comes from the detail the camera service gave (any of it may be missing: «نامعلوم») or, for a verdict, from
+// the result of the finish (fx.result); none is a service string printed as markup.
+// Decimals by size (a score near the noise floor is tiny): 0 from 100, 2 from 1, 4 from 0.01, else 6.
+const vcalScNd = a => (a >= 100 ? 0 : a >= 1 ? 2 : a >= 0.01 ? 4 : 6);
+const vcalSc = v => (vcalNum(v) === null ? 'نامعلوم' : vcalN(v * 1e4, vcalScNd(Math.abs(v * 1e4))));
+const vcalMm = (v, nd = 2) => (vcalNum(v) === null ? 'نامعلوم' : `${vcalN(v, nd)} mm`);
+// The first finite number d holds under one of the keys, else null.
+function vcalPick(d, keys) {
+  for (const k of keys) { const x = d && typeof d === 'object' ? vcalNum(d[k]) : null; if (x !== null) return x; }
+  return null;
+}
+// The nozzle a focus text speaks of: the detail's, else the run's.
+function vcalFocusNozzle(d, fx) {
+  const n = vcalPick(d, ['nozzle', 'n']);
+  return n !== null ? n : (fx ? vcalNum(fx.nozzle) : null);
+}
+// The figures of a finished scan, from the result's series (any entry may be missing or not a number). b is the index of the best score.
+function vcalFocusFig(fx) {
+  const r = (fx && fx.result && typeof fx.result === 'object') ? fx.result : {};
+  const arr = k => (Array.isArray(r[k]) ? r[k] : []);
+  const sc = arr('scores'), sg = arr('sigmas'), st = arr('sats');
+  let b = -1;
+  sc.forEach((v, i) => { if (vcalNum(v) !== null && (b < 0 || v > sc[b])) b = i; });
+  const fin = a => a.map(vcalNum).filter(x => x !== null);
+  const at = (a, i) => (i >= 0 && i < a.length ? vcalNum(a[i]) : null);
+  const S = fin(sc), G = fin(sg);
+  return {
+    n: S.length, max: b >= 0 ? sc[b] : null, min: S.length ? Math.min(...S) : null, first: at(sc, 0), sigMax: G.length ? Math.max(...G) : null,
+    sigFirst: at(sg, 0), sigBest: at(sg, b), satBest: at(st, b), bestIdx: b,
+    // The two brightness figures are the service's (vision_core.focus_mean_drift: the trend; focus_mean_jitter: the scatter round it). The page does
+    // not rebuild them from the means: a max-minus-min of the means is the statistic the service replaced, and a number made to look like theirs.
+    drift: vcalNum(r.mean_drift_rel), jitter: vcalNum(r.mean_jitter_rel),
+    verify: (r.verify && typeof r.verify === 'object') ? r.verify : {},
+    win: Array.isArray(r.window_abs_mm) ? r.window_abs_mm : [],
+  };
+}
+// Where the nozzle is after a focus run or a stop in it, as the COMMANDED belief it is: the last depth this page sent (fx.z), not a reading.
+// A Z command whose answer is missing (fx.sending) may or may not have been taken by the lift, and the sentence says so.
+function vcalFocusWhere(fx) {
+  if (!fx || typeof fx !== 'object') return '';
+  const N = vcalN(fx.nozzle);
+  const mm = z => `${vcalN(z, 2)} میلی‌متر`;
+  // The depth the operator set, and how far from it the nozzle is believed to be (said in every branch that has both).
+  const ref = fx.restored !== true && vcalNum(fx.zRef) !== null
+    ? (vcalNum(fx.z) === null || vcalNum(fx.sending) !== null
+      ? ` عمقی که خودتان تنظیم کرده بودید ${mm(fx.zRef)} بود.`
+      : Math.abs(fx.z - fx.zRef) <= VCAL_ENV_TOL_MM + 1e-9
+        ? ` همان عمقی است که خودتان تنظیم کرده بودید (${mm(fx.zRef)}).`
+        : ` عمقی که خودتان تنظیم کرده بودید ${mm(fx.zRef)} بود؛ نازل ${mm(Math.abs(fx.z - fx.zRef))} ${fx.z > fx.zRef ? 'پایین‌تر' : 'بالاتر'} از آن است (فرمان‌داده‌شده، نه اندازه‌گیری‌شده).`)
+    : '';
+  if (vcalNum(fx.sending) !== null) {
+    return `آخرین فرمان Z نازل ${N} (رفتن به ${mm(fx.sending)}) تأیید نشد، پس نازل یا روی ${vcalNum(fx.z) === null ? 'عمق قبلی‌اش' : mm(fx.z)} مانده یا به ${mm(fx.sending)} رفته است (فقط فرمان، نه اندازه‌گیری).` + ref;
+  }
+  if (!fx.moves) {
+    return (vcalNum(fx.z) === null
+      ? `به نازل ${N} فرمان Z فرستاده نشد؛ ارتفاعش از پیش هم معلوم نبود.`
+      : `به نازل ${N} فرمان Z فرستاده نشد و روی همان عمق قبلی‌اش ${mm(fx.z)} است (دستور داده‌شده، نه اندازه‌گیری‌شده).`);
+  }
+  return (fx.restored === true ? `به عمقی که خودتان گذاشته بودید (${mm(fx.zRef)}) برگردانده شد. ` : '') +
+    `نازل ${N} اکنون روی عمق ${mm(fx.z)} است (دستور داده‌شده، نه اندازه‌گیری‌شده).` + ref;
+}
 const VISION_FA = {
   // plan0201 section 7
   camera_offline: d => (d.why === 'not_v2'
@@ -4020,11 +4132,16 @@ const VISION_FA = {
     : d.why === 'timeout' ? '⛔ سرویس دوربین (localhost:8082) در زمان مقرر جواب نداد.'
       : '⛔ سرویس دوربین جواب نمی‌دهد (localhost:8082).') +
     ' رفع: SMT Studio را دوباره باز کنید. تا جواب ندهد هیچ اندازه‌گیری و هیچ حرکتِ این بخش شروع نمی‌شود.',
-  camera_stale: d => `⛔ تصویر تازه از دوربین ${vcalCam(d.cam)} نرسید (${vcalNum(d.age) === null ? 'از شروع سرویس هنوز هیچ تصویری نرسیده' : 'آخرین تصویر ' + VCAL_SEC(d.age) + ' پیش'}). روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد. رفع: کابل دوربین و پنجره‌ی camera_service را ببینید؛ با رسیدن تصویر تازه خودش رفع می‌شود.`,
+  camera_stale: (d, ctx, fx) => `⛔ تصویر تازه از دوربین ${vcalCam(d.cam)} نرسید (${vcalNum(d.age) === null ? 'از شروع سرویس هنوز هیچ تصویری نرسیده' : 'آخرین تصویر ' + VCAL_SEC(d.age) + ' پیش'}). ${ctx === 'sharp' ? 'تا تصویر تازه نرسد پایش عددی نشان نمی‌دهد.' : fx ? 'روی عکس کهنه فوکوس را نمی‌سنجیم چون امتیاز به عمق اشتباهی نسبت داده می‌شود.' : 'روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد.'} رفع: کابل دوربین و پنجره‌ی camera_service را ببینید؛ با رسیدن تصویر تازه خودش رفع می‌شود.`,
   // A sharpness (block 3's focus sweep) settles by its spread as a fraction of the mean, not in px.
   // A tip's not_settled carries cause (candidate | soft_edge | moving | undecided) and frames (vision_core.settle_cause):
   // a spread that is the detector changing its mind, or an edge too soft to centre, is not a vibration.
   not_settled: d => {
+    // The frames of one depth of the automatic focus: their scores disagree by more than the tolerance of that depth (vision_core.focus_settle_tol).
+    // Nothing says what moved, so the text does not call it vibration.
+    if (d.what === 'focus') {
+      return `⛔ فریم‌های یک عمق به هم نخواندند: بعد از ${VCAL_SEC(d.t)} امتیاز فریم‌ها ${vcalNum(d.spread) === null ? 'نامعلوم' : vcalN(d.spread * 100, 1) + '٪'} از میانگین فرق داشت و حد این عمق ${vcalNum(d.tol) === null ? 'نامعلوم' : vcalN(d.tol * 100, 1) + '٪'} است. یعنی تصویر همین عمق هنوز عوض می‌شد (نور، چیزی که جلوی دوربین تکان می‌خورد، یا نازل که هنوز می‌رفت)؛ از روی این عدد علتش معلوم نمی‌شود. رفع: «انتظار برای هر میلی‌متر بالا رفتن Z» را بیشتر کنید، ببینید چیزی جلوی دوربین تکان می‌خورد یا نور چشمک می‌زند، و دوباره بزنید.`;
+    }
     if (d.what === 'sharpness') {
       return `⛔ تیزی نوک بعد از ${VCAL_SEC(d.t)} ثابت نشد (اختلاف فریم‌ها ${vcalNum(d.spread) === null ? 'نامعلوم' : vcalN(d.spread * 100, 1) + '٪'} از میانگین، حد ${vcalNum(d.tol) === null ? 'نامعلوم' : vcalN(d.tol * 100, 1) + '٪'}): نازل هنوز بالا یا پایین می‌رود، یا نور تغییر می‌کند. رفع: «انتظار برای هر میلی‌متر بالا رفتن Z» را بیشتر کنید و دوباره بزنید؛ اگر تکرار شد چیزی روی دستگاه می‌لرزد.`;
     }
@@ -4093,7 +4210,12 @@ const VISION_FA = {
     }
     return `${head} نتیجه به حد قبول نرسید؛ ${tail} ${vcalCheckFix(null)}`;
   },
-  ref_focus_not_set: d => (d.why === 'not_homed'
+  ref_focus_not_set: (d, ctx, fx) => (fx
+    // The automatic focus (block 2-a): its window is built around the depth hamed set by hand, and without that depth there is no window.
+    ? (d.why === 'not_homed'
+      ? `⛔ ارتفاع نازل‌ها معلوم نیست (از روشن شدن ریست هد انجام نشده)، پس عمقی که نازل ${vcalN(vcalFocusNozzle(d, fx))} با دست پایین آمده هم معلوم نیست و فوکوس خودکار مرجعی ندارد. هیچ حرکتی شروع نشد. رفع: «⌂ ریست هد» را بزنید، نازل ${vcalN(vcalFocusNozzle(d, fx))} را با جوگ روی دوربین پایین ببرید و با دکمه‌های Z تا جایی پایین بیاورید که نوکش تقریباً دیده شود، بعد دوباره بزنید.`
+      : `⛔ نازل ${vcalN(vcalFocusNozzle(d, fx))} طبق فرمان‌ها بالاست${vcalNum(d.z_mm) === null ? '' : ` (عمق ${vcalMm(d.z_mm)})`}، پس عمقی که با دست برایش تنظیم کرده باشید نداریم و فوکوس خودکار بازه‌اش را نسبت به همان عمق می‌سازد. هیچ حرکتی شروع نشد. رفع: نازل ${vcalN(vcalFocusNozzle(d, fx))} را با جوگ روی دوربین پایین ببرید، با دکمه‌های Z تا جایی پایین بیاورید که نوکش تقریباً دیده شود (از کنار نگاه کنید)، بعد دوباره بزنید.`)
+    : d.why === 'not_homed'
     ? '⛔ ارتفاع نازل‌ها معلوم نیست (از روشن شدن ریست هد انجام نشده)، پس عمقی که نازل ۱ با دست پایین آمده هم معلوم نیست. رفع: «⟲ ریست» بزنید، نازل ۱ را دوباره روی دوربین پایین تا فوکوس پایین بیاورید و دوباره بزنید.'
     : d.why === 'sweep_too_short'
       ? `⛔ نازل ۱ فقط ${vcalN(d.z_mm, 2)} mm پایین است؛ جستجوی فوکوس که ۱ mm بالاتر از آن شروع می‌شود جا ندارد. رفع: نازل ۱ را تا جایی پایین بیاورید که نوکش تیز دیده شود (از کنار نگاه کنید) و دوباره بزنید.`
@@ -4121,7 +4243,10 @@ const VISION_FA = {
   },
   focus_not_found: d => `⚠ نوک نازل ${vcalN(d.n)} بین ${vcalN(d.a, 2)} و ${vcalN(d.b, 2)} mm تیز نشد و این نازل کنار گذاشته شد. رفع: عمقش را با دکمه‌های Z پیدا کنید (از کنار نگاه کنید) و مرحله‌ی ۳ را برای آن دوباره بزنید.`,
   z_not_moved: d => `⛔ تصویر با تغییر عمق نازل ${vcalN(d.n)} عوض نشد: برد هد فرمان Z را انجام نداد؟ برنامه ایستاد. رفع: برق و کابل برد هد را ببینید و «⟲ ریست» بزنید؛ ارتفاعی که صفحه نشان می‌دهد فقط فرمان است.`,
-  nozzle_unhomed: d => (d.why === 'reference'
+  nozzle_unhomed: (d, ctx, fx) => (fx
+    // The automatic focus (block 2-a): the nozzle the operator chose did not reach its top sensor at the last head reset.
+    ? `⛔ نازل ${vcalN(vcalFocusNozzle(d, fx))} در آخرین ریست هد به سنسور بالا نرسید، پس عمقش معلوم نیست و فوکوس خودکار آن را حرکت نمی‌دهد. هیچ حرکتی شروع نشد. رفع: سنسور یا کابل نازل ${vcalN(vcalFocusNozzle(d, fx))} را ببینید و «⌂ ریست هد» را بزنید، یا نازل دیگری را انتخاب کنید.`
+    : d.why === 'reference'
     ? '⛔ نازل ۱ در آخرین ریست هد به سنسور بالا نرسید، پس عمقش معلوم نیست؛ بقیه‌ی نازل‌ها نسبت به آن اندازه گرفته می‌شوند، پس مرحله‌ی ۳ شروع نشد. رفع: سنسور یا کابل نازل ۱ را ببینید و «⟲ ریست» بزنید.'
     : `⚠ نازل ${vcalN(d.n)} در آخرین ریست هد به سنسور بالا نرسید، پس پایین نمی‌رود و از این مرحله کنار گذاشته شد. رفع: سنسور یا کابل نازل ${vcalN(d.n)} را ببینید و «⟲ ریست» بزنید.`),
   nozzle_not_measured: d => `⛔ نازل ${vcalN(d.n)} هنوز در مرحله‌ی ۳ اندازه‌گیری نشده؛ عمق فوکوس و جایش روی دوربین معلوم نیست. رفع: مرحله‌ی ۳ را برای این نازل بزنید.`,
@@ -4148,7 +4273,7 @@ const VISION_FA = {
   },
   // camera_service /api/v2 (commit C3), not in section 7
   no_lattice: d => `⛔ ${vcalN(d.n)} نقطه پیدا شد ولی روی یک شبکه نمی‌نشینند (خطا ${vcalN(d.rms_um, 1)} µm، حد ${vcalN(d.lim_um, 1)} µm برای گام ${vcalN(d.pitch_mm, 2)} mm): صفحه در تصویر نیست، سطح زیرش بافت دارد یا صفحه کثیف است. رفع: دوربین را روی وسط صفحه ببرید، صفحه را تمیز کنید و گام را با برگه‌ی صفحه مقایسه کنید.`,
-  camera_reconnected: d => `⛔ دوربین ${vcalCam(d.cam)} وسط اندازه‌گیری دوباره وصل شد و فریم‌ها از دو اتصال بودند؛ چیزی اندازه گرفته نشد. رفع: کابل دوربین را ببینید و دوباره بزنید.`,
+  camera_reconnected: (d, ctx) => `⛔ دوربین ${vcalCam(d.cam)} وسط اندازه‌گیری دوباره وصل شد و فریم‌ها از دو اتصال بودند؛ چیزی اندازه گرفته نشد. رفع: کابل دوربین را ببینید${ctx === 'sharp' ? '؛ پایش خودش هر ثانیه دوباره می‌خواند.' : ' و دوباره بزنید.'}`,
   vision_unavailable: d => '⛔ بخش اندازه‌گیری سرویس دوربین روی این رایانه بالا نیامده؛ تصویرها می‌آیند ولی چیزی اندازه گرفته نمی‌شود. رفع: پنجره‌ی camera_service را ببینید و پیغام خطای آن را برای پشتیبانی بفرستید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
   internal_error: d => '⛔ خطای پیش‌بینی‌نشده؛ برنامه بسته شد و چیزی ذخیره نشد. اگر نام پرونده‌ای از vision-cal در پیغام است، آن پرونده خراب است و تا درست نشود با آن دوربین اندازه‌گیری نمی‌شود. رفع: پنجره‌ی camera_service را ببینید.' + (d.error ? `\n(${esc(String(d.error))})` : ''),
   bad_request: d => (d.param === 'params.plate_mm' && vcalNum(d.boot_mm) !== null
@@ -4162,7 +4287,12 @@ const VISION_FA = {
   method_not_allowed: () => '⛔ سرویس دوربین این نوع درخواست را نمی‌پذیرد؛ نسخه‌ی صفحه و سرویس دوربین با هم نمی‌خوانند. رفع: SMT Studio را به‌روز کنید.',
   // vision_session (commit C4), not in section 7
   not_available: d => `⛔ این نوع اندازه‌گیری (${vcalS(d.kind)}) هنوز در سرویس دوربین ساخته نشده. رفع: منتظر نسخه‌ی بعدی بمانید.`,
-  pose_mismatch: d => (d.why === 'datum'
+  pose_mismatch: (d, ctx, fx) => (fx && (d.why === 'datum' || d.why === 'xy')
+    // The automatic focus moves no gantry: a pose that is not the one it began with was changed by someone else, and the nozzle may no longer be over the camera.
+    ? (d.why === 'datum'
+      ? '⛔ مرجع دستگاه وسط فوکوس عوض شد («⟲ ریست» یا Home دوباره). فوکوس خودکار گانتری را حرکت نمی‌دهد، پس نازل دیگر معلوم نیست روی دوربین پایین باشد و امتیازهای بعدی به نوک ربطی نداشتند؛ اندازه‌ای گرفته نشد. رفع: گانتری را دوباره روی دوربین پایین ببرید و از اول بزنید.'
+      : `⛔ گانتری وسط فوکوس از جایی که برنامه شروع شد (X=${vcalN(d.px, 3)}، Y=${vcalN(d.py, 3)}) به X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)} رفته بود (بیش از ${vcalN(d.tol_mm, 3)} mm). فوکوس خودکار گانتری را حرکت نمی‌دهد، پس کسی جوگ کرده یا حرکتی از جای دیگر رسیده و نازل دیگر معلوم نیست روی دوربین پایین باشد؛ اندازه‌ای گرفته نشد. رفع: گانتری را دوباره روی نقطه‌ی شروع ببرید و از اول بزنید.`)
+    : d.why === 'datum'
     ? `⛔ مرجع دستگاه در توقف ${vcalN(d.k)} با شروع برنامه فرق داشت («⟲ ریست» یا Home دوباره وسط برنامه)، پس همه‌ی جاها جابه‌جا شده‌اند. برنامه ایستاد. رفع: گانتری را دوباره روی نقطه‌ی شروع ببرید و از اول بزنید.`
     : d.why === 'r'
       // the R angle a part check left, and the one the turn would start from (part_verify, C7 review)
@@ -4189,6 +4319,109 @@ const VISION_FA = {
       : `⛔ اصلاح بیش از حد بزرگ است: ${fig}. هیچ حرکتی شروع نشد. رفع: قطعه را دوباره بررسی کنید؛ اگر تکرار شد، جای نازل یا محور را بسنجید.`;
   },
   z_scale_unknown: () => '⛔ سرور مقیاس Z (پالس بر میلی‌متر) را نفرستاده، پس عمق‌ها به میلی‌متر معلوم نیستند؛ هیچ حرکتی شروع نشد. رفع: پیکربندی سر را در سرور بررسی کنید که مقیاس Z را بخواند، بعد دوباره بزنید.',
+  // Block 2-a, the automatic focus of one nozzle's tip: the begin refusal the camera service adds, the nine verdicts of a scan that found no
+  // focus (vision_session.REASONS, the contract's fail_reasons) and the budget guard. Each names the check that blocked, the figures, what
+  // clears it; visionFa() adds where the nozzle is (vcalFocusWhere), as a commanded belief. d: the detail; fx: the run, with .result at
+  // the finish. Scores are relative (see vcalSc); the limits quoted are vision_core's decisions (VCAL_FOCUS_LIM), not measurements.
+  focus_window_too_short: (d, ctx, fx) => {
+    const N = vcalN(vcalFocusNozzle(d, fx));
+    const need = vcalPick(d, ['needed_mm', 'need_mm', 'min_mm']);
+    const zr = vcalPick(d, ['z_ref_mm', 'z_mm']);
+    const zmax = vcalPick(d, ['z_max_mm']);
+    // The deepest Z the server will send (status.z_cfg.z_max_down_mm) is what is short: the hand-set depth is past it (its restore could not be sent), or it cuts the window to less than two steps.
+    if (zmax !== null && zr !== null && zr > zmax) {
+      return `⛔ عمقی که برای نازل ${N} تنظیم کرده‌اید (${vcalMm(zr)}) از حداکثر عمقی که سرور برای Z می‌فرستد (${vcalMm(zmax)}) بیشتر است، پس بازگرداندن نازل بعد از یک شکست رد می‌شد و فوکوس خودکار آن را شروع نمی‌کند. هیچ حرکتی شروع نشد. رفع: نازل ${N} را با دکمه‌های Z بالاتر بیاورید (از کنار نگاه کنید) و دوباره بزنید.`;
+    }
+    if (zmax !== null && vcalPick(d, ['bottom_mm']) !== null && vcalPick(d, ['top_mm']) !== null && d.bottom_mm - d.top_mm < (need !== null ? need : VCAL_FOCUS_MIN_ROOM_MM) - 1e-9) {
+      return `⛔ بازه‌ی فوکوس نازل ${N}، که ته آن را حداکثر عمق Z سرور (${vcalMm(zmax)}) بریده است، از ${vcalMm(d.top_mm)} تا ${vcalMm(d.bottom_mm)} می‌شود و کمتر از دو گام (${vcalMm(need !== null ? need : VCAL_FOCUS_MIN_ROOM_MM)}) است. هیچ حرکتی شروع نشد. رفع: نازل ${N} را با دکمه‌های Z کمی بالاتر بیاورید (از کنار نگاه کنید) و دوباره بزنید.`;
+    }
+    return `⛔ بالای عمقی که برای نازل ${N} تنظیم کرده‌اید (${vcalMm(zr !== null ? zr : (fx ? fx.z0 : null))}) فقط ${vcalMm(vcalPick(d, ['room_mm', 'room']))} جا تا خانه می‌ماند و فوکوس خودکار، که اول به بالا می‌رود، دست‌کم ${vcalMm(need !== null ? need : VCAL_FOCUS_MIN_ROOM_MM)} (دو گام) لازم دارد. هیچ حرکتی شروع نشد. رفع: نازل ${N} را با دکمه‌های Z کمی پایین‌تر بیاورید (از کنار نگاه کنید) تا بالایش جا باز شود، یا نازل دیگری را انتخاب کنید، و دوباره بزنید.`;
+  },
+  focus_dark: (d, ctx) => `⛔ تصویر دوربین ${vcalCam(d.cam === 'top' || d.cam === 'upper' ? 'top' : 'bottom')}${vcalPick(d, ['z_mm']) === null ? '' : ` در عمق ${vcalMm(d.z_mm)}`} برای امتیاز دادن به تیزی خیلی تاریک است: میانگین روشنایی وسط تصویر ${vcalN(d.mean, 1)} از ۲۵۵ است و دست‌کم ${vcalN(vcalPick(d, ['min']) !== null ? d.min : VCAL_FOCUS_LIM.mean_min, 0)} لازم است. رفع: چراغ پایین را روشن کنید، نوردهی دوربین را در MVS بالا ببرید، ببینید شیشه‌ی دوربین پوشیده نیست${ctx === 'sharp' ? '؛ پایش خودش هر ثانیه دوباره می‌خواند.' : ' و دوباره بزنید.'}`,
+  focus_no_signal: (d, ctx, fx) => {
+    // Two cases the camera service words differently from «no edge at any depth»: a frame it could not score at all (d.why unusable_frame: not a
+    // 2-D image, or a window too small - the run ends there), and a score that was not a finite number at one depth (d.why not_finite).
+    if (d.why === 'unusable_frame') {
+      return '⛔ سرویس دوربین نتوانست از تصویر دوربین پایین امتیاز تیزی بسازد: تصویر دوبعدی نبود یا پنجره‌ی اندازه‌گیری‌ در آن خیلی کوچک بود. ' + (ctx === 'sharp' ? 'رفع: اندازه‌ی تصویر و ناحیه‌ی دوربین پایین را در MVS ببینید؛ پایش خودش هر ثانیه دوباره می‌خواند.' : 'برنامه همین‌جا ایستاد و نازل دیگری حرکت نکرد. رفع: اندازه‌ی تصویر و ناحیه‌ی دوربین پایین را در MVS ببینید، «پایش تیزی» را روشن کنید تا عدد بیاید، و دوباره بزنید.');
+    }
+    if (d.why === 'not_finite') {
+      return `⛔ در عمق ${vcalMm(vcalPick(d, ['z_mm']))} امتیاز تیزی عدد درستی نشد (میانگین روشنایی وسط تصویر ${vcalPick(d, ['mean']) === null ? 'نامعلوم' : vcalN(d.mean, 1)} از ۲۵۵)، پس اندازه‌گیری همان‌جا تمام شد. معمولاً یعنی تصویر خراب است یا چیزی با بافت جلوی دوربین نیست. رفع: چراغ پایین، شیشه‌ی دوربین و کابلش را ببینید${ctx === 'sharp' ? '؛ پایش خودش هر ثانیه دوباره می‌خواند.' : '، با «پایش تیزی» عدد را زنده ببینید و دوباره بزنید.'}`;
+    }
+    const g = vcalFocusFig(fx);
+    const mx = g.max !== null ? g.max : vcalPick(d, ['max_score']), sg = g.sigMax !== null ? g.sigMax : vcalPick(d, ['sigma']);
+    return `⛔ در هیچ عمقی از بازه نشانی از لبه یا بافت دیده نشد: بیشترین امتیاز ${vcalSc(mx)} است و نویز امتیاز ${vcalSc(sg)} (امتیازها در ۱۰۰۰۰ ضرب شده‌اند). یعنی چیز تیزی جلوی دوربین نبود. رفع: ببینید نازل واقعاً روی دوربین پایین است، چراغ پایین روشن است و شیشه‌ی دوربین پوشیده نیست؛ با «پایش تیزی» عدد را زنده ببینید و دوباره بزنید.`;
+  },
+  focus_flat: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const range = g.max !== null && g.min !== null ? g.max - g.min : vcalPick(d, ['range']);
+    const sg = g.sigMax !== null ? g.sigMax : vcalPick(d, ['sigma']);
+    return `⛔ امتیاز در تمام بازه تقریباً ثابت ماند: فاصله‌ی بیشترین و کمترین امتیاز ${vcalSc(range)} است، یعنی ${range !== null && sg ? vcalN(range / sg, 1) : 'نامعلوم'} برابر نویز (${vcalSc(sg)})، و برای قبول دست‌کم ${vcalN(VCAL_FOCUS_LIM.flat_k)} برابر لازم است. تیزی با عمق عوض نشد: نوک بیرون از بازه است، تصویر بافتی ندارد، یا Z واقعاً حرکت نکرده. رفع: گانتری را طوری ببرید که نازل وسط تصویر دوربین پایین باشد، چراغ پایین را ببینید، با «پایش تیزی» ببینید عدد با بالا و پایین کردن Z عوض می‌شود و دوباره بزنید.`;
+  },
+  focus_peak_above_window: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const top = vcalPick(d, ['top_mm']) !== null ? d.top_mm : (Array.isArray(d.window_abs_mm) ? vcalNum(d.window_abs_mm[0]) : vcalNum(g.win[0]));
+    return `⛔ تیزترین عمق همان بالاترین عمق بازه (${vcalMm(top)}) بود و امتیاز از آن‌جا فقط پایین رفت، پس قله بالاتر از بازه است. جهت «بالاتر» فقط یک راهنمایی است، نه اندازه‌گیری: در یک شبیه‌سازی گاهی قله‌ی پایین‌تر از بازه هم «بالاتر» برچسب خورد (این را هیچ آزمونی ثابت نمی‌کند)، و هیچ نازلی بر پایه‌ی آن حرکت نکرد. رفع: نازل را با دکمه‌های Z دست‌کم ۱ mm بالاتر ببرید (از کنار نگاه کنید) و دوباره بزنید.`;
+  },
+  focus_peak_below_window: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const bottom = vcalPick(d, ['bottom_mm']) !== null ? d.bottom_mm : (Array.isArray(d.window_abs_mm) ? vcalNum(d.window_abs_mm[1]) : vcalNum(g.win[1]));
+    return `⛔ تیزترین عمق در پایین‌ترین عمق بازه (${vcalMm(bottom)}) بود یا امتیاز تا ته بازه به اندازه‌ی کافی پایین نیامد، پس قله پایین‌تر از بازه است یا آن‌قدر پهن که بازه جایش را نمی‌شناسد. جهت «پایین‌تر» فقط یک راهنمایی است، نه اندازه‌گیری، و هیچ نازلی بر پایه‌ی آن حرکت نکرد. فوکوس خودکار هرگز بیش از ${vcalMm(VCAL_FOCUS_DOWN_MAX_MM, 1)} پایین‌تر از عمق شما نمی‌رود. رفع: اگر لازم است نازل را خودتان با دکمه‌های Z کمی پایین‌تر ببرید، آرام و از کنار نگاه کنید که نوک به شیشه‌ی دوربین نرسد، و دوباره بزنید.`;
+  },
+  focus_low_prominence: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const sig = Math.max(g.sigFirst === null ? 0 : g.sigFirst, g.sigBest === null ? 0 : g.sigBest);
+    const ratio = g.max !== null && g.first ? g.max / g.first : vcalPick(d, ['ratio']);
+    const units = g.max !== null && g.first !== null && sig > 0 ? (g.max - g.first) / sig : vcalPick(d, ['sigma_units']);
+    // Which of the two limits refused it (vision_core.FocusScan._judge: both must hold): marked, with the cause each one points at.
+    const rFail = ratio !== null && ratio < VCAL_FOCUS_LIM.prom_rel, uFail = units !== null && units < VCAL_FOCUS_LIM.prom_k;
+    const mark = bad => (bad ? ' ← همین رد کرد' : '');
+    const fix = rFail && uFail ? 'منحنی هم تخت است و هم پرنویز: چراغ و نوردهی را درست کنید و نازل و چیزهای جلوی دوربین را بی‌لرزش نگه دارید'
+      : rFail ? 'منحنی تقریباً تخت است: چراغ پایین و نوردهی را درست کنید و ببینید چیزی که وسط تصویر است واقعاً نوک است'
+        : uFail ? 'منحنی پرنویز است: لرزش نازل و چیزهای متحرک جلوی دوربین و صبر بعد از هر حرکت Z را بررسی کنید'
+          : 'هیچ‌کدام از این دو حد رد نکرد؛ از سه نقطه‌ی اطراف بهترین عمق قله‌ای ساخته نشد: چراغ و نوردهی را درست کنید و ببینید چیزی که وسط تصویر است واقعاً نوک است';
+    return `⛔ امتیاز قله‌ی روشنی نسبت به دورترین عمق ندارد: بهترین امتیاز ${vcalSc(g.max)} است در برابر ${vcalSc(g.first)} در اولین عمق، یعنی ${ratio !== null ? vcalN(ratio, 2) : 'نامعلوم'} برابر (دست‌کم ${vcalN(VCAL_FOCUS_LIM.prom_rel, 2)} لازم است)${mark(rFail)} و ${units !== null ? vcalN(units, 1) : 'نامعلوم'} برابر نویز (دست‌کم ${vcalN(VCAL_FOCUS_LIM.prom_k)} لازم است)${mark(uFail)}. یعنی منحنی تیزی یک قله‌ی روشن ندارد. بازه از حدی که گذاشته‌اند پهن‌تر نمی‌شود. رفع: ${fix}، بعد دوباره بزنید.`;
+  },
+  focus_saturated: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const fr = vcalPick(d, ['sat', 'sat_frac']) !== null ? vcalPick(d, ['sat', 'sat_frac']) : g.satBest;
+    return `⛔ در تیزترین عمق ${fr === null ? 'نامعلوم' : vcalN(fr * 100, 1)}٪ از پیکسل‌های وسط تصویر سفید کامل بودند (حد ${vcalN(VCAL_FOCUS_LIM.sat_max * 100, 1)}٪): نور آن‌قدر زیاد است که لبه‌ای نمی‌ماند تا تیزی سنجیده شود. رفع: نور چراغ پایین را کم کنید یا نوردهی/بهره‌ی دوربین را در MVS پایین بیاورید و دوباره بزنید.`;
+  },
+  focus_exposure_unstable: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const tr = vcalPick(d, ['drift', 'mean_drift_rel']) !== null ? vcalPick(d, ['drift', 'mean_drift_rel']) : g.drift;
+    const jt = vcalPick(d, ['jitter', 'mean_jitter_rel']) !== null ? vcalPick(d, ['jitter', 'mean_jitter_rel']) : g.jitter;
+    // Two limits (vision_core): the TREND of the brightness over the depths, and its jitter round that trend. The service says which refused it.
+    const which = d.which === 'jitter' || d.which === 'trend' ? d.which
+      : (tr !== null && tr > VCAL_FOCUS_LIM.drift_max ? 'trend' : jt !== null && jt > VCAL_FOCUS_LIM.jitter_max ? 'jitter' : 'trend');
+    const pc = x => (x === null ? 'نامعلوم' : vcalN(x * 100, 1));
+    return which === 'jitter'
+      ? `⛔ روشنایی میانگین تصویر از یک عمق به عمق دیگر بی‌قاعده بالا و پایین پرید: بعد از کم کردن روند، ${pc(jt)}٪ از میانگین پراکندگی ماند (حد ${vcalN(VCAL_FOCUS_LIM.jitter_max * 100, 0)}٪)، پس نور یا نوردهی آن‌قدر ثابت نیست که امتیازها با هم خوانده شوند. رفع: چراغ پایین را ثابت نگه دارید (چشمک‌زدن، چراغ با PWM)، نوردهی خودکار دوربین را خاموش کنید و دوباره بزنید.`
+      : `⛔ روشنایی میانگین تصویر در طول عمق‌های این اجرا روندی یک‌طرفه داشت: ${pc(tr)}٪ از میانگین از اولین عمق تا آخرین (حد ${vcalN(VCAL_FOCUS_LIM.drift_max * 100, 0)}٪)، پس امتیازها با هم قابل مقایسه نیستند. رفع: نوردهی خودکار دوربین را خاموش کنید (نوردهی ثابت)، چراغ پایین را ثابت نگه دارید و دوباره بزنید.`;
+  },
+  focus_verify_failed: (d, ctx, fx) => {
+    const g = vcalFocusFig(fx);
+    const v = g.verify;
+    return `⛔ بعد از برگشت به عمق برآوردشده (${vcalMm(vcalPick(d, ['depth_mm']) !== null ? d.depth_mm : v.depth_mm)}) امتیاز ${vcalSc(vcalPick(d, ['got', 'score']) !== null ? vcalPick(d, ['got', 'score']) : v.score)} بود و از آنچه جستجو وعده می‌داد (دست‌کم ${vcalSc(vcalPick(d, ['need']) !== null ? d.need : v.need)}) کمتر است. یعنی یا نازل به آن عمق نرفته (برد هد فرمان را تأیید نمی‌کند)، یا لقی در Z هست، یا صحنه وسط کار عوض شد. رفع: یک بار دیگر بزنید؛ اگر تکرار شد، لقی Z و چیزهای متحرک جلوی دوربین را ببینید.`;
+  },
+  // The guard on the plan's size and shape. It comes from this page (d: moves, max) and from the camera service's own re-plan check (vision_session
+  // _checked: d.why op | nozzle | measure | not_a_whole_step | scan | estimate | restore | moves | scan_disagrees). Either way the move is NOT sent.
+  focus_move_budget: (d, ctx, fx) => {
+    const ppm = fx && vcalNum(fx.ppm) > 0 ? fx.ppm : null;
+    const mmOf = st => (ppm === null || vcalNum(st) === null ? 'نامعلوم' : vcalMm(st / ppm));
+    let what;
+    switch (d.why) {
+      case 'op': what = 'برنامه‌ی فوکوس کاری داشت که فوکوس خودکار انجام نمی‌دهد (فقط Z، صبر و اندازه‌گیری مجازند)'; break;
+      case 'nozzle': what = `برنامه‌ی فوکوس فرمان یا اندازه‌گیری برای نازل ${vcalN(d.nozzle)} داشت که نازل فوکوس نیست`; break;
+      case 'measure': what = 'برنامه‌ی فوکوس اندازه‌گیری‌ای داشت که امتیاز تیزی با دوربین پایین نیست'; break;
+      case 'not_a_whole_step': what = `برنامه‌ی فوکوس عمق ${vcalMm(vcalPick(d, ['mm']), 4)} را خواست که روی شبکه‌ی گام‌های Z نمی‌افتد`; break;
+      case 'scan': what = `عمق بعدی (${mmOf(d.z_steps)}) یک گام پایین‌تر از آخرین عمق فرستاده‌شده (${mmOf(d.sent)}) یا داخل بازه‌ی ${mmOf(d.top)} تا ${mmOf(d.bottom)} نبود`; break;
+      case 'estimate': what = `برگشت به برآورد (${mmOf(d.z_steps)}) بالاتر از آخرین عمق فرستاده‌شده (${mmOf(d.sent)}) یا داخل بازه‌ی ${mmOf(d.top)} تا ${mmOf(d.bottom)} نبود`; break;
+      case 'restore': what = `بازگرداندن نازل (${mmOf(d.z_steps)}) به عمقی که خودتان گذاشتید نبود`; break;
+      case 'scan_disagrees': what = `دو حساب سرویس دوربین از عمق بعدی با هم نخواندند (یکی ${vcalMm(vcalPick(d, ['asked']), 4)} نسبت به عمق شما، دیگری ${mmOf(d.z_steps)})`; break;
+      default: what = `برنامه‌ی فوکوس بیش از حداکثر فرمان‌های Z مجاز می‌خواست (${vcalN(d.moves)} از حداکثر ${vcalN(d.max)})`;
+    }
+    return `⛔ ${what}. برنامه همین‌جا ایستاد و آن فرمان فرستاده نشد. این خطای برنامه‌ی سرویس دوربین است، نه مشکل نازل. رفع: همین پیغام را برای پشتیبانی بفرستید و نازل را با چشم ببینید.`;
+  },
   // this page's own
   stop_pressed: () => '⏹ STOP (یا خروج از ARM) زده شد؛ برنامه همین‌جا ایستاد.',
   cancelled: d => (d.ask ? '⏹ برنامه با «لغو» در مرحله‌ی پرسش لغو شد.' : '⏹ برنامه با «⏹ لغو برنامه بعد از این حرکت» لغو شد.'),
@@ -4211,7 +4444,19 @@ const VISION_FA = {
     // The code goes to translateRefusal too (merge with the production-cycle track): its REFUSAL_CODE_FA words the codes this
     // table does not (stop_pending, stop_halted, z_down_*, nozzle_down_board, ...), which an actuator's refusal now carries.
     : '⛔ سرور دستگاه این فرمان را نپذیرفت؛ برنامه همین‌جا ایستاد و فرمان دیگری نفرستاد.\n' + esc(translateRefusal(String(d.error || ''), d.code))),
-  bad_plan: (d, ctx) => `⛔ مرحله‌ی ${vcalN(d.k)} برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست (${vcalS(d.why)})${Object.prototype.hasOwnProperty.call(VCAL_PLAN_WHY_FA, d.why) ? ': ' + VCAL_PLAN_WHY_FA[d.why](d) : ''}. ${ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.'} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`,
+  // The automatic focus's own rules (why focus_*) are worded in full by VCAL_PLAN_WHY_FA and print no code; the older kinds keep theirs.
+  // fx: a run of the automatic focus. Its texts name no id: a malformed plan (the shared checks of vcalValidatePlan and the runner) has words of its
+  // own in VCAL_FOCUS_GENERIC_WHY_FA, and a step that is not known (k null) is not numbered. The older kinds keep the id in brackets.
+  bad_plan: (d, ctx, fx) => {
+    // Two ends of the automatic focus that are this page's own verdict, not a plan the service sent: the server's Z against the last command, and an «ok» whose figures contradict it.
+    if (fx && Object.prototype.hasOwnProperty.call(VCAL_FOCUS_OWN_FA, d.why)) return VCAL_FOCUS_OWN_FA[d.why](d);
+    const own = Object.prototype.hasOwnProperty;
+    const generic = !!fx && own.call(VCAL_FOCUS_GENERIC_WHY_FA, d.why);
+    const hideId = /^focus_/.test(String(d.why)) || generic;
+    const words = own.call(VCAL_PLAN_WHY_FA, d.why) ? VCAL_PLAN_WHY_FA[d.why](d) : generic ? VCAL_FOCUS_GENERIC_WHY_FA[d.why](d) : '';
+    const lead = fx && vcalNum(d.k) === null ? 'برنامه‌ای که' : `مرحله‌ی ${vcalN(d.k)} برنامه‌ای که`;
+    return `⛔ ${lead} سرویس دوربین فرستاد قابل اجرا نیست${hideId ? '' : ` (${vcalS(d.why)})`}${words ? ': ' + words : ''}. ${ctx === 'mid' ? 'هیچ حرکتی از برنامه‌ی تازه انجام نشد و برنامه همین‌جا ایستاد.' : 'هیچ حرکتی شروع نشد.'} رفع: نسخه‌ی صفحه و سرویس دوربین را یکی کنید.`;
+  },
   plan_outside_envelope: d => (d.why === 'station'
     ? `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را به جایی می‌برد (توقف ${vcalN(d.k)}: X=${vcalN(d.x, 3)}، Y=${vcalN(d.y, 3)}) که بیش از ±${vcalN(d.slack, 1)} mm از هر جای تأییدشده‌ی نازل‌ها فاصله دارد. هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`
     : `⛔ برنامه‌ی تازه‌ی سرویس دوربین گانتری را بیشتر از آنچه تأیید کردید جابه‌جا می‌کرد (توقف ${vcalN(d.k)}: ${vcalN(d.dx, 3)} و ${vcalN(d.dy, 3)} mm از نقطه‌ی شروع، تأییدشده ±${vcalN(d.hx, 3)} و ±${vcalN(d.hy, 3)} mm). هیچ حرکتی از آن انجام نشد و برنامه همین‌جا ایستاد. رفع: از اول بزنید؛ اگر تکرار شد، خطا در سرویس دوربین است.`),
@@ -4246,6 +4491,71 @@ const VCAL_PLAN_WHY_FA = {
   z_unknown: () => 'ارتفاع نازل‌ها معلوم نیست، پس این صفحه نمی‌تواند بسنجد که پیش از هر حرکت همه بالا هستند',
   unconfirmed_z: () => 'فرمان Z ای دارد که در تأیید شما نبود',
   unconfirmed_r: () => 'چرخشی دارد که در تأیید شما نبود',
+  // Block 2-a (the automatic focus): each rule of vcalFocusSetup / vcalFocusPlanCheck, worded with its figures.
+  focus_envelope: d => ({
+    missing: 'سرویس دوربین حدود فوکوس (envelope.focus) را نفرستاده',
+    nozzle: 'نازل برنامه با نازلی که خواستید نمی‌خواند',
+    z_scale: 'مقیاس Z در وضعیت دستگاه نیست',
+    z_ref: 'عمق مرجع نازل در جواب سرویس دوربین با باور این صفحه نمی‌خواند',
+    window_rel: 'بازه‌ی نسبی جواب سرویس دوربین با آنچه این صفحه خواست نمی‌خواند',
+    window_abs: 'بازه‌ی مطلق جواب سرویس دوربین با حساب این صفحه یا حد بالا و پایین آن نمی‌خواند',
+    step: 'گام جواب سرویس دوربین با گام این صفحه نمی‌خواند',
+    budget: 'شمار عمق‌ها یا فرمان‌های Z جواب سرویس دوربین از حساب این صفحه بیشتر است یا عدد نیست',
+    z_max: 'حداکثر عمق این نازل در جواب سرویس دوربین نیست یا از بازه بیشتر است',
+    z_limit: 'عمقی که برای نازل تنظیم کرده‌اید از حداکثر عمقی که سرور برای Z می‌فرستد بیشتر است، پس بازگرداندن نازل هم رد می‌شد',
+  }[d.what] || 'حدود فوکوس قابل بررسی نیست') + (vcalNum(d.got) !== null || vcalNum(d.want) !== null ? ` (${vcalN(d.got, 3)} به‌جای ${vcalN(d.want, 3)})` : ''),
+  focus_moveto: () => 'گانتری را حرکت می‌دهد، ولی فوکوس خودکار گانتری را حرکت نمی‌دهد',
+  focus_r: () => 'نازلی را می‌چرخاند، ولی فوکوس خودکار R را نمی‌چرخاند',
+  focus_ask: () => 'از شما چیزی می‌پرسد، ولی فوکوس خودکار پرسشی ندارد',
+  focus_op: () => 'کاری دارد که فوکوس خودکار انجام نمی‌دهد',
+  focus_light: d => `چراغ ${vcalCam(d.cam)} را فرمان می‌دهد، ولی فقط روشن‌کردن چراغ پایین، پیش از اولین حرکت Z، مجاز است`,
+  focus_z_range: d => `Z نازل ${vcalN(d.nozzle)} را به ${vcalMm(d.mm)} می‌برد که بیرون از بازه‌ی تأییدشده (${vcalMm(d.top)} تا ${vcalMm(d.bottom)}) است`,
+  focus_z_grid: d => `عمق ${vcalN(d.mm, 4)} mm روی شبکه‌ی گام‌های Z (هر ${vcalNum(d.ppm) && d.ppm > 0 ? vcalN(1 / d.ppm, 4) : 'نامعلوم'} mm) نمی‌افتد`,
+  focus_other_z: d => `نازل ${vcalN(d.nozzle)} (غیر از نازل فوکوس) را ${d.late ? 'وسط کار فوکوس ' : ''}${d.mm === 0 ? 'بالا می‌برد' : 'به ' + vcalMm(d.mm) + ' می‌برد'}؛ نازل‌های دیگر فقط تا ۰ mm بالا برده می‌شوند، پیش از اولین حرکت نازل فوکوس، و فقط اگر طبق فرمان‌ها پایین باشند`,
+  focus_raise: d => `نازل ${vcalN(d.nozzle)} طبق فرمان‌ها پایین است ولی پیش از حرکت نازل فوکوس بالا برده نمی‌شود`,
+  focus_first_up: d => `اولین حرکت نازل فوکوس به ${vcalMm(d.mm)} است، نه بالاترین عمق بازه (${vcalMm(d.top)}) که بالاتر از عمق شما (${vcalMm(d.z_ref)}) است`,
+  focus_z_max: d => `عمق ${vcalMm(d.mm)} از حداکثر عمق تأییدشده‌ی این نازل (${vcalMm(d.z_max)}) بیشتر است`,
+  focus_measure: d => `اندازه‌گیری‌ای دارد که امتیاز تیزی همین نازل با دوربین پایین نیست (نازل ${vcalN(d.nozzle)})، یا پیش از آن حرکت Z ندارد`,
+  focus_measure_z: d => `اندازه‌گیری برای عمق ${vcalMm(d.got)} آمده در حالی که نازل طبق فرمان‌ها روی ${vcalMm(d.want)} است`,
+  focus_live_z: d => `سرویس دوربین امتیاز را برای عمق ${vcalMm(d.got)} گزارش کرد در حالی که نازل طبق فرمان‌ها روی ${vcalMm(d.want)} بود`,
+  focus_live_nozzle: d => `سرویس دوربین امتیاز نازل ${vcalN(d.got)} را گزارش کرد، نه نازلی که فوکوس می‌شود (${vcalN(d.want)})`,
+  focus_wait: d => `پیش از این مرحله به اندازه‌ی حرکت Z صبر نمی‌شود (${vcalN(d.waited)} از ${vcalN(d.owed)} ms)`,
+  focus_scan_step: d => `عمق بعدی ${vcalMm(d.mm)} است، ولی باید دقیقاً یک گام (${vcalMm(VCAL_FOCUS_STEP_MM)}) پایین‌تر از عمق قبلی باشد، یعنی ${vcalMm(d.want)}`,
+  focus_estimate: d => `بازگشت به برآورد (${vcalMm(d.mm)}) از عمیق‌ترین عمقی که اندازه گرفته شد (${vcalMm(d.deepest)}) پایین‌تر است، بیرون از بازه است یا بار دوم است`,
+  focus_restore: d => `حرکت Z بدون اندازه‌گیری بعدش به ${vcalMm(d.mm)} می‌رود که عمقی که خودتان گذاشتید (${vcalMm(d.z_ref)}) نیست`,
+  focus_after_restore: () => 'بعد از بازگرداندن نازل به عمق شما باز هم فرمان یا اندازه‌گیری دارد',
+  focus_after_verify: () => 'بعد از برگشت به برآورد و بازبینی باز هم یک گام پایین‌تر می‌رود، در حالی که بعد از بازبینی فقط پایان یا بازگرداندن نازل به عمق شما مجاز است',
+  focus_verdict: () => 'نتیجه‌ی پایان کار نه «قبول» بود و نه «رد»',
+};
+// Sentences for the ends of a focus run that are this page's own verdict (bad_plan with one of these whys): worded in full, no id, no «plan the
+// service sent». The nozzle's position is appended by visionFa (vcalFocusWhere), as a commanded belief.
+const VCAL_FOCUS_OWN_FA = {
+  focus_server_z: d => `⛔ ${vcalNum(d.got) === null ? `سرور ارتفاع نازل ${vcalN(d.n)} را در وضعیت نمی‌دهد` : `سرور می‌گوید نازل ${vcalN(d.n)} روی ${vcalMm(d.got)} است`}، ولی این صفحه آخرین فرمان را به ${vcalMm(d.want)} فرستاد. یعنی Z این نازل از جای دیگری هم حرکت داده شد (پنجره‌ی دیگر، دکمه‌های Z، فرمان دستی) یا آن فرمان به سرور نرسید؛ امتیاز بعدی به عمق اشتباهی نسبت داده می‌شد، پس اندازه‌ای گرفته نشد و فرمان دیگری فرستاده نشد. رفع: نازل را با چشم ببینید، صبر کنید کار دیگری روی Z نباشد و از اول بزنید.`,
+  focus_ok_inconsistent: d => `⛔ سرویس دوربین «قبول» گفت، ولی عددهای خودش آن را تأیید نمی‌کنند (${{
+    peak: 'قله بیرون از بازه‌ی تأییدشده است یا عدد نیست',
+    verify: 'امتیاز بازبینی از حداقل لازم کمتر است یا عدد نیست',
+    drift: 'روند روشنایی از حد بیشتر است یا عدد نیست',
+    jitter: 'نوسان روشنایی از حد بیشتر است یا عدد نیست',
+    series: 'فهرست عمق‌ها و امتیازها هم‌اندازه نیستند یا کمتر از سه عمق‌اند',
+  }[d.what] || 'عددها قابل بررسی نیستند'}). به این نتیجه اعتماد نمی‌شود و عمقی به‌عنوان تیزترین عمق گزارش نمی‌شود. رفع: همین پیغام را برای پشتیبانی بفرستید و منحنی را با «پایش تیزی» خودتان ببینید.`,
+};
+// The shared checks that can end a run of the automatic focus on a plan that is malformed rather than one that breaks a focus rule (the wording
+// of the older kinds keeps the id in brackets; these are used for the focus only).
+const VCAL_FOCUS_GENERIC_WHY_FA = {
+  no_steps: () => 'برنامه هیچ مرحله‌ای ندارد',
+  no_session_id: () => 'شناسه‌ی برنامه را نفرستاده',
+  not_an_op: () => 'این مرحله فرمان نیست',
+  numbering: () => 'شماره‌ی مرحله‌ها پشت‌سرهم نیست',
+  unknown_op: () => 'فرمانی دارد که این صفحه نمی‌شناسد',
+  moveto_fields: () => 'عدد فرمان حرکت گانتری درست نیست',
+  z_fields: () => 'فرمان Z نازل یا عمق درستی ندارد',
+  r_fields: () => 'فرمان R نازل یا گام درستی ندارد',
+  wait_fields: () => 'زمان صبر درست نیست',
+  light_fields: () => 'فرمان چراغ دوربین یا حالت درستی ندارد',
+  ask_fields: () => 'پرسش آن درست نیست',
+  measure_fields: () => 'اندازه‌گیری آن دوربین یا نوع درستی ندارد',
+  replan_not_a_list: () => 'برنامه‌ی تازه‌ای که بعد از اندازه‌گیری فرستاد فهرست نبود',
+  start_moved: () => 'نقطه‌ی شروع وسط کار عوض شد، در حالی که فوکوس خودکار گانتری را حرکت نمی‌دهد',
 };
 // This page's server answers a refusal with an English message and, for some, a stable code. The
 // code decides the Persian when there is one; translateRefusal words the rest by their message.
@@ -4319,13 +4629,16 @@ function vcalCheckLimit(l, unit, id) {
   return vcalCheckValue(l, unit, id);
 }
 
-// The Persian line for a refusal or a page-side problem {reason, detail}.
-function visionFa(p, ctx) {
+// The Persian line for a refusal or a page-side problem {reason, detail}. fx: the automatic focus's run (vcalFocusInit) when the problem is
+// the focus's own or ended it: the text then also says where its nozzle is, as a commanded belief (vcalFocusWhere), and a few reasons word
+// themselves for the focus (ref_focus_not_set, nozzle_unhomed). Every other kind passes none.
+function visionFa(p, ctx, fx) {
   if (!p || typeof p !== 'object') return VISION_FA.internal_error({});
   const d = (p.detail && typeof p.detail === 'object' && !Array.isArray(p.detail)) ? p.detail : {};
   const f = Object.prototype.hasOwnProperty.call(VISION_FA, p.reason) ? VISION_FA[p.reason] : null;
-  if (!f) return `⛔ پاسخی آمد که این صفحه متنش را ندارد (${vcalS(p.reason)}). برنامه همین‌جا ایستاد و فرمان دیگری فرستاده نشد.`;
-  return f(d, ctx);
+  const where = fx && typeof fx === 'object' ? ' ' + vcalFocusWhere(fx) : '';
+  if (!f) return `⛔ پاسخی آمد که این صفحه متنش را ندارد (${vcalS(p.reason)}). برنامه همین‌جا ایستاد و فرمان دیگری فرستاده نشد.` + where;
+  return f(d, ctx, fx) + where;
 }
 
 // --- What the machine is believed to be doing ------------------------------------------------------
@@ -4338,13 +4651,19 @@ function vcalUnhomedList(v) {
 const VCAL_STATUS_KEYS = ['x', 'y', 'datum_id', 'datum_source', 'z_homed', 'z_unhomed', 'z_heights', 'r_steps',
   'rotations', 'limits', 'nozzle_count', 'armed'];
 // The part of /api/status a session uses and its record keeps (plan0201 section 5.1).
-function vcalStatusSubset(s) {
+// zLimit: also the deepest Z the server will send (z_cfg.z_max_down_mm), asked for by the begin of an automatic focus only: the other kinds' records keep what they always kept.
+function vcalStatusSubset(s, zLimit) {
   const out = {};
   if (!s || typeof s !== 'object') return out;
   for (const k of VCAL_STATUS_KEYS) if (k in s) out[k] = s[k];
   if ('z_unhomed' in out) out.z_unhomed = vcalUnhomedList(out.z_unhomed);
   const zc = s.z_cfg;
-  if (zc && typeof zc === 'object' && 'z_pulses_per_mm' in zc) out.z_cfg = { z_pulses_per_mm: zc.z_pulses_per_mm };
+  if (zc && typeof zc === 'object' && 'z_pulses_per_mm' in zc) {
+    out.z_cfg = { z_pulses_per_mm: zc.z_pulses_per_mm };
+    // The deepest Z the server will send: the automatic focus cuts the bottom of its window at it (vision_session.focus_envelope). A number only.
+    const lim = zLimit === true ? vcalNum(zc.z_max_down_mm) : null;
+    if (lim !== null && lim > 0) out.z_cfg.z_max_down_mm = lim;
+  }
   return JSON.parse(JSON.stringify(out));
 }
 function vcalNozzleCount(s) {
@@ -4424,7 +4743,12 @@ function vcalCheckLimits(steps, limits, startXY, fromIndex = 0) {
 }
 // Every op from steps[from] on is one this page can execute, with fields it can send: numbered in
 // order (i = its place), a known op, finite numbers, a fitted nozzle number. Else bad_plan.
-function vcalValidatePlan(steps, from, st) {
+// f: the automatic focus's run once vcalFocusSetup has built its window (kind 'focus'): the plan must then also pass vcalFocusPlanCheck,
+// which reads the depths the nozzles are believed at from f (filled from the status by vcalFocusStart and kept up to date by the run).
+// ⚠ Residuals, for every Z this check lets through (it checks a plan against beliefs, never the machine): the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+// no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach a Z lift (106r's effect on a Z lift is unproven).
+function vcalValidatePlan(steps, from, st, f) {
   if (!Array.isArray(steps) || !steps.length) return { reason: 'bad_plan', detail: { k: null, why: 'no_steps' } };
   const count = vcalNozzleCount(st);
   const nozzleOk = n => Number.isInteger(n) && n >= 1 && n <= count;
@@ -4444,7 +4768,7 @@ function vcalValidatePlan(steps, from, st) {
       default: return bad('unknown_op');
     }
   }
-  return null;
+  return f ? vcalFocusPlanCheck(steps, from, st, f) : null;
 }
 // What the plan moves, for the one confirm and for checking a re-plan against it. Taken from the
 // steps this page will execute; the nozzle kept down on purpose and the nozzles of unknown height
@@ -4457,7 +4781,7 @@ function vcalValidatePlan(steps, from, st) {
 // travel limit (the soft limits live only in the PowerShell host); Y1/Y2 racking undetected; the vendor
 // boards acknowledge nothing, so a Z height and an R angle are beliefs; no software stop is proven to
 // reach the head board's Z lifts (106r's effect is unproven).
-function vcalEnvelope(steps, start, srv, st, kind) {
+function vcalEnvelope(steps, start, srv, st, kind, f) {
   const of = t => steps.filter(o => o.op === t);
   const mv = of('moveto');
   const count = vcalNozzleCount(st);
@@ -4491,6 +4815,13 @@ function vcalEnvelope(steps, start, srv, st, kind) {
     env.zRef = srv ? vcalNum(srv.z_ref_mm) : null;
     const firstMeasure = steps.findIndex(o => o.op === 'measure');
     env.raiseFirst = steps.slice(0, firstMeasure < 0 ? steps.length : firstMeasure).filter(o => o.op === 'z' && o.mm === 0).map(o => o.nozzle);
+  }
+  if (kind === 'focus' && f) {
+    // The automatic focus (block 2-a): the window is the page's own figures (vcalFocusSetup), and a re-plan may send ONLY that nozzle to a
+    // depth the confirm did not list, between the window's top and the deepest of its bottom and the camera service's z_max.
+    env.focus = f;
+    env.zMax = {};
+    env.zMax[f.nozzle] = f.zMax;
   }
   return env;
 }
@@ -4557,6 +4888,8 @@ function vcalRNet(steps) {
 // 1's measured axis by at most that), and a Z the confirm did not list is allowed only between 0 and
 // the deepest the confirm sent THAT nozzle to (its focus, found by the sweep, never deeper than the
 // sweep went). R commands, and every other kind's moves and Z, stay exact.
+// The automatic focus (kind 'focus'): a Z the confirm did not list is allowed for the focused nozzle only, between the window's top and the
+// shallower of its bottom and the camera service's z_max (vcalFocusPlanCheck then holds it to single steps and to the restore).
 // ⚠ A re-plan that passes this check is still a move the standing residuals hold for: a single-channel
 // E-stop that needs a person; no external device monitoring (EDM); no guard interlock; no controller- or
 // drive-enforced travel limit; Y1/Y2 racking undetected; the vendor boards acknowledge nothing, so each Z
@@ -4575,8 +4908,10 @@ function vcalCheckEnvelope(steps, from, env) {
         return { reason: 'plan_outside_envelope', detail: { k: idx + 1, dx, dy, hx: env.hx, hy: env.hy } };
       }
     } else if (op.op === 'z' && !env.zKeys.has(`${op.nozzle}:${op.mm}`)) {
-      const within = env.kind === 'axes' && Object.prototype.hasOwnProperty.call(env.zMax, op.nozzle)
-        && op.mm >= 0 && op.mm <= env.zMax[op.nozzle] + VCAL_ENV_TOL_MM;
+      const within = (env.kind === 'axes' && Object.prototype.hasOwnProperty.call(env.zMax, op.nozzle)
+        && op.mm >= 0 && op.mm <= env.zMax[op.nozzle] + VCAL_ENV_TOL_MM) ||
+        (env.kind === 'focus' && env.focus && op.nozzle === env.focus.nozzle && op.mm >= env.focus.top - VCAL_ENV_TOL_MM
+          && op.mm <= Math.min(env.focus.bottom, env.zMax[op.nozzle]) + VCAL_ENV_TOL_MM);
       if (!within) return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_z' } };
     } else if (op.op === 'r' && !env.rKeys.has(`${op.nozzle}:${op.steps}`)) {
       return { reason: 'bad_plan', detail: { k: idx + 1, why: 'unconfirmed_r' } };
@@ -4602,11 +4937,16 @@ function vcalConfirmText(title, env, st) {
     ? `• گانتری ${f(env.moves)} بار حرکت می‌کند، حداکثر ±${f(env.hx, 2)} mm در X و ±${f(env.hy, 2)} mm در Y از همین نقطه (X=${f(env.sx, 3)}، Y=${f(env.sy, 3)}).`
     : '• گانتری حرکت نمی‌کند.');
   if (env.kind === 'axes') vcalAxesConfirmLines(env, L, f, fl);
+  else if (env.kind === 'focus') vcalFocusConfirmLines(env, L, f, fl);
   else vcalZConfirmLines(env, L, f, fl);
   if (env.lights.length) L.push(`• چراغ ${env.lights.map(c => (c === 'upper' ? 'بالا' : 'پایین')).join(' و ')} روشن می‌شود.`);
-  L.push(`• ${f(env.measures)} اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}.`);
+  // The automatic focus plans one measure at a time (the next depth depends on the last score), so the first plan holds only the first of
+  // them; the budget on Z commands is what bounds the rest (vcalFocusConfirmLines).
+  L.push(env.kind === 'focus' && env.focus
+    ? `• اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}: بعد از هر عمق یک اندازه‌گیری؛ تعدادشان به امتیازها بستگی دارد و با ${f(env.focus.maxMoves)} فرمان Z بالا محدود است.`
+    : `• ${f(env.measures)} اندازه‌گیری با دوربین ${env.cams.map(c => CAM_FA[c] || c).join(' و ')}.`);
   const lv = +((st && st.motion_cfg) || {}).level || 0;
-  L.push(lv ? `• سرعت گانتری: سطح ${f(lv)}${lv > 1 ? ' (بار اول سطح ۱ بهتر است)' : ''}.` : '• سرعت گانتری: عددهای دلخواه، بدون سطح.');
+  if (env.kind !== 'focus') L.push(lv ? `• سرعت گانتری: سطح ${f(lv)}${lv > 1 ? ' (بار اول سطح ۱ بهتر است)' : ''}.` : '• سرعت گانتری: عددهای دلخواه، بدون سطح.');
   L.push('⚠ E-Stop تک‌کاناله است و فقط با دست شما کار می‌کند؛ پایش وسیله‌ی بیرونی (EDM) و قفل در محافظ نداریم؛ کج شدن Y1/Y2 را چیزی تشخیص نمی‌دهد؛ هیچ کنترلر یا درایوی حد حرکت را اجرا نمی‌کند و محدوده‌ی ایمن فقط در همین نرم‌افزار و نسبت به مرجع همین جلسه است؛ بردها دریافت فرمان را تأیید نمی‌کنند، پس ارتفاع Z و زاویه‌ی R باور نرم‌افزار است نه اندازه، و فرمان توقفی که به Z برسد شناخته نشده است.');
   L.push('«⏹ لغو برنامه» بعد از حرکتی که در جریان است برنامه را متوقف می‌کند؛ توقف فوری دکمه‌ی قرمز STOP است.');
   L.push('دست روی E-Stop؟');
@@ -4674,11 +5014,14 @@ function vcalReport(ui, lines) { vcalSetHtml(ui.out, lines.filter(Boolean).join(
 function vcalSetRunning(on) {
   document.querySelectorAll('[data-vcal-run],[data-vcal-check]').forEach(b => { b.disabled = on; });
 }
-function vcalOpFa(op, j, n) {
-  const head = `مرحله‌ی ${vcalN(j + 1)} از ${vcalN(n)}: `;
+// fz: the depth the focused nozzle is believed at (the automatic focus only), so that a move to a shallower depth reads as up, not down.
+function vcalOpFa(op, j, n, fz, cap) {
+  // The automatic focus re-plans after every measure, so the plan's length is not a total; its budget of Z commands is.
+  const head = vcalNum(cap) !== null ? `مرحله‌ی ${vcalN(j + 1)} (حداکثر ${vcalN(cap)} فرمان Z؛ شمار مرحله‌ها به امتیازها بستگی دارد): ` : `مرحله‌ی ${vcalN(j + 1)} از ${vcalN(n)}: `;
   switch (op.op) {
     case 'moveto': return head + `حرکت گانتری به X=${vcalN(op.x, 3)}، Y=${vcalN(op.y, 3)} mm`;
-    case 'z': return head + (op.mm === 0 ? `بالا بردن نازل ${vcalN(op.nozzle)}` : `پایین بردن نازل ${vcalN(op.nozzle)} تا ${vcalN(op.mm, 2)} mm`);
+    case 'z': return head + (op.mm === 0 ? `بالا بردن نازل ${vcalN(op.nozzle)}`
+      : vcalNum(fz) !== null && op.mm < fz ? `بالا بردن نازل ${vcalN(op.nozzle)} تا ${vcalN(op.mm, 2)} mm` : `پایین بردن نازل ${vcalN(op.nozzle)} تا ${vcalN(op.mm, 2)} mm`);
     case 'r': return head + `چرخش نازل ${vcalN(op.nozzle)}، ${vcalN(op.steps)} گام`;
     case 'wait': return head + `صبر ${vcalN(op.ms / 1000, 1)} ثانیه؛ برد هد پایان حرکت را خبر نمی‌دهد`;
     case 'light': return head + `${op.state ? 'روشن' : 'خاموش'} کردن چراغ ${vcalCam(op.cam)}`;
@@ -4690,6 +5033,7 @@ function vcalOpFa(op, j, n) {
 function vcalLiveFa(kind, live) {
   const l = (live && typeof live === 'object') ? live : {};
   if (kind === 'axes') return vcalAxesLiveFa(l);
+  if (kind === 'focus') return vcalFocusLiveFa(l);
   if (kind === 'part' || kind === 'part_turns' || kind === 'part_verify') return vcalPartLiveFa(kind, l);
   // The ask of TipGridSession.on_measure_failure: the tip was NOT found at this stop.
   if (l.stage === 'ask') {
@@ -4796,10 +5140,13 @@ async function vcalRun(kind, params, ui) {
   VCAL.abort = false;
   VCAL.sessionId = null;
   VCAL.ui = ui;
+  vcalSharpReset();
   VCAL.log = []; VCAL.progress = ''; VCAL.askHtml = ''; VCAL.view = null;
   if (ui.table) vcalSetHtml(ui.table, '');
+  if (ui.curve) vcalSetHtml(ui.curve, '');
   vcalSetRunning(true);
-  const run = { kind, ui, params, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null };
+  // focus: the automatic focus's own state (nozzle, window, the depth last SENT, the scores so far); null for every other kind.
+  const run = { kind, ui, params, stops: stopCount, k: 0, started: false, steps: null, env: null, limits: null, focus: kind === 'focus' ? vcalFocusInit(params) : null };
   try {
     return await vcalRunPlan(run, params);
   } catch (e) {
@@ -4817,8 +5164,16 @@ async function vcalRun(kind, params, ui) {
 // Ends a run that did not finish: the reason, and - once any op was executed - the step and the Z
 // beliefs. Then the session is cancelled. Nothing is sent to this page's server here or after it.
 async function vcalEnd(run, problem, ctx) {
-  const lines = [visionFa(problem, ctx)];
+  const lines = [];
+  // A scan the camera service had already failed (its verdict came with the sample, and a restore to the depth the operator set followed): when that
+  // restore, or anything after the failure, ends the run in another way, the reason the search failed is still said first.
+  if (run.focus && run.focus.failed && !(problem && problem.reason === run.focus.failed.reason)) {
+    lines.push(visionFa({ reason: run.focus.failed.reason, detail: run.focus.failed.detail }, 'finish', null));
+  }
+  lines.push(visionFa(problem, ctx, run.focus));
+  if (run.focus) vcalFocusRemember(run, false);
   if (run.started) lines.push(vcalStoppedHtml(run.k));
+  if (run.focus) vcalFocusShow(run);
   VCAL.progress = '';
   VCAL.askHtml = '';
   if (VCAL.view && run.started) VCAL.view.failed = VCAL.view.current;
@@ -4845,10 +5200,11 @@ async function vcalRunPlan(run, params) {
   if (!st.armed || !st.gantry_enabled || !st.datum_set) {
     return vcalEnd(run, { reason: 'not_ready', detail: { armed: !!st.armed, gantry_enabled: !!st.gantry_enabled, datum_set: !!st.datum_set } });
   }
+  if (run.focus) vcalFocusStart(run.focus, st);
   vcalProgress('سرویس دوربین برنامه را می‌سازد...');
-  // The nozzle file as it was sent: block 3's old -> new table is drawn against it.
+  // The nozzle file as it was sent: block 3's old -> new table is drawn against it. The automatic focus needs none and sends none (calib: null below).
   run.calib = calibData ? JSON.parse(JSON.stringify(calibData)) : null;
-  const b = await vcPost('/session/begin', { kind: run.kind, params, status: vcalStatusSubset(st), calib: calibData || null });
+  const b = await vcPost('/session/begin', { kind: run.kind, params, status: vcalStatusSubset(st, !!run.focus), calib: run.focus ? null : (calibData || null) });
   if (!b.ok) {
     if (b.reason === 'session_busy' && b.detail && b.detail.session_id && b.detail.why === 'another_session') {
       VCAL.foreign = { session_id: String(b.detail.session_id), kind: b.detail.kind };
@@ -4861,12 +5217,15 @@ async function vcalRunPlan(run, params) {
   if (h) return vcalEnd(run, h);
   const steps = Array.isArray(b.steps) ? b.steps.slice() : [];
   const start = [st.x, st.y];
-  const bad = vcalCheckLimits(steps, st.limits, start, 0) || vcalValidatePlan(steps, 0, st);
+  // The automatic focus: the camera service's window is checked against this page's own belief and constants BEFORE the plan is, because the
+  // plan's rules (vcalFocusPlanCheck) are the window's.
+  const bad = vcalCheckLimits(steps, st.limits, start, 0) || (run.focus ? vcalFocusSetup(run.focus, b.envelope, st) : null) ||
+    vcalValidatePlan(steps, 0, st, run.focus);
   if (bad) return vcalEnd(run, bad);
   run.steps = steps;
   run.limits = st.limits;
   run.st = st;
-  run.env = vcalEnvelope(steps, start, b.envelope, st, run.kind);
+  run.env = vcalEnvelope(steps, start, b.envelope, st, run.kind, run.focus);
   if (run.kind === 'axes') {
     // Block 3's own checks of the whole plan, before the confirm: the stations may follow nozzle
     // 1's axis by no more than this page asked for, every nozzle is up (and waited for) before every
@@ -4891,7 +5250,7 @@ async function vcalRunPlan(run, params) {
     run.k = j + 1;
     h = vcalHalted(run);
     if (h) return vcalEnd(run, h);
-    vcalProgress(vcalOpFa(op, j, run.steps.length));
+    vcalProgress(vcalOpFa(op, j, run.steps.length, run.focus ? run.focus.z : undefined, run.focus ? run.focus.maxMoves : undefined));
     if (VCAL_MOTION.includes(op.op)) {
       // Is the session still this page's? One cancelled from another window ends the run here,
       // before its next move.
@@ -4906,6 +5265,9 @@ async function vcalRunPlan(run, params) {
   return vcalFinish(run);
 }
 // One op. null when the run goes on, else {problem, ctx}.
+// ⚠ Residuals, for every Z this op sends: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+// no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach a Z lift (106r's effect on a Z lift is unproven).
 async function vcalStep(run, op, j) {
   const halted = () => { const x = vcalHalted(run); return x ? { problem: x } : null; };
   // A command to this page's server: any refusal, whatever its code, ends the run. Only the
@@ -4947,7 +5309,23 @@ async function vcalStep(run, op, j) {
       }
       return null;
     }
-    case 'z': return command(`/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}`);
+    case 'z': {
+      // The automatic focus keeps the depth this page SENT the focused nozzle to (a belief: the head board acknowledges nothing). A command the
+      // server refused sent nothing; one whose answer is missing may have been taken (f.sending stays, and the texts say so).
+      const f = run.focus && op.nozzle === run.focus.nozzle ? run.focus : null;
+      if (f) f.sending = op.mm;
+      const r = await command(`/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}`);
+      if (f) {
+        if (!r) {
+          f.sending = null;
+          f.z = op.mm;
+          f.moves++;
+          // Only the move that no measure follows is the restore (vcalFocusPlanCheck): a scan depth equal to the hand-set one is not.
+          f.restored = f.moves > 1 && vcalFocusIsRestore(run.steps, j) && Math.abs(op.mm - f.zRef) <= VCAL_ENV_TOL_MM + 1e-9;
+        } else if (r.problem && r.problem.reason === 'refused') f.sending = null;
+      }
+      return r;
+    }
     case 'r': return command(`/api/head/r?nozzle=${op.nozzle}&steps=${op.steps}`);
     case 'light': return command(`/api/camera/light?cam=${encodeURIComponent(op.cam)}&state=${op.state}`);
     case 'wait': {
@@ -4994,6 +5372,9 @@ function vcalAsk(run, op) {
 function vcalAnswer(yes) { if (VCAL.askResolve) VCAL.askResolve(yes === true); }
 // A measure op: a fresh /api/status, then the sample. A re-plan in the answer is checked like the
 // first plan - fields, soft limits, the confirmed envelope - before any of it runs.
+// ⚠ Residuals, for every Z a re-plan lets through: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+// no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach a Z lift (106r's effect on a Z lift is unproven).
 async function vcalMeasure(run, op, j) {
   let st = null;
   try { st = await serverFetch('/api/status', { method: 'POST' }); } catch (e) { st = null; }
@@ -5005,6 +5386,10 @@ async function vcalMeasure(run, op, j) {
   // A machine disarmed since the last op (a lost ZMC disarms it on the server, which no press
   // of this page counts): the plan ends here rather than at its next refused command.
   if (st.armed !== true) return { problem: { reason: 'disarmed', detail: {} } };
+  if (run.focus) {
+    const bz = vcalFocusServerZ(run.focus, st, j);
+    if (bz) return { problem: bz };
+  }
   const res = await vcPost(`/session/${encodeURIComponent(VCAL.sessionId)}/sample`, { i: op.i, status: vcalStatusSubset(st) });
   if (!res.ok) {
     if (VCAL.view && vcalNum(st.x) !== null) VCAL.view.current = [st.x, st.y];
@@ -5031,6 +5416,13 @@ async function vcalMeasure(run, op, j) {
   }
   if (VCAL.view && vcalNum(st.x) !== null && vcalNum(st.y) !== null) { VCAL.view.measured.push([st.x, st.y]); VCAL.view.current = [st.x, st.y]; }
   VCAL.log = [vcalLiveFa(run.kind, res.live)];
+  // The automatic focus: the score is filed under the depth THIS page sent (and refused if the service says it scored another), then the
+  // curve and tiles are redrawn; a re-plan below is held to the focus's rules (vcalFocusPlanCheck, which ends in vcalFocusBudget) as well.
+  if (run.focus) {
+    const fb = vcalFocusSample(run, op, j, live);
+    if (fb) return { problem: fb };
+    vcalFocusShow(run);
+  }
   const repl = res.replace_remaining, ins = res.insert;
   if ((repl !== undefined && repl !== null && !Array.isArray(repl)) || (ins !== undefined && ins !== null && !Array.isArray(ins))) {
     return { problem: { reason: 'bad_plan', detail: { k: j + 1, why: 'replan_not_a_list' } }, ctx: 'mid' };
@@ -5039,7 +5431,7 @@ async function vcalMeasure(run, op, j) {
     let rest = Array.isArray(repl) ? repl : run.steps.slice(j + 1);
     if (Array.isArray(ins)) rest = ins.concat(rest);
     const cand = run.steps.slice(0, j + 1).concat(rest);
-    const bad = vcalCheckLimits(cand, run.limits, [run.env.sx, run.env.sy], j + 1) || vcalValidatePlan(cand, j + 1, run.st) ||
+    const bad = vcalCheckLimits(cand, run.limits, [run.env.sx, run.env.sy], j + 1) || vcalValidatePlan(cand, j + 1, run.st, run.focus) ||
       vcalCheckEnvelope(cand, j + 1, run.env) ||
       // Block 3: from what the server believes now (the status read before this sample), every
       // nozzle up and waited for before every move of the re-plan; the turns, sent and to come, net 0.
@@ -5058,7 +5450,8 @@ async function vcalFinish(run) {
   // VCAL_FINISH_MS, or the connection lost) goes on in the camera service - its cancel does not wait
   // for it - and may still store the record and, for an ok verdict, activate it.
   const kind = VCAL_RECORD_KIND[run.kind];
-  const pre = await vc('/cal/active');
+  // The automatic focus stores nothing (a report), so there is no active record to compare before or after it.
+  const pre = run.focus ? null : await vc('/cal/active');
   const fin = await vcPost(`/session/${encodeURIComponent(VCAL.sessionId)}/finish`, {}, VCAL_FINISH_MS);
   if (!fin.ok) {
     const r = await vcalEnd(run, fin);
@@ -5067,6 +5460,7 @@ async function vcalFinish(run) {
   }
   VCAL.sessionId = null;   // the camera service closed it with the record
   VCAL.progress = '';
+  if (run.focus) return vcalFocusFinish(run, fin);
   if (fin.disposition === 'evidence') return vcalPartFinish(run, fin);
   if (fin.disposition === 'report') return vcalPartReportFinish(run, fin);
   VCAL.log = vcalResultLines(run.kind, fin);
@@ -5078,6 +5472,535 @@ async function vcalFinish(run) {
   if (fin.activated === true) vcalLog(...await vcalApplyBridges(a, [fin.kind]));
   if (run.kind === 'axes' && fin.kind === 'nozzle_axes') vcalLog(...await vcalAxesAfterFinish(run, fin));
   return true;
+}
+
+// --- Block 2-a: the automatic focus of one nozzle's tip (kind 'focus') ----------------------------------------------
+// One button (vcalFocus) runs the camera service's focus plan through vcalRun like every other kind: begin, one confirm that states the
+// window, then op by op (light, z, wait, measure) - and after every measure a re-plan from the service (the next depth, the return to the
+// estimate, or the restore to the depth the operator set) that is checked HERE before any of it runs. What is this kind's own: this page's
+// copy of the window (vcalFocusSetup) and of the rules every op must keep (vcalFocusPlanCheck), the move budget, the depth this page SENT
+// the nozzle to (a belief), the score-versus-depth curve, and the report. The camera service never moves anything. The gantry and R do not
+// move in this kind, and it needs no bottom map, no offset and no part.
+// Every figure in the tests and the docs of this kind is SIMULATED: no frame of this machine has been scored.
+// ⚠ None of this is a safety function. The standing residuals hold for every Z command it sends: the E-stop is single-channel and needs a
+// person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit (the window is a rule in
+// host software, relative to a depth the head board never reports back); racking (Y1 against Y2) is undetected; the vendor boards
+// acknowledge nothing, so every Z height is a belief; the effect of 106r on a Z lift is unproven.
+
+// The run's state, before anything is known: the nozzle asked for and the window asked for.
+function vcalFocusInit(params) {
+  const p = (params && typeof params === 'object') ? params : {};
+  return {
+    nozzle: p.nozzle, rel: Array.isArray(p.window_mm) ? p.window_mm.slice() : VCAL_FOCUS_WINDOW_MM.slice(),
+    ppm: null,          // pulses per mm of the Z lifts, from the status
+    zLimit: null,       // the deepest Z the server will send (status.z_cfg.z_max_down_mm, mm below home), or null when the status does not say
+    zMs: (p && vcalNum(p.z_ms_per_mm) !== null) ? p.z_ms_per_mm : null,   // the form's Z wait per mm, for the confirm
+    left: null,         // {nozzle, z, zRef}: the previous run ended in the middle and left THIS nozzle at z, not at the depth the operator set (said in the confirm)
+    clamped: false,     // the bottom of the window is cut at zLimit
+    failed: null,       // {reason, detail}: the camera service's fail verdict as the last sample carried it, so it is still said when the restore after it ends badly
+    z0: null,           // the depth the operator set, as the status believes it (mm below home), or null
+    z: null,            // the depth this page last SENT the nozzle to (a belief); z0 until it sends one
+    zRef: null, top: null, bottom: null, step: VCAL_FOCUS_STEP_MM, zMax: null, maxDepths: null, maxMoves: null,   // the window, after vcalFocusSetup
+    raise: [], raiseMm: {},   // the other nozzles believed down (to be raised first) and their depths
+    sending: null,      // a Z command is out and its answer is missing: the depth it asked for
+    moves: 0, restored: false, lastScan: null, deepest: null, verified: false,
+    points: [],         // one per measure: {stage, z, score}
+  };
+}
+// From the status: the Z scale, the depth the operator set, the nozzles believed down. Reads beliefs; sends nothing.
+// ⚠ Residuals, for every Z planned from the beliefs read here: the E-stop is single-channel and needs a person; no external device monitoring (EDM); no guard interlock;
+// no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards acknowledge nothing, so a Z height is
+// a belief; no software stop is proven to reach a Z lift (106r's effect on a Z lift is unproven).
+function vcalFocusStart(f, st) {
+  const ppm = vcalNum(((st && st.z_cfg) || {}).z_pulses_per_mm);
+  f.ppm = ppm !== null && ppm > 0 ? ppm : null;
+  const lim = vcalNum(((st && st.z_cfg) || {}).z_max_down_mm);
+  f.zLimit = lim !== null && lim > 0 ? lim : null;
+  const homed = !!st && st.z_homed === true;
+  const zh = (st && st.z_heights && typeof st.z_heights === 'object') ? st.z_heights : {};
+  const unhomed = homed ? vcalUnhomedList(st.z_unhomed) : [];
+  const depth = n => {
+    const z = vcalNum(zh['z_' + n]);
+    return homed && f.ppm !== null && z !== null && !unhomed.includes(n) ? z / f.ppm : null;
+  };
+  f.z0 = depth(f.nozzle);
+  f.z = f.z0;
+  // Where the previous run left this nozzle, if it ended in the middle (vcalFocusRemember): said once, in this run's confirm. The status now
+  // believes that depth, so it is also what this run takes as the hand-set one.
+  const lf = VCAL.focusLeft;
+  f.left = lf && lf.nozzle === f.nozzle && f.z0 !== null && f.ppm !== null && Math.abs(lf.z - f.z0) <= 1 / f.ppm + VCAL_ENV_TOL_MM ? lf : null;
+  VCAL.focusLeft = null;
+  f.raise = [];
+  f.raiseMm = {};
+  for (let n = 1; n <= vcalNozzleCount(st); n++) {
+    const d = depth(n);
+    if (n !== f.nozzle && d !== null && d > 0) { f.raise.push(n); f.raiseMm[n] = d; }
+  }
+}
+// The camera service's window (envelope.focus, envelope.z_max) against this page's own belief and constants. The service may be stricter than
+// the page, never looser: the depth the operator set must be the status's, the window the one asked for and inside the existing bounds
+// (up to VCAL_FOCUS_UP_MAX_MM above that depth, never more than VCAL_FOCUS_DOWN_MAX_MM below it, never at home), the step one step, the
+// budget no bigger than 1 + floor(span / step) depths and two moves more. Fills f's window. null, or {reason: 'bad_plan', ...}.
+// ⚠ A check of an answer against beliefs, not of the machine: the single-channel E-stop needs a person; there is no external device
+// monitoring (EDM), no guard interlock and no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor
+// boards acknowledge nothing, so every depth here is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusSetup(f, srv, st) {
+  const bad = (what, extra) => ({ reason: 'bad_plan', detail: Object.assign({ k: null, why: 'focus_envelope', what }, extra || {}) });
+  const tol = VCAL_ENV_TOL_MM + 1e-9;
+  const near = (a, b) => vcalNum(a) !== null && vcalNum(b) !== null && Math.abs(a - b) <= tol;
+  const e = (srv && typeof srv === 'object' && srv.focus && typeof srv.focus === 'object' && !Array.isArray(srv.focus)) ? srv.focus : null;
+  if (!e) return bad('missing');
+  if (e.nozzle !== f.nozzle) return bad('nozzle', { got: vcalNum(e.nozzle), want: vcalNum(f.nozzle) });
+  if (f.ppm === null) return bad('z_scale');
+  if (f.z0 === null || !(f.z0 > 0) || !near(e.z_ref_mm, f.z0)) return bad('z_ref', { got: vcalNum(e.z_ref_mm), want: f.z0 });
+  const rel = Array.isArray(e.window_rel_mm) ? e.window_rel_mm : [];
+  if (rel.length !== 2 || !near(rel[0], f.rel[0]) || !near(rel[1], f.rel[1])) return bad('window_rel', { got: vcalNum(rel[0]), want: vcalNum(f.rel[0]) });
+  if (!(f.rel[0] >= -VCAL_FOCUS_UP_MAX_MM - 1e-9 && f.rel[0] <= -f.step + 1e-9 && f.rel[1] >= f.step - 1e-9 && f.rel[1] <= VCAL_FOCUS_DOWN_MAX_MM + 1e-9)) {
+    return bad('window_rel', { got: vcalNum(f.rel[0]), want: -VCAL_FOCUS_UP_MAX_MM });
+  }
+  if (!near(e.step_mm, VCAL_FOCUS_STEP_MM)) return bad('step', { got: vcalNum(e.step_mm), want: VCAL_FOCUS_STEP_MM });
+  // The server refuses a Z past status.z_cfg.z_max_down_mm (Move-NozzleZ): the window's bottom is cut at it, and a hand-set depth already past it has
+  // no restore that could be sent. The service does the same cut; this page holds the answer to its own copy of the limit.
+  if (f.zLimit !== null && f.z0 > f.zLimit + tol) return bad('z_limit', { got: f.z0, want: f.zLimit });
+  const top = Math.max(f.z0 + f.rel[0], f.step), bottom = f.zLimit !== null ? Math.min(f.z0 + f.rel[1], f.zLimit) : f.z0 + f.rel[1];
+  const aw = Array.isArray(e.window_abs_mm) ? e.window_abs_mm : [];
+  const onePulse = 1 / f.ppm + VCAL_ENV_TOL_MM;   // the service puts every depth on the Z grid
+  if (aw.length !== 2 || vcalNum(aw[0]) === null || vcalNum(aw[1]) === null || Math.abs(aw[0] - top) > onePulse || Math.abs(aw[1] - bottom) > onePulse ||
+    aw[0] < f.step - tol || aw[0] < f.z0 - VCAL_FOCUS_UP_MAX_MM - tol || aw[1] > f.z0 + VCAL_FOCUS_DOWN_MAX_MM + tol ||
+    aw[0] > f.z0 + tol || aw[1] < f.z0 - tol || aw[1] - aw[0] < 2 * f.step - tol || (f.zLimit !== null && aw[1] > f.zLimit + tol)) {
+    return bad('window_abs', { got: vcalNum(aw[0]), want: top });
+  }
+  const own = 1 + Math.floor((bottom - top) / f.step + 1e-6);
+  if (!Number.isInteger(e.max_depths) || !Number.isInteger(e.max_z_moves) || e.max_depths < 1 || e.max_depths > own || e.max_z_moves < 1 || e.max_z_moves > own + 2) {
+    return bad('budget', { got: vcalNum(e.max_z_moves), want: own + 2 });
+  }
+  const zm = Array.isArray(srv.z_max) ? srv.z_max.find(o => o && typeof o === 'object' && o.nozzle === f.nozzle) : null;
+  if (!zm || vcalNum(zm.mm) === null || zm.mm > aw[1] + tol || zm.mm < aw[0] - tol) return bad('z_max', { got: zm ? vcalNum(zm.mm) : null, want: aw[1] });
+  f.zRef = f.z0;
+  f.top = aw[0];
+  f.bottom = aw[1];
+  f.zMax = Math.min(zm.mm, aw[1]);
+  f.maxDepths = e.max_depths;
+  f.maxMoves = e.max_z_moves;
+  f.clamped = f.zLimit !== null && f.z0 + f.rel[1] > f.zLimit + tol;
+  return null;
+}
+// The plan's Z commands after steps[from] against the budget: this run's own (f.moves already sent) and the candidate's must not pass
+// f.maxMoves. null, or {reason: 'focus_move_budget', detail: {moves, max}}.
+// ⚠ A count of commands, not a limit on the machine: the single-channel E-stop needs a person; there is no external device monitoring (EDM),
+// no guard interlock and no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards
+// acknowledge nothing, so every Z height is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusBudget(f, steps, from) {
+  let n = f.moves;
+  for (let idx = Math.max(0, from); idx < steps.length; idx++) if (steps[idx] && steps[idx].op === 'z' && steps[idx].nozzle === f.nozzle) n++;
+  return n > f.maxMoves ? { reason: 'focus_move_budget', detail: { moves: n, max: f.maxMoves } } : null;
+}
+// The rules of the automatic focus for the ops steps[from..], walked from what this run has sent (f): only a lamp (the lower one, before the
+// first Z), Z, waits and measures; no gantry move, no R, no ask. The other nozzles are raised to 0 first, exactly those this page believes
+// down, and never again. The focused nozzle's FIRST move is up to the window's top; then each depth is exactly one step deeper than the
+// last, the return is to a depth no deeper than the deepest measured (once), and a Z not followed by a measure is the restore to the depth
+// the operator set, after which nothing else may follow. Every depth is on the Z grid, inside the window and not deeper than z_max. Time is
+// modelled: a Z waits for the previous one (VCAL_WAIT_BASE_MS + VCAL_Z_MS_MIN per mm moved, the least the form allows), a measure for its
+// own, and the plan ends only after the last. Then the move budget. null, or {reason: 'bad_plan', detail: {k, why, ...}}.
+// ⚠ A check of the plan against beliefs, not of the machine: the single-channel E-stop needs a person; there is no external device
+// monitoring (EDM), no guard interlock and no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor
+// boards acknowledge nothing, so a raise that was sent is taken as done after its wait and every depth is a belief; 106r's effect on a Z
+// lift is unproven.
+function vcalFocusPlanCheck(steps, from, st, f) {
+  const tol = VCAL_ENV_TOL_MM + 1e-9;
+  const bad = (idx, why, extra) => ({ reason: 'bad_plan', detail: Object.assign({ k: idx + 1, why }, extra || {}) });
+  const N = f.nozzle, ppm = f.ppm;
+  const onGrid = mm => Math.abs(mm * ppm - Math.round(mm * ppm)) <= ppm * VCAL_ENV_TOL_MM / 2 + 1e-9;
+  const near = (a, b) => Math.abs(a - b) <= tol;
+  // the next measure after steps[idx], waits skipped; null when any other op (or the end) comes first
+  const nextMeasure = idx => {
+    for (let q = idx + 1; q < steps.length; q++) {
+      if (steps[q].op === 'wait') continue;
+      return steps[q].op === 'measure' ? steps[q] : null;
+    }
+    return null;
+  };
+  let T = 0, tLast = 0, ready = 0;
+  let chosenZ = f.moves > 0 || f.sending !== null;    // a Z of the focused nozzle has been sent already
+  const raised = new Set();
+  let cz = f.z, lastScan = f.lastScan, deepest = f.deepest, verified = f.verified, restoredAt = f.restored, fresh = false;
+  const late = idx => bad(idx, 'focus_wait', { waited: Math.round(T - tLast), owed: Math.round(ready - tLast) });
+  for (let idx = from; idx < steps.length; idx++) {
+    const op = steps[idx];
+    if (restoredAt && op.op !== 'wait') return bad(idx, 'focus_after_restore');
+    switch (op.op) {
+      case 'moveto': return bad(idx, 'focus_moveto');
+      case 'r': return bad(idx, 'focus_r');
+      case 'ask': return bad(idx, 'focus_ask');
+      case 'light':
+        if (op.cam !== 'lower' || chosenZ) return bad(idx, 'focus_light', { cam: op.cam });
+        break;
+      case 'wait': T += op.ms; break;
+      case 'z': {
+        const mm = op.mm;
+        if (!onGrid(mm)) return bad(idx, 'focus_z_grid', { mm, ppm });
+        if (op.nozzle !== N) {
+          // a raise: 0 mm, before the focused nozzle moves, once, and only for a nozzle believed down
+          if (mm !== 0 || chosenZ || !f.raise.includes(op.nozzle) || raised.has(op.nozzle)) return bad(idx, 'focus_other_z', { nozzle: op.nozzle, mm, late: chosenZ });
+          raised.add(op.nozzle);
+          ready = Math.max(ready, T + VCAL_WAIT_BASE_MS + VCAL_Z_MS_MIN * f.raiseMm[op.nozzle]);
+          tLast = T;
+          break;
+        }
+        if (!chosenZ) {
+          const missing = f.raise.find(n => !raised.has(n));
+          if (missing !== undefined) return bad(idx, 'focus_raise', { nozzle: missing });
+          if (!(mm < f.zRef - tol) || !near(mm, f.top)) return bad(idx, 'focus_first_up', { mm, top: f.top, z_ref: f.zRef });
+        }
+        if (mm < f.top - tol || mm > f.bottom + tol) return bad(idx, 'focus_z_range', { nozzle: N, mm, top: f.top, bottom: f.bottom });
+        if (mm > f.zMax + tol) return bad(idx, 'focus_z_max', { mm, z_max: f.zMax });
+        if (T + 1 < ready) return late(idx);
+        ready = Math.max(ready, T + VCAL_WAIT_BASE_MS + VCAL_Z_MS_MIN * Math.abs(mm - cz));
+        tLast = T;
+        const m = nextMeasure(idx);
+        if (m && m.stage === 'scan') {
+          // After the estimate has been verified nothing may go deeper again: only the end, or the restore (a plan that steps down from the estimate
+          // would walk the nozzle away from the depth just found, one step at a time, down to the bottom of the window).
+          if (verified) return bad(idx, 'focus_after_verify');
+          const want = lastScan === null ? f.top : lastScan + f.step;
+          if (!near(mm, want)) return bad(idx, 'focus_scan_step', { mm, want });
+          lastScan = mm;
+          deepest = deepest === null ? mm : Math.max(deepest, mm);
+          fresh = true;
+        } else if (m && m.stage === 'verify') {
+          if (verified || deepest === null || mm > deepest + tol || mm < f.top - tol) return bad(idx, 'focus_estimate', { mm, deepest });
+          verified = true;
+          fresh = true;
+        } else if (m) {
+          return bad(idx, 'focus_measure', { what: String(m.what), nozzle: m.nozzle });
+        } else {
+          if (!near(mm, f.zRef)) return bad(idx, 'focus_restore', { mm, z_ref: f.zRef });
+          restoredAt = true;
+        }
+        cz = mm;
+        chosenZ = true;
+        break;
+      }
+      case 'measure':
+        if (op.cam !== 'bottom' || op.what !== 'focus' || op.nozzle !== N || !Number.isInteger(op.frames) || op.frames < 1 || op.frames > 10 ||
+          !['scan', 'verify'].includes(op.stage) || !fresh) return bad(idx, 'focus_measure', { what: String(op.what), nozzle: op.nozzle });
+        if (T + 1 < ready) return late(idx);
+        if (vcalNum(op.z_mm) !== null && !near(op.z_mm, cz)) return bad(idx, 'focus_measure_z', { got: op.z_mm, want: cz });
+        fresh = false;
+        break;
+      default: return bad(idx, 'focus_op', { op: String(op.op) });
+    }
+  }
+  if (from === 0 && !chosenZ) return bad(Math.max(0, steps.length - 1), 'focus_first_up', { mm: null, top: f.top, z_ref: f.zRef });
+  if (T + 1 < ready) return late(Math.max(0, steps.length - 1));
+  return vcalFocusBudget(f, steps, from);
+}
+// The confirm's lines for this kind (vcalConfirmText): the nozzle and the depth it is believed at, the window and why it is that size, the
+// order of the moves, the budget, the other nozzles raised first, where the nozzle ends. The gantry line, the lamp, the measures, the speed,
+// the residuals and «دست روی E-Stop؟» are the confirm's own.
+// ⚠ This states a window; it does not make it safe: the single-channel E-stop needs a person; there is no external device monitoring (EDM),
+// no guard interlock and no controller- or drive-enforced travel limit; racking (Y1 against Y2) is undetected; the vendor boards
+// acknowledge nothing, so every depth here is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusConfirmLines(env, L, f, fl) {
+  const F = env.focus;
+  const N = f(F.nozzle);
+  const first = F.zRef - F.top;        // the first move, up: the largest one
+  const worst = F.bottom + first;      // the deepest a real depth can be if that one datagram never arrives
+  L.push(`• R نمی‌چرخد و از Z ها فقط Z نازل ${N} جابه‌جا می‌شود، گام‌به‌گام در بازه‌ی زیر. عمق فعلی‌اش ${f(F.zRef, 2)} mm است (فرمان‌داده‌شده، نه اندازه‌گیری‌شده؛ عمقی که خودتان با دست تنظیم کردید).`);
+  L.push(F.raise.length
+    ? `• نازل‌های ${fl(F.raise)} طبق فرمان‌های قبلی پایین‌اند و اول بالا برده می‌شوند (۰ mm).`
+    : '• طبق فرمان‌ها هیچ نازل دیگری پایین نیست و Z نازل دیگری حرکت نمی‌کند.');
+  if (F.left) {
+    const dz = F.left.z - F.left.zRef;
+    L.push(`• ⚠ فوکوس خودکار قبلی این نازل وسط کار تمام شد و آن را روی ${f(F.left.z, 2)} mm گذاشت، نه روی ${f(F.left.zRef, 2)} mm که خودتان گذاشته بودید (${f(Math.abs(dz), 2)} mm ${dz > 0 ? 'پایین‌تر' : 'بالاتر'}؛ فقط فرمان). این اجرا همین ${f(F.left.z, 2)} mm را «عمق شما» می‌گیرد و بازه و بازگرداندنش را از آن حساب می‌کند. اگر نمی‌خواهید، لغو کنید و نازل را با دکمه‌های Z به عمق خودتان برگردانید.`);
+  }
+  L.push(`• بازه‌ی جستجو: از ${f(F.top, 2)} تا ${f(F.bottom, 2)} mm زیر خانه (${f(F.zRef - F.top, 2)} mm بالاتر و ${f(F.bottom - F.zRef, 2)} mm پایین‌تر از عمق شما)` +
+    (F.clamped ? `؛ ته بازه را حداکثر عمق Z سرور (${f(F.zLimit, 2)} mm) بریده است` : '') +
+    `، گام ${f(F.step, 2)} mm. فرمانی عمیق‌تر از ${f(VCAL_FOCUS_DOWN_MAX_MM, 1)} mm زیر عمق شما فرستاده نمی‌شود و هیچ فرمانی تا خانه نمی‌رود. این حدها تصمیم‌اند، نه اندازه‌گیری: هیچ‌کس اندازه نگرفته که نوک چقدر زیر عمق فوکوس به پنجره‌ی دوربین پایین می‌رسد.`);
+  L.push(`• اول یک بار ${f(first, 2)} mm به بالا تا ${f(F.top, 2)} mm (بزرگ‌ترین فرمان همین است)، بعد گام‌به‌گام پایین‌تر؛ بعد از دو افت پشت‌سرهم امتیاز یا در ته بازه می‌ایستد و یک بار به بالا تا تیزترین عمق برمی‌گردد. حداکثر ${f(F.maxMoves)} فرمان Z برای این نازل (${f(F.maxDepths)} عمق، یک برگشت، یک بازگرداندن).`);
+  L.push(`• ⚠ بردها دریافت فرمان را تأیید نمی‌کنند. اگر همان فرمان اولِ بالا (${f(first, 2)} mm) گم شود، همه‌ی عمق‌های واقعی تا ${f(first, 2)} mm پایین‌تر از عددهای این صفحه می‌شوند: نازل واقعی می‌تواند تا ${f(worst, 2)} mm زیر خانه (${f(worst - F.zRef, 2)} mm پایین‌تر از عمق شما) برود. حد بالا روی فرمان‌های فرستاده‌شده است، نه روی خود بالابر.`);
+  L.push(`• تصویر بی‌نشانه، سفیدشده یا با روشنایی ناپایدار فقط بعد از آخرین عمق رد می‌شود (روشنایی و اشباع به عمق بستگی ندارند، ولی یک تصویر سفید دور از فوکوس طبیعی است)، پس بازه تا ته پیموده می‌شود (حداکثر ${f(F.maxMoves)} فرمان Z) و بعد نازل برمی‌گردد.`);
+  if (vcalNum(F.zMs) !== null) {
+    L.push(`• بعد از هر فرمان Z صبر می‌شود: ${f(VCAL_WAIT_BASE_MS)} ms به‌اضافه‌ی ${f(F.zMs)} ms برای هر mm (عددی که در کادر ۲ نوشته‌اید)؛ برد هد پایان حرکت را خبر نمی‌دهد، پس این فقط یک صبر است.`);
+  }
+  if (env.zUnknown.length) L.push(`• ⚠ ارتفاع نازل‌های ${fl(env.zUnknown)} معلوم نیست (در آخرین ریست هد به سنسور بالا نرسیدند): ممکن است پایین باشند و برنامه نمی‌تواند بالایشان ببرد. پیش از تأیید با چشم ببینید.`);
+  L.push(`• پایان: اگر فوکوس پیدا شود، نازل ${N} روی تیزترین عمق می‌ماند (فقط فرمان، نه اندازه) و بعد «نوک دیده می‌شود؟» خودکار زده می‌شود. اگر همه‌ی عمق‌ها سنجیده شود و فوکوس پیدا نشود، به عمق شما (${f(F.zRef, 2)} mm) برمی‌گردد. اگر وسط کار چیزی رد شود (فریم‌های یک عمق به هم نخواندند، تصویر تازه نرسید، گانتری جایش را عوض کرد، فرمانی رد شد یا بی‌جواب ماند، سرویس دوربین قطع شد) یا STOP یا لغو بزنید، فرمان بازگرداندن فرستاده نمی‌شود و نازل همان‌جا می‌ماند که آخرین فرمان فرستاده‌شده گذاشت: تا ${f(F.bottom - F.zRef, 2)} mm پایین‌تر از عمق شما، و اجرای بعدی همان‌جا را «عمق شما» می‌گیرد.`);
+}
+// The live line: the stage, the depth the nozzle was SENT to, the score (relative: see vcalSc) and the best so far.
+function vcalFocusLiveFa(l) {
+  const N = vcalN(l.nozzle);
+  let s = `${l.stage === 'verify' ? 'بازبینی در عمق برآورد' : 'جستجوی فوکوس'}: نازل ${N} روی عمق ${vcalMm(l.z_mm)} (فرمان)` +
+    (vcalNum(l.depth_k) !== null ? ` · عمق ${vcalN(l.depth_k)} از حداکثر ${vcalN(l.depth_max)}` : '') + ` · امتیاز ${vcalSc(l.score)}` +
+    (vcalNum(l.best_mm) !== null ? ` · بهترین تا حالا در ${vcalMm(l.best_mm)}` : '') + (vcalNum(l.falls) ? ` · افت پشت‌سرهم ${vcalN(l.falls)}` : '');
+  if (vcalNum(l.sat) !== null && l.sat >= 0.01) s += ` · ⚠ ${vcalN(l.sat * 100, 1)}٪ پیکسل‌ها اشباع‌اند`;
+  return s + '.';
+}
+// One sample: the score is filed under the depth THIS page sent the nozzle to; a sample the service says it took at another depth, or of
+// another nozzle, ends the run (the curve would be false). {reason, detail} or null.
+// ⚠ A bookkeeping step: it moves nothing, and the standing residuals hold for the moves around it: the single-channel E-stop needs a person;
+// no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing, so a depth is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusSample(run, op, j, live) {
+  const f = run.focus;
+  const tol = VCAL_ENV_TOL_MM + 1e-9;
+  const bad = (why, got, want) => ({ reason: 'bad_plan', detail: { k: j + 1, why, got, want } });
+  if (vcalNum(live.nozzle) !== null && live.nozzle !== f.nozzle) return bad('focus_live_nozzle', live.nozzle, f.nozzle);
+  const zs = vcalNum(live.z_mm);
+  if (zs !== null && vcalNum(f.z) !== null && Math.abs(zs - f.z) > tol) return bad('focus_live_z', zs, f.z);
+  // The camera service's fail verdict comes WITH this sample (and the restore to the depth the operator set after it): keep it, so that it is still said
+  // when that restore, or anything after it, ends the run in another way (vcalEnd).
+  if (typeof live.failed === 'string' && live.failed) {
+    f.failed = { reason: live.failed, detail: (live.failed_detail && typeof live.failed_detail === 'object' && !Array.isArray(live.failed_detail)) ? live.failed_detail : {} };
+  }
+  const stage = op.stage === 'verify' ? 'verify' : 'scan';
+  f.points.push({ stage, z: f.z, score: vcalNum(live.score) });
+  if (stage === 'scan') {
+    f.lastScan = f.z;
+    f.deepest = f.deepest === null ? f.z : Math.max(f.deepest, f.z);
+  } else f.verified = true;
+  return null;
+}
+// The series of a finished run's result (depths_mm against scores), as points; [] when they do not pair up.
+function vcalFocusSeries(r) {
+  const zs = Array.isArray(r.depths_mm) ? r.depths_mm : [], ss = Array.isArray(r.scores) ? r.scores : [];
+  if (!zs.length || zs.length !== ss.length) return [];
+  const out = zs.map((z, i) => ({ stage: 'scan', z: vcalNum(z), score: vcalNum(ss[i]) }));
+  const v = (r.verify && typeof r.verify === 'object') ? r.verify : null;
+  if (v && vcalNum(v.depth_mm) !== null && vcalNum(v.score) !== null) out.push({ stage: 'verify', z: v.depth_mm, score: v.score });
+  return out;
+}
+// The score-versus-depth curve as an inline SVG: depth to the right (deeper), score up. c: {pts: [{z, score, stage}], top, bottom, zRef,
+// peak, best}. Only finite points are drawn (an entry with no score, or a NaN, is skipped; no points draws the frame and says so; one is a
+// dot, two a line). Page-computed numbers only, in Persian digits; colours are the page's tokens. The best scan point is ringed, the
+// estimate is a dashed line, the depth the operator set a dotted one.
+function vcalFocusCurveSvg(c) {
+  const W = 320, H = 150, PL = 36, PR = 10, PT = 12, PB = 28;
+  const pts = (Array.isArray(c.pts) ? c.pts : []).filter(p => p && vcalNum(p.z) !== null && vcalNum(p.score) !== null);
+  const scan = pts.filter(p => p.stage !== 'verify').sort((a, b) => a.z - b.z), ver = pts.filter(p => p.stage === 'verify');
+  let lo = vcalNum(c.top), hi = vcalNum(c.bottom);
+  if (lo === null || hi === null || !(hi > lo)) {
+    lo = pts.length ? Math.min(...pts.map(p => p.z)) : 0;
+    hi = pts.length ? Math.max(...pts.map(p => p.z)) : 1;
+  }
+  if (!(hi > lo)) { lo -= 0.5; hi += 0.5; }
+  const ymax = pts.length ? Math.max(...pts.map(p => p.score)) : 0;
+  const yTop = ymax > 0 ? ymax * 1.1 : 1;
+  const X = z => (PL + Math.min(1, Math.max(0, (z - lo) / (hi - lo))) * (W - PL - PR)).toFixed(1);
+  const Y = v => (PT + (1 - Math.min(1, Math.max(0, v / yTop))) * (H - PT - PB)).toFixed(1);
+  const t = (x, y, txt, anchor) => `<text x="${x}" y="${y}" font-size="10" text-anchor="${anchor}" style="fill:var(--dim)">${txt}</text>`;
+  const g = [];
+  g.push(`<rect x="${PL}" y="${PT}" width="${W - PL - PR}" height="${H - PT - PB}" style="fill:var(--accent-soft);stroke:var(--hair)"/>`);
+  const zr = vcalNum(c.zRef);
+  if (zr !== null && zr >= lo && zr <= hi) g.push(`<line x1="${X(zr)}" y1="${PT}" x2="${X(zr)}" y2="${H - PB}" stroke-dasharray="1 3" style="stroke:var(--dim)"/>`);
+  const pk = vcalNum(c.peak);
+  if (pk !== null && pk >= lo && pk <= hi) g.push(`<line x1="${X(pk)}" y1="${PT}" x2="${X(pk)}" y2="${H - PB}" stroke-dasharray="4 3" style="stroke:var(--ok)"/>`);
+  if (scan.length >= 2) g.push(`<polyline points="${scan.map(p => `${X(p.z)},${Y(p.score)}`).join(' ')}" style="fill:none;stroke:var(--accent);stroke-width:1.5"/>`);
+  scan.forEach(p => g.push(`<circle cx="${X(p.z)}" cy="${Y(p.score)}" r="2.5" style="fill:var(--accent)"/>`));
+  let best = null;
+  scan.forEach(p => { if (best === null || p.score > best.score) best = p; });
+  if (best) g.push(`<circle cx="${X(best.z)}" cy="${Y(best.score)}" r="6" style="fill:none;stroke:var(--ok);stroke-width:1.5"/>`);
+  ver.forEach(p => g.push(`<circle cx="${X(p.z)}" cy="${Y(p.score)}" r="4" style="fill:none;stroke:var(--warn);stroke-width:1.5"/>`));
+  g.push(t(PL, H - 14, vcalFa(lo, 2), 'start'), t(W - PR, H - 14, vcalFa(hi, 2), 'end'), t((PL + W - PR) / 2, H - 2, 'عمق (mm)، به سمت راست پایین‌تر', 'middle'));
+  g.push(t(PL - 3, PT + 8, vcalFa(yTop * 1e4, vcalScNd(yTop * 1e4)), 'end'), t(PL - 3, H - PB, '۰', 'end'));
+  if (!pts.length) g.push(t((PL + W - PR) / 2, (PT + H - PB) / 2, 'هنوز نمونه‌ای نیست', 'middle'));
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" style="max-width:${W}px;direction:ltr" role="img" aria-label="امتیاز تیزی بر حسب عمق نازل">${g.join('')}</svg>`;
+}
+// True when the Z at steps[j] is the restore: no measure follows it (waits skipped), as vcalFocusPlanCheck reads it.
+function vcalFocusIsRestore(steps, j) {
+  for (let q = j + 1; q < steps.length; q++) {
+    if (steps[q].op === 'wait') continue;
+    return steps[q].op !== 'measure';
+  }
+  return true;
+}
+// The server's own record of the focused nozzle's height (status.z_heights, mm below home) against the depth this page last SENT it to. That record
+// is what the server COMMANDED (Move-NozzleZ writes it from the target, even when the frame never left the PC), so this catches a Z moved by anything
+// else during the run - another window, the Z buttons, a manual command - and not a lift that did not move. The score of the next depth would be filed
+// under a depth the nozzle is not believed at. null, or {reason: 'bad_plan', detail: {k, why: 'focus_server_z', n, got, want}}.
+// ⚠ A comparison of two beliefs, never of the machine: the single-channel E-stop needs a person; no external device monitoring (EDM); no guard
+// interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so both numbers
+// are what was sent; 106r's effect on a Z lift is unproven.
+function vcalFocusServerZ(f, st, j) {
+  const zh = (st && st.z_heights && typeof st.z_heights === 'object') ? st.z_heights : {};
+  const steps = vcalNum(zh['z_' + f.nozzle]);
+  const got = steps !== null && f.ppm !== null ? steps / f.ppm : null;
+  const tol = (f.ppm !== null ? 0.5 / f.ppm : 0) + VCAL_ENV_TOL_MM + 1e-9;   // the server rounds the depth it was sent to whole steps
+  if (got === null || vcalNum(f.z) === null || Math.abs(got - f.z) > tol) {
+    return { reason: 'bad_plan', detail: { k: j + 1, why: 'focus_server_z', n: f.nozzle, got, want: f.z } };
+  }
+  return null;
+}
+// An «ok» verdict against its own figures, with this page's limits: the series pair up, the peak is a depth inside the confirmed window, the verify
+// score reaches its minimum, and the brightness trend and scatter are inside their limits. null, or the first thing that disagrees (a key of
+// VCAL_FOCUS_OWN_FA.focus_ok_inconsistent's table).
+// ⚠ A bookkeeping step that moves nothing, but it decides whether the depth the nozzle was left at is reported as a result: the single-channel E-stop
+// needs a person; no external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
+// undetected; the vendor boards acknowledge nothing, so that depth is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusOkCheck(f, r) {
+  const tol = VCAL_ENV_TOL_MM + 1e-9;
+  if (vcalFocusSeries(r).filter(p => p.stage !== 'verify').length < 3) return 'series';       // a peak needs a depth on each side of it: three scan depths at the least (the verify point is not one)
+  const pk = vcalNum(r.peak_mm);
+  if (pk === null || vcalNum(f.top) === null || vcalNum(f.bottom) === null || pk < f.top - tol || pk > f.bottom + tol) return 'peak';
+  const v = (r.verify && typeof r.verify === 'object') ? r.verify : {};
+  if (vcalNum(v.score) === null || vcalNum(v.need) === null || v.score < v.need) return 'verify';
+  const tr = vcalNum(r.mean_drift_rel), jt = vcalNum(r.mean_jitter_rel);
+  if (tr === null || tr > VCAL_FOCUS_LIM.drift_max + 1e-9) return 'drift';
+  if (jt === null || jt > VCAL_FOCUS_LIM.jitter_max + 1e-9) return 'jitter';
+  return null;
+}
+// What a run that ended before a restore leaves behind, for the next run's confirm: the nozzle is at the last depth SENT (a belief), which can be
+// below the depth the operator set, and the next run takes whatever the status believes then as ITS hand-set depth. In memory only, until the page
+// is reloaded; the status itself is what the next run reads. A run that moved nothing keeps what was remembered. ok: the verdict was ok.
+// ⚠ It moves nothing and the depth it keeps is a belief (what was sent): the single-channel E-stop needs a person; no external device monitoring
+// (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge
+// nothing; 106r's effect on a Z lift is unproven.
+function vcalFocusRemember(run, ok) {
+  const f = run.focus;
+  if (!f) return;
+  if (ok === true) { VCAL.focusLeft = null; return; }
+  if (!(f.moves > 0 || f.sending !== null)) { VCAL.focusLeft = f.left || null; return; }
+  VCAL.focusLeft = f.restored !== true && vcalNum(f.z) !== null && vcalNum(f.zRef) !== null && Math.abs(f.z - f.zRef) > VCAL_ENV_TOL_MM
+    ? { nozzle: f.nozzle, z: f.z, zRef: f.zRef } : null;
+}
+// The tiles and the curve of a run so far (fin: the finish answer, once there is one).
+function vcalFocusShow(run, fin) {
+  const f = run.focus, ui = run.ui;
+  if (!f || !ui) return;
+  const r = fin && fin.result && typeof fin.result === 'object' ? fin.result : null;
+  const series = r ? vcalFocusSeries(r) : [];
+  const pts = series.length ? series : f.points;
+  if (ui.curve) {
+    vcalSetHtml(ui.curve, vcalFocusCurveSvg({ pts, top: f.top, bottom: f.bottom, zRef: f.zRef, peak: r ? vcalNum(r.peak_mm) : null }));
+  }
+  if (!ui.table) return;
+  const scan = pts.filter(p => p.stage !== 'verify' && vcalNum(p.score) !== null);
+  let best = null;
+  scan.forEach(p => { if (best === null || p.score > best.score) best = p; });
+  const last = f.points.length ? f.points[f.points.length - 1] : null;
+  const tiles = [
+    vcalTile('عمق فعلی (فرمان)', vcalMm(f.z)),
+    vcalTile('آخرین امتیاز', last ? vcalSc(last.score) : 'نامعلوم'),
+    vcalTile('بهترین تا حالا', best ? `${vcalSc(best.score)} در ${vcalMm(best.z)}` : 'نامعلوم'),
+    vcalTile('عمق‌های بررسی‌شده', `${vcalN(scan.length)}${f.maxDepths ? ` از حداکثر ${vcalN(f.maxDepths)}` : ''}`),
+  ];
+  if (r) {
+    const v = (r.verify && typeof r.verify === 'object') ? r.verify : {};
+    tiles.push(vcalTile('قله‌ی برآوردشده', vcalMm(r.peak_mm)),
+      vcalTile('بازبینی (امتیاز / حداقل)', `${vcalSc(v.score)} / ${vcalSc(v.need)}`),
+      vcalTile('روند روشنایی', vcalNum(r.mean_drift_rel) === null ? 'نامعلوم' : `${vcalN(r.mean_drift_rel * 100, 1)}٪`),
+      vcalTile('نوسان روشنایی', vcalNum(r.mean_jitter_rel) === null ? 'نامعلوم' : `${vcalN(r.mean_jitter_rel * 100, 1)}٪`),
+      vcalTile('فرمان‌های Z', `${vcalN(f.moves)}${vcalNum(f.maxMoves) !== null ? ` از ${vcalN(f.maxMoves)}` : ''}`));
+  }
+  vcalSetHtml(ui.table, tiles.join(''));
+}
+// The end of a run: the camera service's verdict. ok: the nozzle stays at the estimate; fail: the reason with its figures and where the
+// nozzle is (visionFa with the run). Both say it is a COMMANDED depth. Nothing is stored, activated or written. true when ok.
+// ⚠ The report moves nothing, and the standing residuals hold for the moves that led to it: the single-channel E-stop needs a person; no
+// external device monitoring (EDM); no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected;
+// the vendor boards acknowledge nothing, so the depth reported is a belief; 106r's effect on a Z lift is unproven.
+function vcalFocusFinish(run, fin) {
+  const f = run.focus;
+  const r = (fin.result && typeof fin.result === 'object') ? fin.result : {};
+  if (fin.verdict !== 'ok' && fin.verdict !== 'fail') {
+    return vcalEnd(run, { reason: 'bad_plan', detail: { k: null, why: 'focus_verdict' } });
+  }
+  const ok = fin.verdict === 'ok';
+  // An ok verdict is checked against its own figures with this page's limits: one that contradicts itself is not shown as a result.
+  if (ok) {
+    const inc = vcalFocusOkCheck(f, r);
+    if (inc) return vcalEnd(run, { reason: 'bad_plan', detail: { k: null, why: 'focus_ok_inconsistent', what: inc } }, 'finish');
+  }
+  vcalFocusRemember(run, ok);
+  const fx = Object.assign({}, f, { result: r });
+  const N = vcalN(f.nozzle);
+  const g = vcalFocusFig(fx);
+  const tol = VCAL_ENV_TOL_MM + 1e-9;
+  const L = [];
+  if (ok) {
+    // Blocks 2 and 3 measure nozzle 1: this depth is theirs only when the focused nozzle is nozzle 1. The tip check that follows reads whatever nozzle is under the camera.
+    L.push(`${vcalVerdictTag('ok')} تیزترین عمق نازل ${N} پیدا شد: ${vcalMm(r.peak_mm)} (بهترین عمق اندازه‌گرفته‌شده ${vcalMm(r.best_mm)}). نازل همان‌جا مانده، ` +
+      (f.nozzle === 1 ? 'پس مرحله‌ی ۲ و ۳ آن را عمقِ دست‌تنظیم می‌گیرند.' : `ولی مرحله‌ی ۲ و ۳ نازل ۱ را می‌سنجند و عمق نازل ۱ را از خودش می‌گیرند، نه از این نازل؛ این عمق فقط برای نازل ${N} است.`) +
+      ` «نوک دیده می‌شود؟» که بعد از این خودکار زده می‌شود همان نازلی را می‌بیند که زیر دوربین پایین است (باید نازل ${N} باشد). ${vcalFocusWhere(fx)}`);
+  } else {
+    // visionFa's text opens with its own ⛔; the tag carries the mark here, once.
+    L.push(`${vcalVerdictTag('fail')} ${visionFa({ reason: fin.reason, detail: fin.detail }, 'finish', fx).replace(/^⛔\s*/, '')}`);
+    if (!f.restored) L.push(`⚠ برنامه تمام شد ولی فرمان برگرداندن نازل به عمق شما فرستاده نشد؛ نازل ${N} همان‌جایی است که آخرین فرمان گذاشت.`);
+  }
+  const v = g.verify;
+  L.push(`${vcalN(g.n)} عمق بررسی شد` + (vcalNum(r.deepest_mm) !== null ? ` (تا ${vcalMm(r.deepest_mm)})` : '') + `، ${vcalN(f.moves)} فرمان Z از حداکثر ${vcalN(f.maxMoves)}` +
+    (ok ? `؛ بازبینی: امتیاز ${vcalSc(v.score)} در برابر حداقل ${vcalSc(v.need)}؛ روند روشنایی بین عمق‌ها ${g.drift === null ? 'نامعلوم' : vcalN(g.drift * 100, 1) + '٪'} (حد ${vcalN(VCAL_FOCUS_LIM.drift_max * 100, 0)}٪) و نوسانش ${g.jitter === null ? 'نامعلوم' : vcalN(g.jitter * 100, 1) + '٪'} (حد ${vcalN(VCAL_FOCUS_LIM.jitter_max * 100, 0)}٪)` : '') +
+    '. امتیازها در ۱۰۰۰۰ ضرب شده‌اند و فقط نسبت به هم در همین اجرا معنی دارند.');
+  // The count of Z commands is this page's own (it sent them); a different figure from the camera service is said, not averaged away.
+  if (vcalNum(r.moves) !== null && r.moves !== f.moves) {
+    L.push(`⚠ سرویس دوربین ${vcalN(r.moves)} فرمان Z شمرده، ولی این صفحه ${vcalN(f.moves)} فرمان فرستاد؛ عدد این صفحه درست است چون خودش فرستاد.`);
+  }
+  if (vcalNum(r.left_at_mm) !== null && vcalNum(f.z) !== null && Math.abs(r.left_at_mm - f.z) > tol) {
+    L.push(`⚠ سرویس دوربین می‌گوید نازل روی ${vcalMm(r.left_at_mm)} مانده، ولی این صفحه آخرین فرمان را به ${vcalMm(f.z)} فرستاد؛ عدد این صفحه درست است چون فرمان را خودش فرستاد، و باز هم فقط یک باور است.`);
+  }
+  if (ok) {
+    L.push('⚠ قله‌ی امتیاز ثابت نمی‌کند که نوک است: ممکن است سطح دیگری (حلقه، لکه) تیزتر باشد. منحنی را بخوانید و نتیجه‌ی «نوک دیده می‌شود؟» را که پایین می‌آید ببینید. روش فقط روی تصویر شبیه‌سازی‌شده آزموده شده است، نه روی تصویر واقعی این دستگاه.');
+  }
+  L.push(vcalZBeliefHtml(vcalZBeliefs()));
+  VCAL.log = L;
+  vcalFocusShow(run, fin);
+  vcalRender();
+  // The job log line: the Persian name first, then the service's reason id (a line to search by, as the other kinds do); an ok verdict without a
+  // number for the peak reads «نامعلوم», never a depth the page made up.
+  logAction(`کالیبراسیون ${VCAL_KIND_FA.focus}: ${ok ? `تیزترین عمق ${vcalNum(r.peak_mm) === null ? 'نامعلوم' : vcalFa(r.peak_mm, 2) + ' mm'}` : `پیدا نشد: ${VCAL_FOCUS_REASON_FA[fin.reason] || 'دلیل ناشناخته'} (${String(fin.reason || '')})`} (گزارش، چیزی ذخیره نشد).`);
+  return ok;
+}
+// The reasons a scan can fail with, in a few words (the job log's first words; the full text is VISION_FA's).
+const VCAL_FOCUS_REASON_FA = {
+  focus_dark: 'تصویر تاریک', focus_no_signal: 'امتیاز بی‌نشانه', focus_flat: 'امتیاز تخت', focus_peak_above_window: 'قله بالاتر از بازه',
+  focus_peak_below_window: 'قله پایین‌تر از بازه', focus_low_prominence: 'قله‌ی کم‌برجسته', focus_saturated: 'تصویر سفیدشده',
+  focus_exposure_unstable: 'روشنایی ناپایدار', focus_verify_failed: 'بازبینی رد شد', focus_move_budget: 'بیش از حد فرمان Z',
+};
+// The form: the nozzle (1 to the fitted count), the window (fixed: VCAL_FOCUS_WINDOW_MM) and the Z wait.
+function vcalFocusParams() {
+  const sel = document.getElementById('vcalFocusNoz');
+  const n = sel ? Number(sel.value) : NaN;
+  const count = vcalNozzleCount(machineState);
+  if (!Number.isInteger(n) || n < 1 || n > count) return { bad: { field: 'نازل', min: 1, max: count } };
+  const zms = vcalField('vcalZMsPerMm', VCAL_Z_MS_MIN, 2000, 'انتظار برای هر میلی‌متر بالا رفتن Z (ms)');
+  if (zms.bad) return { bad: zms.bad };
+  return { params: { nozzle: n, window_mm: VCAL_FOCUS_WINDOW_MM.slice(), z_ms_per_mm: zms.v } };
+}
+// The nozzle list (one per fitted nozzle, those the last head reset did not home marked) and the button's label. No I/O.
+function vcalFocusRender() {
+  const sel = document.getElementById('vcalFocusNoz');
+  if (sel) {
+    const st = machineState || {};
+    const keep = Number(sel.value);
+    const unhomed = st.z_homed === true ? vcalUnhomedList(st.z_unhomed) : [];
+    const count = vcalNozzleCount(st);
+    sel.innerHTML = Array.from({ length: count }, (_, i) => i + 1)
+      .map(k => `<option value="${k}">${faNum(String(k))}${unhomed.includes(k) ? ' (ریست هد بالا رفتنش را ندید)' : ''}</option>`).join('');
+    sel.value = String(Number.isInteger(keep) && keep >= 1 && keep <= count ? keep : 1);
+  }
+  const nn = document.getElementById('vcalFocusNozNote');
+  if (nn) {
+    const st = machineState || {};
+    const un = st.z_homed === true ? vcalUnhomedList(st.z_unhomed) : [];
+    nn.textContent = 'نازلی که با دست روی دوربین پایین گذاشته‌اید؛ عمقی که برایش تنظیم کرده‌اید مرجع بازه است.' +
+      (sel && un.includes(Number(sel.value)) ? ' ⚠ ریست هد بالا رفتن این نازل را ندید، پس ارتفاعش معلوم نیست و فوکوس خودکار برایش شروع نمی‌شود.' : '');
+  }
+  const env = document.getElementById('vcalFocusEnv');
+  if (env) env.textContent = `تا ${vcalFa(-VCAL_FOCUS_WINDOW_MM[0], 0)} mm بالاتر و ${vcalFa(VCAL_FOCUS_WINDOW_MM[1], 1)} mm پایین‌تر از عمق شما`;
+}
+// «فوکوس خودکار نوک»: the focus of one nozzle's tip through vcalRun (one confirm, then Z only), and - when it found the focus - the tip check,
+// which moves nothing and never blocks.
+// ⚠ This moves a Z lift on its own. The single-channel E-stop needs a person; no external device monitoring (EDM); no guard interlock; no
+// controller- or drive-enforced travel limit; racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so every Z height
+// is a belief; 106r's effect on a Z lift is unproven. First time: speed level 1, a hand on the E-stop, and read the curve.
+async function vcalFocus() {
+  // The tip line below belongs to one run: a new click starts with it empty, so a number from the last run never sits under this run's verdict.
+  vcalSetHtml('vcalFocusTipOut', '');
+  // The list is drawn when the tab opens and at boot, not here: a nozzle chosen and no longer fitted is refused (vcalFocusParams), never silently replaced by nozzle 1.
+  const p = vcalFocusParams();
+  if (p.bad) { vcalReport(VCAL_UI.focus, [VISION_FA.bad_input(p.bad)]); return false; }
+  const ok = await vcalRun('focus', p.params, VCAL_UI.focus);
+  if (ok === true) await vcalTipCheck(VCAL_UI.focus_tip, 'بررسی خودکار بعد از فوکوس (فقط اطلاع می‌دهد؛ چیزی را جابه‌جا یا متوقف نمی‌کند):');
+  return ok;
 }
 
 // --- Block 4 (a part on the nozzle) and block R (plan0201 section 6, C7) ----------------------------
@@ -6002,6 +6925,7 @@ async function vcalBoot() {
   vcalB1Envelope();
   vcalB2Envelope();
   vcalB3Render();
+  vcalFocusRender();
   const a = await vcalLoadActive();
   const g = machineState && machineState.gantry_cfg;
   if (!a || !a.ok || !g || typeof g !== 'object') return;
@@ -6115,14 +7039,15 @@ async function vcalAxes() {
   return vcalRun('axes', p.params, VCAL_UI.axes);
 }
 // 🔍: one look through the camera; nothing moves.
-async function vcalLook(ui, path, render) {
+// prefix: a line put above the answer (the automatic focus's tip check says what it is and that it moves nothing).
+async function vcalLook(ui, path, render, prefix) {
   if (VCAL.busy) { vcalReport(ui, [VISION_FA.session_busy({ here: true })]); return; }
   if (VCAL.checkBusy) return;
   VCAL.checkBusy = true;
-  vcalReport(ui, ['نگاه با دوربین...']);
+  vcalReport(ui, [prefix, 'نگاه با دوربین...']);
   try {
     const r = await vc(path);
-    vcalReport(ui, [r.ok ? render(r) : visionFa(r, 'check')]);
+    vcalReport(ui, [prefix, r.ok ? render(r) : visionFa(r, 'check')]);
   } finally {
     VCAL.checkBusy = false;
   }
@@ -6133,35 +7058,62 @@ async function vcalPlateCheck() {
   await vcalLook(VCAL_UI.plate, `/dots?cam=top&pitch_mm=${encodeURIComponent(p.v)}`, r =>
     `✓ صفحه دیده می‌شود: ${vcalN(r.n)} نقطه · ${vcalN(r.um_per_px, 2)} µm/px · چرخش ${vcalN(r.rot_deg, 2, true)}° · خطای شبکه ${vcalN(r.rms_um, 1)} µm · پوشش تصویر ${vcalN(vcalPct(r.hull_frac), 0)}٪ · فریم #${vcalN(r.seq)}`);
 }
-async function vcalTipCheck() {
-  await vcalLook(VCAL_UI.tipgrid, '/tip?cam=bottom', r =>
-    `✓ نوک دیده می‌شود: u ${vcalN(r.u, 1)}، v ${vcalN(r.v, 1)} px · شعاع ${vcalN(r.r_px, 1)} px · تیزی ${vcalN(r.sharpness, 1)} · فریم #${vcalN(r.seq)}`);
+// 🔍 on block 2 (no arguments: the tip grid's output), and the automatic focus's own check after a success (its output, a prefix line).
+// The click handler passes an event only through onclick="vcalTipCheck()", which passes nothing.
+async function vcalTipCheck(ui, prefix) {
+  await vcalLook(ui && typeof ui === 'object' && ui.out ? ui : VCAL_UI.tipgrid, '/tip?cam=bottom', r =>
+    `✓ نوک دیده می‌شود: u ${vcalN(r.u, 1)}، v ${vcalN(r.v, 1)} px · شعاع ${vcalN(r.r_px, 1)} px · تیزی ${vcalN(r.sharpness, 1)} · فریم #${vcalN(r.seq)}`,
+    typeof prefix === 'string' ? esc(prefix) : null);
 }
-// The sharpness monitor: every 0.7 s while it is on, this tab is open, the page is visible, no plan of
-// this page runs, and its last look has been answered.
+// The sharpness monitor (R2): every VCAL_SHARP_MS while it is on, this tab is open, the page is visible, no plan of this page runs, and its
+// last look has been answered, the camera service's focus score of the bottom camera (GET /focus: the median of three fresh frames, no tip
+// detection and no refusal for "not settled"), with the running maximum since it was switched on - so the operator can find the sharpest
+// depth with the Z buttons even when no tip is detected. A score is relative: only against the other scores of the same session.
+// Switching it on or off starts the maximum again. Nothing here moves the machine. Plain numbers through vcalN; the answer's own strings
+// are never printed.
+const VCAL_SHARP_MS = 1000;
+// The monitor reads nothing off the calibration tab, and a running maximum is only comparable within one scene: leaving the tab, or starting a run that
+// moves a nozzle, starts the maximum and the line afresh (the switch itself stays as it was).
+function vcalSharpReset() {
+  VCAL.sharpMax = null;
+  vcalSetHtml('vcalSharpOut', '');
+}
 function vcalSharpToggle() {
   VCAL.sharpOn = !VCAL.sharpOn;
+  VCAL.sharpMax = null;
   const b = document.getElementById('vcalSharpLive');
   if (b) {
     b.setAttribute('aria-pressed', VCAL.sharpOn ? 'true' : 'false');
     b.textContent = VCAL.sharpOn ? 'پایش تیزی: روشن' : 'پایش تیزی: خاموش';
   }
-  if (VCAL.sharpOn && VCAL.sharpTimer === null) VCAL.sharpTimer = setInterval(vcalSharpTick, 700);
+  if (VCAL.sharpOn && VCAL.sharpTimer === null) VCAL.sharpTimer = setInterval(vcalSharpTick, VCAL_SHARP_MS);
   if (!VCAL.sharpOn && VCAL.sharpTimer !== null) {
     clearInterval(VCAL.sharpTimer);
     VCAL.sharpTimer = null;
     vcalSetHtml('vcalSharpOut', '');
   }
 }
+// The monitor's line: the score now, the largest so far in this session, the share of it, whether the reading settled, the brightness, the
+// saturated share (a warning from 1 %), the frame. r: an ok /focus answer; max: the running maximum including this score.
+function vcalSharpFa(r, max) {
+  const sc = vcalNum(r.score);
+  const pc = sc !== null && max !== null && max > 0 ? vcalN(100 * sc / max, 0) + '٪' : 'نامعلوم';
+  let s = `تیزی ${vcalSc(r.score)} · بیشترین تا حالا ${vcalSc(max)} (الان ${pc} آن) · ${r.resolved === false ? 'امتیاز از نویز خودش بیشتر نیست (چیز تیزی دیده نمی‌شود)، پس جا افتادنش معنی ندارد' : r.settled === true ? 'عدد جا افتاده' : r.settled === false ? 'عدد هنوز جا نیفتاده (تصویر یا Z در حال تغییر است)' : 'جا افتادن نامعلوم'}` +
+    ` · روشنایی ${vcalN(r.mean, 1)} از ۲۵۵ · فریم #${vcalN(r.seq)}`;
+  if (vcalNum(r.sat) !== null && r.sat >= 0.01) s += ` · ⚠ ${vcalN(r.sat * 100, 1)}٪ پیکسل‌ها اشباع‌اند (نور را کم کنید)`;
+  return s + '. امتیاز در ۱۰۰۰۰ ضرب شده و فقط نسبت به بقیه‌ی همین پایش معنی دارد.';
+}
 async function vcalSharpTick() {
   if (!VCAL.sharpOn || VCAL.busy || VCAL.sharpBusy || document.hidden || currentActiveTab !== 'calib') return;
   VCAL.sharpBusy = true;
   try {
-    const r = await vc('/tip?cam=bottom', undefined, 5000);
+    const r = await vc(`/focus?cam=bottom&frames=${VCAL_SHARP_FRAMES}`, undefined, 5000);
     if (!VCAL.sharpOn) return;
-    vcalSetHtml('vcalSharpOut', r.ok
-      ? `تیزی ${vcalN(r.sharpness, 1)} · شعاع نوک ${vcalN(r.r_px, 1)} px · u ${vcalN(r.u, 1)} · v ${vcalN(r.v, 1)} · فریم #${vcalN(r.seq)}`
-      : visionFa(r, 'check'));
+    if (r.ok) {
+      const sc = vcalNum(r.score);
+      if (sc !== null && (VCAL.sharpMax === null || sc > VCAL.sharpMax)) VCAL.sharpMax = sc;
+    }
+    vcalSetHtml('vcalSharpOut', r.ok ? vcalSharpFa(r, VCAL.sharpMax) : visionFa(r, 'sharp'));
   } finally {
     VCAL.sharpBusy = false;
   }

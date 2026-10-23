@@ -1,6 +1,7 @@
 """
 Pure vision for the 0201 accuracy work: dot plates, nozzle tips, chips on the nozzle, and
-the algebra that turns them into a place correction.
+the algebra that turns them into a place correction; and the detection-free focus score and Z scan
+rule of the nozzle-tip autofocus (focus_stats, FocusScan).
 
 Nothing in this module touches a camera, a socket, a file or the machine. Every function
 takes numbers or an image and returns numbers, so every one of them can be - and is -
@@ -999,7 +1000,7 @@ def _tip_edges(gf, cx, cy, r0, bright, n_rays=180, step=0.25, tip_level=None):
 # candidate lying inside another one's box as "a hole". A big soft ring or arc round the tip (a feature at
 # another depth, a lamp reflection) is such a component; it dismissed the tip and was fitted instead, with edge
 # points taken half from the tip and half from the ring, and the circle moved 15-60 px from frame to frame.
-# The numbers are SIMULATED (scripts/ of the diag-A study), a DECISION and not a measurement of this machine:
+# The numbers are SIMULATED (the diag-A study that preceded this work, not kept in this repository), a DECISION and not a measurement of this machine:
 # over 265 true-tip fits roundness was at most 0.021 of the radius at blur sigma 0.8-14 px, and over 180
 # ring-like fits at least 0.020 (median 0.081). Only a qualified candidate may swallow another, only a
 # qualified one may win, and two qualified circles of ONE polarity, one inside the other, are ambiguous: the
@@ -1899,6 +1900,552 @@ def settle_cause(res):
             "frames": [{"u": round(float(r["u"]), 2), "v": round(float(r["v"]), 2), "r_px": round(float(r["r_px"]), 2),
                         "edge_rms_px": round(float(r.get("edge_rms_px", 0.0)), 3), "polarity": r.get("polarity"),
                         "edge_w_px": None if r.get("edge_w_px") is None else round(float(r["edge_w_px"]), 2)} for r in res]}
+
+
+# =======================================================================================
+# Focus: a detection-free score of how sharp the picture is, and the rule that scans a nozzle's Z with it
+# =======================================================================================
+#
+# What it answers
+#   1. focus_stats / focus_score: one number per frame, "how sharp is the picture", that needs NO tip
+#      detection, no bottom map and no threshold - so it works exactly where detect_tip() does not (the tip is out
+#      of focus, or a fixed ring or arc round it swallows the detector).
+#   2. FocusScan: given those numbers at a series of Z depths, where to measure next, when to stop and where the
+#      best depth is. A pure state machine: the caller moves Z and takes the frames. This module has no clock, no
+#      I/O and no motion; it decides a number, and whoever sends it carries the residuals below.
+#   3. focus_peak / focus_verify / focus_settle_tol: the peak estimate, the check after the return move, the
+#      settle tolerance for the frames of one depth.
+#
+# Every figure below called "measured" was measured on SIMULATED through-focus series (a synthetic bottom-camera
+# scene rendered for the study this code was ported from; the study's scripts are not part of this repository).
+# Nothing here has been run on the machine, on a real camera or on a real nozzle. A constant called a DECISION
+# is a decision, not a measurement.
+#
+# The score (a DECISION; the evidence is in docs/camera-integration.md, section "فوکوس خودکار نوک نازل")
+#     D_l = 1/2 * ( mean (I(x+l, y) - I(x, y))^2  +  mean (I(x, y+l) - I(x, y))^2 )
+#           over the common support x < w-4, y < h-4 of the ROI,
+#     V   = (D_4 - D_1) / (2 * mean(I)^2)          ROI = the central 60 % of each side of the RAW Mono8 frame.
+# D_l is a structure function; (D_4 - D_1) / 2 equals the autocovariance difference C_1 - C_4 (Vollath family,
+# 0.09 % apart on simulated frames: boundary terms only). What follows from the form (each is also asserted by
+# scripts/test_focus_metric.py, not just claimed):
+#   * white noise cancels exactly in the mean: E[(n(x+l) - n(x))^2] = 2 sigma^2 for every l != 0, so D_4 - D_1
+#     has no noise term in its mean. Hot and dead pixels cancel in the MEAN for the same reason, NOT in the
+#     variance: measured (16 frames per cell, 40 hot and 20 dead pixels per 1.3 Mpx) at a ROI mean of 221 DN the sd
+#     of V was 0.91 x that of the same frames without them; at 13 DN it was 2.8 x and the mean of V was 2.8 %
+#     lower, so the cancellation in the mean is not exact there.
+#   * a slowly varying shading or a constant cancels (differences); the fixed outer ring and the dust are
+#     structure that does not change with Z and leave a floor of 0.08 .. 0.10 of the in-focus score (measured far
+#     from focus, |z| = 2.5 mm, k >= 12 px/mm; 0.097 in the 60 % window), and the peak is biased by <= 0.05 mm
+#     even when the ring is made 3 x stronger;
+#   * dividing by mean^2 makes it invariant to gain and exposure (a blur does not change the mean) as long as
+#     nothing CLIPS differently: with the owner-photo-like scene (bore at 250, a specular spot at 255) a uniform
+#     +-10 % gain between frames still moved V by 1.4 % rms because the highlights clip at +10 %, against 0.08 %
+#     for a scene with nothing near 255. NOT invariant to a black-level offset b (V scales as (m / (m + b))^2):
+#     pin the exposure for a sweep rather than rely on this.
+# Against sharpness() (central-difference gradient energy, the baseline), measured on the same simulated series:
+# the baseline keeps 0.74 / 0.53 / 0.35 of its peak far from focus (full / 60 % / 40 % window) while this score
+# keeps 0.098 / 0.097 / 0.097; under +-10 % gain between frames the baseline moved 7.9 % rms (photo-like scene)
+# against 1.4 % / 0.08 % for this score; with the field clipped by +-10 % drift the baseline's peak was off by
+# 0.19 .. 0.42 mm, this score's by 0.004 .. 0.015 mm.
+#
+# WARNING (the residuals that apply to ANY code that decides a Z depth; stated, not softened). FocusScan decides
+# depths for a nozzle lift. The machine has: a single-channel hardware E-stop that needs a person (nothing stops
+# the machine automatically except software that may itself have failed); no external device monitoring (EDM); no
+# guard interlock; NO controller- or drive-enforced travel limit (a PS100 drive ships with its own limits disabled,
+# PA20 = 1); racking (Y1 against Y2) undetected; the vendor boards acknowledge nothing, so every Z height here is
+# a BELIEF, commanded and never measured; and the effect of 106r on a Z lift is unproven (no software stop is
+# known to reach it). What this code does and does not do about that is in FocusScan's docstring.
+
+FOCUS_LAG_A = 1               # DECISION. Lag pairs compared on simulated replicates (frame noise at the peak, as % of
+FOCUS_LAG_B = 4               #   the in-focus score at 4 DN / far-field floor): (1,2) 0.42 / 0.084, (1,3) 0.22 / 0.093,
+                              #   (1,4) 0.14 / 0.103, (2,4) 0.17 / 0.110. (1,2) also breaks unimodality (wrong-way steps
+                              #   of up to 17 % of the peak in the full frame, 6.8 % in the 60 % window); (1,3) and (2,4)
+                              #   are acceptable alternatives.
+FOCUS_ROI_FRAC = 0.60         # DECISION: the central 60 % of each side (a fixed window; a per-frame blob is unstable)
+FOCUS_SAT_LEVEL = 254         # a Mono8 pixel at or above this counts as clipped
+FOCUS_SAT_MAX = 0.995         # DECISION: more of the ROI clipped than this leaves no contrast to measure (simulated:
+                              #   98.5 % clipped still found the peak to 0.014 mm; 100 % failed 'flat' in 8 of 9 runs
+                              #   and once returned a peak 0.025 mm off)
+FOCUS_MEAN_MIN = 8.0          # DECISION: a ROI mean below this (DN) is no picture (dark, or the light is off)
+FOCUS_SETTLE_REL = 0.03       # the existing sharpness settle floor (camera_service.SHARP_SETTLE_REL): the frames of
+                              #   one depth agree when (max - min) / mean of their scores is at most this, or more
+                              #   where the noise says so (focus_settle_tol)
+FOCUS_MEAN_DRIFT_MAX = 0.15   # DECISION: the TREND of the ROI mean over the depths of one scan - the change of the straight
+                              #   line fitted through the per-depth means, first depth to last, as a fraction of their
+                              #   average (focus_mean_drift) - may be at most this (focus_exposure_unstable). The study
+                              #   simulated +-10 % drift between frames and the peak moved 0.004 .. 0.015 mm; nothing
+                              #   larger was simulated, and how much a real nozzle's reflection of the ring lamp changes
+                              #   the mean between depths, or how the camera's exposure behaves, is unknown. A scan
+                              #   refused for this fails SAFE (the nozzle goes back to the depth the operator set).
+                              #   It is a trend, not the max - min of the means: that range counts frame-to-frame
+                              #   brightness jitter (mains flicker, an LED's PWM beating against the exposure) as drift,
+                              #   and refused scans whose peak was right (scripts/test_focus_metric.py t14, measured).
+FOCUS_MEAN_JITTER_MAX = 0.50  # DECISION: what is left of the means after the trend is taken out - the range of the residuals
+                              #   from the fitted line, as a fraction of the average (focus_mean_jitter) - may be at most
+                              #   this. V divides by the mean squared, so a brightness that jumps from depth to depth
+                              #   does not move the score much (t14 measures it), but a light that unstable is not a
+                              #   light the score can be read under, and the limit is looser than the trend's on purpose.
+                              #   Nothing larger than the t14 sweep was simulated; the real lamp's flicker is unknown.
+
+# var(V) = (NOISE_CA * x^2 * V + NOISE_CB * x^4) / n_px,  x = sigma_n / mean. FITTED on simulated replicates of one
+# scene (24 frames x 4 depths x 3 noise levels) and checked on three held-out scenes (16 frames each): predicted /
+# measured sd = 0.73 .. 1.65 (the sd of an sd from 16 frames is itself +-18 %). The real camera's noise is not
+# white and not Gaussian: treat it as a prior.
+FOCUS_NOISE_CA = 1.2
+FOCUS_NOISE_CB = 0.9
+FOCUS_SIG_N_MIN = 0.29        # 8-bit quantisation sd, 1/sqrt(12) DN: no noise estimate below it is believable
+
+
+class FocusParams(object):
+    """Tunable constants of the scan. All are DECISIONS; the ranges they were tried over are in
+    docs/camera-integration.md.
+
+    step         mm between depths (the existing vision_session.AXES_SWEEP_STEP_MM)
+    frames       fresh frames per depth; the score of a depth is their MEDIAN
+    fall_rel     a depth "fell" when its score is below (1 - fall_rel) x the best so far
+    n_fall       consecutive fallen depths that end the scan (the peak is "passed")
+    noise_k      a fall must also exceed noise_k x the frame noise (sigma of V)
+    flat_k       the sweep is "flat" when max - min < flat_k x the largest sigma of V
+    prom_rel     the peak must exceed the first (far) depth by this factor ...
+    prom_k       ... and by this many sigma
+    verify_rel   after the return move, the score must be >= (1 - verify_rel) x the best sample
+    settle_rel   the existing sharpness settle floor (peak-to-peak / mean of the frames of one depth)
+    settle_k     settle tolerance floor in sigma of V: tol = max(settle_rel, settle_k x rel. noise)
+    """
+    _DEFAULTS = dict(step=0.25, frames=3, fall_rel=0.10, n_fall=2, noise_k=4.0, flat_k=10.0,
+                     prom_rel=1.15, prom_k=8.0, verify_rel=0.10, settle_rel=FOCUS_SETTLE_REL, settle_k=5.0)
+
+    def __init__(self, **kw):
+        for k, v in self._DEFAULTS.items():
+            setattr(self, k, v)
+        for k, v in kw.items():
+            if k not in self._DEFAULTS:
+                raise TypeError("unknown FocusParams field %r" % k)
+            setattr(self, k, v)
+        if not (self.step > 0 and self.frames >= 1 and self.n_fall >= 1 and 0 < self.fall_rel < 1):
+            raise ValueError("bad FocusParams")
+
+    def with_(self, **kw):
+        d = dict((k, getattr(self, k)) for k in self._DEFAULTS)
+        d.update(kw)
+        return FocusParams(**d)
+
+
+def focus_roi(shape, frac=FOCUS_ROI_FRAC):
+    """(x0, y0, x1, y1) of the central window, `frac` of each side (the rounding the study used; for a 1280 x 1024
+    frame it is (256, 204, 1024, 819))."""
+    h, w = int(shape[0]), int(shape[1])
+    if not (0.05 < frac <= 1.0):
+        raise ValueError("frac")
+    cx, cy = (w - 1) / 2.0, (h - 1) / 2.0
+    hw, hh = frac * w / 2.0, frac * h / 2.0
+    x0, x1 = max(0, int(round(cx - hw))), min(w, int(round(cx + hw)))
+    y0, y1 = max(0, int(round(cy - hh))), min(h, int(round(cy + hh)))
+    return (x0, y0, x1, y1)
+
+
+def _focus_sqdiff(r, lag, span):
+    """D_lag of a float32 2-D array on the common support (see the comment above)."""
+    h, w = r.shape
+    dx = r[:, lag:w - span + lag] - r[:, :w - span]
+    dy = r[lag:h - span + lag, :] - r[:h - span, :]
+    return 0.5 * (float(np.mean(dx * dx, dtype=np.float64)) + float(np.mean(dy * dy, dtype=np.float64)))
+
+
+def _focus_noise_sigma(r, sat_level):
+    """White-noise sigma of a float32 ROI and the number of pixels it rests on: Immerkaer's 3x3 mask,
+    median-absolute-deviation (robust to edges), on every second pixel, over the 3x3 neighbourhoods that contain no
+    clipped pixel (a clipped pixel carries neither noise nor information; counting them would report 0 noise for a
+    mostly white picture). Includes the 8-bit quantisation (~0.29 DN).
+    When fewer than 2000 usable neighbourhoods remain (a picture that is almost all clipped) the MAD is not worth
+    computing: returns (FOCUS_SIG_N_MIN, number of unclipped pixels) - a clipped pixel is deterministic, so the
+    quantisation floor on the few pixels that are free is the honest figure. That branch is an extrapolation of the
+    noise model; the simulated series it was exercised on (98 % clipped) had no noise in the clipped part by
+    construction."""
+    t = (r[:-2, :-2] + r[:-2, 2:] + r[2:, :-2] + r[2:, 2:]
+         - 2.0 * (r[:-2, 1:-1] + r[1:-1, :-2] + r[1:-1, 2:] + r[2:, 1:-1]) + 4.0 * r[1:-1, 1:-1])
+    c = r >= sat_level
+    cc = (c[:-2, :-2] | c[:-2, 1:-1] | c[:-2, 2:] | c[1:-1, :-2] | c[1:-1, 1:-1] | c[1:-1, 2:]
+          | c[2:, :-2] | c[2:, 1:-1] | c[2:, 2:])
+    t = t[::2, ::2]
+    ok = ~cc[::2, ::2]
+    n_ok = int(np.count_nonzero(ok))
+    if n_ok < 2000:
+        return (FOCUS_SIG_N_MIN, max(1, int(np.count_nonzero(~c))))
+    t = t[ok]
+    med = float(np.median(t))
+    mad = float(np.median(np.abs(t - med)))
+    return (1.4826 * mad / 6.0, 4 * n_ok)
+
+
+def focus_stats(img, roi=None, lag_a=None, lag_b=None, sat_level=FOCUS_SAT_LEVEL):
+    """Everything the decisions need from ONE frame (a 2-D Mono8 array; a colour frame must be reduced to its luma
+    plane first). Returns a dict:
+        v        the score V (nan when the picture is unusable)
+        mean     ROI mean (DN)         sat      fraction of ROI pixels >= sat_level
+        sig_n    white-noise sigma (DN)         n_px    pixels the noise estimate rests on (ROI pixels not next to
+                                                        a clipped one)
+        sigma_v  predicted sd of V from frame to frame (absolute, V units; see FOCUS_NOISE_CA)
+        roi      the window used
+    Cost on a rendered 1280 x 1024 frame: 7.5 ms (numpy 2.5.3), one core, in the study's sandbox."""
+    a = np.asarray(img)
+    if a.ndim != 2:
+        raise ValueError("focus_stats wants a 2-D (Mono8) frame, got shape %r" % (a.shape,))
+    la = FOCUS_LAG_A if lag_a is None else int(lag_a)
+    lb = FOCUS_LAG_B if lag_b is None else int(lag_b)
+    if not (0 < la < lb):
+        raise ValueError("lags")
+    if roi is None:
+        roi = focus_roi(a.shape)
+    x0, y0, x1, y1 = roi
+    r = np.ascontiguousarray(a[y0:y1, x0:x1], dtype=np.float32)
+    h, w = r.shape
+    if h <= 2 * lb + 4 or w <= 2 * lb + 4:
+        raise ValueError("ROI too small for lag %d" % lb)
+    m = float(np.mean(r, dtype=np.float64))
+    out = {"v": float("nan"), "mean": m, "sat": float(np.mean(r >= sat_level)), "sig_n": float("nan"),
+           "n_px": int(h * w), "sigma_v": float("nan"), "roi": tuple(roi)}
+    if not (m >= FOCUS_MEAN_MIN and math.isfinite(m)):
+        return out
+    v = (_focus_sqdiff(r, lb, lb) - _focus_sqdiff(r, la, lb)) / (2.0 * m * m)
+    out["v"] = v
+    sig, n_eff = _focus_noise_sigma(r, sat_level)
+    if n_eff > 0:
+        out["sig_n"], out["n_px"] = sig, n_eff
+        out["sigma_v"] = focus_noise_abs(max(v, 0.0), m, max(sig, FOCUS_SIG_N_MIN), n_eff)
+    return out
+
+
+def focus_score(img, roi=None):
+    """V of one frame (nan when unusable)."""
+    return focus_stats(img, roi)["v"]
+
+
+def focus_noise_abs(v, mean, sig_n, n_px):
+    """Predicted frame-to-frame sd of V (absolute): sqrt((CA x^2 V + CB x^4) / n), x = sig_n / mean."""
+    x = sig_n / mean
+    return math.sqrt((FOCUS_NOISE_CA * x * x * max(v, 0.0) + FOCUS_NOISE_CB * x ** 4) / float(n_px))
+
+
+def frame_problem(st):
+    """None when the frame may be used, else 'dark' | 'no_signal'.
+    Clipping is NOT judged per frame. A far-from-focus frame of a clipped scene is legitimately 100 % clipped (the
+    tip's blur has vanished into the white field); what must not be clipped away is the contrast at the BEST depth,
+    and FocusScan checks exactly that with the `sat` it is fed (FOCUS_SAT_MAX). Measured on the simulated series
+    (gate disabled on purpose): 98 % of the ROI at 255 at the best depth still found the peak to 0.007 .. 0.014 mm;
+    at 100 % the sweep failed 'flat' in 8 of 9 runs and once returned a peak 0.025 mm off. The FOCUS_SAT_MAX gate
+    is therefore a conservative DECISION (it refuses a result of unknown quality), not a protection against a
+    measured large error.
+    'dark': below FOCUS_MEAN_MIN. At ROI means of 11 .. 44 DN (gain 0.05 .. 0.20 of the study scene, 6 seeds each)
+    the scan found the peak on 36 of 36 simulated sweeps without hot pixels (worst error 0.007 mm) and on 35 of 36
+    with 60 hot/dead pixels per 1.3 Mpx (the one miss failed safe, 'low_prominence', at 15.5 DN; worst error 0.037
+    mm at 11 DN). A separate single-seed exposure sweep failed safe ('flat') at 13.3 DN, so below ~20 DN a scan may
+    fail; it was never wrong.
+    'no_signal': the score or its predicted noise is not a finite number (a degenerate picture)."""
+    if not (math.isfinite(st["mean"]) and st["mean"] >= FOCUS_MEAN_MIN):
+        return "dark"
+    if not math.isfinite(st["v"]) or not math.isfinite(st["sigma_v"]):
+        return "no_signal"
+    return None
+
+
+def focus_spread(values):
+    """(max - min) / mean of the frames' scores; inf for a mean that is not positive (the same shape as
+    camera_service._sharp_spread)."""
+    vals = [float(v) for v in values]
+    if not vals or not all(math.isfinite(v) for v in vals):
+        return float("inf")
+    m = sum(vals) / len(vals)
+    if not m > 0.0:
+        return float("inf")
+    return (max(vals) - min(vals)) / m
+
+
+def focus_settle_tol(sigma_v, v, p=None):
+    """Tolerance of focus_spread: max(settle_rel, settle_k x sigma_v / v). With a tip in focus the relative noise
+    is 0.03 .. 0.5 % and the 3 % floor governs; far from focus (V ~ 10 % of the peak) the relative noise is 0.2 ..
+    2.2 % at 1 .. 4 DN of noise and the second term governs, so a still nozzle in a blurred picture is not reported
+    as 'not settled'."""
+    p = p or FocusParams()
+    rel = sigma_v / v if v > 0 else float("inf")
+    return max(p.settle_rel, p.settle_k * rel)
+
+
+def focus_peak(zs, ss):
+    """Sub-step peak of a sampled score: a parabola through 1/S^2 at the three samples around the largest. Why
+    1/S^2: the gradient energy of a blurred edge goes as 1/sigma and sigma(z)^2 is a parabola in z, so 1/S^2 IS a
+    parabola in z for the tip's contribution. Measured (simulated): peak error 0.001 .. 0.005 mm mean (k 3 .. 25
+    px/mm; max 0.015) against 0.005 .. 0.036 mm for a parabola on S (max 0.053); 0.014 / 0.023 mm at k = 50 / 80
+    (the peak is then narrower than the 0.25 mm step) against 0.040 / 0.042.
+    Returns (z_hat, method). The offset is clamped to +-half a step. Needs an interior maximum: (nan, 'edge')
+    otherwise."""
+    zs = [float(z) for z in zs]
+    ss = [float(s) for s in ss]
+    n = len(ss)
+    if n < 3 or len(zs) != n:
+        return (float("nan"), "edge")
+    b = max(range(n), key=lambda i: ss[i])
+    if b == 0 or b == n - 1:
+        return (float("nan"), "edge")
+    h0, h1 = zs[b] - zs[b - 1], zs[b + 1] - zs[b]
+    if not (h0 > 0 and h1 > 0 and abs(h0 - h1) <= 1e-6 * max(h0, h1) + 1e-9):
+        return (zs[b], "argmax")          # unequal spacing: no vertex formula claimed
+    y0, y1, y2 = ss[b - 1], ss[b], ss[b + 1]
+    if min(y0, y1, y2) > 0.0:
+        method = "inv2"
+        y0, y1, y2 = 1.0 / (y0 * y0), 1.0 / (y1 * y1), 1.0 / (y2 * y2)     # a parabola with a MINIMUM
+    else:
+        method = "par"                                                      # not positive: parabola on S
+    den = y0 - 2.0 * y1 + y2
+    x = 0.0 if den == 0.0 else 0.5 * (y0 - y2) / den                        # vertex, same formula for max or min
+    if not math.isfinite(x):
+        return (zs[b], "argmax")
+    x = max(-0.5, min(0.5, x))
+    return (zs[b] + x * h0, method)
+
+
+def focus_verify(result, s_v, sigma_v, p=None):
+    """After the return move to result['z']: is the score there not worse than the best SAMPLE of the scan? s_v is
+    the median of the frames at the return depth. A sample was seen at the best depth, so the vertex must score at
+    least about that; a lower score means the belief about Z is wrong (the lift does not acknowledge a move) or a
+    transient made the scan's peak (a dip taken for a fall)."""
+    return bool(s_v >= focus_verify_need(result, sigma_v, p))
+
+
+def focus_verify_need(result, sigma_v, p=None):
+    """The lowest score focus_verify accepts at the return depth: s_peak less the larger of verify_rel x s_peak and
+    noise_k x the larger of the two noises. The report states it next to the score that was read."""
+    p = p or FocusParams()
+    sp = result["s_peak"]
+    return sp - max(p.verify_rel * sp, p.noise_k * max(sigma_v, result["sigma_peak"]))
+
+
+def _mean_fit(means):
+    """(trend, jitter) of the ROI means of the depths of one scan, or None when there are fewer than two means or one
+    is not a positive finite number. Least-squares line through (depth index, mean): trend = |slope| x (n - 1) /
+    average (the fitted change from the first depth to the last, as a fraction of the average); jitter = (largest -
+    smallest residual from that line) / average. Two means fit exactly, so their jitter is 0 and their trend is
+    |difference| / average."""
+    vals = [float(m) for m in means] if means is not None else []
+    if len(vals) < 2 or not all(math.isfinite(m) and m > 0.0 for m in vals):
+        return None
+    n = len(vals)
+    avg = sum(vals) / n
+    xs = [i - (n - 1) / 2.0 for i in range(n)]
+    sxx = sum(x * x for x in xs)
+    slope = sum(x * (m - avg) for x, m in zip(xs, vals)) / sxx
+    res = [m - (avg + slope * x) for x, m in zip(xs, vals)]
+    return abs(slope) * (n - 1) / avg, (max(res) - min(res)) / avg
+
+
+def focus_mean_drift(means):
+    """The TREND of the ROI means of the depths of one scan (see _mean_fit): the fitted change from the first depth to the
+    last as a fraction of the average, or None when there are fewer than two means or one is not a positive finite
+    number. The score divides by mean^2, so a drift of the mean moves it; FOCUS_MEAN_DRIFT_MAX is the limit. A brightness
+    that merely jitters from depth to depth has a trend near 0 (focus_mean_jitter judges that, with a looser limit)."""
+    fit = _mean_fit(means)
+    return None if fit is None else fit[0]
+
+
+def focus_mean_jitter(means):
+    """What the trend does not explain: the range of the means' residuals from the fitted line as a fraction of the
+    average (see _mean_fit), or None under the same conditions as focus_mean_drift. FOCUS_MEAN_JITTER_MAX is the limit."""
+    fit = _mean_fit(means)
+    return None if fit is None else fit[1]
+
+
+def _median(vals):
+    s = sorted(vals)
+    n = len(s)
+    return s[n // 2] if n % 2 else 0.5 * (s[n // 2 - 1] + s[n // 2])
+
+
+def focus_depth(results, p=None):
+    """One depth from the focus_stats() dicts of its frames (each with v, sigma_v, sat and mean): the numbers the scan
+    and the live route act on, in one place so that the session and the service cannot disagree about them.
+        score    the MEDIAN of the frames' V          sigma   the largest sigma_v of them (the pessimistic frame)
+        sat      the largest clipped fraction         mean    the average ROI mean
+        spread   focus_spread(the frames' V)          tol     focus_settle_tol(sigma, score)   n   frames used
+        settled  spread <= tol (a spread that is not a number is never settled)
+        resolved score > 0 and score >= noise_k x sigma: the score stands clear of its own noise. A score that does not (a textureless
+                 field, a tip out of view, V <= 0) is a number that means nothing, and `settled` of it means nothing
+                 either: tol is infinite there on purpose (the session must not call a still nozzle in a very blurred
+                 picture 'not settled'), so spread <= tol is true. The live route reports settled only where resolved.
+    A frame whose V or sigma_v is not a finite number makes score or sigma nan; the caller judges that with
+    frame_problem() on each frame BEFORE asking for a depth."""
+    if not results:
+        raise ValueError("focus_depth needs at least one frame")
+    v = [float(r["v"]) for r in results]
+    sg = [float(r["sigma_v"]) for r in results]
+    score = _median(v) if all(math.isfinite(x) for x in v) else float("nan")
+    sigma = max(sg) if all(math.isfinite(x) for x in sg) else float("nan")
+    spread = focus_spread(v)
+    tol = focus_settle_tol(sigma, score, p) if math.isfinite(score) and math.isfinite(sigma) else float("nan")
+    p = p or FocusParams()
+    resolved = bool(math.isfinite(score) and math.isfinite(sigma) and score > 0.0 and score >= p.noise_k * sigma)
+    return {"score": score, "sigma": sigma, "sat": max(float(r["sat"]) for r in results),
+            "mean": sum(float(r["mean"]) for r in results) / len(results), "spread": spread, "tol": tol,
+            "settled": bool(spread <= tol), "resolved": resolved, "n": len(results)}
+
+
+class FocusScan(object):
+    """Top-down search for the peak of the score, as a pure state machine.
+
+    Coordinates: mm relative to the operator's hand-set depth, + is deeper (as vision_session's AXES windows). The
+    caller passes z_top (<= 0, the highest depth, e.g. -AXES_WINDOW_UP_MAX_MM) and z_bottom (>= 0, the deepest, e.g.
+    +AXES_WINDOW_DOWN_MAX_MM); this class never asks for a depth outside [z_top, z_bottom] and never asks for one
+    deeper than z_bottom (asserted by scripts/test_focus_metric.py on random curves).
+
+    Protocol:   scan = FocusScan(z_top, z_bottom)
+                z = scan.first_z()                       # ONE move up (the direction with room)
+                loop: move to z, take frames, s = median score, sigma = max sigma_v of the frames
+                      r = scan.feed(z, s, sigma, sat, mean)
+                      r[0] == 'move' -> z = r[1]  (always exactly one step deeper than the last)
+                      r[0] == 'done' -> r[1] is the result dict; move to r[1]['z'] (up or level),
+                                        take frames, then focus_verify()
+                      r[0] == 'fail' -> r[1] is the reason, r[2] the (partial) result dict
+    Reasons: 'flat' (no variation beyond noise: Z not moving, no tip, or the window is all far field),
+    'peak_above_window' (the score falls from the first depth: the peak is above z_top), 'peak_below_window' (rises
+    to the last depth, or never fell by fall_rel before z_bottom: the peak is at or below z_bottom),
+    'low_prominence' (varies but has no peak standing clear of the far field), 'saturated' (more than
+    FOCUS_SAT_MAX of the ROI is clipped at the best depth: no contrast left to trust), 'exposure_unstable' (the ROI
+    mean TRENDS over the depths by more than FOCUS_MEAN_DRIFT_MAX of its average, or jitters round its trend by
+    more than FOCUS_MEAN_JITTER_MAX: the scores are not comparable; judged only when the caller feeds the mean) and 'no_signal' (the caller fed a non-finite score).
+
+    The path is: one move up to z_top, then monotone down in steps, stopping after `n_fall` consecutive depths that
+    fell, then (the caller) one move back up to the estimate. Deepest point reached = the n_fall-th fallen depth.
+    Measured on simulated series (n_fall = 2, step 0.25, window -2.0 .. +1.0, 51 alignments x 5 scenes per k), mean
+    / max mm past the true peak: 0.49 / 0.60 for k >= 12 px/mm, 0.53 / 0.65 at k = 6, 0.60 / 0.75 at k = 3, 0.82 /
+    1.0 at k = 1.6, 1.25 / 1.45 at k = 0.8 (a broad peak falls late); never past z_bottom. Moves, return included:
+    9.9 on average, 14 at most (window -2.0 .. +1.0); 6.9 / 8 for the narrower -1.0 .. +0.5. It goes UP whenever it
+    has a choice (the first move) and stops descending as soon as n_fall depths in a row have fallen.
+
+    WARNING This is a decision rule, not a protection. The E-stop is single-channel and needs a person; there is no
+    external device monitoring (EDM) and no guard interlock (there is no EDM and no guard interlock); Y1/Y2 racking is
+    undetected; no controller or drive enforces a travel limit; the boards acknowledge nothing, so every z here is a
+    belief, commanded and never measured; no software stop is proven to reach the head board's Z lifts; the effect of
+    106r on a Z lift is unproven. The only bound on depth is the z_bottom the CALLER passes, and it holds only if the
+    caller enforces it on every move it sends. How far below the focus depth the tip meets the camera's window has
+    never been measured.
+    """
+
+    def __init__(self, z_top, z_bottom, params=None):
+        self.p = params or FocusParams()
+        z_top, z_bottom = float(z_top), float(z_bottom)
+        if not (z_top <= 0.0 <= z_bottom) or z_bottom - z_top < 2.0 * self.p.step - 1e-9:
+            raise ValueError("window must contain the hand-set depth and span at least two steps")
+        self.z_top, self.z_bottom = z_top, z_bottom
+        self.zs, self.ss, self.sg, self.st, self.mn = [], [], [], [], []
+        self._expect = z_top
+        self._best = -1
+        self._falls = 0
+        self.finished = False
+
+    def first_z(self):
+        """The first depth to be sent: the TOP of the window (one move up, the direction with room). WARNING this
+        decides a Z move under the standing residuals: the E-stop is single-channel and needs a person; there is no
+        EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit; the
+        boards acknowledge nothing, so this depth is a belief, what was sent and never what was reached; no software
+        stop is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        return self.z_top
+
+    @property
+    def falls(self):
+        """Consecutive fallen depths so far (what ends the scan at n_fall)."""
+        return self._falls
+
+    @property
+    def best_index(self):
+        """Index of the depth with the largest score so far (-1 before the first)."""
+        return self._best
+
+    # -- one depth in
+    def feed(self, z, s, sigma, sat=0.0, mean=None):
+        """One depth: s = median score of its frames, sigma = the largest focus_stats()['sigma_v'] of them, sat = the
+        largest clipped fraction of them, mean = the average ROI mean of them (None: the exposure is not judged).
+        Returns ('move', z) - exactly one step deeper, never past z_bottom -, ('done', result) or ('fail', reason,
+        partial result). WARNING this decides the next Z move under the standing residuals: the E-stop is
+        single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected; no
+        controller or drive enforces a travel limit; the boards acknowledge nothing, so the z fed in is a belief,
+        what was sent and never what was reached; no software stop is proven to reach the head board's Z lifts; the
+        effect of 106r on a Z lift is unproven."""
+        if self.finished:
+            raise RuntimeError("scan already finished")
+        if abs(float(z) - self._expect) > 1e-6:
+            raise ValueError("fed z=%r but the scan asked for %r" % (z, self._expect))
+        if not (math.isfinite(s) and math.isfinite(sigma)):
+            return self._fail("no_signal")
+        self.zs.append(float(z))
+        self.ss.append(float(s))
+        self.sg.append(float(max(sigma, 0.0)))
+        self.st.append(float(sat))
+        self.mn.append(None if mean is None else float(mean))
+        i = len(self.ss) - 1
+        p = self.p
+        if self._best < 0 or s > self.ss[self._best]:
+            self._best, self._falls = i, 0
+        elif self._fell(i):
+            self._falls += 1
+        else:
+            self._falls = 0
+        if self._falls >= p.n_fall:
+            return self._judge("fell")
+        z_next = self.zs[-1] + p.step
+        if z_next > self.z_bottom + 1e-9:
+            return self._judge("window_end")
+        self._expect = z_next
+        return ("move", z_next)
+
+    # -- verdict
+    def _judge(self, stopped):
+        p, zs, ss, sg = self.p, self.zs, self.ss, self.sg
+        n, b = len(ss), self._best
+        sig = max(sg) if sg else 0.0
+        fed = all(m is not None for m in self.mn)
+        drift = focus_mean_drift(self.mn) if fed else None
+        jitter = focus_mean_jitter(self.mn) if fed else None
+        res = {"zs": list(zs), "ss": list(ss), "sg": list(sg), "best_i": b, "z": float("nan"),
+               "method": None, "s_peak": ss[b], "sigma_peak": sg[b], "sat_peak": self.st[b], "stopped": stopped,
+               "moves": n + 1, "deepest": max(zs), "sats": list(self.st), "means": list(self.mn), "mean_drift_rel": drift,
+               "mean_jitter_rel": jitter}
+        if self.st[b] > FOCUS_SAT_MAX:
+            return self._fail("saturated", res)
+        if (drift is not None and drift > FOCUS_MEAN_DRIFT_MAX) or (jitter is not None and jitter > FOCUS_MEAN_JITTER_MAX):
+            return self._fail("exposure_unstable", res)
+        if max(ss) - min(ss) < p.flat_k * sig:
+            return self._fail("flat", res)
+        if b == 0:
+            return self._fail("peak_above_window", res)
+        if b == n - 1:
+            return self._fail("peak_below_window", res)
+        # the peak must stand clear of the far (first) depth, in ratio and in noise units
+        if not (ss[b] >= p.prom_rel * ss[0] and ss[b] - ss[0] >= p.prom_k * max(sg[0], sg[b])):
+            return self._fail("low_prominence", res)
+        # ... and the score must have come down after it by more than the fall guard; a plateau that never
+        # fell is not a passed peak (it may be a broad one, or a deeper one: the window ends before we know)
+        if not any(self._fell_from(b, j) for j in range(b + 1, n)):
+            return self._fail("peak_below_window", res)
+        z_hat, method = focus_peak(zs[b - 1:b + 2], ss[b - 1:b + 2])
+        if not math.isfinite(z_hat):
+            return self._fail("low_prominence", res)
+        res["z"], res["method"] = z_hat, method
+        self.finished = True
+        return ("done", res)
+
+    def _fell(self, i):
+        return self._fell_from(self._best, i)
+
+    def _fell_from(self, b, j):
+        sb = self.ss[b]
+        drop = max(self.p.fall_rel * sb, self.p.noise_k * max(self.sg[j], self.sg[b]))
+        return self.ss[j] < sb - drop
+
+    def _fail(self, reason, res=None):
+        self.finished = True
+        if res is None:
+            res = {"zs": list(self.zs), "ss": list(self.ss), "sg": list(self.sg), "sats": list(self.st),
+                   "means": list(self.mn)}
+        return ("fail", reason, res)
 
 
 def _plain(o):

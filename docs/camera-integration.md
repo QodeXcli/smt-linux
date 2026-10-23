@@ -328,6 +328,251 @@ and 2 fit. Their gantry distances are the commanded ones: nothing here checks th
 with a ruler. The nozzle-centre figure on the old studio still uses the unmeasured 3.75 µm/px
 (`MICRONS_PER_PIXEL`), and its label says so.
 
+## فوکوس خودکار نوک نازل — automatic nozzle-tip focus (session kind `focus`, 2026-10-23)
+
+**Why it exists.** The calibration card's tip search reported «نوک نازل نامعلوم ... پیدا نشد» and «تصویر ... ثابت نشد». The bottom camera has no
+focus motor: the only thing that changes how sharply it sees a tip is the nozzle's own Z (the object distance). So the autofocus is a
+**Z move**: one nozzle goes through a short window of depths, a detection-free sharpness score is read at each, and the nozzle is left at the
+sharpest one. It needs no tip detection, no bottom map, no J, no offset, no part, no feeder and no cycle, and **the gantry does not move and no
+nozzle turns** (the plan holds only `light`, `z`, `wait` and `measure` ops; `Session.check_pose` holds the gantry to the pose the session began
+at). The operator first lowers the nozzle by hand over the bottom camera to where the tip is roughly visible, as for block 2: that commanded Z
+(`z_ref`) is the reference of the window.
+
+> **Everything below about the score, its noise and the peak error was studied on SIMULATED frames only. No frame of this machine's camera has
+> ever been scored, no datagram went to any machine address, and every Z height is a command, not a reading** (the boards acknowledge nothing).
+> Numbers marked *decision* are choices, not measurements.
+
+### What a run does
+
+1. The lower lamp is turned on. Every other nozzle the status believes is down is **raised to 0 first and waited for**.
+2. The **first move of the chosen nozzle is UP**, to the top of the window, and `_wait_ms` (300 ms + `z_ms_per_mm` × the mm moved, 100 ms/mm by
+   default, never shorter) is waited. Then the first measure.
+3. At each depth the service takes three fresh frames (`FOCUS_FRAMES`, the bottom camera's settle count), scores each (`vision_core.focus_stats`),
+   and `vision_core.focus_depth` gives the depth's **median score**, the largest noise sigma, the largest clipped fraction, the mean and the spread.
+   The frames must agree (see *settling*) or the run ends there.
+4. The nozzle then goes **one step (0.25 mm) deeper, monotonically**, and the next depth is measured. The descent **stops after two consecutive
+   falls of the score, or at the bottom of the window, whichever comes first**. A fall is a score more than `max(10 % of the best, 4 × the larger
+   sigma)` under the best so far; a recovery resets the count.
+5. A peak that stands clear is estimated by a parabola on 1/S² through the three depths around the best (`focus_peak`), and the estimate is **never
+   deeper than the deepest depth already scanned**. The nozzle makes **one move UP** to it (a whole Z step) and a score read there must be about what
+   the scan saw at its best depth (`focus_verify`: at least `s_peak − max(10 % of s_peak, 4 × the larger sigma)`).
+6. A **verdict** that blocks (every `fail` reason of the table below: the scan ran to its end, or the verify depth was scored and refused) ends the scan with **one
+   restore move to `z_ref`**, the depth the operator set, and the finish answer says which check blocked. An end **in the middle of the run** (a depth whose frames
+   do not settle, a stale camera, a gantry that moved, a command the server refused or did not answer, STOP, cancel, a lost service) sends **no restore**: see
+   *Where the nozzle is left*.
+
+### The envelope (all *decision*, none of it measured)
+
+Depths are mm below home (+ deeper), **as commanded**, in whole Z steps (a multiple of 1/`z_pulses_per_mm`; at 100 pulses/mm a step is 25 pulses).
+
+| | |
+|---|---|
+| window `[lo, hi]` relative to `z_ref` | default `[-2.0, +0.5]` mm; `lo` from -2.0 to -0.5, `hi` from 0.25 to 1.0: the existing B3 decisions (`AXES_WINDOW_UP_MAX_MM`, `AXES_WINDOW_DOWN_MAX_MM`), reused and not relaxed. **The nozzle is never sent deeper than `z_ref` + 1.0 mm.** |
+| top | `max(z_ref + lo, one step)`: never the home position |
+| bottom | `z_ref + hi`, **cut at the host's deepest Z** when the status carries it (`z_cfg.z_max_down_mm`, 42 mm in the checked configuration; the page sends it with a focus begin only): `envelope.focus.z_max_mm` and `bottom_clamped` say so. A hand-set depth already past it is refused: the restore could not be sent. The PowerShell host refuses a step past that limit (`Move-NozzleZ`); **no controller or drive does** |
+| `max_depths` | `1 + floor((bottom − top) / step)`; 11 for the default window |
+| `max_z_moves` | `max_depths + 2` (first move up, each deeper depth, the return, the restore); 13 for the default window. A running plan that would exceed it ends the run with `focus_move_budget` (a guard against a bug in this code: tested by making it trip, and by a hostile rig) |
+| room above | at least two steps between top and `z_ref`, and two between top and bottom (`focus_window_too_short`, 409, detail `{room_mm, need_mm, z_ref_mm, top_mm, bottom_mm, z_max_mm}`; the second condition also fails when the limit cuts the bottom to less than that, and the refusal is made when the hand-set depth is itself past the limit) |
+| whole steps | `top` is `z_ref + lo` rounded **toward** `z_ref` (a top of 199.5 steps is 199, never 200) and `bottom` is `z_ref + hi` rounded toward `z_ref` too, so the window never leaves what was asked. A move is accepted only if its millimetres, rounded to a millionth as they are sent, are a whole step within 0.5e-6 x `z_pulses_per_mm` steps (a scale of 33.3 pulses/mm is legal; the check used to be tighter than the rounding it follows and stopped such a run in the middle) |
+
+For a nozzle set at 6.0 mm and the default window: top 4.0, bottom 6.5, 11 depths, at most 13 Z moves, and never a move of another nozzle after the bootstrap.
+`z_scale_unknown` (409) when the status carries no `z_cfg.z_pulses_per_mm` (it is never assumed to be 100). `ref_focus_not_set` when no head reset has homed the
+nozzles or the nozzle is at 0; `nozzle_unhomed` when the last reset did not home it; `bad_request` for a nozzle outside 1..12, a window outside the ranges
+above, `z_ms_per_mm` outside 0..2000, a status without `limits` or `x`/`y`.
+
+### Where the nozzle is left (a belief: commanded, never measured)
+
+- **ok**: at the estimate (`result.peak_mm`, `left_at_mm`). The page leaves it there, so blocks 2 and 3 take it as the hand-set depth. That is a new way for
+  their depth to be set, by this routine instead of a hand, and it is still a command.
+- **fail** (a verdict of the scan or of the verify depth, not an error): at `z_ref`, after the restore move (`left_at_mm = z_ref_mm`, `left_at_basis: "commanded"`).
+- **not_settled, camera_stale, pose_mismatch, a refused or unanswered command, a Z the server believes elsewhere than the page sent it (`focus_server_z`), a lost service,
+  STOP, cancel**: **wherever the last SENT move left it**, up to the bottom of the window (hand-set depth + 0.5 mm at the defaults, never more than + 1.0 mm). Nothing is
+  sent back. These are the ends the operator is most likely to meet (`not_settled` was the owner's own first error), and they were the ones the confirm used to leave out.
+  The page's confirm, the block's note and the service's `left_at` text now say so before the run, and the end text says where the nozzle is and how far from the hand-set depth.
+  **A second run takes the depth the first one left as its own hand-set depth** (the status believes it there): three runs that each ended `not_settled` at the last depth
+  moved the third window 1.5 mm below the original depth. The page keeps in memory where the last run left a nozzle (`VCAL.focusLeft`) and warns in the next confirm; reloading the page forgets it.
+  The effect of `106r` on a lift is unproven, so a stop may not reach a Z lift at all.
+- **Not done, open for hamed:** a restore sent by the page after a mid-run end. It would send a Z move after a camera or pose failure, and when the nozzle is above the
+  hand-set depth it is a move DOWN, which the server refuses while the ZMC is lost, the gantry moves or a feeder stroke is queued. It is a decision about the direction of a move.
+- **A lost first UP datagram.** The window and the 1.0 mm cap are on what is SENT. The server turns each absolute depth into steps relative to its own belief and the boards
+  acknowledge nothing, so if the first move (up to 2.0 mm at the defaults, the largest) is lost, every real depth is that much deeper than every belief: up to hand-set depth + 2.5 mm
+  in reality while the page's numbers say + 0.5. The confirm states the size of the first move and this. **Not built, open for hamed:** comparing the head's own position
+  report with the commanded height after the first UP, before descending (the lift reports its position, `docs/udp-protocol.md` §10.19; nothing reads it for a decision).
+
+### Settling (R5)
+
+Per depth the frames' spread (`(max − min) / mean` of the scores) must be at most `focus_settle_tol(sigma, score) = max(0.03, 5 σ / score)`: the 3 % floor
+at the peak, wider far from focus where the score is small against its noise, so a still nozzle in a blurred picture is not called "not settled" (in the simulation a fixed
+3 % refused at least 5 of 40 still triples taken far from focus, and the noise-aware tolerance at most 1: the test `scripts/test_focus_metric.py::t11_settle_rule`, seed 51, asserts exactly those two bounds). A depth that does not settle ends the run: `not_settled`,
+`detail {cam, t, spread, tol, what: "focus"}`, the nozzle at its last sent depth. There is no retry loop. A frame the session will judge unusable (dark, no
+signal) counts as settled at once, so the run ends on that frame instead of waiting for frames that will never agree.
+
+### Contract
+
+The wire contract is `scripts/fixtures/focus_session_contract.json` (the page is written against it, `scripts/test_camera_v2.py` checks the service against it in
+both directions). In short:
+
+- `POST /api/v2/session/begin {kind: "focus", params: {nozzle?, window_mm?, z_ms_per_mm?}, status}` → `{ok, session_id, kind, disposition: "report", record_kind: null,
+  executor: null, cam: "bottom", stage: "bootstrap", steps, next_i, envelope}`; `envelope.focus` carries `nozzle, z_ref_mm, z_ref_steps, window_rel_mm, window_abs_mm,
+  step_mm, max_depths, max_z_moves, raised, left_at` and `envelope.z_max` the window's bottom. `steps` is the lamp, the raises, the first move up, its wait and the first
+  measure (`what: "focus"`, `cam: "bottom"`, `frames: 3`, `stage: "scan"`, with the depth in `z_mm`).
+- `POST .../sample {i, status}` → `{ok, live, replace_remaining}`. `live` is `{stage, nozzle, z_mm, rel_mm, score, sigma, mean, sat, spread, tol, depth_k, depth_max, best_mm,
+  falls}` (+ `estimate_mm, method` once the scan is done, `need, verify_ok` at the verify depth, `failed` and `failed_detail` on a failure: the reason and the same numbers the finish will carry, so
+  that the page can still say them when the restore that follows is refused or the finish never comes). `replace_remaining` is the next step only: one Z move, its
+  wait and the next measure; or, at the end of the scan, the one move to the estimate, its wait and the verify measure; or, after a failure, the restore move and its wait.
+  The service plans one depth at a time; the page executes and checks each re-plan against the envelope before it runs.
+- `POST .../finish` → `{ok: true, kind: "focus", disposition: "report", verdict: "ok" | "fail", reason, detail, result}`. **A focus fail is still `ok: true`**: the report was made;
+  the verdict says what blocked it. Nothing is stored and no record is made. (The report branch of the service used to hard-code `reason: null, detail: {}`; it now passes the
+  session's own. `part_verify`'s answer is byte-identical to before: `verdict: "report"`, `reason: null`, `detail: {}`, no evidence ids, tested both ways.)
+- `GET /api/v2/focus?cam=bottom&frames=3` → `{ok, cam, score, sigma, mean, sat, sig_n, roi, frames, spread, tol, resolved, settled, ...}`: the live score for the monitor «پایش تیزی», so the
+  operator can focus **by hand** when no tip is detected. It sends nothing and holds no state, and it **never** refuses for "not settled" (`settled: false` comes back beside the
+  number). `resolved` is true when the score is above zero and at least 4 sigma (`FocusParams.noise_k`): a number that stands clear of its own noise. Where it is false (a
+  textureless field, a tip out of view) the settle tolerance is infinite and `spread <= tol` would read true of noise, so **`settled` is null there**; the monitor says the score is below its noise. `focus_dark` (`detail {cam, mean, min}`) and `focus_no_signal` when there is nothing to score. **It is not held to a calibration record's camera or image size**
+  (`check_identity=False`, as every session is): a score needs no bottom map, and an active record whose camera or size no longer matches (`camera_changed`, `image_size_changed`)
+  must not stop the one tool that works without one. `/api/v2/tip`, which does need the record, still refuses in that case; `scripts/test_camera_v2.py` checks both, and a
+  mutant that leaves the identity check on in the focus route is caught by it. (The test run itself found this: an 8 x 8 frame on the route answered `image_size_changed`
+  against the active bottom map instead of `focus_no_signal`.)
+
+### The verdicts
+
+`detail` always has `nozzle, direction, z_ref_mm, left_at_mm, window_abs_mm, best_mm, depth_k, depth_max`, and the numbers the check that blocked compared.
+
+| reason | the check that blocked | numbers in `detail` |
+|---|---|---|
+| `focus_dark` | the mean of the middle of the picture under 8 grey levels | `mean, min, z_mm` |
+| `focus_no_signal` | a frame whose score is not a finite number, or one that cannot be scored at all (`why`: `not_finite`, `unusable_frame`). A curve that is about 0 at every depth is **not** this: it ends as `focus_flat` | `mean, z_mm, why` |
+| `focus_flat` | the scores vary by less than 10 σ over the whole window: Z not moving, no tip, a field with no texture, a covered lens, or the window is all far field | `range, need, need_k, sigma, max_score` |
+| `focus_peak_above_window` | the best depth is the first | `top_mm`, `direction: "up"` |
+| `focus_peak_below_window` | the best is the last depth, or the score never fell after it before the window ended | `bottom_mm`, `direction: "down"` |
+| `focus_low_prominence` | the best is under 1.15 × the first score, or under 8 σ above it | `ratio, need_ratio, sigma_units, need_sigma` |
+| `focus_saturated` | more than 99.5 % of the middle is clipped at the best depth | `sat, max` |
+| `focus_exposure_unstable` | the **trend** of the picture's mean over the depths (a least-squares line, first depth to last, as a fraction of the average) is over 15 %, or its **jitter** round that line (the residuals' range) is over 50 %: the scores are not comparable (both *decisions*; the study simulated ±10 %, and the real lamp's flicker is unknown). A flicker that merely alternates has a trend near 0 and is judged by the looser jitter limit: the score divides by the mean squared and is hardly moved by it (`t14`, `t14b`, measured) | `drift, max, jitter, jitter_max, which` (`which`: `trend` or `jitter`) |
+| `focus_verify_failed` | the score at the estimate is under what the scan saw at its best | `need, got, depth_mm` (and `result.verify`) |
+| `focus_move_budget` | an error of this code, not of the nozzle: a re-plan broke a Z rule (the `why` names it) | `why, ...` (abort) |
+
+**`detail.direction` is a hint only** ('up' for a peak above the window, 'down' for below): in one simulation of 60 below-window cases, made while the study was written, 6 came out labelled above-window. **That count is observed once and is not pinned by any test** (its script is not kept in this repository; the tests pin only the direction labels of a few fixed curves). Nothing moves on it.
+Two deviations from the fixture are deliberate and are the same in every fail run: `result.reason` carries the reason (the fixture's example has it null), and on
+`focus_verify_failed` `result.verify` is the measurement that failed (`ok: false`) where the fixture says null; both are listed in the builder's deviation note and the page is
+tolerant of both.
+
+### How to read the curve (R12: read it, do not trust the peak)
+
+The result carries `depths_mm`, `scores`, `sigmas`, `means` and `sats` for every depth scanned, and `mean_drift_rel` and `mean_jitter_rel` (the two brightness figures above). A good run is a single clear lobe: scores rising from the top, one peak well above
+its neighbours and their σ, and falling twice after it. Look at the curve before believing the number:
+
+- **The peak of the score is the depth where the picture's fine structure is strongest. It need not be the tip's face.** A second plane that is also sharp in the picture (the
+  ring of the nozzle's body, the rim of the bore) and is in focus nearer the top of the window can be taken for the tip: in the study's stress case (a second plane with about a third
+  of the tip face's contrast, in focus 1 to 2 mm above the face) **12 to 33 of 51 alignments were wrong, and the verify step does not catch it** (the study that preceded this work; it is not kept in this repository). Two lobes in the curve,
+  or a lobe much wider than a step or two, mean this.
+- **A broad peak.** A lens that is forgiving gives a peak a few steps wide; the study found a peak of about 1.4 mm FWHM in 96 % of in-window sweeps, 2.1 mm in 77 % (wide window) or 45 % (narrow
+  one), 2.8 mm in 37 %. The real width of this lens is unknown. A peak that cannot be bracketed fails with `focus_low_prominence` or `focus_peak_below_window`, never (in the tables) with a wrong depth.
+- **Reading (b) of the owner's photo 2 cannot be excluded**: the small bright ring is the tip and the large dark disc a defocused body. If so, the score's maximum may belong to
+  the body's edge. Compare the depth found with a look from the side, and with the live score (`GET /api/v2/focus`) moved by hand.
+- **The tip must be near the middle of the picture**: the score looks at the central 60 % of the raw frame, and beyond 0.30 of the frame size from the centre the scan fails `focus_flat`.
+- **The settle test is blind to a nozzle still ringing in the early depths**, far from the peak (the study: nothing flagged 2 mm off focus even at 2 px of motion blur). Let the Z lift finish and the picture stop moving before pressing the button.
+- A curve with `focus_exposure_unstable` or `focus_saturated` is not comparable at all: fix the exposure (a fixed exposure, the lamp steady) before anything else. The score is comparable only within one sweep at a pinned exposure; hot pixels and a black-level offset were studied only as far as the simulation modelled them.
+
+### The page (`webui/index.html`, block «۲-الف) فوکوس خودکار نوک نازل» in the calibration card)
+
+- **The form.** A nozzle selector (1 to the fitted count, drawn when the tab opens; a nozzle chosen that is no longer fitted is refused, never replaced by nozzle 1; a nozzle the last
+  head reset did not home keeps the existing warning), the window fixed in the page (`VCAL_FOCUS_WINDOW_MM = [-2.0, +0.5]`, not an input), the button, and a pointer to the monitor «پایش تیزی»
+  (which is in block 2, beside the tip check). **The Z wait is not a field of this block:** the page reads `#vcalZMsPerMm` of block 2 (100 to 2000 ms, default 100), so changing it there
+  changes the waits here, and the confirm now states the value in use. It goes through the same `vcalRun` as every other kind: `begin {kind: "focus", params: {nozzle, window_mm, z_ms_per_mm},
+  status, calib: null}`, one confirm, the ops, `finish`. **The status of a focus begin also carries `z_cfg.z_max_down_mm`** (the host's deepest Z); other kinds do not forward it.
+  **A Z scale that is not a multiple of 4 pulses/mm** makes the page refuse the whole feature before any motion (its 0.25 mm step is then not a whole number of steps): a decision, and the shipped 100 pulses/mm is unaffected.
+- **One confirm** (`vcalFocusConfirmLines`) says: R does not turn and, of the Z axes, only that nozzle's is stepped through the window, and **right under it** whether other nozzles are raised to 0
+  first (the status believes them down) or not (the first line used to say «only that nozzle moves» and the next one that others are raised); its current depth as a **commanded** belief; the
+  top and the bottom of the search and how far each is from the depth the operator set (and, if the host's limit cut the bottom, that it did); the sent depth is never more than 1.0 mm below the
+  operator's, a statement about commands; the first move UP and its size, with what a lost datagram does (see *Where the nozzle is left*); then deeper step by step, stopping after two falls or at the
+  bottom, then one move up to the estimate; that **a scene that gives no signal still runs the whole window** (a *decision*: no early stop); the Z wait in use (block 2's) and that the board reports
+  no end of motion; the other nozzles whose height is unknown, which the plan cannot account for; **the two cases of where the nozzle ends** (a verdict restores, a mid-run end does not); a warning
+  when the previous run left this nozzle away from the depth the operator set; the lamp; hand on the E-stop; the standing residuals. **No gantry speed line**: the run moves no gantry axis.
+- **Every plan and every re-plan is checked by the page before an op runs** (`vcalFocusSetup` for the envelope the service confirmed, against the page's own belief and constants: the service may
+  be stricter than the page, never looser; `vcalFocusPlanCheck`; `vcalFocusBudget`): only `light`, `z`, `wait`, `measure`; each z inside the window and a multiple of 1/ppm; no `moveto`, no `r`; the
+  first z of the chosen nozzle is up; its z never deeper than `z_max` (the bottom, the host's limit included); at most `max_z_moves` Z commands in all (the page counts the ones it sent); and the order is
+  scan, then at most one estimate with its verify, then the restore: **a scan step after the verify is refused (`focus_after_verify`)**. Before each Z command a `GET session/<id>` (another
+  window cancelling the session ends the run before the next move); before each sample a fresh `/api/status`, **and the page compares the Z the server holds for the nozzle with the last depth it
+  sent (`focus_server_z`, within half a step and the page's tolerance)**: a mismatch ends the run, because the next depth would be filed under a depth the nozzle is not believed at. ⚠ What that
+  catches is a Z moved by anyone else during the run (another window, the Z buttons); it does **not** catch a lift that did not move, because the server's `z_heights` is what it COMMANDED, recorded
+  even when the frame never left the PC. A Z command whose answer is missing is said to be unconfirmed, and the nozzle may or may not have moved.
+  The service and the page enforce the same rules independently, and **neither is a controller or drive limit.**
+- **Live**: the line (stage, nozzle, the depth SENT, depth k of the maximum, the score, the best so far, the falls), tiles, and a score-versus-depth curve with the best ringed, the estimate dashed
+  and the depth the operator set dotted. The scores are shown x 10000 and only mean something against each other within one run.
+- **The progress line** says «مرحله k (حداکثر M فرمان Z)» with M from the envelope: the plan is re-made after every sample, so a total taken from the plan's length grew (7 of 9, then 8 of 11) and looked like a fault.
+- **The end** (`vcalFocusFinish`): ok says the peak, the best measured depth, how many depths and Z commands, the verify score against its need and the brightness trend and jitter, and that a peak does not
+  prove it is the tip; for nozzle 1 it says that blocks 2 and 3 take this depth as their hand-set depth, for any other nozzle that it belongs to that nozzle and blocks 2 and 3 use nozzle 1's own.
+  fail says which check blocked with its figures (`visionFa`; one ⛔ mark per line) and where the nozzle is **and how far from the depth the operator set** (every branch of `vcalFocusWhere`). **When the
+  restore after a failing verdict is itself refused or goes unanswered, both are said: the service's verdict first, then the refused restore** (the verdict used to be lost). **The count of Z commands is the page's own**;
+  a different figure from the service, or a different last depth, is said as a warning and the page's is the one used. **An «ok» is checked against its own figures before it is believed**
+  (`vcalFocusOkCheck`: at least three scan depths and a series that pairs up, the peak inside the confirmed window, the verify score at least its need, the brightness trend and jitter inside their limits); a
+  disagreement ends with `focus_ok_inconsistent` and the nozzle stays at the last commanded depth. After an ok the page asks the tip detector once, as a look: it is informational and never blocks or moves anything,
+  and the previous run's tip line is cleared when a new run starts, so no old number stays under a new verdict.
+- **The monitor «پایش تیزی»**: a toggle that, once a second while the calibration tab is open and no session is running, asks `GET /api/v2/focus?cam=bottom&frames=3` and prints the score, the largest so
+  far in this session and the share of it, whether the reading settled (and «below its own noise» where `resolved` is false), the brightness and the saturated share. It sends nothing to the machine. Its line
+  and its running maximum are cleared when the tab is left and when any calibration session starts (a maximum from before a nozzle or lamp change made «now 100 %» misleading), and its errors are worded for a monitor that
+  reads again by itself (context `sharp`), not «press the button again».
+
+### How the Python plan and the page are proven to fit (and what that proof is)
+
+`scripts/fixtures/focus_service_answers.json` holds the **real answers of `camera_service.v2_dispatch`** to the requests the page sends (the page's own params and its own status keys), recorded
+from `FakeRig` runs by section 9 of `scripts/test_camera_v2.py`: the ok run, one run per fail reason (8), the seven refusals at begin, the five refusals in the middle of a run and the five answers of
+the live route. Nothing in it is typed by hand and the session id is masked. `test_camera_v2.py` **fails when the file is out of date** (floats within a relative 1e-3, the clock and counter keys
+by type only), and `FOCUS_REGEN_WIRE=1 python3 -I scripts/test_camera_v2.py` rewrites it. `scripts/test_vcal_page.mjs` feeds those answers, unchanged, to the **real page code** and proves:
+
+- every op the Python plan emits is one the page executes, **with exactly its fields** (a list of the fields the page reads per op kind: an unknown extra field fails until a person reads it), and the
+  commands the page then sends are the plan's, in order, with the Z at four decimals and the lamp on;
+- every reason code the service answers (19 in these answers) has Persian text in the page, with the answer's own figures in Persian digits and no English id in the words;
+- every field the page reads from the envelope, from each sample's `live` and from the finish exists in the real answers, and in the ok run is a finite number (each name in that list is found in the
+  page's focus functions, so the list cannot rot); and the status keys the service reads (found by experiment) are all keys the page sends;
+- the page's defaults (Z wait, window, nozzle) are the params the recorded runs were made with.
+
+The same replay drives a **model of the machine server's guards** (`psServer`, taken from `webui-server.ps1`, read only; each guard line the model relies on is checked to still be in that file, and
+its constants are parsed from it, not typed): the nozzle number must be homed and known; a Z is refused outside 0 to 42 mm; **every Z DOWN, including the restore after a failure, needs a connected
+ZMC, an idle gantry and no feeder stroke queued; a STOP refuses a Z in both directions and the lamp ON**; the timing model is 300 ms + 100 ms per mm, `assumed`. Results: no op of any recorded run is refused
+by that model; the lamp, the raises of the other nozzles and the first move up are accepted; the waits of the plan (325 ms for a 0.25 mm step at the default Z wait) are not shorter than the model's, so the sample never
+comes before the lift is believed done. What the server **would** refuse: under a STOP, the lamp's ON (the first command; nothing is sent after it and the session is cancelled); a deeper step, or the restore to the hand-set depth
+(a move DOWN, because the scan's top is above it), when the ZMC is not connected, the gantry is moving or a feeder stroke is queued, in which case **the nozzle stays at the last depth sent** (up to 1.0 mm
+below the hand-set one) and the page says so; an unhomed nozzle, in either direction (the service refuses it at begin too).
+
+**This is a proof between two pieces of this repository's code, not of the machine.** The recorded answers come from the author's simulated rig; the server model is the author's reading of `webui-server.ps1`
+(the PowerShell suite, which runs that file, is run separately); no browser loaded the page; no datagram or request went to a machine address.
+
+### Standing residuals (they hold for every Z move above, and nothing here softens them)
+
+The E-stop is single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the window is
+host software and the page's validator, nothing else); the boards acknowledge nothing, so every Z height is what was SENT; no software stop is proven to reach the head board's Z
+lifts, and the effect of `106r` on a Z lift is unproven. **A nozzle this routine leaves down stays down until somebody raises it.** `docs/SAFETY-RESIDUALS.md`, 2026-10-23.
+
+### What is simulated and what is not verified
+
+Simulated (the author's rig, `scripts/vision_synth.py` `FakeRig`: a bright ring with a known focus depth and a known blur per mm): the metric's gain invariance, its noise cancellation,
+the fall rule, the peak error, the settle rule, the plan, the restore after every failure, the budget. **Not verified, because it needs the machine:** any real frame; the real lens's depth
+of field and the width of its peak; exposure behaviour (a fixed exposure is assumed, and the camera's auto exposure is not ruled out); the distance from the focus depth to the bottom
+camera's window (the existing 1.0 mm decision is carried forward as it is); backlash in the lift and its real travel for a commanded step; whether the peak is the tip face or another plane;
+reading (b) of photo 2; what a stop does to a Z lift (`106r`); and the page's behaviour with the live service over HTTP and in a browser (the page was run in a Node harness with fake `fetch`, fed the recorded
+answers; the service was driven in-process and the HTTP layer was not exercised).
+
+### The first real run
+
+Speed level 1, a hand on the E-stop, a side view of the nozzle if one can be had, and an exposure that does not change between depths. Run it once with the nozzle well clear of the glass:
+the bottom of the window is at most 1.0 mm under the depth you set, so set that depth by hand with that in mind. Read the curve and compare the depth with what you see; if the curve has
+two lobes or one very wide one, believe neither. Repeat it twice: the same nozzle, set again by hand at a slightly different depth, should find the same peak within a step; if it does not,
+the peak is not the tip or the lift has backlash, and either way it is a finding, not a calibration. The monitor «پایش تیزی» (`/api/v2/focus`) is the check by hand.
+
+### Tests (the Python tests are run by hand, not by CI; `run_ps_tests.ps1` does not list them)
+
+| test | covers |
+|---|---|
+| `python3 -I scripts/test_focus_metric.py --mutants` | the metric, the peak estimator, the scan rule, the settle rule, the verify rule, `focus_depth` and the exposure trend and jitter: 22 tests, with their 39 mutants (all caught, and **every test named for a mutant fails on it**: the runner used to pass when any one of them did) |
+| `python3 -I scripts/test_camera_v2.py` | the planner and the session against `FakeRig` (peak within 0.05 mm for three blur widths and a peak in the top, middle and bottom third of the window; every fail reason with its restore; the protocol of the Z moves; 600 random curves and six hostile rigs; the guards; the route, also with a calibration record that does not match the camera; the contract against the fixture, both ways; the recorded answers kept for the page are current; the host's depth limit, a Z scale of 33.3 pulses/mm, a lamp that flickers, frames of one depth that disagree about what is wrong with them): 340 checks, 82 of them new |
+| `python3 -I scripts/test_vision_core.py` | the pure parts, including the residual words in the docstring of every function that plans or decides a Z move (found in the source by `ast`, so a new one fails until it is registered or classified; eighteen are registered): 159 checks, four of them new |
+| `python3 -I scripts/test_tip_select.py` | the tip selection of the study: 32 checks, unchanged |
+| `node scripts/test_vcal_page.mjs` | the page: its side of the envelope, the reason texts, the live line and curve, and the replay of the service's real answers through the page against the server-guard model (above): 948 checks, 507 of them new (441 before this work) |
+
+Run the Python ones with the repo's python and with a python that has OpenCV 4.x. The counts above are those of the run of 2026-10-23, under Python 3.13.16 with OpenCV 5.0.0 and with OpenCV 4.10.0 (both
+passed; `test_camera_v2.py` takes about 3.7 minutes on each); each changed `.py` also parses as Python 3.8 (`ast.parse(..., feature_version=(3, 8))`; a syntax check, not a run on 3.8: the 3.8 interpreter here has
+neither numpy nor OpenCV, so only the journal tests ran on it). Everything here is the author's simulated rig, driven in-process.
+
 ## Dependencies / order of work
 
 1. Install the MVS Linux SDK on the machine host; give the GigE camera a dedicated NIC +

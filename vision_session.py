@@ -39,6 +39,13 @@ nozzle seen from three R angles, the R scale and its direction from a part, and 
 verify of a correction. A part session's finish writes evidence (pick_verify or pick_reject) rather
 than a calibration record; part_verify reports and stores nothing.
 
+A further kind, focus, is the nozzle-tip autofocus: one nozzle's Z is stepped through a short window
+round the depth the operator set by hand, the bottom camera's detection-free focus score
+(vision_core.focus_stats) is read at each depth, and the nozzle is left at the sharpest one. Like
+part_verify it reports and stores nothing, it has no bottom map and moves no gantry, and it is the
+only kind whose whole plan is Z: plan_focus and FocusSession carry the standing residuals below in
+their own docstrings.
+
 Coordinates follow vision_core (plan0201 section 2). The gantry pose of a stop is the one
 /api/status reports when the page asks for the sample, and every fit uses it relative to the
 session's start pose (absolute machine coordinates of several hundred mm would make the
@@ -162,6 +169,29 @@ REASONS = (
     #                       own correction is past these limits (detail.in_check true): a check whose
     #                       correction part_verify could not carry out is never ok
     "r_cal_missing", "part_move_too_large",
+    #   (the nozzle-tip autofocus - the focus kind; the page's VISION_FA needs Persian for each)
+    #   focus_window_too_short  less than two steps (0.5 mm) of room above the nozzle's hand-set depth that
+    #                       stays below home, or a window that spans fewer than two steps (the bottom is
+    #                       cut at the machine's deepest allowed depth when the status gives it): nothing
+    #                       is sent. detail: n, room_mm, need_mm, z_ref_mm, top_mm, bottom_mm
+    #   focus_dark          the middle of the picture is too dark to score (below vision_core.FOCUS_MEAN_MIN
+    #                       grey levels). Also the live route's refusal. detail: mean, min (+ n, z_mm)
+    #   focus_no_signal     a frame's score is not a finite number, or the frame cannot be scored at all
+    #                       (detail.why not_finite / unusable_frame). A curve that is ~0 at every depth is
+    #                       NOT this: it ends as focus_flat (no nozzle in view, a covered lens, a lamp that
+    #                       is off all look like that)
+    #   focus_flat, focus_peak_above_window, focus_peak_below_window, focus_low_prominence,
+    #   focus_saturated, focus_exposure_unstable, focus_verify_failed
+    #                       the fail verdicts of a scan that ran to its end (vision_core.FocusScan's flat /
+    #                       peak_above_window / peak_below_window / low_prominence / saturated /
+    #                       exposure_unstable, and focus_verify). Each is the REASON of a finish answer
+    #                       with verdict fail, after the nozzle was sent back to the hand-set depth
+    #   focus_move_budget   a bug guard: the running plan would send more Z moves than the window
+    #                       allows, or a move outside the window, or a second nozzle. The run ends where
+    #                       it is. detail: why, moves, max
+    "focus_window_too_short", "focus_dark", "focus_no_signal", "focus_flat", "focus_peak_above_window",
+    "focus_peak_below_window", "focus_low_prominence", "focus_saturated", "focus_exposure_unstable",
+    "focus_verify_failed", "focus_move_budget",
 )
 
 # What each session kind produces, and the record kinds the store keeps (camera_service.CAL_KINDS).
@@ -303,6 +333,14 @@ def _z_ppm(status):
     return v if v and v > 0 else None
 
 
+def _z_max_down(status):
+    """The deepest Z the host will send, in mm (z_cfg.z_max_down_mm), or None when the status does not carry it.
+    The PowerShell host refuses a Z step past it (Move-NozzleZ); no controller or drive does."""
+    zc = status.get("z_cfg") if isinstance(status, dict) else None
+    v = _num(zc.get("z_max_down_mm")) if isinstance(zc, dict) else None
+    return v if v and v > 0 else None
+
+
 def _nozzle_count(status):
     v = _num(status.get("nozzle_count")) if isinstance(status, dict) else None
     return int(v) if v and v >= 1 else 12
@@ -320,7 +358,7 @@ def _unhomed(status):
     return sorted(n for n in nums if 1 <= n <= count)
 
 
-def _raise_ops(status, keep=(), z_ms_per_mm=Z_MS_PER_MM):
+def _raise_ops(status, keep=(), z_ms_per_mm=Z_MS_PER_MM, why=None):
     """z -> 0 for every nozzle the status believes is down (and homed), except `keep`, then one
     wait for the deepest. plan0201 section 1: the server lets the gantry travel with a nozzle up
     to 10 mm down, so a plan raises them itself before it moves the gantry.
@@ -328,7 +366,13 @@ def _raise_ops(status, keep=(), z_ms_per_mm=Z_MS_PER_MM):
     unknown (no head reset this session, or one that did not home) reads 0 and is not raised.
     The depth of a nozzle that is down is in mm only with the status's z_pulses_per_mm: without it
     the plan is refused (z_scale_unknown) rather than assuming 100 pulses/mm; a plan with nothing
-    down needs no scale and is not refused for lacking one."""
+    down needs no scale and is not refused for lacking one.
+    why: the Persian line of each raise, with one %s for the nozzle number (the default says it is
+    done before the gantry moves, which a plan that moves no gantry - the autofocus - must not say).
+    These are Z commands under the standing residuals: the E-stop is single-channel and needs a person;
+    there is no EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces
+    a travel limit; the head board acknowledges nothing, so the raise is a belief and the wait a guess;
+    no software stop is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
     ppm = _z_ppm(status)
     unhomed = status.get("z_unhomed") if isinstance(status.get("z_unhomed"), list) else []
     if status.get("z_homed") is not True:
@@ -342,7 +386,7 @@ def _raise_ops(status, keep=(), z_ms_per_mm=Z_MS_PER_MM):
             raise Refusal(409, "z_scale_unknown", n=n, why="no_z_cfg")
         mm = z / ppm
         deepest = max(deepest, mm)
-        ops.append(_op("z", "بالا بردن نازل %s پیش از حرکت گانتری" % fa_num(n),
+        ops.append(_op("z", (why or "بالا بردن نازل %s پیش از حرکت گانتری") % fa_num(n),
                        nozzle=n, mm=0.0))
     if ops:
         ms = _wait_ms(deepest, z_ms_per_mm)
@@ -2895,8 +2939,589 @@ class PartVerifySession(_PartSession):
                             "samples": self.samples}}
 
 
+# =======================================================================================
+# The nozzle-tip autofocus (session kind "focus")
+# =======================================================================================
+# One nozzle's Z is moved through a short window round the depth the operator set by hand, the
+# bottom camera's detection-free focus score (vision_core.focus_stats) is read at each depth, and
+# the nozzle is left at the sharpest one. NOTHING here is a measurement of the machine: every
+# number in this section that is not a unit conversion is a DECISION, and the scan's behaviour was
+# studied on SIMULATED frames only (docs/camera-integration.md, "فوکوس خودکار نوک نازل").
+#
+# WARNING What this section is NOT: a safety function. Its Z moves run under the standing
+# residuals: a single-channel E-stop that needs a person; no external device monitoring (EDM) and
+# no guard interlock; Y1/Y2 racking undetected; no controller- or drive-enforced travel limit (the
+# window below exists in this software and in the page that executes the plan, nowhere else); a
+# head board that acknowledges nothing, so every depth is a belief; and an unproven effect of 106r
+# on a Z lift. The bounds that DO hold, because the plan is built from them and checked against
+# them before any re-plan is returned (FocusSession._checked): the first move of the chosen
+# nozzle is up; every depth lies inside [top, bottom], never at home and never deeper than
+# z_ref + AXES_WINDOW_DOWN_MAX_MM; the descent is monotone, one step at a time, and ends after two
+# falls; one return move up to the estimate; at most max_z_moves moves of that nozzle; no other
+# nozzle moves after the bootstrap, no gantry move and no R turn is ever planned.
+
+FOCUS_STEP_MM = AXES_SWEEP_STEP_MM
+FOCUS_WINDOW_MM = (-2.0, 0.5)           # DECISION: the default window, mm from the hand-set depth (+ is deeper)
+# lo is held to the range the fixture (scripts/fixtures/focus_session_contract.json) gives: at least two
+# steps above the hand-set depth. DESIGN R4a would allow one step (-0.25); the stricter range was taken.
+FOCUS_LO_RANGE = (-AXES_WINDOW_UP_MAX_MM, -2.0 * AXES_SWEEP_STEP_MM)
+FOCUS_HI_RANGE = (AXES_SWEEP_STEP_MM, AXES_WINDOW_DOWN_MAX_MM)
+FOCUS_ROOM_STEPS = 2                    # steps of room the scan needs above the hand-set depth
+FOCUS_FRAMES = SETTLE_FRAMES["bottom"]  # fresh frames per depth; the score of a depth is their median
+FOCUS_LEFT_AT_FA = ("روی عمق برآوردشده‌ی تیزترین تصویر پس از موفقیت؛ روی عمقی که خودتان گذاشته بودید وقتی نتیجه‌ی جستجو رد شود "
+                    "(همه‌ی عمق‌ها اسکن شده‌اند یا بازبینی رد شده)؛ ولی اگر وسط کار چیزی رد کند (فریم‌های یک عمق به هم نخواندند، "
+                    "تصویر تازه نرسید، گانتری از جایش رفت، فرمانی رد شد، سرویس قطع شد) یا STOP و لغو زده شود، هرجا آخرین فرمان "
+                    "فرستاده‌شده آن را گذاشته باشد، که ممکن است تا ته بازه (پیش‌فرض %s mm، دست‌بالا %s mm) پایین‌تر از عمق شما باشد، "
+                    "و اجرای بعدی همان‌جا را عمق دست‌تنظیم خودش می‌گیرد (همه دستور داده‌شده‌اند، نه اندازه‌گیری‌شده)"
+                    % (fa_num(FOCUS_WINDOW_MM[1], 1), fa_num(AXES_WINDOW_DOWN_MAX_MM, 1)))
+FOCUS_SCAN_REASONS = {"flat": "focus_flat", "peak_above_window": "focus_peak_above_window",
+                      "peak_below_window": "focus_peak_below_window", "low_prominence": "focus_low_prominence",
+                      "saturated": "focus_saturated", "exposure_unstable": "focus_exposure_unstable",
+                      "no_signal": "focus_no_signal"}
+
+
+def _mm(steps, ppm):
+    """Z steps -> mm, to a millionth: a multiple of 1/ppm for any ppm up to 1000 per mm."""
+    return round(float(steps) / float(ppm), 6)
+
+
+def focus_params(p):
+    """The autofocus's params, checked (bad_request outside the ranges): nozzle 1..12 (default 1),
+    window_mm [lo, hi] in mm from the nozzle's hand-set depth (+ is deeper; default [-2.0, 0.5];
+    lo from -AXES_WINDOW_UP_MAX_MM to -2 steps, hi from one step to AXES_WINDOW_DOWN_MAX_MM -
+    the B3 decisions about how far a nozzle may go above and below that depth), z_ms_per_mm
+    (default 100). A single number is not a window. Returns the normalised dict.
+    This decides how far a nozzle may be sent; it moves nothing. The standing residuals hold for
+    every Z move the window allows: the E-stop is single-channel and needs a person; there is no
+    EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a
+    travel limit, so these ranges exist only in this software; the head board acknowledges
+    nothing, so every depth is a belief; no software stop is proven to reach the head board's Z
+    lifts; the effect of 106r on a Z lift is unproven."""
+    p = p if isinstance(p, dict) else {}
+    nozzle = _param(p, "nozzle", 1, 1, 12, integer=True)
+    win = p.get("window_mm", list(FOCUS_WINDOW_MM))
+    lo = hi = None
+    if isinstance(win, (list, tuple)) and len(win) == 2:
+        lo, hi = _num(win[0]), _num(win[1])
+    if lo is None or hi is None or not (FOCUS_LO_RANGE[0] <= lo <= FOCUS_LO_RANGE[1]
+                                        and FOCUS_HI_RANGE[0] <= hi <= FOCUS_HI_RANGE[1]):
+        raise Refusal(400, "bad_request", param="params.window_mm", value=win,
+                      lo=list(FOCUS_LO_RANGE), hi=list(FOCUS_HI_RANGE))
+    return {"nozzle": nozzle, "window_mm": [lo, hi], "z_ms_per_mm": _param(p, "z_ms_per_mm", Z_MS_PER_MM, 0.0, 2000.0)}
+
+
+def focus_envelope(n, z_ref_steps, ppm, p, z_max_mm=None):
+    """The depths nozzle n may be sent, from its hand-set depth z_ref_steps (Z steps below home) and
+    the scale ppm, as whole steps: the step (FOCUS_STEP_MM in whole steps), top = max(z_ref + lo, one
+    step) - never the home position -, bottom = z_ref + hi (never deeper), cut at z_max_mm - the deepest
+    Z the host will send, when the status carries it - and never past it (bottom_clamped says so; a hand-set depth
+    that is itself past it is refused, the restore could not be sent) - max_depths = 1 +
+    floor((bottom - top) / step) and max_z_moves = max_depths + 2 (the first move up and each deeper
+    depth, the return to the estimate, the restore after a failure). focus_window_too_short (409)
+    when there is less than FOCUS_ROOM_STEPS steps of room between top and the hand-set depth, or
+    less than two steps between top and bottom: the scan could not tell a peak from a slope.
+    WARNING This bounds every Z move the autofocus sends, and the bound is in this software only.
+    The E-stop is single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2
+    racking is undetected; no controller or drive enforces a travel limit; the head board
+    acknowledges nothing, so every depth is a belief, what was sent and never a measurement; no
+    software stop is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is
+    unproven."""
+    ppm = float(ppm)
+    zr = int(round(float(z_ref_steps)))
+    step = max(1, int(round(FOCUS_STEP_MM * ppm)))
+    lo, hi = p["window_mm"]
+    top = max(zr + int(math.ceil(lo * ppm - 1e-9)), step)
+    bottom = zr + int(math.floor(hi * ppm + 1e-9))
+    cap = None if z_max_mm is None else int(math.floor(float(z_max_mm) * ppm + 1e-9))
+    clamped = cap is not None and bottom > cap
+    if clamped:
+        bottom = cap
+    if zr - top < FOCUS_ROOM_STEPS * step or bottom - top < 2 * step or (cap is not None and zr > cap):
+        raise Refusal(409, "focus_window_too_short", n=n, room_mm=_mm(zr - top, ppm),
+                      need_mm=_mm(FOCUS_ROOM_STEPS * step, ppm), z_ref_mm=_mm(zr, ppm), top_mm=_mm(top, ppm),
+                      bottom_mm=_mm(bottom, ppm), z_max_mm=None if cap is None else _mm(cap, ppm))
+    depths = 1 + (bottom - top) // step
+    return {"nozzle": n, "z_ppm": ppm, "z_ref_steps": zr, "z_ref_mm": _mm(zr, ppm), "step_steps": step,
+            "step_mm": _mm(step, ppm), "top_steps": top, "bottom_steps": bottom, "top_mm": _mm(top, ppm),
+            "bottom_mm": _mm(bottom, ppm), "window_rel_mm": [lo, hi],
+            "window_abs_mm": [_mm(top, ppm), _mm(bottom, ppm)], "max_depths": depths, "max_z_moves": depths + 2,
+            "top_rel_mm": (top - zr) / ppm, "bottom_rel_mm": (bottom - zr) / ppm,
+            "z_max_mm": None if cap is None else _mm(cap, ppm), "bottom_clamped": clamped}
+
+
+def focus_move_ops(env, z_ms_per_mm, to_steps, from_steps, why_z, why_wait):
+    """One Z move of the chosen nozzle and the wait after it (_wait_ms of the distance moved,
+    never shorter): [z, wait]. The caller decides the depth; focus_move_ops only words it.
+    WARNING These are Z commands under the standing residuals: the E-stop is single-channel and
+    needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected; no
+    controller or drive enforces a travel limit; the head board acknowledges nothing, so the
+    wait is a guess at when the move has ended and the depth a belief; no software stop is
+    proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+    ppm = env["z_ppm"]
+    return [_op("z", why_z, nozzle=env["nozzle"], mm=_mm(to_steps, ppm)),
+            _op("wait", why_wait, ms=_wait_ms(abs(to_steps - from_steps) / ppm, z_ms_per_mm))]
+
+
+def _focus_measure_op(env, stage, z_steps, k, why):
+    return _op("measure", why, what="focus", cam="bottom", frames=FOCUS_FRAMES, nozzle=env["nozzle"], stage=stage,
+               z_mm=_mm(z_steps, env["z_ppm"]), pose=k)
+
+
+def _focus_why_scan(env, z_steps):
+    N, ppm = fa_num(env["nozzle"]), env["z_ppm"]
+    return ("فوکوس خودکار: نازل %s یک گام (%s mm) پایین‌تر، عمق %s mm (دستور داده‌شده)"
+            % (N, fa_num(env["step_mm"], 2), fa_num(z_steps / ppm, 2)))
+
+
+WHY_WAIT_FA = "صبر تا نازل %s به عمق تازه برسد؛ برد هد پایان حرکت را خبر نمی‌دهد"
+
+
+def plan_focus(status, params=None):
+    """The autofocus's plan for one nozzle (session kind focus): returns (ops, info). Needs no bottom
+    map, no calibration and no offset - only a head reset that homed the nozzles and a nozzle the
+    operator has lowered by hand over the bottom camera (its commanded Z is the reference z_ref).
+
+      * the lower lamp on; every OTHER nozzle the status believes down raised first (_raise_ops with
+        keep = the chosen nozzle) and waited for;
+      * then the chosen nozzle's FIRST move: UP, to the top of the window (top = max(z_ref + lo, one
+        step), never the home position), waited for (_wait_ms), and the first measure (frames =
+        FOCUS_FRAMES, what focus). The rest is planned one depth at a time by FocusSession as the
+        scores come in (replace_remaining): a step deeper, ..., and at the end one move up to the
+        estimate, or - after any failure - the restore move to z_ref.
+      * no moveto, no r, no other nozzle's z after the bootstrap: the gantry stays where the operator
+        put it (Session.check_pose holds the run to that pose).
+    Refusals (nothing is sent): z_scale_unknown (the status has no z_cfg.z_pulses_per_mm: a depth
+    in mm would be a guess; it is never assumed to be 100), ref_focus_not_set (no head reset has
+    homed the nozzles, or the nozzle is not down), nozzle_unhomed (the last head reset did not
+    home it), focus_window_too_short (focus_envelope, which also cuts the bottom at z_cfg.z_max_down_mm
+    when the status carries it), bad_request.
+
+    WARNING - this plan lowers and raises ONE nozzle, in steps, between top and bottom, over the
+    bottom camera, and raises the others. The standing residuals hold for every one of these
+    moves: the E-stop is single-channel and needs a person, and it is the only stop; there is no EDM
+    and no guard interlock (EDM is external device monitoring); Y1/Y2 racking is undetected; no
+    controller or drive enforces a travel limit - the window is host software and the page that
+    executes the plan, nothing else; the head board acknowledges nothing, so every Z height here is
+    what was SENT, a belief, and no software stop is proven to reach the head board's Z lifts (the
+    effect of 106r on a Z lift is unproven). A run that is stopped leaves the nozzle wherever its
+    last sent move left it, and nothing here moves it back. The Z scale is read from the head
+    configuration by the server and is checked by nothing."""
+    p = focus_params(params)
+    _status_xy(status)
+    n = p["nozzle"]
+    count = _nozzle_count(status)
+    if n > count:
+        raise Refusal(400, "bad_request", param="params.nozzle", value=n, nozzle_count=count)
+    ppm = _z_ppm(status)
+    if ppm is None:
+        raise Refusal(409, "z_scale_unknown", n=n, why="no_z_cfg")
+    if status.get("z_homed") is not True:
+        raise Refusal(409, "ref_focus_not_set", n=n, z_mm=None, why="not_homed")
+    if n in _unhomed(status):
+        raise Refusal(409, "nozzle_unhomed", n=n, why="reference")
+    z = _z_steps(status, n)
+    if z is None or z <= 0:
+        raise Refusal(409, "ref_focus_not_set", n=n, z_mm=None if z is None else z / ppm)
+    env = focus_envelope(n, z, ppm, p, _z_max_down(status))
+    N = fa_num(n)
+    zms = p["z_ms_per_mm"]
+    ops = [_op("light", "روشن کردن چراغ پایین تا نوک نازل دیده شود", cam="lower", state=1)]
+    raised = _raise_ops(status, (n,), zms, "بالا بردن نازل %%s تا فقط نازل %s برای فوکوس پایین بماند" % N)
+    ops += raised
+    ops += focus_move_ops(env, zms, env["top_steps"], env["z_ref_steps"],
+                          "فوکوس خودکار: نازل %s را %s mm بالا ببر، تا بالای پنجره‌ی جستجو (عمق %s mm؛ دستور داده‌شده)"
+                          % (N, fa_num((env["z_ref_steps"] - env["top_steps"]) / ppm, 2), fa_num(env["top_mm"], 2)),
+                          WHY_WAIT_FA % N)
+    ops.append(_focus_measure_op(env, "scan", env["top_steps"], 0,
+                                 "تیزی تصویر نازل %s در عمق %s mm (عمق ۱ از حداکثر %s)"
+                                 % (N, fa_num(env["top_mm"], 2), fa_num(env["max_depths"]))))
+    info = dict(env, params=p, raised=[op["nozzle"] for op in raised if op["op"] == "z"])
+    return _number(ops), info
+
+
+class FocusSession(Session):
+    """The nozzle-tip autofocus on the bottom camera (plan_focus). One nozzle, lowered by hand to its
+    working depth over the camera, is moved UP to the top of its window, then DOWN one step at a time
+    with a settled score read at each depth (vision_core.focus_depth: the median of FOCUS_FRAMES
+    frames' V, their spread held to focus_settle_tol), by vision_core.FocusScan: it stops after two
+    consecutive falls or at the bottom, whichever is first. A peak that stands clear is estimated by
+    a parabola on 1/S^2 (focus_peak), the nozzle makes ONE move back up to the estimate, and a score
+    read there must be about what the scan saw at its best depth (focus_verify). Any failure - a
+    dark or empty picture, a flat curve, a peak at either end of the window, low prominence, a
+    clipped picture, a drifting exposure, a failed verify - ends the scan with the restore move to
+    the depth the operator set, and the finish answer says which check blocked (verdict fail).
+    A frame that does not settle, a stale camera or a gantry that is not where the plan put it
+    END the run where it stands: the nozzle keeps the last depth that was sent, which the page
+    states.
+
+    disposition "report": nothing is stored and no calibration is touched; the focus depth is the
+    nozzle's, in commanded mm, and nothing uses it as a calibration value. Everything numeric here
+    was studied on SIMULATED frames; no frame of this machine's bottom camera has been scored.
+
+    WARNING the same residuals as plan_focus, each stated in full: the E-stop is single-channel and
+    needs a person; there is no EDM and no guard interlock (EDM is external device monitoring);
+    Y1/Y2 racking is undetected; no controller or drive enforces a travel limit (the window is checked
+    by FocusSession._checked and by the page, nowhere else); the head board acknowledges nothing,
+    so every Z height is a belief - what was sent, never a measurement - and no software stop is
+    proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven. A run
+    that ends part-way leaves the nozzle at the last depth it was sent, inside the window."""
+
+    kind, record_kind, cam = "focus", None, "bottom"
+    disposition = "report"
+
+    def _params(self, p):
+        return focus_params(p)
+
+    def _preconditions(self, status):
+        """Plan the first Z moves (plan_focus: the other nozzles up, then the focused one to the top of the window)
+        and set up the scan that decides the rest. WARNING these are Z commands under the standing residuals: the
+        E-stop is single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is
+        undetected; no controller or drive enforces a travel limit; the head board acknowledges nothing, so every
+        depth is a belief; no software stop is proven to reach the head board's Z lifts; the effect of 106r on a Z
+        lift is unproven."""
+        ops, info = plan_focus(status, self.params)
+        self.plan0, self.info = ops, info
+        self.nozzle, self.ppm = info["nozzle"], info["z_ppm"]
+        self.fp = vcore.FocusParams(step=info["step_mm"], frames=FOCUS_FRAMES)
+        self.scan = vcore.FocusScan(info["top_rel_mm"], info["bottom_rel_mm"], self.fp)
+        self.rows = []              # one per scored depth: z_steps, z_mm, score, sigma, mean, sat, spread, tol
+        self.sent = info["top_steps"]    # the chosen nozzle's last SENT depth (steps) as the plan stands
+        self.verdict = self.reason = self.stopped = None
+        self.detail = {}
+        self.scan_result = self.verify = None
+        self.est_steps = self.left_steps = None
+        self.roi = None
+
+    def _plan(self):
+        return [dict(op) for op in self.plan0]
+
+    def _nozzle_down(self):
+        return self.nozzle
+
+    def envelope(self):
+        """Session.envelope plus what the autofocus adds for the confirm dialog and for checking a
+        re-plan against it: z_max (the deepest the chosen nozzle may be sent - the window's bottom,
+        not the deepest depth planned so far) and focus {nozzle, z_ref_mm, z_ref_steps, window_rel_mm,
+        window_abs_mm, step_mm, max_depths, max_z_moves, raised, left_at, z_max_mm, bottom_clamped}.
+        These are commanded beliefs: the head board acknowledges nothing and no controller or drive
+        enforces them (the single-channel E-stop that needs a person is the only stop; there is no EDM
+        and no guard interlock; the effect of 106r on a Z lift is unproven)."""
+        env = Session.envelope(self)
+        f = self.info
+        env.update(z_max=[{"nozzle": self.nozzle, "mm": f["bottom_mm"]}],
+                   focus={"nozzle": self.nozzle, "z_ref_mm": f["z_ref_mm"], "z_ref_steps": f["z_ref_steps"],
+                          "window_rel_mm": list(f["window_rel_mm"]), "window_abs_mm": list(f["window_abs_mm"]),
+                          "step_mm": f["step_mm"], "max_depths": f["max_depths"], "max_z_moves": f["max_z_moves"],
+                          "raised": list(f["raised"]), "left_at": FOCUS_LEFT_AT_FA, "z_max_mm": f["z_max_mm"],
+                          "bottom_clamped": f["bottom_clamped"]})
+        return env
+
+    # --- one frame ---------------------------------------------------------------------
+    def measure_one(self, i, img):
+        """vision_core.focus_stats of the frame, with `problem` (frame_problem: dark | no_signal | None).
+        A frame that is dark is NOT a measurement failure here: it comes back ok so that the settle
+        check does not wait on frames that will never agree, and _accept ends the scan with the
+        restore. A frame the metric cannot score at all (not a 2-D frame, a window too small) is."""
+        try:
+            st = vcore.focus_stats(img)
+        except ValueError as e:
+            return {"ok": False, "reason": "focus_no_signal", "detail": {"n": self.nozzle, "why": "unusable_frame",
+                                                                          "error": str(e)}}
+        st["ok"] = True
+        st["problem"] = vcore.frame_problem(st)
+        st["roi"] = [int(t) for t in st["roi"]]
+        return st
+
+    # --- the plan one depth at a time --------------------------------------------------
+    def _checked(self, i, k, ops, kind):
+        """The guard every re-plan passes before it is returned (a bug guard: nothing in the normal flow can
+        trip it, and a test makes it trip on purpose). kind is what the ops are for - "scan" (one step deeper
+        than the last sent depth), "estimate" (one move up to a depth the scan has seen, not deeper than the last
+        sent) or "restore" (the hand-set depth). Every op must be a z, wait or measure (what focus, bottom
+        camera) of the CHOSEN nozzle; every z must be a whole number of Z steps inside [top, bottom] (the
+        restore: the hand-set depth); and the nozzle's z ops in the whole plan must not exceed max_z_moves.
+        Refused with _Abort("focus_move_budget", why=...) - the run ends where it stands, the nozzle at the last
+        depth sent. WARNING the standing residuals hold: the E-stop is single-channel and needs a person; there
+        is no EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel
+        limit, so this check and the page's are the only bound; the head board acknowledges nothing, so the
+        depths checked here are what was sent; no software stop is proven to reach the head board's Z lifts; the
+        effect of 106r on a Z lift is unproven."""
+        f, ppm = self.info, self.ppm
+        zs = []
+        for op in ops:
+            name = op.get("op")
+            if name not in ("z", "wait", "measure"):
+                raise _Abort("focus_move_budget", why="op", op=name, i=i)
+            if name != "wait" and op.get("nozzle") != self.nozzle:
+                raise _Abort("focus_move_budget", why="nozzle", op=name, nozzle=op.get("nozzle"), i=i)
+            if name == "measure" and (op.get("what") != "focus" or op.get("cam") != "bottom"):
+                raise _Abort("focus_move_budget", why="measure", what=op.get("what"), i=i)
+            if name == "z":
+                s = float(op["mm"]) * ppm
+                steps = int(round(s))
+                # _mm rounds the millimetres it sends to a millionth, so mm x ppm can miss the whole step by up to
+                # 0.5e-6 x ppm steps (15.999984 for 16 steps at 33.3 per mm); anything larger is a depth off the grid
+                if abs(s - steps) > 0.5e-6 * ppm + 1e-9:
+                    raise _Abort("focus_move_budget", why="not_a_whole_step", mm=op["mm"], i=i)
+                zs.append(steps)
+        for steps in zs:
+            inside = f["top_steps"] <= steps <= f["bottom_steps"]
+            if kind == "restore":
+                ok = steps == f["z_ref_steps"]
+            elif kind == "scan":
+                ok = inside and steps == self.sent + f["step_steps"]
+            else:
+                ok = inside and steps <= self.sent
+            if not ok:
+                raise _Abort("focus_move_budget", why=kind, z_steps=steps, sent=self.sent, top=f["top_steps"],
+                             bottom=f["bottom_steps"], i=i)
+        before = sum(1 for op in self.steps[:i + 1] if op.get("op") == "z" and op.get("nozzle") == self.nozzle)
+        moves = before + len(zs)
+        if moves > f["max_z_moves"]:
+            raise _Abort("focus_move_budget", why="moves", moves=moves, max=f["max_z_moves"], i=i)
+        return self._replace_after(i, _poses(ops, k + 1))
+
+    def _scan_ops(self, z_steps, k):
+        """The ops of ONE scan step: the chosen nozzle one step deeper than the last sent depth, the wait, and the
+        measure at that depth. WARNING this plans a Z move under the standing residuals: the E-stop is
+        single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected;
+        no controller or drive enforces a travel limit; the head board acknowledges nothing, so the depth is what
+        was sent, never what was reached; no software stop is proven to reach the head board's Z lifts; the effect
+        of 106r on a Z lift is unproven."""
+        f = self.info
+        N = fa_num(self.nozzle)
+        return (focus_move_ops(f, self.params["z_ms_per_mm"], z_steps, self.sent, _focus_why_scan(f, z_steps),
+                               WHY_WAIT_FA % N)
+                + [_focus_measure_op(f, "scan", z_steps, k + 1,
+                                     "تیزی تصویر نازل %s در عمق %s mm (عمق %s از حداکثر %s)"
+                                     % (N, fa_num(z_steps / self.ppm, 2), fa_num(k + 2), fa_num(f["max_depths"])))])
+
+    def _estimate_ops(self, est_steps, k):
+        """The ops that end the scan: ONE move UP to the estimated peak (never deeper than the last sent depth), the
+        wait, and the verify measure there. WARNING this plans a Z move under the standing residuals: the E-stop is
+        single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected;
+        no controller or drive enforces a travel limit; the head board acknowledges nothing, so the depth is what
+        was sent, never what was reached; no software stop is proven to reach the head board's Z lifts; the effect
+        of 106r on a Z lift is unproven."""
+        f = self.info
+        N = fa_num(self.nozzle)
+        return (focus_move_ops(f, self.params["z_ms_per_mm"], est_steps, self.sent,
+                               "برگشت نازل %s به بالا تا عمق برآوردشده‌ی تیزترین تصویر (%s mm؛ دستور داده‌شده)"
+                               % (N, fa_num(est_steps / self.ppm, 2)), "صبر تا نازل %s به عمق برآوردشده برسد؛ برد هد پایان حرکت را خبر نمی‌دهد" % N)
+                + [_focus_measure_op(f, "verify", est_steps, k + 1,
+                                     "بازبینی: تیزی تصویر نازل %s در عمق برآوردشده‌ی %s mm" % (N, fa_num(est_steps / self.ppm, 2)))])
+
+    def _restore_ops(self):
+        """The ops after a failure: the chosen nozzle back to the depth the operator set, and the wait. WARNING this
+        plans a Z move under the standing residuals: the E-stop is single-channel and needs a person; there is no
+        EDM and no guard interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit;
+        the head board acknowledges nothing, so the return is what was sent, never what happened; no software stop
+        is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        f = self.info
+        N = fa_num(self.nozzle)
+        return focus_move_ops(f, self.params["z_ms_per_mm"], f["z_ref_steps"], self.sent,
+                              "برگرداندن نازل %s به عمقی که خودتان گذاشته بودید (%s mm؛ دستور داده‌شده)"
+                              % (N, fa_num(f["z_ref_mm"], 2)),
+                              "صبر تا نازل %s به عمق اولیه برگردد؛ برد هد پایان حرکت را خبر نمی‌دهد" % N)
+
+    def _best(self):
+        """Index of the best (highest score) scored depth so far, or -1."""
+        b = -1
+        for j, r in enumerate(self.rows):
+            if b < 0 or r["score"] > self.rows[b]["score"]:
+                b = j
+        return b
+
+    # --- one measured depth ------------------------------------------------------------
+    def _accept(self, i, op, frames, g, d, status, settle):
+        """One depth's settled frames. Decides what the nozzle does next - one step deeper, the single
+        move back up to the estimate, or the restore after a failure - and returns it as
+        replace_remaining, checked by _checked first.
+        WARNING this decides a Z move under the standing residuals: the E-stop is single-channel and
+        needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is undetected; no controller
+        or drive enforces a travel limit; the head board acknowledges nothing, so the depth the sample
+        is attributed to is the one that was SENT and may not be where the nozzle is; no software stop is
+        proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        f, n, ppm = self.info, self.nozzle, self.ppm
+        k = int(op.get("pose", 0))
+        stage = op.get("stage")
+        z_steps = int(round(float(op["z_mm"]) * ppm))
+        res = [fr[3] for fr in frames]
+        self.roi = res[-1]["roi"]
+        entry = self._sample_entry(i, op, frames, g, d, status, settle)
+        entry.update(nozzle=n, stage=stage, z_mm=_mm(z_steps, ppm), z_steps=z_steps, z_seen_steps=_z_steps(status, n))
+        problem = next((r["problem"] for r in res if r.get("problem")), None)
+        dep = None if problem else vcore.focus_depth(res, self.fp)
+        if dep is not None:
+            entry.update(score=dep["score"], sigma=dep["sigma"], mean=dep["mean"], sat=dep["sat"],
+                         spread=dep["spread"], tol=dep["tol"])
+        self.samples.append(entry)
+        live = {"stage": stage, "nozzle": n, "z_mm": _mm(z_steps, ppm), "rel_mm": round((z_steps - f["z_ref_steps"]) / ppm, 6)}
+        if problem:
+            low = min(r["mean"] for r in res)
+            if problem == "dark":
+                return self._fail(i, k, "focus_dark", {"mean": low, "min": vcore.FOCUS_MEAN_MIN, "z_mm": _mm(z_steps, ppm)}, live)
+            return self._fail(i, k, "focus_no_signal", {"why": "not_finite", "mean": low, "z_mm": _mm(z_steps, ppm)}, live)
+        live.update(score=dep["score"], sigma=dep["sigma"], mean=dep["mean"], sat=dep["sat"], spread=dep["spread"], tol=dep["tol"])
+        if stage == "verify":
+            return self._after_verify(i, k, z_steps, dep, live)
+        return self._after_depth(i, k, z_steps, dep, live)
+
+    def _live_scan(self, live):
+        b = self._best()
+        live.update(depth_k=len(self.rows), depth_max=self.info["max_depths"],
+                    best_mm=None if b < 0 else self.rows[b]["z_mm"], falls=self.scan.falls)
+
+    def _after_depth(self, i, k, z_steps, dep, live):
+        """One scan depth scored: feed the scan, then decide the next Z move - one step deeper, the single move back
+        up to the estimate (never deeper than the deepest depth scanned, never above the top of the window), or the
+        restore after a failure - each checked by _checked before it is returned. WARNING this decides a Z move under
+        the standing residuals: the E-stop is single-channel and needs a person; there is no EDM and no guard
+        interlock; Y1/Y2 racking is undetected; no controller or drive enforces a travel limit; the head board
+        acknowledges nothing, so the depth scored is the one that was sent and may not be where the nozzle is; no
+        software stop is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        f = self.info
+        self.rows.append({"z_steps": z_steps, "z_mm": _mm(z_steps, self.ppm), "score": dep["score"], "sigma": dep["sigma"],
+                          "mean": dep["mean"], "sat": dep["sat"], "spread": dep["spread"], "tol": dep["tol"]})
+        self._live_scan(live)
+        r = self.scan.feed((z_steps - f["z_ref_steps"]) / self.ppm, dep["score"], dep["sigma"], dep["sat"], dep["mean"])
+        if r[0] == "move":
+            nxt = z_steps + f["step_steps"]
+            if nxt > f["bottom_steps"] or abs(r[1] - (nxt - f["z_ref_steps"]) / self.ppm) > 1e-6:
+                raise _Abort("focus_move_budget", why="scan_disagrees", asked=r[1], z_steps=nxt, i=i)
+            new = self._checked(i, k, self._scan_ops(nxt, k), "scan")
+            self.sent = nxt
+            return {"replace_remaining": new, "live": live}
+        if r[0] == "fail":
+            self.scan_result, self.stopped = r[2], r[2].get("stopped")
+            return self._fail(i, k, FOCUS_SCAN_REASONS[r[1]], {}, live)
+        res = r[1]
+        self.scan_result, self.stopped = res, res["stopped"]
+        deepest = max(row["z_steps"] for row in self.rows)
+        est = int(round((f["z_ref_mm"] + res["z"]) * self.ppm))
+        est = max(f["top_steps"], min(est, deepest))            # never deeper than the deepest depth scanned
+        self.est_steps = est
+        new = self._checked(i, k, self._estimate_ops(est, k), "estimate")
+        self.sent = est
+        live.update(estimate_mm=_mm(est, self.ppm), method=res["method"])
+        return {"replace_remaining": new, "live": live}
+
+    def _after_verify(self, i, k, z_steps, dep, live):
+        """The verify depth scored: the run ends here with the nozzle left at the estimate (verdict ok), or with the
+        restore move to the hand-set depth (focus_verify_failed). WARNING this decides a Z move under the standing
+        residuals: the E-stop is single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2
+        racking is undetected; no controller or drive enforces a travel limit; the head board acknowledges nothing,
+        so where the nozzle is left is what was sent, never measured; no software stop is proven to reach the head
+        board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        res = self.scan_result
+        need = vcore.focus_verify_need(res, dep["sigma"], self.fp)
+        ok = vcore.focus_verify(res, dep["score"], dep["sigma"], self.fp)
+        self.verify = {"depth_mm": _mm(z_steps, self.ppm), "score": dep["score"], "need": need, "ok": ok,
+                       "sigma": dep["sigma"], "spread": dep["spread"], "tol": dep["tol"]}
+        self._live_scan(live)
+        live.update(need=need, verify_ok=ok)
+        if ok:
+            self.verdict, self.left_steps = "ok", z_steps
+            return {"live": live}
+        return self._fail(i, k, "focus_verify_failed", {"need": need, "got": dep["score"], "depth_mm": _mm(z_steps, self.ppm)}, live)
+
+    def _fail(self, i, k, reason, extra, live):
+        """End the scan with `reason`: the restore move to the hand-set depth is the only continuation
+        (no measure op remains, so the page goes to finish). The nozzle is NOT left where it failed.
+        WARNING this sends a Z move after a failure, under the standing residuals: the E-stop is
+        single-channel and needs a person; there is no EDM and no guard interlock; Y1/Y2 racking is
+        undetected; no controller or drive enforces a travel limit; the head board acknowledges nothing,
+        so the nozzle's return to the hand-set depth is what was sent, not what happened; no software
+        stop is proven to reach the head board's Z lifts; the effect of 106r on a Z lift is unproven."""
+        f = self.info
+        self.verdict, self.reason = "fail", reason
+        self.detail = self._fail_detail(reason, extra)
+        if "depth_k" not in live:
+            self._live_scan(live)
+        new = self._checked(i, k, self._restore_ops(), "restore")
+        self.sent = self.left_steps = f["z_ref_steps"]
+        live.update(failed=reason, failed_detail=self.detail)
+        return {"replace_remaining": new, "live": live}
+
+    def _fail_detail(self, reason, extra):
+        """detail of a fail verdict: the fixture's keys (nozzle, direction, z_ref_mm, left_at_mm,
+        window_abs_mm, best_mm) and, added, the numbers the check that blocked compared."""
+        f, fp, rows = self.info, self.fp, self.rows
+        b = self._best()
+        d = {"nozzle": self.nozzle,
+             "direction": {"focus_peak_above_window": "up", "focus_peak_below_window": "down"}.get(reason),
+             "z_ref_mm": f["z_ref_mm"], "left_at_mm": f["z_ref_mm"], "window_abs_mm": list(f["window_abs_mm"]),
+             "best_mm": None if b < 0 else rows[b]["z_mm"], "depth_k": len(rows), "depth_max": f["max_depths"]}
+        if rows:
+            ss = [r["score"] for r in rows]
+            sig = max(r["sigma"] for r in rows)
+            if reason in ("focus_flat", "focus_no_signal"):
+                d.update(range=max(ss) - min(ss), max_score=max(ss), sigma=sig, need_k=fp.flat_k, need=fp.flat_k * sig)
+            elif reason == "focus_peak_above_window":
+                d.update(top_mm=f["top_mm"])
+            elif reason == "focus_peak_below_window":
+                d.update(bottom_mm=f["bottom_mm"])
+            elif reason == "focus_low_prominence":
+                s0, sp = rows[0]["score"], rows[b]["score"]
+                d.update(ratio=None if s0 <= 0 else sp / s0, need_ratio=fp.prom_rel,
+                         sigma_units=(sp - s0) / max(rows[0]["sigma"], rows[b]["sigma"]) if max(rows[0]["sigma"], rows[b]["sigma"]) > 0 else None,
+                         need_sigma=fp.prom_k)
+            elif reason == "focus_saturated":
+                d.update(sat=rows[b]["sat"], max=vcore.FOCUS_SAT_MAX)
+            elif reason == "focus_exposure_unstable":
+                means = [r["mean"] for r in rows]
+                drift, jitter = vcore.focus_mean_drift(means), vcore.focus_mean_jitter(means)
+                d.update(drift=drift, max=vcore.FOCUS_MEAN_DRIFT_MAX, jitter=jitter, jitter_max=vcore.FOCUS_MEAN_JITTER_MAX,
+                         which="trend" if drift is not None and drift > vcore.FOCUS_MEAN_DRIFT_MAX else "jitter")
+        d.update(extra)
+        return d
+
+    # --- the answer --------------------------------------------------------------------
+    def _result(self):
+        f, rows, ppm = self.info, self.rows, self.ppm
+        b = self._best()
+        ok = self.verdict == "ok"
+        W, H = self.size
+        moves = sum(1 for op in self.steps if op.get("op") == "z" and op.get("nozzle") == self.nozzle)
+        peak_steps = self.est_steps if ok else None
+        return {"kind": "focus", "nozzle": self.nozzle, "z_ref_mm": f["z_ref_mm"], "z_ref_steps": f["z_ref_steps"],
+                "z_ppm": ppm, "window_rel_mm": list(f["window_rel_mm"]), "window_abs_mm": list(f["window_abs_mm"]),
+                "step_mm": f["step_mm"], "depths_mm": [r["z_mm"] for r in rows], "scores": [r["score"] for r in rows],
+                "sigmas": [r["sigma"] for r in rows], "means": [r["mean"] for r in rows], "sats": [r["sat"] for r in rows],
+                "spreads": [r["spread"] for r in rows], "tols": [r["tol"] for r in rows],
+                "stopped": self.stopped, "best_mm": None if b < 0 else rows[b]["z_mm"],
+                "peak_mm": None if peak_steps is None else _mm(peak_steps, ppm), "peak_steps": peak_steps,
+                "method": self.scan_result.get("method") if ok else None,
+                "verify": None if self.verify is None else {k: self.verify[k] for k in ("depth_mm", "score", "need", "ok")},
+                "estimate_mm": None if self.est_steps is None else _mm(self.est_steps, ppm),
+                "mean_drift_rel": vcore.focus_mean_drift([r["mean"] for r in rows]),
+                "mean_jitter_rel": vcore.focus_mean_jitter([r["mean"] for r in rows]), "reason": self.reason,
+                "left_at_mm": _mm(self.left_steps, ppm), "left_at_basis": "commanded", "moves": moves,
+                "max_depths": f["max_depths"], "max_z_moves": f["max_z_moves"],
+                "deepest_mm": None if not rows else max(r["z_mm"] for r in rows), "max_depth_allowed_mm": f["bottom_mm"],
+                "raised": list(f["raised"]), "roi": self.roi, "image": {"w": W, "h": H}, "params": self.params}
+
+    def finish(self):
+        """The report: verdict ok or fail, the reason and detail of a fail, and the result. Nothing is
+        stored. left_at_mm is where the nozzle was last SENT (the estimate after ok, the hand-set depth
+        after a fail) - a belief; the head board acknowledges nothing, so nothing here knows where the
+        nozzle is."""
+        if self.ended:
+            raise Refusal(409, "not_found", abort=True, why="session_over", ended=self.ended)
+        if self.next_i is not None or self.verdict is None:
+            raise Refusal(409, "session_incomplete", done=len(self.samples), total=self.n_measures(), next_i=self.next_i)
+        result = _plain(self._result())
+        detail = _plain(self.detail)
+        self.ended = "finished"
+        return {"kind": "focus", "disposition": "report", "verdict": self.verdict, "reason": self.reason,
+                "detail": detail, "result": result, "evidence": None, "frames": [],
+                "samples": {"schema": SCHEMA, "kind": "focus", "session_id": self.session_id,
+                            "samples": _plain(self.samples)}}
+
+
 _SESSION_KINDS = {"plate": PlateSession, "tipgrid": TipGridSession, "axes": AxesSession,
-                  "part": PartSession, "part_turns": PartTurnsSession, "part_verify": PartVerifySession}
+                  "part": PartSession, "part_turns": PartTurnsSession, "part_verify": PartVerifySession,
+                  "focus": FocusSession}
 
 
 def open_session(kind, params, status, calib=None, active=None, now=None):
@@ -3022,7 +3647,10 @@ def verdict_for(kind, result):
       r_cal       angle rms <= 1 deg, |closure| <= 2 deg, 0.5 <= |k_R| / 17.778 <= 2, else warn;
                   r_not_turned fails; result = vision_core.r_scale_from_turns' fields
     Everything else is reported, not graded. A verdict grades a fit: it is not a safety
-    function."""
+    function. The autofocus (kind focus) is not graded here: it stores no record, and its
+    finish answer carries its own verdict, the string ok or fail, with the reason that blocked it
+    (FocusSession.finish). Its checks are not listed because every check id in this function is
+    one the page must be able to name (scripts/test_vcal_page.mjs reads them off this source)."""
     checks = []
     res = result if isinstance(result, dict) else {}
     if kind in _CHECKS:
@@ -3132,6 +3760,12 @@ def key_fa(kind, result):
                 fa_num(len(got)), fa_num(max(runs) if runs else None, 0))
         if kind == "r_cal":
             return "%s گام بر درجه · جهت اندازه‌گیری‌شده" % fa_num(r.get("k_r"), 2, True)
+        if kind == "focus":
+            if r.get("reason"):
+                return "نازل %s: فوکوس پیدا نشد (%s) · نازل روی %s mm برگردانده شد (دستور داده‌شده)" % (
+                    fa_num(r.get("nozzle")), r.get("reason"), fa_num(r.get("left_at_mm"), 2))
+            return "نازل %s: فوکوس روی %s mm (دستور داده‌شده، نه اندازه‌گیری‌شده) · %s عمق دیده شد" % (
+                fa_num(r.get("nozzle")), fa_num(r.get("peak_mm"), 2), fa_num(len(r.get("depths_mm") or [])))
     except Exception:
         pass
     return ""

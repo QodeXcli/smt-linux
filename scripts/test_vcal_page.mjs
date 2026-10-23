@@ -164,6 +164,8 @@ const CAM = /'([^']*)'/.exec(camSrc)[1];
 
 const TOKENS = { '--accent': '#388bfd', '--ok': '#3fb950', '--bad': '#f85149', '--warn': '#d29922', '--dim': '#8b949e', '--hair': '#1e2634' };
 const clone = o => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+// The wire contract of the nozzle-tip autofocus (kind 'focus'), shared with the camera service's own test: EXAMPLES, every figure SIMULATED.
+const FXC = JSON.parse(readFileSync(join(root, 'scripts', 'fixtures', 'focus_session_contract.json'), 'utf8'));
 const round4 = v => Math.round(v * 1e4) / 1e4;
 function serpentine(half, n) {
   const vals = Array.from({ length: n }, (_, k) => -half + 2 * half * k / (n - 1));
@@ -237,7 +239,7 @@ function baseStatus() {
   return {
     armed: true, gantry_enabled: true, datum_set: true, moving: false, x: 100, y: 80, datum_id: 'd1', datum_source: 'switch',
     z_homed: true, z_unhomed: [], z_heights: { z_1: 0, z_2: 0, z_3: 0, z_4: 0, z_5: 0, z_6: 0, z_7: 0, z_8: 0 },
-    r_steps: {}, rotations: {}, limits: clone(LIMITS), nozzle_count: 8, z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8 },
+    r_steps: {}, rotations: {}, limits: clone(LIMITS), nozzle_count: 8, z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8, z_max_down_mm: 42 },
     motion_cfg: { level: 1 }, gantry_cfg: { cam_xx: null, bcam_xx: null }, last: '', valves: {}, lights: {},
   };
 }
@@ -479,7 +481,7 @@ function harness(cfg = {}) {
     }
     return h.els.get(id);
   };
-  const inputs = Object.assign({ vcalPitch: '3.0', vcalPlateMm: '36', vcalPitchTol: '2', vcalHalf: '2', vcalZMsPerMm: '100', vcalFocusWin: '0.5', vcalRMsPerStep: '0.3' }, cfg.inputs || {});
+  const inputs = Object.assign({ vcalPitch: '3.0', vcalPlateMm: '36', vcalPitchTol: '2', vcalHalf: '2', vcalZMsPerMm: '100', vcalFocusWin: '0.5', vcalRMsPerStep: '0.3', vcalFocusNoz: '1' }, cfg.inputs || {});
   for (const [k, v] of Object.entries(inputs)) el(k).value = v;
   h.buttons = [{ sel: 'data-vcal-run', disabled: false }, { sel: 'data-vcal-run', disabled: false }, { sel: 'data-vcal-check', disabled: false }];
   h.disabledSeen = false;
@@ -602,6 +604,8 @@ function harness(cfg = {}) {
       if (!r) return { ok: false, reason: 'not_found', detail: { id } };
       return { ok: true, id, verified: true, why: null, active: h.activeIds[r.kind] === id, record: clone(r) };
     }
+    // GET /api/v2/focus (the monitor): the contract's example unless the test answers.
+    if (p.startsWith('/focus')) return cfg.focus ? cfg.focus(p, h) : clone(FXC.focus_route.response_example);
     if (p.startsWith('/dots') || p.startsWith('/tip')) return cfg.look ? cfg.look(p, h) : { ok: true, n: 81, um_per_px: 16.0, rot_deg: 0.4, rms_um: 0.8, hull_frac: 0.5, seq: 1234, u: 640.2, v: 511.8, r_px: 22.1, sharpness: 41.5 };
     return { ok: false, reason: 'not_found', detail: { path: p } };
   }
@@ -856,6 +860,13 @@ const LIMIT_FIXTURES = JSON.parse(String.raw`[{"name": "all inside", "steps": [{
     JSON.stringify(Object.keys(s).sort()) === JSON.stringify(['armed', 'datum_id', 'datum_source', 'limits', 'nozzle_count', 'r_steps', 'rotations', 'x', 'y', 'z_cfg', 'z_heights', 'z_homed', 'z_unhomed'].sort())
       && JSON.stringify(s.z_cfg) === '{"z_pulses_per_mm":100}', JSON.stringify(Object.keys(s)));
   report('a z_unhomed that PowerShell wrote as one number goes as a list', JSON.stringify(s.z_unhomed) === '[3]', JSON.stringify(s.z_unhomed));
+  // The deepest Z the server will send goes to the camera service for the automatic focus ONLY (it cuts the window's bottom at it): the status the real
+  // server sends has z_max_down_mm, and no other kind's call, and no sample's, carries it.
+  const zl = x => JSON.stringify(h.page(`vcalStatusSubset(${JSON.stringify(Object.assign(baseStatus(), x))}, true).z_cfg`));
+  report('z_cfg.z_max_down_mm goes with a focus begin only: with the flag it is a number in z_cfg beside the scale; without it (every other kind, every sample) it is not sent; text, 0, negative and missing are not sent',
+    zl({}) === '{"z_pulses_per_mm":100,"z_max_down_mm":42}' && zl({ z_cfg: { z_pulses_per_mm: 100, z_max_down_mm: 'x' } }) === '{"z_pulses_per_mm":100}' && zl({ z_cfg: { z_pulses_per_mm: 100, z_max_down_mm: 0 } }) === '{"z_pulses_per_mm":100}'
+      && zl({ z_cfg: { z_pulses_per_mm: 100, z_max_down_mm: -3 } }) === '{"z_pulses_per_mm":100}' && zl({ z_cfg: { z_pulses_per_mm: 100 } }) === '{"z_pulses_per_mm":100}'
+      && JSON.stringify(s.z_cfg) === '{"z_pulses_per_mm":100}' && JSON.stringify(h.page(`vcalStatusSubset(${JSON.stringify(baseStatus())}, false).z_cfg`)) === '{"z_pulses_per_mm":100}', zl({}));
 }
 
 // --------------------------------- a clean plate run (block 1) ---------------------------------
@@ -1506,30 +1517,91 @@ await midRun('the camera service gone mid-run: camera_offline, nothing after', {
   report('🔍 while a plan runs: refused, no look', h.calls.length === n0);
   h.page('VCAL.busy = false');
 }
+// The sharpness monitor (R2): GET /focus (the median score of three fresh frames, no tip detection, no refusal for «not settled»), about once
+// a second, with the running maximum since it was switched on. It was /tip with a 0.7 s timer; every guard it had is kept.
+const FOCUS_NOW = n => Object.assign(clone(FXC.focus_route.response_example), n);
 {
   const hang = { on: false };
-  const h = harness({ look: () => (hang.on ? 'hang' : { ok: true, sharpness: 33.3, r_px: 21, u: 600, v: 500, seq: 7 }) });
-  const looks = () => h.camCalls(/^\/tip/).length;
+  const h = harness({ focus: () => (hang.on ? 'hang' : FOCUS_NOW({ score: 0.000395, seq: 7 })) });
+  const looks = () => h.camCalls(/^\/focus\?cam=bottom&frames=3$/).length;
   h.page('vcalSharpToggle()');
-  report('the sharpness monitor: on, pressed, a 700 ms timer', h.els.get('vcalSharpLive').attrs['aria-pressed'] === 'true' && [...h.clock.timers.values()].some(t => t.every === 700));
-  await h.advance(2100);
-  report('... looks every 0.7 s while on the calibration tab', looks() === 3 && plain(h.out('vcalSharpOut')).includes('۳۳٫۳'), `${looks()}`);
+  report('the sharpness monitor: on, pressed, a 1 s timer', h.els.get('vcalSharpLive').attrs['aria-pressed'] === 'true' && [...h.clock.timers.values()].some(t => t.every === 1000));
+  await h.advance(3100);
+  report('... looks every second while on the calibration tab, at /focus?cam=bottom&frames=3, with the score ×10000 in Persian digits', looks() === 3 && plain(h.out('vcalSharpOut')).includes('۳٫۹۵'), `${looks()}`);
+  report('... and never at /tip: no tip detection is asked for', h.camCalls(/^\/tip/).length === 0 && h.camCalls(/^\/focus/).length === 3);
   h.page('VCAL.busy = true');
-  await h.advance(2100);
+  await h.advance(3100);
   report('... and not while a plan runs', looks() === 3, `${looks()}`);
   h.page('VCAL.busy = false; currentActiveTab = "motion"');
-  await h.advance(2100);
+  await h.advance(3100);
   report('... nor on another tab', looks() === 3, `${looks()}`);
   h.page('currentActiveTab = "calib"');
   h.document.hidden = true;
-  await h.advance(2100);
+  await h.advance(3100);
   report('... nor while the page is hidden', looks() === 3, `${looks()}`);
   h.document.hidden = false;
   hang.on = true;
-  await h.advance(7000);
+  await h.advance(9000);
   report('... and never two looks in flight', looks() === 4, `${looks()}`);
   h.page('vcalSharpToggle()');
-  report('... off: its timer is gone', ![...h.clock.timers.values()].some(t => t.every === 700) && h.els.get('vcalSharpLive').attrs['aria-pressed'] === 'false');
+  report('... off: its timer is gone and the line is empty', ![...h.clock.timers.values()].some(t => t.every === 1000) && h.els.get('vcalSharpLive').attrs['aria-pressed'] === 'false'
+    && h.out('vcalSharpOut') === '');
+}
+{
+  // The running maximum: the largest score since the monitor was switched on, the share of it the reading is now, reset by switching off and on.
+  const seq = [1e-4, 4e-4, 2e-4];
+  let k = 0;
+  const h = harness({ focus: () => FOCUS_NOW({ score: seq[Math.min(k++, seq.length - 1)], seq: 100 + k }) });
+  h.page('vcalSharpToggle()');
+  const lines = [];
+  for (let n = 0; n < 3; n++) { await h.advance(1000); lines.push(plain(h.out('vcalSharpOut'))); }
+  report('the monitor shows the running maximum next to the score: the first reading is its own maximum (100٪)', lines[0].includes('تیزی ۱٫۰۰') && lines[0].includes('بیشترین تا حالا ۱٫۰۰') && lines[0].includes('۱۰۰٪'), lines[0]);
+  report('... a larger score raises it; a smaller one shows its share of it (2e-4 of 4e-4 is ۵۰٪)', lines[1].includes('بیشترین تا حالا ۴٫۰۰') && lines[1].includes('۱۰۰٪')
+    && lines[2].includes('تیزی ۲٫۰۰') && lines[2].includes('بیشترین تا حالا ۴٫۰۰') && lines[2].includes('۵۰٪'), lines.slice(1).join(' | '));
+  h.page('vcalSharpToggle()');
+  report('... switching the monitor off clears the maximum', h.page('VCAL.sharpMax') === null);
+  k = 0;
+  h.page('vcalSharpToggle()');
+  await h.advance(1000);
+  report('... and on again starts it from the first reading', plain(h.out('vcalSharpOut')).includes('بیشترین تا حالا ۱٫۰۰') && plain(h.out('vcalSharpOut')).includes('۱۰۰٪'), plain(h.out('vcalSharpOut')));
+  h.page('vcalSharpToggle()');
+  report('... a toggle leaves no timer behind', h.clock.timers.size === 0, `${h.clock.timers.size} timers`);
+}
+{
+  const reading = { v: FOCUS_NOW({}) };
+  const h = harness({ focus: () => clone(reading.v) });
+  const one = async r => { reading.v = r; h.page('vcalSharpToggle()'); await h.advance(1000); const t = plain(h.out('vcalSharpOut')); h.page('vcalSharpToggle()'); return t; };
+  const settledNo = await one(FOCUS_NOW({ settled: false, spread: 0.2, tol: 0.03 }));
+  report('a reading that is not settled still shows its number, and says it has not settled', settledNo.includes('تیزی ۳٫۹۵') && settledNo.includes('هنوز جا نیفتاده') && !settledNo.includes('عدد جا افتاده'), settledNo);
+  const settledYes = await one(FOCUS_NOW({ settled: true }));
+  report('... a settled one says so', settledYes.includes('عدد جا افتاده') && !settledYes.includes('هنوز جا نیفتاده'), settledYes);
+  const sat = await one(FOCUS_NOW({ sat: 0.034 }));
+  report('saturated pixels from 1 % are a warning with the share (۳٫۴٪)', sat.includes('⚠') && sat.includes('۳٫۴٪') && sat.includes('اشباع'), sat);
+  const nosat = await one(FOCUS_NOW({ sat: 0.0099 }));
+  report('... below 1 % there is none', !nosat.includes('اشباع'), nosat);
+  const bright = await one(FOCUS_NOW({ mean: 77.7, seq: 4321 }));
+  report('the brightness (۷۷٫۷ of ۲۵۵) and the frame number are shown', bright.includes('۷۷٫۷') && bright.includes('۲۵۵') && bright.includes('#۴۳۲۱'), bright);
+  const rel = await one(FOCUS_NOW({}));
+  report('the line says the number is relative: ×10000 and meaningful only against the same monitor session', rel.includes('۱۰۰۰۰') && rel.includes('فقط نسبت به'), rel);
+  const dark = await one({ ok: false, reason: 'focus_dark', detail: { cam: 'bottom', mean: 3.1, min: 8 } });
+  report('a dark frame (focus_dark) is worded with its mean and minimum and what clears it, not shown as a score', dark.includes('۳٫۱') && dark.includes('۸') && dark.includes('رفع:') && !dark.includes('بیشترین تا حالا') && !/undefined|NaN|\[object/.test(dark), dark);
+  const offline = await one({ ok: false, reason: 'camera_stale', detail: { cam: 'bottom', age: 5 } });
+  report('a stale camera is worded by the existing text', offline.includes('تصویر تازه از دوربین') && offline.includes('رفع:'), offline);
+  const evil = '<img src=x onerror=alert(1)>';
+  const hostile = await (async () => {
+    reading.v = FOCUS_NOW({ score: evil, mean: evil, seq: evil, sat: evil, settled: evil });
+    h.page('vcalSharpToggle()'); await h.advance(1000); const m = h.out('vcalSharpOut'); h.page('vcalSharpToggle()'); return m;
+  })();
+  report('a hostile value in any field of the reading is not markup, and a non-number reads «نامعلوم»', !hostile.includes('<img') && !/undefined|NaN/.test(hostile) && plain(hostile).includes('نامعلوم'), hostile);
+  // A failed reading does not touch the maximum.
+  reading.v = FOCUS_NOW({ score: 3e-4 });
+  h.page('vcalSharpToggle()'); await h.advance(1000);
+  reading.v = { ok: false, reason: 'camera_stale', detail: { cam: 'bottom', age: 5 }, score: 9e-4 };
+  await h.advance(1000);
+  reading.v = FOCUS_NOW({ score: 1.5e-4 });
+  await h.advance(1000);
+  report('a refused reading between two good ones leaves the running maximum alone (۳٫۰۰, and ۵۰٪ after)', plain(h.out('vcalSharpOut')).includes('بیشترین تا حالا ۳٫۰۰') && plain(h.out('vcalSharpOut')).includes('۵۰٪'), plain(h.out('vcalSharpOut')));
+  h.page('vcalSharpToggle()');
 }
 
 // ======================================= block 3: the nozzles' axes =======================================
@@ -2040,6 +2112,1956 @@ await axesMid('B3: «لغو» at the ask: cancelled with nozzle 3 down, nothing 
   report('vcalB3Tick: a tick adds, an untick (or anything not true) removes, and nothing outside 1..12 is taken', h.page('Array.from(VCAL.b3Ticks).sort((a, b) => a - b).join()') === '1,2,3');
   h.page('machineState.nozzle_count = 3; machineState.z_cfg = { z_pulses_per_mm: 100, nozzle_count: 3 }; VCAL.b3Ticks = new Set([1, 3, 4, 6])');
   report('vcalAxesParams sends only the ticked nozzles that are fitted', canon(h.page('vcalAxesParams()').params.nozzles) === '[1,3]', canon(h.page('vcalAxesParams()')));
+}
+
+// ================================== block 2-a: the automatic focus of one nozzle's tip ==================================
+// The camera service's FocusSession as data - scripts/fixtures/focus_session_contract.json is the wire contract both sides test against - and
+// fed to the REAL page code. EVERY NUMBER HERE IS SIMULATED: no frame of this machine's bottom camera has been scored and no nozzle has moved.
+// The twin below is checked against the fixture's own examples first, so a twin that drifts from the contract fails there, not silently.
+const FB = FXC.begin.response_example, FSAMP = FXC.sample, FFIN = FXC.finish;
+const FOCUS_STATUS = (o = {}) => ({ z_heights: Object.assign(baseStatus().z_heights, { z_1: 600, z_2: 600, z_3: 400 }, o.z || {}) });
+const fstrip = ops => ops.map(o => { const c = Object.assign({}, o); delete c.i; delete c.why_fa; return c; });
+const FW = mm => Math.round(300 + 100 * Math.abs(mm));                 // vision_session._wait_ms at the form's 100 ms/mm
+const fz = (n, mm) => ({ op: 'z', nozzle: n, mm });
+const fmeas = (n, stage, z) => ({ op: 'measure', what: 'focus', cam: 'bottom', frames: 3, nozzle: n, stage, z_mm: z });
+const fPath = op => (op.op === 'z' ? `/api/head/z-to?nozzle=${op.nozzle}&mm=${op.mm.toFixed(4)}` : op.op === 'moveto' ? `/api/moveto?x=${op.x.toFixed(4)}&y=${op.y.toFixed(4)}`
+  : op.op === 'r' ? `/api/head/r?nozzle=${op.nozzle}&steps=${op.steps}` : `/api/camera/light?cam=${op.cam}&state=${op.state}`);
+const FOK = FFIN.response_ok_example.result;
+// o: nozzle, zRef, rel, raise [[nozzle, mm]], maxMoves, score(z, s), estimate (mm), stopFail (a reason that ends the scan), failAt (depth index that ends it with a reason),
+// verifyScore, envDepths (the envelope's depth budget), mutatePlan(ops), mutateTail(tail, kind, s) (a faulty session), sampleHook(i, op, s, body) (an answer of its own),
+// zLimit (the deepest Z the host will send, as the service gets it from the status: the bottom is cut at it, as vision_session.focus_envelope does).
+// fitMeans is vision_core._mean_fit: the least-squares trend and the residual jitter of the depths' mean brightness.
+function fitMeans(m) {
+  if (!m || m.length < 2 || !m.every(v => Number.isFinite(v) && v > 0)) return null;
+  const n = m.length, avg = m.reduce((a, c) => a + c, 0) / n, xs = m.map((_, i) => i - (n - 1) / 2), sxx = xs.reduce((a, x) => a + x * x, 0);
+  const slope = xs.reduce((a, x, i) => a + x * (m[i] - avg), 0) / sxx, res = m.map((v, i) => v - (avg + slope * xs[i]));
+  return { trend: Math.abs(slope) * (n - 1) / avg, jitter: (Math.max(...res) - Math.min(...res)) / avg };
+}
+function focusSession(o = {}) {
+  const N = o.nozzle === undefined ? 1 : o.nozzle;
+  const zRef = o.zRef === undefined ? 6.0 : o.zRef;
+  const rel = o.rel || [-2.0, 0.5], step = 0.25;
+  const zLimit = o.zLimit === undefined ? null : o.zLimit;
+  const top = round4(Math.max(zRef + rel[0], step)), bottomWanted = round4(zRef + rel[1]);
+  const clamped = zLimit !== null && bottomWanted > zLimit + 1e-9, bottom = clamped ? round4(zLimit) : bottomWanted;
+  const maxDepths = 1 + Math.floor((bottom - top) / step + 1e-9);
+  const raise = o.raise === undefined ? [[2, 6.0], [3, 4.0]] : o.raise;
+  const s = { N, zRef, top, bottom, maxDepths, maxMoves: o.maxMoves === undefined ? maxDepths + 2 : o.maxMoves, rows: [], posted: [], steps: null, falls: 0, verdict: null,
+    reason: null, detail: {}, verify: null, estimate: null, sent: top, raise };
+  const ops = [{ op: 'light', cam: 'lower', state: 1 }];
+  raise.forEach(([n]) => ops.push(fz(n, 0)));
+  if (raise.length) ops.push({ op: 'wait', ms: FW(Math.max(...raise.map(r => r[1]))) });
+  ops.push(fz(N, top), { op: 'wait', ms: FW(zRef - top) }, Object.assign(fmeas(N, 'scan', top), { pose: 0 }));
+  s.steps = number(o.mutatePlan ? o.mutatePlan(ops) : ops);
+  s.envelope = () => ({ moves: 0, measures: 1, half_x_mm: 0, half_y_mm: 0,
+    z: s.steps.filter(x => x.op === 'z').map(x => ({ nozzle: x.nozzle, mm: x.mm })), r: [], nozzle_down: N, z_known: true, z_unknown: [],
+    z_max: [{ nozzle: N, mm: o.zMax === undefined ? bottom : o.zMax }],
+    focus: { nozzle: N, z_ref_mm: zRef, z_ref_steps: Math.round(zRef * 100), window_rel_mm: rel.slice(), window_abs_mm: [top, bottom], step_mm: step, max_depths: o.envDepths === undefined ? maxDepths : o.envDepths,
+      max_z_moves: s.maxMoves, raised: raise.map(r => r[0]), left_at: FB.envelope.focus.left_at, z_max_mm: zLimit, bottom_clamped: clamped } });
+  s.begin = () => ({ ok: true, session_id: 's1', kind: 'focus', record_kind: null, disposition: 'report', executor: null, cam: 'bottom', stage: 'bootstrap', next_i: 0,
+    steps: clone(s.steps), envelope: s.envelope() });
+  const scoreAt = z => {
+    if (o.score) return o.score(z, s);
+    const k = FOK.depths_mm.findIndex(d => Math.abs(d - z) < 1e-6);
+    return k >= 0 ? FOK.scores[k] : FOK.scores[FOK.scores.length - 1] * 0.5;
+  };
+  const bestRow = () => s.rows.reduce((b, r) => (b === null || r.score > b.score ? r : b), null);
+  const replace = (i, tail, kind) => {
+    const t = o.mutateTail ? o.mutateTail(tail, kind, s) : tail;
+    s.steps = number(s.steps.slice(0, i + 1).concat(t));
+    return s.steps.slice(i + 1);
+  };
+  const move = (to, from) => [fz(N, to), { op: 'wait', ms: FW(to - from) }];
+  const fail = (i, reason, extra, live) => {
+    s.verdict = 'fail'; s.reason = reason;
+    const b = bestRow();
+    s.detail = Object.assign({ nozzle: N, direction: reason === 'focus_peak_above_window' ? 'up' : reason === 'focus_peak_below_window' ? 'down' : null, z_ref_mm: zRef,
+      left_at_mm: zRef, window_abs_mm: [top, bottom], best_mm: b ? b.z : null }, extra || {});
+    const tail = replace(i, move(zRef, s.sent), 'restore');
+    s.sent = zRef;
+    return { ok: true, live: Object.assign(live, { failed: reason, failed_detail: clone(s.detail) }), replace_remaining: tail };
+  };
+  s.sample = (i, body) => {
+    const op = s.steps[i];
+    s.posted.push({ i, status: body.status });
+    const hooked = o.sampleHook ? o.sampleHook(i, op, s, body) : undefined;
+    if (hooked) return hooked;
+    const k0 = FOK.depths_mm.findIndex(d => Math.abs(d - op.z_mm) < 1e-6);
+    const z = op.z_mm, sc = scoreAt(z), sigma = 1.2e-6, mean = o.mean ? o.mean(z) : (k0 >= 0 && !o.score ? FOK.means[k0] : 118.4), sat = o.sat ? o.sat(z) : 0;
+    const live = { stage: op.stage, nozzle: N, z_mm: z, rel_mm: round4(z - zRef), score: sc, sigma, mean, sat, spread: 0.004, tol: 0.03, pose: 1, poses: 1, done: false };
+    if (op.stage === 'verify') {
+      const need = FOK.verify.need, got = o.verifyScore === undefined ? FOK.verify.score : o.verifyScore;
+      Object.assign(live, { score: got, depth_k: s.rows.length, depth_max: maxDepths, best_mm: bestRow().z, falls: s.falls, need });
+      s.verify = { depth_mm: z, score: got, need, ok: got >= need };
+      if (got >= need) { s.verdict = 'ok'; return { ok: true, live: Object.assign(live, { verify_ok: true }) }; }
+      return fail(i, 'focus_verify_failed', { need, got, depth_mm: z }, live);
+    }
+    const prevBest = bestRow();
+    s.falls = prevBest && sc < prevBest.score * 0.9 ? s.falls + 1 : 0;
+    s.rows.push({ z, score: sc, sigma, mean, sat });
+    Object.assign(live, { depth_k: s.rows.length, depth_max: maxDepths, best_mm: bestRow().z, falls: s.falls });
+    const ending = o.stopFail && (o.failAt === undefined ? s.falls >= 2 || z + step > bottom + 1e-9 : s.rows.length - 1 === o.failAt);
+    if (ending) return fail(i, o.stopFail, o.failExtra || {}, live);
+    if (s.falls >= 2) {
+      const deepest = Math.max(...s.rows.map(r => r.z));
+      s.estimate = round4(Math.min(o.estimate !== undefined ? o.estimate : o.score ? bestRow().z : FOK.peak_mm, deepest));
+      s.stopped = 'fell';
+      const tail = replace(i, move(s.estimate, s.sent).concat([fmeas(N, 'verify', s.estimate)]), 'estimate');
+      s.sent = s.estimate;
+      return { ok: true, live, replace_remaining: tail };
+    }
+    if (z + step > bottom + 1e-9) return fail(i, 'focus_peak_below_window', { bottom_mm: bottom }, live);
+    const nz = round4(z + step);
+    const tail = replace(i, move(nz, s.sent).concat([fmeas(N, 'scan', nz)]), 'scan');
+    s.sent = nz;
+    return { ok: true, live, replace_remaining: tail };
+  };
+  s.finish = () => {
+    const ok = s.verdict === 'ok';
+    const r = clone(FOK);
+    const z = s.steps.filter(x => x.op === 'z' && x.nozzle === N);
+    Object.assign(r, { nozzle: N, z_ref_mm: zRef, z_ref_steps: Math.round(zRef * 100), window_abs_mm: [top, bottom], depths_mm: s.rows.map(x => x.z), scores: s.rows.map(x => x.score),
+      sigmas: s.rows.map(x => x.sigma), means: s.rows.map(x => x.mean), sats: s.rows.map(x => x.sat), best_mm: bestRow() ? bestRow().z : null, moves: z.length,
+      deepest_mm: s.rows.length ? Math.max(...s.rows.map(x => x.z)) : null, max_depth_allowed_mm: bottom, raised: raise.map(x => x[0]), reason: ok ? null : s.reason });
+    const fit = fitMeans(s.rows.map(x => x.mean));
+    r.mean_drift_rel = fit ? fit.trend : null;
+    r.mean_jitter_rel = fit ? fit.jitter : null;
+    if (ok) Object.assign(r, { peak_mm: s.estimate, peak_steps: Math.round(s.estimate * 100), left_at_mm: s.estimate, verify: clone(s.verify) });
+    else Object.assign(r, { peak_mm: null, peak_steps: null, method: null, verify: s.verify ? clone(s.verify) : null, left_at_mm: zRef });
+    return { ok: true, session_id: 's1', kind: 'focus', disposition: 'report', verdict: s.verdict, reason: ok ? null : s.reason, detail: ok ? {} : clone(s.detail), result: r };
+  };
+  return s;
+}
+// A run of the page's vcalFocus() on the twin. o.sess: the session's options; o.h: the harness's.
+function focusRig(o = {}) {
+  const sess = focusSession(o.sess);
+  // o.finishMut(answer, sess): a finish answer of its own (a service that left a series out, or sent another count).
+  const h = harness(Object.assign({ status: o.status || FOCUS_STATUS(), begin: () => sess.begin(), sample: (i, body) => sess.sample(i, body),
+    finish: () => (o.finishMut ? o.finishMut(sess.finish(), sess) : sess.finish()) }, o.h || {}));
+  return { h, sess };
+}
+const FOUT = 'vcalFocusOut', FCURVE = 'vcalFocusCurve', FSTATS = 'vcalFocusStats', FTIP = 'vcalFocusTipOut';
+const ftext = h => plain(h.out(FOUT));
+const noJunk = t => !/undefined|NaN|\[object|null/.test(t);
+// The twin, driven alone to the end of its scan, is the contract's examples.
+function driveTwin(sess) {
+  const tails = [];
+  let i = sess.steps.findIndex(x => x.op === 'measure');
+  for (let guard = 0; i !== -1 && guard < 40; guard++) {
+    const a = sess.sample(i, { status: {} });
+    if (!a.replace_remaining) break;
+    tails.push(fstrip(a.replace_remaining));
+    i = sess.steps.findIndex((x, k) => k > i && x.op === 'measure');
+  }
+  return tails;
+}
+{
+  const sess = focusSession();
+  report('setup (the twin against the fixture): the twin\'s plan is the contract\'s plan, op for op, and its envelope is the contract\'s envelope',
+    canon(fstrip(sess.steps)) === canon(fstrip(FB.steps)) && canon(sess.envelope()) === canon(FB.envelope), `${canon(fstrip(sess.steps)).slice(0, 120)}`);
+  const tails = driveTwin(sess);
+  const R = FSAMP.replace_remaining_examples;
+  report('setup (the twin against the fixture): the tail after the sample at 5.25 is the contract\'s scan_move, the one after the deepest is scan_done_go_to_estimate',
+    canon(tails[5]) === canon(fstrip(R.scan_move)) && canon(tails[7]) === canon(fstrip(R.scan_done_go_to_estimate)), `${canon(tails[5])} | ${canon(tails[7])}`);
+  const f = sess.finish();
+  report('setup (the twin against the fixture): the scan of the fixture\'s scores ends in the fixture\'s series and verdict (depths, scores, best, peak, verify)',
+    canon(f.result.depths_mm) === canon(FOK.depths_mm) && canon(f.result.scores) === canon(FOK.scores) && f.result.best_mm === FOK.best_mm && f.result.peak_mm === FOK.peak_mm
+      && canon(f.result.verify) === canon(FOK.verify) && f.verdict === 'ok' && canon(Object.keys(f.result).sort()) === canon(Object.keys(FOK).sort()), `${f.verdict}`);
+  const fl = focusSession({ stopFail: 'focus_peak_above_window', failAt: 4 });
+  const tl = driveTwin(fl);
+  report('setup (the twin against the fixture): a failure at 5.0 ends in the contract\'s restore shape (z to z_ref, its wait, nothing else; the wait is 300 + 100 ms per mm)',
+    canon(tl[tl.length - 1]) === canon([{ op: 'z', nozzle: 1, mm: 6.0 }, { op: 'wait', ms: 400 }]) && canon(fstrip(R.scan_failed_or_verify_failed_restore).map(o => o.op)) === canon(['z', 'wait'])
+      && R.scan_failed_or_verify_failed_restore[1].ms === FW(0.75), canon(tl[tl.length - 1]));
+  const fx = fl.finish();
+  report('setup (the twin against the fixture): a failed run\'s finish has the fixture\'s keys, peak and verify null, left at the hand-set depth, and the detail\'s contract keys',
+    fx.verdict === 'fail' && fx.result.peak_mm === null && fx.result.verify === null && fx.result.left_at_mm === 6.0 && canon(Object.keys(fx.result).sort()) === canon(Object.keys(FOK).sort())
+      && ['nozzle', 'direction', 'z_ref_mm', 'left_at_mm', 'window_abs_mm', 'best_mm'].every(k => k in fx.detail) && fx.detail.direction === 'up', canon(fx.detail));
+}
+
+// ---------------- the page's own rules for the plan: the fixture's plan is accepted, each mutated plan is refused ----------------
+// A refused begin: no confirm, no command, the session cancelled, Persian that names the check and its figures, and where the nozzle is
+// (never sent a Z, so at the depth it was: a belief).
+const FREFUSE_WORDS = ['هیچ حرکتی شروع نشد', 'فرمان Z فرستاده نشد'];
+async function focusRefused(name, o, words, not = []) {
+  const { h, sess } = focusRig(o);
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  const cancel = h.camCalls(/\/cancel$/).length;
+  const bad = [];
+  if (r !== false) bad.push(`result ${r}`);
+  if (h.ofKind('api').length) bad.push(`${h.ofKind('api').length} commands`);
+  if (h.confirms.length) bad.push('a confirm');
+  if (cancel !== 1) bad.push(`${cancel} cancels`);
+  for (const w of [...FREFUSE_WORDS, ...words]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+  for (const w of not) if (t.includes(w)) bad.push(`has «${w}»`);
+  if (!noJunk(t)) bad.push('junk');
+  if (/focus_[a-z_]+/.test(t)) bad.push('an id in the text');
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  report(`focus plan refused before anything moves: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 260)}`);
+  return { h, sess, text: t };
+}
+{
+  // The fixture's plan, through the page's own validators (no run): accepted.
+  const h = harness({ status: FOCUS_STATUS() });
+  const st = clone(h.status);
+  const direct = (steps, env, nozzle = 1) => h.page(`(() => {
+    const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: ${nozzle}, window_mm: [-2, 0.5] }); vcalFocusStart(f, st);
+    const e = vcalFocusSetup(f, ${JSON.stringify(env)}, st);
+    return e ? { setup: e } : { plan: vcalValidatePlan(${JSON.stringify(steps)}, 0, st, f) };
+  })()`);
+  const ok = direct(FB.steps, FB.envelope);
+  report('the fixture\'s own plan and envelope pass the page\'s setup and plan validator (the window 4.00 to 6.50, 13 moves, nozzles 2 and 3 raised first)',
+    ok.setup === undefined && ok.plan === null, canon(ok));
+  const env = clone(FB.envelope);
+  const tighter = direct(FB.steps, Object.assign(clone(env), { focus: Object.assign(clone(env.focus), { max_depths: 4, max_z_moves: 5 }) }));
+  report('a service that is STRICTER than the page (4 depths, 5 Z moves) is accepted: the page may be stricter than the service, never the other way round', tighter.setup === undefined && tighter.plan === null, canon(tighter));
+  const E = (mut) => { const e = clone(env); mut(e); return e; };
+  const SETUP = [
+    ['no envelope.focus', E(e => { delete e.focus; }), 'missing', 'حدود فوکوس (envelope.focus) را نفرستاده'],
+    ['another nozzle than the one asked', E(e => { e.focus.nozzle = 2; }), 'nozzle', 'نمی‌خواند'],
+    ['z_ref_mm 5.5 where the status says 6.0', E(e => { e.focus.z_ref_mm = 5.5; }), 'z_ref', 'عمق مرجع'],
+    ['a window [-1.5, 0.5] where [-2, 0.5] was asked', E(e => { e.focus.window_rel_mm = [-1.5, 0.5]; }), 'window_rel', 'بازه‌ی نسبی'],
+    ['a step of 0.5', E(e => { e.focus.step_mm = 0.5; }), 'step', 'گام'],
+    ['an absolute top of 3.0 (higher than 2 mm above the depth)', E(e => { e.focus.window_abs_mm = [3.0, 6.5]; }), 'window_abs', 'بازه‌ی مطلق'],
+    ['an absolute bottom of 7.5 (deeper than 0.5 below)', E(e => { e.focus.window_abs_mm = [4.0, 7.5]; }), 'window_abs', 'بازه‌ی مطلق'],
+    ['an absolute window that is not two numbers', E(e => { e.focus.window_abs_mm = [4.0]; }), 'window_abs', 'بازه‌ی مطلق'],
+    ['14 Z moves where 13 are the most', E(e => { e.focus.max_z_moves = 14; }), 'budget', 'شمار عمق‌ها یا فرمان‌های Z'],
+    ['12 depths where 11 are the most', E(e => { e.focus.max_depths = 12; }), 'budget', 'شمار عمق‌ها یا فرمان‌های Z'],
+    ['a budget that is not a number', E(e => { e.focus.max_z_moves = '13'; }), 'budget', 'شمار عمق‌ها یا فرمان‌های Z'],
+    ['no z_max', E(e => { e.z_max = []; }), 'z_max', 'حداکثر عمق'],
+    ['a z_max deeper than the window (7.0)', E(e => { e.z_max = [{ nozzle: 1, mm: 7.0 }]; }), 'z_max', 'حداکثر عمق'],
+    ['a z_max of another nozzle only', E(e => { e.z_max = [{ nozzle: 2, mm: 6.5 }]; }), 'z_max', 'حداکثر عمق'],
+    ['a z_max above the window\'s top (3.0)', E(e => { e.z_max = [{ nozzle: 1, mm: 3.0 }]; }), 'z_max', 'حداکثر عمق'],
+  ];
+  const bad = [];
+  for (const [name, e, what, words] of SETUP) {
+    const r = direct(FB.steps, e);
+    const detail = r.setup && r.setup.detail;
+    const text = r.setup ? plain(h.page(`visionFa(${JSON.stringify(r.setup)}, undefined, undefined)`)) : '';
+    if (!(r.setup && r.setup.reason === 'bad_plan' && detail.why === 'focus_envelope' && detail.what === what && text.includes(words) && noJunk(text) && !/focus_/.test(text))) {
+      bad.push(`${name}: ${canon(r).slice(0, 160)}`);
+    }
+  }
+  report('each way the camera service\'s window can differ from the page\'s own (nozzle, depth, window, step, absolute window, budget, z_max) is refused in Persian that names the check', bad.length === 0, bad.join(' || '));
+}
+{
+  // A page that has not got the beliefs the window is built from refuses the same plan, whatever the service said.
+  const cases = [
+    ['nozzle 1 believed up (z = 0): no hand-set depth to build the window around', { status: FOCUS_STATUS({ z: { z_1: 0 } }) }],
+    ['heads never homed (z_homed false)', { status: { z_homed: false, z_heights: FOCUS_STATUS().z_heights } }],
+    ['nozzle 1 not homed at the last head reset', { status: Object.assign(FOCUS_STATUS(), { z_unhomed: [1] }) }],
+    ['no Z scale in the status', { status: Object.assign(FOCUS_STATUS(), { z_cfg: {} }) }],
+  ];
+  for (const [name, o] of cases) await focusRefused(`the service accepted what the page's own beliefs forbid: ${name}`, o, ['برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست']);
+}
+
+{
+  // Each rule of R7 for the first plan, by mutating the fixture's plan: a moveto, an r, a z below the bottom, a first move down (or not to the top),
+  // a z off the Z grid, another nozzle's z deeper than 0 (or a nozzle that is not down, or late), a measure of another nozzle, a missing raise,
+  // a lamp that is not the lower one, an ask, waits that are too short.
+  const lastMeasure = ops => ops.map(o => o.op).lastIndexOf('measure');
+  const CASES = [
+    ['a moveto', ops => { ops.splice(1, 0, { op: 'moveto', x: 100, y: 80 }); return ops; }, ['گانتری را حرکت می‌دهد']],
+    ['an r command', ops => { ops.splice(1, 0, { op: 'r', nozzle: 1, steps: 100 }); return ops; }, ['R را نمی‌چرخاند']],
+    ['an ask step', ops => { ops.splice(1, 0, { op: 'ask', reason: 'tip_not_found', detail: { n: 1 } }); return ops; }, ['پرسشی ندارد']],
+    ['a z below the bottom of the window (6.75 where 6.50 is the bottom)', ops => ops.concat([fz(1, 6.75), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 6.75)]), ['بیرون از بازه', '۶٫۷۵ mm', '۴٫۰۰ mm تا ۶٫۵۰ mm']],
+    ['a first move DOWN (6.25 where the depth is 6.00)', ops => { ops[ops.findIndex(o => o.op === 'z' && o.nozzle === 1)].mm = 6.25; ops[lastMeasure(ops)].z_mm = 6.25; return ops; }, ['اولین حرکت نازل فوکوس', '۶٫۲۵ mm', '۴٫۰۰ mm', '۶٫۰۰ mm']],
+    ['a first move that stays at the hand-set depth (6.00)', ops => { ops[ops.findIndex(o => o.op === 'z' && o.nozzle === 1)].mm = 6.0; ops[lastMeasure(ops)].z_mm = 6.0; return ops; }, ['اولین حرکت نازل فوکوس', '۶٫۰۰ mm']],
+    ['a first move up that is not to the top (4.50)', ops => { ops[ops.findIndex(o => o.op === 'z' && o.nozzle === 1)].mm = 4.5; ops[lastMeasure(ops)].z_mm = 4.5; return ops; }, ['اولین حرکت نازل فوکوس', '۴٫۵۰ mm']],
+    ['a z that is not a multiple of one Z step (4.003)', ops => { ops[ops.findIndex(o => o.op === 'z' && o.nozzle === 1)].mm = 4.003; ops[lastMeasure(ops)].z_mm = 4.003; return ops; }, ['شبکه‌ی گام‌های Z', '۰٫۰۱۰۰ mm']],
+    ['another nozzle sent DOWN (nozzle 2 to 1.00)', ops => { ops.find(o => o.op === 'z' && o.nozzle === 2).mm = 1.0; return ops; }, ['نازل ۲', 'فقط تا ۰ mm', '۱٫۰۰ mm']],
+    ['a raise of a nozzle that is not believed down (nozzle 4)', ops => { ops.splice(1, 0, fz(4, 0)); return ops; }, ['نازل ۴', 'اگر طبق فرمان‌ها پایین باشند']],
+    ['a raise of the same nozzle twice', ops => { ops.splice(1, 0, fz(2, 0)); return ops; }, ['نازل ۲']],
+    ['a raise AFTER the focused nozzle moved', ops => ops.concat([fz(3, 0)]), ['نازل ۳', 'وسط کار فوکوس']],
+    ['a nozzle believed down that is not raised first (nozzle 3 left out)', ops => ops.filter(o => !(o.op === 'z' && o.nozzle === 3)), ['نازل ۳', 'پیش از حرکت نازل فوکوس بالا برده نمی‌شود']],
+    ['a measure of another nozzle (2)', ops => { ops[lastMeasure(ops)].nozzle = 2; return ops; }, ['اندازه‌گیری‌ای دارد', 'نازل ۲']],
+    ['a measure of the tip, not of the score', ops => { ops[lastMeasure(ops)].what = 'tip'; return ops; }, ['اندازه‌گیری‌ای دارد'], ['tip']],
+    ['a measure with the top camera', ops => { ops[lastMeasure(ops)].cam = 'top'; return ops; }, ['اندازه‌گیری‌ای دارد']],
+    ['a measure that no Z move came before', ops => ops.concat([fmeas(1, 'scan', 4.0)]), ['اندازه‌گیری‌ای دارد']],
+    ['the upper lamp', ops => { ops[0].cam = 'upper'; return ops; }, ['چراغ', 'فقط روشن‌کردن چراغ پایین']],
+    ['a lamp after the focused nozzle moved', ops => ops.concat([{ op: 'light', cam: 'lower', state: 1 }]), ['فقط روشن‌کردن چراغ پایین']],
+    ['a wait before the first move that is too short (800 ms where 900 are owed)', ops => { ops.find(o => o.op === 'wait').ms = 800; return ops; }, ['صبر نمی‌شود', '۸۰۰ از ۹۰۰ ms']],
+    ['a wait after the first move that is too short (400 ms where 500 are owed)', ops => { ops.filter(o => o.op === 'wait')[1].ms = 400; return ops; }, ['صبر نمی‌شود', '۴۰۰ از ۵۰۰ ms']],
+    ['no wait at all after the raises', ops => ops.filter(o => o.op !== 'wait'), ['صبر نمی‌شود']],
+    ['an op the plan has no business with', ops => { ops.splice(1, 0, { op: 'beep' }); return ops; }, []],
+  ];
+  for (const [name, mut, words, not] of CASES) await focusRefused(name, { sess: { mutatePlan: mut } }, words, not || []);
+}
+
+// ---------------- a re-plan that breaks the rules ends the run where it stands: nothing of it is sent, and the text says where the nozzle is ----------------
+const fdig = (v, nd = 2) => Math.abs(v).toFixed(nd).replace(/\d/g, d => '۰۱۲۳۴۵۶۷۸۹'[d]).replace('.', '٫');
+const fwhere = z => `نازل ۱ اکنون روی عمق ${fdig(z)} میلی‌متر است (دستور داده‌شده، نه اندازه‌گیری‌شده)`;
+async function focusReplanRefused(name, sessOpts, words, o = {}) {
+  const { h, sess } = focusRig(Object.assign({ sess: sessOpts }, o.rig || {}));
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  const lastI = sess.posted.length ? sess.posted[sess.posted.length - 1].i : -1;
+  const prefix = sess.steps.slice(0, lastI + 1);
+  const expected = prefix.filter(x => ['z', 'light', 'moveto', 'r'].includes(x.op)).map(fPath);
+  const sentZ = prefix.filter(x => x.op === 'z' && x.nozzle === 1).map(x => x.mm);
+  const got = h.ofKind('api').map(c => c.path);
+  const bad = [];
+  if (r !== false) bad.push(`result ${r}`);
+  if (canon(got) !== canon(expected)) bad.push(`commands ${got.length} vs the prefix's ${expected.length}`);
+  if (h.camCalls(/\/cancel$/).length !== 1 || !h.nothingAfterCancel()) bad.push('cancel');
+  if (h.camCalls(/\/finish$/).length) bad.push('finish was called');
+  for (const w of [...words, 'برنامه همین‌جا ایستاد', fwhere(sentZ[sentZ.length - 1])]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+  for (const w of o.not || []) if (t.includes(w)) bad.push(`has «${w}»`);
+  if (!noJunk(t)) bad.push('junk');
+  if (/focus_[a-z_]+/.test(t)) bad.push('an id in the text');
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  report(`focus re-plan refused mid-run, nothing of it sent: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 300)}`);
+  return { h, sess, text: t };
+}
+{
+  const at = (n, f) => (tail, kind, s) => (kind === 'scan' && s.rows.length === n ? f(tail, s) : tail);
+  const up = score => ({ score: z => score * z });
+  const TAILS = [
+    ['a depth two steps deeper than the last (5.00 after 4.50)', { mutateTail: at(3, t => { t[0].mm = 5.0; t[1].ms = FW(0.5); t[2].z_mm = 5.0; return t; }) }, ['یک گام', '۵٫۰۰ mm', '۴٫۷۵ mm']],
+    ['a depth that goes back UP (4.25 after 4.50)', { mutateTail: at(3, t => { t[0].mm = 4.25; t[2].z_mm = 4.25; return t; }) }, ['یک گام', '۴٫۲۵ mm', '۴٫۷۵ mm']],
+    ['a depth that is not on the Z grid (4.753)', { mutateTail: at(3, t => { t[0].mm = 4.753; t[2].z_mm = 4.753; return t; }) }, ['شبکه‌ی گام‌های Z']],
+    ['a wait too short for the move (100 ms where 325 are owed)', { mutateTail: at(3, t => { t[1].ms = 100; return t; }) }, ['صبر نمی‌شود', '۱۰۰ از ۳۲۵ ms']],
+    ['another nozzle sent down (nozzle 2 to 1.00)', { mutateTail: at(3, t => { t.unshift(fz(2, 1.0)); return t; }) }, ['نازل ۲', 'وسط کار فوکوس']],
+    ['a raise of another nozzle in the middle of the scan', { mutateTail: at(3, t => { t.unshift(fz(3, 0)); return t; }) }, ['نازل ۳', 'وسط کار فوکوس']],
+    ['a gantry move', { mutateTail: at(3, t => { t.unshift({ op: 'moveto', x: 100, y: 80 }); return t; }) }, ['گانتری را حرکت می‌دهد']],
+    ['an R command', { mutateTail: at(3, t => { t.unshift({ op: 'r', nozzle: 1, steps: 100 }); return t; }) }, ['R را نمی‌چرخاند']],
+    ['a lamp command', { mutateTail: at(3, t => { t.unshift({ op: 'light', cam: 'lower', state: 1 }); return t; }) }, ['فقط روشن‌کردن چراغ پایین']],
+    ['an ask step', { mutateTail: at(3, t => { t.unshift({ op: 'ask', reason: 'tip_not_found', detail: { n: 1 } }); return t; }) }, ['پرسشی ندارد']],
+    ['a measure of another nozzle', { mutateTail: at(3, t => { t[2].nozzle = 2; return t; }) }, ['اندازه‌گیری‌ای دارد', 'نازل ۲']],
+    ['a measure of the tip, not the score', { mutateTail: at(3, t => { t[2].what = 'tip'; return t; }) }, ['اندازه‌گیری‌ای دارد'], { not: ['tip'] }],
+    ['a measure that says another depth than the nozzle was sent to', { mutateTail: at(3, t => { t[2].z_mm = 4.0; return t; }) }, ['اندازه‌گیری برای عمق', '۴٫۰۰ mm', '۴٫۷۵ mm']],
+    ['a depth beyond the bottom of the window (6.75)', { score: z => 1e-5 * z, mutateTail: at(10, t => { t[0].mm = 6.75; t[2].z_mm = 6.75; return t; }) }, ['بیرون از بازه', '۶٫۷۵ mm', '۴٫۰۰ mm تا ۶٫۵۰ mm']],
+    ['a depth deeper than the service\'s own z_max (5.25 where z_max is 5.00)', { score: z => 1e-5 * z, zMax: 5.0 }, ['از حداکثر عمق تأییدشده', '۵٫۲۵ mm', '۵٫۰۰ mm']],
+    ['an estimate deeper than the deepest depth scanned (6.00 where 5.75 is the deepest)', { mutateTail: (t, k) => (k === 'estimate' ? [fz(1, 6.0), { op: 'wait', ms: 400 }, fmeas(1, 'verify', 6.0)] : t) }, ['بازگشت به برآورد', '۶٫۰۰ mm', '۵٫۷۵ mm']],
+    ['a second estimate', { mutateTail: (t, k) => (k === 'estimate' ? t.concat(clone(t)) : t) }, ['بازگشت به برآورد']],
+    ['a restore to a depth that is not the one the operator set (5.90)', { stopFail: 'focus_flat', failAt: 4, mutateTail: (t, k) => { if (k === 'restore') t[0].mm = 5.9; return t; } }, ['به ۵٫۹۰ mm', '۶٫۰۰ mm']],
+    ['a command after the restore', { stopFail: 'focus_flat', failAt: 4, mutateTail: (t, k) => (k === 'restore' ? t.concat([fz(1, 5.0)]) : t) }, ['بعد از بازگرداندن نازل']],
+    ['a restore with no wait after it (the plan ends on the Z: 0 ms where 400 are owed)', { stopFail: 'focus_flat', failAt: 4, mutateTail: (t, k) => (k === 'restore' ? [t[0]] : t) }, ['صبر نمی‌شود', '۰ از ۴۰۰ ms']],
+    ['an estimate above the window (3.75)', { mutateTail: (t, k) => (k === 'estimate' ? [fz(1, 3.75), { op: 'wait', ms: 400 }, fmeas(1, 'verify', 3.75)] : t) }, ['بیرون از بازه', '۳٫۷۵ mm']],
+  ];
+  for (const [name, so, words, o] of TAILS) await focusReplanRefused(name, so, words, o);
+  // The budget: a service whose envelope allows 3 Z moves is held to it by the page - the 4th is not sent.
+  const b = await focusReplanRefused('a plan that would pass the Z-move budget the service itself declared (3): the 4th move is refused before it is sent',
+    { maxMoves: 3 }, ['۴ از حداکثر ۳', 'خطای برنامه‌ی سرویس دوربین']);
+  report('... and it is the budget\'s own refusal (focus_move_budget), with the figures, not a rule of the plan', /۴ از حداکثر ۳/.test(b.text) && !b.text.includes('قابل اجرا نیست'), b.text.slice(0, 200));
+}
+{
+  // The sample says it scored another depth, or another nozzle: the curve would be false, so the run ends and the sample is not filed.
+  for (const [name, mk, words] of [
+    ['a sample that says it scored depth 5.25 when the nozzle was sent to 4.50', op => ({ ok: true, live: { stage: 'scan', nozzle: 1, z_mm: op.z_mm + 0.75, score: 1e-4 } }), ['امتیاز را برای عمق', '۵٫۲۵ mm', '۴٫۵۰ mm']],
+    ['a sample that says it scored nozzle 2', op => ({ ok: true, live: { stage: 'scan', nozzle: 2, z_mm: op.z_mm, score: 1e-4 } }), ['امتیاز نازل ۲']],
+  ]) {
+    let n = 0;
+    const rig = focusRig({ sess: { sampleHook: (i, op) => (++n === 3 ? mk(op) : undefined) } });
+    const r = await rig.h.run('vcalFocus()');
+    const t = ftext(rig.h);
+    const sent = rig.sess.steps.slice(0, rig.sess.posted[rig.sess.posted.length - 1].i + 1).filter(x => x.op === 'z' && x.nozzle === 1).map(x => x.mm);
+    report(`focus sample refused: ${name}`, r === false && words.every(w => t.includes(w)) && t.includes(fwhere(sent[sent.length - 1])) && noJunk(t) && rig.h.camCalls(/\/cancel$/).length === 1
+      && !rig.h.camCalls(/\/finish$/).length && !/focus_/.test(t), t.slice(0, 260));
+    const dots = (rig.h.out(FCURVE).match(/r="2\.5"/g) || []).length;
+    report('... and the sample that was refused is not on the curve (the two depths before it are)', dots === 2, `${dots} dots`);
+  }
+}
+
+// ---------------- a clean run on the fixture's examples: whole page, from the button to the tip check ----------------
+{
+  const { h, sess } = focusRig({ h: { look: () => ({ ok: true, sharpness: 33.3, r_px: 21, u: 600, v: 500, seq: 7 }) } });
+  const snaps = new Map();
+  h.page('globalThis.__conf = null');
+  // what the page said it was doing at every op, and what it drew after every sample (wrapped around the page's own functions, which still run)
+  h.page(`globalThis.__prog = []; globalThis.__shows = [];
+    { const o = vcalProgress; vcalProgress = function (t) { __prog.push(String(t)); return o.apply(this, arguments); }; }
+    { const o = vcalFocusShow; vcalFocusShow = function (run, fin) { const r = o.apply(this, arguments); __shows.push({ n: run.focus.points.length, fin: !!fin, curve: document.getElementById('vcalFocusCurve').innerHTML, log: VCAL.log.join(' ') }); return r; }; }`);
+  const result = await h.run('vcalFocus()', hh => {
+    const n = hh.camCalls(/\/sample$/).length;
+    snaps.set(n, { log: plain(hh.page('VCAL.log.join("\\n")')), curve: hh.out(FCURVE), stats: plain(hh.out(FSTATS)), progress: plain(hh.page('VCAL.progress')) });
+  });
+  const begin = h.camCalls(/^\/session\/begin$/)[0];
+  const apis = h.ofKind('api');
+  const lastSample = h.calls.findLastIndex ? h.calls.findLastIndex(c => c.kind === 'cam' && /\/sample$/.test(c.path)) : -1;
+  report('focus run: it ends ok and the executor is free again, no page error', result === true && h.page('VCAL.busy') === false && h.page('VCAL.sessionId') === null && h.errors.length === 0,
+    `${result}, ${h.errors.map(e => e.message).join(' | ')} :: ${ftext(h).slice(0, 200)}`);
+  report('focus run: begin carries kind focus, the nozzle and the fixed window, the Z wait of the form, the status subset, and NO calibration (a report stores nothing)',
+    begin && begin.body.kind === 'focus' && canon(begin.body.params) === canon({ nozzle: 1, window_mm: [-2, 0.5], z_ms_per_mm: 100 }) && begin.body.calib === null
+      && begin.body.status.z_cfg.z_pulses_per_mm === 100 && begin.body.status.z_heights.z_1 === 600, begin && canon(begin.body));
+  const confirmAt = h.calls.findIndex(c => c.kind === 'confirm');
+  report('focus run: exactly one confirm, before any command to the machine', h.confirms.length === 1 && confirmAt > 0 && h.calls.slice(0, confirmAt).every(c => c.kind !== 'api'));
+  const expected = sess.steps.filter(x => ['z', 'light', 'moveto', 'r'].includes(x.op)).map(fPath);
+  report('focus run: the commands are exactly the plan\'s, re-plans included, in order: the lamp, the two raises, up to 4.00, seven steps down, up to the estimate 5.24',
+    canon(apis.map(c => c.path)) === canon(expected) && expected.length === 12 && expected[0] === '/api/camera/light?cam=lower&state=1' && expected[1] === '/api/head/z-to?nozzle=2&mm=0.0000'
+      && expected[2] === '/api/head/z-to?nozzle=3&mm=0.0000' && expected[3] === '/api/head/z-to?nozzle=1&mm=4.0000' && expected[10] === '/api/head/z-to?nozzle=1&mm=5.7500'
+      && expected[11] === '/api/head/z-to?nozzle=1&mm=5.2400', `${apis.length}: ${apis.map(c => c.path.replace('/api/head/z-to?', '')).join(' ')}`);
+  report('focus run: no gantry move, no R, no valve, no wait for the gantry (the gantry does not move in this kind)',
+    apis.every(c => /^\/api\/(head\/z-to|camera\/light)\?/.test(c.path)) && h.ofKind('wait').length === 0 && !apis.some(c => /moveto|head\/r|valve/.test(c.path)));
+  // time: a Z waits for the previous move (300 ms + 100 ms/mm), a sample for its own
+  const zAt = apis.filter(c => c.path.includes('z-to')).map(c => ({ n: +/nozzle=(\d+)/.exec(c.path)[1], mm: +/mm=(.+)$/.exec(c.path)[1], at: c.at }));
+  const own = zAt.filter(z => z.n === 1), gaps = [];
+  for (let k = 1; k < own.length; k++) gaps.push([own[k].at - own[k - 1].at, FW(own[k - 1].mm - (k === 1 ? 6.0 : own[k - 2].mm))]);
+  report('focus run: the first move of nozzle 1 comes after the raises had their 900 ms, and every later move after the wait the plan asked for the move before it (to the millisecond)',
+    zAt[2].at - zAt[0].at >= 900 - 1 && gaps.length === 8 && gaps.every(([got, want]) => got >= want - 1), `${zAt[2].at - zAt[0].at} ms; ${gaps.map(g => g.join('/')).join(' ')}`);
+  const samples = h.camCalls(/\/sample$/);
+  report('focus run: 8 depths and the verify are sampled, each after a fresh /api/status and naming its op',
+    samples.length === 9 && samples.every(smp => { const i = h.calls.indexOf(smp); return h.calls[i - 1].kind === 'server' && h.calls[i - 1].path === '/api/status' && Number.isInteger(smp.body.i) && smp.body.status.z_cfg; })
+      && canon(sess.posted.map(x => sess.steps[x.i].stage)) === canon(['scan', 'scan', 'scan', 'scan', 'scan', 'scan', 'scan', 'scan', 'verify']));
+  report('focus run: GET session/<id> before every Z command (another window cancelling it would end this run before its next move)', h.calls.every((c, i) => {
+    if (c.kind !== 'api' || !c.path.includes('z-to')) return true;
+    const prev = h.calls.slice(0, i).reverse().find(x => x.kind === 'cam');
+    return prev && prev.method === 'GET' && prev.path === '/session/s1';
+  }));
+  // live progress: after k samples the log line has the depth k of the maximum, the depth SENT, the score and the best so far; the curve has k points
+  const snapAt = k => snaps.get(k) || { log: '', curve: '', stats: '', progress: '' };      // a run that ended early has fewer snapshots: its checks FAIL, they do not throw
+  const s3 = snapAt(3), s6 = snapAt(6), s8 = snapAt(8);
+  report('focus live: after the 3rd sample the line says depth 3 of 11, the depth sent (4.50 mm, a command), the score ×10000 (0.80) and the best so far',
+    s3 && s3.log.includes('عمق ۳ از حداکثر ۱۱') && s3.log.includes('۴٫۵۰ mm (فرمان)') && s3.log.includes('امتیاز ۰٫۸۰') && s3.log.includes('بهترین تا حالا در ۴٫۵۰ mm') && s3.log.includes('جستجوی فوکوس') && s3.log.includes('نازل ۱ روی عمق ۴٫۵۰ mm (فرمان)'), s3 && s3.log);
+  report('focus live: at 5.5 and 5.75 (score falling) the line counts the falls (۱ then ۲) and still names the best, 5.25', snapAt(7).log.includes('افت پشت‌سرهم ۱') && s8.log.includes('افت پشت‌سرهم ۲')
+    && s8.log.includes('بهترین تا حالا در ۵٫۲۵ mm') && !s6.log.includes('افت پشت‌سرهم'), `${snapAt(7).log} | ${s8.log}`);
+  const dots = k => (snapAt(k).curve.match(/r="2\.5"/g) || []).length;
+  report('focus live: the curve has one dot per depth scored so far (1, 2, 3, ... 8), a line from the second, and a ring on the best',
+    [1, 2, 3, 5, 8].every(k => dots(k) === k) && !snapAt(1).curve.includes('<polyline') && snapAt(2).curve.includes('<polyline') && snapAt(6).curve.includes('r="6"'),
+    [1, 2, 3, 5, 8].map(k => dots(k)).join());
+  const shows = h.page('__shows'), nine = shows.find(x => x.n === 9 && !x.fin);
+  report('focus live: the 9th sample is the check at the estimate: the line says so, and the curve then has the 8 dots of the scan and a ring for the check (not a 9th dot)',
+    nine && plain(nine.log).includes('بازبینی در عمق برآورد') && (nine.curve.match(/r="2\.5"/g) || []).length === 8 && nine.curve.includes('r="4"'), nine && plain(nine.log));
+  const prog = h.page('__prog').map(plain).join(' | ');
+  report('focus progress: a move up says "up" (to 4.00 from 6.00, and back to the estimate 5.24 from 5.75) and a move down says "down" (4.25 from 4.00), from the depth the page last sent',
+    prog.includes('بالا بردن نازل ۱ تا ۴٫۰۰ mm') && prog.includes('پایین بردن نازل ۱ تا ۴٫۲۵ mm') && prog.includes('بالا بردن نازل ۱ تا ۵٫۲۴ mm') && prog.includes('بالا بردن نازل ۲') && !prog.includes('پایین بردن نازل ۱ تا ۴٫۰۰ mm'), prog.slice(0, 400));
+  report('focus live: the tiles of the 6th sample: the depth now 5.25 (command), the last score 3.95, the best 3.95 at 5.25, 6 depths of at most 11',
+    s6.stats.includes('۵٫۲۵ mm') && s6.stats.includes('۳٫۹۵') && s6.stats.includes('۶ از حداکثر ۱۱'), s6.stats);
+  // the confirm
+  const ct = h.confirms[0] || '';
+  report('focus confirm: the nozzle, its depth as a COMMANDED belief (6.00), the window 4.00 to 6.50 and the step, 13 Z commands (11 depths), the raised nozzles 2 and 3, the gantry that does not move, the lamp, the question',
+    ct.startsWith('فوکوس خودکار نوک نازل (مرحله‌ی ۲-الف): این برنامه') && ct.includes('• گانتری حرکت نمی‌کند.') && ct.includes('R نمی‌چرخد و از Z ها فقط Z نازل ۱ جابه‌جا می‌شود') && ct.includes('۶٫۰۰ mm است (فرمان‌داده‌شده، نه اندازه‌گیری‌شده')
+      && ct.includes('از ۴٫۰۰ تا ۶٫۵۰ mm') && ct.includes('به بالا تا ۴٫۰۰ mm') && ct.includes('۲٫۰۰ mm بالاتر و ۰٫۵۰ mm پایین‌تر') && ct.includes('گام ۰٫۲۵ mm') && ct.includes('حداکثر ۱۳ فرمان Z') && ct.includes('۱۱ عمق')
+      && ct.includes('نازل‌های ۲، ۳ طبق فرمان‌های قبلی پایین‌اند') && ct.includes('چراغ پایین روشن می‌شود') && ct.endsWith('دست روی E-Stop؟'), ct.slice(0, 400));
+  report('focus confirm: where the nozzle ends - on success at the sharpest depth (a command, not a measurement) and the tip check that follows; on failure at the depth the operator set; if stopped, where the last command left it',
+    ct.includes('نازل ۱ روی تیزترین عمق می‌ماند (فقط فرمان، نه اندازه)') && ct.includes('«نوک دیده می‌شود؟» خودکار زده می‌شود') && ct.includes('اگر همه‌ی عمق‌ها سنجیده شود و فوکوس پیدا نشود، به عمق شما (۶٫۰۰ mm) برمی‌گردد')
+      && ct.includes('فرمان بازگرداندن فرستاده نمی‌شود و نازل همان‌جا می‌ماند که آخرین فرمان فرستاده‌شده گذاشت: تا ۰٫۵۰ mm پایین‌تر از عمق شما')
+      && ct.indexOf('فوکوس پیدا نشود') < ct.indexOf('فرمان بازگرداندن فرستاده نمی‌شود'), ct);
+  report('focus confirm: the measurement line says how many follow the first (they depend on the scores), bounded by the Z budget, with the bottom camera; the standing residuals are all there',
+    ct.includes('اندازه‌گیری با دوربین پایین: بعد از هر عمق یک اندازه‌گیری') && ct.includes('با ۱۳ فرمان Z بالا محدود است') && !/۱ اندازه‌گیری با دوربین/.test(ct)
+      && ['E-Stop تک‌کاناله', 'EDM', 'قفل در محافظ', 'Y1/Y2', 'حد حرکت', 'تأیید نمی‌کنند', 'فرمان توقفی'].every(w => ct.includes(w))
+      && !ct.includes('سرعت گانتری') && !ct.includes('سطح ۱') && noJunk(ct), ct);        // the gantry does not move: a speed level of it is not this run's business
+  // the report
+  const out = h.out(FOUT), t = plain(out);
+  report('focus report: the verdict tag, the estimate (5.24) and the best measured depth (5.25), that the nozzle stays there as a command, and where it is',
+    out.includes('tag ok') && t.includes('تیزترین عمق نازل ۱ پیدا شد: ۵٫۲۴ mm') && t.includes('بهترین عمق اندازه‌گرفته‌شده ۵٫۲۵ mm') && t.includes('نازل همان‌جا مانده') && t.includes('مرحله‌ی ۲ و ۳')
+      && t.includes('نازل ۱ اکنون روی عمق ۵٫۲۴ میلی‌متر است (دستور داده‌شده، نه اندازه‌گیری‌شده)'), t.slice(0, 300));
+  report('focus report: the depths scanned (8, down to 5.75), the Z commands sent (9 of 13), the verify (3.93 against at least 3.52) and the brightness trend (0.1 % of at most 15 %) and jitter (0.3 % of at most 50 %), that scores are relative',
+    t.includes('۸ عمق بررسی شد (تا ۵٫۷۵ mm)') && t.includes('۹ فرمان Z از حداکثر ۱۳') && t.includes('بازبینی: امتیاز ۳٫۹۳ در برابر حداقل ۳٫۵۲') && t.includes('روند روشنایی بین عمق‌ها ۰٫۱٪ (حد ۱۵٪) و نوسانش ۰٫۳٪ (حد ۵۰٪)')
+      && t.includes('۱۰۰۰۰ ضرب شده‌اند'), t);
+  report('focus report: it says the peak does not prove it is the tip, and that the method was tried on simulated frames only', t.includes('قله‌ی امتیاز ثابت نمی‌کند که نوک است') && t.includes('شبیه‌سازی‌شده') && t.includes('نه روی تصویر واقعی این دستگاه'));
+  report('focus report: the machine\'s Z beliefs close it (nozzle 1 may be down at 5.24, from the commands), and no count-mismatch warning when the service\'s count is the page\'s',
+    t.includes('نازل ۱ ممکن است پایین باشد (۵٫۲۴ mm، فقط فرمان)') && !t.includes('شمرده'), t);
+  report('focus report: the stats show the estimate, the verify, the brightness trend and jitter and the move count; the curve has 8 dots, a ring on the best, the verify ring and the estimate line',
+    plain(h.out(FSTATS)).includes('قله‌ی برآوردشده') && plain(h.out(FSTATS)).includes('۵٫۲۴ mm') && plain(h.out(FSTATS)).includes('۹ از ۱۳') && (h.out(FCURVE).match(/r="2\.5"/g) || []).length === 8
+      && plain(h.out(FSTATS)).includes('بهترین تا حالا۳٫۹۵ در ۵٫۲۵ mm') && plain(h.out(FSTATS)).includes('بازبینی (امتیاز / حداقل)۳٫۹۳ / ۳٫۵۲') && plain(h.out(FSTATS)).includes('روند روشنایی۰٫۱٪') && plain(h.out(FSTATS)).includes('نوسان روشنایی۰٫۳٪')
+      && h.out(FCURVE).includes('r="6"') && h.out(FCURVE).includes('r="4"') && h.out(FCURVE).includes('stroke-dasharray="4 3"'));
+  report('focus: the machine\'s own record is what the run left: nozzle 1 at 5.24 mm (524 steps) and 2 and 3 up', h.status.z_heights.z_1 === 524 && h.status.z_heights.z_2 === 0 && h.status.z_heights.z_3 === 0);
+  // nothing stored
+  const serverPaths = h.ofKind('server').map(c => c.path);
+  report('focus run: a report stores nothing - no cal/active, no cal/record, no bridge, no offsets write, no nozzle file, no activation; the only server calls are /api/status',
+    serverPaths.every(p => p === '/api/status') && h.camCalls(/\/cal\//).length === 0 && h.ofKind('loadCalib').length === 0, `${serverPaths.join(',')}`);
+  // the tip check that follows
+  const tips = h.camCalls(/^\/tip/);
+  const finishAt = h.calls.findIndex(c => c.kind === 'cam' && /\/finish$/.test(c.path)), tipAt = h.calls.findIndex(c => c.kind === 'cam' && /^\/tip/.test(c.path));
+  report('focus tip check: after a success, one GET /tip?cam=bottom, after the finish and after the last command, and nothing after it',
+    tips.length === 1 && tips[0].path === '/tip?cam=bottom' && tipAt > finishAt && finishAt > h.calls.map(c => c.kind).lastIndexOf('api') && h.calls.slice(tipAt + 1).every(c => c.kind !== 'api' && c.kind !== 'server'), `${tips.length} looks`);
+  const tt = plain(h.out(FTIP));
+  report('focus tip check: its answer is shown under the report with a line saying it only informs, in the focus block\'s own output (block 2\'s is untouched); the report above it is still there',
+    tt.includes('بررسی خودکار بعد از فوکوس') && tt.includes('چیزی را جابه‌جا یا متوقف نمی‌کند') && tt.includes('نوک دیده می‌شود: u ۶۰۰٫۰، v ۵۰۰٫۰ px') && h.out(B2) === '' && plain(h.out(FOUT)).includes('تیزترین عمق نازل ۱ پیدا شد'), tt);
+  report('focus run: the run and check buttons were disabled during it and enabled after', h.disabledSeen && h.buttons.every(b => b.disabled === false));
+  report('focus run: the job log has this kind\'s two lines - the start (the 7 steps of the first plan) and the end: the sharpest depth (5.24) and that nothing was stored',
+    h.logs.filter(l => l.includes('فوکوس نوک')).join('|') === 'کالیبراسیون فوکوس نوک: شروع (۷ مرحله).|کالیبراسیون فوکوس نوک: تیزترین عمق ۵٫۲۴ mm (گزارش، چیزی ذخیره نشد).', h.logs.join(' | '));
+}
+
+// ---------------- a scan that finds no focus: each of the nine fail reasons (and a dark frame), end to end ----------------
+// The nozzle is sent back to the depth the operator set (the restore), the report names the check that blocked with the figures, what clears
+// it, and where the nozzle is (a COMMANDED belief). Scores are SIMULATED. Nothing is stored; no tip check follows a failure.
+// Units and the names the page's older texts already use for a program or a button (MVS, STOP, ARM, camera_service, Home) are not English words in the sense of the rule.
+const FNOT_ENGLISH = t => (t.replace(/\bmm\b|\bms\b|MVS|\bZ\b|E-Stop|\bSTOP\b|\bARM\b|\bHome\b|camera_service/g, '').match(/[A-Za-z_]{3,}/g) || []);
+async function focusFails(name, sessOpts, words, o = {}) {
+  const { h, sess } = focusRig(Object.assign({ sess: sessOpts }, o.rig || {}));
+  const r = await h.run('vcalFocus()');
+  const out = h.out(FOUT), t = plain(out);
+  const zs = h.ofKind('api').map(c => /^\/api\/head\/z-to\?nozzle=1&mm=(.+)$/.exec(c.path)).filter(Boolean).map(m => +m[1]);
+  const bad = [];
+  if (r !== false) bad.push(`result ${r}`);
+  if (!out.includes('⛔ رد') || out.includes('tag ok')) bad.push('not the fail tag');
+  if ((t.match(/⛔/g) || []).length !== 1) bad.push(`${(t.match(/⛔/g) || []).length} marks «⛔» in the report, not the one of its tag`);
+  for (const w of [...words, 'رفع:', 'به عمقی که خودتان گذاشته بودید (۶٫۰۰ میلی‌متر) برگردانده شد', fwhere(6.0), `${fdig(sess.rows.length, 0)} عمق بررسی شد`,
+    `${fdig(zs.length, 0)} فرمان Z از حداکثر ${fdig(sess.maxMoves, 0)}`]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+  for (const w of [...(o.not || []), 'لرز', 'فرمان برگرداندن نازل به عمق شما فرستاده نشد']) if (t.includes(w)) bad.push(`has «${w}»`);
+  if (zs.length < 2 || zs[zs.length - 1] !== 6) bad.push(`the last Z is ${zs[zs.length - 1]}, not the depth the operator set`);
+  if (o.zOk && !zs.every(o.zOk)) bad.push(`a Z outside what ${name} allows: ${zs.join(' ')}`);
+  if (h.status.z_heights.z_1 !== 600) bad.push(`the machine's record says ${h.status.z_heights.z_1} steps`);
+  if (h.camCalls(/^\/tip/).length) bad.push('a tip check after a failure');
+  if (h.camCalls(/\/finish$/).length !== 1 || h.camCalls(/\/cancel$/).length) bad.push('finish/cancel');
+  if (h.ofKind('server').some(c => c.path !== '/api/status') || h.camCalls(/\/cal\//).length) bad.push('something was stored or read from the records');
+  if (!noJunk(t)) bad.push('junk');
+  if (FNOT_ENGLISH(t).length) bad.push(`English: ${FNOT_ENGLISH(t).join(',')}`);
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  report(`focus fail verdict: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 380)}`);
+  return { h, sess, text: t, out };
+}
+{
+  const hump = (peak, hi, lo) => z => (z === peak ? hi : lo);
+  const FAILS = [
+    ['focus_no_signal: the best score 0.0003 against a noise of 0.0120 (x 10000)', { stopFail: 'focus_no_signal', failAt: 10, score: () => 3e-8,
+      failExtra: { range: 0, max_score: 3e-8, sigma: 1.2e-6, need_k: 10, need: 1.2e-5 } }, ['هیچ عمقی', 'بیشترین امتیاز ۰٫۰۰۰۳۰۰', 'نویز امتیاز ۰٫۰۱۲۰', 'چیز تیزی جلوی دوربین نبود', 'چراغ پایین روشن است']],
+    ['focus_flat: a range of 0.0300 is 2.5 times the noise where 10 are needed', { stopFail: 'focus_flat', failAt: 10, score: z => (z === 5.0 ? 1e-4 + 3e-6 : 1e-4),
+      failExtra: { range: 3e-6, max_score: 1.03e-4, sigma: 1.2e-6, need_k: 10, need: 1.2e-5 } }, ['تقریباً ثابت', 'فاصله‌ی بیشترین و کمترین امتیاز ۰٫۰۳۰۰', '۲٫۵ برابر نویز (۰٫۰۱۲۰)', 'دست‌کم ۱۰ برابر', 'نوک بیرون از بازه است']],
+    ['focus_peak_above_window: the best at the top (4.00); nothing was sent above it', { stopFail: 'focus_peak_above_window', score: z => 1e-3 * (7 - z), failExtra: { top_mm: 4.0 } },
+      ['بالاترین عمق بازه (۴٫۰۰ mm)', 'قله بالاتر از بازه است', 'فقط یک راهنمایی است، نه اندازه‌گیری', 'هیچ آزمونی ثابت نمی‌کند', 'هیچ نازلی بر پایه‌ی آن حرکت نکرد', 'دست‌کم ۱ mm بالاتر'],
+      { zOk: z => z >= 4.0 - 1e-9, not: ['۶ مورد', 'از ۶۰'] }],       // the count of the pre-repo study that no test here reproduces is not repeated as a figure
+    ['focus_peak_below_window: the best at the bottom (6.50); nothing was sent below it', { stopFail: 'focus_peak_below_window', score: z => 1e-5 * z, failExtra: { bottom_mm: 6.5 } },
+      ['پایین‌ترین عمق بازه (۶٫۵۰ mm)', 'قله پایین‌تر از بازه است', 'فقط یک راهنمایی است، نه اندازه‌گیری', 'هرگز بیش از ۱٫۰ mm پایین‌تر از عمق شما نمی‌رود', 'آرام و از کنار نگاه کنید'],
+      { zOk: z => z <= 6.5 + 1e-9 }],
+    ['focus_low_prominence: 1.10 times the first depth where 1.15 are needed, 8.3 noises where 8 are needed', { stopFail: 'focus_low_prominence', score: hump(5.0, 1.1e-4, 1e-4),
+      failExtra: { ratio: 1.1, need_ratio: 1.15, sigma_units: 8.33, need_sigma: 8 } },
+      ['بهترین امتیاز ۱٫۱۰ است در برابر ۱٫۰۰ در اولین عمق', '۱٫۱۰ برابر (دست‌کم ۱٫۱۵ لازم است) ← همین رد کرد', '۸٫۳ برابر نویز (دست‌کم ۸ لازم است).', 'قله‌ی روشنی',
+        'منحنی تقریباً تخت است'], { not: ['۸ لازم است) ← همین', 'منحنی پرنویز است'] }],
+    ['focus_saturated: 99.9 % of the middle of the picture is white where 99.5 % is the limit', { stopFail: 'focus_saturated', sat: () => 0.999, failExtra: { sat: 0.999, max: 0.995 } },
+      ['۹۹٫۹٪ از پیکسل‌های وسط تصویر سفید کامل', 'حد ۹۹٫۵٪', 'نور چراغ پایین را کم کنید']],
+    ['focus_exposure_unstable: the brightness went from 100 to 140 (33.3 % of the mean) where 15 % is the limit', { stopFail: 'focus_exposure_unstable', mean: z => 100 + (z - 4.0) * 16,
+      failExtra: { drift: 1 / 3, max: 0.15, jitter: 0, jitter_max: 0.5, which: 'trend' } }, ['روندی یک‌طرفه داشت', '۳۳٫۳٪ از میانگین از اولین عمق تا آخرین (حد ۱۵٪)', 'نوردهی خودکار دوربین را خاموش کنید'],
+      { not: ['بی‌قاعده'] }],
+    ['focus_verify_failed: 2.00 at the estimate (5.24) where the scan promised at least 3.52', { stopFail: undefined, verifyScore: 2e-4 },
+      ['بعد از برگشت به عمق برآوردشده (۵٫۲۴ mm) امتیاز ۲٫۰۰ بود', 'دست‌کم ۳٫۵۲', 'لقی در Z']],
+    ['focus_dark: a middle of the picture of 4.0 grey levels where 8 are the least, at the first depth', { stopFail: 'focus_dark', failAt: 0, mean: () => 4,
+      failExtra: { mean: 4, min: 8, z_mm: 4.0 } }, ['در عمق ۴٫۰۰ mm', 'خیلی تاریک است', 'میانگین روشنایی وسط تصویر ۴٫۰ از ۲۵۵', 'دست‌کم ۸ لازم است', 'چراغ پایین را روشن کنید']],
+  ];
+  for (const [name, so, words, o] of FAILS) await focusFails(name, so, words, o || {});
+
+  // The numbers come from the result's series when it has them; with the series absent (a service that sent none) from the detail, and when neither has
+  // them the text says «نامعلوم» - never undefined, NaN or a number made up.
+  const stripped = (sessOpts, mut) => focusRig({ sess: sessOpts, finishMut: f => mut(f) });
+  for (const [name, so, mut, words, not] of [
+    ['focus_no_signal from the detail alone (max_score 0.0003, sigma 0.0120)', { stopFail: 'focus_no_signal', failAt: 10, score: () => 3e-8, failExtra: { max_score: 3e-8, sigma: 1.2e-6 } },
+      f => { f.result.scores = []; f.result.sigmas = []; return f; }, ['بیشترین امتیاز ۰٫۰۰۰۳۰۰', 'نویز امتیاز ۰٫۰۱۲۰']],
+    ['focus_flat from the detail alone (range 0.0300 over a sigma of 0.0120: 2.5)', { stopFail: 'focus_flat', failAt: 10, score: z => (z === 5.0 ? 1e-4 + 3e-6 : 1e-4), failExtra: { range: 3e-6, sigma: 1.2e-6 } },
+      f => { f.result.scores = []; f.result.sigmas = []; return f; }, ['۰٫۰۳۰۰', '۲٫۵ برابر نویز (۰٫۰۱۲۰)']],
+    ['focus_low_prominence from the detail alone (ratio 1.10, 8.3 sigma units)', { stopFail: 'focus_low_prominence', score: hump(5.0, 1.1e-4, 1e-4), failExtra: { ratio: 1.1, sigma_units: 8.33 } },
+      f => { f.result.scores = []; f.result.sigmas = []; return f; }, ['۱٫۱۰ برابر', '۸٫۳ برابر نویز']],
+    ['focus_saturated with no figure anywhere', { stopFail: 'focus_saturated', sat: () => 0.999, failExtra: { sat: null } },
+      f => { f.result.sats = []; f.detail.sat = undefined; return f; }, ['نامعلوم٪ از پیکسل‌های وسط تصویر']],
+    ['focus_exposure_unstable from the detail alone (drift 33.3 %)', { stopFail: 'focus_exposure_unstable', mean: z => 100 + (z - 4.0) * 16, failExtra: { drift: 1 / 3 } },
+      f => { f.result.means = []; delete f.result.mean_drift_rel; delete f.result.mean_jitter_rel; return f; }, ['۳۳٫۳٪ از میانگین از اولین عمق تا آخرین (حد ۱۵٪)']],
+    ['focus_verify_failed from the detail alone (2.00 against 3.52 at 5.24)', { verifyScore: 2e-4 }, f => { f.result.verify = null; return f; }, ['امتیاز ۲٫۰۰ بود', 'دست‌کم ۳٫۵۲', '(۵٫۲۴ mm)']],
+  ]) {
+    const rig = stripped(so, mut);
+    const r = await rig.h.run('vcalFocus()');
+    const t = ftext(rig.h);
+    const bad = [];
+    if (r !== false) bad.push(`result ${r}`);
+    for (const w of [...words, 'رفع:']) if (!t.includes(w)) bad.push(`missing «${w}»`);
+    if (!noJunk(t)) bad.push('junk');
+    if (rig.h.errors.length) bad.push(rig.h.errors.map(e => e.message).join('|'));
+    report(`focus fail text, the series absent from the result: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 300)}`);
+  }
+  {
+    // An «ok» whose own figures contradict it is NOT shown as a result: the page holds it to its own limits (the confirmed window, the verify minimum,
+    // the two brightness limits, three scan depths) and says which figure disagrees. The nozzle was left at the estimate (a command): the text says where.
+    const INC = 'سرویس دوربین «قبول» گفت، ولی عددهای خودش آن را تأیید نمی‌کنند';
+    const OKBAD = [
+      ['the peak depth is absent', f => { delete f.result.peak_mm; return f; }, 'قله بیرون از بازه‌ی تأییدشده است یا عدد نیست'],
+      ['the peak depth (9.00) is outside the confirmed window (4.00 to 6.50)', f => { f.result.peak_mm = 9.0; return f; }, 'قله بیرون از بازه‌ی تأییدشده است یا عدد نیست'],
+      ['the peak depth (3.50) is above the top of the window', f => { f.result.peak_mm = 3.5; return f; }, 'قله بیرون از بازه‌ی تأییدشده است یا عدد نیست'],
+      ['the verify score (2.00) is under its minimum (3.52)', f => { f.result.verify = Object.assign({}, f.result.verify, { score: 2e-4 }); return f; }, 'امتیاز بازبینی از حداقل لازم کمتر است یا عدد نیست'],
+      ['the verify is missing', f => { f.result.verify = null; return f; }, 'امتیاز بازبینی از حداقل لازم کمتر است یا عدد نیست'],
+      ['the brightness trend (40 %) is over its limit (15 %)', f => { f.result.mean_drift_rel = 0.4; return f; }, 'روند روشنایی از حد بیشتر است یا عدد نیست'],
+      ['the brightness trend is absent', f => { delete f.result.mean_drift_rel; return f; }, 'روند روشنایی از حد بیشتر است یا عدد نیست'],
+      ['the brightness jitter (70 %) is over its limit (50 %)', f => { f.result.mean_jitter_rel = 0.7; return f; }, 'نوسان روشنایی از حد بیشتر است یا عدد نیست'],
+      ['the brightness jitter is absent', f => { delete f.result.mean_jitter_rel; return f; }, 'نوسان روشنایی از حد بیشتر است یا عدد نیست'],
+      ['two scan depths only (and the verify point makes three points)', f => { f.result.depths_mm = f.result.depths_mm.slice(0, 2); f.result.scores = f.result.scores.slice(0, 2); return f; }, 'کمتر از سه عمق‌اند'],
+      ['depths and scores of different lengths', f => { f.result.scores = f.result.scores.slice(0, 5); return f; }, 'هم‌اندازه نیستند'],
+      ['no result at all', f => { f.result = null; return f; }, 'هم‌اندازه نیستند'],
+    ];
+    const okBad = [];
+    for (const [what, mut, phrase] of OKBAD) {
+      const rig = stripped({}, mut);
+      const r = await rig.h.run('vcalFocus()');
+      const t = ftext(rig.h);
+      const bad = [];
+      if (r !== false) bad.push(`result ${r}`);
+      for (const w of [INC, phrase, 'به این نتیجه اعتماد نمی‌شود', 'رفع:', fwhere(5.24)]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+      if (rig.h.out(FOUT).includes('tag ok') || t.includes('پیدا شد')) bad.push('shown as a result');
+      if (rig.h.camCalls(/^\/tip/).length) bad.push('a tip check after an answer that is not trusted');
+      if (rig.h.logs.some(l => l.includes('تیزترین عمق'))) bad.push('the job log names a sharpest depth');
+      if (!noJunk(t) || FNOT_ENGLISH(t).length || /focus_[a-z_]+/.test(t)) bad.push('junk, English or an id');
+      if (rig.h.errors.length) bad.push(rig.h.errors.map(e => e.message).join('|'));
+      okBad.push(bad.length ? `${what}: ${bad.join('; ')} :: ${t.slice(0, 200)}` : null);
+    }
+    report(`focus: an ok verdict that its own figures contradict is refused as a result - ${OKBAD.length} ways (peak absent or outside the window, verify under its minimum or missing, trend or jitter over their limits or absent, fewer than three depths, unpaired series, no result): which figure disagrees is said, no sharpest depth is reported or logged, no tip check follows, and where the nozzle is`,
+      okBad.every(x => x === null), okBad.filter(Boolean).slice(0, 2).join(' || '));
+    // the nozzle was left at the estimate, so a second run starts from there and its confirm says so
+    const second = stripped({}, f => { delete f.result.peak_mm; return f; });
+    await second.h.run('vcalFocus()');
+    const left = second.h.page('VCAL.focusLeft');
+    report('... and the next run is told the nozzle was left at the estimate (5.24), below the hand-set depth (6.00), by the remembered state', left && left.nozzle === 1 && Math.abs(left.z - 5.24) < 1e-9 && Math.abs(left.zRef - 6.0) < 1e-9, canon(left));
+    // the good answer is not caught by the same check
+    const good = stripped({}, f => f);
+    report('... while the unmodified ok answer passes every one of those checks', (await good.h.run('vcalFocus()')) === true);
+  }
+  {
+    // nothing at all (no series, no detail figures): every number reads «نامعلوم», in words, and the words still say what clears it
+    const rig = stripped({ stopFail: 'focus_low_prominence', score: hump(5.0, 1.1e-4, 1e-4) }, f => { f.result.scores = []; f.result.sigmas = []; f.detail = {}; return f; });
+    const r = await rig.h.run('vcalFocus()');
+    const t = ftext(rig.h);
+    report('focus fail text with neither series nor detail figures: «نامعلوم» in place of every number, never undefined/NaN, and still «رفع:»', r === false && t.includes('نامعلوم برابر') && t.includes('رفع:') && noJunk(t), t.slice(0, 300));
+  }
+}
+
+// ---------------- a begin the camera service refuses: nothing moves, nothing is confirmed, no session is left open ----------------
+// The details are the ones vision_session.plan_focus raises (its Refusal(...) keywords): z_scale_unknown {n, why: no_z_cfg}, ref_focus_not_set
+// {n, z_mm, why?}, nozzle_unhomed {n, why: reference}, focus_window_too_short {n, room_mm, need_mm, z_ref_mm, top_mm}.
+const FWHERE_KEPT = z => `به نازل ۱ فرمان Z فرستاده نشد و روی همان عمق قبلی‌اش ${fdig(z)} میلی‌متر است (دستور داده‌شده، نه اندازه‌گیری‌شده).`;
+const FWHERE_UNKNOWN = 'به نازل ۱ فرمان Z فرستاده نشد؛ ارتفاعش از پیش هم معلوم نبود.';
+async function focusBeginRefused(name, refusal, words, o = {}) {
+  const { h } = focusRig({ status: o.status, h: { begin: () => refusal } });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  const bad = [];
+  if (r !== false) bad.push(`result ${r}`);
+  if (h.confirms.length || h.ofKind('api').length) bad.push('a confirm or a command');
+  if (h.camCalls(/\/cancel$|\/sample$|\/finish$/).length) bad.push('a session call after a refused begin');
+  if (h.ofKind('server').some(c => c.path !== '/api/status')) bad.push('a server call beyond /api/status');
+  // a refusal that is the camera service's or the page's in general (not the focus's own) has its own words for «nothing moved»
+  for (const w of [...words, ...(o.generic ? [] : ['هیچ حرکتی شروع نشد']), o.where || FWHERE_KEPT(6.0)]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+  for (const w of o.not || []) if (t.includes(w)) bad.push(`has «${w}»`);
+  if (!/رفع:/.test(t)) bad.push('no «رفع:»');
+  if (!noJunk(t)) bad.push('junk');
+  if (/focus_[a-z_]+/.test(t)) bad.push('an id in the text');
+  if (o.english !== false && FNOT_ENGLISH(t).length) bad.push(`English: ${FNOT_ENGLISH(t).join(',')}`);
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  report(`focus begin refused by the camera service: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 300)}`);
+}
+{
+  const R = (reason, detail, status = 409) => ({ ok: false, reason, status, detail });
+  await focusBeginRefused('z_scale_unknown - the status has no Z scale: nothing known about where nozzle 1 is', R('z_scale_unknown', { n: 1, why: 'no_z_cfg' }),
+    ['مقیاس Z', 'پالس بر میلی‌متر'], { status: Object.assign(FOCUS_STATUS(), { z_cfg: {} }), where: FWHERE_UNKNOWN });
+  await focusBeginRefused('ref_focus_not_set, the heads never homed', R('ref_focus_not_set', { n: 1, z_mm: null, why: 'not_homed' }),
+    ['ارتفاع نازل‌ها معلوم نیست', 'نازل ۱', '«⌂ ریست هد»', 'جوگ'], { status: { z_homed: false, z_heights: FOCUS_STATUS().z_heights }, where: FWHERE_UNKNOWN, not: ['⟲ ریست'] });
+  await focusBeginRefused('ref_focus_not_set, nozzle 1 at 0.00 mm (believed up): no hand-set depth', R('ref_focus_not_set', { n: 1, z_mm: 0 }),
+    ['نازل ۱ طبق فرمان‌ها بالاست (عمق ۰٫۰۰ mm)', 'عمقی که با دست برایش تنظیم کرده باشید نداریم', 'با دکمه‌های Z تا جایی پایین بیاورید'],
+    { status: FOCUS_STATUS({ z: { z_1: 0 } }), where: FWHERE_KEPT(0) });
+  await focusBeginRefused('ref_focus_not_set with no depth in the detail: the words do not invent one', R('ref_focus_not_set', { n: 1, z_mm: null }),
+    ['نازل ۱ طبق فرمان‌ها بالاست، پس'], { status: FOCUS_STATUS({ z: { z_1: 0 } }), where: FWHERE_KEPT(0), not: ['(عمق'] });
+  await focusBeginRefused('nozzle_unhomed - nozzle 1 did not reach its top sensor at the last head reset', R('nozzle_unhomed', { n: 1, why: 'reference' }),
+    ['نازل ۱ در آخرین ریست هد به سنسور بالا نرسید', 'فوکوس خودکار آن را حرکت نمی‌دهد', 'نازل دیگری را انتخاب کنید'],
+    { status: Object.assign(FOCUS_STATUS(), { z_unhomed: [1] }), where: FWHERE_UNKNOWN, not: ['مرحله‌ی ۳ شروع نشد'] });
+  await focusBeginRefused('focus_window_too_short - 0.15 mm of room above 0.40 mm where 0.50 mm (two steps) are needed',
+    R('focus_window_too_short', { n: 1, room_mm: 0.15, need_mm: 0.5, z_ref_mm: 0.4, top_mm: 0.25 }),
+    ['برای نازل ۱ تنظیم کرده‌اید (۰٫۴۰ mm) فقط ۰٫۱۵ mm جا تا خانه می‌ماند', 'دست‌کم ۰٫۵۰ mm (دو گام) لازم دارد', 'کمی پایین‌تر بیاورید', 'یا نازل دیگری را انتخاب کنید'],
+    { status: FOCUS_STATUS({ z: { z_1: 40 } }), where: FWHERE_KEPT(0.4), not: ['بالاتر ببرید'] });
+  await focusBeginRefused('focus_window_too_short with no figures in the detail: «نامعلوم», and the least room stays the page\'s own 0.50 mm', R('focus_window_too_short', { n: 1 }),
+    ['فقط نامعلوم جا', 'دست‌کم ۰٫۵۰ mm']);
+  await focusBeginRefused('the camera service is off', { ok: false, reason: 'camera_offline', detail: { why: 'timeout' } }, ['سرویس دوربین', 'جواب نداد', 'هیچ حرکتِ این بخش شروع نمی‌شود'], { generic: true, english: false });
+  await focusBeginRefused('another plan is open in the camera service', { ok: false, reason: 'session_busy', detail: { session_id: 'other7', kind: 'plate', why: 'another_session', idle_s: 300 } }, ['برنامه‌ی دیگری در سرویس دوربین باز است'], { generic: true });
+}
+
+// ---------------- the run ends in the middle: the sample is refused, or the operator stops it, or a command gets no answer ----------------
+// The commands that went out are exactly the plan's prefix, the session is cancelled once, nothing more is sent, and the text says where the
+// nozzle was left - the LAST DEPTH SENT, as a command - and never blames vibration.
+async function focusMid(name, rigOpts, words, o = {}) {
+  const rig = focusRig(rigOpts);
+  const { h, sess } = rig;
+  const r = await h.run('vcalFocus()', o.tick);
+  const t = ftext(h), raw = h.out(FOUT);
+  const lastI = sess.posted.length ? sess.posted[sess.posted.length - 1].i : -1;
+  const prefix = sess.steps.slice(0, lastI + 1);
+  const expected = prefix.filter(x => ['z', 'light', 'moveto', 'r'].includes(x.op)).map(fPath);
+  const got = h.ofKind('api').map(c => c.path);
+  const sentZ = got.map(p => /^\/api\/head\/z-to\?nozzle=1&mm=(.+)$/.exec(p)).filter(Boolean).map(m => +m[1]);
+  // where the text says the nozzle is: the last depth the page SENT (a command), or the depth it was at when none was sent
+  const where = o.where || (sentZ.length ? fwhere(sentZ[sentZ.length - 1]) : FWHERE_KEPT(6.0));
+  const bad = [];
+  // the depth the nozzle was last sent to is what the plan (not the text) says it is
+  if (rigOpts.expectLastZ !== undefined && ![].concat(rigOpts.expectLastZ).includes(sentZ[sentZ.length - 1])) bad.push(`the last depth sent was ${sentZ[sentZ.length - 1]}, not ${rigOpts.expectLastZ}`);
+  if (r !== false) bad.push(`result ${r}`);
+  // the commands that went out are the plan's prefix, and at most the one Z that was already on its way when the operator stopped it
+  if (o.exact !== false && !(canon(got.slice(0, expected.length)) === canon(expected) && got.length - expected.length <= (o.extra || 0))) bad.push(`commands ${got.length} vs the prefix's ${expected.length}`);
+  if (h.camCalls(/\/cancel$/).length !== 1 || !h.nothingAfterCancel()) bad.push('cancel');
+  if (h.camCalls(/\/finish$/).length || h.camCalls(/^\/tip/).length) bad.push('finish or a tip check');
+  for (const w of [...words, where, 'متوقف شد', 'فرمان دیگری فرستاده نشد']) if (!t.includes(w)) bad.push(`missing «${w}»`);
+  for (const w of [...(o.not || []), 'لرز', 'ارتعاش', 'vibrat']) if (t.includes(w)) bad.push(`has «${w}»`);
+  for (const w of o.notRaw || []) if (raw.includes(w)) bad.push(`the markup has «${w}»`);
+  if (!noJunk(t)) bad.push('junk');
+  if (/focus_[a-z_]+/.test(t)) bad.push('an id in the text');
+  if (o.english !== false && FNOT_ENGLISH(t).length) bad.push(`English: ${FNOT_ENGLISH(t).join(',')}`);
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  if (o.dots !== undefined) { const d = (h.out(FCURVE).match(/r="2\.5"/g) || []).length; if (d !== o.dots) bad.push(`${d} dots on the curve, not ${o.dots}`); }
+  report(`focus run ends mid-way: ${name}`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 340)}`);
+  return rig;
+}
+{
+  const at = (n, mk) => ({ expectLastZ: 4.5, sess: (() => { let c = 0; return { sampleHook: (i, op) => (++c === n ? mk(op) : undefined) }; })() });
+  const R = (reason, detail, extra) => Object.assign({ ok: false, reason, detail }, extra || {});
+  await focusMid('not_settled (frames of one depth disagree): says the figures, does NOT say vibration', at(3, () => R('not_settled', { what: 'focus', t: 2.5, spread: 0.082, tol: 0.03 })),
+    ['فریم‌های یک عمق به هم نخواندند', 'بعد از ۲٫۵ ثانیه امتیاز فریم‌ها ۸٫۲٪', 'حد این عمق ۳٫۰٪', 'از روی این عدد علتش معلوم نمی‌شود', 'انتظار برای هر میلی‌متر بالا رفتن Z'], { dots: 2 });
+  await focusMid('focus_dark in the middle of a scan (3.2 grey levels where 8 are the least)', at(3, () => R('focus_dark', { cam: 'bottom', mean: 3.2, min: 8 })),
+    ['خیلی تاریک است', 'میانگین روشنایی وسط تصویر ۳٫۲ از ۲۵۵', 'دست‌کم ۸ لازم است', 'چراغ پایین را روشن کنید'], { dots: 2 });
+  await focusMid('camera_stale (says the focus does not score an old picture; the older kinds\' sentence about a gantry taken to a wrong place is not in it)', at(3, () => R('camera_stale', { cam: 'bottom', age: 4.2 })),
+    ['تصویر تازه از دوربین', 'نرسید', 'روی عکس کهنه فوکوس را نمی‌سنجیم'], { not: ['گانتری را جای اشتباه می‌برد'] });
+  await focusMid('pose_mismatch (why xy, as the service sends it: the gantry was moved by someone else; the focus moves none)', at(3, () => R('pose_mismatch', { k: 9, i: 20, why: 'xy', x: 101.2, y: 80, px: 100, py: 80, tol_mm: 0.05 })),
+    ['گانتری وسط فوکوس از جایی که برنامه شروع شد', 'X=۱۰۱٫۲۰۰', 'فوکوس خودکار گانتری را حرکت نمی‌دهد'], { not: ['در توقف ۹'] });
+  await focusMid('pose_mismatch (the datum changed: a reset in the middle)', at(3, () => R('pose_mismatch', { k: 9, why: 'datum' })), ['مرجع دستگاه وسط فوکوس عوض شد', 'فوکوس خودکار گانتری را حرکت نمی‌دهد', 'امتیازهای بعدی به نوک ربطی نداشتند'], { not: ['در توقف ۹'] });
+  await focusMid('focus_no_signal for a frame the metric cannot score at all (no figures, no service text)', at(3, () => R('focus_no_signal', { n: 1, why: 'unusable_frame', error: '<img src=x onerror=alert(1)> window too small' })),
+    ['نتوانست از تصویر دوربین پایین امتیاز تیزی بسازد', 'نازل دیگری حرکت نکرد'], { not: ['<img', 'onerror', 'window too small'], notRaw: ['<img', 'onerror', 'window too small'], dots: 2 });
+  await focusMid('focus_no_signal for a score that was not a finite number', at(3, () => R('focus_no_signal', { n: 1, why: 'not_finite', mean: 41.26, z_mm: 4.5 })),
+    ['در عمق ۴٫۵۰ mm امتیاز تیزی عدد درستی نشد', 'میانگین روشنایی وسط تصویر ۴۱٫۳ از ۲۵۵'], { not: ['هیچ عمقی'] });
+  await focusMid('camera_offline in the middle of a scan', at(3, () => R('camera_offline', { why: 'timeout' })), ['سرویس دوربین', 'جواب نداد'], { english: false });
+  await focusMid('an internal error with a hostile message: escaped, never markup', at(3, () => R('internal_error', { error: '<img src=x onerror=alert(1)>' })), ['خطای پیش‌بینی‌نشده', '&lt;img'], { notRaw: ['<img', 'onerror=alert(1)>'], english: false });
+  await focusMid('a reason the page has no text for: said so, escaped', at(3, () => R('<b>never_heard_of_it', {})), ['پاسخی آمد که این صفحه متنش را ندارد', '&lt;b&gt;never'], { notRaw: ['<b>never'], english: false });
+  // focus_move_budget from the camera service's own guard: each why has words of its own, with the figures (mm from the steps and the Z scale of 100/mm)
+  const MB = [
+    ['moves', { why: 'moves', moves: 14, max: 13, i: 20 }, ['۱۴ از حداکثر ۱۳']],
+    ['op', { why: 'op', op: 'moveto', i: 20 }, ['کاری داشت که فوکوس خودکار انجام نمی‌دهد']],
+    ['nozzle', { why: 'nozzle', op: 'z', nozzle: 2, i: 20 }, ['نازل ۲ داشت که نازل فوکوس نیست']],
+    ['measure', { why: 'measure', what: 'tip', i: 20 }, ['اندازه‌گیری‌ای داشت که امتیاز تیزی با دوربین پایین نیست']],
+    ['not_a_whole_step', { why: 'not_a_whole_step', mm: 4.003, i: 20 }, ['عمق ۴٫۰۰۳۰ mm', 'روی شبکه‌ی گام‌های Z نمی‌افتد']],
+    ['scan', { why: 'scan', z_steps: 500, sent: 450, top: 400, bottom: 650, i: 20 }, ['عمق بعدی (۵٫۰۰ mm)', 'آخرین عمق فرستاده‌شده (۴٫۵۰ mm)', 'بازه‌ی ۴٫۰۰ mm تا ۶٫۵۰ mm']],
+    ['estimate', { why: 'estimate', z_steps: 600, sent: 575, top: 400, bottom: 650, i: 20 }, ['برگشت به برآورد (۶٫۰۰ mm)', '(۵٫۷۵ mm)', 'یا داخل بازه‌ی ۴٫۰۰ mm تا ۶٫۵۰ mm نبود']],
+    ['restore', { why: 'restore', z_steps: 590, sent: 575, top: 400, bottom: 650, i: 20 }, ['بازگرداندن نازل (۵٫۹۰ mm)']],
+    ['scan_disagrees', { why: 'scan_disagrees', asked: -1.5, z_steps: 475, i: 20 }, ['دو حساب سرویس دوربین از عمق بعدی با هم نخواندند', '۱٫۵۰۰۰ mm', '۴٫۷۵ mm']],
+  ];
+  for (const [w, d, words] of MB) {
+    await focusMid(`focus_move_budget from the service (${w}): its own words with the figures, and that the move was not sent`, at(3, () => R('focus_move_budget', d, { abort: true })),
+      [...words, 'آن فرمان فرستاده نشد', 'خطای برنامه‌ی سرویس دوربین، نه مشکل نازل'.replace('خطای برنامه‌ی سرویس دوربین، نه', 'این خطای برنامه‌ی سرویس دوربین است، نه')], { not: ['نامعلوم از حداکثر نامعلوم'] });
+  }
+  // STOP and ⏹ in the middle: between two commands, and inside a wait
+  const stopAfter = (n, what) => hh => { if (!hh.__done && hh.camCalls(/\/sample$/).length === n) { hh.__done = true; hh.page(what); } };
+  await focusMid('STOP (stopCount) after the 2nd sample: at most the one Z already on its way is sent, never the next depth', { expectLastZ: [4.25, 4.5] }, ['STOP', 'برنامه همین‌جا ایستاد'], { tick: stopAfter(2, 'stopCount++'), extra: 1 });
+  await focusMid('⏹ (the page\'s cancel) after the 2nd sample', { expectLastZ: [4.25, 4.5] }, ['لغو برنامه بعد از این حرکت'], { tick: stopAfter(2, 'VCAL.abort = true'), extra: 1 });
+  {
+    // STOP while a wait is running (the 300 + 100 ms/mm wait after a Z): the wait is left within one tick and nothing else goes out
+    let seen = false;
+    const rig = await focusMid('STOP in the middle of the wait after the first move up to 4.00', { expectLastZ: 4.0 }, ['STOP'], {
+      tick: hh => { if (!seen && hh.ofKind('api').some(c => c.path.includes('nozzle=1&mm=4.0000'))) { seen = true; hh.page('stopCount++'); } },
+      exact: false });
+    const paths = rig.h.ofKind('api').map(c => c.path);
+    report('... and the tiles then show the depth the run stopped at (4.00, a command), though no sample was taken', plain(rig.h.out(FSTATS)).includes('۴٫۰۰ mm') && plain(rig.h.out(FSTATS)).includes('نامعلوم'), plain(rig.h.out(FSTATS)));
+    report('... and nothing but the lamp, the two raises and the first move had gone out, no sample was taken', paths.length === 4 && paths[3] === '/api/head/z-to?nozzle=1&mm=4.0000' && rig.sess.posted.length === 0, paths.join(' '));
+  }
+  {
+    // another window cancelled the session: the GET before the next Z says so, and that Z is never sent
+    const rig = await focusMid('the session was cancelled from another window before the first move of nozzle 1', { h: { sessionGet: hh => (hh.ofKind('api').length >= 3 ? { ok: false, reason: 'not_found', abort: true, detail: { why: 'no_such_session' } } : null) } },
+      ['از پنجره‌ی دیگری لغو شد'], { exact: false, where: FWHERE_KEPT(6.0) });
+    const paths = rig.h.ofKind('api').map(c => c.path);
+    report('... only the lamp and the two raises went out, and no cancel was needed twice', paths.length === 3 && !paths.some(p => p.includes('nozzle=1')), paths.join(' '));
+  }
+  // A Z command that gets no answer, or is refused
+  const noAnswer = await focusMid('the Z command to 4.50 gets no answer: the text says the lift may or may not have taken it', { expectLastZ: 4.5, h: { api: async p => (p.includes('nozzle=1&mm=4.5000') ? null : 'default') } },
+    ['سرور دستگاه جواب نداد', 'آخرین فرمان Z نازل ۱ (رفتن به ۴٫۵۰ میلی‌متر) تأیید نشد', 'یا روی ۴٫۲۵ میلی‌متر مانده یا به ۴٫۵۰ میلی‌متر رفته است', 'فقط فرمان، نه اندازه‌گیری'],
+    { exact: false, where: 'آخرین فرمان Z نازل ۱', not: ['نازل ۱ اکنون روی عمق ۴٫۵۰'] });
+  report('... and the unanswered command was the last one sent: no sample, no later command', noAnswer.h.ofKind('api').pop().path === '/api/head/z-to?nozzle=1&mm=4.5000' && noAnswer.sess.posted.length === 2);
+  const refused = await focusMid('the Z command to 4.50 is refused by the server (a run holds the machine): nothing was sent for it, so the nozzle stays at 4.25',
+    { expectLastZ: 4.5, h: { api: async p => (p.includes('nozzle=1&mm=4.5000') ? { armed: true, error: 'run active', code: 'run_busy' } : 'default') } },
+    ['چرخه‌ی تولید روی سرور در حال اجراست'], { exact: false, where: fwhere(4.25), not: ['تأیید نشد'], english: false });
+  report('... and its refusal is the last thing that went out, with the 4.25 as the last depth sent', refused.h.ofKind('api').pop().path === '/api/head/z-to?nozzle=1&mm=4.5000' && refused.sess.posted.length === 2);
+}
+
+// ---------------- the other ends: a confirm declined, a finish that does not come, a verdict the page cannot read, a count that differs ----------------
+{
+  // a declined confirm: nothing moved, the session is cancelled, and the words say where the nozzle is (where it was)
+  const { h } = focusRig({ h: { confirm: false } });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  report('focus: a declined confirm: nothing is sent, the session is cancelled once, and the nozzle is said to be where it was (a belief)',
+    r === false && h.confirms.length === 1 && h.ofKind('api').length === 0 && h.camCalls(/\/cancel$/).length === 1 && h.camCalls(/\/sample$|\/finish$/).length === 0
+    && t.includes('تأیید نکردید') && t.includes('هیچ حرکتی انجام نشد') && t.includes(FWHERE_KEPT(6.0)) && noJunk(t), t.slice(0, 200));
+}
+{
+  // the finish never comes: the scan was done, the nozzle is at the estimate, and the text says exactly that
+  const { h } = focusRig({ finishMut: () => ({ ok: false, reason: 'camera_offline', detail: { why: 'timeout' } }) });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  report('focus: the finish does not answer: the run is not called ok, no tip check, the nozzle is said to be at the last depth sent (5.24, a command), the session is cancelled',
+    r === false && t.includes('سرویس دوربین') && t.includes(fwhere(5.24)) && h.camCalls(/^\/tip/).length === 0 && h.camCalls(/\/cancel$/).length === 1 && h.camCalls(/\/cal\//).length === 0 && noJunk(t), t.slice(0, 260));
+}
+{
+  const { h } = focusRig({ finishMut: f => Object.assign(f, { verdict: 'maybe' }) });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  report('focus: a verdict that is neither ok nor fail is refused in words, with where the nozzle is; nothing is called ok', r === false && t.includes('نه «قبول» بود و نه «رد»') && t.includes(fwhere(5.24)) && h.camCalls(/^\/tip/).length === 0 && noJunk(t), t.slice(0, 260));
+}
+{
+  // the fixture's literal finish answer: it counts 10 Z moves where the fixture's own plan sends 9 for nozzle 1 - the page says its own count and warns
+  const { h } = focusRig({ finishMut: () => clone(FFIN.response_ok_example) });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  report('focus: the fixture\'s own finish says 10 Z moves where 9 were sent: the page reports 9 (its own) and says the service counted 10; left_at agrees, so it does not warn about that',
+    r === true && t.includes('۹ فرمان Z از حداکثر ۱۳') && t.includes('سرویس دوربین ۱۰ فرمان Z شمرده، ولی این صفحه ۹ فرمان فرستاد') && !t.includes('می‌گوید نازل روی'), t.slice(-420));
+  const h2 = focusRig({ finishMut: f => Object.assign(f, { result: Object.assign(f.result, { left_at_mm: 5.0 }) }) }).h;
+  const r2 = await h2.run('vcalFocus()');
+  const t2 = ftext(h2);
+  report('focus: a service that says the nozzle was left at 5.00 where the last command was to 5.24: the page says its own and keeps it a belief',
+    r2 === true && t2.includes('سرویس دوربین می‌گوید نازل روی ۵٫۰۰ mm مانده، ولی این صفحه آخرین فرمان را به ۵٫۲۴ mm فرستاد') && t2.includes(fwhere(5.24)) && noJunk(t2), t2.slice(-420));
+}
+{
+  // a plan whose restore never comes (the service forgot it): the scan failed, no Z followed, so the text says the nozzle was NOT sent back
+  const { h } = focusRig({ sess: { stopFail: 'focus_flat', failAt: 4, score: () => 1e-4, mutateTail: (t, k) => (k === 'restore' ? [] : t) } });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h);
+  report('focus: a failed scan\'s job log line has the kind and the reason id, and says nothing was stored',
+    h.logs.filter(l => l.includes('فوکوس نوک') && !l.includes('شروع')).join('|') === 'کالیبراسیون فوکوس نوک: پیدا نشد: امتیاز تخت (focus_flat) (گزارش، چیزی ذخیره نشد).', h.logs.join(' | '));
+  report('focus: a failed scan whose restore was not in the plan: the text says the return was NOT sent and that the nozzle is at the last depth (5.00), and it does not say it was brought back',
+    r === false && t.includes('فرمان برگرداندن نازل به عمق شما فرستاده نشد؛ نازل ۱ همان‌جایی است که آخرین فرمان گذاشت') && t.includes(fwhere(5.0)) && !t.includes('برگردانده شد') && t.includes('سرویس دوربین می‌گوید نازل روی ۶٫۰۰ mm مانده') && noJunk(t), t.slice(0, 500));
+}
+{
+  // exclusion: the focus button refuses beside the runner, a hand step, a step of a run, a run the server holds, another plan of this page and a routine of this page
+  for (const [what, set, words] of [['the runner', 'autoRunning = true', 'اجرای خودکار'], ['a hand step', 'handStep = true', 'اجرای خودکار'], ['a step of a run', 'stepBusy = {}', 'اجرای خودکار'],
+    ['a run the server holds', 'prdServerRun = true', 'اجرای خودکار'], ['another plan of this page', 'VCAL.busy = true', 'همین صفحه'], ['a routine of this page', 'PAGE_MOTION.set(99, "goPark")', 'پارک هنوز در جریان است']]) {
+    const { h } = focusRig();
+    h.page(set);
+    const r = await h.run('vcalFocus()');
+    report(`focus: while ${what} is running the button refuses in words, before any begin, confirm or command`, r === false && h.calls.length === 0 && h.cam.began === 0 && plain(h.out(FOUT)).includes(words) && noJunk(plain(h.out(FOUT))), plain(h.out(FOUT)).slice(0, 120));
+  }
+  // the form: the nozzle list follows the fitted count; a nozzle that is not fitted, and a Z wait the form does not allow, are refused in words
+  {
+    const { h } = focusRig({ status: Object.assign(FOCUS_STATUS(), { nozzle_count: 3 }) });
+    h.page('vcalFocusRender()');
+    const opts = [...h.out('vcalFocusNoz').matchAll(/<option value="(\d+)">/g)].map(m => +m[1]);
+    h.els.get('vcalFocusNoz').value = '5';
+    const p5 = h.page('vcalFocusParams()');
+    h.els.get('vcalFocusNoz').value = '2';
+    const p2 = h.page('vcalFocusParams()');
+    h.page('vcalFocusRender()');
+    report('focus form: the nozzle list has one option per fitted nozzle (3); nozzle 5 is refused as input (1 to 3), nozzle 2 sends the fixed window; a render keeps a valid choice',
+      canon(opts) === canon([1, 2, 3]) && p5.bad && p5.bad.min === 1 && p5.bad.max === 3 && p2.params && p2.params.nozzle === 2 && canon(p2.params.window_mm) === canon([-2, 0.5])
+      && h.els.get('vcalFocusNoz').value === '2', canon([opts, p5, p2]));
+    const fa = plain(h.page('VISION_FA.bad_input(vcalFocusParams.call(null).bad || { field: "نازل", min: 1, max: 3 })'));
+    report('... and the refusal for it is in words, naming the field and the range', fa.includes('نازل') && noJunk(fa) && /۱/.test(fa) && /۳/.test(fa), fa);
+  }
+  for (const [name, inputs] of [['a Z wait of 10 ms per mm (below the least the form allows)', { vcalZMsPerMm: '10' }], ['a Z wait of 5000 ms per mm (above the most the form allows)', { vcalZMsPerMm: '5000' }],
+    ['a Z wait that is not a number', { vcalZMsPerMm: 'abc' }]]) {
+    const { h } = focusRig({ h: { inputs } });
+    const r = await h.run('vcalFocus()');
+    const t = ftext(h);
+    report(`focus form: ${name}: refused in words, nothing sent, no begin`, r === false && h.calls.length === 0 && h.cam.began === 0 && t.includes('انتظار برای هر میلی‌متر') && noJunk(t), t.slice(0, 200));
+  }
+}
+
+// ---------------- the score-versus-depth curve: 0, 1 and 2 points, values that are not numbers, a window with no width ----------------
+{
+  const h = harness();
+  const svg = (arg) => h.page(`vcalFocusCurveSvg(${arg})`);
+  const dots = s => (s.match(/r="2\.5"/g) || []).length;
+  const noBad = s => !/undefined|NaN|Infinity|\[object|null/.test(s);
+  const e0 = svg('{ pts: [], top: 4, bottom: 6.5, zRef: 6 }');
+  report('curve: no points draws the frame and the axis and says there is no sample; no dot, no line, no ring, nothing undefined',
+    e0.startsWith('<svg') && e0.includes('هنوز نمونه‌ای نیست') && dots(e0) === 0 && !e0.includes('<polyline') && !e0.includes('r="6"') && noBad(e0), e0.slice(0, 200));
+  const e1 = svg('{ pts: [{ z: 5, score: 2e-4, stage: "scan" }], top: 4, bottom: 6.5, zRef: 6 }');
+  report('curve: one point is one dot with the ring on it, and no line', dots(e1) === 1 && e1.includes('r="6"') && !e1.includes('<polyline') && !e1.includes('هنوز نمونه‌ای نیست') && noBad(e1));
+  const e2 = svg('{ pts: [{ z: 5.25, score: 3e-4, stage: "scan" }, { z: 5, score: 2e-4, stage: "scan" }], top: 4, bottom: 6.5, zRef: 6 }');
+  const xs = (/<polyline points="([^"]*)"/.exec(e2) || ['', ''])[1].split(' ').map(p => +p.split(',')[0]);
+  report('curve: two points are two dots and a line, drawn in order of depth (the points given in the other order), the ring on the higher score',
+    dots(e2) === 2 && xs.length === 2 && xs[0] < xs[1] && (e2.match(/r="6"/g) || []).length === 1 && noBad(e2), `${xs}`);
+  const bad = svg('{ pts: [{ z: 4, score: NaN }, { z: Infinity, score: 1e-4 }, { z: 4.5, score: -Infinity }, null, undefined, 7, "x", { z: "x", score: 1 }, { z: 5, score: 2e-4 }, { z: 5.25, score: null }], top: 4, bottom: 6.5, zRef: 6 }');
+  report('curve: entries that are NaN, infinite, null, text, or not objects are left out; the one good point stays; nothing in the markup is NaN/undefined', dots(bad) === 1 && !bad.includes('<polyline') && noBad(bad), bad.slice(0, 160));
+  const zero = svg('{ pts: [{ z: 4, score: 0 }, { z: 4.25, score: 0 }, { z: 4.5, score: 0 }], top: 4, bottom: 6.5 }');
+  report('curve: all scores 0 do not divide by zero (no NaN, no Infinity; the dots sit on the base line)', dots(zero) === 3 && noBad(zero), zero.slice(0, 120));
+  const narrow = svg('{ pts: [{ z: 5, score: 1e-4 }], top: 5, bottom: 5, zRef: 5 }');
+  const nowin = svg('{ pts: [{ z: 5, score: 1e-4 }, { z: 5.5, score: 2e-4 }] }');
+  report('curve: a window with no width, or none given, is taken from the points (or made 1 mm wide): no NaN, the dots inside the frame',
+    dots(narrow) === 1 && noBad(narrow) && dots(nowin) === 2 && noBad(nowin) && [...nowin.matchAll(/<circle cx="([\d.]+)"/g)].every(m => +m[1] >= 36 && +m[1] <= 310), `${narrow.slice(0, 80)}`);
+  const out = svg('{ pts: [{ z: 3, score: 1e-4 }, { z: 9, score: 2e-4 }], top: 4, bottom: 6.5 }');
+  report('curve: a point outside the window is held to the frame (no dot drawn outside it)', [...out.matchAll(/<circle cx="([\d.]+)"/g)].every(m => +m[1] >= 36 && +m[1] <= 310), out.slice(0, 120));
+  const full = svg('{ pts: [{ z: 4, score: 1e-4 }, { z: 5, score: 4e-4 }], top: 4, bottom: 6.5, zRef: 6, peak: 5.24 }');
+  const outside = svg('{ pts: [{ z: 4, score: 1e-4 }], top: 4, bottom: 6.5, zRef: 9, peak: 2 }');
+  report('curve: the estimate is a dashed line and the depth the operator set a dotted one, each only when inside the window',
+    full.includes('stroke-dasharray="4 3"') && full.includes('stroke-dasharray="1 3"') && !outside.includes('stroke-dasharray'));
+  const texts = [...full.matchAll(/<text[^>]*>([^<]*)<\/text>/g)].map(m => m[1]);
+  report('curve: every label is Persian text with Persian digits (4, 6.5, the top of the score axis, 0), none in ASCII digits', texts.length >= 5 && texts.every(t => !/[0-9]/.test(t))
+    && texts.some(t => t.includes('۴٫۰۰')) && texts.some(t => t.includes('۶٫۵۰')) && texts.includes('۰') && texts.some(t => t.includes('عمق (mm)')), texts.join(' | '));
+  const varNames = [...new Set([...full.matchAll(/var\((--[a-z-]+)\)/g)].map(m => m[1]))];
+  report('curve: colours are the page\'s tokens only (var(--...) that the page defines), no hex, no rgb(), no named colour attribute',
+    varNames.length >= 5 && varNames.every(v => html.includes(`${v}:`)) && !/#[0-9a-fA-F]{3,8}\b/.test(full) && !/rgb\(|hsl\(/.test(full) && !/\s(?:fill|stroke)="/.test(full.replace(/stroke-dasharray/g, '')), varNames.join(','));
+  report('curve: it is an image with a label in Persian, left to right whatever the page direction', full.includes('role="img"') && full.includes('aria-label="امتیاز تیزی بر حسب عمق نازل"') && full.includes('direction:ltr'));
+  // the series of a finished result
+  const ser = x => h.page(`vcalFocusSeries(${x})`);
+  report('series: the result\'s depths and scores pair up; the verify is added as its own point; unequal lengths or none give nothing',
+    ser('{ depths_mm: [4, 4.25], scores: [1e-4, 2e-4], verify: { depth_mm: 4.2, score: 3e-4 } }').length === 3 && ser('{ depths_mm: [4, 4.25], scores: [1e-4], verify: {} }').length === 0
+    && ser('{}').length === 0 && ser('{ depths_mm: [], scores: [] }').length === 0 && ser('{ depths_mm: [4], scores: [1e-4], verify: { depth_mm: "x", score: 1 } }').length === 1
+    && ser('{ depths_mm: [4, 4.25], scores: [1e-4, 2e-4], verify: { depth_mm: 4.2, score: 3e-4 } }')[2].stage === 'verify');
+}
+
+// ---------------- what the page holds the camera service's contract to: the ids, the constants, the comments ----------------
+{
+  const h = harness();
+  const keys = new Set(h.page('Object.keys(VISION_FA)'));
+  const planWhy = new Set(h.page('Object.keys(VCAL_PLAN_WHY_FA)'));
+  const ownWhy = new Set(h.page('Object.keys(VCAL_FOCUS_OWN_FA)'));      // the two ends that are this page's own verdict, not a rule of the plan
+  const FIN = FXC.finish.fail_reasons, BEG = FXC.page_must_have_text_for.begin_refusals;
+  const MID = FXC.page_must_have_text_for.mid_run.map(x => x.replace(/ \(.*\)$/, ''));
+  report('the contract\'s lists are what this test pins (9 fail reasons, 4 begin refusals, 6 mid-run ones): a longer list in the fixture fails here until the page has text for the new id',
+    FIN.length === 9 && BEG.length === 4 && MID.length === 6, `${FIN.length} ${BEG.length} ${MID.length}`);
+  const all = [...new Set([...FIN, ...BEG, ...MID, 'focus_move_budget'])];
+  report('every fail reason, begin refusal, mid-run reason and the budget guard of the contract has a Persian text in VISION_FA', all.every(r => keys.has(r)), all.filter(r => !keys.has(r)).join(', '));
+  const camIds = all.filter(r => !['stop_pressed', 'cancelled'].includes(r));
+  report('... and every one but the two the page makes itself (stop_pressed, cancelled) is an id in vision_session.REASONS', camIds.every(r => REASONS.includes(r)), camIds.filter(r => !REASONS.includes(r)).join(', '));
+  const pyFocus = REASONS.filter(r => r.startsWith('focus_'));
+  report('every focus_* id vision_session.REASONS has (the 11 of the automatic focus, and block 3\'s focus_not_found) is in VISION_FA',
+    pyFocus.filter(r => r !== 'focus_not_found').length === 11 && pyFocus.every(r => keys.has(r)), pyFocus.join(','));
+  const fx = 'Object.assign(vcalFocusInit({ nozzle: 1 }), { z: 6, zRef: 6, z0: 6, ppm: 100, moves: 0 })';
+  const bare = all.map(r => [r, plain(h.page(`visionFa({ reason: "${r}", detail: {} }, undefined, ${fx})`))]);
+  report('each of them, with no detail at all, still gives Persian that ends in a way out («رفع:» or the stop text), says where the nozzle is, and has no undefined/NaN/object',
+    bare.every(([r, t]) => t.length > 40 && noJunk(t) && (/رفع:/.test(t) || ['stop_pressed', 'cancelled'].includes(r)) && t.includes('نازل ۱')), bare.filter(([r, t]) => !(t.length > 40 && noJunk(t))).map(([r]) => r).join(','));
+  // every why the page itself sends in a bad_plan for the focus has its words
+  const whys = new Set([...(block.slice(block.indexOf('function vcalFocusSetup('), block.indexOf('// The series of a finished run')).matchAll(/'(focus_[a-z_]+)'/g))].map(m => m[1]));
+  for (const w of [...block.matchAll(/why: '(focus_[a-z_]+)'/g)].map(m => m[1])) whys.add(w);
+  const pageWhys = [...whys].filter(w => !['focus_move_budget', 'focus_dark', 'focus_no_signal', 'focus_flat', 'focus_window_too_short', 'focus_peak_above_window', 'focus_peak_below_window',
+    'focus_low_prominence', 'focus_saturated', 'focus_exposure_unstable', 'focus_verify_failed'].includes(w));
+  report('every focus_* why the page\'s own rules send in a bad_plan (parsed from the code, at least 20) has its words in VCAL_PLAN_WHY_FA',
+    pageWhys.length >= 20 && pageWhys.every(w => planWhy.has(w) || ownWhy.has(w)), pageWhys.filter(w => !planWhy.has(w) && !ownWhy.has(w)).join(', ') + ` of ${pageWhys.length}`);
+  report('the page\'s own verdicts (VCAL_FOCUS_OWN_FA) are exactly focus_server_z and focus_ok_inconsistent, are sent by the page, and are not also a rule of the plan',
+    canon([...ownWhy].sort()) === canon(['focus_ok_inconsistent', 'focus_server_z']) && [...ownWhy].every(w => pageWhys.includes(w) && !planWhy.has(w)), [...ownWhy].join(','));
+  const pw = pageWhys.map(w => [w, plain(h.page(`VISION_FA.bad_plan({ k: 3, why: "${w}" }, undefined, ${fx})`))]);
+  report('... and each, with no figures, still reads as Persian with a way out and no id in it', pw.every(([w, t]) => noJunk(t) && t.includes('رفع:') && !/focus_[a-z_]+/.test(t)), pw.filter(([w, t]) => !(noJunk(t) && !/focus_[a-z_]+/.test(t))).map(([w]) => w).join(','));
+  // The figures of the rule texts. A figure dropped from a sentence still leaves Persian that reads well and ends in a way out, so each is pinned by value.
+  const camTop = h.page('CAM_FA.top'), camBottom = h.page('CAM_FA.bottom');
+  const bp = (why, d) => plain(h.page(`VISION_FA.bad_plan(${JSON.stringify(Object.assign({ k: 3, why }, d))}, undefined)`));
+  const FIGS = [
+    ['focus_envelope', { what: 'step', got: 0.5, want: 0.25 }, ['(۰٫۵۰۰ به‌جای ۰٫۲۵۰)']],
+    ['focus_light', { cam: 'top' }, [`چراغ ${camTop} را فرمان می‌دهد`]],
+    ['focus_light', { cam: 'bottom' }, [`چراغ ${camBottom} را فرمان می‌دهد`]],
+    ['focus_z_range', { nozzle: 7, mm: 3.5, top: 4, bottom: 6.5 }, ['Z نازل ۷ را به ۳٫۵۰ mm می‌برد', '(۴٫۰۰ mm تا ۶٫۵۰ mm)']],
+    ['focus_z_grid', { mm: 4.003, ppm: 100 }, ['عمق ۴٫۰۰۳۰ mm', '(هر ۰٫۰۱۰۰ mm)']],
+    ['focus_z_max', { mm: 6.75, z_max: 6.5 }, ['عمق ۶٫۷۵ mm از حداکثر', '(۶٫۵۰ mm)']],
+    ['focus_first_up', { mm: 5.5, top: 4, z_ref: 6 }, ['به ۵٫۵۰ mm است', '(۴٫۰۰ mm)', 'عمق شما (۶٫۰۰ mm)']],
+    ['focus_measure_z', { got: 4.5, want: 4.25 }, ['برای عمق ۴٫۵۰ mm', 'روی ۴٫۲۵ mm است']],
+    ['focus_live_z', { got: 4.5, want: 4.25 }, ['برای عمق ۴٫۵۰ mm گزارش کرد', 'روی ۴٫۲۵ mm بود']],
+    ['focus_live_nozzle', { got: 2, want: 1 }, ['نازل ۲ را گزارش کرد', 'می‌شود (۱)']],
+    ['focus_scan_step', { mm: 4.75, want: 4.5 }, ['عمق بعدی ۴٫۷۵ mm است', 'یک گام (۰٫۲۵ mm) پایین‌تر', 'یعنی ۴٫۵۰ mm']],
+    ['focus_estimate', { mm: 5.5, deepest: 5.25 }, ['برآورد (۵٫۵۰ mm)', 'اندازه گرفته شد (۵٫۲۵ mm)']],
+    ['focus_restore', { mm: 5.9, z_ref: 6 }, ['به ۵٫۹۰ mm می‌رود', 'گذاشتید (۶٫۰۰ mm)']],
+    ['focus_wait', { waited: 300, owed: 400 }, ['(۳۰۰ از ۴۰۰ ms)']],
+    ['focus_other_z', { nozzle: 2, mm: 3, late: true }, ['نازل ۲', 'وسط کار فوکوس', 'به ۳٫۰۰ mm می‌برد']],
+    ['focus_raise', { nozzle: 3 }, ['نازل ۳ طبق فرمان‌ها پایین است']],
+    ['focus_measure', { nozzle: 2 }, ['(نازل ۲)']],
+  ];
+  const figBad = FIGS.filter(([why, d, ws]) => { const t = bp(why, d); return !ws.every(w => t.includes(w)); }).map(([why, d, ws]) => `${why}: ${ws.filter(w => !bp(why, d).includes(w)).join(' | ')} :: ${bp(why, d).slice(0, 160)}`);
+  report(`each figure of the focus rule texts is in the words: ${FIGS.length} sentences with distinct values, found one by one`, figBad.length === 0, figBad.slice(0, 3).join(' || '));
+  // the begin refusals speak of the nozzle the operator chose, wherever they name it: from the detail, and (without one) from the run
+  const fx3 = 'Object.assign(vcalFocusInit({ nozzle: 3 }), { z: 6, zRef: 6, z0: 6, ppm: 100, moves: 0 })';
+  const bf = (reason, d) => plain(h.page(`VISION_FA.${reason}(${JSON.stringify(d)}, undefined, ${fx3})`));
+  const times = (t, w) => t.split(w).length - 1;
+  const NAMED = [['ref_focus_not_set (heads never homed)', 'ref_focus_not_set', { why: 'not_homed' }], ['ref_focus_not_set (believed up)', 'ref_focus_not_set', { z_mm: 0 }],
+    ['nozzle_unhomed', 'nozzle_unhomed', { why: 'reference' }], ['focus_window_too_short', 'focus_window_too_short', { room_mm: 0.15, need_mm: 0.5, z_ref_mm: 0.4 }]];
+  const namedBad = [];
+  for (const [name, reason, d] of NAMED) {
+    for (const [how, dd] of [['from the run', d], ['from the detail', Object.assign({ n: 3 }, d)]]) {
+      const t = bf(reason, dd);
+      if (times(t, 'نازل ۳') !== 2 || /نازل ۱|نازل نامعلوم/.test(t)) namedBad.push(`${name} ${how}: ${times(t, 'نازل ۳')} times`);
+    }
+  }
+  report('the begin refusals name nozzle 3 twice each (once where they say what is wrong, once where they say what clears it), from the run and from the detail, and never nozzle 1', namedBad.length === 0, namedBad.join(' || '));
+  // the shared (not-focus) texts of the same two reasons that block 3 already had: their figures, pinned here because the focus branches sit beside them
+  const old1 = plain(h.page('VISION_FA.ref_focus_not_set({ why: "sweep_too_short", z_mm: 0.4 }, undefined)')), old2 = plain(h.page('VISION_FA.nozzle_unhomed({ n: 5 }, undefined)'));
+  report('the shared texts beside the focus branches keep their figures: «sweep_too_short» says the depth (0.40 mm), a non-reference unhomed nozzle says its number (5) twice',
+    old1.includes('نازل ۱ فقط ۰٫۴۰ mm پایین است') && times(old2, 'نازل ۵') === 2, `${old1.slice(0, 90)} | ${old2.slice(0, 90)}`);
+  const darkTop = bf('focus_dark', { cam: 'top', mean: 3, min: 8 }), darkBottom = bf('focus_dark', { cam: 'bottom', mean: 3, min: 8 }), darkUpper = bf('focus_dark', { cam: 'upper', mean: 3, min: 8 });
+  report('focus_dark names the camera that was too dark: the top camera, the bottom camera, and «upper» as the top one', darkTop.includes(`تصویر دوربین ${camTop}`) && darkBottom.includes(`تصویر دوربین ${camBottom}`) && darkUpper.includes(`تصویر دوربین ${camTop}`)
+    && camTop !== camBottom, `${camTop} | ${camBottom}`);
+  // the constants are the camera service's
+  const coreText = readFileSync(join(root, 'vision_core.py'), 'utf8');
+  const num = (text, name) => { const m = new RegExp(`^${name}\\s*=\\s*(-?[0-9.]+)`, 'm').exec(text); return m ? Number(m[1]) : null; };
+  const dflt = k => { const m = new RegExp(`_DEFAULTS = dict\\([^)]*?\\b${k}=(-?[0-9.]+)`).exec(coreText); return m ? Number(m[1]) : null; };
+  const win = /^FOCUS_WINDOW_MM = \((-?[0-9.]+), (-?[0-9.]+)\)/m.exec(pyText);
+  const P = e => h.page(e);
+  report('the page\'s window constants are vision_session\'s: 2.0 mm up, 1.0 mm down, step 0.25, the default window (-2.0, 0.5), two steps of room, 3 frames a depth',
+    P('VCAL_FOCUS_UP_MAX_MM') === num(pyText, 'AXES_WINDOW_UP_MAX_MM') && P('VCAL_FOCUS_DOWN_MAX_MM') === num(pyText, 'AXES_WINDOW_DOWN_MAX_MM') && P('VCAL_FOCUS_STEP_MM') === num(pyText, 'AXES_SWEEP_STEP_MM')
+    && win && canon(P('VCAL_FOCUS_WINDOW_MM')) === canon([+win[1], +win[2]]) && P('VCAL_FOCUS_MIN_ROOM_MM') === num(pyText, 'FOCUS_ROOM_STEPS') * num(pyText, 'AXES_SWEEP_STEP_MM')
+    && P('VCAL_FOCUS_FRAMES') === 3 && /^FOCUS_FRAMES = SETTLE_FRAMES\["bottom"\]/m.test(pyText) && /SETTLE_FRAMES = \{"top": 2, "bottom": 3\}/.test(pyText),
+    canon([P('VCAL_FOCUS_UP_MAX_MM'), P('VCAL_FOCUS_DOWN_MAX_MM'), P('VCAL_FOCUS_STEP_MM'), P('VCAL_FOCUS_WINDOW_MM'), P('VCAL_FOCUS_MIN_ROOM_MM')]));
+  report('the limits the texts quote are vision_core\'s decisions: 99.5 % saturated, a mean of 8, a drift of 15 %, 1.15 times and 8 sigma of prominence, 10 sigma of range',
+    P('VCAL_FOCUS_LIM.sat_max') === num(coreText, 'FOCUS_SAT_MAX') && P('VCAL_FOCUS_LIM.mean_min') === num(coreText, 'FOCUS_MEAN_MIN') && P('VCAL_FOCUS_LIM.drift_max') === num(coreText, 'FOCUS_MEAN_DRIFT_MAX')
+    && P('VCAL_FOCUS_LIM.prom_rel') === dflt('prom_rel') && P('VCAL_FOCUS_LIM.prom_k') === dflt('prom_k') && P('VCAL_FOCUS_LIM.flat_k') === dflt('flat_k'),
+    canon([P('VCAL_FOCUS_LIM'), num(coreText, 'FOCUS_SAT_MAX'), num(coreText, 'FOCUS_MEAN_MIN'), num(coreText, 'FOCUS_MEAN_DRIFT_MAX'), dflt('prom_rel'), dflt('prom_k'), dflt('flat_k')]));
+  report('the fixture agrees with both: its window, its step, its 11 depths and 13 Z moves', canon(FXC.params.window_mm || FXC.begin.request.params.window_mm) === canon(P('VCAL_FOCUS_WINDOW_MM'))
+    && FXC.begin.response_example.envelope.focus.step_mm === P('VCAL_FOCUS_STEP_MM') && FXC.begin.response_example.envelope.focus.max_depths === 11 && FXC.begin.response_example.envelope.focus.max_z_moves === 13);
+  // the comments above the functions that plan, check or send a Z
+  const FOCUS_RESIDUAL_FNS = ['vcalFocusStart', 'vcalFocusSetup', 'vcalFocusBudget', 'vcalFocusPlanCheck', 'vcalFocusConfirmLines', 'vcalFocusSample', 'vcalFocusFinish', 'vcalFocus',
+    'vcalFocusServerZ', 'vcalFocusOkCheck', 'vcalFocusRemember', 'vcalValidatePlan', 'vcalStep', 'vcalMeasure'];
+  // The vcalFocus* functions that plan, check, send or decide nothing about a Z (they build text, a figure, a drawing or a form): judged, by name.
+  const FOCUS_PLANS_NOTHING = ['vcalFocusNozzle', 'vcalFocusFig', 'vcalFocusWhere', 'vcalFocusInit', 'vcalFocusLiveFa', 'vcalFocusSeries', 'vcalFocusCurveSvg', 'vcalFocusIsRestore',
+    'vcalFocusShow', 'vcalFocusParams', 'vcalFocusRender'];
+  const lacking = FOCUS_RESIDUAL_FNS.map(name => {
+    const c = commentAbove(name);
+    if (c === null) return `${name}: no comment`;
+    const miss = RESIDUAL_WORDS_C6.filter(w => !c.includes(w));
+    return miss.length ? `${name}: ${miss.join('/')}` : null;
+  }).filter(Boolean);
+  report('every comment above a function that plans, checks or sends a Z for the focus states every standing residual (single-channel, needs a person, EDM, guard interlock, racking, travel limit, acknowledge, 106r)',
+    lacking.length === 0, lacking.join(' | '));
+  const fnComments = [...block.matchAll(/^(?:async )?function (vcalFocus\w*)\(/gm)].map(m => m[1]);
+  const classified = new Set([...FOCUS_RESIDUAL_FNS.filter(n => n.startsWith('vcalFocus')), ...FOCUS_PLANS_NOTHING]);
+  const unclassified = fnComments.filter(n => !classified.has(n)), vanished = [...classified].filter(n => !fnComments.includes(n));
+  report('every vcalFocus* function in the page is either listed above as one whose comment states the residuals or judged by name to plan, check, send and decide nothing about a Z - a NEW one fails here until it is one or the other (no count to bump), and no listed name is gone',
+    unclassified.length === 0 && vanished.length === 0 && fnComments.length > 0 && FOCUS_RESIDUAL_FNS.filter(n => n.startsWith('vcalFocus')).every(n => !FOCUS_PLANS_NOTHING.includes(n))
+      && ['vcalFocusSetup', 'vcalFocusBudget', 'vcalFocusPlanCheck', 'vcalFocusSample', 'vcalFocusFinish', 'vcalFocus', 'vcalFocusConfirmLines', 'vcalFocusStart', 'vcalFocusServerZ'].every(n => FOCUS_RESIDUAL_FNS.includes(n)),
+    `unclassified: ${unclassified.join(',')}; gone: ${vanished.join(',')}; ${fnComments.length} found`);
+}
+
+// ---------------- where each figure of a verdict text comes from: the run's series first, the detail's figure when the series has none ----------------
+// Every case gives the series and the detail DIFFERENT numbers, so a text that reads the wrong source is told apart. All numbers are SIMULATED.
+{
+  const h = harness();
+  const fxr = (res, o = {}) => `Object.assign(vcalFocusInit({ nozzle: 1 }), { z: 6, zRef: 6, z0: 6, ppm: ${o.ppm === undefined ? 100 : o.ppm}, moves: 0, result: ${JSON.stringify(res || {})} })`;
+  const T = (reason, d, res, o) => plain(h.page(`VISION_FA.${reason}(${JSON.stringify(d || {})}, 'finish', ${fxr(res, o)})`));
+  const cases = (name, list) => {
+    const bad = [];
+    for (const [what, text, has, not] of list) {
+      for (const w of has) if (!text.includes(w)) bad.push(`${what}: missing «${w}» in ${text.slice(0, 200)}`);
+      for (const w of not || []) if (text.includes(w)) bad.push(`${what}: has «${w}»`);
+      if (!noJunk(text)) bad.push(`${what}: junk`);
+    }
+    report(`figures, ${name}: ${list.length} cases`, bad.length === 0, bad.slice(0, 3).join(' || '));
+  };
+  // the score and its decimals (vcalSc: by size, x 10000) and the depth (vcalMm)
+  const sc = v => h.page(`plain1(vcalSc(${v}))`);
+  h.page('globalThis.plain1 = s => String(s).replace(/<[^>]*>/g, "")');
+  const SC = [[1e-2, '۱۰۰'], [0.009999, '۹۹٫۹۹'], [1e-4, '۱٫۰۰'], [0.5e-4, '۰٫۵۰۰۰'], [1e-6, '۰٫۰۱۰۰'], [5e-9, '۰٫۰۰۰۰۵۰'], [0, '۰٫۰۰۰۰۰۰'], [3e-2, '۳۰۰'], [-1e-4, '‎−۱٫۰۰']];
+  const scBad = SC.filter(([v, want]) => sc(v) !== want).map(([v, want]) => `${v}: ${sc(v)} not ${want}`);
+  report('vcalSc: a score is x 10000 with 0 decimals from 100, 2 from 1, 4 from 0.01, else 6 - at the exact boundaries too; none or NaN is «نامعلوم»; vcalMm has 2 decimals and the unit',
+    scBad.length === 0 && sc('null') === 'نامعلوم' && sc('NaN') === 'نامعلوم' && h.page('plain1(vcalMm(4.5))') === '۴٫۵۰ mm' && h.page('plain1(vcalMm(null))') === 'نامعلوم' && h.page('plain1(vcalMm(4.5, 4))') === '۴٫۵۰۰۰ mm', scBad.join(' | '));
+  // vcalS: a value from an answer, escaped, or «نامعلوم»
+  const S = v => h.page(`vcalS(${v})`);
+  report('vcalS: null, undefined, empty, an object, an array, NaN and Infinity are «نامعلوم»; 0, a string and a finite number print, escaped',
+    ['null', 'undefined', '""', '({})', '([])', 'NaN', 'Infinity', '-Infinity'].every(v => S(v) === 'نامعلوم') && S('0') === '0' && S('"ab"') === 'ab' && S('7.5') === '7.5' && S('"<b>"') === '&lt;b&gt;' && S('false') === 'false',
+    ['null', 'undefined', '""', '({})', '([])', 'NaN', 'Infinity', '0', '"<b>"'].map(v => `${v}=${S(v)}`).join(' '));
+  const camNames = { top: h.page('CAM_FA.top'), bottom: h.page('CAM_FA.bottom') };
+  const C = v => h.page(`vcalCam(${v})`);
+  report('vcalCam: top and upper are the top camera, bottom and lower the bottom one; anything else (a number, an object, a name the table inherits) is «نامعلوم»',
+    C('"top"') === camNames.top && C('"upper"') === camNames.top && C('"bottom"') === camNames.bottom && C('"lower"') === camNames.bottom && ['"constructor"', '"toString"', '"x"', '7', 'null', '({})', 'undefined'].every(v => C(v) === 'نامعلوم'),
+    ['"top"', '"lower"', '"constructor"', '7'].map(v => `${v}=${C(v)}`).join(' '));
+  // vcalFocusFig: the figures of a finished scan
+  const FIG = r => canon(h.page(`vcalFocusFig(${r === undefined ? 'undefined' : `{ result: ${JSON.stringify(r)} }`})`));
+  const empty = { n: 0, max: null, min: null, first: null, sigMax: null, sigFirst: null, sigBest: null, satBest: null, bestIdx: -1, drift: null, jitter: null, verify: {}, win: [] };
+  report('vcalFocusFig: no run, no result, or a result that is not an object: every figure empty; the verify is {} and the window []', FIG(undefined) === canon(empty) && FIG({}) === canon(empty)
+    && canon(h.page('vcalFocusFig({ result: 5 })')) === canon(empty) && canon(h.page('vcalFocusFig({ result: null })')) === canon(empty), FIG({}));
+  report('vcalFocusFig: a verify that is null, text, a number or true is {} (a failed run\'s null never reaches a score read), and one that is an object is kept as it is',
+    ['null', '"x"', '7', 'true'].every(v => canon(h.page(`vcalFocusFig({ result: { verify: ${v} } }).verify`)) === canon({})) && canon(h.page('vcalFocusFig({ result: { verify: { score: 3 } } }).verify')) === canon({ score: 3 }));
+  const r1 = { scores: [1e-4, null, 3e-4, 3e-4], sigmas: [1e-6, 5e-6, 2e-6, 4e-6], means: [100, 140, 120, 120], sats: [0.1, 0.2, 0.3, 0.4], verify: { depth_mm: 5.2 }, window_abs_mm: [4, 6.5] };
+  report('vcalFocusFig: of 1e-4, a missing score, 3e-4 and 3e-4 the best is the first of the equal maxima (index 2); n counts the scores that are numbers; the noise is the largest sigma, the first and the best one apart; the saturation is the best depth\'s; the page derives no brightness figure from the means (they are the service\'s)',
+    FIG(r1) === canon({ n: 3, max: 3e-4, min: 1e-4, first: 1e-4, sigMax: 5e-6, sigFirst: 1e-6, sigBest: 2e-6, satBest: 0.3, bestIdx: 2, drift: null, jitter: null, verify: { depth_mm: 5.2 }, win: [4, 6.5] }), FIG(r1));
+  report('vcalFocusFig: a first depth that is the best stays the best (index 0); a missing first score has no «first»',
+    canon(JSON.parse(FIG({ scores: [5e-4, 1e-4, 2e-4] })).bestIdx) === '0' && JSON.parse(FIG({ scores: [null, 1e-4] })).first === null && JSON.parse(FIG({ scores: [null, 1e-4] })).bestIdx === 1);
+  report('vcalFocusFig: a series shorter than the scores leaves the sigma and saturation of the best depth unknown, the first sigma known',
+    canon([JSON.parse(FIG({ scores: [1e-4, 2e-4, 3e-4], sigmas: [1e-6], sats: [0.2] }))].map(f => [f.sigBest, f.sigFirst, f.satBest, f.sigMax])) === canon([[null, 1e-6, null, 1e-6]]));
+  const BR = r => JSON.parse(FIG(r));
+  report('vcalFocusFig: the brightness trend and jitter are the service\'s own figures (even 0), and none when it sent none or not a number - the page never derives one from the means (the old (max - min) / mean was another quantity than the limit it was held to: a ramp and a flicker of the same range read alike)',
+    BR({ means: [100, 140, 120] }).drift === null && BR({ means: [100, 140, 120] }).jitter === null && BR({ mean_drift_rel: 0, mean_jitter_rel: 0 }).drift === 0 && BR({ mean_drift_rel: 0, mean_jitter_rel: 0 }).jitter === 0
+      && BR({ means: [100, 140], mean_drift_rel: 0.07, mean_jitter_rel: 0.2 }).drift === 0.07 && BR({ means: [100, 140], mean_drift_rel: 0.07, mean_jitter_rel: 0.2 }).jitter === 0.2
+      && BR({ mean_drift_rel: 'x', mean_jitter_rel: null }).drift === null && BR({ mean_drift_rel: 'x', mean_jitter_rel: null }).jitter === null);
+  // focus_flat
+  const FLAT = { scores: [1e-4, 1.03e-4, 1e-4], sigmas: [1.2e-6, 1.5e-6, 1e-6] };
+  cases('focus_flat', [
+    ['series wins over a detail that says otherwise', T('focus_flat', { range: 9e-6, sigma: 7e-6 }, FLAT), ['ثابت ماند: فاصله‌ی بیشترین و کمترین امتیاز ۰٫۰۳۰۰ است، یعنی ۲٫۰ برابر نویز (۰٫۰۱۵۰)، و برای قبول دست‌کم ۱۰ برابر لازم است']],
+    ['one depth only: a range of nothing', T('focus_flat', {}, { scores: [1e-4], sigmas: [1e-6] }), ['امتیاز ۰٫۰۰۰۰۰۰ است، یعنی ۰٫۰ برابر نویز (۰٫۰۱۰۰)']],
+    ['a noise of 0: no ratio', T('focus_flat', {}, { scores: [1e-4, 1.03e-4], sigmas: [0, 0] }), ['نامعلوم برابر نویز (۰٫۰۰۰۰۰۰)']],
+    ['no scores, only a sigma: no range, no ratio, the noise is shown', T('focus_flat', {}, { sigmas: [1.2e-6] }), ['ثابت ماند: فاصله‌ی بیشترین و کمترین امتیاز نامعلوم است، یعنی نامعلوم برابر نویز (۰٫۰۱۲۰)']],
+    ['scores but no sigmas: the detail\'s noise with the series\' range', T('focus_flat', { sigma: 1.5e-6 }, { scores: [1e-4, 1.03e-4] }), ['۰٫۰۳۰۰ است، یعنی ۲٫۰ برابر نویز (۰٫۰۱۵۰)']],
+    ['nothing anywhere', T('focus_flat', {}, {}), ['ثابت ماند: فاصله‌ی بیشترین و کمترین امتیاز نامعلوم است، یعنی نامعلوم برابر نویز (نامعلوم)']],
+  ]);
+  // the window's top and bottom
+  const WIN = { window_abs_mm: [4.0, 6.5] };
+  cases('focus_peak_above_window: the top comes from top_mm, else the detail\'s window, else the result\'s', [
+    ['top_mm', T('focus_peak_above_window', { top_mm: 4.5, window_abs_mm: [4.25, 6.5] }, WIN), ['بالاترین عمق بازه (۴٫۵۰ mm)']],
+    ['top_mm of 0 is a number', T('focus_peak_above_window', { top_mm: 0, window_abs_mm: [4.25, 6.5] }, WIN), ['بازه (۰٫۰۰ mm)']],
+    ['the detail\'s window', T('focus_peak_above_window', { window_abs_mm: [4.25, 6.5] }, WIN), ['بازه (۴٫۲۵ mm)']],
+    ['the result\'s window', T('focus_peak_above_window', {}, WIN), ['بازه (۴٫۰۰ mm)']],
+    ['a detail window that is not a list falls through to the result\'s', T('focus_peak_above_window', { window_abs_mm: 'x' }, WIN), ['بازه (۴٫۰۰ mm)']],
+    ['a detail window with a non-number does not fall through', T('focus_peak_above_window', { window_abs_mm: ['x', 6.5] }, WIN), ['بازه (نامعلوم)']],
+    ['nothing', T('focus_peak_above_window', {}, {}), ['بازه (نامعلوم)']],
+  ]);
+  cases('focus_peak_below_window: the bottom comes from bottom_mm, else the detail\'s window, else the result\'s', [
+    ['bottom_mm', T('focus_peak_below_window', { bottom_mm: 6.25, window_abs_mm: [4.25, 6.75] }, WIN), ['پایین‌ترین عمق بازه (۶٫۲۵ mm)']],
+    ['bottom_mm of 0 is a number', T('focus_peak_below_window', { bottom_mm: 0, window_abs_mm: [4.25, 6.75] }, WIN), ['بازه (۰٫۰۰ mm)']],
+    ['the detail\'s window', T('focus_peak_below_window', { window_abs_mm: [4.25, 6.75] }, WIN), ['بازه (۶٫۷۵ mm)']],
+    ['the result\'s window', T('focus_peak_below_window', {}, WIN), ['بازه (۶٫۵۰ mm)']],
+    ['a detail window that is not a list falls through to the result\'s', T('focus_peak_below_window', { window_abs_mm: 'x' }, WIN), ['بازه (۶٫۵۰ mm)']],
+    ['a detail window with a non-number does not fall through', T('focus_peak_below_window', { window_abs_mm: [4, 'x'] }, WIN), ['بازه (نامعلوم)']],
+    ['nothing', T('focus_peak_below_window', {}, {}), ['بازه (نامعلوم)']],
+  ]);
+  // focus_low_prominence: the ratio and the number of noises, from the series; the detail only when the series cannot give them
+  const LP = (extra) => Object.assign({ scores: [1e-4, 1.1e-4, 1.05e-4], sigmas: [1e-6, 1.2e-6, 0.5e-6] }, extra || {});
+  cases('focus_low_prominence', [
+    ['series wins; the noise is the larger of the first depth\'s and the best depth\'s (1.2: 8.3 noises)', T('focus_low_prominence', { ratio: 9.9, sigma_units: 9.9 }, LP()),
+      ['بهترین امتیاز ۱٫۱۰ است در برابر ۱٫۰۰ در اولین عمق، یعنی ۱٫۱۰ برابر (دست‌کم ۱٫۱۵ لازم است) ← همین رد کرد و ۸٫۳ برابر نویز (دست‌کم ۸ لازم است).'], ['۸ لازم است) ← همین']],
+    ['only the noise limit refused it (1.50 times where 1.15 are needed, 5.0 noises where 8): the mark is on the noise and the fix is about the noise', T('focus_low_prominence', {}, { scores: [1e-4, 1.5e-4, 1.2e-4], sigmas: [1e-5, 1e-5, 1e-5] }),
+      ['۱٫۵۰ برابر (دست‌کم ۱٫۱۵ لازم است) و ۵٫۰ برابر نویز (دست‌کم ۸ لازم است) ← همین رد کرد', 'منحنی پرنویز است'], ['۱۵ لازم است) ← همین', 'منحنی تقریباً تخت است']],
+    ['both limits refused it (1.05 times, 0.5 noises): both marked, and the fix says flat and noisy', T('focus_low_prominence', {}, { scores: [1e-4, 1.05e-4, 1e-4], sigmas: [1e-5, 1e-5, 1e-5] }),
+      ['۱٫۰۵ برابر (دست‌کم ۱٫۱۵ لازم است) ← همین رد کرد و ۰٫۵ برابر نویز (دست‌کم ۸ لازم است) ← همین رد کرد', 'هم تخت است و هم پرنویز']],
+    ['neither limit refused it (2.00 times, 100 noises): no mark, and the text says the three points around the best depth built no peak', T('focus_low_prominence', {}, { scores: [1e-4, 2e-4, 1.5e-4], sigmas: [1e-6, 1e-6, 1e-6] }),
+      ['هیچ‌کدام از این دو حد رد نکرد'], ['← همین رد کرد']],
+    ['the first depth\'s noise is the larger (2 against 1.2: 5.0 noises)', T('focus_low_prominence', {}, LP({ sigmas: [2e-6, 1.2e-6, 0.5e-6] })), ['۱٫۱۰ برابر', '۵٫۰ برابر نویز']],
+    ['no sigmas: the noises are the detail\'s, the ratio is still the series\'', T('focus_low_prominence', { ratio: 9.9, sigma_units: 7.7 }, { scores: [1e-4, 1.1e-4] }), ['۱٫۱۰ برابر', '۷٫۷ برابر نویز']],
+    ['only the best depth has a sigma (the first is missing)', T('focus_low_prominence', {}, { scores: [1e-4, 1.1e-4], sigmas: [null, 1.2e-6] }), ['۸٫۳ برابر نویز']],
+    ['only the first depth has a sigma (the best one is beyond the list)', T('focus_low_prominence', {}, { scores: [1e-4, 1.1e-4], sigmas: [2e-6] }), ['۵٫۰ برابر نویز']],
+    ['sigmas of 0: the detail\'s noises', T('focus_low_prominence', { sigma_units: 6.6 }, { scores: [1e-4, 1.1e-4], sigmas: [0, 0] }), ['۶٫۶ برابر نویز']],
+    ['a first score of 0: no ratio from the series (the detail\'s), the noises still from it', T('focus_low_prominence', { ratio: 3.3 }, { scores: [0, 1e-4], sigmas: [1e-6, 1e-6] }),
+      ['در برابر ۰٫۰۰۰۰۰۰ در اولین عمق، یعنی ۳٫۳۰ برابر', '۱۰۰٫۰ برابر نویز']],
+    ['no scores: both from the detail', T('focus_low_prominence', { ratio: 1.1, sigma_units: 8.33 }, {}), ['بهترین امتیاز نامعلوم است در برابر نامعلوم در اولین عمق، یعنی ۱٫۱۰ برابر', '۸٫۳ برابر نویز']],
+    ['no scores and no detail: «نامعلوم» for both', T('focus_low_prominence', {}, {}), ['یعنی نامعلوم برابر (دست‌کم ۱٫۱۵ لازم است) و نامعلوم برابر نویز']],
+  ]);
+  // focus_saturated and focus_exposure_unstable: the detail's own figure first, then the series'
+  const SAT = { scores: [1e-4, 3e-4, 2e-4], sats: [0.1, 0.97, 0.3] };
+  cases('focus_saturated', [
+    ['sat wins', T('focus_saturated', { sat: 0.5, sat_frac: 0.6 }, SAT), ['۵۰٫۰٪ از پیکسل‌های وسط تصویر سفید کامل بودند (حد ۹۹٫۵٪)']],
+    ['sat_frac when there is no sat', T('focus_saturated', { sat_frac: 0.6 }, SAT), ['۶۰٫۰٪ از']],
+    ['a sat of 0 is a number, not a missing one', T('focus_saturated', { sat: 0 }, SAT), ['۰٫۰٪ از']],
+    ['the best depth\'s saturation from the series', T('focus_saturated', {}, SAT), ['۹۷٫۰٪ از']],
+    ['nothing', T('focus_saturated', {}, {}), ['نامعلوم٪ از']],
+  ]);
+  cases('focus_exposure_unstable', [
+    ['the trend: the detail\'s drift wins over the result\'s mean_drift_rel', T('focus_exposure_unstable', { drift: 0.5, mean_drift_rel: 0.4 }, { mean_drift_rel: 0.3 }), ['۵۰٫۰٪ از میانگین از اولین عمق تا آخرین (حد ۱۵٪)', 'روندی یک‌طرفه'], ['بی‌قاعده']],
+    ['mean_drift_rel when there is no drift', T('focus_exposure_unstable', { mean_drift_rel: 0.4 }, { mean_drift_rel: 0.3 }), ['۴۰٫۰٪ از میانگین از اولین عمق تا آخرین']],
+    ['a drift of 0 is a number', T('focus_exposure_unstable', { drift: 0 }, { mean_drift_rel: 0.3 }), ['۰٫۰٪ از میانگین از اولین عمق تا آخرین']],
+    ['the result\'s own trend', T('focus_exposure_unstable', {}, { mean_drift_rel: 0.3 }), ['۳۰٫۰٪ از میانگین از اولین عمق تا آخرین']],
+    ['the means are not turned into a figure by the page (they are the service\'s to fit): «نامعلوم»', T('focus_exposure_unstable', {}, { means: [100, 140, 120] }), ['نامعلوم٪ از میانگین از اولین عمق تا آخرین']],
+    ['nothing', T('focus_exposure_unstable', {}, {}), ['نامعلوم٪ از میانگین از اولین عمق تا آخرین']],
+    ['which: jitter - the scatter round the trend (the detail), its own limit 50 %, and the fix is the lamp\'s flicker and the exposure', T('focus_exposure_unstable', { which: 'jitter', jitter: 0.62, drift: 0.01 }, { mean_jitter_rel: 0.3 }),
+      ['بی‌قاعده بالا و پایین پرید', '۶۲٫۰٪ از میانگین پراکندگی ماند (حد ۵۰٪)', 'چشمک‌زدن'], ['روندی یک‌طرفه']],
+    ['which: jitter, the figure from the result\'s mean_jitter_rel when the detail has none', T('focus_exposure_unstable', { which: 'jitter' }, { mean_jitter_rel: 0.7 }), ['۷۰٫۰٪ از میانگین پراکندگی ماند']],
+    ['no which: the trend over its limit is the cause when it is over 15 %', T('focus_exposure_unstable', { drift: 0.2, jitter: 0.9 }, {}), ['روندی یک‌طرفه', '۲۰٫۰٪'], ['بی‌قاعده']],
+    ['no which: the jitter over its limit is the cause when the trend is inside', T('focus_exposure_unstable', { drift: 0.02, jitter: 0.9 }, {}), ['بی‌قاعده بالا و پایین پرید', '۹۰٫۰٪'], ['روندی یک‌طرفه']],
+  ]);
+  // focus_verify_failed: the detail first, then the result's verify
+  const VF = { verify: { depth_mm: 5.24, score: 2.5e-4, need: 3.6e-4 } };
+  cases('focus_verify_failed', [
+    ['the detail wins (depth, got, need)', T('focus_verify_failed', { depth_mm: 5.3, got: 2e-4, need: 3.5e-4 }, VF), ['(۵٫۳۰ mm) امتیاز ۲٫۰۰ بود', '(دست‌کم ۳٫۵۰)']],
+    ['score when there is no got; got before score', T('focus_verify_failed', { score: 2e-4 }, VF), ['امتیاز ۲٫۰۰ بود']],
+    ['got before score', T('focus_verify_failed', { got: 2e-4, score: 9e-4 }, VF), ['امتیاز ۲٫۰۰ بود']],
+    ['the result\'s verify when the detail has nothing', T('focus_verify_failed', {}, VF), ['(۵٫۲۴ mm) امتیاز ۲٫۵۰ بود', '(دست‌کم ۳٫۶۰)']],
+    ['nothing', T('focus_verify_failed', {}, {}), ['(نامعلوم) امتیاز نامعلوم بود', '(دست‌کم نامعلوم)']],
+  ]);
+  // focus_move_budget: steps to mm by the Z scale; no scale or no step is «نامعلوم»
+  const MBT = (d, o) => T('focus_move_budget', d, {}, o);
+  cases('focus_move_budget', [
+    ['a scale of 100/mm', MBT({ why: 'scan', z_steps: 500, sent: 450, top: 400, bottom: 650 }), ['عمق بعدی (۵٫۰۰ mm)', '(۴٫۵۰ mm)', '۴٫۰۰ mm تا ۶٫۵۰ mm']],
+    ['a scale of 1/mm is a scale', MBT({ why: 'scan', z_steps: 5, sent: 4, top: 4, bottom: 6 }, { ppm: 1 }), ['عمق بعدی (۵٫۰۰ mm)', '(۴٫۰۰ mm)', '۴٫۰۰ mm تا ۶٫۰۰ mm']],
+    ['no scale: every depth unknown', MBT({ why: 'scan', z_steps: 500, sent: 450, top: 400, bottom: 650 }, { ppm: 0 }), ['عمق بعدی (نامعلوم)', '(نامعلوم) یا داخل بازه‌ی نامعلوم تا نامعلوم']],
+    ['a scale but no step: unknown, not 0.00 mm', MBT({ why: 'restore' }), ['بازگرداندن نازل (نامعلوم)'], ['۰٫۰۰']],
+    ['the budget (default): moves and maximum', MBT({ why: 'moves', moves: 14, max: 13 }), ['۱۴ از حداکثر ۱۳']],
+    ['an unknown why is the budget', MBT({ why: 'other', moves: 14, max: 13 }), ['۱۴ از حداکثر ۱۳']],
+  ]);
+  // the plan rules with one of two figures missing, and the Z grid
+  const BP = (why, d) => plain(h.page(`VISION_FA.bad_plan(${JSON.stringify(Object.assign({ k: 3, why }, d))}, undefined)`));
+  cases('focus_envelope and focus_z_grid', [
+    ['envelope: both figures', BP('focus_envelope', { what: 'step', got: 0.5, want: 0.25 }), ['(۰٫۵۰۰ به‌جای ۰٫۲۵۰)']],
+    ['envelope: only what the service gave', BP('focus_envelope', { what: 'step', got: 0.5 }), ['(۰٫۵۰۰ به‌جای نامعلوم)']],
+    ['envelope: only what the page wanted', BP('focus_envelope', { what: 'step', want: 0.25 }), ['(نامعلوم به‌جای ۰٫۲۵۰)']],
+    ['envelope: neither: no brackets of figures', BP('focus_envelope', { what: 'step' }), ['گام جواب سرویس دوربین با گام این صفحه نمی‌خواند'], ['به‌جای']],
+    ['envelope: a what the page does not know', BP('focus_envelope', { what: 'zzz' }), ['حدود فوکوس قابل بررسی نیست']],
+    ['z grid: a scale of 100', BP('focus_z_grid', { mm: 4.003, ppm: 100 }), ['(هر ۰٫۰۱۰۰ mm)']],
+    ['z grid: a scale of 1 is a scale', BP('focus_z_grid', { mm: 4.5, ppm: 1 }), ['(هر ۱٫۰۰۰۰ mm)']],
+    ['z grid: a negative scale is unknown', BP('focus_z_grid', { mm: 4.5, ppm: -5 }), ['(هر نامعلوم mm)']],
+    ['z grid: a scale of 0 is unknown', BP('focus_z_grid', { mm: 4.5, ppm: 0 }), ['(هر نامعلوم mm)']],
+    ['z grid: no scale is unknown', BP('focus_z_grid', { mm: 4.5 }), ['(هر نامعلوم mm)']],
+  ]);
+  // ---- round 2: more of where a figure comes from ----
+  cases('focus_window_too_short: the hand-set depth is the detail\'s (z_ref_mm, else z_mm) when it has one, else the run\'s (6.00)', [
+    ['z_ref_mm wins over z_mm and the run', T('focus_window_too_short', { z_ref_mm: 5.5, z_mm: 5.4, room_mm: 0.15, need_mm: 0.5 }, {}), ['(۵٫۵۰ mm) فقط ۰٫۱۵ mm جا']],
+    ['z_mm when there is no z_ref_mm', T('focus_window_too_short', { z_mm: 5.4, room_mm: 0.15 }, {}), ['(۵٫۴۰ mm) فقط ۰٫۱۵ mm جا']],
+    ['a z_ref_mm of 0 is a number', T('focus_window_too_short', { z_ref_mm: 0 }, {}), ['(۰٫۰۰ mm) فقط']],
+    ['the run\'s own belief when the detail has none', T('focus_window_too_short', {}, {}), ['(۶٫۰۰ mm) فقط']],
+  ]);
+  cases('focus_window_too_short: the nozzle named is the detail\'s (nozzle, else n) and only then the run\'s (1)', [
+    ['nozzle wins over n', T('focus_window_too_short', { nozzle: 4, n: 3 }, {}), ['برای نازل ۴ تنظیم کرده‌اید', 'نازل ۴ را با دکمه‌های Z']],
+    ['n when there is no nozzle', T('focus_window_too_short', { n: 3 }, {}), ['برای نازل ۳ تنظیم کرده‌اید']],
+    ['the run\'s nozzle when the detail names none', T('focus_window_too_short', {}, {}), ['برای نازل ۱ تنظیم کرده‌اید']],
+  ]);
+  const DK = d => plain(h.page(`VISION_FA.focus_dark(${JSON.stringify(d)})`));
+  cases('focus_dark: the least brightness is the detail\'s when it has one (a 0 included), else the limit, 8', [
+    ['a minimum of 12', DK({ cam: 'bottom', mean: 3.1, min: 12 }), ['میانگین روشنایی وسط تصویر ۳٫۱ از ۲۵۵ است و دست‌کم ۱۲ لازم است']],
+    ['a minimum of 0 is a number', DK({ cam: 'bottom', mean: 3.1, min: 0 }), ['دست‌کم ۰ لازم است']],
+    ['no minimum: the limit', DK({ cam: 'bottom', mean: 3.1 }), ['دست‌کم ۸ لازم است']],
+  ]);
+  cases('not_settled for the focus: the spread and the tolerance of the depth are percentages with one decimal', [
+    ['spread 21.37 %, tolerance 3.73 %', plain(h.page(`VISION_FA.not_settled({ what: 'focus', t: 1.5, spread: 0.2137, tol: 0.0373 })`)), ['بعد از ۱٫۵ ثانیه امتیاز فریم‌ها ۲۱٫۴٪ از میانگین فرق داشت و حد این عمق ۳٫۷٪ است']],
+    ['neither figure', plain(h.page(`VISION_FA.not_settled({ what: 'focus' })`)), ['امتیاز فریم‌ها نامعلوم از میانگین فرق داشت و حد این عمق نامعلوم است']],
+  ]);
+  cases('focus_move_budget: a step that is null is unknown, never 0.00 mm', [
+    ['a null step with a scale', MBT({ why: 'restore', z_steps: null }), ['بازگرداندن نازل (نامعلوم)'], ['۰٫۰۰']],
+    ['a null sent depth', MBT({ why: 'scan', z_steps: 500, sent: null, top: 400, bottom: 650 }), ['عمق بعدی (۵٫۰۰ mm)', 'آخرین عمق فرستاده‌شده (نامعلوم)', 'بازه‌ی ۴٫۰۰ mm تا ۶٫۵۰ mm'], ['۰٫۰۰']],
+  ]);
+}
+// ---------------- a hostile camera service or machine: every figure of every focus text, and every field of a live answer and a result ----------------
+{
+  const h = harness();
+  const KEYS = ['range', 'max_score', 'sigma', 'sigma_units', 'need_ratio', 'need_sigma', 'need_k', 'top_mm', 'bottom_mm', 'depth_mm', 'room_mm', 'room', 'need_mm', 'needed_mm', 'min_mm', 'z_ref_mm', 'z_mm',
+    'left_at_mm', 'best_mm', 'direction', 'ratio', 'drift', 'mean_drift_rel', 'got', 'need', 'score', 'sat', 'sat_frac', 'moves', 'max', 'mean', 'min', 'cam', 'nozzle', 'n', 'why', 'mm', 'z_steps', 'sent', 'top',
+    'bottom', 'asked', 'op', 'what', 'error', 'depth_k', 'depth_max', 'k', 't', 'spread', 'tol', 'room_steps'];
+  const VALUES = ['"<img src=x onerror=alert(1)>"', 'null', 'true', '({})', '([])', 'Infinity', '-Infinity', 'NaN', '"NaN"', '-0', '1e308', '"\\u202e"'];
+  const reasons = ['focus_window_too_short', 'focus_dark', 'focus_no_signal', 'focus_flat', 'focus_peak_above_window', 'focus_peak_below_window', 'focus_low_prominence', 'focus_saturated',
+    'focus_exposure_unstable', 'focus_verify_failed', 'focus_move_budget', 'ref_focus_not_set', 'nozzle_unhomed', 'not_settled', 'z_scale_unknown', 'camera_stale', 'pose_mismatch'];
+  const evilArr = '["<img src=x onerror=alert(1)>", "<img src=x onerror=alert(1)>", NaN]';
+  const fxExpr = `Object.assign(vcalFocusInit({ nozzle: 1 }), { nozzle: "<img src=x onerror=alert(1)>", z: "<img src=x onerror=alert(1)>", zRef: NaN, z0: Infinity, ppm: "<img>", moves: "<img>", restored: "<img>", sending: "<img>",
+    result: { scores: ${evilArr}, sigmas: ${evilArr}, means: ${evilArr}, sats: ${evilArr}, window_abs_mm: ${evilArr}, mean_drift_rel: "<img>", verify: { score: "<img>", need: "<img>", depth_mm: "<img>" } } })`;
+  const bad = [];
+  for (const r of reasons) {
+    for (const v of VALUES) {
+      for (const withFx of [false, true]) {
+        const t = h.page(`visionFa({ reason: "${r}", detail: Object.assign(Object.fromEntries(${JSON.stringify(KEYS)}.map(k => [k, ${v}])), { window_abs_mm: ${evilArr} }) }, undefined, ${withFx ? fxExpr : 'undefined'})`);
+        if (typeof t !== 'string' || t.includes('<img') || t.includes('‮') || /undefined|NaN|\[object|Infinity/.test(plain(t).replace(/NaN(?=")/g, ''))) bad.push(`${r}/${v}/${withFx}: ${String(t).slice(0, 80)}`);
+      }
+    }
+  }
+  report(`all ${reasons.length} focus-related texts with every figure set to ${VALUES.length} hostile or absurd values, with and without a run: always a string, never markup, never undefined/NaN/Infinity/object`, bad.length === 0, bad.slice(0, 3).join(' || '));
+  const lv = ['stage', 'nozzle', 'z_mm', 'score', 'sigma', 'mean', 'sat', 'depth_k', 'depth_max', 'best_mm', 'falls', 'failed', 'rel_mm', 'spread', 'tol'];
+  const badLive = [];
+  for (const v of VALUES) {
+    const t = h.page(`vcalFocusLiveFa(Object.fromEntries(${JSON.stringify(lv)}.map(k => [k, ${v}])))`);
+    const t2 = h.page(`vcalLiveFa("focus", Object.fromEntries(${JSON.stringify(lv)}.map(k => [k, ${v}])))`);
+    for (const s of [t, t2]) if (typeof s !== 'string' || s.includes('<img') || /undefined|NaN|\[object|Infinity/.test(plain(s))) badLive.push(`${v}: ${String(s).slice(0, 80)}`);
+  }
+  report('the live line with every field hostile or absurd: a string, no markup, no undefined/NaN', badLive.length === 0, badLive.slice(0, 3).join(' || '));
+  // a whole run in which the camera service sends hostile figures in a live answer and in the result
+  const EV = '<img src=x onerror=alert(1)>';
+  const rig = focusRig({ finishMut: f => {
+    const r = f.result;
+    Object.assign(r, { peak_mm: EV, best_mm: EV, deepest_mm: EV, moves: EV, left_at_mm: EV, mean_drift_rel: EV, depths_mm: [EV, 4.25, NaN], scores: [EV, 1e-4, 2e-4], sigmas: [EV], means: [EV], sats: [EV],
+      window_abs_mm: [EV, EV], verify: { depth_mm: EV, score: EV, need: EV, ok: EV } });
+    return f;
+  } });
+  const orig = rig.h.cfg.sample;
+  rig.h.cfg.sample = (i, body) => { const a = orig(i, body); if (a && a.live && a.live.depth_k === 2) Object.assign(a.live, { score: EV, sigma: EV, mean: EV, sat: EV, best_mm: EV, depth_k: EV, depth_max: EV, falls: EV, spread: EV, tol: EV, stage: EV }); return a; };
+  const r = await rig.h.run('vcalFocus()');
+  const raw = rig.h.out(FOUT) + rig.h.out(FSTATS) + rig.h.out(FCURVE) + rig.h.out(FTIP);
+  report('a run in which the live answer and the result carry hostile figures: it ends without a page error, nothing is markup, nothing reads undefined/NaN',
+    rig.h.errors.length === 0 && !raw.includes('<img') && !/undefined|NaN|\[object/.test(plain(raw)) && typeof r === 'boolean', `${r} ${rig.h.errors.map(e => e.message).join('|')} :: ${plain(raw).slice(0, 200)}`);
+}
+
+// ---------------- the card: block 2-a's markup, and where the page draws it ----------------
+{
+  const start = html.indexOf('<div class="sub" id="vcalFocusBlock">');
+  const b2 = html.indexOf('<div class="sub" id="vcalB2">', start);
+  const card0 = html.indexOf('<div class="card" id="vcalCard">');
+  const sub = start >= 0 && b2 > start ? html.slice(start, b2) : '';
+  const ids = [...sub.matchAll(/\sid="([^"]+)"/g)].map(m => m[1]);
+  const fnNames = new Set([...block.matchAll(/^(?:async )?function (\w+)\(/gm)].map(m => m[1]));
+  report('no element id of block 2-a is also the name of a function (an id is a window global, and vcalFocus() is one: the sub is #vcalFocusBlock)', ids.length >= 6 && ids.every(i => !fnNames.has(i)) && sub.includes('id="vcalFocusBlock"'), ids.join(','));
+  report('block 2-a is a .sub of #vcalCard, right before block 2 (#vcalB2), titled «۲-الف»', sub.length > 0 && start > card0 && sub.includes('<span class="sub-title">۲-الف) فوکوس خودکار نوک نازل</span>'));
+  const buttons = [...sub.matchAll(/<button\b([^>]*)>/g)].map(m => m[1]);
+  report('it has exactly one button: a primary motion button (data-motion, data-vcal-run) whose handler is vcalFocus(), inside a .toolbar; vcalFocus is what calls vcalRun',
+    buttons.length === 1 && /\sdata-motion\b/.test(' ' + buttons[0]) && /data-vcal-run/.test(buttons[0]) && /class="btn btn-primary"/.test(buttons[0]) && /onclick="vcalFocus\(\)"/.test(buttons[0])
+    && /<div class="toolbar">\s*<button data-motion[^>]*onclick="vcalFocus\(\)"/.test(sub) && /await vcalRun\('focus', p\.params, VCAL_UI\.focus\)/.test(block));
+  const note = (/<div class="warn-note">([\s\S]*?)<\/div>/.exec(sub) || ['', ''])[1];
+  const words = ['E-Stop تک‌کاناله', 'EDM', 'قفل در محافظ', 'Y1/Y2', 'حد حرکت', 'تأیید نمی‌کنند', 'فرمان توقفی'];
+  report('its .warn-note states every residual, says the nozzle goes back to the operator\'s depth on a failure and stays where the last command left it on a stop, and that the limits are decisions',
+    words.every(w => note.includes(w)) && note.includes('به عمق خودتان برمی‌گردد') && note.includes('همان‌جایی می‌ماند که آخرین فرمان فرستاده‌شده گذاشت') && note.includes('تصمیم‌اند، نه اندازه‌گیری') && note.includes('سطح ۱'),
+    words.filter(w => !note.includes(w)).join('/'));
+  const constNote = ['۲ mm بالاتر', '۰٫۲۵ mm زیر خانه', 'گام‌به‌گام ۰٫۲۵ mm', '۰٫۵ mm پایین‌تر', 'بیش از ۱ mm'];
+  report('... and its numbers are the constants\' (2 mm up, one step 0.25, 0.5 mm down, 1 mm at the most)', constNote.every(w => note.includes(w)), constNote.filter(w => !note.includes(w)).join('/'));
+  const fields = [...sub.matchAll(/<label class="field">([\s\S]*?)<\/label>/g)].map(m => m[1]);
+  report('the one field (the nozzle) is a .field in a .row with its one-line note, and is a select the page fills', fields.length === 1 && fields[0].includes('class="note"') && /<div class="row">\s*<label class="field">/.test(sub) && fields[0].includes('<select id="vcalFocusNoz" class="fi"'));
+  report('the four outputs are there: tiles, curve, the report (pre-line) and the tip check\'s own line (not block 2\'s)',
+    ['id="vcalFocusStats"', 'id="vcalFocusCurve"', 'id="vcalFocusOut" style="white-space:pre-line"', 'id="vcalFocusTipOut" style="white-space:pre-line"', 'id="vcalFocusEnv"'].every(s => sub.includes(s)) && !sub.includes('vcalB2Out'));
+  report('block 2-a uses tokens and the page\'s classes only: no raw colour, no inline colour, no <font>, no onclick but the one', !/#[0-9a-fA-F]{3,8}\b/.test(sub.replace(/&#\d+;/g, '')) && !/color\s*:/.test(sub) && !/<font\b/.test(sub) && (sub.match(/onclick=/g) || []).length === 1);
+  const h = harness({ status: Object.assign(FOCUS_STATUS(), { z_unhomed: [2], z_homed: true, nozzle_count: 4 }) });
+  h.page('vcalFocusRender()');
+  const sel = h.out('vcalFocusNoz');
+  report('vcalFocusRender: one option per fitted nozzle (4), nozzle 2 marked as not homed (only it), the button\'s window text is the constants\'',
+    (sel.match(/<option value="\d+">/g) || []).length === 4 && (sel.match(/ریست هد بالا رفتنش را ندید/g) || []).length === 1 && /<option value="2">۲ \(ریست هد/.test(sel)
+      && h.els.get('vcalFocusEnv').textContent === 'تا ۲ mm بالاتر و ۰٫۵ mm پایین‌تر از عمق شما', sel);
+  report('the calibration tab redraws block 2-a\'s list when it opens, and boot draws it too', /if \(name === 'calib'\) \{[^\n]*vcalFocusRender\(\);/.test(code) && /async function vcalBoot\(\) \{[\s\S]{0,200}vcalFocusRender\(\);/.test(block));
+  const lead = /^async function vcalFocus\(\) \{([\s\S]*?)^\}/m.exec(block);
+  report('vcalFocus: the form is read before anything is sent, an input that is not valid is refused, and the tip check follows only a true result (never a failed or stopped run)',
+    lead && /const p = vcalFocusParams\(\);\s*\n\s*if \(p\.bad\)/.test(lead[1]) && /if \(ok === true\) await vcalTipCheck\(VCAL_UI\.focus_tip/.test(lead[1]));
+}
+
+// ---------------- three more rules of the focus: the restore flag, a plan with no Z of the nozzle, the bounds of the window the page accepts ----------------
+{
+  // A failed scan whose restore the service left out (a faulty service). The last depth scanned, 6.00, IS the depth the operator set, but a measure
+  // followed that Z, so it is a scan depth and not the restore (vcalFocusIsRestore): the text must not claim the nozzle was sent back, it must warn.
+  const rig = focusRig({ sess: { stopFail: 'focus_flat', failAt: 8, score: () => 1e-4, failExtra: { range: 0, max_score: 1e-4, sigma: 1.2e-6, need_k: 10, need: 1.2e-5 },
+    mutateTail: (t, k) => (k === 'restore' ? [] : t) } });
+  const r = await rig.h.run('vcalFocus()');
+  const t = ftext(rig.h);
+  const zs = rig.h.ofKind('api').map(c => /^\/api\/head\/z-to\?nozzle=1&mm=(.+)$/.exec(c.path)).filter(Boolean).map(m => +m[1]);
+  report('a failed scan whose service sent NO restore, the last depth scanned equal to the hand-set one (6.00): the page does not say it sent the nozzle back; it warns that the command was not sent',
+    r === false && zs.length === 9 && zs[8] === 6 && t.includes('فرمان برگرداندن نازل به عمق شما فرستاده نشد') && !t.includes('برگردانده شد') && t.includes(fwhere(6.0)) && noJunk(t) && rig.h.errors.length === 0,
+    `${r} ${zs.join(' ')} :: ${t.slice(0, 300)}`);
+  report('... and the last Z really is the depth the operator set (so the flag follows the plan, not the number), and the report still names the check that blocked', zs[8] === 6 && t.includes('رفع:') && t.includes('تقریباً ثابت'), t.slice(0, 120));
+}
+{
+  // A plan in which the focused nozzle never moves: only the lamp, the lamp and the raises, or nothing at all. Each ends in the first-move rule,
+  // naming the step it ended at.
+  for (const [name, mut, k] of [
+    ['a plan that is only the lamp', ops => ops.filter(o => o.op === 'light'), 'مرحله‌ی ۱'],
+    ['a plan that is the lamp, the raises and their wait but never moves the focused nozzle', ops => ops.slice(0, 4), 'مرحله‌ی ۴'],
+  ]) await focusRefused(`${name}`, { sess: { mutatePlan: mut } }, ['اولین حرکت نازل فوکوس', 'نامعلوم', k]);
+}
+{
+  // A plan that is malformed rather than one that breaks a rule of the focus (the shared checks of vcalValidatePlan and of the runner): in a focus
+  // run the text has Persian words of its own and no id in brackets; the older kinds keep their id (pinned by the older tests, and again here).
+  const h = harness({ status: FOCUS_STATUS() });
+  const st = clone(h.status);
+  const lamp = { op: 'light', cam: 'lower', state: 1, i: 0 };
+  const fx = 'Object.assign(vcalFocusInit({ nozzle: 1 }), { z: 6, zRef: 6, z0: 6, ppm: 100, moves: 0 })';
+  const GEN = [
+    ['no_steps', [], 'برنامه هیچ مرحله‌ای ندارد', null],
+    ['unknown_op', [lamp, { op: 'beep', i: 1 }], 'فرمانی دارد که این صفحه نمی‌شناسد', 2],
+    ['numbering', [lamp, { op: 'wait', ms: 100, i: 7 }], 'شماره‌ی مرحله‌ها پشت‌سرهم نیست', 2],
+    ['not_an_op', [lamp, null], 'این مرحله فرمان نیست', 2],
+    ['moveto_fields', [lamp, { op: 'moveto', x: 'a', y: 1, i: 1 }], 'عدد فرمان حرکت گانتری درست نیست', 2],
+    ['z_fields', [lamp, { op: 'z', nozzle: 13, mm: 1, i: 1 }], 'فرمان Z نازل یا عمق درستی ندارد', 2],
+    ['r_fields', [lamp, { op: 'r', nozzle: 1, steps: 1.5, i: 1 }], 'فرمان R نازل یا گام درستی ندارد', 2],
+    ['wait_fields', [lamp, { op: 'wait', ms: -1, i: 1 }], 'زمان صبر درست نیست', 2],
+    ['light_fields', [lamp, { op: 'light', cam: 'side', state: 1, i: 1 }], 'فرمان چراغ دوربین یا حالت درستی ندارد', 2],
+    ['ask_fields', [lamp, { op: 'ask', detail: 5, i: 1 }], 'پرسش آن درست نیست', 2],
+    ['measure_fields', [lamp, { op: 'measure', cam: 'left', what: 'focus', i: 1 }], 'اندازه‌گیری آن دوربین یا نوع درستی ندارد', 2],
+  ];
+  const bad = [];
+  for (const [why, steps, words, k] of GEN) {
+    const r = h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1 }); vcalFocusStart(f, st); return vcalValidatePlan(${JSON.stringify(steps)}, 0, st, f); })()`);
+    const t = r ? plain(h.page(`visionFa(${JSON.stringify(r)}, undefined, ${fx})`)) : '';
+    const old = r ? plain(h.page(`visionFa(${JSON.stringify(r)}, undefined, undefined)`)) : '';
+    const lead = k === null ? 'برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست' : `مرحله‌ی ${fdig(k, 0)} برنامه‌ای که سرویس دوربین فرستاد قابل اجرا نیست`;
+    if (!(r && r.detail.why === why && t.includes(lead) && t.includes(`: ${words}.`) && !/[a-z]+_[a-z_]+/.test(t) && !t.includes('نامعلوم برنامه') && !t.includes('مرحله‌ی نامعلوم') && t.includes('هیچ حرکتی شروع نشد')
+      && t.includes('نازل ۱') && noJunk(t) && old.includes(`(${why})`) && !old.includes(words))) bad.push(`${why}: ${t.slice(0, 160)} || ${old.slice(0, 80)}`);
+  }
+  report('a malformed plan in a focus run (11 shared checks: no steps, unknown op, numbering, not an op, and the fields of a move, z, r, wait, light, ask and measure): Persian that names the check, no id, no «step unknown»; the older kinds still print the id',
+    bad.length === 0, bad.join(' | '));
+  // the same three from the runner itself: an empty plan, a begin with no session id, a re-plan that is not a list, a start that moved
+  for (const [name, mk, words, start] of [
+    ['an empty plan from the service', { sess: { mutatePlan: () => [] } }, ['برنامه هیچ مرحله‌ای ندارد'], true],
+    ['a begin answer with no session id', { h: { begin: () => Object.assign(focusSession().begin(), { session_id: '' }) } }, ['شناسه‌ی برنامه را نفرستاده'], true],
+    ['a re-plan that is not a list', { sess: { sampleHook: (i, op) => ({ ok: true, live: { stage: 'scan', nozzle: 1, z_mm: op.z_mm, score: 1e-4 }, replace_remaining: 'x' }) } }, ['برنامه‌ی تازه‌ای که بعد از اندازه‌گیری فرستاد فهرست نبود', 'هیچ حرکتی از برنامه‌ی تازه انجام نشد'], false],
+    ['a start that moved', { sess: { sampleHook: (i, op) => ({ ok: true, live: { stage: 'scan', nozzle: 1, z_mm: op.z_mm, score: 1e-4, start_moved: { to: [1, 2] } } }) } }, ['نقطه‌ی شروع وسط کار عوض شد', 'گانتری را حرکت نمی‌دهد'], false],
+  ]) {
+    const rig = focusRig(mk);
+    const r = await rig.h.run('vcalFocus()');
+    const t = ftext(rig.h);
+    report(`focus run, ${name}: it ends there with Persian words and no id, and the nozzle is where the last command left it`,
+      r === false && words.every(w => t.includes(w)) && !/[a-z]+_[a-z_]+/.test(t) && !t.includes('مرحله‌ی نامعلوم') && t.includes('قابل اجرا نیست') && t.includes('نازل ۱') && noJunk(t) && rig.h.errors.length === 0, t.slice(0, 300));
+  }
+}
+{
+  // The window the page accepts, at its edges: up to 2 mm above and 1 mm below the hand-set depth, at least one step either side. The camera
+  // service may ask for less, never for more; each bound is tried one hair outside and exactly on it.
+  const h = harness({ status: FOCUS_STATUS() });
+  const st = clone(h.status);
+  const setupRel = rel => {
+    const top = Math.max(6 + rel[0], 0.25), bottom = 6 + rel[1];
+    const n = 1 + Math.floor((bottom - top) / 0.25 + 1e-6);
+    const env = { z_max: [{ nozzle: 1, mm: bottom }], focus: { nozzle: 1, z_ref_mm: 6, window_rel_mm: rel.slice(), window_abs_mm: [top, bottom], step_mm: 0.25, max_depths: n, max_z_moves: n + 2 } };
+    return h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1, window_mm: ${JSON.stringify(rel)} }); vcalFocusStart(f, st);
+      const e = vcalFocusSetup(f, ${JSON.stringify(env)}, st); return e ? { what: e.detail.what } : { ok: true, top: f.top, bottom: f.bottom, depths: f.maxDepths }; })()`);
+  };
+  const accepted = [[-2, 0.5], [-2, 1.0], [-0.25, 0.25], [-1, 0.5], [-0.5, 0.25], [-0.25, 1.0]];
+  const refused = [[-2.001, 0.5], [-2.5, 0.5], [-3, 0.5], [-2, 1.001], [-2, 1.25], [-2, 1.5], [-0.2, 0.5], [-0.1, 0.5], [-2, 0.2], [-2, 0.1], [0.5, 1], [-2, -0.5], [-0.25, 0.2]];
+  const badA = accepted.filter(w => setupRel(w).ok !== true).map(w => `${w} ${canon(setupRel(w))}`);
+  const badR = refused.filter(w => setupRel(w).what !== 'window_rel').map(w => `${w} ${canon(setupRel(w))}`);
+  report('the window the page accepts: [-2, 0.5], [-2, 1], [-0.25, 0.25], [-1, 0.5], [-0.5, 0.25] and [-0.25, 1] are taken (the edges included)', badA.length === 0, badA.join(' | '));
+  report('... and a window more than 2 mm above, more than 1 mm below, less than a step above or less than a step below the hand-set depth, or one that starts below it, is refused by name (13 windows)',
+    badR.length === 0, badR.join(' | '));
+  const a = setupRel([-2, 1.0]), b = setupRel([-0.25, 0.25]);
+  report('... and the accepted window is the one used: top 4.00 and bottom 7.00 give 13 depths; top 5.75 and bottom 6.25 give 3', a.top === 4 && a.bottom === 7 && a.depths === 13 && b.top === 5.75 && b.bottom === 6.25 && b.depths === 3, canon([a, b]));
+}
+
+// ---------------- the edges of the window the page accepts, field by field (each survivor of the first mutation round is a case here) ----------------
+{
+  const h = harness({ status: FOCUS_STATUS() });
+  // o: z1 (the status's steps for nozzle 1), zref (the service's z_ref_mm), rel (asked and answered), cfg (z_cfg), mut(env) (the service's answer, changed), post(f) (read back)
+  const trySetup = (o = {}) => {
+    const z1 = o.z1 === undefined ? 600 : o.z1, rel = o.rel || [-2, 0.5], zr = z1 / 100;
+    const top = Math.max(zr + rel[0], 0.25), bottom = zr + rel[1];
+    const n = 1 + Math.floor((bottom - top) / 0.25 + 1e-6);
+    const env = { z_max: [{ nozzle: 1, mm: bottom }], focus: { nozzle: 1, z_ref_mm: o.zref === undefined ? zr : o.zref, window_rel_mm: rel.slice(), window_abs_mm: [top, bottom], step_mm: 0.25, max_depths: n, max_z_moves: n + 2 } };
+    if (o.mut) o.mut(env);
+    const st = clone(h.status);
+    st.z_heights.z_1 = z1;
+    if (o.cfg) st.z_cfg = o.cfg;
+    return h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1, window_mm: ${JSON.stringify(rel)} }); vcalFocusStart(f, st);
+      const e = vcalFocusSetup(f, ${JSON.stringify(env)}, st);
+      return e ? { what: e.detail.what, got: e.detail.got, want: e.detail.want } : { ok: true, top: f.top, bottom: f.bottom, depths: f.maxDepths, moves: f.maxMoves, zRef: f.zRef, zMax: f.zMax }; })()`);
+  };
+  const REF = [
+    ['a Z scale of 0 pulses per mm', { cfg: { z_pulses_per_mm: 0 } }, 'z_scale'],
+    ['a negative Z scale', { cfg: { z_pulses_per_mm: -100 } }, 'z_scale'],
+    ['no Z scale (named as such, not as a depth that does not agree)', { cfg: {} }, 'z_scale'],
+    ['a hand-set depth of 0 that the service agrees with (z_ref_mm 0)', { z1: 0, zref: 0, rel: [-2, 0.5] }, 'z_ref'],
+    ['a window_rel_mm of three numbers', { mut: e => { e.focus.window_rel_mm = [-2, 0.5, 9]; } }, 'window_rel'],
+    ['a window_rel_mm whose bottom is 0.75 where 0.5 was asked', { mut: e => { e.focus.window_rel_mm = [-2, 0.75]; } }, 'window_rel'],
+    ['a window_abs_mm of three numbers', { mut: e => { e.focus.window_abs_mm = [4, 6.5, 9]; } }, 'window_abs'],
+    ['an absolute top that is text ("4.0")', { mut: e => { e.focus.window_abs_mm = ['4.0', 6.5]; } }, 'window_abs'],
+    ['an absolute bottom that is text ("6.5")', { mut: e => { e.focus.window_abs_mm = [4.0, '6.5']; } }, 'window_abs'],
+    ['an absolute top of 4.50 (inside what is allowed, but not the page\'s own 4.00)', { mut: e => { e.focus.window_abs_mm = [4.5, 6.5]; } }, 'window_abs'],
+    ['an absolute top of 4.05 (more than one Z pulse from the page\'s own)', { mut: e => { e.focus.window_abs_mm = [4.05, 6.5]; } }, 'window_abs'],
+    ['an absolute bottom of 6.25 (inside what is allowed, but not the page\'s own 6.50)', { mut: e => { e.focus.window_abs_mm = [4.0, 6.25]; } }, 'window_abs'],
+    ['an absolute top 0.005 mm under the 0.25 mm floor (hand-set depth 1.5: the top is held at one step below home)', { z1: 150, mut: e => { e.focus.window_abs_mm = [0.245, 2.0]; } }, 'window_abs'],
+    ['an absolute top 0.005 mm above the 2 mm limit (3.995 where 4.0 is the least)', { mut: e => { e.focus.window_abs_mm = [3.995, 6.5]; } }, 'window_abs'],
+    ['an absolute bottom 0.005 mm under the 1 mm limit (7.005 where 7.0 is the most)', { rel: [-2, 1.0], mut: e => { e.focus.window_abs_mm = [4, 7.005]; e.z_max = [{ nozzle: 1, mm: 7.0 }]; } }, 'window_abs'],
+    ['a window one hair narrower than two steps (0.49 mm)', { rel: [-0.25, 0.25], mut: e => { e.focus.window_abs_mm = [5.755, 6.245]; e.z_max = [{ nozzle: 1, mm: 6.245 }]; } }, 'window_abs'],
+    ['a depth budget of 4.5 (not a whole number)', { mut: e => { e.focus.max_depths = 4.5; } }, 'budget'],
+    ['a depth budget of 0', { mut: e => { e.focus.max_depths = 0; } }, 'budget'],
+    ['a move budget of 0', { mut: e => { e.focus.max_z_moves = 0; } }, 'budget'],
+    ['a z_max that is text ("6.5")', { mut: e => { e.z_max = [{ nozzle: 1, mm: '6.5' }]; } }, 'z_max'],
+    ['an envelope.focus that is an array', { mut: e => { e.focus = []; } }, 'missing'],
+  ];
+  const badR = REF.filter(([n, o, what]) => trySetup(o).what !== what).map(([n, o, what]) => `${n}: ${canon(trySetup(o))}`);
+  report(`${REF.length} answers of the camera service that differ from the page's own window by one field are each refused, by the name of that field`, badR.length === 0, badR.join(' | '));
+  const top1 = trySetup({ z1: 150 });
+  report('a hand-set depth of 1.50 mm gives the window 0.25 to 2.00 mm: the top is held at one step below home, never at it', top1.ok === true && top1.top === 0.25 && top1.bottom === 2 && top1.depths === 8, canon(top1));
+  const pulse = trySetup({ mut: e => { e.focus.window_abs_mm = [4.01, 6.49]; e.z_max = [{ nozzle: 1, mm: 6.49 }]; } });
+  report('a service whose window is one Z pulse off the page\'s (4.01 to 6.49 on a 0.01 mm grid) is taken, and the run then uses the service\'s window, not the page\'s', pulse.ok === true && pulse.top === 4.01 && pulse.bottom === 6.49 && pulse.zMax === 6.49, canon(pulse));
+  const near = trySetup({ mut: e => { e.focus.z_ref_mm = 6.00005; } });
+  report('a z_ref_mm 0.00005 mm off the status is taken as the status\'s (6.00), and the run keeps the page\'s own belief', near.ok === true && near.zRef === 6, canon(near));
+  const strict = trySetup({ mut: e => { e.focus.max_depths = 6; e.focus.max_z_moves = 7; e.z_max = [{ nozzle: 1, mm: 5.0 }]; } });
+  report('a stricter service (6 depths, 7 moves, z_max 5.00) is held to: the run takes its budget and its z_max, not the page\'s larger ones', strict.ok === true && strict.depths === 6 && strict.moves === 7 && strict.zMax === 5, canon(strict));
+  // ---- round 2: the figures a refusal carries, and the edges the table above leaves open. Every expectation is worked out from the window's
+  // arithmetic (a hand-set depth z0, the asked window [a, b], one step 0.25 mm, one Z pulse 0.01 mm), not read from a run. ----
+  const REF2 = [
+    // [name, options, what, got, want]
+    ['another nozzle (2) than the one asked (1)', { mut: e => { e.focus.nozzle = 2; } }, 'nozzle', 2, 1],
+    ['a z_ref_mm of 5.5 where the status says 6.0', { zref: 5.5 }, 'z_ref', 5.5, 6],
+    ['a window_rel_mm top of -1.5 where -2 was asked', { mut: e => { e.focus.window_rel_mm = [-1.5, 0.5]; } }, 'window_rel', -1.5, -2],
+    ['a window_rel_mm bottom of 0.75 where 0.5 was asked (the figure named is the top one, and the tops agree at -2)', { mut: e => { e.focus.window_rel_mm = [-2, 0.75]; } }, 'window_rel', -2, -2],
+    ['a window of [-2.5, 0.5] asked and answered (more than the 2 mm above the page allows)', { rel: [-2.5, 0.5] }, 'window_rel', -2.5, -2],
+    ['an absolute top of 4.5 where the page computes 4.0', { mut: e => { e.focus.window_abs_mm = [4.5, 6.5]; } }, 'window_abs', 4.5, 4],
+    ['an absolute top two pulses (0.02 mm) from the page\'s own 4.0', { mut: e => { e.focus.window_abs_mm = [4.02, 6.5]; } }, 'window_abs', 4.02, 4],
+    ['14 Z moves where 13 are the most (11 depths + 2)', { mut: e => { e.focus.max_z_moves = 14; } }, 'budget', 14, 13],
+    ['a z_max of 7.0, deeper than the window bottom 6.5', { mut: e => { e.z_max = [{ nozzle: 1, mm: 7.0 }]; } }, 'z_max', 7, 6.5],
+    ['a z_max for another nozzle only', { mut: e => { e.z_max = [{ nozzle: 2, mm: 6.5 }]; } }, 'z_max', null, 6.5],
+    ['a z_max of 3.9, above the window top 4.0', { mut: e => { e.z_max = [{ nozzle: 1, mm: 3.9 }]; } }, 'z_max', 3.9, 6.5],
+    ['a hand-set depth of 0.2 mm: the top is held 0.25 mm under home, which is BELOW the hand-set depth', { z1: 20, rel: [-0.25, 1.0] }, 'window_abs', 0.25, 0.25],
+  ];
+  const bad2 = REF2.filter(([n, o, what, got, want]) => canon((r => [r.what, r.got, r.want])(trySetup(o))) !== canon([what, got, want])).map(([n, o]) => `${n}: ${canon(trySetup(o))}`);
+  report(`${REF2.length} refusals carry the figures of the field they name (what the service gave, what the page computed): the nozzle, the depth, the top of the window, the budget, z_max`, bad2.length === 0, bad2.join(' | '));
+  const OK2 = [
+    ['a depth budget of 1 (a stricter service)', { mut: e => { e.focus.max_depths = 1; } }, r => r.depths === 1],
+    ['a move budget of 1 (a stricter service)', { mut: e => { e.focus.max_z_moves = 1; } }, r => r.moves === 1],
+    ['a z_max exactly at the window top (4.0): only the top itself is reachable', { mut: e => { e.z_max = [{ nozzle: 1, mm: 4.0 }]; } }, r => r.zMax === 4],
+    ['a hand-set depth of 0.25 mm with the window [-0.25, 0.5]: the top (0.25, one step under home) IS the hand-set depth', { z1: 25, rel: [-0.25, 0.5] }, r => r.top === 0.25 && r.bottom === 0.75 && r.depths === 3],
+    ['a z_ref_mm 0.0001 mm off the status (the 0.1 um the plan is rounded to)', { mut: e => { e.focus.z_ref_mm = 6.0001; } }, r => r.zRef === 6],
+  ];
+  const bad3 = OK2.filter(([n, o, f]) => { const r = trySetup(o); return !(r.ok === true && f(r)); }).map(([n, o]) => `${n}: ${canon(trySetup(o))}`);
+  report(`${OK2.length} answers at the edge of what is allowed are taken, and the run uses their figures`, bad3.length === 0, bad3.join(' | '));
+}
+{
+  // the budget counts the focused nozzle's Z only, and a stricter depth budget from the service is what the tiles show
+  await focusReplanRefused('a service that declares 2 Z moves is held to it: the raises of the other nozzles do not count, the 3rd Z of nozzle 1 is not sent',
+    { maxMoves: 2 }, ['۳ از حداکثر ۲', 'خطای برنامه‌ی سرویس دوربین'], { not: ['هیچ حرکتی شروع نشد'] });
+  const rig = focusRig({ sess: { envDepths: 6 } });
+  const r = await rig.h.run('vcalFocus()');
+  const stats = plain(rig.h.out(FSTATS));
+  report('the tiles show the depth budget the service declared (6), not the largest the window could hold (11)', r === true && stats.includes('۸ از حداکثر ۶') && !stats.includes('از حداکثر ۱۱'), stats);
+}
+{
+  // the plan's own rules, one at a time, on the page's real checker (vcalFocusPlanCheck / vcalValidatePlan / vcalCheckEnvelope), with the run in a given state
+  const h = harness({ status: FOCUS_STATUS() });
+  const st = clone(h.status);
+  const lampRaises = [{ op: 'light', cam: 'lower', state: 1 }, fz(2, 0), fz(3, 0), { op: 'wait', ms: 900 }];
+  const num = ops => ops.map((o, i) => Object.assign({}, o, { i }));
+  const check = (steps, state = '', fn = 'vcalFocusPlanCheck') => h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1, window_mm: [-2, 0.5] }); vcalFocusStart(f, st);
+    vcalFocusSetup(f, ${JSON.stringify(FB.envelope)}, st); ${state}; return ${fn === 'vcalValidatePlan' ? `vcalValidatePlan(${JSON.stringify(num(steps))}, 0, st, f)` : `vcalFocusPlanCheck(${JSON.stringify(num(steps))}, 0, st, f)`}; })()`);
+  const why = r => (r ? r.detail.why : null);
+  const first = [fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'scan', 4.0)];
+  report('the fixture\'s own first plan passes the plan checker alone (the base of the cases below)', check(lampRaises.concat(first)) === null, canon(check(lampRaises.concat(first))));
+  // more than one scan depth in a tail: each is held to one step from the one before (the last depth is carried along inside the check)
+  const more = lampRaises.concat(first, [fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25), fz(1, 4.5), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.5)]);
+  report('a plan with three scan depths in a row (4.00, 4.25, 4.50) is accepted: each is one step from the one before', check(more) === null, canon(check(more)));
+  const skip = lampRaises.concat(first, [fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25), fz(1, 4.75), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.75)]);
+  report('... and 4.75 after 4.25 is refused (not one step), at the right step', why(check(skip)) === 'focus_scan_step' && check(skip).detail.k === 11, canon(check(skip)));
+  const est = (mm) => more.concat([fz(1, mm), { op: 'wait', ms: 325 }, fmeas(1, 'verify', mm)]);
+  report('an estimate at the deepest of them (4.50) is accepted, one deeper (4.75) and one above the window (3.75) are not (the latter as outside the window)',
+    check(est(4.5)) === null && why(check(est(4.75))) === 'focus_estimate' && why(check(est(3.75))) === 'focus_z_range', `${canon(check(est(4.5)))} ${why(check(est(4.75)))} ${why(check(est(3.75)))}`);
+  const estEarly = check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'verify', 4.0)]));
+  report('an estimate before any depth was scanned is refused, as an estimate, at its Z (step 5), with the depth and no deepest', why(estEarly) === 'focus_estimate' && estEarly.detail.k === 5 && estEarly.detail.mm === 4 && estEarly.detail.deepest === null, canon(estEarly));
+  report('a measure whose stage is neither scan nor verify is refused at the Z before it (step 5), by the measure rule',
+    (r => why(r) === 'focus_measure' && r.detail.k === 5)(check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, Object.assign(fmeas(1, 'scan', 4.0), { stage: 'tip' })]))));
+  for (const [n, frames] of [['2.5 frames', 2.5], ['0 frames', 0], ['11 frames', 11], ['"3" frames', '3']]) {
+    const r = check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, Object.assign(fmeas(1, 'scan', 4.0), { frames })]));
+    report(`a measure of ${n}: refused by the measure rule`, why(r) === 'focus_measure' && r.detail.k === 7, canon(r));
+  }
+  for (const [n, frames] of [['1 frame', 1], ['10 frames', 10]]) {
+    report(`a measure of ${n}: accepted`, check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, Object.assign(fmeas(1, 'scan', 4.0), { frames })])) === null);
+  }
+  // a measure that comes before its wait is over is refused AT THE MEASURE, however long a wait comes after it
+  const early = lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 400 }, fmeas(1, 'scan', 4.0), { op: 'wait', ms: 5000 }]);
+  const ek = check(early);
+  report('a measure 100 ms before its wait is over is refused at the measure (step 7) even when a long wait follows it', why(ek) === 'focus_wait' && ek.detail.k === 7 && ek.detail.waited === 400 && ek.detail.owed === 500, canon(ek));
+  const early2 = lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 400 }, { op: 'wait', ms: 100 }, fmeas(1, 'scan', 4.0)]);
+  report('... and the same two waits in a row (400, then 100) make the 500 owed: accepted', check(early2) === null, canon(check(early2)));
+  // a plan that ends before its last wait is over
+  const noWait = lampRaises.concat([fz(1, 4.0)]);
+  const nw = check(noWait);
+  report('a plan that ends on a Z with no wait after it is refused (the Z is not given time), at its last step', why(nw) === 'focus_wait' || why(nw) === 'focus_restore', canon(nw));
+  // the checker's state at the start of a re-plan
+  const afterSample = state => `${state}`;
+  const nextScan = [fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25)];
+  const r1 = check(nextScan, 'f.sending = 4.0');
+  report('a Z command of nozzle 1 whose answer is missing (sending) counts as a move that may have happened: the next depth is then a scan step from the top, not a first move',
+    why(r1) === 'focus_scan_step', canon(r1));
+  const r2 = check([fz(1, 5.0), { op: 'wait', ms: 325 }, fmeas(1, 'verify', 5.0)], 'f.moves = 8; f.z = 5.0; f.lastScan = 5.0; f.deepest = 5.0; f.verified = true');
+  report('after an estimate was already measured (verified), another estimate is refused', why(r2) === 'focus_estimate', canon(r2));
+  const r3 = check([{ op: 'wait', ms: 100 }, fmeas(1, 'scan', 5.0)], 'f.moves = 9; f.z = 6.0; f.restored = true');
+  report('after the restore was already sent, a wait is allowed and a measure is not (after_restore)', why(r3) === 'focus_after_restore', canon(r3));
+  report('... and a wait alone is accepted', check([{ op: 'wait', ms: 100 }], 'f.moves = 9; f.z = 6.0; f.restored = true') === null);
+  const r4 = check([{ op: 'beep' }]);
+  report('an op the checker has no rule for (it cannot come through vcalValidatePlan, but the checker does not assume that) is refused as such', why(r4) === 'focus_op', canon(r4));
+  const r5 = check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'scan', 4.0)]), 'f.moves = 1; f.z = 4.0; f.lastScan = null');
+  const r9 = check([fz(1, 6.0)], 'f.moves = 9; f.z = 5.0; f.lastScan = 5.0; f.deepest = 5.0');
+  report('a restore alone, with no wait after it, is refused at its step with the wait it is owed (400 ms for 1 mm)', why(r9) === 'focus_wait' && r9.detail.k === 1 && r9.detail.waited === 0 && r9.detail.owed === 400, canon(r9));
+  report('a re-plan carries the depth the nozzle is at: a move from 4.00 to 4.25 owes 325 ms and a move from 6.00 to 4.00 owes 500 (the wait before the 2nd depth is judged from where it was)',
+    why(check([fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25)], 'f.moves = 1; f.z = 4.0; f.lastScan = 4.0; f.deepest = 4.0')) === null
+    && why(check([fz(1, 4.25), { op: 'wait', ms: 300 }, fmeas(1, 'scan', 4.25)], 'f.moves = 1; f.z = 4.0; f.lastScan = 4.0; f.deepest = 4.0')) === 'focus_wait', canon(r5));
+  const r6 = check([fz(1, 4.5), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.5)], 'f.moves = 2; f.z = 4.25; f.lastScan = 4.25; f.deepest = 4.25');
+  report('a re-plan carries the last depth scanned: after 4.25 the next is 4.50', r6 === null && why(check([fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25)], 'f.moves = 2; f.z = 4.25; f.lastScan = 4.25; f.deepest = 4.25')) === 'focus_scan_step', canon(r6));
+  const r7 = check([fz(1, 5.0), { op: 'wait', ms: 325 }, fmeas(1, 'verify', 5.0)], 'f.moves = 3; f.z = 4.5; f.lastScan = 4.5; f.deepest = 4.5');
+  report('a re-plan carries the deepest depth scanned: an estimate at 5.00 after the deepest was 4.50 is refused', why(r7) === 'focus_estimate', canon(r7));
+  const r8 = check([fz(1, 4.5), { op: 'wait', ms: 325 }, fmeas(1, 'verify', 4.5)], 'f.moves = 3; f.z = 4.5; f.lastScan = 4.5; f.deepest = 4.75');
+  report('... and one at the deepest or above it is accepted (4.50 when 4.75 was the deepest)', r8 === null, canon(r8));
+  report('a run that has sent the restore refuses a Z too', why(check([fz(1, 5.0), { op: 'wait', ms: 325 }], 'f.moves = 9; f.z = 6.0; f.restored = true')) === 'focus_after_restore');
+  // the envelope the confirm described: a re-plan Z that the confirm did not list is held to the window and z_max
+  const env5 = Object.assign(clone(FB.envelope), { z_max: [{ nozzle: 1, mm: 5.0 }] });
+  const envCheck = (cand, e = env5) => h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1, window_mm: [-2, 0.5] }); vcalFocusStart(f, st);
+    const bad = vcalFocusSetup(f, ${JSON.stringify(e)}, st); if (bad) return { setup: bad };
+    const env = vcalEnvelope(${JSON.stringify(num(lampRaises.concat(first)))}, [0, 0], ${JSON.stringify(e)}, st, 'focus', f);
+    return vcalCheckEnvelope(${JSON.stringify(num(cand))}, 0, env); })()`);
+  const ewhy = r => (r ? (r.setup ? 'setup' : r.detail.why) : null);
+  report('the confirmed envelope: a Z of nozzle 1 inside the window and not deeper than z_max (4.25, and 5.00) is not an unconfirmed Z',
+    ewhy(envCheck([fz(1, 4.25)])) === null && ewhy(envCheck([fz(1, 5.0)])) === null && ewhy(envCheck([fz(1, 4.0)])) === null, canon([envCheck([fz(1, 4.25)]), envCheck([fz(1, 5.0)])]));
+  report('... and a Z above the window (3.75), deeper than z_max (5.25, which is inside the window), below the window (6.75) or of another nozzle (2 at 4.50) is an unconfirmed Z',
+    [3.75, 5.25, 6.75].every(mm => ewhy(envCheck([fz(1, mm)])) === 'unconfirmed_z') && ewhy(envCheck([fz(2, 4.5)])) === 'unconfirmed_z', [3.75, 5.25, 6.75].map(mm => ewhy(envCheck([fz(1, mm)]))).join());
+  report('... and the window\'s z_max, not the larger window bottom, is the limit of what the confirm covers (z_max 6.50 allows 6.25)',
+    ewhy(envCheck([fz(1, 6.25)], FB.envelope)) === null && ewhy(envCheck([fz(1, 6.75)], FB.envelope)) === 'unconfirmed_z');
+  report('... a lamp the confirm did not list, and an R turn, are refused too', ewhy(envCheck([{ op: 'light', cam: 'upper', state: 1 }])) === 'unconfirmed_light' && ewhy(envCheck([{ op: 'r', nozzle: 1, steps: 100 }])) === 'unconfirmed_r');
+  // ---- round 2: the clock, the grid, the carried state and the tolerances, at their edges. Times are ms and depths mm, all worked out from the model:
+  // a Z owes 300 + 100 per mm it moves, counted from the moment it was sent; the raises (nozzle 2 from 6.00 mm, nozzle 3 from 4.00 mm) are sent together at T = 0
+  // and owe 300 + 600 = 900; the first Z of nozzle 1 (6.00 to 4.00 mm, 2 mm) owes 300 + 200 = 500. One millisecond of slack is allowed. ----
+  const timed = (w1, w2) => [{ op: 'light', cam: 'lower', state: 1 }, fz(2, 0), fz(3, 0), { op: 'wait', ms: w1 }, fz(1, 4.0), { op: 'wait', ms: w2 }, fmeas(1, 'scan', 4.0)];
+  const det = r => (r ? r.detail : null);
+  report('the raises owe 900 ms: a first Z after 899 ms is taken (one millisecond of slack), after 898 it is refused AT that Z (step 5) with the figures 898 of 900',
+    check(timed(899, 500)) === null && (d => d && d.why === 'focus_wait' && d.k === 5 && d.waited === 898 && d.owed === 900)(det(check(timed(898, 500)))), canon(check(timed(898, 500))));
+  report('the first Z (2 mm) owes 500 ms before its measure: 499 is taken, 498 is refused AT the measure (step 7) with 498 of 500',
+    check(timed(900, 499)) === null && (d => d && d.why === 'focus_wait' && d.k === 7 && d.waited === 498 && d.owed === 500)(det(check(timed(900, 498)))), canon(check(timed(900, 498))));
+  const nw0 = check(lampRaises.concat([fz(1, 4.0), fmeas(1, 'scan', 4.0)]));
+  report('a measure straight after its Z, with no wait between them, is refused as a wait not given (step 6, 0 of 500), not as a Z with no measure',
+    (d => d && d.why === 'focus_wait' && d.k === 6 && d.waited === 0 && d.owed === 500)(det(nw0)), canon(nw0));
+  // the clock of a raise starts when the raise is SENT: nozzle 2 sent at T = 100 owes until 100 + 300 + 600 = 1000, and 300 ms later (T = 400) the first Z has waited 300 of 900
+  const lateRaise = w => check([{ op: 'light', cam: 'lower', state: 1 }, { op: 'wait', ms: 100 }, fz(2, 0), { op: 'wait', ms: w }, fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'scan', 4.0)],
+    'f.raise = [2]; f.raiseMm = { 2: 6 }');
+  report('a raise sent after 100 ms owes until 1000: 899 ms after it the first Z is taken; 300 ms after it is refused with 300 of 900 (counted from the raise, not from the start)',
+    lateRaise(899) === null && (d => d && d.why === 'focus_wait' && d.k === 5 && d.waited === 300 && d.owed === 900)(det(lateRaise(300))), canon(lateRaise(300)));
+  // the end of the plan: the restore (a Z with no measure after it) from 5.00 to 6.00 owes 300 + 100 = 400
+  const RS = 'f.moves = 9; f.z = 5.0; f.lastScan = 5.0; f.deepest = 5.0';
+  const rest = w => check([fz(1, 6.0), { op: 'wait', ms: w }], RS);
+  report('a plan that ends on the restore (5.00 to 6.00 owes 400 ms) is taken with 399 ms after it and refused with 398, at its LAST step (step 2), with 398 of 400',
+    rest(399) === null && (d => d && d.why === 'focus_wait' && d.k === 2 && d.waited === 398 && d.owed === 400)(det(rest(398))), canon(rest(398)));
+  // the Z grid: a depth must be a whole number of pulses (0.01 mm) up to the 0.1 um the plan is rounded to, which is 0.005 of a pulse
+  const grid = mm => check(lampRaises.concat([fz(1, mm), { op: 'wait', ms: 500 }, fmeas(1, 'scan', 4.0)]));
+  const g6 = grid(4.00006);
+  report('the Z grid: 4.00004 mm (0.004 of a pulse off) is taken, 4.00006 mm (0.006 of a pulse) is refused at the Z (step 5) as off the grid, with the depth and the scale',
+    grid(4.00004) === null && (d => d && d.why === 'focus_z_grid' && d.k === 5 && d.mm === 4.00006 && d.ppm === 100)(det(g6)), canon(g6));
+  report('... and the slack is the whole half of the 0.1 um rounding: 4.00005 mm (0.005 of a pulse) is still taken', grid(4.00005) === null, canon(grid(4.00005)));
+  // a measure that comes early is refused AT the measure even when nothing after it is short (the end-of-plan check alone would not name it)
+  const tailWait = check(timed(900, 498).concat([{ op: 'wait', ms: 5000 }]));
+  report('a measure 2 ms short (498 of 500) with 5 s of waiting after it is refused at the measure (step 7), not let through to the end of the plan',
+    (d => d && d.why === 'focus_wait' && d.k === 7 && d.waited === 498 && d.owed === 500)(det(tailWait)), canon(tailWait));
+  // the measure's own depth is compared with the depth sent, to the 0.1 um (and the float arithmetic of the difference must not tip it over)
+  const mz = z => check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'scan', z)]));
+  const mz2 = mz(4.00011);
+  report('a measure stamped 0.0001 mm off the depth sent (either way) is the same depth; 0.00011 mm off is refused (step 7) with both depths',
+    mz(4.0001) === null && mz(3.9999) === null && (d => d && d.why === 'focus_measure_z' && d.k === 7 && d.got === 4.00011 && d.want === 4)(det(mz2)), canon(mz2));
+  // a measure needs a Z of its own right before it
+  const m0 = check([fmeas(1, 'scan', 4.0)], 'f.moves = 1; f.z = 4.0');
+  const m2 = check(lampRaises.concat(first, [fmeas(1, 'scan', 4.0)]));
+  report('a measure with no Z before it in the plan is refused (step 1), and so is a second measure after one Z (step 8): each depth is measured once',
+    (d => d && d.why === 'focus_measure' && d.k === 1)(det(m0)) && (d => d && d.why === 'focus_measure' && d.k === 8)(det(m2)), `${canon(m0)} ${canon(m2)}`);
+  // an estimate at the top of the window (the only depth scanned was the top) is a legal estimate: the lower bound of the estimate is the top
+  const topEst = lampRaises.concat(first, [fz(1, 4.0), { op: 'wait', ms: 300 }, fmeas(1, 'verify', 4.0)]);
+  report('an estimate at the top of the window (4.00, after only 4.00 was scanned; no movement, so it owes 300 ms) is accepted', check(topEst) === null, canon(check(topEst)));
+  // the deepest depth carried never moves back up when a shallower one is scanned (state a re-plan can be in: deepest 5.00 known, nothing scanned in this plan yet)
+  const deep = check([fz(1, 4.0), { op: 'wait', ms: 350 }, fmeas(1, 'scan', 4.0), fz(1, 5.0), { op: 'wait', ms: 400 }, fmeas(1, 'verify', 5.0)],
+    'f.moves = 3; f.z = 4.5; f.lastScan = null; f.deepest = 5.0');
+  report('the deepest depth is the largest ever scanned: with 5.00 known, scanning 4.00 does not lower it, so an estimate at 5.00 after it is still allowed', deep === null, canon(deep));
+  // the budget on its own, with the numbers worked out: a plan of 3 Z for nozzle 1 and 1 for nozzle 2
+  const budget = (moves, max, steps, from) => h.page(`(() => { const f = vcalFocusInit({ nozzle: 1 }); f.moves = ${moves}; f.maxMoves = ${max}; return vcalFocusBudget(f, ${JSON.stringify(steps)}, ${from}); })()`);
+  const bs = [fz(1, 4.0), fz(2, 0), fmeas(1, 'scan', 4.0), fz(1, 4.25), { op: 'wait', ms: 5 }, fz(1, 4.5)];
+  const b1 = budget(2, 4, bs, 0), b2 = budget(2, 2, bs, 5), b0 = budget(0, 2, bs, 0);
+  report('the move budget counts the focused nozzle\'s Z only and only from the step given: 2 sent + 3 in the plan = 5 against 4 is refused with exactly those figures, against 5 it is taken; from step 1 it is 2 + 2 = 4 (taken against 4); from step 5 it is 3 (2 against 3 is refused with 3 of 2)',
+    b1 && b1.reason === 'focus_move_budget' && b1.detail.moves === 5 && b1.detail.max === 4 && budget(2, 5, bs, 0) === null && budget(2, 4, bs, 1) === null && budget(2, 4, bs, 3) === null
+    && budget(2, 3, bs, 5) === null && b2 && b2.detail.moves === 3 && b2.detail.max === 2 && b0 && b0.detail.moves === 3, canon([b1, b2, b0]));
+  const isR = (steps, j) => h.page(`vcalFocusIsRestore(${JSON.stringify(steps)}, ${j})`);
+  const wt = { op: 'wait', ms: 5 };
+  report('vcalFocusIsRestore: a Z is the restore when the next op after the waits is not a measure (or there is none); a measure straight after it, or after waits, means a scan or estimate Z',
+    isR([fz(1, 6)], 0) === true && isR([fz(1, 6), wt], 0) === true && isR([fz(1, 4), fmeas(1, 'scan', 4)], 0) === false && isR([fz(1, 4), wt, wt, fmeas(1, 'scan', 4)], 0) === false
+    && isR([fz(1, 4), wt, fz(1, 6)], 0) === true && isR([fz(1, 4), fmeas(1, 'scan', 4), fz(1, 6), wt], 2) === true && isR([fz(1, 4), fmeas(1, 'scan', 4), fz(1, 6), wt], 0) === false);
+  // the envelope the confirm covered, to the 0.1 um: a Z 0.05 um above the top is the top; 0.2 um above it is not
+  report('the confirmed envelope has the 0.1 um of the plan\'s rounding at the top: 3.99995 is inside, 3.9998 is an unconfirmed Z',
+    ewhy(envCheck([fz(1, 3.99995)])) === null && ewhy(envCheck([fz(1, 3.9998)])) === 'unconfirmed_z', `${ewhy(envCheck([fz(1, 3.99995)]))} ${ewhy(envCheck([fz(1, 3.9998)]))}`);
+  // ---- round 3: the first move must be UP. With the hand-set depth at 0.25 mm and the window [-0.25, 0.5] the top (0.25 mm, one step under home) IS the
+  // hand-set depth; the service's window check accepts that window and the page's setup does too (above), so only the plan checker can refuse a "first move up" that
+  // does not move up. The same plan from 0.26 mm is up by one pulse and is taken. ----
+  const lowFirst = (z1, mm) => {
+    const rel = [-0.25, 0.5], zr = z1 / 100, top = Math.max(zr + rel[0], 0.25), bottom = zr + rel[1];
+    const env = { z_max: [{ nozzle: 1, mm: bottom }], focus: { nozzle: 1, z_ref_mm: zr, window_rel_mm: rel, window_abs_mm: [top, bottom], step_mm: 0.25, max_depths: 1 + Math.floor((bottom - top) / 0.25 + 1e-6), max_z_moves: 5 } };
+    const s2 = clone(st); s2.z_heights.z_1 = z1;
+    return h.page(`(() => { const st = ${JSON.stringify(s2)}; const f = vcalFocusInit({ nozzle: 1, window_mm: [-0.25, 0.5] }); vcalFocusStart(f, st);
+      const e = vcalFocusSetup(f, ${JSON.stringify(env)}, st); if (e) return { setup: e };
+      return vcalFocusPlanCheck(${JSON.stringify(num(lampRaises.concat([fz(1, mm), { op: 'wait', ms: 305 }, fmeas(1, 'scan', mm)])))}, 0, st, f); })()`);
+  };
+  const up25 = lowFirst(25, 0.25), up26 = lowFirst(26, 0.25);
+  report('a first move to the top of the window when that top is the depth the nozzle is already at (0.25 mm) is not "up": refused at the Z (step 5) as the first move, with the figures (to 0.25, top 0.25, hand-set 0.25)',
+    up25 !== null && !up25.setup && (d => d && d.why === 'focus_first_up' && d.k === 5 && d.mm === 0.25 && d.top === 0.25 && d.z_ref === 0.25)(det(up25)), canon(up25));
+  report('... and the same first move from 0.26 mm (one pulse up) is taken', up26 === null, canon(up26));
+}
+
+// ---------------- what the confirm says when there is nobody to raise, nozzles of unknown height, the verify and the saturation in the live line ----------------
+{
+  const { h } = focusRig({ status: FOCUS_STATUS({ z: { z_2: 0, z_3: 0 } }), sess: { raise: [] } });
+  const r = await h.run('vcalFocus()');
+  const ct = h.confirms[0] || '';
+  report('confirm with no other nozzle down: it says so and that no other nozzle moves; no list of raised nozzles', r === true && ct.includes('طبق فرمان‌ها هیچ نازل دیگری پایین نیست و Z نازل دیگری حرکت نمی‌کند') && !ct.includes('اول بالا برده می‌شوند'), ct.slice(0, 500));
+  const u = focusRig({ status: Object.assign(FOCUS_STATUS(), { z_unhomed: [4, 5] }) });
+  await u.h.run('vcalFocus()');
+  const cu = u.h.confirms[0] || '';
+  report('confirm with nozzles 4 and 5 not homed at the last head reset: it warns that their height is unknown, by number, and that the program cannot raise them',
+    cu.includes('⚠ ارتفاع نازل‌های ۴، ۵ معلوم نیست') && cu.includes('برنامه نمی‌تواند بالایشان ببرد') && cu.includes('پیش از تأیید با چشم ببینید'), cu.slice(0, 600));
+  const ok = focusRig();
+  await ok.h.run('vcalFocus()');
+  const c1 = ok.h.confirms[0] || '';
+  report('confirm: the limit below the hand-set depth is the constant (1.0 mm), and nozzles of unknown height are not warned about when all are homed',
+    c1.includes('فرمانی عمیق‌تر از ۱٫۰ mm زیر عمق شما فرستاده نمی‌شود') && !c1.includes('ارتفاع نازل‌های') && !c1.includes('⚠ ارتفاع'), c1.slice(0, 400));
+}
+{
+  const h = harness();
+  const live = x => plain(h.page(`vcalFocusLiveFa(${JSON.stringify(x)})`));
+  const base = { stage: 'scan', nozzle: 1, z_mm: 4.5, score: 1e-4, depth_k: 3, depth_max: 11, best_mm: 4.5 };
+  report('live line: a verify sample reads as the check at the estimate; a scan sample as the search', live(Object.assign({}, base, { stage: 'verify' })).startsWith('بازبینی در عمق برآورد') && live(base).startsWith('جستجوی فوکوس'));
+  report('live line: saturation is warned about from 1 % (2.5 % is shown as ۲٫۵٪; 1 % warns; 0.5 % does not)', live(Object.assign({}, base, { sat: 0.025 })).includes('⚠ ۲٫۵٪ پیکسل‌ها اشباع‌اند')
+    && live(Object.assign({}, base, { sat: 0.01 })).includes('⚠ ۱٫۰٪') && !live(Object.assign({}, base, { sat: 0.005 })).includes('اشباع') && !live(base).includes('اشباع'));
+  report('live line: the depth is marked as a command, the count of depths, the best so far and the falls are there when given and absent when not',
+    live(base).includes('روی عمق ۴٫۵۰ mm (فرمان)') && live(base).includes('عمق ۳ از حداکثر ۱۱') && live(base).includes('بهترین تا حالا در ۴٫۵۰ mm') && !live(base).includes('افت') && live(Object.assign({}, base, { falls: 2 })).includes('افت پشت‌سرهم ۲')
+    && !live({ stage: 'scan', nozzle: 1, z_mm: 4.5, score: 1e-4 }).includes('از حداکثر') && !live({ stage: 'scan', nozzle: 1, z_mm: 4.5, score: 1e-4 }).includes('بهترین'));
+  // vcalFocusSample, on its own
+  const run = h.page(`(() => { const f = vcalFocusInit({ nozzle: 1 }); const run = { focus: f }; const out = [];
+    f.z = 5.0; out.push(vcalFocusSample(run, { stage: 'scan' }, 3, { nozzle: 1, z_mm: 5.0, score: 1e-4 }));
+    f.z = 4.5; out.push(vcalFocusSample(run, { stage: 'scan' }, 4, { nozzle: 1, z_mm: 4.5, score: 2e-4 }));
+    f.z = 4.75; out.push(vcalFocusSample(run, { stage: 'verify' }, 5, { nozzle: 1, z_mm: 4.75, score: 3e-4 }));
+    return { out, deepest: f.deepest, lastScan: f.lastScan, verified: f.verified, pts: f.points }; })()`);
+  report('vcalFocusSample: the deepest depth is the deepest, not the latest (5.00 after 4.50), the last scan depth is the latest, an estimate sample is marked verified, and each score is filed under the depth sent',
+    run.out.every(x => x === null) && run.deepest === 5 && run.lastScan === 4.5 && run.verified === true && canon(run.pts) === canon([{ stage: 'scan', z: 5, score: 1e-4 }, { stage: 'scan', z: 4.5, score: 2e-4 }, { stage: 'verify', z: 4.75, score: 3e-4 }]), canon(run));
+  const run2 = h.page(`(() => { const f = vcalFocusInit({ nozzle: 1 }); f.z = 5.0; const run = { focus: f };
+    const a = vcalFocusSample(run, { stage: 'scan' }, 3, { nozzle: 1, z_mm: 5.0005, score: 1e-4 });
+    const b = vcalFocusSample(run, { stage: 'scan' }, 3, { nozzle: 1, z_mm: 5.0 + 0.00005, score: 1e-4 });
+    const c = vcalFocusSample(run, { stage: 'scan' }, 3, { nozzle: 1, score: 1e-4 });
+    return { a: a && a.detail.why, b, c, n: f.points.length }; })()`);
+  report('vcalFocusSample: a depth the service reports 0.0005 mm off the one sent is refused, 0.00005 mm off is taken, and one it does not report is taken (the score is the page\'s own depth)',
+    run2.a === 'focus_live_z' && run2.b === null && run2.c === null && run2.n === 2, canon(run2));
+}
+{
+  // the list of nozzles, when the heads never homed: the list of nozzles that missed their sensor is no list of anything
+  const h = harness({ status: Object.assign(FOCUS_STATUS(), { z_homed: false, z_unhomed: [2] }) });
+  h.page('vcalFocusRender()');
+  const sel = h.out('vcalFocusNoz');
+  report('the nozzle list when the heads never homed: no nozzle is marked as "missed its sensor" (the list means nothing before a head reset)', (sel.match(/<option value="\d+">/g) || []).length >= 1 && !sel.includes('ریست هد بالا رفتنش را ندید'), sel);
+}
+
+// ---------------- round 2: the small functions of block 2-a on their own, with every expectation worked out by hand from the code's arithmetic ----------------
+{
+  const h = harness({ status: FOCUS_STATUS() });
+  const full = clone(h.status);
+  const withZ = (o, extra = {}) => Object.assign(clone(full), extra, { z_heights: Object.assign(clone(full.z_heights), o) });
+  // a function under test that throws is a failed check (not the end of the whole file, which would hide every test after it)
+  const safe = fn => { try { return fn(); } catch (e) { return { threw: String(e && e.message) }; } };
+  const start = (nozzle, st, st2) => safe(() => h.page(`(() => { const f = vcalFocusInit({ nozzle: ${nozzle} }); vcalFocusStart(f, ${JSON.stringify(st)});${st2 ? ` vcalFocusStart(f, ${JSON.stringify(st2)});` : ''}
+    return { ppm: f.ppm, z0: f.z0, z: f.z, raise: f.raise, raiseMm: f.raiseMm }; })()`));
+  // vcalFocusStart: z_1 = 600, z_2 = 600, z_3 = 400 steps at 100 per mm, the other five at 0
+  const a = start(1, full);
+  report('start, nozzle 1: Z scale 100, hand-set depth 6 (600 steps), the depth last sent is that depth; nozzles 2 (6 mm) and 3 (4 mm) are the ones to raise',
+    canon(a) === canon({ ppm: 100, z0: 6, z: 6, raise: [2, 3], raiseMm: { 2: 6, 3: 4 } }), canon(a));
+  const b = start(2, full);
+  report('... for nozzle 2 the first nozzle (6 mm) is raised too: the list does not start at 2', canon(b) === canon({ ppm: 100, z0: 6, z: 6, raise: [1, 3], raiseMm: { 1: 6, 3: 4 } }), canon(b));
+  const c = start(1, withZ({ z_8: 250, z_4: 50 }));
+  report('... the last of the 8 fitted nozzles (2.5 mm) and a nozzle only half a millimetre down (0.5 mm) are raised as well', canon(c.raise) === canon([2, 3, 4, 8]) && c.raiseMm[8] === 2.5 && c.raiseMm[4] === 0.5, canon(c));
+  const d = start(1, withZ({ z_0: 300, z_9: 300 }));
+  report('... a z_0 or a z_9 in the status is no nozzle (8 are fitted): neither is raised', canon(d.raise) === canon([2, 3]), canon(d));
+  const e = start(1, full, withZ({ z_2: 0 }));
+  report('... called again with a later status it starts over: nozzle 2 is up now, so only nozzle 3 is raised, and nothing of the first call is left over', canon(e.raise) === canon([3]) && canon(e.raiseMm) === canon({ 3: 4 }), canon(e));
+  const g = start(1, withZ({ z_1: 6, z_2: 0, z_3: 0 }, { z_cfg: { z_pulses_per_mm: 1, nozzle_count: 8 } }));
+  report('... a Z scale of 1 pulse per mm is a scale (depth 6 mm); it is 0, negative or missing that is none', g.ppm === 1 && g.z0 === 6, canon(g));
+  const u2 = start(1, withZ({}, { z_unhomed: [2] }));
+  report('... a nozzle the last head reset did not home is not raised (its height is not known): only 3', canon(u2.raise) === canon([3]), canon(u2));
+  for (const [name, st, exp] of [
+    ['no status at all', null, { ppm: null, z0: null, z: null, raise: [], raiseMm: {} }],
+    ['a status with a scale and no heights', { z_homed: true, z_cfg: { z_pulses_per_mm: 100 } }, { ppm: 100, z0: null, z: null, raise: [], raiseMm: {} }],
+    ['a head that is not homed', withZ({}, { z_homed: false }), { ppm: 100, z0: null, z: null, raise: [], raiseMm: {} }],
+    ['nozzle 1 listed as not homed', withZ({}, { z_unhomed: [1] }), { ppm: 100, z0: null, z: null, raise: [2, 3], raiseMm: { 2: 6, 3: 4 } }],
+    ['heights that are text', withZ({ z_1: '600' }), { ppm: 100, z0: null, z: null, raise: [2, 3], raiseMm: { 2: 6, 3: 4 } }],
+  ]) {
+    const r = start(1, st);
+    report(`start with ${name}: nothing is invented (no hand-set depth where there is no belief; the same for the nozzles to raise)`, canon(r) === canon(exp), canon(r));
+  }
+  // vcalFocusInit
+  const init = arg => safe(() => h.page(`(() => { const f = vcalFocusInit(${arg}); return { nozzle: f.nozzle === undefined ? 'u' : f.nozzle, rel: f.rel, step: f.step, moves: f.moves, points: f.points, raise: f.raise, restored: f.restored, verified: f.verified, sending: f.sending }; })()`));
+  const base = { rel: [-2, 0.5], step: 0.25, moves: 0, points: [], raise: [], restored: false, verified: false, sending: null };
+  report('init: with no parameters, text, or null it is the default window (2 mm up, 0.5 mm down) and no nozzle; with a window and a nozzle it is theirs',
+    ['null', 'undefined', '"abc"', '{ window_mm: "x" }'].every(x => canon(init(x)) === canon(Object.assign({ nozzle: 'u' }, base))) && canon(init('{ nozzle: 3, window_mm: [-1, 0.25] }')) === canon(Object.assign({}, base, { nozzle: 3, rel: [-1, 0.25] })),
+    canon(init('null')));
+  report('... and the window is a copy: changing one run\'s window leaves the default alone', h.page('(() => { const a = vcalFocusInit({}); a.rel[0] = 99; return [vcalFocusInit({}).rel[0], VCAL_FOCUS_WINDOW_MM[0]]; })()').join() === '-2,-2');
+  // vcalPick / vcalFocusFig / vcalFocusWhere on values that are not what they should be
+  const pick = (d, keys) => h.page(`vcalPick(${d}, ${JSON.stringify(keys)})`);
+  report('vcalPick: the first key that holds a finite number, 0 included; null, text, numbers and arrays of numbers give null (a string has a .length that is not a figure of the detail)',
+    pick('null', ['a']) === null && pick('undefined', ['a']) === null && pick('5', ['a']) === null && pick('"str"', ['length']) === null && pick('{ a: "x", b: 3, c: 4 }', ['a', 'b', 'c']) === 3
+    && pick('{ a: 0 }', ['a']) === 0 && pick('{ a: NaN, b: Infinity }', ['a', 'b']) === null && pick('{ a: 1 }', []) === null && pick('{ b: 2 }', ['a']) === null);
+  const drift = r => h.page(`vcalFocusFig({ result: ${r} }).drift`);
+  report('vcalFocusFig: the brightness trend is the service\'s figure and nothing else - means of 12 and 10 (a max-min spread of 0.18) give none, a figure of 0 is 0 - so the page never holds a number up against a limit it was not computed for',
+    drift('{ mean_drift_rel: 0.07, means: [100, 120] }') === 0.07 && drift('{ means: [10, 12] }') === null && drift('{ mean_drift_rel: 0, means: [10, 12] }') === 0
+    && drift('{ means: [0, 10] }') === null && drift('{}') === null && drift('{ means: [] }') === null);
+  report('vcalFocusWhere: no run, or one that is not an object, gives no sentence at all (never a sentence about nozzle «نامعلوم»)', h.page('vcalFocusWhere(null)') === '' && h.page('vcalFocusWhere("abc")') === '' && h.page('vcalFocusWhere(5)') === '' && h.page('vcalFocusWhere(undefined)') === '');
+  // vcalFocusSample: the bookkeeping of one sample
+  const smp = (live, op = { stage: 'scan' }, state = '') => h.page(`(() => { const f = vcalFocusInit({ nozzle: 1 }); f.z = 4.5; ${state}; const run = { focus: f };
+    const r = vcalFocusSample(run, ${JSON.stringify(op)}, 7, ${JSON.stringify(live)}); return { r, points: f.points, lastScan: f.lastScan, deepest: f.deepest, verified: f.verified }; })()`);
+  const sn = smp({ nozzle: 2, z_mm: 4.5, score: 1e-4 });
+  report('a sample of another nozzle (2 where 1 is focused) is refused at step 8 with both numbers, and is not filed',
+    sn.r && sn.r.reason === 'bad_plan' && canon(sn.r.detail) === canon({ k: 8, why: 'focus_live_nozzle', got: 2, want: 1 }) && sn.points.length === 0, canon(sn));
+  const sz = smp({ nozzle: 1, z_mm: 4.6, score: 1e-4 });
+  report('a sample the service took at 4.60 when this page sent the nozzle to 4.50 is refused at step 8 with both depths, and is not filed',
+    sz.r && canon(sz.r.detail) === canon({ k: 8, why: 'focus_live_z', got: 4.6, want: 4.5 }) && sz.points.length === 0, canon(sz));
+  const sok = smp({ nozzle: 1, z_mm: 4.5001, score: 2e-4 });
+  report('a sample 0.0001 mm off the depth sent is the same depth: it is filed under the depth SENT (4.50) as a scan point; the last scan and the deepest become 4.50',
+    sok.r === null && canon(sok.points) === canon([{ stage: 'scan', z: 4.5, score: 2e-4 }]) && sok.lastScan === 4.5 && sok.deepest === 4.5 && sok.verified === false, canon(sok));
+  report('... 0.0002 mm off is not', (x => x.r && x.r.detail.why === 'focus_live_z')(smp({ nozzle: 1, z_mm: 4.5002, score: 2e-4 })));
+  const sd = smp({ score: 3e-4 }, { stage: 'scan' }, 'f.deepest = 5.0; f.lastScan = 4.25');
+  report('a sample that names no nozzle and no depth is taken as the page\'s own; the deepest scanned stays 5.00 (it never moves up to a shallower sample), the last scan is 4.50',
+    sd.r === null && sd.deepest === 5 && sd.lastScan === 4.5, canon(sd));
+  const sv = smp({ score: 3e-4 }, { stage: 'verify' });
+  report('a verify sample is filed as the verify point, marks the estimate as measured, and does not touch the last scan or the deepest', sv.r === null && canon(sv.points) === canon([{ stage: 'verify', z: 4.5, score: 3e-4 }]) && sv.verified === true && sv.lastScan === null && sv.deepest === null, canon(sv));
+  const sx = smp({ score: 'x' }, { stage: 'tip' });
+  report('a stage that is neither is filed as a scan; a score that is text is filed as no score (null), never as a number', sx.r === null && canon(sx.points) === canon([{ stage: 'scan', z: 4.5, score: null }]), canon(sx));
+  const snz = smp({ nozzle: 1, z_mm: 9, score: 1e-4 }, { stage: 'scan' }, 'f.z = null');
+  report('with no depth sent yet (the page has no belief to compare with) a depth in the sample is not judged', snz.r === null, canon(snz));
+}
+
+// ---------------- round 2: the score-versus-depth curve, drawn exactly (a figure moved by one pixel, a label or a ring in the wrong place fails here) ----------------
+{
+  const h = harness();
+  const svg = arg => { try { return h.page(`vcalFocusCurveSvg(${arg})`); } catch (e) { return 'threw: ' + String(e && e.message); } };
+  // The frame: 320 x 150, plot area x 36 to 310 (274 wide), y 12 to 122 (110 high). A depth z maps to x = 36 + (z - lo) / (hi - lo) x 274; a score v to
+  // y = 12 + (1 - v / yTop) x 110 with yTop = 1.1 x the largest score (1 when there is none); one decimal.
+  const HEAD = '<svg viewBox="0 0 320 150" width="100%" style="max-width:320px;direction:ltr" role="img" aria-label="امتیاز تیزی بر حسب عمق نازل">';
+  const RECT = '<rect x="36" y="12" width="274" height="110" style="fill:var(--accent-soft);stroke:var(--hair)"/>';
+  const T = (x, y, txt, anchor) => `<text x="${x}" y="${y}" font-size="10" text-anchor="${anchor}" style="fill:var(--dim)">${txt}</text>`;
+  const LINE = (x, dash, tok) => `<line x1="${x}" y1="12" x2="${x}" y2="122" stroke-dasharray="${dash}" style="stroke:var(--${tok})"/>`;
+  const DOT = (x, y) => `<circle cx="${x}" cy="${y}" r="2.5" style="fill:var(--accent)"/>`;
+  const RING = (x, y) => `<circle cx="${x}" cy="${y}" r="6" style="fill:none;stroke:var(--ok);stroke-width:1.5"/>`;
+  const VER = (x, y) => `<circle cx="${x}" cy="${y}" r="4" style="fill:none;stroke:var(--warn);stroke-width:1.5"/>`;
+  const CAP = T(173, 148, 'عمق (mm)، به سمت راست پایین‌تر', 'middle');
+  const ZERO = T(33, 122, '۰', 'end');
+  const POLY = pts => `<polyline points="${pts}" style="fill:none;stroke:var(--accent);stroke-width:1.5"/>`;
+  // scores 1, 3, 2 (x1e-4) at 4, 5, 6 mm, an estimate point 2.5 at 5, window 4 to 6, hand-set depth 6, estimate 5: yTop = 3.3e-4;
+  // y(1) = 12 + (1 - 1/3.3) x 110 = 88.67, y(3) = 12 + (1 - 3/3.3) x 110 = 22.0, y(2) = 55.33, y(2.5) = 38.67
+  const main = svg('{ pts: [{ stage: "scan", z: 4, score: 1e-4 }, { stage: "scan", z: 5, score: 3e-4 }, { stage: "scan", z: 6, score: 2e-4 }, { stage: "verify", z: 5, score: 2.5e-4 }], top: 4, bottom: 6, zRef: 6, peak: 5 }');
+  const mainWant = HEAD + RECT + LINE('310.0', '1 3', 'dim') + LINE('173.0', '4 3', 'ok') + POLY('36.0,88.7 173.0,22.0 310.0,55.3') + DOT('36.0', '88.7') + DOT('173.0', '22.0') + DOT('310.0', '55.3')
+    + RING('173.0', '22.0') + VER('173.0', '38.7') + T(36, 136, '۴٫۰۰', 'start') + T(310, 136, '۶٫۰۰', 'end') + CAP + T(33, 20, '۳٫۳۰', 'end') + ZERO + '</svg>';
+  report('curve, exact: three scan points, an estimate point, the dotted hand-set depth (x 310.0), the dashed estimate (x 173.0), the line through the scan points only, a ring on the best, a smaller ring on the estimate, and the labels',
+    main === mainWant, main === mainWant ? '' : `\n${main}\n${mainWant}`);
+  // no points, no window: 0 to 1 mm, score axis 0 to 1 (x10000 = 10000)
+  const none = svg('{ pts: [] }');
+  report('curve, exact: no points and no window draws the frame, 0.00 and 1.00 mm, a score axis topped at ۱۰۰۰۰, and says there is no sample in the middle (x 173, y 67)',
+    none === HEAD + RECT + T(36, 136, '۰٫۰۰', 'start') + T(310, 136, '۱٫۰۰', 'end') + CAP + T(33, 20, '۱۰۰۰۰', 'end') + ZERO + T(173, 67, 'هنوز نمونه‌ای نیست', 'middle') + '</svg>', none.slice(0, 400));
+  report('curve, exact: points that are null, text or a number draw the same empty frame as no points', [svg('{ pts: null }'), svg('{ pts: "abc" }'), svg('{ pts: 5 }'), svg('{}')].every(x => x === none));
+  // one point, no window: the window is made 1 mm wide around it (4.5 to 5.5); yTop = 2.2e-4, y(2) = 12 + (1 - 2/2.2) x 110 = 22.0
+  const one = svg('{ pts: [{ z: 5, score: 2e-4 }] }');
+  report('curve, exact: one point and no window: the point sits in the middle (x 173.0), the window is made 4.50 to 5.50, no line, the ring is on it, the score axis tops at ۲٫۲۰',
+    one === HEAD + RECT + DOT('173.0', '22.0') + RING('173.0', '22.0') + T(36, 136, '۴٫۵۰', 'start') + T(310, 136, '۵٫۵۰', 'end') + CAP + T(33, 20, '۲٫۲۰', 'end') + ZERO + '</svg>', one.slice(0, 500));
+  // a window that is unusable falls back to the points\' own range, however it is unusable: one end missing, upside down, or no width
+  const two = '[{ z: 4, score: 1e-4 }, { z: 6, score: 3e-4 }]';
+  const fb = ['top: null, bottom: 6', 'top: 4, bottom: null', 'top: 6, bottom: 4', 'top: 5, bottom: 5'].map(w => svg(`{ pts: ${two}, ${w} }`));
+  report('curve: a window missing an end, upside down, or without width is replaced by the points\' own range (4.00 to 6.00 here), not drawn from nothing',
+    fb.every(s => s.includes(T(36, 136, '۴٫۰۰', 'start')) && s.includes(T(310, 136, '۶٫۰۰', 'end')) && s.includes(DOT('36.0', '88.7')) && s.includes(DOT('310.0', '22.0'))), fb.map(s => s.slice(0, 40)).join('|'));
+  // depths outside the window are held to its frame; a score under 0 sits on the base line (y 122.0)
+  const clamp = svg('{ pts: [{ z: 3, score: 1e-4 }, { z: 7, score: 2e-4 }, { z: 5, score: -1e-5 }], top: 4, bottom: 6 }');
+  // sorted by depth: 3 (x 36.0, y 72.0), 5 (x 173.0, y 122.0), 7 (x 310.0, y 22.0); yTop = 2.2e-4, y(1) = 12 + (1 - 1/2.2) x 110 = 72.0
+  report('curve, exact: depths 3 and 7 outside the window 4 to 6 are drawn on its left and right edge, a negative score on the base line, and the line goes through them in order of depth',
+    clamp.includes(POLY('36.0,72.0 173.0,122.0 310.0,22.0')) && clamp.includes(DOT('36.0', '72.0')) && clamp.includes(DOT('173.0', '122.0')) && clamp.includes(DOT('310.0', '22.0')) && clamp.includes(RING('310.0', '22.0')), clamp.slice(0, 500));
+  const tie = svg('{ pts: [{ z: 5, score: 3e-4 }, { z: 4, score: 3e-4 }], top: 4, bottom: 6 }');
+  report('curve: two points with the same best score: the ring is on the shallower one (x 36.0), not the last', tie.includes(RING('36.0', '22.0')) && !tie.includes(RING('173.0', '22.0')), tie.slice(0, 300));
+  const edge = svg('{ pts: [{ z: 4, score: 1e-4 }, { z: 6, score: 2e-4 }], top: 4, bottom: 6, zRef: 4, peak: 6 }');
+  const out2 = svg('{ pts: [{ z: 4, score: 1e-4 }, { z: 6, score: 2e-4 }], top: 4, bottom: 6, zRef: 3.99, peak: 6.01 }');
+  report('curve: the hand-set depth and the estimate are drawn when exactly on the edge of the window (x 36.0 dotted, x 310.0 dashed) and not when 0.01 mm outside it',
+    edge.includes(LINE('36.0', '1 3', 'dim')) && edge.includes(LINE('310.0', '4 3', 'ok')) && !out2.includes('stroke-dasharray'), edge.slice(0, 300));
+  const edge2 = svg('{ pts: [{ z: 4, score: 1e-4 }, { z: 6, score: 2e-4 }], top: 4, bottom: 6, zRef: 6, peak: 4 }');
+  report('curve: the estimate exactly on the top edge of the window (x 36.0, dashed) is drawn as well, with the hand-set depth on the bottom edge (x 310.0, dotted)', edge2.includes(LINE('36.0', '4 3', 'ok')) && edge2.includes(LINE('310.0', '1 3', 'dim')), edge2.slice(0, 300));
+  const zeros = svg('{ pts: [{ z: 4, score: 0 }, { z: 5, score: 0 }], top: 4, bottom: 6 }');
+  report('curve, exact: scores of 0 put the dots on the base line (y 122.0) and the score axis tops at ۱۰۰۰۰ (yTop 1), not at 2 or at 0', zeros.includes(DOT('36.0', '122.0')) && zeros.includes(DOT('173.0', '122.0')) && zeros.includes(T(33, 20, '۱۰۰۰۰', 'end')), zeros.slice(0, 300));
+  const dots = s => (s.match(/r="2\.5"/g) || []).length;
+  report('curve: a scan point is r 2.5, the best a ring r 6, the estimate a ring r 4 - one of each, never more', dots(main) === 3 && (main.match(/r="6"/g) || []).length === 1 && (main.match(/r="4"/g) || []).length === 1);
+}
+
+// ---------------- round 2: the tiles and the finish ----------------
+{
+  const h = harness({ status: FOCUS_STATUS() });
+  const tile = (l, v) => `<div class="stat"><span class="fl">${l}</span><b class="fa">${v}</b></div>`;
+  const n = s => `<span class="num">${s}</span>`;
+  const show = (pts, extra, fin) => {
+    h.page(`(() => { const f = vcalFocusInit({ nozzle: 1 }); f.z = 4.5; f.top = 4; f.bottom = 6.5; f.zRef = 6; f.maxDepths = 11; f.maxMoves = 13; f.moves = 3; f.points = ${JSON.stringify(pts)}; ${extra};
+      vcalFocusShow({ focus: f, ui: VCAL_UI.focus }, ${fin}); })()`);
+    return h.out(FSTATS);
+  };
+  const P = [{ stage: 'scan', z: 4, score: 1e-4 }, { stage: 'scan', z: 4.25, score: 3e-4 }, { stage: 'scan', z: 4.5, score: 3e-4 }, { stage: 'scan', z: 4.75, score: 2e-4 }];
+  const T1 = tile('عمق فعلی (فرمان)', `${n('۴٫۵۰')} mm`);
+  const run4 = show(P, '', 'null');
+  report('tiles while running: the depth last sent (4.50), the last score (2.00, the fourth), the best (3.00 at 4.25 - the first of two equal bests), 4 depths of at most 11',
+    run4 === T1 + tile('آخرین امتیاز', n('۲٫۰۰')) + tile('بهترین تا حالا', `${n('۳٫۰۰')} در ${n('۴٫۲۵')} mm`) + tile('عمق‌های بررسی‌شده', `${n('۴')} از حداکثر ${n('۱۱')}`), run4);
+  // the curve of the same run: the window 4.00 to 6.50 (not the points' own range 4.00 to 4.75), the hand-set depth 6 dotted at x = 36 + 2 / 2.5 x 274 = 255.2
+  const curveNow = h.out(FCURVE);
+  report('the curve of the run so far is drawn on the confirmed window (labels 4.00 and 6.50) with the hand-set depth dotted at x 255.2',
+    curveNow.includes('>۶٫۵۰</text>') && curveNow.includes('x1="255.2" y1="12" x2="255.2" y2="122" stroke-dasharray="1 3"'), curveNow.slice(0, 200));
+  const noScore = show([{ stage: 'scan', z: 4, score: null }], '', 'null');
+  report('a point with no score is not a depth that was examined, nor the best: 0 depths, best «نامعلوم»',
+    noScore.includes(tile('بهترین تا حالا', 'نامعلوم')) && noScore.includes(tile('عمق‌های بررسی‌شده', `${n('۰')} از حداکثر ${n('۱۱')}`)), noScore);
+  const withVer = show(P.concat([{ stage: 'verify', z: 4.5, score: 9e-4 }]), '', 'null');
+  report('... the estimate point counts as the last score (9.00) but not as a depth or as the best', withVer === T1 + tile('آخرین امتیاز', n('۹٫۰۰')) + tile('بهترین تا حالا', `${n('۳٫۰۰')} در ${n('۴٫۲۵')} mm`) + tile('عمق‌های بررسی‌شده', `${n('۴')} از حداکثر ${n('۱۱')}`), withVer);
+  const empty = show([], 'f.maxDepths = null', 'null');
+  report('... nothing yet: last and best are «نامعلوم», 0 depths and no «از حداکثر» when the budget is not known',
+    empty === T1 + tile('آخرین امتیاز', 'نامعلوم') + tile('بهترین تا حالا', 'نامعلوم') + tile('عمق‌های بررسی‌شده', n('۰')), empty);
+  const fin = '{ result: { depths_mm: [4, 4.25], scores: [1e-4, 3e-4], peak_mm: 4.2, verify: { depth_mm: 4.2, score: 2.5e-4, need: 1e-4 }, mean_drift_rel: 0.0373, mean_jitter_rel: 0.12 } }';
+  const done = show(P, '', fin);
+  report('tiles at the end: the result\'s series replaces the points (2 depths, the best 3.00 at 4.25), and the estimate 4.20, the check 2.50 against 1.00, the brightness trend 3.7 % and jitter 12.0 %, 3 of 13 Z commands are added',
+    done === T1 + tile('آخرین امتیاز', n('۲٫۰۰')) + tile('بهترین تا حالا', `${n('۳٫۰۰')} در ${n('۴٫۲۵')} mm`) + tile('عمق‌های بررسی‌شده', `${n('۲')} از حداکثر ${n('۱۱')}`)
+      + tile('قله‌ی برآوردشده', `${n('۴٫۲۰')} mm`) + tile('بازبینی (امتیاز / حداقل)', `${n('۲٫۵۰')} / ${n('۱٫۰۰')}`) + tile('روند روشنایی', `${n('۳٫۷')}٪`) + tile('نوسان روشنایی', `${n('۱۲٫۰')}٪`) + tile('فرمان‌های Z', `${n('۳')} از ${n('۱۳')}`), done);
+  report('... a result with no jitter figure shows «نامعلوم» for it and still the trend', show(P, '', '{ result: { depths_mm: [4, 4.25], scores: [1e-4, 3e-4], peak_mm: 4.2, mean_drift_rel: 0.0373 } }').includes(tile('نوسان روشنایی', 'نامعلوم')));
+  const noRun = h.page(`(() => { try { vcalFocusShow({ focus: null, ui: VCAL_UI.focus }, null); vcalFocusShow({ focus: vcalFocusInit({}), ui: null }, null); vcalFocusShow({ focus: vcalFocusInit({}) }, null); return 'ok'; } catch (e) { return 'threw ' + e.message; } })()`);
+  report('vcalFocusShow with no run state, or no place to draw, does nothing and does not throw', noRun === 'ok', noRun);
+  // vcalEnvelope: the focus window is only for the focus kind with a window
+  const envHas = (kind, f) => { try { return h.page(`(() => { const st = ${JSON.stringify(clone(h.status))}; const e = vcalEnvelope([], [0, 0], ${JSON.stringify(FB.envelope)}, st, ${JSON.stringify(kind)}, ${f}); return 'focus' in e; })()`); } catch (e) { return 'threw: ' + String(e && e.message); } };
+  const stray = h.page(`(() => { const st = ${JSON.stringify(clone(h.status))}; const e = vcalEnvelope([{ op: 'light', cam: 'upper', state: 1 }], [0, 0], ${JSON.stringify(FB.envelope)}, st, 'plate', null);
+    const plain = vcalConfirmText('t', e, st); e.focus = { maxMoves: 7, nozzle: 1 }; return [plain, vcalConfirmText('t', e, st)]; })()`);
+  report('another kind\'s confirm says how many measures it has, and the focus wording («محدود است» by a Z budget) is only for the focus kind: a focus window found on an envelope of another kind changes nothing in it',
+    stray[0] === stray[1] && stray[0].includes('اندازه‌گیری با دوربین') && !stray[0].includes('فرمان Z بالا محدود است'), stray[0].slice(0, 300));
+  report('the envelope carries the focus window only for the focus kind WITH a window (a focus run without one, or another kind handed one, does not)', envHas('focus', 'null') === false && envHas('plate', '{ nozzle: 1, top: 4, bottom: 6, zMax: 6 }') === false && envHas('focus', '{ nozzle: 1, top: 4, bottom: 6, zMax: 6 }') === true);
+}
+
+// ---------------- round 2: the finish with figures the service gave oddly, the form's edges, the monitor ----------------
+{
+  const runFin = async finishMut => {
+    const { h, sess } = focusRig({ finishMut });
+    const r = await h.run('vcalFocus()');
+    return { h, sess, r, t: ftext(h), tiles: plain(h.out(FSTATS)) };
+  };
+  const drift = await runFin(a => { a.result.mean_drift_rel = 0.0373; return a; });
+  report('finish: a brightness trend of 0.0373 reads ۳٫۷٪ against the limit ۱۵٪ in the report line and in the tile', drift.r === true && drift.t.includes('روند روشنایی بین عمق‌ها ۳٫۷٪ (حد ۱۵٪)') && drift.tiles.includes('روند روشنایی۳٫۷٪'), drift.t.slice(-400));
+  const nores = await runFin(a => { a.result = null; return a; });
+  report('finish: an ok verdict whose result is null is NOT reported as ok (its own figures cannot confirm it): the inconsistent-answer end, no depth said, no page error, nothing made up',
+    nores.r === false && nores.h.errors.length === 0 && nores.t.includes('«قبول» گفت، ولی عددهای خودش آن را تأیید نمی‌کنند') && !nores.t.includes('پیدا شد') && !nores.t.includes('تیزترین عمق نازل ۱ پیدا') && noJunk(nores.t),
+    `${nores.r} ${nores.h.errors.map(e => e.message).join('|')} ${nores.t.slice(0, 300)}`);
+  const fail0 = await runFin(a => Object.assign(a, { ok: true, verdict: 'fail', reason: 'focus_flat', detail: {}, result: null }));
+  report('finish: a fail verdict whose result is null is reported as the failure with every figure «نامعلوم», no page error', fail0.r === false && fail0.h.errors.length === 0 && fail0.t.includes('ثابت ماند') && noJunk(fail0.t), `${fail0.r} ${fail0.t.slice(0, 300)}`);
+  const leftSame = await runFin(a => { a.result.left_at_mm += 0.0001; return a; });
+  const leftOff = await runFin(a => { a.result.left_at_mm += 0.0002; return a; });
+  report('finish: a left_at_mm 0.0001 mm from the depth this page sent (5.24) is the same depth; 0.0002 mm away is said (and this page\'s number is the one reported)',
+    leftSame.r === true && !leftSame.t.includes('می‌گوید نازل روی') && leftOff.r === true && leftOff.t.includes('می‌گوید نازل روی') && leftOff.t.includes('عدد این صفحه درست است'), leftOff.t.slice(-500));
+  const clean = await runFin(a => a);
+  report('finish: the progress line is gone when the report is shown (nothing says a step is still running)', clean.r === true && clean.h.page('VCAL.progress') === '', clean.h.page('VCAL.progress'));
+  report('finish, a clean run: 8 depths down to 5.75, 9 Z commands of at most 13 (1 up, 7 down, 1 back to the estimate), the check; no warning that the restore was not sent (the nozzle stays at the estimate on purpose)',
+    clean.t.includes('۸ عمق بررسی شد (تا ۵٫۷۵ mm)، ۹ فرمان Z از حداکثر ۱۳؛ بازبینی: امتیاز') && !clean.t.includes('فرمان برگرداندن نازل به عمق شما فرستاده نشد'), clean.t.slice(0, 700));
+  const failed = await (async () => { const { h } = focusRig({ sess: { stopFail: 'focus_peak_above_window', failAt: 4 } }); const r = await h.run('vcalFocus()'); return { r, t: ftext(h) }; })();
+  report('finish, a failed run: the reason with where the nozzle is, the depths examined and the Z count, WITHOUT the check and brightness part (that is for a success), and the restore was sent so there is no warning about it',
+    failed.r === false && failed.t.includes('عمق بررسی شد') && failed.t.includes('فرمان Z از حداکثر ۱۳') && !failed.t.includes('؛ بازبینی') && !failed.t.includes('تغییر روشنایی بین عمق‌ها') && !failed.t.includes('فرمان برگرداندن نازل به عمق شما فرستاده نشد'), failed.t.slice(0, 700));
+  report('finish, a failed run at 5.00: 5 depths examined down to 5.00 (the deepest this run reached, not the 5.75 of the fixture\'s success), 6 Z commands of 13 (1 up, 4 down, 1 back to the hand-set depth)',
+    failed.t.includes('۵ عمق بررسی شد (تا ۵٫۰۰ mm)، ۶ فرمان Z از حداکثر ۱۳.'), failed.t.slice(0, 900));
+  // the form
+  const formWith = (status, inputs) => { const { h } = focusRig({ status, h: { inputs: inputs || {} } }); h.page('vcalFocusRender()'); return h; };
+  const prm = (h, v) => { h.els.get('vcalFocusNoz').value = v; return h.page('vcalFocusParams()'); };
+  const h3 = formWith(Object.assign(FOCUS_STATUS(), { nozzle_count: 3 }));
+  const okN = ['1', '3'].map(v => prm(h3, v)), badN = ['0', '4', '-1', '2.5', '', 'abc'].map(v => [v, prm(h3, v)]);
+  report('form: of 3 fitted nozzles 1 and 3 are taken, and 0, 4, -1, 2.5, nothing and text are refused with the range 1 to 3',
+    okN.every((p, i) => p.params && p.params.nozzle === [1, 3][i]) && badN.every(([v, p]) => p.params === undefined && p.bad && p.bad.min === 1 && p.bad.max === 3), canon([okN, badN]));
+  const zw = v => { const h = formWith(FOCUS_STATUS(), { vcalZMsPerMm: v }); return h.page('vcalFocusParams()'); };
+  report('form: a Z wait of 100 and of 2000 ms per mm is taken (the least and the most), 99 and 2001 are refused',
+    zw('100').params && zw('100').params.z_ms_per_mm === 100 && zw('2000').params && zw('2000').params.z_ms_per_mm === 2000 && !zw('99').params && zw('99').bad && !zw('2001').params && zw('2001').bad, canon([zw('100'), zw('2000'), zw('99'), zw('2001')]));
+  const hk = formWith(FOCUS_STATUS());
+  const keepBad = [];
+  for (const [initial, want] of [['5', '5'], ['8', '8'], ['1', '1'], ['9', '1'], ['0', '1'], ['2.5', '1'], ['abc', '1'], ['', '1'], ['-3', '1']]) {
+    hk.els.get('vcalFocusNoz').value = initial;
+    hk.page('vcalFocusRender()');
+    const got = hk.els.get('vcalFocusNoz').value;
+    if (got !== want) keepBad.push(`${JSON.stringify(initial)} -> ${JSON.stringify(got)} (want ${want})`);
+  }
+  report('form: a render keeps a choice that is a fitted nozzle (5 and 8 of 8) and puts anything else back to nozzle 1 (9, 0, 2.5, text, nothing, -3)', keepBad.length === 0, keepBad.join(' | '));
+}
+{
+  // the monitor
+  const h = harness({ focus: () => FOCUS_NOW({ score: 1e-4, seq: 3 }) });
+  h.page('vcalSharpToggle()');
+  const on = h.els.get('vcalSharpLive').textContent;
+  h.page('vcalSharpToggle()');
+  const off = h.els.get('vcalSharpLive').textContent;
+  report('monitor: the button says «روشن» when on and «خاموش» when off', on === 'پایش تیزی: روشن' && off === 'پایش تیزی: خاموش', `${on} | ${off}`);
+  h.page('VCAL.sharpOn = false; VCAL.sharpTimer = setInterval(() => {}, 5000)');
+  h.page('vcalSharpToggle()');
+  const mine = [...h.clock.timers.values()].filter(t => t.every === 1000).length;
+  h.page('vcalSharpToggle()');
+  report('monitor: switched on while a timer of it is already running it does not start a second one (never two timers), and off clears that one',
+    mine === 0 && h.clock.timers.size === 0, `${mine} ${h.clock.timers.size}`);
+  // a tick that finds the monitor off looks at nothing; an answer that arrives after it was switched off is not shown and does not become the maximum
+  const ho = harness({ focus: () => FOCUS_NOW({ score: 5e-4, seq: 1 }) });
+  await ho.run('vcalSharpTick()');
+  report('monitor: a tick while it is off makes no look', ho.camCalls(/^\/focus/).length === 0, `${ho.camCalls(/^\/focus/).length}`);
+  let release;
+  const gate = new Promise(r => { release = r; });
+  const hl = harness({ focus: async () => { await gate; return FOCUS_NOW({ score: 4e-4, seq: 9 }); } });
+  hl.page('vcalSharpToggle()');
+  await hl.advance(1000);
+  hl.page('vcalSharpToggle()');
+  release();
+  await hl.advance(10);
+  report('monitor: the answer of a look that was out when it was switched off is dropped (nothing shown, no maximum kept)', hl.camCalls(/^\/focus/).length === 1 && hl.out('vcalSharpOut') === '' && hl.page('VCAL.sharpMax') === null,
+    `${hl.camCalls(/^\/focus/).length} [${hl.out('vcalSharpOut')}] ${hl.page('VCAL.sharpMax')}`);
+  // a look that never answers is given up after 5 s, not before and not later
+  const hh = harness({ camHook: rec => (rec.path.startsWith('/focus') ? 'hang_abortable' : undefined) });
+  hh.page('vcalSharpToggle()');
+  await hh.advance(1000);
+  const started = hh.camCalls(/^\/focus/).length;
+  await hh.advance(4999);
+  const early = hh.out('vcalSharpOut');
+  await hh.advance(1);
+  const late = plain(hh.out('vcalSharpOut'));
+  report('monitor: a look that never answers is given up 5000 ms after it started (nothing shown at 4999 ms, the camera-timeout words at 5000 ms)', started === 1 && early === '' && late.includes('جواب نداد'), `${started} [${early}] [${late.slice(0, 80)}]`);
+  hh.page('vcalSharpToggle()');
+  // the line, from a reading worked out by hand: 1 x 10000 = 1.00, the largest 2.00, 100 x 1e-4 / 2e-4 = 50 %, 77.76 -> 77.8, the frame 12, 3.73 % saturated -> 3.7
+  const line = (r, max) => plain(h.page(`vcalSharpFa(${JSON.stringify(r)}, ${max})`));
+  const R = Object.assign(clone(FXC.focus_route.response_example), { score: 1e-4, settled: true, mean: 77.76, seq: 12, sat: 0.0373 });
+  report('monitor line, exact: score, running maximum, share, settled, brightness, frame and the saturation warning (3.7 %) with its closing sentence',
+    line(R, 2e-4) === 'تیزی ۱٫۰۰ · بیشترین تا حالا ۲٫۰۰ (الان ۵۰٪ آن) · عدد جا افتاده · روشنایی ۷۷٫۸ از ۲۵۵ · فریم #۱۲ · ⚠ ۳٫۷٪ پیکسل‌ها اشباع‌اند (نور را کم کنید). امتیاز در ۱۰۰۰۰ ضرب شده و فقط نسبت به بقیه‌ی همین پایش معنی دارد.', line(R, 2e-4));
+  const R2 = Object.assign({}, R, { sat: 0.01 }), R3 = Object.assign({}, R, { sat: 0.0099 });
+  report('monitor: a saturated share of exactly 1 % is already a warning (۱٫۰٪), 0.99 % is not', line(R2, 2e-4).includes('⚠ ۱٫۰٪ پیکسل‌ها اشباع‌اند') && !line(R3, 2e-4).includes('اشباع'));
+  const unknownShare = [line(R, 'null'), line(R, 0), line(R, -1), line(Object.assign({}, R, { score: 'x' }), 2e-4), line(Object.assign({}, R, { score: 0 }), 0)];
+  report('monitor: the share of the maximum is «نامعلوم» (never a number, never a ٪) with no maximum, a maximum of 0 or below, a score that is not a number, or a score of 0 against a maximum of 0',
+    unknownShare.every(t => t.includes('(الان نامعلوم آن)')), unknownShare.map(t => t.slice(0, 60)).join(' | '));
+  report('monitor: a reading that has not settled and one with no «settled» say so in their own words',
+    line(Object.assign({}, R, { settled: false }), 2e-4).includes('عدد هنوز جا نیفتاده (تصویر یا Z در حال تغییر است)') && line(Object.assign({}, R, { settled: 'x' }), 2e-4).includes('جا افتادن نامعلوم'));
+  // the live line of a run
+  const live = x => plain(h.page(`vcalFocusLiveFa(${JSON.stringify(x)})`));
+  const L1 = live({ stage: 'scan', nozzle: 1, z_mm: 4.5, score: 1e-4, sat: 0.0373 }), L2 = live({ stage: 'scan', nozzle: 1, z_mm: 4.5, score: 1e-4, sat: 0.0099 });
+  report('live line: a saturated share of 3.73 % is warned as ۳٫۷٪, 0.99 % is not', L1.includes('⚠ ۳٫۷٪ پیکسل‌ها اشباع‌اند') && !L2.includes('اشباع'), L1);
+}
+
+// ---------------- round 2: whole runs on the twin at the edges of the window ----------------
+{
+  // A nozzle hand-set 1.5 mm under home: the window cannot go 2 mm up (that is above home), so its top is one step under home, 0.25 mm.
+  // Hand-derived: top = max(1.5 - 2, 0.25) = 0.25, bottom = 1.5 + 0.5 = 2.0, 8 depths, 10 Z moves. The score is a tent with its peak at 1.0 mm:
+  // 2.5, 3.0, 3.5, 4.0, 3.5, 3.0 (x 1e-4) at 0.25, 0.50, 0.75, 1.00, 1.25, 1.50, so the two falls under 90 % of the best (3.6) come at 1.25 and 1.50.
+  const peakAt1 = z => (4e-4 - 2e-4 * Math.abs(z - 1.0));
+  const { h, sess } = focusRig({ status: FOCUS_STATUS({ z: { z_1: 150, z_2: 0, z_3: 0 } }), sess: { zRef: 1.5, raise: [], score: peakAt1, verifyScore: 4e-4 } });
+  const r = await h.run('vcalFocus()');
+  const zs = h.ofKind('api').map(c => c.path).filter(p => p.includes('nozzle=1'));
+  const want = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.0].map(mm => `/api/head/z-to?nozzle=1&mm=${mm.toFixed(4)}`);
+  report('a nozzle hand-set 1.5 mm under home: the first move is up to 0.25 mm (never above home), then 0.5, 0.75, 1.0, 1.25, 1.5, and back to the peak 1.0; the run ends ok',
+    r === true && canon(zs) === canon(want) && h.errors.length === 0, `${r} ${zs.map(x => x.replace('/api/head/z-to?nozzle=1&mm=', '')).join(' ')} :: ${ftext(h).slice(0, 200)}`);
+  report('... its confirm says the window is 0.25 to 2.00 mm under home, 1.25 mm above the hand-set depth and 0.50 below it',
+    (h.confirms[0] || '').includes('از ۰٫۲۵ تا ۲٫۰۰ mm زیر خانه (۱٫۲۵ mm بالاتر و ۰٫۵۰ mm پایین‌تر از عمق شما'), (h.confirms[0] || '').slice(0, 400));
+}
+{
+  // an estimate asked deeper than anything scanned is held to the deepest depth: 5.75, and the page takes a return to exactly that
+  const { h, sess } = focusRig({ sess: { estimate: 7.0 } });
+  const r = await h.run('vcalFocus()');
+  const zs = h.ofKind('api').map(c => c.path).filter(p => p.includes('nozzle=1'));
+  report('an estimate at exactly the deepest depth scanned (5.75, the service held 7.00 to it) is a legal return: the last Z is 5.75 and the run ends ok', r === true && zs[zs.length - 1] === '/api/head/z-to?nozzle=1&mm=5.7500', `${r} ${zs[zs.length - 1]}`);
 }
 
 // ======================================= the card's markup =======================================
@@ -3363,6 +5385,875 @@ for (const [what, set] of [['the runner', 'autoRunning = true'], ['a hand step',
   report('C8 history at boot: none is read while it is closed; once it is open, the active record\'s read brings one and the rows',
     closedAtBoot === 0 && openedN === 1 && String(hb.page("document.getElementById('vcalHistTable').innerHTML")).includes('BOOT-KEY'), `${closedAtBoot} closed, ${openedN} open`);
   hb.off();
+}
+
+// ================================== review round: the page's own checks and wording, each with the defect it was written for ==================================
+// EVERY NUMBER HERE IS SIMULATED. Each test below fails when the code it guards is broken (the mutation was tried and is named in the commit).
+{
+  // vcalFocusServerZ, end to end: the server's own record of the focused nozzle (status.z_heights) is compared with the depth the page last SENT before
+  // each sample. A Z moved by another window (or a record that is missing) ends the run BEFORE the sample, so the next score is never filed under a false depth.
+  const SZ = [
+    ['the server says 4.80 where 4.50 was sent (another window moved Z)', st => { st.z_heights.z_1 = 480; }, ['سرور می‌گوید نازل ۱ روی ۴٫۸۰ mm است', 'آخرین فرمان را به ۴٫۵۰ mm فرستاد']],
+    ['the server is ONE step off (4.51 where 4.50 was sent)', st => { st.z_heights.z_1 = 451; }, ['سرور می‌گوید نازل ۱ روی ۴٫۵۱ mm است']],
+    ['the status has no height for nozzle 1', st => { delete st.z_heights.z_1; }, ['سرور ارتفاع نازل ۱ را در وضعیت نمی‌دهد']],
+    ['the status has no z_heights at all', st => { delete st.z_heights; }, ['سرور ارتفاع نازل ۱ را در وضعیت نمی‌دهد']],
+  ];
+  for (const [name, mut, words] of SZ) {
+    let rig = null;
+    rig = focusRig({ h: { server: async (path, body, hh) => {
+      if (path === '/api/status' && rig && rig.sess.posted.length === 2 && !hh.__hit) { hh.__hit = true; const st = clone(hh.status); mut(st); return st; }
+      return 'default';
+    } } });
+    const r = await rig.h.run('vcalFocus()');
+    const t = ftext(rig.h);
+    const zs = rig.h.ofKind('api').map(c => /^\/api\/head\/z-to\?nozzle=1&mm=(.+)$/.exec(c.path)).filter(Boolean).map(m => +m[1]);
+    const bad = [];
+    if (r !== false) bad.push(`result ${r}`);
+    if (rig.sess.posted.length !== 2) bad.push(`${rig.sess.posted.length} samples posted, not 2`);
+    if (canon(zs) !== canon([4.0, 4.25, 4.5])) bad.push(`Z sent: ${zs.join(' ')}`);
+    if (rig.h.camCalls(/\/cancel$/).length !== 1 || !rig.h.nothingAfterCancel()) bad.push('cancel');
+    if (rig.h.camCalls(/\/finish$/).length || rig.h.camCalls(/^\/tip/).length) bad.push('finish or a tip check');
+    for (const w of [...words, 'رفع:', 'فرمان دیگری فرستاده نشد', fwhere(4.5)]) if (!t.includes(w)) bad.push(`missing «${w}»`);
+    if (!noJunk(t) || /focus_[a-z_]+/.test(t) || FNOT_ENGLISH(t).length) bad.push('junk, an id or English');
+    if (rig.h.errors.length) bad.push(rig.h.errors.map(e => e.message).join('|'));
+    report(`focus: the server's own record disagrees with the last command - ${name}: the run ends BEFORE the sample, nothing more is sent`, bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 300)}`);
+  }
+  // ... and the rounding the server does is NOT a disagreement: it holds whole steps, the page sends millimetres (a Z scale of 50 pulses per mm, 4.51 mm -> 226 steps)
+  const h = harness({ status: FOCUS_STATUS() });
+  const sz = (f, st) => h.page(`vcalFocusServerZ(${JSON.stringify(f)}, ${JSON.stringify(st)}, 5)`);
+  report('vcalFocusServerZ: the server rounds to whole steps - at 50 steps per mm 4.51 mm is 225.5 steps, so 226 (4.52) and 225 (4.50), the two ways it can round, are taken; 224 and 227 are not',
+    [225, 226].every(k => sz({ nozzle: 1, ppm: 50, z: 4.51 }, { z_heights: { z_1: k } }) === null) && [224, 227].every(k => sz({ nozzle: 1, ppm: 50, z: 4.51 }, { z_heights: { z_1: k } }) !== null),
+    canon([224, 225, 226, 227].map(k => sz({ nozzle: 1, ppm: 50, z: 4.51 }, { z_heights: { z_1: k } }) === null)));
+  report('... a record that is text, null or missing, or a page with no depth sent yet, is a disagreement too, with the step number',
+    [{ z_1: 'x' }, { z_1: null }, {}].every(zh => { const r = sz({ nozzle: 1, ppm: 100, z: 4.5 }, { z_heights: zh }); return r && r.reason === 'bad_plan' && r.detail.why === 'focus_server_z' && r.detail.k === 6 && r.detail.got === null; })
+    && sz({ nozzle: 1, ppm: 100, z: null }, { z_heights: { z_1: 450 } }) !== null);
+}
+{
+  // focus_after_verify: after the estimate has been measured nothing may step DOWN again (a plan that did would walk the nozzle from the depth just found to
+  // the bottom of the window); the end, or the restore to the depth the operator set, is all that is allowed.
+  const h = harness({ status: FOCUS_STATUS() });
+  const st = clone(h.status);
+  const lampRaises = [{ op: 'light', cam: 'lower', state: 1 }, fz(2, 0), fz(3, 0), { op: 'wait', ms: 900 }];
+  const num = ops => ops.map((o, i) => Object.assign({}, o, { i }));
+  const check = (steps, state = '') => h.page(`(() => { const st = ${JSON.stringify(st)}; const f = vcalFocusInit({ nozzle: 1, window_mm: [-2, 0.5] }); vcalFocusStart(f, st);
+    vcalFocusSetup(f, ${JSON.stringify(FB.envelope)}, st); ${state}; return vcalFocusPlanCheck(${JSON.stringify(num(steps))}, 0, st, f); })()`);
+  const why = r => (r ? r.detail.why : null);
+  const AT = 'f.moves = 4; f.z = 4.5; f.lastScan = 4.5; f.deepest = 4.5; f.verified = true';
+  const down = [fz(1, 4.75), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.75)];
+  report('after the estimate was verified, a scan step one depth deeper is refused as focus_after_verify (not as a wrong step: 4.75 IS one step after 4.50)', why(check(down, AT)) === 'focus_after_verify', canon(check(down, AT)));
+  report('... also when the whole plan is one tail (an estimate at 4.50, then a scan at 4.75), at the Z of that scan',
+    (r => why(r) === 'focus_after_verify' && r.detail.k === 17)(check(lampRaises.concat([fz(1, 4.0), { op: 'wait', ms: 500 }, fmeas(1, 'scan', 4.0), fz(1, 4.25), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.25),
+      fz(1, 4.5), { op: 'wait', ms: 325 }, fmeas(1, 'scan', 4.5), fz(1, 4.5), { op: 'wait', ms: 300 }, fmeas(1, 'verify', 4.5)], down))), canon(check(down, AT)));
+  report('... while the restore to the depth the operator set (6.00, 450 ms for 1.5 mm) is still accepted after the verify, and so is the end of the plan',
+    check([fz(1, 6.0), { op: 'wait', ms: 450 }], AT) === null && check([{ op: 'wait', ms: 100 }], AT) === null);
+  // end to end: a service whose re-plan after the verify sample steps down to 6.00 (scan) ends the run there, and what it sent is not sent
+  const R = await focusReplanRefused('a scan step after the verified estimate: the 6.00 step is never sent', {
+    sampleHook: (i, op, s) => {
+      if (op.stage !== 'verify') return undefined;
+      s.steps = number(s.steps.slice(0, i + 1).concat([fz(1, 6.0), { op: 'wait', ms: 300 + Math.round(100 * (6.0 - op.z_mm)) }, fmeas(1, 'scan', 6.0)]));
+      return { ok: true, live: { stage: 'verify', nozzle: 1, z_mm: op.z_mm, score: FOK.verify.score, verify_ok: true }, replace_remaining: s.steps.slice(i + 1) };
+    } }, ['یک گام پایین‌تر می‌رود', 'فقط پایان یا بازگرداندن نازل به عمق شما مجاز است']);
+  report('... and the nozzle stays at the estimate the run was left at (5.24), nothing sent after it', !R.h.ofKind('api').some(c => c.path.endsWith('mm=6.0000')) && R.text.includes(fwhere(5.24)), R.text.slice(0, 200));
+}
+{
+  // The camera service had failed the scan (its verdict came with the sample, and the restore to the depth the operator set followed). When the SERVER then
+  // refuses that restore, the run ends with the refusal - and the reason the search failed is still said first, then the refusal, then where the nozzle is.
+  const rig = focusRig({ sess: { stopFail: 'focus_flat', failAt: 4, score: z => (z === 5.0 ? 1e-4 + 3e-6 : 1e-4), failExtra: { range: 3e-6, max_score: 1.03e-4, sigma: 1.2e-6, need_k: 10, need: 1.2e-5 } },
+    h: { api: async p => (p.includes('nozzle=1&mm=6.0000') ? { armed: true, error: 'run active', code: 'run_busy' } : 'default') } });
+  const r = await rig.h.run('vcalFocus()');
+  const t = ftext(rig.h);
+  const flat = t.indexOf('تقریباً ثابت'), refused = t.indexOf('چرخه‌ی تولید روی سرور در حال اجراست');
+  const bad = [];
+  if (r !== false) bad.push(`result ${r}`);
+  if (flat < 0 || refused < 0 || !(flat < refused)) bad.push(`the order: flat at ${flat}, refusal at ${refused}`);
+  if (!t.includes(fwhere(5.0))) bad.push('where: not 5.00');
+  if (t.includes('به عمقی که خودتان گذاشته بودید (۶٫۰۰ میلی‌متر) برگردانده شد')) bad.push('it says the nozzle was brought back');
+  if (rig.h.camCalls(/\/finish$/).length || rig.h.camCalls(/\/cancel$/).length !== 1) bad.push('finish or cancel');
+  if (!noJunk(t) || /focus_[a-z_]+/.test(t)) bad.push('junk or an id');
+  report('focus: the service failed the scan (flat) and the SERVER refuses the restore to 6.00: the failed verdict is said first, then the refusal, and the nozzle is said to be at 5.00 (a belief)', bad.length === 0, `${bad.join('; ')} :: ${t.slice(0, 360)}`);
+  // ... and a restore that gets no answer: the verdict first, then the unanswered command (it may or may not have been taken)
+  const rig2 = focusRig({ sess: { stopFail: 'focus_flat', failAt: 4, score: z => (z === 5.0 ? 1e-4 + 3e-6 : 1e-4), failExtra: { range: 3e-6, sigma: 1.2e-6 } },
+    h: { api: async p => (p.includes('nozzle=1&mm=6.0000') ? null : 'default') } });
+  await rig2.h.run('vcalFocus()');
+  const t2 = ftext(rig2.h);
+  report('... and when that restore gets NO answer: the flat verdict first, then that the command was not confirmed (the lift may be at 5.00 or at 6.00)',
+    t2.indexOf('تقریباً ثابت') >= 0 && t2.indexOf('تقریباً ثابت') < t2.indexOf('تأیید نشد') && t2.includes('یا روی ۵٫۰۰ میلی‌متر مانده یا به ۶٫۰۰ میلی‌متر رفته است'), t2.slice(0, 360));
+}
+{
+  // #vcalFocusTipOut belongs to ONE run: the tip check's line of a success is gone when the next click starts, whatever that run ends with.
+  let cur = focusSession(), refuseBegin = false;
+  const h = harness({ status: FOCUS_STATUS(), begin: () => (refuseBegin ? { ok: false, reason: 'camera_offline', detail: { why: 'timeout' } } : cur.begin()), sample: (i, b) => cur.sample(i, b), finish: () => cur.finish() });
+  const fresh = () => { h.status.z_heights.z_1 = 600; h.status.z_heights.z_2 = 600; h.status.z_heights.z_3 = 400; };
+  const r1 = await h.run('vcalFocus()');
+  const tip1 = plain(h.out(FTIP));
+  report('the tip line after a success has the check\'s answer', r1 === true && tip1.includes('نوک دیده می‌شود'), tip1);
+  fresh();
+  cur = focusSession({ stopFail: 'focus_flat', failAt: 4 });
+  const r2 = await h.run('vcalFocus()');
+  report('... the next click, which ends in a FAIL verdict, finds it empty (no number of the last run under this run\'s verdict)', r2 === false && h.out(FTIP) === '', `[${h.out(FTIP)}]`);
+  fresh();
+  cur = focusSession();
+  const r3 = await h.run('vcalFocus()');
+  report('... a success writes it again', r3 === true && plain(h.out(FTIP)).includes('نوک دیده می‌شود'), plain(h.out(FTIP)));
+  fresh();
+  refuseBegin = true;
+  const r4 = await h.run('vcalFocus()');
+  report('... and a click whose begin the service REFUSES empties it as well', r4 === false && h.out(FTIP) === '', `[${h.out(FTIP)}]`);
+  refuseBegin = false;
+  fresh();
+  cur = focusSession();
+  const r5 = await h.run('vcalFocus()');
+  const filled = plain(h.out(FTIP)).includes('نوک دیده می‌شود');
+  fresh();
+  h.page('document.getElementById("vcalFocusNoz").value = "9"');
+  const r6 = await h.run('vcalFocus()');
+  report('... and so does a click with a nozzle that is refused as input (it never reaches the service)', r5 === true && filled && r6 === false && h.out(FTIP) === '', `[${h.out(FTIP)}]`);
+}
+{
+  // The success text for a nozzle other than 1: blocks 2 and 3 measure nozzle 1, so the depth is not theirs; and the tip check reads whatever is under the camera.
+  const mk = (n, raise) => focusRig({ sess: { nozzle: n, raise }, status: FOCUS_STATUS({ z: { z_1: 600, z_2: 600, z_3: 600 } }), h: { inputs: { vcalFocusNoz: String(n) } } });
+  const r3 = mk(3, [[1, 6.0], [2, 6.0]]);
+  const ok3 = await r3.h.run('vcalFocus()');
+  const t3 = ftext(r3.h);
+  report('focus ok for nozzle 3: «مرحله‌ی ۲ و ۳» are said to measure nozzle 1 (they do NOT take this depth), the tip check is said to need nozzle 3 under the camera, and the depth is nozzle 3\'s',
+    ok3 === true && t3.includes('ولی مرحله‌ی ۲ و ۳ نازل ۱ را می‌سنجند') && t3.includes('این عمق فقط برای نازل ۳ است') && t3.includes('باید نازل ۳ باشد') && !t3.includes('پس مرحله‌ی ۲ و ۳ آن را عمقِ دست‌تنظیم می‌گیرند')
+      && t3.includes('تیزترین عمق نازل ۳ پیدا شد') && noJunk(t3), t3.slice(0, 400));
+  const r1 = focusRig({});
+  await r1.h.run('vcalFocus()');
+  const t1 = ftext(r1.h);
+  report('... and for nozzle 1 it is the other way round: blocks 2 and 3 take the depth, and the tip check is the one for nozzle 1',
+    t1.includes('پس مرحله‌ی ۲ و ۳ آن را عمقِ دست‌تنظیم می‌گیرند') && !t1.includes('ولی مرحله‌ی ۲ و ۳ نازل ۱ را می‌سنجند') && t1.includes('باید نازل ۱ باشد'), t1.slice(0, 400));
+}
+
+{
+  // The words of the camera_stale and pose_mismatch refusals depend on WHAT is being run: the automatic focus moves no gantry and its picture is not
+  // what a gantry move waits for, so the older kinds' sentences (which blame a gantry taken to the wrong place) must not appear in it - and must
+  // still appear in the older kinds.
+  const h = harness({ status: FOCUS_STATUS() });
+  const fa = (reason, detail, ctx, fx) => plain(h.page(`visionFa(${JSON.stringify({ reason, detail })}, ${JSON.stringify(ctx)}, ${fx ? JSON.stringify(fx) : 'null'})`));
+  const FX = { nozzle: 1, moves: 3, z: 4.5, zRef: 6.0, restored: false, sending: null };
+  const stale = { cam: 'bottom', age: 4.2 };
+  report('camera_stale in the focus: says it does not score an old picture (the score would be filed under a wrong depth), and not that a gantry is taken to a wrong place',
+    fa('camera_stale', stale, 'mid', FX).includes('روی عکس کهنه فوکوس را نمی‌سنجیم چون امتیاز به عمق اشتباهی نسبت داده می‌شود') && !fa('camera_stale', stale, 'mid', FX).includes('گانتری را جای اشتباه می‌برد'));
+  report('... in the older kinds (no focus run) the old sentence stays: it does not measure on an old picture because the gantry would be taken to a wrong place',
+    fa('camera_stale', stale, 'mid', null).includes('روی عکس کهنه اندازه نمی‌گیریم چون گانتری را جای اشتباه می‌برد') && !fa('camera_stale', stale, 'mid', null).includes('فوکوس'));
+  report('... and in the sharpness monitor it says the monitor shows no number until a fresh picture comes',
+    fa('camera_stale', stale, 'sharp', null).includes('تا تصویر تازه نرسد پایش عددی نشان نمی‌دهد') && !fa('camera_stale', stale, 'sharp', null).includes('اندازه نمی‌گیریم'));
+  const xy = { k: 9, i: 20, why: 'xy', x: 101.2, y: 80, px: 100, py: 80, tol_mm: 0.05 };
+  const fxy = fa('pose_mismatch', xy, 'mid', FX);
+  report('pose_mismatch (why xy, the service\'s own detail) in the focus: the gantry moved by someone else - the focus moves none, so the nozzle may no longer be over the camera, and no stop number is invented',
+    fxy.includes('فوکوس خودکار گانتری را حرکت نمی‌دهد') && fxy.includes('X=۱۰۰٫۰۰۰') && fxy.includes('X=۱۰۱٫۲۰۰') && fxy.includes('نازل دیگر معلوم نیست روی دوربین پایین باشد') && !fxy.includes('در توقف ۹'), fxy);
+  const oxy = fa('pose_mismatch', xy, 'mid', null);
+  report('... in the older kinds the old sentence stays: «در توقف ۹ گانتری جایی نبود که برنامه گذاشته بود» and the plan stopped there',
+    oxy.includes('در توقف ۹ گانتری جایی نبود که برنامه گذاشته بود') && oxy.includes('برنامه همان‌جا ایستاد') && !oxy.includes('فوکوس'), oxy);
+}
+{
+  // The monitor reads nothing off the calibration tab and a maximum is only comparable within one scene.
+  const h = harness({ status: FOCUS_STATUS() });
+  h.page('VCAL.sharpMax = 7.5; vcalSetHtml("vcalSharpOut", "x")');
+  h.page('vcalSharpReset()');
+  report('vcalSharpReset: the running maximum and the monitor\'s line are both emptied (the switch itself is not touched)', h.page('VCAL.sharpMax') === null && h.out('vcalSharpOut') === '' && h.page('VCAL.sharpOn') === false);
+  h.page('VCAL.sharpOn = true; VCAL.sharpMax = 7.5; vcalSetHtml("vcalSharpOut", "x")');
+  h.page('vcalSharpReset()');
+  report('... also while it is switched on: it stays on, with no maximum', h.page('VCAL.sharpOn') === true && h.page('VCAL.sharpMax') === null);
+  report('leaving the calibration tab resets the monitor (setTab calls vcalSharpReset for every tab but «calib»)', /if \(name !== 'calib'\) vcalSharpReset\(\);/.test(code));
+  // starting a run that moves a nozzle: a maximum and a line from before are gone before the first command
+  const rig = focusRig({ h: { begin: () => ({ ok: false, reason: 'camera_offline', detail: { why: 'timeout' } }) } });
+  rig.h.page('VCAL.sharpMax = 9; vcalSetHtml("vcalSharpOut", "old line")');
+  await rig.h.run('vcalFocus()');
+  report('starting a focus run empties the monitor\'s maximum and its line (a number of the old scene is not compared with the new one)', rig.h.page('VCAL.sharpMax') === null && rig.h.out('vcalSharpOut') === '', `${rig.h.page('VCAL.sharpMax')} [${rig.h.out('vcalSharpOut')}]`);
+  // the route's own refusals, worded for a monitor (not for a plan: no «دوباره بزنید», no tip-check button, no «program stopped»)
+  const fa = (reason, detail) => plain(h.page(`visionFa(${JSON.stringify({ reason, detail })}, 'sharp', null)`));
+  const ROUTE = [
+    ['camera_stale', { cam: 'bottom', age: 4.2 }], ['camera_reconnected', { cam: 'bottom' }], ['focus_dark', { cam: 'bottom', mean: 3.2, min: 8 }],
+    ['focus_no_signal', { cam: 'bottom', why: 'unusable_frame', error: 'window too small' }], ['focus_no_signal', { cam: 'bottom', why: 'not_finite', mean: 41.3 }],
+    ['camera_offline', { why: 'timeout' }], ['camera_offline', { why: 'not_v2' }], ['pixel_format', { cam: 'bottom', fmt: 'YUV' }], ['image_size_changed', { cam: 'bottom' }],
+    ['bad_request', { param: 'frames', value: 99 }], ['internal_error', { error: 'x' }],
+  ];
+  const badRoute = ROUTE.map(([r, d]) => [r, fa(r, d)]).filter(([r, t]) => typeof t !== 'string' || !t.length || /دوباره بزنید|🔍|برنامه همین‌جا ایستاد|فرمان دیگری/.test(t) || !noJunk(t)).map(([r, t]) => `${r}: ${t.slice(0, 120)}`);
+  report(`the monitor's refusals (${ROUTE.length} answers of GET /focus) are worded for a monitor: no «دوباره بزنید», no «🔍», nothing about a program that stopped, never undefined/NaN`, badRoute.length === 0, badRoute.join(' || '));
+  report('... and the ones that say it will read again by itself say so: «پایش خودش هر ثانیه دوباره می‌خواند»',
+    ['camera_reconnected', 'focus_dark'].every(r => fa(r, { cam: 'bottom', mean: 3, min: 8 }).includes('پایش خودش هر ثانیه دوباره می‌خواند')) && fa('focus_no_signal', { why: 'not_finite' }).includes('پایش خودش هر ثانیه دوباره می‌خواند'));
+}
+{
+  // The progress line of a focus run: the plan is re-made after every sample, so its length is not a total ("step 4 of 7" would be false after the
+  // first sample); the budget of Z commands is. The older kinds keep "step j of n".
+  const { h } = focusRig({});
+  h.page(`globalThis.__prog = []; { const o = vcalProgress; vcalProgress = function (t) { __prog.push(String(t)); return o.apply(this, arguments); }; }`);
+  await h.run('vcalFocus()');
+  const prog = h.page('__prog').map(plain);
+  const steps = prog.filter(p => p.startsWith('مرحله‌ی'));
+  report('focus progress: every step line gives the budget of Z commands (13) and says the number of steps depends on the scores - never «از <number of steps in the first plan>»',
+    steps.length >= 10 && steps.every(p => /^مرحله‌ی [۰-۹]+ \(حداکثر ۱۳ فرمان Z؛ شمار مرحله‌ها به امتیازها بستگی دارد\): /.test(p)) && !steps.some(p => / از [۰-۹]+:/.test(p)), steps.slice(0, 3).join(' | '));
+  const old = plain(h.page('vcalOpFa({ op: "wait", ms: 500 }, 2, 9, null, null)'));
+  report('... and a kind with a fixed plan still says «مرحله‌ی ۳ از ۹»', old.startsWith('مرحله‌ی ۳ از ۹: ') && !old.includes('حداکثر'), old);
+}
+{
+  // vcalFocusWhere, the hand-set depth: said in every branch that has both numbers, with the distance and the direction, or that it is the same depth.
+  const h = harness({ status: FOCUS_STATUS() });
+  const W = o => plain(h.page(`vcalFocusWhere(${JSON.stringify(Object.assign({ nozzle: 1, moves: 3, z: 4.5, zRef: 6.0, restored: false, sending: null }, o))})`));
+  const base = z => `نازل ۱ اکنون روی عمق ${fdig(z)} میلی‌متر است (دستور داده‌شده، نه اندازه‌گیری‌شده).`;
+  report('vcalFocusWhere: 1.50 mm above the depth the operator set (4.50 against 6.00): says so, in words, as a command',
+    W({}) === `${base(4.5)} عمقی که خودتان تنظیم کرده بودید ${fdig(6)} میلی‌متر بود؛ نازل ${fdig(1.5)} میلی‌متر بالاتر از آن است (فرمان‌داده‌شده، نه اندازه‌گیری‌شده).`, W({}));
+  report('... 0.25 mm BELOW it (6.25 against 6.00): «پایین‌تر»',
+    W({ z: 6.25 }) === `${base(6.25)} عمقی که خودتان تنظیم کرده بودید ${fdig(6)} میلی‌متر بود؛ نازل ${fdig(0.25)} میلی‌متر پایین‌تر از آن است (فرمان‌داده‌شده، نه اندازه‌گیری‌شده).`, W({ z: 6.25 }));
+  report('... the same depth (within a Z pulse): «همان عمقی است که خودتان تنظیم کرده بودید», no distance',
+    W({ z: 6.0 }) === `${base(6)} همان عمقی است که خودتان تنظیم کرده بودید (${fdig(6)} میلی‌متر).` && W({ z: 6.00005 }).includes('همان عمقی است'), W({ z: 6.0 }));
+  report('... a Z command with no answer: the depth is not claimed to be anywhere in particular, and the hand-set depth is named without a distance',
+    W({ sending: 4.75 }) === `آخرین فرمان Z نازل ۱ (رفتن به ${fdig(4.75)} میلی‌متر) تأیید نشد، پس نازل یا روی ${fdig(4.5)} میلی‌متر مانده یا به ${fdig(4.75)} میلی‌متر رفته است (فقط فرمان، نه اندازه‌گیری). عمقی که خودتان تنظیم کرده بودید ${fdig(6)} میلی‌متر بود.`, W({ sending: 4.75 }));
+  report('... after the restore: «برگردانده شد» and nothing about a distance (the nozzle is at the depth the operator set)',
+    W({ restored: true, z: 6.0 }) === `به عمقی که خودتان گذاشته بودید (${fdig(6)} میلی‌متر) برگردانده شد. ${base(6)}`, W({ restored: true, z: 6.0 }));
+  report('... no Z was sent: only where it was, with no second sentence about the hand-set depth',
+    W({ moves: 0, z: 6.0 }) === 'به نازل ۱ فرمان Z فرستاده نشد و روی همان عمق قبلی‌اش ۶٫۰۰ میلی‌متر است (دستور داده‌شده، نه اندازه‌گیری‌شده).', W({ moves: 0, z: 6.0 }));
+}
+{
+  // The confirm of the focus: the figures it states are derived from the run, not constants - the worst case of one lost datagram, the first move,
+  // the wait of the form, and that a bad scene is only refused after the last depth.
+  const { h } = focusRig({ h: { inputs: { vcalZMsPerMm: '250' } } });
+  await h.run('vcalFocus()');
+  const ct = h.confirms[0] || '';
+  report('focus confirm: the first move (2.00 mm up, to 4.00) is the biggest, and the worst case of that one datagram being lost is 8.50 mm under home, 2.50 mm under the hand-set depth',
+    ct.includes('اول یک بار ۲٫۰۰ mm به بالا تا ۴٫۰۰ mm (بزرگ‌ترین فرمان همین است)') && ct.includes('اگر همان فرمان اولِ بالا (۲٫۰۰ mm) گم شود') && ct.includes('نازل واقعی می‌تواند تا ۸٫۵۰ mm زیر خانه (۲٫۵۰ mm پایین‌تر از عمق شما) برود')
+      && ct.includes('حد بالا روی فرمان‌های فرستاده‌شده است، نه روی خود بالابر'), ct);
+  report('... the wait after every Z is the form\'s (250 ms per mm here) with the 300 ms base, and says the board does not report the end of a move',
+    ct.includes('بعد از هر فرمان Z صبر می‌شود: ۳۰۰ ms به‌اضافه‌ی ۲۵۰ ms برای هر mm (عددی که در کادر ۲ نوشته‌اید)') && ct.includes('برد هد پایان حرکت را خبر نمی‌دهد'), ct);
+  report('... a picture with no signal, a white one or an unstable brightness is only refused after the LAST depth, so the window is walked to its bottom (at most 13 Z commands) and the nozzle then goes back',
+    ct.includes('فقط بعد از آخرین عمق رد می‌شود') && ct.includes('پس بازه تا ته پیموده می‌شود (حداکثر ۱۳ فرمان Z) و بعد نازل برمی‌گردد'), ct);
+  report('... the confirm of a first run has no warning about an earlier run, and states the gantry and R do not move (once, by the confirm; the focus line says R and the other Z lifts)',
+    !ct.includes('فوکوس خودکار قبلی این نازل وسط کار تمام شد') && (ct.match(/گانتری حرکت نمی‌کند/g) || []).length === 1 && ct.includes('R نمی‌چرخد و از Z ها فقط Z نازل ۱ جابه‌جا می‌شود'), ct);
+  // a nozzle hand-set 1.5 mm under home: the first move is 1.25 mm, so the worst case is 3.25 mm under home (1.75 mm under the hand-set depth)
+  const low = focusRig({ status: FOCUS_STATUS({ z: { z_1: 150, z_2: 0, z_3: 0 } }), sess: { zRef: 1.5, raise: [] } });
+  await low.h.run('vcalFocus()');
+  const lt = low.h.confirms[0] || '';
+  report('... derived, not constant: at a hand-set depth of 1.50 mm the first move is 1.25 mm (to 0.25) and the worst case 3.25 mm under home, 1.75 mm under the hand-set depth',
+    lt.includes('اول یک بار ۱٫۲۵ mm به بالا تا ۰٫۲۵ mm') && lt.includes('اگر همان فرمان اولِ بالا (۱٫۲۵ mm) گم شود') && lt.includes('نازل واقعی می‌تواند تا ۳٫۲۵ mm زیر خانه (۱٫۷۵ mm پایین‌تر از عمق شما) برود') && !lt.includes('۸٫۵۰'), lt);
+}
+{
+  // A run that ended in the middle leaves the nozzle at the last depth sent; the status then believes it, the next run takes it as the hand-set depth - and
+  // its confirm says so. Two runs on one page, the first ended by a picture that was too old.
+  for (const [name, rigOpts, z, zRef2, dir, mm] of [
+    ['4.50 (1.50 mm above the depth the operator set)', { n: 3 }, 4.5, 4.5, 'بالاتر', '۱٫۵۰'],
+    ['6.25 (0.25 mm below it)', { n: 10, score: z => 1e-5 * z }, 6.25, 6.25, 'پایین‌تر', '۰٫۲۵'],
+  ]) {
+    let cur = focusSession({ sampleHook: (() => { let c = 0; return () => (++c === rigOpts.n ? { ok: false, reason: 'camera_stale', detail: { cam: 'bottom', age: 4.2 } } : undefined); })(), score: rigOpts.score });
+    let asked = 0;
+    const h = harness({ status: FOCUS_STATUS(), begin: () => cur.begin(), sample: (i, b) => cur.sample(i, b), finish: () => cur.finish(), confirm: () => ++asked === 1 });
+    const r1 = await h.run('vcalFocus()');
+    const left = h.page('VCAL.focusLeft');
+    cur = focusSession({ zRef: zRef2, raise: [] });
+    const r2 = await h.run('vcalFocus()');
+    const c2 = h.confirms[1] || '';
+    const bad = [];
+    if (r1 !== false || h.status.z_heights.z_1 !== Math.round(z * 100)) bad.push(`first run: ${r1}, the status says ${h.status.z_heights.z_1}`);
+    if (!left || left.nozzle !== 1 || Math.abs(left.z - z) > 1e-9 || Math.abs(left.zRef - 6.0) > 1e-9) bad.push(`remembered ${canon(left)}`);
+    if (r2 !== false || h.confirms.length !== 2) bad.push(`second run: ${r2}, ${h.confirms.length} confirms`);
+    for (const w of [`⚠ فوکوس خودکار قبلی این نازل وسط کار تمام شد و آن را روی ${fdig(z)} mm گذاشت، نه روی ${fdig(6)} mm که خودتان گذاشته بودید (${mm} mm ${dir}؛ فقط فرمان)`,
+      `این اجرا همین ${fdig(z)} mm را «عمق شما» می‌گیرد`, 'اگر نمی‌خواهید، لغو کنید و نازل را با دکمه‌های Z به عمق خودتان برگردانید']) if (!c2.includes(w)) bad.push(`missing «${w}»`);
+    // a declined confirm moved nothing, so it keeps what was remembered for the next one
+    const keep = h.page('VCAL.focusLeft');
+    if (!keep || Math.abs(keep.z - z) > 1e-9) bad.push(`after the declined run: ${canon(keep)}`);
+    report(`focus: a run that ended in the middle at ${name}: the page remembers it, and the next run's confirm warns that the nozzle was left there and that this depth is now «your depth»`, bad.length === 0, `${bad.join('; ')} :: ${c2.slice(0, 300)}`);
+  }
+  // a successful run forgets it; a run that ends after the restore (a fail verdict) leaves nothing to warn about
+  let cur = focusSession({ sampleHook: (() => { let c = 0; return () => (++c === 3 ? { ok: false, reason: 'camera_stale', detail: { cam: 'bottom', age: 4.2 } } : undefined); })() });
+  const h = harness({ status: FOCUS_STATUS(), begin: () => cur.begin(), sample: (i, b) => cur.sample(i, b), finish: () => cur.finish() });
+  await h.run('vcalFocus()');
+  const had = h.page('VCAL.focusLeft') !== null;
+  h.cam.cancelled.clear();      // the twin\'s session id is always s1, and the first run cancelled it
+  cur = focusSession({ zRef: 4.5, raise: [], stopFail: 'focus_flat', failAt: 4 });
+  await h.run('vcalFocus()');
+  report('focus: after a run that ended in the middle, a run that FAILS its scan (the service sends the restore) leaves nothing remembered - the nozzle is at the depth that run took as its own', had && h.page('VCAL.focusLeft') === null, canon(h.page('VCAL.focusLeft')));
+  // (a mid-way end again, then a success: the success forgets it)
+  h.status.z_heights.z_1 = 450;
+  let c = 0;
+  cur = focusSession({ zRef: 4.5, raise: [], sampleHook: () => (++c === 3 ? { ok: false, reason: 'camera_stale', detail: { cam: 'bottom', age: 4.2 } } : undefined) });
+  h.cam.cancelled.clear();
+  await h.run('vcalFocus()');
+  const had2 = h.page('VCAL.focusLeft') !== null;
+  h.cam.cancelled.clear();
+  const zr = cur.sent;       // where the mid-way end left the nozzle: the status believes it, the next run takes it as its own depth; the peak is 1 mm above it
+  h.status.z_heights.z_1 = Math.round(zr * 100);
+  cur = focusSession({ zRef: zr, raise: [], score: z => 4e-4 - 1.5e-4 * Math.abs(z - (zr - 1.0)) });
+  const rOk = await h.run('vcalFocus()');
+  report('... and a successful one leaves nothing remembered either', had2 && rOk === true && h.page('VCAL.focusLeft') === null, `${had2} ${rOk} ${canon(h.page('VCAL.focusLeft'))} :: ${ftext(h).slice(0, 200)}`);
+}
+{
+  // The nozzle list says which nozzle the last head reset did not see go up, and the line under it says what that means for the button.
+  const h = harness({ status: FOCUS_STATUS() });
+  h.page('machineState.z_homed = true; machineState.z_unhomed = [2]');
+  h.els.get('vcalFocusNoz').value = '2';
+  h.page('vcalFocusRender()');
+  const note2 = h.els.get('vcalFocusNozNote').textContent;
+  h.els.get('vcalFocusNoz').value = '1';
+  h.page('vcalFocusRender()');
+  const note1 = h.els.get('vcalFocusNozNote').textContent;
+  report('the nozzle line: for a nozzle the head reset did not see go up it says that its height is unknown and the focus will not start for it; for another nozzle it does not',
+    note2.includes('⚠ ریست هد بالا رفتن این نازل را ندید، پس ارتفاعش معلوم نیست و فوکوس خودکار برایش شروع نمی‌شود') && !note1.includes('⚠') && note1.includes('نازلی که با دست روی دوربین پایین گذاشته‌اید'), `${note2} | ${note1}`);
+  h.page('machineState.z_homed = false');
+  h.els.get('vcalFocusNoz').value = '2';
+  h.page('vcalFocusRender()');
+  report('... and before the heads were ever homed it says nothing about a nozzle that missed its sensor (the list means nothing before a head reset)', !h.els.get('vcalFocusNozNote').textContent.includes('⚠'));
+}
+{
+  // The job log keeps its own line for the one-sentence warning that the peak is not proof of the tip; a failed run has none; an unknown reason is named as unknown.
+  const ok = focusRig({});
+  await ok.h.run('vcalFocus()');
+  const logOk = ok.h.page('VCAL.log');
+  report('the report of a success has the warning as a line of its own («⚠ قله‌ی امتیاز ثابت نمی‌کند که نوک است...») in the page\'s log', logOk.filter(l => l.startsWith('⚠ قله‌ی امتیاز ثابت نمی‌کند که نوک است')).length === 1, canon(logOk.map(l => plain(l).slice(0, 40))));
+  const bad = focusRig({ sess: { stopFail: 'focus_flat', failAt: 10, score: z => (z === 5.0 ? 1e-4 + 3e-6 : 1e-4), failExtra: { range: 3e-6, sigma: 1.2e-6 } } });
+  await bad.h.run('vcalFocus()');
+  report('... and a failed run has none', !bad.h.page('VCAL.log').some(l => plain(l).includes('قله‌ی امتیاز ثابت نمی‌کند')));
+  const unk = focusRig({ sess: { stopFail: 'focus_from_the_future', failAt: 4 } });
+  await unk.h.run('vcalFocus()');
+  const line = unk.h.logs.filter(l => l.includes('فوکوس نوک')).pop() || '';
+  const flat = bad.h.logs.filter(l => l.includes('فوکوس نوک')).pop() || '';
+  report('the job log line of a failed run names the reason in a few words and keeps its id; a reason the page has no short text for is «دلیل ناشناخته (<id>)», never undefined',
+    line.includes('پیدا نشد: دلیل ناشناخته (focus_from_the_future) (گزارش، چیزی ذخیره نشد)') && flat.includes('پیدا نشد: امتیاز تخت (focus_flat) (گزارش، چیزی ذخیره نشد)') && noJunk(line), `${line} | ${flat}`);
+}
+{
+  // The warn-note of the block: what it says the focus moves and does not, and where a lost first datagram takes the nozzle.
+  const start = html.indexOf('<div class="sub" id="vcalFocusBlock">');
+  const b2 = html.indexOf('<div class="sub" id="vcalB2">', start);
+  const sub = html.slice(start, b2);
+  const note = (/<div class="warn-note">([\s\S]*?)<\/div>/.exec(sub) || ['', ''])[1];
+  const head = (/<span class="note">([\s\S]*?)<\/span>/.exec(sub) || ['', ''])[1];
+  report('the warn-note says that the gantry and R do not move and that of the Z lifts only ONE nozzle\'s is moved, the 1 mm limit is per command, the server\'s Z limit also holds, and the first-datagram worst case (2.5 mm under the hand-set depth)',
+    ['فوکوس خودکار گانتری و R را حرکت نمی‌دهد و از Z ها فقط Z یک نازل را می‌برد', 'در هیچ فرمانی بیش از ۱ mm پایین‌تر از آن', 'هرگز از حداکثر عمق Z سرور هم بیشتر', 'تا ۲٫۵ mm پایین‌تر از عمق شما', 'بردها دریافت فرمان را تأیید نمی‌کنند'].every(w => note.includes(w)), note.slice(0, 200));
+  report('... and it no longer says the whole program moves Z of «nozzle 1» (that was the block 3 sentence): it names no single nozzle number', !note.includes('نازل ۱'), note.slice(0, 120));
+  report('the block\'s lead-in points at the monitor in block 2 by its button\'s name, which exists there', head.includes('«پایش تیزی»') && head.includes('کادر ۲') && html.includes('id="vcalSharpLive"') && html.indexOf('id="vcalSharpLive"') > b2, head);
+}
+{
+  // The server's own Z limit (status.z_cfg.z_max_down_mm) cuts the bottom of the window; the page forwards it to the service only for a focus.
+  const mk = (limit, zref, sessOpts) => focusRig({ status: Object.assign(FOCUS_STATUS({ z: { z_1: Math.round(zref * 100) } }), { z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8, z_max_down_mm: limit } }), sess: Object.assign({ zRef: zref }, sessOpts || {}) });
+  const c = mk(6.2, 6.0, { zLimit: 6.2 });
+  const r = await c.h.run('vcalFocus()');
+  const begin = c.h.camCalls(/^\/session\/begin$/)[0];
+  const ct = c.h.confirms[0] || '';
+  const zs = c.h.ofKind('api').map(x => /^\/api\/head\/z-to\?nozzle=1&mm=(.+)$/.exec(x.path)).filter(Boolean).map(m => +m[1]);
+  report('z_max_down_mm 6.2: the begin carries the limit, the window is cut at it (4.00 to 6.20, not 6.50), the confirm says the server\'s limit cut it, and no Z is deeper than 6.20',
+    r === true && begin.body.status.z_cfg.z_max_down_mm === 6.2 && ct.includes('از ۴٫۰۰ تا ۶٫۲۰ mm') && ct.includes('ته بازه را حداکثر عمق Z سرور (۶٫۲۰ mm) بریده است') && zs.every(z => z <= 6.2 + 1e-9) && zs.includes(4) && c.sess.maxDepths === 9,
+    `${r} ${zs.join(' ')} :: ${ct.slice(0, 200)}`);
+  // the limit goes with a focus BEGIN only: not with its samples, and not with the begin of any other kind (their contract has no such field)
+  const smp = c.h.camCalls(/\/sample$/);
+  const pl = harness({});
+  await pl.run('vcalPlate()');
+  const pb = pl.camCalls(/^\/session\/begin$/)[0];
+  report('... the samples of that run and the begin of another kind (a plate) do NOT carry it (z_cfg has the scale and nothing about a limit)',
+    smp.length >= 5 && smp.every(x => !('z_max_down_mm' in (x.body.status.z_cfg || {}))) && pb && pb.body.status.z_cfg && !('z_max_down_mm' in pb.body.status.z_cfg) && pb.body.status.z_cfg.z_pulses_per_mm === 100,
+    `${smp.length} samples; plate z_cfg ${pb && canon(pb.body.status.z_cfg)}`);
+  report('... and the unclamped window of the same run does not say it (limit 42: the window is 4.00 to 6.50)', await (async () => {
+    const u = mk(42, 6.0, { zLimit: 42 }); await u.h.run('vcalFocus()'); const t = u.h.confirms[0] || '';
+    return t.includes('از ۴٫۰۰ تا ۶٫۵۰ mm') && !t.includes('بریده است');
+  })());
+  // a hand-set depth deeper than the limit: the page refuses on its own account (the service, handed the limit, refuses first with focus_window_too_short + z_max_mm)
+  const d = await focusRefused('a hand-set depth of 6.50 where the server\'s Z limit is 6.20: refused by the page as the limit, before any command (a service that did not honour the limit)',
+    { status: Object.assign(FOCUS_STATUS({ z: { z_1: 650 } }), { z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8, z_max_down_mm: 6.2 } }), sess: { zRef: 6.5 } },
+    ['عمقی که برای نازل تنظیم کرده‌اید از حداکثر عمقی که سرور برای Z می‌فرستد بیشتر است', 'بازگرداندن نازل هم رد می‌شد']);
+  report('... nothing was sent to the machine for it', d.h.ofKind('api').length === 0);
+  // a service that ignores the limit: the window it plans reaches 6.50, the page cuts at 6.20 and refuses the disagreement by name
+  await focusRefused('the server\'s limit is 6.20 and the camera service planned a window down to 6.50 (it ignored the limit): refused as the absolute window',
+    { status: Object.assign(FOCUS_STATUS(), { z_cfg: { z_pulses_per_mm: 100, nozzle_count: 8, z_max_down_mm: 6.2 } }), sess: { zLimit: null } }, ['بازه‌ی مطلق جواب سرویس دوربین']);
+  // a service that cuts the window where the page did not: the same
+  await focusRefused('the server\'s limit is 42 (nothing to cut) and the camera service cut the window at 6.20 anyway: refused as the absolute window',
+    { sess: { zLimit: 6.2 } }, ['بازه‌ی مطلق جواب سرویس دوربین']);
+}
+
+{
+  // focus_window_too_short with the server's Z limit as the cause (vision_session.focus_envelope: z_max_mm in the detail): two sentences of their own.
+  const R = (reason, detail, status = 409) => ({ ok: false, reason, status, detail });
+  await focusBeginRefused('focus_window_too_short, the server\'s Z limit (0.40 mm) cuts the window to 0.25 .. 0.40 mm, less than two steps',
+    R('focus_window_too_short', { n: 1, room_mm: 0.15, need_mm: 0.5, z_ref_mm: 0.4, top_mm: 0.25, bottom_mm: 0.4, z_max_mm: 0.4 }),
+    ['ته آن را حداکثر عمق Z سرور (۰٫۴۰ mm) بریده است', 'از ۰٫۲۵ mm تا ۰٫۴۰ mm', 'کمتر از دو گام (۰٫۵۰ mm)', 'کمی بالاتر بیاورید'], { status: FOCUS_STATUS({ z: { z_1: 40 } }), where: FWHERE_KEPT(0.4) });
+  await focusBeginRefused('focus_window_too_short, the hand-set depth (6.50) is past the server\'s Z limit (6.20): the restore could not be sent',
+    R('focus_window_too_short', { n: 1, room_mm: 2.0, need_mm: 0.5, z_ref_mm: 6.5, top_mm: 4.5, bottom_mm: 6.2, z_max_mm: 6.2 }),
+    ['عمقی که برای نازل ۱ تنظیم کرده‌اید (۶٫۵۰ mm) از حداکثر عمقی که سرور برای Z می‌فرستد (۶٫۲۰ mm) بیشتر است', 'بازگرداندن نازل بعد از یک شکست رد می‌شد', 'بالاتر بیاورید'],
+    { status: FOCUS_STATUS({ z: { z_1: 650 } }), where: FWHERE_KEPT(6.5) });
+}
+
+// ================================== the camera service's REAL answers, through the real page ==================================
+// scripts/fixtures/focus_service_answers.json holds what camera_service.v2_dispatch (vision_session.FocusSession) ANSWERED to the requests this page
+// sends: whole runs (the begin, every sample with its re-plan, the finish), the refusals at begin and in the middle of a run, and the live route's
+// answers. NOTHING IN IT IS TYPED BY HAND: scripts/test_camera_v2.py (section 9) records it from FakeRig runs and fails when the file is out of date
+// (FOCUS_REGEN_WIRE=1 rewrites it). The twin above is a model of the service; this is the service. They are fed to the REAL page code, and the machine
+// server's guards (a model of webui-server.ps1, which is only READ here) answer the page's commands. What is proven: every op the service plans is
+// executed by the page with exactly its fields; every sample is asked at the index the service planned, with the status keys the service was found
+// to read; every answer reads as Persian with its own figures; and every Z command passes the server's guards (or is refused with a code the page words).
+// EVERY NUMBER IS SIMULATED: no frame of this machine's camera has been scored and no nozzle has moved. FOCUS_WIRE_FILE points the test at another file
+// (used to check that the test fails when the service's answers change).
+const WIRE_PATH = process.env.FOCUS_WIRE_FILE ? resolve(process.env.FOCUS_WIRE_FILE) : join(root, 'scripts', 'fixtures', 'focus_service_answers.json');
+const WIRE = JSON.parse(readFileSync(WIRE_PATH, 'utf8'));
+
+// ---------------- the machine server's guards for a focus plan's ops: a model, read from webui-server.ps1 ----------------
+// Each line below is quoted from the server; the model is only valid while the server still says this, so a change to any of them fails here and the
+// model must be read again. /api/head/z-to: Test-Armed, the head, z_homed, a nozzle the last head reset did not home, the step count from the
+// believed height, Get-NozzleZMoveRefusal (a STOP in both directions, then - for a move DOWN only - no ZMC, a moving gantry, a feeder stroke), and
+// Move-NozzleZ's limits (below z_max_down_mm, above home). /api/camera/light: Set-Lamp (ON is refused under a STOP). A wait is the page's own.
+const PS_ANCHORS = [
+  '$steps = [int][Math]::Round($mmTarget * $headCfg.z_pulses_per_mm) - [int]$machineState.z_heights["z_$noz"]',
+  'if (-not $machineState.z_homed) { Send-Refusal "Z position unknown - press Reset (or the head reset) first"; continue }',
+  'if ($machineState.z_unhomed -and ($machineState.z_unhomed -contains $noz)) { Send-Refusal "Nozzle $noz did not reach its home sensor',
+  'if ($steps -le 0) { return $null }',
+  'if (-not $controllerConnected) { return (New-ActuatorRefusal "ZMC not connected - Z down waits',
+  'if (-not (Test-AxesIdle)) { return (New-ActuatorRefusal "Gantry moving - Z down waits',
+  'if ($feederBusy) { return (New-ActuatorRefusal "Feeder stroke still running - Z down waits',
+  'if ($steps -eq 0) { return $null }\n    $sr = Get-StopRefusal',
+  'if ($target -gt $maxSteps) {',
+  'if ($target -lt 0) { return ("Nozzle $noz would go above Z home (top)',
+  '$wantGantry = ($cam -eq "lower" -or $cam -eq "bottom" -or $cam -eq "both")',
+  '$cmd = $(if ($on) { "10190q" } else { "10190k" })',
+  'if ($on) {\n        $r = Get-StopRefusal',
+  'if (Test-StopFlag) { return (New-ActuatorRefusal "A STOP is being carried out - nothing was sent." "stop_pending") }',
+  'if (Test-ActuatorsHalted) { return (New-ActuatorRefusal "A STOP halted the machine - arm again before anything is switched on or moved. Nothing was sent." "stop_halted") }',
+];
+const psNorm = psText.replace(/\r\n/g, '\n');
+const PS_HEAD = (() => {
+  const seg = psNorm.slice(psNorm.indexOf('$headCfg = @{'));
+  const num = k => Number(new RegExp(`${k} = (-?[0-9.]+)`).exec(seg)[1]);
+  return { nozzleCount: num('nozzle_count'), ppm: num('z_pulses_per_mm'), zMaxDown: num('z_max_down_mm') };
+})();
+const PS_TIMING = (() => {
+  const m = /\$zTimingCfg = @\{ base_ms = ([0-9.]+); ms_per_mm = ([0-9.]+);/.exec(psNorm);
+  return m ? { base: Number(m[1]), perMm: Number(m[2]) } : null;
+})();
+report('the machine-server model is the server\'s: every guard line it models is still in webui-server.ps1, and its constants (nozzle count, pulses per mm, deepest Z, timing model) parse',
+  PS_ANCHORS.every(a => psNorm.includes(a)) && PS_HEAD.ppm > 0 && PS_HEAD.zMaxDown > 0 && PS_HEAD.nozzleCount >= 1 && PS_TIMING && PS_TIMING.base > 0,
+  `${PS_ANCHORS.filter(a => !psNorm.includes(a)).map(a => a.slice(0, 60)).join(' | ')} ${canon(PS_HEAD)} ${canon(PS_TIMING)}`);
+// .NET's Math.Round is half-to-even; the model uses the same so a half-way product could not hide a difference.
+const roundEven = x => { const f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1); };
+// o: zmc (connected, default true), idle (gantry idle), feeder (a stroke queued), stop ('pending' | 'halted'), armed, zmcLostAfterZ (n: the ZMC is lost after the n-th Z command that was sent)
+function psServer(status, o = {}) {
+  const z = Object.assign({}, status.z_heights);
+  const m = { z, o: Object.assign({ zmc: true, idle: true, feeder: false, stop: null, armed: true }, o), log: [], refused: [], sent: 0, downs: 0, minSteps: Infinity, maxSteps: -Infinity };
+  const refuse = (text, code) => { m.refused.push({ text, code: code || null }); return { text, code: code || null }; };
+  const stopRefusal = () => (m.o.stop === 'pending' ? refuse('A STOP is being carried out - nothing was sent.', 'stop_pending')
+    : m.o.stop === 'halted' ? refuse('A STOP halted the machine - arm again before anything is switched on or moved. Nothing was sent.', 'stop_halted') : null);
+  m.handle = path => {
+    const u = new URL(path, 'http://machine');
+    if (u.pathname === '/api/head/z-to') {
+      if (!m.o.armed) return refuse('Not armed');
+      const noz = parseInt(u.searchParams.get('nozzle'), 10), mm = Number(u.searchParams.get('mm'));
+      if (!Number.isFinite(mm) || !Number.isInteger(noz)) return refuse(`the server cannot read this request: ${path}`);
+      if (!status.z_homed) return refuse('Z position unknown - press Reset (or the head reset) first');
+      if (Array.isArray(status.z_unhomed) && status.z_unhomed.includes(noz)) return refuse(`Nozzle ${noz} did not reach its home sensor in the last head reset, so its height is unknown - only up moves until it homes`);
+      const cur = z['z_' + noz] === undefined ? 0 : z['z_' + noz];
+      const steps = roundEven(mm * PS_HEAD.ppm) - cur;
+      if (steps !== 0) {
+        const sr = stopRefusal();
+        if (sr) return sr;
+        if (steps > 0) {
+          if (!m.o.zmc) return refuse("ZMC not connected - Z down waits until the gantry's state can be read. Nothing was sent.", 'z_down_no_gantry_state');
+          if (!m.o.idle) return refuse('Gantry moving - Z down waits for it to stop. Nothing was sent.', 'z_down_gantry_moving');
+          if (m.o.feeder) return refuse('Feeder stroke still running - Z down waits until it has finished. Nothing was sent.', 'z_down_feeder_stroke');
+        }
+      }
+      if (noz < 1 || noz > PS_HEAD.nozzleCount) return refuse(`Nozzle ${noz} is not fitted`);
+      if (steps === 0) { m.log.push({ path, noz, from: cur, to: cur, mm: 0 }); return null; }
+      const target = cur + steps, maxSteps = Math.round(PS_HEAD.zMaxDown * PS_HEAD.ppm);
+      if (target > maxSteps) return refuse(`Nozzle ${noz} Z limit: ${target / PS_HEAD.ppm} mm requested, max ${PS_HEAD.zMaxDown} mm down`);
+      if (target < 0) return refuse(`Nozzle ${noz} would go above Z home (top)`);
+      z['z_' + noz] = target;
+      m.minSteps = Math.min(m.minSteps, target);
+      m.maxSteps = Math.max(m.maxSteps, target);
+      if (steps > 0) m.downs++;
+      m.log.push({ path, noz, from: cur, to: target, mm: Math.abs(steps) / PS_HEAD.ppm });
+      m.sent++;
+      if (m.o.zmcLostAfterZ !== undefined && m.sent >= m.o.zmcLostAfterZ) m.o.zmc = false;
+      return null;
+    }
+    if (u.pathname === '/api/camera/light') {
+      const cam = String(u.searchParams.get('cam') || '').toLowerCase();
+      if (Number(u.searchParams.get('state')) === 1) { const sr = stopRefusal(); if (sr) return sr; }
+      m.log.push({ path, lamp: cam, on: Number(u.searchParams.get('state')) === 1 });
+      return null;
+    }
+    return refuse(`a route a focus plan may not use: ${u.pathname}`);
+  };
+  return m;
+}
+// The ops of a recorded run, as the page and the service's own play() execute them: the begin's plan, spliced at each measure by that sample's
+// replace_remaining; it ends at a refused sample.
+function execOps(T) {
+  let steps = clone(T.begin.answer.steps);
+  const out = [];
+  let k = 0;
+  for (let j = 0; j < steps.length; j++) {
+    const op = steps[j];
+    out.push(op);
+    if (op.op !== 'measure') continue;
+    const s = (T.samples || [])[k++];
+    if (!s || s.answer.ok === false) break;
+    if (Array.isArray(s.answer.replace_remaining)) steps = steps.slice(0, j + 1).concat(s.answer.replace_remaining);
+  }
+  return out;
+}
+const opPath = op => (op.op === 'z' ? `/api/head/z-to?nozzle=${op.nozzle}&mm=${Number.isFinite(op.mm) ? op.mm.toFixed(4) : 'missing'}` : op.op === 'light' ? `/api/camera/light?cam=${encodeURIComponent(op.cam)}&state=${op.state}` : null);
+// The fields of each op kind the page's executor reads (and the ones that only ride along): a field the service adds that is not here is for a person to read first.
+const OP_FIELDS = {
+  light: { need: ['op', 'i', 'cam', 'state'], extra: ['why_fa'] },
+  z: { need: ['op', 'i', 'nozzle', 'mm'], extra: ['why_fa'] },
+  wait: { need: ['op', 'i', 'ms'], extra: ['why_fa'] },
+  measure: { need: ['op', 'i', 'what', 'cam', 'frames', 'nozzle', 'stage', 'z_mm'], extra: ['why_fa', 'pose'] },
+};
+function opFieldProblems(op, where) {
+  const spec = OP_FIELDS[op.op];
+  if (!spec) return [`${where}: an op the page cannot execute: ${op.op}`];
+  const bad = [];
+  for (const k of spec.need) if (!(k in op)) bad.push(`${where}: ${op.op} lacks ${k}`);
+  for (const k of Object.keys(op)) if (!spec.need.includes(k) && !spec.extra.includes(k)) bad.push(`${where}: ${op.op} has a field the page does not read: ${k}`);
+  const fin = v => typeof v === 'number' && Number.isFinite(v);
+  if (op.op === 'z' && !(Number.isInteger(op.nozzle) && fin(op.mm) && op.mm >= 0)) bad.push(`${where}: z with nozzle ${op.nozzle}, mm ${op.mm}`);
+  if (op.op === 'wait' && !(fin(op.ms) && op.ms >= 0)) bad.push(`${where}: wait ${op.ms}`);
+  if (op.op === 'light' && !(typeof op.cam === 'string' && (op.state === 0 || op.state === 1))) bad.push(`${where}: light ${op.cam} ${op.state}`);
+  if (op.op === 'measure' && !(op.what === 'focus' && op.cam === 'bottom' && Number.isInteger(op.nozzle) && fin(op.z_mm) && (op.stage === 'scan' || op.stage === 'verify'))) bad.push(`${where}: measure ${canon(op)}`);
+  return bad;
+}
+// One recorded run (or a run that ends at a refused sample) through vcalFocus() on the real page. o.ps: the server model's state; o.h: the harness's.
+async function replayRun(T, o = {}) {
+  const status = Object.assign(clone(T.begin.request.status), { gantry_enabled: true, datum_set: true, moving: false });
+  const server = psServer(status, o.ps || {});
+  const asked = [], mism = [];
+  let k = 0;
+  const h = harness(Object.assign({
+    status,
+    inputs: { vcalFocusNoz: String(T.begin.request.params.nozzle), vcalZMsPerMm: String(T.begin.request.params.z_ms_per_mm) },
+    begin: body => { asked.push('begin'); return clone(T.begin.answer); },
+    sample: (i, body) => {
+      const want = (T.samples || [])[k++];
+      asked.push('sample');
+      if (!want || want.request.i !== i) { mism.push(`sample #${k}: the page asked for i=${i}; the service's run has ${want ? 'i=' + want.request.i : 'no such sample'}`); return { ok: false, reason: 'internal_error', abort: true, detail: { why: 'replay' } }; }
+      return clone(want.answer);
+    },
+    finish: () => clone(T.finish.answer),
+    api: path => { const r = server.handle(path); return r ? { armed: true, error: r.text, code: r.code } : 'default'; },
+    camHook: (rec, hh) => { rec.at = hh.clock.now; return undefined; },
+    look: () => ({ ok: true, sharpness: 33.3, r_px: 21, u: 600, v: 500, seq: 7 }),
+  }, o.h || {}));
+  const result = await h.run('vcalFocus()');
+  return { h, result, asked, mism, server, status, text: ftext(h) };
+}
+// Everything a run of the real service must satisfy on the page; [] when it does.
+function runProblems(T, R, expectOk) {
+  const bad = [];
+  const { h, server } = R;
+  const N = T.begin.request.params.nozzle, ppm = PS_HEAD.ppm;
+  if (R.result !== expectOk) bad.push(`the run ended ${R.result}, not ${expectOk}`);
+  if (R.mism.length) bad.push(R.mism.join('; '));
+  if (h.errors.length) bad.push('page errors: ' + h.errors.map(e => e.message).join('|'));
+  // the begin request: kind, params, calib null, and the status the page read, key for key as the service was sent it
+  const begins = h.camCalls(/^\/session\/begin$/);
+  if (begins.length !== 1) bad.push(`${begins.length} begins`);
+  else {
+    const b = begins[0].body;
+    if (canon(Object.keys(b).sort()) !== canon(['calib', 'kind', 'params', 'status'])) bad.push(`begin keys ${Object.keys(b)}`);
+    if (b.kind !== 'focus') bad.push(`kind ${b.kind}`);
+    if (canon(b.params) !== canon(T.begin.request.params)) bad.push(`begin params ${canon(b.params)} != ${canon(T.begin.request.params)}`);
+    if (b.calib !== null) bad.push('the focus sends calib: ' + canon(b.calib));
+    for (const key of WIRE.status_keys_read.begin) if (!(key in b.status)) bad.push(`the begin status lacks ${key}, which the service reads`);
+    if (canon(b.status) !== canon(T.begin.request.status)) bad.push(`the begin status is not the one the service was recorded with: ${canon(b.status).slice(0, 160)}`);
+  }
+  // every sample: at the index the service planned, with the keys it reads
+  const sreq = h.camCalls(/\/sample$/);
+  if (sreq.length !== (T.samples || []).length) bad.push(`${sreq.length} samples asked, ${(T.samples || []).length} in the service's run`);
+  sreq.forEach((c, n) => {
+    const want = (T.samples || [])[n];
+    if (!want) return;
+    if (canon(Object.keys(c.body).sort()) !== canon(['i', 'status'])) bad.push(`sample #${n + 1} body keys ${Object.keys(c.body)}`);
+    if (c.body.i !== want.request.i) bad.push(`sample #${n + 1} asked i=${c.body.i}, the service planned ${want.request.i}`);
+    for (const key of WIRE.status_keys_read.sample) if (!(key in c.body.status)) bad.push(`sample #${n + 1} status lacks ${key}`);
+    if (canon(Object.keys(c.body.status).sort()) !== canon(want.request.status_keys)) bad.push(`sample #${n + 1} status keys ${Object.keys(c.body.status).sort()} != ${want.request.status_keys}`);
+  });
+  // every op the service planned is executed, with exactly its fields: the commands the page sent are the plan's, in order
+  const ops = execOps(T);
+  ops.forEach((op, j) => bad.push(...opFieldProblems(op, `op ${j}`)));
+  const want = ops.map(opPath).filter(Boolean), got = h.ofKind('api').map(c => c.path);
+  if (canon(want) !== canon(got)) bad.push(`commands sent ${canon(got).slice(0, 220)} != the plan's ${canon(want).slice(0, 220)}`);
+  // the page's waits and the server's timing model: the sample comes after both
+  const waitBefore = [];
+  let acc = 0;
+  ops.forEach(op => { if (op.op === 'wait') acc += op.ms; else if (op.op === 'z' && op.nozzle === N) acc = 0; else if (op.op === 'measure') waitBefore.push(acc); });
+  const zlog = server.log.filter(l => l.noz !== undefined && !l.refused);
+  let zi = 0, raiseDone = 0, last = null, first = true, sn = 0;
+  for (const c of h.calls) {
+    if (c.kind === 'api') {
+      const m = /z-to\?nozzle=(\d+)/.exec(c.path);
+      if (!m) continue;
+      const l = zlog[zi++];
+      if (!l) continue;                                     // a refused command is not in the log
+      const busy = PS_TIMING.base + PS_TIMING.perMm * l.mm;
+      if (+m[1] !== N) raiseDone = Math.max(raiseDone, c.at + busy);
+      else {
+        if (first && c.at < raiseDone) bad.push(`nozzle ${N} moved ${raiseDone - c.at} ms before the other nozzles' raise was done (the server's timing model)`);
+        first = false;
+        last = { at: c.at, busy };
+      }
+    } else if (c.kind === 'cam' && /\/sample$/.test(c.path)) {
+      const need = waitBefore[sn++];
+      if (!last) { bad.push('a sample before any Z of the nozzle'); continue; }
+      const gap = c.at - last.at;
+      if (gap < last.busy) bad.push(`sample #${sn} came ${Math.round(gap)} ms after the Z, before the server's timing model (${last.busy} ms) says it is done`);
+      if (need !== undefined && (gap < need || gap > need + 600)) bad.push(`sample #${sn}: ${Math.round(gap)} ms after the Z, the plan's waits are ${need} ms`);
+    }
+  }
+  // the server's guards: nothing refused, nothing outside 0 .. the deepest allowed, the chosen nozzle never below the window's bottom, the end where the service says
+  if (server.refused.length) bad.push('the server would have refused: ' + server.refused.map(r => `${r.code || r.text}`).join(', '));
+  const env = T.begin.answer.envelope.focus;
+  const chosen = server.log.filter(l => l.noz === N);
+  if (chosen.some(l => l.to > Math.round(env.window_abs_mm[1] * ppm) || l.to < 0)) bad.push('the nozzle went outside the window the service confirmed');
+  if (server.maxSteps > Math.round(PS_HEAD.zMaxDown * ppm) || server.minSteps < 0) bad.push('a Z step outside 0 .. the deepest the server allows');
+  if (canon(server.z) !== canon(h.status.z_heights)) bad.push(`the server model's heights ${canon(server.z)} are not the page's ${canon(h.status.z_heights)}`);
+  const fin = T.finish && T.finish.answer;
+  if (fin && fin.ok) {
+    const endSteps = fin.verdict === 'ok' ? fin.result.peak_steps : fin.result.z_ref_steps;
+    if (server.z['z_' + N] !== endSteps) bad.push(`the nozzle ends at ${server.z['z_' + N]} steps, the service says ${endSteps}`);
+    if (h.camCalls(/\/finish$/).length !== 1) bad.push('finish not asked once');
+  }
+  if (h.camCalls(/\/cancel$/).length && expectOk !== false) bad.push('a cancel in a finished run');
+  return bad;
+}
+const wireRunNames = Object.keys(WIRE.runs);
+report('the recorded answers: the ok run, the eight fail reasons, the refusals at begin and in the middle of a run, and the live route, each present',
+  canon([...wireRunNames].sort()) === canon(['focus_dark', 'focus_exposure_unstable', 'focus_flat', 'focus_low_prominence', 'focus_peak_above_window', 'focus_peak_below_window', 'focus_saturated', 'focus_verify_failed', 'ok_clamped', 'ok_peak'].sort())
+  && canon(Object.keys(WIRE.begin_refusals).sort()) === canon(['bad_request:nozzle', 'focus_window_too_short', 'focus_window_too_short:z_max', 'nozzle_unhomed', 'ref_focus_not_set:nozzle_up', 'ref_focus_not_set:not_homed', 'session_busy', 'z_scale_unknown'].sort())
+  && canon(Object.keys(WIRE.sample_refusals).sort()) === canon(['camera_stale', 'focus_no_signal', 'not_found', 'not_settled', 'pose_mismatch'].sort())
+  && canon(Object.keys(WIRE.route).sort()) === canon(['camera_stale', 'focus_dark', 'focus_no_signal', 'not_settled', 'ok', 'unresolved'].sort()), wireRunNames.join(','));
+const REPLAYS = {};
+for (const name of wireRunNames) REPLAYS[name] = await replayRun(WIRE.runs[name]);
+// ---- every field the page reads from the service's answers is in the REAL answers (the lists are kept here and each name is found in the page's focus code, so a list cannot rot)
+{
+  const fnSrc = name => { const a = html.indexOf(`function ${name}(`); const b = html.indexOf('\nfunction ', a + 1), c = html.indexOf('\nasync function ', a + 1); return a < 0 ? '' : html.slice(a, Math.min(...[b, c].filter(x => x > 0))); };
+  const SRC = ['vcalFocusFig', 'vcalFocusLiveFa', 'vcalFocusSample', 'vcalFocusSetup', 'vcalFocusFinish', 'vcalFocusShow', 'vcalFocusSeries', 'vcalFocusStart'].map(fnSrc).join('\n');
+  const ENV_READ = ['nozzle', 'z_ref_mm', 'window_rel_mm', 'window_abs_mm', 'step_mm', 'max_depths', 'max_z_moves'];
+  const LIVE_ALWAYS = ['stage', 'nozzle', 'z_mm', 'depth_k', 'depth_max', 'best_mm', 'falls'], LIVE_SCORED = ['score', 'sat'];
+  const FIN_TOP = ['verdict', 'reason', 'detail', 'result'];
+  const FIN_READ = ['peak_mm', 'best_mm', 'deepest_mm', 'depths_mm', 'scores', 'sigmas', 'means', 'sats', 'mean_drift_rel', 'verify', 'window_abs_mm', 'moves', 'left_at_mm'];
+  const unread = [...ENV_READ, 'z_max', ...LIVE_ALWAYS, ...LIVE_SCORED, ...FIN_TOP, ...FIN_READ].filter(k => !SRC.includes(k));
+  report('the fields this test lists as read by the page are the ones its focus code names (the lists cannot rot)', SRC.length > 8000 && SRC.length < 40000 && unread.length === 0, unread.join(', ') || `${SRC.length} chars`);
+  const fin = v => typeof v === 'number' && Number.isFinite(v);
+  const lacks = [];
+  for (const [name, T] of Object.entries(WIRE.runs)) {
+    const e = T.begin.answer.envelope;
+    for (const k of ENV_READ) if (!(e.focus && k in e.focus)) lacks.push(`${name}: envelope.focus.${k}`);
+    if (!(Array.isArray(e.z_max) && e.z_max.some(o => o && o.nozzle === e.focus.nozzle && fin(o.mm)))) lacks.push(`${name}: envelope.z_max for the nozzle`);
+    T.samples.forEach((s, n) => {
+      const l = s.answer.live;
+      if (!l || typeof l !== 'object') { lacks.push(`${name} sample ${n}: no live`); return; }
+      for (const k of LIVE_ALWAYS) if (!(k in l)) lacks.push(`${name} sample ${n}: live.${k}`);
+      if (name !== 'focus_dark') for (const k of LIVE_SCORED) if (!(k in l)) lacks.push(`${name} sample ${n}: live.${k}`);
+    });
+    const fa = T.finish.answer, r = fa.result || {};
+    for (const k of FIN_TOP) if (!(k in fa)) lacks.push(`${name}: finish.${k}`);
+    for (const k of FIN_READ) if (!(k in r)) lacks.push(`${name}: finish.result.${k}`);
+  }
+  report('REAL answers, every run: every field the page reads is in the begin envelope, in each sample\'s live and in the finish (a scored frame also has score and sat)', lacks.length === 0, lacks.slice(0, 6).join(' | '));
+  const T = WIRE.runs.ok_peak, r = T.finish.answer.result, v = r.verify || {};
+  const num = [];
+  T.samples.forEach((s, n) => { for (const k of ['z_mm', 'score', 'depth_k', 'depth_max', 'best_mm', 'falls', 'sat']) if (!fin(s.answer.live[k])) num.push(`sample ${n} live.${k}=${s.answer.live[k]}`); });
+  for (const k of ['peak_mm', 'best_mm', 'deepest_mm', 'mean_drift_rel', 'moves', 'left_at_mm']) if (!fin(r[k])) num.push(`result.${k}=${r[k]}`);
+  const series = ['depths_mm', 'scores', 'sigmas', 'means', 'sats'];
+  for (const k of series) if (!(Array.isArray(r[k]) && r[k].length > 0 && r[k].every(fin))) num.push(`result.${k} is no list of numbers`);
+  if (series.some(k => Array.isArray(r[k]) && r[k].length !== r.depths_mm.length)) num.push('the series differ in length');
+  for (const k of ['score', 'need', 'depth_mm']) if (!fin(v[k])) num.push(`result.verify.${k}=${v[k]}`);
+  if (!(Array.isArray(r.window_abs_mm) && r.window_abs_mm.length === 2 && r.window_abs_mm.every(fin))) num.push('result.window_abs_mm');
+  report('REAL answers, the ok run: the fields the page reads are numbers (a finite number where it prints one, lists of one length for the curve)', num.length === 0, num.slice(0, 6).join(' | '));
+  const dflt = /id="vcalZMsPerMm"[^>]*\svalue="([0-9.]+)"/.exec(html), pp = WIRE.page_params;
+  const win = REPLAYS.ok_peak.h.page('VCAL_FOCUS_WINDOW_MM'), sel = /id="vcalFocusNoz"[^>]*>\s*<option value="(\d+)" selected/.exec(html);
+  report('the page\'s own defaults (the Z wait input, the window, the nozzle) are the params the recorded runs were made with (page_params of the file)',
+    !!dflt && +dflt[1] === pp.z_ms_per_mm && canon(win) === canon(pp.window_mm) && !!sel && +sel[1] === pp.nozzle, `${dflt && dflt[1]} / ${canon(win)} / ${sel && sel[1]} vs ${canon(pp)}`);
+}
+{
+  const T = WIRE.runs.ok_peak, R = REPLAYS.ok_peak;
+  const bad = runProblems(T, R, true);
+  report('REAL answers, the ok run: the page sends the begin the service was recorded with, asks every sample at the index the service planned, sends exactly the plan\'s Z and lamp commands, waits as the plan says, and ends ok with the nozzle where the service says', bad.length === 0, bad.join(' | '));
+  const fin = T.finish.answer.result, t = R.text;
+  const mm = x => plain(R.h.page(`vcalMm(${x})`)), sc = x => plain(R.h.page(`vcalSc(${x})`)), nn = (x, d) => plain(R.h.page(`vcalN(${x}, ${d})`));
+  const tt = txt(t);
+  const want = [mm(fin.peak_mm), mm(fin.best_mm), `${nn(fin.depths_mm.length, 0)} عمق بررسی شد`, mm(fin.deepest_mm), sc(fin.verify.score), sc(fin.verify.need), `${nn(fin.moves, 0)} فرمان Z از حداکثر ${nn(T.begin.answer.envelope.focus.max_z_moves, 0)}`];
+  const miss = want.filter(w => !tt.includes(txt(w)));
+  report('REAL answers, the ok run: the report names the peak, the best depth, the number of depths and Z commands, the deepest depth and the verify score against its need - all from the service\'s own numbers, in Persian digits', miss.length === 0 && noJunk(t) && !/focus_[a-z_]+/.test(t), `${miss.join(' | ')} :: ${t.slice(0, 300)}`);
+  report('REAL answers, the ok run: the page and the service agree on the count of Z commands and on where the nozzle was left - neither of the two disagreement warnings is shown', !t.includes('شمرده') && !t.includes('می‌گوید نازل روی'), t.slice(0, 300));
+  report('REAL answers, the ok run: the monitor-free tip check that follows an ok run was asked once, as a look (no command)', R.h.camCalls(/^\/tip\?cam=bottom$/).length === 1, `${R.h.camCalls(/^\/tip/).length}`);
+}
+for (const name of wireRunNames.filter(n => !n.startsWith('ok_'))) {
+  const T = WIRE.runs[name], R = REPLAYS[name];
+  const bad = runProblems(T, R, false);
+  const d = T.finish.answer.detail, t = R.text, tt = txt(t);
+  const mm = x => plain(R.h.page(`vcalMm(${x})`)), sc = x => plain(R.h.page(`vcalSc(${x})`)), nn = (x, dg) => plain(R.h.page(`vcalN(${x}, ${dg})`));
+  // the figures the service put in the detail: each is in the page's words, written by the page's own formatters
+  const FIGS = {
+    focus_dark: () => [mm(d.z_mm), nn(d.mean, 1), nn(d.min, 0)],
+    focus_flat: () => [sc(d.range), sc(d.sigma)],
+    focus_peak_above_window: () => [mm(d.top_mm)],
+    focus_peak_below_window: () => [mm(d.bottom_mm)],
+    focus_low_prominence: () => [nn(d.ratio, 2), nn(d.sigma_units, 1), nn(d.need_ratio, 2), nn(d.need_sigma, 0)],
+    focus_saturated: () => [nn(d.sat * 100, 1), nn(d.max * 100, 1)],
+    focus_exposure_unstable: () => [nn(d.drift * 100, 1), nn(d.max * 100, 0)],
+    focus_verify_failed: () => [mm(d.depth_mm), sc(d.got), sc(d.need)],
+  };
+  const miss = (FIGS[name] ? FIGS[name]() : []).filter(w => !tt.includes(txt(w)));
+  const lacks = [];
+  if (!tt.includes(txt('رفع:'))) lacks.push('no way out («رفع:»)');
+  if (!tt.includes(txt(mm(T.begin.request.status.z_heights.z_1 / PS_HEAD.ppm)))) lacks.push('does not say where the nozzle was left (the hand-set depth)');
+  if (!tt.includes('نازل ۱')) lacks.push('does not name the nozzle');
+  if (t.includes('برگرداندن نازل به عمق شما فرستاده نشد')) lacks.push('says the restore was not sent');
+  if (t.includes('شمرده') || t.includes('می‌گوید نازل روی')) lacks.push('a disagreement warning');
+  if (!noJunk(t) || /focus_[a-z_]+/.test(t)) lacks.push('junk or an id in the words');
+  report(`REAL answers, fail reason ${name}: the page runs the plan as the service planned it (every command, every sample), restores the nozzle to the hand-set depth through the server's guards, and its words carry the service's figures and a way out`,
+    bad.length === 0 && miss.length === 0 && lacks.length === 0, `${bad.join(' | ')} || missing ${miss.join(' | ')} || ${lacks.join(', ')} :: ${t.slice(0, 260)}`);
+}
+// A run needs a Z-down for every deeper step and for the restore: what the server would refuse in each state, and what the page then does
+{
+  const T = WIRE.runs.ok_peak;
+  const Tf = WIRE.runs.focus_peak_above_window;
+  const states = [
+    ['the ZMC is not connected', { zmc: false }, 'z_down_no_gantry_state'],
+    ['the gantry is moving', { idle: false }, 'z_down_gantry_moving'],
+    ['a feeder stroke is queued', { feeder: true }, 'z_down_feeder_stroke'],
+  ];
+  for (const [what, ps, code] of states) {
+    const R = await replayRun(T, { ps });
+    const t = R.text, tt = txt(t);
+    const downs = R.h.ofKind('api').filter(c => /z-to/.test(c.path)).length;
+    const lastSent = R.server.z.z_1 / PS_HEAD.ppm;
+    const firstDown = execOps(T).filter(o => o.op === 'z' && o.nozzle === 1)[1];
+    const bad = [];
+    if (R.result !== false) bad.push(`ended ${R.result}`);
+    if (R.server.refused.length !== 1 || R.server.refused[0].code !== code) bad.push(`refusals ${canon(R.server.refused)}`);
+    if (R.server.log.some(l => l.noz === 1 && l.to > l.from)) bad.push('a Z-down was sent');
+    if (R.h.camCalls(/\/cancel$/).length !== 1) bad.push(`${R.h.camCalls(/\/cancel$/).length} cancels`);
+    if (R.h.ofKind('api').length !== R.server.log.length + 1) bad.push('a command after the refusal');
+    if (!tt.includes(txt(((R.server.refused[0] || {}).text || 'no refusal').slice(0, 25)))) bad.push('the server\'s refusal text is not shown');
+    if (!tt.includes(txt(plain(R.h.page(`vcalMm(${lastSent})`))))) bad.push(`does not say where the nozzle was left (${lastSent} mm)`);
+    if (!noJunk(t)) bad.push('junk');
+    report(`the server's Z-down gate, ${what}: the first deeper step of the REAL plan is refused with ${code}, no Z-down is sent, nothing is sent after the refusal, the session is cancelled, and the page says where the nozzle is (the top of the window, a belief)`, bad.length === 0, `${bad.join(' | ')} :: ${t.slice(0, 260)} (${downs} z-to sent, first deeper ${canon(firstDown)})`);
+  }
+  // the ZMC is lost during the run: the restore after a failure is a move DOWN, so the same gate can refuse the very move that puts the nozzle back
+  const Rl = await replayRun(Tf, { ps: { zmcLostAfterZ: 3 } });
+  const badl = [];
+  const zsent = Rl.server.log.filter(l => l.noz === 1).map(l => l.to / PS_HEAD.ppm);
+  if (Rl.result !== false) badl.push(`ended ${Rl.result}`);
+  if (Rl.server.refused.length !== 1 || Rl.server.refused[0].code !== 'z_down_no_gantry_state') badl.push(`refusals ${canon(Rl.server.refused)}`);
+  if (canon(zsent) !== canon([4, 4.25, 4.5])) badl.push(`Z sent ${canon(zsent)}`);
+  if (!txt(Rl.text).includes(txt(plain(Rl.h.page('vcalMm(4.5)'))))) badl.push('does not say the nozzle stays at the last depth sent (4.50 mm)');
+  if (!noJunk(Rl.text)) badl.push('junk');
+  report('the server\'s Z-down gate, the ZMC lost before the RESTORE: the restore (a move down to the hand-set depth) is refused, the run ends there, and the page says the nozzle is where the last command left it (4.50 mm, a belief) - not at the depth the operator set',
+    badl.length === 0, `${badl.join(' | ')} :: ${Rl.text.slice(0, 260)}`);
+  // the page words every code the model can refuse with (REFUSAL_CODE_FA, outside the card's block; the harness stubs translateRefusal)
+  const codeTable = /const REFUSAL_CODE_FA = \{([\s\S]*?)\n\};/.exec(code);
+  const needCodes = ['z_down_no_gantry_state', 'z_down_gantry_moving', 'z_down_feeder_stroke', 'stop_pending', 'stop_halted'];
+  report('the page has Persian (REFUSAL_CODE_FA) for every code the server model can refuse a focus plan\'s command with', !!codeTable && needCodes.every(c => new RegExp(`\\b${c}:`).test(codeTable[1])),
+    needCodes.filter(c => !codeTable || !new RegExp(`\\b${c}:`).test(codeTable[1])).join(','));
+  // a STOP: the lamp's ON is the first command and is refused; Z UP is refused too (a decision of the server, docs/SAFETY-RESIDUALS.md 2026-10-21 step 13)
+  for (const stop of ['pending', 'halted']) {
+    const R = await replayRun(T, { ps: { stop } });
+    const bad = [];
+    if (R.result !== false) bad.push(`ended ${R.result}`);
+    if (R.h.ofKind('api').length !== 1 || !/camera\/light/.test(R.h.ofKind('api')[0].path)) bad.push(`commands ${canon(R.h.ofKind('api').map(c => c.path))}`);
+    if (R.server.log.length) bad.push('something was sent');
+    if (R.h.camCalls(/\/sample$/).length) bad.push('a sample');
+    if (!noJunk(R.text)) bad.push('junk');
+    report(`the server under a STOP (${stop}): the lamp's ON is the first command and is refused, nothing else is sent and no sample is asked`, bad.length === 0, `${bad.join(' | ')} :: ${R.text.slice(0, 200)}`);
+  }
+  // the server's model itself: an up move is never refused by the gantry rules, a Z that would pass the deepest allowed or the top is refused
+  const st = { z_homed: true, z_unhomed: [], z_heights: { z_1: 600, z_2: 0 } };
+  const m1 = psServer(st, { zmc: false });
+  report('the server model: with no ZMC an UP move and a no-op pass, a DOWN move is refused z_down_no_gantry_state; 42.01 mm is refused, above home is refused, an unhomed nozzle is refused whatever the direction',
+    m1.handle('/api/head/z-to?nozzle=1&mm=4.0000') === null && m1.handle('/api/head/z-to?nozzle=1&mm=4.0000') === null && m1.handle('/api/head/z-to?nozzle=1&mm=4.2500').code === 'z_down_no_gantry_state'
+    && psServer(st).handle('/api/head/z-to?nozzle=1&mm=42.0100').text.includes('Z limit') && psServer(st).handle('/api/head/z-to?nozzle=1&mm=-0.0100') !== null
+    && psServer({ z_homed: true, z_unhomed: [1], z_heights: { z_1: 600 } }).handle('/api/head/z-to?nozzle=1&mm=0.0000') !== null, canon(m1.refused));
+}
+// ---- the refusals the service gave in the middle of a run: the page shows them in its words, with their figures, and stops sending ----
+for (const [name, T] of Object.entries(WIRE.sample_refusals)) {
+  const R = await replayRun({ begin: T.begin, samples: [T.sample], finish: null });
+  const ans = T.sample.answer, d = ans.detail || {};
+  const t = R.text, tt = txt(t);
+  const nn = (x, dg) => plain(R.h.page(`vcalN(${x}, ${dg})`));
+  const sec = x => plain(R.h.page(`VCAL_SEC(${x})`));
+  const FIGS = {
+    not_settled: () => [sec(d.t), nn(d.spread * 100, 1), nn(d.tol * 100, 1)],
+    pose_mismatch: () => [nn(d.k, 0), nn(d.x, 3), nn(d.y, 3), nn(d.px, 3), nn(d.py, 3), nn(d.tol_mm, 3)],
+    camera_stale: () => [sec(d.age)],
+    not_found: () => [],
+    focus_no_signal: () => [],
+  };
+  const miss = (FIGS[name] ? FIGS[name]() : []).filter(w => !tt.includes(txt(w)));
+  const bad = [];
+  const opsBefore = execOps({ begin: T.begin, samples: [] }).filter(o => o.op !== 'measure');
+  const wantCmds = opsBefore.map(opPath).filter(Boolean);
+  if (R.result !== false) bad.push(`ended ${R.result}`);
+  if (canon(R.h.ofKind('api').map(c => c.path)) !== canon(wantCmds)) bad.push(`commands ${canon(R.h.ofKind('api').map(c => c.path))}`);
+  if (R.mism.length) bad.push(R.mism.join('; '));
+  if (R.h.camCalls(/\/sample$/).length !== 1 || R.h.camCalls(/\/sample$/)[0].body.i !== T.sample.request.i) bad.push('the one sample was not asked at the planned index');
+  if (R.h.camCalls(/\/finish$/).length) bad.push('a finish after a refused sample');
+  if (R.h.camCalls(/\/cancel$/).length !== 1) bad.push(`${R.h.camCalls(/\/cancel$/).length} cancels`);
+  if (R.h.errors.length) bad.push(R.h.errors.map(e => e.message).join('|'));
+  if (!noJunk(t) || REASONS.some(r => new RegExp(`\\b${r}\\b`).test(t))) bad.push('junk or a reason id in the words');
+  if (!tt.includes(txt(plain(R.h.page('vcalMm(4)'))))) bad.push('does not say where the nozzle is (the top of the window, 4.00 mm)');
+  report(`REAL answers, a sample refused in the middle of a run (${name}): the page sends the plan's commands up to it, then no more, cancels the session, and says it in Persian with the service's figures and where the nozzle is`,
+    bad.length === 0 && miss.length === 0, `${bad.join(' | ')} || missing ${miss.join(' | ')} :: ${t.slice(0, 300)}`);
+}
+// ---- the refusals at begin: the page's words for the service's real detail ----
+for (const [name, T] of Object.entries(WIRE.begin_refusals)) {
+  const ans = T.answer, d = ans.detail || {};
+  const status = Object.assign(clone(T.request.status), { gantry_enabled: true, datum_set: true, moving: false });
+  const h = harness({ status, begin: () => clone(ans), inputs: { vcalFocusNoz: String(T.request.params.nozzle) } });
+  const r = await h.run('vcalFocus()');
+  const t = ftext(h), tt = txt(t);
+  const bad = [];
+  const sent = h.camCalls(/^\/session\/begin$/).length;
+  if (r !== false) bad.push(`ended ${r}`);
+  if (h.ofKind('api').length || h.confirms.length) bad.push('a command or a confirm after a refused begin');
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  if (!noJunk(t) || REASONS.some(r => new RegExp(`\\b${r}\\b`).test(t))) bad.push('junk or a reason id in the words');
+  if (!/هیچ (حرکتی|برنامه‌ای) شروع نشد/.test(t) && ans.reason !== 'session_busy') bad.push('does not say that nothing moved');
+  // the words the service's own refusal gets when it reaches the page (the page may have refused first with its own check, which the twin above covers)
+  const direct = plain(h.page(`visionFa(${JSON.stringify({ reason: ans.reason, detail: ans.detail })}, undefined, Object.assign(vcalFocusInit({ nozzle: ${T.request.params.nozzle} }), { z: 0, zRef: ${(T.request.status.z_heights.z_1 || 0) / 100}, z0: ${(T.request.status.z_heights.z_1 || 0) / 100}, ppm: 100, moves: 0 }))`));
+  const dd = txt(direct);
+  if (!noJunk(direct) || direct.length < 40) bad.push('the service\'s own answer, worded directly, is junk');
+  if (!dd.includes(txt('رفع:')) && ans.reason !== 'session_busy') bad.push('the service\'s answer has no way out in its words');
+  // the z_max variant (the hand-set depth is past the host's deepest Z) speaks of those two depths; the room variant of the room and the least room
+  const fx2 = { focus_window_too_short: () => (typeof d.z_max_mm === 'number' && d.z_ref_mm > d.z_max_mm ? [plain(h.page(`vcalMm(${d.z_ref_mm})`)), plain(h.page(`vcalMm(${d.z_max_mm})`))]
+    : [plain(h.page(`vcalMm(${d.room_mm})`)), plain(h.page(`vcalMm(${d.need_mm})`))]) };
+  const miss = (fx2[ans.reason] ? fx2[ans.reason]() : []).filter(w => !dd.includes(txt(w)));
+  report(`REAL answers, a begin refused (${name}): ${sent ? 'the page sends the begin, ' : 'the page\'s own check refuses first, '}shows Persian and no id, moves nothing, asks nothing, and the service's own answer is worded with its figures`,
+    bad.length === 0 && miss.length === 0, `${bad.join(' | ')} || missing ${miss.join(' | ')} :: ${t.slice(0, 200)} || ${direct.slice(0, 200)}`);
+}
+// ---- the live route (the monitor): the page asks for exactly this, and words every answer ----
+for (const [name, T] of Object.entries(WIRE.route)) {
+  const h = harness({ focus: () => clone(T.answer) });
+  h.page('vcalSharpToggle()');
+  await h.advance(1100);
+  const calls = h.camCalls(/^\/focus/);
+  const out = plain(h.out('vcalSharpOut'));
+  const want = `/focus?${Object.entries(T.request.query).map(([k, v]) => `${k}=${v}`).join('&')}`;
+  const a = T.answer;
+  const nn = (x, dg) => plain(h.page(`vcalN(${x}, ${dg})`)), sc = x => plain(h.page(`vcalSc(${x})`));
+  const bad = [];
+  if (calls.length < 1 || calls[0].path !== want) bad.push(`the page asked ${calls.map(c => c.path)}; the service's recorded request is ${want}`);
+  if (h.errors.length) bad.push(h.errors.map(e => e.message).join('|'));
+  if (!noJunk(out) || out.length < 20) bad.push('junk or empty');
+  const must = a.ok ? [`تیزی ${sc(a.score)}`, a.resolved === false ? 'پس جا افتادنش معنی ندارد' : a.settled ? 'عدد جا افتاده' : 'عدد هنوز جا نیفتاده', `روشنایی ${nn(a.mean, 1)}`, `فریم #${nn(a.seq, 0)}`]
+    : a.reason === 'focus_dark' ? [nn(a.detail.mean, 1)] : a.reason === 'camera_stale' ? [nn(a.detail.age, 1)] : [];
+  const miss = must.filter(w => !txt(out).includes(txt(w)));
+  // a reading whose score is not above its own noise is NOT called settled or unsettled: neither of those sentences is said for it
+  if (a.ok && a.resolved === false && (out.includes('عدد جا افتاده') || out.includes('عدد هنوز جا نیفتاده'))) miss.push('a settled/unsettled sentence for an unresolved reading');
+  report(`REAL answers, the live route (${name}): the page asks ${want}, and its line carries the answer's own figures in Persian digits (${a.ok ? 'a reading' : 'a refusal: ' + a.reason})`,
+    bad.length === 0 && miss.length === 0, `${bad.join(' | ')} || missing ${miss.join(' | ')} :: ${out.slice(0, 260)}`);
+  h.page('vcalSharpToggle()');
+}
+// ---- every reason the service answered on the focus path, as the page words it ----
+{
+  const seen = new Set();
+  const take = a => { if (a && a.reason) seen.add(a.reason); };
+  for (const T of Object.values(WIRE.runs)) { take(T.begin.answer); T.samples.forEach(s => take(s.answer)); take(T.finish.answer); }
+  for (const T of Object.values(WIRE.begin_refusals)) take(T.answer);
+  for (const T of Object.values(WIRE.sample_refusals)) take(T.sample.answer);
+  for (const T of Object.values(WIRE.route)) take(T.answer);
+  const h = harness();
+  const keys = new Set(h.page('Object.keys(VISION_FA)'));
+  const lack = [...seen].filter(r => !keys.has(r) || !REASONS.includes(r));
+  const bare = [...seen].map(r => [r, plain(h.page(`visionFa({ reason: ${JSON.stringify(r)}, detail: {} })`))]);
+  report(`every reason the service answered in the recorded runs (${seen.size}: ${[...seen].sort().join(', ')}) is in vision_session.REASONS and has Persian on the page`,
+    seen.size >= 15 && lack.length === 0 && bare.every(([r, t]) => t.length > 30 && noJunk(t)), `${lack.join(',')} ${bare.filter(([r, t]) => !(t.length > 30 && noJunk(t))).map(([r]) => r)}`);
 }
 
 done();

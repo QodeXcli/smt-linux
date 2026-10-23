@@ -966,6 +966,13 @@ class CameraWorker(threading.Thread):
 #   /api/v2/health?cam=bottom                 can this camera be measured on, and if not, why
 #   /api/v2/dots?cam=top&pitch_mm=1.0         one plate image: the fit_plate summary
 #   /api/v2/tip?cam=bottom&near=u,v           the nozzle tip, sub-pixel
+#   /api/v2/focus?cam=bottom&frames=3         the detection-free focus score of the bottom camera's
+#                                             middle (vision_core.focus_stats): the median of N fresh
+#                                             frames. No tip detection, no bottom map (it is not held
+#                                             to any calibration's camera or size), and NEVER a
+#                                             refusal for 'not settled' (settled false comes back with
+#                                             the number, so an operator focusing by hand sees it);
+#                                             focus_dark / focus_no_signal when there is nothing to score
 # optional on dots and tip: frames=N, how many fresh frames must agree - 2..5 top, 3..5 bottom,
 # default the minimum (fewer could not fail the settle check); on tip: search_px.
 #   /api/v2/cal/active                        the active record of each kind, and the bridges
@@ -981,7 +988,9 @@ class CameraWorker(threading.Thread):
 #                                 envelope}; kind plate (B1), tipgrid (B2), axes (B3), or the part
 #                                 kinds (C7): part (a part on the nozzle, executor page or server:
 #                                 disposition evidence), part_turns (the R scale: disposition record,
-#                                 r_cal) and part_verify (the residuals: disposition report)
+#                                 r_cal) and part_verify (the residuals: disposition report), and
+#                                 focus (the nozzle-tip autofocus: disposition report, no bottom map,
+#                                 no gantry move; Z only - see vision_session.plan_focus)
 #   /api/v2/session/<id>/sample   {i, status} -> the settled fresh frames of step i measured:
 #                                 {ok, live, replace_remaining?, insert?} or {ok false, reason,
 #                                 detail, abort}
@@ -990,8 +999,10 @@ class CameraWorker(threading.Thread):
 #                                 (disposition evidence) answers {ok, verdict, reason, detail, r_steps,
 #                                 gantry_add_mm, rotate_deg_actual, sigma_um, evidence_ids, result}:
 #                                 its verdict is stored as evidence (pick_verify or pick_reject), nothing
-#                                 is activated, and a reject carries no correction numbers. part_verify
-#                                 (disposition report) stores nothing.
+#                                 is activated, and a reject carries no correction numbers. A report
+#                                 (part_verify, focus) stores nothing and answers {ok, verdict, reason,
+#                                 detail, result}: part_verify's verdict is "report" with reason null;
+#                                 focus gives "ok" or "fail" with the check that blocked as the reason.
 #   /api/v2/session/<id>/cancel   ends the session (and stops nothing that is moving)
 #   /api/v2/cal/activate?id=      makes a warn-level record active; a fail-level one is refused
 # A session PLANS motion and never sends any: the page executes the plan through the PS server
@@ -1079,6 +1090,8 @@ V2_REASONS = (
     # not in section 7 (see above)
     "no_lattice", "camera_reconnected", "vision_unavailable", "internal_error",
     "bad_request", "bad_json", "not_found", "method_not_allowed",
+    # the focus route (the autofocus's score, read by the monitor): nothing to score
+    "focus_dark", "focus_no_signal",
 )
 
 # The calibration store: vision_session.Store(VCAL_ROOT) - records/<id>.json, never
@@ -1278,7 +1291,9 @@ def _settled(cam, n, measure, spread_of, tol, check_identity=True, what=None):
     new frames each time, for at most SETTLE_TIMEOUT_S - then not_settled: a gantry still
     ringing or a part still swinging biases a measurement, and averaging does not remove it.
     what: the session measurement's kind, given back in not_settled's detail when set (a
-    sharpness spread is a fraction of the mean, not pixels).
+    sharpness or focus spread is a fraction of the mean, not pixels).
+    tol: a number, or a function of the frames' results when the tolerance depends on them (the
+    focus score's does: it is wider where the score is small against its noise).
     A frame the measurement fails on ends the call with that failure (ok false, status 200).
     Returns (frames, results, spread, seconds)."""
     t0 = time.monotonic()
@@ -1293,17 +1308,20 @@ def _settled(cam, n, measure, spread_of, tol, check_identity=True, what=None):
                 raise refusal
             res.append(r)
         spread = spread_of(res)
+        limit = tol(res) if callable(tol) else tol
         elapsed = time.monotonic() - t0
-        if spread <= tol:       # a NaN spread is never settled
+        if spread <= limit:     # a NaN spread is never settled
             return got, res, float(spread), elapsed
         if elapsed >= SETTLE_TIMEOUT_S:
             extra = {"what": what} if what else {}
-            if what != "sharpness":
+            if what not in ("sharpness", "focus"):
                 # What the last attempt's frames were, so a reader can tell a tip that moved from a detector that
                 # changed its mind (cause: candidate | soft_edge | moving; frames: u, v, r_px, ... of each).
                 extra.update(vcore.settle_cause(res) or {})
+            if callable(tol):
+                limit = round(limit, 4) if math.isfinite(limit) else None
             raise _V2Refusal(200, "not_settled", cam=cam, t=round(elapsed, 2),
-                             spread=round(spread, 3) if math.isfinite(spread) else None, tol=tol, **extra)
+                             spread=round(spread, 3) if math.isfinite(spread) else None, tol=limit, **extra)
 
 
 def _frames_block(got, spread, elapsed):
@@ -1435,6 +1453,48 @@ def _v2_health(qs):
         "pixel_format": _fmt_name(meta) if meta else None, "mono8": mono8,
         "calibration": ident, "hook_fault": slot.fault,
     }
+
+
+def _v2_focus(qs):
+    """GET /api/v2/focus?cam=bottom&frames=3: the detection-free focus score of the middle of the camera's
+    picture (vision_core.focus_stats, its central 60 %), the median of N fresh frames. For the operator who
+    focuses by hand: it needs no tip to be found, no bottom map and no session, and it NEVER refuses for 'not
+    settled' - the frames' spread and the tolerance come back with settled true or false, beside the number;
+    settled is null (and resolved false) where the score does not stand clear of its own noise
+    (vision_core.focus_depth), since a flag about a number that means nothing means nothing either.
+    focus_dark (ok false, detail {cam, mean, min}) when the middle is darker than FOCUS_MEAN_MIN;
+    focus_no_signal when a frame has no finite score; the usual camera refusals (camera_stale, pixel_format,
+    image_size_changed within the request, camera_reconnected) are unchanged. It is NOT held to any calibration
+    record's camera or image size (check_identity False, as every session is not): a score needs no bottom map, and
+    a stale record must not stop the one tool that works without one. Sends no motion and stores nothing.
+    SIMULATED only: no frame of this machine's camera has been scored."""
+    cam = _q_cam(qs, "bottom")
+    n = _q_frames(qs, cam)
+    t0 = time.monotonic()
+    got = _fresh_frames(cam, n, check_identity=False)
+    stats = []
+    for seq, img, _meta in got:
+        try:
+            stats.append(vcore.focus_stats(img))
+        except ValueError as e:
+            raise _V2Refusal(200, "focus_no_signal", cam=cam, seq=seq, why="unusable_frame", error=str(e))
+    problems = [vcore.frame_problem(st) for st in stats]
+    low = min(st["mean"] for st in stats)
+    if "dark" in problems:
+        raise _V2Refusal(200, "focus_dark", cam=cam, mean=round(low, 2), min=vcore.FOCUS_MEAN_MIN)
+    if "no_signal" in problems:
+        raise _V2Refusal(200, "focus_no_signal", cam=cam, why="not_finite", mean=round(low, 2))
+    dep = vcore.focus_depth(stats)
+    sig_n = sorted(st["sig_n"] for st in stats)[len(stats) // 2]
+    out = {"ok": True, "cam": cam, "score": dep["score"], "sigma": dep["sigma"], "mean": dep["mean"], "sat": dep["sat"],
+           "sig_n": sig_n, "roi": [int(t) for t in stats[-1]["roi"]], "frames": len(got), "spread": dep["spread"],
+           "tol": dep["tol"], "resolved": dep["resolved"],
+           # settled means something only where the score stands clear of its own noise: on a textureless field the
+           # tolerance is infinite and the flag would read true of a number that is noise; there it is null (unknown)
+           "settled": dep["settled"] if dep["resolved"] else None}
+    out.update(_frames_block(got, dep["spread"], time.monotonic() - t0))
+    out.pop("spread_px", None)      # a fraction of the score here, not pixels
+    return 200, out
 
 
 def _v2_dots(qs):
@@ -1610,6 +1670,24 @@ def _sharp_spread(res):
     return (max(vals) - min(vals)) / m
 
 
+def _focus_spread(res):
+    """The focus score's spread over the frames of one depth (vision_core.focus_spread of their V). A frame
+    the session will judge unusable (dark, no signal: its `problem`) makes the depth settled AT ONCE, so the
+    session ends the scan on it instead of this call waiting for frames that will never agree."""
+    if any(r.get("problem") for r in res):
+        return 0.0
+    return vcore.focus_spread([r["v"] for r in res])
+
+
+def _focus_tol(res):
+    """The tolerance of _focus_spread for these frames: vision_core.focus_settle_tol of the pessimistic noise
+    and the median score - at least FOCUS_SETTLE_REL, more far from focus where the score is small against
+    its noise."""
+    if any(r.get("problem") for r in res):
+        return 1.0
+    return vcore.focus_depth(res)["tol"]
+
+
 def _verified_active():
     """The active records as a session may use them: {kind: record} for each that still hashes
     to its id and whose samples match (Store.verify), and {kind: {id, verified: False, why}} -
@@ -1679,7 +1757,7 @@ def _v2_session_sample(sid, qs, data):
     which the session answers with an ask step (ok, and an ask op in replace_remaining); a camera
     problem (camera_stale, not_settled, pixel_format...) does not end it. Each measurement settles
     by its own rule: dots DOTS_SETTLE_PX, a tip TIP_SETTLE_PX, a focus sweep's sharpness
-    SHARP_SETTLE_REL."""
+    SHARP_SETTLE_REL, and the autofocus's score vision_core.focus_settle_tol (noise-aware)."""
     def work(live):
         core = live.core
         i = data.get("i")
@@ -1703,6 +1781,11 @@ def _v2_session_sample(sid, qs, data):
             spread_of, tol = _dots_spread, DOTS_SETTLE_PX
         elif spec["what"] == "sharpness":
             spread_of, tol = _sharp_spread, SHARP_SETTLE_REL
+        elif spec["what"] == "focus":
+            # The autofocus (vision_session.FocusSession): the score's spread over the frames, held to a
+            # tolerance that depends on the frames (noise-aware). A frame that does not settle ends the run
+            # as not_settled (what focus) - at the nozzle's last sent depth; nothing here retries.
+            spread_of, tol = _focus_spread, _focus_tol
         else:
             spread_of, tol = _tip_spread, TIP_SETTLE_PX
         try:
@@ -1810,10 +1893,14 @@ def _v2_session_finish(sid, qs, data):
                          "evidence_ids": {"record": rid, "images": [c["image"] for c in crops]},
                          "result": answer_res}
         if fin.get("disposition") == "report":
-            # part_verify: the residuals, reported. Nothing is stored and nothing is corrected.
+            # part_verify and the autofocus: the report, with the verdict, reason and detail the session
+            # gave (part_verify's are "report", None and {} - its answer is unchanged). Nothing is stored
+            # and nothing is corrected. A focus FAIL is still ok true here: the report was made; the
+            # verdict says what blocked it, and the nozzle was already sent back to the hand-set depth.
             _session_drop(live)
             return 200, {"ok": True, "session_id": sid, "kind": fin["kind"], "disposition": "report",
-                         "verdict": fin["verdict"], "reason": None, "detail": {}, "result": fin["result"]}
+                         "verdict": fin["verdict"], "reason": fin.get("reason"), "detail": fin.get("detail") or {},
+                         "result": fin["result"]}
         rid, images, activated, active = _save_calibration(fin, sid)
         _session_drop(live)
         level = fin["verdict"]["level"]
@@ -1902,6 +1989,7 @@ _V2_GET = {
     "/api/v2/health": _v2_health,
     "/api/v2/dots": _v2_dots,
     "/api/v2/tip": _v2_tip,
+    "/api/v2/focus": _v2_focus,
     "/api/v2/cal/active": _v2_cal_active,
     "/api/v2/cal/history": _v2_cal_history,
 }

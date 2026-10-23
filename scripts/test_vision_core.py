@@ -1135,6 +1135,114 @@ check("C6 plan_axes, axes_nozzle_ops, AxesSession, its on_measure_failure (the j
       "enforced by a controller or drive, the boards acknowledge nothing, and 106r unproven",
       not any(c6_missing.values()), repr(c6_missing))
 
+# The nozzle-tip autofocus (session kind focus) plans and decides every Z move of one nozzle, in steps, over the bottom camera,
+# and raises the others, so each function that plans, bounds, words, decides or ends a move names every standing residual in
+# its docstring - the six sentences of C5 (the first letter's case is folded: some start a sentence, some do not) and the
+# C6 words. A docstring that loses one fails here, so the residual cannot drop out of the text unseen.
+FOCUS_RESIDUAL_DOCS = {
+    "focus_params": vsess.focus_params,
+    "focus_envelope": vsess.focus_envelope,
+    "focus_move_ops": vsess.focus_move_ops,
+    "plan_focus": vsess.plan_focus,
+    "FocusSession": vsess.FocusSession,
+    "FocusSession._checked": vsess.FocusSession._checked,
+    "FocusSession._accept": vsess.FocusSession._accept,
+    "FocusSession._fail": vsess.FocusSession._fail,
+    "FocusSession._scan_ops": vsess.FocusSession._scan_ops,
+    "FocusSession._estimate_ops": vsess.FocusSession._estimate_ops,
+    "FocusSession._restore_ops": vsess.FocusSession._restore_ops,
+    "FocusSession._after_depth": vsess.FocusSession._after_depth,
+    "FocusSession._after_verify": vsess.FocusSession._after_verify,
+    "FocusSession._preconditions": vsess.FocusSession._preconditions,
+    "_raise_ops": vsess._raise_ops,
+    "FocusScan": vc.FocusScan,
+    "FocusScan.first_z": vc.FocusScan.first_z,
+    "FocusScan.feed": vc.FocusScan.feed,
+}
+focus_missing = {name: [s for s in C5_RESIDUAL_SENTENCES if s.lower() not in " ".join((obj.__doc__ or "").split()).lower()]
+                 + [w for w in C6_RESIDUAL_WORDS if w not in " ".join((obj.__doc__ or "").split())]
+                 for name, obj in FOCUS_RESIDUAL_DOCS.items()}
+check("focus: focus_params, focus_envelope, focus_move_ops, plan_focus, _raise_ops, FocusSession and the methods that plan or decide its Z moves "
+      "(_preconditions, _checked, _scan_ops, _estimate_ops, _restore_ops, _accept, _after_depth, _after_verify, _fail), and FocusScan with first_z and feed, "
+      "state every standing residual in full: the single-channel E-stop that needs a person, no EDM, no guard interlock, racking "
+      "undetected, no controller or drive travel limit, the boards acknowledge nothing, no stop proven to reach a Z lift, and 106r unproven",
+      not any(focus_missing.values()), repr(focus_missing))
+
+
+# The list above is not left to memory: the functions that plan or decide a Z move are FOUND in the source (ast), so a NEW one fails here until its
+# docstring is registered above (or, for the other kinds' emitters, until somebody has classified it below). What is found:
+#   - in vision_session.py, every function that builds a Z op (_op("z", ...)), and, inside the focus group (FocusSession's members, focus_*, plan_focus and
+#     the two private helpers of it), every function that calls a Z-building one, focus_move_ops or _replace_after, or calls one of those in turn;
+#   - in vision_core.py, every public method of FocusScan (the only ways to learn the next depth: first_z, feed).
+def _ast_functions(path):
+    """{qualified name: (the names it calls, whether it builds a Z op)} for every function and method of a module (nested ones as well)."""
+    with open(path, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), filename=path)
+    found = {}
+
+    def visit(node, prefix, in_class):
+        for ch in ast.iter_child_nodes(node):
+            if isinstance(ch, ast.ClassDef):
+                visit(ch, prefix + ch.name + ".", True)
+            elif isinstance(ch, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                calls, builds_z = set(), False
+                for n in ast.walk(ch):
+                    if isinstance(n, ast.Call):
+                        fn = n.func
+                        name = fn.attr if isinstance(fn, ast.Attribute) else getattr(fn, "id", None)
+                        calls.add(name)
+                        if name == "_op" and n.args and isinstance(n.args[0], ast.Constant) and n.args[0].value == "z":
+                            builds_z = True
+                    elif isinstance(n, ast.Dict):
+                        for k, v in zip(n.keys, n.values):
+                            if isinstance(k, ast.Constant) and k.value == "op" and isinstance(v, ast.Constant) and v.value == "z":
+                                builds_z = True
+                props = [d for d in ch.decorator_list if isinstance(d, ast.Name) and d.id == "property"]
+                found[prefix + ch.name] = (calls, builds_z, bool(props))
+                visit(ch, prefix + ch.name + ".", False)
+
+    visit(tree, "", False)
+    return found
+
+
+def _z_deciders(funcs):
+    """The focus group's functions that plan or decide a Z move: the seeds (they build a Z op or call focus_move_ops / _replace_after) and, to a
+    fixed point, whoever calls one of them."""
+    group = {q: v for q, v in funcs.items() if q.startswith("FocusSession") or q.startswith("focus_") or q in ("plan_focus", "_focus_measure_op", "_focus_why_scan")}
+    deciding = {q for q, (calls, builds_z, _p) in group.items() if builds_z or calls & {"focus_move_ops", "_replace_after"}}
+    grew = True
+    while grew:
+        grew = False
+        names = {q.split(".")[-1] for q in deciding}
+        for q, (calls, _z, _p) in group.items():
+            if q not in deciding and calls & names:
+                deciding.add(q)
+                grew = True
+    return deciding
+
+
+vsess_funcs = _ast_functions(vsess.__file__)
+found_deciders = _z_deciders(vsess_funcs)
+# the other kinds' builders of a Z op (the gantry-moving kinds, the part kinds): classified, not claimed - their residual statements are the C5 / C6
+# checks above and the part kinds' own tests
+OTHER_KINDS_Z_BUILDERS = {"_axes_head", "_axes_tail", "AxesSession._raise_now", "_part_head_ops"}
+found_emitters = {q for q, (_c, builds_z, _p) in vsess_funcs.items() if builds_z}
+unclassified = sorted(q for q in found_emitters | found_deciders if q not in FOCUS_RESIDUAL_DOCS and q not in OTHER_KINDS_Z_BUILDERS)
+check("focus: every function of vision_session.py that builds a Z op, and every focus function that plans or decides a Z move (found by ast: it "
+      "builds one, calls focus_move_ops or _replace_after, or calls such a function), is in FOCUS_RESIDUAL_DOCS (docstring checked above) or is "
+      "classified as another kind's builder - a new one fails here until somebody has decided",
+      len(found_deciders) >= 8 and not unclassified, "unclassified: %s; found %d deciders" % (unclassified, len(found_deciders)))
+check("... and the discovery finds what the hand-picked list was written for (focus_move_ops, plan_focus, _checked, _scan_ops, _estimate_ops, _restore_ops, "
+      "_after_depth, _fail, _accept, _preconditions), so it is not an empty net",
+      {"focus_move_ops", "plan_focus", "FocusSession._checked", "FocusSession._scan_ops", "FocusSession._estimate_ops", "FocusSession._restore_ops",
+       "FocusSession._after_depth", "FocusSession._fail", "FocusSession._accept", "FocusSession._preconditions"} <= found_deciders,
+      str(sorted(found_deciders)))
+vc_funcs = _ast_functions(vc.__file__)
+scan_public = sorted(q for q, (_c, _z, is_prop) in vc_funcs.items()
+                     if q.startswith("FocusScan.") and q.count(".") == 1 and not q.split(".")[1].startswith("_") and not is_prop)
+check("focus: every public method of FocusScan (the ways to learn the next depth) is in FOCUS_RESIDUAL_DOCS: a new one fails here until its docstring states the residuals",
+      scan_public == ["FocusScan.feed", "FocusScan.first_z"] and all(q in FOCUS_RESIDUAL_DOCS for q in scan_public), str(scan_public))
+
 # C6 review: the Z scale is never assumed, a tip is seen to turn only above the floor and on a circle, a still tip
 # gives no offset, R's residual is stated where a run ends, and the first measured tip's expected pixel moves by J.
 def zcfg(st, cfg):

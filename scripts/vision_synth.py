@@ -354,7 +354,7 @@ class FakeRig:
     (FrameSlot.fresh drops the one in flight). log lists every op applied, with its outcome."""
 
     def __init__(self, x=300.0, y=250.0, ppm=500.0, limits=None, pose_noise_mm=0.0, seed=0, datum_id="rigdatum0001",
-                 nozzle_count=12, z_ppm=100.0):
+                 nozzle_count=12, z_ppm=100.0, z_max_down_mm=None):
         self.ppm = float(ppm)
         self.pulses = [int(round(x * self.ppm)), int(round(y * self.ppm))]
         self.g_ref = np.array([self.pulses[0] / self.ppm, self.pulses[1] / self.ppm])
@@ -366,6 +366,7 @@ class FakeRig:
         self.datum_id = datum_id
         self.nozzle_count = int(nozzle_count)
         self.z_ppm = float(z_ppm)
+        self.z_max_down_mm = None if z_max_down_mm is None else float(z_max_down_mm)    # the host's deepest Z (status.z_cfg); None: not reported
         self.z = {n: 0.0 for n in range(1, self.nozzle_count + 1)}      # commanded mm down
         self.z_phys = None          # freeze_z(): the heights the nozzles really stay at
         self.r_frozen = {}          # freeze_r(): {nozzle: the R steps it stays at}
@@ -559,7 +560,8 @@ class FakeRig:
                 "r_steps": {"r_%d" % n: s for n, s in self.r.items()},
                 "rotations": {"r_%d" % n: s / 17.778 for n, s in self.r.items()},
                 "limits": dict(self.limits), "nozzle_count": self.nozzle_count,
-                "z_cfg": {"z_pulses_per_mm": self.z_ppm}, "armed": True}
+                "z_cfg": dict({"z_pulses_per_mm": self.z_ppm},
+                              **({} if self.z_max_down_mm is None else {"z_max_down_mm": self.z_max_down_mm})), "armed": True}
 
     def apply(self, op):
         """Execute one plan op. Returns {ok} or {error} the way the server answers; a measure op

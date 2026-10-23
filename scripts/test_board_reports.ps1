@@ -338,14 +338,17 @@ Drain
 # (5) The real Invoke-HeadInit, the board's replies fired from the head's address
 # ==========================================================================================
 $script:frames.Clear()
-$script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; Send-From $HeadIp 'P' }
+# $script:tP is the stopwatch reading when the stub sends P (-1 when the reset never sent it): the detail of a failure
+# says how much of the time came before P was sent and how much after, so a slow CI run shows which part was slow.
+$script:tP = -1.0
+$script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; $script:tP = $sw.Elapsed.TotalSeconds; Send-From $HeadIp 'P' }
 $machineState.z_homed = $false; $machineState.z_unhomed = @()
 for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 500 }
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 $hi = Invoke-HeadInit 10
 $sw.Stop()
 $heads = @($script:frames | Where-Object { $_ -like 'HEAD:*' })
-Check ($hi.ok -and $hi.reset_done -and (@($hi.homed) -join ',') -eq '1,2,3,4,5,6,7,8' -and @($hi.missing).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 3) "(5) the real head reset, answered z1..z8 then P from 127.0.0.2, homes 8 nozzles and completes in $([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s" ("ok=$($hi.ok) done=$($hi.reset_done) homed=$(@($hi.homed) -join ',') msg=$($hi.msg)")
+Check ($hi.ok -and $hi.reset_done -and (@($hi.homed) -join ',') -eq '1,2,3,4,5,6,7,8' -and @($hi.missing).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 3) "(5) the real head reset, answered z1..z8 then P from 127.0.0.2, homes 8 nozzles and completes in $([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s" ("ok=$($hi.ok) done=$($hi.reset_done) homed=$(@($hi.homed) -join ',') msg=$($hi.msg) P_sent_at=$([Math]::Round($script:tP, 2)) s, returned_at=$([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s")
 $zeroed = $true; for ($n = 1; $n -le 8; $n++) { if ([int]$machineState.z_heights["z_$n"] -ne 0) { $zeroed = $false } }
 Check ($zeroed -and $machineState.z_homed -and @($machineState.z_unhomed).Count -eq 0 -and $heads.Count -eq 17 -and $heads[-1] -eq 'HEAD:101w' -and $script:frames.Count -eq 17) "(5) every nozzle recorded at 0; the reset sent its 17 head frames (8 parameters, 8 outputs, 101w) and nothing else"
 Check ((@($zLog | Where-Object { $_.cmd -eq '101w' }).Count -ge 1)) "(5) the head reset's 101w is in the Z log"

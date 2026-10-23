@@ -125,6 +125,8 @@ $script:replyText = ""
 $script:headFailCmds = @()
 function Send-Head-Udp([string]$cmd) {
     [void]$script:frames.Add("HEAD:" + $cmd)
+    # Check (5) only: when each head frame left, in seconds from the start of its Invoke-HeadInit, so a slow run shows the gap.
+    if ($null -ne $script:headTrace) { [void]$script:headTrace.Add($cmd + "@" + [Math]::Round($sw.Elapsed.TotalSeconds, 3)) }
     if ($cmd -eq '101w' -and $null -ne $script:onReset) { & $script:onReset }
     $ok = [bool]$script:headSendOk
     if (@($script:headFailCmds) -ccontains $cmd) { $ok = $false }
@@ -344,14 +346,19 @@ $script:tP = -1.0
 $script:onReset = { for ($n = 1; $n -le 8; $n++) { Send-From $HeadIp "z$n" }; $script:tP = $sw.Elapsed.TotalSeconds; Send-From $HeadIp 'P' }
 $machineState.z_homed = $false; $machineState.z_unhomed = @()
 for ($n = 1; $n -le 8; $n++) { $machineState.z_heights["z_$n"] = 500 }
+$script:headTrace = New-Object System.Collections.ArrayList
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
+[void]$script:headTrace.Add("start@0")
 $hi = Invoke-HeadInit 10
 $sw.Stop()
+$headTraceText = $script:headTrace -join ' '
+$script:headTrace = $null
 $heads = @($script:frames | Where-Object { $_ -like 'HEAD:*' })
 # The bound is the 10 s this check gives Invoke-HeadInit, not the 3 s it had before. The 3 s had no documented basis, and on CI
 # the reset took 3.97 s with every nozzle homed and P read (hamed chose 10 s on 2026-10-23; the P timing in the detail is kept).
 # A reset that finishes slower than its own timeout still fails here, and so does any reset that never reports P or a nozzle.
-Check ($hi.ok -and $hi.reset_done -and (@($hi.homed) -join ',') -eq '1,2,3,4,5,6,7,8' -and @($hi.missing).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 10) "(5) the real head reset, answered z1..z8 then P from 127.0.0.2, homes 8 nozzles and completes in $([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s" ("ok=$($hi.ok) done=$($hi.reset_done) homed=$(@($hi.homed) -join ',') msg=$($hi.msg) P_sent_at=$([Math]::Round($script:tP, 2)) s, returned_at=$([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s")
+Check ($hi.ok -and $hi.reset_done -and (@($hi.homed) -join ',') -eq '1,2,3,4,5,6,7,8' -and @($hi.missing).Count -eq 0 -and $sw.Elapsed.TotalSeconds -lt 10) "(5) the real head reset, answered z1..z8 then P from 127.0.0.2, homes 8 nozzles and completes in $([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s" ("ok=$($hi.ok) done=$($hi.reset_done) homed=$(@($hi.homed) -join ',') msg=$($hi.msg) P_sent_at=$([Math]::Round($script:tP, 2)) s, returned_at=$([Math]::Round($sw.Elapsed.TotalSeconds, 2)) s, frames: $headTraceText")
+"     (5) timing, printed on every run: head frames as cmd@seconds from the start of Invoke-HeadInit: $headTraceText"
 $zeroed = $true; for ($n = 1; $n -le 8; $n++) { if ([int]$machineState.z_heights["z_$n"] -ne 0) { $zeroed = $false } }
 Check ($zeroed -and $machineState.z_homed -and @($machineState.z_unhomed).Count -eq 0 -and $heads.Count -eq 17 -and $heads[-1] -eq 'HEAD:101w' -and $script:frames.Count -eq 17) "(5) every nozzle recorded at 0; the reset sent its 17 head frames (8 parameters, 8 outputs, 101w) and nothing else"
 Check ((@($zLog | Where-Object { $_.cmd -eq '101w' }).Count -ge 1)) "(5) the head reset's 101w is in the Z log"

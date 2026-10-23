@@ -280,6 +280,35 @@ function Invoke-DisarmPost([string]$url, [int]$timeoutSec = 5) {
 # no guard interlock; no controller- or drive-enforced travel limit; racking (Y1 against Y2)
 # undetected; the vendor boards acknowledge nothing; and the effect of 106r on a Z lift is
 # unproven.
+# Waits until no browser process of this --user-data-dir profile is left.
+# ⚠ Edge 155 (machine PC, 2026-10-23): the process Start-Process returns for `msedge --app=...` is a
+# stub that exits about a second after it starts; the browser carries on under another PID. Waiting on
+# the stub alone made every launch look like a closed window ~10 s after it began, and the close then
+# sent STOP, disarmed and killed the server, the camera and the journal service under a window that was
+# still open. Helpers (--type=) are not the window. A browser that never appears within 20 s is left
+# to the caller, as before. Writes nothing to the pipeline and no journal record.
+function Wait-UiWindowGone([string]$ProfileDir) {
+    $script:uiProfileLike = "*" + $ProfileDir + "*"
+    $find = {
+        try {
+            $all = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction Stop)
+            return @($all | Where-Object { $_.CommandLine -and ($_.CommandLine -like $script:uiProfileLike) -and ($_.CommandLine -notlike "*--type=*") })
+        } catch { return $null }
+    }
+    $appeared = $false
+    $deadline = [DateTime]::Now.AddSeconds(20)
+    while (-not $appeared -and [DateTime]::Now -lt $deadline) {
+        $b = & $find
+        if ($null -ne $b -and @($b).Count -gt 0) { $appeared = $true } else { Start-Sleep -Milliseconds 500 }
+    }
+    $goneChecks = 0
+    while ($appeared -and $goneChecks -lt 3) {
+        Start-Sleep -Seconds 1
+        $b = & $find
+        if ($null -ne $b -and @($b).Count -eq 0) { $goneChecks++ } else { $goneChecks = 0 }
+    }
+}
+
 function Stop-Started($started) {
     foreach ($s in @($started)) {
         if ($null -eq $s) { continue }
@@ -543,40 +572,8 @@ if ($browser) {
             "--app=http://localhost:$port/index.html", "--user-data-dir=`"$profileDir`"",
             "--start-maximized", "--no-first-run", "--no-default-browser-check", "--disable-features=Translate")
     } catch { $uiError = [string]$_.Exception.Message }
-    if ($null -ne $uiProc) {
-        $uiProc.WaitForExit()
-        # ⚠ Edge 155 (found on the machine PC 2026-10-23): the process Start-Process returns is a stub
-        # that exits about a second after it starts, while the browser carries on under another PID.
-        # Waiting on the stub alone made every launch look like a closed window 10 s after it began:
-        # the launcher then sent STOP, disarmed and killed the server, the camera and the journal
-        # service under a window that was still open. So wait until no browser process of this profile
-        # is left (helpers with --type= are not the window). A browser that never appears within 20 s
-        # is left to the code below, as before.
-        $profileLike = "*" + $profileDir + "*"
-        $script:profileLike = $profileLike
-        $script:waitError = ""
-        function Get-ProfileBrowsers {
-            try {
-                $all = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe' OR Name='chrome.exe'" -ErrorAction Stop)
-                return @($all | Where-Object { $_.CommandLine -and ($_.CommandLine -like $script:profileLike) -and ($_.CommandLine -notlike "*--type=*") })
-            } catch { $script:waitError = [string]$_.Exception.Message; return $null }
-        }
-        $appeared = $false
-        $polls = 0
-        $deadline = [DateTime]::Now.AddSeconds(20)
-        while (-not $appeared -and [DateTime]::Now -lt $deadline) {
-            $polls++
-            $b = Get-ProfileBrowsers
-            if ($null -ne $b -and @($b).Count -gt 0) { $appeared = $true } else { Start-Sleep -Milliseconds 500 }
-        }
-        $goneChecks = 0
-        while ($appeared -and $goneChecks -lt 3) {
-            Start-Sleep -Seconds 1
-            $b = Get-ProfileBrowsers
-            if ($null -ne $b -and @($b).Count -eq 0) { $goneChecks++ } else { $goneChecks = 0 }
-        }
-        Write-LauncherEvent "launcher.ui_wait" @{ appeared = $appeared; polls = $polls; error = $script:waitError; pattern = $profileLike }
-    }
+    if ($null -ne $uiProc) { $uiProc.WaitForExit() }
+    if ($null -ne $uiProc) { Wait-UiWindowGone $profileDir }
     # The window is gone: a STOP through the server's second stop door on Port+1 first (production-cycle plan step 10:
     # it does not wait for the server's main thread), then disarm (stops the ZMC axes and removes drive enable), then
     # stop services. A launcher that cannot reach the door still disarms. The launcher sends no Origin, and the door

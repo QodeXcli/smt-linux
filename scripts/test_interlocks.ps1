@@ -339,6 +339,8 @@ function Invoke-Case([string]$path, [hashtable]$query) {
 function Get-AnswerError { if ($script:answers.Count -eq 0) { return '' }; $a = $script:answers[0]; if ($a -is [hashtable] -and $a.ContainsKey('error')) { return [string]$a['error'] }; return '' }
 function Get-AnswerCode { if ($script:answers.Count -eq 0) { return '' }; $a = $script:answers[0]; if ($a -is [hashtable] -and $a.ContainsKey('code')) { return [string]$a['code'] }; return '' }
 function Get-Frames([string]$prefix) { return @($script:boardLog.ToArray() | Where-Object { $_ -like ($prefix + '*') }) }
+# The Z up frames the head was sent (00<steps><letter>, no vacuum, no reset): a nozzle's raise, or a Z move.
+function Get-RaiseZUpFrames { return @($script:boardLog.ToArray() | Where-Object { $_ -cmatch '^HEAD:00-?[0-9]+[A-N]$' }) }
 function Get-Moves { return @([ZmcHardware]::Log.ToArray() | Where-Object { $_ -like 'MOVE(*' }) }
 function Use-Setup([string]$name) {
     switch ($name) {
@@ -458,23 +460,27 @@ $script:machineState.z_heights["z_2"] = 500; $script:simZ["z_2"] = 500
 $zUp5 = Move-NozzleZ 2 (-500)
 Check ($zUp5 -eq "" -and -not (Test-NozzleBelievedDown 2 0.0) -and (Get-NozzleTravelProblem 50.0) -eq "") "a Z up from 5 mm (above clear) opens no busy window: the gantry is not held"
 
-# The 2 mm allowance is a total since a nozzle went below clear: ten 2 mm jogs with a nozzle at 33 mm.
-# Plan step 22 (owner's decision, 2026-10-23) changes the route's answer once the allowance is used up: the jog first runs a head reset
-# that raises the nozzle. The head answers no reset here (the case default), so each of the next nine is refused by that reset
-# (raise_head_reset_failed) and no MOVE leaves: the gantry still moves once. The allowance itself is checked at the function level below.
-# (Changed with plan step 22: the first version of this loop expected the travel text of Get-NozzleTravelProblem from the route.)
+# The 2 mm allowance is a total since a nozzle went below clear: ten 2 mm jogs with a nozzle at 33 mm. The first 2 mm is inside the
+# allowance and runs with the nozzle down. The second would take the total past it, so that jog raises the nozzle first (its Z up, the top
+# button's, Invoke-RaiseNozzlesForMove) and then runs; the other eight run with every nozzle up. Ten MOVEs leave, with one Z up for nozzle 3.
 Set-CaseStart
 $script:machineState.z_heights["z_3"] = 3300; $script:simZ["z_3"] = 3300
-$jogOk = 0; $jogRefused = 0; $jogOther = 0; $jogMoves = 0
+$jogOk = 0; $jogRefused = 0; $jogOther = 0; $jogMoves = 0; $jogZUp = 0
+# Invoke-Case clears the board and MOVE logs per jog, so the Z up frames are counted inside the loop, not after it.
 for ($k = 1; $k -le 10; $k++) {
     Invoke-Case '/api/jog' @{ axis = 'x'; mm = '2' }
     $e = Get-AnswerError
-    if ($e -eq '') { $jogOk++ } elseif ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and $e -like 'Nozzle down: 3 (33 mm)*') { $jogRefused++ } else { $jogOther++ }
+    if ($e -eq '') { $jogOk++ } elseif ((Get-AnswerCode) -eq 'raise_still_down' -or (Get-AnswerCode) -eq 'raise_not_sent') { $jogRefused++ } else { $jogOther++ }
     $jogMoves += @(Get-Moves).Count
+    $jogZUp += @(Get-RaiseZUpFrames).Count
     Set-SimTime ($script:simNow + 2000.0)
 }
-Check ($jogOk -eq 1 -and $jogRefused -eq 9 -and $jogOther -eq 0 -and $jogMoves -eq 1) "ten 2 mm jogs with a nozzle at 33 mm and a head that does not answer its reset: the first runs, the next nine are refused by the raise, and only one MOVE leaves"
-Check ((Get-NozzleTravelProblem 2.0) -like 'Nozzle down: 3 (33 mm)*more than 2 mm in total*already moved*') "... and the 2 mm allowance itself still refuses the next 2 mm at the function level (Get-NozzleTravelProblem, unchanged)"
+Check ($jogOk -eq 10 -and $jogRefused -eq 0 -and $jogOther -eq 0 -and $jogMoves -eq 10 -and $jogZUp -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "ten 2 mm jogs with a nozzle at 33 mm: the first runs inside the allowance, the second raises nozzle 3 by its Z up and runs, the other eight run with every nozzle up: ten MOVEs, one Z up"
+# The allowance itself, at the function level: a nozzle still down with 2 mm already counted refuses the next 2 mm (Get-NozzleTravelProblem, unchanged).
+Set-CaseStart
+$script:machineState.z_heights["z_3"] = 3300; $script:simZ["z_3"] = 3300
+$script:machineState.gantry_travel_since_clear_mm = 2.0
+Check ((Get-NozzleTravelProblem 2.0) -like 'Nozzle down: 3 (33 mm)*more than 2 mm in total*already moved*') "... and the 2 mm allowance itself still refuses the next 2 mm at the function level when 2 mm is already counted (Get-NozzleTravelProblem, unchanged)"
 Set-CaseStart
 $jogOk = 0; $jogMoves = 0
 for ($k = 1; $k -le 10; $k++) {
@@ -668,106 +674,109 @@ Set-CaseStart
 $script:machineState.z_heights["z_3"] = 3300; $script:simZ["z_3"] = 3300
 Check ((Get-NozzleTravelProblem $diag) -like 'Nozzle down: 3 (33 mm)*' -and (Get-NozzleTravelProblem 2.0) -eq "") "with a nozzle down, a 2 mm diagonal (2.83 mm of travel) is refused, and a 2 mm straight move is allowed"
 
-# ------------------------------- raise before a move (plan step 22, owner's decision of 2026-10-23) -------------------------------
-# A manual jog or move that a nozzle believed down blocks runs a head reset first, which raises it (Invoke-RaiseNozzlesForMove). The
-# cases: (a) the reset raises it and the move runs; (b, b2) a vacuum believed on, so the reset is not run; (c, c2) a reset that does not
-# complete; (d) a nozzle still believed down after the reset; (e, e2) /api/moveto; (f) the cycle's call, without the switch; (g, g2) a STOP;
-# (h) nothing down, so no reset at all.
+# ------------------------------- raise before a move (plan step 22; the top button, owner's decision of 2026-10-24) -------------------------------
+# A manual jog or move that a nozzle believed down blocks raises it to its believed top first (Invoke-RaiseNozzlesForMove): the same Z UP the
+# top button sends, and no head reset. The cases: (a) the Z up is sent for nozzle 3 and the move runs; (b, b2) a vacuum believed on, refused
+# with nothing sent; (c) the Z frame does not leave this PC: raise_not_sent, no MOVE; (d) the nozzle stays believed down after its move:
+# raise_still_down; (e, e2) /api/moveto; (f) the cycle's call, without the switch; (f2) a STOP accepted as the Z frame leaves; (g, g2) a STOP
+# before any frame; (h) nothing down, so no frame at all.
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all'
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $script:answers.Count -eq 1 -and $c.params -eq 8 -and $c.vacuum -eq $headCfg.nozzle_count -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(a) jog 10 mm with nozzle 3 at 33 mm and no vacuum believed on: the head reset runs (8 parameter frames, 00<n>q for every nozzle, 101w), nozzle 3 is raised, the answer is not a refusal, and the MOVE is sent"
+$up = @(Get-RaiseZUpFrames)
+Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $script:answers.Count -eq 1 -and $up.Count -eq 1 -and [Math]::Abs([int]([regex]::Match($up[0], '^HEAD:00(-?[0-9]+)').Groups[1].Value)) -eq 3300 -and $c.w101 -eq 0 -and $c.params -eq 0 -and @(Get-Moves).Count -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(a) a jog of 10 mm with nozzle 3 at 33 mm and no vacuum: nozzle 3 is sent its Z up of 3300 steps and nothing else of the head (no 101w, no parameter frame), and the MOVE runs"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
 $script:machineState.valves['v_3'] = $true
-Set-ResetAnswer 'all'
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*vacuum of nozzle 3*' -and $c.w101 -eq 0 -and $c.vacuum -eq 0 -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b) ... with the vacuum of nozzle 3 believed on: refused raise_would_drop_part, and no 101w, no 00<n>q and no MOVE leave"
+Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*vacuum is believed on (nozzle 3)*' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b) ... with the vacuum of nozzle 3 believed on: refused raise_would_drop_part, and no head frame and no MOVE leave"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
 $script:machineState.valves['v_5'] = $true
-Set-ResetAnswer 'all'
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like '*vacuum of nozzle 5*' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b2) ... with the vacuum of nozzle 5 (not the one down) believed on: refused the same way, since the reset would switch that vacuum off too"
+Check ((Get-AnswerCode) -eq 'raise_would_drop_part' -and (Get-AnswerError) -like '*vacuum is believed on (nozzle 5)*' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(b2) ... with the vacuum of nozzle 5 (not the one down) believed on: refused the same way, and nothing leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'silent'
+$script:zFail = $true
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
-$c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*did not complete*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(c) the head reset does not complete (no nozzle reports home, no P): refused raise_head_reset_failed, and no MOVE leaves"
+$script:zFail = $false
+Check ((Get-AnswerCode) -eq 'raise_not_sent' -and (Get-AnswerError) -like '*did not leave this PC*' -and @(Get-Moves).Count -eq 0) "(c) the Z up for nozzle 3 does not leave this PC: refused raise_not_sent, and no MOVE leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all'
-$script:headFail = @('101w')
+$origMoveNozzleZ = ${function:Move-NozzleZ}
+function Move-NozzleZ([int]$noz, [int]$steps) {
+    # The nozzle is sent up, but its busy window never ends: it is still believed down after the raise.
+    $script:machineState.z_state["z_$noz"] = @{ left = $true; busy_until_ms = 1e12; from_steps = 3300 }
+    $script:machineState.z_heights["z_$noz"] = 0
+    return ""
+}
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
-$c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like '*101w did not leave this PC*' -and @(Get-Moves).Count -eq 0) "(c2) the head reset's 101w does not leave this PC: refused raise_head_reset_failed with the reset's own reason, and no MOVE leaves"
+${function:Move-NozzleZ} = $origMoveNozzleZ
+Check ((Get-AnswerCode) -eq 'raise_still_down' -and (Get-AnswerError) -like 'Nozzle down: 3 (moving, 0 mm)*still believed down*' -and @(Get-Moves).Count -eq 0) "(d) the Z up is sent but nozzle 3 is still believed down after its window: refused raise_still_down, and no MOVE leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all_but_3'
-Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
-$c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_still_down' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm). The head reset ran but did not raise it*' -and $c.w101 -eq 1 -and [int]$script:machineState.z_heights['z_3'] -eq 3300 -and @(Get-Moves).Count -eq 0) "(d) the reset completes but reports no home for nozzle 3: refused raise_still_down, nozzle 3 is still believed down at 33 mm, and no MOVE leaves"
-
-Set-CaseStart
-Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all'
 Invoke-Case '/api/moveto' @{ x = '300'; y = '250' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $c.params -eq 8 -and $c.vacuum -eq $headCfg.nozzle_count -and $c.w101 -eq 1 -and @(Get-Moves).Count -ge 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(e) /api/moveto with nozzle 3 at 33 mm: the same raise runs (the reset's frames and 101w leave), nozzle 3 is raised, and the move is then sent"
+$up = @(Get-RaiseZUpFrames)
+Check ((Get-AnswerError) -eq '' -and (Get-AnswerCode) -eq '' -and $up.Count -eq 1 -and $c.w101 -eq 0 -and @(Get-Moves).Count -ge 1 -and [int]$script:machineState.z_heights['z_3'] -eq 0) "(e) /api/moveto with nozzle 3 at 33 mm and no vacuum: its Z up is sent, no 101w, and the move runs with nozzle 3 at 0"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'silent'
+$script:zFail = $true
 Invoke-Case '/api/moveto' @{ x = '300'; y = '250' }
-$c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'raise_head_reset_failed' -and (Get-AnswerError) -like 'Nozzle down: 3 (33 mm)*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(e2) /api/moveto with nozzle 3 at 33 mm and a reset that does not complete: refused raise_head_reset_failed, and no MOVE leaves (the reset's frames are the decision, so this row replaces the one that expected no frame at all)"
+$script:zFail = $false
+Check ((Get-AnswerCode) -eq 'raise_not_sent' -and @(Get-Moves).Count -eq 0) "(e2) /api/moveto with nozzle 3 at 33 mm and its Z up not leaving: refused raise_not_sent, and no MOVE leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all'
 $why = Start-GantryMoveTo 300.0 250.0 0
 $c = Get-ResetFrameCounts
-Check ($null -ne $why -and [string]$why.text -eq 'Nozzle down: 3 (33 mm) - raise it before moving the gantry more than 2 mm' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(f) Start-GantryMoveTo without the switch (the cycle's call) with nozzle 3 at 33 mm: refused with the travel text, and no 101w and no frame leave"
+Check ($null -ne $why -and [string]$why.text -eq 'Nozzle down: 3 (33 mm) - raise it before moving the gantry more than 2 mm' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(f) Start-GantryMoveTo without the switch (the cycle's call) with nozzle 3 at 33 mm: the travel refusal stands, its text unchanged, and nothing is sent to the head or the ZMC"
+
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+$script:stopAfterZFrame = $true
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$script:stopAfterZFrame = $false
+Check (@('stop_pending', 'stop_halted') -contains (Get-AnswerCode) -and (Get-AnswerError) -like 'A STOP arrived during the raise of nozzle 3*' -and @(Get-Moves).Count -eq 0) "(f2) a STOP accepted as nozzle 3's Z up leaves: the raise reports the STOP (its own code), and no MOVE leaves"
+
+# (f3) the wait is cut short by a STOP while nozzle 3's busy window is still open (33 mm: 3600 ms): the answer is the STOP, not
+# raise_still_down, which would send the operator to the head reset for a nozzle that is only mid-move.
+Set-CaseStart
+Use-Setup 'nozzle3Down'
+$script:stopAfterZFrame = $true
+$script:stopAtMs = 1000.0
+Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
+$script:stopAfterZFrame = $false
+$script:stopAtMs = -1.0
+Check ((Get-AnswerCode) -eq 'stop_pending' -and (Get-AnswerError) -like 'A STOP arrived during the raise of nozzle 3*' -and @(Get-Moves).Count -eq 0) "(f3) a STOP that cuts the raise's wait short while nozzle 3 is still in its busy window: the raise reports the STOP (stop_pending), not raise_still_down, and no MOVE leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
 Use-Setup 'stopPending'
-Set-ResetAnswer 'all'
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'stop_pending' -and $c.head -eq 0 -and @(Get-Frames 'GANTRY:').Count -eq 0 -and @(Get-Moves).Count -eq 0) "(g) a STOP being carried out, nozzle 3 down: the jog is refused stop_pending before any frame, and no 101w leaves"
+Check ((Get-AnswerCode) -eq 'stop_pending' -and $c.head -eq 0 -and @(Get-Frames 'GANTRY:').Count -eq 0 -and @(Get-Moves).Count -eq 0) "(g) a STOP being carried out, nozzle 3 down: the jog is refused stop_pending before any frame, and no Z up leaves"
 
 Set-CaseStart
 Use-Setup 'nozzle3Down'
 Use-Setup 'stopHalted'
-Set-ResetAnswer 'all'
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'stop_halted' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(g2) the machine halted by a STOP, nozzle 3 down: the jog is refused stop_halted before any frame, and no 101w leaves"
+Check ((Get-AnswerCode) -eq 'stop_halted' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 0) "(g2) the machine halted by a STOP, nozzle 3 down: the jog is refused stop_halted before any frame, and no Z up leaves"
 
 Set-CaseStart
-Use-Setup 'nozzle3Down'
-Set-ResetAnswer 'all'
-$script:stopAfterResetFrame = $true
 Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
 $c = Get-ResetFrameCounts
-Check ((Get-AnswerCode) -eq 'stop_pending' -and (Get-AnswerError) -like 'A STOP arrived during the head reset*' -and $c.w101 -eq 1 -and @(Get-Moves).Count -eq 0) "(f2) a STOP accepted as the reset's 101w leaves: the reset completes (its frames and 101w have left), and the move is refused stop_pending with no MOVE"
-
-Set-CaseStart
-Set-ResetAnswer 'all'
-Invoke-Case '/api/jog' @{ axis = 'x'; mm = '10' }
-$c = Get-ResetFrameCounts
-Check ((Get-AnswerError) -eq '' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 1) "(h) a jog of 10 mm with every nozzle up runs as before: no head reset, and one MOVE"
+Check ((Get-AnswerError) -eq '' -and $c.head -eq 0 -and @(Get-Moves).Count -eq 1) "(h) a jog of 10 mm with every nozzle up runs as before: no frame for the head, and one MOVE"
 
 # Every new refusal's code is in the server, and has a Persian sentence in the page's code table (REFUSAL_CODE_FA).
 $newCodes = 'z_down_gantry_moving', 'z_down_no_gantry_state', 'z_down_feeder_stroke', 'nozzle_down_board', 'z_timing_nozzle', 'z_timing_not_homed', 'z_timing_depth', 'z_timing_not_heard', 'z_timing_gantry_busy', 'z_timing_not_sent'

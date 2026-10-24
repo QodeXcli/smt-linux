@@ -541,12 +541,11 @@ Check ($script:answers[0].code -eq 'stop_pending' -and @([ZmcHardware]::Log.ToAr
 Run-New $newCases[11]
 Check ($script:answers[0].error -like "Camera lamp command not delivered: the lower lamp's datagram did not leave this PC.*" -and $script:machineState.lights.lower -eq $false) "NEW a lamp whose frame did not leave is refused, and its state is not changed"
 
-# Plan step 22 (owner's decision, 2026-10-23): a move that a nozzle believed down blocks runs a head reset first. HEAD refused this move
-# with the travel text and sent nothing. The route now runs the reset, which in this harness refuses before any frame because the
-# listener is not bound (board_reports_unbound), so the move is refused raise_head_reset_failed and nothing leaves. The reset answered,
-# with its frames, is covered by test_interlocks.ps1 (cases a to e2).
+# Plan step 22 (owner's decision, 2026-10-23; the top button instead of the head reset, 2026-10-24): a move that a nozzle believed down blocks
+# raises that nozzle first, by its own Z up (Invoke-RaiseNozzlesForMove), and no head reset runs: no 101w leaves. HEAD refused this move with
+# the travel text and sent nothing before step 22. The reset's answered path and its refusals are covered by test_interlocks.ps1 (cases a to e2).
 Run-New @{ p = '/api/moveto'; q = @{ x = '100'; y = '200' }; s = 'travel' }
-Check (@($script:boardLog | Where-Object { $_ -like 'HEAD:*' }).Count -eq 0 -and $script:answers[0].code -eq 'raise_head_reset_failed' -and @([ZmcHardware]::Log.ToArray() | Where-Object { $_ -like 'MOVE(*' }).Count -eq 0) "NEW a move with nozzle 2 down: the head reset runs first, and with the listener not bound it refuses before any frame: refused raise_head_reset_failed, no head frame and no MOVE leave"
+Check (@($script:boardLog | Where-Object { $_ -ceq 'HEAD:101w' }).Count -eq 0 -and @($script:boardLog | Where-Object { $_ -cmatch '^HEAD:00-?[0-9]+B$' }).Count -eq 1 -and [string]$script:answers[0].code -eq '' -and @([ZmcHardware]::Log.ToArray() | Where-Object { $_ -like 'MOVE(*' }).Count -eq 1) "NEW a move with nozzle 2 down: its own Z up goes first (no head reset, no 101w), and the move runs"
 
 # A blow frame that did not leave this PC is said in the route's last line. HEAD answered "Purge sent" whatever the
 # frames did, so these are NEW behaviour and are not in the golden table. The closing frame is still sent after a
